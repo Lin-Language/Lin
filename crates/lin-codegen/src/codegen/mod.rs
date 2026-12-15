@@ -780,6 +780,25 @@ impl<'ctx> Codegen<'ctx> {
             .map_err(|e| e.to_string())
     }
 
+    /// The flat array a module-level `val` is initialised with is non-null, 8-aligned and has a full 32-byte
+    /// header (`len` at +8, `data` at +24), and nothing frees it: the `val` keeps its reference for the whole
+    /// program (`lin_global_root` pins it). Said on the call that produced the value, `dereferenceable` is
+    /// true for the caller's whole body, so a header load in a conditional arm of a loop is safe to speculate
+    /// and LICM hoists it out of any loop that cannot write the header (a resize is a call that may write
+    /// memory, which blocks the hoist through ordinary alias analysis). It is a call-site fact, not an
+    /// attribute of the allocator, which would also cover arrays that do get freed.
+    fn mark_global_array_init_call(&self, arr: BasicValueEnum<'ctx>) {
+        use inkwell::values::CallSiteValue;
+        let Some(inst) = arr.as_instruction_value() else { return };
+        let Ok(call) = CallSiteValue::try_from(inst) else { return };
+        for (name, v) in [("nonnull", 0u64), ("dereferenceable", 32), ("align", 8)] {
+            let id = inkwell::attributes::Attribute::get_named_enum_kind_id(name);
+            if id != 0 {
+                call.add_attribute(AttributeLoc::Return, self.context.create_enum_attribute(id, v));
+            }
+        }
+    }
+
     pub fn run_optimization_passes(&self, pgo: &crate::PgoMode) -> Result<(), String> {
         Target::initialize_all(&InitializationConfig::default());
         let triple = TargetMachine::get_default_triple();
@@ -1309,6 +1328,16 @@ impl<'ctx> Codegen<'ctx> {
 
     pub fn compile_module_from_ir(&mut self, module: &lir::LinModule) {
         use lir::{Instruction, Const, CallTarget, Terminator};
+        debug_assert!(
+            {
+                let mut seen = std::collections::HashSet::new();
+                module.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).all(|i| match i {
+                    Instruction::GlobalValSet { slot, immutable: true, .. } => seen.insert(*slot),
+                    _ => true,
+                })
+            },
+            "an immutable global slot is stored by more than one GlobalValSet"
+        );
         for f in &module.functions {
             for t in f.temp_types.values() {
                 self.register_named_records(t, 0);
@@ -1522,6 +1551,8 @@ impl<'ctx> Codegen<'ctx> {
             let is_flat_union_fn = self.flat_union_return_fns.contains(&func.id);
 
             // Map BlockId → LLVM BasicBlock
+            let ir_block_index: StdMap<lir::BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+            let mut tag_chain_interior: std::collections::HashSet<lir::BlockId> = std::collections::HashSet::new();
             let mut ir_block_to_llvm: StdMap<lir::BlockId, inkwell::basic_block::BasicBlock<'ctx>> = StdMap::new();
             for block in &func.blocks {
                 let label = block.label.as_deref().unwrap_or("bb");
@@ -4121,7 +4152,11 @@ impl<'ctx> Codegen<'ctx> {
                                 // release-old here) for unions, so `emit_release` dispatches the
                                 // tag-aware `lin_tagged_release` (null-safe: the global's zero
                                 // initial value is a no-op release).
-                                if Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty) {
+                                // The store that initialises an immutable `val` finds its slot still zero: there is no
+                                // previous reference to drop. Emitting the load anyway keeps the global opaque to
+                                // LLVM, hiding the allocator's non-null / dereferenceable result from its readers.
+                                let first_store = *immutable && !(v.is_pointer_value() && v.into_pointer_value().is_null());
+                                if !first_store && (Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty)) {
                                     let old = self.builder
                                         .load(llvm_ty, glob.as_pointer_value(), "ir_gv_old");
                                     self.emit_release(old, ty);
@@ -4131,6 +4166,15 @@ impl<'ctx> Codegen<'ctx> {
                                 debug_assert!(!v.is_struct_value(), "flat nullable temp stored to a global");
                                 let v = self.slot_value_for_raw_nullable_record(v, &func.repr_of(*value), ty);
                                 self.builder.store(glob.as_pointer_value(), v);
+                                // With no old-value load the global may be folded away entirely; record the value in
+                                // the runtime so it stays reachable for the program's lifetime.
+                                if first_store && v.is_pointer_value() && matches!(ty, Type::Array(e) if Self::is_flat_scalar(e)) {
+                                    self.mark_global_array_init_call(v);
+                                }
+                                if first_store && v.is_pointer_value() && (Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty)) {
+                                    let root_fn = self.get_or_declare_fn("lin_global_root", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                                    self.builder.call(root_fn, &[v.into()], "");
+                                }
                                 // In a program that can spawn threads, a top-level `val` is a program-lifetime
                                 // global every thread can read: seal its graph so concurrent reads never touch
                                 // a mortal, non-atomic count. A once-guarded module's initialiser seals the
@@ -4718,7 +4762,46 @@ impl<'ctx> Codegen<'ctx> {
                         };
                         let then_bb = ir_block_to_llvm[then_block];
                         let else_bb = ir_block_to_llvm[else_block];
-                        self.builder.conditional_branch(cond_i1, then_bb, else_bb);
+                        let tag_switch = block.instructions.last().and_then(|last| match last {
+                            Instruction::SumTagEq { dst, val, sum_ty, disc_value }
+                                if dst == cond
+                                    && !tag_chain_interior.contains(&block.id)
+                                    && func.repr_of(*val).sumnode_sum_ty().is_some()
+                                    && func.repr_of(*val).nullable_sumnode_sum_ty().is_none() =>
+                            {
+                                temp_map.get(val).copied().and_then(|v| {
+                                    Self::sum_tag_dispatch_chain(func, &ir_block_index, *val, sum_ty, disc_value, *then_block, *else_block)
+                                        .map(|(cases, visited)| {
+                                            tag_chain_interior.extend(visited);
+                                            (v, cases)
+                                        })
+                                })
+                            }
+                            _ => None,
+                        });
+                        if let Some((node, cases)) = tag_switch {
+                            // An exhaustive match over a sum node is a chain of tag tests ending in an
+                            // unreachable fall-off. LLVM folds that chain into a switch whose last case becomes
+                            // its default, which keeps a range check in front of the jump table. Emit the switch
+                            // directly, with an unreachable default, so the table is indexed by the tag itself.
+                            let tag = self.sumnode_tag_load(node);
+                            let dead = self.context.append_basic_block(llvm_fn, "sumtag_unreachable");
+                            let i32_ty = self.context.i32_type();
+                            let llvm_cases: Vec<_> = cases
+                                .iter()
+                                .map(|(t, b)| (i32_ty.const_int(*t as u64, false), ir_block_to_llvm[b]))
+                                .collect();
+                            self.builder.switch(tag, dead, &llvm_cases);
+                            self.builder.position_at_end(dead);
+                            if r#match::verifier_mode() {
+                                let trap = self.get_or_declare_fn("llvm.trap", self.context.void_type().fn_type(&[], false));
+                                self.add_fn_attrs(trap, &["noreturn"]);
+                                self.builder.call(trap, &[], "");
+                            }
+                            self.builder.unreachable();
+                        } else {
+                            self.builder.conditional_branch(cond_i1, then_bb, else_bb);
+                        }
                     }
                     Terminator::TailCall { args, fresh } => {
                         // TCO: store the new argument values into the param allocas and branch back to the loop
@@ -5026,4 +5109,59 @@ fn boxed_temps_of_static_type(func: &lir::LinFunction) -> std::collections::Hash
         }
     }
     out
+}
+
+impl<'ctx> Codegen<'ctx> {
+    /// The tag-test chain that starts with `SumTagEq(val, disc_value)` branching to `then_block`: each
+    /// else target holds exactly one more `SumTagEq` on the same node and ends in a `CondJump`, and the
+    /// chain ends at a block that is only `Unreachable` (the fall-off of an exhaustive match). Returns the
+    /// `(tag, target)` of every test, first occurrence of a tag winning, or `None` when the chain is
+    /// anything else (an `else` arm, a guard's fall-through, a target that starts with a phi).
+    fn sum_tag_dispatch_chain(
+        func: &lir::LinFunction,
+        block_index: &std::collections::HashMap<lir::BlockId, usize>,
+        val: lir::Temp,
+        sum_ty: &lin_check::types::Type,
+        disc_value: &str,
+        then_block: lir::BlockId,
+        else_block: lir::BlockId,
+    ) -> Option<(Vec<(u32, lir::BlockId)>, Vec<lir::BlockId>)> {
+        use lir::{Instruction, Terminator};
+        let by_id = |id: lir::BlockId| block_index.get(&id).map(|&i| &func.blocks[i]);
+        let mut visited: Vec<lir::BlockId> = Vec::new();
+        let starts_with_phi = |id: lir::BlockId| by_id(id).is_none_or(|b| matches!(b.instructions.first(), Some(Instruction::Phi { .. })));
+        let mut cases: Vec<(u32, lir::BlockId)> = Vec::new();
+        let push = |disc: &str, target: lir::BlockId, cases: &mut Vec<(u32, lir::BlockId)>| -> Option<()> {
+            if starts_with_phi(target) {
+                return None;
+            }
+            let tag = Self::sumnode_variant_tag(sum_ty, disc)?;
+            if !cases.iter().any(|(t, _)| *t == tag) {
+                cases.push((tag, target));
+            }
+            Some(())
+        };
+        push(disc_value, then_block, &mut cases)?;
+        let mut cur = else_block;
+        let mut hops = 0;
+        loop {
+            let b = by_id(cur)?;
+            visited.push(cur);
+            match (b.instructions.as_slice(), &b.terminator) {
+                ([], Terminator::Unreachable) => break,
+                ([Instruction::SumTagEq { dst, val: v, sum_ty: st, disc_value: d }], Terminator::CondJump { cond, then_block: t, else_block: e })
+                    if dst == cond && *v == val && st == sum_ty =>
+                {
+                    push(d, *t, &mut cases)?;
+                    cur = *e;
+                }
+                _ => return None,
+            }
+            hops += 1;
+            if hops > 4096 {
+                return None;
+            }
+        }
+        (cases.len() >= 3).then_some((cases, visited))
+    }
 }

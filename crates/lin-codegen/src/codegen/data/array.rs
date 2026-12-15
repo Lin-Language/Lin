@@ -212,8 +212,9 @@ impl<'ctx> Codegen<'ctx> {
             let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "flat_data");
             self.tbaa_tag_hdr(data_raw); // TBAA: header field — doesn't alias element stores → LICM-hoistable
             let data_ptr = data_raw.into_pointer_value();
+            let uidx = self.unsigned_index(idx);
             let elem_ptr = unsafe {
-                self.builder.in_bounds_gep(llvm_elem_ty, data_ptr, &[idx], "flat_elem_p")
+                self.builder.in_bounds_gep(llvm_elem_ty, data_ptr, &[uidx], "flat_elem_p")
             };
             let elem = self.builder.load(llvm_elem_ty, elem_ptr, "flat_get");
             self.tbaa_tag_elem(elem, elem_ty);
@@ -230,8 +231,11 @@ impl<'ctx> Codegen<'ctx> {
         let len = len_raw.into_int_value();
 
         // Positive-only (spec §7.1): one unsigned compare catches both `idx >= len` and a negative `idx`
-        // (a huge u64), and is the canonical `0 <= idx < len` shape LLVM's IRCE recognises.
-        let oob = self.builder.int_compare(IntPredicate::UGE, idx, len, "flat_oob");
+        // (a huge u64), and is the canonical `0 <= idx < len` shape LLVM's IRCE recognises. An `Int32`
+        // index is compared zero-extended against the length clamped to 2^31.
+        let actual = self.unsigned_index(idx);
+        let bound = self.index_bound(idx, len);
+        let oob = self.builder.int_compare(IntPredicate::UGE, actual, bound, "flat_oob");
 
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let ok_b = self.context.append_basic_block(llvm_fn, "flat_get_ok");
@@ -258,11 +262,52 @@ impl<'ctx> Codegen<'ctx> {
         self.tbaa_tag_hdr(data_raw);
         let data_ptr = data_raw.into_pointer_value();
         let elem_ptr = unsafe {
-            self.builder.in_bounds_gep(llvm_elem_ty, data_ptr, &[idx], "flat_elem_p")
+            self.builder.in_bounds_gep(llvm_elem_ty, data_ptr, &[actual], "flat_elem_p")
         };
         let elem = self.builder.load(llvm_elem_ty, elem_ptr, "flat_get");
         self.tbaa_tag_elem(elem, elem_ty);
         elem
+    }
+
+    /// The index to use on the in-bounds path of a positive-only access. An index that was sign-extended
+    /// from `Int32` is rebuilt as a zero-extension of the same 32 bits: a negative value then becomes a
+    /// huge unsigned number and fails the unsigned bounds compare like any other out-of-range index,
+    /// and the zext is free on x86-64 (a 32-bit move already clears the upper half). The caller keeps the
+    /// original signed `idx` for the cold fault path so the message still reports the negative value.
+    pub(crate) fn unsigned_index(&mut self, idx: inkwell::values::IntValue<'ctx>) -> inkwell::values::IntValue<'ctx> {
+        use inkwell::values::InstructionOpcode;
+        if let Some(inst) = idx.as_instruction() {
+            if inst.get_opcode() == InstructionOpcode::SExt {
+                if let Some(inkwell::values::BasicValueEnum::IntValue(src)) =
+                    inst.get_operand(0).and_then(|o| o.value())
+                {
+                    if src.get_type().get_bit_width() == 32 {
+                        return self.builder.int_z_extend(src, idx.get_type(), "idx_zx");
+                    }
+                }
+            }
+        }
+        idx
+    }
+
+    /// The length to compare an `unsigned_index` against. A zero-extended negative `Int32` is at least
+    /// 2^31, which a longer array would accept as an in-bounds element, so the bound is clamped to 2^31
+    /// for such an index (an `Int32` index cannot reach past it anyway). The clamp depends only on the
+    /// array length, so it is loop-invariant and hoists with the length load; the compare stays one
+    /// unsigned compare.
+    pub(crate) fn index_bound(&mut self, idx: inkwell::values::IntValue<'ctx>, len: inkwell::values::IntValue<'ctx>) -> inkwell::values::IntValue<'ctx> {
+        use inkwell::values::InstructionOpcode;
+        let from_i32 = idx.as_instruction().is_some_and(|inst| {
+            inst.get_opcode() == InstructionOpcode::SExt
+                && matches!(inst.get_operand(0).and_then(|o| o.value()),
+                    Some(inkwell::values::BasicValueEnum::IntValue(src)) if src.get_type().get_bit_width() == 32)
+        });
+        if !from_i32 {
+            return len;
+        }
+        let cap = len.get_type().const_int(1 << 31, false);
+        let small = self.builder.int_compare(IntPredicate::ULT, len, cap, "idx_bound_small");
+        self.builder.select(small, len, cap, "idx_bound").into_int_value()
     }
 
     /// Push a dynamically-typed value (TypeVar or Union) into a tagged LinArray*.
@@ -407,8 +452,9 @@ impl<'ctx> Codegen<'ctx> {
             let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "fset_data");
             self.tbaa_tag_hdr(data_raw); // TBAA: header field — doesn't alias element stores → LICM-hoistable
             let data_ptr = data_raw.into_pointer_value();
+            let uidx = self.unsigned_index(idx);
             let elem_ptr = unsafe {
-                self.builder.in_bounds_gep(llvm_elem_ty, data_ptr, &[idx], "fset_elem_p")
+                self.builder.in_bounds_gep(llvm_elem_ty, data_ptr, &[uidx], "fset_elem_p")
             };
             let store_iv = self.builder.store(elem_ptr, value);
             self.tbaa_tag_elem_instr(store_iv, elem_ty);
@@ -424,8 +470,9 @@ impl<'ctx> Codegen<'ctx> {
         self.tbaa_tag_hdr(len_raw);
         let len = len_raw.into_int_value();
 
-        let actual = idx;
-        let oob = self.builder.int_compare(IntPredicate::UGE, idx, len, "fset_oob");
+        let actual = self.unsigned_index(idx);
+        let bound = self.index_bound(idx, len);
+        let oob = self.builder.int_compare(IntPredicate::UGE, actual, bound, "fset_oob");
 
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let ok_b = self.context.append_basic_block(llvm_fn, "fset_ok");

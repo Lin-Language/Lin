@@ -5,5 +5,4 @@ __lin_sproj_anon_H: lin_get_tag=2 lin_map_get=3 lin_map_release=1 lin_named_desc
 chain: lin_obj_alloc=1
 main: lin_box_int64=1 lin_closure_release=4 lin_tagged_release=1
 mk: lin_obj_alloc=2 lin_panic=1
-tot: lin_panic=1
 walk: lin_panic=1

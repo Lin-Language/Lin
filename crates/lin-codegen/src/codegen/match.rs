@@ -22,6 +22,20 @@ pub(crate) fn verify_array_form() -> bool {
     *ON.get_or_init(|| std::env::var_os("LIN_VERIFY_ARRAY_FORM").is_some_and(|v| v != "0"))
 }
 
+/// Whether this compiler run is one the verifier jobs use: a debug build of `lin` (how the test suite
+/// runs) or any of `LIN_VERIFY_ARRAY_FORM` / `LIN_VERIFY_RC` / `LIN_VERIFY_IMMUT` set. Facts the optimiser
+/// is told by `unreachable` (an exhaustive sum switch's tag range) trap instead there, so a
+/// representation bug that breaks them is caught rather than turned into undefined behaviour.
+pub(crate) fn verifier_mode() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(debug_assertions)
+            || ["LIN_VERIFY_ARRAY_FORM", "LIN_VERIFY_RC", "LIN_VERIFY_IMMUT"]
+                .iter()
+                .any(|k| std::env::var_os(k).is_some_and(|v| v != "0"))
+    })
+}
+
 impl<'ctx> Codegen<'ctx> {
     pub(crate) fn compile_ir_is_type(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) -> inkwell::values::IntValue<'ctx> {
         self.compile_ir_is_type_with(val, ty, None)

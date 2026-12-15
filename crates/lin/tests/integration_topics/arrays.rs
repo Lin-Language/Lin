@@ -3996,3 +3996,100 @@ val neg = (n: Int32): Int32 => 0 - n
     ));
     assert_eq!(out, vec!["z", "{\"a\": 3, \"b\": 4}"]);
 }
+
+/// A read with a negative `Int32` index reports the signed index in the fault, for flat scalar arrays
+/// and for packed sum arrays, with an index just past the end for contrast.
+#[test]
+fn test_array_read_negative_index_reports_signed_index() {
+    let prelude = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type S = { "kind": "a", "v": Int32 } | { "kind": "b", "w": String }
+val neg = (n: Int32): Int32 => 0 - n
+"#;
+    let cases = [
+        ("flat Int32", "val a = [1, 2, 3]\nprint(toString(a[neg(1)]))", "array index -1 out of bounds (len 3)"),
+        ("flat Int32 large negative", "val a = [1, 2, 3]\nprint(toString(a[neg(2147483647)]))", "array index -2147483647 out of bounds (len 3)"),
+        ("flat Float64", "val a = [1.5, 2.5]\nprint(toString(a[neg(2)]))", "array index -2 out of bounds (len 2)"),
+        ("flat Int32 past end", "val a = [1, 2, 3]\nprint(toString(a[neg(0 - 3)]))", "array index 3 out of bounds (len 3)"),
+        ("sum[]", "val a: S[] = [{ \"kind\": \"a\", \"v\": 1 }, { \"kind\": \"b\", \"w\": \"x\" }]\nprint(toString(a[neg(2)]))", "array index -2 out of bounds (len 2)"),
+    ];
+    for (name, body, want) in cases {
+        let err = run_expecting_fault(&format!("{prelude}{body}\n"));
+        assert!(err.contains(want), "{name}: expected `{want}`, got: {err}");
+    }
+}
+
+/// A loop that reads a module-level `val` array and also grows it must see the new length and data
+/// pointer on every pass: the header loads of a flat array are hoisted only out of loops that cannot
+/// resize it.
+#[test]
+fn test_global_flat_array_grown_in_loop_is_read_fresh() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { while } from "std/iter"
+val xs: Int32[] = [1, 2, 3, 4]
+var i = 0
+var total = 0
+while(() =>
+  if i < 64 then
+    push(xs, i)
+    total = total + xs[length(xs) - 1] + xs[0]
+    i = i + 1
+    true
+  else
+    false
+)
+print(toString(total))
+print(toString(length(xs)))
+"#);
+    assert_eq!(out, vec!["2080", "68"]);
+}
+
+fn emit_unoptimised_ir(source: &str, tag: &str, envs: &[(&str, &str)]) -> String {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_{tag}_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_{tag}_{id}"));
+    let ll_path = ws.join(format!("target/lin_test_{tag}_{id}.ll"));
+    fs::write(&src, source).unwrap();
+    let mut cmd = lin_cmd();
+    cmd.args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("failed to invoke lin");
+    let ll = fs::read_to_string(&ll_path).unwrap_or_default();
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    let _ = fs::remove_file(&ll_path);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    ll
+}
+
+/// The in-bounds test of an `Int32` index is one unsigned compare of the zero-extended index against the
+/// length clamped to 2^31, so a negative index (zero-extended to at least 2^31) cannot land inside an
+/// array longer than 2^31 elements. A real array that long is too big for CI, so the clamp is asserted
+/// in the emitted IR, for reads and writes.
+#[test]
+fn test_int32_index_bounds_are_clamped_for_huge_arrays() {
+    let ll = emit_unoptimised_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+val neg = (n: Int32): Int32 => 0 - n
+val a = [1, 2, 3]
+var b = [1, 2, 3]
+val i = neg(1)
+b[i] = 4
+print(toString(a[i]))
+"#,
+        "idx_clamp",
+        &[],
+    );
+    assert!(ll.contains("%idx_bound = select"), "read bound is not clamped:\n{ll}");
+    assert!(ll.contains("2147483648"), "the clamp is not 2^31");
+    assert!(ll.contains("= zext i32"), "the index is not zero-extended");
+}

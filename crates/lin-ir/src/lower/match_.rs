@@ -905,6 +905,8 @@ pub(crate) fn lower_match(
                 is_nullable_sum(&t) || crate::repr::sum_type_eligible(&t)
             }));
 
+    let mut covered_variants: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut last_arm_is_bare_tag = false;
     for (i, arm) in arms.iter().enumerate() {
         // An arm that can never match a raw sum (#493) is not lowered at all: its bindings would read
         // the node as an array/box. Control falls through to the next arm from the current block.
@@ -926,6 +928,38 @@ pub(crate) fn lower_match(
         // Test the pattern. `scrut_ty` is threaded so a closed-concrete-union
         // scrutinee can take the cheap discriminator fast path for an `is V` arm.
         let matched = lower_match_pattern(&arm.pattern, scrut_temp, &scrut_ty, &arm.body, builder, ctx);
+        // Which variants the unguarded arms name by a bare tag test (`is V` over a raw sum node). A match whose
+        // unguarded bare-tag arms name every variant cannot fall off its last arm: every earlier arm failed,
+        // and a `SumNode` of this sum type only ever carries one of its own tags (built from a variant
+        // literal, or projected by a checked narrowing / `fromJson`). The fall-off is then left unreachable
+        // instead of a panic, which lets LLVM drop the tag range check in front of the jump table. Anything
+        // else (a `has` arm that tests fields, a guard, a union pattern) is not counted, so a match that is
+        // only partially covered keeps its "non-exhaustive match" panic.
+        if !ns_raw
+            && !nr_raw
+            && scrut_temp == raw_scrut
+            && arm.guard.is_none()
+            && crate::repr::sum_type_eligible(&scrut_ty)
+            && builder.temp_types.get(&scrut_temp).is_some_and(|t| *t == scrut_ty)
+        {
+            if let PatternTest::Cond(c) = &matched {
+                let tag_test = builder
+                    .blocks
+                    .iter()
+                    .find(|b| b.id == builder.current_block)
+                    .and_then(|b| b.instructions.last())
+                    .and_then(|i| match i {
+                        Instruction::SumTagEq { dst, val, disc_value, .. } if dst == c && *val == scrut_temp => Some(disc_value.clone()),
+                        _ => None,
+                    });
+                if let Some(d) = tag_test {
+                    covered_variants.insert(d);
+                    if is_last {
+                        last_arm_is_bare_tag = true;
+                    }
+                }
+            }
+        }
 
         match matched {
             PatternTest::Always => {
@@ -1004,8 +1038,20 @@ pub(crate) fn lower_match(
     }
 
     // If we fall off the last arm without matching, emit a panic.
-    let panic_msg = builder.const_temp(Const::Str("non-exhaustive match".to_string()));
-    builder.emit(Instruction::Panic { msg: panic_msg });
+    let fall_off_unreachable = last_arm_is_bare_tag && {
+        let canon = Type::sum_canon(&scrut_ty);
+        match (Type::sum_type_discriminant(&canon), &canon) {
+            (Some(key), Type::Union(variants)) => variants.iter().all(|v| match v {
+                Type::Object { fields, .. } => matches!(fields.get(&key), Some(Type::StrLit(d)) if covered_variants.contains(d)),
+                _ => false,
+            }),
+            _ => false,
+        }
+    };
+    if !fall_off_unreachable {
+        let panic_msg = builder.const_temp(Const::Str("non-exhaustive match".to_string()));
+        builder.emit(Instruction::Panic { msg: panic_msg });
+    }
     builder.terminate(Terminator::Unreachable);
 
     builder.switch_to(merge_block);

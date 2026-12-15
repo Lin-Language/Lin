@@ -739,7 +739,9 @@ impl<'ctx> Codegen<'ctx> {
                 let data = data_raw.into_pointer_value();
                 // Positive-only: a negative index is out of bounds, and the general read below wraps.
                 let at = idx;
-                let in_bounds = self.builder.int_compare(IntPredicate::ULT, at, len, "ir_aget_kp_inb");
+                let at_u = self.unsigned_index(idx);
+                let bound = self.index_bound(idx, len);
+                let in_bounds = self.builder.int_compare(IntPredicate::ULT, at_u, bound, "ir_aget_kp_inb");
                 let neg_bb = self.context.append_basic_block(llvm_fn, "ir_aget_kp_neg");
                 if checked {
                     let elem_tag = self.builder.load(i8_ty, elem_tag_p, "ir_aget_kp_et").into_int_value();
@@ -767,7 +769,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(oob_fn, &[cont_p.into(), at.into(), loc.into()], "");
                 self.builder.unreachable();
                 self.builder.position_at_end(slot_bb);
-                let byte_off = self.builder.int_mul(at, off(16), "ir_aget_kp_boff");
+                let byte_off = self.builder.int_mul(at_u, off(16), "ir_aget_kp_boff");
                 let slot = unsafe { self.builder.gep(i8_ty, data, &[byte_off], "ir_aget_kp_slot") };
                 let node_p = unsafe { self.builder.gep(i8_ty, slot, &[off(8)], "ir_aget_kp_nodep") };
                 if checked {
