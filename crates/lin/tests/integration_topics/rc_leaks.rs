@@ -10772,3 +10772,28 @@ print(two(c))
         assert_eq!(out, expected);
     }
 }
+
+// A `var` cell captured by a `.for` callback and created after an `if`-valued `val` in a branch is
+// freed at the end of that branch (no leak under ASan or the exact RC verifier).
+#[test]
+fn test_var_cell_after_if_valued_val_in_a_branch_is_freed_956() {
+    let src = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+val rb = (block: AnyVal): String =>
+  if block["kind"] == "list" then
+    val tag = if block["ordered"] then "ol" else "ul"
+    var items = ""
+    block["items"].for(item => items = "${items}${item}")
+    "${tag}${items}"
+  else
+    ""
+val fixed: AnyVal = { "kind": "list", "ordered": false, "items": ["a", "b"] }
+range(0, 3).for(i => print(rb(fixed)))
+"##;
+    let want = vec!["ulab", "ulab", "ulab"];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}

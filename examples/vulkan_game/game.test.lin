@@ -1,8 +1,8 @@
-import { expect, toBe, toSatisfy, test, suite, run } from "std/test"
+import { expect, toBe, test, suite, run } from "std/test"
 import { range, map, every, reduce } from "std/iter"
 import { length } from "std/array"
 import { vec3, groundDistance } from "./vec3"
-import { ARENA, START_LIVES, ORB_HEIGHT, Game, Input, newGame, step, unit, forward, gameOver, nearestOrb, autopilot } from "./game"
+import { ARENA, START_LIVES, Game, Input, newGame, step, unit, forward, gameOver, nearestOrb, autopilot } from "./game"
 
 val idle: Input = { "turn": 0.0, "thrust": 0.0 }
 val ahead: Input = { "turn": 0.0, "thrust": 1.0 }

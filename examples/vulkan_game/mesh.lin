@@ -3,24 +3,17 @@
 // the surface glow at its own colour regardless of lighting.
 import { sin, cos, PI } from "std/math"
 import { range, flatMap, flatten } from "std/iter"
-import { Vec3, vec3, sub, cross, dot, normalize, add, scale } from "./vec3"
+import { Vec3, vec3, components, sub, cross, dot, normalize, add, scale } from "./vec3"
 
 export val VERTEX_FLOATS = 10
 
 export type Mesh = Float64[]
 
-val vertex = (p: Vec3, n: Vec3, color: Vec3, emissive: Float64): Float64[] => [
-  p["x"],
-  p["y"],
-  p["z"],
-  n["x"],
-  n["y"],
-  n["z"],
-  color["x"],
-  color["y"],
-  color["z"],
-  emissive
-]
+export val MATTE = 0.0
+export val GLOWING = 1.0
+
+val vertex = (p: Vec3, n: Vec3, color: Vec3, emissive: Float64): Float64[] =>
+  [components(p), components(n), components(color), [emissive]].flatten()
 
 val triangleWithNormal = (a: Vec3, b: Vec3, c: Vec3, n: Vec3, color: Vec3, emissive: Float64): Mesh =>
   [vertex(a, n, color, emissive), vertex(b, n, color, emissive), vertex(c, n, color, emissive)].flatten()
@@ -34,65 +27,42 @@ val solidTriangle = (a: Vec3, b: Vec3, c: Vec3, inside: Vec3, color: Vec3, emiss
 val quad = (a: Vec3, b: Vec3, c: Vec3, d: Vec3, n: Vec3, color: Vec3, emissive: Float64): Mesh =>
   [triangleWithNormal(a, b, c, n, color, emissive), triangleWithNormal(a, c, d, n, color, emissive)].flatten()
 
+// A cube face: its outward normal and two in-plane axes (right, up) as seen from outside.
+type Face = { "normal": Vec3, "right": Vec3, "up": Vec3 }
+
+val face = (normal: Vec3, right: Vec3, up: Vec3): Face => {
+  "normal": normal,
+  "right": right,
+  "up": up
+}
+
+val FACES: Face[] = [
+  face(vec3(0.0, 0.0, 1.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)),
+  face(vec3(0.0, 0.0, -1.0), vec3(-1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)),
+  face(vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, -1.0), vec3(0.0, 1.0, 0.0)),
+  face(vec3(-1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, 1.0, 0.0)),
+  face(vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, -1.0)),
+  face(vec3(0.0, -1.0, 0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0))
+]
+
+val CUBE_HALF = 0.5
+
 // Unit cube centred on the origin.
 export val cube = (color: Vec3, emissive: Float64): Mesh =>
-  val h = 0.5
-  [
+  FACES.flatMap(f =>
+    val centre = scale(f["normal"], CUBE_HALF)
+    val right = scale(f["right"], CUBE_HALF)
+    val up = scale(f["up"], CUBE_HALF)
     quad(
-      vec3(-h, -h, h),
-      vec3(h, -h, h),
-      vec3(h, h, h),
-      vec3(-h, h, h),
-      vec3(0.0, 0.0, 1.0),
-      color,
-      emissive
-    ),
-    quad(
-      vec3(h, -h, -h),
-      vec3(-h, -h, -h),
-      vec3(-h, h, -h),
-      vec3(h, h, -h),
-      vec3(0.0, 0.0, -1.0),
-      color,
-      emissive
-    ),
-    quad(
-      vec3(h, -h, h),
-      vec3(h, -h, -h),
-      vec3(h, h, -h),
-      vec3(h, h, h),
-      vec3(1.0, 0.0, 0.0),
-      color,
-      emissive
-    ),
-    quad(
-      vec3(-h, -h, -h),
-      vec3(-h, -h, h),
-      vec3(-h, h, h),
-      vec3(-h, h, -h),
-      vec3(-1.0, 0.0, 0.0),
-      color,
-      emissive
-    ),
-    quad(
-      vec3(-h, h, h),
-      vec3(h, h, h),
-      vec3(h, h, -h),
-      vec3(-h, h, -h),
-      vec3(0.0, 1.0, 0.0),
-      color,
-      emissive
-    ),
-    quad(
-      vec3(-h, -h, -h),
-      vec3(h, -h, -h),
-      vec3(h, -h, h),
-      vec3(-h, -h, h),
-      vec3(0.0, -1.0, 0.0),
+      sub(sub(centre, right), up),
+      sub(add(centre, right), up),
+      add(add(centre, right), up),
+      add(sub(centre, right), up),
+      f["normal"],
       color,
       emissive
     )
-  ].flatten()
+  )
 
 // Unit-diameter sphere centred on the origin, `rings` latitude bands by `segments` longitude slices.
 export val sphere = (rings: Int64, segments: Int64, color: Vec3, emissive: Float64): Mesh =>
@@ -125,7 +95,7 @@ export val ground = (half: Float64, tiles: Int64, light: Vec3, dark: Vec3): Mesh
       vec3(x0 + size, 0.0, z0),
       vec3(0.0, 1.0, 0.0),
       color,
-      0.0
+      MATTE
     )
   range(0, tiles).flatMap(i => range(0, tiles).flatMap(j => tile(i, j)))
 
@@ -138,13 +108,15 @@ export val craft = (hull: Vec3, nose: Vec3): Mesh =>
   val top = vec3(0.0, 0.3, -0.2)
   val bottom = vec3(0.0, -0.12, -0.2)
   val inside = vec3(0.0, 0.0, -0.2)
+  val panel = (a: Vec3, b: Vec3, c: Vec3, color: Vec3): Mesh =>
+    solidTriangle(a, b, c, inside, color, MATTE)
   [
-    solidTriangle(tip, left, top, inside, nose, 0.0),
-    solidTriangle(tip, top, right, inside, nose, 0.0),
-    solidTriangle(left, tail, top, inside, hull, 0.0),
-    solidTriangle(tail, right, top, inside, hull, 0.0),
-    solidTriangle(tip, bottom, left, inside, hull, 0.0),
-    solidTriangle(tip, right, bottom, inside, hull, 0.0),
-    solidTriangle(left, bottom, tail, inside, hull, 0.0),
-    solidTriangle(tail, bottom, right, inside, hull, 0.0)
+    panel(tip, left, top, nose),
+    panel(tip, top, right, nose),
+    panel(left, tail, top, hull),
+    panel(tail, right, top, hull),
+    panel(tip, bottom, left, hull),
+    panel(tip, right, bottom, hull),
+    panel(left, bottom, tail, hull),
+    panel(tail, bottom, right, hull)
   ].flatten()

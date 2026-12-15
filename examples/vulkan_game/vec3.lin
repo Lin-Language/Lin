@@ -4,18 +4,16 @@ import { sqrt } from "std/math"
 
 export type Vec3 = { "x": Float64, "y": Float64, "z": Float64 }
 
-export val vec3 = (x: Float64, y: Float64, z: Float64): Vec3 =>
-  {
-    "x": x,
-    "y": y,
-    "z": z
-  }
-
-export val ZERO: Vec3 = {
-  "x": 0.0,
-  "y": 0.0,
-  "z": 0.0
+export val vec3 = (x: Float64, y: Float64, z: Float64): Vec3 => {
+  "x": x,
+  "y": y,
+  "z": z
 }
+
+export val ZERO: Vec3 = vec3(0.0, 0.0, 0.0)
+
+export val components = (v: Vec3): Float64[] =>
+  [v["x"], v["y"], v["z"]]
 
 export val add = (a: Vec3, b: Vec3): Vec3 =>
   vec3(a["x"] + b["x"], a["y"] + b["y"], a["z"] + b["z"])

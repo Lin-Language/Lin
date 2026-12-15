@@ -1,7 +1,7 @@
 import { expect, toBe, test, suite, run } from "std/test"
 import { vec3 } from "./vec3"
-import { IDENTITY, mul, translation, rotationY, lookAt, perspective, project, orthographic } from "./mat4"
-import { toFixed, PI } from "std/math"
+import { IDENTITY, mul, columnMajor, translation, uniformScaling, rotationY, lookAt, perspective, project, orthographic } from "./mat4"
+import { PI } from "std/math"
 
 val near = (a: Float64, b: Float64): Boolean =>
   val d = a - b
@@ -13,6 +13,26 @@ val s = suite("mat4", [
     [
       expect(mul(IDENTITY, t)).toBe(t),
       expect(mul(t, IDENTITY)).toBe(t)
+    ]
+  ),
+
+  test("columnMajor lists each column in turn, so a translation ends up in the last four floats", () =>
+    val t = columnMajor(translation(vec3(1.0, 2.0, 3.0)))
+    [
+      expect(t[12]).toBe(1.0),
+      expect(t[13]).toBe(2.0),
+      expect(t[14]).toBe(3.0),
+      expect(t[15]).toBe(1.0)
+    ]
+  ),
+
+  test("uniformScaling scales every axis by the same factor", () =>
+    val m = uniformScaling(2.0)
+    [
+      expect(m[0]).toBe(2.0),
+      expect(m[5]).toBe(2.0),
+      expect(m[10]).toBe(2.0),
+      expect(m[15]).toBe(1.0)
     ]
   ),
 

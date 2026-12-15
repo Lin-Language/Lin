@@ -4402,6 +4402,7 @@ fn test_thread_thunks_reject_local_val_thunk_and_cross_module_state_788() {
     let cases = [
         ("val f = (): Null =>\n  val t = () => counter + 1\n  print(await(async(t)))\n  null\nf()\n", "module-level `var counter`"),
         ("val p = async(() => bump())\nprint(await(p))\n", "imported from"),
+        ("val p = async(bump)\nprint(await(p))\n", "imported from"),
         ("val p = async(() => viaMid())\nprint(await(p))\n", "imported from"),
     ];
     for (body, want) in cases {
@@ -4434,4 +4435,96 @@ fn test_thread_thunks_reject_stream_pipeline_stage_state_788() {
     }
     let out = run(&format!("{head}val p = readStream(\"/dev/null\").lines().map(l => offset + 1).promise()\nprint(await(p))\n"));
     assert_eq!(out, vec!["null"]);
+
+fn test_thread_global_check_holes_788() {
+    let pre = "import { print } from \"std/io\"\nimport { map, range } from \"std/iter\"\nimport { async as go, async, await, parallel } from \"std/async\"\n";
+    let cases = [
+        // a renamed spawn import is still a spawn
+        (
+            "var counter = 1\nval r = go(() => [1, 2].map(x => counter + x))\n",
+            "counter",
+        ),
+        (
+            "val xs = [1, 2, 3]\nval r = go(() => xs[0])\n",
+            "module-level `val xs`",
+        ),
+        // a factory returns the function that runs on the other thread
+        (
+            "val xs = [1, 2, 3]\nval mk = () => () => xs[0]\nval r = async(mk())\n",
+            "module-level `val xs`",
+        ),
+        // a function stored in a module record
+        (
+            "val xs = [1, 2, 3]\nval cfg = { \"job\": () => xs[0] }\nval r = async(cfg[\"job\"])\n",
+            "module-level `val xs`",
+        ),
+        // thunks inside a module-level array handed to `parallel`
+        (
+            "val xs = [1, 2, 3]\nval tasks = [() => xs[0], () => 2]\nval r = parallel(tasks)\n",
+            "module-level `val xs`",
+        ),
+        // a factory that returns a named module function
+        (
+            "val xs = [1, 2, 3]\nval job = () => xs[0]\nval mk = () => job\nval r = async(mk())\n",
+            "module-level `val xs`",
+        ),
+        // a module `val` closure over a `var` cell
+        (
+            "val make = () =>\n  var c = 0\n  () =>\n    c = c + 1\n    c\nval bump = make()\nval r = async(() => bump())\n",
+            "closure over the mutable variable `c`",
+        ),
+        (
+            "val make = () =>\n  var c = 0\n  () =>\n    c = c + 1\n    c\nval bump = make()\nval r = async(bump)\n",
+            "closure over the mutable variable `c`",
+        ),
+    ];
+    for (body, want) in cases {
+        let err = run_expect_err(&format!("{pre}{body}"));
+        assert!(err.contains(want) && (err.contains("another thread") || err.contains("async thunk captures")), "{body}\n{err}");
+    }
+    let ok = format!(
+        "{pre}val n = 4\nval tasks = [() => n, () => n + 1]\nval cfg = {{ \"job\": () => n * 2 }}\nval mk = () => () => n + 10\nprint(parallel(tasks))\nprint(await(go(cfg[\"job\"])))\nprint(await(async(mk())))\n"
+    );
+    assert_eq!(run(&ok), vec!["[4, 5]", "8", "14"]);
+
+    // A factory's internal closures do not make the function it returns shared state.
+    let internal_var = format!(
+        "{pre}val make = () =>\n  var acc = 0\n  [1, 2].for(x => acc = acc + x)\n  () => 42\nval f = make()\nval r = async(f)\nprint(await(r))\n"
+    );
+    let internal_var = internal_var.replace("import { map, range }", "import { for, map, range }");
+    assert_eq!(run(&internal_var), vec!["42"]);
+
+    // A local that shadows a renamed spawn import is an ordinary call.
+    let shadow = format!(
+        "{pre}val spawn = (f: () => Int32): Int32 => f()\nvar counter = 1\nprint(spawn(() => counter))\n"
+    );
+    assert_eq!(run(&shadow), vec!["1"]);
+}
+
+// `iterOf` over a recursive record field and a top-level `for` over a narrowed `fromJson` field read
+// valid memory and the right values (checked under ASan).
+#[test]
+fn test_iterof_recursive_field_and_toplevel_for_over_narrowed_field_737() {
+    let src = r##"import { print } from "std/io"
+import { iterOf, for } from "std/iter"
+import { length } from "std/array"
+import { fromJson } from "std/json"
+type Tree = { "v": Int32, "kids": Tree[] }
+val mk = (d: Int32): Tree => if d == 0 then { "v": 1, "kids": [] } else { "v": d, "kids": [mk(d - 1), mk(d - 1)] }
+val t = mk(3)
+var n = 0
+iterOf(t["kids"]).for(k => n = n + k["v"])
+print(n)
+val lenP = (a: Tree[]): Int32 => length(a)
+val j: AnyVal = { "v": 1, "kids": [{ "v": 2, "kids": [] }, { "v": 3, "kids": [] }] }
+val r = Tree.fromJson(j)
+if r is Tree then
+  for(r["kids"], k => print("${k["v"]} ${lenP(r["kids"])}"))
+"##;
+    let want = vec!["4", "2 2", "3 2"];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, want);
+    }
 }

@@ -8,10 +8,8 @@
 //   lin run examples/vulkan_game/main.lin --headless ...     scripted run + pixel checks, no display
 //
 // Run from the repository root: the libraries and shaders are found relative to it.
-import { print } from "std/io"
-import { args, exit } from "std/io"
+import { print, args, exit } from "std/io"
 import { range, reduce, while, for, every } from "std/iter"
-import { toFixed } from "std/math"
 import { parseOptions } from "./cli"
 import { Game, newGame, step, autopilot, gameOver } from "./game"
 import { Renderer, createRenderer, deviceName, presenting, savePng, destroyRenderer } from "./renderer"
@@ -19,7 +17,8 @@ import { Meshes, buildMeshes, drawGame } from "./scene"
 import { runChecks } from "./checks"
 import { setVideoDriver, initVideo, createWindow, setTitle, destroyWindow, shutdown, delay, newEventBuffer, pollQuit, keyboard, isDown, readInput, SCANCODE_ESCAPE } from "./sdl"
 
-// These blocks link the libraries into the binary; the wrappers above declare the same symbols.
+// The linker only collects libraries declared by the entry module, so these blocks link the
+// libraries that sdl.lin and renderer.lin bind.
 import foreign "examples/vulkan_game/libs/libSDL3.so"
   val SDL_Quit: () => Null
 import foreign "examples/vulkan_game/libs/libvkshim.so"
@@ -28,8 +27,11 @@ import foreign "examples/vulkan_game/libs/libvkshim.so"
 val WIDTH = 640
 val HEIGHT = 360
 val SHADERS = "examples/vulkan_game/shaders"
-val NO_VULKAN = 3
 val FRAME_MS: UInt32 = 16
+
+val EXIT_OK = 0
+val EXIT_CHECK_FAILED = 1
+val EXIT_NO_VULKAN = 3
 
 val title = (g: Game): String =>
   "Glowdrift - score ${g["score"]} - lives ${g["lives"]}"
@@ -37,7 +39,7 @@ val title = (g: Game): String =>
 // Scripted run: the autopilot plays `frames` fixed steps, then the last frame is checked and
 // optionally saved.
 val playHeadless = (r: Renderer, m: Meshes, frames: Int32, screenshot: String | Null): Int32 =>
-  val last = range(0, frames).reduce(newGame(), (g, i) =>
+  val last = range(0, frames).reduce(newGame(), (g, frame) =>
     val next = step(g, autopilot(g))
     drawGame(r, m, next)
     next
@@ -49,41 +51,41 @@ val playHeadless = (r: Renderer, m: Meshes, frames: Int32, screenshot: String | 
     print("screenshot ${screenshot}: ${savePng(r, screenshot)}")
   val checks = runChecks(r, last)
   checks.for(c => print("${if c["ok"] then "PASS" else "FAIL"} ${c["name"]} [${c["detail"]}]"))
-  if checks.every(c => c["ok"]) then 0 else 1
+  if checks.every(c => c["ok"]) then EXIT_OK else EXIT_CHECK_FAILED
 
 // Interactive loop until the window is closed or Escape is pressed.
-val playInteractive = (r: Renderer, m: Meshes, window: Ptr): Int32 =>
+val playInteractive = (r: Renderer, m: Meshes, window: Ptr | Null): Int32 =>
   val events = newEventBuffer()
   val keys = keyboard()
   var game = newGame()
-  var shownTitle = ""
+  var shownTitle: String | Null = null
   while(() =>
     val quit = pollQuit(events) || isDown(keys, SCANCODE_ESCAPE)
     if !quit then
       game = step(game, readInput(keys))
       drawGame(r, m, game)
-      if title(game) != shownTitle then
+      if window != null && title(game) != shownTitle then
         shownTitle = title(game)
-        setTitle(window, shownTitle)
+        setTitle(window, title(game))
       if !presenting(r) then delay(FRAME_MS)
     !quit
   )
   print("final score ${game["score"]}${if gameOver(game) then " (game over)" else ""}")
-  0
+  EXIT_OK
 
 val options = parseOptions(args())
 if options["headless"] then setVideoDriver("offscreen")
-val window = if initVideo() then createWindow("Glowdrift", WIDTH, HEIGHT) else 0
+val window = if initVideo() then createWindow("Glowdrift", WIDTH, HEIGHT) else null
 val renderer = createRenderer(window, WIDTH, HEIGHT, SHADERS)
 val meshes = if renderer == null then null else buildMeshes(renderer)
 val status = if renderer == null || meshes == null then
   print("Vulkan is unavailable on this machine")
-  NO_VULKAN
+  EXIT_NO_VULKAN
 else if options["headless"] then
   playHeadless(renderer, meshes, options["frames"], options["screenshot"])
 else
   playInteractive(renderer, meshes, window)
 if renderer != null then destroyRenderer(renderer)
-if window != 0 then destroyWindow(window)
+if window != null then destroyWindow(window)
 shutdown()
 exit(status)
