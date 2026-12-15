@@ -908,10 +908,14 @@ fn check_module_with_imports(
     let mut import_overloads: HashMap<(String, String), Vec<(Type, String)>> = HashMap::new();
     let mut import_module_tags: HashMap<String, String> = HashMap::new();
     let mut import_value_exports: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut import_shared_state: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for (path, imp_module) in imported_modules {
         let sig = ModuleSignature::from_module(imp_module);
         for name in &sig.value_exports {
             import_value_exports.insert((path.clone(), name.clone()));
+        }
+        for name in &imp_module.shared_state_exports {
+            import_shared_state.insert((path.clone(), name.clone()));
         }
         import_module_tags.insert(path.clone(), sig.module_tag.clone());
         for (name, ty) in sig.exports {
@@ -934,6 +938,7 @@ fn check_module_with_imports(
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
     checker.import_value_exports = import_value_exports;
+    checker.import_shared_state = import_shared_state;
     checker.stdlib_export_index = build_stdlib_export_index();
     checker.import_type_decls = import_type_decls;
     // Every import here is a fully-resolved `TypedModule`, so unknown-export validation is safe.
@@ -979,11 +984,15 @@ fn check_module_with_seeded_imports(
     let mut import_overloads: HashMap<(String, String), Vec<(Type, String)>> = HashMap::new();
     let mut import_module_tags: HashMap<String, String> = peer_tags.clone();
     let mut import_value_exports: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut import_shared_state: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     // Already-resolved (acyclic) imports first.
     for (path, imp_module) in imported_modules {
         let sig = ModuleSignature::from_module(imp_module);
         for name in &sig.value_exports {
             import_value_exports.insert((path.clone(), name.clone()));
+        }
+        for name in &imp_module.shared_state_exports {
+            import_shared_state.insert((path.clone(), name.clone()));
         }
         import_module_tags.insert(path.clone(), sig.module_tag.clone());
         for (name, ty) in sig.exports {
@@ -1018,6 +1027,7 @@ fn check_module_with_seeded_imports(
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
     checker.import_value_exports = import_value_exports;
+    checker.import_shared_state = import_shared_state;
     checker.stdlib_export_index = build_stdlib_export_index();
     checker.import_type_decls = import_type_decls;
     // Only the acyclic deps (`imported_modules`) are fully resolved. The seeded SCC peers carry

@@ -28,6 +28,9 @@ struct Hazard {
     name: String,
     ty: Type,
     is_var: bool,
+    /// The import path when the binding is another module's export that touches that module's
+    /// shared state (`TypedModule::shared_state_exports`).
+    imported_from: Option<String>,
 }
 
 /// `(module, export)` pairs whose arguments run on another thread, and which of their arguments.
@@ -208,7 +211,10 @@ impl Walk<'_> {
             // A `val` read narrowed to a shareable type (`if re is Error then .. else isMatch(re, ..)`
             // over a `Regex | Error` global) touches no shared refcount.
             let narrowed_shareable = matches!(e, TypedExpr::LocalGet { ty, .. } if immutable_shareable(ty))
-                && self.hazards.get(slot).is_some_and(|h| !h.is_var);
+                && self
+                    .hazards
+                    .get(slot)
+                    .is_some_and(|h| !h.is_var && h.imported_from.is_none());
             if self.hazards.contains_key(slot) && !narrowed_shareable {
                 return Some((*slot, via.clone()));
             }
@@ -239,11 +245,11 @@ impl Checker {
     pub(super) fn check_thread_global_access(&mut self, stmts: &[TypedStmt]) {
         // slot -> (thunk argument indices, whether ADR-042's call-site check already reports a
         // module-level `var` named directly in the thunk: `async` only).
-        let mut spawn_slots: HashMap<usize, (&'static [usize], bool)> = HashMap::new();
+        let mut spawn_slots: HashMap<usize, (&'static [usize], bool, bool)> = HashMap::new();
         let mut frozen_slots: HashSet<usize> = HashSet::new();
         for (slot, name) in &self.intrinsic_slots {
             if let Some(a) = intrinsic_thunk_args(name) {
-                spawn_slots.insert(*slot, (a, name == "lin_async"));
+                spawn_slots.insert(*slot, (a, name == "lin_async", false));
             }
             if name == "lin_freeze" {
                 frozen_slots.insert(*slot);
@@ -253,16 +259,17 @@ impl Checker {
             if let TypedStmt::Import { path, bindings, .. } = s {
                 for b in bindings {
                     if let Some(a) = spawn_thunk_args(path, &b.name) {
-                        spawn_slots.insert(b.slot, (a, path == "std/async" && b.name == "async"));
+                        spawn_slots
+                            .insert(b.slot, (a, path == "std/async" && b.name == "async", false));
+                    }
+                    if path == "std/stream" && b.name == "promise" {
+                        spawn_slots.insert(b.slot, (&[0], false, true));
                     }
                     if path == "std/async" && b.name == "frozen" {
                         frozen_slots.insert(b.slot);
                     }
                 }
             }
-        }
-        if spawn_slots.is_empty() {
-            return;
         }
         let is_frozen = |v: &TypedExpr| {
             matches!(strip_coerce(v), TypedExpr::Call { func, .. }
@@ -292,6 +299,7 @@ impl Checker {
                                     name,
                                     ty: ty.clone(),
                                     is_var: false,
+                                    imported_from: None,
                                 },
                             );
                         }
@@ -305,6 +313,7 @@ impl Checker {
                             name,
                             ty: ty.clone(),
                             is_var: true,
+                            imported_from: None,
                         },
                     );
                 }
@@ -324,6 +333,7 @@ impl Checker {
                                         name: name.clone(),
                                         ty: ty.clone(),
                                         is_var: false,
+                                        imported_from: None,
                                     },
                                 );
                             }
@@ -335,6 +345,7 @@ impl Checker {
                                     name: "...rest".to_string(),
                                     ty: obj_ty.clone(),
                                     is_var: false,
+                                    imported_from: None,
                                 },
                             );
                         }
@@ -356,6 +367,7 @@ impl Checker {
                                         name: format!("element of slot {slot}"),
                                         ty: ty.clone(),
                                         is_var: false,
+                                        imported_from: None,
                                     },
                                 );
                             }
@@ -367,6 +379,7 @@ impl Checker {
                                     name: "...rest".to_string(),
                                     ty: Type::Array(Box::new(elem_ty.clone())),
                                     is_var: false,
+                                    imported_from: None,
                                 },
                             );
                         }
@@ -375,23 +388,164 @@ impl Checker {
                 _ => {}
             }
         }
-        if hazards.is_empty() {
+        for s in stmts {
+            if let TypedStmt::Import { path, bindings, .. } = s {
+                for b in bindings {
+                    // Only imported functions: an imported aggregate `val` named in a thunk is not
+                    // rejected (the imported-val worker tests share one on purpose).
+                    if matches!(b.ty, Type::Function { .. })
+                        && self
+                            .import_shared_state
+                            .contains(&(path.clone(), b.name.clone()))
+                    {
+                        hazards.insert(
+                            b.slot,
+                            Hazard {
+                                name: b.name.clone(),
+                                ty: b.ty.clone(),
+                                is_var: false,
+                                imported_from: Some(path.clone()),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        // Function literals bound by a `val` anywhere inside the module's functions, so a thunk
+        // bound to a local `val` and then handed to a spawn is followed to its body.
+        fn local_fns<'e>(e: &'e TypedExpr, out: &mut HashMap<usize, (String, &'e TypedExpr)>) {
+            if let TypedExpr::Block { stmts, .. } = e {
+                for s in stmts {
+                    if let TypedStmt::Val {
+                        slot, name, value, ..
+                    } = s
+                    {
+                        if let f @ TypedExpr::Function { .. } = strip_coerce(value) {
+                            out.insert(*slot, (name.clone().unwrap_or_else(|| "_".to_string()), f));
+                        }
+                    }
+                }
+            }
+            for_each_child(e, &mut |c| local_fns(c, out));
+        }
+        // `val` initialisers of stream type, so a pipeline built in steps is followed to its stages.
+        fn stream_vals<'e>(e: &'e TypedExpr, out: &mut HashMap<usize, &'e TypedExpr>) {
+            if let TypedExpr::Block { stmts, .. } = e {
+                for s in stmts {
+                    if let TypedStmt::Val {
+                        slot,
+                        value,
+                        ty: Type::Stream(_),
+                        ..
+                    } = s
+                    {
+                        out.insert(*slot, value);
+                    }
+                }
+            }
+            for_each_child(e, &mut |c| stream_vals(c, out));
+        }
+        let mut stream_vals_map: HashMap<usize, &TypedExpr> = HashMap::new();
+        for s in stmts {
+            match s {
+                TypedStmt::Val {
+                    slot,
+                    value,
+                    ty: Type::Stream(_),
+                    ..
+                } => {
+                    stream_vals_map.insert(*slot, value);
+                }
+                _ => {}
+            }
+            match s {
+                TypedStmt::Val { value, .. }
+                | TypedStmt::Var { value, .. }
+                | TypedStmt::Destructure { value, .. }
+                | TypedStmt::ArrayDestructure { value, .. } => {
+                    stream_vals(value, &mut stream_vals_map)
+                }
+                TypedStmt::Expr(e) => stream_vals(e, &mut stream_vals_map),
+                _ => {}
+            }
+        }
+        let stream_vals = stream_vals_map;
+        for s in stmts {
+            match s {
+                TypedStmt::Val { value, .. }
+                | TypedStmt::Var { value, .. }
+                | TypedStmt::Destructure { value, .. }
+                | TypedStmt::ArrayDestructure { value, .. } => local_fns(value, &mut fns),
+                TypedStmt::Expr(e) => local_fns(e, &mut fns),
+                _ => {}
+            }
+        }
+        // Only a module-level `var` (and what reaches one, through other modules too) is exported as
+        // shared state: another module reading this module's aggregate `val` from threads is allowed.
+        let var_hazards: HashMap<usize, Hazard> = hazards
+            .iter()
+            .filter(|(_, h)| h.is_var || h.imported_from.is_some())
+            .map(|(k, h)| {
+                (
+                    *k,
+                    Hazard {
+                        name: h.name.clone(),
+                        ty: h.ty.clone(),
+                        is_var: h.is_var,
+                        imported_from: h.imported_from.clone(),
+                    },
+                )
+            })
+            .collect();
+        // What other modules may not touch from a thread: this module's hazardous bindings, and the
+        // functions that reach one.
+        for s in stmts {
+            let (slot, name) = match s {
+                TypedStmt::Val {
+                    slot,
+                    name: Some(n),
+                    ..
+                }
+                | TypedStmt::Var {
+                    slot,
+                    name: Some(n),
+                    ..
+                } => (*slot, n),
+                _ => continue,
+            };
+            let hit = if hazards.get(&slot).is_some_and(|h| h.is_var) {
+                true
+            } else if let Some((_, f)) = fns.get(&slot) {
+                let mut walk = Walk {
+                    hazards: &var_hazards,
+                    fns: &fns,
+                    visited: HashSet::new(),
+                };
+                walk.find(f, &mut Vec::new()).is_some()
+            } else {
+                false
+            };
+            if hit {
+                self.shared_state_exports.insert(name.clone());
+            }
+        }
+        if spawn_slots.is_empty() || hazards.is_empty() {
             return;
         }
         // Every spawn call in the module, with the thunk arguments that run on the other thread.
-        type Sites<'e> = Vec<(Span, &'e TypedExpr, bool)>;
+        type Sites<'e> = Vec<(Span, &'e TypedExpr, bool, bool)>;
         let mut sites: Sites<'_> = Vec::new();
         fn collect<'e>(
             e: &'e TypedExpr,
-            spawn: &HashMap<usize, (&'static [usize], bool)>,
+            spawn: &HashMap<usize, (&'static [usize], bool, bool)>,
             out: &mut Sites<'e>,
         ) {
             if let TypedExpr::Call { func, args, .. } = e {
                 if let TypedExpr::LocalGet { slot, .. } = func.as_ref() {
-                    if let Some((idx, adr022)) = spawn.get(slot) {
+                    if let Some((idx, adr022, pipeline)) = spawn.get(slot) {
                         for &i in *idx {
                             if let Some(a) = args.get(i) {
-                                out.push((a.span(), a, *adr022));
+                                out.push((a.span(), a, *adr022, *pipeline));
                             }
                         }
                     }
@@ -412,7 +566,7 @@ impl Checker {
             }
         }
         let mut reported: HashSet<(u32, u32, usize)> = HashSet::new();
-        for (span, arg, adr022) in sites {
+        for (span, arg, adr022, pipeline) in sites {
             // The code that runs on the other thread: a function literal's body, a module function
             // named as the thunk, or each of those in an array literal (`parallel([...])`). Any other
             // argument expression runs on the CALLING thread to produce the function value.
@@ -423,13 +577,38 @@ impl Checker {
                 }
             }
             let mut thunks: Vec<&TypedExpr> = Vec::new();
-            match strip_coerce(arg) {
-                TypedExpr::MakeArray { elements, .. } => {
-                    for el in elements {
-                        push_thunk(el, &mut thunks);
+            if pipeline {
+                // `promise` drives the whole stream pipeline on a worker: every stage function
+                // runs there, including those of a pipeline bound to a `val` first.
+                fn stage_fns<'e>(
+                    e: &'e TypedExpr,
+                    vals: &HashMap<usize, &'e TypedExpr>,
+                    seen: &mut HashSet<usize>,
+                    out: &mut Vec<&'e TypedExpr>,
+                ) {
+                    match strip_coerce(e) {
+                        f @ TypedExpr::Function { .. } => out.push(f),
+                        l @ TypedExpr::LocalGet { slot, .. } => {
+                            if seen.insert(*slot) {
+                                match vals.get(slot) {
+                                    Some(init) => stage_fns(init, vals, seen, out),
+                                    None => out.push(l),
+                                }
+                            }
+                        }
+                        other => for_each_child(other, &mut |c| stage_fns(c, vals, seen, out)),
                     }
                 }
-                other => push_thunk(other, &mut thunks),
+                stage_fns(arg, &stream_vals, &mut HashSet::new(), &mut thunks);
+            } else {
+                match strip_coerce(arg) {
+                    TypedExpr::MakeArray { elements, .. } => {
+                        for el in elements {
+                            push_thunk(el, &mut thunks);
+                        }
+                    }
+                    other => push_thunk(other, &mut thunks),
+                }
             }
             for t in thunks {
                 // A module-level value passed as the argument (`parallel(tasks)`) is read on the
@@ -462,7 +641,12 @@ impl Checker {
                 } else {
                     format!(" (through `{}`)", via.join("` -> `"))
                 };
-                let (what, help) = if h.is_var {
+                let (what, help) = if let Some(from) = &h.imported_from {
+                    (
+                        format!("`{}` imported from \"{}\"", h.name, from),
+                        "that module reaches state it shares between threads (a module-level `var`); call it before spawning and pass the result in, or keep the state in a `Shared` box (`shared`/`withLock` from std/async) or `frozen(...)` in the module that owns it".to_string(),
+                    )
+                } else if h.is_var {
                     (
                         format!("module-level `var {}`", h.name),
                         "a module-level `var` is one global every thread shares; keep the state in a `Shared` box (`shared`/`withLock` from std/async), or return the result from the thunk and update the `var` on this thread".to_string(),

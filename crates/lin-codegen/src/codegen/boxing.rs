@@ -514,7 +514,8 @@ impl<'ctx> Codegen<'ctx> {
             Type::Float32 => (9, Some(TAG_FLOAT32)),
             Type::Float64 => (9, Some(TAG_FLOAT64)),
             Type::Bool => (10, Some(TAG_BOOL)),
-            Type::Str | Type::StrLit(_) => (11, Some(TAG_STR)),
+            Type::Str => (11, Some(TAG_STR)),
+            Type::StrLit(_) => (16, None),
             Type::Array(_) | Type::FixedArray(_) => (12, Some(TAG_ARRAY)),
             // A map with a type-variable key is the tag-aware `keys`/`values`/`entries` bridge
             // (ADR-026): a non-object reads as empty there, so it is not a kind error.
@@ -610,9 +611,16 @@ impl<'ctx> Codegen<'ctx> {
             }
         };
         let name = self.compile_string_lit(&to_ty.to_string());
+        let lit_val = match to_ty {
+            Type::StrLit(s) => {
+                let lit_ptr = self.compile_string_lit(s).into_pointer_value();
+                self.builder.build_ptr_to_int(lit_ptr, i64_ty, "av_strlit").unwrap()
+            }
+            _ => i64_ty.const_int(lit as u64, true),
+        };
         self.builder.call(
             f,
-            &[val.into(), i32_ty.const_int(expect as u64, false).into(), i64_ty.const_int(lit as u64, true).into(), name.into()],
+            &[val.into(), i32_ty.const_int(expect as u64, false).into(), lit_val.into(), name.into()],
             "",
         );
         self.builder.unconditional_branch(ok_bb);

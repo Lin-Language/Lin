@@ -4374,3 +4374,64 @@ print("${{label}}${{local()}}")
         assert_eq!(asan, out);
     }
 }
+
+#[test]
+fn test_thread_thunks_reject_local_val_thunk_and_cross_module_state_788() {
+    let proj = TempProject::new(
+        "thread_xmod_788",
+        &[
+            (
+                "state.lin",
+                "export var hits = 0\n\
+                       export val bump = (): Int32 =>\n  hits = hits + 1\n  hits\n\
+                       export val table: Int32[] = [1, 2, 3]\n\
+                       export val pure = (n: Int32): Int32 => n + 1\n",
+            ),
+            (
+                "mid.lin",
+                "import { bump } from \"./state\"\n\
+                     export val viaMid = (): Int32 => bump() + 1\n",
+            ),
+        ],
+    );
+    let head = format!(
+        "import {{ print }} from \"std/io\"\nimport {{ async, await }} from \"std/async\"\nimport {{ length }} from \"std/array\"\nimport {{ bump, table, pure }} from \"{}\"\nimport {{ viaMid }} from \"{}\"\nvar counter = 0\n",
+        proj.path("state"),
+        proj.path("mid")
+    );
+    let cases = [
+        ("val f = (): Null =>\n  val t = () => counter + 1\n  print(await(async(t)))\n  null\nf()\n", "module-level `var counter`"),
+        ("val p = async(() => bump())\nprint(await(p))\n", "imported from"),
+        ("val p = async(() => viaMid())\nprint(await(p))\n", "imported from"),
+    ];
+    for (body, want) in cases {
+        let err = run_expect_err(&format!("{head}{body}"));
+        assert!(
+            err.contains("runs on another thread") && err.contains(want),
+            "{body}\n{err}"
+        );
+    }
+    let out = run(&format!(
+        "{head}val p = async(() => pure(1))\nprint(await(p))\n"
+    ));
+    assert_eq!(out, vec!["2"]);
+}
+
+#[test]
+fn test_thread_thunks_reject_stream_pipeline_stage_state_788() {
+    let head = "import { print } from \"std/io\"\nimport { await } from \"std/async\"\nimport { readStream, lines, promise } from \"std/stream\"\nimport { map } from \"std/iter\"\nvar counter = 0\nval table: Int32[] = [1, 2]\nval offset = 3\n";
+    let cases = [
+        "val p = readStream(\"/dev/null\").lines().map(l => counter + 1).promise()\nprint(await(p))\n",
+        "val s = readStream(\"/dev/null\").lines().map(l => counter + 1)\nval p = s.promise()\nprint(await(p))\n",
+        "val bump = (l: String): Int32 => counter + 1\nval p = readStream(\"/dev/null\").lines().map(bump).promise()\nprint(await(p))\n",
+    ];
+    for body in cases {
+        let err = run_expect_err(&format!("{head}{body}"));
+        assert!(
+            err.contains("runs on another thread") && err.contains("module-level `var counter`"),
+            "{body}\n{err}"
+        );
+    }
+    let out = run(&format!("{head}val p = readStream(\"/dev/null\").lines().map(l => offset + 1).promise()\nprint(await(p))\n"));
+    assert_eq!(out, vec!["null"]);
+}

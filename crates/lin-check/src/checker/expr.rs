@@ -262,6 +262,53 @@ impl Checker {
         }
     }
 
+    /// The one record member of a union target that a record literal's constant fields select: every
+    /// literal-typed field of the member (`"k": "a"`) is written in the literal with that value. `None`
+    /// when no member, or more than one, matches, or when the union has a dynamic member.
+    fn discriminated_member_shape(
+        &self,
+        target: &Type,
+        fields: &[(String, TypedExpr)],
+    ) -> Option<Type> {
+        let Type::Union(members) = target else {
+            return None;
+        };
+        if members
+            .iter()
+            .any(|m| crate::compat::mentions_anyval_or_typevar(m, Some(&self.env)))
+        {
+            return None;
+        }
+        let mut found: Option<Type> = None;
+        for m in members {
+            let Some(shape) = self.literal_target_shape(m, true, 0) else {
+                continue;
+            };
+            let Type::Object { fields: mf, .. } = &shape else {
+                continue;
+            };
+            let selected = mf.iter().all(|(k, slot)| match slot {
+                Type::StrLit(want) => fields.iter().any(|(fk, fv)| {
+                    fk == k && matches!(fv, TypedExpr::StringLit(got, _, _) if got == want)
+                }),
+                Type::IntLit(want) => fields.iter().any(|(fk, fv)| {
+                    fk == k && matches!(fv, TypedExpr::IntLit(got, _, _) if got == want)
+                }),
+                _ => true,
+            });
+            let has_literal_field = mf
+                .values()
+                .any(|t| matches!(t, Type::StrLit(_) | Type::IntLit(_)));
+            if selected && has_literal_field {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(shape);
+            }
+        }
+        found
+    }
+
     fn coerce_literal_part(&self, v: TypedExpr, slot: &Type, depth: usize) -> TypedExpr {
         let vty = v.ty();
         let dynamic = vty.is_any_val() || matches!(&vty, Type::Union(ms) if ms.iter().any(|m| m.is_any_val()));
@@ -290,7 +337,9 @@ impl Checker {
         }
         match typed {
             TypedExpr::MakeObject { fields, spreads, computed_fields, order, ty, span } => {
-                let shape = self.literal_target_shape(target, true, 0);
+                let shape = self
+                    .literal_target_shape(target, true, 0)
+                    .or_else(|| self.discriminated_member_shape(target, &fields));
                 let (field_slot, value_slot): (Option<&indexmap::IndexMap<String, Type>>, Option<&Type>) = match &shape {
                     Some(Type::Object { fields: tf, .. }) => (Some(tf), None),
                     Some(Type::Map { value, .. }) => (None, Some(&**value)),
@@ -2335,6 +2384,7 @@ impl Checker {
         self.consumed_streams.extend(consumed_then);
         let then_ty = typed_then.ty();
         let else_ty = typed_else.ty();
+        self.reject_function_branch_crossing(&[then_ty.clone(), else_ty.clone()], span)?;
         // Path-11: snapshot branch lambda sets BEFORE the merge so a function-typed `if` whose arms
         // are distinct lambdas (`if c then f else g`) yields a 2-set rather than aliasing onto
         // whichever branch the structural collapse picks (PartialEq ignores `lset`).
@@ -2373,6 +2423,37 @@ impl Checker {
     ///
     /// Lambda-set stamping (`Path-11`) is applied by the caller AFTER this function so it can
     /// snapshot the branch sets before they are consumed by the merge.
+    /// Function-valued branches of one `if`/`match` are joined into a single function type, and a function
+    /// value is not wrapped: branches whose signatures differ by an `AnyVal` crossing (`(Int32) => AnyVal`
+    /// against `(Int32) => Int32`) would be called through the wrong representation (#552).
+    pub(crate) fn reject_function_branch_crossing(
+        &self,
+        branches: &[Type],
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if self.lenient_json {
+            return Ok(());
+        }
+        for (i, a) in branches.iter().enumerate() {
+            for (j, b) in branches.iter().enumerate() {
+                if i != j
+                    && crate::compat::function_signature_anyval_crossing(a, b, Some(&self.env))
+                {
+                    return Err(Diagnostic::error(
+                        span,
+                        format!(
+                            "branches have function types that differ by an `AnyVal` crossing: `{a}` and `{b}`"
+                        ),
+                    )
+                    .with_help(
+                        "a function value is not converted, so give the branches one signature (annotate the lambda's parameter and return types)",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn join_branch_types(&self, then_ty: Type, else_ty: Type) -> Type {
         // TypeVar ids ≥ 9001 are quantified generic params; the AnyVal wildcard is u32::MAX.
         const GENERIC_TV_BASE: u32 = 9000;
@@ -2664,9 +2745,9 @@ impl Checker {
     /// (`TypeVar(u32::MAX)`, the top/dynamic type) is accepted where any structured type is
     /// expected: `AnyVal` is accept-any in this checked-arm position, so a function declared to
     /// return `R` may yield an `AnyVal` value from one arm and a concrete `R`-shaped object from
-    /// another. This is the bidirectional-push counterpart to the union-vs-declared-object bug;
-    /// it deliberately does NOT relax `is_compatible_env` (ADR-030 still rejects a direct
-    /// `val p: Person = jsonValue` decode).
+    /// another, and an `is R` test keeps its value statically `AnyVal`. The record kind is checked at
+    /// run time at the crossing; the fields are not. It deliberately does NOT relax `is_compatible_env`
+    /// (ADR-030 still rejects a direct `val p: Person = jsonValue` decode).
     pub(crate) fn check_branch_against(&mut self, body: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
         // First try the bidirectional refinement path (object/string-literal/nested if/match).
         let typed = self.check_expr_branch_inner(body, expected)?;
@@ -2844,6 +2925,7 @@ impl Checker {
             typed_arms.push(typed_arm);
         }
         self.consumed_streams = consumed_union;
+        self.reject_function_branch_crossing(&arm_types, span)?;
         let result_type = if arm_types.is_empty() { Type::Never } else { unify_types(&drop_empty_array_arms(&arm_types)) };
         // Path-11: a function-typed match (arms returning distinct lambdas) carries the JOIN of the
         // arms' inhabitant sets, since `unify_types`/PartialEq ignore `lset`.
@@ -4019,7 +4101,10 @@ impl Checker {
                 }
                 if let TypedExpr::StringLit(ref key_str, _, _) = typed_key {
                     if let Some(field_ty) = fields.get(key_str) {
-                        self.check_expr(value, field_ty)?
+                        {
+                            let v = self.check_expr(value, field_ty)?;
+                            self.coerce_literal_part(v, field_ty, 0)
+                        }
                     } else {
                         self.infer_expr(value)?
                     }
@@ -4042,13 +4127,22 @@ impl Checker {
                         format!("a `{}` is keyed by `{}`, but the key is `{}`", obj_ty, map_key_ty, key_ty),
                     ));
                 }
-                self.check_expr(value, val_ty)?
+                {
+                    let v = self.check_expr(value, val_ty)?;
+                    self.coerce_literal_part(v, val_ty, 0)
+                }
             }
-            Type::Array(elem) => self.check_expr(value, elem)?,
+            Type::Array(elem) => {
+                let v = self.check_expr(value, elem)?;
+                self.coerce_literal_part(v, elem, 0)
+            }
             Type::FixedArray(elems) => {
                 if let TypedExpr::IntLit(idx, _, _) = typed_key {
                     if let Some(elem_ty) = elems.get(idx as usize) {
-                        self.check_expr(value, elem_ty)?
+                        {
+                            let v = self.check_expr(value, elem_ty)?;
+                            self.coerce_literal_part(v, elem_ty, 0)
+                        }
                     } else {
                         self.infer_expr(value)?
                     }

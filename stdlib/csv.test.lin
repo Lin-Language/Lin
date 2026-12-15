@@ -1,3 +1,4 @@
+import { pid } from "std/process"
 import { expect, toBe, test, suite, run } from "std/test"
 import { parse, parseWithHeader, stringify, stringifyRecords, rows as csvRows, recordRows } from "std/csv"
 import { toString, contains } from "std/string"
@@ -272,41 +273,44 @@ val s = suite("std/csv", [
   // ── streaming ─────────────────────────────────────────────────────────────
   test("rows streams a multi-line quoted field as one row", () =>
     writeFile(
-      "/tmp/lin_csv_test_multiline.csv",
+      "/tmp/lin_csv_test_multiline.${pid()}.csv",
       "id,note\n1,\"line one\nline two\"\n2,plain\n"
     )
     [
-      expect(streamRowsStr("/tmp/lin_csv_test_multiline.csv")).toBe(
+      expect(streamRowsStr("/tmp/lin_csv_test_multiline.${pid()}.csv")).toBe(
         "[\"id\", \"note\"] :: [\"1\", \"line one\nline two\"] :: [\"2\", \"plain\"]"
       )
     ]
   ),
 
   test("recordRows keys streamed rows by the header", () =>
-    writeFile("/tmp/lin_csv_test_rec.csv", "id,note\n1,\"line one\nline two\"\n2,plain\n")
+    writeFile(
+      "/tmp/lin_csv_test_rec.${pid()}.csv",
+      "id,note\n1,\"line one\nline two\"\n2,plain\n"
+    )
     [
-      expect(streamRecordsStr("/tmp/lin_csv_test_rec.csv")).toBe("line one\nline two :: plain")
+      expect(streamRecordsStr("/tmp/lin_csv_test_rec.${pid()}.csv")).toBe("line one\nline two :: plain")
     ]
   ),
 
   test("recordRows applies the header to every row across a 3-row stream", () =>
-    writeFile("/tmp/lin_csv_test_rec3.csv", "name,age\nAda,36\nBob,42\nCleo,7\n")
+    writeFile("/tmp/lin_csv_test_rec3.${pid()}.csv", "name,age\nAda,36\nBob,42\nCleo,7\n")
     [
-      expect(streamRecordsPairs("/tmp/lin_csv_test_rec3.csv")).toBe("Ada=36 :: Bob=42 :: Cleo=7")
+      expect(streamRecordsPairs("/tmp/lin_csv_test_rec3.${pid()}.csv")).toBe("Ada=36 :: Bob=42 :: Cleo=7")
     ]
   ),
 
   test("rows surfaces an unterminated quote as a terminal Error", () =>
-    writeFile("/tmp/lin_csv_test_bad.csv", "a,\"oops\n")
+    writeFile("/tmp/lin_csv_test_bad.${pid()}.csv", "a,\"oops\n")
     [
-      expect(streamErr("/tmp/lin_csv_test_bad.csv")).toBe("ERR")
+      expect(streamErr("/tmp/lin_csv_test_bad.${pid()}.csv")).toBe("ERR")
     ]
   ),
 
   test("recordRows columns projection materializes ONLY the named columns", () =>
-    writeFile("/tmp/lin_csv_test_proj.csv", "a,b,c,d\n1,2,3,4\n5,6,7,8\n")
+    writeFile("/tmp/lin_csv_test_proj.${pid()}.csv", "a,b,c,d\n1,2,3,4\n5,6,7,8\n")
     [
-      expect(streamProjected("/tmp/lin_csv_test_proj.csv")).toBe("a=1 b=ABSENT c=3 :: a=5 b=ABSENT c=7")
+      expect(streamProjected("/tmp/lin_csv_test_proj.${pid()}.csv")).toBe("a=1 b=ABSENT c=3 :: a=5 b=ABSENT c=7")
     ]
   ),
 

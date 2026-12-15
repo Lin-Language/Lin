@@ -3418,3 +3418,167 @@ print(apply(x => match toAny("5")
 "#);
     assert_eq!(ok, vec!["2", "2", "0"]);
 }
+
+const ANYVAL_CROSSING_HEAD: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+"#;
+
+// #552: function values in `if` / `match` branches that differ by an `AnyVal` crossing are rejected.
+#[test]
+fn test_function_branches_with_anyval_crossing_are_rejected_552() {
+    let err = run_expect_err(&format!(
+        r#"{ANYVAL_CROSSING_HEAD}val j: AnyVal = {{ "a": 1 }}
+val g = (x: Int32): AnyVal => "s"
+val h: (Int32) => Int32 = if j["a"] == 1 then g else (x: Int32) => x
+print(toString(h(2) * 3))
+"#
+    ));
+    assert!(err.contains("differ by an `AnyVal` crossing"), "{err}");
+    let err = run_expect_err(&format!(
+        r#"{ANYVAL_CROSSING_HEAD}val j: AnyVal = {{ "a": 1 }}
+val g = (x: Int32): AnyVal => "s"
+val f = (x: Int32): Int32 => x
+val h = match j["a"]
+  is Int32 => g
+  else => f
+print(toString(h(2)))
+"#
+    ));
+    assert!(err.contains("differ by an `AnyVal` crossing"), "{err}");
+    let ok = run(&format!(
+        r#"{ANYVAL_CROSSING_HEAD}val a = (x: Int32): Int32 => x + 1
+val b = (x: Int32): Int32 => x * 2
+val h = if true then a else b
+print(toString(h(5)))
+"#
+    ));
+    assert_eq!(ok, vec!["6"]);
+}
+
+// #552: a string-literal field type accepts only that string, not any String, from an `AnyVal`.
+#[test]
+fn test_anyval_into_string_literal_field_checks_the_value_552() {
+    let src = |t: &str| {
+        format!(
+            r#"{ANYVAL_CROSSING_HEAD}type C = {{ "kind": "circle" }}
+val j: AnyVal = {{ "t": "{t}" }}
+val c: C = {{ "kind": j["t"] }}
+print(c["kind"])
+"#
+        )
+    };
+    let err = run_expect_err(&src("ok"));
+    assert!(
+        err.contains("an AnyVal value used as \"circle\" is the string \"ok\""),
+        "{err}"
+    );
+    assert_eq!(run(&src("circle")), vec!["circle"]);
+}
+
+// #552: assigning an `AnyVal` into a record field or array element is a checked unbox into the slot's type.
+#[test]
+fn test_anyval_assigned_into_field_or_element_is_checked_552() {
+    let field = |v: &str| {
+        format!(
+            r#"{ANYVAL_CROSSING_HEAD}type P = {{ "x": Int32 }}
+val j: AnyVal = {{ "a": {v} }}
+val p: P = {{ "x": 1 }}
+p["x"] = j["a"]
+val xs: Int32[] = [1, 2]
+xs[1] = j["a"]
+val m: {{ String: Int32 }} = {{ "k": 1 }}
+m["k"] = j["a"]
+print(toString(p["x"] + xs[1] + m["k"]))
+"#
+        )
+    };
+    for bad in ["\"s\"", "null"] {
+        let err = run_expect_err(&field(bad));
+        assert!(
+            err.contains("an AnyVal value used as Int32"),
+            "{bad}: {err}"
+        );
+    }
+    let ok = field("7");
+    assert_eq!(run(&ok), vec!["21"]);
+    assert_eq!(run_rc_exact(&ok), vec!["21"]);
+    if let Some(asan) = run_asan_case_full(&ok, None, true, true, false) {
+        assert_eq!(asan, vec!["21"]);
+    }
+}
+
+// #552: bitwise and shift operators on an `AnyVal` compute on a checked integer; `~` no longer crashes the compiler.
+#[test]
+fn test_bitwise_on_anyval_is_checked_552() {
+    let ok = format!(
+        r#"{ANYVAL_CROSSING_HEAD}val j: AnyVal = {{ "a": 12, "b": 10 }}
+print(toString(j["a"] << 1))
+print(toString(j["a"] >> 2))
+print(toString(j["a"] & j["b"]))
+print(toString(j["a"] | j["b"]))
+print(toString(j["a"] ^ j["b"]))
+print(toString(j["a"] & 6))
+print(toString(~j["b"]))
+"#
+    );
+    assert_eq!(run(&ok), vec!["24", "3", "8", "14", "6", "4", "-11"]);
+    for op in ["j[\"s\"] << 1", "~j[\"s\"]", "j[\"s\"] & 3", "3 | j[\"s\"]"] {
+        let err = run_expect_err(&format!(
+            "{ANYVAL_CROSSING_HEAD}val j: AnyVal = {{ \"s\": \"str\" }}\nprint(toString({op}))\n"
+        ));
+        assert!(
+            err.contains("an AnyVal value used as Int32 is String"),
+            "{op}: {err}"
+        );
+    }
+}
+
+// #552: a record literal's constant fields pick the member of a record union its `AnyVal` fields convert to.
+#[test]
+fn test_anyval_field_in_union_of_records_literal_is_checked_552() {
+    let src = |v: &str| {
+        format!(
+            r#"{ANYVAL_CROSSING_HEAD}type A = {{ "k": "a", "x": Int32 }}
+type B = {{ "k": "b", "y": String }}
+val j: AnyVal = {{ "v": {v} }}
+val s: A | B = {{ "k": "a", "x": j["v"] }}
+match s
+  is A => print(toString(s["x"] + 1))
+  else => print("b")
+"#
+        )
+    };
+    let err = run_expect_err(&src("\"str\""));
+    assert!(
+        err.contains("an AnyVal value used as Int32 is String"),
+        "{err}"
+    );
+    assert_eq!(run(&src("41")), vec!["42"]);
+}
+
+// #552: a closure declared to return an array checks its `AnyVal` body's kind; a record or map return is a compile error.
+#[test]
+fn test_closure_container_return_over_anyval_body_552() {
+    let src = |ret: &str, v: &str| {
+        format!(
+            r#"{ANYVAL_CROSSING_HEAD}import {{ length }} from "std/array"
+val j: AnyVal = {{ "a": {v} }}
+val v = j["a"]
+val k = (): {ret} => v
+print(toString(length(k())))
+"#
+        )
+    };
+    for ret in ["Int32[]", "Boolean[]", "String[]"] {
+        let err = run_expect_err(&src(ret, "\"str\""));
+        assert!(
+            err.contains(&format!("an AnyVal value used as {ret} is String")),
+            "{ret}: {err}"
+        );
+    }
+    assert_eq!(run(&src("Int32[]", "[5]")), vec!["1"]);
+    for ret in ["{ \"x\": Int32 }", "{ String: Int32 }"] {
+        let err = run_expect_err(&src(ret, "{ \"x\": 1 }"));
+        assert!(err.contains("got AnyVal"), "{ret}: {err}");
+    }
+}

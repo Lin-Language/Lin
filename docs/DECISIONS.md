@@ -128,11 +128,11 @@ function type: a `(Int32) => AnyVal` (or a lambda whose body is `AnyVal`) is not
 receiving API with the `AnyVal` signature it accepts. A lambda written directly against a concrete return type is
 checked by the runtime unbox of its body instead.
 
+**Also checked (#552).** A string-literal field type (`"kind": "circle"`) accepts only that string from an `AnyVal`, not any `String`. Writing an `AnyVal` into a record field, map value or array element is a checked unbox into the slot's type. A record literal written against a union of records converts its `AnyVal` fields against the member its constant fields select. A closure declared to return an array checks the body's kind (a record or map return over an `AnyVal` body is a compile error, as for a binding). `&`, `|`, `^`, `<<`, `>>` and `~` on an `AnyVal` operand compute on a checked integer. Function-valued `if`/`match` branches that differ by an `AnyVal` crossing are a compile error,.
+
 **Still unchecked (#552).** A boxed-element container (`String[]`, `{ String: V }`, a record field) is checked for its
-own kind, not its elements' kinds (flat scalar arrays are converted element by element). A function value nested in a
-literal (an array or record of functions) is not checked against its element signature. A closure declared to return an
-array, record or map whose body is an `AnyVal` is not checked either. Decode with
-`T.fromJson(v)` when the shape is not known.
+own kind, not its elements' kinds (flat scalar arrays are converted element by element); this is the deep check
+rejected below, and `T.fromJson(v)` is the decode for a value of unknown shape.
 
 **Rejected.** A compile error on every implicit crossing: it breaks the decoding style Lin is built on
 (`val n: Int32 = j["n"]`). Deep element checks at every boundary: O(n) per conversion. Converting an `AnyVal` array
@@ -545,7 +545,12 @@ read a module-level `val` whose type is not immutably shareable (scalars, `Strin
 **Rejected.** Freezing or copying globals at the spawn point: hidden immortality or hidden copies, and the thread
 would no longer see the same value.
 
-**Limit.** Calls into other modules and function values passed in are not followed.
+**Cross-module.** Each module records the top-level names that reach its own shared mutable state
+(`TypedModule::shared_state_exports`, transitively through the modules it imports); an importer rejects a spawned
+thunk that names one, and a stream pipeline driven by `promise` is checked stage by stage like a thunk (a pipeline
+bound to a `val` first is followed; one passed in as a parameter is not).
+
+**Limit.** Only a module-level `var` is exported as shared state across modules: an imported aggregate `val`, or an imported function that reads its module's aggregate `val`, is not rejected (the worker tests share them on purpose). A function value that arrives through a parameter or a call result is not followed.
 
 ## ADR-043: `Shared<T>`: shared mutable state
 

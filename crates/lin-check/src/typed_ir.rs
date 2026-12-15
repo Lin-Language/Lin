@@ -47,6 +47,12 @@ pub struct TypedModule {
     /// made (`Type::decl_id`). Empty for tag-less checks (unit tests, the LSP).
     #[serde(default)]
     pub module_tag: String,
+    /// Top-level names that, used from another thread, touch this module's shared mutable state
+    /// (a module-level `var`), directly or through this
+    /// module's functions or the shared-state exports of the modules it imports (ADR-042). Importers
+    /// reject a spawned thunk that names one.
+    #[serde(default)]
+    pub shared_state_exports: std::collections::BTreeSet<String>,
     /// The first id of this module's quantified type-parameter range (`Checker::set_module_tag_avoiding`),
     /// so a dependent picks a range disjoint from it. 0 for tag-less checks.
     #[serde(default)]

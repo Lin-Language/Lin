@@ -1,3 +1,4 @@
+import { pid } from "std/process"
 import { expect, toBe, test, suite, run } from "std/test"
 import { async, await } from "std/async"
 import { toString } from "std/string"
@@ -165,18 +166,18 @@ val s = suite("std/iter combinators", [
 
   // ---- lazy stream forms (read lines from a temp file, drive lazily) ----
   test("dedup over a stream of lines", () =>
-    writeFile("/tmp/lin_iter_dedup.txt", "1\n1\n2\n3\n3\n3\n1\n")
-    val out = collectStrs(readStream("/tmp/lin_iter_dedup.txt").lines().dedup())
+    writeFile("/tmp/lin_iter_dedup.${pid()}.txt", "1\n1\n2\n3\n3\n3\n1\n")
+    val out = collectStrs(readStream("/tmp/lin_iter_dedup.${pid()}.txt").lines().dedup())
     [
       expect(out.toString()).toBe("[\"1\", \"2\", \"3\", \"1\"]")
     ]
   ),
 
   test("sliding over a stream of lines", () =>
-    writeFile("/tmp/lin_iter_sliding.txt", "a\nb\nc\nd\n")
+    writeFile("/tmp/lin_iter_sliding.${pid()}.txt", "a\nb\nc\nd\n")
     val acc: String[] = []
     // each window `w` is a `String[]` (e.g. ["a", "b"]); record its joined contents per window.
-    readStream("/tmp/lin_iter_sliding.txt")
+    readStream("/tmp/lin_iter_sliding.${pid()}.txt")
       .lines()
       .sliding(2)
       .for(w => push(acc, "${w[0]}${w[1]}"))
@@ -187,9 +188,9 @@ val s = suite("std/iter combinators", [
   ),
 
   test("pairwise over a stream of lines", () =>
-    writeFile("/tmp/lin_iter_pairwise.txt", "a\nb\nc\n")
+    writeFile("/tmp/lin_iter_pairwise.${pid()}.txt", "a\nb\nc\n")
     val acc: String[] = []
-    readStream("/tmp/lin_iter_pairwise.txt")
+    readStream("/tmp/lin_iter_pairwise.${pid()}.txt")
       .lines()
       .pairwise()
       .for(p => push(acc, "${p[0]}${p[1]}"))
@@ -200,18 +201,20 @@ val s = suite("std/iter combinators", [
   ),
 
   test("intersperse over a stream of lines", () =>
-    writeFile("/tmp/lin_iter_intersperse.txt", "a\nb\nc\n")
-    val out = collectStrs(readStream("/tmp/lin_iter_intersperse.txt").lines().intersperse("-"))
+    writeFile("/tmp/lin_iter_intersperse.${pid()}.txt", "a\nb\nc\n")
+    val out = collectStrs(
+      readStream("/tmp/lin_iter_intersperse.${pid()}.txt").lines().intersperse("-")
+    )
     [
       expect(out.toString()).toBe("[\"a\", \"-\", \"b\", \"-\", \"c\"]")
     ]
   ),
 
   test("zipWith a stream against an in-memory table", () =>
-    writeFile("/tmp/lin_iter_zipwith.txt", "x\ny\nz\n")
+    writeFile("/tmp/lin_iter_zipwith.${pid()}.txt", "x\ny\nz\n")
     val tbl = [1, 2, 3, 4]
     val out = collectStrs(zipWith(
-      readStream("/tmp/lin_iter_zipwith.txt").lines(),
+      readStream("/tmp/lin_iter_zipwith.${pid()}.txt").lines(),
       tbl,
       (line, n) => "${line}${n}"
     ))
