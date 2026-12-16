@@ -1,7 +1,7 @@
 # Changelog
 
 All notable changes to Lin are documented here.
-## [3.0.0](https://github.com/Lin-Language/Lin/compare/v2.0.1...v3.0.0) - 2026-12-15
+## [2.0.2](https://github.com/Lin-Language/Lin/compare/v2.0.1...v2.0.2) - 2026-12-15
 
 ### Bug Fixes
 
