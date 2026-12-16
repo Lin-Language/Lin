@@ -1,6 +1,204 @@
 # Changelog
 
 All notable changes to Lin are documented here.
+## [2.0.2](https://github.com/Lin-Language/Lin/compare/v2.0.1...v2.0.2) - 2026-12-15
+
+### Bug Fixes
+
+- **codegen**: Unroll hint review fixes (scoped diagnostic handler, no overflow, leaf/budgeted nesting)
+- **runtime**: Out-of-bounds array writes fault (#702)
+- **check**: Memoise the sum-eligibility gate; recursive sums with literal-union fields compiled in minutes (CI slowdown)
+- Dedupe anon-layout specialisation across import slots, unshare tagged array before in-place map rewrite, guard multi-Named nullable unroll
+- Sum else-narrowed child reads, nullable-sum if/else null, recursive record narrowed child box leak (#707 #736 #548)
+- **codegen**: Is Null on a raw packed record is false, not a tag read of its refcount word
+- **codegen**: Decide is/has on raw packed records against TAG_RECORD; repack frozen arrays of immortal records
+- Frozen rejects iterator/stream handles (#534); array reads are positive-only on every representation (#910)
+- **generics**: Number literals adopt the instantiated type; kept generic originals keep the generics they call; nested generics calling their enclosing generic infer
+- **check**: If-narrowing of record unions, nested generic fn bindings, AnyVal function-signature and union-slot checks (#976 #535 #552)
+- **check**: Review fixes for #552/#976: return-direction check, std-callee exemption, inline union tag test, keep ?? on narrowed variant reads
+- **check**: Reject unanchored generic function values in check; function values and lambdas with an AnyVal signature crossing are no longer assignable to concrete function types (#552, #535)
+- Deterministic default-descriptor emission order, pid-unique stdlib test temp paths, unique bench_ab scratch dir
+- **check**: Close remaining #984/#788/#552 gaps
+- Thread-global check holes (renamed spawn imports, factory/record/array thunks, closure over var), var cell leak after if-valued val, user Error-shaped sum variants
+- Closure-over-var hazard inspects only the returned closure, resolve std/async aliases by binding, follow returned named functions; Error-shaped sum variant tests
+- **ir**: Narrow a nullable-record object-pattern scrutinee to the resolved sealed record by an alias Bind
+- Resolve merge with master
+- **bench**: Apply upstream RAPTOR changes since 1f7c196; drop the Python port
+- Record-array views with a different layout, fresh records beside anon params, [o, o] sharing, negative literal into unsigned
+- Fix merge
+- **check**: Thread-check cache invalidation, pipeline stages, closure-var and cycle exports; AnyVal string-literal unions checked by membership
+- Anon-layout specialisation keeps the caller's record through joins and results, so writes reach every alias (#983)
+- Anon-spec partial record results open through their descriptor; supersede the declared-type retention of fresh values (#983)
+- **check**: Off-thread reads of module aggregates are allowed only when never mutated (#788)
+- **check**: Thread-read analysis fails closed on call-built aliases and closures (#788)
+- **check**: Check function values nested in array/record literals for AnyVal signature crossings
+
+### Documentation
+
+- Static arrays and the unroll hint are a PERFORMANCE entry, not an ADR
+- Regenerate stdlib pages for unique NaN note
+
+### Features
+
+- **examples**: A small 3D game rendered with Vulkan through SDL3
+- **ffi**: Link foreign libraries from imported modules, add std/process sourceDir/executableDir
+
+### Other
+
+- Merge origin/master
+- Merge pull request #959 from Lin-Language/feat/example-vulkan-game
+
+feat(examples): a small 3D game rendered with Vulkan through SDL3
+- Merge remote-tracking branch 'origin/master' into perf/analytics-flat-sortperm
+- Merge origin/master into perf/analytics-flat-sortperm
+- Merge origin/master into perf/analytics-flat-sortperm
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__analytics__analytics.txt
+#	benchmarks/ir-snapshots/micro_sortby_minby.txt
+- Merge remote-tracking branch 'origin/perf/analytics-flat-sortperm' into perf/analytics-flat-sortperm
+- Merge pull request #963 from Lin-Language/perf/analytics-flat-sortperm
+
+perf: typed flat reads of runtime-returned scalar arrays; flat sort permutation
+- Merge remote-tracking branch 'origin/master' into perf/static-arrays
+- Merge remote-tracking branch 'origin/master' into perf/static-arrays
+- Merge remote-tracking branch 'origin/master' into perf/static-arrays
+- Merge origin/master; static arrays and unroll hint in the PERFORMANCE catalogue
+- Merge pull request #961 from Lin-Language/perf/static-arrays
+
+perf(codegen): static numeric arrays and unrolled constant-trip tail loops
+- Merge pull request #964 from Lin-Language/fix/702-oob-write
+
+fix(runtime)!: out-of-bounds array writes fault (#702)
+- Merge pull request #962 from Lin-Language/chore/960-anyval-naming
+
+refactor: name the dynamic type AnyVal in comments and locals (#960)
+- Merge pull request #970 from Lin-Language/fix/ci-slow-sum-eligible
+
+fix(check): memoise the sum-eligibility gate (CI got 15-20x slower)
+- Merge pull request #973 from Lin-Language/test/consolidate
+
+test: consolidate and clean up the test suite
+- Merge pull request #974 from Lin-Language/test/fold-cases
+
+test: fold single-program tests into batched multi-case programs
+- Merge origin/master into perf/bytecode-levers
+- Merge pull request #971 from Lin-Language/ci/github-hosted-fast
+
+ci: move to GitHub-hosted runners and speed up the pipeline
+- Merge remote-tracking branch 'origin/master' into perf/bytecode-levers
+- Merge origin/master into bugbatch/records-anon
+- Merge pull request #969 from Lin-Language/bugbatch/records-anon
+
+fix: anon-layout specialisation and recursive-record follow-ups
+- Merge remote-tracking branch 'origin/master' into bugbatch/sums-match
+- Merge origin/master into bugbatch/sums-match
+- Merge pull request #972 from Lin-Language/bugbatch/sums-match
+
+Sums/match: else-narrowed sum child reads, nullable-sum if/else null, recursive record child box leak
+- Merge remote-tracking branch 'origin/master' into perf/small-A
+- Merge remote-tracking branch 'origin/master' into perf/small-A
+- Merge remote-tracking branch 'origin/master' into perf/small-B
+- Merge remote-tracking branch 'origin/master' into perf/small-C
+- Merge branches 'perf/small-B' and 'perf/small-C' into perf/small-A
+- Merge remote-tracking branch 'origin/master' into perf/small-A
+- Merge origin/master into perf/small-A
+- Merge origin/master into perf/small-A
+- Merge pull request #965 from Lin-Language/perf/small-A
+
+perf: parseInt fast path, inline record-pointer push, immortal constant records
+- Merge origin/master into bugbatch/frozen-negindex
+- Merge pull request #968 from Lin-Language/bugbatch/frozen-negindex
+
+fix: frozen on iterators (#534) and positive-only array reads on every representation (#910)
+- Merge origin/master into perf/bytecode-levers
+- Merge origin/master
+- Merge origin/master
+- Merge pull request #975 from Lin-Language/bugbatch/generics
+
+fix(generics): Number literals adopt the instantiated type; mutual and nested generic recursion
+- Merge remote-tracking branch 'origin/master' into perf/bytecode-levers
+- Merge pull request #977 from Lin-Language/perf/bytecode-levers
+
+perf(codegen): bytecode levers: zext array index, sum switch without range check, hoisted array header loads
+- Merge pull request #978 from Lin-Language/batch2/tooling
+
+fix: deterministic IR emission order, race-free stdlib test temp paths, unique bench_ab scratch dir
+- Merge remote-tracking branch 'origin/master' into batch2/checker-types
+- Merge pull request #980 from Lin-Language/batch2/checker-types
+
+fix(check)!: record-union if-narrowing, generic fn values, AnyVal function/union boundary checks (#976 #535 #552)
+- Merge remote-tracking branch 'origin/master' into batch2/concurrency-leaks
+- Merge origin/master into batch2/concurrency-leaks
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/sums.rs
+- Merge pull request #979 from Lin-Language/batch2/concurrency-leaks
+
+fix: thread-global check holes, var-cell leak after if-valued val (#956), error-shaped sum variants
+- Merge pull request #981 from Lin-Language/perf/batch
+
+perf(ir): object-pattern match over a nullable record reads fields directly (#564)
+- Merge pull request #985 from Lin-Language/chore/vulkan-game-cleanup
+
+refactor(examples): tidy the vulkan_game example
+- Merge origin/master
+- Merge pull request #988 from Lin-Language/chore/raptor-upstream
+
+fix(bench): apply upstream RAPTOR changes since 1f7c196; drop the Python port
+- Revert the anon-spec fresh-record data-flow substitution (#577 item 2, deferred to #983); pin param-alias write aliasing
+- Restore the anon-spec fresh-record substitution (#577 item 2); pin the mixed-join copy until #983
+- Merge origin/master
+- Merge origin/master into fix/bugs3-remaining
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge pull request #982 from Lin-Language/fix/bugs3-remaining
+
+fix: record-array views, fresh records beside anon params, [o, o] sharing, negative literal diagnostic
+- Merge remote-tracking branch 'origin/master' into close1/checker-flaky
+- Merge remote-tracking branch 'origin/master' into perf/596-unique-records
+- Merge branch 'master' into perf/596-unique-records
+- Merge branch 'master' into perf/596-unique-records
+- Merge remote-tracking branch 'origin/perf/596-unique-records' into perf/596-unique-records
+- Merge pull request #989 from Lin-Language/perf/596-unique-records
+
+perf: typed structural hash for unique over record arrays
+- Merge remote-tracking branch 'origin/master' into close1/checker-flaky
+- Merge pull request #990 from Lin-Language/close1/checker-flaky
+
+fix(check)!: close #984, #788 and #552 remaining gaps
+- Merge pull request #991 from Lin-Language/fix/983-shared-record-views
+
+fix: anon-spec records share storage through joins and results (#983)
+- Merge pull request #993 from Lin-Language/fix/992-nested-fn-crossing
+
+fix(check)!: check nested function values in literals for AnyVal crossings
+- Merge pull request #994 from Lin-Language/feat/ffi-paths
+
+ffi: transitive foreign libraries, file-relative paths, sourceDir/executableDir
+- Merge remote-tracking branch 'origin/master' into fix/788c-readonly-aggregates
+- Merge pull request #996 from Lin-Language/fix/788c-readonly-aggregates
+
+fix(check)!: off-thread reads of module aggregates are allowed only when never mutated (#788)
+
+### Performance
+
+- Typed flat reads of runtime-returned scalar arrays; flat sort permutation
+- **codegen**: Static numeric arrays and unrolled constant-trip tail loops
+- **codegen**: Ignore LLVM loop-unroll warnings; docs, ADR-149, snapshots
+- **codegen**: Clamp the Int32 index bound, trap in verifier modes, require full variant coverage, call-site dereferenceable
+- **runtime**: ASCII-digit fast path for parseInt32/64, parseUInt32/64 and tryParse variants
+- **codegen**: Inline push for pointer-backed record arrays
+- **codegen**: Constant record literals of immutable layouts are immortal statics
+- **codegen**: Constant record literals of immutable layouts are immortal statics (fix transfer size, tests)
+- **ir**: Match object patterns over a nullable record read fields without boxing the scrutinee
+- **runtime**: Typed structural hash for unique over record arrays
+
+### Refactor
+
+- Name the dynamic type AnyVal in comments and locals (#960)
+- **examples**: Tidy the vulkan_game example
 ## [2.0.1](https://github.com/Lin-Language/Lin/compare/v2.0.0...v2.0.1) - 2026-12-14
 
 ### Bug Fixes
@@ -52,14 +250,14 @@ All notable changes to Lin are documented here.
 - **codegen**: Keep each TCO release helper's doc comment on its own function
 - **compiler**: Describe the widened sum-array trust rule
 - **performance**: Sum-array unchecked reads, measurements and reach
-- Bring SPECIFICATION.md and MEMORY_MANAGEMENT.md up to date with the compiler
-- PERFORMANCE 5.36 literal-union erasure measurements
-- Lit_erase in the pass list; parameter-list delimiters
-- **memory**: Promise and handle refcounting
 - Restructure DECISIONS.md (language design) and PERFORMANCE.md (optimisation catalogue + benchmarking)
+- PERFORMANCE 5.36 literal-union erasure measurements
 - Delete working docs (findings, briefs, port notes, fixed-issue logs) and the obsolete sealed-record harness
 - DECISIONS.md keeps only language design; implementation ADRs move to PERFORMANCE.md and COMPILER.md design notes; full optimisation catalogue; review fixes
 - Regenerate stdlib site pages (#930)
+- Bring SPECIFICATION.md and MEMORY_MANAGEMENT.md up to date with the compiler
+- Lit_erase in the pass list; parameter-list delimiters
+- **memory**: Promise and handle refcounting
 - **spec**: Non-integer index is a compile error, range step 0 faults, fault locations
 - **spec**: A runtime fault fails only the running test (#944)
 - **spec**: List test bodies among fault boundaries
@@ -230,11 +428,13 @@ chore(bench): run every compare workload for at least 500 ms
 - Merge pull request #935 from Lin-Language/fix/928-stray-bracket-params
 
 fix(parse): reject stray delimiters in function parameter lists (#928)
+- Merge remote-tracking branch 'origin/master' into docs/decisions-performance-rewrite
 - Merge remote-tracking branch 'origin/master' into perf/920-literal-unions
 - Merge remote-tracking branch 'origin/master' into perf/920-literal-unions
 - Merge pull request #934 from Lin-Language/perf/920-literal-unions
 
 perf(ir): hold integer- and string-literal unions as Int32 / String (ADR-148)
+- Merge origin/master (ADR-148) into docs/decisions-performance-rewrite
 - Merge pull request #937 from Lin-Language/fix/931-callback-return-diag
 
 fix(check): explain callback return-type mismatches, show aliases by name, hint flatMap (#931)
@@ -244,13 +444,9 @@ fix(fmt): keep string literals as written (#894)
 - Merge pull request #943 from Lin-Language/fix/520-rc-cleanups
 
 refactor(ir): share the scalar release predicate with codegen; assert the map-store borrow (#520)
-- Merge remote-tracking branch 'origin/master' into docs/spec-memory-current
 - Merge pull request #945 from Lin-Language/perf/486-const-field-names
 
 perf(codegen): record field names are compile-time constants in descriptors (#486)
-- Merge remote-tracking branch 'origin/master' into docs/spec-memory-current
-- Merge remote-tracking branch 'origin/master' into docs/decisions-performance-rewrite
-- Merge origin/master (ADR-148) into docs/decisions-performance-rewrite
 - Merge pull request #942 from Lin-Language/fix/527-reproject-worklist
 
 fix(codegen): deep reprojection uses a worklist, not recursion (#527)
@@ -280,6 +476,8 @@ changes made to b9717f72921a8cb052bc5f9f149a3efaad9a34d1.
 - Merge pull request #957 from Lin-Language/revert/947
 
 Revert "docs: restructure DECISIONS.md and PERFORMANCE.md" (#947)
+- Merge remote-tracking branch 'origin/master' into docs/spec-memory-current
+- Merge remote-tracking branch 'origin/master' into docs/spec-memory-current
 - Merge remote-tracking branch 'origin/master' into docs/spec-memory-current
 - Merge remote-tracking branch 'origin/master' into feat/897-strip-indent
 - Merge pull request #939 from Lin-Language/feat/897-strip-indent
@@ -327,6 +525,15 @@ docs: renumber DECISIONS.md to language-design ADRs only; PERFORMANCE.md becomes
 - Merge pull request #948 from Lin-Language/docs/spec-memory-current
 
 docs: bring SPECIFICATION.md and MEMORY_MANAGEMENT.md up to date with the compiler
+- Merge pull request #889 from Lin-Language/release/next
+
+chore: release v3.0.0
+- Merge remote-tracking branch 'origin/master' into perf/bytecode-zext-index
+- Merge origin/master into perf/bytecode-sum-switch
+- Merge branch 'perf/bytecode-sum-switch' into perf/bytecode-zext-index
+- Merge pull request #966 from Lin-Language/chore/release-2.0.1
+
+chore: release v2.0.1
 
 ### Performance
 
@@ -346,7 +553,11 @@ docs: bring SPECIFICATION.md and MEMORY_MANAGEMENT.md up to date with the compil
 - **ir**: Hold integer- and string-literal unions as Int32 / String after checking (WIP, #920)
 - **ir**: ADR-148 and docs for literal-union erasure; re-bank snapshots
 - **codegen**: Record field names are compile-time constants in descriptors (#486)
+- **codegen**: Zero-extend the Int32 array index on the in-bounds path
 - **stdlib**: Number[] product seeds without slicing (#929)
+- **codegen**: Exhaustive sum match dispatches through a switch with no tag range check
+- **codegen**: Hoist array header loads out of loops that cannot resize the array
+- **codegen**: Keep immutable globals reachable through the runtime when their slot is folded away
 
 ### Refactor
 
