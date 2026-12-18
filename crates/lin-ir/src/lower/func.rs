@@ -331,7 +331,7 @@ pub(crate) fn lower_function_expr_with_id(
     // this closure's own capture decisions below.
     let saved_safe_depth = std::mem::replace(&mut ctx.safe_callback_depth, 0);
     // #154: a fresh scalar array literal returned from an `AnyVal`-returning function is built tagged.
-    let retagged_body = if ret_type.is_any_val() || matches!(ret_type, Type::Array(i) if i.is_any_val()) { super::coerce::retag_fresh_literal_for_anyval(body) } else { None };
+    let retagged_body = if ret_type.is_any_val() || matches!(ret_type, Type::Array(i) if i.is_any_val()) { super::coerce::retag_for_slot(body, ret_type) } else { None };
     let body = retagged_body.as_ref().unwrap_or(body);
     let collapsed_body = super::coerce::collapse_alias_union_tail(body, ret_type);
     let body = collapsed_body.as_ref().unwrap_or(body);
@@ -1266,7 +1266,7 @@ pub(crate) fn begin_ret_exit(builder: &mut FuncBuilder, ty: Type) {
 pub(crate) fn lower_return(value: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let exit_ty = builder.ret_exits.last().expect("`return` lowered outside a function").ty.clone();
     let retagged = if exit_ty.is_any_val() || matches!(&exit_ty, Type::Array(i) if i.is_any_val()) {
-        super::coerce::retag_fresh_literal_for_anyval(value)
+        super::coerce::retag_for_slot(value, &exit_ty)
     } else {
         None
     };

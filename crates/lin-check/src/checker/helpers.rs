@@ -663,6 +663,7 @@ pub(crate) fn first_mutable_global_in_body(
                 .or_else(|| first_mutable_global_in_body(value, mutable_globals))
         }
         TypedExpr::Function { body, .. } => first_mutable_global_in_body(body, mutable_globals),
+        TypedExpr::Return { value, .. } => first_mutable_global_in_body(value, mutable_globals),
         TypedExpr::BinaryOp { left, right, .. } => {
             first_mutable_global_in_body(left, mutable_globals)
                 .or_else(|| first_mutable_global_in_body(right, mutable_globals))

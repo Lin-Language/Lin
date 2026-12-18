@@ -222,7 +222,10 @@ impl Parser {
             return 0;
         }
         let mut i = self.pos;
-        while i > 0 && !self.tokens[i].newline_before {
+        while i > 0
+            && !self.tokens[i].newline_before
+            && !matches!(self.tokens[i - 1].kind, TokenKind::Indent | TokenKind::Dedent | TokenKind::Newline)
+        {
             i -= 1;
         }
         self.tokens[i].column

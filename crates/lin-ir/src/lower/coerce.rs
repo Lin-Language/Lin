@@ -1315,7 +1315,24 @@ pub(crate) fn const_type(c: &Const) -> Type {
 /// retagged; anything else (functions, streams, strings, records, spreads, existing variables) is
 /// left exactly as it was, so behaviour matches the un-retagged lowering.
 pub(crate) fn retag_fresh_literal_for_anyval(expr: &TypedExpr) -> Option<TypedExpr> {
+    retag_literal(expr, false)
+}
+
+/// As [`retag_fresh_literal_for_anyval`] for a slot that is exactly `AnyVal`: an `if` / `match` whose
+/// other branches are not retaggable (`null`, a number, a record) keeps those as they are, and the
+/// branches join as `AnyVal`.
+pub(crate) fn retag_fresh_literal_for_anyval_slot(expr: &TypedExpr) -> Option<TypedExpr> {
+    retag_literal(expr, true)
+}
+
+/// Retag `expr` for a slot of type `slot_ty` (`AnyVal` or `AnyVal[]`).
+pub(crate) fn retag_for_slot(expr: &TypedExpr, slot_ty: &Type) -> Option<TypedExpr> {
+    if slot_ty.is_any_val() { retag_fresh_literal_for_anyval_slot(expr) } else { retag_fresh_literal_for_anyval(expr) }
+}
+
+fn retag_literal(expr: &TypedExpr, dynamic: bool) -> Option<TypedExpr> {
     let any_arr = Type::Array(Box::new(Type::TypeVar(u32::MAX)));
+    let any_val = Type::TypeVar(u32::MAX);
     match expr {
         TypedExpr::MakeArray { elements, spreads, span, ty } if spreads.is_empty() && !elements.is_empty() => {
             let orig_elem = match ty { Type::Array(i) => (**i).clone(), _ => return None };
@@ -1331,28 +1348,52 @@ pub(crate) fn retag_fresh_literal_for_anyval(expr: &TypedExpr) -> Option<TypedEx
                     }
                     out.push(e.clone());
                 } else {
-                    out.push(retag_fresh_literal_for_anyval(e)?);
+                    out.push(retag_literal(e, false)?);
                 }
             }
             Some(TypedExpr::MakeArray { elements: out, spreads: vec![], ty: any_arr, span: *span })
         }
         TypedExpr::Block { stmts, expr: tail, span, .. } => {
-            let t = retag_fresh_literal_for_anyval(tail)?;
-            Some(TypedExpr::Block { stmts: stmts.clone(), expr: Box::new(t), ty: any_arr, span: *span })
+            let t = retag_literal(tail, dynamic)?;
+            let ty = t.ty();
+            Some(TypedExpr::Block { stmts: stmts.clone(), expr: Box::new(t), ty, span: *span })
         }
         TypedExpr::If { cond, then_br, else_br, span, .. } => {
-            let t = retag_fresh_literal_for_anyval(then_br)?;
-            let e = retag_fresh_literal_for_anyval(else_br)?;
-            Some(TypedExpr::If { cond: cond.clone(), then_br: Box::new(t), else_br: Box::new(e), result_type: any_arr, span: *span })
+            let t = retag_literal(then_br, dynamic);
+            let e = retag_literal(else_br, dynamic);
+            let both = t.is_some() && e.is_some();
+            if !both && !(dynamic && (t.is_some() || e.is_some())) {
+                return None;
+            }
+            let result_type = if both && t.as_ref().map(|x| x.ty()) == Some(any_arr.clone()) && e.as_ref().map(|x| x.ty()) == Some(any_arr.clone()) { any_arr } else { any_val };
+            Some(TypedExpr::If {
+                cond: cond.clone(),
+                then_br: Box::new(t.unwrap_or_else(|| (**then_br).clone())),
+                else_br: Box::new(e.unwrap_or_else(|| (**else_br).clone())),
+                result_type,
+                span: *span,
+            })
         }
         TypedExpr::Match { scrutinee, arms, span, .. } => {
             let mut new_arms = Vec::with_capacity(arms.len());
+            let mut retagged = 0;
             for a in arms {
                 let mut a2 = a.clone();
-                a2.body = retag_fresh_literal_for_anyval(&a.body)?;
+                match retag_literal(&a.body, dynamic) {
+                    Some(b) => {
+                        a2.body = b;
+                        retagged += 1;
+                    }
+                    None if dynamic => {}
+                    None => return None,
+                }
                 new_arms.push(a2);
             }
-            Some(TypedExpr::Match { scrutinee: scrutinee.clone(), arms: new_arms, result_type: any_arr, span: *span })
+            if retagged == 0 {
+                return None;
+            }
+            let result_type = if new_arms.iter().all(|a| a.body.ty() == any_arr) { any_arr } else { any_val };
+            Some(TypedExpr::Match { scrutinee: scrutinee.clone(), arms: new_arms, result_type, span: *span })
         }
         _ => None,
     }

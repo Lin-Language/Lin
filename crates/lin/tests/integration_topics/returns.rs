@@ -1150,3 +1150,158 @@ fn test_migrate_return_warns_about_an_assignment_tail_it_leaves_alone() {
     assert!(err.contains("ends in an assignment"), "{err}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_migrate_return_migrates_modules_that_import_each_other() {
+    let dir = std::env::temp_dir().join(format!("lin_migrate_cycle_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("a.lin"),
+        "import { isOdd } from \"./b\"\nexport val isEven = (n: Int32): Boolean =>\n  val z = n == 0\n  val r = if z then true else isOdd(n - 1)\n  r\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b.lin"),
+        "import { isEven } from \"./a\"\nexport val isOdd = (n: Int32): Boolean =>\n  val z = n == 0\n  val r = if z then false else isEven(n - 1)\n  r\n",
+    )
+    .unwrap();
+    let main = dir.join("main.lin");
+    fs::write(&main, "import { isEven } from \"./a\"\nval t = isEven(4)\n").unwrap();
+    let _ = main;
+    let a = migrate_file(&dir.join("a.lin"));
+    assert!(a.contains("  return r"), "{a}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_return_closure_returned_early_is_checked_for_shared_globals() {
+    rejects(
+        r#"
+import { async } from "std/async"
+var total = 0
+val mk = (c: Boolean) =>
+  if c then return (): Int32 => total + 1
+  return (): Int32 => 0
+val t = async(() => mk(true)())
+print("ok")
+"#,
+        "runs on another thread",
+    );
+}
+
+#[test]
+fn test_return_inline_then_branch_ending_in_an_indented_lambda_ends_at_the_dedent() {
+    let out = run(&prog(
+        r#"
+val mk = (c: Boolean) =>
+  if c then return () =>
+    val a = 1
+    return a
+  return () => 0
+print(toString(mk(true)()))
+print(toString(mk(false)()))
+"#,
+    ));
+    assert_eq!(out, ["1", "0"]);
+}
+
+#[test]
+fn test_return_stream_consumed_in_a_returning_branch_is_not_consumed_afterwards() {
+    let (ok, out) = check_source(&prog(
+        r#"
+import { drain, lines } from "std/stream"
+val f = (raw: Boolean, s: Stream<UInt8[]>): Null | Error =>
+  if raw then return s.drain()
+  return s.lines().drain()
+val g = (k: Int32, s: Stream<UInt8[]>): Null | Error =>
+  val r = match k
+    is 1 => return s.drain()
+    else => 0
+  return s.lines().drain()
+val h = (raw: Boolean, s: Stream<UInt8[]>): Null | Error =>
+  val q: Int32 = if raw then return s.drain() else 1
+  return s.lines().drain()
+"#,
+    ));
+    assert!(ok, "{out}");
+}
+
+#[test]
+fn test_return_in_a_binding_initialiser_is_checked_against_the_function_not_the_binding() {
+    let out = run(&prog(
+        r#"
+type Config = { "n": Int32 }
+val load = (r: Config | Error): Config | Error =>
+  val cfg: Config = if r is Error then
+    print("bad")
+    return r
+  else r
+  return cfg
+print(toString(load({ "n": 1 })))
+val h = (r: Int64 | Null): String | Null =>
+  val v: Int64 = if r == null then return null else r
+  return toString(v)
+print(toString(h(4)))
+print(toString(h(null)))
+"#,
+    ));
+    assert_eq!(out, ["{\"n\": 1}", "4", "null"]);
+}
+
+#[test]
+fn test_return_early_returned_global_var_read_in_an_async_thunk_is_rejected() {
+    rejects(
+        r#"
+import { async } from "std/async"
+var total = 0
+val t = async((): Int32 =>
+  if true then return total
+  return 0
+)
+print("ok")
+"#,
+        "mutable",
+    );
+}
+
+#[test]
+fn test_return_every_arm_returning_with_a_literal_pattern_is_not_a_missing_return() {
+    let out = run(&prog(
+        r#"
+val f = (k: Int32): Int32 =>
+  match k
+    is 1 => return 11
+    is 2 =>
+      val z = 12
+      return z
+    else => return 0
+print(toString(f(1)))
+print(toString(f(2)))
+print(toString(f(3)))
+val g = (o: { "a": Int32 }): Int32 =>
+  match o
+    has { "a": 1 } => return 5
+    else => return 6
+print(toString(g({ "a": 1 })))
+"#,
+    ));
+    assert_eq!(out, ["11", "12", "0", "5"]);
+}
+
+#[test]
+fn test_return_dynamic_literal_array_returned_in_one_branch_is_tagged_like_a_tail() {
+    let out = run(&prog(
+        r#"
+val f = (c: Boolean): AnyVal =>
+  if c then
+    return [1, 2]
+  else
+    return null
+val r = f(true)
+r[0] = "s"
+print(toString(r))
+"#,
+    ));
+    assert_eq!(out, ["[\"s\", 2]"]);
+}

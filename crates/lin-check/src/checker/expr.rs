@@ -786,8 +786,9 @@ impl Checker {
                 self.env.pop_scope();
                 self.index_narrowings.truncate(index_narrow_base);
                 let typed_then = typed_then?;
-                let consumed_then = self.consumed_streams.clone();
-                self.consumed_streams = consumed_before;
+                let consumed_then =
+                    if Self::diverges(&typed_then) { consumed_before.clone() } else { self.consumed_streams.clone() };
+                self.consumed_streams = consumed_before.clone();
                 self.in_tail_position = in_tail;
                 self.env.push_scope();
                 self.apply_narrowings_list(&narrowing_facts, false);
@@ -795,6 +796,9 @@ impl Checker {
                 self.env.pop_scope();
                 self.index_narrowings.truncate(index_narrow_base);
                 let typed_else = typed_else?;
+                if Self::diverges(&typed_else) {
+                    self.consumed_streams = consumed_before;
+                }
                 self.consumed_streams.extend(consumed_then);
                 // Both branches were CHECKED compatible against `expected` (the declared
                 // return / context type). Prefer `expected` itself as the result type when it
@@ -2405,8 +2409,9 @@ impl Checker {
             self.index_narrowings.truncate(index_narrow_base);
             r?
         };
-        let consumed_then = self.consumed_streams.clone();
-        self.consumed_streams = consumed_before;
+        let consumed_then =
+            if Self::diverges(&typed_then) { consumed_before.clone() } else { self.consumed_streams.clone() };
+        self.consumed_streams = consumed_before.clone();
         self.in_tail_position = in_tail;
         let typed_else = {
             self.env.push_scope();
@@ -2416,7 +2421,10 @@ impl Checker {
             self.index_narrowings.truncate(index_narrow_base);
             r?
         };
-        // Merge: union of both branches' consumed sets.
+        // Merge: union of both branches' consumed sets; a branch that returns contributes none.
+        if Self::diverges(&typed_else) {
+            self.consumed_streams = consumed_before;
+        }
         self.consumed_streams.extend(consumed_then);
         let then_ty = typed_then.ty();
         let else_ty = typed_else.ty();
@@ -2964,7 +2972,9 @@ impl Checker {
             self.consumed_streams = consumed_before_arms.clone();
             let narrowed = self.complement_narrowing(&scrutinee_ty, arms, i);
             let typed_arm = self.check_match_arm(arm, &scrutinee_ty, scrutinee_name, narrowed.as_ref())?;
-            consumed_union.extend(self.consumed_streams.iter().copied());
+            if !Self::diverges(&typed_arm.body) {
+                consumed_union.extend(self.consumed_streams.iter().copied());
+            }
             arm_types.push(typed_arm.body.ty());
             typed_arms.push(typed_arm);
         }

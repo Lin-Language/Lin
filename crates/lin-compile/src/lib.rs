@@ -1098,6 +1098,7 @@ fn check_module_with_seeded_imports(
     // `lin_*` intrinsics are accessible only to trusted stdlib modules; the LIN_ALLOW_INTRINSICS
     // env var is a test-only escape hatch for the compiler's own intrinsic-exercising fixtures.
     checker.allow_intrinsics = lenient_json || std::env::var_os("LIN_ALLOW_INTRINSICS").is_some();
+    checker.legacy_block_tail = MIGRATING.with(|m| m.get());
     checker.protect_import_typevars();
     let typed = checker.check_module(ast_module)?;
     let warnings: Vec<lin_common::Diagnostic> = checker

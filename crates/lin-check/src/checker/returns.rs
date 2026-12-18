@@ -170,12 +170,15 @@ impl Checker {
             return Err(Diagnostic::error(span, "`return` is not valid here"));
         };
         let discards = matches!(frame.declared, Some(Type::Null));
+        let tail = self.in_discarding_tail();
+        // Outside the function's tail the expectation belongs to the enclosing initialiser or
+        // operand, not to the value this `return` hands to the function.
+        let expected = if tail { expected } else { None };
         let target = if discards {
             None
         } else {
             expected.cloned().or_else(|| frame.declared.clone()).or_else(|| frame.hint.clone())
         };
-        let tail = self.in_discarding_tail();
         let saved_discard = std::mem::replace(&mut self.discard_tail, false);
         let saved_tail = self.in_tail_position;
         // After a `return` nothing else runs in this frame, so a self call in its value is a tail call.
