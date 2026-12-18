@@ -1159,7 +1159,7 @@ fn test_migrate_return_migrates_modules_that_import_each_other() {
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("a.lin"),
-        "import { isOdd } from \"./b\"\nexport val isEven = (n: Int32): Boolean =>\n  val z = n == 0\n  val r = if z then true else isOdd(n - 1)\n  r\n",
+        "import { print } from \"std/io\"\nimport { isOdd } from \"./b\"\nexport val note = (n: Int32) =>\n  val z = n + 1\n  print(\"x\")\nexport val isEven = (n: Int32): Boolean =>\n  val z = n == 0\n  val r = if z then true else isOdd(n - 1)\n  r\n",
     )
     .unwrap();
     fs::write(
@@ -1172,6 +1172,7 @@ fn test_migrate_return_migrates_modules_that_import_each_other() {
     let _ = main;
     let a = migrate_file(&dir.join("a.lin"));
     assert!(a.contains("  return r"), "{a}");
+    assert!(!a.contains("return print"), "types were unavailable for a module in an import cycle:\n{a}");
     let _ = fs::remove_dir_all(&dir);
 }
 
