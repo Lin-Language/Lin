@@ -1310,3 +1310,85 @@ print(toString(r))
     ));
     assert_eq!(out, ["[\"s\", 2]"]);
 }
+
+#[test]
+fn test_return_early_return_in_a_number_function_widens_to_the_declared_integer() {
+    let out = run(&prog(
+        r#"
+val g = (a: Number, b: Number, c: Boolean): Int32 =>
+  if c then return a - b
+  return 0
+val h = (a: Number, b: Number, c: Boolean): Int64 =>
+  if c then return a - b
+  return 0
+val u8a: UInt8 = 5
+val u8b: UInt8 = 10
+print(toString(g(u8a, u8b, true)))
+print(toString(h(u8a, u8b, true)))
+"#,
+    ));
+    assert_eq!(out, ["-5", "-5"]);
+}
+
+#[test]
+fn test_return_generic_function_returned_early_is_instantiated_at_the_declared_type() {
+    let out = run(&prog(
+        r#"
+val id = <T>(x: T): T => x
+val pick = (c: Boolean): (Int32) => Int32 =>
+  if c then return id
+  return (x: Int32) => x + 1
+print(toString(pick(true)(5)))
+print(toString(pick(false)(5)))
+"#,
+    ));
+    assert_eq!(out, ["5", "6"]);
+}
+
+#[test]
+fn test_return_anon_layout_specialisations_convert_every_returned_value() {
+    let src = prog(
+        r#"
+import { keys } from "std/object"
+val k = (o: { "b": Int32 }, p: { "b": Int32 }) => p
+val idd = (o: { "b": Int32 }) => o
+val h = (o: { "b": Int32 }, c: Boolean) =>
+  if c then return k(o, { "b": 9 })
+  return k(o, { "b": 8 })
+val h3 = (o: { "b": Int32 }, c: Boolean) =>
+  if c then return k(o, o)
+  return k(o, { "b": 8 })
+val mkVal = (o: { "b": Int32 }, c: Boolean) =>
+  val g = () => [o]
+  if c then return g
+  return () => [o, o]
+val mkAlias = (o: { "b": Int32 }, c: Boolean) =>
+  val f = (x: { "b": Int32 }) => [o, x]
+  if c then return f
+  return (x: { "b": Int32 }) => [x]
+val r = h({ "b": 5, "a": "s" }, true)
+print(toString(r))
+print(toString(r == { "b": 9 }))
+print(toString(keys(r)))
+print(toString(h3({ "b": 6, "a": "t" }, true)))
+print(toString(h3({ "b": 6, "a": "t" }, false)))
+print(toString(mkVal({ "b": 11, "a": "s" }, true)()))
+print(toString(mkVal({ "b": 11, "a": "s" }, false)()))
+print(toString(mkAlias({ "b": 12, "a": "s" }, true)({ "b": 1 })))
+print(toString(mkAlias({ "b": 12, "a": "s" }, false)({ "b": 2 })))
+"#,
+    );
+    let want = [
+        r#"{"b": 9}"#,
+        "true",
+        r#"["b"]"#,
+        r#"{"b": 6, "a": "t"}"#,
+        r#"{"b": 8}"#,
+        r#"[{"b": 11, "a": "s"}]"#,
+        r#"[{"b": 11, "a": "s"}, {"b": 11, "a": "s"}]"#,
+        r#"[{"b": 12, "a": "s"}, {"b": 1}]"#,
+        r#"[{"b": 2}]"#,
+    ];
+    assert_eq!(run(&src), want);
+    assert_eq!(run_rc_exact(&src), want);
+}

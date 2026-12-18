@@ -1459,7 +1459,7 @@ fn anon_spec_ret(fn_slot: usize, layouts: &[(usize, Type)], state: &MonoState<'_
         cx.stack.push((None, anon_layout_key(fn_slot, &layouts.iter().map(|(i, t)| (*i, t)).collect::<Vec<_>>())));
     }
     cx.origin = af.origin.clone();
-    if !has_early_return(body) && anon_result_from_params(body, &mut from, &s, &mut cx) {
+    if anon_result_from_params(body, &mut from, &s, &mut cx) {
         s.ty(ret_type)
     } else {
         ret_type.clone()
@@ -1478,7 +1478,7 @@ fn anon_spec_ret_partial(fn_slot: usize, layouts: &[(usize, Type)], state: &Mono
         cx.stack.push((None, anon_layout_key(fn_slot, &layouts.iter().map(|(i, t)| (*i, t)).collect::<Vec<_>>())));
     }
     cx.origin = af.origin.clone();
-    !has_early_return(body) && anon_result_from_params(body, &mut from, &s, &mut cx) && cx.partial
+    anon_result_from_params(body, &mut from, &s, &mut cx) && cx.partial
 }
 
 /// A call just repointed to an anon-layout specialisation returning `spec_ret` (#507). The call node
@@ -5475,7 +5475,7 @@ fn repoint_call_native(
     if ret_type.contains_type_var() && (concrete_ret.is_numeric() || ret_is_any_val_wildcard) {
         let mut sb = body.clone();
         subst_expr(&mut sb, subs);
-        let body_ty = function_result_type(&sb);
+        let body_ty = function_tail_type(&sb);
         if body_ty.is_numeric() {
             concrete_ret = body_ty;
         }
@@ -6017,7 +6017,7 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     if let TypedExpr::Function { ret_type, body, .. } = expr {
         if let Type::Function { ret: r1, .. } = ret_type {
             if r1.is_numeric() {
-                let tail = function_result_type(body);
+                let tail = function_tail_type(body);
                 if matches!(&tail, Type::Function { ret: r2, .. } if r2.is_numeric() && r2 != r1) {
                     *ret_type = tail;
                 }
@@ -6030,7 +6030,7 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         // (`(x: Number): Float64 => x`) stays as written and the body converts into it (lowering's
         // return coercion); re-syncing made `g(b)` at `Int32` return an `Int32` (#525 review).
         if ret_was_generic && (ret_type.is_numeric() || ret_is_any_val_wildcard) {
-            let body_ty = function_result_type(body);
+            let body_ty = function_tail_type(body);
             if body_ty.is_numeric() && body_ty != *ret_type {
                 *ret_type = body_ty;
             }
@@ -6049,26 +6049,6 @@ pub(crate) fn for_each_return_mut(e: &mut TypedExpr, f: &mut dyn FnMut(&mut Type
         }
         other => for_each_child_mut(other, &mut |c| for_each_return_mut(c, f)),
     }
-}
-
-/// Whether the function whose body is `e` has a `return` that is not its tail.
-fn has_early_return(e: &TypedExpr) -> bool {
-    let mut any = false;
-    lin_check::typed_ir::for_each_return(e, &mut |_| any = true);
-    any
-}
-
-/// The type a function body evaluates to over all of its results: the tail's type, or, when early
-/// `return`s yield other types, the type they all agree on with the tail.
-fn function_result_type(body: &TypedExpr) -> Type {
-    let tail = function_tail_type(body);
-    let mut agree = true;
-    lin_check::typed_ir::for_each_return(body, &mut |v| {
-        if function_tail_type(v) != tail {
-            agree = false;
-        }
-    });
-    if agree { tail } else { body.ty() }
 }
 
 /// The type a function body ultimately evaluates to: the trailing expression of a Block (skipping
