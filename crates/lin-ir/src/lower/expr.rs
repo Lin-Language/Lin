@@ -908,11 +908,13 @@ pub(crate) fn lower_block_stmts(
         }
     }
 
-    // If the sort didn't cover all inner fns (cycle among inner functions), fall back to
-    // source order for the remaining ones — they're mutually recursive and ordering can't help;
-    // they would have crashed before this fix too.
+    // Functions the sort could not order sit on, or downstream of, a capture cycle (mutual
+    // recursion). They are lowered in source order; a capture of a function not yet lowered goes
+    // through a cell (see `FnCycleCells`).
+    let mut cyclic_group: HashSet<usize> = HashSet::new();
     for &slot in &inner_fn_slots {
         if !topo_order.contains(&slot) {
+            cyclic_group.insert(slot);
             topo_order.push(slot);
         }
     }
@@ -940,19 +942,164 @@ pub(crate) fn lower_block_stmts(
     let mut topo_iter = topo_order.iter();
     let fn_pos_set: HashSet<usize> = fn_stmt_positions.iter().copied().collect();
 
+    let mut cycle = if cyclic_group.is_empty() {
+        None
+    } else {
+        Some(FnCycleCells::new(stmts, block_expr, &topo_order, &slot_to_stmt, cyclic_group, builder))
+    };
+
     for (i, stmt) in stmts.iter().enumerate() {
         if fn_pos_set.contains(&i) {
             // This is a fn stmt slot; take the next from the topo order.
             if let Some(&topo_slot) = topo_iter.next() {
                 let original_idx = slot_to_stmt[&topo_slot];
-                lower_stmt(&stmts[original_idx], builder, ctx);
+                match cycle.as_mut() {
+                    Some(c) => c.lower_member(&stmts[original_idx], builder, ctx),
+                    None => lower_stmt(&stmts[original_idx], builder, ctx),
+                }
             }
         } else {
             lower_stmt(stmt, builder, ctx);
         }
     }
+    if let Some(c) = cycle {
+        c.register_break(builder);
+    }
     // Slow path (inner fn stmts): no packed-elem views were registered.
     vec![]
+}
+
+/// Mutually recursive local functions. A member lowered before the function it captures cannot
+/// capture a closure value that does not exist yet, so that capture is a cell: created empty up
+/// front, shared by reference with the capturing closure, and filled once the captured function
+/// has been lowered. The cell owns a reference to the closure it holds, which makes the cycle
+/// self-keeping; when no member of the group can outlive the block, the cells are emptied at the
+/// block's exit (`FnCycleCells::register_break`) so the ordinary refcounts free the group. A group
+/// that may escape keeps its cells filled (a leak, never a dangling closure).
+struct FnCycleCells {
+    cells: HashMap<usize, (Temp, Type)>,
+    pending: std::collections::HashSet<usize>,
+    breakable: bool,
+}
+
+impl FnCycleCells {
+    fn new(
+        stmts: &[TypedStmt],
+        block_expr: Option<&TypedExpr>,
+        order: &[usize],
+        slot_to_stmt: &HashMap<usize, usize>,
+        group: std::collections::HashSet<usize>,
+        builder: &mut FuncBuilder,
+    ) -> Self {
+        let mut defined: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut forward: Vec<usize> = Vec::new();
+        for &slot in order {
+            if let TypedStmt::Val { value: TypedExpr::Function { captures, .. }, .. } = &stmts[slot_to_stmt[&slot]] {
+                for cap in captures {
+                    if cap.outer_slot != slot
+                        && slot_to_stmt.contains_key(&cap.outer_slot)
+                        && !defined.contains(&cap.outer_slot)
+                        && !forward.contains(&cap.outer_slot)
+                    {
+                        forward.push(cap.outer_slot);
+                    }
+                }
+            }
+            defined.insert(slot);
+        }
+        let mut cells = HashMap::new();
+        for slot in forward {
+            let TypedStmt::Val { ty, .. } = &stmts[slot_to_stmt[&slot]] else { continue };
+            let init = builder.const_temp(Const::Null);
+            let cell = builder.alloc_temp(Type::TypeVar(u32::MAX));
+            builder.emit(Instruction::MakeCell { dst: cell, init, ty: ty.clone(), stack: false });
+            builder.created_cells.push((cell, ty.clone(), builder.current_block));
+            cells.insert(slot, (cell, ty.clone()));
+        }
+        let breakable = !group_may_escape(stmts, block_expr, &group, slot_to_stmt);
+        let pending = cells.keys().copied().collect();
+        FnCycleCells { cells, pending, breakable }
+    }
+
+    fn lower_member(&mut self, stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut LowerCtx) {
+        let TypedStmt::Val { slot, value: TypedExpr::Function { .. }, .. } = stmt else {
+            return lower_stmt(stmt, builder, ctx);
+        };
+        let mut stmt = stmt.clone();
+        if let TypedStmt::Val { value: TypedExpr::Function { captures, .. }, .. } = &mut stmt {
+            for cap in captures.iter_mut() {
+                if self.pending.contains(&cap.outer_slot) && cap.outer_slot != *slot {
+                    cap.is_mutable = true;
+                    let (cell, cell_ty) = &self.cells[&cap.outer_slot];
+                    builder.slots.insert(cap.outer_slot, *cell);
+                    builder.cell_slots.insert(cap.outer_slot, cell_ty.clone());
+                }
+            }
+        }
+        lower_stmt(&stmt, builder, ctx);
+        builder.cell_slots.remove(slot);
+        if let Some((cell, ty)) = self.cells.get(slot) {
+            if let Some(&closure) = builder.slots.get(slot) {
+                builder.emit(Instruction::CellSet { cell: *cell, value: closure, ty: ty.clone() });
+            }
+            self.pending.remove(slot);
+        }
+    }
+
+    /// Queue the cells to be emptied at the end of the enclosing block.
+    fn register_break(self, builder: &mut FuncBuilder) {
+        if self.breakable {
+            for (_, (cell, ty)) in self.cells {
+                builder.cycle_cells.push((cell, ty));
+            }
+        }
+    }
+}
+
+/// True when a function of the group (or a closure that captured one) may be referenced after the
+/// block ends: a group function used as a value rather than called, or captured by a closure that
+/// is not itself a member of the group.
+fn group_may_escape(
+    stmts: &[TypedStmt],
+    block_expr: Option<&TypedExpr>,
+    group: &std::collections::HashSet<usize>,
+    members: &HashMap<usize, usize>,
+) -> bool {
+    fn walk(e: &TypedExpr, group: &std::collections::HashSet<usize>) -> bool {
+        match e {
+            TypedExpr::LocalGet { slot, .. } => group.contains(slot),
+            TypedExpr::Call { func, args, .. } => {
+                let callee_escapes = match &**func {
+                    TypedExpr::LocalGet { slot, .. } if group.contains(slot) => false,
+                    f => walk(f, group),
+                };
+                callee_escapes || args.iter().any(|a| walk(a, group))
+            }
+            TypedExpr::Function { captures, body, .. } => {
+                captures.iter().any(|c| group.contains(&c.outer_slot)) || walk(body, group)
+            }
+            _ => {
+                let mut found = false;
+                crate::monomorphize::for_each_child(e, &mut |c| found = found || walk(c, group));
+                found
+            }
+        }
+    }
+    let member_stmts: std::collections::HashSet<usize> = members.values().copied().collect();
+    for (i, s) in stmts.iter().enumerate() {
+        if let (true, TypedStmt::Val { value: TypedExpr::Function { body, .. }, .. }) = (member_stmts.contains(&i), s) {
+            if walk(body, group) {
+                return true;
+            }
+            continue;
+        }
+        let mut found = false;
+        crate::monomorphize::for_each_child_stmt(s, &mut |c| found = found || walk(c, group));
+        if found {
+            return true;
+        }
+    }
+    block_expr.is_some_and(|e| walk(e, group))
 }
 
 pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
@@ -1542,8 +1689,20 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let outer_slots = builder.slots.clone();
             let cells_before = builder.created_cells.len();
             let block_start = builder.current_block;
+            let cycles_before = builder.cycle_cells.len();
             let view_slots = lower_block_stmts(stmts, Some(expr), builder, ctx);
             let result = lower_expr(expr, builder, ctx);
+            let ends_in_tail_call = builder.diverged_blocks.contains(&builder.current_block);
+            if builder.cycle_cells.len() > cycles_before {
+                if !ends_in_tail_call && !builder.is_current_block_terminated() {
+                    let null = builder.const_temp(Const::Null);
+                    for (cell, ty) in builder.cycle_cells.split_off(cycles_before) {
+                        builder.emit(Instruction::CellSet { cell, value: null, ty });
+                    }
+                } else {
+                    builder.cycle_cells.truncate(cycles_before);
+                }
+            }
             // A `var` cell made inside this block is dead at the block's end, but the function-exit
             // `FreeCell` cannot reach it unless the block runs on the entry path. Free it here when it
             // was created in the block's start block (a branch of an `if`/`match`), or in a later block
@@ -1555,7 +1714,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // sound. Entry-block cells stay with the function-exit pass. A block that ends in a self
             // tail call is dead after the jump; its cells are freed ahead of that jump instead
             // (`free_cells_before_tail_call`).
-            let ends_in_tail_call = builder.diverged_blocks.contains(&builder.current_block);
             if block_start != BlockId(0) && !ends_in_tail_call && !builder.is_current_block_terminated() {
                 let to_free: Vec<(Temp, Type)> = builder.created_cells[cells_before..]
                     .iter()
@@ -1588,7 +1746,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 .keys()
                 .filter(|k| {
                     !stmts.iter().any(|s| stmt_defines_slot(s, **k))
-                        && stmts.iter().any(|s| stmt_reassigns_slot(s, **k))
+                        && (stmts.iter().any(|s| stmt_reassigns_slot(s, **k)) || expr_reassigns_slot(expr, **k))
                 })
                 .filter_map(|k| builder.slots.get(k).copied())
                 .collect();
@@ -1605,6 +1763,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             for (k, v) in &outer_slots {
                 if !stmts.iter().any(|s| stmt_defines_slot(s, *k))
                     && !stmts.iter().any(|s| stmt_reassigns_slot(s, *k))
+                    && !expr_reassigns_slot(expr, *k)
                 {
                     builder.slots.insert(*k, *v);
                 }

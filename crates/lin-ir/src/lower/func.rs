@@ -387,6 +387,7 @@ pub(crate) fn lower_function_expr_with_id(
         diverged_blocks: std::collections::HashSet::new(),
         cell_slots: HashMap::new(),
         created_cells: Vec::new(),
+        cycle_cells: Vec::new(),
         nonneg_range_ivs: std::collections::HashSet::new(),
         local_fn_exprs: HashMap::new(),
         local_direct_fns: builder.local_direct_fns.clone(),
@@ -1081,58 +1082,16 @@ pub(crate) fn stmt_reassigns_slot(stmt: &TypedStmt, slot: usize) -> bool {
 
 pub(crate) fn expr_reassigns_slot(expr: &TypedExpr, slot: usize) -> bool {
     match expr {
-        TypedExpr::LocalSet { slot: s, value, .. } => *s == slot || expr_reassigns_slot(value, slot),
+        TypedExpr::LocalSet { slot: s, .. } if *s == slot => true,
         // A nested function body has its OWN slot namespace; a reassignment of the SAME outer
         // slot inside it is a captured-`var` mutation handled through the cell, not a plain-SSA
         // rebind of the enclosing block's slot — so do not recurse into nested functions here.
         TypedExpr::Function { .. } => false,
-        TypedExpr::Block { stmts, expr, .. } => {
-            stmts.iter().any(|s| stmt_reassigns_slot(s, slot)) || expr_reassigns_slot(expr, slot)
+        _ => {
+            let mut found = false;
+            crate::monomorphize::for_each_child(expr, &mut |c| found = found || expr_reassigns_slot(c, slot));
+            found
         }
-        TypedExpr::If { cond, then_br, else_br, .. } => {
-            expr_reassigns_slot(cond, slot)
-                || expr_reassigns_slot(then_br, slot)
-                || expr_reassigns_slot(else_br, slot)
-        }
-        TypedExpr::Match { scrutinee, arms, .. } => {
-            expr_reassigns_slot(scrutinee, slot)
-                || arms.iter().any(|arm| {
-                    arm.guard.as_ref().is_some_and(|g| expr_reassigns_slot(g, slot))
-                        || expr_reassigns_slot(&arm.body, slot)
-                })
-        }
-        TypedExpr::Call { func, args, .. } => {
-            expr_reassigns_slot(func, slot) || args.iter().any(|a| expr_reassigns_slot(a, slot))
-        }
-        TypedExpr::BinaryOp { left, right, .. } => {
-            expr_reassigns_slot(left, slot) || expr_reassigns_slot(right, slot)
-        }
-        TypedExpr::UnaryOp { operand, .. } => expr_reassigns_slot(operand, slot),
-        TypedExpr::Coerce { expr, .. } => expr_reassigns_slot(expr, slot),
-        TypedExpr::MakeArray { elements, .. } => elements.iter().any(|e| expr_reassigns_slot(e, slot)),
-        TypedExpr::MakeObject { fields, spreads, computed_fields, .. } => {
-            fields.iter().any(|(_, v)| expr_reassigns_slot(v, slot))
-                || spreads.iter().any(|s| expr_reassigns_slot(s, slot))
-                || computed_fields.iter().any(|(k, v)| expr_reassigns_slot(k, slot) || expr_reassigns_slot(v, slot))
-        }
-        TypedExpr::Index { object, key, .. } => {
-            expr_reassigns_slot(object, slot) || expr_reassigns_slot(key, slot)
-        }
-        TypedExpr::IndexSet { object, key, value, .. } => {
-            expr_reassigns_slot(object, slot)
-                || expr_reassigns_slot(key, slot)
-                || expr_reassigns_slot(value, slot)
-        }
-        TypedExpr::FieldGet { object, .. } => expr_reassigns_slot(object, slot),
-        TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => expr_reassigns_slot(expr, slot),
-        TypedExpr::StringInterp { parts, .. } => parts.iter().any(|p| {
-            if let TypedStringPart::Expr(e) = p {
-                expr_reassigns_slot(e, slot)
-            } else {
-                false
-            }
-        }),
-        _ => false,
     }
 }
 

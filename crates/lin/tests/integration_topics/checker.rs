@@ -3748,3 +3748,224 @@ print(toString(r["f"](1) + pick[0](2)))
     ));
     assert_eq!(ok, vec!["5"]);
 }
+
+fn assert_narrowing_rejected(src: &str) {
+    let (ok, msg) = check_source(src);
+    assert!(!ok, "expected a type error, got success for:\n{src}");
+    assert!(msg.contains("Cannot apply operator"), "unexpected diagnostic: {msg}");
+}
+
+#[test]
+fn test_stale_narrowing_after_assignment_nested_if_in_else_branch() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+val f = (i: Int32 | Null, c: Boolean): Int32 =>
+  var x: Int32 | Null = i
+  if x == null then 0 else
+    if c then x = null
+    x + 1
+print("${f(4, true)}")
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_after_assignment_e_before() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for } from "std/iter"
+
+val f = (i: Int32 | Null): Int32 =>
+  var x: Int32 | Null = i
+  val clear = (): Null =>
+    x = null
+    null
+  if x == null then 0 else
+    clear()
+    x + 1
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_after_assignment_e_block() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for } from "std/iter"
+
+val f = (i: Int32 | Null, c: Boolean): Int32 =>
+  var x: Int32 | Null = i
+  if x == null then 0 else
+    val q = if c then
+      print("a")
+      x = null
+      1
+    else 2
+    x + 1
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_after_assignment_e_deep() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for } from "std/iter"
+
+val f = (i: Int32 | Null, c: Boolean): Int32 =>
+  var x: Int32 | Null = i
+  if x != null then
+    if c then
+      if c then x = null
+    x + 1
+  else 0
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_after_assignment_e_idxvar() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for } from "std/iter"
+
+val f = (m: { String: Int32 }, c: Boolean): Int32 =>
+  var mm = m
+  if mm["k"] != null then
+    if c then mm = {}
+    mm["k"] + 1
+  else 0
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_after_assignment_e_index() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for } from "std/iter"
+
+val f = (m: { String: Int32 | Null }, c: Boolean): Int32 =>
+  if m["k"] != null then
+    if c then m["k"] = null
+    m["k"] + 1
+  else 0
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_after_assignment_e_index_match() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for } from "std/iter"
+
+val f = (m: { String: Int32 | Null }, c: Int32): Int32 =>
+  if m["k"] != null then
+    match c
+      is 1 => m["k"] = null
+      else => 0
+    m["k"] + 1
+  else 0
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_after_assignment_e_lambda() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for } from "std/iter"
+
+val f = (i: Int32 | Null): Int32 =>
+  var x: Int32 | Null = i
+  if x == null then 0 else
+    [1, 2].for(k => x = null)
+    x + 1
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_after_assignment_e_loopcb() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for } from "std/iter"
+
+val f = (i: Int32 | Null): Int32 =>
+  var x: Int32 | Null = i
+  val go = (): Int32 =>
+    if x == null then 0 else
+      [1, 2].for(k => x = null)
+      x + 1
+  go()
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_after_assignment_e_match() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for } from "std/iter"
+
+val f = (i: Int32 | Null, c: Int32): Int32 =>
+  var x: Int32 | Null = i
+  if x == null then 0 else
+    match c
+      is 1 => x = null
+      else => 0
+    x + 1
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_after_assignment_e_rec() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for } from "std/iter"
+
+type R = { "f": Int32 | Null }
+val f = (r: R, c: Boolean): Int32 =>
+  if r["f"] != null then
+    if c then r["f"] = null
+    r["f"] + 1
+  else 0
+"##);
+}
+
+#[test]
+fn test_narrowing_kept_where_sound_ok_index_renarrow() {
+    let (ok, msg) = check_source(r##"import { print } from "std/io"
+import { for } from "std/iter"
+
+val f = (m: { String: Int32 | Null }, c: Boolean): Int32 =>
+  if m["k"] != null then
+    if c then m["k"] = null
+    if m["k"] != null then m["k"] + 1 else 0
+  else 0
+"##);
+    assert!(ok, "{msg}");
+}
+
+#[test]
+fn test_narrowing_kept_where_sound_ok_nonnull() {
+    let (ok, msg) = check_source(r##"import { print } from "std/io"
+import { for } from "std/iter"
+
+val f = (i: Int32 | Null): Int32 =>
+  var x: Int32 | Null = i
+  if x == null then 0 else
+    x = 5
+    x + 1
+"##);
+    assert!(ok, "{msg}");
+}
+
+#[test]
+fn test_narrowing_kept_where_sound_ok_renarrow() {
+    let (ok, msg) = check_source(r##"import { print } from "std/io"
+import { for } from "std/iter"
+
+val f = (i: Int32 | Null, c: Boolean): Int32 =>
+  var x: Int32 | Null = i
+  if x == null then 0 else
+    if c then x = null
+    if x == null then 0 else x + 1
+"##);
+    assert!(ok, "{msg}");
+}
+
+#[test]
+fn test_narrowing_kept_where_sound_ok_same() {
+    let (ok, msg) = check_source(r##"import { print } from "std/io"
+import { for } from "std/iter"
+
+val f = (i: Int32 | Null, c: Boolean): Int32 =>
+  var x: Int32 | Null = i
+  if x == null then 0 else
+    if c then x = x + 1
+    x + 1
+"##);
+    assert!(ok, "{msg}");
+}

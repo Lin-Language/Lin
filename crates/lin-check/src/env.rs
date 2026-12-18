@@ -237,6 +237,37 @@ impl TypeEnv {
     }
 
     /// Update the declared type of an existing binding (used for forward-declared functions).
+    /// After assigning to a flow-narrowed `var`, replace the narrowing shadow of `slot`'s binding in
+    /// EVERY enclosing scope that holds one (not just the innermost): the assignment may have
+    /// happened in a nested branch whose scope is popped, leaving the outer refinement stale.
+    pub fn widen_narrowing_shadows(&mut self, name: &str, declared_ty: &Type, slot: usize) {
+        for scope in self.scopes.iter_mut() {
+            if let Some(info) = scope.bindings.get_mut(name) {
+                if info.slot == slot && info.declared_ty.is_some() {
+                    info.ty = declared_ty.clone();
+                    info.declared_ty = None;
+                    info.narrowed_ty = None;
+                }
+            }
+        }
+    }
+
+    /// Drop every narrowing of the bindings in `slots` (mutable captures that some closure assigns):
+    /// a call may run such a closure, so a refinement made before the call no longer holds.
+    pub fn widen_narrowings_of_slots(&mut self, slots: &std::collections::HashSet<usize>) {
+        for scope in self.scopes.iter_mut() {
+            for info in scope.bindings.values_mut() {
+                if !slots.contains(&info.slot) {
+                    continue;
+                }
+                info.narrowed_ty = None;
+                if let Some(declared) = info.declared_ty.take() {
+                    info.ty = declared;
+                }
+            }
+        }
+    }
+
     pub fn update_type(&mut self, name: &str, ty: Type) {
         for scope in self.scopes.iter_mut().rev() {
             if let Some(info) = scope.bindings.get_mut(name) {

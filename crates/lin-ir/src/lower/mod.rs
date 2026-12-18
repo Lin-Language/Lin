@@ -1163,6 +1163,9 @@ pub(crate) struct FuncBuilder {
     /// conditional/loop branch (e.g. `_qsort`'s `var i` inside `if lo < hi`) are NOT in the
     /// entry block, would fail dominance at the merge exit, and are left leaking (sound).
     created_cells: Vec<(Temp, Type, BlockId)>,
+    /// Cells holding the closures of a mutually recursive local function group that cannot outlive
+    /// the enclosing block; the block empties them at its exit to break the reference cycle.
+    cycle_cells: Vec<(Temp, Type)>,
     /// Temps that are provably non-negative range induction variables (range-for IVs whose
     /// start expression is a non-negative literal). `lower_expr` sets `nonneg: true` on any
     /// `Instruction::Index` whose `key` temp is in this set, enabling the flat-array read
@@ -1239,6 +1242,7 @@ impl FuncBuilder {
             diverged_blocks: std::collections::HashSet::new(),
             cell_slots: HashMap::new(),
             created_cells: Vec::new(),
+            cycle_cells: Vec::new(),
             nonneg_range_ivs: std::collections::HashSet::new(),
             local_fn_exprs: HashMap::new(),
             local_direct_fns: HashMap::new(),

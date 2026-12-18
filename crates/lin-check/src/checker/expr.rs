@@ -1081,12 +1081,14 @@ impl Checker {
                 }
                 let r = self.infer_call(func, args, *partial, *span);
                 self.clear_index_narrowings_after_call();
+                self.env.widen_narrowings_of_slots(&self.closure_assigned_slots);
                 if let Ok(t) = &r { self.note_handle_call(t); }
                 r
             }
             Expr::DotCall { receiver, method, method_span, args, partial, span, .. } => {
                 let r = self.infer_dot_call(receiver, method, *method_span, args, *partial, *span);
                 self.clear_index_narrowings_after_call();
+                self.env.widen_narrowings_of_slots(&self.closure_assigned_slots);
                 if let Ok(t) = &r { self.note_handle_call(t); }
                 r
             }
@@ -3895,6 +3897,7 @@ impl Checker {
         // type. The narrowing is also invalidated after the assignment so subsequent reads in the
         // same block see the declared type rather than the stale refinement.
         let is_narrowing_shadow = info.declared_ty.is_some();
+        let info_ty = info.ty.clone();
         let expected_ty = info.declared_ty.clone().unwrap_or_else(|| info.ty.clone());
         let slot = info.slot;
         let def_span = info.def_span;
@@ -3904,6 +3907,7 @@ impl Checker {
         if var_scope_depth > 0 {
             for (i, &fn_entry_depth) in self.function_scope_depths.iter().enumerate().rev() {
                 if var_scope_depth < fn_entry_depth {
+                    self.closure_assigned_slots.insert(slot);
                     if let Some(captures) = self.capture_stack.get_mut(i) {
                         captures.entry(slot).or_insert_with(|| Capture {
                             name: target.to_string(),
@@ -3917,12 +3921,16 @@ impl Checker {
                 }
             }
         }
+        let narrowed_ty = info_ty;
         let typed_value = self.check_expr(value, &expected_ty)?;
         self.span_type_map.push((span, expected_ty.to_string(), def_span));
         // Invalidate active narrowing: for a `define_narrowed` shadow push a counter-shadow in the
         // current scope with the declared type so subsequent reads in this block see the declared
         // type, not the stale refinement; for a `narrow()` refinement clear the narrowed_ty field.
-        if is_narrowing_shadow {
+        if is_narrowing_shadow && self.types_compatible(&typed_value.ty(), &narrowed_ty) {
+            // The new value still has the narrowed type, so the refinement stays valid.
+        } else if is_narrowing_shadow {
+            self.env.widen_narrowing_shadows(target, &expected_ty, slot);
             self.env.push_post_assign_shadow(target.to_string(), expected_ty.clone(), slot, is_mutable);
         } else {
             self.env.clear_narrowing(target);

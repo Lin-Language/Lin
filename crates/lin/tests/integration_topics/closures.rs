@@ -4893,3 +4893,169 @@ print(c)
 "####, &["[\"l\", \"r\"]", "[[\"l\", \"r\"]]", "[null]"]),
     ]);
 }
+
+#[test]
+fn test_mutually_recursive_local_functions_run() {
+    assert_eq!(run(r##"import { print } from "std/io"
+val f = (n: Int32): Boolean =>
+  val even = (k: Int32): Boolean =>
+    if k == 0 then true else odd(k - 1)
+  val odd = (k: Int32): Boolean =>
+    if k == 0 then false else even(k - 1)
+  even(n)
+print("${f(10)}")
+"##), vec!["true"]);
+}
+
+#[test]
+fn test_mutually_recursive_local_functions_with_captures_cycles_and_escape() {
+    let out = run(r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+
+val withCaptures = (n: Int32, label: String): String =>
+  var calls = 0
+  val bonus = n * 2
+  val even = (k: Int32): Boolean =>
+    calls = calls + 1
+    if k == 0 then true else odd(k - 1)
+  val odd = (k: Int32): Boolean =>
+    calls = calls + bonus
+    if k == 0 then false else even(k - 1)
+  val r = even(n)
+  "${label}:${r}:${calls}"
+
+val threeWay = (n: Int32): Int32 =>
+  val a = (k: Int32): Int32 => if k <= 0 then 0 else 1 + b(k - 1)
+  val b = (k: Int32): Int32 => if k <= 0 then 0 else 2 + c(k - 1)
+  val c = (k: Int32): Int32 => if k <= 0 then 0 else 3 + a(k - 1)
+  a(n)
+
+val escaping = (n: Int32): (Int32) => Boolean =>
+  val tag = n + 1
+  val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
+  val odd = (k: Int32): Boolean => if k == 0 then tag < 0 else even(k - 1)
+  even
+
+val inLambda = (n: Int32): Boolean[] =>
+  val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
+  val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
+  range(0, n).map(i => even(i))
+
+print(withCaptures(10, "s"))
+print("${threeWay(10)}")
+val e = escaping(3)
+print("${e(10)} ${e(7)}")
+print("${inLambda(5)}")
+"##);
+    assert_eq!(out, vec!["s:true:106", "19", "true false", "[true, false, true, false, true]"]);
+}
+
+const LOCAL_FN_CYCLE_SRC: &str = r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+
+val withCaptures = (n: Int32, label: String): String =>
+  var calls = 0
+  val bonus = n * 2
+  val even = (k: Int32): Boolean =>
+    calls = calls + 1
+    if k == 0 then true else odd(k - 1)
+  val odd = (k: Int32): Boolean =>
+    calls = calls + bonus
+    if k == 0 then false else even(k - 1)
+  val r = even(n)
+  "${label}:${r}:${calls}"
+
+val threeWay = (n: Int32): Int32 =>
+  val a = (k: Int32): Int32 => if k <= 0 then 0 else 1 + b(k - 1)
+  val b = (k: Int32): Int32 => if k <= 0 then 0 else 2 + c(k - 1)
+  val c = (k: Int32): Int32 => if k <= 0 then 0 else 3 + a(k - 1)
+  a(n)
+
+val escaping = (n: Int32): (Int32) => Boolean =>
+  val tag = n + 1
+  val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
+  val odd = (k: Int32): Boolean => if k == 0 then tag < 0 else even(k - 1)
+  even
+
+val inLambda = (n: Int32): Boolean[] =>
+  val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
+  val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
+  range(0, n).map(i => even(i))
+
+print(withCaptures(10, "s"))
+print("${threeWay(10)}")
+val e = escaping(3)
+print("${e(10)} ${e(7)}")
+print("${inLambda(5)}")
+"##;
+
+#[test]
+fn test_mutually_recursive_local_functions_under_asan() {
+    if let Some(out) = run_asan_case(LOCAL_FN_CYCLE_SRC, true, false) {
+        assert_eq!(out, vec!["s:true:106", "19", "true false", "[true, false, true, false, true]"]);
+    }
+}
+
+#[test]
+fn test_non_escaping_local_function_cycle_does_not_leak_per_call() {
+    assert_no_per_call_leak(
+        |n| {
+            r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+
+val probe = (n: Int32): Int32 =>
+  var calls = 0
+  val bonus = n * 2
+  val even = (k: Int32): Boolean =>
+    calls = calls + 1
+    if k == 0 then true else odd(k - 1)
+  val odd = (k: Int32): Boolean =>
+    calls = calls + bonus
+    if k == 0 then false else even(k - 1)
+  val three_a = (k: Int32): Int32 => if k <= 0 then 0 else 1 + three_b(k - 1)
+  val three_b = (k: Int32): Int32 => if k <= 0 then 0 else 2 + three_c(k - 1)
+  val three_c = (k: Int32): Int32 => if k <= 0 then 0 else 3 + three_a(k - 1)
+  val r = even(n)
+  calls + three_a(n) + (if r then 1 else 0)
+
+var total = 0
+range(0, %N%).for(i =>
+  total = total + probe(i)
+)
+print("${total > 0}")
+"##.replace("%N%", &n.to_string())
+        },
+        "local_fn_cycle",
+    );
+}
+
+#[test]
+fn test_non_escaping_local_function_cycle_is_leak_free_under_asan() {
+    let src = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+
+val probe = (n: Int32): Int32 =>
+  var calls = 0
+  val bonus = n * 2
+  val even = (k: Int32): Boolean =>
+    calls = calls + 1
+    if k == 0 then true else odd(k - 1)
+  val odd = (k: Int32): Boolean =>
+    calls = calls + bonus
+    if k == 0 then false else even(k - 1)
+  val three_a = (k: Int32): Int32 => if k <= 0 then 0 else 1 + three_b(k - 1)
+  val three_b = (k: Int32): Int32 => if k <= 0 then 0 else 2 + three_c(k - 1)
+  val three_c = (k: Int32): Int32 => if k <= 0 then 0 else 3 + three_a(k - 1)
+  val r = even(n)
+  calls + three_a(n) + (if r then 1 else 0)
+
+var total = 0
+range(0, 50).for(i =>
+  total = total + probe(i)
+)
+print("${total > 0}")
+"##;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, vec!["true"]);
+    }
+}

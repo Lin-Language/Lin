@@ -59,6 +59,8 @@ pub struct Checker {
     capture_stack: Vec<std::collections::HashMap<usize, Capture>>,
     /// Scope depth when each function was entered (parallel to capture_stack).
     function_scope_depths: Vec<usize>,
+    /// Slots of outer `var`s assigned from inside a closure; a call may run that closure.
+    closure_assigned_slots: std::collections::HashSet<usize>,
     /// (use_span, display_type, def_span) — collected for every identifier use.
     /// Used by the LSP for hover and go-to-definition.
     pub span_type_map: Vec<(Span, String, Option<Span>)>,
@@ -354,6 +356,7 @@ impl Checker {
             trailing_stmts: Vec::new(),
             capture_stack: Vec::new(),
             function_scope_depths: Vec::new(),
+            closure_assigned_slots: std::collections::HashSet::new(),
             span_type_map: Vec::new(),
             record_expr_types: false,
             expr_type_records: Vec::new(),
