@@ -113,7 +113,7 @@ pub(crate) fn strip_coerce(e: &TypedExpr) -> &TypedExpr {
     }
 }
 
-pub(crate) fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
+pub fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
     match expr {
         TypedExpr::BinaryOp { left, right, .. } => {
             f(left);
@@ -256,27 +256,52 @@ fn closure_mutable_capture(
     None
 }
 
-/// The tail expressions of a function body that can yield a function value (a literal, a call or a
-/// named function), through blocks and branches.
+/// The result values of a function body that can yield a function value (a literal, a call or a
+/// named function): its tail leaves and every `return`.
 fn returned_functions<'e>(e: &'e TypedExpr, out: &mut Vec<&'e TypedExpr>) {
-    match strip_coerce(e) {
-        f @ (TypedExpr::Function { .. } | TypedExpr::Call { .. } | TypedExpr::LocalGet { .. }) => {
-            out.push(f)
-        }
-        TypedExpr::Block { expr, .. } => returned_functions(expr, out),
-        TypedExpr::If {
-            then_br, else_br, ..
-        } => {
-            returned_functions(then_br, out);
-            returned_functions(else_br, out);
+    for_each_result_value(e, &mut |v| match strip_coerce(v) {
+        f @ (TypedExpr::Function { .. } | TypedExpr::Call { .. } | TypedExpr::LocalGet { .. }) => out.push(f),
+        _ => {}
+    });
+}
+
+/// The leaves a body's value comes from when it falls off its end: through block tails and
+/// `if`/`match` branches.
+fn tail_leaves<'a>(e: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
+    match e {
+        TypedExpr::Block { expr, .. } => tail_leaves(expr, f),
+        TypedExpr::If { then_br, else_br, .. } => {
+            tail_leaves(then_br, f);
+            tail_leaves(else_br, f);
         }
         TypedExpr::Match { arms, .. } => {
             for a in arms {
-                returned_functions(&a.body, out);
+                tail_leaves(&a.body, f);
             }
         }
-        _ => {}
+        other => f(other),
     }
+}
+
+/// The value of every `return` that leaves the function whose body is `e`, anywhere in it; nested
+/// functions are not entered.
+pub fn for_each_return<'a>(e: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
+    match e {
+        TypedExpr::Function { .. } => {}
+        TypedExpr::Return { value, .. } => {
+            f(value);
+            for_each_return(value, f);
+        }
+        other => for_each_child(other, &mut |c| for_each_return(c, f)),
+    }
+}
+
+/// Every value the function whose body is `e` can yield: its tail leaves and the value of each of
+/// its `return`s. Passes that look at "the result" of a function must go through this, so an early
+/// `return` is treated exactly like a tail value.
+pub fn for_each_result_value<'a>(e: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
+    tail_leaves(e, f);
+    for_each_return(e, f);
 }
 
 struct Walk<'a> {

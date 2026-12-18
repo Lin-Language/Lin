@@ -256,7 +256,7 @@ fn for_each_child_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
 }
 
 /// Apply `f` to each direct child expression of `e`, including the statements of a block.
-fn for_each_child(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+pub fn for_each_child(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     match e {
         Expr::IntLit(..)
         | Expr::FloatLit(..)

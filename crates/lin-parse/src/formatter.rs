@@ -83,6 +83,7 @@ thread_local! {
     /// be parenthesised (`(i) => …`) to re-parse. `fmt_function` reads this for its OWN params,
     /// then clears it while rendering the body so a nested non-argument lambda isn't affected.
     static IN_ARG_POSITION: RefCell<bool> = const { RefCell::new(false) };
+    static IN_DELIMS: RefCell<bool> = const { RefCell::new(false) };
     /// One-shot HARD break: the NEXT array/object literal renders multi-line even if it fits and
     /// the author wrote it inline (the author-inline-wins rule yields to this). Set by the
     /// over-budget trailing-lambda path so `test("long name", () => [ shortbody ])` breaks the
@@ -161,6 +162,29 @@ fn with_arg_position<R>(v: bool, f: impl FnOnce() -> R) -> R {
     let prev = IN_ARG_POSITION.with(|c| c.replace(v));
     let r = f();
     IN_ARG_POSITION.with(|c| *c.borrow_mut() = prev);
+    r
+}
+
+/// Whether the expression being rendered sits inside a `()`, `[]` or `{}` pair, where indentation is
+/// not significant and a lambda body needs no `return`.
+fn in_delims() -> bool {
+    IN_DELIMS.with(|c| *c.borrow())
+}
+
+fn delimits(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Call { .. } | Expr::DotCall { .. } | Expr::Array(..) | Expr::Object(..) | Expr::Index { .. } | Expr::TupleArgs(..)
+    )
+}
+
+fn with_delims<R>(expr: &Expr, f: impl FnOnce() -> R) -> R {
+    if !delimits(expr) {
+        return f();
+    }
+    let prev = IN_DELIMS.with(|c| c.replace(true));
+    let r = f();
+    IN_DELIMS.with(|c| *c.borrow_mut() = prev);
     r
 }
 
@@ -1892,6 +1916,10 @@ fn is_atomic(expr: &Expr) -> bool {
 /// Used for string interpolation parts, patterns, and cases where we know
 /// the expression fits on one line.
 fn fmt_inline(expr: &Expr) -> String {
+    with_delims(expr, || fmt_inline_impl(expr))
+}
+
+fn fmt_inline_impl(expr: &Expr) -> String {
     match expr {
         Expr::IntLit(n, suffix, span) => fmt_int_lit(*n, suffix, span),
         Expr::FloatLit(f, suffix, _) => format!("{}{}", format_float(*f), suffix_str(suffix)),
@@ -2206,6 +2234,10 @@ fn fmt_interp(parts: &[StringPart], span: Span) -> String {
 ///            building child indents and line-length budget).
 /// `is_stmt`— true when this expression is in statement position.
 fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
+    with_delims(expr, || fmt_expr_impl(expr, is_stmt, ind))
+}
+
+fn fmt_expr_impl(expr: &Expr, is_stmt: bool, ind: &str) -> String {
     let child_ind = format!("{}  ", ind);
 
     match expr {
@@ -2807,7 +2839,8 @@ fn fmt_function(
         // a single-expression body that started on the `=>` line is only moved there with one.
         let needs_return = !matches!(body, Expr::Block(..) | Expr::Return(..))
             && !author_body_on_new_line
-            && !in_arg_position();
+            && !in_arg_position()
+            && !in_delims();
         let body_str = if needs_return { format!("return {}", body_str) } else { body_str };
         let indented = indent_first(&body_str, &child_ind);
         // `body_leading` lines already carry `child_ind` and trailing newlines.

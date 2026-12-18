@@ -1210,3 +1210,14 @@ fn test_fmt_keeps_field_comments_in_an_inline_if_return_object() {
     assert_eq!(out.matches("//").count(), 2, "field comments were dropped:\n{}", out);
     assert_eq!(out, fmt(&out), "not idempotent:\n{}", out);
 }
+
+#[test]
+fn test_fmt_does_not_add_return_to_a_lambda_inside_an_object_or_array_literal() {
+    let long = "if value < 0 then 0 - value else if value > 1000 then 1000 else value + 1000000 - 1000000";
+    let src = format!(
+        "val o = {{ \"absolute\": (value: Int32) => {long}, \"id\": (x: Int32) => x }}\nval a = [(value: Int32) => {long}, (x: Int32) => x]\n"
+    );
+    let out = fmt(&src);
+    assert!(out.contains('\n') && !out.contains("return"), "{out}");
+    assert_eq!(out, fmt(&out), "not idempotent:\n{out}");
+}

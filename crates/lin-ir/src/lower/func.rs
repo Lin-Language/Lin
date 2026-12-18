@@ -1264,11 +1264,16 @@ pub(crate) fn begin_ret_exit(builder: &mut FuncBuilder, ty: Type) {
 /// Lower `return value`: coerce the value to the result type, leave for the exit block, and continue
 /// in a dead block (nothing after a `return` runs).
 pub(crate) fn lower_return(value: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
-    let raw = lower_expr(value, builder, ctx);
+    let exit_ty = builder.ret_exits.last().expect("`return` lowered outside a function").ty.clone();
+    let retagged = if exit_ty.is_any_val() || matches!(&exit_ty, Type::Array(i) if i.is_any_val()) {
+        super::coerce::retag_fresh_literal_for_anyval(value)
+    } else {
+        None
+    };
+    let raw = lower_expr(retagged.as_ref().unwrap_or(value), builder, ctx);
     if builder.is_current_block_terminated() {
         return raw;
     }
-    let exit_ty = builder.ret_exits.last().expect("`return` lowered outside a function").ty.clone();
     let value_ty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| value.ty());
     let v = super::coerce::coerce_if_branch(raw, &value_ty, &exit_ty, builder);
     let pred = builder.current_block;

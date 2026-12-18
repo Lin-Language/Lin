@@ -924,7 +924,7 @@ impl Checker {
         };
         let early_returns = ret_frame.as_ref().is_some_and(|f| !f.returned.is_empty());
         let body_ty = match &ret_frame {
-            Some(f) if early_returns => self.join_returned(typed_body.ty(), &f.returned),
+            Some(f) if early_returns => self.join_returned(typed_body.ty(), &f.returned, span)?,
             _ => typed_body.ty(),
         };
 
@@ -1279,7 +1279,16 @@ impl Checker {
             None
         };
         let ret_hint = if declared_ret.is_none() {
-            acc_ret_hint.clone().or_else(|| Self::expected_ret_drives_body(expected_ret).then(|| expected_ret.clone()))
+            acc_ret_hint.clone().or_else(|| {
+                let concrete = !expected_ret.contains_type_var() && !matches!(expected_ret, Type::Never);
+                let hinted = Self::expected_ret_drives_body(expected_ret)
+                    || expected_ret.is_integer()
+                    || (concrete
+                        && (matches!(expected_ret, Type::Array(_))
+                            || super::expr::type_mentions_literal(expected_ret)
+                            || matches!(expected_ret, Type::Union(vs) if vs.iter().any(|v| matches!(v, Type::Object { .. })))));
+                hinted.then(|| expected_ret.clone())
+            })
         } else {
             None
         };
@@ -1451,7 +1460,7 @@ impl Checker {
         }
         let early_returns = ret_frame.as_ref().is_some_and(|f| !f.returned.is_empty());
         let body_ty = match &ret_frame {
-            Some(f) if early_returns => self.join_returned(typed_body.ty(), &f.returned),
+            Some(f) if early_returns => self.join_returned(typed_body.ty(), &f.returned, span)?,
             _ => typed_body.ty(),
         };
 

@@ -971,3 +971,182 @@ print(toString(record(1) == null))
     assert!(ok, "{out}");
     assert!(!out.contains("is discarded"), "{out}");
 }
+
+fn rejects(body: &str, needle: &str) {
+    let (ok, out) = check_source(&prog(body));
+    assert!(!ok && out.contains(needle), "expected `{needle}`:\n{out}");
+}
+
+#[test]
+fn test_return_guarded_arm_does_not_let_a_later_arm_exclude_its_type() {
+    rejects(
+        r#"
+val f = (x: String | Int32): Int32 =>
+  match x
+    is String when x == "a" => print("a")
+    is String => return 0
+    else => print("n")
+  return x + 1
+print(toString(f("a")))
+"#,
+        "Cannot apply operator",
+    );
+}
+
+#[test]
+fn test_return_assignment_in_the_surviving_branch_drops_the_narrowing() {
+    rejects(
+        r#"
+val f = (): Int32 =>
+  var x: Int32 | Null = 3
+  if x == null then return 0 else x = null
+  return x + 1
+print(toString(f()))
+"#,
+        "Cannot apply operator",
+    );
+}
+
+#[test]
+fn test_return_index_narrowing_does_not_leak_into_the_next_match_arm() {
+    let out = run(&prog(
+        r#"
+val f = (m: { String: Int32 | Null }, k: Int32): Int32 | Null =>
+  val r: Int32 | Null = match k
+    is 1 =>
+      if m["x"] == null then return null
+      m["x"] + 1
+    else =>
+      val z = m["x"]
+      z
+  return r
+print(toString(f({}, 2)))
+print(toString(f({}, 1)))
+"#,
+    ));
+    assert_eq!(out, ["null", "null"]);
+}
+
+#[test]
+fn test_return_empty_array_arm_keeps_the_element_type_next_to_a_diverging_arm() {
+    let out = run(&prog(
+        r#"
+val g = (r: Int32 | Null): Int32 =>
+  val xs: Int32[] = match r
+    is Null => return 0
+    else => []
+  push(xs, 1)
+  return length(xs)
+print(toString(g(3)))
+"#,
+    ));
+    assert_eq!(out, ["1"]);
+}
+
+#[test]
+fn test_return_lambda_with_early_returns_meets_an_expected_literal_union() {
+    let out = run(&prog(
+        r#"
+type Dir = "N" | "S"
+val apply = (f: (Int32) => Dir, x: Int32): Dir => f(x)
+val r = apply(x =>
+  val y = x - 1
+  if y > 0 then return "N"
+  return "S"
+, 3)
+print(r)
+"#,
+    ));
+    assert_eq!(out, ["N"]);
+}
+
+#[test]
+fn test_return_function_values_that_differ_by_an_anyval_crossing_are_rejected() {
+    rejects(
+        r#"
+val pick = (c: Boolean) =>
+  if c then return (x: Int32): AnyVal => x
+  return (x: Int32): Int32 => x
+print("ok")
+"#,
+        "differ by an `AnyVal` crossing",
+    );
+}
+
+#[test]
+fn test_return_fresh_array_literal_from_an_anyval_function_is_tagged() {
+    let out = run(&prog(
+        r#"
+val f = (c: Boolean): AnyVal =>
+  if c then return [1, 2]
+  return null
+val r = f(true)
+r[0] = "s"
+print(toString(r))
+"#,
+    ));
+    assert_eq!(out, ["[\"s\", 2]"]);
+}
+
+#[test]
+fn test_return_dead_code_after_a_return_is_only_a_warning() {
+    let (ok, out) = check_source(&prog(
+        r#"
+val f = (c: Boolean): String | Int32 =>
+  if c then return "a"
+  return 1
+  print("dead")
+val g = (c: Boolean): String | Int32 =>
+  if c then return "a"
+  return 1
+  val z = 2.5
+  z
+print(toString(f(true)))
+"#,
+    ));
+    assert!(ok, "{out}");
+    assert!(out.contains("unreachable code"), "{out}");
+}
+
+#[test]
+fn test_return_widens_an_early_returned_value_to_the_declared_integer_type() {
+    let out = run(&prog(
+        r#"
+val g = (a: UInt8, b: UInt8): Int32 =>
+  if a > 3 then return a - b
+  return 0
+print(toString(g(5, 10)))
+val use = (f: (UInt8, UInt8) => Int32, a: UInt8, b: UInt8): Int32 => f(a, b)
+print(toString(use((a: UInt8, b: UInt8) =>
+  if a > 3 then return a - b
+  return 0
+, 5, 10)))
+"#,
+    ));
+    assert_eq!(out, ["-5", "-5"]);
+}
+
+#[test]
+fn test_migrate_return_adds_return_to_an_assignment_tail_of_an_annotated_function() {
+    let dir = std::env::temp_dir().join(format!("lin_migrate_assign_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m.lin");
+    fs::write(&path, "var n = 0\nval set = (v: Int32): Int32 =>\n  val w = v + 1\n  n = w\n").unwrap();
+    let out = migrate_file(&path);
+    assert!(out.contains("  return n = w"), "{out}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_migrate_return_warns_about_an_assignment_tail_it_leaves_alone() {
+    let dir = std::env::temp_dir().join(format!("lin_migrate_assign_warn_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m.lin");
+    fs::write(&path, "var n = 0\nval set = (v: Int32) =>\n  val w = v + 1\n  n = w\n").unwrap();
+    let out = lin_cmd().args(["migrate-return", path.to_str().unwrap()]).output().expect("migrate-return");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("ends in an assignment"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}

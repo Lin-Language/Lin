@@ -184,6 +184,22 @@ pub(crate) struct NarrowTest {
     else_ty: Option<Type>,
 }
 
+impl NarrowTest {
+    /// The identifier the tested place is rooted at.
+    pub(crate) fn root_name(&self) -> &str {
+        fn root(p: &PlacePath) -> &str {
+            match p {
+                PlacePath::Root(n) => n,
+                PlacePath::Index(base, _) => root(base),
+            }
+        }
+        match &self.place {
+            NarrowPlace::Ident(n) => n,
+            NarrowPlace::Index(p) => root(p),
+        }
+    }
+}
+
 impl Checker {
     /// Whether `expr`'s own tail-position status is inherited by (some of) its subexpressions.
     /// Only calls (which decide for themselves and clear it for their arguments), `if`/`match`
@@ -858,6 +874,7 @@ impl Checker {
             // itself ("Undefined variable") — while the same helper with a plain `Int32` return
             // (inferred via `infer_block`) worked.
             self.forward_declare_functions_in(stmts);
+            let index_narrow_base = self.index_narrowings.len();
             let mut typed_stmts = Vec::new();
             // A block's non-final statements are NOT in tail position; only its final expression
             // is. Clear the flag while checking the statements (mirroring `infer_block`) so a
@@ -874,10 +891,11 @@ impl Checker {
             if diverged {
                 self.warn_unreachable_tail(final_expr);
             }
-            let typed_final = self.check_expr(final_expr, expected)?;
+            let typed_final = if diverged { self.infer_expr(final_expr)? } else { self.check_expr(final_expr, expected)? };
             self.in_tail_position = block_tail;
             let block_ty = if diverged { Type::Never } else { typed_final.ty() };
             self.env.pop_scope();
+            self.index_narrowings.truncate(index_narrow_base);
             return Ok(TypedExpr::Block {
                 stmts: typed_stmts,
                 expr: Box::new(typed_final),
@@ -4374,7 +4392,8 @@ pub(crate) fn is_any_val(ty: &Type) -> bool {
 /// If EVERY member is an empty array (or there are none), the list is returned unchanged.
 fn drop_empty_array_arms(arm_types: &[Type]) -> Vec<Type> {
     let is_empty_arr = |t: &Type| matches!(t, Type::Array(e) if matches!(**e, Type::Never));
-    if arm_types.iter().any(|t| !is_empty_arr(t)) && arm_types.iter().any(is_empty_arr) {
+    let is_real = |t: &Type| !is_empty_arr(t) && !matches!(t, Type::Never);
+    if arm_types.iter().any(is_real) && arm_types.iter().any(is_empty_arr) {
         arm_types.iter().filter(|t| !is_empty_arr(t)).cloned().collect()
     } else {
         arm_types.to_vec()

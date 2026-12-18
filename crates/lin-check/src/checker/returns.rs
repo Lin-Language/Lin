@@ -180,9 +180,22 @@ impl Checker {
         let saved_tail = self.in_tail_position;
         // After a `return` nothing else runs in this frame, so a self call in its value is a tail call.
         self.in_tail_position = self.current_function.is_some() || tail;
+        // A target that is only the caller's hint (no written return type) is advisory: a value
+        // that does not fit it is inferred bottom-up, as a lambda's tail is.
+        let advisory = expected.is_none() && !discards && self.ret_frames.last().is_some_and(|f| f.declared.is_none());
         let typed = match (value, &target) {
             (None, Some(t)) => self.check_expr(&Expr::NullLit(span), t),
             (None, None) => Ok(TypedExpr::NullLit(span)),
+            (Some(v), Some(t)) if advisory => {
+                let snap = self.checker_state_snapshot();
+                match self.check_expr(v, t) {
+                    Ok(t) => Ok(t),
+                    Err(_) => {
+                        self.restore_checker_state(snap);
+                        self.infer_expr(v)
+                    }
+                }
+            }
             (Some(v), Some(t)) => self.check_expr(v, t),
             (Some(v), None) => self.infer_expr(v),
         };
@@ -202,6 +215,10 @@ impl Checker {
         if tail {
             return Ok(typed);
         }
+        let typed = match self.ret_frames.last().and_then(|f| f.declared.clone().or_else(|| f.hint.clone())) {
+            Some(d) if d.is_integer() => Self::widen_arith_to(typed, &d),
+            _ => typed,
+        };
         let ty = typed.ty();
         if let Some(frame) = self.ret_frames.last_mut() {
             frame.returned.push(ty);
@@ -211,12 +228,17 @@ impl Checker {
 
     /// The result type of a function whose body has type `tail_ty` and whose non-tail `return`s
     /// produced `returned`.
-    pub(crate) fn join_returned(&self, tail_ty: Type, returned: &[Type]) -> Type {
+    pub(crate) fn join_returned(&self, tail_ty: Type, returned: &[Type], span: Span) -> Result<Type, Diagnostic> {
+        let mut all: Vec<Type> = returned.to_vec();
+        if !matches!(tail_ty, Type::Never) {
+            all.push(tail_ty.clone());
+        }
+        self.reject_function_branch_crossing(&all, span)?;
         let mut acc = tail_ty;
         for t in returned {
             acc = self.join_branch_types(acc, t.clone());
         }
-        acc
+        Ok(acc)
     }
 
     /// Whether control can never continue past `expr`: it is a `return`, or every path through it is.
@@ -238,12 +260,14 @@ impl Checker {
     pub(crate) fn narrow_after_diverging(&mut self, stmt: &Stmt, typed: &TypedStmt) {
         let (Stmt::Expr(ast), TypedStmt::Expr(t)) = (stmt, typed) else { return };
         match (ast, t) {
-            (Expr::If { condition, .. }, TypedExpr::If { then_br, else_br, .. }) => {
+            (Expr::If { condition, then_branch, else_branch, .. }, TypedExpr::If { then_br, else_br, .. }) => {
                 let (then_div, else_div) = (Self::diverges(then_br), Self::diverges(else_br));
                 if then_div == else_div {
                     return;
                 }
+                let surviving: &Expr = if else_div { then_branch } else { else_branch };
                 let facts = self.compound_condition_narrowings(condition);
+                let facts: Vec<_> = facts.into_iter().filter(|f| !self.assigned_in(std::iter::once(surviving), f.root_name())).collect();
                 self.apply_narrowings_list(&facts, else_div);
             }
             (Expr::Match { scrutinee, arms, .. }, TypedExpr::Match { scrutinee: ts, arms: typed_arms, .. }) => {
@@ -255,13 +279,27 @@ impl Checker {
 
     fn narrow_after_diverging_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], scrutinee_ty: &Type, typed: &[TypedMatchArm]) {
         let Expr::Ident(name, _) = scrutinee else { return };
+        if self.assigned_in(arms.iter().map(|a| &a.body), name) {
+            return;
+        }
         let mut narrowed: Option<Type> = None;
+        // Types the earlier arms that do not diverge (or may not match, being guarded) let through.
+        let mut leaks: Vec<Type> = Vec::new();
         for (arm, t) in arms.iter().zip(typed) {
+            let base = narrowed.as_ref().unwrap_or(scrutinee_ty).clone();
+            let Some(excluded) = self.arm_excluded_type(arm, &base) else {
+                if arm.guard.is_none() && Self::diverges(&t.body) {
+                    continue;
+                }
+                break;
+            };
             if arm.guard.is_some() || !Self::diverges(&t.body) {
+                leaks.push(excluded);
                 continue;
             }
-            let base = narrowed.as_ref().unwrap_or(scrutinee_ty);
-            let Some(excluded) = self.arm_excluded_type(arm, base) else { continue };
+            if leaks.iter().any(|l| self.types_compatible(l, &excluded) || self.types_compatible(&excluded, l)) {
+                continue;
+            }
             if let Some(next) = base.without_variant(&excluded) {
                 narrowed = Some(next);
             }
@@ -272,6 +310,38 @@ impl Checker {
             let declared = info.declared_ty.clone().unwrap_or_else(|| info.ty.clone());
             self.env.define_narrowed(name.clone(), narrowed, slot, mutable, declared);
         }
+    }
+
+    /// Whether any of `exprs` assigns to `name` (or to a place rooted at it), directly or inside a
+    /// nested function.
+    fn assigned_in<'a>(&self, exprs: impl Iterator<Item = &'a Expr>, name: &str) -> bool {
+        fn walk(e: &Expr, name: &str) -> bool {
+            let hit = match e {
+                Expr::Assign { target, .. } => target == name,
+                Expr::IndexAssign { object, .. } => {
+                    let mut root = &**object;
+                    loop {
+                        match root {
+                            Expr::Index { object, .. } => root = object,
+                            Expr::Ident(n, _) => break n == name,
+                            _ => break false,
+                        }
+                    }
+                }
+                _ => false,
+            };
+            if hit {
+                return true;
+            }
+            let mut found = false;
+            lin_parse::return_check::for_each_child(e, &mut |c| {
+                if !found && walk(c, name) {
+                    found = true;
+                }
+            });
+            found
+        }
+        exprs.into_iter().any(|e| walk(e, name))
     }
 
     /// Check one statement of a block, then apply what it teaches about the rest: code after a

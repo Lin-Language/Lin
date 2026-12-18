@@ -137,6 +137,14 @@ pub fn migrate_source(source: &str, path: Option<&std::path::Path>) -> Result<St
         let Expr::Block(_, tail, _, _) = &**body else { return };
         let recursive = names.get(&span.start).is_some_and(|n| tail_calls(tail, n));
         if !recursive && !needs_return(tail, return_type.is_some(), types.as_deref()) {
+            if return_type.is_none() && matches!(&**tail, Expr::Assign { .. } | Expr::IndexAssign { .. }) && !tail_is_null(tail, types.as_deref()) {
+                let line = source[..(tail.span().start as usize).min(source.len())].matches('\n').count() + 1;
+                eprintln!(
+                    "migrate-return: {}line {}: the block ends in an assignment, which no longer yields its value; add `return` if the function's result is used",
+                    path.map(|p| format!("{}: ", p.display())).unwrap_or_default(),
+                    line
+                );
+            }
             return;
         }
         let mut at = leftmost_start(tail) as usize;
@@ -202,9 +210,20 @@ pub fn strip_redundant(source: &str) -> Result<String, String> {
     Ok(out.into_iter().collect())
 }
 
+fn tail_is_null(tail: &Expr, types: Option<&[(Span, Span, String)]>) -> bool {
+    let (s, f) = (tail.span(), tail.full_span());
+    types
+        .and_then(|t| t.iter().find(|(a, b, _)| *a == s && *b == f))
+        .is_some_and(|(_, _, ty)| ty == "Null" || ty == "Never")
+}
+
 fn needs_return(tail: &Expr, annotated: bool, types: Option<&[(Span, Span, String)]>) -> bool {
     match tail {
-        Expr::Return(..) | Expr::NullLit(_) | Expr::Assign { .. } | Expr::IndexAssign { .. } => return false,
+        Expr::Return(..) | Expr::NullLit(_) => return false,
+        // An assignment used to yield the assigned value. A declared non-Null result keeps it.
+        Expr::Assign { .. } | Expr::IndexAssign { .. } => {
+            return annotated && !tail_is_null(tail, types);
+        }
         // Every path already leaves through `return`.
         _ if all_paths_return(tail) => return false,
         // `if c then effect` as the last statement of an unannotated function is a statement,

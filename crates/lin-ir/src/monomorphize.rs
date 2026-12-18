@@ -1179,6 +1179,7 @@ fn subst_expr_anon(expr: &mut TypedExpr, s: &AnonSubst) {
             if anon_key(&body.ty()) != anon_key(ret_type) {
                 sink_result_conversion(body, ret_type);
             }
+            for_each_return_mut(body, &mut |v| sink_result_conversion(v, ret_type));
         }
         TypedExpr::MakeArray { elements, ty, .. } if elements.iter().any(|e| frozen_value(e, s)) => {
             if let Some(first) = elements.first() {
@@ -1263,7 +1264,7 @@ fn frozen_value(e: &TypedExpr, s: &AnonSubst) -> bool {
 fn freeze_escaping_closures(body: &TypedExpr, generics: &HashSet<usize>, s: &mut AnonSubst) {
     let mut vals: HashMap<usize, Vec<TypedExpr>> = HashMap::new();
     collect_fn_vals(body, &mut vals);
-    freeze_value(body, &vals, s);
+    lin_check::typed_ir::for_each_result_value(body, &mut |v| freeze_value(v, &vals, s));
     freeze_call_args(body, &vals, generics, s);
 }
 
@@ -1458,7 +1459,7 @@ fn anon_spec_ret(fn_slot: usize, layouts: &[(usize, Type)], state: &MonoState<'_
         cx.stack.push((None, anon_layout_key(fn_slot, &layouts.iter().map(|(i, t)| (*i, t)).collect::<Vec<_>>())));
     }
     cx.origin = af.origin.clone();
-    if anon_result_from_params(body, &mut from, &s, &mut cx) {
+    if !has_early_return(body) && anon_result_from_params(body, &mut from, &s, &mut cx) {
         s.ty(ret_type)
     } else {
         ret_type.clone()
@@ -1477,7 +1478,7 @@ fn anon_spec_ret_partial(fn_slot: usize, layouts: &[(usize, Type)], state: &Mono
         cx.stack.push((None, anon_layout_key(fn_slot, &layouts.iter().map(|(i, t)| (*i, t)).collect::<Vec<_>>())));
     }
     cx.origin = af.origin.clone();
-    anon_result_from_params(body, &mut from, &s, &mut cx) && cx.partial
+    !has_early_return(body) && anon_result_from_params(body, &mut from, &s, &mut cx) && cx.partial
 }
 
 /// A call just repointed to an anon-layout specialisation returning `spec_ret` (#507). The call node
@@ -2012,6 +2013,7 @@ fn monomorphize_inner(
             if anon_key(&body.ty()) != anon_key(&spec_ret) {
                 sink_result_conversion(body, &spec_ret);
             }
+            for_each_return_mut(body, &mut |v| sink_result_conversion(v, &spec_ret));
             *ret_type = spec_ret;
         }
         if let TypedExpr::Function { name, body, .. } = &mut func {
@@ -3741,9 +3743,21 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
             let ty = ty.clone();
             instantiate_in_value(value, &ty, state);
         }
-        TypedExpr::Function { body, ret_type, .. } if has_generic_value_ref(body, state) => {
+        TypedExpr::Function { body, ret_type, .. } => {
             let ret = ret_type.clone();
-            instantiate_in_value(body, &ret, state);
+            if has_generic_value_ref(body, state) {
+                instantiate_in_value(body, &ret, state);
+            }
+            let mut early: Vec<*mut TypedExpr> = Vec::new();
+            for_each_return_mut(body, &mut |v| early.push(v as *mut TypedExpr));
+            for v in early {
+                // SAFETY: each pointer names a distinct `return` value of `body`, and `body` is not
+                // otherwise touched while they are visited.
+                let v = unsafe { &mut *v };
+                if has_generic_value_ref(v, state) {
+                    instantiate_in_value(v, &ret, state);
+                }
+            }
         }
         _ => {}
     }
@@ -5461,7 +5475,7 @@ fn repoint_call_native(
     if ret_type.contains_type_var() && (concrete_ret.is_numeric() || ret_is_any_val_wildcard) {
         let mut sb = body.clone();
         subst_expr(&mut sb, subs);
-        let body_ty = function_tail_type(&sb);
+        let body_ty = function_result_type(&sb);
         if body_ty.is_numeric() {
             concrete_ret = body_ty;
         }
@@ -5990,12 +6004,20 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
             let taken = std::mem::replace(&mut **body, TypedExpr::NullLit(span));
             **body = lin_check::Checker::widen_arith_to(taken, ret_type);
         }
+        if !ret_was_generic && ret_type.is_integer() {
+            let ret = ret_type.clone();
+            for_each_return_mut(body, &mut |v| {
+                let span = v.span();
+                let taken = std::mem::replace(v, TypedExpr::NullLit(span));
+                *v = lin_check::Checker::widen_arith_to(taken, &ret);
+            });
+        }
     }
     // The same for a function returning a closure whose own return widened (`() => h(n) + 1` at `Float32`).
     if let TypedExpr::Function { ret_type, body, .. } = expr {
         if let Type::Function { ret: r1, .. } = ret_type {
             if r1.is_numeric() {
-                let tail = function_tail_type(body);
+                let tail = function_result_type(body);
                 if matches!(&tail, Type::Function { ret: r2, .. } if r2.is_numeric() && r2 != r1) {
                     *ret_type = tail;
                 }
@@ -6008,12 +6030,45 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         // (`(x: Number): Float64 => x`) stays as written and the body converts into it (lowering's
         // return coercion); re-syncing made `g(b)` at `Int32` return an `Int32` (#525 review).
         if ret_was_generic && (ret_type.is_numeric() || ret_is_any_val_wildcard) {
-            let body_ty = function_tail_type(body);
+            let body_ty = function_result_type(body);
             if body_ty.is_numeric() && body_ty != *ret_type {
                 *ret_type = body_ty;
             }
         }
     }
+}
+
+/// The value of every `return` that leaves the function whose body is `e`, anywhere in it; nested
+/// functions are not entered.
+pub(crate) fn for_each_return_mut(e: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr)) {
+    match e {
+        TypedExpr::Function { .. } => {}
+        TypedExpr::Return { value, .. } => {
+            f(value);
+            for_each_return_mut(value, f);
+        }
+        other => for_each_child_mut(other, &mut |c| for_each_return_mut(c, f)),
+    }
+}
+
+/// Whether the function whose body is `e` has a `return` that is not its tail.
+fn has_early_return(e: &TypedExpr) -> bool {
+    let mut any = false;
+    lin_check::typed_ir::for_each_return(e, &mut |_| any = true);
+    any
+}
+
+/// The type a function body evaluates to over all of its results: the tail's type, or, when early
+/// `return`s yield other types, the type they all agree on with the tail.
+fn function_result_type(body: &TypedExpr) -> Type {
+    let tail = function_tail_type(body);
+    let mut agree = true;
+    lin_check::typed_ir::for_each_return(body, &mut |v| {
+        if function_tail_type(v) != tail {
+            agree = false;
+        }
+    });
+    if agree { tail } else { body.ty() }
 }
 
 /// The type a function body ultimately evaluates to: the trailing expression of a Block (skipping

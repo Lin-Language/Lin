@@ -555,3 +555,5 @@ pub enum TypedStringPart {
     Literal(String),
     Expr(TypedExpr),
 }
+
+pub use crate::checker::thread_globals::{for_each_result_value, for_each_return};
