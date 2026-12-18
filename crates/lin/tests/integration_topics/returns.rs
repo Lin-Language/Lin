@@ -1176,18 +1176,21 @@ fn test_migrate_return_migrates_modules_that_import_each_other() {
 }
 
 #[test]
-fn test_return_closure_returned_early_is_checked_for_shared_globals() {
+fn test_return_closure_returned_early_shares_its_var_cell_with_worker_threads() {
     rejects(
         r#"
 import { async } from "std/async"
-var total = 0
-val mk = (c: Boolean) =>
-  if c then return (): Int32 => total + 1
-  return (): Int32 => 0
-val t = async(() => mk(true)())
+val make = (c: Boolean) =>
+  var n = 0
+  if c then return () =>
+    n = n + 1
+    return n
+  return () => 0
+val bump = make(true)
+val r = async(() => bump())
 print("ok")
 "#,
-        "runs on another thread",
+        "closure over the mutable variable `n`",
     );
 }
 
