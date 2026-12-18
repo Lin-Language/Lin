@@ -1,0 +1,166 @@
+// particles.lin — mutable simulation data: array of records vs struct of arrays.
+// N particles with six Float32 fields (x, y, z, vx, vy, vz) are advanced in place for FRAMES
+// frames: integrate position by vx*dt, reflect off the [0, 100] box. Three layouts of the
+// same data, chosen by the first argument:
+//   aos   Particle[] in allocation order (each element a separately allocated record)
+//   shuf  Particle[] shuffled before the frames, so array order is not memory order
+//   soa   one Float32[] per field
+// Usage: particles <aos|shuf|soa> <N> <FRAMES>   (defaults: aos 1000000 200)
+// stdout: RESULT=<int>, the sum over particles of trunc(field * 64) over the six fields, which
+// does not depend on element order. stderr: setup and frame-loop wall time in ms.
+// Every product is bound before it is added so no backend contracts it to an FMA.
+import { print, printErr, args } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+import { toInt32, toFloat32, toFloat64, parseInt32 } from "std/number"
+import { startTimer, elapsed } from "std/time"
+
+type Particle = { "x": Float32, "y": Float32, "z": Float32, "vx": Float32, "vy": Float32, "vz": Float32 }
+
+val DT = 0.125f32
+val BOUND = 100.0f32
+val BOUND2 = 200.0f32
+val ZERO = 0.0f32
+
+val next = (s: Int64): Int64 => (s * 16807i64) % 2147483647i64
+
+val pos = (s: Int64): Float32 => toFloat32(toFloat64(toInt32(s % 100i64)))
+
+val vel = (s: Int64): Float32 =>
+  val raw = toFloat32(toFloat64(toInt32(s % 2001i64) - 1000))
+  raw * 0.01f32
+
+val bounce = (p: Float32, v: Float32): Float32 =>
+  val d = v * DT
+  val s = p + d
+  if s < ZERO then ZERO - s else if s > BOUND then BOUND2 - s else s
+
+val flip = (p: Float32, v: Float32): Float32 =>
+  val d = v * DT
+  val s = p + d
+  if s < ZERO || s > BOUND then ZERO - v else v
+
+val step = (p: Particle): Null =>
+  val nx = bounce(p["x"], p["vx"])
+  val ny = bounce(p["y"], p["vy"])
+  val nz = bounce(p["z"], p["vz"])
+  val nvx = flip(p["x"], p["vx"])
+  val nvy = flip(p["y"], p["vy"])
+  val nvz = flip(p["z"], p["vz"])
+  p["x"] = nx
+  p["y"] = ny
+  p["z"] = nz
+  p["vx"] = nvx
+  p["vy"] = nvy
+  p["vz"] = nvz
+  null
+
+val q = (v: Float32): Int64 => toInt32(v * 64.0f32) + 0i64
+
+val checksumRecords = (ps: Particle[]): Int64 =>
+  var total = 0i64
+  ps.for(p => total = total + q(p["x"]) + q(p["y"]) + q(p["z"]) + q(p["vx"]) + q(p["vy"]) + q(p["vz"]))
+  total
+
+val buildRecords = (n: Int32): Particle[] =>
+  val ps: Particle[] = []
+  var state = 2024i64
+  range(0, n).for(i =>
+    val s1 = next(state)
+    val s2 = next(s1)
+    val s3 = next(s2)
+    val s4 = next(s3)
+    val s5 = next(s4)
+    val s6 = next(s5)
+    state = s6
+    push(ps, {
+      "x": pos(s1),
+      "y": pos(s2),
+      "z": pos(s3),
+      "vx": vel(s4),
+      "vy": vel(s5),
+      "vz": vel(s6)
+    })
+  )
+  ps
+
+val shuffle = (ps: Particle[]): Null =>
+  var state = 99i64
+  range(1, length(ps)).for(k =>
+    val i = length(ps) - k
+    state = next(state)
+    val j = toInt32(state % (i + 1 + 0i64))
+    val t = ps[i]
+    ps[i] = ps[j]
+    ps[j] = t
+  )
+
+val runRecords = (n: Int32, frames: Int32, shuffled: Boolean): Int64 =>
+  val t0 = startTimer()
+  val ps = buildRecords(n)
+  if shuffled then shuffle(ps) else null
+  printErr("setup_ms=${toString(elapsed(t0))}")
+  val t1 = startTimer()
+  range(0, frames).for(f => ps.for(p => step(p)))
+  printErr("frame_ms=${toString(elapsed(t1))}")
+  checksumRecords(ps)
+
+val runColumns = (n: Int32, frames: Int32): Int64 =>
+  val t0 = startTimer()
+  val x: Float32[] = []
+  val y: Float32[] = []
+  val z: Float32[] = []
+  val vx: Float32[] = []
+  val vy: Float32[] = []
+  val vz: Float32[] = []
+  var state = 2024i64
+  range(0, n).for(i =>
+    val s1 = next(state)
+    val s2 = next(s1)
+    val s3 = next(s2)
+    val s4 = next(s3)
+    val s5 = next(s4)
+    val s6 = next(s5)
+    state = s6
+    push(x, pos(s1))
+    push(y, pos(s2))
+    push(z, pos(s3))
+    push(vx, vel(s4))
+    push(vy, vel(s5))
+    push(vz, vel(s6))
+  )
+  printErr("setup_ms=${toString(elapsed(t0))}")
+  val t1 = startTimer()
+  range(0, frames).for(f =>
+    range(0, n).for(i =>
+      val nx = bounce(x[i], vx[i])
+      val ny = bounce(y[i], vy[i])
+      val nz = bounce(z[i], vz[i])
+      val nvx = flip(x[i], vx[i])
+      val nvy = flip(y[i], vy[i])
+      val nvz = flip(z[i], vz[i])
+      x[i] = nx
+      y[i] = ny
+      z[i] = nz
+      vx[i] = nvx
+      vy[i] = nvy
+      vz[i] = nvz
+    )
+  )
+  printErr("frame_ms=${toString(elapsed(t1))}")
+  var total = 0i64
+  range(0, n).for(i => total = total + q(x[i]) + q(y[i]) + q(z[i]) + q(vx[i]) + q(vy[i]) + q(vz[i]))
+  total
+
+val argv = args()
+val mode = if length(argv) > 0 then argv[0] else "aos"
+val n = if length(argv) > 1 then parseInt32(argv[1]) else 1000000
+val frames = if length(argv) > 2 then parseInt32(argv[2]) else 200
+val checksum = if mode == "soa" then
+  runColumns(n, frames)
+else if mode == "shuf" then
+  runRecords(n, frames, true)
+else
+  runRecords(n, frames, false)
+print("RESULT=${toString(checksum)}")
