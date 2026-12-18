@@ -269,7 +269,6 @@ thread_local! {
 /// return the type recorded for every expression of that file, as `(span, full_span, type)`.
 /// `None` when the file does not type-check. Only `lin migrate-return` calls this.
 pub fn expr_types_for_migration(path: &Path) -> Option<Vec<(lin_common::Span, lin_common::Span, String)>> {
-    lin_parse::return_lower::set_legacy_block_tail(true);
     MIGRATING.with(|m| m.set(true));
     LAST_EXPR_TYPES.with(|t| t.borrow_mut().clear());
     let ok = check_front_end(path).is_ok();
@@ -744,7 +743,8 @@ fn cache_stamp_for(fingerprint: &str) -> Vec<u8> {
 /// changes the *filename* so a key computed by an incompatible binary never even names the same
 /// file. Kept in sync with the stamp components.
 fn cache_key_salt() -> String {
-    format!("linc:v{}:{}:{}", CACHE_FORMAT_VERSION, env!("CARGO_PKG_VERSION"), COMPILER_FINGERPRINT)
+    let meaning = if MIGRATING.with(|m| m.get()) { "legacy-block-tail" } else { "return" };
+    format!("linc:v{}:{}:{}:{}", CACHE_FORMAT_VERSION, env!("CARGO_PKG_VERSION"), COMPILER_FINGERPRINT, meaning)
 }
 
 /// Compute a module's cache key. Folds in (a) the module's own source bytes, (b) a stable,
@@ -983,6 +983,7 @@ fn check_module_with_imports(
     }
     let mut checker = Checker::new();
     checker.record_expr_types = MIGRATING.with(|m| m.get());
+    checker.legacy_block_tail = MIGRATING.with(|m| m.get());
     checker.source_dir = source_dir.map(|d| d.to_string_lossy().into_owned());
     checker.set_module_tag_avoiding(tag.to_string(), taken_bases.iter().copied());
     checker.import_module_tags = import_module_tags;

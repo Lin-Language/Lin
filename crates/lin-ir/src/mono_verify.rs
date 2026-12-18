@@ -472,6 +472,7 @@ impl Verifier<'_> {
                 }
             }
             TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => self.expr(expr),
+            TypedExpr::Return { value, .. } => self.expr(value),
         }
     }
 }

@@ -194,7 +194,7 @@ impl Checker {
     fn inherits_tail_position(expr: &Expr) -> bool {
         match expr {
             Expr::Call { .. } | Expr::DotCall { .. } | Expr::If { .. } | Expr::Match { .. }
-            | Expr::Coalesce { .. }
+            | Expr::Coalesce { .. } | Expr::Return(..)
             | Expr::Block(..) | Expr::Function { .. } => true,
             Expr::TupleArgs(exprs, _) => exprs.len() == 1,
             _ => false,
@@ -215,6 +215,9 @@ impl Checker {
             let r = self.check_expr(expr, expected);
             self.dynamic_literal = false;
             return r;
+        }
+        if let Some(r) = self.discard_tail_leaf(expr) {
+            return Ok(self.coerce_literal_dynamic_parts(r?, expected));
         }
         let r = if self.in_tail_position && !Self::inherits_tail_position(expr) {
             self.in_tail_position = false;
@@ -453,6 +456,9 @@ impl Checker {
     }
 
     fn check_expr_node(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
+        if let Expr::Return(value, span) = expr {
+            return self.check_return(value.as_deref(), *span, Some(expected));
+        }
         // For function expressions with a known expected function type, use the expected
         // param types to guide inference (bidirectional type checking).
         if let (Expr::Function { type_params, params, return_type, body, span, full_span: _ }, Type::Function { params: expected_params, ret: expected_ret, .. }) = (expr, expected) {
@@ -860,12 +866,17 @@ impl Checker {
             // yielding an undefined-SSA-temp crash in codegen. Restore for the final expression.
             let block_tail = self.in_tail_position;
             self.in_tail_position = false;
+            let mut diverged = false;
             for stmt in stmts {
-                self.check_stmt_into(stmt, &mut typed_stmts)?;
+                self.check_stmt_and_flow(stmt, &mut typed_stmts, &mut diverged)?;
             }
-            self.in_tail_position = block_tail;
+            self.in_tail_position = block_tail && !diverged;
+            if diverged {
+                self.warn_unreachable_tail(final_expr);
+            }
             let typed_final = self.check_expr(final_expr, expected)?;
-            let block_ty = typed_final.ty();
+            self.in_tail_position = block_tail;
+            let block_ty = if diverged { Type::Never } else { typed_final.ty() };
             self.env.pop_scope();
             return Ok(TypedExpr::Block {
                 stmts: typed_stmts,
@@ -1028,6 +1039,9 @@ impl Checker {
     }
 
     fn infer_expr_node(&mut self, expr: &Expr) -> Result<TypedExpr, Diagnostic> {
+        if let Some(r) = self.discard_tail_leaf(expr) {
+            return r;
+        }
         if self.in_tail_position && !Self::inherits_tail_position(expr) {
             self.in_tail_position = false;
             let r = self.infer_expr_dispatch(expr);
@@ -1071,7 +1085,7 @@ impl Checker {
             Expr::StringLit(s, span) => Ok(TypedExpr::StringLit(s.clone(), Type::Str, *span)),
             Expr::BoolLit(b, span)   => Ok(TypedExpr::BoolLit(*b, *span)),
             Expr::NullLit(span)      => Ok(TypedExpr::NullLit(*span)),
-            Expr::Return(_, span) => Err(Diagnostic::error(*span, "`return` is not valid here")),
+            Expr::Return(value, span) => self.check_return(value.as_deref(), *span, None),
             Expr::Ident(name, span)  => self.infer_ident(name, *span),
             Expr::BinaryOp { left, op, right, span } => self.infer_binary_op(left, *op, right, *span),
             Expr::Coalesce { left, right, span } => self.infer_coalesce(left, right, *span),
@@ -2462,6 +2476,14 @@ impl Checker {
         // TypeVar ids ≥ 9001 are quantified generic params; the AnyVal wildcard is u32::MAX.
         const GENERIC_TV_BASE: u32 = 9000;
 
+        // A branch that never completes (it ends in `return`) contributes nothing to the join.
+        if then_ty == Type::Never {
+            return else_ty;
+        }
+        if else_ty == Type::Never {
+            return then_ty;
+        }
+
         // Arm 1 — empty-array branch: `Array(Never)` (bottom array `[]`) must not win.
         // `types_compatible` treats `Never[]` as assignable to/from anything, so the collapse in
         // arm 5 would otherwise pick `Never[]` and discard the real element type.
@@ -2825,7 +2847,7 @@ impl Checker {
     /// `{ "type": "error", "message": String }` (so it subtracts the union's Error member);
     /// `is Int32` / `is <Name>` → the resolved named/scalar type. Soundness for the resolved type
     /// is delegated to `without_variant`, which only subtracts an exactly-matching union member.
-    fn arm_excluded_type(&self, arm: &MatchArm, scrutinee_ty: &Type) -> Option<Type> {
+    pub(crate) fn arm_excluded_type(&self, arm: &MatchArm, scrutinee_ty: &Type) -> Option<Type> {
         let lin_parse::ast::MatchPattern::Is(pat) = &arm.pattern else { return None };
         match pat {
             lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
@@ -2964,18 +2986,23 @@ impl Checker {
         let mut typed_stmts = Vec::new();
         let block_tail = self.in_tail_position;
         self.in_tail_position = false;
+        let mut diverged = false;
         for stmt in stmts {
-            match self.check_stmt_into(stmt, &mut typed_stmts) {
+            match self.check_stmt_and_flow(stmt, &mut typed_stmts, &mut diverged) {
                 Ok(()) => {}
                 Err(diag) => { self.env.pop_scope(); self.index_narrowings.truncate(index_narrow_base); return Err(diag); }
             }
         }
-        self.in_tail_position = block_tail;
+        self.in_tail_position = block_tail && !diverged;
+        if diverged {
+            self.warn_unreachable_tail(final_expr);
+        }
         let typed_final = match self.infer_expr(final_expr) {
             Ok(t) => t,
             Err(diag) => { self.env.pop_scope(); self.index_narrowings.truncate(index_narrow_base); return Err(diag); }
         };
-        let ty = typed_final.ty();
+        self.in_tail_position = block_tail;
+        let ty = if diverged { Type::Never } else { typed_final.ty() };
         self.env.pop_scope();
         self.index_narrowings.truncate(index_narrow_base);
         Ok(TypedExpr::Block { stmts: typed_stmts, expr: Box::new(typed_final), ty, span })
@@ -4286,6 +4313,7 @@ fn all_tails_array_literals(e: &lin_parse::ast::Expr) -> bool {
         }
         Expr::Match { arms, .. } => arms.iter().all(|a| all_tails_array_literals(&a.body)),
         Expr::Block(_, tail, _, _) => all_tails_array_literals(tail),
+        Expr::Return(Some(v), _) => all_tails_array_literals(v),
         _ => false,
     }
 }
@@ -4303,7 +4331,10 @@ pub(crate) fn array_literal_tails(expected: &Type, expr: &lin_parse::ast::Expr) 
 /// `FixedArray`-expected block-push path.
 fn final_expr_of_block(expr: &lin_parse::ast::Expr) -> Option<&lin_parse::ast::Expr> {
     if let lin_parse::ast::Expr::Block(_, final_expr, _, _) = expr {
-        Some(final_expr.as_ref())
+        match final_expr.as_ref() {
+            lin_parse::ast::Expr::Return(Some(v), _) => Some(v.as_ref()),
+            other => Some(other),
+        }
     } else {
         None
     }

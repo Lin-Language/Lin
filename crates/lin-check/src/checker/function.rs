@@ -16,6 +16,7 @@ fn literal_tail_candidate(body: &Expr) -> bool {
     match body {
         Expr::StringLit(..) | Expr::IntLit(..) | Expr::If { .. } | Expr::Match { .. } => true,
         Expr::Block(_, tail, _, _) => literal_tail_candidate(tail),
+        Expr::Return(Some(v), _) => literal_tail_candidate(v),
         Expr::Coalesce { right, .. } => literal_tail_candidate(right),
         Expr::Array(elems, _, _) => elems.iter().any(|e| match e {
             lin_parse::ast::ArrayElement::Expr(e) => literal_tail_candidate(e),
@@ -126,7 +127,7 @@ impl Checker {
         use lin_parse::ast::Expr;
         match body {
             Expr::Call { func, .. } => matches!(func.as_ref(), Expr::Ident(n, _) if n == "lin_array_allocate"),
-            Expr::Block(_, final_expr, _, _) => Self::body_is_fresh_array_allocate(final_expr),
+            Expr::Block(_, final_expr, _, _) | Expr::Return(Some(final_expr), _) => Self::body_is_fresh_array_allocate(final_expr),
             _ => false,
         }
     }
@@ -138,7 +139,10 @@ impl Checker {
         use lin_parse::ast::Expr;
         match body {
             Expr::Array(..) => true,
-            Expr::Block(_, final_expr, _, _) => matches!(final_expr.as_ref(), Expr::Array(..)),
+            Expr::Block(_, final_expr, _, _) => match final_expr.as_ref() {
+                Expr::Return(Some(v), _) => matches!(v.as_ref(), Expr::Array(..)),
+                other => matches!(other, Expr::Array(..)),
+            },
             _ => false,
         }
     }
@@ -149,7 +153,10 @@ impl Checker {
     fn body_tail_expr(body: &lin_parse::ast::Expr) -> Option<&lin_parse::ast::Expr> {
         use lin_parse::ast::Expr;
         match body {
-            Expr::Block(_, final_expr, _, _) => Some(final_expr.as_ref()),
+            Expr::Block(_, final_expr, _, _) => match final_expr.as_ref() {
+                Expr::Return(Some(v), _) => Some(v.as_ref()),
+                other => Some(other),
+            },
             other => Some(other),
         }
     }
@@ -199,7 +206,11 @@ impl Checker {
         use lin_parse::ast::{Expr, Pattern, Stmt};
         let Expr::Block(stmts, final_expr, _, _) = body else { return None };
         // The block's value must be a bare identifier.
-        let Expr::Ident(returned, _) = final_expr.as_ref() else { return None };
+        let returned_expr = match final_expr.as_ref() {
+            Expr::Return(Some(v), _) => v.as_ref(),
+            other => other,
+        };
+        let Expr::Ident(returned, _) = returned_expr else { return None };
         // That identifier must be bound by a `val <returned> = lin_array_allocate(..)` in the block.
         for stmt in stmts {
             if let Stmt::Val { pattern: Pattern::Ident(name, _), type_ann, value, .. } = stmt {
@@ -663,8 +674,10 @@ impl Checker {
         let prev_fn = self.current_function.take();
         let prev_tail = self.in_tail_position;
         self.current_function = fn_name.map(|s| s.to_string());
+        let block_body = self.is_block_body(body);
+        let prev_discard = std::mem::replace(&mut self.discard_tail, block_body);
         // Function body is always in tail position of itself.
-        self.in_tail_position = self.current_function.is_some();
+        self.in_tail_position = self.current_function.is_some() || block_body;
         // Push the self-slot for this function so infer_ident can suppress self-capture.
         // A forward-declared inner function (e.g. a local TCO recursive `val f = (...) => f(...)`)
         // references itself in its own body, but the closure env is built BEFORE the closure value
@@ -695,6 +708,7 @@ impl Checker {
                 _ => None,
             },
         };
+        self.push_ret_frame(declared_ret.clone(), None, block_body, Self::body_end_span(body));
         // CHECK the body bidirectionally against the declared return type when that type is
         // structured (an object/named/union, or one mentioning a `StrLit` singleton). This pushes
         // the expected type into `if`/`match` arms (see `check_branch_against`), which:
@@ -889,6 +903,8 @@ impl Checker {
             _ => self.infer_expr(body)?,
         };
         self.function_typed_context = prev_fn_ctx;
+        self.discard_tail = prev_discard;
+        let ret_frame = self.pop_ret_frame();
         self.array_alloc_elem_hint = prev_alloc_hint;
         // Wrap body in a Block with destructuring preamble if needed.
         let typed_body = if param_destr_stmts.is_empty() {
@@ -906,7 +922,11 @@ impl Checker {
             Some(d) if d.is_integer() => Self::widen_arith_to(typed_body, d),
             _ => typed_body,
         };
-        let body_ty = typed_body.ty();
+        let early_returns = ret_frame.as_ref().is_some_and(|f| !f.returned.is_empty());
+        let body_ty = match &ret_frame {
+            Some(f) if early_returns => self.join_returned(typed_body.ty(), &f.returned),
+            _ => typed_body.ty(),
+        };
 
         self.current_function = prev_fn;
         self.in_tail_position = prev_tail;
@@ -990,6 +1010,10 @@ impl Checker {
         };
 
         let lambda_id = self.next_lambda_id();
+        let mut typed_body = typed_body;
+        if early_returns {
+            Self::set_body_ty(&mut typed_body, &ret_type);
+        }
         Ok(TypedExpr::Function {
             name: None,
             params: typed_params,
@@ -1187,7 +1211,9 @@ impl Checker {
         let prev_fn = self.current_function.take();
         let prev_tail = self.in_tail_position;
         self.current_function = fn_name.map(|s| s.to_string());
-        self.in_tail_position = self.current_function.is_some();
+        let block_body = self.is_block_body(body);
+        let prev_discard = std::mem::replace(&mut self.discard_tail, block_body);
+        self.in_tail_position = self.current_function.is_some() || block_body;
         // Push the self-slot (same rationale as infer_function).
         let self_slot: Option<usize> = fn_name
             .and_then(|n| self.env.lookup(n).map(|info| info.slot))
@@ -1252,6 +1278,12 @@ impl Checker {
         } else {
             None
         };
+        let ret_hint = if declared_ret.is_none() {
+            acc_ret_hint.clone().or_else(|| Self::expected_ret_drives_body(expected_ret).then(|| expected_ret.clone()))
+        } else {
+            None
+        };
+        self.push_ret_frame(declared_ret.clone(), ret_hint, block_body, Self::body_end_span(body));
         let body_in_fn_ctx = self.function_typed_context || declared_ret.as_ref().is_some_and(super::expr::type_mentions_function);
         let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, body_in_fn_ctx);
         let typed_body_raw = match &declared_ret {
@@ -1384,6 +1416,8 @@ impl Checker {
             _ => self.infer_expr(body)?,
         };
         self.function_typed_context = prev_fn_ctx;
+        self.discard_tail = prev_discard;
+        let ret_frame = self.pop_ret_frame();
         self.array_alloc_elem_hint = prev_alloc_hint;
         let typed_body = if param_destr_stmts.is_empty() {
             typed_body_raw
@@ -1415,7 +1449,11 @@ impl Checker {
             let from = typed_body.ty();
             typed_body = TypedExpr::Coerce { span, from, to: expected_ret.clone(), expr: Box::new(typed_body) };
         }
-        let body_ty = typed_body.ty();
+        let early_returns = ret_frame.as_ref().is_some_and(|f| !f.returned.is_empty());
+        let body_ty = match &ret_frame {
+            Some(f) if early_returns => self.join_returned(typed_body.ty(), &f.returned),
+            _ => typed_body.ty(),
+        };
 
         self.current_function = prev_fn;
         self.in_tail_position = prev_tail;
@@ -1445,6 +1483,10 @@ impl Checker {
                 ).with_help("a `Number` return requires the body to evaluate to a numeric family".to_string()));
             }
             let lambda_id = self.next_lambda_id();
+            let mut typed_body = typed_body;
+            if early_returns {
+                Self::set_body_ty(&mut typed_body, &body_ty);
+            }
             return Ok(TypedExpr::Function {
                 name: None,
                 params: typed_params,
@@ -1525,6 +1567,10 @@ impl Checker {
         };
 
         let lambda_id = self.next_lambda_id();
+        let mut typed_body = typed_body;
+        if early_returns {
+            Self::set_body_ty(&mut typed_body, &ret_type);
+        }
         Ok(TypedExpr::Function {
             name: None,
             params: typed_params,

@@ -391,6 +391,7 @@ pub(crate) fn lower_function_expr_with_id(
         local_fn_exprs: HashMap::new(),
         local_direct_fns: builder.local_direct_fns.clone(),
         self_call: None,
+        ret_exits: Vec::new(),
     };
 
     // Add entry block. Tag it with the function body's span so coverage records a
@@ -494,7 +495,8 @@ pub(crate) fn lower_function_expr_with_id(
     // on the env value — and restore before the MakeClosure capture-reads (below), which run in the
     // outer builder and DO need the view to materialize a captured element by value.
     let saved_packed_elem_slots = std::mem::take(&mut ctx.packed_elem_slots);
-    let raw_ret = if crate::repr::sum_type_eligible(&effective_ret_pre) {
+    begin_ret_exit(&mut inner_builder, ret_type.clone());
+    let body_value = if crate::repr::sum_type_eligible(&effective_ret_pre) {
         match try_lower_sum_literal(body, &effective_ret_pre, &mut inner_builder, ctx) {
             Some(t) => t,
             None => lower_expr(body, &mut inner_builder, ctx),
@@ -520,6 +522,8 @@ pub(crate) fn lower_function_expr_with_id(
     } else {
         lower_expr(body, &mut inner_builder, ctx)
     };
+    let body_value_ty = inner_builder.temp_types.get(&body_value).cloned().unwrap_or_else(|| body.ty());
+    let (raw_ret, _) = finish_ret_exit(&mut inner_builder, body_value, body_value_ty);
     // Use the lowered temp's ACTUAL type for the return coercion, not the surface
     // `body.ty()`. They can disagree when the body reads a mutably-captured `var` whose
     // declared type was widened by reassignment: e.g. `var found = null; ...; found` has
@@ -1125,6 +1129,7 @@ pub(crate) fn expr_reassigns_slot(expr: &TypedExpr, slot: usize) -> bool {
         }
         TypedExpr::FieldGet { object, .. } => expr_reassigns_slot(object, slot),
         TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => expr_reassigns_slot(expr, slot),
+        TypedExpr::Return { value, .. } => expr_reassigns_slot(value, slot),
         TypedExpr::StringInterp { parts, .. } => parts.iter().any(|p| {
             if let TypedStringPart::Expr(e) = p {
                 expr_reassigns_slot(e, slot)
@@ -1248,5 +1253,92 @@ pub(super) fn free_cells_before_tail_call(builder: &mut FuncBuilder) {
         .collect();
     for (cell, ty) in to_free {
         builder.emit(Instruction::FreeCell { cell, ty, stack: false });
+    }
+}
+
+/// Open the exit of a function (or inlined lambda body) whose result type is `ty`.
+pub(crate) fn begin_ret_exit(builder: &mut FuncBuilder, ty: Type) {
+    builder.ret_exits.push(RetExit { ty, block: None, incomings: Vec::new(), cells_at: Vec::new() });
+}
+
+/// Lower `return value`: coerce the value to the result type, leave for the exit block, and continue
+/// in a dead block (nothing after a `return` runs).
+pub(crate) fn lower_return(value: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    let raw = lower_expr(value, builder, ctx);
+    if builder.is_current_block_terminated() {
+        return raw;
+    }
+    let exit_ty = builder.ret_exits.last().expect("`return` lowered outside a function").ty.clone();
+    let value_ty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| value.ty());
+    let v = super::coerce::coerce_if_branch(raw, &value_ty, &exit_ty, builder);
+    let pred = builder.current_block;
+    let exit_block = match builder.ret_exits.last().and_then(|e| e.block) {
+        Some(b) => b,
+        None => {
+            let b = builder.alloc_block("ret_exit");
+            builder.ret_exits.last_mut().expect("exit").block = Some(b);
+            b
+        }
+    };
+    let cells: Vec<(Temp, Type, BlockId)> =
+        builder.created_cells.iter().filter(|(_, _, blk)| *blk != BlockId(0)).cloned().collect();
+    let exit = builder.ret_exits.last_mut().expect("exit");
+    exit.incomings.push((v, pred));
+    exit.cells_at.push(cells);
+    builder.terminate(Terminator::Jump(exit_block));
+    let post = builder.alloc_block("ret_post");
+    builder.diverged_blocks.insert(post);
+    builder.switch_to(post);
+    builder.alloc_temp(Type::Null)
+}
+
+/// Close the exit opened by `begin_ret_exit`. `raw` is the value of the body's final expression
+/// (type `raw_ty`). With no `return` lowered the value is passed through unchanged; otherwise it
+/// joins the returned values at the exit block and the result is their phi, typed as the result type.
+pub(crate) fn finish_ret_exit(builder: &mut FuncBuilder, raw: Temp, raw_ty: Type) -> (Temp, Type) {
+    let exit = builder.ret_exits.pop().expect("unbalanced return exit");
+    let Some(block) = exit.block else { return (raw, raw_ty) };
+    let mut incomings = exit.incomings;
+    let mut cells_at = exit.cells_at;
+    if !builder.is_current_block_terminated() {
+        let v = super::coerce::coerce_if_branch(raw, &raw_ty, &exit.ty, builder);
+        incomings.push((v, builder.current_block));
+        cells_at.push(builder.created_cells.iter().filter(|(_, _, blk)| *blk != BlockId(0)).cloned().collect());
+        builder.terminate(Terminator::Jump(block));
+    }
+    free_cells_on_paths_to_exit(builder, &incomings, &cells_at, block);
+    builder.switch_to(block);
+    let dst = builder.alloc_temp(exit.ty.clone());
+    builder.emit(Instruction::Phi { dst, ty: exit.ty.clone(), incomings });
+    (dst, exit.ty)
+}
+
+/// A captured-`var` cell made outside the entry block is freed where the code that made it ends,
+/// which a path leaving through `return` skips. Free such a cell at the end of each path into `exit`
+/// that it dominates, unless the function-exit pass will free it (it is still tracked and its block
+/// dominates `exit`).
+fn free_cells_on_paths_to_exit(
+    builder: &mut FuncBuilder,
+    incomings: &[(Temp, BlockId)],
+    cells_at: &[Vec<(Temp, Type, BlockId)>],
+    exit: BlockId,
+) {
+    if cells_at.iter().all(|c| c.is_empty()) {
+        return;
+    }
+    for ((_, pred), cells) in incomings.iter().zip(cells_at) {
+        for (cell, ty, made_in) in cells {
+            if !block_dominates_exit_ignoring_tail_calls(&builder.blocks, *made_in, *pred) {
+                continue;
+            }
+            let tracked = builder.created_cells.iter().any(|(c, _, _)| c == cell);
+            if tracked && block_dominates_exit_ignoring_tail_calls(&builder.blocks, *made_in, exit) {
+                continue;
+            }
+            if let Some(b) = builder.blocks.iter_mut().find(|b| b.id == *pred) {
+                b.instructions.push(Instruction::FreeCell { cell: *cell, ty: ty.clone(), stack: false });
+                b.instr_spans.push(None);
+            }
+        }
     }
 }

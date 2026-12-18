@@ -31,7 +31,6 @@ pub struct MigrateReturnArgs {
 }
 
 pub fn run(args: &MigrateReturnArgs) {
-    lin_parse::return_lower::set_legacy_block_tail(true);
     if args.stdin {
         let mut source = String::new();
         std::io::stdin().read_to_string(&mut source).expect("read stdin");
@@ -123,7 +122,7 @@ pub fn migrate_source(source: &str, path: Option<&std::path::Path>) -> Result<St
     let chars: Vec<char> = source.chars().collect();
     let mut inserts: Vec<usize> = Vec::new();
     let mut names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
-    lin_parse::return_lower::walk_module_mut(&mut module, &mut |e| {
+    lin_parse::return_check::walk_module_mut(&mut module, &mut |e| {
         if let Expr::Block(stmts, _, _, _) = e {
             for st in stmts.iter() {
                 note_name(st, &mut names);
@@ -133,9 +132,12 @@ pub fn migrate_source(source: &str, path: Option<&std::path::Path>) -> Result<St
     for st in &module.statements {
         note_name(st, &mut names);
     }
-    lin_parse::return_lower::walk_module_mut(&mut module, &mut |e| {
+    lin_parse::return_check::walk_module_mut(&mut module, &mut |e| {
         let Expr::Function { body, return_type, span, .. } = e else { return };
         let Expr::Block(_, tail, _, _) = &**body else { return };
+        if lin_parse::return_check::stmt_ret(body) {
+            return;
+        }
         let recursive = names.get(&span.start).is_some_and(|n| tail_calls(tail, n));
         if !recursive && !needs_return(tail, return_type.is_some(), types.as_deref()) {
             return;
@@ -168,6 +170,7 @@ fn note_name(st: &lin_parse::ast::Stmt, names: &mut std::collections::HashMap<u3
 fn tail_calls(tail: &Expr, name: &str) -> bool {
     match tail {
         Expr::Call { func, .. } => matches!(&**func, Expr::Ident(n, _) if n == name),
+        Expr::DotCall { method, .. } => method == name,
         Expr::If { then_branch, else_branch, .. } => tail_calls(then_branch, name) || tail_calls(else_branch, name),
         Expr::Match { arms, .. } => arms.iter().any(|a| tail_calls(&a.body, name)),
         Expr::Block(_, t, _, _) => tail_calls(t, name),
@@ -181,7 +184,7 @@ pub fn strip_redundant(source: &str) -> Result<String, String> {
     let mut module = parse(source)?;
     let chars: Vec<char> = source.chars().collect();
     let mut cuts: Vec<usize> = Vec::new();
-    lin_parse::return_lower::walk_module_mut(&mut module, &mut |e| {
+    lin_parse::return_check::walk_module_mut(&mut module, &mut |e| {
         let Expr::Function { body, .. } = e else { return };
         let Expr::Return(Some(_), span) = &**body else { return };
         let at = span.start as usize;

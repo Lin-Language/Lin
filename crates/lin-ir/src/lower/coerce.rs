@@ -120,6 +120,7 @@ pub(crate) fn collect_branch_reassigned_var_slots_expr(
         }
         TypedExpr::FieldGet { object, .. } => recur(object, in_branch, owning_vars, out),
         TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => recur(expr, in_branch, owning_vars, out),
+        TypedExpr::Return { value, .. } => recur(value, in_branch, owning_vars, out),
         TypedExpr::StringInterp { parts, .. } => {
             for p in parts {
                 if let TypedStringPart::Expr(e) = p {
@@ -208,6 +209,7 @@ pub(crate) fn collect_mutable_capture_slots_expr(expr: &TypedExpr, out: &mut std
         TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => {
             collect_mutable_capture_slots_expr(expr, out);
         }
+        TypedExpr::Return { value, .. } => collect_mutable_capture_slots_expr(value, out),
         TypedExpr::StringInterp { parts, .. } => {
             for p in parts {
                 if let TypedStringPart::Expr(e) = p { collect_mutable_capture_slots_expr(e, out); }

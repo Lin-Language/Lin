@@ -1163,6 +1163,7 @@ fn subst_expr_anon(expr: &mut TypedExpr, s: &AnonSubst) {
         TypedExpr::Is { pattern, .. } | TypedExpr::Has { pattern, .. } => {
             subst_pattern_anon(pattern, &s.by_key);
         }
+        TypedExpr::Return { .. } => {}
         TypedExpr::StringInterp { .. } => {}
     }
     if let TypedExpr::Block { stmts, .. } = expr {
@@ -5807,6 +5808,7 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
             // 0xFF comparison.
             subst_pattern(pattern, subs);
         }
+        TypedExpr::Return { .. } => {}
         TypedExpr::StringInterp { .. } => {}
     }
     // Substitute the type fields carried on STATEMENTS inside a block. `for_each_child_mut` only
@@ -6099,6 +6101,7 @@ fn for_each_child(expr: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
             for p in parts { if let TypedStringPart::Expr(e) = p { f(e); } }
         }
         TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => f(expr),
+        TypedExpr::Return { value, .. } => f(value),
         _ => {}
     }
 }
@@ -6219,6 +6222,7 @@ pub(crate) fn for_each_child_mut(expr: &mut TypedExpr, f: &mut dyn FnMut(&mut Ty
             for p in parts.iter_mut() { if let TypedStringPart::Expr(e) = p { f(e); } }
         }
         TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => f(expr),
+        TypedExpr::Return { value, .. } => f(value),
         _ => {}
     }
 }

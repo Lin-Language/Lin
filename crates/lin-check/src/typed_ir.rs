@@ -383,6 +383,13 @@ pub enum TypedExpr {
         pattern: TypedPattern,
         span: Span,
     },
+    /// `return value` (spec §14.3) in a position that is not the function's final value: leaves
+    /// the innermost function with `value` (`NullLit` for a bare `return`). It diverges, so its
+    /// type is `Never`. A `return` in tail position never reaches this node: it is just its value.
+    Return {
+        value: Box<TypedExpr>,
+        span: Span,
+    },
 }
 
 impl TypedExpr {
@@ -430,6 +437,7 @@ impl TypedExpr {
             TypedExpr::StringInterp { .. } => Type::Str,
             TypedExpr::Is { .. } => Type::Bool,
             TypedExpr::Has { .. } => Type::Bool,
+            TypedExpr::Return { .. } => Type::Never,
         }
     }
 
@@ -459,6 +467,7 @@ impl TypedExpr {
             TypedExpr::Is { span, .. } => *span,
             TypedExpr::Has { span, .. } => *span,
             TypedExpr::IndexSet { span, .. } => *span,
+            TypedExpr::Return { span, .. } => *span,
         }
     }
 }

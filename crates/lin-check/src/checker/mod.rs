@@ -18,6 +18,7 @@ mod ops;
 mod pattern;
 mod stmt;
 pub(crate) mod thread_globals;
+pub(crate) mod returns;
 
 /// Transient checker state captured by `checker_state_snapshot` and rolled back by
 /// `restore_checker_state` when a speculative check is DISCARDED.
@@ -37,6 +38,8 @@ pub(crate) struct CheckerSnapshot {
     consumed_streams: std::collections::HashSet<usize>,
     index_narrowings: Vec<crate::checker::expr::IndexNarrow>,
     function_typed_context: bool,
+    ret_frames: Vec<returns::RetFrame>,
+    discard_tail: bool,
 }
 
 pub struct Checker {
@@ -206,8 +209,15 @@ pub struct Checker {
     /// `(std/iter export, call span)` for every call of a stream-only-redirected combinator on a
     /// definite-Stream receiver; checked against `replacements` at module end (#89).
     stream_only_calls: Vec<(String, Span)>,
-    /// Implicit end-of-body `Null`s introduced by `return` lowering (see `lin_parse::return_lower`).
-    fall_offs: Vec<lin_parse::return_lower::FallOff>,
+    /// One frame per function being checked (innermost last): what its `return`s must satisfy and
+    /// what they produced. See `checker::returns`.
+    ret_frames: Vec<returns::RetFrame>,
+    /// True while the final value of a block body is checked: whatever is not a `return` there is
+    /// discarded and the body falls off its end with `Null`.
+    discard_tail: bool,
+    /// Read block bodies in their pre-`return` meaning (the final expression is the value) unless
+    /// the body already uses `return`. Set only by `lin migrate-return`.
+    pub legacy_block_tail: bool,
     /// Definition-site (`name_span`, inferred `Type`) entry for EVERY function/lambda parameter
     /// with a name span — recorded when the param is typed in `infer_function`(`_with_hints`),
     /// whether or not the param is ever used. At the end of `check_module` each `Type` is zonked
@@ -398,7 +408,9 @@ impl Checker {
             import_module_tags: std::collections::HashMap::new(),
             own_decls: Vec::new(),
             stream_only_calls: Vec::new(),
-            fall_offs: Vec::new(),
+            ret_frames: Vec::new(),
+            discard_tail: false,
+            legacy_block_tail: false,
             param_def_span_types: Vec::new(),
             handle_calls: Vec::new(),
             binding_def_span_types: Vec::new(),
@@ -475,14 +487,7 @@ impl Checker {
     }
 
     pub fn check_module(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
-        let lowered = lin_parse::return_lower::lower_returns(module, lin_parse::return_lower::legacy_block_tail());
-        self.diagnostics.extend(lowered.diagnostics);
-        self.fall_offs = lowered.fall_offs;
-        self.check_lowered_module(&lowered.module)
-    }
-
-    /// Check a module whose `return`s have already been lowered (see `lin_parse::return_lower`).
-    pub fn check_lowered_module(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
+        self.diagnostics.extend(lin_parse::return_check::check_return_placement(module));
         crate::compat::reset_type_param_names();
         self.register_intrinsics();
 
@@ -531,6 +536,8 @@ impl Checker {
             self.env.truncate_scopes(module_scope_depth);
             self.function_scope_depths.truncate(module_fsd);
             self.capture_stack.truncate(module_cap);
+            self.ret_frames.clear();
+            self.discard_tail = false;
         }
         if !aliases_registered {
             // Only type decls (or none): register after them.
@@ -568,8 +575,6 @@ impl Checker {
         }
 
         self.report_uninferred_handle_calls();
-
-        self.report_missing_returns();
 
         // No internal type-variable id (`?T900014889`) reaches the user: name type parameters,
         // render unsolved inference variables as `_`.
@@ -870,51 +875,6 @@ impl Checker {
         exported_types
     }
 
-    /// Turn a type error caused by a block body's implicit `Null` into a "missing return"
-    /// diagnostic: either an error located on the synthesised end-of-body `Null`, or the
-    /// function-level "body has type … | Null, declared return type is …" mismatch.
-    fn report_missing_returns(&mut self) {
-        if self.fall_offs.is_empty() {
-            return;
-        }
-        let fall_offs = std::mem::take(&mut self.fall_offs);
-        let mut seen = std::collections::HashSet::new();
-        let mut out = Vec::with_capacity(self.diagnostics.len());
-        for d in std::mem::take(&mut self.diagnostics) {
-            let hit = if d.severity != lin_common::Severity::Error {
-                None
-            } else {
-                fall_offs.iter().find(|f| {
-                    d.span == f.key
-                        || (d.span == f.fn_key
-                            && d.message.starts_with("Function body has type")
-                            && d.message.contains("Null"))
-                })
-            };
-            let Some(f) = hit else {
-                out.push(d);
-                continue;
-            };
-            if !seen.insert((f.fn_key.start, f.fn_key.end, f.fn_key.file_id)) {
-                continue;
-            }
-            let at = f.last_stmt.unwrap_or(f.fn_span);
-            let mut diag = Diagnostic::error(
-                at,
-                "missing `return`: this function can reach the end of its body without returning a value",
-            )
-            .with_help(
-                "a block body returns only through `return`; falling off the end yields `Null`. Add `return <value>`, e.g. put `return` in front of the last expression",
-            );
-            if let Some(file) = d.file.clone() {
-                diag = diag.with_file(file);
-            }
-            out.push(diag);
-        }
-        self.diagnostics = out;
-        self.fall_offs = fall_offs;
-    }
-
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
     }
@@ -955,6 +915,8 @@ impl Checker {
             // (`clear_index_narrowings_after_call`); restore them so the retry sees `m[k]` narrowed.
             index_narrowings: self.index_narrowings.clone(),
             function_typed_context: self.function_typed_context,
+            ret_frames: self.ret_frames.clone(),
+            discard_tail: self.discard_tail,
         }
     }
 
@@ -980,6 +942,8 @@ impl Checker {
         self.consumed_streams = snap.consumed_streams;
         self.index_narrowings = snap.index_narrowings;
         self.function_typed_context = snap.function_typed_context;
+        self.ret_frames = snap.ret_frames;
+        self.discard_tail = snap.discard_tail;
     }
 
     /// Bind type variable `id` (first binding wins) and log it so a discarded speculative attempt

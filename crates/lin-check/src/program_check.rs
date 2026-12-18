@@ -328,6 +328,8 @@ struct Analysis<'p, 'a> {
     /// pass changes nothing.
     soft: Option<String>,
     changed: bool,
+    /// Highest level reached by a `return` value of each function being walked (innermost last).
+    early_returns: Vec<Lvl>,
 }
 
 impl<'p, 'a> Analysis<'p, 'a> {
@@ -341,6 +343,7 @@ impl<'p, 'a> Analysis<'p, 'a> {
             violation: None,
             soft: None,
             changed: false,
+            early_returns: Vec::new(),
         }
     }
 
@@ -542,7 +545,9 @@ impl<'p, 'a> Analysis<'p, 'a> {
                 self.walk(m, d);
             }
         }
-        let l = self.walk(m, body);
+        self.early_returns.push(Lvl::None);
+        let tail = self.walk(m, body);
+        let l = tail.max(self.early_returns.pop().unwrap_or(Lvl::None));
         if !immutable_shareable(ret_type) && l > Lvl::None {
             let e = self.r.entry(ptr_of(f)).or_insert(Lvl::None);
             if l > *e {
@@ -818,6 +823,13 @@ impl<'p, 'a> Analysis<'p, 'a> {
             TypedExpr::Is { expr, pattern, .. } | TypedExpr::Has { expr, pattern, .. } => {
                 let l = self.walk(m, expr);
                 self.bind_pattern(m, pattern, l, true);
+                Lvl::None
+            }
+            TypedExpr::Return { value, .. } => {
+                let l = self.walk(m, value);
+                if let Some(acc) = self.early_returns.last_mut() {
+                    *acc = (*acc).max(l);
+                }
                 Lvl::None
             }
         }

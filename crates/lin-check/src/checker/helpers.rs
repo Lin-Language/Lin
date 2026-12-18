@@ -746,6 +746,10 @@ pub(crate) fn is_all_scalar_sealed_record(ty: &Type) -> bool {
 }
 
 pub(crate) fn unify_types(types: &[Type]) -> Type {
+    if types.iter().any(|t| *t == Type::Never) && types.iter().any(|t| *t != Type::Never) {
+        let live: Vec<Type> = types.iter().filter(|t| **t != Type::Never).cloned().collect();
+        return unify_types(&live);
+    }
     if types.is_empty() {
         return Type::Never;
     }

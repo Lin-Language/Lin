@@ -357,7 +357,7 @@ print(toString(f(1)))
 "#,
     ));
     assert!(ok, "{out}");
-    assert!(out.contains("unreachable code after `return`"), "{out}");
+    assert!(out.contains("unreachable code: control never gets here"), "{out}");
 }
 
 #[test]
@@ -413,8 +413,8 @@ print(toString(count(10, 0i64)))
 }
 
 #[test]
-fn test_return_early_exit_matches_nested_if_ir() {
-    let early = build_ir(&prog(
+fn test_return_early_exits_share_one_exit_block_without_calls() {
+    let ir = build_ir(&prog(
         r#"
 val f = (n: Int32): Int32 =>
   if n < 0 then return -1
@@ -423,17 +423,10 @@ val f = (n: Int32): Int32 =>
 print(toString(f(4)))
 "#,
     ));
-    let nested = build_ir(&prog(
-        r#"
-val f = (n: Int32): Int32 =>
-  return if n < 0 then -1 else if n == 0 then 0 else n * 2
-print(toString(f(4)))
-"#,
-    ));
-    let strip = |ir: &str| {
-        ir_function(ir, "f").lines().filter(|l| !l.trim_start().starts_with(';')).collect::<Vec<_>>().join("\n")
-    };
-    assert_eq!(strip(&early), strip(&nested), "early returns must lower to the same IR as the nested if");
+    let f = ir_function(&ir, "f");
+    assert_eq!(f.matches("\nret_exit:").count(), 1, "one shared exit block:\n{f}");
+    assert_eq!(f.matches("ret i32").count(), 1, "one `ret`:\n{f}");
+    assert!(!f.contains("call "), "early exits over scalars need no runtime calls:\n{f}");
 }
 
 const OWNED_EARLY_EXIT: &str = r#"

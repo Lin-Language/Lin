@@ -849,6 +849,9 @@ pub(crate) fn lower_block_stmts(
                     }
                 }
             }
+            if builder.is_current_block_terminated() {
+                break;
+            }
             lower_stmt(stmt, builder, ctx);
         }
         // Return view slots to the caller (Block arm) so it can remove them AFTER lowering
@@ -941,6 +944,9 @@ pub(crate) fn lower_block_stmts(
     let fn_pos_set: HashSet<usize> = fn_stmt_positions.iter().copied().collect();
 
     for (i, stmt) in stmts.iter().enumerate() {
+        if builder.is_current_block_terminated() {
+            break;
+        }
         if fn_pos_set.contains(&i) {
             // This is a fn stmt slot; take the next from the topo order.
             if let Some(&topo_slot) = topo_iter.next() {
@@ -1543,7 +1549,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let cells_before = builder.created_cells.len();
             let block_start = builder.current_block;
             let view_slots = lower_block_stmts(stmts, Some(expr), builder, ctx);
-            let result = lower_expr(expr, builder, ctx);
+            let result = if builder.is_current_block_terminated() {
+                builder.alloc_temp(Type::Null)
+            } else {
+                lower_expr(expr, builder, ctx)
+            };
             // A `var` cell made inside this block is dead at the block's end, but the function-exit
             // `FreeCell` cannot reach it unless the block runs on the entry path. Free it here when it
             // was created in the block's start block (a branch of an `if`/`match`), or in a later block
@@ -1611,6 +1621,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             }
             result
         }
+
+        TypedExpr::Return { value, .. } => super::func::lower_return(value, builder, ctx),
 
         TypedExpr::Function { name, params, body, ret_type, captures, .. } => {
             lower_function_expr(name.as_deref(), params, body, ret_type, captures, builder, ctx)
