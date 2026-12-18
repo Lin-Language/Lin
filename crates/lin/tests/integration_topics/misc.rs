@@ -715,11 +715,11 @@ fn test_vulkan_game_headless() {
     );
     let screenshot = ws.join("target").join("vulkan_game_test.png");
     let _ = fs::remove_file(&screenshot);
-    // The shaders are found relative to the repository root, so run from there; LD_LIBRARY_PATH is
-    // cleared to prove the baked-in rpath finds the vendored libSDL3 and libvkshim.
+    // Run from an unrelated directory: the shaders are found relative to the source and
+    // LD_LIBRARY_PATH is cleared to prove the baked-in rpath finds the vendored libSDL3 and libvkshim.
     let run_out = Command::new(&output_bin)
         .args(["--headless", "--frames", "180", "--screenshot", screenshot.to_str().unwrap()])
-        .current_dir(&ws)
+        .current_dir(std::env::temp_dir())
         .env_remove("LD_LIBRARY_PATH")
         .output()
         .expect("failed to run vulkan_game binary");
@@ -2453,4 +2453,113 @@ print("${total}${id(1.5)}${id("s")}${length(words)}${length(fs)}")
         );
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn build_test_shared_lib(dir: &Path, name: &str, c_src: &str) -> bool {
+    let is_macos = cfg!(target_os = "macos");
+    let ext = if is_macos { "dylib" } else { "so" };
+    fs::create_dir_all(dir).unwrap();
+    let src = dir.join(format!("{name}.c"));
+    fs::write(&src, c_src).unwrap();
+    let lib = dir.join(format!("lib{name}.{ext}"));
+    let mut cmd = Command::new("cc");
+    if is_macos {
+        cmd.args(["-dynamiclib", "-install_name", &format!("@rpath/lib{name}.dylib")]);
+    } else {
+        cmd.args(["-shared", "-fPIC"]);
+    }
+    cmd.arg("-o").arg(&lib).arg(&src);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+#[test]
+fn test_foreign_lib_declared_only_in_imported_module_links_relative_to_it() {
+    // The entry module declares no `import foreign`: the wrapper module in a subdirectory owns it,
+    // and its path is relative to the wrapper file, not to the working directory.
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp = std::env::temp_dir().join(format!("lin_ffi_paths_{}", id));
+    let _ = fs::remove_dir_all(&tmp);
+    let proj = tmp.join("proj");
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    if !build_test_shared_lib(
+        &proj.join("wrap/libs"),
+        "fpwrap",
+        "#include <stdint.h>\nint32_t fp_add(int32_t a, int32_t b){ return a + b; }\n",
+    ) {
+        eprintln!("SKIP: cc unavailable");
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    }
+    fs::write(
+        proj.join("wrap/adder.lin"),
+        format!(
+            "import foreign \"libs/libfpwrap.{ext}\"\n  val fp_add: (Int32, Int32) => Int32\n\nexport val add = (a: Int32, b: Int32): Int32 =>\n  fp_add(a, b)\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        proj.join("main.lin"),
+        "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\nimport { add } from \"./wrap/adder\"\n\nprint(\"sum: ${toString(add(40, 2))}\")\n",
+    )
+    .unwrap();
+    let bin = tmp.join("prog");
+    let other = tmp.join("elsewhere");
+    fs::create_dir_all(&other).unwrap();
+    let build = lin_cmd()
+        .args(["build", proj.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .current_dir(&other)
+        .output()
+        .expect("failed to run lin build");
+    assert!(build.status.success(), "build failed: {}", String::from_utf8_lossy(&build.stderr));
+    let run_out = Command::new(&bin)
+        .current_dir(&other)
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("DYLD_LIBRARY_PATH")
+        .output()
+        .expect("failed to run program");
+    let stdout = String::from_utf8_lossy(&run_out.stdout).into_owned();
+    assert!(run_out.status.success() && stdout.contains("sum: 42"), "got: {stdout} {}", String::from_utf8_lossy(&run_out.stderr));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_source_dir_is_the_calling_files_directory_regardless_of_cwd() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp = std::env::temp_dir().join(format!("lin_source_dir_{}", id));
+    let _ = fs::remove_dir_all(&tmp);
+    let make = |root: &Path| {
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(
+            root.join("sub/where.lin"),
+            "import { sourceDir } from \"std/process\"\n\nexport val here = (): String =>\n  sourceDir()\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("main.lin"),
+            "import { print } from \"std/io\"\nimport { sourceDir, executableDir } from \"std/process\"\nimport { here } from \"./sub/where\"\n\nprint(\"main=${sourceDir()}\")\nprint(\"sub=${here()}\")\nprint(\"exe=${executableDir()}\")\n",
+        )
+        .unwrap();
+    };
+    let elsewhere = tmp.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    // The second copy has byte-identical sources: a stale cache entry keyed on source alone would
+    // hand it the first copy's directory.
+    for name in ["a", "b"] {
+        let root = tmp.join(name);
+        make(&root);
+        let bin = tmp.join(format!("prog_{name}"));
+        let build = lin_cmd()
+            .args(["build", root.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .current_dir(&elsewhere)
+            .output()
+            .expect("failed to run lin build");
+        assert!(build.status.success(), "build failed: {}", String::from_utf8_lossy(&build.stderr));
+        let out = Command::new(&bin).current_dir(&elsewhere).output().expect("failed to run program");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let canon = root.canonicalize().unwrap();
+        assert!(stdout.contains(&format!("main={}\n", canon.display())), "got: {stdout}");
+        assert!(stdout.contains(&format!("sub={}\n", canon.join("sub").display())), "got: {stdout}");
+        assert!(stdout.contains(&format!("exe={}\n", tmp.canonicalize().unwrap().display())), "got: {stdout}");
+    }
+    let _ = fs::remove_dir_all(&tmp);
 }

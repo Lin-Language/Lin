@@ -2633,19 +2633,26 @@ val p = async(() =>
 
 A thunk may capture `val` bindings freely, including functions, provided the function itself does not close over `var` bindings. Functions that close over no `var` bindings are safe to share across threads.
 
-A thunk also may not reach shared mutable module state. If the thunk, or any function of the same module it calls (directly or transitively), reads a module-level `var`, or a module-level `val` whose value is a heap aggregate (an array, record, object or map) that is not `frozen(...)`, it is a compile-time error. The same rule applies to every function that runs on another thread: the thunks of `async`, `parallel`, `retry` and `poolAsync`, and the handlers of `worker`. A module-level value is one program-wide value (§24.7.4) that nothing synchronises, so a thread reading an aggregate while another thread changes it is a data race.
+A thunk also may not reach shared mutable module state. If the thunk, or any function it calls (directly or transitively, in its own module or in another), reads a module-level `var`, or a module-level `val` whose value is a heap aggregate (an array, record, object, map, or a type containing one), and that value can be mutated anywhere in the program, it is a compile-time error. The same rule applies to every function that runs on another thread: the thunks of `async`, `parallel`, `retry` and `poolAsync`, the handlers of `worker`, emitter reducers and `serve` handlers, and the stages of a stream pipeline handed to `promise`.
+
+A module-level aggregate is **never mutated** when no element or field write, `push` or other in-place stdlib or runtime mutator reaches the value, an alias of it, or anything reachable inside it, anywhere in the whole program (the defining module, any importer, any function the value is passed to). The compiler is conservative: a value that is passed to a function that mutates its parameter, stored into a container that is then written through, handed to a function it cannot resolve, or sent to an `import foreign` function counts as mutable. A write that happens before the value is published, on a fresh local inside the function that builds it (`val table = build()` where `build` fills a local array and returns it), does not count. A module-level aggregate that nothing mutates may be read from any thread without `frozen(...)`; this is also how it behaves in the module that defines it.
 
 ```txt
 val tree: Tree[] = loadTree()
 val work = () => sumT(tree)
-val p = async(work)          // error: this function runs on another thread but uses
-                             // module-level `val tree` (`Tree[]`) through `work`
+val p = async(work)          // ok: nothing in the program mutates `tree`
+
+val cache: Int32[] = [1, 2, 3]
+cache.push(4)
+val q = async(() => length(cache))   // error: this function runs on another thread but uses
+                                     // module-level `val cache` (`Int32[]`), which every thread
+                                     // shares, but the program mutates `cache`: it is mutated by `push`
 
 val tree2: Tree[] = frozen(loadTree())
-val q = async(() => sumT(tree2))   // ok: a frozen value is immortal and read-only
+val r = async(() => sumT(tree2))     // ok: a frozen value is immortal and read-only
 ```
 
-Module-level scalars, strings, functions, `Shared<T>` and `Promise` values, and `frozen(...)` values are allowed. To share other state, `frozen(...)` it when it is read-only, put it in a `Shared<T>` when threads update it, or bind it to a local `val` and capture that (the thunk then gets its own reference). Calls into other modules are not followed.
+Module-level scalars, strings, functions, `Shared<T>` and `Promise` values, and `frozen(...)` values are always allowed. To share state that is mutated, `frozen(...)` it when it is read-only after construction, put it in a `Shared<T>` when threads update it, pass it in as an argument, or bind it to a local `val` and capture that (the thunk then gets its own copy). A module-level `var`, and a module-level `val` holding an iterator or stream, are always rejected.
 
 ```txt
 val multiplier = 3
@@ -2870,7 +2877,7 @@ When `worker(...)` is called, the worker is given its **own deep copy** of every
 - A `var` the handler reassigns (or an array it pushes onto) changes only the worker's copy. The creating thread's `var` keeps its own value, and a change the creating thread makes after `worker(...)` returns is invisible to the worker. In the example above, `count` in `makeCounter` stays `0` in the factory's frame no matter how many requests are served.
 - The handler and the shutdown handler of one worker share a single private copy of any `var` both capture, so `onShutdown` sees the handler's final state.
 - The worker owns its copies and releases them at `close`. A worker that is never closed is closed for you when the last reference to its handle is dropped: the thread drains its queue, runs the shutdown handler and exits in the background (the drop does not wait for it), and the worker's private state is released. If the program ends before that background thread finishes, the shutdown handler may not run; call `close` to run it for certain; a handle shared with another thread keeps the worker alive until every holder has dropped it. Closing the same worker from several threads at once is safe: the first closes it, the rest wait for that to finish.
-- Only state captured by the handler closures is copied. A module-level `val`/`var` is a program global, not a capture, and is not copied, so a handler may not use a module-level `var` or a non-frozen module-level aggregate (§24.2.1).
+- Only state captured by the handler closures is copied. A module-level `val`/`var` is a program global, not a capture, and is not copied, so a handler may not use a module-level `var` or a module-level aggregate the program mutates (§24.2.1).
 
 A captured `Stream` that can cross threads (§24.6.6) is shared with a reference count, not moved: the parent keeps its own reference, and several workers built from one handler each hold theirs. Every capture must be transferable (§24.6.6). If a captured function value itself closes over a `var` (or a captured value holds a `Stream` composed with a closure), it cannot be copied to another thread, and `worker(...)` fails at creation with a runtime error (`worker(...): cannot give the worker a copy of its handler's captured state: ...`). Hoist that state into the handler's own `var`s, or into messages.
 
@@ -2981,7 +2988,7 @@ Rule of thumb: reach for `Worker` when the state has logic or a lifecycle; `Shar
 
 #### 24.7.4 Module-level values read from several threads
 
-A top-level `val` is one program-lifetime value shared by every thread that reads it. In a program that spawns threads, everything reachable from a top-level `val` — the value its initialiser built, and every value stored into it later — carries a thread-safe reference count, so concurrent reads are safe (issue #673). The contents themselves are not synchronised: changing a module-level aggregate while another thread reads it is a data race. Because the compiler cannot prove which values a module-level aggregate holds after initialisation, a function that runs on another thread may only reach a module-level aggregate that is `frozen(...)` (§24.2.1); a module-level `var` is never reachable from one.
+A top-level `val` is one program-lifetime value shared by every thread that reads it. In a program that spawns threads, everything reachable from a top-level `val` — the value its initialiser built, and every value stored into it later — carries a thread-safe reference count, so concurrent reads are safe (issue #673). The contents themselves are not synchronised: changing a module-level aggregate while another thread reads it is a data race. Because the compiler cannot prove which values a module-level aggregate holds after initialisation, a function that runs on another thread may only reach a module-level aggregate that nothing in the program mutates (§24.2.1), or one that is `frozen(...)`; a module-level `var` is never reachable from one.
 
 ### 24.8 `print` Ordering
 
@@ -3162,6 +3169,8 @@ import foreign "./libfoo.a"
 import foreign "./libbar.a"
   val barVersion: () => String
 ```
+
+Every `import foreign` library in the program is linked, whichever module declares it. A relative path is resolved against the directory of the declaring file when it exists there, and otherwise against the working directory of `lin build`. Use `sourceDir()` and `executableDir()` from `std/process` to locate other files at run time.
 
 Foreign bindings are used exactly like any other function in scope:
 
@@ -3361,7 +3370,8 @@ type ExecResult = { "status": Int32, "stdout": String, "stderr": String }
 exec:        (command: String, args: String[]) => ExecResult | Error
 shell:       (command: String)                 => ExecResult | Error   // via /bin/sh -c
 cwd:         ()                                 => String
-chdir:       (path: String)                     => Null | Error
+sourceDir:   ()                                 => String   // compile-time: directory of the calling file; call it directly
+executableDir: ()                               => String   // runtime: directory of the running binary
 // streaming
 spawn:       (command: String, args: String[]) => ProcessHandle | Error
 readStdout:  (handle: ProcessHandle, buf: UInt8[]) => Int32 | Error     // bytes; 0 = EOF

@@ -7,8 +7,9 @@
 //   lin run examples/vulkan_game/main.lin                    play in a window
 //   lin run examples/vulkan_game/main.lin --headless ...     scripted run + pixel checks, no display
 //
-// Run from the repository root: the libraries and shaders are found relative to it.
+// Run it from any directory: the libraries and shaders are found relative to this file.
 import { print, args, exit } from "std/io"
+import { sourceDir } from "std/process"
 import { range, reduce, while, for, every } from "std/iter"
 import { parseOptions } from "./cli"
 import { Game, newGame, step, autopilot, gameOver } from "./game"
@@ -17,16 +18,9 @@ import { Meshes, buildMeshes, drawGame } from "./scene"
 import { runChecks } from "./checks"
 import { setVideoDriver, initVideo, createWindow, setTitle, destroyWindow, shutdown, delay, newEventBuffer, pollQuit, keyboard, isDown, readInput, SCANCODE_ESCAPE } from "./sdl"
 
-// The linker only collects libraries declared by the entry module, so these blocks link the
-// libraries that sdl.lin and renderer.lin bind.
-import foreign "examples/vulkan_game/libs/libSDL3.so"
-  val SDL_Quit: () => Null
-import foreign "examples/vulkan_game/libs/libvkshim.so"
-  val vks_destroy: (Ptr) => Null
-
 val WIDTH = 640
 val HEIGHT = 360
-val SHADERS = "examples/vulkan_game/shaders"
+val SHADERS = "${sourceDir()}/shaders"
 val FRAME_MS: UInt32 = 16
 
 val EXIT_OK = 0

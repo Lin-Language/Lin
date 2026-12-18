@@ -94,8 +94,9 @@ ar rcs examples/sdl/clib/libmathlib.a examples/sdl/clib/mathlib.o && rm examples
 
 ### File-local foreign bindings (important)
 
-`import foreign` bindings are **file-local** — the library is linked only for the file that declares
-the block, and the bindings **cannot be re-exported** from a wrapper module. So:
+`import foreign` bindings are **file-local** — they cannot be re-exported from a wrapper module (the
+library itself is linked whichever module declares it). The demos below predate that and still repeat the
+blocks. So:
 
 - `bounce.lin` and `ai_worker.lin` each declare their **own** `import foreign "…/libSDL3.so"` block.
 - `mathffi.lin` declares the `…/clib/libmathlib.a` block and wraps it. But because the linkage is

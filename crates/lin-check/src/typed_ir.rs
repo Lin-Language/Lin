@@ -53,6 +53,15 @@ pub struct TypedModule {
     /// reject a spawned thunk that names one.
     #[serde(default)]
     pub shared_state_exports: std::collections::BTreeSet<String>,
+    /// Module-level aggregates that thread-spawned code of this module reaches. Each is judged by
+    /// the whole-program pass (`program_check`): reading one from a thread is allowed only when
+    /// nothing in the program can mutate it (ADR-042).
+    #[serde(default)]
+    pub thread_reads: Vec<ThreadRead>,
+    /// For each top-level function: the module-level aggregates it reaches (its own module's, and
+    /// other modules' through imports). A thread that calls the function reaches all of them.
+    #[serde(default)]
+    pub agg_reach: std::collections::BTreeMap<String, Vec<ThreadRoot>>,
     /// The first id of this module's quantified type-parameter range (`Checker::set_module_tag_avoiding`),
     /// so a dependent picks a range disjoint from it. 0 for tag-less checks.
     #[serde(default)]
@@ -67,6 +76,27 @@ pub struct TypedModule {
     /// and must evaluate it under the same flag.
     #[serde(default)]
     pub lenient_json: bool,
+}
+
+/// A module-level binding that thread code reaches, named so the whole-program pass can find it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum ThreadRoot {
+    /// A binding of the module that records it, by slot.
+    Own { slot: usize, name: String },
+    /// A binding another module exports (`path` is the import path as written in the importer).
+    Imported { path: String, name: String },
+}
+
+/// A thread-spawned function reaching a module-level aggregate (`TypedModule::thread_reads`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ThreadRead {
+    /// The thunk argument that runs on the other thread.
+    pub span: Span,
+    pub root: ThreadRoot,
+    /// How the binding is described in the diagnostic, e.g. "module-level `val g` (`Tree[]`)".
+    pub what: String,
+    /// The functions the thread reached it through, e.g. " (through `work`)".
+    pub through: String,
 }
 
 /// One `replace <name> = <expr>` override (ADR-036). See `TypedModule::replacements`.

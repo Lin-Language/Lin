@@ -2,10 +2,6 @@
 // the Vulkan plumbing (instance, device, pipeline, swapchain, readback); this module marshals Lin
 // data across the FFI: meshes and matrices are poked into raw buffers as float32, pixels are
 // peeked back as bytes.
-//
-// `import foreign` bindings are file-local, so any program importing this module must also declare
-// its own `import foreign "examples/vulkan_game/libs/libvkshim.so"` block so the library is linked
-// into the binary (see main.lin).
 import { toFloat32, toInt32 } from "std/number"
 import { range, for, find, map } from "std/iter"
 import { alloc, free, withCstr, peekU8, pokeF32 } from "std/ffi"
@@ -15,7 +11,7 @@ import { Vec3, components } from "./vec3"
 import { Mat4, columnMajor } from "./mat4"
 import { Mesh, VERTEX_FLOATS } from "./mesh"
 
-import foreign "examples/vulkan_game/libs/libvkshim.so"
+import foreign "libs/libvkshim.so"
   val vks_create: (Ptr, Int32, Int32, Ptr) => Ptr
   val vks_device_name: (Ptr) => Ptr
   val vks_swapchain_active: (Ptr) => Int32

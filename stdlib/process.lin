@@ -25,6 +25,7 @@ import foreign "lin-runtime"
   val lin_os_mem_info: () => MemInfo | Error
   val lin_process_shell: (String) => ExecResult | Error
   val lin_process_cwd: () => String
+  val lin_process_executable_dir: () => String
   val lin_process_chdir: (String) => Null | Error
   val lin_process_spawn: (String, String[]) => Int64 | Error
   val lin_process_read_stdout: (Int64, UInt8[]) => Int32 | Error
@@ -60,6 +61,21 @@ export val shell = (command: String): ExecResult | Error =>
 // @example cwd()   // "/home/alice/project"
 export val cwd = (): String =>
   return lin_process_cwd()
+
+// The directory of the source file that calls this, as an absolute path fixed when the program
+// is compiled. Use it to find assets that live next to the source regardless of the working
+// directory the program is later run from. It must be called directly (`sourceDir()`); the
+// compiler replaces the call with a string literal.
+// @example sourceDir() + "/shaders/tri.spv"   // "/home/alice/game/shaders/tri.spv"
+export val sourceDir = (): String =>
+  lin_process_cwd()
+
+// The directory containing the running executable, resolved at runtime. Under `lin run` the
+// binary lives in a temporary directory, so prefer `sourceDir` for assets kept beside the source.
+// @returns the absolute directory path, or "" if the operating system cannot report it.
+// @example executableDir()   // "/usr/local/bin"
+export val executableDir = (): String =>
+  lin_process_executable_dir()
 
 // Change the current working directory.
 // @param path  the directory to switch to.

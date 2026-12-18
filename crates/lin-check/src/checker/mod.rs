@@ -17,7 +17,7 @@ mod intrinsics;
 mod ops;
 mod pattern;
 mod stmt;
-mod thread_globals;
+pub(crate) mod thread_globals;
 
 /// Transient checker state captured by `checker_state_snapshot` and rolled back by
 /// `restore_checker_state` when a speculative check is DISCARDED.
@@ -92,6 +92,9 @@ pub struct Checker {
     pub import_shared_state: std::collections::HashSet<(String, String)>,
     /// This module's own `shared_state_exports`, computed by `check_thread_global_access`.
     pub(crate) shared_state_exports: std::collections::BTreeSet<String>,
+    /// `TypedModule::thread_reads` / `agg_reach`, computed by `check_thread_global_access`.
+    pub(crate) thread_reads: Vec<ThreadRead>,
+    pub(crate) agg_reach: std::collections::BTreeMap<String, Vec<ThreadRoot>>,
     /// Stdlib export index: export-name -> list of stdlib module paths that export it. Used to
     /// suggest the RIGHT module when an `import { x } from "m"` names an `x` that `m` doesn't
     /// export but some other stdlib module does (e.g. `gunzip` lives in `std/compress`).
@@ -168,6 +171,8 @@ pub struct Checker {
     /// `as` aliases). `(module_path, export_name)`. Used by `replace <name> = ...` (ADR-036) to
     /// resolve which imported export a mock targets, so lowering can override its canonical symbol.
     import_origins: std::collections::HashMap<String, (String, String)>,
+    /// Absolute directory of the file being checked; `std/process.sourceDir()` folds to it.
+    pub source_dir: Option<String>,
     /// Local slot -> export name, for bindings imported from `std/async` (a shadowing local has a different slot).
     std_async_slots: std::collections::HashMap<usize, String>,
     /// Env slots of the import bindings of std/object's read-only `keys`/`values`/`entries`
@@ -361,6 +366,8 @@ impl Checker {
             import_value_exports: std::collections::HashSet::new(),
             import_shared_state: std::collections::HashSet::new(),
             shared_state_exports: std::collections::BTreeSet::new(),
+            thread_reads: Vec::new(),
+            agg_reach: std::collections::BTreeMap::new(),
             stdlib_export_index: std::collections::HashMap::new(),
             import_type_decls: std::collections::HashMap::new(),
             fully_resolved_import_paths: std::collections::HashSet::new(),
@@ -379,6 +386,7 @@ impl Checker {
             numeric_tvs: std::collections::HashSet::new(),
             array_alloc_elem_hint: None,
             import_origins: std::collections::HashMap::new(),
+            source_dir: None,
             std_async_slots: std::collections::HashMap::new(),
             object_map_reader_slots: std::collections::HashSet::new(),
             sort_key_slots: std::collections::HashSet::new(),
@@ -622,6 +630,8 @@ impl Checker {
                 sum_aliases: std::mem::take(&mut self.own_sum_aliases),
                 module_tag: self.module_tag.clone(),
                 shared_state_exports: std::mem::take(&mut self.shared_state_exports),
+                thread_reads: std::mem::take(&mut self.thread_reads),
+                agg_reach: std::mem::take(&mut self.agg_reach),
                 generic_tv_base: self.generic_tv_base,
                 decls: self.collect_own_decls(module),
                 lenient_json: self.lenient_json,
@@ -1007,8 +1017,23 @@ impl Checker {
     /// a function type with an `AnyVal` crossing in its signature is expected (#552). Trusted stdlib code
     /// declares its own dynamic signatures and is exempt.
     pub(crate) fn function_value_crosses_anyval(&self, expr: &Expr, value: &Type, target: &Type) -> bool {
-        !self.lenient_json
-            && crate::compat::function_signature_anyval_crossing(value, target, Some(&self.env))
+        if self.lenient_json {
+            return false;
+        }
+        if crate::compat::function_signature_anyval_crossing(value, target, Some(&self.env)) {
+            return true;
+        }
+        Self::is_literal_container(expr)
+            && crate::compat::nested_function_anyval_crossing(value, target, Some(&self.env), 0)
+    }
+
+    /// An array / record literal, or an `if` / `match` / block that yields one: function values inside it are
+    /// built here and so are checked against the slot they land in.
+    fn is_literal_container(expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::Array(..) | Expr::Object(..) | Expr::If { .. } | Expr::Match { .. } | Expr::Block(..)
+        )
     }
 
     /// A record literal with no `...spread` field: every field it has is written out.

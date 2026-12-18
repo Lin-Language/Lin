@@ -1,6 +1,6 @@
 import { expect, toBe, toSatisfy, test, suite, run } from "std/test"
-import { contains, lengthBytes } from "std/string"
-import { spawn, readStdout, wait, exec, shell, cwd, chdir, kill } from "std/process"
+import { contains, endsWith, lengthBytes } from "std/string"
+import { spawn, readStdout, wait, exec, shell, cwd, chdir, kill, sourceDir, executableDir } from "std/process"
 import { hostname, platform, arch, cpuCount, pid, ppid } from "std/process"
 import { username, homeDir, tempDir, uptime, loadAverage, memInfo, MemInfo } from "std/process"
 import { isDir } from "std/fs"
@@ -99,6 +99,13 @@ val s = suite("std/process", [
     val here = cwd()
     return [
       expect(contains(here, "/")).toBe(true)
+    ]
+  ),
+
+  test("sourceDir is this file's directory and executableDir is non-empty", () =>
+    [
+      expect(endsWith(sourceDir(), "/stdlib")).toBe(true),
+      expect(length(executableDir()) > 0).toBe(true)
     ]
   ),
 

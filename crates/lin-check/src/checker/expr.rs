@@ -1077,6 +1077,9 @@ impl Checker {
             Expr::Coalesce { left, right, span } => self.infer_coalesce(left, right, *span),
             Expr::UnaryOp { op, operand, span } => self.infer_unary_op(*op, operand, *span),
             Expr::Call { func, args, partial, span, .. }  => {
+                if let Some(dir) = self.source_dir_literal(func, args, *partial) {
+                    return Ok(TypedExpr::StringLit(dir, Type::Str, *span));
+                }
                 let r = self.infer_call(func, args, *partial, *span);
                 self.clear_index_narrowings_after_call();
                 if let Ok(t) = &r { self.note_handle_call(t); }
@@ -2419,7 +2422,7 @@ impl Checker {
         for (i, a) in branches.iter().enumerate() {
             for (j, b) in branches.iter().enumerate() {
                 if i != j
-                    && crate::compat::function_signature_anyval_crossing(a, b, Some(&self.env))
+                    && crate::compat::nested_function_anyval_crossing(a, b, Some(&self.env), 0)
                 {
                     return Err(Diagnostic::error(
                         span,

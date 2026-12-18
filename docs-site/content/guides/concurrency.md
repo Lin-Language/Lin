@@ -52,14 +52,19 @@ val p = async(() =>
 
 This prevents data races. Use `val` bindings (which are immutable) for data you want to share across threads.
 
-A module-level array, record or map is one value that every thread shares, and reading it from several threads at once races on its reference counts. So a thunk (or a function it calls) may not use one unless it is `frozen(...)`:
+A module-level array, record or map is one value that every thread shares. Reading it from several threads is fine as long as nothing in the program ever changes it: a `push`, an element or field write, or passing it to a function that does either, in this module or any other, makes it shared mutable state. A thunk (or a function it calls) that reads one the program mutates is a compile-time error:
 
 ```lin
+val table: Int32[] = [1, 2, 3]
+val p = async(() => length(table))    // ok: nothing mutates `table`
+
 val tree: Int32[][] = [[1, 2], [3]]
-val p = async(() => length(tree))     // error: this function runs on another thread but
-                                      // uses module-level `val tree`, which every thread shares
+tree[0].push(9)
+val q = async(() => length(tree))     // error: this function runs on another thread but uses
+                                      // module-level `val tree`, which every thread shares,
+                                      // but the program mutates `tree`
 val frozenTree: Int32[][] = frozen([[1, 2], [3]])
-val q = async(() => length(frozenTree))   // ok
+val r = async(() => length(frozenTree))   // ok: frozen values are read-only by construction
 ```
 
 Alternatively, build the data inside the thunk, or bind it to a local `val` and capture that.
