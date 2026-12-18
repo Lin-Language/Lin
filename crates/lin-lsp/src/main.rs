@@ -12347,7 +12347,7 @@ export val thingCount = 7
         let src = concat!(
             "val label = (value: Int32): String => \"x\"\n",
             "val f = (n: Int32) =>\n",
-            "  label(n).to\n",
+            "  return label(n).to\n",
         );
         assert_eq!(receiver_type_for_completion(src, "label(n).to").as_deref(), Some("String"));
     }
@@ -12359,7 +12359,7 @@ export val thingCount = 7
         let src = concat!(
             "val expect = (value: AnyVal): AnyVal => { \"value\": value }\n",
             "val f = (n: Int32) =>\n",
-            "  expect(n).to\n",
+            "  return expect(n).to\n",
         );
         let ty = receiver_type_for_completion(src, "expect(n).to");
         assert!(matches!(ty.as_deref(), Some("AnyVal") | Some("T")), "receiver type: {:?}", ty);

@@ -2493,7 +2493,7 @@ fn test_foreign_lib_declared_only_in_imported_module_links_relative_to_it() {
     fs::write(
         proj.join("wrap/adder.lin"),
         format!(
-            "import foreign \"libs/libfpwrap.{ext}\"\n  val fp_add: (Int32, Int32) => Int32\n\nexport val add = (a: Int32, b: Int32): Int32 =>\n  fp_add(a, b)\n"
+            "import foreign \"libs/libfpwrap.{ext}\"\n  val fp_add: (Int32, Int32) => Int32\n\nexport val add = (a: Int32, b: Int32): Int32 =>\n  return fp_add(a, b)\n"
         ),
     )
     .unwrap();
@@ -2531,7 +2531,7 @@ fn test_source_dir_is_the_calling_files_directory_regardless_of_cwd() {
         fs::create_dir_all(root.join("sub")).unwrap();
         fs::write(
             root.join("sub/where.lin"),
-            "import { sourceDir } from \"std/process\"\n\nexport val here = (): String =>\n  sourceDir()\n",
+            "import { sourceDir } from \"std/process\"\n\nexport val here = (): String =>\n  return sourceDir()\n",
         )
         .unwrap();
         fs::write(

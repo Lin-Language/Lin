@@ -450,17 +450,38 @@ fn if_has_branch_comment(expr: &Expr) -> bool {
     loop {
         match cur {
             Expr::If { then_branch, else_branch, .. } => {
-                if anchor_has_comment(then_branch.span().start) {
+                if anchor_has_comment(then_branch.span().start) || holds_inner_comment(then_branch) {
                     return true;
                 }
                 if matches!(**else_branch, Expr::If { .. }) {
                     cur = else_branch;
                 } else {
-                    return anchor_has_comment(else_branch.span().start);
+                    return anchor_has_comment(else_branch.span().start) || holds_inner_comment(else_branch);
                 }
             }
             _ => return false,
         }
+    }
+}
+
+/// True when a comment is attached inside the object/array literal that `e` is, or is the value
+/// of: such a branch needs its own lines, since the inline form has no place for the comment.
+fn holds_inner_comment(e: &Expr) -> bool {
+    match e {
+        Expr::Return(Some(v), _) => holds_inner_comment(v),
+        Expr::Object(fields, _, _) => fields.iter().any(|f| {
+            let (start, _, _) = object_field_extent(f);
+            anchor_has_comment(start)
+                || match f {
+                    ObjectField::Pair(_, v) => holds_inner_comment(v),
+                    ObjectField::Spread(v) => holds_inner_comment(v),
+                }
+        }),
+        Expr::Array(items, _, _) => items.iter().any(|it| {
+            let inner = it.inner_expr();
+            anchor_has_comment(inner.span().start) || holds_inner_comment(inner)
+        }),
+        _ => false,
     }
 }
 
@@ -715,6 +736,11 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
         Expr::Match { scrutinee, arms, .. } => {
             collect_anchors_expr(scrutinee, out);
             for arm in arms {
+                out.push(Anchor { start: arm.span.start, end: arm.span.end, trailing_ok: false });
+                if !matches!(arm.body, Expr::Block(..)) {
+                    let b = arm.body.span();
+                    out.push(Anchor { start: b.start, end: b.end, trailing_ok: false });
+                }
                 collect_anchors_expr(&arm.body, out);
             }
         }
@@ -2560,6 +2586,8 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
                 head: String,
                 body: String,
                 multiline: bool,
+                lead: String,
+                body_lead: String,
             }
             let rendered: Vec<ArmR> = arms
                 .iter()
@@ -2570,18 +2598,24 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
                         .as_ref()
                         .map(|g| format!(" when {}", fmt_expr(g, false, &child_ind)))
                         .unwrap_or_default();
+                    let lead = take_leading(arm.span.start, &child_ind);
+                    let body_lead = if matches!(arm.body, Expr::Block(..)) {
+                        String::new()
+                    } else {
+                        take_leading(arm.body.span().start, &arm_body_ind)
+                    };
                     let body = fmt_expr(&arm.body, false, &arm_body_ind);
                     // Multi-line if it doesn't fit on one line, OR the author put the body on a
                     // different source line than the arm (`has … =>\n  body`) — respect that
                     // choice (Rule B for match arms), don't collapse it onto the `=>` line.
-                    let multiline = body.contains('\n')
+                    let multiline = body.contains('\n') || !body_lead.is_empty()
                         || spans_on_different_source_lines(arm.span.start, arm.body.span().start);
                     let head = if kw == "else" {
                         "else".to_string()
                     } else {
                         format!("{} {}{}", kw, pat, guard)
                     };
-                    ArmR { head, body, multiline }
+                    ArmR { head, body, multiline, lead, body_lead }
                 })
                 .collect();
             // Align target: widest head among NON-multiline arms (recomputed from FORMATTED
@@ -2599,15 +2633,16 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
             let arm_strs: Vec<String> = rendered
                 .iter()
                 .map(|a| {
-                    if a.multiline {
+                    let arm = if a.multiline {
                         let indented = indent_first(&a.body, &arm_body_ind);
-                        format!("{}{} =>\n{}", child_ind, a.head, indented)
+                        format!("{}{} =>\n{}{}", child_ind, a.head, a.body_lead, indented)
                     } else if align {
                         let pad = pad_to.saturating_sub(a.head.chars().count());
                         format!("{}{}{} => {}", child_ind, a.head, " ".repeat(pad), a.body)
                     } else {
                         format!("{}{} => {}", child_ind, a.head, a.body)
-                    }
+                    };
+                    format!("{}{}", a.lead, arm)
                 })
                 .collect();
             format!("match {}\n{}", scr, arm_strs.join("\n"))
@@ -2768,6 +2803,12 @@ fn fmt_function(
     // body_str spans multiple lines (e.g. a nested if/else that didn't
     // fit inline).
     if needs_multiline || body_str.contains('\n') {
+        // Outside delimiters a body on its own indented line is a block, whose value needs `return`;
+        // a single-expression body that started on the `=>` line is only moved there with one.
+        let needs_return = !matches!(body, Expr::Block(..) | Expr::Return(..))
+            && !author_body_on_new_line
+            && !in_arg_position();
+        let body_str = if needs_return { format!("return {}", body_str) } else { body_str };
         let indented = indent_first(&body_str, &child_ind);
         // `body_leading` lines already carry `child_ind` and trailing newlines.
         format!("{} =>\n{}{}", param_part, body_leading, indented)

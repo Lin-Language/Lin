@@ -898,7 +898,7 @@ import { push, length } from "std/array"
 
 val addPair = (m: { String: String[] }, k: String, v: String): Null =>
   val cur = m[k]
-  return if cur == null then
+  if cur == null then
     val fresh: String[] = [v]
     m[k] = fresh
   else

@@ -918,7 +918,7 @@ import {{ add1, twice }} from "{}"
 replace add1 = (x: Int64): Int64 => x + 100
 val s = suite("replace closure val", [
   test("direct call and a sibling's call see the mock", () =>
-    return [
+    [
       expect(add1(1)).toBe(101),
       expect(twice(1)).toBe(201)
     ]
@@ -2069,7 +2069,7 @@ val drive = (rows: AnyVal): AnyVal =>
   val onRow = mk(rows[0])
   var headerDone = false
   rows.for(row =>
-    return if headerDone then
+    if headerDone then
       onRow(row)
     else
       headerDone = true

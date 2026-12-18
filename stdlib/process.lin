@@ -68,14 +68,14 @@ export val cwd = (): String =>
 // compiler replaces the call with a string literal.
 // @example sourceDir() + "/shaders/tri.spv"   // "/home/alice/game/shaders/tri.spv"
 export val sourceDir = (): String =>
-  lin_process_cwd()
+  return lin_process_cwd()
 
 // The directory containing the running executable, resolved at runtime. Under `lin run` the
 // binary lives in a temporary directory, so prefer `sourceDir` for assets kept beside the source.
 // @returns the absolute directory path, or "" if the operating system cannot report it.
 // @example executableDir()   // "/usr/local/bin"
 export val executableDir = (): String =>
-  lin_process_executable_dir()
+  return lin_process_executable_dir()
 
 // Change the current working directory.
 // @param path  the directory to switch to.

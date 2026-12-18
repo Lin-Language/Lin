@@ -1632,8 +1632,8 @@ fn test_map_expected_type_reaches_if_block_and_pinned_init() {
     let head = "import { print } from \"std/io\"\nimport { reduce } from \"std/iter\"\nval nums: Int32[] = [5, 3, 5]\n";
     for lambda_and_body in [
         // `if` body, with and without a return annotation
-        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  return if id > 3 then { ...acc, [id]: 1 } else acc",
-        "(acc: { Int32: UInt8 }, id) =>\n  return if id > 3 then { ...acc, [id]: 1 } else acc",
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  if id > 3 then { ...acc, [id]: 1 } else acc",
+        "(acc: { Int32: UInt8 }, id) =>\n  if id > 3 then { ...acc, [id]: 1 } else acc",
         // multi-statement block body
         "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  val one: UInt8 = 1\n  return { ...acc, [id]: one }",
     ] {

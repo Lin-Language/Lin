@@ -138,7 +138,12 @@ impl Checker {
         let Some(frame) = self.ret_frames.last().filter(|f| f.block_body) else {
             return Err(Diagnostic::error(span, "`return` is not valid here"));
         };
-        let target = expected.cloned().or_else(|| frame.declared.clone()).or_else(|| frame.hint.clone());
+        let discards = matches!(frame.declared, Some(Type::Null));
+        let target = if discards {
+            None
+        } else {
+            expected.cloned().or_else(|| frame.declared.clone()).or_else(|| frame.hint.clone())
+        };
         let tail = self.in_discarding_tail();
         let saved_discard = std::mem::replace(&mut self.discard_tail, false);
         let saved_tail = self.in_tail_position;
@@ -152,7 +157,17 @@ impl Checker {
         };
         self.in_tail_position = saved_tail;
         self.discard_tail = saved_discard;
-        let typed = typed?;
+        let mut typed = typed?;
+        if discards && value.is_some() && !matches!(typed.ty(), Type::Null | Type::Never) {
+            // A `: Null` function's result is unit: the returned value is evaluated and dropped.
+            let at = Span::new(span.file_id, span.end, span.end);
+            typed = TypedExpr::Block {
+                stmts: vec![TypedStmt::Expr(typed)],
+                expr: Box::new(TypedExpr::NullLit(at)),
+                ty: Type::Null,
+                span,
+            };
+        }
         if tail {
             return Ok(typed);
         }

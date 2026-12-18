@@ -603,11 +603,11 @@ fn test_fmt_rule5b_fully_split_args() {
 
 #[test]
 fn test_fmt_rule6_comment_hoist() {
-    // A comment between a lambda's `=>` and its `return [` body stays with that statement of the
-    // block body (a body on its own line is a block, so nothing collapses onto the `=>` line).
+    // A comment between a lambda's `=>` and its array body (inside the call's parentheses, so the
+    // body is a single expression) hoists above the statement and is kept.
     let source = "import { test, expect, toBe, tokenize } from \"std/test\"\ntest(\"tokenizes each arithmetic operator\", () =>\n  // --- Operators ---\n  [\n    expect(tokenize(\"+\")[0][\"kind\"]).toBe(\"op\"),\n    expect(tokenize(\"-\")[0][\"kind\"]).toBe(\"op\")\n  ])\n";
     let out = fmt(source);
-    assert!(out.contains("// --- Operators ---\n  return ["), "Rule 6 comment lost its statement:\n{}", out);
+    assert!(out.contains("// --- Operators ---\ntest(") && !out.contains("return"), "Rule 6 comment lost its statement:\n{}", out);
     assert_eq!(out.matches("//").count(), 1, "Rule 6 comment count changed:\n{}", out);
     assert_eq!(out, fmt(&out), "Rule 6 not idempotent:\n{}", out);
 }
@@ -619,7 +619,7 @@ fn test_fmt_rulei_iii_test_array_full_target() {
     // two consecutive `test(...)` elements (Rule iii). The short second test stays inline.
     let source = "import { test, expect, toBe, suite } from \"std/test\"\nval s = suite(\"bits\", [\n  test(\"plain bitwise operators\", () =>\n    // --- Plain bitwise operators ---\n    [\n      expect(12 & 10).toBe(8),\n      expect(12 | 10).toBe(14),\n      expect(255 >> 4).toBe(15)\n    ]),\n  test(\"UInt8 flat array holds 0..255 unboxed\", () => [expect(1).toBe(1)])\n])\n";
     let out = fmt(source);
-    let expected = "import { test, expect, toBe, suite } from \"std/test\"\nval s = suite(\"bits\", [\n  test(\"plain bitwise operators\", () =>\n    // --- Plain bitwise operators ---\n    [\n      expect(12 & 10).toBe(8),\n      expect(12 | 10).toBe(14),\n      expect(255 >> 4).toBe(15)\n    ]\n  ),\n\n  test(\"UInt8 flat array holds 0..255 unboxed\", () => [expect(1).toBe(1)])\n])\n";
+    let expected = "import { test, expect, toBe, suite } from \"std/test\"\nval s = suite(\"bits\", [\n  // --- Plain bitwise operators ---\n  test(\"plain bitwise operators\", () =>\n    [\n      expect(12 & 10).toBe(8),\n      expect(12 | 10).toBe(14),\n      expect(255 >> 4).toBe(15)\n    ]\n  ),\n\n  test(\"UInt8 flat array holds 0..255 unboxed\", () => [expect(1).toBe(1)])\n])\n";
     assert_eq!(out, expected, "full target mismatch:\n{}", out);
     assert_eq!(out.matches("//").count(), 1, "comment count changed:\n{}", out);
     assert_eq!(out, fmt(&out), "not idempotent:\n{}", out);
@@ -632,7 +632,7 @@ fn test_fmt_rulei_close_paren_own_line() {
     // glues → `])`.
     let source = "val t = test(\"plain bitwise operators\", () =>\n  [\n    expect(valueOf(\"forty-two-ish\")).toBe(42),\n    expect(valueOf(\"seventy-seven\")).toBe(77)\n  ])\n";
     let out = fmt(source);
-    let expected = "val t = test(\"plain bitwise operators\", () =>\n  [\n    expect(valueOf(\"forty-two-ish\")).toBe(42),\n    expect(valueOf(\"seventy-seven\")).toBe(77)\n  ]\n)\n";
+    let expected = "val t = test(\"plain bitwise operators\", () => [\n  expect(valueOf(\"forty-two-ish\")).toBe(42),\n  expect(valueOf(\"seventy-seven\")).toBe(77)\n])\n";
     assert_eq!(out, expected, "Rule i close-paren layout wrong:\n{}", out);
     assert_eq!(out, fmt(&out), "Rule i not idempotent:\n{}", out);
 }
@@ -653,7 +653,7 @@ fn test_fmt_rulei_comment_in_array_hoist() {
     // last arg of a `test(...)` array element, hoists to a leading comment of that element.
     let source = "val s = suite(\"bitwise behaviour\", [\n  test(\"plain bitwise operators\", () =>\n    // note A\n    [\n      expect(120000 & 100000).toBe(34464),\n      expect(255000 >> 4).toBe(15937)\n    ])\n])\n";
     let out = fmt(source);
-    assert!(out.contains("() =>\n    // note A\n    return ["), "Rule ii comment lost its statement:\n{}", out);
+    assert!(out.contains("  // note A\n  test(") && !out.contains("return"), "Rule ii comment lost its statement:\n{}", out);
     assert_eq!(out.matches("//").count(), 1, "Rule ii comment count changed:\n{}", out);
     assert_eq!(out, fmt(&out), "Rule ii not idempotent:\n{}", out);
 }
@@ -1174,4 +1174,39 @@ print(\"${plus} ${minus} ${lt} ${gt} ${eq} ${andL} ${orL} ${nested} ${notC} ${is
     // Idempotent re-format must also still run-equal.
     let reformatted = fmt(&formatted);
     assert_eq!(formatted, reformatted, "?? formatting not idempotent");
+}
+
+#[test]
+fn test_fmt_expression_body_on_the_arrow_line_keeps_its_meaning() {
+    // A single-expression body that starts on the `=>` line returns implicitly. Moving it onto an
+    // indented line makes it a block body, so the move must bring a `return` with it.
+    let source = "val f = (x: Int32) => match x\n  is Int32 => 2\n  else => 3\nval k = (x: Int32): Int32 => if x > 1 then\n    1\n  else\n    2\nval h = (xs: Int32[]) => xs.map(x =>\n  x + 1\n)\n";
+    let out = fmt(source);
+    assert!(out.contains("=>\n  return match x"), "match body lost its return:\n{}", out);
+    assert!(out.contains("=>\n  return if x > 1 then"), "if body lost its return:\n{}", out);
+    assert!(out.contains("=>\n  return xs.map("), "call body lost its return:\n{}", out);
+    assert_eq!(out, fmt(&out), "not idempotent:\n{}", out);
+}
+
+#[test]
+fn test_fmt_expression_body_inside_parentheses_gets_no_return() {
+    let out = fmt("val h = (xs: Int32[]) => xs.map(x =>\n  x + 1\n)\n");
+    let out2 = fmt("val g = f(x =>\n  match x\n    is Int32 => 2\n    else => 3\n)\n");
+    assert!(!out.contains("(x =>\n    return") && !out2.contains("return"), "{out}\n{out2}");
+}
+
+#[test]
+fn test_fmt_keeps_own_line_comments_in_match_arms_with_return() {
+    let source = "val n = (x: Int32): Int32 =>\n  match x\n    is Int32 =>\n      // before\n      return 2\n    // between\n    else =>\n      return 3\n";
+    let out = fmt(source);
+    assert_eq!(out, source, "comments in match arms were moved or lost:\n{}", out);
+    assert_eq!(out, fmt(&out), "not idempotent:\n{}", out);
+}
+
+#[test]
+fn test_fmt_keeps_field_comments_in_an_inline_if_return_object() {
+    let source = "val p = (c: Boolean) =>\n  if c then return {\n    // lead a\n    \"a\": 1, // note\n    \"b\": 2\n  }\n  return { \"a\": 0, \"b\": 0 }\n";
+    let out = fmt(source);
+    assert_eq!(out.matches("//").count(), 2, "field comments were dropped:\n{}", out);
+    assert_eq!(out, fmt(&out), "not idempotent:\n{}", out);
 }

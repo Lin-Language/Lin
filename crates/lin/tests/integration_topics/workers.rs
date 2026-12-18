@@ -199,7 +199,7 @@ fn test_value_written_into_a_global_record_field_survives_concurrent_reads() {
         "record_field_write",
         &[(
             "lib.lin",
-            "export type K = \"a\" | \"b\"\nexport type P = { \"a\": String[], \"b\": String[] }\nval build = (): P =>\n  val q: P = { \"a\": [\"x\"], \"b\": [\"y\"] }\n  val k: K = \"b\"\n  q[\"a\"] = [\"s\", \"t\"]\n  q[k] = [\"u\", \"v\"]\n  q\nexport val p: P = build()\n",
+            "export type K = \"a\" | \"b\"\nexport type P = { \"a\": String[], \"b\": String[] }\nval build = (): P =>\n  val q: P = { \"a\": [\"x\"], \"b\": [\"y\"] }\n  val k: K = \"b\"\n  q[\"a\"] = [\"s\", \"t\"]\n  q[k] = [\"u\", \"v\"]\n  return q\nexport val p: P = build()\n",
         )],
     );
     let src = format!(
@@ -226,7 +226,7 @@ fn test_record_pushed_into_a_global_record_array_survives_concurrent_reads() {
         "record_array_push",
         &[(
             "lib.lin",
-            "import { push } from \"std/array\"\nexport type R = { \"name\": String, \"tags\": String[] }\nval build = (): R[] =>\n  val out: R[] = []\n  out.push({ \"name\": \"a\", \"tags\": [\"x\", \"y\"] })\n  out.push({ \"name\": \"b\", \"tags\": [\"z\"] })\n  out\nexport val rs: R[] = build()\n",
+            "import { push } from \"std/array\"\nexport type R = { \"name\": String, \"tags\": String[] }\nval build = (): R[] =>\n  val out: R[] = []\n  out.push({ \"name\": \"a\", \"tags\": [\"x\", \"y\"] })\n  out.push({ \"name\": \"b\", \"tags\": [\"z\"] })\n  return out\nexport val rs: R[] = build()\n",
         )],
     );
     let src = format!(
@@ -256,7 +256,7 @@ fn test_values_stored_into_an_imported_val_container_survive_concurrent_reads() 
         "store_imported_container",
         &[(
             "lib.lin",
-            "import { push } from \"std/array\"\nval buildRegistry = (): { String: String[] } =>\n  val r: { String: String[] } = {}\n  r[\"k\"] = [\"a\", \"b\"]\n  r\nval buildLists = (): String[][] =>\n  val l: String[][] = []\n  l.push([\"x\", \"y\"])\n  l\nexport val registry: { String: String[] } = buildRegistry()\nexport val lists: String[][] = buildLists()\n",
+            "import { push } from \"std/array\"\nval buildRegistry = (): { String: String[] } =>\n  val r: { String: String[] } = {}\n  r[\"k\"] = [\"a\", \"b\"]\n  return r\nval buildLists = (): String[][] =>\n  val l: String[][] = []\n  l.push([\"x\", \"y\"])\n  return l\nexport val registry: { String: String[] } = buildRegistry()\nexport val lists: String[][] = buildLists()\n",
         )],
     );
     let src = format!(
@@ -4674,13 +4674,13 @@ val rows: Row[] = [{{ "name": "a", "n": 3 }}, {{ "name": "b", "n": 1 }}]
 val ages: {{ String: Int32 }} = {{ "ann": 30, "bob": 25 }}
 val alias = g
 val work = (k: Int32): Int32 =>
-  range(0, k).reduce(0, (acc, i) =>
+  return range(0, k).reduce(0, (acc, i) =>
     val copy = g.slice(0, 2)
     copy.push(i)
     val local: Int32[] = []
     local.push(alias[i % 3])
     val firstRow = rows[0]
-    acc + length(g) + g[i % 3] + gg[1][0] + cfg["b"] + length(copy) + length(local) + rows.filter(r => r["n"] > 1).length() + firstRow["n"] + (ages["ann"] ?? 0)
+    return acc + length(g) + g[i % 3] + gg[1][0] + cfg["b"] + length(copy) + length(local) + rows.filter(r => r["n"] > 1).length() + firstRow["n"] + (ages["ann"] ?? 0)
   )
 val ps = range(0, 4).map(i => async(() => work(2000)))
 val mine = work(2000)
@@ -4818,7 +4818,7 @@ fn test_thread_read_check_sees_a_mutation_added_to_another_module_between_builds
     fs::write(
         proj.path("other.lin"),
         format!(
-            "import {{ push }} from \"std/array\"\nimport {{ table }} from \"{}\"\nexport val noop = (): Int32 =>\n  table.push(1)\n  1\n",
+            "import {{ push }} from \"std/array\"\nimport {{ table }} from \"{}\"\nexport val noop = (): Int32 =>\n  table.push(1)\n  return 1\n",
             proj.path("lib")
         ),
     )
@@ -4832,7 +4832,7 @@ fn test_thread_read_check_sees_a_mutation_added_to_another_module_between_builds
 fn test_threads_share_read_only_imported_tables_under_asan_788() {
     let lib = "import { push } from \"std/array\"\n\
          export type Row = { \"name\": String, \"tags\": String[] }\n\
-         val build = (): Row[] =>\n  val out: Row[] = []\n  out.push({ \"name\": \"a\", \"tags\": [\"x\", \"y\"] })\n  out.push({ \"name\": \"b\", \"tags\": [\"z\"] })\n  out\n\
+         val build = (): Row[] =>\n  val out: Row[] = []\n  out.push({ \"name\": \"a\", \"tags\": [\"x\", \"y\"] })\n  out.push({ \"name\": \"b\", \"tags\": [\"z\"] })\n  return out\n\
          export val rows: Row[] = build()\n\
          export val weights: { String: Int32 } = { \"a\": 3, \"b\": 4 }\n\
          export val primes: Int32[] = [2, 3, 5, 7, 11]\n";
@@ -4843,10 +4843,10 @@ import { map, range, reduce } from "std/iter"
 import { toString } from "std/string"
 import { rows, weights, primes } from "./{LIB}"
 val work = (): Int64 =>
-  range(0, 50000).reduce(0, (acc: Int64, i: Int32): Int64 =>
+  return range(0, 50000).reduce(0, (acc: Int64, i: Int32): Int64 =>
     val r = rows[i % 2]
     val keep = [r["tags"], r["tags"], rows[0]["tags"]]
-    acc + keep.length() + length(r["tags"]) + (weights[r["name"]] ?? 0) + primes[i % 5]
+    return acc + keep.length() + length(r["tags"]) + (weights[r["name"]] ?? 0) + primes[i % 5]
   )
 val ps = range(0, 4).map(i => async(work))
 print(toString(ps.map(p => await(p))))
