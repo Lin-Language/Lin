@@ -67,7 +67,7 @@ val add = (a: Int32, b: Int32) =>
   return a + b
 ```
 
-A block in expression position (a `val` initialiser, an `if` branch, a `match` arm) evaluates to its final expression. A function's own block body is different: it produces a value only through `return` (§14.3).
+A block in expression position (a `val` initialiser, an `if` branch, a `match` arm) evaluates to its final expression. A function body of more than one statement is different: it produces a value only through `return` (§14.3).
 
 ```txt
 val calculate = (x: Int32): Int32 =>
@@ -1625,8 +1625,8 @@ val add = (a: Int32, b: Int32) =>
 
 A function body takes one of two forms, as in a JavaScript arrow function:
 
-- an **expression body**: a single expression, whose value is the result (§14.2);
-- a **block body**: an indented block, or an inline body of several statements, whose statements run in order and which produces a value only through `return` (§14.3).
+- a **single-expression body**: one expression, written on the `=>` line or on its own indented lines, whose value is the result (§14.2);
+- a **multi-statement body**: more than one statement, which run in order and which produces a value only through `return` (§14.3).
 
 ### 14.2 Single-expression Functions
 
@@ -1636,7 +1636,16 @@ val double = x => x * 2
 val sq = (n: Int32) => n * n
 ```
 
-A body that is a single expression and not an indented block is returned implicitly; it needs no `return`. It may start on the next line and span several lines, which is common inside call arguments, where indentation is not significant (§2.2):
+A body that is a single expression is returned implicitly, wherever it is written: on the `=>` line, on the next line, or as an indented block of one expression. It needs no `return`:
+
+```txt
+val g = (n: Int32): String =>
+  match n
+    is 1 => "one"
+    else => "many"
+```
+
+The branch blocks of a single `if` or `match` are ordinary value blocks and need no `return`. A single-expression body may still contain a `return` in statement position in its branches: `if c then return 1 else 2` is `1` or `2`, and `if c then return 1` alone is `Int32 | Null`. It may span several lines, which is common inside call arguments, where indentation is not significant (§2.2):
 
 ```txt
 val rows = trips.map(t =>
@@ -1647,9 +1656,9 @@ val rows = trips.map(t =>
 )
 ```
 
-### 14.3 Block Bodies and `return`
+### 14.3 Multi-statement Bodies and `return`
 
-An indented block (the body is written as INDENT .. DEDENT lines) is a **block body**. It is a sequence of statements; the function returns a value only through `return`:
+A body of more than one statement (indented lines, or an inline body with `val`/`var`) is a sequence of statements; the function returns a value only through `return`:
 
 ```txt
 val total = (price: Float64, quantity: Int32): Float64 =>
@@ -1658,16 +1667,9 @@ val total = (price: Float64, quantity: Int32): Float64 =>
   return subtotal + tax
 ```
 
-An indented block holding a single expression is still a block body, so it also needs `return`:
+Only the statements of the body itself are counted. A single-expression body whose branches hold several statements is still a single-expression body (§14.2). A body that is just `return e` is also fine.
 
-```txt
-val double = (x: Int32): Int32 =>
-  return x * 2
-```
-
-This holds wherever an indented block is a function body, including lambdas written on indented lines. Inside parentheses, where indentation is not significant (§2.2), there is no indented block: a body there is an expression body when it is one expression (however many lines it spans), and a block body when it holds more than one statement (`x =>` followed by `val y = ...` and then `y`), which needs `return`.
-
-A block body that reaches its end without executing a `return` returns `Null`, like a JavaScript function that falls off its end returning `undefined`. The final expression of a block body is therefore an ordinary statement whose value is discarded, not the result:
+A multi-statement body that reaches its end without executing a `return` returns `Null`, like a JavaScript function that falls off its end returning `undefined`. The final expression of such a body is therefore an ordinary statement whose value is discarded, not the result:
 
 ```txt
 val log = (msg: String) =>
@@ -1682,7 +1684,7 @@ val inc = (n: Int32): Int32 =>
   m                            // error: missing `return`
 ```
 
-`if`, `match` and block expressions remain values wherever an expression is expected: `val x = if c then 1 else 2` is unchanged, and so are the arms of a `match` used as a value. Only the final value of a function body needs `return`.
+`if`, `match` and block expressions remain values wherever an expression is expected: `val x = if c then 1 else 2` is unchanged, and so are the arms of a `match` used as a value. Only the final value of a multi-statement function body needs `return`.
 
 ### 14.4 `return`
 
@@ -1696,7 +1698,7 @@ val parseAge = (s: String): Int32 | Error =>
   return n
 ```
 
-- **Anywhere in a block body.** `return` may be used as a statement of the function's block, or as the body of an `if` branch or `match` arm that is itself a statement of that block, to any depth. Statements after a `return` on the same path are unreachable and produce a warning.
+- **Anywhere in a function body.** `return` may be used as a statement of the function's body, or as the body of an `if` branch or `match` arm that is itself a statement of that block, to any depth. Statements after a `return` on the same path are unreachable and produce a warning.
 - **Innermost function.** `return` inside a lambda returns from that lambda, not from the function around it. A callback such as `xs.for(x => ...)` cannot end the surrounding function early; use a value-returning combinator (`find`, `while`) or restructure.
 - **Typing.** The function's result type is the union of the types of all returned expressions and, when the end of the body is reachable, `Null`. With a declared return type, each `return` is checked against it. After `if cond then return …`, the code that follows is checked under the condition being false, so `if r is Error then return r` narrows `r` for the rest of the block (§13).
 - **Tail calls.** `return f(x)` in tail position of a self-recursive function is a tail call and is optimised like any other (§28.3); the implementation turns every `return` into the tail value of an `if`/`match` chain, so it adds no cost.

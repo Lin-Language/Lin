@@ -213,7 +213,7 @@ pub enum Expr {
     /// index. Spans: opening token, full extent.
     TypeRef(TypeExpr, Span, Span),
     /// `return [expr]` (spec §8.4). A statement-position form: it leaves the innermost enclosing
-    /// function with `expr` (or `Null` when bare). `return_check` rejects it outside a block body's
+    /// function with `expr` (or `Null` when bare). `return_check` rejects it outside a function body's
     /// statement positions; the checker types it and lowering jumps to the function's exit.
     Return(Option<Box<Expr>>, Span),
 }

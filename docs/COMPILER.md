@@ -686,16 +686,16 @@ formatter can write `??` back out as written. New syntactic sugar should follow 
 `return` (ADR-050) is `Expr::Return` in the AST and is checked, typed and lowered as a real construct.
 
 - **Placement** (`lin-parse/src/return_check.rs`, run at the top of `Checker::check_module`): `return` must be a
-  statement of a block body (directly, or as the body of an `if` branch / `match` arm / nested block in statement
-  position, or in a branch of a `val`/`var` initialiser). Module level, operands and expression bodies are errors. A
-  function body is a block body when the parser produced an `Expr::Block` for it (an indented block, even with one
-  expression, or an inline multi-statement body).
+  statement of a function body (directly, or as the body of an `if` branch / `match` arm / nested block in statement
+  position, or in a branch of a `val`/`var` initialiser). Module level and operands are errors. A function body is a
+  multi-statement body (`Checker::is_block_body`) when it is an `Expr::Block` with more than one statement; a block of
+  a single expression behaves exactly like a single expression written on the `=>` line.
 - **Checking** (`checker/returns.rs`): each function pushes a `RetFrame` (declared type, expected-type hint, the types
   returned so far). A `return` in *tail* position is just its value, so tail shapes, narrowing, `is_tail_call` and TCO
   are exactly those of an implicit-return body. Any other `return` becomes `TypedExpr::Return` of type `Never` whose
   value is checked against the declared type (with expected-type propagation) and recorded in the frame. The function's
   result type is the union of the body's tail type and the returned types; the body block's own `ty` is then set to that
-  type so an inlined body knows its exit type. In a block body a tail expression that is not `return`/`if`/`match`/block
+  type so an inlined body knows its exit type. In a multi-statement body a tail expression that is not `return`/`if`/`match`/block
   is *discarded*: the end of the body yields `Null`, which is an error ("missing `return`") when the declared type
   excludes `Null`. A `: Null` function discards any returned value.
 - **Control flow**: `Never` drops out of `if`/`match` joins (`join_branch_types`, `unify_types`). A statement that
@@ -711,11 +711,12 @@ formatter can write `??` back out as written. New syntactic sugar should follow 
   (`inline_lambda_body`, the packed-view variant and the direct body sites) open their own exit, so a `return` leaves only
   the lambda. Compile time and code size are linear: nothing is duplicated.
 - **`lin migrate-return`** type-checks under the old meaning (`Checker.legacy_block_tail`, set from the compile
-  crate's `MIGRATING` flag; a block body with no statement-position `return` keeps its old value) and uses a separate
+  crate's `MIGRATING` flag; a body with no statement-position `return` keeps its old value; only multi-statement bodies get a `return`) and uses a separate
   `.lin-cache` key salt so a normal build and a migration never read each other's cached modules.
-- **Warning**: an unannotated block body whose final statement is a pure value expression (arithmetic, identifier,
-  literal, literal array/object, index read) that is discarded warns that the value is probably a forgotten `return`.
-  Calls and assignments are effects and never warn.
+- **Warning**: an unannotated multi-statement body whose final statement is a pure value expression (arithmetic,
+  identifier, literal, literal array/object, index read) or a call with a non-`Null` result warns that the value is
+  probably a forgotten `return`. A function checked against an expected function type (a callback argument) is exempt
+  for calls, since it may end in a call made for its effect; assignments never warn.
 
 ### `fromJson` and `is <Record>` share one schema interpreter
 

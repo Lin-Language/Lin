@@ -67,44 +67,46 @@ left-associative.
 variable). Anything else is a compile error suggesting the explicit test (`s != ""`, `n != 0`). Lin has no
 truthiness.
 
-## ADR-050: `return`; only single-expression bodies return implicitly
+## ADR-050: `return`; a single-expression body returns implicitly
 
 **Decision.** Lin has a `return` statement, modelled on JavaScript arrow functions.
-- A function body that is a single expression, and not an indented block, is an *expression body*: its expression is
-  the result, as before (`x => x * 2`, `val sq = (n: Int32) => n * n`). It may start on the next line and span several
-  lines, as a multi-line object literal or call chain in call arguments does.
-- An indented block (INDENT .. DEDENT), or an inline body of several statements, is a *block body*. It produces a value
-  only through `return expr`; a bare `return` returns `Null`. A block body that reaches its end returns `Null`, so
-  its last expression is just a statement. If the declared return type excludes `Null`, a reachable end is a
-  compile error ("missing `return`") at the end of the body.
-- `return` may appear anywhere in a block body, as a statement or as the body of an `if` branch / `match` arm that is
-  itself a statement, and in a `val`/`var` initialiser's branch. It returns from the innermost function, so inside a
-  lambda it leaves the lambda. After `if c then return …` the rest of the block is checked under `not c`, so
-  `if r is Error then return r` narrows `r`.
-- `return` is not an operand, may not appear at module level, and may not appear in an expression body. Statements
-  after a `return` on the same path are an unreachable-code warning.
+- A function body that is a single expression returns its value implicitly, wherever it is written: on the `=>` line,
+  on the next line, or as an indented block of one expression (`x => x * 2`, `val sq = (n: Int32) => n * n`, a
+  `match` on its own indented lines). It may span several lines.
+- A body of more than one statement (indented lines, or an inline body with `val`/`var`) produces a value only
+  through `return expr`; a bare `return` returns `Null`. Falling off the end returns `Null`, so its last expression is
+  just a statement. If the declared return type excludes `Null`, a reachable end is a compile error ("missing
+  `return`") at the end of the body. Only the body's own statements are counted: the branch blocks of a single
+  `if`/`match` are ordinary value blocks.
+- `return` may appear anywhere in a function body, as a statement or as the body of an `if` branch / `match` arm that
+  is itself a statement, and in a `val`/`var` initialiser's branch. It returns from the innermost function, so inside
+  a lambda it leaves the lambda. After `if c then return …` the rest of the block is checked under `not c`, so
+  `if r is Error then return r` narrows `r`. In a single-expression body the expression's value is the result on the
+  other paths: `if c then return 1 else 2` is `1` or `2`, and `if c then return 1` alone is `Int32 | Null`.
+- `return` is not an operand and may not appear at module level. Statements after a `return` on the same path are an
+  unreachable-code warning.
 - `if`, `match` and blocks remain expressions: `val x = if c then 1 else 2` is unchanged, as are the arms of a
-  `match` used as a value. Only a function body's final value needs `return`.
-- The result type of a function is the union of its `return` types and, when the end is reachable, `Null`. An unannotated block body that discards a computed value (not a call or assignment) gets a warning, since `return` was probably forgotten.
-- `lin migrate-return` rewrites code written before `return` existed.
+  `match` used as a value. Only a multi-statement body's final value needs `return`.
+- The result type of a function is the union of its `return` types and the value of the body's end (`Null` for a
+  multi-statement body that can reach it). An unannotated multi-statement body whose last statement computes a value or
+  calls a function with a non-`Null` result gets a warning, since `return` was probably forgotten; a callback passed to
+  another function is exempt for calls, as it may end in a call made for its effect.
+- `lin migrate-return` rewrites code written before `return` existed: it adds `return` to multi-statement bodies only.
+  The formatter never adds or removes a `return`.
 
 **Why.** The owner asked for the Node.js shape: implicit return for one-line closures, explicit `return` for
 everything else. Early return flattens the error-propagation idiom (`if r is Error then return r`) that otherwise
 needs a nested `match`, and it makes the value of a long block visible at the point it is produced.
 
-**Consistency choices.** (1) An indented block is a block body even when it holds a single expression, as a JS
-`=> { x }` is; inside delimiters, where there is no indentation, a single expression is an expression body wherever it
-starts. (2) A block body falling off its end is `Null` (JS
-`undefined`), not an error, unless the declared type forbids it. (3) `return` in an expression body is an error
-rather than a silently different meaning.
+**Consistency choices.** (1) The layout of a single expression does not change its meaning: moving it onto its own
+lines never needs a `return`, so the formatter is free to lay it out either way. (2) A multi-statement body falling off
+its end is `Null` (JS `undefined`), not an error, unless the declared type forbids it.
 
-**Implementation.** `return` is eliminated before type checking (COMPILER.md § `return` elimination): the statements
-after a branch that can fall through are moved into that branch, so every `return e` becomes the tail value of an
-`if`/`match` chain. Narrowing, tail-call detection, RC insertion, destination passing, Copy records and flat pairs
-see only the shapes they already handled.
+**Implementation.** `return` is a checked, typed and lowered construct (COMPILER.md § `return`).
 
-**Rejected.** Keeping implicit tail values for block bodies (two ways to return, and the missing-`return` error
-that motivates the rule would be impossible); non-local return out of a callback (would need unwinding through
+**Rejected.** Keeping implicit tail values for multi-statement bodies (two ways to return, and the missing-`return` error
+that motivates the rule would be impossible); making an indented single expression need `return` (the same expression
+would mean different things depending on layout, and the formatter would have to change code); non-local return out of a callback (would need unwinding through
 combinators); `return` as an operand (no JS precedent).
 
 ---

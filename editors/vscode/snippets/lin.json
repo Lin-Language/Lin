@@ -16,12 +16,12 @@
   },
   "function literal": {
     "prefix": "fn",
-    "body": "val ${1:name} = (${2:arg}: ${3:Int32}): ${4:Int32} =>\n  return ${5:body}",
+    "body": "val ${1:name} = (${2:arg}: ${3:Int32}): ${4:Int32} =>\n  ${5:body}",
     "description": "Typed function literal bound to a val"
   },
   "exported function": {
     "prefix": "exportfn",
-    "body": "export val ${1:name} = (${2:arg}: ${3:Int32}): ${4:Int32} =>\n  return ${5:body}",
+    "body": "export val ${1:name} = (${2:arg}: ${3:Int32}): ${4:Int32} =>\n  ${5:body}",
     "description": "Exported typed function literal"
   },
   "type declaration": {

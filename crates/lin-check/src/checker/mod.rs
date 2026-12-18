@@ -212,7 +212,7 @@ pub struct Checker {
     /// One frame per function being checked (innermost last): what its `return`s must satisfy and
     /// what they produced. See `checker::returns`.
     ret_frames: Vec<returns::RetFrame>,
-    /// True while the final value of a block body is checked: whatever is not a `return` there is
+    /// True while the final value of a multi-statement body is checked: whatever is not a `return` there is
     /// discarded and the body falls off its end with `Null`.
     discard_tail: bool,
     /// Read block bodies in their pre-`return` meaning (the final expression is the value) unless

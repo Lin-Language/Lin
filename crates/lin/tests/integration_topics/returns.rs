@@ -970,6 +970,21 @@ fn test_migrate_return_is_idempotent_on_migrated_and_partly_migrated_code() {
 }
 
 #[test]
+fn test_migrate_return_leaves_single_expression_bodies_alone() {
+    let dir = std::env::temp_dir().join(format!("lin_migrate_single_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m.lin");
+    let source = "val g = (n: Int32): String =>\n  match n\n    is 1 => \"one\"\n    else => \"many\"\nval d = (x: Int32) =>\n  x * 2\nval t = (x: Int32): Int32 =>\n  val y = x * 2\n  y\n";
+    fs::write(&path, source).unwrap();
+    let once = migrate_file(&path);
+    assert!(once.contains("=>\n  match n\n") && once.contains("=>\n  x * 2\n"), "{once}");
+    assert!(!once.contains("return match") && !once.contains("return x * 2"), "{once}");
+    assert!(once.contains("  val y = x * 2\n  return y"), "{once}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_migrate_return_keeps_return_on_dot_call_self_recursion() {
     let dir = std::env::temp_dir().join(format!("lin_migrate_dot_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -1016,6 +1031,35 @@ print(toString(f(1) == null))
 "#,
     ));
     assert!(out.contains("is discarded"), "{out}");
+}
+
+#[test]
+fn test_return_warns_when_a_named_block_body_ends_in_a_call_with_a_result() {
+    let (_, out) = check_source(&prog(
+        r#"
+val double = (x: Int32): Int32 => x * 2
+val f = (x: Int32) =>
+  val y = x + 1
+  double(y)
+print(toString(f(1) == null))
+"#,
+    ));
+    assert!(out.contains("is discarded"), "{out}");
+}
+
+#[test]
+fn test_return_does_not_warn_when_a_callback_ends_in_a_call_with_a_result() {
+    let (ok, out) = check_source(&prog(
+        r#"
+val double = (x: Int32): Int32 => x * 2
+range(0, 3).for(x =>
+  val y = x + 1
+  double(y)
+)
+"#,
+    ));
+    assert!(ok, "{out}");
+    assert!(!out.contains("is discarded"), "{out}");
 }
 
 #[test]

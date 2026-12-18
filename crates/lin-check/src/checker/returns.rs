@@ -108,7 +108,7 @@ impl Checker {
         if self.ret_frames.last().is_some_and(|f| f.declared.is_none()) && Self::probably_forgotten_return(expr, &typed.ty(), self.ret_frames.last().is_some_and(|f| f.in_context)) {
             self.diagnostics.push(
                 Diagnostic::warning(span, format!("this value of type `{}` is discarded: the function falls off its end and returns `Null`", typed.ty()))
-                    .with_help("a block body returns only through `return`; add `return` in front of it if the value is the result"),
+                    .with_help("a body of several statements returns only through `return`; add `return` in front of it if the value is the result"),
             );
         }
         Ok(TypedExpr::Block {
@@ -161,7 +161,7 @@ impl Checker {
                 format!("missing `return`: this function can reach the end of its body without returning a `{declared}`"),
             )
             .with_help(
-                "a block body returns only through `return`; falling off the end yields `Null`. \
+                "a body of several statements returns only through `return`; falling off the end yields `Null`. \
                  Add `return <value>`, e.g. put `return` in front of the last expression",
             ),
         )

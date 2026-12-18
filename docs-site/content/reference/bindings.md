@@ -134,7 +134,7 @@ Destructuring patterns also nest — an object pattern may contain a nested obje
 
 Bindings are **lexically scoped** to the block in which they appear. A binding introduced inside a function body, an `if`/`match` branch, or a lambda is visible only from its point of declaration to the end of that block, and is not visible outside it.
 
-A block in expression position (an initialiser, an `if` branch, a `match` arm) evaluates to its final expression, and earlier `val`/`var` bindings in the block are visible to the expressions that follow them. A function's own block body returns through `return` instead (see [Functions](functions.html)).
+A block in expression position (an initialiser, an `if` branch, a `match` arm) evaluates to its final expression, and earlier `val`/`var` bindings in the block are visible to the expressions that follow them. A function body of several statements returns through `return` instead (see [Functions](functions.html)).
 
 ### Module-level bindings
 

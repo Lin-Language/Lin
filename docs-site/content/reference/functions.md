@@ -22,7 +22,7 @@ val process = (x: Int32): Int32 =>
   return z
 ```
 
-A single-expression body returns its expression implicitly; a block body (an indented block, or several statements) returns only through `return`, and a block that ends without one returns `Null`. `return` can appear anywhere in the block to leave the function early, and inside a lambda it leaves that lambda:
+A single-expression body returns its expression implicitly, wherever it is written; a body of several statements returns only through `return`, and one that ends without it returns `Null`. `return` can appear anywhere in the block to leave the function early, and inside a lambda it leaves that lambda:
 
 ```lin
 val firstEven = (xs: Int32[]): Int32 | Null =>
