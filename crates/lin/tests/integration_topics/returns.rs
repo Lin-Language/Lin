@@ -1392,3 +1392,34 @@ print(toString(mkAlias({ "b": 12, "a": "s" }, false)({ "b": 2 })))
     assert_eq!(run(&src), want);
     assert_eq!(run_rc_exact(&src), want);
 }
+
+const SHARED_HEAD: &str = "import { print } from \"std/io\"\nimport { async, await } from \"std/async\"\nimport { length, push } from \"std/array\"\nimport { for } from \"std/iter\"\nimport { toString } from \"std/string\"\nval g: Int32[] = [1, 2, 3]\nval gg: Int32[][] = [[1], [2]]\nval read = async(() => g[0] + length(g) + gg[0][0])\n";
+
+// A module-level aggregate may be read on another thread only if nothing can mutate it or alias it
+// mutably; a write or an alias that sits in an early `return` counts like one in a tail.
+#[test]
+fn test_return_early_return_cannot_hide_a_write_or_an_alias_from_the_thread_check() {
+    let cases: Vec<(&str, &str)> = vec![
+        ("push as the returned value", "val bump = (c: Boolean): Null =>\n  if c then return g.push(4)\n  return null\n"),
+        ("write before an early return", "val bump = (c: Boolean): Int32 =>\n  if c then\n    g[0] = 9\n    return 1\n  return 0\n"),
+        ("alias returned early", "val get = (c: Boolean): Int32[] =>\n  if c then return g\n  return [1]\nval h = get(true)\nh.push(1)\n"),
+        ("alias returned early then pushed", "val get = (c: Boolean): Int32[] =>\n  if c then return g\n  return [1]\nget(false)\nget(true).push(1)\n"),
+        ("parameter alias through an early return", "val grow = (xs: Int32[], c: Boolean): Null =>\n  if c then return xs.push(1)\n  return null\ngrow(g, true)\n"),
+        ("inner array returned early", "val first = (c: Boolean): Int32[] =>\n  if c then return gg[1]\n  return [0]\nval inner = first(true)\ninner[0] = 7\n"),
+        ("mutating closure returned early", "val mk = (c: Boolean) =>\n  if c then return () => g.push(1)\n  return () => null\nval f = mk(true)\nf()\n"),
+        ("alias held in a container returned early", "val wrap = (c: Boolean) =>\n  if c then return [g]\n  return [[1]]\nval boxes = wrap(true)\nboxes[0].push(1)\n"),
+        ("mutation in a callback's early return", "[1, 2].for(x =>\n  if x > 1 then return g.push(x)\n  return null\n)\n"),
+    ];
+    for (name, mutation) in cases {
+        let (ok, msg) = check_source(&format!("{SHARED_HEAD}{mutation}print(toString(await(read)))\n"));
+        assert!(!ok && msg.contains("runs on another thread"), "{name}: {msg}");
+    }
+}
+
+#[test]
+fn test_return_early_returns_that_only_read_leave_the_aggregate_shareable() {
+    let src = format!(
+        "{SHARED_HEAD}val peek = (c: Boolean): Int32 =>\n  if c then return g[0]\n  return gg[1][0]\nprint(toString(peek(true) + peek(false)))\nprint(toString(await(read)))\n"
+    );
+    assert_eq!(run(&src), ["3", "5"]);
+}
