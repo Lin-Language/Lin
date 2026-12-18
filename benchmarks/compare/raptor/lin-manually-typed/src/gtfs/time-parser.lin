@@ -5,7 +5,7 @@ export val createTimeParser = () =>
   val timeCache: { String: UInt32 } = {}
 
   return (time: String): UInt32 =>
-    return if timeCache[time] == null then
+    if timeCache[time] == null then
       val [hh, mm, ss] = time.split(":")
       timeCache[time] = parseUInt32(hh) * 60 * 60 + parseUInt32(mm) * 60 + parseUInt32(ss)
     else

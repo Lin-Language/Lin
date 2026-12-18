@@ -12,7 +12,7 @@ val indexData = {
 // `render` returns `String | Error`; each test either asserts on the page or surfaces the
 // render error as a failed expectation.
 val renderIndex = (): String | Error =>
-  return render("examples/web-server/views/index.jinja", indexData)
+  render("examples/web-server/views/index.jinja", indexData)
 
 // Templating coverage (absorbed from the standalone template demo): render the
 // server's HTML view and assert the {{ ... }} holes are filled from the data object.

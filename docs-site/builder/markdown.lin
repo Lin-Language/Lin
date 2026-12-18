@@ -27,7 +27,7 @@ val slugify = (text: String): String =>
 // Escape the HTML-significant characters so code (and inline-code) renders verbatim.
 // `&` must be replaced first so the entities introduced below are not double-escaped.
 val escapeHtml = (text: String): String =>
-  return text
+  text
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
@@ -35,7 +35,7 @@ val escapeHtml = (text: String): String =>
 // Wrap the odd-indexed segments produced by splitting on a delimiter.
 // "a `b` c".split("`") -> ["a ", "b", " c"]; segments 1,3,5,... are the wrapped spans.
 val wrapAlternating = (text: String, delim: String, open: String, close: String): String =>
-  return if contains(text, delim) == false then
+  if contains(text, delim) == false then
     text
   else
     val parts = split(text, delim)
@@ -73,7 +73,7 @@ val processLinks = (text: String): String =>
 // characters like < and & render verbatim. Done separately from wrapAlternating so the
 // span content is escaped while surrounding prose is left for the other formatters.
 val processInlineCode = (text: String): String =>
-  return if contains(text, "`") == false then
+  if contains(text, "`") == false then
     text
   else
     val parts = split(text, "`")
@@ -97,7 +97,7 @@ val urlStart = (s: String): Int32 =>
 // End (exclusive) of the URL starting at `i`: the first space, `)` or `<` (so a URL inside a
 // markdown link's `(…)` stops at the closing paren), or the end of the string.
 val urlEnd = (s: String, i: Int32): Int32 =>
-  return if i >= length(s) then
+  if i >= length(s) then
     i
   else
     val c = substring(s, i, i + 1)
@@ -164,7 +164,7 @@ val inline = (text: String): String =>
 //   { "kind": "hr" }
 // Heading prefix length for levels 1..5 ("# " = 2, "## " = 3, ...), or 0 if not a heading.
 val headingLevel = (line: String): Int32 =>
-  return if startsWith(line, "##### ") then
+  if startsWith(line, "##### ") then
     5
   else if startsWith(line, "#### ") then
     4
@@ -263,19 +263,19 @@ val freshState = (): AnyVal => {
 // Append the buffered paragraph/quote/list (whichever is open) as completed blocks.
 // Each is independent, so this is safe to call before starting any new block.
 val withParagraphFlushed = (blocks: AnyVal, st: AnyVal): AnyVal =>
-  return if length(st["para"]) > 0 then
+  if length(st["para"]) > 0 then
     blocks.append({ "kind": "paragraph", "text": join(st["para"], " ") })
   else
     blocks
 
 val withQuoteFlushed = (blocks: AnyVal, st: AnyVal): AnyVal =>
-  return if length(st["quote"]) > 0 then
+  if length(st["quote"]) > 0 then
     blocks.append({ "kind": "blockquote", "lines": st["quote"] })
   else
     blocks
 
 val withListFlushed = (blocks: AnyVal, st: AnyVal): AnyVal =>
-  return if length(st["items"]) > 0 then
+  if length(st["items"]) > 0 then
     blocks.append({ "kind": "list", "ordered": st["ordered"], "items": st["items"] })
   else
     blocks
@@ -285,7 +285,7 @@ val withListFlushed = (blocks: AnyVal, st: AnyVal): AnyVal =>
 // When NOT confirmed, the buffered rows were just pipe-prose — emit them as a
 // paragraph so a lone `| x | y |` with no separator below renders verbatim.
 val withTableFlushed = (blocks: AnyVal, st: AnyVal): AnyVal =>
-  return if length(st["tableRows"]) == 0 then
+  if length(st["tableRows"]) == 0 then
     blocks
   else if st["tableOn"] then
     val header = tableCells(st["tableRows"][0])
@@ -299,14 +299,14 @@ val withTableFlushed = (blocks: AnyVal, st: AnyVal): AnyVal =>
 
 // All open buffers flushed into the completed-blocks array.
 val flushedBlocks = (st: AnyVal): AnyVal =>
-  return withTableFlushed(
+  withTableFlushed(
     withListFlushed(withQuoteFlushed(withParagraphFlushed(st["blocks"], st), st), st),
     st
   )
 
 // Flush every buffer and clear them.
 val flushBuffers = (st: AnyVal): AnyVal =>
-  return {
+  {
     ...st,
     "blocks": flushedBlocks(st),
     "para": [],
@@ -317,7 +317,7 @@ val flushBuffers = (st: AnyVal): AnyVal =>
   }
 
 val handleCodeLine = (st: AnyVal, line: String, trimmed: String): AnyVal =>
-  return if startsWith(trimmed, "```") then
+  if startsWith(trimmed, "```") then
     val blocks = st["blocks"].append({ "kind": "code", "lang": st["codeLang"], "code": join(st["codeLines"], "\n") })
     {
       ...st,
@@ -398,7 +398,7 @@ val addListItem = (st: AnyVal, text: String, ordered: Boolean): AnyVal =>
 // Does this (trimmed) line open its own block — a list item, table row or quote? Such a line
 // is never folded into the list item above it as continuation text.
 val startsBlock = (t: String): Boolean =>
-  return startsWith(t, "- ") || startsWith(t, "* ") || isOrderedItem(t) || startsWith(t, "|") || startsWith(t, ">")
+  startsWith(t, "- ") || startsWith(t, "* ") || isOrderedItem(t) || startsWith(t, "|") || startsWith(t, ">")
 
 // An indented line directly under a list item is a lazy continuation of that item's text
 // (a wrapped `@param`/`@returns` line), not a new paragraph.
@@ -429,7 +429,7 @@ val addParagraphLine = (st: AnyVal, line: String): AnyVal =>
 //   - candidate present + non-separator-> the candidate was never a table: flush it as a
 //                                          paragraph and treat this line as a new candidate
 val addTableRow = (st: AnyVal, line: String): AnyVal =>
-  return if st["tableOn"] then
+  if st["tableOn"] then
     { ...st, "tableRows": st["tableRows"].append(line) }
   else if length(st["tableRows"]) == 0 then
     // Starting a fresh candidate: close any open paragraph/quote/list first.
@@ -488,7 +488,7 @@ val parseLine = (st: AnyVal, line: String): AnyVal =>
 
 // Close a code fence left open at end-of-input by emitting the buffered code block.
 val closeOpenCode = (st: AnyVal): AnyVal =>
-  return if st["inCode"] == false then
+  if st["inCode"] == false then
     st
   else
     val blocks = st["blocks"].append({ "kind": "code", "lang": st["codeLang"], "code": join(st["codeLines"], "\n") })
@@ -553,4 +553,4 @@ export val renderBlocks = (blocks: AnyVal): String =>
 
 // Convenience composition used by the site builder.
 export val markdownToHtml = (source: String): String =>
-  return renderBlocks(parseBlocks(source))
+  renderBlocks(parseBlocks(source))

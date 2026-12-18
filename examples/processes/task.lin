@@ -29,7 +29,7 @@ val classify = (name: String, r: ExecResult): TaskResult =>
 
 // Build the "could not launch" result, carrying the launch error's message.
 val launchError = (name: String, message: String): TaskResult =>
-  return {
+  {
     "name": name,
     "outcome": "error",
     "status": -1,
@@ -45,4 +45,4 @@ export val runTask = (t: Task): TaskResult =>
     else => classify(t["name"], r)
 
 export val runAll = (tasks: Task[]): TaskResult[] =>
-  return tasks.map(runTask)
+  tasks.map(runTask)

@@ -24,11 +24,14 @@ pub(crate) struct RetFrame {
     pub hint: Option<Type>,
     /// Types of the `return`s that are not in tail position.
     pub returned: Vec<Type>,
-    /// A block body: `return` is meaningful and anything in tail position that is not a `return`
-    /// is discarded.
+    /// A body of more than one statement: anything in tail position that is not a `return` is
+    /// discarded.
     pub block_body: bool,
     /// Where a "missing `return`" error is reported.
     pub end_span: Span,
+    /// The function was checked against an expected function type (a callback argument or an
+    /// annotated binding).
+    pub in_context: bool,
 }
 
 impl Checker {
@@ -56,9 +59,12 @@ impl Checker {
         body.span()
     }
 
-    /// Whether `body` is a block body: its value comes only from `return`.
+    /// Whether `body` has more than one statement: its value then comes only from `return`. A body
+    /// that is a single expression, however it is laid out, yields that expression's value.
     pub(crate) fn is_block_body(&self, body: &Expr) -> bool {
-        matches!(body, Expr::Block(..)) && !(self.legacy_block_tail && !lin_parse::return_check::stmt_ret(body))
+        let Expr::Block(stmts, tail, block_span, _) = body else { return false };
+        let single_expression = stmts.is_empty() && !matches!(**tail, Expr::NullLit(s) if s == *block_span);
+        !single_expression && !(self.legacy_block_tail && !lin_parse::return_check::stmt_ret(body))
     }
 
     /// Record the function's result type on its body, so a body lowered inline (without its
@@ -69,8 +75,8 @@ impl Checker {
         }
     }
 
-    pub(crate) fn push_ret_frame(&mut self, declared: Option<Type>, hint: Option<Type>, block_body: bool, end_span: Span) {
-        self.ret_frames.push(RetFrame { declared, hint, returned: Vec::new(), block_body, end_span });
+    pub(crate) fn push_ret_frame(&mut self, declared: Option<Type>, hint: Option<Type>, block_body: bool, end_span: Span, in_context: bool) {
+        self.ret_frames.push(RetFrame { declared, hint, returned: Vec::new(), block_body, end_span, in_context });
     }
 
     pub(crate) fn pop_ret_frame(&mut self) -> Option<RetFrame> {
@@ -99,7 +105,7 @@ impl Checker {
         let typed = self.infer_expr(expr);
         self.in_tail_position = saved;
         let typed = typed?;
-        if self.ret_frames.last().is_some_and(|f| f.declared.is_none()) && Self::probably_forgotten_return(expr, &typed.ty()) {
+        if self.ret_frames.last().is_some_and(|f| f.declared.is_none()) && Self::probably_forgotten_return(expr, &typed.ty(), self.ret_frames.last().is_some_and(|f| f.in_context)) {
             self.diagnostics.push(
                 Diagnostic::warning(span, format!("this value of type `{}` is discarded: the function falls off its end and returns `Null`", typed.ty()))
                     .with_help("a block body returns only through `return`; add `return` in front of it if the value is the result"),
@@ -113,14 +119,17 @@ impl Checker {
         })
     }
 
-    /// A discarded final expression that computes a value and does nothing else. Calls and
-    /// assignments are evaluated for their effect, so a callback that ends in one is ordinary.
-    fn probably_forgotten_return(expr: &Expr, ty: &Type) -> bool {
+    /// A discarded final expression that computes a value, or calls something and ignores its
+    /// result. Assignments are evaluated for their effect, so a body that ends in one is ordinary.
+    fn probably_forgotten_return(expr: &Expr, ty: &Type, in_context: bool) -> bool {
         if matches!(ty, Type::Null | Type::Never) {
             return false;
         }
         match expr {
-            Expr::Call { .. } | Expr::DotCall { .. } | Expr::Assign { .. } | Expr::IndexAssign { .. } => false,
+            Expr::Assign { .. } | Expr::IndexAssign { .. } => false,
+            // A callback argument may end in a call made for its effect (`.for(x => …; log(x))`); a
+            // function bound to a name has no such caller to ignore its result.
+            Expr::Call { .. } | Expr::DotCall { .. } => !in_context,
             Expr::BinaryOp { .. }
             | Expr::UnaryOp { .. }
             | Expr::Coalesce { .. }
@@ -166,11 +175,11 @@ impl Checker {
         span: Span,
         expected: Option<&Type>,
     ) -> Result<TypedExpr, Diagnostic> {
-        let Some(frame) = self.ret_frames.last().filter(|f| f.block_body) else {
+        let Some(frame) = self.ret_frames.last() else {
             return Err(Diagnostic::error(span, "`return` is not valid here"));
         };
         let discards = matches!(frame.declared, Some(Type::Null));
-        let tail = self.in_discarding_tail();
+        let tail = self.in_discarding_tail() || (self.in_tail_position && !frame.block_body);
         // Outside the function's tail the expectation belongs to the enclosing initialiser or
         // operand, not to the value this `return` hands to the function.
         let expected = if tail { expected } else { None };

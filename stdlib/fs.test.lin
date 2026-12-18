@@ -20,17 +20,17 @@ val tmpRenameDst = "/tmp/lin_test_fs_rename_dst.${pid()}.txt"
 // Return-shape helpers: read a wrapper's success value at its DECLARED type (a wrong FFI return
 // annotation would read garbage or crash here), and map the Error arm to a sentinel.
 val strLen = (r: String | Error): Int32 =>
-  return match r
+  match r
     is Error => -1
     else => lengthBytes(r)
 
 val firstOf = (r: String[] | Error): String =>
-  return match r
+  match r
     is Error => "ERR"
     else => if length(r) == 0 then "EMPTY" else "${r[0]}!"
 
 val byteSum = (r: UInt8[] | Error): Int32 =>
-  return match r
+  match r
     is Error => -1
     else =>
       val a: Int32 = r[0]
@@ -46,7 +46,7 @@ val rmQuietly = (path: String | Error): Null =>
       null
 
 val nullOrError = (r: Null | Error): String =>
-  return match r
+  match r
     is Error => "error"
     is Null => "null"
     else => "other"

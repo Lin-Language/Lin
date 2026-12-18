@@ -10,7 +10,7 @@ export type Mat4 = Float64[]
 type Row = [Float64, Float64, Float64, Float64]
 
 val matrix = (r0: Row, r1: Row, r2: Row, r3: Row): Mat4 =>
-  return [r0, r1, r2, r3].flatten()
+  [r0, r1, r2, r3].flatten()
 
 export val IDENTITY: Mat4 = matrix(
   [1.0, 0.0, 0.0, 0.0],
@@ -21,17 +21,17 @@ export val IDENTITY: Mat4 = matrix(
 
 // Row `r` of `a` times column `c` of `b`.
 val cell = (a: Mat4, b: Mat4, r: Int64, c: Int64): Float64 =>
-  return a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c] + a[r * 4 + 2] * b[8 + c] + a[r * 4 + 3] * b[12 + c]
+  a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c] + a[r * 4 + 2] * b[8 + c] + a[r * 4 + 3] * b[12 + c]
 
 export val mul = (a: Mat4, b: Mat4): Mat4 =>
-  return range(0, 16).map(i => cell(a, b, i / 4, i % 4))
+  range(0, 16).map(i => cell(a, b, i / 4, i % 4))
 
 // The matrix's floats in column-major order, as GLSL lays out a mat4.
 export val columnMajor = (m: Mat4): Float64[] =>
-  return range(0, 16).map(i => m[i % 4 * 4 + i / 4])
+  range(0, 16).map(i => m[i % 4 * 4 + i / 4])
 
 export val translation = (v: Vec3): Mat4 =>
-  return matrix(
+  matrix(
     [1.0, 0.0, 0.0, v["x"]],
     [0.0, 1.0, 0.0, v["y"]],
     [0.0, 0.0, 1.0, v["z"]],
@@ -39,7 +39,7 @@ export val translation = (v: Vec3): Mat4 =>
   )
 
 export val scaling = (sx: Float64, sy: Float64, sz: Float64): Mat4 =>
-  return matrix(
+  matrix(
     [sx, 0.0, 0.0, 0.0],
     [0.0, sy, 0.0, 0.0],
     [0.0, 0.0, sz, 0.0],
@@ -47,7 +47,7 @@ export val scaling = (sx: Float64, sy: Float64, sz: Float64): Mat4 =>
   )
 
 export val uniformScaling = (k: Float64): Mat4 =>
-  return scaling(k, k, k)
+  scaling(k, k, k)
 
 // Rotation about the +Y axis; a positive angle turns +Z towards +X.
 export val rotationY = (a: Float64): Mat4 =>
@@ -85,7 +85,7 @@ export val perspective = (fovY: Float64, aspect: Float64, near: Float64, far: Fl
 // Orthographic projection mapping x in [0, w] and y in [0, h] (y down, like pixels) to clip space,
 // with z in 0..1 passed through. Used for the HUD overlay.
 export val orthographic = (w: Float64, h: Float64): Mat4 =>
-  return matrix(
+  matrix(
     [2.0 / w, 0.0, 0.0, -1.0],
     [0.0, 2.0 / h, 0.0, -1.0],
     [0.0, 0.0, 1.0, 0.0],
@@ -96,7 +96,7 @@ export type Screen = { "x": Float64, "y": Float64 }
 
 // Row `r` of `m` applied to the point `p` (with w = 1).
 val transformRow = (m: Mat4, r: Int64, p: Vec3): Float64 =>
-  return m[r * 4] * p["x"] + m[r * 4 + 1] * p["y"] + m[r * 4 + 2] * p["z"] + m[r * 4 + 3]
+  m[r * 4] * p["x"] + m[r * 4 + 1] * p["y"] + m[r * 4 + 2] * p["z"] + m[r * 4 + 3]
 
 // Project a world point through a view-projection matrix to pixel coordinates on a `w` x `h`
 // screen; Null when the point is behind the camera.

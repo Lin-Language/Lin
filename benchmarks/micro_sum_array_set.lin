@@ -4,7 +4,7 @@ type Circle = { "k": "c", "r": Float64 }
 type Rect = { "k": "r", "w": Float64, "h": Float64 }
 type Shape = Circle | Rect
 val mk = (i: Int32): Shape =>
-  return if i % 2 == 0 then
+  if i % 2 == 0 then
     { "k": "c", "r": i * 1.0 }
   else
     {
@@ -14,7 +14,7 @@ val mk = (i: Int32): Shape =>
     }
 val shapes: Shape[] = range(0, 1000).map(mk)
 val area = (s: Shape): Float64 =>
-  return match s
+  match s
     is Circle => s["r"] * s["r"] * 3.0
     is Rect => s["w"] * s["h"]
 var total: Float64 = 0.0

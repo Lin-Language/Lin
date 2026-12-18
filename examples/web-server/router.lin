@@ -6,7 +6,7 @@ import { Config } from "./config"
 // threaded in so handlers can surface the configured name/version. `makeRouter`
 // closes over the config and returns the `(req) => Response` handler `serve` wants.
 export val route = (req: Request, config: Config): Response =>
-  return match req["path"]
+  match req["path"]
     is "/" => getIndex(req, config)
     is "/api/status" => getStatus(req, config)
     is path when matchPath(path, "/route/:from/:to") != null => getRoute(req)
@@ -14,4 +14,4 @@ export val route = (req: Request, config: Config): Response =>
     else => json(404, { "error": "Not Found" })
 
 export val makeRouter = (config: Config): (Request) => Response =>
-  return (req) => route(req, config)
+  (req) => route(req, config)

@@ -58,11 +58,11 @@ val readCString = (p: Ptr): String =>
   return fromCodePoints(range(0, size).map(i => toInt32(peekU8(p, i))))
 
 export val deviceName = (r: Renderer): String =>
-  return readCString(vks_device_name(r["handle"]))
+  readCString(vks_device_name(r["handle"]))
 
 // True when frames are also presented to a window's swapchain, not just rendered offscreen.
 export val presenting = (r: Renderer): Boolean =>
-  return vks_swapchain_active(r["handle"]) != 0
+  vks_swapchain_active(r["handle"]) != 0
 
 // Write `values` into `buf` at byte `offset` as consecutive float32s.
 val pokeFloats = (buf: Ptr, offset: Int64, values: Float64[]): Null =>
@@ -87,7 +87,7 @@ export val setScene = (r: Renderer, lightDir: Vec3, lightColor: Vec3, ambient: V
   vks_set_scene(r["handle"], r["scene"])
 
 export val beginFrame = (r: Renderer, sky: Vec3): Boolean =>
-  return vks_begin_frame(r["handle"], toFloat32(sky["x"]), toFloat32(sky["y"]), toFloat32(sky["z"])) != 0
+  vks_begin_frame(r["handle"], toFloat32(sky["x"]), toFloat32(sky["y"]), toFloat32(sky["z"])) != 0
 
 export val draw = (r: Renderer, mesh: Int32, mvp: Mat4, model: Mat4): Null =>
   pokeFloats(r["mvp"], 0, columnMajor(mvp))
@@ -95,7 +95,7 @@ export val draw = (r: Renderer, mesh: Int32, mvp: Mat4, model: Mat4): Null =>
   vks_draw(r["handle"], mesh, r["mvp"], r["model"])
 
 export val endFrame = (r: Renderer): Boolean =>
-  return vks_end_frame(r["handle"]) != 0
+  vks_end_frame(r["handle"]) != 0
 
 // The colour of pixel (x, y) in the last finished frame.
 export val pixel = (r: Renderer, x: Int32, y: Int32): Rgb =>
@@ -108,7 +108,7 @@ export val pixel = (r: Renderer, x: Int32, y: Int32): Rgb =>
   }
 
 export val savePng = (r: Renderer, path: String): Boolean =>
-  return withCstr(path, p => vks_save_png(r["handle"], p)) != 0
+  withCstr(path, p => vks_save_png(r["handle"], p)) != 0
 
 export val destroyRenderer = (r: Renderer): Null =>
   vks_destroy(r["handle"])

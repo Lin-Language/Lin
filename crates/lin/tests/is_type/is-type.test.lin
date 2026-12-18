@@ -8,7 +8,7 @@ type Shape = Circle | Square
 type Ints = Int32[]
 
 val mixed = (i: Int32): Int32 | Int64 | Float64 | Boolean | String | Null =>
-  return if i == 0 then
+  if i == 0 then
     null
   else if i == 1 then
     7
@@ -22,7 +22,7 @@ val mixed = (i: Int32): Int32 | Int64 | Float64 | Boolean | String | Null =>
     "str"
 
 val withRec = (i: Int32): Rec | Int32[] | String | Null =>
-  return if i == 0 then
+  if i == 0 then
     null
   else if i == 1 then
     { "a": 1, "b": "r" }
@@ -32,7 +32,7 @@ val withRec = (i: Int32): Rec | Int32[] | String | Null =>
     "s"
 
 val shapes = (i: Int32): Shape | Null =>
-  return if i == 0 then
+  if i == 0 then
     null
   else if i == 1 then
     { "r": 1.5 }
@@ -48,7 +48,7 @@ val maybeU64 = (i: Int32): UInt64 | Null => if i == 0 then null else 18000000000
 val maybeU8 = (i: Int32): UInt8 | Null => if i == 0 then null else 200u8
 
 val any = (i: Int32): AnyVal =>
-  return if i == 0 then
+  if i == 0 then
     null
   else if i == 1 then
     7

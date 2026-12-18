@@ -277,7 +277,7 @@ val main = () =>
     "RANGE queries=${toString(length(RANGE_QUERIES))} journeys=${toString(rangeCount)} digest=${toString(rangeDigest)} ms=${toString(rangeMs)}"
   )
 
-  print(
+  return print(
     "DIGEST group=${toString(groupDigest)} range=${toString(rangeDigest)} journeys=${toString(groupCount + rangeCount)}"
   )
 

@@ -17,7 +17,7 @@ import { length } from "std/array"
 var flakyCalls = 0
 
 replace exec = (command: String, args: String[]): ExecResult | Error =>
-  return if command == "ok" then
+  if command == "ok" then
     {
       "status": 0,
       "stdout": "done\n",
@@ -54,7 +54,7 @@ replace exec = (command: String, args: String[]): ExecResult | Error =>
     }
 
 val task = (name: String, command: String): Task =>
-  return {
+  {
     "name": name,
     "command": command,
     "args": []

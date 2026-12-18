@@ -45,7 +45,7 @@ export val t = (stopTimes: StopTime[]): Trip =>
 // st(stop, arr, dep): arr/dep may be null.
 // arrivalTime = arr ?? dep; departureTime = dep ?? arr; dropOff = arr != null; pickUp = dep != null.
 export val st = (stop: String, arr: UInt32 | Null, dep: UInt32 | Null): StopTime =>
-  return {
+  {
     "stop": stop,
     "arrivalTime": arr ?? dep ?? 0u32,
     "departureTime": dep ?? arr ?? 0u32,
@@ -54,7 +54,7 @@ export val st = (stop: String, arr: UInt32 | Null, dep: UInt32 | Null): StopTime
   }
 
 export val tf = (origin: String, destination: String, duration: UInt16): Transfer =>
-  return {
+  {
     "origin": origin,
     "destination": destination,
     "duration": duration,
@@ -65,10 +65,10 @@ export val tf = (origin: String, destination: String, duration: UInt16): Transfe
 type LegArg = StopTime[] | Transfer
 
 val depTime = (legs: LegArg[]): UInt32 =>
-  return depTimeAt(legs, 0, 0u32)
+  depTimeAt(legs, 0, 0u32)
 
 val depTimeAt = (legs: LegArg[], i: Int32, transferDuration: UInt32): UInt32 =>
-  return if i >= length(legs) then
+  if i >= length(legs) then
     0u32
   else
     val leg = legs[i]
@@ -79,10 +79,10 @@ val depTimeAt = (legs: LegArg[], i: Int32, transferDuration: UInt32): UInt32 =>
         leg[0]["departureTime"] - transferDuration
 
 val arrTime = (legs: LegArg[]): UInt32 =>
-  return arrTimeAt(legs, length(legs) - 1, 0u32)
+  arrTimeAt(legs, length(legs) - 1, 0u32)
 
 val arrTimeAt = (legs: LegArg[], i: Int32, transferDuration: UInt32): UInt32 =>
-  return if i < 0 then
+  if i < 0 then
     0u32
   else
     val leg = legs[i]
@@ -135,10 +135,10 @@ export val setDefaultTrip = (results: Journey[]): Null =>
 
 // --- Deep equality for journeys (ignores trip; distinguishes leg kinds) ---
 val stopTimeEq = (a: StopTime, b: StopTime): Boolean =>
-  return a["stop"] == b["stop"] && a["arrivalTime"] == b["arrivalTime"] && a["departureTime"] == b["departureTime"] && a["dropOff"] == b["dropOff"] && a["pickUp"] == b["pickUp"]
+  a["stop"] == b["stop"] && a["arrivalTime"] == b["arrivalTime"] && a["departureTime"] == b["departureTime"] && a["dropOff"] == b["dropOff"] && a["pickUp"] == b["pickUp"]
 
 val stopTimesEq = (a: StopTime[], b: StopTime[]): Boolean =>
-  return if length(a) != length(b) then
+  if length(a) != length(b) then
     false
   else
     var ok = true
@@ -150,7 +150,7 @@ val stopTimesEq = (a: StopTime[], b: StopTime[]): Boolean =>
     ok
 
 val legEq = (a: AnyLeg, b: AnyLeg): Boolean =>
-  return match a
+  match a
     is Transfer =>
       match b
         is Transfer =>
@@ -165,7 +165,7 @@ val legEq = (a: AnyLeg, b: AnyLeg): Boolean =>
           a["origin"] == b["origin"] && a["destination"] == b["destination"] && stopTimesEq(a["stopTimes"], b["stopTimes"])
 
 val legsEq = (a: AnyLeg[], b: AnyLeg[]): Boolean =>
-  return if length(a) != length(b) then
+  if length(a) != length(b) then
     false
   else
     var ok = true
@@ -177,10 +177,10 @@ val legsEq = (a: AnyLeg[], b: AnyLeg[]): Boolean =>
     ok
 
 export val journeyEq = (a: Journey, b: Journey): Boolean =>
-  return a["departureTime"] == b["departureTime"] && a["arrivalTime"] == b["arrivalTime"] && legsEq(a["legs"], b["legs"])
+  a["departureTime"] == b["departureTime"] && a["arrivalTime"] == b["arrivalTime"] && legsEq(a["legs"], b["legs"])
 
 export val journeysEq = (actual: Journey[], expected: Journey[]): Boolean =>
-  return if length(actual) != length(expected) then
+  if length(actual) != length(expected) then
     false
   else
     var ok = true

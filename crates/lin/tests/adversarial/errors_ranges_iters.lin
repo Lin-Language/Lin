@@ -7,7 +7,7 @@ import { error, isError } from "std/object"
 type P = { "x": Int32, "name": String }
 
 val safeDiv = (a: Int32, b: Int32): Int32 | Error =>
-  return if b == 0 then error("div0") else a / b
+  if b == 0 then error("div0") else a / b
 
 val chain = (a: Int32): Int32 | Error =>
   val r = safeDiv(100, a)

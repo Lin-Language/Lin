@@ -38,7 +38,7 @@ export val setVideoDriver = (name: String): Null =>
   null
 
 export val initVideo = (): Boolean =>
-  return SDL_Init(INIT_VIDEO) != 0
+  SDL_Init(INIT_VIDEO) != 0
 
 // A window the Vulkan renderer can present to; Null if SDL could not create one.
 export val createWindow = (title: String, width: Int32, height: Int32): Ptr | Null =>
@@ -60,7 +60,7 @@ export val delay = (ms: UInt32): Null =>
 
 // Raw memory for SDL_PollEvent to fill in.
 export val newEventBuffer = (): Ptr =>
-  return alloc(EVENT_BYTES)
+  alloc(EVENT_BYTES)
 
 // Drain the event queue; true if the window was asked to close.
 export val pollQuit = (events: Ptr): Boolean =>
@@ -74,16 +74,16 @@ export val pollQuit = (events: Ptr): Boolean =>
 
 // The keyboard's current state: an array of bools indexed by scancode. Owned by SDL.
 export val keyboard = (): Ptr =>
-  return SDL_GetKeyboardState(0)
+  SDL_GetKeyboardState(0)
 
 export val isDown = (keys: Ptr, scancode: Int64): Boolean =>
-  return peekU8(keys, scancode) != 0
+  peekU8(keys, scancode) != 0
 
 val eitherDown = (keys: Ptr, a: Int64, b: Int64): Boolean =>
-  return isDown(keys, a) || isDown(keys, b)
+  isDown(keys, a) || isDown(keys, b)
 
 val amount = (held: Boolean, size: Float64): Float64 =>
-  return if held then size else 0.0
+  if held then size else 0.0
 
 // Arrow keys or WASD: left/right turn the craft (positive turn is anticlockwise seen from above,
 // which is to the left of the chase camera), up/down thrust; reversing is half power.

@@ -26,17 +26,17 @@ val DIGIT_0 = 48
 val DIGIT_9 = 57
 
 val isDigit = (c: Int32): Boolean =>
-  return c >= DIGIT_0 && c <= DIGIT_9
+  c >= DIGIT_0 && c <= DIGIT_9
 
 val isSpace = (c: Int32): Boolean =>
-  return c == SPACE || c == TAB || c == NEWLINE || c == CARRIAGE_RETURN
+  c == SPACE || c == TAB || c == NEWLINE || c == CARRIAGE_RETURN
 
 val isOperator = (c: Int32): Boolean =>
-  return c == PLUS || c == MINUS || c == STAR || c == SLASH
+  c == PLUS || c == MINUS || c == STAR || c == SLASH
 
 // End index (one past the last digit) of the number run starting at `start`.
 val numberEnd = (src: String, start: Int32): Int32 =>
-  return range(start, src.length()).find(j => !isDigit(src.charCode(j))) ?? src.length()
+  range(start, src.length()).find(j => !isDigit(src.charCode(j))) ?? src.length()
 
 // Lexes the character (or number run) at `i`, appending any token to `tokens`,
 // and returns the index of the next unread character.

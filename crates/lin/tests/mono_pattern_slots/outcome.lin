@@ -10,31 +10,31 @@
 export type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
 
 export val ok = <T, E>(v: T): Result<T, E> =>
-  return { "type": "success", "value": v }
+  { "type": "success", "value": v }
 
 export val err = <T, E>(e: E): Result<T, E> =>
-  return { "type": "failure", "error": e }
+  { "type": "failure", "error": e }
 
 // `isOk` only inspects the discriminant, which every Result carries regardless of T/E,
 // so it takes the structural supertype `{ "type": String }` (width-subtyping) rather
 // than being generic. Any `Result<T, E>` satisfies it, and it reads as `r.isOk()`.
 export val isOk = (r: { "type": String }): Boolean =>
-  return r["type"] == "success"
+  r["type"] == "success"
 
 // Chain a fallible step: run `f(value)` only on success; propagate failure unchanged.
 export val andThen = <T, U, E>(r: Result<T, E>, f: (T) => Result<U, E>): Result<U, E> =>
-  return match r
+  match r
     has { "type": "success", value } => f(value)
     has { "type": "failure", error } => err(error)
 
 // Transform the success value with a pure function; propagate failure unchanged.
 export val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
-  return match r
+  match r
     has { "type": "success", value } => ok(f(value))
     has { "type": "failure", error } => err(error)
 
 // Unwrap the success value or fall back to a default on failure.
 export val unwrapOr = <T, E>(r: Result<T, E>, dflt: T): T =>
-  return match r
+  match r
     has { "type": "success", value } => value
     else => dflt

@@ -10,7 +10,7 @@ import { contains } from "std/string"
 // Get the href for a nav entry path. `base` is the deployment subpath prefix (e.g.
 // "/Lin" for a project Pages site, or "" for a root deployment).
 val navHref = (base: String, path: String): String =>
-  return if path == "/" then "${base}/index.html" else "${base}${path}.html"
+  if path == "/" then "${base}/index.html" else "${base}${path}.html"
 
 // Render nav entries for one section
 val renderSectionEntries = (sectionEntries: AnyVal, currentPath: String, base: String): String =>

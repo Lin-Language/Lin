@@ -11,7 +11,7 @@ import { for } from "std/iter"
 
 // Same escaping the Markdown renderer uses for code (& first, then < and >).
 val escapeHtml = (text: String): String =>
-  return text
+  text
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")

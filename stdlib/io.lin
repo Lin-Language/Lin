@@ -15,17 +15,17 @@ import foreign "lin-runtime"
 // Read one line from standard input (without the trailing newline).
 // @returns the line as a `String`, or `null` at end of input.
 export val readLine = (): String | Null =>
-  return lin_io_read_line()
+  lin_io_read_line()
 
 // Read all of standard input to end of stream.
 // @returns the entire input as a single `String`.
 export val readAll = (): String =>
-  return lin_io_read_all()
+  lin_io_read_all()
 
 // Read all of standard input as lines.
 // @returns an array of the input lines (newlines stripped).
 export val lines = (): String[] =>
-  return lin_io_lines()
+  lin_io_lines()
 
 // Print a value to standard output, followed by a newline.
 // @param x  the value to print (stringified).
@@ -33,17 +33,17 @@ export val lines = (): String[] =>
 // @example print([1, 2, 3])   // [1, 2, 3]
 // @example print({ "a": 1 })  // {"a":1}
 export val print = (x: AnyVal): Null =>
-  return lin_print(x)
+  lin_print(x)
 
 // Print a value to standard error, followed by a newline.
 // @param x  the value to print (stringified).
 export val printErr = (x: AnyVal): Null =>
-  return lin_io_print_err(lin_to_string(x))
+  lin_io_print_err(lin_to_string(x))
 
 // The process command-line arguments.
 // @returns an array of the argument strings.
 export val args = (): String[] =>
-  return lin_io_args()
+  lin_io_args()
 
 // Print a prompt and read one line of input.
 // @param message  the prompt to print before reading.
@@ -55,9 +55,9 @@ export val prompt = (message: String): String | Null =>
 // Terminate the process with the given exit code.
 // @param code  the process exit status (0 = success).
 export val exit = (code: Int32): Null =>
-  return lin_exit(code)
+  lin_exit(code)
 
 // Wrap the process's standard input as a lazy byte stream.
 // @returns a `Stream<UInt8[]>` that pulls from stdin until EOF; pair with `lines`/`map`/… from std/stream.
 export val stdinStream = (): Stream<UInt8[]> =>
-  return lin_io_stdin_stream()
+  lin_io_stdin_stream()

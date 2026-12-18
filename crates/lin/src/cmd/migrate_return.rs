@@ -1,8 +1,9 @@
 //! `lin migrate-return`: rewrite pre-`return` Lin code for the `return` statement (ADR-092).
 //!
-//! Before `return` existed a block body's final expression was its value. Now a block body
-//! returns only through `return`, so this inserts `return ` before the final expression of every
-//! block-bodied function. A final expression whose type is `Null` is left alone (falling off the
+//! Before `return` existed a block body's final expression was its value. Now a body of more than
+//! one statement returns only through `return`, so this inserts `return ` before the final
+//! expression of every such function. A body that is a single expression is untouched: it still
+//! returns its value. A final expression whose type is `Null` is left alone (falling off the
 //! end already yields `Null`). Types come from checking the file with the old meaning of block
 //! bodies; a final `if` without `else` in an unannotated function is treated as a statement; a file that does not type-check on its own gets the syntactic fallback (every final
 //! expression except an assignment or a literal `null` gets a `return`).
@@ -24,10 +25,6 @@ pub struct MigrateReturnArgs {
     /// Read one source from stdin and print the migrated source to stdout
     #[arg(long)]
     pub stdin: bool,
-    /// Instead of adding `return`, remove the ones a single-expression body does not need
-    /// (`x =>` followed by `return <expr>` inside parentheses, with no indented block)
-    #[arg(long)]
-    pub strip_redundant: bool,
 }
 
 pub fn run(args: &MigrateReturnArgs) {
@@ -46,11 +43,7 @@ pub fn run(args: &MigrateReturnArgs) {
             }
         };
         let path = dir.join(format!("snippet-{}.lin", process::id()));
-        let out = if args.strip_redundant {
-            strip_redundant(&source).unwrap_or(source)
-        } else {
-            migrate_source(&source, Some(&path)).unwrap_or(source)
-        };
+        let out = migrate_source(&source, Some(&path)).unwrap_or(source);
         let _ = std::fs::remove_file(&path);
         print!("{out}");
         return;
@@ -73,7 +66,7 @@ pub fn run(args: &MigrateReturnArgs) {
             eprintln!("migrate-return: cannot read {}", path.display());
             process::exit(1);
         };
-        let result = if args.strip_redundant { strip_redundant(&source) } else { migrate_source(&source, Some(path)) };
+        let result = migrate_source(&source, Some(path));
         match result {
             Ok(out) if out != source => {
                 changed += 1;
@@ -134,7 +127,10 @@ pub fn migrate_source(source: &str, path: Option<&std::path::Path>) -> Result<St
     }
     lin_parse::return_check::walk_module_mut(&mut module, &mut |e| {
         let Expr::Function { body, return_type, span, .. } = e else { return };
-        let Expr::Block(_, tail, _, _) = &**body else { return };
+        let Expr::Block(stmts, tail, _, _) = &**body else { return };
+        if stmts.is_empty() {
+            return;
+        }
         let recursive = names.get(&span.start).is_some_and(|n| tail_calls(tail, n));
         if !recursive && !needs_return(tail, return_type.is_some(), types.as_deref()) {
             if return_type.is_none() && matches!(&**tail, Expr::Assign { .. } | Expr::IndexAssign { .. }) && !tail_is_null(tail, types.as_deref()) {
@@ -181,33 +177,6 @@ fn tail_calls(tail: &Expr, name: &str) -> bool {
         Expr::Block(_, t, _, _) => tail_calls(t, name),
         _ => false,
     }
-}
-
-/// Remove the `return` of a function whose body is a bare `return <expr>` that is not part of an
-/// indented block: such a body is a single expression and returns implicitly.
-pub fn strip_redundant(source: &str) -> Result<String, String> {
-    let mut module = parse(source)?;
-    let chars: Vec<char> = source.chars().collect();
-    let mut cuts: Vec<usize> = Vec::new();
-    lin_parse::return_check::walk_module_mut(&mut module, &mut |e| {
-        let Expr::Function { body, .. } = e else { return };
-        let Expr::Return(Some(_), span) = &**body else { return };
-        let at = span.start as usize;
-        if chars.get(at..at + 6).is_some_and(|w| w.iter().collect::<String>() == "return") {
-            cuts.push(at);
-        }
-    });
-    cuts.sort_unstable();
-    cuts.dedup();
-    let mut out = chars;
-    for at in cuts.into_iter().rev() {
-        let mut end = at + 6;
-        while end < out.len() && (out[end] == ' ' || out[end] == '\t') {
-            end += 1;
-        }
-        out.drain(at..end);
-    }
-    Ok(out.into_iter().collect())
 }
 
 fn tail_is_null(tail: &Expr, types: Option<&[(Span, Span, String)]>) -> bool {

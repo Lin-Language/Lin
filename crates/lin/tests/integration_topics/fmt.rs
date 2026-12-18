@@ -1177,14 +1177,13 @@ print(\"${plus} ${minus} ${lt} ${gt} ${eq} ${andL} ${orL} ${nested} ${notC} ${is
 }
 
 #[test]
-fn test_fmt_expression_body_on_the_arrow_line_keeps_its_meaning() {
-    // A single-expression body that starts on the `=>` line returns implicitly. Moving it onto an
-    // indented line makes it a block body, so the move must bring a `return` with it.
-    let source = "val f = (x: Int32) => match x\n  is Int32 => 2\n  else => 3\nval k = (x: Int32): Int32 => if x > 1 then\n    1\n  else\n    2\nval h = (xs: Int32[]) => xs.map(x =>\n  x + 1\n)\n";
+fn test_fmt_never_adds_or_removes_return_when_a_body_moves_to_its_own_line() {
+    // A single-expression body means the same on the `=>` line and on its own indented line.
+    let source = "val f = (x: Int32) => match x\n  is Int32 => 2\n  else => 3\nval k = (x: Int32): Int32 => if x > 1 then\n    1\n  else\n    2\nval h = (xs: Int32[]) => xs.map(x =>\n  x + 1\n)\nval e = (x: Int32): Int32 =>\n  if x > 1 then return 1 else 2\nval r = (x: Int32) =>\n  return x\n";
     let out = fmt(source);
-    assert!(out.contains("=>\n  return match x"), "match body lost its return:\n{}", out);
-    assert!(out.contains("=>\n  return if x > 1 then"), "if body lost its return:\n{}", out);
-    assert!(out.contains("=>\n  return xs.map("), "call body lost its return:\n{}", out);
+    assert!(!out.contains("=>\n  return match") && !out.contains("=>\n  return if x > 1 then 1") && !out.contains("=>\n  return xs.map"), "return added:\n{}", out);
+    assert!(out.contains("if x > 1 then return 1 else 2"), "return removed:\n{}", out);
+    assert!(out.contains("=>\n  return x"), "return removed:\n{}", out);
     assert_eq!(out, fmt(&out), "not idempotent:\n{}", out);
 }
 
@@ -1209,15 +1208,4 @@ fn test_fmt_keeps_field_comments_in_an_inline_if_return_object() {
     let out = fmt(source);
     assert_eq!(out.matches("//").count(), 2, "field comments were dropped:\n{}", out);
     assert_eq!(out, fmt(&out), "not idempotent:\n{}", out);
-}
-
-#[test]
-fn test_fmt_does_not_add_return_to_a_lambda_inside_an_object_or_array_literal() {
-    let long = "if value < 0 then 0 - value else if value > 1000 then 1000 else value + 1000000 - 1000000";
-    let src = format!(
-        "val o = {{ \"absolute\": (value: Int32) => {long}, \"id\": (x: Int32) => x }}\nval a = [(value: Int32) => {long}, (x: Int32) => x]\n"
-    );
-    let out = fmt(&src);
-    assert!(out.contains('\n') && !out.contains("return"), "{out}");
-    assert_eq!(out, fmt(&out), "not idempotent:\n{out}");
 }

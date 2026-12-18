@@ -4,7 +4,7 @@ import { sort, push, length } from "std/array"
 import { for } from "std/iter"
 
 val sortedKey = (w: String): String =>
-  return w
+  w
     .split("")
     .sort((a, b) => if a < b then -1 else if a > b then 1 else 0)
     .join("")

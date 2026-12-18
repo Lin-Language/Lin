@@ -85,7 +85,7 @@ val rotr32 = (x: UInt64, rot: UInt64): UInt64 =>
 //   value = rotr32( (((old >> 18) ^ old) >> 27) & 0xFFFFFFFF, old >> 59 )   -- XSH-RR permutation
 //   rng.state = old * MULT + inc                                           -- LCG advance
 val step = (r: Rng): Step =>
-  return {
+  {
     "value": rotr32(((r["state"] >> 18u64) ^ r["state"]) >> 27u64 & LOW32, r["state"] >> 59u64),
     "rng": { "state": r["state"] * MULT + r["inc"], "inc": r["inc"] }
   }
@@ -112,7 +112,7 @@ export val seed = (n: UInt64): Rng =>
 // replay a run.
 // @returns a fresh OS-seeded `Rng`.
 export val fromEntropy = (): Rng =>
-  return seed(lin_random_entropy())
+  seed(lin_random_entropy())
 
 // ── Explicit-handle draws ───────────────────────────────────────────────────────────────────────
 // Draw the next raw 32-bit value. Prefer `randInt`/`float` for bounded draws.
@@ -182,7 +182,7 @@ export val shuffle = <T>(r: Rng, xs: T[]): Draw<T[]> =>
 // @param xs  the array to shuffle in place.
 // @returns the advanced generator.
 export val shuffleInPlace = <T>(r: Rng, xs: T[]): Rng =>
-  return shuffleInto(r, xs)
+  shuffleInto(r, xs)
 
 // Draw `k` elements from `xs` without replacement (each source element appears at most once), in
 // random order. Non-mutating (partial Fisher–Yates over a copy).
@@ -299,22 +299,22 @@ val toI32 = (x: UInt64): Int32 =>
 // A non-negative UInt64 known to fit in Int32, narrowed. (Splitting the sign handling keeps the
 // narrowing total without relying on implicit wide→narrow conversion, which Lin rejects.)
 val toI32Pos = (x: UInt64): Int32 =>
-  return lin_uint64_to_int32(x)
+  lin_uint64_to_int32(x)
 
 // Widen a non-negative Int32 to UInt64 for modulo.
 val toU64 = (x: Int32): UInt64 =>
-  return lin_int32_to_uint64(x)
+  lin_int32_to_uint64(x)
 
 // 32-bit output / 2^32 → Float64 in [0, 1).
 val u32ToFloat = (x: UInt64): Float64 =>
-  return lin_uint64_to_float64(x & LOW32) / 4294967296.0
+  lin_uint64_to_float64(x & LOW32) / 4294967296.0
 
 // A shallow copy of an array (so shuffle/sample stay non-mutating). Uses `slice` (a runtime
 // dispatch on the element representation) rather than a push-loop: a push-built copy of an
 // imported generic produced a mis-represented array across the module boundary (the elements read
 // back as garbage), whereas `slice` copies the underlying buffer with the correct element layout.
 val copyOf = <T>(xs: T[]): T[] =>
-  return slice(xs, 0, length(xs))
+  slice(xs, 0, length(xs))
 
 // Fisher–Yates over `arr` in place using generator `r`; returns the advanced generator.
 val shuffleInto = <T>(r: Rng, arr: T[]): Rng =>

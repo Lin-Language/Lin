@@ -42,7 +42,7 @@ export val advanceTimestamp = (ts: UInt32): UInt32 => ts + TIMESTAMP_INCREMENT
 // How many RTP packets a NAL produces: 0 if empty, 1 if it fits in one packet,
 // else the FU-A fragment count (ceil(payloadLen / maxFragment)).
 export val packetCount = (nal: UInt8[]): Int32 =>
-  return if nal.length() == 0 then
+  if nal.length() == 0 then
     0
   else if nal.length() <= MAX_RTP_PAYLOAD then
     1
@@ -54,7 +54,7 @@ export val packetCount = (nal: UInt8[]): Int32 =>
 // The caller threads this into the next packetize call — the functional
 // equivalent of the Rust `self.sequence.wrapping_add(...)`.
 export val nextSequence = (seq: UInt16, nal: UInt8[]): UInt16 =>
-  return toUInt16(seq + packetCount(nal))
+  toUInt16(seq + packetCount(nal))
 
 // Write a 12-byte RTP header. Mirrors Rust write_header (sequence advance is the
 // caller's job via nextSequence).
@@ -67,7 +67,7 @@ export val writeHeader = (seq: UInt16, ts: UInt32, ssrc: UInt32, marker: Boolean
 
 // Single NAL Unit Mode: header ++ nal verbatim.
 val makeSingleNal = (seq: UInt16, ts: UInt32, ssrc: UInt32, nal: UInt8[], marker: Boolean): UInt8[] =>
-  return writeHeader(seq, ts, ssrc, marker).concat(nal)
+  writeHeader(seq, ts, ssrc, marker).concat(nal)
 
 // Compose the [FU-indicator, FU-header] two-byte prefix for an FU-A fragment.
 // fu_indicator = (nal[0] & 0x60) | 28 ; fu_header = (nal[0] & 0x1F) | start | end.
@@ -96,7 +96,7 @@ val fragmentPacket = (seq: UInt16, ts: UInt32, ssrc: UInt32, nalHdr: UInt8, payl
 // produces no packets, matching Rust. Sequence threading is the caller's job:
 // pass the current seq, then advance it with nextSequence for the next call.
 export val packetize = (seq: UInt16, ts: UInt32, ssrc: UInt32, nal: UInt8[], marker: Boolean): UInt8[][] =>
-  return if nal.length() == 0 then
+  if nal.length() == 0 then
     []
   else if nal.length() <= MAX_RTP_PAYLOAD then
     [makeSingleNal(seq, ts, ssrc, nal, marker)]

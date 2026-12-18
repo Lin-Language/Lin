@@ -42,13 +42,13 @@ val UNREACHABLE = 999999999
 // --- graph construction + path reconstruction -----------------------------
 // Group the edge list into an adjacency map keyed by source node.
 export val buildAdj = (edges: Edge[]): { String: Neighbor[] } =>
-  return edges
+  edges
     .groupBy(edge => edge["from"])
     .mapValues(group => group.map(edge => { "to": edge["to"], "weight": edge["weight"] }))
 
 // Walk the predecessor map backwards from `target` to `source` into a node list.
 export val reconstructPath = (prev: { String: String }, source: String, target: String): String[] =>
-  return if target == source then
+  if target == source then
     [source]
   else
     val path = [target]
@@ -66,10 +66,10 @@ export val reconstructPath = (prev: { String: String }, source: String, target: 
 
 // --- Dijkstra -------------------------------------------------------------
 val findMinIdx = (pq: PqEntry[]): Int32 =>
-  return range(0, pq.length()).reduce(0, (best, i) => if pq[i]["dist"] < pq[best]["dist"] then i else best)
+  range(0, pq.length()).reduce(0, (best, i) => if pq[i]["dist"] < pq[best]["dist"] then i else best)
 
 val removeAt = (pq: PqEntry[], idx: Int32): PqEntry[] =>
-  return range(0, pq.length()).filter(i => i != idx).map(i => pq[i])
+  range(0, pq.length()).filter(i => i != idx).map(i => pq[i])
 
 val processQueue = (pq: PqEntry[], adj: { String: Neighbor[] }, dist: { String: Int32 }, prev: { String: String }, visited: { String: Boolean }): Null =>
   var queue = pq

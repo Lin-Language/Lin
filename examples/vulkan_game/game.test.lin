@@ -8,7 +8,7 @@ val idle: Input = { "turn": 0.0, "thrust": 0.0 }
 val ahead: Input = { "turn": 0.0, "thrust": 1.0 }
 
 val run1 = (g: Game, n: Int64, input: Input): Game =>
-  return range(0, n).reduce(g, (acc, i) => step(acc, input))
+  range(0, n).reduce(g, (acc, i) => step(acc, input))
 
 val s = suite("game", [
   test("unit() is deterministic and in [0, 1)", () =>

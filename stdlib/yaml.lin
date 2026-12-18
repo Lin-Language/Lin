@@ -22,23 +22,23 @@ import foreign "lin-runtime"
 // @param src  the YAML source text.
 // @returns the parsed value, or an `Error` if `src` is not valid YAML.
 export val parse = (src: String): AnyVal | Error =>
-  return lin_yaml_parse(src)
+  lin_yaml_parse(src)
 
 // Parse a multi-document YAML stream (`---`-separated) into an array of values.
 // @param src  the YAML source text.
 // @returns a `AnyVal[]` of the parsed documents, or an `Error` if `src` is not valid YAML.
 // @example parseAll("a: 1\n---\nb: 2\n").length()  // 2
 export val parseAll = (src: String): AnyVal | Error =>
-  return lin_yaml_parse_all(src)
+  lin_yaml_parse_all(src)
 
 // Serialize a AnyVal value to a single YAML document.
 // @param value  the value to serialize.
 // @returns the YAML text.
 export val stringify = (value: AnyVal): String =>
-  return lin_yaml_stringify(value)
+  lin_yaml_stringify(value)
 
 // Serialize an array of values to a multi-document (`---`-separated) YAML stream.
 // @param values  the values to serialize, one document each.
 // @returns the multi-document YAML text.
 export val stringifyAll = <T>(values: T[]): String =>
-  return lin_yaml_stringify_all(values)
+  lin_yaml_stringify_all(values)

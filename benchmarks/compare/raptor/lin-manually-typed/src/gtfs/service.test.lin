@@ -27,7 +27,7 @@ val includeDate: DateIndex = { 20181022: true }
 val excludeDate: DateIndex = { 20181022: false }
 
 val makeService = (startDate, endDate, days: ServiceDays, dates): Service =>
-  return {
+  {
     "startDate": startDate,
     "endDate": endDate,
     "days": days,

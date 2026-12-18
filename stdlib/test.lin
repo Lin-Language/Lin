@@ -78,10 +78,10 @@ export type TestSkip = { "type": "skip", "name": String }
 export type TestResult = TestPass | TestFail | TestSkip
 
 val _pass = (): Assertion =>
-  return { "type": "pass" }
+  { "type": "pass" }
 
 val _fail = (message: String): Assertion =>
-  return {
+  {
     "type": "fail",
     "message": message,
     "expected": null,
@@ -91,7 +91,7 @@ val _fail = (message: String): Assertion =>
 // A failing assertion that ALSO carries the raw expected/actual pair, so consumers (the VSCode
 // Test Explorer) can render a structured diff without re-parsing the human message.
 val _failCompare = (message: String, expected: AnyVal, actual: AnyVal): Assertion =>
-  return {
+  {
     "type": "fail",
     "message": message,
     "expected": expected,
@@ -133,7 +133,7 @@ val _printSuiteResults = (name: String, results: TestResult[]): Null =>
 // @returns an asserter `{ "value": value }`; chain a matcher via dot-syntax, e.g.
 //   `expect(x).toBe(42)`.
 export val expect = <T>(value: T): Asserter<T> =>
-  return { "value": value }
+  { "value": value }
 
 // Assert the asserter's value equals `expected` (structural `==`).
 // @param asserter  the asserter from `expect`.
@@ -239,7 +239,7 @@ val _traceStart = (name: String): Null =>
 //   body is not evaluated (no side effects, no fixture setup/teardown) and a `{ "type": "skip" }`
 //   sentinel is produced, which `report` counts as neither pass nor fail.
 export val test = (name: String, body: () => Assertion[]): TestResult =>
-  return if _isSelected(name) then
+  if _isSelected(name) then
     _traceStart(name)
     val timer = startTimer()
     val guarded = lin_test_guard(() => body())
@@ -261,7 +261,7 @@ export val test = (name: String, body: () => Assertion[]): TestResult =>
 // @param body      receives the fixture and returns an `Assertion[]`.
 // @returns the test result record (same as `test`).
 export val withFixture = <F>(setup: () => F, teardown: (F) => Null, name: String, body: (F) => Assertion[]): TestResult =>
-  return test(name, () =>
+  test(name, () =>
     val fixture = setup()
     val results = body(fixture)
     teardown(fixture)
@@ -276,7 +276,7 @@ export type Suite = { "name": String, "tests": TestResult[] }
 // @param tests  the array of test result records (from `test`/`withFixture`).
 // @returns a suite record `{ "name", "tests" }`.
 export val suite = (name: String, tests: TestResult[]): Suite =>
-  return { "name": name, "tests": tests }
+  { "name": name, "tests": tests }
 
 // Machine-readable NDJSON emission, gated on the LIN_TEST_JSON env var (see `report`).
 // Each test result becomes ONE marker-prefixed line. The `##LINTEST## ` prefix lets the CLI
@@ -343,7 +343,7 @@ export val report = (s: Suite): Int32 =>
 // @param suites  the suites from `suite`.
 // @returns the total number of failed tests.
 export val report = (suites: Suite[]): Int32 =>
-  return suites.reduce(0, (total, s) => total + report(s))
+  suites.reduce(0, (total, s) => total + report(s))
 
 // Run a suite: print results and `exit(1)` if any test failed (the common case — a non-zero status
 // fails CI). For guaranteed post-run teardown even on failure, use `report` instead.

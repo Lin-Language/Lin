@@ -7,7 +7,7 @@ val dbl = (n: Int32): Int32 => n * 2
 
 // A fallible step over the SAME error type, so the chain composes.
 val checkPos = (n: Int32): Result<Int32, String> =>
-  return if n > 0 then ok(n) else err("not positive")
+  if n > 0 then ok(n) else err("not positive")
 
 val s = suite("outcome combinators", [
   test("ok / err construct the tagged shapes", () =>

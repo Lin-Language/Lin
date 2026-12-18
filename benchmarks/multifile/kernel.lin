@@ -5,7 +5,7 @@ import { for, range } from "std/iter"
 import { MOD, CONFIG, WEIGHTS } from "./params"
 
 export val mix = (acc: Int64, i: Int32): Int64 =>
-  return (acc * CONFIG["scale"] + WEIGHTS[i % 8] + CONFIG["bias"] + i % CONFIG["limit"]) % MOD
+  (acc * CONFIG["scale"] + WEIGHTS[i % 8] + CONFIG["bias"] + i % CONFIG["limit"]) % MOD
 
 export val run = (n: Int32, seed: Int64): Int64 =>
   var acc = seed

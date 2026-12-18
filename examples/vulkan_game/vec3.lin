@@ -13,29 +13,29 @@ export val vec3 = (x: Float64, y: Float64, z: Float64): Vec3 => {
 export val ZERO: Vec3 = vec3(0.0, 0.0, 0.0)
 
 export val components = (v: Vec3): Float64[] =>
-  return [v["x"], v["y"], v["z"]]
+  [v["x"], v["y"], v["z"]]
 
 export val add = (a: Vec3, b: Vec3): Vec3 =>
-  return vec3(a["x"] + b["x"], a["y"] + b["y"], a["z"] + b["z"])
+  vec3(a["x"] + b["x"], a["y"] + b["y"], a["z"] + b["z"])
 
 export val sub = (a: Vec3, b: Vec3): Vec3 =>
-  return vec3(a["x"] - b["x"], a["y"] - b["y"], a["z"] - b["z"])
+  vec3(a["x"] - b["x"], a["y"] - b["y"], a["z"] - b["z"])
 
 export val scale = (v: Vec3, k: Float64): Vec3 =>
-  return vec3(v["x"] * k, v["y"] * k, v["z"] * k)
+  vec3(v["x"] * k, v["y"] * k, v["z"] * k)
 
 export val dot = (a: Vec3, b: Vec3): Float64 =>
-  return a["x"] * b["x"] + a["y"] * b["y"] + a["z"] * b["z"]
+  a["x"] * b["x"] + a["y"] * b["y"] + a["z"] * b["z"]
 
 export val cross = (a: Vec3, b: Vec3): Vec3 =>
-  return vec3(
+  vec3(
     a["y"] * b["z"] - a["z"] * b["y"],
     a["z"] * b["x"] - a["x"] * b["z"],
     a["x"] * b["y"] - a["y"] * b["x"]
   )
 
 export val length = (v: Vec3): Float64 =>
-  return sqrt(dot(v, v))
+  sqrt(dot(v, v))
 
 // The unit vector in the direction of `v`, or the zero vector when `v` has no length.
 export val normalize = (v: Vec3): Vec3 =>

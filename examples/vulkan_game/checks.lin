@@ -20,20 +20,20 @@ val MIN_GROUND_BRIGHTNESS = 90
 val MIN_PIP_CHANNEL = 200
 
 val describe = (c: Rgb): String =>
-  return "rgb(${c["r"]}, ${c["g"]}, ${c["b"]})"
+  "rgb(${c["r"]}, ${c["g"]}, ${c["b"]})"
 
 val close = (channel: UInt8, expected: Float64): Boolean =>
   val diff = channel - expected * 255.0
   return diff <= TOLERANCE && diff >= -TOLERANCE
 
 val isSky = (c: Rgb): Boolean =>
-  return close(c["r"], SKY["x"]) && close(c["g"], SKY["y"]) && close(c["b"], SKY["z"])
+  close(c["r"], SKY["x"]) && close(c["g"], SKY["y"]) && close(c["b"], SKY["z"])
 
 val brightness = (c: Rgb): Int64 =>
-  return c["r"] + c["g"] + c["b"]
+  c["r"] + c["g"] + c["b"]
 
 val isGround = (c: Rgb): Boolean =>
-  return c["g"] > c["r"] && c["g"] > c["b"] && brightness(c) > MIN_GROUND_BRIGHTNESS
+  c["g"] > c["r"] && c["g"] > c["b"] && brightness(c) > MIN_GROUND_BRIGHTNESS
 
 // The fraction of a sparse grid of pixels, sampled every SAMPLE_STRIDE, that satisfy `wanted`.
 val coverage = (r: Renderer, wanted: (Rgb) => Boolean): Float64 =>

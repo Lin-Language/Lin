@@ -75,7 +75,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
   // ── PASS 1 helpers ───────────────────────────────────────────────────────
   // A route's string signature: its stop sequence plus each stop's pickUp/dropOff flags.
   val routeSignature = (stopTimes: StopTime[]): String =>
-    return stopTimes
+    stopTimes
       .map(
         s => "${s["stop"]}${if s["pickUp"] then 1 else 0}${if s["dropOff"] then 1 else 0}"
       )
@@ -86,7 +86,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
   // trips are ordered at every call rather than just the last, so an overtaking trip goes on a route of
   // its own. Trips are added in departure order, so the trip added last is the latest at every call.
   val overtakes = (latest: StopTime[], calls: StopTime[]): Boolean =>
-    return range(0, calls.length()).some(p =>
+    range(0, calls.length()).some(p =>
       calls[p]["arrivalTime"] < latest[p]["arrivalTime"] || calls[p]["departureTime"] < latest[p]["departureTime"]
     )
 
@@ -118,7 +118,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
     // routeId is assigned sequentially in id order, so appending lands at index routeId
     routeStopIndex.push(stopIndex)
 
-    range(0, path.length()).for(i =>
+    return range(0, path.length()).for(i =>
       val stop = path[i]
       val pos = i.toUInt8()
       if stopIndex[stop] == null then
@@ -188,7 +188,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
     path.for(stop => routeStops.push(stop))
 
     // Append all trips' stop-times in trip-major order, plus the flat per-trip service id + trip id.
-    rTrips.for(trip =>
+    return rTrips.for(trip =>
       trip["stopTimes"].for(s =>
         stopTimes.push({
           "arrival": packArrival(s["arrivalTime"], s["dropOff"]),
@@ -200,7 +200,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
         serviceIntIdOf[sid] = services.length().toUInt32()
         services.push(trip["service"])
       tripServiceId.push(serviceIntIdOf[sid] ?? 0u32)
-      tripIds.push(trip["tripId"])
+      return tripIds.push(trip["tripId"])
     )
   )
 
@@ -230,7 +230,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
     val ts: Transfer[] = []
     (transfers[stopStr] ?? []).for(t =>
       val destId = stopIndexOf[t["destination"]]
-      if destId != null then
+      return if destId != null then
         ts.push({
           "origin": sIdx,
           "destination": destId,
@@ -238,6 +238,8 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
           "startTime": t["startTime"],
           "endTime": t["endTime"]
         })
+      else
+        null
     )
     usefulTransfers[sIdx] = ts
     intInterchange[sIdx] = interchange[stopStr] ?? DEFAULT_INTERCHANGE_TIME

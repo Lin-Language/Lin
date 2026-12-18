@@ -9,7 +9,7 @@ type Neg = { "k": "neg", "id": Int32, "x": Ex }
 type Add = { "k": "add", "id": Int32, "l": Ex | Null, "r": Ex | Null }
 type Ex = Num | Neg | Add
 val build = (d: Int32): Ex =>
-  return if d <= 0 then
+  if d <= 0 then
     {
       "k": "num",
       "id": d,
@@ -29,7 +29,7 @@ val build = (d: Int32): Ex =>
       "r": build(d - 1)
     }
 val sumIds = (e: Ex | Null): Int64 =>
-  return if e == null then
+  if e == null then
     0
   else
     val i = e["id"]

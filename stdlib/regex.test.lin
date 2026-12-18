@@ -8,7 +8,7 @@ import { compile, isMatch, find, findAll, replace, replaceAll, split, matches, M
 // Unwrap a known-valid compile result. The fallback compile(".") always succeeds, so this
 // terminates. Used only for test patterns that are statically known to be valid.
 val unwrapRe = (r: Regex | Error): Regex =>
-  return match r
+  match r
     is Error => unwrapRe(compile("."))
     else => r
 

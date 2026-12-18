@@ -10,7 +10,7 @@ type Ins = Push | Jump | Halt
 type Pt = { "x": Int32, "y": Int32 }
 
 val describe = (i: Ins): Int64 =>
-  return match i
+  match i
     is Push => i["arg"]
     is Jump => 1000i64 + i["target"]
     is Halt => 0i64 - 1i64

@@ -7,7 +7,7 @@ import { toString } from "std/string"
 type Shape = { "a": Int32 } | { "b": Int32 }
 
 val tag = (s: Shape): String =>
-  return match s
+  match s
     is { "a": Int32 } => "a"
     else => "b"
 

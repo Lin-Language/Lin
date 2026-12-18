@@ -11,22 +11,22 @@ import { sqrt, atan2 } from "std/math"
 export type Vec2 = { "x": Float64, "y": Float64 }
 
 export val vec2 = (x: Float64, y: Float64): Vec2 =>
-  return { "x": x, "y": y }
+  { "x": x, "y": y }
 
 export val add = (a: Vec2, b: Vec2): Vec2 =>
-  return { "x": a["x"] + b["x"], "y": a["y"] + b["y"] }
+  { "x": a["x"] + b["x"], "y": a["y"] + b["y"] }
 
 export val sub = (a: Vec2, b: Vec2): Vec2 =>
-  return { "x": a["x"] - b["x"], "y": a["y"] - b["y"] }
+  { "x": a["x"] - b["x"], "y": a["y"] - b["y"] }
 
 export val scale = (v: Vec2, k: Float64): Vec2 =>
-  return { "x": v["x"] * k, "y": v["y"] * k }
+  { "x": v["x"] * k, "y": v["y"] * k }
 
 export val dot = (a: Vec2, b: Vec2): Float64 =>
-  return a["x"] * b["x"] + a["y"] * b["y"]
+  a["x"] * b["x"] + a["y"] * b["y"]
 
 export val magnitude = (v: Vec2): Float64 =>
-  return sqrt(v["x"] * v["x"] + v["y"] * v["y"])
+  sqrt(v["x"] * v["x"] + v["y"] * v["y"])
 
 // Signed angle from `a` to `b` in radians, via the 2D cross product and dot.
 export val angleBetween = (a: Vec2, b: Vec2): Float64 =>
@@ -36,4 +36,4 @@ export val angleBetween = (a: Vec2, b: Vec2): Float64 =>
 // Heading (radians) of the vector pointing from `origin` to `target` — used to orient the agent
 // toward its goal in ai_worker.lin.
 export val heading = (origin: Vec2, target: Vec2): Float64 =>
-  return atan2(target["y"] - origin["y"], target["x"] - origin["x"])
+  atan2(target["y"] - origin["y"], target["x"] - origin["x"])

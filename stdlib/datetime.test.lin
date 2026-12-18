@@ -16,7 +16,7 @@ import { toIsoOffset, toIsoOffsetDateTime, parseIsoOffset, parseIsoOffsetDateTim
 // Helpers: unwrap a `T | Error` in tests, substituting a sentinel on Error so a failed construction
 // produces a visibly-wrong value rather than a type error.
 val unwrapDate = (r: Date | Error): Date =>
-  return match r
+  match r
     is Error =>
       {
         "year": 0,
@@ -26,7 +26,7 @@ val unwrapDate = (r: Date | Error): Date =>
     else => r
 
 val unwrapTime = (r: Time | Error): Time =>
-  return match r
+  match r
     is Error =>
       {
         "hour": 0,
@@ -37,7 +37,7 @@ val unwrapTime = (r: Time | Error): Time =>
     else => r
 
 val unwrapDt = (r: DateTime | Error): DateTime =>
-  return match r
+  match r
     is Error =>
       {
         "year": 0,
@@ -51,7 +51,7 @@ val unwrapDt = (r: DateTime | Error): DateTime =>
     else => r
 
 val unwrapOdt = (r: OffsetDateTime | Error): OffsetDateTime =>
-  return match r
+  match r
     is Error =>
       {
         "year": 0,
@@ -71,7 +71,7 @@ val KNOWN: Int64 = 1705314600000
 // The pre-table `dayOfYear`: the difference between the date's epoch day and Jan 1's, which the
 // month-offset table replaced. Kept here as the oracle for the corpus sweep below.
 val refDayOfYear = (d: Date): Int64 =>
-  return toEpochDay(d) - toEpochDay({
+  toEpochDay(d) - toEpochDay({
     "year": d["year"],
     "month": 1,
     "day": 1
@@ -80,7 +80,7 @@ val refDayOfYear = (d: Date): Int64 =>
 // How many days of `year` the exported `dayOfYear` gets wrong relative to `refDayOfYear` — sweeps
 // every calendar day of the year, so it covers all twelve month boundaries and the leap day.
 val dayOfYearMismatches = (year: Int64): Int64 =>
-  return range(1, 13).reduce(0, (acc, m) =>
+  range(1, 13).reduce(0, (acc, m) =>
     range(1, daysInMonth(year, m) + 1).reduce(acc, (a, day) =>
       val d: Date = {
         "year": year,

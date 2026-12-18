@@ -23,21 +23,21 @@ import foreign "examples/sdl/clib/libmathlib.a"
 // Euclidean distance from the origin to (x, y) — computed in C (mathlib's `magnitude2`, which calls
 // libm `sqrt`). The demos use this to measure how far the ball / agent is from a target.
 export val cMagnitude = (x: Float64, y: Float64): Float64 =>
-  return magnitude2(x, y)
+  magnitude2(x, y)
 
 // Distance between two points, via the C magnitude of their difference.
 export val cDistance = (ax: Float64, ay: Float64, bx: Float64, by: Float64): Float64 =>
-  return magnitude2(bx - ax, by - ay)
+  magnitude2(bx - ax, by - ay)
 
 // Clamp x into [lo, hi] in C.
 export val cClamp = (x: Float64, lo: Float64, hi: Float64): Float64 =>
-  return clampf(x, lo, hi)
+  clampf(x, lo, hi)
 
 export val cSquare = (x: Float64): Float64 =>
-  return square(x)
+  square(x)
 
 export val cAdd = (a: Int32, b: Int32): Int32 =>
-  return add(a, b)
+  add(a, b)
 
 export val cGcd = (a: Int32, b: Int32): Int32 =>
-  return gcd(a, b)
+  gcd(a, b)

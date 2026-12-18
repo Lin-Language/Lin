@@ -3,7 +3,7 @@ import { length } from "std/array"
 import { reduce } from "std/iter"
 
 export val solve = (xs: Int32[]): Int32 | Null =>
-  return if length(xs) == 0 then
+  if length(xs) == 0 then
     null
   else
     xs.reduce(xs[0], (best, x) => if x > best then x else best)

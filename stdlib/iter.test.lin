@@ -26,7 +26,7 @@ val collectStrs = (s: Stream): String[] =>
   return acc
 
 val faulted = (r: Int32[] | Error): Boolean =>
-  return match r
+  match r
     is Error => true
     else => false
 

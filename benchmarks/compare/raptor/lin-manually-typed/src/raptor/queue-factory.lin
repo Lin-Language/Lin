@@ -17,7 +17,7 @@ export type RoutesIndexedByStop = { StopIntId: RouteIntId[] }
 // Create a queue factory from the global stop-routes inverse index and the parallel stopRoutePos array.
 //
 export val createQueueFactory = (stopRoutes: RouteIntId[], stopRoutesBase: Offset[], stopRoutePos: RoutePosition[], numRoutes: Int32): QueueFactory =>
-  return {
+  {
     "stopRoutes": stopRoutes,
     "stopRoutesBase": stopRoutesBase,
     "stopRoutePos": stopRoutePos,

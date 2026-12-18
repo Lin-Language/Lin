@@ -38,25 +38,25 @@ val TAG_STATUS = 4
 // --- Bit helpers (used by the status byte, the duty fields, and the checksum) ---
 // Pack two 4-bit nibbles into one byte: high in bits 7..4, low in bits 3..0.
 export val packNibbles = (high: Int32, low: Int32): Int32 =>
-  return (high << 4) | (low & 0x0F)
+  (high << 4) | (low & 0x0F)
 
 // The high nibble of a byte (bits 7..4).
 export val highNibble = (b: Int32): Int32 =>
-  return b >> 4
+  b >> 4
 
 // The low nibble of a byte (bits 3..0).
 export val lowNibble = (b: Int32): Int32 =>
-  return b & 0x0F
+  b & 0x0F
 
 // A one-byte XOR checksum over a byte list — the frame trailer.
 export val checksum = (bytes: UInt8[]): UInt8 =>
-  return bytes.reduce(0, (acc, b) => acc ^ b)
+  bytes.reduce(0, (acc, b) => acc ^ b)
 
 // --- Frame construction ---
 // The two motor duties packed as a big-endian UInt16 pair (4 bytes total),
 // matching the byte order the wire helpers use elsewhere.
 val motorBytes = (leftDuty: Int32, rightDuty: Int32): Int32[] =>
-  return [
+  [
     (leftDuty >> 8) & 0xFF,
     leftDuty & 0xFF,
     (rightDuty >> 8) & 0xFF,
@@ -96,7 +96,7 @@ val signedByteField = (fields: Field[], tag: Int32): Int32 =>
 
 // Reassemble a big-endian UInt16 from two value bytes at [off, off+1].
 val u16At = (bytes: Int32[], off: Int32): Int32 =>
-  return (bytes[off] << 8) | bytes[off + 1]
+  (bytes[off] << 8) | bytes[off + 1]
 
 // Decode the [leftDuty, rightDuty] pair from tag-2's 4 value bytes.
 val motorsField = (fields: Field[]): [Int32, Int32] =>
@@ -113,7 +113,7 @@ val motorsField = (fields: Field[]): [Int32, Int32] =>
 // A frame whose trailing byte does not match the body's XOR checksum is rejected
 // as an Error rather than silently misread.
 export val decodeTelemetry = (frame: UInt8[]): Telemetry | Error =>
-  return if frame.length() == 0 then
+  if frame.length() == 0 then
     { "type": "error", "message": "empty telemetry frame" }
   else
     val body: UInt8[] = frame.slice(0, frame.length() - 1)

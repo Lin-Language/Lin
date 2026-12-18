@@ -25,19 +25,19 @@ val M = 1000003i64
 val DIV_ZERO = error("division by zero")
 
 val halve = (x: Int64): Int64 | Null =>
-  return if x % 2i64 == 0i64 then
+  if x % 2i64 == 0i64 then
     x / 2i64
   else
     null
 
 val divide = (a: Int64, b: Int64): Int64 | Error =>
-  return if b == 0i64 then
+  if b == 0i64 then
     DIV_ZERO
   else
     a / b
 
 val addOne = (v: Int64 | Error): Int64 | Error =>
-  return match v
+  match v
     is Error => v
     else => v + 1i64
 

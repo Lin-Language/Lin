@@ -6,12 +6,12 @@ import { toString } from "std/string"
 import { for, range } from "std/iter"
 type P = { "x": Int64, "y": Int64 }
 val mk = (i: Int64): P | Null =>
-  return if i % 3 == 0 then
+  if i % 3 == 0 then
     null
   else
     { "x": i, "y": i * 2 }
 val score = (p: P | Null): Int64 =>
-  return match p
+  match p
     is P => p["x"] + p["y"]
     else => 1
 var total: Int64 = 0

@@ -12,7 +12,7 @@ val qs: P[] = []
 val ss: S[] = []
 val ts: S[] = []
 val mkShape = (v: Int64): Shape =>
-  return if v % 2 == 0 then
+  if v % 2 == 0 then
     { "kind": "circle", "r": v }
   else
     {

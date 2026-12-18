@@ -5,4 +5,4 @@ export type Failure = { "type": "failure", "error": String }
 export type Success<T> = { "type": "success", "value": T }
 
 export val fail = (msg: String): Failure =>
-  return { "type": "failure", "error": msg }
+  { "type": "failure", "error": msg }

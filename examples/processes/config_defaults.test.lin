@@ -6,12 +6,10 @@ import { getEnv } from "std/env"
 // below the allowed minimum all fall back to the documented defaults rather than failing.
 // `getEnv` is mocked to return a malformed environment on purpose.
 replace getEnv = (name: String): String | Null =>
-  return if name == "PROCESSES_MAX_PARALLEL" then
+  if name == "PROCESSES_MAX_PARALLEL" then
     "0"
   else if name == "PROCESSES_RETRIES" then
     "not-a-number"
-  else
-    null
 
 val s = suite("config defaults", [
   test("a below-minimum max-parallel falls back to the default", () =>

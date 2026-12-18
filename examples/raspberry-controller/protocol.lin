@@ -15,7 +15,7 @@ import { clamp } from "std/math"
 // then `.clamp(-1.0, 1.0)`. f32FromBe yields a Float32 that widens to Float64
 // for the clamp — exactly the Rust `as f64`.
 export val parsePacket = (buf: UInt8[]): [Float64, Float64] =>
-  return [
+  [
     buf.f32FromBe(0).clamp(-1.0, 1.0),
     buf.f32FromBe(4).clamp(-1.0, 1.0)
   ]
@@ -23,7 +23,7 @@ export val parsePacket = (buf: UInt8[]): [Float64, Float64] =>
 // Encode a [left, right] speed pair into the 8-byte packet. Mirrors the client's
 // `encode`: each speed narrowed to f32, serialized big-endian, concatenated.
 export val encodePacket = (left: Float64, right: Float64): UInt8[] =>
-  return left
+  left
     .toFloat32()
     .f32ToBe()
     .concat(right.toFloat32().f32ToBe())

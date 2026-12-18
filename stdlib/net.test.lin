@@ -37,7 +37,7 @@ val acceptWithRetry = (lis: Int32, tries: Int32): TcpPeer | Null | Error =>
 // concrete `Int32` the socket calls expect. The loopback binds below never fail, so the Error arm
 // is just a type-safe fallthrough that would fail the test's assertions rather than mask a bug.
 val unwrapFd = (r: Int32 | Error): Int32 =>
-  return match r
+  match r
     is Error => -1
     else => r
 // A socket bound by the test itself, with the port it holds.

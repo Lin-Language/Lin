@@ -8,7 +8,7 @@ import { sleep } from "std/time"
 // happy-path pool test can sum results. Defined at module level because a multi-line `match`
 // does not parse inside a parenthesised test lambda (indentation is suppressed in parens).
 val unwrapInt = (r: Int32 | Error): Int32 =>
-  return match r
+  match r
     is Error => 0
     else => r
 

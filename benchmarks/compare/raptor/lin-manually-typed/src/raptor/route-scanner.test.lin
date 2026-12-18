@@ -41,7 +41,7 @@ val notRunning: Service = {
 
 // A single-stop trip departing at `dep`.
 val trip = (id: String, dep: UInt32, svc: Service): Trip =>
-  return {
+  {
     "tripId": id,
     "serviceId": "1",
     "service": svc,

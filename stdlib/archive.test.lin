@@ -18,7 +18,7 @@ val gzPath = "stdlib/fixtures/sample.tar.gz"
 
 // `readText` returns `String | Error`; unwrap the success arm for the assertion.
 val unwrapStr = (r: String | Error): String =>
-  return match r
+  match r
     is Error => "err"
     else => r
 

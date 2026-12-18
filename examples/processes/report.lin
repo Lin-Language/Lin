@@ -12,7 +12,7 @@ import { join } from "std/string"
 export type Summary = { "total": Int32, "passed": Int32, "failed": Int32, "errored": Int32, "ok": Boolean }
 
 val countOutcome = (results: TaskResult[], outcome: Outcome): Int32 =>
-  return results.filter(r => r["outcome"] == outcome).length()
+  results.filter(r => r["outcome"] == outcome).length()
 
 // Tally results: a run is `ok` only if every task passed.
 export val summarize = (results: TaskResult[]): Summary =>
@@ -29,11 +29,11 @@ export val summarize = (results: TaskResult[]): Summary =>
 
 // One status line per task, e.g. "  [pass] build (exit 0)".
 val line = (r: TaskResult): String =>
-  return "  [${r["outcome"]}] ${r["name"]} (exit ${r["status"]})"
+  "  [${r["outcome"]}] ${r["name"]} (exit ${r["status"]})"
 
 // The one-line footer summarizing a run.
 val footerFor = (s: Summary): String =>
-  return if s["ok"] then
+  if s["ok"] then
     "all ${s["total"]} task(s) passed"
   else if s["errored"] > 0 then
     "${s["failed"]} of ${s["total"]} task(s) failed (${s["errored"]} could not launch)"

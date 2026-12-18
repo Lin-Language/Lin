@@ -17,4 +17,4 @@
 //   solve("(")       // false
 
 export val solve = (s: String): Boolean =>
-  return false
+  false

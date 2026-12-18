@@ -13,10 +13,10 @@ export val MATTE = 0.0
 export val GLOWING = 1.0
 
 val vertex = (p: Vec3, n: Vec3, color: Vec3, emissive: Float64): Float64[] =>
-  return [components(p), components(n), components(color), [emissive]].flatten()
+  [components(p), components(n), components(color), [emissive]].flatten()
 
 val triangleWithNormal = (a: Vec3, b: Vec3, c: Vec3, n: Vec3, color: Vec3, emissive: Float64): Mesh =>
-  return [vertex(a, n, color, emissive), vertex(b, n, color, emissive), vertex(c, n, color, emissive)].flatten()
+  [vertex(a, n, color, emissive), vertex(b, n, color, emissive), vertex(c, n, color, emissive)].flatten()
 
 // A triangle whose normal points away from `inside`, a point known to be inside the solid.
 val solidTriangle = (a: Vec3, b: Vec3, c: Vec3, inside: Vec3, color: Vec3, emissive: Float64): Mesh =>
@@ -25,7 +25,7 @@ val solidTriangle = (a: Vec3, b: Vec3, c: Vec3, inside: Vec3, color: Vec3, emiss
   return triangleWithNormal(a, b, c, outward, color, emissive)
 
 val quad = (a: Vec3, b: Vec3, c: Vec3, d: Vec3, n: Vec3, color: Vec3, emissive: Float64): Mesh =>
-  return [triangleWithNormal(a, b, c, n, color, emissive), triangleWithNormal(a, c, d, n, color, emissive)].flatten()
+  [triangleWithNormal(a, b, c, n, color, emissive), triangleWithNormal(a, c, d, n, color, emissive)].flatten()
 
 // A cube face: its outward normal and two in-plane axes (right, up) as seen from outside.
 type Face = { "normal": Vec3, "right": Vec3, "up": Vec3 }
@@ -49,7 +49,7 @@ val CUBE_HALF = 0.5
 
 // Unit cube centred on the origin.
 export val cube = (color: Vec3, emissive: Float64): Mesh =>
-  return FACES.flatMap(f =>
+  FACES.flatMap(f =>
     val centre = scale(f["normal"], CUBE_HALF)
     val right = scale(f["right"], CUBE_HALF)
     val up = scale(f["up"], CUBE_HALF)
@@ -109,7 +109,7 @@ export val craft = (hull: Vec3, nose: Vec3): Mesh =>
   val bottom = vec3(0.0, -0.12, -0.2)
   val inside = vec3(0.0, 0.0, -0.2)
   val panel = (a: Vec3, b: Vec3, c: Vec3, color: Vec3): Mesh =>
-    return solidTriangle(a, b, c, inside, color, MATTE)
+    solidTriangle(a, b, c, inside, color, MATTE)
   return [
     panel(tip, left, top, nose),
     panel(tip, top, right, nose),

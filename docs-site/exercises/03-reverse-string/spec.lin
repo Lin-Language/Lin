@@ -3,7 +3,7 @@ import { range, reduce } from "std/iter"
 import { toString } from "std/string"
 
 export val tests = (solve: (String) => String): Suite =>
-  return suite("03-reverse-string", [
+  suite("03-reverse-string", [
     test("reverses a word", () => [expect(solve("hello")).toBe("olleh")]),
 
     test("empty string stays empty", () => [expect(solve("")).toBe("")]),

@@ -9,22 +9,22 @@ import { length } from "std/array"
 // Return-shape helpers: read each wrapper's success value at its DECLARED type, so a wrong FFI return
 // annotation (e.g. a tagged array returned where a flat `Float64[]` is promised) fails here.
 val strLen = (r: String | Error): Int32 =>
-  return match r
+  match r
     is Error => -1
     else => lengthBytes(r)
 
 val secs = (r: Int64 | Error): Int64 =>
-  return match r
+  match r
     is Error => -1
     else => r + 0
 
 // Is a load-average element a sane reading? The kernel reports multiples of 1/2048, so a real reading is
 // 0 or at least 0.0004; reading a tagged array as a flat Float64[] yields a denormal instead.
 val sane = (x: Float64): Boolean =>
-  return x == 0.0 || (x >= 0.0004 && x < 100000.0)
+  x == 0.0 || (x >= 0.0004 && x < 100000.0)
 
 val loadSane = (r: Float64[] | Error): Boolean =>
-  return match r
+  match r
     is Error => true
     else => sane(r[0]) && sane(r[1]) && sane(r[2])
 
@@ -156,11 +156,11 @@ val s = suite("std/process", [
 // exact machine values, so the suite passes on any host/CI runner regardless of platform.
 // platform() must be one of the documented closed set.
 val knownPlatform = (p: String): Boolean =>
-  return p == "linux" || p == "macos" || p == "windows" || p == "freebsd" || p == "openbsd" || p == "netbsd" || p == "unknown"
+  p == "linux" || p == "macos" || p == "windows" || p == "freebsd" || p == "openbsd" || p == "netbsd" || p == "unknown"
 
 // arch() must be one of the documented closed set.
 val knownArch = (a: String): Boolean =>
-  return a == "x86_64" || a == "aarch64" || a == "arm" || a == "x86" || a == "riscv64" || a == "wasm32" || a == "unknown"
+  a == "x86_64" || a == "aarch64" || a == "arm" || a == "x86" || a == "riscv64" || a == "wasm32" || a == "unknown"
 
 val osSuite = suite("std/process", [
   test("platform returns a value from the known set", () => [

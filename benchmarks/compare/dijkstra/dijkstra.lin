@@ -30,7 +30,7 @@ range(0, N).for(i =>
 // Forward edges i -> i+1 .. i+8 (only those in range consume a random weight),
 // threading the LCG state functionally (TCO -> loop).
 val genFwd = (i: Int32, d: Int32, state: Int64): Int64 =>
-  return if d > 8 then
+  if d > 8 then
     state
   else
     val j = i + d
@@ -44,7 +44,7 @@ val genFwd = (i: Int32, d: Int32, state: Int64): Int64 =>
 
 // With probability 0.3, one extra "skip" edge i -> j (i < j < N).
 val genSkip = (i: Int32, state: Int64): Int64 =>
-  return if i + 1 >= N then
+  if i + 1 >= N then
     state
   else
     val s1 = (state * 16807i64) % 2147483647i64
@@ -60,7 +60,7 @@ val genSkip = (i: Int32, state: Int64): Int64 =>
       s1
 
 val genAll = (i: Int32, state: Int64): Null =>
-  return if i >= N then
+  if i >= N then
     null
   else
     val s = genFwd(i, 1, state)
@@ -83,7 +83,7 @@ set(pqDist, 0, 0)
 var pqLen = 1
 
 val minFrom = (j: Int32, best: Int32): Int32 =>
-  return if j >= pqLen then
+  if j >= pqLen then
     best
   else if pqDist[j] < pqDist[best] then
     minFrom(j + 1, j)
@@ -91,7 +91,7 @@ val minFrom = (j: Int32, best: Int32): Int32 =>
     minFrom(j + 1, best)
 
 val step = (): Null =>
-  return if pqLen > 0 then
+  if pqLen > 0 then
     val minIdx = minFrom(1, 0)
     val u = pqNode[minIdx]
     val last = pqLen - 1
@@ -111,8 +111,6 @@ val step = (): Null =>
           pqLen = pqLen + 1
       )
     step()
-  else
-    null
 step()
 
 var total = 0i64

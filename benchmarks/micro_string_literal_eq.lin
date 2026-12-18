@@ -12,7 +12,7 @@ val kinds: String[] = [
 ]
 
 val code = (k: String): Int64 =>
-  return if k == "num" then
+  if k == "num" then
     1
   else if k == "op" then
     2

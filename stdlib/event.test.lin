@@ -11,7 +11,7 @@ val reset = (): Null =>
 val record = (s: String): Null =>
   push(log, s)
 val logStr = (): String =>
-  return join(log, ",")
+  join(log, ",")
 
 // A small record payload, to show the bus is generic over any `T` (not just scalars).
 type Leg = { "from": String, "to": String }

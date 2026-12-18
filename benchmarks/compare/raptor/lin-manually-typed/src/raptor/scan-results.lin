@@ -49,10 +49,10 @@ export val addRound = (results: ScanResults): Null =>
   val zero: Time = 0
   results["k"] = results["k"] + 1
   results["kArrivals"].push(arrayAllocateFilled(results["numStops"], zero))
-  results["marked"] = []
+  return results["marked"] = []
 
 export val previousArrival = (results: ScanResults, stopPi: StopIndex): Time =>
-  return results["kArrivals"][results["k"] - 1][stopPi]
+  results["kArrivals"][results["k"] - 1][stopPi]
 
 // Record a stop as improved this round, exactly once. The round's dense array is 0 until a stop
 // is first written, so a 0 there means "not yet marked this round" (arrival times are always > 0).
@@ -70,7 +70,7 @@ export val setTrip = (results: ScanResults, stopPi: StopIndex, time: Time, route
   results["kArrivals"][k][stopPi] = time
   results["bestArrivals"][stopPi] = time
   results["kConnections"][stopPi] = results["kConnections"][stopPi] ?? {}
-  results["kConnections"][stopPi][k] = [routeId, tripIndex, startIndex, endIndex]
+  return results["kConnections"][stopPi][k] = [routeId, tripIndex, startIndex, endIndex]
 
 // The caller (scanTransfers) already interned the destination stop to an int.
 export val setTransfer = (results: ScanResults, stopPi: StopIndex, transfer: Transfer, time: Time): Null =>
@@ -80,13 +80,13 @@ export val setTransfer = (results: ScanResults, stopPi: StopIndex, transfer: Tra
   results["kArrivals"][k][stopPi] = time
   results["bestArrivals"][stopPi] = time
   results["kConnections"][stopPi] = results["kConnections"][stopPi] ?? {}
-  results["kConnections"][stopPi][k] = transfer
+  return results["kConnections"][stopPi][k] = transfer
 
 export val bestArrival = (results: ScanResults, stopPi: StopIndex): Time =>
-  return results["bestArrivals"][stopPi]
+  results["bestArrivals"][stopPi]
 
 export val getMarkedStops = (results: ScanResults): StopIndex[] =>
-  return results["marked"]
+  results["marked"]
 
 export val finalize = (results: ScanResults): [ConnectionIndex, Arrivals] =>
-  return [results["kConnections"], results["bestArrivals"]]
+  [results["kConnections"], results["bestArrivals"]]

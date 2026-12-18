@@ -61,12 +61,12 @@ export val HUD_PIP_Y = HUD_MARGIN + HUD_PIP / 2.0
 
 // The horizontal pixel centre of the `i`th life pip, counting from the left edge.
 export val lifePipX = (i: Int64): Float64 =>
-  return HUD_MARGIN + i * HUD_LIFE_SPACING + HUD_PIP / 2.0
+  HUD_MARGIN + i * HUD_LIFE_SPACING + HUD_PIP / 2.0
 
 // The horizontal pixel centre of the `i`th point pip, counting from the right edge of a screen
 // `width` pixels wide.
 export val pointPipX = (width: Float64, i: Int64): Float64 =>
-  return width - HUD_MARGIN - i * HUD_POINT_SPACING - HUD_PIP / 2.0
+  width - HUD_MARGIN - i * HUD_POINT_SPACING - HUD_PIP / 2.0
 
 export type Meshes = { "ground": Int32, "wall": Int32, "orb": Int32, "drifter": Int32, "craft": Int32, "craftHurt": Int32, "life": Int32, "point": Int32 }
 
@@ -108,7 +108,7 @@ export val viewProjection = (g: Game, aspect: Float64): Mat4 =>
 
 // Where the craft's body is drawn.
 export val craftCentre = (g: Game): Vec3 =>
-  return add(g["ship"]["pos"], vec3(0.0, CRAFT_HEIGHT, 0.0))
+  add(g["ship"]["pos"], vec3(0.0, CRAFT_HEIGHT, 0.0))
 
 val drawModel = (r: Renderer, viewProj: Mat4, mesh: Int32, model: Mat4): Null =>
   draw(r, mesh, mul(viewProj, model), model)

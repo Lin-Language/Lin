@@ -41,7 +41,7 @@ export type TcpPeer = { "fd": Int32, "addr": String, "port": Int32 }
 // @param port  the local port to bind (0 to let the OS choose).
 // @returns the socket file descriptor, or an `Error` if the bind failed.
 export val udpBind = (port: Int32): Int32 | Error =>
-  return lin_udp_bind(port)
+  lin_udp_bind(port)
 
 // Receive a UDP datagram into `buf` (sender address discarded).
 // @param fd   the socket descriptor from `udpBind`.
@@ -50,7 +50,7 @@ export val udpBind = (port: Int32): Int32 | Error =>
 //   `udpSetNonblocking(fd, true)`, a receive with no data pending returns `Null` instead of
 //   blocking, so a poll loop can `match` on `Null` for "nothing yet".
 export val udpRecv = (fd: Int32, buf: UInt8[]): Int32 | Null | Error =>
-  return lin_udp_recv(fd, buf)
+  lin_udp_recv(fd, buf)
 
 // Receive a UDP datagram into `buf`, keeping the sender's address.
 // @param fd   the socket descriptor from `udpBind`.
@@ -62,7 +62,7 @@ export val udpRecv = (fd: Int32, buf: UInt8[]): Int32 | Null | Error =>
 // @example val buf: UInt8[] = [0, 0, 0, 0, 0, 0, 0, 0]
 // @example val res = udpRecvFrom(sock, buf)   // res["len"] == 3, res["addr"] == "127.0.0.1"
 export val udpRecvFrom = (fd: Int32, buf: UInt8[]): Datagram | Null | Error =>
-  return lin_udp_recv_from(fd, buf)
+  lin_udp_recv_from(fd, buf)
 
 // Send the bytes in `buf` as a UDP datagram to `addr:port`.
 // @param fd    the socket descriptor from `udpBind`.
@@ -71,27 +71,27 @@ export val udpRecvFrom = (fd: Int32, buf: UInt8[]): Datagram | Null | Error =>
 // @param buf   the bytes to send.
 // @returns the number of bytes sent, or an `Error` on failure.
 export val udpSendTo = (fd: Int32, addr: String, port: Int32, buf: UInt8[]): Int32 | Error =>
-  return lin_udp_send_to(fd, addr, port, buf)
+  lin_udp_send_to(fd, addr, port, buf)
 
 // Set or clear non-blocking mode on a UDP socket.
 // @param fd  the socket descriptor.
 // @param on  `true` for non-blocking, `false` for blocking.
 // @returns `Null` on success, or an `Error` on failure.
 export val udpSetNonblocking = (fd: Int32, on: Boolean): Null | Error =>
-  return if on then lin_udp_set_nonblocking(fd, 1) else lin_udp_set_nonblocking(fd, 0)
+  if on then lin_udp_set_nonblocking(fd, 1) else lin_udp_set_nonblocking(fd, 0)
 
 // Close a UDP socket.
 // @param fd  the socket descriptor to close.
 // @returns `Null` (always succeeds).
 export val udpClose = (fd: Int32): Null =>
-  return lin_udp_close(fd)
+  lin_udp_close(fd)
 
 // --- TCP ---
 // Listen for TCP connections on `port` on all interfaces.
 // @param port  the local port to listen on.
 // @returns the listening socket descriptor, or an `Error` if the listen failed.
 export val tcpListen = (port: Int32): Int32 | Error =>
-  return lin_tcp_listen(port)
+  lin_tcp_listen(port)
 
 // Accept the next pending connection on a listening socket (blocks until one arrives, unless the
 // listener is non-blocking).
@@ -104,7 +104,7 @@ export val tcpListen = (port: Int32): Int32 | Error =>
 // @example val n = tcpRecv(client, buf)
 // @example tcpSend(client, slice(buf, 0, n))  // echo it back (slice from std/array)
 export val tcpAccept = (fd: Int32): TcpPeer | Null | Error =>
-  return lin_tcp_accept(fd)
+  lin_tcp_accept(fd)
 
 // Open a TCP connection to `host:port`.
 // @param host  the destination host/IP.
@@ -116,7 +116,7 @@ export val tcpAccept = (fd: Int32): TcpPeer | Null | Error =>
 // @example val n = tcpRecv(fd, buf)       // bytes read; 0 = peer closed
 // @example tcpClose(fd)
 export val tcpConnect = (host: String, port: Int32): Int32 | Error =>
-  return lin_tcp_connect(host, port)
+  lin_tcp_connect(host, port)
 
 // Receive bytes from a connected TCP socket into `buf`.
 // @param fd   the connected socket descriptor.
@@ -124,30 +124,30 @@ export val tcpConnect = (host: String, port: Int32): Int32 | Error =>
 // @returns the number of bytes received (0 at EOF), `Null` if non-blocking and nothing is pending,
 //   or an `Error` on failure.
 export val tcpRecv = (fd: Int32, buf: UInt8[]): Int32 | Null | Error =>
-  return lin_tcp_recv(fd, buf)
+  lin_tcp_recv(fd, buf)
 
 // Send the bytes in `buf` over a connected TCP socket.
 // @param fd   the connected socket descriptor.
 // @param buf  the bytes to send.
 // @returns the number of bytes sent, or an `Error` on failure.
 export val tcpSend = (fd: Int32, buf: UInt8[]): Int32 | Error =>
-  return lin_tcp_send(fd, buf)
+  lin_tcp_send(fd, buf)
 
 // Set or clear non-blocking mode on a TCP socket.
 // @param fd  the socket descriptor.
 // @param on  `true` for non-blocking, `false` for blocking.
 // @returns `Null` on success, or an `Error` on failure.
 export val tcpSetNonblocking = (fd: Int32, on: Boolean): Null | Error =>
-  return if on then lin_tcp_set_nonblocking(fd, 1) else lin_tcp_set_nonblocking(fd, 0)
+  if on then lin_tcp_set_nonblocking(fd, 1) else lin_tcp_set_nonblocking(fd, 0)
 
 // Close a TCP socket.
 // @param fd  the socket descriptor to close.
 // @returns `Null` (always succeeds).
 export val tcpClose = (fd: Int32): Null =>
-  return lin_tcp_close(fd)
+  lin_tcp_close(fd)
 
 // Wrap a connected TCP socket as a lazy byte stream.
 // @param fd  the connected socket descriptor.
 // @returns a `Stream<UInt8[]>` that pulls from the socket until EOF; closing the stream closes the socket.
 export val tcpStream = (fd: Int32): Stream<UInt8[]> =>
-  return lin_net_tcp_stream(fd)
+  lin_net_tcp_stream(fd)

@@ -19,7 +19,7 @@ import { dirname, stem, join as pathJoin } from "std/path"
 
 // Split one member's body into its non-blank, trimmed CSV rows.
 val rowsOf = (body: String): String[] =>
-  return body
+  body
     .splitLines()
     .map(line => line.trim())
     .filter(line => line.length() > 0)
@@ -74,7 +74,7 @@ export val rowsFromFile = (path: String): String[] =>
 // Where a cleaned copy of `inPath` should be written: same directory, "<stem>.clean.csv".
 // Uses std/path so the derivation is platform-correct rather than string-concatenated.
 export val cleanedPath = (inPath: String): String =>
-  return pathJoin([inPath.dirname(), "${inPath.stem()}.clean.csv"])
+  pathJoin([inPath.dirname(), "${inPath.stem()}.clean.csv"])
 
 // Normalise a CSV file lazily, file-to-file, holding at most one line in memory at a
 // time: read `inPath` as a line Stream, drop blank lines, trim each row, and write the

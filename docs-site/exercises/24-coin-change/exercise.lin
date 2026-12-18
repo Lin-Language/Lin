@@ -14,4 +14,4 @@
 //   solve([1,5,10,25], 30)    // 2   (25+5)
 
 export val solve = (coins: Int32[], amount: Int32): Int32 =>
-  return -1
+  -1

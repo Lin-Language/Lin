@@ -12,7 +12,7 @@ val sumNumbers = (xs: Number[]): Number => xs.sum()
 val productNumbers = (xs: Number[]): Number => xs.product()
 
 val sortKeyOrError = (s: String): Int32 | Error =>
-  return if s == "bad" then { "type": "error", "message": "bad" } else length(s)
+  if s == "bad" then { "type": "error", "message": "bad" } else length(s)
 
 val frozenRecords: UniqueRec[] = frozen([
   { "name": "a", "score": 1 },

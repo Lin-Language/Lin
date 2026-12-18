@@ -12,7 +12,7 @@ import { roadGraph } from "./fixtures"
 // readJson dispatches on the path: a known file yields the graph, anything else an
 // error object (the "file missing / bad JSON" case solve must surface).
 replace readJson = (path: String): AnyVal =>
-  return if path == "graph.json" then
+  if path == "graph.json" then
     roadGraph
   else
     { "type": "error", "message": "no such file: ${path}" }

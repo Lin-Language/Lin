@@ -10,13 +10,13 @@ import { testConfig as config, makeReq } from "./fixtures"
 // render is covered in template.test.lin). `solve` is mocked so the /route
 // handler's ok / no-path / error branches are deterministic and disk-free.
 replace render = (path: String, data: {}): String | Error =>
-  return if data["title"] == "Broken" then
+  if data["title"] == "Broken" then
     { "type": "error", "message": "template missing" }
   else
     renderWith("<!DOCTYPE html><title>{{ title }}</title><h1>{{ heading }}</h1>", data)
 
 replace solve = (graphPath: String, from: String, to: String): SolveResult =>
-  return if to == "Z" then
+  if to == "Z" then
     { "type": "no-path" }
   else if to == "boom" then
     { "type": "error", "message": "graph file unreadable" }

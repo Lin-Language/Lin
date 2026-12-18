@@ -15,4 +15,4 @@
 //   solve([1,2,3])                     // 0
 
 export val solve = (heights: Int32[]): Int32 =>
-  return 0
+  0

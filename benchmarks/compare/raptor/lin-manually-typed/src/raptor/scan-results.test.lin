@@ -11,10 +11,10 @@ import { StopTimes } from "./raptor-algorithm"
 val numStops = 5 // enough for stop indices 0..4
 
 val freshResults = () =>
-  return createScanResults(numStops, {})
+  createScanResults(numStops, {})
 
 val freshResultsWithOrigins = (origins: StopTimes) =>
-  return createScanResults(numStops, origins)
+  createScanResults(numStops, origins)
 
 val s = suite("raptor/scan-results", [
   test("createScanResults seeds the round counter", () =>

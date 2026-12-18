@@ -9,7 +9,7 @@ type Num = { "k": "num", "v": Int64 }
 type Add = { "k": "add", "l": Expr, "r": Expr }
 type Expr = Num | Add
 val build = (d: Int32): Expr =>
-  return if d == 0 then
+  if d == 0 then
     { "k": "num", "v": 1 }
   else
     {
@@ -18,7 +18,7 @@ val build = (d: Int32): Expr =>
       "r": build(d - 1)
     }
 val sumOpt = (e: Expr | Null): Int64 =>
-  return match e
+  match e
     is Num => e["v"]
     is Add => sumOpt(e["l"]) + sumOpt(e["r"])
     else => 0

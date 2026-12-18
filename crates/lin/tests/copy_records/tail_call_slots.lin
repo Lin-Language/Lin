@@ -6,19 +6,19 @@ type P = { "x": Int64, "y": Int64 }
 val opaque = (n: Int64): Int64 => if n > 100i64 then opaque(n - 1i64) else n
 
 val rotate = (n: Int64, a: P, b: P): Int64 =>
-  return if n == 0i64 then
+  if n == 0i64 then
     a["x"] * 1000i64 + b["x"]
   else
     rotate(n - 1i64, b, { "x": b["x"] + 1i64, "y": a["y"] })
 
 val swap = (n: Int64, a: P, b: P): Int64 =>
-  return if n == 0i64 then
+  if n == 0i64 then
     a["x"] * 1000i64 + b["x"]
   else
     swap(n - 1i64, b, a)
 
 val late = (n: Int64, a: P, acc: Int64): Int64 =>
-  return if n == 0i64 then
+  if n == 0i64 then
     acc
   else
     val m: P = { "x": a["x"] + 1i64, "y": a["y"] + 2i64 }

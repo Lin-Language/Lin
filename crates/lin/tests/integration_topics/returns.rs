@@ -336,14 +336,84 @@ print(toString(f(1)))
 }
 
 #[test]
-fn test_return_in_an_expression_body_is_an_error() {
+fn test_return_single_expression_on_its_own_lines_returns_implicitly() {
+    let out = run(&prog(
+        r#"
+val d = (x: Int32) =>
+  x * 2
+val g = (n: Int32): String =>
+  match n
+    is 1 => "one"
+    is 2 =>
+      val y = "tw"
+      "${y}o"
+    else => "many"
+val pick = (c: Boolean): String =>
+  // leading comment
+  if c then
+    val a = "yes"
+    a
+  else
+    "no" // trailing comment
+val chain = (xs: Int32[]) =>
+  xs
+    .map(x => x + 1)
+    .filter(x => x > 2)
+val obj = (x: Int32) =>
+  { "a": x, "b": 2 }
+print(toString(d(3)))
+print(g(1))
+print(g(2))
+print(g(3))
+print(pick(true))
+print(pick(false))
+print(toString(chain([1, 2, 3])))
+print(toString(obj(1)))
+"#,
+    ));
+    assert_eq!(out, ["6", "one", "two", "many", "yes", "no", "[3, 4]", "{\"a\": 1, \"b\": 2}"]);
+}
+
+#[test]
+fn test_return_single_expression_body_may_return_early_from_a_branch() {
+    let out = run(&prog(
+        r#"
+val k = (c: Boolean): Int32 =>
+  if c then return 1 else 2
+val m = (c: Boolean) =>
+  if c then return 1
+val only = (x: Int32): Int32 =>
+  return x + 1
+val inline = (c: Boolean) => if c then return "a" else "b"
+val viaMap = [1, 2].map(x => if x > 1 then return 9 else x)
+print(toString(k(true)))
+print(toString(k(false)))
+print(toString(m(true)))
+print(toString(m(false)))
+print(toString(only(1)))
+print(inline(false))
+print(toString(viaMap))
+"#,
+    ));
+    assert_eq!(out, ["1", "2", "1", "null", "2", "b", "[1, 9]"]);
+}
+
+#[test]
+fn test_return_a_second_statement_needs_return_even_in_a_short_body() {
     let err = run_expect_err(&prog(
         r#"
-val f = (n: Int32) => if n > 0 then return 1 else 2
+val f = (x: Int32): Int32 =>
+  val y = x * 2
+  y
 print(toString(f(1)))
 "#,
     ));
-    assert!(err.contains("single-expression function body"), "{err}");
+    assert!(err.contains("missing `return`"), "{err}");
+}
+
+#[test]
+fn test_return_is_still_not_allowed_as_an_operand_in_a_single_expression_body() {
+    rejects("val f = (n: Int32) => 1 + return n\nprint(\"x\")\n", "only allowed as a statement");
 }
 
 #[test]

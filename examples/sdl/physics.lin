@@ -8,7 +8,7 @@ import { Vec2, vec2 } from "./vector"
 export type Ball = { "pos": Vec2, "vel": Vec2 }
 
 export val ball = (pos: Vec2, vel: Vec2): Ball =>
-  return { "pos": pos, "vel": vel }
+  { "pos": pos, "vel": vel }
 
 // One axis of motion: a position and its velocity.
 export type Axis = { "pos": Float64, "vel": Float64 }

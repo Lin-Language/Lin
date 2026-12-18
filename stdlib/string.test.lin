@@ -4,12 +4,12 @@ import { map, range, for } from "std/iter"
 import { length, push } from "std/array"
 
 val utf8Len = (r: String | Error): Int32 =>
-  return match r
+  match r
     is Error => -1
     else => lengthBytes(r)
 
 val utf8Upper = (r: String | Error): String =>
-  return match r
+  match r
     is Error => "ERR"
     else => toUpper(r)
 

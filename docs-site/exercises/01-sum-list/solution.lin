@@ -2,4 +2,4 @@
 import { reduce } from "std/iter"
 
 export val solve = (xs: Int32[]): Int32 =>
-  return xs.reduce(0, (acc, x) => acc + x)
+  xs.reduce(0, (acc, x) => acc + x)

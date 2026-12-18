@@ -25,7 +25,7 @@ import foreign "lin-runtime"
 //   error.
 // @example renderWith("<h1>{{ t }}</h1>", { "t": "Hi" })  // "<h1>Hi</h1>"
 export val renderWith = (template: String, data: {}): String | Error =>
-  return lin_template_render(template, data)
+  lin_template_render(template, data)
 
 // Read a template from `path` and render it, with full layout support: the template may
 // `{% extends "base.jinja" %}` and fill `{% block %}`s, or pull in partials via
@@ -36,4 +36,4 @@ export val renderWith = (template: String, data: {}): String | Error =>
 // @returns the rendered `String`, or an `Error` object `{ type, message }` on a missing file or a
 //   syntax/render error (discriminated via `is Error`).
 export val render = (path: String, data: {}): String | Error =>
-  return lin_template_render_path(path, data)
+  lin_template_render_path(path, data)

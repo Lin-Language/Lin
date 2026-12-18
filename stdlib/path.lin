@@ -22,13 +22,13 @@ import foreign "lin-runtime"
 // @param p  the path.
 // @returns the basename, e.g. `basename("/a/b/c.txt")` is `"c.txt"`.
 export val basename = (p: String): String =>
-  return lin_path_basename(p)
+  lin_path_basename(p)
 
 // The parent-directory portion of a path.
 // @param p  the path.
 // @returns the dirname, e.g. `dirname("/a/b/c.txt")` is `"/a/b"`.
 export val dirname = (p: String): String =>
-  return lin_path_dirname(p)
+  lin_path_dirname(p)
 
 // The file extension of a path, including the leading dot.
 // @param p  the path.
@@ -36,7 +36,7 @@ export val dirname = (p: String): String =>
 // @example extname("archive.tar.gz")  // ".gz"
 // @example extname("README")          // ""
 export val extname = (p: String): String =>
-  return lin_path_extname(p)
+  lin_path_extname(p)
 
 // The basename of a path with its extension removed.
 // @param p  the path.
@@ -44,13 +44,13 @@ export val extname = (p: String): String =>
 // @example stem("main.lin")        // "main"
 // @example stem("archive.tar.gz")  // "archive.tar"
 export val stem = (p: String): String =>
-  return lin_path_stem(p)
+  lin_path_stem(p)
 
 // Whether a path is absolute.
 // @param p  the path.
 // @returns `true` if `p` is absolute, `false` if relative.
 export val isAbsolute = (p: String): Boolean =>
-  return lin_path_is_absolute(p)
+  lin_path_is_absolute(p)
 
 // Collapse `.`/`..` segments and redundant separators in a path (lexical, no filesystem access).
 // @param p  the path.
@@ -58,13 +58,13 @@ export val isAbsolute = (p: String): Boolean =>
 // @example normalize("a/b/../c")  // "a/c"
 // @example normalize("/a/./b/c")  // "/a/b/c"
 export val normalize = (p: String): String =>
-  return lin_path_normalize(p)
+  lin_path_normalize(p)
 
 // Resolve a path to an absolute path against the current working directory.
 // @param p  the path.
 // @returns the absolute resolved path.
 export val resolve = (p: String): String =>
-  return lin_path_resolve(p)
+  lin_path_resolve(p)
 
 // Join path components with the platform separator and normalize the result.
 // @param parts  the path components, in order.
@@ -86,10 +86,10 @@ export val join = (parts: String[]): String =>
 // @param p  the path.
 // @returns an array of the path segments.
 export val split = (p: String): String[] =>
-  return lin_string_split(p, "/")
+  lin_string_split(p, "/")
 
 // The path of `to` relative to a base path.
 // @param to  the target path.
 // @returns the relative path (currently returns `to` unchanged).
 export val relative = (_: String, to: String): String =>
-  return to
+  to

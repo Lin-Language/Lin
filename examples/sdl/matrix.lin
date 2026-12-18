@@ -6,10 +6,10 @@ import { sin, cos } from "std/math"
 import { Vec2, vec2 } from "./vector"
 
 export val mat3Get = (m: Float64[], i: Int32, j: Int32): Float64 =>
-  return m[i * 3 + j]
+  m[i * 3 + j]
 
 export val mat3 = (a: Float64, b: Float64, c: Float64, d: Float64, e: Float64, f: Float64, g: Float64, h: Float64, k: Float64): Float64[] =>
-  return [
+  [
     a,
     b,
     c,
@@ -22,7 +22,7 @@ export val mat3 = (a: Float64, b: Float64, c: Float64, d: Float64, e: Float64, f
   ]
 
 export val matMul = (a: Float64[], b: Float64[]): Float64[] =>
-  return mat3(
+  mat3(
     mat3Get(a, 0, 0) * mat3Get(b, 0, 0) + mat3Get(a, 0, 1) * mat3Get(b, 1, 0) + mat3Get(a, 0, 2) * mat3Get(b, 2, 0),
     mat3Get(a, 0, 0) * mat3Get(b, 0, 1) + mat3Get(a, 0, 1) * mat3Get(b, 1, 1) + mat3Get(a, 0, 2) * mat3Get(b, 2, 1),
     mat3Get(a, 0, 0) * mat3Get(b, 0, 2) + mat3Get(a, 0, 1) * mat3Get(b, 1, 2) + mat3Get(a, 0, 2) * mat3Get(b, 2, 2),
@@ -44,7 +44,7 @@ export val rotation2D = (theta: Float64): Float64[] =>
 // Map a Vec2 through the (homogeneous) matrix, returning a Vec2. The point's implicit w is 1, so
 // the third column acts as a translation.
 export val applyToVec = (mat: Float64[], v: Vec2): Vec2 =>
-  return vec2(
+  vec2(
     mat3Get(mat, 0, 0) * v["x"] + mat3Get(mat, 0, 1) * v["y"] + mat3Get(mat, 0, 2),
     mat3Get(mat, 1, 0) * v["x"] + mat3Get(mat, 1, 1) * v["y"] + mat3Get(mat, 1, 2)
   )

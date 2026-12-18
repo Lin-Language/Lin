@@ -2,7 +2,7 @@ import { expect, toBe, test, suite, Suite } from "std/test"
 import { range, map, reduce } from "std/iter"
 
 export val tests = (solve: (Int32[]) => Int32): Suite =>
-  return suite("01-sum-list", [
+  suite("01-sum-list", [
     test("sums a normal list", () => [expect(solve([1, 2, 3, 4])).toBe(10)]),
 
     test("empty list returns 0", () => [expect(solve([])).toBe(0)]),

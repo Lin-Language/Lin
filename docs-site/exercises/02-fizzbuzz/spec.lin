@@ -3,7 +3,7 @@ import { range, map, filter } from "std/iter"
 import { length } from "std/array"
 
 export val tests = (solve: (Int32) => String[]): Suite =>
-  return suite("02-fizzbuzz", [
+  suite("02-fizzbuzz", [
     test("n=5 produces first five entries", () =>
       [expect(solve(5)).toBe(["1", "2", "Fizz", "4", "Buzz"])]
     ),

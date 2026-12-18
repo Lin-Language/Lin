@@ -33,7 +33,7 @@ val boolEnv = (name: String): Boolean =>
 // Build the runner config from the environment. Defaults suit a developer machine:
 // 4-way parallelism, 2 retries, not CI.
 export val loadConfig = (): Config =>
-  return {
+  {
     "maxParallel": intEnv("PROCESSES_MAX_PARALLEL", 4, 1),
     "retries": intEnv("PROCESSES_RETRIES", 2, 0),
     "ci": boolEnv("CI")

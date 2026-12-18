@@ -23,7 +23,7 @@ export type RaptorAlgorithm = { "timetable": Timetable, "queueFactory": QueueFac
 // Implementation of the Raptor journey planning algorithm
 //
 export val createRaptorAlgorithm = (timetable: Timetable, queueFactory: QueueFactory, routeScannerFactory: RouteScannerFactory) =>
-  return {
+  {
     "timetable": timetable,
     "queueFactory": queueFactory,
     "routeScannerFactory": routeScannerFactory

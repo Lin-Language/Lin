@@ -10,7 +10,7 @@ type Add = { "kind": "add", "left": Expr, "right": Expr }
 type Expr = Num | Add
 
 val maybeShape = (i: Int32): Shape | Null =>
-  return if i % 3 == 0 then
+  if i % 3 == 0 then
     null
   else if i % 3 == 1 then
     { "kind": "circle", "r": 1.5 }
@@ -18,23 +18,23 @@ val maybeShape = (i: Int32): Shape | Null =>
     { "kind": "square", "side": 2.0 }
 
 val area = (s: Shape): Float64 =>
-  return match s
+  match s
     is Circle => s["r"] * 2.0
     is Square => s["side"] * s["side"]
 
 val describe = (s: Shape | Null): String =>
-  return match s
+  match s
     is Null => "none"
     is Circle => "circle ${toString(s["r"])}"
     is Square => "square ${toString(s["side"])}"
 
 val areaOrZero = (s: Shape | Null): Float64 =>
-  return match s
+  match s
     is Null => 0.0
     else => area(s)
 
 val maybeExpr = (i: Int32): Expr | Null =>
-  return if i % 3 == 0 then
+  if i % 3 == 0 then
     null
   else if i % 3 == 1 then
     { "kind": "num", "value": i }
@@ -46,12 +46,12 @@ val maybeExpr = (i: Int32): Expr | Null =>
     }
 
 val eval = (e: Expr): Int32 =>
-  return match e
+  match e
     is Num => e["value"]
     is Add => eval(e["left"]) + eval(e["right"])
 
 val evalOrNeg = (e: Expr | Null): Int32 =>
-  return match e
+  match e
     is Null => -1
     else => eval(e)
 

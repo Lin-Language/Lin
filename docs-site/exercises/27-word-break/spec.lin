@@ -2,7 +2,7 @@ import { expect, toBe, test, suite, Suite } from "std/test"
 import { range, map, reduce } from "std/iter"
 
 export val tests = (solve: (String, String[]) => Boolean): Suite =>
-  return suite("27-word-break", [
+  suite("27-word-break", [
     test("leetcode with leet+code", () => [
       expect(solve("leetcode", ["leet", "code"])).toBe(true)
     ]),

@@ -23,7 +23,7 @@ export val getIndex = (req: Request, config: Config): Response =>
 
 // GET /api/status — a JSON health/status payload including the service name.
 export val getStatus = (req: Request, config: Config): Response =>
-  return json(200, {
+  json(200, {
     "status": "ok",
     "uptime": 0,
     "name": config["name"],

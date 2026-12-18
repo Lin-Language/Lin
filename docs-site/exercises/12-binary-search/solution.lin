@@ -16,4 +16,4 @@ val find = (xs: Int32[], target: Int32, i: Int32, j: Int32): Int32 =>
     find(xs, target, i, midIndex)
 
 export val solve = (xs: Int32[], target: Int32): Int32 =>
-  return find(xs, target, 0, xs.length())
+  find(xs, target, 0, xs.length())

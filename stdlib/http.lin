@@ -36,7 +36,7 @@ export type HttpOptions = { "method": String | Null, "headers": { String: String
 // @returns an `HttpResponse`, or an `Error` (`{ "type":"error", ... }`) if the request fails.
 // @example val result = fetch("https://example.com/ping")   // then result["status"]
 export val fetch = (url: String): HttpResponse | Error =>
-  return lin_http_fetch(url)
+  lin_http_fetch(url)
 
 // Issue a request to `url` with a custom method/headers/body.
 // Every entry in `headers` is sent as a request header. String values are sent unchanged and
@@ -51,7 +51,7 @@ export val fetch = (url: String): HttpResponse | Error =>
 //          that differ only in case.
 // @example fetchWith("https://api.example.com/items", { "method": "DELETE" })
 export val fetchWith = (url: String, options: HttpOptions): HttpResponse | Error =>
-  return lin_http_fetch_with(url, options)
+  lin_http_fetch_with(url, options)
 
 // GET `url` and parse the response body as JSON.
 // @param url  the URL to fetch.
@@ -68,7 +68,7 @@ export val fetchJson = (url: String): AnyVal | Error =>
 // @returns an `HttpResponse`, or an `Error` if the request fails.
 // @example postJson("https://api.example.com/users", { "name": "Alice" })
 export val postJson = (url: String, body: AnyVal): HttpResponse | Error =>
-  return lin_http_fetch_with(url, {
+  lin_http_fetch_with(url, {
     "method": "POST",
     "headers": { "Content-Type": "application/json" },
     "body": lin_to_string(body)
@@ -79,7 +79,7 @@ export val postJson = (url: String, body: AnyVal): HttpResponse | Error =>
 // @param data  any JSON-serialisable value; becomes the response body.
 // @returns the `HttpResponse`.
 export val json = (status: Int32, data: AnyVal): HttpResponse =>
-  return {
+  {
     "status": status,
     "headers": { "Content-Type": "application/json" },
     "body": lin_to_string(data)
@@ -90,7 +90,7 @@ export val json = (status: Int32, data: AnyVal): HttpResponse =>
 // @param body  the plain-text body.
 // @returns the `HttpResponse`.
 export val text = (status: Int32, body: String): HttpResponse =>
-  return {
+  {
     "status": status,
     "headers": { "Content-Type": "text/plain; charset=utf-8" },
     "body": body
@@ -100,7 +100,7 @@ export val text = (status: Int32, body: String): HttpResponse =>
 // @param location  the URL to redirect to (sent in the `Location` header).
 // @returns the `HttpResponse`.
 export val redirect = (location: String): HttpResponse =>
-  return {
+  {
     "status": 302,
     "headers": { "Location": location },
     "body": ""
@@ -117,7 +117,7 @@ export val notFound: HttpResponse = {
 // @param message  the error text to return as the body.
 // @returns the `HttpResponse`.
 export val badRequest = (message: String): HttpResponse =>
-  return {
+  {
     "status": 400,
     "headers": {},
     "body": message
@@ -127,7 +127,7 @@ export val badRequest = (message: String): HttpResponse =>
 // @param req  the `HttpRequest`, or any record with a String `body` field (that field is parsed).
 // @returns the parsed JSON value, or an `Error` if the body is not valid JSON.
 export val parseBody = (req: { "body": String }): AnyVal | Error =>
-  return lin_parse_json(req["body"])
+  lin_parse_json(req["body"])
 
 // The path parameters `matchPath` captures, by name.
 export type PathParams = { String: String }
@@ -138,7 +138,7 @@ export type PathParams = { String: String }
 // @returns the captured params by name if the path matches (`{}` for a paramless match), or `null`.
 // @example matchPath("/users/42", "/users/:id")   // { "id": "42" }
 export val matchPath = (path: String, pattern: String): PathParams | Null =>
-  return lin_server_path_match(pattern, path)
+  lin_server_path_match(pattern, path)
 
 // Start a blocking HTTP server on `port`, dispatching each request to `handler`.
 // @param handler  a function `(HttpRequest) -> HttpResponse`.
@@ -146,7 +146,7 @@ export val matchPath = (path: String, pattern: String): PathParams | Null =>
 // @returns never returns under normal operation (runs the accept loop).
 // @example handler.serve(3000)   // handler = req => match req["path"] is "/ping" => text(200, "pong") else => notFound
 export val serve = (handler: (HttpRequest) => HttpResponse, port: Int32): Null =>
-  return lin_serve(handler, port)
+  lin_serve(handler, port)
 
 // ===== URL parsing/building (folded in from the former std/url module) =====
 // A parsed URL, split into its RFC 3986 components (each emitted/stored verbatim, not decoded):
@@ -163,7 +163,7 @@ export type Url = { "scheme": String, "userinfo": String | Null, "host": String,
 // @param s  the URL string.
 // @returns the parsed `Url`, or an `Error` if `s` violates the generic URI syntax.
 export val parse = (s: String): Url | Error =>
-  return lin_url_parse(s)
+  lin_url_parse(s)
 
 // Serialise a `Url` back to a string — the inverse of `parse`. Components are emitted verbatim
 // (already-encoded); separators are inserted only for the components that are present.
@@ -205,7 +205,7 @@ export val join = (base: String, ref: String): String | Error =>
 
 // Return a copy of `u` with `query` replaced (raw query string, no leading "?").
 export val withQuery = (u: Url, query: String): Url =>
-  return {
+  {
     "scheme": u["scheme"],
     "userinfo": u["userinfo"],
     "host": u["host"],
@@ -217,7 +217,7 @@ export val withQuery = (u: Url, query: String): Url =>
 
 // Return a copy of `u` with `path` replaced (path should already be percent-encoded).
 export val withPath = (u: Url, path: String): Url =>
-  return {
+  {
     "scheme": u["scheme"],
     "userinfo": u["userinfo"],
     "host": u["host"],

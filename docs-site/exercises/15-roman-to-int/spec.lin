@@ -1,7 +1,7 @@
 import { expect, toBe, test, suite, Suite } from "std/test"
 
 export val tests = (solve: (String) => Int32): Suite =>
-  return suite("15-roman-to-int", [
+  suite("15-roman-to-int", [
     test("III = 3", () =>
       [expect(solve("III")).toBe(3)]
     ),

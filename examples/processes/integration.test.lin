@@ -14,7 +14,7 @@ import { sleep } from "std/time"
 // subprocesses, no dependence on host binaries or platform exit codes, and the
 // "command could not launch" case (an Error return) is reproduced exactly.
 replace exec = (command: String, args: String[]): ExecResult | Error =>
-  return if command == "printf" then
+  if command == "printf" then
     {
       "status": 0,
       "stdout": "hi",

@@ -20,13 +20,13 @@ val mkAcc = (init: N | Null): (N) => N | Null =>
     return prev
 
 val compose = <A, B, C>(f: (A) => B, g: (B) => C): (A) => C =>
-  return (a: A) => g(f(a))
+  (a: A) => g(f(a))
 
 val twice = <T>(f: (T) => T): (T) => T =>
-  return (t: T) => f(f(t))
+  (t: T) => f(f(t))
 
 val mkAdders = (): ((P) => P)[] =>
-  return [1, 2, 3].map(k => (p: P) => { "x": p["x"] + k, "name": p["name"] })
+  [1, 2, 3].map(k => (p: P) => { "x": p["x"] + k, "name": p["name"] })
 
 val capArr = (): () => P[] =>
   val xs: P[] = [{ "x": 1, "name": "a" }]

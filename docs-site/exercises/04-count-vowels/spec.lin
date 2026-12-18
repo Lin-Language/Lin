@@ -4,7 +4,7 @@ import { toString } from "std/string"
 import { length } from "std/array"
 
 export val tests = (solve: (String) => Int32): Suite =>
-  return suite("04-count-vowels", [
+  suite("04-count-vowels", [
     test("counts vowels in hello", () => [expect(solve("hello")).toBe(2)]),
 
     test("counts uppercase vowels", () => [expect(solve("AEIOU")).toBe(5)]),

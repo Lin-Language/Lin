@@ -7,12 +7,12 @@ import { print } from "std/io"
 import { toString } from "std/string"
 type P = { "x": Int64, "y": Int64 }
 val mk = (i: Int64): P | Null =>
-  return if i % 5 == 0 then
+  if i % 5 == 0 then
     null
   else
     { "x": i, "y": i * 2 }
 val walk = (i: Int64, n: Int64, acc: Int64): Int64 =>
-  return if i >= n then
+  if i >= n then
     acc
   else
     val p = mk(i)

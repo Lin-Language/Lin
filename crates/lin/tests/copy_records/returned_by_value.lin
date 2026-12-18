@@ -6,13 +6,13 @@ import { push, length } from "std/array"
 type P = { "x": Int64, "y": Int64 }
 
 val mk = (k: Int64, depth: Int32): P =>
-  return if depth > 0 then
+  if depth > 0 then
     mk(k + 1i64, depth - 1)
   else
     { "x": k, "y": k * 2i64 }
 
 val deep = (k: Int64, depth: Int32): P =>
-  return if depth > 0 then
+  if depth > 0 then
     val inner = deep(k + 1i64, depth - 1)
     { "x": inner["x"] + 1i64, "y": inner["y"] }
   else

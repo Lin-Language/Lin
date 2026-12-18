@@ -1,14 +1,13 @@
 //! Placement rules for `return` (spec §14.3) and the AST walkers `lin migrate-return` uses.
 //!
 //! `return` is an expression node, but it is only meaningful as a *statement* of a function's
-//! block body, or as the body of an `if`/`match` branch that is itself such a statement. The
+//! body, or as the body of an `if`/`match` branch that is itself such a statement. The
 //! checker gives it meaning; this module only rejects the placements that have none.
 
 use crate::ast::*;
 use lin_common::Diagnostic;
 
-/// Report every `return` that is outside a function, used as an operand, or inside a
-/// single-expression function body.
+/// Report every `return` that is outside a function or used as an operand.
 pub fn check_return_placement(module: &Module) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     for stmt in &module.statements {
@@ -26,13 +25,12 @@ pub fn check_return_placement(module: &Module) -> Vec<Diagnostic> {
 #[derive(Clone, Copy)]
 struct Pos {
     in_function: bool,
-    block_body: bool,
     statement: bool,
 }
 
 impl Pos {
     fn module_level(statement: bool) -> Self {
-        Pos { in_function: false, block_body: false, statement }
+        Pos { in_function: false, statement }
     }
     fn operand(self) -> Self {
         Pos { statement: false, ..self }
@@ -46,14 +44,6 @@ fn visit(e: &Expr, pos: Pos, out: &mut Vec<Diagnostic>) {
                 Some(
                     Diagnostic::error(*span, "`return` outside a function")
                         .with_help("`return` leaves the enclosing function; there is none at module level"),
-                )
-            } else if !pos.block_body {
-                Some(
-                    Diagnostic::error(*span, "`return` is not allowed in a single-expression function body")
-                        .with_help(
-                            "a body that is a single expression returns its value implicitly; \
-                             put the body on its own indented lines to use `return`",
-                        ),
                 )
             } else if !pos.statement {
                 Some(
@@ -72,14 +62,13 @@ fn visit(e: &Expr, pos: Pos, out: &mut Vec<Diagnostic>) {
             }
         }
         Expr::Function { params, body, .. } => {
-            let operand = Pos { in_function: true, block_body: false, statement: false };
+            let operand = Pos { in_function: true, statement: false };
             for p in params {
                 if let Some(d) = &p.default {
                     visit(d, operand, out);
                 }
             }
-            let block = matches!(**body, Expr::Block(..));
-            visit(body, Pos { in_function: true, block_body: block, statement: block }, out);
+            visit(body, Pos { in_function: true, statement: true }, out);
         }
         Expr::Block(stmts, tail, _, _) => {
             for s in stmts {

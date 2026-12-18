@@ -29,7 +29,7 @@ set(comp, 71, 67)
 
 // Fill the source buffer with generated bases. Tail-recursive (TCO -> loop).
 val gen = (i: Int32, state: Int64, arr: Int32[]): Null =>
-  return if i >= N then
+  if i >= N then
     null
   else
     val ns = (state * 16807i64) % 2147483647i64

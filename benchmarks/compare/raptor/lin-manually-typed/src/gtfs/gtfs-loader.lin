@@ -34,7 +34,7 @@ type Row = { String: String }
 
 // A required column of a CSV row. A missing column reads as "" (it never happens in a consistent feed).
 val col = (row: Row, key: String): String =>
-  return row[key] ?? ""
+  row[key] ?? ""
 
 //
 // Returns trips, transfers, interchange time and calendars from a GTFS zip.
@@ -50,7 +50,7 @@ export val loadGtfs = (path: String): GtfsData =>
   val stops: StopIndex = {}
 
   val processZip = () =>
-    return readStream(path)
+    readStream(path)
       .gunzip()
       .entries()
       .for(e =>

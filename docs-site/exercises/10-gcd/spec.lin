@@ -1,7 +1,7 @@
 import { expect, toBe, test, suite, Suite } from "std/test"
 
 export val tests = (solve: (Int32, Int32) => Int32): Suite =>
-  return suite("10-gcd", [
+  suite("10-gcd", [
     test("gcd(12, 8) = 4", () => [expect(solve(12, 8)).toBe(4)]),
 
     test("gcd(17, 5) = 1 (coprime)", () => [expect(solve(17, 5)).toBe(1)]),

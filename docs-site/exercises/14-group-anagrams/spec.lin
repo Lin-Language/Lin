@@ -2,7 +2,7 @@ import { expect, toBe, test, suite, Suite } from "std/test"
 import { length } from "std/array"
 
 export val tests = (solve: (String[]) => String[][]): Suite =>
-  return suite("14-group-anagrams", [
+  suite("14-group-anagrams", [
     test("classic example", () =>
       [
         expect(solve(["eat", "tea", "tan", "ate", "nat", "bat"])).toBe([["eat", "tea", "ate"], ["tan", "nat"], ["bat"]])

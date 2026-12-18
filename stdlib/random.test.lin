@@ -30,7 +30,7 @@ val firstBounded = (r0: Rng, n: Int32, lo: Int32, hi: Int32): Int32[] =>
 
 // Are two Int32 arrays equal element-for-element?
 val intArraysEqual = (a: Int32[], b: Int32[]): Boolean =>
-  return if length(a) != length(b) then
+  if length(a) != length(b) then
     false
   else
     var ok = true
@@ -74,7 +74,7 @@ val allDistinct = (a: Int32[]): Boolean =>
 
 // True if `a` and `b` are permutations of one another (same multiset).
 val sameMultiset = (a: Int32[], b: Int32[]): Boolean =>
-  return intArraysEqual(sortedInts(a), sortedInts(b))
+  intArraysEqual(sortedInts(a), sortedInts(b))
 
 val s = suite("std/random", [
   // ── Reproducibility: same seed → identical sequence, pinned to exact values ──────────────────

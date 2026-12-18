@@ -60,11 +60,11 @@ export val unit = (n: Int64): Float64 =>
 
 // A repeatable pseudo-random number in [-1, 1) for `n`.
 val signedUnit = (n: Int64): Float64 =>
-  return unit(n) * 2.0 - 1.0
+  unit(n) * 2.0 - 1.0
 
 // A random position on the arena floor, kept clear of the walls.
 val spot = (n: Int64): Vec3 =>
-  return vec3(
+  vec3(
     signedUnit(n * 2) * (ARENA - SPAWN_MARGIN),
     ORB_HEIGHT,
     signedUnit(n * 2 + 1) * (ARENA - SPAWN_MARGIN)
@@ -99,12 +99,12 @@ export val newGame = (): Game => {
 
 // Unit vector the craft is facing (heading 0 faces +Z).
 export val forward = (heading: Float64): Vec3 =>
-  return vec3(sin(heading), 0.0, cos(heading))
+  vec3(sin(heading), 0.0, cos(heading))
 
 // Move along one axis, turning back (with the velocity reversed) at +-limit.
 type Axis = { "pos": Float64, "vel": Float64 }
 val bounce = (pos: Float64, vel: Float64, limit: Float64): Axis =>
-  return if pos > limit then
+  if pos > limit then
     { "pos": limit, "vel": -abs(vel) }
   else if pos < -limit then
     { "pos": -limit, "vel": abs(vel) }
@@ -135,14 +135,14 @@ val moveDrifter = (d: Drifter): Drifter =>
   }
 
 val touchesOrb = (s: Ship, orb: Vec3): Boolean =>
-  return groundDistance(s["pos"], orb) < SHIP_RADIUS + ORB_RADIUS
+  groundDistance(s["pos"], orb) < SHIP_RADIUS + ORB_RADIUS
 
 val touchesDrifter = (s: Ship, d: Drifter): Boolean =>
-  return groundDistance(s["pos"], d["pos"]) < SHIP_RADIUS + d["size"] / 2.0
+  groundDistance(s["pos"], d["pos"]) < SHIP_RADIUS + d["size"] / 2.0
 
 // Touching an orb moves it to a fresh spot; the respawn seed depends on how many have respawned.
 val respawnTouched = (g: Game, ship: Ship): Vec3[] =>
-  return g["orbs"].map((o, i) =>
+  g["orbs"].map((o, i) =>
     if touchesOrb(ship, o) then
       spot(RESPAWN_SEED + g["respawns"] * RESPAWN_SEEDS_PER_ORB + i)
     else
@@ -150,7 +150,7 @@ val respawnTouched = (g: Game, ship: Ship): Vec3[] =>
   )
 
 val nextInvulnerable = (g: Game, struck: Boolean): Int32 =>
-  return if struck then
+  if struck then
     INVULNERABLE_FRAMES
   else if g["invulnerable"] > 0 then
     g["invulnerable"] - 1
@@ -159,7 +159,7 @@ val nextInvulnerable = (g: Game, struck: Boolean): Int32 =>
 
 // Advance the game by one fixed step.
 export val step = (g: Game, input: Input): Game =>
-  return if gameOver(g) then
+  if gameOver(g) then
     { ...g, "tick": g["tick"] + 1 }
   else
     val ship = moveShip(g["ship"], input)
@@ -183,7 +183,7 @@ export val step = (g: Game, input: Input): Game =>
     }
 
 export val gameOver = (g: Game): Boolean =>
-  return g["lives"] <= 0
+  g["lives"] <= 0
 
 // The orb nearest the craft, or Null if there are none.
 export val nearestOrb = (g: Game): Vec3 | Null =>
@@ -194,7 +194,7 @@ export val nearestOrb = (g: Game): Vec3 | Null =>
 
 // The angle `a` wrapped into [-PI, PI].
 val wrapAngle = (a: Float64): Float64 =>
-  return atan2(sin(a), cos(a))
+  atan2(sin(a), cos(a))
 
 // A scripted pilot used by the headless mode: turn towards the nearest orb and thrust once roughly
 // facing it.

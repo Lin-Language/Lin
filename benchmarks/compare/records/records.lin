@@ -23,7 +23,7 @@ val MOD = 2147483647i64
 // this into a loop, so the only per-iteration work is the field reads + the new
 // record literal — the field-access path under test.
 val step = (i: Int64, s: State): State =>
-  return if i == 0i64 then
+  if i == 0i64 then
     s
   else
     val a = (s["a"] * 1103515245i64 + s["f"] + 12345i64) - (s["a"] * 1103515245i64 + s["f"] + 12345i64) / MOD * MOD

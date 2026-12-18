@@ -2,7 +2,7 @@ import { expect, toBe, test, suite, Suite } from "std/test"
 import { range, reduce } from "std/iter"
 
 export val tests = (solve: (String, String) => Int32): Suite =>
-  return suite("25-longest-common-subsequence", [
+  suite("25-longest-common-subsequence", [
     test("abcde vs ace gives 3", () => [expect(solve("abcde", "ace")).toBe(3)]),
 
     test("abc vs abc gives 3", () => [expect(solve("abc", "abc")).toBe(3)]),

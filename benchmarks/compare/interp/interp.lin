@@ -45,13 +45,13 @@ val isDigit = (c: Int32): Boolean => c >= 48 && c <= 57
 val isSpace = (c: Int32): Boolean => c == 32 || c == 9 || c == 10 || c == 13
 
 val scanNumberEnd = (src: String, i: Int32, n: Int32): Int32 =>
-  return if i < n && isDigit(charCode(src, i)) then
+  if i < n && isDigit(charCode(src, i)) then
     scanNumberEnd(src, i + 1, n)
   else
     i
 
 val scan = (src: String, i: Int32, n: Int32, tokens: Token[]): Token[] =>
-  return if i >= n then
+  if i >= n then
     tokens
   else
     val c = charCode(src, i)
@@ -72,12 +72,12 @@ val scan = (src: String, i: Int32, n: Int32, tokens: Token[]): Token[] =>
       scan(src, i + 1, n, tokens)
 
 val tokenize = (src: String): Token[] =>
-  return src.scan(0, length(src), [])
+  src.scan(0, length(src), [])
 
 // ---- Parser (returns a typed cursor { node, pos }) -------------------------
 // Operator chars are mapped to small scalar Int32 codes: 0=+ 1=- 2=* 3=/.
 val opCode = (op: String): Int32 =>
-  return if op == "+" then
+  if op == "+" then
     0
   else if op == "-" then
     1
@@ -87,7 +87,7 @@ val opCode = (op: String): Int32 =>
     3
 
 val kindAt = (tokens: Token[], pos: Int32): String =>
-  return if pos >= length(tokens) then
+  if pos >= length(tokens) then
     "eof"
   else
     tokens[pos]["kind"]
@@ -147,7 +147,7 @@ val parseExpr = (tokens: Token[], pos: Int32): Cursor =>
 
 // ---- Evaluator -------------------------------------------------------------
 val evalNode = (node: Ast): Int32 =>
-  return match node
+  match node
     is Num => node["value"]
     is BinOp =>
       val a = evalNode(node["left"])

@@ -2,7 +2,7 @@ import { expect, toBe, test, suite, Suite } from "std/test"
 import { range, reduce } from "std/iter"
 
 export val tests = (solve: (String) => String): Suite =>
-  return suite("17-run-length-encode", [
+  suite("17-run-length-encode", [
     test("mixed runs", () =>
       [expect(solve("aaabbc")).toBe("a3b2c1")]
     ),

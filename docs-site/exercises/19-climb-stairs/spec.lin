@@ -1,7 +1,7 @@
 import { expect, toBe, test, suite, Suite } from "std/test"
 
 export val tests = (solve: (Int32) => Int32): Suite =>
-  return suite("19-climb-stairs", [
+  suite("19-climb-stairs", [
     test("0 steps = 1 way", () =>
       [expect(solve(0)).toBe(1)]
     ),

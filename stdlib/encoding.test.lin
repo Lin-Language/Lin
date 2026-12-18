@@ -12,19 +12,19 @@ import { base64Encode, base64Decode, base64UrlEncode, base64UrlDecode, base64Enc
 // --- assertion helpers -----------------------------------------------------
 // True if a decode result is the Error value.
 val isErr = <T>(r: T): Boolean =>
-  return match r
+  match r
     is Error => true
     else => false
 
 // Render a UInt8[] | Error as a comma-joined byte list (or "ERR") for a stable toBe compare.
 val bytesStr = (r: UInt8[] | Error): String =>
-  return match r
+  match r
     is Error => "ERR"
     else =>
       joinBytes(r, length(r), 0, "")
 
 val joinBytes = (r: UInt8[], n: Int32, i: Int32, acc: String): String =>
-  return if i >= n then
+  if i >= n then
     acc
   else if i == 0 then
     joinBytes(r, n, 1, "${r[0]}")
@@ -33,7 +33,7 @@ val joinBytes = (r: UInt8[], n: Int32, i: Int32, acc: String): String =>
 
 // Unwrap a String | Error to the string, or "ERR" on the error arm.
 val str = (r: String | Error): String =>
-  return match r
+  match r
     is Error => "ERR"
     else => r
 
@@ -250,7 +250,7 @@ val s = suite("std/encoding", [
 // Unwrap a UInt8[] | Error to the bytes (empty UInt8[] on the error arm — only used in
 // tests that already assert success, so the error arm is unreachable there).
 val unwrapBytes = (r: UInt8[] | Error): UInt8[] =>
-  return match r
+  match r
     is Error =>
       val empty: UInt8[] = []
       empty

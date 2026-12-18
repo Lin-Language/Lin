@@ -15,4 +15,4 @@
 //   solve("abc", 26)            // "abc"
 
 export val solve = (s: String, shift: Int32): String =>
-  return ""
+  ""

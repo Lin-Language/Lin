@@ -12,7 +12,7 @@ import { join } from "std/string"
 
 // Map a numeric score onto a letter-grade band label.
 export val band = (score: Int32): String =>
-  return if score >= 90 then
+  if score >= 90 then
     "A (90-100)"
   else if score >= 80 then
     "B (80-89)"
@@ -25,7 +25,7 @@ export val band = (score: Int32): String =>
 
 // Count how many records fall in each grade band: band label -> count.
 export val tally = (records: Record[]): { String: Int32 } =>
-  return records.countBy(r => band(r["score"]))
+  records.countBy(r => band(r["score"]))
 
 // Render the histogram as indented "label: count" lines, in sorted-label order so
 // the output is deterministic. Bands with no records are omitted (the map only holds

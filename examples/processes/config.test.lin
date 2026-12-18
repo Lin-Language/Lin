@@ -7,14 +7,12 @@ import { getEnv } from "std/env"
 // environment without touching the real process environment. The mock answers from a
 // fixed table; an unset var is `null`, exactly as the real `getEnv` would report it.
 replace getEnv = (name: String): String | Null =>
-  return if name == "PROCESSES_MAX_PARALLEL" then
+  if name == "PROCESSES_MAX_PARALLEL" then
     "8"
   else if name == "PROCESSES_RETRIES" then
     "5"
   else if name == "CI" then
     "1"
-  else
-    null
 
 val s = suite("config", [
   test("reads max-parallel, retries and the CI flag from the environment", () =>

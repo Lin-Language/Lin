@@ -56,7 +56,7 @@ export type Route = { "stopTimesBase": Offset, "routeStopsBase": Offset, "tripsB
 // Index into the global trip-major `stopTimes` array for this route's trip `tripIndex` at stop
 // position `stopPos`: `stopTimesBase + tripIndex*numStops + stopPos`.
 export val stopTimeIndexOf = (route: Route, tripIndex: TripIndex, stopPos: RoutePosition): Offset =>
-  return route["stopTimesBase"] + tripIndex * route["numStops"] + stopPos
+  route["stopTimesBase"] + tripIndex * route["numStops"] + stopPos
 
 // dense array of route id → (stop id → that stop's position on the route)
 export type RouteStopIndex = { StopIntId: RoutePosition }[]

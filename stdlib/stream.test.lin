@@ -17,39 +17,39 @@ val csvOut = "/tmp/lin_stream_test_out.csv.${pid()}"
 
 val notEmpty = (line: String): Boolean => length(line) > 0
 val quoteFields = (line: String): String =>
-  return amap(split(line, ","), f => "\"${f}\"").join("|")
+  amap(split(line, ","), f => "\"${f}\"").join("|")
 
 // Module-level unwrap helpers: a multi-line `match` does not parse inside a parenthesised test
 // lambda (indentation is suppressed in parens), so the stream-terminal results (`X | Error`) are
 // unwrapped here. -1 / false / "err" stand in for the (not-expected) Error arm.
 val unwrapInt = (r: Int32 | Error): Int32 =>
-  return match r
+  match r
     is Error => -1
     else => r
 val unwrapBool = (r: Boolean | Error): Boolean =>
-  return match r
+  match r
     is Error => false
     else => r
 val isErr = <T>(r: T): Boolean =>
-  return match r
+  match r
     is Error => true
     else => false
 val unwrapInts = (r: Int32[] | Error): Int32[] =>
-  return match r
+  match r
     is Error => []
     else => r
 // `is Error` on a source stream is a runtime tag test that narrows the binding to the Error shape.
 val openMessage = (s: Stream<UInt8[]>): String =>
-  return match s
+  match s
     is Error => s["message"]
     else => "stream"
 val opaqueCollect = (s: Stream) => s.collect()
 val unwrapArr = <T>(r: T[] | Error): T[] =>
-  return match r
+  match r
     is Error => []
     else => r
 val unwrapStr = (r: String | Null | Error): String =>
-  return match r
+  match r
     is Error => "err"
     is Null => "null"
     else => r

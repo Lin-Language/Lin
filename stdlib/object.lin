@@ -37,7 +37,7 @@ import { for, some } from "std/iter"
 // @example keys({ "a": 1, "b": 2 })   // ["a", "b"]
 // @example { 3: "x", 10: "y" }.keys()   // [3, 10] : UInt8[]  (native integer keys)
 export val keys = <K, V>(obj: { K: V }): K[] =>
-  return lin_keys(obj)
+  lin_keys(obj)
 
 // `values`/`entries` are generic over the map's key and value types, like `keys` (ADR-026): a
 // `{ K: V }` map yields `V[]` / `[K, V][]` with both halves in their NATIVE types — a
@@ -85,7 +85,7 @@ export val entries = <K, V>(obj: { K: V }): [K, V][] =>
 // @param f    callback receiving each `[key, value]` pair; its result is discarded.
 // @example { "a": 1, "b": 2 }.entries(([k, v]) => print("${ k }=${ v + 1 }"))
 export val entries = <K, V, R>(obj: { K: V }, f: ([K, V]) => R): Null =>
-  return lin_keys(obj).for(k =>
+  lin_keys(obj).for(k =>
     val pair: [K, V] = [k, obj[k]]
     return f(pair)
   )
@@ -128,23 +128,23 @@ val invertMap = <K, V>(obj: { K: V }): { V: K } =>
 // @example { 0: "r", 1: "o" }.invert()   // { "r": 0, "o": 1 } : { String: Int32 }
 // @example ages.invert()   // { 30: "ann", 41: "bob" } : { Int32: String }  (for ages: { String: Int32 })
 export val invert = <K>(obj: { K: String }): { String: K } =>
-  return invertMap(obj)
+  invertMap(obj)
 export val invert = <K>(obj: { K: Int8 }): { Int8: K } =>
-  return invertMap(obj)
+  invertMap(obj)
 export val invert = <K>(obj: { K: Int16 }): { Int16: K } =>
-  return invertMap(obj)
+  invertMap(obj)
 export val invert = <K>(obj: { K: Int32 }): { Int32: K } =>
-  return invertMap(obj)
+  invertMap(obj)
 export val invert = <K>(obj: { K: Int64 }): { Int64: K } =>
-  return invertMap(obj)
+  invertMap(obj)
 export val invert = <K>(obj: { K: UInt8 }): { UInt8: K } =>
-  return invertMap(obj)
+  invertMap(obj)
 export val invert = <K>(obj: { K: UInt16 }): { UInt16: K } =>
-  return invertMap(obj)
+  invertMap(obj)
 export val invert = <K>(obj: { K: UInt32 }): { UInt32: K } =>
-  return invertMap(obj)
+  invertMap(obj)
 export val invert = <K>(obj: { K: UInt64 }): { UInt64: K } =>
-  return invertMap(obj)
+  invertMap(obj)
 
 // Merge two maps into a new one. Right-biased: keys present in `b` win over those in `a`.
 // @param a  the base map.
@@ -229,7 +229,7 @@ export val get = <T, D>(m: { String: T }, key: String, default: D = null): T | D
 // @example isEmpty({ "a": 1 })   // false
 export val isEmpty = (x: AnyVal): Boolean =>
   // `(x: AnyVal)` like `length`, which has no type for "string, array, map or record" (see `length`).
-  return length(x) == 0
+  length(x) == 0
 
 // Result/Option ergonomics for the two fallible-value conventions: `T | Error` and `T | Null`.
 //
@@ -245,7 +245,7 @@ export val isEmpty = (x: AnyVal): Boolean =>
 // @param message  the human-readable error message.
 // @returns the `Error` `{ "type": "error", "message": message }`, the exact value `is Error` discriminates on.
 export val error = (message: String): Error =>
-  return { "type": "error", "message": message }
+  { "type": "error", "message": message }
 
 // Test whether `x` is the canonical Error — the `is Error` discriminant as a plain predicate, usable
 // in `if`/`&&` positions and combinator callbacks (e.g. `xs.filter`).
@@ -254,7 +254,7 @@ export val error = (message: String): Error =>
 // @param x  any value.
 // @returns `true` iff `x` is the canonical Error.
 export val isError = <T>(x: T): Boolean =>
-  return match x
+  match x
     is Error => true
     else => false
 
@@ -263,7 +263,7 @@ export val isError = <T>(x: T): Boolean =>
 // @param x  any value.
 // @returns `true` unless `x` is the canonical Error.
 export val isOk = <T>(x: T): Boolean =>
-  return match x
+  match x
     is Error => false
     else => true
 
@@ -271,7 +271,7 @@ export val isOk = <T>(x: T): Boolean =>
 // @param x  any value.
 // @returns `true` iff `x` is `null`.
 export val isNull = <T>(x: T): Boolean =>
-  return match x
+  match x
     is Null => true
     else => false
 
@@ -284,7 +284,7 @@ export val isNull = <T>(x: T): Boolean =>
 // @param default  the fallback returned for the `Error`/`Null` arms; pins `D`.
 // @returns the success value, or `default`, typed `T | D` (just `T` when the default is a `T`).
 export val unwrapOr = <T, D>(x: T | Error | Null, default: D): T | D =>
-  return match x
+  match x
     is Error => default
     is Null => default
     else => x

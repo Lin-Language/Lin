@@ -6,14 +6,14 @@ import { for, range } from "std/iter"
 type P = { "x": Int64, "y": Int64 }
 
 val mk = (k: Int64, depth: Int32): P =>
-  return if depth > 0 then
+  if depth > 0 then
     val inner = mk(k + 1i64, depth - 1)
     { "x": inner["x"] + 1i64, "y": inner["y"] }
   else
     { "x": k, "y": k * 2i64 }
 
 val step = (p: P, k: Int64, depth: Int32): P =>
-  return if depth > 0 then
+  if depth > 0 then
     val q = step(p, k, depth - 1)
     { "x": q["x"] + 1i64, "y": q["y"] }
   else

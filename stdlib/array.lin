@@ -34,7 +34,7 @@ import { for, take, concat, reduce } from "std/iter"
 export val push = <T>(arr: T[], item: T): Null =>
   // An empty-literal accumulator must be annotated so `acc` pins `T`; an unannotated `[]` would be
   // `Never[]` and is rejected at compile time.
-  return lin_push(arr, item)
+  lin_push(arr, item)
 
 // Copy the sub-range `[start, end)` into a new array, preserving the element type (a `UInt8[]`
 // yields a `UInt8[]`, an `Int32[]` an `Int32[]`, a `AnyVal[]` a `AnyVal[]`).
@@ -58,7 +58,7 @@ export val slice = <T>(arr: T[], start: Int32, end: Int32 = length(arr)): T[] =>
 // @returns an uninitialised `AnyVal` array of length `n`.
 export val arrayAllocate = (n: Int32): AnyVal =>
   // Stays `AnyVal` rather than generic so call sites need no annotation for untyped use.
-  return lin_array_allocate(n)
+  lin_array_allocate(n)
 
 // Allocate a length-`n` array with every slot set to `fill`. The element type is inferred from
 // `fill`, so a concrete scalar (`Int32[]`, `Float64[]`, …) yields a flat unboxed array and anything
@@ -67,7 +67,7 @@ export val arrayAllocate = (n: Int32): AnyVal =>
 // @param fill  the value placed in every slot; pins the element type `T`.
 // @returns a `T[]` of length `n` with every element equal to `fill`.
 export val arrayAllocateFilled = <T>(n: Int32, fill: T): T[] =>
-  return lin_array_allocate_filled(n, fill)
+  lin_array_allocate_filled(n, fill)
 
 // The number of elements in an array (or characters/entries in a string/object).
 // @param x  any array, string, or object.
@@ -81,12 +81,12 @@ export val length = (x: AnyVal): Int32 =>
   // measurable cost on every `length(x)` hot loop (ir_snapshot rises). Overloads cannot replace it
   // either: there is no parameter type for "any record", and an `AnyVal` argument is ambiguous
   // between the `String`/`T[]`/map overloads.
-  return lin_length(x)
+  lin_length(x)
 
 // Non-generic AnyVal wrapper over the lin_reduce intrinsic, used internally by the heterogeneous
 // stdlib combinators (minBy/maxBy/sum/product) that fold an `AnyVal[]` with an `AnyVal` accumulator.
 val _reduceJ = (arr: AnyVal, init: AnyVal, f: (AnyVal, AnyVal) => AnyVal): AnyVal =>
-  return lin_reduce(arr, init, f)
+  lin_reduce(arr, init, f)
 
 // Find the index of the first element equal to `target` (deep `==`), scanning left to right.
 // @param arr        the array to search.
@@ -180,7 +180,7 @@ export val zip = <A, B>(a: A[], b: B[]): [A, B][] =>
 // @param arr  the source array.
 // @returns a new `T[]` of the distinct elements, in first-seen order.
 export val unique = <T>(arr: T[]): T[] =>
-  return lin_array_unique(arr)
+  lin_array_unique(arr)
 
 // Split `arr` into consecutive sub-arrays of at most `size` elements (the last may be shorter).
 // @param arr   the source array.
@@ -216,7 +216,7 @@ export val compact = <T>(arr: (T | Null)[]): T[] =>
 // Merge two already-sorted runs src[i..loB) and src[loB..hi) into dst[k..). On a tie (cmp <= 0, i.e.
 // left not strictly after right) the LEFT run is taken first → stable.
 val _mergeStep = <T>(src: T[], dst: T[], i: Int32, j: Int32, loB: Int32, hi: Int32, k: Int32, cmp: (T, T) => Int32): Null =>
-  return if k >= hi then
+  if k >= hi then
     null
   else if i >= loB then
     set(dst, k, src[j])
@@ -233,18 +233,22 @@ val _mergeStep = <T>(src: T[], dst: T[], i: Int32, j: Int32, loB: Int32, hi: Int
 
 // Merge every adjacent pair of `width`-sized runs across the array (one pass).
 val _mergeRuns = <T>(src: T[], dst: T[], n: Int32, width: Int32, lo: Int32, cmp: (T, T) => Int32): Null =>
-  if lo >= n then return null
-  val loB = if lo + width < n then lo + width else n
-  val hi = if lo + width * 2 < n then lo + width * 2 else n
-  _mergeStep(src, dst, lo, loB, loB, hi, lo, cmp)
-  return _mergeRuns(src, dst, n, width, lo + width * 2, cmp)
+  if lo >= n then
+    null
+  else
+    val loB = if lo + width < n then lo + width else n
+    val hi = if lo + width * 2 < n then lo + width * 2 else n
+    _mergeStep(src, dst, lo, loB, loB, hi, lo, cmp)
+    _mergeRuns(src, dst, n, width, lo + width * 2, cmp)
 
 // Run merge passes of doubling width, ping-ponging buf <-> work; returns the buffer holding
 // the fully-sorted result.
 val _mergePass = <T>(buf: T[], work: T[], n: Int32, width: Int32, cmp: (T, T) => Int32): T[] =>
-  if width >= n then return buf
-  _mergeRuns(buf, work, n, width, 0, cmp)
-  return _mergePass(work, buf, n, width * 2, cmp)
+  if width >= n then
+    buf
+  else
+    _mergeRuns(buf, work, n, width, 0, cmp)
+    _mergePass(work, buf, n, width * 2, cmp)
 
 // Sort with a **comparator** of two elements, `(a, b) => Int32` (vs `sortBy`, which takes a key
 // function of one element). Use `sort` for descending order, multi-field ordering/tie-breaks, or any
@@ -320,14 +324,18 @@ export val sortBy = <T, K>(arr: T[], keyFn: (T) => K): T[] =>
 // `lo + (hi - lo) / 2` (NOT `(lo + hi) / 2`) for the midpoint to avoid Int32 overflow on very large
 // arrays. Generic over `T`: `compare` reads `arr[mid]` and `target` in `T`'s native representation.
 val _bisect = <T>(arr: T[], target: T, compare: (T, T) => Int32, strict: Boolean, lo: Int32, hi: Int32): Int32 =>
-  if lo >= hi then return lo
-  val mid = lo + (hi - lo) / 2
-  val c = compare(arr[mid], target)
-  // `strict` selects the boundary: advance the lo half while `c <= 0` (upperBound) or `c < 0`
-  // (lowerBound).
-  val advance = if strict then c <= 0 else c < 0
-  if advance then return _bisect(arr, target, compare, strict, mid + 1, hi)
-  return _bisect(arr, target, compare, strict, lo, mid)
+  if lo >= hi then
+    lo
+  else
+    val mid = lo + (hi - lo) / 2
+    val c = compare(arr[mid], target)
+    // `strict` selects the boundary: advance the lo half while `c <= 0` (upperBound) or `c < 0`
+    // (lowerBound).
+    val advance = if strict then c <= 0 else c < 0
+    if advance then
+      _bisect(arr, target, compare, strict, mid + 1, hi)
+    else
+      _bisect(arr, target, compare, strict, lo, mid)
 
 // Leftmost insertion index: the first `i` with `compare(arr[i], target) >= 0`. If `target` is
 // present this is the index of its first occurrence; if absent it is the gap before the first
@@ -337,7 +345,7 @@ val _bisect = <T>(arr: T[], target: T, compare: (T, T) => Int32, strict: Boolean
 // @param compare  the same comparator `arr` is sorted by.
 // @returns the leftmost index in `[0, length(arr)]` where `target` could be inserted to stay sorted.
 export val lowerBound = <T>(arr: T[], target: T, compare: (T, T) => Int32): Int32 =>
-  return _bisect(arr, target, compare, false, 0, length(arr))
+  _bisect(arr, target, compare, false, 0, length(arr))
 
 // Rightmost insertion index: the first `i` with `compare(arr[i], target) > 0`. If `target` is
 // present this is one past its last occurrence, so `upperBound - lowerBound` is its occurrence count.
@@ -347,17 +355,17 @@ export val lowerBound = <T>(arr: T[], target: T, compare: (T, T) => Int32): Int3
 // @param compare  the same comparator `arr` is sorted by.
 // @returns the rightmost index in `[0, length(arr)]` where `target` could be inserted to stay sorted.
 export val upperBound = <T>(arr: T[], target: T, compare: (T, T) => Int32): Int32 =>
-  return _bisect(arr, target, compare, true, 0, length(arr))
+  _bisect(arr, target, compare, true, 0, length(arr))
 
 // Alias of `lowerBound`, named for readers coming from Python's `bisect`.
 // @returns the leftmost insertion index for `target`; see `lowerBound`.
 export val bisectLeft = <T>(arr: T[], target: T, compare: (T, T) => Int32): Int32 =>
-  return _bisect(arr, target, compare, false, 0, length(arr))
+  _bisect(arr, target, compare, false, 0, length(arr))
 
 // Alias of `upperBound`, named for readers coming from Python's `bisect`.
 // @returns the rightmost insertion index for `target`; see `upperBound`.
 export val bisectRight = <T>(arr: T[], target: T, compare: (T, T) => Int32): Int32 =>
-  return _bisect(arr, target, compare, true, 0, length(arr))
+  _bisect(arr, target, compare, true, 0, length(arr))
 
 // Binary search a sorted array for `target`. O(log n). Precondition: `arr` is sorted by `compare`.
 // @param arr      a sorted array.
@@ -378,13 +386,13 @@ export val binarySearch = <T>(arr: T[], target: T, compare: (T, T) => Int32): { 
 // @param f    the same key extractor `arr` was sorted by.
 // @returns `{ found, index }` as in `binarySearch` (leftmost match; insertion point when absent).
 export val searchBy = <T, K>(arr: T[], key: K, f: (T) => K): { "found": Boolean, "index": Int32 } =>
-  return if length(arr) == 0 then
+  if length(arr) == 0 then
     { "found": false, "index": 0 }
   else
+    // `binarySearch` needs a `target: T` witness; the synthesized comparator IGNORES it (it only
+    // ever compares an element's key against the captured `key`), so `arr[0]` is passed purely as
+    // a type-correct `T` value (safe here: `arr` is non-empty).
     binarySearch(arr, arr[0], (x, _) =>
-      // `binarySearch` needs a `target: T` witness; the synthesized comparator IGNORES it (it only
-      // ever compares an element's key against the captured `key`), so `arr[0]` is passed purely as
-      // a type-correct `T` value (safe here: `arr` is non-empty).
       if f(x) < key then -1 else if f(x) > key then 1 else 0
     )
 
@@ -434,34 +442,34 @@ export val countInRange = <T>(arr: T[], lo: T, hi: T, compare: (T, T) => Int32):
 // (`String[]`, `Int32[][]`, ...) is a compile-time error. The `Number[]` overload serves
 // `Number`-generic callers; its seed is derived from the elements so it takes the instantiated width.
 export val sum = (arr: Int32[]): Int32 =>
-  return arr.reduce(0, (acc, x) => acc + x)
+  arr.reduce(0, (acc, x) => acc + x)
 
 export val sum = (arr: Int64[]): Int64 =>
-  return arr.reduce(0i64, (acc, x) => acc + x)
+  arr.reduce(0i64, (acc, x) => acc + x)
 
 export val sum = (arr: Float64[]): Float64 =>
-  return arr.reduce(0.0, (acc, x) => acc + x)
+  arr.reduce(0.0, (acc, x) => acc + x)
 
 export val sum = (arr: Int8[]): Int8 =>
-  return arr.reduce(0i8, (acc, x) => acc + x)
+  arr.reduce(0i8, (acc, x) => acc + x)
 
 export val sum = (arr: Int16[]): Int16 =>
-  return arr.reduce(0i16, (acc, x) => acc + x)
+  arr.reduce(0i16, (acc, x) => acc + x)
 
 export val sum = (arr: UInt8[]): UInt8 =>
-  return arr.reduce(0u8, (acc, x) => acc + x)
+  arr.reduce(0u8, (acc, x) => acc + x)
 
 export val sum = (arr: UInt16[]): UInt16 =>
-  return arr.reduce(0u16, (acc, x) => acc + x)
+  arr.reduce(0u16, (acc, x) => acc + x)
 
 export val sum = (arr: UInt32[]): UInt32 =>
-  return arr.reduce(0u32, (acc, x) => acc + x)
+  arr.reduce(0u32, (acc, x) => acc + x)
 
 export val sum = (arr: UInt64[]): UInt64 =>
-  return arr.reduce(0u64, (acc, x) => acc + x)
+  arr.reduce(0u64, (acc, x) => acc + x)
 
 export val sum = (arr: Float32[]): Float32 =>
-  return arr.reduce(0.0f32, (acc, x) => acc + x)
+  arr.reduce(0.0f32, (acc, x) => acc + x)
 
 export val sum = (arr: Number[]): Number =>
   val seed = if arr.length() == 0 then 0 else arr[0] - arr[0]
@@ -474,34 +482,34 @@ export val sum = (arr: Number[]): Number =>
 // (`String[]`, `Int32[][]`, ...) is a compile-time error. The `Number[]` overload serves
 // `Number`-generic callers; its seed is derived from the elements so it takes the instantiated width.
 export val product = (arr: Int32[]): Int32 =>
-  return arr.reduce(1, (acc, x) => acc * x)
+  arr.reduce(1, (acc, x) => acc * x)
 
 export val product = (arr: Int64[]): Int64 =>
-  return arr.reduce(1i64, (acc, x) => acc * x)
+  arr.reduce(1i64, (acc, x) => acc * x)
 
 export val product = (arr: Float64[]): Float64 =>
-  return arr.reduce(1.0, (acc, x) => acc * x)
+  arr.reduce(1.0, (acc, x) => acc * x)
 
 export val product = (arr: Int8[]): Int8 =>
-  return arr.reduce(1i8, (acc, x) => acc * x)
+  arr.reduce(1i8, (acc, x) => acc * x)
 
 export val product = (arr: Int16[]): Int16 =>
-  return arr.reduce(1i16, (acc, x) => acc * x)
+  arr.reduce(1i16, (acc, x) => acc * x)
 
 export val product = (arr: UInt8[]): UInt8 =>
-  return arr.reduce(1u8, (acc, x) => acc * x)
+  arr.reduce(1u8, (acc, x) => acc * x)
 
 export val product = (arr: UInt16[]): UInt16 =>
-  return arr.reduce(1u16, (acc, x) => acc * x)
+  arr.reduce(1u16, (acc, x) => acc * x)
 
 export val product = (arr: UInt32[]): UInt32 =>
-  return arr.reduce(1u32, (acc, x) => acc * x)
+  arr.reduce(1u32, (acc, x) => acc * x)
 
 export val product = (arr: UInt64[]): UInt64 =>
-  return arr.reduce(1u64, (acc, x) => acc * x)
+  arr.reduce(1u64, (acc, x) => acc * x)
 
 export val product = (arr: Float32[]): Float32 =>
-  return arr.reduce(1.0f32, (acc, x) => acc * x)
+  arr.reduce(1.0f32, (acc, x) => acc * x)
 
 export val product = (arr: Number[]): Number =>
   val seed = if arr.length() == 0 then 1 else arr[0] - arr[0] + 1
@@ -511,13 +519,13 @@ export val product = (arr: Number[]): Number =>
 // @param arr  a non-empty array of comparable elements.
 // @returns the minimum element.
 export val min = <T>(arr: T[]): T =>
-  return arr.reduce(arr[0], (acc, x) => if x < acc then x else acc)
+  arr.reduce(arr[0], (acc, x) => if x < acc then x else acc)
 
 // Find the largest element of `arr` by natural `>` ordering.
 // @param arr  a non-empty array of comparable elements.
 // @returns the maximum element.
 export val max = <T>(arr: T[]): T =>
-  return arr.reduce(arr[0], (acc, x) => if x > acc then x else acc)
+  arr.reduce(arr[0], (acc, x) => if x > acc then x else acc)
 
 // Find the element with the smallest key under `keyFn`.
 // Takes a key function like `sortBy`, but keys must be numbers.
@@ -567,7 +575,7 @@ export val maxBy = <T>(arr: T[], keyFn: (T) => Number): T =>
 // @param item  the element to append; must be assignable to `T` (`append(intArr, "s")` is a compile error).
 // @returns a new `T[]` with `item` appended.
 export val append = <T>(arr: T[], item: T): T[] =>
-  return lin_array_append_dyn(arr, item)
+  lin_array_append_dyn(arr, item)
 
 // Prepend `item` to the front of `arr`, returning a new array (does not mutate `arr`). Preserves
 // flatness like `append`.
@@ -575,7 +583,7 @@ export val append = <T>(arr: T[], item: T): T[] =>
 // @param item  the element to prepend; must be assignable to `T`.
 // @returns a new `T[]` with `item` at the front.
 export val prepend = <T>(arr: T[], item: T): T[] =>
-  return lin_array_prepend_dyn(arr, item)
+  lin_array_prepend_dyn(arr, item)
 
 // Like `reduce`, but return every intermediate accumulator value, including `init`.
 // @param arr   the array to fold over.

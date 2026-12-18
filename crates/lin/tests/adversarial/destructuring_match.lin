@@ -7,7 +7,7 @@ type P = { "x": Int32, "name": String }
 type Shape = { "k": "circle", "r": Float64 } | { "k": "rect", "w": Float64, "h": Float64 } | { "k": "pt" }
 
 val area = (s: Shape): Float64 =>
-  return match s
+  match s
     is { "k": "circle", r } => 3.0 * r * r
     is { "k": "rect", w, h } => w * h
     is { "k": "pt" } => 0.0

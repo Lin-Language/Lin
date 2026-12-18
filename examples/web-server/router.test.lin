@@ -9,10 +9,10 @@ import { testConfig as config, makeReq } from "./fixtures"
 // without the on-disk view path; `solve` is mocked so the /route endpoint's
 // success and no-path branches are exercised deterministically without disk.
 replace render = (path: String, data: {}): String | Error =>
-  return renderWith("<!DOCTYPE html><title>{{ title }}</title>", data)
+  renderWith("<!DOCTYPE html><title>{{ title }}</title>", data)
 
 replace solve = (graphPath: String, from: String, to: String): SolveResult =>
-  return if to == "Z" then
+  if to == "Z" then
     { "type": "no-path" }
   else
     {

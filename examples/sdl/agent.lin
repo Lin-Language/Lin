@@ -20,11 +20,11 @@ export type World = { "agent": Vec2, "goal": Vec2 }
 
 // -1 / 0 / +1 from a Float64, with a small dead-zone so tiny rotation round-off does not jitter.
 val sign = (x: Float64): Float64 =>
-  return if x > 0.0001 then 1.0 else if x < -0.0001 then -1.0 else 0.0
+  if x > 0.0001 then 1.0 else if x < -0.0001 then -1.0 else 0.0
 
 // Distance from the agent to its goal (C-computed) — exported so the demo can report arrival.
 export val distanceToGoal = (world: World): Float64 =>
-  return cDistance(
+  cDistance(
     world["agent"]["x"],
     world["agent"]["y"],
     world["goal"]["x"],

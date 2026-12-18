@@ -16,7 +16,7 @@ val ONE_DAY: Time = 24u32 * 60u32 * 60u32
 export type RangeQuery = { "raptor": RaptorAlgorithm, "resultsFactory": ResultsFactory, "maxSearchDays": UInt8, "filters": JourneyFilter[], "groupQuery": GroupStationDepartAfterQuery }
 
 export val createRangeQuery = (raptor: RaptorAlgorithm, resultsFactory: ResultsFactory, maxSearchDays: UInt8 = 3, filters: JourneyFilter[] = []) =>
-  return {
+  {
     "raptor": raptor,
     "resultsFactory": resultsFactory,
     "maxSearchDays": maxSearchDays,
@@ -34,7 +34,7 @@ export val plan = (query: RangeQuery, origin: StopId, destination: StopId, date:
   // nothing (or running past `endTime`) ends the search and yields everything gathered so far.
   // The tail self-call compiles to a loop, so this is the idiomatic form of the TS `while`.
   val searchFrom = (t: Time, acc: Journey[]): Journey[] =>
-    return if t >= endTime then
+    if t >= endTime then
       acc
     else
       val newResults = groupPlan(query["groupQuery"], [origin], [destination], date, t)

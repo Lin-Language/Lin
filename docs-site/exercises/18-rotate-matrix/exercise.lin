@@ -17,4 +17,4 @@
 //   solve([])      // []
 
 export val solve = (m: Int32[][]): Int32[][] =>
-  return []
+  []

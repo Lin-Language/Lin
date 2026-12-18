@@ -33,8 +33,10 @@ type Step = Cursor | Failure
 
 // Token kind at `pos`, or "eof" past the end.
 val kindAt = (tokens: Token[], pos: Int32): TokenKind | "eof" =>
-  if pos >= tokens.length() then return "eof"
-  return tokens[pos]["kind"]
+  if pos >= tokens.length() then
+    "eof"
+  else
+    tokens[pos]["kind"]
 
 // The binary operator token at `pos` when it is `a` or `b`, else Null.
 val operatorAt = (tokens: Token[], pos: Int32, a: Operator, b: Operator): Operator | Null =>
@@ -69,50 +71,58 @@ val parseFactor = (tokens: Token[], pos: Int32): Step =>
 // term = factor (('*' | '/') factor)*  — left-associative fold over the * / run.
 val parseTermLoop = (tokens: Token[], left: Ast, pos: Int32): Step =>
   val op = operatorAt(tokens, pos, "*", "/")
-  if op == null then
-    return {
+  return if op == null then
+    {
       "type": "cursor",
       "node": left,
       "pos": pos
     }
-  val right = parseFactor(tokens, pos + 1)
-  if right is Failure then return right
-  val node: Ast = {
-    "kind": "binop",
-    "op": op,
-    "left": left,
-    "right": right["node"]
-  }
-  return parseTermLoop(tokens, node, right["pos"])
+  else
+    val right = parseFactor(tokens, pos + 1)
+    match right
+      is Failure => right
+      else =>
+        val node: Ast = {
+          "kind": "binop",
+          "op": op,
+          "left": left,
+          "right": right["node"]
+        }
+        parseTermLoop(tokens, node, right["pos"])
 
 val parseTerm = (tokens: Token[], pos: Int32): Step =>
   val first = parseFactor(tokens, pos)
-  if first is Failure then return first
-  return parseTermLoop(tokens, first["node"], first["pos"])
+  return match first
+    is Failure => first
+    else => parseTermLoop(tokens, first["node"], first["pos"])
 
 // expr = term (('+' | '-') term)*  — left-associative fold over the + - run.
 val parseExprLoop = (tokens: Token[], left: Ast, pos: Int32): Step =>
   val op = operatorAt(tokens, pos, "+", "-")
-  if op == null then
-    return {
+  return if op == null then
+    {
       "type": "cursor",
       "node": left,
       "pos": pos
     }
-  val right = parseTerm(tokens, pos + 1)
-  if right is Failure then return right
-  val node: Ast = {
-    "kind": "binop",
-    "op": op,
-    "left": left,
-    "right": right["node"]
-  }
-  return parseExprLoop(tokens, node, right["pos"])
+  else
+    val right = parseTerm(tokens, pos + 1)
+    match right
+      is Failure => right
+      else =>
+        val node: Ast = {
+          "kind": "binop",
+          "op": op,
+          "left": left,
+          "right": right["node"]
+        }
+        parseExprLoop(tokens, node, right["pos"])
 
 val parseExpr = (tokens: Token[], pos: Int32): Step =>
   val first = parseTerm(tokens, pos)
-  if first is Failure then return first
-  return parseExprLoop(tokens, first["node"], first["pos"])
+  return match first
+    is Failure => first
+    else => parseExprLoop(tokens, first["node"], first["pos"])
 
 // Public entry point: token array -> { "type": "success", "value": <ast> } or a failure.
 // A well-formed expression must consume the whole stream (no trailing tokens).

@@ -29,7 +29,7 @@ val task = (i: Int32): Int32 =>
 
 // await yields T | Error (§24.2.2); recover a faulted task as 0 before summing.
 val recoverInt = (result: Int32 | Error): Int32 =>
-  return match result
+  match result
     is Int32 => result
     else => 0
 

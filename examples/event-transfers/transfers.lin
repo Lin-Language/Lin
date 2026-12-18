@@ -12,7 +12,7 @@ import { Emitter, emitter, send, drain, stop } from "std/event"
 export type Transfer = { "origin": String, "destination": String, "duration": Int32 }
 
 export val makeTransfer = (origin: String, dest: String, secs: Int32): Transfer =>
-  return {
+  {
     "origin": origin,
     "destination": dest,
     "duration": secs
@@ -30,7 +30,7 @@ export val SAMPLE: Transfer = {
 // Build a fresh transfer-collector emitter: a worker that folds each emitted `Transfer` into a
 // `Transfer[]` state. (The handle is an opaque `Emitter` (§24.1) but the payload is fully typed.)
 export val transferSink = (): Emitter<Transfer, Transfer[]> =>
-  return emitter(
+  emitter(
     (t: Transfer, acc: Transfer[]): Transfer[] =>
       acc.push(t)
       return acc,

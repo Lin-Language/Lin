@@ -12,7 +12,7 @@ type Leg = Wait | Ride | Walk
 
 val stops: Stop[] = range(0, 4096).map(i => { "arr": i * 60, "dep": i * 60 + 30, "seq": i % 17, "flags": i % 3 })
 val mkLeg = (i: Int32): Leg =>
-  return if i % 3 == 0 then
+  if i % 3 == 0 then
     { "op": "wait", "secs": i }
   else if i % 3 == 1 then
     {
@@ -25,7 +25,7 @@ val mkLeg = (i: Int32): Leg =>
 val legs: Leg[] = range(0, 4096).map(mkLeg)
 
 val cost = (l: Leg): Int64 =>
-  return match l
+  match l
     is Wait => l["secs"]
     is Ride => l["to"] - l["from"]
     is Walk => l["metres"] / 2i64

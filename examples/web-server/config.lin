@@ -23,7 +23,7 @@ export type FieldSpec = { "type": String, "default": String | Int32 | Boolean | 
 // The config schema, by field name. `name` is required so it has no default and must be
 // supplied by the caller.
 export val schema = (): { String: FieldSpec } =>
-  return {
+  {
     "host": { "type": "string", "default": "0.0.0.0" },
     "port": { "type": "int", "default": 3000 },
     "debug": { "type": "bool", "default": false },
@@ -32,7 +32,7 @@ export val schema = (): { String: FieldSpec } =>
 
 // The runtime type tag of an AnyVal value, as one of our schema type names.
 val typeName = (v: AnyVal): String =>
-  return match v
+  match v
     is String => "string"
     is Int32 => "int"
     is Boolean => "bool"

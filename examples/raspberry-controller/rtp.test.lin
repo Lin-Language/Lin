@@ -11,7 +11,7 @@ import { range, map } from "std/iter"
 // PAYLOAD_TYPE = 96; with marker, byte 1 = 0x80 | 96 = 224.
 // A NAL of exactly `n` bytes made by cycling `seed`.
 val repeated = (seed: UInt8[], n: Int32): UInt8[] =>
-  return range(0, n).map(i => seed[i % seed.length()])
+  range(0, n).map(i => seed[i % seed.length()])
 
 val s = suite("raspberry-rtp", [
   // single_nal_small_packet: header bytes, SSRC at [8..12], payload verbatim.

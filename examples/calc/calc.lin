@@ -7,4 +7,4 @@ import { parse } from "./parser"
 import { evalAst, Evaluated } from "./eval"
 
 export val calc = (src: String): Evaluated =>
-  return evalAst(parse(tokenize(src)))
+  evalAst(parse(tokenize(src)))

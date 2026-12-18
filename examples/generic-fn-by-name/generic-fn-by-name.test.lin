@@ -3,7 +3,7 @@ import { toString } from "std/string"
 
 val id = <T>(x: T): T => x
 val ap = (g: (Int32) => Int32 | Null, v: Int32): String =>
-  return match g(v)
+  match g(v)
     is Null => "null"
     else => "int"
 val ap64 = (g: (Int32) => Int64, v: Int32): Int64 => g(v) + 1i64

@@ -4,7 +4,7 @@ import { decimal, fromInt, add, sub, mul, div, round, cmp, eq, toString, scale, 
 // Unwrap a known-valid Decimal (compile-time-safe literal). Panics at runtime if e is an Error,
 // but since the test strings are all valid literals, this never fires in practice.
 val unwrap = (e: Decimal | Error): Decimal =>
-  return match e
+  match e
     is Error => fromInt(0)
     else => e
 

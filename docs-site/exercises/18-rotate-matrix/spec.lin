@@ -3,7 +3,7 @@ import { range, map, for } from "std/iter"
 import { push, length } from "std/array"
 
 export val tests = (solve: (Int32[][]) => Int32[][]): Suite =>
-  return suite("18-rotate-matrix", [
+  suite("18-rotate-matrix", [
     test("2x2 matrix", () =>
       [expect(solve([[1, 2], [3, 4]])).toBe([[3, 1], [4, 2]])]
     ),

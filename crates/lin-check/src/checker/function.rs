@@ -708,7 +708,7 @@ impl Checker {
                 _ => None,
             },
         };
-        self.push_ret_frame(declared_ret.clone(), None, block_body, Self::body_end_span(body));
+        self.push_ret_frame(declared_ret.clone(), None, block_body, Self::body_end_span(body), false);
         // CHECK the body bidirectionally against the declared return type when that type is
         // structured (an object/named/union, or one mentioning a `StrLit` singleton). This pushes
         // the expected type into `if`/`match` arms (see `check_branch_against`), which:
@@ -1292,7 +1292,7 @@ impl Checker {
         } else {
             None
         };
-        self.push_ret_frame(declared_ret.clone(), ret_hint, block_body, Self::body_end_span(body));
+        self.push_ret_frame(declared_ret.clone(), ret_hint, block_body, Self::body_end_span(body), true);
         let body_in_fn_ctx = self.function_typed_context || declared_ret.as_ref().is_some_and(super::expr::type_mentions_function);
         let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, body_in_fn_ctx);
         let typed_body_raw = match &declared_ret {

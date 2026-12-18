@@ -14,4 +14,4 @@
 //   solve([4], 4)                // 0
 
 export val solve = (xs: Int32[], target: Int32): Int32 =>
-  return -1
+  -1

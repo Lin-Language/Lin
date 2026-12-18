@@ -9,20 +9,20 @@ export type StopId = "r" | "o" | "y" | "g" | "b" | "v"
 
 // One character to a stop, or null when it is not one.
 export val toStop = (c: String): StopId | Null =>
-  return match c
+  match c
     is StopId => c
     else => null
 
 // Every character of `s` that names a stop, in order.
 export val stopsOf = (s: String): StopId[] =>
-  return s
+  s
     .split("")
     .map(toStop)
     .compact()
 
 // The same, without the intermediate nulls.
 export val stopsOfFlat = (s: String): StopId[] =>
-  return s
+  s
     .split("")
     .flatMap(c =>
       match c
@@ -32,7 +32,7 @@ export val stopsOfFlat = (s: String): StopId[] =>
 
 // The next stop round the loop; the else branch sees only the remaining members.
 export val next = (s: StopId): StopId =>
-  return match s
+  match s
     is "r" => "o"
     is "o" => "y"
     is "y" => "g"

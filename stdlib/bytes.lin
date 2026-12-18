@@ -30,7 +30,7 @@ import foreign "lin-runtime"
 // @returns a new `UInt8[]` containing the bytes in the range.
 // @example slice([10, 20, 30, 40, 50], 1, 4)   // [20, 30, 40]
 export val slice = (buf: UInt8[], start: Int32, end: Int32): UInt8[] =>
-  return arraySlice(buf, start, end)
+  arraySlice(buf, start, end)
 
 // --- big-endian reads ------------------------------------------------------
 // Read a big-endian UInt16 from `b` at byte offset `off`.
@@ -39,21 +39,21 @@ export val slice = (buf: UInt8[], start: Int32, end: Int32): UInt8[] =>
 // @returns the 16-bit value read from `b[off..off+2]`.
 // @example u16FromBe([0xBE, 0xEF], 0)   // 0xBEEF
 export val u16FromBe = (b: UInt8[], off: Int32): UInt16 =>
-  return toUInt16((toUInt16(b[off]) << 8) | toUInt16(b[off + 1]))
+  toUInt16((toUInt16(b[off]) << 8) | toUInt16(b[off + 1]))
 
 // Read a big-endian UInt32 from `b` at byte offset `off`.
 // @param b    the byte buffer.
 // @param off  the offset of the first (most-significant) byte.
 // @returns the 32-bit value read from `b[off..off+4]`.
 export val u32FromBe = (b: UInt8[], off: Int32): UInt32 =>
-  return (toUInt32(b[off]) << 24) | (toUInt32(b[off + 1]) << 16) | (toUInt32(b[off + 2]) << 8) | toUInt32(b[off + 3])
+  (toUInt32(b[off]) << 24) | (toUInt32(b[off + 1]) << 16) | (toUInt32(b[off + 2]) << 8) | toUInt32(b[off + 3])
 
 // Read a big-endian UInt64 from `b` at byte offset `off`.
 // @param b    the byte buffer.
 // @param off  the offset of the first (most-significant) byte.
 // @returns the 64-bit value read from `b[off..off+8]`.
 export val u64FromBe = (b: UInt8[], off: Int32): UInt64 =>
-  return (toUInt64(b[off]) << 56) | (toUInt64(b[off + 1]) << 48) | (toUInt64(b[off + 2]) << 40) | (toUInt64(b[off + 3]) << 32) | (toUInt64(b[off + 4]) << 24) | (toUInt64(b[off + 5]) << 16) | (toUInt64(b[off + 6]) << 8) | toUInt64(b[off + 7])
+  (toUInt64(b[off]) << 56) | (toUInt64(b[off + 1]) << 48) | (toUInt64(b[off + 2]) << 40) | (toUInt64(b[off + 3]) << 32) | (toUInt64(b[off + 4]) << 24) | (toUInt64(b[off + 5]) << 16) | (toUInt64(b[off + 6]) << 8) | toUInt64(b[off + 7])
 
 // --- little-endian reads ---------------------------------------------------
 // Read a little-endian UInt16 from `b` at byte offset `off`.
@@ -61,21 +61,21 @@ export val u64FromBe = (b: UInt8[], off: Int32): UInt64 =>
 // @param off  the offset of the first (least-significant) byte.
 // @returns the 16-bit value read from `b[off..off+2]`.
 export val u16FromLe = (b: UInt8[], off: Int32): UInt16 =>
-  return toUInt16((toUInt16(b[off + 1]) << 8) | toUInt16(b[off]))
+  toUInt16((toUInt16(b[off + 1]) << 8) | toUInt16(b[off]))
 
 // Read a little-endian UInt32 from `b` at byte offset `off`.
 // @param b    the byte buffer.
 // @param off  the offset of the first (least-significant) byte.
 // @returns the 32-bit value read from `b[off..off+4]`.
 export val u32FromLe = (b: UInt8[], off: Int32): UInt32 =>
-  return (toUInt32(b[off + 3]) << 24) | (toUInt32(b[off + 2]) << 16) | (toUInt32(b[off + 1]) << 8) | toUInt32(b[off])
+  (toUInt32(b[off + 3]) << 24) | (toUInt32(b[off + 2]) << 16) | (toUInt32(b[off + 1]) << 8) | toUInt32(b[off])
 
 // Read a little-endian UInt64 from `b` at byte offset `off`.
 // @param b    the byte buffer.
 // @param off  the offset of the first (least-significant) byte.
 // @returns the 64-bit value read from `b[off..off+8]`.
 export val u64FromLe = (b: UInt8[], off: Int32): UInt64 =>
-  return (toUInt64(b[off + 7]) << 56) | (toUInt64(b[off + 6]) << 48) | (toUInt64(b[off + 5]) << 40) | (toUInt64(b[off + 4]) << 32) | (toUInt64(b[off + 3]) << 24) | (toUInt64(b[off + 2]) << 16) | (toUInt64(b[off + 1]) << 8) | toUInt64(b[off])
+  (toUInt64(b[off + 7]) << 56) | (toUInt64(b[off + 6]) << 48) | (toUInt64(b[off + 5]) << 40) | (toUInt64(b[off + 4]) << 32) | (toUInt64(b[off + 3]) << 24) | (toUInt64(b[off + 2]) << 16) | (toUInt64(b[off + 1]) << 8) | toUInt64(b[off])
 
 // --- big-endian writes -----------------------------------------------------
 // Serialize a UInt16 to its 2-byte big-endian representation.
@@ -177,13 +177,13 @@ export val u64ToLe = (v: UInt64): UInt8[] =>
 // @param f  the float.
 // @returns the 32-bit pattern of `f`.
 export val f32ToBits = (f: Float32): UInt32 =>
-  return lin_f32_to_bits(f)
+  lin_f32_to_bits(f)
 
 // Reinterpret a UInt32 bit pattern as a Float32 (IEEE-754).
 // @param u  the 32-bit pattern.
 // @returns the Float32 with those bits.
 export val f32FromBits = (u: UInt32): Float32 =>
-  return lin_f32_from_bits(u)
+  lin_f32_from_bits(u)
 
 // Reinterpret the bit pattern of a Float64 as a UInt64 (IEEE-754 bits).
 // @param f  the double.
@@ -191,27 +191,27 @@ export val f32FromBits = (u: UInt32): Float32 =>
 // @example f64ToBits(1.0)                  // 0x3FF0000000000000
 // @example f64FromBits(f64ToBits(1.0))     // 1.0
 export val f64ToBits = (f: Float64): UInt64 =>
-  return lin_f64_to_bits(f)
+  lin_f64_to_bits(f)
 
 // Reinterpret a UInt64 bit pattern as a Float64 (IEEE-754).
 // @param u  the 64-bit pattern.
 // @returns the Float64 with those bits.
 export val f64FromBits = (u: UInt64): Float64 =>
-  return lin_f64_from_bits(u)
+  lin_f64_from_bits(u)
 
 // --- float (de)serialization (big-endian) ----------------------------------
 // Serialize a Float32 to its 4-byte big-endian IEEE-754 representation.
 // @param f  the value to encode.
 // @returns a 4-byte `UInt8[]`, most-significant byte first.
 export val f32ToBe = (f: Float32): UInt8[] =>
-  return u32ToBe(f32ToBits(f))
+  u32ToBe(f32ToBits(f))
 
 // Read a big-endian IEEE-754 Float32 from `b` at byte offset `off`.
 // @param b    the byte buffer.
 // @param off  the offset of the first byte.
 // @returns the decoded Float32 from `b[off..off+4]`.
 export val f32FromBe = (b: UInt8[], off: Int32): Float32 =>
-  return f32FromBits(u32FromBe(b, off))
+  f32FromBits(u32FromBe(b, off))
 
 // Serialize a Float64 to its 8-byte big-endian IEEE-754 representation.
 // @param f  the value to encode.
@@ -219,38 +219,38 @@ export val f32FromBe = (b: UInt8[], off: Int32): Float32 =>
 // @example val bytes: UInt8[] = f64ToBe(3.14159)   // 8 bytes
 // @example f64FromBe(bytes, 0)                      // 3.14159
 export val f64ToBe = (f: Float64): UInt8[] =>
-  return u64ToBe(f64ToBits(f))
+  u64ToBe(f64ToBits(f))
 
 // Read a big-endian IEEE-754 Float64 from `b` at byte offset `off`.
 // @param b    the byte buffer.
 // @param off  the offset of the first byte.
 // @returns the decoded Float64 from `b[off..off+8]`.
 export val f64FromBe = (b: UInt8[], off: Int32): Float64 =>
-  return f64FromBits(u64FromBe(b, off))
+  f64FromBits(u64FromBe(b, off))
 
 // --- float (de)serialization (little-endian) --------------------------------
 // Serialize a Float32 to its 4-byte little-endian IEEE-754 representation.
 // @param f  the value to encode.
 // @returns a 4-byte `UInt8[]`, least-significant byte first.
 export val f32ToLe = (f: Float32): UInt8[] =>
-  return u32ToLe(f32ToBits(f))
+  u32ToLe(f32ToBits(f))
 
 // Read a little-endian IEEE-754 Float32 from `b` at byte offset `off`.
 // @param b    the byte buffer.
 // @param off  the offset of the first byte.
 // @returns the decoded Float32 from `b[off..off+4]`.
 export val f32FromLe = (b: UInt8[], off: Int32): Float32 =>
-  return f32FromBits(u32FromLe(b, off))
+  f32FromBits(u32FromLe(b, off))
 
 // Serialize a Float64 to its 8-byte little-endian IEEE-754 representation.
 // @param f  the value to encode.
 // @returns an 8-byte `UInt8[]`, least-significant byte first.
 export val f64ToLe = (f: Float64): UInt8[] =>
-  return u64ToLe(f64ToBits(f))
+  u64ToLe(f64ToBits(f))
 
 // Read a little-endian IEEE-754 Float64 from `b` at byte offset `off`.
 // @param b    the byte buffer.
 // @param off  the offset of the first byte.
 // @returns the decoded Float64 from `b[off..off+8]`.
 export val f64FromLe = (b: UInt8[], off: Int32): Float64 =>
-  return f64FromBits(u64FromLe(b, off))
+  f64FromBits(u64FromLe(b, off))

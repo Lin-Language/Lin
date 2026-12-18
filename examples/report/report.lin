@@ -12,7 +12,7 @@ export type Stats = { "count": Int32, "total": Int32, "average": Int32, "top": S
 
 // Parse every line, keeping the value of each row that parsed.
 export val validRecords = (lines: String[]): Record[] =>
-  return lines.flatMap(line =>
+  lines.flatMap(line =>
     val r = parseRow(line)
     return match r
       is Success => [r["value"]]
@@ -21,7 +21,7 @@ export val validRecords = (lines: String[]): Record[] =>
 
 // The error messages from the rows that failed to parse.
 export val parseErrors = (lines: String[]): String[] =>
-  return lines.flatMap(line =>
+  lines.flatMap(line =>
     val r = parseRow(line)
     return match r
       is Failure => [r["error"]]
@@ -51,7 +51,7 @@ export val stats = (records: Record[]): Stats =>
 
 // A trailing "skipped N bad row(s)" note, or "" when every row parsed.
 val errorNote = (errs: String[]): String =>
-  return if errs.length() == 0 then
+  if errs.length() == 0 then
     ""
   else
     "\nskipped ${errs.length()} bad row(s)"

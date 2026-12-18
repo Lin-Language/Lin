@@ -28,7 +28,7 @@ val EXIT_CHECK_FAILED = 1
 val EXIT_NO_VULKAN = 3
 
 val title = (g: Game): String =>
-  return "Glowdrift - score ${g["score"]} - lives ${g["lives"]}"
+  "Glowdrift - score ${g["score"]} - lives ${g["lives"]}"
 
 // Scripted run: the autopilot plays `frames` fixed steps, then the last frame is checked and
 // optionally saved.

@@ -16,12 +16,12 @@ var gn: N | Null = null
 var ge: E = { "k": "num", "v": 0 }
 
 val ev = (e: E): Int32 =>
-  return match e
+  match e
     is Num => e["v"]
     is Add => ev(e["l"]) + ev(e["r"])
 
 val build = (n: Int32): E =>
-  return if n == 0 then
+  if n == 0 then
     { "k": "num", "v": 1 }
   else
     {
@@ -32,22 +32,22 @@ val build = (n: Int32): E =>
 
 // tail-recursive with several owned params, swapping
 val swap = (a: P, b: P, n: Int32): P =>
-  return if n == 0 then a else swap(b, a, n - 1)
+  if n == 0 then a else swap(b, a, n - 1)
 
 val swapN = (a: N | Null, b: N | Null, n: Int32): N | Null =>
-  return if n == 0 then a else swapN(b, a, n - 1)
+  if n == 0 then a else swapN(b, a, n - 1)
 
 val swapArr = (a: P[], b: P[], n: Int32): P[] =>
-  return if n == 0 then a else swapArr(b, a, n - 1)
+  if n == 0 then a else swapArr(b, a, n - 1)
 
 val swapE = (a: E, b: E, n: Int32): E =>
-  return if n == 0 then a else swapE(b, a, n - 1)
+  if n == 0 then a else swapE(b, a, n - 1)
 
 val accumList = (n: Int32, acc: T | Null): T | Null =>
-  return if n == 0 then acc else accumList(n - 1, { "v": n, "next": acc })
+  if n == 0 then acc else accumList(n - 1, { "v": n, "next": acc })
 
 val sumList = (l: T | Null, s: Int32): Int32 =>
-  return match l
+  match l
     is Null => s
     else => sumList(l["next"], s + l["v"])
 

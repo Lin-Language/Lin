@@ -10,13 +10,13 @@ type Add = { "k": "add", "l": E, "r": E }
 type E = Num | Add
 
 val ev = (e: E): Int32 =>
-  return match e
+  match e
     is Num => e["v"]
     is Add => ev(e["l"]) + ev(e["r"])
 
 // tail call with swap of sum nodes
 val swapLoop = (a: E, b: E, n: Int32): E =>
-  return if n == 0 then a else swapLoop(b, a, n - 1)
+  if n == 0 then a else swapLoop(b, a, n - 1)
 
 val t1 = (): Null =>
   val a: E = { "k": "num", "v": 1 }

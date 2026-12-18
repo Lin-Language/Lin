@@ -34,29 +34,39 @@ val optDelimByte = (opts: CsvOptions): Int32 =>
 // ASCII codepoint is exactly one UTF-8 byte, so a 1-byte length is the single-ASCII-codepoint test.
 val optDelimInvalid = (opts: CsvOptions): Boolean =>
   val d = opts["delimiter"]
-  if d == null then return false
-  val n = lengthBytes(d)
-  val b0 = byteAt(d, 0)
-  return n != 1 || b0 == QUOTE || b0 == CR || b0 == LF
+  return if d == null then
+    false
+  else
+    val n = lengthBytes(d)
+    val b0 = byteAt(d, 0)
+    n != 1 || b0 == QUOTE || b0 == CR || b0 == LF
 
 val optTrim = (opts: CsvOptions): Boolean =>
-  return opts["trim"] == true
+  opts["trim"] == true
 
 // Advance `start` past leading ASCII space (32) / tab (9), stopping at `end`. Tail-recursive
 // (TCO'd to a byte loop) — no throwaway range array (the old `range(0,n).while` allocated a
 // length-n Int32 array per trimmed field).
 val trimStart = (s: String, start: Int32, end: Int32): Int32 =>
-  if start >= end then return start
-  val b = byteAt(s, start)
-  if b == 32 || b == 9 then return trimStart(s, start + 1, end)
-  return start
+  if start < end then
+    val b = byteAt(s, start)
+    if b == 32 || b == 9 then
+      trimStart(s, start + 1, end)
+    else
+      start
+  else
+    start
 
 // Retract `end` past trailing ASCII space / tab, stopping at `start`. Tail-recursive (TCO'd).
 val trimEnd = (s: String, start: Int32, end: Int32): Int32 =>
-  if end <= start then return end
-  val b = byteAt(s, end - 1)
-  if b == 32 || b == 9 then return trimEnd(s, start, end - 1)
-  return end
+  if end > start then
+    val b = byteAt(s, end - 1)
+    if b == 32 || b == 9 then
+      trimEnd(s, start, end - 1)
+    else
+      end
+  else
+    end
 
 // Trim leading/trailing ASCII space (32) and tab (9) from an unquoted field. Byte-scanned.
 val trimAsciiWs = (s: String): String =>
@@ -203,7 +213,7 @@ val scanRecord = (s: String, n: Int32, start: Int32, delim: Int32, trim: Boolean
 // the captured-`.for` form is used in `mapRecords` below. Regression guards live in
 // crates/lin/tests/integration.rs.)
 val scanRows = (rows: String[][], s: String, n: Int32, pos: Int32, delim: Int32, trim: Boolean): { "rows": String[][], "pos": Int32, "ok": Boolean } =>
-  return if pos >= n then
+  if pos >= n then
     {
       "rows": rows,
       "pos": pos,
@@ -232,7 +242,7 @@ val scanRows = (rows: String[][], s: String, n: Int32, pos: Int32, delim: Int32,
 //          unterminated quoted field or a stray quote).
 // @example parse("a,b\n1,2")  // [["a", "b"], ["1", "2"]]
 export val parse = (s: String, opts: CsvOptions = {}): String[][] | Error =>
-  return if optDelimInvalid(opts) then
+  if optDelimInvalid(opts) then
     {
       "type": "error",
       "message": "csv: delimiter must be a single character that is not '\"', CR, or LF"
@@ -308,7 +318,7 @@ val needsQuote = (field: String, delim: Int32): Boolean =>
 
 // Render one field: quote-iff-special, doubling any embedded `"`.
 val renderField = (field: String, delim: Int32): String =>
-  return if needsQuote(field, delim) then
+  if needsQuote(field, delim) then
     val n = lengthBytes(field)
     val parts: String[] = []
     push(parts, "\"")
@@ -356,7 +366,7 @@ export val stringify = (csvRows: String[][], opts: CsvOptions = {}): String =>
 // order is deterministic but follows the map's key-iteration order. The union-of-keys property,
 // missing-column-as-empty-field, and parse∘stringify round-trip all still hold.
 val collectKeys = (records: { String: String }[], header: String[], seen: { String: Boolean }, i: Int32, total: Int32): Null =>
-  return if i >= total then
+  if i >= total then
     null
   else
     val ks = keys(records[i])
@@ -364,7 +374,7 @@ val collectKeys = (records: { String: String }[], header: String[], seen: { Stri
     collectKeys(records, header, seen, i + 1, total)
 
 val addNewKeys = (ks: String[], header: String[], seen: { String: Boolean }, j: Int32, kn: Int32): Null =>
-  return if j >= kn then
+  if j >= kn then
     null
   else
     val k = ks[j]
@@ -376,14 +386,14 @@ val addNewKeys = (ks: String[], header: String[], seen: { String: Boolean }, j: 
 // Build the positional row for one record over the resolved `header` (missing key -> ""). Returns a
 // fresh `String[]` via `map` (no captured push).
 val recordRow = (rec: { String: String }, header: String[]): String[] =>
-  return header.map(k =>
+  header.map(k =>
     val v = rec[k]
     return if v == null then "" else "${v}"
   )
 
 // Append each record's positional row to `csvRows` (threaded as a parameter).
 val appendRecordRows = (records: { String: String }[], header: String[], csvRows: String[][], i: Int32, total: Int32): Null =>
-  return if i >= total then
+  if i >= total then
     null
   else
     push(csvRows, recordRow(records[i], header))
@@ -425,7 +435,7 @@ import foreign "lin-runtime"
 // @param opts  accepts `{ delimiter, trim }`; the delimiter defaults to ",".
 // @returns a `Stream<String[]>` of rows.
 export val rows = (src: Stream<UInt8[]>, opts: CsvOptions = {}): Stream<String[]> =>
-  return lin_stream_csv_rows(src, optDelimByte(opts))
+  lin_stream_csv_rows(src, optDelimByte(opts))
 
 import foreign "lin-runtime"
   val lin_stream_csv_records: (Stream, Int32) => Stream<{ String: String }>

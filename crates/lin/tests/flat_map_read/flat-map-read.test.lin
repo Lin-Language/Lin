@@ -35,7 +35,7 @@ val nullableMap = (): { String: Int32 | Null } =>
   return m
 
 val describe = (x: Int32 | Null): String =>
-  return if x is Int32 then "int ${x}" else "null"
+  if x is Int32 then "int ${x}" else "null"
 
 val takesNullable = (x: Int32 | Null): Int32 => x ?? -1
 
