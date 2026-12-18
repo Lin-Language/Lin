@@ -536,7 +536,8 @@ impl Checker {
     /// concrete type does). `None` when the type is not ordered (a Boolean, array, record, function, ...).
     fn order_kind(&self, ty: &Type) -> Option<OrderKind> {
         match ty {
-            _ if ty.is_numeric() || matches!(ty, Type::IntLit(_)) => Some(OrderKind::Num),
+            _ if ty.is_numeric() => Some(OrderKind::Num),
+            Type::IntLit(n) if i32::try_from(*n).is_ok() => Some(OrderKind::Num),
             Type::Str | Type::StrLit(_) => Some(OrderKind::Str),
             Type::TypeVar(_) | Type::Never | Type::Null => Some(OrderKind::Dyn),
             Type::Union(ms) => {
@@ -646,8 +647,9 @@ enum OrderKind {
     Dyn,
 }
 
-/// The base integer type of an integer-literal type or a union of them (`Int32`, or `Int64` when a
-/// member does not fit), or `None` for any other type.
+/// `Int32` for an integer-literal type or a union of them whose members all fit in an `Int32`, the
+/// width such a value is stored at; `None` for any other type, including a union with a member that
+/// does not fit.
 fn int_lit_base(ty: &Type) -> Option<Type> {
     fn max_lit(ty: &Type) -> Option<(i64, i64)> {
         match ty {
@@ -666,5 +668,5 @@ fn int_lit_base(ty: &Type) -> Option<Type> {
         }
     }
     let (lo, hi) = max_lit(ty)?;
-    Some(if i32::try_from(lo).is_ok() && i32::try_from(hi).is_ok() { Type::Int32 } else { Type::Int64 })
+    (i32::try_from(lo).is_ok() && i32::try_from(hi).is_ok()).then_some(Type::Int32)
 }

@@ -860,6 +860,11 @@ pub(crate) fn lower_block_stmts(
     // capture each other (mutual recursion) form a strongly connected group, lowered together.
     let order = fn_capture_order(stmts, &inner_fn_indices);
 
+    if order.iter().any(|u| u.len() > 1) {
+        lower_block_with_groups(stmts, &inner_fn_indices, &order, builder, ctx);
+        return vec![];
+    }
+
     let fn_stmt_positions: Vec<usize> = stmts
         .iter()
         .enumerate()
@@ -3270,4 +3275,188 @@ fn is_tagged_box_ty(ty: &Type) -> bool {
         && !is_nullable_sum(ty)
         && !is_nullable_sealed_record(ty)
         && !crate::repr::is_named_nullable_union(ty)
+}
+
+struct FnUnit {
+    slots: Vec<usize>,
+    name: String,
+    min_pos: usize,
+    fn_deps: Vec<usize>,
+    bind_deps: Vec<(usize, String)>,
+    span: lin_common::Span,
+}
+
+fn stmt_binders(stmt: &TypedStmt) -> Vec<usize> {
+    match stmt {
+        TypedStmt::Val { slot, .. } | TypedStmt::Var { slot, .. } => vec![*slot],
+        TypedStmt::Destructure { obj_slot, fields, rest, .. } => {
+            let mut v = vec![*obj_slot];
+            v.extend(fields.iter().map(|f| f.1));
+            v.extend(*rest);
+            v
+        }
+        TypedStmt::ArrayDestructure { arr_slot, elements, rest, .. } => {
+            let mut v = vec![*arr_slot];
+            v.extend(elements.iter().map(|e| e.1));
+            v.extend(rest.as_ref().map(|r| r.0));
+            v
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Every slot of the enclosing block that `expr` reads, assigns or captures.
+fn expr_mentions(expr: &TypedExpr, out: &mut std::collections::HashSet<usize>) {
+    match expr {
+        TypedExpr::LocalGet { slot, .. } => {
+            out.insert(*slot);
+        }
+        TypedExpr::LocalSet { slot, value, .. } => {
+            out.insert(*slot);
+            expr_mentions(value, out);
+        }
+        TypedExpr::Function { captures, .. } => out.extend(captures.iter().map(|c| c.outer_slot)),
+        _ => crate::monomorphize::for_each_child(expr, &mut |c| expr_mentions(c, out)),
+    }
+}
+
+/// Lower a block that contains groups of mutually recursive local functions. A function or group is
+/// lowered at its own position, or as soon after it as everything it captures exists (the earlier
+/// functions it captures and the `val`/`var`/destructured bindings written between its members).
+/// A statement that uses one earlier forces it, lowering the functions it needs first; if a binding
+/// it captures is not initialised by then, that is a use before initialisation.
+fn lower_block_with_groups(
+    stmts: &[TypedStmt],
+    inner: &std::collections::HashMap<usize, usize>,
+    order: &[Vec<usize>],
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) {
+    use std::collections::{HashMap, HashSet};
+    let unit_of_slot: HashMap<usize, usize> =
+        order.iter().enumerate().flat_map(|(u, c)| c.iter().map(move |s| (*s, u))).collect();
+    let mut binder_pos: HashMap<usize, usize> = HashMap::new();
+    for (i, s) in stmts.iter().enumerate() {
+        if !matches!(s, TypedStmt::Val { slot, value: TypedExpr::Function { .. }, .. } if inner.contains_key(slot)) {
+            for b in stmt_binders(s) {
+                binder_pos.insert(b, i);
+            }
+        }
+    }
+    let units: Vec<FnUnit> = order
+        .iter()
+        .enumerate()
+        .map(|(u, slots)| {
+            let mut fn_deps = Vec::new();
+            let mut bind_deps = Vec::new();
+            let mut span = lin_common::Span::dummy();
+            for slot in slots {
+                if let TypedStmt::Val { value: TypedExpr::Function { captures, .. }, span: sp, .. } = &stmts[inner[slot]] {
+                    span = *sp;
+                    for c in captures {
+                        if let Some(&d) = unit_of_slot.get(&c.outer_slot) {
+                            if d != u && !fn_deps.contains(&d) {
+                                fn_deps.push(d);
+                            }
+                        } else if let Some(&pos) = binder_pos.get(&c.outer_slot) {
+                            bind_deps.push((pos, c.name.clone()));
+                        }
+                    }
+                }
+            }
+            let name = slots
+                .iter()
+                .find_map(|s| match &stmts[inner[s]] {
+                    TypedStmt::Val { name: Some(n), .. } => Some(n.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            FnUnit { slots: slots.clone(), name, min_pos: slots.iter().map(|s| inner[s]).min().unwrap(), fn_deps, bind_deps, span }
+        })
+        .collect();
+
+    struct Sched<'a> {
+        stmts: &'a [TypedStmt],
+        inner: &'a HashMap<usize, usize>,
+        units: &'a [FnUnit],
+        done: Vec<bool>,
+    }
+    impl Sched<'_> {
+        /// Lower unit `u` if everything it captures exists. With `force`, its earlier-lowered
+        /// function dependencies are lowered first. Returns the name of a captured binding that is
+        /// not yet initialised when `u` cannot be lowered.
+        fn ensure(&mut self, u: usize, processed: usize, force: bool, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Result<(), String> {
+            if self.done[u] {
+                return Ok(());
+            }
+            let unit = &self.units[u];
+            if let Some((_, n)) = unit.bind_deps.iter().find(|(pos, _)| *pos >= processed) {
+                return Err(n.clone());
+            }
+            for &d in &unit.fn_deps {
+                if force {
+                    self.ensure(d, processed, true, builder, ctx)?;
+                } else if !self.done[d] {
+                    return Err(String::new());
+                }
+            }
+            self.lower(u, builder, ctx);
+            Ok(())
+        }
+
+        fn lower(&mut self, u: usize, builder: &mut FuncBuilder, ctx: &mut LowerCtx) {
+            if self.done[u] {
+                return;
+            }
+            self.done[u] = true;
+            let group: Vec<&TypedStmt> = self.units[u].slots.iter().map(|s| &self.stmts[self.inner[s]]).collect();
+            if group.len() == 1 {
+                lower_stmt(group[0], builder, ctx);
+            } else {
+                lower_fn_group(&group, builder, ctx);
+            }
+        }
+    }
+
+    let mut sched = Sched { stmts, inner, units: &units, done: vec![false; units.len()] };
+    for (i, stmt) in stmts.iter().enumerate() {
+        let is_fn_stmt = matches!(stmt, TypedStmt::Val { slot, value: TypedExpr::Function { .. }, .. } if inner.contains_key(slot));
+        if !is_fn_stmt {
+            let mut used: HashSet<usize> = HashSet::new();
+            for_each_stmt_expr(stmt, &mut |e| expr_mentions(e, &mut used));
+            let mut used_units: Vec<usize> = used.iter().filter_map(|s| unit_of_slot.get(s).copied()).collect();
+            used_units.sort_unstable();
+            for u in used_units {
+                if let Err(binding) = sched.ensure(u, i, true, builder, ctx) {
+                    crate::lower::push_lowering_error(lin_common::Diagnostic::error(
+                        units[u].span,
+                        format!(
+                            "local function `{}` is used before `{}`, which it captures, is initialised",
+                            units[u].name, binding
+                        ),
+                    ));
+                    sched.lower(u, builder, ctx);
+                }
+            }
+            lower_stmt(stmt, builder, ctx);
+        }
+        loop {
+            let mut progressed = false;
+            for u in 0..units.len() {
+                if !sched.done[u] && units[u].min_pos <= i && sched.ensure(u, i + 1, false, builder, ctx).is_ok() {
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+    for u in 0..units.len() {
+        let _ = sched.ensure(u, stmts.len(), true, builder, ctx);
+    }
+}
+
+fn for_each_stmt_expr(stmt: &TypedStmt, f: &mut dyn FnMut(&TypedExpr)) {
+    crate::monomorphize::for_each_child_stmt(stmt, f);
 }

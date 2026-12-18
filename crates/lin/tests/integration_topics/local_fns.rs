@@ -287,3 +287,61 @@ fn test_branch_blocks_inside_parens_after_an_earlier_dedent() {
 "##);
     assert!(ok, "{msg}");
 }
+
+#[test]
+fn test_local_function_group_capturing_a_binding_declared_between_members() {
+    assert_eq!(run(r##"import { print } from "std/io"
+val f = (n: Int32): Int32 =>
+  val a = (k: Int32): Int32 => if k <= 0 then 0 else 1 + b(k - 1)
+  val bonus = n * 100
+  val b = (k: Int32): Int32 => if k <= 0 then 0 else bonus + a(k - 1)
+  a(4)
+print("${f(2)}")
+"##), vec!["402"]);
+}
+
+#[test]
+fn test_local_function_group_with_every_kind_of_binding_between_members() {
+    assert_eq!(run(r##"import { print } from "std/io"
+val f = (n: Int32): String =>
+  var count = 0
+  val label = "x${n}"
+  val {p, q} = {"p": n, "q": 2}
+  val [u, v] = [n, 3]
+  val a = (k: Int32): Int32 =>
+    count = count + 1
+    if k <= 0 then p else 1 + b(k - 1)
+  val g = (k: Int32): Int32 => k + 1
+  val m = g(2)
+  val b = (k: Int32): Int32 => if k <= 0 then q + u else v + a(k - 1)
+  "${label}:${a(3)}:${count}:${m}"
+print(f(5))
+"##), vec!["x5:12:2:3"]);
+}
+
+#[test]
+fn test_non_group_function_between_group_members_is_lowered_in_place() {
+    assert_eq!(run(r##"import { print } from "std/io"
+val f = (n: Int32): Int32 =>
+  val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
+  val h = (k: Int32): Int32 => k * n
+  val r = h(3)
+  val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
+  r + (if even(n) then 1 else 0)
+print("${f(4)}")
+"##), vec!["13"]);
+}
+
+#[test]
+fn test_local_function_group_used_before_a_captured_binding_is_rejected() {
+    let msg = run_expect_err(r##"import { print } from "std/io"
+val f = (n: Int32): Int32 =>
+  val a = (k: Int32): Int32 => if k <= 0 then 0 else 1 + b(k - 1)
+  val first = a(3)
+  val bonus = n * 100
+  val b = (k: Int32): Int32 => if k <= 0 then 0 else bonus + a(k - 1)
+  first
+print("${f(2)}")
+"##);
+    assert!(msg.contains("is used before"), "{msg}");
+}

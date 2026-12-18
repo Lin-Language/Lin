@@ -59,8 +59,6 @@ pub struct Checker {
     capture_stack: Vec<std::collections::HashMap<usize, Capture>>,
     /// Scope depth when each function was entered (parallel to capture_stack).
     function_scope_depths: Vec<usize>,
-    /// Slots of outer `var`s assigned from inside a closure; a call may run that closure.
-    closure_assigned_slots: std::collections::HashSet<usize>,
     /// (use_span, display_type, def_span) — collected for every identifier use.
     /// Used by the LSP for hover and go-to-definition.
     pub span_type_map: Vec<(Span, String, Option<Span>)>,
@@ -284,15 +282,6 @@ impl Default for Checker {
 }
 
 impl Checker {
-    /// A closure body may run after any assignment to a variable it (or another closure) assigns,
-    /// so it must not read such a variable as narrowed unless it narrows it itself. Widens those
-    /// narrowings for the duration of the body; the caller restores the returned bindings.
-    pub(crate) fn widen_outer_narrowings_for(&mut self, body: &lin_parse::ast::Expr) -> Vec<(usize, String, crate::env::VarInfo)> {
-        let mut names = std::collections::HashSet::new();
-        helpers::collect_assigned_names(body, &mut names);
-        self.env.widen_for_closure(&names, &self.closure_assigned_slots)
-    }
-
     /// Set the module's identity tag and give its quantified type parameters their own id range
     /// (#508 review), with no other module's range to avoid (the LSP's single-buffer check).
     pub fn set_module_tag(&mut self, tag: impl Into<String>) {
@@ -365,7 +354,6 @@ impl Checker {
             trailing_stmts: Vec::new(),
             capture_stack: Vec::new(),
             function_scope_depths: Vec::new(),
-            closure_assigned_slots: std::collections::HashSet::new(),
             span_type_map: Vec::new(),
             record_expr_types: false,
             expr_type_records: Vec::new(),
