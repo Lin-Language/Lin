@@ -47,7 +47,7 @@ stop(sink)
 
 fn leak_growth_prog(n: u32, body: &str) -> String {
     format!(
-        "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nimport {{ range, for }} from \"std/iter\"\nrange(0, {n}).for(i =>\n  return {body}\n)\n"
+        "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nimport {{ range, for }} from \"std/iter\"\nrange(0, {n}).for(i =>\n  {body}\n)\n"
     )
 }
 
@@ -174,7 +174,7 @@ range(0, 3).for(i =>
 fn test_leak_count_excludes_immortal_int_string_cache() {
     let prog = |n: u32| {
         format!(
-            "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nimport {{ range, for }} from \"std/iter\"\nrange(0, {n}).for(i =>\n  return print(toString(i))\n)\n"
+            "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nimport {{ range, for }} from \"std/iter\"\nrange(0, {n}).for(i =>\n  print(toString(i))\n)\n"
         )
     };
     let few = live_allocs_with_leak_runtime(&prog(6), "immortal_cache_a");
@@ -10814,7 +10814,7 @@ type Cursor = {{ "type": "cursor", "node": Ast, "pos": Int32 }}
 type Step = Cursor | Failure
 
 val factor = (pos: Int32): Step =>
-  if pos > 100 then
+  return if pos > 100 then
     {{ "type": "failure", "error": "end" }}
   else if pos % 3 == 1 then
     val inner = expr(pos + 1)
@@ -10826,7 +10826,7 @@ val factor = (pos: Int32): Step =>
     {{ "type": "cursor", "node": {{ "kind": "num", "value": pos }}, "pos": pos + 1 }}
 
 val termLoop = (left: Ast, pos: Int32): Step =>
-  if pos >= 8 then
+  return if pos >= 8 then
     {{ "type": "cursor", "node": left, "pos": pos }}
   else
     val right = factor(pos + 1)
@@ -10838,10 +10838,10 @@ val termLoop = (left: Ast, pos: Int32): Step =>
 
 val term = (pos: Int32): Step =>
   val first = factor(pos)
-  if first is Failure then first else termLoop(first["node"], first["pos"])
+  return if first is Failure then first else termLoop(first["node"], first["pos"])
 
 val exprLoop = (left: Ast, pos: Int32): Step =>
-  if pos >= 8 then
+  return if pos >= 8 then
     {{ "type": "cursor", "node": left, "pos": pos }}
   else
     val right = term(pos + 1)
@@ -10853,7 +10853,7 @@ val exprLoop = (left: Ast, pos: Int32): Step =>
 
 val expr = (pos: Int32): Step =>
   val first = term(pos)
-  if first is Failure then first else exprLoop(first["node"], first["pos"])
+  return if first is Failure then first else exprLoop(first["node"], first["pos"])
 
 range(0, {n}).for(i =>
   val r = expr(0)

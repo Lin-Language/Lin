@@ -478,7 +478,7 @@ type Shape = Circle | Rect
 val mk = (i: Int32): Shape => if i % 2 == 0 then {{ "k": "c", "r": i * 1.0 }} else {{ "k": "r", "w": i * 1.0, "h": 2.0 }}
 val shapes: Shape[] = range(0, 8).map(mk)
 range(0, {reps}).for(r =>
-  return range(0, 8).for(i =>
+  range(0, 8).for(i =>
     shapes[i] = mk(i + r)
   )
 )

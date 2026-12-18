@@ -903,7 +903,7 @@ fn test_worker_private_state_does_not_leak_at_close() {
                 "s = \"${s}${m[\"k\"][0]}\"\n    push(xs, 4)\n    u = s\n    return length(t) + length(xs) + length(s)",
             )
         } else {
-            ("", "return 0")
+            ("", "0")
         };
         format!(r#"import {{ worker, request, close }} from "std/async"
 import {{ range, for }} from "std/iter"
