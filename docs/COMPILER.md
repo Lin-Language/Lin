@@ -681,26 +681,41 @@ is a capture. Captures are sorted by slot so environment layouts are determinist
 null-test narrowing, ownership and RC paths unchanged; codegen has no `??` case. `Expr::Coalesce` exists only so the
 formatter can write `??` back out as written. New syntactic sugar should follow this pattern.
 
-### `return` elimination
+### `return`
 
-`return` (ADR-050) is parsed as `Expr::Return` and removed by `lin-parse/src/return_lower.rs` at the top of
-`Checker::check_module`, before any type checking; the formatter and LSP see the un-lowered AST. A function body
-that is a `Block` (the parser wraps an indented body, even a single expression; an inline body is a `Block` only with several statements) is treated as a
-statement sequence. The pass walks it and, at each statement that holds a `return` in statement position (an `if`
-branch, a `match` arm, a block, or a `val`/`var` initialiser's branch), moves the *statements after it* into every
-branch that can fall through, so `if c then return a` / `rest` becomes `if c then a else (rest)`. A `return e` becomes
-the tail value `e`; a path that reaches the end becomes `null`. Consequences:
+`return` (ADR-050) is `Expr::Return` in the AST and is checked, typed and lowered as a real construct.
 
-- The output has no `return`, so narrowing, `is_tail` marking, the typed IR and every IR pass are unchanged: an early
-  return in tail position is exactly an `if`/`else` chain, and a tail call stays a tail call.
-- Statements are duplicated only when two branches both fall through (an `if … then return` guard has one).
-- The end-of-body `null` is a `NullLit` with a zero-width span recorded in `FallOff`; `report_missing_returns` turns a
-  type error located there, or the function-level "body has type … | Null, declared return type is …" error, into
-  "missing `return`".
-- A `return` left after lowering (an operand, module level, an expression body) is an error from the same pass;
-  unreachable statements after a `return` are a warning.
-- `lin migrate-return` re-uses the pass in a legacy mode (`set_legacy_block_tail`) where a block body without `return`
-  keeps its old meaning, so it can type-check pre-`return` code and see which final expressions are `Null`.
+- **Placement** (`lin-parse/src/return_check.rs`, run at the top of `Checker::check_module`): `return` must be a
+  statement of a block body (directly, or as the body of an `if` branch / `match` arm / nested block in statement
+  position, or in a branch of a `val`/`var` initialiser). Module level, operands and expression bodies are errors. A
+  function body is a block body when the parser produced an `Expr::Block` for it (an indented block, even with one
+  expression, or an inline multi-statement body).
+- **Checking** (`checker/returns.rs`): each function pushes a `RetFrame` (declared type, expected-type hint, the types
+  returned so far). A `return` in *tail* position is just its value, so tail shapes, narrowing, `is_tail_call` and TCO
+  are exactly those of an implicit-return body. Any other `return` becomes `TypedExpr::Return` of type `Never` whose
+  value is checked against the declared type (with expected-type propagation) and recorded in the frame. The function's
+  result type is the union of the body's tail type and the returned types; the body block's own `ty` is then set to that
+  type so an inlined body knows its exit type. In a block body a tail expression that is not `return`/`if`/`match`/block
+  is *discarded*: the end of the body yields `Null`, which is an error ("missing `return`") when the declared type
+  excludes `Null`. A `: Null` function discards any returned value.
+- **Control flow**: `Never` drops out of `if`/`match` joins (`join_branch_types`, `unify_types`). A statement that
+  diverges (`Checker::diverges`) makes the rest of its block unreachable (warning) and applies the narrowing of the
+  other branch to the following statements (`narrow_after_diverging`), so `if r is Error then return r` narrows `r`.
+  Scoping, shadowing and local-function hoisting are those of an ordinary block, because no code moves.
+- **Lowering** (`lin-ir/src/lower/func.rs`): `FuncBuilder.ret_exits` holds one `RetExit` per function or inlined lambda
+  body. `return v` lowers `v`, coerces it to the exit type, jumps to a single shared `ret_exit` block and continues in a
+  dead block (`diverged_blocks`, like the code after a `TailCall`). `finish_ret_exit` adds the fall-off value and emits a
+  `Phi` at the exit; the existing return-coercion code then runs once on that phi. `rc_insert` derives ownership from
+  liveness after lowering, so owned locals live at an early exit are released on that path like on any other branch;
+  captured-`var` cells made on a path that leaves early are freed at the exit. Inlined combinator lambdas
+  (`inline_lambda_body`, the packed-view variant and the direct body sites) open their own exit, so a `return` leaves only
+  the lambda. Compile time and code size are linear: nothing is duplicated.
+- **`lin migrate-return`** type-checks under the old meaning (`Checker.legacy_block_tail`, set from the compile
+  crate's `MIGRATING` flag; a block body with no statement-position `return` keeps its old value) and uses a separate
+  `.lin-cache` key salt so a normal build and a migration never read each other's cached modules.
+- **Warning**: an unannotated block body whose final statement is a pure value expression (arithmetic, identifier,
+  literal, literal array/object, index read) that is discarded warns that the value is probably a forgotten `return`.
+  Calls and assignments are effects and never warn.
 
 ### `fromJson` and `is <Record>` share one schema interpreter
 

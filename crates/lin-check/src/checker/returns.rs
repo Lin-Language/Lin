@@ -99,12 +99,43 @@ impl Checker {
         let typed = self.infer_expr(expr);
         self.in_tail_position = saved;
         let typed = typed?;
+        if self.ret_frames.last().is_some_and(|f| f.declared.is_none()) && Self::probably_forgotten_return(expr, &typed.ty()) {
+            self.diagnostics.push(
+                Diagnostic::warning(span, format!("this value of type `{}` is discarded: the function falls off its end and returns `Null`", typed.ty()))
+                    .with_help("a block body returns only through `return`; add `return` in front of it if the value is the result"),
+            );
+        }
         Ok(TypedExpr::Block {
             stmts: vec![TypedStmt::Expr(typed)],
             expr: Box::new(TypedExpr::NullLit(Span::new(span.file_id, span.end, span.end))),
             ty: Type::Null,
             span,
         })
+    }
+
+    /// A discarded final expression that computes a value and does nothing else. Calls and
+    /// assignments are evaluated for their effect, so a callback that ends in one is ordinary.
+    fn probably_forgotten_return(expr: &Expr, ty: &Type) -> bool {
+        if matches!(ty, Type::Null | Type::Never) {
+            return false;
+        }
+        match expr {
+            Expr::Call { .. } | Expr::DotCall { .. } | Expr::Assign { .. } | Expr::IndexAssign { .. } => false,
+            Expr::BinaryOp { .. }
+            | Expr::UnaryOp { .. }
+            | Expr::Coalesce { .. }
+            | Expr::Ident(..)
+            | Expr::IntLit(..)
+            | Expr::FloatLit(..)
+            | Expr::StringLit(..)
+            | Expr::StringInterp(..)
+            | Expr::BoolLit(..)
+            | Expr::Array(..)
+            | Expr::Object(..)
+            | Expr::Index { .. }
+            | Expr::Function { .. } => true,
+            _ => false,
+        }
     }
 
     /// The error for a function with a declared return type that excludes `Null` when its end can

@@ -135,9 +135,6 @@ pub fn migrate_source(source: &str, path: Option<&std::path::Path>) -> Result<St
     lin_parse::return_check::walk_module_mut(&mut module, &mut |e| {
         let Expr::Function { body, return_type, span, .. } = e else { return };
         let Expr::Block(_, tail, _, _) = &**body else { return };
-        if lin_parse::return_check::stmt_ret(body) {
-            return;
-        }
         let recursive = names.get(&span.start).is_some_and(|n| tail_calls(tail, n));
         if !recursive && !needs_return(tail, return_type.is_some(), types.as_deref()) {
             return;
@@ -208,6 +205,8 @@ pub fn strip_redundant(source: &str) -> Result<String, String> {
 fn needs_return(tail: &Expr, annotated: bool, types: Option<&[(Span, Span, String)]>) -> bool {
     match tail {
         Expr::Return(..) | Expr::NullLit(_) | Expr::Assign { .. } | Expr::IndexAssign { .. } => return false,
+        // Every path already leaves through `return`.
+        _ if all_paths_return(tail) => return false,
         // `if c then effect` as the last statement of an unannotated function is a statement,
         // not a `T | Null` result.
         _ if !annotated && is_effect(tail) => return false,
@@ -220,6 +219,17 @@ fn needs_return(tail: &Expr, annotated: bool, types: Option<&[(Span, Span, Strin
         }
     }
     true
+}
+
+/// An `if`/`match`/block whose every branch ends in `return`.
+fn all_paths_return(e: &Expr) -> bool {
+    match e {
+        Expr::Return(..) => true,
+        Expr::If { then_branch, else_branch, .. } => all_paths_return(then_branch) && all_paths_return(else_branch),
+        Expr::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| all_paths_return(&a.body)),
+        Expr::Block(_, t, _, _) => all_paths_return(t),
+        _ => false,
+    }
 }
 
 /// A tail evaluated for its effect: an assignment, or an `if`/`match` whose every branch is one

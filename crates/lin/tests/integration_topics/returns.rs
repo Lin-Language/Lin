@@ -553,3 +553,421 @@ fn test_return_is_a_keyword() {
     let err = run_expect_err(&prog("val return = 1\nprint(toString(return))\n"));
     assert!(!err.is_empty());
 }
+
+fn timed_build(source: &str) -> std::time::Duration {
+    let start = std::time::Instant::now();
+    let _ = build_ir(source);
+    start.elapsed()
+}
+
+#[test]
+fn test_return_consecutive_partly_returning_ifs_compile_in_linear_time() {
+    let mut body = String::from("val f = (n: Int32): Int32 =>\n  var acc = 0\n");
+    for i in 0..14 {
+        body.push_str(&format!("  if n == {i} then\n    acc = acc + 1\n    if acc > 100 then return {i}\n"));
+    }
+    body.push_str("  return acc\nprint(toString(f(3)))\n");
+    let took = timed_build(&prog(&body));
+    assert!(took.as_secs() < 60, "14 partly returning ifs took {took:?}");
+    assert_eq!(run(&prog(&body)), ["1"]);
+}
+
+#[test]
+fn test_return_long_guard_chains_build_and_run() {
+    let mut body = String::from("val f = (n: Int32): Int32 =>\n");
+    for i in 0..300 {
+        body.push_str(&format!("  if n == {i} then return {}\n", i * 2));
+    }
+    body.push_str("  return -1\nprint(toString(f(299)))\nprint(toString(f(1000)))\n");
+    assert_eq!(run(&prog(&body)), ["598", "-1"]);
+}
+
+#[test]
+fn test_return_shadowing_after_a_guard_is_not_an_error() {
+    let out = run(&prog(
+        r#"
+val f = (c: Boolean): Int32 =>
+  val s = 1
+  if c then return s
+  val s = 2
+  return s
+print(toString(f(true)))
+print(toString(f(false)))
+"#,
+    ));
+    assert_eq!(out, ["1", "2"]);
+}
+
+#[test]
+fn test_return_local_function_before_a_guard_may_call_one_defined_after_it() {
+    let out = run(&prog(
+        r#"
+val f = (n: Int32): Int32 =>
+  val a = (x: Int32): Int32 => b(x) + 1
+  if n < 0 then return -1
+  val b = (x: Int32): Int32 => x * 2
+  return a(n)
+print(toString(f(5)))
+print(toString(f(-3)))
+"#,
+    ));
+    assert_eq!(out, ["11", "-1"]);
+}
+
+#[test]
+fn test_return_nullable_narrowing_is_not_applied_to_code_after_a_nested_return() {
+    let out = run(&prog(
+        r#"
+val f = (r: Int32 | Null, q: Boolean): Int32 =>
+  if r == null then
+    if q then return 0
+    print("null")
+  if r == null then return 5
+  return r
+print(toString(f(null, false)))
+print(toString(f(null, true)))
+print(toString(f(7, true)))
+"#,
+    ));
+    assert_eq!(out, ["null", "5", "0", "7"]);
+}
+
+#[test]
+fn test_return_val_declared_in_a_branch_is_not_visible_after_the_if() {
+    let err = run_expect_err(&prog(
+        r#"
+val f = (c: Boolean): Int32 =>
+  if c then
+    val inner = 3
+    return inner
+  return inner
+print(toString(f(true)))
+"#,
+    ));
+    assert!(err.contains("Undefined variable 'inner'"), "{err}");
+}
+
+#[test]
+fn test_return_var_initialiser_with_return_takes_the_type_of_every_branch() {
+    let out = run(&prog(
+        r#"
+val f = (n: Int32): String | Int32 =>
+  var v = if n > 0 then
+    "pos"
+  else
+    return n
+  v = "${v}!"
+  return v
+print(toString(f(2)))
+print(toString(f(-4)))
+"#,
+    ));
+    assert_eq!(out, ["pos!", "-4"]);
+}
+
+#[test]
+fn test_return_inside_every_inlined_combinator_leaves_only_that_lambda() {
+    let out = run(&prog(
+        r#"
+import { reduce } from "std/iter"
+val xs = [1, 2, 3, 4, 5]
+val mapped = xs.map(x =>
+  if x % 2 == 0 then return x * 10
+  return x
+)
+val kept = xs.filter(x =>
+  if x > 3 then return false
+  return x != 2
+)
+var seen = 0
+xs.for(x =>
+  if x == 3 then return
+  seen = seen + x
+)
+val total = xs.reduce(0, (acc: Int32, x: Int32): Int32 =>
+  if x == 4 then return acc
+  return acc + x
+)
+val outer = (): Int32 =>
+  val inner = xs.map(x =>
+    if x == 1 then return 100
+    xs.map(y =>
+      if y == 2 then return 0
+      return y
+    )
+    return x
+  )
+  return inner[0] + inner[1]
+print(toString(mapped))
+print(toString(kept))
+print(toString(seen))
+print(toString(total))
+print(toString(outer()))
+"#,
+    ));
+    assert_eq!(out, ["[1, 20, 3, 40, 5]", "[1, 3]", "12", "11", "102"]);
+}
+
+#[test]
+fn test_return_inside_while_and_nested_loops_leaves_only_that_lambda() {
+    let out = run(&prog(
+        r#"
+import { while } from "std/iter"
+val f = (): Int32 =>
+  var i = 0
+  var hits = 0
+  while(() =>
+    i = i + 1
+    if i % 2 == 0 then return true
+    hits = hits + 1
+    return i < 10
+  )
+  return hits * 100 + i
+print(toString(f()))
+"#,
+    ));
+    assert_eq!(out, ["611"]);
+}
+
+#[test]
+fn test_return_early_exit_inside_async_releases_owned_values() {
+    let src = prog(
+        r#"
+import { async, await } from "std/async"
+val work = (n: Int32): Int32 =>
+  val parts = ["a${n}", "b${n}"]
+  if n % 2 == 0 then return length(parts)
+  val joined = "${parts[0]}${parts[1]}"
+  return length(joined)
+val ps = range(0, 8).map(i => async(() => work(i)))
+print(toString(ps.map(p => await(p))))
+"#,
+    );
+    let want = run(&src);
+    assert_eq!(want, ["[2, 4, 2, 4, 2, 4, 2, 4]"]);
+    assert_eq!(run_rc_exact(&src), want);
+    if let Some(got) = run_asan_case(&src, true, true) {
+        assert_eq!(got, want);
+    }
+}
+
+#[test]
+fn test_return_tail_call_through_a_return_is_constant_stack_at_depth() {
+    let out = run(&prog(
+        r#"
+val loop = (n: Int64, acc: Int64): Int64 =>
+  if n == 0 then return acc
+  return loop(n - 1, acc + 1)
+val dotLoop = (n: Int64, acc: Int64): Int64 =>
+  if n == 0 then return acc
+  return (n - 1).dotLoop(acc + 2)
+print(toString(loop(50000000, 0)))
+print(toString(dotLoop(50000000, 0)))
+"#,
+    ));
+    assert_eq!(out, ["50000000", "100000000"]);
+}
+
+#[test]
+fn test_return_generic_functions_return_early() {
+    let out = run(&prog(
+        r#"
+val firstOr = <T>(xs: T[], fallback: T): T =>
+  if length(xs) == 0 then return fallback
+  return xs[0]
+val pick = <T>(a: T, b: T, first: Boolean): T =>
+  if first then return a
+  return b
+val none: Int32[] = []
+print(toString(firstOr(none, 9)))
+print(firstOr(["x", "y"], "z"))
+print(pick("l", "r", false))
+print(toString(pick(1, 2, true)))
+"#,
+    ));
+    assert_eq!(out, ["9", "x", "r", "1"]);
+}
+
+#[test]
+fn test_return_early_exit_in_a_function_imported_from_another_module() {
+    let proj = TempProject::new(
+        "return_cross_module",
+        &[(
+            "lib.lin",
+            "import { length } from \"std/array\"\nexport val describe = (name: String, tags: String[]): String =>\n  if length(tags) == 0 then return \"${name}: none\"\n  val first = tags[0]\n  if length(tags) == 1 then return \"${name}: ${first}\"\n  return \"${name}: many\"\nexport val gen = <T>(xs: T[], d: T): T =>\n  if length(xs) == 0 then return d\n  return xs[0]\n",
+        )],
+    );
+    let src = format!(
+        "import {{ print }} from \"std/io\"\nimport {{ describe, gen }} from \"{}\"\nprint(describe(\"a\", []))\nprint(describe(\"b\", [\"x\"]))\nprint(describe(\"c\", [\"x\", \"y\"]))\nprint(gen([\"q\"], \"d\"))\n",
+        proj.path("lib")
+    );
+    assert_eq!(run(&src), ["a: none", "b: x", "c: many", "q"]);
+}
+
+#[test]
+fn test_return_inlined_lambda_return_in_an_imported_combinator() {
+    let proj = TempProject::new(
+        "return_cross_module_inline",
+        &[(
+            "lib.lin",
+            "import { map } from \"std/iter\"\nexport val bump = (xs: Int32[]): Int32[] =>\n  return xs.map(x =>\n    if x > 2 then return x * 100\n    return x\n  )\n",
+        )],
+    );
+    let src = format!(
+        "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nimport {{ bump }} from \"{}\"\nprint(toString(bump([1, 2, 3, 4])))\n",
+        proj.path("lib")
+    );
+    assert_eq!(run(&src), ["[1, 2, 300, 400]"]);
+}
+
+#[test]
+fn test_return_early_exit_with_captured_var_cell_and_closure_live() {
+    let src = prog(
+        r#"
+val f = (n: Int32): Int32 =>
+  var count = 0
+  val bump = () =>
+    count = count + 1
+    return count
+  if n == 0 then return bump()
+  bump()
+  val g = (k: Int32): Int32 => k + count
+  if n == 1 then return g(10)
+  return bump() + g(n)
+print(toString(f(0)))
+print(toString(f(1)))
+print(toString(f(5)))
+"#,
+    );
+    let want = run(&src);
+    assert_eq!(want, ["1", "11", "9"]);
+    assert_eq!(run_rc_exact(&src), want);
+    if let Some(got) = run_asan_case(&src, true, true) {
+        assert_eq!(got, want);
+    }
+}
+
+#[test]
+fn test_return_early_exit_with_union_and_record_values_live() {
+    let src = prog(
+        r#"
+type Rec = { "name": String, "n": Int32 }
+val pick = (i: Int32): Rec | String | Null =>
+  val rec: Rec = { "name": "r${i}", "n": i }
+  val s = "s${i}"
+  if i == 0 then return null
+  if i == 1 then return s
+  if i == 2 then return rec
+  val other: Rec = { "name": "o${i}", "n": i * 2 }
+  return other
+val show = (v: Rec | String | Null): String =>
+  match v
+    is Null => return "null"
+    is String => return v
+    else => return "${v["name"]}/${toString(v["n"])}"
+print(range(0, 4).map(i => show(pick(i))).toString())
+"#,
+    );
+    let want = run(&src);
+    assert_eq!(want, ["[\"null\", \"s1\", \"r2/2\", \"o3/6\"]"]);
+    assert_eq!(run_rc_exact(&src), want);
+    if let Some(got) = run_asan_case(&src, true, true) {
+        assert_eq!(got, want);
+    }
+}
+
+fn migrate_file(path: &std::path::Path) -> String {
+    let out = lin_cmd().args(["migrate-return", path.to_str().unwrap()]).output().expect("migrate-return");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn test_migrate_return_is_idempotent_on_migrated_and_partly_migrated_code() {
+    let dir = std::env::temp_dir().join(format!("lin_migrate_idem_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m.lin");
+    let source = "val a = (x: Int32): Int32 =>\n  match x\n    is Int32 => return 1\n    else => return 2\nval b = (x: Int32): Int32 =>\n  if x > 1 then return 1 else return 2\nval h = (x: Int32): Int32 => x + 1\nval e = (x: Int32): Int32 =>\n  if x == 0 then return 0\n  val y = h(x)\n  h(y)\n";
+    fs::write(&path, source).unwrap();
+    let once = migrate_file(&path);
+    assert!(once.contains("val a = (x: Int32): Int32 =>\n  match x\n    is Int32 => return 1"), "{once}");
+    assert!(!once.contains("return match") && !once.contains("return if"), "{once}");
+    assert!(once.contains("  val y = h(x)\n  return h(y)"), "{once}");
+    assert_eq!(migrate_file(&path), once, "second run changed the file");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_migrate_return_keeps_return_on_dot_call_self_recursion() {
+    let dir = std::env::temp_dir().join(format!("lin_migrate_dot_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m.lin");
+    fs::write(&path, "val loop = (n: Int32): Int32 =>\n  if n == 0 then return 0\n  val m = n - 1\n  m.loop()\n").unwrap();
+    assert!(migrate_file(&path).contains("  return m.loop()"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_migrate_return_does_not_share_the_module_cache_with_normal_builds() {
+    let dir = std::env::temp_dir().join(format!("lin_migrate_cache_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lib.lin"), "export val helper = (x: Int32) =>\n  val y = x + 1\n  y\n").unwrap();
+    let main = dir.join("main.lin");
+    let source = "import { helper } from \"./lib\"\nval f = (x: Int32): Int32 =>\n  val z = x\n  helper(z)\n";
+    fs::write(&main, source).unwrap();
+    let check = |main: &std::path::Path| {
+        let out = lin_cmd().args(["check", main.to_str().unwrap()]).output().expect("check");
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    };
+    // Under the current meaning `helper` returns `Null`, so the unmigrated caller does not check.
+    assert!(check(&main).contains("Error"), "unmigrated caller should fail a normal check");
+    let migrated = migrate_file(&main);
+    assert!(migrated.contains("  return helper(z)"), "migration used a cache entry from a normal check:\n{migrated}");
+    fs::write(&main, source).unwrap();
+    assert!(
+        check(&main).contains("Error"),
+        "a normal check after migrating used the legacy cache entry"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_return_warns_when_an_unannotated_block_body_discards_a_computed_value() {
+    let (_, out) = check_source(&prog(
+        r#"
+val f = (x: Int32) =>
+  val y = x + 1
+  y * 2
+print(toString(f(1) == null))
+"#,
+    ));
+    assert!(out.contains("is discarded"), "{out}");
+}
+
+#[test]
+fn test_return_does_not_warn_for_effect_callbacks_or_annotated_bodies() {
+    let (ok, out) = check_source(&prog(
+        r#"
+var seen: Int32[] = []
+val record = (x: Int32) =>
+  val y = x + 1
+  push(seen, y)
+val bump = (x: Int32) =>
+  var n = 0
+  n = n + x
+val unit = (x: Int32): Null =>
+  val y = x + 1
+  y * 2
+range(0, 3).for(x =>
+  val y = x * 2
+  push(seen, y)
+)
+print(toString(record(1) == null))
+"#,
+    ));
+    assert!(ok, "{out}");
+    assert!(!out.contains("is discarded"), "{out}");
+}

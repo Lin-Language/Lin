@@ -85,7 +85,7 @@ truthiness.
   after a `return` on the same path are an unreachable-code warning.
 - `if`, `match` and blocks remain expressions: `val x = if c then 1 else 2` is unchanged, as are the arms of a
   `match` used as a value. Only a function body's final value needs `return`.
-- The result type of a function is the union of its `return` types and, when the end is reachable, `Null`.
+- The result type of a function is the union of its `return` types and, when the end is reachable, `Null`. An unannotated block body that discards a computed value (not a call or assignment) gets a warning, since `return` was probably forgotten.
 - `lin migrate-return` rewrites code written before `return` existed.
 
 **Why.** The owner asked for the Node.js shape: implicit return for one-line closures, explicit `return` for
