@@ -234,6 +234,18 @@ impl Checker {
             }
         }
 
+        // An integer-literal type (a variable narrowed by `is 0`, or a `0 | 1` union) is usable wherever
+        // its base integer type is: ordering, arithmetic and bitwise operands read at that base type.
+        let (typed_left, typed_right) = if matches!(op, BinOp::Eq | BinOp::NotEq | BinOp::And | BinOp::Or) {
+            (typed_left, typed_right)
+        } else {
+            let widen = |t: TypedExpr| match int_lit_base(&t.ty()) {
+                Some(base) => Self::coerce_to(t, &base),
+                None => t,
+            };
+            (widen(typed_left), widen(typed_right))
+        };
+
         // Spec §21: a suffixless integer literal takes its context type. When one operand of
         // an arithmetic/bitwise op is a bare integer literal (typed Int32 by default) and the
         // OTHER operand has a concrete integer type T, re-type the literal at width T so both
@@ -524,7 +536,7 @@ impl Checker {
     /// concrete type does). `None` when the type is not ordered (a Boolean, array, record, function, ...).
     fn order_kind(&self, ty: &Type) -> Option<OrderKind> {
         match ty {
-            _ if ty.is_numeric() => Some(OrderKind::Num),
+            _ if ty.is_numeric() || matches!(ty, Type::IntLit(_)) => Some(OrderKind::Num),
             Type::Str | Type::StrLit(_) => Some(OrderKind::Str),
             Type::TypeVar(_) | Type::Never | Type::Null => Some(OrderKind::Dyn),
             Type::Union(ms) => {
@@ -632,4 +644,27 @@ enum OrderKind {
     Num,
     Str,
     Dyn,
+}
+
+/// The base integer type of an integer-literal type or a union of them (`Int32`, or `Int64` when a
+/// member does not fit), or `None` for any other type.
+fn int_lit_base(ty: &Type) -> Option<Type> {
+    fn max_lit(ty: &Type) -> Option<(i64, i64)> {
+        match ty {
+            Type::IntLit(n) => Some((*n, *n)),
+            Type::Union(ms) if !ms.is_empty() => {
+                let mut lo = i64::MAX;
+                let mut hi = i64::MIN;
+                for m in ms {
+                    let (l, h) = max_lit(m)?;
+                    lo = lo.min(l);
+                    hi = hi.max(h);
+                }
+                Some((lo, hi))
+            }
+            _ => None,
+        }
+    }
+    let (lo, hi) = max_lit(ty)?;
+    Some(if i32::try_from(lo).is_ok() && i32::try_from(hi).is_ok() { Type::Int32 } else { Type::Int64 })
 }

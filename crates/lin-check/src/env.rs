@@ -236,7 +236,6 @@ impl TypeEnv {
         None
     }
 
-    /// Update the declared type of an existing binding (used for forward-declared functions).
     /// After assigning to a flow-narrowed `var`, replace the narrowing shadow of `slot`'s binding in
     /// EVERY enclosing scope that holds one (not just the innermost): the assignment may have
     /// happened in a nested branch whose scope is popped, leaving the outer refinement stale.
@@ -268,6 +267,43 @@ impl TypeEnv {
         }
     }
 
+    /// Widen the narrowed bindings a closure body must not rely on (variables the closure assigns,
+    /// or that some closure assigns), returning the original bindings for `restore_bindings`.
+    pub fn widen_for_closure(
+        &mut self,
+        names: &std::collections::HashSet<String>,
+        slots: &std::collections::HashSet<usize>,
+    ) -> Vec<(usize, String, VarInfo)> {
+        let mut saved = Vec::new();
+        for (i, scope) in self.scopes.iter_mut().enumerate() {
+            for (name, info) in scope.bindings.iter_mut() {
+                if !info.mutable || !(names.contains(name) || slots.contains(&info.slot)) {
+                    continue;
+                }
+                if info.declared_ty.is_none() && info.narrowed_ty.is_none() {
+                    continue;
+                }
+                saved.push((i, name.clone(), info.clone()));
+                info.narrowed_ty = None;
+                if let Some(declared) = info.declared_ty.take() {
+                    info.ty = declared;
+                }
+            }
+        }
+        saved
+    }
+
+    pub fn restore_bindings(&mut self, saved: Vec<(usize, String, VarInfo)>) {
+        for (i, name, info) in saved {
+            if let Some(scope) = self.scopes.get_mut(i) {
+                if let Some(slot) = scope.bindings.get_mut(&name) {
+                    *slot = info;
+                }
+            }
+        }
+    }
+
+    /// Update the declared type of an existing binding (used for forward-declared functions).
     pub fn update_type(&mut self, name: &str, ty: Type) {
         for scope in self.scopes.iter_mut().rev() {
             if let Some(info) = scope.bindings.get_mut(name) {

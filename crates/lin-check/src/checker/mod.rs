@@ -284,6 +284,15 @@ impl Default for Checker {
 }
 
 impl Checker {
+    /// A closure body may run after any assignment to a variable it (or another closure) assigns,
+    /// so it must not read such a variable as narrowed unless it narrows it itself. Widens those
+    /// narrowings for the duration of the body; the caller restores the returned bindings.
+    pub(crate) fn widen_outer_narrowings_for(&mut self, body: &lin_parse::ast::Expr) -> Vec<(usize, String, crate::env::VarInfo)> {
+        let mut names = std::collections::HashSet::new();
+        helpers::collect_assigned_names(body, &mut names);
+        self.env.widen_for_closure(&names, &self.closure_assigned_slots)
+    }
+
     /// Set the module's identity tag and give its quantified type parameters their own id range
     /// (#508 review), with no other module's range to avoid (the LSP's single-buffer check).
     pub fn set_module_tag(&mut self, tag: impl Into<String>) {

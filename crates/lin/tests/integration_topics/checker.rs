@@ -3969,3 +3969,188 @@ val f = (i: Int32 | Null, c: Boolean): Int32 =>
 "##);
     assert!(ok, "{msg}");
 }
+
+#[test]
+fn test_stale_narrowing_closure_assigned_loopread() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for, range, map, reduce, while } from "std/iter"
+
+val f = (): Int32 =>
+  var x: Int32 | Null = 4
+  var s = 0
+  if x == null then 0 else
+    range(0, 3).for(i =>
+      s = s + x + 1
+      x = null
+    )
+    s
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_closure_assigned_while() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for, range, map, reduce, while } from "std/iter"
+
+val f = (): Int32 =>
+  var x: Int32 | Null = 4
+  var s = 0
+  var i = 0
+  if x == null then 0 else
+    while(() =>
+      s = s + x + 1
+      x = null
+      i = i + 1
+      i < 3
+    )
+    s
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_closure_assigned_map() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for, range, map, reduce, while } from "std/iter"
+
+val f = (): Int32[] =>
+  var x: Int32 | Null = 4
+  if x == null then [] else
+    range(0, 3).map(i =>
+      val r = x + 1
+      x = null
+      r
+    )
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_closure_assigned_reduce() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for, range, map, reduce, while } from "std/iter"
+
+val f = (): Int32 =>
+  var x: Int32 | Null = 4
+  if x == null then 0 else
+    range(0, 3).reduce(0, (acc, i) =>
+      val r = acc + i + x
+      x = null
+      r
+    )
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_closure_assigned_nested() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for, range, map, reduce, while } from "std/iter"
+
+val f = (): Int32 =>
+  var x: Int32 | Null = 4
+  var s = 0
+  if x == null then 0 else
+    range(0, 2).for(i =>
+      range(0, 2).for(j =>
+        s = s + x
+        x = null
+      )
+    )
+    s
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_closure_assigned_defined_before() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for, range, map, reduce, while } from "std/iter"
+
+val f = (): Int32 =>
+  var x: Int32 | Null = 4
+  val clear = (): Null =>
+    x = null
+    null
+  if x == null then 0 else
+    val read = (): Int32 => x + 1
+    clear()
+    read()
+"##);
+}
+
+#[test]
+fn test_narrowing_kept_closure_ok_narrow_inside() {
+    let (ok, msg) = check_source(r##"import { print } from "std/io"
+import { for, range, map, reduce, while } from "std/iter"
+
+val f = (): Int32 =>
+  var x: Int32 | Null = 4
+  var s = 0
+  range(0, 3).for(i =>
+    if x != null then
+      s = s + x + 1
+    x = null
+  )
+  s
+"##);
+    assert!(ok, "{msg}");
+}
+
+#[test]
+fn test_narrowing_kept_closure_ok_unassigned() {
+    let (ok, msg) = check_source(r##"import { print } from "std/io"
+import { for, range, map, reduce, while } from "std/iter"
+
+val f = (): Int32 =>
+  var x: Int32 | Null = 4
+  if x == null then 0 else
+    val read = (): Int32 => x + 1
+    read()
+"##);
+    assert!(ok, "{msg}");
+}
+
+#[test]
+fn test_int_literal_narrowing_is_usable_as_its_number_type() {
+    assert_eq!(
+        run(r##"import { print } from "std/io"
+val f = (a: Int32): Int32 =>
+  if a == 0 then
+    if a > 0 then 1 else 2
+  else 3
+val g = (a: Int32): Int32 =>
+  match a
+    is 0 => if a > 0 then 1 else a + 5
+    else => 3
+print("${f(0)} ${g(0)}")
+val h = (a: Int32, b: Float64): Float64 =>
+  match a
+    is 1 => (if a >= 1 then 1.0 else 0.5) + a * 2 - a / 2 + (if a < b then 10.0 else 20.0)
+    else => b
+print("${h(0, 1.5)} ${h(1, 0.5)}")
+"##),
+        vec!["2 5", "1.5 23.0"]
+    );
+}
+
+#[test]
+fn test_int_literal_narrowing_in_arithmetic_and_arguments() {
+    assert_eq!(
+        run(r##"import { print } from "std/io"
+val takes = (n: Int32): Int32 => n * 2
+val takes64 = (n: Int64): Int64 => n
+val f = (a: Int32, b: Float64, c: Int64): Float64 =>
+  var s = 0.0
+  if a == 0 then
+    s = s + (if a > 0 then 1.0 else 2.0)
+    s = s + (if a <= 0 then 1.0 else 2.0)
+    s = s + (a * 3 - a / 2 + a % 2)
+    val arr = [a, a + 1]
+    s = s + takes(a) + (arr[0] - 1)
+    s = s + (if a < b then 10.0 else 20.0) + (if b > a then 100.0 else 200.0)
+  if c == 7 then
+    s = s + takes64(c) + (c * 2)
+    s = s + (if c < 9 then 1000.0 else 2000.0)
+  s
+print("${f(0, 1.5, 7)}")
+"##),
+        vec!["1133.0"]
+    );
+}
