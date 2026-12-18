@@ -20,6 +20,6 @@ export val tests = (solve: (Int32[]) => Int32): Suite =>
     test("two elements", () => [expect(solve([100, 200])).toBe(300)]),
 
     test("large input: 0+1+...+999 = 499500", () =>
-      return [expect(solve(range(0, 1000).map(i => i))).toBe(499500)]
+      [expect(solve(range(0, 1000).map(i => i))).toBe(499500)]
     )
   ])

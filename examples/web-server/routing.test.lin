@@ -129,20 +129,20 @@ val s = suite("routing", [
 
   // --- solve (fs-driven) ---
   test("reads the graph and solves the shortest A->E route", () =>
-    return [
+    [
       expect(solve("graph.json", "A", "E")).toBe({ "type": "ok", "path": ["A", "C", "B", "D", "E"], "distance": 14 })
     ]
   ),
 
   test("surfaces a read error as a tagged error result", () =>
-    return [
+    [
       expect(solve("missing.json", "A", "E")).toBe({ "type": "error", "message": "no such file: missing.json" })
     ]
   ),
 
   // "F" is in the graph but has no incoming edges, so it stays at the sentinel.
   test("reports no-path when the target is unreachable", () =>
-    return [
+    [
       expect(solve("graph.json", "A", "F")).toBe({ "type": "no-path" })
     ]
   )

@@ -31,7 +31,7 @@ export val apply = (journeyFilter: JourneyFilter, journeys: Journey[]): Journey[
   val sorted = journeys.sort(cmp)
 
   return sorted.filter((a, i) =>
-    return !sorted.some((b, j) => j > i && journeyFilter["criteria"].every(c => c(a, b)))
+    !sorted.some((b, j) => j > i && journeyFilter["criteria"].every(c => c(a, b)))
   )
 
 // Sort by departure time ascending; tie-break by arrival time descending.

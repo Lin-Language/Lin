@@ -1518,7 +1518,7 @@ val scan = (n: Int32): Int32 =>
   var lastPos = i
   var lastFound: Int32 = -1
   while(() =>
-    return if i < 0 then
+    if i < 0 then
       false
     else
       val hi = i > 50

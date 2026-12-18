@@ -605,7 +605,7 @@ fn test_fmt_rule5b_fully_split_args() {
 fn test_fmt_rule6_comment_hoist() {
     // A comment between a lambda's `=>` and its `return [` body stays with that statement of the
     // block body (a body on its own line is a block, so nothing collapses onto the `=>` line).
-    let source = "import { test, expect, toBe, tokenize } from \"std/test\"\ntest(\"tokenizes each arithmetic operator\", () =>\n  // --- Operators ---\n  return [\n    expect(tokenize(\"+\")[0][\"kind\"]).toBe(\"op\"),\n    expect(tokenize(\"-\")[0][\"kind\"]).toBe(\"op\")\n  ])\n";
+    let source = "import { test, expect, toBe, tokenize } from \"std/test\"\ntest(\"tokenizes each arithmetic operator\", () =>\n  // --- Operators ---\n  [\n    expect(tokenize(\"+\")[0][\"kind\"]).toBe(\"op\"),\n    expect(tokenize(\"-\")[0][\"kind\"]).toBe(\"op\")\n  ])\n";
     let out = fmt(source);
     assert!(out.contains("// --- Operators ---\n  return ["), "Rule 6 comment lost its statement:\n{}", out);
     assert_eq!(out.matches("//").count(), 1, "Rule 6 comment count changed:\n{}", out);
@@ -617,9 +617,9 @@ fn test_fmt_rulei_iii_test_array_full_target() {
     // Full target for the three test-suite-array rules combined: comment hoisted above the
     // first test (Rule ii), closing `)` on its own line (Rule i), and a blank line between the
     // two consecutive `test(...)` elements (Rule iii). The short second test stays inline.
-    let source = "import { test, expect, toBe, suite } from \"std/test\"\nval s = suite(\"bits\", [\n  test(\"plain bitwise operators\", () =>\n    // --- Plain bitwise operators ---\n    return [\n      expect(12 & 10).toBe(8),\n      expect(12 | 10).toBe(14),\n      expect(255 >> 4).toBe(15)\n    ]),\n  test(\"UInt8 flat array holds 0..255 unboxed\", () => [expect(1).toBe(1)])\n])\n";
+    let source = "import { test, expect, toBe, suite } from \"std/test\"\nval s = suite(\"bits\", [\n  test(\"plain bitwise operators\", () =>\n    // --- Plain bitwise operators ---\n    [\n      expect(12 & 10).toBe(8),\n      expect(12 | 10).toBe(14),\n      expect(255 >> 4).toBe(15)\n    ]),\n  test(\"UInt8 flat array holds 0..255 unboxed\", () => [expect(1).toBe(1)])\n])\n";
     let out = fmt(source);
-    let expected = "import { test, expect, toBe, suite } from \"std/test\"\nval s = suite(\"bits\", [\n  test(\"plain bitwise operators\", () =>\n    // --- Plain bitwise operators ---\n    return [\n      expect(12 & 10).toBe(8),\n      expect(12 | 10).toBe(14),\n      expect(255 >> 4).toBe(15)\n    ]\n  ),\n\n  test(\"UInt8 flat array holds 0..255 unboxed\", () => [expect(1).toBe(1)])\n])\n";
+    let expected = "import { test, expect, toBe, suite } from \"std/test\"\nval s = suite(\"bits\", [\n  test(\"plain bitwise operators\", () =>\n    // --- Plain bitwise operators ---\n    [\n      expect(12 & 10).toBe(8),\n      expect(12 | 10).toBe(14),\n      expect(255 >> 4).toBe(15)\n    ]\n  ),\n\n  test(\"UInt8 flat array holds 0..255 unboxed\", () => [expect(1).toBe(1)])\n])\n";
     assert_eq!(out, expected, "full target mismatch:\n{}", out);
     assert_eq!(out.matches("//").count(), 1, "comment count changed:\n{}", out);
     assert_eq!(out, fmt(&out), "not idempotent:\n{}", out);
@@ -630,9 +630,9 @@ fn test_fmt_rulei_close_paren_own_line() {
     // A call whose last arg is a lambda with an array body: `() => [` collapses (Rule 6, body
     // attached), the body breaks, and since the `]` lands at the call indent the closing `)`
     // glues → `])`.
-    let source = "val t = test(\"plain bitwise operators\", () =>\n  return [\n    expect(valueOf(\"forty-two-ish\")).toBe(42),\n    expect(valueOf(\"seventy-seven\")).toBe(77)\n  ])\n";
+    let source = "val t = test(\"plain bitwise operators\", () =>\n  [\n    expect(valueOf(\"forty-two-ish\")).toBe(42),\n    expect(valueOf(\"seventy-seven\")).toBe(77)\n  ])\n";
     let out = fmt(source);
-    let expected = "val t = test(\"plain bitwise operators\", () =>\n  return [\n    expect(valueOf(\"forty-two-ish\")).toBe(42),\n    expect(valueOf(\"seventy-seven\")).toBe(77)\n  ]\n)\n";
+    let expected = "val t = test(\"plain bitwise operators\", () =>\n  [\n    expect(valueOf(\"forty-two-ish\")).toBe(42),\n    expect(valueOf(\"seventy-seven\")).toBe(77)\n  ]\n)\n";
     assert_eq!(out, expected, "Rule i close-paren layout wrong:\n{}", out);
     assert_eq!(out, fmt(&out), "Rule i not idempotent:\n{}", out);
 }
@@ -651,7 +651,7 @@ fn test_fmt_rulei_single_line_lambda_keeps_paren_glued() {
 fn test_fmt_rulei_comment_in_array_hoist() {
     // Rule ii: a comment between a lambda's `=>` and its array body, where the lambda is the
     // last arg of a `test(...)` array element, hoists to a leading comment of that element.
-    let source = "val s = suite(\"bitwise behaviour\", [\n  test(\"plain bitwise operators\", () =>\n    // note A\n    return [\n      expect(120000 & 100000).toBe(34464),\n      expect(255000 >> 4).toBe(15937)\n    ])\n])\n";
+    let source = "val s = suite(\"bitwise behaviour\", [\n  test(\"plain bitwise operators\", () =>\n    // note A\n    [\n      expect(120000 & 100000).toBe(34464),\n      expect(255000 >> 4).toBe(15937)\n    ])\n])\n";
     let out = fmt(source);
     assert!(out.contains("() =>\n    // note A\n    return ["), "Rule ii comment lost its statement:\n{}", out);
     assert_eq!(out.matches("//").count(), 1, "Rule ii comment count changed:\n{}", out);
@@ -662,7 +662,7 @@ fn test_fmt_rulei_comment_in_array_hoist() {
 fn test_fmt_ruleiii_blank_between_test_elements() {
     // Rule iii: exactly one blank line between two consecutive `test(...)` array elements,
     // even when the source had none. Idempotent (a second pass adds no further blank).
-    let source = "val s = suite(\"x\", [\n  test(\"alpha case\", () =>\n    return [\n      expect(120000 & 100000).toBe(34464),\n      expect(255000 >> 4).toBe(15937)\n    ]),\n  test(\"beta case\", () =>\n    return [\n      expect(120000 | 100000).toBe(185536),\n      expect(4 << 8).toBe(1024)\n    ])\n])\n";
+    let source = "val s = suite(\"x\", [\n  test(\"alpha case\", () =>\n    [\n      expect(120000 & 100000).toBe(34464),\n      expect(255000 >> 4).toBe(15937)\n    ]),\n  test(\"beta case\", () =>\n    [\n      expect(120000 | 100000).toBe(185536),\n      expect(4 << 8).toBe(1024)\n    ])\n])\n";
     let out = fmt(source);
     assert!(out.contains("  ),\n\n  test(\"beta case\""), "Rule iii blank not injected between tests:\n{}", out);
     assert_eq!(out, fmt(&out), "Rule iii not idempotent:\n{}", out);
@@ -673,7 +673,7 @@ fn test_fmt_ruleiii_blank_between_test_elements() {
 #[test]
 fn test_fmt_ruleiii_non_test_array_gets_no_blank() {
     // Rule iii scope: a non-`test` call array gets NO blank line injected between elements.
-    let source = "val xs = [\n  foo(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", () =>\n    return [\n      aaaaaaaaaaaaaaa(1),\n      bbbbbbbbbbbbbbb(2)\n    ]),\n  foo(\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", () =>\n    return [\n      ccccccccccccccc(3),\n      ddddddddddddddd(4)\n    ])\n]\n";
+    let source = "val xs = [\n  foo(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", () =>\n    [\n      aaaaaaaaaaaaaaa(1),\n      bbbbbbbbbbbbbbb(2)\n    ]),\n  foo(\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", () =>\n    [\n      ccccccccccccccc(3),\n      ddddddddddddddd(4)\n    ])\n]\n";
     let out = fmt(source);
     assert!(!out.contains("\n\n"), "non-test array got a blank line injected:\n{}", out);
     assert_eq!(out, fmt(&out), "non-test array not idempotent:\n{}", out);

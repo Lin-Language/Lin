@@ -3571,7 +3571,7 @@ val gt = (trips: Trip[], time: UInt32): Trip | Null =>
   var i = trips.length() - 1
   var lastFound: Trip | Null = null
   while(() =>
-    return if i < 0 then false
+    if i < 0 then false
     else
       val t = trips[i]
       if t["dep"] < time then false
@@ -3589,7 +3589,7 @@ val main = () =>
   var n: Int32 = 0
   var last = "none"
   while(() =>
-    return if n >= 100000 then false
+    if n >= 100000 then false
     else
       val r = gt(trips, 500)
       last = if r == null then "null" else r["tripId"]
@@ -10656,7 +10656,7 @@ fn test_exact_loop_carried_map_returned_or_spread_by_a_reduce_callback() {
 import { reduce } from "std/iter"
 val nums: Int32[] = [5, 3, 5]
 val f = nums.reduce({}, (acc: { Int32: UInt8 }, id) =>
-  return if id > 3 then { ...acc, [id]: 1 } else acc)
+  if id > 3 then { ...acc, [id]: 1 } else acc)
 print(f[5])
 "##,
         &["1"],

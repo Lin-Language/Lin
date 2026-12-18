@@ -751,7 +751,11 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
             collect_anchors_expr(value, out);
         }
         Expr::Assign { value, .. } => collect_anchors_expr(value, out),
-        Expr::Return(Some(value), _) => collect_anchors_expr(value, out),
+        Expr::Return(Some(value), _) => {
+            let v = value.span();
+            out.push(Anchor { start: v.start, end: v.end, trailing_ok: trailing_comment_ok(value) });
+            collect_anchors_expr(value, out)
+        }
         Expr::Array(items, _, _) => {
             // Rule ii: each array element is a comment anchor, so an own-line comment before
             // an element renders above it at the element's indent. A trailing comment on a
@@ -2214,7 +2218,11 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
             format!("{} = {}", target, fmt_expr(value, false, ind))
         }
         Expr::Return(None, _) => "return".to_string(),
-        Expr::Return(Some(value), _) => format!("return {}", fmt_expr(value, false, ind)),
+        Expr::Return(Some(value), _) => {
+            let body = format!("return {}", fmt_expr(value, false, ind));
+            let trailing = if trailing_comment_ok(value) { trailing_text(value.span().start) } else { String::new() };
+            if trailing.is_empty() { body } else { format!("{} {}", body, trailing) }
+        }
         Expr::IndexAssign { object, key, value, .. } => {
             format!(
                 "{}[{}] = {}",

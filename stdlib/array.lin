@@ -385,7 +385,7 @@ export val searchBy = <T, K>(arr: T[], key: K, f: (T) => K): { "found": Boolean,
       // `binarySearch` needs a `target: T` witness; the synthesized comparator IGNORES it (it only
       // ever compares an element's key against the captured `key`), so `arr[0]` is passed purely as
       // a type-correct `T` value (safe here: `arr` is non-empty).
-      return if f(x) < key then -1 else if f(x) > key then 1 else 0
+      if f(x) < key then -1 else if f(x) > key then 1 else 0
     )
 
 // Return a new array with `item` inserted into the sorted `arr` at `lowerBound(arr, item)`, before
@@ -411,7 +411,7 @@ export val insertSorted = <T>(arr: T[], item: T, compare: (T, T) => Int32): T[] 
   )
   // slot `i` keeps the fill `item`
   lin_range(i, n).for(k =>
-    return set(result, k + 1, arr[k])
+    set(result, k + 1, arr[k])
   )
   return result
 

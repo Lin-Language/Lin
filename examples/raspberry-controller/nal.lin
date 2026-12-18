@@ -70,7 +70,7 @@ export val parseNals = (b: UInt8[]): NalUnit[] =>
   var i = 0
   var start: Int32 | Null = null
   while(() =>
-    return if i < b.length() then
+    if i < b.length() then
       val sc = startCodeAt(b, i)
       if sc > 0 then
         emitNal(b, start, i, acc)

@@ -22,11 +22,11 @@ export val tests = (solve: (String) => Int32): Suite =>
     test("repeat at end", () => [expect(solve("abca")).toBe(3)]),
 
     test("large: 26 distinct chars gives 26", () =>
-      return [expect(solve("abcdefghijklmnopqrstuvwxyz")).toBe(26)]
+      [expect(solve("abcdefghijklmnopqrstuvwxyz")).toBe(26)]
     ),
 
     test("large: repeated 26-char block gives 26", () =>
-      return [
+      [
         expect(solve(range(0, 10).reduce("", (acc, _) => "${acc}abcdefghijklmnopqrstuvwxyz"))).toBe(26)
       ]
     )

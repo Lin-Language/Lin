@@ -433,7 +433,7 @@ fn test_imported_generic_object_message_across_worker() {
         \x20 var state = initial\n\
         \x20 return worker(\n\
         \x20   (m: Msg<T>): S =>\n\
-        \x20     return match m[\"kind\"]\n\
+        \x20     match m[\"kind\"]\n\
         \x20       is \"drain\" => state\n\
         \x20       else =>\n\
         \x20         state = reduce(m[\"value\"], state)\n\
@@ -2769,7 +2769,7 @@ import { shell } from "std/process"
 
 val s = suite("crash", [
   test("fine", () =>
-    return [expect(1).toBe(1)]
+    [expect(1).toBe(1)]
   ),
   test("killed", () =>
     val r = shell("kill -KILL $PPID; sleep 5")

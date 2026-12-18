@@ -288,20 +288,20 @@ val urlSuite = suite("std/http", [
   ),
 
   test("a raw space in the path is an Error", () =>
-    return [expect(parse("http://h/a b") is Error).toBe(true)]
+    [expect(parse("http://h/a b") is Error).toBe(true)]
   ),
 
   test("an unterminated IPv6 host is an Error", () =>
-    return [expect(parse("http://[::1/x") is Error).toBe(true)]
+    [expect(parse("http://[::1/x") is Error).toBe(true)]
   ),
 
   test("a malformed percent-escape is an Error", () =>
-    return [expect(parse("http://h/a%2") is Error).toBe(true)]
+    [expect(parse("http://h/a%2") is Error).toBe(true)]
   ),
 
   // ── build: round-trips parse for well-formed inputs ───────────────────────
   test("build is the inverse of parse (round-trip fidelity)", () =>
-    return [
+    [
       expect(roundTrip("https://user@example.com:8443/api/v1?tag=a%20b#top")).toBe("https://user@example.com:8443/api/v1?tag=a%20b#top"),
       expect(roundTrip("http://h/?")).toBe("http://h/?"),
       expect(roundTrip("http://h/")).toBe("http://h/"),
@@ -314,7 +314,7 @@ val urlSuite = suite("std/http", [
 
   // ── build: from a hand-built record (dot-call form not applicable) ────────
   test("build assembles a record literal with separators only for present parts", () =>
-    return [
+    [
       expect(build({
         "scheme": "https",
         "userinfo": null,
@@ -329,47 +329,47 @@ val urlSuite = suite("std/http", [
 
   // ── join: RFC 3986 §5 reference resolution ────────────────────────────────
   test("join resolves a relative ../ reference (RFC 3986 example)", () =>
-    return [expect(join("http://a/b/c/d", "../g")).toBe("http://a/b/g")]
+    [expect(join("http://a/b/c/d", "../g")).toBe("http://a/b/g")]
   ),
 
   test("join: absolute-path reference replaces the whole path", () =>
-    return [
+    [
       expect(join("https://example.com/a/b", "/x")).toBe("https://example.com/x")
     ]
   ),
 
   test("join: scheme-relative reference swaps the authority", () =>
-    return [
+    [
       expect(join("https://example.com/a/b", "//cdn.example.com/x")).toBe("https://cdn.example.com/x")
     ]
   ),
 
   test("join: query-only reference replaces the query", () =>
-    return [
+    [
       expect(join("https://example.com/a/b?q=1", "?q=2")).toBe("https://example.com/a/b?q=2")
     ]
   ),
 
   test("join: fragment-only reference appends a fragment", () =>
-    return [
+    [
       expect(join("https://example.com/a/b", "#frag")).toBe("https://example.com/a/b#frag")
     ]
   ),
 
   test("join: an absolute reference is returned as-is", () =>
-    return [
+    [
       expect(join("https://example.com/a/b", "https://other/")).toBe("https://other/")
     ]
   ),
 
   test("join: dot-call form reads as resolve-against-base", () =>
-    return [
+    [
       expect("https://example.com/a/b/c".join("../d")).toBe("https://example.com/a/d")
     ]
   ),
 
   test("join: a non-absolute base is an Error", () =>
-    return [expect(join("/relative/base", "x") is Error).toBe(true)]
+    [expect(join("/relative/base", "x") is Error).toBe(true)]
   ),
 
   // ── withQuery / withPath ──────────────────────────────────────────────────

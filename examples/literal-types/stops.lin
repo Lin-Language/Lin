@@ -25,7 +25,7 @@ export val stopsOfFlat = (s: String): StopId[] =>
   return s
     .split("")
     .flatMap(c =>
-      return match c
+      match c
         is StopId => [c]
         else => []
     )

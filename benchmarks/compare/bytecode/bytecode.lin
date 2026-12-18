@@ -59,7 +59,7 @@ var steps = 0i64
 var running = true
 
 while(() =>
-  return if running then
+  if running then
     val ins = program[pc]
     pc = pc + 1
     steps = steps + 1i64

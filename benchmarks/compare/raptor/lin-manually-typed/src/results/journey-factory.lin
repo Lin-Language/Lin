@@ -83,7 +83,7 @@ val getDepartureTime = (legs: AnyLeg[]): Time =>
   var i = 0
 
   while(() =>
-    return if i >= legs.length() then
+    if i >= legs.length() then
       false
     else
       val leg = legs[i]
@@ -107,7 +107,7 @@ val getArrivalTime = (legs: AnyLeg[]): Time =>
   var i = legs.length() - 1
 
   while(() =>
-    return if i < 0 then
+    if i < 0 then
       false
     else
       val leg = legs[i]

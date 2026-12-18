@@ -87,7 +87,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
   // its own. Trips are added in departure order, so the trip added last is the latest at every call.
   val overtakes = (latest: StopTime[], calls: StopTime[]): Boolean =>
     return range(0, calls.length()).some(p =>
-      return calls[p]["arrivalTime"] < latest[p]["arrivalTime"] || calls[p]["departureTime"] < latest[p]["departureTime"]
+      calls[p]["arrivalTime"] < latest[p]["arrivalTime"] || calls[p]["departureTime"] < latest[p]["departureTime"]
     )
 
   // The route key a trip belongs to: the first route of its signature that it does not overtake. A

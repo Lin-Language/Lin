@@ -27,7 +27,7 @@ val countOf = (progress: Shared): Int32 =>
 // Keep the TaskResults among a batch of dynamic values from `parallel`.
 val collect = (raw: (TaskResult | Error)[]): TaskResult[] =>
   return raw.flatMap(x =>
-    return match x
+    match x
       is TaskResult => [x]
       else => []
   )
@@ -38,7 +38,7 @@ val collect = (raw: (TaskResult | Error)[]): TaskResult[] =>
 export val runConcurrent = (tasks: Task[]): RunReport =>
   val progress = shared([])
   val raw = parallel(tasks.map(t =>
-    return () =>
+    () =>
       val res = runTask(t)
       withLock(progress, a => a.push(t["name"]))
       return res

@@ -320,7 +320,7 @@ val _dropEdgeBlankLines = (body: String[]): String =>
 export val stripIndent = (s: String): String =>
   val parts = lin_string_split(s, "\n")
   val indent = parts.reduce(-1, (acc, l, i) =>
-    return if i == 0 || lin_string_is_blank(l) then
+    if i == 0 || lin_string_is_blank(l) then
       acc
     else
       val w = _length(l) - _length(lin_string_trim_start(l))
@@ -328,7 +328,7 @@ export val stripIndent = (s: String): String =>
   )
   val cut = if indent < 0 then 0 else indent
   return _dropEdgeBlankLines(parts.map((l, i) =>
-    return if i == 0 then
+    if i == 0 then
       lin_string_trim_start(l)
     else if lin_string_is_blank(l) then
       ""

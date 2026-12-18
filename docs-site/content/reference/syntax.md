@@ -20,7 +20,7 @@ val x = 1 // This is also a comment
 
 Indentation defines blocks. A block is introduced when a construct's body is written on indented continuation lines, and it ends when the indentation returns to the enclosing level. A block in expression position evaluates to its **final expression**; a function's block body returns a value with `return`, exactly like a JavaScript arrow function with a `{ … }` body (see [Statement vs expression orientation](#statement-vs-expression-orientation)).
 
-A single-expression function body goes on the `=>` line and is returned implicitly. A body on its own indented lines is a block body, even when it holds one expression, so it needs `return`:
+A single-expression function body is returned implicitly (it may start on the next line inside call arguments). A body written as an indented block is a block body, even when it holds one expression, so it needs `return`:
 
 ```lin
 val add = (a: Int32, b: Int32): Int32 =>
@@ -206,7 +206,7 @@ Lin is **expression-based**. Nearly every construct produces a value:
 - A block in expression position evaluates to its final expression.
 - An assignment (`count = count + 1`, `m[k] = v`) evaluates to the assigned value.
 
-`return` is the one statement that leaves a function: a single-expression body (on the `=>` line) returns its expression implicitly, and a block body returns only through `return` (falling off the end returns `Null`). There is no other statement-level control flow: there are no `for`/`while`/`switch` keywords. Iteration is done with ordinary functions (`map`, `filter`, `reduce`, `for`, `range`, `while`) applied through the dot — see the standard-library iteration docs. The forms that *are* statements are the declarations: `val`, `var`, `type`, `import`, `export`, and the test-only `replace`.
+`return` is the one statement that leaves a function: a single-expression body returns its expression implicitly, and a block body returns only through `return` (falling off the end returns `Null`). There is no other statement-level control flow: there are no `for`/`while`/`switch` keywords. Iteration is done with ordinary functions (`map`, `filter`, `reduce`, `for`, `range`, `while`) applied through the dot — see the standard-library iteration docs. The forms that *are* statements are the declarations: `val`, `var`, `type`, `import`, `export`, and the test-only `replace`.
 
 ## Identifiers and naming
 

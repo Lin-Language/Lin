@@ -194,7 +194,7 @@ val osSuite = suite("std/process", [
 
   test("hostname is a non-empty string (or Error)", () => [
     expect(hostname()).toSatisfy((h: String | Error) =>
-      return match h
+      match h
         is Error => true
         else => length(h) > 0
     )
@@ -202,7 +202,7 @@ val osSuite = suite("std/process", [
 
   test("username resolves to a non-empty string (or Error)", () => [
     expect(username()).toSatisfy((u: String | Error) =>
-      return match u
+      match u
         is Error => true
         else => length(u) > 0
     )
@@ -210,7 +210,7 @@ val osSuite = suite("std/process", [
 
   test("homeDir resolves to a non-empty path (or Error)", () => [
     expect(homeDir()).toSatisfy((h: String | Error) =>
-      return match h
+      match h
         is Error => true
         else => length(h) > 0
     )
@@ -226,7 +226,7 @@ val osSuite = suite("std/process", [
 
   test("uptime is a positive whole number of seconds (or Error)", () => [
     expect(uptime()).toSatisfy((u: Int64 | Error) =>
-      return match u
+      match u
         is Error => true
         else => u >= 0
     )
@@ -234,7 +234,7 @@ val osSuite = suite("std/process", [
 
   test("loadAverage is a 3-element array on Unix, Error elsewhere", () => [
     expect(loadAverage()).toSatisfy((la: Float64[] | Error) =>
-      return match la
+      match la
         is Error => true
         else => la.length() == 3 && la[0] >= 0.0
     )
@@ -259,7 +259,7 @@ val osSuite = suite("std/process", [
 
   test("memInfo reports total > free >= 0 (or Error)", () => [
     expect(memInfo()).toSatisfy((m: MemInfo | Error) =>
-      return match m
+      match m
         is Error => true
         else => m["total"] > 0 && m["free"] >= 0
     )

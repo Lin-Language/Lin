@@ -685,7 +685,7 @@ formatter can write `??` back out as written. New syntactic sugar should follow 
 
 `return` (ADR-050) is parsed as `Expr::Return` and removed by `lin-parse/src/return_lower.rs` at the top of
 `Checker::check_module`, before any type checking; the formatter and LSP see the un-lowered AST. A function body
-that is a `Block` (the parser wraps any body that starts on its own line, even a single expression) is treated as a
+that is a `Block` (the parser wraps an indented body, even a single expression; an inline body is a `Block` only with several statements) is treated as a
 statement sequence. The pass walks it and, at each statement that holds a `return` in statement position (an `if`
 branch, a `match` arm, a block, or a `val`/`var` initialiser's branch), moves the *statements after it* into every
 branch that can fall through, so `if c then return a` / `rest` becomes `if c then a else (rest)`. A `return e` becomes

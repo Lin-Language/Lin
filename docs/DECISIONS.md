@@ -70,9 +70,10 @@ truthiness.
 ## ADR-050: `return`; only single-expression bodies return implicitly
 
 **Decision.** Lin has a `return` statement, modelled on JavaScript arrow functions.
-- A function body that starts on the `=>` line is an *expression body*: its one expression is the result, as before
-  (`x => x * 2`, `val sq = (n: Int32) => n * n`).
-- A body that starts on its own line, or is a multi-statement inline body, is a *block body*. It produces a value
+- A function body that is a single expression, and not an indented block, is an *expression body*: its expression is
+  the result, as before (`x => x * 2`, `val sq = (n: Int32) => n * n`). It may start on the next line and span several
+  lines, as a multi-line object literal or call chain in call arguments does.
+- An indented block (INDENT .. DEDENT), or an inline body of several statements, is a *block body*. It produces a value
   only through `return expr`; a bare `return` returns `Null`. A block body that reaches its end returns `Null`, so
   its last expression is just a statement. If the declared return type excludes `Null`, a reachable end is a
   compile error ("missing `return`") at the end of the body.
@@ -91,8 +92,9 @@ truthiness.
 everything else. Early return flattens the error-propagation idiom (`if r is Error then return r`) that otherwise
 needs a nested `match`, and it makes the value of a long block visible at the point it is produced.
 
-**Consistency choices.** (1) A body on its own line is a block body even when it is a single expression, as a JS
-`=> { x }` is; layout, not expression shape, decides. (2) A block body falling off its end is `Null` (JS
+**Consistency choices.** (1) An indented block is a block body even when it holds a single expression, as a JS
+`=> { x }` is; inside delimiters, where there is no indentation, a single expression is an expression body wherever it
+starts. (2) A block body falling off its end is `Null` (JS
 `undefined`), not an error, unless the declared type forbids it. (3) `return` in an expression body is an error
 rather than a silently different meaning.
 

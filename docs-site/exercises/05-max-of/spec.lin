@@ -22,6 +22,6 @@ export val tests = (solve: (Int32[]) => Int32 | Null): Suite =>
     test("single zero", () => [expect(solve([0])).toBe(0)]),
 
     test("large input: max of 0..999 is 999", () =>
-      return [expect(solve(range(0, 1000).map(i => i))).toBe(999)]
+      [expect(solve(range(0, 1000).map(i => i))).toBe(999)]
     )
   ])

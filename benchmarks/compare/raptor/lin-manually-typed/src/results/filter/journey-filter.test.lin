@@ -52,7 +52,7 @@ val s = suite("results/filter/journey-filter", [
   ),
 
   test("returns an empty result for no journeys", () =>
-    return [
+    [
       expect(apply(f, []).length()).toBe(0)
     ]
   ),

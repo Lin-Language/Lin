@@ -251,15 +251,13 @@ export val loadGtfs = (path: String): GtfsData =>
 
     return trips
       .map(t =>
-        return {
+        {
           ...t,
           "service": services[t["serviceId"]] ?? emptyService,
           "stopTimes": stopTimes[t["tripId"]] ?? []
         }
       )
-      .filter(
-        t => t["stopTimes"].length() >= 2 // a trip that cannot be both boarded and alighted is of no use
-      )
+      .filter(t => t["stopTimes"].length() >= 2) // a trip that cannot be both boarded and alighted is of no use
 
   processZip()
   val completeTrips: Trip[] = addCalendarsAndStopTimesToTrips()

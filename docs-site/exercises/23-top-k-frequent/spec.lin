@@ -27,7 +27,7 @@ export val tests = (solve: (Int32[], Int32) => Int32[]): Suite =>
     ]),
 
     test("large input: most frequent is 0 (appears 1000 times)", () =>
-      return [
+      [
         expect(solve(range(0, 1000).map(i => if i < 1000 then 0 else i), 1)).toBe([0])
       ]
     )

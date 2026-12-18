@@ -3,50 +3,50 @@ import { expect, toBe, test, suite, Suite } from "std/test"
 export val tests = (solve: (String) => Int32): Suite =>
   return suite("15-roman-to-int", [
     test("III = 3", () =>
-      return [expect(solve("III")).toBe(3)]
+      [expect(solve("III")).toBe(3)]
     ),
 
     test("IV = 4", () =>
-      return [expect(solve("IV")).toBe(4)]
+      [expect(solve("IV")).toBe(4)]
     ),
 
     test("IX = 9", () =>
-      return [expect(solve("IX")).toBe(9)]
+      [expect(solve("IX")).toBe(9)]
     ),
 
     test("LVIII = 58", () =>
-      return [expect(solve("LVIII")).toBe(58)]
+      [expect(solve("LVIII")).toBe(58)]
     ),
 
     test("MCMXCIV = 1994", () =>
-      return [expect(solve("MCMXCIV")).toBe(1994)]
+      [expect(solve("MCMXCIV")).toBe(1994)]
     ),
 
     test("single symbol M = 1000", () =>
-      return [expect(solve("M")).toBe(1000)]
+      [expect(solve("M")).toBe(1000)]
     ),
 
     test("I = 1", () =>
-      return [expect(solve("I")).toBe(1)]
+      [expect(solve("I")).toBe(1)]
     ),
 
     test("XL = 40", () =>
-      return [expect(solve("XL")).toBe(40)]
+      [expect(solve("XL")).toBe(40)]
     ),
 
     test("XC = 90", () =>
-      return [expect(solve("XC")).toBe(90)]
+      [expect(solve("XC")).toBe(90)]
     ),
 
     test("CD = 400", () =>
-      return [expect(solve("CD")).toBe(400)]
+      [expect(solve("CD")).toBe(400)]
     ),
 
     test("CM = 900", () =>
-      return [expect(solve("CM")).toBe(900)]
+      [expect(solve("CM")).toBe(900)]
     ),
 
     test("MMMDCCCLXXXVIII = 3888 (largest common)", () =>
-      return [expect(solve("MMMDCCCLXXXVIII")).toBe(3888)]
+      [expect(solve("MMMDCCCLXXXVIII")).toBe(3888)]
     )
   ])

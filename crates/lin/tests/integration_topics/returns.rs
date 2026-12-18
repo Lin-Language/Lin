@@ -7,7 +7,7 @@ use super::*;
 const PRELUDE: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { push, length } from "std/array"
-import { range, for, map } from "std/iter"
+import { range, for, map, filter } from "std/iter"
 "#;
 
 fn prog(body: &str) -> String {
@@ -63,6 +63,55 @@ print(toString(logs("a") == null))
 "#,
     ));
     assert_eq!(out, ["true", "log a", "true"]);
+}
+
+#[test]
+fn test_return_expression_body_may_start_on_the_next_line_inside_call_args() {
+    let out = run(&prog(
+        r#"
+val rows = [1, 2, 3].map(n =>
+  {
+    "n": n,
+    "sq": n * n
+  }
+)
+val pairs = [1, 2].map(n =>
+  [
+    n,
+    n + 10
+  ]
+)
+val chained = [5, 6, 7, 8]
+  .map(n =>
+    toString(n)
+      .length()
+  )
+  .filter(len => len >= 1)
+print(toString(rows))
+print(toString(pairs))
+print(toString(chained))
+"#,
+    ));
+    assert_eq!(out, [r#"[{"n": 1, "sq": 1}, {"n": 2, "sq": 4}, {"n": 3, "sq": 9}]"#, "[[1, 11], [2, 12]]", "[1, 1, 1, 1]"]);
+}
+
+#[test]
+fn test_return_inline_multi_statement_body_needs_return() {
+    let out = run(&prog(
+        r#"
+val sums = [1, 2].map(n =>
+  val doubled = n * 2
+  doubled
+)
+val kept = [1, 2].map(n =>
+  val doubled = n * 2
+  return doubled
+)
+print(toString(sums))
+print(toString(kept))
+"#,
+    ));
+    assert_eq!(out, ["[null, null]", "[2, 4]"]);
 }
 
 #[test]

@@ -22,11 +22,11 @@ export val tests = (solve: (String) => Boolean): Suite =>
     test("level is a palindrome", () => [expect(solve("level")).toBe(true)]),
 
     test("large even palindrome", () =>
-      return [expect(solve("abcddcba")).toBe(true)]
+      [expect(solve("abcddcba")).toBe(true)]
     ),
 
     test("large input: 500 a's + 500 a's is a palindrome", () =>
-      return [
+      [
         expect(solve(range(0, 1000).reduce("", (acc, _) => "${acc}a"))).toBe(true)
       ]
     )

@@ -109,7 +109,7 @@ val s = suite("GroupStationDepartAfterQuery", [
       ["Z", "C"],
       900u32
     )).toSatisfy(r =>
-      return journeysEq(r, [
+      journeysEq(r, [
         j([
           [
             st("A", null, 1000u32),
@@ -154,7 +154,7 @@ val s = suite("GroupStationDepartAfterQuery", [
       ["C", "D"],
       900u32
     )).toSatisfy(r =>
-      return journeysEq(r, [
+      journeysEq(r, [
         j([
           [
             st("A", null, 1000u32),
@@ -191,7 +191,7 @@ val s = suite("GroupStationDepartAfterQuery", [
       ["C", "D"],
       900u32
     )).toSatisfy(r =>
-      return journeysEq(r, [
+      journeysEq(r, [
         j([[st("B", 1030u32, 1035u32), st("C", 1100u32, null)]]),
         j([
           [

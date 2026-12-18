@@ -22,7 +22,7 @@ export val tests = (solve: (String) => Int32): Suite =>
     test("all same vowel", () => [expect(solve("aaaaa")).toBe(5)]),
 
     test("large input: 1000 copies of 'a' gives 1000", () =>
-      return [
+      [
         expect(solve(range(0, 1000).reduce("", (acc, _) => "${acc}a"))).toBe(1000)
       ]
     )

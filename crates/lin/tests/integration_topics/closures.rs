@@ -2104,7 +2104,7 @@ val f = (rid: UInt32): Int32 =>
   var i = route["nt"].toInt32() - 1
   var acc = 0
   while(() =>
-    return if i < 0 then false
+    if i < 0 then false
     else
       acc = acc + arr[i * route["n"]]
       i = i - 1

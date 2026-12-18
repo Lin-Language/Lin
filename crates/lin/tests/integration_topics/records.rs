@@ -2838,7 +2838,7 @@ fn test_empty_object_seed_into_nullable_map_accumulator() {
     let output = run(r#"import { print } from "std/io"
 import { reduce } from "std/iter"
 val m = ["a", "b"].reduce({}, (acc: { String: Int32 } | Null, w) =>
-  return if acc == null then null else
+  if acc == null then null else
     acc[w] = 1
     acc
 )
@@ -8420,7 +8420,7 @@ val f = (x: Sh) =>
     is { "k": "s", "w": w, "h": h } => w
 print(f(s) + 1)
 val ar = [s].map(x =>
-  return match x
+  match x
     is { "k": "c", "r": r } => r
     is { "k": "s", "w": w, "h": h } => w)
 print(ar[0] + 1)

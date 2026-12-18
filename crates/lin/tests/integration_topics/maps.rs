@@ -1544,7 +1544,7 @@ val seq = "ACGTACGTACGT"
 var counts: { String: Int64 } = {}
 var i = 0
 while(() =>
-  return if i >= 8 then
+  if i >= 8 then
     false
   else
     val key = substring(seq, i, i + 4)
@@ -1729,7 +1729,7 @@ val seq = "ACGTACGTACGT"
 var counts: { String: Float32 } = {}
 var i = 0
 while(() =>
-  return if i >= 8 then
+  if i >= 8 then
     false
   else
     val key = substring(seq, i, i + 4)
@@ -2296,7 +2296,7 @@ val rows: Parsed[] = [
   { "type": "success", "value": { "name": "b", "score": 2 } }
 ]
 val ok = rows.filter(r => r["type"] == "success").map(r =>
-  return match r
+  match r
     has { "type": "success", value } => value
     else => { "name": "?", "score": 0 }
 )

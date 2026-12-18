@@ -854,7 +854,7 @@ val resultSuite = suite("std/object", [
 
   test("unwrapOr over T | Error | Null", () =>
     val both = (k: String): Int32 | Error | Null =>
-      return if k == "e" then error("bad") else if k == "n" then null else 3
+      if k == "e" then error("bad") else if k == "n" then null else 3
     return [
       expect(both("e").unwrapOr(0)).toBe(0),
       expect(both("n").unwrapOr(0)).toBe(0),

@@ -112,7 +112,7 @@ val s = suite("std/number", [
   ]),
 
   test("dot-syntax for number parsing", () =>
-    return [
+    [
       expect("99".parseInt32()).toBe(99),
       expect("2.5".parseFloat64()).toBe(2.5),
       expect("7".isInt32()).toBe(true)

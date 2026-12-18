@@ -12,7 +12,7 @@ val ap2 = (g: (Int32, Int32) => Int32, v: Int32): Int32 => g(v, v)
 
 val main = suite("generic function by name", [
   test("result is coerced to the callee's expected return type", () =>
-    return [
+    [
       expect(ap(id, 3)).toBe("int"),
       expect(ap64(id, 7)).toBe(8i64),
       expect(apF(id, 7)).toBe(7.5),

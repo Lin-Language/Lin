@@ -45,7 +45,7 @@ var counts: { String: Int64 } = {}
 val end = N - K + 1
 var i = 0
 while(() =>
-  return if i >= end then
+  if i >= end then
     false
   else
     val key = substringBytes(seq, i, i + K)

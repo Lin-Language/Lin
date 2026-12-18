@@ -79,7 +79,7 @@ export val getTrip = (scanner: RouteScanner, timetable: Timetable, routeId: Rout
   // test reads the FLAT global departure matrix; the trip record itself is only touched once a
   // trip is reachable (for the calendar check and the return value).
   while(() =>
-    return if i < 0 then
+    if i < 0 then
       false
     else
       val dep = stopTimes.departureTime(stopTimesBase + i.toUInt32() * numStops + stopIndex.toUInt32())

@@ -5,7 +5,7 @@ import { join } from "std/string"
 
 val s = suite("literal-types", [
   test("keeps only the characters that are stops", () =>
-    return [
+    [
       expect(stopsOf("roygbx").join(",")).toBe("r,o,y,g,b"),
       expect(stopsOfFlat("xvx").join(",")).toBe("v")
     ]
@@ -18,7 +18,7 @@ val s = suite("literal-types", [
   ]),
 
   test("decodes an array of stops and rejects a non-stop", () =>
-    return [
+    [
       expect(decode(["g"]) is Error).toBe(false),
       expect(decode(["q"]) is Error).toBe(true)
     ]

@@ -59,7 +59,7 @@ val s = suite("std/ffi", [
     // "Ab" is bytes 0x41, 0x62, then a NUL terminator at offset 2. Read them back via peekU8
     // inside the scope; withCstr frees the buffer after the callback returns.
     val bytes = withCstr("Ab", p =>
-      return [
+      [
         peekU8(p, 0),
         peekU8(p, 1),
         peekU8(p, 2)

@@ -94,7 +94,7 @@ val s = suite("DepartAfterQuery", [
     )
     return [
       expect(result).toSatisfy(r =>
-        return journeysEq(r, [
+        journeysEq(r, [
           j([
             [
               st("A", null, 1000u32),
@@ -128,7 +128,7 @@ val s = suite("DepartAfterQuery", [
     )
     return [
       expect(result).toSatisfy(r =>
-        return journeysEq(r, [
+        journeysEq(r, [
           j([
             [
               st("A", null, 1000u32),
@@ -162,7 +162,7 @@ val s = suite("DepartAfterQuery", [
     )
     return [
       expect(result).toSatisfy(r =>
-        return journeysEq(r, [
+        journeysEq(r, [
           j([
             [
               st("A", null, 1000u32),
@@ -389,7 +389,7 @@ val s = suite("DepartAfterQuery", [
     )
     return [
       expect(result).toSatisfy(r =>
-        return journeysEq(r, [
+        journeysEq(r, [
           j([
             [
               st("A", null, 1000u32),
@@ -1076,7 +1076,7 @@ val s = suite("DepartAfterQuery", [
     )
     return [
       expect(result).toSatisfy(r =>
-        return journeysEq(r, [
+        journeysEq(r, [
           j([
             [
               st("X", null, 800u32),
@@ -1115,7 +1115,7 @@ val s = suite("DepartAfterQuery", [
     )
     return [
       expect(result).toSatisfy(r =>
-        return journeysEq(r, [
+        journeysEq(r, [
           j([
             [
               st("A", null, 1100u32),
@@ -1150,7 +1150,7 @@ val s = suite("DepartAfterQuery", [
     )
     return [
       expect(result).toSatisfy(r =>
-        return journeysEq(r, [
+        journeysEq(r, [
           j([
             [
               st("A", null, 3000u32),
@@ -1203,7 +1203,7 @@ val s = suite("DepartAfterQuery", [
     )
     return [
       expect(result).toSatisfy(r =>
-        return journeysEq(r, [
+        journeysEq(r, [
           j([
             [
               st("O", null, 1000u32),

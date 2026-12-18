@@ -4,7 +4,7 @@ import { toString } from "std/string"
 
 export val solve = (n: Int32): String[] =>
   return range(1, n + 1).map(i =>
-    return if i % 15 == 0 then
+    if i % 15 == 0 then
       "FizzBuzz"
     else if i % 3 == 0 then
       "Fizz"

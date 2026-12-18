@@ -43,7 +43,7 @@ val ignore = gen(0, 42i64, seq)
 val out: Int32[] = arrayAllocateFilled(N, 0)
 var i = 0
 while(() =>
-  return if i >= N then
+  if i >= N then
     false
   else
     set(out, i, comp[seq[N - 1 - i]])
@@ -55,7 +55,7 @@ while(() =>
 var h = 0i64
 var j = 0
 while(() =>
-  return if j >= N then
+  if j >= N then
     false
   else
     h = (h * 31i64 + out[j]) % 1000000007i64

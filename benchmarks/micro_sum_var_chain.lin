@@ -11,7 +11,7 @@ val sumList = (l: L): Int64 =>
   var cur: L = l
   var total: Int64 = 0
   while(() =>
-    return match cur
+    match cur
       is Cons =>
         total = total + cur["v"]
         cur = cur["rest"]

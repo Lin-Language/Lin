@@ -114,7 +114,7 @@ val inline = (text: String): String =>
   var rest = code
   var open = indexOf(rest, "<code>")
   while(() =>
-    return if open == -1 then
+    if open == -1 then
       false
     else
       val close = indexOf(rest, "</code>")
@@ -131,7 +131,7 @@ val inline = (text: String): String =>
   masked = ""
   var u = urlStart(rest)
   while(() =>
-    return if u == -1 then
+    if u == -1 then
       false
     else
       val e = urlEnd(rest, u)

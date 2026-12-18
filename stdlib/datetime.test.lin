@@ -81,7 +81,7 @@ val refDayOfYear = (d: Date): Int64 =>
 // every calendar day of the year, so it covers all twelve month boundaries and the leap day.
 val dayOfYearMismatches = (year: Int64): Int64 =>
   return range(1, 13).reduce(0, (acc, m) =>
-    return range(1, daysInMonth(year, m) + 1).reduce(acc, (a, day) =>
+    range(1, daysInMonth(year, m) + 1).reduce(acc, (a, day) =>
       val d: Date = {
         "year": year,
         "month": m,
@@ -308,7 +308,7 @@ val s = suite("std/datetime", [
 
   test("a Weekday is exhaustively matchable", () =>
     val name = (w: Weekday): String =>
-      return match w
+      match w
         is 0 => "Sun"
         is 1 => "Mon"
         is 2 => "Tue"

@@ -26,7 +26,7 @@ export val tests = (solve: (Int32[]) => Int32): Suite =>
     test("symmetric valley", () => [expect(solve([5, 1, 5])).toBe(4)]),
 
     test("large flat profile: peaks at ends, 998 zeros in middle", () =>
-      return [
+      [
         expect(solve(range(0, 1000).map(i => if i == 0 || i == 999 then 10 else 0))).toBe(9980)
       ]
     )

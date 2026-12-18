@@ -451,7 +451,7 @@ val s = suite("std/fs", [
   ),
 
   test("isSymlink is false for a missing path", () =>
-    return [
+    [
       expect("/tmp/lin_test_fs_no_such_link.${pid()}".isSymlink()).toBe(false)
     ]
   ),

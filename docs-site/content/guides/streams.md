@@ -132,7 +132,7 @@ import { lines, for } from "std/iter"
 readStream("feed.tar.gz")
   .gunzip()
   .untar((meta, data) =>
-    return if meta["name"] == "transfers.txt" then
+    if meta["name"] == "transfers.txt" then
       data.lines().for(line => process(line))
     else
       null

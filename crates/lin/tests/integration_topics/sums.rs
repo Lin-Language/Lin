@@ -69,7 +69,7 @@ var pc = 0
 var acc = 0i64
 var running = true
 while(() =>
-  return if running then
+  if running then
     val ins = program[pc]
     pc = pc + 1
     match ins
@@ -9323,7 +9323,7 @@ val sumList = (l: L): Int32 =>
   var cur: L | Null = l
   var total: Int32 = 0
   while(() =>
-    return match cur
+    match cur
       is Node =>
         total = total + cur["v"]
         cur = cur["next"]

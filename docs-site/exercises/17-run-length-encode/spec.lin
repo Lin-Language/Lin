@@ -4,35 +4,35 @@ import { range, reduce } from "std/iter"
 export val tests = (solve: (String) => String): Suite =>
   return suite("17-run-length-encode", [
     test("mixed runs", () =>
-      return [expect(solve("aaabbc")).toBe("a3b2c1")]
+      [expect(solve("aaabbc")).toBe("a3b2c1")]
     ),
 
     test("all singletons", () =>
-      return [expect(solve("abc")).toBe("a1b1c1")]
+      [expect(solve("abc")).toBe("a1b1c1")]
     ),
 
     test("empty string", () =>
-      return [expect(solve("")).toBe("")]
+      [expect(solve("")).toBe("")]
     ),
 
     test("single run", () =>
-      return [expect(solve("aaaa")).toBe("a4")]
+      [expect(solve("aaaa")).toBe("a4")]
     ),
 
     test("longer mixed", () =>
-      return [expect(solve("aabbcc")).toBe("a2b2c2")]
+      [expect(solve("aabbcc")).toBe("a2b2c2")]
     ),
 
     test("single character", () =>
-      return [expect(solve("z")).toBe("z1")]
+      [expect(solve("z")).toBe("z1")]
     ),
 
     test("alternating characters", () =>
-      return [expect(solve("ababab")).toBe("a1b1a1b1a1b1")]
+      [expect(solve("ababab")).toBe("a1b1a1b1a1b1")]
     ),
 
     test("large uniform run of 100 chars", () =>
-      return [
+      [
         expect(solve(range(0, 100).reduce("", (acc, _) => "${acc}x"))).toBe("x100")
       ]
     )

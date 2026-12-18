@@ -24,6 +24,10 @@ pub struct MigrateReturnArgs {
     /// Read one source from stdin and print the migrated source to stdout
     #[arg(long)]
     pub stdin: bool,
+    /// Instead of adding `return`, remove the ones a single-expression body does not need
+    /// (`x =>` followed by `return <expr>` inside parentheses, with no indented block)
+    #[arg(long)]
+    pub strip_redundant: bool,
 }
 
 pub fn run(args: &MigrateReturnArgs) {
@@ -43,7 +47,11 @@ pub fn run(args: &MigrateReturnArgs) {
             }
         };
         let path = dir.join(format!("snippet-{}.lin", process::id()));
-        let out = migrate_source(&source, Some(&path)).unwrap_or(source);
+        let out = if args.strip_redundant {
+            strip_redundant(&source).unwrap_or(source)
+        } else {
+            migrate_source(&source, Some(&path)).unwrap_or(source)
+        };
         let _ = std::fs::remove_file(&path);
         print!("{out}");
         return;
@@ -66,7 +74,8 @@ pub fn run(args: &MigrateReturnArgs) {
             eprintln!("migrate-return: cannot read {}", path.display());
             process::exit(1);
         };
-        match migrate_source(&source, Some(path)) {
+        let result = if args.strip_redundant { strip_redundant(&source) } else { migrate_source(&source, Some(path)) };
+        match result {
             Ok(out) if out != source => {
                 changed += 1;
                 eprintln!("migrated: {}", path.display());
@@ -164,6 +173,33 @@ fn tail_calls(tail: &Expr, name: &str) -> bool {
         Expr::Block(_, t, _, _) => tail_calls(t, name),
         _ => false,
     }
+}
+
+/// Remove the `return` of a function whose body is a bare `return <expr>` that is not part of an
+/// indented block: such a body is a single expression and returns implicitly.
+pub fn strip_redundant(source: &str) -> Result<String, String> {
+    let mut module = parse(source)?;
+    let chars: Vec<char> = source.chars().collect();
+    let mut cuts: Vec<usize> = Vec::new();
+    lin_parse::return_lower::walk_module_mut(&mut module, &mut |e| {
+        let Expr::Function { body, .. } = e else { return };
+        let Expr::Return(Some(_), span) = &**body else { return };
+        let at = span.start as usize;
+        if chars.get(at..at + 6).is_some_and(|w| w.iter().collect::<String>() == "return") {
+            cuts.push(at);
+        }
+    });
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out = chars;
+    for at in cuts.into_iter().rev() {
+        let mut end = at + 6;
+        while end < out.len() && (out[end] == ' ' || out[end] == '\t') {
+            end += 1;
+        }
+        out.drain(at..end);
+    }
+    Ok(out.into_iter().collect())
 }
 
 fn needs_return(tail: &Expr, annotated: bool, types: Option<&[(Span, Span, String)]>) -> bool {

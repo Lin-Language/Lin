@@ -64,7 +64,7 @@ export val tokenize = (src: String): Token[] =>
   val tokens: Token[] = []
   var i = 0
   while(() =>
-    return if i < src.length() then
+    if i < src.length() then
       i = lexAt(src, i, tokens)
       true
     else

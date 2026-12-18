@@ -69,7 +69,7 @@ val s = suite("raspberry-telemetry", [
 
   // --- Full round-trip of every field ---
   test("round-trips every reading through encode/decode", () =>
-    return [
+    [
       expect(decodeTelemetry(encodeTelemetry(sample))).toBe(sample)
     ]
   ),

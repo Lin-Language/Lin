@@ -31,6 +31,6 @@ export val tests = (solve: (Int32[][]) => Int32): Suite =>
     ]),
 
     test("large open 10x10 grid: shortest path = 19", () =>
-      return [expect(solve(range(0, 10).map(_ => range(0, 10).map(_ => 0)))).toBe(19)]
+      [expect(solve(range(0, 10).map(_ => range(0, 10).map(_ => 0)))).toBe(19)]
     )
   ])

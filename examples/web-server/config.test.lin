@@ -65,7 +65,7 @@ val s = suite("config", [
   ]),
 
   test("minimal input loads and gets every default filled", () =>
-    return [
+    [
       expect(load({ "name": "svc" })).toBe(succeeded({
         "host": "0.0.0.0",
         "port": 3000,

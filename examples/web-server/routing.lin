@@ -74,7 +74,7 @@ val removeAt = (pq: PqEntry[], idx: Int32): PqEntry[] =>
 val processQueue = (pq: PqEntry[], adj: { String: Neighbor[] }, dist: { String: Int32 }, prev: { String: String }, visited: { String: Boolean }): Null =>
   var queue = pq
   while(() =>
-    return if queue.length() > 0 then
+    if queue.length() > 0 then
       val midx = findMinIdx(queue)
       val u = queue[midx]["node"]
       val remaining = removeAt(queue, midx)

@@ -75,7 +75,7 @@ export val emitter = <T, S>(reduce: (T, S) => S, initial: S, sample: T): Emitter
   var state = initial
   return worker(
     (m: Msg<T>): S =>
-      return match m["kind"]
+      match m["kind"]
         is "drain" =>
           state
         else =>
@@ -206,7 +206,7 @@ export val listenerCount = <T>(b: Bus<T>): Int32 =>
 val keepOthers = <T>(entries: Entry<T>[], id: Int32): Entry<T>[] =>
   var out: Entry<T>[] = []
   entries.for(e =>
-    return if e["id"] != id then push(out, e) else null
+    if e["id"] != id then push(out, e) else null
   )
   return out
 
@@ -221,6 +221,6 @@ val snapshotEntries = <T>(entries: Entry<T>[]): Entry<T>[] =>
 val dropOnce = <T>(entries: Entry<T>[]): Entry<T>[] =>
   var out: Entry<T>[] = []
   entries.for(e =>
-    return if e["once"] == false then push(out, e) else null
+    if e["once"] == false then push(out, e) else null
   )
   return out

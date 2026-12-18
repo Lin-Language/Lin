@@ -143,7 +143,7 @@ val touchesDrifter = (s: Ship, d: Drifter): Boolean =>
 // Touching an orb moves it to a fresh spot; the respawn seed depends on how many have respawned.
 val respawnTouched = (g: Game, ship: Ship): Vec3[] =>
   return g["orbs"].map((o, i) =>
-    return if touchesOrb(ship, o) then
+    if touchesOrb(ship, o) then
       spot(RESPAWN_SEED + g["respawns"] * RESPAWN_SEEDS_PER_ORB + i)
     else
       o
@@ -189,7 +189,7 @@ export val gameOver = (g: Game): Boolean =>
 export val nearestOrb = (g: Game): Vec3 | Null =>
   val distance = (o: Vec3): Float64 => groundDistance(g["ship"]["pos"], o)
   return g["orbs"].reduce(null, (best: Vec3 | Null, o) =>
-    return if best == null || distance(o) < distance(best) then o else best
+    if best == null || distance(o) < distance(best) then o else best
   )
 
 // The angle `a` wrapped into [-PI, PI].

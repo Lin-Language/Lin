@@ -5,7 +5,7 @@ import { length } from "std/array"
 export val tests = (solve: (Int32) => String[]): Suite =>
   return suite("02-fizzbuzz", [
     test("n=5 produces first five entries", () =>
-      return [expect(solve(5)).toBe(["1", "2", "Fizz", "4", "Buzz"])]
+      [expect(solve(5)).toBe(["1", "2", "Fizz", "4", "Buzz"])]
     ),
 
     test("n=0 returns empty array", () => [expect(solve(0)).toBe([])]),
@@ -13,7 +13,7 @@ export val tests = (solve: (Int32) => String[]): Suite =>
     test("n=1 returns just '1'", () => [expect(solve(1)).toBe(["1"])]),
 
     test("n=15 ends with FizzBuzz", () =>
-      return [
+      [
         expect(solve(15)).toBe([
           "1",
           "2",
@@ -35,18 +35,18 @@ export val tests = (solve: (Int32) => String[]): Suite =>
     ),
 
     test("n=3 last element is Fizz", () =>
-      return [expect(solve(3)).toBe(["1", "2", "Fizz"])]
+      [expect(solve(3)).toBe(["1", "2", "Fizz"])]
     ),
 
     test("n=30 has exactly 2 FizzBuzz entries", () =>
-      return [expect(length(solve(30).filter(s => s == "FizzBuzz"))).toBe(2)]
+      [expect(length(solve(30).filter(s => s == "FizzBuzz"))).toBe(2)]
     ),
 
     test("large input: n=300 has correct length", () =>
-      return [expect(length(solve(300))).toBe(300)]
+      [expect(length(solve(300))).toBe(300)]
     ),
 
     test("large input: n=300 entry at index 14 (i=15) is FizzBuzz", () =>
-      return [expect(solve(300)[14]).toBe("FizzBuzz")]
+      [expect(solve(300)[14]).toBe("FizzBuzz")]
     )
   ])

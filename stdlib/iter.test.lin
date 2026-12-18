@@ -295,7 +295,7 @@ val s = suite("std/iter combinators", [
   ),
 
   test("range with nonzero steps still works", () =>
-    return [
+    [
       expect(range(5, 0, -2).map(i => i)).toBe([5, 3, 1]),
       expect(range(0, 5, 2).map(i => i)).toBe([0, 2, 4])
     ]

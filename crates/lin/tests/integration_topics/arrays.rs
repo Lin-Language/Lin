@@ -3934,18 +3934,18 @@ val one = (c: String): StopId[] =>
 val viaFlat = (s: String): StopId[] => s.split("").flatMap(one)
 val viaLambda = (s: String): StopId[] =>
   return s.split("").flatMap(c =>
-    return match c
+    match c
       is StopId => [c]
       else => []
   )
 val viaCompact = (s: String): StopId[] =>
   return s.split("").map(c =>
-    return match c
+    match c
       is StopId => c
       else => null
   ).compact()
 val target: StopId[] = "roygbx".split("").map(c =>
-  return match c
+  match c
     is StopId => c
     else => null
 ).compact()
@@ -4032,7 +4032,7 @@ val xs: Int32[] = [1, 2, 3, 4]
 var i = 0
 var total = 0
 while(() =>
-  return if i < 64 then
+  if i < 64 then
     push(xs, i)
     total = total + xs[length(xs) - 1] + xs[0]
     i = i + 1

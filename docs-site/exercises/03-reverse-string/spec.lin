@@ -19,7 +19,7 @@ export val tests = (solve: (String) => String): Suite =>
     test("preserves spaces", () => [expect(solve("hi there")).toBe("ereht ih")]),
 
     test("large input: reversing twice gives original", () =>
-      return [
+      [
         expect(solve(solve("abcdefghijklmnopqrstuvwxyz"))).toBe("abcdefghijklmnopqrstuvwxyz")
       ]
     )

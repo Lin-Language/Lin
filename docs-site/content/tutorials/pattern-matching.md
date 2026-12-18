@@ -132,7 +132,7 @@ import { compact } from "std/array"
 type StopId = "r" | "o" | "y" | "g" | "b" | "v"
 
 val path: StopId[] = "roygbx".split("").map(c =>
-  return match c
+  match c
     is StopId => c
     else => null
 ).compact()

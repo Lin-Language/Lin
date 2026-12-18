@@ -9,7 +9,7 @@ export val solve = (a: Int32[], b: Int32[]): Int32[] =>
   val na = length(a)
   val nb = length(b)
   while(() =>
-    return if i < na && j < nb then
+    if i < na && j < nb then
       if a[i] <= b[j] then
         result.push(a[i])
         i = i + 1
@@ -21,7 +21,7 @@ export val solve = (a: Int32[], b: Int32[]): Int32[] =>
       false
   )
   while(() =>
-    return if i >= na then
+    if i >= na then
       false
     else
       result.push(a[i])
@@ -29,7 +29,7 @@ export val solve = (a: Int32[], b: Int32[]): Int32[] =>
       true
   )
   while(() =>
-    return if j >= nb then
+    if j >= nb then
       false
     else
       result.push(b[j])

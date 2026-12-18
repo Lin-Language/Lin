@@ -4,19 +4,19 @@ import { vec2 } from "./vector"
 
 val s = suite("physics", [
   test("a step within the walls just advances by velocity", () =>
-    return [
+    [
       expect(reflect1d(10.0, 3.0, 100.0)).toBe({ "pos": 13.0, "vel": 3.0 })
     ]
   ),
 
   test("hitting the low wall folds back and flips velocity", () =>
-    return [
+    [
       expect(reflect1d(1.0, -3.0, 100.0)).toBe({ "pos": 2.0, "vel": 3.0 })
     ]
   ),
 
   test("hitting the high wall folds back and flips velocity", () =>
-    return [
+    [
       expect(reflect1d(99.0, 3.0, 100.0)).toBe({ "pos": 98.0, "vel": -3.0 })
     ]
   ),

@@ -4,53 +4,53 @@ import { range, reduce } from "std/iter"
 export val tests = (solve: (String) => Boolean): Suite =>
   return suite("16-valid-parentheses", [
     test("simple parens", () =>
-      return [expect(solve("()")).toBe(true)]
+      [expect(solve("()")).toBe(true)]
     ),
 
     test("mixed brackets", () =>
-      return [expect(solve("()[]{}")).toBe(true)]
+      [expect(solve("()[]{}")).toBe(true)]
     ),
 
     test("mismatched", () =>
-      return [expect(solve("(]")).toBe(false)]
+      [expect(solve("(]")).toBe(false)]
     ),
 
     test("interleaved brackets", () =>
-      return [expect(solve("([)]")).toBe(false)]
+      [expect(solve("([)]")).toBe(false)]
     ),
 
     test("nested brackets", () =>
-      return [expect(solve("{[]}")).toBe(true)]
+      [expect(solve("{[]}")).toBe(true)]
     ),
 
     test("empty string", () =>
-      return [expect(solve("")).toBe(true)]
+      [expect(solve("")).toBe(true)]
     ),
 
     test("unclosed", () =>
-      return [expect(solve("(")).toBe(false)]
+      [expect(solve("(")).toBe(false)]
     ),
 
     test("just close", () =>
-      return [expect(solve(")")).toBe(false)]
+      [expect(solve(")")).toBe(false)]
     ),
 
     test("deeply nested valid", () =>
-      return [expect(solve("(((())))")).toBe(true)]
+      [expect(solve("(((())))")).toBe(true)]
     ),
 
     test("deeply nested invalid", () =>
-      return [expect(solve("(((()))))(")).toBe(false)]
+      [expect(solve("(((()))))(")).toBe(false)]
     ),
 
     test("large valid: 500 pairs of ()", () =>
-      return [
+      [
         expect(solve(range(0, 500).reduce("", (acc, _) => "${acc}()"))).toBe(true)
       ]
     ),
 
     test("large invalid: 500 open parens", () =>
-      return [
+      [
         expect(solve(range(0, 500).reduce("", (acc, _) => "${acc}("))).toBe(false)
       ]
     )

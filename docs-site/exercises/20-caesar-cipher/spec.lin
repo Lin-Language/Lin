@@ -4,42 +4,42 @@ import { range, reduce } from "std/iter"
 export val tests = (solve: (String, Int32) => String): Suite =>
   return suite("20-caesar-cipher", [
     test("shift by 1", () =>
-      return [expect(solve("abc", 1)).toBe("bcd")]
+      [expect(solve("abc", 1)).toBe("bcd")]
     ),
 
     test("wraps at z", () =>
-      return [expect(solve("xyz", 3)).toBe("abc")]
+      [expect(solve("xyz", 3)).toBe("abc")]
     ),
 
     test("mixed case and punctuation", () =>
-      return [expect(solve("Hello, World!", 5)).toBe("Mjqqt, Btwqi!")]
+      [expect(solve("Hello, World!", 5)).toBe("Mjqqt, Btwqi!")]
     ),
 
     test("zero shift", () =>
-      return [expect(solve("abc", 0)).toBe("abc")]
+      [expect(solve("abc", 0)).toBe("abc")]
     ),
 
     test("shift >= 26", () =>
-      return [expect(solve("abc", 26)).toBe("abc")]
+      [expect(solve("abc", 26)).toBe("abc")]
     ),
 
     test("empty string", () =>
-      return [expect(solve("", 3)).toBe("")]
+      [expect(solve("", 3)).toBe("")]
     ),
 
     test("uppercase wraps at Z", () =>
-      return [expect(solve("XYZ", 3)).toBe("ABC")]
+      [expect(solve("XYZ", 3)).toBe("ABC")]
     ),
 
     test("digits unchanged", () =>
-      return [expect(solve("a1b2", 1)).toBe("b1c2")]
+      [expect(solve("a1b2", 1)).toBe("b1c2")]
     ),
 
     test("shift 13 is ROT13", () =>
-      return [expect(solve(solve("Hello", 13), 13)).toBe("Hello")]
+      [expect(solve(solve("Hello", 13), 13)).toBe("Hello")]
     ),
 
     test("large shift: shift 52 is identity", () =>
-      return [expect(solve("abcXYZ", 52)).toBe("abcXYZ")]
+      [expect(solve("abcXYZ", 52)).toBe("abcXYZ")]
     )
   ])

@@ -40,7 +40,7 @@ val str = (r: String | Error): String =>
 val s = suite("std/encoding", [
   // --- base64 encode (RFC 4648 §10 / §4 vectors) ---------------------------
   test("base64Encode RFC 4648 vectors", () =>
-    return [
+    [
       expect(base64Encode([])).toBe(""),
       expect(base64Encode([102])).toBe("Zg=="),
       expect(base64Encode([102, 111])).toBe("Zm8="),
@@ -52,7 +52,7 @@ val s = suite("std/encoding", [
   ),
 
   test("base64Encode proposal examples + binary edge", () =>
-    return [
+    [
       expect(base64Encode([72, 105])).toBe("SGk="),
       expect(base64Encode([255, 255, 255])).toBe("////"),
       expect(base64Encode([0, 0, 0])).toBe("AAAA"),
@@ -62,7 +62,7 @@ val s = suite("std/encoding", [
 
   // --- base64 decode --------------------------------------------------------
   test("base64Decode RFC 4648 vectors round-trip", () =>
-    return [
+    [
       expect(bytesStr(base64Decode(""))).toBe(""),
       expect(str(fromUtf8(unwrapBytes(base64Decode("Zg=="))))).toBe("f"),
       expect(str(fromUtf8(unwrapBytes(base64Decode("Zm8="))))).toBe("fo"),
@@ -72,7 +72,7 @@ val s = suite("std/encoding", [
   ),
 
   test("base64Decode padding edges and no-padding", () =>
-    return [
+    [
       expect(bytesStr(base64Decode("SGk="))).toBe("72,105"),
       // "SGk" (length 3, ≡ 3 mod 4) is a valid unpadded encoding
       expect(bytesStr(base64Decode("SGk"))).toBe("72,105"),
@@ -84,7 +84,7 @@ val s = suite("std/encoding", [
   ),
 
   test("base64Decode rejects malformed input (Error arm)", () =>
-    return [
+    [
       // length ≡ 1 (mod 4): a stray '=' after a complete group is impossible padding
       expect(isErr(base64Decode("SGkx="))).toBe(true),
       // non-alphabet character
@@ -98,7 +98,7 @@ val s = suite("std/encoding", [
 
   // --- base64 url-safe ------------------------------------------------------
   test("base64UrlEncode uses -_ and drops padding", () =>
-    return [
+    [
       expect(base64UrlEncode([255, 255, 255])).toBe("____"),
       expect(base64UrlEncode([251, 255])).toBe("-_8"),
       expect(base64UrlEncode([])).toBe(""),
@@ -107,7 +107,7 @@ val s = suite("std/encoding", [
   ),
 
   test("base64UrlDecode accepts optional padding, rejects standard chars", () =>
-    return [
+    [
       expect(bytesStr(base64UrlDecode("____"))).toBe("255,255,255"),
       expect(bytesStr(base64UrlDecode("-_8"))).toBe("251,255"),
       // padding is optional but tolerated
@@ -119,7 +119,7 @@ val s = suite("std/encoding", [
 
   // --- base64 string wrappers ----------------------------------------------
   test("base64EncodeString / base64DecodeString round-trip text", () =>
-    return [
+    [
       expect(base64EncodeString("Hi")).toBe("SGk="),
       expect(base64EncodeString("")).toBe(""),
       expect(str(base64DecodeString("SGk="))).toBe("Hi"),
@@ -132,7 +132,7 @@ val s = suite("std/encoding", [
 
   // --- hex ------------------------------------------------------------------
   test("hexEncode lower-case, two chars per byte", () =>
-    return [
+    [
       expect(hexEncode([255, 0, 16])).toBe("ff0010"),
       expect(hexEncode([])).toBe(""),
       expect(hexEncode([0])).toBe("00"),
@@ -142,7 +142,7 @@ val s = suite("std/encoding", [
   ),
 
   test("hexDecode accepts both cases, round-trips", () =>
-    return [
+    [
       expect(bytesStr(hexDecode("ff0010"))).toBe("255,0,16"),
       expect(bytesStr(hexDecode("FF0010"))).toBe("255,0,16"), // upper-case
       expect(bytesStr(hexDecode("AbCd"))).toBe("171,205"), // mixed case
@@ -151,7 +151,7 @@ val s = suite("std/encoding", [
   ),
 
   test("hexDecode rejects odd length and non-hex (Error arm)", () =>
-    return [
+    [
       expect(isErr(hexDecode("FFF"))).toBe(true), // odd length
       expect(isErr(hexDecode("zz"))).toBe(true), // non-hex
       expect(isErr(hexDecode("0x10"))).toBe(true), // no 0x prefix support ('x' is non-hex)
@@ -161,7 +161,7 @@ val s = suite("std/encoding", [
 
   // --- urlEncode / urlDecode ------------------------------------------------
   test("urlEncode escapes reserved, keeps unreserved", () =>
-    return [
+    [
       expect(urlEncode("a b/c")).toBe("a%20b%2Fc"), // space %20, '/' escaped
       expect(urlEncode("safe-._~")).toBe("safe-._~"), // unreserved unchanged
       expect(urlEncode("")).toBe(""),
@@ -174,7 +174,7 @@ val s = suite("std/encoding", [
   ),
 
   test("urlDecode reverses escapes incl + and multibyte", () =>
-    return [
+    [
       expect(str(urlDecode("a%20b%2Fc"))).toBe("a b/c"),
       expect(str(urlDecode("caf%C3%A9"))).toBe("café"), // multibyte UTF-8 reassembled
       expect(str(urlDecode("a+b"))).toBe("a b"), // + decodes to space
@@ -184,7 +184,7 @@ val s = suite("std/encoding", [
   ),
 
   test("urlDecode rejects malformed escapes (Error arm)", () =>
-    return [
+    [
       expect(isErr(urlDecode("%zz"))).toBe(true), // non-hex after %
       expect(isErr(urlDecode("100%"))).toBe(true), // truncated escape
       expect(isErr(urlDecode("ab%C3"))).toBe(true) // incomplete UTF-8 multibyte -> invalid
@@ -192,7 +192,7 @@ val s = suite("std/encoding", [
   ),
 
   test("urlEncode/urlDecode round-trip arbitrary text", () =>
-    return [
+    [
       expect(str(urlDecode(urlEncode("hello world & friends = ?")))).toBe("hello world & friends = ?"),
       expect(str(urlDecode(urlEncode("Grüße / 日本語")))).toBe("Grüße / 日本語")
     ]
@@ -231,7 +231,7 @@ val s = suite("std/encoding", [
 
   // --- buildQuery -----------------------------------------------------------
   test("buildQuery serializes a multimap (inverse of parseQuery)", () =>
-    return [
+    [
       expect(buildQuery({ "a": ["1", "3"], "b": ["2"] })).toBe("a=1&a=3&b=2"),
       expect(buildQuery({ "q": ["hello world"] })).toBe("q=hello+world"),
       expect(buildQuery({})).toBe(""),

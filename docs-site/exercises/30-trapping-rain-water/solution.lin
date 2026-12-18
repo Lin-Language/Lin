@@ -13,7 +13,7 @@ export val solve = (heights: Int32[]): Int32 =>
     var rightMax = 0
     var water = 0
     while(() =>
-      return if left >= right then
+      if left >= right then
         false
       else
         val lh = heights[left]

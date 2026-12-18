@@ -9,19 +9,19 @@ val vertexCount = (m: Float64[]): Int64 => m.length() / VERTEX_FLOATS
 
 val s = suite("mesh", [
   test("a cube has 12 triangles", () =>
-    return [expect(vertexCount(cube(white, 0.0))).toBe(36)]
+    [expect(vertexCount(cube(white, 0.0))).toBe(36)]
   ),
 
   test("a sphere has two triangles per ring/segment patch", () =>
-    return [expect(vertexCount(sphere(6, 8, white, 1.0))).toBe(6 * 8 * 6)]
+    [expect(vertexCount(sphere(6, 8, white, 1.0))).toBe(6 * 8 * 6)]
   ),
 
   test("the ground has two triangles per tile", () =>
-    return [expect(vertexCount(ground(10.0, 4, white, white))).toBe(4 * 4 * 6)]
+    [expect(vertexCount(ground(10.0, 4, white, white))).toBe(4 * 4 * 6)]
   ),
 
   test("the craft is built from 8 triangles", () =>
-    return [expect(vertexCount(craft(white, white))).toBe(24)]
+    [expect(vertexCount(craft(white, white))).toBe(24)]
   ),
 
   test("cube normals are unit length axes", () =>

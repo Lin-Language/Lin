@@ -15,7 +15,7 @@ val s = suite("reduce union accumulator", [
   test("object-union accumulator over many iterations", () =>
     val init: Shape = { "a": 0 }
     val r: Shape = range(0, 20000).reduce(init, (acc: Shape, i: Int32): Shape =>
-      return if i % 2 == 0 then { "a": i } else { "b": i }
+      if i % 2 == 0 then { "a": i } else { "b": i }
     )
     return [
       expect(tag(r)).toBe("b"),
@@ -43,7 +43,7 @@ val s = suite("reduce union accumulator", [
 
   test("T | Null accumulator", () =>
     val r: String | Null = range(0, 5000).reduce("x", (acc: String | Null, i: Int32): String | Null =>
-      return if i % 2 == 0 then toString(i) else null
+      if i % 2 == 0 then toString(i) else null
     )
     return [
       expect(r is Null).toBe(true)
@@ -52,7 +52,7 @@ val s = suite("reduce union accumulator", [
 
   test("Error union accumulator", () =>
     val r: Int32 | Error = range(0, 5000).reduce(0, (acc: Int32 | Error, i: Int32): Int32 | Error =>
-      return if i % 2 == 0 then i else { "type": "error", "message": toString(i) }
+      if i % 2 == 0 then i else { "type": "error", "message": toString(i) }
     )
     return [
       expect(r is Error).toBe(true)
@@ -61,7 +61,7 @@ val s = suite("reduce union accumulator", [
 
   test("index-taking reducer with a union accumulator", () =>
     val r: Shape = range(0, 3000).reduce({ "a": 0 }, (acc: Shape, x: Int32, i: Int32): Shape =>
-      return if i % 3 == 0 then { "a": x } else { "b": x }
+      if i % 3 == 0 then { "a": x } else { "b": x }
     )
     return [
       expect(tag(r)).toBe("b")

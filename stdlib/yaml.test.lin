@@ -4,7 +4,7 @@ import { length } from "std/array"
 
 val s = suite("std/yaml", [
   test("parses a scalar", () =>
-    return [
+    [
       expect(parse("42")).toBe(42),
       expect(parse("hello")).toBe("hello"),
       expect(parse("true")).toBe(true)

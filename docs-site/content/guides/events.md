@@ -134,7 +134,7 @@ val main = (): Null =>
   // PRODUCER: stream the file, parse each row, send it to the worker.
   var header = true
   val streamResult = readStream("scores.csv").lines().for(line =>
-    return if length(line) > 0 then
+    if length(line) > 0 then
       if header then
         header = false
       else

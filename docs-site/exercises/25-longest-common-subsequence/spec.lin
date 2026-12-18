@@ -24,7 +24,7 @@ export val tests = (solve: (String, String) => Int32): Suite =>
     test("subsequence not substring", () => [expect(solve("axbycz", "abc")).toBe(3)]),
 
     test("large: identical 200-char string", () =>
-      return [
+      [
         expect(solve(
           range(0, 100).reduce("", (acc, _) => "${acc}ab"),
           range(0, 100).reduce("", (acc, _) => "${acc}ab")

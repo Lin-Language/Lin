@@ -1835,7 +1835,7 @@ val people = [
 
 // last name A→Z, then oldest first
 people.sort((a, b) =>
-  return if a["last"] < b["last"] then -1
+  if a["last"] < b["last"] then -1
   else if a["last"] > b["last"] then 1
   else b["age"] - a["age"]
 )
@@ -1843,7 +1843,7 @@ people.sort((a, b) =>
 
 // last name Z→A (descending strings)
 people.sort((a, b) =>
-  return if a["last"] > b["last"] then -1 else if a["last"] < b["last"] then 1 else 0
+  if a["last"] > b["last"] then -1 else if a["last"] < b["last"] then 1 else 0
 )
 // Cara, Bob (Smith), Ann, Dan (Jones): ties keep input order
 ```
@@ -5412,7 +5412,7 @@ statements is a compile error, which is what guarantees no assertion is silently
 skipped. Even a single assertion is wrapped in `[ ... ]`.
 
 When a test needs setup before its assertions, write the setup statements
-followed by `return` of the array literal (a body on the `=>` line, like `() => [ … ]`, returns it implicitly):
+followed by `return` of the array literal (a single-expression body, like `() => [ … ]`, returns it implicitly):
 
 ```txt
 test("sorts ascending", () =>

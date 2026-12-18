@@ -27,11 +27,11 @@ val s = suite("cli", [
   ),
 
   test("an unparseable frame count falls back to the default", () =>
-    return [expect(parseOptions(["--frames", "lots"])["frames"]).toBe(DEFAULT_FRAMES)]
+    [expect(parseOptions(["--frames", "lots"])["frames"]).toBe(DEFAULT_FRAMES)]
   ),
 
   test("a trailing flag without a value is ignored", () =>
-    return [expect(parseOptions(["--screenshot"])["screenshot"]).toBe(null)]
+    [expect(parseOptions(["--screenshot"])["screenshot"]).toBe(null)]
   )
 ])
 

@@ -17,7 +17,7 @@ val mk2 = (b: Boolean): (() => Int32)[] =>
   return if b then
     var n = 10
     [1, 2].map(x =>
-      return () =>
+      () =>
         n = n + x
         return n
     )

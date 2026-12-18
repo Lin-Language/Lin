@@ -534,7 +534,7 @@ val s = suite("std/string", [
   ),
 
   test("stripIndent handles the content-on-first-line style", () =>
-    return [
+    [
       expect("#...#
  .....
  #...#".stripIndent()).toBe("#...#\n.....\n#...#"),
@@ -543,7 +543,7 @@ val s = suite("std/string", [
   ),
 
   test("stripIndent handles the newline-after-quote style and drops edge blank lines", () =>
-    return [
+    [
       expect("
   line one
     nested
@@ -554,21 +554,21 @@ val s = suite("std/string", [
   ),
 
   test("stripIndent ignores the first line for the indent and trims its leading whitespace", () =>
-    return [
+    [
       expect("   a\n  b\n  c".stripIndent()).toBe("a\nb\nc"),
       expect("a\n b\n    c".stripIndent()).toBe("a\nb\n   c")
     ]
   ),
 
   test("stripIndent whitespace-only inner lines do not count and come out empty", () =>
-    return [
+    [
       expect("a\n    b\n \n    c".stripIndent()).toBe("a\nb\n\nc"),
       expect("a\n  b\n\n  c".stripIndent()).toBe("a\nb\n\nc")
     ]
   ),
 
   test("stripIndent single-line, empty and tab handling", () =>
-    return [
+    [
       expect("  hello".stripIndent()).toBe("hello"),
       expect("".stripIndent()).toBe(""),
       expect("x\n\ta\n\t\tb".stripIndent()).toBe("x\na\n\tb"),
@@ -582,7 +582,7 @@ val s = suite("std/string", [
   ),
 
   test("stripMargin removes whitespace and the marker, leaving other lines unchanged", () =>
-    return [
+    [
       expect("#...#
  |.....
  |  #..".stripMargin()).toBe("#...#\n.....\n  #.."),
@@ -592,7 +592,7 @@ val s = suite("std/string", [
   ),
 
   test("stripMargin accepts a custom marker and drops edge blank lines", () =>
-    return [
+    [
       expect("\n  >one\n  >  two\n  ".stripMargin(">")).toBe("one\n  two"),
       expect("a\n##b".stripMargin("##")).toBe("a\nb"),
       expect("\n |a\n |b\n".stripMargin()).toBe("a\nb")

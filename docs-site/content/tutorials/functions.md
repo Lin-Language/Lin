@@ -30,7 +30,7 @@ val total = (price: Float64, qty: Int32): Float64 =>
   return subtotal + tax
 ```
 
-A body on the same line as `=>` returns its expression implicitly, so `return` is only needed in block bodies. A block that ends without a `return` returns `Null`. `return` may appear earlier in the body to leave the function early, and a bare `return` returns `Null`:
+A single-expression body returns its expression implicitly, so `return` is only needed in block bodies (an indented block, or several statements). A block that ends without a `return` returns `Null`. `return` may appear earlier in the body to leave the function early, and a bare `return` returns `Null`:
 
 ```lin
 val safeDivide = (a: Int32, b: Int32): Int32 | Null =>

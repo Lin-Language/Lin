@@ -4,38 +4,38 @@ import { range, map } from "std/iter"
 export val tests = (solve: (Int32[], Int32) => Int32[]): Suite =>
   return suite("11-two-sum", [
     test("classic example sums to 9", () =>
-      return [expect(solve([2, 7, 11, 15], 9)).toBe([0, 1])]
+      [expect(solve([2, 7, 11, 15], 9)).toBe([0, 1])]
     ),
 
     test("pair not at start", () =>
-      return [expect(solve([3, 2, 4], 6)).toBe([1, 2])]
+      [expect(solve([3, 2, 4], 6)).toBe([1, 2])]
     ),
 
     test("duplicate values", () =>
-      return [expect(solve([3, 3], 6)).toBe([0, 1])]
+      [expect(solve([3, 3], 6)).toBe([0, 1])]
     ),
 
     test("no solution returns empty", () =>
-      return [expect(solve([1, 2], 10)).toBe([])]
+      [expect(solve([1, 2], 10)).toBe([])]
     ),
 
     test("first and last", () =>
-      return [expect(solve([1, 5, 3, 4], 5)).toBe([0, 3])]
+      [expect(solve([1, 5, 3, 4], 5)).toBe([0, 3])]
     ),
 
     test("empty array returns empty", () =>
-      return [expect(solve([], 5)).toBe([])]
+      [expect(solve([], 5)).toBe([])]
     ),
 
     test("single element returns empty", () =>
-      return [expect(solve([5], 5)).toBe([])]
+      [expect(solve([5], 5)).toBe([])]
     ),
 
     test("negatives", () =>
-      return [expect(solve([-3, 0, 3], 0)).toBe([0, 2])]
+      [expect(solve([-3, 0, 3], 0)).toBe([0, 2])]
     ),
 
     test("large input: xs=[0..999], target=1997, answer=[998,999]", () =>
-      return [expect(solve(range(0, 1000).map(i => i), 1997)).toBe([998, 999])]
+      [expect(solve(range(0, 1000).map(i => i), 1997)).toBe([998, 999])]
     )
   ])

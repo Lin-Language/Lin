@@ -135,7 +135,7 @@ val s = suite("std/json", [
   ),
 
   test("toJsonString quotes a plain string", () =>
-    return [
+    [
       expect(toJsonString("hello")).toBe("\"hello\"")
     ]
   ),
@@ -143,13 +143,13 @@ val s = suite("std/json", [
   // input is the 6 chars: a " b \ c <newline>
   // expected JSON literal: "a\"b\\c\n" (with surrounding quotes)
   test("toJsonString escapes quote, backslash and newline", () =>
-    return [
+    [
       expect(toJsonString("a\"b\\c\n")).toBe("\"a\\\"b\\\\c\\n\"")
     ]
   ),
 
   test("toJson serializes scalars", () =>
-    return [
+    [
       expect(toJson(42)).toBe("42"),
       expect(toJson(true)).toBe("true"),
       expect(toJson(false)).toBe("false"),
@@ -159,7 +159,7 @@ val s = suite("std/json", [
   ),
 
   test("toJson quotes and escapes a string value", () =>
-    return [
+    [
       expect(toJson("hi")).toBe("\"hi\""),
       // value: a " b \ c <newline>  →  "a\"b\\c\n"
       expect(toJson("a\"b\\c\n")).toBe("\"a\\\"b\\\\c\\n\"")
@@ -167,33 +167,33 @@ val s = suite("std/json", [
   ),
 
   test("toJson empty array and object", () =>
-    return [
+    [
       expect(toJson([])).toBe("[]"),
       expect(toJson({})).toBe("{}")
     ]
   ),
 
   test("toJson serializes a flat array", () =>
-    return [
+    [
       expect(toJson([1, 2, 3])).toBe("[1,2,3]")
     ]
   ),
 
   test("toJson nested object with array", () =>
-    return [
+    [
       expect(toJson({ "name": "Bob", "tags": ["a", "b"] })).toBe("{\"name\":\"Bob\",\"tags\":[\"a\",\"b\"]}")
     ]
   ),
 
   // key is the 3 chars: a " b  → object {"a\"b": 1}
   test("toJson escapes object keys", () =>
-    return [
+    [
       expect(toJson({ "a\"b": 1 })).toBe("{\"a\\\"b\":1}")
     ]
   ),
 
   test("toJson deeply nested structure", () =>
-    return [
+    [
       expect(toJson({ "a": { "b": { "c": [1, { "d": true }] } } })).toBe("{\"a\":{\"b\":{\"c\":[1,{\"d\":true}]}}}")
     ]
   )

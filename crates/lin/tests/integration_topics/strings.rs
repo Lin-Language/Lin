@@ -416,7 +416,7 @@ var counts: { String: Int64 } = {}
 var i = 0
 var last = ""
 while(() =>
-  return if i >= 4 then
+  if i >= 4 then
     false
   else
     val key = substring("ACGT", i, i + 1)

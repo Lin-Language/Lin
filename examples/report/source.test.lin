@@ -49,7 +49,7 @@ val s = suite("report-source", [
 
   // --- a missing archive degrades to an empty batch, not a crash ---
   test("a missing archive yields no rows", () =>
-    return [
+    [
       expect(rowsFromArchive("examples/report/does-not-exist.tar.gz").length()).toBe(0)
     ]
   ),

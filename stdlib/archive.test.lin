@@ -141,7 +141,7 @@ val s = suite("std/archive", [
     readStream(tarPath)
       .entries()
       .for(e =>
-        return if e.header()["name"] == "alpha.txt" then
+        if e.header()["name"] == "alpha.txt" then
           text = unwrapStr(e.body().readText())
         else
           e.body().drain()

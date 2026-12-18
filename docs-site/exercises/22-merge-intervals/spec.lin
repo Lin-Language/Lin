@@ -35,12 +35,12 @@ export val tests = (solve: (Int32[][]) => Int32[][]): Suite =>
     ]),
 
     test("large input: 500 non-overlapping intervals", () =>
-      return [
+      [
         expect(length(solve(range(0, 500).map(i => [i * 3, i * 3 + 1])))).toBe(500)
       ]
     ),
 
     test("large input: all overlapping reduces to one", () =>
-      return [expect(solve(range(0, 100).map(i => [i, i + 50]))).toBe([[0, 149]])]
+      [expect(solve(range(0, 100).map(i => [i, i + 50]))).toBe([[0, 149]])]
     )
   ])

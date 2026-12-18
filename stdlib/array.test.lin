@@ -239,50 +239,50 @@ val s = suite("std/array", [
   // representation-consistent. Cover both element representations and the
   // negative-index wrap.
   test("at returns element on Int32[]", () =>
-    return [
+    [
       expect([10, 20, 30].at(1)).toBe(20)
     ]
   ),
 
   test("at wraps negative index on String[]", () =>
-    return [
+    [
       expect(["a", "b", "c"].at(-1)).toBe("c")
     ]
   ),
 
   test("at returns null on out-of-bounds positive index", () =>
-    return [
+    [
       expect([10, 20, 30].at(5)).toBe(null)
     ]
   ),
 
   test("at returns null on out-of-bounds negative index", () =>
-    return [
+    [
       expect([10, 20, 30].at(-5)).toBe(null)
     ]
   ),
 
   // Unified `at` with a default (subsumes the old `atOr`): an in-bounds index returns the element.
   test("at with a default returns the element when in bounds", () =>
-    return [
+    [
       expect([10, 20, 30].at(1, -1)).toBe(20)
     ]
   ),
 
   test("at with a default returns the default when out of bounds", () =>
-    return [
+    [
       expect([10, 20, 30].at(5, -1)).toBe(-1)
     ]
   ),
 
   test("at with a default wraps a negative index", () =>
-    return [
+    [
       expect([10, 20, 30].at(-1, -1)).toBe(30)
     ]
   ),
 
   test("at with a default returns the default for an out-of-range negative index", () =>
-    return [
+    [
       expect([10, 20, 30].at(-9, 99)).toBe(99)
     ]
   ),
@@ -309,26 +309,26 @@ val s = suite("std/array", [
   ),
 
   test("indexOf on String[]", () =>
-    return [
+    [
       expect(["a", "b", "c"].indexOf("c")).toBe(2)
     ]
   ),
 
   // indexOf fromIndex: search from a start offset; negatives count from the end.
   test("indexOf with fromIndex finds later occurrence", () =>
-    return [
+    [
       expect([1, 2, 1, 2].indexOf(2, 2)).toBe(3)
     ]
   ),
 
   test("indexOf with negative fromIndex starts near the end", () =>
-    return [
+    [
       expect([1, 2, 1, 2].indexOf(1, -1)).toBe(-1)
     ]
   ),
 
   test("indexOf without fromIndex is unchanged", () =>
-    return [
+    [
       expect([10, 20, 30].indexOf(20)).toBe(1),
       expect([10, 20, 30].indexOf(99)).toBe(-1)
     ]
@@ -399,25 +399,25 @@ val s = suite("std/array", [
 
   // slice: optional end (defaults to length) and negative indices count from the end.
   test("slice with start only goes to end", () =>
-    return [
+    [
       expect([1, 2, 3, 4, 5].slice(1).toString()).toBe("[2, 3, 4, 5]")
     ]
   ),
 
   test("slice with negative end", () =>
-    return [
+    [
       expect([1, 2, 3, 4, 5].slice(1, -1).toString()).toBe("[2, 3, 4]")
     ]
   ),
 
   test("slice with negative start", () =>
-    return [
+    [
       expect([1, 2, 3, 4, 5].slice(-2).toString()).toBe("[4, 5]")
     ]
   ),
 
   test("slice with explicit start and end is unchanged", () =>
-    return [
+    [
       expect([1, 2, 3, 4, 5].slice(1, 3).toString()).toBe("[2, 3]")
     ]
   ),
@@ -594,7 +594,7 @@ val s = suite("std/array", [
 
   test("sort strings lexicographically", () =>
     val result = ["banana", "apple", "cherry"].sort((a, b) =>
-      return if a < b then -1 else if a > b then 1 else 0
+      if a < b then -1 else if a > b then 1 else 0
     )
     return [
       expect(result.toString()).toBe("[\"apple\", \"banana\", \"cherry\"]")
@@ -1334,7 +1334,7 @@ val s = suite("std/array", [
     // String elements stress the tagged-payload retain path: the group arrays must own their
     // own references so the values print correctly (a UAF would corrupt these assertions).
     val result = ["apple", "avocado", "banana", "cherry"].groupBy(s =>
-      return if s == "banana" then "b" else if s == "cherry" then "c" else "a"
+      if s == "banana" then "b" else if s == "cherry" then "c" else "a"
     )
     return [
       expect(result["a"].toString()).toBe("[\"apple\", \"avocado\"]"),
@@ -1537,7 +1537,7 @@ val s = suite("std/array", [
   ),
 
   test("map without an index param still works (regression)", () =>
-    return [
+    [
       expect([1, 2, 3].map(x => x * 2).toString()).toBe("[2, 4, 6]")
     ]
   ),
@@ -1560,38 +1560,38 @@ val s = suite("std/array", [
 
   // 0 + 0 + 1 + 2 = 3
   test("reduce with a third index param", () =>
-    return [
+    [
       expect([1, 1, 1].reduce(0, (acc, x, i) => acc + i)).toBe(3)
     ]
   ),
 
   test("reduce without an index param still works (regression)", () =>
-    return [
+    [
       expect([1, 2, 3].reduce(0, (acc, x) => acc + x)).toBe(6)
     ]
   ),
 
   test("find with a 2-arg index callback", () =>
-    return [
+    [
       expect([10, 20, 30].find((x, i) => i == 2)).toBe(30)
     ]
   ),
 
   test("some/every with an index callback", () =>
-    return [
+    [
       expect([10, 20, 30].some((x, i) => i == 1)).toBe(true),
       expect([5, 6, 7].every((x, i) => i < 3)).toBe(true)
     ]
   ),
 
   test("takeWhile index correctness", () =>
-    return [
+    [
       expect([5, 6, 7, 8].takeWhile((x, i) => i < 2).toString()).toBe("[5, 6]")
     ]
   ),
 
   test("dropWhile index correctness", () =>
-    return [
+    [
       expect([5, 6, 7, 8].dropWhile((x, i) => i < 2).toString()).toBe("[7, 8]")
     ]
   ),
@@ -1759,7 +1759,7 @@ val s = suite("std/array", [
 
   // --- lowerBound / upperBound on arrays WITH DUPLICATES (the whole point) ---
   test("lowerBound is the first occurrence among duplicates", () =>
-    return [
+    [
       expect([1, 2, 2, 2, 3].lowerBound(2, (a, b) => a - b)).toBe(1),
       expect([1, 2, 2, 2, 3].lowerBound(3, (a, b) => a - b)).toBe(4),
       expect([1, 3, 5].lowerBound(4, (a, b) => a - b)).toBe(2),
@@ -1769,7 +1769,7 @@ val s = suite("std/array", [
   ),
 
   test("upperBound is one past the last occurrence among duplicates", () =>
-    return [
+    [
       expect([1, 2, 2, 2, 3].upperBound(2, (a, b) => a - b)).toBe(4),
       expect([1, 2, 2, 2, 3].upperBound(0, (a, b) => a - b)).toBe(0),
       expect([1, 3, 5].upperBound(3, (a, b) => a - b)).toBe(2),
@@ -1778,7 +1778,7 @@ val s = suite("std/array", [
   ),
 
   test("bisectLeft / bisectRight are aliases of lowerBound / upperBound", () =>
-    return [
+    [
       expect([1, 2, 2, 2, 3].bisectLeft(2, (a, b) => a - b)).toBe(1),
       expect([1, 2, 2, 2, 3].bisectRight(2, (a, b) => a - b)).toBe(4)
     ]
@@ -1809,7 +1809,7 @@ val s = suite("std/array", [
   ),
 
   test("countInRange counts elements in the half-open range [lo, hi)", () =>
-    return [
+    [
       expect([1, 2, 3, 4, 5, 6, 7].countInRange(3, 6, (a, b) => a - b)).toBe(3),
       expect([1, 2, 3, 4, 5].countInRange(0, 100, (a, b) => a - b)).toBe(5),
       expect([1, 2, 3, 4, 5].countInRange(3, 3, (a, b) => a - b)).toBe(0)
@@ -1817,7 +1817,7 @@ val s = suite("std/array", [
   ),
 
   test("countInRange clamps to 0 when hi < lo", () =>
-    return [
+    [
       expect([1, 2, 3, 4, 5].countInRange(4, 2, (a, b) => a - b)).toBe(0)
     ]
   ),

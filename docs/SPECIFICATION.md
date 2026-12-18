@@ -1623,10 +1623,10 @@ val add = (a: Int32, b: Int32) =>
   return a + b
 ```
 
-A function body takes one of two forms, chosen by layout, exactly as in a JavaScript arrow function:
+A function body takes one of two forms, as in a JavaScript arrow function:
 
-- an **expression body**, written on the same line as `=>`, whose single expression is the result (§14.2);
-- a **block body**, written on the lines below `=>`, whose statements run in order and which produces a value only through `return` (§14.3).
+- an **expression body**: a single expression, whose value is the result (§14.2);
+- a **block body**: an indented block, or an inline body of several statements, whose statements run in order and which produces a value only through `return` (§14.3).
 
 ### 14.2 Single-expression Functions
 
@@ -1636,11 +1636,20 @@ val double = x => x * 2
 val sq = (n: Int32) => n * n
 ```
 
-A body that starts on the `=>` line is a single expression and is returned implicitly; it needs no `return`. An expression body may span several lines (a multi-line `match`, a long call, a dot chain) as long as it begins on the `=>` line.
+A body that is a single expression and not an indented block is returned implicitly; it needs no `return`. It may start on the next line and span several lines, which is common inside call arguments, where indentation is not significant (§2.2):
+
+```txt
+val rows = trips.map(t =>
+  {
+    ...t,
+    "service": services[t["serviceId"]]
+  }
+)
+```
 
 ### 14.3 Block Bodies and `return`
 
-A body that starts on its own line is a **block body**. It is a sequence of statements; the function returns a value only through `return`:
+An indented block (the body is written as INDENT .. DEDENT lines) is a **block body**. It is a sequence of statements; the function returns a value only through `return`:
 
 ```txt
 val total = (price: Float64, quantity: Int32): Float64 =>
@@ -1649,14 +1658,14 @@ val total = (price: Float64, quantity: Int32): Float64 =>
   return subtotal + tax
 ```
 
-A body made of a single expression on its own line is still a block body, so it also needs `return`:
+An indented block holding a single expression is still a block body, so it also needs `return`:
 
 ```txt
 val double = (x: Int32): Int32 =>
   return x * 2
 ```
 
-This holds wherever a function body can appear, including lambdas passed as arguments. Inside parentheses, where indentation is not significant (§2.2), a body counts as a block when its first token is on a different line from the `=>` or when it holds more than one statement.
+This holds wherever an indented block is a function body, including lambdas written on indented lines. Inside parentheses, where indentation is not significant (§2.2), there is no indented block: a body there is an expression body when it is one expression (however many lines it spans), and a block body when it holds more than one statement (`x =>` followed by `val y = ...` and then `y`), which needs `return`.
 
 A block body that reaches its end without executing a `return` returns `Null`, like a JavaScript function that falls off its end returning `undefined`. The final expression of a block body is therefore an ordinary statement whose value is discarded, not the result:
 
@@ -1691,7 +1700,7 @@ val parseAge = (s: String): Int32 | Error =>
 - **Innermost function.** `return` inside a lambda returns from that lambda, not from the function around it. A callback such as `xs.for(x => ...)` cannot end the surrounding function early; use a value-returning combinator (`find`, `while`) or restructure.
 - **Typing.** The function's result type is the union of the types of all returned expressions and, when the end of the body is reachable, `Null`. With a declared return type, each `return` is checked against it. After `if cond then return …`, the code that follows is checked under the condition being false, so `if r is Error then return r` narrows `r` for the rest of the block (§13).
 - **Tail calls.** `return f(x)` in tail position of a self-recursive function is a tail call and is optimised like any other (§28.3); the implementation turns every `return` into the tail value of an `if`/`match` chain, so it adds no cost.
-- **Statement position only.** `return` is not an operand: `f(return 1)` and `1 + return 2` are errors, as is `return` outside any function (module top level) and `return` in an expression body (`x => if c then return 1 else 2`; move the body onto its own lines).
+- **Statement position only.** `return` is not an operand: `f(return 1)` and `1 + return 2` are errors, as is `return` outside any function (module top level) and `return` in an expression body (`x => if c then return 1 else 2`; use an indented block).
 - **Early return with a value binding.** A `val` or `var` initialiser may itself contain a `return` in a branch: `val v = if c then return null else compute()` returns `null` when `c` holds and otherwise binds `v`.
 
 `return` is a reserved word (§2.4).
@@ -2103,7 +2112,7 @@ Arrays can be iterated without conversion.
 val ints: Int32[] = [1, 3, 5]
 
 ints.for(num =>
-  return print(num * 2)
+  print(num * 2)
 )
 ```
 
@@ -2184,7 +2193,7 @@ The bounds take any integer type and are truncated to `Int32`. A step of `0` is 
 
 ```txt
 range(0, 10).for(i =>
-  return print(i)
+  print(i)
 )
 ```
 
@@ -3445,7 +3454,7 @@ promise:  (Stream<T>)                    => Promise<Null | Error>  // run on a w
 
 ```txt
 val outcome = readStream("in.log").lines().for(line =>
-  return print(line)
+  print(line)
 )
 match outcome
   is Error => print("read failed: ${outcome["message"]}")

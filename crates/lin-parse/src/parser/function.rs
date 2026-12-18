@@ -202,18 +202,18 @@ impl Parser {
         }
     }
 
-    /// Parse a function body. A body that begins on its own line (an indented block, or inside
-    /// delimiters where layout tokens are suppressed) is always a `Block`, even with a single
-    /// expression: it is a *block body* and yields a value only through `return` (spec §8.4).
-    /// A body that starts on the `=>` line is a single expression and is returned implicitly.
+    /// Parse a function body. An indented block (INDENT .. DEDENT), or an inline body of several
+    /// statements, is a *block body* (`Expr::Block`) and yields a value only through `return`
+    /// (spec §14.3). Any other body is a single expression, returned implicitly, wherever it
+    /// starts and however many lines it spans.
     pub(crate) fn parse_function_body(&mut self) -> Expr {
-        let on_new_line = self.check(TokenKind::Indent) || self.newline_before_current();
-        let body = if self.check(TokenKind::Indent) {
+        let indented = self.check(TokenKind::Indent);
+        let body = if indented {
             self.parse_block()
         } else {
             self.parse_inline_block()
         };
-        if on_new_line && !matches!(body, Expr::Block(..)) {
+        if indented && !matches!(body, Expr::Block(..)) {
             let span = body.span();
             let full_span = body.full_span();
             return Expr::Block(Vec::new(), Box::new(body), span, full_span);

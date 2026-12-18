@@ -49,7 +49,7 @@ export val decode = (buf: UInt8[]): Field[] =>
   val out: Field[] = []
   var pos = 0
   while(() =>
-    return if pos < buf.length() then
+    if pos < buf.length() then
       val len = u16FromBe(buf, pos + 1).toFloat64().toInt32()
       val valueStart = pos + 3
       val value: Int32[] = buf.slice(valueStart, valueStart + len).map(b => toInt32(b))

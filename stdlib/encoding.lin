@@ -593,7 +593,7 @@ export val buildQuery = (params: { String: String[] }): String =>
     val vals = params[k]
     return if vals != null then
       vals.for(v =>
-        return push(parts, "${ek}=${formEncode(v)}")
+        push(parts, "${ek}=${formEncode(v)}")
       )
     else
       null

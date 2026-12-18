@@ -1088,10 +1088,10 @@ const TWO_TEST_FIXTURE: &str = r#"import { expect, toBe, test, suite, run } from
 
 val s = suite("contract", [
   test("passing test", () =>
-    return [expect(1).toBe(1)]
+    [expect(1).toBe(1)]
   ),
   test("failing test", () =>
-    return [expect(1).toBe(2)]
+    [expect(1).toBe(2)]
   )
 ])
 
@@ -1123,13 +1123,13 @@ const STRUCTURED_FIXTURE: &str = r#"import { expect, toBe, toSatisfy, test, suit
 
 val s = suite("structured", [
   test("equality fail", () =>
-    return [expect(2).toBe(3)]
+    [expect(2).toBe(3)]
   ),
   test("string with quotes", () =>
-    return [expect("he said \"hi\"").toBe("bye")]
+    [expect("he said \"hi\"").toBe("bye")]
   ),
   test("satisfy fail", () =>
-    return [expect(5).toSatisfy(x => x > 10)]
+    [expect(5).toSatisfy(x => x > 10)]
   )
 ])
 
@@ -1155,10 +1155,10 @@ val spin = (n: Int32): Int32 =>
 
 val s = suite("hang", [
   test("finishes quickly", () =>
-    return [expect(1).toBe(1)]
+    [expect(1).toBe(1)]
   ),
   test("hangs forever", () =>
-    return [expect(spin(1)).toBe(0)]
+    [expect(spin(1)).toBe(0)]
   )
 ])
 
@@ -1173,13 +1173,13 @@ val idx = xs.length() + 4
 
 val s = suite("fault", [
   test("before fault", () =>
-    return [expect(1).toBe(1)]
+    [expect(1).toBe(1)]
   ),
   test("faulting test", () =>
-    return [expect(xs[idx]).toBe(1)]
+    [expect(xs[idx]).toBe(1)]
   ),
   test("after fault", () =>
-    return [expect(2).toBe(2)]
+    [expect(2).toBe(2)]
   )
 ])
 
@@ -2600,7 +2600,7 @@ val sumList = (l: L): Int64 =>
   var cur: L = l
   var total: Int64 = 0
   while(() =>
-    return match cur
+    match cur
       is Cons =>
         total = total + cur["v"]
         cur = cur["rest"]
