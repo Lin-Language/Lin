@@ -2467,7 +2467,20 @@ impl Checker {
         let then_empty_arr = matches!(&then_ty, Type::Array(e) if matches!(**e, Type::Never));
         let else_empty_arr = matches!(&else_ty, Type::Array(e) if matches!(**e, Type::Never));
         if then_empty_arr != else_empty_arr {
-            return if then_empty_arr { else_ty } else { then_ty };
+            let other = if then_empty_arr { &else_ty } else { &then_ty };
+            let holds_array = |t: &Type| match t {
+                Type::Array(_) => true,
+                Type::Union(ms) => ms.iter().any(|m| matches!(m, Type::Array(_))),
+                _ => false,
+            };
+            if holds_array(other) {
+                return other.clone();
+            }
+            // A non-array branch cannot absorb the empty array: dropping `Never[]` would type the
+            // merge as the other branch alone, so the array value would be read at the wrong type.
+            if !(is_any_val(other) || matches!(other, Type::TypeVar(_))) {
+                return Type::flatten_union(vec![then_ty, else_ty]);
+            }
         }
 
         // Arm 2 — distinct quantified generic params: `T × D` (both ids in [GENERIC_TV_BASE,
@@ -4335,14 +4348,19 @@ pub(crate) fn is_any_val(ty: &Type) -> bool {
 }
 
 /// Drop empty-array (`Array(Never)`) members from a set of branch/arm types when at least one
-/// NON-empty-array member is present. An `[]` arm (`match x is Null => [] else => xs`, or the `if`
+/// member holds an array type (a non-empty array, or a union with an array member). An `[]` arm (`match x is Null => [] else => xs`, or the `if`
 /// counterpart) is the bottom array type; it carries no element information and must not pollute or
 /// win the merged union — the real arm (`xs: Neighbor[]`) carries the element type. Without this the
 /// union keeps a `Never[]` member, and iterating it (`.for`) lowers the element at a bogus repr.
 /// If EVERY member is an empty array (or there are none), the list is returned unchanged.
 fn drop_empty_array_arms(arm_types: &[Type]) -> Vec<Type> {
     let is_empty_arr = |t: &Type| matches!(t, Type::Array(e) if matches!(**e, Type::Never));
-    if arm_types.iter().any(|t| !is_empty_arr(t)) && arm_types.iter().any(is_empty_arr) {
+    let holds_array = |t: &Type| match t {
+        Type::Array(_) => !is_empty_arr(t),
+        Type::Union(ms) => ms.iter().any(|m| matches!(m, Type::Array(_))),
+        _ => false,
+    };
+    if arm_types.iter().any(holds_array) && arm_types.iter().any(is_empty_arr) {
         arm_types.iter().filter(|t| !is_empty_arr(t)).cloned().collect()
     } else {
         arm_types.to_vec()

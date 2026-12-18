@@ -31,7 +31,21 @@ enum Commands {
     Version(cmd::update::VersionArgs),
 }
 
+/// The compiler recurses over the syntax tree, so deeply nested source (`if`/`else` chains a thousand
+/// levels deep) needs far more than the platform's default main-thread stack. The reservation is
+/// virtual memory: pages are only committed when touched.
+const COMPILER_STACK_BYTES: usize = 1 << 30;
+
 fn main() {
+    let worker = std::thread::Builder::new().stack_size(COMPILER_STACK_BYTES).spawn(real_main);
+    match worker.map(|h| h.join()) {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => std::process::exit(101),
+        Err(_) => real_main(),
+    }
+}
+
+fn real_main() {
     // Hidden internal entry points (COMPILER.md § Bundled linker), handled before clap so their arguments (raw ld.lld
     // flags) are passed through untouched: the embedded linker, and the runtime stamp that
     // scripts/build-toolchain.sh records in the bundled toolchain.

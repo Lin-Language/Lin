@@ -4153,3 +4153,108 @@ print("${src[0]["name"]} ${dd[0]["name"]}")"#;
         assert_eq!(out, expected);
     }
 }
+
+fn assert_all_backends(src: &str, expected: &[&str]) {
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// An `[]` branch joined with a non-array branch must keep its array: the merge is a union (or AnyVal),
+// not the other branch's type.
+#[test]
+fn test_empty_array_branch_joined_with_scalar_or_record_as_anyval() {
+    let src = r##"import { print } from "std/io"
+val f = (c: Boolean): AnyVal => if c then 1 else []
+val g = (c: Boolean): AnyVal => if c then [] else { "n": 1 }
+print("${f(true)} ${f(false)}")
+print("${g(true)} ${g(false)}")
+"##;
+    assert_all_backends(src, &["1 []", "[] {\"n\": 1}"]);
+}
+
+#[test]
+fn test_empty_array_in_every_anyval_position() {
+    let src = r##"import { print } from "std/io"
+val m = (k: Int32): AnyVal =>
+  match k
+    is 1 => []
+    is 2 => 7
+    is 3 => "s"
+    else => { "a": [] }
+val nested = (a: Boolean, b: Boolean): AnyVal =>
+  if a then (if b then [] else 1) else (if b then "x" else [])
+val coal = (x: AnyVal): AnyVal => x ?? []
+val ints = (c: Boolean): AnyVal => if c then [1, 2] else []
+val strs = (c: Boolean): AnyVal => if c then ["a", "b"] else []
+val u = (c: Boolean): Int32[] | Null => if c then [] else null
+val u2 = (c: Boolean): Int32[] | String => if c then [] else "q"
+val ident = (x: AnyVal): AnyVal => x
+val v1: AnyVal = if true then [] else 3
+var v2: AnyVal = if false then [] else 3
+v2 = if true then [] else { "k": 1 }
+print("${m(1)} ${m(2)} ${m(3)} ${m(4)}")
+print("${nested(true, true)} ${nested(true, false)} ${nested(false, true)} ${nested(false, false)}")
+print("${coal(null)} ${coal(5)}")
+print("${ints(true)} ${ints(false)} ${strs(true)} ${strs(false)}")
+print("${u(true)} ${u(false)} ${u2(true)} ${u2(false)}")
+print("${v1} ${v2}")
+print("${ident(if true then [] else 1)} ${ident(if false then [] else 1)}")
+val o: AnyVal = { "f": if true then [] else 1, "g": [if false then [] else 2] }
+print("${o}")
+val arr: AnyVal[] = [if true then [] else 1, if false then [] else "z"]
+print("${arr}")
+"##;
+    assert_all_backends(
+        src,
+        &[
+            "[] 7 s {\"a\": []}",
+            "[] 1 x []",
+            "[] 5",
+            "[1, 2] [] [\"a\", \"b\"] []",
+            "[] null [] q",
+            "[] []",
+            "[] 1",
+            "{\"f\": [], \"g\": [2]}",
+            "[[], \"z\"]",
+        ],
+    );
+}
+
+#[test]
+fn test_empty_array_joined_value_is_mutable_afterwards() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+val pick = (c: Boolean, xs: String[]): String[] => if c then [] else xs
+val a = pick(true, ["q"])
+push(a, "x")
+print("${a}")
+val b = if false then [] else [1, 2, 3]
+push(b, 4)
+print("${b}")
+val c: AnyVal[] = if true then [] else [1]
+push(c, "s")
+push(c, 2)
+c[0] = { "k": [] }
+print("${c}")
+var d: AnyVal = if true then [] else 0
+d = if false then [] else "str"
+print("${d}")
+val e = (k: Int32): Float64[] | Null =>
+  match k
+    is 1 => []
+    is 2 => null
+    else => [1.5]
+print("${e(1)} ${e(2)} ${e(3)}")
+val g = (): AnyVal =>
+  val t = if true then [] else "z"
+  t
+print("${g()}")
+"##;
+    assert_all_backends(
+        src,
+        &["[\"x\"]", "[1, 2, 3, 4]", "[{\"k\": []}, 2]", "str", "[] null [1.5]", "[]"],
+    );
+}
