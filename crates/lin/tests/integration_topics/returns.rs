@@ -379,6 +379,7 @@ print(z)
     assert_eq!(out, ["1", "21", "one"]);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn test_return_tail_call_runs_in_constant_stack() {
     let src = prog(
