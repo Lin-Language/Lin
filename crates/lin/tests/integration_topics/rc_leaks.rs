@@ -10797,3 +10797,67 @@ range(0, 3).for(i => print(rb(fixed)))
         assert_eq!(out, want);
     }
 }
+
+// A record field of a recursive sum type read through a union receiver that `if x is T` does not narrow
+// (`first["node"]` on `Cursor | Failure`) is projected into a fresh `*SumNode`; the owned box it was read
+// from must be released.
+#[test]
+fn test_if_is_narrowed_union_field_read_of_recursive_sum_does_not_leak_per_call() {
+    assert_no_per_call_leak_with_slack(|n| format!(r#"import {{ range, for }} from "std/iter"
+import {{ print }} from "std/io"
+
+type Failure = {{ "type": "failure", "error": String }}
+type Num = {{ "kind": "num", "value": Int32 }}
+type BinOp = {{ "kind": "binop", "op": "+" | "*", "left": Ast, "right": Ast }}
+type Ast = Num | BinOp
+type Cursor = {{ "type": "cursor", "node": Ast, "pos": Int32 }}
+type Step = Cursor | Failure
+
+val factor = (pos: Int32): Step =>
+  if pos > 100 then
+    {{ "type": "failure", "error": "end" }}
+  else if pos % 3 == 1 then
+    val inner = expr(pos + 1)
+    if inner is Failure then
+      inner
+    else
+      {{ "type": "cursor", "node": inner["node"], "pos": inner["pos"] + 1 }}
+  else
+    {{ "type": "cursor", "node": {{ "kind": "num", "value": pos }}, "pos": pos + 1 }}
+
+val termLoop = (left: Ast, pos: Int32): Step =>
+  if pos >= 8 then
+    {{ "type": "cursor", "node": left, "pos": pos }}
+  else
+    val right = factor(pos + 1)
+    if right is Failure then
+      right
+    else
+      val node: Ast = {{ "kind": "binop", "op": "*", "left": left, "right": right["node"] }}
+      termLoop(node, right["pos"])
+
+val term = (pos: Int32): Step =>
+  val first = factor(pos)
+  if first is Failure then first else termLoop(first["node"], first["pos"])
+
+val exprLoop = (left: Ast, pos: Int32): Step =>
+  if pos >= 8 then
+    {{ "type": "cursor", "node": left, "pos": pos }}
+  else
+    val right = term(pos + 1)
+    if right is Failure then
+      right
+    else
+      val node: Ast = {{ "kind": "binop", "op": "+", "left": left, "right": right["node"] }}
+      exprLoop(node, right["pos"])
+
+val expr = (pos: Int32): Step =>
+  val first = term(pos)
+  if first is Failure then first else exprLoop(first["node"], first["pos"])
+
+range(0, {n}).for(i =>
+  val r = expr(0)
+  if r is Failure then print("fail")
+)
+"#), "if_is_sum_field");
+}

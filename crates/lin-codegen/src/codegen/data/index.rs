@@ -1166,6 +1166,11 @@ impl<'ctx> Codegen<'ctx> {
                 Some(fields) => self.nullable_record_from_borrowed_tagged(inner_result_ptr, fields),
                 None => self.unbox_tagged_val_to_type(inner_result_ptr, result_ty),
             };
+            // A sum result is projected into a fresh +1 `*SumNode`, so the cloned box it was read from is dropped here.
+            let sum_result = nr_result_fields.is_none() && Self::is_sum_type(result_ty);
+            if sum_result {
+                self.builder.call(self.rt.tagged_release, &[inner_result_ptr.into()], "");
+            }
             // Uniform +1: the TAG_RECORD arm below returns an OWNED concrete heap result, so retain the
             // borrowed map interior here too (null-safe), keeping every arm at +1 (see (B) below).
             if !Self::is_union_type(result_ty) && Self::index_heap_result_needs_retain(result_ty) && inner_unboxed.is_pointer_value() {
@@ -1201,6 +1206,9 @@ impl<'ctx> Codegen<'ctx> {
             } else {
                 self.unbox_tagged_val_to_type(rec_box, result_ty)
             };
+            if sum_result {
+                self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
+            }
             if !Self::is_union_type(result_ty) {
                 if Self::index_heap_result_needs_retain(result_ty) && rec_unboxed.is_pointer_value() {
                     self.emit_rc_retain_inline(rec_unboxed.into_pointer_value());
