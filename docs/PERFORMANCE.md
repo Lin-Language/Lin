@@ -211,10 +211,10 @@ any benchmark (programs build arrays store-then-push), the compile-time inline f
 semantics contrary to the spec, and every array consumer carried an arm for each. Columnar may return as an
 explicit opt-in; inline arrays of immutable records were re-measured since and parked (§3).
 
-Mutable, large `R[]` data loses to contiguous storage only when the traversal order differs from the allocation
-order: 1M six-`Float32` particles updated in place for 200 frames ran in 0.59 s in allocation order, 6.6 s after a
+For large, mutable `R[]` data the big loss comes when the traversal order differs from the allocation order: 1M six-`Float32` particles updated in place for 200 frames ran in 0.59 s in allocation order, 6.6 s after a
 shuffle of the array, and 0.52 s as one `Float32[]` per field; Rust `Vec<Box<Particle>>` shows the same 10x cliff
-(0.58 s / 6.4 s), so it is pointer chasing, not a Lin cost (`benchmarks/compare/particles/`, § Writing fast Lin).
+(0.58 s / 6.4 s), so the cliff is pointer chasing, not a Lin cost. Even in
+allocation order, Rust's inline `Vec<Particle>` takes 0.32 s (`benchmarks/compare/particles/`, § Writing fast Lin).
 
 #### Sum nodes
 
@@ -801,14 +801,13 @@ wall-clock ms (lower is faster), all languages agreed on every `RESULT`:
    | Layout | Allocation order | Shuffled |
    |---|---|---|
    | Lin `Particle[]` | 589 | 6578 |
-   | Lin six `Float32[]` | 522 | 522 |
+   | Lin six `Float32[]` | 522 | not run (no pointers to chase) |
    | Rust `Vec<Box<Particle>>` | 583 | 6356 |
    | Rust `Vec<Particle>` / six `Vec<f32>` | 315 / 167 | n/a |
 
    ```
-   val x: Float32[] = []
-   val vx: Float32[] = []
-   range(0, n).for(i => x[i] = x[i] + vx[i] * dt)
+   val integrate = (x: Float32[], vx: Float32[], dt: Float32): Null =>
+     range(0, x.length()).for(i => x[i] = x[i] + vx[i] * dt)
    ```
 
    Do not use it otherwise: in allocation order the gain was 11%, and the array of records is the same speed as
@@ -816,4 +815,4 @@ wall-clock ms (lower is faster), all languages agreed on every `RESULT`:
    kept in step by hand). The Lin column loop is still 1.7x slower than Rust's `Vec<Particle>` and 3.1x slower
    than Rust's field arrays: it keeps a bounds check per access and the loop is not vectorised. At 4096
    particles (cache-resident) all Lin layouts took 489-589 ms against Rust's 153-291 ms, so small data
-   gains nothing from the split.
+   gains little from the split.
