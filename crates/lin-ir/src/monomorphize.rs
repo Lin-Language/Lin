@@ -1513,7 +1513,7 @@ fn anon_share_layouts(
         }
         state.anon_fns.get(&canonical_anon_slot(*slot, state)).map(|a| a.func.clone())
     };
-    match judge(params, body, &layouts, &classify, &anon_fn) {
+    match judge(params, body, &layouts, &classify, &anon_fn, &|_, _, _| None) {
         Verdict::Share => Some(layouts),
         Verdict::Copy => Some(Vec::new()),
         Verdict::Reject(r) => {

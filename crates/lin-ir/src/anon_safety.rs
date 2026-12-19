@@ -120,6 +120,57 @@ fn hides_unsafe(p: &Type, l: &Type) -> bool {
     }
 }
 
+fn is_view_container(t: &Type) -> bool {
+    matches!(t, Type::Array(_) | Type::Map { .. })
+}
+
+fn without_null(t: &Type) -> Vec<&Type> {
+    match t {
+        Type::Union(ms) => ms.iter().filter(|m| !matches!(m, Type::Null)).collect(),
+        other => vec![other],
+    }
+}
+
+/// The array or map a parameter declares and the one the caller passes, each with `Null` set aside
+/// (`(Int32 | String)[] | Null` taking a `String[]`). `None` when either is not a single container
+/// of the same kind.
+pub fn container_pair(declared: &Type, caller: &Type) -> Option<(Type, Type)> {
+    let ds = without_null(declared);
+    let cs = without_null(caller);
+    let d = ds.iter().find(|t| is_view_container(t))?;
+    if cs.len() != 1 {
+        return None;
+    }
+    match (d, cs[0]) {
+        (Type::Array(_), Type::Array(_) | Type::FixedArray(_)) | (Type::Map { .. }, Type::Map { .. }) => {
+            Some(((*d).clone(), cs[0].clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `a` is `b` up to type variables in `b`, which stand for whatever the caller passes.
+fn same_shape(a: &Type, b: &Type) -> bool {
+    match (a, b) {
+        (_, Type::TypeVar(_)) => true,
+        (Type::Array(x), Type::Array(y)) => same_shape(x, y),
+        (Type::Map { key: k1, value: x, .. }, Type::Map { key: k2, value: y, .. }) => k1 == k2 && same_shape(x, y),
+        _ => a == b,
+    }
+}
+
+/// True when the array or map the caller passes (`real`) is typed exactly as the parameter declares it
+/// (`declared`), so a write through the parameter is as safe as at the caller. A tuple is exact only
+/// when every element is.
+pub fn view_is_exact(declared: &Type, real: &Type) -> bool {
+    match (declared, real) {
+        (Type::Array(d), Type::FixedArray(es)) => es.iter().all(|e| same_shape(e, d)),
+        (Type::Array(d), Type::Array(r)) => same_shape(r, d),
+        (Type::Map { value: d, key: k1, .. }, Type::Map { value: r, key: k2, .. }) => k1 == k2 && same_shape(r, d),
+        _ => false,
+    }
+}
+
 fn pattern_slots(p: &TypedPattern, out: &mut Vec<usize>) {
     match p {
         TypedPattern::Binding(s, _, _) => out.push(*s),
@@ -144,10 +195,17 @@ fn pattern_slots(p: &TypedPattern, out: &mut Vec<usize>) {
     }
 }
 
+/// See `Walker::sub`.
+pub type SubJudge<'a> = dyn Fn(&TypedExpr, usize, &Type) -> Option<Verdict> + 'a;
+
 struct Walker<'a> {
     classify: &'a dyn Fn(&TypedExpr) -> Callee,
     /// The definition of a callee that has an anonymous record parameter, when known.
     anon_fn: &'a dyn Fn(&TypedExpr) -> Option<TypedExpr>,
+    /// The verdict on a known function that receives a looser view of an array or map as its
+    /// argument at the given position (the argument's real type is the third parameter); `None` when
+    /// the function cannot be looked into.
+    sub: &'a SubJudge<'a>,
     depth: usize,
     env: HashMap<usize, Kind>,
     param: String,
@@ -239,6 +297,9 @@ impl Walker<'_> {
                         }
                     }
                     (Type::Array(a), Type::Array(b), _) => ((**a).clone(), (**b).clone(), "[..]".to_string()),
+                    (Type::Array(a), Type::FixedArray(es), _) if !es.iter().any(is_container) => {
+                        ((**a).clone(), Type::Union(es.clone()), "[..]".to_string())
+                    }
                     (Type::Map { value: a, .. }, Type::Map { value: b, .. }, _) => ((**a).clone(), (**b).clone(), "[..]".to_string()),
                     _ => {
                         self.opaque = true;
@@ -273,6 +334,7 @@ impl Walker<'_> {
                         }
                     }
                     (Type::Array(a), Type::Array(b), _) => Some(((**a).clone(), (**b).clone(), format!("{}[..]", path))),
+                    (Type::Array(a), Type::FixedArray(es), _) => Some(((**a).clone(), Type::FixedArray(es.clone()), format!("{}[..]", path))),
                     (Type::Map { value: a, .. }, Type::Map { value: b, .. }, _) => Some(((**a).clone(), (**b).clone(), format!("{}[..]", path))),
                     _ => None,
                 };
@@ -297,6 +359,30 @@ impl Walker<'_> {
         }
     }
 
+    /// A looser view of an array or map handed to a function that is not a library function: the
+    /// function's own verdict at the argument's real type decides, and one that cannot be looked
+    /// into is assumed to write and keep it.
+    fn pass_container_view(&mut self, func: &TypedExpr, idx: usize, k: &Kind, span: Span) {
+        let Kind::View(p, l, path) = k else { return };
+        let verdict = if self.depth >= 3 { None } else { (self.sub)(func, idx, l) };
+        match verdict {
+            Some(Verdict::Share) => {}
+            Some(Verdict::Copy) => self.escaped = true,
+            Some(Verdict::Reject(r)) => {
+                self.any_write = true;
+                if self.reject.is_none() {
+                    self.reject = Some(Reject { param: self.param.clone(), reason: r.reason, span });
+                }
+            }
+            None => {
+                let _ = (p, path);
+                self.opaque = true;
+                self.may_write = true;
+                self.escaped = true;
+            }
+        }
+    }
+
     /// Whether the function called through `func` may write through its `idx`th argument, when
     /// that function is known and shallow enough to look into; otherwise it is assumed to.
     fn arg_written(&self, func: &TypedExpr, idx: usize) -> bool {
@@ -310,6 +396,7 @@ impl Walker<'_> {
         let mut w = Walker {
             classify: self.classify,
             anon_fn: self.anon_fn,
+            sub: self.sub,
             depth: self.depth + 1,
             env,
             param: String::new(),
@@ -398,6 +485,12 @@ impl Walker<'_> {
                     // A record handed to a record parameter is either laid out as that parameter
                     // declares (so the callee's writes fit) or copied into it.
                     let callee = if matches!(param_tys.get(i), Some(Type::Object { .. })) { Callee::Anon } else { callee.clone() };
+                    if let Kind::View(p, _, _) = &k {
+                        if is_view_container(p) && !matches!(callee, Callee::ReadOnly | Callee::Mutating(_)) {
+                            self.pass_container_view(func, i, &k, *span);
+                            continue;
+                        }
+                    }
                     // A library mutator writes through only some of its arguments; the others are stored.
                     if let Callee::Mutating(name) = &callee {
                         if !mutated_position(name, i) {
@@ -663,12 +756,25 @@ pub fn judge(
     layouts: &[(usize, Type)],
     classify: &dyn Fn(&TypedExpr) -> Callee,
     anon_fn: &dyn Fn(&TypedExpr) -> Option<TypedExpr>,
+    sub: &SubJudge<'_>,
 ) -> Verdict {
     let mut env: HashMap<usize, Kind> = HashMap::new();
     let mut any_view = false;
     let mut name = String::new();
     for (i, caller) in layouts {
         let Some(p) = params.get(*i) else { continue };
+        if let Some((declared, real)) = container_pair(&p.ty, caller) {
+            if view_is_exact(&declared, &real) {
+                env.insert(p.slot, Kind::Exact);
+            } else {
+                any_view = true;
+                if name.is_empty() {
+                    name = p.name.clone();
+                }
+                env.insert(p.slot, Kind::View(declared, real, String::new()));
+            }
+            continue;
+        }
         let (Type::Object { fields: pf, .. }, Type::Object { fields: lf, .. }) = (&p.ty, caller) else { continue };
         let differs = pf.iter().any(|(k, t)| lf.get(k) != Some(t));
         if differs {
@@ -684,7 +790,7 @@ pub fn judge(
     if !any_view {
         return Verdict::Share;
     }
-    let mut w = Walker { classify, anon_fn, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false, may_alias: HashSet::new() };
+    let mut w = Walker { classify, anon_fn, sub, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false, may_alias: HashSet::new() };
     let top = w.eval(body);
     w.escape(&top);
     if let Some(r) = w.reject {
