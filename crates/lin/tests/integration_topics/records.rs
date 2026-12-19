@@ -9249,4 +9249,197 @@ print("${r["a"]}")
 "#;
     assert_eq!(run(&prog(body)), vec!["1"]);
 }
+
+#[test]
+fn inline_param_stored_into_a_global_array_is_shared_without_error() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+type Holder = { "n": Int32, "in": Acc }
+type V = { "v": String }
+type Box = { "items": V[] }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val h: Holder = { "n": 1, "in": acc }
+val out: { "n": Int32, "in": { "balance": Int32 } }[] = []
+val keep = (a: { "n": Int32, "in": { "balance": Int32 } }): Null => push(out, a)
+keep(h)
+print("${out}")
+"#;
+    assert_eq!(run(&prog(body)), vec![r#"[{"n": 1, "in": {"balance": 100}}]"#]);
+}
+
+#[test]
+fn inline_param_stored_into_a_local_array_is_accepted() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+type Holder = { "n": Int32, "in": Acc }
+type V = { "v": String }
+type Box = { "items": V[] }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val h: Holder = { "n": 1, "in": acc }
+val keep = (a: { "n": Int32, "in": { "balance": Int32 } }): Int32 =>
+  val out: { "n": Int32, "in": { "balance": Int32 } }[] = []
+  push(out, a)
+  return length(out)
+print("${keep(h)}")
+"#;
+    assert_eq!(run(&prog(body)), vec!["1"]);
+}
+
+#[test]
+fn inline_param_stored_into_a_captured_array_is_accepted() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+type Holder = { "n": Int32, "in": Acc }
+type V = { "v": String }
+type Box = { "items": V[] }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val h: Holder = { "n": 1, "in": acc }
+val mk = () =>
+  val out: { "n": Int32, "in": { "balance": Int32 } }[] = []
+  val keep = (a: { "n": Int32, "in": { "balance": Int32 } }): Null => push(out, a)
+  keep(h)
+  return length(out)
+print("${mk()}")
+"#;
+    assert_eq!(run(&prog(body)), vec!["1"]);
+}
+
+#[test]
+fn inline_param_stored_into_a_field_of_another_param_is_accepted() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+type Holder = { "n": Int32, "in": Acc }
+type V = { "v": String }
+type Box = { "items": V[] }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val h: Holder = { "n": 1, "in": acc }
+type Sink = { "items": { "n": Int32, "in": { "balance": Int32 } }[] }
+val sink: Sink = { "items": [] }
+val keep = (s: Sink, a: { "n": Int32, "in": { "balance": Int32 } }): Null => push(s["items"], a)
+keep(sink, h)
+print("${length(sink["items"])}")
+"#;
+    assert_eq!(run(&prog(body)), vec!["1"]);
+}
+
+#[test]
+fn inline_param_stored_in_an_array_literal_then_written_through_is_rejected() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+type Holder = { "n": Int32, "in": Acc }
+type V = { "v": String }
+type Box = { "items": V[] }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val h: Holder = { "n": 1, "in": acc }
+val f = (a: { "v": Int32 | String }): Null =>
+  val xs = [a]
+  xs[0]["v"] = 42
+  return null
+val s: V = { "v": "hello" }
+f(s)
+print("${length(s["v"])}")
+"#;
+    let out = run_expect_err(&prog(body));
+    assert!(out.contains("annotate the parameter `a`"), "{out}");
+}
+
+#[test]
+fn inline_param_two_different_views_joined_by_if_are_not_trusted() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+type Holder = { "n": Int32, "in": Acc }
+type V = { "v": String }
+type Box = { "items": V[] }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val h: Holder = { "n": 1, "in": acc }
+type A = { "v": Int32 | String, "w": String }
+type B = { "v": String, "w": Int32 | String }
+val x: A = { "v": 1, "w": "w" }
+val y: B = { "v": "hello", "w": 1 }
+val f = (a: { "v": Int32 | String, "w": Int32 | String }, b: { "v": Int32 | String, "w": Int32 | String }, c: Boolean): Null =>
+  val t = if c then a else b
+  t["v"] = 42
+  return null
+f(x, y, false)
+print("${length(y["v"])}")
+"#;
+    let out = run_expect_err(&prog(body));
+    assert!(out.contains("cannot be proved safe"), "{out}");
+}
+
+#[test]
+fn inline_param_write_through_array_callback_is_rejected() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+type Holder = { "n": Int32, "in": Acc }
+type V = { "v": String }
+type Box = { "items": V[] }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val h: Holder = { "n": 1, "in": acc }
+val b: Box = { "items": [{ "v": "hello" }] }
+val f = (a: { "items": { "v": Int32 | String }[] }): Null => a["items"].for(i => i["v"] = 42)
+f(b)
+print("${length(b["items"][0]["v"])}")
+"#;
+    assert_eq!(run(&prog(body)), vec!["5"]);
+}
+
+#[test]
+fn inline_param_write_through_array_at_is_memory_safe() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+type Holder = { "n": Int32, "in": Acc }
+type V = { "v": String }
+type Box = { "items": V[] }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val h: Holder = { "n": 1, "in": acc }
+import { at } from "std/array"
+val b: Box = { "items": [{ "v": "hello" }] }
+val f = (a: { "items": { "v": Int32 | String }[] }): Null =>
+  val i = a["items"].at(0)
+  if i != null then i["v"] = 42
+  return null
+f(b)
+print("${length(b["items"][0]["v"])}")
+"#;
+    assert_eq!(run(&prog(body)), vec!["5"]);
+}
+
+#[test]
+fn inline_param_write_through_filtered_array_is_memory_safe() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+type Holder = { "n": Int32, "in": Acc }
+type V = { "v": String }
+type Box = { "items": V[] }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val h: Holder = { "n": 1, "in": acc }
+import { filter } from "std/iter"
+val b: Box = { "items": [{ "v": "hello" }] }
+val f = (a: { "items": { "v": Int32 | String }[] }): Null =>
+  val s = a["items"].filter(i => true)
+  s[0]["v"] = 42
+  return null
+f(b)
+print("${length(b["items"][0]["v"])}")
+"#;
+    assert_eq!(run(&prog(body)), vec!["5"]);
+}
+
+#[test]
+fn spread_of_an_unknown_value_after_fields_explains_the_type_mismatch() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+type Holder = { "n": Int32, "in": Acc }
+type V = { "v": String }
+type Box = { "items": V[] }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val h: Holder = { "n": 1, "in": acc }
+type T = { "kind": String, "n": Int32 }
+val mk = <U>(v: U): T => { "kind": "x", "n": 1, ...v }
+print("${mk({ "n": 2 })}")
+"#;
+    let out = run_expect_err(&prog(body));
+    assert!(out.contains("put the spread first, or give the spread value a record type"), "{out}");
+}
 }

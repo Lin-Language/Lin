@@ -160,8 +160,27 @@ struct Walker<'a> {
     any_index_set: bool,
 }
 
+/// Whether the library function `name` writes through its argument at position `i`.
+fn mutated_position(name: &str, i: usize) -> bool {
+    match name {
+        "push" | "set" => i == 0,
+        _ => true,
+    }
+}
+
 impl Walker<'_> {
-    fn merge(a: Kind, b: Kind) -> Kind {
+    /// Join of two branches. Only one view can be tracked, so two different ones make the result
+    /// opaque: it is then treated as escaping and as written through, which no longer shares.
+    fn merge(&mut self, a: Kind, b: Kind) -> Kind {
+        if let (Kind::View(p1, l1, s1), Kind::View(p2, l2, s2)) = (&a, &b) {
+            if p1 == p2 && l1 == l2 && s1 == s2 {
+                return a;
+            }
+        }
+        if contains_view(&a) && contains_view(&b) {
+            self.opaque = true;
+            self.escaped = true;
+        }
         match (a, b) {
             (Kind::Plain, k) | (k, Kind::Plain) => k,
             (v @ Kind::View(..), _) | (_, v @ Kind::View(..)) => v,
@@ -363,6 +382,13 @@ impl Walker<'_> {
                     // A record handed to a record parameter is either laid out as that parameter
                     // declares (so the callee's writes fit) or copied into it.
                     let callee = if matches!(param_tys.get(i), Some(Type::Object { .. })) { Callee::Anon } else { callee.clone() };
+                    // A library mutator writes through only some of its arguments; the others are stored.
+                    if let Callee::Mutating(name) = &callee {
+                        if !mutated_position(name, i) {
+                            self.escape(&k);
+                            continue;
+                        }
+                    }
                     match (&k, &callee) {
                         (Kind::Cell(_) | Kind::Elems(_), _) => {
                             if contains_view(&k) {
@@ -411,7 +437,7 @@ impl Walker<'_> {
                 self.escape(&kc);
                 let a = self.eval(then_br);
                 let b = self.eval(else_br);
-                Self::merge(a, b)
+                self.merge(a, b)
             }
             TypedExpr::Match { scrutinee, arms, .. } => {
                 let ks = self.eval(scrutinee);
@@ -441,7 +467,7 @@ impl Walker<'_> {
                         self.escape(&kg);
                     }
                     let kb = self.eval(&arm.body);
-                    out = Self::merge(out, kb);
+                    out = self.merge(out, kb);
                 }
                 out
             }
@@ -465,7 +491,7 @@ impl Walker<'_> {
             TypedExpr::BinaryOp { left, right, .. } => {
                 let a = self.eval(left);
                 let b = self.eval(right);
-                Self::merge(a, b)
+                self.merge(a, b)
             }
             TypedExpr::UnaryOp { operand, .. } => self.eval(operand),
             TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => {
@@ -524,7 +550,7 @@ impl Walker<'_> {
                 let mut elem = Kind::Plain;
                 for e in elements {
                     let k = self.eval(e);
-                    elem = Self::merge(elem, k);
+                    elem = self.merge(elem, k);
                 }
                 for (_, sp) in spreads {
                     let k = self.eval(sp);
@@ -540,7 +566,7 @@ impl Walker<'_> {
                 }
                 Kind::Plain
             }
-            _ => Kind::Plain,
+            TypedExpr::IntLit(..) | TypedExpr::FloatLit(..) | TypedExpr::StringLit(..) | TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) => Kind::Plain,
         }
     }
 

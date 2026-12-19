@@ -1053,6 +1053,15 @@ impl Checker {
                 msg.push_str(&breakdown);
             }
             let mut diag = self.with_rigid_type_param_help(Diagnostic::error(expr.span(), msg), &actual_ty, expected);
+            if let (Expr::Object(fs, _, _), Type::Object { fields, .. }) = (expr, &actual_ty) {
+                let has_spread = fs.iter().any(|f| matches!(f, lin_parse::ast::ObjectField::Spread(_)));
+                if has_spread && fields.values().any(|t| matches!(t, Type::TypeVar(n) if *n == u32::MAX)) {
+                    diag = diag.with_help(
+                        "the fields are AnyVal because a spread of a value whose type is not a record may replace them; \
+                         put the spread first, or give the spread value a record type",
+                    );
+                }
+            }
             // Hint for the common slip of a SCALAR annotation on an ARRAY literal value
             // (`val x: UInt8 = [1, 2, 3]`). The annotation describes one scalar but the value
             // is an array; if the array's elements are compatible with the scalar, the user
