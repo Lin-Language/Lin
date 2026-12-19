@@ -1475,6 +1475,11 @@ fn anon_share_layouts(
     judge_share_layouts(params, body, &fname, origin, layouts, span, state)
 }
 
+/// Whether `f` is a function with a hidden record parameter (an inline record annotation).
+fn has_hidden_record_param(f: &TypedExpr) -> bool {
+    matches!(f, TypedExpr::Function { params, .. } if params.iter().any(|p| lin_check::compat::record_bound_of(&p.ty).is_some()))
+}
+
 /// [`anon_share_layouts`] for a function given by value: the verdict for sharing the caller's
 /// records `layouts` with the function's record parameters.
 fn judge_share_layouts(
@@ -1501,12 +1506,22 @@ fn judge_share_layouts(
     let classify = |func: &TypedExpr| -> Callee {
         let TypedExpr::LocalGet { slot, .. } = func else { return Callee::Unknown };
         if origin.is_some() {
+            if let Some(m) = origin.as_deref().and_then(|o| state.imports.get(o)) {
+                let hidden = m.statements.iter().any(|st| matches!(st,
+                    TypedStmt::Val { slot: s, value, .. } if s == slot && has_hidden_record_param(value)));
+                if hidden {
+                    return Callee::Anon;
+                }
+            }
             return origin_std.get(slot).map_or(Callee::Unknown, |n| by_std_name(n));
         }
         if state.anon_fns.contains_key(&canonical_anon_slot(*slot, state)) {
             return Callee::Anon;
         }
         let slot = state.aliases.get(slot).copied().unwrap_or(*slot);
+        if state.generics.get(&slot).is_some_and(|g| has_hidden_record_param(&g.func)) {
+            return Callee::Anon;
+        }
         if let Some(n) = state.std_imports.get(&slot) {
             return by_std_name(n);
         }
@@ -1525,7 +1540,9 @@ fn judge_share_layouts(
                 })
             });
         }
-        state.anon_fns.get(&canonical_anon_slot(*slot, state)).map(|a| a.func.clone())
+        let slot = state.aliases.get(slot).copied().unwrap_or(*slot);
+        state.anon_fns.get(&canonical_anon_slot(slot, state)).map(|a| a.func.clone())
+            .or_else(|| state.generics.get(&slot).filter(|g| has_hidden_record_param(&g.func)).map(|g| g.func.clone()))
     };
     match judge(params, body, &layouts, &classify, &anon_fn) {
         Verdict::Share => Some(layouts),
@@ -6044,23 +6061,18 @@ fn widen_value_to_type(v: &mut TypedExpr, target: &Type) {
 fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     let mut view: Option<(Type, Type)> = None;
     if let TypedExpr::Index { object, key, result_type, .. } = &*expr {
-        if let (Type::TypeVar(id), TypedExpr::StringLit(k, ..)) = (object.ty(), key.as_ref()) {
-            if lin_check::compat::record_bound(id).is_some() {
-                let field_of = |t: &Type| match t { Type::Object { fields, .. } => fields.get(k.as_str()).cloned(), _ => None };
-                let natural = match subs.get(&id) {
-                    Some(Type::Union(ms)) => {
-                        let fs: Vec<Type> = ms.iter().filter_map(|m| field_of(m)).collect();
-                        if fs.len() == ms.len() {
-                            let mut out: Vec<Type> = Vec::new();
-                            for f in fs { if !out.contains(&f) { out.push(f); } }
-                            Some(if out.len() == 1 { out.pop().unwrap() } else { Type::Union(out) })
-                        } else { None }
+        if let TypedExpr::StringLit(k, ..) = key.as_ref() {
+            let oty = object.ty();
+            let hidden = match &oty {
+                Type::TypeVar(id) => lin_check::compat::record_bound(*id).is_some(),
+                Type::Union(ms) => ms.iter().any(|m| lin_check::compat::record_bound_of(m).is_some()),
+                _ => false,
+            };
+            if hidden {
+                if let Some(n) = natural_field_type(&subst_type(&oty, subs), k) {
+                    if n != *result_type {
+                        view = Some((n, result_type.clone()));
                     }
-                    Some(t) => field_of(t),
-                    None => None,
-                };
-                if let Some(n) = natural {
-                    if n != *result_type { view = Some((n, result_type.clone())); }
                 }
             }
         }
@@ -6071,6 +6083,25 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         let span = expr.span();
         let inner = std::mem::replace(expr, TypedExpr::NullLit(span));
         *expr = TypedExpr::Coerce { expr: Box::new(inner), from: natural, to: declared, span };
+    }
+}
+
+/// The type field `k` has on a value of type `t` (every member of a union must have it).
+fn natural_field_type(t: &Type, k: &str) -> Option<Type> {
+    match t {
+        Type::Object { fields, .. } => fields.get(k).cloned(),
+        Type::Named(n) => Type::named_record_fields(n).and_then(|f| f.get(k).cloned()),
+        Type::Union(ms) => {
+            let mut out: Vec<Type> = Vec::new();
+            for m in ms {
+                let f = natural_field_type(m, k)?;
+                if !out.contains(&f) {
+                    out.push(f);
+                }
+            }
+            Some(if out.len() == 1 { out.pop().unwrap() } else { Type::Union(out) })
+        }
+        _ => None,
     }
 }
 

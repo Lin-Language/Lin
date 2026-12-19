@@ -2130,7 +2130,23 @@ impl Checker {
     }
 
     /// Pure overload-resolution core (ADR-014): pick the unique most-specific applicable candidate.
+    /// A hidden record parameter ranks as the record it declares.
     fn select_overload(
+        &self,
+        candidates: &[(usize, Type)],
+        arg_tys: &[Option<Type>],
+        arg_exact: &[bool],
+        partial: bool,
+        name: &str,
+        span: Span,
+    ) -> Result<(usize, Type), Diagnostic> {
+        let declared: Vec<(usize, Type)> = candidates.iter().map(|(slot, ty)| (*slot, crate::compat::declared_view(ty))).collect();
+        let (slot, _) = self.select_overload_declared(&declared, arg_tys, arg_exact, partial, name, span)?;
+        let ty = candidates.iter().find(|(s, _)| *s == slot).map(|(_, t)| t.clone()).unwrap_or(Type::Never);
+        Ok((slot, ty))
+    }
+
+    fn select_overload_declared(
         &self,
         candidates: &[(usize, Type)],
         arg_tys: &[Option<Type>],

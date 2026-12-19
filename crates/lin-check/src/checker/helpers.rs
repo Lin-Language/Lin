@@ -785,19 +785,6 @@ pub(crate) fn unify_types(types: &[Type]) -> Type {
         return first.clone();
     }
 
-    // PROTOTYPE (row-generic): a hidden record-bounded parameter joined with other records that fit
-    // its declared fields is exactly the declared record (the caller's record is converted to it).
-    if let Some(b) = types.iter().find_map(crate::compat::record_bound_of) {
-        let closed = match &b { Type::Object { fields, .. } => Type::object_sealing(fields.clone()), o => o.clone() };
-        if types.iter().all(|t| match t {
-            Type::TypeVar(id) => crate::compat::record_bound(*id).is_some_and(|ob| crate::compat::is_compatible(&ob, &closed)),
-            Type::Object { .. } => crate::compat::is_compatible(t, &closed),
-            _ => false,
-        }) && types.iter().any(|t| !matches!(t, Type::TypeVar(_))) {
-            return closed;
-        }
-    }
-
     // If all are numeric, widen
     if types.iter().all(|t| t.is_numeric()) {
         let mut result = types[0].clone();

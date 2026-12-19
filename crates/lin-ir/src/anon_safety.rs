@@ -398,7 +398,7 @@ impl Walker<'_> {
                     let k = self.eval(a);
                     // A record handed to a record parameter is either laid out as that parameter
                     // declares (so the callee's writes fit) or copied into it.
-                    let callee = if matches!(param_tys.get(i), Some(Type::Object { .. })) { Callee::Anon } else { callee.clone() };
+                    let callee = if matches!(param_tys.get(i), Some(Type::Object { .. })) || param_tys.get(i).is_some_and(|t| lin_check::compat::record_bound_of(t).is_some()) { Callee::Anon } else { callee.clone() };
                     // A library mutator writes through only some of its arguments; the others are stored.
                     if let Callee::Mutating(name) = &callee {
                         if !mutated_position(name, i) {

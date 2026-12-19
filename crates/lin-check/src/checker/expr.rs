@@ -1337,7 +1337,7 @@ impl Checker {
         }
         // PROTOTYPE (row-generic): a function with hidden record-bounded parameters named as a plain
         // value (no call, no function-typed context) is the function over exactly its declared fields.
-        let ty = if !self.function_typed_context && !self.rec_keep.contains(&span.start) {
+        let ty = if !self.rec_keep.contains(&span.start) {
             match &ty {
                 Type::Function { params, .. } => {
                     let mut d: std::collections::HashMap<u32, Type> = std::collections::HashMap::new();
@@ -1423,7 +1423,7 @@ impl Checker {
             }
         }
         let obj_ty = typed_obj.ty();
-        let obj_ty = crate::compat::record_bound_of(&obj_ty).unwrap_or(obj_ty);
+        let obj_ty = crate::compat::declared_object_type(&obj_ty);
         // Indexing an Array or FixedArray with a possibly-null index would silently produce a
         // null-pointer dereference in codegen (lin_unbox_int64 on a null TaggedVal). Reject it
         // now so the user is forced to narrow the index first, e.g. `arr[i ?? 0]`.
@@ -2737,6 +2737,17 @@ impl Checker {
             _ => {}
         }
 
+        // Arm 4.55 — a hidden record parameter joined with a different record is held as the union
+        // of the two, never collapsed to one: the caller's record keeps every field it has, and a
+        // write through the join is rejected rather than reaching only one of them.
+        {
+            let hidden = |t: &Type| crate::compat::record_bound_of(t).is_some();
+            let rec = |t: &Type| hidden(t) || matches!(t, Type::Object { .. });
+            if (hidden(&then_ty) || hidden(&else_ty)) && rec(&then_ty) && rec(&else_ty) && then_ty != else_ty {
+                return Type::flatten_union(vec![then_ty, else_ty]);
+            }
+        }
+
         // Arm 4.6 — two records of DIFFERENT physical layout (stage 7 / D2: every record is a packed
         // struct). Collapsing `{ a, b }` into the structurally-wider-compatible `{ a }` would narrow
         // the value BY COPY at the phi, silently dropping `b` for any later dynamic use (`AnyVal`,
@@ -3279,18 +3290,18 @@ impl Checker {
                     typed_fields.push((key, typed_val));
                 }
                 MapLitEntry::Spread(typed_spread, _) => {
-                    spread_shadows.push(if spread_holds_exactly_its_type(&typed_spread.ty()) {
+                    spread_shadows.push(if spread_holds_exactly_its_type(&spread_source_ty(&typed_spread)) {
                         Vec::new()
                     } else {
-                        let own: Vec<String> = match typed_spread.ty() {
+                        let own: Vec<String> = match spread_source_ty(&typed_spread) {
                             Type::Object { ref fields, .. } => fields.keys().cloned().collect(),
                             _ => Vec::new(),
                         };
                         obj_type.keys().filter(|k| !own.contains(k)).cloned().collect()
                     });
-                    if let Type::Object { ref fields, .. } = typed_spread.ty() {
+                    if let Type::Object { ref fields, .. } = spread_source_ty(&typed_spread) {
                         for (k, v) in fields { obj_type.insert(k.clone(), v.clone()); }
-                    } else if matches!(strip_null(&typed_spread.ty()), Type::TypeVar(_)) {
+                    } else if matches!(strip_null(&spread_source_ty(&typed_spread)), Type::TypeVar(_)) {
                         // A spread of a dynamic value may replace any earlier field with a value of
                         // another type, so none of them can promise a static type.
                         for v in obj_type.values_mut() {
@@ -4193,7 +4204,7 @@ impl Checker {
             self.index_narrowings.retain(|n| matches!(&n.path, PlacePath::Root(r) if r == root) || !place_path_mentions(&n.path, root));
         }
         let obj_ty = typed_obj.ty();
-        let obj_ty = crate::compat::record_bound_of(&obj_ty).unwrap_or(obj_ty);
+        let obj_ty = crate::compat::declared_object_type(&obj_ty);
         // Only a nullable field of a RECORD parent (declared string-literal key) is rejected; map
         // and array element places keep their existing (vivifying / lenient) behaviour.
         let was_nullable = matches!(&obj_ty, Type::Union(vs) if vs.iter().any(|t| matches!(t, Type::Null)))
@@ -4467,7 +4478,19 @@ impl Checker {
             }
             None => (typed_obj, obj_ty),
         };
-        let obj_ty = if crate::compat::record_bound_of(&typed_obj.ty()).is_some() { typed_obj.ty() } else { obj_ty };
+        let obj_ty = if crate::compat::declared_object_type(&typed_obj.ty()) != typed_obj.ty() { typed_obj.ty() } else { obj_ty };
+        if let Type::Union(ms) = &obj_ty {
+            let members = ms.iter().filter(|m| !matches!(m, Type::Null)).count();
+            if members >= 2 && ms.iter().any(|m| crate::compat::record_bound_of(m).is_some()) {
+                return Err(Diagnostic::error(
+                    span,
+                    "cannot write through a value that may be the caller's record or a different record",
+                )
+                .with_help(
+                    "the write would reach only one of them; write through the parameter before the join, or build a new record that holds the field you want",
+                ));
+            }
+        }
         Ok(TypedExpr::IndexSet {
             object: Box::new(typed_obj),
             key: Box::new(typed_key),
@@ -5132,10 +5155,11 @@ impl Checker {
 /// `Coerce`), and the branch types flow into the `if`'s `result_type` unchanged. No program
 /// reaching the nested case was found.
 fn spread_source_ty(t: &TypedExpr) -> Type {
-    match t {
+    let ty = match t {
         TypedExpr::Coerce { from, .. } => from.clone(),
         other => other.ty(),
-    }
+    };
+    crate::compat::record_bound_of(&ty).unwrap_or(ty)
 }
 
 /// True when a spread SOURCE expression's runtime fields are exactly its static record type's

@@ -1396,7 +1396,7 @@ impl RigidTypeParams {
         let mark = RIGID_TYPE_PARAMS.with(|r| {
             let mut r = r.borrow_mut();
             let mark = r.len();
-            r.extend_from_slice(ids);
+            r.extend(ids.iter().map(|(id, name)| (*id, record_bound(*id).map(|b| b.to_string()).unwrap_or_else(|| name.clone()))));
             mark
         });
         RigidTypeParams { mark }
@@ -1456,6 +1456,33 @@ pub fn record_param_instance(id: u32, cand: &Type, env: Option<&TypeEnv>) -> Opt
         _ => false,
     };
     Some(if ok { cand.clone() } else { Type::object_sealing(bf) })
+}
+
+/// `ty` with every hidden record parameter of a function type replaced by the record it declares:
+/// the type the function has to a reader of the source (diagnostics, overload ranking, hover).
+pub fn declared_view(ty: &Type) -> Type {
+    match ty {
+        Type::Function { params, ret, required, lset, opaque } if params.iter().any(|p| record_bound_of(p).is_some()) => Type::Function {
+            params: params.iter().map(|p| record_bound_of(p).unwrap_or_else(|| p.clone())).collect(),
+            ret: ret.clone(),
+            required: *required,
+            lset: lset.clone(),
+            opaque: *opaque,
+        },
+        _ => ty.clone(),
+    }
+}
+
+/// `ty` with every hidden record parameter at its top level, or among the members of a top-level
+/// union, replaced by the record it declares: what an index, field read or write sees.
+pub fn declared_object_type(ty: &Type) -> Type {
+    match ty {
+        Type::TypeVar(id) => record_bound(*id).unwrap_or_else(|| ty.clone()),
+        Type::Union(ms) if ms.iter().any(|m| record_bound_of(m).is_some()) => {
+            Type::Union(ms.iter().map(|m| record_bound_of(m).unwrap_or_else(|| m.clone())).collect())
+        }
+        _ => ty.clone(),
+    }
 }
 
 pub fn record_bound_of(ty: &Type) -> Option<Type> {
