@@ -1,6 +1,6 @@
 # Lin cross-language comparison suite
 
-A self-contained suite that compares **Lin** against **Go, Rust, Python and
+A self-contained suite that compares **Lin** against **Go, Rust, Java, C#, Nim, Python and
 Node.js** on seventeen identical workloads, and prints a single table of min
 wall-clock milliseconds (lower = faster).
 
@@ -30,7 +30,7 @@ across code changes. Nothing here touches that harness.
 
 For each (workload, language) the runner does one un-timed warm-up run, then
 `RUNS` timed runs of the **whole process**, and reports the **min** (most
-reproducible for CPU-bound work) and computes the **median** over the runs. The
+reproducible for CPU-bound work) and also records the **median** over the runs in a second table. The
 timed region is the entire process: it **includes process startup, interpreter
 launch / JIT warm-up**. That startup cost is a
 real, interesting difference between a compiled native binary (Lin, Rust, Go)
@@ -38,7 +38,11 @@ and an interpreter/VM (Python, Node), so it is deliberately included rather than
 factored out.
 
 Lin and Rust binaries are built once per run and timed; Go is built with
-`go build`; Python and Node run their scripts directly.
+`go build`; Nim with `nim c`; Java is compiled with `javac` to a scratch class
+directory and timed as `java -cp <dir> <Workload>`; C# is built in Release from a
+generated per-workload project in the temp directory and timed as the built apphost
+(never `dotnet run`). Compilation is always outside the timed region. Python and Node
+run their scripts directly.
 
 ## The seventeen workloads
 
@@ -65,7 +69,7 @@ all languages and are the single source of truth:
 | `revcomp`  | Byte-buffer throughput: generate + reverse-complement + checksum a large contiguous buffer | N=100000000 bases | `933549858` |
 | `closures` | Closure-heavy: capturing closures from factory functions stored in typed records in an array, folded by a user-defined higher-order fn and composed into one nested closure | EVENTS=6000000, HANDLERS=16, M=1000003 | `5750622676796` |
 | `optres`   | `T \| Null` / `T \| Error` values returned, forwarded through a second function and matched on every iteration of a hot loop | EVENTS=150000000, M=1000003 | `21566359230578675` |
-| `bytecode` | Sum-type dispatch over an array: a stack-machine VM whose program is an array of a tagged union of instruction records, matched per executed instruction | N=80000000 loop iterations (1.2B instructions) | `430343603012406` |
+| `bytecode` | Sum-type dispatch over an array: a stack-machine VM whose program is an array of a tagged union of instruction records, matched per executed instruction | N=80000000 loop iterations (1.2B instructions) | `419096202933670` |
 | `analytics`| Record-array data processing with the non-fused combinators: `partition`, `sortBy`, `slice`, `groupBy`, `minBy` | ROWS=60000, ROUNDS=600, TOP=500 | `17617927848` |
 | `csvparse` | String processing: build a CSV with interpolation + `join`, `split` lines and fields, parse ints, `charCode` scan, build output strings | ROWS=20000, ROUNDS=300 | `79133736` |
 | `hashjoin` | Hash-map heavy: join an event stream against a customer table with an integer-keyed map and string-keyed read-modify-write totals | CUSTOMERS=60000, EVENTS=32000000 | `40288022443` |
@@ -182,7 +186,7 @@ Per-workload checksum definitions:
   instruction records (`push`/`load`/`store`/`add`/`sub`/`mul`/`mod`/`jnz`/`halt`),
   dispatched per executed instruction. The program loops N=80000000 times computing
   `acc = (acc + i*i + 7) mod 1000003`; 15 instructions execute per iteration.
-  `RESULT = acc*1000000007 + steps` → `430343603012406`. Rust uses an `enum`, Go an
+  `RESULT = acc*1000000007 + steps` → `419096202933670`. Rust uses an `enum`, Go an
   interface with a type switch, JS/Python objects/dicts tagged by `op`.
 - **analytics**: a ROWS=60000 table of `{ id, region, qty, price, score }` rows
   (seed 2024). Each of ROUNDS=600 rounds with threshold `t = (round*7) mod 100`:
@@ -206,7 +210,7 @@ Per-workload checksum definitions:
 ## How to run
 
 ```bash
-benchmarks/compare/compare.sh                    # all workloads; lin rs go js (python is opt-in)
+benchmarks/compare/compare.sh                    # all workloads; lin rs go java cs nim js (python is opt-in)
 benchmarks/compare/compare.sh recursion          # only workloads matching "recursion"
 RUNS=10 benchmarks/compare/compare.sh            # more samples (default 5)
 LABEL=mybox benchmarks/compare/compare.sh        # tag the results file (default: git short sha)
@@ -215,12 +219,15 @@ USE_HYPERFINE=1 benchmarks/compare/compare.sh    # use hyperfine if installed (a
 FAST_BUILD=1 benchmarks/compare/compare.sh       # skip the forced lin-runtime rebuild
 ```
 
-`LANGS` defaults to `lin rs go js`: the Python versions take minutes per workload at
+`LANGS` defaults to `lin rs go java cs nim js`: the Python versions take minutes per workload at
 the deepened sizes (and use several GB on `revcomp`), so they are opt-in. `LANGS` accepts both the short keys and friendly aliases:
-`lin`, `rs`/`rust`, `go`/`golang`, `py`/`python`, `js`/`node`/`nodejs`.
+`lin`, `rs`/`rust`, `go`/`golang`, `java`, `cs`/`csharp`/`c#`/`dotnet`, `nim`, `py`/`python`,
+`js`/`node`/`nodejs`.
 
 Results are written to `benchmarks/compare/results/<LABEL>.txt` and echoed to
-stderr.
+stderr. `benchmarks/compare/summarize.py results/<LABEL>.txt` prints each language's
+geometric mean relative to Lin (over all workloads, and excluding `pipeline`/`parallel`)
+and lists the workloads where it is faster than Lin.
 
 Like the Lin-only harness, the runner **deletes and rebuilds `liblin_runtime.a`**
 before timing the Lin column (unless `FAST_BUILD=1`), because cargo's staleness
@@ -239,8 +246,8 @@ fallback** — hyperfine is never required.
 
 ## Reading the table
 
-Rows are workloads, columns are the five languages (always shown, in the order
-`lin rust go python node`). Each cell is one of:
+Rows are workloads, columns are the eight languages (always shown, in the order
+`lin rust go java csharp nim python node`). Each cell is one of:
 
 - a number — the **min wall-clock in milliseconds**;
 - `--` — the language was skipped (toolchain not installed, or excluded via
@@ -276,8 +283,12 @@ cell `MISMATCH` and adds a line to the correctness footer
    impl hard-codes the same numbers or reads the same graph files.
 4. **Same opt level:** Rust `rustc -O -C target-cpu=native` (Lin also tunes for the
    host CPU by default), Go default-optimized `go build`, Lin
-   default O2 (no `LIN_NO_OPT`). Python and Node run as-is — a documented
-   asymmetry (no AOT level for interpreted/JIT runtimes).
+   default O2 (no `LIN_NO_OPT`), Nim `nim c -d:release --mm:orc --passC:-march=native`
+   (override with `NIM_FLAGS`). Java and C# use the stock optimising JIT and default GC
+   with no flags (both JITs already target the host CPU); the C# project is a plain
+   Release build (default tiered compilation and PGO, `unchecked` arithmetic). Python
+   and Node run as-is — a documented asymmetry (no AOT level for interpreted/JIT
+   runtimes).
 5. **Single-thread workloads** (dijkstra, recursion, pipeline) use no threads.
 6. **Parallel CPU-bound:** Python uses **`multiprocessing`** (the GIL serializes
    CPU-bound *threads*, so a thread pool would be misleadingly slow), Node uses
@@ -310,7 +321,12 @@ present** — it never hard-fails on a missing toolchain and never requires
 writes a complete table.
 
 The devcontainer provisions `lin`'s toolchain (Rust + LLVM) plus Node, Python and
-Go, so all five languages run out of the box. `hyperfine` is optional and not
+Go. Java, .NET and Nim are not provisioned: `compare.sh` looks for `javac`/`java`,
+`dotnet` and `nim` on `PATH`, then under `$LIN_BENCH_TOOLCHAINS` (default
+`$HOME/.local/share/lin-bench-toolchains/{java,dotnet,nim}`) and skips a language it
+cannot find. The reference numbers use Temurin JDK 25 (LTS), .NET SDK 10.0.405 (LTS)
+and Nim 2.4.4, unpacked from the official release tarballs (checksums verified) with no
+system packages; the C# build needs no NuGet access. `hyperfine` is optional and not
 installed by default — the bash `EPOCHREALTIME` timer is used unless you install
 it and pass `USE_HYPERFINE=1`.
 
@@ -319,6 +335,42 @@ it and pass `USE_HYPERFINE=1`.
 - Whole-process wall-clock includes process startup + interpreter/JIT warm-up;
   for the cheaper workloads that fixed cost is a meaningful fraction of the
   number, especially for Python/Node.
+- **JIT warm-up is part of the Java, C# and Node numbers.** The whole process is timed,
+  so runtime start and tiered-JIT warm-up are included. An empty program takes about 14 ms
+  on the JVM and 15 ms on .NET (0.6 ms Lin, 0.4 ms Nim; 2026-12-19, `docs/PERFORMANCE.md` section 4).
+  The cost of warm-up itself was not measured separately.
+- **Overflow semantics differ by language.** Rust release, Java and C# (unchecked) wrap
+  silently. Nim `-d:release` keeps integer-overflow checks on (it only drops them with
+  `-d:danger`); the Nim ports use plain operators wherever the Rust version does not wrap,
+  so the checks are a cost Nim pays that Rust does not. Bounds checks are on in every language.
+- **Boxing and library containers.** The Java and C# ports use the standard library's
+  hash maps (`HashMap<String,..>`, `HashMap<Integer,Integer>`, `Dictionary`), and
+  Nim uses `std/tables`; none hand-roll a specialised container, as Rust and Go do not.
+  Java boxes `Integer` keys/values in `hashjoin`. Per-window substrings in
+  `knucleotide` allocate in Rust, Java, C# and Nim but not in Go (it slices).
+- **Where Java, C# and Nim lose to Rust, and what was established** (the cause is
+  stated only where it was checked; the rest is left open):
+  - `optres`: Rust and Lin (LLVM) compile the data-dependent `Option` tests to `cmov` and
+    the `a / b` to a 32-bit `div`; gcc (Nim) and the .NET JIT emit conditional branches and a
+    64-bit `idiv`. Narrowing the division, or turning Nim's overflow checks off, did not change
+    Nim, C# or Java timings, so those are not the cause; why the branchy code is slower is not
+    established. Java's escape analysis fails for `OptionalLong`/`Ok` (one GC per ~1.2 GB;
+    the harness version allocates), so the Java port uses small final records
+    (`Opt`, `Res`) that C2 does scalar-replace.
+  - `analytics`: the time is in the comparator sort of the row handles (Java 76 %, Nim 89 %
+    of the process, Rust 52 %). Java `Arrays.sort` (TimSort) and Nim `sort` (merge sort) take
+    several times as long as Rust's driftsort on this input; rewriting the Java comparator as a
+    plain lambda made no difference. C# (`Array.Sort`, introsort) was not broken down. Why the
+    Java and Nim sorts are slower is not established.
+  - `parallel`: LLVM unrolls and jump-threads the walk loop; gcc emits the rolled
+    three-branch loop. Nim's overflow checks add a further ~10 %.
+  - `dijkstra`: Rust auto-vectorises the arg-min scan with AVX-512 (`vpcmpgtq` on `zmm`);
+    gcc (Nim) does not vectorise it.
+  - `knucleotide`: for Java, building the key `String`s costs about a third of the run
+    and the `HashMap<String,..>` lookups the rest; switching `new String(byte[],..)` to
+    `String.substring` did not help. The mechanism is not isolated.
+- **Java `dijkstra`** keeps each node's edges in a growable `long[]` of inline
+  (to, weight) pairs, the closest Java form of `Vec<Vec<(usize,i64)>>`.
 - Numbers are **machine-, core-count-, and scheduler-dependent**. The parallel
   and async workloads depend heavily on available cores and the OS scheduler.
 - This is **not** a definitive language ranking — it is a coarse, indicative
