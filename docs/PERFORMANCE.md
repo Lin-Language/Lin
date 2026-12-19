@@ -32,7 +32,7 @@ optres, bytecode, analytics, csvparse, hashjoin.
   tens of ms; scaling it for Lin would make the other languages take minutes).
 - **Fairness rules.** Matched algorithm over matched idiom; identical data structures and sizes (e.g.
   dijkstra uses a linear-scan priority queue and integer-indexed arrays everywhere, and generates its
-  graph in code so no language pays a parse cost); default optimised builds (`rustc -O`, `go build`,
+  graph in code so no language pays a parse cost); default optimised builds (`rustc -O -C target-cpu=native`, `go build`,
   Lin O2); single-threaded workloads use no threads; parallel uses each language's native parallelism
   with 8 workers (Python `multiprocessing`); async uses bounded concurrency 50 everywhere; one warm-up run;
   same machine and session only. Whole-process wall-clock, start-up included, min of `RUNS` (default 5).
