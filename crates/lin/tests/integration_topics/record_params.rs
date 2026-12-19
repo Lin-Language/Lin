@@ -375,3 +375,76 @@ print("${bump(w, true)} ${bump(w, false)} ${w}")
     assert_eq!(run(src), want);
     assert_eq!(run_rc_exact(src), want);
 }
+
+#[test]
+fn test_inline_param_read_only_join_sees_later_writes_to_the_source() {
+    let cases: Vec<(&str, &str)> = vec![
+        (r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Acc = { "balance": Int32, "owner": String }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val bump = (): Null => acc["balance"] = 55
+val f = (a: { "balance": Int32 }, c: Boolean): Int32 =>
+  val p = if c then a else { "balance": 1 }
+  a["balance"] = 9
+  return p["balance"]
+print("${f(acc, true)}")
+"##, "9"),
+        (r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Acc = { "balance": Int32, "owner": String }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val bump = (): Null => acc["balance"] = 55
+val f = (a: { "balance": Int32 }, c: Boolean): Int32 =>
+  val p = if c then a else { "balance": 1 }
+  bump()
+  return p["balance"]
+print("${f(acc, true)}")
+"##, "55"),
+        (r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Acc = { "balance": Int32, "owner": String }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val bump = (): Null => acc["balance"] = 55
+val f = (a: { "balance": Int32 }, c: Boolean): Int32 =>
+  val p = if c then a else { "balance": 1 }
+  val b = a
+  b["balance"] = 8
+  return p["balance"]
+print("${f(acc, true)}")
+"##, "8"),
+        (r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Acc = { "balance": Int32, "owner": String }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val bump = (): Null => acc["balance"] = 55
+val f = (a: { "balance": Int32 }, c: Boolean): Int32 =>
+  val p = if c then a else { "balance": 1 }
+  var t = 0
+  range(0, 3).for(i =>
+    t = t + p["balance"]
+    a["balance"] = a["balance"] + 1
+  )
+  return t
+print("${f(acc, true)}")
+"##, "303"),
+        (r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Acc = { "balance": Int32, "owner": String }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val bump = (): Null => acc["balance"] = 55
+val f = (a: { "in": { "balance": Int32 } }, c: Boolean): Int32 =>
+  val p = if c then a else { "in": { "balance": 1 } }
+  val i = p["in"]
+  i["balance"] = 6
+  return a["in"]["balance"]
+type H = { "in": { "balance": Int32 }, "z": Int32 }
+val h: H = { "in": { "balance": 2 }, "z": 1 }
+print("${f(h, true)}")
+"##, "6"),
+    ];
+    for (src, want) in cases {
+        assert_eq!(run(src), vec![want]);
+        assert_eq!(run_rc_exact(src), vec![want]);
+    }
+}
