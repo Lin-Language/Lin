@@ -854,3 +854,79 @@ print(await(t))
         &["2500000000.0", "-2500000000.0", "0.5", "10000000000", "-10000000000", "5000000000.0", "-5000000000", "-10000000000"],
     );
 }
+
+const LIT_HEADER: &str = "import { print } from \"std/io\"\ntype Big = 1 | 5000000000\ntype Neg = -1 | 5\ntype Fit = 1 | 100\ntype Small = 1 | 2\ntype Wide = 1 | 2 | 5000000000\nval b: Big = 5000000000\nval ng: Neg = -1\nval ft: Fit = 100\n";
+
+fn accepted(body: &str) -> bool {
+    check_source(&format!("{LIT_HEADER}{body}\n")).0
+}
+
+/// A literal type or union with a member outside an integer type is not assignable to it, by any route; one
+/// whose members all fit still is.
+#[test]
+fn wide_literal_union_is_not_assignable_to_a_narrower_integer() {
+    let ints = ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64"];
+    for t in ints {
+        let holds_big = matches!(t, "Int64" | "UInt64");
+        let routes = [
+            ("parameter", format!("val f = (x: {t}): {t} => x\nprint(f(b))")),
+            ("annotation", format!("val y: {t} = b\nprint(y)")),
+            ("return", format!("val f = (): {t} => b\nprint(f())")),
+            ("record field", format!("val r: {{ \"a\": {t} }} = {{ \"a\": b }}\nprint(r)")),
+            ("array element", format!("val a: {t}[] = [b]\nprint(a)")),
+            ("map value", format!("val m: {{ String: {t} }} = {{ \"k\": b }}\nprint(m)")),
+            ("nullable", format!("val n: {t} | Null = b\nprint(n)")),
+            ("default argument", format!("val f = (x: {t} = b): {t} => x\nprint(f())")),
+            ("callback argument", format!("val g = (h: (Big) => {t}): {t} => h(b)\nprint(g((x: {t}) => x))")),
+            ("generic result", format!("val id = <X>(x: X): X => x\nval y: {t} = id(b)\nprint(y)")),
+        ];
+        for (route, body) in routes {
+            assert_eq!(accepted(&body), holds_big, "{t} via {route}: {body}");
+        }
+        let signed = t.starts_with("Int");
+        assert!(accepted(&format!("val y: {t} = ft\nprint(y)")), "{t} must accept a fitting literal union");
+        assert_eq!(accepted(&format!("val y: {t} = ng\nprint(y)")), signed, "{t} from a negative literal union");
+    }
+    assert!(!accepted("val a: Big[] = [b]\nval c: Int32[] = a\nprint(c)"));
+    assert!(accepted("val a: Big[] = [b]\nval c: Int64[] = a\nprint(c)"));
+    assert!(!accepted("val f = (h: (Int8) => Big): Big => h(1)\nprint(f((x: Int8): Int32 => 1))"));
+    assert!(!accepted("val f = (h: (Int32) => Int32): Int32 => h(1)\nprint(f((x: Big): Int32 => 1))"));
+}
+
+/// A mutable container is invariant in a literal element, value or field type whose storage width differs.
+#[test]
+fn literal_union_containers_are_invariant_when_width_differs() {
+    let rejected = [
+        "val xs: Small[] = [1, 2]\nval ys: Wide[] = xs\nprint(ys)",
+        "val xs: Wide[] = [1, 2]\nval ys: Small[] = xs\nprint(ys)",
+        "val xs: Small[][] = [[1]]\nval ys: Wide[][] = xs\nprint(ys)",
+        "val xs: (Small | Null)[] = [1]\nval ys: (Wide | Null)[] = xs\nprint(ys)",
+        "val a: { String: Small } = { \"v\": 1 }\nval b2: { String: Wide } = a\nprint(b2)",
+        "val a: { \"v\": Small } = { \"v\": 1 }\nval r: { \"v\": Wide } = a\nprint(r)",
+        "val a: { \"v\": Small | Null } = { \"v\": 1 }\nval r: { \"v\": Wide | Null } = a\nprint(r)",
+        "val a: { \"v\": { \"w\": Small } } = { \"v\": { \"w\": 1 } }\nval r: { \"v\": { \"w\": Wide } } = a\nprint(r)",
+        "val xs: Small[] = [1, 2]\nval ys: Int64[] = xs\nprint(ys)",
+    ];
+    for body in rejected {
+        assert!(!accepted(body), "must be rejected: {body}");
+    }
+    let accepted_same_width = [
+        "val xs: Small[] = [1, 2]\nval ys: (1 | 2 | 3)[] = xs\nprint(ys)",
+        "val xs: Big[] = [1]\nval ys: Wide[] = xs\nprint(ys)",
+        "val a: { String: Big } = { \"v\": 1 }\nval b2: { String: Wide } = a\nprint(b2)",
+    ];
+    for body in accepted_same_width {
+        assert!(accepted(body), "must be accepted: {body}");
+    }
+}
+
+/// An integer literal type that does not fit `Int64` is an error at the declaration.
+#[test]
+fn integer_literal_type_beyond_int64_is_an_error() {
+    for lit in ["9223372036854775808", "18446744073709551615", "-9223372036854775809"] {
+        let (ok, out) = check_source(&format!("type M = 1 | {lit}\nval m: M = 1\n"));
+        assert!(!ok && out.contains("does not fit in `Int64`"), "{lit}: {out}");
+    }
+    let (ok, out) = check_source("type M = -9223372036854775808 | 9223372036854775807\nval m: M = 9223372036854775807\n");
+    assert!(ok, "{out}");
+}

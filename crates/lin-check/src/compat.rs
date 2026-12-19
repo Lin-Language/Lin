@@ -261,7 +261,7 @@ fn compat_impl(
         //  3. a bare integer type is NOT assignable to a specific literal — an arbitrary Int32
         //     is not statically known to equal the singleton value.
         (Type::IntLit(a), Type::IntLit(b)) => a == b,
-        (Type::IntLit(_), t) if t.is_integer() => true,
+        (Type::IntLit(n), t) if t.is_integer() => int_literal_fits(*n, t),
         (t, Type::IntLit(_)) if t.is_integer() => false,
 
         // Numeric widening: narrower assignable to wider
@@ -493,12 +493,53 @@ fn mentions_anyval(t: &Type, env: Option<&TypeEnv>, any_typevar: bool, depth: us
 /// True when `from` and `to` are distinct numeric types (so `from -> to` would be a numeric
 /// widening). Used to make Array/Map element types invariant (ADR-020).
 fn numeric_widened(from: &Type, to: &Type) -> bool {
-    from.is_numeric() && to.is_numeric() && from != to
+    (from.is_numeric() && to.is_numeric() && from != to) || literal_storage_differs(from, to)
+}
+
+/// True when integer literal `n` is representable in the integer type `t`.
+fn int_literal_fits(n: i64, t: &Type) -> bool {
+    let bits = u32::from(t.bit_width().unwrap_or(64));
+    if t.is_signed() {
+        bits >= 64 || (-(1i64 << (bits - 1))..(1i64 << (bits - 1))).contains(&n)
+    } else {
+        n >= 0 && (bits >= 64 || n < (1i64 << bits))
+    }
+}
+
+/// The integer type holding values of `t`: an integer type itself, or the storage type of the integer
+/// literal members of a literal type / union (ignoring `Null`, string literals and other members).
+fn int_repr(t: &Type) -> Option<Type> {
+    if t.is_numeric() {
+        return Some(t.clone());
+    }
+    let lits: Vec<Type> = match t {
+        Type::IntLit(_) => vec![t.clone()],
+        Type::Union(ms) => ms.iter().filter(|m| matches!(m, Type::IntLit(_))).cloned().collect(),
+        _ => return None,
+    };
+    if lits.is_empty() {
+        return None;
+    }
+    Type::Union(lits).int_lit_storage()
+}
+
+/// A mutable container's element, value or field type changes storage width: an integer-literal type
+/// or union read at a different integer width than it was written (`(1|2)[]` as `(1|2|5000000000)[]`).
+fn literal_storage_differs(from: &Type, to: &Type) -> bool {
+    let has_lit = |t: &Type| match t {
+        Type::IntLit(_) => true,
+        Type::Union(ms) => ms.iter().any(|m| matches!(m, Type::IntLit(_))),
+        _ => false,
+    };
+    (has_lit(from) || has_lit(to)) && matches!((int_repr(from), int_repr(to)), (Some(a), Some(b)) if a != b)
 }
 
 /// Record-field invariance (ADR-020): true when a field of type `from` would be numerically widened
 /// to `to`, looking through unions (`UInt8 | Null -> Int32 | Null`).
 fn field_numeric_widened(from: &Type, to: &Type) -> bool {
+    if literal_storage_differs(from, to) {
+        return true;
+    }
     match (from, to) {
         (Type::Union(vs), _) => vs.iter().any(|v| field_numeric_widened(v, to)),
         (v, Type::Union(ts)) if v.is_numeric() => {
