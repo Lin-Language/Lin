@@ -1754,6 +1754,7 @@ fn monomorphize_inner(
             }
         }
     }
+    resolve_anon_fn_aliases(module, &anon_fns);
     if generics.is_empty() && anon_fns.is_empty() && hof_fns.is_empty() {
         return Vec::new(); // No-op for ordinary modules.
     }
@@ -2093,6 +2094,44 @@ fn monomorphize_inner(
             ))
             .with_help("call the generic directly (e.g. `f(x)`) so it can be monomorphized to a concrete type".to_string())
         );
+    }
+
+    // 3c. A function whose anonymous record parameter is written, returned, stored or captured must
+    //     run on the caller's record. Called directly, or passed where the callee fixes the layout, it
+    //     is specialised at that layout; used as any other function value it would be handed a copy
+    //     of a packed record and lose the effect, so reject it.
+    let unsafe_anon: HashMap<usize, (String, String)> = state
+        .anon_fns
+        .iter()
+        .filter_map(|(slot, af)| anon_param_unsafe(&af.func).map(|p| (*slot, (af.name.clone(), p))))
+        .collect();
+    if !unsafe_anon.is_empty() {
+        let mut reported: Option<(String, String, lin_common::Span)> = None;
+        let scanned = stmts.iter().filter(|s| !is_dropped_generic_original(s, &generic_slots, &state, keep_all_originals));
+        for stmt in scanned.chain(materialized.iter()) {
+            if matches!(stmt, TypedStmt::Val { value: TypedExpr::LocalGet { .. }, .. }) {
+                continue;
+            }
+            for_each_child_stmt(stmt, &mut |e| {
+                scan_anon_fn_value_uses(e, &unsafe_anon, &mut |f, p, span| {
+                    if reported.is_none() {
+                        reported = Some((f.to_string(), p.to_string(), span));
+                    }
+                });
+            });
+        }
+        if let Some((fname, pname, span)) = reported {
+            state.diagnostics.push(
+                Diagnostic::error(span, format!(
+                    "function '{}' writes to, returns, stores or captures its anonymous record parameter '{}', so it cannot be used as a function value here: the callee would work on a copy of the record",
+                    fname, pname
+                ))
+                .with_help(format!(
+                    "call '{0}' directly, pass it straight to a combinator such as `for` or `map`, wrap it in a lambda (`e => {0}(e)`), or annotate '{1}' with a record type",
+                    fname, pname
+                ))
+            );
+        }
     }
 
     // 4. Drop generic originals that are no longer referenced. An original is KEPT when it is still
@@ -3833,6 +3872,34 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
         None
     };
 
+    // A function with anonymous record parameters passed BY NAME where the callee fixes the layout it
+    // will be called with: eta-expand it so the inner call specialises at that layout and writes,
+    // returns and stores act on the caller's record rather than on a map copy.
+    if let TypedExpr::Call { func, args, result_type, .. } = expr {
+        let gslot = match func.as_ref() {
+            TypedExpr::LocalGet { slot, .. } if state.generics.contains_key(slot) => Some(*slot),
+            TypedExpr::LocalGet { slot, .. } => state.aliases.get(slot).copied(),
+            _ => None,
+        };
+        for i in 0..args.len() {
+            let is_anon_callback = match &args[i] {
+                TypedExpr::LocalGet { slot, ty: Type::Function { params, .. }, .. } => {
+                    state.direct_callable_fn_slots.contains(slot)
+                        && state.anon_fns.contains_key(&canonical_anon_slot(*slot, state))
+                        && params.iter().any(is_anon_struct_param)
+                }
+                _ => false,
+            };
+            if !is_anon_callback {
+                continue;
+            }
+            let expected = expected_callback_params(func, args, i, result_type, gslot, state);
+            if !expected.is_empty() {
+                eta_expand_named_arg(&mut args[i], &expected, state);
+            }
+        }
+    }
+
     // A generic function passed BY NAME as a call argument (`xs.filter(isBig)`): instantiate it at
     // the use site against the callee's expected function type (ADR-017), or leave it for the
     // "first-class value" diagnostic below.
@@ -5190,6 +5257,7 @@ fn eta_expand_named_arg(arg: &mut TypedExpr, supplied: &[Option<Type>], state: &
         Type::Function { params, ret, .. } => (params.clone(), (**ret).clone()),
         _ => return false,
     };
+    let mut specialised_params = false;
     let params: Vec<TypedParam> = param_tys
         .iter()
         .enumerate()
@@ -5197,13 +5265,15 @@ fn eta_expand_named_arg(arg: &mut TypedExpr, supplied: &[Option<Type>], state: &
             let s = state.next_slot;
             state.next_slot += 1;
             let ty = match supplied.get(i) {
-                Some(Some(sup)) if anon_layout_needs_spec(ty, sup) => sup.clone(),
+                Some(Some(sup)) if anon_layout_needs_spec(ty, sup) => {
+                    specialised_params = true;
+                    sup.clone()
+                }
                 _ => ty.clone(),
             };
             TypedParam { slot: s, name: format!("__eta{}", i), ty, default: None }
         })
         .collect();
-    let specialised_params = params.iter().zip(&param_tys).any(|(p, d)| p.ty != *d);
     let call_args: Vec<TypedExpr> = params
         .iter()
         .map(|p| TypedExpr::LocalGet { slot: p.slot, ty: p.ty.clone(), span })
@@ -5231,6 +5301,149 @@ fn eta_expand_named_arg(arg: &mut TypedExpr, supplied: &[Option<Type>], state: &
         rewrite_expr(arg, state);
     }
     true
+}
+
+/// Point every use of a top-level `val h = f` (`f` an anonymous-record-parameter function) at `f`
+/// itself, so a call through `h` specialises at the caller's layout like a call through `f`.
+fn resolve_anon_fn_aliases(module: &mut TypedModule, anon_fns: &HashMap<usize, AnonFn>) {
+    if anon_fns.is_empty() {
+        return;
+    }
+    let mut targets: HashMap<usize, usize> = HashMap::new();
+    for stmt in &module.statements {
+        if let TypedStmt::Val { slot, value: TypedExpr::LocalGet { slot: src, ty: Type::Function { .. }, .. }, .. } = stmt {
+            let root = targets.get(src).copied().unwrap_or(*src);
+            if anon_fns.contains_key(&root) {
+                targets.insert(*slot, root);
+            }
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    fn walk(e: &mut TypedExpr, targets: &HashMap<usize, usize>) {
+        if let TypedExpr::LocalGet { slot, .. } = e {
+            if let Some(t) = targets.get(slot) {
+                *slot = *t;
+            }
+        }
+        for_each_child_mut(e, &mut |c| walk(c, targets));
+    }
+    for stmt in module.statements.iter_mut() {
+        if matches!(stmt, TypedStmt::Val { slot, value: TypedExpr::LocalGet { .. }, .. } if targets.contains_key(slot)) {
+            continue;
+        }
+        for_each_child_stmt_mut(stmt, &mut |c| walk(c, &targets));
+    }
+}
+
+/// True when `ty` holds no reference to a shared mutable container, so reading it through a record
+/// parameter hands the reader a value rather than an alias of something the callee could mutate.
+fn is_plain_value_type(ty: &Type) -> bool {
+    match ty {
+        Type::Union(ms) => ms.iter().all(is_plain_value_type),
+        Type::Object { .. } | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Map { .. }
+        | Type::Function { .. } | Type::TypeVar(_) | Type::Opaque(..) | Type::Stream(_) | Type::Promise(_)
+        | Type::Shared(_) => false,
+        _ => true,
+    }
+}
+
+/// The name of an anonymous-record parameter of `func` that the body uses as more than a source of
+/// plain field values: it writes through it, returns it, stores it, passes it on, captures it or
+/// reads a nested record out of it. Called through a function value, such a function would receive
+/// a copy of a packed record, so the write, the alias or the identity would be silently lost.
+fn anon_param_unsafe(func: &TypedExpr) -> Option<String> {
+    let TypedExpr::Function { params, body, .. } = func else { return None };
+    fn escapes(e: &TypedExpr, p: usize) -> bool {
+        match e {
+            TypedExpr::LocalGet { slot, .. } => *slot == p,
+            TypedExpr::Index { object, key, result_type, .. }
+                if matches!(object.as_ref(), TypedExpr::LocalGet { slot, .. } if *slot == p) =>
+            {
+                !is_plain_value_type(result_type) || escapes(key, p)
+            }
+            TypedExpr::FieldGet { object, result_type, .. }
+                if matches!(object.as_ref(), TypedExpr::LocalGet { slot, .. } if *slot == p) =>
+            {
+                !is_plain_value_type(result_type)
+            }
+            TypedExpr::Has { expr, .. } if matches!(expr.as_ref(), TypedExpr::LocalGet { slot, .. } if *slot == p) => false,
+            TypedExpr::Function { captures, body, .. } => {
+                captures.iter().any(|c| c.outer_slot == p) || escapes(body, p)
+            }
+            _ => {
+                let mut found = false;
+                for_each_child(e, &mut |c| found = found || escapes(c, p));
+                found
+            }
+        }
+    }
+    params
+        .iter()
+        .find(|prm| is_anon_struct_param(&prm.ty) && escapes(body, prm.slot))
+        .map(|prm| prm.name.clone())
+}
+
+/// Report each remaining use of an anonymous-record-parameter function as a function VALUE (not
+/// the callee of a call) whose body writes through, returns, stores or captures that parameter.
+fn scan_anon_fn_value_uses(
+    expr: &TypedExpr,
+    unsafe_fns: &HashMap<usize, (String, String)>,
+    report: &mut dyn FnMut(&str, &str, lin_common::Span),
+) {
+    if let TypedExpr::LocalGet { slot, span, .. } = expr {
+        if let Some((fname, pname)) = unsafe_fns.get(slot) {
+            report(fname, pname, *span);
+        }
+        return;
+    }
+    if let TypedExpr::Call { func, args, .. } = expr {
+        if !matches!(func.as_ref(), TypedExpr::LocalGet { .. }) {
+            scan_anon_fn_value_uses(func, unsafe_fns, report);
+        }
+        for a in args {
+            scan_anon_fn_value_uses(a, unsafe_fns, report);
+        }
+        return;
+    }
+    for_each_child(expr, &mut |c| scan_anon_fn_value_uses(c, unsafe_fns, report));
+}
+
+/// The parameter types the callee will call its function-typed argument `i` with, as far as the
+/// call fixes them (a generic callee's type parameters are bound from its other arguments).
+fn expected_callback_params(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    i: usize,
+    result_type: &Type,
+    callee_generic_slot: Option<usize>,
+    state: &MonoState<'_>,
+) -> Vec<Option<Type>> {
+    let expected = match callee_generic_slot {
+        Some(cg) => {
+            let Some(TypedExpr::Function { params, ret_type, .. }) = state.generics.get(&cg).map(|g| &g.func) else {
+                return vec![];
+            };
+            let mut subs: HashMap<u32, Type> = HashMap::new();
+            for (p, a) in params.iter().zip(args.iter()) {
+                if matches!(a, TypedExpr::LocalGet { ty: Type::Function { .. }, .. }) {
+                    continue;
+                }
+                merge_arg_subs(&p.ty, &a.ty(), &mut subs, &state.bind_env, state.lenient_json);
+            }
+            seed_subs(ret_type, result_type, &mut subs);
+            params.get(i).map(|p| subst_type(&p.ty, &subs))
+        }
+        None => match func.ty() {
+            Type::Function { params, .. } => params.get(i).cloned(),
+            _ => None,
+        },
+    };
+    match expected {
+        Some(Type::Function { params, .. }) => params.into_iter().map(Some).collect(),
+        _ => vec![],
+    }
 }
 
 /// Try to inline a thin intrinsic-combinator wrapper call (`map`/`filter`/`reduce`) at the call
@@ -5305,17 +5518,8 @@ fn try_inline_combinator_wrapper(
     // same fast path a literal lambda takes. The combinator wrapper forwards its params 1:1, so the
     // callback is always the LAST argument (`map(arr,f)`/`filter(arr,p)`/`reduce(arr,init,f)`). A
     // no-op for a literal lambda (already a `Function`) or an opaque fn-value (not direct-callable).
-    if let Some((last, rest)) = args.split_last_mut() {
-        let elem = match rest.first().map(|a| a.ty()) {
-            Some(Type::Array(t)) | Some(Type::Iterator(t)) => Some(*t),
-            _ => None,
-        };
-        let supplied = if intrinsic == "lin_reduce" {
-            vec![rest.get(1).map(|a| a.ty()), elem]
-        } else {
-            vec![elem]
-        };
-        eta_expand_named_arg(last, &supplied, state);
+    if let Some(last) = args.last_mut() {
+        eta_expand_named_arg(last, &[], state);
     }
     // Exactly one literal-lambda argument qualifies — CAPTURING or not (gate-divergence fix). Layer 1
     // here runs in the monomorphizer with no `builder`/`ctx`, so it CANNOT prove a capture resolvable
