@@ -149,13 +149,69 @@ pub fn container_pair(declared: &Type, caller: &Type) -> Option<(Type, Type)> {
     }
 }
 
-/// Whether `a` is `b` up to type variables in `b`, which stand for whatever the caller passes.
+thread_local! {
+    /// The body of every `type` declaration of the program, by name, for unfolding `Named` types.
+    static DECLS: std::cell::RefCell<HashMap<String, Type>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Make the type declarations of `modules` known to the equivalence test.
+pub fn set_decls<'a>(modules: impl IntoIterator<Item = &'a lin_check::typed_ir::TypedModule>) {
+    DECLS.with(|d| {
+        let mut d = d.borrow_mut();
+        d.clear();
+        for m in modules {
+            for (name, params, body) in &m.decls {
+                if params.is_empty() {
+                    d.insert(name.clone(), body.clone());
+                }
+            }
+        }
+    });
+}
+
+fn unfold(t: &Type) -> Option<Type> {
+    match t {
+        Type::Named(n) => DECLS.with(|d| d.borrow().get(n).cloned()),
+        _ => None,
+    }
+}
+
+/// Whether `a` is `b` up to type variables in `b` (which stand for whatever the caller passes) and up
+/// to unfolding named types.
 fn same_shape(a: &Type, b: &Type) -> bool {
+    same_shape_in(a, b, &mut HashSet::new())
+}
+
+fn same_shape_in(a: &Type, b: &Type, seen: &mut HashSet<(String, String)>) -> bool {
+    if matches!(b, Type::TypeVar(_)) || a == b {
+        return true;
+    }
+    if matches!(a, Type::Named(_)) || matches!(b, Type::Named(_)) {
+        if !seen.insert((a.to_string(), b.to_string())) {
+            return true;
+        }
+        let ua = unfold(a).unwrap_or_else(|| a.clone());
+        let ub = unfold(b).unwrap_or_else(|| b.clone());
+        if matches!(ua, Type::Named(_)) && matches!(ub, Type::Named(_)) {
+            return ua == ub;
+        }
+        return same_shape_in(&ua, &ub, seen);
+    }
     match (a, b) {
-        (_, Type::TypeVar(_)) => true,
-        (Type::Array(x), Type::Array(y)) => same_shape(x, y),
-        (Type::Map { key: k1, value: x, .. }, Type::Map { key: k2, value: y, .. }) => k1 == k2 && same_shape(x, y),
-        _ => a == b,
+        (Type::Array(x), Type::Array(y)) | (Type::Iterator(x), Type::Iterator(y)) => same_shape_in(x, y, seen),
+        (Type::Map { key: k1, value: x, .. }, Type::Map { key: k2, value: y, .. }) => k1 == k2 && same_shape_in(x, y, seen),
+        (Type::FixedArray(xs), Type::FixedArray(ys)) => xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_shape_in(x, y, seen)),
+        (Type::Object { fields: f1, .. }, Type::Object { fields: f2, .. }) => {
+            f1.len() == f2.len() && f1.iter().all(|(k, x)| f2.get(k).is_some_and(|y| same_shape_in(x, y, seen)))
+        }
+        (Type::Union(xs), Type::Union(ys)) => {
+            xs.iter().all(|x| ys.iter().any(|y| same_shape_in(x, y, seen))) && ys.iter().all(|y| xs.iter().any(|x| same_shape_in(x, y, seen)))
+        }
+        (
+            Type::Function { params: p1, ret: r1, .. },
+            Type::Function { params: p2, ret: r2, .. },
+        ) => p1.len() == p2.len() && p1.iter().zip(p2).all(|(x, y)| same_shape_in(x, y, seen)) && same_shape_in(r1, r2, seen),
+        _ => false,
     }
 }
 

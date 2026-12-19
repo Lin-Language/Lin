@@ -14,7 +14,7 @@
 //!
 //! A fresh array literal is never aliased and is always accepted.
 
-use crate::anon_safety::{container_pair, judge, view_is_exact, Callee, RejectReason, Verdict};
+use crate::anon_safety::{container_pair, judge, set_decls, view_is_exact, Callee, RejectReason, Verdict};
 use lin_check::typed_ir::{TypedExpr, TypedModule, TypedStmt, TypedStringPart};
 use lin_check::types::Type;
 use lin_common::Diagnostic;
@@ -409,6 +409,7 @@ fn is_fresh(e: &TypedExpr) -> bool {
 /// itself to a function that might write through it. `imports` holds the modules `module` imports,
 /// by import path.
 pub fn check_module(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> Vec<Diagnostic> {
+    set_decls(std::iter::once(module).chain(imports.values()));
     let pass = Pass { main: module, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0) };
     let mut out = Vec::new();
     pass.check_module(MAIN, &mut out);
