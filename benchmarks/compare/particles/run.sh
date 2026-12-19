@@ -9,7 +9,7 @@ RUNS="${1:-7}"
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 target/release/lin build benchmarks/compare/particles/particles.lin -o "$OUT/p_lin" >/dev/null
-rustc -O -o "$OUT/p_rs" benchmarks/compare/particles/particles.rs
+rustc -O -C target-cpu=native -o "$OUT/p_rs" benchmarks/compare/particles/particles.rs
 
 SIZES=("large 1000000 200" "small 4096 48828")
 VARIANTS=("lin aos" "lin shuf" "lin soa" "rs vec" "rs soa" "rs box" "rs boxshuf")
