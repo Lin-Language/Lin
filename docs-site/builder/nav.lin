@@ -23,12 +23,12 @@ val renderSectionEntries = (sectionEntries: AnyVal, currentPath: String, base: S
     val href = navHref(base, path)
     html = "${html}<a href=\"${href}\"${activeClass}>${title}</a>\n"
   )
-  html
+  return html
 
 // Render one section block
 val renderSection = (section: String, sectionEntries: AnyVal, currentPath: String, base: String): String =>
   val entriesHtml = renderSectionEntries(sectionEntries, currentPath, base)
-  if section != "" then
+  return if section != "" then
     "<div class=\"nav-section\">\n<h3 class=\"nav-section-title\">${section}</h3>\n${entriesHtml}</div>\n"
   else
     entriesHtml
@@ -51,4 +51,4 @@ export val buildNav = (entries: AnyVal, currentPath: String, base: String): Stri
     html = "${html}${sectionHtml}"
   )
   html = "${html}</nav>\n"
-  html
+  return html

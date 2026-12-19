@@ -259,6 +259,23 @@ fn emit_lambda_set_stats(
     eprintln!("[TOTAL]   ALL closure call sites: {}", total.combined().summary());
 }
 
+thread_local! {
+    static MIGRATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_EXPR_TYPES: std::cell::RefCell<Vec<(lin_common::Span, lin_common::Span, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Type-check `path` (and its imports) with block bodies read in their pre-`return` meaning and
+/// return the type recorded for every expression of that file, as `(span, full_span, type)`.
+/// `None` when the file does not type-check. Only `lin migrate-return` calls this.
+pub fn expr_types_for_migration(path: &Path) -> Option<Vec<(lin_common::Span, lin_common::Span, String)>> {
+    MIGRATING.with(|m| m.set(true));
+    LAST_EXPR_TYPES.with(|t| t.borrow_mut().clear());
+    let ok = check_front_end(path).is_ok();
+    MIGRATING.with(|m| m.set(false));
+    if ok { Some(LAST_EXPR_TYPES.with(|t| std::mem::take(&mut *t.borrow_mut()))) } else { None }
+}
+
 /// Type-check `opts.source_path` and all of its (transitive) imports, stopping before any
 /// lowering or codegen. Returns the non-error diagnostics (warnings) on success; errors are
 /// returned via `Err(CompileError::TypeCheck(_))`. This shares the entire import-resolution
@@ -724,7 +741,8 @@ fn cache_stamp_for(fingerprint: &str) -> Vec<u8> {
 /// changes the *filename* so a key computed by an incompatible binary never even names the same
 /// file. Kept in sync with the stamp components.
 fn cache_key_salt() -> String {
-    format!("linc:v{}:{}:{}", CACHE_FORMAT_VERSION, env!("CARGO_PKG_VERSION"), COMPILER_FINGERPRINT)
+    let meaning = if MIGRATING.with(|m| m.get()) { "legacy-block-tail" } else { "return" };
+    format!("linc:v{}:{}:{}:{}", CACHE_FORMAT_VERSION, env!("CARGO_PKG_VERSION"), COMPILER_FINGERPRINT, meaning)
 }
 
 /// Compute a module's cache key. Folds in (a) the module's own source bytes, (b) a stable,
@@ -962,6 +980,8 @@ fn check_module_with_imports(
         }
     }
     let mut checker = Checker::new();
+    checker.record_expr_types = MIGRATING.with(|m| m.get());
+    checker.legacy_block_tail = MIGRATING.with(|m| m.get());
     checker.source_dir = source_dir.map(|d| d.to_string_lossy().into_owned());
     checker.set_module_tag_avoiding(tag.to_string(), taken_bases.iter().copied());
     checker.import_module_tags = import_module_tags;
@@ -982,6 +1002,9 @@ fn check_module_with_imports(
     checker.allow_intrinsics = lenient_json || std::env::var_os("LIN_ALLOW_INTRINSICS").is_some();
     checker.protect_import_typevars();
     let typed = checker.check_module(ast_module)?;
+    if checker.record_expr_types {
+        LAST_EXPR_TYPES.with(|t| *t.borrow_mut() = std::mem::take(&mut checker.expr_types));
+    }
     // Surface non-error diagnostics (e.g. the streams must-use WARNING) collected during a
     // SUCCESSFUL check — `check_module` only returns `Err` for hard errors, leaving warnings in
     // the checker, which would otherwise be dropped with it. Returned to the caller to render.
@@ -1073,6 +1096,7 @@ fn check_module_with_seeded_imports(
     // `lin_*` intrinsics are accessible only to trusted stdlib modules; the LIN_ALLOW_INTRINSICS
     // env var is a test-only escape hatch for the compiler's own intrinsic-exercising fixtures.
     checker.allow_intrinsics = lenient_json || std::env::var_os("LIN_ALLOW_INTRINSICS").is_some();
+    checker.legacy_block_tail = MIGRATING.with(|m| m.get());
     checker.protect_import_typevars();
     let typed = checker.check_module(ast_module)?;
     let warnings: Vec<lin_common::Diagnostic> = checker
@@ -1468,6 +1492,7 @@ fn walk_expr(expr: &lin_parse::ast::Expr, f: &mut impl FnMut(&lin_parse::ast::Ex
             }
         },
         Expr::Assign { value, .. } => go!(value),
+        Expr::Return(Some(value), _) => go!(value),
         Expr::IndexAssign { object, key, value, .. } => { go!(object); go!(key); go!(value); }
         Expr::Is { expr, .. } | Expr::Has { expr, .. } => go!(expr),
         Expr::StringInterp(parts, _) => {

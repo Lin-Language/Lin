@@ -78,11 +78,11 @@ val MS_PER_DAY: Int64 = 86400000
 // Lin's `/` and `%` truncate toward zero; the calendar math needs floored division.
 val floorDiv = (a: Int64, b: Int64): Int64 =>
   val q = a / b
-  if a % b != 0 && (a < 0) != (b < 0) then q - 1 else q
+  return if a % b != 0 && (a < 0) != (b < 0) then q - 1 else q
 
 val floorMod = (a: Int64, b: Int64): Int64 =>
   val r = a % b
-  if r != 0 && (r < 0) != (b < 0) then r + b else r
+  return if r != 0 && (r < 0) != (b < 0) then r + b else r
 
 // ── Leap years and month lengths ──────────────────────────────────────────────────
 // Whether `year` is a Gregorian leap year (divisible by 4, except centuries not divisible by 400).
@@ -129,7 +129,7 @@ export val toEpochDay = (d: Date): Int64 =>
   val mp = if d["month"] > 2 then d["month"] - 3 else d["month"] + 9
   val doy = (153 * mp + 2) / 5 + d["day"] - 1
   val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-  era * 146097 + doe - 719468
+  return era * 146097 + doe - 719468
 
 // The civil `Date` for a count of days since 1970-01-01 (the inverse of `toEpochDay`).
 export val fromEpochDay = (epochDay: Int64): Date =>
@@ -142,7 +142,7 @@ export val fromEpochDay = (epochDay: Int64): Date =>
   val mp = (5 * doy + 2) / 153
   val day = doy - (153 * mp + 2) / 5 + 1
   val month = if mp < 10 then mp + 3 else mp - 9
-  {
+  return {
     "year": if month <= 2 then y + 1 else y,
     "month": month,
     "day": day
@@ -190,7 +190,7 @@ export val time = (hour: Int64, minute: Int64 = 0, second: Int64 = 0, millis: In
 // @returns the `DateTime`, or the first `Error` from validating the date or the time.
 export val dateTime = (year: Int64, month: Int64, day: Int64, hour: Int64 = 0, minute: Int64 = 0, second: Int64 = 0, millis: Int64 = 0): DateTime | Error =>
   val d = date(year, month, day)
-  match d
+  return match d
     is Error => error("${d["message"]}")
     else =>
       val t = time(hour, minute, second, millis)
@@ -260,7 +260,7 @@ export val toTimestamp = (dt: DateTime): Int64 =>
 export val fromTimestamp = (ts: Int64): DateTime =>
   val epochDay = floorDiv(ts, MS_PER_DAY)
   val rem = ts - epochDay * MS_PER_DAY
-  atTime(fromEpochDay(epochDay), {
+  return atTime(fromEpochDay(epochDay), {
     "hour": rem / 3600000,
     "minute": (rem / 60000) % 60,
     "second": (rem / 1000) % 60,
@@ -340,7 +340,7 @@ export val weekday = (d: Date): Weekday =>
 // `month` is assumed in range 1-12 (the `Date` contract).
 export val dayOfYear = (d: Date): Int64 =>
   val leapDay = if d["month"] > 2 && isLeapYear(d["year"]) then 1 else 0
-  DAYS_BEFORE_MONTH[d["month"] - 1] + d["day"] + leapDay
+  return DAYS_BEFORE_MONTH[d["month"] - 1] + d["day"] + leapDay
 
 // ── Calendar arithmetic (never fails; clamps month-end) ──────────────────────────────
 // Shift a `Date` by `n` whole days (`n` may be negative). Exact day arithmetic, no clamping needed.
@@ -353,7 +353,7 @@ export val addMonths = (d: Date, n: Int64): Date =>
   val ny = floorDiv(total, 12)
   val nm = floorMod(total, 12) + 1
   val dim = daysInMonth(ny, nm)
-  {
+  return {
     "year": ny,
     "month": nm,
     "day": if d["day"] > dim then dim else d["day"]
@@ -420,13 +420,13 @@ export val period = (years: Int64, months: Int64 = 0, numDays: Int64 = 0): Perio
 export val compareDate = (a: Date, b: Date): Int64 =>
   val da = toEpochDay(a)
   val db = toEpochDay(b)
-  if da < db then -1 else if da > db then 1 else 0
+  return if da < db then -1 else if da > db then 1 else 0
 
 // Three-way compare of two `DateTime`s by instant: -1 if `a < b`, 0 if equal, 1 if `a > b`.
 export val compare = (a: DateTime, b: DateTime): Int64 =>
   val ta = toTimestamp(a)
   val tb = toTimestamp(b)
-  if ta < tb then -1 else if ta > tb then 1 else 0
+  return if ta < tb then -1 else if ta > tb then 1 else 0
 
 // Whether `a` is strictly before `b` (by instant).
 export val isBefore = (a: DateTime, b: DateTime): Boolean => toTimestamp(a) < toTimestamp(b)
@@ -473,7 +473,7 @@ export val toIsoOffsetDateTime = (odt: OffsetDateTime): String =>
 // preserves the runtime union tag so the caller's `is Int32` discriminant matches.
 val field = (s: String): Int32 | Null =>
   val n = tryParseInt32(s)
-  match n
+  return match n
     is Int32 => n
     else => null
 
@@ -481,7 +481,7 @@ val field = (s: String): Int32 | Null =>
 // @returns the `Date`, or an `Error` if the string is malformed or the date is invalid.
 export val parseIsoDate = (s: String): Date | Error =>
   val parts = split(s, "-")
-  if parts.length() != 3 then
+  return if parts.length() != 3 then
     error("expected ISO date YYYY-MM-DD, got: ${s}")
   else
     val y = field(parts[0])
@@ -504,7 +504,7 @@ export val parseIsoTime = (s: String): Time | Error =>
   val msPart = if dot < 0 then "0" else substring(s, dot + 1)
   val hms = if dot < 0 then s else substring(s, 0, dot)
   val parts = split(hms, ":")
-  if parts.length() != 3 then
+  return if parts.length() != 3 then
     error("expected ISO time HH:MM:SS, got: ${s}")
   else
     val h = field(parts[0])
@@ -529,7 +529,7 @@ export val parseIsoTime = (s: String): Time | Error =>
 // @returns the `DateTime`, or an `Error` if either half is malformed or out of range.
 export val parseIso = (s: String): DateTime | Error =>
   val t = indexOf(s, "T")
-  if t < 0 then
+  return if t < 0 then
     error("expected ISO date-time with 'T' separator, got: ${s}")
   else
     val datePart = substring(s, 0, t)
@@ -582,7 +582,7 @@ export val parseIsoOffset = (s: String): Int64 | Error =>
 //   is absent.
 export val parseIsoOffsetDateTime = (s: String): OffsetDateTime | Error =>
   val t = indexOf(s, "T")
-  if t < 0 then
+  return if t < 0 then
     error("expected ISO date-time with 'T' separator, got: ${s}")
   else
     // The offset starts at the trailing 'Z', or the first '+'/'-' AFTER the time (skip the date's

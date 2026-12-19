@@ -61,7 +61,7 @@ val setGlobals = (p: P, n: N, e: E): Null =>
 val mutateViaCallee = (): P =>
   val before = gp
   setGlobals({ "x": 5, "name": "five" }, { "x": 1, "tag": "t" }, build(2))
-  before
+  return before
 
 val body = (i: Int32): Null =>
   val a: P = { "x": 1, "name": "a" }

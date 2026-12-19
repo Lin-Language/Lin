@@ -272,6 +272,7 @@ fn walk_expr(expr: &TypedExpr, s: &mut Stats) {
             }
         }
         TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => walk_expr(expr, s),
+        TypedExpr::Return { value, .. } => walk_expr(value, s),
         // Leaves.
         TypedExpr::IntLit(..)
         | TypedExpr::FloatLit(..)

@@ -35,7 +35,7 @@ val s = suite("raspberry-nal", [
       0x67
     ]
     val sc3: UInt8[] = [0, 0, 1, 0x67]
-    [
+    return [
       expect(startCodeAt(sc4, 0)).toBe(4),
       expect(startCodeAt(sc3, 0)).toBe(3)
     ]
@@ -47,7 +47,7 @@ val s = suite("raspberry-nal", [
     val zerosThenJunk: UInt8[] = [0, 0, 0x41, 0x42]
     val short: UInt8[] = [0, 0]
     val threeZerosNoOne: UInt8[] = [0, 0, 0, 0x42]
-    [
+    return [
       expect(startCodeAt(notZero, 0)).toBe(0), // first byte != 0
       expect(startCodeAt(zeroNotZero, 0)).toBe(0), // second byte != 0
       expect(startCodeAt(zerosThenJunk, 0)).toBe(0), // third byte neither 0 nor 1
@@ -73,7 +73,7 @@ val s = suite("raspberry-nal", [
       1,
       0x68
     ]
-    [
+    return [
       expect(parseNals(buf)).toBe([{ "nalType": 7, "data": [0x67, 0xAA, 0xBB] }])
     ]
   ),
@@ -108,7 +108,7 @@ val s = suite("raspberry-nal", [
       1,
       0x41
     ]
-    [
+    return [
       expect(parseNals(buf)).toBe([
         { "nalType": 7, "data": [0x67, 0x01, 0x02] },
         { "nalType": 8, "data": [0x68, 0x03] },
@@ -130,7 +130,7 @@ val s = suite("raspberry-nal", [
       1,
       0x68
     ]
-    [
+    return [
       expect(parseNals(buf)).toBe([{ "nalType": 7, "data": [0x67, 0xAA] }])
     ]
   ),
@@ -155,7 +155,7 @@ val s = suite("raspberry-nal", [
       1,
       0x65
     ]
-    [
+    return [
       expect(parseNals(buf)).toBe([{ "nalType": 7, "data": [0x67, 0x01] }, { "nalType": 8, "data": [0x68, 0x02] }])
     ]
   ),
@@ -163,13 +163,13 @@ val s = suite("raspberry-nal", [
   // no_start_code: bytes with no start code yield nothing.
   test("no_start_code: no NALs", () =>
     val buf: UInt8[] = [0x41, 0x42, 0x43]
-    [expect(parseNals(buf)).toBe([])]
+    return [expect(parseNals(buf)).toBe([])]
   ),
 
   // empty_input
   test("empty_input: no NALs", () =>
     val empty: UInt8[] = []
-    [expect(parseNals(empty)).toBe([])]
+    return [expect(parseNals(empty)).toBe([])]
   )
 ])
 

@@ -849,6 +849,9 @@ pub(crate) fn lower_block_stmts(
                     }
                 }
             }
+            if builder.is_current_block_terminated() {
+                break;
+            }
             lower_stmt(stmt, builder, ctx);
         }
         // Return view slots to the caller (Block arm) so it can remove them AFTER lowering
@@ -882,6 +885,9 @@ pub(crate) fn lower_block_stmts(
     let mut unit_iter = order.into_iter();
     let mut pending_units: VecDeque<Vec<usize>> = VecDeque::new();
     for (i, stmt) in stmts.iter().enumerate() {
+        if builder.is_current_block_terminated() {
+            break;
+        }
         if fn_pos_set.contains(&i) {
             // Each function position takes the next lowering unit (one function, or a whole group
             // lowered at once and followed by empty units).
@@ -1663,7 +1669,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let cells_before = builder.created_cells.len();
             let block_start = builder.current_block;
             let view_slots = lower_block_stmts(stmts, Some(expr), builder, ctx);
-            let result = lower_expr(expr, builder, ctx);
+            let result = if builder.is_current_block_terminated() {
+                builder.alloc_temp(Type::Null)
+            } else {
+                lower_expr(expr, builder, ctx)
+            };
             let ends_in_tail_call = builder.diverged_blocks.contains(&builder.current_block);
             // A `var` cell made inside this block is dead at the block's end, but the function-exit
             // `FreeCell` cannot reach it unless the block runs on the entry path. Free it here when it
@@ -1732,6 +1742,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             }
             result
         }
+
+        TypedExpr::Return { value, .. } => super::func::lower_return(value, builder, ctx),
 
         TypedExpr::Function { name, params, body, ret_type, captures, .. } => {
             lower_function_expr(name.as_deref(), params, body, ret_type, captures, builder, ctx)

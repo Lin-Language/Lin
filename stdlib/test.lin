@@ -100,7 +100,7 @@ val _failCompare = (message: String, expected: AnyVal, actual: AnyVal): Assertio
 
 val _evalResult = (name: String, results: Assertion[], ms: Int64): TestResult =>
   val failures = results.filter(a => a is Fail)
-  if length(failures) == 0 then
+  return if length(failures) == 0 then
     {
       "type": "pass",
       "name": name,
@@ -143,7 +143,7 @@ export val expect = <T>(value: T): Asserter<T> =>
 // @example expect("hi".toUpper()).toBe("HI")
 export val toBe = <T>(asserter: Asserter<T>, expected: T): Assertion =>
   val value = asserter["value"]
-  if value == expected then
+  return if value == expected then
     _pass()
   else
     _failCompare(
@@ -157,7 +157,7 @@ export val toBe = <T>(asserter: Asserter<T>, expected: T): Assertion =>
 // @returns a passing assertion, or a failing one carrying the actual value.
 export val toBeNull = <T>(asserter: Asserter<T>): Assertion =>
   val value = asserter["value"]
-  if value == null then
+  return if value == null then
     _pass()
   else
     _failCompare("expected null, got: ${toString(value)}", null, value)
@@ -168,7 +168,7 @@ export val toBeNull = <T>(asserter: Asserter<T>): Assertion =>
 // @returns a passing assertion if `pred(value)` is true, otherwise a failing one.
 export val toSatisfy = <T>(asserter: Asserter<T>, pred: (T) => Boolean): Assertion =>
   val value = asserter["value"]
-  if pred(value) then
+  return if pred(value) then
     _pass()
   else
     _fail("value did not satisfy predicate: ${toString(value)}")
@@ -178,7 +178,7 @@ export val toSatisfy = <T>(asserter: Asserter<T>, pred: (T) => Boolean): Asserti
 // @returns a passing assertion if it is a success, otherwise a failing one.
 export val toSucceed = <T>(asserter: Asserter<T>): Assertion =>
   val value = asserter["value"]
-  if value["type"] == "success" then
+  return if value["type"] == "success" then
     _pass()
   else
     _fail("expected success, got: ${toString(value)}")
@@ -188,7 +188,7 @@ export val toSucceed = <T>(asserter: Asserter<T>): Assertion =>
 // @returns a passing assertion if it is a failure, otherwise a failing one.
 export val toFail = <T>(asserter: Asserter<T>): Assertion =>
   val value = asserter["value"]
-  if value["type"] == "failure" then
+  return if value["type"] == "failure" then
     _pass()
   else
     _fail("expected failure, got: ${toString(value)}")
@@ -200,7 +200,7 @@ export val toFail = <T>(asserter: Asserter<T>): Assertion =>
 //   carrying the expected/actual pair.
 export val toFailWith = <T>(asserter: Asserter<T>, message: String): Assertion =>
   val value = asserter["value"]
-  if value["type"] == "failure" && value["error"] == message then
+  return if value["type"] == "failure" && value["error"] == message then
     _pass()
   else
     _failCompare(
@@ -214,7 +214,7 @@ export val toFailWith = <T>(asserter: Asserter<T>, message: String): Assertion =
 // isn't in that set is skipped. When the var is unset, every test is selected (the default).
 val _isSelected = (name: String): Boolean =>
   val only = getEnv("LIN_TEST_ONLY")
-  if only == null then
+  return if only == null then
     true
   else
     val wanted = split(only, "\n").filter(n => n == name)
@@ -265,7 +265,7 @@ export val withFixture = <F>(setup: () => F, teardown: (F) => Null, name: String
     val fixture = setup()
     val results = body(fixture)
     teardown(fixture)
-    results
+    return results
   )
 
 // A named group of test result records, as built by `suite`.
@@ -337,7 +337,7 @@ export val report = (s: Suite): Int32 =>
       print("${toString(passCount)} passed")
     else
       print("${toString(failCount)} failed, ${toString(passCount)} passed")
-  failCount
+  return failCount
 
 // Print every suite's results and return the total failure count across all of them.
 // @param suites  the suites from `suite`.

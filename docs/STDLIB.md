@@ -1172,7 +1172,7 @@ tail-recursive Lin function, so the stack is constant regardless of iteration co
 var i = 0
 while(() =>
   i = i + 1
-  i < 10
+  return i < 10
 )
 // i == 10
 ```
@@ -5416,13 +5416,13 @@ statements is a compile error, which is what guarantees no assertion is silently
 skipped. Even a single assertion is wrapped in `[ ... ]`.
 
 When a test needs setup before its assertions, write the setup statements
-followed by the array literal as the body's final expression:
+followed by `return` of the array literal (a single-expression body, like `() => [ … ]`, returns it implicitly):
 
 ```txt
 test("sorts ascending", () =>
   val input = [3, 1, 2]
   val sorted = input.sort((a, b) => a - b)
-  [
+  return [
     expect(input.toString()).toBe("[3, 1, 2]"),
     expect(sorted.toString()).toBe("[1, 2, 3]")
   ]

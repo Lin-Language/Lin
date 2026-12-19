@@ -43,7 +43,7 @@ type Config = { "port": Int32 }
 
 val load = (raw: String): String =>
   val decoded = Config.fromJson(raw)    // Config | Error
-  match decoded
+  return match decoded
     is Error => "decode failed: ${decoded["message"]}"
     else => "port is ${decoded["port"]}"
 ```

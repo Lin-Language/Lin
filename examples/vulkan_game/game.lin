@@ -56,7 +56,7 @@ val MULTIPLIER = 48271
 export val unit = (n: Int64): Float64 =>
   val seed = (n + 1) * SEED_STRIDE % PRIME_MODULUS
   val round = (x: Int64): Int64 => x * MULTIPLIER % PRIME_MODULUS
-  round(round(round(seed))) / PRIME_MODULUS.toFloat64()
+  return round(round(round(seed))) / PRIME_MODULUS.toFloat64()
 
 // A repeatable pseudo-random number in [-1, 1) for `n`.
 val signedUnit = (n: Int64): Float64 =>
@@ -72,7 +72,7 @@ val spot = (n: Int64): Vec3 =>
 
 val newDrifter = (i: Int64): Drifter =>
   val p = spot(DRIFTER_SPOT_SEED + i)
-  {
+  return {
     "pos": vec3(p["x"], 0.0, p["z"]),
     "vel": vec3(
       signedUnit(DRIFTER_VX_SEED + i) * DRIFTER_SPEED,
@@ -118,7 +118,7 @@ val moveShip = (s: Ship, input: Input): Ship =>
   val next = add(s["pos"], scale(vel, DT))
   val x = bounce(next["x"], vel["x"], ARENA - SHIP_WALL_MARGIN)
   val z = bounce(next["z"], vel["z"], ARENA - SHIP_WALL_MARGIN)
-  {
+  return {
     "pos": vec3(x["pos"], 0.0, z["pos"]),
     "vel": vec3(x["vel"], 0.0, z["vel"]),
     "heading": heading
@@ -128,7 +128,7 @@ val moveDrifter = (d: Drifter): Drifter =>
   val next = add(d["pos"], scale(d["vel"], DT))
   val x = bounce(next["x"], d["vel"]["x"], ARENA - d["size"] / 2.0)
   val z = bounce(next["z"], d["vel"]["z"], ARENA - d["size"] / 2.0)
-  {
+  return {
     "pos": vec3(x["pos"], 0.0, z["pos"]),
     "vel": vec3(x["vel"], 0.0, z["vel"]),
     "size": d["size"]
@@ -188,7 +188,7 @@ export val gameOver = (g: Game): Boolean =>
 // The orb nearest the craft, or Null if there are none.
 export val nearestOrb = (g: Game): Vec3 | Null =>
   val distance = (o: Vec3): Float64 => groundDistance(g["ship"]["pos"], o)
-  g["orbs"].reduce(null, (best: Vec3 | Null, o) =>
+  return g["orbs"].reduce(null, (best: Vec3 | Null, o) =>
     if best == null || distance(o) < distance(best) then o else best
   )
 
@@ -200,7 +200,7 @@ val wrapAngle = (a: Float64): Float64 =>
 // facing it.
 export val autopilot = (g: Game): Input =>
   val target = nearestOrb(g)
-  if target == null then
+  return if target == null then
     { "turn": 0.0, "thrust": 0.0 }
   else
     val to = sub(target, g["ship"]["pos"])

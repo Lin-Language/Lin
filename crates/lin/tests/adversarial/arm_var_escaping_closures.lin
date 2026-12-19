@@ -8,7 +8,7 @@ val mk = (b: Boolean): () => Int32 =>
     var n = 0
     () =>
       n = n + 1
-      n
+      return n
   else
     () => 0
 
@@ -19,7 +19,7 @@ val mk2 = (b: Boolean): (() => Int32)[] =>
     [1, 2].map(x =>
       () =>
         n = n + x
-        n
+        return n
     )
   else
     []

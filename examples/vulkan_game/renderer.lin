@@ -41,7 +41,7 @@ export type Rgb = { "r": UInt8, "g": UInt8, "b": UInt8 }
 // for it, and without one frames stay offscreen. Null when Vulkan cannot be set up at all.
 export val createRenderer = (window: Ptr | Null, width: Int32, height: Int32, shaderDir: String): Renderer | Null =>
   val handle = withCstr(shaderDir, dir => vks_create(window ?? 0, width, height, dir))
-  if handle == 0 then
+  return if handle == 0 then
     null
   else
     {
@@ -55,7 +55,7 @@ export val createRenderer = (window: Ptr | Null, width: Int32, height: Int32, sh
 
 val readCString = (p: Ptr): String =>
   val size = range(0, NAME_LIMIT).find(i => peekU8(p, i) == 0) ?? NAME_LIMIT
-  fromCodePoints(range(0, size).map(i => toInt32(peekU8(p, i))))
+  return fromCodePoints(range(0, size).map(i => toInt32(peekU8(p, i))))
 
 export val deviceName = (r: Renderer): String =>
   readCString(vks_device_name(r["handle"]))
@@ -74,7 +74,7 @@ export val uploadMesh = (r: Renderer, mesh: Mesh): Int32 | Null =>
   pokeFloats(buf, 0, mesh)
   val id = vks_upload_mesh(r["handle"], buf, mesh.length() / VERTEX_FLOATS)
   free(buf)
-  if id < 0 then null else id
+  return if id < 0 then null else id
 
 val pokePaddedVec3 = (buf: Ptr, slot: Int64, v: Vec3): Null =>
   pokeFloats(buf, slot * PADDED_VEC3_FLOATS * FLOAT_BYTES, [...components(v), 0.0])
@@ -101,7 +101,7 @@ export val endFrame = (r: Renderer): Boolean =>
 export val pixel = (r: Renderer, x: Int32, y: Int32): Rgb =>
   val base = (y * r["width"] + x) * RGBA_BYTES
   val rgba = vks_pixels(r["handle"])
-  {
+  return {
     "r": peekU8(rgba, base),
     "g": peekU8(rgba, base + 1),
     "b": peekU8(rgba, base + 2)

@@ -8,7 +8,7 @@ var fxTeardowns = 0
 type Conn = { "conn": Int32 }
 val fxSetup = (): Conn =>
   fxSetups = fxSetups + 1
-  { "conn": 7 }
+  return { "conn": 7 }
 val fxTeardown = (fixture: Conn): Null =>
   fxTeardowns = fxTeardowns + 1
   null
@@ -85,7 +85,7 @@ val s = suite("std/test", [
 
   test("toBe failure message contains expected and actual", () =>
     val r = expect(1).toBe(2)
-    match r
+    return match r
       is Fail =>
         [
           expect(r["message"].contains("expected")).toBe(true),
@@ -96,7 +96,7 @@ val s = suite("std/test", [
 
   test("toBe failure carries structured expected and actual", () =>
     val r = expect(2).toBe(3)
-    match r
+    return match r
       is Fail =>
         [
           expect(r["expected"]).toBe(3),
@@ -107,7 +107,7 @@ val s = suite("std/test", [
 
   test("toSatisfy failure carries no structured pair", () =>
     val r = expect(1).toSatisfy(x => x > 10)
-    match r
+    return match r
       is Fail =>
         [
           expect(r["expected"]).toBeNull(),
@@ -129,21 +129,21 @@ val s = suite("std/test", [
 
   test("toFailWith fails when error message differs", () =>
     val r = { "type": "failure", "error": "oops" }
-    [
+    return [
       expect(expect(r).toFailWith("wrong")["type"]).toBe("fail")
     ]
   ),
 
   test("toSucceed fails when given a failure", () =>
     val r = { "type": "failure", "error": "oops" }
-    [
+    return [
       expect(expect(r).toSucceed()["type"]).toBe("fail")
     ]
   ),
 
   test("toFail fails when given a success", () =>
     val r = { "type": "success", "value": 1 }
-    [
+    return [
       expect(expect(r).toFail()["type"]).toBe("fail")
     ]
   ),
@@ -151,7 +151,7 @@ val s = suite("std/test", [
   test("toSatisfy can inspect union shapes via has-pattern", () =>
     val ok = { "type": "success", "value": 42 }
     val err = { "type": "failure", "error": "boom" }
-    [
+    return [
       expect(ok).toSatisfy(r => r has { "type": "success", value }),
       expect(err).toSatisfy(r => r has { "type": "failure", error })
     ]
@@ -183,7 +183,7 @@ val s = suite("std/test", [
 
       test("bad", () => [expect(1).toBe(2)])
     ])
-    [expect(report(sub)).toBe(1)]
+    return [expect(report(sub)).toBe(1)]
   ),
 
   test("a failing assertion makes its test fail and report() non-zero", () =>
@@ -192,7 +192,7 @@ val s = suite("std/test", [
       expect(3).toBe(3)
     ])
     val ok = test("ok", () => [expect(1).toBe(1)])
-    [
+    return [
       expect(bad["type"]).toBe("fail"),
       expect(ok["type"]).toBe("pass"),
       expect(report(suite("only-failing", [bad])) > 0).toBe(true),
@@ -203,7 +203,7 @@ val s = suite("std/test", [
   test("a custom matcher returning a pass or a null-pair fail is classified correctly", () =>
     val good = test("g", () => [expect(5).toBePositive()])
     val bad = test("b", () => [expect(-1).toBePositive()])
-    [
+    return [
       expect(good["type"]).toBe("pass"),
       expect(bad["type"]).toBe("fail"),
       expect(report(suite("custom", [bad]))).toBe(1)
@@ -221,7 +221,7 @@ val s = suite("std/test", [
 
       test("bad two", () => [expect(3).toBe(4)])
     ])
-    [expect(report([first, second])).toBe(3)]
+    return [expect(report([first, second])).toBe(3)]
   )
 ])
 

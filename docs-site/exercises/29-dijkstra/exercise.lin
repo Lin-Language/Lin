@@ -14,4 +14,4 @@
 
 export val solve = (n: Int32, edges: Int32[][], src: Int32): Int32[] =>
   val r: Int32[] = []
-  r
+  return r

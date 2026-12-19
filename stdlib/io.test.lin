@@ -34,7 +34,7 @@ val s = suite("std/io", [
 
   test("args returns a String[] with non-negative length", () =>
     val a = args()
-    [
+    return [
       expect(a.length() >= 0).toBe(true)
     ]
   ),

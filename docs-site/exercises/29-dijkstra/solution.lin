@@ -45,4 +45,4 @@ export val solve = (n: Int32, edges: Int32[][], src: Int32): Int32[] =>
     else
       set(result, i, dist[i])
   )
-  result
+  return result

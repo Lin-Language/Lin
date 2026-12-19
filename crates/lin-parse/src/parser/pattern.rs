@@ -443,7 +443,7 @@ mod bare_match_arm_tests {
 
     #[test]
     fn valid_arms_have_no_diagnostics() {
-        let src = "val f = (x: Int) =>\n  match x\n    is 0 => 1\n    has 1 => 2\n    is Int when x > 5 => 3\n    else => 4\n";
+        let src = "val f = (x: Int) =>\n  return match x\n    is 0 => 1\n    has 1 => 2\n    is Int when x > 5 => 3\n    else => 4\n";
         assert!(diags(src).is_empty(), "{:?}", diags(src));
     }
 }

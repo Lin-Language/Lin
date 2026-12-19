@@ -372,8 +372,10 @@ pub(crate) fn inline_lambda_body(
             builder.slots.insert(param.slot, bound);
         }
     }
+    begin_ret_exit(builder, body.ty());
     let raw = lower_expr(body, builder, ctx);
-    let body_ty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| body.ty());
+    let raw_ty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| body.ty());
+    let (raw, body_ty) = finish_ret_exit(builder, raw, raw_ty);
     // Free `var`-cells created during this inline body, scoped to the pre-body start block.
     // Only if the current block is not already terminated (a diverged/early-exit body skips this,
     // just like the function-exit FreeCell guard). Mirrors the function-exit FreeCell logic.
@@ -457,6 +459,7 @@ pub(crate) fn elem_used_only_for_scalar_fields(slot: usize, body: &TypedExpr) ->
             TypedExpr::StringInterp { parts, .. } => parts.iter().all(|p| interp_part_ok(slot, p)),
             TypedExpr::Is { expr, .. } => walk(slot, expr),
             TypedExpr::Has { expr, .. } => walk(slot, expr),
+            TypedExpr::Return { value, .. } => walk(slot, value),
             TypedExpr::IntLit(..) | TypedExpr::FloatLit(..) | TypedExpr::StringLit(..)
             | TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) => true,
         }
@@ -510,8 +513,10 @@ pub(crate) fn inline_lambda_body_packed_view(
         let bound = coerce_arg_to_param_repr(idx, &Type::Int32, &p.ty, builder);
         builder.slots.insert(p.slot, bound);
     }
+    begin_ret_exit(builder, body.ty());
     let raw = lower_expr(body, builder, ctx);
-    let body_ty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| body.ty());
+    let raw_ty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| body.ty());
+    let (raw, body_ty) = finish_ret_exit(builder, raw, raw_ty);
     if let Some(slot) = elem_slot {
         ctx.packed_elem_slots.remove(&slot);
     }
@@ -3929,8 +3934,10 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
                     let b = coerce_arg_to_param_repr(idx, &Type::Int32, &p.ty, builder);
                     builder.slots.insert(p.slot, b);
                 }
+                begin_ret_exit(builder, lam_body.ty());
                 let raw = lower_expr(&lam_body, builder, ctx);
-                let bty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| lam_body.ty());
+                let raw_ty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| lam_body.ty());
+                let (raw, bty) = finish_ret_exit(builder, raw, raw_ty);
                 if let Some(p) = lam_params.get(1) { ctx.packed_elem_slots.remove(&p.slot); }
                 (raw, bty)
             } else {
@@ -4703,7 +4710,8 @@ fn expr_uses_slot(slot: usize, expr: &TypedExpr) -> bool {
             TypedStringPart::Expr(e) => expr_uses_slot(slot, e),
             TypedStringPart::Literal(_) => false,
         }),
-        TypedExpr::Is { expr: e, .. } | TypedExpr::Has { expr: e, .. } | TypedExpr::FromJson { value: e, .. } =>
+        TypedExpr::Is { expr: e, .. } | TypedExpr::Has { expr: e, .. } | TypedExpr::FromJson { value: e, .. }
+        | TypedExpr::Return { value: e, .. } =>
             expr_uses_slot(slot, e),
         TypedExpr::Function { body, .. } => expr_uses_slot(slot, body),
         TypedExpr::IntLit(..) | TypedExpr::FloatLit(..) | TypedExpr::StringLit(..)

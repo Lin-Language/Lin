@@ -19,7 +19,7 @@ replace readJson = (path: String): AnyVal => roadGraph
 val s = suite("web-server integration", [
   test("GET / routes to the index page and renders the HTML body", () =>
     val resp = route(makeReq("/"), config)
-    [
+    return [
       expect(resp["status"]).toBe(200),
       expect(resp["body"].contains("<!DOCTYPE html>")).toBe(true),
       expect(resp["body"].contains("Lin Maps")).toBe(true)
@@ -28,7 +28,7 @@ val s = suite("web-server integration", [
 
   test("GET /api/status returns ok JSON", () =>
     val resp = route(makeReq("/api/status"), config)
-    [
+    return [
       expect(resp["status"]).toBe(200),
       expect(resp["body"].contains("\"status\": \"ok\"")).toBe(true)
     ]
@@ -36,7 +36,7 @@ val s = suite("web-server integration", [
 
   test("GET /route/A/E runs Dijkstra and returns the optimal path + distance", () =>
     val resp = route(makeReq("/route/A/E"), config)
-    [
+    return [
       expect(resp["status"]).toBe(200),
       expect(resp["body"].contains("\"distance\": 14")).toBe(true),
       expect(resp["body"].contains("\"A\", \"C\", \"B\", \"D\", \"E\"")).toBe(true)
@@ -45,7 +45,7 @@ val s = suite("web-server integration", [
 
   test("GET /users/:id returns the user JSON", () =>
     val resp = route(makeReq("/users/42"), config)
-    [
+    return [
       expect(resp["status"]).toBe(200),
       expect(resp["body"].contains("User 42")).toBe(true)
     ]
@@ -53,7 +53,7 @@ val s = suite("web-server integration", [
 
   test("an unmatched path falls through to a 404 Not Found", () =>
     val resp = route(makeReq("/no/such/route"), config)
-    [
+    return [
       expect(resp["status"]).toBe(404),
       expect(resp["body"].contains("Not Found")).toBe(true)
     ]

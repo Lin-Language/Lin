@@ -660,6 +660,7 @@ pub(crate) fn first_mutable_global_in_body(
                 .or_else(|| first_mutable_global_in_body(value, mutable_globals))
         }
         TypedExpr::Function { body, .. } => first_mutable_global_in_body(body, mutable_globals),
+        TypedExpr::Return { value, .. } => first_mutable_global_in_body(value, mutable_globals),
         TypedExpr::BinaryOp { left, right, .. } => {
             first_mutable_global_in_body(left, mutable_globals)
                 .or_else(|| first_mutable_global_in_body(right, mutable_globals))
@@ -768,6 +769,10 @@ pub(crate) fn never_array_leaf(expr: &TypedExpr) -> Option<Span> {
 }
 
 pub(crate) fn unify_types(types: &[Type]) -> Type {
+    if types.iter().any(|t| *t == Type::Never) && types.iter().any(|t| *t != Type::Never) {
+        let live: Vec<Type> = types.iter().filter(|t| **t != Type::Never).cloned().collect();
+        return unify_types(&live);
+    }
     if types.is_empty() {
         return Type::Never;
     }
@@ -947,6 +952,11 @@ pub(crate) fn collect_assignments(expr: &Expr, out: &mut std::collections::HashM
         }
         Expr::Is { expr, .. } | Expr::Has { expr, .. } => collect_assignments(expr, out),
         Expr::TupleArgs(es, _) => es.iter().for_each(|e| collect_assignments(e, out)),
+        Expr::Return(value, _) => {
+            if let Some(v) = value {
+                collect_assignments(v, out);
+            }
+        }
     }
 }
 

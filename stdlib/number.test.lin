@@ -129,7 +129,7 @@ val s = suite("std/number", [
 
   test("i64-suffixed literal round-trips through arithmetic", () =>
     val big = 1705314600000i64
-    [
+    return [
       expect(toString(big + 1i64)).toBe("1705314600001"),
       expect(big > 2147483647i64).toBe(true)
     ]
@@ -137,7 +137,7 @@ val s = suite("std/number", [
 
   test("Int64 annotation preserves a large literal", () =>
     val ts: Int64 = 1705314600000
-    [expect(toString(ts)).toBe("1705314600000")]
+    return [expect(toString(ts)).toBe("1705314600000")]
   ),
 
   test("a small u8-suffixed literal types as UInt8", () => [

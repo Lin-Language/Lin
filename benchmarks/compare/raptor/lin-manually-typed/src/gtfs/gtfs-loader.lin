@@ -56,7 +56,7 @@ export val loadGtfs = (path: String): GtfsData =>
       .for(e =>
         val file = e.header()["name"]
 
-        if file == "links.txt" then
+        return if file == "links.txt" then
           e
             .body()
             .recordRows({
@@ -202,7 +202,7 @@ export val loadGtfs = (path: String): GtfsData =>
 
   val timeOr = (row: Row, key: String, fallback: Time): Time =>
     val text = col(row, key)
-    if text == "" then fallback else text.parseTime()
+    return if text == "" then fallback else text.parseTime()
 
   // transfer_type 3 forbids a change and 5 requires re-boarding, which is what happens with no row at
   // all. 4 couples two trips, which is not a footpath and which this port does not model.
@@ -249,7 +249,7 @@ export val loadGtfs = (path: String): GtfsData =>
         }
       )
 
-    trips
+    return trips
       .map(t =>
         {
           ...t,
@@ -262,7 +262,7 @@ export val loadGtfs = (path: String): GtfsData =>
   processZip()
   val completeTrips: Trip[] = addCalendarsAndStopTimesToTrips()
 
-  [completeTrips, transfers, interchange, stops]
+  return [completeTrips, transfers, interchange, stops]
 
 type IncompleteTrip = Omit<Trip, "service">
 

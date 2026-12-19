@@ -69,7 +69,7 @@ val s = suite("processes integration", [
   test("runs the whole task list concurrently and rolls up the summary", () =>
     val rep = runConcurrent(tasks)
     val sm = summarize(rep["results"])
-    [
+    return [
       expect(rep["completed"]).toBe(4),
       expect(sm["total"]).toBe(4),
       expect(sm["passed"]).toBe(2),
@@ -82,7 +82,7 @@ val s = suite("processes integration", [
   test("renders a report naming each task and the failure breakdown", () =>
     val rep = runConcurrent(tasks)
     val out = render(rep["results"])
-    [
+    return [
       expect(out.contains("[pass] echo")).toBe(true),
       expect(out.contains("[fail] bad (exit 1)")).toBe(true),
       expect(out.contains("[error] missing")).toBe(true),
@@ -99,7 +99,7 @@ val s = suite("processes integration", [
       },
       5
     )
-    [
+    return [
       expect(r.isOk()).toBe(false)
     ]
   )

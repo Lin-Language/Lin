@@ -608,6 +608,22 @@ impl Parser {
             TokenKind::Lt if self.is_generic_function_start() => self.parse_function_expr(),
             TokenKind::If => self.parse_if_expr(),
             TokenKind::Match => self.parse_match_expr(),
+            TokenKind::Return => {
+                let span = self.current_span();
+                self.advance();
+                let has_value = !(self.is_at_end()
+                    || self.check(TokenKind::Newline)
+                    || self.check(TokenKind::Dedent)
+                    || self.check(TokenKind::RParen)
+                    || self.check(TokenKind::RBracket)
+                    || self.check(TokenKind::RBrace)
+                    || self.check(TokenKind::Comma)
+                    || self.check(TokenKind::Else)
+                    || self.check(TokenKind::When)
+                    || self.newline_before_current());
+                let value = if has_value { Some(Box::new(self.parse_expr())) } else { None };
+                Expr::Return(value, span)
+            }
             TokenKind::Minus => {
                 let span = self.current_span();
                 self.advance();

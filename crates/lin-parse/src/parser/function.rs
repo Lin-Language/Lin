@@ -202,11 +202,23 @@ impl Parser {
         }
     }
 
+    /// Parse a function body. An indented block (INDENT .. DEDENT), or an inline body of several
+    /// statements, is an `Expr::Block`; the checker treats one with a single expression like any
+    /// single-expression body, and one with more statements yields a value only through `return`
+    /// (spec §14.3).
     pub(crate) fn parse_function_body(&mut self) -> Expr {
-        if self.check(TokenKind::Indent) {
-            return self.parse_block();
+        let indented = self.check(TokenKind::Indent);
+        let body = if indented {
+            self.parse_block()
+        } else {
+            self.parse_inline_block()
+        };
+        if indented && !matches!(body, Expr::Block(..)) {
+            let span = body.span();
+            let full_span = body.full_span();
+            return Expr::Block(Vec::new(), Box::new(body), span, full_span);
         }
-        self.parse_inline_block()
+        body
     }
 
     pub(crate) fn parse_inline_block(&mut self) -> Expr {

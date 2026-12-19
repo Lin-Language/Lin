@@ -108,9 +108,10 @@ impl Checker {
 
     fn widen_go(t: TypedExpr, target: &Type) -> TypedExpr {
         match t {
-            TypedExpr::Block { stmts, expr, span, .. } => {
+            TypedExpr::Block { stmts, expr, span, ty } => {
                 let e = Self::widen_go(*expr, target);
-                TypedExpr::Block { stmts, ty: e.ty(), expr: Box::new(e), span }
+                let ty = if matches!(ty, Type::Never) { ty } else { e.ty() };
+                TypedExpr::Block { stmts, ty, expr: Box::new(e), span }
             }
             TypedExpr::Coerce { expr, from, to, span } => {
                 // A narrow subtree the checker already coerced: compute it in `target` when the

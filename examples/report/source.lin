@@ -41,7 +41,7 @@ export val rowsFromArchive = (path: String): String[] =>
         else => raw
       rowsOf(text).for(line => rows.push(line))
     )
-  match result
+  return match result
     is Error => []
     else => rows
 
@@ -55,7 +55,7 @@ export val archiveMembers = (path: String): String[] =>
     .for(m =>
       names.push(m["name"])
     )
-  names
+  return names
 
 // A plain (uncompressed) CSV file is also a valid input. Read it as a lazy line
 // Stream, drop blank lines, and collect the trimmed rows — the same `String[]` shape
@@ -69,7 +69,7 @@ export val rowsFromFile = (path: String): String[] =>
     .lines()
     .filter(line => line.trim().length() > 0)
     .for(line => rows.push(line.trim()))
-  rows
+  return rows
 
 // Where a cleaned copy of `inPath` should be written: same directory, "<stem>.clean.csv".
 // Uses std/path so the derivation is platform-correct rather than string-concatenated.
@@ -89,6 +89,6 @@ export val normalizeCsv = (inPath: String): String | Error =>
     .filter(line => line.length() > 0)
     .writeLines(outPath)
     .drain()
-  match result
+  return match result
     is Null => outPath
     else => result

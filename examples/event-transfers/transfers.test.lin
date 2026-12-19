@@ -5,7 +5,7 @@ import { drain, stop } from "std/event"
 val s = suite("event-transfers", [
   test("makeTransfer builds the typed transfer record", () =>
     val t = makeTransfer("A", "B", 60)
-    [
+    return [
       expect(t["origin"]).toBe("A"),
       expect(t["destination"]).toBe("B"),
       expect(t["duration"]).toBe(60)
@@ -30,7 +30,7 @@ val s = suite("event-transfers", [
     val emittedSelf = emitRow(sink, "A,A,2,120")
     val collected: Transfer[] | Error = drain(sink, SAMPLE)
     stop(sink)
-    [
+    return [
       expect(emittedFootpath).toBe(true),
       expect(emittedSelf).toBe(false),
       expect(collected).toBe([makeTransfer("A", "B", 60)])

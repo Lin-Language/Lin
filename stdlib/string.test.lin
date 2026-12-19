@@ -24,7 +24,7 @@ val s = suite("std/string", [
       172
     ]
     val bad: UInt8[] = [255, 254, 253]
-    [
+    return [
       expect(utf8Len(fromUtf8(good))).toBe(5),
       expect(utf8Upper(fromUtf8(good))).toBe("HI€"),
       expect(utf8Len(fromUtf8(bad))).toBe(-1),
@@ -39,7 +39,7 @@ val s = suite("std/string", [
     val ma: { String: Int32[] } = { "a": [1, 2] }
     val ia: Int32[] = [1, 2]
     val fa: Float64[] = [1.5, 2.5]
-    [
+    return [
       expect("map=${m}").toBe("map={\"a\": 1, \"b\": 2}"),
       expect("${m}").toBe(m.toString()),
       expect("${ms}").toBe("{\"a\": \"x\"}"),
@@ -177,7 +177,7 @@ val s = suite("std/string", [
 
   test("split splits on delimiter", () =>
     val parts = "a,b,c".split(",")
-    [
+    return [
       expect(parts[0]).toBe("a")
     ]
   ),
@@ -192,7 +192,7 @@ val s = suite("std/string", [
 
   test("split on empty delimiter keeps multi-byte code points whole", () =>
     val parts = "héllo👍".split("")
-    [
+    return [
       expect(parts.length()).toBe(6),
       expect(parts[1]).toBe("é"),
       expect(parts[5]).toBe("👍"),
@@ -210,14 +210,14 @@ val s = suite("std/string", [
       .split(",")
       .map(s => "<${s}>")
       .join("|")
-    [
+    return [
       expect(wrapped).toBe("<a>|<b>|<c>")
     ]
   ),
 
   test("join joins with separator", () =>
     val result = ["a", "b", "c"].join("-")
-    [
+    return [
       expect(result).toBe("a-b-c")
     ]
   ),
@@ -268,14 +268,14 @@ val s = suite("std/string", [
 
   test("lines splits on newline", () =>
     val parts = "a\nb\nc".lines()
-    [
+    return [
       expect(parts[0]).toBe("a")
     ]
   ),
 
   test("lines splits on CRLF, CR and LF", () =>
     val parts = "a\r\nb\rc\nd".lines()
-    [
+    return [
       expect(parts.length()).toBe(4),
       expect(parts[0]).toBe("a"),
       expect(parts[1]).toBe("b"),
@@ -286,7 +286,7 @@ val s = suite("std/string", [
 
   test("lines returns single line when no newline", () =>
     val parts = "hello".lines()
-    [
+    return [
       expect(parts[0]).toBe("hello")
     ]
   ),
@@ -350,7 +350,7 @@ val s = suite("std/string", [
     // "café" is 4 codepoints but 5 UTF-8 bytes (é = 0xC3 0xA9). lengthBytes is the byte view;
     // it must equal the index at which byteAt first returns -1.
     val s = "café"
-    [
+    return [
       expect(s.lengthBytes()).toBe(5),
       expect(s.byteAt(s.lengthBytes())).toBe(-1),
       expect(s.byteAt(s.lengthBytes() - 1)).toBe(169)
@@ -367,7 +367,7 @@ val s = suite("std/string", [
 
   test("length of a string held as AnyVal counts codepoints", () =>
     val v: AnyVal = "héllo😀"
-    [
+    return [
       expect(length(v)).toBe(6)
     ]
   ),
@@ -387,7 +387,7 @@ val s = suite("std/string", [
     val str = "hé😀日"
     val out: String[] = []
     range(0, length(str)).for(i => push(out, str.at(i)))
-    [
+    return [
       expect(out.join("|")).toBe("h|é|😀|日")
     ]
   ),
@@ -478,7 +478,7 @@ val s = suite("std/string", [
   test("toString of a fresh heap string does not over-release it", () =>
     val joined = ["a", "b", "c"].join(",")
     val viaToString = joined.toString()
-    [
+    return [
       expect(viaToString).toBe("a,b,c"),
       expect(joined).toBe("a,b,c")
     ]
@@ -486,7 +486,7 @@ val s = suite("std/string", [
 
   test("charCode / at / length / slice on a long built ASCII string", () =>
     val s = repeat("abcdefghij", 10)
-    [
+    return [
       expect(s.charCode(0)).toBe(97),
       expect(s.charCode(57)).toBe(104),
       expect(s.charCode(99)).toBe(106),
@@ -505,7 +505,7 @@ val s = suite("std/string", [
 
   test("charCode / at / length / slice on a long mixed string", () =>
     val s = "${repeat("abcdefghij", 5)}é${repeat("klmnopqrst", 5)}"
-    [
+    return [
       expect(s.charCode(49)).toBe(106),
       expect(s.charCode(50)).toBe(233),
       expect(s.charCode(51)).toBe(107),
@@ -525,7 +525,7 @@ val s = suite("std/string", [
     val built = ["al", "pha"].join("")
     val builtMixed = "${"caf"}é"
     val m2: { String: Int32 } = { "café": 3 }
-    [
+    return [
       expect(m[built]).toBe(1),
       expect(m2[builtMixed]).toBe(3),
       expect(length(built)).toBe(5),
@@ -578,7 +578,7 @@ val s = suite("std/string", [
 
   test("stripIndent works on interpolated values", () =>
     val v = "two"
-    [expect("a\n  one ${v}\n  three".stripIndent()).toBe("a\none two\nthree")]
+    return [expect("a\n  one ${v}\n  three".stripIndent()).toBe("a\none two\nthree")]
   ),
 
   test("stripMargin removes whitespace and the marker, leaving other lines unchanged", () =>

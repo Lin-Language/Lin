@@ -32,7 +32,7 @@ export val tally = (records: Record[]): { String: Int32 } =>
 // labels that occurred).
 export val renderTally = (records: Record[]): String =>
   val counts = tally(records)
-  counts
+  return counts
     .keys()
     .sort((a, b) => if a < b then -1 else 1)
     .map(label => "  ${label}: ${counts[label]}")

@@ -408,8 +408,10 @@ impl Checker {
                 Ok(TypedPattern::TypeCheck(ty, *span))
             }
             Pattern::Literal(expr) => {
-                let typed = self.infer_expr(expr)?;
-                Ok(TypedPattern::Literal(Box::new(typed)))
+                let tail = std::mem::replace(&mut self.in_tail_position, false);
+                let typed = self.infer_expr(expr);
+                self.in_tail_position = tail;
+                Ok(TypedPattern::Literal(Box::new(typed?)))
             }
             Pattern::Ident(name, span) => {
                 let ty = scrutinee_ty.clone();
@@ -473,7 +475,10 @@ impl Checker {
                     };
 
                     let value_pattern = if let Some(ref vp) = field.value_pattern {
-                        let typed_vp = self.infer_expr(vp)?;
+                        let tail = std::mem::replace(&mut self.in_tail_position, false);
+                        let typed_vp = self.infer_expr(vp);
+                        self.in_tail_position = tail;
+                        let typed_vp = typed_vp?;
                         if matches!(scrutinee_ty, Type::Object { fields: f, .. } if f.contains_key(&key)) {
                             self.warn_dead_literal_field(&key, &field_ty, &typed_vp);
                         } else if let Some(mt) = self.string_map_field_ty(scrutinee_ty) {

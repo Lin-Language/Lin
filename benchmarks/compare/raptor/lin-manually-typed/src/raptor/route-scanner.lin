@@ -100,4 +100,4 @@ export val getTrip = (scanner: RouteScanner, timetable: Timetable, routeId: Rout
   )
 
   scanner["routeScanPosition"][routeIdInt] = lastFoundPosition
-  lastFound
+  return lastFound
