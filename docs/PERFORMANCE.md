@@ -191,9 +191,10 @@ tagged, so a `Float32[]` loop reloaded the header on every iteration. Tags alone
 second or later access in a loop body, which sit behind the earlier bounds checks and are not speculatable. The
 call that allocates a flat array therefore carries `nonnull dereferenceable(32) align(8)` (a call-site fact, not an
 allocator attribute: the array is live at every access), LICM hoists `len` and `data`, IRCE then removes the
-bounds checks and the loop vectorises. Struct-of-arrays update of six `Float32[]` (particles `soa`, load average
-well above 50 on a 128-core machine, medians of 7): 4096 x 48828 frames 1263 -> 46 ms, 1M x 200 frames 1787 ->
-227 ms (Rust 198-265 ms).
+bounds checks and the loop vectorises. Struct-of-arrays update of six `Float32[]` (`particles soa`, load average
+about 10, medians of 7): 4096 x 48828 frames 601 -> 32 ms, 1M x 200 frames 599 -> 47 ms (Rust 185 and 192 ms).
+A two-array `Float32[]` update loop (300k passes over 4096 elements) went 608 -> 28 ms, and the same loop over
+`Float64[]` 504 -> 96 ms.
 
 #### Packed records
 
