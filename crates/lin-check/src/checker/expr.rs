@@ -3247,9 +3247,19 @@ impl Checker {
                     order.push(ObjEntry::Field(typed_fields.len()));
                     typed_fields.push((key, typed_val));
                 }
-                MapLitEntry::Spread(typed_spread, _) => {
+                MapLitEntry::Spread(typed_spread, spread_span) => {
                     if let Type::Object { ref fields, .. } = typed_spread.ty() {
                         for (k, v) in fields { obj_type.insert(k.clone(), v.clone()); }
+                    } else if !obj_type.is_empty() && matches!(strip_null(&typed_spread.ty()), Type::TypeVar(_)) {
+                        let held: Vec<String> = obj_type.keys().map(|k| format!("\"{k}\"")).collect();
+                        return Err(Diagnostic::error(
+                            spread_span,
+                            format!(
+                                "this spread has a dynamic type, so it may replace the field(s) {} written before it with values of other types",
+                                held.join(", ")
+                            ),
+                        )
+                        .with_help("put the spread first so the explicit fields win, or give the spread a record type".to_string()));
                     }
                     order.push(ObjEntry::Spread(spreads.len()));
                     spreads.push(typed_spread);

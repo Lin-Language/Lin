@@ -1442,6 +1442,72 @@ fn anon_layout_needs_spec(anon_param_ty: &Type, concrete_ty: &Type) -> bool {
     true
 }
 
+/// Standard-library functions that write through an argument (everything else in `std/` only reads).
+const STDLIB_MUTATORS: &[&str] = &["push", "set", "shuffleInPlace"];
+
+/// Filter the layouts a call would specialise at down to those the callee can safely share
+/// (`anon_safety`). A parameter whose use could put a mistyped value into the caller's record is a
+/// compile error (`None`, diagnostic pushed); one that is only read but cannot be proved safe is
+/// dropped from the layouts, so the argument is copied into the declared type as for a named record.
+fn anon_share_layouts(
+    fn_slot: usize,
+    layouts: Vec<(usize, Type)>,
+    span: Span,
+    state: &mut MonoState<'_>,
+) -> Option<Vec<(usize, Type)>> {
+    use crate::anon_safety::{judge, Callee, RejectReason, Verdict};
+    if layouts.is_empty() {
+        return Some(layouts);
+    }
+    let af = &state.anon_fns[&fn_slot];
+    let TypedExpr::Function { params, body, .. } = &af.func else { return Some(layouts) };
+    let classify = |func: &TypedExpr| -> Callee {
+        let TypedExpr::LocalGet { slot, .. } = func else { return Callee::Unknown };
+        if state.anon_fns.contains_key(&canonical_anon_slot(*slot, state)) {
+            return Callee::Anon;
+        }
+        let slot = state.aliases.get(slot).copied().unwrap_or(*slot);
+        match state.generics.get(&slot).or_else(|| state.hof_fns.get(&slot)) {
+            Some(g) if g.origin.as_deref().is_some_and(|o| o.starts_with("std/")) => {
+                if STDLIB_MUTATORS.contains(&g.name.as_str()) { Callee::Mutating(g.name.clone()) } else { Callee::ReadOnly }
+            }
+            _ => Callee::Unknown,
+        }
+    };
+    match judge(params, body, &layouts, &classify) {
+        Verdict::Share => Some(layouts),
+        Verdict::Copy => Some(Vec::new()),
+        Verdict::Reject(r) => {
+            let fname = af.name.clone();
+            let msg = match &r.reason {
+                RejectReason::Write { path, declared, caller } => format!(
+                    "'{}' writes {}{} as {}, but this call passes a record whose field is {}",
+                    fname, r.param, path, declared, caller
+                ),
+                RejectReason::Passed { callee, path, declared, caller } => format!(
+                    "'{}' passes {}{} to '{}', which writes through it as {}, but this call passes a record whose field is {}",
+                    fname, r.param, path, callee, declared, caller
+                ),
+                RejectReason::WriteAndEscape => format!(
+                    "'{}' writes through `{}` and also returns or stores a part of it that this call types differently",
+                    fname, r.param
+                ),
+                RejectReason::Unprovable => format!(
+                    "'{}' writes through `{}` in a way that cannot be proved safe for the record this call passes",
+                    fname, r.param
+                ),
+            };
+            state.diagnostics.push(
+                Diagnostic::error(span, msg).with_help(format!(
+                    "the write could put a value of the wrong type or shape into the caller's record; annotate the parameter `{}` with the record's type",
+                    r.param
+                )),
+            );
+            None
+        }
+    }
+}
+
 /// The result type of an anon-layout specialisation of `func`. It is the caller's packed layout
 /// (the declared result under the body's substitution) only when the result really is a specialised
 /// param, or derived from one (`anon_result_from_params`): `(o: { "b": Int32 }) => o` at
@@ -4328,6 +4394,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     // D3: anon-layout specialization. Detect a direct call to a function with anonymous structural
     // parameters where at least one argument is a wider concrete sealed record. Mint a per-layout
     // specialisation so the body reads/writes at the caller's concrete offsets (sharing, no copy).
+    let expr_span = expr.span();
     if let TypedExpr::Call { func, args, .. } = expr {
         if let TypedExpr::LocalGet { slot: fn_slot, .. } = func.as_ref() {
             let fn_slot = canonical_anon_slot(*fn_slot, state);
@@ -4342,6 +4409,10 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     }).collect()
                 } else {
                     vec![]
+                };
+                let layouts = match anon_share_layouts(fn_slot, layouts, expr_span, state) {
+                    Some(l) => l,
+                    None => return,
                 };
                 if !layouts.is_empty() {
                     let key = anon_layout_key(fn_slot, &layouts.iter().map(|(i, t)| (*i, t)).collect::<Vec<_>>());

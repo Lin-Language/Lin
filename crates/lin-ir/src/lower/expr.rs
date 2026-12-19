@@ -1778,10 +1778,14 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let mut lowered_fields_opt: Vec<Option<(String, Temp)>> = vec![None; fields.len()];
             let mut lowered_spreads_opt: Vec<Option<Temp>> = vec![None; spreads.len()];
             let mut lowered_computed_opt: Vec<Option<(Temp, Temp)>> = vec![None; computed_fields.len()];
+            // Keys the literal's type already holds from earlier entries. A later spread whose type may
+            // hide fields (an open record) must not replace one with a value of another type.
+            let mut defined_keys: Vec<String> = Vec::new();
             for entry in &entry_order {
                 match *entry {
                     lin_check::typed_ir::ObjEntry::Field(fi) => {
                         let (k, v) = &fields[fi];
+                        defined_keys.push(k.clone());
                         // #154: a fresh scalar array literal stored into a `{ String: AnyVal }` value
                         // slot is built tagged.
                         let retagged_v = if matches!(ty, Type::Map { value, .. } if value.is_any_val())
@@ -1830,7 +1834,38 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let s = &spreads[si];
                         let st = lower_expr(s, builder, ctx);
                         let sty = s.ty();
-                        if is_sealed_scalar_repr(&sty) {
+                        let static_fields = match &sty {
+                            Type::Object { fields, .. } => Some(fields),
+                            _ => None,
+                        };
+                        let static_keys: Vec<String> = static_fields.map(|f| f.keys().cloned().collect()).unwrap_or_default();
+                        let mut hidden_collisions: Vec<String> = Vec::new();
+                        if let Type::Object { fields: result_fields, .. } = ty {
+                            if !spread_type_is_exact(&sty) {
+                                hidden_collisions.extend(defined_keys.iter().filter(|k| !static_keys.contains(k)).cloned());
+                            }
+                            // A spread typed wider than the literal was checked at (a caller's record
+                            // behind an anonymous parameter) must not retype a field of the result.
+                            if let Some(sf) = static_fields {
+                                hidden_collisions.extend(sf.iter().filter(|(k, t)| result_fields.get(*k).is_some_and(|rt| rt != *t)).map(|(k, _)| k.clone()));
+                            }
+                            hidden_collisions.sort();
+                            hidden_collisions.dedup();
+                        }
+                        defined_keys.extend(static_keys);
+                        if !hidden_collisions.is_empty() {
+                            let rest_ty = Type::TypeVar(u32::MAX);
+                            let (src, src_ty) = if crate::repr::sum_type_eligible(&sty) || is_nullable_sum(&sty) {
+                                let m = builder.alloc_temp(rest_ty.clone());
+                                builder.emit(Instruction::Coerce { dst: m, src: st, from_ty: sty.clone(), to_ty: rest_ty.clone() });
+                                (m, rest_ty.clone())
+                            } else {
+                                (st, sty.clone())
+                            };
+                            let dst = builder.alloc_temp(rest_ty);
+                            builder.emit(Instruction::ObjectRest { dst, src, src_ty, exclude: hidden_collisions });
+                            lowered_spreads_opt[si] = Some(dst);
+                        } else if is_sealed_scalar_repr(&sty) {
                             let to = Type::object(match &sty {
                                 Type::Object { fields, .. } => fields.clone(),
                                 _ => unreachable!(),
@@ -3471,4 +3506,15 @@ fn lower_block_with_groups(
 
 fn for_each_stmt_expr(stmt: &TypedStmt, f: &mut dyn FnMut(&TypedExpr)) {
     crate::monomorphize::for_each_child_stmt(stmt, f);
+}
+
+/// True when a spread source holds exactly the fields its static type lists: a sealed record
+/// (named or literal-typed), or such a record or `Null`. Any other source may carry fields its type
+/// does not name.
+fn spread_type_is_exact(t: &Type) -> bool {
+    match t {
+        Type::Null => true,
+        Type::Union(ts) => ts.iter().all(spread_type_is_exact),
+        other => Type::sealed_fields(other).is_some(),
+    }
 }
