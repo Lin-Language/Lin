@@ -4258,3 +4258,89 @@ print("${g()}")
         &["[\"x\"]", "[1, 2, 3, 4]", "[{\"k\": []}, 2]", "str", "[] null [1.5]", "[]"],
     );
 }
+
+#[test]
+fn test_empty_array_joined_with_scalar_array_is_flat_after_if() {
+    let out = run(r##"import { print } from "std/io"
+import { push, set, length } from "std/array"
+import { map } from "std/iter"
+val c = true
+val y = if c then [] else [1, 2]
+y.push(8)
+print("${y}")
+val e = (q: Boolean) => if q then [] else [1, 2]
+val z = e(true)
+z.push(9)
+z.set(0, 7)
+print("${z} ${z[0]} ${z.length} ${z.map(x => x + 1)}")
+val f = (q: Boolean) => if q then [] else [1.5, 2.5]
+val w = f(true)
+w.push(2.5)
+print("${w}")
+val b = (q: Boolean) => if q then [] else [true]
+val bb = b(true)
+bb.push(false)
+print("${bb}")
+val s = (q: Boolean) => if q then [] else ["a"]
+val ss = s(true)
+ss.push("b")
+print("${ss}")
+"##);
+    assert_eq!(out, vec!["[8]", "[7] 7 1 [8]", "[2.5]", "[false]", "[\"b\"]"]);
+}
+
+#[test]
+fn test_empty_array_joined_with_scalar_array_is_flat_after_match_and_coalesce() {
+    let out = run(r##"import { print } from "std/io"
+import { push } from "std/array"
+val m = (q: Boolean, xs: UInt8[]) =>
+  match q
+    is true => []
+    else => xs
+val a = m(true, [1, 2])
+a.push(200)
+print("${a}")
+val n = (q: Boolean, xs: Int64[]) => (if q then null else xs) ?? []
+val b = n(true, [1])
+b.push(5)
+print("${b}")
+val k = (q: Boolean, u: Boolean, xs: Float64[]) => if q then [] else if u then xs else []
+val d = k(false, false, [1.5])
+d.push(0.25)
+print("${d}")
+val nested = (q: Boolean, u: Boolean, xs: Int16[]) => if q then (if u then [] else xs) else []
+val g = nested(true, true, [3])
+g.push(4)
+print("${g}")
+val h = (q: Boolean, xs: Int32[]) =>
+  if q then
+    val t = 1
+    []
+  else xs
+val i = h(true, [1])
+i.push(6)
+print("${i}")
+"##);
+    assert_eq!(out, vec!["[200]", "[5]", "[0.25]", "[4]", "[6]"]);
+}
+
+#[test]
+fn test_empty_array_joined_with_scalar_array_across_thread_and_field() {
+    let out = run(r##"import { print } from "std/io"
+import { push } from "std/array"
+import { async, await } from "std/async"
+val mk = (q: Boolean, xs: Int32[]) => if q then [] else xs
+val p = async(() => mk(true, [1, 2]))
+val r = await(p)
+if r is Error then
+  print("err")
+else
+  r.push(8)
+  print("${r}")
+val o = (q: Boolean) => {"a": if q then [] else [1, 2]}
+val x = o(true)["a"]
+x.push(9)
+print("${x}")
+"##);
+    assert_eq!(out, vec!["[8]", "[9]"]);
+}
