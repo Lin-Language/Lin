@@ -399,6 +399,8 @@ mod literal_unions;
 mod modules;
 #[path = "integration_topics/fmt.rs"]
 mod fmt;
+#[path = "integration_topics/local_fns.rs"]
+mod local_fns;
 
 struct TempProject(PathBuf);
 

@@ -461,6 +461,18 @@ pub(crate) fn lower_call(
         }
     }
 
+    // A call of another member of the mutually recursive group this function belongs to: the members
+    // share an env layout, so the call is direct and passes this function's own env on.
+    if let TypedExpr::LocalGet { slot, .. } = func {
+        if !partial && !builder.slots.contains_key(slot) {
+            if let Some(sc) = builder.group_calls.get(slot).cloned() {
+                if args.len() == sc.params.len() {
+                    return lower_self_call(&sc, args, result_type, builder, ctx);
+                }
+            }
+        }
+    }
+
     // A call of a capture-free local function `val` by name, from this function or a function nested in it, is a
     // direct call: no closure value, boxed wrapper or per-argument boxing.
     if let TypedExpr::LocalGet { slot, .. } = func {

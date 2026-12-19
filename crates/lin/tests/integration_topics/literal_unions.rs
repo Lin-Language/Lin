@@ -418,3 +418,56 @@ print(parse(1)["type"])
         assert!(started.elapsed().as_secs() < 60, "compile took {:?}", started.elapsed());
     }
 }
+
+#[test]
+fn test_int_literal_narrowing_is_usable_as_its_number_type() {
+    assert_eq!(run(r##"import { print } from "std/io"
+val f = (a: Int32): Int32 =>
+  if a == 0 then
+    if a > 0 then 1 else 2
+  else 3
+val g = (a: Int32): Int32 =>
+  match a
+    is 0 => if a > 0 then 1 else a + 5
+    else => 3
+print("${f(0)} ${g(0)}")
+val h = (a: Int32, b: Float64): Float64 =>
+  match a
+    is 1 => (if a >= 1 then 1.0 else 0.5) + a * 2 - a / 2 + (if a < b then 10.0 else 20.0)
+    else => b
+print("${h(0, 1.5)} ${h(1, 0.5)}")
+"##), vec!["2 5", "1.5 23.0"]);
+}
+
+#[test]
+fn test_int_literal_narrowing_in_arithmetic_and_arguments() {
+    assert_eq!(run(r##"import { print } from "std/io"
+val takes = (n: Int32): Int32 => n * 2
+val takes64 = (n: Int64): Int64 => n
+val f = (a: Int32, b: Float64, c: Int64): Float64 =>
+  var s = 0.0
+  if a == 0 then
+    s = s + (if a > 0 then 1.0 else 2.0)
+    s = s + (if a <= 0 then 1.0 else 2.0)
+    s = s + (a * 3 - a / 2 + a % 2)
+    val arr = [a, a + 1]
+    s = s + takes(a) + (arr[0] - 1)
+    s = s + (if a < b then 10.0 else 20.0) + (if b > a then 100.0 else 200.0)
+  if c == 7 then
+    s = s + takes64(c) + (c * 2)
+    s = s + (if c < 9 then 1000.0 else 2000.0)
+  s
+print("${f(0, 1.5, 7)}")
+"##), vec!["1133.0"]);
+}
+
+#[test]
+fn test_literal_union_with_a_member_outside_int32_is_not_an_operand() {
+    for op in ["b + 1", "b > 3"] {
+        let src = format!(
+            "import {{ print }} from \"std/io\"\ntype Big = 1 | 5000000000\nval f = (b: Big) => {op}\nprint(\"${{f(5000000000)}}\")\n"
+        );
+        let msg = run_expect_err(&src);
+        assert!(msg.contains("Cannot apply operator"), "{op}: {msg}");
+    }
+}
