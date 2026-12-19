@@ -11048,7 +11048,9 @@ main()
 pub(crate) const SUM_ARRAY_FAULT: &str = r##"import { async, await } from "std/async"
 val build = (n: Int32): Int32 =>
   val arr: S[] = []
+  val keep: S = { "k": "b", "s": "kept", "xs": [1] }
   range(0, n).for(i =>
+    push(arr, keep)
     val twice: S = { "k": "b", "s": "t${i}", "xs": [i] }
     push(arr, twice)
     push(arr, twice)
@@ -11279,4 +11281,30 @@ print(name(arr[1]))
     let expected = run(written);
     assert_eq!(expected, vec!["q", "p"]);
     assert_eq!(run_rc_exact(written), expected);
+}
+
+#[test]
+fn test_sum_array_element_written_by_index_assignment_is_one_shared_node() {
+    let src = sum_array_src(
+        r#"val arr: S[] = [{ "k": "a", "v": 1 }]
+arr[0] = { "k": "a", "v": 41 }
+val other: S[] = [arr[0]]
+val ov: AnyVal = other
+ov[0]["v"] = 73
+print(describe(arr[0]))
+val av: AnyVal = arr
+av[0]["v"] = 80
+print(describe(other[0]))
+val pushed: S[] = []
+push(pushed, { "k": "b", "s": "x", "xs": [1] })
+pushed[0] = { "k": "a", "v": 5 }
+val mapped = pushed.map(x => x)
+val mv: AnyVal = mapped
+mv[0]["v"] = 71
+print(describe(pushed[0]))
+"#,
+    );
+    let expected = run(&src);
+    assert_eq!(expected, vec!["a73", "a80", "a71"]);
+    assert_eq!(run_rc_exact(&src), expected);
 }
