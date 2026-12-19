@@ -31,6 +31,10 @@ use lin_parse::ast::BinOp;
 
 use crate::ir::*;
 
+/// The largest scan loop, in IR instructions, that is unrolled by [`SCAN_UNROLL`].
+pub const MAX_SCAN_INSTRS: usize = 40;
+/// The unroll factor of a scan loop.
+pub const SCAN_UNROLL: u32 = 4;
 /// The largest function, in IR instructions, that is inlined and unrolled.
 pub const MAX_INSTRS: usize = 160;
 /// The most IR instructions a hinted function's inlined and unrolled body may come to, nested hinted
@@ -268,4 +272,47 @@ fn prune(module: &LinModule, out: &mut HashSet<FuncId>, trips: &HashMap<FuncId, 
             out.remove(&id);
         }
     }
+}
+
+/// The self-tail-recursive functions whose loop is a scan over flat scalar arrays: small, reading
+/// at least one flat scalar array, and made only of arithmetic, comparisons, global reads and
+/// those reads (no call, allocation, store or reference counting, so nothing in the body can change
+/// an array). Their trip count is a runtime value, so they get a partial unroll of [`SCAN_UNROLL`] rather
+/// than the full unroll above; the loop is otherwise left to LLVM's own heuristics, which unroll
+/// nothing without a hint on this target.
+pub fn scan_tail_loops(module: &LinModule) -> HashSet<FuncId> {
+    let mut out = HashSet::new();
+    if scan_disabled() {
+        return out;
+    }
+    for f in &module.functions {
+        let tail = f.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. }));
+        if f.is_closure || !tail || size_of(f) > MAX_SCAN_INSTRS {
+            continue;
+        }
+        let mut reads_array = false;
+        let pure = f.blocks.iter().flat_map(|b| b.instructions.iter()).all(|i| match i {
+            Instruction::Const { .. }
+            | Instruction::Copy { .. }
+            | Instruction::Phi { .. }
+            | Instruction::Unary { .. }
+            | Instruction::Binary { .. }
+            | Instruction::GlobalValGet { .. }
+            | Instruction::DebugDeclare { .. } => true,
+            Instruction::Index { obj_ty: lin_check::types::Type::Array(elem), .. } if elem.is_flat_scalar() => {
+                reads_array = true;
+                true
+            }
+            _ => false,
+        });
+        if pure && reads_array {
+            out.insert(f.id);
+        }
+    }
+    out
+}
+
+fn scan_disabled() -> bool {
+    static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *R.get_or_init(|| std::env::var_os("LIN_NO_SCAN_UNROLL").is_some())
 }

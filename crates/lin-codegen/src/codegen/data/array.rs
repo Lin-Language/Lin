@@ -221,6 +221,17 @@ impl<'ctx> Codegen<'ctx> {
             return elem;
         }
 
+        // The data pointer is loaded ahead of the bounds check, in the block every iteration of a loop
+        // runs, so LICM can hoist it (a load behind the check is not guaranteed to execute and stays in
+        // the loop). The header is always a live array, so the early load cannot fault. Only a store
+        // that may alias a header field (a push, a call) keeps it in the loop.
+        let data_ptr_ptr = unsafe {
+            self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(24, false)], "flat_data_pp")
+        };
+        let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "flat_data");
+        self.tbaa_tag_hdr(data_raw);
+        let data_ptr = data_raw.into_pointer_value();
+
         // len = *(u64*)(arr + 8)
         // TBAA: mark as header-field load so LLVM's LICM can hoist it past element stores.
         let len_ptr = unsafe {
@@ -255,12 +266,6 @@ impl<'ctx> Codegen<'ctx> {
         // Fast path: data = *(ptr*)(arr + 24); return data[actual]
         // TBAA: both the data-ptr load (header field) and the element load get their own tags.
         self.builder.position_at_end(ok_b);
-        let data_ptr_ptr = unsafe {
-            self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(24, false)], "flat_data_pp")
-        };
-        let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "flat_data");
-        self.tbaa_tag_hdr(data_raw);
-        let data_ptr = data_raw.into_pointer_value();
         let elem_ptr = unsafe {
             self.builder.in_bounds_gep(llvm_elem_ty, data_ptr, &[actual], "flat_elem_p")
         };
@@ -461,8 +466,13 @@ impl<'ctx> Codegen<'ctx> {
             return;
         }
 
-        // len = *(u64*)(arr + 8)
-        // TBAA: header-field load doesn't alias element stores — LICM can hoist it.
+        // The data pointer is loaded ahead of the check, as in `flat_array_get`. len = *(u64*)(arr + 8).
+        let data_ptr_ptr = unsafe {
+            self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(24, false)], "fset_data_pp")
+        };
+        let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "fset_data");
+        self.tbaa_tag_hdr(data_raw);
+        let data_ptr = data_raw.into_pointer_value();
         let len_ptr = unsafe {
             self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(8, false)], "fset_len_p")
         };
@@ -494,12 +504,6 @@ impl<'ctx> Codegen<'ctx> {
         // Fast path: data = *(ptr*)(arr + 24); data[actual] = value
         // TBAA: data-ptr load is a header-field access; element store is an elem access.
         self.builder.position_at_end(ok_b);
-        let data_ptr_ptr = unsafe {
-            self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(24, false)], "fset_data_pp")
-        };
-        let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "fset_data");
-        self.tbaa_tag_hdr(data_raw);
-        let data_ptr = data_raw.into_pointer_value();
         let elem_ptr = unsafe {
             self.builder.in_bounds_gep(llvm_elem_ty, data_ptr, &[actual], "fset_elem_p")
         };
