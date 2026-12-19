@@ -22,12 +22,11 @@ fn fits_i32(n: i64) -> bool {
     n >= i32::MIN as i64 && n <= i32::MAX as i64
 }
 
-/// True for a union whose every member is an integer literal that fits an `Int32`.
-pub fn is_int_lit_enum(ty: &Type) -> bool {
-    match ty {
-        Type::Union(ms) if !ms.is_empty() => ms.iter().all(|m| matches!(m, Type::IntLit(n) if fits_i32(*n))),
-        _ => false,
-    }
+/// Whether the narrow (`Int32`-sized) literal-union erasure is on. Literal types with a member outside
+/// `Int32` are always held as `Int64`, because they have no boxed form that keeps the member.
+fn narrow_erasure_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LIN_NO_LIT_ERASE").is_none())
 }
 
 /// True for a union whose every member is a string literal.
@@ -38,11 +37,14 @@ pub fn is_str_lit_enum(ty: &Type) -> bool {
     }
 }
 
-/// `ty` with every integer-literal union replaced by `Int32` and every string-literal union by
-/// `String`, at any depth.
+/// `ty` with every integer-literal type or union of them replaced by its integer type (`Int32`, or
+/// `Int64` when a member does not fit) and every string-literal union by `String`, at any depth.
+/// Integer literals inside a mixed union or another type stay, unless one needs `Int64`.
 pub fn erase_type(ty: &Type) -> Type {
-    if is_int_lit_enum(ty) {
-        return Type::Int32;
+    if let Some(base) = ty.int_lit_storage() {
+        if base == Type::Int64 || (!matches!(ty, Type::IntLit(_)) && narrow_erasure_enabled()) {
+            return base;
+        }
     }
     if is_str_lit_enum(ty) && std::env::var_os("LIN_ERASE_STR_OFF").is_none() {
         return Type::Str;
@@ -63,8 +65,13 @@ pub fn erase_type(ty: &Type) -> Type {
         },
         Type::Union(ms) => {
             let mut out: Vec<Type> = Vec::with_capacity(ms.len());
+            let has_wide = ms.iter().any(|m| matches!(m, Type::IntLit(n) if !fits_i32(*n)));
             for m in ms {
-                let e = erase_type(m);
+                let e = match m {
+                    Type::IntLit(_) if has_wide => Type::Int64,
+                    Type::IntLit(_) => m.clone(),
+                    _ => erase_type(m),
+                };
                 if !out.contains(&e) {
                     out.push(e);
                 }
@@ -87,8 +94,14 @@ pub fn erase_type(ty: &Type) -> Type {
     }
 }
 
+/// The type of an expression or binding. A bare integer-literal type there is held as an `Int32`, so it
+/// widens into an `Int64` slot like any other `Int32`; inside a record, array or union it keeps the
+/// literal, which the run-time field checks read.
 fn set(ty: &mut Type) {
-    *ty = erase_type(ty);
+    *ty = match ty {
+        Type::IntLit(_) => ty.int_lit_storage().unwrap_or(Type::Int32),
+        _ => erase_type(ty),
+    };
 }
 
 fn pattern(p: &mut TypedPattern) {

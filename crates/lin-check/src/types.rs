@@ -547,6 +547,25 @@ impl Type {
         matches!(self, Type::Str | Type::StrLit(_))
     }
 
+    /// The integer type that stores an integer-literal type or a union of them: `Int32` when every
+    /// member fits, `Int64` when one does not. `None` for any other type. The one place that decides
+    /// the width of a literal type.
+    pub fn int_lit_storage(&self) -> Option<Type> {
+        let members: &[Type] = match self {
+            Type::Union(ms) if !ms.is_empty() => ms,
+            Type::IntLit(_) => std::slice::from_ref(self),
+            _ => return None,
+        };
+        let mut wide = false;
+        for m in members {
+            match m {
+                Type::IntLit(n) => wide |= i32::try_from(*n).is_err(),
+                _ => return None,
+            }
+        }
+        Some(if wide { Type::Int64 } else { Type::Int32 })
+    }
+
     /// True for any integer width AND for any integer-literal singleton (`IntLit`). An `IntLit`
     /// is represented identically to `Int32` at runtime; this predicate is the integer analogue
     /// of `is_string_ish` — use it wherever runtime integer representation is what matters.

@@ -1593,6 +1593,8 @@ val next = (s: StopId): StopId =>
 
 The same applies to integer-literal types over an `Int32` value (`n is 3`, `n is Port` with `type Port = 80 | 443`). The runtime test compares the value (§11.1).
 
+An integer-literal type, or a union of them, is stored as an `Int32` when every member fits and as an `Int64` when any member does not (`type Big = 1 | 5000000000`). Either way it is an operand of arithmetic, ordering and bitwise operators at that integer type, and it widens to `Int64`.
+
 A literal is checked against the **expected type** wherever one is known — a declared return, an annotation, an argument, and through `if`/`else` branches, `match` arms, block tails, `return` expressions and callback bodies — so a literal in a branch keeps its literal type: `(c: String): StopId | Null => if c == "r" then "r" else null` type-checks, and a literal that is not a member (`"x"`) is a type error.
 
 A null test on an **index read** narrows a re-read of the same index place: `if m[k] != null then m[k] …` (and `m[k] ?? d`) reads `m[k]` as `T` rather than `T | Null` in the guarded branch. The place may be **compound** — an identifier root followed by any number of stable index steps (string-literal or simple-identifier keys), e.g. `service["dates"][date]` — so `if service["dates"][date] != null then service["dates"][date]` narrows the inner map read. The narrowing is invalidated if any identifier the place mentions (its root or a key variable) is reassigned, or a write lands through the same root.

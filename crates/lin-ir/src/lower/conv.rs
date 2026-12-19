@@ -361,6 +361,9 @@ pub(crate) fn numeric(from: &Type, to: &Type) -> Option<ConvKind> {
 
 /// Both integers of a different bit width.
 pub(crate) fn int_width(from: &Type, to: &Type) -> Option<ConvKind> {
+    // A bare integer-literal type is held as an `Int32`.
+    let slot = |t: &Type| if matches!(t, Type::IntLit(_)) { Type::Int32 } else { t.clone() };
+    let (from, to) = (&slot(from), &slot(to));
     if from.is_integer() && to.is_integer() && from.bit_width() != to.bit_width() {
         Some(ConvKind::IntResize)
     } else {

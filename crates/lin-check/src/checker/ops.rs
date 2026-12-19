@@ -245,7 +245,7 @@ impl Checker {
         let (typed_left, typed_right) = if matches!(op, BinOp::Eq | BinOp::NotEq | BinOp::And | BinOp::Or) {
             (typed_left, typed_right)
         } else {
-            let widen = |t: TypedExpr| match int_lit_base(&t.ty()) {
+            let widen = |t: TypedExpr| match t.ty().int_lit_storage() {
                 Some(base) => Self::coerce_to(t, &base),
                 None => t,
             };
@@ -543,7 +543,7 @@ impl Checker {
     fn order_kind(&self, ty: &Type) -> Option<OrderKind> {
         match ty {
             _ if ty.is_numeric() => Some(OrderKind::Num),
-            Type::IntLit(n) if i32::try_from(*n).is_ok() => Some(OrderKind::Num),
+            Type::IntLit(_) => Some(OrderKind::Num),
             Type::Str | Type::StrLit(_) => Some(OrderKind::Str),
             Type::TypeVar(_) | Type::Never | Type::Null => Some(OrderKind::Dyn),
             Type::Union(ms) => {
@@ -574,6 +574,15 @@ impl Checker {
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
         if op == UnaryOp::Neg {
+            // A decimal above `i64::MAX` lexes as a `UInt64` bit pattern; negated, only `2^63` is an `Int64`.
+            if let Expr::IntLit(v, Some(lin_common::NumSuffix::U64), _) = operand {
+                if *v == i64::MIN {
+                    return Ok(TypedExpr::IntLit(i64::MIN, Type::Int64, span));
+                }
+                if *v < 0 {
+                    return Err(Diagnostic::error(span, format!("integer literal `-{}` does not fit in `Int64`", *v as u64)));
+                }
+            }
             return self.infer_binary_op(&Expr::IntLit(0, None, span), BinOp::Sub, operand, span);
         }
         let prev_tail = std::mem::replace(&mut self.in_tail_position, false);
@@ -651,28 +660,4 @@ enum OrderKind {
     Num,
     Str,
     Dyn,
-}
-
-/// `Int32` for an integer-literal type or a union of them whose members all fit in an `Int32`, the
-/// width such a value is stored at; `None` for any other type, including a union with a member that
-/// does not fit.
-fn int_lit_base(ty: &Type) -> Option<Type> {
-    fn max_lit(ty: &Type) -> Option<(i64, i64)> {
-        match ty {
-            Type::IntLit(n) => Some((*n, *n)),
-            Type::Union(ms) if !ms.is_empty() => {
-                let mut lo = i64::MAX;
-                let mut hi = i64::MIN;
-                for m in ms {
-                    let (l, h) = max_lit(m)?;
-                    lo = lo.min(l);
-                    hi = hi.max(h);
-                }
-                Some((lo, hi))
-            }
-            _ => None,
-        }
-    }
-    let (lo, hi) = max_lit(ty)?;
-    (i32::try_from(lo).is_ok() && i32::try_from(hi).is_ok()).then_some(Type::Int32)
 }

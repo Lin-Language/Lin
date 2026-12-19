@@ -1,4 +1,4 @@
-use lin_common::{Diagnostic, Span};
+use lin_common::{Diagnostic, NumSuffix, Span};
 use lin_lex::TokenKind;
 use crate::ast::*;
 use super::Parser;
@@ -296,7 +296,10 @@ impl Parser {
             TokenKind::IntLit(_, _) => {
                 // A non-negative integer-literal singleton type, e.g. `0` or `42`.
                 let span = self.current_span();
-                let n = if let TokenKind::IntLit(n, _) = self.advance_kind() { n } else { 0 };
+                let (n, suffix) = if let TokenKind::IntLit(n, suffix) = self.advance_kind() { (n, suffix) } else { (0, None) };
+                if n < 0 && suffix == Some(NumSuffix::U64) {
+                    self.diagnostics.push(Diagnostic::error(span, format!("integer literal type `{}` does not fit in `Int64`", u64::from_ne_bytes(n.to_ne_bytes()))));
+                }
                 TypeExpr::IntLit(n, span)
             }
             TokenKind::Minus => {
@@ -305,7 +308,10 @@ impl Parser {
                 self.advance(); // consume `-`
                 if let TokenKind::IntLit(_n, _) = self.peek_kind() {
                     let n = if let TokenKind::IntLit(n, _) = self.advance_kind() { n } else { 0 };
-                    TypeExpr::IntLit(-n, span)
+                    if n < 0 && n != i64::MIN {
+                        self.diagnostics.push(Diagnostic::error(span, format!("integer literal type `-{}` does not fit in `Int64`", u64::from_ne_bytes(n.to_ne_bytes()))));
+                    }
+                    TypeExpr::IntLit(n.wrapping_neg(), span)
                 } else {
                     // Not a negative literal — unknown type, advance past what we consumed.
                     TypeExpr::Named("Unknown".to_string(), span)

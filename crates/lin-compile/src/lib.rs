@@ -323,11 +323,9 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         warnings,
     } = check_front_end(&opts.source_path)?;
 
-    if std::env::var_os("LIN_NO_LIT_ERASE").is_none() {
-        lin_ir::lit_erase::erase_int_lit_unions(&mut typed_module);
-        for m in imported_modules.values_mut() {
-            lin_ir::lit_erase::erase_int_lit_unions(m);
-        }
+    lin_ir::lit_erase::erase_int_lit_unions(&mut typed_module);
+    for m in imported_modules.values_mut() {
+        lin_ir::lit_erase::erase_int_lit_unions(m);
     }
 
     // Surface any type-check warnings (e.g. exhaustiveness, did-you-mean) rendered against the

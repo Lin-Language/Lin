@@ -135,6 +135,8 @@ impl Parser {
                     unreachable!()
                 }
             }
+            // A negative literal the lexer did not fold (`-5000000000`).
+            TokenKind::Minus => self.parse_array_element_pattern(),
             TokenKind::True => {
                 let span = self.current_span();
                 self.advance();

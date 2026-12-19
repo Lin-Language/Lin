@@ -10,6 +10,7 @@ impl<'ctx> Codegen<'ctx> {
             Type::Int16 | Type::UInt16 => self.context.i16_type().const_int(v as u64, ty.is_signed()).into(),
             Type::Int32 | Type::UInt32 => self.context.i32_type().const_int(v as u64, ty.is_signed()).into(),
             Type::Int64 | Type::UInt64 => self.context.i64_type().const_int(v as u64, ty.is_signed()).into(),
+            Type::IntLit(_) if ty.int_lit_storage() == Some(Type::Int64) => self.context.i64_type().const_int(v as u64, true).into(),
             _ => self.context.i32_type().const_int(v as u64, true).into(),
         }
     }

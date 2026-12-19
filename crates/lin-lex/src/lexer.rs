@@ -273,7 +273,9 @@ impl Lexer {
     /// (`-5000000000`) is NOT folded into one negative literal: the checker types the literal as the
     /// unary-negation form `0 - 5000000000` (an `Int64`). Folded, its negative bit pattern would be
     /// indistinguishable from a decimal above `i64::MAX` (which defaults to `UInt64`). `-2147483648`
-    /// and below, radix/float literals, and `i64::MIN`'s magnitude keep the folded form.
+    /// and below, radix/float literals, and `i64::MIN`'s magnitude keep the folded form. A magnitude
+    /// above `i64::MIN`'s is not folded either, so its overflow is not mistaken for a smaller negative
+    /// literal.
     fn is_wide_negative_decimal(&self) -> bool {
         let mut i = self.pos + 1;
         if i + 1 < self.source.len() && self.source[i] == '0'
@@ -295,7 +297,7 @@ impl Lexer {
                 return false;
             }
         }
-        mag > (1u128 << 31) && mag <= i64::MAX as u128
+        mag > (1u128 << 31) && mag != (1u128 << 63)
     }
 
     fn is_negative_literal(&self) -> bool {

@@ -22,7 +22,9 @@ impl<'ctx> Codegen<'ctx> {
             Type::Float32 => self.context.f32_type().into(),
             Type::Float64 => self.context.f64_type().into(),
             Type::Str | Type::StrLit(_) => self.string_ptr_type.into(),
-            // IntLit is Int32 at runtime — no boxing, same LLVM integer type.
+            // IntLit is held at its storage type (`Int32`, or `Int64` when the value does not fit) — no
+            // boxing, same LLVM integer type.
+            Type::IntLit(_) if ty.int_lit_storage() == Some(Type::Int64) => self.context.i64_type().into(),
             Type::IntLit(_) => self.context.i32_type().into(),
             Type::Null => {
                 // Null is represented as a pointer (null ptr), same as Union/TypeVar.
