@@ -2563,3 +2563,371 @@ fn test_source_dir_is_the_calling_files_directory_regardless_of_cwd() {
     }
     let _ = fs::remove_dir_all(&tmp);
 }
+
+/// Builds `source` and returns the built binary's stdout, failing if the compile exceeds `secs`.
+fn build_and_run_within(source: &str, tag: &str, secs: u64) -> (String, std::time::Duration) {
+    let ws = workspace_root();
+    let src = ws.join(format!("target/lin_ct_{tag}.lin"));
+    let bin = ws.join(format!("target/lin_ct_{tag}"));
+    fs::write(&src, source).unwrap();
+    let start = std::time::Instant::now();
+    let mut child = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to invoke lin");
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if start.elapsed().as_secs() > secs {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&src);
+            panic!("compile did not finish within {secs}s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let elapsed = start.elapsed();
+    let _ = fs::remove_file(&src);
+    let compile = child.wait_with_output().unwrap();
+    assert!(status.success(), "compile failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = Command::new(&bin).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin);
+    (String::from_utf8_lossy(&out.stdout).trim().to_string(), elapsed)
+}
+
+// Compile time grows roughly linearly with the number of sequential `if`s in one function (the
+// post-dominator and liveness analyses used to be quadratic: 600 ifs took minutes).
+#[test]
+fn test_compile_time_is_near_linear_in_sequential_ifs() {
+    let n = 600;
+    let mut src = String::from("import { print } from \"std/io\"\nval f = (x: Int32): Int32 =>\n  var a = 0\n");
+    for i in 1..=n {
+        src.push_str(&format!("  if x > {i} then a = a + {i}\n"));
+    }
+    src.push_str("  return a\nprint(\"${f(10)}\")\n");
+    let (out, elapsed) = build_and_run_within(&src, "seqifs", 120);
+    assert_eq!(out, "45");
+    eprintln!("{n} sequential ifs compiled in {elapsed:?}");
+}
+
+// The compiler recurses over the syntax tree: deeply nested `if`/`else` must not overflow its stack.
+#[test]
+fn test_deeply_nested_if_else_compiles() {
+    let depth = 1000;
+    let mut src = String::from("import { print } from \"std/io\"\nval f = (x: Int32): Int32 =>\n");
+    for i in 0..depth {
+        let ind = "  ".repeat(i + 1);
+        src.push_str(&format!("{ind}if x == {i} then {i}\n{ind}else\n"));
+    }
+    src.push_str(&format!("{}-1\nprint(\"${{f({})}}\")\n", "  ".repeat(depth + 1), depth - 1));
+    let (out, _) = build_and_run_within(&src, "nested", 120);
+    assert_eq!(out, (depth - 1).to_string());
+}
+
+#[test]
+fn test_branch_tail_assignment_to_scalar_var_is_kept() {
+    let out = run(r##"import { print } from "std/io"
+val f = (c: Int32): Int32 =>
+  var t = 0
+  if c == 3 then
+    print("x")
+    t = t + 1
+  return t
+print("${f(3)}")"##);
+    assert_eq!(out, vec!["x", "1"]);
+}
+
+#[test]
+fn test_branch_tail_assignment_across_join_constructs() {
+    let out = run(r##"import { print } from "std/io"
+import { for, while } from "std/iter"
+
+val a1 = (c: Int32): Int32 =>
+  var t = 0
+  if c == 3 then
+    print("x")
+    t = t + 1
+  return t
+val a2 = (c: Int32): Int32 =>
+  var t = 5
+  if c == 3 then
+    val k = 4
+    t = t + k
+  return t
+val a3 = (c: Int32): Int32 =>
+  var t = 5
+  if c != 3 then
+    print("y")
+  else
+    print("z")
+    t = 9
+  return t
+val a4 = (c: Int32): Int32 =>
+  var t = 1
+  val r = match c
+    is 3 =>
+      print("m")
+      t = t + 10
+    else =>
+      print("n")
+      t = t + 20
+  return t
+val a5 = (c: Int32): Int32 =>
+  var t = 0
+  var u = 0
+  if c == 3 then
+    print("p")
+    u = u + 7
+  return t + u * 2
+val a6 = (c: Int32): Int32 =>
+  var t = 0
+  if c == 1 then
+    print("a")
+    t = 1
+  else if c == 2 then
+    print("b")
+    t = 2
+  else
+    print("c")
+    t = 3
+  return t
+val a7 = (c: Int32): Int32 =>
+  var t = 0
+  val z = if c == 3 then
+    print("blk")
+    t = t + 100
+  else
+    t = t + 1
+  return t
+val a8 = (c: Int32): Int32 =>
+  var t = 0
+  val ok = c == 3 && (if true then
+    print("and")
+    t = t + 3
+    true
+  else false)
+  return t
+val a9 = (c: Int32): Int32 =>
+  var t = 0
+  val n: Int32 | Null = null
+  val r = n ?? (if true then
+    print("co")
+    t = 8
+    1
+  else 2)
+  return t
+val a10 = (c: Int32): Int32 =>
+  var t = 0
+  [1, 2, 3].for(x =>
+    print("f")
+    t = t + x
+  )
+  return t
+val a11 = (c: Int32): Int32 =>
+  var t = 0
+  var i = 0
+  while(() =>
+    print("w")
+    t = t + 2
+    i = i + 1
+    return i < 3
+  )
+  return t
+val a12 = (c: Int32, acc: Int32): Int32 =>
+  var t = acc
+  return if c > 0 then
+    print("r")
+    t = t + c
+    a12(c - 1, t)
+  else
+    t
+val a13 = (c: Int32): Int32 =>
+  var t = 0
+  if c > 0 then
+    if c > 1 then
+      print("n1")
+      t = 4
+  return t
+val a14 = (c: Int32): Int32 =>
+  var t = 0
+  val q = if true then
+    print("v")
+    t = t + 6
+  else 0
+  return t
+val a15 = (c: Int32): Int32 =>
+  var t = 0
+  val r = match c
+    else when c > 0 =>
+      print("g")
+      t = 33
+    else =>
+      print("h")
+      t = 44
+  return t
+val a16 = (c: Int32): Int32 =>
+  var t = 0
+  if c == 3 then
+    print("x")
+    t = t + 1
+  return t + 0
+
+print("${a1(3)} ${a2(3)} ${a3(3)} ${a3(1)} ${a4(3)} ${a4(2)} ${a5(3)}")
+print("${a6(1)} ${a6(2)} ${a6(9)} ${a7(3)} ${a7(1)} ${a8(3)} ${a9(0)}")
+print("${a10(0)} ${a11(0)} ${a12(3, 0)} ${a13(2)} ${a14(0)} ${a15(1)} ${a15(0)} ${a16(3)}")
+"##);
+    assert_eq!(out, vec!["x", "z", "y", "m", "n", "p", "1 9 9 5 11 21 14", "a", "b", "c", "blk", "and", "co", "1 2 3 100 1 3 8", "f", "f", "f", "w", "w", "w", "r", "r", "r", "n1", "v", "g", "h", "x", "6 6 6 4 6 33 44 1"]);
+}
+
+#[test]
+fn test_branch_tail_assignment_for_every_var_kind() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+
+val k_int8 = (c: Int32): Int8 =>
+  var t: Int8 = 0
+  if c == 3 then
+    print("x")
+    t = 1
+  return t
+
+val k_int16 = (c: Int32): Int16 =>
+  var t: Int16 = 0
+  if c == 3 then
+    print("x")
+    t = 1
+  return t
+
+val k_int32 = (c: Int32): Int32 =>
+  var t: Int32 = 0
+  if c == 3 then
+    print("x")
+    t = 1
+  return t
+
+val k_int64 = (c: Int32): Int64 =>
+  var t: Int64 = 0
+  if c == 3 then
+    print("x")
+    t = 1
+  return t
+
+val k_uint8 = (c: Int32): UInt8 =>
+  var t: UInt8 = 0
+  if c == 3 then
+    print("x")
+    t = 1
+  return t
+
+val k_uint16 = (c: Int32): UInt16 =>
+  var t: UInt16 = 0
+  if c == 3 then
+    print("x")
+    t = 1
+  return t
+
+val k_uint32 = (c: Int32): UInt32 =>
+  var t: UInt32 = 0
+  if c == 3 then
+    print("x")
+    t = 1
+  return t
+
+val k_uint64 = (c: Int32): UInt64 =>
+  var t: UInt64 = 0
+  if c == 3 then
+    print("x")
+    t = 1
+  return t
+
+val k_float32 = (c: Int32): Float32 =>
+  var t: Float32 = 0.0
+  if c == 3 then
+    print("x")
+    t = 1.5
+  return t
+
+val k_float64 = (c: Int32): Float64 =>
+  var t: Float64 = 0.0
+  if c == 3 then
+    print("x")
+    t = 1.5
+  return t
+
+val k_boolean = (c: Int32): Boolean =>
+  var t: Boolean = false
+  if c == 3 then
+    print("x")
+    t = true
+  return t
+
+val k_null = (c: Int32): Int32 | Null =>
+  var t: Int32 | Null = null
+  if c == 3 then
+    print("x")
+    t = 7
+  return t
+val k_str = (c: Int32): String =>
+  var t = "a"
+  if c == 3 then
+    print("x")
+    t = "${t}b"
+  return t
+type P = { "a": Int32 }
+val k_rec = (c: Int32): P =>
+  var t: P = { "a": 1 }
+  if c == 3 then
+    print("x")
+    t = { "a": 2 }
+  return t
+val k_arr = (c: Int32): Int32[] =>
+  var t: Int32[] = [1]
+  if c == 3 then
+    print("x")
+    t = [1, 2]
+  return t
+val k_union = (c: Int32): Int32 | String =>
+  var t: Int32 | String = 1
+  if c == 3 then
+    print("x")
+    t = "s"
+  return t
+
+print("${k_int8(3)} ${k_int8(1)}")
+print("${k_int16(3)} ${k_int16(1)}")
+print("${k_int32(3)} ${k_int32(1)}")
+print("${k_int64(3)} ${k_int64(1)}")
+print("${k_uint8(3)} ${k_uint8(1)}")
+print("${k_uint16(3)} ${k_uint16(1)}")
+print("${k_uint32(3)} ${k_uint32(1)}")
+print("${k_uint64(3)} ${k_uint64(1)}")
+print("${k_float32(3)} ${k_float32(1)}")
+print("${k_float64(3)} ${k_float64(1)}")
+print("${k_boolean(3)} ${k_boolean(1)}")
+print("${k_null(3)} ${k_null(1)}")
+print("${k_str(3)}${k_str(1)}")
+print("${k_rec(3)["a"]} ${k_rec(1)["a"]}")
+print("${k_arr(3)} ${k_arr(1)}")
+print("${k_union(3)} ${k_union(1)}")
+"##);
+    assert_eq!(out, vec!["x", "1 0", "x", "1 0", "x", "1 0", "x", "1 0", "x", "1 0", "x", "1 0", "x", "1 0", "x", "1 0", "x", "1.5 0.0", "x", "1.5 0.0", "x", "true false", "x", "7 null", "x", "aba", "x", "2 1", "x", "[1, 2] [1]", "x", "s 1"]);
+}
+
+#[test]
+fn test_short_circuit_rhs_reassigning_a_var_builds_valid_ir() {
+    let out = run(r##"import { print } from "std/io"
+val a8 = (c: Int32): Int32 =>
+  var t = 0
+  val ok = c == 3 && (if c > 0 then
+    t = 3
+    true
+  else false)
+  return t
+print("${a8(3)}")
+"##);
+    assert_eq!(out, vec!["3"]);
+}

@@ -6099,7 +6099,7 @@ fn subst_stmt_types(stmt: &mut TypedStmt, subs: &HashMap<u32, Type>) {
 // Generic child traversal
 // ---------------------------------------------------------------------------
 
-fn for_each_child(expr: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
+pub(crate) fn for_each_child(expr: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
     match expr {
         TypedExpr::BinaryOp { left, right, .. } => { f(left); f(right); }
         TypedExpr::UnaryOp { operand, .. } => f(operand),
@@ -6141,7 +6141,7 @@ fn for_each_child(expr: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
     }
 }
 
-fn for_each_child_stmt(stmt: &TypedStmt, f: &mut dyn FnMut(&TypedExpr)) {
+pub(crate) fn for_each_child_stmt(stmt: &TypedStmt, f: &mut dyn FnMut(&TypedExpr)) {
     match stmt {
         TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => f(value),
         TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => f(value),

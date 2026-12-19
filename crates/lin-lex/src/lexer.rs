@@ -67,7 +67,11 @@ impl Lexer {
             {
                 tok.newline_before = true;
             }
-            prev_end = prev_end.max(tok.span.end as usize);
+            // A synthetic Indent/Dedent/Newline token must not hide the line break before the next token: it
+            // would otherwise end where (or after) the break sits.
+            if !matches!(tok.kind, TokenKind::Indent | TokenKind::Dedent | TokenKind::Newline) {
+                prev_end = prev_end.max(tok.span.end as usize);
+            }
         }
         self.fill_columns(&mut tokens);
         tokens

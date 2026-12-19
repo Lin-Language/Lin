@@ -635,7 +635,9 @@ impl<'ctx> Codegen<'ctx> {
                 let alloc_fn = self.get_or_declare_fn(
                     &format!("lin_flat_array_alloc_{}", kind.suffix()),
                     ptr_ty.fn_type(&[self.context.i64_type().into()], false));
-                self.builder.call(alloc_fn, &[cap.into()], "ir_falloc").try_as_basic_value().unwrap_basic()
+                let arr = self.builder.call(alloc_fn, &[cap.into()], "ir_falloc").try_as_basic_value().unwrap_basic();
+                self.mark_flat_array_alloc_call(arr);
+                arr
             }
             Intrinsic::FlatArrayPush(kind) => {
                 if args.len() >= 2 {
@@ -1608,7 +1610,9 @@ impl<'ctx> Codegen<'ctx> {
                     };
                     let alloc_fn = self.get_or_declare_fn(&fn_name,
                         ptr_ty.fn_type(&[i64_ty.into(), llvm_elem_ty.into()], false));
-                    return self.builder.call(alloc_fn, &[n_i64.into(), zero.into()], "ir_alloc_flat").try_as_basic_value().unwrap_basic();
+                    let arr = self.builder.call(alloc_fn, &[n_i64.into(), zero.into()], "ir_alloc_flat").try_as_basic_value().unwrap_basic();
+                    self.mark_flat_array_alloc_call(arr);
+                    return arr;
                 }
                 // Sealed-record element: allocate a 0xFD pointer-backed array so that
                 // subsequent Push and field-read ops see a uniform 0xFD layout.
@@ -1668,7 +1672,9 @@ impl<'ctx> Codegen<'ctx> {
                     let llvm_elem_ty = self.llvm_type(&fill_ty);
                     let alloc_fn = self.get_or_declare_fn(&fn_name,
                         ptr_ty.fn_type(&[i64_ty.into(), llvm_elem_ty.into()], false));
-                    self.builder.call(alloc_fn, &[n_i64.into(), fill_val.into()], "ir_fillflat").try_as_basic_value().unwrap_basic()
+                    let arr = self.builder.call(alloc_fn, &[n_i64.into(), fill_val.into()], "ir_fillflat").try_as_basic_value().unwrap_basic();
+                    self.mark_flat_array_alloc_call(arr);
+                    arr
                 } else {
                     let alloc_fn = self.get_or_declare_fn("lin_array_alloc_null",
                         ptr_ty.fn_type(&[i64_ty.into()], false));

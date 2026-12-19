@@ -211,11 +211,16 @@ impl Checker {
         let typed_right = if matches!(op, BinOp::And | BinOp::Or) {
             let narrowing = self.null_test_narrowing(left);
             let entering_then = matches!(op, BinOp::And);
-            self.env.push_scope();
-            self.apply_null_narrowing(&narrowing, entering_then);
-            let r = self.infer_expr(right);
-            self.env.pop_scope();
-            r?
+            let mut kills = std::collections::HashSet::new();
+            let r = self.in_branch(&mut kills, |this| {
+                this.env.push_scope();
+                this.apply_null_narrowing(&narrowing, entering_then);
+                let r = this.infer_expr(right);
+                this.env.pop_scope();
+                r
+            })?;
+            self.join_branches(&kills);
+            r
         } else {
             self.infer_expr(right)?
         };
@@ -234,6 +239,18 @@ impl Checker {
                 }
             }
         }
+
+        // An integer-literal type (a variable narrowed by `is 0`, or a `0 | 1` union) is usable wherever
+        // its base integer type is: ordering, arithmetic and bitwise operands read at that base type.
+        let (typed_left, typed_right) = if matches!(op, BinOp::Eq | BinOp::NotEq | BinOp::And | BinOp::Or) {
+            (typed_left, typed_right)
+        } else {
+            let widen = |t: TypedExpr| match int_lit_base(&t.ty()) {
+                Some(base) => Self::coerce_to(t, &base),
+                None => t,
+            };
+            (widen(typed_left), widen(typed_right))
+        };
 
         // Spec §21: a suffixless integer literal takes its context type. When one operand of
         // an arithmetic/bitwise op is a bare integer literal (typed Int32 by default) and the
@@ -526,6 +543,7 @@ impl Checker {
     fn order_kind(&self, ty: &Type) -> Option<OrderKind> {
         match ty {
             _ if ty.is_numeric() => Some(OrderKind::Num),
+            Type::IntLit(n) if i32::try_from(*n).is_ok() => Some(OrderKind::Num),
             Type::Str | Type::StrLit(_) => Some(OrderKind::Str),
             Type::TypeVar(_) | Type::Never | Type::Null => Some(OrderKind::Dyn),
             Type::Union(ms) => {
@@ -633,4 +651,28 @@ enum OrderKind {
     Num,
     Str,
     Dyn,
+}
+
+/// `Int32` for an integer-literal type or a union of them whose members all fit in an `Int32`, the
+/// width such a value is stored at; `None` for any other type, including a union with a member that
+/// does not fit.
+fn int_lit_base(ty: &Type) -> Option<Type> {
+    fn max_lit(ty: &Type) -> Option<(i64, i64)> {
+        match ty {
+            Type::IntLit(n) => Some((*n, *n)),
+            Type::Union(ms) if !ms.is_empty() => {
+                let mut lo = i64::MAX;
+                let mut hi = i64::MIN;
+                for m in ms {
+                    let (l, h) = max_lit(m)?;
+                    lo = lo.min(l);
+                    hi = hi.max(h);
+                }
+                Some((lo, hi))
+            }
+            _ => None,
+        }
+    }
+    let (lo, hi) = max_lit(ty)?;
+    (i32::try_from(lo).is_ok() && i32::try_from(hi).is_ok()).then_some(Type::Int32)
 }

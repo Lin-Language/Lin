@@ -505,6 +505,9 @@ impl Checker {
         let entry_scope_depth = self.env.scope_depth();
         self.function_scope_depths.push(entry_scope_depth);
         self.capture_stack.push(std::collections::HashMap::new());
+        self.fn_starts.push(span.start);
+        self.frame_assigned.push(std::collections::HashSet::new());
+        let closure_flow_mark = self.enter_closure(span.start);
         let outer_narrowings = self.enter_function_narrowings();
 
         self.env.push_scope();
@@ -940,6 +943,9 @@ impl Checker {
 
         self.function_scope_depths.pop();
         let captures_map = self.capture_stack.pop().unwrap_or_default();
+        self.fn_starts.pop();
+        let frame_assigned = self.frame_assigned.pop().unwrap_or_default();
+        self.leave_closure(closure_flow_mark, frame_assigned);
         self.index_narrowings = outer_narrowings;
         let mut captures: Vec<Capture> = captures_map.into_values().collect();
         // Stable ordering by outer_slot for deterministic codegen.
@@ -1042,6 +1048,9 @@ impl Checker {
         let entry_scope_depth = self.env.scope_depth();
         self.function_scope_depths.push(entry_scope_depth);
         self.capture_stack.push(std::collections::HashMap::new());
+        self.fn_starts.push(span.start);
+        self.frame_assigned.push(std::collections::HashSet::new());
+        let closure_flow_mark = self.enter_closure(span.start);
         let outer_narrowings = self.enter_function_narrowings();
 
         self.env.push_scope();
@@ -1476,6 +1485,9 @@ impl Checker {
 
         self.function_scope_depths.pop();
         let captures_map = self.capture_stack.pop().unwrap_or_default();
+        self.fn_starts.pop();
+        let frame_assigned = self.frame_assigned.pop().unwrap_or_default();
+        self.leave_closure(closure_flow_mark, frame_assigned);
         self.index_narrowings = outer_narrowings;
         let mut captures: Vec<Capture> = captures_map.into_values().collect();
         captures.sort_by_key(|c| c.outer_slot);

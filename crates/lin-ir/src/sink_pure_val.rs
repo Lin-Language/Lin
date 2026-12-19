@@ -65,12 +65,56 @@ use lin_check::typed_ir::{
     TypedExpr, TypedModule, TypedStmt, TypedStringPart,
 };
 use lin_check::types::Type;
+use std::cell::RefCell;
+use std::collections::HashSet;
+
+/// Stdlib combinators whose call has no side effect beyond running a pure callback.
+const PURE_COMBINATORS: &[&str] = &["map", "filter", "length", "range"];
+
+thread_local! {
+    /// Slots of the current module bound to a `PURE_COMBINATORS` import or to a top-level function
+    /// with a pure body.
+    static PURE_CALLEE_SLOTS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+}
 
 /// Run the pass on a module, mutating its statements in place.
 /// Gated on `LIN_NO_SINK=1` (same env-var convention as the other passes).
 pub fn run(module: &mut TypedModule) {
     if std::env::var("LIN_NO_SINK").is_ok() {
         return;
+    }
+    let pure_callees: HashSet<usize> = module
+        .statements
+        .iter()
+        .filter_map(|s| match s {
+            TypedStmt::Import { path, bindings, .. } if path.starts_with("std/") => Some(bindings),
+            _ => None,
+        })
+        .flatten()
+        .filter(|b| PURE_COMBINATORS.contains(&b.name.as_str()))
+        .map(|b| b.slot)
+        .collect();
+    PURE_CALLEE_SLOTS.with(|c| *c.borrow_mut() = pure_callees);
+
+    // Top-level functions whose body is pure given the callees proven so far, to a fixpoint.
+    // Recursive functions never qualify: their own slot is not yet in the set when checked.
+    loop {
+        let mut grew = false;
+        for stmt in &module.statements {
+            let TypedStmt::Val { slot, value: TypedExpr::Function { params, body, .. }, .. } = stmt else {
+                continue;
+            };
+            if PURE_CALLEE_SLOTS.with(|c| c.borrow().contains(slot)) {
+                continue;
+            }
+            if params.iter().all(|p| p.default.is_none()) && is_pure_expr(body) {
+                PURE_CALLEE_SLOTS.with(|c| c.borrow_mut().insert(*slot));
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
     }
     for stmt in &mut module.statements {
         sink_stmt(stmt);
@@ -186,7 +230,7 @@ fn try_sink_block(stmts: &mut Vec<TypedStmt>, block_expr: &mut TypedExpr) {
             let if_expr: &TypedExpr = block_expr;
             let mut indices: Vec<usize> = Vec::new();
             for i in (0..stmts.len()).rev() {
-                if can_sink(&stmts[i], if_expr, &stmts[i + 1..]) {
+                if can_sink(&stmts[i], if_expr, &stmts[i + 1..], &stmts[..i]) {
                     indices.push(i);
                 } else {
                     break;
@@ -251,6 +295,9 @@ fn try_sink_block(stmts: &mut Vec<TypedStmt>, block_expr: &mut TypedExpr) {
                     _ => continue,
                 };
                 if !is_pure_expr(val_j) {
+                    continue;
+                }
+                if stmts[..j].iter().any(|s| stmt_uses_slot(s, slot_j)) {
                     continue;
                 }
                 // Check that stmts between j and i (those that remain) do not USE slot_j.
@@ -326,7 +373,7 @@ fn try_sink_block(stmts: &mut Vec<TypedStmt>, block_expr: &mut TypedExpr) {
 /// Returns true if `stmt` is a pure `Val` whose slot is used only in the `if_expr`'s `then_br`
 /// (not in `cond`, not in `else_br`), AND not in any of `later_stmts` (stmts that follow it
 /// within the same block, AFTER this one).
-fn can_sink(stmt: &TypedStmt, if_expr: &TypedExpr, later_stmts: &[TypedStmt]) -> bool {
+fn can_sink(stmt: &TypedStmt, if_expr: &TypedExpr, later_stmts: &[TypedStmt], earlier_stmts: &[TypedStmt]) -> bool {
     let (slot, value) = match stmt {
         TypedStmt::Val { slot, value, .. } => (*slot, value),
         _ => return false,
@@ -334,6 +381,13 @@ fn can_sink(stmt: &TypedStmt, if_expr: &TypedExpr, later_stmts: &[TypedStmt]) ->
 
     // Value must be pure.
     if !is_pure_expr(value) {
+        return false;
+    }
+
+    // An earlier statement may reference the slot ahead of its binding (a local function
+    // forward-declared against a later sibling); moving the binding would leave that reference
+    // unbound.
+    if earlier_stmts.iter().any(|e| stmt_uses_slot(e, slot)) {
         return false;
     }
 
@@ -526,7 +580,7 @@ fn is_pure_stmt(stmt: &TypedStmt) -> bool {
 /// In the TypedAST these appear as `Call { func: LocalGet { slot: map_fn_slot, ty: Function }, args: [...] }`.
 /// We identify them by matching on the callee TYPE and the argument forms:
 ///   - The callee is a Function type (we don't track which imported symbol it is)
-///   - For map/filter: the last arg is a pure Function literal or a LocalGet of a Function type
+///   - For map/filter: the callback arg is a pure Function literal
 ///   - All other args are pure
 ///
 /// IMPORTANT: We only allow pure Function literal callbacks or references to them.
@@ -538,9 +592,10 @@ fn is_pure_call(func: &TypedExpr, args: &[TypedExpr], _result_type: &Type) -> bo
     match &func_ty {
         Type::Function { params, ret, .. } => {
             // Reject: callee is not a LocalGet reference (e.g. it's itself a call result).
-            // Only allow LocalGet (imported combinators / named functions) or direct Function literals.
+            // Only a stdlib combinator or a top-level function proven pure; a closure may mutate captured vars.
             match func {
-                TypedExpr::LocalGet { .. } | TypedExpr::Function { .. } => {}
+                TypedExpr::LocalGet { slot, .. }
+                    if PURE_CALLEE_SLOTS.with(|c| c.borrow().contains(slot)) => {}
                 _ => return false,
             }
 
@@ -571,7 +626,7 @@ fn is_pure_call(func: &TypedExpr, args: &[TypedExpr], _result_type: &Type) -> bo
             // Check all args for purity. Function-type args must be pure Function literals or refs.
             for (arg, param_ty) in args.iter().zip(params.iter()) {
                 if is_function_type(param_ty) {
-                    // Callback argument: must be a pure function literal or a LocalGet of a fn.
+                    // Callback argument: must be a pure function literal.
                     if !is_pure_fn_arg(arg) {
                         return false;
                     }
@@ -589,12 +644,11 @@ fn is_pure_call(func: &TypedExpr, args: &[TypedExpr], _result_type: &Type) -> bo
 }
 
 /// A "pure function argument" — a callback passed to a combinator that is safe to pass even
-/// when we delay the combinator call. This is a Function literal with a pure body, or a LocalGet
-/// referencing a Function type.
+/// when we delay the combinator call. This is a Function literal with a pure body.
 fn is_pure_fn_arg(arg: &TypedExpr) -> bool {
     match arg {
         TypedExpr::Function { body, .. } => is_pure_expr(body),
-        TypedExpr::LocalGet { ty, .. } => is_function_type(ty),
+        TypedExpr::LocalGet { .. } => false,
         // Coerce of a function (e.g. widening) — allow if the inner is pure.
         TypedExpr::Coerce { expr, .. } => is_pure_fn_arg(expr),
         _ => false,

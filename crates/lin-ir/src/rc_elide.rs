@@ -106,9 +106,11 @@ pub fn elide_rc(module: &mut LinModule, named_conv_map: &HashMap<String, Vec<Con
         STRICT_VIEWS.with(|c| c.set(func.rc_inserted));
         STRICT_TAKEN.with(|c| *c.borrow_mut() = func.rc_taken.clone());
         set_slot_ctx(func, &writes);
-        elide_rc_fn(func, &conv_map, named_conv_map);
-        elide_clonebox_reads_fn(func, &conv_map, named_conv_map);
-        elide_fieldget_retain_fn(func, &conv_map, named_conv_map);
+        // These passes remove instructions only, so one post-dominator tree serves all three.
+        let postdom = &PostDom::compute(func);
+        elide_rc_fn(func, postdom, &conv_map, named_conv_map);
+        elide_clonebox_reads_fn(func, postdom, &conv_map, named_conv_map);
+        elide_fieldget_retain_fn(func, postdom, &conv_map, named_conv_map);
     }
     STRICT_VIEWS.with(|c| c.set(false));
     SLOT_CTX.with(|c| *c.borrow_mut() = None);
@@ -116,11 +118,8 @@ pub fn elide_rc(module: &mut LinModule, named_conv_map: &HashMap<String, Vec<Con
     VIEW_CALLS.with(|c| c.borrow_mut().clear());
 }
 
-fn elide_rc_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
+fn elide_rc_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
     let liveness = Liveness::compute(func);
-    // Post-dominators over the CFG: used to require that a cross-block Release is
-    // reached on every path leaving the Retain before we elide the pair.
-    let postdom = PostDom::compute(func);
 
     // Build a map from BlockId → index in func.blocks for fast lookup.
     let block_index: HashMap<BlockId, usize> = func
@@ -207,7 +206,7 @@ fn elide_rc_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention
                 func,
                 &block_index,
                 &to_remove,
-                &postdom,
+                postdom,
                 conv_map,
                 named_conv_map,
             ) {
@@ -262,14 +261,18 @@ fn elide_rc_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention
     }
 
     // Remove instructions in reverse order so indices stay valid.
-    for block_idx in 0..func.blocks.len() {
-        let mut remove_here: Vec<usize> = to_remove
-            .iter()
-            .filter(|(b, _)| *b == block_idx)
-            .map(|(_, i)| *i)
-            .collect();
-        remove_here.sort_unstable_by(|a, b| b.cmp(a)); // descending
-        for idx in remove_here {
+    remove_marked(func, &to_remove);
+}
+
+/// Remove the marked `(block, instruction)` positions, highest index first so the rest stay valid.
+fn remove_marked(func: &mut LinFunction, to_remove: &HashSet<(usize, usize)>) {
+    let mut by_block: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &(b, i) in to_remove {
+        by_block.entry(b).or_default().push(i);
+    }
+    for (block_idx, mut idxs) in by_block {
+        idxs.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in idxs {
             func.blocks[block_idx].instructions.remove(idx);
             // Keep the parallel debug-span side-table in lockstep (only populated in --debug builds).
             if idx < func.blocks[block_idx].instr_spans.len() {
@@ -631,95 +634,157 @@ fn terminator_uses_temp(term: &Terminator, temp: Temp) -> bool {
 /// the Release is reached on EVERY path leaving the Retain — otherwise the
 /// Retain leaks on the paths that bypass the Release.
 struct PostDom {
-    /// `post_dom[b]` = the set of blocks that post-dominate `b` (including `b`).
-    post_dom: HashMap<BlockId, HashSet<BlockId>>,
-    /// `idom_map[b]` = the immediate post-dominator of `b` (the closest strict
-    /// post-dominator).  Absent for exit blocks (no strict post-dominator).
-    idom_map: HashMap<BlockId, BlockId>,
+    index: HashMap<BlockId, usize>,
+    /// Immediate post-dominator by block index; `NONE` for a block with no strict post-dominator.
+    idom: Vec<usize>,
+    /// Entry/exit stamps of a DFS over the post-dominator tree: `p` post-dominates `b` iff
+    /// `p`'s interval encloses `b`'s.
+    tin: Vec<u32>,
+    tout: Vec<u32>,
+    /// False for a block no exit is reachable from (an endless loop): every block is taken to
+    /// post-dominate it, as the dataflow formulation's greatest fixpoint gives.
+    reaches_exit: Vec<bool>,
+    ids: Vec<BlockId>,
 }
 
 impl PostDom {
-    fn compute(func: &LinFunction) -> Self {
-        let all: HashSet<BlockId> = func.blocks.iter().map(|b| b.id).collect();
-        let succs: HashMap<BlockId, Vec<BlockId>> = func
-            .blocks
-            .iter()
-            .map(|b| (b.id, terminator_successors(&b.terminator)))
-            .collect();
+    const NONE: usize = usize::MAX;
 
-        // Standard iterative post-dominator dataflow:
-        //   pdom[exit]  = {exit}
-        //   pdom[b]     = {b} ∪ (⋂ over successors s of pdom[s])
-        // Initialise every non-exit block's set to the full set so the
-        // intersection converges downward to a fixpoint.
-        let mut post_dom: HashMap<BlockId, HashSet<BlockId>> = HashMap::new();
-        for b in &func.blocks {
-            let s = terminator_successors(&b.terminator);
+    /// Cooper-Harvey-Kennedy over the reversed CFG, rooted at a virtual node that every exit
+    /// block (no successors) feeds. Near-linear in blocks plus edges.
+    fn compute(func: &LinFunction) -> Self {
+        let n = func.blocks.len();
+        let mut index: HashMap<BlockId, usize> = HashMap::with_capacity(n);
+        for (i, b) in func.blocks.iter().enumerate() {
+            index.entry(b.id).or_insert(i);
+        }
+        let root = n;
+        let mut succs: Vec<Vec<usize>> = Vec::with_capacity(n);
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for (i, b) in func.blocks.iter().enumerate() {
+            let mut s: Vec<usize> = terminator_successors(&b.terminator)
+                .iter()
+                .filter_map(|id| index.get(id).copied())
+                .collect();
             if s.is_empty() {
-                // Exit block: post-dominated only by itself.
-                let mut set = HashSet::new();
-                set.insert(b.id);
-                post_dom.insert(b.id, set);
+                s.push(root);
+            }
+            for &t in &s {
+                preds[t].push(i);
+            }
+            succs.push(s);
+        }
+
+        // Reverse-graph postorder from the virtual root (edges follow `preds`).
+        let mut order: Vec<usize> = Vec::with_capacity(n + 1);
+        let mut po = vec![Self::NONE; n + 1];
+        let mut visited = vec![false; n + 1];
+        let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+        visited[root] = true;
+        while let Some(&mut (node, ref mut next)) = stack.last_mut() {
+            if *next < preds[node].len() {
+                let m = preds[node][*next];
+                *next += 1;
+                if !visited[m] {
+                    visited[m] = true;
+                    stack.push((m, 0));
+                }
             } else {
-                post_dom.insert(b.id, all.clone());
+                po[node] = order.len();
+                order.push(node);
+                stack.pop();
             }
         }
 
+        let mut idom = vec![Self::NONE; n + 1];
+        idom[root] = root;
+        let intersect = |idom: &[usize], mut a: usize, mut b: usize| {
+            while a != b {
+                while po[a] < po[b] {
+                    a = idom[a];
+                }
+                while po[b] < po[a] {
+                    b = idom[b];
+                }
+            }
+            a
+        };
         let mut changed = true;
         while changed {
             changed = false;
-            for b in &func.blocks {
-                let s = &succs[&b.id];
-                if s.is_empty() {
-                    continue; // exit block: fixed at {b}
+            for &b in order.iter().rev() {
+                if b == root {
+                    continue;
                 }
-                // Intersection of successors' post-dom sets.
-                let mut inter: Option<HashSet<BlockId>> = None;
-                for succ in s {
-                    let Some(sd) = post_dom.get(succ) else { continue };
-                    inter = Some(match inter {
-                        None => sd.clone(),
-                        Some(acc) => acc.intersection(sd).copied().collect(),
-                    });
+                let mut new_idom = Self::NONE;
+                for &s in &succs[b] {
+                    if idom[s] == Self::NONE {
+                        continue;
+                    }
+                    new_idom = if new_idom == Self::NONE { s } else { intersect(&idom, s, new_idom) };
                 }
-                let mut new_set = inter.unwrap_or_default();
-                new_set.insert(b.id);
-                if new_set != post_dom[&b.id] {
-                    post_dom.insert(b.id, new_set);
+                if new_idom != idom[b] {
+                    idom[b] = new_idom;
                     changed = true;
                 }
             }
         }
 
-        // Derive the immediate post-dominator for each block.
-        // idom(b) = the strict post-dominator of b with the LARGEST post-dom set
-        // (i.e. the one closest to b in the post-dom tree, since nodes further from
-        // the exit have larger post-dom sets).
-        let mut idom_map: HashMap<BlockId, BlockId> = HashMap::new();
-        for b in &func.blocks {
-            let best = post_dom[&b.id]
-                .iter()
-                .filter(|&&p| p != b.id)
-                .max_by_key(|&&p| post_dom.get(&p).map(|s| s.len()).unwrap_or(0))
-                .copied();
-            if let Some(p) = best {
-                idom_map.insert(b.id, p);
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+        for b in 0..n {
+            if visited[b] {
+                children[idom[b]].push(b);
+            }
+        }
+        let mut tin = vec![0u32; n + 1];
+        let mut tout = vec![0u32; n + 1];
+        let mut clock = 0u32;
+        let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+        tin[root] = clock;
+        while let Some(&mut (node, ref mut next)) = stack.last_mut() {
+            if *next < children[node].len() {
+                let c = children[node][*next];
+                *next += 1;
+                clock += 1;
+                tin[c] = clock;
+                stack.push((c, 0));
+            } else {
+                clock += 1;
+                tout[node] = clock;
+                stack.pop();
             }
         }
 
-        PostDom { post_dom, idom_map }
+        let idom_out = (0..n).map(|b| if visited[b] && idom[b] != root { idom[b] } else { Self::NONE }).collect();
+        PostDom {
+            index,
+            idom: idom_out,
+            tin: tin[..n].to_vec(),
+            tout: tout[..n].to_vec(),
+            reaches_exit: visited[..n].to_vec(),
+            ids: func.blocks.iter().map(|b| b.id).collect(),
+        }
     }
 
     /// True if `p` post-dominates `b` (every path from `b` to an exit goes
-    /// through `p`). When `b` has no recorded post-dom set (unreachable), this
-    /// returns false — we never elide on the basis of unreachable info.
+    /// through `p`). An unknown `b` returns false: we never elide on the basis of
+    /// unreachable info.
     fn post_dominates(&self, p: BlockId, b: BlockId) -> bool {
-        self.post_dom.get(&b).map(|set| set.contains(&p)).unwrap_or(false)
+        let Some(&bi) = self.index.get(&b) else { return false };
+        if !self.reaches_exit[bi] {
+            return true;
+        }
+        let Some(&pi) = self.index.get(&p) else { return false };
+        self.reaches_exit[pi] && self.tin[pi] <= self.tin[bi] && self.tout[bi] <= self.tout[pi]
     }
 
     /// Returns the immediate post-dominator of `b`, or `None` for exit blocks.
     fn idom(&self, b: BlockId) -> Option<BlockId> {
-        self.idom_map.get(&b).copied()
+        let bi = *self.index.get(&b)?;
+        match self.idom[bi] {
+            Self::NONE => None,
+            p => Some(self.ids[p]),
+        }
     }
 }
 
@@ -1320,7 +1385,7 @@ fn alias_roots(func: &LinFunction) -> HashMap<Temp, Temp> {
     keys.into_iter().map(|t| (t, find(&mut p, t))).collect()
 }
 
-fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
+fn elide_clonebox_reads_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
     let roots = alias_roots(func);
     let aliased = aliased_temps(func);
     let succs: Vec<Vec<usize>> = {
@@ -1334,7 +1399,6 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
     let mut elided_srcs: HashSet<Temp> = HashSet::new();
     // Compute liveness and post-dominators once.
     let liveness = Liveness::compute(func);
-    let postdom = PostDom::compute(func);
     let block_index: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
 
     let mut elisions: Vec<CloneBoxElision> = Vec::new();
@@ -1365,7 +1429,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
                 clone_instr_idx,
                 func,
                 &block_index,
-                &postdom,
+                postdom,
                 conv_map,
                 named_conv_map,
             );
@@ -1522,20 +1586,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
     }
 
     // Remove in descending order per block.
-    for block_idx in 0..func.blocks.len() {
-        let mut remove_here: Vec<usize> = to_remove
-            .iter()
-            .filter(|(b, _)| *b == block_idx)
-            .map(|(_, i)| *i)
-            .collect();
-        remove_here.sort_unstable_by(|a, b| b.cmp(a));
-        for idx in remove_here {
-            func.blocks[block_idx].instructions.remove(idx);
-            if idx < func.blocks[block_idx].instr_spans.len() {
-                func.blocks[block_idx].instr_spans.remove(idx);
-            }
-        }
-    }
+    remove_marked(func, &to_remove);
 }
 
 /// Returns true for union-typed CloneBox — the case where a fresh box is
@@ -1591,9 +1642,8 @@ struct FieldGetElision {
     release_instr_idx: usize,
 }
 
-fn elide_fieldget_retain_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
+fn elide_fieldget_retain_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
     let liveness = Liveness::compute(func);
-    let postdom = PostDom::compute(func);
     let block_index: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
 
     let mut elisions: Vec<FieldGetElision> = Vec::new();
@@ -1631,7 +1681,7 @@ fn elide_fieldget_retain_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, V
                 retain_instr_idx, // scan from retain_instr_idx+1
                 func,
                 &block_index,
-                &postdom,
+                postdom,
                 conv_map,
                 named_conv_map,
             );
@@ -1744,20 +1794,7 @@ fn elide_fieldget_retain_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, V
     }
 
     // Remove in descending order per block (same pattern as other passes).
-    for block_idx in 0..func.blocks.len() {
-        let mut remove_here: Vec<usize> = to_remove
-            .iter()
-            .filter(|(b, _)| *b == block_idx)
-            .map(|(_, i)| *i)
-            .collect();
-        remove_here.sort_unstable_by(|a, b| b.cmp(a));
-        for idx in remove_here {
-            func.blocks[block_idx].instructions.remove(idx);
-            if idx < func.blocks[block_idx].instr_spans.len() {
-                func.blocks[block_idx].instr_spans.remove(idx);
-            }
-        }
-    }
+    remove_marked(func, &to_remove);
 }
 
 /// Returns true if `instr` uses `temp` in any position (use, def, or otherwise).
@@ -3195,7 +3232,8 @@ mod tests {
         let conv_map = HashMap::new();
         let named_conv_map = HashMap::new();
         let mut func = make_clonebox_fn(FuncId(0), instrs);
-        elide_clonebox_reads_fn(&mut func, &conv_map, &named_conv_map);
+        let postdom = PostDom::compute(&func);
+        elide_clonebox_reads_fn(&mut func, &postdom, &conv_map, &named_conv_map);
         // The CloneBox (Str-typed) must survive the CloneBox-read pass.
         assert_eq!(count_clonebox(&func, Temp(1)), 1, "Non-union CloneBox must not be touched by clonebox-read pass");
     }

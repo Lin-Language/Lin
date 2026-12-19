@@ -4153,3 +4153,393 @@ print("${src[0]["name"]} ${dd[0]["name"]}")"#;
         assert_eq!(out, expected);
     }
 }
+
+/// Every flat scalar element type with the literal suffix that spells a value of it.
+const FLAT_SCALAR_TYPES: [(&str, &str, bool); 10] = [
+    ("Int8", "i8", false),
+    ("UInt8", "u8", false),
+    ("Int16", "i16", false),
+    ("UInt16", "u16", false),
+    ("Int32", "i32", false),
+    ("UInt32", "u32", false),
+    ("Int64", "i64", false),
+    ("UInt64", "u64", false),
+    ("Float32", "f32", true),
+    ("Float64", "f64", true),
+];
+
+fn flat_lit(n: u32, suffix: &str, float: bool) -> String {
+    if float { format!("{n}.0{suffix}") } else { format!("{n}{suffix}") }
+}
+
+/// Every element load and store of a flat scalar array carries a TBAA element tag, and the header
+/// (`len`, `data`) loads carry a different one, so a store through the data pointer cannot make LLVM
+/// reload the header.
+#[test]
+fn test_flat_scalar_element_accesses_are_tbaa_tagged() {
+    for (ty, sfx, float) in FLAT_SCALAR_TYPES {
+        let (one, two) = (flat_lit(1, sfx, float), flat_lit(2, sfx, float));
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\n\
+             val f = (a: {ty}[], i: Int32): {ty} =>\n\
+             \x20 a[i] = a[i] + a[1]\n\
+             \x20 return a[i]\n\
+             print(toString(f([{one}, {two}], 0)))\n"
+        );
+        let ll = emit_unoptimised_ir(&src, "tbaa_elem", &[]);
+        let gets: Vec<&str> = ll.lines().filter(|l| l.contains("= load") && l.contains("%flat_elem_p")).collect();
+        assert!(!gets.is_empty(), "{ty}: no flat element load in the IR:\n{ll}");
+        for l in &gets {
+            assert!(l.contains("!tbaa"), "{ty}: untagged element load: {l}");
+        }
+        let stores: Vec<&str> = ll.lines().filter(|l| l.trim_start().starts_with("store") && l.contains("%fset_elem_p")).collect();
+        assert!(!stores.is_empty(), "{ty}: no flat element store in the IR:\n{ll}");
+        for l in &stores {
+            assert!(l.contains("!tbaa"), "{ty}: untagged element store: {l}");
+        }
+        let elem_tags: std::collections::HashSet<&str> = gets.iter().chain(stores.iter())
+            .filter_map(|l| l.rsplit("!tbaa ").next()).collect();
+        let hdr: Vec<&str> = ll.lines().filter(|l| l.contains("= load") && (l.contains("%flat_len_p") || l.contains("%flat_data_pp")))
+            .filter_map(|l| l.rsplit("!tbaa ").next()).collect();
+        assert!(!hdr.is_empty(), "{ty}: no header load in the IR");
+        assert_eq!(elem_tags.len(), 1, "{ty}: element accesses disagree on the tag: {elem_tags:?}");
+        assert!(hdr.iter().all(|t| !elem_tags.contains(t)), "{ty}: header and element share a TBAA tag");
+    }
+}
+
+/// Signed and unsigned element types of one width share storage, so they share a TBAA class; types of
+/// different width or int-vs-float kind do not.
+#[test]
+fn test_flat_scalar_tbaa_classes_follow_storage() {
+    let tag_of = |ty: &str, sfx: &str, float: bool| {
+        let (one, two) = (flat_lit(1, sfx, float), flat_lit(2, sfx, float));
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\n\
+             val f = (a: {ty}[], i: Int32): {ty} =>\n\
+             \x20 a[i] = a[1]\n\
+             \x20 return a[i]\n\
+             print(toString(f([{one}, {two}], 0)))\n"
+        );
+        let ll = emit_unoptimised_ir(&src, "tbaa_class", &[]);
+        let line = ll.lines().find(|l| l.contains("= load") && l.contains("%flat_elem_p")).expect("element load");
+        let id = line.rsplit("!tbaa !").next().unwrap().trim().to_string();
+        let def = ll.lines().find(|l| l.starts_with(&format!("!{id} = "))).expect("tag node").to_string();
+        let ty_id: String = def.split("= !{!").nth(1).unwrap().chars().take_while(|c| c.is_ascii_digit()).collect();
+        ll.lines().find(|l| l.starts_with(&format!("!{ty_id} = "))).expect("type node").to_string()
+    };
+    assert_eq!(tag_of("Int32", "i32", false), tag_of("UInt32", "u32", false));
+    assert_eq!(tag_of("Int8", "i8", false), tag_of("UInt8", "u8", false));
+    assert_ne!(tag_of("Int32", "i32", false), tag_of("Float32", "f32", true));
+    assert_ne!(tag_of("Int64", "i64", false), tag_of("Float64", "f64", true));
+    assert_ne!(tag_of("Int16", "i16", false), tag_of("Int32", "i32", false));
+}
+
+/// Growing an array inside a loop that reads and writes its elements, and passing one array as both
+/// arguments of a function that reads one and writes the other, must behave as the sequential program
+/// says for every flat scalar type.
+#[test]
+fn test_flat_scalar_grow_and_alias_in_loop_for_every_type() {
+    for (ty, sfx, float) in FLAT_SCALAR_TYPES {
+        let l = |n| flat_lit(n, sfx, float);
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ push, length }} from "std/array"
+import {{ range, for }} from "std/iter"
+val grow = (): Boolean =>
+  val xs: {ty}[] = [{l1}, {l2}]
+  range(0, 40).for(i =>
+    push(xs, {l1})
+    xs[0] = xs[0] + xs[length(xs) - 1]
+    xs[1] = xs[1] + xs[0] - xs[0]
+  )
+  return xs[0] == {l41} && xs[1] == {l2} && length(xs) == 42
+val fold = (p: {ty}[], q: {ty}[]): Null =>
+  range(0, length(p)).for(i => p[i] = p[i] + q[length(q) - 1 - i])
+val alias = (): Boolean =>
+  val a: {ty}[] = [{l1}, {l2}, {l3}, {l4}]
+  fold(a, a)
+  return a[0] == {l5} && a[1] == {l5} && a[2] == {l8} && a[3] == {l9}
+val distinct = (): Boolean =>
+  val a: {ty}[] = [{l1}, {l2}, {l3}, {l4}]
+  val b: {ty}[] = [{l1}, {l2}, {l3}, {l4}]
+  fold(a, b)
+  return a[0] == {l5} && a[1] == {l5} && a[2] == {l5} && a[3] == {l5}
+print(toString(grow()))
+print(toString(alias()))
+print(toString(distinct()))
+"#,
+            l1 = l(1), l2 = l(2), l3 = l(3), l4 = l(4), l5 = l(5), l8 = l(8), l9 = l(9), l41 = l(41),
+        );
+        assert_eq!(run(&src), vec!["true", "true", "true"], "{ty}");
+    }
+}
+
+/// A fault part-way through a loop that updates several flat arrays happens at the same index with the
+/// same message, and every earlier write is visible, for every flat scalar type.
+#[test]
+fn test_flat_scalar_fault_mid_loop_keeps_earlier_writes() {
+    for (ty, sfx, float) in FLAT_SCALAR_TYPES {
+        let l = |n| flat_lit(n, sfx, float);
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, for }} from "std/iter"
+val a: {ty}[] = [{l1}, {l1}, {l1}, {l1}, {l1}, {l1}]
+val b: {ty}[] = [{l2}, {l2}, {l2}]
+range(0, 6).for(i =>
+  a[i] = a[i] + b[i]
+  print("${{i}} ${{toString(a[i] == {l3})}}")
+)
+"#,
+            l1 = l(1), l2 = l(2), l3 = l(3),
+        );
+        let stdout = run_failing_binary_stdout(&src);
+        assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["0 true", "1 true", "2 true"], "{ty}");
+        assert_fault_at(&run_failing_binary(&src), 7, 18, "array index 3 out of bounds (len 3)");
+    }
+}
+
+fn assert_all_backends(src: &str, expected: &[&str]) {
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// An `[]` branch joined with a non-array branch must keep its array: the merge is a union (or AnyVal),
+// not the other branch's type.
+#[test]
+fn test_empty_array_branch_joined_with_scalar_or_record_as_anyval() {
+    let src = r##"import { print } from "std/io"
+val f = (c: Boolean): AnyVal => if c then 1 else []
+val g = (c: Boolean): AnyVal => if c then [] else { "n": 1 }
+print("${f(true)} ${f(false)}")
+print("${g(true)} ${g(false)}")
+"##;
+    assert_all_backends(src, &["1 []", "[] {\"n\": 1}"]);
+}
+
+#[test]
+fn test_empty_array_in_every_anyval_position() {
+    let src = r##"import { print } from "std/io"
+val m = (k: Int32): AnyVal =>
+  match k
+    is 1 => []
+    is 2 => 7
+    is 3 => "s"
+    else => { "a": [] }
+val nested = (a: Boolean, b: Boolean): AnyVal =>
+  if a then (if b then [] else 1) else (if b then "x" else [])
+val coal = (x: AnyVal): AnyVal => x ?? []
+val ints = (c: Boolean): AnyVal => if c then [1, 2] else []
+val strs = (c: Boolean): AnyVal => if c then ["a", "b"] else []
+val u = (c: Boolean): Int32[] | Null => if c then [] else null
+val u2 = (c: Boolean): Int32[] | String => if c then [] else "q"
+val ident = (x: AnyVal): AnyVal => x
+val v1: AnyVal = if true then [] else 3
+var v2: AnyVal = if false then [] else 3
+v2 = if true then [] else { "k": 1 }
+print("${m(1)} ${m(2)} ${m(3)} ${m(4)}")
+print("${nested(true, true)} ${nested(true, false)} ${nested(false, true)} ${nested(false, false)}")
+print("${coal(null)} ${coal(5)}")
+print("${ints(true)} ${ints(false)} ${strs(true)} ${strs(false)}")
+print("${u(true)} ${u(false)} ${u2(true)} ${u2(false)}")
+print("${v1} ${v2}")
+print("${ident(if true then [] else 1)} ${ident(if false then [] else 1)}")
+val o: AnyVal = { "f": if true then [] else 1, "g": [if false then [] else 2] }
+print("${o}")
+val arr: AnyVal[] = [if true then [] else 1, if false then [] else "z"]
+print("${arr}")
+"##;
+    assert_all_backends(
+        src,
+        &[
+            "[] 7 s {\"a\": []}",
+            "[] 1 x []",
+            "[] 5",
+            "[1, 2] [] [\"a\", \"b\"] []",
+            "[] null [] q",
+            "[] []",
+            "[] 1",
+            "{\"f\": [], \"g\": [2]}",
+            "[[], \"z\"]",
+        ],
+    );
+}
+
+#[test]
+fn test_empty_array_joined_value_is_mutable_afterwards() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+val pick = (c: Boolean, xs: String[]): String[] => if c then [] else xs
+val a = pick(true, ["q"])
+push(a, "x")
+print("${a}")
+val b = if false then [] else [1, 2, 3]
+push(b, 4)
+print("${b}")
+val c: AnyVal[] = if true then [] else [1]
+push(c, "s")
+push(c, 2)
+c[0] = { "k": [] }
+print("${c}")
+var d: AnyVal = if true then [] else 0
+d = if false then [] else "str"
+print("${d}")
+val e = (k: Int32): Float64[] | Null =>
+  match k
+    is 1 => []
+    is 2 => null
+    else => [1.5]
+print("${e(1)} ${e(2)} ${e(3)}")
+val g = (): AnyVal =>
+  val t = if true then [] else "z"
+  return t
+print("${g()}")
+"##;
+    assert_all_backends(
+        src,
+        &["[\"x\"]", "[1, 2, 3, 4]", "[{\"k\": []}, 2]", "str", "[] null [1.5]", "[]"],
+    );
+}
+
+#[test]
+fn test_empty_array_joined_with_scalar_array_is_flat_after_if() {
+    let out = run(r##"import { print } from "std/io"
+import { push, set, length } from "std/array"
+import { map } from "std/iter"
+val c = true
+val y = if c then [] else [1, 2]
+y.push(8)
+print("${y}")
+val e = (q: Boolean) => if q then [] else [1, 2]
+val z = e(true)
+z.push(9)
+z.set(0, 7)
+print("${z} ${z[0]} ${z.length} ${z.map(x => x + 1)}")
+val f = (q: Boolean) => if q then [] else [1.5, 2.5]
+val w = f(true)
+w.push(2.5)
+print("${w}")
+val b = (q: Boolean) => if q then [] else [true]
+val bb = b(true)
+bb.push(false)
+print("${bb}")
+val s = (q: Boolean) => if q then [] else ["a"]
+val ss = s(true)
+ss.push("b")
+print("${ss}")
+"##);
+    assert_eq!(out, vec!["[8]", "[7] 7 1 [8]", "[2.5]", "[false]", "[\"b\"]"]);
+}
+
+#[test]
+fn test_empty_array_joined_with_scalar_array_is_flat_after_match_and_coalesce() {
+    let out = run(r##"import { print } from "std/io"
+import { push } from "std/array"
+val m = (q: Boolean, xs: UInt8[]) =>
+  match q
+    is true => []
+    else => xs
+val a = m(true, [1, 2])
+a.push(200)
+print("${a}")
+val n = (q: Boolean, xs: Int64[]) => (if q then null else xs) ?? []
+val b = n(true, [1])
+b.push(5)
+print("${b}")
+val k = (q: Boolean, u: Boolean, xs: Float64[]) => if q then [] else if u then xs else []
+val d = k(false, false, [1.5])
+d.push(0.25)
+print("${d}")
+val nested = (q: Boolean, u: Boolean, xs: Int16[]) => if q then (if u then [] else xs) else []
+val g = nested(true, true, [3])
+g.push(4)
+print("${g}")
+val h = (q: Boolean, xs: Int32[]) =>
+  if q then
+    val t = 1
+    []
+  else xs
+val i = h(true, [1])
+i.push(6)
+print("${i}")
+"##);
+    assert_eq!(out, vec!["[200]", "[5]", "[0.25]", "[4]", "[6]"]);
+}
+
+#[test]
+fn test_empty_array_joined_with_scalar_array_across_thread_and_field() {
+    let out = run(r##"import { print } from "std/io"
+import { push } from "std/array"
+import { async, await } from "std/async"
+val mk = (q: Boolean, xs: Int32[]) => if q then [] else xs
+val p = async(() => mk(true, [1, 2]))
+val r = await(p)
+if r is Error then
+  print("err")
+else
+  r.push(8)
+  print("${r}")
+val o = (q: Boolean) => {"a": if q then [] else [1, 2]}
+val x = o(true)["a"]
+x.push(9)
+print("${x}")
+"##);
+    assert_eq!(out, vec!["[8]", "[9]"]);
+}
+
+#[test]
+fn test_empty_array_inside_joined_object_is_flat() {
+    let out = run(r##"import { print } from "std/io"
+import { push } from "std/array"
+val f = (c: Boolean) =>
+  val o = if c then { "a": [] } else { "a": [1, 2] }
+  o["a"].push(8)
+  print("${o["a"]}")
+f(true)
+val g = (c: Boolean) =>
+  val o = if c then { "a": { "b": [] }, "l": [{ "x": 1 }] } else { "a": { "b": [1.5] }, "l": [] }
+  o["a"]["b"].push(2.5)
+  print("${o["a"]["b"]}")
+g(true)
+val h = (c: Boolean, xs: Int32[]) => [...(if c then [] else xs), 1]
+print("${h(true, [5])}")
+"##);
+    assert_eq!(out, vec!["[8]", "[2.5]", "[1]"]);
+}
+
+#[test]
+fn test_empty_array_from_unannotated_call_joined_with_typed_array_is_rejected() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { push } from "std/array"
+val mk = () => []
+val f = (c: Boolean) =>
+  val y = if c then mk() else [1, 2]
+  y.push(8)
+  print("${y}")
+f(true)
+"#);
+    assert!(
+        err.contains("cannot infer the element type of this empty array"),
+        "expected the empty-array annotation error, got: {err}"
+    );
+}
+
+#[test]
+fn test_empty_array_from_annotated_call_joined_with_typed_array_is_flat() {
+    let out = run(r##"import { print } from "std/io"
+import { push, length } from "std/array"
+val mk = (): Int32[] => []
+val f = (c: Boolean) =>
+  val y = if c then mk() else [1, 2]
+  y.push(8)
+  print("${y}")
+f(true)
+val cb = (xs: Int32[]) => xs.length
+print("${cb([])}")
+"##);
+    assert_eq!(out, vec!["[8]", "0"]);
+}

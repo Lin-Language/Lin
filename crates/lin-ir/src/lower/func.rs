@@ -11,7 +11,7 @@ use super::*;
 /// An anonymous function declared to return `String` returns the owned `LinString*` itself, like a
 /// named function, instead of through the uniform boxed (`TypeVar`) return: its typed closure entry
 /// is then the body, and the boxed wrapper boxes the string for runtime callers.
-fn returns_raw_string(ret_type: &Type) -> bool {
+pub(crate) fn returns_raw_string(ret_type: &Type) -> bool {
     matches!(ret_type, Type::Str)
 }
 
@@ -311,6 +311,7 @@ pub(crate) fn lower_function_expr_with_id(
     ctx: &mut LowerCtx,
 ) -> Temp {
     let self_slot = ctx.pending_self_slot.take();
+    let group = ctx.pending_group.take();
     // A capture-free local function `val` is only called by name (see `local_direct_fns`) or through the closure
     // wrapper, which boxes a typed return: it keeps its declared return like a top-level function.
     let typed_local_ret = if forced_ret.is_none()
@@ -335,7 +336,7 @@ pub(crate) fn lower_function_expr_with_id(
     let body = retagged_body.as_ref().unwrap_or(body);
     let collapsed_body = super::coerce::collapse_alias_union_tail(body, ret_type);
     let body = collapsed_body.as_ref().unwrap_or(body);
-    let fid = forced_fid.unwrap_or_else(|| ctx.alloc_func_id());
+    let fid = group.as_ref().map(|g| g.1).or(forced_fid).unwrap_or_else(|| ctx.alloc_func_id());
 
     // Build param temps for the inner function.
     let mut inner_param_count = 0u32;
@@ -387,12 +388,25 @@ pub(crate) fn lower_function_expr_with_id(
         diverged_blocks: std::collections::HashSet::new(),
         cell_slots: HashMap::new(),
         created_cells: Vec::new(),
+        group: group.as_ref().map(|g| g.0.clone()),
+        group_calls: HashMap::new(),
         nonneg_range_ivs: std::collections::HashSet::new(),
         local_fn_exprs: HashMap::new(),
         local_direct_fns: builder.local_direct_fns.clone(),
         self_call: None,
         ret_exits: Vec::new(),
     };
+
+    if let Some((g, _)) = &group {
+        for m in &g.members {
+            if Some(m.slot) != self_slot {
+                inner_builder.group_calls.insert(
+                    m.slot,
+                    super::SelfCall { slot: m.slot, fid: m.fid, is_closure: !g.captures.is_empty(), params: m.params.clone(), ret: m.ret.clone() },
+                );
+            }
+        }
+    }
 
     // Add entry block. Tag it with the function body's span so coverage records a
     // region covering the whole function body (the most important coverage region).
@@ -821,6 +835,42 @@ pub(crate) fn lower_function_expr_with_id(
     //     the shared box); `lin_closure_release` frees that owned box.
     // Scalars need no ownership. This is the store-side discipline of `rc_insert`, applied to the
     // closure env.
+    let (capture_temps, capture_kinds) = build_capture_env(captures, body.span(), builder, ctx);
+
+    if let Some(slot) = self_slot {
+        if !is_closure && params.iter().all(|p| p.default.is_none()) {
+            builder.local_direct_fns.insert(
+                slot,
+                super::SelfCall { slot, fid, is_closure: false, params: params.iter().map(|p| p.ty.clone()).collect(), ret: effective_ret_pre.clone() },
+            );
+        }
+    }
+
+    let closure_ty = Type::Function {
+        params: params.iter().map(|p| p.ty.clone()).collect(),
+        ret: Box::new(ret_type.clone()),
+        required: params.iter().filter(|p| p.default.is_none()).count(),
+        lset: lin_check::types::LambdaSet::Top,
+        opaque: false,
+    };
+    let dst = builder.alloc_temp(closure_ty.clone());
+    builder.emit(Instruction::MakeClosure {
+        dst,
+        func: fid,
+        captures: capture_temps,
+        capture_kinds,
+        ret_ty: closure_ty.clone(),
+    });
+    dst
+}
+
+/// The env words and release kinds for a closure over `captures`, read from `builder`'s slots.
+fn build_capture_env(
+    captures: &[Capture],
+    span: lin_common::Span,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> (Vec<Temp>, Vec<CaptureRelease>) {
     let mut capture_temps: Vec<Temp> = Vec::with_capacity(captures.len());
     let mut capture_kinds: Vec<CaptureRelease> = Vec::with_capacity(captures.len());
     for cap in captures {
@@ -833,7 +883,12 @@ pub(crate) fn lower_function_expr_with_id(
         } else {
             cap
         };
-        let base = builder.slots.get(&cap.outer_slot).copied().unwrap_or_else(|| {
+        let base = builder
+            .slots
+            .get(&cap.outer_slot)
+            .copied()
+            .or_else(|| materialize_group_member(cap.outer_slot, builder, ctx))
+            .unwrap_or_else(|| {
             // A packed-array-element VIEW (`val r = arr[i]`) is VIRTUAL — no materialized slot
             // (reads re-emit a const-offset field load), so the slot lookup above MISSES. Capturing
             // it would otherwise allocate an UNINITIALIZED temp → `r` reads as null inside the
@@ -871,7 +926,7 @@ pub(crate) fn lower_function_expr_with_id(
                     && is_union_ty(&stored)
                     && !is_union_ty(&cap.ty) =>
             {
-                let read = TypedExpr::LocalGet { slot: cap.outer_slot, ty: cap.ty.clone(), span: body.span() };
+                let read = TypedExpr::LocalGet { slot: cap.outer_slot, ty: cap.ty.clone(), span: span };
                 lower_expr(&read, builder, ctx)
             }
             _ => base,
@@ -944,32 +999,24 @@ pub(crate) fn lower_function_expr_with_id(
             });
         }
     }
+    (capture_temps, capture_kinds)
+}
 
-    if let Some(slot) = self_slot {
-        if !is_closure && params.iter().all(|p| p.default.is_none()) {
-            builder.local_direct_fns.insert(
-                slot,
-                super::SelfCall { slot, fid, is_closure: false, params: params.iter().map(|p| p.ty.clone()).collect(), ret: effective_ret_pre.clone() },
-            );
-        }
-    }
-
-    let closure_ty = Type::Function {
-        params: params.iter().map(|p| p.ty.clone()).collect(),
-        ret: Box::new(ret_type.clone()),
-        required: params.iter().filter(|p| p.default.is_none()).count(),
-        lset: lin_check::types::LambdaSet::Top,
-        opaque: false,
-    };
-    let dst = builder.alloc_temp(closure_ty.clone());
+/// A closure value for a sibling of the group the function being built belongs to: the sibling
+/// shares this function's env layout, so it is built over the captures this function holds.
+pub(crate) fn materialize_group_member(slot: usize, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<Temp> {
+    let group = builder.group.clone()?;
+    let member = group.members.iter().find(|m| m.slot == slot)?;
+    let (captures, capture_kinds) = build_capture_env(&group.captures, lin_common::Span::dummy(), builder, ctx);
+    let dst = builder.alloc_temp(member.closure_ty.clone());
     builder.emit(Instruction::MakeClosure {
         dst,
-        func: fid,
-        captures: capture_temps,
+        func: member.fid,
+        captures,
         capture_kinds,
-        ret_ty: closure_ty.clone(),
+        ret_ty: member.closure_ty.clone(),
     });
-    dst
+    Some(dst)
 }
 
 // -------------------------------------------------------------------------
@@ -1085,59 +1132,16 @@ pub(crate) fn stmt_reassigns_slot(stmt: &TypedStmt, slot: usize) -> bool {
 
 pub(crate) fn expr_reassigns_slot(expr: &TypedExpr, slot: usize) -> bool {
     match expr {
-        TypedExpr::LocalSet { slot: s, value, .. } => *s == slot || expr_reassigns_slot(value, slot),
+        TypedExpr::LocalSet { slot: s, .. } if *s == slot => true,
         // A nested function body has its OWN slot namespace; a reassignment of the SAME outer
         // slot inside it is a captured-`var` mutation handled through the cell, not a plain-SSA
         // rebind of the enclosing block's slot — so do not recurse into nested functions here.
         TypedExpr::Function { .. } => false,
-        TypedExpr::Block { stmts, expr, .. } => {
-            stmts.iter().any(|s| stmt_reassigns_slot(s, slot)) || expr_reassigns_slot(expr, slot)
+        _ => {
+            let mut found = false;
+            crate::monomorphize::for_each_child(expr, &mut |c| found = found || expr_reassigns_slot(c, slot));
+            found
         }
-        TypedExpr::If { cond, then_br, else_br, .. } => {
-            expr_reassigns_slot(cond, slot)
-                || expr_reassigns_slot(then_br, slot)
-                || expr_reassigns_slot(else_br, slot)
-        }
-        TypedExpr::Match { scrutinee, arms, .. } => {
-            expr_reassigns_slot(scrutinee, slot)
-                || arms.iter().any(|arm| {
-                    arm.guard.as_ref().is_some_and(|g| expr_reassigns_slot(g, slot))
-                        || expr_reassigns_slot(&arm.body, slot)
-                })
-        }
-        TypedExpr::Call { func, args, .. } => {
-            expr_reassigns_slot(func, slot) || args.iter().any(|a| expr_reassigns_slot(a, slot))
-        }
-        TypedExpr::BinaryOp { left, right, .. } => {
-            expr_reassigns_slot(left, slot) || expr_reassigns_slot(right, slot)
-        }
-        TypedExpr::UnaryOp { operand, .. } => expr_reassigns_slot(operand, slot),
-        TypedExpr::Coerce { expr, .. } => expr_reassigns_slot(expr, slot),
-        TypedExpr::MakeArray { elements, .. } => elements.iter().any(|e| expr_reassigns_slot(e, slot)),
-        TypedExpr::MakeObject { fields, spreads, computed_fields, .. } => {
-            fields.iter().any(|(_, v)| expr_reassigns_slot(v, slot))
-                || spreads.iter().any(|s| expr_reassigns_slot(s, slot))
-                || computed_fields.iter().any(|(k, v)| expr_reassigns_slot(k, slot) || expr_reassigns_slot(v, slot))
-        }
-        TypedExpr::Index { object, key, .. } => {
-            expr_reassigns_slot(object, slot) || expr_reassigns_slot(key, slot)
-        }
-        TypedExpr::IndexSet { object, key, value, .. } => {
-            expr_reassigns_slot(object, slot)
-                || expr_reassigns_slot(key, slot)
-                || expr_reassigns_slot(value, slot)
-        }
-        TypedExpr::FieldGet { object, .. } => expr_reassigns_slot(object, slot),
-        TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => expr_reassigns_slot(expr, slot),
-        TypedExpr::Return { value, .. } => expr_reassigns_slot(value, slot),
-        TypedExpr::StringInterp { parts, .. } => parts.iter().any(|p| {
-            if let TypedStringPart::Expr(e) = p {
-                expr_reassigns_slot(e, slot)
-            } else {
-                false
-            }
-        }),
-        _ => false,
     }
 }
 

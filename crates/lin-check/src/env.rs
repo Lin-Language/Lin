@@ -8,6 +8,8 @@ pub struct TypeEnv {
     pub type_decls: IndexMap<String, TypeDecl>,
     next_slot: usize,
     next_type_var: u32,
+    /// Undo log of narrowings widened in place (`widen_slot`): (scope index, name, previous binding).
+    widened: Vec<(usize, String, VarInfo)>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +80,7 @@ impl TypeEnv {
             type_decls: IndexMap::new(),
             next_slot: 0,
             next_type_var: 0,
+            widened: Vec::new(),
         }
     }
 
@@ -121,21 +124,75 @@ impl TypeEnv {
         self.scopes.last_mut().unwrap().bindings.insert(name, info);
     }
 
-    /// After assigning to a flow-narrowed `var`, install a counter-shadow in the **current**
-    /// (innermost) scope so subsequent lookups in the same block see the declared type rather
-    /// than the stale refinement. `slot`, `orig_mutable`, and `declared_ty` come from the
-    /// narrowed binding that `infer_assign` just found.
-    pub fn push_post_assign_shadow(&mut self, name: String, declared_ty: Type, slot: usize, orig_mutable: bool) {
-        let info = VarInfo {
-            slot,
-            ty: declared_ty,
-            mutable: orig_mutable,
-            narrowed_ty: None,
-            declared_ty: None,
-            def_span: None,
-            overloads: Vec::new(),
-        };
-        self.scopes.last_mut().unwrap().bindings.insert(name, info);
+    /// Widen every narrowing of the variable in `slot` back to its declared type, in every scope,
+    /// recording what changed so `end_branch` can undo it for a sibling branch.
+    pub fn widen_slot(&mut self, slot: usize) {
+        for (idx, scope) in self.scopes.iter_mut().enumerate() {
+            for (name, info) in scope.bindings.iter_mut() {
+                if info.slot != slot {
+                    continue;
+                }
+                let Some(declared) = info.declared_ty.clone() else { continue };
+                if info.ty == declared {
+                    continue;
+                }
+                self.widened.push((idx, name.clone(), info.clone()));
+                info.ty = declared;
+            }
+        }
+    }
+
+    pub fn widen_slots<'a>(&mut self, slots: impl IntoIterator<Item = &'a usize>) {
+        for s in slots {
+            self.widen_slot(*s);
+        }
+    }
+
+    /// Position in the undo log; pass to `end_branch` after checking a conditionally-run region.
+    pub fn flow_mark(&self) -> usize {
+        self.widened.len()
+    }
+
+    /// Finish a conditionally-run region (an `if`/`match` arm, the right side of `&&`/`||`/`??`)
+    /// entered when the scope stack had `depth` scopes: undo every widening it made so sibling
+    /// regions start from the same facts, and return the variables it widened that were narrowed
+    /// outside it, for the caller to widen at the join.
+    pub fn end_branch(&mut self, mark: usize, depth: usize) -> Vec<usize> {
+        let mut killed = Vec::new();
+        let entries: Vec<_> = self.widened.drain(mark..).collect();
+        for (idx, name, old) in entries.into_iter().rev() {
+            if idx < depth {
+                killed.push(old.slot);
+                if let Some(scope) = self.scopes.get_mut(idx) {
+                    scope.bindings.insert(name, old);
+                }
+            }
+        }
+        killed
+    }
+
+    /// Undo every widening since `mark` without reporting it.
+    pub fn undo_to(&mut self, mark: usize) {
+        let depth = self.scopes.len();
+        self.end_branch(mark, depth);
+    }
+
+    /// The narrowing shadows of mutable variables currently in scope: (name, slot).
+    pub fn narrowed_vars(&self) -> Vec<(String, usize)> {
+        let mut out: Vec<(String, usize)> = Vec::new();
+        for scope in &self.scopes {
+            for (name, info) in &scope.bindings {
+                if info.mutable && info.declared_ty.as_ref().is_some_and(|d| *d != info.ty) && !out.iter().any(|(_, s)| *s == info.slot) {
+                    out.push((name.clone(), info.slot));
+                }
+            }
+        }
+        out
+    }
+
+    /// Scope index of the declaration (not a narrowing shadow) of the variable in `slot`.
+    pub fn decl_depth(&self, slot: usize) -> Option<usize> {
+        self.scopes.iter().position(|sc| sc.bindings.values().any(|i| i.slot == slot && i.declared_ty.is_none()))
     }
 
     pub fn define_at(&mut self, name: String, ty: Type, mutable: bool, def_span: Option<Span>) -> usize {

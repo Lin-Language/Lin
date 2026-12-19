@@ -183,6 +183,19 @@ two such arrays are distinct objects. Entry module only; `lin-ir/src/static_arra
 names the use that kept an array on the heap, `LIN_NO_STATIC_ARRAY=1` turns it off (#961). Alone it moves nbody
 1278 -> 1210 ms; the unroll hint below is what realises the gain (nbody 1418 -> 832 ms, Rust 821 ms).
 
+**Header hoisting.** Element loads and stores carry a TBAA tag per storage class (`ElemClass`: 1, 2, 4 and 8
+byte integers, `Float32`, `Float64`; signed and unsigned of one width share a class) that is disjoint from the
+header tag, so a store to an element cannot make LLVM reload `len` or `data`. Every flat scalar type must have a
+class (a debug assertion and a unit test enforce it); an untagged element store
+makes a loop reload the header on every iteration. Tags alone do not hoist the loads of a
+second or later access in a loop body, which sit behind the earlier bounds checks and are not speculatable. The
+call that allocates a flat array therefore carries `nonnull dereferenceable(32) align(8)` (a call-site fact, not an
+allocator attribute: the array is live at every access), LICM hoists `len` and `data`, IRCE then removes the
+bounds checks and the loop vectorises. Struct-of-arrays update of six `Float32[]` (`particles soa`, load average
+about 10, medians of 7): 4096 x 48828 frames 601 -> 32 ms, 1M x 200 frames 599 -> 47 ms (Rust with `target-cpu=native`: 51 and 69 ms).
+A two-array `Float32[]` update loop (300k passes over 4096 elements) went 608 -> 28 ms, and the same loop over
+`Float64[]` 504 -> 96 ms.
+
 #### Packed records
 
 A record is a packed struct `[u32 rc | u32 size | heap_desc | named_desc | fields…]`: scalars inline at
@@ -210,6 +223,11 @@ The columnar (0xFC) layout and the compile-time decision to build 0xFE arrays we
 any benchmark (programs build arrays store-then-push), the compile-time inline flag gave arrays value
 semantics contrary to the spec, and every array consumer carried an arm for each. Columnar may return as an
 explicit opt-in; inline arrays of immutable records were re-measured since and parked (§3).
+
+For large, mutable `R[]` data the big loss comes when the traversal order differs from the allocation order: a
+shuffle makes an in-place pass over 1M particles about 9x slower, and Rust's `Vec<Box<Particle>>` about 8x, so the
+cliff is pointer chasing, not a Lin cost. Inline records are faster even in allocation order (numbers and the
+struct-of-arrays alternative: § Writing fast Lin; `benchmarks/compare/particles/`).
 
 #### Sum nodes
 
@@ -793,3 +811,24 @@ wall-clock ms (lower is faster), all languages agreed on every `RESULT`:
 7. **`frozen()` load-once data**: reads stop counting and record arrays repack inline. Frozen values are
    never freed. Use `Shared<T>` only for state that threads genuinely mutate.
 8. **Break reference cycles** by nulling a field; there is no cycle collector.
+9. **For hot numeric loops over many mutable records, consider one scalar array per field** (struct of
+   arrays). Scalar-array loops vectorise and never chase pointers; each element of a `Particle[]` is a separate
+   record, so a pass in an order unrelated to allocation order (after a shuffle, a `sortBy`, or long
+   insert/remove churn) also takes a cache miss per element. Six `Float32` fields updated in place, median frame-loop
+   ms, Rust built with `-C target-cpu=native` (Lin always tunes for the host CPU):
+
+   | Layout | 1M x 200 frames | 1M shuffled | 4096 x 48828 frames |
+   |---|---|---|---|
+   | Lin `Particle[]` | 651 | 5974 | 647 |
+   | Lin six `Float32[]` | 45 | not run (no pointers to chase) | 33 |
+   | Rust `Vec<Box<Particle>>` | 495 | 3859 | 485 |
+   | Rust `Vec<Particle>` | 150 | n/a | 148 |
+   | Rust six `Vec<f32>` | 69 | n/a | 51 |
+
+   ```
+   val integrate = (x: Float32[], vx: Float32[], dt: Float32): Null =>
+     range(0, x.length()).for(i => x[i] = x[i] + vx[i] * dt)
+   ```
+
+   It gives up the record as a unit (no `Particle` to pass around, and fields must be kept in step by hand), so
+   keep records unless the loop is hot.

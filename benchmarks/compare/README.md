@@ -360,3 +360,11 @@ the constants were chosen to overlap (parallel/recursion/pipeline mirror
 `parallel_speedup.lin`, `recursion.lin`, `array_pipeline.lin`). A large
 divergence between the two harnesses' Lin numbers would indicate a build/flag
 mistake, not a real change.
+
+## Particles (layout study, not in `compare.sh`)
+
+`particles/` times a Lin and a Rust implementation of an in-place simulation of six-`Float32` particles
+in several layouts (array of records, shuffled array of records, struct of arrays; Rust `Vec`, field
+vectors, `Vec<Box>`, shuffled `Vec<Box>`). `particles/run.sh [RUNS]` builds both, interleaves the variants at
+N=1M and N=4096, checks that every variant prints the same `RESULT`, and reports the frame-loop time
+(setup is timed separately) and peak RSS. The result is summarised in `docs/PERFORMANCE.md` § Writing fast Lin.
