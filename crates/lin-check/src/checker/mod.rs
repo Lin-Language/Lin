@@ -9,6 +9,7 @@ use crate::typed_ir::*;
 use crate::types::Type;
 
 mod call;
+mod flow;
 mod expr;
 mod function;
 mod helpers;
@@ -59,6 +60,19 @@ pub struct Checker {
     capture_stack: Vec<std::collections::HashMap<usize, Capture>>,
     /// Scope depth when each function was entered (parallel to capture_stack).
     function_scope_depths: Vec<usize>,
+    /// Source offset of each function being checked (parallel to `capture_stack`).
+    fn_starts: Vec<u32>,
+    /// Variables assigned, or whose narrowing a call invalidated, while checking each function
+    /// being checked (parallel to `capture_stack`); the set a call of that function can change.
+    frame_assigned: Vec<std::collections::HashSet<usize>>,
+    /// Source offsets of every assignment in the module, by variable name.
+    assign_positions: std::collections::HashMap<String, Vec<u32>>,
+    /// Variables that a closure which is still reachable (stored, returned, or handed to a function
+    /// that may keep it) assigns: any call that can run it invalidates their narrowing.
+    escaped_assigned: std::collections::HashSet<usize>,
+    /// For each function literal completed and not yet consumed by a call or a statement end, the
+    /// variables it may assign when run.
+    closure_log: Vec<std::collections::HashSet<usize>>,
     /// (use_span, display_type, def_span) — collected for every identifier use.
     /// Used by the LSP for hover and go-to-definition.
     pub span_type_map: Vec<(Span, String, Option<Span>)>,
@@ -354,6 +368,11 @@ impl Checker {
             trailing_stmts: Vec::new(),
             capture_stack: Vec::new(),
             function_scope_depths: Vec::new(),
+            fn_starts: Vec::new(),
+            frame_assigned: Vec::new(),
+            assign_positions: std::collections::HashMap::new(),
+            escaped_assigned: std::collections::HashSet::new(),
+            closure_log: Vec::new(),
             span_type_map: Vec::new(),
             record_expr_types: false,
             expr_type_records: Vec::new(),
@@ -474,6 +493,8 @@ impl Checker {
     pub fn check_module(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
         crate::compat::reset_type_param_names();
         self.register_intrinsics();
+        self.assign_positions.clear();
+        helpers::collect_module_assignments(&module.statements, &mut self.assign_positions);
 
         // Pre-scan: register any imported `type` decls into the type env, so that a name
         // brought in by `import { Foo } from "m"` resolves in type annotations below. Must
@@ -902,6 +923,8 @@ impl Checker {
 
     pub(crate) fn restore_checker_state(&mut self, snap: CheckerSnapshot) {
         self.function_scope_depths.truncate(snap.function_scope_depths);
+        self.fn_starts.truncate(snap.function_scope_depths);
+        self.frame_assigned.truncate(snap.function_scope_depths);
         self.capture_stack.truncate(snap.capture_frames.len());
         for (frame, keep) in self.capture_stack.iter_mut().zip(&snap.capture_frames) {
             frame.retain(|k, _| keep.contains(k));
