@@ -930,3 +930,46 @@ fn integer_literal_type_beyond_int64_is_an_error() {
     let (ok, out) = check_source("type M = -9223372036854775808 | 9223372036854775807\nval m: M = 9223372036854775807\n");
     assert!(ok, "{out}");
 }
+
+/// A wide literal union array and its `Int64[]` view are one array: a push through either name is seen by both.
+#[test]
+fn wide_literal_union_array_viewed_as_int64_shares_pushes() {
+    check(
+        r####"import { print } from "std/io"
+import { push } from "std/array"
+type W = 5000000000 | 1
+val xs: W[] = [1]
+val ys: Int64[] = xs
+ys.push(7)
+print("${xs} ${ys}")
+val zs: W[] = [5000000000]
+val ws: Int64[] = zs
+ws.push(7)
+print("${ws}")
+"####,
+        &["[1, 7] [1, 7]", "[5000000000, 7]"],
+    );
+}
+
+/// `i64::MIN` is an `Int64` however the minus sign is lexed; one below it is an error.
+#[test]
+fn int64_min_literal_prints_and_one_below_is_an_error() {
+    check(
+        r####"import { print } from "std/io"
+print("${-9223372036854775808}")
+print(-9223372036854775808)
+print("${-9223372036854775808 + 1}")
+val m: Int64 = -9223372036854775808
+print(m)
+"####,
+        &["-9223372036854775808", "-9223372036854775808", "-9223372036854775807", "-9223372036854775808"],
+    );
+    for src in [
+        "import { print } from \"std/io\"\nprint(-9223372036854775809)\n",
+        "import { print } from \"std/io\"\nprint(\"${-9223372036854775809}\")\n",
+        "val x = (-18446744073709551615)\n",
+    ] {
+        let (ok, out) = check_source(src);
+        assert!(!ok && out.contains("does not fit in `Int64`"), "{src}: {out}");
+    }
+}

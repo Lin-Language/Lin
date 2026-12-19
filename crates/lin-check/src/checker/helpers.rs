@@ -22,20 +22,17 @@ pub(crate) fn suffix_to_type(suffix: NumSuffix) -> Type {
 }
 
 /// The default type for a suffixless integer literal with no surrounding context (spec §21):
-/// `Int32` when the value fits, otherwise the smallest type that PRESERVES it — `Int64`, or
-/// `UInt64` for a decimal above `i64::MAX` (lexed as a negative i64 bit pattern). This avoids
+/// `Int32` when the value fits, otherwise the smallest type that PRESERVES it — `Int64` (a
+/// decimal above `i64::MAX` is a suffixed `UInt64` literal). This avoids
 /// the silent truncation a flat `Int32` default would cause for large literals; downstream
 /// context (call args / operators) may still re-type the literal to a different width.
 pub(crate) fn default_int_literal_type(v: i64) -> Type {
     if v >= i32::MIN as i64 && v <= i32::MAX as i64 {
         Type::Int32
-    } else if v >= 0 {
-        Type::Int64
     } else {
-        // Negative: either a genuine negative that fits i64, or a decimal > i64::MAX stored as
-        // a negative bit pattern. A literal source has no unary minus (spec §2.7) except the
-        // parser's `0 - lit` desugar, so a bare negative IntLit here is the above-i64::MAX case.
-        Type::UInt64
+        // A decimal above `i64::MAX` carries a `UInt64` suffix from the lexer, so a suffixless negative
+        // literal is a genuine negative that fits `Int64`.
+        Type::Int64
     }
 }
 

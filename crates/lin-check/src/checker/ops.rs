@@ -573,6 +573,15 @@ impl Checker {
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
         if op == UnaryOp::Neg {
+            // A decimal above `i64::MAX` lexes as a `UInt64` bit pattern; negated, only `2^63` is an `Int64`.
+            if let Expr::IntLit(v, Some(lin_common::NumSuffix::U64), _) = operand {
+                if *v == i64::MIN {
+                    return Ok(TypedExpr::IntLit(i64::MIN, Type::Int64, span));
+                }
+                if *v < 0 {
+                    return Err(Diagnostic::error(span, format!("integer literal `-{}` does not fit in `Int64`", *v as u64)));
+                }
+            }
             return self.infer_binary_op(&Expr::IntLit(0, None, span), BinOp::Sub, operand, span);
         }
         let prev_tail = std::mem::replace(&mut self.in_tail_position, false);
