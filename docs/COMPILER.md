@@ -701,6 +701,10 @@ formatter can write `??` back out as written. New syntactic sugar should follow 
 - **Control flow**: `Never` drops out of `if`/`match` joins (`join_branch_types`, `unify_types`). A statement that
   diverges (`Checker::diverges`) makes the rest of its block unreachable (warning) and applies the narrowing of the
   other branch to the following statements (`narrow_after_diverging`), so `if r is Error then return r` narrows `r`.
+  A branch that diverges contributes nothing at the join of the flow analysis (`checker/flow.rs`): its widenings are
+  undone and not added to the join's kills, and the facts `narrow_after_diverging` re-applies are dropped only when the
+  surviving branch widened the variable (or assigned inside a place it names). Every `return` value and tail leaf is
+  materialised in the function's result type (`adopt_result_values`), like the branches of an `if`/`match` join.
   Scoping, shadowing and local-function hoisting are those of an ordinary block, because no code moves.
 - **Lowering** (`lin-ir/src/lower/func.rs`): `FuncBuilder.ret_exits` holds one `RetExit` per function or inlined lambda
   body. `return v` lowers `v`, coerces it to the exit type, jumps to a single shared `ret_exit` block and continues in a
