@@ -325,9 +325,17 @@ pub fn analyze(module: &LinModule) -> StaticArrays {
             cands.push(Candidate { slot, func: *fid, dst: *value, elem_ty, len });
         }
     }
+    // One literal stored under several globals (`val ys = xs` forwards the literal's temp) is one
+    // object with several names, so none of the names may be static.
+    let mut shared: HashMap<usize, String> = HashMap::new();
+    for c in &cands {
+        if cands.iter().any(|o| o.slot != c.slot && o.func == c.func && o.dst == c.dst) {
+            shared.insert(c.slot, "one array literal is stored under several globals".to_string());
+        }
+    }
     let by_slot: HashMap<usize, &Candidate> = cands.iter().map(|c| (c.slot, c)).collect();
     let eo = element_only_params(module);
-    let mut rejected: HashMap<usize, String> = HashMap::new();
+    let mut rejected: HashMap<usize, String> = shared;
     for f in &module.functions {
         let mut roots: HashMap<Temp, Key> = HashMap::new();
         for ins in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
