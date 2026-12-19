@@ -179,7 +179,7 @@ fn merge_side_into(acc: &mut Vec<NarrowTest>, incoming: Vec<NarrowTest>, side: S
 /// branch (or `None` when that branch does not tighten the type). See `Checker::null_test_narrowing`.
 #[derive(Clone)]
 pub(crate) struct NarrowTest {
-    place: NarrowPlace,
+    pub(crate) place: NarrowPlace,
     then_ty: Option<Type>,
     else_ty: Option<Type>,
 }
@@ -815,9 +815,10 @@ impl Checker {
                     this.index_narrowings.truncate(index_narrow_base);
                     r
                 })?;
+                let then_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
                 let then_diverges = Self::diverges(&typed_then);
                 if !then_diverges {
-                    kills.extend(then_kills);
+                    kills.extend(then_kills.iter().copied());
                 }
                 let consumed_then = if then_diverges { consumed_before.clone() } else { self.consumed_streams.clone() };
                 self.consumed_streams = consumed_before.clone();
@@ -831,12 +832,19 @@ impl Checker {
                     this.index_narrowings.truncate(index_narrow_base);
                     r
                 })?;
-                if Self::diverges(&typed_else) {
+                let else_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
+                let else_diverges = Self::diverges(&typed_else);
+                if else_diverges {
                     self.consumed_streams = consumed_before;
                 } else {
-                    kills.extend(else_kills);
+                    kills.extend(else_kills.iter().copied());
                 }
                 self.join_branches(&kills);
+                self.survivor_kills = match (then_diverges, else_diverges) {
+                    (true, false) => else_touched,
+                    (false, true) => then_touched,
+                    _ => std::collections::HashSet::new(),
+                };
                 self.consumed_streams.extend(consumed_then);
                 // Both branches were CHECKED compatible against `expected` (the declared
                 // return / context type). Prefer `expected` itself as the result type when it
@@ -2456,9 +2464,10 @@ impl Checker {
             this.index_narrowings.truncate(index_narrow_base);
             r
         })?;
+        let then_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
         let then_diverges = Self::diverges(&typed_then);
         if !then_diverges {
-            kills.extend(then_kills);
+            kills.extend(then_kills.iter().copied());
         }
         let consumed_then = if then_diverges { consumed_before.clone() } else { self.consumed_streams.clone() };
         self.consumed_streams = consumed_before.clone();
@@ -2472,12 +2481,19 @@ impl Checker {
             this.index_narrowings.truncate(index_narrow_base);
             r
         })?;
-        if Self::diverges(&typed_else) {
+        let else_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
+        let else_diverges = Self::diverges(&typed_else);
+        if else_diverges {
             self.consumed_streams = consumed_before;
         } else {
-            kills.extend(else_kills);
+            kills.extend(else_kills.iter().copied());
         }
         self.join_branches(&kills);
+        self.survivor_kills = match (then_diverges, else_diverges) {
+            (true, false) => else_touched,
+            (false, true) => then_touched,
+            _ => std::collections::HashSet::new(),
+        };
         self.consumed_streams.extend(consumed_then);
         let then_ty = typed_then.ty();
         let else_ty = typed_else.ty();
@@ -2984,6 +3000,7 @@ impl Checker {
         let mut typed_arms = Vec::new();
         let mut arm_types = Vec::new();
         let mut kills = std::collections::HashSet::new();
+        let mut touched = std::collections::HashSet::new();
         // Flow-narrow the scrutinee union across arms: once a preceding guard-free `is X` arm has
         // handled (and thus excluded) the `X` case, every subsequent arm (notably `else`) sees the
         // scrutinee narrowed to the complement (`union minus X`). Generalizes the old Null-only
@@ -2995,11 +3012,13 @@ impl Checker {
             let typed_arm = self.in_branch(&mut arm_kills, |this| this.check_match_arm_against(arm, &scrutinee_ty, scrutinee_name, expected, narrowed.as_ref()))?;
             if !Self::diverges(&typed_arm.body) {
                 kills.extend(arm_kills);
+                touched.extend(self.env.last_branch_touched.iter().copied());
             }
             arm_types.push(typed_arm.body.ty());
             typed_arms.push(typed_arm);
         }
         self.join_branches(&kills);
+        self.survivor_kills = touched;
         // Prefer the (structured) `expected` as the result type — every arm was CHECKED
         // compatible against it (see the `if` counterpart for the full rationale: re-`unify`ing
         // the arm types expands a recursive sum union's `Named` children to structural `Object`,
@@ -3049,6 +3068,7 @@ impl Checker {
         let consumed_before_arms = self.consumed_streams.clone();
         let mut consumed_union = consumed_before_arms.clone();
         let mut kills = std::collections::HashSet::new();
+        let mut touched = std::collections::HashSet::new();
         // See `check_match`: narrow the scrutinee to the complement of every preceding guard-free
         // `is X` arm (the `X` cases are already handled) in arms reached after them.
         for (i, arm) in arms.iter().enumerate() {
@@ -3058,12 +3078,14 @@ impl Checker {
             let typed_arm = self.in_branch(&mut arm_kills, |this| this.check_match_arm(arm, &scrutinee_ty, scrutinee_name, narrowed.as_ref()))?;
             if !Self::diverges(&typed_arm.body) {
                 kills.extend(arm_kills);
+                touched.extend(self.env.last_branch_touched.iter().copied());
                 consumed_union.extend(self.consumed_streams.iter().copied());
             }
             arm_types.push(typed_arm.body.ty());
             typed_arms.push(typed_arm);
         }
         self.join_branches(&kills);
+        self.survivor_kills = touched;
         self.consumed_streams = consumed_union;
         self.reject_function_branch_crossing(&arm_types, span)?;
         let result_type = if arm_types.is_empty() { Type::Never } else { unify_types(&drop_empty_array_arms(&arm_types)) };

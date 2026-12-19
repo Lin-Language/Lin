@@ -232,6 +232,8 @@ pub struct Checker {
     /// Read block bodies in their pre-`return` meaning (the final expression is the value) unless
     /// the body already uses `return`. Set only by `lin migrate-return`.
     pub legacy_block_tail: bool,
+    /// Slots widened by the branches of the `if`/`match` just checked that fall through.
+    survivor_kills: std::collections::HashSet<usize>,
     /// Definition-site (`name_span`, inferred `Type`) entry for EVERY function/lambda parameter
     /// with a name span — recorded when the param is typed in `infer_function`(`_with_hints`),
     /// whether or not the param is ever used. At the end of `check_module` each `Type` is zonked
@@ -430,6 +432,7 @@ impl Checker {
             ret_frames: Vec::new(),
             discard_tail: false,
             legacy_block_tail: false,
+            survivor_kills: std::collections::HashSet::new(),
             param_def_span_types: Vec::new(),
             handle_calls: Vec::new(),
             binding_def_span_types: Vec::new(),

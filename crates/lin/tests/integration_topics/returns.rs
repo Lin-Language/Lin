@@ -1840,3 +1840,22 @@ print(toString(h([1, 2, 3], 7)))
     ));
     assert!(err.contains("out of bounds"), "{err}");
 }
+
+#[test]
+fn test_return_assignment_that_keeps_the_narrowing_in_the_surviving_branch() {
+    let out = run(&prog(
+        r#"
+val f = (): Int32 =>
+  var x: Int32 | Null = 3
+  if x == null then return 0 else x = 5
+  return x + 1
+val g = (): Int32 =>
+  var x: Int32 | Null = 3
+  if x != null then x = 7 else return 0
+  return x + 1
+print(toString(f()))
+print(toString(g()))
+"#,
+    ));
+    assert_eq!(out, ["6", "8"]);
+}

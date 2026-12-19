@@ -11,6 +11,7 @@
 use lin_common::{Diagnostic, Span};
 use lin_parse::ast::{Expr, MatchArm, Stmt};
 
+use super::expr::{NarrowPlace, NarrowTest};
 use super::Checker;
 use crate::typed_ir::*;
 use crate::types::Type;
@@ -314,7 +315,7 @@ impl Checker {
                 }
                 let surviving: &Expr = if else_div { then_branch } else { else_branch };
                 let facts = self.compound_condition_narrowings(condition);
-                let facts: Vec<_> = facts.into_iter().filter(|f| !self.assigned_in(std::iter::once(surviving), f.root_name())).collect();
+                let facts: Vec<_> = facts.into_iter().filter(|f| !self.fact_invalidated_by(surviving, f)).collect();
                 self.apply_narrowings_list(&facts, else_div);
             }
             (Expr::Match { scrutinee, arms, .. }, TypedExpr::Match { scrutinee: ts, arms: typed_arms, .. }) => {
@@ -326,7 +327,7 @@ impl Checker {
 
     fn narrow_after_diverging_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], scrutinee_ty: &Type, typed: &[TypedMatchArm]) {
         let Expr::Ident(name, _) = scrutinee else { return };
-        if self.assigned_in(arms.iter().map(|a| &a.body), name) {
+        if self.env.lookup(name).is_some_and(|i| self.survivor_kills.contains(&i.slot)) {
             return;
         }
         let mut narrowed: Option<Type> = None;
@@ -356,6 +357,18 @@ impl Checker {
             let (slot, mutable) = (info.slot, info.mutable);
             let declared = info.declared_ty.clone().unwrap_or_else(|| info.ty.clone());
             self.env.define_narrowed(name.clone(), narrowed, slot, mutable, declared);
+        }
+    }
+
+    /// Whether the surviving branch of a diverging `if` may have changed what `fact` states: a plain
+    /// variable only when the flow analysis widened it there, a fact about a place inside it (an
+    /// index read) when the branch assigns anything rooted at the variable.
+    fn fact_invalidated_by(&self, surviving: &Expr, fact: &NarrowTest) -> bool {
+        match fact.place {
+            NarrowPlace::Ident(_) => {
+                self.env.lookup(fact.root_name()).is_some_and(|i| self.survivor_kills.contains(&i.slot))
+            }
+            NarrowPlace::Index(_) => self.assigned_in(std::iter::once(surviving), fact.root_name()),
         }
     }
 
