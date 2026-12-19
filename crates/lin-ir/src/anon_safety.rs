@@ -893,3 +893,38 @@ pub fn judge(
         Verdict::Share
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arr(t: Type) -> Type {
+        Type::Array(Box::new(t))
+    }
+
+    #[test]
+    fn an_array_is_exact_only_when_its_element_matches() {
+        let strings = arr(Type::Str);
+        let loose = arr(Type::Union(vec![Type::Int32, Type::Str]));
+        assert!(view_is_exact(&strings, &strings));
+        assert!(!view_is_exact(&loose, &strings));
+        assert!(view_is_exact(&arr(Type::TypeVar(9001)), &strings));
+    }
+
+    #[test]
+    fn a_tuple_is_exact_only_when_every_element_matches() {
+        let loose = arr(Type::Union(vec![Type::Int32, Type::Str]));
+        assert!(!view_is_exact(&loose, &Type::FixedArray(vec![Type::Str, Type::Int32])));
+        assert!(view_is_exact(&arr(Type::Str), &Type::FixedArray(vec![Type::Str, Type::Str])));
+    }
+
+    #[test]
+    fn a_container_pair_sets_null_aside() {
+        let declared = Type::Union(vec![arr(Type::Union(vec![Type::Int32, Type::Str])), Type::Null]);
+        let caller = Type::Union(vec![arr(Type::Str), Type::Null]);
+        let (d, c) = container_pair(&declared, &caller).expect("a pair");
+        assert_eq!(c, arr(Type::Str));
+        assert!(matches!(d, Type::Array(_)));
+        assert!(container_pair(&Type::Int32, &arr(Type::Str)).is_none());
+    }
+}

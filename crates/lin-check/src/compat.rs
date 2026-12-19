@@ -1183,6 +1183,44 @@ mod tests {
         Type::flatten_union(vs)
     }
 
+    fn arr(t: Type) -> Type {
+        Type::Array(Box::new(t))
+    }
+
+    #[test]
+    fn looser_array_view_needs_the_call_argument_allowance() {
+        let strict = arr(Type::Str);
+        let loose = arr(union(vec![Type::Int32, Type::Str]));
+        assert!(!is_compatible(&strict, &loose));
+        assert!(is_compatible(&strict, &strict));
+        assert!(arg_compatible_env(&strict, &loose, None, false));
+        assert!(!is_compatible(&arr(Type::Int32), &arr(union(vec![Type::Int32, Type::Null]))));
+    }
+
+    #[test]
+    fn looser_map_view_needs_the_call_argument_allowance() {
+        let strict = map_type(Type::Str, Type::Str);
+        let loose = map_type(Type::Str, union(vec![Type::Int32, Type::Str]));
+        assert!(!is_compatible(&strict, &loose));
+        assert!(arg_compatible_env(&strict, &loose, None, false));
+    }
+
+    #[test]
+    fn call_argument_allowance_covers_only_the_argument_itself() {
+        let nested_strict = arr(arr(Type::Str));
+        let nested_loose = arr(arr(union(vec![Type::Int32, Type::Str])));
+        assert!(!arg_compatible_env(&nested_strict, &nested_loose, None, false));
+        let rec_strict = object(vec![("xs", arr(Type::Str))]);
+        let rec_loose = object(vec![("xs", arr(union(vec![Type::Int32, Type::Str])))]);
+        assert!(!arg_compatible_env(&Type::Union(vec![rec_strict.clone(), Type::Null]), &Type::Union(vec![rec_loose.clone(), Type::Null]), None, false));
+        assert!(arg_compatible_env(&rec_strict, &rec_loose, None, false));
+    }
+
+    #[test]
+    fn an_empty_literal_array_is_exact() {
+        assert!(is_compatible(&arr(Type::Never), &arr(Type::Str)));
+    }
+
     #[test]
     fn test_explain_union_with_null_into_map_union() {
         // { String: AnyVal } | Null into { String: AnyVal } | {} (a concrete `{ String: UInt32 }`
