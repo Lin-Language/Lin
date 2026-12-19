@@ -16,4 +16,4 @@ import { filter } from "std/iter"
 
 export val solve = (xs: Int32[]): Int32[] =>
   val r: Int32[] = []
-  r
+  return r

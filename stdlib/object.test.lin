@@ -14,7 +14,7 @@ val countErrors = <T>(xs: T[]): Int32 => xs.filter(isError).length()
 val s = suite("std/object", [
   test("keys returns object keys", () =>
     val k = { "a": 1, "b": 2 }.keys()
-    [
+    return [
       expect(k.length()).toBe(2)
     ]
   ),
@@ -23,7 +23,7 @@ val s = suite("std/object", [
   // `{ String: T }` map it is hash order — that distinction is covered in the typed-map section.
   test("keys order is insertion order", () =>
     val k = { "x": 1, "y": 2 }.keys()
-    [
+    return [
       expect(k[0]).toBe("x")
     ]
   ),
@@ -31,7 +31,7 @@ val s = suite("std/object", [
   test("values returns object values", () =>
     val obj = { "a": 10, "b": 20 }
     val v = obj.values()
-    [
+    return [
       expect(v.length()).toBe(2)
     ]
   ),
@@ -39,7 +39,7 @@ val s = suite("std/object", [
   test("entries returns key-value pairs", () =>
     val obj = { "a": 1 }
     val e = obj.entries()
-    [
+    return [
       expect(e[0][0]).toBe("a")
     ]
   ),
@@ -54,7 +54,7 @@ val s = suite("std/object", [
         firstKey = toString(pair[0])
       count = count + 1
     )
-    [
+    return [
       expect(count).toBe(2),
       expect(firstKey).toBe("a")
     ]
@@ -65,9 +65,9 @@ val s = suite("std/object", [
     var total = 0
     obj.entries(pair =>
       total = total + pair[1]
-      "seen ${pair[0]}"
+      return "seen ${pair[0]}"
     )
-    [
+    return [
       expect(total).toBe(3)
     ]
   ),
@@ -82,7 +82,7 @@ val s = suite("std/object", [
     val k = m.keys()
     val v = m.values()
     val e = m.entries()
-    [
+    return [
       expect(k.length()).toBe(2),
       expect(k[0]).toBe(3),
       expect(k[1]).toBe(10),
@@ -109,7 +109,7 @@ val s = suite("std/object", [
       sum = sum + x * 10
       keyLen = keyLen + k.length()
     )
-    [
+    return [
       expect(v[0] + v[1]).toBe(3),
       expect(e[1][0]).toBe("b"),
       expect(e[1][1] * 100).toBe(200),
@@ -125,7 +125,7 @@ val s = suite("std/object", [
     val e = m.entries()
     var keySum = 0
     m.entries(([k, s]) => keySum = keySum + k * 2)
-    [
+    return [
       expect(e[0][0] - 1).toBe(-6),
       expect(e[1][1]).toBe("seven"),
       expect(m.values()[0]).toBe("neg"),
@@ -147,7 +147,7 @@ val s = suite("std/object", [
     )
     // `fromEntries` is generic over the key, so an integer-keyed map round-trips.
     val back = m.entries().fromEntries()
-    [
+    return [
       expect(v[0] + v[1]).toBe(3.75),
       expect(e[1][0] + 1).toBe(11),
       expect(e[0][1] * 2.0).toBe(3.0),
@@ -163,7 +163,7 @@ val s = suite("std/object", [
     var m: { String: Int32 | Null } = {}
     m["a"] = 1
     m["b"] = null
-    [
+    return [
       expect(m.values().length()).toBe(2),
       expect(m.values()[1]).toBe(null),
       expect(m.entries()[1][1]).toBe(null)
@@ -178,7 +178,7 @@ val s = suite("std/object", [
     val e = r.entries()
     var ks = ""
     r.entries(([k, x]) => ks = "${ks}${k}")
-    [
+    return [
       expect(v.length()).toBe(2),
       expect(v[1]).toBe("x"),
       expect(e[0][0].length()).toBe(1),
@@ -192,7 +192,7 @@ val s = suite("std/object", [
     val e = j.entries()
     var ks = ""
     j.entries(([k, x]) => ks = "${ks}${k}")
-    [
+    return [
       expect(j.values().length()).toBe(2),
       expect(j.values()[1]).toBe(true),
       expect(e[0][0].length()).toBe(1),
@@ -202,7 +202,7 @@ val s = suite("std/object", [
 
   test("missing key returns null", () =>
     val obj = { "a": 1 }
-    [
+    return [
       expect(obj["missing"]).toBe(null)
     ]
   ),
@@ -210,7 +210,7 @@ val s = suite("std/object", [
   test("spread merges objects", () =>
     val a = { "x": 1 }
     val b = { ...a, "y": 2 }
-    [
+    return [
       expect(b["x"]).toBe(1)
     ]
   ),
@@ -218,28 +218,28 @@ val s = suite("std/object", [
   test("spread override takes last value", () =>
     val a = { "x": 1 }
     val b = { ...a, "x": 99 }
-    [
+    return [
       expect(b["x"]).toBe(99)
     ]
   ),
 
   test("fromEntries builds object from pairs", () =>
     val obj = fromEntries([["a", 1], ["b", 2]])
-    [
+    return [
       expect(obj["a"]).toBe(1)
     ]
   ),
 
   test("fromEntries second value is correct", () =>
     val obj = fromEntries([["a", 1], ["b", 2]])
-    [
+    return [
       expect(obj["b"]).toBe(2)
     ]
   ),
 
   test("fromEntries empty array produces empty object", () =>
     val obj = fromEntries([])
-    [
+    return [
       expect(obj.keys().length()).toBe(0)
     ]
   ),
@@ -247,7 +247,7 @@ val s = suite("std/object", [
   test("invert swaps an integer-keyed map with string values", () =>
     val inv = { 0: "r", 1: "o" }.invert()
     val r: Int32 = inv["r"] ?? -1
-    [
+    return [
       expect(inv.keys().length()).toBe(2),
       expect(r).toBe(0),
       expect(inv["o"]).toBe(1),
@@ -259,7 +259,7 @@ val s = suite("std/object", [
     val ages: { String: Int32 } = { "ann": 30, "bob": 41 }
     val inv = ages.invert()
     val name: String = inv[30] ?? ""
-    [
+    return [
       expect(name).toBe("ann"),
       expect(inv[41]).toBe("bob"),
       expect(inv[7]).toBe(null)
@@ -271,7 +271,7 @@ val s = suite("std/object", [
     m["a"] = 3
     m["b"] = 200
     val inv: { UInt8: String } = m.invert()
-    [
+    return [
       expect(inv[3]).toBe("a"),
       expect(inv[200]).toBe("b")
     ]
@@ -285,7 +285,7 @@ val s = suite("std/object", [
     }
     val inv = m.invert()
     val one = inv[1] ?? ""
-    [
+    return [
       expect(inv.keys().length()).toBe(2),
       expect(one == "a" || one == "c").toBe(true),
       expect(inv[2]).toBe("b")
@@ -294,7 +294,7 @@ val s = suite("std/object", [
 
   test("invert of an empty map is empty", () =>
     val m: { String: String } = {}
-    [expect(m.invert().keys().length()).toBe(0)]
+    return [expect(m.invert().keys().length()).toBe(0)]
   ),
 
   test("invert twice round-trips an integer-keyed map", () =>
@@ -304,7 +304,7 @@ val s = suite("std/object", [
       2: "w"
     }
     val back = m.invert().invert()
-    [
+    return [
       expect(back.keys().length()).toBe(3),
       expect(back[0]).toBe("r"),
       expect(back[2]).toBe("w"),
@@ -314,14 +314,14 @@ val s = suite("std/object", [
 
   test("invert twice round-trips a string-keyed map", () =>
     val m: { String: String } = { "x": "1", "y": "2" }
-    [expect(m.invert().invert() == m).toBe(true)]
+    return [expect(m.invert().invert() == m).toBe(true)]
   ),
 
   test("merge combines two objects", () =>
     val a: { String: Int32 } = { "a": 1, "b": 2 }
     val b: { String: Int32 } = { "c": 3 }
     val merged = a.merge(b)
-    [
+    return [
       expect(merged["a"]).toBe(1)
     ]
   ),
@@ -330,7 +330,7 @@ val s = suite("std/object", [
     val a: { String: Int32 } = { "a": 1, "b": 2 }
     val b: { String: Int32 } = { "b": 3, "c": 4 }
     val merged = a.merge(b)
-    [
+    return [
       expect(merged["b"]).toBe(3)
     ]
   ),
@@ -339,7 +339,7 @@ val s = suite("std/object", [
     val a: { String: Int32 } = { "a": 1 }
     val b: { String: Int32 } = { "b": 2 }
     val merged = a.merge(b)
-    [
+    return [
       expect(merged.keys().length()).toBe(2)
     ]
   ),
@@ -351,7 +351,7 @@ val s = suite("std/object", [
       "c": 3
     }
     val p = obj.pick(["a", "c"])
-    [
+    return [
       expect(p.keys().length()).toBe(2)
     ]
   ),
@@ -363,7 +363,7 @@ val s = suite("std/object", [
       "c": 3
     }
     val p = obj.pick(["a", "c"])
-    [
+    return [
       expect(p["a"]).toBe(1)
     ]
   ),
@@ -375,7 +375,7 @@ val s = suite("std/object", [
       "c": 3
     }
     val p = obj.pick(["a", "c"])
-    [
+    return [
       expect(p["c"]).toBe(3)
     ]
   ),
@@ -387,7 +387,7 @@ val s = suite("std/object", [
       "c": 3
     }
     val p = obj.pick(["a", "c"])
-    [
+    return [
       expect(p["b"]).toBe(null)
     ]
   ),
@@ -399,7 +399,7 @@ val s = suite("std/object", [
       "c": 3
     }
     val o = obj.omit(["b"])
-    [
+    return [
       expect(o.keys().length()).toBe(2)
     ]
   ),
@@ -411,7 +411,7 @@ val s = suite("std/object", [
       "c": 3
     }
     val o = obj.omit(["b"])
-    [
+    return [
       expect(o["b"]).toBe(null)
     ]
   ),
@@ -423,7 +423,7 @@ val s = suite("std/object", [
       "c": 3
     }
     val o = obj.omit(["b"])
-    [
+    return [
       expect(o["a"]).toBe(1)
     ]
   ),
@@ -431,7 +431,7 @@ val s = suite("std/object", [
   test("mapValues transforms all values", () =>
     val obj: { String: Int32 } = { "a": 1, "b": 2 }
     val m = obj.mapValues(x => x * 2)
-    [
+    return [
       expect(m["a"]).toBe(2)
     ]
   ),
@@ -439,7 +439,7 @@ val s = suite("std/object", [
   test("mapValues second value is transformed", () =>
     val obj: { String: Int32 } = { "a": 1, "b": 2 }
     val m = obj.mapValues(x => x * 2)
-    [
+    return [
       expect(m["b"]).toBe(4)
     ]
   ),
@@ -447,7 +447,7 @@ val s = suite("std/object", [
   test("mapValues preserves all keys", () =>
     val obj: { String: Int32 } = { "a": 1, "b": 2 }
     val m = obj.mapValues(x => x * 2)
-    [
+    return [
       expect(m.keys().length()).toBe(2)
     ]
   ),
@@ -482,7 +482,7 @@ val s = suite("std/object", [
   test("mapValues producing string values", () =>
     val obj: { String: Int32 } = { "a": 1, "b": 2 }
     val m = obj.mapValues(v => "v${v}")
-    [
+    return [
       expect(m["a"]).toBe("v1"),
       expect(m["b"]).toBe("v2")
     ]
@@ -495,7 +495,7 @@ val s = suite("std/object", [
       "c": "z"
     }
     val p = obj.pick(["a", "c"])
-    [
+    return [
       expect(p["a"]).toBe("x"),
       expect(p["c"]).toBe("z"),
       expect(p["b"]).toBe(null)
@@ -509,7 +509,7 @@ val s = suite("std/object", [
       "c": "z"
     }
     val o = obj.omit(["b"])
-    [
+    return [
       expect(o["a"]).toBe("x"),
       expect(o["c"]).toBe("z"),
       expect(o["b"]).toBe(null)
@@ -518,7 +518,7 @@ val s = suite("std/object", [
 
   test("fromEntries with string values", () =>
     val r = fromEntries([["a", "x"], ["b", "y"]])
-    [
+    return [
       expect(r["a"]).toBe("x"),
       expect(r["b"]).toBe("y")
     ]
@@ -530,7 +530,7 @@ val s = suite("std/object", [
     var counts: { String: Int32 } = {}
     counts["apple"] = 3
     counts["banana"] = 7
-    [
+    return [
       expect(counts["apple"]).toBe(3),
       expect(counts["banana"]).toBe(7),
       expect(counts["missing"]).toBe(null)
@@ -541,7 +541,7 @@ val s = suite("std/object", [
     var m: { String: Int32 } = {}
     m["k"] = 1
     m["k"] = 42
-    [
+    return [
       expect(m["k"]).toBe(42)
     ]
   ),
@@ -551,7 +551,7 @@ val s = suite("std/object", [
     m["a"] = 1
     m["b"] = 2
     m["c"] = 3
-    [
+    return [
       expect(m.keys().length()).toBe(3),
       expect(m.values().length()).toBe(3)
     ]
@@ -561,7 +561,7 @@ val s = suite("std/object", [
     var m: { String: String } = {}
     m["greeting"] = "hello"
     m["name"] = "world"
-    [
+    return [
       expect(m["greeting"]).toBe("hello"),
       expect(m["name"]).toBe("world")
     ]
@@ -569,7 +569,7 @@ val s = suite("std/object", [
 
   test("typed map: empty map isEmpty", () =>
     var m: { String: Int32 } = {}
-    [
+    return [
       expect(isEmpty(m)).toBe(true)
     ]
   ),
@@ -579,7 +579,7 @@ val s = suite("std/object", [
     range(0, 100).for(i =>
       m["k${toString(i)}"] = i
     )
-    [
+    return [
       expect(m.keys().length()).toBe(100),
       expect(m["k0"]).toBe(0),
       expect(m["k99"]).toBe(99),
@@ -594,7 +594,7 @@ val s = suite("std/object", [
     m["a"] = 100i64
     m["b"] = 200i64
     m["a"] = 111i64
-    [
+    return [
       expect(m["a"]).toBe(111i64),
       expect(m["b"]).toBe(200i64),
       expect(m["missing"]).toBe(null),
@@ -615,7 +615,7 @@ val s = suite("std/object", [
         is Int64 => sum = sum + v
         else => sum = sum
     )
-    [
+    return [
       // sum_{i=0..49} i = 49*50/2 = 1225 (would be 0 if the tag were wrong)
       expect(sum).toBe(1225i64)
     ]
@@ -625,7 +625,7 @@ val s = suite("std/object", [
     var m: { String: Float64 } = {}
     m["x"] = 1.5
     m["y"] = 2.25
-    [
+    return [
       expect(m["x"]).toBe(1.5),
       expect(m["y"]).toBe(2.25)
     ]
@@ -637,7 +637,7 @@ val s = suite("std/object", [
       "b": 2,
       "c": 3
     }
-    [
+    return [
       expect(m["a"]).toBe(1i64),
       expect(m["c"]).toBe(3i64),
       expect(m["z"]).toBe(null),
@@ -654,7 +654,7 @@ val s = suite("std/object", [
     src["a"] = 1
     src["b"] = 2
     val doubled: { String: Int32 } = src.mapValues(v => v * 2)
-    [
+    return [
       expect(doubled["a"]).toBe(2),
       expect(doubled["b"]).toBe(4)
     ]
@@ -664,7 +664,7 @@ val s = suite("std/object", [
   test("get returns the value when the key is present", () =>
     var m: { String: Int32 } = {}
     m["a"] = 7
-    [
+    return [
       expect(m.get("a", 0)).toBe(7)
     ]
   ),
@@ -672,7 +672,7 @@ val s = suite("std/object", [
   test("get returns the default when the key is absent", () =>
     var m: { String: Int32 } = {}
     m["a"] = 7
-    [
+    return [
       expect(m.get("missing", 99)).toBe(99)
     ]
   ),
@@ -680,7 +680,7 @@ val s = suite("std/object", [
   test("get returns string values and defaults", () =>
     var m: { String: String } = {}
     m["k"] = "hi"
-    [
+    return [
       expect(m.get("k", "x")).toBe("hi"),
       expect(m.get("z", "fallback")).toBe("fallback")
     ]
@@ -695,7 +695,7 @@ val s = suite("std/object", [
     val present: Int32 = m.get("a", 0)
     val fallback: Int32 = m.get("missing", 5)
     val total: Int32 = present + fallback
-    [
+    return [
       expect(total).toBe(12)
     ]
   ),
@@ -707,7 +707,7 @@ val s = suite("std/object", [
     m["a"] = 7
     val present: Int32 | String = m.get("a", "n/a")
     val fallback: Int32 | String = m.get("z", "n/a")
-    [
+    return [
       expect(present).toBe(7),
       expect(fallback).toBe("n/a")
     ]
@@ -726,7 +726,7 @@ val resultSuite = suite("std/object", [
   // ── error constructor ──────────────────────────────────────────────────────
   test("error builds the canonical Error value", () =>
     val e = error("boom")
-    [
+    return [
       expect(e is Error).toBe(true),
       expect(e["type"]).toBe("error"),
       expect(e["message"]).toBe("boom")
@@ -785,7 +785,7 @@ val resultSuite = suite("std/object", [
       2,
       error("b")
     ]
-    [
+    return [
       expect(length(xs.filter(isError))).toBe(2),
       expect(length(xs.filter(isOk))).toBe(2)
     ]
@@ -799,13 +799,13 @@ val resultSuite = suite("std/object", [
       null,
       null
     ]
-    [expect(length(xs.filter(isNull))).toBe(3)]
+    return [expect(length(xs.filter(isNull))).toBe(3)]
   ),
 
   test("isEmpty as a filter callback over strings and arrays", () =>
     val ss = ["", "a", "", "bc"]
     val aa: Int32[][] = [[], [1], [], [2, 3]]
-    [
+    return [
       expect(length(ss.filter(isEmpty))).toBe(2),
       expect(length(aa.filter(isEmpty))).toBe(2)
     ]
@@ -814,39 +814,39 @@ val resultSuite = suite("std/object", [
   // ── unwrapOr over T | Error ──────────────────────────────────────────────
   test("unwrapOr passes the success value through (T | Error)", () =>
     val a: Int32 = unwrapOr(parsePort("80"), 1234)
-    [expect(a).toBe(8080)]
+    return [expect(a).toBe(8080)]
   ),
 
   test("unwrapOr returns default on Error (T | Error)", () =>
     val b: Int32 = unwrapOr(parsePort(""), 1234)
-    [expect(b).toBe(1234)]
+    return [expect(b).toBe(1234)]
   ),
 
   test("unwrapOr dot-application form (T | Error)", () =>
     val b: Int32 = parsePort("").unwrapOr(1234)
-    [expect(b).toBe(1234)]
+    return [expect(b).toBe(1234)]
   ),
 
   // ── unwrapOr over T | Null ────────────────────────────────────────────────
   test("unwrapOr passes the present value through (T | Null)", () =>
     val c: String = unwrapOr(cfgGet("name"), "anon")
-    [expect(c).toBe("alice")]
+    return [expect(c).toBe("alice")]
   ),
 
   test("unwrapOr returns default on Null (T | Null)", () =>
     val d: String = unwrapOr(cfgGet("missing"), "anon")
-    [expect(d).toBe("anon")]
+    return [expect(d).toBe("anon")]
   ),
 
   test("unwrapOr dot-application form (T | Null)", () =>
     val d: String = cfgGet("missing").unwrapOr("anon")
-    [expect(d).toBe("anon")]
+    return [expect(d).toBe("anon")]
   ),
 
   test("unwrapOr is typed as the success type without an annotation", () =>
     val n = parsePort("80").unwrapOr(1)
     val name = cfgGet("missing").unwrapOr("anon")
-    [
+    return [
       expect(n + 1).toBe(8081),
       expect(name.length()).toBe(4)
     ]
@@ -855,7 +855,7 @@ val resultSuite = suite("std/object", [
   test("unwrapOr over T | Error | Null", () =>
     val both = (k: String): Int32 | Error | Null =>
       if k == "e" then error("bad") else if k == "n" then null else 3
-    [
+    return [
       expect(both("e").unwrapOr(0)).toBe(0),
       expect(both("n").unwrapOr(0)).toBe(0),
       expect(both("x").unwrapOr(0)).toBe(3)
@@ -866,7 +866,7 @@ val resultSuite = suite("std/object", [
     val missing = parsePort("").unwrapOr(null)
     val present = parsePort("80").unwrapOr(null)
     val m: Int32 | Null = missing
-    [
+    return [
       expect(m).toBe(null),
       expect(present).toBe(8080)
     ]
@@ -880,7 +880,7 @@ val resultSuite = suite("std/object", [
       parsePort("443")
     ]
     val oks = xs.filter(isOk)
-    [expect(oks.length()).toBe(2)]
+    return [expect(oks.length()).toBe(2)]
   ),
 
   test("isError filters failures out of a mixed AnyVal array", () =>
@@ -890,7 +890,7 @@ val resultSuite = suite("std/object", [
       parsePort("443")
     ]
     val errs = xs.filter(isError)
-    [expect(errs.length()).toBe(1)]
+    return [expect(errs.length()).toBe(1)]
   ),
 
   test("isNull, isError and isOk are usable as typed function values", () => [
@@ -906,7 +906,7 @@ val resultSuite = suite("std/object", [
       parsePort("443")
     ]
     val oks = xs.filter(isOk)
-    [expect(oks.length()).toBe(2)]
+    return [expect(oks.length()).toBe(2)]
   ),
 
   test("isError filters failures out of a mixed (Int32 | Error) array", () =>
@@ -916,7 +916,7 @@ val resultSuite = suite("std/object", [
       parsePort("443")
     ]
     val errs = xs.filter(isError)
-    [expect(errs.length()).toBe(1)]
+    return [expect(errs.length()).toBe(1)]
   ),
 
   test("isError works as a callback inside a generic body (stays a plain function value)", () =>
@@ -926,7 +926,7 @@ val resultSuite = suite("std/object", [
       3,
       error("y")
     ]
-    [
+    return [
       expect(countErrors(results)).toBe(2)
     ]
   ),
@@ -934,7 +934,7 @@ val resultSuite = suite("std/object", [
   test("isOk / isNull / isError work as combinator callbacks over typed arrays", () =>
     val maybe: (String | Null)[] = ["a", null, "b", null]
     val results: (Int32 | Error)[] = [1, error("x"), 3]
-    [
+    return [
       expect(maybe.filter(isNull).length()).toBe(2),
       expect(results.filter(isOk).length()).toBe(2),
       expect(results.filter(isError).length()).toBe(1),

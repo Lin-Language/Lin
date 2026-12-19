@@ -78,17 +78,17 @@ import { length } from "std/array"
 // drops the rest — the dropped elements' inner strings must be released.
 val keep = (only: String, name: String): Int32 =>
   val wanted = split(only, ",").filter(n => n == name)
-  length(wanted)
+  return length(wanted)
 
 // Non-inline map over an AnyVal array, callback projects each element.
 val sizes = (src: AnyVal): Int32 =>
   val m = map(src, x => x)
-  length(m)
+  return length(m)
 
 val src: AnyVal = ["aa", "bb", "cc", "dd"]
 var total = 0
 val loop = (i: Int32, n: Int32): Int32 =>
-  if i >= n then 0
+  return if i >= n then 0
   else
     total = total + keep("a,b,c,d,e", "c")
     total = total + sizes(src)
@@ -117,7 +117,7 @@ if !flag then print("taken") else print("not-taken")
 // in_match_guard: `!cond` in a `when` guard
 val cond = false
 val describe = (n: Int32): String =>
-  match n
+  return match n
     has Int32 when !cond => "guard-true"
     else => "guard-false"
 print(describe(1))
@@ -194,10 +194,10 @@ import { length } from "std/array"
 
 val boomTrue = (): Boolean =>
   print("BOOM-AND")
-  true
+  return true
 val boomFalse = (): Boolean =>
   print("BOOM-OR")
-  false
+  return false
 
 // false && _ : RHS must NOT run.
 val r1 = false && boomTrue()
@@ -209,11 +209,11 @@ print(toString(r2))
 // Guard idiom: index is out of bounds, so the LHS is false and arr[i] must not be evaluated.
 val arr = [1, 2]
 val safeAnd = (i: Int32): Boolean =>
-  if i < length(arr) && arr[i] > 0 then true else false
+  return if i < length(arr) && arr[i] > 0 then true else false
 print(toString(safeAnd(5)))
 // `||` guard: LHS true short-circuits, so arr[i] must not be evaluated.
 val safeOr = (i: Int32): Boolean =>
-  if i >= length(arr) || arr[i] > 0 then true else false
+  return if i >= length(arr) || arr[i] > 0 then true else false
 print(toString(safeOr(5)))
 
 print("end")
@@ -327,7 +327,7 @@ fn test_from_contextual_keyword_as_identifier() {
 import { toString } from "std/string"
 
 val dist = (from: Int32, to: Int32): Int32 =>
-  to - from
+  return to - from
 
 val from = 100
 val labelled = { "from": from, "to": 5 }
@@ -403,7 +403,7 @@ import { push, length } from "std/array"
 import { for, range } from "std/iter"
 
 val unwrap = (r: Int32 | Error): Int32 =>
-  match r
+  return match r
     is Error => 0
     else => r
 val pool = threadPool(3)
@@ -425,26 +425,26 @@ import { await, threadPool, poolAsync } from "std/async"
 import { sleep, now } from "std/time"
 
 val unwrap = (r: Int32 | Error): Int32 =>
-  match r
+  return match r
     is Error => 0
     else => r
 val pool = threadPool(2)
 val start = now()
 val a = pool.poolAsync(() =>
   sleep(80)
-  1
+  return 1
 )
 val b = pool.poolAsync(() =>
   sleep(80)
-  1
+  return 1
 )
 val c = pool.poolAsync(() =>
   sleep(80)
-  1
+  return 1
 )
 val d = pool.poolAsync(() =>
   sleep(80)
-  1
+  return 1
 )
 val total = unwrap(await(a)) + unwrap(await(b)) + unwrap(await(c)) + unwrap(await(d))
 val elapsed = now() - start
@@ -463,11 +463,11 @@ import { sleep } from "std/time"
 val winner = await(race([
   async(() =>
     sleep(200)
-    "slow"
+    return "slow"
   ),
   async(() =>
     sleep(10)
-    "fast"
+    return "fast"
   )
 ]))
 print(winner)
@@ -888,7 +888,7 @@ import { toString } from "std/string"
 
 // (a)+(b): `acc` threaded unchanged, `fresh` rebuilt every round.
 val sumFresh = (acc: AnyVal, fresh: AnyVal, k: Int32): Int32 =>
-  if k <= 0 then length(acc)
+  return if k <= 0 then length(acc)
   else
     var f: AnyVal = []
     push(f, k)
@@ -897,14 +897,14 @@ val sumFresh = (acc: AnyVal, fresh: AnyVal, k: Int32): Int32 =>
 
 // (c): fresh union/AnyVal box every round.
 val unionLoop = (m: String | Int32, k: Int32): Int32 =>
-  if k <= 0 then k
+  return if k <= 0 then k
   else
     val fresh: String | Int32 = "r${k}"
     unionLoop(fresh, k - 1)
 
 // (d): same array mutated in place and passed back (new == old slot value).
 val growInPlace = (acc: AnyVal, k: Int32): Int32 =>
-  if k <= 0 then length(acc)
+  return if k <= 0 then length(acc)
   else
     push(acc, k)
     growInPlace(acc, k - 1)
@@ -1072,7 +1072,7 @@ fn test_getset_fuse_soundness_call_in_window_disqualifies() {
 import { toString, substring } from "std/string"
 var m: { String: Int64 } = {}
 val grow = (n: Int32): Null =>
-  if n <= 0 then null
+  return if n <= 0 then null
   else
     m[toString(n)] = 7i64
     grow(n - 1)
@@ -1183,8 +1183,8 @@ fn test_example_annotated_fn_vals() {
 fn test_has_arm_does_not_excuse_unaddressed_members() {
     // A `has` arm cannot cover primitives or an unnamed discriminated variant: hard errors.
     for src in [
-        "val f = (x: String | Int32 | { \"k\": Int32 }): String =>\n  match x\n    is String => \"s\"\n    has { \"k\": k } => \"k\"\n",
-        "type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    has { \"type\": \"a\", v } => \"a\"\n",
+        "val f = (x: String | Int32 | { \"k\": Int32 }): String =>\n  return match x\n    is String => \"s\"\n    has { \"k\": k } => \"k\"\n",
+        "type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  return match r\n    has { \"type\": \"a\", v } => \"a\"\n",
     ] {
         let (ok, output) = check_source(src);
         assert!(!ok && output.contains("non-exhaustive"), "expected error for:\n{src}\ngot: {output}");
@@ -1197,18 +1197,18 @@ fn genuine_tail_recursion_still_loops_no_opt() {
 val viaIf = (n: Int32, acc: Int64): Int64 => if n == 0 then acc else viaIf(n - 1, acc + 1)
 print(viaIf(10000000, 0))
 val viaMatch = (n: Int32, acc: Int64): Int64 =>
-  match n
+  return match n
     is 0 => acc
     else => viaMatch(n - 1, acc + 2)
 print(viaMatch(10000000, 0))
 val viaBlock = (n: Int32, acc: Int64): Int64 =>
-  if n == 0 then acc
+  return if n == 0 then acc
   else
     val m = n - 1
     viaBlock(m, acc + 1)
 print(viaBlock(10000000, 0))
 val viaNested = (n: Int32, acc: Int64): Int64 =>
-  if n == 0 then acc
+  return if n == 0 then acc
   else
     match n % 2
       is 0 => viaNested(n - 1, acc + 1)
@@ -1407,18 +1407,18 @@ type Shape = { "kind": "c", "r": Int32 } | { "kind": "s", "w": Int32, "h": Int32
 type Row = { "id": Int32, "name": String, "nick": String | Null, "pt": Pt, "opt": Pt | Null, "tags": String[], "pts": Pt[], "any": AnyVal, "m": { String: Int32 } }
 
 val mk = (n: Int32): Row =>
-  { "id": n, "name": "r${n}", "nick": if n % 2 == 0 then "k${n}" else null, "pt": { "x": n, "y": n + 1 },
+  return { "id": n, "name": "r${n}", "nick": if n % 2 == 0 then "k${n}" else null, "pt": { "x": n, "y": n + 1 },
     "opt": if n % 3 == 0 then { "x": 9, "y": 8 } else null, "tags": ["a", "b${n}"],
     "pts": [{ "x": 1, "y": 2 }, { "x": n, "y": n }], "any": if n % 2 == 0 then n else "s${n}",
     "m": { "a": n } }
 
 val show = (r: Row): String =>
-  "${r["id"]} ${r["name"]} ${r["nick"] ?? "-"} ${r["pt"]["x"]},${r["pt"]["y"]} ${if r["opt"] == null then "no" else "yes"} ${toString(r["tags"])} ${length(r["pts"])} ${toString(r["any"])} ${r["m"]["a"]}"
+  return "${r["id"]} ${r["name"]} ${r["nick"] ?? "-"} ${r["pt"]["x"]},${r["pt"]["y"]} ${if r["opt"] == null then "no" else "yes"} ${toString(r["tags"])} ${length(r["pts"])} ${toString(r["any"])} ${r["m"]["a"]}"
 
 // 1. through AnyVal and back to the same type (by-name read of every slot class)
 val roundTrip = (r: Row): String =>
   val d: AnyVal = r
-  "${show(r)} | ${toString(d)}"
+  return "${show(r)} | ${toString(d)}"
 print(roundTrip(mk(1)))
 print(roundTrip(mk(6)))
 
@@ -1467,13 +1467,13 @@ val rw: RowW = { "extra": 99, "m": { "a": 4 }, "any": "wild", "pts": [{ "x": 5, 
                  "opt": { "x": 1, "y": 1 }, "pt": { "x": 2, "y": 3 }, "nick": "nn", "name": "wide", "id": 42 }
 val rwd: AnyVal = rw
 val narrowRow = (d: AnyVal): String =>
-  match d
+  return match d
     is Row => show(d)
     else => "not a Row"
 print(narrowRow(rwd))
 type WideOdd = { "n": Int32, "extra": String, "shape": Shape, "d": Dice, "any": AnyVal, "tag": String | Null }
 val probeOdd = (j: AnyVal): String =>
-  match j
+  return match j
     is Odd => "${j["n"]} ${j["d"]} ${toString(j["shape"])}"
     else => "not Odd"
 val wo: WideOdd = { "n": 5, "extra": "e", "shape": { "kind": "s", "w": 1, "h": 2 }, "d": 3, "any": 1, "tag": null }
@@ -1519,7 +1519,7 @@ val f = (): Int32 =>
   val y = x
   reset()
   print(y)
-  0
+  return 0
 f()
 "#;
     let looped = r#"import { print } from "std/io"
@@ -1533,7 +1533,7 @@ val f = (): Int32 =>
     reset()
     print(acc)
   )
-  0
+  return 0
 f()
 "#;
     let chain = r#"import { print } from "std/io"
@@ -1546,7 +1546,7 @@ val f = (): Int32 =>
   reset()
   print(c)
   print(b)
-  0
+  return 0
 f()
 "#;
     for (src, want) in [(alias, vec!["a1"]), (looped, vec!["b1", "5", "5"]), (chain, vec!["c1", "[\"c1\"]"])] {
@@ -1574,21 +1574,21 @@ import { on, fire } from "./{LIB}"
 var m: { String: Int64 } = {"a": 1}
 on(() =>
   m = {"a": 5}
-  0
+  return 0
 )
 val doFire = () => fire()
 val f = () =>
   val a = m["a"]
   doFire()
   print(a)
-  print(m["a"])
+  return print(m["a"])
 f()
 "#;
     let derived = r#"import { print } from "std/io"
 var m: { String: { String: Int64 } } = {"inner": {"f": 1}}
 val poke = () =>
   m["inner"]["f"] = 5
-  0
+  return 0
 val f = () =>
   val x = m["inner"]
   val a = x["f"]
@@ -1605,7 +1605,7 @@ var p: P = { "x": 1, "y": 2 }
 val poke = () =>
   m["a"] = 5
   p["x"] = 10
-  0
+  return 0
 val f = () =>
   val a = m["a"]
   val b = p["x"]
@@ -1739,10 +1739,10 @@ val spine = (n: Int32, acc: TR | Null): TR | Null => if n == 0 then acc else spi
 val convT = (t: TR | Null): T | Null => t
 val spineSum = (t: T | Null, c: Int32): Int32 => if t == null then c else spineSum(t["r"], c + t["k"] % 7)
 val chain = (n: Int32, acc: AR | Null): AR | Null =>
-  if n == 0 then acc else chain(n - 1, { "a": n, "b": { "s": "s", "a2": acc } })
+  return if n == 0 then acc else chain(n - 1, { "a": n, "b": { "s": "s", "a2": acc } })
 val convA = (x: AR | Null): A | Null => x
 val links = (x: A | Null, c: Int32): Int32 =>
-  if x == null then c else
+  return if x == null then c else
     val b = x["b"]
     if b == null then c + 1 else links(b["a2"], c + 2)
 print(spineSum(convT(spine(300000, null)), 0))
@@ -1766,7 +1766,7 @@ type NodeR = { "name": String, "next": NodeR | Null, "v": Int32 }
 val mk = (i: Int32, rest: NodeR | Null): NodeR => { "name": "n", "next": rest, "v": i }
 val big = (n: Int32, acc: NodeR | Null): NodeR | Null => if n == 0 then acc else big(n - 1, mk(n, acc))
 val count = (n: Node | Null, c: Int32, last: Int32): String =>
-  if n == null then "${c} ${last}" else count(n["next"], c + 1, n["v"])
+  return if n == null then "${c} ${last}" else count(n["next"], c + 1, n["v"])
 val conv = (r: NodeR | Null): Node | Null => r
 val main = (): Null =>
   print(count(conv(big(1000000, null)), 0, 0))
@@ -1927,7 +1927,7 @@ print("world".greet())
 import { toString } from "std/string"
 
 val factorial = (n: Int32): Int32 =>
-  if n == 0 then 1 else n * factorial(n - 1)
+  return if n == 0 then 1 else n * factorial(n - 1)
 
 print(toString(factorial(5)))
 print(toString(factorial(0)))
@@ -1963,7 +1963,7 @@ print(toString(7 % -3))
 import { toString } from "std/string"
 
 val sum = (n: Int64, acc: Int64): Int64 =>
-  if n == 0 then acc else sum(n - 1, acc + n)
+  return if n == 0 then acc else sum(n - 1, acc + n)
 
 print(toString(sum(100000, 0)))
 "####, &["5000050000"]),
@@ -1983,12 +1983,12 @@ val inc = (v: Int64): Int64 => v + 1
 val dbl = (v: Int64): Int64 => v * 2
 val applyN = (f: (Int64) => Int64, n: Int64): Int64 =>
   val loop = (i: Int64, acc: Int64): Int64 =>
-    if i >= n then acc else loop(i + 1, f(acc) % 1000003)
-  loop(0, 1)
+    return if i >= n then acc else loop(i + 1, f(acc) % 1000003)
+  return loop(0, 1)
 val go = (f: (Int64) => Int64, g: (Int64) => Int64, n: Int64, acc: Int64): Int64 =>
-  if n <= 0 then acc else go(g, f, n - 1, f(acc) % 1000003)
+  return if n <= 0 then acc else go(g, f, n - 1, f(acc) % 1000003)
 val skip = (f: (Int64) => Int64, n: Int64, acc: Int64): Int64 =>
-  if n <= 0 then acc else skip(dbl, n - 1, f(acc) % 1000003)
+  return if n <= 0 then acc else skip(dbl, n - 1, f(acc) % 1000003)
 print(toString(applyN(inc, 10000000)))
 print(toString(go(inc, dbl, 5000000, 1)))
 print(toString(skip(inc, 5000000, 1)))
@@ -1997,11 +1997,11 @@ range(0, 1).for(i => print(toString(i)))
         ("test_forward_reference_between_functions", r####"import { print } from "std/io"
 
 val isEvenDesc = (n: Int32): String =>
-  if n == 0 then "even"
+  return if n == 0 then "even"
   else isOddDesc(n - 1)
 
 val isOddDesc = (n: Int32): String =>
-  if n == 0 then "odd"
+  return if n == 0 then "odd"
   else isEvenDesc(n - 1)
 
 print(isEvenDesc(4))
@@ -2012,11 +2012,11 @@ print(isEvenDesc(3))
 import { toString } from "std/string"
 
 val isEven = (n: Int32): Boolean =>
-  if n == 0 then true
+  return if n == 0 then true
   else isOdd(n - 1)
 
 val isOdd = (n: Int32): Boolean =>
-  if n == 0 then false
+  return if n == 0 then false
   else isEven(n - 1)
 
 print(toString(isEven(4)))
@@ -2126,10 +2126,10 @@ run()
 import { toString } from "std/string"
 type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
 val divide = (a: Float64, b: Float64): Result<Float64, String> =>
-  if b == 0.0 then { "type": "failure", "error": "Cannot divide by zero" }
+  return if b == 0.0 then { "type": "failure", "error": "Cannot divide by zero" }
   else { "type": "success", "value": a / b }
 val message = (r: Result<Float64, String>): String =>
-  match r
+  return match r
     has { "type": "success", value } => "Result: ${toString(value)}"
     has { "type": "failure", error } => "Error: ${error}"
     else => "?"
@@ -2174,7 +2174,7 @@ import { toString } from "std/string"
 val result = (a: Int32): Int32 =>
   val doubled = a * 2
   val added = doubled + 1
-  added
+  return added
 
 print(toString(result(5)))
 "####, &["11"]),
@@ -2355,7 +2355,7 @@ import { for } from "std/iter"
 
 val result = [10, 20, 30].map((x) =>
   val y = x + 1
-  y * 2
+  return y * 2
 )
 result.for(r => print(toString(r)))
 "####, &["22", "42", "62"]),
@@ -2366,7 +2366,7 @@ result.for(r => print(toString(r)))
 import { map } from "std/iter"
 
 val applyFn = (nums: Int32[], f: (Int32) => Int32): Int32[] =>
-  nums.map(f)
+  return nums.map(f)
 
 print(applyFn([10, 20, 30], (x: Int32) => x * 2))
 "####, &["[20, 40, 60]"]),
@@ -2493,7 +2493,7 @@ fn test_foreign_lib_declared_only_in_imported_module_links_relative_to_it() {
     fs::write(
         proj.join("wrap/adder.lin"),
         format!(
-            "import foreign \"libs/libfpwrap.{ext}\"\n  val fp_add: (Int32, Int32) => Int32\n\nexport val add = (a: Int32, b: Int32): Int32 =>\n  fp_add(a, b)\n"
+            "import foreign \"libs/libfpwrap.{ext}\"\n  val fp_add: (Int32, Int32) => Int32\n\nexport val add = (a: Int32, b: Int32): Int32 =>\n  return fp_add(a, b)\n"
         ),
     )
     .unwrap();
@@ -2531,7 +2531,7 @@ fn test_source_dir_is_the_calling_files_directory_regardless_of_cwd() {
         fs::create_dir_all(root.join("sub")).unwrap();
         fs::write(
             root.join("sub/where.lin"),
-            "import { sourceDir } from \"std/process\"\n\nexport val here = (): String =>\n  sourceDir()\n",
+            "import { sourceDir } from \"std/process\"\n\nexport val here = (): String =>\n  return sourceDir()\n",
         )
         .unwrap();
         fs::write(
@@ -2608,7 +2608,7 @@ fn test_compile_time_is_near_linear_in_sequential_ifs() {
     for i in 1..=n {
         src.push_str(&format!("  if x > {i} then a = a + {i}\n"));
     }
-    src.push_str("  a\nprint(\"${f(10)}\")\n");
+    src.push_str("  return a\nprint(\"${f(10)}\")\n");
     let (out, elapsed) = build_and_run_within(&src, "seqifs", 120);
     assert_eq!(out, "45");
     eprintln!("{n} sequential ifs compiled in {elapsed:?}");
@@ -2636,7 +2636,7 @@ val f = (c: Int32): Int32 =>
   if c == 3 then
     print("x")
     t = t + 1
-  t
+  return t
 print("${f(3)}")"##);
     assert_eq!(out, vec!["x", "1"]);
 }
@@ -2651,13 +2651,13 @@ val a1 = (c: Int32): Int32 =>
   if c == 3 then
     print("x")
     t = t + 1
-  t
+  return t
 val a2 = (c: Int32): Int32 =>
   var t = 5
   if c == 3 then
     val k = 4
     t = t + k
-  t
+  return t
 val a3 = (c: Int32): Int32 =>
   var t = 5
   if c != 3 then
@@ -2665,7 +2665,7 @@ val a3 = (c: Int32): Int32 =>
   else
     print("z")
     t = 9
-  t
+  return t
 val a4 = (c: Int32): Int32 =>
   var t = 1
   val r = match c
@@ -2675,14 +2675,14 @@ val a4 = (c: Int32): Int32 =>
     else =>
       print("n")
       t = t + 20
-  t
+  return t
 val a5 = (c: Int32): Int32 =>
   var t = 0
   var u = 0
   if c == 3 then
     print("p")
     u = u + 7
-  t + u * 2
+  return t + u * 2
 val a6 = (c: Int32): Int32 =>
   var t = 0
   if c == 1 then
@@ -2694,7 +2694,7 @@ val a6 = (c: Int32): Int32 =>
   else
     print("c")
     t = 3
-  t
+  return t
 val a7 = (c: Int32): Int32 =>
   var t = 0
   val z = if c == 3 then
@@ -2702,7 +2702,7 @@ val a7 = (c: Int32): Int32 =>
     t = t + 100
   else
     t = t + 1
-  t
+  return t
 val a8 = (c: Int32): Int32 =>
   var t = 0
   val ok = c == 3 && (if true then
@@ -2710,7 +2710,7 @@ val a8 = (c: Int32): Int32 =>
     t = t + 3
     true
   else false)
-  t
+  return t
 val a9 = (c: Int32): Int32 =>
   var t = 0
   val n: Int32 | Null = null
@@ -2719,14 +2719,14 @@ val a9 = (c: Int32): Int32 =>
     t = 8
     1
   else 2)
-  t
+  return t
 val a10 = (c: Int32): Int32 =>
   var t = 0
   [1, 2, 3].for(x =>
     print("f")
     t = t + x
   )
-  t
+  return t
 val a11 = (c: Int32): Int32 =>
   var t = 0
   var i = 0
@@ -2734,12 +2734,12 @@ val a11 = (c: Int32): Int32 =>
     print("w")
     t = t + 2
     i = i + 1
-    i < 3
+    return i < 3
   )
-  t
+  return t
 val a12 = (c: Int32, acc: Int32): Int32 =>
   var t = acc
-  if c > 0 then
+  return if c > 0 then
     print("r")
     t = t + c
     a12(c - 1, t)
@@ -2751,14 +2751,14 @@ val a13 = (c: Int32): Int32 =>
     if c > 1 then
       print("n1")
       t = 4
-  t
+  return t
 val a14 = (c: Int32): Int32 =>
   var t = 0
   val q = if true then
     print("v")
     t = t + 6
   else 0
-  t
+  return t
 val a15 = (c: Int32): Int32 =>
   var t = 0
   val r = match c
@@ -2768,13 +2768,13 @@ val a15 = (c: Int32): Int32 =>
     else =>
       print("h")
       t = 44
-  t
+  return t
 val a16 = (c: Int32): Int32 =>
   var t = 0
   if c == 3 then
     print("x")
     t = t + 1
-  t + 0
+  return t + 0
 
 print("${a1(3)} ${a2(3)} ${a3(3)} ${a3(1)} ${a4(3)} ${a4(2)} ${a5(3)}")
 print("${a6(1)} ${a6(2)} ${a6(9)} ${a7(3)} ${a7(1)} ${a8(3)} ${a9(0)}")
@@ -2793,109 +2793,109 @@ val k_int8 = (c: Int32): Int8 =>
   if c == 3 then
     print("x")
     t = 1
-  t
+  return t
 
 val k_int16 = (c: Int32): Int16 =>
   var t: Int16 = 0
   if c == 3 then
     print("x")
     t = 1
-  t
+  return t
 
 val k_int32 = (c: Int32): Int32 =>
   var t: Int32 = 0
   if c == 3 then
     print("x")
     t = 1
-  t
+  return t
 
 val k_int64 = (c: Int32): Int64 =>
   var t: Int64 = 0
   if c == 3 then
     print("x")
     t = 1
-  t
+  return t
 
 val k_uint8 = (c: Int32): UInt8 =>
   var t: UInt8 = 0
   if c == 3 then
     print("x")
     t = 1
-  t
+  return t
 
 val k_uint16 = (c: Int32): UInt16 =>
   var t: UInt16 = 0
   if c == 3 then
     print("x")
     t = 1
-  t
+  return t
 
 val k_uint32 = (c: Int32): UInt32 =>
   var t: UInt32 = 0
   if c == 3 then
     print("x")
     t = 1
-  t
+  return t
 
 val k_uint64 = (c: Int32): UInt64 =>
   var t: UInt64 = 0
   if c == 3 then
     print("x")
     t = 1
-  t
+  return t
 
 val k_float32 = (c: Int32): Float32 =>
   var t: Float32 = 0.0
   if c == 3 then
     print("x")
     t = 1.5
-  t
+  return t
 
 val k_float64 = (c: Int32): Float64 =>
   var t: Float64 = 0.0
   if c == 3 then
     print("x")
     t = 1.5
-  t
+  return t
 
 val k_boolean = (c: Int32): Boolean =>
   var t: Boolean = false
   if c == 3 then
     print("x")
     t = true
-  t
+  return t
 
 val k_null = (c: Int32): Int32 | Null =>
   var t: Int32 | Null = null
   if c == 3 then
     print("x")
     t = 7
-  t
+  return t
 val k_str = (c: Int32): String =>
   var t = "a"
   if c == 3 then
     print("x")
     t = "${t}b"
-  t
+  return t
 type P = { "a": Int32 }
 val k_rec = (c: Int32): P =>
   var t: P = { "a": 1 }
   if c == 3 then
     print("x")
     t = { "a": 2 }
-  t
+  return t
 val k_arr = (c: Int32): Int32[] =>
   var t: Int32[] = [1]
   if c == 3 then
     print("x")
     t = [1, 2]
-  t
+  return t
 val k_union = (c: Int32): Int32 | String =>
   var t: Int32 | String = 1
   if c == 3 then
     print("x")
     t = "s"
-  t
+  return t
 
 print("${k_int8(3)} ${k_int8(1)}")
 print("${k_int16(3)} ${k_int16(1)}")
@@ -2926,7 +2926,7 @@ val a8 = (c: Int32): Int32 =>
     t = 3
     true
   else false)
-  t
+  return t
 print("${a8(3)}")
 "##);
     assert_eq!(out, vec!["3"]);

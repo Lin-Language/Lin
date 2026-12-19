@@ -13,7 +13,7 @@ val s = suite("std/bytes", [
   test("u16 big-endian round-trips", () =>
     val v: UInt16 = 0xBEEF
     val b: UInt8[] = u16ToBe(v)
-    [
+    return [
       expect(b.length()).toBe(2),
       expect(b[0]).toBe(0xBE),
       expect(b[1]).toBe(0xEF),
@@ -24,7 +24,7 @@ val s = suite("std/bytes", [
   test("u16 little-endian round-trips", () =>
     val v: UInt16 = 0xBEEF
     val b: UInt8[] = u16ToLe(v)
-    [
+    return [
       expect(b[0]).toBe(0xEF),
       expect(b[1]).toBe(0xBE),
       expect(u16FromLe(b, 0) == v).toBe(true)
@@ -34,7 +34,7 @@ val s = suite("std/bytes", [
   test("u32 big-endian round-trips", () =>
     val v: UInt32 = 0x11223344
     val b: UInt8[] = u32ToBe(v)
-    [
+    return [
       expect(b.length()).toBe(4),
       expect(b[0]).toBe(0x11),
       expect(b[3]).toBe(0x44),
@@ -45,7 +45,7 @@ val s = suite("std/bytes", [
   test("u32 little-endian round-trips", () =>
     val v: UInt32 = 0x11223344
     val b: UInt8[] = u32ToLe(v)
-    [
+    return [
       expect(b[0]).toBe(0x44),
       expect(b[3]).toBe(0x11),
       expect(u32FromLe(b, 0) == v).toBe(true)
@@ -54,7 +54,7 @@ val s = suite("std/bytes", [
 
   test("u32 with the high bit set round-trips", () =>
     val v: UInt32 = 0xFF00FF01
-    [
+    return [
       expect(u32FromBe(u32ToBe(v), 0) == v).toBe(true),
       expect(u32FromLe(u32ToLe(v), 0) == v).toBe(true)
     ]
@@ -74,7 +74,7 @@ val s = suite("std/bytes", [
       255,
       255
     ]
-    [
+    return [
       expect(u32FromBe(maxBytes, 0).toString()).toBe("4294967295"),
       expect(u64FromBe(maxBytes8, 0).toString()).toBe("18446744073709551615")
     ]
@@ -83,7 +83,7 @@ val s = suite("std/bytes", [
   test("u64 big-endian round-trips", () =>
     val v: UInt64 = 0x0123456789ABCDEF
     val b: UInt8[] = u64ToBe(v)
-    [
+    return [
       expect(b.length()).toBe(8),
       expect(b[0]).toBe(0x01),
       expect(b[7]).toBe(0xEF),
@@ -94,7 +94,7 @@ val s = suite("std/bytes", [
   test("u64 little-endian round-trips", () =>
     val v: UInt64 = 0x0123456789ABCDEF
     val b: UInt8[] = u64ToLe(v)
-    [
+    return [
       expect(b[0]).toBe(0xEF),
       expect(b[7]).toBe(0x01),
       expect(u64FromLe(b, 0) == v).toBe(true)
@@ -104,7 +104,7 @@ val s = suite("std/bytes", [
   test("read honours the offset", () =>
     val b: UInt8[] = [0x00, 0x00, 0x12, 0x34]
     val v: UInt16 = 0x1234
-    [
+    return [
       expect(u16FromBe(b, 2) == v).toBe(true)
     ]
   ),
@@ -112,7 +112,7 @@ val s = suite("std/bytes", [
   test("f32 bits round-trip", () =>
     val bits: UInt32 = 0x40600000
     val f: Float32 = f32FromBits(bits)
-    [
+    return [
       expect(f32ToBits(f) == bits).toBe(true),
       expect(f).toBe(f32FromBits(0x40600000))
     ]
@@ -121,7 +121,7 @@ val s = suite("std/bytes", [
   test("f64 bits round-trip", () =>
     val bits: UInt64 = 0x400921FB54442D18
     val f: Float64 = f64FromBits(bits)
-    [
+    return [
       expect(f64ToBits(f) == bits).toBe(true)
     ]
   ),
@@ -129,7 +129,7 @@ val s = suite("std/bytes", [
   test("f32 big-endian serialize/deserialize", () =>
     val f: Float32 = f32FromBits(0x40600000)
     val b: UInt8[] = f32ToBe(f)
-    [
+    return [
       expect(b.length()).toBe(4),
       expect(f32FromBe(b, 0) == f).toBe(true)
     ]
@@ -138,7 +138,7 @@ val s = suite("std/bytes", [
   test("f64 big-endian serialize/deserialize", () =>
     val f: Float64 = f64FromBits(0x400921FB54442D18)
     val b: UInt8[] = f64ToBe(f)
-    [
+    return [
       expect(b.length()).toBe(8),
       expect(f64FromBe(b, 0) == f).toBe(true)
     ]
@@ -147,7 +147,7 @@ val s = suite("std/bytes", [
   test("f32 little-endian serialize/deserialize", () =>
     val f: Float32 = f32FromBits(0x40600000)
     val b: UInt8[] = f32ToLe(f)
-    [
+    return [
       expect(b.length()).toBe(4),
       expect(f32FromLe(b, 0) == f).toBe(true)
     ]
@@ -156,7 +156,7 @@ val s = suite("std/bytes", [
   test("f64 little-endian serialize/deserialize", () =>
     val f: Float64 = f64FromBits(0x400921FB54442D18)
     val b: UInt8[] = f64ToLe(f)
-    [
+    return [
       expect(b.length()).toBe(8),
       expect(f64FromLe(b, 0) == f).toBe(true)
     ]
@@ -167,7 +167,7 @@ val s = suite("std/bytes", [
     val f: Float32 = f32FromBits(0x40600000)
     val be: UInt8[] = f32ToBe(f)
     val le: UInt8[] = f32ToLe(f)
-    [
+    return [
       expect(be[0]).toBe(le[3]),
       expect(be[1]).toBe(le[2]),
       expect(be[2]).toBe(le[1]),
@@ -181,7 +181,7 @@ val s = suite("std/bytes", [
     val payload: UInt8[] = f64ToLe(f)
     val buf: UInt8[] = [0x00, 0x00]
     payload.for(x => push(buf, x))
-    [
+    return [
       expect(buf.length()).toBe(10),
       expect(f64FromLe(buf, 2) == f).toBe(true)
     ]
@@ -196,7 +196,7 @@ val s = suite("std/bytes", [
       50
     ]
     val sub: UInt8[] = slice(buf, 1, 4)
-    [
+    return [
       expect(sub.length()).toBe(3),
       expect(sub[0]).toBe(20),
       expect(sub[2]).toBe(40)
@@ -212,7 +212,7 @@ val s = suite("std/bytes", [
     f32ToBe(leftMotor).for(x => push(packet, x))
     f32ToBe(rightMotor).for(x => push(packet, x))
     // Read both back.
-    [
+    return [
       expect(packet.length()).toBe(8),
       expect(f32FromBe(packet, 0) == leftMotor).toBe(true),
       expect(f32FromBe(packet, 4) == rightMotor).toBe(true)

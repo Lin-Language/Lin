@@ -17,7 +17,7 @@ replace getEnv = (name: String): String | Null =>
 val s = suite("config", [
   test("reads max-parallel, retries and the CI flag from the environment", () =>
     val c = loadConfig()
-    [
+    return [
       expect(c["maxParallel"]).toBe(8),
       expect(c["retries"]).toBe(5),
       expect(c["ci"]).toBe(true)

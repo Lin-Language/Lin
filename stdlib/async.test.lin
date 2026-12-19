@@ -16,7 +16,7 @@ val s = suite("std/async", [
   test("async/await basic value", () =>
     val p = async(() => 42)
     val result = await(p)
-    [
+    return [
       expect(result).toBe(42)
     ]
   ),
@@ -24,14 +24,14 @@ val s = suite("std/async", [
   test("async captures val binding", () =>
     val x = 10
     val p = async(() => x * 3)
-    [
+    return [
       expect(await(p)).toBe(30)
     ]
   ),
 
   test("parallel runs all tasks", () =>
     val results = parallel([() => 1, () => 2, () => 3])
-    [
+    return [
       expect(results.toString()).toBe("[1, 2, 3]")
     ]
   ),
@@ -43,7 +43,7 @@ val s = suite("std/async", [
     val sum = match first
       is Error => -1
       else => first + 1
-    [
+    return [
       expect(sum).toBe(5),
       expect(length(results)).toBe(2)
     ]
@@ -52,14 +52,14 @@ val s = suite("std/async", [
   test("parallel mixes thunks and already-spawned promises", () =>
     val p = async(() => 10)
     val results = parallel([() => 1, p, () => 3])
-    [
+    return [
       expect(results.toString()).toBe("[1, 10, 3]")
     ]
   ),
 
   test("parallel over no tasks yields an empty array", () =>
     val none: (() => Int32)[] = []
-    [
+    return [
       expect(length(parallel(none))).toBe(0)
     ]
   ),
@@ -68,7 +68,7 @@ val s = suite("std/async", [
     val w = worker((msg: Int32): Int32 => msg * 2, () => null)
     val reply = request(w, 21)
     close(w)
-    [
+    return [
       expect(reply).toBe(42)
     ]
   ),
@@ -78,13 +78,13 @@ val s = suite("std/async", [
     val acc = worker(
       (n: Int32): Int32 =>
         total = total + n
-        total,
+        return total,
       () => null
     )
     val a = request(acc, 10)
     val b = request(acc, 5)
     close(acc)
-    [
+    return [
       expect(a).toBe(10),
       expect(b).toBe(15)
     ]
@@ -95,7 +95,7 @@ val s = suite("std/async", [
     val w = worker((n: Int32): Int32 => n / z, () => null)
     val r = request(w, 5)
     close(w)
-    [
+    return [
       expect(r["type"]).toBe("error")
     ]
   ),
@@ -106,7 +106,7 @@ val s = suite("std/async", [
     val checks = [
       expect(await(p)).toBe("hello world")
     ]
-    checks
+    return checks
   ),
 
   test("async captures array val", () =>
@@ -115,7 +115,7 @@ val s = suite("std/async", [
     val checks = [
       expect(await(p)).toBe(20)
     ]
-    checks
+    return checks
   ),
 
   test("fault in thunk is caught as Error at await (div by zero)", () =>
@@ -127,7 +127,7 @@ val s = suite("std/async", [
     val checks = [
       expect(r["type"]).toBe("error")
     ]
-    checks
+    return checks
   ),
 
   test("fault in thunk: array out of bounds caught as Error", () =>
@@ -137,7 +137,7 @@ val s = suite("std/async", [
     val checks = [
       expect(r["type"]).toBe("error")
     ]
-    checks
+    return checks
   ),
 
   test("await flattens a nested promise (§32.2.3)", () =>
@@ -145,7 +145,7 @@ val s = suite("std/async", [
     val checks = [
       expect(await(p)).toBe(42)
     ]
-    checks
+    return checks
   ),
 
   test("program continues after a caught async fault", () =>
@@ -155,47 +155,47 @@ val s = suite("std/async", [
     val checks = [
       expect(good).toBe(8)
     ]
-    checks
+    return checks
   ),
 
   test("race resolves with first to complete", () =>
     val w = await(race([
       async(() =>
         sleep(150)
-        "slow"
+        return "slow"
       ),
       async(() =>
         sleep(5)
-        "fast"
+        return "fast"
       )
     ]))
     val checks = [
       expect(w).toBe("fast")
     ]
-    checks
+    return checks
   ),
 
   test("timeout expires to null when too slow", () =>
     val slow = async(() =>
       sleep(200)
-      "done"
+      return "done"
     )
     val checks = [
       expect(await(timeout(slow, 20))).toBeNull()
     ]
-    checks
+    return checks
   ),
 
   test("timeout result can be defaulted with ??", () =>
     val slow = async(() =>
       sleep(200)
-      "done"
+      return "done"
     )
     val checks = [
       expect(await(timeout(slow, 20)) ?? "fallback").toBe("fallback"),
       expect(await(timeout(async(() => "ok"), 1000)) ?? "fallback").toBe("ok")
     ]
-    checks
+    return checks
   ),
 
   test("timeout passes the value through when fast", () => [
@@ -212,7 +212,7 @@ val s = suite("std/async", [
     val checks = [
       expect(r["type"]).toBe("error")
     ]
-    checks
+    return checks
   ),
 
   test("pool runs queued tasks", () =>
@@ -223,7 +223,7 @@ val s = suite("std/async", [
     val checks = [
       expect(unwrapInt(await(p1)) + unwrapInt(await(p2))).toBe(30)
     ]
-    checks
+    return checks
   ),
 
   test("pool task fault is isolated as Error", () =>
@@ -233,7 +233,7 @@ val s = suite("std/async", [
     val checks = [
       expect(r["type"]).toBe("error")
     ]
-    checks
+    return checks
   ),
 
   test("shared get/set snapshot", () =>
@@ -241,7 +241,7 @@ val s = suite("std/async", [
     val before = get(sh).toString()
     set(sh, [9])
     val after = get(sh).toString()
-    [
+    return [
       expect(before).toBe("[1, 2, 3]"),
       expect(after).toBe("[9]")
     ]
@@ -254,7 +254,7 @@ val s = suite("std/async", [
       () => withLock(box, a => push(a, 1)),
       () => withLock(box, a => push(a, 1))
     ])
-    [
+    return [
       expect(length(get(box))).toBe(3)
     ]
   ),
@@ -272,7 +272,7 @@ val s = suite("std/async", [
       () => length(table),
       () => length(table)
     ])
-    [
+    return [
       expect(results.toString()).toBe("[5, 5, 5]")
     ]
   ),
@@ -284,7 +284,7 @@ val s = suite("std/async", [
     val n2: Int32 = get(si)
     val sum: Int32 = n + n2
     val doubled: Int32 = withLock(si, x => x * 2)
-    [
+    return [
       expect(sum).toBe(15),
       expect(doubled).toBe(20)
     ]
@@ -295,7 +295,7 @@ val s = suite("std/async", [
     val str: String = get(ss)
     set(ss, "world")
     val str2: String = get(ss)
-    [
+    return [
       expect(str).toBe("hello"),
       expect(str2).toBe("world")
     ]
@@ -308,7 +308,7 @@ val s = suite("std/async", [
     set(sp, { "x": 7, "y": 8 })
     val q = get(sp)
     val qy: Int32 = q["y"]
-    [
+    return [
       expect(px).toBe(1),
       expect(qy).toBe(8)
     ]

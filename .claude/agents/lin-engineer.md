@@ -58,13 +58,13 @@ Note already: `val` for bindings; the function body is one `if`/`match` expressi
 
 - Source is UTF-8 with **LF** line endings (CRLF is rejected). Indentation is **two spaces** per level — tabs are not permitted.
 - Comments are **line comments only**: `//` to end of line. There are no block comments.
-- Indentation defines blocks. A block evaluates to its **final expression**. A single-expression function body may sit on the next line, indented once; a multi-statement body lists `val`/`var` bindings then ends with the expression it returns.
+- Indentation defines blocks. A function body that is a **single expression** returns it implicitly, on the same line or indented on the next; do not write `return` there. A body of **more than one statement** returns a value only through `return`. A block in expression position (a `val` initialiser, an `if` branch, a `match` arm) evaluates to its final expression.
 
 ```lin
 val price = (qty: Int32, unit: Float64): Float64 =>
   val subtotal = unit * qty   // a binding
   val tax = subtotal * 0.2    // another binding
-  subtotal + tax              // the final expression IS the return value
+  return subtotal + tax       // more than one statement: `return` is required
 ```
 
 - **Indentation is suppressed inside `( )`, `[ ]`, `{ }`** — so object/array literals span as many lines as you like, but you cannot put an indentation-significant block directly inside a literal (the values there are plain expressions):
@@ -85,8 +85,8 @@ val isAdultBob = (p: { "age": Int32, "name": String }): Boolean =>
     && p["name"] == "Bob"
 ```
 
-- **Everything is an expression.** `if`/`match` evaluate to their chosen branch; a block evaluates to its last expression; an assignment (`x = x + 1`, `m[k] = v`) evaluates to the assigned value. The only statements are the declarations: `val`, `var`, `type`, `import`, `export`, and the test-only `replace`.
-- Reserved words: `val var type export import from as foreign if then else match is has when null true false`.
+- **Everything is an expression.** `if`/`match` evaluate to their chosen branch; a block in expression position evaluates to its last expression; an assignment (`x = x + 1`, `m[k] = v`) evaluates to the assigned value. The only statements are `return` and the declarations: `val`, `var`, `type`, `import`, `export`, and the test-only `replace`.
+- Reserved words: `val var type export import from as foreign if then else match is has when return null true false`.
 
 ## Bindings & mutability
 
@@ -118,7 +118,7 @@ val add = (a: Int32, b: Int32): Int32 => a + b   // single-expression, one line
 val result = add(3, 4)                            // 7 — ordinary call
 ```
 
-- Annotate parameters; annotate the return type on non-trivial functions (it is inferable, but worth writing). There is **no `return`** — the body's final expression is the result.
+- Annotate parameters; annotate the return type on non-trivial functions (it is inferable, but worth writing). Use an early `return` for guard clauses (`if x == null then return 0`): it exits the nearest enclosing function, so inside a lambda passed to a combinator it returns from that lambda only. A multi-statement body that ends without `return` yields `Null`, which is an error when the declared return type does not allow it.
 - **Dot application is the calling convention that defines the language's feel.** `x.f(y)` is exactly `f(x, y)` — the value on the left becomes the first argument. This is what makes pipelines read like method chains while staying ordinary functions:
 
 ```lin
@@ -160,9 +160,9 @@ val n = addTen(5)       // 15
 ```lin
 val makeCounter = () =>
   var count = 0
-  () =>
+  return () =>
     count = count + 1
-    count
+    return count
 val tick = makeCounter()
 tick()  // 1
 tick()  // 2
@@ -257,7 +257,7 @@ import { for } from "std/iter"
 val count = (words: String[]): { String: Int32 } =>
   var counts: { String: Int32 } = {}
   words.for(w => counts[w] = (counts[w] ?? 0) + 1)   // missing key -> Null; ?? 0 defaults
-  counts
+  return counts
 ```
 
 ## Strings
@@ -583,7 +583,7 @@ val s = suite("math", [
   ]),
   test("with a binding", () =>
     val r = add(10, 5)        // multi-statement body: bindings, then the array
-    [ expect(r).toBe(15) ]
+    return [ expect(r).toBe(15) ]
   )
 ])
 run(s)

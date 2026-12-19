@@ -24,7 +24,7 @@ val s = suite("raspberry-telemetry", [
   // --- Bit helpers ---
   test("packs and unpacks two 4-bit nibbles", () =>
     val b = packNibbles(0xA, 0x5)
-    [
+    return [
       expect(b).toBe(165),
       expect(highNibble(b)).toBe(10),
       expect(lowNibble(b)).toBe(5)
@@ -41,7 +41,7 @@ val s = suite("raspberry-telemetry", [
     val a: UInt8[] = [1, 2, 3]
     val b: UInt8[] = [255, 1, 2]
     val empty: UInt8[] = []
-    [
+    return [
       expect(checksum(a)).toBe(0), // 1^2^3 == 0
       expect(checksum(b)).toBe(252), // 255^1^2
       expect(checksum(empty)).toBe(0)
@@ -54,7 +54,7 @@ val s = suite("raspberry-telemetry", [
   test("encodes the documented TLV layout plus a checksum trailer", () =>
     val frame = encodeTelemetry(sample)
     val body: UInt8[] = frame.slice(0, frame.length() - 1)
-    [
+    return [
       expect(frame.length()).toBe(20), // 19-byte body + 1 checksum byte
       expect(frame[0]).toBe(1), // tag battery
       expect(frame[3]).toBe(87), // battery value
@@ -93,7 +93,7 @@ val s = suite("raspberry-telemetry", [
       "health": 15,
       "link": 15
     }
-    [
+    return [
       expect(decodeTelemetry(encodeTelemetry(cold))).toBe(cold),
       expect(decodeTelemetry(encodeTelemetry(warm))).toBe(warm)
     ]
@@ -105,14 +105,14 @@ val s = suite("raspberry-telemetry", [
     val body: UInt8[] = frame.slice(0, frame.length() - 1)
     // Re-attach a deliberately wrong trailer (real checksum XOR 0xFF).
     val tampered: UInt8[] = body.concat([checksum(body) ^ 0xFF])
-    [
+    return [
       expect(decodeTelemetry(tampered) is Error).toBe(true)
     ]
   ),
 
   test("rejects an empty frame as an Error", () =>
     val empty: UInt8[] = []
-    [
+    return [
       expect(decodeTelemetry(empty) is Error).toBe(true)
     ]
   )

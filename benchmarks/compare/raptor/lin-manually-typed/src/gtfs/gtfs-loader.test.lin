@@ -25,7 +25,7 @@ val wednesday: DayOfWeek = 3
 val s = suite("gtfs/gtfs-loader", [
   test("loads the single fixture trip", () =>
     val [trips, transfers, interchange, stops] = loadGtfs(FIXTURE)
-    [
+    return [
       expect(trips.length()).toBe(1)
     ]
   ),
@@ -33,7 +33,7 @@ val s = suite("gtfs/gtfs-loader", [
   test("a calendar_dates exception_type=2 removes the service on that date", () =>
     val [trips, transfers, interchange, stops] = loadGtfs(FIXTURE)
     val service = trips[0]["service"]
-    [
+    return [
       // 2025-09-03 (Wed) is a normal running weekday.
       expect(runsOn(service, 20250903u32, wednesday)).toBe(true),
       // 2025-09-02 (Tue) is removed by the calendar_dates exception, even though Tuesday runs.
@@ -43,7 +43,7 @@ val s = suite("gtfs/gtfs-loader", [
 
   test("a passing point is not a call, and a trip with fewer than two calls is dropped", () =>
     val [trips, transfers, interchange, stops] = loadGtfs(CALLS_FIXTURE)
-    [
+    return [
       expect(trips.length()).toBe(1),
       expect(trips[0]["stopTimes"].length()).toBe(2),
       expect(trips[0]["stopTimes"][1]["stop"]).toBe("B")
@@ -52,7 +52,7 @@ val s = suite("gtfs/gtfs-loader", [
 
   test("transfers.txt gives a footpath its window and drops transfer types 3, 4 and 5", () =>
     val [trips, transfers, interchange, stops] = loadGtfs(CALLS_FIXTURE)
-    [
+    return [
       expect(interchange["A"]).toBe(120u32),
       expect(transfers["A"].length()).toBe(1),
       expect(transfers["A"][0]["destination"]).toBe("C"),

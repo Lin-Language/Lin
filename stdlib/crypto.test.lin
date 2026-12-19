@@ -12,7 +12,7 @@ import { sha256, sha256Hex, sha512, sha512Hex, sha1, sha1Hex, md5, md5Hex, hashS
 // equality check rather than masking a regression.
 val hexRoundTrip = (hex: String): String =>
   val bytes = fromHex(hex)
-  match bytes
+  return match bytes
     is Error => "<error>"
     else => toHex(bytes)
 
@@ -134,7 +134,7 @@ val s = suite("std/crypto", [
 
   test("toHex of empty buffer", () =>
     val empty: UInt8[] = []
-    [expect(toHex(empty)).toBe("")]
+    return [expect(toHex(empty)).toBe("")]
   ),
 
   test("fromHex round-trips toHex", () => [
@@ -173,13 +173,13 @@ val s = suite("std/crypto", [
   test("constantTimeEqual on HMAC tags (dot form)", () =>
     val tag = hmacSha256(toBytes("k"), toBytes("m"))
     val tag2 = hmacSha256(toBytes("k"), toBytes("m"))
-    [expect(tag.constantTimeEqual(tag2)).toBe(true)]
+    return [expect(tag.constantTimeEqual(tag2)).toBe(true)]
   ),
 
   test("constantTimeEqual empty buffers are equal", () =>
     val a: UInt8[] = []
     val b: UInt8[] = []
-    [expect(constantTimeEqual(a, b)).toBe(true)]
+    return [expect(constantTimeEqual(a, b)).toBe(true)]
   ),
 
   // --- randomBytes ---------------------------------------------------------
@@ -206,7 +206,7 @@ val s = suite("std/crypto", [
 
   test("uuidV4 has version-4 nibble", () =>
     val u = uuidV4()
-    [expect(substring(u, 14, 15)).toBe("4")]
+    return [expect(substring(u, 14, 15)).toBe("4")]
   ),
 
   test("uuidV4 draws are distinct", () => [
@@ -219,20 +219,20 @@ val s = suite("std/crypto", [
 
   test("uuidV7 has version-7 nibble", () =>
     val u = uuidV7()
-    [expect(substring(u, 14, 15)).toBe("7")]
+    return [expect(substring(u, 14, 15)).toBe("7")]
   ),
 
   test("uuidV7 is time-ordered (later sorts greater)", () =>
     val a = uuidV7()
     val b = uuidV7()
-    [expect(a < b).toBe(true)]
+    return [expect(a < b).toBe(true)]
   ),
 
   // --- streaming Hasher ----------------------------------------------------
   test("Hasher one chunk equals one-shot sha256", () =>
     val h = newHasher("sha256")
     val out = if h is Error then "err" else digestHex(update(h, toBytes("abc")))
-    [
+    return [
       expect(out).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     ]
   ),
@@ -243,7 +243,7 @@ val s = suite("std/crypto", [
       "err"
     else
       digestHex(update(update(update(h, toBytes("a")), toBytes("b")), toBytes("c")))
-    [
+    return [
       expect(out).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     ]
   ),
@@ -251,7 +251,7 @@ val s = suite("std/crypto", [
   test("Hasher digest (raw) is 32 bytes for sha256", () =>
     val h = newHasher("sha256")
     val n = if h is Error then -1 else length(digest(update(h, toBytes("abc"))))
-    [expect(n).toBe(32)]
+    return [expect(n).toBe(32)]
   ),
 
   test("Hasher sha512 chained matches one-shot", () =>
@@ -260,7 +260,7 @@ val s = suite("std/crypto", [
       "err"
     else
       digestHex(update(update(h, toBytes("a")), toBytes("bc")))
-    [
+    return [
       expect(out).toBe(
         "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
       )
@@ -271,7 +271,7 @@ val s = suite("std/crypto", [
     val h = newHasher("md5")
     val empty: UInt8[] = []
     val out = if h is Error then "err" else digestHex(update(h, empty))
-    [expect(out).toBe("d41d8cd98f00b204e9800998ecf8427e")]
+    return [expect(out).toBe("d41d8cd98f00b204e9800998ecf8427e")]
   ),
 
   test("newHasher unknown algorithm is an Error", () => [
@@ -281,7 +281,7 @@ val s = suite("std/crypto", [
   test("Hasher update dot-application form", () =>
     val h = newHasher("sha256")
     val out = if h is Error then "err" else h.update(toBytes("abc")).digestHex()
-    [
+    return [
       expect(out).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     ]
   )

@@ -4,7 +4,7 @@ import { DEFAULT_FRAMES, parseOptions } from "./cli"
 val s = suite("cli", [
   test("no arguments means an interactive game", () =>
     val o = parseOptions([])
-    [
+    return [
       expect(o["headless"]).toBe(false),
       expect(o["frames"]).toBe(DEFAULT_FRAMES),
       expect(o["screenshot"]).toBe(null)
@@ -19,7 +19,7 @@ val s = suite("cli", [
       "--screenshot",
       "/tmp/a.png"
     ])
-    [
+    return [
       expect(o["headless"]).toBe(true),
       expect(o["frames"]).toBe(42),
       expect(o["screenshot"]).toBe("/tmp/a.png")

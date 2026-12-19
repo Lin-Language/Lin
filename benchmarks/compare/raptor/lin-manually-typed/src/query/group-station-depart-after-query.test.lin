@@ -25,7 +25,7 @@ val runPlan = (trips: Trip[], origins: String[], destinations: String[], time: U
   }
   val result = plan(query, origins, destinations, date, time)
   setDefaultTrip(result)
-  result
+  return result
 
 // As runPlan, but with a transfer index — exercises scanTransfers + the MULTI-ROUND scan while-loop,
 // whose inner closure captures the raptor. A prior over-release (a sealed record passed to a `Named`
@@ -35,7 +35,7 @@ val runPlanTransfer = (trips: Trip[], transfers: TransfersByOrigin, origins: Str
   val raptor = create(trips, transfers, {}, null)
   val jf: ResultsFactory = getResults
   val query = createGroupStationDepartAfterQuery(raptor, jf, 1, [createMultipleCriteriaFilter()])
-  plan(
+  return plan(
     query,
     origins,
     destinations,
@@ -52,7 +52,7 @@ val runPlanDays = (trips: Trip[], origins: String[], destinations: String[], tim
   val raptor = create(trips, {}, {}, null)
   val jf: ResultsFactory = getResults
   val query = createGroupStationDepartAfterQuery(raptor, jf, maxDays, [createMultipleCriteriaFilter()])
-  plan(
+  return plan(
     query,
     origins,
     destinations,

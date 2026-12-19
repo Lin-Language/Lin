@@ -12,4 +12,4 @@ export val solve = (s: String): Int32 =>
     "u"
   ]
   val chars = s.toLower().split("")
-  length(chars.filter(c => vowels.filter(v => v == c).length() > 0))
+  return length(chars.filter(c => vowels.filter(v => v == c).length() > 0))

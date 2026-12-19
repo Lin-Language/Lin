@@ -36,7 +36,7 @@ val playHeadless = (r: Renderer, m: Meshes, frames: Int32, screenshot: String | 
   val last = range(0, frames).reduce(newGame(), (g, frame) =>
     val next = step(g, autopilot(g))
     drawGame(r, m, next)
-    next
+    return next
   )
   print(
     "rendered ${frames} frames on ${deviceName(r)}; score ${last["score"]}, lives ${last["lives"]}"
@@ -45,7 +45,7 @@ val playHeadless = (r: Renderer, m: Meshes, frames: Int32, screenshot: String | 
     print("screenshot ${screenshot}: ${savePng(r, screenshot)}")
   val checks = runChecks(r, last)
   checks.for(c => print("${if c["ok"] then "PASS" else "FAIL"} ${c["name"]} [${c["detail"]}]"))
-  if checks.every(c => c["ok"]) then EXIT_OK else EXIT_CHECK_FAILED
+  return if checks.every(c => c["ok"]) then EXIT_OK else EXIT_CHECK_FAILED
 
 // Interactive loop until the window is closed or Escape is pressed.
 val playInteractive = (r: Renderer, m: Meshes, window: Ptr | Null): Int32 =>
@@ -62,10 +62,10 @@ val playInteractive = (r: Renderer, m: Meshes, window: Ptr | Null): Int32 =>
         shownTitle = title(game)
         setTitle(window, title(game))
       if !presenting(r) then delay(FRAME_MS)
-    !quit
+    return !quit
   )
   print("final score ${game["score"]}${if gameOver(game) then " (game over)" else ""}")
-  EXIT_OK
+  return EXIT_OK
 
 val options = parseOptions(args())
 if options["headless"] then setVideoDriver("offscreen")

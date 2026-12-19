@@ -9,7 +9,7 @@ val m: Float64[] = mat3(2.0, 3.0, 0.0, 4.0, 5.0, 0.0, 0.0, 0.0, 1.0)
 val s = suite("matrix", [
   test("identity * M preserves M (diagonal spot-checks)", () =>
     val p = matMul(identity, m)
-    [
+    return [
       expect(mat3Get(p, 0, 0).toFixed(1)).toBe("2.0"),
       expect(mat3Get(p, 1, 1).toFixed(1)).toBe("5.0"),
       expect(mat3Get(p, 2, 2).toFixed(1)).toBe("1.0")
@@ -19,7 +19,7 @@ val s = suite("matrix", [
   test("rotation 90 deg maps (1,0) to (0,1)", () =>
     val rot = rotation2D(PI / 2.0)
     val pt = applyToVec(rot, vec2(1.0, 0.0))
-    [
+    return [
       expect(pt["x"].toFixed(4)).toBe("0.0000"),
       expect(pt["y"].toFixed(4)).toBe("1.0000")
     ]
@@ -28,7 +28,7 @@ val s = suite("matrix", [
   test("rotation 0 deg is the identity on a point", () =>
     val rot = rotation2D(0.0)
     val pt = applyToVec(rot, vec2(3.0, 4.0))
-    [
+    return [
       expect(pt["x"].toFixed(4)).toBe("3.0000"),
       expect(pt["y"].toFixed(4)).toBe("4.0000")
     ]
@@ -39,7 +39,7 @@ val s = suite("matrix", [
   test("rotation preserves magnitude", () =>
     val rot = rotation2D(PI / 2.0)
     val pt = applyToVec(rot, vec2(3.0, 4.0))
-    [
+    return [
       expect(magnitude(pt).toFixed(4)).toBe("5.0000")
     ]
   ),
@@ -47,7 +47,7 @@ val s = suite("matrix", [
   test("rotated unit vector is orthogonal to the original", () =>
     val rot = rotation2D(PI / 2.0)
     val pt = applyToVec(rot, vec2(1.0, 0.0))
-    [
+    return [
       expect(dot(vec2(1.0, 0.0), pt).toFixed(4)).toBe("0.0000")
     ]
   ),
@@ -55,7 +55,7 @@ val s = suite("matrix", [
   test("angle between a vector and its 90 deg rotation is PI/2", () =>
     val rot = rotation2D(PI / 2.0)
     val pt = applyToVec(rot, vec2(1.0, 0.0))
-    [
+    return [
       expect(angleBetween(vec2(1.0, 0.0), pt).toFixed(4)).toBe((PI / 2.0).toFixed(4))
     ]
   )

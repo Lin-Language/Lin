@@ -36,4 +36,4 @@ export val solve = (a: Int32[], b: Int32[]): Int32[] =>
       j = j + 1
       true
   )
-  result
+  return result

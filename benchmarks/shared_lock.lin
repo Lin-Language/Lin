@@ -16,7 +16,7 @@ val box: Shared<Int32[]> = shared([])
 // reference across threads (atomic refcount), not copied (the nesting rule).
 val hammer = (iters: Int32): Int32 =>
   range(0, iters).for(i => withLock(box, a => push(a, 1)))
-  0
+  return 0
 
 val tasks = parallel([
   () => hammer(300000),

@@ -90,7 +90,7 @@ import { readFile, readJson } from "std/fs"
 
 val loadConfig = (path: String): AnyVal =>
   val fileResult = readFile(path)
-  match fileResult
+  return match fileResult
     is Error =>
       { "type": "failure", "error": "cannot read config: ${fileResult["message"]}" }
     else =>

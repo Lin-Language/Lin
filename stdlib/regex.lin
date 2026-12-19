@@ -83,7 +83,7 @@ export val split = (re: Regex, s: String): String[] =>
 // @returns true if `pattern` matches `s`, or the compile Error if `pattern` is invalid.
 export val matches = (pattern: String, s: String): Boolean | Error =>
   val re = compile(pattern)
-  if re is Error then
+  return if re is Error then
     re
   else
     isMatch(re, s)

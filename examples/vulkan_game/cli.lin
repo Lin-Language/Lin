@@ -14,11 +14,11 @@ export type Options = { "headless": Boolean, "frames": Int32, "screenshot": Stri
 // The argument following `flag`, or Null when the flag is absent or last.
 val valueOf = (args: String[], flag: String): String | Null =>
   val at = args.indexOf(flag)
-  if at < 0 || at + 1 >= args.length() then null else args[at + 1]
+  return if at < 0 || at + 1 >= args.length() then null else args[at + 1]
 
 export val parseOptions = (args: String[]): Options =>
   val frames = tryParseInt32(valueOf(args, "--frames") ?? "")
-  {
+  return {
     "headless": args.indexOf("--headless") >= 0,
     "frames": frames ?? DEFAULT_FRAMES,
     "screenshot": valueOf(args, "--screenshot")

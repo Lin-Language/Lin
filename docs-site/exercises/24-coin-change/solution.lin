@@ -14,7 +14,7 @@ export val solve = (coins: Int32[], amount: Int32): Int32 =>
           set(dp, i, prev + 1)
     )
   )
-  if dp[amount] > amount then
+  return if dp[amount] > amount then
     -1
   else
     dp[amount]

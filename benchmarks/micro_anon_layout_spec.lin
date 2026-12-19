@@ -21,6 +21,6 @@ val step = (i: Int32): Int32 =>
   val x = id(r)
   val y = outer(r)
   val z = viaGen(r)
-  x["b"] + y["b"] + z["b"] + bump(id(r)) - 4 * i
+  return x["b"] + y["b"] + z["b"] + bump(id(r)) - 4 * i
 
 print(toString(range(0, 3000000).reduce(0, (acc, i) => acc + step(i))))

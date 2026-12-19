@@ -407,7 +407,7 @@ print(message)
 // Spawn a background task
 val p = async(() =>
   val result = fetchJson("https://api.example.com/data")
-  result["value"]
+  return result["value"]
 )
 
 // Block until done

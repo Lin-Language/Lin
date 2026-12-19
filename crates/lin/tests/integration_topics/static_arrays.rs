@@ -78,7 +78,7 @@ val bump = (a: Float64[], i: Int32): Null =>
   set(a, i, a[i] + 1.5)
 
 val sumTo = (i: Int32, acc: Float64): Float64 =>
-  if i >= 3 then acc else sumTo(i + 1, acc + xs[i])
+  return if i >= 3 then acc else sumTo(i + 1, acc + xs[i])
 
 bump(xs, 1)
 set(xs, 0, 5.0)
@@ -182,7 +182,7 @@ import { set } from "std/array"
 val acc: Float64[] = [0.0, 0.0, 0.0]
 
 val pairs = (i: Int32, j: Int32): Null =>
-  if i >= 2 then
+  return if i >= 2 then
     null
   else if j >= 3 then
     pairs(i + 1, i + 2)
@@ -195,7 +195,7 @@ val step = (): Null =>
   pairs(0, 1)
 
 val run = (n: Int32): Null =>
-  if n >= 1000 then
+  return if n >= 1000 then
     null
   else
     step()
@@ -230,10 +230,10 @@ import { toString } from "std/string"
 val twice = (n: Int32): Int32 => n + n
 
 val inner = (i: Int32, acc: Int32): Int32 =>
-  if i >= 4 then acc else inner(i + 1, acc + twice(i))
+  return if i >= 4 then acc else inner(i + 1, acc + twice(i))
 
 val outer = (j: Int32, acc: Int32): Int32 =>
-  if j >= 4 then acc else outer(j + 1, acc + inner(0, 0))
+  return if j >= 4 then acc else outer(j + 1, acc + inner(0, 0))
 
 print(toString(outer(0, 0)))
 "#;
@@ -254,7 +254,7 @@ import { toString } from "std/string"
 val step = (i: Int32): Int32 => if i > 100 then i else step(i + 7)
 
 val loop = (i: Int32, acc: Int32): Int32 =>
-  if i >= 4 then acc else loop(i + 1, acc + step(i))
+  return if i >= 4 then acc else loop(i + 1, acc + step(i))
 
 print(toString(loop(0, 0)))
 "#;
@@ -269,10 +269,10 @@ fn test_hinted_function_on_a_call_cycle_builds() {
 import { toString } from "std/string"
 
 val ping = (i: Int32, acc: Int32): Int32 =>
-  if i >= 4 then acc else pong(i + 1, acc + 1)
+  return if i >= 4 then acc else pong(i + 1, acc + 1)
 
 val pong = (i: Int32, acc: Int32): Int32 =>
-  if i >= 4 then acc else ping(i + 1, acc + 2)
+  return if i >= 4 then acc else ping(i + 1, acc + 2)
 
 print(toString(ping(0, 0)))
 "#;
@@ -285,7 +285,7 @@ fn test_counter_bound_far_from_the_start_does_not_overflow() {
 import { toString } from "std/string"
 
 val f = (i: Int64, n: Int32): Int64 =>
-  if i >= 9223372036854775807 || n >= 3 then i else f(i + 1, n + 1)
+  return if i >= 9223372036854775807 || n >= 3 then i else f(i + 1, n + 1)
 
 print(toString(f(-5, 0)))
 "#;

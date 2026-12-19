@@ -14,10 +14,10 @@ import { for, range } from "std/iter"
 // handler (the worker gets its own copy), not a module-level `var` (ADR-042).
 val makeAcc = (): Worker<Int32, Int32> =>
   var total = 0
-  worker(
+  return worker(
     (n: Int32): Int32 =>
       total = total + n
-      total,
+      return total,
     () => null
   )
 val acc = makeAcc()

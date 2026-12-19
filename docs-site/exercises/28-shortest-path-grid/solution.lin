@@ -4,7 +4,7 @@ import { while } from "std/iter"
 
 export val solve = (grid: Int32[][]): Int32 =>
   val rows = grid.length()
-  if rows == 0 then
+  return if rows == 0 then
     -1
   else
     val cols = grid[0].length()

@@ -92,7 +92,7 @@ export val md5Hex = (data: UInt8[]): String =>
 export val hashString = (s: String, algorithm: String): String =>
   val bytes = utf8Bytes(s)
   val algo = algorithm.toLower()
-  if algo == "sha512" then
+  return if algo == "sha512" then
     sha512Hex(bytes)
   else if algo == "sha1" then
     sha1Hex(bytes)

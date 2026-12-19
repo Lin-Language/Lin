@@ -11,7 +11,7 @@ val buildAndFreeze = (): Pt[] =>
   points.push({ "x": 1, "y": 2 })
   points.push({ "x": 3, "y": 4 })
   points.push({ "x": 5, "y": 6 })
-  frozen(points)
+  return frozen(points)
 
 // Regression: a record with INT-KEYED map fields (a GTFS-style calendar: `dates`/`days` keyed by
 // integer DateNumber / day-of-week) must freeze without crashing. freeze_map used to treat every
@@ -30,7 +30,7 @@ val buildServiceFrozen = (): Service[] =>
     },
     "dates": { 20250902u32: false, 20251225u32: true }
   })
-  frozen(services)
+  return frozen(services)
 
 // Regression: the SAME record shared by two live arrays. freeze's repack frees each element's
 // struct shell after copying it inline — but a shared shell is still referenced by the other
@@ -41,12 +41,12 @@ val sharedPt: Pt = { "x": 7, "y": 8 }
 val buildSharedFrozen = (): Pt[] =>
   val points: Pt[] = []
   points.push(sharedPt)
-  frozen(points)
+  return frozen(points)
 
 val readOtherShared = (): Pt[] =>
   val points: Pt[] = []
   points.push(sharedPt)
-  points
+  return points
 
 val s = suite("freeze", [
   test("freeze repacks record arrays to inline; every field reads back correctly", () => [
@@ -55,14 +55,14 @@ val s = suite("freeze", [
 
   test("sum across the frozen array", () =>
     val points = buildAndFreeze()
-    [
+    return [
       expect(points[0]["x"] + points[1]["y"] + points[2]["x"]).toBe(10)
     ]
   ),
 
   test("freeze of records with int-keyed map fields does not crash", () =>
     val services = buildServiceFrozen()
-    [
+    return [
       expect(services[0]["startDate"]).toBe(20250519u32),
       expect(services[0]["days"][2]).toBe(true),
       expect(services[0]["dates"][20250902u32]).toBe(false)
@@ -72,7 +72,7 @@ val s = suite("freeze", [
   test("freeze of an array sharing a record with another live array (no use-after-free)", () =>
     val frozenPoints = buildSharedFrozen()
     val livePoints = readOtherShared()
-    [
+    return [
       expect(frozenPoints[0]).toBe({ "x": 7, "y": 8 }),
       expect(livePoints[0]).toBe({ "x": 7, "y": 8 })
     ]

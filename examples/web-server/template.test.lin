@@ -21,7 +21,7 @@ val renderIndex = (): String | Error =>
 val s = suite("template", [
   test("renders index.jinja filling all holes", () =>
     val page = renderIndex()
-    match page
+    return match page
       is Error => [expect(page["message"]).toBe("")]
       else =>
         [
@@ -34,7 +34,7 @@ val s = suite("template", [
 
   test("inherits base layout and includes the footer partial", () =>
     val page = renderIndex()
-    match page
+    return match page
       is Error => [expect(page["message"]).toBe("")]
       else =>
         [
@@ -47,7 +47,7 @@ val s = suite("template", [
 
   test("leaves no unfilled {{ }} holes", () =>
     val page = renderIndex()
-    match page
+    return match page
       is Error => [expect(page["message"]).toBe("")]
       else => [expect(page.contains("{{")).toBe(false)]
   )

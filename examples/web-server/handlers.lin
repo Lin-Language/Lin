@@ -17,7 +17,7 @@ export val getIndex = (req: Request, config: Config): Response =>
     "version": "1.0"
   }
   val html = render("examples/web-server/views/index.jinja", data)
-  match html
+  return match html
     is Error => json(500, { "error": "template error: ${html["message"]}" })
     else => text(200, html)
 
@@ -35,7 +35,7 @@ export val getStatus = (req: Request, config: Config): Response =>
 // 500 when the graph can't be read.
 export val getRoute = (req: Request): Response =>
   val m = matchPath(req["path"], "/route/:from/:to")
-  if m == null then
+  return if m == null then
     json(404, { "error": "Not Found" })
   else
     // the route pattern captures both segments whenever it matches
@@ -58,7 +58,7 @@ export val getRoute = (req: Request): Response =>
 // GET /users/:id — a small example resource handler.
 export val getUser = (req: Request): Response =>
   val m = matchPath(req["path"], "/users/:id")
-  if m == null then
+  return if m == null then
     json(404, { "error": "Not Found" })
   else
     json(200, { "id": m["id"], "name": "User ${m["id"]}" })

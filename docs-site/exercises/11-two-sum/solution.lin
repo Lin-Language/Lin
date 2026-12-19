@@ -21,4 +21,4 @@ export val solve = (xs: Int32[], target: Int32): Int32[] =>
         i = i + 1
         true
   )
-  result
+  return result

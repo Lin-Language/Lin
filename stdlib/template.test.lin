@@ -12,35 +12,35 @@ val tmpDir = "/tmp/lin_test_template_layout.${pid()}"
 val s = suite("std/template", [
   test("renderWith substitutes variables", () =>
     val result = renderWith("Hello, {{ name }}!", { "name": "Lin" })
-    [
+    return [
       expect(result).toBe("Hello, Lin!")
     ]
   ),
 
   test("renderWith handles multiple variables", () =>
     val result = renderWith("{{ greeting }}, {{ name }}!", { "greeting": "Hi", "name": "world" })
-    [
+    return [
       expect(result).toBe("Hi, world!")
     ]
   ),
 
   test("renderWith renders missing variables as empty string", () =>
     val result = renderWith("[{{ missing }}]", { "name": "Lin" })
-    [
+    return [
       expect(result).toBe("[]")
     ]
   ),
 
   test("renderWith iterates with a for loop", () =>
     val result = renderWith("{% for n in items %}{{ n }},{% endfor %}", { "items": [1, 2, 3] })
-    [
+    return [
       expect(result).toBe("1,2,3,")
     ]
   ),
 
   test("renderWith branches with an if", () =>
     val result = renderWith("{% if show %}yes{% else %}no{% endif %}", { "show": true })
-    [
+    return [
       expect(result).toBe("yes")
     ]
   ),
@@ -53,14 +53,14 @@ val s = suite("std/template", [
         { "name": "bob", "admin": false }
       ]
     })
-    [
+    return [
       expect(result).toBe("ada* bob ")
     ]
   ),
 
   test("renderWith returns Error on template syntax error", () =>
     val result = renderWith("{% for x in %}", {})
-    [
+    return [
       expect(result["type"]).toBe("error")
     ]
   ),
@@ -68,14 +68,14 @@ val s = suite("std/template", [
   test("render reads template from file", () =>
     writeFile(tmpTpl, "Value: {{ v }}")
     val result = render(tmpTpl, { "v": "42" })
-    [
+    return [
       expect(result).toBe("Value: 42")
     ]
   ),
 
   test("render returns error for missing file", () =>
     val result = render("/nonexistent/template.tpl", {})
-    [
+    return [
       expect(result["type"]).toBe("error")
     ]
   ),
@@ -93,7 +93,7 @@ val s = suite("std/template", [
       "{% extends \"base.jinja\" %}{% block body %}Hi {{ name }}{% endblock %}"
     )
     val result = render("${tmpDir}/child.jinja", { "name": "Lin" })
-    if result is Error then
+    return if result is Error then
       [expect(false).toBe(true)]
     else
       [

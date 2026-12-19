@@ -76,7 +76,7 @@ val s = suite("sum type with null", [
     var v = maybeShape(2)
     val first = describe(v)
     v = maybeShape(0)
-    [
+    return [
       expect(first).toBe("square 2.0"),
       expect(describe(v)).toBe("none")
     ]
@@ -88,7 +88,7 @@ val s = suite("sum type with null", [
       maybeShape(1),
       maybeShape(2)
     ]
-    [
+    return [
       expect(describe(arr[0])).toBe("none"),
       expect(describe(arr[1])).toBe("circle 1.5"),
       expect(describe(arr[2])).toBe("square 2.0")

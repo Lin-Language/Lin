@@ -30,7 +30,7 @@ export val createMultipleCriteriaFilter = (criteria: FilterCriteria[] = [earlies
 export val apply = (journeyFilter: JourneyFilter, journeys: Journey[]): Journey[] =>
   val sorted = journeys.sort(cmp)
 
-  sorted.filter((a, i) =>
+  return sorted.filter((a, i) =>
     !sorted.some((b, j) => j > i && journeyFilter["criteria"].every(c => c(a, b)))
   )
 

@@ -8,5 +8,5 @@ val applyN = <T>(f: (T) => T, n: Int32, x: T): T =>
   range(0, n).for(i =>
     acc = f(acc)
   )
-  acc
+  return acc
 print(toString(applyN(step, 10000000, 7)))

@@ -35,7 +35,7 @@ var tripCounter = 0
 export val t = (stopTimes: StopTime[]): Trip =>
   val id = tripCounter
   tripCounter = tripCounter + 1
-  {
+  return {
     "tripId": "trip${id}",
     "stopTimes": stopTimes,
     "serviceId": "svc${id}",
@@ -114,7 +114,7 @@ export val j = (legArgs: LegArg[]): Journey =>
         }
         push(legs, leg)
   )
-  {
+  return {
     "departureTime": depTime(legArgs),
     "arrivalTime": arrTime(legArgs),
     "legs": legs

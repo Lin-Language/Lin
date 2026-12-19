@@ -58,6 +58,7 @@ pub enum TokenKind {
     Import,
     As,
     Foreign,
+    Return,
 
     // Operators
     Plus,
