@@ -925,10 +925,15 @@ a copy and the write would not reach the caller. These are compile errors with t
 - reassigning a `var` that holds the parameter to a fresh record (`var cur = a; cur = { "balance": 1 }`), or to
   another inline parameter;
 - pushing a fresh record into an array whose elements are the parameter (`[a].push({ "balance": 1 })`);
-- writing through a value that may be the parameter or another record (`val p = if c then a else { "balance": 0 }`,
-  then `p["balance"] = 1`);
-- returning the parameter joined with another record (`if c then a else { "balance": 0 }`, `[a, { "balance": 0 }]`)
-  from a function whose return type is not annotated, when a call passes a record with other fields.
+
+A join of the parameter with a fresh record (`if c then a else { "balance": 0 }`, `[a, { "balance": 0 }]`) is
+an ordinary union of records. It may be returned, stored and written through: a write reaches the caller's record
+when the value is the parameter, and the fresh record otherwise. Returning, storing or passing on the whole
+parameter at the caller's type (`(a: {...}) => a`) shares it; only a flow into a slot of the declared type is a
+view and converts.
+
+A parameter annotated with a generic alias that resolves to an inline record (`(w: W<Int32>)`) keeps the caller's
+type the same way.
 
 Reading through such a join is allowed. A local annotated with a record type, inline or named, takes exactly
 those fields: `val view: { "balance": Int32 } = a` is a copy when the caller's record has other fields, and the

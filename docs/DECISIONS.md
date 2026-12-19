@@ -698,17 +698,19 @@ the bounds. Measured: a stored call with an exact layout 4.0 s to 0.77 s, a func
 a field read through a union argument 4.6 s to 0.8 s; a direct call with a write is unchanged.
 
 **Limits and trade-offs.**
-- A value that might be the parameter or a different record cannot be written through. A union of records is a
-  boxed copy, so a write through it would silently not reach the caller's record; it is a compile error instead
-  (reading through it is allowed). The same applies to a function that returns the parameter joined with another
-  record without an annotated return type, to reassigning a `var` holding the parameter to another record,
-  and to pushing a fresh record into an array of the parameter. Making these writes real needs a union
-  representation that shares its members.
+- A union of records holds its member records by shared pointer, so a join of the parameter with a fresh record
+  (`if c then a else { "balance": 0 }`) may be returned, stored and written through: the write reaches whichever
+  record the value is. Two cases stay compile errors because the result would be a copy: reassigning a `var` that
+  holds the parameter to a fresh record or to another inline parameter, and pushing a fresh record into an array
+  of the parameter.
+- A value whose static type is the hidden parameter has exactly the caller's layout. Returning, storing, capturing
+  or passing on the whole parameter at that type shares it; only a flow into a slot of the declared type is a
+  view, and converts.
 - Only the top-level parameter is bounded. A nested inline record inside a parameter keeps the declared type.
 - Past the specialisation budget (50 layouts per function) one shared copy that reads fields by name serves the
   remaining layouts, with a warning. Writes through it still reach the caller's record.
-- The per-layout specialisation of ADR-025 remains for parameters written as a generic alias instance
-  (`W<Int32>`) that resolves to an anonymous record.
+- A parameter written as a generic alias instance (`W<Int32>`) that resolves to an inline record gets the hidden
+  parameter too; the per-layout specialisation of ADR-025 is gone.
 
 **Rejected.** Keeping one clone per layout: it cannot give the result the caller's type, and each call form needed
 its own rule. Sharing through an annotated local (`val v: { "balance": Int32 } = acc`): a local annotated with a

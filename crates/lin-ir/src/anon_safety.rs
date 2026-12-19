@@ -122,17 +122,6 @@ fn only_wider(p: &Type, l: &Type) -> bool {
     }
 }
 
-/// True when `p` declares a container field that the caller's `l` types differently other than by
-/// carrying extra fields.
-fn hides_unsafe(p: &Type, l: &Type) -> bool {
-    match (p, l) {
-        (Type::Object { fields: pf, .. }, Type::Object { fields: lf, .. }) => pf
-            .iter()
-            .any(|(k, t)| lf.get(k).is_some_and(|lt| lt != t && is_container(t) && !only_wider(t, lt))),
-        _ => true,
-    }
-}
-
 fn pattern_slots(p: &TypedPattern, out: &mut Vec<usize>) {
     match p {
         TypedPattern::Binding(s, _, _) => out.push(*s),
@@ -551,7 +540,7 @@ impl Walker<'_> {
             }
             TypedExpr::MakeObject { fields, spreads, computed_fields, .. } => {
                 let mut cell: Vec<(String, Kind)> = Vec::new();
-                let mut entry = |cell: &mut Vec<(String, Kind)>, k: String, kind: Kind| {
+                let entry = |cell: &mut Vec<(String, Kind)>, k: String, kind: Kind| {
                     cell.retain(|(n, _)| *n != k);
                     if !matches!(kind, Kind::Plain) {
                         cell.push((k, kind));
