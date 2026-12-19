@@ -27,23 +27,28 @@ const MUTATORS: &[&str] = &["push", "set", "shuffleInPlace"];
 const MAIN: &str = "";
 
 #[derive(Default)]
-struct ModIndex {
-    fns: HashMap<usize, TypedExpr>,
+struct ModIndex<'a> {
+    fns: HashMap<usize, &'a TypedExpr>,
     aliases: HashMap<usize, usize>,
     imports: HashMap<usize, (String, String)>,
     names: HashMap<usize, String>,
 }
 
-fn index_expr(e: &TypedExpr, ix: &mut ModIndex) {
+fn index_expr<'a>(e: &'a TypedExpr, ix: &mut ModIndex<'a>) {
     if let TypedExpr::Function { params, .. } = e {
         for p in params {
             ix.names.insert(p.slot, p.name.clone());
         }
     }
+    if let TypedExpr::Block { stmts, .. } = e {
+        for s in stmts {
+            index_stmt(s, ix);
+        }
+    }
     for_each_child(e, &mut |c| index_expr(c, ix));
 }
 
-fn index_stmt(s: &TypedStmt, ix: &mut ModIndex) {
+fn index_stmt<'a>(s: &'a TypedStmt, ix: &mut ModIndex<'a>) {
     match s {
         TypedStmt::Val { slot, name, value, .. } | TypedStmt::Var { slot, name, value, .. } => {
             if let Some(n) = name {
@@ -51,7 +56,7 @@ fn index_stmt(s: &TypedStmt, ix: &mut ModIndex) {
             }
             match value {
                 TypedExpr::Function { .. } => {
-                    ix.fns.insert(*slot, value.clone());
+                    ix.fns.insert(*slot, value);
                 }
                 TypedExpr::LocalGet { slot: other, .. } if matches!(s, TypedStmt::Val { .. }) => {
                     ix.aliases.insert(*slot, *other);
@@ -79,7 +84,7 @@ fn index_stmt(s: &TypedStmt, ix: &mut ModIndex) {
 }
 
 /// Every direct child expression of `expr`, including statement values and branch bodies.
-fn for_each_child(expr: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
+fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
     match expr {
         TypedExpr::BinaryOp { left, right, .. } => {
             f(left);
@@ -171,18 +176,18 @@ fn for_each_child(expr: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
     }
 }
 
-enum Res {
+enum Res<'a> {
     /// A library function, by name.
     Std(String),
     /// A function whose body is known, in the module with this key.
-    Def { name: String, func: TypedExpr, module: String },
+    Def { name: String, func: &'a TypedExpr, module: String },
     Unknown,
 }
 
 struct Pass<'a> {
     main: &'a TypedModule,
     imports: &'a HashMap<String, TypedModule>,
-    index: RefCell<HashMap<String, Rc<ModIndex>>>,
+    index: RefCell<HashMap<String, Rc<ModIndex<'a>>>>,
     depth: Cell<usize>,
 }
 
@@ -191,7 +196,7 @@ impl<'a> Pass<'a> {
         if key == MAIN { Some(self.main) } else { self.imports.get(key) }
     }
 
-    fn index_of(&self, key: &str) -> Rc<ModIndex> {
+    fn index_of(&self, key: &str) -> Rc<ModIndex<'a>> {
         if let Some(ix) = self.index.borrow().get(key) {
             return ix.clone();
         }
@@ -206,7 +211,7 @@ impl<'a> Pass<'a> {
         ix
     }
 
-    fn resolve(&self, key: &str, func: &TypedExpr) -> Res {
+    fn resolve(&self, key: &str, func: &TypedExpr) -> Res<'a> {
         let TypedExpr::LocalGet { slot, ty, .. } = func else { return Res::Unknown };
         let ix = self.index_of(key);
         let mut slot = *slot;
@@ -220,7 +225,7 @@ impl<'a> Pass<'a> {
         }
         if let Some(f) = ix.fns.get(&slot) {
             let name = ix.names.get(&slot).cloned().unwrap_or_default();
-            return Res::Def { name, func: f.clone(), module: key.to_string() };
+            return Res::Def { name, func: f, module: key.to_string() };
         }
         let Some((path, name)) = ix.imports.get(&slot) else { return Res::Unknown };
         if path.starts_with("std/") {
@@ -228,7 +233,7 @@ impl<'a> Pass<'a> {
         }
         let Some(m) = self.imports.get(path) else { return Res::Unknown };
         let want = ty.erase_lambda_sets();
-        let mut found: Vec<&TypedExpr> = m
+        let mut found: Vec<&'a TypedExpr> = m
             .statements
             .iter()
             .filter_map(|s| match s {
@@ -240,7 +245,7 @@ impl<'a> Pass<'a> {
             found.retain(|f| f.ty().erase_lambda_sets() == want);
         }
         match found.as_slice() {
-            [f] => Res::Def { name: name.clone(), func: (*f).clone(), module: path.clone() },
+            [f] => Res::Def { name: name.clone(), func: f, module: path.clone() },
             _ => Res::Unknown,
         }
     }
@@ -266,7 +271,7 @@ impl<'a> Pass<'a> {
             return None;
         }
         self.depth.set(self.depth.get() + 1);
-        let v = self.judge_def(&module, &def, idx, real);
+        let v = self.judge_def(&module, def, idx, real);
         self.depth.set(self.depth.get() - 1);
         v
     }
@@ -275,7 +280,7 @@ impl<'a> Pass<'a> {
         let TypedExpr::Function { params, body, .. } = def else { return None };
         let classify = |f: &TypedExpr| self.classify(module, f);
         let anon_fn = |f: &TypedExpr| match self.resolve(module, f) {
-            Res::Def { func, .. } => Some(func),
+            Res::Def { func, .. } => Some(func.clone()),
             _ => None,
         };
         let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(module, f, i, r);
@@ -295,7 +300,7 @@ impl<'a> Pass<'a> {
         }
     }
 
-    fn walk(&self, key: &str, ix: &ModIndex, e: &TypedExpr, out: &mut Vec<Diagnostic>) {
+    fn walk(&self, key: &str, ix: &ModIndex<'a>, e: &TypedExpr, out: &mut Vec<Diagnostic>) {
         if let TypedExpr::Call { func, args, .. } = e {
             if let Type::Function { params, .. } = func.ty() {
                 for (i, a) in args.iter().enumerate() {
@@ -309,7 +314,7 @@ impl<'a> Pass<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn check_arg(&self, key: &str, ix: &ModIndex, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
+    fn check_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
         let mut inner = arg;
         while let TypedExpr::Coerce { expr, .. } = inner {
             inner = expr;
@@ -347,15 +352,15 @@ impl<'a> Pass<'a> {
             }
             Res::Def { func: def, module, .. } => {
                 self.depth.set(0);
-                self.judge_def(&module, &def, idx, &real)
+                self.judge_def(&module, def, idx, &real)
             }
             Res::Unknown => None,
         };
         let shown = |t: &Type| t.to_string();
         let copy_help = format!(
-            "declare {who} as `{decl}`, or pass a copy typed `{decl}` (`val copy: {decl} = [...{copy_of}]`; writes then reach the copy, not {who})",
+            "declare {who} as `{decl}`, or pass a copy typed `{decl}` (`val copy: {decl} = {spread}`; writes then reach the copy, not {who})",
+            spread = if matches!(declared, Type::Map { .. }) { format!("{{ ...{} }}", copy_of) } else { format!("[...{}]", copy_of) },
             who = who,
-            copy_of = copy_of,
             decl = shown(&declared)
         );
         let held = format!("{} is a {}", who, shown(&real));
