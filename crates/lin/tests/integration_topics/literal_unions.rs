@@ -827,3 +827,30 @@ print(g(1))
         &["12500000002", "3", "true", "false"],
     );
 }
+
+/// A wide literal union combines with `Float64` operands and widens into `Int64` parameters, results and records, and survives a thread boundary as an argument.
+#[test]
+fn wide_literal_union_widens_to_float_and_int64() {
+    check(
+        r####"import { print } from "std/io"
+import { async, await } from "std/async"
+type Big = 1 | 5000000000 | -5000000000
+val half = (x: Float64): Float64 => x / 2.0
+val wide = (x: Int64): Int64 => x * 2
+val b: Big = 5000000000
+val n: Big = -5000000000
+val s: Big = 1
+print(half(b + 0.0))
+print(half(n + 0.0))
+print(half(s + 0.0))
+print(wide(b))
+print(wide(n))
+val r: { "f": Float64, "i": Int64 } = { "f": b + 0.0, "i": n }
+print(r["f"])
+print(r["i"])
+val t = async(() => wide(n))
+print(await(t))
+"####,
+        &["2500000000.0", "-2500000000.0", "0.5", "10000000000", "-10000000000", "5000000000.0", "-5000000000", "-10000000000"],
+    );
+}
