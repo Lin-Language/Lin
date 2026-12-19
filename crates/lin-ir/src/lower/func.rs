@@ -1309,7 +1309,9 @@ pub(crate) fn finish_ret_exit(builder: &mut FuncBuilder, raw: Temp, raw_ty: Type
     let Some(block) = exit.block else { return (raw, raw_ty) };
     let mut incomings = exit.incomings;
     let mut cells_at = exit.cells_at;
-    if !builder.is_current_block_terminated() {
+    if !builder.is_current_block_terminated() && matches!(raw_ty, Type::Never) {
+        builder.terminate(Terminator::Unreachable);
+    } else if !builder.is_current_block_terminated() {
         let v = super::coerce::coerce_if_branch(raw, &raw_ty, &exit.ty, builder);
         incomings.push((v, builder.current_block));
         cells_at.push(builder.created_cells.iter().filter(|(_, _, blk)| *blk != BlockId(0)).cloned().collect());

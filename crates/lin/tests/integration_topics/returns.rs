@@ -2042,3 +2042,29 @@ fn test_migrate_return_rewrites_no_file_when_a_later_file_fails() {
     assert_eq!(fs::read_to_string(&good).unwrap(), source, "a.lin was rewritten although b.lin failed");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_return_on_every_path_of_an_inlined_lambda_has_no_dead_fallthrough_value() {
+    let src = prog(
+        r#"
+val one = [1, 2].map(x => if x == 1 then return { "a": "s" } else return { "a": "t" })
+print(toString(one))
+val two = [1, 2, 7].map(x =>
+  if x == 1 then
+    val q = x
+    return [q, 1]
+  else
+    return [2]
+)
+print(toString(two))
+val g = (x: Int32) =>
+  match x
+    is 1 => return "one"
+    else => return "other"
+print(toString([1, 2].map(g)))
+"#,
+    );
+    let want = ["[{\"a\": \"s\"}, {\"a\": \"t\"}]", "[[1, 1], [2], [2]]", "[\"one\", \"other\"]"];
+    assert_eq!(run(&src), want);
+    assert_eq!(run_rc_exact(&src), want);
+}
