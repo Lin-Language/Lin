@@ -837,3 +837,105 @@ impl crate::Checker {
         }
     }
 }
+
+/// Source offsets of every assignment (`name = ..`) in `expr`, by variable name, including inside
+/// nested functions.
+pub(crate) fn collect_assignments(expr: &Expr, out: &mut std::collections::HashMap<String, Vec<u32>>) {
+    use lin_parse::ast::{ArrayElement, ObjectField, Stmt, StringPart};
+    match expr {
+        Expr::Assign { target, value, span } => {
+            out.entry(target.clone()).or_default().push(span.start);
+            collect_assignments(value, out);
+        }
+        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::StringLit(..) | Expr::BoolLit(..) | Expr::NullLit(..)
+        | Expr::Ident(..) | Expr::TypeRef(..) => {}
+        Expr::StringInterp(parts, _) => {
+            for p in parts {
+                if let StringPart::Expr(e) = p {
+                    collect_assignments(e, out);
+                }
+            }
+        }
+        Expr::BinaryOp { left, right, .. } | Expr::Coalesce { left, right, .. } => {
+            collect_assignments(left, out);
+            collect_assignments(right, out);
+        }
+        Expr::UnaryOp { operand, .. } => collect_assignments(operand, out),
+        Expr::Call { func, args, .. } => {
+            collect_assignments(func, out);
+            args.iter().for_each(|a| collect_assignments(a, out));
+        }
+        Expr::DotCall { receiver, args, .. } => {
+            collect_assignments(receiver, out);
+            args.iter().flatten().for_each(|a| collect_assignments(a, out));
+        }
+        Expr::Index { object, key, .. } => {
+            collect_assignments(object, out);
+            collect_assignments(key, out);
+        }
+        Expr::If { condition, then_branch, else_branch, .. } => {
+            collect_assignments(condition, out);
+            collect_assignments(then_branch, out);
+            collect_assignments(else_branch, out);
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            collect_assignments(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_assignments(g, out);
+                }
+                collect_assignments(&arm.body, out);
+            }
+        }
+        Expr::Block(stmts, tail, ..) => {
+            for s in stmts {
+                match s {
+                    Stmt::Val { value, .. } | Stmt::Var { value, .. } | Stmt::Replace { value, .. } => {
+                        collect_assignments(value, out)
+                    }
+                    Stmt::Expr(e) => collect_assignments(e, out),
+                    Stmt::TypeDecl { .. } | Stmt::Import { .. } | Stmt::ForeignImport { .. } => {}
+                }
+            }
+            collect_assignments(tail, out);
+        }
+        Expr::Function { body, .. } => collect_assignments(body, out),
+        Expr::Object(fields, ..) => {
+            for f in fields {
+                match f {
+                    ObjectField::Pair(k, v) => {
+                        collect_assignments(k, out);
+                        collect_assignments(v, out);
+                    }
+                    ObjectField::Spread(e) => collect_assignments(e, out),
+                }
+            }
+        }
+        Expr::Array(elems, ..) => {
+            for e in elems {
+                match e {
+                    ArrayElement::Expr(e) | ArrayElement::Spread(e) => collect_assignments(e, out),
+                }
+            }
+        }
+        Expr::IndexAssign { object, key, value, .. } => {
+            collect_assignments(object, out);
+            collect_assignments(key, out);
+            collect_assignments(value, out);
+        }
+        Expr::Is { expr, .. } | Expr::Has { expr, .. } => collect_assignments(expr, out),
+        Expr::TupleArgs(es, _) => es.iter().for_each(|e| collect_assignments(e, out)),
+    }
+}
+
+/// `collect_assignments` over a module's top-level statements.
+pub(crate) fn collect_module_assignments(stmts: &[lin_parse::ast::Stmt], out: &mut std::collections::HashMap<String, Vec<u32>>) {
+    use lin_parse::ast::Stmt;
+    for s in stmts {
+        match s {
+            Stmt::Val { value, .. } | Stmt::Var { value, .. } | Stmt::Replace { value, .. } => collect_assignments(value, out),
+            Stmt::Expr(e) => collect_assignments(e, out),
+            _ => {}
+        }
+    }
+}

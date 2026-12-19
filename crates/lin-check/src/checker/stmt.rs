@@ -82,7 +82,10 @@ impl Checker {
     /// `check_stmt`, appending the statement AND any trailing statements it queued (nested
     /// destructuring sub-patterns) to `out`, in order.
     pub(crate) fn check_stmt_into(&mut self, stmt: &Stmt, out: &mut Vec<TypedStmt>) -> Result<(), Diagnostic> {
-        match self.check_stmt(stmt) {
+        let log_mark = self.closure_log.len();
+        let checked = self.check_stmt(stmt);
+        self.sweep_closure_log(log_mark);
+        match checked {
             Ok(ts) => {
                 out.push(ts);
                 out.append(&mut self.trailing_stmts);
