@@ -1688,19 +1688,18 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         let dyn_dest = dyn_container(obj_ty);
-        // A raw `*SumNode` stored into an array of the same sum: wrap the node in a keep-packed
-        // `TAG_SUMNODE` box (O(1), no materialised map). The IR consumes the node's reference, which the
-        // box takes over; `lin_array_set_owned` then moves the box into the slot.
+        // A raw `*SumNode` stored into an array of the same sum: store the node itself in a keep-packed
+        // `TAG_SUMNODE` slot (O(1), no materialised map, no box). The IR consumes the node's reference, which
+        // `lin_array_set_sumnode_owned` moves into the slot.
         if let (Type::Array(inner), true, true) = (obj_ty, value.is_pointer_value(), val_repr.sumnode_sum_ty().is_some()) {
             if Self::is_sum_type(inner) && Type::same_sum_tags(inner, val_ty) {
                 let idx = self.array_index_to_i64(key, key_ty);
                 self.emit_array_write_bounds_check(obj, idx);
-                let boxed = self.compile_ir_box_keep_sumnode(value);
                 let ptr_ty = self.context.ptr_type(AddressSpace::default());
                 let i64_ty = self.context.i64_type();
-                let owned_set = self.get_or_declare_fn("lin_array_set_owned",
+                let owned_set = self.get_or_declare_fn("lin_array_set_sumnode_owned",
                     self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
-                self.builder.call(owned_set, &[obj.into(), idx.into(), boxed.into()], "");
+                self.builder.call(owned_set, &[obj.into(), idx.into(), value.into()], "");
                 return;
             }
         }

@@ -24,25 +24,39 @@ unsafe fn digits_of<'a>(s: *const LinString) -> Option<u64> {
     ascii_digits(std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize))
 }
 
+fn parse_i32(st: &str) -> i32 {
+    if let Some(v) = ascii_digits(st.as_bytes()) {
+        if v <= i32::MAX as u64 {
+            return v as i32;
+        }
+    }
+    st.trim().parse::<i32>().unwrap_or(0)
+}
+
 #[no_mangle]
 pub extern "C-unwind" fn lin_parse_int32(s: *const LinString) -> i32 {
-    unsafe {
-        if let Some(v) = digits_of(s) {
-            if v <= i32::MAX as u64 {
-                return v as i32;
-            }
-        }
-        let st = (*s).as_str();
-        st.trim().parse::<i32>().unwrap_or(0)
-    }
+    unsafe { parse_i32((*s).as_str()) }
+}
+
+/// `lin_parse_int32(lin_string_slice(s, start, end))` without building the substring.
+#[no_mangle]
+pub extern "C-unwind" fn lin_parse_int32_range(s: *const LinString, start: i32, end: i32) -> i32 {
+    unsafe { parse_i32(crate::string::codepoint_slice_str(s, start, end)) }
+}
+
+fn parse_f64(st: &str) -> f64 {
+    st.trim().parse::<f64>().unwrap_or(0.0)
 }
 
 #[no_mangle]
 pub extern "C-unwind" fn lin_parse_float64(s: *const LinString) -> f64 {
-    unsafe {
-        let st = (*s).as_str();
-        st.trim().parse::<f64>().unwrap_or(0.0)
-    }
+    unsafe { parse_f64((*s).as_str()) }
+}
+
+/// `lin_parse_float64(lin_string_slice(s, start, end))` without building the substring.
+#[no_mangle]
+pub extern "C-unwind" fn lin_parse_float64_range(s: *const LinString, start: i32, end: i32) -> f64 {
+    unsafe { parse_f64(crate::string::codepoint_slice_str(s, start, end)) }
 }
 
 #[no_mangle]
@@ -227,51 +241,64 @@ pub unsafe extern "C-unwind" fn lin_is_float64(s: *const LinString) -> bool {
 // Unsigned-integer parse functions.
 // -------------------------------------------------------------------------
 
-#[no_mangle]
-pub extern "C-unwind" fn lin_parse_uint8(s: *const LinString) -> u8 {
-    unsafe { (*s).as_str().trim().parse::<u8>().unwrap_or(0) }
+fn parse_u8(st: &str) -> u8 {
+    st.trim().parse::<u8>().unwrap_or(0)
 }
 
-#[no_mangle]
-pub extern "C-unwind" fn lin_parse_uint16(s: *const LinString) -> u16 {
-    unsafe { (*s).as_str().trim().parse::<u16>().unwrap_or(0) }
+fn parse_u16(st: &str) -> u16 {
+    st.trim().parse::<u16>().unwrap_or(0)
 }
 
-#[no_mangle]
-pub extern "C-unwind" fn lin_parse_uint32(s: *const LinString) -> u32 {
-    unsafe {
-        if let Some(v) = digits_of(s) {
-            if v <= u32::MAX as u64 {
-                return v as u32;
-            }
+fn parse_u32(st: &str) -> u32 {
+    if let Some(v) = ascii_digits(st.as_bytes()) {
+        if v <= u32::MAX as u64 {
+            return v as u32;
         }
-        (*s).as_str().trim().parse::<u32>().unwrap_or(0)
     }
+    st.trim().parse::<u32>().unwrap_or(0)
 }
 
-#[no_mangle]
-pub extern "C-unwind" fn lin_parse_uint64(s: *const LinString) -> u64 {
-    unsafe {
-        if let Some(v) = digits_of(s) {
-            return v;
+fn parse_u64(st: &str) -> u64 {
+    if let Some(v) = ascii_digits(st.as_bytes()) {
+        return v;
+    }
+    st.trim().parse::<u64>().unwrap_or(0)
+}
+
+fn parse_i64(st: &str) -> i64 {
+    if let Some(v) = ascii_digits(st.as_bytes()) {
+        return v as i64;
+    }
+    st.trim().parse::<i64>().unwrap_or(0)
+}
+
+fn parse_f32(st: &str) -> f32 {
+    st.trim().parse::<f32>().unwrap_or(0.0)
+}
+
+/// Each `lin_parse_<ty>` takes a string; its `_range` twin parses the codepoint substring
+/// `[start, end)` of a string (as `lin_string_slice` would cut it) without building it.
+macro_rules! parse_fns {
+    ($($parse:ident, $range:ident, $core:ident, $ty:ty;)*) => {$(
+        #[no_mangle]
+        pub extern "C-unwind" fn $parse(s: *const LinString) -> $ty {
+            unsafe { $core((*s).as_str()) }
         }
-        (*s).as_str().trim().parse::<u64>().unwrap_or(0)
-    }
-}
 
-#[no_mangle]
-pub extern "C-unwind" fn lin_parse_int64(s: *const LinString) -> i64 {
-    unsafe {
-        if let Some(v) = digits_of(s) {
-            return v as i64;
+        #[no_mangle]
+        pub extern "C-unwind" fn $range(s: *const LinString, start: i32, end: i32) -> $ty {
+            unsafe { $core(crate::string::codepoint_slice_str(s, start, end)) }
         }
-        (*s).as_str().trim().parse::<i64>().unwrap_or(0)
-    }
+    )*};
 }
 
-#[no_mangle]
-pub extern "C-unwind" fn lin_parse_float32(s: *const LinString) -> f32 {
-    unsafe { (*s).as_str().trim().parse::<f32>().unwrap_or(0.0) }
+parse_fns! {
+    lin_parse_uint8, lin_parse_uint8_range, parse_u8, u8;
+    lin_parse_uint16, lin_parse_uint16_range, parse_u16, u16;
+    lin_parse_uint32, lin_parse_uint32_range, parse_u32, u32;
+    lin_parse_uint64, lin_parse_uint64_range, parse_u64, u64;
+    lin_parse_int64, lin_parse_int64_range, parse_i64, i64;
+    lin_parse_float32, lin_parse_float32_range, parse_f32, f32;
 }
 
 #[no_mangle]
@@ -348,5 +375,58 @@ mod ascii_digits_tests {
         for s in ["", "-1", "+1", " 1", "1 ", "1_0", "1.5", "a", "１２", "1234567890123456789"] {
             assert_eq!(ascii_digits(s.as_bytes()), None, "{s:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod range_parse_tests {
+    use super::*;
+    use crate::string::{lin_string_from_bytes, lin_string_release, lin_string_slice};
+
+    const INPUTS: &[&str] = &[
+        "", "0", "7", "42", "007", "  42  ", "-17", "+9", "2147483647", "2147483648", "-2147483648",
+        "-2147483649", "99999999999999999999", "1 2", "12abc", "abc", "3.5", "-0.25e3", "1e400",
+        "1, 22, -333", "x-12y", "  \t99\n", "é42é", "日本語123", "12日本", "١٢٣", "4294967295",
+        "18446744073709551615", "9223372036854775807", "-9223372036854775809", "255", "256", "65536",
+        "nan", "inf", "-inf",
+    ];
+
+    fn bounds(len: i32) -> Vec<i32> {
+        let mut v = vec![i32::MIN, -1000, -len - 1, -len, -2, -1, 0, 1, 2, len - 1, len, len + 1, 1000, i32::MAX];
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    macro_rules! check {
+        ($parse:expr, $range:expr) => {
+            unsafe {
+                for input in INPUTS {
+                    let s = lin_string_from_bytes(input.as_ptr(), input.len() as u32);
+                    let n = input.chars().count() as i32;
+                    for &a in &bounds(n) {
+                        for &b in &bounds(n) {
+                            let cut = lin_string_slice(s, a, b);
+                            let expect = $parse(cut);
+                            lin_string_release(cut);
+                            assert_eq!($range(s, a, b), expect, "{input:?} [{a}, {b})");
+                        }
+                    }
+                    lin_string_release(s);
+                }
+            }
+        };
+    }
+
+    #[test]
+    fn range_parse_equals_slice_then_parse() {
+        check!(lin_parse_int32, lin_parse_int32_range);
+        check!(lin_parse_int64, lin_parse_int64_range);
+        check!(lin_parse_uint8, lin_parse_uint8_range);
+        check!(lin_parse_uint16, lin_parse_uint16_range);
+        check!(lin_parse_uint32, lin_parse_uint32_range);
+        check!(lin_parse_uint64, lin_parse_uint64_range);
+        check!(|s| lin_parse_float32(s).to_bits(), |s, a, b| lin_parse_float32_range(s, a, b).to_bits());
+        check!(|s| lin_parse_float64(s).to_bits(), |s, a, b| lin_parse_float64_range(s, a, b).to_bits());
     }
 }
