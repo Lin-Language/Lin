@@ -92,13 +92,15 @@ Per-workload checksum definitions:
   algorithm itself — not file I/O or parsing. For N=90000 → `216225834`.
 - **interp**: a faithful port of `examples/calc/` — a tokenizer → recursive-descent
   parser (`expr = term (('+'|'-') term)*`, standard precedence) → tree-walking
-  evaluator, run over 8 fixed integer expressions REPS=600000 times. Every
+  evaluator, run over 8 fixed integer expressions REPS=600000 times. Tokens are a
+  tagged union (`Token = TNum | TOp | TLParen | TRParen`, Rust's `enum Tok`) and the
+  AST is a recursive one (`Ast = Num | BinOp`, Rust's `enum Ast`). Every
   expression evaluates successfully (no div-by-zero) and uses truncating integer
   division, so the result is deterministic. `RESULT` = sum of all evaluated values
   = (14+20+10+24+21+10+31+916) × 600000 = `627600000`. This is a second *generalized*
   workload (like dijkstra): unlike the micro-benchmarks below it stresses
   per-iteration allocation (token arrays + AST nodes), string scanning, recursion,
-  and tagged-union dispatch — representative of real interpreter/parser code.
+  and tagged-union dispatch over both tokens and AST nodes — representative of real interpreter/parser code.
 - **parallel**: sum of the 8 chunk results. Each chunk runs `walk(27, 1700000000)`,
   a Collatz-style integer walk (`next = 27 if start==1 else start/2 if even else
   3*start+1`) accumulating `steps + start` in 64-bit. One chunk = `1539714259650`,
