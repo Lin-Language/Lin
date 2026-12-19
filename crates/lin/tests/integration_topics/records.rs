@@ -9182,16 +9182,62 @@ print("${q["balance"]}")
 }
 
 #[test]
-fn spread_of_a_dynamic_value_after_a_field_is_rejected() {
-    let out = run_expect_err(&prog(
-        r#"
-val j: AnyVal = { "a": "str" }
-val r = { "a": 1, ...j }
-print("${r["a"]}")
-"#,
-    ));
-    assert!(out.contains("this spread has a dynamic type"), "{out}");
-    assert!(out.contains("put the spread first"), "{out}");
+fn spread_of_a_dynamic_value_after_a_field_gives_the_field_no_static_type() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val f = (v: AnyVal): AnyVal => { "kind": "x", ...v }
+val g = <T>(v: T): AnyVal => { "kind": "x", ...v }
+print("${f(acc)}")
+print("${g(acc)}")
+val j: AnyVal = { "a": "str", "kind": 7 }
+val take = (x: AnyVal): AnyVal => x
+val r1: AnyVal = { "kind": "x", ...j }
+val r2 = take({ "kind": "x", ...j })
+val arr: AnyVal[] = [{ "kind": "x", ...j }]
+val nested: AnyVal = { "in": { "kind": "x", ...j } }
+print("${r1} ${r2} ${arr} ${nested}")
+"#;
+    assert_eq!(
+        run(&prog(body)),
+        vec![
+            r#"{"kind": "x", "balance": 100, "owner": "Ann"}"#,
+            r#"{"kind": "x", "balance": 100, "owner": "Ann"}"#,
+            r#"{"kind": 7, "a": "str"} {"kind": 7, "a": "str"} [{"kind": 7, "a": "str"}] {"in": {"kind": 7, "a": "str"}}"#,
+        ]
+    );
+}
+
+#[test]
+fn spread_of_a_dynamic_value_cannot_make_an_earlier_field_a_mistyped_int() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val f = (v: AnyVal) =>
+  val o = { "owner": 1, ...v }
+  return o
+val n: Int32 = f(acc)["owner"]
+print("${n + 1}")
+"#;
+    let out = run_expect_err(&prog(body));
+    assert!(out.contains("AnyVal value used as Int32 is String"), "{out}");
+}
+
+#[test]
+fn inline_param_writing_and_returning_a_wider_nested_param_is_rejected_today() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+type Holder = { "n": Int32, "in": Acc }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val h: Holder = { "n": 1, "in": acc }
+val f = (a: { "n": Int32, "in": { "balance": Int32 } }) =>
+  a["n"] = 5
+  return a
+val r = f(h)
+print("${r} ${h["n"]}")
+"#;
+    let out = run_expect_err(&prog(body));
+    assert!(out.contains("'f' writes through `a` and also returns or stores"), "{out}");
 }
 
 #[test]

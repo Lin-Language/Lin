@@ -908,7 +908,7 @@ function-typed parameter) copy.
 
 A spread never retypes a field already written: in `{ "owner": 1, ...a }` a record `a` whose type does not list
 `owner` cannot replace it, whatever fields `a` carries at run time (only a record whose type lists a field supplies
-it). A spread of an `AnyVal` or generic value after another field is a compile error ("put the spread first").
+it). A spread of an `AnyVal` or generic value may replace any earlier field, so the earlier fields of that literal are typed `AnyVal`.
 
 When a record value flows into a slot whose static type is the dynamic top type
 `AnyVal` or a union, it is not materialized into a string-keyed object — it is
