@@ -948,6 +948,46 @@ impl<'ctx> Codegen<'ctx> {
         Some(ptr.into())
     }
 
+    /// The immortal global node of the variant `disc` of `sum_ty` when that variant has no field but
+    /// its discriminant: nothing in a sum type no instruction of the program writes
+    /// (`lin_ir::immut`) can change it, so every evaluation of the literal shares one node whose
+    /// count is `IMMORTAL_RC` (retain and release are no-ops, it is never freed). `None` when the
+    /// variant carries a payload field.
+    pub(crate) fn static_sum_node(&mut self, sum_ty: &Type, disc: &str) -> Option<BasicValueEnum<'ctx>> {
+        let canon = Type::sum_canon(sum_ty);
+        let disc_key = Self::sum_type_discriminant(&canon)?;
+        let payload_fields = Self::sumnode_variant_by_disc(&canon, disc)?;
+        if payload_fields.keys().any(|k| k != &disc_key) {
+            return None;
+        }
+        let tag = Self::sumnode_variant_tag(&canon, disc)?;
+        let total = Self::sumnode_total_size(&canon).max(Self::SUMNODE_HEADER);
+        let key = format!("{:x}_{}_{}", Self::sum_layout_hash(&canon), tag, total);
+        if let Some(&p) = self.static_sum_nodes.borrow().get(&key) {
+            return Some(p.into());
+        }
+        let ctx = self.context;
+        let i8_ty = ctx.i8_type();
+        let desc = self.sumnode_descriptor(&canon);
+        let members: Vec<BasicValueEnum<'ctx>> = vec![
+            ctx.i32_type().const_int(Self::SEALED_IMMORTAL_RC as u64, false).into(),
+            ctx.i32_type().const_int(total, false).into(),
+            desc.into(),
+            ctx.i32_type().const_int(tag as u64, false).into(),
+            ctx.i32_type().const_zero().into(),
+            i8_ty.array_type((total - Self::SUMNODE_HEADER) as u32).const_zero().into(),
+        ];
+        let init = ctx.const_struct(&members, true);
+        let global = self.module.add_global(init.get_type(), None, "static_sum_node");
+        global.set_constant(true);
+        global.set_initializer(&init);
+        global.set_linkage(inkwell::module::Linkage::Internal);
+        global.set_alignment(8);
+        let ptr = global.as_pointer_value();
+        self.static_sum_nodes.borrow_mut().insert(key, ptr);
+        Some(ptr.into())
+    }
+
     pub(crate) fn sealed_construct(
         &mut self,
         fields: &indexmap::IndexMap<String, Type>,

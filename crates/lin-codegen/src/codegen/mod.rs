@@ -269,6 +269,8 @@ pub struct Codegen<'ctx> {
     static_record_globals: std::cell::RefCell<HashMap<String, inkwell::values::PointerValue<'ctx>>>,
     /// The pointers in `static_record_globals`, so a record literal nested in another can recognise them.
     static_record_ptrs: std::cell::RefCell<std::collections::HashSet<inkwell::values::PointerValue<'ctx>>>,
+    /// Immortal payload-less sum-node globals (`static_sum_node`), keyed by layout + variant.
+    static_sum_nodes: std::cell::RefCell<HashMap<String, inkwell::values::PointerValue<'ctx>>>,
     /// Generated equality functions by canonical layout key (`data/eq.rs`).
     eq_fns: std::cell::RefCell<HashMap<String, FunctionValue<'ctx>>>,
     /// VA.1 CPR return-flattening: the set of IR functions that return a simple scalar nullable
@@ -413,6 +415,7 @@ impl<'ctx> Codegen<'ctx> {
             str_literal_contents: std::cell::RefCell::new(HashMap::new()),
             static_record_globals: std::cell::RefCell::new(HashMap::new()),
             static_record_ptrs: std::cell::RefCell::new(std::collections::HashSet::new()),
+            static_sum_nodes: std::cell::RefCell::new(HashMap::new()),
             eq_fns: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
             tbaa: TbaaNodes::new(context),
@@ -3430,6 +3433,13 @@ impl<'ctx> Codegen<'ctx> {
                                         }
                                     });
                                     if let Some(disc_val) = disc_val {
+                                        let all_disc = fields.iter().all(|(k, _)| k == &disc_key);
+                                        if all_disc && module.immutable_value(&sum_ty) {
+                                            if let Some(node) = self.static_sum_node(&sum_ty, &disc_val) {
+                                                temp_map.insert(*dst, node);
+                                                continue;
+                                            }
+                                        }
                                         let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type, Option<lin_ir::repr::Repr>)> = fields
                                             .iter()
                                             .filter_map(|(k, t)| {
