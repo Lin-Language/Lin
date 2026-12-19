@@ -20,7 +20,7 @@
 use lin_check::typed_ir::{TypedExpr, TypedMatchPattern, TypedParam, TypedPattern, TypedStmt, TypedStringPart};
 use lin_check::types::Type;
 use lin_common::Span;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What a call does with a record argument, as far as the caller of `judge` can tell.
 #[derive(Debug, Clone)]
@@ -158,6 +158,17 @@ struct Walker<'a> {
     any_write: bool,
     /// The body assigns an element or field of something, whether or not it is reachable from a parameter.
     any_index_set: bool,
+    /// Slots bound inside the body to something other than a fresh literal: such a name may alias a
+    /// value the function stored or read from a parameter.
+    may_alias: HashSet<usize>,
+}
+
+fn is_fresh_literal(e: &TypedExpr) -> bool {
+    match e {
+        TypedExpr::MakeObject { .. } | TypedExpr::MakeArray { .. } => true,
+        TypedExpr::Coerce { expr, .. } => is_fresh_literal(expr),
+        _ => false,
+    }
 }
 
 /// Whether the library function `name` writes through its argument at position `i`.
@@ -308,6 +319,7 @@ impl Walker<'_> {
             may_write: false,
             any_write: false,
             any_index_set: false,
+            may_alias: HashSet::new(),
         };
         let top = w.eval(&body);
         w.escape(&top);
@@ -355,7 +367,10 @@ impl Walker<'_> {
             TypedExpr::IndexSet { object, key, value, span, .. } => {
                 let ko = self.eval(object);
                 // A literal built in this function is not caller data, so assigning one of its slots is no write through a parameter.
-                self.any_index_set |= !matches!(ko, Kind::Cell(_) | Kind::Elems(_));
+                // Nor is storing into an array or map the function did not obtain from stored or read data.
+                let stores_into_container = matches!(object.ty(), Type::Map { .. } | Type::Array(_))
+                    && matches!(object.as_ref(), TypedExpr::LocalGet { slot, .. } if !self.may_alias.contains(slot));
+                self.any_index_set |= !matches!(ko, Kind::Cell(_) | Kind::Elems(_)) && !stores_into_container;
                 let kk = self.eval(key);
                 self.escape(&kk);
                 let kv = self.eval(value);
@@ -449,6 +464,7 @@ impl Walker<'_> {
                         TypedMatchPattern::Is(p) | TypedMatchPattern::Has(p) => pattern_slots(p, &mut slots),
                         TypedMatchPattern::Else => {}
                     }
+                    self.may_alias.extend(slots.iter().copied());
                     match &ks {
                         Kind::Exact => {
                             for s in &slots {
@@ -474,6 +490,7 @@ impl Walker<'_> {
             }
             TypedExpr::Function { params, body, .. } => {
                 for p in params {
+                    self.may_alias.insert(p.slot);
                     if let Some(d) = &p.default {
                         let k = self.eval(d);
                         self.escape(&k);
@@ -575,12 +592,16 @@ impl Walker<'_> {
         match s {
             TypedStmt::Val { slot, value, .. } => {
                 let k = self.eval(value);
+                if !is_fresh_literal(value) {
+                    self.may_alias.insert(*slot);
+                }
                 if !matches!(k, Kind::Plain) {
                     self.env.insert(*slot, k);
                 }
             }
             TypedStmt::Var { slot, value, .. } => {
                 let k = self.eval(value);
+                self.may_alias.insert(*slot);
                 match k {
                     Kind::Exact => {
                         self.env.insert(*slot, Kind::Exact);
@@ -598,11 +619,13 @@ impl Walker<'_> {
                 let k = self.eval(value);
                 let _ = obj_ty;
                 for (name, slot, fty) in fields {
+                    self.may_alias.insert(*slot);
                     let fk = self.project(k.clone(), Some(name), fty);
                     if !matches!(fk, Kind::Plain) {
                         self.env.insert(*slot, fk);
                     }
                 }
+                self.may_alias.extend(rest.iter().copied());
                 if rest.is_some() && contains_view(&k) {
                     self.escaped = true;
                     self.opaque = true;
@@ -611,11 +634,13 @@ impl Walker<'_> {
             TypedStmt::ArrayDestructure { value, elements, rest, .. } => {
                 let k = self.eval(value);
                 for (_, slot, ety) in elements {
+                    self.may_alias.insert(*slot);
                     let ek = self.project(k.clone(), None, ety);
                     if !matches!(ek, Kind::Plain) {
                         self.env.insert(*slot, ek);
                     }
                 }
+                self.may_alias.extend(rest.iter().map(|(slot, _)| *slot));
                 if rest.is_some() && contains_view(&k) {
                     self.escaped = true;
                     self.opaque = true;
@@ -659,7 +684,7 @@ pub fn judge(
     if !any_view {
         return Verdict::Share;
     }
-    let mut w = Walker { classify, anon_fn, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false };
+    let mut w = Walker { classify, anon_fn, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false, may_alias: HashSet::new() };
     let top = w.eval(body);
     w.escape(&top);
     if let Some(r) = w.reject {

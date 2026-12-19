@@ -9268,6 +9268,31 @@ print("${out}")
 }
 
 #[test]
+fn inline_param_stored_into_a_map_is_accepted_and_a_write_through_the_stored_value_is_not() {
+    let program = |body: &str| {
+        format!(
+            r#"import {{ print }} from "std/io"
+type Acc = {{ "balance": Int32, "owner": String }}
+type Holder = {{ "n": Int32, "in": Acc }}
+type View = {{ "n": Int32, "in": {{ "balance": Int32 }} }}
+val cache: {{ String: View }} = {{}}
+val slots: View[] = [{{ "n": 0, "in": {{ "balance": 0 }} }}]
+val keep = (a: {{ "n": Int32, "in": {{ "balance": Int32 }} }}, key: String): Int32 =>
+{body}
+  return a["n"]
+val h: Holder = {{ "n": 1, "in": {{ "balance": 100, "owner": "Ann" }} }}
+print("${{keep(h, "k")}} ${{cache["k"]}} ${{slots[0]["n"]}} ${{h["in"]["owner"]}}")
+"#
+        )
+    };
+    assert_eq!(run(&program("  cache[key] = a")), vec![r#"1 {"n": 1, "in": {"balance": 100}} 0 Ann"#]);
+    assert_eq!(run(&program("  slots[0] = a")), vec!["1 null 1 Ann"]);
+    assert_eq!(run(&program("  val local: { String: View } = {}\n  local[key] = a\n  cache[key] = a")), vec![r#"1 {"n": 1, "in": {"balance": 100}} 0 Ann"#]);
+    let err = run_expect_err(&program("  slots[0] = a\n  val s = slots[0]\n  s[\"in\"] = { \"balance\": 5 }"));
+    assert!(err.contains("writes through `a`"), "got: {err}");
+}
+
+#[test]
 fn inline_param_stored_into_a_local_array_is_accepted() {
     let body = r#"
 type Acc = { "balance": Int32, "owner": String }
