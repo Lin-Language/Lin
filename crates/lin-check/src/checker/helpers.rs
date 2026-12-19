@@ -745,6 +745,31 @@ pub(crate) fn is_all_scalar_sealed_record(ty: &Type) -> bool {
     }
 }
 
+/// True when `ty` holds an array whose element type is the unresolved bottom type (`Never[]`, as
+/// an un-annotated `[]` infers), at any depth.
+pub(crate) fn type_has_never_array(ty: &Type) -> bool {
+    match ty {
+        Type::Array(e) => matches!(**e, Type::Never) || type_has_never_array(e),
+        Type::FixedArray(es) | Type::Union(es) => es.iter().any(type_has_never_array),
+        Type::Object { fields, .. } => fields.values().any(type_has_never_array),
+        Type::Map { value, .. } => type_has_never_array(value),
+        _ => false,
+    }
+}
+
+/// The span of a non-literal expression (a call result, a variable or field read) that is typed
+/// with a `Never[]` and sits where a literal could not be retyped: it is built in the boxed layout
+/// and cannot be materialised at a concrete element type. Looks through `if`/`match`/block tails.
+pub(crate) fn never_array_leaf(expr: &TypedExpr) -> Option<Span> {
+    match expr {
+        TypedExpr::If { then_br, else_br, .. } => never_array_leaf(then_br).or_else(|| never_array_leaf(else_br)),
+        TypedExpr::Block { expr, .. } => never_array_leaf(expr),
+        TypedExpr::Match { arms, .. } => arms.iter().find_map(|a| never_array_leaf(&a.body)),
+        TypedExpr::MakeArray { .. } | TypedExpr::MakeObject { .. } | TypedExpr::Function { .. } => None,
+        other => type_has_never_array(&other.ty()).then(|| other.span()),
+    }
+}
+
 pub(crate) fn unify_types(types: &[Type]) -> Type {
     if types.is_empty() {
         return Type::Never;

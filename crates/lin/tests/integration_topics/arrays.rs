@@ -4153,3 +4153,247 @@ print("${src[0]["name"]} ${dd[0]["name"]}")"#;
         assert_eq!(out, expected);
     }
 }
+
+fn assert_all_backends(src: &str, expected: &[&str]) {
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// An `[]` branch joined with a non-array branch must keep its array: the merge is a union (or AnyVal),
+// not the other branch's type.
+#[test]
+fn test_empty_array_branch_joined_with_scalar_or_record_as_anyval() {
+    let src = r##"import { print } from "std/io"
+val f = (c: Boolean): AnyVal => if c then 1 else []
+val g = (c: Boolean): AnyVal => if c then [] else { "n": 1 }
+print("${f(true)} ${f(false)}")
+print("${g(true)} ${g(false)}")
+"##;
+    assert_all_backends(src, &["1 []", "[] {\"n\": 1}"]);
+}
+
+#[test]
+fn test_empty_array_in_every_anyval_position() {
+    let src = r##"import { print } from "std/io"
+val m = (k: Int32): AnyVal =>
+  match k
+    is 1 => []
+    is 2 => 7
+    is 3 => "s"
+    else => { "a": [] }
+val nested = (a: Boolean, b: Boolean): AnyVal =>
+  if a then (if b then [] else 1) else (if b then "x" else [])
+val coal = (x: AnyVal): AnyVal => x ?? []
+val ints = (c: Boolean): AnyVal => if c then [1, 2] else []
+val strs = (c: Boolean): AnyVal => if c then ["a", "b"] else []
+val u = (c: Boolean): Int32[] | Null => if c then [] else null
+val u2 = (c: Boolean): Int32[] | String => if c then [] else "q"
+val ident = (x: AnyVal): AnyVal => x
+val v1: AnyVal = if true then [] else 3
+var v2: AnyVal = if false then [] else 3
+v2 = if true then [] else { "k": 1 }
+print("${m(1)} ${m(2)} ${m(3)} ${m(4)}")
+print("${nested(true, true)} ${nested(true, false)} ${nested(false, true)} ${nested(false, false)}")
+print("${coal(null)} ${coal(5)}")
+print("${ints(true)} ${ints(false)} ${strs(true)} ${strs(false)}")
+print("${u(true)} ${u(false)} ${u2(true)} ${u2(false)}")
+print("${v1} ${v2}")
+print("${ident(if true then [] else 1)} ${ident(if false then [] else 1)}")
+val o: AnyVal = { "f": if true then [] else 1, "g": [if false then [] else 2] }
+print("${o}")
+val arr: AnyVal[] = [if true then [] else 1, if false then [] else "z"]
+print("${arr}")
+"##;
+    assert_all_backends(
+        src,
+        &[
+            "[] 7 s {\"a\": []}",
+            "[] 1 x []",
+            "[] 5",
+            "[1, 2] [] [\"a\", \"b\"] []",
+            "[] null [] q",
+            "[] []",
+            "[] 1",
+            "{\"f\": [], \"g\": [2]}",
+            "[[], \"z\"]",
+        ],
+    );
+}
+
+#[test]
+fn test_empty_array_joined_value_is_mutable_afterwards() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+val pick = (c: Boolean, xs: String[]): String[] => if c then [] else xs
+val a = pick(true, ["q"])
+push(a, "x")
+print("${a}")
+val b = if false then [] else [1, 2, 3]
+push(b, 4)
+print("${b}")
+val c: AnyVal[] = if true then [] else [1]
+push(c, "s")
+push(c, 2)
+c[0] = { "k": [] }
+print("${c}")
+var d: AnyVal = if true then [] else 0
+d = if false then [] else "str"
+print("${d}")
+val e = (k: Int32): Float64[] | Null =>
+  match k
+    is 1 => []
+    is 2 => null
+    else => [1.5]
+print("${e(1)} ${e(2)} ${e(3)}")
+val g = (): AnyVal =>
+  val t = if true then [] else "z"
+  t
+print("${g()}")
+"##;
+    assert_all_backends(
+        src,
+        &["[\"x\"]", "[1, 2, 3, 4]", "[{\"k\": []}, 2]", "str", "[] null [1.5]", "[]"],
+    );
+}
+
+#[test]
+fn test_empty_array_joined_with_scalar_array_is_flat_after_if() {
+    let out = run(r##"import { print } from "std/io"
+import { push, set, length } from "std/array"
+import { map } from "std/iter"
+val c = true
+val y = if c then [] else [1, 2]
+y.push(8)
+print("${y}")
+val e = (q: Boolean) => if q then [] else [1, 2]
+val z = e(true)
+z.push(9)
+z.set(0, 7)
+print("${z} ${z[0]} ${z.length} ${z.map(x => x + 1)}")
+val f = (q: Boolean) => if q then [] else [1.5, 2.5]
+val w = f(true)
+w.push(2.5)
+print("${w}")
+val b = (q: Boolean) => if q then [] else [true]
+val bb = b(true)
+bb.push(false)
+print("${bb}")
+val s = (q: Boolean) => if q then [] else ["a"]
+val ss = s(true)
+ss.push("b")
+print("${ss}")
+"##);
+    assert_eq!(out, vec!["[8]", "[7] 7 1 [8]", "[2.5]", "[false]", "[\"b\"]"]);
+}
+
+#[test]
+fn test_empty_array_joined_with_scalar_array_is_flat_after_match_and_coalesce() {
+    let out = run(r##"import { print } from "std/io"
+import { push } from "std/array"
+val m = (q: Boolean, xs: UInt8[]) =>
+  match q
+    is true => []
+    else => xs
+val a = m(true, [1, 2])
+a.push(200)
+print("${a}")
+val n = (q: Boolean, xs: Int64[]) => (if q then null else xs) ?? []
+val b = n(true, [1])
+b.push(5)
+print("${b}")
+val k = (q: Boolean, u: Boolean, xs: Float64[]) => if q then [] else if u then xs else []
+val d = k(false, false, [1.5])
+d.push(0.25)
+print("${d}")
+val nested = (q: Boolean, u: Boolean, xs: Int16[]) => if q then (if u then [] else xs) else []
+val g = nested(true, true, [3])
+g.push(4)
+print("${g}")
+val h = (q: Boolean, xs: Int32[]) =>
+  if q then
+    val t = 1
+    []
+  else xs
+val i = h(true, [1])
+i.push(6)
+print("${i}")
+"##);
+    assert_eq!(out, vec!["[200]", "[5]", "[0.25]", "[4]", "[6]"]);
+}
+
+#[test]
+fn test_empty_array_joined_with_scalar_array_across_thread_and_field() {
+    let out = run(r##"import { print } from "std/io"
+import { push } from "std/array"
+import { async, await } from "std/async"
+val mk = (q: Boolean, xs: Int32[]) => if q then [] else xs
+val p = async(() => mk(true, [1, 2]))
+val r = await(p)
+if r is Error then
+  print("err")
+else
+  r.push(8)
+  print("${r}")
+val o = (q: Boolean) => {"a": if q then [] else [1, 2]}
+val x = o(true)["a"]
+x.push(9)
+print("${x}")
+"##);
+    assert_eq!(out, vec!["[8]", "[9]"]);
+}
+
+#[test]
+fn test_empty_array_inside_joined_object_is_flat() {
+    let out = run(r##"import { print } from "std/io"
+import { push } from "std/array"
+val f = (c: Boolean) =>
+  val o = if c then { "a": [] } else { "a": [1, 2] }
+  o["a"].push(8)
+  print("${o["a"]}")
+f(true)
+val g = (c: Boolean) =>
+  val o = if c then { "a": { "b": [] }, "l": [{ "x": 1 }] } else { "a": { "b": [1.5] }, "l": [] }
+  o["a"]["b"].push(2.5)
+  print("${o["a"]["b"]}")
+g(true)
+val h = (c: Boolean, xs: Int32[]) => [...(if c then [] else xs), 1]
+print("${h(true, [5])}")
+"##);
+    assert_eq!(out, vec!["[8]", "[2.5]", "[1]"]);
+}
+
+#[test]
+fn test_empty_array_from_unannotated_call_joined_with_typed_array_is_rejected() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { push } from "std/array"
+val mk = () => []
+val f = (c: Boolean) =>
+  val y = if c then mk() else [1, 2]
+  y.push(8)
+  print("${y}")
+f(true)
+"#);
+    assert!(
+        err.contains("cannot infer the element type of this empty array"),
+        "expected the empty-array annotation error, got: {err}"
+    );
+}
+
+#[test]
+fn test_empty_array_from_annotated_call_joined_with_typed_array_is_flat() {
+    let out = run(r##"import { print } from "std/io"
+import { push, length } from "std/array"
+val mk = (): Int32[] => []
+val f = (c: Boolean) =>
+  val y = if c then mk() else [1, 2]
+  y.push(8)
+  print("${y}")
+f(true)
+val cb = (xs: Int32[]) => xs.length
+print("${cb([])}")
+"##);
+    assert_eq!(out, vec!["[8]", "0"]);
+}

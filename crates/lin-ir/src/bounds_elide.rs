@@ -597,6 +597,15 @@ fn annotate_function(
     global_const_vals: &HashMap<usize, i64>,
     alloc_wrappers: &HashSet<FuncId>,
 ) {
+    // The facts below only ever mark flat-scalar-array reads and writes; without one there is
+    // nothing to annotate and the per-block fact sets (quadratic in a long function) are dead work.
+    let has_candidate = func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| match i {
+        Instruction::Index { obj_ty, .. } | Instruction::IndexSet { obj_ty, .. } => is_flat_scalar_array_ty(obj_ty),
+        _ => false,
+    });
+    if !has_candidate {
+        return;
+    }
     let mut const_vals = collect_const_int_vals_with_globals(func, global_const_vals);
 
     // Build per-function temp → known-length map (local allocs + GVGet-backed arrays).
@@ -694,6 +703,7 @@ fn annotate_function(
     // Forward dataflow fixpoint.
     let block_ids: Vec<BlockId> = func.blocks.iter().map(|b| b.id).collect();
     let entry_id = func.blocks[0].id;
+    let block_pos: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
 
     for _ in 0..8 {
         let mut changed = false;
@@ -721,14 +731,14 @@ fn annotate_function(
                     let (mut nn, mut ub) = {
                         let b_nn = block_nonneg.get(&pred).cloned().unwrap_or_default();
                         let b_ub = block_upper.get(&pred).cloned().unwrap_or_default();
-                        let pred_block = func.blocks.iter().find(|b| b.id == pred).unwrap();
+                        let pred_block = &func.blocks[block_pos[&pred]];
                         propagate_through_block(pred_block, b_nn, b_ub, &const_vals)
                     };
 
                     // Apply edge-specific facts from pred → bid.
                     if let Some(ef) = edge_facts.get(&pred) {
                         if let Terminator::CondJump { then_block, else_block, .. } =
-                            func.blocks.iter().find(|b| b.id == pred).unwrap().terminator
+                            func.blocks[block_pos[&pred]].terminator
                         {
                             if bid == then_block {
                                 if ef.then_nonneg { nn.insert(ef.lhs); }

@@ -224,7 +224,11 @@ impl Checker {
         } else {
             self.check_expr_node(expr, expected)
         };
-        Ok(self.coerce_literal_dynamic_parts(r?, expected))
+        let typed = self.coerce_literal_dynamic_parts(r?, expected);
+        if !crate::compat::mentions_anyval_or_typevar(expected, Some(&self.env)) {
+            return self.adopt_joined_type(typed, expected);
+        }
+        Ok(typed)
     }
 
     /// ADR-009: a record or array LITERAL checked against a concrete target is built fresh, so an
@@ -331,6 +335,22 @@ impl Checker {
         }
     }
 
+    /// Materialise the empty arrays inside a branch/arm in the type its `if`/`match` joined to. An
+    /// un-annotated `[]` is typed `Never[]` and built in the boxed layout, so left alone it would be
+    /// read through the flat/packed layout of the joined element type. A non-literal typed `Never[]`
+    /// (a call to a function whose result is an un-annotated `[]`) cannot be retyped and is rejected.
+    pub(crate) fn adopt_joined_type(&self, branch: TypedExpr, joined: &Type) -> Result<TypedExpr, Diagnostic> {
+        use super::helpers::{never_array_leaf, type_has_never_array};
+        if !type_has_never_array(&branch.ty()) || type_has_never_array(joined) {
+            return Ok(branch);
+        }
+        let branch = self.coerce_literal_go(branch, joined, 0);
+        match never_array_leaf(&branch) {
+            Some(span) => Err(Diagnostic::error(span, super::helpers::EmptyLiteralKind::Array.message().replace("an empty array literal", "this empty array"))),
+            None => Ok(branch),
+        }
+    }
+
     fn coerce_literal_go(&self, typed: TypedExpr, target: &Type, depth: usize) -> TypedExpr {
         if depth > 16 {
             return typed;
@@ -377,11 +397,15 @@ impl Checker {
                 TypedExpr::MakeObject { fields, spreads, computed_fields, order, ty, span }
             }
             TypedExpr::MakeArray { elements, spreads, ty, span } => {
-                let shape = if spreads.is_empty() { self.literal_target_shape(target, false, 0) } else { None };
+                let shape = self.literal_target_shape(target, false, 0);
+                let spreads: Vec<(usize, TypedExpr)> = spreads
+                    .into_iter()
+                    .map(|(i, s)| (i, self.coerce_literal_go(s, target, depth + 1)))
+                    .collect();
                 let slot_of = |i: usize| -> Option<Type> {
                     match &shape {
                         Some(Type::Array(e)) => Some((**e).clone()),
-                        Some(Type::FixedArray(es)) if es.len() == elements.len() => es.get(i).cloned(),
+                        Some(Type::FixedArray(es)) if spreads.is_empty() && es.len() == elements.len() => es.get(i).cloned(),
                         _ => None,
                     }
                 };
@@ -402,7 +426,8 @@ impl Checker {
                     .collect();
                 // The array is built at the slot's element type once every dynamic element is
                 // converted (a `[j["a"], 1]` literal typed `AnyVal[]` becomes an `Int32[]`).
-                let ty = match (&shape, changed) {
+                let never_retyped = super::helpers::type_has_never_array(&ty);
+                let ty = match (&shape, changed || never_retyped) {
                     (Some(Type::Array(e)), true) => Type::Array(e.clone()),
                     (Some(Type::FixedArray(_)), true) => Type::FixedArray(elements.iter().map(|e| e.ty()).collect()),
                     _ => ty,
@@ -2398,6 +2423,8 @@ impl Checker {
         // Path-11: stamp the result with the join of the branch lambda sets (inert metadata).
         let result_type = with_joined_lambda_set(result_type, &then_lset, &else_lset);
         let result_type = or_opaque_marker(result_type, any_opaque);
+        let typed_then = self.adopt_joined_type(typed_then, &result_type)?;
+        let typed_else = self.adopt_joined_type(typed_else, &result_type)?;
         Ok(TypedExpr::If {
             cond: Box::new(typed_cond),
             then_br: Box::new(typed_then),
@@ -2467,7 +2494,20 @@ impl Checker {
         let then_empty_arr = matches!(&then_ty, Type::Array(e) if matches!(**e, Type::Never));
         let else_empty_arr = matches!(&else_ty, Type::Array(e) if matches!(**e, Type::Never));
         if then_empty_arr != else_empty_arr {
-            return if then_empty_arr { else_ty } else { then_ty };
+            let other = if then_empty_arr { &else_ty } else { &then_ty };
+            let holds_array = |t: &Type| match t {
+                Type::Array(_) => true,
+                Type::Union(ms) => ms.iter().any(|m| matches!(m, Type::Array(_))),
+                _ => false,
+            };
+            if holds_array(other) {
+                return other.clone();
+            }
+            // A non-array branch cannot absorb the empty array: dropping `Never[]` would type the
+            // merge as the other branch alone, so the array value would be read at the wrong type.
+            if !(is_any_val(other) || matches!(other, Type::TypeVar(_))) {
+                return Type::flatten_union(vec![then_ty, else_ty]);
+            }
         }
 
         // Arm 2 — distinct quantified generic params: `T × D` (both ids in [GENERIC_TV_BASE,
@@ -2894,6 +2934,10 @@ impl Checker {
             self.diagnostics.push(d);
         }
 
+        for arm in &mut typed_arms {
+            let body = std::mem::replace(&mut arm.body, TypedExpr::NullLit(span));
+            arm.body = self.adopt_joined_type(body, &result_type)?;
+        }
         Ok(TypedExpr::Match { scrutinee: Box::new(typed_scrutinee), arms: typed_arms, result_type, span })
     }
 
@@ -2946,6 +2990,10 @@ impl Checker {
             self.diagnostics.push(d);
         }
 
+        for arm in &mut typed_arms {
+            let body = std::mem::replace(&mut arm.body, TypedExpr::NullLit(span));
+            arm.body = self.adopt_joined_type(body, &result_type)?;
+        }
         Ok(TypedExpr::Match { scrutinee: Box::new(typed_scrutinee), arms: typed_arms, result_type, span })
     }
 
@@ -4334,15 +4382,23 @@ pub(crate) fn is_any_val(ty: &Type) -> bool {
     matches!(ty, Type::TypeVar(n) if *n == u32::MAX)
 }
 
-/// Drop empty-array (`Array(Never)`) members from a set of branch/arm types when at least one
-/// NON-empty-array member is present. An `[]` arm (`match x is Null => [] else => xs`, or the `if`
-/// counterpart) is the bottom array type; it carries no element information and must not pollute or
-/// win the merged union — the real arm (`xs: Neighbor[]`) carries the element type. Without this the
-/// union keeps a `Never[]` member, and iterating it (`.for`) lowers the element at a bogus repr.
-/// If EVERY member is an empty array (or there are none), the list is returned unchanged.
+/// Drop empty-array (`Array(Never)`) members from a set of branch/arm types when another member
+/// holds an array type (a non-empty array, or a union with an array member).
+///
+/// An `[]` arm (`match x is Null => [] else => xs`, or the `if` counterpart) is the bottom array
+/// type: it carries no element information and must not pollute or win the merged union, since the
+/// real arm (`xs: Neighbor[]`) carries the element type. Keeping the `Never[]` member would make
+/// `.for` over the union lower the element at a bogus repr.
+///
+/// If no member holds an array, or every member is an empty array, the list is returned unchanged.
 fn drop_empty_array_arms(arm_types: &[Type]) -> Vec<Type> {
     let is_empty_arr = |t: &Type| matches!(t, Type::Array(e) if matches!(**e, Type::Never));
-    if arm_types.iter().any(|t| !is_empty_arr(t)) && arm_types.iter().any(is_empty_arr) {
+    let holds_array = |t: &Type| match t {
+        Type::Array(_) => !is_empty_arr(t),
+        Type::Union(ms) => ms.iter().any(|m| matches!(m, Type::Array(_))),
+        _ => false,
+    };
+    if arm_types.iter().any(holds_array) && arm_types.iter().any(is_empty_arr) {
         arm_types.iter().filter(|t| !is_empty_arr(t)).cloned().collect()
     } else {
         arm_types.to_vec()
