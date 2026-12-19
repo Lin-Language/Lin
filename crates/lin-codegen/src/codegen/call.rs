@@ -100,6 +100,7 @@ impl<'ctx> Codegen<'ctx> {
         // (`unbox_value` → `sealed_project_from_hint`); the body only borrows it, so release after.
         let mut projected_sealed_args: Vec<(BasicValueEnum<'ctx>, indexmap::IndexMap<String, Type>)> = Vec::new();
         let mut projected_nr_args: Vec<(BasicValueEnum<'ctx>, indexmap::IndexMap<String, Type>)> = Vec::new();
+        let mut forced_map_args: Vec<BasicValueEnum<'ctx>> = Vec::new();
         for i in 0..n_args {
             let boxed_arg = wf.get_nth_param((i + 1) as u32).unwrap();
             // Concrete param type for the body's nth real argument. Prefer the true Lin type;
@@ -159,6 +160,15 @@ impl<'ctx> Codegen<'ctx> {
                 self.leave_helper_fn_dbg(saved_dbg);
                 return wf;
             }
+            // An open-record param is a map in the body, but the box may hold a packed record (a
+            // callback over a sealed array): normalise it to a fresh +1 map the wrapper releases.
+            if matches!(lin_ty, Type::Object { sealed: false, .. }) && Self::sealed_scalar_fields(&lin_ty).is_none() {
+                let m = self.builder.call(self.rt.map_force, &[boxed_arg.into()], "wmap")
+                    .try_as_basic_value().unwrap_basic();
+                forced_map_args.push(m);
+                fwd_args.push(m.into());
+                continue;
+            }
             let unboxed = self.unbox_value(boxed_arg, &lin_ty);
             // A sum-typed arg is projected into a FRESH `*SumNode` the wrapper owns; the body only
             // borrows it, so the wrapper releases it after the call.
@@ -180,6 +190,9 @@ impl<'ctx> Codegen<'ctx> {
         let call = self.builder.call(named_fn, &fwd_args, "wfwd");
         for (node, fields) in projected_sealed_args {
             self.emit_sealed_release(node, &fields);
+        }
+        for m in forced_map_args {
+            self.builder.call(self.rt.map_release, &[m.into()], "");
         }
         for (p, fields) in projected_nr_args {
             self.emit_raw_nullable_record_release(p.into_pointer_value(), &fields);

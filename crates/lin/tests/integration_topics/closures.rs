@@ -5059,3 +5059,62 @@ print("${total > 0}")
         assert_eq!(out, vec!["true"]);
     }
 }
+
+#[test]
+fn test_reduce_by_name_with_anonymous_record_param_runs() {
+    let out = run(r##"import { print } from "std/io"
+import { reduce } from "std/iter"
+val g = (a: { "s": Int32 }, x: Int32) => if x > 1 then { "s": a["s"] + x } else a
+val h = (a: { "s": Int32 }, x: Int32) => { "s": a["s"] + x }
+val k = (a: { "s": Int32 }, x: Int32): { "s": Int32 } => if x > 1 then { "s": a["s"] + x } else a
+print("${[3, 1, 2, 5].reduce({ "s": 0 }, g)}")
+print("${[3, 1, 2, 5].reduce({ "s": 0 }, h)}")
+print("${[3, 1, 2, 5].reduce({ "s": 0 }, k)}")
+"##);
+    assert_eq!(out, vec![r#"{"s": 10}"#, r#"{"s": 11}"#, r#"{"s": 10}"#]);
+}
+
+const ANON_PARAM_CALLBACK_SRC: &str = r##"import { print } from "std/io"
+import { map, filter, reduce } from "std/iter"
+import { length } from "std/array"
+val nm = (p: { "n": String }) => p["n"]
+val big = (p: { "a": Int32 }) => p["a"] > 1
+val bump = (p: { "a": Int32 }) => { "a": p["a"] + 1 }
+val addA = (acc: { "t": Int32 }, p: { "a": Int32 }) => { "t": acc["t"] + p["a"] }
+val keep = (acc: { "t": Int32 }, p: { "a": Int32 }) => if p["a"] > 1 then { "t": acc["t"] + p["a"] } else acc
+val mk = (a: Int32) => { "n": "p${a}", "a": a, "z": true }
+val ps = [1, 2, 3].map(mk)
+print("${ps.map(nm)}")
+print("${ps.filter(big).length()}")
+print("${ps.map(bump)}")
+print("${ps.reduce({ "t": 0 }, addA)}")
+print("${ps.reduce({ "t": 0 }, keep)}")
+val app = (f: ({ "a": Int32 }) => Boolean, x: { "a": Int32 }) => f(x)
+print("${app(big, ps[2])}")
+val fs = [big, big]
+print("${fs[0](ps[2])}")
+"##;
+
+#[test]
+fn test_anonymous_record_param_functions_as_callbacks_over_sealed_records() {
+    let out = run(ANON_PARAM_CALLBACK_SRC);
+    assert_eq!(
+        out,
+        vec![
+            r#"["p1", "p2", "p3"]"#,
+            "2",
+            r#"[{"a": 2}, {"a": 3}, {"a": 4}]"#,
+            r#"{"t": 6}"#,
+            r#"{"t": 5}"#,
+            "true",
+            "true"
+        ]
+    );
+}
+
+#[test]
+fn test_anonymous_record_param_callbacks_are_leak_free_under_asan() {
+    if let Some(out) = run_asan_case(ANON_PARAM_CALLBACK_SRC, true, true) {
+        assert_eq!(out.len(), 7);
+    }
+}

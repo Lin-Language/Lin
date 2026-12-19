@@ -5173,7 +5173,13 @@ fn combinator_intrinsic(name: &str) -> bool {
 /// cannot collide with any real or re-homed slot. Fails safe (returns false, leaves `arg` untouched)
 /// for anything that is not a bare direct-callable fn reference — an opaque `Function` parameter, a
 /// stored closure, or a non-function value all keep the existing closure-call specialization path.
-fn eta_expand_named_arg(arg: &mut TypedExpr, state: &mut MonoState<'_>) -> bool {
+///
+/// `supplied` gives the type the combinator actually passes for each leading callback parameter
+/// (`None` when unknown). A parameter the function declares as an anonymous structural record takes
+/// the supplied sealed record type instead, so the inner call is specialised at (or coerces from) the
+/// layout that really arrives; typing the lambda parameter with the open declared shape would hand the
+/// callee a sealed record where it reads a map.
+fn eta_expand_named_arg(arg: &mut TypedExpr, supplied: &[Option<Type>], state: &mut MonoState<'_>) -> bool {
     let (slot, fn_ty, span) = match arg {
         TypedExpr::LocalGet { slot, ty, span } if state.direct_callable_fn_slots.contains(slot) => {
             (*slot, ty.clone(), *span)
@@ -5190,9 +5196,14 @@ fn eta_expand_named_arg(arg: &mut TypedExpr, state: &mut MonoState<'_>) -> bool 
         .map(|(i, ty)| {
             let s = state.next_slot;
             state.next_slot += 1;
-            TypedParam { slot: s, name: format!("__eta{}", i), ty: ty.clone(), default: None }
+            let ty = match supplied.get(i) {
+                Some(Some(sup)) if anon_layout_needs_spec(ty, sup) => sup.clone(),
+                _ => ty.clone(),
+            };
+            TypedParam { slot: s, name: format!("__eta{}", i), ty, default: None }
         })
         .collect();
+    let specialised_params = params.iter().zip(&param_tys).any(|(p, d)| p.ty != *d);
     let call_args: Vec<TypedExpr> = params
         .iter()
         .map(|p| TypedExpr::LocalGet { slot: p.slot, ty: p.ty.clone(), span })
@@ -5216,6 +5227,9 @@ fn eta_expand_named_arg(arg: &mut TypedExpr, state: &mut MonoState<'_>) -> bool 
         // lambda identity; `0` => `Top` (lambda-set inference never sees this node).
         lambda_id: 0,
     };
+    if specialised_params {
+        rewrite_expr(arg, state);
+    }
     true
 }
 
@@ -5291,8 +5305,17 @@ fn try_inline_combinator_wrapper(
     // same fast path a literal lambda takes. The combinator wrapper forwards its params 1:1, so the
     // callback is always the LAST argument (`map(arr,f)`/`filter(arr,p)`/`reduce(arr,init,f)`). A
     // no-op for a literal lambda (already a `Function`) or an opaque fn-value (not direct-callable).
-    if let Some(last) = args.last_mut() {
-        eta_expand_named_arg(last, state);
+    if let Some((last, rest)) = args.split_last_mut() {
+        let elem = match rest.first().map(|a| a.ty()) {
+            Some(Type::Array(t)) | Some(Type::Iterator(t)) => Some(*t),
+            _ => None,
+        };
+        let supplied = if intrinsic == "lin_reduce" {
+            vec![rest.get(1).map(|a| a.ty()), elem]
+        } else {
+            vec![elem]
+        };
+        eta_expand_named_arg(last, &supplied, state);
     }
     // Exactly one literal-lambda argument qualifies — CAPTURING or not (gate-divergence fix). Layer 1
     // here runs in the monomorphizer with no `builder`/`ctx`, so it CANNOT prove a capture resolvable
