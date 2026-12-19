@@ -337,8 +337,8 @@ it and pass `USE_HYPERFINE=1`.
   number, especially for Python/Node.
 - **JIT warm-up is part of the Java, C# and Node numbers.** The whole process is timed,
   so runtime start and tiered-JIT warm-up are included. An empty program takes about 14 ms
-  on the JVM and 15 ms on .NET (0.6 ms Lin, 0.4 ms Nim); C# NativeAOT is not faster overall, so warm-up is
-  not what separates the C# column from Rust (2026-12-19 measurements, `docs/PERFORMANCE.md` section 4).
+  on the JVM and 15 ms on .NET (0.6 ms Lin, 0.4 ms Nim; 2026-12-19, `docs/PERFORMANCE.md` section 4).
+  The cost of warm-up itself was not measured separately.
 - **Overflow semantics differ by language.** Rust release, Java and C# (unchecked) wrap
   silently. Nim `-d:release` keeps integer-overflow checks on (it only drops them with
   `-d:danger`); the Nim ports use plain operators wherever the Rust version does not wrap,

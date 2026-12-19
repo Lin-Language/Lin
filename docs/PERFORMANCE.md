@@ -855,12 +855,13 @@ the suite lists the rest as not established.
 Sidebars (not in the table; same machine, load 1.5 to 4.5):
 
 - **Process startup**, an empty program printing one line, min of 30 runs: Lin 0.6 ms, Nim 0.4 ms, Java 14 ms
-  (JDK 25, default CDS), C# 15 ms (apphost). Startup explains about 15 ms of the Java and C# numbers, not the gaps in the table.
+  (JDK 25, default CDS), C# 15 ms (apphost). Startup is about 15 ms of each Java and C# number; warm-up was not measured separately.
 - **C# NativeAOT** (`PublishAot`, built offline-capable with the SDK's ILCompiler package and the system `gcc`, min of 5):
   dijkstra 1293, interp 558, parallel 1724, recursion 1945, pipeline 2032, records 3404, nbody 1413, knucleotide 1363,
   binarytrees 1327, revcomp 753, closures 723, optres 1721, bytecode 1225, analytics 2533, csvparse 1558, hashjoin 926.
   Against the JIT build it is clearly faster only on `interp` (558 vs 652) and clearly slower on `parallel`, `recursion`,
-  `records` and `knucleotide`, level or slightly different elsewhere, so removing JIT warm-up does not close the C# gaps.
+  `records` and `knucleotide`, level or slightly different elsewhere. It was built for the default generic x86-64 target with no profile data, while the
+  JIT tunes for the host CPU and uses PGO, so this does not isolate the cost of JIT warm-up.
 - **Nim `-d:danger`** (no overflow or bounds checks), min of 5: dijkstra 1754, interp 661, parallel 1235, recursion 121,
   pipeline 1335, records 1525, nbody 1494, knucleotide 1905, binarytrees 1149, revcomp 689, closures 686, optres 1368,
   bytecode 1097, analytics 2053, csvparse 1211, hashjoin 1222. Apart from `recursion`, only `records` moves by more than 15% (3570 to 1525, which
