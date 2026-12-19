@@ -1178,6 +1178,7 @@ impl Checker {
     }
 
     pub(crate) fn infer_ident(&mut self, name: &str, span: Span) -> Result<TypedExpr, Diagnostic> {
+        let as_callee = std::mem::take(&mut self.callee_ident);
         // ADR-014: an overloaded function name has no single type, so it cannot be used as a bare
         // value (passed, stored, returned). Only a direct call can select an overload from the
         // argument types — the direct-call path in `infer_call` bypasses this method.
@@ -1256,6 +1257,10 @@ impl Checker {
             ).with_note(def_span.unwrap_or(span), "first bound here"));
         }
         self.span_type_map.push((span, ty.to_string(), def_span));
+        // A function with anonymous record parameters is structural only where it is called by name.
+        // Used as a value it takes the packed record of its declared fields, as a named record
+        // parameter does: the same layout is shared, a wider record is projected.
+        let ty = if as_callee { ty } else { ty.seal_anon_params() };
         Ok(TypedExpr::LocalGet { slot, ty, span })
     }
 

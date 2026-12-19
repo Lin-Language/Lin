@@ -759,7 +759,12 @@ impl Checker {
                     self.select_overloaded_callee(callee, args, partial, *callee_span)?;
                 TypedExpr::LocalGet { slot, ty: fn_ty, span: *callee_span }
             }
-            _ => self.infer_expr(func)?,
+            _ => {
+                self.callee_ident = matches!(func, Expr::Ident(..));
+                let t = self.infer_expr(func);
+                self.callee_ident = false;
+                t?
+            }
         };
         let func_ty = typed_func.ty();
         // A direct self-call re-instantiates the callee's own type parameters (polymorphic recursion). They are renamed

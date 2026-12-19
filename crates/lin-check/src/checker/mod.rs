@@ -271,6 +271,9 @@ pub struct Checker {
     /// expected type for the receiver call, propagating through method chains). When `None` (or it
     /// fails to determine a param), inference falls back to today's bottom-up, argument-driven path.
     expected_call_result: Option<Type>,
+    /// Set while a call's callee identifier is inferred, so `infer_ident` can tell a called function
+    /// (kept structural) from one used as a value.
+    callee_ident: bool,
     /// Set while an expression is inferred under an expected type that mentions a function type: a bare generic
     /// function in a branch or array element there is instantiated at that type, so it is not reported.
     pub(crate) function_typed_context: bool,
@@ -423,6 +426,7 @@ impl Checker {
             plain_sum_field_reads: false,
             raw_type_decls: std::collections::HashMap::new(),
             expected_call_result: None,
+            callee_ident: false,
             function_typed_context: false,
             reported_shadow_spans: std::collections::HashSet::new(),
             current_fn_self_slots: Vec::new(),

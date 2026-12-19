@@ -3750,6 +3750,33 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     if matches!(expr, TypedExpr::Block { .. }) {
         return rewrite_block(expr, state);
     }
+    // A function with anonymous record parameters passed BY NAME where the callee fixes the layout it
+    // will be called with: eta-expand it so the inner call specialises at that layout and writes,
+    // returns and stores act on the caller's record rather than on a map copy.
+    if let TypedExpr::Call { func, args, result_type, .. } = expr {
+        let gslot = match func.as_ref() {
+            TypedExpr::LocalGet { slot, .. } if state.generics.contains_key(slot) => Some(*slot),
+            TypedExpr::LocalGet { slot, .. } => state.aliases.get(slot).copied(),
+            _ => None,
+        };
+        for i in 0..args.len() {
+            let is_anon_callback = match &args[i] {
+                TypedExpr::LocalGet { slot, ty: Type::Function { .. }, .. } => {
+                    state.direct_callable_fn_slots.contains(slot)
+                        && state.anon_fns.contains_key(&canonical_anon_slot(*slot, state))
+                }
+                _ => false,
+            };
+            if !is_anon_callback {
+                continue;
+            }
+            let expected = expected_callback_params(func, args, i, result_type, gslot, state);
+            if !expected.is_empty() {
+                eta_expand_named_arg(&mut args[i], &expected, state);
+            }
+        }
+    }
+
     // Recurse into children FIRST so any nested generic calls (e.g. in this call's arguments) are
     // rewritten before we handle this node. Doing it first also means that after we (possibly) wrap
     // a generic call in a `Coerce` for the boxed fallback, we do NOT re-descend into the wrapped
@@ -3762,6 +3789,46 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     }
     if !std::mem::take(&mut state.node_only) {
         for_each_child_mut(expr, &mut |c| rewrite_expr(c, state));
+    }
+
+    // An anonymous-record-parameter function used as a function VALUE (its type carries the packed
+    // parameters, see `Type::seal_anon_params`): point it at the specialisation for exactly the
+    // declared layout, so a record of that layout is shared with it and a wider one is projected.
+    if let TypedExpr::LocalGet { slot, ty: Type::Function { params, .. }, .. } = expr {
+        let fn_slot = canonical_anon_slot(*slot, state);
+        let def_params = match state.anon_fns.get(&fn_slot).map(|a| &a.func) {
+            Some(TypedExpr::Function { params: dp, .. }) => Some(dp.clone()),
+            _ => None,
+        };
+        if let Some(def_params) = def_params {
+            if params.len() == def_params.len()
+                && !params.iter().any(is_anon_struct_param)
+                && def_params.iter().any(|p| is_anon_struct_param(&p.ty))
+            {
+                let layouts: Vec<(usize, Type)> = def_params
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| is_anon_struct_param(&d.ty))
+                    .map(|(i, _)| (i, params[i].clone()))
+                    .collect();
+                if let Some(spec_slot) = mint_anon_spec(fn_slot, &layouts, state) {
+                    let spec_ret = anon_spec_ret(fn_slot, &layouts, state);
+                    let required = def_params.iter().filter(|p| p.default.is_none()).count();
+                    let spec_fn_ty = Type::Function {
+                        params: params.clone(),
+                        ret: Box::new(spec_ret),
+                        required,
+                        lset: lin_check::types::LambdaSet::Top,
+                        opaque: false,
+                    };
+                    if let TypedExpr::LocalGet { slot, ty, .. } = expr {
+                        *slot = spec_slot;
+                        *ty = spec_fn_ty;
+                    }
+                    return;
+                }
+            }
+        }
     }
 
     // A call `subst_expr_anon` kept at its declared type inside an anon-layout specialisation, and
@@ -3833,34 +3900,6 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     } else {
         None
     };
-
-    // A function with anonymous record parameters passed BY NAME where the callee fixes the layout it
-    // will be called with: eta-expand it so the inner call specialises at that layout and writes,
-    // returns and stores act on the caller's record rather than on a map copy.
-    if let TypedExpr::Call { func, args, result_type, .. } = expr {
-        let gslot = match func.as_ref() {
-            TypedExpr::LocalGet { slot, .. } if state.generics.contains_key(slot) => Some(*slot),
-            TypedExpr::LocalGet { slot, .. } => state.aliases.get(slot).copied(),
-            _ => None,
-        };
-        for i in 0..args.len() {
-            let is_anon_callback = match &args[i] {
-                TypedExpr::LocalGet { slot, ty: Type::Function { params, .. }, .. } => {
-                    state.direct_callable_fn_slots.contains(slot)
-                        && state.anon_fns.contains_key(&canonical_anon_slot(*slot, state))
-                        && params.iter().any(is_anon_struct_param)
-                }
-                _ => false,
-            };
-            if !is_anon_callback {
-                continue;
-            }
-            let expected = expected_callback_params(func, args, i, result_type, gslot, state);
-            if !expected.is_empty() {
-                eta_expand_named_arg(&mut args[i], &expected, state);
-            }
-        }
-    }
 
     // A generic function passed BY NAME as a call argument (`xs.filter(isBig)`): instantiate it at
     // the use site against the callee's expected function type (ADR-017), or leave it for the
@@ -4329,38 +4368,9 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     vec![]
                 };
                 if !layouts.is_empty() {
-                    let key = anon_layout_key(fn_slot, &layouts.iter().map(|(i, t)| (*i, t)).collect::<Vec<_>>());
-                    let spec_slot = if let Some(info) = state.anon_specs.get(&key) {
-                        info.slot
-                    } else {
-                        let count = *state.anon_per_fn_count.get(&fn_slot).unwrap_or(&0);
-                        if count < state.budget {
-                            let base_name = &state.anon_fns[&fn_slot].name.clone();
-                            let layout_suffix: String = layouts.iter()
-                                .map(|(i, t)| format!("p{}_{}", i, mangle_type(t)))
-                                .collect::<Vec<_>>()
-                                .join("_");
-                            let mut spec_name = format!("{}$L{}", base_name, layout_suffix);
-                            // Two same-named anon-layout functions (overloads / an import plus a
-                            // local) can share a layout suffix: disambiguate on an ACTUAL collision.
-                            if state.anon_specs.values().any(|i| i.name == spec_name && i.fn_slot != fn_slot) {
-                                spec_name = format!("{}__g{}", spec_name, fn_slot);
-                            }
-                            let s = state.next_slot;
-                            state.next_slot += 1;
-                            state.anon_specs.insert(key.clone(), AnonSpecInfo {
-                                fn_slot,
-                                slot: s,
-                                name: spec_name,
-                                layouts: layouts.clone(),
-                            });
-                            *state.anon_per_fn_count.entry(fn_slot).or_insert(0) += 1;
-                            state.anon_worklist.push(key);
-                            s
-                        } else {
-                            // Budget exhausted — leave the call as-is (falls back to today's copy path).
-                            return;
-                        }
+                    let Some(spec_slot) = mint_anon_spec(fn_slot, &layouts, state) else {
+                        // Budget exhausted — leave the call as-is (falls back to today's copy path).
+                        return;
                     };
                     // Repoint the call to the specialisation. The specialised function's param types
                     // ARE the concrete arg types, so no coercion is inserted by lower_coerce_arg. Its
@@ -4395,6 +4405,37 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
             }
         }
     }
+}
+
+/// The slot of the specialisation of anon-layout function `fn_slot` at `layouts`, queued for
+/// materialisation on first request; `None` when the specialisation budget is exhausted.
+fn mint_anon_spec(fn_slot: usize, layouts: &[(usize, Type)], state: &mut MonoState<'_>) -> Option<usize> {
+    let key = anon_layout_key(fn_slot, &layouts.iter().map(|(i, t)| (*i, t)).collect::<Vec<_>>());
+    if let Some(info) = state.anon_specs.get(&key) {
+        return Some(info.slot);
+    }
+    let count = *state.anon_per_fn_count.get(&fn_slot).unwrap_or(&0);
+    if count >= state.budget {
+        return None;
+    }
+    let base_name = state.anon_fns[&fn_slot].name.clone();
+    let layout_suffix: String = layouts
+        .iter()
+        .map(|(i, t)| format!("p{}_{}", i, mangle_type(t)))
+        .collect::<Vec<_>>()
+        .join("_");
+    let mut spec_name = format!("{}$L{}", base_name, layout_suffix);
+    // Two same-named anon-layout functions (overloads / an import plus a local) can share a layout
+    // suffix: disambiguate on an ACTUAL collision.
+    if state.anon_specs.values().any(|i| i.name == spec_name && i.fn_slot != fn_slot) {
+        spec_name = format!("{}__g{}", spec_name, fn_slot);
+    }
+    let s = state.next_slot;
+    state.next_slot += 1;
+    state.anon_specs.insert(key.clone(), AnonSpecInfo { fn_slot, slot: s, name: spec_name, layouts: layouts.to_vec() });
+    *state.anon_per_fn_count.entry(fn_slot).or_insert(0) += 1;
+    state.anon_worklist.push(key);
+    Some(s)
 }
 
 /// A generic function's ORIGINAL definition that step 4 drops (not used as a value, not a boxed-fallback
@@ -5215,10 +5256,18 @@ fn eta_expand_named_arg(arg: &mut TypedExpr, supplied: &[Option<Type>], state: &
         }
         _ => return false,
     };
-    let (param_tys, ret) = match &fn_ty {
+    let (value_param_tys, ret) = match &fn_ty {
         Type::Function { params, ret, .. } => (params.clone(), (**ret).clone()),
         _ => return false,
     };
+    // The definition's own signature: the callee of the inner call keeps its structural (open)
+    // parameter types so the call specialises, while the value's type carries them packed.
+    let def_ty = state.anon_fns.get(&canonical_anon_slot(slot, state)).map(|a| a.func.ty());
+    let param_tys = match &def_ty {
+        Some(Type::Function { params, .. }) if params.len() == value_param_tys.len() => params.clone(),
+        _ => value_param_tys.clone(),
+    };
+    let fn_ty = def_ty.unwrap_or(fn_ty);
     let mut specialised_params = false;
     let params: Vec<TypedParam> = param_tys
         .iter()
@@ -5230,6 +5279,10 @@ fn eta_expand_named_arg(arg: &mut TypedExpr, supplied: &[Option<Type>], state: &
                 Some(Some(sup)) if anon_layout_needs_spec(ty, sup) => {
                     specialised_params = true;
                     sup.clone()
+                }
+                _ if is_anon_struct_param(ty) => {
+                    specialised_params = true;
+                    value_param_tys[i].clone()
                 }
                 _ => ty.clone(),
             };
@@ -5283,19 +5336,29 @@ fn resolve_anon_fn_aliases(module: &mut TypedModule, anon_fns: &HashMap<usize, A
     if targets.is_empty() {
         return;
     }
-    fn walk(e: &mut TypedExpr, targets: &HashMap<usize, usize>) {
+    fn walk(e: &mut TypedExpr, targets: &HashMap<usize, usize>, defs: &HashMap<usize, Type>) {
+        // A call through the alias is a call of the function itself, at its structural signature.
+        if let TypedExpr::Call { func, .. } = e {
+            if let TypedExpr::LocalGet { slot, ty, .. } = func.as_mut() {
+                if let Some(t) = targets.get(slot) {
+                    *slot = *t;
+                    *ty = defs[t].clone();
+                }
+            }
+        }
         if let TypedExpr::LocalGet { slot, .. } = e {
             if let Some(t) = targets.get(slot) {
                 *slot = *t;
             }
         }
-        for_each_child_mut(e, &mut |c| walk(c, targets));
+        for_each_child_mut(e, &mut |c| walk(c, targets, defs));
     }
+    let defs: HashMap<usize, Type> = targets.values().map(|t| (*t, anon_fns[t].func.ty())).collect();
     for stmt in module.statements.iter_mut() {
         if matches!(stmt, TypedStmt::Val { slot, value: TypedExpr::LocalGet { .. }, .. } if targets.contains_key(slot)) {
             continue;
         }
-        for_each_child_stmt_mut(stmt, &mut |c| walk(c, &targets));
+        for_each_child_stmt_mut(stmt, &mut |c| walk(c, &targets, &defs));
     }
 }
 

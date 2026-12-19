@@ -5425,7 +5425,6 @@ print("${q}")
 }
 
 #[test]
-#[ignore = "the accumulator is copied after the first iteration, so the caller's record sees only the first write"]
 fn test_anon_record_param_value_forms_mutreduce() {
     let out = run(r##"import { print } from "std/io"
 import { sort, sortBy, groupBy, scan, push } from "std/array"
@@ -5443,7 +5442,6 @@ print("${r} ${init}")
 }
 
 #[test]
-#[ignore = "a function value with an anonymous record parameter receives a copy of a packed record; the write is lost"]
 fn test_anon_record_param_value_forms_curry() {
     let out = run(r##"import { print } from "std/io"
 import { push, sortBy } from "std/array"
@@ -5458,7 +5456,6 @@ print("${qs}")
 }
 
 #[test]
-#[ignore = "a function value with an anonymous record parameter receives a copy of a packed record; the write is lost"]
 fn test_anon_record_param_value_forms_ifval() {
     let out = run(r##"import { print } from "std/io"
 import { push, sortBy } from "std/array"
@@ -5475,7 +5472,6 @@ print("${qs}")
 }
 
 #[test]
-#[ignore = "a function value with an anonymous record parameter receives a copy of a packed record; the write is lost"]
 fn test_anon_record_param_value_forms_localval() {
     let out = run(r##"import { print } from "std/io"
 import { push, sortBy } from "std/array"
@@ -5492,7 +5488,6 @@ go()
 }
 
 #[test]
-#[ignore = "a function value with an anonymous record parameter receives a copy of a packed record; the write is lost"]
 fn test_anon_record_param_value_forms_recLit() {
     let out = run(r##"import { print } from "std/io"
 import { push, sortBy } from "std/array"
@@ -5507,7 +5502,6 @@ print("${q}")
 }
 
 #[test]
-#[ignore = "a function value with an anonymous record parameter receives a copy of a packed record; the write is lost"]
 fn test_anon_record_param_value_forms_recAnonArg() {
     let out = run(r##"import { print } from "std/io"
 import { push, sortBy } from "std/array"
@@ -5520,3 +5514,44 @@ print("${q}")
     assert_eq!(out, vec![r#"{"s": 11}"#]);
 }
 
+
+#[test]
+fn test_anon_record_param_value_nested_write_through_stored_function() {
+    let out = run(r##"import { print } from "std/io"
+import { map } from "std/iter"
+type B = { "s": Int32, "t": String }
+val b: B = { "s": 1, "t": "x" }
+val bump = (r: { "n": { "v": Int32 } }): Null => r["n"]["v"] = r["n"]["v"] + 1
+type N = { "n": { "v": Int32 }, "k": Int32 }
+val q: N = { "n": { "v": 1 }, "k": 2 }
+val fs = [bump]
+fs[0](q)
+print("${q}")"##);
+    assert_eq!(out, vec![r#"{"n": {"v": 2}, "k": 2}"#]);
+}
+
+#[test]
+fn test_anon_record_param_value_by_name_identity_map_aliases_the_element() {
+    let out = run(r##"import { print } from "std/io"
+import { map } from "std/iter"
+type S = { "s": Int32 }
+val bid = (r: { "s": Int32 }) => r
+val i1: S[] = [{ "s": 1 }, { "s": 2 }]
+val i4 = i1.map(bid)
+i4[1]["s"] = 79
+print("${i1}")"##);
+    assert_eq!(out, vec![r#"[{"s": 1}, {"s": 79}]"#]);
+}
+
+#[test]
+fn test_anon_record_param_value_wider_record_through_stored_function_is_projected() {
+    let out = run(r##"import { print } from "std/io"
+import { map } from "std/iter"
+type B = { "s": Int32, "t": String }
+val b: B = { "s": 1, "t": "x" }
+val same = (r: { "s": Int32 }) => r
+val o = { "f": same }
+print("${o["f"](b)}")
+print("${same(b)}")"##);
+    assert_eq!(out, vec![r#"{"s": 1}"#, r#"{"s": 1, "t": "x"}"#]);
+}

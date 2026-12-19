@@ -493,6 +493,7 @@ impl Checker {
         // Record scope depth before pushing function scope, so LocalGet can detect captures.
         let entry_scope_depth = self.env.scope_depth();
         self.function_scope_depths.push(entry_scope_depth);
+        let keep_open = fn_name.is_some() && self.function_scope_depths.len() == 1;
         self.capture_stack.push(std::collections::HashMap::new());
         self.fn_starts.push(span.start);
         self.frame_assigned.push(std::collections::HashSet::new());
@@ -528,7 +529,10 @@ impl Checker {
                 let lit_ty = match sig_param {
                     // A bare `Number` param under a numeric annotated param simply takes it.
                     Some(p) if Self::is_bare_number(type_ann) && p.is_numeric() => p.clone(),
-                    _ => self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?.open_param(),
+                    _ => {
+                        let t = self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?;
+                        if keep_open { t.open_param() } else { t }
+                    }
                 };
                 if let Some(p) = sig_param {
                     if &lit_ty != p {
@@ -1023,6 +1027,7 @@ impl Checker {
         let declared_concrete = self.callback_declared_concrete.take();
         let entry_scope_depth = self.env.scope_depth();
         self.function_scope_depths.push(entry_scope_depth);
+        let keep_open = fn_name.is_some() && self.function_scope_depths.len() == 1;
         self.capture_stack.push(std::collections::HashMap::new());
         self.fn_starts.push(span.start);
         self.frame_assigned.push(std::collections::HashSet::new());
@@ -1059,7 +1064,8 @@ impl Checker {
                 {
                     expected_params[i].clone()
                 } else {
-                    self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?.open_param()
+                    let t = self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?;
+                    if keep_open { t.open_param() } else { t }
                 }
             } else if i < expected_params.len()
                 && (!matches!(expected_params[i], Type::TypeVar(_))

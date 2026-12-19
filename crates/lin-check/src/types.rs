@@ -299,6 +299,34 @@ impl Type {
         }
     }
 
+    /// A function type whose anonymous-record parameters (see `open_param`) are packed instead;
+    /// any other type is unchanged.
+    pub fn seal_anon_params(self) -> Type {
+        match self {
+            Type::Function { params, ret, required, lset, opaque } => Type::Function {
+                params: params
+                    .into_iter()
+                    .map(|p| match p {
+                        Type::Object { fields, sealed: false, name: None } if !fields.is_empty() => {
+                            Type::Object { fields, sealed: true, name: None }
+                        }
+                        other => other,
+                    })
+                    .collect(),
+                ret: Box::new(match *ret {
+                    Type::Object { fields, sealed: false, name: None } if !fields.is_empty() => {
+                        Type::Object { fields, sealed: true, name: None }
+                    }
+                    other => other,
+                }),
+                required,
+                lset,
+                opaque,
+            },
+            other => other,
+        }
+    }
+
     /// Construct a SEALED (packed) object type: the unfolding of a named record-type declaration in
     /// `resolve.rs`, and (via `object_sealing`) an anonymous record type.
     pub fn sealed_object(fields: IndexMap<String, Type>) -> Type {
