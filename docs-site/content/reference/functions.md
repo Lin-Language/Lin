@@ -4,16 +4,16 @@
 
 ```lin
 val name = (param1: Type1, param2: Type2): ReturnType =>
-  return body
+  body
 ```
 
-Return type is optional and inferred where possible. Single-expression bodies go on the same line:
+Return type is optional and inferred where possible. A single-expression body can go on the same line:
 
 ```lin
 val add = (a: Int32, b: Int32) => a + b
 ```
 
-Multi-expression bodies use indentation:
+A body of several statements is indented and returns its value with `return`:
 
 ```lin
 val process = (x: Int32): Int32 =>
@@ -154,7 +154,7 @@ A `val` whose right-hand side is a function literal may reference itself:
 
 ```lin
 val factorial = (n: Int32): Int32 =>
-  return if n == 0 then 1
+  if n == 0 then 1
   else n * factorial(n - 1)
 ```
 
@@ -166,7 +166,7 @@ Direct self-recursive calls in tail position are optimised to jumps. The followi
 
 ```lin
 val sum = (n: Int32, acc: Int32): Int32 =>
-  return if n == 0 then acc
+  if n == 0 then acc
   else sum(n - 1, acc + n)
 ```
 
@@ -210,5 +210,5 @@ A complete call must supply at least the required (non-defaulted) parameters; om
 
 ```lin
 val greet = ({ name, age }: Person): String =>
-  return "${name} is ${age}"
+  "${name} is ${age}"
 ```

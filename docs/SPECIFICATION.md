@@ -64,7 +64,7 @@ Blank lines are permitted anywhere inside a block and do not affect block struct
 
 ```txt
 val add = (a: Int32, b: Int32) =>
-  return a + b
+  a + b
 ```
 
 A block in expression position (a `val` initialiser, an `if` branch, a `match` arm) evaluates to its final expression. A function body of more than one statement is different: it produces a value only through `return` (§14.3).
@@ -795,7 +795,7 @@ type Named = {
 }
 
 val greet = (item: Named): String =>
-  return "Hello ${item["name"]}"
+  "Hello ${item["name"]}"
 ```
 
 A value with additional fields is compatible with a smaller structural type *for the purpose of function-argument passing and type ascription*.
@@ -1064,7 +1064,7 @@ val result = count = count + 1
 // A memoizing cache: the `then` branch's assignment yields the value it stored, so the whole `if`
 // (and the function) returns the computed-or-cached value with no intermediate binding.
 val parse = (time: String): Int32 =>
-  return if cache[time] == null then cache[time] = compute(time)
+  if cache[time] == null then cache[time] = compute(time)
   else cache[time]
 ```
 
@@ -1089,7 +1089,7 @@ A `val` whose right-hand side is a function literal may reference itself by name
 
 ```txt
 val factorial = (n: Int32): Int32 =>
-  return if n == 0 then 1
+  if n == 0 then 1
   else n * factorial(n - 1)
 ```
 
@@ -1359,14 +1359,14 @@ The difference between `is T` and `has T` (§11.2) for an object type is therefo
 
 ```txt
 val describe = (input: String | Int32 | Null): String =>
-  return if input is Null then "No value"
+  if input is Null then "No value"
   else if input is Int32 then "Int32"
   else "String"
 ```
 
 ```txt
 val isDave = (input: String): Boolean =>
-  return if input is "Dave" then true
+  if input is "Dave" then true
   else false
 ```
 
@@ -1393,7 +1393,7 @@ So `has` is the presence-only check and `is` is the presence-and-type check; bot
 
 ```txt
 val describeNamed = (input: AnyVal): String =>
-  return if input has { name } then "Named: ${input["name"]}"
+  if input has { name } then "Named: ${input["name"]}"
   else "Unnamed"
 ```
 
@@ -1413,7 +1413,7 @@ Pattern matching is used to consume unions, inspect values, and destructure JSON
 
 ```txt
 val describe = (input: String | Int32 | Null): String =>
-  return match input
+  match input
     is Null =>
       "No value"
 
@@ -1485,7 +1485,7 @@ match items
 
 ```txt
 val describeName = (input: String | Person | Null): String =>
-  return match input
+  match input
     is Null =>
       "No name"
 
@@ -1556,7 +1556,7 @@ Adding a guard-free `else` always satisfies exhaustiveness. Guarded arms (`else 
 
 ```txt
 val display = (input: String | Null): String =>
-  return if input is Null then "missing"
+  if input is Null then "missing"
   else input
 ```
 
@@ -1564,7 +1564,7 @@ Inside the `else` branch, `input` is narrowed to `String`.
 
 ```txt
 val display = (input: String | Int32): String =>
-  return match input
+  match input
     is String => input
     is Int32 => input.toString()
 ```
@@ -1582,12 +1582,12 @@ A test against a **literal type** narrows a wider value to the literal(s) (ADR-0
 type StopId = "r" | "o" | "y"
 
 val toStop = (c: String): StopId | Null =>
-  return match c
+  match c
     is StopId => c        // c: StopId
     else => null          // c: String
 
 val next = (s: StopId): StopId =>
-  return if s is "r" then "o"    // s: "r"
+  if s is "r" then "o"    // s: "r"
   else s                  // s: "o" | "y"
 ```
 
@@ -1611,7 +1611,7 @@ Narrowing is invalidated on the first assignment to a `var` whose narrowed type 
 
 ```txt
 val add = (a: Int32, b: Int32): Int32 =>
-  return a + b
+  a + b
 ```
 
 Each parameter (a name, an optional `: Type`, an optional `= default`, or a destructuring pattern, §17.7) must be followed by `,` or `)`; any other token there, such as a stray `]` or `}` or a missing comma, is a parse error.
@@ -1620,7 +1620,7 @@ Return types may be inferred where possible.
 
 ```txt
 val add = (a: Int32, b: Int32) =>
-  return a + b
+  a + b
 ```
 
 A function body takes one of two forms, as in a JavaScript arrow function:
@@ -1673,7 +1673,8 @@ A multi-statement body that reaches its end without executing a `return` returns
 
 ```txt
 val log = (msg: String) =>
-  return print("log: ${msg}")        // returns Null
+  val line = "log: ${msg}"
+  print(line)                  // more than one statement, no `return`: returns Null
 ```
 
 If the function declares a return type that does not include `Null`, a block that can reach its end is a compile error pointing at the end of the body:
@@ -1715,7 +1716,7 @@ last. See §15.6 for the full semantics.
 
 ```txt
 val greet = (name: String, greeting: String = "Hello") =>
-  return "${greeting}, ${name}"
+  "${greeting}, ${name}"
 ```
 
 A `val` bound to a function-type annotation is checked against it (as `var` is):
@@ -2074,10 +2075,10 @@ patterns and a trailing array `...rest` are supported to the same extent as `val
 
 ```txt
 val describePerson = ({ name, age }: Person): String =>
-  return "${name} is ${age}"
+  "${name} is ${age}"
 
 val sumPair = ([a, b]: Int32[]): Int32 =>
-  return a + b
+  a + b
 ```
 
 In **argument position** a single destructuring parameter may also be written *bare*, without the
@@ -2320,7 +2321,7 @@ begin a continuation line.
 
 ```txt
 val divide = (a: Float64, b: Float64): Result<Float64, String> =>
-  return if b == 0.0 then {
+  if b == 0.0 then {
     "type": "failure",
     "error": "Cannot divide by zero"
   }
@@ -2457,7 +2458,7 @@ A source file is a module. Modules may export `val`, `var`, and `type` declarati
 export val name = "Bob"
 
 export val add = (a: Int32, b: Int32): Int32 =>
-  return a + b
+  a + b
 
 export var counter = 0
 
@@ -2815,10 +2816,10 @@ The first argument is the message handler. The handle's type records the handler
 
 ```txt
 val onMessage = (msg: String): Null =>
-  return print("Got ${msg}")
+  print("Got ${msg}")
 
 val onShutdown = (): Null =>
-  return print("shutting down")
+  print("shutting down")
 
 val w = worker(onMessage, onShutdown)
 ```
@@ -3074,17 +3075,17 @@ type HttpOptions = {
 
 ```txt
 export val fetch = (url: String): HttpResponse | Error =>
-  return lin_http_fetch(url)
+  lin_http_fetch(url)
 
 export val fetchWith = (url: String, options: HttpOptions): HttpResponse | Error =>
-  return lin_http_fetch_with(url, options)
+  lin_http_fetch_with(url, options)
 
 export val fetchJson = (url: String): AnyVal | Error =>
   val response = lin_http_fetch(url)
   return if response is Error then response else lin_parse_json(response["body"])
 
 export val postJson = (url: String, body: AnyVal): HttpResponse | Error =>
-  return lin_http_fetch_with(url, {
+  lin_http_fetch_with(url, {
     "method": "POST",
     "headers": { "Content-Type": "application/json" },
     "body": lin_to_string(body)
@@ -3111,29 +3112,29 @@ The Lin stdlib wrappers in `std/http`:
 
 ```txt
 export val serve = (handler: (HttpRequest) => HttpResponse, port: Int32): Null =>
-  return lin_serve(handler, port)
+  lin_serve(handler, port)
 
 export val json = (status: Int32, data: AnyVal): HttpResponse =>
-  return { "status": status, "headers": { "Content-Type": "application/json" }, "body": lin_to_string(data) }
+  { "status": status, "headers": { "Content-Type": "application/json" }, "body": lin_to_string(data) }
 
 export val text = (status: Int32, body: String): HttpResponse =>
-  return { "status": status, "headers": { "Content-Type": "text/plain; charset=utf-8" }, "body": body }
+  { "status": status, "headers": { "Content-Type": "text/plain; charset=utf-8" }, "body": body }
 
 export val redirect = (location: String): HttpResponse =>
-  return { "status": 302, "headers": { "Location": location }, "body": "" }
+  { "status": 302, "headers": { "Location": location }, "body": "" }
 
 export val notFound: HttpResponse = { "status": 404, "headers": {}, "body": "Not Found" }
 
 export val badRequest = (message: String): HttpResponse =>
-  return { "status": 400, "headers": {}, "body": message }
+  { "status": 400, "headers": {}, "body": message }
 
 export val parseBody = (req: { "body": String }): AnyVal | Error =>
-  return lin_parse_json(req["body"])
+  lin_parse_json(req["body"])
 
 export type PathParams = { String: String }
 
 export val matchPath = (path: String, pattern: String): PathParams | Null =>
-  return lin_server_path_match(pattern, path)
+  lin_server_path_match(pattern, path)
 ```
 
 `lin_server_path_match` is a runtime function that splits both strings on `/`, matches literal segments exactly, captures `:name` segments by name, and returns `Null` on any mismatch. `matchPath` takes the **path first** so it reads as `req["path"].matchPath("/users/:id")` in dot-call form.
@@ -3508,13 +3509,13 @@ import { readStream, lines, writeLines, drain } from "std/stream"
 import { map, filter } from "std/iter"
 
 val transform = (line: String): String =>
-  return line.split(",").map(f => "\"${f}\"").join("|")   // a,b,c -> "a"|"b"|"c"
+  line.split(",").map(f => "\"${f}\"").join("|")   // a,b,c -> "a"|"b"|"c"
 
 val removeEmptyLines = (line: String): Boolean =>
-  return !line.isBlank()
+  !line.isBlank()
 
 val run = (): Null | Error =>
-  return readStream("in.csv")
+  readStream("in.csv")
     .lines()
     .map(transform)
     .filter(removeEmptyLines)
@@ -3730,7 +3731,7 @@ type Result<T, E> =
   | { "type": "failure", "error": E }
 
 val describeName = (input: String | Person | Null): String =>
-  return match input
+  match input
     is Null =>
       "No name"
 
@@ -3747,7 +3748,7 @@ val describeName = (input: String | Person | Null): String =>
       "Name: ${input}"
 
 val parseAge = (input: String): Result<Int32, String> =>
-  return if input.isInt32() then {
+  if input.isInt32() then {
     "type": "success",
     "value": input.toInt32()
   }

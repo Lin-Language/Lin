@@ -144,7 +144,7 @@ After a successful `is` arm, the scrutinee's type is narrowed to the matched typ
 
 ```lin
 val process = (x: String | Int32): String =>
-  return match x
+  match x
     is String => "string length: ${length(x)}"   // x: String here
     is Int32  => "number doubled: ${x * 2}"       // x: Int32 here
 ```
@@ -155,12 +155,12 @@ A literal type narrows a wider value too. `is` against a string-literal union (o
 type StopId = "r" | "o" | "y"
 
 val toStop = (c: String): StopId | Null =>
-  return match c
+  match c
     is StopId => c    // c: StopId
     else => null      // c: String
 
 val next = (s: StopId): StopId =>
-  return if s is "r" then "o" // s: "r"
+  if s is "r" then "o" // s: "r"
   else s               // s: "o" | "y"
 ```
 

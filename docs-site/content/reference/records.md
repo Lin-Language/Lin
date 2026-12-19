@@ -81,7 +81,7 @@ annotation, a function parameter, a return type, or an array element type:
 type Person = { "name": String, "age": Int32 }
 
 val describe = (p: Person): String =>
-  return "${p["name"]} is ${p["age"]}"
+  "${p["name"]} is ${p["age"]}"
 
 val people: Person[] = [{ "name": "Alice", "age": 30 }]
 ```

@@ -21,7 +21,7 @@ A `val` whose right-hand side is a **function literal** may reference itself by 
 
 ```lin
 val factorial = (n: Int32): Int32 =>
-  return if n == 0 then 1
+  if n == 0 then 1
   else n * factorial(n - 1)
 ```
 
@@ -186,7 +186,7 @@ val sameScopeOk = (): Int32 =>
 import { map, filter } from "std/iter"
 
 val pipeline = (xs: Int32[]): Int32[] =>
-  return xs.map(x => x * 2).filter(x => x > 2)   // OK — sibling lambdas, both name the param `x`
+  xs.map(x => x * 2).filter(x => x > 2)   // OK — sibling lambdas, both name the param `x`
 ```
 
 **3. The wildcard `_`** (and compiler-generated synthetic names) are exempt. Use `_` for a throwaway binding — for example, ignoring the index parameter that combinators pass:
@@ -195,7 +195,7 @@ val pipeline = (xs: Int32[]): Int32[] =>
 import { map } from "std/iter"
 
 val doubled = (xs: Int32[]): Int32[] =>
-  return xs.map((value, _) => value * 2)
+  xs.map((value, _) => value * 2)
 ```
 
 A function body that references its own pre-scanned recursive slot is likewise exempt — that is recursion, not shadowing.

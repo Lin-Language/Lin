@@ -6,7 +6,7 @@ Functions are first-class values in Lin. They are defined with arrow syntax and 
 
 ```lin
 val add = (a: Int32, b: Int32): Int32 =>
-  return a + b
+  a + b
 ```
 
 The return type annotation is optional — Lin can infer it:
@@ -90,7 +90,7 @@ optional: a complete call may leave it out, and the default fills in.
 import { print } from "std/io"
 
 val greet = (name: String, greeting: String = "Hello"): String =>
-  return "${greeting}, ${name}!"
+  "${greeting}, ${name}!"
 
 print(greet("World"))         // Hello, World!
 print(greet("World", "Hi"))   // Hi, World!
@@ -121,7 +121,7 @@ A `val` function can reference itself by name:
 import { print } from "std/io"
 
 val factorial = (n: Int32): Int32 =>
-  return if n == 0 then 1
+  if n == 0 then 1
   else n * factorial(n - 1)
 
 print(factorial(10))
@@ -133,7 +133,7 @@ Lin performs TCO for direct self-recursive calls in tail position. Accumulator-s
 
 ```lin
 val fib = (n: Int32, a: Int32, b: Int32): Int32 =>
-  return if n == 0 then a
+  if n == 0 then a
   else fib(n - 1, b, a + b)
 
 val result = fib(1000, 0, 1)   // no stack overflow
@@ -203,7 +203,7 @@ Functions capture their enclosing scope:
 
 ```lin
 val makeAdder = (n: Int32) =>
-  return (x: Int32) => x + n
+  (x: Int32) => x + n
 
 val addFive = makeAdder(5)
 val result = addFive(3)   // 8
@@ -242,7 +242,7 @@ Type parameters are inferred from the arguments at each call site — you don't 
 
 ```lin
 val pair = <A, B>(a: A, b: B): { "first": A, "second": B } =>
-  return { "first": a, "second": b }
+  { "first": a, "second": b }
 
 val firstOf = <T>(xs: T[]): T => xs[0]
 

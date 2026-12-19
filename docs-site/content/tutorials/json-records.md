@@ -101,7 +101,7 @@ type Person = {
 }
 
 val describe = (p: Person): String =>
-  return "${p["name"]} is ${p["age"]} years old"
+  "${p["name"]} is ${p["age"]} years old"
 ```
 
 The type checker enforces that the object has the required fields.

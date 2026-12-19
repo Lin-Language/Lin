@@ -245,7 +245,7 @@ A `val` function may declare type parameters before its argument list. They are 
 val identity = <T>(x: T): T => x
 val firstOf = <T>(xs: T[]): T => xs[0]
 val pair = <A, B>(a: A, b: B): { "first": A, "second": B } =>
-  return { "first": a, "second": b }
+  { "first": a, "second": b }
 ```
 
 `firstOf([1, 2, 3])` returns an `Int32`; `firstOf(["a"])` returns a `String` — the type parameter ties the result to the element type of the argument.

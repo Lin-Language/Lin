@@ -2975,7 +2975,7 @@ tag), so it distinguishes a decode failure from a successfully-decoded value.
 // type like `Person` is matched by a bare object tag check, so a later `is Person` arm would
 // also catch the Error object (union first-match-wins).
 val describe = (r: Person | Error): Null =>
-  return match r
+  match r
     is Error =>
       val raw: AnyVal = r
       print("decode failed at ${raw["path"]}: ${r["message"]}")
@@ -3975,7 +3975,7 @@ The handler is the **first** argument so the dot-call form reads naturally: `rou
 
 ```txt
 val router = (req: HttpRequest): HttpResponse =>
-  return match req["path"]
+  match req["path"]
     is "/ping" => text(200, "pong")
     else => notFound
 

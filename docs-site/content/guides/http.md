@@ -54,7 +54,7 @@ A request is `{ "method", "path", "query", "headers", "body" }`. The natural way
 import { serve, json, text, HttpRequest, HttpResponse } from "std/http"
 
 val handler = (req: HttpRequest): HttpResponse =>
-  return match req
+  match req
     has { "method": "GET", "path": "/" }       => text(200, "Welcome to Lin")
     has { "method": "GET", "path": "/health" } => json(200, { "ok": true })
     else => json(404, { "error": "not found" })

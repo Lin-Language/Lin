@@ -53,7 +53,7 @@ You never write the type arguments at the call site — they are inferred from t
 
 ```lin
 val pair = <A, B>(a: A, b: B): { "first": A, "second": B } =>
-  return { "first": a, "second": b }
+  { "first": a, "second": b }
 
 val p = pair(1, "x")    // { "first": Int32, "second": String }
 ```
@@ -96,7 +96,7 @@ There is one limitation to know: you **cannot** use a generic type application i
 
 ```lin
 val describe = (r: Result<Int32, String>): String =>
-  return match r
+  match r
     has { "type": "success", value } => "ok: ${value}"
     has { "type": "failure", error } => "failed: ${error}"
     else                             => "unknown"

@@ -39,7 +39,7 @@ val calculate = (n: Int32): Int32 =>
 
 ```lin
 val classify = (n: Int32): String =>
-  return if n < 0 then
+  if n < 0 then
     "negative"
   else
     "non-negative"
@@ -70,7 +70,7 @@ A logical line may continue on the next line when the continuation begins with `
 
 ```lin
 val isAdultBob = (person: { "age": Int32, "name": String, "active": Boolean }): Boolean =>
-  return person["age"] >= 18
+  person["age"] >= 18
     && person["name"] == "Bob"
     && person["active"]
 ```
@@ -81,7 +81,7 @@ A **dot chain** may likewise continue on the next line: a line beginning with `.
 import { map, filter } from "std/iter"
 
 val pipeline = (xs: Int32[]): Int32[] =>
-  return xs
+  xs
     .map(n => n * 2)
     .filter(n => n > 2)
 ```
