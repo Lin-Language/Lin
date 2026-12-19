@@ -1018,6 +1018,9 @@ pub(crate) struct LowerCtx {
     /// statement, taken by `lower_function_expr_with_id`): the body's non-tail self-calls become
     /// direct calls (#736; the checker never captures a function in its own env).
     pub(crate) pending_self_slot: Option<usize>,
+    /// Set while lowering a member of a mutually recursive local function group: the group and the
+    /// member's pre-allocated function id.
+    pub(crate) pending_group: Option<(std::rc::Rc<FnGroup>, FuncId)>,
     /// PATH-1 in-place packed iteration: lambda param slots that are bound to a BORROWED packed
     /// sealed-array element view rather than a materialized struct. slot → (array_temp, index_temp,
     /// sealed element type). A `param["field"]` read on such a slot lowers to a const-offset
@@ -1103,6 +1106,7 @@ impl LowerCtx {
             range3_spec_slots: std::collections::HashSet::new(),
             safe_callback_depth: 0,
             pending_self_slot: None,
+            pending_group: None,
             packed_elem_slots: HashMap::new(),
             entry_lazy: HashMap::new(),
             entry_stmt_init: HashMap::new(),
@@ -1163,6 +1167,11 @@ pub(crate) struct FuncBuilder {
     /// conditional/loop branch (e.g. `_qsort`'s `var i` inside `if lo < hi`) are NOT in the
     /// entry block, would fail dominance at the merge exit, and are left leaking (sound).
     created_cells: Vec<(Temp, Type, BlockId)>,
+    /// The group of mutually recursive local functions this function belongs to.
+    pub(crate) group: Option<std::rc::Rc<FnGroup>>,
+    /// Direct calls to the other members of `group`: they share this function's env layout, so the
+    /// call passes its own env on.
+    pub(crate) group_calls: HashMap<usize, SelfCall>,
     /// Temps that are provably non-negative range induction variables (range-for IVs whose
     /// start expression is a non-negative literal). `lower_expr` sets `nonneg: true` on any
     /// `Instruction::Index` whose `key` temp is in this set, enabling the flat-array read
@@ -1192,6 +1201,25 @@ pub(crate) struct SelfCall {
     pub(crate) is_closure: bool,
     pub(crate) params: Vec<Type>,
     pub(crate) ret: Type,
+}
+
+/// A member of a mutually recursive local function group (see `lower_fn_group`).
+#[derive(Debug)]
+pub(crate) struct GroupMember {
+    pub(crate) slot: usize,
+    pub(crate) fid: FuncId,
+    pub(crate) params: Vec<Type>,
+    /// The return type the compiled function actually produces (its closure-ABI return).
+    pub(crate) ret: Type,
+    pub(crate) closure_ty: Type,
+}
+
+/// Mutually recursive local functions sharing one environment layout: `captures` is the union of
+/// the members' captures other than the members themselves.
+#[derive(Debug)]
+pub(crate) struct FnGroup {
+    pub(crate) members: Vec<GroupMember>,
+    pub(crate) captures: Vec<Capture>,
 }
 
 impl FuncBuilder {
@@ -1239,6 +1267,8 @@ impl FuncBuilder {
             diverged_blocks: std::collections::HashSet::new(),
             cell_slots: HashMap::new(),
             created_cells: Vec::new(),
+            group: None,
+            group_calls: HashMap::new(),
             nonneg_range_ivs: std::collections::HashSet::new(),
             local_fn_exprs: HashMap::new(),
             local_direct_fns: HashMap::new(),
