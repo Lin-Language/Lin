@@ -745,6 +745,66 @@ pub(crate) fn is_all_scalar_sealed_record(ty: &Type) -> bool {
     }
 }
 
+/// The one array type a joined branch/arm type holds (the type itself, or the single array member of
+/// a union), if it has no unresolved `Never` element.
+pub(crate) fn joined_array_type(ty: &Type) -> Option<Type> {
+    fn has_never(t: &Type) -> bool {
+        match t {
+            Type::Never => true,
+            Type::Array(e) => has_never(e),
+            _ => false,
+        }
+    }
+    match ty {
+        Type::Array(e) if !has_never(e) => Some(ty.clone()),
+        Type::Union(ms) => {
+            let mut arrays = ms.iter().filter(|m| matches!(m, Type::Array(_)));
+            match (arrays.next(), arrays.next()) {
+                (Some(a), None) => joined_array_type(a),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_empty_array_ty(t: &Type) -> bool {
+    matches!(t, Type::Array(e) if matches!(**e, Type::Never))
+}
+
+/// Give every empty array literal in tail position of `expr` the array type its `if`/`match` joined to.
+/// An empty literal is typed `Never[]`; left that way it is built as a boxed array and then read
+/// through the flat/packed representation of the joined type.
+pub(crate) fn adopt_joined_array(expr: &mut TypedExpr, target: &Type) {
+    match expr {
+        TypedExpr::MakeArray { elements, spreads, ty, .. } if elements.is_empty() && spreads.is_empty() && is_empty_array_ty(ty) => {
+            *ty = target.clone();
+        }
+        TypedExpr::If { then_br, else_br, result_type, .. } => {
+            adopt_joined_array(then_br, target);
+            adopt_joined_array(else_br, target);
+            if is_empty_array_ty(result_type) {
+                *result_type = target.clone();
+            }
+        }
+        TypedExpr::Block { expr: tail, ty, .. } => {
+            adopt_joined_array(tail, target);
+            if is_empty_array_ty(ty) {
+                *ty = target.clone();
+            }
+        }
+        TypedExpr::Match { arms, result_type, .. } => {
+            for arm in arms {
+                adopt_joined_array(&mut arm.body, target);
+            }
+            if is_empty_array_ty(result_type) {
+                *result_type = target.clone();
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn unify_types(types: &[Type]) -> Type {
     if types.is_empty() {
         return Type::Never;

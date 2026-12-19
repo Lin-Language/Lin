@@ -2398,6 +2398,11 @@ impl Checker {
         // Path-11: stamp the result with the join of the branch lambda sets (inert metadata).
         let result_type = with_joined_lambda_set(result_type, &then_lset, &else_lset);
         let result_type = or_opaque_marker(result_type, any_opaque);
+        let (mut typed_then, mut typed_else) = (typed_then, typed_else);
+        if let Some(arr) = super::helpers::joined_array_type(&result_type) {
+            super::helpers::adopt_joined_array(&mut typed_then, &arr);
+            super::helpers::adopt_joined_array(&mut typed_else, &arr);
+        }
         Ok(TypedExpr::If {
             cond: Box::new(typed_cond),
             then_br: Box::new(typed_then),
@@ -2907,6 +2912,11 @@ impl Checker {
             self.diagnostics.push(d);
         }
 
+        if let Some(arr) = super::helpers::joined_array_type(&result_type) {
+            for arm in &mut typed_arms {
+                super::helpers::adopt_joined_array(&mut arm.body, &arr);
+            }
+        }
         Ok(TypedExpr::Match { scrutinee: Box::new(typed_scrutinee), arms: typed_arms, result_type, span })
     }
 
@@ -2959,6 +2969,11 @@ impl Checker {
             self.diagnostics.push(d);
         }
 
+        if let Some(arr) = super::helpers::joined_array_type(&result_type) {
+            for arm in &mut typed_arms {
+                super::helpers::adopt_joined_array(&mut arm.body, &arr);
+            }
+        }
         Ok(TypedExpr::Match { scrutinee: Box::new(typed_scrutinee), arms: typed_arms, result_type, span })
     }
 
@@ -4347,12 +4362,15 @@ pub(crate) fn is_any_val(ty: &Type) -> bool {
     matches!(ty, Type::TypeVar(n) if *n == u32::MAX)
 }
 
-/// Drop empty-array (`Array(Never)`) members from a set of branch/arm types when at least one
-/// member holds an array type (a non-empty array, or a union with an array member). An `[]` arm (`match x is Null => [] else => xs`, or the `if`
-/// counterpart) is the bottom array type; it carries no element information and must not pollute or
-/// win the merged union — the real arm (`xs: Neighbor[]`) carries the element type. Without this the
-/// union keeps a `Never[]` member, and iterating it (`.for`) lowers the element at a bogus repr.
-/// If EVERY member is an empty array (or there are none), the list is returned unchanged.
+/// Drop empty-array (`Array(Never)`) members from a set of branch/arm types when another member
+/// holds an array type (a non-empty array, or a union with an array member).
+///
+/// An `[]` arm (`match x is Null => [] else => xs`, or the `if` counterpart) is the bottom array
+/// type: it carries no element information and must not pollute or win the merged union, since the
+/// real arm (`xs: Neighbor[]`) carries the element type. Keeping the `Never[]` member would make
+/// `.for` over the union lower the element at a bogus repr.
+///
+/// If no member holds an array, or every member is an empty array, the list is returned unchanged.
 fn drop_empty_array_arms(arm_types: &[Type]) -> Vec<Type> {
     let is_empty_arr = |t: &Type| matches!(t, Type::Array(e) if matches!(**e, Type::Never));
     let holds_array = |t: &Type| match t {
