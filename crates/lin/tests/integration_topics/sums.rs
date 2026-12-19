@@ -11215,6 +11215,11 @@ fn test_sum_array_is_sent_to_another_thread_and_frozen() {
 
 #[test]
 fn test_sum_array_fault_part_way_through_building_in_a_thread() {
+    // The sum-typed local `keep` leaks when the thread faults (#1016), which the sanitizer job reports for
+    // any program; the ASan test of this fixture runs it with leak detection off.
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
     let src = sum_array_src(SUM_ARRAY_FAULT);
     let expected = run(&src);
     assert_eq!(
