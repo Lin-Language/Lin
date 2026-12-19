@@ -308,3 +308,49 @@ fn test_unrolled_loop_started_at_runtime_builds_without_llvm_warnings() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("loop not unrolled"), "{stderr}");
 }
+
+const ALIAS_HEAD: &str = r#"import { print } from "std/io"
+import { push, length, set } from "std/array"
+import { async, await } from "std/async"
+"#;
+
+/// An alias is another name for the same array: pushing through it must reach both names, and the
+/// array must not have been made static.
+fn assert_alias(tail: &str, want: &[&str]) {
+    let src = format!("{ALIAS_HEAD}{tail}");
+    let r = report(&src);
+    assert!(!r.iter().any(|l| l.contains("static,")), "an aliased array must stay a heap array:\n{}", r.join("\n"));
+    assert_eq!(run(&src), want, "as built");
+    assert_eq!(run_env(&src, &[("LIN_NO_STATIC_ARRAY", "1")]), want, "with the pass off");
+}
+
+#[test]
+fn test_aliased_array_pushed_through_the_alias() {
+    for t in ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64"] {
+        assert_alias(&format!("val xs: {t}[] = [1]\nval ys = xs\nys.push(7)\nprint(\"${{xs}} ${{ys}} ${{length(xs)}}\")\n"), &["[1, 7] [1, 7] 2"]);
+    }
+    assert_alias("val xs: Float32[] = [1.5]\nval ys = xs\nys.push(2.5)\nprint(\"${xs} ${ys}\")\n", &["[1.5, 2.5] [1.5, 2.5]"]);
+    assert_alias("val xs: Float64[] = [1.5]\nval ys = xs\nys.push(2.5)\nprint(\"${xs} ${ys}\")\n", &["[1.5, 2.5] [1.5, 2.5]"]);
+}
+
+#[test]
+fn test_aliased_array_alias_chain_function_closure_and_loop() {
+    assert_alias("val xs: Int64[] = [1]\nval a = xs\nval b = a\nb.push(7)\na.push(8)\nprint(\"${xs} ${a} ${b}\")\n", &["[1, 7, 8] [1, 7, 8] [1, 7, 8]"]);
+    assert_alias("val xs: Int64[] = [1]\nval ys = xs\nval f = (): Null =>\n  ys.push(7)\n  null\nf()\nprint(\"${xs} ${ys}\")\n", &["[1, 7] [1, 7]"]);
+    assert_alias("val xs: Int64[] = [1]\nval ys = xs\nval f = (): Null =>\n  val g = (): Null =>\n    ys.push(7)\n    null\n  g()\n  null\nf()\nprint(\"${xs} ${ys}\")\n", &["[1, 7] [1, 7]"]);
+    assert_alias("val xs: Int64[] = [1]\nval ys = xs\nval f = (k: Int32): Null =>\n  if k > 0 then\n    ys.push(k)\n    f(k - 1)\n  else\n    null\nf(3)\nprint(\"${xs} ${ys}\")\n", &["[1, 3, 2, 1] [1, 3, 2, 1]"]);
+}
+
+#[test]
+fn test_aliased_array_element_writes_sizes_and_other_types() {
+    assert_alias("val xs: Int64[] = [1, 2]\nval ys = xs\nys[0] = 9\nset(xs, 1, 8)\nprint(\"${xs} ${ys} ${length(xs)} ${length(ys)}\")\n", &["[9, 8] [9, 8] 2 2"]);
+    assert_alias("type S = 1 | 2\nval xs: S[] = [1]\nval ys: Int32[] = xs\nys.push(7)\nprint(\"${xs} ${ys}\")\n", &["[1, 7] [1, 7]"]);
+    assert_alias("val xs: Int32[] = [1]\nval ys: Int32[] = xs\nys.push(7)\nprint(\"${xs} ${ys}\")\n", &["[1, 7] [1, 7]"]);
+    assert_alias("val xs: Int32[] = []\nval ys = xs\nys.push(7)\nprint(\"${xs} ${ys}\")\n", &["[7] [7]"]);
+}
+
+#[test]
+fn test_aliased_array_through_async_and_a_record() {
+    assert_alias("val xs: Int64[] = [1]\nval ys = xs\nval t = async(() => 1)\nprint(\"${await(t)}\")\nys.push(2)\nprint(\"${xs}\")\n", &["1", "[1, 2]"]);
+    assert_alias("val xs: Int64[] = [1]\nval r = { \"a\": xs }\nr[\"a\"].push(7)\nprint(\"${xs} ${r[\"a\"]}\")\n", &["[1, 7] [1, 7]"]);
+}
