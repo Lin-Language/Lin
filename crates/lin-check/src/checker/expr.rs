@@ -4479,18 +4479,6 @@ impl Checker {
             None => (typed_obj, obj_ty),
         };
         let obj_ty = if crate::compat::declared_object_type(&typed_obj.ty()) != typed_obj.ty() { typed_obj.ty() } else { obj_ty };
-        if let Type::Union(ms) = &obj_ty {
-            let members = ms.iter().filter(|m| !matches!(m, Type::Null)).count();
-            if members >= 2 && ms.iter().any(|m| crate::compat::record_bound_of(m).is_some()) {
-                return Err(Diagnostic::error(
-                    span,
-                    "cannot write through a value that may be the caller's record or a different record",
-                )
-                .with_help(
-                    "the write would reach only one of them; write through the parameter before the join, or build a new record that holds the field you want",
-                ));
-            }
-        }
         Ok(TypedExpr::IndexSet {
             object: Box::new(typed_obj),
             key: Box::new(typed_key),

@@ -521,7 +521,7 @@ impl Checker {
         // The guard is restored after the body so the param names don't leak (hygiene).
         let rec_tps: Vec<(usize, String)> = {
             let fwd = fn_name.and_then(|n| self.generic_fn_params.get(n)).map_or(false, |d| d.iter().any(|(sp, a)| *sp == span && a.iter().any(|(n, _)| n.starts_with("$rec"))));
-            if fwd && expected_sig.is_none() { Self::record_param_names(params) } else { Vec::new() }
+            if fwd && expected_sig.is_none() { self.record_param_names(params) } else { Vec::new() }
         };
         let type_params_ext: Vec<String> = type_params.iter().cloned().chain(rec_tps.iter().map(|(_, n)| n.clone())).collect();
         let type_params: &[String] = &type_params_ext;

@@ -346,7 +346,7 @@ impl Checker {
     /// A fresh quantified type-parameter id from this module's range. A module's range holds 65536
     /// ids; running past it would alias the next module's range, so it is a hard error.
     /// PROTOTYPE: the hidden type-parameter names for parameters annotated with an inline record.
-    pub(crate) fn record_param_names(params: &[lin_parse::ast::Param]) -> Vec<(usize, String)> {
+    pub(crate) fn record_param_names(&mut self, params: &[lin_parse::ast::Param]) -> Vec<(usize, String)> {
         fn mentions_name(t: &lin_parse::ast::TypeExpr) -> bool {
             use lin_parse::ast::TypeExpr as T;
             match t {
@@ -360,11 +360,26 @@ impl Checker {
                 _ => false,
             }
         }
-        params.iter().enumerate()
-            .filter(|(_, p)| matches!(&p.type_ann, Some(lin_parse::ast::TypeExpr::Object(f, _)) if !f.is_empty()) || matches!(&p.type_ann, Some(lin_parse::ast::TypeExpr::Intersection(..))))
-            .filter(|(_, p)| !p.type_ann.as_ref().is_some_and(mentions_name))
-            .map(|(i, _)| (i, format!("$rec{}", i)))
-            .collect()
+        let mut out = Vec::new();
+        for (i, p) in params.iter().enumerate() {
+            let Some(ann) = p.type_ann.as_ref() else { continue };
+            if mentions_name(ann) {
+                continue;
+            }
+            let hidden = match ann {
+                lin_parse::ast::TypeExpr::Object(f, _) => !f.is_empty(),
+                lin_parse::ast::TypeExpr::Intersection(..) => true,
+                lin_parse::ast::TypeExpr::Generic(..) => {
+                    let env = self.env.clone();
+                    matches!(self.resolve_type_with_number_in(ann, &env), Ok(Type::Object { sealed: false, ref fields, .. }) if !fields.is_empty())
+                }
+                _ => false,
+            };
+            if hidden {
+                out.push((i, format!("$rec{}", i)));
+            }
+        }
+        out
     }
 
     pub(crate) fn fresh_generic_tv(&mut self) -> u32 {
@@ -1384,7 +1399,7 @@ impl Checker {
                         _ => None,
                     };
                     if let Some((name, name_span)) = name_and_span {
-                        let rec_tps = Self::record_param_names(params);
+                        let rec_tps = self.record_param_names(params);
                         let type_params_ext: Vec<String> = type_params.iter().cloned().chain(rec_tps.iter().map(|(_, n)| n.clone())).collect();
                         let type_params = &type_params_ext;
                         let (env_for_resolve, param_assign) = if type_params.is_empty() {

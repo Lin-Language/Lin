@@ -4279,28 +4279,6 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         }
                     }
 
-                    // A function that returns its record parameter joined with another record hands back
-                    // a union, which holds copies: at an instance whose layout differs from the other
-                    // record's, a write through the result would not reach the caller's record.
-                    if lin_check::compat::mentions_hidden_join(&ret_type) {
-                        let inst_ret = subst_type(&ret_type, &subs);
-                        if has_record_union(&inst_ret) {
-                            let fname = state.generics[&gslot].name.clone();
-                            state.diagnostics.push(
-                                Diagnostic::error(
-                                    *span,
-                                    format!(
-                                        "'{fname}' returns the record it was given joined with a different record, and this call passes a record with other fields: the result would be a copy"
-                                    ),
-                                )
-                                .with_help(
-                                    "a write through the result would not reach the caller's record; pass a record with exactly the declared fields, or return one or the other".to_string(),
-                                ),
-                            );
-                            return;
-                        }
-                    }
-
                     // GAP 2 SAFETY: a quantified type param may be bound to a type that still
                     // mentions a NON-CONCRETE TypeVar — either the `u32::MAX` AnyVal wildcard (a
                     // `AnyVal` argument, see Gap 1) or a leftover/unsolved checker inference var

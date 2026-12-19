@@ -72,6 +72,17 @@ enum Kind {
     Cell(Vec<(String, Kind)>),
     /// An array literal built here whose elements hold parameter-derived values.
     Elems(Box<Kind>),
+    /// A value whose static type is the hidden parameter itself (the caller's own record type): it has
+    /// exactly the caller's layout wherever it flows, so returning, storing or passing it on needs no
+    /// conversion. Reads and writes through it behave as through the kind inside.
+    AtT(Box<Kind>),
+}
+
+fn strip_t(k: Kind) -> Kind {
+    match k {
+        Kind::AtT(k) => strip_t(*k),
+        k => k,
+    }
 }
 
 fn contains_view(k: &Kind) -> bool {
@@ -79,6 +90,7 @@ fn contains_view(k: &Kind) -> bool {
         Kind::View(..) => true,
         Kind::Cell(fs) => fs.iter().any(|(_, k)| contains_view(k)),
         Kind::Elems(k) => contains_view(k),
+        Kind::AtT(_) => false,
         _ => false,
     }
 }
@@ -184,6 +196,12 @@ impl Walker<'_> {
     /// Join of two branches. Only one view can be tracked, so two different ones make the result
     /// opaque: it is then treated as escaping and as written through, which no longer shares.
     fn merge(&mut self, a: Kind, b: Kind) -> Kind {
+        if matches!(a, Kind::AtT(_)) || matches!(b, Kind::AtT(_)) {
+            let at = matches!(a, Kind::AtT(_)) && (matches!(b, Kind::AtT(_) | Kind::Plain));
+            let at = at || (matches!(b, Kind::AtT(_)) && matches!(a, Kind::Plain));
+            let m = self.merge(strip_t(a), strip_t(b));
+            return if at { Kind::AtT(Box::new(m)) } else { m };
+        }
         if let (Kind::View(p1, l1, s1), Kind::View(p2, l2, s2)) = (&a, &b) {
             if p1 == p2 && l1 == l2 && s1 == s2 {
                 return a;
@@ -198,6 +216,7 @@ impl Walker<'_> {
             (v @ Kind::View(..), _) | (_, v @ Kind::View(..)) => v,
             (c @ (Kind::Cell(..) | Kind::Elems(..)), _) | (_, c @ (Kind::Cell(..) | Kind::Elems(..))) => c,
             (Kind::Exact, Kind::Exact) => Kind::Exact,
+            (Kind::AtT(k), _) | (_, Kind::AtT(k)) => *k,
         }
     }
 
@@ -213,6 +232,7 @@ impl Walker<'_> {
 
     fn project(&mut self, k: Kind, sel: Option<&str>, result_ty: &Type) -> Kind {
         match k {
+            Kind::AtT(k) => self.project(*k, sel, result_ty),
             Kind::Plain => Kind::Plain,
             Kind::Exact => Self::norm(Kind::Exact, result_ty),
             Kind::Cell(fs) => match sel {
@@ -259,6 +279,7 @@ impl Walker<'_> {
 
     fn set_slot(&mut self, k: &Kind, sel: Option<&str>, span: Span) {
         match k {
+            Kind::AtT(k) => self.set_slot(k, sel, span),
             Kind::Plain | Kind::Cell(_) | Kind::Elems(_) => {}
             Kind::Exact => {
                 self.may_write = true;
@@ -329,7 +350,11 @@ impl Walker<'_> {
 
     fn eval(&mut self, e: &TypedExpr) -> Kind {
         let k = self.eval_inner(e);
-        Self::norm(k, &e.ty())
+        let k = Self::norm(k, &e.ty());
+        match (&k, e.ty()) {
+            (Kind::View(..), Type::TypeVar(id)) if lin_check::compat::record_bound(id).is_some() => Kind::AtT(Box::new(k)),
+            _ => k,
+        }
     }
 
     fn eval_all<'a>(&mut self, es: impl IntoIterator<Item = &'a TypedExpr>) {
@@ -354,7 +379,7 @@ impl Walker<'_> {
                 self.project(k, Some(field), result_type)
             }
             TypedExpr::Index { object, key, result_type, .. } => {
-                let k = self.eval(object);
+                let k = strip_t(self.eval(object));
                 let kk = self.eval(key);
                 self.escape(&kk);
                 match (&k, Self::key_sel(key)) {
@@ -366,7 +391,7 @@ impl Walker<'_> {
                 }
             }
             TypedExpr::IndexSet { object, key, value, span, .. } => {
-                let ko = self.eval(object);
+                let ko = strip_t(self.eval(object));
                 // A literal built in this function is not caller data, so assigning one of its slots is no write through a parameter.
                 // Nor is storing into an array or map the function did not obtain from stored or read data.
                 let stores_into_container = matches!(object.ty(), Type::Map { .. } | Type::Array(_))
@@ -406,7 +431,9 @@ impl Walker<'_> {
                             continue;
                         }
                     }
+                    let k = if matches!(callee, Callee::Anon) { k } else { strip_t(k) };
                     match (&k, &callee) {
+                        (Kind::AtT(_), _) => {}
                         (Kind::Cell(_) | Kind::Elems(_), _) => {
                             if contains_view(&k) {
                                 self.opaque = true;
@@ -457,7 +484,7 @@ impl Walker<'_> {
                 self.merge(a, b)
             }
             TypedExpr::Match { scrutinee, arms, .. } => {
-                let ks = self.eval(scrutinee);
+                let ks = strip_t(self.eval(scrutinee));
                 let mut out = Kind::Plain;
                 for arm in arms {
                     let mut slots = Vec::new();
@@ -535,7 +562,7 @@ impl Walker<'_> {
                     entry(&mut cell, k.clone(), kind);
                 }
                 for sp in spreads {
-                    let kind = self.eval(sp);
+                    let kind = strip_t(self.eval(sp));
                     let own = match sp.ty() {
                         Type::Object { fields, .. } => fields,
                         _ => Default::default(),
@@ -557,7 +584,7 @@ impl Walker<'_> {
                                 entry(&mut cell, f.clone(), fk.clone());
                             }
                         }
-                        Kind::Elems(_) | Kind::Plain => {}
+                        Kind::Elems(_) | Kind::Plain | Kind::AtT(_) => {}
                     }
                 }
                 for (k, v) in computed_fields {
@@ -601,7 +628,7 @@ impl Walker<'_> {
                 }
             }
             TypedStmt::Var { slot, value, .. } => {
-                let k = self.eval(value);
+                let k = strip_t(self.eval(value));
                 self.may_alias.insert(*slot);
                 match k {
                     Kind::Exact => {
@@ -617,7 +644,7 @@ impl Walker<'_> {
                 }
             }
             TypedStmt::Destructure { value, obj_ty, fields, rest, .. } => {
-                let k = self.eval(value);
+                let k = strip_t(self.eval(value));
                 let _ = obj_ty;
                 for (name, slot, fty) in fields {
                     self.may_alias.insert(*slot);
@@ -633,7 +660,7 @@ impl Walker<'_> {
                 }
             }
             TypedStmt::ArrayDestructure { value, elements, rest, .. } => {
-                let k = self.eval(value);
+                let k = strip_t(self.eval(value));
                 for (_, slot, ety) in elements {
                     self.may_alias.insert(*slot);
                     let ek = self.project(k.clone(), None, ety);

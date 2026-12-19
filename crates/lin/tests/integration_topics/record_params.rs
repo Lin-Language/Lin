@@ -143,21 +143,85 @@ print(toString(cs))
 }
 
 #[test]
-fn test_inline_param_writes_through_a_union_or_join_are_compile_errors() {
-    let err = run_expect_err(r##"import { print } from "std/io"
-type Sh = { "kind": "c", "balance": Int32, "r": Int32 } | { "kind": "s", "balance": Int32, "w": Int32 }
-val bump = (a: { "balance": Int32 }) =>
-  a["balance"] = a["balance"] + 1
-  return null
-val u: Sh = { "kind": "c", "balance": 4, "r": 1 }
+fn test_inline_param_returning_the_whole_parameter_keeps_the_callers_layout() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+type Acc = { "balance": Int32, "owner": String }
+type Holder = { "n": Int32, "in": Acc }
+type Bag = { "items": Acc[], "n": Int32 }
+val h: Holder = { "n": 1, "in": { "balance": 100, "owner": "Ann" } }
+val f = (a: { "n": Int32, "in": { "balance": Int32 } }) => a
+val r = f(h)
+val o: String = r["in"]["owner"]
+print(o)
+val all: Holder[] = [h].map(f)
+print(all[0]["in"]["owner"])
+val g = (a: { "n": Int32, "in": { "balance": Int32 } }) =>
+  a["n"] = 5
+  return a
+val gr: Holder = g(h)
+print("${gr} ${h["n"]}")
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val loose = (a: { "balance": Int32 | String }) => a
+val lr = loose(acc)
+val n: Int32 = lr["balance"]
+print("${n} ${lr}")
+val bag: Bag = { "items": [acc], "n": 1 }
+val items = (a: { "items": { "balance": Int32 }[] }) => a
+print(items(bag)["items"][0]["owner"])
+"##;
+    let want = vec!["Ann", "Ann", r#"{"n": 5, "in": {"balance": 100, "owner": "Ann"}} 5"#, r#"100 {"balance": 100, "owner": "Ann"}"#, "Ann"];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_inline_param_writes_through_a_union_or_join_reach_the_caller_record() {
+    let src = r##"import { print } from "std/io"
+type Acc = { "balance": Int32, "owner": String }
+type Base = { "balance": Int32 }
+val a: Acc = { "balance": 1, "owner": "o" }
 val w = (x: { "balance": Int32 }, c: Boolean) =>
   val p = if c then x else { "balance": 0 }
   p["balance"] = 9
-  return null
-w(u, true)
-"##);
-    assert!(err.contains("cannot write through a value that may be the caller's record or a different record"), "{err}");
-    assert!(!err.contains("$rec"), "{err}");
+  return p["balance"]
+print("${w(a, true)} ${a}")
+print("${w(a, false)} ${a}")
+val dflt = (x: { "balance": Int32 }, use: Boolean) => if use then x else { "balance": 0 }
+val r = dflt(a, true)
+r["balance"] = 5
+print("${r} ${a}")
+val r2 = dflt(a, false)
+r2["balance"] = 6
+print("${r2} ${a}")
+val arr = (x: { "balance": Int32 }) => [x, { "balance": 0 }]
+val ar = arr(a)
+ar[0]["balance"] = 3
+ar[1]["balance"] = 4
+print("${ar} ${a}")
+val b: Base = { "balance": 2 }
+val pick = (c: Boolean): Acc | Base => if c then a else b
+val u = pick(true)
+u["balance"] = 7
+print("${u} ${a}")
+"##;
+    let want = vec![
+        r#"9 {"balance": 9, "owner": "o"}"#,
+        r#"9 {"balance": 9, "owner": "o"}"#,
+        r#"{"balance": 5, "owner": "o"} {"balance": 5, "owner": "o"}"#,
+        r#"{"balance": 6} {"balance": 5, "owner": "o"}"#,
+        r#"[{"balance": 3, "owner": "o"}, {"balance": 4}] {"balance": 3, "owner": "o"}"#,
+        r#"{"balance": 7, "owner": "o"} {"balance": 7, "owner": "o"}"#,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, want);
+    }
 }
 
 #[test]

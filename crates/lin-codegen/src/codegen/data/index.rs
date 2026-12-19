@@ -2153,10 +2153,14 @@ impl<'ctx> Codegen<'ctx> {
         // (TAG_MAP) or a sealed record (TAG_RECORD).
         let is_json_dynamic = matches!(obj_ty, Type::TypeVar(_));
         let map_elem: Option<Type> = match obj_ty {
-            Type::Union(vs) => vs.iter().find_map(|v| match v {
-                Type::Map { value: e, .. } => Some((**e).clone()),
-                _ => None,
-            }),
+            Type::Union(vs) => vs
+                .iter()
+                .find_map(|v| match v {
+                    Type::Map { value: e, .. } => Some((**e).clone()),
+                    _ => None,
+                })
+                // A union of records holds packed records or sum nodes, whose payload is not a map.
+                .or_else(|| vs.iter().any(|v| matches!(v, Type::Object { .. } | Type::Named(_))).then(|| Type::TypeVar(u32::MAX))),
             Type::Map { value: e, .. } => Some((**e).clone()),
             // For TypeVar (AnyVal), use a dynamic-fallback elem type so the dispatch is emitted.
             Type::TypeVar(_) => Some(Type::TypeVar(u32::MAX)),
