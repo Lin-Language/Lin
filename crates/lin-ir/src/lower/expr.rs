@@ -580,6 +580,7 @@ fn lower_nullable_array_container(
             spreads: Vec::new(),
             computed_fields: Vec::new(),
             order: Vec::new(),
+            spread_shadows: Vec::new(),
             ty: obj_ty.clone(),
             span: object.span(),
         }
@@ -1749,7 +1750,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             lower_function_expr(name.as_deref(), params, body, ret_type, captures, builder, ctx)
         }
 
-        TypedExpr::MakeObject { fields, spreads, computed_fields, order, ty, .. } => {
+        TypedExpr::MakeObject { fields, spreads, computed_fields, order, spread_shadows, ty, .. } => {
             // Fast path: when `ty` is a sealed record and the literal has no spreads or computed
             // fields, construct the packed struct directly via `try_lower_sealed_literal`.
             // This handles MakeObject nodes that the checker produced WITHOUT a wrapping Coerce
@@ -1830,7 +1831,24 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let s = &spreads[si];
                         let st = lower_expr(s, builder, ctx);
                         let sty = s.ty();
-                        if is_sealed_scalar_repr(&sty) {
+                        let hidden_collisions: Vec<String> = if matches!(ty, Type::Object { .. }) {
+                            spread_shadows.get(si).cloned().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        if !hidden_collisions.is_empty() {
+                            let rest_ty = Type::TypeVar(u32::MAX);
+                            let (src, src_ty) = if crate::repr::sum_type_eligible(&sty) || is_nullable_sum(&sty) {
+                                let m = builder.alloc_temp(rest_ty.clone());
+                                builder.emit(Instruction::Coerce { dst: m, src: st, from_ty: sty.clone(), to_ty: rest_ty.clone() });
+                                (m, rest_ty.clone())
+                            } else {
+                                (st, sty.clone())
+                            };
+                            let dst = builder.alloc_temp(rest_ty);
+                            builder.emit(Instruction::ObjectRest { dst, src, src_ty, exclude: hidden_collisions });
+                            lowered_spreads_opt[si] = Some(dst);
+                        } else if is_sealed_scalar_repr(&sty) {
                             let to = Type::object(match &sty {
                                 Type::Object { fields, .. } => fields.clone(),
                                 _ => unreachable!(),
@@ -2132,6 +2150,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 _ => None,
             };
             let result_type = resolved_sum_result.as_ref().unwrap_or(result_type);
+            if let TypedExpr::StringLit(name, _, _) = key.as_ref() {
+                if let Some(stored) = differently_typed_record_field(object, name, result_type) {
+                    let read = TypedExpr::Index { object: object.clone(), key: key.clone(), result_type: stored.clone(), span: expr.span() };
+                    return lower_expr(&convert_read(read, stored, result_type), builder, ctx);
+                }
+            }
             let mut obj_ty = object.ty();
             // A bare `Named` recursive-record reference (an element narrowed off a `(N | Null)[]`
             // field, `x => x is Null || x["s"] != "k2"`) is the record's raw struct pointer, the same
@@ -2605,6 +2629,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
 
         TypedExpr::FieldGet { object, field, result_type, .. } => {
+            if let Some(stored) = differently_typed_record_field(object, field, result_type) {
+                let read = TypedExpr::FieldGet { object: object.clone(), field: field.clone(), result_type: stored.clone(), span: expr.span() };
+                return lower_expr(&convert_read(read, stored, result_type), builder, ctx);
+            }
             // PATH-1: `p.field` where `p` is a borrowed packed-element view → const-offset load.
             if let Some(t) = try_lower_packed_elem_field(object, field, result_type, builder, ctx) {
                 return t;
@@ -3469,6 +3497,25 @@ fn lower_block_with_groups(
     }
 }
 
+/// The type a nested record or record-array field is stored at, when a body specialised to the
+/// caller's record layout reads it at its own declared type. The read builds a new value, so it is
+/// lowered as a borrow at the stored type followed by an explicit conversion that owns its result.
+fn differently_typed_record_field(object: &TypedExpr, field: &str, result_type: &Type) -> Option<Type> {
+    let obj_ty = object.ty();
+    let stored = Type::sealed_fields(&obj_ty)?.get(field)?.clone();
+    let (from, to) = match (&stored, result_type) {
+        (Type::Array(from), Type::Array(to)) => (from.as_ref(), to.as_ref()),
+        (from, to) => (from, to),
+    };
+    (Type::sealed_fields(from)? != Type::sealed_fields(to)?).then_some(stored)
+}
+
+fn convert_read(read: TypedExpr, from: Type, to: &Type) -> TypedExpr {
+    let span = read.span();
+    TypedExpr::Coerce { expr: Box::new(read), from, to: to.clone(), span }
+}
+
 fn for_each_stmt_expr(stmt: &TypedStmt, f: &mut dyn FnMut(&TypedExpr)) {
     crate::monomorphize::for_each_child_stmt(stmt, f);
 }
+

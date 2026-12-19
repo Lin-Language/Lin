@@ -1455,7 +1455,7 @@ fn fresh_record_tail(expr: &TypedExpr, alias: &str, rec: &Type) -> Option<TypedE
 /// each such field's fresh scalar array literal so it is built tagged. Returns `None` when nothing
 /// changes.
 pub(crate) fn retag_object_literal_fields(expr: &TypedExpr, to: &Type) -> Option<TypedExpr> {
-    let (TypedExpr::MakeObject { fields, spreads, computed_fields, order, ty, span }, Type::Object { fields: tf, .. }) = (expr, to) else {
+    let (TypedExpr::MakeObject { fields, spreads, computed_fields, order, spread_shadows, ty, span }, Type::Object { fields: tf, .. }) = (expr, to) else {
         return None;
     };
     let mut changed = false;
@@ -1482,6 +1482,7 @@ pub(crate) fn retag_object_literal_fields(expr: &TypedExpr, to: &Type) -> Option
         spreads: spreads.clone(),
         computed_fields: computed_fields.clone(),
         order: order.clone(),
+        spread_shadows: spread_shadows.clone(),
         ty: new_ty,
         span: *span,
     })

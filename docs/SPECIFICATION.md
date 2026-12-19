@@ -871,7 +871,7 @@ record literal (`val r = { "id": 1, "name": "x" }`) and an anonymous record anno
 the same reference semantics as a named record (so a record stored into an anonymous
 record field is the same record when read back). Three forms keep the old behaviour: an
 anonymous **function parameter** type is *structural* (a wider record is shared with the
-callee, not copied), a literal written where `AnyVal` is expected is wire-shaped data (a
+callee, not copied, subject to the sharing rule below), a literal written where `AnyVal` is expected is wire-shaped data (a
 string-keyed map), and a literal with a spread. Like a named record, a packed record
 has a **fixed set of fields**, and the compiler enforces it:
 
@@ -884,6 +884,31 @@ has a **fixed set of fields**, and the compiler enforces it:
 Nothing is ever dropped silently: if a runtime-key write reaches a packed record anyway (a
 generic body specialised to a record), it stores into the named field, and faults at run time
 if the field does not exist or the value is not of the field's type.
+
+**Sharing with an anonymous parameter is type-checked.** The body of `(a: { "title": Int32 | String })` is
+checked against its declared type, but a call may share a record whose field is only a `String`. The compiler
+therefore compares, per call, the declared type of every part of the parameter with the caller's type:
+
+- a field whose two types are identical may be read and written through the parameter, and the write reaches the
+  caller's record, whatever other fields the caller's record has;
+- a field whose types differ (a looser union, a narrower or wider nested record, a looser element type of an
+  array or map) may only be read: reading `a["title"]`, `length(a["xs"])`, `val i = a["in"]; i["balance"]` shares
+  the record without a copy;
+- writing a field of a different type (`a["title"] = 42`), replacing a nested record with one of another shape
+  (`a["in"] = { "balance": 5 }`), storing into an array or map whose element type differs, or passing such an array
+  to `push`/`set`, is a compile error naming the function, the field and both types. The write may be indirect
+  (through `val b = a`, `val i = a["in"]`, a closure, a value the parameter was stored in, a function it was passed to);
+- a function that returns or stores a differently typed part of the parameter, without writing through the
+  parameter, receives a copy of the caller's record instead (nothing is lost, as nothing is written); one that also
+  writes is a compile error, because a copy would silently lose the write.
+
+Annotate the parameter with the record's type (`(a: Doc)`) to write a field the caller types differently. Forms
+that never share an anonymous parameter (a function stored in a record or array, returned, or passed as a
+function-typed parameter) copy.
+
+A spread never retypes a field already written: in `{ "owner": 1, ...a }` a record `a` whose type does not list
+`owner` cannot replace it, whatever fields `a` carries at run time (only a record whose type lists a field supplies
+it). A spread of an `AnyVal` or generic value may replace any earlier field, so the earlier fields of that literal are typed `AnyVal`.
 
 When a record value flows into a slot whose static type is the dynamic top type
 `AnyVal` or a union, it is not materialized into a string-keyed object — it is

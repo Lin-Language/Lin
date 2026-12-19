@@ -373,6 +373,11 @@ captured by closures is one shared mutable cell.
   wrapper type to share. (Resealing `{ "v": T }` after substitution was tried and crashed; if sharing is wanted
   later, a provenance bit on the generic callee is the smallest sound change.) Converting a recursive record
   along a non-tail field can exhaust the stack on very deep trees.
+- **Inline parameters share only what is type-safe.** A call shares the caller's record with an anonymous
+  record parameter only if the function never writes a field, element or nested record whose declared type differs
+  from the caller's; such a write is a compile error (with help to annotate the parameter), and a function that
+  returns or stores a differently typed part without writing receives a copy. A spread cannot replace a field
+  written before it with a field its type does not list.
 - **Containers are invariant**: `T[]` is not an `AnyVal[]`, `{ K: T }` not a `{ K: AnyVal }`. Code that accepts
   any array is generic (`<T>(xs: T[])`).
 - **Order.** A record prints, serialises and compares its fields in declaration order; an omitted nullable field
