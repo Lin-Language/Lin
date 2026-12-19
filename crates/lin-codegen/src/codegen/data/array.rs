@@ -221,8 +221,6 @@ impl<'ctx> Codegen<'ctx> {
             return elem;
         }
 
-        // len = *(u64*)(arr + 8)
-        // TBAA: mark as header-field load so LLVM's LICM can hoist it past element stores.
         // The data pointer is loaded ahead of the bounds check, in the block every iteration of a loop
         // runs, so LICM can hoist it (a load behind the check is not guaranteed to execute and stays in
         // the loop). The header is always a live array, so the early load cannot fault. Only a store
@@ -234,6 +232,8 @@ impl<'ctx> Codegen<'ctx> {
         self.tbaa_tag_hdr(data_raw);
         let data_ptr = data_raw.into_pointer_value();
 
+        // len = *(u64*)(arr + 8)
+        // TBAA: mark as header-field load so LLVM's LICM can hoist it past element stores.
         let len_ptr = unsafe {
             self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(8, false)], "flat_len_p")
         };
