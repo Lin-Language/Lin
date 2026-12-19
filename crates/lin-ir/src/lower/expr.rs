@@ -2150,6 +2150,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 _ => None,
             };
             let result_type = resolved_sum_result.as_ref().unwrap_or(result_type);
+            if let TypedExpr::StringLit(name, _, _) = key.as_ref() {
+                if let Some(stored) = differently_typed_record_field(object, name, result_type) {
+                    let read = TypedExpr::Index { object: object.clone(), key: key.clone(), result_type: stored.clone(), span: expr.span() };
+                    return lower_expr(&convert_read(read, stored, result_type), builder, ctx);
+                }
+            }
             let mut obj_ty = object.ty();
             // A bare `Named` recursive-record reference (an element narrowed off a `(N | Null)[]`
             // field, `x => x is Null || x["s"] != "k2"`) is the record's raw struct pointer, the same
@@ -2623,6 +2629,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
 
         TypedExpr::FieldGet { object, field, result_type, .. } => {
+            if let Some(stored) = differently_typed_record_field(object, field, result_type) {
+                let read = TypedExpr::FieldGet { object: object.clone(), field: field.clone(), result_type: stored.clone(), span: expr.span() };
+                return lower_expr(&convert_read(read, stored, result_type), builder, ctx);
+            }
             // PATH-1: `p.field` where `p` is a borrowed packed-element view → const-offset load.
             if let Some(t) = try_lower_packed_elem_field(object, field, result_type, builder, ctx) {
                 return t;
@@ -3485,6 +3495,24 @@ fn lower_block_with_groups(
     for u in 0..units.len() {
         let _ = sched.ensure(u, stmts.len(), true, builder, ctx);
     }
+}
+
+/// The type a nested record or record-array field is stored at, when a body specialised to the
+/// caller's record layout reads it at its own declared type. The read builds a new value, so it is
+/// lowered as a borrow at the stored type followed by an explicit conversion that owns its result.
+fn differently_typed_record_field(object: &TypedExpr, field: &str, result_type: &Type) -> Option<Type> {
+    let obj_ty = object.ty();
+    let stored = Type::sealed_fields(&obj_ty)?.get(field)?.clone();
+    let (from, to) = match (&stored, result_type) {
+        (Type::Array(from), Type::Array(to)) => (from.as_ref(), to.as_ref()),
+        (from, to) => (from, to),
+    };
+    (Type::sealed_fields(from)? != Type::sealed_fields(to)?).then_some(stored)
+}
+
+fn convert_read(read: TypedExpr, from: Type, to: &Type) -> TypedExpr {
+    let span = read.span();
+    TypedExpr::Coerce { expr: Box::new(read), from, to: to.clone(), span }
 }
 
 fn for_each_stmt_expr(stmt: &TypedStmt, f: &mut dyn FnMut(&TypedExpr)) {
