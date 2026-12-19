@@ -341,6 +341,10 @@ pub enum TypedExpr {
         /// Source order of all entries (ADR-027). Empty ⇒ `default_obj_entry_order`.
         #[serde(default)]
         order: Vec<ObjEntry>,
+        /// Per spread: the keys written before it that its static type does not list although the
+        /// value may hold them (a record whose type hides fields). The spread must not replace those.
+        #[serde(default)]
+        spread_shadows: Vec<Vec<String>>,
         ty: Type,
         span: Span,
     },

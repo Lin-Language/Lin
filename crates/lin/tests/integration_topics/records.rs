@@ -8914,3 +8914,293 @@ print(toString(w))
         assert_eq!(out, expected);
     }
 }
+
+/// Sharing a caller's record with an anonymous (inline) record parameter must never put a value of
+/// the wrong type or shape into the caller's record.
+mod inline_param {
+    #[allow(unused_imports)]
+    use super::*;
+
+const HDR: &str = r#"import { print } from "std/io"
+import { length, push } from "std/array"
+import { for } from "std/iter"
+"#;
+
+fn prog(body: &str) -> String {
+    format!("{}{}", HDR, body)
+}
+
+const STRICT: &str = r#"
+type Strict = { "v": String, "k": Int32 }
+val s: Strict = { "v": "hello", "k": 1 }
+val f = (a: { "v": Int32 | String }): Null =>
+  a["v"] = 42
+  return null
+"#;
+
+/// The build must fail with a diagnostic naming the function, the written field and both types.
+fn assert_rejected(body: &str, needles: &[&str]) {
+    let out = run_expect_err(&prog(body));
+    for n in needles {
+        assert!(out.contains(n), "expected the diagnostic to contain {n:?}, got:\n{out}");
+    }
+}
+
+#[test]
+fn inline_param_write_through_looser_field_is_rejected() {
+    assert_rejected(
+        &format!("{STRICT}\nf(s)\nprint(\"${{length(s[\"v\"])}}\")\n"),
+        &["'f' writes a[\"v\"] as Int32 | String", "String", "annotate the parameter `a`"],
+    );
+}
+
+#[test]
+fn inline_param_write_through_looser_field_is_rejected_by_name_and_alias() {
+    assert_rejected(&format!("{STRICT}\n[s].for(f)\n"), &["'f' writes a[\"v\"]"]);
+    assert_rejected(&format!("{STRICT}\nval g = f\ng(s)\n"), &["'f' writes a[\"v\"]"]);
+}
+
+#[test]
+fn inline_param_write_passed_on_to_another_function_is_rejected() {
+    assert_rejected(
+        &format!("{STRICT}\nval outer = (a: {{ \"v\": Int32 | String }}): Null => f(a)\nouter(s)\n"),
+        &["'f' writes a[\"v\"]"],
+    );
+}
+
+#[test]
+fn inline_param_write_through_alias_closure_or_container_is_rejected() {
+    for write in [
+        "val b = a\n  b[\"v\"] = 42",
+        "val set = () =>\n    a[\"v\"] = 42\n    return null\n  set()",
+        "val arr = [a]\n  arr[0][\"v\"] = 42",
+        "val o = { \"x\": a }\n  o[\"x\"][\"v\"] = 42",
+        "val { \"v\": x, ...rest } = a\n  rest[\"v\"] = 42",
+        "var b = a\n  b[\"v\"] = 42",
+    ] {
+        let body = format!(
+            "type Strict = {{ \"v\": String, \"k\": Int32 }}\nval s: Strict = {{ \"v\": \"hello\", \"k\": 1 }}\nval outer = (a: {{ \"v\": Int32 | String }}): Null =>\n  {write}\n  return null\nouter(s)\n"
+        );
+        let out = run_expect_err(&prog(&body));
+        assert!(out.contains("'outer' writes"), "{write}: {out}");
+    }
+}
+
+#[test]
+fn inline_param_write_then_return_the_param_is_rejected() {
+    assert_rejected(
+        &format!(
+            "{STRICT}\nval outer = (a: {{ \"v\": Int32 | String }}) =>\n  a[\"v\"] = 42\n  return a\nouter(s)\n"
+        ),
+        &["'outer' writes a[\"v\"]"],
+    );
+}
+
+#[test]
+fn inline_param_replacing_a_wider_nested_record_is_rejected() {
+    assert_rejected(
+        r#"
+type Acc = { "balance": Int32, "owner": String }
+type Holder = { "in": Acc }
+val h: Holder = { "in": { "balance": 1, "owner": "Ann" } }
+val f = (a: { "in": { "balance": Int32 } }): Null =>
+  a["in"] = { "balance": 5 }
+  return null
+f(h)
+print("${length(h["in"]["owner"])}")
+"#,
+        &["'f' writes a[\"in\"] as { \"balance\": Int32 }", "\"owner\": String"],
+    );
+}
+
+#[test]
+fn inline_param_push_through_looser_array_is_rejected() {
+    assert_rejected(
+        r#"
+type D = { "xs": String[], "k": Int32 }
+val d: D = { "xs": ["a"], "k": 1 }
+val f = (o: { "xs": (Int32 | String)[] }): Null =>
+  push(o["xs"], 5)
+  return null
+f(d)
+print("${length(d["xs"][1])}")
+"#,
+        &["'f' passes o[\"xs\"] to 'push'"],
+    );
+}
+
+#[test]
+fn inline_param_map_write_through_alias_is_rejected() {
+    assert_rejected(
+        r#"
+type D = { "m": { String: String }, "k": Int32 }
+val d: D = { "m": { "a": "b" }, "k": 1 }
+val f = (o: { "m": { String: Int32 | String } }): Null =>
+  val m = o["m"]
+  m["z"] = 5
+  return null
+f(d)
+print("${length(d["m"]["z"])}")
+"#,
+        &["'f' writes o[\"m\"][..] as Int32 | String"],
+    );
+}
+
+#[test]
+fn inline_param_forms_that_copy_stay_memory_safe() {
+    for call in [
+        "((a: { \"v\": Int32 | String }): Null =>\n  a[\"v\"] = 42\n  return null)(s)",
+        "val box = { \"fn\": f }\nbox[\"fn\"](s)",
+        "val arr = [f]\narr[0](s)",
+        "val mkf = () => f\nmkf()(s)",
+        "val app = (h: ({ \"v\": Int32 | String }) => Null, x: Strict): Null => h(x)\napp(f, s)",
+    ] {
+        let body = format!("{STRICT}\n{call}\nprint(\"${{length(s[\"v\"])}}\")\n");
+        assert_eq!(run(&prog(&body)), vec!["5"], "{call}");
+    }
+}
+
+#[test]
+fn inline_param_generic_callee_stays_memory_safe() {
+    let body = r#"
+type Strict = { "v": String, "k": Int32 }
+val s: Strict = { "v": "hello", "k": 1 }
+val gen = <T>(a: { "v": Int32 | String }, x: T): T =>
+  a["v"] = 42
+  return x
+gen(s, 1)
+print("${length(s["v"])}")
+"#;
+    assert_eq!(run(&prog(body)), vec!["5"]);
+}
+
+#[test]
+fn inline_param_write_to_identical_field_still_reaches_the_caller() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String, "tags": String[] }
+val acc: Acc = { "balance": 100, "owner": "Ann", "tags": ["a"] }
+val deposit = (a: { "balance": Int32, "tags": String[] }, n: Int32): Null =>
+  a["balance"] = a["balance"] + n
+  push(a["tags"], "d")
+  return null
+deposit(acc, 5)
+deposit(acc, 6)
+print("${acc["balance"]} ${acc["owner"]} ${length(acc["tags"])}")
+"#;
+    assert_eq!(run(&prog(body)), vec!["111 Ann 3"]);
+}
+
+#[test]
+fn inline_param_write_beside_a_wider_nested_record_still_reaches_the_caller() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+type H = { "in": Acc, "n": Int32 }
+val h: H = { "in": { "balance": 1, "owner": "Z" }, "n": 2 }
+val rd = (a: { "in": { "balance": Int32 }, "n": Int32 }): Int32 =>
+  a["n"] = 9
+  return a["in"]["balance"] + a["n"]
+print("${rd(h)} ${h["n"]} ${h["in"]["owner"]}")
+"#;
+    assert_eq!(run(&prog(body)), vec!["10 9 Z"]);
+}
+
+#[test]
+fn inline_param_read_only_wider_nested_and_looser_records_are_shared() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+type Doc = { "title": String, "xs": String[], "in": Acc, "m": { String: Int32 } }
+val d: Doc = { "title": "t", "xs": ["a", "b"], "in": { "balance": 7, "owner": "Ann" }, "m": { "k": 3 } }
+val read = (a: {
+  "title": Int32 | String,
+  "xs": (Int32 | String)[],
+  "in": { "balance": Int32 },
+  "m": { String: Int32 | Null }
+}): Int32 =>
+  val i = a["in"]
+  return length(a["xs"]) + i["balance"] + (a["m"]["k"] ?? 0)
+print("${read(d)}")
+print("${d["title"]}")
+"#;
+    assert_eq!(run(&prog(body)), vec!["12", "t"]);
+}
+
+#[test]
+fn inline_param_returned_looser_param_without_writes_is_correct() {
+    let body = r#"
+type D = { "v": String, "k": Int32 }
+val d: D = { "v": "hello", "k": 1 }
+val id = (a: { "v": Int32 | String }) => a
+val r = id(d)
+print("${length(d["v"])}")
+print("${r["v"]}")
+"#;
+    assert_eq!(run(&prog(body)), vec!["5", "hello"]);
+}
+
+#[test]
+fn spread_after_a_field_a_hidden_field_cannot_override() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val f = (a: { "balance": Int32 }) => { "owner": 1, ...a }
+val r = f(acc)
+val n: Int32 = r["owner"] + 1
+print("${n} ${r["balance"]}")
+"#;
+    assert_eq!(run(&prog(body)), vec!["2 100"]);
+}
+
+#[test]
+fn spread_of_an_open_record_cannot_retype_an_earlier_field() {
+    let body = r#"
+val e: {} = { "a": "str", "b": 2 }
+val r = { "a": 1, ...e }
+val x: Int32 = r["a"]
+print("${x}")
+type Acc = { "balance": Int32, "owner": String }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val two = (o: { "balance": Int32 }) => { ...({ "owner": 3 }), ...o }
+val t = two(acc)
+val y: Int32 = t["owner"]
+print("${y}")
+"#;
+    assert_eq!(run(&prog(body)), vec!["1", "3"]);
+}
+
+#[test]
+fn spread_of_an_exact_record_after_a_field_still_overrides() {
+    let body = r#"
+type Acc = { "balance": Int32, "owner": String }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val r = { "owner": "Bob", "extra": 1, ...acc }
+print("${r["owner"]} ${r["balance"]} ${r["extra"]}")
+val lit = { "balance": 5 }
+val q = { "balance": 1, ...lit }
+print("${q["balance"]}")
+"#;
+    assert_eq!(run(&prog(body)), vec!["Ann 100 1", "5"]);
+}
+
+#[test]
+fn spread_of_a_dynamic_value_after_a_field_is_rejected() {
+    let out = run_expect_err(&prog(
+        r#"
+val j: AnyVal = { "a": "str" }
+val r = { "a": 1, ...j }
+print("${r["a"]}")
+"#,
+    ));
+    assert!(out.contains("this spread has a dynamic type"), "{out}");
+    assert!(out.contains("put the spread first"), "{out}");
+}
+
+#[test]
+fn spread_of_a_dynamic_value_first_is_unchanged() {
+    let body = r#"
+val j: AnyVal = { "a": "str" }
+val r = { ...j, "a": 1 }
+print("${r["a"]}")
+"#;
+    assert_eq!(run(&prog(body)), vec!["1"]);
+}
+}

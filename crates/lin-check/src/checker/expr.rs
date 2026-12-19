@@ -375,7 +375,7 @@ impl Checker {
             return typed;
         }
         match typed {
-            TypedExpr::MakeObject { fields, spreads, computed_fields, order, ty, span } => {
+            TypedExpr::MakeObject { fields, spreads, computed_fields, order, spread_shadows, ty, span } => {
                 let shape = self
                     .literal_target_shape(target, true, 0)
                     .or_else(|| self.discriminated_member_shape(target, &fields));
@@ -385,7 +385,7 @@ impl Checker {
                     _ => (None, None),
                 };
                 if field_slot.is_none() && value_slot.is_none() {
-                    return TypedExpr::MakeObject { fields, spreads, computed_fields, order, ty, span };
+                    return TypedExpr::MakeObject { fields, spreads, computed_fields, order, spread_shadows, ty, span };
                 }
                 let mut ty = ty;
                 let fields = fields
@@ -413,7 +413,7 @@ impl Checker {
                         .collect(),
                     None => computed_fields,
                 };
-                TypedExpr::MakeObject { fields, spreads, computed_fields, order, ty, span }
+                TypedExpr::MakeObject { fields, spreads, computed_fields, order, spread_shadows, ty, span }
             }
             TypedExpr::MakeArray { elements, spreads, ty, span } => {
                 let shape = self.literal_target_shape(target, false, 0);
@@ -3237,6 +3237,7 @@ impl Checker {
         let mut typed_fields = Vec::new();
         let mut spreads = Vec::new();
         let mut order = Vec::new();
+        let mut spread_shadows: Vec<Vec<String>> = Vec::new();
         let mut obj_type = IndexMap::new();
         for entry in entries {
             match entry {
@@ -3248,6 +3249,15 @@ impl Checker {
                     typed_fields.push((key, typed_val));
                 }
                 MapLitEntry::Spread(typed_spread, spread_span) => {
+                    spread_shadows.push(if spread_holds_exactly_its_type(&typed_spread.ty()) {
+                        Vec::new()
+                    } else {
+                        let own: Vec<String> = match typed_spread.ty() {
+                            Type::Object { ref fields, .. } => fields.keys().cloned().collect(),
+                            _ => Vec::new(),
+                        };
+                        obj_type.keys().filter(|k| !own.contains(k)).cloned().collect()
+                    });
                     if let Type::Object { ref fields, .. } = typed_spread.ty() {
                         for (k, v) in fields { obj_type.insert(k.clone(), v.clone()); }
                     } else if !obj_type.is_empty() && matches!(strip_null(&typed_spread.ty()), Type::TypeVar(_)) {
@@ -3270,7 +3280,7 @@ impl Checker {
         // Object literal → anonymous structural type. Stage 7 / D2 (decision 2): a literal with no
         // spread is a packed struct of its inferred field list.
         let ty = if spreads.is_empty() && !self.dynamic_literal { Type::object_sealing(obj_type) } else { Type::object(obj_type) };
-        Ok(TypedExpr::MakeObject { fields: typed_fields, spreads, computed_fields: Vec::new(), order, ty, span })
+        Ok(TypedExpr::MakeObject { fields: typed_fields, spreads, computed_fields: Vec::new(), order, spread_shadows, ty, span })
     }
 
     /// Infer an integer-keyed map literal `{ 1: v, -1: w, 42: x }`.
@@ -3320,6 +3330,7 @@ impl Checker {
             spreads: Vec::new(),
             computed_fields: Vec::new(),
             order: Vec::new(),
+            spread_shadows: Vec::new(),
             ty: Type::Map { key: Box::new(key_ty), value: Box::new(value_ty), name: None },
             span,
         })
@@ -3490,6 +3501,7 @@ impl Checker {
                         spreads: Vec::new(),
                         computed_fields: Vec::new(),
                         order: Vec::new(),
+                        spread_shadows: Vec::new(),
                         ty,
                         span,
                     }));
@@ -3626,6 +3638,7 @@ impl Checker {
                     spreads,
                     computed_fields,
                     order,
+                    spread_shadows: Vec::new(),
                     ty: Type::Map { key: map_key_ty.clone(), value: val_ty.clone(), name: None },
                     span,
                 }))
@@ -3992,7 +4005,7 @@ impl Checker {
         } else {
             Type::object(obj_type)
         };
-        Ok(TypedExpr::MakeObject { fields: typed_fields, spreads: Vec::new(), computed_fields: Vec::new(), order: Vec::new(), ty, span })
+        Ok(TypedExpr::MakeObject { fields: typed_fields, spreads: Vec::new(), computed_fields: Vec::new(), order: Vec::new(), spread_shadows: Vec::new(), ty, span })
     }
 
     pub(crate) fn infer_array(&mut self, elements: &[ArrayElement], span: Span) -> Result<TypedExpr, Diagnostic> {
@@ -4898,6 +4911,7 @@ impl Checker {
             spreads,
             computed_fields: computed,
             order,
+            spread_shadows: Vec::new(),
             ty: Type::Map { key: Box::new(key_ty), value: Box::new(value_ty), name: None },
             span,
         })
@@ -5431,5 +5445,16 @@ pub(crate) fn type_mentions_function(ty: &Type) -> bool {
         Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().any(type_mentions_function),
         Type::Object { fields, .. } => fields.values().any(type_mentions_function),
         _ => false,
+    }
+}
+
+/// True when a spread source holds exactly the fields its static type lists: a sealed record (named
+/// or literal-typed), `Null`, or a union of those. Any other source may carry fields its type does
+/// not name.
+fn spread_holds_exactly_its_type(t: &Type) -> bool {
+    match t {
+        Type::Null => true,
+        Type::Union(ts) => ts.iter().all(spread_holds_exactly_its_type),
+        other => Type::sealed_fields(other).is_some(),
     }
 }

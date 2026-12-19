@@ -86,6 +86,27 @@ fn is_container(t: &Type) -> bool {
     }
 }
 
+/// True when the caller's record type `l` carries every field of the declared record type `p` at the
+/// same type, plus possibly more. Writing a field of such a value is as safe as at an identical type;
+/// only replacing the whole value (a write to the slot that holds it) is not.
+fn only_wider(p: &Type, l: &Type) -> bool {
+    match (p, l) {
+        (Type::Object { fields: pf, .. }, Type::Object { fields: lf, .. }) => pf.iter().all(|(k, t)| lf.get(k) == Some(t)),
+        _ => false,
+    }
+}
+
+/// True when `p` declares a container field that the caller's `l` types differently other than by
+/// carrying extra fields.
+fn hides_unsafe(p: &Type, l: &Type) -> bool {
+    match (p, l) {
+        (Type::Object { fields: pf, .. }, Type::Object { fields: lf, .. }) => pf
+            .iter()
+            .any(|(k, t)| lf.get(k).is_some_and(|lt| lt != t && is_container(t) && !only_wider(t, lt))),
+        _ => true,
+    }
+}
+
 fn pattern_slots(p: &TypedPattern, out: &mut Vec<usize>) {
     match p {
         TypedPattern::Binding(s, _, _) => out.push(*s),
@@ -119,6 +140,8 @@ struct Walker<'a> {
     opaque: bool,
     may_write: bool,
     any_write: bool,
+    /// The body assigns an element or field of something, whether or not it is reachable from a parameter.
+    any_index_set: bool,
 }
 
 impl Walker<'_> {
@@ -162,7 +185,7 @@ impl Walker<'_> {
                         return Kind::Plain;
                     }
                 };
-                if pf == lf {
+                if pf == lf || only_wider(&pf, &lf) {
                     Self::norm(Kind::Exact, &pf)
                 } else if !is_container(&pf) {
                     Kind::Plain
@@ -253,6 +276,7 @@ impl Walker<'_> {
                 }
             }
             TypedExpr::IndexSet { object, key, value, span, .. } => {
+                self.any_index_set = true;
                 let ko = self.eval(object);
                 let kk = self.eval(key);
                 self.escape(&kk);
@@ -272,8 +296,15 @@ impl Walker<'_> {
                 let kf = self.eval(func);
                 self.escape(&kf);
                 let callee = (self.classify)(func);
-                for a in args {
+                let param_tys: Vec<Type> = match func.ty() {
+                    Type::Function { params, .. } => params,
+                    _ => Vec::new(),
+                };
+                for (i, a) in args.iter().enumerate() {
                     let k = self.eval(a);
+                    // A record handed to a record parameter is either laid out as that parameter
+                    // declares (so the callee's writes fit) or copied into it.
+                    let callee = if matches!(param_tys.get(i), Some(Type::Object { .. })) { Callee::Anon } else { callee.clone() };
                     match (&k, &callee) {
                         (Kind::Plain, _) | (_, Callee::ReadOnly) => {}
                         (Kind::Exact, _) | (_, Callee::Anon) => self.may_write = true,
@@ -331,7 +362,6 @@ impl Walker<'_> {
                         Kind::View(..) => {
                             self.opaque = true;
                             self.escaped = true;
-                            self.may_write = true;
                         }
                         Kind::Plain => {}
                     }
@@ -378,7 +408,16 @@ impl Walker<'_> {
             }
             TypedExpr::MakeObject { fields, spreads, computed_fields, .. } => {
                 self.eval_all(fields.iter().map(|(_, v)| v));
-                self.eval_all(spreads.iter());
+                for sp in spreads {
+                    let k = self.eval(sp);
+                    // A spread copies the fields, not the record: only a container field the caller
+                    // types differently (beyond extra fields) stays reachable through the copy.
+                    if let Kind::View(p, l, _) = &k {
+                        if hides_unsafe(p, l) {
+                            self.escaped = true;
+                        }
+                    }
+                }
                 for (k, v) in computed_fields {
                     self.eval_all([k, v]);
                 }
@@ -481,13 +520,13 @@ pub fn judge(params: &[TypedParam], body: &TypedExpr, layouts: &[(usize, Type)],
     if !any_view {
         return Verdict::Share;
     }
-    let mut w = Walker { classify, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false };
+    let mut w = Walker { classify, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false };
     let top = w.eval(body);
     w.escape(&top);
     if let Some(r) = w.reject {
         return Verdict::Reject(r);
     }
-    if w.opaque && w.any_write || w.escaped && w.may_write {
+    if w.opaque && w.any_write || w.escaped && (w.may_write || w.any_index_set) {
         let reason = if w.opaque { RejectReason::Unprovable } else { RejectReason::WriteAndEscape };
         return Verdict::Reject(Reject { param: w.param, reason, span: body.span() });
     }

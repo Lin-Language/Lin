@@ -1489,7 +1489,7 @@ fn anon_share_layouts(
                     fname, r.param, path, callee, declared, caller
                 ),
                 RejectReason::WriteAndEscape => format!(
-                    "'{}' writes through `{}` and also returns or stores a part of it that this call types differently",
+                    "'{}' writes through `{}` and also returns or stores a part of it whose declared type differs from the one this call passes",
                     fname, r.param
                 ),
                 RejectReason::Unprovable => format!(
