@@ -224,7 +224,11 @@ impl Checker {
         } else {
             self.check_expr_node(expr, expected)
         };
-        Ok(self.coerce_literal_dynamic_parts(r?, expected))
+        let typed = self.coerce_literal_dynamic_parts(r?, expected);
+        if !crate::compat::mentions_anyval_or_typevar(expected, Some(&self.env)) {
+            return self.adopt_joined_type(typed, expected);
+        }
+        Ok(typed)
     }
 
     /// ADR-009: a record or array LITERAL checked against a concrete target is built fresh, so an
@@ -331,6 +335,22 @@ impl Checker {
         }
     }
 
+    /// Materialise the empty arrays inside a branch/arm in the type its `if`/`match` joined to. An
+    /// un-annotated `[]` is typed `Never[]` and built in the boxed layout, so left alone it would be
+    /// read through the flat/packed layout of the joined element type. A non-literal typed `Never[]`
+    /// (a call to a function whose result is an un-annotated `[]`) cannot be retyped and is rejected.
+    pub(crate) fn adopt_joined_type(&self, branch: TypedExpr, joined: &Type) -> Result<TypedExpr, Diagnostic> {
+        use super::helpers::{never_array_leaf, type_has_never_array};
+        if !type_has_never_array(&branch.ty()) || type_has_never_array(joined) {
+            return Ok(branch);
+        }
+        let branch = self.coerce_literal_go(branch, joined, 0);
+        match never_array_leaf(&branch) {
+            Some(span) => Err(Diagnostic::error(span, super::helpers::EmptyLiteralKind::Array.message().replace("an empty array literal", "this empty array"))),
+            None => Ok(branch),
+        }
+    }
+
     fn coerce_literal_go(&self, typed: TypedExpr, target: &Type, depth: usize) -> TypedExpr {
         if depth > 16 {
             return typed;
@@ -377,11 +397,15 @@ impl Checker {
                 TypedExpr::MakeObject { fields, spreads, computed_fields, order, ty, span }
             }
             TypedExpr::MakeArray { elements, spreads, ty, span } => {
-                let shape = if spreads.is_empty() { self.literal_target_shape(target, false, 0) } else { None };
+                let shape = self.literal_target_shape(target, false, 0);
+                let spreads: Vec<(usize, TypedExpr)> = spreads
+                    .into_iter()
+                    .map(|(i, s)| (i, self.coerce_literal_go(s, target, depth + 1)))
+                    .collect();
                 let slot_of = |i: usize| -> Option<Type> {
                     match &shape {
                         Some(Type::Array(e)) => Some((**e).clone()),
-                        Some(Type::FixedArray(es)) if es.len() == elements.len() => es.get(i).cloned(),
+                        Some(Type::FixedArray(es)) if spreads.is_empty() && es.len() == elements.len() => es.get(i).cloned(),
                         _ => None,
                     }
                 };
@@ -402,7 +426,8 @@ impl Checker {
                     .collect();
                 // The array is built at the slot's element type once every dynamic element is
                 // converted (a `[j["a"], 1]` literal typed `AnyVal[]` becomes an `Int32[]`).
-                let ty = match (&shape, changed) {
+                let never_retyped = super::helpers::type_has_never_array(&ty);
+                let ty = match (&shape, changed || never_retyped) {
                     (Some(Type::Array(e)), true) => Type::Array(e.clone()),
                     (Some(Type::FixedArray(_)), true) => Type::FixedArray(elements.iter().map(|e| e.ty()).collect()),
                     _ => ty,
@@ -2398,11 +2423,8 @@ impl Checker {
         // Path-11: stamp the result with the join of the branch lambda sets (inert metadata).
         let result_type = with_joined_lambda_set(result_type, &then_lset, &else_lset);
         let result_type = or_opaque_marker(result_type, any_opaque);
-        let (mut typed_then, mut typed_else) = (typed_then, typed_else);
-        if let Some(arr) = super::helpers::joined_array_type(&result_type) {
-            super::helpers::adopt_joined_array(&mut typed_then, &arr);
-            super::helpers::adopt_joined_array(&mut typed_else, &arr);
-        }
+        let typed_then = self.adopt_joined_type(typed_then, &result_type)?;
+        let typed_else = self.adopt_joined_type(typed_else, &result_type)?;
         Ok(TypedExpr::If {
             cond: Box::new(typed_cond),
             then_br: Box::new(typed_then),
@@ -2912,10 +2934,9 @@ impl Checker {
             self.diagnostics.push(d);
         }
 
-        if let Some(arr) = super::helpers::joined_array_type(&result_type) {
-            for arm in &mut typed_arms {
-                super::helpers::adopt_joined_array(&mut arm.body, &arr);
-            }
+        for arm in &mut typed_arms {
+            let body = std::mem::replace(&mut arm.body, TypedExpr::NullLit(span));
+            arm.body = self.adopt_joined_type(body, &result_type)?;
         }
         Ok(TypedExpr::Match { scrutinee: Box::new(typed_scrutinee), arms: typed_arms, result_type, span })
     }
@@ -2969,10 +2990,9 @@ impl Checker {
             self.diagnostics.push(d);
         }
 
-        if let Some(arr) = super::helpers::joined_array_type(&result_type) {
-            for arm in &mut typed_arms {
-                super::helpers::adopt_joined_array(&mut arm.body, &arr);
-            }
+        for arm in &mut typed_arms {
+            let body = std::mem::replace(&mut arm.body, TypedExpr::NullLit(span));
+            arm.body = self.adopt_joined_type(body, &result_type)?;
         }
         Ok(TypedExpr::Match { scrutinee: Box::new(typed_scrutinee), arms: typed_arms, result_type, span })
     }

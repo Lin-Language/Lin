@@ -4344,3 +4344,56 @@ print("${x}")
 "##);
     assert_eq!(out, vec!["[8]", "[9]"]);
 }
+
+#[test]
+fn test_empty_array_inside_joined_object_is_flat() {
+    let out = run(r##"import { print } from "std/io"
+import { push } from "std/array"
+val f = (c: Boolean) =>
+  val o = if c then { "a": [] } else { "a": [1, 2] }
+  o["a"].push(8)
+  print("${o["a"]}")
+f(true)
+val g = (c: Boolean) =>
+  val o = if c then { "a": { "b": [] }, "l": [{ "x": 1 }] } else { "a": { "b": [1.5] }, "l": [] }
+  o["a"]["b"].push(2.5)
+  print("${o["a"]["b"]}")
+g(true)
+val h = (c: Boolean, xs: Int32[]) => [...(if c then [] else xs), 1]
+print("${h(true, [5])}")
+"##);
+    assert_eq!(out, vec!["[8]", "[2.5]", "[1]"]);
+}
+
+#[test]
+fn test_empty_array_from_unannotated_call_joined_with_typed_array_is_rejected() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { push } from "std/array"
+val mk = () => []
+val f = (c: Boolean) =>
+  val y = if c then mk() else [1, 2]
+  y.push(8)
+  print("${y}")
+f(true)
+"#);
+    assert!(
+        err.contains("cannot infer the element type of this empty array"),
+        "expected the empty-array annotation error, got: {err}"
+    );
+}
+
+#[test]
+fn test_empty_array_from_annotated_call_joined_with_typed_array_is_flat() {
+    let out = run(r##"import { print } from "std/io"
+import { push, length } from "std/array"
+val mk = (): Int32[] => []
+val f = (c: Boolean) =>
+  val y = if c then mk() else [1, 2]
+  y.push(8)
+  print("${y}")
+f(true)
+val cb = (xs: Int32[]) => xs.length
+print("${cb([])}")
+"##);
+    assert_eq!(out, vec!["[8]", "0"]);
+}

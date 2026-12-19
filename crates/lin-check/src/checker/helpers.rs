@@ -745,63 +745,28 @@ pub(crate) fn is_all_scalar_sealed_record(ty: &Type) -> bool {
     }
 }
 
-/// The one array type a joined branch/arm type holds (the type itself, or the single array member of
-/// a union), if it has no unresolved `Never` element.
-pub(crate) fn joined_array_type(ty: &Type) -> Option<Type> {
-    fn has_never(t: &Type) -> bool {
-        match t {
-            Type::Never => true,
-            Type::Array(e) => has_never(e),
-            _ => false,
-        }
-    }
+/// True when `ty` holds an array whose element type is the unresolved bottom type (`Never[]`, as
+/// an un-annotated `[]` infers), at any depth.
+pub(crate) fn type_has_never_array(ty: &Type) -> bool {
     match ty {
-        Type::Array(e) if !has_never(e) => Some(ty.clone()),
-        Type::Union(ms) => {
-            let mut arrays = ms.iter().filter(|m| matches!(m, Type::Array(_)));
-            match (arrays.next(), arrays.next()) {
-                (Some(a), None) => joined_array_type(a),
-                _ => None,
-            }
-        }
-        _ => None,
+        Type::Array(e) => matches!(**e, Type::Never) || type_has_never_array(e),
+        Type::FixedArray(es) | Type::Union(es) => es.iter().any(type_has_never_array),
+        Type::Object { fields, .. } => fields.values().any(type_has_never_array),
+        Type::Map { value, .. } => type_has_never_array(value),
+        _ => false,
     }
 }
 
-fn is_empty_array_ty(t: &Type) -> bool {
-    matches!(t, Type::Array(e) if matches!(**e, Type::Never))
-}
-
-/// Give every empty array literal in tail position of `expr` the array type its `if`/`match` joined to.
-/// An empty literal is typed `Never[]`; left that way it is built as a boxed array and then read
-/// through the flat/packed representation of the joined type.
-pub(crate) fn adopt_joined_array(expr: &mut TypedExpr, target: &Type) {
+/// The span of a non-literal expression (a call result, a variable or field read) that is typed
+/// with a `Never[]` and sits where a literal could not be retyped: it is built in the boxed layout
+/// and cannot be materialised at a concrete element type. Looks through `if`/`match`/block tails.
+pub(crate) fn never_array_leaf(expr: &TypedExpr) -> Option<Span> {
     match expr {
-        TypedExpr::MakeArray { elements, spreads, ty, .. } if elements.is_empty() && spreads.is_empty() && is_empty_array_ty(ty) => {
-            *ty = target.clone();
-        }
-        TypedExpr::If { then_br, else_br, result_type, .. } => {
-            adopt_joined_array(then_br, target);
-            adopt_joined_array(else_br, target);
-            if is_empty_array_ty(result_type) {
-                *result_type = target.clone();
-            }
-        }
-        TypedExpr::Block { expr: tail, ty, .. } => {
-            adopt_joined_array(tail, target);
-            if is_empty_array_ty(ty) {
-                *ty = target.clone();
-            }
-        }
-        TypedExpr::Match { arms, result_type, .. } => {
-            for arm in arms {
-                adopt_joined_array(&mut arm.body, target);
-            }
-            if is_empty_array_ty(result_type) {
-                *result_type = target.clone();
-            }
-        }
-        _ => {}
+        TypedExpr::If { then_br, else_br, .. } => never_array_leaf(then_br).or_else(|| never_array_leaf(else_br)),
+        TypedExpr::Block { expr, .. } => never_array_leaf(expr),
+        TypedExpr::Match { arms, .. } => arms.iter().find_map(|a| never_array_leaf(&a.body)),
+        TypedExpr::MakeArray { .. } | TypedExpr::MakeObject { .. } | TypedExpr::Function { .. } => None,
+        other => type_has_never_array(&other.ty()).then(|| other.span()),
     }
 }
 
