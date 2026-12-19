@@ -1643,6 +1643,9 @@ impl Checker {
                         }
                     }
                 }
+                if let Some(d) = Self::hidden_param_join_conflict(params, &typed_args, args) {
+                    return Err(d);
+                }
                 // Check argument compatibility against concrete params.
                 //
                 // ONE carve-out: a STREAMISH ARGUMENT flowing into a STREAM-ACCEPTING param. A
@@ -1689,6 +1692,14 @@ impl Checker {
                         crate::compat::RigidSuspend::many(&ids)
                     });
                     let arg_ty = arg.ty();
+                    let declared_param;
+                    let param_ty = match params.get(i).and_then(crate::compat::record_bound_of) {
+                        Some(b) => {
+                            declared_param = b;
+                            &declared_param
+                        }
+                        None => param_ty,
+                    };
                     if super::expr::type_is_streamish(&arg_ty) && param_accepts_stream(param_ty) {
                         continue;
                     }

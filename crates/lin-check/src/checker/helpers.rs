@@ -838,6 +838,51 @@ mod tests {
 }
 
 impl crate::Checker {
+    /// A generic call that binds one type parameter from both a hidden record parameter and a fresh
+    /// record (`a.push({ "b": 1 })` where `a` holds the parameter): the fresh record cannot take the
+    /// parameter's place, since the caller's record may have more fields than the declared ones.
+    pub(crate) fn hidden_param_join_conflict(
+        params: &[Type],
+        typed_args: &[crate::typed_ir::TypedExpr],
+        args: &[lin_parse::ast::Expr],
+    ) -> Option<Diagnostic> {
+        fn slot<'a>(param: &Type, arg: &'a Type) -> Option<(u32, &'a Type)> {
+            match (param, arg) {
+                (Type::TypeVar(t), a) => Some((*t, a)),
+                (Type::Array(p), Type::Array(a)) => slot(p, a),
+                _ => None,
+            }
+        }
+        let hidden = |t: &Type| crate::compat::record_bound_of(t).is_some();
+        for (i, (pi, ai)) in params.iter().zip(typed_args.iter()).enumerate() {
+            let aty = ai.ty();
+            let Some((t, ei)) = slot(pi, &aty) else { continue };
+            if !hidden(ei) || crate::compat::record_bound(t).is_some() {
+                continue;
+            }
+            for (j, (pj, aj)) in params.iter().zip(typed_args.iter()).enumerate() {
+                if i == j {
+                    continue;
+                }
+                let aty_j = aj.ty();
+                let Some((tj, ej)) = slot(pj, &aty_j) else { continue };
+                if tj == t && matches!(ej, Type::Object { .. }) {
+                    let declared = crate::compat::record_bound_of(ei).unwrap_or_else(|| ei.clone());
+                    return Some(
+                        Diagnostic::error(
+                            args[j].span(),
+                            format!("cannot store a new record where {} holds the caller's record", declared_holder(&args[i])),
+                        )
+                        .with_help(format!(
+                            "the caller's record may have more fields than {declared}; keep the parameter's record apart from the new one, or copy the fields you need into a new record first"
+                        )),
+                    );
+                }
+            }
+        }
+        None
+    }
+
     /// A bare generic function used as a value where nothing fixes the function type it is used at (an
     /// element of an array literal or a branch of an `if` that is itself inferred, with no annotation or
     /// parameter type around it). `lin build` would have no concrete type to instantiate it at, so report
@@ -973,5 +1018,12 @@ pub(crate) fn collect_module_assignments(stmts: &[lin_parse::ast::Stmt], out: &m
             Stmt::Expr(e) => collect_assignments(e, out),
             _ => {}
         }
+    }
+}
+
+fn declared_holder(e: &lin_parse::ast::Expr) -> String {
+    match e {
+        lin_parse::ast::Expr::Ident(n, _) => format!("`{n}`"),
+        _ => "the receiver".to_string(),
     }
 }
