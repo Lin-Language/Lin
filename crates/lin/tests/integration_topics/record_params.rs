@@ -355,3 +355,23 @@ print("${c["in"]["balance"]} ${c["in"]["owner"]} ${rr["in"]["owner"]}")
     assert_eq!(run(src), want);
     assert_eq!(run_rc_exact(src), want);
 }
+
+#[test]
+fn test_inline_param_join_only_read_is_typed_at_the_declared_record() {
+    let src = r##"import { print } from "std/io"
+type W = { "s": Int32, "t": String }
+val pick = (o: { "s": Int32 }, c: Boolean, k: Int32): Int32 =>
+  val p = if c then o else { "s": k }
+  return p["s"] + 1
+val bump = (o: { "s": Int32 }, c: Boolean): Int32 =>
+  val p = if c then o else { "s": 5 }
+  p["s"] = p["s"] + 1
+  return p["s"]
+val w: W = { "s": 3, "t": "x" }
+print("${pick(w, true, 9)} ${pick(w, false, 9)}")
+print("${bump(w, true)} ${bump(w, false)} ${w}")
+"##;
+    let want = vec!["4 10", r#"4 6 {"s": 4, "t": "x"}"#];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+}

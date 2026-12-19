@@ -13,6 +13,7 @@ mod flow;
 mod expr;
 mod function;
 mod helpers;
+mod join_narrow;
 pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval_bind};
 mod intrinsics;
 mod ops;

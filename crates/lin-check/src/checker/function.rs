@@ -1033,6 +1033,7 @@ impl Checker {
 
         let lambda_id = self.next_lambda_id();
         let mut typed_body = typed_body;
+        super::join_narrow::narrow_read_only_joins(&mut typed_body);
         if early_returns {
             Self::set_body_ty(&mut typed_body, &ret_type);
         }
@@ -1624,6 +1625,7 @@ impl Checker {
 
         let lambda_id = self.next_lambda_id();
         let mut typed_body = typed_body;
+        super::join_narrow::narrow_read_only_joins(&mut typed_body);
         if early_returns {
             Self::set_body_ty(&mut typed_body, &ret_type);
         }
