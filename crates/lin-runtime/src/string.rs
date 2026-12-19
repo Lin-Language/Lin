@@ -795,54 +795,19 @@ pub unsafe extern "C" fn lin_string_eq(a: *const LinString, b: *const LinString)
     a_slice == b_slice
 }
 
-/// Substring by Unicode CODEPOINT indices; negative indices count from the codepoint end.
-/// ASCII strings take a direct byte-offset path.
-#[no_mangle]
-pub unsafe extern "C" fn lin_string_slice(
-    s: *const LinString,
-    start: i32,
-    end: i32,
-) -> *mut LinString {
-    let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
-    // With non-negative bounds, an ASCII prefix up to `end` means codepoint == byte indices, so
-    // only that prefix needs scanning rather than the whole string.
-    let nonneg = start >= 0 && end >= 0;
-    let scan_len = if nonneg { (end as usize).min(bytes.len()) } else { bytes.len() };
-    let ascii_prefix = match LinString::ascii_known(s, scan_len) {
-        Some(true) => true,
-        _ if nonneg => bytes[..scan_len].is_ascii(),
-        Some(false) => false,
-        None => bytes.is_ascii(),
-    };
-    if ascii_prefix {
-        return lin_string_byte_slice(s, start, end);
-    }
-    let st = (*s).as_str();
-    let n = st.chars().count() as i32;
-    let start = (if start < 0 { start + n } else { start }).clamp(0, n) as usize;
-    let end = (if end < 0 { end + n } else { end }).clamp(0, n) as usize;
-    let end = end.max(start);
-    let byte_of = |cp: usize| st.char_indices().nth(cp).map(|(b, _)| b).unwrap_or(st.len());
-    let b0 = byte_of(start);
-    let b1 = if end == n as usize { st.len() } else { byte_of(end) };
-    lin_string_from_bytes(bytes.as_ptr().add(b0), (b1 - b0) as u32)
-}
-
-/// Substring by UTF-8 BYTE offsets (negative offsets count from the byte end). For byte-oriented
-/// callers that scan with `lin_string_byte_at`; the offsets must fall on codepoint boundaries.
-#[no_mangle]
-pub unsafe extern "C" fn lin_string_byte_slice(
-    s: *const LinString,
-    start: i32,
-    end: i32,
-) -> *mut LinString {
-    let len = (*s).len as i32;
-    // Negative indices count from the end of the string (Python-style).
+/// The byte range `[start, end)` of a byte-offset slice: negative offsets count from the end,
+/// out-of-range offsets clamp, a reversed range is empty.
+#[inline]
+fn byte_slice_range(len: i32, start: i32, end: i32) -> (usize, usize) {
     let start = if start < 0 { start + len } else { start };
     let end = if end < 0 { end + len } else { end };
     let start = start.clamp(0, len) as usize;
     let end = end.clamp(0, len) as usize;
-    let end = end.max(start);
+    (start, end.max(start))
+}
+
+/// A fresh string holding bytes `[start, end)` of `s`.
+unsafe fn byte_slice_alloc(s: *const LinString, start: usize, end: usize) -> *mut LinString {
     let slice_len = end - start;
     // A one-byte ASCII slice is the shared immortal one-character string: no allocation, no free.
     if slice_len == 1 {
@@ -861,6 +826,69 @@ pub unsafe extern "C" fn lin_string_byte_slice(
         );
     }
     ptr
+}
+
+/// The byte range of the codepoint substring `[start, end)` of `s` (negative indices count from the
+/// codepoint end), and whether the string was ASCII up to the range so that codepoint and byte
+/// indices coincide. With non-negative bounds only the prefix up to `end` is scanned.
+#[inline]
+unsafe fn codepoint_slice_range(s: *const LinString, start: i32, end: i32) -> (usize, usize, bool) {
+    let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
+    let nonneg = start >= 0 && end >= 0;
+    let scan_len = if nonneg { (end as usize).min(bytes.len()) } else { bytes.len() };
+    let ascii_prefix = match LinString::ascii_known(s, scan_len) {
+        Some(true) => true,
+        _ if nonneg => bytes[..scan_len].is_ascii(),
+        Some(false) => false,
+        None => bytes.is_ascii(),
+    };
+    if ascii_prefix {
+        let (b0, b1) = byte_slice_range((*s).len as i32, start, end);
+        return (b0, b1, true);
+    }
+    let st = (*s).as_str();
+    let n = st.chars().count() as i32;
+    let start = (if start < 0 { start + n } else { start }).clamp(0, n) as usize;
+    let end = (if end < 0 { end + n } else { end }).clamp(0, n) as usize;
+    let end = end.max(start);
+    let byte_of = |cp: usize| st.char_indices().nth(cp).map(|(b, _)| b).unwrap_or(st.len());
+    let b0 = byte_of(start);
+    let b1 = if end == n as usize { st.len() } else { byte_of(end) };
+    (b0, b1, false)
+}
+
+/// The text of the codepoint substring `[start, end)` of `s`, borrowed from `s`: the bytes
+/// `lin_string_slice` would copy, without the copy.
+pub(crate) unsafe fn codepoint_slice_str<'a>(s: *const LinString, start: i32, end: i32) -> &'a str {
+    let (b0, b1, _) = codepoint_slice_range(s, start, end);
+    std::str::from_utf8_unchecked(std::slice::from_raw_parts((*s).data.as_ptr().add(b0), b1 - b0))
+}
+
+/// Substring by Unicode CODEPOINT indices; negative indices count from the codepoint end.
+/// ASCII strings take a direct byte-offset path.
+#[no_mangle]
+pub unsafe extern "C" fn lin_string_slice(
+    s: *const LinString,
+    start: i32,
+    end: i32,
+) -> *mut LinString {
+    let (b0, b1, ascii) = codepoint_slice_range(s, start, end);
+    if ascii {
+        return byte_slice_alloc(s, b0, b1);
+    }
+    lin_string_from_bytes((*s).data.as_ptr().add(b0), (b1 - b0) as u32)
+}
+
+/// Substring by UTF-8 BYTE offsets (negative offsets count from the byte end). For byte-oriented
+/// callers that scan with `lin_string_byte_at`; the offsets must fall on codepoint boundaries.
+#[no_mangle]
+pub unsafe extern "C" fn lin_string_byte_slice(
+    s: *const LinString,
+    start: i32,
+    end: i32,
+) -> *mut LinString {
+    let (b0, b1) = byte_slice_range((*s).len as i32, start, end);
+    byte_slice_alloc(s, b0, b1)
 }
 
 /// The byte at codepoint index `index` when the string is ASCII up to that point (so codepoint
