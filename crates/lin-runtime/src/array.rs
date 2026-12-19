@@ -1086,6 +1086,33 @@ pub unsafe extern "C-unwind" fn lin_array_push_tagged(arr: *mut LinArray, tagged
     (*arr).len = len + 1;
 }
 
+/// Push a `*SumNode` into an array, moving the caller's reference into the slot (no box, no retain).
+/// A tagged (0xFF) array that is neither null nor immortal stores `{TAG_SUMNODE, node}` directly,
+/// growing when full; every other destination goes through the retaining `lin_push_dyn` and the
+/// caller's reference is released afterwards.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_array_push_sumnode_owned(arr: *mut LinArray, node: *mut u8) {
+    if arr.is_null() || (*arr).elem_tag != 0xFF || (*arr).refcount >= crate::string::IMMORTAL_RC {
+        let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_SUMNODE, _pad: [0; 7], payload: node as u64 };
+        lin_push_dyn(arr, &tv);
+        crate::sumnode::lin_sumnode_release_self(node);
+        return;
+    }
+    let len = (*arr).len;
+    let cap = (*arr).cap;
+    if len == cap {
+        let new_cap = cap * 2;
+        let old_layout = array_elem_layout(cap);
+        let new_layout = array_elem_layout(new_cap);
+        (*arr).data = realloc((*arr).data as *mut u8, old_layout, new_layout.size()) as *mut LinArrayElem;
+        (*arr).cap = new_cap;
+    }
+    let slot = (*arr).data.add(len as usize);
+    std::ptr::write(slot as *mut u64, crate::tagged::TAG_SUMNODE as u64);
+    (*slot).payload = node as u64;
+    (*arr).len = len + 1;
+}
+
 /// Dynamic push: push a TaggedVal* element into an array of any format (flat or tagged).
 /// Handles flat arrays (elem_tag != 0xFF) by converting the TaggedVal to the flat element type.
 /// For tagged arrays (elem_tag == 0xFF), copies the TaggedVal inline and retains inner refcount.
