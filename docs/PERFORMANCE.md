@@ -803,6 +803,10 @@ wall-clock ms (lower is faster), all languages agreed on every `RESULT`:
 | csvparse | 1033 | 1050 | 1882 | 2481 | 0.98 |
 | hashjoin | 1065 | 1163 | 1389 | 3146 | 0.92 |
 
+The dijkstra row was measured with an untyped (`AnyVal`) edge graph. Declaring it as `Edge[][]` takes about 8% off
+(median 1017 to 935 ms, 13 interleaved runs at `b66df252`); that is a change to the benchmark source, not a compiler
+improvement.
+
 ---
 
 ## 5. Writing fast Lin
