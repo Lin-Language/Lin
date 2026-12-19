@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
 """Summarise a compare.sh results file relative to Lin.
 
-Usage: summarize.py results/<label>.txt
+Usage: summarize.py results/<label>.txt [median]
 
 Prints, per language, the geometric mean of (language ms / Lin ms) over all
-workloads and excluding pipeline and parallel (ratio > 1 means slower than
-Lin), and the workloads on which each language is faster than Lin.
+workloads, excluding pipeline, and excluding pipeline and parallel (ratio > 1
+means slower than Lin), and the workloads on which each language is faster than Lin.
 """
 import math
 import sys
 
-EXCLUDED = {"pipeline", "parallel"}
+EXCLUSIONS = (("all", set()), ("excl pipeline", {"pipeline"}), ("excl pipeline,parallel", {"pipeline", "parallel"}))
 
 
-def parse(path):
+def parse(path, median=False):
     langs, rows = None, {}
+    in_median = False
     with open(path, encoding="utf-8") as f:
         for line in f:
-            if line.startswith("#") or not line.strip():
+            if line.startswith("# median"):
+                in_median = True
+                continue
+            if line.startswith("#") or not line.strip() or in_median != median:
                 continue
             parts = line.split()
             if parts[0] == "workload":
@@ -36,20 +40,20 @@ def geomean(xs):
 
 
 def main():
-    langs, rows = parse(sys.argv[1])
-    print(f"{'lang':8} {'geomean/lin all':>16} {'(n)':>4} {'excl pipeline,parallel':>23} {'(n)':>4}")
+    langs, rows = parse(sys.argv[1], "median" in sys.argv[2:])
+    print(f"{'lang':8}" + "".join(f" {name:>24}" for name, _ in EXCLUSIONS))
     for lang in langs:
         if lang == "lin" or all(num(c.get(lang)) is None for c in rows.values()):
             continue
-        out = []
-        for skip in (set(), EXCLUDED):
+        cols = []
+        for _, skip in EXCLUSIONS:
             ratios = []
             for wl, cells in rows.items():
                 a, b = num(cells.get(lang)), num(cells.get("lin"))
                 if wl not in skip and a and b:
                     ratios.append(a / b)
-            out.append((geomean(ratios), len(ratios)) if ratios else (float("nan"), 0))
-        print(f"{lang:8} {out[0][0]:16.2f} {out[0][1]:4d} {out[1][0]:23.2f} {out[1][1]:4d}")
+            cols.append(f"{geomean(ratios):.2f} (n={len(ratios)})" if ratios else "n/a")
+        print(f"{lang:8}" + "".join(f" {c:>24}" for c in cols))
     print()
     for lang in langs:
         if lang == "lin" or all(num(c.get(lang)) is None for c in rows.values()):

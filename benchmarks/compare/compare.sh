@@ -189,6 +189,7 @@ echo "$banner" >&2
 # ----------------------------------------------------------------------------
 CELL=""
 RESULT_VAL=""
+LAST_MEDIAN=""
 run_cell() {
   local wl="$1" lang="$2"
   local dir="$SUITE/$wl"
@@ -196,6 +197,7 @@ run_cell() {
   local src="$dir/$wl.$ext"
   CELL=""
   RESULT_VAL=""
+  LAST_MEDIAN=""
 
   if [[ "${AVAIL[$lang]}" != "1" || ! -f "$src" ]]; then
     CELL="--"
@@ -311,6 +313,7 @@ CSPROJ
 # Drive the matrix, collecting cells and per-workload reference RESULTs.
 # ----------------------------------------------------------------------------
 declare -A TABLE      # TABLE["$wl,$lang"] = cell text
+declare -A TABLE_MED  # TABLE_MED["$wl,$lang"] = median ms over the timed runs
 declare -a MISMATCHES # human-readable mismatch lines
 declare -a RAN_WORKLOADS
 
@@ -323,6 +326,7 @@ for wl in "${ALL_WORKLOADS[@]}"; do
   for lang in "${ALL_LANGS[@]}"; do
     run_cell "$wl" "$lang"
     TABLE["$wl,$lang"]="$CELL"
+    TABLE_MED["$wl,$lang"]="${LAST_MEDIAN:---}"
 
     # Correctness gate: first language with a numeric RESULT sets the reference.
     if [[ -n "$RESULT_VAL" ]]; then
@@ -348,7 +352,7 @@ result_file="$OUTDIR/$LABEL.txt"
   echo "# versions: $banner"
   echo "# skipped:  ${skipped:-none}"
   echo "# timer:    $([[ "$HF" == "1" ]] && echo "hyperfine $HF_VER" || echo "bash EPOCHREALTIME")"
-  echo "# cells:    min wall-clock ms (lower=faster); -- = skipped/absent, BUILD_FAIL, MISMATCH = wrong answer"
+  echo "# cells:    min wall-clock ms (lower=faster); -- = skipped/absent, BUILD_FAIL, MISMATCH = wrong answer; a median table follows"
 } > "$result_file"
 
 # Column headers (always all eight languages).
@@ -359,6 +363,18 @@ hdr_fmt='%-12s %10s %10s %10s %10s %10s %10s %10s %10s\n'
   for wl in "${RAN_WORKLOADS[@]}"; do
     row=()
     for l in "${ALL_LANGS[@]}"; do row+=("${TABLE["$wl,$l"]:---}"); done
+    printf "$hdr_fmt" "$wl" "${row[@]}"
+  done
+} | tee -a "$result_file" >&2
+
+{
+  echo
+  echo "# median wall-clock ms over the timed runs (same layout as the min table above)"
+  printf "$hdr_fmt" "workload" "lin" "rust" "go" "java" "csharp" "nim" "python" "node"
+  printf "$hdr_fmt" "------------" "----------" "----------" "----------" "----------" "----------" "----------" "----------" "----------"
+  for wl in "${RAN_WORKLOADS[@]}"; do
+    row=()
+    for l in "${ALL_LANGS[@]}"; do row+=("${TABLE_MED["$wl,$l"]:---}"); done
     printf "$hdr_fmt" "$wl" "${row[@]}"
   done
 } | tee -a "$result_file" >&2
