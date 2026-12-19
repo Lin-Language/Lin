@@ -183,6 +183,18 @@ two such arrays are distinct objects. Entry module only; `lin-ir/src/static_arra
 names the use that kept an array on the heap, `LIN_NO_STATIC_ARRAY=1` turns it off (#961). Alone it moves nbody
 1278 -> 1210 ms; the unroll hint below is what realises the gain (nbody 1418 -> 832 ms, Rust 821 ms).
 
+**Header hoisting.** Element loads and stores carry a TBAA tag per storage class (`ElemClass`: 1, 2, 4 and 8
+byte integers, `Float32`, `Float64`; signed and unsigned of one width share a class) that is disjoint from the
+header tag, so a store to an element cannot make LLVM reload `len` or `data`. Every flat scalar type must have a
+class (a debug assertion and a unit test enforce it); before this only `Float64`, `Int64` and `Int32` were
+tagged, so a `Float32[]` loop reloaded the header on every iteration. Tags alone do not hoist the loads of a
+second or later access in a loop body, which sit behind the earlier bounds checks and are not speculatable. The
+call that allocates a flat array therefore carries `nonnull dereferenceable(32) align(8)` (a call-site fact, not an
+allocator attribute: the array is live at every access), LICM hoists `len` and `data`, IRCE then removes the
+bounds checks and the loop vectorises. Struct-of-arrays update of six `Float32[]` (particles `soa`, load average
+well above 50 on a 128-core machine, medians of 7): 4096 x 48828 frames 1263 -> 46 ms, 1M x 200 frames 1787 ->
+227 ms (Rust 198-265 ms).
+
 #### Packed records
 
 A record is a packed struct `[u32 rc | u32 size | heap_desc | named_desc | fields…]`: scalars inline at

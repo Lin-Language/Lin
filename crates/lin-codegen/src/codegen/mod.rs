@@ -50,23 +50,70 @@ use debug_info::DebugInfoState;
 ///
 /// Two distinct type hierarchies under a common root:
 /// - `hdr`  : accesses to the LinArray struct header (rc, elem_tag, len, cap, data_ptr).
-/// - `*_elem`: accesses THROUGH the data pointer to element bytes.
-/// Since `hdr` and `f64_elem` / `i64_elem` / `i32_elem` / `bool_elem` are separate nodes
-/// under the same root, LLVM knows they never alias each other (a store to a data element
-/// can never modify the header len field, and vice-versa).
+/// - one node per `ElemClass`: accesses THROUGH the data pointer to element bytes.
+/// The header node and every element node are separate siblings under the same root, so LLVM
+/// knows a store to a data element can never modify the header len/data fields, and vice-versa.
+///
+/// Element nodes are keyed by storage class (width and int-vs-float), not by language type:
+/// `Int32` and `UInt32` share one node because they are the same bytes. Distinct language types
+/// never view one buffer through different classes (a widening/narrowing array coercion
+/// materialises a fresh buffer, `flat_array_widen`), so the classes below are pairwise disjoint.
 struct TbaaNodes<'ctx> {
     /// LLVM metadata kind ID for "tbaa" (always 1 in LLVM).
     kind_id: u32,
     /// TBAA access tag for header-field reads/writes (len, cap, data_ptr).
     hdr: MetadataValue<'ctx>,
-    /// TBAA access tag for Float64 element reads/writes through the data pointer.
-    f64_elem: MetadataValue<'ctx>,
-    /// TBAA access tag for Int64 element reads/writes through the data pointer.
-    i64_elem: MetadataValue<'ctx>,
-    /// TBAA access tag for Int32 element reads/writes through the data pointer.
-    i32_elem: MetadataValue<'ctx>,
-    /// TBAA access tag for Bool element reads/writes through the data pointer.
-    bool_elem: MetadataValue<'ctx>,
+    /// TBAA access tags for element reads/writes through the data pointer, indexed by `ElemClass`.
+    elem: [MetadataValue<'ctx>; ElemClass::COUNT],
+}
+
+/// Storage class of a flat array element, the unit of TBAA disjointness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ElemClass {
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+    Bool,
+}
+
+impl ElemClass {
+    const COUNT: usize = 7;
+    const ALL: [ElemClass; ElemClass::COUNT] = [
+        ElemClass::I8, ElemClass::I16, ElemClass::I32, ElemClass::I64,
+        ElemClass::F32, ElemClass::F64, ElemClass::Bool,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            ElemClass::I8 => "linarray_i8",
+            ElemClass::I16 => "linarray_i16",
+            ElemClass::I32 => "linarray_i32",
+            ElemClass::I64 => "linarray_i64",
+            ElemClass::F32 => "linarray_f32",
+            ElemClass::F64 => "linarray_f64",
+            ElemClass::Bool => "linarray_bool",
+        }
+    }
+
+    /// The class of a flat scalar element type, `None` for every type stored boxed or packed
+    /// some other way. Every type `is_flat_scalar` accepts must be listed here (a unit test and a
+    /// debug assertion in `tbaa_elem_tag` enforce it).
+    pub(crate) fn of(ty: &lin_check::types::Type) -> Option<ElemClass> {
+        use lin_check::types::Type;
+        match ty {
+            Type::Int8 | Type::UInt8 => Some(ElemClass::I8),
+            Type::Int16 | Type::UInt16 => Some(ElemClass::I16),
+            Type::Int32 | Type::UInt32 => Some(ElemClass::I32),
+            Type::Int64 | Type::UInt64 => Some(ElemClass::I64),
+            Type::Float32 => Some(ElemClass::F32),
+            Type::Float64 => Some(ElemClass::F64),
+            Type::Bool => Some(ElemClass::Bool),
+            _ => None,
+        }
+    }
 }
 
 impl<'ctx> TbaaNodes<'ctx> {
@@ -76,16 +123,11 @@ impl<'ctx> TbaaNodes<'ctx> {
         // Root node: MDNode { MDString("lin-lang") }
         let root_str = context.metadata_string("lin-lang");
         let root = context.metadata_node(&[root_str.into()]);
-        // Header type node: MDNode { MDString("linarray_hdr"), root_node, i64(0) }
+        // Type node: MDNode { MDString(name), root_node, i64(0) }
         let mk_type = |name: &str| {
             let s = context.metadata_string(name);
             context.metadata_node(&[s.into(), root.into(), zero.into()])
         };
-        let hdr_type  = mk_type("linarray_hdr");
-        let f64_type  = mk_type("linarray_f64");
-        let i64_type  = mk_type("linarray_i64");
-        let i32_type  = mk_type("linarray_i32");
-        let bool_type = mk_type("linarray_bool");
         // Access tags: MDNode { base_type, access_type, offset }
         let mk_tag = |ty: MetadataValue<'ctx>| {
             context.metadata_node(&[ty.into(), ty.into(), zero.into()])
@@ -93,11 +135,8 @@ impl<'ctx> TbaaNodes<'ctx> {
         let kind_id = context.get_kind_id("tbaa");
         TbaaNodes {
             kind_id,
-            hdr:       mk_tag(hdr_type),
-            f64_elem:  mk_tag(f64_type),
-            i64_elem:  mk_tag(i64_type),
-            i32_elem:  mk_tag(i32_type),
-            bool_elem: mk_tag(bool_type),
+            hdr: mk_tag(mk_type("linarray_hdr")),
+            elem: ElemClass::ALL.map(|c| mk_tag(mk_type(c.name()))),
         }
     }
 }
@@ -388,17 +427,20 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// The TBAA tag for an element of `elem_ty`, `None` for a type with no flat element class.
+    fn tbaa_elem_tag(&self, elem_ty: &lin_check::types::Type) -> Option<MetadataValue<'ctx>> {
+        let class = ElemClass::of(elem_ty);
+        debug_assert!(
+            class.is_some() || !Self::is_flat_scalar(elem_ty),
+            "flat scalar {elem_ty:?} has no TBAA element class"
+        );
+        class.map(|c| self.tbaa.elem[c as usize])
+    }
+
     /// Attach the TBAA element access tag to a load or store instruction value.
     /// Use on: element loads/stores through the data pointer (`flat_data + i*stride`).
     pub(crate) fn tbaa_tag_elem(&self, instr: BasicValueEnum<'ctx>, elem_ty: &lin_check::types::Type) {
-        let tag = match elem_ty {
-            lin_check::types::Type::Float64 => self.tbaa.f64_elem,
-            lin_check::types::Type::Int64   => self.tbaa.i64_elem,
-            lin_check::types::Type::Int32   => self.tbaa.i32_elem,
-            lin_check::types::Type::Bool    => self.tbaa.bool_elem,
-            _ => return,
-        };
-        if let Some(iv) = instr.as_instruction_value() {
+        if let (Some(tag), Some(iv)) = (self.tbaa_elem_tag(elem_ty), instr.as_instruction_value()) {
             let _ = iv.set_metadata(tag, self.tbaa.kind_id);
         }
     }
@@ -410,14 +452,9 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Attach TBAA element tag to an `InstructionValue` store (for `flat_array_set`).
     pub(crate) fn tbaa_tag_elem_instr(&self, iv: inkwell::values::InstructionValue<'ctx>, elem_ty: &lin_check::types::Type) {
-        let tag = match elem_ty {
-            lin_check::types::Type::Float64 => self.tbaa.f64_elem,
-            lin_check::types::Type::Int64   => self.tbaa.i64_elem,
-            lin_check::types::Type::Int32   => self.tbaa.i32_elem,
-            lin_check::types::Type::Bool    => self.tbaa.bool_elem,
-            _ => return,
-        };
-        let _ = iv.set_metadata(tag, self.tbaa.kind_id);
+        if let Some(tag) = self.tbaa_elem_tag(elem_ty) {
+            let _ = iv.set_metadata(tag, self.tbaa.kind_id);
+        }
     }
 
     /// Initialise DWARF debug info for the main module (no-op unless `--debug`). Must be called
@@ -780,14 +817,16 @@ impl<'ctx> Codegen<'ctx> {
             .map_err(|e| e.to_string())
     }
 
-    /// The flat array a module-level `val` is initialised with is non-null, 8-aligned and has a full 32-byte
-    /// header (`len` at +8, `data` at +24), and nothing frees it: the `val` keeps its reference for the whole
-    /// program (`lin_global_root` pins it). Said on the call that produced the value, `dereferenceable` is
-    /// true for the caller's whole body, so a header load in a conditional arm of a loop is safe to speculate
-    /// and LICM hoists it out of any loop that cannot write the header (a resize is a call that may write
-    /// memory, which blocks the hoist through ordinary alias analysis). It is a call-site fact, not an
-    /// attribute of the allocator, which would also cover arrays that do get freed.
-    fn mark_global_array_init_call(&self, arr: BasicValueEnum<'ctx>) {
+    /// A freshly allocated flat array is non-null, 8-aligned and has a full 32-byte header (`len` at +8,
+    /// `data` at +24). Said on the call that produced the value, `dereferenceable` is true wherever the
+    /// array is accessed: it stays live (a module-level `val` is pinned by `lin_global_root`, a local is
+    /// released only after its last use), so a header load in a conditional arm of a loop is safe to
+    /// speculate. LICM then hoists the `len` and `data` loads out of any loop that cannot write the
+    /// header (a resize is a call that may write memory, which blocks the hoist through ordinary alias
+    /// analysis), which in turn lets IRCE drop the per-iteration bounds checks and the loop vectorise.
+    /// It is a call-site fact, not an attribute of the allocator, which would also cover arrays that
+    /// arrive from elsewhere.
+    pub(crate) fn mark_flat_array_alloc_call(&self, arr: BasicValueEnum<'ctx>) {
         use inkwell::values::CallSiteValue;
         let Some(inst) = arr.as_instruction_value() else { return };
         let Ok(call) = CallSiteValue::try_from(inst) else { return };
@@ -3644,6 +3683,7 @@ impl<'ctx> Codegen<'ctx> {
                                     &format!("lin_flat_array_alloc_{}", suffix),
                                     ptr_ty.fn_type(&[i64_ty.into()], false));
                                 let arr_v = self.builder.call(alloc_fn, &[cap.into()], "ir_farr").try_as_basic_value().unwrap_basic();
+                                self.mark_flat_array_alloc_call(arr_v);
                                 let flat_concat_fn = if !spreads.is_empty() {
                                     Some(self.get_or_declare_fn(
                                         &format!("lin_flat_array_concat_into_{}", suffix),
@@ -4171,7 +4211,7 @@ impl<'ctx> Codegen<'ctx> {
                                 // With no old-value load the global may be folded away entirely; record the value in
                                 // the runtime so it stays reachable for the program's lifetime.
                                 if first_store && v.is_pointer_value() && matches!(ty, Type::Array(e) if Self::is_flat_scalar(e)) {
-                                    self.mark_global_array_init_call(v);
+                                    self.mark_flat_array_alloc_call(v);
                                 }
                                 if first_store && v.is_pointer_value() && (Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty)) {
                                     let root_fn = self.get_or_declare_fn("lin_global_root", self.context.void_type().fn_type(&[ptr_ty.into()], false));
@@ -5165,5 +5205,30 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         (cases.len() >= 3).then_some((cases, visited))
+    }
+}
+
+#[cfg(test)]
+mod tbaa_tests {
+    use super::*;
+    use lin_check::types::Type;
+
+    #[test]
+    fn every_flat_scalar_has_an_element_class() {
+        for ty in [
+            Type::Int8, Type::UInt8, Type::Int16, Type::UInt16, Type::Int32, Type::UInt32,
+            Type::Int64, Type::UInt64, Type::Float32, Type::Float64,
+        ] {
+            assert!(Codegen::is_flat_scalar(&ty));
+            assert!(ElemClass::of(&ty).is_some(), "{ty:?} has no TBAA element class");
+        }
+    }
+
+    #[test]
+    fn element_classes_follow_storage_width_and_kind() {
+        assert_eq!(ElemClass::of(&Type::Int32), ElemClass::of(&Type::UInt32));
+        assert_ne!(ElemClass::of(&Type::Int32), ElemClass::of(&Type::Float32));
+        assert_ne!(ElemClass::of(&Type::Int64), ElemClass::of(&Type::Float64));
+        assert_eq!(ElemClass::of(&Type::String), None);
     }
 }
