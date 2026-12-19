@@ -1442,6 +1442,20 @@ fn anon_layout_needs_spec(anon_param_ty: &Type, concrete_ty: &Type) -> bool {
     true
 }
 
+fn std_import_names(stmts: &[TypedStmt]) -> HashMap<usize, String> {
+    let mut out = HashMap::new();
+    for st in stmts {
+        if let TypedStmt::Import { path, bindings, .. } = st {
+            if path.starts_with("std/") {
+                for b in bindings {
+                    out.insert(b.slot, b.name.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Standard-library functions that write through an argument (everything else in `std/` only reads).
 const STDLIB_MUTATORS: &[&str] = &["push", "set", "shuffleInPlace"];
 
@@ -1460,21 +1474,46 @@ fn anon_share_layouts(
         return Some(layouts);
     }
     let af = &state.anon_fns[&fn_slot];
+    let origin = af.origin.clone();
     let TypedExpr::Function { params, body, .. } = &af.func else { return Some(layouts) };
+    let origin_std: HashMap<usize, String> = origin
+        .as_deref()
+        .and_then(|o| state.imports.get(o))
+        .map(|m| std_import_names(&m.statements))
+        .unwrap_or_default();
+    let by_std_name = |name: &str| {
+        if STDLIB_MUTATORS.contains(&name) { Callee::Mutating(name.to_string()) } else { Callee::ReadOnly }
+    };
     let classify = |func: &TypedExpr| -> Callee {
         let TypedExpr::LocalGet { slot, .. } = func else { return Callee::Unknown };
+        if origin.is_some() {
+            return origin_std.get(slot).map_or(Callee::Unknown, |n| by_std_name(n));
+        }
         if state.anon_fns.contains_key(&canonical_anon_slot(*slot, state)) {
             return Callee::Anon;
         }
         let slot = state.aliases.get(slot).copied().unwrap_or(*slot);
+        if let Some(n) = state.std_imports.get(&slot) {
+            return by_std_name(n);
+        }
         match state.generics.get(&slot).or_else(|| state.hof_fns.get(&slot)) {
-            Some(g) if g.origin.as_deref().is_some_and(|o| o.starts_with("std/")) => {
-                if STDLIB_MUTATORS.contains(&g.name.as_str()) { Callee::Mutating(g.name.clone()) } else { Callee::ReadOnly }
-            }
+            Some(g) if g.origin.as_deref().is_some_and(|o| o.starts_with("std/")) => by_std_name(&g.name),
             _ => Callee::Unknown,
         }
     };
-    match judge(params, body, &layouts, &classify) {
+    let anon_fn = |func: &TypedExpr| -> Option<TypedExpr> {
+        let TypedExpr::LocalGet { slot, .. } = func else { return None };
+        if let Some(origin) = origin.as_deref() {
+            return state.imports.get(origin).and_then(|m| {
+                m.statements.iter().find_map(|st| match st {
+                    TypedStmt::Val { slot: s, value: v @ TypedExpr::Function { .. }, .. } if s == slot => Some(v.clone()),
+                    _ => None,
+                })
+            });
+        }
+        state.anon_fns.get(&canonical_anon_slot(*slot, state)).map(|a| a.func.clone())
+    };
+    match judge(params, body, &layouts, &classify, &anon_fn) {
         Verdict::Share => Some(layouts),
         Verdict::Copy => Some(Vec::new()),
         Verdict::Reject(r) => {
@@ -1901,6 +1940,7 @@ fn monomorphize_inner(
         no_capture_fn_slots,
         anon_fns,
         anon_specs: HashMap::new(),
+        std_imports: std_import_names(&module.statements),
         anon_worklist: Vec::new(),
         anon_per_fn_count: HashMap::new(),
         in_anon_spec: false,
@@ -3116,6 +3156,8 @@ struct MonoState<'a> {
     anon_fns: HashMap<usize, AnonFn>,
     /// Deduped anon-layout specializations, keyed by (fn_slot, per-param concrete-type-string).
     anon_specs: HashMap<AnonLayoutKey, AnonSpecInfo>,
+    /// Slot -> exported name of every standard-library function this module imports.
+    std_imports: HashMap<usize, String>,
     /// Anon-layout spec keys awaiting materialization.
     anon_worklist: Vec<AnonLayoutKey>,
     /// Per-anon-fn specialization count (shares the same SPECIALIZATION_BUDGET).

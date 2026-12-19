@@ -68,6 +68,19 @@ enum Kind {
     Exact,
     /// Derived from a parameter, declared `.0` but really `.1` at the caller, reached through `.2`.
     View(Type, Type, String),
+    /// A record literal built here whose fields hold parameter-derived values.
+    Cell(Vec<(String, Kind)>),
+    /// An array literal built here whose elements hold parameter-derived values.
+    Elems(Box<Kind>),
+}
+
+fn contains_view(k: &Kind) -> bool {
+    match k {
+        Kind::View(..) => true,
+        Kind::Cell(fs) => fs.iter().any(|(_, k)| contains_view(k)),
+        Kind::Elems(k) => contains_view(k),
+        _ => false,
+    }
 }
 
 /// True when a value of this type can be written through (a record, array, map, ...), as opposed to
@@ -133,6 +146,9 @@ fn pattern_slots(p: &TypedPattern, out: &mut Vec<usize>) {
 
 struct Walker<'a> {
     classify: &'a dyn Fn(&TypedExpr) -> Callee,
+    /// The definition of a callee that has an anonymous record parameter, when known.
+    anon_fn: &'a dyn Fn(&TypedExpr) -> Option<TypedExpr>,
+    depth: usize,
     env: HashMap<usize, Kind>,
     param: String,
     reject: Option<Reject>,
@@ -149,12 +165,13 @@ impl Walker<'_> {
         match (a, b) {
             (Kind::Plain, k) | (k, Kind::Plain) => k,
             (v @ Kind::View(..), _) | (_, v @ Kind::View(..)) => v,
+            (c @ (Kind::Cell(..) | Kind::Elems(..)), _) | (_, c @ (Kind::Cell(..) | Kind::Elems(..))) => c,
             (Kind::Exact, Kind::Exact) => Kind::Exact,
         }
     }
 
     fn escape(&mut self, k: &Kind) {
-        if matches!(k, Kind::View(..)) {
+        if contains_view(k) {
             self.escaped = true;
         }
     }
@@ -167,6 +184,19 @@ impl Walker<'_> {
         match k {
             Kind::Plain => Kind::Plain,
             Kind::Exact => Self::norm(Kind::Exact, result_ty),
+            Kind::Cell(fs) => match sel {
+                Some(f) => match fs.iter().find(|(k, _)| k == f) {
+                    Some((_, k)) => Self::norm(k.clone(), result_ty),
+                    None => Kind::Plain,
+                },
+                None => {
+                    if fs.iter().any(|(_, k)| contains_view(k)) {
+                        self.opaque = true;
+                    }
+                    Kind::Plain
+                }
+            },
+            Kind::Elems(k) => Self::norm(*k, result_ty),
             Kind::View(p, l, path) => {
                 let (pf, lf, seg) = match (&p, &l, sel) {
                     (Type::Object { fields: pf, .. }, Type::Object { fields: lf, .. }, Some(f)) => {
@@ -198,7 +228,7 @@ impl Walker<'_> {
 
     fn set_slot(&mut self, k: &Kind, sel: Option<&str>, span: Span) {
         match k {
-            Kind::Plain => {}
+            Kind::Plain | Kind::Cell(_) | Kind::Elems(_) => {}
             Kind::Exact => {
                 self.may_write = true;
                 self.any_write = true;
@@ -235,6 +265,34 @@ impl Walker<'_> {
                 }
             }
         }
+    }
+
+    /// Whether the function called through `func` may write through its `idx`th argument, when
+    /// that function is known and shallow enough to look into; otherwise it is assumed to.
+    fn arg_written(&self, func: &TypedExpr, idx: usize) -> bool {
+        if self.depth >= 3 {
+            return true;
+        }
+        let Some(TypedExpr::Function { params, body, .. }) = (self.anon_fn)(func) else { return true };
+        let Some(p) = params.get(idx) else { return true };
+        let mut env = HashMap::new();
+        env.insert(p.slot, Kind::Exact);
+        let mut w = Walker {
+            classify: self.classify,
+            anon_fn: self.anon_fn,
+            depth: self.depth + 1,
+            env,
+            param: String::new(),
+            reject: None,
+            escaped: false,
+            opaque: false,
+            may_write: false,
+            any_write: false,
+            any_index_set: false,
+        };
+        let top = w.eval(&body);
+        w.escape(&top);
+        w.may_write || w.any_write || w.opaque || w.any_index_set
     }
 
     fn eval(&mut self, e: &TypedExpr) -> Kind {
@@ -306,8 +364,19 @@ impl Walker<'_> {
                     // declares (so the callee's writes fit) or copied into it.
                     let callee = if matches!(param_tys.get(i), Some(Type::Object { .. })) { Callee::Anon } else { callee.clone() };
                     match (&k, &callee) {
+                        (Kind::Cell(_) | Kind::Elems(_), _) => {
+                            if contains_view(&k) {
+                                self.opaque = true;
+                            }
+                            self.may_write = true;
+                        }
                         (Kind::Plain, _) | (_, Callee::ReadOnly) => {}
-                        (Kind::Exact, _) | (_, Callee::Anon) => self.may_write = true,
+                        (_, Callee::Anon) => {
+                            if self.arg_written(func, i) {
+                                self.may_write = true;
+                            }
+                        }
+                        (Kind::Exact, _) => self.may_write = true,
                         (Kind::View(p, l, path), Callee::Mutating(name)) => {
                             self.any_write = true;
                             if self.reject.is_none() {
@@ -359,11 +428,13 @@ impl Walker<'_> {
                                 self.env.insert(*s, Kind::Exact);
                             }
                         }
-                        Kind::View(..) => {
-                            self.opaque = true;
-                            self.escaped = true;
-                        }
                         Kind::Plain => {}
+                        other => {
+                            if contains_view(other) {
+                                self.opaque = true;
+                                self.escaped = true;
+                            }
+                        }
                     }
                     if let Some(g) = &arm.guard {
                         let kg = self.eval(g);
@@ -407,26 +478,59 @@ impl Walker<'_> {
                 Kind::Plain
             }
             TypedExpr::MakeObject { fields, spreads, computed_fields, .. } => {
-                self.eval_all(fields.iter().map(|(_, v)| v));
+                let mut cell: Vec<(String, Kind)> = Vec::new();
+                let mut entry = |cell: &mut Vec<(String, Kind)>, k: String, kind: Kind| {
+                    cell.retain(|(n, _)| *n != k);
+                    if !matches!(kind, Kind::Plain) {
+                        cell.push((k, kind));
+                    }
+                };
+                for (k, v) in fields {
+                    let kind = self.eval(v);
+                    entry(&mut cell, k.clone(), kind);
+                }
                 for sp in spreads {
-                    let k = self.eval(sp);
-                    // A spread copies the fields, not the record: only a container field the caller
-                    // types differently (beyond extra fields) stays reachable through the copy.
-                    if let Kind::View(p, l, _) = &k {
-                        if hides_unsafe(p, l) {
-                            self.escaped = true;
+                    let kind = self.eval(sp);
+                    let own = match sp.ty() {
+                        Type::Object { fields, .. } => fields,
+                        _ => Default::default(),
+                    };
+                    match &kind {
+                        Kind::View(..) => {
+                            for (f, ft) in &own {
+                                let fk = self.project(kind.clone(), Some(f), ft);
+                                entry(&mut cell, f.clone(), fk);
+                            }
                         }
+                        Kind::Exact => {
+                            for (f, ft) in &own {
+                                entry(&mut cell, f.clone(), Self::norm(Kind::Exact, ft));
+                            }
+                        }
+                        Kind::Cell(fs) => {
+                            for (f, fk) in fs {
+                                entry(&mut cell, f.clone(), fk.clone());
+                            }
+                        }
+                        Kind::Elems(_) | Kind::Plain => {}
                     }
                 }
                 for (k, v) in computed_fields {
                     self.eval_all([k, v]);
                 }
-                Kind::Plain
+                if cell.is_empty() { Kind::Plain } else { Kind::Cell(cell) }
             }
             TypedExpr::MakeArray { elements, spreads, .. } => {
-                self.eval_all(elements.iter());
-                self.eval_all(spreads.iter().map(|(_, s)| s));
-                Kind::Plain
+                let mut elem = Kind::Plain;
+                for e in elements {
+                    let k = self.eval(e);
+                    elem = Self::merge(elem, k);
+                }
+                for (_, sp) in spreads {
+                    let k = self.eval(sp);
+                    self.escape(&k);
+                }
+                if matches!(elem, Kind::Plain) { Kind::Plain } else { Kind::Elems(Box::new(elem)) }
             }
             TypedExpr::StringInterp { parts, .. } => {
                 for p in parts {
@@ -451,14 +555,16 @@ impl Walker<'_> {
             TypedStmt::Var { slot, value, .. } => {
                 let k = self.eval(value);
                 match k {
-                    Kind::View(..) => {
-                        self.escaped = true;
-                        self.opaque = true;
-                    }
                     Kind::Exact => {
                         self.env.insert(*slot, Kind::Exact);
                     }
                     Kind::Plain => {}
+                    other => {
+                        if contains_view(&other) {
+                            self.escaped = true;
+                            self.opaque = true;
+                        }
+                    }
                 }
             }
             TypedStmt::Destructure { value, obj_ty, fields, rest, .. } => {
@@ -470,7 +576,7 @@ impl Walker<'_> {
                         self.env.insert(*slot, fk);
                     }
                 }
-                if rest.is_some() && matches!(k, Kind::View(..)) {
+                if rest.is_some() && contains_view(&k) {
                     self.escaped = true;
                     self.opaque = true;
                 }
@@ -483,7 +589,7 @@ impl Walker<'_> {
                         self.env.insert(*slot, ek);
                     }
                 }
-                if rest.is_some() && matches!(k, Kind::View(..)) {
+                if rest.is_some() && contains_view(&k) {
                     self.escaped = true;
                     self.opaque = true;
                 }
@@ -499,7 +605,13 @@ impl Walker<'_> {
 
 /// Decide whether `body` (of a function with `params`) may share each caller record in `layouts`
 /// (`(param index, the caller's record type)`) under the declared parameter types.
-pub fn judge(params: &[TypedParam], body: &TypedExpr, layouts: &[(usize, Type)], classify: &dyn Fn(&TypedExpr) -> Callee) -> Verdict {
+pub fn judge(
+    params: &[TypedParam],
+    body: &TypedExpr,
+    layouts: &[(usize, Type)],
+    classify: &dyn Fn(&TypedExpr) -> Callee,
+    anon_fn: &dyn Fn(&TypedExpr) -> Option<TypedExpr>,
+) -> Verdict {
     let mut env: HashMap<usize, Kind> = HashMap::new();
     let mut any_view = false;
     let mut name = String::new();
@@ -520,7 +632,7 @@ pub fn judge(params: &[TypedParam], body: &TypedExpr, layouts: &[(usize, Type)],
     if !any_view {
         return Verdict::Share;
     }
-    let mut w = Walker { classify, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false };
+    let mut w = Walker { classify, anon_fn, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false };
     let top = w.eval(body);
     w.escape(&top);
     if let Some(r) = w.reject {
