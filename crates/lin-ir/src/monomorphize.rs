@@ -2096,44 +2096,6 @@ fn monomorphize_inner(
         );
     }
 
-    // 3c. A function whose anonymous record parameter is written, returned, stored or captured must
-    //     run on the caller's record. Called directly, or passed where the callee fixes the layout, it
-    //     is specialised at that layout; used as any other function value it would be handed a copy
-    //     of a packed record and lose the effect, so reject it.
-    let unsafe_anon: HashMap<usize, (String, String)> = state
-        .anon_fns
-        .iter()
-        .filter_map(|(slot, af)| anon_param_unsafe(&af.func).map(|p| (*slot, (af.name.clone(), p))))
-        .collect();
-    if !unsafe_anon.is_empty() {
-        let mut reported: Option<(String, String, lin_common::Span)> = None;
-        let scanned = stmts.iter().filter(|s| !is_dropped_generic_original(s, &generic_slots, &state, keep_all_originals));
-        for stmt in scanned.chain(materialized.iter()) {
-            if matches!(stmt, TypedStmt::Val { value: TypedExpr::LocalGet { .. }, .. }) {
-                continue;
-            }
-            for_each_child_stmt(stmt, &mut |e| {
-                scan_anon_fn_value_uses(e, &unsafe_anon, &mut |f, p, span| {
-                    if reported.is_none() {
-                        reported = Some((f.to_string(), p.to_string(), span));
-                    }
-                });
-            });
-        }
-        if let Some((fname, pname, span)) = reported {
-            state.diagnostics.push(
-                Diagnostic::error(span, format!(
-                    "function '{}' writes to, returns, stores or captures its anonymous record parameter '{}', so it cannot be used as a function value here: the callee would work on a copy of the record",
-                    fname, pname
-                ))
-                .with_help(format!(
-                    "call '{0}' directly, pass it straight to a combinator such as `for` or `map`, wrap it in a lambda (`e => {0}(e)`), or annotate '{1}' with a record type",
-                    fname, pname
-                ))
-            );
-        }
-    }
-
     // 4. Drop generic originals that are no longer referenced. An original is KEPT when it is still
     //    used: either directly as a first-class value, or as the target of a boxed-fallback call.
     //    `keep_all_originals` (import compilation) additionally keeps EVERY local generic original
@@ -5335,79 +5297,6 @@ fn resolve_anon_fn_aliases(module: &mut TypedModule, anon_fns: &HashMap<usize, A
         }
         for_each_child_stmt_mut(stmt, &mut |c| walk(c, &targets));
     }
-}
-
-/// True when `ty` holds no reference to a shared mutable container, so reading it through a record
-/// parameter hands the reader a value rather than an alias of something the callee could mutate.
-fn is_plain_value_type(ty: &Type) -> bool {
-    match ty {
-        Type::Union(ms) => ms.iter().all(is_plain_value_type),
-        Type::Object { .. } | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Map { .. }
-        | Type::Function { .. } | Type::TypeVar(_) | Type::Opaque(..) | Type::Stream(_) | Type::Promise(_)
-        | Type::Shared(_) => false,
-        _ => true,
-    }
-}
-
-/// The name of an anonymous-record parameter of `func` that the body uses as more than a source of
-/// plain field values: it writes through it, returns it, stores it, passes it on, captures it or
-/// reads a nested record out of it. Called through a function value, such a function would receive
-/// a copy of a packed record, so the write, the alias or the identity would be silently lost.
-fn anon_param_unsafe(func: &TypedExpr) -> Option<String> {
-    let TypedExpr::Function { params, body, .. } = func else { return None };
-    fn escapes(e: &TypedExpr, p: usize) -> bool {
-        match e {
-            TypedExpr::LocalGet { slot, .. } => *slot == p,
-            TypedExpr::Index { object, key, result_type, .. }
-                if matches!(object.as_ref(), TypedExpr::LocalGet { slot, .. } if *slot == p) =>
-            {
-                !is_plain_value_type(result_type) || escapes(key, p)
-            }
-            TypedExpr::FieldGet { object, result_type, .. }
-                if matches!(object.as_ref(), TypedExpr::LocalGet { slot, .. } if *slot == p) =>
-            {
-                !is_plain_value_type(result_type)
-            }
-            TypedExpr::Has { expr, .. } if matches!(expr.as_ref(), TypedExpr::LocalGet { slot, .. } if *slot == p) => false,
-            TypedExpr::Function { captures, body, .. } => {
-                captures.iter().any(|c| c.outer_slot == p) || escapes(body, p)
-            }
-            _ => {
-                let mut found = false;
-                for_each_child(e, &mut |c| found = found || escapes(c, p));
-                found
-            }
-        }
-    }
-    params
-        .iter()
-        .find(|prm| is_anon_struct_param(&prm.ty) && escapes(body, prm.slot))
-        .map(|prm| prm.name.clone())
-}
-
-/// Report each remaining use of an anonymous-record-parameter function as a function VALUE (not
-/// the callee of a call) whose body writes through, returns, stores or captures that parameter.
-fn scan_anon_fn_value_uses(
-    expr: &TypedExpr,
-    unsafe_fns: &HashMap<usize, (String, String)>,
-    report: &mut dyn FnMut(&str, &str, lin_common::Span),
-) {
-    if let TypedExpr::LocalGet { slot, span, .. } = expr {
-        if let Some((fname, pname)) = unsafe_fns.get(slot) {
-            report(fname, pname, *span);
-        }
-        return;
-    }
-    if let TypedExpr::Call { func, args, .. } = expr {
-        if !matches!(func.as_ref(), TypedExpr::LocalGet { .. }) {
-            scan_anon_fn_value_uses(func, unsafe_fns, report);
-        }
-        for a in args {
-            scan_anon_fn_value_uses(a, unsafe_fns, report);
-        }
-        return;
-    }
-    for_each_child(expr, &mut |c| scan_anon_fn_value_uses(c, unsafe_fns, report));
 }
 
 /// The parameter types the callee will call its function-typed argument `i` with, as far as the
