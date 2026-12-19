@@ -69,7 +69,7 @@ val s = suite("std/fs", [
     rmQuietly("/tmp/lin_test_fs_shape.${pid()}.txt")
     rmQuietly(tf)
     rmQuietly(td)
-    results
+    return results
   ),
 
   test("String[] | Error wrappers return a real String array and an Error on failure", () =>
@@ -81,12 +81,12 @@ val s = suite("std/fs", [
       expect(firstOf(glob("/nonexistent/lin/shape/*.txt"))).toBe("EMPTY")
     ]
     rmQuietly("/tmp/lin_test_fs_shape_lines.${pid()}.txt")
-    results
+    return results
   ),
 
   test("ls and glob return typed String arrays on success", () =>
     val dir = tempDir()
-    match dir
+    return match dir
       is Error => [expect(false).toBe(true)]
       else =>
         "${dir}/a.md".writeFile("1")
@@ -106,14 +106,14 @@ val s = suite("std/fs", [
       expect(byteSum(readFileBytes("/nonexistent/lin/shape.bin"))).toBe(-1)
     ]
     rmQuietly("/tmp/lin_test_fs_shape.${pid()}.bin")
-    results
+    return results
   ),
 
   test("Null | Error wrappers return null on success and an Error on failure", () =>
     val dir = "/tmp/lin_test_fs_shape_dir.${pid()}"
     dir.rm({ "recursive": true })
     val file = "${dir}/f.txt"
-    [
+    return [
       expect(nullOrError(mkdir(dir, null))).toBe("null"),
       expect(nullOrError(mkdir("/nonexistent/lin/a/b", null))).toBe("error"),
       expect(nullOrError(writeFile(file, "x"))).toBe("null"),
@@ -140,14 +140,14 @@ val s = suite("std/fs", [
   test("writeFile then readFile round-trips", () =>
     tmpRead.writeFile("hello lin")
     val content = tmpRead.readFile()
-    [
+    return [
       expect(content).toBe("hello lin")
     ]
   ),
 
   test("readFile missing path returns error", () =>
     val result = "/nonexistent/path/does/not/exist.txt".readFile()
-    [
+    return [
       expect(result["type"]).toBe("error")
     ]
   ),
@@ -157,7 +157,7 @@ val s = suite("std/fs", [
     val before = tmpExists.exists()
     tmpExists.writeFile("x")
     val after = tmpExists.exists()
-    [
+    return [
       expect(before).toBe(false),
       expect(after).toBe(true)
     ]
@@ -167,7 +167,7 @@ val s = suite("std/fs", [
     tmpAppend.writeFile("line1\n")
     tmpAppend.appendFile("line2\n")
     val content = tmpAppend.readFile()
-    [
+    return [
       expect(content).toBe("line1\nline2\n")
     ]
   ),
@@ -175,14 +175,14 @@ val s = suite("std/fs", [
   test("readLines splits on newlines", () =>
     tmpRead.writeFile("alpha\nbeta\ngamma")
     val lines = tmpRead.readLines()
-    [
+    return [
       expect(lines.length()).toBe(3)
     ]
   ),
 
   test("readLines returns error for missing file", () =>
     val result = "/nonexistent/path/that/does/not/exist.txt".readLines()
-    [
+    return [
       expect(result["type"]).toBe("error")
     ]
   ),
@@ -191,7 +191,7 @@ val s = suite("std/fs", [
     val data = { "name": "lin", "version": 1 }
     tmpJson.writeJson(data, {})
     val loaded = tmpJson.readJson()
-    [
+    return [
       expect(loaded["name"]).toBe("lin")
     ]
   ),
@@ -200,7 +200,7 @@ val s = suite("std/fs", [
     val data = { "name": "lin" }
     tmpJson.writeJson(data, {})
     val content = tmpJson.readFile()
-    [
+    return [
       expect(tmpJson.isFile()).toBe(true)
     ]
   ),
@@ -209,7 +209,7 @@ val s = suite("std/fs", [
     val data = { "name": "lin", "version": 1 }
     tmpJson.writeJson(data, { "compact": true })
     val content = tmpJson.readFile()
-    [
+    return [
       expect(content).toBe("{\"name\":\"lin\",\"version\":1}")
     ]
   ),
@@ -220,7 +220,7 @@ val s = suite("std/fs", [
     val before = tmpIsFile.isFile()
     tmpIsFile.writeFile("hello")
     val after = tmpIsFile.isFile()
-    [
+    return [
       expect(before).toBe(false),
       expect(after).toBe(true)
     ]
@@ -228,7 +228,7 @@ val s = suite("std/fs", [
 
   test("isDir returns true for temp dir, false for file", () =>
     tmpRead.writeFile("x")
-    [
+    return [
       expect("/tmp".isDir()).toBe(true),
       expect(tmpRead.isDir()).toBe(false)
     ]
@@ -237,7 +237,7 @@ val s = suite("std/fs", [
   test("stat returns metadata for existing file", () =>
     tmpStat.writeFile("hello lin")
     val s = tmpStat.stat()
-    [
+    return [
       expect(s["size"]).toBe(9),
       expect(s["isFile"]).toBe(true),
       expect(s["isDir"]).toBe(false)
@@ -246,7 +246,7 @@ val s = suite("std/fs", [
 
   test("stat returns error for missing path", () =>
     val s = "/nonexistent/path/that/does/not/exist.txt".stat()
-    [
+    return [
       expect(s["type"]).toBe("error")
     ]
   ),
@@ -255,7 +255,7 @@ val s = suite("std/fs", [
     tmpStat.writeFile("hello")
     val s = tmpStat.stat()
     val mode = s["mode"]
-    [
+    return [
       expect(mode != null).toBe(true)
     ]
   ),
@@ -263,7 +263,7 @@ val s = suite("std/fs", [
   test("mkdir creates directory", () =>
     val mkdirPath = "/tmp/lin_test_fs_mkdir_once.${pid()}"
     mkdirPath.mkdir({})
-    [
+    return [
       expect(mkdirPath.isDir()).toBe(true)
     ]
   ),
@@ -271,7 +271,7 @@ val s = suite("std/fs", [
   test("mkdir with parents option creates nested directories", () =>
     val nested = "/tmp/lin_test_fs_mkdirall.${pid()}/a/b"
     nested.mkdir({ "parents": true })
-    [
+    return [
       expect(nested.isDir()).toBe(true)
     ]
   ),
@@ -282,14 +282,14 @@ val s = suite("std/fs", [
     "/tmp/lin_test_fs_listdir.${pid()}/x.txt".writeFile("x")
     "/tmp/lin_test_fs_listdir.${pid()}/y.txt".writeFile("y")
     val entries = listTmpDir.ls({})
-    [
+    return [
       expect(entries.length()).toBe(2)
     ]
   ),
 
   test("ls returns error for missing directory", () =>
     val result = "/nonexistent/path/that/does/not/exist".ls({})
-    [
+    return [
       expect(result["type"]).toBe("error")
     ]
   ),
@@ -301,7 +301,7 @@ val s = suite("std/fs", [
     "/tmp/lin_test_fs_ls_recursive.${pid()}/a.txt".writeFile("a")
     "/tmp/lin_test_fs_ls_recursive.${pid()}/sub/b.txt".writeFile("b")
     val entries = recDir.ls({ "recursive": true })
-    [
+    return [
       expect(entries.length() >= 3).toBe(true)
     ]
   ),
@@ -311,7 +311,7 @@ val s = suite("std/fs", [
     val before = tmpRename.exists()
     tmpRename.rm({})
     val after = tmpRename.exists()
-    [
+    return [
       expect(before).toBe(true),
       expect(after).toBe(false)
     ]
@@ -319,7 +319,7 @@ val s = suite("std/fs", [
 
   test("rm returns error for missing file", () =>
     val result = "/nonexistent/path/that/does/not/exist.txt".rm({})
-    [
+    return [
       expect(result["type"]).toBe("error")
     ]
   ),
@@ -329,7 +329,7 @@ val s = suite("std/fs", [
     rmDir.mkdir({ "parents": true })
     "/tmp/lin_test_fs_rm_recursive.${pid()}/file.txt".writeFile("x")
     rmDir.rm({ "recursive": true })
-    [
+    return [
       expect(rmDir.exists()).toBe(false)
     ]
   ),
@@ -337,7 +337,7 @@ val s = suite("std/fs", [
   test("mv moves a file", () =>
     tmpRename.writeFile("hello rename")
     tmpRename.mv(tmpRenameDst)
-    [
+    return [
       expect(tmpRename.exists()).toBe(false),
       expect(tmpRenameDst.exists()).toBe(true),
       expect(tmpRenameDst.readFile()).toBe("hello rename")
@@ -350,7 +350,7 @@ val s = suite("std/fs", [
     cpSrc.writeFile("copy me")
     cpDst.rm({})
     cpSrc.cp(cpDst)
-    [
+    return [
       expect(cpSrc.exists()).toBe(true),
       expect(cpDst.exists()).toBe(true),
       expect(cpDst.readFile()).toBe("copy me")
@@ -361,7 +361,7 @@ val s = suite("std/fs", [
     val byteFile = "/tmp/lin_test_fs_bytes.${pid()}.bin"
     // readFileBytes returns a packed UInt8[] byte buffer (§35.1), or an Error.
     val bytesIn = tmpRead.readFileBytes()
-    match bytesIn
+    return match bytesIn
       is Error => [expect(false).toBe(true)]
       else =>
         byteFile.writeFileBytes(bytesIn)
@@ -379,7 +379,7 @@ val s = suite("std/fs", [
     val linesFile = "/tmp/lin_test_fs_lines_rt.${pid()}.txt"
     linesFile.writeLines(["foo", "bar", "baz"])
     val result = linesFile.readLines()
-    [
+    return [
       expect(result.length()).toBe(3)
     ]
   ),
@@ -389,7 +389,7 @@ val s = suite("std/fs", [
   // `String | Error` union to a plain String, doing all work + cleanup in the `else` arm.
   test("glob matches *.txt in a sandbox dir", () =>
     val dir = tempDir()
-    match dir
+    return match dir
       is Error => [expect(false).toBe(true)]
       else =>
         "${dir}/a.txt".writeFile("a")
@@ -404,7 +404,7 @@ val s = suite("std/fs", [
 
   test("glob ** matches recursively", () =>
     val dir = tempDir()
-    match dir
+    return match dir
       is Error => [expect(false).toBe(true)]
       else =>
         "${dir}/sub".mkdir({ "parents": true })
@@ -419,21 +419,21 @@ val s = suite("std/fs", [
 
   test("glob no-match returns empty array, not error", () =>
     val matches = glob("/tmp/lin_test_fs_glob_nomatch_dir.${pid()}/*.zzz")
-    [
+    return [
       expect(matches.length()).toBe(0)
     ]
   ),
 
   test("glob malformed pattern returns error", () =>
     val result = glob("/tmp/[")
-    [
+    return [
       expect(result["type"]).toBe("error")
     ]
   ),
 
   test("symlink + readlink + isSymlink round-trip", () =>
     val dir = tempDir()
-    match dir
+    return match dir
       is Error => [expect(false).toBe(true)]
       else =>
         "${dir}/target.txt".writeFile("contents")
@@ -458,7 +458,7 @@ val s = suite("std/fs", [
 
   test("readlink on a non-symlink returns error", () =>
     val dir = tempDir()
-    match dir
+    return match dir
       is Error => [expect(false).toBe(true)]
       else =>
         val f = "${dir}/regular.txt"
@@ -472,7 +472,7 @@ val s = suite("std/fs", [
 
   test("chmod sets mode reported by stat", () =>
     val dir = tempDir()
-    match dir
+    return match dir
       is Error => [expect(false).toBe(true)]
       else =>
         val f = "${dir}/run.sh"
@@ -492,7 +492,7 @@ val s = suite("std/fs", [
 
   test("lstat reports isSymlink true for a link, stat reports false", () =>
     val dir = tempDir()
-    match dir
+    return match dir
       is Error => [expect(false).toBe(true)]
       else =>
         "${dir}/real.txt".writeFile("x")
@@ -511,7 +511,7 @@ val s = suite("std/fs", [
 
   test("touch creates an empty file when absent", () =>
     val dir = tempDir()
-    match dir
+    return match dir
       is Error => [expect(false).toBe(true)]
       else =>
         val f = "${dir}/stamp"
@@ -529,14 +529,14 @@ val s = suite("std/fs", [
 
   test("touch returns error when parent dir is missing", () =>
     val result = "/tmp/lin_test_fs_no_such_parent_dir.${pid()}/file.txt".touch()
-    [
+    return [
       expect(result["type"]).toBe("error")
     ]
   ),
 
   test("realpath resolves .. and symlinks", () =>
     val dir = tempDir()
-    match dir
+    return match dir
       is Error => [expect(false).toBe(true)]
       else =>
         "${dir}/sub".mkdir({ "parents": true })
@@ -551,14 +551,14 @@ val s = suite("std/fs", [
 
   test("realpath returns error for a missing path", () =>
     val result = "/nonexistent/path/that/does/not/exist.txt".realpath()
-    [
+    return [
       expect(result["type"]).toBe("error")
     ]
   ),
 
   test("tempFile creates a unique 0600 file the caller deletes", () =>
     val path = tempFile({})
-    match path
+    return match path
       is Error => [expect(false).toBe(true)]
       else =>
         val created = path.isFile()
@@ -571,7 +571,7 @@ val s = suite("std/fs", [
 
   test("tempFile honours prefix and suffix", () =>
     val path = tempFile({ "prefix": "report-", "suffix": ".csv" })
-    match path
+    return match path
       is Error => [expect(false).toBe(true)]
       else =>
         val created = path.isFile()
@@ -583,7 +583,7 @@ val s = suite("std/fs", [
 
   test("tempDir creates a unique directory the caller deletes", () =>
     val dir = tempDir()
-    match dir
+    return match dir
       is Error => [expect(false).toBe(true)]
       else =>
         val created = dir.isDir()
@@ -598,9 +598,9 @@ val s = suite("std/fs", [
     // withTempFile returns the closure's result (here the path String) and deletes the file.
     val captured = withTempFile((tmp: String): String =>
       tmp.writeFile("scratch")
-      tmp
+      return tmp
     )
-    match captured
+    return match captured
       is Error => [expect(false).toBe(true)]
       else =>
         [
@@ -612,14 +612,14 @@ val s = suite("std/fs", [
   test("withTempFile cleans up even when fn returns an Error", () =>
     val pathCell = withTempFile((tmp: String): PathError =>
       tmp.writeFile("x")
-      {
+      return {
         "type": "error",
         "message": "boom",
         "path": tmp
       }
     )
     val leftover = toString(pathCell["path"])
-    [
+    return [
       expect(pathCell["type"]).toBe("error"),
       // cleanup runs before withTempFile returns, even on the Error path.
       expect(leftover.exists()).toBe(false)
@@ -629,9 +629,9 @@ val s = suite("std/fs", [
   test("withTempDir runs fn and removes the tree after", () =>
     val dirCell = withTempDir((dir: String): String =>
       "${dir}/nested.txt".writeFile("x")
-      dir
+      return dir
     )
-    match dirCell
+    return match dirCell
       is Error => [expect(false).toBe(true)]
       else =>
         [
@@ -641,7 +641,7 @@ val s = suite("std/fs", [
 
   test("glob via dot-application and f(x) form agree", () =>
     val dir = tempDir()
-    match dir
+    return match dir
       is Error => [expect(false).toBe(true)]
       else =>
         "${dir}/one.md".writeFile("1")

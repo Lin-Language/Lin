@@ -6,19 +6,19 @@ import { map } from "std/iter"
 val ctxIf = (n: Int32): Int32 =>
   val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
   val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
-  if even(n) then 1 else 0
+  return if even(n) then 1 else 0
 
 val ctxMatchScrutinee = (n: Int32): Int32 =>
   val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
   val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
-  match even(n)
+  return match even(n)
     is true => 10
     else => 20
 
 val ctxGuard = (n: Int32): Int32 =>
   val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
   val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
-  match n
+  return match n
     else when even(n) => 1
     else => 2
 
@@ -29,52 +29,52 @@ val ctxNestedBlock = (n: Int32): Int32 =>
     val inner = even(n)
     if inner then 5 else 6
   else 0
-  r
+  return r
 
 val ctxOperand = (n: Int32): Int32 =>
   val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
   val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
   val both = even(n) && odd(n + 1)
-  (if even(n) then 1 else 0) + (if odd(n) then 10 else 0) + (if both then 100 else 0)
+  return (if even(n) then 1 else 0) + (if odd(n) then 10 else 0) + (if both then 100 else 0)
 
 val ctxInterp = (n: Int32): String =>
   val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
   val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
-  "${even(n)}-${odd(n)}"
+  return "${even(n)}-${odd(n)}"
 
 val ctxTail = (n: Int32): Boolean =>
   val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
   val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
-  even(n)
+  return even(n)
 
 val ctxLater = (n: Int32): Boolean =>
   val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
   val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
   val viaEven = (k: Int32): Boolean => even(k) && !odd(k)
-  viaEven(n)
+  return viaEven(n)
 
 val ctxLambda = (n: Int32): Boolean[] =>
   val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
   val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
-  [n, n + 1, n + 2].map(k => even(k))
+  return [n, n + 1, n + 2].map(k => even(k))
 
 val ctxPassAsValue = (n: Int32): Boolean[] =>
   val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
   val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
-  [n, n + 1].map(even)
+  return [n, n + 1].map(even)
 
 val sizeThree = (n: Int32): Int32 =>
   val a = (k: Int32): Int32 => if k <= 0 then 0 else 1 + b(k - 1)
   val b = (k: Int32): Int32 => if k <= 0 then 0 else 2 + c(k - 1)
   val c = (k: Int32): Int32 => if k <= 0 then 0 else 3 + a(k - 1)
-  a(n) * 1000 + b(n) * 10 + c(n)
+  return a(n) * 1000 + b(n) * 10 + c(n)
 
 val sizeFour = (n: Int32): Int32 =>
   val p = (k: Int32): Int32 => if k <= 0 then 0 else 1 + q(k - 1)
   val q = (k: Int32): Int32 => if k <= 0 then 0 else 2 + r(k - 1)
   val r = (k: Int32): Int32 => if k <= 0 then 0 else 3 + s(k - 1)
   val s = (k: Int32): Int32 => if k <= 0 then 0 else 4 + p(k - 1)
-  p(n) * 10000 + q(n) * 100 + s(n)
+  return p(n) * 10000 + q(n) * 100 + s(n)
 
 val withCaptures = (n: Int32, scale: Int32): Int32 =>
   var calls = 0
@@ -82,12 +82,12 @@ val withCaptures = (n: Int32, scale: Int32): Int32 =>
   val label = [1, 2]
   val even = (k: Int32): Boolean =>
     calls = calls + 1
-    if k == 0 then true else odd(k - 1)
+    return if k == 0 then true else odd(k - 1)
   val odd = (k: Int32): Boolean =>
     calls = calls + bonus
-    if k == 0 then false else even(k - 1)
+    return if k == 0 then false else even(k - 1)
   val r = even(n)
-  calls + (if r then 1000 else 0) + label[1] * 0
+  return calls + (if r then 1000 else 0) + label[1] * 0
 
 val betweenMembers = (n: Int32): Int32 =>
   val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
@@ -96,31 +96,31 @@ val betweenMembers = (n: Int32): Int32 =>
   counter = counter + 1
   val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
   val after = unrelated + counter
-  after + (if even(n) then 1 else 0)
+  return after + (if even(n) then 1 else 0)
 
 val nestedGroups = (n: Int32): Int32 =>
   val outerA = (k: Int32): Int32 =>
     val innerX = (j: Int32): Int32 => if j <= 0 then 0 else 1 + innerY(j - 1)
     val innerY = (j: Int32): Int32 => if j <= 0 then 0 else 2 + innerX(j - 1)
-    if k <= 0 then 0 else innerX(k) + outerB(k - 1)
+    return if k <= 0 then 0 else innerX(k) + outerB(k - 1)
   val outerB = (k: Int32): Int32 => if k <= 0 then 0 else 100 + outerA(k - 1)
-  outerA(n)
+  return outerA(n)
 
 val siblingValueInBody = (n: Int32): Boolean =>
   val even = (k: Int32): Boolean => if k == 0 then true else [k - 1].map(odd)[0]
   val odd = (k: Int32): Boolean => if k == 0 then false else [k - 1].map(j => even(j))[0]
-  even(n)
+  return even(n)
 
 val escaping = (n: Int32): (Int32) => Boolean =>
   val tag = n + 1
   val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
   val odd = (k: Int32): Boolean => if k == 0 then tag < 0 else even(k - 1)
-  even
+  return even
 
 val escapingRecord = (n: Int32): { "e": (Int32) => Boolean, "o": (Int32) => Boolean } =>
   val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
   val odd = (k: Int32): Boolean => if k == 0 then n < 0 else even(k - 1)
-  { "e": even, "o": odd }
+  return { "e": even, "o": odd }
 
 print("${ctxIf(4)} ${ctxIf(5)}")
 print("${ctxMatchScrutinee(4)} ${ctxMatchScrutinee(5)}")
@@ -163,7 +163,7 @@ fn test_local_function_groups_do_not_leak_per_call() {
 val tailRec = (n: Int32, acc: Int32): Int32 =>
   val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
   val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
-  if n == 0 then acc else tailRec(n - 1, acc + (if even(n) then 1 else 0))
+  return if n == 0 then acc else tailRec(n - 1, acc + (if even(n) then 1 else 0))
 
 var total = 0
 range(0, {n}).for(i =>
@@ -193,7 +193,7 @@ fn test_tail_recursive_function_with_local_group_does_not_leak() {
 val f = (n: Int32, acc: Int32): Int32 =>
   val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
   val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
-  if n == 0 then acc else f(n - 1, acc + (if even(n) then 1 else 0))
+  return if n == 0 then acc else f(n - 1, acc + (if even(n) then 1 else 0))
 print("${f(%N%, 0)}")
 "##
             .replace("%N%", &(n * 10).to_string())
@@ -209,7 +209,7 @@ fn test_local_function_group_called_in_if_condition_first_statement_forward_refe
 val g = (n: Int32): Int32 =>
   val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
   val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
-  if even(n) then 1 else 0
+  return if even(n) then 1 else 0
 print("${g(4)} ${g(5)}")
 "##),
         vec!["1 0"]
@@ -222,7 +222,7 @@ fn test_pure_val_with_side_effecting_call_is_not_sunk_into_a_branch() {
         run(r##"import { print } from "std/io"
 val f = (a: Int32): Int32 =>
   val unused = print("side effect")
-  if a > 5 then 100 else 1
+  return if a > 5 then 100 else 1
 print("${f(0)}")
 "##),
         vec!["side effect", "1"]
@@ -237,9 +237,9 @@ val f = (a: Int32): Int32 =>
   var u: Int32 = 2
   val bump = (k: Int32): Int32 =>
     u = u + 1
-    k
+    return k
   val ignored = bump(4)
-  if (a <= 1) && (u == 2) then 100 else u
+  return if (a <= 1) && (u == 2) then 100 else u
 print("${f(0)}")
 "##),
         vec!["3"]
@@ -256,14 +256,14 @@ val f = (n: Int32): Int32 =>
   var b = 0
   val one = (k: Int32): Int32 =>
     a = a + k
-    a
+    return a
   val two = (k: Int32): Int32 =>
     a = a + k
     b = b + k
-    a + b
+    return a + b
   val xs = [1, 2].map(one)
   val ys = [1, 2].map(two)
-  xs[1] + ys[1] + n
+  return xs[1] + ys[1] + n
 print("${f(1)}")
 "##),
         vec!["13"]
@@ -283,7 +283,7 @@ fn test_branch_blocks_inside_parens_after_an_earlier_dedent() {
     t = 1
     true
   else false)
-  t
+  return t
 "##);
     assert!(ok, "{msg}");
 }
@@ -295,7 +295,7 @@ val f = (n: Int32): Int32 =>
   val a = (k: Int32): Int32 => if k <= 0 then 0 else 1 + b(k - 1)
   val bonus = n * 100
   val b = (k: Int32): Int32 => if k <= 0 then 0 else bonus + a(k - 1)
-  a(4)
+  return a(4)
 print("${f(2)}")
 "##), vec!["402"]);
 }
@@ -310,11 +310,11 @@ val f = (n: Int32): String =>
   val [u, v] = [n, 3]
   val a = (k: Int32): Int32 =>
     count = count + 1
-    if k <= 0 then p else 1 + b(k - 1)
+    return if k <= 0 then p else 1 + b(k - 1)
   val g = (k: Int32): Int32 => k + 1
   val m = g(2)
   val b = (k: Int32): Int32 => if k <= 0 then q + u else v + a(k - 1)
-  "${label}:${a(3)}:${count}:${m}"
+  return "${label}:${a(3)}:${count}:${m}"
 print(f(5))
 "##), vec!["x5:12:2:3"]);
 }
@@ -327,7 +327,7 @@ val f = (n: Int32): Int32 =>
   val h = (k: Int32): Int32 => k * n
   val r = h(3)
   val odd = (k: Int32): Boolean => if k == 0 then false else even(k - 1)
-  r + (if even(n) then 1 else 0)
+  return r + (if even(n) then 1 else 0)
 print("${f(4)}")
 "##), vec!["13"]);
 }
@@ -340,7 +340,7 @@ val f = (n: Int32): Int32 =>
   val first = a(3)
   val bonus = n * 100
   val b = (k: Int32): Int32 => if k <= 0 then 0 else bonus + a(k - 1)
-  first
+  return first
 print("${f(2)}")
 "##);
     assert!(msg.contains("is used before"), "{msg}");

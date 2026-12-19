@@ -14,7 +14,7 @@ export type Config = { "maxParallel": Int32, "retries": Int32, "ci": Boolean }
 // var is unset or not a valid integer.
 val intEnv = (name: String, dflt: Int32, min: Int32): Int32 =>
   val raw = getEnv(name)
-  match raw
+  return match raw
     is String =>
       if isInt32(raw) then
         val n = parseInt32(raw)
@@ -26,7 +26,7 @@ val intEnv = (name: String, dflt: Int32, min: Int32): Int32 =>
 // An env var is "truthy" when set to "1" or "true" (case-sensitive, the usual CI shape).
 val boolEnv = (name: String): Boolean =>
   val raw = getEnv(name)
-  match raw
+  return match raw
     is String => raw == "1" || raw == "true"
     else => false
 

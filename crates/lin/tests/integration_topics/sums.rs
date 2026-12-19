@@ -15,7 +15,7 @@ type B = { "k": "b", "w": String }
 type S = A | B
 val mk = (i: Int32): S => if i % 2 == 0 then { "k": "a", "v": i } else { "k": "b", "w": "x${i}" }
 val show = (s: S): String =>
-  match s
+  return match s
     is A => "a${s["v"]}"
     is B => s["w"]
 val filled: S[] = arrayAllocateFilled(3, mk(4))
@@ -107,12 +107,12 @@ type Circle = { "k": "c", "r": Int32 }
 type Rect = { "k": "r", "w": Int32, "h": Int32 }
 type Shape = Circle | Rect
 val mk = (i: Int32): Shape =>
-  if i % 2 == 0 then
+  return if i % 2 == 0 then
     { "k": "c", "r": i }
   else
     { "k": "r", "w": i, "h": 2 }
 val area = (s: Shape): Int32 =>
-  match s
+  return match s
     is Circle => s["r"] * 3
     is Rect => s["w"] * s["h"]
 val shapes: Shape[] = range(0, 10).map(mk)
@@ -121,7 +121,7 @@ val local = (n: Int32): Int32 =>
   range(0, n).for(i => push(built, mk(i)))
   var total = 0
   range(0, length(built)).for(i => total = total + area(built[i]))
-  total
+  return total
 var sum = 0
 range(0, 10).for(i => sum = sum + area(shapes[i]))
 print(toString(sum))
@@ -145,7 +145,7 @@ type A = { "k": "a", "v": Int32 }
 type B = { "k": "b", "w": String }
 type S = A | B
 val show = (s: S): String =>
-  match s
+  return match s
     is A => "a${s["v"]}"
     is B => s["w"]
 "##;
@@ -253,7 +253,7 @@ type Circle = { "kind": "circle", "r": Int32 }
 type Rect = { "kind": "rect", "w": Int32, "h": Int32 }
 type Shape = Circle | Rect
 val area = (s: Shape): Int32 =>
-  match s
+  return match s
     is Circle => s["r"] * 3
     is Rect => s["w"] * s["h"]
 val lit: Shape[] = [{ "kind": "circle", "r": 2 }, { "kind": "rect", "w": 3, "h": 4 }]
@@ -306,7 +306,7 @@ val step = (i: Int32): Int32 =>
       set(slots, 1, acc)
     else =>
       acc == 0
-  acc + slots[1]
+  return acc + slots[1]
 var total: Int64 = 0
 range(0, 400).for(i =>
   total = total + step(i % 4)
@@ -346,9 +346,9 @@ type Circle = { "k": "c", "r": Float64 }
 type Rect = { "k": "r", "w": Float64, "h": Float64, "name": String }
 type Shape = Circle | Rect
 val mk = (i: Int32): Shape =>
-  if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0, "name": "r${i}" }
+  return if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0, "name": "r${i}" }
 val area = (s: Shape): Float64 =>
-  match s
+  return match s
     is Circle => s["r"]
     is Rect => s["w"] * s["h"]
 var m: { Int32: Shape } = {}
@@ -392,17 +392,17 @@ type Leaf = { "k": "leaf", "v": Int32 }
 type Bin = { "k": "bin", "l": Tr | Null, "r": Tr | Null }
 type Tr = Leaf | Bin
 val size = (t: Tr | Null): Int32 =>
-  match t
+  return match t
     is Null => 0
     is Leaf => 1
     is Bin => 1 + size(t["l"]) + size(t["r"])
 val sizeNN = (t: Tr): Int32 => size(t)
 val f = (t: Tr): Int32 =>
-  match t
+  return match t
     is Bin => size(t)
     else => 0
 val g = (t: Tr): Int32 =>
-  match t
+  return match t
     is Bin => sizeNN(t)
     is Leaf => sizeNN(t)
 val x: Tr = { "k": "bin", "l": { "k": "leaf", "v": 1 }, "r": { "k": "bin", "l": null, "r": { "k": "leaf", "v": 2 } } }
@@ -431,13 +431,13 @@ type Circle = { "k": "c", "r": Float64 }
 type Rect = { "k": "r", "w": Float64, "h": Float64, "name": String }
 type Shape = Circle | Rect
 val mk = (i: Int32): Shape =>
-  if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0, "name": "r${i}" }
+  return if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0, "name": "r${i}" }
 val area = (s: Shape): Float64 =>
-  match s
+  return match s
     is Circle => s["r"]
     is Rect => s["w"] * s["h"]
 val label = (s: Shape): String =>
-  match s
+  return match s
     is Circle => "c"
     is Rect => s["name"]
 val shapes: Shape[] = range(0, 4).map(mk)
@@ -512,7 +512,7 @@ type B = { "k": "b", "n": Int32 }
 type E = A | B
 val mk = (i: Int32): E => { "k": "a", "m": { "x": i } }
 val total = (e: E): Int32 =>
-  match e
+  return match e
     is { "k": "a", "m": m } => m["x"] ?? 0
     is { "k": "b", "n": n } => n
 var n = 0
@@ -540,7 +540,7 @@ type P = { "type": "p", "v": Int32[] }
 type Q = { "type": "q", "v": String }
 type R = P | Q
 val show = (r: R): String =>
-  match r
+  return match r
     has { "v": v } => toString(v)
     else => "none"
 val p: R = { "type": "p", "v": [1, 2, 3] }
@@ -552,7 +552,7 @@ type L = { "k": "leaf", "v": Int32 }
 type N = { "k": "node", "v": T }
 type T = L | N
 val inner = (t: T): String =>
-  match t
+  return match t
     has { "v": v } => toString(v)
     else => "none"
 val leaf: T = { "k": "leaf", "v": 5 }
@@ -577,14 +577,14 @@ type S = A | B
 val direct = (s: S): Int32 | String => s["v"]
 val viaVal = (s: S): Int32 | String =>
   val x = s["v"]
-  x
+  return x
 val boxed = (s: S): { "w": Int32 | String } => { "w": s["v"] }
 val capt = (s: S): () => Int32 | String =>
   val x = s["v"]
-  () => x
+  return () => x
 
 val mk = (i: Int32): S =>
-  if i % 2 == 0 then { "type": "a", "v": i } else { "type": "b", "v": "s${i}" }
+  return if i % 2 == 0 then { "type": "a", "v": i } else { "type": "b", "v": "s${i}" }
 
 val keep: (Int32 | String)[] = []
 range(0, 4).for(i =>
@@ -630,21 +630,21 @@ type F = E | G
 
 val mk = (i: Int32): S =>
   val r = i % 5
-  if r == 0 then { "k": "a", "label": if i % 2 == 0 then "L${i}" else null, "n": i }
+  return if r == 0 then { "k": "a", "label": if i % 2 == 0 then "L${i}" else null, "n": i }
   else if r == 1 then { "k": "b", "opt": if i % 3 == 0 then null else i, "f": if i % 2 == 0 then 1.5 else null }
   else if r == 2 then { "k": "c", "any": if i % 2 == 0 then ["a${i}", "b"] else if i % 3 == 0 then i else null, "tail": i }
   else { "k": "d", "u": if i % 2 == 0 then 7i64 else "s${i}", "name": "nm${i}" }
 
 val mkF = (i: Int32): F =>
-  if i % 2 == 0 then { "k": "e", "fn": (x: Int32) => x + i, "base": i } else { "k": "g", "n": i }
+  return if i % 2 == 0 then { "k": "e", "fn": (x: Int32) => x + i, "base": i } else { "k": "g", "n": i }
 
 val showF = (f: F): String =>
-  match f
+  return match f
     is E => "E ${f["fn"](10)} ${f["base"]}"
     is G => "G ${f["n"]}"
 
 val show = (s: S): String =>
-  match s
+  return match s
     is A => "A ${s["label"]} ${s["n"]}"
     is B => "B ${s["opt"]} ${s["f"]}"
     is C => "C ${s["any"]} ${s["tail"]}"
@@ -673,7 +673,7 @@ print(mk(0))
 
 val back = (j: AnyVal): String =>
   val r = S.fromJson(j)
-  match r
+  return match r
     is Error => "ERR"
     else => show(r)
 print(back(mk(0)))
@@ -707,10 +707,10 @@ type Leaf = { "k": "leaf", "tag": String | Null, "v": Int32 }
 type Node = { "k": "node", "meta": Int32[] | Null, "l": Tree, "r": Tree | Null }
 type Tree = Leaf | Node
 val build = (d: Int32): Tree =>
-  if d == 0 then { "k": "leaf", "tag": if true then "t" else null, "v": d }
+  return if d == 0 then { "k": "leaf", "tag": if true then "t" else null, "v": d }
   else { "k": "node", "meta": [d], "l": build(d - 1), "r": if d % 2 == 0 then build(d - 1) else null }
 val sum = (t: Tree): Int32 =>
-  match t
+  return match t
     is Leaf => t["v"] + 1
     is Node =>
       val r = t["r"]
@@ -794,7 +794,7 @@ type Circle = { "k": "c", "r": Float64, "label": String | Null }
 type Rect = { "k": "r", "w": Float64, "h": Float64 }
 type Shape = Circle | Rect
 val area = (s: Shape): Float64 =>
-  match s
+  return match s
     is Circle => s["r"] * s["r"] * 3.0
     is Rect => s["w"] * s["h"]
 val c: Shape = { "k": "c", "r": 2.0, "label": null }
@@ -857,10 +857,10 @@ type Leaf = {{ "k": "leaf", "v": Int32 }}
 type Node = {{ "k": "node", "meta": {field}, "l": Tree, "r": Tree | Null }}
 type Tree = Leaf | Node
 val build = (d: Int32): Tree =>
-  if d == 0 then {{ "k": "leaf", "v": d }}
+  return if d == 0 then {{ "k": "leaf", "v": d }}
   else {{ "k": "node", "meta": null, "l": build(d - 1), "r": null }}
 val depth = (t: Tree): Int32 =>
-  match t
+  return match t
     is Leaf => 0
     is Node => 1 + depth(t["l"])
 print(depth(build(3)))
@@ -919,7 +919,7 @@ type BinOp = { "kind": "binop", "op": Operator, "left": Ast, "right": Ast }
 type Ast = Num | BinOp
 type Parsed = Success<Ast> | Failure
 val mk = (o: Operator, a: Int32, b: Int32): Parsed =>
-  { "type": "success", "value": { "kind": "binop", "op": o, "left": { "kind": "num", "value": a }, "right": { "kind": "num", "value": b } } }
+  return { "type": "success", "value": { "kind": "binop", "op": o, "left": { "kind": "num", "value": a }, "right": { "kind": "num", "value": b } } }
 val ast = mk("+", 1, 2)["value"]
 print(ast["kind"])
 print(ast["op"])
@@ -948,13 +948,13 @@ type W = { "k": "w", "n": Int32, "f": (Int32) => Int32, "tail": Int32[] | Null }
 type P = { "k": "p", "a": S, "b": S }
 type S = A | B | W | P
 val show = (s: S): String =>
-  match s
+  return match s
     is A => "A ${s["label"]} ${s["n"]}"
     is B => "B ${s["opt"]} ${s["g"]} ${s["s"]}"
     is W => "W ${s["f"](s["n"])} ${s["tail"]}"
     is P => "P(${show(s["a"])},${show(s["b"])})"
 val wrap = (s: S): String =>
-  match s
+  return match s
     is A => show(s)
     else =>
       val w = s
@@ -1004,7 +1004,7 @@ fn test_sum_variant_int_literal_union_field_does_not_overlap_neighbours() {
 import { toString } from "std/string"
 type E = { "k": "a", "lvl": 1 | 2, "ok": Boolean } | { "k": "b", "flag": Boolean, "mode": 1 | 2 } | { "k": "c" }
 val show = (e: E): String =>
-  match e
+  return match e
     is { "k": "a", "lvl": l, "ok": o } => "a ${toString(l)} ${toString(o)}"
     is { "k": "b", "mode": l, "flag": o } => "b ${toString(l)} ${toString(o)}"
     else => "c"
@@ -1034,30 +1034,30 @@ type Res = Ok | Bad
 val mk = (raw: AnyVal): AnyVal => raw
 val check = (raw: AnyVal): Int32 => 0
 val tag = (r: Res): Int32 =>
-  match r
+  return match r
     is Ok => 1
     is Bad => 2
 val first = (r: Res): String =>
-  match r
+  return match r
     is Ok => "${{r["value"][0]["host"]}}:${{r["value"][1]["port"]}}:${{r["value"].length()}}"
     is Bad => r["error"]
 {body}
 range(0, 3).for(i =>
   val r = load([{{ "host": "h${{i}}", "port": i }}, {{ "host": "k", "port": i + 10 }}])
   val t = tag(r)
-  print("${{t}} ${{first(r)}}")
+  return print("${{t}} ${{first(r)}}")
 )
 "#);
     let construct = prog(r#"val load = (raw: AnyVal): Res =>
   val cfg = mk(raw)
   val c = check(cfg)
-  if c == 0 then
+  return if c == 0 then
     { "type": "success", "value": cfg }
   else
     { "type": "failure", "error": "bad" }"#);
     let projector = prog(r#"val load = (raw: AnyVal): Res =>
   val cfg = mk(raw)
-  { "type": "success", "value": cfg }"#);
+  return { "type": "success", "value": cfg }"#);
     let expect = vec!["1 h0:10:2", "1 h1:11:2", "1 h2:12:2"];
     for src in [&construct, &projector] {
         if let Some(out) = run_asan_case(src, true, true) {
@@ -1072,15 +1072,15 @@ type Add = { "k": "add", "l": Ex, "r": Ex }
 type Ex = Num | Neg | Add
 type Op = Neg | Add
 val build = (d: Int32): Ex =>
-  if d <= 0 then { "k": "num", "v": 1 }
+  return if d <= 0 then { "k": "num", "v": 1 }
   else if d % 5 == 0 then { "k": "neg", "x": build(d - 1) }
   else { "k": "add", "l": build(d - 1), "r": build(d - 1) }
 val evalOp = (e: Op): Int64 =>
-  match e
+  return match e
     is Neg => 0 - eval(e["x"])
     is Add => eval(e["l"]) + eval(e["r"])
 val eval = (e: Ex): Int64 =>
-  match e
+  return match e
     is Num => e["v"]
     else => evalOp(e)
 "#;
@@ -1125,11 +1125,11 @@ fn test_recursive_sub_union_shares_the_parent_node_layout() {
 import {{ for, map }} from "std/iter"
 import {{ push }} from "std/array"
 {SUB_UNION_PRELUDE}val opN = (o: Op | Null): Int64 =>
-  match o
+  return match o
     is Null => 0
     else => evalOp(o)
 val pick = (e: Ex): Op | Null =>
-  match e
+  return match e
     is Num => null
     else => e
 val widen = (o: Op): Ex => o
@@ -1182,9 +1182,9 @@ type Bin = { "kind": "bin", "left": Ast, "right": Ast }
 type Ast = Num | Bin
 type Cursor = { "node": Ast, "pos": Int32 }
 val mk = (d: Int32): Ast =>
-  if d == 0 then { "kind": "num", "value": 1 } else { "kind": "bin", "left": mk(d - 1), "right": mk(d - 1) }
+  return if d == 0 then { "kind": "num", "value": 1 } else { "kind": "bin", "left": mk(d - 1), "right": mk(d - 1) }
 val ev = (e: Ast): Int32 =>
-  match e
+  return match e
     is Num => e["value"]
     is Bin => ev(e["left"]) + ev(e["right"])
 val step = (d: Int32): Cursor => { "node": mk(d), "pos": d }
@@ -1217,17 +1217,17 @@ type PQ = P | Q
 type Bin2 = { "kind": "bin", "l": Ast, "r": PQ }
 type Mix = Num | Bin2
 val mkAst = (d: Int32): Ast =>
-  if d == 0 then { "kind": "num", "value": 1 } else { "kind": "bin", "l": mkAst(d - 1), "r": mkAst(d - 1) }
+  return if d == 0 then { "kind": "num", "value": 1 } else { "kind": "bin", "l": mkAst(d - 1), "r": mkAst(d - 1) }
 val ev = (e: Ast): Int32 =>
-  match e
+  return match e
     is Num => e["value"]
     is Bin => ev(e["l"]) + ev(e["r"])
 val showPQ = (x: PQ): String =>
-  match x
+  return match x
     is P => "P${x["x"]}"
     is Q => "Q${x["y"]}"
 val use = (m: Mix): String =>
-  match m
+  return match m
     is Num => "num"
     is Bin2 => "${ev(m["l"])} ${showPQ(m["r"])}"
 val a: Mix = { "kind": "bin", "l": mkAst(3), "r": { "kind": "q", "y": "hello" } }
@@ -1330,7 +1330,7 @@ fn test_mutual_local_recursive_union_fn_typechecks() {
 val outer = (n: Int32): T | Null =>
   val isEven = (k: Int32): T | Null => if k == 0 then { "x": 1 } else isOdd(k - 1)
   val isOdd = (k: Int32): T | Null => if k == 0 then null else isEven(k - 1)
-  isEven(n)
+  return isEven(n)
 val r = outer(10)
 "#);
     assert!(ok, "mutual local recursion with union returns should type-check:\n{}", out);
@@ -1350,7 +1350,7 @@ fn test_tco_fresh_record_nullable_union_arg_value_and_deep() {
     let shallow = run(r#"import { print } from "std/io"
 type T = { "x": Int32 }
 val go = (n: Int32, acc: T | Null): T | Null =>
-  if n <= 0 then acc else go(n - 1, { "x": n })
+  return if n <= 0 then acc else go(n - 1, { "x": n })
 val r = go(10, null)
 print(if r == null then "null" else "got ${ r["x"] }")
 "#);
@@ -1360,7 +1360,7 @@ print(if r == null then "null" else "got ${ r["x"] }")
     let deep = run(r#"import { print } from "std/io"
 type T = { "x": Int32 }
 val go = (n: Int32, acc: T | Null): T | Null =>
-  if n <= 0 then acc else go(n - 1, { "x": n })
+  return if n <= 0 then acc else go(n - 1, { "x": n })
 val r = go(3000000, null)
 print(if r == null then "null" else "got ${ r["x"] }")
 "#);
@@ -1382,7 +1382,7 @@ import { range, for } from "std/iter"
 val sumDyn = (): AnyVal =>
   var acc: AnyVal = 0
   range(0, 50).for(stop => acc = acc + stop)
-  acc
+  return acc
 
 var total: AnyVal = 0
 range(0, 20).for(i => total = total + sumDyn())
@@ -1434,7 +1434,7 @@ fn test_crossmod_recursive_union_type_does_not_hang() {
 import {{ Ast }} from "{dir}/ast"
 
 val ev = (node: Ast): Int32 =>
-  if node["kind"] == "num" then node["value"] ?? 0
+  return if node["kind"] == "num" then node["value"] ?? 0
   else
     val left: Ast = node["left"] ?? {{ "kind": "num", "value": 0 }}
     val right: Ast = node["right"] ?? {{ "kind": "num", "value": 0 }}
@@ -1738,7 +1738,7 @@ val s = suite("s", [ test("sealed union map", () =>
   o["B"] = o["B"] ?? {}
   val k: UInt8 = 1
   o["B"][k] = rec
-  [ expect(o["B"][k]).toBe(rec) ]
+  return [ expect(o["B"][k]).toBe(rec) ]
 ) ])
 run(s)
 "#);
@@ -1908,7 +1908,7 @@ type COk = { "type": "ok", "value": Int32 }
 type CErr = { "type": "err", "msg": String }
 type CRes = COk | CErr
 val describeC = (r: CRes): String =>
-  match r
+  return match r
     is COk => "ok=${r["value"]}"
     is CErr => "err=${r["msg"]}"
 val ca: CRes = { "type": "ok", "value": 42 }
@@ -1922,7 +1922,7 @@ type TB = { "tag": "b", "y": String }
 type TC = { "tag": "c", "z": Boolean }
 type ABC = TA | TB | TC
 val f3 = (v: ABC): String =>
-  match v
+  return match v
     is TA => "A:${v["x"]}"
     is TB => "B:${v["y"]}"
     is TC => "C:${v["z"]}"
@@ -1939,7 +1939,7 @@ type Num = { "kind": String, "value": Int32 }
 type BinOp = { "kind": String, "op": String, "left": Int32, "right": Int32 }
 type Ast = Num | BinOp
 val evalAst = (n: Ast): Int32 =>
-  match n
+  return match n
     is Num => n["value"]
     is BinOp => n["left"] + n["right"]
 val pa: Ast = { "kind": "num", "value": 5 }
@@ -1953,7 +1953,7 @@ print("${evalAst(pb)}")
 type JOk = { "type": "ok", "value": Int32 }
 type JErr = { "type": "err", "msg": String }
 val classify = (r: AnyVal): String =>
-  match r
+  return match r
     is JOk => "ok"
     is JErr => "err"
     else => "neither"
@@ -1980,7 +1980,7 @@ type MOk = { "type": "ok", "value": Int32 }
 type MErr = { "type": "err", "msg": String }
 type MaybeRes = MOk | MErr | Null
 val describeM = (r: MaybeRes): String =>
-  match r
+  return match r
     is MOk => "ok=${r["value"]}"
     is MErr => "err"
     else => "null"
@@ -2017,7 +2017,7 @@ import { print } from "std/io"
 import { toString } from "std/string"
 type State = { "a": Int64, "b": Int64, "c": Int64 }
 val step = (i: Int64, s: State): State =>
-  if i == 0i64 then
+  return if i == 0i64 then
     s
   else
     step(i - 1i64, { "a": s["a"] + 1i64, "b": s["b"] + s["a"], "c": s["c"] + 2i64 })
@@ -2052,7 +2052,7 @@ import { print } from "std/io"
 val mkErr = (msg: String): AnyVal => { "type": "error", "message": msg }
 
 val step = (rows: String[][], i: Int64, n: Int64, state: Int64): AnyVal =>
-  if i >= n then
+  return if i >= n then
     if state == 1 then mkErr("unterminated") else rows
   else
     step(rows, i + 1, n, state)
@@ -2085,7 +2085,7 @@ type B = { "kind": "b", "x": Int32 }
 type C = { "kind": "c", "x": Int32 }
 type T = A | B | C
 val f = (v: T): Int32 =>
-  match v
+  return match v
     is A => 1
     is B => 2
 val a: T = { "kind": "a", "x": 1 }
@@ -2108,7 +2108,7 @@ type Num   = { "kind": "num", "value": Int32 }
 type BinOp = { "kind": "op",  "op": String, "left": Ast, "right": Ast }
 type Ast   = Num | BinOp
 val ev = (node: Ast): Int32 =>
-  match node
+  return match node
     is Num => node["value"]
 val n: Ast = { "kind": "num", "value": 5 }
 print(ev(n))
@@ -2137,7 +2137,7 @@ val main = () =>
   }}
   val cur: Cursor = {{ "node": tree, "pos": 7 }}
   print(eval(cur["node"]).toString())
-  print(cur["pos"].toString())
+  return print(cur["pos"].toString())
 main()
 "#
     );
@@ -2152,7 +2152,7 @@ fn test_st3_map_string_expr_round_trip_eval() {
     let src = format!(
         r#"{ST3_AST_PRELUDE}
 val evalOpt = (e: Expr | Null): Int32 =>
-  match e
+  return match e
     is Num => eval(e)
     is BinOp => eval(e)
     else => 0 - 1
@@ -2160,7 +2160,7 @@ val main = () =>
   val tree: Expr = {{ "kind": "op", "op": 0, "left": {{ "kind": "num", "value": 3 }}, "right": {{ "kind": "num", "value": 4 }} }}
   var m: {{ String: Expr }} = {{}}
   m["root"] = tree
-  print(evalOpt(m["root"]).toString())
+  return print(evalOpt(m["root"]).toString())
 main()
 "#
     );
@@ -2175,7 +2175,7 @@ fn test_st3_sum_value_through_nullable_param() {
     let src = format!(
         r#"{ST3_AST_PRELUDE}
 val evalOpt = (e: Expr | Null): Int32 =>
-  match e
+  return match e
     is Num => eval(e)
     is BinOp => eval(e)
     else => 0 - 1
@@ -2183,7 +2183,7 @@ val main = () =>
   val tree: Expr = {{ "kind": "op", "op": 0, "left": {{ "kind": "num", "value": 3 }}, "right": {{ "kind": "num", "value": 4 }} }}
   print(evalOpt(tree).toString())
   val leaf: Expr = {{ "kind": "num", "value": 42 }}
-  print(evalOpt(leaf).toString())
+  return print(evalOpt(leaf).toString())
 main()
 "#
     );
@@ -2202,7 +2202,7 @@ val main = () =>
   val tree: Expr = {{ "kind": "op", "op": 0, "left": {{ "kind": "num", "value": 3 }}, "right": {{ "kind": "num", "value": 4 }} }}
   val j: AnyVal = tree
   print(j["kind"].toString())
-  print(eval(tree).toString())
+  return print(eval(tree).toString())
 main()
 "#
     );
@@ -2226,7 +2226,7 @@ val main = () =>
     val cur: Cursor = {{ "node": tree, "pos": i }}
     total = total + eval(cur["node"])
   )
-  print(total.toString())
+  return print(total.toString())
 main()
 "#
     );
@@ -2251,7 +2251,7 @@ val main = () =>
   val tree: Expr = {{ "kind": "op", "op": 0, "left": {{ "kind": "num", "value": 3 }}, "right": {{ "kind": "num", "value": 4 }} }}
   val cursor = {{ "node": tree, "pos": 0 }}
   val back: Expr = cursor["node"]
-  print(eval(back).toString())
+  return print(eval(back).toString())
 main()
 "#
     );
@@ -2269,7 +2269,7 @@ fn test_st3_untyped_object_sum_to_string() {
 val main = () =>
   val tree: Expr = {{ "kind": "op", "op": 0, "left": {{ "kind": "num", "value": 3 }}, "right": {{ "kind": "num", "value": 4 }} }}
   val cursor = {{ "node": tree, "pos": 0 }}
-  print(cursor["node"].toString())
+  return print(cursor["node"].toString())
 main()
 "#
     );
@@ -2297,7 +2297,7 @@ val main = () =>
     val back: Expr = cursor["node"]
     total = total + eval(back)
   )
-  print(total.toString())
+  return print(total.toString())
 main()
 "#
     );
@@ -2342,7 +2342,7 @@ fn test_check_drill_down_union_null_mismatch() {
         r#"import { keys } from "std/object"
 type M = { String: UInt32 }
 val f = (m: { UInt8: M }, k: UInt8): String[] =>
-  m[k].keys()
+  return m[k].keys()
 "#,
     );
     assert!(!ok, "expected type error, but check passed:\n{}", output);
@@ -2400,10 +2400,10 @@ import { push } from "std/array"
 import { for } from "std/iter"
 val catU = <T>(a: T[], b: T[] | Iterator): T[] =>
   b.for(x => a.push(x))
-  a
+  return a
 val catA = <T>(a: T[], b: T[]): T[] =>
   b.for(x => a.push(x))
-  a
+  return a
 val acc: [String, Int64][] = [["a", 1]]
 print(catA(acc, [["y", 5000000000]]))
 print(catU(acc, [["z", 6]]))
@@ -2462,7 +2462,7 @@ val build = () =>
   val l2: Tree = { "v": 2, "l": l3 }
   val l1: Tree = { "v": 1, "l": l2 }
   val n: Tree | Null = l1
-  { ...n, [k]: 9 }
+  return { ...n, [k]: 9 }
 val m = build()
 val m2 = build()
 print(m)
@@ -2521,7 +2521,7 @@ print(t["l"]["l"]["l"])
 val u: Tree | Null = { "v": 9, "l": null }
 print(u)
 val mk = (n: Int32): Tree | Null =>
-  if n == 0 then null else { "v": n, "l": mk(n - 1) }
+  return if n == 0 then null else { "v": n, "l": mk(n - 1) }
 print(mk(3))
 print(mk(0))
 print(mk(1))
@@ -2705,7 +2705,7 @@ type Num = { "k": "num", "v": Int64 }
 type Add = { "k": "add", "l": Expr | Null, "r": Expr | Null }
 type Expr = Num | Add
 val build = (d: Int32): Expr =>
-  if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": build(d - 1) }
+  return if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": build(d - 1) }
 val sumN = (e: Expr | Null): Int64 => match e
   is Num => e["v"]
   is Add => sumN(e["l"]) + sumN(e["r"])
@@ -2932,7 +2932,7 @@ val walk = (e: Ex | Null, acc: Int32): Int32 => match e
   else => acc
 val add = (l: Ex | Null, r: Ex | Null): Ex => { "k": "add", "l": l, "r": r }
 val build = (d: Int32): Ex =>
-  if d <= 0 then { "k": "num", "v": 1 } else if d % 3 == 0 then { "k": "neg", "x": build(d - 1) } else add(build(d - 1), if d % 2 == 0 then null else build(d - 2))
+  return if d <= 0 then { "k": "num", "v": 1 } else if d % 3 == 0 then { "k": "neg", "x": build(d - 1) } else add(build(d - 1), if d % 2 == 0 then null else build(d - 2))
 val swap = (e: Ex): Ex => match e
   is Add => { "k": "add", "l": e["r"], "r": e["l"] }
   else => e
@@ -2970,7 +2970,7 @@ type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "er
 val ok = <T, E>(v: T): Result<T, E> => { "type": "success", "value": v }
 val err = <T, E>(e: E): Result<T, E> => { "type": "failure", "error": e }
 val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
-  match r
+  return match r
     has { "type": "success", value } => ok(f(value))
     has { "type": "failure", error } => err(error)
 val dbl = (n: Int32): Int32 => n * 2
@@ -3000,13 +3000,13 @@ val num = (v: Int32): Ex => { "k": "num", "v": v }
 val pickLocal = (n: Int32): Ex =>
   val a = num(1)
   val b = num(2)
-  match n
+  return match n
     is 0 => a
     else => b
 val pickVar = (n: Int32): Ex =>
   var a = num(1)
   a = num(3)
-  match n
+  return match n
     is 0 => a
     else => num(4)
 val t = num(9)
@@ -3120,7 +3120,7 @@ type Num = { "k": "num", "v": Int64 }
 type Add = { "k": "add", "l": Expr | Null, "r": Expr | Null }
 type Expr = Num | Add
 val build = (d: Int32): Expr =>
-  if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": null }
+  return if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": null }
 val sumN = (e: Expr | Null): Int64 => match e
   is Num => e["v"]
   is Add => sumN(e["l"]) + sumN(e["r"])
@@ -3157,7 +3157,7 @@ fn test_sum_nullable_child_slots_cached_import() {
 type Add = { "k": "add", "l": Expr | Null, "r": Expr | Null }
 export type Expr = Num | Add
 val build = (d: Int32): Expr =>
-  if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": if d % 2 == 0 then null else build(d - 1) }
+  return if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": if d % 2 == 0 then null else build(d - 1) }
 val sumN = (e: Expr | Null): Int64 => match e
   is Num => e["v"]
   is Add => sumN(e["l"]) + sumN(e["r"])
@@ -3201,12 +3201,12 @@ type Add = { "k": "add", "meta": Meta | Null, "l": Expr, "r": Expr }
 type Expr = Num | Add
 val meta = (d: Int32): Meta | Null => if d % 2 == 0 then { "line": d, "file": "f${d}" } else null
 val build = (d: Int32): Expr =>
-  if d == 0 then
+  return if d == 0 then
     { "k": "num", "v": 1, "meta": meta(d) }
   else
     { "k": "add", "meta": meta(d), "l": build(d - 1), "r": build(d - 1) }
 val lines = (e: Expr): Int64 =>
-  match e
+  return match e
     is Num =>
       val m = e["meta"]
       match m
@@ -3220,7 +3220,7 @@ val lines = (e: Expr): Int64 =>
       here + lines(e["l"]) + lines(e["r"])
 // tail-recursive walk down the left spine, reading the nullable record each step
 val spine = (e: Expr, acc: Int64): Int64 =>
-  match e
+  return match e
     is Add =>
       val m = e["meta"]
       spine(e["l"], acc + (if m == null then 100 else 1))
@@ -3318,16 +3318,16 @@ type E = A | B
 val chain = (n: Int64): B | Null => if n == 0 then null else { "k": "b", "x": n, "c": chain(n - 1) }
 val mk = (n: Int64): E => if n == 0 then { "k": "a", "v": 7 } else { "k": "b", "x": n, "c": chain(n - 1) }
 val sumB = (b: B | Null, acc: Int64): Int64 =>
-  match b
+  return match b
     is B => sumB(b["c"], acc + b["x"])
     else => acc
 val tot = (e: E): Int64 =>
-  match e
+  return match e
     is A => e["v"]
     is B => sumB(e, 0)
 // reads the child straight off the narrowed variant
 val firstChild = (e: E): Int64 =>
-  match e
+  return match e
     is B =>
       val c = e["c"]
       match c
@@ -3424,7 +3424,7 @@ type Neg = { "k": "neg", "id": Int32, "x": Ex, "name": String }
 type Ex = Num | Add | Neg
 val meta = (d: Int32): Meta | Null => if d % 2 == 0 then { "line": d, "file": "m" } else null
 val build = (d: Int32): Ex =>
-  if d <= 0 then { "k": "num", "id": d, "v": 1, "meta": meta(d) }
+  return if d <= 0 then { "k": "num", "id": d, "v": 1, "meta": meta(d) }
   else if d % 3 == 0 then { "k": "neg", "id": d, "x": build(d - 1), "name": "n${d}" }
   else { "k": "add", "id": d, "l": build(d - 1), "r": if d % 2 == 0 then null else build(d - 2), "meta": meta(d) }
 // un-narrowed reads: a field common to every variant, a field of some variants, children
@@ -3436,14 +3436,14 @@ val nameOf = (e: Ex): String | Null => e["name"]
 val vOf = (e: Ex | Null): Int64 | Null => e["v"]
 // a walk that never matches: follow `l`, else `x`, through `Ex | Null`
 val spine = (e: Ex | Null, acc: Int32): Int32 =>
-  if e == null then acc
+  return if e == null then acc
   else
     val l = e["l"]
     if l != null then spine(l, acc + 1) else spine(e["x"], acc + 1)
 // tail-recursive walk straight down the left children, reading through the un-narrowed receiver
 val lefts = (e: Ex | Null, acc: Int32): Int32 => if e == null then acc else lefts(e["l"], acc + 1)
 val sumIds = (e: Ex | Null): Int32 =>
-  if e == null then 0
+  return if e == null then 0
   else
     val i = e["id"]
     val here: Int32 = if i == null then 0 else i
@@ -3470,18 +3470,18 @@ print(toString(metaOf(build(2))))
 print("${t["id"]}")
 // narrowed variant of a top-level val read from a closure
 val f = () =>
-  match t
+  return match t
     is Add => t["id"]
     else => 0
 print(f())
 val g = () =>
-  match t
+  return match t
     is Add => t["l"]
     else => null
 print(g())
 // sub-union narrowed local
 val h = (e: Ex): Int32 | Null =>
-  match e
+  return match e
     is Num => 0
     else => e["id"]
 print(h(t))
@@ -3542,7 +3542,7 @@ type B = { "k": "b", "x": Int32, "c": B | Null }
 type E = A | B
 val meta = (d: Int32): Meta | Null => if d % 2 == 0 then { "line": d, "file": "m" } else null
 val build = (d: Int32): Ex =>
-  if d <= 0 then { "k": "num", "id": d, "v": 1, "meta": meta(d) }
+  return if d <= 0 then { "k": "num", "id": d, "v": 1, "meta": meta(d) }
   else if d % 3 == 0 then { "k": "neg", "id": d, "x": build(d - 1) }
   else { "k": "add", "id": d, "l": build(d - 1), "r": if d % 2 == 0 then null else build(d - 2), "meta": meta(d) }
 val lines = (e: Ex | Null): Int32 => match e
@@ -3560,7 +3560,7 @@ val lines = (e: Ex | Null): Int32 => match e
   is Neg => lines(e["x"])
   else => 0
 val ids = (e: Ex | Null): Int32 =>
-  if e == null then 0
+  return if e == null then 0
   else
     val i = e["id"]
     val here: Int32 = if i == null then 0 else i
@@ -3618,7 +3618,7 @@ type Num = { "k": "num", "id": Int32, "v": Int64, "meta": Meta | Null }
 type Add = { "k": "add", "id": Int32, "meta": Meta | Null, "l": Expr | Null, "r": Expr | Null }
 type Expr = Num | Add
 val mk = (d: Int32): Expr =>
-  if d == 0 then { "k": "num", "id": d, "v": 1, "meta": null } else { "k": "add", "id": d, "meta": { "line": d, "col": 1 }, "l": mk(d - 1), "r": null }
+  return if d == 0 then { "k": "num", "id": d, "v": 1, "meta": null } else { "k": "add", "id": d, "meta": { "line": d, "col": 1 }, "l": mk(d - 1), "r": null }
 val lines = (e: Expr | Null): Int64 => match e
   is Num => e["v"]
   is Add =>
@@ -3629,7 +3629,7 @@ val lines = (e: Expr | Null): Int64 => match e
     here + lines(e["l"]) + lines(e["r"])
   else => 0
 val ids = (e: Expr | Null): Int64 =>
-  if e == null then 0
+  return if e == null then 0
   else
     val i = e["id"]
     val here: Int64 = if i == null then 0 else i
@@ -3742,12 +3742,12 @@ match a
   is Add => print(a["meta"]["file"])
   else => print("no")
 val narrowed = (e: Expr): String | Null =>
-  match e
+  return match e
     is Add => e["meta"]["file"]
     else => null
 print(narrowed(a))
 val f = () =>
-  match a
+  return match a
     is Add => a["meta"]["line"]
     else => 0
 print(f())
@@ -3775,7 +3775,7 @@ type Num = { "k": "num", "v": Int64 }
 type Add = { "k": "add", "l": Duration | Null, "r": Duration | Null }
 type Duration = Num | Add
 val build = (d: Int32): Duration =>
-  if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": if d % 2 == 0 then null else build(d - 1) }
+  return if d == 0 then { "k": "num", "v": 1 } else { "k": "add", "l": build(d - 1), "r": if d % 2 == 0 then null else build(d - 1) }
 val sumN = (e: Duration | Null): Int64 => match e
   is Num => e["v"]
   is Add => sumN(e["l"]) + sumN(e["r"])
@@ -3802,7 +3802,7 @@ type Neg = { "k": "neg", "w": Int32, "x": Ex }
 type Add = { "k": "add", "w": Int32, "l": Ex, "r": Ex }
 type Ex = Num | Neg | Add
 val wOf = (e: Ex) =>
-  match e
+  return match e
     is Num => 0
     else => e["w"]
 val n: Ex = { "k": "num", "v": 1 }
@@ -3967,7 +3967,7 @@ print(evN(f(a)))
 print(evN(f(null)))
 val g = (x: Int32): Ex | Null =>
   val n: Ex = { "k": "num", "v": x }
-  if x > 0 then n else null
+  return if x > 0 then n else null
 print(evN(g(5)) + evN(g(0)))
 var cap: Ex | Null = null
 val setCap = (e: Ex) =>
@@ -4090,7 +4090,7 @@ while(() =>
     is Neg => cur = cur["x"]
     else => cur = null
   steps = steps + 1
-  cur != null
+  return cur != null
 )
 print(steps)
 "#);
@@ -4195,7 +4195,7 @@ val showPick = (e: Ex): Int32 =>
   val o: Op | Null = match e
     is Num => null
     else => e
-  match o
+  return match o
     is Null => 0 - 1
     else => evOp(o)
 val nest = (e: Ex): Int32 => match e
@@ -4380,7 +4380,7 @@ val depth = (v: Val): Int32 => match v
 export val otherTotal = (d: Int32): Int64 =>
   val e: Ex = { "k": "mul", "a": { "k": "lit", "n": 6 }, "b": { "k": "neg", "x": { "k": "lit", "n": 7 } }, "w": d }
   val v: Val = { "t": "b", "next": { "t": "b", "next": { "t": "a", "n": d } } }
-  evO(e) + depth(v)
+  return evO(e) + depth(v)
 "#).unwrap();
     std::fs::write(dir.join("main.lin"), r#"import { print } from "std/io"
 import { otherTotal } from "other"
@@ -4517,13 +4517,13 @@ type P = { "v": Int32, "s": String }
 val mk = (): (P | String)[] =>
   val p: P = { "v": 1, "s": "q" }
   val a: (P | String)[] = [p, "x"]
-  a
+  return a
 val a = mk()
 print(a)
 val mk2 = (n: Int32): (P | Null)[] =>
   val p: P = { "v": n, "s": "q" }
   val pn: P | Null = p
-  [pn, null]
+  return [pn, null]
 val b = mk2(5)
 print(b)
 "#);
@@ -4576,7 +4576,7 @@ val sum_range = (a: Int32, b: Int32): Int32 =>
   val acc = [0]
   range(a, b).for(i =>
     acc[0] = acc[0] + i)
-  acc[0]
+  return acc[0]
 print(toString(sum_range(0, 5)))
 "#);
     // Scope the check to `sum_range` — the stdlib's own `for$Int32` and `rangeFill` bodies
@@ -4615,11 +4615,11 @@ import { print } from "std/io"
 val use_range_map = (n: Int32): Int32 =>
   val acc = [0]
   range(0, n).map(i => i * 2).for(i => acc[0] = acc[0] + i)
-  acc[0]
+  return acc[0]
 val use_alloc = (n: Int32): Int32 =>
   val acc = [0]
   arrayAllocateFilled(n, 1).for(i => acc[0] = acc[0] + i)
-  acc[0]
+  return acc[0]
 print(toString(use_range_map(5) + use_alloc(5)))
 "#);
     for f in ["use_range_map", "use_alloc"] {
@@ -4666,7 +4666,7 @@ export val q3 = (n: Int64): W => match id(n)
   else => 2
 export val q4 = (n: Int64): W =>
   val v: Int64 = id(n)
-  match v
+  return match v
     is 0 => 0
     is 1 => 1
     else => 2
@@ -4703,13 +4703,13 @@ fn test_tagged_scrutinee_keeps_tagged_dispatch() {
 import { print } from "std/io"
 type Shape = { "kind": String, "n": Int32 }
 export val tagged = (v: String | Int32): String =>
-  match v
+  return match v
     is "hi" => "str-hi"
     is 7 => "int-7"
     is String => "str"
     else => "int"
 export val shape = (s: Shape): String =>
-  match s
+  return match s
     is { "kind": "a" } => "A"
     is { "kind": "b" } => "B"
     else => "?"
@@ -4741,7 +4741,7 @@ import { toString } from "std/string"
 type Weekday = 0 | 1 | 2 | 3 | 4 | 5 | 6
 val floorMod = (a: Int64, b: Int64): Int64 => ((a % b) + b) % b
 export val weekdayOf = (epochDay: Int64): Weekday =>
-  match floorMod(epochDay + 4i64, 7i64)
+  return match floorMod(epochDay + 4i64, 7i64)
     is 0 => 0
     is 1 => 1
     is 2 => 2
@@ -4783,39 +4783,39 @@ val f32id = (a: Float32): Float32 => a
 // t1: Int64 scrutinee vs a NON-INTEGRAL float literal. Truncation toward zero would make
 // `1 == 1.5` true. Cross-numeric equality compares by value (spec 3.4) so there is no match.
 val t1 = (n: Int64): Int64 =>
-  match id(n)
+  return match id(n)
     is 1.5 => 111
     else => 999
 // t2: Int64 scrutinee vs an INTEGRAL float literal. `1 == 1.0` IS true by value.
 val t2 = (n: Int64): Int64 =>
-  match id(n)
+  return match id(n)
     is 1.0 => 111
     else => 999
 // t3/t4: the mirror shape, a Float64 scrutinee against an integer literal.
 val t3 = (x: Float64): Int64 =>
-  match fid(x)
+  return match fid(x)
     is 1 => 111
     else => 999
 // t5: UInt8 scrutinee vs a literal at the top of its range. Exact, stays on the fast path.
 val t5 = (n: UInt8): Int64 =>
-  match uid(n)
+  return match uid(n)
     is 255 => 111
     else => 999
 // t7: UInt8 scrutinee vs an OUT-OF-RANGE literal. Truncating 300 to u8 gives 44, which would
 // wrongly match a scrutinee holding 44. The checker accepts this program.
 val t7 = (n: UInt8): Int64 =>
-  match uid(n)
+  return match uid(n)
     is 300 => 111
     else => 999
 // t6: Float32 scrutinee vs a Float64 literal NOT representable in f32. `fptrunc` would round the
 // literal to the scrutinee's own value and wrongly match; the tagged path widens the scrutinee.
 val t6 = (x: Float32): Int64 =>
-  match f32id(x)
+  return match f32id(x)
     is 0.1 => 111
     else => 999
 // t6b: the same shape with a literal that DOES round-trip through f32, which must still match.
 val t6b = (x: Float32): Int64 =>
-  match f32id(x)
+  return match f32id(x)
     is 0.5 => 111
     else => 999
 val tenth: Float32 = 0.1
@@ -4847,7 +4847,7 @@ type Expr = Num | Bin
 val num = (v: Int32): Expr => { "kind": "num", "value": v }
 val bin = (l: Expr, r: Expr): Expr => { "kind": "op", "left": l, "right": r }
 val ev = (e: Expr): Int32 =>
-  match e
+  return match e
     is Num => e["value"]
     is Bin => ev(e["left"]) + ev(e["right"])
 var m: { String: Expr } = {}
@@ -4971,7 +4971,7 @@ print(m3["a"])
 fn test_has_arms_refutable_variant_only_warns() {
     // Spec §12.6: a `has` arm that names the variant's discriminant but is refutable (so the
     // variant is not provably covered) only warns.
-    let (ok, output) = check_source("type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    has { \"type\": \"a\", \"v\": 5 } => \"a\"\n    has { \"type\": \"b\", w } => w\n");
+    let (ok, output) = check_source("type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  return match r\n    has { \"type\": \"a\", \"v\": 5 } => \"a\"\n    has { \"type\": \"b\", w } => w\n");
     assert!(ok, "should warn only, got: {output}");
 }
 
@@ -4979,7 +4979,7 @@ fn test_has_arms_refutable_variant_only_warns() {
 fn test_discriminant_arm_binding_unknown_or_nullable_key_not_covering() {
     for src in [
         // `w` is not a field of variant "a"
-        "type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    is { \"type\": \"a\", w } => \"a\"\n    is { \"type\": \"b\", w } => w\n",
+        "type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  return match r\n    is { \"type\": \"a\", w } => \"a\"\n    is { \"type\": \"b\", w } => w\n",
     ] {
         let (ok, output) = check_source(src);
         assert!(!ok && output.contains("non-exhaustive"), "expected error for:\n{src}\ngot: {output}");
@@ -5033,11 +5033,11 @@ val t: T = { "v": 1, "l": { "v": 2, "l": { "v": 3, "l": null } } }
 val m: { String: T } = { "a": t }
 val first = (k: String): Int32 =>
   val x = m[k]
-  if x == null then 0 else x["v"]
+  return if x == null then 0 else x["v"]
 val second = (k: String): Int32 =>
   val y = m[k]
   print(y)
-  1
+  return 1
 print(first("a"))
 print(second("a"))
 "#).unwrap();
@@ -5229,7 +5229,7 @@ val g = (): AnyVal => [1, 2]
 val h = (): AnyVal[] => [[1, 2], [3]]
 val gb = (b: Boolean): AnyVal => if b then [1, 2] else [3, 4]
 val gm = (b: Boolean): AnyVal =>
-  match b
+  return match b
     is true => [1, 2]
     else => [3]
 var j: AnyVal = [1, 2]
@@ -5329,7 +5329,7 @@ val mk = (b: Boolean, c: Boolean): Int64 =>
   val m: Mul = { "k": "mul", "l": one, "r": one }
   val x: Ex = if b then (if c then n else a) else m
   val o: Ex | Null = x
-  ev(x) + ev(o)
+  return ev(x) + ev(o)
 var t: Int64 = 0
 range(0, 2000).for(i =>
   t = t + mk(i % 2 == 0, i % 3 == 0)
@@ -5370,7 +5370,7 @@ val run = (i: Int32): Int64 =>
   val q = match back
     is Num => back["v"]
     else => 0
-  r + q + get()
+  return r + q + get()
 var t: Int64 = 0
 range(0, 20000).for(i =>
   t = t + run(i)
@@ -5391,10 +5391,10 @@ type L = { "v": Int32, "next": L | Null }
 val get = (l: L) => l["v"]
 val len = (l: L): Int32 =>
   val n = l["next"]
-  if n == null then get(l) else get(n) + len(n)
+  return if n == null then get(l) else get(n) + len(n)
 val cnt = (l: L, acc: Int32): Int32 =>
   val n = l["next"]
-  if n == null then acc + get(l) else cnt(n, acc + get(n))
+  return if n == null then acc + get(l) else cnt(n, acc + get(n))
 
 var t = 0
 range(0, 50).for(i =>
@@ -5447,12 +5447,12 @@ fn test_object_pattern_recursive_sum_fields_177() {
     let output = run_rc_strict(r#"import { print } from "std/io"
 type Expr = { "k": "num", "n": Int32 } | { "k": "add", "l": Expr, "r": Expr } | { "k": "neg", "e": Expr }
 val ev = (e: Expr): Int32 =>
-  match e
+  return match e
     is { "k": "num", "n": n } => n
     is { "k": "add", "l": l, "r": r } => ev(l) + ev(r)
     is { "k": "neg", "e": inner } => 0 - ev(inner)
 val show = (e: Expr): String =>
-  match e
+  return match e
     is { "k": "num", "n": n } => "${n}"
     is { "k": "add", "l": l, "r": r } => "(${show(l)} + ${show(r)})"
     is { "k": "neg", "e": inner } => "-${show(inner)}"
@@ -5463,7 +5463,7 @@ type Num = { "k": "num", "n": Int32 }
 type Add = { "k": "add", "l": E2, "r": E2 }
 type E2 = Num | Add
 val ev3 = (e: E2): Int32 =>
-  match e
+  return match e
     is { "k": "add", "l": l, "r": r } => ev3(l) + ev3(r)
     else => 1
 val x: E2 = { "k": "add", "l": { "k": "num", "n": 1 }, "r": { "k": "num", "n": 2 } }
@@ -5565,7 +5565,7 @@ type A = { "k": "a", "v": Int32 | Null }
 type B = { "k": "b", "v": String }
 type AB = A | B
 val f = (e: AB): String =>
-  match e
+  return match e
     is { "v": v } => "${v}"
     else => "none"
 print(f({ "k": "a", "v": 5 }))
@@ -5583,11 +5583,11 @@ fn test_unsealable_recursive_record_nullable_self_field_issue_208() {
 type Node = { "v": Int32, "next": Node | Null, "w": Int32 | Null }
 val mk = (): Node => { "v": 1, "next": { "v": 2, "next": { "v": 3, "next": null, "w": 9 }, "w": null }, "w": null }
 val f = (m: Node | Null): Int32 =>
-  match m
+  return match m
     is Null => 0
     else => m["v"]
 val walk = (m: Node | Null): Int32 =>
-  match m
+  return match m
     is Null => 0
     else => m["v"] + walk(m["next"])
 val n = mk()
@@ -5615,7 +5615,7 @@ import { toString } from "std/string"
 type P = { "x": Int64, "y": Int64 }
 val items: (P | Null)[] = [null, { "x": 1, "y": 2 }]
 val score = (p: P | Null): Int64 =>
-  match p
+  return match p
     is P => p["x"] + p["y"]
     else => 1
 print(toString(score(items[1])))
@@ -5624,12 +5624,12 @@ items.push({ "x": 5, "y": 6 })
 print(toString(score(items[2])))
 type Node = { "v": Int64, "next": Node | Null }
 val build = (n: Int64, acc: Node | Null): Node | Null =>
-  if n == 0 then
+  return if n == 0 then
     acc
   else
     build(n - 1, { "v": n, "next": acc })
 val walk = (l: Node | Null, acc: Int64): Int64 =>
-  match l
+  return match l
     is Node => walk(l["next"], acc + l["v"])
     else => acc
 print(toString(walk(build(8000, null), 0)))
@@ -5701,7 +5701,7 @@ var xs: (Tree | Null)[] = []
 xs.push(t["left"])
 print(xs[0])
 val f = (x: Tree | Null): Int32 =>
-  match x
+  return match x
     is Leaf => x["v"]
     else => 0
 print(f(ls[0]))
@@ -5725,7 +5725,7 @@ type A = { "r": Float64 }
 type B = { "w": Float64 }
 type S1 = A | B
 val f = (x: S1 | Int32 | Null): String =>
-  match x
+  return match x
     is Null => "null"
     is S1 => "shape"
 print(f(null))
@@ -5819,7 +5819,7 @@ type Num = { "kind": "num", "value": Int32 }
 type Neg = { "kind": "neg", "inner": Expr }
 type Expr = Num | Neg
 val ev = (e: Expr): Int32 =>
-  match e
+  return match e
     is Num => e["value"]
     is Neg => 0 - ev(e["inner"])
 val mkNeg = (l: Num): Expr => { "kind": "neg", "inner": l }
@@ -5846,7 +5846,7 @@ type Rect = { "k": "r", "w": Float64, "h": Float64 }
 type Shape = Circle | Rect
 val mk = (i: Int32): Shape => if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0 }
 val area = (s: Shape): Float64 =>
-  match s
+  return match s
     is Circle => s["r"] * s["r"] * 3.0
     is Rect => s["w"] * s["h"]
 val lit: Shape[] = [mk(0), mk(1), mk(2)]
@@ -5918,18 +5918,18 @@ print(f2(pushed))
 val f3 = (a: AnyVal): String => toString(keys(a[1]))
 print(f3(pushed))
 val f4 = (a: AnyVal): String =>
-  match a[3]
+  return match a[3]
     is { "k": "r", "w": w } => "rect ${toString(w)}"
     else => "other"
 print(f4(pushed))
 val f5 = (a: AnyVal): String =>
-  match a[3]
+  return match a[3]
     is Rect => "rect"
     else => "other"
 print(f5(pushed))
 val f6 = (a: AnyVal): String =>
   val { k } = a[2]
-  toString(k)
+  return toString(k)
 print(f6(pushed))
 val f7 = <T>(a: T[]): T => a[2]
 print(toString(f7(pushed)))
@@ -5977,7 +5977,7 @@ push(shapes, { "k": "r", "w": 2.0, "h": 3.0 })
 val c: Circle = { "k": "c", "r": 4.0 }
 push(shapes, c)
 val area = (s: Shape): Float64 =>
-  match s
+  return match s
     is Circle => s["r"] * s["r"] * 3.0
     is Rect => s["w"] * s["h"]
 print(toString(shapes.map(area)))
@@ -6020,7 +6020,7 @@ a[0]["w"] = 9.0
 print(toString(pushed[0]))
 print(toString(a[0]))
 val area = (s: Shape): Float64 =>
-  match s
+  return match s
     is Circle => s["r"]
     is Rect => s["w"] * s["h"]
 print(toString(area(pushed[0])))
@@ -6059,7 +6059,7 @@ v[0]["tags"] = ["z"]
 v[1]["v"] = 2.5
 print(toString(a))
 val nm = (i: Item): String =>
-  match i
+  return match i
     is Named => "${i["name"]}/${toString(i["at"]["x"])}/${toString(i["n"])}/${toString(i["tags"])}"
     is Plain => toString(i["v"])
 print(nm(a[0]))
@@ -6092,7 +6092,7 @@ type Circle = { "k": "c", "r": Float64 }
 type Rect = { "k": "r", "w": Float64, "h": Float64 }
 type Shape = Circle | Rect
 val area = (s: Shape): Float64 =>
-  match s
+  return match s
     is Circle => s["r"]
     is Rect => s["w"] * s["h"]
 val m: { String: Shape } = { "a": { "k": "c", "r": 2.0 }, "b": { "k": "r", "w": 2.0, "h": 4.0 } }
@@ -6142,7 +6142,7 @@ a[0]["v"] = 42
 print(toString(xs))
 print(toString(a[0]["v"]))
 val sum = (l: L): Int32 =>
-  match l
+  return match l
     is { "k": "cons", "v": v, "rest": r } => v + sum(r)
     else => 0
 print(toString(sum(xs[0])))
@@ -6237,7 +6237,7 @@ v[0]["left"]["n"] = 9
 v[0]["n"] = 7
 print(toString(ts))
 val total = (t: Tree): Int32 =>
-  match t
+  return match t
     is { "k": "node", "n": n, "left": l, "right": r } => n + total(l) + total(r)
     is { "k": "leaf", "n": n } => n
 print(toString(total(ts[0])))
@@ -6252,7 +6252,7 @@ val mv: AnyVal = ms
 mv[0]["x"] = 5
 print(toString(ms))
 val rd = (m: Mid): Int32 =>
-  match m
+  return match m
     is { "k": "x", "x": x } => x
     is { "k": "y", "y": y } => y
 print(toString(rd(ms[0])))
@@ -6264,7 +6264,7 @@ val lv: AnyVal = ls
 lv[0]["lvl"] = 2
 print(toString(ls))
 val rl = (l: Lv): String =>
-  match l
+  return match l
     is { "k": "a", "lvl": n, "ok": ok } => "${toString(n)}/${toString(ok)}"
     else => "z"
 print(rl(ls[0]))
@@ -6384,11 +6384,11 @@ type Circle = { "k": "c", "r": Float64 }
 type Rect = { "k": "r", "w": Float64, "h": Float64 }
 type Shape = Circle | Rect
 val mk = (i: Int32): { "k": "c", "r": Float64 } | { "k": "r", "w": Float64, "h": Float64 } =>
-  if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0 }
+  return if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0 }
 val shapes: Shape[] = []
 range(0, 1000).for(i => push(shapes, mk(i)))
 val area = (s: Shape): Float64 =>
-  match s
+  return match s
     is Circle => s["r"] * s["r"]
     is Rect => s["w"] * s["h"]
 var total = 0.0
@@ -6437,10 +6437,10 @@ type List = Leaf | Cons
 var calls: Int64 = 0
 val tick = (): Int64 =>
   calls = calls + 1
-  calls
+  return calls
 val k: "leaf" = "leaf"
 val f = (e: List): Int64 =>
-  match e
+  return match e
     is Leaf => e["v"]
     is Cons => e["v"]
 print(toString(f({ "k": k, "v": tick() })))
@@ -6461,7 +6461,7 @@ type Cons = { "k": "cons", "v": Int64, "rest": List }
 type List = Leaf | Cons
 val mk = (n: Int64): List => { "k": "cons", "v": n, "rest": { "k": "leaf", "v": 0 } }
 val f = (e: List): Int64 =>
-  match e
+  return match e
     is Leaf => e["v"]
     is Cons => e["v"]
 val seedFn = (seed: List): List => range(0, 0).reduce(seed, (acc: List, i: Int64): List => acc)
@@ -6542,7 +6542,7 @@ type A = { "k": "a", "n": Int32 }
 type B = { "k": "b", "c": B | Null, "e": E | Null }
 type E = A | B
 val mk = (d: Int32): E =>
-  if d == 0 then { "k": "a", "n": 1 } else { "k": "b", "c": null, "e": mk(d - 1) }
+  return if d == 0 then { "k": "a", "n": 1 } else { "k": "b", "c": null, "e": mk(d - 1) }
 val sumE = (x: E | Null): Int32 => match x
   is A => x["n"]
   is B => sumE(x["e"]) + sumE(x["c"]) + 10
@@ -6637,7 +6637,7 @@ fn test_nullable_wildcard_pattern_map_pattern_and_union_field_reads() {
     let out = run(r#"import { print } from "std/io"
 type U = { "k": "a" } | { "k": "b", "x": Int32 | Null }
 val h = (u: U): Int32 =>
-  match u
+  return match u
     is { "k": "a" } => 1
     is { "k": "b", "x": _ } => 2
     else => 3
@@ -6645,7 +6645,7 @@ val absent: U = { "k": "b" }
 print(h(absent))
 print(h({ "k": "b", "x": null }))
 val g = (q: { String: Int32 | Null }): Int32 =>
-  match q
+  return match q
     is { "a": a } => 1
     else => 2
 val z: { String: Int32 | Null } = { "b": 1 }
@@ -6674,7 +6674,7 @@ type U = { "k": "leaf", "v": Int32 } | { "k": "br", "l": U | Null }
 val d2: U | Error = { "type": "error", "message": "one" }
 type Res = U | Error | Null
 val c = (i: Int32): Res =>
-  if i == 1 then { "k": "leaf", "v": 1 }
+  return if i == 1 then { "k": "leaf", "v": 1 }
   else { "type": "error", "message": "one" }
 print(d2)
 print(c(1))
@@ -6770,17 +6770,17 @@ import { toString } from "std/string"
 type Ok = { "type": "ok", "value": Int64 }
 type Fail = { "type": "fail", "code": Int64 }
 val mk = (x: Int64): Int64 | Error =>
-  if x % 7 == 0 then { "type": "error", "message": "bad" } else x
+  return if x % 7 == 0 then { "type": "error", "message": "bad" } else x
 val addOne = (v: Int64 | Error): Int64 | Error =>
-  match v
+  return match v
     is Error => v
     else => v + 1
 val kind = (r: Ok | Fail): String =>
-  match r
+  return match r
     is { "type": "ok" } => "ok"
     is { "type": "fail" } => "fail"
 val any = (v: AnyVal): String =>
-  match v
+  return match v
     is { "type": "error" } => "error"
     is { "type": "ok" } => "ok"
     else => "other"
@@ -6868,7 +6868,7 @@ type A = { "k": "a", "n": Int32 }
 type B = { "k": "b", "l": E | Null }
 type E = A | B
 val walk = (e: E | Null, acc: Int32): Int32 =>
-  match e
+  return match e
     is A => acc + e["n"]
     is B => walk(e["l"], acc + 1)
     else => acc
@@ -6892,7 +6892,7 @@ fn test_aliased_import_of_recursive_sum_colliding_with_local_type() {
 export val leaf = (v: Int32): Node => { "kind": "leaf", "v": v }
 export val pair = (l: Node, r: Node): Node => { "kind": "pair", "l": l, "r": r }
 export val sumNode = (n: Node): Int32 =>
-  match n
+  return match n
     is { "kind": "leaf", "v": v } => v
     is { "kind": "pair", "l": l, "r": r } => sumNode(l) + sumNode(r)
 "#).unwrap();
@@ -6902,11 +6902,11 @@ import { Node as LNode, leaf, pair, sumNode } from "./lib"
 type Node = { "name": String, "kids": Node[] }
 
 val d1 = (x: LNode | Node): String =>
-  match x
+  return match x
     is LNode => "ln"
     is Node => "n"
 val d4 = (x: LNode | Node): Int32 =>
-  match x
+  return match x
     is LNode => sumNode(x)
     else => 0
 val local: Node = { "name": "a", "kids": [] }
@@ -6932,7 +6932,7 @@ import { Node as LNode, leaf } from "./lib"
 type Node = { "name": String, "kids": Node[] }
 
 val d1 = (x: LNode | Node): String =>
-  match x
+  return match x
     is LNode => "ln"
 print(d1(leaf(1)))
 "#).unwrap();
@@ -6951,11 +6951,11 @@ fn test_structural_is_arms_cover_anonymous_record_union() {
     let output = run(r#"import { print } from "std/io"
 type U = { "n": Int32 } | { "s": String }
 val f = (w: U): String =>
-  match w
+  return match w
     is { "n": Int32 } => "n"
     is { "s": String } => "s"
 val g = (w: U): String =>
-  match w
+  return match w
     is { "n": n } => "n${n}"
     is { "s": s } => s
 print(f({ "n": 3 }))
@@ -6967,7 +6967,7 @@ print(g({ "s": "x" }))
     let err = run_expect_err(r#"import { print } from "std/io"
 type U = { "n": Int32 } | { "s": String }
 val f = (w: U): String =>
-  match w
+  return match w
     is { "n": Int32 } => "n"
     is { "s": "lit" } => "s"
 print(f({ "n": 3 }))
@@ -6995,7 +6995,7 @@ type Row = {
 }
 val bump = (x: Int64): Int64 => x + 1
 val mk = (i: Int64): Row =>
-  { "id": i, "nick": if i % 2 == 0 then "n${i}" else null, "age": if i % 3 == 0 then null else 7, "tags": if i % 5 == 0 then ["a", "b"] else null, "bump": bump, "extra": i }
+  return { "id": i, "nick": if i % 2 == 0 then "n${i}" else null, "age": if i % 3 == 0 then null else 7, "tags": if i % 5 == 0 then ["a", "b"] else null, "bump": bump, "extra": i }
 val r0 = mk(0)
 val r1 = mk(1)
 print("nick ${r0["nick"] ?? "-"} ${r1["nick"] ?? "-"}")
@@ -7049,7 +7049,7 @@ fn test_s7_omitted_nullable_fields_read_null_and_project() {
 import { toString } from "std/string"
 type Opts = { "delim": String | Null, "trim": Boolean | Null, "cols": String[] | Null }
 val describe = (o: Opts | Null): String =>
-  if o == null then "none"
+  return if o == null then "none"
   else "${toString(o["delim"])} ${toString(o["trim"])} ${toString(o["cols"])}"
 print(describe({ "delim": ";" }))
 print(describe({ "trim": true }))
@@ -7141,13 +7141,13 @@ import { toString } from "std/string"
 val a = (flag: Boolean): AnyVal[] => if flag then [1, 2] else [3]
 val b = (): AnyVal[] | Null => [1]
 val cc = (n: Int32): AnyVal[] =>
-  match n
+  return match n
     is 1 => [1]
     else => ["x", 2]
 val d = (flag: Boolean): { String: AnyVal } | Null => if flag then { "k": 1 } else null
 val e = (flag: Boolean): AnyVal[] =>
   val z = 5
-  if flag then [z] else []
+  return if flag then [z] else []
 print(toString(a(true)))
 print(toString(b()))
 print(toString(cc(2)))
@@ -7303,7 +7303,7 @@ fn test_s7b_if_join_of_records_with_different_layouts_keeps_every_field() {
     let output = run_rc_strict(r#"import { print } from "std/io"
 import { toString } from "std/string"
 val mk = (c: Boolean): AnyVal =>
-  if c then
+  return if c then
     { "type": "no-path" }
   else
     { "type": "ok", "path": ["A"], "distance": 42 }
@@ -7339,7 +7339,7 @@ type RF = { "type": "ok", "path": String[], "distance": Int32 }
 type RN = { "type": "no-path" }
 type SR = RF | RN
 val mk = (to: String): AnyVal =>
-  if to == "Z" then
+  return if to == "Z" then
     { "type": "no-path" }
   else
     { "type": "ok", "path": [to], "distance": 42 }
@@ -7348,7 +7348,7 @@ match solve("A")
   is RF => print("found")
   is RN => print("none")
 val err = (c: Boolean): AnyVal =>
-  if c then { "type": "error", "message": "template missing" } else "plain"
+  return if c then { "type": "error", "message": "template missing" } else "plain"
 val h: String | Error = err(true)
 match h
   is Error => print("template error: ${h["message"]}")
@@ -7381,7 +7381,7 @@ fn test_s7b_unannotated_record_or_null_merge_is_a_nullable_record() {
 type P = { "x": Int32, "y": Int32 }
 val f = (i: Int32): Int32 =>
   val r: P | Null = if i % 2 == 0 then { "x": i, "y": i } else null
-  match r
+  return match r
     is P => 1
     else => 0
 print(f(2))
@@ -7435,7 +7435,7 @@ fn test_s7b_same_field_set_in_a_different_order_is_repacked_not_reused() {
     let output = run_rc_strict(r#"import { print } from "std/io"
 val f = (c: Boolean): Int32 =>
   val r = if c then { "a": 1, "b": 10 } else { "b": 20, "a": 2 }
-  r["a"] * 100 + r["b"]
+  return r["a"] * 100 + r["b"]
 print(f(true))
 print(f(false))
 type T = { "a": Int32, "b": Int32 }
@@ -7448,7 +7448,7 @@ val xs = [{ "a": 1, "b": 11 }, { "b": 22, "a": 2 }]
 print(xs[1]["a"] * 100 + xs[1]["b"])
 val g = (): T =>
   val x = { "b": 7, "a": 5 }
-  x
+  return x
 print(g()["a"] * 100 + g()["b"])
 "#);
     assert_eq!(output, vec!["110", "220", "403", "222", "222", "507"]);
@@ -7459,17 +7459,17 @@ fn test_s7b_record_join_with_a_numeric_field_of_a_different_width_widens() {
     let output = run_rc_strict(r#"import { print } from "std/io"
 val f = (c: Boolean) =>
   val p = if c then { "x": 1 } else { "x": 1.5 }
-  p["x"] * 2
+  return p["x"] * 2
 print(f(true))
 print(f(false))
 val g = (c: Boolean) =>
   val p = if c then { "x": 1, "y": "s" } else { "y": "t", "x": 2.5 }
-  p["x"] * 2
+  return p["x"] * 2
 print(g(true))
 print(g(false))
 val h = (c: Boolean) =>
   val p = if c then { "x": 1 } else { "x": 5i64 }
-  p["x"] * 2
+  return p["x"] * 2
 print(h(false))
 "#);
     assert_eq!(output, vec!["2.0", "3.0", "2.0", "5.0", "10"]);
@@ -7573,7 +7573,7 @@ fn test_s7b_record_returned_as_anyval_through_an_if_merge_is_not_stack_allocated
     // must be heap allocated (ASan: stack-use-after-return on `is-type.test.lin`).
     let output = run_rc_strict(r#"import { print } from "std/io"
 val any = (i: Int32): AnyVal =>
-  if i == 0 then
+  return if i == 0 then
     null
   else if i == 1 then
     [1, 2]
@@ -7808,14 +7808,14 @@ type A = { "v": Int32, "f": Float64, "ok": Boolean, "name": String, "tags": Stri
 type Bb = { "w": Int32, "a": A | Null }
 
 val mk = (i: Int32): A =>
-  { "v": i, "f": 1.5, "ok": i % 2 == 0, "name": "a${i}", "tags": ["t${i}"], "pt": { "x": i, "y": i + 1 }, "sh": if i % 2 == 0 then { "kind": "c", "r": i } else { "kind": "s", "w": i }, "any": i, "b": if i == 1 then { "w": 5, "a": null } else null }
+  return { "v": i, "f": 1.5, "ok": i % 2 == 0, "name": "a${i}", "tags": ["t${i}"], "pt": { "x": i, "y": i + 1 }, "sh": if i % 2 == 0 then { "kind": "c", "r": i } else { "kind": "s", "w": i }, "any": i, "b": if i == 1 then { "w": 5, "a": null } else null }
 
 var xs: A[] = []
 range(0, 4).for(i => push(xs, mk(i)))
 var j: AnyVal = xs
 j[3] = mk(30)
 val show = (k: Int32): String =>
-  "${xs[k]["v"]} ${xs[k]["f"]} ${xs[k]["ok"]} ${xs[k]["name"]} ${toString(xs[k]["tags"])} ${toString(xs[k]["pt"])} ${toString(xs[k]["sh"])} ${toString(xs[k]["any"])} ${toString(xs[k]["b"])}"
+  return "${xs[k]["v"]} ${xs[k]["f"]} ${xs[k]["ok"]} ${xs[k]["name"]} ${toString(xs[k]["tags"])} ${toString(xs[k]["pt"])} ${toString(xs[k]["sh"])} ${toString(xs[k]["any"])} ${toString(xs[k]["b"])}"
 range(0, 4).for(k => print(show(k)))
 val b1 = xs[1]["b"]
 print(toString(b1))
@@ -7877,7 +7877,7 @@ val run = (n: Int32): Int32 =>
   val vs: V[] = ["p${n}", 2, "q${n}"]
   val ws = vs.map((x: V): V => frozen(x))
   print(toString(viaApply(n)))
-  length(ws)
+  return length(ws)
 
 print(toString(run(1)))
 "#;
@@ -7934,7 +7934,7 @@ val t: Ex = { "k": "num", "v": 3 }
 val base: Neg = { "k": "neg", "x": t }
 val mk = (e: Ex): Ex => { ...base, "x": e }
 val narrowed = (e: Ex): Ex =>
-  match e
+  return match e
     is Neg => e
     else => e
 var total = 0
@@ -7961,11 +7961,11 @@ fn test_nullable_sum_null_narrowed_arm_merges_with_the_sum_arm() {
     let src = r#"import { print } from "std/io"
 type T2 = { "kind": "a", "v": Int32 } | { "kind": "b", "s": String } | Null
 val keepT = (p: T2): T2 =>
-  match p
+  return match p
     is Null => p
     else => p
 val label = (p: T2): String =>
-  match keepT(p)
+  return match keepT(p)
     is Null => "null"
     else => "value"
 val a: T2 = { "kind": "a", "v": 1 }
@@ -7990,12 +7990,12 @@ fn test_a_null_producing_call_merges_into_a_nullable_sum_and_record() {
 type T2 = { "kind": "a", "v": Int32 } | { "kind": "b", "s": String } | Null
 val mkNull = (): Null => null
 val viaCall = (p: T2): T2 =>
-  match p
+  return match p
     is Null => mkNull()
     else => p
 val idG = <X>(x: X): X => x
 val viaGen = (p: T2): T2 =>
-  match p
+  return match p
     is Null => idG(p)
     else => p
 val a: T2 = { "kind": "a", "v": 1 }
@@ -8008,7 +8008,7 @@ print(if viaGen(null) == null then "null" else "val")
 type R = { "kind": "a", "v": Int32 } | Null
 val mkNull = (): Null => null
 val viaCall = (p: R): R =>
-  match p
+  return match p
     is Null => mkNull()
     else => p
 val viaIf = (p: R, c: Boolean): R => if c then mkNull() else p
@@ -8046,12 +8046,12 @@ type TestFail = { "type": "fail", "name": String, "failures": Assertion[], "ms":
 type TestSkip = { "type": "skip", "name": String }
 type TestResult = TestPass | TestFail | TestSkip
 val mk = (n: String, fs: Assertion[]): TestResult =>
-  if length(fs) == 0 then { "type": "pass", "name": n, "ms": 1 } else { "type": "fail", "name": n, "failures": fs, "ms": 1 }
+  return if length(fs) == 0 then { "type": "pass", "name": n, "ms": 1 } else { "type": "fail", "name": n, "failures": fs, "ms": 1 }
 val f: Fail = { "type": "fail", "message": "m", "expected": 1, "actual": null }
 val r1 = mk("a", [f])
 val r3 = mk("c", [])
 val viaMatch = (r: TestResult): Boolean =>
-  match r
+  return match r
     is TestFail => true
     else => false
 val viaIs = (r: TestResult): Boolean => r is TestFail
@@ -8074,7 +8074,7 @@ fn test_is_map_target_and_non_record_tests_over_a_raw_sum() {
         "{SUM_491_TYPES}{}",
         r#"val isSM = (r: TestResult): Boolean => r is SM
 val isSMm = (r: TestResult): Boolean =>
-  match r
+  return match r
     is SM => true
     else => false
 val isNullP = (r: TestResult): Boolean => r is Null
@@ -8107,10 +8107,10 @@ val show = (a: L): String => toString(a)
 val mk = () => { "v": 9, "next": null }
 val retL = (): L =>
   val r = { "v": 5, "next": null }
-  r
+  return r
 val len = (a: L): Int32 =>
   val n = a["next"]
-  match n
+  return match n
     is Null => 1
     else => 1 + len(n)
 
@@ -8172,18 +8172,18 @@ val mkN = (i: Int32): NodeR | Null => if i > 0 then mk(i) else null
 val wrap = (i: Int32): Node => { "v": 0, "name": "head", "next": mkN(i) }
 val show = (n: Node): String =>
   val nx = n["next"]
-  if nx == null then "${n["name"]}:end" else "${n["name"]}->${nx["name"]}/${nx["v"]}"
+  return if nx == null then "${n["name"]}:end" else "${n["name"]}->${nx["name"]}/${nx["v"]}"
 val len = (n: Node | Null, acc: Int32): Int32 => if n == null then acc else len(n["next"], acc + n["v"])
 val chain = (i: Int32): Node => { "v": 100, "name": "c", "next": { "v": 10, "name": "m", "next": mkN(i) } }
 val asField = (i: Int32): String =>
   var h: Node = { "v": 1, "name": "h", "next": null }
   h["next"] = mkN(i)
   val nx = h["next"]
-  if nx == null then "nil" else nx["name"]
+  return if nx == null then "nil" else nx["name"]
 val viaVar = (i: Int32): String =>
   var x: Node | Null = null
   x = mkN(i)
-  if x == null then "nil" else "${x["name"]}:${x["v"]}"
+  return if x == null then "nil" else "${x["name"]}:${x["v"]}"
 print(takeP(mkP(5)))
 print(takeP(mkP(0)))
 print(show(wrap(6)))
@@ -8228,7 +8228,7 @@ type Circle = { "kind": "circle", "r": Int32 }
 type Square = { "kind": "square", "s": Int32 }
 type Shape = Circle | Square
 val f = (c: Shape): String =>
-  match c
+  return match c
     is [_] => "arr"
     is [[_]] => "nested"
     is [x, ...rest] => "rest"
@@ -8257,7 +8257,7 @@ type Circle = { "kind": "circle", "r": Int32 }
 type Square = { "kind": "square", "s": Int32 }
 type Shape = Circle | Square
 val f = (c: Shape | Null): String =>
-  match c
+  return match c
     is [x, ...rest] => "rest"
     is "circle" => "lit"
     is Boolean => "bool"
@@ -8297,14 +8297,14 @@ val sumT = (t: T | Null): Int32 => if t == null then 0 else t["k"] + sumT(t["l"]
 val convT = (t: TR | Null): T | Null => t
 val convA = (x: AR | Null): A | Null => x
 val showA = (x: A | Null): String =>
-  if x == null then "." else
+  return if x == null then "." else
     val b = x["b"]
     if b == null then "${x["a"]}" else "${x["a"]}(${b["s"]}:${showA(b["a2"])})"
 val big = (n: Int32, acc: NodeR | Null): NodeR | Null => if n == 0 then acc else big(n - 1, mk(n, acc))
 val count = (n: Node | Null, c: Int32): Int32 => if n == null then c else count(n["next"], c + n["v"] - n["v"] + 1)
 val l = mk(1, mk(2, mk(3, null)))
 val second = (n: Node | Null): String =>
-  if n == null then "nil" else
+  return if n == null then "nil" else
     val nx = n["next"]
     if nx == null then "nil" else nx["name"]
 val q = conv(l)
@@ -8389,15 +8389,15 @@ val conv = (r: NodeR | Null): Node | Null => r
 val conv2 = (r: Node2 | Null): Node | Null => r
 val convT = (t: TR | Null): T | Null => t
 val walk = (n: Node | Null, k: Int32, acc: String): String =>
-  if n == null || k == 0 then acc else walk(n["next"], k - 1, "${acc}${n["name"]}${n["v"]};")
+  return if n == null || k == 0 then acc else walk(n["next"], k - 1, "${acc}${n["name"]}${n["v"]};")
 val same = (n: Node | Null): Boolean =>
-  if n == null then false else
+  return if n == null then false else
     val nx = n["next"]
     if nx == null then false else
       val nn = nx["next"]
       nn == n
 val leftOfRight = (t: T | Null): Int32 =>
-  if t == null then -1 else
+  return if t == null then -1 else
     val r = t["r"]
     if r == null then -2 else
       val l = r["l"]
@@ -8464,7 +8464,7 @@ val gb: NodeR = { "v": 3, "name": "b", "next": { "v": 4, "name": "b2", "next": n
 val wrap2 = (a: Node, b: NodeR, c: Boolean): Node => { "name": "w", "next": if c then a["next"] else b["next"], "v": 0 }
 val show = (w: Node): String =>
   val n = w["next"]
-  if n == null then "nil" else "${w["name"]}:${n["name"]}/${n["v"]}"
+  return if n == null then "nil" else "${w["name"]}:${n["name"]}/${n["v"]}"
 range(0, 2).for(i =>
   print(show(wrap2(ga, gb, true)))
   print(show(wrap2(ga, gb, false))))
@@ -8496,8 +8496,8 @@ range(0, 8).for(i =>
   acc = acc + (if a == null then 0 else a["v"]))
 print(acc)
 "#);
-    let destructure = prog("  val { next } = n\n  if i % 2 == 0 then next else mk(i)");
-    let matched = prog("  match n\n    is { \"next\": nx } => if i % 2 == 0 then nx else mk(i)");
+    let destructure = prog("  val { next } = n\n  return if i % 2 == 0 then next else mk(i)");
+    let matched = prog("  return match n\n    is { \"next\": nx } => if i % 2 == 0 then nx else mk(i)");
     for src in [&destructure, &matched] {
         if let Some(output) = run_asan_case(src, true, true) {
             assert_eq!(output, vec!["20"]);
@@ -8607,7 +8607,7 @@ val t4: Tree = { "v": 1, "kids": ks }
 print(t4["kids"][3]["v"])
 val inner = (n: Int32): Int32 =>
   val tt: Tree = { "v": 1, "kids": range(0, n).map(i => mk(i + 100)) }
-  tt["kids"][1]["v"]
+  return tt["kids"][1]["v"]
 print(inner(3))
 print(toString(t["kids"][1]))
 val k = t["kids"][2]
@@ -8662,13 +8662,13 @@ type Tree = { "v": Int32, "kids": Tree[] }
 val sum = (x: Tree): Int32 => x["v"] + x["kids"].reduce(0, (acc, k) => acc + sum(k))
 val firstDes = (x: Tree): Tree =>
   val [k, ..._r] = x["kids"]
-  k
+  return k
 val firstM = (x: Tree): Tree =>
-  match x["kids"]
+  return match x["kids"]
     has [k, ..._r] => k
     else => x
 val secondM = (x: Tree): Tree =>
-  match x["kids"]
+  return match x["kids"]
     is [_, k] => k
     else => x
 val t: Tree = { "v": 1, "kids": [{ "v": 2, "kids": [] }, { "v": 3, "kids": [{ "v": 4, "kids": [] }, { "v": 5, "kids": [] }] }] }
@@ -8713,12 +8713,12 @@ import { for, range } from "std/iter"
 import { length } from "std/array"
 type T = { "v": Int32, "kids": (T | Null)[] }
 val f = (n: T) =>
-  match n
+  return match n
     is { "kids": [k0, _] } => k0
     else => null
 val g = (n: T) =>
   val [a, _] = n["kids"]
-  a
+  return a
 val h = ({ "kids": [b, _] }: T) => b
 val q = ([c, ...rest]: (T | Null)[]) => if rest.length() > 0 then c else null
 val show = (x: T | Null): String => if x == null then "nil" else "${x["v"]}"
@@ -8773,7 +8773,7 @@ fn test_pattern_destructure_sum_value_reads_by_variant() {
     let src = format!(r#"import {{ print }} from "std/io"
 {PR615_EXPR}val show = (e: Expr) =>
   val {{ "n": n, "k": k }} = e
-  print("${{k}} ${{n}}")
+  return print("${{k}} ${{n}}")
 val show2 = ({{ "k": k2, "n": n2 }}: Expr) => print("${{k2}} ${{n2}}")
 show(mk(1))
 show(mk(0))
@@ -8885,9 +8885,9 @@ type P = { "name": String, "x": Int64 }
 type Q = { "x": Int64, "y": Int64 }
 val show = (label: String, b: Boolean) => print("${label}: ${toString(b)}")
 val mkArr = (n: Int64, last: Int64): P[] =>
-  range(0, n).reduce([], (acc: P[], i: Int64): P[] =>
+  return range(0, n).reduce([], (acc: P[], i: Int64): P[] =>
     push(acc, { "name": "n${i}", "x": if i == n - 1 then last else i })
-    acc
+    return acc
   )
 val a1 = mkArr(5, 4)
 val a2 = mkArr(5, 4)
@@ -8971,7 +8971,7 @@ import { toString } from "std/string"
 import { range, reduce } from "std/iter"
 type L = { "k": "leaf" } | { "k": "node", "next": L }
 val chain = (n: Int64): L =>
-  range(0, n).reduce({ "k": "leaf" }, (acc: L, i: Int64): L => { "k": "node", "next": acc })
+  return range(0, n).reduce({ "k": "leaf" }, (acc: L, i: Int64): L => { "k": "node", "next": acc })
 val a = chain(200000)
 print(toString(a == chain(200000)))
 print(toString(a == chain(199999)))
@@ -9061,7 +9061,7 @@ fn test_recursive_record_array_field_crosses_into_packed_array_slots() {
   print(fi(t["kids"][0]["kids"]))
   val p: Pair = { "name": "a", "items": [{ "name": "b", "items": [], "w": 1.5 }], "w": 0.5 }
   print(firstName(p["items"]))
-  print(firstName(p["items"][0]["items"]))
+  return print(firstName(p["items"][0]["items"]))
 )
 "#;
     let src = format!("{RECURSIVE_ARRAY_BOUNDARY_DECLS}{body}");
@@ -9126,7 +9126,7 @@ fn test_recursive_record_array_field_push_and_nullable_elem_reads() {
   push(mt["kids"], leaf(9))
   print(mt["kids"][2]["v"])
   push(t["kids"][0]["kids"], leaf(7))
-  print(t["kids"][0]["kids"][0]["v"])
+  return print(t["kids"][0]["kids"][0]["v"])
 )
 "#;
     let src = format!("{RECURSIVE_ARRAY_PUSH_NULLABLE_DECLS}{body}");
@@ -9247,13 +9247,13 @@ type Circle = {{ "kind": "circle", "r": Float64 }}
 type Group = {{ "kind": "group", "items": Shape[], "name": String }}
 type Shape = Circle | Group
 val describe = (s: Shape): String =>
-  match s
+  return match s
     is Circle => "C"
     is Group => "G(${{s["name"]}}:[${{join(s["items"].map(describe), ",")}}])"
 val mkC = (i: Int32): Shape => {{ "kind": "circle", "r": 1.0 }}
 range(0, {k}).for(i =>
   val g: Shape = {{ "kind": "group", "name": "g${{i}}", "items": [mkC(1), {{ "kind": "group", "name": "inner", "items": [mkC(3), {{ "kind": "circle", "r": 2.0 }}] }}] }}
-  print(describe(g))
+  return print(describe(g))
 )
 "#
         )
@@ -9277,13 +9277,13 @@ type L = Nil | Cons
 val viaVar = (n: Int32): Int64 =>
   var acc: L = {{ "k": "nil" }}
   range(0, n).for(i => acc = {{ "k": "cons", "v": i, "rest": acc }})
-  match acc
+  return match acc
     is Cons => acc["v"]
     else => 0
 val viaReduce = (n: Int32): Int64 =>
   val nil: L = {{ "k": "nil" }}
   val r: L = range(0, n).reduce(nil, (a, i) => {{ "k": "cons", "v": i, "rest": a }})
-  match r
+  return match r
     is Cons => r["v"]
     else => 0
 print(toString(viaVar({n}) + viaReduce({n})))
@@ -9330,11 +9330,11 @@ val sumList = (l: L): Int32 =>
         true
       else => false
   )
-  total
+  return total
 val build = (n: Int32): L =>
   var acc: L = { "k": "leaf" }
   range(0, n).for(i => acc = mk(i, acc))
-  acc
+  return acc
 val a = build(3)
 print(toString(a))
 print(toString(a == build(3)))
@@ -9368,13 +9368,13 @@ type Node = {{ "k": "node", "v": Int32, "next": L | Null }}
 type L = Leaf | Node
 val mk = (i: Int32, a: L): Node => {{ "k": "node", "v": i, "next": a }}
 val head = (l: L): Int32 =>
-  match l
+  return match l
     is Node => l["v"]
     else => 0
 val build = (n: Int32): Int32 =>
   var acc: L = {{ "k": "leaf" }}
   range(0, n).for(i => acc = mk(i, acc))
-  head(acc)
+  return head(acc)
 print(toString(build({n})))
 "##
         )
@@ -9405,7 +9405,7 @@ type C = { "type": "c", "w": Float64, "v": Int64 }
 type S = A | B | C
 
 val show = (s: S): String =>
-  match s
+  return match s
     has { "v": v } => "v=${v}"
     else => "none"
 
@@ -9419,7 +9419,7 @@ print(show(z))
         ("test_tagged_unions", r####"import { print } from "std/io"
 
 val divide = (a: Float64, b: Float64): AnyVal =>
-  if b == 0.0 then { "type": "failure", "error": "div by zero" }
+  return if b == 0.0 then { "type": "failure", "error": "div by zero" }
   else { "type": "success", "value": a / b }
 
 val msg = match divide(10.0, 2.0)
@@ -9450,10 +9450,10 @@ print(err)
 type Trip = { "id": Int32 }
 val getTrip = (target: Int32): Trip | Null =>
   val scan = (i: Int32, lastFound: Trip | Null): Trip | Null =>
-    if i < 0 then lastFound
+    return if i < 0 then lastFound
     else if i == target then scan(i - 1, { "id": i })
     else scan(i - 1, lastFound)
-  scan(20, null)
+  return scan(20, null)
 val r = getTrip(5)
 if r is Trip then print("found") else print("none")
 "####, &["found"]),
@@ -9517,7 +9517,7 @@ print(toString(obj2["level1"]["level2"]))
 import { toString } from "std/string"
 
 val fib = (n: Int32): Int32 =>
-  if n <= 1 then n else fib(n - 1) + fib(n - 2)
+  return if n <= 1 then n else fib(n - 1) + fib(n - 2)
 
 print(toString(fib(0)))
 print(toString(fib(1)))
@@ -9538,7 +9538,7 @@ type Success = { "type": "success", "value": Record }
 type Failure = { "type": "failure", "error": String }
 type Parsed = Success | Failure
 val parse = (ok: Boolean): Parsed =>
-  if ok then { "type": "success", "value": { "name": "Alice", "score": 85 } }
+  return if ok then { "type": "success", "value": { "name": "Alice", "score": 85 } }
   else { "type": "failure", "error": "bad" }
 val main = () =>
   val rec = parse(true)["value"]
@@ -9551,7 +9551,7 @@ main()
         ("test_null_narrow_three_member_union_keeps_rest", r####"import { print } from "std/io"
 import { toString } from "std/string"
 val describe = (v: Int32 | String | Null): String =>
-  if v == null then "null" else
+  return if v == null then "null" else
     match v
       is Int32 => "int:${v.toString()}"
       else => "str"
@@ -9579,7 +9579,7 @@ type Num   = { "kind": "num", "value": Int32 }
 type BinOp = { "kind": "op",  "left": Ast, "right": Ast }
 type Ast   = Num | BinOp
 val evalNode = (node: Ast): Int32 =>
-  match node
+  return match node
     is Num   => node["value"]
     is BinOp => evalNode(node["left"]) + evalNode(node["right"])
 val tree: Ast = { "kind": "op", "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } }
@@ -9602,7 +9602,7 @@ print(evalNode(tree).toString())
 import { toString } from "std/string"
 type MotorCommand = { "channel": "rpwm" | "lpwm" | "stop", "duty": Int32 }
 val motorCommand = (speed: Float64): MotorCommand =>
-  if speed > 0.0 then { "channel": "rpwm", "duty": 1 }
+  return if speed > 0.0 then { "channel": "rpwm", "duty": 1 }
   else if speed < 0.0 then { "channel": "lpwm", "duty": 2 }
   else { "channel": "stop", "duty": 0 }
 val fwd = motorCommand(0.5)
@@ -9629,7 +9629,7 @@ type AnyLeg = Transfer | TimetableLeg
 val makeLeg = (tripId: String, origin: String, dest: String): AnyLeg[] =>
   val legs: AnyLeg[] = []
   legs.push({ "tripId": tripId, "origin": origin, "destination": dest })
-  legs
+  return legs
 val result = makeLeg("IC123", "Amsterdam", "Utrecht")
 val leg = result[0]
 if leg is TimetableLeg then
@@ -9687,7 +9687,7 @@ print(toString(get(z)))
 import { toString } from "std/string"
 val outer = (): Int32 | Null =>
   val go = (n: Int32) => if n < 0 then null else if n == 0 then 42 else go(n - 1)
-  go(5)
+  return go(5)
 val r = outer()
 if r is Int32 then print(toString(r)) else print("none")
 "####, &["42"]),
@@ -9703,7 +9703,7 @@ type DayOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6
 type ServiceDays = { DayOfWeek: Boolean }
 val days: ServiceDays = { 0: true, 1: false, 2: true, 3: true, 4: true, 5: true, 6: true }
 val lookup = (dow: DayOfWeek): String =>
-  if days[dow] then "yes" else "no"
+  return if days[dow] then "yes" else "no"
 val d0: DayOfWeek = 0
 val d1: DayOfWeek = 1
 val d2: DayOfWeek = 2
@@ -9722,7 +9722,7 @@ type Neg = { "kind": "neg", "operand": Expr }
 type Add = { "kind": "add", "left": Expr, "right": Expr }
 type Expr = Num | Neg | Add
 val eval = (e: Expr): Int32 =>
-  match e
+  return match e
     is Num => e["value"]
     is Neg => 0 - eval(e["operand"])
     is Add => eval(e["left"]) + eval(e["right"])
@@ -9744,7 +9744,7 @@ type Pass = { "type": "pass" }
 type Fail = { "type": "fail", "message": String, "expected": Int32 | String | Null, "actual": Int32 | String | Null }
 type Assertion = Pass | Fail
 val mk = (message: String, expected: Int32 | String | Null, actual: Int32 | String | Null): Assertion =>
-  { "type": "fail", "message": message, "expected": expected, "actual": actual }
+  return { "type": "fail", "message": message, "expected": expected, "actual": actual }
 val a = mk("m", 3, "two")
 val arr: Assertion[] = [a, { "type": "pass" }]
 arr.for(f =>
@@ -9762,10 +9762,10 @@ print(toJson(passed["expected"]))
 type Trip = { "id": Int32 }
 val getTrip = (target: Int32): Trip | Null =>
   val scan = (i: Int32, lastFound: Trip | Null): Trip | Null =>
-    if i < 0 then lastFound
+    return if i < 0 then lastFound
     else if i == target then scan(i - 1, { "id": i })
     else scan(i - 1, lastFound)
-  scan(5000000, null)
+  return scan(5000000, null)
 val r = getTrip(5)
 if r is Trip then print("found") else print("none")
 "####, &["found"]),
@@ -9807,7 +9807,7 @@ type BinOp = { "kind": "op",  "op": String, "left": Ast, "right": Ast }
 type Ast   = Num | BinOp
 val leftVal = (node: BinOp): Int32 =>
   val v = node["left"]["value"]
-  if v == null then -1 else v
+  return if v == null then -1 else v
 val n: BinOp = { "kind": "op", "op": "+", "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } }
 print(leftVal(n).toString())
 "####, &["3"]),
@@ -9857,13 +9857,13 @@ import { length } from "std/array"
 type Point = { "x": Int64, "y": Int64 }
 val pts: Point[] = [{ "x": 10i64, "y": 1i64 }, { "x": 20i64, "y": 2i64 }, { "x": 30i64, "y": 3i64 }]
 val sumX = (arr: Point[], i: Int64, acc: Int64): Int64 =>
-  if i == 3i64 then acc else sumX(arr, i + 1i64, acc + arr[i]["x"])
+  return if i == 3i64 then acc else sumX(arr, i + 1i64, acc + arr[i]["x"])
 print("${sumX(pts, 0i64, 0i64)}")
 print("${length(pts)}")
 "####, &["60", "3"]),
         ("test_bool_literal_arms_in_union_exhaustive_run", r####"import { print } from "std/io"
 val f = (x: Boolean | Null): String =>
-  match x
+  return match x
     is true => "t"
     is false => "f"
     is Null => "n"
@@ -9916,10 +9916,10 @@ print(toString(x))
 import { length } from "std/array"
 
 val f = (b: UInt8[] | Error): String | Error =>
-  if b is Error then b else "ok"
+  return if b is Error then b else "ok"
 
 val g = (b: Int32[] | Error): Int32 | Error =>
-  if b is Error then b else length(b)
+  return if b is Error then b else length(b)
 
 val ok = f([1u8, 2u8, 3u8])
 if ok is Error then print("ok-was-error") else print(ok)
@@ -9936,7 +9936,7 @@ type Num   = { "kind": "num", "value": Int32 }
 type BinOp = { "kind": "op", "op": Int32, "left": Ast, "right": Ast }
 type Ast   = Num | BinOp
 val evalNode = (node: Ast): Int32 =>
-  match node
+  return match node
     is Num   => node["value"]
     is BinOp =>
       val l = evalNode(node["left"])
@@ -9979,7 +9979,7 @@ type Num   = { "kind": "num", "value": Int32 }
 type BinOp = { "kind": "op",  "value": Int32 }
 type Ast   = Num | BinOp
 val classify = (x: Ast): Int32 =>
-  match x
+  return match x
     is Num => 1
     is BinOp => 2
 val n: Ast = { "kind": "num", "value": 5 }
@@ -9993,7 +9993,7 @@ type B = { "kind": "b", "x": Int32 }
 type C = { "kind": "c", "x": Int32 }
 type T = A | B | C
 val f = (v: T): Int32 =>
-  match v
+  return match v
     is A => 1
     is B => 2
     is C => 3
@@ -10030,7 +10030,7 @@ type Num   = { "kind": "num", "value": Int32 }
 type BinOp = { "kind": "op",  "op": String, "left": Ast, "right": Ast }
 type Ast   = Num | BinOp
 val tag = (node: Ast): Int32 =>
-  match node
+  return match node
     is Num => 1
     is BinOp => 2
 val n: Ast = { "kind": "num", "value": 5 }
@@ -10059,7 +10059,7 @@ import { fromJson } from "std/json"
 type Result = { "type": "success", "value": Int32 } | { "type": "failure", "error": String }
 val show = (j: AnyVal): String =>
   val r = Result.fromJson(j)
-  match r
+  return match r
     is Error => "decode-error"
     has { "type": "success", "value": v } => "ok ${v}"
     has { "type": "failure", "error": e } => "fail ${e}"
@@ -10075,11 +10075,11 @@ type Num   = { "kind": "num", "value": Int32 }
 type BinOp = { "kind": "op", "op": Int32, "left": Ast, "right": Ast }
 type Ast   = Num | BinOp
 val eval = (e: Ast): Int32 =>
-  match e
+  return match e
     is Num   => e["value"]
     is BinOp => eval(e["left"]) + eval(e["right"])
 val mk = (n: Int32): Ast =>
-  if n == 1 then
+  return if n == 1 then
     { "kind": "op", "op": 0, "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } }
   else
     { "kind": "num", "value": 9 }
@@ -10105,7 +10105,7 @@ print(k(2, [1, 5]))
 import { print } from "std/io"
 type StopId = "r" | "o" | "y"
 val name = (c: StopId): String =>
-  match c
+  return match c
     is "r" => "red"
     else =>
       val rest: "o" | "y" = c
@@ -10138,7 +10138,7 @@ fn batch_sums_9() {
 import { toString } from "std/string"
 type Node = { "tag": String, "node": Int32 }
 val build = (n: Int32): Node =>
-  if n <= 0 then { "tag": "leaf", "node": 0 }
+  return if n <= 0 then { "tag": "leaf", "node": 0 }
   else { "tag": "branch", "node": n }
 val r: Node = build(7)
 print(r["node"].toString())
@@ -10151,11 +10151,11 @@ type Num   = { "kind": "num", "value": Int32 }
 type BinOp = { "kind": "op", "op": Int32, "left": Ast, "right": Ast }
 type Ast   = Num | BinOp
 val eval = (e: Ast): Int32 =>
-  match e
+  return match e
     is Num   => e["value"]
     is BinOp => eval(e["left"]) * eval(e["right"])
 val mk = (n: Int32): Ast =>
-  match n
+  return match n
     is 0 => { "kind": "num", "value": 5 }
     else => { "kind": "op", "op": 2, "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } }
 print(eval(mk(1)).toString())
@@ -10166,7 +10166,7 @@ print(eval(mk(0)).toString())
         ("test_nullable_field_variable_pattern_covers_variant", r####"import { print } from "std/io"
 type U = { "k": "a" } | { "k": "b", "x": Int32 | Null }
 val h = (u: U): Int32 =>
-  match u
+  return match u
     is { "k": "a" } => 1
     is { "k": "b", "x": x } => 2
 val absent: U = { "k": "b" }
@@ -10174,7 +10174,7 @@ print(h({ "k": "b", "x": null }))
 print(h(absent))
 type E = { "k": "num", "v": Int32 } | { "k": "neg", "e": E | Null }
 val ev = (e: E | Null): Int32 =>
-  match e
+  return match e
     is Null => 0
     is { "k": "num", "v": v } => v
     is { "k": "neg", "e": x } => 0 - ev(x)
@@ -10208,7 +10208,7 @@ type Num   = { "kind": "num", "value": Int32 }
 type BinOp = { "kind": "op", "op": Int32, "left": Ast, "right": Ast }
 type Ast   = Num | BinOp
 val build = (): Ast =>
-  { "kind": "op", "op": 0, "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } }
+  return { "kind": "op", "op": 0, "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } }
 val t: Ast = build()
 val r = match t
   is Num   => -1
@@ -10246,11 +10246,11 @@ type Num   = { "kind": "num", "value": Int32 }
 type BinOp = { "kind": "op", "op": Int32, "left": Ast, "right": Ast }
 type Ast   = Num | BinOp
 val eval = (e: Ast): Int32 =>
-  match e
+  return match e
     is Num   => e["value"]
     is BinOp => eval(e["left"]) + eval(e["right"])
 val chain = (n: Int32): Ast =>
-  if n <= 1 then
+  return if n <= 1 then
     { "kind": "num", "value": 1 }
   else
     { "kind": "op", "op": 0, "left": chain(n - 1), "right": { "kind": "num", "value": 1 } }
@@ -10261,7 +10261,7 @@ print(eval(chain(10)).toString())
         ("test_is_discriminant_literal_arms_exhaustive_run", r####"import { print } from "std/io"
 type R = { "type": "a", "v": Int32 } | { "type": "b", "w": String }
 val f = (r: R): String =>
-  match r
+  return match r
     is { "type": "a", v } => "a${v}"
     is { "type": "b", w } => w
 val x: R = { "type": "a", "v": 1 }
@@ -10315,7 +10315,7 @@ type Step = Cursor | Failure
 val run = (): String =>
   val ast: Ast = { "kind": "num", "value": 42 }
   val step: Step = { "type": "cursor", "node": ast, "pos": 1 }
-  match step
+  return match step
     is Failure => "failed"
     else => "ok"
 print(run())
@@ -10335,7 +10335,7 @@ print(w is Int64)
 val fl: Float64 | String = 3
 print(fl is Float64)
 val d = (x: Int64 | String): String =>
-  match x
+  return match x
     is String => "s"
     is Int64 => "i"
 print(d(3))
@@ -10347,7 +10347,7 @@ val r: R = { "n": 7, "f": 2 }
 print(r["n"] is Int64)
 print(r["f"] is Float64)
 val g = (x: Float64 | String): String =>
-  match x
+  return match x
     is String => "s"
     is Float64 => "f"
 print(g(2))
@@ -10398,7 +10398,7 @@ type Expr = Num | Bin
 val num = (v: Int32): Expr => { "kind": "num", "value": v }
 val bin = (o: Op, l: Expr, r: Expr): Expr => { "kind": "op", "op": o, "left": l, "right": r }
 val ev = (e: Expr): Int32 =>
-  match e
+  return match e
     is Num => e["value"]
     is Bin => ev(e["left"]) + ev(e["right"])
 val t = range(1, 5).reduce(num(1), (acc, _) => bin(ZERO, acc, num(1)))
@@ -10417,15 +10417,15 @@ type Circle = { "kind": "circle", "r": Int32 }
 type Square = { "kind": "square", "s": Int32 }
 type Shape = Circle | Square
 val f = (x: S1 | Null): String =>
-  match x
+  return match x
     is Null => "null"
     is S1 => "shape"
 val g = (x: Shape | Int32): String =>
-  match x
+  return match x
     is Int32 => "int"
     is Shape => "shape"
 val h = (j: AnyVal): String =>
-  match Shape.fromJson(j)
+  return match Shape.fromJson(j)
     is Error => "bad"
     is Shape => "ok"
 print(f(null))
@@ -10446,20 +10446,20 @@ type Leaf = { "k": "leaf", "v": Int64 }
 type Cons = { "k": "cons", "v": Int64, "rest": List }
 type List = Leaf | Cons
 val build = (i: Int64, n: Int64, acc: List): List =>
-  if i >= n then
+  return if i >= n then
     acc
   else
     build(i + 1, n, { "k": "cons", "v": i, "rest": acc })
 val sumL = (e: List, s: Int64): Int64 =>
-  match e
+  return match e
     is Leaf => s + e["v"]
     is Cons => sumL(e["rest"], s + e["v"])
 val head = (e: List): Int64 =>
-  match e
+  return match e
     is Leaf => -1
     is Cons => e["v"]
 val viaReduce = (n: Int64): List =>
-  range(0, n).reduce({ "k": "leaf", "v": 0 }, (acc: List, i: Int64): List => { "k": "cons", "v": i, "rest": acc })
+  return range(0, n).reduce({ "k": "leaf", "v": 0 }, (acc: List, i: Int64): List => { "k": "cons", "v": i, "rest": acc })
 val a = build(0, 20000, { "k": "leaf", "v": 0 })
 val b = viaReduce(20000)
 print(toString(sumL(a, 0)))
@@ -10476,12 +10476,12 @@ type StopId = "r" | "o" | "y"
 type Port = 80 | 443
 val viaIf = (c: String): StopId | Null => if c == "r" then "r" else null
 val viaMatch = (c: String): StopId | Null =>
-  match c
+  return match c
     is "o" => "o"
     else => null
 val viaBlock = (c: String): StopId | Null =>
   val y = "y"
-  if c == y then "y" else if c == "o" then "o" else null
+  return if c == y then "y" else if c == "o" then "o" else null
 val port = (n: Int32): Port | Null => if n == 1 then 443 else null
 val direct: StopId | Null = "y"
 val arr: (StopId | Null)[] = ["r", null]
@@ -10519,17 +10519,17 @@ type Leaf = { "k": "leaf", "v": Int32 }
 type Node = { "k": "node", "l": Tr, "r": Tr, "v": Int32 }
 type Tr = Leaf | Node
 val build = (d: Int32): Tr =>
-  if d == 0 then { "k": "leaf", "v": 1 } else { "k": "node", "l": build(d - 1), "r": build(d - 1), "v": d }
+  return if d == 0 then { "k": "leaf", "v": 1 } else { "k": "node", "l": build(d - 1), "r": build(d - 1), "v": d }
 val total = (a: Tr, acc: Int32): Int32 =>
-  match a
+  return match a
     is Leaf => acc + a["v"]
     else => total(a["r"], total(a["l"], acc + a["v"]))
 val lastLeaf = (a: Tr, acc: Tr | Null): Tr | Null =>
-  match a
+  return match a
     is Leaf => a
     else => lastLeaf(a["r"], lastLeaf(a["l"], a))
 val firstSeen = (a: Tr, acc: Tr | Null): Tr | Null =>
-  match a
+  return match a
     is Leaf => acc
     else => firstSeen(a["r"], if acc == null then a else acc)
 print(total(build(3), 0))
@@ -10568,12 +10568,12 @@ fn test_p_or_error_result_and_sum_closures_and_generic_pick() {
         r#"import { print } from "std/io"
 type P = { "x": Int32, "name": String }
 val f = (s: String): P | Error =>
-  if s == "bad" then { "type": "error", "message": "boom ${s}" } else { "x": 1, "name": s }
+  return if s == "bad" then { "type": "error", "message": "boom ${s}" } else { "x": 1, "name": s }
 val g = (s: String): String | Error =>
   val r = f(s)
-  if r is Error then r else r["name"]
+  return if r is Error then r else r["name"]
 val show = (r: P | Error): String =>
-  match r
+  return match r
     is Error => "E:${r["message"]}"
     is P => "P:${r["name"]}"
 print(show(f("bad")))
@@ -10590,24 +10590,24 @@ type L = Nil | Cons
 val mk = (n: Int32): L => if n == 0 then { "k": "nil" } else { "k": "cons", "v": n, "rest": mk(n - 1) }
 val f = (q: L): Int32 =>
   val lenL = (x: L): Int32 =>
-    match x
+    return match x
       is Nil => 0
       is Cons => 1 + lenL(x["rest"])
-  lenL(q)
+  return lenL(q)
 print(f(mk(5)))
 val h = (q: Cons): Int32 =>
   val lenL = (x: L): Int32 =>
-    match x
+    return match x
       is Nil => 0
       is Cons => 1 + lenL(x["rest"])
-  1 + lenL(q["rest"])
+  return 1 + lenL(q["rest"])
 print(h({ "k": "cons", "v": 1, "rest": mk(3) }))
 val h2 = (q: L): Int32 =>
   val lenL = (x: L): Int32 =>
-    match x
+    return match x
       is Nil => 0
       is Cons => 1 + lenL(x["rest"])
-  match q
+  return match q
     is Cons => 1 + lenL(q["rest"])
     else => 0
 print(h2(mk(3)))
@@ -10638,7 +10638,7 @@ type Add = { "op": "add" }
 type Halt = { "op": "halt" }
 type Ins = Push | Load | Add | Halt
 val show = (i: Ins): String =>
-  match i
+  return match i
     is Push => "push ${toString(i["arg"])}"
     is Load => "load ${toString(i["slot"])}"
     is Add => "add"
@@ -10696,7 +10696,7 @@ type B = { "k": "b" }
 type C = { "k": "c", "w": Int32 }
 type S = A | B | C
 val f = (s: S): Int32 =>
-  match s
+  return match s
     is A => 1
     is B => 2
     is C => 3
@@ -10719,7 +10719,7 @@ type C = { "k": "c", "w": Int32 }
 type S = A | B | C
 val c: S = { "k": "c", "w": 5 }
 "#;
-    let partial_has = "val f = (s: S): Int32 =>\n  match s\n    is A => 1\n    is B => 2\n    has { \"k\": \"c\", \"w\": 0 } => 3\nprint(\"${f(c)}\")\n";
+    let partial_has = "val f = (s: S): Int32 =>\n  return match s\n    is A => 1\n    is B => 2\n    has { \"k\": \"c\", \"w\": 0 } => 3\nprint(\"${f(c)}\")\n";
     let err = run_expecting_fault(&format!("{prelude}{partial_has}"));
     assert!(err.contains("non-exhaustive match"), "got {err}");
 }
@@ -10731,9 +10731,9 @@ fn test_if_is_and_discriminant_test_narrow_a_record_union_field_read() {
 type A = { "k": "a", "x": Int32, "s": String }
 type B = { "k": "b", "y": String }
 val viaIs = (u: A | B): String =>
-  if u is A then "${u["x"] + 1}${u["s"]}" else u["y"]
+  return if u is A then "${u["x"] + 1}${u["s"]}" else u["y"]
 val viaDisc = (u: A | B): Int32 =>
-  if u["k"] == "a" then u["x"] else 0
+  return if u["k"] == "a" then u["x"] else 0
 val mk = (n: Int32): A | B => if n > 0 then { "k": "a", "x": n, "s": "q" } else { "k": "b", "y": "yy" }
 print(viaIs(mk(5)))
 print(viaIs(mk(0)))
@@ -10758,7 +10758,7 @@ type Fail = { "type": "error", "message": String }
 type Okay = { "type": "ok", "n": Int32 }
 type Ev = Fail | Okay
 val show = (e: Ev): String =>
-  match e
+  return match e
     is Fail => "err ${e["message"]}"
     is Okay => "ok ${e["n"]}"
 val xs: Ev[] = [{ "type": "error", "message": "x" }, { "type": "ok", "n": 3 }]
@@ -10780,10 +10780,10 @@ type Fail = { "type": "error", "message": String }
 type Okay = { "type": "ok", "n": Int32 }
 type Ev = Fail | Okay
 val classify = (ev: Ev): String =>
-  if ev is Error then "isErr ${ev["message"]}" else "notErr"
+  return if ev is Error then "isErr ${ev["message"]}" else "notErr"
 val viaFn = (ev: Ev): Boolean => isError(ev)
 val expectOkOrError = (x: Okay | Error): String =>
-  if x is Error then "E:${x["message"]}" else "O"
+  return if x is Error then "E:${x["message"]}" else "O"
 val mkFail = (): Ev => { "type": "error", "message": "boom" }
 val mkOk = (): Ev => { "type": "ok", "n": 1 }
 print(classify(mkFail()))

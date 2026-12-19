@@ -29,17 +29,17 @@ val pos = (s: Int64): Float32 => toFloat32(toFloat64(toInt32(s % 100i64)))
 
 val vel = (s: Int64): Float32 =>
   val raw = toFloat32(toFloat64(toInt32(s % 2001i64) - 1000))
-  raw * 0.01f32
+  return raw * 0.01f32
 
 val bounce = (p: Float32, v: Float32): Float32 =>
   val d = v * DT
   val s = p + d
-  if s < ZERO then ZERO - s else if s > BOUND then BOUND2 - s else s
+  return if s < ZERO then ZERO - s else if s > BOUND then BOUND2 - s else s
 
 val flip = (p: Float32, v: Float32): Float32 =>
   val d = v * DT
   val s = p + d
-  if s < ZERO || s > BOUND then ZERO - v else v
+  return if s < ZERO || s > BOUND then ZERO - v else v
 
 val step = (p: Particle): Null =>
   val nx = bounce(p["x"], p["vx"])
@@ -61,7 +61,7 @@ val q = (v: Float32): Int64 => toInt32(v * 64.0f32) + 0i64
 val checksumRecords = (ps: Particle[]): Int64 =>
   var total = 0i64
   ps.for(p => total = total + q(p["x"]) + q(p["y"]) + q(p["z"]) + q(p["vx"]) + q(p["vy"]) + q(p["vz"]))
-  total
+  return total
 
 val buildRecords = (n: Int32): Particle[] =>
   val ps: Particle[] = []
@@ -83,7 +83,7 @@ val buildRecords = (n: Int32): Particle[] =>
       "vz": vel(s6)
     })
   )
-  ps
+  return ps
 
 val shuffle = (ps: Particle[]): Null =>
   var state = 99i64
@@ -104,7 +104,7 @@ val runRecords = (n: Int32, frames: Int32, shuffled: Boolean): Int64 =>
   val t1 = startTimer()
   range(0, frames).for(f => ps.for(p => step(p)))
   printErr("frame_ms=${toString(elapsed(t1))}")
-  checksumRecords(ps)
+  return checksumRecords(ps)
 
 val runColumns = (n: Int32, frames: Int32): Int64 =>
   val t0 = startTimer()
@@ -151,7 +151,7 @@ val runColumns = (n: Int32, frames: Int32): Int64 =>
   printErr("frame_ms=${toString(elapsed(t1))}")
   var total = 0i64
   range(0, n).for(i => total = total + q(x[i]) + q(y[i]) + q(z[i]) + q(vx[i]) + q(vy[i]) + q(vz[i]))
-  total
+  return total
 
 val argv = args()
 val mode = if length(argv) > 0 then argv[0] else "aos"

@@ -19,7 +19,7 @@ export val summarize = (results: TaskResult[]): Summary =>
   val total = results.length()
   val passed = countOutcome(results, "pass")
   val errored = countOutcome(results, "error")
-  {
+  return {
     "total": total,
     "passed": passed,
     "failed": total - passed,
@@ -43,4 +43,4 @@ val footerFor = (s: Summary): String =>
 // Render the full report: a line per task plus a summary footer.
 export val render = (results: TaskResult[]): String =>
   val body = results.map(line).join("\n")
-  "=== task run ===\n${body}\n${footerFor(summarize(results))}"
+  return "=== task run ===\n${body}\n${footerFor(summarize(results))}"

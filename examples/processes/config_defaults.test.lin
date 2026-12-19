@@ -14,21 +14,21 @@ replace getEnv = (name: String): String | Null =>
 val s = suite("config defaults", [
   test("a below-minimum max-parallel falls back to the default", () =>
     val c = loadConfig()
-    [
+    return [
       expect(c["maxParallel"]).toBe(4)
     ]
   ),
 
   test("an unparseable retries value falls back to the default", () =>
     val c = loadConfig()
-    [
+    return [
       expect(c["retries"]).toBe(2)
     ]
   ),
 
   test("an unset CI flag is false", () =>
     val c = loadConfig()
-    [
+    return [
       expect(c["ci"]).toBe(false)
     ]
   )

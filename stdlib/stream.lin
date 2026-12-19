@@ -117,7 +117,7 @@ export val collect = (s: Stream<UInt8[]>): UInt8[] | Error =>
 export val collect = <T>(s: Stream<T>): T[] | Error =>
   val out: T[] = []
   val r = for(s, item => lin_push(out, item))
-  match r
+  return match r
     is Error => r
     else => out
 

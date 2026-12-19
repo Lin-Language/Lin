@@ -383,6 +383,13 @@ pub enum TypedExpr {
         pattern: TypedPattern,
         span: Span,
     },
+    /// `return value` (spec §14.3) in a position that is not the function's final value: leaves
+    /// the innermost function with `value` (`NullLit` for a bare `return`). It diverges, so its
+    /// type is `Never`. A `return` in tail position never reaches this node: it is just its value.
+    Return {
+        value: Box<TypedExpr>,
+        span: Span,
+    },
 }
 
 impl TypedExpr {
@@ -430,6 +437,7 @@ impl TypedExpr {
             TypedExpr::StringInterp { .. } => Type::Str,
             TypedExpr::Is { .. } => Type::Bool,
             TypedExpr::Has { .. } => Type::Bool,
+            TypedExpr::Return { .. } => Type::Never,
         }
     }
 
@@ -459,6 +467,7 @@ impl TypedExpr {
             TypedExpr::Is { span, .. } => *span,
             TypedExpr::Has { span, .. } => *span,
             TypedExpr::IndexSet { span, .. } => *span,
+            TypedExpr::Return { span, .. } => *span,
         }
     }
 }
@@ -545,4 +554,75 @@ pub struct TypedPatternField {
 pub enum TypedStringPart {
     Literal(String),
     Expr(TypedExpr),
+}
+
+pub use crate::checker::thread_globals::{for_each_result_value, for_each_return};
+
+
+/// Every direct child expression of `expr`, mutably (statement values and branch bodies included).
+pub fn for_each_child_mut(expr: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr)) {
+    match expr {
+        TypedExpr::BinaryOp { left, right, .. } => { f(left); f(right); }
+        TypedExpr::UnaryOp { operand, .. } => f(operand),
+        TypedExpr::Coerce { expr, .. } => f(expr),
+        TypedExpr::LocalSet { value, .. } => f(value),
+        TypedExpr::Call { func, args, .. } => { f(func); for a in args { f(a); } }
+        TypedExpr::If { cond, then_br, else_br, .. } => { f(cond); f(then_br); f(else_br); }
+        TypedExpr::FromJson { value, .. } => f(value),
+        TypedExpr::Match { scrutinee, arms, .. } => {
+            f(scrutinee);
+            for arm in arms {
+                if let Some(g) = arm.guard.as_mut() { f(g); }
+                f(&mut arm.body);
+            }
+        }
+        TypedExpr::Block { stmts, expr, .. } => {
+            for s in stmts { for_each_child_stmt_mut(s, f); }
+            f(expr);
+        }
+        TypedExpr::Function { params, body, .. } => {
+            for p in params.iter_mut() { if let Some(d) = p.default.as_mut() { f(d); } }
+            f(body);
+        }
+        TypedExpr::MakeObject { fields, spreads, computed_fields, .. } => {
+            for (_, v) in fields { f(v); }
+            for s in spreads { f(s); }
+            for (k, v) in computed_fields { f(k); f(v); }
+        }
+        TypedExpr::MakeArray { elements, spreads, .. } => {
+            for e in elements { f(e); }
+            for (_, s) in spreads { f(s); }
+        }
+        TypedExpr::Index { object, key, .. } => { f(object); f(key); }
+        TypedExpr::FieldGet { object, .. } => f(object),
+        TypedExpr::IndexSet { object, key, value, .. } => { f(object); f(key); f(value); }
+        TypedExpr::StringInterp { parts, .. } => {
+            for p in parts.iter_mut() { if let TypedStringPart::Expr(e) = p { f(e); } }
+        }
+        TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => f(expr),
+        TypedExpr::Return { value, .. } => f(value),
+        _ => {}
+    }
+}
+
+/// The value of every `return` that leaves the function whose body is `e`, anywhere in it; nested
+/// functions are not entered.
+pub fn for_each_return_mut(e: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr)) {
+    match e {
+        TypedExpr::Function { .. } => {}
+        TypedExpr::Return { value, .. } => {
+            f(value);
+            for_each_return_mut(value, f);
+        }
+        other => for_each_child_mut(other, &mut |c| for_each_return_mut(c, f)),
+    }
+}
+
+pub fn for_each_child_stmt_mut(stmt: &mut TypedStmt, f: &mut dyn FnMut(&mut TypedExpr)) {
+    match stmt {
+        TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => f(value),
+        TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => f(value),
+        TypedStmt::Expr(e) => f(e),
+        _ => {}
+    }
 }

@@ -28,4 +28,4 @@ export val solve = (a: String, b: String): Int32 =>
         set(dp, i * (n + 1) + j, best + 1)
     )
   )
-  dp[m * (n + 1) + n]
+  return dp[m * (n + 1) + n]

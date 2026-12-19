@@ -130,16 +130,16 @@ export val range = (start: Int64, end: Int64, step: Int64): Int32[] =>
       val keep = cur < e
       if keep then push(result, cur)
       cur = cur + st
-      keep
+      return keep
     )
   else if st < 0 then
     whileLoop(() =>
       val keep = cur > e
       if keep then push(result, cur)
       cur = cur + st
-      keep
+      return keep
     )
-  result
+  return result
 
 // Build an opaque Iterator that yields the elements of `arr` in order.
 // @param arr  the backing array (its element type is recovered at the consuming combinator, not pinned here).
@@ -238,13 +238,13 @@ export val findMap = <T, U>(arr: T[] | Iterator | Stream, f: (T, Int32) => U | N
   var result: U | Null = null
   arr.while((item, idx) =>
     val r = f(item, idx)
-    match r
+    return match r
       is Null => true
       else =>
         result = r
         false
   )
-  result
+  return result
 
 // Map each item to an inner array and concatenate all the results into one array.
 // @param arr  an Array, Iterator, or Stream of `T`.
@@ -257,9 +257,9 @@ export val flatMap = <T, U>(arr: T[] | Iterator | Stream, f: (T, Int32) => U[]):
   arr.for(item =>
     val inner = f(item, idx)
     idx = idx + 1
-    inner.for(x => push(result, x))
+    return inner.for(x => push(result, x))
   )
-  result
+  return result
 
 // Take the first `n` items. Safe over an infinite source (`count`/infinite-`repeat`/`cycle`): it
 // stops pulling after `n` items rather than materialising the whole source.
@@ -273,9 +273,9 @@ export val take = <T>(arr: T[] | Iterator | Stream, n: Int32): T[] =>
   lin_while(arr, item =>
     if i < n then push(result, item)
     i = i + 1
-    i < n
+    return i < n
   )
-  result
+  return result
 
 // Skip the first `n` items and keep the rest.
 // @param arr  an Array, Iterator, or Stream of `T`.
@@ -290,7 +290,7 @@ export val drop = <T>(arr: T[] | Iterator | Stream, n: Int32): T[] =>
     if i >= start then push(result, item)
     i = i + 1
   )
-  result
+  return result
 
 // Take leading items while `f` returns `true`, stopping at (and excluding) the first that fails.
 // @param arr  an Array, Iterator, or Stream of `T`.
@@ -304,9 +304,9 @@ export val takeWhile = <T>(arr: T[] | Iterator | Stream, f: (T, Int32) => Boolea
     val keep = f(item, idx)
     idx = idx + 1
     if keep then push(result, item)
-    keep
+    return keep
   )
-  result
+  return result
 
 // Skip leading items while `f` returns `true`, then keep everything from the first failure onward.
 // @param arr  an Array, Iterator, or Stream of `T`.
@@ -321,9 +321,9 @@ export val dropWhile = <T>(arr: T[] | Iterator | Stream, f: (T, Int32) => Boolea
     val keep = !dropping || !f(item, idx)
     idx = idx + 1
     dropping = if keep then false else dropping
-    if keep then push(result, item)
+    return if keep then push(result, item) else null
   )
-  result
+  return result
 
 // Collapse one level of nesting, concatenating the sub-arrays in order.
 // @param arr  an array of arrays (`T[][]`).
@@ -346,13 +346,15 @@ export val sliding = <T>(src: T[] | Iterator | Stream, size: Int32): T[][] =>
     push(buf, item)
     if length(buf) > w then
       buf = lin_array_slice_dyn(buf, 1, length(buf))
-    if length(buf) >= w then
+    return if length(buf) >= w then
       // Build the window from the `w` slots of `buf`.
       val window: T[] = []
       rangeFill(window, buf, 0, w)
       push(result, window)
+    else
+      null
   )
-  result
+  return result
 
 // Private helper (std/iter self-contained): append `buf[base .. base+count]` into `window`.
 val rangeFill = <T>(window: T[], buf: T[], base: Int32, count: Int32): Null =>
@@ -371,7 +373,7 @@ export val pairwise = <T>(src: T[] | Iterator | Stream): [T, T][] =>
     prev = item
     have = true
   )
-  result
+  return result
 
 // Combine two sources element-wise with `f` in a single pass (the fused `zip(a, b).map(f)`).
 // @param a  the first source, an `A[]` or a Stream of `A`.
@@ -385,7 +387,7 @@ export val zipWith = <A, B, C>(a: A[] | Stream, b: B[], f: (A, B) => C): C[] =>
     if i < length(b) then push(result, f(item, b[i]))
     i = i + 1
   )
-  result
+  return result
 
 // Insert `sep` between every pair of adjacent items (not before the first, not after the last).
 // @param src  an Array, Iterator, or Stream of `T`.
@@ -399,7 +401,7 @@ export val intersperse = <T>(src: T[] | Iterator | Stream, sep: T): T[] =>
     push(result, item)
     first = false
   )
-  result
+  return result
 
 // Collapse consecutive runs of equal items to a single item, using deep structural equality (`==`).
 // Distinct from `std/array.unique`, which dedups globally.
@@ -414,7 +416,7 @@ export val dedup = <T>(src: T[] | Iterator | Stream): T[] =>
     prev = item
     have = true
   )
-  result
+  return result
 
 // Infinite stream constructors. These build a lazy `Stream<T>` pull-source (the same backend that
 // powers file/socket streams), rather than an eager array that would try to materialise an infinite

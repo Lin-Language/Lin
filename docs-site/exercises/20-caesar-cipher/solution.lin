@@ -5,7 +5,7 @@ import { range, reduce } from "std/iter"
 export val solve = (s: String, shift: Int32): String =>
   val n = lengthBytes(s)
   val realShift = shift % 26
-  range(0, n).reduce("", (acc, i) =>
+  return range(0, n).reduce("", (acc, i) =>
     val b = byteAt(s, i)
     val c = if b >= 65 && b <= 90 then
       fromCharCode((b - 65 + realShift) % 26 + 65)
@@ -13,5 +13,5 @@ export val solve = (s: String, shift: Int32): String =>
       fromCharCode((b - 97 + realShift) % 26 + 97)
     else
       fromCharCode(b)
-    "${acc}${c}"
+    return "${acc}${c}"
   )

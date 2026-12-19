@@ -681,6 +681,47 @@ is a capture. Captures are sorted by slot so environment layouts are determinist
 null-test narrowing, ownership and RC paths unchanged; codegen has no `??` case. `Expr::Coalesce` exists only so the
 formatter can write `??` back out as written. New syntactic sugar should follow this pattern.
 
+### `return`
+
+`return` (ADR-050) is `Expr::Return` in the AST and is checked, typed and lowered as a real construct.
+
+- **Placement** (`lin-parse/src/return_check.rs`, run at the top of `Checker::check_module`): `return` must be a
+  statement of a function body (directly, or as the body of an `if` branch / `match` arm / nested block in statement
+  position, or in a branch of a `val`/`var` initialiser). Module level and operands are errors. A function body is a
+  multi-statement body (`Checker::is_block_body`) when it is an `Expr::Block` with more than one statement; a block of
+  a single expression behaves exactly like a single expression written on the `=>` line.
+- **Checking** (`checker/returns.rs`): each function pushes a `RetFrame` (declared type, expected-type hint, the types
+  returned so far). A `return` in *tail* position is just its value, so tail shapes, narrowing, `is_tail_call` and TCO
+  are exactly those of an implicit-return body. Any other `return` becomes `TypedExpr::Return` of type `Never` whose
+  value is checked against the declared type (with expected-type propagation) and recorded in the frame. The function's
+  result type is the union of the body's tail type and the returned types; the body block's own `ty` is then set to that
+  type so an inlined body knows its exit type. In a multi-statement body a tail expression that is not `return`/`if`/`match`/block
+  is *discarded*: the end of the body yields `Null`, which is an error ("missing `return`") when the declared type
+  excludes `Null`. A `: Null` function discards any returned value.
+- **Control flow**: `Never` drops out of `if`/`match` joins (`join_branch_types`, `unify_types`). A statement that
+  diverges (`Checker::diverges`) makes the rest of its block unreachable (warning) and applies the narrowing of the
+  other branch to the following statements (`narrow_after_diverging`), so `if r is Error then return r` narrows `r`.
+  A branch that diverges contributes nothing at the join of the flow analysis (`checker/flow.rs`): its widenings are
+  undone and not added to the join's kills, and the facts `narrow_after_diverging` re-applies are dropped only when the
+  surviving branch widened the variable (or assigned inside a place it names). Every `return` value and tail leaf is
+  materialised in the function's result type (`adopt_result_values`), like the branches of an `if`/`match` join.
+  Scoping, shadowing and local-function hoisting are those of an ordinary block, because no code moves.
+- **Lowering** (`lin-ir/src/lower/func.rs`): `FuncBuilder.ret_exits` holds one `RetExit` per function or inlined lambda
+  body. `return v` lowers `v`, coerces it to the exit type, jumps to a single shared `ret_exit` block and continues in a
+  dead block (`diverged_blocks`, like the code after a `TailCall`). `finish_ret_exit` adds the fall-off value and emits a
+  `Phi` at the exit; the existing return-coercion code then runs once on that phi. `rc_insert` derives ownership from
+  liveness after lowering, so owned locals live at an early exit are released on that path like on any other branch;
+  captured-`var` cells made on a path that leaves early are freed at the exit. Inlined combinator lambdas
+  (`inline_lambda_body`, the packed-view variant and the direct body sites) open their own exit, so a `return` leaves only
+  the lambda. Compile time and code size are linear: nothing is duplicated.
+- **`lin migrate-return`** type-checks under the old meaning (`Checker.legacy_block_tail`, set from the compile
+  crate's `MIGRATING` flag; a body with no statement-position `return` keeps its old value; only multi-statement bodies get a `return`) and uses a separate
+  `.lin-cache` key salt so a normal build and a migration never read each other's cached modules.
+- **Warning**: an unannotated multi-statement body whose final statement is a pure value expression (arithmetic,
+  identifier, literal, literal array/object, index read) or a call with a non-`Null` result warns that the value is
+  probably a forgotten `return`. A function checked against an expected function type (a callback argument) is exempt
+  for calls, since it may end in a call made for its effect; assignments never warn.
+
 ### `fromJson` and `is <Record>` share one schema interpreter
 
 Codegen emits a compact static schema descriptor per call site (`DescEncoder`), and one runtime interpreter walks

@@ -93,7 +93,7 @@ fn place_path_of_expr(expr: &Expr) -> Option<PlacePath> {
 
 /// True if `name` appears anywhere in `path` — as the root or as an identifier key. Reassigning
 /// such an identifier invalidates the narrowing (the path may denote a different slot/value).
-fn place_path_mentions(path: &PlacePath, name: &str) -> bool {
+pub(crate) fn place_path_mentions(path: &PlacePath, name: &str) -> bool {
     match path {
         PlacePath::Root(n) => n == name,
         PlacePath::Index(base, key) => {
@@ -179,9 +179,25 @@ fn merge_side_into(acc: &mut Vec<NarrowTest>, incoming: Vec<NarrowTest>, side: S
 /// branch (or `None` when that branch does not tighten the type). See `Checker::null_test_narrowing`.
 #[derive(Clone)]
 pub(crate) struct NarrowTest {
-    place: NarrowPlace,
+    pub(crate) place: NarrowPlace,
     then_ty: Option<Type>,
     else_ty: Option<Type>,
+}
+
+impl NarrowTest {
+    /// The identifier the tested place is rooted at.
+    pub(crate) fn root_name(&self) -> &str {
+        fn root(p: &PlacePath) -> &str {
+            match p {
+                PlacePath::Root(n) => n,
+                PlacePath::Index(base, _) => root(base),
+            }
+        }
+        match &self.place {
+            NarrowPlace::Ident(n) => n,
+            NarrowPlace::Index(p) => root(p),
+        }
+    }
 }
 
 impl Checker {
@@ -194,7 +210,7 @@ impl Checker {
     fn inherits_tail_position(expr: &Expr) -> bool {
         match expr {
             Expr::Call { .. } | Expr::DotCall { .. } | Expr::If { .. } | Expr::Match { .. }
-            | Expr::Coalesce { .. }
+            | Expr::Coalesce { .. } | Expr::Return(..)
             | Expr::Block(..) | Expr::Function { .. } => true,
             Expr::TupleArgs(exprs, _) => exprs.len() == 1,
             _ => false,
@@ -215,6 +231,9 @@ impl Checker {
             let r = self.check_expr(expr, expected);
             self.dynamic_literal = false;
             return r;
+        }
+        if let Some(r) = self.discard_tail_leaf(expr) {
+            return Ok(self.coerce_literal_dynamic_parts(r?, expected));
         }
         let r = if self.in_tail_position && !Self::inherits_tail_position(expr) {
             self.in_tail_position = false;
@@ -478,6 +497,9 @@ impl Checker {
     }
 
     fn check_expr_node(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
+        if let Expr::Return(value, span) = expr {
+            return self.check_return(value.as_deref(), *span, Some(expected));
+        }
         // For function expressions with a known expected function type, use the expected
         // param types to guide inference (bidirectional type checking).
         if let (Expr::Function { type_params, params, return_type, body, span, full_span: _ }, Type::Function { params: expected_params, ret: expected_ret, .. }) = (expr, expected) {
@@ -784,7 +806,9 @@ impl Checker {
                 let narrowing_facts = self.compound_condition_narrowings(condition);
                 let index_narrow_base = self.index_narrowings.len();
                 let mut kills = std::collections::HashSet::new();
-                let typed_then = self.in_branch(&mut kills, |this| {
+                let mut then_kills = std::collections::HashSet::new();
+                let ev0 = self.index_events.len();
+                let typed_then = self.in_branch(&mut then_kills, |this| {
                     this.env.push_scope();
                     this.apply_narrowings_list(&narrowing_facts, true);
                     let r = this.check_branch_against(then_branch, expected);
@@ -792,10 +816,17 @@ impl Checker {
                     this.index_narrowings.truncate(index_narrow_base);
                     r
                 })?;
-                let consumed_then = self.consumed_streams.clone();
-                self.consumed_streams = consumed_before;
+                let then_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
+                let then_events = std::mem::take(&mut self.last_branch_events);
+                let then_diverges = Self::diverges(&typed_then);
+                if !then_diverges {
+                    kills.extend(then_kills.iter().copied());
+                }
+                let consumed_then = if then_diverges { consumed_before.clone() } else { self.consumed_streams.clone() };
+                self.consumed_streams = consumed_before.clone();
                 self.in_tail_position = in_tail;
-                let typed_else = self.in_branch(&mut kills, |this| {
+                let mut else_kills = std::collections::HashSet::new();
+                let typed_else = self.in_branch(&mut else_kills, |this| {
                     this.env.push_scope();
                     this.apply_narrowings_list(&narrowing_facts, false);
                     let r = this.check_branch_against(else_branch, expected);
@@ -803,7 +834,25 @@ impl Checker {
                     this.index_narrowings.truncate(index_narrow_base);
                     r
                 })?;
+                let else_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
+                let else_events = std::mem::take(&mut self.last_branch_events);
+                let else_diverges = Self::diverges(&typed_else);
+                if else_diverges {
+                    self.consumed_streams = consumed_before;
+                } else {
+                    kills.extend(else_kills.iter().copied());
+                }
                 self.join_branches(&kills);
+                self.survivor_kills = match (then_diverges, else_diverges) {
+                    (true, false) => else_touched,
+                    (false, true) => then_touched,
+                    _ => std::collections::HashSet::new(),
+                };
+                self.survivor_events = match (then_diverges, else_diverges) {
+                    (true, false) => else_events,
+                    (false, true) => then_events,
+                    _ => Vec::new(),
+                };
                 self.consumed_streams.extend(consumed_then);
                 // Both branches were CHECKED compatible against `expected` (the declared
                 // return / context type). Prefer `expected` itself as the result type when it
@@ -883,6 +932,7 @@ impl Checker {
             // itself ("Undefined variable") — while the same helper with a plain `Int32` return
             // (inferred via `infer_block`) worked.
             self.forward_declare_functions_in(stmts);
+            let index_narrow_base = self.index_narrowings.len();
             let mut typed_stmts = Vec::new();
             // A block's non-final statements are NOT in tail position; only its final expression
             // is. Clear the flag while checking the statements (mirroring `infer_block`) so a
@@ -891,13 +941,19 @@ impl Checker {
             // yielding an undefined-SSA-temp crash in codegen. Restore for the final expression.
             let block_tail = self.in_tail_position;
             self.in_tail_position = false;
+            let mut diverged = false;
             for stmt in stmts {
-                self.check_stmt_into(stmt, &mut typed_stmts)?;
+                self.check_stmt_and_flow(stmt, &mut typed_stmts, &mut diverged)?;
             }
+            self.in_tail_position = block_tail && !diverged;
+            if diverged {
+                self.warn_unreachable_tail(final_expr);
+            }
+            let typed_final = if diverged { self.infer_expr(final_expr)? } else { self.check_expr(final_expr, expected)? };
             self.in_tail_position = block_tail;
-            let typed_final = self.check_expr(final_expr, expected)?;
-            let block_ty = typed_final.ty();
+            let block_ty = if diverged { Type::Never } else { typed_final.ty() };
             self.env.pop_scope();
+            self.index_narrowings.truncate(index_narrow_base);
             return Ok(TypedExpr::Block {
                 stmts: typed_stmts,
                 expr: Box::new(typed_final),
@@ -1059,6 +1115,9 @@ impl Checker {
     }
 
     fn infer_expr_node(&mut self, expr: &Expr) -> Result<TypedExpr, Diagnostic> {
+        if let Some(r) = self.discard_tail_leaf(expr) {
+            return r;
+        }
         if self.in_tail_position && !Self::inherits_tail_position(expr) {
             self.in_tail_position = false;
             let r = self.infer_expr_dispatch(expr);
@@ -1102,6 +1161,7 @@ impl Checker {
             Expr::StringLit(s, span) => Ok(TypedExpr::StringLit(s.clone(), Type::Str, *span)),
             Expr::BoolLit(b, span)   => Ok(TypedExpr::BoolLit(*b, *span)),
             Expr::NullLit(span)      => Ok(TypedExpr::NullLit(*span)),
+            Expr::Return(value, span) => self.check_return(value.as_deref(), *span, None),
             Expr::Ident(name, span)  => self.infer_ident(name, *span),
             Expr::BinaryOp { left, op, right, span } => self.infer_binary_op(left, *op, right, *span),
             Expr::Coalesce { left, right, span } => self.infer_coalesce(left, right, *span),
@@ -2326,6 +2386,7 @@ impl Checker {
     /// longer holds. Conservative by design: clearing too much only loses a narrowing (re-widens to
     /// `T | Null`), never unsoundly keeps a stale one. Called from assignment checking.
     pub(crate) fn clear_index_narrowings_for(&mut self, name: &str) {
+        self.index_events.push(Some(name.to_string()));
         self.index_narrowings.retain(|n| !place_path_mentions(&n.path, name));
     }
 
@@ -2352,6 +2413,7 @@ impl Checker {
     }
 
     pub(crate) fn clear_index_narrowings_after_call(&mut self) {
+        self.index_events.push(None);
         // A sum-variant hint on an immutable binding survives a call: the binding cannot be reassigned
         // and a field write never changes the variant.
         let kept: Vec<IndexNarrow> = std::mem::take(&mut self.index_narrowings)
@@ -2403,7 +2465,8 @@ impl Checker {
         // narrowings are scoped by push_scope/pop_scope instead).
         let index_narrow_base = self.index_narrowings.len();
         let mut kills = std::collections::HashSet::new();
-        let typed_then = self.in_branch(&mut kills, |this| {
+        let mut then_kills = std::collections::HashSet::new();
+        let typed_then = self.in_branch(&mut then_kills, |this| {
             this.env.push_scope();
             this.apply_narrowings_list(&narrowing_facts, true);
             let r = this.infer_expr(then_branch);
@@ -2411,10 +2474,17 @@ impl Checker {
             this.index_narrowings.truncate(index_narrow_base);
             r
         })?;
-        let consumed_then = self.consumed_streams.clone();
-        self.consumed_streams = consumed_before;
+        let then_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
+                let then_events = std::mem::take(&mut self.last_branch_events);
+        let then_diverges = Self::diverges(&typed_then);
+        if !then_diverges {
+            kills.extend(then_kills.iter().copied());
+        }
+        let consumed_then = if then_diverges { consumed_before.clone() } else { self.consumed_streams.clone() };
+        self.consumed_streams = consumed_before.clone();
         self.in_tail_position = in_tail;
-        let typed_else = self.in_branch(&mut kills, |this| {
+        let mut else_kills = std::collections::HashSet::new();
+        let typed_else = self.in_branch(&mut else_kills, |this| {
             this.env.push_scope();
             this.apply_narrowings_list(&narrowing_facts, false);
             let r = this.infer_expr(else_branch);
@@ -2422,8 +2492,25 @@ impl Checker {
             this.index_narrowings.truncate(index_narrow_base);
             r
         })?;
+        let else_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
+                let else_events = std::mem::take(&mut self.last_branch_events);
+        let else_diverges = Self::diverges(&typed_else);
+        if else_diverges {
+            self.consumed_streams = consumed_before;
+        } else {
+            kills.extend(else_kills.iter().copied());
+        }
         self.join_branches(&kills);
-        // Merge: union of both branches' consumed sets.
+        self.survivor_kills = match (then_diverges, else_diverges) {
+            (true, false) => else_touched,
+            (false, true) => then_touched,
+            _ => std::collections::HashSet::new(),
+        };
+        self.survivor_events = match (then_diverges, else_diverges) {
+            (true, false) => else_events,
+            (false, true) => then_events,
+            _ => Vec::new(),
+        };
         self.consumed_streams.extend(consumed_then);
         let then_ty = typed_then.ty();
         let else_ty = typed_else.ty();
@@ -2502,6 +2589,14 @@ impl Checker {
     pub(crate) fn join_branch_types(&self, then_ty: Type, else_ty: Type) -> Type {
         // TypeVar ids ≥ 9001 are quantified generic params; the AnyVal wildcard is u32::MAX.
         const GENERIC_TV_BASE: u32 = 9000;
+
+        // A branch that never completes (it ends in `return`) contributes nothing to the join.
+        if then_ty == Type::Never {
+            return else_ty;
+        }
+        if else_ty == Type::Never {
+            return then_ty;
+        }
 
         // Arm 1 — empty-array branch: `Array(Never)` (bottom array `[]`) must not win.
         // `types_compatible` treats `Never[]` as assignable to/from anything, so the collapse in
@@ -2883,7 +2978,7 @@ impl Checker {
     /// `{ "type": "error", "message": String }` (so it subtracts the union's Error member);
     /// `is Int32` / `is <Name>` → the resolved named/scalar type. Soundness for the resolved type
     /// is delegated to `without_variant`, which only subtracts an exactly-matching union member.
-    fn arm_excluded_type(&self, arm: &MatchArm, scrutinee_ty: &Type) -> Option<Type> {
+    pub(crate) fn arm_excluded_type(&self, arm: &MatchArm, scrutinee_ty: &Type) -> Option<Type> {
         let lin_parse::ast::MatchPattern::Is(pat) = &arm.pattern else { return None };
         match pat {
             lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
@@ -2921,7 +3016,7 @@ impl Checker {
         };
         let mut typed_arms = Vec::new();
         let mut arm_types = Vec::new();
-        let mut kills = std::collections::HashSet::new();
+        let mut flow = self.begin_arms();
         // Flow-narrow the scrutinee union across arms: once a preceding guard-free `is X` arm has
         // handled (and thus excluded) the `X` case, every subsequent arm (notably `else`) sees the
         // scrutinee narrowed to the complement (`union minus X`). Generalizes the old Null-only
@@ -2929,11 +3024,13 @@ impl Checker {
         // `complement_narrowing`.
         for (i, arm) in arms.iter().enumerate() {
             let narrowed = self.complement_narrowing(&scrutinee_ty, arms, i);
-            let typed_arm = self.in_branch(&mut kills, |this| this.check_match_arm_against(arm, &scrutinee_ty, scrutinee_name, expected, narrowed.as_ref()))?;
+            let typed_arm = self.run_arm(&mut flow, |a: &TypedMatchArm| Self::diverges(&a.body), |this| {
+                this.check_match_arm_against(arm, &scrutinee_ty, scrutinee_name, expected, narrowed.as_ref())
+            })?;
             arm_types.push(typed_arm.body.ty());
             typed_arms.push(typed_arm);
         }
-        self.join_branches(&kills);
+        self.finish_arms(flow);
         // Prefer the (structured) `expected` as the result type — every arm was CHECKED
         // compatible against it (see the `if` counterpart for the full rationale: re-`unify`ing
         // the arm types expands a recursive sum union's `Named` children to structural `Object`,
@@ -2980,21 +3077,18 @@ impl Checker {
         // Affine branch merge (streams brief §7): each arm starts from the consumed set AFTER the
         // scrutinee (the scrutinee runs once, before every arm); afterwards a Stream is consumed
         // if it was consumed in ANY arm (conservative). Mirrors `infer_if`.
-        let consumed_before_arms = self.consumed_streams.clone();
-        let mut consumed_union = consumed_before_arms.clone();
-        let mut kills = std::collections::HashSet::new();
+        let mut flow = self.begin_arms();
         // See `check_match`: narrow the scrutinee to the complement of every preceding guard-free
         // `is X` arm (the `X` cases are already handled) in arms reached after them.
         for (i, arm) in arms.iter().enumerate() {
-            self.consumed_streams = consumed_before_arms.clone();
             let narrowed = self.complement_narrowing(&scrutinee_ty, arms, i);
-            let typed_arm = self.in_branch(&mut kills, |this| this.check_match_arm(arm, &scrutinee_ty, scrutinee_name, narrowed.as_ref()))?;
-            consumed_union.extend(self.consumed_streams.iter().copied());
+            let typed_arm = self.run_arm(&mut flow, |a: &TypedMatchArm| Self::diverges(&a.body), |this| {
+                this.check_match_arm(arm, &scrutinee_ty, scrutinee_name, narrowed.as_ref())
+            })?;
             arm_types.push(typed_arm.body.ty());
             typed_arms.push(typed_arm);
         }
-        self.join_branches(&kills);
-        self.consumed_streams = consumed_union;
+        self.finish_arms(flow);
         self.reject_function_branch_crossing(&arm_types, span)?;
         let result_type = if arm_types.is_empty() { Type::Never } else { unify_types(&drop_empty_array_arms(&arm_types)) };
         // Path-11: a function-typed match (arms returning distinct lambdas) carries the JOIN of the
@@ -3034,18 +3128,23 @@ impl Checker {
         let mut typed_stmts = Vec::new();
         let block_tail = self.in_tail_position;
         self.in_tail_position = false;
+        let mut diverged = false;
         for stmt in stmts {
-            match self.check_stmt_into(stmt, &mut typed_stmts) {
+            match self.check_stmt_and_flow(stmt, &mut typed_stmts, &mut diverged) {
                 Ok(()) => {}
                 Err(diag) => { self.env.pop_scope(); self.index_narrowings.truncate(index_narrow_base); return Err(diag); }
             }
         }
-        self.in_tail_position = block_tail;
+        self.in_tail_position = block_tail && !diverged;
+        if diverged {
+            self.warn_unreachable_tail(final_expr);
+        }
         let typed_final = match self.infer_expr(final_expr) {
             Ok(t) => t,
             Err(diag) => { self.env.pop_scope(); self.index_narrowings.truncate(index_narrow_base); return Err(diag); }
         };
-        let ty = typed_final.ty();
+        self.in_tail_position = block_tail;
+        let ty = if diverged { Type::Never } else { typed_final.ty() };
         self.env.pop_scope();
         self.index_narrowings.truncate(index_narrow_base);
         Ok(TypedExpr::Block { stmts: typed_stmts, expr: Box::new(typed_final), ty, span })
@@ -4026,6 +4125,7 @@ impl Checker {
         // Conservatively keyed on the ROOT identifier: clearing all narrowings under that root is
         // sound (over-clearing only re-widens), and avoids reasoning about index aliasing.
         if let Some(root) = expr_place_root(object) {
+            self.index_events.push(Some(root.to_string()));
             // A field write never changes a sum value's variant, so the root's own variant hint survives.
             self.index_narrowings.retain(|n| matches!(&n.path, PlacePath::Root(r) if r == root) || !place_path_mentions(&n.path, root));
         }
@@ -4359,6 +4459,7 @@ fn all_tails_array_literals(e: &lin_parse::ast::Expr) -> bool {
         }
         Expr::Match { arms, .. } => arms.iter().all(|a| all_tails_array_literals(&a.body)),
         Expr::Block(_, tail, _, _) => all_tails_array_literals(tail),
+        Expr::Return(Some(v), _) => all_tails_array_literals(v),
         _ => false,
     }
 }
@@ -4376,7 +4477,10 @@ pub(crate) fn array_literal_tails(expected: &Type, expr: &lin_parse::ast::Expr) 
 /// `FixedArray`-expected block-push path.
 fn final_expr_of_block(expr: &lin_parse::ast::Expr) -> Option<&lin_parse::ast::Expr> {
     if let lin_parse::ast::Expr::Block(_, final_expr, _, _) = expr {
-        Some(final_expr.as_ref())
+        match final_expr.as_ref() {
+            lin_parse::ast::Expr::Return(Some(v), _) => Some(v.as_ref()),
+            other => Some(other),
+        }
     } else {
         None
     }

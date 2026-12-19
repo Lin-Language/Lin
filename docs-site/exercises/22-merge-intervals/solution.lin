@@ -4,7 +4,7 @@ import { range, for } from "std/iter"
 
 export val solve = (intervals: Int32[][]): Int32[][] =>
   val n = intervals.length()
-  if n == 0 then
+  return if n == 0 then
     val r: Int32[][] = []
     r
   else

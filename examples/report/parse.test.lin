@@ -13,7 +13,7 @@ val s = suite("parse", [
 
   test("extracts and trims name and score", () =>
     val r = parseRow("Alice, 85")["value"]
-    [
+    return [
       expect(r["name"]).toBe("Alice"),
       expect(r["score"]).toBe(85)
     ]
@@ -21,7 +21,7 @@ val s = suite("parse", [
 
   test("tolerates surrounding whitespace", () =>
     val r = parseRow("  Bob ,  92 ")["value"]
-    [
+    return [
       expect(r["name"]).toBe("Bob"),
       expect(r["score"]).toBe(92)
     ]

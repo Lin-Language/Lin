@@ -13,7 +13,7 @@ val s = suite("outcome combinators", [
   test("ok / err construct the tagged shapes", () =>
     val good: Result<Int32, String> = ok(1)
     val bad: Result<Int32, String> = err("e")
-    [
+    return [
       expect(good.isOk()).toBe(true),
       expect(bad.isOk()).toBe(false)
     ]
@@ -22,7 +22,7 @@ val s = suite("outcome combinators", [
   test("andThen runs f on success", () =>
     val r: Result<Int32, String> = ok(5)
     val out: Result<Int32, String> = andThen(r, checkPos)
-    [
+    return [
       expect(out["value"]).toBe(5)
     ]
   ),
@@ -30,7 +30,7 @@ val s = suite("outcome combinators", [
   test("andThen short-circuits on failure (f not run)", () =>
     val r: Result<Int32, String> = err("boom")
     val out: Result<Int32, String> = andThen(r, checkPos)
-    [
+    return [
       expect(out["error"]).toBe("boom")
     ]
   ),
@@ -38,35 +38,35 @@ val s = suite("outcome combinators", [
   test("andThen can turn success into failure", () =>
     val r: Result<Int32, String> = ok(-3)
     val out: Result<Int32, String> = andThen(r, checkPos)
-    [
+    return [
       expect(out.isOk()).toBe(false)
     ]
   ),
 
   test("mapOk transforms a success value", () =>
     val r: Result<Int32, String> = ok(21)
-    [
+    return [
       expect(mapOk(r, dbl)["value"]).toBe(42)
     ]
   ),
 
   test("mapOk leaves a failure unchanged", () =>
     val r: Result<Int32, String> = err("e")
-    [
+    return [
       expect(mapOk(r, dbl)["error"]).toBe("e")
     ]
   ),
 
   test("unwrapOr returns the value on success", () =>
     val r: Result<Int32, String> = ok(7)
-    [
+    return [
       expect(unwrapOr(r, 0)).toBe(7)
     ]
   ),
 
   test("unwrapOr returns the default on failure", () =>
     val r: Result<Int32, String> = err("e")
-    [
+    return [
       expect(unwrapOr(r, 99)).toBe(99)
     ]
   )

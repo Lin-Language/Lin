@@ -10,6 +10,8 @@ pub struct TypeEnv {
     next_type_var: u32,
     /// Undo log of narrowings widened in place (`widen_slot`): (scope index, name, previous binding).
     widened: Vec<(usize, String, VarInfo)>,
+    /// Every variable the region that `end_branch` last closed widened, narrowed outside it or not.
+    pub last_branch_touched: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +83,7 @@ impl TypeEnv {
             next_slot: 0,
             next_type_var: 0,
             widened: Vec::new(),
+            last_branch_touched: Vec::new(),
         }
     }
 
@@ -159,8 +162,10 @@ impl TypeEnv {
     /// outside it, for the caller to widen at the join.
     pub fn end_branch(&mut self, mark: usize, depth: usize) -> Vec<usize> {
         let mut killed = Vec::new();
+        self.last_branch_touched.clear();
         let entries: Vec<_> = self.widened.drain(mark..).collect();
         for (idx, name, old) in entries.into_iter().rev() {
+            self.last_branch_touched.push(old.slot);
             if idx < depth {
                 killed.push(old.slot);
                 if let Some(scope) = self.scopes.get_mut(idx) {

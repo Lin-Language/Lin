@@ -18,7 +18,7 @@ val stripComment = (line: String): String =>
   val t = trimStart(line)
   // t starts with "//"
   val rest = substring(t, 2, length(t))
-  if startsWith(rest, " ") then substring(rest, 1, length(rest)) else rest
+  return if startsWith(rest, " ") then substring(rest, 1, length(rest)) else rest
 
 // Is this (trimmed) line a `//` comment?
 val isComment = (line: String): Boolean =>
@@ -38,12 +38,12 @@ val bannerTitle = (text: String): String =>
   val noBox = replaceAll(text, "─", "")
   val noDash = replaceAll(noBox, "-", "")
   val noEq = replaceAll(noDash, "=", "")
-  trim(noEq)
+  return trim(noEq)
 
 // Is this (trimmed) line the start of an exported declaration?
 val isExport = (line: String): Boolean =>
   val t = trimStart(line)
-  startsWith(t, "export val ") || startsWith(t, "export type ")
+  return startsWith(t, "export val ") || startsWith(t, "export type ")
 
 // Extract the exported NAME from an `export val NAME ...` / `export type NAME ...` line.
 val exportName = (line: String): String =>
@@ -53,7 +53,7 @@ val exportName = (line: String): String =>
   else
     substring(t, 12, length(t))
   // Name runs until the first space, ':', '=', '(' or '<'.
-  nameUntilDelim(afterKw, 0)
+  return nameUntilDelim(afterKw, 0)
 
 val nameUntilDelim = (s: String, i: Int32): String =>
   if i >= length(s) then
@@ -92,7 +92,7 @@ val signature = (line: String): String =>
   val t = trim(line)
   val noExport = substring(t, 7, length(t)) // drop "export "
   val arrow = topLevelArrow(noExport, 0, 0)
-  if startsWith(noExport, "type ") then
+  return if startsWith(noExport, "type ") then
     noExport
   else if arrow != -1 then
     trim(substring(noExport, 0, arrow))
@@ -269,7 +269,7 @@ val genModule = (modName: String, source: String): String =>
   )
   flush()
 
-  join(out, "\n")
+  return join(out, "\n")
 
 // List the stdlib modules (.lin, excluding .test.lin).
 val entriesJson = ls(stdlibDir, {})
@@ -290,7 +290,7 @@ mkdir(outDir, { "parents": true })
 modules.for(fname =>
   val modName = substring(fname, 0, length(fname) - 4) // drop ".lin"
   val srcJson = readFile("${stdlibDir}/${fname}")
-  if srcJson is Error then
+  return if srcJson is Error then
     print("  ERROR reading ${fname}")
     failed = true
   else

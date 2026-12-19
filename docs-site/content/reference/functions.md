@@ -7,22 +7,29 @@ val name = (param1: Type1, param2: Type2): ReturnType =>
   body
 ```
 
-Return type is optional and inferred where possible. Single-expression bodies go on the same line:
+Return type is optional and inferred where possible. A single-expression body can go on the same line:
 
 ```lin
 val add = (a: Int32, b: Int32) => a + b
 ```
 
-Multi-expression bodies use indentation:
+A body of several statements is indented and returns its value with `return`:
 
 ```lin
 val process = (x: Int32): Int32 =>
   val y = x * 2
   val z = y + 1
-  z
+  return z
 ```
 
-The final expression in a block is the return value. There is no `return` keyword.
+A single-expression body returns its expression implicitly, wherever it is written; a body of several statements returns only through `return`, and one that ends without it returns `Null`. `return` can appear anywhere in the block to leave the function early, and inside a lambda it leaves that lambda:
+
+```lin
+val firstEven = (xs: Int32[]): Int32 | Null =>
+  val found = xs.find(x => x % 2 == 0)
+  if found == null then return null
+  return found
+```
 
 ## Function types
 
@@ -172,7 +179,7 @@ A function captures all bindings from its defining scope. `val` bindings are imm
 ```lin
 val makeCounter = () =>
   var count = 0
-  {
+  return {
     "increment": () => count = count + 1,
     "get": () => count
   }

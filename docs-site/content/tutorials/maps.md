@@ -25,7 +25,7 @@ import { reduce } from "std/iter"
 
 val freq = ["a", "b", "b"].reduce({}, (acc: { String: Int32 }, w) =>
   acc[w] = (acc[w] ?? 0) + 1
-  acc
+  return acc
 )
 // {"a": 1, "b": 2}
 ```

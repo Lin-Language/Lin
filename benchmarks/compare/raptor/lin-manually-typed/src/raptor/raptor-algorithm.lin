@@ -45,10 +45,10 @@ export val scan = (raptor: RaptorAlgorithm, origins: StopTimes, date: DateNumber
     raptor.scanTransfers(results, markedStops, tt)
 
     markedStops = results.getMarkedStops()
-    markedStops.length() > 0
+    return markedStops.length() > 0
   )
 
-  results.finalize()
+  return results.finalize()
 
 val scanRoutes = (raptor: RaptorAlgorithm, results: ScanResults, routeScanner: RouteScanner, markedStops: StopIndex[], tt: Timetable) =>
   val queue = raptor["queueFactory"].getQueue(markedStops)
@@ -77,7 +77,7 @@ val scanRoutes = (raptor: RaptorAlgorithm, results: ScanResults, routeScanner: R
       val stopPi = routeStops[routeStopsBase + pi]
       val prevArrival = prevArrivals[stopPi]
 
-      if tripIdx >= 0 then
+      return if tripIdx >= 0 then
         val interchangeStop = interchange[stopPi.toInt32()]
         val sti = stopTimesBase + tripIdx.toUInt32() * numStops + pos.toUInt32()
         val arrival = stopTimes.arrivalTime(sti) + interchangeStop
@@ -94,6 +94,8 @@ val scanRoutes = (raptor: RaptorAlgorithm, results: ScanResults, routeScanner: R
         if newIdx >= 0 then
           tripIdx = newIdx
           boardingPoint = pos
+      else
+        null
     )
   )
 

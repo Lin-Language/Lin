@@ -10,7 +10,7 @@ val make = (i: Int64): P => { "x": i, "y": i * i }
 
 val tasks = range(0, 8).map(i =>
   val p = make(i)
-  async(() => weight(p, 2i64))
+  return async(() => weight(p, 2i64))
 )
 var total = 0i64
 tasks.for(t =>

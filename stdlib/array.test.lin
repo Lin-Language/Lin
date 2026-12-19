@@ -32,7 +32,7 @@ val s = suite("std/array", [
   test("push mutates array", () =>
     val arr = [1, 2]
     arr.push(3)
-    [
+    return [
       expect(arr.length()).toBe(3)
     ]
   ),
@@ -44,7 +44,7 @@ val s = suite("std/array", [
     val out: { "tag": Int32, "bytes": Int32[] }[] = []
     out.push({ "tag": 5, "bytes": [1, 2, 3] })
     out.push({ "tag": 6, "bytes": [4] })
-    [
+    return [
       expect(out[0]["tag"]).toBe(5),
       expect(out[1]["bytes"].toString()).toBe("[4]")
     ]
@@ -57,14 +57,14 @@ val s = suite("std/array", [
     val src: AnyVal = [10, 20, 30]
     val buf: UInt8[] = []
     range(0, 3).for(i => buf.push(src[i]))
-    [
+    return [
       expect(buf.toString()).toBe("[10, 20, 30]")
     ]
   ),
 
   test("concat two arrays", () =>
     val result = [1, 2].concat([3, 4])
-    [
+    return [
       expect(result.length()).toBe(4)
     ]
   ),
@@ -72,7 +72,7 @@ val s = suite("std/array", [
   test("range produces correct values", () =>
     val result: Int32[] = []
     range(0, 3).for(i => result.push(i))
-    [
+    return [
       expect(result.toString()).toBe("[0, 1, 2]")
     ]
   ),
@@ -80,7 +80,7 @@ val s = suite("std/array", [
   test("iterOf iterates over array elements", () =>
     val result: Int32[] = []
     iterOf([10, 20, 30]).for(x => result.push(x))
-    [
+    return [
       expect(result.toString()).toBe("[10, 20, 30]")
     ]
   ),
@@ -88,21 +88,21 @@ val s = suite("std/array", [
   test("iterOf over empty array produces nothing", () =>
     val result: Int32[] = []
     iterOf([]).for(x => result.push(x))
-    [
+    return [
       expect(result.length()).toBe(0)
     ]
   ),
 
   test("map doubles values", () =>
     val result = [1, 2, 3].map(x => x * 2)
-    [
+    return [
       expect(result.toString()).toBe("[2, 4, 6]")
     ]
   ),
 
   test("filter keeps evens", () =>
     val result = [1, 2, 3, 4].filter(x => x % 2 == 0)
-    [
+    return [
       expect(result.toString()).toBe("[2, 4]")
     ]
   ),
@@ -117,7 +117,7 @@ val s = suite("std/array", [
       { "type": "a", "v": 3 }
     ]
     val kept = items.filter(i => i["type"] == "a")
-    [
+    return [
       expect(length(kept)).toBe(2),
       expect(kept[0]["v"]).toBe(1),
       expect(kept[1]["v"]).toBe(3),
@@ -128,63 +128,63 @@ val s = suite("std/array", [
 
   test("reduce sums values", () =>
     val result = [1, 2, 3, 4].reduce(0, (acc, x) => acc + x)
-    [
+    return [
       expect(result).toBe(10)
     ]
   ),
 
   test("find returns first match", () =>
     val result = [1, 2, 3, 4].find(x => x > 2)
-    [
+    return [
       expect(result).toBe(3)
     ]
   ),
 
   test("find returns null when no match", () =>
     val result = [1, 2, 3].find(x => x > 10)
-    [
+    return [
       expect(result).toBe(null)
     ]
   ),
 
   test("some returns true when any match", () =>
     val result = [1, 2, 3].some(x => x == 2)
-    [
+    return [
       expect(result).toBe(true)
     ]
   ),
 
   test("some returns false when none match", () =>
     val result = [1, 2, 3].some(x => x == 99)
-    [
+    return [
       expect(result).toBe(false)
     ]
   ),
 
   test("every returns true when all match", () =>
     val result = [2, 4, 6].every(x => x % 2 == 0)
-    [
+    return [
       expect(result).toBe(true)
     ]
   ),
 
   test("every returns false when any fail", () =>
     val result = [2, 3, 6].every(x => x % 2 == 0)
-    [
+    return [
       expect(result).toBe(false)
     ]
   ),
 
   test("flatMap flattens one level", () =>
     val result = [1, 2, 3].flatMap(x => [x, x * 10])
-    [
+    return [
       expect(result.toString()).toBe("[1, 10, 2, 20, 3, 30]")
     ]
   ),
 
   test("flatMap scalar result reads back correctly (flat repr)", () =>
     val nums: Int32[] = [1, 2, 3].flatMap(x => [x, x * 10])
-    [
+    return [
       expect(nums[0]).toBe(1),
       expect(nums[1]).toBe(10),
       expect(nums[0] + nums[1]).toBe(11)
@@ -193,7 +193,7 @@ val s = suite("std/array", [
 
   test("flatMap preserves heap (String) elements", () =>
     val result = ["a", "b"].flatMap((x, i) => [x, "${i}"])
-    [
+    return [
       expect(result.toString()).toBe("[\"a\", \"0\", \"b\", \"1\"]")
     ]
   ),
@@ -207,7 +207,7 @@ val s = suite("std/array", [
       .map(z => length(z))
       .filter(n => n > 1)
       .reduce(0, (a, n) => a + n)
-    [
+    return [
       // lengths [3,3,2,2,1,1], keep >1 → [3,3,2,2], sum = 10
       expect(total).toBe(10)
     ]
@@ -215,21 +215,21 @@ val s = suite("std/array", [
 
   test("flatMap with String inner into a String-preserving lone terminal", () =>
     val result = ["x", "y"].flatMap(s => [s, s])
-    [
+    return [
       expect(result.toString()).toBe("[\"x\", \"x\", \"y\", \"y\"]")
     ]
   ),
 
   test("indexOf returns index of found element", () =>
     val result = [10, 20, 30].indexOf(20)
-    [
+    return [
       expect(result).toBe(1)
     ]
   ),
 
   test("indexOf returns -1 when not found", () =>
     val result = [10, 20, 30].indexOf(99)
-    [
+    return [
       expect(result).toBe(-1)
     ]
   ),
@@ -291,7 +291,7 @@ val s = suite("std/array", [
   // bare scalar usable directly in arithmetic with no null guard (the old `atOr` ergonomic).
   test("at with a default returns a bare T usable in arithmetic", () =>
     val total: Int32 = [10, 20, 30].at(1, 0) + [10, 20, 30].at(7, 5)
-    [
+    return [
       expect(total).toBe(25)
     ]
   ),
@@ -302,7 +302,7 @@ val s = suite("std/array", [
   test("at default has an independent type D (T | D)", () =>
     val present: Int32 | String = [10, 20, 30].at(1, "n/a")
     val fallback: Int32 | String = [10, 20, 30].at(9, "n/a")
-    [
+    return [
       expect(present).toBe(20),
       expect(fallback).toBe("n/a")
     ]
@@ -344,7 +344,7 @@ val s = suite("std/array", [
     val whole = xs.slice(0, 3)
     val empty = xs.slice(2, 2)
     r[0]["score"] = 9
-    [
+    return [
       expect(xs[0]["score"]).toBe(9),
       expect(whole[0]["score"]).toBe(9),
       expect(r.length()).toBe(2),
@@ -358,7 +358,7 @@ val s = suite("std/array", [
     val r = xs.slice(1, 3)
     r[0]["score"] = 7
     r.push({ "name": "d", "score": 4 })
-    [
+    return [
       expect(r.length()).toBe(3),
       expect(r[0]["name"]).toBe("b"),
       expect(r[0]["score"]).toBe(7),
@@ -371,7 +371,7 @@ val s = suite("std/array", [
     val big: UniqueRec[] = range(0, 1200000).map((i: Int32): UniqueRec => { "name": "n", "score": i })
     val s = big.slice(0, 1200000)
     val rev = big.reverse()
-    [
+    return [
       expect(s.length()).toBe(1200000),
       expect(s[1199999]["score"]).toBe(1199999),
       expect(rev.length()).toBe(1200000),
@@ -387,7 +387,7 @@ val s = suite("std/array", [
     ]
     val rev = xs.reverse()
     val none: UniqueRec[] = []
-    [
+    return [
       expect(rev[0]["name"]).toBe("c"),
       expect(rev[2]["name"]).toBe("a"),
       expect(none.reverse().length()).toBe(0),
@@ -425,21 +425,21 @@ val s = suite("std/array", [
   test("set then at round-trips on Int32[]", () =>
     val a = [1, 2, 3]
     set(a, 1, 99)
-    [
+    return [
       expect(a.at(1)).toBe(99)
     ]
   ),
 
   test("reverse reverses array", () =>
     val result = [1, 2, 3].reverse()
-    [
+    return [
       expect(result.toString()).toBe("[3, 2, 1]")
     ]
   ),
 
   test("partition splits into passing and failing", () =>
     val result = [1, 2, 3, 4, 5].partition(x => x % 2 == 0)
-    [
+    return [
       expect(result[0].toString()).toBe("[2, 4]"),
       expect(result[1].toString()).toBe("[1, 3, 5]")
     ]
@@ -450,7 +450,7 @@ val s = suite("std/array", [
     // annotated to determine it (the same empty-literal inference limitation as `flatten`).
     val empty: Int32[] = []
     val result = empty.partition(x => x == 1)
-    [
+    return [
       expect(result[0].length()).toBe(0),
       expect(result[1].length()).toBe(0)
     ]
@@ -458,35 +458,35 @@ val s = suite("std/array", [
 
   test("zip pairs elements at same index", () =>
     val result = [1, 2, 3].zip(["a", "b", "c"])
-    [
+    return [
       expect(result.toString()).toBe("[[1, \"a\"], [2, \"b\"], [3, \"c\"]]")
     ]
   ),
 
   test("zip truncates to shortest array", () =>
     val result = [1, 2].zip([3, 4, 5])
-    [
+    return [
       expect(result.toString()).toBe("[[1, 3], [2, 4]]")
     ]
   ),
 
   test("unique removes duplicates preserving order", () =>
     val result = [1, 2, 1, 3, 2].unique()
-    [
+    return [
       expect(result.toString()).toBe("[1, 2, 3]")
     ]
   ),
 
   test("unique keeps first occurrence in first-seen order", () =>
     val result = [3, 1, 3, 2, 1].unique()
-    [
+    return [
       expect(result.toString()).toBe("[3, 1, 2]")
     ]
   ),
 
   test("unique on array with no duplicates", () =>
     val result = [1, 2, 3].unique()
-    [
+    return [
       expect(result.toString()).toBe("[1, 2, 3]")
     ]
   ),
@@ -498,7 +498,7 @@ val s = suite("std/array", [
       { "name": "b", "score": 2 }
     ]
     val result = rs.unique()
-    [
+    return [
       expect(result.length()).toBe(2),
       expect(result[1]["name"]).toBe("b"),
       expect(result.toString()).toBe("[{\"name\": \"a\", \"score\": 1}, {\"name\": \"b\", \"score\": 2}]")
@@ -508,7 +508,7 @@ val s = suite("std/array", [
   // Scalar Int fast path: uses int-keyed LinMap (no format! alloc per element).
   test("unique on scalar Int32 array deduplicates correctly", () =>
     val result = [5, 3, 5, 1, 3, 7].unique()
-    [
+    return [
       expect(result.toString()).toBe("[5, 3, 1, 7]"),
       expect(result.length()).toBe(4)
     ]
@@ -517,77 +517,77 @@ val s = suite("std/array", [
   test("unique on scalar Int32 array all-distinct is identity", () =>
     val xs: Int32[] = [10, 20, 30, 40]
     val result = xs.unique()
-    [
+    return [
       expect(result.toString()).toBe("[10, 20, 30, 40]")
     ]
   ),
 
   test("take returns first n elements", () =>
     val result = [1, 2, 3, 4, 5].take(3)
-    [
+    return [
       expect(result.toString()).toBe("[1, 2, 3]")
     ]
   ),
 
   test("take when n exceeds length returns whole array", () =>
     val result = [1, 2].take(10)
-    [
+    return [
       expect(result.toString()).toBe("[1, 2]")
     ]
   ),
 
   test("drop removes first n elements", () =>
     val result = [1, 2, 3, 4, 5].drop(2)
-    [
+    return [
       expect(result.toString()).toBe("[3, 4, 5]")
     ]
   ),
 
   test("drop when n exceeds length returns empty array", () =>
     val result = [1, 2].drop(10)
-    [
+    return [
       expect(result.length()).toBe(0)
     ]
   ),
 
   test("takeWhile returns elements while predicate holds", () =>
     val result = [1, 2, 3, 4].takeWhile(x => x < 3)
-    [
+    return [
       expect(result.toString()).toBe("[1, 2]")
     ]
   ),
 
   test("takeWhile stops at first false", () =>
     val result = [1, 3, 2, 4].takeWhile(x => x < 3)
-    [
+    return [
       expect(result.toString()).toBe("[1]")
     ]
   ),
 
   test("dropWhile skips elements while predicate holds", () =>
     val result = [1, 2, 3, 4].dropWhile(x => x < 3)
-    [
+    return [
       expect(result.toString()).toBe("[3, 4]")
     ]
   ),
 
   test("dropWhile returns all when predicate is immediately false", () =>
     val result = [3, 4, 5].dropWhile(x => x < 3)
-    [
+    return [
       expect(result.toString()).toBe("[3, 4, 5]")
     ]
   ),
 
   test("sort numbers ascending", () =>
     val result = [3, 1, 2].sort((a, b) => a - b)
-    [
+    return [
       expect(result.toString()).toBe("[1, 2, 3]")
     ]
   ),
 
   test("sort numbers descending", () =>
     val result = [3, 1, 2].sort((a, b) => b - a)
-    [
+    return [
       expect(result.toString()).toBe("[3, 2, 1]")
     ]
   ),
@@ -596,7 +596,7 @@ val s = suite("std/array", [
     val result = ["banana", "apple", "cherry"].sort((a, b) =>
       if a < b then -1 else if a > b then 1 else 0
     )
-    [
+    return [
       expect(result.toString()).toBe("[\"apple\", \"banana\", \"cherry\"]")
     ]
   ),
@@ -604,7 +604,7 @@ val s = suite("std/array", [
   test("sort does not mutate original array", () =>
     val original = [3, 1, 2]
     val result = original.sort((a, b) => a - b)
-    [
+    return [
       expect(original.toString()).toBe("[3, 1, 2]"),
       expect(result.toString()).toBe("[1, 2, 3]")
     ]
@@ -613,28 +613,28 @@ val s = suite("std/array", [
   test("sort empty array returns empty array", () =>
     val emptyInts: Int32[] = []
     val result = emptyInts.sort((a, b) => a - b)
-    [
+    return [
       expect(result.length()).toBe(0)
     ]
   ),
 
   test("sort single element returns copy", () =>
     val result = [42].sort((a, b) => a - b)
-    [
+    return [
       expect(result.toString()).toBe("[42]")
     ]
   ),
 
   test("sortBy numbers by value", () =>
     val result = [3, 1, 2].sortBy(x => x)
-    [
+    return [
       expect(result.toString()).toBe("[1, 2, 3]")
     ]
   ),
 
   test("sortBy objects by field", () =>
     val result = [{ "name": "Bob" }, { "name": "Alice" }, { "name": "Charlie" }].sortBy(x => x["name"])
-    [
+    return [
       expect(result[0]["name"]).toBe("Alice"),
       expect(result[1]["name"]).toBe("Bob"),
       expect(result[2]["name"]).toBe("Charlie")
@@ -644,7 +644,7 @@ val s = suite("std/array", [
   test("sortBy does not mutate original array", () =>
     val original = [3, 1, 2]
     val result = original.sortBy(x => x)
-    [
+    return [
       expect(original.toString()).toBe("[3, 1, 2]")
     ]
   ),
@@ -661,7 +661,7 @@ val s = suite("std/array", [
       { "k": 0, "id": 5 }
     ]
     val sorted = items.sort((a, b) => a["k"] - b["k"])
-    [
+    return [
       // key-0 group first, stable: ids 1,3,5; then key-1 group, stable: ids 0,2,4
       expect(sorted[0]["id"]).toBe(1),
       expect(sorted[1]["id"]).toBe(3),
@@ -674,7 +674,7 @@ val s = suite("std/array", [
 
   test("sort handles non-power-of-two length", () =>
     val result = [5, 3, 8, 1, 9, 2, 7].sort((a, b) => a - b)
-    [
+    return [
       expect(result.toString()).toBe("[1, 2, 3, 5, 7, 8, 9]")
     ]
   ),
@@ -684,7 +684,7 @@ val s = suite("std/array", [
   // `lin_sort` path (no per-comparison box/closure). It must stay byte-identical to the boxed path.
   test("scalar Int32 sort with duplicates stays sorted (fast path)", () =>
     val result = [5, 2, 8, 2, 5, 1, 9, 2, 8, 1, 5].sort((a, b) => a - b)
-    [
+    return [
       expect(result.toString()).toBe("[1, 1, 2, 2, 2, 5, 5, 5, 8, 8, 9]")
     ]
   ),
@@ -699,7 +699,7 @@ val s = suite("std/array", [
     range(1, length(sorted)).for(i =>
       if sorted[i - 1] > sorted[i] then ok = false
     )
-    [
+    return [
       expect(ok).toBe(true),
       expect(length(sorted)).toBe(50)
     ]
@@ -708,7 +708,7 @@ val s = suite("std/array", [
   // Float64 scalar sort exercises the f64 flat representation in the fast path.
   test("scalar Float64 sort descending (fast path)", () =>
     val result = [3.5, 1.25, 2.75, 1.25, 0.5].sort((a, b) => if a > b then -1 else if a < b then 1 else 0)
-    [
+    return [
       expect(result.toString()).toBe("[3.5, 2.75, 1.25, 1.25, 0.5]")
     ]
   ),
@@ -717,7 +717,7 @@ val s = suite("std/array", [
   // order. Equal elements (here all distinct values but cmp=0) keep their original positions.
   test("scalar sort with constant comparator preserves input order (stable fast path)", () =>
     val result = [5, 3, 8, 1, 9].sort((a, b) => 0)
-    [
+    return [
       expect(result.toString()).toBe("[5, 3, 8, 1, 9]")
     ]
   ),
@@ -727,14 +727,14 @@ val s = suite("std/array", [
   test("scalar sort with capturing comparator uses boxed path (still correct)", () =>
     val dir = -1
     val result = [3, 1, 2, 1, 3].sort((a, b) => (a - b) * dir)
-    [
+    return [
       expect(result.toString()).toBe("[3, 3, 2, 1, 1]")
     ]
   ),
 
   test("sum of integers", () =>
     val result = [1, 2, 3, 4].sum()
-    [
+    return [
       expect(result).toBe(10)
     ]
   ),
@@ -742,14 +742,14 @@ val s = suite("std/array", [
   test("sum of empty array returns 0", () =>
     val empty: Int32[] = []
     val result = empty.sum()
-    [
+    return [
       expect(result).toBe(0)
     ]
   ),
 
   test("sum of floats widens correctly", () =>
     val result: Float64 = [1.5, 2.5, 3.0].sum()
-    [
+    return [
       expect(result).toBe(7.0)
     ]
   ),
@@ -761,7 +761,7 @@ val s = suite("std/array", [
     val u32: UInt32[] = [1, 2, 3]
     val u64: UInt64[] = [1, 2, 3]
     val f32: Float32[] = [1.5, 2.0]
-    [
+    return [
       expect(i8.sum()).toBe(6),
       expect(i16.sum()).toBe(6),
       expect(u16.sum()).toBe(6),
@@ -783,7 +783,7 @@ val s = suite("std/array", [
     val f32: Float32[] = [1.5, 2.0]
     val f64: Float64[] = [1.5, 2.0]
     val none: Float32[] = []
-    [
+    return [
       expect(sumNumbers(i8)).toBe(6),
       expect(sumNumbers(u8)).toBe(6),
       expect(sumNumbers(i32)).toBe(6),
@@ -803,7 +803,7 @@ val s = suite("std/array", [
 
   test("product of integers", () =>
     val result = [1, 2, 3, 4].product()
-    [
+    return [
       expect(result).toBe(24)
     ]
   ),
@@ -811,7 +811,7 @@ val s = suite("std/array", [
   test("product of empty array returns 1", () =>
     val empty: Int32[] = []
     val result = empty.product()
-    [
+    return [
       expect(result).toBe(1)
     ]
   ),
@@ -822,7 +822,7 @@ val s = suite("std/array", [
     val bytes: UInt8[] = [1, 2, 3]
     val noFloats: Float64[] = []
     val noWide: Int64[] = []
-    [
+    return [
       expect(wide.sum()).toBe(6000000001),
       expect(wide.product()).toBe(9000000000000000000),
       expect(floats.sum()).toBe(4.0),
@@ -841,7 +841,7 @@ val s = suite("std/array", [
     val squares: Int32[] = [65536, 65536]
     val wide: Int64[] = [9223372036854775807, 1]
     val wideSquares: Int64[] = [4294967296, 4294967296]
-    [
+    return [
       expect(small.sum()).toBe(-2147483648),
       expect(squares.product()).toBe(0),
       expect(wide.sum()).toBe(-9223372036854775807 - 1),
@@ -851,14 +851,14 @@ val s = suite("std/array", [
 
   test("min returns smallest value", () =>
     val result = [3, 1, 4, 1, 5].min()
-    [
+    return [
       expect(result).toBe(1)
     ]
   ),
 
   test("max returns largest value", () =>
     val result = [3, 1, 4, 1, 5].max()
-    [
+    return [
       expect(result).toBe(5)
     ]
   ),
@@ -866,7 +866,7 @@ val s = suite("std/array", [
   test("min/max preserve heap (String) elements", () =>
     val lo = ["pear", "fig", "apple"].min()
     val hi = ["pear", "fig", "apple"].max()
-    [
+    return [
       expect(lo).toBe("apple"),
       expect(hi).toBe("pear")
     ]
@@ -874,14 +874,14 @@ val s = suite("std/array", [
 
   test("minBy returns element with smallest key", () =>
     val result = [{ "n": 3 }, { "n": 1 }, { "n": 2 }].minBy(x => x["n"])
-    [
+    return [
       expect(result["n"]).toBe(1)
     ]
   ),
 
   test("maxBy returns element with largest key", () =>
     val result = [{ "n": 3 }, { "n": 1 }, { "n": 2 }].maxBy(x => x["n"])
-    [
+    return [
       expect(result["n"]).toBe(3)
     ]
   ),
@@ -893,7 +893,7 @@ val s = suite("std/array", [
       { "id": 3, "k": 2 },
       { "id": 4, "k": 5 }
     ]
-    [
+    return [
       expect(rows.minBy(r => r["k"])["id"]).toBe(2),
       expect(rows.maxBy(r => r["k"])["id"]).toBe(1)
     ]
@@ -902,7 +902,7 @@ val s = suite("std/array", [
   test("minBy and maxBy on a single element and over scalar and String elements", () =>
     val one: Int32[] = [7]
     val words = ["pear", "fig", "apple"]
-    [
+    return [
       expect(one.minBy(x => x)).toBe(7),
       expect(one.maxBy(x => x)).toBe(7),
       expect([3, -4, 2].minBy(x => x)).toBe(-4),
@@ -921,7 +921,7 @@ val s = suite("std/array", [
       { "id": 4, "k": 1 }
     ]
     val empty: Int32[] = []
-    [
+    return [
       expect(rows.sortBy(r => r["k"]).map(r => r["id"]).toString()).toBe("[2, 4, 1, 3]"),
       expect(empty.sortBy(x => x).toString()).toBe("[]"),
       expect([9].sortBy(x => x).toString()).toBe("[9]")
@@ -933,14 +933,14 @@ val s = suite("std/array", [
     val xs = [4, 2, 9, 2]
     val lo = xs.minBy(x =>
       calls = calls + 1
-      x
+      return x
     )
     val afterMin = calls
     val hi = xs.maxBy(x =>
       calls = calls + 1
-      x
+      return x
     )
-    [
+    return [
       expect(lo).toBe(2),
       expect(hi).toBe(9),
       expect(afterMin).toBe(4),
@@ -956,7 +956,7 @@ val s = suite("std/array", [
     val floats = [2.5, nan, -1.5, 0.5]
     val bytes: UInt8[] = [200, 3, 90]
     val sortedFloats = floats.sortBy(f => f)
-    [
+    return [
       expect(pairs.sortBy(p => p).toString()).toBe("[[\"a\", 9], [\"b\", 1], [\"b\", 2]]"),
       expect(lists.sortBy(l => l).toString()).toBe("[[1, 9], [2], [2, 1]]"),
       expect(names.sortBy(n => n).toString()).toBe("[\"apple\", \"fig\", \"fig\", \"pear\"]"),
@@ -1000,7 +1000,7 @@ val s = suite("std/array", [
     ]
     val byInt64 = ids.sortBy(i => wide[i])
     val byFloat = ids.sortBy(i => halves[i])
-    [
+    return [
       expect(tagged.toString()).toBe("[-7, -1, 0, 3, 3]"),
       expect(byInt64.toString()).toBe("[3, 1, 4, 0, 2]"),
       expect(byFloat.toString()).toBe("[3, 1, 4, 0, 2]")
@@ -1041,7 +1041,7 @@ val s = suite("std/array", [
       1.5
     ]
     val none: Int32[] = []
-    [
+    return [
       expect(ids.sortBy(i => small[i]).toString()).toBe("[3, 1, 4, 0, 2, 5]"),
       expect(ids.sortBy(i => wide[i]).toString()).toBe("[1, 3, 5, 4, 0, 2]"),
       expect(ids.sortBy(i => halves[i]).toString()).toBe("[3, 1, 4, 0, 2, 5]"),
@@ -1062,7 +1062,7 @@ val s = suite("std/array", [
       else
         null
     )
-    [
+    return [
       expect(flags.sortBy(f => f).toString()).toBe("[false, false, true, true]"),
       expect(wide.sortBy(w => w).toString()).toBe("[5, 20000000000, 30000000000]"),
       expect(byParity[0]).toBe(0),
@@ -1074,7 +1074,7 @@ val s = suite("std/array", [
   test("range 2-arg fast path unchanged", () =>
     val result: Int32[] = []
     range(0, 5).for(x => result.push(x))
-    [
+    return [
       expect(result.toString()).toBe("[0, 1, 2, 3, 4]")
     ]
   ),
@@ -1082,7 +1082,7 @@ val s = suite("std/array", [
   test("range 3-arg with positive step 2", () =>
     val result: Int32[] = []
     range(0, 6, 2).for(x => result.push(x))
-    [
+    return [
       expect(result.toString()).toBe("[0, 2, 4]")
     ]
   ),
@@ -1090,7 +1090,7 @@ val s = suite("std/array", [
   test("range 3-arg with positive step 3", () =>
     val result: Int32[] = []
     range(0, 10, 3).for(x => result.push(x))
-    [
+    return [
       expect(result.toString()).toBe("[0, 3, 6, 9]")
     ]
   ),
@@ -1098,7 +1098,7 @@ val s = suite("std/array", [
   test("range 3-arg with negative step", () =>
     val result: Int32[] = []
     range(5, 0, -1).for(x => result.push(x))
-    [
+    return [
       expect(result.toString()).toBe("[5, 4, 3, 2, 1]")
     ]
   ),
@@ -1106,7 +1106,7 @@ val s = suite("std/array", [
   test("range 3-arg with negative step -2", () =>
     val result: Int32[] = []
     range(10, 0, -2).for(x => result.push(x))
-    [
+    return [
       expect(result.toString()).toBe("[10, 8, 6, 4, 2]")
     ]
   ),
@@ -1114,7 +1114,7 @@ val s = suite("std/array", [
   test("range 3-arg with empty negative range", () =>
     val result: Int32[] = []
     range(3, 3, -1).for(x => result.push(x))
-    [
+    return [
       expect(result.length()).toBe(0)
     ]
   ),
@@ -1122,14 +1122,14 @@ val s = suite("std/array", [
   test("range 3-arg with step 1 matches 2-arg range", () =>
     val result: Int32[] = []
     range(0, 4, 1).for(x => result.push(x))
-    [
+    return [
       expect(result.toString()).toBe("[0, 1, 2, 3]")
     ]
   ),
 
   test("flatten flattens one level of nesting", () =>
     val result = [[1, 2], [3, 4]].flatten()
-    [
+    return [
       expect(result.toString()).toBe("[1, 2, 3, 4]")
     ]
   ),
@@ -1139,70 +1139,70 @@ val s = suite("std/array", [
     // array is annotated to pin `flatten`'s `T` to Int32 (the generic <T>(T[][]): T[] signature).
     val nested: Int32[][] = [[], [1], []]
     val result = nested.flatten()
-    [
+    return [
       expect(result.toString()).toBe("[1]")
     ]
   ),
 
   test("chunk splits into equal-sized pieces", () =>
     val result = [1, 2, 3, 4].chunk(2)
-    [
+    return [
       expect(result.toString()).toBe("[[1, 2], [3, 4]]")
     ]
   ),
 
   test("chunk last piece may be shorter", () =>
     val result = [1, 2, 3, 4, 5].chunk(2)
-    [
+    return [
       expect(result.toString()).toBe("[[1, 2], [3, 4], [5]]")
     ]
   ),
 
   test("chunk whole array in one piece", () =>
     val result = [1, 2, 3].chunk(3)
-    [
+    return [
       expect(result.toString()).toBe("[[1, 2, 3]]")
     ]
   ),
 
   test("chunk empty array returns empty array", () =>
     val result = [].chunk(2)
-    [
+    return [
       expect(result.length()).toBe(0)
     ]
   ),
 
   test("compact removes nulls", () =>
     val result = [1, null, 2, null, 3].compact()
-    [
+    return [
       expect(result.toString()).toBe("[1, 2, 3]")
     ]
   ),
 
   test("compact all nulls returns empty array", () =>
     val result = [null, null].compact()
-    [
+    return [
       expect(result.length()).toBe(0)
     ]
   ),
 
   test("compact with no nulls returns unchanged array", () =>
     val result = [1, 2, 3].compact()
-    [
+    return [
       expect(result.toString()).toBe("[1, 2, 3]")
     ]
   ),
 
   test("compact preserves heap (String) elements", () =>
     val result = ["a", null, "bb", null, "ccc"].compact()
-    [
+    return [
       expect(result.toString()).toBe("[\"a\", \"bb\", \"ccc\"]")
     ]
   ),
 
   test("append adds item to end of array", () =>
     val result = [1, 2, 3].append(4)
-    [
+    return [
       expect(result.toString()).toBe("[1, 2, 3, 4]")
     ]
   ),
@@ -1210,7 +1210,7 @@ val s = suite("std/array", [
   test("append does not mutate original array", () =>
     val original = [1, 2, 3]
     val result = original.append(4)
-    [
+    return [
       expect(original.toString()).toBe("[1, 2, 3]"),
       expect(result.toString()).toBe("[1, 2, 3, 4]")
     ]
@@ -1218,14 +1218,14 @@ val s = suite("std/array", [
 
   test("append on empty array returns single-element array", () =>
     val result = [].append(1)
-    [
+    return [
       expect(result.toString()).toBe("[1]")
     ]
   ),
 
   test("prepend adds item to front of array", () =>
     val result = [2, 3].prepend(1)
-    [
+    return [
       expect(result.toString()).toBe("[1, 2, 3]")
     ]
   ),
@@ -1233,7 +1233,7 @@ val s = suite("std/array", [
   test("prepend does not mutate original array", () =>
     val original = [2, 3]
     val result = original.prepend(1)
-    [
+    return [
       expect(original.toString()).toBe("[2, 3]"),
       expect(result.toString()).toBe("[1, 2, 3]")
     ]
@@ -1241,7 +1241,7 @@ val s = suite("std/array", [
 
   test("prepend on empty array returns single-element array", () =>
     val result = [].prepend(1)
-    [
+    return [
       expect(result.toString()).toBe("[1]")
     ]
   ),
@@ -1249,7 +1249,7 @@ val s = suite("std/array", [
   test("append on a flat UInt8[] preserves the byte value (not zero)", () =>
     val b: UInt8[] = [1, 2]
     val b2: UInt8[] = b.append(3)
-    [
+    return [
       expect(b2.toString()).toBe("[1, 2, 3]"),
       // The latent-bug check: a tagged result would read 0 here.
       expect(b2[2]).toBe(3)
@@ -1259,7 +1259,7 @@ val s = suite("std/array", [
   test("prepend on a flat UInt8[] preserves the byte value", () =>
     val b: UInt8[] = [2, 3]
     val b2: UInt8[] = b.prepend(1)
-    [
+    return [
       expect(b2.toString()).toBe("[1, 2, 3]"),
       expect(b2[0]).toBe(1)
     ]
@@ -1267,7 +1267,7 @@ val s = suite("std/array", [
 
   test("append/prepend on a String[] keep the strings (tagged RC)", () =>
     val ss = ["a", "b"]
-    [
+    return [
       expect(ss.append("c").toString()).toBe("[\"a\", \"b\", \"c\"]"),
       expect(ss.prepend("z").toString()).toBe("[\"z\", \"a\", \"b\"]"),
       // original unchanged
@@ -1277,7 +1277,7 @@ val s = suite("std/array", [
 
   test("scan returns all intermediate accumulator values including initial", () =>
     val result = [1, 2, 3].scan(0, (acc, x) => acc + x)
-    [
+    return [
       expect(result.toString()).toBe("[0, 1, 3, 6]")
     ]
   ),
@@ -1285,21 +1285,21 @@ val s = suite("std/array", [
   test("scan on empty array returns array with only initial value", () =>
     val emptyInts: Int32[] = []
     val result = emptyInts.scan(0, (acc, x) => acc + x)
-    [
+    return [
       expect(result.toString()).toBe("[0]")
     ]
   ),
 
   test("scan with multiplication", () =>
     val result = [1, 2, 3, 4].scan(1, (acc, x) => acc * x)
-    [
+    return [
       expect(result.toString()).toBe("[1, 1, 2, 6, 24]")
     ]
   ),
 
   test("groupBy groups elements by key function", () =>
     val result = [1, 2, 3, 4].groupBy(x => if x % 2 == 0 then "even" else "odd")
-    [
+    return [
       expect(result["odd"].toString()).toBe("[1, 3]"),
       expect(result["even"].toString()).toBe("[2, 4]")
     ]
@@ -1307,7 +1307,7 @@ val s = suite("std/array", [
 
   test("groupBy with single key puts all in one group", () =>
     val result = [1, 2, 3].groupBy(x => "all")
-    [
+    return [
       expect(result["all"].toString()).toBe("[1, 2, 3]")
     ]
   ),
@@ -1315,7 +1315,7 @@ val s = suite("std/array", [
   test("groupBy empty array returns empty object", () =>
     val empty: Int32[] = []
     val result = empty.groupBy(x => "k")
-    [
+    return [
       expect(result["k"]).toBe(null)
     ]
   ),
@@ -1324,7 +1324,7 @@ val s = suite("std/array", [
     // Pushes extend the stored group in place: items must
     // accumulate in encounter order within each bucket.
     val result = [1, 2, 3, 4, 5, 6].groupBy(x => if x % 2 == 0 then "even" else "odd")
-    [
+    return [
       expect(result["odd"].toString()).toBe("[1, 3, 5]"),
       expect(result["even"].toString()).toBe("[2, 4, 6]")
     ]
@@ -1336,7 +1336,7 @@ val s = suite("std/array", [
     val result = ["apple", "avocado", "banana", "cherry"].groupBy(s =>
       if s == "banana" then "b" else if s == "cherry" then "c" else "a"
     )
-    [
+    return [
       expect(result["a"].toString()).toBe("[\"apple\", \"avocado\"]"),
       expect(result["b"].toString()).toBe("[\"banana\"]"),
       expect(result["c"].toString()).toBe("[\"cherry\"]")
@@ -1350,7 +1350,7 @@ val s = suite("std/array", [
       { "name": "a", "score": 3 }
     ]
     val result = rows.groupBy(r => r["name"])
-    [
+    return [
       expect(length(result["a"])).toBe(2),
       expect(result["a"][0]["score"]).toBe(1),
       expect(result["a"][1]["score"]).toBe(3),
@@ -1365,7 +1365,7 @@ val s = suite("std/array", [
     val a: UniqueRec[] = []
     result["a"] = a
     push(a, { "name": "a", "score": 9 })
-    [
+    return [
       expect(length(result["a"])).toBe(1),
       expect(result["a"][0]["score"]).toBe(9),
       expect(length(rows)).toBe(2)
@@ -1376,7 +1376,7 @@ val s = suite("std/array", [
     val fs = [1.5, 2.5, 3.5].groupBy(f => if f > 2.0 then "hi" else "lo")
     val arrs = [[1, 2], [3], [4, 5]].groupBy(a => toString(length(a)))
     val ns = [1, null, 3, null].groupBy(x => if x == null then "n" else "v")
-    [
+    return [
       expect(fs["hi"].toString()).toBe("[2.5, 3.5]"),
       expect(arrs["2"].toString()).toBe("[[1, 2], [4, 5]]"),
       expect(ns["n"].toString()).toBe("[null, null]"),
@@ -1386,7 +1386,7 @@ val s = suite("std/array", [
 
   test("countBy counts occurrences of each key", () =>
     val result = ["a", "b", "a", "c", "b", "a"].countBy(x => x)
-    [
+    return [
       expect(result["a"]).toBe(3),
       expect(result["b"]).toBe(2),
       expect(result["c"]).toBe(1)
@@ -1395,7 +1395,7 @@ val s = suite("std/array", [
 
   test("countBy groups even and odd counts", () =>
     val result = [1, 2, 3, 4, 5].countBy(x => if x % 2 == 0 then "even" else "odd")
-    [
+    return [
       expect(result["odd"]).toBe(3),
       expect(result["even"]).toBe(2)
     ]
@@ -1404,7 +1404,7 @@ val s = suite("std/array", [
   test("countBy empty array returns empty object", () =>
     val empty: String[] = []
     val result = empty.countBy(x => x)
-    [
+    return [
       expect(result["anything"]).toBe(null)
     ]
   ),
@@ -1416,63 +1416,63 @@ val s = suite("std/array", [
   // use-after-free corrupts the assertion; the ASan CI leg also runs these.
   test("map producing strings (fresh union element)", () =>
     val result = [1, 2, 3].map(x => "n${x}")
-    [
+    return [
       expect(result.toString()).toBe("[\"n1\", \"n2\", \"n3\"]")
     ]
   ),
 
   test("map producing arrays (fresh nested-heap element)", () =>
     val result = [1, 2, 3].map(x => [x, x])
-    [
+    return [
       expect(result.toString()).toBe("[[1, 1], [2, 2], [3, 3]]")
     ]
   ),
 
   test("reverse of string elements (borrowed union)", () =>
     val result = ["a", "b", "c"].reverse()
-    [
+    return [
       expect(result.toString()).toBe("[\"c\", \"b\", \"a\"]")
     ]
   ),
 
   test("take of string elements (borrowed union)", () =>
     val result = ["a", "b", "c"].take(2)
-    [
+    return [
       expect(result.toString()).toBe("[\"a\", \"b\"]")
     ]
   ),
 
   test("append a string element", () =>
     val result = ["a", "b"].append("c")
-    [
+    return [
       expect(result.toString()).toBe("[\"a\", \"b\", \"c\"]")
     ]
   ),
 
   test("prepend a string element", () =>
     val result = ["b", "c"].prepend("a")
-    [
+    return [
       expect(result.toString()).toBe("[\"a\", \"b\", \"c\"]")
     ]
   ),
 
   test("zip of string elements", () =>
     val result = [1, 2].zip(["a", "b"])
-    [
+    return [
       expect(result.toString()).toBe("[[1, \"a\"], [2, \"b\"]]")
     ]
   ),
 
   test("sort of string elements (in-place index-assign swaps)", () =>
     val result = ["c", "a", "b"].sort((a, b) => if a < b then -1 else if a > b then 1 else 0)
-    [
+    return [
       expect(result.toString()).toBe("[\"a\", \"b\", \"c\"]")
     ]
   ),
 
   test("groupBy collecting string elements into array values", () =>
     val result = ["a", "a", "b"].groupBy(x => x)
-    [
+    return [
       expect(result["a"].toString()).toBe("[\"a\", \"a\"]"),
       expect(result["b"].toString()).toBe("[\"b\"]")
     ]
@@ -1480,7 +1480,7 @@ val s = suite("std/array", [
 
   test("arrayAllocate produces n nulls", () =>
     val b = arrayAllocate(3)
-    [
+    return [
       expect(length(b)).toBe(3),
       expect(b.toString()).toBe("[null, null, null]")
     ]
@@ -1499,7 +1499,7 @@ val s = suite("std/array", [
 
   test("arrayAllocateFilled fills with a heap value (shared, but each slot reads it back)", () =>
     val b = arrayAllocateFilled(3, [1, 2])
-    [
+    return [
       expect(b.toString()).toBe("[[1, 2], [1, 2], [1, 2]]"),
       expect(b[0].toString()).toBe("[1, 2]"),
       expect(b[2].toString()).toBe("[1, 2]")
@@ -1510,7 +1510,7 @@ val s = suite("std/array", [
     val b = arrayAllocate(3)
     set(b, 0, "a")
     set(b, 1, "b")
-    [
+    return [
       expect(b.toString()).toBe("[\"a\", \"b\", null]")
     ]
   ),
@@ -1522,7 +1522,7 @@ val s = suite("std/array", [
     set(a, 1, 99)
     val f: Float64[] = arrayAllocateFilled(2, 1.5)
     set(f, 0, 2.5)
-    [
+    return [
       expect(a.toString()).toBe("[7, 99, 7, 7]"),
       expect(f.toString()).toBe("[2.5, 1.5]")
     ]
@@ -1531,7 +1531,7 @@ val s = suite("std/array", [
   // --- Optional 0-based Int32 source index callback parameter ---
   test("map with an optional index param", () =>
     val r = ["a", "b", "c"].map((x, i) => i)
-    [
+    return [
       expect(r.toString()).toBe("[0, 1, 2]")
     ]
   ),
@@ -1545,7 +1545,7 @@ val s = suite("std/array", [
   test("for accumulates with the index", () =>
     var acc = ""
     ["a", "b", "c"].for((x, i) => acc = "${acc}${i}:${x},")
-    [
+    return [
       expect(acc).toBe("0:a,1:b,2:c,")
     ]
   ),
@@ -1553,7 +1553,7 @@ val s = suite("std/array", [
   test("filter index is the SOURCE position", () =>
     // Keeps source indices 0 and 2 (values 10 and 30), even though output positions differ.
     val r = [10, 20, 30, 40].filter((x, i) => i % 2 == 0)
-    [
+    return [
       expect(r.toString()).toBe("[10, 30]")
     ]
   ),
@@ -1598,14 +1598,14 @@ val s = suite("std/array", [
 
   test("flatMap with an index callback", () =>
     val r = ["a", "b"].flatMap((x, i) => [x, "${i}"])
-    [
+    return [
       expect(r.toString()).toBe("[\"a\", \"0\", \"b\", \"1\"]")
     ]
   ),
 
   test("partition with an index callback", () =>
     val parts = [10, 20, 30, 40].partition((x, i) => i % 2 == 0)
-    [
+    return [
       expect(parts[0].toString()).toBe("[10, 30]"),
       expect(parts[1].toString()).toBe("[20, 40]")
     ]
@@ -1619,7 +1619,7 @@ val s = suite("std/array", [
   test("reverse preserves the String element type through to a typed binding", () =>
     val names = ["alice", "bob", "carol"]
     val first: String = names.reverse()[0]
-    [
+    return [
       expect(first).toBe("carol")
     ]
   ),
@@ -1627,7 +1627,7 @@ val s = suite("std/array", [
   test("slice preserves the element type", () =>
     val xs = [10, 20, 30, 40]
     val mid: Int32 = xs.slice(1, 3)[0]
-    [
+    return [
       expect(mid).toBe(20)
     ]
   ),
@@ -1635,7 +1635,7 @@ val s = suite("std/array", [
   test("unique result element flows into a String-typed binding", () =>
     val tags = ["a", "b", "a", "c"]
     val u: String = tags.unique()[1]
-    [
+    return [
       expect(u).toBe("b")
     ]
   ),
@@ -1648,7 +1648,7 @@ val s = suite("std/array", [
   test("unique preserves the flat Int32 representation for typed element reads", () =>
     val u = [1, 1, 2, 3].unique()
     val third: Int32 = u[2]
-    [
+    return [
       expect(third).toBe(3),
       expect(u.toString()).toBe("[1, 2, 3]")
     ]
@@ -1658,7 +1658,7 @@ val s = suite("std/array", [
     val parts = [1, 2, 3, 4].partition(x => x > 2)
     val pass: Int32[] = parts[0]
     val n: Int32 = pass[0]
-    [
+    return [
       expect(n).toBe(3)
     ]
   ),
@@ -1667,7 +1667,7 @@ val s = suite("std/array", [
     val pairs = [1, 2].zip(["a", "b"])
     val k: Int32 = pairs[0][0]
     val v: String = pairs[1][1]
-    [
+    return [
       expect(k).toBe(1),
       expect(v).toBe("b")
     ]
@@ -1676,7 +1676,7 @@ val s = suite("std/array", [
   test("chunk preserves the element type in nested chunks", () =>
     val cs = [1, 2, 3, 4].chunk(2)
     val firstChunkHead: Int32 = cs[0][0]
-    [
+    return [
       expect(firstChunkHead).toBe(1)
     ]
   ),
@@ -1685,7 +1685,7 @@ val s = suite("std/array", [
   //     insertSorted / countInRange). PRECONDITION for all: arr is sorted by the comparator. ---
   test("binarySearch finds a present element (check found AND index)", () =>
     val r = [1, 3, 5, 7, 9].binarySearch(5, (a, b) => a - b)
-    [
+    return [
       expect(r["found"]).toBe(true),
       expect(r["index"]).toBe(2)
     ]
@@ -1693,7 +1693,7 @@ val s = suite("std/array", [
 
   test("binarySearch reports the insertion point on a miss (found false)", () =>
     val r = [1, 3, 5, 7, 9].binarySearch(6, (a, b) => a - b)
-    [
+    return [
       expect(r["found"]).toBe(false),
       expect(r["index"]).toBe(3)
     ]
@@ -1701,7 +1701,7 @@ val s = suite("std/array", [
 
   test("binarySearch insertion point past the end", () =>
     val r = [1, 3, 5, 7, 9].binarySearch(10, (a, b) => a - b)
-    [
+    return [
       expect(r["found"]).toBe(false),
       expect(r["index"]).toBe(5)
     ]
@@ -1709,7 +1709,7 @@ val s = suite("std/array", [
 
   test("binarySearch insertion point before the start", () =>
     val r = [1, 3, 5].binarySearch(0, (a, b) => a - b)
-    [
+    return [
       expect(r["found"]).toBe(false),
       expect(r["index"]).toBe(0)
     ]
@@ -1717,7 +1717,7 @@ val s = suite("std/array", [
 
   test("binarySearch returns the LEFTMOST match among duplicates", () =>
     val r = [2, 2, 2].binarySearch(2, (a, b) => a - b)
-    [
+    return [
       expect(r["found"]).toBe(true),
       expect(r["index"]).toBe(0)
     ]
@@ -1726,7 +1726,7 @@ val s = suite("std/array", [
   test("binarySearch on an empty array reports insertion point 0", () =>
     val empty: Int32[] = []
     val r = empty.binarySearch(5, (a, b) => a - b)
-    [
+    return [
       expect(r["found"]).toBe(false),
       expect(r["index"]).toBe(0)
     ]
@@ -1736,7 +1736,7 @@ val s = suite("std/array", [
     val hit = [7].binarySearch(7, (a, b) => a - b)
     val low = [7].binarySearch(3, (a, b) => a - b)
     val high = [7].binarySearch(9, (a, b) => a - b)
-    [
+    return [
       expect(hit["found"]).toBe(true),
       expect(hit["index"]).toBe(0),
       expect(low["found"]).toBe(false),
@@ -1749,7 +1749,7 @@ val s = suite("std/array", [
   test("binarySearch dot form and f(x, ...) form agree", () =>
     val dot = [10, 20, 30].binarySearch(20, (a, b) => a - b)
     val plain = binarySearch([10, 20, 30], 20, (a, b) => a - b)
-    [
+    return [
       expect(dot["index"]).toBe(1),
       expect(plain["index"]).toBe(1),
       expect(dot["found"]).toBe(true),
@@ -1786,7 +1786,7 @@ val s = suite("std/array", [
 
   test("lowerBound / upperBound on an empty array both return 0", () =>
     val empty: Int32[] = []
-    [
+    return [
       expect(empty.lowerBound(5, (a, b) => a - b)).toBe(0),
       expect(empty.upperBound(5, (a, b) => a - b)).toBe(0)
     ]
@@ -1801,7 +1801,7 @@ val s = suite("std/array", [
       2,
       3
     ]
-    [
+    return [
       expect(xs.upperBound(2, (a, b) => a - b) - xs.lowerBound(2, (a, b) => a - b)).toBe(3),
       expect(xs.upperBound(1, (a, b) => a - b) - xs.lowerBound(1, (a, b) => a - b)).toBe(1),
       expect(xs.upperBound(9, (a, b) => a - b) - xs.lowerBound(9, (a, b) => a - b)).toBe(0)
@@ -1833,7 +1833,7 @@ val s = suite("std/array", [
       5
     ]
     // [2, 3) is exactly the run of 2s
-    [
+    return [
       expect(xs.countInRange(2, 3, (a, b) => a - b)).toBe(3),
       expect(xs.countInRange(5, 6, (a, b) => a - b)).toBe(2)
     ]
@@ -1847,7 +1847,7 @@ val s = suite("std/array", [
     val r: Int32[] = [1, 3, 5, 7].insertSorted(4, (a, b) => a - b)
     val head: Int32 = r[0]
     val ins: Int32 = r[2]
-    [
+    return [
       expect(r.toString()).toBe("[1, 3, 4, 5, 7]"),
       expect(head).toBe(1),
       expect(ins).toBe(4),
@@ -1859,7 +1859,7 @@ val s = suite("std/array", [
     val front: Int32[] = [1, 3, 5].insertSorted(0, (a, b) => a - b)
     val back: Int32[] = [1, 3, 5].insertSorted(9, (a, b) => a - b)
     val empty: Int32[] = [].insertSorted(1, (a, b) => a - b)
-    [
+    return [
       expect(front.toString()).toBe("[0, 1, 3, 5]"),
       expect(back.toString()).toBe("[1, 3, 5, 9]"),
       expect(empty.toString()).toBe("[1]")
@@ -1868,7 +1868,7 @@ val s = suite("std/array", [
 
   test("insertSorted is a stable left-insert (item goes before equal elements)", () =>
     val r: Int32[] = [1, 2, 2, 3].insertSorted(2, (a, b) => a - b)
-    [
+    return [
       expect(r.toString()).toBe("[1, 2, 2, 2, 3]"),
       expect(r.length()).toBe(5)
     ]
@@ -1877,7 +1877,7 @@ val s = suite("std/array", [
   test("insertSorted does not mutate the source array", () =>
     val src = [1, 3, 5]
     val r: Int32[] = src.insertSorted(4, (a, b) => a - b)
-    [
+    return [
       expect(src.toString()).toBe("[1, 3, 5]"),
       expect(r.toString()).toBe("[1, 3, 4, 5]")
     ]
@@ -1886,7 +1886,7 @@ val s = suite("std/array", [
   test("repeated insertSorted maintains a running sorted Int32[] collection", () =>
     var acc: Int32[] = []
     [5, 2, 8, 1, 2].for(x => acc = acc.insertSorted(x, (a, b) => a - b))
-    [
+    return [
       expect(acc.toString()).toBe("[1, 2, 2, 5, 8]")
     ]
   ),
@@ -1894,7 +1894,7 @@ val s = suite("std/array", [
   test("insertSorted preserves a tagged String[] representation", () =>
     val r: String[] = ["apple", "cherry"].insertSorted("banana", (a, b) => if a < b then -1 else if a > b then 1 else 0)
     val mid: String = r[1]
-    [
+    return [
       expect(r.toString()).toBe("[\"apple\", \"banana\", \"cherry\"]"),
       expect(mid).toBe("banana")
     ]
@@ -1908,7 +1908,7 @@ val s = suite("std/array", [
       { "name": "Carol", "age": 40 }
     ]
     val r = people.searchBy(30, p => p["age"])
-    [
+    return [
       expect(r["found"]).toBe(true),
       expect(r["index"]).toBe(1)
     ]
@@ -1921,7 +1921,7 @@ val s = suite("std/array", [
       { "name": "Carol", "age": 40 }
     ]
     val r = people.searchBy(35, p => p["age"])
-    [
+    return [
       expect(r["found"]).toBe(false),
       expect(r["index"]).toBe(2)
     ]
@@ -1937,7 +1937,7 @@ val s = suite("std/array", [
       p => p["age"]
     )
     val r = people.searchBy(40, p => p["age"])
-    [
+    return [
       expect(r["found"]).toBe(true),
       expect(r["index"]).toBe(2)
     ]
@@ -1948,7 +1948,7 @@ val s = suite("std/array", [
     val hit = words.searchBy("cherry", s => s)
     // "blueberry" sorts after "banana" (b,l > b,a) and before "cherry" → insertion point 2
     val miss = words.searchBy("blueberry", s => s)
-    [
+    return [
       expect(hit["found"]).toBe(true),
       expect(hit["index"]).toBe(2),
       expect(miss["found"]).toBe(false),
@@ -1959,7 +1959,7 @@ val s = suite("std/array", [
   test("searchBy on an empty array reports not found at 0", () =>
     val empty: Int32[] = []
     val r = empty.searchBy(5, x => x)
-    [
+    return [
       expect(r["found"]).toBe(false),
       expect(r["index"]).toBe(0)
     ]
@@ -1976,7 +1976,7 @@ val s = suite("std/array", [
 
   test("findIndex on empty array is -1", () =>
     val empty: Int32[] = []
-    [
+    return [
       expect(empty.findIndex(x => x > 0)).toBe(-1)
     ]
   ),
@@ -1991,7 +1991,7 @@ val s = suite("std/array", [
 
   test("findLast returns null when none match", () =>
     val r = [1, 3, 5].findLast(x => x % 2 == 0)
-    [
+    return [
       expect(r == null).toBe(true)
     ]
   ),
@@ -1999,7 +1999,7 @@ val s = suite("std/array", [
   test("findLast on empty array is null", () =>
     val empty: Int32[] = []
     val r = empty.findLast(x => x > 0)
-    [
+    return [
       expect(r == null).toBe(true)
     ]
   ),
@@ -2014,7 +2014,7 @@ val s = suite("std/array", [
 
   test("findLastIndex on empty array is -1", () =>
     val empty: Int32[] = []
-    [
+    return [
       expect(empty.findLastIndex(x => x > 0)).toBe(-1)
     ]
   ),
@@ -2030,7 +2030,7 @@ val s = suite("std/array", [
 
   test("dedupBy on empty array yields []", () =>
     val empty: Int32[] = []
-    [
+    return [
       expect(empty.dedupBy(x => x).toString()).toBe("[]")
     ]
   ),
@@ -2044,7 +2044,7 @@ val s = suite("std/array", [
     val ints: Int32[] = [3, 1, 2]
     val floats: Float64[] = [2.5, 0.5, 1.5]
     val words: String[] = ["pear", "fig", "apple"]
-    [
+    return [
       expect(ints.sortBy(x => x).toString()).toBe("[1, 2, 3]"),
       expect(floats.sortBy(x => x).toString()).toBe("[0.5, 1.5, 2.5]"),
       expect(words.sortBy(w => w).toString()).toBe("[\"apple\", \"fig\", \"pear\"]"),
@@ -2055,7 +2055,7 @@ val s = suite("std/array", [
   test("sortBy orders by a nullable key (null first) and a record field", () =>
     val maybe: (Int32 | Null)[] = [3, null, 1]
     val recs = [{ "n": "b", "k": 2 }, { "n": "a", "k": 3 }, { "n": "c", "k": 1 }]
-    [
+    return [
       expect(maybe.sortBy(x => x).toString()).toBe("[null, 1, 3]"),
       expect(recs.sortBy(r => r["k"]).map(r => r["n"]).toString()).toBe("[\"c\", \"b\", \"a\"]")
     ]
@@ -2078,7 +2078,7 @@ val s = suite("std/array", [
       null
     ]
     val recs = [{ "k": 1, "v": "x" }, { "k": 1, "v": "y" }, { "k": 2, "v": "z" }]
-    [
+    return [
       expect(floats.dedupBy(x => x).toString()).toBe("[[1.5, 1.5], [2.5], [1.5]]"),
       expect(words.dedupBy(w => w).toString()).toBe("[[\"a\", \"a\"], [\"b\", \"b\"], [\"a\"]]"),
       expect(maybe.dedupBy(x => x).toString()).toBe("[[null, null], [1, 1], [null]]"),
@@ -2104,7 +2104,7 @@ val s = suite("std/array", [
       { "name": "Cara", "age": 25 }
     ]
     val sorted = people.sortBy(p => p["age"])
-    [
+    return [
       // 9, 25, 30, 100 — numeric, NOT lexical "100" < "25" < "30" < "9"
       expect(sorted[0]["age"]).toBe(9),
       expect(sorted[1]["age"]).toBe(25),
@@ -2118,7 +2118,7 @@ val s = suite("std/array", [
   // sortBy with a Float64 scalar key.
   test("sortBy by a Float64 key sorts numerically", () =>
     val result = [3.5, 1.25, 2.0, 0.5].sortBy(x => x)
-    [
+    return [
       expect(result.toString()).toBe("[0.5, 1.25, 2.0, 3.5]")
     ]
   ),
@@ -2126,7 +2126,7 @@ val s = suite("std/array", [
   // sortBy with a String key.
   test("sortBy by a String key sorts lexically", () =>
     val result = ["pear", "apple", "fig", "banana"].sortBy(w => w)
-    [
+    return [
       expect(result.toString()).toBe("[\"apple\", \"banana\", \"fig\", \"pear\"]")
     ]
   ),
@@ -2160,14 +2160,14 @@ val s = suite("std/array", [
       }
     ]
     val sorted = people.sortBy(p => p["active"])
-    [
+    return [
       expect(sorted.map(p => p["first"]).toString()).toBe("[\"B\", \"D\", \"A\", \"C\"]")
     ]
   ),
 
   test("sortBy Boolean values directly", () =>
     val result = [true, false, true, false].sortBy(b => b)
-    [
+    return [
       expect(result.toString()).toBe("[false, false, true, true]")
     ]
   ),
@@ -2212,14 +2212,14 @@ val s = suite("std/array", [
       }
     ]
     val sorted = people.sortBy(p => p["scores"])
-    [
+    return [
       expect(sorted.map(p => p["first"]).toString()).toBe("[\"c\", \"d\", \"f\", \"b\", \"e\", \"a\"]")
     ]
   ),
 
   test("sortBy a String[] key", () =>
     val result = [["b", "a"], ["a", "z"], ["a"], ["a", "b"]].sortBy(k => k)
-    [
+    return [
       expect(result.toString()).toBe("[[\"a\"], [\"a\", \"b\"], [\"a\", \"z\"], [\"b\", \"a\"]]")
     ]
   ),
@@ -2252,7 +2252,7 @@ val s = suite("std/array", [
       }
     ]
     val sorted = people.sortBy(p => [p["last"], p["first"]])
-    [
+    return [
       expect(sorted.map(p => "${p["first"]} ${p["last"]}").toString()).toBe("[\"Ann Jones\", \"Ann Smith\", \"Bob Smith\", \"Zed Smith\"]")
     ]
   ),
@@ -2265,7 +2265,7 @@ val s = suite("std/array", [
       { "on": false, "n": 4 }
     ]
     val sorted = rows.sortBy(r => [r["on"], -r["n"]])
-    [
+    return [
       expect(sorted.map(r => r["n"]).toString()).toBe("[4, 2, 3, 1]")
     ]
   ),
@@ -2275,7 +2275,7 @@ val s = suite("std/array", [
     val sorted = sortBy(rows, r => r["k"])
     val flags: AnyVal = [{ "k": true }, { "k": false }, { "k": null }]
     val sortedFlags = sortBy(flags, r => r["k"])
-    [
+    return [
       expect(sorted.map(r => r["k"]).toString()).toBe("[[], [1], [2], [2, 1]]"),
       expect(sortedFlags.map(r => r["k"]).toString()).toBe("[null, false, true]")
     ]
@@ -2288,14 +2288,14 @@ val s = suite("std/array", [
       { "k": { "a": 0 }, "i": 2 }
     ]
     val sorted = sortBy(rows, r => r["k"])
-    [
+    return [
       expect(sorted.map(r => r["i"]).toString()).toBe("[0, 1, 2]")
     ]
   ),
 
   test("sortBy accepts a `T | Error` key and orders its numbers", () =>
     val result = ["ccc", "a", "bb"].sortBy(sortKeyOrError)
-    [
+    return [
       expect(result.toString()).toBe("[\"a\", \"bb\", \"ccc\"]")
     ]
   ),
@@ -2303,7 +2303,7 @@ val s = suite("std/array", [
   test("sortBy puts NaN keys after every other number", () =>
     val nan = 0.0 / 0.0
     val result = [2.0, nan, -1.0, 1.0].sortBy(x => x)
-    [
+    return [
       expect(result[0]).toBe(-1.0),
       expect(result[1]).toBe(1.0),
       expect(result[2]).toBe(2.0),
@@ -2315,14 +2315,14 @@ val s = suite("std/array", [
     val big: Int64 = 9007199254740993
     val rows: AnyVal = [{ "k": big, "i": 0 }, { "k": 9007199254740992.0, "i": 1 }]
     val sorted = sortBy(rows, r => r["k"])
-    [
+    return [
       expect(sorted.map(r => r["i"]).toString()).toBe("[1, 0]")
     ]
   ),
 
   test("sort with a comparator still sorts descending", () =>
     val result = [3, 1, 2].sort((a, b) => b - a)
-    [
+    return [
       expect(result.toString()).toBe("[3, 2, 1]")
     ]
   ),
@@ -2332,7 +2332,7 @@ val s = suite("std/array", [
     val xs = [0.5, 1.25, 2.0, 3.5]
     val hit = xs.searchBy(2.0, x => x)
     val miss = xs.searchBy(1.5, x => x)
-    [
+    return [
       expect(hit["found"]).toBe(true),
       expect(hit["index"]).toBe(2),
       expect(miss["found"]).toBe(false),
@@ -2351,7 +2351,7 @@ val s = suite("std/array", [
     ]
     val hit = people.searchBy(30, p => p["age"])
     val miss = people.searchBy(50, p => p["age"])
-    [
+    return [
       expect(hit["found"]).toBe(true),
       expect(hit["index"]).toBe(2),
       expect(miss["found"]).toBe(false),
@@ -2378,7 +2378,7 @@ val s = suite("std/array", [
       { "g": "x", "n": 4 }
     ]
     val runs = rows.dedupBy(r => r["g"])
-    [
+    return [
       expect(length(runs)).toBe(3),
       expect(length(runs[0])).toBe(2),
       expect(length(runs[1])).toBe(1),
@@ -2403,7 +2403,7 @@ val s = suite("std/array", [
       push(c, cv)
       push(d, 0.5)
     )
-    [
+    return [
       expect(length(a)).toBe(100),
       expect(a[99]).toBe(99),
       expect(sum(a)).toBe(4950),
@@ -2419,7 +2419,7 @@ val s = suite("std/array", [
     val a = make()
     val one: Int32 = 1
     range(0, 20).for(i => push(a, one))
-    [expect(length(a)).toBe(20)]
+    return [expect(length(a)).toBe(20)]
   ),
 
   test("push of signed and unsigned narrower integers widens with the right extension", () =>
@@ -2435,7 +2435,7 @@ val s = suite("std/array", [
     push(b, u32)
     push(c, u32)
     push(c, u8)
-    [
+    return [
       expect(a[0]).toBe(-3),
       expect(a[1]).toBe(-5),
       expect(b[0]).toBe(4000000000),
@@ -2454,7 +2454,7 @@ val s = suite("std/array", [
     push(t, i32n)
     push(t, u32)
     push(t, 9)
-    [
+    return [
       expect(length(t)).toBe(4),
       expect(t == [7, -5, 4000000000, 9]).toBe(true),
       expect(t[0]).toBe(7),
@@ -2469,7 +2469,7 @@ val s = suite("std/array", [
     val a: Int64[] = []
     push(a, -7)
     push(a, 3)
-    [
+    return [
       expect(a[0]).toBe(-7),
       expect(a[1]).toBe(3)
     ]

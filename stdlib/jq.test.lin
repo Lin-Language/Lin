@@ -14,7 +14,7 @@ val data = {
 val s = suite("std/jq", [
   test("field access .foo", () =>
     val r = jq(data, ".name")
-    [
+    return [
       expect(length(r)).toBe(1),
       expect(r[0]).toBe("acme")
     ]
@@ -22,7 +22,7 @@ val s = suite("std/jq", [
 
   test("iterate and project .users[] | .name", () =>
     val r = jq(data, ".users[] | .name")
-    [
+    return [
       expect(length(r)).toBe(3),
       expect(r[0]).toBe("Ada"),
       expect(r[1]).toBe("Bob"),
@@ -32,14 +32,14 @@ val s = suite("std/jq", [
 
   test("map and reduce .users | map(.age) | add", () =>
     val r = jq(data, ".users | map(.age) | add")
-    [
+    return [
       expect(r[0]).toBe(107)
     ]
   ),
 
   test("select filters elements", () =>
     val r = jq(data, ".users[] | select(.age > 35) | .name")
-    [
+    return [
       expect(length(r)).toBe(2),
       expect(r[0]).toBe("Ada"),
       expect(r[1]).toBe("Cleo")
@@ -48,7 +48,7 @@ val s = suite("std/jq", [
 
   test("invalid filter syntax returns an Error", () =>
     val r = jq(data, ".[")
-    [
+    return [
       expect(r is Error).toBe(true),
       expect(r["type"]).toBe("error")
     ]
@@ -68,7 +68,7 @@ val s = suite("std/jq", [
 
   test("jqFirst propagates errors", () =>
     val r = jqFirst(data, ".[")
-    [
+    return [
       expect(r is Error).toBe(true)
     ]
   )

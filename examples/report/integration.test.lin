@@ -21,7 +21,7 @@ val s = suite("report-integration", [
   // --- End-to-end render: header, ranked rows, summary line, skipped-row note ---
   test("renders a report with header, top scorer, summary, and skipped-row note", () =>
     val out = render(sample)
-    [
+    return [
       expect(out.contains("=== Report ===")).toBe(true),
       expect(out.contains("Diana: 100")).toBe(true),
       expect(out.contains("count=4 avg=88 top=Diana")).toBe(true),
@@ -31,7 +31,7 @@ val s = suite("report-integration", [
 
   test("omits the skipped-row note when every row parses", () =>
     val out = render(["Alice, 85", "Bob, 92"])
-    [
+    return [
       expect(out.contains("=== Report ===")).toBe(true),
       expect(out.contains("skipped")).toBe(false)
     ]
@@ -58,7 +58,7 @@ val s = suite("report-integration", [
       "H, 8"
     ]
     val out = render(many)
-    [
+    return [
       expect(validRecords(many).length()).toBe(16),
       expect(stats(validRecords(many))["total"]).toBe(72),
       expect(out.contains("=== Report ===")).toBe(true)
