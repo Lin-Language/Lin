@@ -2626,6 +2626,7 @@ fn test_deeply_nested_if_else_compiles() {
     src.push_str(&format!("{}-1\nprint(\"${{f({})}}\")\n", "  ".repeat(depth + 1), depth - 1));
     let (out, _) = build_and_run_within(&src, "nested", 120);
     assert_eq!(out, (depth - 1).to_string());
+}
 
 #[test]
 fn test_branch_tail_assignment_to_scalar_var_is_kept() {
