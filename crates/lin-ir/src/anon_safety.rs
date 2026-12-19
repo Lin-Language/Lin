@@ -353,8 +353,9 @@ impl Walker<'_> {
                 }
             }
             TypedExpr::IndexSet { object, key, value, span, .. } => {
-                self.any_index_set = true;
                 let ko = self.eval(object);
+                // A literal built in this function is not caller data, so assigning one of its slots is no write through a parameter.
+                self.any_index_set |= !matches!(ko, Kind::Cell(_) | Kind::Elems(_));
                 let kk = self.eval(key);
                 self.escape(&kk);
                 let kv = self.eval(value);
