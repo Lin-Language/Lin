@@ -630,7 +630,8 @@ fn int_slot(ty: &Type) -> Option<(u32, bool)> {
     match ty {
         Type::Int8 => Some((8, true)),
         Type::Int16 => Some((16, true)),
-        Type::Int32 | Type::IntLit(_) => Some((32, true)),
+        Type::Int32 => Some((32, true)),
+        Type::IntLit(_) => ty.int_lit_storage().and_then(|t| int_slot(&t)),
         Type::Int64 => Some((64, true)),
         Type::UInt8 => Some((8, false)),
         Type::UInt16 => Some((16, false)),
@@ -1369,7 +1370,10 @@ pub(crate) fn lower_literal_type_test(
         );
         let pat = match m {
             Type::StrLit(s) => TypedPattern::Literal(Box::new(TypedExpr::StringLit(s, Type::Str, span))),
-            Type::IntLit(v) => TypedPattern::Literal(Box::new(TypedExpr::IntLit(v, Type::Int32, span))),
+            Type::IntLit(v) => {
+                let storage = Type::IntLit(v).int_lit_storage().unwrap_or(Type::Int32);
+                TypedPattern::Literal(Box::new(TypedExpr::IntLit(v, storage, span)))
+            }
             other => TypedPattern::TypeCheck(other, span),
         };
         let cond = match lower_match_pattern(&TypedMatchPattern::Is(pat), scrut, scrut_ty, &null_body, builder, ctx) {

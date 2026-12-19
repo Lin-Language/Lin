@@ -529,6 +529,17 @@ impl Checker {
             }
         }
 
+        // A negative literal too wide for the lexer to fold (`-5000000000`) arrives as a negation of a
+        // positive one; against a closed integer-literal type it is that member.
+        if let Expr::UnaryOp { op: lin_parse::ast::UnaryOp::Neg, operand, span } = expr {
+            if let Expr::IntLit(v, None, _) = operand.as_ref() {
+                let neg = -*v;
+                if *v > 0 && self.closed_int_literal_keys(expected).is_some_and(|ms| ms.contains(&neg)) {
+                    return Ok(TypedExpr::IntLit(neg, Type::IntLit(neg), *span));
+                }
+            }
+        }
+
         // Suffixless numeric literal against an expected UNION (`Int64 | String`, `Float64 | Null`,
         // `Float32 | Null`): the literal takes the union's numeric member type (spec §21).
         if let Some(t) = super::helpers::union_numeric_literal(expr, expected) {

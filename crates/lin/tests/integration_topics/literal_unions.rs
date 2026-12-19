@@ -461,13 +461,369 @@ print("${f(0, 1.5, 7)}")
 "##), vec!["1133.0"]);
 }
 
+/// A literal union with a member outside `Int32` is held as `Int64`: values at and around the `Int32` and `Int64` limits, negative members, interpolation, comparison, arithmetic, bitwise operators, widening in and out, default arguments, generics and mixed unions.
 #[test]
-fn test_literal_union_with_a_member_outside_int32_is_not_an_operand() {
-    for op in ["b + 1", "b > 3"] {
-        let src = format!(
-            "import {{ print }} from \"std/io\"\ntype Big = 1 | 5000000000\nval f = (b: Big) => {op}\nprint(\"${{f(5000000000)}}\")\n"
-        );
-        let msg = run_expect_err(&src);
-        assert!(msg.contains("Cannot apply operator"), "{op}: {msg}");
-    }
+fn wide_literal_union_values_operators_and_widening() {
+    check(
+        r####"import { print } from "std/io"
+import { toJson, fromJson } from "std/json"
+import { async, await } from "std/async"
+import { map, filter, reduce, for } from "std/iter"
+import { push, length } from "std/array"
+import { keys } from "std/object"
+
+type Big = 1 | 5000000000
+type Edge = 2147483647 | 2147483648
+type Low = -2147483648 | -2147483649
+type Lim = -9223372036854775807 | 9223372036854775807
+type Wide = 1 | 2 | 5000000000
+type Rec = { "v": Big, "n": Int32 }
+type Mixed = 5000000000 | "x" | Null
+type MixF = 5000000000 | Float64
+type MixI = 5000000000 | Int32
+type MixS = 1 | 5000000000 | Null
+
+val ident = <T>(x: T): T => x
+val twice = <T>(x: T): T[] => [x, x]
+val dflt = (b: Big = 5000000000): Big => b
+val up = (w: Wide): Int64 => w
+val toWide = (b: 1 | 2): Wide => b
+val e: Edge = 2147483648
+val e2: Edge = 2147483647
+val l: Low = -2147483649
+val l2: Low = -2147483648
+val m1: Lim = 9223372036854775807
+val m2: Lim = -9223372036854775807
+print(e)
+print(e2)
+print(l)
+print(l2)
+print(m1)
+print(m2)
+print("${e} ${e2} ${l} ${l2}")
+print(e > e2)
+print(e == 2147483648)
+print(e != e2)
+print(l < l2)
+print(e - e2)
+print(e + 1)
+print(l - 1)
+print(e2 * 2)
+print(m1 - 1)
+print(e % 7)
+print(e / 3)
+print(e | 1)
+print(e ^ e2)
+print(e >> 4)
+print(e << 4)
+val b: Big = 5000000000
+val s: Big = 1
+print(dflt())
+print(dflt(1))
+print(ident(b))
+print(ident(s))
+print(twice(b))
+print(up(toWide(2)))
+print(up(5000000000))
+print(toWide(1))
+val asInt: Int64 = b
+val asInt2: Int64 = s
+print(asInt + asInt2)
+print(b + 0.5)
+val r: Rec = { "v": b, "n": 3 }
+print(r["v"])
+print(toJson(r))
+val r2 = Rec.fromJson({ "v": 5000000000, "n": 1 })
+print(r2)
+val r3 = Rec.fromJson({ "v": 1, "n": 1 })
+print(r3)
+val bj = Big.fromJson(5000000000)
+print(bj)
+print(toJson(b))
+val arr: Big[] = [1, 5000000000, 1]
+print(arr)
+print(arr[1])
+print(length(arr))
+push(arr, 5000000000)
+val arr2: Big[] = [1, 5000000000, 1, 5000000000]
+print(arr2[3])
+val tot = reduce(arr2, 0, (acc: Int64, x: Big) => acc + x)
+print(tot)
+for(arr2, (x: Big) => print(x))
+val mm: { Big: String } = { 1: "one", 5000000000: "big" }
+print(mm[5000000000])
+print(mm[1])
+val vm: { String: Big } = { "a": 5000000000, "b": 1 }
+print(vm["a"])
+print(vm["b"])
+var acc: Big = 1
+val setBig = (): Null =>
+  acc = 5000000000
+  null
+setBig()
+print(acc)
+val mx: Mixed = 5000000000
+print(mx)
+val mx2: Mixed = "x"
+print(mx2)
+val mx3: Mixed = null
+print(mx3)
+print(mx is Int64)
+print(mx2 is String)
+val msd = (x: MixS): String =>
+  match x
+    is 1 => "one"
+    is 5000000000 => "big"
+    else => "null"
+val ms1: MixS = 1
+val ms2: MixS = 5000000000
+val ms3: MixS = null
+print(msd(ms1))
+print(msd(ms2))
+print(msd(ms3))
+val mf: MixF = 5000000000
+val mf2: MixF = 1.5
+print(mf == 5000000000)
+print(mf2)
+val mi: MixI = b
+val mi2: MixI = 7
+print(mi)
+print(mi2)
+val any: AnyVal = b
+print(any)
+val back = Big.fromJson(any)
+print(back)
+val t = async(() => b + 1)
+print(await(t))
+"####,
+        &[
+            "2147483648",
+            "2147483647",
+            "-2147483649",
+            "-2147483648",
+            "9223372036854775807",
+            "-9223372036854775807",
+            "2147483648 2147483647 -2147483649 -2147483648",
+            "true",
+            "true",
+            "true",
+            "true",
+            "1",
+            "2147483649",
+            "-2147483650",
+            "4294967294",
+            "9223372036854775806",
+            "2",
+            "715827882",
+            "2147483649",
+            "4294967295",
+            "134217728",
+            "34359738368",
+            "5000000000",
+            "1",
+            "5000000000",
+            "1",
+            "[5000000000, 5000000000]",
+            "2",
+            "5000000000",
+            "1",
+            "5000000001",
+            "5000000000.5",
+            "5000000000",
+            "{\"v\":5000000000,\"n\":3}",
+            "{\"v\": 5000000000, \"n\": 1}",
+            "{\"v\": 1, \"n\": 1}",
+            "5000000000",
+            "5000000000",
+            "[1, 5000000000, 1]",
+            "5000000000",
+            "3",
+            "5000000000",
+            "10000000002",
+            "1",
+            "5000000000",
+            "1",
+            "5000000000",
+            "big",
+            "one",
+            "5000000000",
+            "1",
+            "5000000000",
+            "5000000000",
+            "x",
+            "null",
+            "true",
+            "true",
+            "one",
+            "big",
+            "null",
+            "true",
+            "1.5",
+            "5000000000",
+            "7",
+            "5000000000",
+            "5000000000",
+            "5000000001",
+        ],
+    );
+}
+
+/// `is` / `match` narrowing of a wide literal union down to one member, over a union, an `AnyVal` and a nullable.
+#[test]
+fn wide_literal_union_narrowing_and_anyval() {
+    check(
+        r####"import { print } from "std/io"
+type Big = 1 | 5000000000
+type Wide = 1 | 2 | 5000000000
+val b: Big = 5000000000
+val s: Big = 1
+val a1: AnyVal = 5000000000
+val a2: AnyVal = 1
+val a3: AnyVal = 7
+val a4: AnyVal = 4294967297
+print(b is 5000000000)
+print(s is 5000000000)
+print(s is 1)
+print(a1 is Big)
+print(a2 is Big)
+print(a3 is Big)
+print(a4 is Big)
+print(a1 is 5000000000)
+print(a4 is 5000000000)
+val d = (x: AnyVal): String =>
+  match x
+    is 5000000000 => "wide"
+    is 1 => "one"
+    else => "other"
+print(d(a1))
+print(d(a2))
+print(d(a3))
+print(d(a4))
+val w = (x: Wide): String =>
+  match x
+    is 1 => "one"
+    is 2 => "two"
+    is 5000000000 => "big"
+val w1: Wide = 2
+print(w(w1))
+print(w(b))
+print(w(s))
+val n = (x: Wide): String =>
+  if x is 5000000000 then "big" else "small"
+print(n(b))
+print(n(w1))
+val big2 = (x: Wide): Int64 =>
+  match x
+    is 5000000000 => x + 1
+    else => 0
+print(big2(b))
+print(big2(w1))
+val nl: Big | Null = null
+print(nl is Null)
+val nl2: Big | Null = 5000000000
+print(nl2 is Null)
+print(nl2 == 5000000000)
+print(nl2 == null)
+val m: { "a": Big | Null } = { "a": 5000000000 }
+print(m["a"])
+print(m["b"])
+"####,
+        &[
+            "true",
+            "false",
+            "true",
+            "true",
+            "true",
+            "false",
+            "false",
+            "true",
+            "false",
+            "wide",
+            "one",
+            "other",
+            "other",
+            "two",
+            "big",
+            "one",
+            "big",
+            "small",
+            "5000000001",
+            "0",
+            "true",
+            "false",
+            "true",
+            "false",
+            "5000000000",
+            "null",
+        ],
+    );
+}
+
+/// A wide literal union as a sum-variant field, tuple element, closure result and value returned from a thread.
+#[test]
+fn wide_literal_union_in_sums_closures_and_threads() {
+    check(
+        r####"import { print } from "std/io"
+import { toJson } from "std/json"
+import { async, await } from "std/async"
+import { map } from "std/iter"
+type Big = 1 | 5000000000
+type Shape = { "kind": "a", "n": Big } | { "kind": "b", "m": Int32 }
+val show = (s: Shape): String =>
+  match s
+    is { "kind": "a" } => "a ${s["n"]}"
+    is { "kind": "b" } => "b ${s["m"]}"
+val s1: Shape = { "kind": "a", "n": 5000000000 }
+val s2: Shape = { "kind": "b", "m": 4 }
+print(show(s1))
+print(show(s2))
+print(toJson(s1))
+val b: Big = 5000000000
+val fb = async(() => b)
+print(await(fb))
+val bs: Big[] = [b, 1]
+val ms = map(bs, (x: Big) => x)
+print(ms)
+val tup: [Big, Int32] = [5000000000, 3]
+print(tup)
+print(tup[0])
+val f = (x: Big): (() => Big) => () => x
+print(f(5000000000)())
+val g = (x: Big | String): String => "${x}"
+print(g(b))
+print(g("s"))
+val o: { "k": Big | String } = { "k": 5000000000 }
+print(o["k"])
+"####,
+        &[
+            "a 5000000000",
+            "b 4",
+            "{\"kind\":\"a\",\"n\":5000000000}",
+            "5000000000",
+            "[5000000000, 1]",
+            "[5000000000, 3]",
+            "5000000000",
+            "5000000000",
+            "5000000000",
+            "s",
+            "5000000000",
+        ],
+    );
+}
+
+/// Ordering, arithmetic and bitwise operators read a wide literal union at `Int64`.
+#[test]
+fn wide_literal_union_is_an_operand() {
+    check(
+        r####"import { print } from "std/io"
+type Big = 1 | 5000000000
+val f = (b: Big, c: Big): Int64 => (b + c) * 2 - (b & 255) + (b >> 1)
+print(f(5000000000, 1))
+print(f(1, 1))
+val g = (b: Big): Boolean => b > 3 && b >= 5000000000 && b != 1 && !(b < 2) && !(b <= 1)
+print(g(5000000000))
+print(g(1))
+"####,
+        &["12500000002", "3", "true", "false"],
+    );
 }
