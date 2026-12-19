@@ -256,3 +256,89 @@ print("${f(4)} ${f(null)} ${g(7)}")
 "##), vec!["5 0 8"]);
 }
 
+
+#[test]
+fn test_stale_narrowing_rejected_closure_pushed_inside_a_finished_callback() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for, map, reduce } from "std/iter"
+import { push, set } from "std/array"
+val f = (xs: Int32[]): Int32 =>
+  var x: Int32 | Null = 4
+  val fs: (() => Null)[] = []
+  xs.for(i => fs.push(() => x = null))
+  if x != null then
+    fs.for(g => g())
+    x + 1
+  else 0
+print("${f([1])}")
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_rejected_closure_pushed_directly() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for, map, reduce } from "std/iter"
+import { push, set } from "std/array"
+val f = (xs: Int32[]): Int32 =>
+  var x: Int32 | Null = 4
+  val fs: (() => Null)[] = []
+  fs.push(() => x = null)
+  if x != null then
+    fs.for(g => g())
+    x + 1
+  else 0
+print("${f([1])}")
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_rejected_closure_returned_by_a_map_callback() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for, map, reduce } from "std/iter"
+import { push, set } from "std/array"
+val f = (xs: Int32[]): Int32 =>
+  var x: Int32 | Null = 4
+  val made = xs.map(i => () => x = null)
+  if x != null then
+    made.for(g => g())
+    x + 1
+  else 0
+print("${f([1])}")
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_rejected_closure_stored_with_set() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for, map, reduce } from "std/iter"
+import { push, set } from "std/array"
+val f = (xs: Int32[]): Int32 =>
+  var x: Int32 | Null = 4
+  val fs: (() => Null)[] = []
+  fs.push(() => null)
+  fs.set(0, () => x = null)
+  if x != null then
+    fs.for(g => g())
+    x + 1
+  else 0
+print("${f([1])}")
+"##);
+}
+
+#[test]
+fn test_stale_narrowing_rejected_closure_kept_as_reduce_accumulator() {
+    assert_narrowing_rejected(r##"import { print } from "std/io"
+import { for, map, reduce } from "std/iter"
+import { push, set } from "std/array"
+val f = (xs: Int32[]): Int32 =>
+  var x: Int32 | Null = 4
+  val fs: (() => Null)[] = []
+  val kept = xs.reduce((): Int32 | Null => x, (acc: () => Int32 | Null, i: Int32): (() => Int32 | Null) => () => x = null)
+  kept()
+  if x != null then
+    fs.for(g => g())
+    x + 1
+  else 0
+print("${f([1])}")
+"##);
+}

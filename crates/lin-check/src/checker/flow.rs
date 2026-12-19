@@ -13,9 +13,36 @@ use lin_parse::ast::Expr;
 use super::Checker;
 use crate::types::Type;
 
-/// Modules whose functions run a callback to completion before returning (for a `Stream`
-/// receiver they build a lazy pipeline instead, which `call_retains_callbacks` accounts for).
-const SYNC_CALLBACK_MODULES: &[&str] = &["std/iter", "std/array", "std/object", "std/string", "std/number", "std/io"];
+/// Library functions that only run the callbacks they are given, to completion, and keep nothing
+/// they were passed: a function literal handed to one is unreachable once the call returns. Any
+/// other callee (`push`, `set`, `concat`, `iter`, `append`, user functions, ...) may retain it, as
+/// may a call whose arguments hold a `Stream` (which builds a lazy pipeline) or whose result holds
+/// a function.
+const NON_RETAINING: &[(&str, &[&str])] = &[
+    (
+        "std/iter",
+        &[
+            "for", "while", "map", "filter", "reduce", "find", "some", "every", "findMap", "flatMap", "takeWhile",
+            "dropWhile", "zipWith",
+        ],
+    ),
+    (
+        "std/array",
+        &[
+            "partition", "sort", "sortBy", "lowerBound", "upperBound", "bisectLeft", "bisectRight", "binarySearch",
+            "searchBy", "countInRange", "minBy", "maxBy", "scan", "groupBy", "countBy", "findIndex", "findLast",
+            "findLastIndex", "dedupBy",
+        ],
+    ),
+    ("std/object", &["entries", "mapValues"]),
+];
+
+/// Library functions that store a function argument without running it.
+const STORE_ONLY: &[(&str, &[&str])] = &[("std/array", &["push", "set", "append"])];
+
+fn listed(table: &[(&str, &[&str])], module: &str, name: &str) -> bool {
+    table.iter().any(|(m, names)| *m == module && names.contains(&name))
+}
 
 impl Checker {
     /// Check a conditionally-run region with `f`. Whatever it widens is undone for the next
@@ -62,8 +89,9 @@ impl Checker {
     /// outermost function between the variable's declaration and the closure), or that a closure
     /// which is still reachable assigns, can change under it, so the closure must not read it as
     /// narrowed from outside. Undone by `leave_closure`.
-    pub(crate) fn enter_closure(&mut self, start: u32) -> usize {
+    pub(crate) fn enter_closure(&mut self, start: u32) -> (usize, usize) {
         let mark = self.env.flow_mark();
+        let log_mark = self.closure_log.len();
         for (name, slot) in self.env.narrowed_vars() {
             let decl_depth = self.env.decl_depth(slot).unwrap_or(0);
             let from = self
@@ -80,12 +108,15 @@ impl Checker {
                 self.env.widen_slot(slot);
             }
         }
-        mark
+        (mark, log_mark)
     }
 
     /// Restore the narrowings the closure body widened, and log the variables running it may assign.
-    pub(crate) fn leave_closure(&mut self, mark: usize, assigned: HashSet<usize>) {
+    /// Function literals created in the body and not consumed by a call there are returned or
+    /// stored by it, so they outlive it.
+    pub(crate) fn leave_closure(&mut self, (mark, log_mark): (usize, usize), assigned: HashSet<usize>) {
         self.env.undo_to(mark);
+        self.sweep_closure_log(log_mark);
         if let Some(parent) = self.frame_assigned.last_mut() {
             parent.extend(assigned.iter().copied());
         }
@@ -105,20 +136,27 @@ impl Checker {
     /// Effects of a finished call on narrowings. `callee` is the called name when it is a plain
     /// identifier or method name, `args` the typed arguments; `log_mark` is `closure_log.len()`
     /// from before the call's operands were checked.
-    pub(crate) fn note_call(&mut self, callee: Option<&str>, args: &[Type], log_mark: usize) {
+    pub(crate) fn note_call(&mut self, callee: Option<&str>, args: &[Type], result: &Type, log_mark: usize) {
+        let result_holds_function = self.mentions_function(result, 4);
         let passed: Vec<HashSet<usize>> = self.closure_log.drain(log_mark..).collect();
         let sync = callee.is_some_and(|c| {
-            self.import_origins.get(c).is_some_and(|(m, _)| SYNC_CALLBACK_MODULES.contains(&m.as_str()))
+            self.import_origins.get(c).is_some_and(|(m, n)| listed(NON_RETAINING, m, n))
         });
-        let retains = !sync || args.iter().any(|t| self.mentions_stream(t));
+        let store_only = callee.is_some_and(|c| self.import_origins.get(c).is_some_and(|(m, n)| listed(STORE_ONLY, m, n)));
+        let retains = !sync || result_holds_function || args.iter().any(|t| self.mentions_stream(t));
         let mut kill: HashSet<usize> = HashSet::new();
         for set in passed {
-            kill.extend(set.iter().copied());
+            if !store_only {
+                kill.extend(set.iter().copied());
+            }
             if retains {
                 self.escaped_assigned.extend(set);
             }
         }
-        let runs_escaped = !sync || args.iter().any(|t| self.mentions_function(t, 4));
+        let std_without_callbacks = callee.is_some_and(|c| {
+            self.import_origins.get(c).is_some_and(|(m, _)| m.starts_with("std/"))
+        }) && !args.iter().any(|t| self.mentions_function(t, 4) || self.mentions_stream(t));
+        let runs_escaped = !store_only && !std_without_callbacks && (!sync || args.iter().any(|t| self.mentions_function(t, 4)));
         if runs_escaped {
             kill.extend(self.escaped_assigned.iter().copied());
         }
@@ -132,11 +170,11 @@ impl Checker {
 
     /// `note_call` for the typed result of checking a call expression.
     pub(crate) fn note_typed_call(&mut self, callee: Option<&str>, result: &Result<crate::typed_ir::TypedExpr, lin_common::Diagnostic>, log_mark: usize) {
-        let arg_tys: Vec<Type> = match result {
-            Ok(crate::typed_ir::TypedExpr::Call { args, .. }) => args.iter().map(|a| a.ty()).collect(),
-            _ => Vec::new(),
+        let (arg_tys, result_ty): (Vec<Type>, Type) = match result {
+            Ok(e @ crate::typed_ir::TypedExpr::Call { args, .. }) => (args.iter().map(|a| a.ty()).collect(), e.ty()),
+            _ => (Vec::new(), Type::TypeVar(0)),
         };
-        self.note_call(callee, &arg_tys, log_mark);
+        self.note_call(callee, &arg_tys, &result_ty, log_mark);
     }
 
     fn mentions_stream(&self, ty: &Type) -> bool {
