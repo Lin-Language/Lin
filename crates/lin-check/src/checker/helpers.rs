@@ -785,6 +785,19 @@ pub(crate) fn unify_types(types: &[Type]) -> Type {
         return first.clone();
     }
 
+    // PROTOTYPE (row-generic): a hidden record-bounded parameter joined with other records that fit
+    // its declared fields is exactly the declared record (the caller's record is converted to it).
+    if let Some(b) = types.iter().find_map(crate::compat::record_bound_of) {
+        let closed = match &b { Type::Object { fields, .. } => Type::object_sealing(fields.clone()), o => o.clone() };
+        if types.iter().all(|t| match t {
+            Type::TypeVar(id) => crate::compat::record_bound(*id).is_some_and(|ob| crate::compat::is_compatible(&ob, &closed)),
+            Type::Object { .. } => crate::compat::is_compatible(t, &closed),
+            _ => false,
+        }) && types.iter().any(|t| !matches!(t, Type::TypeVar(_))) {
+            return closed;
+        }
+    }
+
     // If all are numeric, widen
     if types.iter().all(|t| t.is_numeric()) {
         let mut result = types[0].clone();
@@ -851,6 +864,10 @@ impl crate::Checker {
             && matches!(self.env.lookup(name).map(|i| &i.ty), Some(t @ Type::Function { .. }) if mentions_quantified_tv(t));
         if !self.generic_fn_params.contains_key(name) && !imported_generic {
             return Ok(());
+        }
+        if let Some(Type::Function { params, .. }) = self.env.lookup(name).map(|i| &i.ty) {
+            let all_rec = params.iter().all(|p| !super::expr::type_mentions_generic_tv(p) || matches!(p, Type::TypeVar(id) if crate::compat::record_bound(*id).is_some()));
+            if all_rec { return Ok(()); }
         }
         match self.env.lookup(name).map(|i| &i.ty) {
             Some(Type::Function { .. }) => Err(Diagnostic::error(

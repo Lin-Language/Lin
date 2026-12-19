@@ -103,7 +103,7 @@ fn resolve_type_inner(
         }
         TypeExpr::Function(params, ret, _span) => {
             let param_types: Result<Vec<Type>, (Span, String, Option<String>)> =
-                params.iter().map(|p| resolve_type_inner(p, env, visiting).map(Type::open_param)).collect();
+                params.iter().map(|p| resolve_type_inner(p, env, visiting).map(|t| t)).collect();
             let ret_type = resolve_type_inner(ret, env, visiting)?;
             // Type annotations cannot express default arguments, so every declared
             // parameter is required.

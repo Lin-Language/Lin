@@ -176,6 +176,7 @@ pub struct Checker {
     /// Monomorphization (`lin-ir`) then produces a native unboxed copy per concrete family — zero
     /// runtime cost, matching `Int32`. See `resolve_param_type` and the call-site bound check.
     pub(crate) numeric_tvs: std::collections::HashSet<u32>,
+    pub(crate) rec_keep: std::collections::HashSet<u32>,
     /// Phase 4.5b: element-type hint for an INTERMEDIATE `val <name> = lin_array_allocate(..)`
     /// binding inside a combinator whose declared return is `Array(elem)`. When the active value
     /// binding's name matches `.0` and its RHS is a fresh `lin_array_allocate` call, `check_stmt`
@@ -207,6 +208,8 @@ pub struct Checker {
     replacements: Vec<crate::typed_ir::Replacement>,
     /// Sum aliases this module's own type decls registered (persisted as `TypedModule.sum_aliases`).
     own_sum_aliases: Vec<(String, Type)>,
+    /// Record bounds of the hidden type parameters this module declared (`TypedModule.record_bounds`).
+    own_record_bounds: Vec<(u32, indexmap::IndexMap<String, Type>)>,
     /// This module's identity tag (hash of its source). Every `type` declaration it makes gets the
     /// module-qualified id `Name@<tag>`, which is what `Type::Named` cycle references carry
     /// (simplification stage 3). Empty for tag-less checkers (unit tests, the LSP): ids are then
@@ -342,6 +345,28 @@ impl Checker {
 
     /// A fresh quantified type-parameter id from this module's range. A module's range holds 65536
     /// ids; running past it would alias the next module's range, so it is a hard error.
+    /// PROTOTYPE: the hidden type-parameter names for parameters annotated with an inline record.
+    pub(crate) fn record_param_names(params: &[lin_parse::ast::Param]) -> Vec<(usize, String)> {
+        fn mentions_name(t: &lin_parse::ast::TypeExpr) -> bool {
+            use lin_parse::ast::TypeExpr as T;
+            match t {
+                T::Named(n, _) => n.len() <= 2 && n.chars().next().is_some_and(|c| c.is_ascii_uppercase()),
+                T::Generic(_, a, _) => a.iter().any(mentions_name),
+                T::Array(i, _) => mentions_name(i),
+                T::FixedArray(v, _) | T::Union(v, _) | T::Intersection(v, _) | T::TaggedUnion(v, _) => v.iter().any(mentions_name),
+                T::Function(p, r, _) => p.iter().any(mentions_name) || mentions_name(r),
+                T::Object(f, _) => f.iter().any(|(_, t)| mentions_name(t)),
+                T::IndexSig(k, v, _) => mentions_name(k) || mentions_name(v),
+                _ => false,
+            }
+        }
+        params.iter().enumerate()
+            .filter(|(_, p)| matches!(&p.type_ann, Some(lin_parse::ast::TypeExpr::Object(f, _)) if !f.is_empty()) || matches!(&p.type_ann, Some(lin_parse::ast::TypeExpr::Intersection(..))))
+            .filter(|(_, p)| !p.type_ann.as_ref().is_some_and(mentions_name))
+            .map(|(i, _)| (i, format!("$rec{}", i)))
+            .collect()
+    }
+
     pub(crate) fn fresh_generic_tv(&mut self) -> u32 {
         let id = self.next_generic_tv;
         if self.generic_tv_base != 0 {
@@ -352,6 +377,7 @@ impl Checker {
             );
         }
         self.next_generic_tv += 1;
+        crate::compat::clear_record_bound(id);
         id
     }
 
@@ -421,6 +447,7 @@ impl Checker {
             // collide with `lin_map`/`lin_iter` et al.
             next_generic_tv: 9001,
             numeric_tvs: std::collections::HashSet::new(),
+            rec_keep: std::collections::HashSet::new(),
             array_alloc_elem_hint: None,
             import_origins: std::collections::HashMap::new(),
             source_dir: None,
@@ -430,6 +457,7 @@ impl Checker {
             std_push_slots: std::collections::HashSet::new(),
             replacements: Vec::new(),
             own_sum_aliases: Vec::new(),
+            own_record_bounds: Vec::new(),
             module_tag: String::new(),
             generic_tv_base: 0,
             import_module_tags: std::collections::HashMap::new(),
@@ -673,6 +701,7 @@ impl Checker {
                 generic_tv_base: self.generic_tv_base,
                 decls: self.collect_own_decls(module),
                 lenient_json: self.lenient_json,
+                record_bounds: std::mem::take(&mut self.own_record_bounds),
             };
             // Zonking pass: replace solved TypeVar nodes with their concrete types.
             let subs = self.solved_type_vars.clone();
@@ -1347,6 +1376,9 @@ impl Checker {
                         _ => None,
                     };
                     if let Some((name, name_span)) = name_and_span {
+                        let rec_tps = Self::record_param_names(params);
+                        let type_params_ext: Vec<String> = type_params.iter().cloned().chain(rec_tps.iter().map(|(_, n)| n.clone())).collect();
+                        let type_params = &type_params_ext;
                         let (env_for_resolve, param_assign) = if type_params.is_empty() {
                             (self.env.clone(), Vec::new())
                         } else {
@@ -1359,6 +1391,7 @@ impl Checker {
                             }
                             (scratch, assign)
                         };
+                        let param_assign_copy = param_assign.clone();
                         if !param_assign.is_empty() {
                             // Re-declaring the same literal (a block checked again) replaces its
                             // entry rather than piling up duplicates.
@@ -1369,8 +1402,17 @@ impl Checker {
                             }
                         }
                         let mut param_types: Vec<Type> = Vec::with_capacity(params.len());
-                        for p in params {
+                        for (pi, p) in params.iter().enumerate() {
                             let ty = match &p.type_ann {
+                                Some(t) if rec_tps.iter().any(|(i, _)| *i == pi) => {
+                                    let tpn = &rec_tps.iter().find(|(i, _)| *i == pi).unwrap().1;
+                                    let id = param_assign_copy.iter().find(|(n, _)| n == tpn).unwrap().1;
+                                    if let Ok(Type::Object { fields, .. }) = self.resolve_type_with_number_in(t, &env_for_resolve) {
+                                        crate::compat::set_record_bound(id, fields.clone());
+                                        self.own_record_bounds.push((id, fields));
+                                    }
+                                    Type::TypeVar(id)
+                                }
                                 Some(t) => self
                                     .resolve_type_with_number_in(t, &env_for_resolve)
                                     .map(Type::open_param)

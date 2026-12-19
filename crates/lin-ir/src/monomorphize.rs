@@ -3870,6 +3870,13 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
         }
         _ => {}
     }
+    if let TypedExpr::LocalGet { slot, ty, .. } = expr {
+        let rec_generic = matches!(state.generics.get(slot).map(|g| &g.func), Some(TypedExpr::Function { params, .. }) if params.iter().any(|p| lin_check::compat::record_bound_of(&p.ty).is_some()));
+        if rec_generic && matches!(ty, Type::Function { .. }) && !mentions_generic_tv(ty) {
+            let (slot, ty) = (*slot, ty.clone());
+            instantiate_generic_ref_at(expr, slot, &ty, state);
+        }
+    }
     if matches!(expr, TypedExpr::Block { .. }) {
         return rewrite_block(expr, state);
     }
@@ -4054,6 +4061,15 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     let mut subs: HashMap<u32, Type> = HashMap::new();
                     for (p, a) in params.iter().zip(args.iter()) {
                         merge_arg_subs(&p.ty, &a.ty(), &mut subs, &state.bind_env, state.lenient_json);
+                    }
+                    for p in params.iter() {
+                        if let Type::TypeVar(id) = &p.ty {
+                            if !subs.contains_key(id) {
+                                if let Some(Type::Object { fields, .. }) = lin_check::compat::record_bound(*id) {
+                                    subs.insert(*id, Type::object_sealing(fields));
+                                }
+                            }
+                        }
                     }
                     // The checker seeds the bindings from the expected result BEFORE the arguments
                     // (ADR-017), so `val u: Int32 | Null = pick(c, 5, null)` binds `T = Int32 | Null`
@@ -4609,6 +4625,7 @@ pub(crate) fn merge_arg_subs(
     let mut fresh: HashMap<u32, Type> = HashMap::new();
     collect_subs(pattern, actual, &mut fresh);
     for (id, ty) in fresh {
+        let ty = lin_check::compat::record_param_instance(id, &ty, Some(env)).unwrap_or(ty);
         match subs.get(&id) {
             Some(prev) if *prev == ty => {}
             Some(prev) if lin_check::compat::keep_established_binding(prev, &ty, Some(env), lenient_json) => {}
@@ -5973,6 +5990,39 @@ fn widen_value_to_type(v: &mut TypedExpr, target: &Type) {
 }
 
 fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
+    let mut view: Option<(Type, Type)> = None;
+    if let TypedExpr::Index { object, key, result_type, .. } = &*expr {
+        if let (Type::TypeVar(id), TypedExpr::StringLit(k, ..)) = (object.ty(), key.as_ref()) {
+            if lin_check::compat::record_bound(id).is_some() {
+                let field_of = |t: &Type| match t { Type::Object { fields, .. } => fields.get(k.as_str()).cloned(), _ => None };
+                let natural = match subs.get(&id) {
+                    Some(Type::Union(ms)) => {
+                        let fs: Vec<Type> = ms.iter().filter_map(|m| field_of(m)).collect();
+                        if fs.len() == ms.len() {
+                            let mut out: Vec<Type> = Vec::new();
+                            for f in fs { if !out.contains(&f) { out.push(f); } }
+                            Some(if out.len() == 1 { out.pop().unwrap() } else { Type::Union(out) })
+                        } else { None }
+                    }
+                    Some(t) => field_of(t),
+                    None => None,
+                };
+                if let Some(n) = natural {
+                    if n != *result_type { view = Some((n, result_type.clone())); }
+                }
+            }
+        }
+    }
+    subst_expr_inner(expr, subs);
+    if let Some((natural, declared)) = view {
+        if let TypedExpr::Index { result_type, .. } = expr { *result_type = natural.clone(); }
+        let span = expr.span();
+        let inner = std::mem::replace(expr, TypedExpr::NullLit(span));
+        *expr = TypedExpr::Coerce { expr: Box::new(inner), from: natural, to: declared, span };
+    }
+}
+
+fn subst_expr_inner(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     // An integer literal typed as a `Number` parameter instantiated at `Float64` is the float literal;
     // at `Float32` it stays an `Int32` literal, which the arithmetic widens as the concrete program's does.
     if let TypedExpr::IntLit(v, ty @ Type::TypeVar(_), span) = &*expr {

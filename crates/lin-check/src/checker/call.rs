@@ -738,6 +738,8 @@ impl Checker {
         // the nested argument inference below (each arg goes through `infer_expr` → `infer_call`,
         // which would otherwise re-read it). `None` for a non-directed call — the fallback path.
         let expected_result = self.expected_call_result.take();
+        if let Expr::Ident(_, sp) = func { self.rec_keep.insert(sp.start); }
+        for a in args { if let Expr::Ident(_, sp) = a { self.rec_keep.insert(sp.start); } }
         // fromJson special form: `fromJson(T, value)` (ADR-028). Intercept before the callee
         // is inferred, since arg0 is a type name, not a value.
         if let Expr::Ident(name, _) = func {
@@ -1446,6 +1448,50 @@ impl Checker {
                     !crate::compat::is_rigid_type_param(*id)
                         || poly_rec_own_ids.as_ref().is_some_and(|own| own.contains(id))
                 });
+
+                // PROTOTYPE (row-generic): a hidden record-bounded parameter binds to the argument's
+                // record type only when that type has every declared field at the identical type;
+                // otherwise it is instantiated at exactly the declared fields (the argument is then
+                // converted like any value flowing into a closed record type).
+                for p in params.iter() {
+                    if let Type::TypeVar(id) = p {
+                        if crate::compat::is_rigid_type_param(*id) { continue; }
+                        if let Some(Type::Object { fields: bf, .. }) = crate::compat::record_bound(*id) {
+                            let ok = match subs.get(id) {
+                                None => false,
+                                Some(t) => crate::compat::record_param_instance(*id, &self.expand_named_aliases(t), Some(&self.env)).is_some_and(|r| !matches!(&r, Type::Object { fields, .. } if *fields == bf) || matches!(self.expand_named_aliases(t), Type::Object { ref fields, sealed: true, .. } if *fields == bf)),
+                            };
+                            if !ok {
+                                subs.insert(*id, Type::object_sealing(bf));
+                            }
+                        }
+                    }
+                }
+
+                // PROTOTYPE (row-generic): a function passed BY NAME whose own parameter is a hidden
+                // record-bounded type parameter is instantiated at the type the callee calls it with.
+                {
+                    let mut qmap: std::collections::HashMap<u32, Type> = std::collections::HashMap::new();
+                    for (p, a) in params.iter().zip(typed_args.iter()) {
+                        if let (Type::Function { params: pp, .. }, Type::Function { params: ap, .. }) = (p, &a.ty()) {
+                            for (ppj, apj) in pp.iter().zip(ap.iter()) {
+                                if let Type::TypeVar(q) = apj {
+                                    if crate::compat::is_rigid_type_param(*q) { continue; }
+                                    if let Some(Type::Object { fields: bf, .. }) = crate::compat::record_bound(*q) {
+                                        let want = self.expand_named_aliases(&apply_type_subs(ppj, &subs));
+                                        let ok = matches!(&want, Type::Object { fields: af, sealed: true, .. } if bf.iter().all(|(k, t)| af.get(k).is_some_and(|u| format!("{:?}", u.erase_lambda_sets()) == format!("{:?}", t.erase_lambda_sets()))));
+                                        qmap.entry(*q).or_insert(if ok { apply_type_subs(ppj, &subs) } else { Type::object_sealing(bf) });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !qmap.is_empty() {
+                        for (_, t) in subs.iter_mut() {
+                            *t = apply_type_subs(t, &qmap);
+                        }
+                    }
+                }
 
                 // Re-apply substitutions (may have new entries from lambda args).
                 let concrete_params: Vec<Type> = params.iter()

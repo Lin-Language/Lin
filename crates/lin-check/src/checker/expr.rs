@@ -1335,6 +1335,26 @@ impl Checker {
                 ),
             ).with_note(def_span.unwrap_or(span), "first bound here"));
         }
+        // PROTOTYPE (row-generic): a function with hidden record-bounded parameters named as a plain
+        // value (no call, no function-typed context) is the function over exactly its declared fields.
+        let ty = if !self.function_typed_context && !self.rec_keep.contains(&span.start) {
+            match &ty {
+                Type::Function { params, .. } => {
+                    let mut d: std::collections::HashMap<u32, Type> = std::collections::HashMap::new();
+                    for p in params {
+                        if let Type::TypeVar(id) = p {
+                            if !crate::compat::is_rigid_type_param(*id) {
+                                if let Some(Type::Object { fields, .. }) = crate::compat::record_bound(*id) {
+                                    d.insert(*id, Type::object_sealing(fields));
+                                }
+                            }
+                        }
+                    }
+                    if d.is_empty() { ty } else { super::helpers::apply_type_subs(&ty, &d) }
+                }
+                _ => ty,
+            }
+        } else { ty };
         self.span_type_map.push((span, ty.to_string(), def_span));
         Ok(TypedExpr::LocalGet { slot, ty, span })
     }
@@ -1403,6 +1423,7 @@ impl Checker {
             }
         }
         let obj_ty = typed_obj.ty();
+        let obj_ty = crate::compat::record_bound_of(&obj_ty).unwrap_or(obj_ty);
         // Indexing an Array or FixedArray with a possibly-null index would silently produce a
         // null-pointer dereference in codegen (lin_unbox_int64 on a null TaggedVal). Reject it
         // now so the user is forced to narrow the index first, e.g. `arr[i ?? 0]`.
@@ -4172,6 +4193,7 @@ impl Checker {
             self.index_narrowings.retain(|n| matches!(&n.path, PlacePath::Root(r) if r == root) || !place_path_mentions(&n.path, root));
         }
         let obj_ty = typed_obj.ty();
+        let obj_ty = crate::compat::record_bound_of(&obj_ty).unwrap_or(obj_ty);
         // Only a nullable field of a RECORD parent (declared string-literal key) is rejected; map
         // and array element places keep their existing (vivifying / lenient) behaviour.
         let was_nullable = matches!(&obj_ty, Type::Union(vs) if vs.iter().any(|t| matches!(t, Type::Null)))
@@ -4445,6 +4467,7 @@ impl Checker {
             }
             None => (typed_obj, obj_ty),
         };
+        let obj_ty = if crate::compat::record_bound_of(&typed_obj.ty()).is_some() { typed_obj.ty() } else { obj_ty };
         Ok(TypedExpr::IndexSet {
             object: Box::new(typed_obj),
             key: Box::new(typed_key),
