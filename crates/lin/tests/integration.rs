@@ -373,6 +373,8 @@ mod rc_leaks;
 mod closures;
 #[path = "integration_topics/records.rs"]
 mod records;
+#[path = "integration_topics/record_params.rs"]
+mod record_params;
 #[path = "integration_topics/copy_records.rs"]
 mod copy_records;
 #[path = "integration_topics/static_records.rs"]

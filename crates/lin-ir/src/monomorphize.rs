@@ -4482,12 +4482,23 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                             if state.boxed_fallback_used.insert(gslot) {
                                 let name = g_name(state, gslot);
                                 let budget = state.budget;
+                                let (what, help) = if state.generics.get(&gslot).is_some_and(|g| has_hidden_record_param(&g.func)) {
+                                    (
+                                        "function",
+                                        "further record layouts are compiled as a single shared copy that reads fields by name — correct, but slower than a per-layout specialization",
+                                    )
+                                } else {
+                                    (
+                                        "generic function",
+                                        "further instantiations are compiled as a single boxed (type-erased) copy — correct, but slower than a per-type specialization",
+                                    )
+                                };
                                 state.diagnostics.push(
                                     Diagnostic::warning(*span, format!(
-                                        "generic function '{}' exceeded the specialization budget of {} distinct instantiations",
-                                        name, budget
+                                        "{what} '{name}' exceeded the specialization budget of {budget} distinct {}",
+                                        if what == "function" { "record layouts" } else { "instantiations" }
                                     ))
-                                    .with_help("further instantiations are compiled as a single boxed (type-erased) copy — correct, but slower than a per-type specialization".to_string())
+                                    .with_help(help.to_string())
                                 );
                             }
                             boxed_fallback_call(expr, gslot, &params, &ret_type, state, call_is_partial_app);
