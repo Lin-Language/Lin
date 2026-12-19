@@ -15,17 +15,16 @@
 import { print } from "std/io"
 import { toString } from "std/string"
 import { toInt32 } from "std/number"
-import { arrayAllocate, arrayAllocateFilled, set, push, length } from "std/array"
-import { for, range } from "std/iter"
+import { arrayAllocateFilled, set, push, length } from "std/array"
+import { for, map, range } from "std/iter"
 
 val N = 90000
 val INF = 1000000000
 
-// adj[u] = array of { "to": Int32, "w": Int32 }. Each slot gets its OWN array.
-var adj = arrayAllocate(N)
-range(0, N).for(i =>
-  set(adj, i, [])
-)
+type Edge = { "to": Int32, "w": Int32 }
+
+// adj[u] = the edges leaving u. Each slot gets its OWN array.
+val adj: Edge[][] = range(0, N).map((i): Edge[] => [])
 
 // Forward edges i -> i+1 .. i+8 (only those in range consume a random weight),
 // threading the LCG state functionally (TCO -> loop).
