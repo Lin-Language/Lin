@@ -338,3 +338,20 @@ print("${acc}")
     assert_eq!(run(src), want);
     assert_eq!(run_rc_exact(src), want);
 }
+
+#[test]
+fn test_inline_param_write_into_a_wider_nested_record_reaches_the_caller() {
+    let src = r##"import { print } from "std/io"
+type Acc = { "balance": Int32, "owner": String }
+type Caller = { "n": Int32, "in": Acc, "z": String }
+val c: Caller = { "n": 1, "in": { "balance": 2, "owner": "Ann" }, "z": "zz" }
+val f = (a: { "n": Int32, "in": { "balance": Int32 } }) =>
+  a["in"]["balance"] = 55
+  return a
+val rr = f(c)
+print("${c["in"]["balance"]} ${c["in"]["owner"]} ${rr["in"]["owner"]}")
+"##;
+    let want = vec!["55 Ann Ann"];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+}

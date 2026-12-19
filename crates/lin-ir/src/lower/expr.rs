@@ -2958,7 +2958,17 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             dst
         }
 
-        TypedExpr::IndexSet { object, key, value, obj_ty, .. } => {
+        TypedExpr::IndexSet { object, key, value, obj_ty, span } => {
+            // A write into a nested record the body reads at its declared type, while the caller stores it at a
+            // wider layout, goes to the stored record itself: reading it at the declared type would write a copy.
+            if let (TypedExpr::Coerce { expr: place, from, to, .. }, TypedExpr::StringLit(name, _, _)) = (object.as_ref(), key.as_ref()) {
+                let reads_a_place = matches!(place.as_ref(), TypedExpr::Index { .. } | TypedExpr::FieldGet { .. });
+                let same_slot = Type::sealed_fields(from).zip(Type::sealed_fields(to)).is_some_and(|(sf, df)| sf.get(name.as_str()).is_some() && sf.get(name.as_str()) == df.get(name.as_str()));
+                if reads_a_place && same_slot {
+                    let rewritten = TypedExpr::IndexSet { object: place.clone(), key: key.clone(), value: value.clone(), obj_ty: from.clone(), span: *span };
+                    return lower_expr(&rewritten, builder, ctx);
+                }
+            }
             // #154: storing a fresh scalar array literal into an `AnyVal[]` / `{ String: AnyVal }`
             // slot builds it tagged.
             let slot_is_anyval = match obj_ty {
