@@ -37,15 +37,6 @@ pub(crate) struct TypeParamGuard {
 }
 
 impl Checker {
-    pub(crate) fn hidden_join_diagnostic(span: Span) -> Diagnostic {
-        Diagnostic::error(
-            span,
-            "this function returns the record it was given joined with a different record",
-        )
-        .with_help(
-            "the result would be a copy, so a write through it would not reach the caller's record; return one or the other, or annotate the return type to say it is a copy",
-        )
-    }
 
     /// Bind a generic function's type parameters into the type-decl environment so bare `T`
     /// annotations resolve to a quantified TypeVar (≥9000). For a named function we reuse the id
@@ -950,9 +941,6 @@ impl Checker {
             Some(f) if early_returns => self.join_returned(typed_body.ty(), &f.returned, span)?,
             _ => typed_body.ty(),
         };
-        if declared_ret.is_none() && crate::compat::mentions_hidden_join(&body_ty) {
-            return Err(Self::hidden_join_diagnostic(span));
-        }
         let mut typed_body = typed_body;
         if early_returns {
             let result = declared_ret.clone().unwrap_or_else(|| body_ty.clone());
@@ -1514,9 +1502,6 @@ impl Checker {
             Some(f) if early_returns => self.join_returned(typed_body.ty(), &f.returned, span)?,
             _ => typed_body.ty(),
         };
-        if declared_ret.is_none() && crate::compat::mentions_hidden_join(&body_ty) {
-            return Err(Self::hidden_join_diagnostic(span));
-        }
         let mut typed_body = typed_body;
         if early_returns {
             let result = declared_ret.clone().unwrap_or_else(|| body_ty.clone());

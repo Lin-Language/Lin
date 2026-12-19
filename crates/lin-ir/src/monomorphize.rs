@@ -1481,6 +1481,20 @@ fn anon_share_layouts(
     judge_share_layouts(params, body, &fname, origin, layouts, span, state)
 }
 
+/// Whether `ty` holds a union of at least two record types, at any depth of a container.
+fn has_record_union(ty: &Type) -> bool {
+    match ty {
+        Type::Union(ms) => {
+            ms.iter().filter(|m| matches!(m, Type::Object { .. })).count() >= 2 || ms.iter().any(has_record_union)
+        }
+        Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Promise(t) => has_record_union(t),
+        Type::FixedArray(ts) => ts.iter().any(has_record_union),
+        Type::Map { value, .. } => has_record_union(value),
+        Type::Object { fields, .. } => fields.values().any(has_record_union),
+        _ => false,
+    }
+}
+
 /// Whether `f` is a function with a hidden record parameter (an inline record annotation).
 fn has_hidden_record_param(f: &TypedExpr) -> bool {
     matches!(f, TypedExpr::Function { params, .. } if params.iter().any(|p| lin_check::compat::record_bound_of(&p.ty).is_some()))
@@ -4262,6 +4276,28 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    // A function that returns its record parameter joined with another record hands back
+                    // a union, which holds copies: at an instance whose layout differs from the other
+                    // record's, a write through the result would not reach the caller's record.
+                    if lin_check::compat::mentions_hidden_join(&ret_type) {
+                        let inst_ret = subst_type(&ret_type, &subs);
+                        if has_record_union(&inst_ret) {
+                            let fname = state.generics[&gslot].name.clone();
+                            state.diagnostics.push(
+                                Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "'{fname}' returns the record it was given joined with a different record, and this call passes a record with other fields: the result would be a copy"
+                                    ),
+                                )
+                                .with_help(
+                                    "a write through the result would not reach the caller's record; pass a record with exactly the declared fields, or return one or the other".to_string(),
+                                ),
+                            );
+                            return;
                         }
                     }
 

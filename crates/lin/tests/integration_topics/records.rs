@@ -6847,9 +6847,6 @@ fn test_anon_layout_specialisation_fresh_object_result() {
         "2",
         "2",
         "7",
-        r#"{"b": 1, "a": "s"}"#,
-        r#"{"b": 9, "a": "s"}"#,
-        "9",
         r#"{"b": 1, "a": "s", "c": 5}"#,
     ];
     assert_eq!(run(ANON_SPEC_FRESH_RESULT_507), expected);
@@ -6872,7 +6869,7 @@ fn test_anon_layout_specialisation_cross_module_chain() {
 
 #[test]
 fn test_anon_layout_specialisation_same_type_params() {
-    let expected = vec!["12", "34", r#"{"c": true, "b": 2}"#, "2", "2"];
+    let expected = vec!["12", "34", r#"{"c": true, "b": 2}"#, "2"];
     assert_eq!(run(ANON_SPEC_SAME_TYPE_PARAMS_560), expected);
     assert_eq!(run_env(ANON_SPEC_SAME_TYPE_PARAMS_560, &[("LIN_VERIFY_RC", "exact")]), expected);
     if let Some(output) = run_asan_case(ANON_SPEC_SAME_TYPE_PARAMS_560, true, true) {
@@ -7211,15 +7208,12 @@ val h = (o: { "b": Int32 }) => k(o, { "b": 9 })
 val h3 = (o: { "b": Int32 }) => k(o, o)
 val idd = (o: { "b": Int32 }) => o
 val h4 = (o: { "b": Int32 }) => idd(o)
-val pick = (o: { "b": Int32 }, c: Boolean) => if c then idd(o) else k(o, { "b": 1 })
 val r = h({ "b": 5, "a": "s" })
 print(toString(r))
 print(toString(r == { "b": 9 }))
 print(toString(keys(r)))
 print(toString(h3({ "b": 6, "a": "t" })))
 print(toString(h4({ "c": 2.5, "b": 7, "a": "u" })))
-print(toString(pick({ "b": 8, "a": "v" }, false)))
-print(toString(pick({ "b": 8, "a": "v" }, true)))
 print(toString(h({ "b": 4 })))
 val gen = <T>(x: T): T => x
 val viaGen = (o: { "b": Int32 }) => gen(o)
@@ -7234,8 +7228,6 @@ print(toString(viaGk({ "b": 3, "a": "w" })))
         r#"["b"]"#,
         r#"{"b": 6, "a": "t"}"#,
         r#"{"c": 2.5, "b": 7, "a": "u"}"#,
-        r#"{"b": 1}"#,
-        r#"{"b": 8, "a": "v"}"#,
         r#"{"b": 9}"#,
         r#"{"b": 3, "a": "w"}"#,
         r#"{"b": 2}"#,
@@ -8733,12 +8725,13 @@ print(toString(w))
 #[test]
 fn test_fresh_record_beside_an_anon_param_is_rejected() {
     for (src, needle) in [
-        ("val f1 = (o: { \"b\": Int32 }) =>\n  val z: { \"b\": Int32 } = { \"b\": 3 }\n  return [o, z]", "returns the record it was given joined with a different record"),
+        ("val f1 = (o: { \"b\": Int32 }) =>\n  val z: { \"b\": Int32 } = { \"b\": 3 }\n  return [o, z]", "returns the record it was given joined with a different record, and this call passes a record with other fields"),
         ("val f2 = (o: { \"b\": Int32 }) => [o, { \"b\": 5 }]", "returns the record it was given joined with a different record"),
         ("val f3 = (o: { \"b\": Int32 }, k: Int32) => match k\n  is 0 => o\n  else => { \"b\": 0 }", "returns the record it was given joined with a different record"),
         ("import { push } from \"std/array\"\nval f4 = (o: { \"b\": Int32 }) =>\n  val a = [o]\n  val z: { \"b\": Int32 } = { \"b\": 8 }\n  a.push(z)\n  return a", "cannot store a new record where `a` holds the caller's record"),
     ] {
-        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{src}\n"));
+        let name = src.lines().rev().find_map(|l| l.strip_prefix("val ")).and_then(|l| l.split(' ').next()).unwrap_or("f").to_string();
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{src}\nprint({name}({{ \"b\": 1, \"a\": \"s\" }}{}))\n", if name == "f3" { ", 0" } else { "" }));
         assert!(err.contains(needle), "{src}: {err}");
         assert!(!err.contains("$rec"), "{err}");
     }
