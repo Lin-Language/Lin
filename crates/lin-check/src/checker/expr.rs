@@ -93,7 +93,7 @@ fn place_path_of_expr(expr: &Expr) -> Option<PlacePath> {
 
 /// True if `name` appears anywhere in `path` — as the root or as an identifier key. Reassigning
 /// such an identifier invalidates the narrowing (the path may denote a different slot/value).
-fn place_path_mentions(path: &PlacePath, name: &str) -> bool {
+pub(crate) fn place_path_mentions(path: &PlacePath, name: &str) -> bool {
     match path {
         PlacePath::Root(n) => n == name,
         PlacePath::Index(base, key) => {
@@ -807,6 +807,7 @@ impl Checker {
                 let index_narrow_base = self.index_narrowings.len();
                 let mut kills = std::collections::HashSet::new();
                 let mut then_kills = std::collections::HashSet::new();
+                let ev0 = self.index_events.len();
                 let typed_then = self.in_branch(&mut then_kills, |this| {
                     this.env.push_scope();
                     this.apply_narrowings_list(&narrowing_facts, true);
@@ -816,6 +817,7 @@ impl Checker {
                     r
                 })?;
                 let then_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
+                let then_events = std::mem::take(&mut self.last_branch_events);
                 let then_diverges = Self::diverges(&typed_then);
                 if !then_diverges {
                     kills.extend(then_kills.iter().copied());
@@ -833,6 +835,7 @@ impl Checker {
                     r
                 })?;
                 let else_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
+                let else_events = std::mem::take(&mut self.last_branch_events);
                 let else_diverges = Self::diverges(&typed_else);
                 if else_diverges {
                     self.consumed_streams = consumed_before;
@@ -844,6 +847,11 @@ impl Checker {
                     (true, false) => else_touched,
                     (false, true) => then_touched,
                     _ => std::collections::HashSet::new(),
+                };
+                self.survivor_events = match (then_diverges, else_diverges) {
+                    (true, false) => else_events,
+                    (false, true) => then_events,
+                    _ => Vec::new(),
                 };
                 self.consumed_streams.extend(consumed_then);
                 // Both branches were CHECKED compatible against `expected` (the declared
@@ -2378,6 +2386,7 @@ impl Checker {
     /// longer holds. Conservative by design: clearing too much only loses a narrowing (re-widens to
     /// `T | Null`), never unsoundly keeps a stale one. Called from assignment checking.
     pub(crate) fn clear_index_narrowings_for(&mut self, name: &str) {
+        self.index_events.push(Some(name.to_string()));
         self.index_narrowings.retain(|n| !place_path_mentions(&n.path, name));
     }
 
@@ -2404,6 +2413,7 @@ impl Checker {
     }
 
     pub(crate) fn clear_index_narrowings_after_call(&mut self) {
+        self.index_events.push(None);
         // A sum-variant hint on an immutable binding survives a call: the binding cannot be reassigned
         // and a field write never changes the variant.
         let kept: Vec<IndexNarrow> = std::mem::take(&mut self.index_narrowings)
@@ -2465,6 +2475,7 @@ impl Checker {
             r
         })?;
         let then_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
+                let then_events = std::mem::take(&mut self.last_branch_events);
         let then_diverges = Self::diverges(&typed_then);
         if !then_diverges {
             kills.extend(then_kills.iter().copied());
@@ -2482,6 +2493,7 @@ impl Checker {
             r
         })?;
         let else_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
+                let else_events = std::mem::take(&mut self.last_branch_events);
         let else_diverges = Self::diverges(&typed_else);
         if else_diverges {
             self.consumed_streams = consumed_before;
@@ -2493,6 +2505,11 @@ impl Checker {
             (true, false) => else_touched,
             (false, true) => then_touched,
             _ => std::collections::HashSet::new(),
+        };
+        self.survivor_events = match (then_diverges, else_diverges) {
+            (true, false) => else_events,
+            (false, true) => then_events,
+            _ => Vec::new(),
         };
         self.consumed_streams.extend(consumed_then);
         let then_ty = typed_then.ty();
@@ -2999,8 +3016,7 @@ impl Checker {
         };
         let mut typed_arms = Vec::new();
         let mut arm_types = Vec::new();
-        let mut kills = std::collections::HashSet::new();
-        let mut touched = std::collections::HashSet::new();
+        let mut flow = self.begin_arms();
         // Flow-narrow the scrutinee union across arms: once a preceding guard-free `is X` arm has
         // handled (and thus excluded) the `X` case, every subsequent arm (notably `else`) sees the
         // scrutinee narrowed to the complement (`union minus X`). Generalizes the old Null-only
@@ -3008,17 +3024,13 @@ impl Checker {
         // `complement_narrowing`.
         for (i, arm) in arms.iter().enumerate() {
             let narrowed = self.complement_narrowing(&scrutinee_ty, arms, i);
-            let mut arm_kills = std::collections::HashSet::new();
-            let typed_arm = self.in_branch(&mut arm_kills, |this| this.check_match_arm_against(arm, &scrutinee_ty, scrutinee_name, expected, narrowed.as_ref()))?;
-            if !Self::diverges(&typed_arm.body) {
-                kills.extend(arm_kills);
-                touched.extend(self.env.last_branch_touched.iter().copied());
-            }
+            let typed_arm = self.run_arm(&mut flow, |a: &TypedMatchArm| Self::diverges(&a.body), |this| {
+                this.check_match_arm_against(arm, &scrutinee_ty, scrutinee_name, expected, narrowed.as_ref())
+            })?;
             arm_types.push(typed_arm.body.ty());
             typed_arms.push(typed_arm);
         }
-        self.join_branches(&kills);
-        self.survivor_kills = touched;
+        self.finish_arms(flow);
         // Prefer the (structured) `expected` as the result type — every arm was CHECKED
         // compatible against it (see the `if` counterpart for the full rationale: re-`unify`ing
         // the arm types expands a recursive sum union's `Named` children to structural `Object`,
@@ -3065,28 +3077,18 @@ impl Checker {
         // Affine branch merge (streams brief §7): each arm starts from the consumed set AFTER the
         // scrutinee (the scrutinee runs once, before every arm); afterwards a Stream is consumed
         // if it was consumed in ANY arm (conservative). Mirrors `infer_if`.
-        let consumed_before_arms = self.consumed_streams.clone();
-        let mut consumed_union = consumed_before_arms.clone();
-        let mut kills = std::collections::HashSet::new();
-        let mut touched = std::collections::HashSet::new();
+        let mut flow = self.begin_arms();
         // See `check_match`: narrow the scrutinee to the complement of every preceding guard-free
         // `is X` arm (the `X` cases are already handled) in arms reached after them.
         for (i, arm) in arms.iter().enumerate() {
-            self.consumed_streams = consumed_before_arms.clone();
             let narrowed = self.complement_narrowing(&scrutinee_ty, arms, i);
-            let mut arm_kills = std::collections::HashSet::new();
-            let typed_arm = self.in_branch(&mut arm_kills, |this| this.check_match_arm(arm, &scrutinee_ty, scrutinee_name, narrowed.as_ref()))?;
-            if !Self::diverges(&typed_arm.body) {
-                kills.extend(arm_kills);
-                touched.extend(self.env.last_branch_touched.iter().copied());
-                consumed_union.extend(self.consumed_streams.iter().copied());
-            }
+            let typed_arm = self.run_arm(&mut flow, |a: &TypedMatchArm| Self::diverges(&a.body), |this| {
+                this.check_match_arm(arm, &scrutinee_ty, scrutinee_name, narrowed.as_ref())
+            })?;
             arm_types.push(typed_arm.body.ty());
             typed_arms.push(typed_arm);
         }
-        self.join_branches(&kills);
-        self.survivor_kills = touched;
-        self.consumed_streams = consumed_union;
+        self.finish_arms(flow);
         self.reject_function_branch_crossing(&arm_types, span)?;
         let result_type = if arm_types.is_empty() { Type::Never } else { unify_types(&drop_empty_array_arms(&arm_types)) };
         // Path-11: a function-typed match (arms returning distinct lambdas) carries the JOIN of the
@@ -4123,6 +4125,7 @@ impl Checker {
         // Conservatively keyed on the ROOT identifier: clearing all narrowings under that root is
         // sound (over-clearing only re-widens), and avoids reasoning about index aliasing.
         if let Some(root) = expr_place_root(object) {
+            self.index_events.push(Some(root.to_string()));
             // A field write never changes a sum value's variant, so the root's own variant hint survives.
             self.index_narrowings.retain(|n| matches!(&n.path, PlacePath::Root(r) if r == root) || !place_path_mentions(&n.path, root));
         }

@@ -60,24 +60,32 @@ pub fn run(args: &MigrateReturnArgs) {
         }
     }
     files.sort();
-    let mut changed = 0;
+    let mut pending: Vec<(std::path::PathBuf, String)> = Vec::new();
     for path in &files {
-        let Ok(source) = std::fs::read_to_string(path) else {
-            eprintln!("migrate-return: cannot read {}", path.display());
-            process::exit(1);
+        let source = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("migrate-return: cannot read {}: {}", path.display(), e);
+                process::exit(1);
+            }
         };
-        let result = migrate_source(&source, Some(path));
-        match result {
+        match migrate_source(&source, Some(path)) {
             Ok(out) if out != source => {
-                changed += 1;
                 eprintln!("migrated: {}", path.display());
-                if !args.check {
-                    std::fs::write(path, out).expect("write");
-                }
+                pending.push((path.clone(), out));
             }
             Ok(_) => {}
             Err(e) => {
                 eprintln!("migrate-return: {}: {}", path.display(), e);
+                process::exit(1);
+            }
+        }
+    }
+    let changed = pending.len();
+    if !args.check {
+        for (path, out) in &pending {
+            if let Err(e) = std::fs::write(path, out) {
+                eprintln!("migrate-return: cannot write {}: {}", path.display(), e);
                 process::exit(1);
             }
         }
@@ -134,7 +142,7 @@ pub fn migrate_source(source: &str, path: Option<&std::path::Path>) -> Result<St
         let recursive = names.get(&span.start).is_some_and(|n| tail_calls(tail, n));
         if !recursive && !needs_return(tail, return_type.is_some(), types.as_deref()) {
             if return_type.is_none() && matches!(&**tail, Expr::Assign { .. } | Expr::IndexAssign { .. }) && !tail_is_null(tail, types.as_deref()) {
-                let line = source[..(tail.span().start as usize).min(source.len())].matches('\n').count() + 1;
+                let line = chars.iter().take(tail.span().start as usize).filter(|c| **c == '\n').count() + 1;
                 eprintln!(
                     "migrate-return: {}line {}: the block ends in an assignment, which no longer yields its value; add `return` if the function's result is used",
                     path.map(|p| format!("{}: ", p.display())).unwrap_or_default(),

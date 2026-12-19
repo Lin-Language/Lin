@@ -4563,7 +4563,7 @@ val scanMin = (a: Int32[], j: Int32, best: Int32, n: Int32): Int32 =>
 val build = (n: Int32, seed: Int32): Int32[] =>
   val a = arrayAllocateFilled(n, 0)
   range(0, n).for(i => set(a, i, (i * 7 + seed * 5 + 3) % 11))
-  a
+  return a
 "#;
 
 #[test]

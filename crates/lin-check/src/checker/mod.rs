@@ -234,6 +234,12 @@ pub struct Checker {
     pub legacy_block_tail: bool,
     /// Slots widened by the branches of the `if`/`match` just checked that fall through.
     survivor_kills: std::collections::HashSet<usize>,
+    /// Index-narrowing invalidations (`Some(name)`: a write to `name`, `None`: a call) made by the
+    /// branches of the `if`/`match` just checked that fall through.
+    survivor_events: Vec<Option<String>>,
+    /// Every index-narrowing invalidation so far, in order; `in_branch` slices it per region.
+    pub(crate) index_events: Vec<Option<String>>,
+    pub(crate) last_branch_events: Vec<Option<String>>,
     /// Definition-site (`name_span`, inferred `Type`) entry for EVERY function/lambda parameter
     /// with a name span — recorded when the param is typed in `infer_function`(`_with_hints`),
     /// whether or not the param is ever used. At the end of `check_module` each `Type` is zonked
@@ -433,6 +439,9 @@ impl Checker {
             discard_tail: false,
             legacy_block_tail: false,
             survivor_kills: std::collections::HashSet::new(),
+            survivor_events: Vec::new(),
+            index_events: Vec::new(),
+            last_branch_events: Vec::new(),
             param_def_span_types: Vec::new(),
             handle_calls: Vec::new(),
             binding_def_span_types: Vec::new(),

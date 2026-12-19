@@ -44,14 +44,65 @@ fn listed(table: &[(&str, &[&str])], module: &str, name: &str) -> bool {
     table.iter().any(|(m, names)| *m == module && names.contains(&name))
 }
 
+/// What the arms of a `match` leave for its join: the narrowings they widened, the index facts they
+/// invalidated, and the streams they consumed. An arm that diverges contributes nothing.
+pub(crate) struct ArmFlow {
+    consumed_before: HashSet<usize>,
+    consumed: HashSet<usize>,
+    kills: HashSet<usize>,
+    touched: HashSet<usize>,
+    events: Vec<Option<String>>,
+}
+
 impl Checker {
+    /// Start merging the arms of a `match` whose scrutinee has just been checked.
+    pub(crate) fn begin_arms(&self) -> ArmFlow {
+        ArmFlow {
+            consumed_before: self.consumed_streams.clone(),
+            consumed: self.consumed_streams.clone(),
+            kills: HashSet::new(),
+            touched: HashSet::new(),
+            events: Vec::new(),
+        }
+    }
+
+    /// Check one arm from the state after the scrutinee, then fold it into `flow` unless it diverges.
+    pub(crate) fn run_arm<T>(
+        &mut self,
+        flow: &mut ArmFlow,
+        diverges: impl FnOnce(&T) -> bool,
+        f: impl FnOnce(&mut Self) -> Result<T, lin_common::Diagnostic>,
+    ) -> Result<T, lin_common::Diagnostic> {
+        self.consumed_streams = flow.consumed_before.clone();
+        let mut arm_kills = HashSet::new();
+        let typed = self.in_branch(&mut arm_kills, f)?;
+        if !diverges(&typed) {
+            flow.kills.extend(arm_kills);
+            flow.touched.extend(self.env.last_branch_touched.iter().copied());
+            flow.events.extend(std::mem::take(&mut self.last_branch_events));
+            flow.consumed.extend(self.consumed_streams.iter().copied());
+        }
+        Ok(typed)
+    }
+
+    /// Join the arms: widen what the surviving ones changed and mark a stream consumed if any of
+    /// them consumed it.
+    pub(crate) fn finish_arms(&mut self, flow: ArmFlow) {
+        self.join_branches(&flow.kills);
+        self.survivor_kills = flow.touched;
+        self.survivor_events = flow.events;
+        self.consumed_streams = flow.consumed;
+    }
+
     /// Check a conditionally-run region with `f`. Whatever it widens is undone for the next
     /// sibling and added to `kills`; the caller widens `kills` once every sibling is checked.
     pub(crate) fn in_branch<R>(&mut self, kills: &mut HashSet<usize>, f: impl FnOnce(&mut Self) -> R) -> R {
         let mark = self.env.flow_mark();
         let depth = self.env.scope_depth();
+        let events = self.index_events.len();
         let r = f(self);
         kills.extend(self.env.end_branch(mark, depth));
+        self.last_branch_events = self.index_events[events..].to_vec();
         r
     }
 

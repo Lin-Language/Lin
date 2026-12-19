@@ -1859,3 +1859,186 @@ print(toString(g()))
     ));
     assert_eq!(out, ["6", "8"]);
 }
+
+#[test]
+fn test_return_inline_lambda_body_that_is_not_a_block_has_the_declared_result_type() {
+    let out = run(&prog(
+        r#"
+import { sort } from "std/array"
+import { reduce } from "std/iter"
+print(toString([1, 2, 3].filter(x => return x > 1)))
+print(toString([3, 1, 2].sort((a, b) => return a - b)))
+print(toString([1, 2, 3].map(x => if x > 1 then return "a" else 2)))
+print(toString([1, 2, 3].map(x => if x > 1 then return 2.5 else 1)))
+print(toString([1, 2, 3].reduce(0, (a: Int32, b: Int32) => return a + b)))
+val r = [1, 2, 3].filter(x =>
+  return x > 1
+)
+print(toString(r))
+val recs = [1, 2, 3].map(x => if x > 1 then return { "n": x } else { "n": 0 })
+print(toString(recs))
+val keep = (x: Int32) => if x > 1 then return true else false
+print(toString([1, 2, 3].filter(keep)))
+"#,
+    ));
+    assert_eq!(
+        out,
+        ["[2, 3]", "[1, 2, 3]", "[2, \"a\", \"a\"]", "[1.0, 2.5, 2.5]", "6", "[2, 3]", "[{\"n\": 0}, {\"n\": 2}, {\"n\": 3}]", "[2, 3]"]
+    );
+}
+
+#[test]
+fn test_return_index_fact_is_dropped_when_the_surviving_branch_assigns_a_variable_in_its_path() {
+    rejects(
+        r#"
+val f = (m: { String: String }, k: String): String =>
+  var key = k
+  if m[key] == null then return "none" else key = "zzz"
+  return m[key]
+"#,
+        "Expected type String",
+    );
+    rejects(
+        r#"
+val f = (m: { String: { String: String } }, k: String): String =>
+  var outer = m
+  if outer["a"]["b"] == null then return "none" else outer = m
+  return outer["a"]["b"]
+"#,
+        "Expected type String",
+    );
+    rejects(
+        r#"
+val f = (r: { "a": { "b": String | Null } }, s: { "a": { "b": String | Null } }): String =>
+  var cur = r
+  if cur["a"]["b"] == null then return "none" else cur = s
+  return cur["a"]["b"]
+"#,
+        "Expected type String",
+    );
+}
+
+#[test]
+fn test_return_index_fact_is_dropped_after_a_call_in_the_surviving_branch() {
+    rejects(
+        r#"
+val clear = (m: { String: String | Null }): Null =>
+  m["a"] = null
+  return null
+val f = (m: { String: String | Null }, k: String): String =>
+  if m[k] == null then return "none" else clear(m)
+  return m[k]
+"#,
+        "Expected type String",
+    );
+    rejects(
+        r#"
+val f = (m: { String: String | Null }, k: String): String =>
+  val wipe = (): Null =>
+    m[k] = null
+    return null
+  if m[k] == null then return "none" else wipe()
+  return m[k]
+"#,
+        "Expected type String",
+    );
+    rejects(
+        r#"
+val f = (m: { String: String | Null }, k: String): String =>
+  if m[k] == null then return "none" else m[k] = null
+  return m[k]
+"#,
+        "Expected type String",
+    );
+}
+
+#[test]
+fn test_return_index_fact_survives_a_surviving_branch_that_touches_nothing_it_mentions() {
+    let out = run(&prog(
+        r#"
+val f = (m: { String: String | Null }, k: String): String =>
+  var other = 0
+  if m[k] == null then return "none" else other = 1
+  return "${m[k]}${other}"
+val g = (r: { "a": { "b": String | Null } }): String =>
+  var n = 0
+  if r["a"]["b"] == null then return "none" else n = n + 1
+  return "${r["a"]["b"]}${n}"
+print(f({ "a": "1" }, "a"))
+print(f({ "a": null }, "a"))
+print(g({ "a": { "b": "x" } }))
+"#,
+    ));
+    assert_eq!(out, ["11", "none", "x1"]);
+}
+
+#[test]
+fn test_return_stream_closed_in_a_returning_arm_of_a_typed_match_is_not_consumed_afterwards() {
+    let (ok, out) = check_source(&prog(
+        r#"
+import { readStream, close } from "std/stream"
+type Z = { "a": Int32 } | { "b": String }
+val f = (n: Int32): Z =>
+  val s = readStream("/dev/null")
+  val z: Z = match n
+    is 0 =>
+      s.close()
+      return { "a": 1 }
+    else => { "b": "x" }
+  s.close()
+  return z
+"#,
+    ));
+    assert!(ok, "{out}");
+}
+
+#[test]
+fn test_each_arm_of_a_typed_match_starts_from_the_streams_consumed_before_the_match() {
+    let (ok, out) = check_source(&prog(
+        r#"
+import { readStream, close } from "std/stream"
+val f = (n: Int32): Int32 =>
+  val s = readStream("/dev/null")
+  val z: Int32 = match n
+    is 0 =>
+      s.close()
+      1
+    else =>
+      s.close()
+      2
+  return z
+"#,
+    ));
+    assert!(ok, "{out}");
+}
+
+#[test]
+fn test_migrate_return_reports_the_line_of_a_discarded_assignment_after_non_ascii_text() {
+    let dir = std::env::temp_dir().join(format!("lin_migrate_utf8_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("u.lin");
+    let source = "// héllo wörld — ünïcode ✓ ✓ ✓ ✓ ✓ ✓ ✓ ✓\n// ✓ ✓ ✓ ✓ ✓ ✓ ✓ ✓ ✓ ✓ ✓ ✓ ✓ ✓ ✓ ✓ ✓ ✓ ✓\nvar total = 0\nval bump = (n: Int32) =>\n  val k = n + 1\n  total = k\n";
+    fs::write(&path, source).unwrap();
+    let out = lin_cmd().args(["migrate-return", path.to_str().unwrap()]).output().expect("migrate-return");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("u.lin: line 6:"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_migrate_return_rewrites_no_file_when_a_later_file_fails() {
+    let dir = std::env::temp_dir().join(format!("lin_migrate_atomic_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let good = dir.join("a.lin");
+    let bad = dir.join("b.lin");
+    let source = "val h = (x: Int32): Int32 => x + 1\nval g = (x: Int32): Int32 =>\n  val y = h(x)\n  h(y)\n";
+    fs::write(&good, source).unwrap();
+    fs::write(&bad, "val = = =\n").unwrap();
+    let out = lin_cmd().args(["migrate-return", dir.to_str().unwrap()]).output().expect("migrate-return");
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(&good).unwrap(), source, "a.lin was rewritten although b.lin failed");
+    let _ = fs::remove_dir_all(&dir);
+}

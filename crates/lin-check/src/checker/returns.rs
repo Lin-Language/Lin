@@ -11,7 +11,7 @@
 use lin_common::{Diagnostic, Span};
 use lin_parse::ast::{Expr, MatchArm, Stmt};
 
-use super::expr::{NarrowPlace, NarrowTest};
+use super::expr::{place_path_mentions, NarrowPlace, NarrowTest};
 use super::Checker;
 use crate::typed_ir::*;
 use crate::types::Type;
@@ -108,7 +108,11 @@ impl Checker {
     pub(crate) fn set_body_ty(body: &mut TypedExpr, ty: &Type) {
         if let TypedExpr::Block { ty: block_ty, .. } = body {
             *block_ty = ty.clone();
+            return;
         }
+        let span = body.span();
+        let inner = std::mem::replace(body, TypedExpr::NullLit(span));
+        *body = TypedExpr::Block { stmts: Vec::new(), expr: Box::new(inner), ty: ty.clone(), span };
     }
 
     pub(crate) fn push_ret_frame(&mut self, declared: Option<Type>, hint: Option<Type>, block_body: bool, end_span: Span, in_context: bool) {
@@ -313,9 +317,8 @@ impl Checker {
                 if then_div == else_div {
                     return;
                 }
-                let surviving: &Expr = if else_div { then_branch } else { else_branch };
-                let facts = self.compound_condition_narrowings(condition);
-                let facts: Vec<_> = facts.into_iter().filter(|f| !self.fact_invalidated_by(surviving, f)).collect();
+                                let facts = self.compound_condition_narrowings(condition);
+                let facts: Vec<_> = facts.into_iter().filter(|f| !self.fact_invalidated_by(f)).collect();
                 self.apply_narrowings_list(&facts, else_div);
             }
             (Expr::Match { scrutinee, arms, .. }, TypedExpr::Match { scrutinee: ts, arms: typed_arms, .. }) => {
@@ -361,14 +364,17 @@ impl Checker {
     }
 
     /// Whether the surviving branch of a diverging `if` may have changed what `fact` states: a plain
-    /// variable only when the flow analysis widened it there, a fact about a place inside it (an
-    /// index read) when the branch assigns anything rooted at the variable.
-    fn fact_invalidated_by(&self, surviving: &Expr, fact: &NarrowTest) -> bool {
-        match fact.place {
+    /// variable when the flow analysis widened it there, a place inside it (an index read) when the
+    /// branch wrote to a variable the place's path mentions or made a call.
+    fn fact_invalidated_by(&self, fact: &NarrowTest) -> bool {
+        match &fact.place {
             NarrowPlace::Ident(_) => {
                 self.env.lookup(fact.root_name()).is_some_and(|i| self.survivor_kills.contains(&i.slot))
             }
-            NarrowPlace::Index(_) => self.assigned_in(std::iter::once(surviving), fact.root_name()),
+            NarrowPlace::Index(path) => self.survivor_events.iter().any(|ev| match ev {
+                None => true,
+                Some(name) => place_path_mentions(path, name),
+            }),
         }
     }
 
