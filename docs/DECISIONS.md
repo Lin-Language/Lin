@@ -377,7 +377,8 @@ captured by closures is one shared mutable cell.
   record parameter only if the function never writes a field, element or nested record whose declared type differs
   from the caller's; such a write is a compile error (with help to annotate the parameter), and a function that
   returns or stores a differently typed part without writing receives a copy. A spread cannot replace a field
-  written before it with a field its type does not list.
+  written before it with a field its type does not list. The parameter also keeps the caller's record type
+  (ADR-050).
 - **Containers are invariant**: `T[]` is not an `AnyVal[]`, `{ K: T }` not a `{ K: AnyVal }`. Code that accepts
   any array is generic (`<T>(xs: T[])`).
 - **Order.** A record prints, serialises and compares its fields in declaration order; an omitted nullable field
@@ -677,6 +678,41 @@ resource, so it is its own type.
 
 **Rejected.** A distinct `Ptr` type (no benefit at run time); system library paths (an absolute path is only a
 fallback). Struct layouts are written by hand; there is no binding generator.
+
+## ADR-050: An inline record parameter keeps the caller's record type
+
+**Decision.** `(a: { "balance": Int32 }) => a` called with an `Acc` returns an `Acc`. An inline record
+annotation on a parameter adds a hidden type parameter bounded by the declared fields; the checker reads the body
+against the declared record, and the monomorphiser instantiates the parameter at the caller's type when every
+declared field is present and fits, otherwise at the closed declared record (the argument is converted). The
+per-call sharing judgement of ADR-025 (identical fields share, differing ones are read-only, an unsafe write is a
+compile error) is made once per instantiation. A function used as a value takes exactly its declared fields: an
+exact layout shares, a wider one is projected. The hidden parameter never appears in a message, hover or
+signature; it prints as its declared record.
+
+**Why.** Before, the result of an inline-parameter function lost the caller's extra fields, and each distinct
+caller layout produced a separate clone chosen by a separate pass, with a different rule for each call form.
+One mechanism (instantiation of a bounded type parameter) now covers direct calls, a function passed by name,
+lambdas that call it, imports, defaults, recursion, `&`, overloads and `async`, and the module cache persists
+the bounds. Measured: a stored call with an exact layout 4.0 s to 0.77 s, a function-type annotation 3.9 s to 0.10 s,
+a field read through a union argument 4.6 s to 0.8 s; a direct call with a write is unchanged.
+
+**Limits and trade-offs.**
+- A value that might be the parameter or a different record cannot be written through. A union of records is a
+  boxed copy, so a write through it would silently not reach the caller's record; it is a compile error instead
+  (reading through it is allowed). The same applies to a function that returns the parameter joined with another
+  record without an annotated return type, to reassigning a `var` holding the parameter to another record,
+  and to pushing a fresh record into an array of the parameter. Making these writes real needs a union
+  representation that shares its members.
+- Only the top-level parameter is bounded. A nested inline record inside a parameter keeps the declared type.
+- Past the specialisation budget (50 layouts per function) one shared copy that reads fields by name serves the
+  remaining layouts, with a warning. Writes through it still reach the caller's record.
+- The per-layout specialisation of ADR-025 remains for parameters written as a generic alias instance
+  (`W<Int32>`) that resolves to an anonymous record.
+
+**Rejected.** Keeping one clone per layout: it cannot give the result the caller's type, and each call form needed
+its own rule. Treating an annotated local (`val v: { "balance": Int32 } = acc`) as a copy: it stays a shared
+alias of the parameter, decided in one place in the checker.
 
 ---
 

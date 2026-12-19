@@ -871,7 +871,7 @@ record literal (`val r = { "id": 1, "name": "x" }`) and an anonymous record anno
 the same reference semantics as a named record (so a record stored into an anonymous
 record field is the same record when read back). Three forms keep the old behaviour: an
 anonymous **function parameter** type is *structural* (a wider record is shared with the
-callee, not copied, subject to the sharing rule below), a literal written where `AnyVal` is expected is wire-shaped data (a
+callee, not copied, subject to the sharing rule below; the caller's record type is kept, ADR-050), a literal written where `AnyVal` is expected is wire-shaped data (a
 string-keyed map), and a literal with a spread. Like a named record, a packed record
 has a **fixed set of fields**, and the compiler enforces it:
 
@@ -885,26 +885,57 @@ Nothing is ever dropped silently: if a runtime-key write reaches a packed record
 generic body specialised to a record), it stores into the named field, and faults at run time
 if the field does not exist or the value is not of the field's type.
 
-**Sharing with an anonymous parameter is type-checked.** The body of `(a: { "title": Int32 | String })` is
-checked against its declared type, but a call may share a record whose field is only a `String`. The compiler
-therefore compares, per call, the declared type of every part of the parameter with the caller's type:
+**An inline record parameter keeps the caller's record type (ADR-050).** `(a: { "balance": Int32 })` accepts any
+record with at least a `balance`, and inside the body `a` is exactly the declared record: `a["balance"]`, patterns,
+spread, `keys` and `==` see only the declared fields. The caller's own type is carried alongside, as an
+unnamed type parameter bounded by the declared fields, so the result of a call keeps what the caller passed:
 
-- a field whose two types are identical may be read and written through the parameter, and the write reaches the
-  caller's record, whatever other fields the caller's record has;
+```txt
+type Acc = { "balance": Int32, "owner": String }
+val ident = (a: { "balance": Int32 }) => a
+val acc: Acc = { "balance": 5, "owner": "ann" }
+ident(acc)["owner"]    // "ann": the result is an Acc
+```
+
+This holds for direct calls, a function named as an argument (`accs.map(ident)`), `e => ident(e)`, calls across
+modules, default arguments, recursion, `&` parameters, overloads and `async`. The parameter shares the caller's
+record, so a write through it reaches the caller's record whatever other fields that record has.
+
+Each parameter is compared per call with the caller's type, part by part:
+
+- a field whose two types are identical may be read and written through the parameter;
 - a field whose types differ (a looser union, a narrower or wider nested record, a looser element type of an
-  array or map) may only be read: reading `a["title"]`, `length(a["xs"])`, `val i = a["in"]; i["balance"]` shares
-  the record without a copy;
-- writing a field of a different type (`a["title"] = 42`), replacing a nested record with one of another shape
-  (`a["in"] = { "balance": 5 }`), storing into an array or map whose element type differs, or passing such an array
-  to `push`/`set`, is a compile error naming the function, the field and both types. The write may be indirect
-  (through `val b = a`, `val i = a["in"]`, a closure, a value the parameter was stored in, a function it was passed to);
-- a function that returns or stores a differently typed part of the parameter, without writing through the
-  parameter, receives a copy of the caller's record instead (nothing is lost, as nothing is written); one that also
-  writes is a compile error, because a copy would silently lose the write.
+  array or map) may only be read, through a conversion; the record is still shared;
+- writing a field of a different type (`a["title"] = 42`), replacing a nested record with one of another shape,
+  storing into an array or map whose element type differs, or passing such an array to `push`/`set`, is a compile
+  error naming the function, the field and both types. The write may be indirect (through `val b = a`, a closure,
+  a value the parameter was stored in, a function it was passed to);
+- a function that returns or stores a differently typed part without writing receives a copy instead.
 
-Annotate the parameter with the record's type (`(a: Doc)`) to write a field the caller types differently. Forms
-that never share an anonymous parameter (a function stored in a record or array, returned, or passed as a
-function-typed parameter) copy.
+A union argument whose members all have the declared fields instantiates at the union; reading a field common to
+the members reads it from whichever member the value is.
+
+A function used **as a value** (stored in a record or array, returned, passed to a function-typed parameter, or
+given a function-type annotation) takes exactly its declared fields: a record with exactly those fields is shared,
+and a wider one is projected into a copy.
+
+The parameter and a *different* record cannot be mixed where a write might follow, because the result would be
+a copy and the write would not reach the caller. These are compile errors with their own help text:
+
+- reassigning a `var` that holds the parameter to a fresh record (`var cur = a; cur = { "balance": 1 }`), or to
+  another inline parameter;
+- pushing a fresh record into an array whose elements are the parameter (`[a].push({ "balance": 1 })`);
+- writing through a value that may be the parameter or another record (`val p = if c then a else { "balance": 0 }`,
+  then `p["balance"] = 1`);
+- returning the parameter joined with another record (`if c then a else { "balance": 0 }`, `[a, { "balance": 0 }]`)
+  from a function whose return type is not annotated, when a call passes a record with other fields.
+
+Reading through such a join is allowed. Annotating the variable or the return type with a record type
+(`val p: { "balance": Int32 } = a`) states the intent: a variable annotated with the inline record type shares
+a parameter it is initialised from; any other annotated conversion copies.
+
+A function whose layouts exceed the specialisation budget (50 distinct record layouts) is compiled once for the
+rest and reads fields by name; results are unchanged, and the compiler warns.
 
 A spread never retypes a field already written: in `{ "owner": 1, ...a }` a record `a` whose type does not list
 `owner` cannot replace it, whatever fields `a` carries at run time (only a record whose type lists a field supplies
@@ -3635,7 +3666,8 @@ Every primitive supports `toString`:
 
 A record prints every field it holds. Copying a record into a narrower type drops the extra fields
 (§5.9.1), so the copy prints only that type's fields. An anonymous record parameter shares the
-caller's record instead of copying it, so a wider record still prints all of its fields:
+caller's record instead of copying it, so a wider record still prints all of its fields (the type the body sees
+is the declared one; the value is the caller's):
 
 ```txt
 type User = { "name": String }

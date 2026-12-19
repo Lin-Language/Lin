@@ -1418,6 +1418,11 @@ pub(crate) fn clear_record_bound(id: u32) {
     RECORD_BOUNDS.with(|b| { b.borrow_mut().remove(&id); });
 }
 
+/// Forget every registered bound (a fresh analysis starts from none).
+pub fn clear_record_bounds() {
+    RECORD_BOUNDS.with(|b| b.borrow_mut().clear());
+}
+
 /// Re-register the bounds a cached module recorded (`TypedModule.record_bounds`).
 pub fn restore_record_bounds(entries: &[(u32, indexmap::IndexMap<String, Type>)]) {
     RECORD_BOUNDS.with(|b| {
@@ -1428,6 +1433,21 @@ pub fn restore_record_bounds(entries: &[(u32, indexmap::IndexMap<String, Type>)]
 
 pub(crate) fn set_record_bound(id: u32, fields: indexmap::IndexMap<String, Type>) {
     RECORD_BOUNDS.with(|b| { b.borrow_mut().insert(id, fields); });
+}
+
+thread_local! {
+    static DISPLAY_RECORD_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While set on this thread, a hidden record-bounded type parameter prints as its declared record
+/// instead of `?T<id>`, so editor output never names a parameter the user did not write.
+pub fn set_display_record_bounds(on: bool) {
+    DISPLAY_RECORD_BOUNDS.with(|c| c.set(on));
+}
+
+/// The declared record to print for `id` while [`set_display_record_bounds`] is on.
+pub fn display_bound(id: u32) -> Option<Type> {
+    if DISPLAY_RECORD_BOUNDS.with(|c| c.get()) { record_bound(id) } else { None }
 }
 
 /// The declared fields of a hidden record-bounded type parameter, as an open record type.
