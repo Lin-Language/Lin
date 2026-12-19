@@ -39,10 +39,10 @@ pub fn is_str_lit_enum(ty: &Type) -> bool {
 
 /// `ty` with every integer-literal type or union of them replaced by its integer type (`Int32`, or
 /// `Int64` when a member does not fit) and every string-literal union by `String`, at any depth.
-/// Integer literals inside a mixed union stay, unless the union has a member that needs `Int64`.
+/// Integer literals inside a mixed union or another type stay, unless one needs `Int64`.
 pub fn erase_type(ty: &Type) -> Type {
     if let Some(base) = ty.int_lit_storage() {
-        if base == Type::Int64 || matches!(ty, Type::IntLit(_)) || narrow_erasure_enabled() {
+        if base == Type::Int64 || (!matches!(ty, Type::IntLit(_)) && narrow_erasure_enabled()) {
             return base;
         }
     }
@@ -94,8 +94,14 @@ pub fn erase_type(ty: &Type) -> Type {
     }
 }
 
+/// The type of an expression or binding. A bare integer-literal type there is held as an `Int32`, so it
+/// widens into an `Int64` slot like any other `Int32`; inside a record, array or union it keeps the
+/// literal, which the run-time field checks read.
 fn set(ty: &mut Type) {
-    *ty = erase_type(ty);
+    *ty = match ty {
+        Type::IntLit(_) => ty.int_lit_storage().unwrap_or(Type::Int32),
+        _ => erase_type(ty),
+    };
 }
 
 fn pattern(p: &mut TypedPattern) {

@@ -653,6 +653,10 @@ are plain integer or string compares, record fields are plain slots and arrays a
 (printing, `AnyVal`, mixed unions, JSON, thread transfer) is the existing `Int32` / `String` crossing.
 
 **Invariants.**
+- An integer-literal type, or a union of them, with a member outside `Int32` is always held as `Int64`
+  (`Type::int_lit_storage` decides the width), even under `LIN_NO_LIT_ERASE=1`, since the boxed form has no
+  32-bit-wide slot to keep it. In a mixed union (`1 | 5000000000 | Null`) every integer-literal member becomes
+  `Int64`. A bare narrow literal type becomes `Int32` so it widens into such a slot like any other `Int32`.
 - Positions that validate at run time keep the declared type: the `fromJson` target and its definitions,
   and `is`/`has` pattern types.
 - `Map` key types are not erased (a closed non-negative integer-literal key selects the dense layout).
