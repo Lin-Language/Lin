@@ -1860,9 +1860,6 @@ fn monomorphize_inner(
                 // D3: a function with any anon-structural param is eligible for layout specialisation.
                 // A function that is ALSO generic is handled by the generic path (its TypeVar subs
                 // already change the body; the anon params in a generic fn are resolved there too).
-                if !is_generic && params.iter().any(|p| is_anon_struct_param(&p.ty)) {
-                    anon_fns.insert(*slot, AnonFn { name: name.clone(), func: value.clone(), symbol: None, origin: None });
-                }
             }
         }
     }
@@ -1899,13 +1896,6 @@ fn monomorphize_inner(
                             if is_replaced {
                                 force_boxed.insert(b.slot);
                             }
-                        } else if params.iter().any(|p| is_anon_struct_param(&p.ty)) {
-                            // D3 cross-module: imported function with anon-structural param(s).
-                            // Register keyed by the IMPORTER's binding slot; origin path drives re-homing.
-                            anon_fns.insert(
-                                b.slot,
-                                AnonFn { name: b.name.clone(), func, symbol: b.symbol.clone(), origin: Some(path.clone()) },
-                            );
                         }
                     }
                 }

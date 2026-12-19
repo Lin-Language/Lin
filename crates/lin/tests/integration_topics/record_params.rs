@@ -313,3 +313,28 @@ print(bump({ "balance": "no" }))
     assert!(!err.contains("$rec"), "{err}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_inline_param_annotated_local_takes_exactly_the_declared_fields() {
+    let src = r##"import { print } from "std/io"
+type Acc = { "balance": Int32, "owner": String }
+type Bal = { "balance": Int32 }
+val ex: Bal = { "balance": 1 }
+val acc: Acc = { "balance": 5, "owner": "o" }
+val f = (p: { "balance": Int32 }) =>
+  val view: { "balance": Int32 } = p
+  view["balance"] = 9
+  return p["balance"]
+print("${f(ex)} ${ex}")
+print("${f(acc)} ${acc}")
+val b: Bal = ex
+b["balance"] = 3
+print("${ex}")
+val c: Bal = acc
+c["balance"] = 4
+print("${acc}")
+"##;
+    let want = vec![r#"9 {"balance": 9}"#, r#"5 {"balance": 5, "owner": "o"}"#, r#"{"balance": 3}"#, r#"{"balance": 5, "owner": "o"}"#];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+}

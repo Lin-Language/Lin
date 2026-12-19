@@ -711,8 +711,8 @@ a field read through a union argument 4.6 s to 0.8 s; a direct call with a write
   (`W<Int32>`) that resolves to an anonymous record.
 
 **Rejected.** Keeping one clone per layout: it cannot give the result the caller's type, and each call form needed
-its own rule. Treating an annotated local (`val v: { "balance": Int32 } = acc`) as a copy: it stays a shared
-alias of the parameter, decided in one place in the checker.
+its own rule. Sharing through an annotated local (`val v: { "balance": Int32 } = acc`): a local annotated with a
+record type takes exactly those fields, so it is a copy unless the layout is exactly that, as for a named type.
 
 ---
 

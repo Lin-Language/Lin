@@ -930,9 +930,10 @@ a copy and the write would not reach the caller. These are compile errors with t
 - returning the parameter joined with another record (`if c then a else { "balance": 0 }`, `[a, { "balance": 0 }]`)
   from a function whose return type is not annotated, when a call passes a record with other fields.
 
-Reading through such a join is allowed. Annotating the variable or the return type with a record type
-(`val p: { "balance": Int32 } = a`) states the intent: a variable annotated with the inline record type shares
-a parameter it is initialised from; any other annotated conversion copies.
+Reading through such a join is allowed. A local annotated with a record type, inline or named, takes exactly
+those fields: `val view: { "balance": Int32 } = a` is a copy when the caller's record has other fields, and the
+same record when it has exactly those, as for `val b: Bal = acc` with a named type. A write through the copy does
+not reach the caller's record.
 
 A function whose layouts exceed the specialisation budget (50 distinct record layouts) is compiled once for the
 rest and reads fields by name; results are unchanged, and the compiler warns.

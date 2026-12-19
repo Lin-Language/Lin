@@ -98,17 +98,6 @@ impl Checker {
         }
     }
 
-    /// Whether `val v: { "f": T } = e` binds `v` to the record `e` holds (a write through `v` reaches it) rather
-    /// than to a copy at the declared type. True only when `e` is a record parameter with no
-    /// further conversion; this is the single place the choice is made.
-    const ANNOTATED_INLINE_LOCAL_SHARES: bool = true;
-
-    fn annotated_inline_local_shares(type_ann: Option<&lin_parse::ast::TypeExpr>, value_ty: &Type) -> bool {
-        Self::ANNOTATED_INLINE_LOCAL_SHARES
-            && matches!(type_ann, Some(lin_parse::ast::TypeExpr::Object(f, _)) if !f.is_empty())
-            && crate::compat::record_bound_of(value_ty).is_some()
-    }
-
     pub(crate) fn check_stmt(&mut self, stmt: &Stmt) -> Result<TypedStmt, Diagnostic> {
         match stmt {
             Stmt::Val {
@@ -233,8 +222,6 @@ impl Checker {
                     && matches!(typed_value, TypedExpr::Function { .. })
                     && !typed_value.ty().contains_type_var()
                 {
-                    typed_value.ty()
-                } else if Self::annotated_inline_local_shares(type_ann.as_ref(), &typed_value.ty()) {
                     typed_value.ty()
                 } else {
                     expected.unwrap_or_else(|| typed_value.ty())

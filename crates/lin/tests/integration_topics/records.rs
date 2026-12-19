@@ -8816,7 +8816,8 @@ print(toString(h))
 }
 
 // A write through a join of an inline record parameter with a fresh record reaches the caller's record when the
-// value is the parameter. A local annotated with the inline record shares a bare parameter.
+// value is the parameter. A local annotated with a record type takes exactly those fields: a copy when the
+// parameter's layout is wider, the same record when it is exactly that layout (as for a named type).
 #[test]
 fn test_write_through_param_and_fresh_join_reaches_the_caller_record() {
     let src = r##"import { print } from "std/io"
@@ -8843,7 +8844,7 @@ val d = dflt(x, true)
 d["b"] = 21
 print(toString(x))
 "##;
-    let expected = vec!["100", r#"{"b": 100, "a": "s"}"#, "100", r#"{"b": 100, "a": "s"}"#, r#"{"b": 8, "a": "s"}"#, r#"{"b": 8, "a": "s"}"#, r#"{"b": 21, "a": "s"}"#];
+    let expected = vec!["100", r#"{"b": 100, "a": "s"}"#, "100", r#"{"b": 100, "a": "s"}"#, r#"{"b": 8}"#, r#"{"b": 100, "a": "s"}"#, r#"{"b": 21, "a": "s"}"#];
     assert_eq!(run(src), expected);
     assert_eq!(run_rc_exact(src), expected);
 }
