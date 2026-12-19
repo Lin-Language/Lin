@@ -26,6 +26,7 @@ pub mod rc_verify;
 pub mod redundant_read;
 pub mod repr;
 pub mod sink_pure_val;
+pub mod parse_range_fuse;
 pub mod substr_map_fuse;
 pub mod dead_union_result;
 pub mod static_array;

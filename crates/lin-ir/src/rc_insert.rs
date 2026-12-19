@@ -2225,6 +2225,14 @@ const LEAF_RUNTIME_SYMBOLS: &[&str] = &[
     "lin_parse_uint64",
     "lin_parse_float32",
     "lin_parse_float64",
+    "lin_parse_int32_range",
+    "lin_parse_int64_range",
+    "lin_parse_uint8_range",
+    "lin_parse_uint16_range",
+    "lin_parse_uint32_range",
+    "lin_parse_uint64_range",
+    "lin_parse_float32_range",
+    "lin_parse_float64_range",
 ];
 
 /// A call of an audited read-only runtime symbol ([`LEAF_RUNTIME_SYMBOLS`]) on scalar / string arguments: it is handed

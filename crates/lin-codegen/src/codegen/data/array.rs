@@ -169,6 +169,65 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(cont_b);
     }
 
+    /// Inline `lin_array_push_sumnode_owned` for a tagged (0xFF) array of a static sum type: when the
+    /// array is a plain (non-immortal) tagged array with room, store `{TAG_SUMNODE, node}` and bump
+    /// `len`, moving the caller's reference into the slot. The tag is written as a full 8-byte word so
+    /// the padding is defined. Everything else (growth, other element tags, immortal arrays) calls the
+    /// runtime push, which has the same ownership contract.
+    pub(crate) fn sum_array_push_owned_inline(&mut self, arr: BasicValueEnum<'ctx>, node: inkwell::values::PointerValue<'ctx>) {
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let i32_ty = self.context.i32_type();
+        let i8_ty = self.context.i8_type();
+        let push_fn = self.get_or_declare_fn(
+            "lin_array_push_sumnode_owned",
+            self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
+        );
+        let arr_ptr = arr.into_pointer_value();
+
+        let rc_raw = self.builder.load(i32_ty, arr_ptr, "sapush_rc");
+        self.tbaa_tag_hdr(rc_raw);
+        let immortal = self.builder.int_compare(IntPredicate::SLT, rc_raw.into_int_value(), i32_ty.const_zero(), "sapush_immortal");
+        let tag_ptr = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(4, false)], "sapush_tag_p") };
+        let tag_raw = self.builder.load(i8_ty, tag_ptr, "sapush_tag");
+        self.tbaa_tag_hdr(tag_raw);
+        let not_tagged = self.builder.int_compare(IntPredicate::NE, tag_raw.into_int_value(), i8_ty.const_int(0xFF, false), "sapush_nottagged");
+        let len_ptr = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(8, false)], "sapush_len_p") };
+        let len_raw = self.builder.load(i64_ty, len_ptr, "sapush_len");
+        self.tbaa_tag_hdr(len_raw);
+        let len = len_raw.into_int_value();
+        let cap_ptr = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(16, false)], "sapush_cap_p") };
+        let cap_raw = self.builder.load(i64_ty, cap_ptr, "sapush_cap");
+        self.tbaa_tag_hdr(cap_raw);
+        let full = self.builder.int_compare(IntPredicate::EQ, len, cap_raw.into_int_value(), "sapush_full");
+        let slow = self.builder.or(self.builder.or(immortal, not_tagged, "sapush_slow0"), full, "sapush_slow");
+
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let slow_b = self.context.append_basic_block(llvm_fn, "sapush_slow");
+        let fast_b = self.context.append_basic_block(llvm_fn, "sapush_fast");
+        let cont_b = self.context.append_basic_block(llvm_fn, "sapush_cont");
+        self.builder.conditional_branch(slow, slow_b, fast_b);
+
+        self.builder.position_at_end(slow_b);
+        self.builder.call(push_fn, &[arr_ptr.into(), node.into()], "");
+        self.builder.unconditional_branch(cont_b);
+
+        self.builder.position_at_end(fast_b);
+        let data_pp = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(24, false)], "sapush_data_pp") };
+        let data_raw = self.builder.load(ptr_ty, data_pp, "sapush_data");
+        self.tbaa_tag_hdr(data_raw);
+        let slot = unsafe { self.builder.in_bounds_gep(i8_ty, data_raw.into_pointer_value(), &[self.builder.int_mul(len, i64_ty.const_int(16, false), "sapush_off")], "sapush_slot") };
+        self.builder.store(slot, i64_ty.const_int(lin_common::tags::TAG_SUMNODE as u64, false));
+        let payload_p = unsafe { self.builder.gep(i8_ty, slot, &[i64_ty.const_int(8, false)], "sapush_payload_p") };
+        self.builder.store(payload_p, node);
+        let new_len = self.builder.int_add(len, i64_ty.const_int(1, false), "sapush_newlen");
+        let len_store = self.builder.store(len_ptr, new_len);
+        self.tbaa_tag_hdr_instr(len_store);
+        self.builder.unconditional_branch(cont_b);
+
+        self.builder.position_at_end(cont_b);
+    }
+
     /// Load a scalar element from a flat unboxed array.
     ///
     /// This is INLINED rather than a `call lin_flat_array_get_<suffix>`: the runtime accessor

@@ -4345,7 +4345,15 @@ impl Checker {
             }
             Type::Array(elem) => {
                 let v = self.check_expr(value, elem)?;
-                self.coerce_literal_part(v, elem, 0)
+                let v = self.coerce_literal_part(v, elem, 0);
+                // A record literal stored into an array of a sum is built as that sum's node, as
+                // `push` does, so every read of the slot yields the same node.
+                if Type::sum_type_eligible(elem) && matches!(v, TypedExpr::MakeObject { .. }) && v.ty() != **elem {
+                    let from = v.ty();
+                    TypedExpr::Coerce { span: v.span(), expr: Box::new(v), from, to: (**elem).clone() }
+                } else {
+                    v
+                }
             }
             Type::FixedArray(elems) => {
                 if let TypedExpr::IntLit(idx, _, _) = typed_key {
