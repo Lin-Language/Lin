@@ -276,23 +276,34 @@ pub(crate) fn lower_short_circuit(
     let result_dst = builder.alloc_temp(Type::Bool);
     let mut incomings: Vec<(Temp, BlockId)> = Vec::new();
 
+    // A plain `var` reassigned inside the RHS is rebound only on the RHS edge, so it needs a join
+    // phi against the short-circuit edge, exactly as for an `if` branch.
+    let pre_slots = builder.plain_var_slot_snapshot(ctx);
+
     // --- RHS block: evaluate the right operand (its own ownership scope) ---
     builder.switch_to(rhs_block);
     let rhs_raw = lower_cond_as_bool(right, builder, ctx);
+    let mut rhs_reassigned: Vec<(usize, Temp)> = Vec::new();
+    let mut rhs_pred = None;
     if !builder.is_current_block_terminated() {
+        rhs_reassigned = builder.collect_reassigned_slots(&pre_slots, ctx);
+        rhs_pred = Some(builder.current_block);
         // rhs is a Bool scalar; keep it across the scope pop (nothing to release for a bool).
         incomings.push((rhs_raw, builder.current_block));
         builder.terminate(Terminator::Jump(merge_block));
     }
+    builder.restore_plain_var_slots(&pre_slots);
 
     // --- short-circuit block: yield the constant that the LHS already determined ---
     builder.switch_to(short_block);
     // `false && _` → false; `true || _` → true.
     let short_val = builder.const_temp(Const::Bool(matches!(op, BinOp::Or)));
     incomings.push((short_val, builder.current_block));
+    let short_pred = builder.current_block;
     builder.terminate(Terminator::Jump(merge_block));
 
     builder.switch_to(merge_block);
+    merge_var_slots(builder, &pre_slots, &rhs_reassigned, rhs_pred, &[], Some(short_pred));
     builder.emit(Instruction::Phi {
         dst: result_dst,
         ty: Type::Bool,

@@ -856,69 +856,15 @@ pub(crate) fn lower_block_stmts(
         return view_slots_added;
     }
 
-    // Build dependency edges among inner fn stmts: fn A depends on fn B if B is in A's captures.
-    let inner_fn_slots: HashSet<usize> = inner_fn_indices.keys().copied().collect();
-    let mut deps: HashMap<usize, Vec<usize>> = HashMap::new(); // slot → [dep slots]
-    let mut in_degree: HashMap<usize, usize> = HashMap::new();
-    for &slot in &inner_fn_slots {
-        deps.entry(slot).or_default();
-        in_degree.entry(slot).or_insert(0);
-    }
-    for (i, stmt) in stmts.iter().enumerate() {
-        if let TypedStmt::Val { slot, value: TypedExpr::Function { captures, .. }, .. } = stmt {
-            if !inner_fn_indices.contains_key(slot) {
-                continue;
-            }
-            for cap in captures {
-                if inner_fn_slots.contains(&cap.outer_slot) {
-                    // `slot` (fn at index i) depends on `cap.outer_slot` (another inner fn).
-                    deps.entry(cap.outer_slot).or_default().push(*slot);
-                    *in_degree.entry(*slot).or_insert(0) += 1;
-                }
-            }
-            let _ = i;
-        }
+    // Order the inner functions so each is lowered after the functions it captures. Functions that
+    // capture each other (mutual recursion) form a strongly connected group, lowered together.
+    let order = fn_capture_order(stmts, &inner_fn_indices);
+
+    if order.iter().any(|u| u.len() > 1) {
+        lower_block_with_groups(stmts, &inner_fn_indices, &order, builder, ctx);
+        return vec![];
     }
 
-    // Kahn's topological sort over the inner fn slots.
-    let mut queue: VecDeque<usize> = in_degree
-        .iter()
-        .filter(|(_, &d)| d == 0)
-        .map(|(&s, _)| s)
-        .collect();
-    // Stable order: process in ascending slot order among zero-in-degree candidates.
-    let mut queue_vec: Vec<usize> = queue.drain(..).collect();
-    queue_vec.sort_unstable();
-    queue.extend(queue_vec);
-
-    let mut topo_order: Vec<usize> = Vec::with_capacity(inner_fn_slots.len());
-    while let Some(slot) = queue.pop_front() {
-        topo_order.push(slot);
-        if let Some(successors) = deps.get(&slot) {
-            let mut new_ready: Vec<usize> = Vec::new();
-            for &succ in successors {
-                let deg = in_degree.entry(succ).or_insert(1);
-                *deg -= 1;
-                if *deg == 0 {
-                    new_ready.push(succ);
-                }
-            }
-            new_ready.sort_unstable();
-            queue.extend(new_ready);
-        }
-    }
-
-    // If the sort didn't cover all inner fns (cycle among inner functions), fall back to
-    // source order for the remaining ones — they're mutually recursive and ordering can't help;
-    // they would have crashed before this fix too.
-    for &slot in &inner_fn_slots {
-        if !topo_order.contains(&slot) {
-            topo_order.push(slot);
-        }
-    }
-
-    // Produce a merged stmt sequence: replace fn stmts with topo-sorted fn stmts.
-    // Non-fn stmts stay at their original positions; fn-stmt positions get refilled in topo order.
     let fn_stmt_positions: Vec<usize> = stmts
         .iter()
         .enumerate()
@@ -931,21 +877,25 @@ pub(crate) fn lower_block_stmts(
         })
         .map(|(i, _)| i)
         .collect();
-
-    // Map from fn slot → its TypedStmt index (for lookup)
-    let slot_to_stmt: HashMap<usize, usize> = inner_fn_indices; // slot → original stmt index
-
-    // Build a merged lower order: for each position in stmts, lower the stmt at that position,
-    // but substitute inner fn stmts with the topo-sorted list, in order of their original positions.
-    let mut topo_iter = topo_order.iter();
     let fn_pos_set: HashSet<usize> = fn_stmt_positions.iter().copied().collect();
 
+    let mut unit_iter = order.into_iter();
+    let mut pending_units: VecDeque<Vec<usize>> = VecDeque::new();
     for (i, stmt) in stmts.iter().enumerate() {
         if fn_pos_set.contains(&i) {
-            // This is a fn stmt slot; take the next from the topo order.
-            if let Some(&topo_slot) = topo_iter.next() {
-                let original_idx = slot_to_stmt[&topo_slot];
-                lower_stmt(&stmts[original_idx], builder, ctx);
+            // Each function position takes the next lowering unit (one function, or a whole group
+            // lowered at once and followed by empty units).
+            let unit = pending_units.pop_front().or_else(|| unit_iter.next());
+            if let Some(unit) = unit {
+                let group: Vec<&TypedStmt> = unit.iter().map(|slot| &stmts[inner_fn_indices[slot]]).collect();
+                if group.len() == 1 {
+                    lower_stmt(group[0], builder, ctx);
+                } else if !group.is_empty() {
+                    lower_fn_group(&group, builder, ctx);
+                    for _ in 1..group.len() {
+                        pending_units.push_back(Vec::new());
+                    }
+                }
             }
         } else {
             lower_stmt(stmt, builder, ctx);
@@ -953,6 +903,174 @@ pub(crate) fn lower_block_stmts(
     }
     // Slow path (inner fn stmts): no packed-elem views were registered.
     vec![]
+}
+
+/// The lowering units of the inner function statements: single functions, and groups of
+/// functions that capture each other, each after everything it captures (Tarjan SCCs, then a
+/// topological order of the condensation; ascending slot order breaks ties).
+fn fn_capture_order(stmts: &[TypedStmt], inner: &HashMap<usize, usize>) -> Vec<Vec<usize>> {
+    use std::collections::HashSet;
+    let mut slots: Vec<usize> = inner.keys().copied().collect();
+    slots.sort_unstable();
+    let deps = |slot: usize| -> Vec<usize> {
+        match &stmts[inner[&slot]] {
+            TypedStmt::Val { value: TypedExpr::Function { captures, .. }, .. } => captures
+                .iter()
+                .map(|c| c.outer_slot)
+                .filter(|s| *s != slot && inner.contains_key(s))
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    struct Tarjan<'a> {
+        deps: &'a dyn Fn(usize) -> Vec<usize>,
+        index: HashMap<usize, usize>,
+        low: HashMap<usize, usize>,
+        stack: Vec<usize>,
+        on: HashSet<usize>,
+        next: usize,
+        comps: Vec<Vec<usize>>,
+    }
+    impl Tarjan<'_> {
+        fn visit(&mut self, v: usize) {
+            self.index.insert(v, self.next);
+            self.low.insert(v, self.next);
+            self.next += 1;
+            self.stack.push(v);
+            self.on.insert(v);
+            for w in (self.deps)(v) {
+                if !self.index.contains_key(&w) {
+                    self.visit(w);
+                    let lw = self.low[&w];
+                    let lv = self.low[&v];
+                    self.low.insert(v, lv.min(lw));
+                } else if self.on.contains(&w) {
+                    let iw = self.index[&w];
+                    let lv = self.low[&v];
+                    self.low.insert(v, lv.min(iw));
+                }
+            }
+            if self.low[&v] == self.index[&v] {
+                let mut comp = Vec::new();
+                while let Some(w) = self.stack.pop() {
+                    self.on.remove(&w);
+                    comp.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                comp.sort_unstable();
+                self.comps.push(comp);
+            }
+        }
+    }
+    let mut t = Tarjan {
+        deps: &deps,
+        index: HashMap::new(),
+        low: HashMap::new(),
+        stack: Vec::new(),
+        on: HashSet::new(),
+        next: 0,
+        comps: Vec::new(),
+    };
+    for &s in &slots {
+        if !t.index.contains_key(&s) {
+            t.visit(s);
+        }
+    }
+    // Kahn's algorithm over the condensation. Zero-in-degree components start in ascending slot
+    // order and newly ready ones are appended in ascending slot order, which for functions with no
+    // cycle is exactly the order of a plain topological sort over the slots.
+    let comps = t.comps;
+    let comp_of: HashMap<usize, usize> = comps.iter().enumerate().flat_map(|(i, c)| c.iter().map(move |s| (*s, i))).collect();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); comps.len()];
+    let mut in_degree: Vec<usize> = vec![0; comps.len()];
+    for (c, members) in comps.iter().enumerate() {
+        let mut seen: HashSet<usize> = HashSet::new();
+        for &m in members {
+            for d in deps(m) {
+                let dc = comp_of[&d];
+                if dc != c && seen.insert(dc) {
+                    succs[dc].push(c);
+                    in_degree[c] += 1;
+                }
+            }
+        }
+    }
+    let mut ready: Vec<usize> = (0..comps.len()).filter(|&c| in_degree[c] == 0).collect();
+    ready.sort_unstable_by_key(|&c| comps[c][0]);
+    let mut queue: std::collections::VecDeque<usize> = ready.into();
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    while let Some(c) = queue.pop_front() {
+        out.push(comps[c].clone());
+        let mut newly: Vec<usize> = Vec::new();
+        for &succ in &succs[c] {
+            in_degree[succ] -= 1;
+            if in_degree[succ] == 0 {
+                newly.push(succ);
+            }
+        }
+        newly.sort_unstable_by_key(|&c| comps[c][0]);
+        queue.extend(newly);
+    }
+    out
+}
+
+/// Lower a group of mutually recursive local functions. They share one environment layout (the
+/// captures of every member other than the members themselves), so a call between members is a
+/// direct call that passes its own environment on, and no closure holds another: there is no
+/// reference cycle. A member used as a value is built as an ordinary closure over that layout.
+fn lower_fn_group(group: &[&TypedStmt], builder: &mut FuncBuilder, ctx: &mut LowerCtx) {
+    let member_slots: Vec<usize> = group
+        .iter()
+        .filter_map(|s| if let TypedStmt::Val { slot, .. } = s { Some(*slot) } else { None })
+        .collect();
+    let mut shared: Vec<Capture> = Vec::new();
+    for s in group {
+        if let TypedStmt::Val { value: TypedExpr::Function { captures, .. }, .. } = s {
+            for c in captures {
+                if !member_slots.contains(&c.outer_slot) && !shared.iter().any(|x| x.outer_slot == c.outer_slot) {
+                    shared.push(c.clone());
+                }
+            }
+        }
+    }
+    let mut members: Vec<GroupMember> = Vec::new();
+    for s in group {
+        let TypedStmt::Val { slot, value: TypedExpr::Function { params, ret_type, .. }, .. } = s else { continue };
+        let no_defaults = params.iter().all(|p| p.default.is_none());
+        let void_ret = matches!(ret_type, Type::Null | Type::Never);
+        let ret = if shared.is_empty() && no_defaults {
+            ret_type.clone()
+        } else if !void_ret && !super::func::returns_raw_string(ret_type) {
+            Type::TypeVar(u32::MAX)
+        } else {
+            ret_type.clone()
+        };
+        members.push(GroupMember {
+            slot: *slot,
+            fid: ctx.alloc_func_id(),
+            params: params.iter().map(|p| p.ty.clone()).collect(),
+            ret,
+            closure_ty: Type::Function {
+                params: params.iter().map(|p| p.ty.clone()).collect(),
+                ret: Box::new(ret_type.clone()),
+                required: params.iter().filter(|p| p.default.is_none()).count(),
+                lset: lin_check::types::LambdaSet::Top,
+                opaque: false,
+            },
+        });
+    }
+    let fn_group = std::rc::Rc::new(FnGroup { members, captures: shared });
+    for (i, s) in group.iter().enumerate() {
+        let mut stmt = (*s).clone();
+        if let TypedStmt::Val { value: TypedExpr::Function { captures, .. }, .. } = &mut stmt {
+            *captures = fn_group.captures.clone();
+        }
+        ctx.pending_group = Some((fn_group.clone(), fn_group.members[i].fid));
+        lower_stmt(&stmt, builder, ctx);
+        ctx.pending_group = None;
+    }
 }
 
 pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
@@ -1256,6 +1374,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     ret_ty: closure_ty.clone(),
                 });
                 dst
+            } else if let Some(closure) = super::func::materialize_group_member(*slot, builder, ctx) {
+                closure
             } else {
                 // Slot not yet in scope — emit a placeholder null temp.
                 // (Can happen for forward-declared functions resolved by codegen.)
@@ -1544,6 +1664,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let block_start = builder.current_block;
             let view_slots = lower_block_stmts(stmts, Some(expr), builder, ctx);
             let result = lower_expr(expr, builder, ctx);
+            let ends_in_tail_call = builder.diverged_blocks.contains(&builder.current_block);
             // A `var` cell made inside this block is dead at the block's end, but the function-exit
             // `FreeCell` cannot reach it unless the block runs on the entry path. Free it here when it
             // was created in the block's start block (a branch of an `if`/`match`), or in a later block
@@ -1555,7 +1676,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // sound. Entry-block cells stay with the function-exit pass. A block that ends in a self
             // tail call is dead after the jump; its cells are freed ahead of that jump instead
             // (`free_cells_before_tail_call`).
-            let ends_in_tail_call = builder.diverged_blocks.contains(&builder.current_block);
             if block_start != BlockId(0) && !ends_in_tail_call && !builder.is_current_block_terminated() {
                 let to_free: Vec<(Temp, Type)> = builder.created_cells[cells_before..]
                     .iter()
@@ -1588,7 +1708,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 .keys()
                 .filter(|k| {
                     !stmts.iter().any(|s| stmt_defines_slot(s, **k))
-                        && stmts.iter().any(|s| stmt_reassigns_slot(s, **k))
+                        && (stmts.iter().any(|s| stmt_reassigns_slot(s, **k)) || expr_reassigns_slot(expr, **k))
                 })
                 .filter_map(|k| builder.slots.get(k).copied())
                 .collect();
@@ -1605,6 +1725,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             for (k, v) in &outer_slots {
                 if !stmts.iter().any(|s| stmt_defines_slot(s, *k))
                     && !stmts.iter().any(|s| stmt_reassigns_slot(s, *k))
+                    && !expr_reassigns_slot(expr, *k)
                 {
                     builder.slots.insert(*k, *v);
                 }
@@ -3154,4 +3275,188 @@ fn is_tagged_box_ty(ty: &Type) -> bool {
         && !is_nullable_sum(ty)
         && !is_nullable_sealed_record(ty)
         && !crate::repr::is_named_nullable_union(ty)
+}
+
+struct FnUnit {
+    slots: Vec<usize>,
+    name: String,
+    min_pos: usize,
+    fn_deps: Vec<usize>,
+    bind_deps: Vec<(usize, String)>,
+    span: lin_common::Span,
+}
+
+fn stmt_binders(stmt: &TypedStmt) -> Vec<usize> {
+    match stmt {
+        TypedStmt::Val { slot, .. } | TypedStmt::Var { slot, .. } => vec![*slot],
+        TypedStmt::Destructure { obj_slot, fields, rest, .. } => {
+            let mut v = vec![*obj_slot];
+            v.extend(fields.iter().map(|f| f.1));
+            v.extend(*rest);
+            v
+        }
+        TypedStmt::ArrayDestructure { arr_slot, elements, rest, .. } => {
+            let mut v = vec![*arr_slot];
+            v.extend(elements.iter().map(|e| e.1));
+            v.extend(rest.as_ref().map(|r| r.0));
+            v
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Every slot of the enclosing block that `expr` reads, assigns or captures.
+fn expr_mentions(expr: &TypedExpr, out: &mut std::collections::HashSet<usize>) {
+    match expr {
+        TypedExpr::LocalGet { slot, .. } => {
+            out.insert(*slot);
+        }
+        TypedExpr::LocalSet { slot, value, .. } => {
+            out.insert(*slot);
+            expr_mentions(value, out);
+        }
+        TypedExpr::Function { captures, .. } => out.extend(captures.iter().map(|c| c.outer_slot)),
+        _ => crate::monomorphize::for_each_child(expr, &mut |c| expr_mentions(c, out)),
+    }
+}
+
+/// Lower a block that contains groups of mutually recursive local functions. A function or group is
+/// lowered at its own position, or as soon after it as everything it captures exists (the earlier
+/// functions it captures and the `val`/`var`/destructured bindings written between its members).
+/// A statement that uses one earlier forces it, lowering the functions it needs first; if a binding
+/// it captures is not initialised by then, that is a use before initialisation.
+fn lower_block_with_groups(
+    stmts: &[TypedStmt],
+    inner: &std::collections::HashMap<usize, usize>,
+    order: &[Vec<usize>],
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) {
+    use std::collections::{HashMap, HashSet};
+    let unit_of_slot: HashMap<usize, usize> =
+        order.iter().enumerate().flat_map(|(u, c)| c.iter().map(move |s| (*s, u))).collect();
+    let mut binder_pos: HashMap<usize, usize> = HashMap::new();
+    for (i, s) in stmts.iter().enumerate() {
+        if !matches!(s, TypedStmt::Val { slot, value: TypedExpr::Function { .. }, .. } if inner.contains_key(slot)) {
+            for b in stmt_binders(s) {
+                binder_pos.insert(b, i);
+            }
+        }
+    }
+    let units: Vec<FnUnit> = order
+        .iter()
+        .enumerate()
+        .map(|(u, slots)| {
+            let mut fn_deps = Vec::new();
+            let mut bind_deps = Vec::new();
+            let mut span = lin_common::Span::dummy();
+            for slot in slots {
+                if let TypedStmt::Val { value: TypedExpr::Function { captures, .. }, span: sp, .. } = &stmts[inner[slot]] {
+                    span = *sp;
+                    for c in captures {
+                        if let Some(&d) = unit_of_slot.get(&c.outer_slot) {
+                            if d != u && !fn_deps.contains(&d) {
+                                fn_deps.push(d);
+                            }
+                        } else if let Some(&pos) = binder_pos.get(&c.outer_slot) {
+                            bind_deps.push((pos, c.name.clone()));
+                        }
+                    }
+                }
+            }
+            let name = slots
+                .iter()
+                .find_map(|s| match &stmts[inner[s]] {
+                    TypedStmt::Val { name: Some(n), .. } => Some(n.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            FnUnit { slots: slots.clone(), name, min_pos: slots.iter().map(|s| inner[s]).min().unwrap(), fn_deps, bind_deps, span }
+        })
+        .collect();
+
+    struct Sched<'a> {
+        stmts: &'a [TypedStmt],
+        inner: &'a HashMap<usize, usize>,
+        units: &'a [FnUnit],
+        done: Vec<bool>,
+    }
+    impl Sched<'_> {
+        /// Lower unit `u` if everything it captures exists. With `force`, its earlier-lowered
+        /// function dependencies are lowered first. Returns the name of a captured binding that is
+        /// not yet initialised when `u` cannot be lowered.
+        fn ensure(&mut self, u: usize, processed: usize, force: bool, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Result<(), String> {
+            if self.done[u] {
+                return Ok(());
+            }
+            let unit = &self.units[u];
+            if let Some((_, n)) = unit.bind_deps.iter().find(|(pos, _)| *pos >= processed) {
+                return Err(n.clone());
+            }
+            for &d in &unit.fn_deps {
+                if force {
+                    self.ensure(d, processed, true, builder, ctx)?;
+                } else if !self.done[d] {
+                    return Err(String::new());
+                }
+            }
+            self.lower(u, builder, ctx);
+            Ok(())
+        }
+
+        fn lower(&mut self, u: usize, builder: &mut FuncBuilder, ctx: &mut LowerCtx) {
+            if self.done[u] {
+                return;
+            }
+            self.done[u] = true;
+            let group: Vec<&TypedStmt> = self.units[u].slots.iter().map(|s| &self.stmts[self.inner[s]]).collect();
+            if group.len() == 1 {
+                lower_stmt(group[0], builder, ctx);
+            } else {
+                lower_fn_group(&group, builder, ctx);
+            }
+        }
+    }
+
+    let mut sched = Sched { stmts, inner, units: &units, done: vec![false; units.len()] };
+    for (i, stmt) in stmts.iter().enumerate() {
+        let is_fn_stmt = matches!(stmt, TypedStmt::Val { slot, value: TypedExpr::Function { .. }, .. } if inner.contains_key(slot));
+        if !is_fn_stmt {
+            let mut used: HashSet<usize> = HashSet::new();
+            for_each_stmt_expr(stmt, &mut |e| expr_mentions(e, &mut used));
+            let mut used_units: Vec<usize> = used.iter().filter_map(|s| unit_of_slot.get(s).copied()).collect();
+            used_units.sort_unstable();
+            for u in used_units {
+                if let Err(binding) = sched.ensure(u, i, true, builder, ctx) {
+                    crate::lower::push_lowering_error(lin_common::Diagnostic::error(
+                        units[u].span,
+                        format!(
+                            "local function `{}` is used before `{}`, which it captures, is initialised",
+                            units[u].name, binding
+                        ),
+                    ));
+                    sched.lower(u, builder, ctx);
+                }
+            }
+            lower_stmt(stmt, builder, ctx);
+        }
+        loop {
+            let mut progressed = false;
+            for u in 0..units.len() {
+                if !sched.done[u] && units[u].min_pos <= i && sched.ensure(u, i + 1, false, builder, ctx).is_ok() {
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+    for u in 0..units.len() {
+        let _ = sched.ensure(u, stmts.len(), true, builder, ctx);
+    }
+}
+
+fn for_each_stmt_expr(stmt: &TypedStmt, f: &mut dyn FnMut(&TypedExpr)) {
+    crate::monomorphize::for_each_child_stmt(stmt, f);
 }
