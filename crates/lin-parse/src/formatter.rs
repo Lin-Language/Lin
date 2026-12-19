@@ -1989,19 +1989,20 @@ fn fmt_inline(expr: &Expr) -> String {
                 .map(|t| format!(": {}", fmt_type(t)))
                 .unwrap_or_default();
             let generics = fmt_type_params(type_params);
-            // A single-ident, type-less, non-generic lambda renders BARE only in argument
+            // A single-ident, non-generic lambda with no type annotations renders BARE only in argument
             // position (ADR-002); elsewhere it is parenthesised so the output re-parses. The
             // body is the lambda's own scope, not argument position — render it with the flag
             // cleared so a nested non-argument lambda stays parenthesised.
             let bare_ok = in_arg_position()
                 && generics.is_empty()
+                && return_type.is_none()
                 && params.len() == 1
                 && params[0].type_ann.is_none()
                 && params[0].default.is_none()
                 && matches!(&params[0].pattern, Pattern::Ident(..) | Pattern::Wildcard(..));
             let body = with_arg_position(false, || fmt_inline(body));
             if bare_ok {
-                format!("{}{} => {}", ps[0], ret, body)
+                format!("{} => {}", ps[0], body)
             } else {
                 format!("{}({}){} => {}", generics, ps.join(", "), ret, body)
             }
@@ -2701,19 +2702,20 @@ fn fmt_function(
         .unwrap_or_default();
     let generics = fmt_type_params(type_params);
 
-    // A single-identifier, type-less, non-generic lambda renders BARE (`x => …`) ONLY in
+    // A single-identifier, non-generic lambda with no type annotations renders BARE (`x => …`) ONLY in
     // argument position, where ADR-002 allows it (and idiomatic Lin prefers it: `.for(i => …)`).
     // Anywhere else (a `val` RHS, a block tail, …) the bare form does not re-parse, so the
     // parameter list is parenthesised (`(x) => …`) to keep the formatter's output round-trip
     // safe. A generic function always uses the parenthesised form.
     let bare_ok = in_arg_position()
         && generics.is_empty()
+        && return_type.is_none()
         && params.len() == 1
         && params[0].type_ann.is_none()
         && params[0].default.is_none()
         && matches!(&params[0].pattern, Pattern::Ident(..) | Pattern::Wildcard(..));
     let param_part = if bare_ok {
-        format!("{}{}", ps[0], ret)
+        ps[0].clone()
     } else {
         format!("{}({}){}", generics, ps.join(", "), ret)
     };

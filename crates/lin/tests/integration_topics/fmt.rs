@@ -284,6 +284,9 @@ fn test_fmt_bare_lambda_in_arg_position() {
     assert_eq!(fmt("val x = items.map(i => i + 1)\n").trim(), "val x = items.map(i => i + 1)");
     assert_eq!(fmt("val x = items.for(_ => g())\n").trim(), "val x = items.for(_ => g())");
     assert_eq!(fmt("val f = (x) => x + 1\n").trim(), "val f = (x) => x + 1");
+    for src in ["val x = items.map((i): Int32[] => [])\n", "val x = items.map((i): Int32[] =>\n  val y = i\n  [y]\n)\n"] {
+        assert_eq!(fmt(src), src, "a return type needs the parentheses");
+    }
     // A single-call chain whose lambda arg is multi-line stays unsplit (receiver.method(...) on
     // one line); the multi-line lambda body flows beneath.
     let chain = fmt("val x = nodes.for(_ =>\n  set(adj, ai, [])\n  ai = ai + 1\n)\n");

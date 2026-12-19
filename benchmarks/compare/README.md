@@ -268,7 +268,8 @@ cell `MISMATCH` and adds a line to the correctness footer
    arrays + an O(1) swap-remove. (An earlier Lin version reused the string-keyed
    `Json` maps from `examples/dijkstra/` — whose field lookup is an O(n) linear
    scan — which was a data-structure handicap, not a fair language comparison; it
-   has been rewritten to match.)
+   has been rewritten to match.) The Lin graph is declared as `Edge[][]`, matching the typed
+   edge lists of the Rust and Go versions.
 3. **Identical sizes / iteration counts** — the fixed parameters above; each
    impl hard-codes the same numbers or reads the same graph files.
 4. **Same opt level:** Rust `rustc -O`, Go default-optimized `go build`, Lin
