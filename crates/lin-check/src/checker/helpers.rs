@@ -455,11 +455,17 @@ pub(crate) fn apply_type_subs(ty: &Type, subs: &std::collections::HashMap<u32, T
         // unsubstituted even when `subs` binds it — so the call result stays
         // `{ value: ?U } | …` and an index of it degrades to `?U | Null`. Substitute
         // through the fields, preserving the sealed marker and alias name.
-        Type::Object { fields, sealed, name } => Type::Object {
-            fields: fields.iter().map(|(k, v)| (k.clone(), apply_type_subs(v, subs))).collect(),
-            sealed: *sealed,
-            name: name.clone(),
-        },
+        Type::Object { fields, sealed, name } => {
+            let substituted: indexmap::IndexMap<String, Type> =
+                fields.iter().map(|(k, v)| (k.clone(), apply_type_subs(v, subs))).collect();
+            // A literal left unsealed because a field was a hidden record parameter is the packed
+            // record once the parameter has its instance (mirrors `monomorphize::subst_type`).
+            if !*sealed && name.is_none() && fields.values().any(|f| crate::compat::record_bound_of(f).is_some()) {
+                Type::object_sealing(substituted)
+            } else {
+                Type::Object { fields: substituted, sealed: *sealed, name: name.clone() }
+            }
+        }
         Type::FixedArray(elems) => {
             Type::FixedArray(elems.iter().map(|t| apply_type_subs(t, subs)).collect())
         }
@@ -856,6 +862,9 @@ impl crate::Checker {
         let hidden = |t: &Type| crate::compat::record_bound_of(t).is_some();
         for (i, (pi, ai)) in params.iter().zip(typed_args.iter()).enumerate() {
             let aty = ai.ty();
+            if !matches!(pi, Type::Array(_)) {
+                continue;
+            }
             let Some((t, ei)) = slot(pi, &aty) else { continue };
             if !hidden(ei) || crate::compat::record_bound(t).is_some() {
                 continue;
@@ -865,6 +874,9 @@ impl crate::Checker {
                     continue;
                 }
                 let aty_j = aj.ty();
+                if !matches!(pj, Type::TypeVar(_)) {
+                    continue;
+                }
                 let Some((tj, ej)) = slot(pj, &aty_j) else { continue };
                 if tj == t && matches!(ej, Type::Object { .. }) {
                     let declared = crate::compat::record_bound_of(ei).unwrap_or_else(|| ei.clone());

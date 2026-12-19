@@ -1738,6 +1738,7 @@ impl Checker {
                         continue;
                     }
                     if !self.fresh_arg_compatible(&args[i], &arg_ty, param_ty) {
+                        let arg_ty = crate::compat::declared_object_type(&arg_ty);
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to
                         // get a contextual type and collapsed to a degenerate `Object{}` /
                         // `Array(Never)`, the real issue is that the type cannot be inferred —

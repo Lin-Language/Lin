@@ -1909,7 +1909,8 @@ val f = (m: { String: { String: String } }, k: String): String =>
     );
     rejects(
         r#"
-val f = (r: { "a": { "b": String | Null } }, s: { "a": { "b": String | Null } }): String =>
+type R = { "a": { "b": String | Null } }
+val f = (r: R, s: R): String =>
   var cur = r
   if cur["a"]["b"] == null then return "none" else cur = s
   return cur["a"]["b"]

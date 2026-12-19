@@ -1166,6 +1166,14 @@ impl Checker {
     /// applies, and show rigid type parameters by their source names rather than `?T` ids.
     pub(crate) fn with_rigid_type_param_help(&self, mut diag: Diagnostic, value: &Type, target: &Type) -> Diagnostic {
         diag.message = crate::compat::name_rigid_type_params(&diag.message);
+        if let Some(b) = crate::compat::record_bound_of(target) {
+            return diag.with_help(format!(
+                "this is the record the caller passed in, which may have fields beyond {b}; a different record cannot be put in its place. Copy the fields you need into a new record, or annotate the variable with a record type to take a copy"
+            ));
+        }
+        if crate::compat::record_bound_of(value).is_some() {
+            return diag;
+        }
         if let Some(h) = self.rigid_type_param_help(value) {
             return diag.with_help(h);
         }

@@ -1485,6 +1485,22 @@ pub fn declared_object_type(ty: &Type) -> Type {
     }
 }
 
+/// True when `ty` holds a hidden record parameter joined with another record, at any depth of a
+/// container: a value of such a type would be a copy of the caller's record, not the record itself.
+pub fn mentions_hidden_join(ty: &Type) -> bool {
+    match ty {
+        Type::Union(ms) => {
+            let non_null = ms.iter().filter(|m| !matches!(m, Type::Null)).count();
+            (non_null >= 2 && ms.iter().any(|m| record_bound_of(m).is_some())) || ms.iter().any(mentions_hidden_join)
+        }
+        Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Promise(t) => mentions_hidden_join(t),
+        Type::FixedArray(ts) => ts.iter().any(mentions_hidden_join),
+        Type::Map { value, .. } => mentions_hidden_join(value),
+        Type::Object { fields, .. } => fields.values().any(mentions_hidden_join),
+        _ => false,
+    }
+}
+
 pub fn record_bound_of(ty: &Type) -> Option<Type> {
     match ty { Type::TypeVar(id) => record_bound(*id), _ => None }
 }

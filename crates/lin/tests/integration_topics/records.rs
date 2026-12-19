@@ -8521,8 +8521,8 @@ print(toString(b2(w) + b1(w)))
     let _ = fs::remove_file(&bin_path);
     let _ = fs::remove_file(bin_path.with_extension("ll"));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let defs = ll.lines().filter(|l| l.starts_with("define") && l.contains("b1$Lp0_")).count();
-    assert!(defs > 0 && !ll.contains("__g"), "b1 was specialised more than once:\n{}", ll);
+    let defs = ll.lines().filter(|l| l.starts_with("define") && l.contains("@\"b1$S")).count();
+    assert!(defs == 1 && !ll.contains("__g"), "b1 was specialised {defs} times:\n{}", ll);
 }
 
 // #724 items 1 and 2, #577 item 1: a call result that only passes the param through an unrelated call is not
@@ -8728,46 +8728,33 @@ print(toString(w))
     }
 }
 
-// #577 item 2: a fresh record typed with the anonymous parameter type, next to the parameter, is not widened to
-// the caller's layout (its extra fields were filled with null).
+// A fresh record beside an inline record parameter is a different record: returning the join would hand the
+// caller a copy, and pushing the fresh record into an array of the parameter has no type that holds both.
 #[test]
-fn test_fresh_record_beside_an_anon_param_keeps_its_own_fields() {
+fn test_fresh_record_beside_an_anon_param_is_rejected() {
+    for (src, needle) in [
+        ("val f1 = (o: { \"b\": Int32 }) =>\n  val z: { \"b\": Int32 } = { \"b\": 3 }\n  return [o, z]", "returns the record it was given joined with a different record"),
+        ("val f2 = (o: { \"b\": Int32 }) => [o, { \"b\": 5 }]", "returns the record it was given joined with a different record"),
+        ("val f3 = (o: { \"b\": Int32 }, k: Int32) => match k\n  is 0 => o\n  else => { \"b\": 0 }", "returns the record it was given joined with a different record"),
+        ("import { push } from \"std/array\"\nval f4 = (o: { \"b\": Int32 }) =>\n  val a = [o]\n  val z: { \"b\": Int32 } = { \"b\": 8 }\n  a.push(z)\n  return a", "cannot store a new record where `a` holds the caller's record"),
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{src}\n"));
+        assert!(err.contains(needle), "{src}: {err}");
+        assert!(!err.contains("$rec"), "{err}");
+    }
     let src = r##"import { print } from "std/io"
-import { push } from "std/array"
 import { toString } from "std/string"
-val f1 = (o: { "b": Int32 }) =>
-  val z: { "b": Int32 } = { "b": 3 }
-  return [o, z]
-val f2 = (o: { "b": Int32 }) => [o, { "b": 5 }]
-val f3 = (o: { "b": Int32 }, k: Int32) => match k
-  is 0 => o
-  else => { "b": 0 }
-val f4 = (o: { "b": Int32 }) =>
-  val a = [o]
-  val z: { "b": Int32 } = { "b": 8 }
-  a.push(z)
-  return a
 val f5 = (o: { "b": Int32 }) => [o, o]
-print(toString(f1({ "b": 1, "a": "s" })))
-print(toString(f2({ "b": 1, "a": "s" })))
-print(toString(f3({ "b": 1, "a": "s" }, 0)))
-print(toString(f3({ "b": 1, "a": "s" }, 1)))
-print(toString(f4({ "b": 1, "a": "s" })))
+val f6 = (o: { "b": Int32 }) =>
+  var cur = o
+  cur = o
+  return cur
 print(toString(f5({ "b": 1, "a": "s" })))
+print(toString(f6({ "b": 1, "a": "s" })))
 "##;
-    let expected = vec![
-        r#"[{"b": 1, "a": "s"}, {"b": 3}]"#,
-        r#"[{"b": 1, "a": "s"}, {"b": 5}]"#,
-        r#"{"b": 1, "a": "s"}"#,
-        r#"{"b": 0}"#,
-        r#"[{"b": 1, "a": "s"}, {"b": 8}]"#,
-        r#"[{"b": 1, "a": "s"}, {"b": 1, "a": "s"}]"#,
-    ];
+    let expected = vec![r#"[{"b": 1, "a": "s"}, {"b": 1, "a": "s"}]"#, r#"{"b": 1, "a": "s"}"#];
     assert_eq!(run(src), expected);
     assert_eq!(run_rc_exact(src), expected);
-    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
-        assert_eq!(out, expected);
-    }
 }
 
 // #724 item 5: both slots of `[o, o]` returned from an anon-layout specialisation are the same record.
@@ -8796,91 +8783,71 @@ print(toString(h))
     }
 }
 
-// #983: a join of an anon param with a fresh record is held at the caller's layout, so a write through the join
-// reaches the caller's record when the param arm was taken, and only the fresh record's own fields exist when not.
+// A join of an inline record parameter with a fresh record is typed as both, so a write through it is a compile
+// error: it would reach only one of them. A local annotated with the inline record shares a bare parameter.
 #[test]
-fn test_write_through_param_and_fresh_join_reaches_the_caller_record() {
-    let src = r##"import { print } from "std/io"
-import { toString } from "std/string"
+fn test_write_through_param_and_fresh_join_is_rejected() {
+    let err = run_expect_err(r##"import { print } from "std/io"
 val f = (o: { "b": Int32 }, c: Boolean): Int32 =>
   val pick = if c then o else { "b": 5 }
   pick["b"] = 100
   return o["b"]
-val w = { "b": 1, "a": "s" }
-print(f(w, true))
-print(toString(w))
-print(f(w, false))
-print(toString(w))
-val g = (o: { "b": Int32 }, c: Boolean) =>
-  val pick: { "b": Int32 } = if c then o else { "b": 5 }
+print(f({ "b": 1, "a": "s" }, true))
+"##);
+    assert!(err.contains("cannot write through a value that may be the caller's record or a different record"), "{err}");
+    assert!(!err.contains("$rec"), "{err}");
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+val g = (o: { "b": Int32 }) =>
+  val pick: { "b": Int32 } = o
   pick["b"] = 7
   return pick
 val x = { "b": 1, "a": "s" }
-val r = g(x, true)
+val r = g(x)
 r["b"] = 8
 print(toString(r))
 print(toString(x))
-val r2 = g(x, false)
-r2["b"] = 9
-print(toString(r2))
-print(toString(x))
+val read = (o: { "b": Int32 }, c: Boolean) =>
+  val p = if c then o else { "b": 5 }
+  return p["b"] + 1
+print(read(x, true))
+print(read(x, false))
 "##;
-    let expected = vec![
-        "100",
-        r#"{"b": 100, "a": "s"}"#,
-        "100",
-        r#"{"b": 100, "a": "s"}"#,
-        r#"{"b": 8, "a": "s"}"#,
-        r#"{"b": 8, "a": "s"}"#,
-        r#"{"b": 9}"#,
-        r#"{"b": 8, "a": "s"}"#,
-    ];
+    let expected = vec![r#"{"b": 8, "a": "s"}"#, r#"{"b": 8, "a": "s"}"#, "9", "6"];
     assert_eq!(run(src), expected);
     assert_eq!(run_rc_exact(src), expected);
-    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
-        assert_eq!(out, expected);
-    }
 }
 
-// #983: a write through a slot of an array an anon-layout specialisation returns reaches the caller's record and
-// every other slot holding it, and a fresh record beside it prints only its own fields.
+// A write through a slot of an array a function returns reaches the caller's record when the slots are the
+// parameter; an array that also holds a fresh record is rejected where it is built.
 #[test]
 fn test_write_through_result_array_slot_reaches_the_caller_record() {
     let src = r##"import { print } from "std/io"
 import { toString } from "std/string"
 val mk = (o: { "b": Int32 }) => [o, o]
-val mix = (o: { "b": Int32 }) =>
-  val z: { "b": Int32 } = { "b": 3 }
-  return [o, z, o]
-val lit = (o: { "b": Int32 }) => [{ "b": 4 }, o]
 val w = { "b": 1, "a": "s" }
 val g = mk(w)
 g[0]["b"] = 7
 print(toString(g))
 print(toString(w))
-val m = mix(w)
-m[2]["b"] = 8
-m[1]["b"] = 9
-print(toString(m))
-print(toString(w))
-val l = lit(w)
-l[1]["b"] = 5
-print(toString(l))
+g[1]["b"] = 8
 print(toString(w))
 "##;
     let expected = vec![
         r#"[{"b": 7, "a": "s"}, {"b": 7, "a": "s"}]"#,
         r#"{"b": 7, "a": "s"}"#,
-        r#"[{"b": 8, "a": "s"}, {"b": 9}, {"b": 8, "a": "s"}]"#,
         r#"{"b": 8, "a": "s"}"#,
-        r#"[{"b": 4}, {"b": 5, "a": "s"}]"#,
-        r#"{"b": 5, "a": "s"}"#,
     ];
     assert_eq!(run(src), expected);
     assert_eq!(run_rc_exact(src), expected);
     if let Some(out) = run_asan_case_full(src, None, true, true, true) {
         assert_eq!(out, expected);
     }
+    let err = run_expect_err(r##"import { print } from "std/io"
+val lit = (o: { "b": Int32 }) => [{ "b": 4 }, o]
+print(lit({ "b": 1, "a": "s" }))
+"##);
+    assert!(err.contains("returns the record it was given joined with a different record"), "{err}");
 }
 
 // #983: the same inside a function body (a block-local binding), and a write through the record a specialisation
@@ -9071,7 +9038,8 @@ val gen = <T>(a: { "v": Int32 | String }, x: T): T =>
 gen(s, 1)
 print("${length(s["v"])}")
 "#;
-    assert_eq!(run(&prog(body)), vec!["5"]);
+    let out = run_expect_err(&prog(body));
+    assert!(out.contains("'gen' writes a[\"v\"] as Int32 | String"), "{out}");
 }
 
 #[test]
@@ -9389,7 +9357,7 @@ f(x, y, false)
 print("${length(y["v"])}")
 "#;
     let out = run_expect_err(&prog(body));
-    assert!(out.contains("cannot be proved safe"), "{out}");
+    assert!(out.contains("cannot write through a value that may be the caller's record or a different record"), "{out}");
 }
 
 #[test]

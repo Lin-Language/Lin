@@ -225,11 +225,17 @@ pub(crate) fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
                 Type::Union(flat)
             }
         }
-        Type::Object { fields, sealed, .. } => Type::Object {
-            fields: fields.iter().map(|(k, v)| (k.clone(), subst_type(v, subs))).collect(),
-            sealed: *sealed,
-            name: None,
-        },
+        Type::Object { fields, sealed, .. } => {
+            let substituted: indexmap::IndexMap<String, Type> =
+                fields.iter().map(|(k, v)| (k.clone(), subst_type(v, subs))).collect();
+            // A literal type left unsealed because a field was a hidden record parameter is the packed
+            // record once the parameter has its instance.
+            if !*sealed && fields.values().any(|f| lin_check::compat::record_bound_of(f).is_some()) {
+                Type::object_sealing(substituted)
+            } else {
+                Type::Object { fields: substituted, sealed: *sealed, name: None }
+            }
+        }
         Type::Function { params, ret, required, lset, opaque } => Type::Function {
             params: params.iter().map(|p| subst_type(p, subs)).collect(),
             ret: Box::new(subst_type(ret, subs)),
@@ -6171,7 +6177,10 @@ fn subst_expr_inner(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
             *ret_type = subst_type(ret_type, subs);
             for c in captures.iter_mut() { c.ty = subst_type(&c.ty, subs); }
         }
-        TypedExpr::MakeObject { ty, .. } | TypedExpr::MakeArray { ty, .. } => {
+        TypedExpr::MakeObject { ty, .. } => {
+            *ty = subst_type(ty, subs);
+        }
+        TypedExpr::MakeArray { ty, .. } => {
             *ty = subst_type(ty, subs);
         }
         TypedExpr::Index { result_type, .. } | TypedExpr::FieldGet { result_type, .. } => {
