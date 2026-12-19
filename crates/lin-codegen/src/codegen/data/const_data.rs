@@ -183,6 +183,18 @@ impl<'ctx> Codegen<'ctx> {
         let _ = br.set_metadata(id, self.context.get_kind_id("llvm.loop"));
     }
 
+    /// Ask LLVM to unroll the loop closed by `br` by `count`, whatever its trip count.
+    pub(crate) fn mark_loop_unroll_count(&self, br: inkwell::values::InstructionValue<'ctx>, count: u32) {
+        use inkwell::values::AsValueRef;
+        let n = self.context.i32_type().const_int(count as u64, false);
+        let hint = self.context.metadata_node(&[self.context.metadata_string("llvm.loop.unroll.count").into(), n.into()]);
+        let id = self.context.metadata_node(&[self.context.metadata_string("loop").into(), hint.into()]);
+        unsafe {
+            llvm_sys::core::LLVMReplaceMDNodeOperandWith(id.as_value_ref(), 0, llvm_sys::core::LLVMValueAsMetadata(id.as_value_ref()));
+        }
+        let _ = br.set_metadata(id, self.context.get_kind_id("llvm.loop"));
+    }
+
     /// Byte width of one flat scalar element.
     pub(crate) fn flat_elem_bytes(ty: &Type) -> usize {
         match ty {

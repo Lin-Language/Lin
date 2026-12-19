@@ -431,6 +431,18 @@ functions, with no cycle and an expanded size within 4096 IR instructions. `lin-
 `LIN_NO_UNROLL_HINT=1` (#961). Needs the static arrays above to pay on nbody: raising the global inliner and
 unroller thresholds instead reaches 1.23x on nbody and regresses dijkstra by 24%.
 
+**Scan loops.** A flat scalar array read is emitted with its data-pointer load *before* the bounds check
+(`flat_array_get`/`flat_array_set`), so the load sits in a block every iteration runs and LICM hoists it whenever
+nothing in the loop can write a header field (a push, any call) and the array is the same loaded value. The header is
+always a live array, so the early load cannot fault; a loop that pushes or reassigns keeps reloading, as before. A
+small (at most 40 IR instructions) self-tail-recursive function made only of arithmetic, comparisons, global reads and
+flat scalar array reads (no call, store or allocation, so nothing in it can change an array) gets
+`llvm.loop.unroll.count 4` on its back edge, since LLVM unrolls no runtime-trip loop on this target by default. The
+unrolled body keeps its branches (no cmov chain: `minFrom`'s select stays a `jl` over a `mov`) and its per-element
+bounds checks, so an out-of-bounds read faults with the same index. `lin-ir/src/unroll_hint.rs` (`scan_tail_loops`),
+`LIN_NO_SCAN_UNROLL=1`. dijkstra (typed graph) min over 8 layout shifts 857 -> 763 ms (-11%); no other benchmark's
+binary changed. Unroll factors 2/8/16 measured no better than 4.
+
 **Rejected.** A trampoline: a heap allocation per call and more call-site machinery.
 
 #### Inline for loops
@@ -757,6 +769,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Compile-time inline (0xFE) and columnar (0xFC) record arrays | Fired on no benchmark (§ Record arrays) | Arrays are built store-then-push; deleted for simplicity. |
 | Inline arrays of immutable records (#886) | interp −9.7% Ir / −5.5% wall at best; RAPTOR nothing (hot arrays already repacked by `frozen()`) | Below the 10% gate; parked. |
 | `!invariant.load` on record fields | No gain, unsound under inlining (§ Immutability inference) | |
+| Dropping the accumulator's bounds check in a scan loop (`best` is its start value or an index already checked) | Not built | The start value is a runtime fact (the array may be shorter), so a sound drop needs the first iteration peeled; with both checks removed LLVM also turned the select into a cmov chain with a loop-carried load dependency, 4.5 s against 0.95 s. Not small enough to pay. |
 | Header-load hoists, TBAA, hand unrolling (nbody) | Neutral or slower | The remaining time was memory latency on heap arrays; closed by static arrays plus the constant-trip loop hint (§ Flat scalar arrays, § Tail calls). |
 | Nulling a copy's `heap_desc` to skip its drop walk | Rejected on design | A live object's header descriptor must always describe its layout: drop, freeze and transfer trust it. |
 | Stack allocation of non-escaping heap-field records | Fired zero times on interp | The hot records are returned up the parse chain and escape. |

@@ -257,6 +257,9 @@ pub struct Codegen<'ctx> {
     /// Functions of the module being compiled that are inlined and fully unrolled
     /// (`lin_ir::unroll_hint`).
     unroll_hint: std::collections::HashSet<lir::FuncId>,
+    /// Scan loops of the module being compiled whose back edge is partially unrolled
+    /// (`lin_ir::unroll_hint::scan_tail_loops`).
+    scan_loops: std::collections::HashSet<lir::FuncId>,
     /// Whether any module compiled so far carried an unroll hint (decides the diagnostic handler).
     unroll_hint_used: bool,
     /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
@@ -405,6 +408,7 @@ impl<'ctx> Codegen<'ctx> {
             static_arrays: Default::default(),
             static_array_headers: std::cell::RefCell::new(HashMap::new()),
             unroll_hint: Default::default(),
+            scan_loops: Default::default(),
             unroll_hint_used: false,
             str_literal_contents: std::cell::RefCell::new(HashMap::new()),
             static_record_globals: std::cell::RefCell::new(HashMap::new()),
@@ -1390,6 +1394,7 @@ impl<'ctx> Codegen<'ctx> {
         let trusted_sum_reads = lin_ir::array_form::trusted_sum_reads(module);
         self.unroll_hint = if self.ir_anon_prefix.is_empty() { lin_ir::unroll_hint::constant_trip_tail_loops(module) } else { Default::default() };
         self.unroll_hint_used |= !self.unroll_hint.is_empty();
+        self.scan_loops = if self.ir_anon_prefix.is_empty() { lin_ir::unroll_hint::scan_tail_loops(module) } else { Default::default() };
 
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
@@ -4934,6 +4939,8 @@ impl<'ctx> Codegen<'ctx> {
                             let br = self.builder.unconditional_branch(*first_ir_bb);
                             if self.unroll_hint.contains(&func.id) {
                                 self.mark_loop_unroll_full(br);
+                            } else if self.scan_loops.contains(&func.id) {
+                                self.mark_loop_unroll_count(br, lin_ir::unroll_hint::SCAN_UNROLL);
                             }
                         } else {
                             self.builder.unreachable();

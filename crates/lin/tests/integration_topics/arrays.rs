@@ -4543,3 +4543,167 @@ print("${cb([])}")
 "##);
     assert_eq!(out, vec!["[8]", "0"]);
 }
+
+// A tail-recursive scan over a flat scalar array is partially unrolled (`lin_ir::unroll_hint::scan_tail_loops`)
+// and its data-pointer load is hoisted out of the loop. The scan answers must not depend on the length
+// relative to the unroll factor.
+const SCAN_PROLOGUE: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { arrayAllocateFilled, set, length, push } from "std/array"
+import { for, range } from "std/iter"
+
+val scanMin = (a: Int32[], j: Int32, best: Int32, n: Int32): Int32 =>
+  if j >= n then
+    best
+  else if a[j] < a[best] then
+    scanMin(a, j + 1, j, n)
+  else
+    scanMin(a, j + 1, best, n)
+
+val build = (n: Int32, seed: Int32): Int32[] =>
+  val a = arrayAllocateFilled(n, 0)
+  range(0, n).for(i => set(a, i, (i * 7 + seed * 5 + 3) % 11))
+  a
+"#;
+
+#[test]
+fn test_scan_loop_unrolled_matches_reference_around_the_unroll_factor() {
+    let src = format!(
+        r#"{SCAN_PROLOGUE}
+range(1, 18).for(n =>
+  range(0, 4).for(seed =>
+    val a = build(n, seed)
+    print("${{n}} ${{seed}} ${{toString(scanMin(a, 1, 0, n))}}")
+  )
+)
+"#
+    );
+    let mut want = Vec::new();
+    for n in 1..18i32 {
+        for seed in 0..4i32 {
+            let a: Vec<i32> = (0..n).map(|i| (i * 7 + seed * 5 + 3) % 11).collect();
+            let mut best = 0usize;
+            for j in 1..n as usize {
+                if a[j] < a[best] {
+                    best = j;
+                }
+            }
+            want.push(format!("{n} {seed} {best}"));
+        }
+    }
+    assert_eq!(run(&src), want);
+}
+
+#[test]
+fn test_scan_loop_empty_and_single_element_arrays() {
+    let src = format!(
+        r#"{SCAN_PROLOGUE}
+val empty: Int32[] = build(0, 1)
+val one: Int32[] = build(1, 1)
+print(toString(scanMin(empty, 0, 0, 0)))
+print(toString(scanMin(one, 1, 0, 1)))
+print(toString(scanMin(one, 0, 0, 1)))
+"#
+    );
+    assert_eq!(run(&src), vec!["0", "0", "0"]);
+}
+
+#[test]
+fn test_scan_loop_out_of_bounds_in_unrolled_body_reports_the_index() {
+    for (len, n) in [(6, 9), (8, 9), (9, 12), (4, 5), (1, 2)] {
+        let src = format!(
+            r#"{SCAN_PROLOGUE}
+val a = build({len}, 0)
+print(toString(scanMin(a, 1, 0, {n})))
+"#
+        );
+        let err = run_failing_binary(&src);
+        assert!(err.contains(&format!("array index {len} out of bounds (len {len})")), "len {len} n {n}: {err}");
+        assert_eq!(run_failing_binary_stdout(&src), "", "len {len} n {n}");
+    }
+}
+
+#[test]
+fn test_scan_loop_out_of_bounds_accumulator_start_reports_the_index() {
+    let src = format!(
+        r#"{SCAN_PROLOGUE}
+val a = build(6, 0)
+print(toString(scanMin(a, 1, 8, 6)))
+"#
+    );
+    let err = run_failing_binary(&src);
+    assert!(err.contains("array index 8 out of bounds (len 6)"), "{err}");
+
+    let neg = format!(
+        r#"{SCAN_PROLOGUE}
+val a = build(6, 0)
+print(toString(scanMin(a, 1, 0 - 3, 6)))
+"#
+    );
+    let err = run_failing_binary(&neg);
+    assert!(err.contains("array index -3 out of bounds (len 6)"), "{err}");
+}
+
+// A loop that pushes to the array it reads must see the reallocated data pointer, and one that
+// reassigns the binding must read the new array.
+#[test]
+fn test_array_reads_in_loops_that_push_or_reassign_the_array() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+
+var a: Int32[] = [1]
+var sum = 0
+range(0, 200).for(i =>
+  push(a, i)
+  sum = sum + a[i]
+)
+print(toString(sum))
+print(toString(length(a)))
+
+var b: Int32[] = [5, 6, 7]
+val other: Int32[] = [50, 60, 70]
+var acc = 0
+range(0, 3).for(i =>
+  acc = acc + b[i]
+  if i == 0 then b = other
+)
+print(toString(acc))
+
+var c: Int32[] = [1, 2, 3, 4]
+range(0, 4).for(i =>
+  c[i] = c[i] * 10
+  acc = acc + c[3 - i]
+)
+print(toString(acc))
+"#;
+    let mut sum = 0;
+    let mut a = vec![1];
+    for i in 0..200 {
+        a.push(i);
+        sum += a[i as usize];
+    }
+    assert_eq!(run(src), vec![sum.to_string(), "201".to_string(), "135".to_string(), "172".to_string()]);
+}
+
+#[test]
+fn test_array_reads_through_an_alias_and_a_closure_that_grows_the_array() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+
+val a: Int32[] = [0]
+val alias = a
+val grow = (v: Int32): Null => push(alias, v)
+var total = 0
+range(0, 100).for(i =>
+  grow(i + 1)
+  total = total + a[i + 1]
+)
+print(toString(total))
+print(toString(length(a)))
+"#;
+    assert_eq!(run(src), vec!["5050", "101"]);
+}
