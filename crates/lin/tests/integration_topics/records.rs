@@ -9229,6 +9229,36 @@ print("${out}")
 }
 
 #[test]
+fn inline_param_reading_a_differently_typed_nested_record_or_array_frees_the_converted_value() {
+    let program = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ length }} from "std/array"
+type V = {{ "v": String }}
+type Box = {{ "items": V[], "one": V }}
+val b: Box = {{ "items": [{{ "v": "a" }}], "one": {{ "v": "hi" }} }}
+val items = (a: {{ "items": {{ "v": Int32 | String }}[] }}): Int32 => length(a["items"])
+val one = (a: {{ "one": {{ "v": Int32 | String }} }}): String =>
+  val o = a["one"]
+  return "${{o}}"
+var t = 0
+range(0, {n}).for(i => t = t + items(b) + length(one(b)))
+print(t)
+"#
+        )
+    };
+    assert_eq!(run(&program(1)), vec!["12"]);
+    assert_eq!(run_rc_exact(&program(1)), vec!["12"]);
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let small = live_allocs_with_leak_runtime(&program(100), "anon_conv_a");
+    let big = live_allocs_with_leak_runtime(&program(1000), "anon_conv_b");
+    assert_eq!(small, big, "a converted field read leaks per call");
+}
+
+#[test]
 fn inline_param_stored_into_a_map_is_accepted_and_a_write_through_the_stored_value_is_not() {
     let program = |body: &str| {
         format!(
