@@ -4,7 +4,7 @@
 # Compiles/runs sixteen identical workloads (dijkstra, interp, parallel, recursion,
 # pipeline, records, nbody, knucleotide, binarytrees, revcomp, closures, optres,
 # bytecode, analytics, csvparse, hashjoin; async_io is excluded: latency-bound) across Lin, Rust,
-# Go, Python and Node.js, then prints a single table of min wall-clock ms
+# Go, Java, C#, Nim, Python and Node.js, then prints a single table of min wall-clock ms
 # (lower = faster). Each implementation prints
 # exactly one stdout line "RESULT=<int>"; the runner uses that to verify every
 # language computed the SAME answer per workload (a correctness gate), and skips
@@ -18,7 +18,10 @@
 #   benchmarks/compare/compare.sh recursion        # only matching workloads
 #   RUNS=10 benchmarks/compare/compare.sh          # more samples (default 5)
 #   LABEL=baseline benchmarks/compare/compare.sh   # tag the results file
-#   LANGS="lin rs py" benchmarks/compare/compare.sh  # choose languages (py is opt-in, default is lin rs go js)
+#   LANGS="lin rs py" benchmarks/compare/compare.sh  # choose languages (py is opt-in, default is lin rs go java cs nim js)
+#   LIN_BENCH_TOOLCHAINS=dir benchmarks/compare/compare.sh  # where to look for java/dotnet/nim when not on PATH
+#                                                  # (default $HOME/.local/share/lin-bench-toolchains/{java,dotnet,nim})
+#   NIM_FLAGS="-d:danger ..." benchmarks/compare/compare.sh # override the Nim flags (default -d:release --mm:orc --passC:-march=native)
 #   USE_HYPERFINE=1 benchmarks/compare/compare.sh  # use hyperfine if present
 #   FAST_BUILD=1 benchmarks/compare/compare.sh     # skip the runtime rebuild
 set -euo pipefail
@@ -28,12 +31,13 @@ cd "$(dirname "$0")/../.."
 RUNS="${RUNS:-2}"
 FILTER="${1:-}"
 LABEL="${LABEL:-$(git rev-parse --short HEAD 2>/dev/null || echo local)}"
-LANGS="${LANGS:-lin rs go js}"
-# Normalize friendly language aliases to the internal keys (lin rs go py js).
+LANGS="${LANGS:-lin rs go java cs nim js}"
+# Normalize friendly language aliases to the internal keys (lin rs go java cs nim py js).
 _normlangs=""
 for _l in $LANGS; do
   case "$_l" in
     rust) _l=rs ;; python) _l=py ;; node|nodejs|js) _l=js ;; golang) _l=go ;;
+    csharp|c#|dotnet) _l=cs ;;
   esac
   _normlangs+="${_normlangs:+ }$_l"
 done
@@ -49,12 +53,13 @@ mkdir -p "$OUTDIR"
 ALL_WORKLOADS=(dijkstra interp parallel recursion pipeline records nbody knucleotide binarytrees revcomp closures optres bytecode analytics csvparse hashjoin)
 # The fixed language/column order, regardless of LANGS filtering — absent or
 # unselected columns render as "--".
-ALL_LANGS=(lin rs go py js)
+ALL_LANGS=(lin rs go java cs nim py js)
 
 # Map a language key to its source extension.
 ext_of() {
   case "$1" in
     lin) echo lin ;; rs) echo rs ;; go) echo go ;; py) echo py ;; js) echo js ;;
+    java) echo java ;; cs) echo cs ;; nim) echo nim ;;
   esac
 }
 
@@ -90,6 +95,26 @@ fi
 # Toolchain detection (once). Record availability + a version string per lang.
 # ----------------------------------------------------------------------------
 declare -A AVAIL VER REASON
+
+# Java, .NET and Nim are looked up on PATH first, then under $LIN_BENCH_TOOLCHAINS.
+TOOLCHAINS="${LIN_BENCH_TOOLCHAINS:-$HOME/.local/share/lin-bench-toolchains}"
+find_tool() {  # find_tool <command> <fallback path under $TOOLCHAINS>
+  if command -v "$1" >/dev/null 2>&1; then command -v "$1"
+  elif [[ -x "$TOOLCHAINS/$2" ]]; then echo "$TOOLCHAINS/$2"
+  fi
+}
+JAVAC="$(find_tool javac java/bin/javac)"
+JAVA="$(find_tool java java/bin/java)"
+DOTNET="$(find_tool dotnet dotnet/dotnet)"
+NIM="$(find_tool nim nim/bin/nim)"
+NIM_FLAGS="${NIM_FLAGS:--d:release --mm:orc --passC:-march=native}"
+if [[ -n "$DOTNET" ]]; then
+  export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+  export DOTNET_CLI_HOME="$TMPDIR/dotnet-home"
+  # The built apphost locates the runtime through DOTNET_ROOT.
+  export DOTNET_ROOT="${DOTNET_ROOT:-$(dirname "$(readlink -f "$DOTNET")")}"
+fi
+
 detect() {
   local lang="$1"
   case "$lang" in
@@ -108,6 +133,18 @@ detect() {
       if command -v python3 >/dev/null 2>&1; then
         AVAIL[py]=1; VER[py]="$(python3 --version 2>&1 | awk '{print $2}')";
       else AVAIL[py]=0; REASON[py]="not installed"; VER[py]="MISSING"; fi ;;
+    java)
+      if [[ -n "$JAVAC" && -n "$JAVA" ]]; then
+        AVAIL[java]=1; VER[java]="$("$JAVA" -version 2>&1 | sed -n '1s/.*version "\(.*\)".*/\1/p')";
+      else AVAIL[java]=0; REASON[java]="not installed"; VER[java]="MISSING"; fi ;;
+    cs)
+      if [[ -n "$DOTNET" ]]; then
+        AVAIL[cs]=1; VER[cs]="$("$DOTNET" --version 2>/dev/null)";
+      else AVAIL[cs]=0; REASON[cs]="not installed"; VER[cs]="MISSING"; fi ;;
+    nim)
+      if [[ -n "$NIM" ]]; then
+        AVAIL[nim]=1; VER[nim]="$("$NIM" --version 2>/dev/null | sed -n '1s/.*Version \([^ ]*\).*/\1/p')";
+      else AVAIL[nim]=0; REASON[nim]="not installed"; VER[nim]="MISSING"; fi ;;
     js)
       if command -v node >/dev/null 2>&1; then
         AVAIL[js]=1; VER[js]="$(node --version 2>/dev/null)";
@@ -135,7 +172,7 @@ else
 fi
 
 # Banner + skipped list.
-banner="toolchains: lin=${VER[lin]} rust=${VER[rs]} go=${VER[go]} python=${VER[py]} node=${VER[js]} hyperfine=${HF_VER}"
+banner="toolchains: lin=${VER[lin]} rust=${VER[rs]} go=${VER[go]} java=${VER[java]} csharp=${VER[cs]} nim=${VER[nim]} python=${VER[py]} node=${VER[js]} hyperfine=${HF_VER}"
 skipped=""
 for l in "${ALL_LANGS[@]}"; do
   if [[ "${AVAIL[$l]}" != "1" ]]; then
@@ -183,6 +220,47 @@ run_cell() {
       cmd=("$bin") ;;
     go)
       if ! GOCACHE="$TMPDIR/gocache" GO111MODULE=off go build -o "$bin" "$src" \
+          >"$TMPDIR/build.log" 2>&1; then
+        echo "BUILD_FAIL $wl/$lang:" >&2; sed 's/^/    /' "$TMPDIR/build.log" >&2
+        CELL="BUILD_FAIL"; return 0
+      fi
+      cmd=("$bin") ;;
+    java)
+      mkdir -p "$bin.classes"
+      if ! "$JAVAC" -d "$bin.classes" "$src" >"$TMPDIR/build.log" 2>&1; then
+        echo "BUILD_FAIL $wl/$lang:" >&2; sed 's/^/    /' "$TMPDIR/build.log" >&2
+        CELL="BUILD_FAIL"; return 0
+      fi
+      cmd=("$JAVA" -cp "$bin.classes" "$wl") ;;
+    cs)
+      # One generated project per workload, in the temp dir. Release build
+      # outside the timed region; the timed command is the built apphost.
+      local proj="$TMPDIR/cs_$wl"
+      mkdir -p "$proj"
+      cat >"$proj/$wl.csproj" <<CSPROJ
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>$wl</AssemblyName>
+    <Optimize>true</Optimize>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+  <ItemGroup><Compile Include="$(cd "$dir" && pwd)/$wl.cs" /></ItemGroup>
+</Project>
+CSPROJ
+      if ! "$DOTNET" build "$proj/$wl.csproj" -c Release -o "$proj/out" -nodeReuse:false \
+          -p:UseSharedCompilation=false -v:q >"$TMPDIR/build.log" 2>&1; then
+        echo "BUILD_FAIL $wl/$lang:" >&2; sed 's/^/    /' "$TMPDIR/build.log" >&2
+        CELL="BUILD_FAIL"; return 0
+      fi
+      cmd=("$proj/out/$wl") ;;
+    nim)
+      # shellcheck disable=SC2086  # NIM_FLAGS is a word-split flag list
+      if ! "$NIM" c $NIM_FLAGS --hints:off --nimcache:"$TMPDIR/nimcache_$wl" -o:"$bin" "$src" \
           >"$TMPDIR/build.log" 2>&1; then
         echo "BUILD_FAIL $wl/$lang:" >&2; sed 's/^/    /' "$TMPDIR/build.log" >&2
         CELL="BUILD_FAIL"; return 0
@@ -273,18 +351,15 @@ result_file="$OUTDIR/$LABEL.txt"
   echo "# cells:    min wall-clock ms (lower=faster); -- = skipped/absent, BUILD_FAIL, MISMATCH = wrong answer"
 } > "$result_file"
 
-# Column headers (always all five languages).
-hdr_fmt='%-12s %10s %10s %10s %10s %10s\n'
+# Column headers (always all eight languages).
+hdr_fmt='%-12s %10s %10s %10s %10s %10s %10s %10s %10s\n'
 {
-  printf "$hdr_fmt" "workload" "lin" "rust" "go" "python" "node"
-  printf "$hdr_fmt" "------------" "----------" "----------" "----------" "----------" "----------"
+  printf "$hdr_fmt" "workload" "lin" "rust" "go" "java" "csharp" "nim" "python" "node"
+  printf "$hdr_fmt" "------------" "----------" "----------" "----------" "----------" "----------" "----------" "----------" "----------"
   for wl in "${RAN_WORKLOADS[@]}"; do
-    printf "$hdr_fmt" "$wl" \
-      "${TABLE["$wl,lin"]:---}" \
-      "${TABLE["$wl,rs"]:---}" \
-      "${TABLE["$wl,go"]:---}" \
-      "${TABLE["$wl,py"]:---}" \
-      "${TABLE["$wl,js"]:---}"
+    row=()
+    for l in "${ALL_LANGS[@]}"; do row+=("${TABLE["$wl,$l"]:---}"); done
+    printf "$hdr_fmt" "$wl" "${row[@]}"
   done
 } | tee -a "$result_file" >&2
 
