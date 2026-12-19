@@ -415,6 +415,34 @@ impl Walker<'_> {
         }
     }
 
+    /// Bind the names a pattern introduces when it matches `k`, a view of an array or map. A name
+    /// bound to the whole value is the same view; an element is read as the view's element; the
+    /// `...rest` of an array pattern is a new array.
+    fn bind_view_pattern(&mut self, pat: &TypedPattern, k: &Kind) {
+        match pat {
+            TypedPattern::Binding(slot, _, _) => {
+                self.may_alias.insert(*slot);
+                self.env.insert(*slot, k.clone());
+            }
+            TypedPattern::Array { elements, rest, .. } => {
+                for e in elements {
+                    let ety = match e {
+                        TypedPattern::Binding(_, t, _) => t.clone(),
+                        _ => Type::Null,
+                    };
+                    let ek = self.project(k.clone(), None, &ety);
+                    self.bind_view_pattern(e, &ek);
+                }
+                self.may_alias.extend(rest.iter().copied());
+            }
+            TypedPattern::Object { .. } => {
+                self.opaque = true;
+                self.escaped = true;
+            }
+            _ => {}
+        }
+    }
+
     /// A looser view of an array or map handed to a function that is not a library function: the
     /// function's own verdict at the argument's real type decides, and one that cannot be looked
     /// into is assumed to write and keep it.
@@ -621,6 +649,10 @@ impl Walker<'_> {
                             }
                         }
                         Kind::Plain => {}
+                        Kind::View(Type::Array(_) | Type::Map { .. }, _, _) => match &arm.pattern {
+                            TypedMatchPattern::Is(p) | TypedMatchPattern::Has(p) => self.bind_view_pattern(p, &ks),
+                            TypedMatchPattern::Else => {}
+                        },
                         other => {
                             if contains_view(other) {
                                 self.opaque = true;
@@ -755,6 +787,9 @@ impl Walker<'_> {
                     Kind::Exact => {
                         self.env.insert(*slot, Kind::Exact);
                     }
+                    view @ Kind::View(Type::Array(_) | Type::Map { .. }, _, _) => {
+                        self.env.insert(*slot, view);
+                    }
                     Kind::Plain => {}
                     other => {
                         if contains_view(&other) {
@@ -790,10 +825,6 @@ impl Walker<'_> {
                     }
                 }
                 self.may_alias.extend(rest.iter().map(|(slot, _)| *slot));
-                if rest.is_some() && contains_view(&k) {
-                    self.escaped = true;
-                    self.opaque = true;
-                }
             }
             TypedStmt::Expr(e) => {
                 let k = self.eval(e);

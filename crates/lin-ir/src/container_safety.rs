@@ -5,8 +5,8 @@
 //! `Int32` into the caller's `String[]`. The checker therefore accepts such a view only as a call
 //! argument (`compat::ViewAllowance`); this pass then looks at what the callee does with it:
 //!
-//! - a library function that only reads (everything in `std/` except `push`, `set`,
-//!   `shuffleInPlace`) is fine;
+//! - a library function that only reads (everything in `std/` except the mutators `push`, `set`,
+//!   `shuffleInPlace` and the functions that keep or return their argument) is fine;
 //! - a function whose body is known is judged by `anon_safety` at the caller's type: it must not
 //!   write an element, pass the array to something that writes, or keep or return it;
 //! - a function that cannot be looked into (a function-typed parameter, a record field) is refused,
@@ -23,6 +23,13 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 const MUTATORS: &[&str] = &["push", "set", "shuffleInPlace"];
+
+/// Library functions that keep their argument or hand it back, so a looser view passed to them
+/// stays reachable.
+const RETAINERS: &[&str] = &[
+    "shared", "frozen", "send", "emit", "request", "message", "repeat", "unwrapOr", "expect", "iterOf", "cycle", "iter",
+    "emitter", "bus", "on", "once", "worker", "toBe", "withFixture",
+];
 
 const MAIN: &str = "";
 
@@ -253,7 +260,9 @@ impl<'a> Pass<'a> {
     fn classify(&self, key: &str, func: &TypedExpr) -> Callee {
         match self.resolve(key, func) {
             Res::Std(name) => {
-                if MUTATORS.contains(&name.as_str()) {
+                if RETAINERS.contains(&name.as_str()) {
+                    Callee::Unknown
+                } else if MUTATORS.contains(&name.as_str()) {
                     Callee::Mutating(name)
                 } else {
                     Callee::ReadOnly
