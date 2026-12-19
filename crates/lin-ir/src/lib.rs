@@ -1,5 +1,6 @@
 pub mod anon_safety;
 pub mod container_safety;
+pub mod stdlib_effects;
 pub mod array_form;
 pub mod bounds_elide;
 pub mod box_shell;

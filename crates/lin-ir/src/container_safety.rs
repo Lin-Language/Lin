@@ -5,8 +5,9 @@
 //! `Int32` into the caller's `String[]`. The checker therefore accepts such a view only as a call
 //! argument (`compat::ViewAllowance`); this pass then looks at what the callee does with it:
 //!
-//! - a library function that only reads (everything in `std/` except the mutators `push`, `set`,
-//!   `shuffleInPlace` and the functions that keep or return their argument) is fine;
+//! - a library function is looked up in `stdlib_effects` (by module and name): one that only reads the
+//!   argument is fine, one that writes or keeps it is not, and one that is not listed is treated as
+//!   one that may write;
 //! - a function whose body is known is judged by `anon_safety` at the caller's type: it must not
 //!   write an element, pass the array to something that writes, or keep or return it;
 //! - a function that cannot be looked into (a function-typed parameter, a record field) is refused,
@@ -21,15 +22,6 @@ use lin_common::Diagnostic;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-
-const MUTATORS: &[&str] = &["push", "set", "shuffleInPlace"];
-
-/// Library functions that keep their argument or hand it back, so a looser view passed to them
-/// stays reachable.
-const RETAINERS: &[&str] = &[
-    "shared", "frozen", "send", "emit", "request", "message", "repeat", "unwrapOr", "expect", "iterOf", "cycle", "iter",
-    "emitter", "bus", "on", "once", "worker", "toBe", "withFixture",
-];
 
 const MAIN: &str = "";
 
@@ -184,8 +176,8 @@ fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
 }
 
 enum Res<'a> {
-    /// A library function, by name.
-    Std(String),
+    /// A library function: module path and name.
+    Std(String, String),
     /// A function whose body is known, in the module with this key.
     Def { name: String, func: &'a TypedExpr, module: String },
     Unknown,
@@ -236,7 +228,7 @@ impl<'a> Pass<'a> {
         }
         let Some((path, name)) = ix.imports.get(&slot) else { return Res::Unknown };
         if path.starts_with("std/") {
-            return Res::Std(name.clone());
+            return Res::Std(path.clone(), name.clone());
         }
         let Some(m) = self.imports.get(path) else { return Res::Unknown };
         let want = ty.erase_lambda_sets();
@@ -259,15 +251,7 @@ impl<'a> Pass<'a> {
 
     fn classify(&self, key: &str, func: &TypedExpr) -> Callee {
         match self.resolve(key, func) {
-            Res::Std(name) => {
-                if RETAINERS.contains(&name.as_str()) {
-                    Callee::Unknown
-                } else if MUTATORS.contains(&name.as_str()) {
-                    Callee::Mutating(name)
-                } else {
-                    Callee::ReadOnly
-                }
-            }
+            Res::Std(path, name) => crate::stdlib_effects::callee(&path, &name),
             Res::Def { .. } => Callee::Anon,
             Res::Unknown => Callee::Unknown,
         }
@@ -343,22 +327,21 @@ impl<'a> Pass<'a> {
         let who = raw.as_ref().map_or_else(|| "this value".to_string(), |n| format!("`{}`", n));
         let copy_of = raw.unwrap_or_else(|| "value".to_string());
         let callee = match self.resolve(key, func) {
-            Res::Def { name, .. } | Res::Std(name) => format!("'{}'", name),
+            Res::Def { name, .. } | Res::Std(_, name) => format!("'{}'", name),
             Res::Unknown => "this function".to_string(),
         };
         let span = inner.span();
         let verdict = match self.resolve(key, func) {
-            Res::Std(name) => {
-                if MUTATORS.contains(&name.as_str()) && (idx == 0 || name == "shuffleInPlace") {
-                    Some(Verdict::Reject(crate::anon_safety::Reject {
-                        param: String::new(),
-                        reason: RejectReason::Passed { callee: name, path: String::new(), declared: declared.clone(), caller: real.clone() },
-                        span,
-                    }))
-                } else {
-                    Some(Verdict::Share)
-                }
-            }
+            Res::Std(path, name) => match crate::stdlib_effects::lookup(&path, &name) {
+                None => None,
+                Some((writes, _)) if writes.contains(&idx) => Some(Verdict::Reject(crate::anon_safety::Reject {
+                    param: String::new(),
+                    reason: RejectReason::Passed { callee: name, path: String::new(), declared: declared.clone(), caller: real.clone() },
+                    span,
+                })),
+                Some((_, keeps)) if keeps.contains(&idx) => Some(Verdict::Copy),
+                Some(_) => Some(Verdict::Share),
+            },
             Res::Def { func: def, module, .. } => {
                 self.depth.set(0);
                 self.judge_def(&module, def, idx, &real)
@@ -397,10 +380,23 @@ impl<'a> Pass<'a> {
                 span,
                 format!("{}, but {} keeps or returns its `{}` parameter, so a later write through it could reach {}", held, callee, shown(&declared), who),
             ),
-            None => Diagnostic::error(
-                span,
-                format!("{}, but {} takes a `{}` and may write through it: what it does with the argument cannot be seen", held, callee, shown(&declared)),
-            ),
+            None => {
+                let d = Diagnostic::error(
+                    span,
+                    format!(
+                        "{}, but {} is not a function this compiler can see into (a function parameter, a record field, an array element or a library function it does not know), so it might write a value {} cannot hold through its `{}` parameter",
+                        held, callee, who, shown(&declared)
+                    ),
+                );
+                out.push(d.with_help(format!(
+                    "give the function's parameter the exact type `{real}` (here `{real}` rather than `{decl}`), or pass a copy typed `{decl}` (`val copy: {decl} = {spread}`; writes then reach the copy, not {who})",
+                    real = shown(&real),
+                    decl = shown(&declared),
+                    spread = if matches!(declared, Type::Map { .. }) { format!("{{ ...{} }}", copy_of) } else { format!("[...{}]", copy_of) },
+                    who = who,
+                )));
+                return;
+            }
         };
         out.push(diag.with_help(copy_help));
     }

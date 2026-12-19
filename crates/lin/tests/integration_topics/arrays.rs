@@ -4798,7 +4798,7 @@ fn test_view_passed_to_function_that_cannot_be_seen_is_refused() {
     );
     assert_view_refused(
         "val fs = { \"add\": (xs: (Int32 | String)[]): Null => push(xs, 1) }\nval names: String[] = [\"a\"]\nfs[\"add\"](names)\n",
-        &["`names` is a String[]", "cannot be seen"],
+        &["`names` is a String[]", "can see into", "exact type `String[]`"],
     );
     assert_view_refused(
         "val add = (xs: (Int32 | String)[]): Null => push(xs, 1)\nval g = [add]\nval names: String[] = [\"a\"]\ng[0](names)\n",
@@ -4922,4 +4922,20 @@ print(copy)
 "#,
     );
     assert_eq!(run(&src), vec![r#"["a"]"#, r#"["a", 42]"#]);
+}
+
+#[test]
+fn test_view_a_user_function_named_like_a_library_writer_is_not_the_library_one() {
+    let src = view_source(
+        "val push = (xs: (Int32 | String)[], x: Int32): Int32 => length(xs) + x\nval names: String[] = [\"a\"]\nprint(push(names, 1))\n",
+    );
+    assert_eq!(run(&src), vec!["2"]);
+}
+
+#[test]
+fn test_view_passed_to_a_library_function_that_keeps_it_is_refused() {
+    assert_view_refused(
+        "import { shared } from \"std/async\"\nval keep = (xs: (Int32 | String)[]) => shared(xs)\nval names: String[] = [\"a\"]\nkeep(names)\n",
+        &["`names` is a String[]"],
+    );
 }

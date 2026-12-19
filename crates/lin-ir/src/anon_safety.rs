@@ -29,8 +29,9 @@ pub enum Callee {
     ReadOnly,
     /// A function with an anonymous record parameter: it is judged on its own at the layout it receives.
     Anon,
-    /// Writes through its argument; the name is for diagnostics.
-    Mutating(String),
+    /// A library function that writes through the arguments at `writes` and keeps or returns those at
+    /// `keeps`; it only reads the rest. The name is for diagnostics.
+    Library { name: String, writes: &'static [usize], keeps: &'static [usize] },
     /// Not known.
     Unknown,
 }
@@ -282,14 +283,6 @@ fn is_fresh_literal(e: &TypedExpr) -> bool {
         TypedExpr::MakeObject { .. } | TypedExpr::MakeArray { .. } => true,
         TypedExpr::Coerce { expr, .. } => is_fresh_literal(expr),
         _ => false,
-    }
-}
-
-/// Whether the library function `name` writes through its argument at position `i`.
-fn mutated_position(name: &str, i: usize) -> bool {
-    match name {
-        "push" | "set" => i == 0,
-        _ => true,
     }
 }
 
@@ -570,15 +563,17 @@ impl Walker<'_> {
                     // declares (so the callee's writes fit) or copied into it.
                     let callee = if matches!(param_tys.get(i), Some(Type::Object { .. })) { Callee::Anon } else { callee.clone() };
                     if let Kind::View(p, _, _) = &k {
-                        if is_view_container(p) && !matches!(callee, Callee::ReadOnly | Callee::Mutating(_)) {
+                        if is_view_container(p) && !matches!(callee, Callee::ReadOnly | Callee::Library { .. }) {
                             self.pass_container_view(func, i, &k, *span);
                             continue;
                         }
                     }
-                    // A library mutator writes through only some of its arguments; the others are stored.
-                    if let Callee::Mutating(name) = &callee {
-                        if !mutated_position(name, i) {
-                            self.escape(&k);
+                    // A library function writes through only some of its arguments, and keeps only some.
+                    if let Callee::Library { writes, keeps, .. } = &callee {
+                        if !writes.contains(&i) {
+                            if keeps.contains(&i) {
+                                self.escape(&k);
+                            }
                             continue;
                         }
                     }
@@ -596,7 +591,7 @@ impl Walker<'_> {
                             }
                         }
                         (Kind::Exact, _) => self.may_write = true,
-                        (Kind::View(p, l, path), Callee::Mutating(name)) => {
+                        (Kind::View(p, l, path), Callee::Library { name, .. }) => {
                             self.any_write = true;
                             if self.reject.is_none() {
                                 self.reject = Some(Reject {
