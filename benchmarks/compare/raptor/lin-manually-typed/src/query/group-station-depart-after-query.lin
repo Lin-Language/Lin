@@ -41,15 +41,17 @@ export val plan = (query: GroupStationDepartAfterQuery, origins: StopId[], desti
   val destIndices: StopIndex[] = []
   destinations.for(d =>
     val idx = stopIndexOf[d]
-    if idx != null then
+    return if idx != null then
       destIndices.push(idx)
+    else
+      null
   )
 
   // get results for every destination and flatten into a single array
   val results = query.getJourneys(originTimes, destIndices, date)
 
   // apply each filter to the results
-  query["filters"].reduce(results, (rs, f) => f.apply(rs))
+  return query["filters"].reduce(results, (rs, f) => f.apply(rs))
 
 //
 // Find journeys using the raptor object, if no results are found then increment the day and keep
@@ -67,7 +69,7 @@ val getJourneys = (query: GroupStationDepartAfterQuery, originTimes: StopTimes, 
 
     val results = query.getJourneysFromConnections(kConnections, connectionIndexes, destinations)
 
-    if results.length() > 0 || query["maxSearchDays"] <= i + 1 then
+    return if results.length() > 0 || query["maxSearchDays"] <= i + 1 then
       results
     else
       // reset the origin departure times, and increment the day by one
@@ -75,7 +77,7 @@ val getJourneys = (query: GroupStationDepartAfterQuery, originTimes: StopTimes, 
       connectionIndexes.push(kConnections)
       searchDay(i + 1)
 
-  searchDay(0)
+  return searchDay(0)
 
 //
 // Create journeys that may span multiple days by stitching together multiple kConnection results
@@ -88,7 +90,7 @@ val getJourneysFromConnections = (query: GroupStationDepartAfterQuery, kConnecti
     .flatMap(d => query["resultsFactory"](tt, kConnections, d))
 
   // reverse the previous connections and then work back through each day pre-pending journeys
-  prevConnections
+  return prevConnections
     .reverse()
     .reduce(
       initialResults,
@@ -102,11 +104,11 @@ val completeJourneys = (query: GroupStationDepartAfterQuery, results: Journey[],
   val tt = query["raptor"]["timetable"]
   val stopIndexOf = tt["stops"]["stopIds"]
   // for every result we have so far
-  results.flatMap(journeyB =>
+  return results.flatMap(journeyB =>
     // find some results to the origin of that result and merge them together
     val originStr = journeyB["legs"][0]["origin"]
     val originIdx = stopIndexOf[originStr] ?? 0u32
-    query["resultsFactory"](tt, kConnections, originIdx).map(journeyA => {
+    return query["resultsFactory"](tt, kConnections, originIdx).map(journeyA => {
       "legs": flatten([journeyA["legs"], journeyB["legs"]]),
       "departureTime": journeyA["departureTime"],
       "arrivalTime": journeyB["arrivalTime"] + 86400
@@ -129,4 +131,4 @@ val getFoundStations = (kConnections: ConnectionIndex, bestArrivals: Arrivals): 
         result[s] = if best > 86400 then best - 86400 else 1u32
     )
 
-  result
+  return result

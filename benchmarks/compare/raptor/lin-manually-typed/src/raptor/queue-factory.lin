@@ -42,15 +42,17 @@ export val getQueue = (factory: QueueFactory, markedStops: RouteIntId[]): RouteQ
       val routeId = factory["stopRoutes"][k]
       val routeIdInt = routeId.toInt32()
       val pos = factory["stopRoutePos"][k]
-      if !queueSet[routeIdInt] then
+      return if !queueSet[routeIdInt] then
         queueSet[routeIdInt] = true
         queuePos[routeIdInt] = pos
         queueOrder.push(routeId)
       else if pos < queuePos[routeIdInt] then
         queuePos[routeIdInt] = pos
+      else
+        null
     )
   )
-  {
+  return {
     "queuePos": queuePos,
     "queueSet": queueSet,
     "queueOrder": queueOrder

@@ -48,4 +48,4 @@ export val plan = (query: RangeQuery, origin: StopId, destination: StopId, date:
   val results = searchFrom(time, [])
 
   // apply each filter to the accumulated results
-  query["filters"].reduce(results, (rs, filter) => filter.apply(rs))
+  return query["filters"].reduce(results, (rs, filter) => filter.apply(rs))

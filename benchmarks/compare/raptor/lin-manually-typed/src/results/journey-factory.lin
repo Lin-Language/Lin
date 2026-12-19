@@ -16,9 +16,9 @@ import { toUInt8 } from "std/number"
 export val getResults = (tt: Timetable, kConnections: ConnectionIndex, destination: StopIndex): Journey[] =>
   val rounds = (kConnections[destination] ?? {}).keys()
 
-  rounds.map(k =>
+  return rounds.map(k =>
     val legs = getJourneyLegs(tt, kConnections, k, destination)
-    {
+    return {
       "legs": legs,
       "departureTime": getDepartureTime(legs),
       "arrivalTime": getArrivalTime(legs)
@@ -56,7 +56,7 @@ val getJourneyLegs = (tt: Timetable, kConnections: ConnectionIndex, k: UInt8, fi
 
       val stopTimes = range(start, end + 1).map(pos =>
         val sti = route.stopTimeIndexOf(t, pos.toUInt8())
-        {
+        return {
           "stop": tt["stops"]["stopNames"][tt["routes"]["routeStops"][rsBase + pos]],
           "arrivalTime": tt["trips"]["stopTimes"].arrivalTime(sti),
           "departureTime": tt["trips"]["stopTimes"].departureTime(sti),
@@ -72,7 +72,7 @@ val getJourneyLegs = (tt: Timetable, kConnections: ConnectionIndex, k: UInt8, fi
       destination = tt["routes"]["routeStops"][rsBase + start]
   )
 
-  legs.reverse()
+  return legs.reverse()
 
 //
 // The departure time is the first timetable leg's first departure, less any transfer time before it.
@@ -96,7 +96,7 @@ val getDepartureTime = (legs: AnyLeg[]): Time =>
         true
   )
 
-  result
+  return result
 
 //
 // The arrival time is the last timetable leg's final arrival, plus any transfer time after it.
@@ -120,4 +120,4 @@ val getArrivalTime = (legs: AnyLeg[]): Time =>
         true
   )
 
-  result
+  return result

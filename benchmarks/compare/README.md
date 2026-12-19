@@ -272,7 +272,8 @@ cell `MISMATCH` and adds a line to the correctness footer
    edge lists of the Rust and Go versions.
 3. **Identical sizes / iteration counts** — the fixed parameters above; each
    impl hard-codes the same numbers or reads the same graph files.
-4. **Same opt level:** Rust `rustc -O`, Go default-optimized `go build`, Lin
+4. **Same opt level:** Rust `rustc -O -C target-cpu=native` (Lin also tunes for the
+   host CPU by default), Go default-optimized `go build`, Lin
    default O2 (no `LIN_NO_OPT`). Python and Node run as-is — a documented
    asymmetry (no AOT level for interpreted/JIT runtimes).
 5. **Single-thread workloads** (dijkstra, recursion, pipeline) use no threads.

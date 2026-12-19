@@ -73,7 +73,7 @@ export type Listener<T> = (T) => Null
 // @example stop(sink)
 export val emitter = <T, S>(reduce: (T, S) => S, initial: S, sample: T): Emitter<T, S> =>
   var state = initial
-  worker(
+  return worker(
     (m: Msg<T>): S =>
       match m["kind"]
         is "drain" =>
@@ -148,7 +148,7 @@ export val on = <T>(b: Bus<T>, handler: Listener<T>): Sub =>
     "handler": handler,
     "once": false
   })
-  { "id": id }
+  return { "id": id }
 
 // Register `handler` like `on`, but auto-remove it after its first firing.
 // @param b        the bus.
@@ -162,7 +162,7 @@ export val once = <T>(b: Bus<T>, handler: Listener<T>): Sub =>
     "handler": handler,
     "once": true
   })
-  { "id": id }
+  return { "id": id }
 
 // Remove the listener identified by `sub`.
 // @param b    the bus.
@@ -171,7 +171,7 @@ export val once = <T>(b: Bus<T>, handler: Listener<T>): Sub =>
 export val off = <T>(b: Bus<T>, sub: Sub): Boolean =>
   val before = lin_length(b["entries"])
   b["entries"] = keepOthers(b["entries"], sub["id"])
-  lin_length(b["entries"]) < before
+  return lin_length(b["entries"]) < before
 
 // Synchronously invoke every listener with `value`, in registration order; `once` listeners are
 // removed after firing.
@@ -193,7 +193,7 @@ export val emit = <T>(b: Bus<T>, value: T): Int32 =>
     fired = fired + 1
   )
   b["entries"] = dropOnce(b["entries"])
-  fired
+  return fired
 
 // Count the listeners currently registered on the bus.
 // @param b  the bus.
@@ -208,13 +208,13 @@ val keepOthers = <T>(entries: Entry<T>[], id: Int32): Entry<T>[] =>
   entries.for(e =>
     if e["id"] != id then push(out, e)
   )
-  out
+  return out
 
 // A shallow copy of the entry list (for the stable-during-dispatch snapshot).
 val snapshotEntries = <T>(entries: Entry<T>[]): Entry<T>[] =>
   var out: Entry<T>[] = []
   entries.for(e => push(out, e))
-  out
+  return out
 
 // Every entry that is not a `once` (used after an emit to drop the one-shot listeners that fired;
 // a `once` present at emit time has necessarily fired, since emit fires every current listener).
@@ -223,4 +223,4 @@ val dropOnce = <T>(entries: Entry<T>[]): Entry<T>[] =>
   entries.for(e =>
     if e["once"] == false then push(out, e)
   )
-  out
+  return out

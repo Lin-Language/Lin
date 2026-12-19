@@ -48,7 +48,7 @@ import { push } from "std/array"
 
 val shouted = ["a", "b"].reduce([], (acc: String[], x) =>
   acc.push("${x}!")
-  acc
+  return acc
 )
 ```
 

@@ -173,7 +173,7 @@ export val join = (arr: String[], separator: String): String =>
 // @example replace("hello world", "world", "Lin")   // "hello Lin"
 export val replace = (s: String, pattern: String, replacement: String): String =>
   val idx = lin_string_index_of(s, pattern)
-  if idx == -1 then
+  return if idx == -1 then
     s
   else
     val before = _substring(s, 0, idx)
@@ -281,7 +281,7 @@ export val fromCodePoints = (codes: Int32[]): String =>
 // @example padStart("5", 3)         // "  5"    (pad defaults to a space)
 export val padStart = (s: String, width: Int32, pad: String = " "): String =>
   val len = _length(s)
-  if len >= width || _length(pad) == 0 then
+  return if len >= width || _length(pad) == 0 then
     s
   else
     val needed = width - len
@@ -297,7 +297,7 @@ export val padStart = (s: String, width: Int32, pad: String = " "): String =>
 // @example padEnd("hi", 5, ".")   // "hi..."
 export val padEnd = (s: String, width: Int32, pad: String = " "): String =>
   val len = _length(s)
-  if len >= width || _length(pad) == 0 then
+  return if len >= width || _length(pad) == 0 then
     s
   else
     val needed = width - len
@@ -307,7 +307,7 @@ export val padEnd = (s: String, width: Int32, pad: String = " "): String =>
 
 val _dropEdgeBlankLines = (body: String[]): String =>
   val n = lin_length(body)
-  lin_string_join_arr(
+  return lin_string_join_arr(
     body.filter((l, i) => n < 2 || !((i == 0 || i == n - 1) && lin_string_is_blank(l))),
     "\n"
   )
@@ -333,7 +333,7 @@ export val stripIndent = (s: String): String =>
       if acc < 0 || w < acc then w else acc
   )
   val cut = if indent < 0 then 0 else indent
-  _dropEdgeBlankLines(parts.map((l, i) =>
+  return _dropEdgeBlankLines(parts.map((l, i) =>
     if i == 0 then
       lin_string_trim_start(l)
     else if lin_string_is_blank(l) then
@@ -352,9 +352,9 @@ export val stripIndent = (s: String): String =>
 // @example "a\n |b\n |  c".stripMargin()   // "a\nb\n  c"
 export val stripMargin = (s: String, marker: String = "|"): String =>
   val mlen = _length(marker)
-  _dropEdgeBlankLines(lin_string_split(s, "\n").map(l =>
+  return _dropEdgeBlankLines(lin_string_split(s, "\n").map(l =>
     val t = lin_string_trim_start(l)
-    if lin_string_starts_with(t, marker) then
+    return if lin_string_starts_with(t, marker) then
       _substring(t, mlen, _length(t))
     else
       l

@@ -30,7 +30,7 @@ val s = suite("raspberry-controller integration", [
     val decoded: [Float64, Float64] = parsePacket(packet)                         // server-side decode
     val leftCmd: MotorCommand = motorCommand(decoded[0])
     val rightCmd: MotorCommand = motorCommand(decoded[1])
-    [
+    return [
       expect(afterW[0]).toBe(0.1),
       expect(afterW[1]).toBe(0.1),
       expect(packet.length()).toBe(8), // two big-endian f32
@@ -54,7 +54,7 @@ val s = suite("raspberry-controller integration", [
     val stopPkt: UInt8[] = encodePacket(stopped[0], stopped[1])
     val stopDec: [Float64, Float64] = parsePacket(stopPkt)
     val stopCmd: MotorCommand = motorCommand(stopDec[0])
-    [
+    return [
       expect(revCmd["channel"]).toBe("lpwm"), // reverse -> lpwm
       expect(revCmd["duty"]).toBe(100),
       expect(stopDec[0]).toBe(0.0),
@@ -92,7 +92,7 @@ val s = suite("raspberry-controller integration", [
     val packets = packetize(0, 0, 0x12345678, firstNal, false)
     val seqAfter = nextSequence(0, firstNal)
     val pkt: UInt8[] = packets[0]
-    [
+    return [
       expect(nals.length()).toBe(2), // SPS(7) + PPS(8), 0x41 flushes
       expect(nals[0]["nalType"]).toBe(7),
       expect(nals[1]["nalType"]).toBe(8),
@@ -121,7 +121,7 @@ val s = suite("raspberry-controller integration", [
       "link": 7
     }
     val frame = encodeTelemetry(report)
-    [
+    return [
       expect(leftCmd["channel"]).toBe("rpwm"), // left drives forward
       // every reading survives the frame, including the signed temperature
       expect(decodeTelemetry(frame)).toBe(report)

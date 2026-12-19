@@ -73,18 +73,18 @@ export val encodeTelemetry = (t: Telemetry): UInt8[] =>
     { "tag": TAG_STATUS, "bytes": [status] }
   ]
   val body = encode(fields)
-  body.concat([checksum(body)])
+  return body.concat([checksum(body)])
 
 // --- Frame parsing ---
 // Look up a decoded field's value bytes by tag (Null if the field is absent).
 val fieldFor = (fields: Field[], tag: Int32): Int32[] | Null =>
   val f = fields.find(f => f["tag"] == tag)
-  if f == null then null else f["bytes"]
+  return if f == null then null else f["bytes"]
 
 // Read a single-byte field's value (0 if the field is missing).
 val byteField = (fields: Field[], tag: Int32): Int32 =>
   val bytes = fieldFor(fields, tag)
-  match bytes
+  return match bytes
     is Null => 0
     else => bytes[0]
 
@@ -92,7 +92,7 @@ val byteField = (fields: Field[], tag: Int32): Int32 =>
 // -128..-1), so a sub-zero temperature round-trips through the unsigned wire byte.
 val signedByteField = (fields: Field[], tag: Int32): Int32 =>
   val raw = byteField(fields, tag)
-  if raw >= 128 then raw - 256 else raw
+  return if raw >= 128 then raw - 256 else raw
 
 // Reassemble a big-endian UInt16 from two value bytes at [off, off+1].
 val u16At = (bytes: Int32[], off: Int32): Int32 =>
@@ -101,7 +101,7 @@ val u16At = (bytes: Int32[], off: Int32): Int32 =>
 // Decode the [leftDuty, rightDuty] pair from tag-2's 4 value bytes.
 val motorsField = (fields: Field[]): [Int32, Int32] =>
   val bytes = fieldFor(fields, TAG_MOTORS)
-  match bytes
+  return match bytes
     is Null => [0, 0]
     else =>
       [

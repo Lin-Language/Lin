@@ -13,4 +13,4 @@ export val solve = (a: Int32, b: Int32): Int32 =>
       x = t
       true
   )
-  x
+  return x

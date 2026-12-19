@@ -24,7 +24,7 @@ val describe = (c: Rgb): String =>
 
 val close = (channel: UInt8, expected: Float64): Boolean =>
   val diff = channel - expected * 255.0
-  diff <= TOLERANCE && diff >= -TOLERANCE
+  return diff <= TOLERANCE && diff >= -TOLERANCE
 
 val isSky = (c: Rgb): Boolean =>
   close(c["r"], SKY["x"]) && close(c["g"], SKY["y"]) && close(c["b"], SKY["z"])
@@ -41,7 +41,7 @@ val coverage = (r: Renderer, wanted: (Rgb) => Boolean): Float64 =>
   val rows = r["height"] / SAMPLE_STRIDE
   val sampleAt = (i: Int32): Rgb => pixel(r, i % cols * SAMPLE_STRIDE, i / cols * SAMPLE_STRIDE)
   val hits = range(0, cols * rows).filter(i => wanted(sampleAt(i))).length()
-  toFloat64(hits) / toFloat64(cols * rows)
+  return toFloat64(hits) / toFloat64(cols * rows)
 
 val onPixel = (name: String, ok: Boolean, c: Rgb): Check => {
   "name": name,
@@ -51,7 +51,7 @@ val onPixel = (name: String, ok: Boolean, c: Rgb): Check => {
 
 val groundCheck = (r: Renderer): Check =>
   val share = coverage(r, isGround)
-  {
+  return {
     "name": "lit green ground fills much of the view",
     "ok": share > MIN_GROUND_SHARE,
     "detail": "${toFixed(share * 100.0, 1)}% of sampled pixels"
@@ -63,7 +63,7 @@ val craftCheck = (r: Renderer, g: Game): Check =>
   val width = toFloat64(r["width"])
   val height = toFloat64(r["height"])
   val screen = project(viewProjection(g, width / height), craftCentre(g), width, height)
-  if screen == null then
+  return if screen == null then
     {
       "name": name,
       "ok": false,
@@ -75,7 +75,7 @@ val craftCheck = (r: Renderer, g: Game): Check =>
 
 val lifePipCheck = (r: Renderer): Check =>
   val c = pixel(r, toInt32(lifePipX(0)), toInt32(HUD_PIP_Y))
-  onPixel(
+  return onPixel(
     "a life pip is drawn in the HUD corner",
     c["r"] > MIN_PIP_CHANNEL && c["g"] < 150,
     c
@@ -83,7 +83,7 @@ val lifePipCheck = (r: Renderer): Check =>
 
 val pointPipCheck = (r: Renderer): Check =>
   val c = pixel(r, toInt32(pointPipX(toFloat64(r["width"]), 0)), toInt32(HUD_PIP_Y))
-  onPixel(
+  return onPixel(
     "a score pip is drawn in the opposite HUD corner",
     c["r"] > MIN_PIP_CHANNEL && c["g"] > MIN_PIP_CHANNEL && c["b"] < 120,
     c
@@ -97,7 +97,7 @@ export val runChecks = (r: Renderer, g: Game): Check[] =>
     craftCheck(r, g),
     lifePipCheck(r)
   ]
-  if g["score"] % HUD_SCORE_PIPS > 0 then
+  return if g["score"] % HUD_SCORE_PIPS > 0 then
     checks.append(pointPipCheck(r))
   else
     checks

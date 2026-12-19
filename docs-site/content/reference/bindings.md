@@ -56,10 +56,10 @@ type Counter = { "inc": (() => Int32), "get": (() => Int32) }
 
 val makeCounter = (): Counter =>
   var count = 0
-  {
+  return {
     "inc": () =>
       count = count + 1
-      count,
+      return count,
     "get": () => count
   }
 ```
@@ -89,7 +89,7 @@ type Person = { "name": String, "age": Int32 }
 
 val describe = (person: Person): String =>
   val { name, age } = person
-  "${name} is ${age}"
+  return "${name} is ${age}"
 ```
 
 A bare name (`name`) is shorthand for the quoted key with the same local name — `{ name }` means `{ "name": name }`. (This shorthand applies only to *patterns*; object **literals** always require quoted keys.) To bind a field to a different local name, write the explicit form:
@@ -97,7 +97,7 @@ A bare name (`name`) is shorthand for the quoted key with the same local name �
 ```lin
 val displayNameOf = (person: Person): String =>
   val { "name": displayName } = person
-  displayName
+  return displayName
 ```
 
 ### Array destructuring
@@ -105,7 +105,7 @@ val displayNameOf = (person: Person): String =>
 ```lin
 val labelOf = (pair: [String, Int32]): String =>
   val [first, second] = pair
-  "${first}=${second}"
+  return "${first}=${second}"
 ```
 
 ### Rest with `...`
@@ -115,7 +115,7 @@ An array pattern may end in a rest binding that captures the remaining elements 
 ```lin
 val tailOf = (xs: Int32[]): Int32[] =>
   val [head, ...rest] = xs
-  rest
+  return rest
 ```
 
 An object pattern may end in an object rest that captures the remaining fields:
@@ -123,7 +123,7 @@ An object pattern may end in an object rest that captures the remaining fields:
 ```lin
 val withoutName = (person: Person): String =>
   val { name, ...remaining } = person
-  "${name}: ${remaining["age"]}"
+  return "${name}: ${remaining["age"]}"
 ```
 
 Destructuring patterns also nest — an object pattern may contain a nested object or array pattern, to any depth.
@@ -134,7 +134,7 @@ Destructuring patterns also nest — an object pattern may contain a nested obje
 
 Bindings are **lexically scoped** to the block in which they appear. A binding introduced inside a function body, an `if`/`match` branch, or a lambda is visible only from its point of declaration to the end of that block, and is not visible outside it.
 
-A block evaluates to its final expression, and earlier `val`/`var` bindings in the block are visible to the expressions that follow them.
+A block in expression position (an initialiser, an `if` branch, a `match` arm) evaluates to its final expression, and earlier `val`/`var` bindings in the block are visible to the expressions that follow them. A function body of several statements returns through `return` instead (see [Functions](functions.html)).
 
 ### Module-level bindings
 
@@ -162,7 +162,7 @@ The prohibition applies to every inner binding site:
 val x = 1
 val f = (): Int32 =>
   val x = 2   // Error: `x` shadows a binding from an enclosing scope
-  x
+  return x
 ```
 
 The compiler points at both the inner (rejected) binding and the outer one it shadows, and suggests renaming the inner binding. The outer/imported binding is **never** the thing you change.
@@ -177,7 +177,7 @@ Three things are **not** shadowing and remain legal:
 val sameScopeOk = (): Int32 =>
   val x = 1
   val x = x + 1   // OK — same scope, sequential rebinding
-  x
+  return x
 ```
 
 **2. Sibling-scope reuse.** Two adjacent lambdas each open a fresh scope at the *same* nesting depth, so neither shadows the other. This is why the ubiquitous chained-combinator idiom — the same parameter name in adjacent lambdas — is fine:

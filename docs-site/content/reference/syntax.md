@@ -18,21 +18,21 @@ val x = 1 // This is also a comment
 
 ## Significant indentation
 
-Indentation defines blocks. A block is introduced when a construct's body is written on indented continuation lines, and it ends when the indentation returns to the enclosing level. A block evaluates to its **final expression** — Lin is expression-based, so there is no `return` (see [Statement vs expression orientation](#statement-vs-expression-orientation)).
+Indentation defines blocks. A block is introduced when a construct's body is written on indented continuation lines, and it ends when the indentation returns to the enclosing level. A block in expression position evaluates to its **final expression**; a function body of several statements returns a value with `return`, exactly like a JavaScript arrow function with a `{ … }` body (see [Statement vs expression orientation](#statement-vs-expression-orientation)).
 
-A single-expression function body may sit on the next line, indented one level:
+A single-expression function body is returned implicitly, whether it is written on the `=>` line or on its own indented lines:
 
 ```lin
 val add = (a: Int32, b: Int32): Int32 =>
   a + b
 ```
 
-A multi-statement block lists its bindings, then ends with the expression it evaluates to:
+A body of several statements lists its bindings, then `return`s the value it computes:
 
 ```lin
 val calculate = (n: Int32): Int32 =>
   val doubled = n * 2
-  doubled + 1
+  return doubled + 1
 ```
 
 `if`/`then`/`else` and `match` follow the same rule. `then` appears on the condition line; each branch is an indented block; `else` returns to the `if`'s indentation:
@@ -203,10 +203,10 @@ Lin is **expression-based**. Nearly every construct produces a value:
 
 - `if`/`then`/`else` is an expression — its value is the chosen branch.
 - `match` is an expression — its value is the matched arm.
-- A block evaluates to its final expression.
+- A block in expression position evaluates to its final expression.
 - An assignment (`count = count + 1`, `m[k] = v`) evaluates to the assigned value.
 
-There is no `return` keyword and no statement-level control flow: there are no `for`/`while`/`switch` keywords. Iteration is done with ordinary functions (`map`, `filter`, `reduce`, `for`, `range`, `while`) applied through the dot — see the standard-library iteration docs. The forms that *are* statements are the declarations: `val`, `var`, `type`, `import`, `export`, and the test-only `replace`.
+`return` is the one statement that leaves a function: a single-expression body returns its expression implicitly, and a multi-statement body returns only through `return` (falling off the end returns `Null`). There is no other statement-level control flow: there are no `for`/`while`/`switch` keywords. Iteration is done with ordinary functions (`map`, `filter`, `reduce`, `for`, `range`, `while`) applied through the dot — see the standard-library iteration docs. The forms that *are* statements are the declarations: `val`, `var`, `type`, `import`, `export`, and the test-only `replace`.
 
 ## Identifiers and naming
 

@@ -55,7 +55,7 @@ export val reconstructPath = (prev: { String: String }, source: String, target: 
     var current = target
     while(() =>
       val p = prev[current]
-      match p
+      return match p
         is String when current != source =>
           path.push(p)
           current = p
@@ -106,7 +106,7 @@ export val dijkstra = (adj: { String: Neighbor[] }, source: String, allNodes: St
   dist[source] = 0
   val pq = [{ "node": source, "dist": 0 }]
   processQueue(pq, adj, dist, prev, visited)
-  { "dist": dist, "prev": prev }
+  return { "dist": dist, "prev": prev }
 
 // --- the public solve entry point -----------------------------------------
 // Read `graphPath`, run Dijkstra from `from`, and resolve the route to `to`.
@@ -114,7 +114,7 @@ export val dijkstra = (adj: { String: Neighbor[] }, source: String, allNodes: St
 // before it feeds the `buildAdj`/`dijkstra` pipeline.
 export val solve = (graphPath: String, from: String, to: String): SolveResult =>
   val graphData = readJson(graphPath)
-  match graphData
+  return match graphData
     is Error =>
       { "type": "error", "message": graphData["message"] }
     else =>

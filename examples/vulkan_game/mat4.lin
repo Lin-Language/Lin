@@ -53,7 +53,7 @@ export val uniformScaling = (k: Float64): Mat4 =>
 export val rotationY = (a: Float64): Mat4 =>
   val c = cos(a)
   val s = sin(a)
-  matrix(
+  return matrix(
     [c, 0.0, s, 0.0],
     [0.0, 1.0, 0.0, 0.0],
     [-s, 0.0, c, 0.0],
@@ -65,7 +65,7 @@ export val lookAt = (eye: Vec3, target: Vec3, up: Vec3): Mat4 =>
   val f = normalize(sub(target, eye))
   val s = normalize(cross(f, up))
   val u = cross(s, f)
-  matrix(
+  return matrix(
     [s["x"], s["y"], s["z"], -dot(s, eye)],
     [u["x"], u["y"], u["z"], -dot(u, eye)],
     [-f["x"], -f["y"], -f["z"], dot(f, eye)],
@@ -75,7 +75,7 @@ export val lookAt = (eye: Vec3, target: Vec3, up: Vec3): Mat4 =>
 // Perspective projection for Vulkan clip space (y down, z in 0..1).
 export val perspective = (fovY: Float64, aspect: Float64, near: Float64, far: Float64): Mat4 =>
   val t = 1.0 / tan(fovY / 2.0)
-  matrix(
+  return matrix(
     [t / aspect, 0.0, 0.0, 0.0],
     [0.0, -t, 0.0, 0.0],
     [0.0, 0.0, far / (near - far), (near * far) / (near - far)],
@@ -102,7 +102,7 @@ val transformRow = (m: Mat4, r: Int64, p: Vec3): Float64 =>
 // screen; Null when the point is behind the camera.
 export val project = (viewProj: Mat4, p: Vec3, w: Float64, h: Float64): Screen | Null =>
   val clipW = transformRow(viewProj, 3, p)
-  if clipW <= 0.0 then
+  return if clipW <= 0.0 then
     null
   else
     {

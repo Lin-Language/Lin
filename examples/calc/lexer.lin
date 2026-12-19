@@ -42,7 +42,7 @@ val numberEnd = (src: String, start: Int32): Int32 =>
 // and returns the index of the next unread character.
 val lexAt = (src: String, i: Int32, tokens: Token[]): Int32 =>
   val c = src.charCode(i)
-  if isSpace(c) then
+  return if isSpace(c) then
     i + 1
   else if isDigit(c) then
     val end = numberEnd(src, i)
@@ -70,4 +70,4 @@ export val tokenize = (src: String): Token[] =>
     else
       false
   )
-  tokens
+  return tokens

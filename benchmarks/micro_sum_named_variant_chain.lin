@@ -15,7 +15,7 @@ val mk = (i: Int32, a: L): Node => {
 val build = (n: Int32): Int32 =>
   var acc: L = { "k": "leaf" }
   range(0, n).for(i => acc = mk(i, acc))
-  match acc
+  return match acc
     is Node => acc["v"]
     else => 0
 var total: Int32 = 0

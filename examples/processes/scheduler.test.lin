@@ -67,7 +67,7 @@ val s = suite("scheduler", [
       task("b", "ok"),
       task("c", "ok")
     ])
-    [
+    return [
       expect(rep["results"].length()).toBe(3),
       expect(rep["completed"]).toBe(3),
       expect(rep["results"][0]["outcome"]).toBe("pass")
@@ -76,14 +76,14 @@ val s = suite("scheduler", [
 
   test("runWithTimeout succeeds when the step beats its deadline", () =>
     val r = runWithTimeout(task("fast", "ok"), 5000)
-    [
+    return [
       expect(r.isOk()).toBe(true)
     ]
   ),
 
   test("runWithTimeout fails with a reason when the deadline is missed", () =>
     val r = runWithTimeout(task("slow", "slow"), 5)
-    [
+    return [
       expect(r.isOk()).toBe(false),
       expect(r["error"]).toBe("timed out after 5ms")
     ]
@@ -91,14 +91,14 @@ val s = suite("scheduler", [
 
   test("runWithRetry recovers a flaky step within the attempt budget", () =>
     val r = runWithRetry(task("flaky", "flaky"), 5)
-    [
+    return [
       expect(r.isOk()).toBe(true)
     ]
   ),
 
   test("runWithRetry gives up after exhausting its attempts", () =>
     val r = runWithRetry(task("boom", "boom"), 3)
-    [
+    return [
       expect(r.isOk()).toBe(false),
       expect(r["error"]).toBe("gave up after 3 attempt(s)")
     ]
@@ -112,7 +112,7 @@ val s = suite("scheduler", [
       ],
       2
     )
-    [
+    return [
       expect(results.length()).toBe(2),
       expect(results[0]["name"]).toBe("a"),
       expect(results[1]["outcome"]).toBe("pass")
@@ -121,7 +121,7 @@ val s = suite("scheduler", [
 
   test("runThen runs the dependent step only after the first succeeds", () =>
     val r = runThen(task("build", "ok"), task("deploy", "ok"), 5000)
-    [
+    return [
       expect(r.isOk()).toBe(true),
       expect(r["value"]["name"]).toBe("deploy")
     ]
@@ -129,7 +129,7 @@ val s = suite("scheduler", [
 
   test("runThen short-circuits: a first-step timeout skips the second", () =>
     val r = runThen(task("build", "slow"), task("deploy", "ok"), 5)
-    [
+    return [
       expect(r.isOk()).toBe(false)
     ]
   )

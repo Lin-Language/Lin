@@ -29,7 +29,7 @@ val make = (d: Int32): Tree =>
 val check = (t: Tree): Int64 =>
   val l = t["l"]
   val r = t["r"]
-  if l == null then
+  return if l == null then
     1i64
   else if r == null then
     1i64

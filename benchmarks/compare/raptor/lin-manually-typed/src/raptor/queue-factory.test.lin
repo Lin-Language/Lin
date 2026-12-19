@@ -19,7 +19,7 @@ val makeStopRoutes = (): [UInt32[], UInt32[], UInt8[]] =>
   val sr: UInt32[] = [routeA, routeB, routeB, routeC]
   val srb: UInt32[] = [0u32, 2u32, 4u32]
   val srp: UInt8[] = [1u8, 2u8, 1u8, 1u8]
-  [sr, srb, srp]
+  return [sr, srb, srp]
 
 val s = suite("raptor/queue-factory", [
   // RouteB's stopB position (1) is earlier than stopA position (2), so enqueues at position 1
@@ -27,7 +27,7 @@ val s = suite("raptor/queue-factory", [
     val [sr, srb, srp] = makeStopRoutes()
     val factory = createQueueFactory(sr, srb, srp, 3)
     val actual = factory.getQueue([stopA, stopB])
-    [
+    return [
       expect(actual["queuePos"][routeA.toInt32()]).toBe(1u8),
       expect(actual["queuePos"][routeB.toInt32()]).toBe(1u8),
       expect(actual["queuePos"][routeC.toInt32()]).toBe(1u8)
@@ -43,7 +43,7 @@ val s = suite("raptor/queue-factory", [
     val srp: UInt8[] = [1u8, 1u8, 2u8, 1u8]
     val factory = createQueueFactory(sr, srb, srp, 3)
     val actual = factory.getQueue([stopB, stopA])
-    [
+    return [
       expect(actual["queuePos"][routeA.toInt32()]).toBe(1u8),
       expect(actual["queuePos"][routeB.toInt32()]).toBe(1u8),
       expect(actual["queuePos"][routeC.toInt32()]).toBe(1u8)

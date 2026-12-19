@@ -17,7 +17,7 @@ val words = [
 // A `{ String: Int32 }` frequency map built from an empty `{}` seed.
 val freq = words.reduce({}, (acc: { String: Int32 }, w) =>
   acc[w] = (acc[w] ?? 0) + 1
-  acc
+  return acc
 )
 print(freq)
 
@@ -26,13 +26,13 @@ val base: Int64 = 5000000000
 // A flat scalar `Int64[]` built from an empty `[]` seed.
 val lengths = words.reduce([], (acc: Int64[], w) =>
   acc.push(base + w.length)
-  acc
+  return acc
 )
 print(lengths)
 
 // A `String[]` built from an empty `[]` seed.
 val shouted = words.reduce([], (acc: String[], w) =>
   acc.push("${w}!")
-  acc
+  return acc
 )
 print(shouted)

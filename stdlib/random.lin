@@ -68,13 +68,13 @@ val splitmix64 = (acc: UInt64): Mix =>
   var z = a
   z = (z ^ (z >> 30)) * -4658895280553007687u64 // 0xBF58476D1CE4E5B9
   z = (z ^ (z >> 27)) * -7723592293110705685u64 // 0x94D049BB133111EB
-  { "out": z ^ (z >> 31), "acc": a }
+  return { "out": z ^ (z >> 31), "acc": a }
 
 // Rotate a 32-bit value right by `rot` (0..31). `& 31` makes the zero-rotation case well defined
 // (a 32-bit shift would be undefined); both halves are masked back to 32 bits.
 val rotr32 = (x: UInt64, rot: UInt64): UInt64 =>
   val r = rot & 31u64
-  ((x >> r) | x << ((32u64 - r) & 31u64)) & LOW32
+  return ((x >> r) | x << ((32u64 - r) & 31u64)) & LOW32
 
 // Advance the generator one step and produce a 32-bit output (held in the low bits of a UInt64).
 // The two record fields below are written as fully INLINE expressions over `r["state"]`
@@ -105,7 +105,7 @@ export val seed = (n: UInt64): Rng =>
   // PCG standard seeding: state←0, step, += initstate, step again to a usable state.
   val s1 = step({ "state": 0u64, "inc": inc })
   val s2 = step({ "state": s1["rng"]["state"] + initstate, "inc": inc })
-  s2["rng"]
+  return s2["rng"]
 
 // Build a generator seeded from operating-system entropy. Non-reproducible by design (each call
 // produces an independent stream). Use this for "different numbers each run"; use `seed(n)` to
@@ -121,7 +121,7 @@ export val fromEntropy = (): Rng =>
 //          `rng` is the advanced generator to thread onward.
 export val nextInt = (r: Rng): IntDraw =>
   val s = step(r)
-  { "value": toI32(s["value"]), "rng": s["rng"] }
+  return { "value": toI32(s["value"]), "rng": s["rng"] }
 
 // Draw a uniform `Float64` in `[0, 1)`. Has 32 bits of resolution (sufficient for sampling/jitter;
 // not a full-mantissa double).
@@ -130,7 +130,7 @@ export val nextInt = (r: Rng): IntDraw =>
 export val float = (r: Rng): FloatDraw =>
   // Top 32 output bits divided by 2^32.
   val s = step(r)
-  { "value": u32ToFloat(s["value"]), "rng": s["rng"] }
+  return { "value": u32ToFloat(s["value"]), "rng": s["rng"] }
 
 // Draw a uniform integer in the half-open range `[lo, hi)` (like `range(lo, hi)`). Uses modulo
 // reduction — negligible bias for the small ranges typical of dice/indices/sampling, but not a
@@ -144,14 +144,14 @@ export val randInt = (r: Rng, lo: Int32, hi: Int32): IntDraw =>
   val s = step(r)
   val span = hi - lo
   val v = if span <= 0 then lo else lo + toI32(s["value"] % toU64(span))
-  { "value": v, "rng": s["rng"] }
+  return { "value": v, "rng": s["rng"] }
 
 // Draw a uniform `Boolean` (a coin flip).
 // @param r  the generator state.
 // @returns a `BoolDraw` with the flip and the advanced `rng`.
 export val boolean = (r: Rng): BoolDraw =>
   val s = step(r)
-  { "value": (s["value"] & 1u64) == 1u64, "rng": s["rng"] }
+  return { "value": (s["value"] & 1u64) == 1u64, "rng": s["rng"] }
 
 // Choose one element of `xs` uniformly.
 // @param r   the generator state.
@@ -160,7 +160,7 @@ export val boolean = (r: Rng): BoolDraw =>
 //          case `rng` is returned unadvanced — no draw is consumed).
 export val choice = <T>(r: Rng, xs: T[]): Draw<T | Null> =>
   val n = length(xs)
-  if n <= 0 then
+  return if n <= 0 then
     { "value": null, "rng": r }
   else
     val d = randInt(r, 0, n)
@@ -174,7 +174,7 @@ export val choice = <T>(r: Rng, xs: T[]): Draw<T | Null> =>
 export val shuffle = <T>(r: Rng, xs: T[]): Draw<T[]> =>
   val out = copyOf(xs)
   val rng = shuffleInto(r, out)
-  { "value": out, "rng": rng }
+  return { "value": out, "rng": rng }
 
 // Shuffle `xs` in place (Fisher–Yates), mutating the given array. Use when you own `xs` and want to
 // avoid the copy `shuffle` makes.
@@ -206,7 +206,7 @@ export val sample = <T>(r: Rng, xs: T[], k: Int32): Draw<T[]> =>
     pool[j] = tmp
     i = i + 1
   )
-  { "value": slice(pool, 0, take), "rng": rng }
+  return { "value": slice(pool, 0, take), "rng": rng }
 
 // ── Global convenience API ───────────────────────────────────────────────────────────────────
 // A single module-level generator, seeded from OS entropy when the module loads. These functions
@@ -227,7 +227,7 @@ export val reseed = (n: UInt64): Null =>
 export val next = (): Int32 =>
   val d = nextInt(g)
   g = d["rng"]
-  d["value"]
+  return d["value"]
 
 // Draw a uniform integer in `[lo, hi)` from the global generator.
 // @param lo  the inclusive lower bound.
@@ -236,21 +236,21 @@ export val next = (): Int32 =>
 export val int = (lo: Int32, hi: Int32): Int32 =>
   val d = randInt(g, lo, hi)
   g = d["rng"]
-  d["value"]
+  return d["value"]
 
 // Draw a uniform `Float64` in `[0, 1)` from the global generator.
 // @returns the drawn float in `[0, 1)`.
 export val real = (): Float64 =>
   val d = float(g)
   g = d["rng"]
-  d["value"]
+  return d["value"]
 
 // Draw a coin flip from the global generator.
 // @returns a uniform `Boolean`.
 export val flip = (): Boolean =>
   val d = boolean(g)
   g = d["rng"]
-  d["value"]
+  return d["value"]
 
 // Choose one element of `xs` from the global generator.
 // @param xs  the array to choose from.
@@ -258,7 +258,7 @@ export val flip = (): Boolean =>
 // @example pick([10, 20, 30])   // e.g. 20
 export val pick = <T>(xs: T[]): T | Null =>
   val n = length(xs)
-  if n <= 0 then
+  return if n <= 0 then
     null
   else
     val r = g
@@ -285,13 +285,13 @@ export val shuffled = <T>(xs: T[]): T[] =>
     i = i - 1
   )
   g = r
-  out
+  return out
 
 // ── Lin-side numeric helpers (no extra intrinsics) ───────────────────────────────────────────
 // Reinterpret the low 32 bits as a signed Int32 (two's-complement). Values >= 2^31 become negative.
 val toI32 = (x: UInt64): Int32 =>
   val low = x & LOW32
-  if low >= 2147483648u64 then
+  return if low >= 2147483648u64 then
     -toI32Pos(4294967296u64 - low)
   else
     toI32Pos(low)
@@ -331,4 +331,4 @@ val shuffleInto = <T>(r: Rng, arr: T[]): Rng =>
     arr[j] = tmp
     i = i - 1
   )
-  rng
+  return rng

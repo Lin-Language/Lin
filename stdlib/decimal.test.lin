@@ -14,7 +14,7 @@ val s = suite("std/decimal", [
   test("construct and stringify (scale preserved)", () =>
     val a = unwrap(decimal("3.14"))
     val b = unwrap(decimal("10.00"))
-    [
+    return [
       expect(decimal("3.14") is Error).toBe(false),
       expect(toString(a)).toBe("3.14"),
       expect(toString(b)).toBe("10.00")
@@ -27,7 +27,7 @@ val s = suite("std/decimal", [
 
   test("exact addition has no float drift (0.1 + 0.2 == 0.3)", () =>
     val r = add(unwrap(decimal("0.1")), unwrap(decimal("0.2")))
-    [
+    return [
       expect(toString(r)).toBe("0.3")
     ]
   ),
@@ -40,7 +40,7 @@ val s = suite("std/decimal", [
   test("div with explicit scale + rounding mode", () =>
     // 10 / 3 to 4 dp, half-even -> 3.3333
     val q = div(unwrap(decimal("10")), unwrap(decimal("3")), 4, RoundHalfEven)
-    match q
+    return match q
       is Error => [expect(true).toBe(false)]
       else =>
         [
@@ -63,7 +63,7 @@ val s = suite("std/decimal", [
     )
     val gross = mul(net, unwrap(decimal("1.20")))
     val due = round(gross, 2, RoundHalfEven)
-    [
+    return [
       expect(toString(net)).toBe("125.49"),
       expect(toString(due)).toBe("150.59")
     ]

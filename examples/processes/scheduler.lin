@@ -41,9 +41,9 @@ export val runConcurrent = (tasks: Task[]): RunReport =>
     () =>
       val res = runTask(t)
       withLock(progress, a => a.push(t["name"]))
-      res
+      return res
   ))
-  {
+  return {
     "results": collect(raw),
     "completed": countOf(progress)
   }
@@ -53,7 +53,7 @@ export val runConcurrent = (tasks: Task[]): RunReport =>
 export val runWithTimeout = (t: Task, ms: Int32): Result<TaskResult, String> =>
   val p = async(() => runTask(t))
   val r = await(timeout(p, ms))
-  match r
+  return match r
     is TaskResult => ok(r)
     else => err("timed out after ${ms}ms")
 
@@ -63,7 +63,7 @@ export val runWithTimeout = (t: Task, ms: Int32): Result<TaskResult, String> =>
 // perfectly good TaskResult and stops the retries immediately.
 export val runWithRetry = (t: Task, times: Int32): Result<TaskResult, String> =>
   val r = await(retry(() => runTask(t), times))
-  match r
+  return match r
     is TaskResult => ok(r)
     else => err("gave up after ${times} attempt(s)")
 
@@ -78,9 +78,9 @@ export val runThen = (first: Task, second: Task, ms: Int32): Result<TaskResult, 
 export val runOnPool = (tasks: Task[], workers: Int32): TaskResult[] =>
   val pool = threadPool(workers)
   val promises = tasks.map(t => pool.poolAsync(() => runTask(t)))
-  promises.flatMap(p =>
+  return promises.flatMap(p =>
     val r = await(p)
-    match r
+    return match r
       is TaskResult => [r]
       else => []
   )

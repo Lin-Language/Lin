@@ -88,14 +88,14 @@ val s = suite("std/path", [
 
   test("split splits path on slash", () =>
     val parts = "a/b/c".split()
-    [
+    return [
       expect(parts[1]).toBe("b")
     ]
   ),
 
   test("split returns array with one element for bare name", () =>
     val parts = "file.txt".split()
-    [
+    return [
       expect(parts[0]).toBe("file.txt")
     ]
   )

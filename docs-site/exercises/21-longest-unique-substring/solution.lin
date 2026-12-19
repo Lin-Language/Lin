@@ -21,4 +21,4 @@ export val solve = (s: String): Int32 =>
     if w > best then
       best = w
   )
-  best
+  return best

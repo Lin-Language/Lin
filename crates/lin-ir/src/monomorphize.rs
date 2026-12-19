@@ -1163,6 +1163,7 @@ fn subst_expr_anon(expr: &mut TypedExpr, s: &AnonSubst) {
         TypedExpr::Is { pattern, .. } | TypedExpr::Has { pattern, .. } => {
             subst_pattern_anon(pattern, &s.by_key);
         }
+        TypedExpr::Return { .. } => {}
         TypedExpr::StringInterp { .. } => {}
     }
     if let TypedExpr::Block { stmts, .. } = expr {
@@ -1178,6 +1179,7 @@ fn subst_expr_anon(expr: &mut TypedExpr, s: &AnonSubst) {
             if anon_key(&body.ty()) != anon_key(ret_type) {
                 sink_result_conversion(body, ret_type);
             }
+            for_each_return_mut(body, &mut |v| sink_result_conversion(v, ret_type));
         }
         TypedExpr::MakeArray { elements, ty, .. } if elements.iter().any(|e| frozen_value(e, s)) => {
             if let Some(first) = elements.first() {
@@ -1262,7 +1264,7 @@ fn frozen_value(e: &TypedExpr, s: &AnonSubst) -> bool {
 fn freeze_escaping_closures(body: &TypedExpr, generics: &HashSet<usize>, s: &mut AnonSubst) {
     let mut vals: HashMap<usize, Vec<TypedExpr>> = HashMap::new();
     collect_fn_vals(body, &mut vals);
-    freeze_value(body, &vals, s);
+    lin_check::typed_ir::for_each_result_value(body, &mut |v| freeze_value(v, &vals, s));
     freeze_call_args(body, &vals, generics, s);
 }
 
@@ -2012,6 +2014,7 @@ fn monomorphize_inner(
             if anon_key(&body.ty()) != anon_key(&spec_ret) {
                 sink_result_conversion(body, &spec_ret);
             }
+            for_each_return_mut(body, &mut |v| sink_result_conversion(v, &spec_ret));
             *ret_type = spec_ret;
         }
         if let TypedExpr::Function { name, body, .. } = &mut func {
@@ -3741,9 +3744,21 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
             let ty = ty.clone();
             instantiate_in_value(value, &ty, state);
         }
-        TypedExpr::Function { body, ret_type, .. } if has_generic_value_ref(body, state) => {
+        TypedExpr::Function { body, ret_type, .. } => {
             let ret = ret_type.clone();
-            instantiate_in_value(body, &ret, state);
+            if has_generic_value_ref(body, state) {
+                instantiate_in_value(body, &ret, state);
+            }
+            let mut early: Vec<*mut TypedExpr> = Vec::new();
+            for_each_return_mut(body, &mut |v| early.push(v as *mut TypedExpr));
+            for v in early {
+                // SAFETY: each pointer names a distinct `return` value of `body`, and `body` is not
+                // otherwise touched while they are visited.
+                let v = unsafe { &mut *v };
+                if has_generic_value_ref(v, state) {
+                    instantiate_in_value(v, &ret, state);
+                }
+            }
         }
         _ => {}
     }
@@ -5986,6 +6001,7 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
             // 0xFF comparison.
             subst_pattern(pattern, subs);
         }
+        TypedExpr::Return { .. } => {}
         TypedExpr::StringInterp { .. } => {}
     }
     // Substitute the type fields carried on STATEMENTS inside a block. `for_each_child_mut` only
@@ -6167,6 +6183,14 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
             let taken = std::mem::replace(&mut **body, TypedExpr::NullLit(span));
             **body = lin_check::Checker::widen_arith_to(taken, ret_type);
         }
+        if !ret_was_generic && ret_type.is_integer() {
+            let ret = ret_type.clone();
+            for_each_return_mut(body, &mut |v| {
+                let span = v.span();
+                let taken = std::mem::replace(v, TypedExpr::NullLit(span));
+                *v = lin_check::Checker::widen_arith_to(taken, &ret);
+            });
+        }
     }
     // The same for a function returning a closure whose own return widened (`() => h(n) + 1` at `Float32`).
     if let TypedExpr::Function { ret_type, body, .. } = expr {
@@ -6192,6 +6216,8 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         }
     }
 }
+
+pub(crate) use lin_check::typed_ir::for_each_return_mut;
 
 /// The type a function body ultimately evaluates to: the trailing expression of a Block (skipping
 /// statements), peeking through a transparent Coerce, otherwise the expression's own type. Used to
@@ -6278,6 +6304,7 @@ pub(crate) fn for_each_child(expr: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
             for p in parts { if let TypedStringPart::Expr(e) = p { f(e); } }
         }
         TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => f(expr),
+        TypedExpr::Return { value, .. } => f(value),
         _ => {}
     }
 }
@@ -6358,58 +6385,9 @@ fn prune_dead_type_arms(expr: &mut TypedExpr) {
     }
 }
 
-pub(crate) fn for_each_child_mut(expr: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr)) {
-    match expr {
-        TypedExpr::BinaryOp { left, right, .. } => { f(left); f(right); }
-        TypedExpr::UnaryOp { operand, .. } => f(operand),
-        TypedExpr::Coerce { expr, .. } => f(expr),
-        TypedExpr::LocalSet { value, .. } => f(value),
-        TypedExpr::Call { func, args, .. } => { f(func); for a in args { f(a); } }
-        TypedExpr::If { cond, then_br, else_br, .. } => { f(cond); f(then_br); f(else_br); }
-        TypedExpr::FromJson { value, .. } => f(value),
-        TypedExpr::Match { scrutinee, arms, .. } => {
-            f(scrutinee);
-            for arm in arms {
-                if let Some(g) = arm.guard.as_mut() { f(g); }
-                f(&mut arm.body);
-            }
-        }
-        TypedExpr::Block { stmts, expr, .. } => {
-            for s in stmts { for_each_child_stmt_mut(s, f); }
-            f(expr);
-        }
-        TypedExpr::Function { params, body, .. } => {
-            for p in params.iter_mut() { if let Some(d) = p.default.as_mut() { f(d); } }
-            f(body);
-        }
-        TypedExpr::MakeObject { fields, spreads, computed_fields, .. } => {
-            for (_, v) in fields { f(v); }
-            for s in spreads { f(s); }
-            for (k, v) in computed_fields { f(k); f(v); }
-        }
-        TypedExpr::MakeArray { elements, spreads, .. } => {
-            for e in elements { f(e); }
-            for (_, s) in spreads { f(s); }
-        }
-        TypedExpr::Index { object, key, .. } => { f(object); f(key); }
-        TypedExpr::FieldGet { object, .. } => f(object),
-        TypedExpr::IndexSet { object, key, value, .. } => { f(object); f(key); f(value); }
-        TypedExpr::StringInterp { parts, .. } => {
-            for p in parts.iter_mut() { if let TypedStringPart::Expr(e) = p { f(e); } }
-        }
-        TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => f(expr),
-        _ => {}
-    }
-}
+pub(crate) use lin_check::typed_ir::for_each_child_mut;
 
-fn for_each_child_stmt_mut(stmt: &mut TypedStmt, f: &mut dyn FnMut(&mut TypedExpr)) {
-    match stmt {
-        TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => f(value),
-        TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => f(value),
-        TypedStmt::Expr(e) => f(e),
-        _ => {}
-    }
-}
+pub(crate) use lin_check::typed_ir::for_each_child_stmt_mut;
 
 #[cfg(test)]
 mod tests {
