@@ -2420,6 +2420,9 @@ impl<'ctx> Codegen<'ctx> {
                             }
                         }
                         Instruction::FreeBoxShell { val } => {
+                            if kp_array_elem_coerce.contains(val) {
+                                continue;
+                            }
                             if let Some(&v) = temp_map.get(val) {
                                 if v.is_pointer_value() {
                                     // Stage 3 NullableRecord: no box shell (value is the raw sealed ptr,
@@ -3716,7 +3719,10 @@ impl<'ctx> Codegen<'ctx> {
                                 }
                                 arr_v
                             } else {
-                                let arr_v = self.builder.call(self.rt.array_alloc, &[cap.into()], "ir_arr").try_as_basic_value().unwrap_basic();
+                                let arr_v = match func.temp_types.get(dst) {
+                                    Some(arr_ty) => self.tagged_array_alloc(cap, arr_ty, "ir_arr"),
+                                    None => self.builder.call(self.rt.array_alloc, &[cap.into()], "ir_arr").try_as_basic_value().unwrap_basic(),
+                                };
                                 let packed_sum_arr_elem: Option<Type> = match func.temp_types.get(dst) {
                                     Some(Type::Array(e)) if Self::is_sum_type(e) => Some((**e).clone()),
                                     _ => None,
@@ -3742,7 +3748,9 @@ impl<'ctx> Codegen<'ctx> {
                                     }
                                     if let Some(&ev) = temp_map.get(e_temp) {
                                         let er = func.repr_of(*e_temp);
-                                        if ev.is_pointer_value()
+                                        if ev.is_pointer_value() && kp_array_elem_coerce.contains(e_temp) {
+                                            self.sum_array_push_owned_inline(arr_v, ev.into_pointer_value());
+                                        } else if ev.is_pointer_value()
                                             && Self::is_union_type(elem_ty)
                                             && (er.nullable_record_fields().is_some() || er.packed_struct_fields().is_some())
                                         {
@@ -4581,9 +4589,10 @@ impl<'ctx> Codegen<'ctx> {
                                     }
                                 }
                                 if kp_array_elem_coerce.contains(dst) && sv.is_pointer_value() {
+                                    // The literal stores the node itself; this retain is the reference the
+                                    // array slot takes over.
                                     self.emit_rc_retain_inline(sv.into_pointer_value());
-                                    let boxed = self.compile_ir_box_keep_sumnode(sv);
-                                    temp_map.insert(*dst, boxed);
+                                    temp_map.insert(*dst, sv);
                                     continue;
                                 }
                                 // The SOURCE operand's repr decides the sum-type coercion direction:

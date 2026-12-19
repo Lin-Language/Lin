@@ -635,7 +635,7 @@ impl<'ctx> Codegen<'ctx> {
                 if let Some(fields) = Self::sealed_array_elem(ret_ty).map(|f| f.clone()) {
                     return self.sealed_ptr_array_alloc(cap, &fields, "ir_sarr_alloc");
                 }
-                self.builder.call(self.rt.array_alloc, &[cap.into()], "ir_arr_alloc").try_as_basic_value().unwrap_basic()
+                self.tagged_array_alloc(cap, ret_ty, "ir_arr_alloc")
             }
             Intrinsic::FlatArrayAlloc(kind) => {
                 let cap = match args.first() {

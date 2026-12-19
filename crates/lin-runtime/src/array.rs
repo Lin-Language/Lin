@@ -116,9 +116,20 @@ pub unsafe extern "C" fn lin_array_alloc(initial_cap: u64) -> *mut LinArray {
     (*ptr)._pad3 = [0; 3];
     (*ptr).len = 0;
     (*ptr).cap = cap;
+    (*ptr).elem_drop = std::ptr::null();
     let elem_layout = array_elem_layout(cap);
     (*ptr).data = alloc(elem_layout) as *mut LinArrayElem;
     ptr
+}
+
+/// `lin_array_alloc` for an array whose static element type is a sum: `elem_drop` is the generated
+/// `void(slots: *mut LinArrayElem, len: u64)` loop that releases `len` slots (a sum node inline, any
+/// other tag through `lin_array_release_elem`).
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_alloc_d(initial_cap: u64, elem_drop: *const u8) -> *mut LinArray {
+    let arr = lin_array_alloc(initial_cap);
+    (*arr).elem_drop = elem_drop;
+    arr
 }
 
 /// Deep-copy a FLAT scalar array (elem_tag != 0xFF): allocate a fresh header + raw element
@@ -258,6 +269,52 @@ pub unsafe extern "C" fn lin_array_release(arr: *mut LinArray) {
     });
 }
 
+/// Release the heap payload one tagged slot owns (scalars and other non-heap tags own nothing).
+#[inline]
+unsafe fn release_tagged_elem(elem: *const LinArrayElem) {
+    let payload = (*elem).payload;
+    match (*elem).tag {
+        crate::tagged::TAG_STR => {
+            crate::string::lin_string_release(payload as *mut crate::string::LinString);
+        }
+        crate::tagged::TAG_ARRAY => {
+            lin_array_release(payload as *mut LinArray);
+        }
+        crate::tagged::TAG_MAP => {
+            crate::map::lin_map_release(payload as *mut crate::map::LinMap);
+        }
+        crate::tagged::TAG_RECORD => {
+            crate::sealed::lin_sealed_release_self(payload as *mut u8);
+        }
+        crate::tagged::TAG_SUMNODE => {
+            crate::sumnode::lin_sumnode_release_self(payload as *mut u8);
+        }
+        crate::tagged::TAG_FUNCTION => {
+            crate::memory::lin_closure_release(payload as *mut u8);
+        }
+        crate::tagged::TAG_PROMISE => {
+            crate::async_rt::lin_promise_release(payload as *const u8);
+        }
+        crate::tagged::TAG_SHARED => {
+            crate::shared::lin_shared_release_box(payload as *const u8);
+        }
+        crate::tagged::TAG_STREAM => {
+            crate::stream::lin_stream_release_box(payload as *const u8);
+        }
+        crate::tagged::TAG_HANDLE => crate::async_rt::handle_release(payload as *const u8),
+        crate::tagged::TAG_BIGNUM => crate::bignum::lin_bignum_release_box(payload as *const u8),
+        crate::tagged::TAG_DECIMAL => crate::decimal::lin_decimal_release_box(payload as *const u8),
+        crate::tagged::TAG_TAR_ENTRY => crate::stream::lin_tar_entry_release_box(payload as *const u8),
+        _ => {} // scalars and other non-heap tags: no payload to release
+    }
+}
+
+/// Out-of-line `release_tagged_elem` for generated element-drop loops.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_array_release_elem(elem: *const LinArrayElem) {
+    release_tagged_elem(elem);
+}
+
 /// The refcount-hit-zero half of `lin_array_release`, kept out of line so the common
 /// "decrement, still shared" path above is a prologue-free leaf (the combined function pushed and
 /// popped all six callee-saved registers on every call, ~36 instructions for a one-instruction job).
@@ -268,42 +325,12 @@ unsafe fn lin_array_drop(arr: *mut LinArray) {
         // freeing the backing buffer.  Flat scalar arrays hold no pointers.
         if (*arr).elem_tag == 0xFF {
             let len = (*arr).len as usize;
-            for i in 0..len {
-                let elem = (*arr).data.add(i);
-                let payload = (*elem).payload;
-                match (*elem).tag {
-                    crate::tagged::TAG_STR => {
-                        crate::string::lin_string_release(payload as *mut crate::string::LinString);
-                    }
-                    crate::tagged::TAG_ARRAY => {
-                        lin_array_release(payload as *mut LinArray);
-                    }
-                    crate::tagged::TAG_MAP => {
-                        crate::map::lin_map_release(payload as *mut crate::map::LinMap);
-                    }
-                    crate::tagged::TAG_RECORD => {
-                        crate::sealed::lin_sealed_release_self(payload as *mut u8);
-                    }
-                    crate::tagged::TAG_SUMNODE => {
-                        crate::sumnode::lin_sumnode_release_self(payload as *mut u8);
-                    }
-                    crate::tagged::TAG_FUNCTION => {
-                        crate::memory::lin_closure_release(payload as *mut u8);
-                    }
-                    crate::tagged::TAG_PROMISE => {
-                        crate::async_rt::lin_promise_release(payload as *const u8);
-                    }
-                    crate::tagged::TAG_SHARED => {
-                        crate::shared::lin_shared_release_box(payload as *const u8);
-                    }
-                    crate::tagged::TAG_STREAM => {
-                        crate::stream::lin_stream_release_box(payload as *const u8);
-                    }
-                    crate::tagged::TAG_HANDLE => crate::async_rt::handle_release(payload as *const u8),
-                    crate::tagged::TAG_BIGNUM => crate::bignum::lin_bignum_release_box(payload as *const u8),
-                    crate::tagged::TAG_DECIMAL => crate::decimal::lin_decimal_release_box(payload as *const u8),
-                    crate::tagged::TAG_TAR_ENTRY => crate::stream::lin_tar_entry_release_box(payload as *const u8),
-                    _ => {} // scalars and other non-heap tags: no payload to release
+            if !(*arr).elem_drop.is_null() {
+                let drop_elems: unsafe extern "C-unwind" fn(*const LinArrayElem, u64) = std::mem::transmute((*arr).elem_drop);
+                drop_elems((*arr).data, len as u64);
+            } else {
+                for i in 0..len {
+                    release_tagged_elem((*arr).data.add(i));
                 }
             }
         } else if (*arr).elem_tag == SEALED_ARRAY_TAG {
@@ -1494,6 +1521,28 @@ pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64
     }
 }
 
+/// `lin_array_set_owned` for a `*SumNode` the caller hands over (its +1): the node itself moves into a
+/// tagged (0xFF) in-range slot with no heap box; every other destination copies or borrows and the
+/// reference is released afterwards.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_array_set_sumnode_owned(arr: *mut LinArray, idx: i64, node: *mut u8) {
+    struct ReleaseOnUnwind(*mut u8);
+    impl Drop for ReleaseOnUnwind {
+        fn drop(&mut self) {
+            unsafe { crate::sumnode::lin_sumnode_release_self(self.0) }
+        }
+    }
+    let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_SUMNODE, _pad: [0; 7], payload: node as u64 };
+    let guard = ReleaseOnUnwind(node);
+    check_flat_set_compatible(arr, idx, &tv);
+    lin_array_set(arr, idx, &tv);
+    std::mem::forget(guard);
+    let moved = !arr.is_null() && (*arr).elem_tag == 0xFF;
+    if !moved {
+        crate::sumnode::lin_sumnode_release_self(node);
+    }
+}
+
 /// Set the element at index (in-place mutation). Handles both flat and tagged arrays. An
 /// out-of-bounds index (negative or past the end) is a runtime fault (spec §6.1).
 #[no_mangle]
@@ -2238,7 +2287,13 @@ unsafe fn alloc_like(src: *const LinArray, extra: u64) -> *mut LinArray {
         TAG_INT16   => lin_flat_array_alloc_i16(cap.max(1)),
         TAG_UINT32  => lin_flat_array_alloc_u32(cap.max(1)),
         TAG_UINT64  => lin_flat_array_alloc_u64(cap.max(1)),
-        _           => lin_array_alloc(cap.max(4)), // 0xFF tagged / unknown
+        _           => {
+            let out = lin_array_alloc(cap.max(4));
+            if et == 0xFF && !src.is_null() {
+                (*out).elem_drop = (*src).elem_drop;
+            }
+            out
+        }
     }
 }
 
@@ -2794,6 +2849,7 @@ pub unsafe extern "C" fn lin_array_alloc_null(len: u64) -> *mut LinArray {
     (*ptr)._pad3 = [0; 3];
     (*ptr).len = len;
     (*ptr).cap = cap;
+    (*ptr).elem_drop = std::ptr::null();
     let elem_layout = array_elem_layout(cap);
     let data = alloc_zeroed(elem_layout) as *mut LinArrayElem;
     (*ptr).data = data;
