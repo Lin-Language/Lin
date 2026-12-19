@@ -5229,6 +5229,6 @@ mod tbaa_tests {
         assert_eq!(ElemClass::of(&Type::Int32), ElemClass::of(&Type::UInt32));
         assert_ne!(ElemClass::of(&Type::Int32), ElemClass::of(&Type::Float32));
         assert_ne!(ElemClass::of(&Type::Int64), ElemClass::of(&Type::Float64));
-        assert_eq!(ElemClass::of(&Type::String), None);
+        assert_eq!(ElemClass::of(&Type::Str), None);
     }
 }

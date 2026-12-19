@@ -4181,11 +4181,10 @@ fn test_flat_scalar_element_accesses_are_tbaa_tagged() {
         let (one, two) = (flat_lit(1, sfx, float), flat_lit(2, sfx, float));
         let src = format!(
             "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\n\
-             val neg = (n: Int32): Int32 => 0 - n\n\
-             val a: {ty}[] = [{one}, {two}]\n\
-             val i = neg(0)\n\
-             a[i] = a[i] + a[1]\n\
-             print(toString(a[i]))\n"
+             val f = (a: {ty}[], i: Int32): {ty} =>\n\
+             \x20 a[i] = a[i] + a[1]\n\
+             \x20 a[i]\n\
+             print(toString(f([{one}, {two}], 0)))\n"
         );
         let ll = emit_unoptimised_ir(&src, "tbaa_elem", &[]);
         let gets: Vec<&str> = ll.lines().filter(|l| l.contains("= load") && l.contains("%flat_elem_p")).collect();
@@ -4193,7 +4192,7 @@ fn test_flat_scalar_element_accesses_are_tbaa_tagged() {
         for l in &gets {
             assert!(l.contains("!tbaa"), "{ty}: untagged element load: {l}");
         }
-        let stores: Vec<&str> = ll.lines().filter(|l| l.trim_start().starts_with("store") && l.contains("%flat_elem_p")).collect();
+        let stores: Vec<&str> = ll.lines().filter(|l| l.trim_start().starts_with("store") && l.contains("%fset_elem_p")).collect();
         assert!(!stores.is_empty(), "{ty}: no flat element store in the IR:\n{ll}");
         for l in &stores {
             assert!(l.contains("!tbaa"), "{ty}: untagged element store: {l}");
@@ -4216,14 +4215,16 @@ fn test_flat_scalar_tbaa_classes_follow_storage() {
         let (one, two) = (flat_lit(1, sfx, float), flat_lit(2, sfx, float));
         let src = format!(
             "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\n\
-             val neg = (n: Int32): Int32 => 0 - n\n\
-             val a: {ty}[] = [{one}, {two}]\nval i = neg(0)\na[i] = a[1]\nprint(toString(a[i]))\n"
+             val f = (a: {ty}[], i: Int32): {ty} =>\n\
+             \x20 a[i] = a[1]\n\
+             \x20 a[i]\n\
+             print(toString(f([{one}, {two}], 0)))\n"
         );
         let ll = emit_unoptimised_ir(&src, "tbaa_class", &[]);
         let line = ll.lines().find(|l| l.contains("= load") && l.contains("%flat_elem_p")).expect("element load");
         let id = line.rsplit("!tbaa !").next().unwrap().trim().to_string();
         let def = ll.lines().find(|l| l.starts_with(&format!("!{id} = "))).expect("tag node").to_string();
-        let ty_id = def.split('!').nth(2).unwrap().split(|c: char| !c.is_ascii_digit()).next().unwrap().to_string();
+        let ty_id: String = def.split("= !{!").nth(1).unwrap().chars().take_while(|c| c.is_ascii_digit()).collect();
         ll.lines().find(|l| l.starts_with(&format!("!{ty_id} = "))).expect("type node").to_string()
     };
     assert_eq!(tag_of("Int32", "i32", false), tag_of("UInt32", "u32", false));
@@ -4295,6 +4296,6 @@ range(0, 6).for(i =>
         );
         let stdout = run_failing_binary_stdout(&src);
         assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["0 true", "1 true", "2 true"], "{ty}");
-        assert_fault_at(&run_failing_binary(&src), 6, 14, "array index 3 out of bounds (len 3)");
+        assert_fault_at(&run_failing_binary(&src), 7, 18, "array index 3 out of bounds (len 3)");
     }
 }
