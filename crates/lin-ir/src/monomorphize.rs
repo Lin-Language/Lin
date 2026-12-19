@@ -1469,13 +1469,27 @@ fn anon_share_layouts(
     span: Span,
     state: &mut MonoState<'_>,
 ) -> Option<Vec<(usize, Type)>> {
+    let af = &state.anon_fns[&fn_slot];
+    let (func, fname, origin) = (af.func.clone(), af.name.clone(), af.origin.clone());
+    let TypedExpr::Function { params, body, .. } = &func else { return Some(layouts) };
+    judge_share_layouts(params, body, &fname, origin, layouts, span, state)
+}
+
+/// [`anon_share_layouts`] for a function given by value: the verdict for sharing the caller's
+/// records `layouts` with the function's record parameters.
+fn judge_share_layouts(
+    params: &[TypedParam],
+    body: &TypedExpr,
+    fname: &str,
+    origin: Option<String>,
+    layouts: Vec<(usize, Type)>,
+    span: Span,
+    state: &mut MonoState<'_>,
+) -> Option<Vec<(usize, Type)>> {
     use crate::anon_safety::{judge, Callee, RejectReason, Verdict};
     if layouts.is_empty() {
         return Some(layouts);
     }
-    let af = &state.anon_fns[&fn_slot];
-    let origin = af.origin.clone();
-    let TypedExpr::Function { params, body, .. } = &af.func else { return Some(layouts) };
     let origin_std: HashMap<usize, String> = origin
         .as_deref()
         .and_then(|o| state.imports.get(o))
@@ -1517,7 +1531,7 @@ fn anon_share_layouts(
         Verdict::Share => Some(layouts),
         Verdict::Copy => Some(Vec::new()),
         Verdict::Reject(r) => {
-            let fname = af.name.clone();
+            let fname = fname.to_string();
             let msg = match &r.reason {
                 RejectReason::Write { path, declared, caller } => format!(
                     "'{}' writes {}{} as {}, but this call passes a record whose field is {}",
@@ -4186,6 +4200,44 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         for v in subs.values_mut() {
                             if mentions_sealed(v) || mentions_named(v) {
                                 *v = Type::TypeVar(u32::MAX);
+                            }
+                        }
+                    }
+
+                    // A hidden record parameter instantiated at a caller record whose declared fields
+                    // are typed differently is shared only where `anon_safety` proves every use safe;
+                    // a read-only use converts the argument to the declared record, anything else is
+                    // a compile error.
+                    {
+                        let g_origin = state.generics[&gslot].origin.clone();
+                        let g_fname = state.generics[&gslot].name.clone();
+                        let mut jparams = params.clone();
+                        let mut layouts: Vec<(usize, Type)> = Vec::new();
+                        for (i, p) in params.iter().enumerate() {
+                            let Type::TypeVar(id) = &p.ty else { continue };
+                            let Some(Type::Object { fields: bf, .. }) = lin_check::compat::record_bound(*id) else { continue };
+                            let closed = Type::object_sealing(bf);
+                            jparams[i].ty = closed.clone();
+                            let inst = match subs.get(id) {
+                                Some(Type::Named(n)) => Type::named_record_fields(n)
+                                    .map(|fields| Type::Object { fields, sealed: true, name: Some(n.clone()) }),
+                                other => other.cloned(),
+                            };
+                            if let Some(inst @ Type::Object { .. }) = inst {
+                                if inst != closed {
+                                    layouts.push((i, inst));
+                                }
+                            }
+                        }
+                        if !layouts.is_empty() {
+                            let asked = layouts.clone();
+                            let Some(kept) = judge_share_layouts(&jparams, &body, &g_fname, g_origin, layouts, *span, state) else { return };
+                            for (i, _) in asked {
+                                if !kept.iter().any(|(k, _)| *k == i) {
+                                    if let Type::TypeVar(id) = &params[i].ty {
+                                        subs.insert(*id, jparams[i].ty.clone());
+                                    }
+                                }
                             }
                         }
                     }

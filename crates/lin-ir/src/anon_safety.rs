@@ -94,6 +94,7 @@ fn is_container(t: &Type) -> bool {
         | Type::Shared(_)
         | Type::Iterator(_)
         | Type::Stream(_) => true,
+        Type::TypeVar(id) => lin_check::compat::record_bound(*id).is_some(),
         Type::Union(ts) => ts.iter().any(is_container),
         _ => false,
     }
