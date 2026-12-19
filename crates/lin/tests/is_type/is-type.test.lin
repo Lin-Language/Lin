@@ -65,7 +65,7 @@ val any = (i: Int32): AnyVal =>
 
 val mixedFlags = (i: Int32): Boolean[] =>
   val m = mixed(i)
-  [
+  return [
     m is Null,
     m is Boolean,
     m is Int32,
@@ -76,11 +76,11 @@ val mixedFlags = (i: Int32): Boolean[] =>
 
 val recFlags = (i: Int32): Boolean[] =>
   val m = withRec(i)
-  [m is Null, m is Rec, m is Ints, m is String]
+  return [m is Null, m is Rec, m is Ints, m is String]
 
 val anyFlags = (i: Int32): Boolean[] =>
   val m = any(i)
-  [
+  return [
     m is Null,
     m is Int32,
     m is Float64,
@@ -166,7 +166,7 @@ val s = suite("is on boxed unions", [
     val f = mixed(3)
     val b = mixed(4)
     val t = mixed(5)
-    [
+    return [
       expect(if m is Int32 then m + 1 else -1).toBe(8),
       expect(if n is Int64 then n + 1i64 else -1i64).toBe(5000000001i64),
       expect(if f is Float64 then f * 2.0 else -1.0).toBe(5.0),
@@ -181,7 +181,7 @@ val s = suite("is on boxed unions", [
     xs.push(4)
     xs.push("a")
     xs.push(null)
-    [
+    return [
       expect(xs[0] is Int32).toBe(true),
       expect(xs[0] is String).toBe(false),
       expect(xs[1] is String).toBe(true),
@@ -203,7 +203,7 @@ val s = suite("is on boxed unions", [
     val j = f64(1)
     val k = bl(1)
     val l = str(1)
-    [
+    return [
       expect(if a is Int8 then a else 0i8).toBe(-100i8),
       expect(if b is Int16 then b else 0i16).toBe(-30000i16),
       expect(if c is Int32 then c else 0).toBe(-2000000000),
@@ -224,7 +224,7 @@ val s = suite("is on boxed unions", [
 
   test("absent object key reads as null", () =>
     val o: AnyVal = { "a": 1, "s": "x" }
-    [
+    return [
       expect(o["a"] is Int32).toBe(true),
       expect(o["s"] is String).toBe(true),
       expect(o["missing"] is Null).toBe(true),

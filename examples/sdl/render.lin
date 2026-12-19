@@ -12,4 +12,4 @@ export val pixelChannel = (surf: Ptr, x: Int32, y: Int32, chanOff: Int32): Int64
   val pitch = peekI32(surf, SURFACE_PITCH_OFF)
   val pixels = peekPtr(surf, SURFACE_PIXELS_OFF)
   val off = y * pitch + x * PIXEL_BYTES + chanOff
-  toInt64(peekU8(pixels, off))
+  return toInt64(peekU8(pixels, off))

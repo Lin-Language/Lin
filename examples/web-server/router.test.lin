@@ -24,21 +24,21 @@ replace solve = (graphPath: String, from: String, to: String): SolveResult =>
 val s = suite("router", [
   test("routes / to the index page", () =>
     val resp = route(makeReq("/"), config)
-    [
+    return [
       expect(resp["status"]).toBe(200)
     ]
   ),
 
   test("routes /api/status to 200", () =>
     val resp = route(makeReq("/api/status"), config)
-    [
+    return [
       expect(resp["status"]).toBe(200)
     ]
   ),
 
   test("routes /route/:from/:to to a 200 with the resolved route", () =>
     val resp = route(makeReq("/route/A/E"), config)
-    [
+    return [
       expect(resp["status"]).toBe(200),
       expect(resp["body"].contains("\"distance\": 42")).toBe(true)
     ]
@@ -46,7 +46,7 @@ val s = suite("router", [
 
   test("routes an unreachable /route to a 404 no-route", () =>
     val resp = route(makeReq("/route/A/Z"), config)
-    [
+    return [
       expect(resp["status"]).toBe(404),
       expect(resp["body"].contains("no route")).toBe(true)
     ]
@@ -54,14 +54,14 @@ val s = suite("router", [
 
   test("routes /users/:id to 200", () =>
     val resp = route(makeReq("/users/5"), config)
-    [
+    return [
       expect(resp["status"]).toBe(200)
     ]
   ),
 
   test("an unknown path returns 404", () =>
     val resp = route(makeReq("/unknown/path"), config)
-    [
+    return [
       expect(resp["status"]).toBe(404)
     ]
   ),
@@ -70,7 +70,7 @@ val s = suite("router", [
     // The handler `serve` is given: it captures `config` and dispatches by path.
     val handler = makeRouter(config)
     val resp = handler(makeReq("/api/status"))
-    [
+    return [
       expect(resp["status"]).toBe(200),
       expect(resp["body"].contains("Lin Maps")).toBe(true)
     ]

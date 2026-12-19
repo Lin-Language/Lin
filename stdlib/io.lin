@@ -50,7 +50,7 @@ export val args = (): String[] =>
 // @returns the line read, or `null` at end of input.
 export val prompt = (message: String): String | Null =>
   print(message)
-  readLine()
+  return readLine()
 
 // Terminate the process with the given exit code.
 // @param code  the process exit status (0 = success).

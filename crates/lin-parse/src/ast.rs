@@ -212,6 +212,10 @@ pub enum Expr {
     /// parser forms it from an expression followed by an empty `[]`, which is never a valid
     /// index. Spans: opening token, full extent.
     TypeRef(TypeExpr, Span, Span),
+    /// `return [expr]` (spec §8.4). A statement-position form: it leaves the innermost enclosing
+    /// function with `expr` (or `Null` when bare). `return_check` rejects it outside a function body's
+    /// statement positions; the checker types it and lowering jumps to the function's exit.
+    Return(Option<Box<Expr>>, Span),
 }
 
 impl Expr {
@@ -245,6 +249,7 @@ impl Expr {
             Expr::Has { span, .. } => *span,
             Expr::TupleArgs(_, s) => *s,
             Expr::TypeRef(_, s, _) => *s,
+            Expr::Return(_, s) => *s,
         }
     }
 
@@ -267,6 +272,7 @@ impl Expr {
             Expr::Array(_, _, full_span) => *full_span,
             Expr::IndexAssign { full_span, .. } => *full_span,
             Expr::TypeRef(_, _, full_span) => *full_span,
+            Expr::Return(Some(v), span) => span.to(v.full_span()),
             _ => self.span(),
         }
     }

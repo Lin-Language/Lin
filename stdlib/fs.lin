@@ -248,7 +248,7 @@ export val tempDir = (): String | Error =>
 //   both the success and Error paths (it is never short-circuited by an Error result).
 export val withTempFile = <R>(fn: (String) => R): R | Error =>
   val path = tempFile({})
-  match path
+  return match path
     is Error => path
     else =>
       val result = fn(path)
@@ -261,7 +261,7 @@ export val withTempFile = <R>(fn: (String) => R): R | Error =>
 //   both the success and Error paths.
 export val withTempDir = <R>(fn: (String) => R): R | Error =>
   val path = tempDir()
-  match path
+  return match path
     is Error => path
     else =>
       val result = fn(path)

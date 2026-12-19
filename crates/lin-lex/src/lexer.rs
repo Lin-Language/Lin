@@ -674,6 +674,7 @@ impl Lexer {
             // ordinary identifier (parameter/variable/field/function name).
             "as" => TokenKind::As,
             "foreign" => TokenKind::Foreign,
+            "return" => TokenKind::Return,
             "true" => TokenKind::True,
             "false" => TokenKind::False,
             "null" => TokenKind::Null,

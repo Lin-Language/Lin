@@ -73,7 +73,7 @@ import { json, matchPath, HttpRequest, HttpResponse } from "std/http"
 
 val handler = (req: HttpRequest): HttpResponse =>
   val params = matchPath(req["path"], "/users/:id")
-  if params == null then json(404, { "error": "not found" })
+  return if params == null then json(404, { "error": "not found" })
   else json(200, { "id": params["id"] })
 ```
 
@@ -86,7 +86,7 @@ import { json, parseBody, HttpRequest, HttpResponse } from "std/http"
 
 val createUser = (req: HttpRequest): HttpResponse =>
   val body = parseBody(req)
-  if body["name"] == null then json(400, { "error": "name required" })
+  return if body["name"] == null then json(400, { "error": "name required" })
   else json(201, { "created": body["name"] })
 ```
 
@@ -113,7 +113,7 @@ import { render } from "std/template"
 
 val page = (req: HttpRequest): HttpResponse =>
   val html = render("views/home.jinja", { "title": "Home", "year": 2026 })
-  match html
+  return match html
     is Error => text(500, "template error")
     else => text(200, html)
 ```

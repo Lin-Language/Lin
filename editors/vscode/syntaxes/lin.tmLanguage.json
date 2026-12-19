@@ -96,7 +96,7 @@
       "patterns": [
         {
           "name": "keyword.control.lin",
-          "match": "\\b(if|then|else|match|when)\\b"
+          "match": "\\b(if|then|else|match|when|return)\\b"
         },
         {
           "name": "keyword.control.lin",

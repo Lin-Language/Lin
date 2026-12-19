@@ -23,14 +23,14 @@ val s = suite("physics", [
 
   test("stepBall advances both axes inside the box", () =>
     val b = stepBall(ball(vec2(10.0, 20.0), vec2(3.0, 2.0)), 100.0, 100.0)
-    [
+    return [
       expect(b).toBe(ball(vec2(13.0, 22.0), vec2(3.0, 2.0)))
     ]
   ),
 
   test("stepBall bounces off the right wall, flipping vx only", () =>
     val b = stepBall(ball(vec2(99.0, 20.0), vec2(3.0, 2.0)), 100.0, 100.0)
-    [
+    return [
       expect(b["pos"]["x"]).toBe(98.0),
       expect(b["vel"]).toBe(vec2(-3.0, 2.0))
     ]
@@ -38,7 +38,7 @@ val s = suite("physics", [
 
   test("stepBall bounces off the top wall, flipping vy only", () =>
     val b = stepBall(ball(vec2(10.0, 1.0), vec2(3.0, -3.0)), 100.0, 100.0)
-    [
+    return [
       expect(b["pos"]["y"]).toBe(2.0),
       expect(b["vel"]).toBe(vec2(3.0, 3.0))
     ]

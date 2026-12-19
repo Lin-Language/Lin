@@ -104,7 +104,7 @@ val build = (n: Int32): Int32 =>
     val v = m["${k}"]
     if v is Int32 then sum = sum + v else sum = sum
   )
-  sum
+  return sum
 
 var total = 0
 range(0, 50).for(i => total = total + build(20))
@@ -574,11 +574,11 @@ import { print } from "std/io"
 type StopId = "r" | "o" | "y" | "g" | "b" | "v"
 val viaIf = (c: String): StopId | Null => if c is StopId then c else null
 val viaMatch = (c: String): StopId | Null =>
-  match c
+  return match c
     is StopId => c
     else => null
 val viaLit = (c: String): StopId | Null =>
-  match c
+  return match c
     is "r" => c
     is "o" => c
     else => null
@@ -640,7 +640,7 @@ import {{ worker, request, close }} from "std/async"
 
 range(0, {n}).for(i =>
   val re = compile("(?P<w>[a-z]+)[0-9]*")
-  if re is Error then null else isMatch(re, "ab12")
+  return if re is Error then null else isMatch(re, "ab12")
 )
 range(0, {n}).for(i => compile("("))
 val shared = compile("[0-9]+")
@@ -763,7 +763,7 @@ print(toString("z" > "a"))
 val g = (n: Int32): String => if n == 0 then "z" else "${g(n - 1)}${n}"
 print(g(2))
 val h = (n: Int32): String =>
-  match n
+  return match n
     is 0 => "z"
     else => "[${h(n - 1)}|${n}]"
 print(h(2))
@@ -798,7 +798,7 @@ print(substring(s, 7, 8))
         ("test_string_literal_pattern", r####"import { print } from "std/io"
 
 val greet = (name: String): String =>
-  match name
+  return match name
     is "Dave" => "Big Dave!"
     is String => "Hello ${name}"
 

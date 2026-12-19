@@ -1189,6 +1189,22 @@ pub(crate) struct FuncBuilder {
     pub(crate) local_direct_fns: HashMap<usize, SelfCall>,
     /// A local function `val`'s own slot while its body is lowered (see `SelfCall`).
     pub(crate) self_call: Option<SelfCall>,
+    /// The exits `return` jumps to: the function being lowered, then any lambda body inlined into
+    /// it (innermost last). See `RetExit`.
+    pub(crate) ret_exits: Vec<RetExit>,
+}
+
+/// Where the `return`s of one function (or inlined lambda body) go: a single exit block whose phi
+/// merges the returned values with the value of the body's final expression.
+pub(crate) struct RetExit {
+    /// The function's result type; every returned value is coerced to it.
+    pub(crate) ty: Type,
+    /// The exit block, created by the first `return`.
+    pub(crate) block: Option<BlockId>,
+    /// `(value, predecessor)` of each `return` lowered so far.
+    pub(crate) incomings: Vec<(Temp, BlockId)>,
+    /// For each entry of `incomings`: the non-entry captured-`var` cells made when it was lowered.
+    pub(crate) cells_at: Vec<Vec<(Temp, Type, BlockId)>>,
 }
 
 /// How a local function `val` calls itself from its own body: its env is not one of its captures
@@ -1273,6 +1289,7 @@ impl FuncBuilder {
             local_fn_exprs: HashMap::new(),
             local_direct_fns: HashMap::new(),
             self_call: None,
+            ret_exits: Vec::new(),
         }
     }
 

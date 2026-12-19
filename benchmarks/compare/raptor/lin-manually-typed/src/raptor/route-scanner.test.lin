@@ -84,7 +84,7 @@ val makeTimetable = (trips: Trip[]): Timetable =>
     services.push(t["service"])
     tripIds.push(t["tripId"])
   )
-  {
+  return {
     "routes": {
       "routes": [route],
       "routeStops": [0u32]
@@ -116,7 +116,7 @@ val s = suite("raptor/route-scanner", [
     val tt = makeTimetable(trips)
     val sc = factory1(20180615, friday)
     val idx = getTrip(sc, tt, routeId0, 0, 1000)
-    [
+    return [
       expect(tt["trips"]["tripIds"][idx]).toBe("t1000")
     ]
   ),
@@ -130,7 +130,7 @@ val s = suite("raptor/route-scanner", [
     val tt = makeTimetable(trips)
     val sc = factory1(20180615, friday)
     val idx = getTrip(sc, tt, routeId0, 0, 1150)
-    [
+    return [
       expect(tt["trips"]["tripIds"][idx]).toBe("t1200")
     ]
   ),
@@ -142,7 +142,7 @@ val s = suite("raptor/route-scanner", [
     ]
     val tt = makeTimetable(trips)
     val sc = factory1(20180615, friday)
-    [
+    return [
       expect(getTrip(sc, tt, routeId0, 0, 2000)).toBe(-1)
     ]
   ),
@@ -155,7 +155,7 @@ val s = suite("raptor/route-scanner", [
     val tt = makeTimetable(trips)
     val sc = factory1(20180615, friday)
     val idx = getTrip(sc, tt, routeId0, 0, 1000)
-    [
+    return [
       expect(tt["trips"]["tripIds"][idx]).toBe("t1100")
     ]
   ),
@@ -166,7 +166,7 @@ val s = suite("raptor/route-scanner", [
     val f: RouteScannerFactory = makeRouteScannerFactory(1)
     val sc = f(20180615, friday)
     val idx = getTrip(sc, tt, routeId0, 0, 1000)
-    [
+    return [
       expect(tt["trips"]["tripIds"][idx]).toBe("t1000")
     ]
   )

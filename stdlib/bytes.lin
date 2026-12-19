@@ -86,7 +86,7 @@ export val u16ToBe = (v: UInt16): UInt8[] =>
   val b0: UInt8 = toUInt8((v >> 8) & 0xFF)
   val b1: UInt8 = toUInt8(v & 0xFF)
   val out: UInt8[] = [b0, b1]
-  out
+  return out
 
 // Serialize a UInt32 to its 4-byte big-endian representation.
 // @param v  the value to encode.
@@ -97,7 +97,7 @@ export val u32ToBe = (v: UInt32): UInt8[] =>
   val b2: UInt8 = toUInt8((v >> 8) & 0xFF)
   val b3: UInt8 = toUInt8(v & 0xFF)
   val out: UInt8[] = [b0, b1, b2, b3]
-  out
+  return out
 
 // Serialize a UInt64 to its 8-byte big-endian representation.
 // @param v  the value to encode.
@@ -121,7 +121,7 @@ export val u64ToBe = (v: UInt64): UInt8[] =>
     b6,
     b7
   ]
-  out
+  return out
 
 // --- little-endian writes --------------------------------------------------
 // Serialize a UInt16 to its 2-byte little-endian representation.
@@ -131,7 +131,7 @@ export val u16ToLe = (v: UInt16): UInt8[] =>
   val b0: UInt8 = toUInt8(v & 0xFF)
   val b1: UInt8 = toUInt8((v >> 8) & 0xFF)
   val out: UInt8[] = [b0, b1]
-  out
+  return out
 
 // Serialize a UInt32 to its 4-byte little-endian representation.
 // @param v  the value to encode.
@@ -143,7 +143,7 @@ export val u32ToLe = (v: UInt32): UInt8[] =>
   val b2: UInt8 = toUInt8((v >> 16) & 0xFF)
   val b3: UInt8 = toUInt8((v >> 24) & 0xFF)
   val out: UInt8[] = [b0, b1, b2, b3]
-  out
+  return out
 
 // Serialize a UInt64 to its 8-byte little-endian representation.
 // @param v  the value to encode.
@@ -167,7 +167,7 @@ export val u64ToLe = (v: UInt64): UInt8[] =>
     b6,
     b7
   ]
-  out
+  return out
 
 // --- float bit reinterpret -------------------------------------------------
 // `f32ToBits` and `f64ToBits` expose the IEEE-754 bit pattern of a float (with the `*FromBits`

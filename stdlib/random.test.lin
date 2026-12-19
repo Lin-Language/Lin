@@ -15,7 +15,7 @@ val firstInts = (r0: Rng, n: Int32): Int32[] =>
     r = d["rng"]
     push(out, d["value"])
   )
-  out
+  return out
 
 // Draw the first `n` bounded ints in [lo, hi).
 val firstBounded = (r0: Rng, n: Int32, lo: Int32, hi: Int32): Int32[] =>
@@ -26,7 +26,7 @@ val firstBounded = (r0: Rng, n: Int32, lo: Int32, hi: Int32): Int32[] =>
     r = d["rng"]
     push(out, d["value"])
   )
-  out
+  return out
 
 // Are two Int32 arrays equal element-for-element?
 val intArraysEqual = (a: Int32[], b: Int32[]): Boolean =>
@@ -53,7 +53,7 @@ val sortedInts = (xs: Int32[]): Int32[] =>
         j = j - 1
     )
   )
-  out
+  return out
 
 // True if every element of `a` lies in [lo, hi).
 val allInRange = (a: Int32[], lo: Int32, hi: Int32): Boolean =>
@@ -61,7 +61,7 @@ val allInRange = (a: Int32[], lo: Int32, hi: Int32): Boolean =>
   a.for(x =>
     if x < lo || x >= hi then ok = false
   )
-  ok
+  return ok
 
 // True if `a` has no repeated element (used for the no-replacement check on small arrays).
 val allDistinct = (a: Int32[]): Boolean =>
@@ -70,7 +70,7 @@ val allDistinct = (a: Int32[]): Boolean =>
   range(1, length(s)).for(i =>
     if s[i] == s[i - 1] then ok = false
   )
-  ok
+  return ok
 
 // True if `a` and `b` are permutations of one another (same multiset).
 val sameMultiset = (a: Int32[], b: Int32[]): Boolean =>
@@ -233,7 +233,7 @@ val shuffleSourceUnchanged = (): Int32[] =>
     6
   ]
   val _ = shuffle(seed(99u64), src)
-  src
+  return src
 
 val shuffledInPlaceResult = (): Int32[] =>
   val xs = [
@@ -244,15 +244,15 @@ val shuffledInPlaceResult = (): Int32[] =>
     50
   ]
   val _ = shuffleInPlace(seed(99u64), xs)
-  xs
+  return xs
 
 val choiceIsMember = (): Boolean =>
   val v = choice(seed(99u64), [7, 8, 9])["value"]
-  v == 7 || v == 8 || v == 9
+  return v == 7 || v == 8 || v == 9
 
 val choiceEmptyIsNull = (): Boolean =>
   val empty: Int32[] = []
-  choice(seed(1u64), empty)["value"] == null
+  return choice(seed(1u64), empty)["value"] == null
 
 val choiceEmptyPreservesRng = (): Boolean =>
   // With an empty array, choice must return the generator UNADVANCED, so the next draw from the
@@ -260,14 +260,14 @@ val choiceEmptyPreservesRng = (): Boolean =>
   val empty: Int32[] = []
   val r0 = seed(1u64)
   val c = choice(r0, empty)
-  nextInt(c["rng"])["value"] == nextInt(r0)["value"]
+  return nextInt(c["rng"])["value"] == nextInt(r0)["value"]
 
 val globalReseededSequence = (): String =>
   reseed(42u64)
   val a = next()
   val b = next()
   val c = next()
-  "${a},${b},${c}"
+  return "${a},${b},${c}"
 
 val globalIntInRange = (): Boolean =>
   reseed(7u64)
@@ -276,19 +276,19 @@ val globalIntInRange = (): Boolean =>
     val v = int(3, 9)
     if v < 3 || v >= 9 then ok = false
   )
-  ok
+  return ok
 
 val globalRealInRange = (): Boolean =>
   reseed(7u64)
   val v = real()
-  v >= 0.0 && v < 1.0
+  return v >= 0.0 && v < 1.0
 
 val globalFlipReproducible = (): Boolean =>
   reseed(7u64)
   val a = flip()
   reseed(7u64)
   val b = flip()
-  a == b
+  return a == b
 
 // `pick`/`shuffled` are the GLOBAL generic `<T>(xs: T[])` convenience helpers (over the module's
 // global `Rng`); see the FIXED BUG 2 note at the foot of this file.
@@ -297,7 +297,7 @@ val globalPickBehaviour = (): Boolean =>
   val empty: Int32[] = []
   val none = pick(empty)
   val some = pick([100, 200])
-  none == null && (some == 100 || some == 200)
+  return none == null && (some == 100 || some == 200)
 
 // Regression for FIXED BUG 2: generic `pick`/`shuffled` over a HEAP (String) element array yield a
 // correctly-typed `String`/`String[]` (the cross-module global-var specialization no longer drops
@@ -313,7 +313,7 @@ val globalPickShuffledStrings = (): Boolean =>
     out.for(o => if o == w then found = true else null)
     if found == false then allPresent = false
   )
-  pickOk && length(out) == 3 && allPresent
+  return pickOk && length(out) == 3 && allPresent
 
 val globalShuffledIsPermutation = (): Boolean =>
   reseed(7u64)
@@ -326,7 +326,7 @@ val globalShuffledIsPermutation = (): Boolean =>
   ])
   // Same length, and every original value 1..5 still present exactly once (it is a 5-element
   // distinct set, so "all present" + "right length" ⇒ a permutation).
-  if length(out) != 5 then
+  return if length(out) != 5 then
     false
   else
     var allPresent = true

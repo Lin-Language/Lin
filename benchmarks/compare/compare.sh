@@ -176,7 +176,7 @@ run_cell() {
       fi
       cmd=("$bin") ;;
     rs)
-      if ! rustc -O -o "$bin" "$src" >"$TMPDIR/build.log" 2>&1; then
+      if ! rustc -O -C target-cpu=native -o "$bin" "$src" >"$TMPDIR/build.log" 2>&1; then
         echo "BUILD_FAIL $wl/$lang:" >&2; sed 's/^/    /' "$TMPDIR/build.log" >&2
         CELL="BUILD_FAIL"; return 0
       fi

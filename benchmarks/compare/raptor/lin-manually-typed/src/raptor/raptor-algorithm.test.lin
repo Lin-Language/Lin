@@ -47,7 +47,7 @@ val s = suite("raptor/raptor-algorithm", [
     }
 
     val raptor = createRaptorAlgorithm(timetable, queueFactory, routeScannerFactory)
-    [
+    return [
       expect(raptor["timetable"]["routes"]["routes"]).toBe(routes),
       expect(raptor["timetable"]["stops"]["transfers"]).toBe(transfers),
       expect(raptor["timetable"]["stops"]["interchange"]).toBe(interchange),

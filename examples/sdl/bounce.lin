@@ -94,7 +94,7 @@ val drawFrame = (ren: Ptr, rectBuf: Ptr, eventBuf: Ptr, b: Ball): Ball =>
   SDL_SetRenderDrawColor(ren, 255, 128, 0, 255)
   SDL_RenderFillRect(ren, rectBuf)
   SDL_RenderPresent(ren)
-  next
+  return next
 
 SDL_Init(SDL_INIT_VIDEO)
 val win = withCstr("lin-sdl-bounce", title => SDL_CreateWindow(title, WIDTH, HEIGHT, 0))

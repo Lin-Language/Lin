@@ -51,7 +51,7 @@ export val withCstr = <T>(s: String, body: (Ptr) => T): T =>
   val p = cstr(s)
   val result = body(p)
   free(p)
-  result
+  return result
 
 // Allocate `n` bytes of raw scratch memory.
 // @param n  the byte count to allocate.

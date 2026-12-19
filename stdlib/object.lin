@@ -59,9 +59,9 @@ export val values = <K, V>(obj: { K: V }): V[] =>
   var out: V[] = []
   lin_keys(obj).for(k =>
     val v: V = obj[k]
-    out.push(v)
+    return out.push(v)
   )
-  out
+  return out
 
 // Return the key/value pairs of an object or map.
 // @param obj  a record, an index-signature map, or a `AnyVal` object.
@@ -73,9 +73,9 @@ export val entries = <K, V>(obj: { K: V }): [K, V][] =>
   var out: [K, V][] = []
   lin_keys(obj).for(k =>
     val pair: [K, V] = [k, obj[k]]
-    out.push(pair)
+    return out.push(pair)
   )
-  out
+  return out
 
 // Iterate the key/value pairs of an object or map, calling `f` with each `[key, value]` pair.
 // The callback-taking companion to the array-returning `entries` above — lets you write
@@ -87,7 +87,7 @@ export val entries = <K, V>(obj: { K: V }): [K, V][] =>
 export val entries = <K, V, R>(obj: { K: V }, f: ([K, V]) => R): Null =>
   lin_keys(obj).for(k =>
     val pair: [K, V] = [k, obj[k]]
-    f(pair)
+    return f(pair)
   )
 
 // Build an object from a list of `[key, value]` pairs (the inverse of `entries`). Later pairs with
@@ -102,7 +102,7 @@ export val fromEntries = <K, V>(pairs: [K, V][]): { K: V } =>
   pairs.for(pair =>
     result[pair[0]] = pair[1]
   )
-  result
+  return result
 
 // Shared body of every `invert` overload. NOT exported: on its own `{ V: K }` would accept any `V`
 // as a key type — the exported overloads below are what restrict `V` to the valid key types.
@@ -112,7 +112,7 @@ val invertMap = <K, V>(obj: { K: V }): { V: K } =>
     val v: V = obj[k]
     result[v] = k
   )
-  result
+  return result
 
 // Swap the keys and values of a map: each `value` becomes a key mapping back to its original key.
 // Map keys can only be `String` or an integer type, so `invert` is an overload set over the VALUE
@@ -161,7 +161,7 @@ export val merge = <T>(a: { String: T }, b: { String: T }): { String: T } =>
   lin_keys_any(b).for(k =>
     result[k] = b[k]
   )
-  result
+  return result
 
 // Build a new map containing only the named keys that are present in `obj`.
 // @param obj  the source map.
@@ -174,7 +174,7 @@ export val pick = <T>(obj: { String: T }, ks: String[]): { String: T } =>
     val v = obj[k]
     if v != null then result[k] = v
   )
-  result
+  return result
 
 // Build a new map with the named keys removed.
 // @param obj  the source map.
@@ -189,7 +189,7 @@ export val omit = <T>(obj: { String: T }, ks: String[]): { String: T } =>
   allKeys.for(k =>
     if skip[k] == null then result[k] = obj[k]
   )
-  result
+  return result
 
 // Transform every value of a map, keeping the keys unchanged.
 // @param obj  the source map (value type `V`).
@@ -203,7 +203,7 @@ export val mapValues = <V, W>(obj: { String: V }, f: (V) => W): { String: W } =>
     val v: V = obj[k]
     result[k] = f(v)
   )
-  result
+  return result
 
 // Read the value at `key`, with a fallback when the key is absent. The default's type `D` is
 // separate from the value type `T`, so the result is `T | D` and the default never pollutes `T`.
@@ -219,7 +219,7 @@ export val mapValues = <V, W>(obj: { String: V }, f: (V) => W): { String: W } =>
 // @example counts.get("z", "n/a")    // "n/a"   (independent default type -> Int32 | String)
 export val get = <T, D>(m: { String: T }, key: String, default: D = null): T | D =>
   val v = m[key]
-  if v == null then default else v
+  return if v == null then default else v
 
 // Test whether an object, map, array, or string is empty.
 // @param x  any object, map, array, or string.

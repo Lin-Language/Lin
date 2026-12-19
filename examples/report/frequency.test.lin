@@ -30,7 +30,7 @@ val s = suite("frequency", [
   // --- tally: counts per band, first-seen band starts at 0 then increments ---
   test("counts records per band", () =>
     val t = tally(sample)
-    [
+    return [
       expect(t["A (90-100)"]).toBe(2),
       expect(t["B (80-89)"]).toBe(2),
       expect(t["C (70-79)"]).toBe(1),
@@ -51,7 +51,7 @@ val s = suite("frequency", [
   // --- rendered output is sorted by label and includes the counts ---
   test("renders sorted band lines with counts", () =>
     val out = renderTally(sample)
-    [
+    return [
       expect(out.contains("A (90-100): 2")).toBe(true),
       expect(out.contains("F (<60): 1")).toBe(true)
     ]

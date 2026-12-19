@@ -29,12 +29,12 @@ val s = suite("mesh", [
     val nx = m[3]
     val ny = m[4]
     val nz = m[5]
-    [expect(nx * nx + ny * ny + nz * nz).toBe(1.0)]
+    return [expect(nx * nx + ny * ny + nz * nz).toBe(1.0)]
   ),
 
   test("emissive flag is stored on every vertex", () =>
     val m = sphere(3, 4, white, 1.0)
-    [
+    return [
       expect(m[9]).toBe(1.0),
       expect(m[VERTEX_FLOATS * 5 + 9]).toBe(1.0)
     ]

@@ -5,7 +5,7 @@ import { toFixed, PI } from "std/math"
 val s = suite("vector", [
   test("add sums components", () =>
     val r = add(vec2(1.0, 2.0), vec2(3.0, 4.0))
-    [
+    return [
       expect(r["x"]).toBe(4.0),
       expect(r["y"]).toBe(6.0)
     ]
@@ -13,7 +13,7 @@ val s = suite("vector", [
 
   test("sub subtracts components", () =>
     val r = sub(vec2(5.0, 7.0), vec2(2.0, 3.0))
-    [
+    return [
       expect(r["x"]).toBe(3.0),
       expect(r["y"]).toBe(4.0)
     ]
@@ -21,7 +21,7 @@ val s = suite("vector", [
 
   test("scale multiplies both components", () =>
     val r = scale(vec2(2.0, 3.0), 2.5)
-    [
+    return [
       expect(r["x"]).toBe(5.0),
       expect(r["y"]).toBe(7.5)
     ]

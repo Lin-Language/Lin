@@ -93,7 +93,7 @@ fn test_imported_fn_uses_module_level_val() {
          val GREETING = \"Hi, \"\n\
          val BASE = 10\n\
          val DOUBLE = BASE * 2\n\
-         export val f = (x: Float64): Float64 =>\n  \
+         export val f = (x: Float64): Float64 =>\n  return \
            if x == 1.0 then x + K\n  \
            else x\n\
          export val greet = (name: String): String => \"${GREETING}${name}\"\n\
@@ -146,7 +146,7 @@ fn test_imported_polymorphic_recursion_stays_boxed_without_budget_warning() {
     let _ = std::fs::create_dir_all(&dir);
     std::fs::write(dir.join("lib.lin"),
         "export val nest = <T>(x: T, n: Int32): Int32 =>\n  \
-           if n <= 0 then 0 else 1 + nest([x], n - 1)\n").unwrap();
+           return if n <= 0 then 0 else 1 + nest([x], n - 1)\n").unwrap();
     let main = format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"
 import {{ nest }} from "{}/lib"
@@ -165,7 +165,7 @@ fn test_imported_mutual_polymorphic_recursion_stays_boxed_without_budget_warning
     let dir = std::env::temp_dir().join(format!("lin_mutrec_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     std::fs::write(dir.join("lib.lin"),
-        "val other = <T>(x: T, n: Int32): Int32 =>\n  \
+        "val other = <T>(x: T, n: Int32): Int32 =>\n  return \
            if n <= 0 then 0 else 1 + nest([x], n - 1)\n\
          export val nest = <T>(x: T, n: Int32): Int32 => other(x, n)\n").unwrap();
     let main = format!(r#"import {{ print }} from "std/io"
@@ -750,7 +750,7 @@ fn test_from_as_function_name_with_imports() {
 import { toString } from "std/string"
 
 val from = (x: Int32): Int32 =>
-  x + 1
+  return x + 1
 
 print(toString(from(6)))
 "#);
@@ -866,7 +866,7 @@ fn test_imported_module_var_mutated_by_export() {
         r#"var counter = 10
 export val nextId = (): Int32 =>
   counter = counter + 1
-  counter
+  return counter
 export val peek = (): Int32 => counter
 "#).unwrap();
 
@@ -917,7 +917,7 @@ fn test_declaration_identity_through_reexport_and_cache_restore() {
 export val leaf = (v: Int32): Node => { "kind": "leaf", "v": v }
 export val pair = (l: Node, r: Node): Node => { "kind": "pair", "l": l, "r": r }
 export val total = (n: Node): Int32 =>
-  match n
+  return match n
     is { "kind": "leaf", "v": v } => v
     is { "kind": "pair", "l": l, "r": r } => total(l) + total(r)
 "#).unwrap();
@@ -933,11 +933,11 @@ import { Tree, two, sum } from "./mid"
 type Node = { "name": String, "kids": Node[] }
 
 val kind = (x: Tree | Node): String =>
-  match x
+  return match x
     is Tree => "tree"
     is Node => "local"
 val total = (x: Tree | Node): Int32 =>
-  match x
+  return match x
     is Tree => sum(x)
     else => 0
 val local: Node = { "name": "a", "kids": [] }
@@ -1092,7 +1092,7 @@ fn test_entry_imported_back_definition_side_effect_runs_once_when_read_early() {
         print(early())\n\
         val mk = (): Int32 =>\n\
         \x20 print(\"defining\")\n\
-        \x20 7\n\
+        \x20 return 7\n\
         export val seven = mk()\n\
         print(seven)\n";
     let b_src = "import { seven } from \"./main\"\n\
@@ -1113,7 +1113,7 @@ fn test_imported_exported_function_keeps_its_bounds_check() {
     let bin_path = ws.join(format!("target/lin_test_bounds_{id}"));
     fs::write(&lib_path, r#"export val get = (i: Int32): Int32 =>
   val a: Int32[] = [10, 20, 30]
-  if i < 3 then a[i] else -1
+  return if i < 3 then a[i] else -1
 export val internal = (): Int32 => get(1)
 "#).unwrap();
     fs::write(&src_path, format!(r#"import {{ print }} from "std/io"

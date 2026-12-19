@@ -10,4 +10,4 @@ export val mix = (acc: Int64, i: Int32): Int64 =>
 export val run = (n: Int32, seed: Int64): Int64 =>
   var acc = seed
   range(0, n).for(i => acc = mix(acc, i))
-  acc
+  return acc

@@ -67,12 +67,12 @@ val add = (a: Int32, b: Int32) =>
   a + b
 ```
 
-A block evaluates to its final expression.
+A block in expression position (a `val` initialiser, an `if` branch, a `match` arm) evaluates to its final expression. A function body of more than one statement is different: it produces a value only through `return` (§14.3).
 
 ```txt
 val calculate = (x: Int32): Int32 =>
   val doubled = x * 2
-  doubled + 1
+  return doubled + 1
 ```
 
 A logical line may continue on the next line when the continuation begins with `&&` or `||`. The continuation must be indented at least one level deeper than the start of the line; any deeper indent is acceptable. Multiple stacked continuations are allowed.
@@ -126,6 +126,7 @@ when
 import
 as
 foreign
+return
 null
 true
 false
@@ -1077,9 +1078,9 @@ Mutable bindings are captured by reference in closures.
 val makeCounter = (start: Int32) =>
   var count = start
 
-  () =>
+  return () =>
     count = count + 1
-    count
+    return count
 ```
 
 ### 6.3 Recursive Bindings
@@ -1105,7 +1106,7 @@ scope. Attempting to do so is a **compile-time error**:
 val x = 1
 val f = () =>
   val x = 2  // Error: `x` shadows a binding from an enclosing scope
-  x
+  return x
 ```
 
 This applies to `val`/`var` bindings, lambda and function parameters, and destructuring captures.
@@ -1592,7 +1593,7 @@ val next = (s: StopId): StopId =>
 
 The same applies to integer-literal types over an `Int32` value (`n is 3`, `n is Port` with `type Port = 80 | 443`). The runtime test compares the value (§11.1).
 
-A literal is checked against the **expected type** wherever one is known — a declared return, an annotation, an argument, and through `if`/`else` branches, `match` arms, block tails and callback bodies — so a literal in a branch keeps its literal type: `(c: String): StopId | Null => if c == "r" then "r" else null` type-checks, and a literal that is not a member (`"x"`) is a type error.
+A literal is checked against the **expected type** wherever one is known — a declared return, an annotation, an argument, and through `if`/`else` branches, `match` arms, block tails, `return` expressions and callback bodies — so a literal in a branch keeps its literal type: `(c: String): StopId | Null => if c == "r" then "r" else null` type-checks, and a literal that is not a member (`"x"`) is a type error.
 
 A null test on an **index read** narrows a re-read of the same index place: `if m[k] != null then m[k] …` (and `m[k] ?? d`) reads `m[k]` as `T` rather than `T | Null` in the guarded branch. The place may be **compound** — an identifier root followed by any number of stable index steps (string-literal or simple-identifier keys), e.g. `service["dates"][date]` — so `if service["dates"][date] != null then service["dates"][date]` narrows the inner map read. The narrowing is invalidated if any identifier the place mentions (its root or a key variable) is reassigned, or a write lands through the same root.
 
@@ -1622,33 +1623,90 @@ val add = (a: Int32, b: Int32) =>
   a + b
 ```
 
+A function body takes one of two forms, as in a JavaScript arrow function:
+
+- a **single-expression body**: one expression, written on the `=>` line or on its own indented lines, whose value is the result (§14.2);
+- a **multi-statement body**: more than one statement, which run in order and which produces a value only through `return` (§14.3).
+
 ### 14.2 Single-expression Functions
 
 ```txt
 val add = (a: Int32, b: Int32) => a + b
+val double = x => x * 2
+val sq = (n: Int32) => n * n
 ```
 
-### 14.3 Blocks as Function Bodies
+A body that is a single expression is returned implicitly, wherever it is written: on the `=>` line, on the next line, or as an indented block of one expression. It needs no `return`:
+
+```txt
+val g = (n: Int32): String =>
+  match n
+    is 1 => "one"
+    else => "many"
+```
+
+The branch blocks of a single `if` or `match` are ordinary value blocks and need no `return`. A single-expression body may still contain a `return` in statement position in its branches: `if c then return 1 else 2` is `1` or `2`, and `if c then return 1` alone is `Int32 | Null`. It may span several lines, which is common inside call arguments, where indentation is not significant (§2.2):
+
+```txt
+val rows = trips.map(t =>
+  {
+    ...t,
+    "service": services[t["serviceId"]]
+  }
+)
+```
+
+### 14.3 Multi-statement Bodies and `return`
+
+A body of more than one statement (indented lines, or an inline body with `val`/`var`) is a sequence of statements; the function returns a value only through `return`:
 
 ```txt
 val total = (price: Float64, quantity: Int32): Float64 =>
   val subtotal = price * quantity.toFloat64()
   val tax = subtotal * 0.2
-  subtotal + tax
+  return subtotal + tax
 ```
 
-The final expression is the function result.
+Only the statements of the body itself are counted. A single-expression body whose branches hold several statements is still a single-expression body (§14.2). A body that is just `return e` is also fine.
 
-### 14.4 No `return`
-
-The language does not use `return` because all blocks are expressions.
-
-Invalid:
+A multi-statement body that reaches its end without executing a `return` returns `Null`, like a JavaScript function that falls off its end returning `undefined`. The final expression of such a body is therefore an ordinary statement whose value is discarded, not the result:
 
 ```txt
-val add = (a: Int32, b: Int32) =>
-  return a + b
+val log = (msg: String) =>
+  val line = "log: ${msg}"
+  print(line)                  // more than one statement, no `return`: returns Null
 ```
+
+If the function declares a return type that does not include `Null`, a block that can reach its end is a compile error pointing at the end of the body:
+
+```txt
+val inc = (n: Int32): Int32 =>
+  val m = n + 1
+  m                            // error: missing `return`
+```
+
+`if`, `match` and block expressions remain values wherever an expression is expected: `val x = if c then 1 else 2` is unchanged, and so are the arms of a `match` used as a value. Only the final value of a multi-statement function body needs `return`.
+
+### 14.4 `return`
+
+`return` is a statement. `return expr` leaves the innermost enclosing function with the value of `expr`; a bare `return` leaves it with `Null`.
+
+```txt
+val parseAge = (s: String): Int32 | Error =>
+  val n = s.toInt32()
+  if n is Error then return n
+  if n < 0 then return { "type": "error", "message": "negative age" }
+  return n
+```
+
+- **Anywhere in a function body.** `return` may be used as a statement of the function's body, or as the body of an `if` branch or `match` arm that is itself a statement of that block, to any depth. Statements after a `return` on the same path are unreachable and produce a warning.
+- **Innermost function.** `return` inside a lambda returns from that lambda, not from the function around it. A callback such as `xs.for(x => ...)` cannot end the surrounding function early; use a value-returning combinator (`find`, `while`) or restructure.
+- **Typing.** The function's result type is the union of the types of all returned expressions and, when the end of the body is reachable, `Null`. With a declared return type, each `return` is checked against it. After `if cond then return …`, the code that follows is checked under the condition being false, so `if r is Error then return r` narrows `r` for the rest of the block (§13).
+- **Tail calls.** `return f(x)` in tail position of a self-recursive function is a tail call and is optimised like any other (§28.3); the implementation turns every `return` into the tail value of an `if`/`match` chain, so it adds no cost.
+- **Statement position only.** `return` is not an operand: `f(return 1)` and `1 + return 2` are errors, as is `return` outside any function (module top level) and `return` in an expression body (`x => if c then return 1 else 2`; use an indented block).
+- **Early return with a value binding.** A `val` or `var` initialiser may itself contain a `return` in a branch: `val v = if c then return null else compute()` returns `null` when `c` holds and otherwise binds `v`.
+
+`return` is a reserved word (§2.4).
 
 ### 14.5 Default Parameter Values
 
@@ -2216,7 +2274,7 @@ import { while } from "std/iter"
 var i = 0
 while(() =>
   i = i + 1
-  i < 10
+  return i < 10
 )
 // i == 10
 ```
@@ -2572,7 +2630,7 @@ var count = 0
 
 val p = async(() =>
   count = count + 1    // error: async thunk captures var binding 'count'
-  count
+  return count
 )
 ```
 
@@ -2804,10 +2862,10 @@ A worker's message handler may close over `var` bindings to maintain state acros
 val makeCounter = () =>
   var count = 0
 
-  worker(
+  return worker(
     (msg: String) =>
       count = count + 1
-      count,
+      return count,
 
     () => null
   )
@@ -3024,7 +3082,7 @@ export val fetchWith = (url: String, options: HttpOptions): HttpResponse | Error
 
 export val fetchJson = (url: String): AnyVal | Error =>
   val response = lin_http_fetch(url)
-  if response is Error then response else lin_parse_json(response["body"])
+  return if response is Error then response else lin_parse_json(response["body"])
 
 export val postJson = (url: String, body: AnyVal): HttpResponse | Error =>
   lin_http_fetch_with(url, {
@@ -3504,7 +3562,7 @@ Closures capture `var` bindings by reference. Two closures that capture the same
 
 ### 28.3 Tail Call Optimisation
 
-The compiler performs tail call optimisation for **direct self-recursive calls** in tail position. Recursive idioms (factorial, iterator construction over large sequences) run in constant stack space when expressed tail-recursively. Mutual tail recursion is not optimised.
+The compiler performs tail call optimisation for **direct self-recursive calls** in tail position, including `return f(x)` (§14.4). Recursive idioms (factorial, iterator construction over large sequences) run in constant stack space when expressed tail-recursively. Mutual tail recursion is not optimised.
 
 ### 28.4 Numbers
 

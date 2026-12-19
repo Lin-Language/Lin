@@ -22,7 +22,7 @@ val slugify = (text: String): String =>
     .replaceAll("_", "")
     .replaceAll("(", "")
     .replaceAll(")", "")
-  replaceAll(trim(noPunct), " ", "-")
+  return replaceAll(trim(noPunct), " ", "-")
 
 // Escape the HTML-significant characters so code (and inline-code) renders verbatim.
 // `&` must be replaced first so the entities introduced below are not double-escaped.
@@ -53,7 +53,7 @@ val wrapAlternating = (text: String, delim: String, open: String, close: String)
 // Replace the first [text](url) with an anchor tag, recursing on the remainder.
 val processLinks = (text: String): String =>
   val mid = indexOf(text, "](")
-  if mid == -1 then
+  return if mid == -1 then
     text
   else
     val before = substring(text, 0, mid)
@@ -92,7 +92,7 @@ val processInlineCode = (text: String): String =>
 val urlStart = (s: String): Int32 =>
   val a = indexOf(s, "https://")
   val b = indexOf(s, "http://")
-  if a == -1 then b else if b == -1 then a else if a < b then a else b
+  return if a == -1 then b else if b == -1 then a else if a < b then a else b
 
 // End (exclusive) of the URL starting at `i`: the first space, `)` or `<` (so a URL inside a
 // markdown link's `(…)` stops at the closing paren), or the end of the string.
@@ -150,7 +150,7 @@ val inline = (text: String): String =>
     out = replaceAll(out, "@@LINCODE${j}@@", span)
     j = j + 1
   )
-  out
+  return out
 
 // ---------------------------------------------------------------------------
 // Phase 1: parse markdown source into a JSON array of block records
@@ -180,7 +180,7 @@ val headingLevel = (line: String): Int32 =>
 // Is this an ordered list item? "1. text", "2. text", ...
 val isOrderedItem = (line: String): Boolean =>
   val dot = indexOf(line, ". ")
-  if dot <= 0 then
+  return if dot <= 0 then
     false
   else
     val head = substring(line, 0, dot)
@@ -195,13 +195,13 @@ val isOrderedItem = (line: String): Boolean =>
 // Is this a GFM table row? A trimmed line that both starts and ends with `|`.
 val isTableRow = (line: String): Boolean =>
   val t = trim(line)
-  length(t) > 0 && startsWith(t, "|") && endsWith(t, "|")
+  return length(t) > 0 && startsWith(t, "|") && endsWith(t, "|")
 
 // Is this the separator row beneath a table header? Its cells contain only
 // dashes, colons, spaces and pipes (e.g. "| --- | :--: |").
 val isTableSeparator = (line: String): Boolean =>
   val t = trim(line)
-  if isTableRow(line) == false then
+  return if isTableRow(line) == false then
     false
   else
     var ok = true
@@ -223,7 +223,7 @@ val tableCells = (line: String): String[] =>
   val inner = raw.slice(1, raw.length() - 1)
   var cells: String[] = []
   inner.for(cell => cells = cells.append(replaceAll(trim(cell), "\u{1}PIPE\u{1}", "|")))
-  cells
+  return cells
 
 // The parser threads an immutable state record through one call per line. A record
 // (rather than captured `var`s) is used because the per-line dispatch has to be a
@@ -334,7 +334,7 @@ val openFence = (st: AnyVal, trimmed: String): AnyVal =>
     trimmed.substring(3, trimmed.length()).trim()
   else
     ""
-  {
+  return {
     ...flushBuffers(st),
     "inCode": true,
     "codeLang": lang,
@@ -343,7 +343,7 @@ val openFence = (st: AnyVal, trimmed: String): AnyVal =>
 
 val addHeading = (st: AnyVal, line: String, level: Int32): AnyVal =>
   val blocks = flushedBlocks(st).append({ "kind": "heading", "level": level, "text": line.substring(level + 1).trim() })
-  {
+  return {
     ...st,
     "blocks": blocks,
     "para": [],
@@ -355,7 +355,7 @@ val addHeading = (st: AnyVal, line: String, level: Int32): AnyVal =>
 
 val addHr = (st: AnyVal): AnyVal =>
   val blocks = flushedBlocks(st).append({ "kind": "hr" })
-  {
+  return {
     ...st,
     "blocks": blocks,
     "para": [],
@@ -368,7 +368,7 @@ val addHr = (st: AnyVal): AnyVal =>
 // Flush paragraph, list and table, but keep accumulating consecutive quote lines.
 val addQuoteLine = (st: AnyVal, line: String): AnyVal =>
   val blocks = withTableFlushed(withListFlushed(withParagraphFlushed(st["blocks"], st), st), st)
-  {
+  return {
     ...st,
     "blocks": blocks,
     "para": [],
@@ -384,7 +384,7 @@ val addListItem = (st: AnyVal, text: String, ordered: Boolean): AnyVal =>
   val kindChanged = length(st["items"]) > 0 && st["ordered"] != ordered
   val blocks = if kindChanged then withListFlushed(base, st) else base
   val items = if kindChanged then [] else st["items"]
-  {
+  return {
     ...st,
     "blocks": blocks,
     "para": [],
@@ -406,11 +406,11 @@ val addListContinuation = (st: AnyVal, text: String): AnyVal =>
   val items = st["items"]
   val last = length(items) - 1
   val merged = slice(items, 0, last).append("${items[last]} ${text}")
-  { ...st, "items": merged }
+  return { ...st, "items": merged }
 
 val addParagraphLine = (st: AnyVal, line: String): AnyVal =>
   val blocks = withTableFlushed(withListFlushed(withQuoteFlushed(st["blocks"], st), st), st)
-  {
+  return {
     ...st,
     "blocks": blocks,
     "quote": [],
@@ -463,7 +463,7 @@ val addTableRow = (st: AnyVal, line: String): AnyVal =>
 // Dispatch one line to the handler that matches its markdown role.
 val parseLine = (st: AnyVal, line: String): AnyVal =>
   val trimmed = trim(line)
-  if st["inCode"] then
+  return if st["inCode"] then
     handleCodeLine(st, line, trimmed)
   else if startsWith(trimmed, "```") then
     openFence(st, trimmed)
@@ -504,14 +504,14 @@ export val parseBlocks = (source: String): AnyVal =>
   source.split("\n").for(line => state = parseLine(state, line))
   // Close an unterminated code fence, then flush trailing buffers.
   val finalState = flushBuffers(closeOpenCode(state))
-  finalState["blocks"]
+  return finalState["blocks"]
 
 // ---------------------------------------------------------------------------
 // Phase 2: render the JSON block model to an HTML fragment
 // ---------------------------------------------------------------------------
 val renderBlock = (block: AnyVal): String =>
   val kind = block["kind"]
-  if kind == "heading" then
+  return if kind == "heading" then
     val level = block["level"]
     val text = block["text"]
     "<h${level} id=\"${slugify(text)}\">${inline(text)}</h${level}>\n"
@@ -549,7 +549,7 @@ val renderBlock = (block: AnyVal): String =>
 export val renderBlocks = (blocks: AnyVal): String =>
   var html = ""
   blocks.for(block => html = "${html}${renderBlock(block)}")
-  html
+  return html
 
 // Convenience composition used by the site builder.
 export val markdownToHtml = (source: String): String =>

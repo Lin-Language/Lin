@@ -32,7 +32,7 @@ optres, bytecode, analytics, csvparse, hashjoin.
   tens of ms; scaling it for Lin would make the other languages take minutes).
 - **Fairness rules.** Matched algorithm over matched idiom; identical data structures and sizes (e.g.
   dijkstra uses a linear-scan priority queue and integer-indexed arrays everywhere, and generates its
-  graph in code so no language pays a parse cost); default optimised builds (`rustc -O`, `go build`,
+  graph in code so no language pays a parse cost); default optimised builds (`rustc -O -C target-cpu=native`, `go build`,
   Lin O2); single-threaded workloads use no threads; parallel uses each language's native parallelism
   with 8 workers (Python `multiprocessing`); async uses bounded concurrency 50 everywhere; one warm-up run;
   same machine and session only. Whole-process wall-clock, start-up included, min of `RUNS` (default 5).
@@ -420,7 +420,12 @@ A direct self tail call stores its arguments into the parameter slots and branch
 header; `mem2reg` turns the slots into phis, giving a native loop in constant stack (the guarantee of spec
 §28.3). Mutual tail recursion is not optimised, and neither is a self tail call that relies on default arguments
 (it goes through the default-fill adapter as an ordinary call): pass every argument explicitly in a recursive tail
-call. The tail position is marked by the checker (`is_tail`).
+call. The tail position is marked by the checker (`is_tail`). `return f(x)` is a tail call: `return` is eliminated
+before checking (COMPILER.md § `return` elimination), so a `return` in tail position is the tail value of an `if`/`match`
+chain and the passes that reason about a function's result (tail calls, destination passing, Copy records, flat pairs,
+escape analysis) see the same IR as the equivalent nested `if`/`else` without `return`. Duplicating the statements
+that follow a branch into every branch that falls through is the only cost, and it is bounded by the number of such
+branches (an `if … then return` guard has one fall-through path, so nothing is duplicated).
 
 **Constant-trip loops.** A small (at most 160 IR instructions) self-tail-recursive function whose integer counter is
 compared with a constant and advanced by a constant, called from at most three sites that each pass a constant start

@@ -11,7 +11,7 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
     // is recorded in `local_fn_exprs`, so the inlined copy builds the same tagged array.
     if let TypedStmt::Val { value: TypedExpr::Function { body, ret_type, .. }, .. } = stmt {
         if ret_type.is_any_val() || matches!(ret_type, Type::Array(i) if i.is_any_val()) {
-            if let Some(nb) = super::coerce::retag_fresh_literal_for_anyval(body) {
+            if let Some(nb) = super::coerce::retag_for_slot(body, ret_type) {
                 let mut s2 = stmt.clone();
                 if let TypedStmt::Val { value: TypedExpr::Function { body: b2, .. }, .. } = &mut s2 {
                     **b2 = nb;
@@ -23,7 +23,7 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
     if let TypedStmt::Val { ty, value, .. } | TypedStmt::Var { ty, value, .. } = stmt {
         let any_ty = ty.is_any_val() || matches!(ty, Type::Array(i) if i.is_any_val());
         let retagged = if any_ty {
-            super::coerce::retag_fresh_literal_for_anyval(value)
+            super::coerce::retag_for_slot(value, ty)
         } else if matches!(ty, Type::Object { .. }) {
             super::coerce::retag_object_literal_fields(value, ty)
         } else {

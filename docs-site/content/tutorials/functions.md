@@ -19,7 +19,7 @@ Single-expression functions can go on one line.
 
 ## Multi-line function bodies
 
-A function body with multiple statements uses indentation. The last expression is the return value:
+A function body with multiple statements uses indentation. A body of several statements returns a value with `return`, as in a JavaScript arrow function with braces:
 
 ```lin
 import { print } from "std/io"
@@ -27,10 +27,16 @@ import { print } from "std/io"
 val total = (price: Float64, qty: Int32): Float64 =>
   val subtotal = price * qty
   val tax = subtotal * 0.2
-  subtotal + tax
+  return subtotal + tax
 ```
 
-There is no `return` keyword — the result of the last expression is returned automatically.
+A single-expression body returns its expression implicitly, even when it is written on its own indented lines, so `return` is only needed in bodies of several statements. A body that ends without a `return` returns `Null`. `return` may appear earlier in the body to leave the function early, and a bare `return` returns `Null`:
+
+```lin
+val safeDivide = (a: Int32, b: Int32): Int32 | Null =>
+  if b == 0 then return null
+  return a / b
+```
 
 ## Calling functions
 
@@ -208,9 +214,9 @@ val result = addFive(3)   // 8
 ```lin
 val makeCounter = () =>
   var count = 0
-  () =>
+  return () =>
     count = count + 1
-    count
+    return count
 
 val counter = makeCounter()
 counter()   // 1

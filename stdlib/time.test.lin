@@ -12,7 +12,7 @@ val s = suite("std/time", [
 
   test("elapsed is non-negative", () =>
     val t = startTimer()
-    [
+    return [
       expect(t.elapsed() >= 0).toBe(true)
     ]
   ),
@@ -32,7 +32,7 @@ val s = suite("std/time", [
   test("sleepMicros runs and elapsed stays non-negative", () =>
     val t = startTimer()
     sleepMicros(500)
-    [
+    return [
       expect(t.elapsed() >= 0).toBe(true)
     ]
   ),
@@ -54,12 +54,12 @@ val s = suite("std/time", [
   // `toBe(...)` would default to Int32 and truncate (a separate literal-typing issue).
   test("fromIso parses a UTC datetime", () =>
     val expected: Int64 = 1705314600000
-    [expect(fromIso("2024-01-15T10:30:00Z")).toBe(expected)]
+    return [expect(fromIso("2024-01-15T10:30:00Z")).toBe(expected)]
   ),
 
   test("fromIso parses a bare date as UTC midnight", () =>
     val expected: Int64 = 1705276800000
-    [expect(fromIso("2024-01-15")).toBe(expected)]
+    return [expect(fromIso("2024-01-15")).toBe(expected)]
   ),
 
   test("fromIso respects a timezone offset", () => [
@@ -68,14 +68,14 @@ val s = suite("std/time", [
 
   test("fromIso returns an Error on garbage", () =>
     val r = fromIso("not a date")
-    [expect(r["type"]).toBe("error")]
+    return [expect(r["type"]).toBe("error")]
   ),
 
   // --- parse (strftime-style pattern) ---
   test("parse reads a pattern into a timestamp", () =>
     val midnight: Int64 = 1705276800000
     val withTime: Int64 = 1705314600000
-    [
+    return [
       expect(parse("2024-01-15", "%Y-%m-%d")).toBe(midnight),
       expect(parse("15/01/2024 10:30", "%d/%m/%Y %H:%M")).toBe(withTime)
     ]
@@ -83,13 +83,13 @@ val s = suite("std/time", [
 
   test("parse returns an Error on mismatch", () =>
     val r = parse("bad", "%Y-%m-%d")
-    [expect(r["type"]).toBe("error")]
+    return [expect(r["type"]).toBe("error")]
   ),
 
   // format and parse round-trip
   test("format and parse round-trip a timestamp", () =>
     val ts: Int64 = 1705314600000
-    [
+    return [
       expect(parse(format(ts, "%Y-%m-%dT%H:%M:%S"), "%Y-%m-%dT%H:%M:%S")).toBe(ts)
     ]
   )

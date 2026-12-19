@@ -11,7 +11,7 @@ val safeDiv = (a: Int32, b: Int32): Int32 | Error =>
 
 val chain = (a: Int32): Int32 | Error =>
   val r = safeDiv(100, a)
-  match r
+  return match r
     is Error => r
     else => safeDiv(r, 2)
 
@@ -32,7 +32,7 @@ val body = (i: Int32): Null =>
   var n = 0
   while(() =>
     n = n + 3
-    n < 10
+    return n < 10
   )
   print("while ${n}")
   val rg = range(0, 10, 3)

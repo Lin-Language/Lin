@@ -27,7 +27,7 @@ export val PWM_PERIOD = 1000.0
 // (matching Motor::set's leading clamp).
 export val motorCommand = (speed: Float64): MotorCommand =>
   val s = speed.clamp(-1.0, 1.0)
-  if s > 0.0 then
+  return if s > 0.0 then
     { "channel": "rpwm", "duty": (s * PWM_PERIOD).round().toInt32() }
   else if s < 0.0 then
     { "channel": "lpwm", "duty": (s.abs() * PWM_PERIOD).round().toInt32() }

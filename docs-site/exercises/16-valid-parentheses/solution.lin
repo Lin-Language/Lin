@@ -8,7 +8,7 @@ export val solve = (s: String): Boolean =>
   var valid = true
   range(0, length(s)).for(i =>
     val c = at(s, i)
-    if c == "(" || c == "[" || c == "{" then
+    return if c == "(" || c == "[" || c == "{" then
       stack.push(c)
     else
       val n = length(stack)
@@ -22,4 +22,4 @@ export val solve = (s: String): Boolean =>
         else
           valid = false
   )
-  valid && length(stack) == 0
+  return valid && length(stack) == 0

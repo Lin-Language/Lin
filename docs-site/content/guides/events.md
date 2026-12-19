@@ -142,7 +142,7 @@ val main = (): Null =>
         send(sink, { "name": f[0], "score": parseInt32(f[1]) })
   )
 
-  match streamResult
+  return match streamResult
     is Error => print("stream failed")
     else =>
       val total: Int32 | Error = drain(sink, SAMPLE)
@@ -156,10 +156,6 @@ main()
 
 Swapping the source for an archive is the only change needed to read straight from a `.tar.gz` —
 `readStream("feed.tar.gz").gunzip().untar((meta, data) => …)` — and the emitter half is identical.
-
-> Lin has no statement separators: when a block's last expression has a value but the enclosing
-> function is declared `: Null` (e.g. `main` ending on an `emit`, which returns the listener count),
-> end it with a `print(...)` or a bare `null`.
 
 ## What's next?
 

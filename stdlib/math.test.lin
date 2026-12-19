@@ -172,7 +172,7 @@ val s = suite("std/math", [
 
   test("random returns value in [0, 1)", () =>
     val r = random()
-    [
+    return [
       expect(r >= 0.0 && r < 1.0).toBe(true)
     ]
   ),

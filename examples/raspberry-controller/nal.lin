@@ -82,4 +82,4 @@ export val parseNals = (b: UInt8[]): NalUnit[] =>
     else
       false
   )
-  acc
+  return acc
