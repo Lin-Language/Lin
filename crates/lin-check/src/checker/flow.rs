@@ -59,8 +59,9 @@ impl Checker {
     }
 
     /// On entering a closure: a variable that is assigned anywhere after the closure (or after the
-    /// outermost function between the variable's declaration and the closure) can change under it,
-    /// so the closure must not read it as narrowed from outside. Undone by `leave_closure`.
+    /// outermost function between the variable's declaration and the closure), or that a closure
+    /// which is still reachable assigns, can change under it, so the closure must not read it as
+    /// narrowed from outside. Undone by `leave_closure`.
     pub(crate) fn enter_closure(&mut self, start: u32) -> usize {
         let mark = self.env.flow_mark();
         for (name, slot) in self.env.narrowed_vars() {
@@ -74,7 +75,8 @@ impl Checker {
                 .min()
                 .unwrap_or(start)
                 .min(start);
-            if self.assign_positions.get(&name).is_some_and(|ps| ps.iter().any(|p| *p > from)) {
+            let reassigned = self.assign_positions.get(&name).is_some_and(|ps| ps.iter().any(|p| *p > from));
+            if reassigned || self.escaped_assigned.contains(&slot) {
                 self.env.widen_slot(slot);
             }
         }
