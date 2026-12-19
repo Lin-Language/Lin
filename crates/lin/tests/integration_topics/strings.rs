@@ -876,3 +876,58 @@ print(toString(big))           // 18446744073709551615 (was -1)
 "####, &["true", "true", "true", "true", "9223372036854775808", "18446744073709551615"]),
     ]);
 }
+
+const SUBSTRING_PARSE_SRC: &str = r##"import { print } from "std/io"
+import { substring } from "std/string"
+import { parseInt32, parseInt64, parseUInt8, parseUInt16, parseUInt32, parseUInt64, parseFloat32, parseFloat64 } from "std/number"
+import { for } from "std/iter"
+
+val inputs = ["12345", "-42", "  7  ", "+9", "", "0", "007", "2147483647", "2147483648", "-2147483649", "99999999999", "18446744073709551616", "1.5e3", "x12y", "1 2", "日本123語", "é42é", "255", "256", "65536", "3.14abc", "nan"]
+val bounds = [-9, -3, -1, 0, 1, 2, 3, 5, 8, 100]
+inputs.for(s =>
+  bounds.for(i =>
+    bounds.for(j =>
+      print("${parseInt32(substring(s, i, j))} ${parseInt64(substring(s, i, j))} ${parseUInt8(substring(s, i, j))} ${parseUInt16(substring(s, i, j))} ${parseUInt32(substring(s, i, j))} ${parseUInt64(substring(s, i, j))} ${parseFloat32(substring(s, i, j))} ${parseFloat64(substring(s, i, j))}")
+    )
+  )
+)
+"##;
+
+#[test]
+fn test_parsing_a_substring_in_place_matches_parsing_the_copy() {
+    let fused = run(SUBSTRING_PARSE_SRC);
+    let copied = run_env(SUBSTRING_PARSE_SRC, &[("LIN_NO_PARSE_RANGE_FUSE", "1")]);
+    assert_eq!(fused.len(), 22 * 10 * 10);
+    assert_eq!(fused, copied);
+    assert_eq!(fused[3 * 100], "0 0 0 0 0 0 0.0 0.0");
+    assert!(fused.iter().any(|l| l.starts_with("12345 12345 ")));
+}
+
+#[test]
+fn test_substring_parse_fuses_only_when_the_substring_has_no_other_use() {
+    let fused = build_ir(r#"import { print } from "std/io"
+import { substring } from "std/string"
+import { parseInt32 } from "std/number"
+val s = "abc123def"
+print("${parseInt32(substring(s, 3, 6))}")
+"#);
+    assert!(fused.contains("lin_parse_int32_range"), "the substring should be parsed in place");
+    let kept = build_ir(r#"import { print } from "std/io"
+import { substring } from "std/string"
+import { parseInt32 } from "std/number"
+val s = "abc123def"
+val part = substring(s, 3, 6)
+print("${parseInt32(part)} ${part}")
+"#);
+    assert!(!kept.contains("lin_parse_int32_range"), "a substring that is also used must still be built");
+    assert_eq!(
+        run(r#"import { print } from "std/io"
+import { substring } from "std/string"
+import { parseInt32 } from "std/number"
+val s = "abc123def"
+val part = substring(s, 3, 6)
+print("${parseInt32(part)} ${part} ${parseInt32(substring(s, 3, 5))}")
+"#),
+        vec!["123 123 12"]
+    );
+}

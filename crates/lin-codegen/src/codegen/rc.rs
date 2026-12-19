@@ -755,6 +755,90 @@ impl<'ctx> Codegen<'ctx> {
         f
     }
 
+    /// The generated element-drop loop `void(slots: ptr, len: i64)` of a tagged (0xFF) array whose
+    /// static element type is the sum `sum_ty`: a `TAG_SUMNODE` slot is released inline (the node's own
+    /// generated drop function at zero, the runtime for a node of another layout), and every other tag
+    /// is sent to `lin_array_release_elem`, so a value written through an `AnyVal` view is released
+    /// exactly as the runtime's generic walk would. Stored in the array header (`elem_drop`).
+    pub(crate) fn sum_array_drop_fn(&mut self, sum_ty: &Type) -> FunctionValue<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let name = format!("__dropSA_{:x}", Self::sum_layout_hash(&canon));
+        if let Some(f) = self.module.get_function(&name) {
+            return f;
+        }
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let void_ty = self.context.void_type();
+        let f = self.module.add_function(
+            &name,
+            void_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false),
+            Some(inkwell::module::Linkage::Internal),
+        );
+        self.mark_user_fn_nounwind(f);
+        let release_elem = self.get_or_declare_fn("lin_array_release_elem", void_ty.fn_type(&[ptr_ty.into()], false));
+        let saved_bb = self.builder.get_insert_block();
+        let saved_dbg = self.enter_helper_fn_dbg();
+
+        let entry = self.context.append_basic_block(f, "entry");
+        let head_bb = self.context.append_basic_block(f, "dropSA_head");
+        let body_bb = self.context.append_basic_block(f, "dropSA_body");
+        let node_bb = self.context.append_basic_block(f, "dropSA_node");
+        let other_bb = self.context.append_basic_block(f, "dropSA_other");
+        let latch_bb = self.context.append_basic_block(f, "dropSA_latch");
+        let exit_bb = self.context.append_basic_block(f, "dropSA_exit");
+        let slots = f.get_nth_param(0).unwrap().into_pointer_value();
+        let len = f.get_nth_param(1).unwrap().into_int_value();
+        self.builder.position_at_end(entry);
+        self.builder.unconditional_branch(head_bb);
+        self.builder.position_at_end(head_bb);
+        let i = self.builder.phi(i64_ty, "dropSA_i");
+        let more = self.builder.int_compare(IntPredicate::ULT, i.as_basic_value().into_int_value(), len, "dropSA_more");
+        self.builder.conditional_branch(more, body_bb, exit_bb);
+        self.builder.position_at_end(body_bb);
+        let off = self.builder.int_mul(i.as_basic_value().into_int_value(), i64_ty.const_int(16, false), "dropSA_off");
+        let slot_p = unsafe { self.builder.gep(i8_ty, slots, &[off], "dropSA_slot") };
+        let tag = self.builder.load(i8_ty, slot_p, "dropSA_tag").into_int_value();
+        let is_node = self.builder.int_compare(
+            IntPredicate::EQ, tag, i8_ty.const_int(lin_common::tags::TAG_SUMNODE as u64, false), "dropSA_isnode");
+        self.builder.conditional_branch(is_node, node_bb, other_bb);
+        self.builder.position_at_end(node_bb);
+        let payload_p = unsafe { self.builder.gep(i8_ty, slot_p, &[i64_ty.const_int(8, false)], "dropSA_payload_p") };
+        let node = self.builder.load(ptr_ty, payload_p, "dropSA_node").into_pointer_value();
+        self.emit_sumnode_release_inline(node, &canon);
+        self.builder.unconditional_branch(latch_bb);
+        self.builder.position_at_end(other_bb);
+        self.builder.call(release_elem, &[slot_p.into()], "");
+        self.builder.unconditional_branch(latch_bb);
+        self.builder.position_at_end(latch_bb);
+        let next = self.builder.int_add(i.as_basic_value().into_int_value(), i64_ty.const_int(1, false), "dropSA_next");
+        self.builder.unconditional_branch(head_bb);
+        i.add_incoming(&[(&i64_ty.const_zero(), entry), (&next, latch_bb)]);
+        self.builder.position_at_end(exit_bb);
+        self.builder.r#return(None);
+
+        if let Some(bb) = saved_bb {
+            self.builder.position_at_end(bb);
+        }
+        self.leave_helper_fn_dbg(saved_dbg);
+        f
+    }
+
+    /// Allocate a tagged array with capacity `cap`; an array whose static element type is a sum gets
+    /// the generated element-drop loop (`sum_array_drop_fn`).
+    pub(crate) fn tagged_array_alloc(&mut self, cap: inkwell::values::IntValue<'ctx>, arr_ty: &Type, name: &str) -> BasicValueEnum<'ctx> {
+        if let Type::Array(e) = arr_ty {
+            if Self::is_sum_type(e) {
+                let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+                let i64_ty = self.context.i64_type();
+                let drop_fn = self.sum_array_drop_fn(e).as_global_value().as_pointer_value();
+                let alloc_d = self.get_or_declare_fn("lin_array_alloc_d", ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
+                return self.builder.call(alloc_d, &[cap.into(), drop_fn.into()], name).try_as_basic_value().unwrap_basic();
+            }
+        }
+        self.builder.call(self.rt.array_alloc, &[cap.into()], name).try_as_basic_value().unwrap_basic()
+    }
+
     /// Key identifying a generated drop function: the heap slots in layout order, with a resolved
     /// nested record contributing its own key and an unresolved self-reference contributing `?`.
     fn sealed_drop_key(fields: &indexmap::IndexMap<String, Type>) -> String {

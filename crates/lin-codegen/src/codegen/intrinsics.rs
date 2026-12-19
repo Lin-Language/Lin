@@ -550,6 +550,16 @@ impl<'ctx> Codegen<'ctx> {
                         // (a `TaggedVal*`) is projected to a node first.
                         let elem_is_boxed_sum = elem_is_kp_sum
                             && elem_repr.map_or(false, |r| r.sumnode_sum_ty().is_none());
+                        if elem_is_kp_sum && !elem_is_boxed_sum && !Self::is_union_type(&arr_ty) {
+                            // The slot takes over a reference to the node: the caller's own when the pass
+                            // consumed the operand, a fresh retain otherwise.
+                            let node = elem.into_pointer_value();
+                            if !elem_node_consumed {
+                                self.emit_rc_retain_inline(node);
+                            }
+                            self.sum_array_push_owned_inline(arr_raw, node);
+                            return ptr_ty.const_null().into();
+                        }
                         let mut projected_node = None;
                         let elem_tagged = if elem_is_boxed_sum {
                             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -625,7 +635,7 @@ impl<'ctx> Codegen<'ctx> {
                 if let Some(fields) = Self::sealed_array_elem(ret_ty).map(|f| f.clone()) {
                     return self.sealed_ptr_array_alloc(cap, &fields, "ir_sarr_alloc");
                 }
-                self.builder.call(self.rt.array_alloc, &[cap.into()], "ir_arr_alloc").try_as_basic_value().unwrap_basic()
+                self.tagged_array_alloc(cap, ret_ty, "ir_arr_alloc")
             }
             Intrinsic::FlatArrayAlloc(kind) => {
                 let cap = match args.first() {
