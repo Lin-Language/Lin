@@ -1,5 +1,5 @@
-//! `return` statements (ADR-050, spec §14): implicit return only for one-line bodies, `return` in block
-//! bodies, early return, typing and narrowing, diagnostics, tail calls, and ownership on every exit.
+//! `return` statements (ADR-050, spec §14): implicit return for single-expression bodies, `return` in
+//! multi-statement bodies, early return, typing and narrowing, diagnostics, tail calls, and ownership on every exit.
 
 #[allow(unused_imports)]
 use super::*;
@@ -1536,4 +1536,307 @@ fn test_return_early_returns_that_only_read_leave_the_aggregate_shareable() {
         "{SHARED_HEAD}val peek = (c: Boolean): Int32 =>\n  if c then return g[0]\n  return gg[1][0]\nprint(toString(peek(true) + peek(false)))\nprint(toString(await(read)))\n"
     );
     assert_eq!(run(&src), ["3", "5"]);
+}
+
+#[test]
+fn test_return_diverging_branch_contributes_no_narrowing_loss_at_the_join() {
+    let out = run(&prog(
+        r#"
+val f = (c: Boolean): Int32 =>
+  var x: Int32 | Null = 5
+  if x == null then return 0
+  if c then
+    x = null
+    return 0
+  return x + 1
+val g = (n: Int32): Int32 =>
+  var x: Int32 | Null = n
+  if x == null then return 0
+  match n
+    is 1 =>
+      x = null
+      return -1
+    is 2 => return -2
+    else => print("other")
+  return x + 10
+print(toString(f(false)))
+print(toString(f(true)))
+print(toString(g(1)))
+print(toString(g(2)))
+print(toString(g(3)))
+"#,
+    ));
+    assert_eq!(out, ["6", "0", "-1", "-2", "other", "13"]);
+}
+
+#[test]
+fn test_return_surviving_branch_assignment_still_invalidates_the_narrowing() {
+    rejects(
+        r#"
+val f = (c: Boolean): Int32 =>
+  var x: Int32 | Null = 5
+  if x == null then return 0
+  if c then
+    x = null
+  return x + 1
+"#,
+        "Cannot apply operator",
+    );
+    rejects(
+        r#"
+val f = (c: Boolean): Int32 =>
+  var x: Int32 | Null = 5
+  if x == null then return 0
+  if c then
+    x = null
+  else
+    return 1
+  return x + 1
+"#,
+        "Cannot apply operator",
+    );
+}
+
+#[test]
+fn test_return_narrowing_after_an_early_return_is_invalidated_by_closures_and_callbacks() {
+    rejects(
+        r#"
+val f = (): Int32 =>
+  var x: Int32 | Null = 5
+  if x == null then return 0
+  val get = (): Int32 => x + 1
+  x = null
+  return get()
+"#,
+        "Cannot apply operator",
+    );
+    rejects(
+        r#"
+val f = (): Int32 =>
+  var x: Int32 | Null = 5
+  if x == null then return 0
+  val clear = (): Null =>
+    x = null
+    return null
+  clear()
+  return x + 1
+"#,
+        "Cannot apply operator",
+    );
+    rejects(
+        r#"
+val f = (): Int32 =>
+  var x: Int32 | Null = 5
+  if x == null then return 0
+  range(0, 2).for(i => x = null)
+  return x + 1
+"#,
+        "Cannot apply operator",
+    );
+}
+
+#[test]
+fn test_return_inside_a_callback_leaves_only_that_callback() {
+    let out = run(&prog(
+        r#"
+val f = (): Int32 =>
+  var n = 0
+  range(0, 5).for(i =>
+    if i > 1 then return null
+    n = n + 1
+  )
+  val ys = range(0, 4).map(i => if i == 2 then return 100 else i)
+  return n + ys[2] + ys[3]
+print(toString(f()))
+"#,
+    ));
+    assert_eq!(out, ["105"]);
+}
+
+#[test]
+fn test_return_around_local_function_groups() {
+    let out = run(&prog(
+        r#"
+val f = (n: Int32): Int32 =>
+  if n < 0 then return -1
+  val bonus = n * 10
+  val even = (k: Int32): Boolean =>
+    if k < 0 then return false
+    if k == 0 then return true
+    return odd(k - 1)
+  if n == 99 then return 99
+  val mid = n + 1
+  val odd = (k: Int32): Boolean =>
+    if k == 0 then return false
+    val r = even(k - 1)
+    return r
+  return if even(n) then bonus + mid else mid
+print(toString(f(4)))
+print(toString(f(5)))
+print(toString(f(-3)))
+print(toString(f(99)))
+"#,
+    ));
+    assert_eq!(out, ["45", "6", "-1", "99"]);
+}
+
+#[test]
+fn test_return_local_function_group_used_before_a_captured_binding_is_still_rejected() {
+    let err = run_expect_err(&prog(
+        r#"
+val f = (n: Int32): Int32 =>
+  val even = (k: Int32): Boolean => if k == 0 then true else odd(k - 1)
+  val r = even(n)
+  if n == 0 then return 0
+  val late = n * 2
+  val odd = (k: Int32): Boolean => if k == 0 then false else (late > 0 && even(k - 1))
+  return 1
+print(toString(f(4)))
+"#,
+    ));
+    assert!(err.contains("is used before `late`"), "{err}");
+}
+
+#[test]
+fn test_return_after_a_short_circuit_whose_right_side_reassigns_a_var() {
+    let out = run(&prog(
+        r#"
+val f = (c: Boolean, n: Int32): Int32 =>
+  var t = 0
+  val ok = c && (if n > 0 then
+    t = 5
+    true
+  else false)
+  if ok then return t
+  return t + 100
+print(toString(f(true, 1)))
+print(toString(f(true, 0)))
+print(toString(f(false, 1)))
+"#,
+    ));
+    assert_eq!(out, ["5", "100", "100"]);
+    rejects(
+        r#"
+val f = (c: Boolean, n: Int32): Int32 =>
+  var x: Int32 | Null = 5
+  if x == null then return 0
+  val ok = c && (if n > 0 then
+    x = null
+    true
+  else false)
+  if ok then return 7
+  return x + 1
+"#,
+        "Cannot apply operator",
+    );
+}
+
+#[test]
+fn test_return_empty_arrays_are_materialised_in_the_joined_result_type() {
+    let out = run(&prog(
+        r#"
+val f = (c: Boolean): Int32[] =>
+  if c then return []
+  val xs: Int32[] = [1, 2]
+  return xs
+val g = (c: Boolean) =>
+  if c then return []
+  val xs: Int32[] = [1, 2]
+  return xs
+val h = (c: Boolean) =>
+  if c then return []
+  return [3, 4]
+val o = (c: Boolean) =>
+  if c then return { "a": [] }
+  return { "a": [1, 2] }
+val m = (c: Boolean, n: Int32) =>
+  if n == 1 then return [1]
+  if c then return []
+  return [2, 3]
+val a = f(true)
+push(a, 9)
+val b = g(true)
+push(b, 8)
+val d = h(true)
+push(d, 7)
+val e = o(true)
+push(e["a"], 5)
+print(toString(a))
+print(toString(b))
+print(toString(d))
+print(toString(e["a"]))
+print(toString(m(true, 0)))
+print(toString(m(false, 1)))
+"#,
+    ));
+    assert_eq!(out, ["[9]", "[8]", "[7]", "[5]", "[]", "[1]"]);
+}
+
+#[test]
+fn test_return_empty_array_from_an_unannotated_call_joined_with_a_typed_array_is_rejected() {
+    rejects(
+        r#"
+val mk = () => []
+val f = (c: Boolean, n: Int32) =>
+  if n == 1 then return mk()
+  if c then return [3]
+  return [1, 2]
+"#,
+        "cannot infer the element type of this empty array",
+    );
+    let out = run(&prog(
+        r#"
+val mk = (): Int32[] => []
+val f = (c: Boolean) =>
+  if c then return mk()
+  return [1, 2]
+val y = f(true)
+push(y, 8)
+print(toString(y))
+"#,
+    ));
+    assert_eq!(out, ["[8]"]);
+}
+
+#[test]
+fn test_return_does_not_let_a_val_with_effects_move_past_it() {
+    let out = run(&prog(
+        r#"
+var log = 0
+val bump = (): Int32 =>
+  log = log + 1
+  return log
+val f = (c: Boolean): Int32 =>
+  val x = bump()
+  if c then return log
+  return x + log
+print(toString(f(true)))
+print(toString(f(false)))
+val g = (c: Boolean, n: Int32): Int32 =>
+  var v = n
+  val snapshot = v
+  if c then
+    v = 100
+    return v + snapshot
+  v = v + 1
+  return snapshot + v
+print(toString(g(true, 5)))
+print(toString(g(false, 5)))
+"#,
+    ));
+    assert_eq!(out, ["1", "4", "105", "11"]);
+}
+
+#[test]
+fn test_return_does_not_let_a_faulting_val_move_past_it() {
+    let err = run_expecting_fault(&prog(
+        r#"
+val h = (xs: Int32[], i: Int32): Int32 =>
+  val e = xs[i]
+  if i > 5 then return -1
+  return e
+print(toString(h([1, 2, 3], 7)))
+"#,
+    ));
+    assert!(err.contains("out of bounds"), "{err}");
 }

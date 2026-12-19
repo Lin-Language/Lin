@@ -67,6 +67,41 @@ impl Checker {
         !single_expression && !(self.legacy_block_tail && !lin_parse::return_check::stmt_ret(body))
     }
 
+    /// Materialise the empty arrays of every value that leaves the function (each `return` value
+    /// and each tail leaf) in the function's result type, as an `if`/`match` join does for its
+    /// branches.
+    pub(crate) fn adopt_result_values(&self, body: &mut TypedExpr, result: &Type) -> Result<(), Diagnostic> {
+        let mut err = None;
+        let mut adopt = |v: &mut TypedExpr| {
+            if err.is_some() {
+                return;
+            }
+            let taken = std::mem::replace(v, TypedExpr::NullLit(v.span()));
+            match self.adopt_joined_type(taken.clone(), result) {
+                Ok(t) => *v = t,
+                Err(e) => {
+                    *v = taken;
+                    err = Some(e);
+                }
+            }
+        };
+        crate::typed_ir::for_each_return_mut(body, &mut |v| adopt(v));
+        fn leaves(e: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr)) {
+            match e {
+                TypedExpr::Return { .. } => {}
+                TypedExpr::Block { expr, .. } => leaves(expr, f),
+                TypedExpr::If { then_br, else_br, .. } => {
+                    leaves(then_br, f);
+                    leaves(else_br, f);
+                }
+                TypedExpr::Match { arms, .. } => arms.iter_mut().for_each(|a| leaves(&mut a.body, f)),
+                other => f(other),
+            }
+        }
+        leaves(body, &mut adopt);
+        err.map_or(Ok(()), Err)
+    }
+
     /// Record the function's result type on its body, so a body lowered inline (without its
     /// `Function` node) knows what its `return`s produce.
     pub(crate) fn set_body_ty(body: &mut TypedExpr, ty: &Type) {

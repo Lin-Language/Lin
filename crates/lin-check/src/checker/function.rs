@@ -930,6 +930,11 @@ impl Checker {
             Some(f) if early_returns => self.join_returned(typed_body.ty(), &f.returned, span)?,
             _ => typed_body.ty(),
         };
+        let mut typed_body = typed_body;
+        if early_returns {
+            let result = declared_ret.clone().unwrap_or_else(|| body_ty.clone());
+            self.adopt_result_values(&mut typed_body, &result)?;
+        }
 
         self.current_function = prev_fn;
         self.in_tail_position = prev_tail;
@@ -1472,6 +1477,11 @@ impl Checker {
             Some(f) if early_returns => self.join_returned(typed_body.ty(), &f.returned, span)?,
             _ => typed_body.ty(),
         };
+        let mut typed_body = typed_body;
+        if early_returns {
+            let result = declared_ret.clone().unwrap_or_else(|| body_ty.clone());
+            self.adopt_result_values(&mut typed_body, &result)?;
+        }
 
         self.current_function = prev_fn;
         self.in_tail_position = prev_tail;

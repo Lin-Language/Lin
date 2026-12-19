@@ -6038,18 +6038,7 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     }
 }
 
-/// The value of every `return` that leaves the function whose body is `e`, anywhere in it; nested
-/// functions are not entered.
-pub(crate) fn for_each_return_mut(e: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr)) {
-    match e {
-        TypedExpr::Function { .. } => {}
-        TypedExpr::Return { value, .. } => {
-            f(value);
-            for_each_return_mut(value, f);
-        }
-        other => for_each_child_mut(other, &mut |c| for_each_return_mut(c, f)),
-    }
-}
+pub(crate) use lin_check::typed_ir::for_each_return_mut;
 
 /// The type a function body ultimately evaluates to: the trailing expression of a Block (skipping
 /// statements), peeking through a transparent Coerce, otherwise the expression's own type. Used to
@@ -6217,59 +6206,9 @@ fn prune_dead_type_arms(expr: &mut TypedExpr) {
     }
 }
 
-pub(crate) fn for_each_child_mut(expr: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr)) {
-    match expr {
-        TypedExpr::BinaryOp { left, right, .. } => { f(left); f(right); }
-        TypedExpr::UnaryOp { operand, .. } => f(operand),
-        TypedExpr::Coerce { expr, .. } => f(expr),
-        TypedExpr::LocalSet { value, .. } => f(value),
-        TypedExpr::Call { func, args, .. } => { f(func); for a in args { f(a); } }
-        TypedExpr::If { cond, then_br, else_br, .. } => { f(cond); f(then_br); f(else_br); }
-        TypedExpr::FromJson { value, .. } => f(value),
-        TypedExpr::Match { scrutinee, arms, .. } => {
-            f(scrutinee);
-            for arm in arms {
-                if let Some(g) = arm.guard.as_mut() { f(g); }
-                f(&mut arm.body);
-            }
-        }
-        TypedExpr::Block { stmts, expr, .. } => {
-            for s in stmts { for_each_child_stmt_mut(s, f); }
-            f(expr);
-        }
-        TypedExpr::Function { params, body, .. } => {
-            for p in params.iter_mut() { if let Some(d) = p.default.as_mut() { f(d); } }
-            f(body);
-        }
-        TypedExpr::MakeObject { fields, spreads, computed_fields, .. } => {
-            for (_, v) in fields { f(v); }
-            for s in spreads { f(s); }
-            for (k, v) in computed_fields { f(k); f(v); }
-        }
-        TypedExpr::MakeArray { elements, spreads, .. } => {
-            for e in elements { f(e); }
-            for (_, s) in spreads { f(s); }
-        }
-        TypedExpr::Index { object, key, .. } => { f(object); f(key); }
-        TypedExpr::FieldGet { object, .. } => f(object),
-        TypedExpr::IndexSet { object, key, value, .. } => { f(object); f(key); f(value); }
-        TypedExpr::StringInterp { parts, .. } => {
-            for p in parts.iter_mut() { if let TypedStringPart::Expr(e) = p { f(e); } }
-        }
-        TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => f(expr),
-        TypedExpr::Return { value, .. } => f(value),
-        _ => {}
-    }
-}
+pub(crate) use lin_check::typed_ir::for_each_child_mut;
 
-fn for_each_child_stmt_mut(stmt: &mut TypedStmt, f: &mut dyn FnMut(&mut TypedExpr)) {
-    match stmt {
-        TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => f(value),
-        TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => f(value),
-        TypedStmt::Expr(e) => f(e),
-        _ => {}
-    }
-}
+pub(crate) use lin_check::typed_ir::for_each_child_stmt_mut;
 
 #[cfg(test)]
 mod tests {
