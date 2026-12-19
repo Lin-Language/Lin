@@ -4154,6 +4154,152 @@ print("${src[0]["name"]} ${dd[0]["name"]}")"#;
     }
 }
 
+/// Every flat scalar element type with the literal suffix that spells a value of it.
+const FLAT_SCALAR_TYPES: [(&str, &str, bool); 10] = [
+    ("Int8", "i8", false),
+    ("UInt8", "u8", false),
+    ("Int16", "i16", false),
+    ("UInt16", "u16", false),
+    ("Int32", "i32", false),
+    ("UInt32", "u32", false),
+    ("Int64", "i64", false),
+    ("UInt64", "u64", false),
+    ("Float32", "f32", true),
+    ("Float64", "f64", true),
+];
+
+fn flat_lit(n: u32, suffix: &str, float: bool) -> String {
+    if float { format!("{n}.0{suffix}") } else { format!("{n}{suffix}") }
+}
+
+/// Every element load and store of a flat scalar array carries a TBAA element tag, and the header
+/// (`len`, `data`) loads carry a different one, so a store through the data pointer cannot make LLVM
+/// reload the header.
+#[test]
+fn test_flat_scalar_element_accesses_are_tbaa_tagged() {
+    for (ty, sfx, float) in FLAT_SCALAR_TYPES {
+        let (one, two) = (flat_lit(1, sfx, float), flat_lit(2, sfx, float));
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\n\
+             val f = (a: {ty}[], i: Int32): {ty} =>\n\
+             \x20 a[i] = a[i] + a[1]\n\
+             \x20 a[i]\n\
+             print(toString(f([{one}, {two}], 0)))\n"
+        );
+        let ll = emit_unoptimised_ir(&src, "tbaa_elem", &[]);
+        let gets: Vec<&str> = ll.lines().filter(|l| l.contains("= load") && l.contains("%flat_elem_p")).collect();
+        assert!(!gets.is_empty(), "{ty}: no flat element load in the IR:\n{ll}");
+        for l in &gets {
+            assert!(l.contains("!tbaa"), "{ty}: untagged element load: {l}");
+        }
+        let stores: Vec<&str> = ll.lines().filter(|l| l.trim_start().starts_with("store") && l.contains("%fset_elem_p")).collect();
+        assert!(!stores.is_empty(), "{ty}: no flat element store in the IR:\n{ll}");
+        for l in &stores {
+            assert!(l.contains("!tbaa"), "{ty}: untagged element store: {l}");
+        }
+        let elem_tags: std::collections::HashSet<&str> = gets.iter().chain(stores.iter())
+            .filter_map(|l| l.rsplit("!tbaa ").next()).collect();
+        let hdr: Vec<&str> = ll.lines().filter(|l| l.contains("= load") && (l.contains("%flat_len_p") || l.contains("%flat_data_pp")))
+            .filter_map(|l| l.rsplit("!tbaa ").next()).collect();
+        assert!(!hdr.is_empty(), "{ty}: no header load in the IR");
+        assert_eq!(elem_tags.len(), 1, "{ty}: element accesses disagree on the tag: {elem_tags:?}");
+        assert!(hdr.iter().all(|t| !elem_tags.contains(t)), "{ty}: header and element share a TBAA tag");
+    }
+}
+
+/// Signed and unsigned element types of one width share storage, so they share a TBAA class; types of
+/// different width or int-vs-float kind do not.
+#[test]
+fn test_flat_scalar_tbaa_classes_follow_storage() {
+    let tag_of = |ty: &str, sfx: &str, float: bool| {
+        let (one, two) = (flat_lit(1, sfx, float), flat_lit(2, sfx, float));
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\n\
+             val f = (a: {ty}[], i: Int32): {ty} =>\n\
+             \x20 a[i] = a[1]\n\
+             \x20 a[i]\n\
+             print(toString(f([{one}, {two}], 0)))\n"
+        );
+        let ll = emit_unoptimised_ir(&src, "tbaa_class", &[]);
+        let line = ll.lines().find(|l| l.contains("= load") && l.contains("%flat_elem_p")).expect("element load");
+        let id = line.rsplit("!tbaa !").next().unwrap().trim().to_string();
+        let def = ll.lines().find(|l| l.starts_with(&format!("!{id} = "))).expect("tag node").to_string();
+        let ty_id: String = def.split("= !{!").nth(1).unwrap().chars().take_while(|c| c.is_ascii_digit()).collect();
+        ll.lines().find(|l| l.starts_with(&format!("!{ty_id} = "))).expect("type node").to_string()
+    };
+    assert_eq!(tag_of("Int32", "i32", false), tag_of("UInt32", "u32", false));
+    assert_eq!(tag_of("Int8", "i8", false), tag_of("UInt8", "u8", false));
+    assert_ne!(tag_of("Int32", "i32", false), tag_of("Float32", "f32", true));
+    assert_ne!(tag_of("Int64", "i64", false), tag_of("Float64", "f64", true));
+    assert_ne!(tag_of("Int16", "i16", false), tag_of("Int32", "i32", false));
+}
+
+/// Growing an array inside a loop that reads and writes its elements, and passing one array as both
+/// arguments of a function that reads one and writes the other, must behave as the sequential program
+/// says for every flat scalar type.
+#[test]
+fn test_flat_scalar_grow_and_alias_in_loop_for_every_type() {
+    for (ty, sfx, float) in FLAT_SCALAR_TYPES {
+        let l = |n| flat_lit(n, sfx, float);
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ push, length }} from "std/array"
+import {{ range, for }} from "std/iter"
+val grow = (): Boolean =>
+  val xs: {ty}[] = [{l1}, {l2}]
+  range(0, 40).for(i =>
+    push(xs, {l1})
+    xs[0] = xs[0] + xs[length(xs) - 1]
+    xs[1] = xs[1] + xs[0] - xs[0]
+  )
+  xs[0] == {l41} && xs[1] == {l2} && length(xs) == 42
+val fold = (p: {ty}[], q: {ty}[]): Null =>
+  range(0, length(p)).for(i => p[i] = p[i] + q[length(q) - 1 - i])
+val alias = (): Boolean =>
+  val a: {ty}[] = [{l1}, {l2}, {l3}, {l4}]
+  fold(a, a)
+  a[0] == {l5} && a[1] == {l5} && a[2] == {l8} && a[3] == {l9}
+val distinct = (): Boolean =>
+  val a: {ty}[] = [{l1}, {l2}, {l3}, {l4}]
+  val b: {ty}[] = [{l1}, {l2}, {l3}, {l4}]
+  fold(a, b)
+  a[0] == {l5} && a[1] == {l5} && a[2] == {l5} && a[3] == {l5}
+print(toString(grow()))
+print(toString(alias()))
+print(toString(distinct()))
+"#,
+            l1 = l(1), l2 = l(2), l3 = l(3), l4 = l(4), l5 = l(5), l8 = l(8), l9 = l(9), l41 = l(41),
+        );
+        assert_eq!(run(&src), vec!["true", "true", "true"], "{ty}");
+    }
+}
+
+/// A fault part-way through a loop that updates several flat arrays happens at the same index with the
+/// same message, and every earlier write is visible, for every flat scalar type.
+#[test]
+fn test_flat_scalar_fault_mid_loop_keeps_earlier_writes() {
+    for (ty, sfx, float) in FLAT_SCALAR_TYPES {
+        let l = |n| flat_lit(n, sfx, float);
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, for }} from "std/iter"
+val a: {ty}[] = [{l1}, {l1}, {l1}, {l1}, {l1}, {l1}]
+val b: {ty}[] = [{l2}, {l2}, {l2}]
+range(0, 6).for(i =>
+  a[i] = a[i] + b[i]
+  print("${{i}} ${{toString(a[i] == {l3})}}")
+)
+"#,
+            l1 = l(1), l2 = l(2), l3 = l(3),
+        );
+        let stdout = run_failing_binary_stdout(&src);
+        assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["0 true", "1 true", "2 true"], "{ty}");
+        assert_fault_at(&run_failing_binary(&src), 7, 18, "array index 3 out of bounds (len 3)");
+    }
+}
+
 fn assert_all_backends(src: &str, expected: &[&str]) {
     assert_eq!(run(src), expected);
     assert_eq!(run_rc_exact(src), expected);
