@@ -1,7 +1,76 @@
 # Changelog
 
 All notable changes to Lin are documented here.
-## [2.0.2](https://github.com/Lin-Language/Lin/compare/v2.0.1...v2.0.2) - 2026-12-15
+## [2.0.3](https://github.com/Lin-Language/Lin/compare/v2.0.2...v2.0.3) - 2026-12-19
+
+### Bug Fixes
+
+- **codegen**: Release the owned box when a union-receiver field read projects into a sum node
+- **ir**: Keep a var assigned as a branch tail, merge && / || RHS rebinds, support local mutual recursion; fix(check): invalidate stale var narrowing in all enclosing scopes
+- **ir**: Lambda-lift local mutual recursion; fix(ir): stop sinking vals whose call may have effects; fix(check): closure-assigned vars are not narrowed in closures, int-literal types are numbers; fix(lex): keep line breaks before synthetic tokens; fix(codegen): capture descriptor symbol names
+- **ir**: Place local function groups after the bindings they capture; fix(check): literal unions outside Int32 are not operands; remove narrowing changes
+- **check**: Var narrowing as a flow analysis
+- **check**: Closures that escape a finished callback stay reachable; per-function non-retaining callee list
+- Keep an empty array branch joined with a non-array type; near-linear postdom and liveness; large compiler stack
+- Canonicalise the executable directory so it matches sourceDir on every platform
+- Fix merge
+- Materialise empty arrays in the joined type through objects, spreads and calls
+
+### Documentation
+
+- Say which record fields toString prints
+- Correct the struct-of-arrays snippet and claims
+- Record measured flat-array header hoisting results
+- Refresh the struct-of-arrays numbers against host-tuned Rust
+- Scan-loop hoist and partial unroll in the performance catalogue
+- Keep the length-load comment with its load
+
+### Other
+
+- Merge pull request #998 from Lin-Language/fix/if-is-narrow-leak
+
+fix(codegen): release the owned box when a union-receiver field read projects into a sum node
+- Merge pull request #1001 from Lin-Language/docs/record-extra-fields
+
+docs: say which record fields toString prints
+- Particle layout study (records vs struct of arrays) with Rust references
+- Merge origin/master
+- Merge pull request #1000 from Lin-Language/fix/branch-tail-assign
+
+fix(ir): lost branch-tail assignments, dropped effectful calls, local mutual recursion
+- Merge remote-tracking branch 'origin/master' into bench/particle-layout
+- Merge pull request #1003 from Lin-Language/bench/particle-layout
+
+bench: particle layout study and struct-of-arrays guidance
+- Merge origin/master into perf/scalar-array-tbaa
+- Var narrowing as a flow analysis
+- Adopt joined array type for empty array branches
+- Merge origin/master
+- Merge pull request #1002 from Lin-Language/fix/anyval-empty-array-and-postdom
+
+fix: AnyVal empty-array joins, near-linear compile time in long functions, deep nesting, executableDir
+- Merge origin/master
+- Merge pull request #1005 from Lin-Language/fix/var-narrowing
+
+fix(check): var narrowing as a flow analysis
+- Merge origin/master into perf/scalar-array-tbaa
+- Merge pull request #1006 from Lin-Language/perf/scalar-array-tbaa
+
+perf(codegen): vectorise loops over every flat scalar array type
+- **dijkstra**: Declare the graph as Edge[][]; fix(fmt): keep the parentheses of an argument lambda with a return type
+- Merge pull request #1007 from Lin-Language/bench/dijkstra-types
+
+fix(fmt): keep parentheses on typed argument lambdas; type the dijkstra benchmark graph
+- Merge bench/dijkstra-types
+- Merge pull request #1008 from Lin-Language/perf/scan-loop
+
+perf: hoist flat-array data pointer and partially unroll scan loops
+
+### Performance
+
+- **codegen**: Tag every flat scalar element access for TBAA and hoist array headers of fresh flat arrays
+- Hoist flat-array data pointer past the bounds check and partially unroll scan loops
+## [2.0.2](https://github.com/Lin-Language/Lin/compare/v2.0.1...v2.0.2) - 2026-12-16
 
 ### Bug Fixes
 
@@ -181,6 +250,9 @@ ffi: transitive foreign libraries, file-relative paths, sourceDir/executableDir
 - Merge pull request #996 from Lin-Language/fix/788c-readonly-aggregates
 
 fix(check)!: off-thread reads of module aggregates are allowed only when never mutated (#788)
+- Merge pull request #997 from Lin-Language/chore/release-2.0.2
+
+chore: release v2.0.2
 
 ### Performance
 
