@@ -37,6 +37,20 @@ impl Liveness {
         // Build a predecessor map for computing live_out.
         let successors = compute_successors(func);
 
+        // A phi operand is used on the edge from its predecessor, so it is live out of that
+        // predecessor only. Counting it as used by the phi's block would keep every operand of a
+        // many-way join (an exit shared by many `return`s) live through every block before it.
+        let mut edge_uses: HashMap<BlockId, Vec<Temp>> = HashMap::new();
+        for block in &func.blocks {
+            for instr in &block.instructions {
+                if let Instruction::Phi { incomings, .. } = instr {
+                    for (t, pred) in incomings {
+                        edge_uses.entry(*pred).or_default().push(*t);
+                    }
+                }
+            }
+        }
+
         // Iterate to fixpoint.
         let mut changed = true;
         while changed {
@@ -45,6 +59,9 @@ impl Liveness {
             for block in func.blocks.iter().rev() {
                 // live_out[b] = union of live_in[s] for all successors s.
                 let mut new_out: HashSet<Temp> = HashSet::new();
+                if let Some(ts) = edge_uses.get(&block.id) {
+                    new_out.extend(ts.iter().copied());
+                }
                 for &succ in successors.get(&block.id).unwrap_or(&vec![]) {
                     if let Some(s_in) = live_in.get(&succ) {
                         for t in s_in {
@@ -91,8 +108,10 @@ impl Liveness {
                 for d in &defs {
                     live_set.remove(d);
                 }
-                for u in &uses {
-                    live_set.insert(*u);
+                if !matches!(instr, Instruction::Phi { .. }) {
+                    for u in &uses {
+                        live_set.insert(*u);
+                    }
                 }
                 instr_live_before.insert((block.id, i), live_set.clone());
             }
@@ -179,6 +198,7 @@ fn block_use_def(block: &BasicBlock) -> (HashSet<Temp>, HashSet<Temp>) {
 
     for instr in &block.instructions {
         let (u, d) = instr_use_def(instr);
+        let u = if matches!(instr, Instruction::Phi { .. }) { vec![] } else { u };
         // use set: temps used before being defined in this block.
         for t in u {
             if !defs.contains(&t) {

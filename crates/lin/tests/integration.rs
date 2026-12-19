@@ -401,6 +401,8 @@ mod modules;
 mod fmt;
 #[path = "integration_topics/local_fns.rs"]
 mod local_fns;
+#[path = "integration_topics/var_narrowing.rs"]
+mod var_narrowing;
 
 struct TempProject(PathBuf);
 

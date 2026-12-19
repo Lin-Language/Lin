@@ -210,11 +210,16 @@ impl Checker {
         let typed_right = if matches!(op, BinOp::And | BinOp::Or) {
             let narrowing = self.null_test_narrowing(left);
             let entering_then = matches!(op, BinOp::And);
-            self.env.push_scope();
-            self.apply_null_narrowing(&narrowing, entering_then);
-            let r = self.infer_expr(right);
-            self.env.pop_scope();
-            r?
+            let mut kills = std::collections::HashSet::new();
+            let r = self.in_branch(&mut kills, |this| {
+                this.env.push_scope();
+                this.apply_null_narrowing(&narrowing, entering_then);
+                let r = this.infer_expr(right);
+                this.env.pop_scope();
+                r
+            })?;
+            self.join_branches(&kills);
+            r
         } else {
             self.infer_expr(right)?
         };

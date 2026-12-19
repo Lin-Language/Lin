@@ -745,6 +745,31 @@ pub(crate) fn is_all_scalar_sealed_record(ty: &Type) -> bool {
     }
 }
 
+/// True when `ty` holds an array whose element type is the unresolved bottom type (`Never[]`, as
+/// an un-annotated `[]` infers), at any depth.
+pub(crate) fn type_has_never_array(ty: &Type) -> bool {
+    match ty {
+        Type::Array(e) => matches!(**e, Type::Never) || type_has_never_array(e),
+        Type::FixedArray(es) | Type::Union(es) => es.iter().any(type_has_never_array),
+        Type::Object { fields, .. } => fields.values().any(type_has_never_array),
+        Type::Map { value, .. } => type_has_never_array(value),
+        _ => false,
+    }
+}
+
+/// The span of a non-literal expression (a call result, a variable or field read) that is typed
+/// with a `Never[]` and sits where a literal could not be retyped: it is built in the boxed layout
+/// and cannot be materialised at a concrete element type. Looks through `if`/`match`/block tails.
+pub(crate) fn never_array_leaf(expr: &TypedExpr) -> Option<Span> {
+    match expr {
+        TypedExpr::If { then_br, else_br, .. } => never_array_leaf(then_br).or_else(|| never_array_leaf(else_br)),
+        TypedExpr::Block { expr, .. } => never_array_leaf(expr),
+        TypedExpr::Match { arms, .. } => arms.iter().find_map(|a| never_array_leaf(&a.body)),
+        TypedExpr::MakeArray { .. } | TypedExpr::MakeObject { .. } | TypedExpr::Function { .. } => None,
+        other => type_has_never_array(&other.ty()).then(|| other.span()),
+    }
+}
+
 pub(crate) fn unify_types(types: &[Type]) -> Type {
     if types.is_empty() {
         return Type::Never;
@@ -834,6 +859,108 @@ impl crate::Checker {
                 "annotate the target with the function type you want (e.g. `val xs: ((Int32) => Boolean)[] = [{name}]`, or `((AnyVal) => Boolean)[]` to accept any value), or call `{name}` directly"
             ))),
             _ => Ok(()),
+        }
+    }
+}
+
+/// Source offsets of every assignment (`name = ..`) in `expr`, by variable name, including inside
+/// nested functions.
+pub(crate) fn collect_assignments(expr: &Expr, out: &mut std::collections::HashMap<String, Vec<u32>>) {
+    use lin_parse::ast::{ArrayElement, ObjectField, Stmt, StringPart};
+    match expr {
+        Expr::Assign { target, value, span } => {
+            out.entry(target.clone()).or_default().push(span.start);
+            collect_assignments(value, out);
+        }
+        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::StringLit(..) | Expr::BoolLit(..) | Expr::NullLit(..)
+        | Expr::Ident(..) | Expr::TypeRef(..) => {}
+        Expr::StringInterp(parts, _) => {
+            for p in parts {
+                if let StringPart::Expr(e) = p {
+                    collect_assignments(e, out);
+                }
+            }
+        }
+        Expr::BinaryOp { left, right, .. } | Expr::Coalesce { left, right, .. } => {
+            collect_assignments(left, out);
+            collect_assignments(right, out);
+        }
+        Expr::UnaryOp { operand, .. } => collect_assignments(operand, out),
+        Expr::Call { func, args, .. } => {
+            collect_assignments(func, out);
+            args.iter().for_each(|a| collect_assignments(a, out));
+        }
+        Expr::DotCall { receiver, args, .. } => {
+            collect_assignments(receiver, out);
+            args.iter().flatten().for_each(|a| collect_assignments(a, out));
+        }
+        Expr::Index { object, key, .. } => {
+            collect_assignments(object, out);
+            collect_assignments(key, out);
+        }
+        Expr::If { condition, then_branch, else_branch, .. } => {
+            collect_assignments(condition, out);
+            collect_assignments(then_branch, out);
+            collect_assignments(else_branch, out);
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            collect_assignments(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_assignments(g, out);
+                }
+                collect_assignments(&arm.body, out);
+            }
+        }
+        Expr::Block(stmts, tail, ..) => {
+            for s in stmts {
+                match s {
+                    Stmt::Val { value, .. } | Stmt::Var { value, .. } | Stmt::Replace { value, .. } => {
+                        collect_assignments(value, out)
+                    }
+                    Stmt::Expr(e) => collect_assignments(e, out),
+                    Stmt::TypeDecl { .. } | Stmt::Import { .. } | Stmt::ForeignImport { .. } => {}
+                }
+            }
+            collect_assignments(tail, out);
+        }
+        Expr::Function { body, .. } => collect_assignments(body, out),
+        Expr::Object(fields, ..) => {
+            for f in fields {
+                match f {
+                    ObjectField::Pair(k, v) => {
+                        collect_assignments(k, out);
+                        collect_assignments(v, out);
+                    }
+                    ObjectField::Spread(e) => collect_assignments(e, out),
+                }
+            }
+        }
+        Expr::Array(elems, ..) => {
+            for e in elems {
+                match e {
+                    ArrayElement::Expr(e) | ArrayElement::Spread(e) => collect_assignments(e, out),
+                }
+            }
+        }
+        Expr::IndexAssign { object, key, value, .. } => {
+            collect_assignments(object, out);
+            collect_assignments(key, out);
+            collect_assignments(value, out);
+        }
+        Expr::Is { expr, .. } | Expr::Has { expr, .. } => collect_assignments(expr, out),
+        Expr::TupleArgs(es, _) => es.iter().for_each(|e| collect_assignments(e, out)),
+    }
+}
+
+/// `collect_assignments` over a module's top-level statements.
+pub(crate) fn collect_module_assignments(stmts: &[lin_parse::ast::Stmt], out: &mut std::collections::HashMap<String, Vec<u32>>) {
+    use lin_parse::ast::Stmt;
+    for s in stmts {
+        match s {
+            Stmt::Val { value, .. } | Stmt::Var { value, .. } | Stmt::Replace { value, .. } => collect_assignments(value, out),
+            Stmt::Expr(e) => collect_assignments(e, out),
+            _ => {}
         }
     }
 }

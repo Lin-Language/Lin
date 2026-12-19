@@ -224,7 +224,11 @@ impl Checker {
         } else {
             self.check_expr_node(expr, expected)
         };
-        Ok(self.coerce_literal_dynamic_parts(r?, expected))
+        let typed = self.coerce_literal_dynamic_parts(r?, expected);
+        if !crate::compat::mentions_anyval_or_typevar(expected, Some(&self.env)) {
+            return self.adopt_joined_type(typed, expected);
+        }
+        Ok(typed)
     }
 
     /// ADR-009: a record or array LITERAL checked against a concrete target is built fresh, so an
@@ -331,6 +335,22 @@ impl Checker {
         }
     }
 
+    /// Materialise the empty arrays inside a branch/arm in the type its `if`/`match` joined to. An
+    /// un-annotated `[]` is typed `Never[]` and built in the boxed layout, so left alone it would be
+    /// read through the flat/packed layout of the joined element type. A non-literal typed `Never[]`
+    /// (a call to a function whose result is an un-annotated `[]`) cannot be retyped and is rejected.
+    pub(crate) fn adopt_joined_type(&self, branch: TypedExpr, joined: &Type) -> Result<TypedExpr, Diagnostic> {
+        use super::helpers::{never_array_leaf, type_has_never_array};
+        if !type_has_never_array(&branch.ty()) || type_has_never_array(joined) {
+            return Ok(branch);
+        }
+        let branch = self.coerce_literal_go(branch, joined, 0);
+        match never_array_leaf(&branch) {
+            Some(span) => Err(Diagnostic::error(span, super::helpers::EmptyLiteralKind::Array.message().replace("an empty array literal", "this empty array"))),
+            None => Ok(branch),
+        }
+    }
+
     fn coerce_literal_go(&self, typed: TypedExpr, target: &Type, depth: usize) -> TypedExpr {
         if depth > 16 {
             return typed;
@@ -377,11 +397,15 @@ impl Checker {
                 TypedExpr::MakeObject { fields, spreads, computed_fields, order, ty, span }
             }
             TypedExpr::MakeArray { elements, spreads, ty, span } => {
-                let shape = if spreads.is_empty() { self.literal_target_shape(target, false, 0) } else { None };
+                let shape = self.literal_target_shape(target, false, 0);
+                let spreads: Vec<(usize, TypedExpr)> = spreads
+                    .into_iter()
+                    .map(|(i, s)| (i, self.coerce_literal_go(s, target, depth + 1)))
+                    .collect();
                 let slot_of = |i: usize| -> Option<Type> {
                     match &shape {
                         Some(Type::Array(e)) => Some((**e).clone()),
-                        Some(Type::FixedArray(es)) if es.len() == elements.len() => es.get(i).cloned(),
+                        Some(Type::FixedArray(es)) if spreads.is_empty() && es.len() == elements.len() => es.get(i).cloned(),
                         _ => None,
                     }
                 };
@@ -402,7 +426,8 @@ impl Checker {
                     .collect();
                 // The array is built at the slot's element type once every dynamic element is
                 // converted (a `[j["a"], 1]` literal typed `AnyVal[]` becomes an `Int32[]`).
-                let ty = match (&shape, changed) {
+                let never_retyped = super::helpers::type_has_never_array(&ty);
+                let ty = match (&shape, changed || never_retyped) {
                     (Some(Type::Array(e)), true) => Type::Array(e.clone()),
                     (Some(Type::FixedArray(_)), true) => Type::FixedArray(elements.iter().map(|e| e.ty()).collect()),
                     _ => ty,
@@ -758,21 +783,27 @@ impl Checker {
                 let consumed_before = self.consumed_streams.clone();
                 let narrowing_facts = self.compound_condition_narrowings(condition);
                 let index_narrow_base = self.index_narrowings.len();
-                self.env.push_scope();
-                self.apply_narrowings_list(&narrowing_facts, true);
-                let typed_then = self.check_branch_against(then_branch, expected);
-                self.env.pop_scope();
-                self.index_narrowings.truncate(index_narrow_base);
-                let typed_then = typed_then?;
+                let mut kills = std::collections::HashSet::new();
+                let typed_then = self.in_branch(&mut kills, |this| {
+                    this.env.push_scope();
+                    this.apply_narrowings_list(&narrowing_facts, true);
+                    let r = this.check_branch_against(then_branch, expected);
+                    this.env.pop_scope();
+                    this.index_narrowings.truncate(index_narrow_base);
+                    r
+                })?;
                 let consumed_then = self.consumed_streams.clone();
                 self.consumed_streams = consumed_before;
                 self.in_tail_position = in_tail;
-                self.env.push_scope();
-                self.apply_narrowings_list(&narrowing_facts, false);
-                let typed_else = self.check_branch_against(else_branch, expected);
-                self.env.pop_scope();
-                self.index_narrowings.truncate(index_narrow_base);
-                let typed_else = typed_else?;
+                let typed_else = self.in_branch(&mut kills, |this| {
+                    this.env.push_scope();
+                    this.apply_narrowings_list(&narrowing_facts, false);
+                    let r = this.check_branch_against(else_branch, expected);
+                    this.env.pop_scope();
+                    this.index_narrowings.truncate(index_narrow_base);
+                    r
+                })?;
+                self.join_branches(&kills);
                 self.consumed_streams.extend(consumed_then);
                 // Both branches were CHECKED compatible against `expected` (the declared
                 // return / context type). Prefer `expected` itself as the result type when it
@@ -1079,13 +1110,17 @@ impl Checker {
                 if let Some(dir) = self.source_dir_literal(func, args, *partial) {
                     return Ok(TypedExpr::StringLit(dir, Type::Str, *span));
                 }
+                let log_mark = self.closure_log.len();
                 let r = self.infer_call(func, args, *partial, *span);
+                self.note_typed_call(Self::callee_name(func), &r, log_mark);
                 self.clear_index_narrowings_after_call();
                 if let Ok(t) = &r { self.note_handle_call(t); }
                 r
             }
             Expr::DotCall { receiver, method, method_span, args, partial, span, .. } => {
+                let log_mark = self.closure_log.len();
                 let r = self.infer_dot_call(receiver, method, *method_span, args, *partial, *span);
+                self.note_typed_call(Some(method.as_str()), &r, log_mark);
                 self.clear_index_narrowings_after_call();
                 if let Ok(t) = &r { self.note_handle_call(t); }
                 r
@@ -1196,7 +1231,10 @@ impl Checker {
         if var_scope_depth > 0 && !is_self_ref {
             // Shared with the dot-call method-callee path (`record_dot_call_capture`) — the multi-
             // level capture rule lives in one place; see `record_capture_in_enclosing_fns`.
-            self.record_capture_in_enclosing_fns(var_scope_depth, slot, is_mutable, name, &ty);
+            // The env holds the binding as it was declared; a narrowed read inside the closure
+            // unboxes from that, so the capture is recorded at the declared type.
+            let declared = self.env.lookup(name).and_then(|i| i.declared_ty.clone()).unwrap_or_else(|| ty.clone());
+            self.record_capture_in_enclosing_fns(var_scope_depth, slot, is_mutable, name, &declared);
         }
         // Affine use-after-move check (streams brief §7): ANY read of a `Stream`-typed binding
         // that has ALREADY been consumed (moved into an ownership-taking adapter/terminal) is a
@@ -2058,7 +2096,7 @@ impl Checker {
     }
 
     /// The members of `ty` after peeling `Named` aliases and flattening nested unions.
-    fn flat_union_members(&self, ty: &Type) -> Vec<Type> {
+    pub(crate) fn flat_union_members(&self, ty: &Type) -> Vec<Type> {
         let resolved = self.resolve_named_body(ty).unwrap_or_else(|| ty.clone());
         match resolved {
             Type::Union(vs) => vs.iter().flat_map(|v| self.flat_union_members(v)).collect(),
@@ -2364,25 +2402,27 @@ impl Checker {
         // a branch are truncated back to here after the branch is checked (the ident-place
         // narrowings are scoped by push_scope/pop_scope instead).
         let index_narrow_base = self.index_narrowings.len();
-        let typed_then = {
-            self.env.push_scope();
-            self.apply_narrowings_list(&narrowing_facts, true);
-            let r = self.infer_expr(then_branch);
-            self.env.pop_scope();
-            self.index_narrowings.truncate(index_narrow_base);
-            r?
-        };
+        let mut kills = std::collections::HashSet::new();
+        let typed_then = self.in_branch(&mut kills, |this| {
+            this.env.push_scope();
+            this.apply_narrowings_list(&narrowing_facts, true);
+            let r = this.infer_expr(then_branch);
+            this.env.pop_scope();
+            this.index_narrowings.truncate(index_narrow_base);
+            r
+        })?;
         let consumed_then = self.consumed_streams.clone();
         self.consumed_streams = consumed_before;
         self.in_tail_position = in_tail;
-        let typed_else = {
-            self.env.push_scope();
-            self.apply_narrowings_list(&narrowing_facts, false);
-            let r = self.infer_expr(else_branch);
-            self.env.pop_scope();
-            self.index_narrowings.truncate(index_narrow_base);
-            r?
-        };
+        let typed_else = self.in_branch(&mut kills, |this| {
+            this.env.push_scope();
+            this.apply_narrowings_list(&narrowing_facts, false);
+            let r = this.infer_expr(else_branch);
+            this.env.pop_scope();
+            this.index_narrowings.truncate(index_narrow_base);
+            r
+        })?;
+        self.join_branches(&kills);
         // Merge: union of both branches' consumed sets.
         self.consumed_streams.extend(consumed_then);
         let then_ty = typed_then.ty();
@@ -2398,6 +2438,8 @@ impl Checker {
         // Path-11: stamp the result with the join of the branch lambda sets (inert metadata).
         let result_type = with_joined_lambda_set(result_type, &then_lset, &else_lset);
         let result_type = or_opaque_marker(result_type, any_opaque);
+        let typed_then = self.adopt_joined_type(typed_then, &result_type)?;
+        let typed_else = self.adopt_joined_type(typed_else, &result_type)?;
         Ok(TypedExpr::If {
             cond: Box::new(typed_cond),
             then_br: Box::new(typed_then),
@@ -2467,7 +2509,20 @@ impl Checker {
         let then_empty_arr = matches!(&then_ty, Type::Array(e) if matches!(**e, Type::Never));
         let else_empty_arr = matches!(&else_ty, Type::Array(e) if matches!(**e, Type::Never));
         if then_empty_arr != else_empty_arr {
-            return if then_empty_arr { else_ty } else { then_ty };
+            let other = if then_empty_arr { &else_ty } else { &then_ty };
+            let holds_array = |t: &Type| match t {
+                Type::Array(_) => true,
+                Type::Union(ms) => ms.iter().any(|m| matches!(m, Type::Array(_))),
+                _ => false,
+            };
+            if holds_array(other) {
+                return other.clone();
+            }
+            // A non-array branch cannot absorb the empty array: dropping `Never[]` would type the
+            // merge as the other branch alone, so the array value would be read at the wrong type.
+            if !(is_any_val(other) || matches!(other, Type::TypeVar(_))) {
+                return Type::flatten_union(vec![then_ty, else_ty]);
+            }
         }
 
         // Arm 2 — distinct quantified generic params: `T × D` (both ids in [GENERIC_TV_BASE,
@@ -2671,26 +2726,30 @@ impl Checker {
         //
         // Diagnostic-leak guard: check_expr_branch_inner only returns Err via Diagnostic return
         // (no self.diagnostics.push before Err for Object/Array arms), but snapshot defensively.
-        let (typed_right, right_ty) = if !left_is_any_val && stripped != Type::Never {
-            let diag_len_before = self.diagnostics.len();
-            match self.check_expr_branch_inner(right, &stripped) {
+        let mut kills = std::collections::HashSet::new();
+        let (typed_right, right_ty) = self.in_branch(&mut kills, |this| -> Result<_, Diagnostic> {
+            Ok(if !left_is_any_val && stripped != Type::Never {
+            let diag_len_before = this.diagnostics.len();
+            match this.check_expr_branch_inner(right, &stripped) {
                 Ok(typed) => {
                     let ty = typed.ty();
                     (typed, ty)
                 }
                 Err(_) => {
                     // Discard stray diagnostics pushed before the error (defensive).
-                    self.diagnostics.truncate(diag_len_before);
-                    let typed = self.infer_expr(right)?;
+                    this.diagnostics.truncate(diag_len_before);
+                    let typed = this.infer_expr(right)?;
                     let ty = typed.ty();
                     (typed, ty)
                 }
             }
         } else {
-            let typed = self.infer_expr(right)?;
+            let typed = this.infer_expr(right)?;
             let ty = typed.ty();
             (typed, ty)
-        };
+        })
+        })?;
+        self.join_branches(&kills);
 
         // Result type = stripped | D, collapsed to `stripped` when D is assignable to it. A bare
         // `Null` left collapses to `right`'s type (its stripped half is `Never`). For an `AnyVal` left
@@ -2862,6 +2921,7 @@ impl Checker {
         };
         let mut typed_arms = Vec::new();
         let mut arm_types = Vec::new();
+        let mut kills = std::collections::HashSet::new();
         // Flow-narrow the scrutinee union across arms: once a preceding guard-free `is X` arm has
         // handled (and thus excluded) the `X` case, every subsequent arm (notably `else`) sees the
         // scrutinee narrowed to the complement (`union minus X`). Generalizes the old Null-only
@@ -2869,10 +2929,11 @@ impl Checker {
         // `complement_narrowing`.
         for (i, arm) in arms.iter().enumerate() {
             let narrowed = self.complement_narrowing(&scrutinee_ty, arms, i);
-            let typed_arm = self.check_match_arm_against(arm, &scrutinee_ty, scrutinee_name, expected, narrowed.as_ref())?;
+            let typed_arm = self.in_branch(&mut kills, |this| this.check_match_arm_against(arm, &scrutinee_ty, scrutinee_name, expected, narrowed.as_ref()))?;
             arm_types.push(typed_arm.body.ty());
             typed_arms.push(typed_arm);
         }
+        self.join_branches(&kills);
         // Prefer the (structured) `expected` as the result type — every arm was CHECKED
         // compatible against it (see the `if` counterpart for the full rationale: re-`unify`ing
         // the arm types expands a recursive sum union's `Named` children to structural `Object`,
@@ -2894,6 +2955,10 @@ impl Checker {
             self.diagnostics.push(d);
         }
 
+        for arm in &mut typed_arms {
+            let body = std::mem::replace(&mut arm.body, TypedExpr::NullLit(span));
+            arm.body = self.adopt_joined_type(body, &result_type)?;
+        }
         Ok(TypedExpr::Match { scrutinee: Box::new(typed_scrutinee), arms: typed_arms, result_type, span })
     }
 
@@ -2917,16 +2982,18 @@ impl Checker {
         // if it was consumed in ANY arm (conservative). Mirrors `infer_if`.
         let consumed_before_arms = self.consumed_streams.clone();
         let mut consumed_union = consumed_before_arms.clone();
+        let mut kills = std::collections::HashSet::new();
         // See `check_match`: narrow the scrutinee to the complement of every preceding guard-free
         // `is X` arm (the `X` cases are already handled) in arms reached after them.
         for (i, arm) in arms.iter().enumerate() {
             self.consumed_streams = consumed_before_arms.clone();
             let narrowed = self.complement_narrowing(&scrutinee_ty, arms, i);
-            let typed_arm = self.check_match_arm(arm, &scrutinee_ty, scrutinee_name, narrowed.as_ref())?;
+            let typed_arm = self.in_branch(&mut kills, |this| this.check_match_arm(arm, &scrutinee_ty, scrutinee_name, narrowed.as_ref()))?;
             consumed_union.extend(self.consumed_streams.iter().copied());
             arm_types.push(typed_arm.body.ty());
             typed_arms.push(typed_arm);
         }
+        self.join_branches(&kills);
         self.consumed_streams = consumed_union;
         self.reject_function_branch_crossing(&arm_types, span)?;
         let result_type = if arm_types.is_empty() { Type::Never } else { unify_types(&drop_empty_array_arms(&arm_types)) };
@@ -2946,6 +3013,10 @@ impl Checker {
             self.diagnostics.push(d);
         }
 
+        for arm in &mut typed_arms {
+            let body = std::mem::replace(&mut arm.body, TypedExpr::NullLit(span));
+            arm.body = self.adopt_joined_type(body, &result_type)?;
+        }
         Ok(TypedExpr::Match { scrutinee: Box::new(typed_scrutinee), arms: typed_arms, result_type, span })
     }
 
@@ -3895,6 +3966,7 @@ impl Checker {
         // type. The narrowing is also invalidated after the assignment so subsequent reads in the
         // same block see the declared type rather than the stale refinement.
         let is_narrowing_shadow = info.declared_ty.is_some();
+        let info_ty = info.ty.clone();
         let expected_ty = info.declared_ty.clone().unwrap_or_else(|| info.ty.clone());
         let slot = info.slot;
         let def_span = info.def_span;
@@ -3919,14 +3991,16 @@ impl Checker {
         }
         let typed_value = self.check_expr(value, &expected_ty)?;
         self.span_type_map.push((span, expected_ty.to_string(), def_span));
-        // Invalidate active narrowing: for a `define_narrowed` shadow push a counter-shadow in the
-        // current scope with the declared type so subsequent reads in this block see the declared
-        // type, not the stale refinement; for a `narrow()` refinement clear the narrowed_ty field.
-        if is_narrowing_shadow {
-            self.env.push_post_assign_shadow(target.to_string(), expected_ty.clone(), slot, is_mutable);
+        // The narrowing survives only when the stored value has the narrowed type's own
+        // representation; otherwise the variable is back to its declared type from here on.
+        let narrowed_ty = info_ty;
+        if is_narrowing_shadow && self.assignment_keeps_narrowing(&typed_value.ty(), &narrowed_ty) {
+        } else if is_narrowing_shadow {
+            self.env.widen_slot(slot);
         } else {
             self.env.clear_narrowing(target);
         }
+        self.note_assigned_in_frames(slot);
         // Reassigning `target` invalidates any active index-narrowing whose path mentions it —
         // whether as the root object (`target[..]`, `target["a"][k]`) or as a key (`m[target]`) —
         // since the path may denote a possibly-different value now.
@@ -4334,15 +4408,23 @@ pub(crate) fn is_any_val(ty: &Type) -> bool {
     matches!(ty, Type::TypeVar(n) if *n == u32::MAX)
 }
 
-/// Drop empty-array (`Array(Never)`) members from a set of branch/arm types when at least one
-/// NON-empty-array member is present. An `[]` arm (`match x is Null => [] else => xs`, or the `if`
-/// counterpart) is the bottom array type; it carries no element information and must not pollute or
-/// win the merged union — the real arm (`xs: Neighbor[]`) carries the element type. Without this the
-/// union keeps a `Never[]` member, and iterating it (`.for`) lowers the element at a bogus repr.
-/// If EVERY member is an empty array (or there are none), the list is returned unchanged.
+/// Drop empty-array (`Array(Never)`) members from a set of branch/arm types when another member
+/// holds an array type (a non-empty array, or a union with an array member).
+///
+/// An `[]` arm (`match x is Null => [] else => xs`, or the `if` counterpart) is the bottom array
+/// type: it carries no element information and must not pollute or win the merged union, since the
+/// real arm (`xs: Neighbor[]`) carries the element type. Keeping the `Never[]` member would make
+/// `.for` over the union lower the element at a bogus repr.
+///
+/// If no member holds an array, or every member is an empty array, the list is returned unchanged.
 fn drop_empty_array_arms(arm_types: &[Type]) -> Vec<Type> {
     let is_empty_arr = |t: &Type| matches!(t, Type::Array(e) if matches!(**e, Type::Never));
-    if arm_types.iter().any(|t| !is_empty_arr(t)) && arm_types.iter().any(is_empty_arr) {
+    let holds_array = |t: &Type| match t {
+        Type::Array(_) => !is_empty_arr(t),
+        Type::Union(ms) => ms.iter().any(|m| matches!(m, Type::Array(_))),
+        _ => false,
+    };
+    if arm_types.iter().any(holds_array) && arm_types.iter().any(is_empty_arr) {
         arm_types.iter().filter(|t| !is_empty_arr(t)).cloned().collect()
     } else {
         arm_types.to_vec()

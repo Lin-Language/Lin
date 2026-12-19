@@ -2564,6 +2564,70 @@ fn test_source_dir_is_the_calling_files_directory_regardless_of_cwd() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// Builds `source` and returns the built binary's stdout, failing if the compile exceeds `secs`.
+fn build_and_run_within(source: &str, tag: &str, secs: u64) -> (String, std::time::Duration) {
+    let ws = workspace_root();
+    let src = ws.join(format!("target/lin_ct_{tag}.lin"));
+    let bin = ws.join(format!("target/lin_ct_{tag}"));
+    fs::write(&src, source).unwrap();
+    let start = std::time::Instant::now();
+    let mut child = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to invoke lin");
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if start.elapsed().as_secs() > secs {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&src);
+            panic!("compile did not finish within {secs}s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let elapsed = start.elapsed();
+    let _ = fs::remove_file(&src);
+    let compile = child.wait_with_output().unwrap();
+    assert!(status.success(), "compile failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = Command::new(&bin).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin);
+    (String::from_utf8_lossy(&out.stdout).trim().to_string(), elapsed)
+}
+
+// Compile time grows roughly linearly with the number of sequential `if`s in one function (the
+// post-dominator and liveness analyses used to be quadratic: 600 ifs took minutes).
+#[test]
+fn test_compile_time_is_near_linear_in_sequential_ifs() {
+    let n = 600;
+    let mut src = String::from("import { print } from \"std/io\"\nval f = (x: Int32): Int32 =>\n  var a = 0\n");
+    for i in 1..=n {
+        src.push_str(&format!("  if x > {i} then a = a + {i}\n"));
+    }
+    src.push_str("  a\nprint(\"${f(10)}\")\n");
+    let (out, elapsed) = build_and_run_within(&src, "seqifs", 120);
+    assert_eq!(out, "45");
+    eprintln!("{n} sequential ifs compiled in {elapsed:?}");
+}
+
+// The compiler recurses over the syntax tree: deeply nested `if`/`else` must not overflow its stack.
+#[test]
+fn test_deeply_nested_if_else_compiles() {
+    let depth = 1000;
+    let mut src = String::from("import { print } from \"std/io\"\nval f = (x: Int32): Int32 =>\n");
+    for i in 0..depth {
+        let ind = "  ".repeat(i + 1);
+        src.push_str(&format!("{ind}if x == {i} then {i}\n{ind}else\n"));
+    }
+    src.push_str(&format!("{}-1\nprint(\"${{f({})}}\")\n", "  ".repeat(depth + 1), depth - 1));
+    let (out, _) = build_and_run_within(&src, "nested", 120);
+    assert_eq!(out, (depth - 1).to_string());
+}
+
 #[test]
 fn test_branch_tail_assignment_to_scalar_var_is_kept() {
     let out = run(r##"import { print } from "std/io"
