@@ -990,8 +990,9 @@ impl<'ctx> Codegen<'ctx> {
     fn emit_capture_descriptor(&mut self, kinds: &[u8]) -> PointerValue<'ctx> {
         let i8_ty = self.context.i8_type();
         let i32_ty = self.context.i32_type();
-        // Cache key: the kind sequence, so identical descriptors are shared.
-        let key: String = format!("__capdesc_{}", kinds.iter().map(|k| (b'0' + k) as char).collect::<String>());
+        // Cache key: the kind sequence in hex, so identical descriptors are shared. Raw kind bytes
+        // as characters would produce `@`, which the linker reads as an ELF symbol-version marker.
+        let key: String = format!("__capdesc_{}", kinds.iter().map(|k| format!("{k:02x}")).collect::<String>());
         if let Some(g) = self.module.get_global(&key) {
             return g.as_pointer_value();
         }

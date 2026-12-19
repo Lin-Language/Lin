@@ -3548,6 +3548,23 @@ Every primitive supports `toString`:
 
 `toString` is used implicitly by string interpolation `${expr}`.
 
+A record prints every field it holds. Copying a record into a narrower type drops the extra fields
+(§5.9.1), so the copy prints only that type's fields. An anonymous record parameter shares the
+caller's record instead of copying it, so a wider record still prints all of its fields:
+
+```txt
+type User = { "name": String }
+val full = { "name": "Ann", "password": "x1" }
+
+val named = (u: User): String => toString(u)
+val inline = (v: { "name": String }): String => toString(v)
+
+named(full)    // {"name": "Ann"}
+inline(full)   // {"name": "Ann", "password": "x1"}
+```
+
+Use a named type to limit the output to the declared fields.
+
 ### 28.10 Comparison
 
 `<`, `<=`, `>`, `>=` on strings compare by codepoint order. On numbers, by mathematical value after widening (§21). On other types (Booleans, arrays, records, functions): compile-time error, as is ordering a number against a string. A union is ordered when all its non-null members are numbers or all are strings.
