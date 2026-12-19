@@ -5059,3 +5059,464 @@ print("${total > 0}")
         assert_eq!(out, vec!["true"]);
     }
 }
+
+#[test]
+fn test_reduce_by_name_with_anonymous_record_param_runs() {
+    let out = run(r##"import { print } from "std/io"
+import { reduce } from "std/iter"
+val g = (a: { "s": Int32 }, x: Int32) => if x > 1 then { "s": a["s"] + x } else a
+val h = (a: { "s": Int32 }, x: Int32) => { "s": a["s"] + x }
+val k = (a: { "s": Int32 }, x: Int32): { "s": Int32 } => if x > 1 then { "s": a["s"] + x } else a
+print("${[3, 1, 2, 5].reduce({ "s": 0 }, g)}")
+print("${[3, 1, 2, 5].reduce({ "s": 0 }, h)}")
+print("${[3, 1, 2, 5].reduce({ "s": 0 }, k)}")
+"##);
+    assert_eq!(out, vec![r#"{"s": 10}"#, r#"{"s": 11}"#, r#"{"s": 10}"#]);
+}
+
+const ANON_PARAM_CALLBACK_SRC: &str = r##"import { print } from "std/io"
+import { map, filter, reduce } from "std/iter"
+import { length } from "std/array"
+val nm = (p: { "n": String }) => p["n"]
+val big = (p: { "a": Int32 }) => p["a"] > 1
+val bump = (p: { "a": Int32 }) => { "a": p["a"] + 1 }
+val addA = (acc: { "t": Int32 }, p: { "a": Int32 }) => { "t": acc["t"] + p["a"] }
+val keep = (acc: { "t": Int32 }, p: { "a": Int32 }) => if p["a"] > 1 then { "t": acc["t"] + p["a"] } else acc
+val mk = (a: Int32) => { "n": "p${a}", "a": a, "z": true }
+val ps = [1, 2, 3].map(mk)
+print("${ps.map(nm)}")
+print("${ps.filter(big).length()}")
+print("${ps.map(bump)}")
+print("${ps.reduce({ "t": 0 }, addA)}")
+print("${ps.reduce({ "t": 0 }, keep)}")
+val app = (f: ({ "a": Int32 }) => Boolean, x: { "a": Int32 }) => f(x)
+print("${app(big, ps[2])}")
+val fs = [big, big]
+print("${fs[0](ps[2])}")
+"##;
+
+#[test]
+fn test_anonymous_record_param_functions_as_callbacks_over_sealed_records() {
+    let out = run(ANON_PARAM_CALLBACK_SRC);
+    assert_eq!(
+        out,
+        vec![
+            r#"["p1", "p2", "p3"]"#,
+            "2",
+            r#"[{"a": 2}, {"a": 3}, {"a": 4}]"#,
+            r#"{"t": 6}"#,
+            r#"{"t": 5}"#,
+            "true",
+            "true"
+        ]
+    );
+}
+
+#[test]
+fn test_anonymous_record_param_callbacks_are_leak_free_under_asan() {
+    if let Some(out) = run_asan_case(ANON_PARAM_CALLBACK_SRC, true, true) {
+        assert_eq!(out.len(), 7);
+    }
+}
+
+const BY_NAME_MUTATION_SRC: &str = r##"import { print } from "std/io"
+import { for, map, filter, reduce, find, some, every } from "std/iter"
+import { sortBy, groupBy, scan, length, push } from "std/array"
+import { async, await } from "std/async"
+type S = { "s": Int32 }
+type W = { "s": Int32, "w": Int32 }
+type N = { "in": S, "k": Int32 }
+val bn = (r: { "s": Int32 }): Null => r["s"] = r["s"] + 10
+val bb = (r: { "s": Int32 }): Boolean =>
+  r["s"] = r["s"] + 10
+  true
+val bi = (r: { "s": Int32 }): Int32 =>
+  r["s"] = r["s"] + 10
+  r["s"]
+val bk = (r: { "s": Int32 }): String =>
+  r["s"] = r["s"] + 10
+  "k${r["s"] % 2}"
+val bacc = (a: Int32, r: { "s": Int32 }): Int32 =>
+  r["s"] = r["s"] + 10
+  a + r["s"]
+val bid = (r: { "s": Int32 }) => r
+val bnest = (r: { "in": { "s": Int32 } }): Null => r["in"]["s"] = r["in"]["s"] + 10
+var held: S[] = []
+val bst = (r: { "s": Int32 }): Null => held.push(r)
+val bcap = (r: { "s": Int32 }): (() => Int32) => () => r["s"]
+val ap = (f: (S) => Null, x: S): Null => f(x)
+val mk = (): S[] => [{ "s": 1 }, { "s": 2 }]
+
+val a1 = mk()
+a1.for(bn)
+print("for ${a1}")
+val a2 = mk()
+print("map ${a2.map(bi)} ${a2}")
+val a3 = mk()
+print("filter ${a3.filter(bb).length()} ${a3}")
+val a4 = mk()
+print("find ${a4.find(bb)} ${a4}")
+val a4b = mk()
+print("some ${a4b.some(bb)} ${a4b}")
+val a4c = mk()
+print("every ${a4c.every(bb)} ${a4c}")
+val a5 = mk()
+print("reduce ${a5.reduce(0, bacc)} ${a5}")
+val a6 = mk()
+print("sortBy ${a6.sortBy(bi)} ${a6}")
+val a7 = mk()
+print("groupBy ${a7.groupBy(bk)} ${a7}")
+val a8 = mk()
+print("scan ${a8.scan(0, bacc)} ${a8}")
+val w1: W[] = [{ "s": 1, "w": 5 }, { "s": 2, "w": 6 }]
+w1.for(bn)
+print("wide ${w1}")
+val w2: W[] = [{ "s": 1, "w": 5 }, { "s": 2, "w": 6 }]
+print("wide filter ${w2.filter(bb).length()} ${w2}")
+val n1: N[] = [{ "in": { "s": 1 }, "k": 1 }, { "in": { "s": 2 }, "k": 2 }]
+n1.for(bnest)
+print("nested ${n1}")
+val i1 = mk()
+val i2 = bid(i1[0])
+i2["s"] = 77
+print("identity ${i1}")
+val s1 = mk()
+s1.for(bst)
+held[0]["s"] = 55
+print("store ${s1}")
+val c1 = mk()
+val cs = c1.map(bcap)
+c1[0]["s"] = 50
+print("capture ${cs[0]()}")
+val h = bn
+val l1 = mk()
+h(l1[1])
+print("alias ${l1}")
+val u1 = mk()
+ap(bn, u1[0])
+print("hof ${u1}")
+val y1 = await(async(() =>
+  val z = mk()
+  z.for(bn)
+  z
+))
+print("async ${y1}")
+"##;
+
+#[test]
+fn test_by_name_callback_with_anonymous_record_param_writes_through_to_the_caller_record() {
+    let out = run(BY_NAME_MUTATION_SRC);
+    let expected: Vec<&str> = vec![
+        r#"for [{"s": 11}, {"s": 12}]"#,
+        r#"map [11, 12] [{"s": 11}, {"s": 12}]"#,
+        r#"filter 2 [{"s": 11}, {"s": 12}]"#,
+        r#"find {"s": 11} [{"s": 11}, {"s": 2}]"#,
+        r#"some true [{"s": 11}, {"s": 2}]"#,
+        r#"every true [{"s": 11}, {"s": 12}]"#,
+        r#"reduce 23 [{"s": 11}, {"s": 12}]"#,
+        r#"sortBy [{"s": 11}, {"s": 12}] [{"s": 11}, {"s": 12}]"#,
+        r#"groupBy {"k1": [{"s": 11}], "k0": [{"s": 12}]} [{"s": 11}, {"s": 12}]"#,
+        r#"scan [0, 11, 23] [{"s": 11}, {"s": 12}]"#,
+        r#"wide [{"s": 11, "w": 5}, {"s": 12, "w": 6}]"#,
+        r#"wide filter 2 [{"s": 11, "w": 5}, {"s": 12, "w": 6}]"#,
+        r#"nested [{"in": {"s": 11}, "k": 1}, {"in": {"s": 12}, "k": 2}]"#,
+        r#"identity [{"s": 77}, {"s": 2}]"#,
+        r#"store [{"s": 55}, {"s": 2}]"#,
+        r#"capture 50"#,
+        r#"alias [{"s": 1}, {"s": 12}]"#,
+        r#"hof [{"s": 11}, {"s": 2}]"#,
+        r#"async [{"s": 11}, {"s": 12}]"#
+    ];
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn test_by_name_callbacks_with_anonymous_record_param_are_leak_free_under_asan() {
+    if let Some(out) = run_asan_case(BY_NAME_MUTATION_SRC, true, true) {
+        assert_eq!(out.len(), 19);
+    }
+}
+
+#[test]
+fn test_anon_record_param_value_forms_retval() {
+    let out = run(r##"import { print } from "std/io"
+import { push, sortBy } from "std/array"
+import { map, for, filter, reduce } from "std/iter"
+val idr = (r: { "s": Int32 }) => r
+val o = { "f": idr }
+print("${o["f"]({ "s": 3 })}")
+"##);
+    assert_eq!(out, vec![r#"{"s": 3}"#]);
+}
+
+#[test]
+fn test_anon_record_param_value_forms_pushcap() {
+    let out = run(r##"import { print } from "std/io"
+import { push, sortBy } from "std/array"
+import { map, for, filter, reduce } from "std/iter"
+type S = { "s": Int32 }
+val seen: S[] = []
+val keep = (r: { "s": Int32 }): Null => seen.push(r)
+val fs = [keep]
+fs[0]({ "s": 1 })
+print("${seen}")
+"##);
+    assert_eq!(out, vec![r#"[{"s": 1}]"#]);
+}
+
+#[test]
+fn test_anon_record_param_value_forms_handler() {
+    let out = run(r##"import { print } from "std/io"
+import { push, sortBy } from "std/array"
+import { map, for, filter, reduce } from "std/iter"
+type Route = { "path": String, "run": ({ "path": String }) => { "path": String, "body": String } }
+val show = (r: { "path": String }) => { "path": r["path"], "body": "hi ${r["path"]}" }
+val routes: Route[] = [{ "path": "/a", "run": show }]
+print(routes[0]["run"]({ "path": "/a" })["body"])
+"##);
+    assert_eq!(out, vec![r#"hi /a"#]);
+}
+
+#[test]
+fn test_anon_record_param_value_forms_forA() {
+    let out = run(r##"import { print } from "std/io"
+import { push, sortBy } from "std/array"
+import { map, for, filter, reduce } from "std/iter"
+type S = { "s": Int32 }
+val bump = (r: { "s": Int32 }): Null => r["s"] = r["s"] + 10
+val qs: S[] = [{ "s": 1 }]
+qs.for(bump)
+print("${qs}")
+"##);
+    assert_eq!(out, vec![r#"[{"s": 11}]"#]);
+}
+
+#[test]
+fn test_anon_record_param_value_forms_forL() {
+    let out = run(r##"import { print } from "std/io"
+import { map, for } from "std/iter"
+type S = { "s": Int32 }
+type B = { "s": Int32, "t": String }
+val bump = (r: { "s": Int32 }): Null => r["s"] = r["s"] + 10
+val bumpN = (r: S): Null => r["s"] = r["s"] + 10
+val qs: S[] = [{ "s": 1 }]
+qs.for(e => bump(e))
+print("${qs}")
+"##);
+    assert_eq!(out, vec![r#"[{"s": 11}]"#]);
+}
+
+#[test]
+fn test_anon_record_param_value_forms_forN() {
+    let out = run(r##"import { print } from "std/io"
+import { map, for } from "std/iter"
+type S = { "s": Int32 }
+type B = { "s": Int32, "t": String }
+val bump = (r: { "s": Int32 }): Null => r["s"] = r["s"] + 10
+val bumpN = (r: S): Null => r["s"] = r["s"] + 10
+val qs: S[] = [{ "s": 1 }]
+qs.for(bumpN)
+print("${qs}")
+"##);
+    assert_eq!(out, vec![r#"[{"s": 11}]"#]);
+}
+
+#[test]
+fn test_anon_record_param_value_forms_forW() {
+    let out = run(r##"import { print } from "std/io"
+import { map, for } from "std/iter"
+type S = { "s": Int32 }
+type B = { "s": Int32, "t": String }
+val bump = (r: { "s": Int32 }): Null => r["s"] = r["s"] + 10
+val bumpN = (r: S): Null => r["s"] = r["s"] + 10
+val qs: B[] = [{ "s": 1, "t": "x" }]
+qs.for(bumpN)
+print("${qs}")
+"##);
+    assert_eq!(out, vec![r#"[{"s": 1, "t": "x"}]"#]);
+}
+
+#[test]
+fn test_anon_record_param_value_forms_hof() {
+    let out = run(r##"import { print } from "std/io"
+import { map, for } from "std/iter"
+type S = { "s": Int32 }
+type B = { "s": Int32, "t": String }
+val bump = (r: { "s": Int32 }): Null => r["s"] = r["s"] + 10
+val bumpN = (r: S): Null => r["s"] = r["s"] + 10
+val q: S = { "s": 1 }
+val app = (f: (S) => Null, x: S): Null => f(x)
+app(bump, q)
+print("${q}")
+"##);
+    assert_eq!(out, vec![r#"{"s": 11}"#]);
+}
+
+#[test]
+fn test_anon_record_param_value_forms_direct() {
+    let out = run(r##"import { print } from "std/io"
+import { map, for } from "std/iter"
+type S = { "s": Int32 }
+type B = { "s": Int32, "t": String }
+val bump = (r: { "s": Int32 }): Null => r["s"] = r["s"] + 10
+val bumpN = (r: S): Null => r["s"] = r["s"] + 10
+val q: S = { "s": 1 }
+bump(q)
+print("${q}")
+"##);
+    assert_eq!(out, vec![r#"{"s": 11}"#]);
+}
+
+#[test]
+fn test_anon_record_param_value_forms_directN() {
+    let out = run(r##"import { print } from "std/io"
+import { map, for } from "std/iter"
+type S = { "s": Int32 }
+type B = { "s": Int32, "t": String }
+val bump = (r: { "s": Int32 }): Null => r["s"] = r["s"] + 10
+val bumpN = (r: S): Null => r["s"] = r["s"] + 10
+val q: S = { "s": 1 }
+bumpN(q)
+print("${q}")
+"##);
+    assert_eq!(out, vec![r#"{"s": 11}"#]);
+}
+
+#[test]
+fn test_anon_record_param_value_forms_orig() {
+    let out = run(r##"import { print } from "std/io"
+import { sort, sortBy, groupBy, scan, push } from "std/array"
+import { map, for, filter, reduce } from "std/iter"
+import { async, await } from "std/async"
+val g = (a: { "s": Int32 }, x: Int32) => if x > 1 then { "s": a["s"] + x } else a
+print("${[3, 1, 2, 5].reduce({ "s": 0 }, g)}")
+"##);
+    assert_eq!(out, vec![r#"{"s": 10}"#]);
+}
+
+#[test]
+fn test_anon_record_param_value_forms_wide() {
+    let out = run(r##"import { print } from "std/io"
+import { map, for } from "std/iter"
+type S = { "s": Int32 }
+type B = { "s": Int32, "t": String }
+val bump = (r: { "s": Int32 }): Null => r["s"] = r["s"] + 10
+val bumpN = (r: S): Null => r["s"] = r["s"] + 10
+val q: B = { "s": 1, "t": "x" }
+bump(q)
+print("${q}")
+"##);
+    assert_eq!(out, vec![r#"{"s": 11, "t": "x"}"#]);
+}
+
+#[test]
+fn test_anon_record_param_value_forms_wideN() {
+    let out = run(r##"import { print } from "std/io"
+import { map, for } from "std/iter"
+type S = { "s": Int32 }
+type B = { "s": Int32, "t": String }
+val bump = (r: { "s": Int32 }): Null => r["s"] = r["s"] + 10
+val bumpN = (r: S): Null => r["s"] = r["s"] + 10
+val q: B = { "s": 1, "t": "x" }
+bumpN(q)
+print("${q}")
+"##);
+    assert_eq!(out, vec![r#"{"s": 1, "t": "x"}"#]);
+}
+
+#[test]
+#[ignore = "the accumulator is copied after the first iteration, so the caller's record sees only the first write"]
+fn test_anon_record_param_value_forms_mutreduce() {
+    let out = run(r##"import { print } from "std/io"
+import { sort, sortBy, groupBy, scan, push } from "std/array"
+import { map, for, filter, reduce } from "std/iter"
+import { async, await } from "std/async"
+type S = { "s": Int32 }
+val init: S = { "s": 0 }
+val add = (a: { "s": Int32 }, x: Int32) =>
+  a["s"] = a["s"] + x
+  a
+val r = [1, 2, 3].reduce(init, add)
+print("${r} ${init}")
+"##);
+    assert_eq!(out, vec![r#"{"s": 6} {"s": 6}"#]);
+}
+
+#[test]
+#[ignore = "a function value with an anonymous record parameter receives a copy of a packed record; the write is lost"]
+fn test_anon_record_param_value_forms_curry() {
+    let out = run(r##"import { print } from "std/io"
+import { push, sortBy } from "std/array"
+import { map, for, filter, reduce } from "std/iter"
+type S = { "s": Int32 }
+val by = (n: Int32) => (r: { "s": Int32 }): Null => r["s"] = r["s"] + n
+val qs: S[] = [{ "s": 1 }]
+qs.for(by(10))
+print("${qs}")
+"##);
+    assert_eq!(out, vec![r#"[{"s": 11}]"#]);
+}
+
+#[test]
+#[ignore = "a function value with an anonymous record parameter receives a copy of a packed record; the write is lost"]
+fn test_anon_record_param_value_forms_ifval() {
+    let out = run(r##"import { print } from "std/io"
+import { push, sortBy } from "std/array"
+import { map, for, filter, reduce } from "std/iter"
+type S = { "s": Int32 }
+val a = (r: { "s": Int32 }): Null => r["s"] = r["s"] + 10
+val b = (r: { "s": Int32 }): Null => r["s"] = r["s"] + 20
+val c = true
+val qs: S[] = [{ "s": 1 }]
+qs.for(if c then a else b)
+print("${qs}")
+"##);
+    assert_eq!(out, vec![r#"[{"s": 11}]"#]);
+}
+
+#[test]
+#[ignore = "a function value with an anonymous record parameter receives a copy of a packed record; the write is lost"]
+fn test_anon_record_param_value_forms_localval() {
+    let out = run(r##"import { print } from "std/io"
+import { push, sortBy } from "std/array"
+import { map, for, filter, reduce } from "std/iter"
+type S = { "s": Int32 }
+val go = (): Null =>
+  val qs: S[] = [{ "s": 1 }]
+  val bump = (r: { "s": Int32 }): Null => r["s"] = r["s"] + 10
+  qs.for(bump)
+  print("${qs}")
+go()
+"##);
+    assert_eq!(out, vec![r#"[{"s": 11}]"#]);
+}
+
+#[test]
+#[ignore = "a function value with an anonymous record parameter receives a copy of a packed record; the write is lost"]
+fn test_anon_record_param_value_forms_recLit() {
+    let out = run(r##"import { print } from "std/io"
+import { push, sortBy } from "std/array"
+import { map, for, filter, reduce } from "std/iter"
+type S = { "s": Int32 }
+val o = { "f": (r: { "s": Int32 }): Null => r["s"] = r["s"] + 10 }
+val q: S = { "s": 1 }
+o["f"](q)
+print("${q}")
+"##);
+    assert_eq!(out, vec![r#"{"s": 11}"#]);
+}
+
+#[test]
+#[ignore = "a function value with an anonymous record parameter receives a copy of a packed record; the write is lost"]
+fn test_anon_record_param_value_forms_recAnonArg() {
+    let out = run(r##"import { print } from "std/io"
+import { push, sortBy } from "std/array"
+import { map, for, filter, reduce } from "std/iter"
+val o = { "f": (r: { "s": Int32 }): Null => r["s"] = r["s"] + 10 }
+val q = { "s": 1 }
+o["f"](q)
+print("${q}")
+"##);
+    assert_eq!(out, vec![r#"{"s": 11}"#]);
+}
+
