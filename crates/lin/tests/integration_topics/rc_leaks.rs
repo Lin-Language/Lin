@@ -10861,3 +10861,71 @@ range(0, {n}).for(i =>
 )
 "#), "if_is_sum_field");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Arrays of a sum type (see `sums.rs`): each slot owns one reference to its node, whether it was
+// pushed, written by index, built into a literal, copied by slice, or pushed through an `AnyVal` view.
+// ---------------------------------------------------------------------------------------------
+
+fn sum_array_programs() -> Vec<(&'static str, String)> {
+    use super::sums::*;
+    vec![
+        ("share", sum_array_src(SUM_ARRAY_SHARE)),
+        ("view", sum_array_src(SUM_ARRAY_VIEW)),
+        ("grow", sum_array_src(SUM_ARRAY_GROW)),
+        ("ops", sum_array_src(SUM_ARRAY_OPS)),
+        ("nullable", sum_array_src(SUM_ARRAY_NULLABLE)),
+        ("rec", SUM_ARRAY_REC.to_string()),
+        ("dropview", sum_array_src(SUM_ARRAY_DROPVIEW)),
+        ("thread", sum_array_src(SUM_ARRAY_THREAD)),
+    ]
+}
+
+#[test]
+fn test_sum_array_programs_do_not_leak_or_touch_freed_nodes_under_asan() {
+    for (name, src) in sum_array_programs() {
+        let want = run(&src);
+        if let Some(out) = run_asan_case(&src, true, true) {
+            assert_eq!(out, want, "{name}");
+        }
+    }
+}
+
+#[test]
+fn test_sum_array_fault_part_way_through_building_releases_every_node_under_asan() {
+    let src = super::sums::sum_array_src(super::sums::SUM_ARRAY_FAULT);
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(&src, None, true, true, true, env) {
+            assert_eq!(out, vec!["a-ok", "b-error", "done"], "{env:?}");
+        }
+    }
+}
+
+#[test]
+fn test_sum_array_build_write_copy_and_drop_does_not_leak_per_call() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            super::sums::sum_array_src(&format!(r#"
+val keep: S = {{ "k": "b", "s": "kept", "xs": [1] }}
+var total = 0
+range(0, {n}).for(i =>
+  val arr: S[] = []
+  push(arr, keep)
+  push(arr, {{ "k": "a", "v": i }})
+  push(arr, {{ "k": "b", "s": "s${{i}}", "xs": [i, i] }})
+  push(arr, {{ "k": "c" }})
+  arr[1] = {{ "k": "b", "s": "set${{i}}", "xs": [] }}
+  val lit: S[] = [keep, {{ "k": "a", "v": i }}]
+  push(lit, arr[2])
+  val view: AnyVal = arr
+  push(view, "x${{i}}")
+  val sl = slice(arr, 1, 3)
+  val both = concat(lit, sl)
+  total = total + length(both) + length(sl)
+)
+print(total)
+"#))
+        },
+        "sum_array_build_write_copy_drop",
+    );
+}

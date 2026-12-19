@@ -10802,3 +10802,481 @@ print(evs.map(e => classify(e)))
         assert_eq!(out, want);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Arrays of a sum type: elements are pushed as the packed node itself (no box), the array drops them
+// through a generated loop, and payload-less variants of an immutable sum are shared immortal nodes.
+// ---------------------------------------------------------------------------------------------
+
+pub(crate) const SUM_ARRAY_PRELUDE: &str = r##"import { print } from "std/io"
+import { push, length, set, slice, sort, reverse } from "std/array"
+import { map, filter, for, range, concat } from "std/iter"
+import { toString } from "std/string"
+
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "s": String, "xs": Int32[] }
+type C = { "k": "c" }
+type S = A | B | C
+
+val describe = (s: S): String =>
+  return match s
+    is A => "a${s["v"]}"
+    is B => "b${s["s"]}${length(s["xs"])}"
+    is C => "c"
+
+val show = (arr: S[]): String =>
+  var out = ""
+  arr.for(s => out = "${out}${describe(s)} ")
+  return out
+"##;
+
+pub(crate) fn sum_array_src(body: &str) -> String {
+    format!("{SUM_ARRAY_PRELUDE}{body}")
+}
+
+pub(crate) const SUM_ARRAY_SHARE: &str = r##"val n: S = { "k": "a", "v": 1 }
+val arr: S[] = []
+push(arr, n)
+push(arr, n)
+val view: AnyVal = n
+view["v"] = 42
+print(show(arr))
+print(describe(n))
+val m: S = { "k": "b", "s": "x", "xs": [1, 2] }
+push(arr, m)
+val mv: AnyVal = arr[2]
+mv["s"] = "yy"
+print(show(arr))
+print(describe(m))
+"##;
+
+pub(crate) const SUM_ARRAY_VIEW: &str = r##"val n: S = { "k": "a", "v": 1 }
+val arr: S[] = []
+push(arr, n)
+push(arr, n)
+val view: AnyVal = arr
+view[0]["v"] = 42
+print(show(arr))
+print(describe(n))
+val other: S = { "k": "b", "s": "w", "xs": [3] }
+push(arr, other)
+view[2]["s"] = "ww"
+print(show(arr))
+print(describe(other))
+view[1]["v"] = 7
+print(show(arr))
+print(describe(n))
+push(view, { "k": "c" })
+print(show(arr))
+print(length(arr))
+view[3] = { "k": "a", "v": 100 }
+print(show(arr))
+set(view, 0, { "k": "c" })
+print(show(arr))
+print(describe(n))
+"##;
+
+pub(crate) const SUM_ARRAY_GROW: &str = r##"val arr: S[] = []
+range(0, 100).for(i =>
+  if i % 3 == 0 then
+    push(arr, { "k": "a", "v": i })
+  else if i % 3 == 1 then
+    push(arr, { "k": "b", "s": "s${i}", "xs": [i, i] })
+  else
+    push(arr, { "k": "c" })
+)
+print(length(arr))
+print(describe(arr[0]))
+print(describe(arr[1]))
+print(describe(arr[2]))
+print(describe(arr[99]))
+var n = 0
+arr.for(s =>
+  n = n + match s
+    is A => s["v"]
+    is B => length(s["xs"])
+    is C => 1
+)
+print(n)
+val lit: S[] = [{ "k": "c" }, { "k": "a", "v": 3 }]
+push(lit, { "k": "a", "v": 4 })
+print(show(lit))
+val empty: S[] = []
+push(empty, { "k": "c" })
+print(show(empty))
+"##;
+
+pub(crate) const SUM_ARRAY_OPS: &str = r##"val arr: S[] = [{ "k": "a", "v": 5 }, { "k": "b", "s": "q", "xs": [1] }, { "k": "c" }, { "k": "a", "v": 2 }]
+val sl = slice(arr, 1, 3)
+print(show(sl))
+val cc = concat(arr, sl)
+print(show(cc))
+val mp = arr.map(s => s)
+print(show(mp))
+val fl = arr.filter(s =>
+  return match s
+    is A => true
+    else => false
+)
+print(show(fl))
+val so = sort(arr, (x, y) => length(describe(x)) - length(describe(y)))
+print(show(so))
+set(arr, 0, { "k": "c" })
+print(show(arr))
+arr[1] = { "k": "a", "v": 77 }
+print(show(arr))
+print(show(sl))
+print(show(mp))
+arr[3] = arr[1]
+print(show(arr))
+val rv = reverse(arr)
+print(show(rv))
+"##;
+
+pub(crate) const SUM_ARRAY_NULLABLE: &str = r##"val arr: (S | Null)[] = []
+push(arr, { "k": "a", "v": 1 })
+push(arr, null)
+push(arr, { "k": "c" })
+var out = ""
+arr.for(s =>
+  val d = match s
+    is Null => "null"
+    else => describe(s)
+  out = "${out}${d} "
+)
+print(out)
+type Holder = { "items": S[], "n": Int32 }
+val h: Holder = { "items": [], "n": 0 }
+push(h["items"], { "k": "a", "v": 9 })
+push(h["items"], { "k": "b", "s": "z", "xs": [] })
+print(show(h["items"]))
+val ma: { String: S[] } = {}
+ma["k"] = [{ "k": "c" }]
+print(length(ma["k"]))
+"##;
+
+pub(crate) const SUM_ARRAY_REC: &str = r##"import { print } from "std/io"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+type Leaf = { "k": "leaf", "v": Int32 }
+type Node = { "k": "node", "l": Tree, "r": Tree, "name": String }
+type Tree = Leaf | Node
+val build = (d: Int32): Tree =>
+  return if d == 0 then
+    { "k": "leaf", "v": 1 }
+  else
+    { "k": "node", "l": build(d - 1), "r": build(d - 1), "name": "n${d}" }
+val sum = (t: Tree): Int32 =>
+  return match t
+    is Leaf => t["v"]
+    is Node => sum(t["l"]) + sum(t["r"])
+val trees: Tree[] = []
+range(0, 20).for(i =>
+  val t = build(i % 6)
+  push(trees, t)
+  push(trees, t)
+)
+var total = 0
+trees.for(t => total = total + sum(t))
+print(total)
+print(length(trees))
+"##;
+
+pub(crate) const SUM_ARRAY_DROPVIEW: &str = r##"type Other = { "o": "x", "n": Int32 }
+val arr: S[] = []
+push(arr, { "k": "b", "s": "keep", "xs": [1, 2, 3] })
+val view: AnyVal = arr
+push(view, "a string")
+push(view, [1, 2, 3])
+push(view, { "plain": "map", "n": [1] })
+push(view, 12)
+push(view, null)
+val o: Other = { "o": "x", "n": 3 }
+push(view, o)
+push(arr, { "k": "a", "v": 8 })
+print(length(arr))
+print(describe(arr[0]))
+print(describe(arr[7]))
+val copy = slice(arr, 0, 2)
+print(length(copy))
+val grown: S[] = []
+range(0, 40).for(i =>
+  push(grown, { "k": "b", "s": "g${i}", "xs": [i] })
+)
+val gv: AnyVal = grown
+range(0, 40).for(i => push(gv, "extra${i}"))
+print(length(grown))
+"##;
+
+pub(crate) const SUM_ARRAY_THREAD: &str = r##"import { async, await, frozen } from "std/async"
+val main = (): Null =>
+  val arr: S[] = []
+  range(0, 30).for(i =>
+    push(arr, { "k": "b", "s": "t${i}", "xs": [i] })
+    push(arr, { "k": "c" })
+    push(arr, { "k": "a", "v": i })
+  )
+  val p = async(() =>
+    var n = 0
+    arr.for(s =>
+      n = n + match s
+        is A => s["v"]
+        is B => length(s["xs"])
+        is C => 1
+    )
+    val local: S[] = []
+    arr.for(s => push(local, s))
+    return n + length(local)
+  )
+  print(await(p))
+  val fz = frozen(arr)
+  print(show(slice(fz, 0, 4)))
+  val q = async(() =>
+    val mine: S[] = []
+    fz.for(s => push(mine, s))
+    return length(mine)
+  )
+  print(await(q))
+  val copy = slice(fz, 0, 3)
+  push(copy, { "k": "c" })
+  print(show(copy))
+  print(length(fz))
+  return null
+main()
+"##;
+
+pub(crate) const SUM_ARRAY_FAULT: &str = r##"import { async, await } from "std/async"
+val build = (n: Int32): Int32 =>
+  val arr: S[] = []
+  range(0, n).for(i =>
+    val twice: S = { "k": "b", "s": "t${i}", "xs": [i] }
+    push(arr, twice)
+    push(arr, twice)
+    push(arr, { "k": "a", "v": i })
+    push(arr, { "k": "b", "s": "s${i}", "xs": [i] })
+    if i == 7 then
+      val w: Int32[] = [1]
+      print("${w[9]}")
+  )
+  return length(arr)
+val a = async(() => build(5))
+val b = async(() => build(12))
+print(if await(a) is Error then "a-error" else "a-ok")
+print(if await(b) is Error then "b-error" else "b-ok")
+print("done")
+"##;
+
+#[test]
+fn test_sum_array_push_keeps_one_node_shared_by_every_holder() {
+    let src = sum_array_src(SUM_ARRAY_SHARE);
+    let expected = run(&src);
+    assert_eq!(
+        expected,
+        vec![
+            r#"a1 a1 "#,
+            r#"a1"#,
+            r#"a1 a1 bx2 "#,
+            r#"bx2"#,
+        ]
+    );
+    assert_eq!(run_rc_exact(&src), expected);
+}
+
+#[test]
+fn test_sum_array_node_written_through_an_anyval_view_is_seen_by_every_holder() {
+    let src = sum_array_src(SUM_ARRAY_VIEW);
+    let expected = run(&src);
+    assert_eq!(
+        expected,
+        vec![
+            r#"a42 a42 "#,
+            r#"a42"#,
+            r#"a42 a42 bww1 "#,
+            r#"bww1"#,
+            r#"a7 a7 bww1 "#,
+            r#"a7"#,
+            r#"a7 a7 bww1 c "#,
+            r#"4"#,
+            r#"a7 a7 bww1 a100 "#,
+            r#"c a7 bww1 a100 "#,
+            r#"a7"#,
+        ]
+    );
+    assert_eq!(run_rc_exact(&src), expected);
+}
+
+#[test]
+fn test_sum_array_push_grows_and_pushes_into_empty_literals() {
+    let src = sum_array_src(SUM_ARRAY_GROW);
+    let expected = run(&src);
+    assert_eq!(
+        expected,
+        vec![
+            r#"100"#,
+            r#"a0"#,
+            r#"bs12"#,
+            r#"c"#,
+            r#"a99"#,
+            r#"1782"#,
+            r#"c a3 a4 "#,
+            r#"c "#,
+        ]
+    );
+    assert_eq!(run_rc_exact(&src), expected);
+}
+
+#[test]
+fn test_sum_array_derived_arrays_and_index_assignment_keep_their_elements() {
+    let src = sum_array_src(SUM_ARRAY_OPS);
+    let expected = run(&src);
+    assert_eq!(
+        expected,
+        vec![
+            r#"bq1 c "#,
+            r#"a5 bq1 c a2 bq1 c "#,
+            r#"a5 bq1 c a2 "#,
+            r#"a5 a2 "#,
+            r#"c a5 a2 bq1 "#,
+            r#"c bq1 c a2 "#,
+            r#"c a77 c a2 "#,
+            r#"bq1 c "#,
+            r#"a5 bq1 c a2 "#,
+            r#"c a77 c a77 "#,
+            r#"a77 c a77 c "#,
+        ]
+    );
+    assert_eq!(run_rc_exact(&src), expected);
+}
+
+#[test]
+fn test_sum_array_nullable_elements_and_arrays_held_by_records_and_maps() {
+    let src = sum_array_src(SUM_ARRAY_NULLABLE);
+    let expected = run(&src);
+    assert_eq!(
+        expected,
+        vec![
+            r#"a1 null c "#,
+            r#"a9 bz0 "#,
+            r#"1"#,
+        ]
+    );
+    assert_eq!(run_rc_exact(&src), expected);
+}
+
+#[test]
+fn test_sum_array_of_a_recursive_sum_pushes_shared_trees() {
+    let src = SUM_ARRAY_REC.to_string();
+    let expected = run(&src);
+    assert_eq!(
+        expected,
+        vec![
+            r#"384"#,
+            r#"40"#,
+        ]
+    );
+    assert_eq!(run_rc_exact(&src), expected);
+}
+
+#[test]
+fn test_sum_array_holding_values_pushed_through_an_anyval_view_drops_them() {
+    let src = sum_array_src(SUM_ARRAY_DROPVIEW);
+    let expected = run(&src);
+    assert_eq!(
+        expected,
+        vec![
+            r#"8"#,
+            r#"bkeep3"#,
+            r#"a8"#,
+            r#"2"#,
+            r#"80"#,
+        ]
+    );
+    assert_eq!(run_rc_exact(&src), expected);
+}
+
+#[test]
+fn test_sum_array_is_sent_to_another_thread_and_frozen() {
+    let src = sum_array_src(SUM_ARRAY_THREAD);
+    let expected = run(&src);
+    assert_eq!(
+        expected,
+        vec![
+            r#"585"#,
+            r#"bt01 c a0 bt11 "#,
+            r#"90"#,
+            r#"bt01 c a0 c "#,
+            r#"90"#,
+        ]
+    );
+    assert_eq!(run_rc_exact(&src), expected);
+}
+
+#[test]
+fn test_sum_array_fault_part_way_through_building_in_a_thread() {
+    let src = sum_array_src(SUM_ARRAY_FAULT);
+    let expected = run(&src);
+    assert_eq!(
+        expected,
+        vec![
+            r#"a-ok"#,
+            r#"b-error"#,
+            r#"done"#,
+        ]
+    );
+    assert_eq!(run_rc_exact(&src), expected);
+}
+
+#[test]
+fn test_payloadless_variants_of_an_unwritten_sum_are_shared_and_a_written_sum_keeps_its_own() {
+    let shared = r##"import { print } from "std/io"
+import { push, length } from "std/array"
+import { range, for } from "std/iter"
+type L = { "k": "l" }
+type R = { "k": "r" }
+type N = { "k": "n", "v": Int32 }
+type T = L | R | N
+val name = (x: T): String =>
+  return match x
+    is L => "l"
+    is R => "r"
+    is N => "n${x["v"]}"
+val mk = (i: Int32): T =>
+  return if i % 3 == 0 then { "k": "l" } else if i % 3 == 1 then { "k": "r" } else { "k": "n", "v": i }
+val arr: T[] = []
+range(0, 9).for(i => push(arr, mk(i)))
+val a: T = { "k": "l" }
+val b: T = { "k": "l" }
+push(arr, a)
+push(arr, b)
+var out = ""
+arr.for(x => out = "${out}${name(x)} ")
+print(out)
+print(a == b)
+print(a == arr[0])
+print(arr[0] == arr[1])
+"##;
+    let expected = run(shared);
+    assert_eq!(expected, vec!["l r n2 l r n5 l r n8 l l ", "true", "true", "false"]);
+    assert_eq!(run_rc_exact(shared), expected);
+
+    let written = r##"import { print } from "std/io"
+import { push } from "std/array"
+type P = { "k": "p" }
+type Q = { "k": "q" }
+type PQ = P | Q
+val name = (x: PQ): String =>
+  return match x
+    is P => "p"
+    is Q => "q"
+val arr: PQ[] = []
+push(arr, { "k": "p" })
+push(arr, { "k": "p" })
+val view: AnyVal = arr
+view[0]["k"] = "q"
+print(name(arr[0]))
+print(name(arr[1]))
+"##;
+    let expected = run(written);
+    assert_eq!(expected, vec!["q", "p"]);
+    assert_eq!(run_rc_exact(written), expected);
+}
