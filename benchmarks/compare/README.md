@@ -223,7 +223,9 @@ the deepened sizes (and use several GB on `revcomp`), so they are opt-in. `LANGS
 `js`/`node`/`nodejs`.
 
 Results are written to `benchmarks/compare/results/<LABEL>.txt` and echoed to
-stderr.
+stderr. `benchmarks/compare/summarize.py results/<LABEL>.txt` prints each language's
+geometric mean relative to Lin (over all workloads, and excluding `pipeline`/`parallel`)
+and lists the workloads where it is faster than Lin.
 
 Like the Lin-only harness, the runner **deletes and rebuilds `liblin_runtime.a`**
 before timing the Lin column (unless `FAST_BUILD=1`), because cargo's staleness
@@ -342,6 +344,29 @@ it and pass `USE_HYPERFINE=1`.
   Nim uses `std/tables`; none hand-roll a specialised container, as Rust and Go do not.
   Java boxes `Integer` keys/values in `hashjoin`. Per-window substrings in
   `knucleotide` allocate in Rust, Java, C# and Nim but not in Go (it slices).
+- **Where Java, C# and Nim lose to Rust, and what was established** (the cause is
+  stated only where it was checked; the rest is left open):
+  - `optres`: Rust and Lin (LLVM) compile the data-dependent `Option` tests to `cmov` and
+    the `a / b` to a 32-bit `div`; gcc (Nim) and the .NET JIT emit conditional branches and a
+    64-bit `idiv`. Narrowing the division, or turning Nim's overflow checks off, did not change
+    Nim, C# or Java timings, so those are not the cause; why the branchy code is slower is not
+    established. Java's escape analysis fails for `OptionalLong`/`Ok` (one GC per ~1.2 GB;
+    the harness version allocates), so the Java port uses small final records
+    (`Opt`, `Res`) that C2 does scalar-replace.
+  - `analytics`: the time is in the comparator sort of the row handles (Java 76 %, Nim 89 %
+    of the process, Rust 52 %). Java `Arrays.sort` (TimSort) and Nim `sort` (merge sort) take
+    several times as long as Rust's driftsort on this input; rewriting the Java comparator as a
+    plain lambda made no difference. C# (`Array.Sort`, introsort) was not broken down. Why the
+    Java and Nim sorts are slower is not established.
+  - `parallel`: LLVM unrolls and jump-threads the walk loop; gcc emits the rolled
+    three-branch loop. Nim's overflow checks add a further ~10 %.
+  - `dijkstra`: Rust auto-vectorises the arg-min scan with AVX-512 (`vpcmpgtq` on `zmm`);
+    gcc (Nim) does not vectorise it.
+  - `knucleotide`: for Java, building the key `String`s costs about a third of the run
+    and the `HashMap<String,..>` lookups the rest; switching `new String(byte[],..)` to
+    `String.substring` did not help. The mechanism is not isolated.
+- **Java `dijkstra`** keeps each node's edges in a growable `long[]` of inline
+  (to, weight) pairs, the closest Java form of `Vec<Vec<(usize,i64)>>`.
 - Numbers are **machine-, core-count-, and scheduler-dependent**. The parallel
   and async workloads depend heavily on available cores and the OS scheduler.
 - This is **not** a definitive language ranking — it is a coarse, indicative

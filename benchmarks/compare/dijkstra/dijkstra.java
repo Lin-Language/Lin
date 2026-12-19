@@ -10,21 +10,31 @@ public class dijkstra {
         return state;
     }
 
-    public static void main(String[] args) {
-        int[][] adjTo = new int[N][];
-        long[][] adjW = new long[N][];
-        int[] deg = new int[N];
-        for (int i = 0; i < N; i++) {
-            adjTo[i] = new int[9];
-            adjW[i] = new long[9];
+    static final long[] EMPTY = new long[0];
+
+    // Per-node growable array of (to, weight) pairs stored inline, doubling from 4 like Vec.
+    static void push(long[][] adj, int[] deg, int i, int to, long w) {
+        int n = deg[i];
+        long[] e = adj[i];
+        if (2 * n == e.length) {
+            e = java.util.Arrays.copyOf(e, Math.max(8, e.length * 2));
+            adj[i] = e;
         }
+        e[2 * n] = to;
+        e[2 * n + 1] = w;
+        deg[i] = n + 1;
+    }
+
+    public static void main(String[] args) {
+        long[][] adj = new long[N][];
+        int[] deg = new int[N];
+        for (int i = 0; i < N; i++) adj[i] = EMPTY;
         for (int i = 0; i < N; i++) {
             for (int d = 1; d <= 8; d++) {
                 int j = i + d;
                 if (j < N) {
                     long w = nxt() % 100 + 1;
-                    adjTo[i][deg[i]] = j;
-                    adjW[i][deg[i]++] = w;
+                    push(adj, deg, i, j, w);
                 }
             }
             if (i + 1 < N) {
@@ -33,8 +43,7 @@ public class dijkstra {
                     long span = N - (i + 1);
                     int j = (i + 1) + (int) (nxt() % span);
                     long w = nxt() % 100 + 1;
-                    adjTo[i][deg[i]] = j;
-                    adjW[i][deg[i]++] = w;
+                    push(adj, deg, i, j, w);
                 }
             }
         }
@@ -65,12 +74,11 @@ public class dijkstra {
             if (!visited[u]) {
                 visited[u] = true;
                 long du = dist[u];
-                int[] to = adjTo[u];
-                long[] ws = adjW[u];
+                long[] edges = adj[u];
                 int n = deg[u];
                 for (int k = 0; k < n; k++) {
-                    int v = to[k];
-                    long nd = du + ws[k];
+                    int v = (int) edges[2 * k];
+                    long nd = du + edges[2 * k + 1];
                     if (nd < dist[v]) {
                         dist[v] = nd;
                         pqn[pql] = v;

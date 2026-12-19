@@ -1,0 +1,27 @@
+# Lin cross-language comparison
+# label:    prov
+# runs:     1
+# runtime:  dbefe2cb7d4613d2cfdb3cdc4cb7e072
+# versions: toolchains: lin=ok rust=1.100.0 go=1.27.5 java=25.0.5.1 csharp=10.0.405 nim=2.4.4 python=3.11.2 node=v26.15.1 hyperfine=MISSING
+# skipped:  py (not selected (LANGS)), js (not selected (LANGS))
+# timer:    bash EPOCHREALTIME
+# cells:    min wall-clock ms (lower=faster); -- = skipped/absent, BUILD_FAIL, MISMATCH = wrong answer
+workload            lin       rust         go       java     csharp        nim     python       node
+------------ ---------- ---------- ---------- ---------- ---------- ---------- ---------- ----------
+dijkstra            999        939       1487       1015       1396       1722         --         --
+interp              894        697       2422        789        653        694         --         --
+parallel            526        511        934        994        917       1320         --         --
+recursion          1270       1340       2302       1290       1291       1272         --         --
+pipeline             42       3470       2144       2001       2110       1397         --         --
+records            1565       1648       4280       3276       1641       3686         --         --
+nbody              1083        924       1411       1432       1488       1382         --         --
+knucleotide         829       1232        747       2385       1308       1903         --         --
+binarytrees        1126       1427       1954        655       1306       1106         --         --
+revcomp             755        684        612        722        780        693         --         --
+closures            822        728        793        825        790        706         --         --
+optres              773        746       1727       2306       1735       1346         --         --
+bytecode            866        746       1420       1033        959       1204         --         --
+analytics          1020        896       2958       3071       2483       2490         --         --
+csvparse            958       1106       1904       1192       1651       1213         --         --
+hashjoin           1088       1125       1428       1413        974       1280         --         --
+# correctness: all languages agreed ✓
