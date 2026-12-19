@@ -5129,16 +5129,16 @@ type N = { "in": S, "k": Int32 }
 val bn = (r: { "s": Int32 }): Null => r["s"] = r["s"] + 10
 val bb = (r: { "s": Int32 }): Boolean =>
   r["s"] = r["s"] + 10
-  true
+  return true
 val bi = (r: { "s": Int32 }): Int32 =>
   r["s"] = r["s"] + 10
-  r["s"]
+  return r["s"]
 val bk = (r: { "s": Int32 }): String =>
   r["s"] = r["s"] + 10
-  "k${r["s"] % 2}"
+  return "k${r["s"] % 2}"
 val bacc = (a: Int32, r: { "s": Int32 }): Int32 =>
   r["s"] = r["s"] + 10
-  a + r["s"]
+  return a + r["s"]
 val bid = (r: { "s": Int32 }) => r
 val bnest = (r: { "in": { "s": Int32 } }): Null => r["in"]["s"] = r["in"]["s"] + 10
 var held: S[] = []
@@ -5198,7 +5198,7 @@ print("hof ${u1}")
 val y1 = await(async(() =>
   val z = mk()
   z.for(bn)
-  z
+  return z
 ))
 print("async ${y1}")
 "##;
@@ -5435,7 +5435,7 @@ type S = { "s": Int32 }
 val init: S = { "s": 0 }
 val add = (a: { "s": Int32 }, x: Int32) =>
   a["s"] = a["s"] + x
-  a
+  return a
 val r = [1, 2, 3].reduce(init, add)
 print("${r} ${init}")
 "##);
