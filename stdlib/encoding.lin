@@ -244,7 +244,7 @@ val isUnreserved = (byte: Int32): Boolean =>
   val isAlpha = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
   val isDigit = byte >= 48 && byte <= 57
   val isMark = byte == 45 || byte == 46 || byte == 95 || byte == 126
-  isAlpha || isDigit || isMark
+  return isAlpha || isDigit || isMark
 
 // Byte length comes from std/string.lengthBytes (O(1) — the runtime stores it), replacing an
 // earlier O(n) byteAt-to-sentinel scan.
@@ -285,7 +285,7 @@ export val base64UrlEncode = (bytes: UInt8[]): String =>
 // not). Groups input bytes 3-at-a-time, emitting 4 sextet codepoints.
 val b64EncodeWith = (bytes: UInt8[], alpha: Int32[], pad: Boolean): String =>
   val out: Int32[] = []
-  fromCodePoints(b64EncGo(bytes, length(bytes), 0, alpha, pad, out))
+  return fromCodePoints(b64EncGo(bytes, length(bytes), 0, alpha, pad, out))
 
 val b64EncGo = (bytes: UInt8[], n: Int32, i: Int32, alpha: Int32[], pad: Boolean, out: Int32[]): Int32[] =>
   if i >= n then
@@ -327,11 +327,11 @@ export val base64UrlDecode = (s: String): UInt8[] | Error =>
 val b64DecodeWith = (s: String, urlSafe: Boolean): UInt8[] | Error =>
   val out: UInt8[] = []
   // acc accumulates sextets; bits = how many sextets (0..3); sawPad latches '='.
-  b64DecGo(s, 0, urlSafe, 0, 0, false, out)
+  return b64DecGo(s, 0, urlSafe, 0, 0, false, out)
 
 val b64DecGo = (s: String, i: Int32, urlSafe: Boolean, acc: Int32, bits: Int32, sawPad: Boolean, out: UInt8[]): UInt8[] | Error =>
   val c = byteAt(s, i)
-  if c == -1 then
+  return if c == -1 then
     if bits == 1 then
       // End of input: flush the trailing partial group.
       mkError("base64: invalid length")
@@ -378,7 +378,7 @@ val b64DecGo = (s: String, i: Int32, urlSafe: Boolean, acc: Int32, bits: Int32, 
 // @returns the hex string (length exactly 2 * length(bytes)).
 export val hexEncode = (bytes: UInt8[]): String =>
   val out: Int32[] = []
-  fromCodePoints(hexEncGo(bytes, length(bytes), 0, out))
+  return fromCodePoints(hexEncGo(bytes, length(bytes), 0, out))
 
 val hexEncGo = (bytes: UInt8[], n: Int32, i: Int32, out: Int32[]): Int32[] =>
   if i >= n then
@@ -395,7 +395,7 @@ val hexEncGo = (bytes: UInt8[], n: Int32, i: Int32, out: Int32[]): Int32[] =>
 // @returns the decoded bytes, or an Error on odd length or any non-hex character.
 export val hexDecode = (s: String): UInt8[] | Error =>
   val n = lengthBytes(s)
-  if n % 2 != 0 then
+  return if n % 2 != 0 then
     mkError("hex: odd-length input")
   else
     val out: UInt8[] = []
@@ -421,13 +421,13 @@ val hexDecGo = (s: String, n: Int32, i: Int32, out: UInt8[]): UInt8[] | Error =>
 // @returns the percent-encoded string.
 export val urlEncode = (s: String): String =>
   val out: Int32[] = []
-  fromCodePoints(pctEncGo(s, 0, false, out))
+  return fromCodePoints(pctEncGo(s, 0, false, out))
 
 // Shared percent-encoder. `plusSpace` selects the form convention (space -> '+') used by
 // buildQuery; urlEncode keeps space as %20.
 val pctEncGo = (s: String, i: Int32, plusSpace: Boolean, out: Int32[]): Int32[] =>
   val byte = byteAt(s, i)
-  if byte == -1 then
+  return if byte == -1 then
     out
   else
     if byte == 32 && plusSpace then
@@ -446,7 +446,7 @@ val pctEncGo = (s: String, i: Int32, plusSpace: Boolean, out: Int32[]): Int32[] 
 // @returns the decoded text, or an Error on a `%` not followed by two hex digits, or invalid UTF-8.
 export val urlDecode = (s: String): String | Error =>
   val bytes = percentDecodeBytes(s)
-  if bytes is Error then
+  return if bytes is Error then
     // The checker narrows the FALSE branch of `is Error` (giving `UInt8[]`) but not the TRUE
     // branch to `Error` for a non-AnyVal union scrutinee, so reconstruct a fresh Error here.
     mkError(toString(bytes["message"]))
@@ -457,7 +457,7 @@ export val urlDecode = (s: String): String | Error =>
 // escape (a `%` not followed by two hex digits).
 val percentDecodeBytes = (s: String): UInt8[] | Error =>
   val out: UInt8[] = []
-  pctDecGo(s, lengthBytes(s), 0, out)
+  return pctDecGo(s, lengthBytes(s), 0, out)
 
 val pctDecGo = (s: String, n: Int32, i: Int32, out: UInt8[]): UInt8[] | Error =>
   if i >= n then
@@ -491,7 +491,7 @@ val queryDecode = (s: String): String =>
   val bytes = queryDecGo(s, lengthBytes(s), 0, out)
   // Lenient: if the decoded bytes are not valid UTF-8, fall back to the original text.
   val decoded = fromUtf8(bytes)
-  if decoded is Error then
+  return if decoded is Error then
     s
   else
     decoded
@@ -522,7 +522,7 @@ val queryDecGo = (s: String, n: Int32, i: Int32, out: UInt8[]): UInt8[] =>
 // queryDecode (which re-validates the UTF-8 of any escaped multibyte content).
 val byteSlice = (s: String, start: Int32, end: Int32): String =>
   val out: Int32[] = []
-  fromCodePoints(byteSliceGo(s, start, end, out))
+  return fromCodePoints(byteSliceGo(s, start, end, out))
 
 val byteSliceGo = (s: String, i: Int32, end: Int32, out: Int32[]): Int32[] =>
   if i >= end then
@@ -541,7 +541,7 @@ export val parseQuery = (s: String): { String: String[] } =>
   val result: { String: String[] } = {}
   val n = lengthBytes(s)
   val start = if byteAt(s, 0) == 63 then 1 else 0
-  parseQueryGo(s, n, start, start, -1, result)
+  return parseQueryGo(s, n, start, start, -1, result)
 
 // Scan byte by byte; `keyStart` is the start of the current pair, `eqAt` the index of its
 // first '=' (-1 if none seen yet). At each '&' (or end of input) the pair [keyStart, i) is
@@ -573,7 +573,7 @@ val parseQueryGo = (s: String, n: Int32, i: Int32, keyStart: Int32, eqAt: Int32,
 // non-null `String[]` (indexing twice would re-widen to `String[] | Null`).
 val addPair = (result: { String: String[] }, k: String, v: String): Null =>
   val cur = result[k]
-  if cur == null then
+  return if cur == null then
     val fresh: String[] = [v]
     result[k] = fresh
   else
@@ -591,17 +591,19 @@ export val buildQuery = (params: { String: String[] }): String =>
     // `k` came from keys(params) so the value is always present; guard anyway since the
     // index type is `String[] | Null` (the `!= null` check narrows `vals` to `String[]`).
     val vals = params[k]
-    if vals != null then
+    return if vals != null then
       vals.for(v =>
         push(parts, "${ek}=${formEncode(v)}")
       )
+    else
+      null
   )
-  join(parts, "&")
+  return join(parts, "&")
 
 // Percent-encode for x-www-form-urlencoded: like urlEncode but space -> '+'.
 val formEncode = (s: String): String =>
   val out: Int32[] = []
-  fromCodePoints(pctEncGo(s, 0, true, out))
+  return fromCodePoints(pctEncGo(s, 0, true, out))
 
 // --- string convenience wrappers ------------------------------------------
 // UTF-8 encode `s` to bytes, then standard Base64. Use for text payloads. Never fails.
@@ -615,7 +617,7 @@ export val base64EncodeString = (s: String): String =>
 // @returns the decoded text, or an Error on malformed Base64 or invalid UTF-8.
 export val base64DecodeString = (s: String): String | Error =>
   val bytes = base64Decode(s)
-  if bytes is Error then
+  return if bytes is Error then
     mkError(toString(bytes["message"]))
   else
     fromUtf8(bytes)

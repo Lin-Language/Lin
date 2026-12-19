@@ -197,6 +197,7 @@ fn sink_expr(expr: &mut TypedExpr) {
         }
         TypedExpr::FromJson { value, .. } => sink_expr(value),
         TypedExpr::Is { expr: e, .. } | TypedExpr::Has { expr: e, .. } => sink_expr(e),
+        TypedExpr::Return { value, .. } => sink_expr(value),
         // Leaf nodes
         TypedExpr::IntLit(..)
         | TypedExpr::FloatLit(..)
@@ -552,7 +553,7 @@ fn is_pure_expr(expr: &TypedExpr) -> bool {
         // Match / FromJson / Is / Has: conservative — treat as impure.
         // Match may call arbitrary code in arms; Is/Has may call schema validation.
         TypedExpr::Match { .. } | TypedExpr::FromJson { .. }
-        | TypedExpr::Is { .. } | TypedExpr::Has { .. } => false,
+        | TypedExpr::Is { .. } | TypedExpr::Has { .. } | TypedExpr::Return { .. } => false,
     }
 }
 
@@ -729,6 +730,7 @@ fn expr_uses_slot(expr: &TypedExpr, slot: usize) -> bool {
         }),
         TypedExpr::FromJson { value, .. } => expr_uses_slot(value, slot),
         TypedExpr::Is { expr: e, .. } | TypedExpr::Has { expr: e, .. } => expr_uses_slot(e, slot),
+        TypedExpr::Return { value, .. } => expr_uses_slot(value, slot),
         TypedExpr::IntLit(..)
         | TypedExpr::FloatLit(..)
         | TypedExpr::StringLit(..)

@@ -33,7 +33,7 @@ val s = suite("report", [
   // --- Deduplication via unique ---
   test("drops exact-duplicate records, keeping first occurrence", () =>
     val dupes = validRecords(["Alice, 85", "Bob, 92", "Alice, 85", "Bob, 92"])
-    [
+    return [
       expect(dupes.length()).toBe(4),
       expect(dupes.unique().length()).toBe(2)
     ]
@@ -41,7 +41,7 @@ val s = suite("report", [
 
   test("keeps same-name records with different scores", () =>
     val rs = validRecords(["Alice, 85", "Alice, 90"])
-    [
+    return [
       expect(rs.unique().length()).toBe(2)
     ]
   ),
@@ -69,7 +69,7 @@ val s = suite("report", [
 
   test("empty input yields zero stats", () =>
     val st = stats(validRecords([]))
-    [
+    return [
       expect(st["count"]).toBe(0),
       expect(st["total"]).toBe(0),
       expect(st["average"]).toBe(0),

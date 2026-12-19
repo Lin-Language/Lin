@@ -19,6 +19,7 @@ mod ops;
 mod pattern;
 mod stmt;
 pub(crate) mod thread_globals;
+pub(crate) mod returns;
 
 /// Transient checker state captured by `checker_state_snapshot` and rolled back by
 /// `restore_checker_state` when a speculative check is DISCARDED.
@@ -38,6 +39,8 @@ pub(crate) struct CheckerSnapshot {
     consumed_streams: std::collections::HashSet<usize>,
     index_narrowings: Vec<crate::checker::expr::IndexNarrow>,
     function_typed_context: bool,
+    ret_frames: Vec<returns::RetFrame>,
+    discard_tail: bool,
 }
 
 pub struct Checker {
@@ -220,6 +223,23 @@ pub struct Checker {
     /// `(std/iter export, call span)` for every call of a stream-only-redirected combinator on a
     /// definite-Stream receiver; checked against `replacements` at module end (#89).
     stream_only_calls: Vec<(String, Span)>,
+    /// One frame per function being checked (innermost last): what its `return`s must satisfy and
+    /// what they produced. See `checker::returns`.
+    ret_frames: Vec<returns::RetFrame>,
+    /// True while the final value of a multi-statement body is checked: whatever is not a `return` there is
+    /// discarded and the body falls off its end with `Null`.
+    discard_tail: bool,
+    /// Read block bodies in their pre-`return` meaning (the final expression is the value) unless
+    /// the body already uses `return`. Set only by `lin migrate-return`.
+    pub legacy_block_tail: bool,
+    /// Slots widened by the branches of the `if`/`match` just checked that fall through.
+    survivor_kills: std::collections::HashSet<usize>,
+    /// Index-narrowing invalidations (`Some(name)`: a write to `name`, `None`: a call) made by the
+    /// branches of the `if`/`match` just checked that fall through.
+    survivor_events: Vec<Option<String>>,
+    /// Every index-narrowing invalidation so far, in order; `in_branch` slices it per region.
+    pub(crate) index_events: Vec<Option<String>>,
+    pub(crate) last_branch_events: Vec<Option<String>>,
     /// Definition-site (`name_span`, inferred `Type`) entry for EVERY function/lambda parameter
     /// with a name span — recorded when the param is typed in `infer_function`(`_with_hints`),
     /// whether or not the param is ever used. At the end of `check_module` each `Type` is zonked
@@ -415,6 +435,13 @@ impl Checker {
             import_module_tags: std::collections::HashMap::new(),
             own_decls: Vec::new(),
             stream_only_calls: Vec::new(),
+            ret_frames: Vec::new(),
+            discard_tail: false,
+            legacy_block_tail: false,
+            survivor_kills: std::collections::HashSet::new(),
+            survivor_events: Vec::new(),
+            index_events: Vec::new(),
+            last_branch_events: Vec::new(),
             param_def_span_types: Vec::new(),
             handle_calls: Vec::new(),
             binding_def_span_types: Vec::new(),
@@ -491,6 +518,7 @@ impl Checker {
     }
 
     pub fn check_module(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
+        self.diagnostics.extend(lin_parse::return_check::check_return_placement(module));
         crate::compat::reset_type_param_names();
         self.register_intrinsics();
         self.assign_positions.clear();
@@ -541,6 +569,8 @@ impl Checker {
             self.env.truncate_scopes(module_scope_depth);
             self.function_scope_depths.truncate(module_fsd);
             self.capture_stack.truncate(module_cap);
+            self.ret_frames.clear();
+            self.discard_tail = false;
         }
         if !aliases_registered {
             // Only type decls (or none): register after them.
@@ -918,6 +948,8 @@ impl Checker {
             // (`clear_index_narrowings_after_call`); restore them so the retry sees `m[k]` narrowed.
             index_narrowings: self.index_narrowings.clone(),
             function_typed_context: self.function_typed_context,
+            ret_frames: self.ret_frames.clone(),
+            discard_tail: self.discard_tail,
         }
     }
 
@@ -945,6 +977,8 @@ impl Checker {
         self.consumed_streams = snap.consumed_streams;
         self.index_narrowings = snap.index_narrowings;
         self.function_typed_context = snap.function_typed_context;
+        self.ret_frames = snap.ret_frames;
+        self.discard_tail = snap.discard_tail;
     }
 
     /// Bind type variable `id` (first binding wins) and log it so a discarded speculative attempt

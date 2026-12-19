@@ -22,7 +22,7 @@ A function that might fail:
 import { isInt32, parseInt32 } from "std/number"
 
 val parseAge = (s: String): AnyVal =>
-  if isInt32(s) then
+  return if isInt32(s) then
     val n = parseInt32(s)
     if n >= 0 && n <= 150 then { "type": "success", "value": n }
     else { "type": "failure", "error": "age out of range: ${s}" }
@@ -90,7 +90,7 @@ import { readFile, readJson } from "std/fs"
 
 val loadConfig = (path: String): AnyVal =>
   val fileResult = readFile(path)
-  match fileResult
+  return match fileResult
     is Error =>
       { "type": "failure", "error": "cannot read config: ${fileResult["message"]}" }
     else =>

@@ -70,7 +70,7 @@ val transfer: Transfer = {
 val s = suite("results/journey-factory", [
   test("returns no journeys when the destination is unreached", () =>
     val kConnections: ConnectionIndex = {}
-    [
+    return [
       expect(getResults(tt, kConnections, destB).length()).toBe(0)
     ]
   ),
@@ -81,7 +81,7 @@ val s = suite("results/journey-factory", [
     val kConnections: ConnectionIndex = {}
     kConnections[destB] = inner
     val journeys = getResults(tt, kConnections, destB)
-    [
+    return [
       expect(journeys.length()).toBe(1),
       expect(journeys[0]["legs"].length()).toBe(1),
       expect(journeys[0]["departureTime"]).toBe(900),
@@ -95,7 +95,7 @@ val s = suite("results/journey-factory", [
     val kConnections: ConnectionIndex = {}
     kConnections[destB] = inner
     val journeys = getResults(tt, kConnections, destB)
-    [
+    return [
       expect(journeys.length()).toBe(1),
       expect(journeys[0]["legs"].length()).toBe(1)
     ]

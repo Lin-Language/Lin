@@ -33,7 +33,7 @@ export val transferSink = (): Emitter<Transfer, Transfer[]> =>
   emitter(
     (t: Transfer, acc: Transfer[]): Transfer[] =>
       acc.push(t)
-      acc,
+      return acc,
     [],
     SAMPLE
   )
@@ -44,7 +44,7 @@ export val emitRow = (sink: Emitter<Transfer, Transfer[]>, line: String): Boolea
   val f = line.split(",")
   val origin = f[0]
   val dest = f[1]
-  if origin != dest then
+  return if origin != dest then
     send(sink, makeTransfer(origin, dest, f[3].parseInt32()))
     true
   else
@@ -57,4 +57,4 @@ export val collectRows = (rows: String[]): Transfer[] | Error =>
   rows.for(line => emitRow(sink, line))
   val result: Transfer[] | Error = drain(sink, SAMPLE)
   stop(sink)
-  result
+  return result

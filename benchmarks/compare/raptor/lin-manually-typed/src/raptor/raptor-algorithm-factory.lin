@@ -35,7 +35,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
 
   val internStop = (stop: StopId): StopIntId =>
     val existing = stopIndexOf[stop]
-    if existing != null then
+    return if existing != null then
       existing
     else
       val idx = stopNames.length().toUInt32()
@@ -69,7 +69,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
   val sortedTrips = activeTrips.sort((a, b) =>
     val da = a["stopTimes"][0]["departureTime"]
     val db = b["stopTimes"][0]["departureTime"]
-    if da < db then -1 else if da > db then 1 else 0
+    return if da < db then -1 else if da > db then 1 else 0
   )
 
   // ── PASS 1 helpers ───────────────────────────────────────────────────────
@@ -98,7 +98,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
 
     while(() =>
       val existingId = routeIndexOf[routeKey]
-      if existingId == null then
+      return if existingId == null then
         false
       else
         val existingTrips = tripsByRoute[existingId] ?? []
@@ -109,7 +109,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
         overtaken
     )
 
-    routeKey
+    return routeKey
 
   // Build a fresh route's auxiliary indexes: stop→position (first position wins if a stop repeats),
   // each stop's transfers/interchange, and the stop→routes inverse index.
@@ -118,7 +118,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
     // routeId is assigned sequentially in id order, so appending lands at index routeId
     routeStopIndex.push(stopIndex)
 
-    range(0, path.length()).for(i =>
+    return range(0, path.length()).for(i =>
       val stop = path[i]
       val pos = i.toUInt8()
       if stopIndex[stop] == null then
@@ -188,7 +188,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
     path.for(stop => routeStops.push(stop))
 
     // Append all trips' stop-times in trip-major order, plus the flat per-trip service id + trip id.
-    rTrips.for(trip =>
+    return rTrips.for(trip =>
       trip["stopTimes"].for(s =>
         stopTimes.push({
           "arrival": packArrival(s["arrivalTime"], s["dropOff"]),
@@ -200,7 +200,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
         serviceIntIdOf[sid] = services.length().toUInt32()
         services.push(trip["service"])
       tripServiceId.push(serviceIntIdOf[sid] ?? 0u32)
-      tripIds.push(trip["tripId"])
+      return tripIds.push(trip["tripId"])
     )
   )
 
@@ -230,7 +230,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
     val ts: Transfer[] = []
     (transfers[stopStr] ?? []).for(t =>
       val destId = stopIndexOf[t["destination"]]
-      if destId != null then
+      return if destId != null then
         ts.push({
           "origin": sIdx,
           "destination": destId,
@@ -238,6 +238,8 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
           "startTime": t["startTime"],
           "endTime": t["endTime"]
         })
+      else
+        null
     )
     usefulTransfers[sIdx] = ts
     intInterchange[sIdx] = interchange[stopStr] ?? DEFAULT_INTERCHANGE_TIME
@@ -263,7 +265,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
     }
   }
 
-  createRaptorAlgorithm(
+  return createRaptorAlgorithm(
     timetable,
     createQueueFactory(
       frozen(stopRoutes),

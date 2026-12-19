@@ -14,7 +14,7 @@ export type Stats = { "count": Int32, "total": Int32, "average": Int32, "top": S
 export val validRecords = (lines: String[]): Record[] =>
   lines.flatMap(line =>
     val r = parseRow(line)
-    match r
+    return match r
       is Success => [r["value"]]
       is Failure => []
   )
@@ -23,7 +23,7 @@ export val validRecords = (lines: String[]): Record[] =>
 export val parseErrors = (lines: String[]): String[] =>
   lines.flatMap(line =>
     val r = parseRow(line)
-    match r
+    return match r
       is Failure => [r["error"]]
       is Success => []
   )
@@ -32,7 +32,7 @@ export val parseErrors = (lines: String[]): String[] =>
 // top scorer's name. Returns an object; `count == 0` is handled by the caller.
 export val stats = (records: Record[]): Stats =>
   val count = records.length()
-  if count == 0 then
+  return if count == 0 then
     {
       "count": 0,
       "total": 0,
@@ -70,4 +70,4 @@ export val render = (lines: String[]): String =>
     .join("\n")
   val histogram = renderTally(records)
   val errLines = errorNote(parseErrors(lines))
-  "=== Report ===\n${rows}\n--- grade bands ---\n${histogram}\ncount=${st["count"]} avg=${st["average"]} top=${st["top"]}${errLines}"
+  return "=== Report ===\n${rows}\n--- grade bands ---\n${histogram}\ncount=${st["count"]} avg=${st["average"]} top=${st["top"]}${errLines}"

@@ -44,7 +44,7 @@ val s = suite("std/process", [
       0,
       0
     ]
-    if h is Error then
+    return if h is Error then
       [expect(false).toBe(true)]
     else
       val n = readStdout(h, buf)
@@ -62,7 +62,7 @@ val s = suite("std/process", [
 
   test("wait returns the child's exit code", () =>
     val h = spawn("sh", ["-c", "exit 3"])
-    if h is Error then
+    return if h is Error then
       [expect(false).toBe(true)]
     else
       val code = wait(h)
@@ -74,7 +74,7 @@ val s = suite("std/process", [
   // --- batch: exec / shell / cwd ---
   test("exec collects status and stdout", () =>
     val r = exec("printf", ["batch-out"])
-    [
+    return [
       expect(r["status"]).toBe(0),
       expect(r["stdout"]).toBe("batch-out")
     ]
@@ -82,14 +82,14 @@ val s = suite("std/process", [
 
   test("exec reports a non-zero exit status", () =>
     val r = exec("sh", ["-c", "exit 7"])
-    [
+    return [
       expect(r["status"]).toBe(7)
     ]
   ),
 
   test("shell runs a command through /bin/sh", () =>
     val r = shell("printf one; printf two")
-    [
+    return [
       expect(r["status"]).toBe(0),
       expect(r["stdout"]).toBe("onetwo")
     ]
@@ -97,7 +97,7 @@ val s = suite("std/process", [
 
   test("cwd returns a non-empty absolute path", () =>
     val here = cwd()
-    [
+    return [
       expect(contains(here, "/")).toBe(true)
     ]
   ),
@@ -112,7 +112,7 @@ val s = suite("std/process", [
   test("exec captures the child's stderr", () =>
     // Write to fd 2 only; stdout stays empty, stderr carries the text.
     val r = exec("sh", ["-c", "printf oops 1>&2"])
-    [
+    return [
       expect(r["status"]).toBe(0),
       expect(r["stdout"]).toBe(""),
       expect(r["stderr"]).toBe("oops")
@@ -127,7 +127,7 @@ val s = suite("std/process", [
     val moved = cwd()
     val bad = chdir("/no/such/dir/lin-test-xyz")
     chdir(original)
-    [
+    return [
       expect(ok == null).toBe(true),
       expect(moved).toBe("/"),
       expect(bad is Error).toBe(true),
@@ -139,7 +139,7 @@ val s = suite("std/process", [
     // Spawn a long sleeper, kill it (SIGTERM), then reap it. A child killed by a
     // signal reports a -1 exit code via wait().
     val h = spawn("sh", ["-c", "sleep 30"])
-    if h is Error then
+    return if h is Error then
       [expect(false).toBe(true)]
     else
       val k = kill(h)

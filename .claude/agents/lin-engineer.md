@@ -31,13 +31,13 @@ type Success = { "type": "success", "value": Int32 }
 type Evaluated = Success | Failure
 
 val apply = (op: String, a: Int32, b: Int32): Evaluated =>
-  if op == "+" then { "type": "success", "value": a + b }
+  return if op == "+" then { "type": "success", "value": a + b }
   else if op == "*" then { "type": "success", "value": a * b }
   else if b == 0 then { "type": "failure", "error": "division by zero" }
   else { "type": "success", "value": a / b }
 
 export val evalNode = (node: Expr): Evaluated =>
-  match node
+  return match node
     is Num => { "type": "success", "value": node["value"] }
     is Bin =>
       val left = evalNode(node["left"])
@@ -64,7 +64,7 @@ Note already: `val` for bindings; the function body is one `if`/`match` expressi
 val price = (qty: Int32, unit: Float64): Float64 =>
   val subtotal = unit * qty   // a binding
   val tax = subtotal * 0.2    // another binding
-  subtotal + tax              // the final expression IS the return value
+  return subtotal + tax              // the final expression IS the return value
 ```
 
 - **Indentation is suppressed inside `( )`, `[ ]`, `{ }`** — so object/array literals span as many lines as you like, but you cannot put an indentation-significant block directly inside a literal (the values there are plain expressions):
@@ -81,7 +81,7 @@ val config = {
 
 ```lin
 val isAdultBob = (p: { "age": Int32, "name": String }): Boolean =>
-  p["age"] >= 18
+  return p["age"] >= 18
     && p["name"] == "Bob"
 ```
 
@@ -160,9 +160,9 @@ val n = addTen(5)       // 15
 ```lin
 val makeCounter = () =>
   var count = 0
-  () =>
+  return () =>
     count = count + 1
-    count
+    return count
 val tick = makeCounter()
 tick()  // 1
 tick()  // 2
@@ -181,7 +181,7 @@ encode(42)     // "int:42"
 
 ```lin
 val fib = (n: Int32, a: Int32, b: Int32): Int32 =>
-  if n == 0 then a else fib(n - 1, b, a + b)
+  return if n == 0 then a else fib(n - 1, b, a + b)
 fib(1000, 0, 1)   // no stack overflow
 ```
 
@@ -257,7 +257,7 @@ import { for } from "std/iter"
 val count = (words: String[]): { String: Int32 } =>
   var counts: { String: Int32 } = {}
   words.for(w => counts[w] = (counts[w] ?? 0) + 1)   // missing key -> Null; ?? 0 defaults
-  counts
+  return counts
 ```
 
 ## Strings
@@ -451,7 +451,7 @@ type PublicPatch = Partial<Omit<User, "id">>   // they compose
 
 ```lin
 val describe = (x: String | Int32 | Null): String =>
-  match x
+  return match x
     is Null   => "nothing"
     is Int32  => "number: ${x}"      // x narrowed to Int32 here
     is String => "string: ${x}"      // x narrowed to String here
@@ -470,7 +470,7 @@ match parseAge("25")
 
 ```lin
 val classify = (n: Int32): String =>
-  match n
+  return match n
     is Int32 when n < 0  => "negative"
     is Int32 when n == 0 => "zero"
     else                 => "positive"
@@ -583,7 +583,7 @@ val s = suite("math", [
   ]),
   test("with a binding", () =>
     val r = add(10, 5)        // multi-statement body: bindings, then the array
-    [ expect(r).toBe(15) ]
+    return [ expect(r).toBe(15) ]
   )
 ])
 run(s)

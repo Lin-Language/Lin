@@ -32,7 +32,7 @@ val s = suite("std/compress", [
     writeFileBytes(gzPath, compressed)
     // Decompress the on-disk gzip file back through a stream.
     val recovered = readStream(gzPath).gunzip().readText()
-    [
+    return [
       expect(unwrapStr(recovered)).toBe("the quick brown fox jumps over the lazy dog")
     ]
   ),
@@ -41,7 +41,7 @@ val s = suite("std/compress", [
     writeFile(plain, "hello gzip")
     val compressed = unwrapBytes(readStream(plain).gzip().collect())
     // gzip magic: 0x1f 0x8b.
-    [
+    return [
       expect(compressed[0]).toBe(31),
       expect(compressed[1]).toBe(139)
     ]
@@ -52,7 +52,7 @@ val s = suite("std/compress", [
     val compressed = unwrapBytes(readStream(plain).deflate().collect())
     writeFileBytes(dfPath, compressed)
     val recovered = readStream(dfPath).inflate().readText()
-    [
+    return [
       expect(unwrapStr(recovered)).toBe("round-trip through raw deflate with no gzip header")
     ]
   ),
@@ -61,7 +61,7 @@ val s = suite("std/compress", [
     writeFile(plain, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     val original = unwrapStr(readFile(plain))
     val compressed = unwrapBytes(readStream(plain).gzip().collect())
-    [
+    return [
       // 64 highly-compressible bytes compress to well under their original size.
       expect(length(compressed) < length(original)).toBe(true)
     ]
@@ -70,7 +70,7 @@ val s = suite("std/compress", [
   test("gunzip of non-gzip data surfaces an Error in-band", () =>
     writeFile(plain, "this is plainly not gzip data")
     val recovered = readStream(plain).gunzip().readText()
-    [
+    return [
       expect(recovered is Error).toBe(true)
     ]
   ),
@@ -85,7 +85,7 @@ val s = suite("std/compress", [
       .writeStream(gzPath)
       .drain()
     val recovered = readStream(gzPath).gunzip().readText()
-    [
+    return [
       expect(unwrapStr(recovered)).toBe("the quick brown fox jumps over the lazy dog\nand a second line\n")
     ]
   )

@@ -43,7 +43,7 @@ export val initVideo = (): Boolean =>
 // A window the Vulkan renderer can present to; Null if SDL could not create one.
 export val createWindow = (title: String, width: Int32, height: Int32): Ptr | Null =>
   val window = withCstr(title, t => SDL_CreateWindow(t, width, height, WINDOW_VULKAN))
-  if window == 0 then null else window
+  return if window == 0 then null else window
 
 export val setTitle = (window: Ptr, title: String): Null =>
   withCstr(title, t => SDL_SetWindowTitle(window, t))
@@ -68,9 +68,9 @@ export val pollQuit = (events: Ptr): Boolean =>
   while(() =>
     val got = SDL_PollEvent(events) != 0
     if got && peekU32(events, 0) == EVENT_QUIT then quit = true
-    got
+    return got
   )
-  quit
+  return quit
 
 // The keyboard's current state: an array of bools indexed by scancode. Owned by SDL.
 export val keyboard = (): Ptr =>
@@ -92,7 +92,7 @@ export val readInput = (keys: Ptr): Input =>
   val right = eitherDown(keys, SCANCODE_RIGHT, SCANCODE_D)
   val up = eitherDown(keys, SCANCODE_UP, SCANCODE_W)
   val down = eitherDown(keys, SCANCODE_DOWN, SCANCODE_S)
-  {
+  return {
     "turn": amount(left, 1.0) - amount(right, 1.0),
     "thrust": amount(up, 1.0) - amount(down, REVERSE_THRUST)
   }

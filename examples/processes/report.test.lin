@@ -29,7 +29,7 @@ val s = suite("report", [
       pass("a"),
       pass("b")
     ])
-    [
+    return [
       expect(sm["total"]).toBe(2),
       expect(sm["passed"]).toBe(2),
       expect(sm["failed"]).toBe(0),
@@ -43,7 +43,7 @@ val s = suite("report", [
       fail("b"),
       err("c")
     ])
-    [
+    return [
       expect(sm["passed"]).toBe(1),
       expect(sm["failed"]).toBe(2),
       expect(sm["ok"]).toBe(false)
@@ -52,7 +52,7 @@ val s = suite("report", [
 
   test("summarize of an empty run is vacuously ok", () =>
     val sm = summarize([])
-    [
+    return [
       expect(sm["total"]).toBe(0),
       expect(sm["ok"]).toBe(true)
     ]
@@ -63,7 +63,7 @@ val s = suite("report", [
       pass("build"),
       fail("lint")
     ])
-    [
+    return [
       expect(out.contains("[pass] build (exit 0)")).toBe(true),
       expect(out.contains("[fail] lint (exit 1)")).toBe(true),
       expect(out.contains("1 of 2 task(s) failed")).toBe(true)

@@ -13,7 +13,7 @@ val s = suite("config", [
   // --- schema() shape ---
   test("schema exposes type + default for known fields", () =>
     val sch = schema()
-    [
+    return [
       expect(sch["host"]["type"]).toBe("string"),
       expect(sch["host"]["default"]).toBe("0.0.0.0"),
       expect(sch["port"]["default"]).toBe(3000),
@@ -24,7 +24,7 @@ val s = suite("config", [
   // --- applyDefaults ---
   test("fills all defaults when only the required field is present", () =>
     val cfg = applyDefaults({ "name": "svc" })
-    [
+    return [
       expect(cfg["host"]).toBe("0.0.0.0"),
       expect(cfg["port"]).toBe(3000),
       expect(cfg["debug"]).toBe(false)
@@ -33,7 +33,7 @@ val s = suite("config", [
 
   test("keeps provided values over defaults", () =>
     val cfg = applyDefaults({ "name": "svc", "port": 9090 })
-    [
+    return [
       expect(cfg["port"]).toBe(9090),
       expect(cfg["host"]).toBe("0.0.0.0")
     ]
@@ -54,7 +54,7 @@ val s = suite("config", [
 
   test("flags a wrong-typed field", () =>
     val cfg = applyDefaults({ "name": "svc", "port": "nope" })
-    [
+    return [
       expect(validate(cfg).length()).toBe(1)
     ]
   ),
@@ -77,7 +77,7 @@ val s = suite("config", [
 
   test("success result carries the resolved config under value", () =>
     val r = load({ "name": "svc" })
-    [
+    return [
       expect(r["type"]).toBe("success"),
       expect(r["value"]["name"]).toBe("svc")
     ]
@@ -90,7 +90,7 @@ val s = suite("config", [
       "debug": true,
       "name": "api"
     }
-    [
+    return [
       expect(load(full)).toBe(succeeded(full))
     ]
   ),
@@ -101,7 +101,7 @@ val s = suite("config", [
 
   test("failure result carries a non-empty error string", () =>
     val r = load({ "port": 3000 })
-    [
+    return [
       expect(r["type"]).toBe("failure"),
       expect(r["error"] != null).toBe(true)
     ]
@@ -113,7 +113,7 @@ val s = suite("config", [
 
   test("deep nested access returns null safely for missing keys", () =>
     val r = load({ "name": "svc" })
-    [
+    return [
       expect(r["value"]["missing"]["deeper"]).toBe(null)
     ]
   )

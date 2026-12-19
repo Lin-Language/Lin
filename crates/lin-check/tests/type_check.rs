@@ -227,7 +227,7 @@ fn test_async_var_capture_rejected() {
 var counter = 0
 val p = lin_async(() =>
   counter = counter + 1
-  counter
+  return counter
 )
 "#;
     let result = parse_and_check(src);
@@ -435,7 +435,7 @@ fn test_match_json_arm_plus_object_arm_against_declared_object_return() {
 type R = { "status": Int32, "headers": AnyVal, "body": String }
 val other = (): AnyVal => { "status": 200, "headers": { "a": 1 }, "body": "ok" }
 val handle = (b: Boolean): R =>
-  match b
+  return match b
     is true => other()
     else => { "status": 404, "headers": { "a": 1 }, "body": "no" }
 "#;
@@ -450,7 +450,7 @@ fn test_if_json_arm_plus_object_arm_against_declared_object_return() {
 type R = { "status": Int32, "headers": AnyVal, "body": String }
 val other = (): AnyVal => { "status": 200, "headers": { "a": 1 }, "body": "ok" }
 val handle = (b: Boolean): R =>
-  if b then other() else { "status": 404, "headers": { "a": 1 }, "body": "no" }
+  return if b then other() else { "status": 404, "headers": { "a": 1 }, "body": "no" }
 "#;
     let result = parse_and_check(src);
     assert!(result.is_ok(), "if AnyVal-arm + object-arm vs declared object should check: {:?}", result.err());
@@ -463,7 +463,7 @@ fn test_match_wrong_shaped_object_arm_still_errors() {
 type R = { "status": Int32, "headers": AnyVal, "body": String }
 val other = (): AnyVal => { "status": 200, "headers": { "a": 1 }, "body": "ok" }
 val handle = (b: Boolean): R =>
-  match b
+  return match b
     is true => other()
     else => { "status": 404, "body": 99 }
 "#;
@@ -895,7 +895,7 @@ const TAGGED: &str = "type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \
 fn test_exhaustive_discriminant_literal_arms() {
     for kw in ["is", "has"] {
         let src = format!(
-            "{TAGGED}val f = (r: R): String =>\n  match r\n    {kw} {{ \"type\": \"a\", v }} => \"a\"\n    {kw} {{ \"type\": \"b\", w }} => w\n"
+            "{TAGGED}val f = (r: R): String =>\n  return match r\n    {kw} {{ \"type\": \"a\", v }} => \"a\"\n    {kw} {{ \"type\": \"b\", w }} => w\n"
         );
         assert!(parse_and_check(&src).is_ok(), "{kw}: {:?}", parse_and_check(&src).err());
     }
@@ -903,31 +903,31 @@ fn test_exhaustive_discriminant_literal_arms() {
 
 #[test]
 fn test_missing_discriminant_variant_is_error_for_is_arms() {
-    let src = format!("{TAGGED}val f = (r: R): String =>\n  match r\n    is {{ \"type\": \"a\", v }} => \"a\"\n");
+    let src = format!("{TAGGED}val f = (r: R): String =>\n  return match r\n    is {{ \"type\": \"a\", v }} => \"a\"\n");
     assert!(parse_and_check(&src).is_err());
 }
 
 #[test]
 fn test_guarded_discriminant_arm_does_not_cover() {
     let src = format!(
-        "{TAGGED}val f = (r: R): String =>\n  match r\n    is {{ \"type\": \"a\", v }} when v > 0 => \"a\"\n    is {{ \"type\": \"b\", w }} => w\n"
+        "{TAGGED}val f = (r: R): String =>\n  return match r\n    is {{ \"type\": \"a\", v }} when v > 0 => \"a\"\n    is {{ \"type\": \"b\", w }} => w\n"
     );
     assert!(parse_and_check(&src).is_err());
 }
 
 #[test]
 fn test_boolean_literal_arms_in_union() {
-    let ok = "val f = (x: Boolean | Null): String =>\n  match x\n    is true => \"t\"\n    is false => \"f\"\n    is Null => \"n\"\n";
+    let ok = "val f = (x: Boolean | Null): String =>\n  return match x\n    is true => \"t\"\n    is false => \"f\"\n    is Null => \"n\"\n";
     assert!(parse_and_check(ok).is_ok(), "{:?}", parse_and_check(ok).err());
-    let bad = "val f = (x: Boolean | Null): String =>\n  match x\n    is true => \"t\"\n    is Null => \"n\"\n";
+    let bad = "val f = (x: Boolean | Null): String =>\n  return match x\n    is true => \"t\"\n    is Null => \"n\"\n";
     assert!(parse_and_check(bad).is_err());
 }
 
 #[test]
 fn test_tuple_arity_arms() {
-    let ok = "val f = (x: [Int32] | [Int32, Int32]): Int32 =>\n  match x\n    is [a] => a\n    is [a, b] => a + b\n";
+    let ok = "val f = (x: [Int32] | [Int32, Int32]): Int32 =>\n  return match x\n    is [a] => a\n    is [a, b] => a + b\n";
     assert!(parse_and_check(ok).is_ok(), "{:?}", parse_and_check(ok).err());
-    let bad = "val f = (x: [Int32] | [Int32, Int32]): Int32 =>\n  match x\n    is [a] => a\n";
+    let bad = "val f = (x: [Int32] | [Int32, Int32]): Int32 =>\n  return match x\n    is [a] => a\n";
     assert!(parse_and_check(bad).is_err());
 }
 
@@ -942,7 +942,7 @@ fn test_has_named_type_does_not_narrow_anyval_in_if() {
     let result = parse_and_check(
         "type P = { \"name\": String, \"age\": Int32 }\n\
          val takesP = (p: P): Int32 => p[\"age\"]\n\
-         val f = (x: AnyVal): Int32 =>\n  if x has P then takesP(x) else 0\n",
+         val f = (x: AnyVal): Int32 =>\n  return if x has P then takesP(x) else 0\n",
     );
     assert!(result.is_err(), "`x has P` must not narrow `x` to the exact record P");
 }
@@ -952,7 +952,7 @@ fn test_has_named_type_does_not_narrow_anyval_in_match() {
     let result = parse_and_check(
         "type P = { \"name\": String, \"age\": Int32 }\n\
          val takesP = (p: P): Int32 => p[\"age\"]\n\
-         val f = (x: AnyVal): Int32 =>\n  match x\n    has P => takesP(x)\n    else => 0\n",
+         val f = (x: AnyVal): Int32 =>\n  return match x\n    has P => takesP(x)\n    else => 0\n",
     );
     assert!(result.is_err(), "a `has P` match arm must not narrow `x` to the exact record P");
 }

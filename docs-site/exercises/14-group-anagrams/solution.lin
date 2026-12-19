@@ -29,4 +29,4 @@ export val solve = (words: String[]): String[][] =>
     if g != null then
       result.push(g)
   )
-  result
+  return result

@@ -26,7 +26,7 @@ val runRange = (trips: Trip[]): Journey[] =>
   val query = createRangeQuery(raptor, jf, 1, filters)
   val result = plan(query, "A", "C", testDate)
   setDefaultTrip(result)
-  result
+  return result
 
 val s = suite("RangeQuery", [
   test("performs profile queries — returns all non-dominated journeys across the day", () =>
@@ -69,7 +69,7 @@ val s = suite("RangeQuery", [
         st("C", 1300u32, null)
       ]
     ])
-    [
+    return [
       expect(result.length()).toBe(3),
       expect(result).toSatisfy(r => journeysEq(r, [j1, j2, j3]))
     ]
@@ -115,7 +115,7 @@ val s = suite("RangeQuery", [
     // The Lin range query applies the MultipleCriteriaFilter after accumulating all passes:
     // direct (1359 dep, 1501 arr, 1 leg) and change (1400 dep, 1500 arr, 2 legs) are incomparable
     // so both are kept; any duplicate copy of change from a later pass is dominated and dropped.
-    [
+    return [
       expect(result.length()).toBe(2),
       expect(result).toSatisfy(r => journeysEq(r, [direct, change]))
     ]
@@ -127,7 +127,7 @@ val s = suite("RangeQuery", [
     val jf: ResultsFactory = getResults
     val query = createRangeQuery(raptor, jf, 1, [createMultipleCriteriaFilter()])
     val result = plan(query, "A", "C", testDate)
-    [
+    return [
       expect(result.length()).toBe(0)
     ]
   )

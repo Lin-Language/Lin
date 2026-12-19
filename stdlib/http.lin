@@ -60,7 +60,7 @@ export val fetchWith = (url: String, options: HttpOptions): HttpResponse | Error
 // @example val users = fetchJson("https://api.example.com/users")   // then users.for(u => ...)
 export val fetchJson = (url: String): AnyVal | Error =>
   val response = lin_http_fetch(url)
-  if response is Error then response else lin_parse_json(response["body"])
+  return if response is Error then response else lin_parse_json(response["body"])
 
 // POST `body` to `url` as `application/json`.
 // @param url  the target URL.
@@ -188,14 +188,14 @@ export val build = (u: Url): String =>
   val fragment = u["fragment"]
   val fragmentPart = if fragment == null then "" else "#${fragment}"
 
-  "${schemePart}${authorityPart}${path}${queryPart}${fragmentPart}"
+  return "${schemePart}${authorityPart}${path}${queryPart}${fragmentPart}"
 
 // Resolve `ref` against `base` using RFC 3986 §5 reference resolution and return the resulting
 // absolute URL string. Returns Error if `base` is not absolute or either side fails to parse.
 // Dot-call form reads "resolve this link against where I am": `base.join(href)`.
 export val join = (base: String, ref: String): String | Error =>
   val result = lin_url_join(base, ref)
-  if result == "" then
+  return if result == "" then
     {
       "type": "error",
       "message": "cannot resolve '${ref}' against base '${base}'"

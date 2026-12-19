@@ -413,6 +413,11 @@ impl Verifier<'_> {
                 if !matches!(ret_type, Type::Null) && !numeric_return {
                     let what = if self.fn_depth == 0 { "the function body" } else { "the lambda's body" };
                     self.flows_from(Some(body), &body.ty(), ret_type, *span, what);
+                    lin_check::typed_ir::for_each_return(body, &mut |v| {
+                        if !numeric_shape(&v.ty()) || !numeric_shape(ret_type) {
+                            self.flows_from(Some(v), &v.ty(), ret_type, v.span(), "a returned value");
+                        }
+                    });
                 }
             }
             TypedExpr::MakeObject { fields, spreads, computed_fields, ty, .. } => {
@@ -472,6 +477,7 @@ impl Verifier<'_> {
                 }
             }
             TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => self.expr(expr),
+            TypedExpr::Return { value, .. } => self.expr(value),
         }
     }
 }

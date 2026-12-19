@@ -25,7 +25,7 @@ import { sleep } from "std/time"
 
 val task = (i: Int32): Int32 =>
   sleep(50i64)
-  i * 2 + 1
+  return i * 2 + 1
 
 // await yields T | Error (§24.2.2); recover a faulted task as 0 before summing.
 val recoverInt = (result: Int32 | Error): Int32 =>

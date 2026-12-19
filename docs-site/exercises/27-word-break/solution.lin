@@ -17,4 +17,4 @@ export val solve = (s: String, dict: String[]): Boolean =>
           set(dp, i, true)
     )
   )
-  dp[n]
+  return dp[n]

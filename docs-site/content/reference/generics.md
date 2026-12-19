@@ -31,7 +31,7 @@ A `val` function may declare type parameters **before** its argument list. The p
 val identity = <T>(x: T): T => x
 val firstOf = <T>(xs: T[]): T => xs[0]
 val pair = <A, B>(a: A, b: B): { "first": A, "second": B } =>
-  { "first": a, "second": b }
+  return { "first": a, "second": b }
 ```
 
 A generic body type-checks against the *bound* the parameters give it — `T` is an opaque type with no operations beyond what the parameter types allow — so the same compiled logic is valid for every instantiation.
@@ -126,7 +126,7 @@ type Result<T, E> =
   | { "type": "failure", "error": E }
 
 val unwrapOr = <T, E>(r: Result<T, E>, fallback: T): T =>
-  match r
+  return match r
     has { "type": "success", value } => value
     else => fallback
 

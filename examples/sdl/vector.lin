@@ -31,7 +31,7 @@ export val magnitude = (v: Vec2): Float64 =>
 // Signed angle from `a` to `b` in radians, via the 2D cross product and dot.
 export val angleBetween = (a: Vec2, b: Vec2): Float64 =>
   val cross = a["x"] * b["y"] - a["y"] * b["x"]
-  atan2(cross, dot(a, b))
+  return atan2(cross, dot(a, b))
 
 // Heading (radians) of the vector pointing from `origin` to `target` — used to orient the agent
 // toward its goal in ai_worker.lin.

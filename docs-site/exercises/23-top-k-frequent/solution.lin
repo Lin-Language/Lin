@@ -12,9 +12,9 @@ export val solve = (xs: Int32[], k: Int32): Int32[] =>
   val sorted = distinct.sort((a, b) =>
     val fa = freq[a] ?? 0
     val fb = freq[b] ?? 0
-    if fb != fa then
+    return if fb != fa then
       fb - fa
     else
       a - b
   )
-  sorted.slice(0, k)
+  return sorted.slice(0, k)

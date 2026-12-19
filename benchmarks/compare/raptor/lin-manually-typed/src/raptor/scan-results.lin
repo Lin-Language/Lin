@@ -36,7 +36,7 @@ export val createScanResults = (numStops: Int32, origins: StopTimes): ScanResult
       round0[stop] = t
     )
 
-  {
+  return {
     "bestArrivals": bestArrivals,
     "kArrivals": [round0],
     "kConnections": {},
@@ -49,7 +49,7 @@ export val addRound = (results: ScanResults): Null =>
   val zero: Time = 0
   results["k"] = results["k"] + 1
   results["kArrivals"].push(arrayAllocateFilled(results["numStops"], zero))
-  results["marked"] = []
+  return results["marked"] = []
 
 export val previousArrival = (results: ScanResults, stopPi: StopIndex): Time =>
   results["kArrivals"][results["k"] - 1][stopPi]
@@ -70,7 +70,7 @@ export val setTrip = (results: ScanResults, stopPi: StopIndex, time: Time, route
   results["kArrivals"][k][stopPi] = time
   results["bestArrivals"][stopPi] = time
   results["kConnections"][stopPi] = results["kConnections"][stopPi] ?? {}
-  results["kConnections"][stopPi][k] = [routeId, tripIndex, startIndex, endIndex]
+  return results["kConnections"][stopPi][k] = [routeId, tripIndex, startIndex, endIndex]
 
 // The caller (scanTransfers) already interned the destination stop to an int.
 export val setTransfer = (results: ScanResults, stopPi: StopIndex, transfer: Transfer, time: Time): Null =>
@@ -80,7 +80,7 @@ export val setTransfer = (results: ScanResults, stopPi: StopIndex, transfer: Tra
   results["kArrivals"][k][stopPi] = time
   results["bestArrivals"][stopPi] = time
   results["kConnections"][stopPi] = results["kConnections"][stopPi] ?? {}
-  results["kConnections"][stopPi][k] = transfer
+  return results["kConnections"][stopPi][k] = transfer
 
 export val bestArrival = (results: ScanResults, stopPi: StopIndex): Time =>
   results["bestArrivals"][stopPi]

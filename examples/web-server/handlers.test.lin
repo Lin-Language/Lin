@@ -30,7 +30,7 @@ replace solve = (graphPath: String, from: String, to: String): SolveResult =>
 val s = suite("handlers", [
   test("getIndex renders the template with the config name in the body", () =>
     val resp = getIndex(makeReq("/"), config)
-    [
+    return [
       expect(resp["status"]).toBe(200),
       expect(resp["body"].contains("<!DOCTYPE html>")).toBe(true),
       expect(resp["body"].contains("Lin Maps")).toBe(true),
@@ -41,7 +41,7 @@ val s = suite("handlers", [
   test("getIndex returns 500 when the template fails to render", () =>
     val broken = { ...config, "name": "Broken" }
     val resp = getIndex(makeReq("/"), broken)
-    [
+    return [
       expect(resp["status"]).toBe(500),
       expect(resp["body"].contains("template missing")).toBe(true)
     ]
@@ -49,7 +49,7 @@ val s = suite("handlers", [
 
   test("getStatus returns 200 with the configured name", () =>
     val resp = getStatus(makeReq("/api/status"), config)
-    [
+    return [
       expect(resp["status"]).toBe(200),
       expect(resp["body"].contains("Lin Maps")).toBe(true)
     ]
@@ -57,7 +57,7 @@ val s = suite("handlers", [
 
   test("getRoute returns 200 with the resolved path + distance", () =>
     val resp = getRoute(makeReq("/route/A/E"))
-    [
+    return [
       expect(resp["status"]).toBe(200),
       expect(resp["body"].contains("\"distance\": 42")).toBe(true),
       expect(resp["body"].contains("\"from\": \"A\"")).toBe(true)
@@ -66,7 +66,7 @@ val s = suite("handlers", [
 
   test("getRoute returns 404 when the target is unreachable", () =>
     val resp = getRoute(makeReq("/route/A/Z"))
-    [
+    return [
       expect(resp["status"]).toBe(404),
       expect(resp["body"].contains("no route")).toBe(true)
     ]
@@ -74,7 +74,7 @@ val s = suite("handlers", [
 
   test("getRoute returns 500 when the graph cannot be read", () =>
     val resp = getRoute(makeReq("/route/A/boom"))
-    [
+    return [
       expect(resp["status"]).toBe(500),
       expect(resp["body"].contains("routing unavailable")).toBe(true)
     ]
@@ -82,21 +82,21 @@ val s = suite("handlers", [
 
   test("getRoute returns 404 for a non-matching path", () =>
     val resp = getRoute(makeReq("/route/only-one"))
-    [
+    return [
       expect(resp["status"]).toBe(404)
     ]
   ),
 
   test("getUser returns 200 for a valid path", () =>
     val resp = getUser(makeReq("/users/42"))
-    [
+    return [
       expect(resp["status"]).toBe(200)
     ]
   ),
 
   test("getUser returns 404 for a non-matching path", () =>
     val resp = getUser(makeReq("/other"))
-    [
+    return [
       expect(resp["status"]).toBe(404)
     ]
   )

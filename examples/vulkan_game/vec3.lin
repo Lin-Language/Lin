@@ -40,10 +40,10 @@ export val length = (v: Vec3): Float64 =>
 // The unit vector in the direction of `v`, or the zero vector when `v` has no length.
 export val normalize = (v: Vec3): Vec3 =>
   val len = length(v)
-  if len > 0.0 then scale(v, 1.0 / len) else ZERO
+  return if len > 0.0 then scale(v, 1.0 / len) else ZERO
 
 // Distance between two points projected onto the ground plane (y ignored).
 export val groundDistance = (a: Vec3, b: Vec3): Float64 =>
   val dx = a["x"] - b["x"]
   val dz = a["z"] - b["z"]
-  sqrt(dx * dx + dz * dz)
+  return sqrt(dx * dx + dz * dz)

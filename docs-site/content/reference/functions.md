@@ -4,7 +4,7 @@
 
 ```lin
 val name = (param1: Type1, param2: Type2): ReturnType =>
-  body
+  return body
 ```
 
 Return type is optional and inferred where possible. Single-expression bodies go on the same line:
@@ -19,10 +19,17 @@ Multi-expression bodies use indentation:
 val process = (x: Int32): Int32 =>
   val y = x * 2
   val z = y + 1
-  z
+  return z
 ```
 
-The final expression in a block is the return value. There is no `return` keyword.
+A single-expression body returns its expression implicitly, wherever it is written; a body of several statements returns only through `return`, and one that ends without it returns `Null`. `return` can appear anywhere in the block to leave the function early, and inside a lambda it leaves that lambda:
+
+```lin
+val firstEven = (xs: Int32[]): Int32 | Null =>
+  val found = xs.find(x => x % 2 == 0)
+  if found == null then return null
+  return found
+```
 
 ## Function types
 
@@ -147,7 +154,7 @@ A `val` whose right-hand side is a function literal may reference itself:
 
 ```lin
 val factorial = (n: Int32): Int32 =>
-  if n == 0 then 1
+  return if n == 0 then 1
   else n * factorial(n - 1)
 ```
 
@@ -159,7 +166,7 @@ Direct self-recursive calls in tail position are optimised to jumps. The followi
 
 ```lin
 val sum = (n: Int32, acc: Int32): Int32 =>
-  if n == 0 then acc
+  return if n == 0 then acc
   else sum(n - 1, acc + n)
 ```
 
@@ -172,7 +179,7 @@ A function captures all bindings from its defining scope. `val` bindings are imm
 ```lin
 val makeCounter = () =>
   var count = 0
-  {
+  return {
     "increment": () => count = count + 1,
     "get": () => count
   }
@@ -203,5 +210,5 @@ A complete call must supply at least the required (non-defaulted) parameters; om
 
 ```lin
 val greet = ({ name, age }: Person): String =>
-  "${name} is ${age}"
+  return "${name} is ${age}"
 ```

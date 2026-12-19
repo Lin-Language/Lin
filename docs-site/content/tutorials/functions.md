@@ -6,7 +6,7 @@ Functions are first-class values in Lin. They are defined with arrow syntax and 
 
 ```lin
 val add = (a: Int32, b: Int32): Int32 =>
-  a + b
+  return a + b
 ```
 
 The return type annotation is optional — Lin can infer it:
@@ -19,7 +19,7 @@ Single-expression functions can go on one line.
 
 ## Multi-line function bodies
 
-A function body with multiple statements uses indentation. The last expression is the return value:
+A function body with multiple statements uses indentation. A body of several statements returns a value with `return`, as in a JavaScript arrow function with braces:
 
 ```lin
 import { print } from "std/io"
@@ -27,10 +27,16 @@ import { print } from "std/io"
 val total = (price: Float64, qty: Int32): Float64 =>
   val subtotal = price * qty
   val tax = subtotal * 0.2
-  subtotal + tax
+  return subtotal + tax
 ```
 
-There is no `return` keyword — the result of the last expression is returned automatically.
+A single-expression body returns its expression implicitly, even when it is written on its own indented lines, so `return` is only needed in bodies of several statements. A body that ends without a `return` returns `Null`. `return` may appear earlier in the body to leave the function early, and a bare `return` returns `Null`:
+
+```lin
+val safeDivide = (a: Int32, b: Int32): Int32 | Null =>
+  if b == 0 then return null
+  return a / b
+```
 
 ## Calling functions
 
@@ -84,7 +90,7 @@ optional: a complete call may leave it out, and the default fills in.
 import { print } from "std/io"
 
 val greet = (name: String, greeting: String = "Hello"): String =>
-  "${greeting}, ${name}!"
+  return "${greeting}, ${name}!"
 
 print(greet("World"))         // Hello, World!
 print(greet("World", "Hi"))   // Hi, World!
@@ -115,7 +121,7 @@ A `val` function can reference itself by name:
 import { print } from "std/io"
 
 val factorial = (n: Int32): Int32 =>
-  if n == 0 then 1
+  return if n == 0 then 1
   else n * factorial(n - 1)
 
 print(factorial(10))
@@ -127,7 +133,7 @@ Lin performs TCO for direct self-recursive calls in tail position. Accumulator-s
 
 ```lin
 val fib = (n: Int32, a: Int32, b: Int32): Int32 =>
-  if n == 0 then a
+  return if n == 0 then a
   else fib(n - 1, b, a + b)
 
 val result = fib(1000, 0, 1)   // no stack overflow
@@ -197,7 +203,7 @@ Functions capture their enclosing scope:
 
 ```lin
 val makeAdder = (n: Int32) =>
-  (x: Int32) => x + n
+  return (x: Int32) => x + n
 
 val addFive = makeAdder(5)
 val result = addFive(3)   // 8
@@ -208,9 +214,9 @@ val result = addFive(3)   // 8
 ```lin
 val makeCounter = () =>
   var count = 0
-  () =>
+  return () =>
     count = count + 1
-    count
+    return count
 
 val counter = makeCounter()
 counter()   // 1
@@ -236,7 +242,7 @@ Type parameters are inferred from the arguments at each call site — you don't 
 
 ```lin
 val pair = <A, B>(a: A, b: B): { "first": A, "second": B } =>
-  { "first": a, "second": b }
+  return { "first": a, "second": b }
 
 val firstOf = <T>(xs: T[]): T => xs[0]
 

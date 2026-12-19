@@ -23,7 +23,7 @@ import { print } from "std/io"
 // combinators (mapOk + unwrapOr) doing real work in the runner, not just in tests.
 val statusOf = (r: Result<TaskResult, String>): String =>
   val described: Result<String, String> = mapOk(r, tr => "ok (${tr["outcome"]})")
-  unwrapOr(described, "skipped")
+  return unwrapOr(described, "skipped")
 
 // A typical build pipeline: a few checks plus one step that cannot launch (so the
 // "error" outcome shows up in the report).
