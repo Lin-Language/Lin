@@ -1309,6 +1309,17 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 if literal_union_narrowing(&stored_ty, ty) {
                     return box_literal_narrowed_read(t, &stored_ty, ty, builder);
                 }
+                // A sealed record slot read at a different sealed record layout (a plain record narrowed by a
+                // structural `is` to a type with other field types) is projected into the narrowed layout; the
+                // slot's own struct has other offsets.
+                // A map slot read as a record (a map narrowed by `is Named`) is projected the same way.
+                let record_layout_differs = is_sealed_scalar_repr(&stored_ty) && Type::sealed_fields(&stored_ty) != Type::sealed_fields(ty);
+                let map_as_record = matches!(stored_ty, Type::Map { .. });
+                if !is_union_ty(&stored_ty) && (record_layout_differs || map_as_record) && is_sealed_scalar_repr(ty) {
+                    let d = builder.alloc_temp(ty.clone());
+                    builder.emit(Instruction::Coerce { dst: d, src: t, from_ty: stored_ty.clone(), to_ty: ty.clone() });
+                    return d;
+                }
                 let narrowed = is_union_ty(&stored_ty) && !is_union_ty(ty);
                 let stored_ty_for_proj = stored_ty.clone();
                 // Stage 3 NullableRecord: a `T | Null` slot read at type `T` (the non-null

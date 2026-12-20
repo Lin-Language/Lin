@@ -212,11 +212,13 @@ impl Checker {
             let narrowing = self.null_test_narrowing(left);
             let entering_then = matches!(op, BinOp::And);
             let mut kills = std::collections::HashSet::new();
+            let views_base = self.same_record_views.len();
             let r = self.in_branch(&mut kills, |this| {
                 this.env.push_scope();
                 this.apply_null_narrowing(&narrowing, entering_then);
                 let r = this.infer_expr(right);
                 this.env.pop_scope();
+                this.end_same_record_scope(views_base);
                 r
             })?;
             self.join_branches(&kills);

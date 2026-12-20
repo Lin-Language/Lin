@@ -1153,6 +1153,16 @@ thread_local! {
     static VIEW_CALLS: std::cell::RefCell<HashMap<Temp, HashSet<Temp>>> = std::cell::RefCell::new(HashMap::new());
 }
 
+/// The temp that names `instr` among the instructions that may change a container: a call by its result, a store by
+/// the object it writes (two stores into one object share a key, which only makes the answer more cautious).
+fn clobber_key(instr: &Instruction) -> Option<Temp> {
+    match instr {
+        Instruction::Call { dst, .. } | Instruction::CallIntrinsic { dst, .. } => Some(*dst),
+        Instruction::IndexSet { object, .. } | Instruction::FieldSet { object, .. } => Some(*object),
+        _ => None,
+    }
+}
+
 /// Record, for `func`, which calls may change the container of a retained borrowed read ([`VIEW_CALLS`]): across such
 /// a call the read's own reference is what keeps the value alive (#519), so the Retain/Release pair stays.
 fn set_view_calls(func: &LinFunction, writes: &Writes) {
@@ -1176,17 +1186,14 @@ fn set_view_calls(func: &LinFunction, writes: &Writes) {
     }
     let mut out: HashMap<Temp, HashSet<Temp>> = HashMap::new();
     if !views.is_empty() {
-        let calls: Vec<&Instruction> = func.blocks.iter().flat_map(|b| b.instructions.iter()).filter(|i| matches!(i, Instruction::Call { .. } | Instruction::CallIntrinsic { .. })).collect();
+        let calls: Vec<&Instruction> = func.blocks.iter().flat_map(|b| b.instructions.iter()).filter(|i| matches!(i, Instruction::Call { .. } | Instruction::CallIntrinsic { .. } | Instruction::IndexSet { .. } | Instruction::FieldSet { .. })).collect();
         let mut local_of: HashMap<Temp, bool> = HashMap::new();
         for (v, c) in views {
             let local = *local_of.entry(c).or_insert_with(|| crate::rc_insert::local_container(func, c));
             if crate::rc_insert::immutable_pinned(func, writes, c) {
                 continue;
             }
-            let hit: HashSet<Temp> = calls.iter().filter(|i| crate::rc_insert::may_change_container(func, writes, c, local, i)).filter_map(|i| match i {
-                Instruction::Call { dst, .. } | Instruction::CallIntrinsic { dst, .. } => Some(*dst),
-                _ => None,
-            }).collect();
+            let hit: HashSet<Temp> = calls.iter().filter(|i| crate::rc_insert::may_change_container(func, writes, c, local, i)).filter_map(|i| clobber_key(i)).collect();
             if !hit.is_empty() {
                 out.insert(v, hit);
             }
@@ -1217,18 +1224,12 @@ fn views_live_across_a_clobber(func: &LinFunction, liveness: &Liveness) -> HashS
 }
 
 fn view_call_hits(calls: &HashSet<Temp>, instr: &Instruction) -> bool {
-    match instr {
-        Instruction::Call { dst, .. } | Instruction::CallIntrinsic { dst, .. } => calls.contains(dst),
-        _ => false,
-    }
+    clobber_key(instr).is_some_and(|k| calls.contains(&k))
 }
 
 /// Does `instr` (a call) possibly change the container `temp` is a retained borrowed read of?
 fn view_call_clobbered(temp: Temp, instr: &Instruction) -> bool {
-    let dst = match instr {
-        Instruction::Call { dst, .. } | Instruction::CallIntrinsic { dst, .. } => *dst,
-        _ => return false,
-    };
+    let Some(dst) = clobber_key(instr) else { return false };
     VIEW_CALLS.with(|c| c.borrow().get(&temp).is_some_and(|s| s.contains(&dst)))
 }
 

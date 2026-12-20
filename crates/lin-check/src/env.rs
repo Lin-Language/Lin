@@ -37,6 +37,9 @@ pub struct VarInfo {
     /// alternate carries its own slot + (function) type. Distinguished by parameter
     /// types at the call site (`checker/call.rs`).
     pub overloads: Vec<OverloadAlt>,
+    /// A shadow binding made by a structural `is` test that keeps the value as the same record
+    /// (`same_record`). Reads and writes through it go to the stored value.
+    pub same_record: bool,
 }
 
 /// One alternate in a function overload set (ADR-014). Each alternate is a distinct
@@ -123,8 +126,19 @@ impl TypeEnv {
             declared_ty: Some(orig_declared_ty),
             def_span: None,
             overloads: Vec::new(),
+            same_record: false,
         };
         self.scopes.last_mut().unwrap().bindings.insert(name, info);
+    }
+
+    /// Mark the binding `name` (the innermost one) as kept as the same record by a structural `is` test.
+    pub fn mark_same_record(&mut self, name: &str) {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(info) = scope.bindings.get_mut(name) {
+                info.same_record = true;
+                return;
+            }
+        }
     }
 
     /// Widen every narrowing of the variable in `slot` back to its declared type, in every scope,
@@ -211,6 +225,7 @@ impl TypeEnv {
             declared_ty: None,
             def_span,
             overloads: Vec::new(),
+            same_record: false,
         };
         self.scopes.last_mut().unwrap().bindings.insert(name, info);
         slot
@@ -249,6 +264,7 @@ impl TypeEnv {
             declared_ty: None,
             def_span,
             overloads: Vec::new(),
+            same_record: false,
         };
         scope.bindings.insert(name, info);
         (slot, false)

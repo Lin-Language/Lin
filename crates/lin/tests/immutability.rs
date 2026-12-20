@@ -79,7 +79,7 @@ cases! {
     anyval_write: written ["P"], immutable [];
     anyval_chain_write: written ["P"], immutable [];
     literal_key_and_union_write: written ["P"], immutable [];
-    union_holds_wider_record: written ["P"], immutable ["W"];
+    union_holds_wider_record: written ["P", "W"], immutable [];
     structural_param_write: written ["W"], immutable [];
     container_and_closure_writes: written ["P"], immutable ["Q"];
     recursive_reprojection_write: written ["Node2"], immutable [];
