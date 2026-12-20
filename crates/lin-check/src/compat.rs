@@ -1708,6 +1708,19 @@ pub fn hidden_view(ty: &Type) -> Option<Type> {
     }
 }
 
+/// A declared array or map return type whose element is exactly the record a hidden parameter is bounded by
+/// (`(xs: {..}[]): {..}[] => xs`) is that parameter's type, so the result keeps the caller's element type.
+pub fn hidden_return(ret: Type, params: &[Type]) -> Type {
+    if matches!(ret, Type::Array(_) | Type::Map { .. }) {
+        for p in params {
+            if matches!(p, Type::Array(_) | Type::Map { .. }) && hidden_leaf_id(p).is_some() && hidden_view(p).as_ref() == Some(&ret) {
+                return p.clone();
+            }
+        }
+    }
+    ret
+}
+
 /// True when `id` is a type parameter of a generic function whose body is being checked.
 pub(crate) fn is_rigid_type_param(id: u32) -> bool {
     if RIGID_SUSPENDED.with(|r| r.borrow().contains(&id)) {

@@ -619,3 +619,19 @@ print("${rd(arr)}")
 "##);
     assert_eq!(read, vec!["100"]);
 }
+
+#[test]
+fn test_inline_param_array_returned_under_its_declared_type_keeps_the_callers_element_type() {
+    let src = r##"import { print } from "std/io"
+val same = (x: { "n": Int32 }[]): { "n": Int32 }[] => x
+val first = (m: { String: { "n": Int32 } }): { String: { "n": Int32 } } => m
+val z: { "n": Int32 }[] = [{ "n": 1 }]
+val m: { String: { "n": Int32 } } = { "a": { "n": 2 } }
+val r = same(z)
+r[0]["n"] = 5
+val q = first(m)
+q["a"]["n"] = 6
+print("${z[0]["n"]} ${m["a"]["n"]}")
+"##;
+    assert_eq!(run(src), vec!["5 6"]);
+}

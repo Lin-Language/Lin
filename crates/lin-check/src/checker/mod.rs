@@ -1495,9 +1495,11 @@ impl Checker {
                             param_types.push(ty);
                         }
                         let ret_type = match return_type {
-                            Some(t) if !Self::is_bare_number(t) => self
-                                .resolve_type_with_number_in(t, &env_for_resolve)
-                                .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
+                            Some(t) if !Self::is_bare_number(t) => crate::compat::hidden_return(
+                                self.resolve_type_with_number_in(t, &env_for_resolve)
+                                    .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
+                                &param_types,
+                            ),
                             _ => Type::TypeVar(self.env.next_slot() as u32),
                         };
                         let required = params.iter().filter(|p| p.default.is_none()).count();
