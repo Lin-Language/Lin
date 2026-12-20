@@ -222,6 +222,8 @@ impl Checker {
         }
         let member = ms.iter().find(|m| matches!(self.resolved(m), Type::Object { .. }) && self.types_compatible(&t, m));
         match member {
+            // An inline record member shares the caller's record, like an inline record parameter.
+            Some(m) if matches!(self.resolved(m), Type::Object { name: None, .. }) => typed,
             Some(m) => {
                 let span = typed.span();
                 TypedExpr::Coerce { expr: Box::new(typed), from: t, to: m.clone(), span }
@@ -249,6 +251,7 @@ impl Checker {
         let copies = d.is_any_val()
             || match (&d, &n) {
                 (Type::Union(ms), Type::Object { fields: nf, .. }) => ms.iter().map(|m| self.resolved(m)).any(|m| match &m {
+                    Type::Object { name: None, .. } if m == n => true,
                     Type::Object { fields: mf, .. } => m != n && nf.keys().all(|k| mf.contains_key(k)),
                     Type::Map { .. } => true,
                     other => other.is_any_val(),

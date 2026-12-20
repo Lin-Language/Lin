@@ -217,7 +217,7 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
     let mut view_errors = lin_ir::container_safety::check_module(&typed_module, &imported_modules);
     if let Ok(log) = std::env::var("LIN_LOST_WRITE_LOG") {
         use std::io::Write;
-        let line_of = |src: &str, off: u32| src[..(off as usize).min(src.len())].matches('\n').count() + 1;
+        let line_of = |src: &str, off: u32| src.as_bytes()[..(off as usize).min(src.len())].iter().filter(|b| **b == b'\n').count() + 1;
         let mut lines = Vec::new();
         for (kind, span, detail) in lin_ir::container_safety::take_reports() {
             lines.push(format!("{}\t{}:{}\t{}", kind, source_path.display(), line_of(&source, span.start), detail));

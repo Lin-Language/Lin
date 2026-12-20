@@ -172,6 +172,8 @@ pub fn conversion_copies(from: &Type, to: &Type) -> bool {
                 return true;
             }
             ms.iter().map(unfolded).any(|m| match &m {
+                // An inline record member holds the caller's own record, which may be wider.
+                Type::Object { name: None, .. } if same_shape(&m, &t) => true,
                 Type::Object { fields: mf, .. } => !same_shape(&m, &t) && tf.keys().all(|k| mf.contains_key(k)),
                 Type::Map { .. } => true,
                 m => m.is_any_val(),
