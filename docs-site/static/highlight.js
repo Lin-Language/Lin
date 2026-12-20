@@ -5,7 +5,7 @@
   'use strict';
 
   const KEYWORDS = [
-    'val', 'var', 'if', 'then', 'else', 'match', 'is', 'has', 'when',
+    'val', 'var', 'if', 'then', 'else', 'match', 'is', 'has', 'when', 'return',
     'import', 'export', 'from', 'type', 'true', 'false', 'null', 'as'
   ];
 
