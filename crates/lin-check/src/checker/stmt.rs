@@ -109,6 +109,12 @@ impl Checker {
             } => {
                 if let (None, Expr::Ident(_, sp)) = (type_ann, value) { self.rec_keep.insert(sp.start); }
                 let mix = std::mem::take(&mut self.local_mix);
+                let alias_written = std::mem::take(&mut self.alias_written);
+                if let (None, Expr::Ident(src, src_span), lin_parse::ast::Pattern::Ident(vname, name_span)) = (type_ann, value, pattern) {
+                    if let Some(stmt) = self.boxed_alias(src, *src_span, vname, *name_span, *span, alias_written) {
+                        return Ok(stmt);
+                    }
+                }
                 let expected = type_ann
                     .as_ref()
                     .map(|t| resolve_type_spanned(t, &self.env))

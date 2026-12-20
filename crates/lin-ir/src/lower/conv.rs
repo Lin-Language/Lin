@@ -398,6 +398,12 @@ pub(crate) fn anon_object(from: &Type, to: &Type) -> Option<ConvKind> {
     }
 }
 
+/// The member of a boxed union that a record of type `from` is converted to when it is boxed into
+/// `to` (the checker converts it where the value flows in). `None` when `from` is boxed as it is.
+pub fn boxed_member(from: &Type, to: &Type) -> Option<Type> {
+    lin_check::compat::boxed_record_member(from, to, &|v, t| lin_check::compat::is_compatible(v, t))
+}
+
 /// `M | Null` -> `M` (a null-narrowing of a map the type already says is a map): codegen unboxes the payload
 /// of a `TAG_MAP` box and retains it, so the result is +1 like the map `lin_to_map` materialises for any other
 /// source. The predicate only selects codegen's tag-dispatching arm (it compares the member types structurally,

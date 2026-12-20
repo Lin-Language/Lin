@@ -876,6 +876,29 @@ through `s` and every other holder. Sum values are otherwise read through `match
 form exists only for such dynamic views, and only a variant's payload fields can be written
 (not the discriminant, and not a recursive sum-typed field).
 
+**A write through a converted copy is a compile error.** A record handed to a parameter of a named record
+type that has fewer fields (or other layout) is converted to a copy holding exactly the parameter's fields, so a
+write the function makes goes to the copy and the caller never sees it. A call where that would happen is refused,
+naming the caller's value, its type, the function, the parameter and the write:
+
+```txt
+type User = { "name": String, "age": Int32 }
+type Named = { "name": String }
+val rename = (n: Named): Null =>
+  n["name"] = "Bob"
+  return null
+rename(user)   // error: `user` is a User, but 'rename' takes a `Named` ... that write would not reach `user`
+```
+
+The write may be direct, through an alias, nested or an element write, in a closure or `async`, passed on to another
+function that writes, or made by the caller to a copy the callee returned. It applies to dot calls, default
+arguments, overloads, imports, a named function used as a value (`users.for(rename)`), library callbacks, a
+`Named | Null` or union parameter, and a sum variant. A fresh argument, a value of exactly the parameter's type, a
+callee that only reads, an inline record parameter (which shares the caller's record) and an explicit copy
+(`val copy: Named = user`) are accepted. A call through a function value whose function is not known
+(`g: (Named) => Null`) is accepted with a wider record, as the type says. An `AnyVal` narrowed to `Named` may be
+exactly a `Named` at run time, where nothing is copied, so a write that may go to a copy is a warning there.
+
 **Anonymous and un-annotated records are packed too (ADR-025).** The inferred type of a
 record literal (`val r = { "id": 1, "name": "x" }`) and an anonymous record annotation
 (`{ "x": Int32 }`, `{ "f": P }`, `{ "x": Int32 }[]`) are packed structs of their field list, with

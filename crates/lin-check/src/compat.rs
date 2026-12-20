@@ -1882,3 +1882,23 @@ pub(crate) fn contains_free_type_var(t: &Type) -> bool {
         _ => false,
     }
 }
+
+/// The member of a boxed union that a record of type `from` is converted to when it is boxed into
+/// `to`. A record that is not a member of the union but fits a named one is stored as that member,
+/// as a literal is built as the member it fits, so a boxed union holds a record in the layout of one
+/// of its members and narrowing to that member shares the stored record. An inline record member keeps
+/// the caller's own record, like an inline record parameter. `None` when `from` is boxed as it is. `fits(value, member)` is the structural compatibility of two record types.
+pub fn boxed_record_member(from: &Type, to: &Type, fits: &dyn Fn(&Type, &Type) -> bool) -> Option<Type> {
+    use crate::classify::{classify, BoxedKind, TypeClass};
+    let Type::Object { sealed: true, .. } = from else { return None };
+    let Type::Union(members) = to else { return None };
+    if from.contains_type_var()
+        || !matches!(classify(to), TypeClass::Boxed(BoxedKind::Union))
+        || members.iter().any(|m| m.is_any_val() || matches!(m, Type::TypeVar(_) | Type::Map { .. }))
+        || members.iter().any(|m| m == from)
+    {
+        return None;
+    }
+    let member = members.iter().find(|m| matches!(m, Type::Object { .. }) && fits(from, m))?;
+    matches!(member, Type::Object { name: Some(_), .. }).then(|| member.clone())
+}

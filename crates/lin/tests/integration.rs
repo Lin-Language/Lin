@@ -407,6 +407,8 @@ mod returns;
 mod local_fns;
 #[path = "integration_topics/var_narrowing.rs"]
 mod var_narrowing;
+#[path = "integration_topics/lost_writes.rs"]
+mod lost_writes;
 #[path = "integration_topics/narrowing.rs"]
 mod narrowing;
 
@@ -2290,7 +2292,8 @@ val sv: ((AnyVal, Int64) => Int64)[] = [fv]
 val e1 = mk()
 fa(e1, 0)
 val e2 = mk()
-fn(e2, 0)
+val e2c: N = e2
+fn(e2c, 0)
 val e3 = mk()
 fv(e3, 0)
 val e4 = mk()
@@ -2315,7 +2318,8 @@ val d1 = mk()
 val pd1 = fa(d1,)
 pd1(0)
 val d2 = mk()
-val pd2 = fn(d2,)
+val d2c: N = d2
+val pd2 = fn(d2c,)
 pd2(0)
 val d3 = mk()
 val pd3 = fv(d3,)

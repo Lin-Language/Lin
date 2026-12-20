@@ -722,6 +722,11 @@ a field read through a union argument 4.6 s to 0.8 s; a direct call with a write
   parameter, and a local array of the parameter that gets a fresh record pushed into it (through any name for
   the array), are typed as the join of both. A fresh record stored into a field of a record that holds the
   parameter is refused.
+- A parameter of a named record type that a wider record is converted to is a copy, so a write through it is lost.
+  `container_safety` refuses the call (`rename(user)` above, spec §5.9.1) from the lowering's own conversion plan
+  (`lower::conv`), not from a second table of layouts; a callee whose parameter is an inline record shares the record
+  and is never refused. A call through an unknown function value, and an `AnyVal` narrowed to the record (a warning),
+  are the cases the pass cannot decide.
 - A value whose static type is the hidden parameter has exactly the caller's layout. Returning, storing, capturing
   or passing on the whole parameter at that type shares it; only a flow into a slot of the declared type is a
   view, and converts.

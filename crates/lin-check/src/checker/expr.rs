@@ -306,6 +306,7 @@ impl Checker {
             self.check_expr_node(expr, expected)
         };
         let typed = self.coerce_literal_dynamic_parts(r?, expected);
+        let typed = self.as_union_member(typed, expected);
         if !crate::compat::mentions_anyval_or_typevar(expected, Some(&self.env)) {
             return self.adopt_joined_type(typed, expected);
         }
@@ -1031,6 +1032,7 @@ impl Checker {
             let mut diverged = false;
             for (i, stmt) in stmts.iter().enumerate() {
                 self.note_local_mix(stmt, &stmts[i + 1..], final_expr);
+                self.note_alias_written(stmt, &stmts[i + 1..], final_expr);
                 self.check_stmt_and_flow(stmt, &mut typed_stmts, &mut diverged)?;
             }
             self.in_tail_position = block_tail && !diverged;
@@ -3422,6 +3424,7 @@ impl Checker {
         let mut diverged = false;
         for (i, stmt) in stmts.iter().enumerate() {
             self.note_local_mix(stmt, &stmts[i + 1..], final_expr);
+                self.note_alias_written(stmt, &stmts[i + 1..], final_expr);
             match self.check_stmt_and_flow(stmt, &mut typed_stmts, &mut diverged) {
                 Ok(()) => {}
                 Err(diag) => { self.env.pop_scope(); self.truncate_facts(index_narrow_base, views_base); return Err(diag); }
