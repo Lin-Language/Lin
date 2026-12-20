@@ -810,8 +810,8 @@ val keep = (p: { "v": Int32 }): { "v": Int32 }[] =>
     let wide = run_expect_err(&format!("{head}val b: Base[] = [{{ \"v\": 1 }}]\nval c: Acc = {{ \"v\": 1, \"id\": 5 }}\nadd(b, c)\n"));
     assert!(wide.contains("`c` is a Acc, but 'add' stores its `p` parameter with 'push'"), "{wide}");
     assert_no_internal_names(&wide);
-    let local = run_expect_err(&format!("{head}val c: Acc = {{ \"v\": 1, \"id\": 5 }}\nkeep(c)\n"));
-    assert!(local.contains("`c` is a Acc, but 'keep' stores its `p` parameter with 'push'"), "{local}");
+    let local = run(&format!("{head}val c: Acc = {{ \"v\": 1, \"id\": 5 }}\nprint(\"${{keep(c)}}\")\n"));
+    assert_eq!(local, vec![r#"[{"v": 1}]"#]);
 }
 
 #[test]

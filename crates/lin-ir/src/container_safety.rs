@@ -294,9 +294,9 @@ impl<'a> Pass<'a> {
     }
 
     /// The operation of `body` that stores the parameter `param` into a container whose elements are not
-    /// of the parameter's own type, which holds a copy of a wider record: a library function that keeps
-    /// it, or an element store.
-    fn stores_param(&self, module: &str, body: &TypedExpr, param: &TypedParam) -> Option<String> {
+    /// of the parameter's own type and which is itself another parameter of `owner`, so the copy of a
+    /// wider record lands in the caller's container: a library function that keeps it, or an element store.
+    fn stores_param(&self, module: &str, body: &TypedExpr, owner: &[TypedParam], param: &TypedParam) -> Option<String> {
         fn is_param(e: &TypedExpr, slot: usize) -> bool {
             let mut inner = e;
             while let TypedExpr::Coerce { expr, .. } = inner {
@@ -307,7 +307,7 @@ impl<'a> Pass<'a> {
         fn holds(container: &Type, own: &Type) -> bool {
             matches!(container, Type::Array(e) | Type::Map { value: e, .. } if **e == *own)
         }
-        fn visit(this: &Pass, module: &str, e: &TypedExpr, param: &TypedParam, found: &mut Option<String>) {
+        fn visit(this: &Pass, module: &str, e: &TypedExpr, owner: &[TypedParam], param: &TypedParam, found: &mut Option<String>) {
             if found.is_some() {
                 return;
             }
@@ -316,7 +316,8 @@ impl<'a> Pass<'a> {
                     Res::Std(path, name) => {
                         if let Some((_, keeps)) = crate::stdlib_effects::lookup(&path, &name) {
                             let kept = keeps.iter().any(|i| args.get(*i).is_some_and(|a| is_param(a, param.slot)));
-                            if kept && !args.iter().any(|a| holds(&a.ty(), &param.ty)) {
+                            let into_param = args.iter().any(|a| owner.iter().any(|o| o.slot != param.slot && is_param(a, o.slot)));
+                            if kept && into_param && !args.iter().any(|a| holds(&a.ty(), &param.ty)) {
                                 *found = Some(format!("'{}'", name));
                             }
                         }
@@ -326,7 +327,7 @@ impl<'a> Pass<'a> {
                         for (i, a) in args.iter().enumerate() {
                             if let (true, Some(callee_param)) = (is_param(a, param.slot), params.get(i)) {
                                 if lin_check::compat::record_bound_of(&callee_param.ty).is_some() {
-                                    if let Some(op) = this.stores_param(&callee_module, body, callee_param) {
+                                    if let Some(op) = this.stores_param(&callee_module, body, params, callee_param) {
                                         *found = Some(op);
                                         break;
                                     }
@@ -337,15 +338,17 @@ impl<'a> Pass<'a> {
                     }
                     _ => {}
                 },
-                TypedExpr::IndexSet { value, obj_ty, .. } if is_param(value, param.slot) && !holds(obj_ty, &param.ty) => {
+                TypedExpr::IndexSet { object, value, obj_ty, .. }
+                    if is_param(value, param.slot) && !holds(obj_ty, &param.ty) && owner.iter().any(|o| o.slot != param.slot && is_param(object, o.slot)) =>
+                {
                     *found = Some("an element store".to_string())
                 }
                 _ => {}
             }
-            for_each_child(e, &mut |c| visit(this, module, c, param, found));
+            for_each_child(e, &mut |c| visit(this, module, c, owner, param, found));
         }
         let mut found = None;
-        visit(self, module, body, param, &mut found);
+        visit(self, module, body, owner, param, &mut found);
         found
     }
 
@@ -366,7 +369,7 @@ impl<'a> Pass<'a> {
             if real.contains_type_var() || !matches!(real, Type::Object { .. } | Type::Named(_)) || record_is_exact(&declared, &real) {
                 continue;
             }
-            let Some(op) = self.stores_param(&module, body, p) else { continue };
+            let Some(op) = self.stores_param(&module, body, params, p) else { continue };
             let who = match inner {
                 TypedExpr::LocalGet { slot, .. } => ix.names.get(slot).map_or_else(|| "this value".to_string(), |n| format!("`{}`", n)),
                 _ => "this value".to_string(),
