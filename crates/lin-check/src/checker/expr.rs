@@ -1267,9 +1267,8 @@ impl Checker {
                 let log_mark = self.closure_log.len();
                 let r = self.infer_call(func, args, *partial, *span);
                 self.note_typed_call(Self::callee_name(func), &r, log_mark);
-                if !r.as_ref().is_ok_and(|t| self.call_keeps_facts(t)) {
-                    self.clear_index_narrowings_after_call(*span);
-                }
+                let keeps = r.as_ref().is_ok_and(|t| self.call_keeps_facts(t));
+                self.clear_index_narrowings_after_call(*span, keeps);
                 if let Ok(t) = &r { self.note_handle_call(t); }
                 r
             }
@@ -1277,9 +1276,8 @@ impl Checker {
                 let log_mark = self.closure_log.len();
                 let r = self.infer_dot_call(receiver, method, *method_span, args, *partial, *span);
                 self.note_typed_call(Some(method.as_str()), &r, log_mark);
-                if !r.as_ref().is_ok_and(|t| self.call_keeps_facts(t)) {
-                    self.clear_index_narrowings_after_call(*span);
-                }
+                let keeps = r.as_ref().is_ok_and(|t| self.call_keeps_facts(t));
+                self.clear_index_narrowings_after_call(*span, keeps);
                 if let Ok(t) = &r { self.note_handle_call(t); }
                 r
             }
@@ -2556,7 +2554,9 @@ impl Checker {
         outer
     }
 
-    pub(crate) fn clear_index_narrowings_after_call(&mut self, span: Span) {
+    /// With `keep_same_record`, the facts of a same-record test survive (the call only reads its arguments);
+    /// every other index fact still ends at any call.
+    pub(crate) fn clear_index_narrowings_after_call(&mut self, span: Span, keep_same_record: bool) {
         self.index_events.push(None);
         // A sum-variant hint on an immutable binding survives a call: the binding cannot be reassigned
         // and a field write never changes the variant.
@@ -2569,7 +2569,7 @@ impl Checker {
                     }
                 }
                 PlacePath::Index(..) => {
-                    if n.dropped.is_none() {
+                    if n.dropped.is_none() && !(keep_same_record && n.group.is_some()) {
                         n.dropped = Some(DropCause { span, kind: DropKind::Call });
                     }
                     kept.push(n);
@@ -4665,7 +4665,8 @@ impl Checker {
                 // `V` = the slot's declared non-null value type. Only narrow when it exists (the
                 // read was nullable) and is NOT a union (codegen hazard, see above).
                 if let Some(slot_value_ty) = read_ty.without_null() {
-                    if !matches!(slot_value_ty, Type::Union(_)) && !type_mentions_null(&value_ty) {
+                    let kept_group_fact = self.index_narrowings.iter().any(|n| n.path == path && n.group.is_some() && n.dropped.is_none());
+                    if !kept_group_fact && !matches!(slot_value_ty, Type::Union(_)) && !type_mentions_null(&value_ty) {
                         self.index_narrowings.push(IndexNarrow { path, ty: slot_value_ty, dropped: None, group: None });
                     }
                 }
