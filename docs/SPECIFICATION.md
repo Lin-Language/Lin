@@ -978,14 +978,22 @@ caller's records.
 A single inline record parameter is always carried. A local that holds it and is later given a record of the
 function's own (`var cur = a` then `cur = { "balance": 1 }`; `val l = [a]` then `push(l, { "balance": 1 })`, also
 through a second name for the array) has the join of the two as its type, so a write reaches the caller's record when
-the value is that record and the new record otherwise. A record literal stored into a field of a record that holds the
-parameter (`val box = { "r": a }` then `box["r"] = { "balance": 1 }`) is refused.
+the value is that record and the new record otherwise. The same holds for a field of a record literal that holds the
+parameter (`val box = { "r": a }` then `box["r"] = { "balance": 1 }`, a write through `box["r"]["balance"]` reaches the
+caller's record while `box["r"]` is it), and for a local that starts as a record literal and is later given the
+parameter (`var cur = { "balance": 5 }` then `cur = a`). A record literal nested one level deeper
+(`{ "r": { "x": a } }`) is not joined: assigning a record of the function's own to `h["r"]["x"]` is a compile error.
 
 A declared return type that is exactly the parameter's declared record (`(a: { "balance": Int32 }): { "balance": Int32 } => a`),
 or an array or map of it for an array or map parameter, is the parameter's type when the body returns only the
 parameter (for an array return of a single record parameter: an array literal, or a local one, that holds only the
-parameter), so the result is the caller's record. A body that returns anything else gives the result the declared
-type, a copy for a wider caller.
+parameter), so the result is the caller's record. A record return type may also be handed the parameter on some paths
+and records the body builds on others (`if c then a else { "balance": 5 }`, an early `return a` before a later
+`return { .. }`, a `match`, a `??`, a local or `var` holding either, or a function of the same block that returns its
+argument): the result is then the join of the parameter's type and the declared record, so a write reaches the
+caller's record exactly when the value is that parameter. With several parameters of the declared record (`if c then a
+else b`) the result is the join of those parameters. A body that returns anything else (a global, a call, an element of
+an array) gives the result the declared type, a copy for a wider caller.
 
 A function that stores one of its record parameters into a container whose elements are the declared record
 (`xs.push(p)` with `xs` and `p` both inline) keeps a copy cut down to the declared fields when the caller's record is
