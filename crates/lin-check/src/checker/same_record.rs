@@ -1,0 +1,387 @@
+//! A structural `is` test on a value that holds exactly one record member that can match keeps the
+//! value as that same record (issue #1030). The arm sees the member's own type, and for each field the
+//! test tightens it records a fact (an index narrowing) saying what the field holds now. Reading the value
+//! therefore reads the real record, and a write through it changes the real record.
+//!
+//! A fact lasts until something may have changed the field (see `drop_facts_hit_by_write` and
+//! `clear_index_narrowings_after_call`). Using the whole value where the tested type is needed converts it
+//! to that type, as `val n: Named = user` does, and is allowed only while every fact of the test still holds.
+use super::expr::{DropKind, IndexKey, IndexNarrow, PlacePath};
+use super::Checker;
+use crate::classify::{classify, BoxedKind, TypeClass};
+use crate::typed_ir::TypedExpr;
+use crate::types::Type;
+use lin_common::Span;
+use lin_parse::ast::Expr;
+
+/// What a structural `is` test teaches about one record member of the tested value.
+#[derive(Clone)]
+pub(crate) struct SamePlan {
+    /// The one record member that can match. The tested binding has this type inside the arm.
+    pub(crate) member: Type,
+    /// The tested type, for a use of the whole value.
+    pub(crate) target: Type,
+    /// Per tightened field, the path of field names from the member and the type the test leaves it.
+    pub(crate) facts: Vec<(Vec<String>, Type)>,
+}
+
+/// The facts of one test on one binding, kept so the whole value can be offered as the tested type.
+pub(crate) struct SameView {
+    pub(crate) name: String,
+    pub(crate) slot: usize,
+    pub(crate) target: Type,
+    pub(crate) paths: Vec<(PlacePath, Type)>,
+}
+
+enum Refined {
+    /// The field cannot hold the tested type, so this member cannot match.
+    CannotMatch,
+    /// A shape this feature does not handle: the test keeps converting.
+    Unsupported,
+    Holds,
+}
+
+const MAX_DEPTH: usize = 6;
+
+fn field_path(name: &str, fields: &[String]) -> PlacePath {
+    let mut p = PlacePath::Root(name.to_string());
+    for f in fields {
+        p = PlacePath::Index(Box::new(p), IndexKey::StrLit(f.clone()));
+    }
+    p
+}
+
+impl Checker {
+    fn resolved(&self, t: &Type) -> Type {
+        self.resolve_named_body(t).unwrap_or_else(|| t.clone())
+    }
+
+    fn union_members(&self, t: &Type) -> Vec<Type> {
+        match self.resolved(t) {
+            Type::Union(ms) => ms.iter().map(|m| self.resolved(m)).collect(),
+            other => vec![other],
+        }
+    }
+
+    /// The plan for `scrutinee is target`, when the scrutinee holds exactly one record member that can
+    /// match and the test is not an exact-member test (which already narrows to that member).
+    pub(crate) fn same_record_plan(&self, scrutinee: &Type, target: &Type) -> Option<SamePlan> {
+        let t = self.resolved(target);
+        let Type::Object { fields: target_fields, .. } = &t else { return None };
+        if target_fields.is_empty() {
+            return None;
+        }
+        let s = crate::compat::declared_object_type(&self.resolved(scrutinee));
+        if Type::sum_type_eligible(&s) || s == t || scrutinee.without_variant(target).is_some() {
+            return None;
+        }
+        let originals: Vec<Type> = match self.resolved(scrutinee) {
+            Type::Union(ms) => ms,
+            other => vec![other],
+        };
+        let members: Vec<Type> = originals.iter().map(crate::compat::declared_object_type).collect();
+        let dynamic = |m: &Type| {
+            let r = self.resolved(m);
+            r.is_any_val() || matches!(r, Type::TypeVar(_) | Type::Map { .. })
+        };
+        if members.iter().any(dynamic) {
+            return None;
+        }
+        let mut found: Option<SamePlan> = None;
+        for (m, original) in members.iter().zip(&originals) {
+            let r = self.resolved(m);
+            if !matches!(r, Type::Object { .. }) {
+                continue;
+            }
+            let mut facts = Vec::new();
+            match self.refine_fields(&r, &t, &mut Vec::new(), &mut facts, 0) {
+                Refined::CannotMatch => {}
+                Refined::Unsupported => return None,
+                Refined::Holds => {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(SamePlan { member: original.clone(), target: target.clone(), facts });
+                }
+            }
+        }
+        found
+    }
+
+    fn refine_fields(&self, member: &Type, target: &Type, prefix: &mut Vec<String>, facts: &mut Vec<(Vec<String>, Type)>, depth: usize) -> Refined {
+        let (Type::Object { fields: mf, .. }, Type::Object { fields: tf, .. }) = (member, target) else { return Refined::Unsupported };
+        for (k, target_field) in tf {
+            let Some(member_field) = mf.get(k) else { return Refined::CannotMatch };
+            prefix.push(k.clone());
+            let r = self.refine_value(member_field, target_field, prefix, facts, depth);
+            prefix.pop();
+            match r {
+                Refined::Holds => {}
+                other => return other,
+            }
+        }
+        Refined::Holds
+    }
+
+    fn refine_value(&self, member_field: &Type, target_field: &Type, prefix: &mut Vec<String>, facts: &mut Vec<(Vec<String>, Type)>, depth: usize) -> Refined {
+        let (r, t) = (self.resolved(member_field), self.resolved(target_field));
+        if r == t {
+            return Refined::Holds;
+        }
+        if depth >= MAX_DEPTH || Type::sum_type_eligible(&r) || Type::sum_type_eligible(&t) {
+            return Refined::Unsupported;
+        }
+        let (rm, tm) = (self.union_members(&r), self.union_members(&t));
+        let literal_of = |lit: &Type| match lit {
+            Type::StrLit(_) => rm.iter().any(|b| matches!(b, Type::Str)),
+            Type::IntLit(_) => rm.iter().any(|b| matches!(b, Type::Int32)),
+            _ => false,
+        };
+        if let (Type::Object { .. }, Type::Object { .. }) = (&r, &t) {
+            return self.refine_fields(&r, &t, prefix, facts, depth + 1);
+        }
+        if tm.iter().all(|x| rm.contains(x) || literal_of(x)) {
+            facts.push((prefix.clone(), target_field.clone()));
+            return Refined::Holds;
+        }
+        if rm.iter().all(|x| tm.contains(x)) {
+            return Refined::Holds;
+        }
+        if let ([tm @ Type::Object { .. }], Type::Union(_)) = (tm.as_slice(), &r) {
+            let records: Vec<&Type> = rm.iter().filter(|m| matches!(m, Type::Object { .. })).collect();
+            if let [only] = records.as_slice() {
+                facts.push((prefix.clone(), (*only).clone()));
+                return self.refine_fields(only, tm, prefix, facts, depth + 1);
+            }
+        }
+        Refined::Unsupported
+    }
+
+    /// Keep the binding `name` (just narrowed to the plan's member) as the same record, and record the
+    /// facts of `plan` as one view of it.
+    pub(crate) fn enter_same_record(&mut self, name: &str, plan: &SamePlan) {
+        self.env.mark_same_record(name);
+        if plan.facts.is_empty() {
+            return;
+        }
+        let Some(slot) = self.env.lookup(name).map(|i| i.slot) else { return };
+        let group = self.same_record_views.len();
+        let mut paths = Vec::new();
+        for (fields, ty) in &plan.facts {
+            let path = field_path(name, fields);
+            self.index_narrowings.push(IndexNarrow { path: path.clone(), ty: ty.clone(), dropped: None, group: Some(group), assigned: false });
+            paths.push((path, ty.clone()));
+        }
+        self.same_record_views.push(SameView { name: name.to_string(), slot, target: plan.target.clone(), paths });
+    }
+
+    /// Drop the facts above `len` and those of every test made since `views_base`, which a scope that
+    /// removed earlier entries may have left below `len`.
+    pub(crate) fn truncate_facts(&mut self, len: usize, views_base: usize) {
+        self.index_narrowings.truncate(len);
+        self.end_same_record_scope(views_base);
+    }
+
+    /// Forget the facts of every test made since `views_base` (the length of `same_record_views` when the
+    /// scope opened).
+    pub(crate) fn end_same_record_scope(&mut self, views_base: usize) {
+        self.index_narrowings.retain(|n| n.group.is_none_or(|g| g < views_base));
+    }
+
+    /// The slot of `name` when it is a record-typed narrowing of a value stored as a boxed union or
+    /// `AnyVal`, so that a write has to go to the stored value to change the real record.
+    fn boxed_record_binding_slot(&self, name: &str) -> Option<usize> {
+        let info = self.env.lookup(name)?;
+        let declared = self.resolved(info.declared_ty.as_ref()?);
+        if declared == info.ty || !matches!(self.resolved(&info.ty), Type::Object { .. }) {
+            return None;
+        }
+        let boxed = declared.is_any_val() || matches!(classify(&declared), TypeClass::Boxed(BoxedKind::Union));
+        boxed.then_some(info.slot)
+    }
+
+    /// Whether the binding is declared as a sum type with a discriminator (or that plus `Null`), which the
+    /// sum representation narrows by its tag.
+    pub(crate) fn declared_as_sum(&self, name: Option<&str>) -> bool {
+        let Some(info) = name.and_then(|n| self.env.lookup(n)) else { return false };
+        let declared = self.resolved(info.declared_ty.as_ref().unwrap_or(&info.ty));
+        Type::sum_type_eligible(&declared) || Type::nullable_sum(&declared).is_some()
+    }
+
+    /// A write to a map narrowed to a record (`match m is Named`): the slot, the map type, its value type and
+    /// the span of the binding, so the write lands in the map instead of in a record converted from it.
+    pub(crate) fn map_behind_record_narrowing(&self, object: &Expr, typed: &TypedExpr) -> Option<(usize, Type, Type, Span)> {
+        let (Expr::Ident(name, _), TypedExpr::LocalGet { slot, span, .. }) = (object, typed) else { return None };
+        let info = self.env.lookup(name)?;
+        let declared = self.resolved(info.declared_ty.as_ref()?);
+        match (&declared, self.resolved(&info.ty)) {
+            (Type::Map { value, .. }, Type::Object { .. }) => Some((*slot, declared.clone(), (**value).clone(), *span)),
+            _ => None,
+        }
+    }
+
+    /// `expr` (typed as `typed`) read straight off the stored boxed value: the binding itself, or a chain
+    /// of string-literal field reads through records from it. `None` unless it starts at a record-typed
+    /// narrowing of a boxed value (and, with `same_record_only`, one kept as the same record).
+    pub(crate) fn stored_value_chain(&self, typed: &TypedExpr, expr: &Expr, same_record_only: bool) -> Option<TypedExpr> {
+        let any = Type::TypeVar(u32::MAX);
+        match (typed, expr) {
+            (TypedExpr::Coerce { expr: inner, .. }, _) => match inner.as_ref() {
+                TypedExpr::Index { object, result_type, .. } if result_type.is_any_val() && object.ty().is_any_val() => Some(inner.as_ref().clone()),
+                _ => self.stored_value_chain(inner, expr, same_record_only),
+            },
+            (TypedExpr::LocalGet { slot, span, .. }, Expr::Ident(name, _)) => {
+                if same_record_only && !self.env.lookup(name)?.same_record {
+                    return None;
+                }
+                (self.boxed_record_binding_slot(name)? == *slot).then(|| TypedExpr::LocalGet { slot: *slot, ty: any, span: *span })
+            }
+            (TypedExpr::Index { object, key, span, .. }, Expr::Index { object: inner, .. }) => {
+                if !matches!(key.as_ref(), TypedExpr::StringLit(..)) {
+                    return None;
+                }
+                let holder = self.resolved(&object.ty().without_null().unwrap_or_else(|| object.ty()));
+                if !matches!(holder, Type::Object { .. }) {
+                    return None;
+                }
+                let base = self.stored_value_chain(object, inner, same_record_only)?;
+                Some(TypedExpr::Index { object: Box::new(base), key: key.clone(), result_type: any, span: *span })
+            }
+            _ => None,
+        }
+    }
+
+    /// The read of the field `key` of `object`, tightened by a fact to `fact_ty`, taken from the stored
+    /// value and unwrapped.
+    pub(crate) fn stored_field_read(&self, object: &TypedExpr, object_expr: &Expr, key: &TypedExpr, fact_ty: &Type, span: Span) -> Option<TypedExpr> {
+        let base = self.stored_value_chain(object, object_expr, true)?;
+        let any = Type::TypeVar(u32::MAX);
+        let read = TypedExpr::Index { object: Box::new(base), key: Box::new(key.clone()), result_type: any.clone(), span };
+        Some(TypedExpr::Coerce { expr: Box::new(read), from: any, to: fact_ty.clone(), span })
+    }
+
+    /// The tested type of `name`, while every fact its structural `is` test recorded still holds.
+    pub(crate) fn live_same_record_view(&self, name: &str) -> Option<Type> {
+        let slot = self.env.lookup(name)?.slot;
+        let group = self.index_narrowings.iter().rev().filter_map(|n| n.group).find(|g| {
+            let v = &self.same_record_views[*g];
+            v.name == name && v.slot == slot
+        })?;
+        let view = &self.same_record_views[group];
+        let live = view.paths.iter().all(|(p, ty)| {
+            self.index_narrowings.iter().rev().find(|n| n.path == *p).is_some_and(|n| n.dropped.is_none() && n.group == Some(group) && n.ty == *ty)
+        });
+        live.then(|| view.target.clone())
+    }
+
+    /// A use of the whole binding `name` where `expected` is needed: when the binding does not fit but
+    /// its tested type does and every fact still holds, the use is typed as the tested type, which
+    /// converts the value as `val n: Named = user` does.
+    pub(crate) fn whole_value_view(&self, name: &str, current: &Type, expected: &Type) -> Option<Type> {
+        let view = self.live_same_record_view(name)?;
+        let flexible = expected.is_any_val() || expected.contains_type_var();
+        (!flexible && !self.types_compatible(current, expected) && self.types_compatible(&view, expected)).then_some(view)
+    }
+
+    /// A use of the whole binding `name` that needed the tested type but found a fact dropped: remember the
+    /// span and the cause, so the error that follows can name the write or call.
+    pub(crate) fn note_dropped_whole_use(&mut self, name: &str, span: Span, current: &Type, expected: &Type) {
+        let Some(slot) = self.env.lookup(name).map(|i| i.slot) else { return };
+        let Some(group) = self.index_narrowings.iter().rev().filter_map(|n| n.group).find(|g| {
+            let v = &self.same_record_views[*g];
+            v.name == name && v.slot == slot
+        }) else {
+            return;
+        };
+        let target = self.same_record_views[group].target.clone();
+        if expected.is_any_val() || self.types_compatible(current, expected) || !self.types_compatible(&target, expected) {
+            return;
+        }
+        let cause = self.index_narrowings.iter().filter(|n| n.group == Some(group)).find_map(|n| n.dropped);
+        if let Some(cause) = cause {
+            self.dropped_reads.push((span, cause));
+        }
+    }
+
+    /// Does storing a value of type `value` leave a place known to hold `fact` within `fact`?
+    pub(crate) fn value_fits_fact(&self, value: &Type, fact: &Type) -> bool {
+        let fact_members = self.flat_union_members(fact);
+        self.flat_union_members(value).iter().all(|v| {
+            fact_members.iter().any(|f| match (v, f) {
+                (Type::StrLit(_), Type::Str) | (Type::IntLit(_), Type::Int32) => true,
+                _ => v == f,
+            })
+        })
+    }
+
+    /// The explanation of a dropped fact, by what dropped it.
+    pub(crate) fn drop_reason(kind: DropKind) -> &'static str {
+        match kind {
+            DropKind::WriteNull => "this write may set the value to `Null` through another name, so the earlier check no longer holds",
+            DropKind::Write => "this write may change the value through another name, so the earlier check no longer holds",
+            DropKind::Call => "this call may change the value, so the earlier check no longer holds",
+            DropKind::FunctionBody => "a function body may run later, after the earlier check stopped holding",
+        }
+    }
+}
+
+/// The `(module, export)` pairs the module mocks with `replace`, sorted and without duplicates.
+pub fn replaced_exports(module: &lin_parse::ast::Module) -> Vec<(String, String)> {
+    use lin_parse::ast::Stmt;
+    let mut origins: std::collections::HashMap<&str, (&str, &str)> = std::collections::HashMap::new();
+    for stmt in &module.statements {
+        if let Stmt::Import { bindings, path, .. } = stmt {
+            for b in bindings {
+                origins.insert(b.alias.as_ref().unwrap_or(&b.name), (path, &b.name));
+            }
+        }
+    }
+    let mut out: Vec<(String, String)> = module
+        .statements
+        .iter()
+        .filter_map(|s| match s {
+            Stmt::Replace { name, .. } => origins.get(name.as_str()).map(|(p, n)| (p.to_string(), n.to_string())),
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+impl Checker {
+    /// Does the argument type hold only data a library function can read, never run (no function, handle
+    /// or iterator inside)? `scalar_only` additionally refuses records, arrays and maps.
+    fn plain_data(&self, t: &Type, scalar_only: bool, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match self.resolved(t) {
+            Type::Null | Type::Bool | Type::Str | Type::StrLit(_) | Type::IntLit(_) => true,
+            r if r.is_any_val() => !scalar_only,
+            r if r.is_numeric() => true,
+            Type::Union(ms) => ms.iter().all(|m| self.plain_data(m, scalar_only, depth + 1)),
+            Type::Array(e) => !scalar_only && self.plain_data(&e, false, depth + 1),
+            Type::Map { value, .. } => !scalar_only && self.plain_data(&value, false, depth + 1),
+            Type::Object { fields, .. } => !scalar_only && fields.values().all(|f| self.plain_data(f, false, depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// A call that cannot change a record the caller holds: a library function (by its resolved module and
+    /// name, not mocked by a `replace`) that only reads its arguments, or takes nothing but scalars, and is
+    /// handed no function or handle that could run other code. Anything unknown may write.
+    pub(crate) fn call_keeps_facts(&self, call: &TypedExpr) -> bool {
+        if let TypedExpr::Coerce { expr, .. } = call {
+            return self.call_keeps_facts(expr);
+        }
+        let TypedExpr::Call { func, args, .. } = call else { return false };
+        let TypedExpr::LocalGet { slot, .. } = func.as_ref() else { return false };
+        let Some((path, name)) = self.std_import_slots.get(slot) else { return false };
+        if self.mocked_exports.contains(&(path.clone(), name.clone())) {
+            return false;
+        }
+        let reads = lin_common::stdlib_effects::only_reads(path, name);
+        args.iter().all(|a| self.plain_data(&a.ty(), !reads, 0))
+    }
+}

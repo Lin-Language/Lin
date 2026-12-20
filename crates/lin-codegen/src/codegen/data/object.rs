@@ -1708,6 +1708,16 @@ impl<'ctx> Codegen<'ctx> {
                     let v = self.compile_numeric_convert(raw, &src_fty, fty);
                     return (v, fty.clone(), false);
                 }
+                // A sum-typed field read at one variant record (a record narrowed by a structural `is` that
+                // fixes the variant): the node is projected into a fresh struct of that variant, which the new
+                // struct takes over.
+                if Self::sum_type_discriminant(&src_fty).is_some() {
+                    if let Some(variant_fields) = Self::sealed_scalar_fields(fty).cloned() {
+                        let node = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                        let v = self.sumnode_project_to_sealed(node, &src_fty, &variant_fields);
+                        return (v, fty.clone(), true);
+                    }
+                }
                 // A packed child record into a record-shaped slot of another layout is read RAW at its
                 // own type (a borrow): the slot store re-projects it (see below). Reading it at the
                 // slot's type would project inside `sealed_field_get` and then again in the store.
@@ -1733,6 +1743,18 @@ impl<'ctx> Codegen<'ctx> {
                     let child_fields = Self::sealed_scalar_fields(&src_fty).cloned().unwrap();
                     let map = self.sealed_materialize_to_map(child, &child_fields);
                     return (map, fty.clone(), true);
+                }
+                // A nullable record field read as the non-null record of another layout (a nested field a
+                // structural `is` tightened to a narrower record): the pointer is projected into a fresh struct of
+                // the target's layout, which the new struct takes over.
+                if let (Some(inner_fields), Some(target_fields)) = (Self::nullable_sealed_record_type(&src_fty), Self::sealed_scalar_fields(fty)) {
+                    if inner_fields != target_fields {
+                        let (inner_fields, target_fields) = (inner_fields.clone(), target_fields.clone());
+                        let raw = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                        let inner = Type::Object { fields: inner_fields, sealed: true, name: None };
+                        let v = self.sealed_project_from(raw, &inner, &target_fields);
+                        return (v, fty.clone(), true);
+                    }
                 }
                 // A nested NULLABLE record of another layout (the `next` of a reordered recursive
                 // list, #501) cannot be reinterpreted either: read the raw pointer at its source type

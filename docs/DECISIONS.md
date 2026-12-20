@@ -258,6 +258,16 @@ loop callbacks included, because a body may run after the fact stopped holding. 
 assignment is checked before its write takes effect, so it still sees the narrowing. A read refused for this reason
 names the line that dropped the narrowing and suggests reading the value once into a `val`.
 
+**Same-record narrowing (#1030).** A structural `is` on a value with exactly one matching record member keeps the
+value as that record and records one fact per field the test tightens, instead of converting the value at every
+use (which lost writes and could crash). A fact is dropped by a write whose value does not fit the fact's type
+(a write to another field no longer drops it), by an unknown call, or by a function boundary. A call keeps the
+facts when it is to a library function, identified by module and name, that only reads its arguments (the table
+shared by the checker and the lowering pass); a user function, a replaced (mocked) function and a call with a
+function argument drop them. The set of replaced library functions is part of the module cache key when it is not
+empty. Sum types with a discriminator keep the tag-based narrowing. Writes through a record narrowing of a boxed
+union or `AnyVal` reach the stored value.
+
 ## ADR-016: Inner-scope shadowing is an error
 
 **Decision.** A binding in a strictly inner scope (lambda parameter, `val`/`var`, pattern) may not reuse a name

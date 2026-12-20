@@ -335,3 +335,546 @@ print("${need(a["o"])}")
     assert!(msg.contains("read the value once"), "{msg}");
     assert!(msg.contains("val o = a[\"o\"]"), "{msg}");
 }
+
+// A structural `is` on a value with one matching record member keeps the value as that record (#1030).
+
+const SAME: &str = r##"import { print } from "std/io"
+import { length } from "std/array"
+type User = { "name": String | Null }
+type Named = { "name": String }
+val need = (s: String): Int32 => length(s)
+"##;
+
+fn run_same(body: &str) -> Vec<String> {
+    run(&format!("{SAME}{body}"))
+}
+
+fn refused_same(body: &str) -> String {
+    let (ok, msg) = check_source(&format!("{SAME}{body}"));
+    assert!(!ok, "accepted:\n{body}");
+    msg
+}
+
+#[test]
+fn test_is_on_a_map_reads_the_map() {
+    let out = run(r##"import { print } from "std/io"
+type Named = { "name": String }
+val m: { String: String | Null } = { "name": "Al" }
+match m
+  is Named => print("in ${m["name"]}")
+  else => print("else")
+"##);
+    assert_eq!(out, vec!["in Al"]);
+}
+
+#[test]
+fn test_is_on_a_map_write_reaches_the_map() {
+    let out = run(r##"import { print } from "std/io"
+type Named = { "name": String }
+val m: { String: String | Null } = { "name": "Al" }
+match m
+  is Named =>
+    m["name"] = "viaMap"
+    print("in ${m["name"]}")
+  else => print("else")
+print("after ${m["name"]}")
+"##);
+    assert_eq!(out, vec!["in viaMap", "after viaMap"]);
+}
+
+#[test]
+fn test_nested_nullable_record_field_tightened_on_a_plain_record() {
+    let out = run(r##"import { print } from "std/io"
+type In = { "a": Int32 | Null }
+type InS = { "a": Int32 }
+type R = { "p": Int32, "x": In | Null, "ys": (String | Null)[] }
+type T = { "x": InS, "ys": String[] }
+val r0: R = { "p": 1, "x": { "a": 3 }, "ys": ["e"] }
+val g = (r: R): Null =>
+  match r
+    is T =>
+      val v: Int32 = r["x"]["a"] + 1
+      print("${v} ${r["ys"]}")
+    else => print("else")
+  return null
+g(r0)
+"##);
+    assert_eq!(out, vec!["4 [\"e\"]"]);
+}
+
+#[test]
+fn test_sum_field_tightened_to_one_variant_on_a_plain_record() {
+    let out = run(r##"import { print } from "std/io"
+type Circle = { "k": "c", "r": Int32 }
+type Sq = { "k": "s", "w": Int32 }
+type Shape = Circle | Sq
+type R = { "p": Int32, "x": Shape, "q": Int32 }
+type T = { "x": Circle }
+val r0: R = { "p": 1, "x": { "k": "c", "r": 6 }, "q": 2 }
+val g = (r: R): Null =>
+  match r
+    is T =>
+      val v = r["x"]
+      print("${v["r"]}")
+    else => print("else")
+  return null
+g(r0)
+"##);
+    assert_eq!(out, vec!["6"]);
+}
+
+#[test]
+fn test_field_read_as_the_tested_type_through_the_value() {
+    let out = run_same(r##"val user: User | Int32 = { "name": "Al" }
+match user
+  is Named =>
+    val n: String = user["name"]
+    print("${n} ${need(user["name"])}")
+  else => print("else")
+"##);
+    assert_eq!(out, vec!["Al 2"]);
+}
+
+#[test]
+fn test_write_through_the_value_changes_the_real_record() {
+    let out = run_same(r##"val w0: User = { "name": "Al" }
+val any: User | Int32 = w0
+match any
+  is Named =>
+    any["name"] = "Zed"
+    print("in ${need(any["name"])}")
+  else => print("else")
+print("after ${w0["name"]}")
+"##);
+    assert_eq!(out, vec!["in 3", "after Zed"]);
+}
+
+#[test]
+fn test_write_on_a_plain_record_keeps_the_record() {
+    let out = run_same(r##"val user: User = { "name": "Al" }
+match user
+  is Named =>
+    val n: String = user["name"]
+    user["name"] = "Bob"
+    print("${n} ${need(user["name"])}")
+  else => print("else")
+print("after ${user["name"]}")
+"##);
+    assert_eq!(out, vec!["Al 3", "after Bob"]);
+}
+
+#[test]
+fn test_write_through_a_closure_reaches_the_record() {
+    let out = run_same(r##"val w0: User = { "name": "Al" }
+val any: User | Int32 = w0
+match any
+  is Named =>
+    val f = (): Null =>
+      any["name"] = "viaClosure"
+      return null
+    f()
+  else => print("else")
+print("after ${w0["name"]}")
+"##);
+    assert_eq!(out, vec!["after viaClosure"]);
+}
+
+#[test]
+fn test_write_in_a_loop_reaches_the_record() {
+    let out = run_same(r##"import { for, range } from "std/iter"
+val w0: User = { "name": "a" }
+val any: User | Int32 = w0
+match any
+  is Named =>
+    range(0, 3).for(i => any["name"] = "n${i}")
+  else => print("else")
+print("after ${w0["name"]}")
+"##);
+    assert_eq!(out, vec!["after n2"]);
+}
+
+#[test]
+fn test_var_value_reads_and_writes() {
+    let out = run_same(r##"var u: User | Int32 = { "name": "Al" }
+match u
+  is Named =>
+    u["name"] = "viaVar"
+    print("${need(u["name"])}")
+  else => print("else")
+print("after ${u["name"]}")
+"##);
+    assert_eq!(out, vec!["6", "after viaVar"]);
+}
+
+#[test]
+fn test_reassigning_the_var_drops_the_fact() {
+    let msg = refused_same(r##"var u: User | Int32 = { "name": "Al" }
+match u
+  is Named =>
+    u = { "name": null }
+    print("${need(u["name"])}")
+  else => print("else")
+"##);
+    assert!(msg.contains("String | Null"), "{msg}");
+}
+
+#[test]
+fn test_write_through_another_name_drops_the_fact() {
+    let msg = refused_same(r##"val w0: User = { "name": "Al" }
+val any: User | Int32 = w0
+match any
+  is Named =>
+    w0["name"] = null
+    print("${need(any["name"])}")
+  else => print("else")
+"##);
+    assert!(msg.contains("through another name"), "{msg}");
+}
+
+#[test]
+fn test_write_of_a_value_inside_the_fact_keeps_it() {
+    let out = run_same(r##"val w0: User = { "name": "Al" }
+val any: User | Int32 = w0
+match any
+  is Named =>
+    w0["name"] = "Cy"
+    print("${need(any["name"])}")
+  else => print("else")
+"##);
+    assert_eq!(out, vec!["2"]);
+}
+
+#[test]
+fn test_write_to_another_field_keeps_the_fact() {
+    let out = run(r##"import { print } from "std/io"
+import { length } from "std/array"
+type U2 = { "name": String | Null, "age": Int32 | Null }
+type N2 = { "name": String, "age": Int32 }
+val u: U2 | String = { "name": "Al", "age": 3 }
+match u
+  is N2 =>
+    u["age"] = 4
+    print("${length(u["name"])} ${u["age"] + 1}")
+  else => print("else")
+"##);
+    assert_eq!(out, vec!["2 5"]);
+}
+
+#[test]
+fn test_call_to_a_user_function_drops_the_fact_and_the_error_names_it() {
+    let msg = refused_same(r##"val touch = (): Null => null
+val user: User | Int32 = { "name": "Al" }
+match user
+  is Named =>
+    touch()
+    print("${need(user["name"])}")
+  else => print("else")
+"##);
+    assert!(msg.contains("this call may change the value"), "{msg}");
+}
+
+#[test]
+fn test_read_only_library_calls_keep_the_facts() {
+    let out = run_same(r##"val user: User | Int32 = { "name": "Al" }
+match user
+  is Named =>
+    print("hi")
+    print("${length(user["name"])}")
+    print("${need(user["name"])}")
+  else => print("else")
+"##);
+    assert_eq!(out, vec!["hi", "2", "2"]);
+}
+
+#[test]
+fn test_whole_value_converts_while_the_facts_hold() {
+    let out = run_same(r##"val greet = (n: Named): Int32 => need(n["name"])
+val user: User | Int32 = { "name": "Al" }
+match user
+  is Named =>
+    val n: Named = user
+    print("${greet(user)} ${n["name"]}")
+  else => print("else")
+"##);
+    assert_eq!(out, vec!["2 Al"]);
+}
+
+#[test]
+fn test_whole_value_is_refused_after_a_user_call_and_names_it() {
+    let msg = refused_same(r##"val greet = (n: Named): Int32 => need(n["name"])
+val user: User | Int32 = { "name": "Al" }
+match user
+  is Named =>
+    print("${greet(user)}")
+    print("${greet(user)}")
+  else => print("else")
+"##);
+    assert!(msg.contains("this call may change the value"), "{msg}");
+}
+
+#[test]
+fn test_if_and_early_return_and_and_keep_the_facts() {
+    let out = run_same(r##"val f = (u: User | Int32): Int32 =>
+  if !(u is Named) then return -1
+  return need(u["name"])
+val g = (u: User | Int32): Int32 => if u is Named && u["name"] != "x" then need(u["name"]) else 0
+val h = (u: User | Int32): Int32 => if u is Named then need(u["name"]) else 0
+print("${f({ "name": "Al" })} ${f({ "name": null })} ${f(3)} ${g({ "name": "Bob" })} ${h({ "name": "Cy" })}")
+"##);
+    assert_eq!(out, vec!["2 -1 -1 3 2"]);
+}
+
+#[test]
+fn test_when_guard_sees_the_facts() {
+    let out = run_same(r##"val u: User | Int32 = { "name": "Al" }
+val r = match u
+  is Named when length(u["name"]) > 1 => 1
+  else => 0
+print("${r}")
+"##);
+    assert_eq!(out, vec!["1"]);
+}
+
+#[test]
+fn test_union_with_error_and_null() {
+    let out = run_same(r##"val r: User | Error | Null = { "name": "Al" }
+match r
+  is Named =>
+    r["name"] = "viaErr"
+    print("in ${need(r["name"])}")
+  is Error => print("err")
+  else => print("else")
+match r
+  is User => print("after ${r["name"]}")
+  else => print("else")
+val n: User | Int32 | Null = { "name": "Al" }
+match n
+  is Named =>
+    n["name"] = "viaNull"
+    print("in ${need(n["name"])}")
+  else => print("else")
+match n
+  is User => print("after ${n["name"]}")
+  else => print("else")
+"##);
+    assert_eq!(out, vec!["in 6", "after viaErr", "in 7", "after viaNull"]);
+}
+
+#[test]
+fn test_write_through_an_exact_member_of_a_boxed_union_reaches_the_record() {
+    let out = run(r##"import { print } from "std/io"
+type P = { "x": Int32, "y": Int32 }
+val a: P | Int32 = { "x": 1, "y": 2 }
+match a
+  is P =>
+    a["x"] = 5
+    print("in ${a["x"]}")
+  else => print("else")
+match a
+  is P => print("after ${a["x"]}")
+  else => print("else")
+"##);
+    assert_eq!(out, vec!["in 5", "after 5"]);
+}
+
+#[test]
+fn test_write_through_a_member_of_two_record_types_reaches_the_record() {
+    let out = run_same(r##"type Other = { "id": Int32 }
+val r: User | Other = { "name": "Al" }
+match r
+  is User =>
+    r["name"] = "written"
+    print("in ${r["name"]}")
+  else => print("else")
+match r
+  is User => print("after ${r["name"]}")
+  else => print("else")
+"##);
+    assert_eq!(out, vec!["in written", "after written"]);
+}
+
+#[test]
+fn test_write_through_an_anyval_narrowing_reaches_the_value() {
+    let out = run_same(r##"val f = (v: AnyVal): Null =>
+  match v
+    is Named =>
+      v["name"] = "viaAny"
+      print("in ${v["name"]}")
+    else => print("else")
+  return null
+val w0: User = { "name": "Al" }
+f(w0)
+print("after ${w0["name"]}")
+"##);
+    assert_eq!(out, vec!["in viaAny", "after viaAny"]);
+}
+
+#[test]
+fn test_nested_field_facts_and_writes() {
+    let out = run(r##"import { print } from "std/io"
+type In = { "a": Int32 | Null }
+type InS = { "a": Int32 }
+type R = { "x": In | Null, "q": Int32 }
+type T = { "x": InS }
+val r: R | String = { "x": { "a": 3 }, "q": 1 }
+match r
+  is T =>
+    val n: Int32 = r["x"]["a"] + 1
+    r["x"]["a"] = 9
+    print("${n} ${r["x"]["a"] + 1}")
+  else => print("else")
+match r
+  is R => print("after ${r["x"]["a"]}")
+  else => print("else")
+"##);
+    assert_eq!(out, vec!["4 10", "after 9"]);
+}
+
+macro_rules! field_pair {
+    ($name:ident, $r:expr, $t:expr, $lit:expr, $read:expr, $expect:expr) => {
+        #[test]
+        fn $name() {
+            let src = format!(
+                "import {{ print }} from \"std/io\"\ntype R = {{ \"p\": Int32, \"x\": {}, \"q\": Int32 }}\ntype T = {{ \"x\": {} }}\nval r: R | String = {{ \"p\": 1, \"x\": {}, \"q\": 2 }}\nmatch r\n  is T =>\n    print(\"${{{}}}\")\n  else => print(\"else\")\n",
+                $r, $t, $lit, $read
+            );
+            assert_eq!(run(&src), vec![$expect.to_string()]);
+        }
+    };
+}
+
+field_pair!(test_field_pair_string_or_int, "String | Int32", "String", "\"str\"", "r[\"x\"]", "str");
+field_pair!(test_field_pair_int_or_string, "Int32 | String", "Int32", "7", "r[\"x\"] + 1", "8");
+field_pair!(test_field_pair_int_or_null, "Int32 | Null", "Int32", "8", "r[\"x\"] + 1", "9");
+field_pair!(test_field_pair_float_or_null, "Float64 | Null", "Float64", "2.5", "r[\"x\"] + 1.0", "3.5");
+field_pair!(test_field_pair_int64_or_string, "Int64 | String", "Int64", "9i64", "r[\"x\"] + 1", "10");
+field_pair!(test_field_pair_literal, "String", "\"a\" | \"b\"", "\"a\"", "r[\"x\"]", "a");
+field_pair!(test_field_pair_bool_or_null, "Boolean | Null", "Boolean", "true", "r[\"x\"]", "true");
+field_pair!(test_field_pair_three_members, "String | Int32 | Null", "String", "\"s3\"", "r[\"x\"]", "s3");
+field_pair!(test_field_pair_array_or_null, "String[] | Null", "String[]", "[\"e\"]", "r[\"x\"]", "[\"e\"]");
+field_pair!(test_field_pair_float32_or_int, "Float32 | Int32", "Float32", "1.5", "r[\"x\"]", "1.5");
+
+#[test]
+fn test_a_replaced_library_function_drops_the_facts() {
+    let body = r##"import { join } from "std/string"
+val user: User | Int32 = { "name": "Al" }
+match user
+  is Named =>
+    print(join(["a"], ","))
+    print("${need(user["name"])}")
+  else => print("else")
+"##;
+    assert_eq!(run_same(body), vec!["a", "2"]);
+    let msg = refused_same(&format!("{body}replace join = (a: String[], sep: String): String => \"m\"\n"));
+    assert!(msg.contains("this call may change the value"), "{msg}");
+}
+
+#[test]
+fn test_write_through_a_narrowed_array_element_keeps_the_borrowed_array_alive() {
+    let out = run_rc_exact(r##"import { print } from "std/io"
+import { for } from "std/iter"
+type Leg = { "origin": String, "destination": String }
+type Transfer = Leg & { "duration": Int32 }
+type TimetableLeg = Leg & { "tripId": String, "n": Int32 }
+type AnyLeg = Transfer | TimetableLeg
+type Journey = { "legs": AnyLeg[], "dep": Int32 }
+val setDefaultTrip = (results: Journey[]): Null =>
+  results.for(journey =>
+    journey["legs"].for(leg =>
+      match leg
+        is TimetableLeg =>
+          leg["tripId"] = "1"
+        else =>
+          null
+    )
+  )
+val leg: TimetableLeg = { "origin": "a", "destination": "b", "tripId": "x", "n": 1 }
+val js: Journey[] = [{ "legs": [leg, leg], "dep": 1 }]
+setDefaultTrip(js)
+print("${js[0]["legs"][1]["tripId"]}")
+"##);
+    assert_eq!(out, vec!["1"]);
+}
+
+#[test]
+fn test_writes_through_anyval_map_and_union_narrowings_pass_the_exact_verifier() {
+    let out = run_rc_exact(r##"import { print } from "std/io"
+type User = { "name": String | Null }
+type Named = { "name": String }
+type Other = { "id": Int32 }
+val viaAny = (v: AnyVal): Null =>
+  match v
+    is Named =>
+      v["name"] = "any"
+    else => null
+  return null
+val m: { String: String | Null } = { "name": "Al" }
+match m
+  is Named => m["name"] = "map"
+  else => print("else")
+val r: User | Other = { "name": "Al" }
+match r
+  is User => r["name"] = "union"
+  else => print("else")
+val w: User = { "name": "Al" }
+viaAny(w)
+print("${w["name"]} ${m["name"]}")
+match r
+  is User => print("${r["name"]}")
+  else => print("else")
+"##);
+    assert_eq!(out, vec!["any map", "union"]);
+}
+
+#[test]
+fn test_a_null_test_fact_survives_a_read_only_library_call() {
+    let out = run_same(r##"val u: User = { "name": "Al" }
+if u["name"] != null then
+  print("hi")
+  print("${need(u["name"])}")
+"##);
+    assert_eq!(out, vec!["hi", "2"]);
+}
+
+#[test]
+fn test_an_assignment_fact_ends_at_any_call() {
+    let msg = refused_same(r##"val u: User = { "name": null }
+u["name"] = "Al"
+print("hi")
+print("${need(u["name"])}")
+"##);
+    assert!(msg.contains("String | Null"), "{msg}");
+}
+
+#[test]
+fn test_is_on_an_inline_record_parameter_keeps_the_callers_record() {
+    let out = run(r##"import { print } from "std/io"
+import { length } from "std/array"
+type User = { "name": String | Null }
+type Wide = { "name": String | Null, "age": Int32 }
+type Named = { "name": String }
+val need = (s: String): Int32 => length(s)
+val f = (u: { "name": String | Null }): Int32 =>
+  match u
+    is Named =>
+      u["name"] = "Bob"
+      val n: String = u["name"]
+      return need(u["name"]) + need(n)
+    else => return -1
+val g = (u: { "name": String | Null } | Int32): Int32 =>
+  match u
+    is Named =>
+      u["name"] = "Zed"
+      return need(u["name"])
+    else => return -1
+val exact: User = { "name": "Al" }
+val wide: Wide = { "name": "Al", "age": 3 }
+val wide2: Wide = { "name": null, "age": 3 }
+print("${f(exact)} ${exact["name"]}")
+print("${f(wide)} ${wide["name"]}")
+print("${f(wide2)} ${wide2["name"]} ${wide2["age"]}")
+print("${g(exact)} ${exact["name"]}")
+print("${g(wide)} ${wide["name"]}")
+"##);
+    assert_eq!(out, vec!["6 Bob", "6 Bob", "-1 null 3", "3 Zed", "3 Zed"]);
+}
