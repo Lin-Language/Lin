@@ -448,3 +448,20 @@ print("${f(h, true)}")
         assert_eq!(run_rc_exact(src), vec![want]);
     }
 }
+
+#[test]
+fn test_inline_param_looser_array_field_is_read_but_not_written() {
+    let head = r##"import { print } from "std/io"
+import { push } from "std/array"
+type H = { "items": String[], "n": Int32 }
+val h: H = { "items": ["a"], "n": 1 }
+"##;
+    let read = format!("{head}val f = (a: {{ \"items\": (Int32 | String)[] }}) => a[\"items\"]\nprint(\"${{f(h)}} ${{h}}\")\n");
+    assert_eq!(run(&read), vec![r#"["a"] {"items": ["a"], "n": 1}"#]);
+    let push_it = format!("{head}val f = (a: {{ \"items\": (Int32 | String)[] }}) =>\n  push(a[\"items\"], 5)\n  return 0\nf(h)\nprint(\"${{h}}\")\n");
+    let err = run_expect_err(&push_it);
+    assert!(err.contains("passes a[\"items\"] to 'push'"), "{err}");
+    let set_it = format!("{head}val f = (a: {{ \"items\": (Int32 | String)[] }}) =>\n  a[\"items\"][0] = 5\n  return 0\nf(h)\nprint(\"${{h}}\")\n");
+    let err = run_expect_err(&set_it);
+    assert!(err.contains("writes a[\"items\"][..] as Int32 | String"), "{err}");
+}

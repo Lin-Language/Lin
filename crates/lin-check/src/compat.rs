@@ -34,6 +34,57 @@ pub fn is_compatible_record_literal(value_type: &Type, target_type: &Type, env: 
     compat_impl(value_type, target_type, env, lenient_json, &mut 0, true)
 }
 
+thread_local! {
+    /// How far a container may be viewed at a looser element type in the comparison under way
+    /// (see [`ViewAllowance`]).
+    static VIEW_ALLOWANCE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Where a non-fresh array or map may be accepted at an element type that is not equivalent to its
+/// own (`String[]` as `(String | Int32)[]`). The two share storage, so a write through the looser
+/// view would put a value of the wrong type into the original. Only a call argument may take such a
+/// view, because `lin-ir`'s `container_safety` then proves the callee never writes through it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ViewAllowance {
+    /// No looser view anywhere.
+    None,
+    /// The argument itself may be a looser view; its elements, values and fields may not.
+    TopLevel,
+    /// The argument is an inline record parameter, whose fields `anon_safety` judges.
+    Nested,
+}
+
+impl ViewAllowance {
+    fn code(self) -> u8 {
+        match self {
+            ViewAllowance::None => 0,
+            ViewAllowance::TopLevel => 1,
+            ViewAllowance::Nested => 2,
+        }
+    }
+}
+
+/// Run `f` with looser container views allowed as `allowance` says.
+pub fn with_view_allowance<R>(allowance: ViewAllowance, f: impl FnOnce() -> R) -> R {
+    let saved = VIEW_ALLOWANCE.with(|v| v.replace(allowance.code()));
+    let r = f();
+    VIEW_ALLOWANCE.with(|v| v.set(saved));
+    r
+}
+
+fn shared_view_note(have: &str, want: &str, elem: &str) -> String {
+    format!(
+        "`{have}` shares its storage with the `{want}` it would be viewed as, so a write of a `{elem}` through that view would put a value the original cannot hold into it; declare the original as `{want}`, or copy it (`[...x]`) into a new `{want}`. A function that only reads it can take it as an argument"
+    )
+}
+
+/// True when a write of a `to` value through a view typed `from` cannot put a value of the wrong
+/// type into the storage: every `to` is already a `from`.
+fn view_is_exact(from: &Type, to: &Type, env: Option<&TypeEnv>, lenient_json: bool, depth: &mut usize) -> bool {
+    matches!(from, Type::Never)
+        || with_view_allowance(ViewAllowance::None, || is_compatible_env(to, from, env, lenient_json, depth))
+}
+
 fn compat_impl(
     value_type: &Type,
     target_type: &Type,
@@ -41,6 +92,29 @@ fn compat_impl(
     lenient_json: bool,
     depth: &mut usize,
     exact_literal: bool,
+) -> bool {
+    let transparent = matches!(value_type, Type::Union(_) | Type::Named(_)) || matches!(target_type, Type::Union(_) | Type::Named(_));
+    if transparent {
+        return compat_inner(value_type, target_type, env, lenient_json, depth, exact_literal, false);
+    }
+    let allowance = VIEW_ALLOWANCE.with(|v| v.get());
+    if allowance == 0 {
+        return compat_inner(value_type, target_type, env, lenient_json, depth, exact_literal, false);
+    }
+    VIEW_ALLOWANCE.with(|v| v.set(if allowance == 2 { 2 } else { 0 }));
+    let r = compat_inner(value_type, target_type, env, lenient_json, depth, exact_literal, true);
+    VIEW_ALLOWANCE.with(|v| v.set(allowance));
+    r
+}
+
+fn compat_inner(
+    value_type: &Type,
+    target_type: &Type,
+    env: Option<&TypeEnv>,
+    lenient_json: bool,
+    depth: &mut usize,
+    exact_literal: bool,
+    view_ok: bool,
 ) -> bool {
     // Guard against infinite recursion in deeply nested recursive types.
     if *depth > 32 {
@@ -296,7 +370,9 @@ fn compat_impl(
         // Mutable containers are INVARIANT in their numeric element type (ADR-020): a widening
         // `UInt8[] -> Int32[]` would let the receiver write an out-of-range value into the narrow array.
         (Type::Array(a), Type::Array(b)) if numeric_widened(a, b) => false,
-        (Type::Array(a), Type::Array(b)) => is_compatible_env(a, b, env, lenient_json, depth),
+        (Type::Array(a), Type::Array(b)) => {
+            is_compatible_env(a, b, env, lenient_json, depth) && (view_ok || view_is_exact(a, b, env, lenient_json, depth))
+        }
 
         // Fixed arrays hold their elements the same way: reject AnyVal element -> concrete (ADR-009).
         (Type::FixedArray(elements), Type::Array(elem_ty))
@@ -313,6 +389,7 @@ fn compat_impl(
         // Fixed array to unbounded array
         (Type::FixedArray(elements), Type::Array(elem_ty)) => {
             elements.iter().all(|e| is_compatible_env(e, elem_ty, env, lenient_json, depth))
+                && (view_ok || elements.iter().all(|e| view_is_exact(e, elem_ty, env, lenient_json, depth)))
         }
 
         // Fixed array positional compatibility
@@ -460,7 +537,11 @@ fn compat_impl(
         (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if numeric_widened(v1, v2) => false,
         // Map values are invariant too (stage 7, decision 4): `{ K: T } -> { K: AnyVal }` is rejected.
         (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if concrete_into_anyval(v1, v2) => false,
-        (Type::Map { key: k1, value: v1, .. }, Type::Map { key: k2, value: v2, .. }) => k1 == k2 && is_compatible_env(v1, v2, env, lenient_json, depth),
+        (Type::Map { key: k1, value: v1, .. }, Type::Map { key: k2, value: v2, .. }) => {
+            k1 == k2
+                && is_compatible_env(v1, v2, env, lenient_json, depth)
+                && (view_ok || view_is_exact(v1, v2, env, lenient_json, depth))
+        }
 
         _ => false,
     }
@@ -938,6 +1019,10 @@ fn explain_walk(
                 if anyval_into_concrete(v1, v2, env) {
                     out.push(format!("a map of `AnyVal` values is not converted to `{v2}` values; decode it with `fromJson` or narrow each value (no implicit AnyVal -> concrete container coercion)"));
                 }
+                if is_compatible_env(v1, v2, env, lenient_json, &mut 0) && !view_is_exact(v1, v2, env, lenient_json, &mut 0) {
+                    out.push(shared_view_note(&format!("{{ {k1}: {v1} }}"), &format!("{{ {k2}: {v2} }}"), &v2.to_string()));
+                    return;
+                }
                 out.push("the map value type doesn't match:".to_string());
                 explain_walk(v1, v2, env, lenient_json, depth + 1, out, false);
             }
@@ -950,6 +1035,10 @@ fn explain_walk(
             }
             if anyval_into_concrete(a, b, env) {
                 out.push(format!("an `AnyVal` array is not converted to `{b}` elements; decode it with `fromJson` or narrow each element (no implicit AnyVal -> concrete container coercion)"));
+            }
+            if is_compatible_env(a, b, env, lenient_json, &mut 0) && !view_is_exact(a, b, env, lenient_json, &mut 0) {
+                out.push(shared_view_note(&Type::Array(a.clone()).to_string(), &Type::Array(b.clone()).to_string(), &b.to_string()));
+                return;
             }
             out.push("the element type doesn't match:".to_string());
             explain_walk(a, b, env, lenient_json, depth + 1, out, false);
@@ -1096,6 +1185,44 @@ mod tests {
 
     fn union(vs: Vec<Type>) -> Type {
         Type::flatten_union(vs)
+    }
+
+    fn arr(t: Type) -> Type {
+        Type::Array(Box::new(t))
+    }
+
+    #[test]
+    fn looser_array_view_needs_the_call_argument_allowance() {
+        let strict = arr(Type::Str);
+        let loose = arr(union(vec![Type::Int32, Type::Str]));
+        assert!(!is_compatible(&strict, &loose));
+        assert!(is_compatible(&strict, &strict));
+        assert!(arg_compatible_env(&strict, &loose, None, false));
+        assert!(!is_compatible(&arr(Type::Int32), &arr(union(vec![Type::Int32, Type::Null]))));
+    }
+
+    #[test]
+    fn looser_map_view_needs_the_call_argument_allowance() {
+        let strict = map_type(Type::Str, Type::Str);
+        let loose = map_type(Type::Str, union(vec![Type::Int32, Type::Str]));
+        assert!(!is_compatible(&strict, &loose));
+        assert!(arg_compatible_env(&strict, &loose, None, false));
+    }
+
+    #[test]
+    fn call_argument_allowance_covers_only_the_argument_itself() {
+        let nested_strict = arr(arr(Type::Str));
+        let nested_loose = arr(arr(union(vec![Type::Int32, Type::Str])));
+        assert!(!arg_compatible_env(&nested_strict, &nested_loose, None, false));
+        let rec_strict = object(vec![("xs", arr(Type::Str))]);
+        let rec_loose = object(vec![("xs", arr(union(vec![Type::Int32, Type::Str])))]);
+        assert!(!arg_compatible_env(&Type::Union(vec![rec_strict.clone(), Type::Null]), &Type::Union(vec![rec_loose.clone(), Type::Null]), None, false));
+        assert!(arg_compatible_env(&rec_strict, &rec_loose, None, false));
+    }
+
+    #[test]
+    fn an_empty_literal_array_is_exact() {
+        assert!(is_compatible(&arr(Type::Never), &arr(Type::Str)));
     }
 
     #[test]
@@ -1255,6 +1382,11 @@ pub fn rebind_type_var(prev: Option<&Type>, t: &Type) -> Type {
 /// `Iterator<T>` argument for an `Array<U>` parameter (spec 17.6). Same rule as the checker's call
 /// check (`Checker::arg_compatible`).
 pub fn arg_compatible_env(value: &Type, target: &Type, env: Option<&TypeEnv>, lenient_json: bool) -> bool {
+    let allowance = if matches!(target, Type::Object { .. }) { ViewAllowance::Nested } else { ViewAllowance::TopLevel };
+    with_view_allowance(allowance, || arg_compatible_inner(value, target, env, lenient_json))
+}
+
+fn arg_compatible_inner(value: &Type, target: &Type, env: Option<&TypeEnv>, lenient_json: bool) -> bool {
     if let (Type::Iterator(v_elem), Type::Array(t_elem)) = (value, target) {
         if is_compatible_env(v_elem, t_elem, env, lenient_json, &mut 0) {
             return true;

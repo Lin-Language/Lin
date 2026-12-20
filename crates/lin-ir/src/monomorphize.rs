@@ -670,22 +670,19 @@ fn anon_layout_needs_spec(anon_param_ty: &Type, concrete_ty: &Type) -> bool {
     true
 }
 
-fn std_import_names(stmts: &[TypedStmt]) -> HashMap<usize, String> {
+fn std_import_names(stmts: &[TypedStmt]) -> HashMap<usize, (String, String)> {
     let mut out = HashMap::new();
     for st in stmts {
         if let TypedStmt::Import { path, bindings, .. } = st {
             if path.starts_with("std/") {
                 for b in bindings {
-                    out.insert(b.slot, b.name.clone());
+                    out.insert(b.slot, (path.clone(), b.name.clone()));
                 }
             }
         }
     }
     out
 }
-
-/// Standard-library functions that write through an argument (everything else in `std/` only reads).
-const STDLIB_MUTATORS: &[&str] = &["push", "set", "shuffleInPlace"];
 
 /// Whether `f` is a function with a hidden record parameter (an inline record annotation).
 fn has_hidden_record_param(f: &TypedExpr) -> bool {
@@ -707,14 +704,12 @@ fn judge_share_layouts(
     if layouts.is_empty() {
         return Some(layouts);
     }
-    let origin_std: HashMap<usize, String> = origin
+    let origin_std: HashMap<usize, (String, String)> = origin
         .as_deref()
         .and_then(|o| state.imports.get(o))
         .map(|m| std_import_names(&m.statements))
         .unwrap_or_default();
-    let by_std_name = |name: &str| {
-        if STDLIB_MUTATORS.contains(&name) { Callee::Mutating(name.to_string()) } else { Callee::ReadOnly }
-    };
+    let by_std_name = |path: &str, name: &str| crate::stdlib_effects::callee(path, name);
     let classify = |func: &TypedExpr| -> Callee {
         let TypedExpr::LocalGet { slot, .. } = func else { return Callee::Unknown };
         if origin.is_some() {
@@ -725,17 +720,17 @@ fn judge_share_layouts(
                     return Callee::Anon;
                 }
             }
-            return origin_std.get(slot).map_or(Callee::Unknown, |n| by_std_name(n));
+            return origin_std.get(slot).map_or(Callee::Unknown, |(p, n)| by_std_name(p, n));
         }
         let slot = state.aliases.get(slot).copied().unwrap_or(*slot);
         if state.generics.get(&slot).is_some_and(|g| has_hidden_record_param(&g.func)) {
             return Callee::Anon;
         }
-        if let Some(n) = state.std_imports.get(&slot) {
-            return by_std_name(n);
+        if let Some((p, n)) = state.std_imports.get(&slot) {
+            return by_std_name(p, n);
         }
         match state.generics.get(&slot).or_else(|| state.hof_fns.get(&slot)) {
-            Some(g) if g.origin.as_deref().is_some_and(|o| o.starts_with("std/")) => by_std_name(&g.name),
+            Some(g) if g.origin.as_deref().is_some_and(|o| o.starts_with("std/")) => by_std_name(g.origin.as_deref().unwrap_or_default(), &g.name),
             _ => Callee::Unknown,
         }
     };
@@ -752,7 +747,7 @@ fn judge_share_layouts(
         let slot = state.aliases.get(slot).copied().unwrap_or(*slot);
         state.generics.get(&slot).filter(|g| has_hidden_record_param(&g.func)).map(|g| g.func.clone())
     };
-    match judge(params, body, &layouts, &classify, &anon_fn) {
+    match judge(params, body, &layouts, &classify, &anon_fn, &|_, _, _| None) {
         Verdict::Share => Some(layouts),
         Verdict::Copy => Some(Vec::new()),
         Verdict::Reject(r) => {
@@ -2173,7 +2168,7 @@ struct MonoState<'a> {
     no_capture_fn_slots: HashMap<usize, Type>,
 
     /// Slot -> exported name of every standard-library function this module imports.
-    std_imports: HashMap<usize, String>,
+    std_imports: HashMap<usize, (String, String)>,
     /// Set by `specialise_concrete_calls_in_template`: the next `rewrite_expr` handles only the node
     /// itself, its children having been rewritten already.
     node_only: bool,
@@ -3161,6 +3156,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         let g_fname = state.generics[&gslot].name.clone();
                         let mut jparams = params.clone();
                         let mut layouts: Vec<(usize, Type)> = Vec::new();
+                        let mut converted: Vec<(usize, Type)> = Vec::new();
                         for (i, p) in params.iter().enumerate() {
                             let Type::TypeVar(id) = &p.ty else { continue };
                             let Some(Type::Object { fields: bf, .. }) = lin_check::compat::record_bound(*id) else { continue };
@@ -3174,7 +3170,25 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                             if let Some(inst @ Type::Object { .. }) = inst {
                                 if inst != closed {
                                     layouts.push((i, inst));
+                                    continue;
                                 }
+                            }
+                            let arg_layout = match args.get(i).map(|a| a.ty()) {
+                                Some(Type::Named(n)) => Type::named_record_fields(&n)
+                                    .map(|fields| Type::Object { fields, sealed: true, name: Some(n.clone()) }),
+                                other => other,
+                            };
+                            if let Some(t @ Type::Object { .. }) = arg_layout {
+                                if t != closed {
+                                    converted.push((i, t));
+                                }
+                            }
+                        }
+                        if !converted.is_empty() {
+                            // The argument is converted to the declared record; a looser view of an array or map it
+                            // holds is only acceptable where the function never writes through it.
+                            if judge_share_layouts(&jparams, &body, &g_fname, g_origin.clone(), converted, *span, state).is_none() {
+                                return;
                             }
                         }
                         if !layouts.is_empty() {

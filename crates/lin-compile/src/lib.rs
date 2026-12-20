@@ -210,6 +210,21 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
         ));
     }
 
+    // A non-fresh array or map passed as a looser view of itself must not be written through. Judged
+    // after checking and before the integer-literal erasure, which would hide that `(1 | 2)[]` and
+    // `(1 | 2 | 3)[]` differ. The standard library is trusted.
+    let mut view_errors = lin_ir::container_safety::check_module(&typed_module, &imported_modules);
+    for (key, (abs, _)) in &import_sources {
+        if let Some(m) = imported_modules.get(key) {
+            view_errors.extend(
+                lin_ir::container_safety::check_module(m, &imported_modules).into_iter().map(|d| d.with_file(abs.clone())),
+            );
+        }
+    }
+    if !view_errors.is_empty() {
+        return Err(CompileError::TypeCheck(view_errors));
+    }
+
     // Path-11 Leg 2, Stage 1 — shadow lambda-set statistics (env-gated; zero cost when off).
     // Aggregates the main module + every (transitively) imported module so the distribution covers
     // user code AND the stdlib combinators it pulls in. Pure measurement — no IR/codegen effect.

@@ -888,7 +888,7 @@ fn wide_literal_union_is_not_assignable_to_a_narrower_integer() {
         assert_eq!(accepted(&format!("val y: {t} = ng\nprint(y)")), signed, "{t} from a negative literal union");
     }
     assert!(!accepted("val a: Big[] = [b]\nval c: Int32[] = a\nprint(c)"));
-    assert!(accepted("val a: Big[] = [b]\nval c: Int64[] = a\nprint(c)"));
+    assert!(!accepted("val a: Big[] = [b]\nval c: Int64[] = a\nprint(c)"));
     assert!(!accepted("val f = (h: (Int8) => Big): Big => h(1)\nprint(f((x: Int8): Int32 => 1))"));
     assert!(!accepted("val f = (h: (Int32) => Int32): Int32 => h(1)\nprint(f((x: Big): Int32 => 1))"));
 }
@@ -906,17 +906,12 @@ fn literal_union_containers_are_invariant_when_width_differs() {
         "val a: { \"v\": Small | Null } = { \"v\": 1 }\nval r: { \"v\": Wide | Null } = a\nprint(r)",
         "val a: { \"v\": { \"w\": Small } } = { \"v\": { \"w\": 1 } }\nval r: { \"v\": { \"w\": Wide } } = a\nprint(r)",
         "val xs: Small[] = [1, 2]\nval ys: Int64[] = xs\nprint(ys)",
-    ];
-    for body in rejected {
-        assert!(!accepted(body), "must be rejected: {body}");
-    }
-    let accepted_same_width = [
         "val xs: Small[] = [1, 2]\nval ys: (1 | 2 | 3)[] = xs\nprint(ys)",
         "val xs: Big[] = [1]\nval ys: Wide[] = xs\nprint(ys)",
         "val a: { String: Big } = { \"v\": 1 }\nval b2: { String: Wide } = a\nprint(b2)",
     ];
-    for body in accepted_same_width {
-        assert!(accepted(body), "must be accepted: {body}");
+    for body in rejected {
+        assert!(!accepted(body), "must be rejected: {body}");
     }
 }
 
@@ -931,24 +926,14 @@ fn integer_literal_type_beyond_int64_is_an_error() {
     assert!(ok, "{out}");
 }
 
-/// A wide literal union array and its `Int64[]` view are one array: a push through either name is seen by both.
+/// A wide literal union array and its `Int64[]` view are one array, so a write through either would reach
+/// the other: the view is refused.
 #[test]
-fn wide_literal_union_array_viewed_as_int64_shares_pushes() {
-    check(
-        r####"import { print } from "std/io"
-import { push } from "std/array"
-type W = 5000000000 | 1
-val xs: W[] = [1]
-val ys: Int64[] = xs
-ys.push(7)
-print("${xs} ${ys}")
-val zs: W[] = [5000000000]
-val ws: Int64[] = zs
-ws.push(7)
-print("${ws}")
-"####,
-        &["[1, 7] [1, 7]", "[5000000000, 7]"],
-    );
+fn wide_literal_union_array_viewed_as_int64_is_refused() {
+    let (ok, out) = check_source(&format!(
+        "{LIT_HEADER}type W = 5000000000 | 1\nval xs: W[] = [1]\nval ys: Int64[] = xs\nys.push(7)\nprint(\"${{xs}} ${{ys}}\")\n"
+    ));
+    assert!(!ok && out.contains("shares its storage"), "{out}");
 }
 
 /// `i64::MIN` is an `Int64` however the minus sign is lexed; one below it is an error.
