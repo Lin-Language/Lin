@@ -98,6 +98,23 @@ impl Checker {
         }
     }
 
+    /// The initialiser of an unannotated local. One that holds a hidden parameter's record and is later
+    /// given other records (`mix`) is checked against the join of the two.
+    fn infer_mixed_local(&mut self, value: &Expr, mix: &[Expr]) -> Result<(TypedExpr, Option<Type>), Diagnostic> {
+        if mix.is_empty() {
+            return Ok((self.infer_expr(value)?, None));
+        }
+        let snap = self.checker_state_snapshot();
+        let typed = self.infer_expr(value)?;
+        match self.mixed_local_type(&typed.ty(), mix) {
+            Some(joined) => {
+                self.restore_checker_state(snap);
+                Ok((self.check_expr(value, &joined)?, Some(joined)))
+            }
+            None => Ok((typed, None)),
+        }
+    }
+
     pub(crate) fn check_stmt(&mut self, stmt: &Stmt) -> Result<TypedStmt, Diagnostic> {
         match stmt {
             Stmt::Val {
@@ -108,6 +125,7 @@ impl Checker {
                 ..
             } => {
                 if let (None, Expr::Ident(_, sp)) = (type_ann, value) { self.rec_keep.insert(sp.start); }
+                let mix = std::mem::take(&mut self.local_mix);
                 let expected = type_ann
                     .as_ref()
                     .map(|t| resolve_type_spanned(t, &self.env))
@@ -192,7 +210,7 @@ impl Checker {
                             if let Some(kind) = empty_literal_kind(value) {
                                 return Err(Diagnostic::error(value.span(), kind.message()));
                             }
-                            self.infer_expr(value)?
+                            self.infer_mixed_local(value, &mix)?.0
                         }
                     }
                 };
@@ -420,7 +438,7 @@ impl Checker {
                 span,
                 ..
             } => {
-                let expected = type_ann
+                let mut expected = type_ann
                     .as_ref()
                     .map(|t| resolve_type_spanned(t, &self.env))
                     .transpose()
@@ -440,7 +458,10 @@ impl Checker {
                     if let Some(kind) = empty_literal_kind(value) {
                         return Err(Diagnostic::error(value.span(), kind.message()));
                     }
-                    self.infer_expr(value)?
+                    let mix = std::mem::take(&mut self.local_mix);
+                    let (typed, joined) = self.infer_mixed_local(value, &mix)?;
+                    expected = joined;
+                    typed
                 };
 
                 let ty = expected.unwrap_or_else(|| typed_value.ty());
