@@ -4661,7 +4661,7 @@ impl Checker {
                 }
             }
         }
-        let stored_target = if sum_write_ty.is_none() { self.stored_value_chain(&typed_obj, object) } else { None };
+        let stored_target = if sum_write_ty.is_none() { self.stored_value_chain(&typed_obj, object, false) } else { None };
         let typed_value = match (&sum_write_ty, &obj_ty, &typed_key) {
             (Some(_), Type::Object { fields, .. }, TypedExpr::StringLit(k, _, _)) => match fields.get(k) {
                 Some(field_ty) if typed_value.ty() != *field_ty => {
