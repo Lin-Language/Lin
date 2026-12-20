@@ -348,7 +348,7 @@ impl Checker {
 
     /// A fresh quantified type-parameter id from this module's range. A module's range holds 65536
     /// ids; running past it would alias the next module's range, so it is a hard error.
-    /// PROTOTYPE: the hidden type-parameter names for parameters annotated with an inline record.
+    /// the hidden type-parameter names for parameters annotated with an inline record.
     pub(crate) fn record_param_names(&mut self, params: &[lin_parse::ast::Param]) -> Vec<(usize, String)> {
         fn mentions_name(t: &lin_parse::ast::TypeExpr) -> bool {
             use lin_parse::ast::TypeExpr as T;

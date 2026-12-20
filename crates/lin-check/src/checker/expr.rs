@@ -1354,7 +1354,7 @@ impl Checker {
                 ),
             ).with_note(def_span.unwrap_or(span), "first bound here"));
         }
-        // PROTOTYPE (row-generic): a function with hidden record-bounded parameters named as a plain
+        // a function with hidden record-bounded parameters named as a plain
         // value (no call, no function-typed context) is the function over exactly its declared fields.
         let ty = if !self.rec_keep.contains(&span.start) {
             match &ty {

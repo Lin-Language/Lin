@@ -607,7 +607,8 @@ impl Checker {
             let typed_default = match &param.default {
                 Some(default_expr) => {
                     let _pin = Self::default_pins_type_param(&ty, params, i).map(crate::compat::RigidSuspend::new);
-                    let typed = self.check_expr(default_expr, &ty)?;
+                    let declared = crate::compat::record_bound_of(&ty).unwrap_or_else(|| ty.clone());
+                    let typed = self.check_expr(default_expr, &declared)?;
                     seen_default = true;
                     Some(Box::new(typed))
                 }
@@ -1104,7 +1105,7 @@ impl Checker {
                     expected_params[i].clone()
                 } else {
                     let declared = self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?;
-                    // PROTOTYPE (row-generic): an inline record annotation on a lambda whose context
+                    // an inline record annotation on a lambda whose context
                     // fixes the parameter type takes that type when it has every declared field at the
                     // identical type; otherwise the parameter is exactly the declared record.
                     let ctx = if matches!(type_ann, lin_parse::ast::TypeExpr::Object(f, _) if !f.is_empty()) {
@@ -1152,7 +1153,8 @@ impl Checker {
             let typed_default = match &param.default {
                 Some(default_expr) => {
                     let _pin = Self::default_pins_type_param(&ty, params, i).map(crate::compat::RigidSuspend::new);
-                    let typed = self.check_expr(default_expr, &ty)?;
+                    let declared = crate::compat::record_bound_of(&ty).unwrap_or_else(|| ty.clone());
+                    let typed = self.check_expr(default_expr, &declared)?;
                     seen_default = true;
                     Some(Box::new(typed))
                 }

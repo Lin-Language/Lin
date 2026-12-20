@@ -879,8 +879,14 @@ impl Checker {
                 // still refine/override entries — when nothing seeds, behaviour is unchanged.
                 self.seed_subs_from_expected_result(expected_result.as_ref(), ret, &mut subs);
                 let mut partially_typed: Vec<Option<TypedExpr>> = vec![None; args.len()];
-                for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
+                for (i, (arg, orig_param_ty)) in args.iter().zip(params.iter()).enumerate() {
                     if !matches!(arg, Expr::Function { .. }) {
+                        // An argument for an inline record parameter is checked against the declared record,
+                        // exactly as it would be against an ordinary record type; the hidden type parameter
+                        // is bound from the argument's own type afterwards.
+                        let hidden_declared = crate::compat::record_bound_of(orig_param_ty)
+                            .filter(|_| !matches!(orig_param_ty, Type::TypeVar(id) if crate::compat::is_rigid_type_param(*id)));
+                        let param_ty = hidden_declared.as_ref().unwrap_or(orig_param_ty);
                         // An array-literal argument must adopt the parameter's element
                         // representation rather than its own bottom-up inference. Pure
                         // inference of an EMPTY literal `[]` yields `Array(Never)` (no
@@ -1124,7 +1130,7 @@ impl Checker {
                         // runtime representation. Literals defer to the literal-retyping pass below,
                         // which adopts the resolved param type and re-types the literal at that width.
                         let defer_literal_sub = matches!(arg, Expr::IntLit(_, None, _))
-                            && matches!(param_ty, Type::TypeVar(id) if *id != u32::MAX);
+                            && matches!(orig_param_ty, Type::TypeVar(id) if *id != u32::MAX);
                         // Also DEFER an EMPTY array literal `[]` flowing into a generic `T[]` param
                         // (TypeVar element): inferring it bottom-up yields `Array(Never)` and would
                         // bind `T = Never`, then a concrete sibling item (`[].append(1)`) fails as
@@ -1132,13 +1138,13 @@ impl Checker {
                         // empty literal is RE-CHECKED against the resolved `T[]` so its element type
                         // is concrete at codegen.
                         let defer_empty_array_sub = matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
-                            && matches!(param_ty, Type::Array(e) if matches!(**e, Type::TypeVar(id) if id != u32::MAX));
+                            && matches!(orig_param_ty, Type::Array(e) if matches!(**e, Type::TypeVar(id) if id != u32::MAX));
                         // An EMPTY `{}` literal into a generic `{ K: V }` param carries no key/value
                         // evidence: do not let it seed `K := String, V := AnyVal` (ADR-026) ahead of
                         // the other arguments. It is typed AS the resolved map below.
                         let defer_empty_object_map_sub =
                             matches!(empty_literal_kind(arg), Some(super::helpers::EmptyLiteralKind::Object))
-                                && super::helpers::is_generic_keyed_map(param_ty);
+                                && super::helpers::is_generic_keyed_map(orig_param_ty);
                         // An empty `[]` / `{}` into any OTHER generic-mentioning param (a bare `d: T`,
                         // or `Opt<T>`): the same hazard — it would pin `T = Never[]` ahead of a
                         // sibling that determines `T` (issue #113). Deferred; falls back to its
@@ -1146,15 +1152,15 @@ impl Checker {
                         let defer_empty_generic_sub = matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
                             && !defer_empty_array_sub
                             && !defer_empty_object_map_sub
-                            && super::expr::type_mentions_generic_tv(param_ty);
+                            && super::expr::type_mentions_generic_tv(orig_param_ty);
                         if !defer_literal_sub && !defer_empty_array_sub && !defer_empty_object_map_sub && !defer_empty_generic_sub {
                             // First arg establishes the canonical TypeVar binding; later args must not
                             // clobber it with an assignable (narrower) candidate (`push(out, item)`
                             // where `item` widens into `out`'s element type — see no_clobber doc).
                             if i == 0 {
-                                self.collect_and_save_subs(param_ty, &typed.ty(), &mut subs);
+                                self.collect_and_save_subs(orig_param_ty, &typed.ty(), &mut subs);
                             } else {
-                                self.collect_and_save_subs_no_clobber(param_ty, &typed.ty(), &mut subs);
+                                self.collect_and_save_subs_no_clobber(orig_param_ty, &typed.ty(), &mut subs);
                             }
                         }
                         partially_typed[i] = Some(typed);
@@ -1449,7 +1455,7 @@ impl Checker {
                         || poly_rec_own_ids.as_ref().is_some_and(|own| own.contains(id))
                 });
 
-                // PROTOTYPE (row-generic): a hidden record-bounded parameter binds to the argument's
+                // a hidden record-bounded parameter binds to the argument's
                 // record type only when that type has every declared field at the identical type;
                 // otherwise it is instantiated at exactly the declared fields (the argument is then
                 // converted like any value flowing into a closed record type).
@@ -1468,7 +1474,7 @@ impl Checker {
                     }
                 }
 
-                // PROTOTYPE (row-generic): a function passed BY NAME whose own parameter is a hidden
+                // a function passed BY NAME whose own parameter is a hidden
                 // record-bounded type parameter is instantiated at the type the callee calls it with.
                 {
                     let mut qmap: std::collections::HashMap<u32, Type> = std::collections::HashMap::new();

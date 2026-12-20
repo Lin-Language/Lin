@@ -304,7 +304,8 @@ print(ident(acc)["owner"])
     fs::write(&main, r#"import { print } from "std/io"
 import { bump } from "./lib"
 val f = (a: { "balance": Int32 }) => a["balance"]
-print(bump({ "balance": "no" }))
+val bad = { "balance": "no" }
+print(bump(bad))
 "#).unwrap();
     let out = lin_cmd().args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout);
@@ -467,4 +468,38 @@ val h: H = { "items": ["a"], "n": 1 }
     let set_it = format!("{head}val f = (a: {{ \"items\": (Int32 | String)[] }}) =>\n  a[\"items\"][0] = 5\n  return 0\nf(h)\nprint(\"${{h}}\")\n");
     let err = run_expect_err(&set_it);
     assert!(err.contains("writes a[\"items\"][..] as Int32 | String"), "{err}");
+}
+
+const TAKE_B: &str = "import { print } from \"std/io\"\nval take = (o: { \"b\": Int32 }): Int32 => o[\"b\"]\n";
+
+#[test]
+fn test_inline_param_record_literal_is_checked_against_the_declared_fields() {
+    let refused = [
+        "val n: Int64 = 10000000000\nprint(\"${take({ \"b\": n })}\")\n",
+        "val f = (n: Int64): Int32 => take({ \"b\": if n > 0 then n else 999 })\nprint(\"${f(10000000000)}\")\n",
+        "val f = (n: Float64): Int32 => take({ \"b\": if n > 0.0 then n else 999 })\nprint(\"${f(2.5)}\")\n",
+        "val f = (n: Number): Int32 => take({ \"b\": if n > 0 then n else 999 })\nval n: Int64 = 10000000000\nprint(\"${f(n)}\")\n",
+        "val x: Int64 | Int32 = 5\nprint(\"${take({ \"b\": x })}\")\n",
+        "print(\"${take({ \"b\": \"s\", \"x\": 1 })}\")\n",
+        "val take2 = (o: { \"in\": { \"b\": Int32 } }): Int32 => o[\"in\"][\"b\"]\nval n: Int64 = 1\nprint(\"${take2({ \"in\": { \"b\": n } })}\")\n",
+        "val take2 = (o: { \"xs\": Int32[] }): Int32 => o[\"xs\"][0]\nval n: Int64 = 1\nprint(\"${take2({ \"xs\": [n] })}\")\n",
+    ];
+    for body in refused {
+        let err = run_expect_err(&format!("{TAKE_B}{body}"));
+        assert!(!err.is_empty(), "{body}");
+    }
+}
+
+#[test]
+fn test_inline_param_record_literal_widens_and_converts_like_a_record_type() {
+    let src = format!(
+        "{TAKE_B}val f = (n: Number): Int32 => take({{ \"b\": n }})\nval g = (n: Number): Int32 => take({{ \"b\": if n > 0 then n else 999 }})\nval u: UInt32 = 4\nval i8: Int8 = 6\nval i: Int32 = 5\nprint(\"${{g(i)}} ${{g(i8)}}\")\nprint(\"${{f(i)}} ${{f(i8)}}\")\nval w = (n: UInt32): Int32 => take({{ \"b\": if n > 0 then 1 else 2 }})\nprint(\"${{w(u)}}\")\n"
+    );
+    assert_eq!(run(&src), vec!["5 6", "5 6", "1"]);
+}
+
+#[test]
+fn test_inline_param_default_record_is_checked_against_the_declared_fields() {
+    let src = "import { print } from \"std/io\"\nval f = (o: { \"b\": Float32 }, d: { \"b\": Float32 } = { \"b\": 1 }): Float32 => o[\"b\"] + d[\"b\"]\nval v: Float32 = 4.0\nprint(\"${f({ \"b\": v })}\")\n";
+    assert_eq!(run(src), vec!["5.0"]);
 }

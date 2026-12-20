@@ -4670,9 +4670,16 @@ fn repoint_call_native(
         lset: lin_check::types::LambdaSet::Top,
         opaque: false,
     };
-    let TypedExpr::Call { func, result_type, .. } = expr else { return };
+    let TypedExpr::Call { func, args, result_type, .. } = expr else { return };
     if let TypedExpr::LocalGet { slot: fslot, ty, .. } = func.as_mut() {
         *fslot = spec_slot;
+        if let Type::Function { params: cp, .. } = &fn_ty {
+            for (arg, want) in args.iter_mut().zip(cp.iter()) {
+                if params.iter().any(|p| lin_check::compat::record_bound_of(&p.ty).is_some()) {
+                    convert_literal_fields(arg, want);
+                }
+            }
+        }
         *ty = fn_ty;
     }
     // For partial application (`f(x,)`), the Call's result_type is the checker-produced partial
@@ -4697,6 +4704,37 @@ fn repoint_call_native(
             to: original_result,
             span,
         };
+    }
+}
+
+/// A record literal handed to a record parameter holds each field at the parameter's field type: a
+/// field value typed differently (a numeric union an instantiated `Number` body produced) is
+/// converted in place, so the literal is built at the layout the callee reads.
+fn convert_literal_fields(arg: &mut TypedExpr, want: &Type) {
+    let (TypedExpr::MakeObject { fields, spreads, ty, .. }, Type::Object { fields: wf, .. }) = (&mut *arg, want) else { return };
+    if !spreads.is_empty() {
+        return;
+    }
+    for (k, v) in fields.iter_mut() {
+        let Some(t) = wf.get(k) else { continue };
+        convert_literal_fields(v, t);
+        let have = v.ty();
+        if have != *t && !have.contains_type_var() && !t.contains_type_var() && (have.is_numeric() || matches!(&have, Type::Union(ms) if ms.iter().all(|m| m.is_numeric()))) && t.is_numeric() {
+            let span = v.span();
+            let inner = std::mem::replace(v, TypedExpr::NullLit(span));
+            *v = TypedExpr::Coerce { expr: Box::new(inner), from: have, to: t.clone(), span };
+        }
+    }
+    if let Type::Object { fields: lf, .. } = ty {
+        for (k, t) in wf {
+            if let Some(slot) = lf.get_mut(k) {
+                if slot.is_numeric() || matches!(slot, Type::Union(_)) {
+                    if t.is_numeric() {
+                        *slot = t.clone();
+                    }
+                }
+            }
+        }
     }
 }
 

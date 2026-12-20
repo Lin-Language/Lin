@@ -1587,7 +1587,7 @@ pub fn record_bound(id: u32) -> Option<Type> {
     RECORD_BOUNDS.with(|b| b.borrow().get(&id).map(|f| Type::Object { fields: f.clone(), sealed: false, name: None }))
 }
 
-/// PROTOTYPE: the type a hidden record-bounded parameter `id` takes for an argument of type `cand`:
+/// the type a hidden record-bounded parameter `id` takes for an argument of type `cand`:
 /// `cand` itself when it is a packed record with every declared field at the identical type (or
 /// another such parameter), otherwise exactly the declared fields. `None` when `id` has no bound.
 pub fn record_param_instance(id: u32, cand: &Type, env: Option<&TypeEnv>) -> Option<Type> {
