@@ -1847,6 +1847,11 @@ impl<'ctx> Codegen<'ctx> {
             let statically_typed = boxed_temps_of_static_type(func);
             let mut unwind_pads: Vec<UnwindPad<'ctx>> = Vec::new();
             self.unwind_owner = Some(llvm_fn);
+            // A tail call that stores a fresh argument makes its parameter slot own a reference that only the
+            // function's exits and cleanup blocks release.
+            let tco_slot_may_own = func.blocks.iter().any(|b| {
+                matches!(&b.terminator, Terminator::TailCall { fresh, .. } if fresh.iter().any(|i| tco_owns.get(*i + tco_env_offset).copied().flatten().is_some()))
+            });
             // A phi of by-value temps (`Repr::Copy`) is a copy through staging storage: each predecessor
             // writes its incoming value there before it branches, and the phi copies it into its own
             // storage. Staging is read only on arrival, so a write on an edge not taken is harmless and
@@ -1903,7 +1908,7 @@ impl<'ctx> Codegen<'ctx> {
                     // A tail-call slot the loop owns is released by every cleanup block, so an instruction of such a
                     // function has one even when it holds nothing else.
                     let no_releases = Vec::new();
-                    let held = unwind_sets.as_ref().and_then(|m| m.get(&(func.id, block.id, instr_idx)).or_else(|| tco_owns.iter().any(|o| o.is_some()).then_some(&no_releases)));
+                    let held = unwind_sets.as_ref().and_then(|m| m.get(&(func.id, block.id, instr_idx)).or_else(|| tco_slot_may_own.then_some(&no_releases)));
                     if let Some(releases) = held {
                         let items: Vec<UnwindItem<'ctx>> = releases
                             .iter()
@@ -1917,7 +1922,7 @@ impl<'ctx> Codegen<'ctx> {
                                 owned.then(|| UnwindItem { val: v, release_fn: None, ty: r.ty.clone(), repr, count: r.count, shell: r.shell, cell: r.cell })
                             })
                             .collect();
-                        if !items.is_empty() || tco_owns.iter().any(|o| o.is_some()) {
+                        if !items.is_empty() || tco_slot_may_own {
                             let key: Vec<(usize, u32, bool, Option<bool>)> = items.iter().map(|i| (inkwell::values::AsValueRef::as_value_ref(&i.val) as usize, i.count, i.shell, i.cell)).collect();
                             let at = match unwind_pads.iter().position(|p| p.key == key) {
                                 Some(i) => i,

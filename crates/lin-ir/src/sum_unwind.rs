@@ -313,12 +313,22 @@ pub(crate) fn unwind_sets(func: &LinFunction, writes: &crate::rc_elide::Writes, 
         named.extend(defs);
     }
     let made_boxes: HashSet<Temp> = all().filter_map(|i| boxes_a_node(func, i)).collect();
+    // A cell pointer carries the type of the value it holds, but it is not a value of that type.
+    let cells: HashSet<Temp> = all()
+        .filter_map(|i| match i {
+            Instruction::MakeCell { dst, .. } => Some(*dst),
+            Instruction::CellGet { cell, .. } | Instruction::CellSet { cell, .. } | Instruction::FreeCell { cell, .. } => Some(*cell),
+            _ => None,
+        })
+        .collect();
     let mut temps: Vec<Temp> = named.into_iter().collect();
     temps.sort_unstable_by_key(|t| t.0);
     let mut root_id: HashMap<Temp, usize> = HashMap::new();
     let mut kind: Vec<Kind> = Vec::new();
     for &t in &temps {
-        let k = if is_node(func, t) {
+        let k = if cells.contains(&t) {
+            continue;
+        } else if is_node(func, t) {
             Kind::Node
         } else if made_boxes.contains(&t) {
             Kind::Box
@@ -339,10 +349,11 @@ pub(crate) fn unwind_sets(func: &LinFunction, writes: &crate::rc_elide::Writes, 
         let r = uf.find(t);
         if let Some(&c) = root_id.get(&r) {
             cls_of.insert(t, c);
-            let fits = match kind[c] {
-                Kind::Node => is_node(func, t),
-                Kind::Box => is_box(func, t),
-            };
+            let fits = !cells.contains(&t)
+                && match kind[c] {
+                    Kind::Node => is_node(func, t),
+                    Kind::Box => is_box(func, t),
+                };
             if fits {
                 members[c].push(t);
             } else {
