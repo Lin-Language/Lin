@@ -248,6 +248,11 @@ fn same_shape_in(a: &Type, b: &Type, seen: &mut HashSet<(String, String)>) -> bo
     }
 }
 
+/// True when the record the caller passes (`real`) is typed exactly as the record a parameter declares.
+pub fn record_is_exact(declared: &Type, real: &Type) -> bool {
+    same_shape(real, declared)
+}
+
 /// True when the array or map the caller passes (`real`) is typed exactly as the parameter declares it
 /// (`declared`), so a write through the parameter is as safe as at the caller. A tuple is exact only
 /// when every element is.

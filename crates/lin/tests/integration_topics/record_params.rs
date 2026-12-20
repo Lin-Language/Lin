@@ -785,3 +785,53 @@ print("${b["v"]} ${w["v"]} ${rb[1]["v"]} ${rw[1]["v"]}")
 "##;
     assert_eq!(run(src), vec!["50 50 9 9"]);
 }
+
+fn assert_no_internal_names(msg: &str) {
+    assert!(!msg.contains("?T"), "an internal type parameter name leaked into the message: {msg}");
+}
+
+#[test]
+fn test_inline_param_stored_into_a_container_of_the_declared_record_is_refused_for_a_wider_caller() {
+    let head = r##"import { print } from "std/io"
+import { push } from "std/array"
+type Base = { "v": Int32 }
+type Acc = { "v": Int32, "id": Int32 }
+val add = (xs: { "v": Int32 }[], p: { "v": Int32 }): Null =>
+  push(xs, p)
+  p["v"] = 50
+  return null
+val keep = (p: { "v": Int32 }): { "v": Int32 }[] =>
+  val out: { "v": Int32 }[] = []
+  push(out, p)
+  return out
+"##;
+    let exact = run(&format!("{head}val b: Base[] = [{{ \"v\": 1 }}]\nval c: Base = {{ \"v\": 1 }}\nadd(b, c)\nval k = keep(c)\nk[0][\"v\"] = 7\nprint(\"${{b}} ${{c[\"v\"]}}\")\n"));
+    assert_eq!(exact, vec![r#"[{"v": 1}, {"v": 7}] 7"#]);
+    let wide = run_expect_err(&format!("{head}val b: Base[] = [{{ \"v\": 1 }}]\nval c: Acc = {{ \"v\": 1, \"id\": 5 }}\nadd(b, c)\n"));
+    assert!(wide.contains("`c` is a Acc, but 'add' stores its `p` parameter with 'push'"), "{wide}");
+    assert_no_internal_names(&wide);
+    let local = run_expect_err(&format!("{head}val c: Acc = {{ \"v\": 1, \"id\": 5 }}\nkeep(c)\n"));
+    assert!(local.contains("`c` is a Acc, but 'keep' stores its `p` parameter with 'push'"), "{local}");
+}
+
+#[test]
+fn test_inline_param_a_local_function_that_shadows_a_harmless_one_is_judged_as_what_it_is() {
+    let err = run_expect_err(r##"import { print } from "std/io"
+import { push } from "std/array"
+type Acc = { "v": Int32, "id": Int32 }
+val touch = (ys: { "v": Int32 }[]): Null =>
+  ys[0]["v"] = 1
+  return null
+val f = (xs: { "v": Int32 }[]): Null =>
+  val touch = (ys: { "v": Int32 }[]): Null =>
+    push(ys, { "v": 9 })
+    return null
+  touch(xs)
+  return null
+val b: Acc[] = [{ "v": 5, "id": 1 }]
+f(b)
+print("${b}")
+"##);
+    assert!(err.contains("`b` is a Acc[], but 'f' passes `xs` to 'push', which writes through it"), "{err}");
+    assert_no_internal_names(&err);
+}
