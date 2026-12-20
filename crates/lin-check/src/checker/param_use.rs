@@ -10,6 +10,7 @@
 //! it the same way, an alias, or a return. Anything else gives the parameter its declared type, and
 //! each call is then judged by `container_safety`.
 
+use super::expr::type_mentions_generic_tv;
 use super::Checker;
 use crate::types::Type;
 use lin_parse::ast::{ArrayElement, Expr, MatchPattern, ObjectField, Param, Pattern, Stmt, TypeExpr};
@@ -153,6 +154,8 @@ fn signature_accepts(sig: &Type, pos: usize, own: &[bool], library: bool) -> Acc
             Accepts::YesAndReturnsAnElement
         }
         r if mentions_any_tv(r, &mine) => Accepts::YesAndReturnsIt,
+        // A callback handed the elements can hand them back (`xs.map(x => x)`).
+        r if type_mentions_generic_tv(r) && params.iter().any(|q| matches!(q, Type::Function { .. }) && mentions_any_tv(q, &mine)) => Accepts::YesAndReturnsIt,
         // An unannotated result is an inference variable until the body is checked.
         Type::TypeVar(id) if *id != u32::MAX && !hidden => Accepts::Yes,
         Type::TypeVar(id) if *id != u32::MAX => Accepts::YesAndReturnsIt,
@@ -555,7 +558,7 @@ impl Checker {
 /// it, stored at an index of it, or passed beside it to a call that takes it first.
 fn mix_values(name: &str, e: &Expr, out: &mut Vec<Expr>) {
     let is_local = |x: &Expr| matches!(x, Expr::Ident(n, _) if n == name);
-    let record_like = |x: &&Expr| matches!(tail(x), Expr::Object(..) | Expr::Ident(..) | Expr::If { .. } | Expr::Match { .. });
+    let record_like = |x: &&Expr| matches!(tail(x), Expr::Object(..) | Expr::Ident(..) | Expr::If { .. } | Expr::Match { .. } | Expr::Call { .. });
     match e {
         Expr::Assign { target, value, .. } if target == name => out.push((**value).clone()),
         Expr::IndexAssign { object, value, .. } if is_local(object) => out.push((**value).clone()),
@@ -637,6 +640,15 @@ impl Checker {
                 Some(_) => {}
                 None => out.push(declared.clone()),
             },
+            Expr::Call { func, .. } => {
+                if let Expr::Ident(f, _) = &**func {
+                    if let Some(Type::Function { ret, .. }) = self.env.lookup(f).map(|i| &i.ty) {
+                        if matches!(&**ret, Type::Object { .. } | Type::Named(_)) {
+                            out.push((**ret).clone());
+                        }
+                    }
+                }
+            }
             Expr::If { then_branch, else_branch, .. } => {
                 self.mix_members(then_branch, id, declared, out);
                 self.mix_members(else_branch, id, declared, out);
