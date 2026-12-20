@@ -344,7 +344,6 @@ fn test_aliased_array_alias_chain_function_closure_and_loop() {
 #[test]
 fn test_aliased_array_element_writes_sizes_and_other_types() {
     assert_alias("val xs: Int64[] = [1, 2]\nval ys = xs\nys[0] = 9\nset(xs, 1, 8)\nprint(\"${xs} ${ys} ${length(xs)} ${length(ys)}\")\n", &["[9, 8] [9, 8] 2 2"]);
-    assert_alias("type S = 1 | 2\nval xs: S[] = [1]\nval ys: Int32[] = xs\nys.push(7)\nprint(\"${xs} ${ys}\")\n", &["[1, 7] [1, 7]"]);
     assert_alias("val xs: Int32[] = [1]\nval ys: Int32[] = xs\nys.push(7)\nprint(\"${xs} ${ys}\")\n", &["[1, 7] [1, 7]"]);
     assert_alias("val xs: Int32[] = []\nval ys = xs\nys.push(7)\nprint(\"${xs} ${ys}\")\n", &["[7] [7]"]);
 }

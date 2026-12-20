@@ -1442,22 +1442,19 @@ fn anon_layout_needs_spec(anon_param_ty: &Type, concrete_ty: &Type) -> bool {
     true
 }
 
-fn std_import_names(stmts: &[TypedStmt]) -> HashMap<usize, String> {
+fn std_import_names(stmts: &[TypedStmt]) -> HashMap<usize, (String, String)> {
     let mut out = HashMap::new();
     for st in stmts {
         if let TypedStmt::Import { path, bindings, .. } = st {
             if path.starts_with("std/") {
                 for b in bindings {
-                    out.insert(b.slot, b.name.clone());
+                    out.insert(b.slot, (path.clone(), b.name.clone()));
                 }
             }
         }
     }
     out
 }
-
-/// Standard-library functions that write through an argument (everything else in `std/` only reads).
-const STDLIB_MUTATORS: &[&str] = &["push", "set", "shuffleInPlace"];
 
 /// Filter the layouts a call would specialise at down to those the callee can safely share
 /// (`anon_safety`). A parameter whose use could put a mistyped value into the caller's record is a
@@ -1476,28 +1473,26 @@ fn anon_share_layouts(
     let af = &state.anon_fns[&fn_slot];
     let origin = af.origin.clone();
     let TypedExpr::Function { params, body, .. } = &af.func else { return Some(layouts) };
-    let origin_std: HashMap<usize, String> = origin
+    let origin_std: HashMap<usize, (String, String)> = origin
         .as_deref()
         .and_then(|o| state.imports.get(o))
         .map(|m| std_import_names(&m.statements))
         .unwrap_or_default();
-    let by_std_name = |name: &str| {
-        if STDLIB_MUTATORS.contains(&name) { Callee::Mutating(name.to_string()) } else { Callee::ReadOnly }
-    };
+    let by_std_name = |path: &str, name: &str| crate::stdlib_effects::callee(path, name);
     let classify = |func: &TypedExpr| -> Callee {
         let TypedExpr::LocalGet { slot, .. } = func else { return Callee::Unknown };
         if origin.is_some() {
-            return origin_std.get(slot).map_or(Callee::Unknown, |n| by_std_name(n));
+            return origin_std.get(slot).map_or(Callee::Unknown, |(p, n)| by_std_name(p, n));
         }
         if state.anon_fns.contains_key(&canonical_anon_slot(*slot, state)) {
             return Callee::Anon;
         }
         let slot = state.aliases.get(slot).copied().unwrap_or(*slot);
-        if let Some(n) = state.std_imports.get(&slot) {
-            return by_std_name(n);
+        if let Some((p, n)) = state.std_imports.get(&slot) {
+            return by_std_name(p, n);
         }
         match state.generics.get(&slot).or_else(|| state.hof_fns.get(&slot)) {
-            Some(g) if g.origin.as_deref().is_some_and(|o| o.starts_with("std/")) => by_std_name(&g.name),
+            Some(g) if g.origin.as_deref().is_some_and(|o| o.starts_with("std/")) => by_std_name(g.origin.as_deref().unwrap_or_default(), &g.name),
             _ => Callee::Unknown,
         }
     };
@@ -1513,7 +1508,7 @@ fn anon_share_layouts(
         }
         state.anon_fns.get(&canonical_anon_slot(*slot, state)).map(|a| a.func.clone())
     };
-    match judge(params, body, &layouts, &classify, &anon_fn) {
+    match judge(params, body, &layouts, &classify, &anon_fn, &|_, _, _| None) {
         Verdict::Share => Some(layouts),
         Verdict::Copy => Some(Vec::new()),
         Verdict::Reject(r) => {
@@ -3157,7 +3152,7 @@ struct MonoState<'a> {
     /// Deduped anon-layout specializations, keyed by (fn_slot, per-param concrete-type-string).
     anon_specs: HashMap<AnonLayoutKey, AnonSpecInfo>,
     /// Slot -> exported name of every standard-library function this module imports.
-    std_imports: HashMap<usize, String>,
+    std_imports: HashMap<usize, (String, String)>,
     /// Anon-layout spec keys awaiting materialization.
     anon_worklist: Vec<AnonLayoutKey>,
     /// Per-anon-fn specialization count (shares the same SPECIALIZATION_BUDGET).

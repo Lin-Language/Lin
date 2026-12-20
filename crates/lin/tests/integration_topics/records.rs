@@ -9498,3 +9498,15 @@ print("${mk({ "n": 2 })}")
     assert!(out.contains("put the spread first, or give the spread value a record type"), "{out}");
 }
 }
+
+// #1021: an array or map field of a record passed to an inline record parameter is judged like an
+// array argument: reading is fine, writing through the looser field type is refused.
+#[test]
+fn test_inline_record_parameter_with_looser_array_field() {
+    let hdr = "import { print } from \"std/io\"\nimport { length, push } from \"std/array\"\n";
+    let write = format!("{hdr}val s: {{ \"xs\": String[] }} = {{ \"xs\": [\"a\"] }}\nval f = (o: {{ \"xs\": (Int32 | String)[] }}): Null => push(o[\"xs\"], 1)\nf(s)\n");
+    let msg = run_expect_err(&write);
+    assert!(msg.contains("'push'"), "{msg}");
+    let read = format!("{hdr}val s: {{ \"xs\": String[] }} = {{ \"xs\": [\"a\"] }}\nval f = (o: {{ \"xs\": (Int32 | String)[] }}): Int32 => length(o[\"xs\"])\nprint(f(s))\n");
+    assert_eq!(run(&read), vec!["1"]);
+}

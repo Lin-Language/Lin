@@ -2414,3 +2414,34 @@ print(b == n)
 "####, &["true", "true", "false", "false", "false", "false"]),
     ]);
 }
+
+// #1021: a map passed where a looser value type is expected shares its storage; see arrays.rs.
+#[test]
+fn test_map_view_written_through_looser_value_type_is_refused() {
+    let hdr = "import { print } from \"std/io\"\nimport { length } from \"std/array\"\n";
+    let cases = [
+        ("val put = (m: { String: String | Int32 }): Null => m[\"k\"] = 5\nval s: { String: String } = { \"a\": \"b\" }\nput(s)\n", "'put' writes `m[..]`"),
+        ("val s: { String: String } = { \"a\": \"b\" }\nval t: { String: String | Int32 } = s\n", "shares its storage"),
+        ("type Cfg = { \"m\": { String: String | Int32 } }\nval s: { String: String } = { \"a\": \"b\" }\nval c: Cfg = { \"m\": s }\n", "shares its storage"),
+    ];
+    for (body, needle) in cases {
+        let src = format!("{hdr}{body}");
+        let (ok, msg) = check_source(&src);
+        assert!(!ok && msg.contains(needle), "{msg}\n{src}");
+    }
+}
+
+#[test]
+fn test_map_view_read_only_and_copy_are_accepted() {
+    let src = r#"import { print } from "std/io"
+val read = (m: { String: String | Int32 }): Int32 => if m["a"] is Null then 0 else 1
+val put = (m: { String: String | Int32 }): Null => m["k"] = 5
+val s: { String: String } = { "a": "b" }
+print(read(s))
+val c: { String: String | Int32 } = { ...s }
+put(c)
+print(c["k"])
+print(s["k"])
+"#;
+    assert_eq!(run(src), vec!["1", "5", "null"]);
+}
