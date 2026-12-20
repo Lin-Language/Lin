@@ -251,7 +251,12 @@ resolution.
 **Decision.** After `m[k] = e`, where `m[k]` reads as nullable and `e` is not, a later read of the same place has
 `e`'s type, so `m[k] = m[k] ?? []; m[k].push(x)` type-checks. Keys may be nested places (`m[row["id"]]`). The
 narrowing ends when any identifier in the place is reassigned, a write goes through the same base, any call
-happens, or the block ends.
+happens, or the block ends. It also ends at an index write that may reach the place through another name for the
+same container (judged by type: containers that may be the same, keys that may be equal, and a value that can be
+`Null`; an intermediate step of the path is hit on container and key alone), and at every function-literal boundary,
+loop callbacks included, because a body may run after the fact stopped holding. The right-hand side of an
+assignment is checked before its write takes effect, so it still sees the narrowing. A read refused for this reason
+names the line that dropped the narrowing and suggests reading the value once into a `val`.
 
 ## ADR-016: Inner-scope shadowing is an error
 
