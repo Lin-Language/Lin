@@ -635,3 +635,26 @@ print("${z[0]["n"]} ${m["a"]["n"]}")
 "##;
     assert_eq!(run(src), vec!["5 6"]);
 }
+
+#[test]
+fn test_is_on_an_element_of_an_inline_array_parameter_keeps_the_callers_record() {
+    let src = r##"import { print } from "std/io"
+import { length } from "std/array"
+type User = { "name": String | Null }
+type Wide = { "name": String | Null, "age": Int32 }
+type Named = { "name": String }
+val need = (s: String): Int32 => length(s)
+val f = (us: { "name": String | Null }[]): Int32 =>
+  val u = us[0]
+  match u
+    is Named =>
+      u["name"] = "Bob"
+      return need(u["name"])
+    else => return -1
+val wide: Wide[] = [{ "name": "Al", "age": 3 }]
+val ex: User[] = [{ "name": "Al" }]
+print("${f(wide)} ${wide[0]["name"]} ${wide[0]["age"]}")
+print("${f(ex)} ${ex[0]["name"]}")
+"##;
+    assert_eq!(run(src), vec!["3 Bob 3", "3 Bob"]);
+}
