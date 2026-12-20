@@ -54,6 +54,25 @@ pub(crate) enum IndexKey {
 pub(crate) struct IndexNarrow {
     pub(crate) path: PlacePath,
     pub(crate) ty: Type,
+    /// `Some` marks a fact that was dropped (a possible write through another name, or a function
+    /// literal boundary). It stays on the stack so a later read of the place can say why it lost its
+    /// narrowing, and so the stack keeps the length that branch exits truncate back to.
+    pub(crate) dropped: Option<DropCause>,
+}
+
+/// Why an index fact was dropped, and the source position responsible.
+#[derive(Clone, Copy)]
+pub(crate) struct DropCause {
+    pub(crate) span: Span,
+    pub(crate) kind: DropKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DropKind {
+    /// An index write that may have stored `Null` into the place.
+    Write,
+    /// A function literal: its body may run after the fact stopped holding.
+    FunctionBody,
 }
 
 /// Canonicalize a KEY expression into a stable `IndexKey` if it is side-effect-free and re-readable:
@@ -1379,13 +1398,17 @@ impl Checker {
         // Flow-narrowing for an index place (`m[k]`) under an active `if m[k] != null` test: read
         // the tightened type instead of the default `T | Null`. Sound because the same stable
         // `obj`/`key` denote the same slot; the narrowing only drops `Null`.
-        if let Some(narrowed) = self.lookup_index_narrowing(object, key) {
-            return Ok(TypedExpr::Index {
-                object: Box::new(typed_obj),
-                key: Box::new(typed_key),
-                result_type: narrowed,
-                span,
-            });
+        match self.lookup_index_narrowing(object, key).map(|n| (n.ty.clone(), n.dropped)) {
+            Some((narrowed, None)) => {
+                return Ok(TypedExpr::Index {
+                    object: Box::new(typed_obj),
+                    key: Box::new(typed_key),
+                    result_type: narrowed,
+                    span,
+                });
+            }
+            Some((_, Some(cause))) => self.dropped_reads.push((span, cause)),
+            None => {}
         }
         // A sum-typed identifier narrowed to one variant by an `if` test keeps its whole-sum slot (reads
         // are not re-typed), so a declared field of that variant is read at the variant's field type.
@@ -2370,7 +2393,7 @@ impl Checker {
                         if let Some(sum_ty) = info_ty.as_ref().and_then(|t| self.resolve_named_body(t).or_else(|| Some(t.clone()))) {
                             if Type::sum_type_eligible(&sum_ty) {
                                 if matches!(narrowed_ty, Type::Object { .. }) {
-                                    self.index_narrowings.push(IndexNarrow { path: PlacePath::Root(name.clone()), ty: narrowed_ty.clone() });
+                                    self.index_narrowings.push(IndexNarrow { path: PlacePath::Root(name.clone()), ty: narrowed_ty.clone(), dropped: None });
                                 }
                                 return;
                             }
@@ -2393,6 +2416,7 @@ impl Checker {
                         self.index_narrowings.push(IndexNarrow {
                             path: path.clone(),
                             ty: self.unroll_named_record_elem(narrowed_ty.clone()),
+                            dropped: None,
                         });
                     }
                 }
@@ -2421,9 +2445,14 @@ impl Checker {
     /// Narrowings entering a function body: a sum-variant hint on a mutable binding from outside does not
     /// carry in (the body may run after the binding is reassigned); hints on immutable bindings do. Returns
     /// the outer stack, to be restored when the body has been checked.
-    pub(crate) fn enter_function_narrowings(&mut self) -> Vec<IndexNarrow> {
+    pub(crate) fn enter_function_narrowings(&mut self, span: Span) -> Vec<IndexNarrow> {
         let outer = self.index_narrowings.clone();
         let mut inner = std::mem::take(&mut self.index_narrowings);
+        for n in inner.iter_mut() {
+            if matches!(n.path, PlacePath::Index(..)) && n.dropped.is_none() {
+                n.dropped = Some(DropCause { span, kind: DropKind::FunctionBody });
+            }
+        }
         inner.retain(|n| match &n.path {
             PlacePath::Root(name) => self.env.lookup(name).is_some_and(|i| !i.mutable),
             _ => true,
@@ -2446,7 +2475,7 @@ impl Checker {
     /// Look up an active index-narrowing for an index read. `infer_index` calls this with the
     /// syntactic object/key; the read is canonicalized to a `PlacePath` and a hit returns the
     /// tightened (`Null`-stripped) read type.
-    pub(crate) fn lookup_index_narrowing(&self, object: &Expr, key: &Expr) -> Option<Type> {
+    pub(crate) fn lookup_index_narrowing(&self, object: &Expr, key: &Expr) -> Option<&IndexNarrow> {
         if self.index_narrowings.is_empty() {
             return None;
         }
@@ -2455,11 +2484,67 @@ impl Checker {
         let k = index_key_of_expr(key)?;
         let path = PlacePath::Index(Box::new(base), k);
         // Last match wins (innermost/most-recent narrowing).
-        self.index_narrowings
-            .iter()
-            .rev()
-            .find(|n| n.path == path)
-            .map(|n| n.ty.clone())
+        self.index_narrowings.iter().rev().find(|n| n.path == path)
+    }
+
+    fn drop_resolved(&self, ty: &Type) -> Type {
+        let t = self.resolve_named_body(ty).unwrap_or_else(|| ty.clone());
+        match t.without_null() {
+            Some(n) if type_mentions_null(&t) => self.resolve_named_body(&n).unwrap_or(n),
+            _ => t,
+        }
+    }
+
+    /// Can two containers be the same runtime value? Decided by type shape, not equality: inline
+    /// record parameters share records across different types.
+    fn containers_may_alias(&self, a: &Type, b: &Type) -> bool {
+        let (a, b) = (self.drop_resolved(a), self.drop_resolved(b));
+        let dynamic = |t: &Type| t.is_any_val() || matches!(t, Type::TypeVar(_) | Type::Union(_) | Type::Named(_));
+        if dynamic(&a) || dynamic(&b) {
+            return true;
+        }
+        match (&a, &b) {
+            (Type::Object { .. } | Type::Map { .. }, Type::Object { .. } | Type::Map { .. }) => true,
+            (Type::Array(_) | Type::FixedArray(_), Type::Array(_) | Type::FixedArray(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// Can the write `w[w_key] = v` change what the place `path` reads? The final step is hit when
+    /// the containers may be the same, the keys may be equal and the written value may be null; an
+    /// intermediate step (or a step inside a nested key path) is hit on container and key alone.
+    fn write_may_hit(&self, path: &PlacePath, w_ty: &Type, w_key: Option<&str>, v_may_null: bool, last: bool) -> bool {
+        let PlacePath::Index(base, key) = path else { return false };
+        let key_may_eq = match (key, w_key) {
+            (IndexKey::StrLit(a), Some(b)) => a == b,
+            _ => true,
+        };
+        let hit_here = key_may_eq
+            && (!last || v_may_null)
+            && self.place_path_type(base).is_none_or(|bt| self.containers_may_alias(&bt, w_ty));
+        if hit_here {
+            return true;
+        }
+        if let IndexKey::Path(kp) = key {
+            if self.write_may_hit(kp, w_ty, w_key, v_may_null, false) {
+                return true;
+            }
+        }
+        self.write_may_hit(base, w_ty, w_key, v_may_null, false)
+    }
+
+    /// Drop every index fact the write `container[key] = value` may invalidate. A write through
+    /// another name for the same record can store `Null` where a fact says it is not null.
+    fn drop_facts_hit_by_write(&mut self, w_ty: &Type, w_key: Option<&str>, v_ty: &Type, span: Span) {
+        let v = self.drop_resolved(v_ty);
+        let v_may_null = type_mentions_null(v_ty) || v.is_any_val() || matches!(v, Type::TypeVar(_) | Type::Null);
+        let mut facts = std::mem::take(&mut self.index_narrowings);
+        for n in facts.iter_mut() {
+            if n.dropped.is_none() && matches!(n.path, PlacePath::Index(..)) && self.write_may_hit(&n.path, w_ty, w_key, v_may_null, true) {
+                n.dropped = Some(DropCause { span, kind: DropKind::Write });
+            }
+        }
+        self.index_narrowings = facts;
     }
 
     pub(crate) fn infer_if(&mut self, condition: &Expr, then_branch: &Expr, else_branch: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
@@ -4160,17 +4245,6 @@ impl Checker {
                 typed_key = TypedExpr::StringLit(name.clone(), Type::StrLit(name), *kspan);
             }
         }
-        // A write `obj[..] = ..` (where `obj` may itself be a compound place like `rec["a"]`)
-        // invalidates any active index-narrowing rooted at the same identifier — the value at any
-        // path under that root may have changed (e.g. `if m[k] == null then m[k] = []` followed by
-        // a read, or a write through `rec["a"][k] = v` aliasing a narrowed `rec["a"][j]`).
-        // Conservatively keyed on the ROOT identifier: clearing all narrowings under that root is
-        // sound (over-clearing only re-widens), and avoids reasoning about index aliasing.
-        if let Some(root) = expr_place_root(object) {
-            self.index_events.push(Some(root.to_string()));
-            // A field write never changes a sum value's variant, so the root's own variant hint survives.
-            self.index_narrowings.retain(|n| matches!(&n.path, PlacePath::Root(r) if r == root) || !place_path_mentions(&n.path, root));
-        }
         let obj_ty = typed_obj.ty();
         // Only a nullable field of a RECORD parent (declared string-literal key) is rejected; map
         // and array element places keep their existing (vivifying / lenient) behaviour.
@@ -4410,6 +4484,24 @@ impl Checker {
         // index-assign). It is scoped to the enclosing block (`infer_block` truncates on exit) and
         // never leaks past the block/if it was established in. When unsure we simply do not record,
         // which only loses a narrowing (re-widens to `V | Null`) — never a type hole.
+        // A write `obj[..] = ..` invalidates every narrowing rooted at the same identifier (a write
+        // through `rec["a"][k]` may alias a narrowed `rec["a"][j]`). It takes effect after the value
+        // is evaluated, so the value may still rely on those facts; calls in the target, key or
+        // value have already dropped theirs.
+        if let Some(root) = expr_place_root(object) {
+            self.index_events.push(Some(root.to_string()));
+            // A field write never changes a sum value's variant, so the root's own variant hint survives.
+            self.index_narrowings.retain(|n| matches!(&n.path, PlacePath::Root(r) if r == root) || !place_path_mentions(&n.path, root));
+        }
+        {
+            let w_key = match &typed_key {
+                TypedExpr::StringLit(k, _, _) => Some(k.clone()),
+                _ => None,
+            };
+            let w_ty = typed_obj.ty();
+            let v_ty = typed_value.ty();
+            self.drop_facts_hit_by_write(&w_ty, w_key.as_deref(), &v_ty, span);
+        }
         if let (Some(base), Some(k)) = (place_path_of_expr(object), index_key_of_expr(key)) {
             let path = PlacePath::Index(Box::new(base), k);
             // Re-derive the read type of the place (nullable map-read) and the value type, gated on
@@ -4420,7 +4512,7 @@ impl Checker {
                 // read was nullable) and is NOT a union (codegen hazard, see above).
                 if let Some(slot_value_ty) = read_ty.without_null() {
                     if !matches!(slot_value_ty, Type::Union(_)) && !type_mentions_null(&value_ty) {
-                        self.index_narrowings.push(IndexNarrow { path, ty: slot_value_ty });
+                        self.index_narrowings.push(IndexNarrow { path, ty: slot_value_ty, dropped: None });
                     }
                 }
             }
