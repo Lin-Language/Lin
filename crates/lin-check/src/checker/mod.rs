@@ -18,6 +18,7 @@ pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval
 mod intrinsics;
 mod ops;
 mod alias_written;
+mod seed_join;
 mod local_mix;
 mod param_use;
 mod pattern;

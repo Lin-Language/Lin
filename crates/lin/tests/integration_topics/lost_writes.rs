@@ -170,3 +170,32 @@ print("${{copy["name"]}} ${{user["name"]}}")
     );
     assert_eq!(run(&src), &["Cy", "Cy", "Bob Cy"]);
 }
+
+const BEST: &str = r##"import { print } from "std/io"
+import { reduce } from "std/iter"
+type Acc = { "v": Int32, "id": Int32 }
+type Base = { "v": Int32 }
+val best = (xs: { "v": Int32 }[]) => xs.reduce({ "v": 0 }, (acc, x) => if x["v"] > acc["v"] then x else acc)
+"##;
+
+/// #1041: a record-literal seed over an inline record array parameter gives the caller's record when the
+/// result is an element, and the fresh seed otherwise.
+#[test]
+fn test_reduce_with_a_record_seed_returns_the_callers_record() {
+    let src = format!(
+        r##"{BEST}val b: Acc[] = [{{ "v": 3, "id": 2 }}, {{ "v": 1, "id": 9 }}]
+val r = best(b)
+r["v"] = 50
+print("${{b}}")
+val none: Acc[] = []
+val s = best(none)
+s["v"] = 7
+print("${{s}} ${{none}}")
+val e: Base[] = [{{ "v": 4 }}]
+val t = best(e)
+t["v"] = 60
+print("${{e}}")
+"##
+    );
+    assert_eq!(run(&src), &[r#"[{"v": 50, "id": 2}, {"v": 1, "id": 9}]"#, "{\"v\": 7} []", r#"[{"v": 60}]"#]);
+}

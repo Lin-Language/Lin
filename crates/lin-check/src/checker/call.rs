@@ -1269,6 +1269,8 @@ impl Checker {
                     }
                 }
 
+                self.join_seed_with_hidden_elements(params, args, &partially_typed, &mut subs);
+
                 // Second pass: infer function arguments with concrete expected types.
                 // Re-apply substitutions before each arg so earlier lambda results inform later ones.
                 let mut typed_args = Vec::new();

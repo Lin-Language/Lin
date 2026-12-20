@@ -969,6 +969,11 @@ and a record that is already a member of the union is shared, never copied. Retu
 parameter at the caller's type (`(a: {...}) => a`) shares it; only a flow into a slot of the declared type is a
 view and converts.
 
+A record-literal seed behaves the same way. `xs.reduce({ "v": 0 }, (acc, x) => if x["v"] > acc["v"] then x else acc)`
+over an inline record array parameter has the join of the seed and the caller's element as its accumulator type, so
+the result is the caller's own record when it is an element, and the fresh seed otherwise. (`scan` with such a seed
+still returns copies of the elements.)
+
 The same holds for the elements of an array or the values of a map written with an inline record, at any depth of
 arrays and maps (`(xs: { "balance": Int32 }[])`, `(m: { String: { "balance": Int32 } })`,
 `(xss: { "balance": Int32 }[][])`): the elements are the caller's own records, so a write to one reaches the caller's
