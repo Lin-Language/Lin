@@ -714,7 +714,13 @@ a field read through a union argument 4.6 s to 0.8 s; a direct call with a write
 - A value whose static type is the hidden parameter has exactly the caller's layout. Returning, storing, capturing
   or passing on the whole parameter at that type shares it; only a flow into a slot of the declared type is a
   view, and converts.
-- Only the top-level parameter is bounded. A nested inline record inside a parameter keeps the declared type.
+- The parameter itself, and the elements of arrays and the values of maps of it at any depth, are bounded
+  (`{ "balance": Int32 }[]`, `{ String: { "balance": Int32 } }`, `{ "balance": Int32 }[][]`): the elements are the
+  caller's records, shared and returned with the caller's type, and a record that is not of the caller's element type
+  cannot be stored into them. The element must carry every declared field at the identical type. A nested inline
+  record inside a parameter, and an array of inline records in a union or a field, keep the declared type; there a
+  looser element is a copy, so a write through it (also from a callback such as `xs.for(x => ..)`) is a compile
+  error rather than a lost write.
 - Past the specialisation budget (50 layouts per function) one shared copy that reads fields by name serves the
   remaining layouts, with a warning. Writes through it still reach the caller's record.
 - A parameter written as a generic alias instance (`W<Int32>`) that resolves to an inline record gets the hidden

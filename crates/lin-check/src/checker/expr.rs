@@ -4571,7 +4571,11 @@ impl Checker {
             }
             None => (typed_obj, obj_ty),
         };
-        let obj_ty = if crate::compat::declared_object_type(&typed_obj.ty()) != typed_obj.ty() { typed_obj.ty() } else { obj_ty };
+        let obj_ty = {
+            let full = typed_obj.ty();
+            let place_ty = full.without_null().unwrap_or(full);
+            if crate::compat::declared_object_type(&place_ty) != place_ty { place_ty } else { obj_ty }
+        };
         Ok(TypedExpr::IndexSet {
             object: Box::new(typed_obj),
             key: Box::new(typed_key),

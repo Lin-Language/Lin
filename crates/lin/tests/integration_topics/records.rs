@@ -9441,7 +9441,8 @@ val f = (a: { "items": { "v": Int32 | String }[] }): Null => a["items"].for(i =>
 f(b)
 print("${length(b["items"][0]["v"])}")
 "#;
-    assert_eq!(run(&prog(body)), vec!["5"]);
+    let err = run_expect_err(&prog(body));
+    assert!(err.contains("writes a[\"items\"][..][\"v\"] as Int32 | String"), "{err}");
 }
 
 #[test]

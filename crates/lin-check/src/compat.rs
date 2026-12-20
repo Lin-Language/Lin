@@ -1590,14 +1590,15 @@ pub fn record_bound(id: u32) -> Option<Type> {
 /// the type a hidden record-bounded parameter `id` takes for an argument of type `cand`:
 /// `cand` itself when it is a packed record with every declared field at the identical type (or
 /// another such parameter), otherwise exactly the declared fields. `None` when `id` has no bound.
-pub fn record_param_instance(id: u32, cand: &Type, env: Option<&TypeEnv>) -> Option<Type> {
+/// `exact_fields` demands identical field types, as for a parameter that is the element of an array or map.
+pub fn record_param_instance(id: u32, cand: &Type, env: Option<&TypeEnv>, exact_fields: bool) -> Option<Type> {
     let Some(Type::Object { fields: bf, .. }) = record_bound(id) else { return None };
     let expanded = match (cand, env) {
         (Type::Named(n), Some(env)) => env.lookup_type(n).filter(|d| d.params.is_empty()).map(|d| d.body.clone()).unwrap_or_else(|| cand.clone()),
         _ => cand.clone(),
     };
     let same = |a: &Type, b: &Type| format!("{:?}", a.erase_lambda_sets()) == format!("{:?}", b.erase_lambda_sets());
-    let fits = |u: &Type, t: &Type| same(u, t) || with_view_allowance(ViewAllowance::Nested, || is_compatible_env(u, t, env, false, &mut 0));
+    let fits = |u: &Type, t: &Type| same(u, t) || (!exact_fields && with_view_allowance(ViewAllowance::Nested, || is_compatible_env(u, t, env, false, &mut 0)));
     let ok = match &expanded {
         Type::Object { fields: af, sealed: true, .. } => bf.iter().all(|(k, t)| af.get(k).is_some_and(|u| fits(u, t))),
         Type::Union(ms) => ms.iter().all(|m| matches!(m, Type::Object { fields: af, .. } if bf.iter().all(|(k, t)| af.get(k).is_some_and(|u| fits(u, t))))),
@@ -1614,8 +1615,8 @@ pub fn record_param_instance(id: u32, cand: &Type, env: Option<&TypeEnv>) -> Opt
 /// the type the function has to a reader of the source (diagnostics, overload ranking, hover).
 pub fn declared_view(ty: &Type) -> Type {
     match ty {
-        Type::Function { params, ret, required, lset, opaque } if params.iter().any(|p| record_bound_of(p).is_some()) => Type::Function {
-            params: params.iter().map(|p| record_bound_of(p).unwrap_or_else(|| p.clone())).collect(),
+        Type::Function { params, ret, required, lset, opaque } if params.iter().any(|p| hidden_view(p).is_some()) => Type::Function {
+            params: params.iter().map(|p| hidden_view(p).unwrap_or_else(|| p.clone())).collect(),
             ret: ret.clone(),
             required: *required,
             lset: lset.clone(),
@@ -1655,6 +1656,56 @@ pub fn mentions_hidden_join(ty: &Type) -> bool {
 
 pub fn record_bound_of(ty: &Type) -> Option<Type> {
     match ty { Type::TypeVar(id) => record_bound(*id), _ => None }
+}
+
+/// The hidden record parameter at the leaf of `t` (alone, or as the element of arrays and maps).
+pub fn hidden_leaf_id(t: &Type) -> Option<u32> {
+    match t {
+        Type::TypeVar(id) if record_bound(*id).is_some() => Some(*id),
+        Type::Array(e) => hidden_leaf_id(e),
+        Type::Map { value, .. } => hidden_leaf_id(value),
+        _ => None,
+    }
+}
+
+/// The record a resolved inline parameter type declares at its leaf: the type itself, or the value
+/// type of the arrays and maps around it.
+pub fn hidden_leaf_fields(ty: &Type) -> Option<indexmap::IndexMap<String, Type>> {
+    match ty {
+        Type::Object { fields, .. } => Some(fields.clone()),
+        Type::Array(e) => hidden_leaf_fields(e),
+        Type::Map { value, .. } => hidden_leaf_fields(value),
+        _ => None,
+    }
+}
+
+/// `ty` with the record at its leaf replaced by the hidden parameter `id`.
+pub fn rewrap_hidden(ty: &Type, id: u32) -> Type {
+    match ty {
+        Type::Array(e) => Type::Array(Box::new(rewrap_hidden(e, id))),
+        Type::Map { key, value, name } => Type::Map { key: key.clone(), value: Box::new(rewrap_hidden(value, id)), name: name.clone() },
+        _ => Type::TypeVar(id),
+    }
+}
+
+/// The type a parameter has to a reader of the source: a hidden record parameter replaced by the
+/// record it declares, packed when it is the element of an array or map. `None` when it has none.
+pub fn hidden_view(ty: &Type) -> Option<Type> {
+    fn elem(ty: &Type) -> Option<Type> {
+        match ty {
+            Type::TypeVar(id) => match record_bound(*id) {
+                Some(Type::Object { fields, .. }) => Some(Type::object_sealing(fields)),
+                _ => None,
+            },
+            Type::Array(e) => elem(e).map(|v| Type::Array(Box::new(v))),
+            Type::Map { key, value, name } => elem(value).map(|v| Type::Map { key: key.clone(), value: Box::new(v), name: name.clone() }),
+            _ => None,
+        }
+    }
+    match ty {
+        Type::TypeVar(id) => record_bound(*id),
+        _ => elem(ty),
+    }
 }
 
 /// True when `id` is a type parameter of a generic function whose body is being checked.

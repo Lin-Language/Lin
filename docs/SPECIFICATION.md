@@ -943,6 +943,19 @@ when the value is the parameter, and the fresh record otherwise. Returning, stor
 parameter at the caller's type (`(a: {...}) => a`) shares it; only a flow into a slot of the declared type is a
 view and converts.
 
+The same holds for the elements of an array or the values of a map written with an inline record, at any depth of
+arrays and maps (`(xs: { "balance": Int32 }[])`, `(m: { String: { "balance": Int32 } })`,
+`(xss: { "balance": Int32 }[][])`): the elements are the caller's own records, so a write to one reaches the caller's
+record and an element returned from the function keeps the caller's type. Storing a record that is not of the
+caller's element type (`xs.push({ "balance": 1 })`, `xs[0] = { "balance": 1 }`) is a compile error, as for a single
+parameter. An element whose declared fields have a different type from the caller's (`Int8` for `Int32`) is not
+accepted, as for any array or map of a different element type.
+
+An array or map of inline records in any other position (`{ "balance": Int32 }[] | Null`, a field of an inline
+record) is not carried: the function is given a copy of each element whose layout differs from the caller's, so it
+may read them; a function that writes through such an element, or hands it to one that does, is a compile error
+naming the function, the element type and the caller's type, since the write would not reach the caller's record.
+
 A parameter annotated with a generic alias that resolves to an inline record (`(w: W<Int32>)`) keeps the caller's
 type the same way.
 

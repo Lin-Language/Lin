@@ -7,6 +7,10 @@ use crate::resolve::{error_type, any_val_type};
 use crate::typed_ir::*;
 use crate::types::Type;
 
+fn type_has_rigid_hidden(t: &Type) -> bool {
+    crate::compat::hidden_leaf_id(t).is_some_and(crate::compat::is_rigid_type_param)
+}
+
 /// Cost assigned to a non-numeric (or unknown) conversion in the overload numeric tie-break
 /// (ADR-014). Constant across candidates so non-numeric argument positions never drive the ranking —
 /// only numeric widenings (which get smaller, differentiated costs) decide a tie.
@@ -884,8 +888,8 @@ impl Checker {
                         // An argument for an inline record parameter is checked against the declared record,
                         // exactly as it would be against an ordinary record type; the hidden type parameter
                         // is bound from the argument's own type afterwards.
-                        let hidden_declared = crate::compat::record_bound_of(orig_param_ty)
-                            .filter(|_| !matches!(orig_param_ty, Type::TypeVar(id) if crate::compat::is_rigid_type_param(*id)));
+                        let hidden_declared = crate::compat::hidden_view(orig_param_ty)
+                            .filter(|_| !type_has_rigid_hidden(orig_param_ty));
                         let param_ty = hidden_declared.as_ref().unwrap_or(orig_param_ty);
                         // An array-literal argument must adopt the parameter's element
                         // representation rather than its own bottom-up inference. Pure
@@ -1460,12 +1464,12 @@ impl Checker {
                 // otherwise it is instantiated at exactly the declared fields (the argument is then
                 // converted like any value flowing into a closed record type).
                 for p in params.iter() {
-                    if let Type::TypeVar(id) = p {
+                    if let Some(id) = &crate::compat::hidden_leaf_id(p) {
                         if crate::compat::is_rigid_type_param(*id) { continue; }
                         if let Some(Type::Object { fields: bf, .. }) = crate::compat::record_bound(*id) {
                             let ok = match subs.get(id) {
                                 None => false,
-                                Some(t) => crate::compat::record_param_instance(*id, &self.expand_named_aliases(t), Some(&self.env)).is_some_and(|r| !matches!(&r, Type::Object { fields, .. } if *fields == bf) || matches!(self.expand_named_aliases(t), Type::Object { ref fields, sealed: true, .. } if *fields == bf)),
+                                Some(t) => crate::compat::record_param_instance(*id, &self.expand_named_aliases(t), Some(&self.env), !matches!(p, Type::TypeVar(_))).is_some_and(|r| !matches!(&r, Type::Object { fields, .. } if *fields == bf) || matches!(self.expand_named_aliases(t), Type::Object { ref fields, sealed: true, .. } if *fields == bf)),
                             };
                             if !ok {
                                 subs.insert(*id, Type::object_sealing(bf));
@@ -1699,7 +1703,7 @@ impl Checker {
                     });
                     let arg_ty = arg.ty();
                     let declared_param;
-                    let param_ty = match params.get(i).and_then(crate::compat::record_bound_of) {
+                    let param_ty = match params.get(i).filter(|p| matches!(p, Type::TypeVar(_))).and_then(crate::compat::hidden_view) {
                         Some(b) => {
                             declared_param = b;
                             &declared_param

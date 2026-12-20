@@ -362,6 +362,10 @@ impl<'a> Pass<'a> {
                 let name = if r.param.is_empty() { "the argument".to_string() } else { r.param.clone() };
                 let param = format!("`{}`", name);
                 let what = match &r.reason {
+                    RejectReason::WriteToCopy { path, declared: d, caller: c } => format!(
+                        "{} writes `{}{}` into an element that is a copy typed `{}` of the `{}` held by {}, so the write would not reach {}",
+                        callee, name, path, d, c, who, who
+                    ),
                     RejectReason::Write { path, declared: d, .. } => format!(
                         "{} writes `{}{}` as {}, which could store a value {} cannot hold",
                         callee, name, path, shown(d), who

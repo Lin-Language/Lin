@@ -503,3 +503,119 @@ fn test_inline_param_default_record_is_checked_against_the_declared_fields() {
     let src = "import { print } from \"std/io\"\nval f = (o: { \"b\": Float32 }, d: { \"b\": Float32 } = { \"b\": 1 }): Float32 => o[\"b\"] + d[\"b\"]\nval v: Float32 = 4.0\nprint(\"${f({ \"b\": v })}\")\n";
     assert_eq!(run(src), vec!["5.0"]);
 }
+
+#[test]
+fn test_inline_param_array_elements_are_the_callers_records() {
+    let src = r##"import { print } from "std/io"
+import { for, map, reduce } from "std/iter"
+type Acc = { "balance": Int32, "owner": String }
+val mk = (b: Int32, o: String): Acc => { "balance": b, "owner": o }
+val a1 = mk(1, "a")
+val a2 = mk(2, "b")
+val arr: Acc[] = [a1, a2]
+val bump = (xs: { "balance": Int32 }[]): Null =>
+  xs.for(x => x["balance"] = x["balance"] + 1)
+  return null
+bump(arr)
+print("${arr}")
+val first = (xs: { "balance": Int32 }[]) => xs[0]
+val f = first(arr)
+f["balance"] = 50
+print("${f["owner"]} ${a1}")
+val total = (xs: { "balance": Int32 }[]): Int32 => xs.map(x => x["balance"]).reduce(0, (a, b) => a + b)
+print("${total(arr)} ${total([{ "balance": 4 }, { "balance": 5 }])}")
+val dflt = (xs: { "balance": Int32 }[] = [{ "balance": 3 }]): Int32 => xs[0]["balance"]
+print("${dflt()} ${dflt(arr)}")
+arr.bump()
+print("${arr}")
+"##;
+    assert_eq!(
+        run(src),
+        vec![
+            r#"[{"balance": 2, "owner": "a"}, {"balance": 3, "owner": "b"}]"#,
+            r#"a {"balance": 50, "owner": "a"}"#,
+            "53 9",
+            "3 50",
+            r#"[{"balance": 51, "owner": "a"}, {"balance": 4, "owner": "b"}]"#,
+        ]
+    );
+}
+
+#[test]
+fn test_inline_param_nested_arrays_and_maps_are_the_callers_records() {
+    let src = r##"import { print } from "std/io"
+type Acc = { "balance": Int32, "owner": String }
+val a1: Acc = { "balance": 1, "owner": "a" }
+val a2: Acc = { "balance": 2, "owner": "b" }
+val nested = (xss: { "balance": Int32 }[][]): Null =>
+  xss[0][0]["balance"] = 77
+  return null
+val na: Acc[][] = [[a2]]
+nested(na)
+print("${a2}")
+val setm = (m: { String: { "balance": Int32 } }): Null =>
+  m["x"]["balance"] = 9
+  return null
+val mm: { String: Acc } = { "x": a1 }
+setm(mm)
+print("${a1}")
+val pick = (m: { String: { "balance": Int32 } }) => m["x"]
+val got = pick(mm)
+if got is Null then print("none") else print("${got["owner"]}")
+"##;
+    assert_eq!(run(src), vec![r#"{"balance": 77, "owner": "b"}"#, r#"{"balance": 9, "owner": "a"}"#, "a"]);
+}
+
+#[test]
+fn test_inline_param_array_refuses_a_record_that_is_not_the_callers() {
+    let push = run_expect_err(r##"import { push } from "std/array"
+type Acc = { "balance": Int32, "owner": String }
+val add = (xs: { "balance": Int32 }[]): Null =>
+  xs.push({ "balance": 1 })
+  return null
+val arr: Acc[] = []
+add(arr)
+"##);
+    assert!(push.contains("cannot store a new record where `xs` holds the caller's record"), "{push}");
+    let set = run_expect_err(r##"type Acc = { "balance": Int32, "owner": String }
+val set0 = (xs: { "balance": Int32 }[]): Null =>
+  xs[0] = { "balance": 1 }
+  return null
+val arr: Acc[] = [{ "balance": 2, "owner": "a" }]
+set0(arr)
+"##);
+    assert!(set.contains("a different record cannot be put in its place"), "{set}");
+    let map = run_expect_err(r##"type Acc = { "balance": Int32, "owner": String }
+val set0 = (m: { String: { "balance": Int32 } }): Null =>
+  m["a"] = { "balance": 1 }
+  return null
+val mm: { String: Acc } = { "a": { "balance": 2, "owner": "a" } }
+set0(mm)
+"##);
+    assert!(map.contains("a different record cannot be put in its place"), "{map}");
+}
+
+#[test]
+fn test_looser_record_array_view_refuses_a_write_that_would_reach_a_copy() {
+    let err = run_expect_err(r##"import { print } from "std/io"
+import { for } from "std/iter"
+type Acc = { "balance": Int32, "owner": String }
+val arr: Acc[] = [{ "balance": 100, "owner": "Ann" }]
+val bump = (xs: { "balance": Int32 }[] | Null): Null =>
+  if xs is Null then return null
+  xs.for(x => x["balance"] = x["balance"] + 1)
+  return null
+bump(arr)
+print("${arr}")
+"##);
+    assert!(err.contains("`arr` is a Acc[]") && err.contains("into an element that is a copy"), "{err}");
+    let read = run(r##"import { print } from "std/io"
+type Acc = { "balance": Int32, "owner": String }
+val arr: Acc[] = [{ "balance": 100, "owner": "Ann" }]
+val rd = (xs: { "balance": Int32 }[] | Null): Int32 =>
+  if xs is Null then return 0
+  return xs[0]["balance"]
+print("${rd(arr)}")
+"##);
+    assert_eq!(read, vec!["100"]);
+}

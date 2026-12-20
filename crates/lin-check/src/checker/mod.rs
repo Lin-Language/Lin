@@ -369,12 +369,16 @@ impl Checker {
             if mentions_name(ann) {
                 continue;
             }
-            let hidden = match ann {
+            let mut leaf = ann;
+            while let lin_parse::ast::TypeExpr::Array(inner, _) | lin_parse::ast::TypeExpr::IndexSig(_, inner, _) = leaf {
+                leaf = inner;
+            }
+            let hidden = match leaf {
                 lin_parse::ast::TypeExpr::Object(f, _) => !f.is_empty(),
                 lin_parse::ast::TypeExpr::Intersection(..) => true,
                 lin_parse::ast::TypeExpr::Generic(..) => {
                     let env = self.env.clone();
-                    matches!(self.resolve_type_with_number_in(ann, &env), Ok(Type::Object { sealed: false, ref fields, .. }) if !fields.is_empty())
+                    matches!(self.resolve_type_with_number_in(leaf, &env), Ok(Type::Object { sealed: false, ref fields, .. }) if !fields.is_empty())
                 }
                 _ => false,
             };
@@ -1464,11 +1468,17 @@ impl Checker {
                                 Some(t) if rec_tps.iter().any(|(i, _)| *i == pi) => {
                                     let tpn = &rec_tps.iter().find(|(i, _)| *i == pi).unwrap().1;
                                     let id = param_assign_copy.iter().find(|(n, _)| n == tpn).unwrap().1;
-                                    if let Ok(Type::Object { fields, .. }) = self.resolve_type_with_number_in(t, &env_for_resolve) {
-                                        crate::compat::set_record_bound(id, fields.clone());
-                                        self.own_record_bounds.push((id, fields));
+                                    match self.resolve_type_with_number_in(t, &env_for_resolve) {
+                                        Ok(resolved) => match crate::compat::hidden_leaf_fields(&resolved) {
+                                            Some(fields) => {
+                                                crate::compat::set_record_bound(id, fields.clone());
+                                                self.own_record_bounds.push((id, fields));
+                                                crate::compat::rewrap_hidden(&resolved, id)
+                                            }
+                                            None => Type::TypeVar(id),
+                                        },
+                                        Err(_) => Type::TypeVar(id),
                                     }
-                                    Type::TypeVar(id)
                                 }
                                 Some(t) => self
                                     .resolve_type_with_number_in(t, &env_for_resolve)

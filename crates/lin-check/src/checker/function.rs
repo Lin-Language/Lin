@@ -546,7 +546,14 @@ impl Checker {
                 let lit_ty = match sig_param {
                     _ if rec_tps.iter().any(|(pi, _)| *pi == i) => {
                         let tpn = &rec_tps.iter().find(|(pi, _)| *pi == i).unwrap().1;
-                        self.env.type_decls.get(tpn).map(|d| d.body.clone()).unwrap()
+                        let tv = self.env.type_decls.get(tpn).map(|d| d.body.clone()).unwrap();
+                        match (&tv, type_ann) {
+                            (Type::TypeVar(id), lin_parse::ast::TypeExpr::Array(..) | lin_parse::ast::TypeExpr::IndexSig(..)) => {
+                                let resolved = self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?;
+                                crate::compat::rewrap_hidden(&resolved, *id)
+                            }
+                            _ => tv,
+                        }
                     }
                     // A bare `Number` param under a numeric annotated param simply takes it.
                     Some(p) if Self::is_bare_number(type_ann) && p.is_numeric() => p.clone(),
@@ -607,7 +614,7 @@ impl Checker {
             let typed_default = match &param.default {
                 Some(default_expr) => {
                     let _pin = Self::default_pins_type_param(&ty, params, i).map(crate::compat::RigidSuspend::new);
-                    let declared = crate::compat::record_bound_of(&ty).unwrap_or_else(|| ty.clone());
+                    let declared = crate::compat::hidden_view(&ty).unwrap_or_else(|| ty.clone());
                     let typed = self.check_expr(default_expr, &declared)?;
                     seen_default = true;
                     Some(Box::new(typed))
@@ -1153,7 +1160,7 @@ impl Checker {
             let typed_default = match &param.default {
                 Some(default_expr) => {
                     let _pin = Self::default_pins_type_param(&ty, params, i).map(crate::compat::RigidSuspend::new);
-                    let declared = crate::compat::record_bound_of(&ty).unwrap_or_else(|| ty.clone());
+                    let declared = crate::compat::hidden_view(&ty).unwrap_or_else(|| ty.clone());
                     let typed = self.check_expr(default_expr, &declared)?;
                     seen_default = true;
                     Some(Box::new(typed))
