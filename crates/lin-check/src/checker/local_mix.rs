@@ -8,13 +8,34 @@ use lin_common::Diagnostic;
 use lin_parse::ast::{ArrayElement, Expr, Pattern, Stmt};
 use lin_parse::return_check::for_each_child;
 
-/// The values a local is given after its declaration, in the rest of its block: what is assigned to
-/// it, stored at an index of it, or passed beside it to a call that takes it first.
-fn mix_values(name: &str, e: &Expr, out: &mut Vec<Expr>) {
-    let is_local = |x: &Expr| matches!(x, Expr::Ident(n, _) if n == name);
+/// The locals bound to one of `names` by `stmts`, added to `names`.
+fn add_stmt_aliases(names: &mut Vec<String>, stmts: &[Stmt]) {
+    for s in stmts {
+        let (alias, value) = match s {
+            Stmt::Val { pattern: Pattern::Ident(a, _), value, .. } | Stmt::Var { name: a, value, .. } => (a, value),
+            _ => continue,
+        };
+        if matches!(value, Expr::Ident(n, _) if names.contains(n)) && !names.contains(alias) {
+            names.push(alias.clone());
+        }
+    }
+}
+
+/// The locals bound to one of `names` in the blocks inside `e`, added to `names`.
+fn add_aliases(names: &mut Vec<String>, e: &Expr) {
+    if let Expr::Block(stmts, ..) = e {
+        add_stmt_aliases(names, stmts);
+    }
+    for_each_child(e, &mut |c| add_aliases(names, c));
+}
+
+/// The values a local, or an alias of it, is given after its declaration, in the rest of its block:
+/// what is assigned to it, stored at an index of it, or passed beside it to a call that takes it first.
+fn mix_values(names: &[String], e: &Expr, out: &mut Vec<Expr>) {
+    let is_local = |x: &Expr| matches!(x, Expr::Ident(n, _) if names.contains(n));
     let record_like = |x: &&Expr| matches!(tail(x), Expr::Object(..) | Expr::Ident(..) | Expr::If { .. } | Expr::Match { .. } | Expr::Call { .. });
     match e {
-        Expr::Assign { target, value, .. } if target == name => out.push((**value).clone()),
+        Expr::Assign { target, value, .. } if names.contains(target) => out.push((**value).clone()),
         Expr::IndexAssign { object, value, .. } if is_local(object) => out.push((**value).clone()),
         Expr::Call { func, args, .. } if matches!(&**func, Expr::Ident(..)) && args.first().is_some_and(is_local) => {
             out.extend(args[1..].iter().filter(record_like).cloned())
@@ -22,7 +43,34 @@ fn mix_values(name: &str, e: &Expr, out: &mut Vec<Expr>) {
         Expr::DotCall { receiver, args, .. } if is_local(receiver) => out.extend(args.iter().flatten().filter(record_like).cloned()),
         _ => {}
     }
-    for_each_child(e, &mut |c| mix_values(name, c, out));
+    for_each_child(e, &mut |c| mix_values(names, c, out));
+}
+
+/// The values the rest of a block gives the local `name`, or one of its aliases.
+pub(super) fn mixes_of(name: &str, rest: &[Stmt], block_tail: &Expr) -> Vec<Expr> {
+        let rest_exprs: Vec<&Expr> = rest
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::Val { value, .. } | Stmt::Var { value, .. } | Stmt::Replace { value, .. } => Some(value),
+                Stmt::Expr(e) => Some(e),
+                _ => None,
+            })
+            .chain(std::iter::once(block_tail))
+            .collect();
+        let mut names = vec![name.to_string()];
+        let mut known = 0;
+        while known != names.len() {
+            known = names.len();
+            add_stmt_aliases(&mut names, rest);
+            for e in &rest_exprs {
+                add_aliases(&mut names, e);
+            }
+        }
+        let mut out = Vec::new();
+        for e in rest_exprs {
+            mix_values(&names, e, &mut out);
+        }
+    out
 }
 
 impl Checker {
@@ -38,16 +86,7 @@ impl Checker {
             Stmt::Val { pattern: Pattern::Ident(name, _), type_ann: None, value: Expr::Array(..), .. } => name,
             _ => return,
         };
-        let mut out = Vec::new();
-        for s in rest {
-            match s {
-                Stmt::Val { value, .. } | Stmt::Var { value, .. } | Stmt::Replace { value, .. } => mix_values(name, value, &mut out),
-                Stmt::Expr(e) => mix_values(name, e, &mut out),
-                _ => {}
-            }
-        }
-        mix_values(name, block_tail, &mut out);
-        self.local_mix = out;
+        self.local_mix = mixes_of(name, rest, block_tail);
     }
 
     /// The initialiser of an unannotated local. One that holds a hidden parameter's record and is later
@@ -93,42 +132,42 @@ impl Checker {
         }
     }
 
-    /// The type of a local that holds a hidden parameter's record (or an array of them) and is later
-    /// given the records `mix`: the join of the two, so the caller's record stays shared. `None` when
-    /// the local only ever holds the parameter's own records.
+    /// The type of a local that holds a hidden parameter's record (or an array of them) and is later given the records `mix`: the join of the two, so the caller's record stays shared.
+    /// `None` when the local only ever holds the parameter's own records.
     fn mixed_local_type(&self, value: &Expr, mix: &[Expr]) -> Option<Type> {
         if mix.is_empty() {
             return None;
         }
-        let ty = self.hidden_shape(value)?;
-        let (id, array) = match &ty {
-            Type::TypeVar(id) => (*id, false),
-            Type::Array(e) => match &**e {
-                Type::TypeVar(id) => (*id, true),
-                _ => return None,
-            },
-            _ => return None,
-        };
-        if !crate::compat::is_rigid_type_param(id) {
-            return None;
-        }
-        let Some(Type::Object { fields, .. }) = crate::compat::record_bound(id) else { return None };
-        let declared = Type::object_sealing(fields);
-        let mut members: Vec<Type> = Vec::new();
-        for e in mix {
-            self.mix_members(e, id, &declared, &mut members);
-        }
-        if members.is_empty() {
-            return None;
-        }
-        let mut all = vec![Type::TypeVar(id)];
-        for m in members {
-            if !all.contains(&m) {
-                all.push(m);
+        let joined = self.join_hidden(&self.hidden_shape(value)?, mix)?;
+        Some(joined)
+    }
+
+    fn join_hidden(&self, ty: &Type, mix: &[Expr]) -> Option<Type> {
+        match ty {
+            Type::TypeVar(id) => {
+                if !crate::compat::is_rigid_type_param(*id) {
+                    return None;
+                }
+                let Some(Type::Object { fields, .. }) = crate::compat::record_bound(*id) else { return None };
+                let declared = Type::object_sealing(fields);
+                let mut members: Vec<Type> = Vec::new();
+                for e in mix {
+                    self.mix_members(e, *id, &declared, &mut members);
+                }
+                if members.is_empty() {
+                    return None;
+                }
+                let mut all = vec![Type::TypeVar(*id)];
+                for m in members {
+                    if !all.contains(&m) {
+                        all.push(m);
+                    }
+                }
+                Some(Type::flatten_union(all))
             }
+            Type::Array(e) => self.join_hidden(e, mix).map(|j| Type::Array(Box::new(j))),
+            _ => None,
         }
-        let joined = Type::flatten_union(all);
-        Some(if array { Type::Array(Box::new(joined)) } else { joined })
     }
 
     fn mix_members(&self, e: &Expr, id: u32, declared: &Type, out: &mut Vec<Type>) {

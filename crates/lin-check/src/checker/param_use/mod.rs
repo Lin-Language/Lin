@@ -13,9 +13,10 @@
 mod scan;
 mod signature;
 
+use super::local_mix::mixes_of;
 use super::Checker;
 use crate::types::Type;
-use lin_parse::ast::{Expr, Param, Pattern, Stmt, TypeExpr};
+use lin_parse::ast::{ArrayElement, Expr, Param, Pattern, Stmt, TypeExpr};
 pub(in crate::checker) use scan::tail;
 use scan::{bound_names, each_returned, CallUse, Uses};
 use signature::{ast_data_names, signature_accepts, Accepts};
@@ -71,13 +72,19 @@ impl Checker {
     }
 
     /// The functions bound in `stmts` whose declared return type is the record of their first inline
-    /// record parameter and whose body returns nothing but that parameter.
+    /// record parameter, or an array of it, and whose body returns nothing but that parameter (or an
+    /// array literal, or a local one, holding only it).
     fn bound_record_returns(&mut self, stmts: &[Stmt]) -> HashSet<u32> {
         let mut out = HashSet::new();
         for stmt in stmts {
-            let Stmt::Val { value: Expr::Function { params, return_type: Some(rt @ TypeExpr::Object(..)), body, span, .. }, .. } = stmt else { continue };
+            let Stmt::Val { value: Expr::Function { params, return_type: Some(rt), body, span, .. }, .. } = stmt else { continue };
+            let (leaf, array) = match rt {
+                TypeExpr::Object(..) => (rt, false),
+                TypeExpr::Array(inner, _) if matches!(**inner, TypeExpr::Object(..)) => (&**inner, true),
+                _ => continue,
+            };
             let env = self.env.clone();
-            let Ok(ret) = self.resolve_type_with_number_in(rt, &env) else { continue };
+            let Ok(ret) = self.resolve_type_with_number_in(leaf, &env) else { continue };
             let hidden = self.record_param_names(params, &HashSet::new(), span.start);
             let first = hidden.iter().map(|(i, _)| *i).find(|i| {
                 matches!(params[*i].type_ann, Some(TypeExpr::Object(..))) && params[*i].type_ann.as_ref().and_then(|t| self.resolve_type_with_number_in(t, &env).ok()).as_ref() == Some(&ret)
@@ -85,13 +92,20 @@ impl Checker {
             let Some(Pattern::Ident(name, _)) = first.map(|i| &params[i].pattern) else { continue };
             let mut shadowed = HashSet::new();
             bound_names(body, &mut shadowed);
-            let mut only_param = !shadowed.contains(name);
+            let only_param = |e: &Expr| matches!(e, Expr::Ident(n, _) if n == name);
+            let holds_only_param = |e: &Expr| matches!(e, Expr::Array(elems, ..) if elems.iter().all(|el| matches!(el, ArrayElement::Expr(x) if only_param(x))));
+            let mut ok = !shadowed.contains(name);
             let mut any = false;
             each_returned(body, true, &mut |v| {
                 any = true;
-                only_param &= matches!(v, Expr::Ident(n, _) if n == name);
+                ok &= match v {
+                    _ if !array => only_param(v),
+                    _ if holds_only_param(v) => true,
+                    Expr::Ident(local, _) => local_holds_only(body, local, &holds_only_param),
+                    _ => false,
+                };
             });
-            if only_param && any {
+            if ok && any {
                 out.insert(span.start);
             }
         }
@@ -216,4 +230,13 @@ impl Checker {
             }
         }
     }
+}
+
+/// True when `local` is a `val` of the body's own block whose array literal holds only the parameter
+/// and which is never given anything else.
+fn local_holds_only(body: &Expr, local: &str, holds_only_param: &dyn Fn(&Expr) -> bool) -> bool {
+    let Expr::Block(stmts, tail_expr, ..) = body else { return false };
+    let Some(i) = stmts.iter().position(|s| matches!(s, Stmt::Val { pattern: Pattern::Ident(n, _), .. } if n == local)) else { return false };
+    let Stmt::Val { value, .. } = &stmts[i] else { return false };
+    holds_only_param(value) && mixes_of(local, &stmts[i + 1..], tail_expr).is_empty()
 }

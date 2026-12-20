@@ -737,3 +737,51 @@ print("${c0["v"]}")
 "##;
     assert_eq!(run(src), vec!["5 x", "6 x", "6 99", "6"]);
 }
+
+#[test]
+fn test_inline_param_local_array_returned_under_its_declared_type_shares_the_callers_record() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+type Base = { "v": Int32 }
+type Acc = { "v": Int32, "id": Int32 }
+val wrap = (p: { "v": Int32 }): { "v": Int32 }[] =>
+  val l = [p]
+  return l
+val wrapMixed = (p: { "v": Int32 }): { "v": Int32 }[] =>
+  val l = [p]
+  push(l, { "v": 9 })
+  return l
+val b: Base = { "v": 1 }
+val w: Acc = { "v": 1, "id": 5 }
+val rb = wrap(b)
+rb[0]["v"] = 77
+val rw = wrap(w)
+rw[0]["v"] = 78
+print("${b["v"]} ${w["v"]} ${rw[0]["id"]}")
+val m = wrapMixed(b)
+m[0]["v"] = 5
+print("${b["v"]} ${m[1]["v"]}")
+"##;
+    assert_eq!(run(src), vec!["77 78 5", "5 9"]);
+}
+
+#[test]
+fn test_inline_param_second_alias_of_a_local_array_may_store_a_record_of_its_own() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+type Base = { "v": Int32 }
+type Acc = { "v": Int32, "id": Int32 }
+val f = (p: { "v": Int32 }) =>
+  val l = [p]
+  val l2 = l
+  push(l2, { "v": 9 })
+  l[0]["v"] = 50
+  return l
+val b: Base = { "v": 1 }
+val w: Acc = { "v": 1, "id": 5 }
+val rb = f(b)
+val rw = f(w)
+print("${b["v"]} ${w["v"]} ${rb[1]["v"]} ${rw[1]["v"]}")
+"##;
+    assert_eq!(run(src), vec!["50 50 9 9"]);
+}
