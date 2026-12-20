@@ -1068,6 +1068,8 @@ fn collect_import_names(module: &lin_parse::ast::Module) -> Vec<(String, String,
 }
 
 fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
+    lin_check::compat::clear_record_bounds();
+    lin_check::compat::set_display_record_bounds(true);
     let mut lexer = lin_lex::Lexer::new(source, 0);
     let tokens = lexer.tokenize();
     let mut parser = lin_parse::Parser::new(tokens).with_source(source);
@@ -9670,6 +9672,26 @@ export val thingCount = 7
         // The hint anchors at the end of the identifier `a` (line 0).
         assert_eq!(hints[0].position.line, 0);
         assert_eq!(hints[0].position.character, "val a".len() as u32);
+    }
+
+    /// A function with an inline record parameter keeps the declared record in editor output: the hidden
+    /// type parameter that carries the caller's record never shows as a letter.
+    #[test]
+    fn inlay_hints_never_show_the_hidden_record_parameter() {
+        let src = "val ident = (a: { \"balance\": Int32 }) => a\nval alias = ident\n";
+        let analysis = analyse(src, None);
+        let hints = inlay_hints(src, &analysis, true, true);
+        let labels: Vec<String> = hints
+            .iter()
+            .filter_map(|h| match &h.label {
+                InlayHintLabel::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!labels.is_empty(), "expected a hint for `alias`");
+        for l in &labels {
+            assert!(l.contains("balance") && !l.contains('T') && !l.contains("?T"), "{labels:?}");
+        }
     }
 
     /// Nested `val` bindings inside a function body also get inferred-type hints.

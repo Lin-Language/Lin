@@ -199,6 +199,76 @@ pub(crate) fn sum_field_read_applies(object: &TypedExpr, name: &str, builder: &F
     matches!(&sum_ty, Type::Union(vs) if vs.iter().any(|v| matches!(v, Type::Object { fields, .. } if fields.contains_key(name))))
 }
 
+/// Reads the discriminant field of a `*SumNode` receiver (`r["type"]` on an un-narrowed sum) as the string
+/// literal of the variant its tag names, so no node is materialised. Not for nullable receivers.
+pub(crate) fn try_lower_sum_disc_read(
+    object: &TypedExpr,
+    name: &str,
+    result_type: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    let recv = sum_field_read_receiver(object, builder, ctx)?;
+    let recv_ty = recv.ty();
+    if is_nullable_sum(&recv_ty) || !crate::repr::sum_type_eligible(&recv_ty) {
+        return None;
+    }
+    let sum_ty = Type::sum_canon(&recv_ty);
+    let disc_key = crate::repr::sum_type_discriminant_of(&sum_ty)?;
+    if disc_key != name {
+        return None;
+    }
+    let Type::Union(variants) = &sum_ty else { return None };
+    let discs: Option<Vec<String>> = variants
+        .iter()
+        .map(|v| match v {
+            Type::Object { fields, .. } => match fields.get(&disc_key) {
+                Some(Type::StrLit(d)) => Some(d.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let discs = discs.filter(|d| d.len() >= 2)?;
+
+    let recv_t = lower_expr(&recv, builder, ctx);
+    let phys = builder.temp_types.get(&recv_t).cloned().unwrap_or_else(|| recv_ty.clone());
+    let node = if crate::repr::sum_type_eligible(&phys) {
+        recv_t
+    } else {
+        let d = builder.alloc_temp(recv_ty.clone());
+        builder.emit(Instruction::Coerce { dst: d, src: recv_t, from_ty: phys, to_ty: recv_ty.clone() });
+        d
+    };
+    let result_dst = builder.alloc_temp(result_type.clone());
+    let merge_bb = builder.alloc_block("sfd_merge");
+    let mut incomings: Vec<(Temp, BlockId)> = Vec::new();
+    let n = discs.len();
+    for (i, disc) in discs.iter().enumerate() {
+        let next_bb = if i + 1 == n {
+            None
+        } else {
+            let cond = builder.alloc_temp(Type::Bool);
+            builder.emit(Instruction::SumTagEq { dst: cond, val: node, sum_ty: sum_ty.clone(), disc_value: disc.clone() });
+            let hit_bb = builder.alloc_block("sfd_hit");
+            let next = builder.alloc_block("sfd_next");
+            builder.terminate(Terminator::CondJump { cond, then_block: hit_bb, else_block: next });
+            builder.switch_to(hit_bb);
+            Some(next)
+        };
+        let c = builder.const_temp(Const::Str(disc.clone()));
+        let out = coerce_to_slot_type(c, &Type::Str, result_type, builder);
+        incomings.push((out, builder.current_block));
+        builder.terminate(Terminator::Jump(merge_bb));
+        if let Some(next) = next_bb {
+            builder.switch_to(next);
+        }
+    }
+    builder.switch_to(merge_bb);
+    builder.emit(Instruction::Phi { dst: result_dst, ty: result_type.clone(), incomings });
+    Some(result_dst)
+}
+
 /// PERFORMANCE.md § Nullable record fields in sums (issue #87 stage 3): read `object["name"]` straight off a `*SumNode` receiver that the
 /// borrowed narrowed-slot fast path does not serve — an un-narrowed sum or `S | Null` value (a
 /// param, a call result, a map read), a sub-union-narrowed local, or a narrowed top-level `val`
@@ -2294,6 +2364,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 if let Some(t) = try_lower_sum_field_read(object, name, result_type, builder, ctx) {
                     return t;
                 }
+                if let Some(t) = try_lower_sum_disc_read(object, name, result_type, builder, ctx) {
+                    return t;
+                }
             }
             // NULLABLE SEALED RECORD + string-literal key: `(T | Null)["field"]`.
             //
@@ -2900,7 +2973,17 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             dst
         }
 
-        TypedExpr::IndexSet { object, key, value, obj_ty, .. } => {
+        TypedExpr::IndexSet { object, key, value, obj_ty, span } => {
+            // A write into a nested record the body reads at its declared type, while the caller stores it at a
+            // wider layout, goes to the stored record itself: reading it at the declared type would write a copy.
+            if let (TypedExpr::Coerce { expr: place, from, to, .. }, TypedExpr::StringLit(name, _, _)) = (object.as_ref(), key.as_ref()) {
+                let reads_a_place = matches!(place.as_ref(), TypedExpr::Index { .. } | TypedExpr::FieldGet { .. });
+                let same_slot = Type::sealed_fields(from).zip(Type::sealed_fields(to)).is_some_and(|(sf, df)| sf.get(name.as_str()).is_some() && sf.get(name.as_str()) == df.get(name.as_str()));
+                if reads_a_place && same_slot {
+                    let rewritten = TypedExpr::IndexSet { object: place.clone(), key: key.clone(), value: value.clone(), obj_ty: from.clone(), span: *span };
+                    return lower_expr(&rewritten, builder, ctx);
+                }
+            }
             // #154: storing a fresh scalar array literal into an `AnyVal[]` / `{ String: AnyVal }`
             // slot builds it tagged.
             let slot_is_anyval = match obj_ty {

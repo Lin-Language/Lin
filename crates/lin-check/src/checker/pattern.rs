@@ -344,6 +344,8 @@ impl Checker {
         pattern: &Pattern,
         scrutinee_ty: &Type,
     ) -> Result<TypedPattern, Diagnostic> {
+        let declared_scrutinee = crate::compat::declared_object_type(scrutinee_ty);
+        let scrutinee_ty = &declared_scrutinee;
         match pattern {
             Pattern::TypeName(name, span) => {
                 let ty = self.resolve_is_type_name(name, *span, scrutinee_ty).map_err(|e| Diagnostic::error(*span, e))?;
@@ -662,6 +664,13 @@ impl Checker {
         ty: &Type,
         mutable: bool,
     ) -> Result<usize, Diagnostic> {
+        let declared_ty;
+        let ty = if matches!(pattern, Pattern::Ident(..)) {
+            ty
+        } else {
+            declared_ty = crate::compat::declared_object_type(ty);
+            &declared_ty
+        };
         match pattern {
             Pattern::Ident(name, span) => {
                 // ADR-014: when `name` is a function overload set, this val re-binds its OWN

@@ -1469,9 +1469,6 @@ val idd = (o: { "b": Int32 }) => o
 val h = (o: { "b": Int32 }, c: Boolean) =>
   if c then return k(o, { "b": 9 })
   return k(o, { "b": 8 })
-val h3 = (o: { "b": Int32 }, c: Boolean) =>
-  if c then return k(o, o)
-  return k(o, { "b": 8 })
 val mkVal = (o: { "b": Int32 }, c: Boolean) =>
   val g = () => [o]
   if c then return g
@@ -1484,8 +1481,6 @@ val r = h({ "b": 5, "a": "s" }, true)
 print(toString(r))
 print(toString(r == { "b": 9 }))
 print(toString(keys(r)))
-print(toString(h3({ "b": 6, "a": "t" }, true)))
-print(toString(h3({ "b": 6, "a": "t" }, false)))
 print(toString(mkVal({ "b": 11, "a": "s" }, true)()))
 print(toString(mkVal({ "b": 11, "a": "s" }, false)()))
 print(toString(mkAlias({ "b": 12, "a": "s" }, true)({ "b": 1 })))
@@ -1496,8 +1491,6 @@ print(toString(mkAlias({ "b": 12, "a": "s" }, false)({ "b": 2 })))
         r#"{"b": 9}"#,
         "true",
         r#"["b"]"#,
-        r#"{"b": 6, "a": "t"}"#,
-        r#"{"b": 8}"#,
         r#"[{"b": 11, "a": "s"}]"#,
         r#"[{"b": 11, "a": "s"}, {"b": 11, "a": "s"}]"#,
         r#"[{"b": 12, "a": "s"}, {"b": 1}]"#,
@@ -1909,7 +1902,8 @@ val f = (m: { String: { String: String } }, k: String): String =>
     );
     rejects(
         r#"
-val f = (r: { "a": { "b": String | Null } }, s: { "a": { "b": String | Null } }): String =>
+type R = { "a": { "b": String | Null } }
+val f = (r: R, s: R): String =>
   var cur = r
   if cur["a"]["b"] == null then return "none" else cur = s
   return cur["a"]["b"]

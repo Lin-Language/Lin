@@ -1991,7 +1991,10 @@ impl fmt::Display for Type {
             // they render as `?T<id>` so the LSP's `clean_type_string` can assign distinct positional
             // names (`T`/`U`/…) while deduping repeats of the same var.
             Type::TypeVar(id) if *id == u32::MAX => write!(f, "AnyVal"),
-            Type::TypeVar(id) => write!(f, "?T{}", id),
+            Type::TypeVar(id) => match crate::compat::display_bound(*id) {
+                Some(bound) => write!(f, "{}", bound),
+                None => write!(f, "?T{}", id),
+            },
             Type::Never => write!(f, "Never"),
             Type::Named(name) => write!(f, "{}", Type::decl_display_name(name)),
         }

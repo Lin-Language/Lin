@@ -455,11 +455,17 @@ pub(crate) fn apply_type_subs(ty: &Type, subs: &std::collections::HashMap<u32, T
         // unsubstituted even when `subs` binds it — so the call result stays
         // `{ value: ?U } | …` and an index of it degrades to `?U | Null`. Substitute
         // through the fields, preserving the sealed marker and alias name.
-        Type::Object { fields, sealed, name } => Type::Object {
-            fields: fields.iter().map(|(k, v)| (k.clone(), apply_type_subs(v, subs))).collect(),
-            sealed: *sealed,
-            name: name.clone(),
-        },
+        Type::Object { fields, sealed, name } => {
+            let substituted: indexmap::IndexMap<String, Type> =
+                fields.iter().map(|(k, v)| (k.clone(), apply_type_subs(v, subs))).collect();
+            // A literal left unsealed because a field was a hidden record parameter is the packed
+            // record once the parameter has its instance (mirrors `monomorphize::subst_type`).
+            if !*sealed && name.is_none() && fields.values().any(|f| crate::compat::record_bound_of(f).is_some()) {
+                Type::object_sealing(substituted)
+            } else {
+                Type::Object { fields: substituted, sealed: *sealed, name: name.clone() }
+            }
+        }
         Type::FixedArray(elems) => {
             Type::FixedArray(elems.iter().map(|t| apply_type_subs(t, subs)).collect())
         }
@@ -838,6 +844,57 @@ mod tests {
 }
 
 impl crate::Checker {
+    /// A generic call that binds one type parameter from both a hidden record parameter and a fresh
+    /// record (`a.push({ "b": 1 })` where `a` holds the parameter): the fresh record cannot take the
+    /// parameter's place, since the caller's record may have more fields than the declared ones.
+    pub(crate) fn hidden_param_join_conflict(
+        params: &[Type],
+        typed_args: &[crate::typed_ir::TypedExpr],
+        args: &[lin_parse::ast::Expr],
+    ) -> Option<Diagnostic> {
+        fn slot<'a>(param: &Type, arg: &'a Type) -> Option<(u32, &'a Type)> {
+            match (param, arg) {
+                (Type::TypeVar(t), a) => Some((*t, a)),
+                (Type::Array(p), Type::Array(a)) => slot(p, a),
+                _ => None,
+            }
+        }
+        let hidden = |t: &Type| crate::compat::record_bound_of(t).is_some();
+        for (i, (pi, ai)) in params.iter().zip(typed_args.iter()).enumerate() {
+            let aty = ai.ty();
+            if !matches!(pi, Type::Array(_)) {
+                continue;
+            }
+            let Some((t, ei)) = slot(pi, &aty) else { continue };
+            if !hidden(ei) || crate::compat::record_bound(t).is_some() {
+                continue;
+            }
+            for (j, (pj, aj)) in params.iter().zip(typed_args.iter()).enumerate() {
+                if i == j {
+                    continue;
+                }
+                let aty_j = aj.ty();
+                if !matches!(pj, Type::TypeVar(_)) {
+                    continue;
+                }
+                let Some((tj, ej)) = slot(pj, &aty_j) else { continue };
+                if tj == t && matches!(ej, Type::Object { .. }) {
+                    let declared = crate::compat::record_bound_of(ei).unwrap_or_else(|| ei.clone());
+                    return Some(
+                        Diagnostic::error(
+                            args[j].span(),
+                            format!("cannot store a new record where {} holds the caller's record", declared_holder(&args[i])),
+                        )
+                        .with_help(format!(
+                            "the caller's record may have more fields than {declared}; keep the parameter's record apart from the new one, or copy the fields you need into a new record first"
+                        )),
+                    );
+                }
+            }
+        }
+        None
+    }
+
     /// A bare generic function used as a value where nothing fixes the function type it is used at (an
     /// element of an array literal or a branch of an `if` that is itself inferred, with no annotation or
     /// parameter type around it). `lin build` would have no concrete type to instantiate it at, so report
@@ -851,6 +908,10 @@ impl crate::Checker {
             && matches!(self.env.lookup(name).map(|i| &i.ty), Some(t @ Type::Function { .. }) if mentions_quantified_tv(t));
         if !self.generic_fn_params.contains_key(name) && !imported_generic {
             return Ok(());
+        }
+        if let Some(Type::Function { params, .. }) = self.env.lookup(name).map(|i| &i.ty) {
+            let all_rec = params.iter().all(|p| !super::expr::type_mentions_generic_tv(p) || matches!(p, Type::TypeVar(id) if crate::compat::record_bound(*id).is_some()));
+            if all_rec { return Ok(()); }
         }
         match self.env.lookup(name).map(|i| &i.ty) {
             Some(Type::Function { .. }) => Err(Diagnostic::error(
@@ -969,5 +1030,12 @@ pub(crate) fn collect_module_assignments(stmts: &[lin_parse::ast::Stmt], out: &m
             Stmt::Expr(e) => collect_assignments(e, out),
             _ => {}
         }
+    }
+}
+
+fn declared_holder(e: &lin_parse::ast::Expr) -> String {
+    match e {
+        lin_parse::ast::Expr::Ident(n, _) => format!("`{n}`"),
+        _ => "the receiver".to_string(),
     }
 }

@@ -168,6 +168,10 @@ fn compat_inner(
         // a non-rigid type variable (an inference var, or a callee's leftover parameter); and only
         // `T` (or such a variable, or `Never`) flows into it. Kept ahead of the opaque/`Shared`/
         // `Promise` arms so none of them decides first.
+        (Type::TypeVar(id), target) if is_rigid_type_param(*id) && record_bound(*id).is_some() && !rigid_admits(target, *id) => {
+            let b = record_bound(*id).unwrap();
+            compat_impl(&b, target, env, lenient_json, depth, exact_literal)
+        }
         (Type::TypeVar(id), target) if is_rigid_type_param(*id) => rigid_admits(target, *id),
         (value, Type::TypeVar(id)) if is_rigid_type_param(*id) => fits_rigid(value, *id, lenient_json),
 
@@ -1517,13 +1521,14 @@ impl RigidTypeParams {
         TYPE_PARAM_NAMES.with(|n| {
             let mut n = n.borrow_mut();
             for (id, name) in ids {
-                n.insert(*id, name.clone());
+                let shown = record_bound(*id).map(|b| b.to_string()).unwrap_or_else(|| name.clone());
+                n.insert(*id, shown);
             }
         });
         let mark = RIGID_TYPE_PARAMS.with(|r| {
             let mut r = r.borrow_mut();
             let mark = r.len();
-            r.extend_from_slice(ids);
+            r.extend(ids.iter().map(|(id, name)| (*id, record_bound(*id).map(|b| b.to_string()).unwrap_or_else(|| name.clone()))));
             mark
         });
         RigidTypeParams { mark }
@@ -1534,6 +1539,122 @@ impl Drop for RigidTypeParams {
     fn drop(&mut self) {
         RIGID_TYPE_PARAMS.with(|r| r.borrow_mut().truncate(self.mark));
     }
+}
+
+thread_local! {
+    static RECORD_BOUNDS: std::cell::RefCell<std::collections::HashMap<u32, indexmap::IndexMap<String, Type>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+pub(crate) fn clear_record_bound(id: u32) {
+    RECORD_BOUNDS.with(|b| { b.borrow_mut().remove(&id); });
+}
+
+/// Forget every registered bound (a fresh analysis starts from none).
+pub fn clear_record_bounds() {
+    RECORD_BOUNDS.with(|b| b.borrow_mut().clear());
+}
+
+/// Re-register the bounds a cached module recorded (`TypedModule.record_bounds`).
+pub fn restore_record_bounds(entries: &[(u32, indexmap::IndexMap<String, Type>)]) {
+    RECORD_BOUNDS.with(|b| {
+        let mut b = b.borrow_mut();
+        for (id, f) in entries { b.insert(*id, f.clone()); }
+    });
+}
+
+pub(crate) fn set_record_bound(id: u32, fields: indexmap::IndexMap<String, Type>) {
+    RECORD_BOUNDS.with(|b| { b.borrow_mut().insert(id, fields); });
+}
+
+thread_local! {
+    static DISPLAY_RECORD_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While set on this thread, a hidden record-bounded type parameter prints as its declared record
+/// instead of `?T<id>`, so editor output never names a parameter the user did not write.
+pub fn set_display_record_bounds(on: bool) {
+    DISPLAY_RECORD_BOUNDS.with(|c| c.set(on));
+}
+
+/// The declared record to print for `id` while [`set_display_record_bounds`] is on.
+pub fn display_bound(id: u32) -> Option<Type> {
+    if DISPLAY_RECORD_BOUNDS.with(|c| c.get()) { record_bound(id) } else { None }
+}
+
+/// The declared fields of a hidden record-bounded type parameter, as an open record type.
+pub fn record_bound(id: u32) -> Option<Type> {
+    RECORD_BOUNDS.with(|b| b.borrow().get(&id).map(|f| Type::Object { fields: f.clone(), sealed: false, name: None }))
+}
+
+/// the type a hidden record-bounded parameter `id` takes for an argument of type `cand`:
+/// `cand` itself when it is a packed record with every declared field at the identical type (or
+/// another such parameter), otherwise exactly the declared fields. `None` when `id` has no bound.
+pub fn record_param_instance(id: u32, cand: &Type, env: Option<&TypeEnv>) -> Option<Type> {
+    let Some(Type::Object { fields: bf, .. }) = record_bound(id) else { return None };
+    let expanded = match (cand, env) {
+        (Type::Named(n), Some(env)) => env.lookup_type(n).filter(|d| d.params.is_empty()).map(|d| d.body.clone()).unwrap_or_else(|| cand.clone()),
+        _ => cand.clone(),
+    };
+    let same = |a: &Type, b: &Type| format!("{:?}", a.erase_lambda_sets()) == format!("{:?}", b.erase_lambda_sets());
+    let fits = |u: &Type, t: &Type| same(u, t) || with_view_allowance(ViewAllowance::Nested, || is_compatible_env(u, t, env, false, &mut 0));
+    let ok = match &expanded {
+        Type::Object { fields: af, sealed: true, .. } => bf.iter().all(|(k, t)| af.get(k).is_some_and(|u| fits(u, t))),
+        Type::Union(ms) => ms.iter().all(|m| matches!(m, Type::Object { fields: af, .. } if bf.iter().all(|(k, t)| af.get(k).is_some_and(|u| fits(u, t))))),
+        Type::TypeVar(v) => match record_bound(*v) {
+            Some(Type::Object { fields: af, .. }) => bf.iter().all(|(k, t)| af.get(k).is_some_and(|u| same(u, t))),
+            _ => false,
+        },
+        _ => false,
+    };
+    Some(if ok { cand.clone() } else { Type::object_sealing(bf) })
+}
+
+/// `ty` with every hidden record parameter of a function type replaced by the record it declares:
+/// the type the function has to a reader of the source (diagnostics, overload ranking, hover).
+pub fn declared_view(ty: &Type) -> Type {
+    match ty {
+        Type::Function { params, ret, required, lset, opaque } if params.iter().any(|p| record_bound_of(p).is_some()) => Type::Function {
+            params: params.iter().map(|p| record_bound_of(p).unwrap_or_else(|| p.clone())).collect(),
+            ret: ret.clone(),
+            required: *required,
+            lset: lset.clone(),
+            opaque: *opaque,
+        },
+        _ => ty.clone(),
+    }
+}
+
+/// `ty` with every hidden record parameter at its top level, or among the members of a top-level
+/// union, replaced by the record it declares: what an index, field read or write sees.
+pub fn declared_object_type(ty: &Type) -> Type {
+    match ty {
+        Type::TypeVar(id) => record_bound(*id).unwrap_or_else(|| ty.clone()),
+        Type::Union(ms) if ms.iter().any(|m| record_bound_of(m).is_some()) => {
+            Type::Union(ms.iter().map(|m| record_bound_of(m).unwrap_or_else(|| m.clone())).collect())
+        }
+        _ => ty.clone(),
+    }
+}
+
+/// True when `ty` holds a hidden record parameter joined with another record, at any depth of a
+/// container: a value of such a type would be a copy of the caller's record, not the record itself.
+pub fn mentions_hidden_join(ty: &Type) -> bool {
+    match ty {
+        Type::Union(ms) => {
+            let non_null = ms.iter().filter(|m| !matches!(m, Type::Null)).count();
+            (non_null >= 2 && ms.iter().any(|m| record_bound_of(m).is_some())) || ms.iter().any(mentions_hidden_join)
+        }
+        Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Promise(t) => mentions_hidden_join(t),
+        Type::FixedArray(ts) => ts.iter().any(mentions_hidden_join),
+        Type::Map { value, .. } => mentions_hidden_join(value),
+        Type::Object { fields, .. } => fields.values().any(mentions_hidden_join),
+        _ => false,
+    }
+}
+
+pub fn record_bound_of(ty: &Type) -> Option<Type> {
+    match ty { Type::TypeVar(id) => record_bound(*id), _ => None }
 }
 
 /// True when `id` is a type parameter of a generic function whose body is being checked.

@@ -1,0 +1,505 @@
+//! An inline record parameter keeps the caller's record type (a hidden generic parameter bounded by the declared
+//! fields): results keep their extra fields, writes reach the caller's record, and a function used as a value takes
+//! exactly its declared fields.
+
+#[allow(unused_imports)]
+use super::*;
+
+fn bud_program(n: usize) -> (String, Vec<String>) {
+    let mut src = String::from("import { print } from \"std/io\"\nval bump = (r: { \"s\": Int32 }): Int32 =>\n  r[\"s\"] = r[\"s\"] + 1\n  return r[\"s\"]\n");
+    let mut want = Vec::new();
+    for i in 0..n {
+        src.push_str(&format!("type L{i} = {{ \"s\": Int32, \"f{i}\": Int32 }}\nval v{i}: L{i} = {{ \"s\": {i}, \"f{i}\": 1 }}\nbump(v{i})\nprint(v{i}[\"s\"])\n"));
+        want.push((i + 1).to_string());
+    }
+    (src, want)
+}
+
+#[test]
+fn test_inline_param_result_keeps_the_callers_record_type() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, filter, reduce } from "std/iter"
+import { async, await } from "std/async"
+type Acc = { "balance": Int32, "owner": String }
+type Base = { "balance": Int32 }
+val ident = (a: { "balance": Int32 }) => a
+val acc: Acc = { "balance": 5, "owner": "ann" }
+print(ident(acc)["owner"])
+val accs: Acc[] = [{ "balance": 1, "owner": "a" }, { "balance": 2, "owner": "b" }]
+print(toString(accs.map(ident)[1]["owner"]))
+print(toString(accs.map(e => ident(e))[0]["owner"]))
+print(toString(accs.filter(a => a["balance"] > 1)[0]["owner"]))
+val sum = (t: Int32, a: { "balance": Int32 }) => t + a["balance"]
+print(toString(accs.reduce(0, sum)))
+val dflt = (a: { "balance": Int32 }, k: Int32 = 3) => a["balance"] + k
+print(toString(dflt(acc)))
+val down = (a: { "balance": Int32 }, n: Int32) =>
+  if n == 0 then return a
+  return down(a, n - 1)
+print(down(acc, 3)["owner"])
+val withB = (a: Base & { "tag": String }) => a
+val ab = { "balance": 1, "tag": "t", "extra": true }
+print(toString(withB(ab)["extra"]))
+val bump = (a: { "balance": Int32 }) =>
+  a["balance"] = a["balance"] + 1
+  return a
+val p = async(() =>
+  val loc: Acc = { "balance": 9, "owner": "z" }
+  return bump(loc)["owner"]
+)
+print(toString(await(p)))
+"##;
+    let want = vec!["ann", "b", "a", "b", "3", "8", "ann", "true", "z"];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+}
+
+#[test]
+fn test_inline_param_overloads_rank_by_the_declared_fields() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+val name = (a: { "balance": Int32 }) => "balance ${a["balance"]}"
+val name = (a: { "owner": String }) => "owner ${a["owner"]}"
+val name = (a: { "owner": String, "balance": Int32 }) => "both ${a["owner"]}"
+print(name({ "balance": 1, "x": true }))
+print(name({ "owner": "o", "x": true }))
+print(name({ "owner": "o", "balance": 2, "x": true }))
+"##;
+    assert_eq!(run(src), vec!["balance 1", "owner o", "both o"]);
+}
+
+#[test]
+fn test_inline_param_function_values_take_exactly_the_declared_fields() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+type Acc = { "balance": Int32, "owner": String }
+type Wide = { "balance": Int32, "owner": String, "extra": Int32 }
+val bump = (a: { "balance": Int32 }) =>
+  a["balance"] = a["balance"] + 1
+  return a
+val acc: Acc = { "balance": 5, "owner": "ann" }
+val wide: Wide = { "balance": 7, "owner": "w", "extra": 1 }
+type H = { "run": ({ "balance": Int32 }) => { "balance": Int32 } }
+val hs: H[] = [{ "run": bump }]
+val ex: { "balance": Int32 } = { "balance": 1 }
+hs[0]["run"](ex)
+print(toString(ex["balance"]))
+hs[0]["run"](wide)
+print(toString(wide["balance"]))
+hs[0]["run"](acc)
+print(toString(acc["balance"]))
+val f: ({ "balance": Int32 }) => Int32 = (a) => a["balance"] * 2
+print(toString(f(wide)))
+"##;
+    let want = vec!["2", "7", "5", "14"];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+}
+
+#[test]
+fn test_inline_param_looser_declared_field_is_read_through_a_conversion() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+type Acc = { "balance": Int32, "owner": String }
+val loose = (a: { "balance": Int32 | String }) => toString(a["balance"])
+val acc: Acc = { "balance": 5, "owner": "ann" }
+print(loose(acc))
+"##;
+    assert_eq!(run(src), vec!["5"]);
+    let err = run_expect_err(r##"import { print } from "std/io"
+type Acc = { "balance": Int32, "owner": String }
+val set = (a: { "balance": Int32 | String }) =>
+  a["balance"] = "text"
+  return null
+val acc: Acc = { "balance": 5, "owner": "ann" }
+set(acc)
+"##);
+    assert!(err.contains("writes a[\"balance\"] as"), "{err}");
+    assert!(!err.contains("$rec"), "{err}");
+}
+
+#[test]
+fn test_inline_param_union_argument_instantiates_at_the_union() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+val common = (a: { "balance": Int32 }) => a["balance"]
+type Sh = { "kind": "c", "balance": Int32, "r": Int32 } | { "kind": "s", "balance": Int32, "w": Int32 }
+val u: Sh = { "kind": "c", "balance": 4, "r": 1 }
+print(toString(common(u)))
+val lst: Sh[] = [{ "kind": "c", "balance": 4, "r": 1 }, { "kind": "s", "balance": 6, "w": 1 }]
+var tot = 0
+range(0, 2).for(i => tot = tot + common(lst[i]))
+print(toString(tot))
+val kind = (r: { "kind": String }): Boolean => r["kind"] == "c"
+var cs = 0
+range(0, 2).for(i => cs = cs + (if kind(lst[i]) then 1 else 0))
+print(toString(cs))
+"##;
+    let want = vec!["4", "10", "1"];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+}
+
+#[test]
+fn test_inline_param_returning_the_whole_parameter_keeps_the_callers_layout() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+type Acc = { "balance": Int32, "owner": String }
+type Holder = { "n": Int32, "in": Acc }
+type Bag = { "items": Acc[], "n": Int32 }
+val h: Holder = { "n": 1, "in": { "balance": 100, "owner": "Ann" } }
+val f = (a: { "n": Int32, "in": { "balance": Int32 } }) => a
+val r = f(h)
+val o: String = r["in"]["owner"]
+print(o)
+val all: Holder[] = [h].map(f)
+print(all[0]["in"]["owner"])
+val g = (a: { "n": Int32, "in": { "balance": Int32 } }) =>
+  a["n"] = 5
+  return a
+val gr: Holder = g(h)
+print("${gr} ${h["n"]}")
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val loose = (a: { "balance": Int32 | String }) => a
+val lr = loose(acc)
+val n: Int32 = lr["balance"]
+print("${n} ${lr}")
+val bag: Bag = { "items": [acc], "n": 1 }
+val items = (a: { "items": { "balance": Int32 }[] }) => a
+print(items(bag)["items"][0]["owner"])
+"##;
+    let want = vec!["Ann", "Ann", r#"{"n": 5, "in": {"balance": 100, "owner": "Ann"}} 5"#, r#"100 {"balance": 100, "owner": "Ann"}"#, "Ann"];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_inline_param_writes_through_a_union_or_join_reach_the_caller_record() {
+    let src = r##"import { print } from "std/io"
+type Acc = { "balance": Int32, "owner": String }
+type Base = { "balance": Int32 }
+val a: Acc = { "balance": 1, "owner": "o" }
+val w = (x: { "balance": Int32 }, c: Boolean) =>
+  val p = if c then x else { "balance": 0 }
+  p["balance"] = 9
+  return p["balance"]
+print("${w(a, true)} ${a}")
+print("${w(a, false)} ${a}")
+val dflt = (x: { "balance": Int32 }, use: Boolean) => if use then x else { "balance": 0 }
+val r = dflt(a, true)
+r["balance"] = 5
+print("${r} ${a}")
+val r2 = dflt(a, false)
+r2["balance"] = 6
+print("${r2} ${a}")
+val arr = (x: { "balance": Int32 }) => [x, { "balance": 0 }]
+val ar = arr(a)
+ar[0]["balance"] = 3
+ar[1]["balance"] = 4
+print("${ar} ${a}")
+val b: Base = { "balance": 2 }
+val pick = (c: Boolean): Acc | Base => if c then a else b
+val u = pick(true)
+u["balance"] = 7
+print("${u} ${a}")
+"##;
+    let want = vec![
+        r#"9 {"balance": 9, "owner": "o"}"#,
+        r#"9 {"balance": 9, "owner": "o"}"#,
+        r#"{"balance": 5, "owner": "o"} {"balance": 5, "owner": "o"}"#,
+        r#"{"balance": 6} {"balance": 5, "owner": "o"}"#,
+        r#"[{"balance": 3, "owner": "o"}, {"balance": 4}] {"balance": 3, "owner": "o"}"#,
+        r#"{"balance": 7, "owner": "o"} {"balance": 7, "owner": "o"}"#,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_inline_param_three_misuses_have_their_own_errors() {
+    let reassign = run_expect_err(r##"import { print } from "std/io"
+val f = (a: { "balance": Int32 }) =>
+  var cur = a
+  cur = { "balance": 1 }
+  return cur
+print(f({ "balance": 2, "x": 1 }))
+"##);
+    assert!(reassign.contains("this is the record the caller passed in"), "{reassign}");
+    assert!(!reassign.contains("$rec"), "{reassign}");
+
+    let push = run_expect_err(r##"import { print } from "std/io"
+import { push } from "std/array"
+val f = (a: { "balance": Int32 }) =>
+  val all = [a]
+  all.push({ "balance": 1 })
+  return all
+print(f({ "balance": 2, "x": 1 }))
+"##);
+    assert!(push.contains("cannot store a new record where `all` holds the caller's record"), "{push}");
+    assert!(!push.contains("$rec"), "{push}");
+
+    let other = run_expect_err(r##"import { print } from "std/io"
+val f = (a: { "balance": Int32 }, b: { "balance": Int32 }) =>
+  var cur = a
+  cur = b
+  return cur
+print(f({ "balance": 2, "x": 1 }, { "balance": 3, "y": 2 }))
+"##);
+    assert!(other.contains("this is the record the caller passed in"), "{other}");
+    assert!(!other.contains("$rec"), "{other}");
+}
+
+#[test]
+fn test_inline_param_past_the_specialisation_budget_gives_the_same_results() {
+    let (src, want) = bud_program(60);
+    assert_eq!(run(&src), want);
+    assert_eq!(run_rc_exact(&src), want);
+}
+
+#[test]
+fn test_inline_param_cross_module_cold_and_warm_cache() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_recgen_{}", id));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::create_dir_all(&dir);
+    fs::write(dir.join("lib.lin"), r#"export val bump = (a: { "balance": Int32 }) =>
+  a["balance"] = a["balance"] + 1
+  return a
+export val ident = (a: { "balance": Int32 }) => a
+"#).unwrap();
+    let main = dir.join("main.lin");
+    fs::write(&main, r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { bump, ident } from "./lib"
+type Acc = { "balance": Int32, "owner": String }
+val acc: Acc = { "balance": 5, "owner": "ann" }
+print(bump(acc)["owner"])
+print(toString(acc["balance"]))
+print(ident(acc)["owner"])
+"#).unwrap();
+    let bin = dir.join("main_bin");
+    for pass in ["cold", "warm"] {
+        let out = lin_cmd()
+            .args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{pass}: {}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+        let run_out = Command::new(&bin).output().unwrap();
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["ann", "6", "ann"], "{pass}");
+    }
+    assert!(dir.join(".lin-cache").exists(), "the warm pass must have used a cache directory");
+
+    fs::write(&main, r#"import { print } from "std/io"
+import { bump } from "./lib"
+val f = (a: { "balance": Int32 }) => a["balance"]
+val bad = { "balance": "no" }
+print(bump(bad))
+"#).unwrap();
+    let out = lin_cmd().args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("Argument 1 has type"), "{err}");
+    assert!(!err.contains("$rec"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_inline_param_annotated_local_takes_exactly_the_declared_fields() {
+    let src = r##"import { print } from "std/io"
+type Acc = { "balance": Int32, "owner": String }
+type Bal = { "balance": Int32 }
+val ex: Bal = { "balance": 1 }
+val acc: Acc = { "balance": 5, "owner": "o" }
+val f = (p: { "balance": Int32 }) =>
+  val view: { "balance": Int32 } = p
+  view["balance"] = 9
+  return p["balance"]
+print("${f(ex)} ${ex}")
+print("${f(acc)} ${acc}")
+val b: Bal = ex
+b["balance"] = 3
+print("${ex}")
+val c: Bal = acc
+c["balance"] = 4
+print("${acc}")
+"##;
+    let want = vec![r#"9 {"balance": 9}"#, r#"5 {"balance": 5, "owner": "o"}"#, r#"{"balance": 3}"#, r#"{"balance": 5, "owner": "o"}"#];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+}
+
+#[test]
+fn test_inline_param_write_into_a_wider_nested_record_reaches_the_caller() {
+    let src = r##"import { print } from "std/io"
+type Acc = { "balance": Int32, "owner": String }
+type Caller = { "n": Int32, "in": Acc, "z": String }
+val c: Caller = { "n": 1, "in": { "balance": 2, "owner": "Ann" }, "z": "zz" }
+val f = (a: { "n": Int32, "in": { "balance": Int32 } }) =>
+  a["in"]["balance"] = 55
+  return a
+val rr = f(c)
+print("${c["in"]["balance"]} ${c["in"]["owner"]} ${rr["in"]["owner"]}")
+"##;
+    let want = vec!["55 Ann Ann"];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+}
+
+#[test]
+fn test_inline_param_join_only_read_is_typed_at_the_declared_record() {
+    let src = r##"import { print } from "std/io"
+type W = { "s": Int32, "t": String }
+val pick = (o: { "s": Int32 }, c: Boolean, k: Int32): Int32 =>
+  val p = if c then o else { "s": k }
+  return p["s"] + 1
+val bump = (o: { "s": Int32 }, c: Boolean): Int32 =>
+  val p = if c then o else { "s": 5 }
+  p["s"] = p["s"] + 1
+  return p["s"]
+val w: W = { "s": 3, "t": "x" }
+print("${pick(w, true, 9)} ${pick(w, false, 9)}")
+print("${bump(w, true)} ${bump(w, false)} ${w}")
+"##;
+    let want = vec!["4 10", r#"4 6 {"s": 4, "t": "x"}"#];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+}
+
+#[test]
+fn test_inline_param_read_only_join_sees_later_writes_to_the_source() {
+    let cases: Vec<(&str, &str)> = vec![
+        (r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Acc = { "balance": Int32, "owner": String }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val bump = (): Null => acc["balance"] = 55
+val f = (a: { "balance": Int32 }, c: Boolean): Int32 =>
+  val p = if c then a else { "balance": 1 }
+  a["balance"] = 9
+  return p["balance"]
+print("${f(acc, true)}")
+"##, "9"),
+        (r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Acc = { "balance": Int32, "owner": String }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val bump = (): Null => acc["balance"] = 55
+val f = (a: { "balance": Int32 }, c: Boolean): Int32 =>
+  val p = if c then a else { "balance": 1 }
+  bump()
+  return p["balance"]
+print("${f(acc, true)}")
+"##, "55"),
+        (r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Acc = { "balance": Int32, "owner": String }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val bump = (): Null => acc["balance"] = 55
+val f = (a: { "balance": Int32 }, c: Boolean): Int32 =>
+  val p = if c then a else { "balance": 1 }
+  val b = a
+  b["balance"] = 8
+  return p["balance"]
+print("${f(acc, true)}")
+"##, "8"),
+        (r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Acc = { "balance": Int32, "owner": String }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val bump = (): Null => acc["balance"] = 55
+val f = (a: { "balance": Int32 }, c: Boolean): Int32 =>
+  val p = if c then a else { "balance": 1 }
+  var t = 0
+  range(0, 3).for(i =>
+    t = t + p["balance"]
+    a["balance"] = a["balance"] + 1
+  )
+  return t
+print("${f(acc, true)}")
+"##, "303"),
+        (r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Acc = { "balance": Int32, "owner": String }
+val acc: Acc = { "balance": 100, "owner": "Ann" }
+val bump = (): Null => acc["balance"] = 55
+val f = (a: { "in": { "balance": Int32 } }, c: Boolean): Int32 =>
+  val p = if c then a else { "in": { "balance": 1 } }
+  val i = p["in"]
+  i["balance"] = 6
+  return a["in"]["balance"]
+type H = { "in": { "balance": Int32 }, "z": Int32 }
+val h: H = { "in": { "balance": 2 }, "z": 1 }
+print("${f(h, true)}")
+"##, "6"),
+    ];
+    for (src, want) in cases {
+        assert_eq!(run(src), vec![want]);
+        assert_eq!(run_rc_exact(src), vec![want]);
+    }
+}
+
+#[test]
+fn test_inline_param_looser_array_field_is_read_but_not_written() {
+    let head = r##"import { print } from "std/io"
+import { push } from "std/array"
+type H = { "items": String[], "n": Int32 }
+val h: H = { "items": ["a"], "n": 1 }
+"##;
+    let read = format!("{head}import {{ length }} from \"std/array\"\nval f = (a: {{ \"items\": (Int32 | String)[] }}) => length(a[\"items\"])\nprint(\"${{f(h)}} ${{h}}\")\n");
+    assert_eq!(run(&read), vec![r#"1 {"items": ["a"], "n": 1}"#]);
+    let returned = format!("{head}val f = (a: {{ \"items\": (Int32 | String)[] }}) => a[\"items\"]\nval r = f(h)\npush(r, 5)\nprint(\"${{h}}\")\n");
+    let err = run_expect_err(&returned);
+    assert!(err.contains("returns or stores `a[\"items\"]`"), "{err}");
+    let push_it = format!("{head}val f = (a: {{ \"items\": (Int32 | String)[] }}) =>\n  push(a[\"items\"], 5)\n  return 0\nf(h)\nprint(\"${{h}}\")\n");
+    let err = run_expect_err(&push_it);
+    assert!(err.contains("passes a[\"items\"] to 'push'"), "{err}");
+    let set_it = format!("{head}val f = (a: {{ \"items\": (Int32 | String)[] }}) =>\n  a[\"items\"][0] = 5\n  return 0\nf(h)\nprint(\"${{h}}\")\n");
+    let err = run_expect_err(&set_it);
+    assert!(err.contains("writes a[\"items\"][..] as Int32 | String"), "{err}");
+}
+
+const TAKE_B: &str = "import { print } from \"std/io\"\nval take = (o: { \"b\": Int32 }): Int32 => o[\"b\"]\n";
+
+#[test]
+fn test_inline_param_record_literal_is_checked_against_the_declared_fields() {
+    let refused = [
+        "val n: Int64 = 10000000000\nprint(\"${take({ \"b\": n })}\")\n",
+        "val f = (n: Int64): Int32 => take({ \"b\": if n > 0 then n else 999 })\nprint(\"${f(10000000000)}\")\n",
+        "val f = (n: Float64): Int32 => take({ \"b\": if n > 0.0 then n else 999 })\nprint(\"${f(2.5)}\")\n",
+        "val f = (n: Number): Int32 => take({ \"b\": if n > 0 then n else 999 })\nval n: Int64 = 10000000000\nprint(\"${f(n)}\")\n",
+        "val x: Int64 | Int32 = 5\nprint(\"${take({ \"b\": x })}\")\n",
+        "print(\"${take({ \"b\": \"s\", \"x\": 1 })}\")\n",
+        "val take2 = (o: { \"in\": { \"b\": Int32 } }): Int32 => o[\"in\"][\"b\"]\nval n: Int64 = 1\nprint(\"${take2({ \"in\": { \"b\": n } })}\")\n",
+        "val take2 = (o: { \"xs\": Int32[] }): Int32 => o[\"xs\"][0]\nval n: Int64 = 1\nprint(\"${take2({ \"xs\": [n] })}\")\n",
+    ];
+    for body in refused {
+        let err = run_expect_err(&format!("{TAKE_B}{body}"));
+        assert!(!err.is_empty(), "{body}");
+    }
+}
+
+#[test]
+fn test_inline_param_record_literal_widens_and_converts_like_a_record_type() {
+    let src = format!(
+        "{TAKE_B}val f = (n: Number): Int32 => take({{ \"b\": n }})\nval g = (n: Number): Int32 => take({{ \"b\": if n > 0 then n else 999 }})\nval u: UInt32 = 4\nval i8: Int8 = 6\nval i: Int32 = 5\nprint(\"${{g(i)}} ${{g(i8)}}\")\nprint(\"${{f(i)}} ${{f(i8)}}\")\nval w = (n: UInt32): Int32 => take({{ \"b\": if n > 0 then 1 else 2 }})\nprint(\"${{w(u)}}\")\n"
+    );
+    assert_eq!(run(&src), vec!["5 6", "5 6", "1"]);
+}
+
+#[test]
+fn test_inline_param_default_record_is_checked_against_the_declared_fields() {
+    let src = "import { print } from \"std/io\"\nval f = (o: { \"b\": Float32 }, d: { \"b\": Float32 } = { \"b\": 1 }): Float32 => o[\"b\"] + d[\"b\"]\nval v: Float32 = 4.0\nprint(\"${f({ \"b\": v })}\")\n";
+    assert_eq!(run(src), vec!["5.0"]);
+}

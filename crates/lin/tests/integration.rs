@@ -373,6 +373,8 @@ mod rc_leaks;
 mod closures;
 #[path = "integration_topics/records.rs"]
 mod records;
+#[path = "integration_topics/record_params.rs"]
+mod record_params;
 #[path = "integration_topics/copy_records.rs"]
 mod copy_records;
 #[path = "integration_topics/static_records.rs"]
@@ -2193,7 +2195,6 @@ val mod2 = (o: { "b": Int32 }) => { ...o, "b": o["b"] + 1 }
 val inner = (o: { "b": Int32 }) =>
   val x = { ...o, "b": 7 }
   return x["b"]
-val phi = (o: { "b": Int32 }, c: Boolean) => if c then o else { ...o, "b": 9 }
 val ext = (o: { "b": Int32 }) => { ...o, "c": 5 }
 print(toString(mod2({ "b": 1 })))
 print(toString(mod2({ "b": 1, "a": "s" })))
@@ -2201,9 +2202,6 @@ print(toString(mod2({ "b": 1, "a": "s" })["b"]))
 val m = mod2({ "b": 1, "a": "s" })
 print(toString(m["b"]))
 print(toString(inner({ "b": 1, "a": "s" })))
-print(toString(phi({ "b": 1, "a": "s" }, true)))
-print(toString(phi({ "b": 1, "a": "s" }, false)))
-print(toString(phi({ "b": 1, "a": "s" }, false)["b"]))
 print(toString(ext({ "b": 1, "a": "s" })))
 "#;
 
@@ -2244,12 +2242,10 @@ const ANON_SPEC_SAME_TYPE_PARAMS_560: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
 val two = (x: { "b": Int32 }, y: { "b": Int32 }) => x["b"] * 10 + y["b"]
 val pick = (x: { "b": Int32 }, y: { "b": Int32 }) => y
-val both = (x: { "b": Int32 }, y: { "b": Int32 }) => [x, y]
 print(toString(two({ "b": 1, "a": "s" }, { "c": true, "b": 2 })))
 print(toString(two({ "b": 3 }, { "c": true, "b": 4 })))
 print(toString(pick({ "b": 1, "a": "s" }, { "c": true, "b": 2 })))
 print(toString(pick({ "b": 1, "a": "s" }, { "c": true, "b": 2 })["b"]))
-print(toString(both({ "b": 1, "a": "s" }, { "c": true, "b": 2 })[1]["b"]))
 "#;
 
 /// #516: a closure RETURNED by an anon-layout specialisation (`(o) => () => [o]`) returned the

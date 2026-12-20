@@ -76,6 +76,11 @@ pub struct TypedModule {
     /// and must evaluate it under the same flag.
     #[serde(default)]
     pub lenient_json: bool,
+    /// The declared fields bounding each hidden type parameter of an inline record parameter
+    /// (`compat::record_bound`), keyed by the parameter's id. A cache hit re-registers them: the
+    /// function types in the signature mention the ids but not the bounds.
+    #[serde(default)]
+    pub record_bounds: Vec<(u32, indexmap::IndexMap<String, Type>)>,
 }
 
 /// A module-level binding that thread code reaches, named so the whole-program pass can find it.

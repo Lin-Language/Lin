@@ -107,6 +107,7 @@ impl Checker {
                 span,
                 ..
             } => {
+                if let (None, Expr::Ident(_, sp)) = (type_ann, value) { self.rec_keep.insert(sp.start); }
                 let expected = type_ann
                     .as_ref()
                     .map(|t| resolve_type_spanned(t, &self.env))
