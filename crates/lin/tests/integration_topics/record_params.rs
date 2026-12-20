@@ -708,3 +708,32 @@ print("${bs}")
 "##;
     assert_eq!(run(src), vec![r#"[{"balance": 1}, {"balance": 9}, {"balance": 9}, {"balance": 9}]"#]);
 }
+
+#[test]
+fn test_inline_param_record_returned_under_its_declared_type_keeps_the_callers_record() {
+    let src = r##"import { print } from "std/io"
+type Acc = { "v": Int32, "w": String }
+val same = (a: { "v": Int32 }): { "v": Int32 } => a
+val viaIf = (a: { "v": Int32 }, c: Boolean): { "v": Int32 } =>
+  if c then return a
+  return a
+val fresh = (a: { "v": Int32 }): { "v": Int32 } => { "v": a["v"] + 1 }
+val mixed = (a: { "v": Int32 }, c: Boolean): { "v": Int32 } =>
+  if c then return a
+  return { "v": 0 }
+val c0: Acc = { "v": 1, "w": "x" }
+val r = same(c0)
+r["v"] = 5
+print("${c0["v"]} ${r["w"]}")
+val s = viaIf(c0, true)
+s["v"] = 6
+print("${c0["v"]} ${s["w"]}")
+val f = fresh(c0)
+f["v"] = 99
+print("${c0["v"]} ${f["v"]}")
+val m = mixed(c0, true)
+m["v"] = 7
+print("${c0["v"]}")
+"##;
+    assert_eq!(run(src), vec!["5 x", "6 x", "6 99", "6"]);
+}

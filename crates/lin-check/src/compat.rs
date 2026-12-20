@@ -1708,17 +1708,33 @@ pub fn hidden_view(ty: &Type) -> Option<Type> {
     }
 }
 
-/// A declared array or map return type whose element is exactly the record a hidden parameter is bounded by
-/// (`(xs: {..}[]): {..}[] => xs`) is that parameter's type, so the result keeps the caller's element type.
-pub fn hidden_return(ret: Type, params: &[Type]) -> Type {
-    if matches!(ret, Type::Array(_) | Type::Map { .. }) {
-        for p in params {
-            if matches!(p, Type::Array(_) | Type::Map { .. }) && hidden_leaf_id(p).is_some() && hidden_view(p).as_ref() == Some(&ret) {
-                return p.clone();
+/// A declared return type that is exactly the record a hidden parameter is bounded by (`(a: {..}): {..} => a`),
+/// or an array or map of it (`(xs: {..}[]): {..}[] => xs`), is that parameter's type, so the result keeps the
+/// caller's type. A record return is only bound when `bind_record` says the body returns nothing but the parameter.
+pub fn hidden_return(ret: Type, params: &[Type], bind_record: bool) -> Type {
+    match &ret {
+        Type::Array(_) | Type::Map { .. } => {
+            for p in params {
+                if matches!(p, Type::Array(_) | Type::Map { .. }) && hidden_leaf_id(p).is_some() && hidden_view(p).as_ref() == Some(&ret) {
+                    return p.clone();
+                }
             }
         }
+        Type::Object { fields, .. } if bind_record => {
+            for p in params {
+                if matches!(p, Type::TypeVar(id) if matches!(record_bound(*id), Some(Type::Object { fields: f, .. }) if &f == fields)) {
+                    return p.clone();
+                }
+            }
+        }
+        _ => {}
     }
     ret
+}
+
+/// True while the body of a function with a hidden record parameter is being checked.
+pub(crate) fn in_hidden_record_fn() -> bool {
+    RIGID_TYPE_PARAMS.with(|r| r.borrow().iter().any(|(i, _)| record_bound(*i).is_some()))
 }
 
 /// True when `id` is a type parameter of a generic function whose body is being checked.

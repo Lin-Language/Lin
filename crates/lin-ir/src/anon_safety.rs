@@ -86,6 +86,18 @@ enum Kind {
     Copied(Type, Type, String),
 }
 
+/// The type parameter a generic parameter type holds as the element of an array or map.
+fn element_type_param(t: &Type) -> Option<u32> {
+    match t {
+        Type::Array(e) | Type::Map { value: e, .. } => match &**e {
+            Type::TypeVar(t) if *t != u32::MAX => Some(*t),
+            _ => None,
+        },
+        Type::Union(ms) => ms.iter().find_map(element_type_param),
+        _ => None,
+    }
+}
+
 fn strip_t(k: Kind) -> Kind {
     match k {
         Kind::AtT(k) => strip_t(*k),
@@ -602,6 +614,7 @@ impl Walker<'_> {
                 Kind::Plain
             }
             TypedExpr::Call { func, args, span, .. } => {
+                let result_ty = e.ty();
                 let kf = self.eval(func);
                 self.escape(&kf);
                 let callee = (self.classify)(func);
@@ -610,6 +623,7 @@ impl Walker<'_> {
                     _ => Vec::new(),
                 };
                 let mut element_view: Option<(Type, Kind)> = None;
+                let mut element_tv: Option<u32> = None;
                 for (i, a) in args.iter().enumerate() {
                     // A callback over a looser view of an array or map is handed its elements: they are
                     // the view's elements, so a write to one is judged like a write through the view.
@@ -625,6 +639,7 @@ impl Walker<'_> {
                             let ek = self.project(k.clone(), None, &pf);
                             if matches!(ek, Kind::Copied(..) | Kind::View(..)) {
                                 element_view = Some((pf, ek));
+                                element_tv = param_tys.get(i).and_then(element_type_param);
                             }
                         }
                     }
@@ -690,6 +705,17 @@ impl Walker<'_> {
                             self.opaque = true;
                             self.may_write = true;
                         }
+                    }
+                }
+                // A function that hands back the elements it was given (`filter`, `find`, `at`) hands back
+                // the copies when the elements of the view are copies.
+                if let (Some((pf, ek @ Kind::Copied(..))), Some(t), Type::Function { ret, .. }) = (element_view, element_tv, func.ty()) {
+                    let is_elem = |r: &Type| matches!(r, Type::TypeVar(x) if *x == t);
+                    match &*ret {
+                        r if is_elem(r) => return ek,
+                        Type::Union(ms) if ms.iter().any(is_elem) && result_ty.without_null().is_some_and(|r| r == pf) => return ek,
+                        Type::Array(e) | Type::Map { value: e, .. } if is_elem(e) => return Kind::Elems(Box::new(ek)),
+                        _ => {}
                     }
                 }
                 Kind::Plain

@@ -519,9 +519,12 @@ impl Checker {
         // mint fresh ids on the fly. These TypeVars live in the ≥9000 range and so are never
         // globally solved — each call site instantiates them locally (Phase 0 monomorphization).
         // The guard is restored after the body so the param names don't leak (hygiene).
-        let rec_tps: Vec<(usize, String)> = {
-            let fwd = fn_name.and_then(|n| self.generic_fn_params.get(n)).map_or(false, |d| d.iter().any(|(sp, a)| *sp == span && a.iter().any(|(n, _)| n.starts_with("$rec"))));
-            if fwd && expected_sig.is_none() { self.record_param_names(params, span, None) } else { Vec::new() }
+        let rec_tps: Vec<(usize, String)> = match fn_name.and_then(|n| self.generic_fn_params.get(n)).and_then(|d| d.iter().find(|(sp, _)| *sp == span)) {
+            Some((_, assigned)) if expected_sig.is_none() => assigned
+                .iter()
+                .filter_map(|(n, _)| Some((n.strip_prefix("$rec")?.parse().ok()?, n.clone())))
+                .collect(),
+            _ => Vec::new(),
         };
         let type_params_ext: Vec<String> = type_params.iter().cloned().chain(rec_tps.iter().map(|(_, n)| n.clone())).collect();
         let type_params: &[String] = &type_params_ext;
@@ -722,7 +725,7 @@ impl Checker {
             Some(rt) if !Self::is_bare_number(rt) => {
                 let ret = self.resolve_type_with_number(rt).map_err(|e| Diagnostic::error(span, e))?;
                 let ptys: Vec<Type> = typed_params.iter().map(|p| p.ty.clone()).collect();
-                Some(crate::compat::hidden_return(ret, &ptys))
+                Some(crate::compat::hidden_return(ret, &ptys, self.bound_returns.contains(&span.start)))
             }
             // ADR-018: no written return type, but the binding's annotation fixes a concrete one —
             // check the body against it (so literals adopt its width, string-literal singletons
@@ -1287,7 +1290,7 @@ impl Checker {
             Some(rt) if !Self::is_bare_number(rt) => {
                 let ret = self.resolve_type_with_number(rt).map_err(|e| Diagnostic::error(span, e))?;
                 let ptys: Vec<Type> = typed_params.iter().map(|p| p.ty.clone()).collect();
-                Some(crate::compat::hidden_return(ret, &ptys))
+                Some(crate::compat::hidden_return(ret, &ptys, self.bound_returns.contains(&span.start)))
             }
             _ => None,
         };

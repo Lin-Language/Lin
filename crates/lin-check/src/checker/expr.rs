@@ -1029,7 +1029,8 @@ impl Checker {
             let block_tail = self.in_tail_position;
             self.in_tail_position = false;
             let mut diverged = false;
-            for stmt in stmts {
+            for (i, stmt) in stmts.iter().enumerate() {
+                self.note_local_mix(stmt, &stmts[i + 1..], final_expr);
                 self.check_stmt_and_flow(stmt, &mut typed_stmts, &mut diverged)?;
             }
             self.in_tail_position = block_tail && !diverged;
@@ -3419,7 +3420,8 @@ impl Checker {
         let block_tail = self.in_tail_position;
         self.in_tail_position = false;
         let mut diverged = false;
-        for stmt in stmts {
+        for (i, stmt) in stmts.iter().enumerate() {
+            self.note_local_mix(stmt, &stmts[i + 1..], final_expr);
             match self.check_stmt_and_flow(stmt, &mut typed_stmts, &mut diverged) {
                 Ok(()) => {}
                 Err(diag) => { self.env.pop_scope(); self.truncate_facts(index_narrow_base, views_base); return Err(diag); }

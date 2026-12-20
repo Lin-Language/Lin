@@ -17,6 +17,8 @@ mod join_narrow;
 pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval_bind};
 mod intrinsics;
 mod ops;
+mod local_mix;
+mod param_use;
 mod pattern;
 pub(crate) mod same_record;
 mod stmt;
@@ -45,7 +47,6 @@ pub(crate) struct CheckerSnapshot {
     discard_tail: bool,
 }
 
-#[derive(Clone)]
 pub struct Checker {
     env: TypeEnv,
     diagnostics: Vec<Diagnostic>,
@@ -213,12 +214,14 @@ pub struct Checker {
     own_sum_aliases: Vec<(String, Type)>,
     /// Record bounds of the hidden type parameters this module declared (`TypedModule.record_bounds`).
     own_record_bounds: Vec<(u32, indexmap::IndexMap<String, Type>)>,
-    /// Functions (by the start of their span) that keep a concrete declared record type for their inline-record
-    /// parameters, because a body that stores a record of its own into the caller's place cannot be checked
-    /// against the hidden type; the safety of each call is then judged on the call.
-    hidden_opt_out: std::collections::HashSet<u32>,
-    /// The spans of the functions this run gave hidden record parameters.
-    hidden_fn_spans: Vec<Span>,
+    /// The signatures of this module's imported functions by local name, with the module path
+    /// (`param_use` reads them before the import statements are checked).
+    import_sigs: std::collections::HashMap<String, (String, Vec<Type>)>,
+    /// The records a local about to be declared is later given beside a hidden parameter's record.
+    pub(crate) local_mix: Vec<lin_parse::ast::Expr>,
+    /// The functions, by the start of their span, whose declared record return type is the type of
+    /// their hidden record parameter (the body returns only that parameter).
+    bound_returns: std::collections::HashSet<u32>,
     /// This module's identity tag (hash of its source). Every `type` declaration it makes gets the
     /// module-qualified id `Name@<tag>`, which is what `Type::Named` cycle references carry
     /// (simplification stage 3). Empty for tag-less checkers (unit tests, the LSP): ids are then
@@ -363,10 +366,8 @@ impl Checker {
     /// A fresh quantified type-parameter id from this module's range. A module's range holds 65536
     /// ids; running past it would alias the next module's range, so it is a hard error.
     /// the hidden type-parameter names for parameters annotated with an inline record.
-    pub(crate) fn record_param_names(&mut self, params: &[lin_parse::ast::Param], fn_span: Span, extent: Option<Span>) -> Vec<(usize, String)> {
-        if self.hidden_opt_out.contains(&fn_span.start) {
-            return Vec::new();
-        }
+    /// `declared` lists the parameters, by function start and index, that keep their declared type.
+    pub(crate) fn record_param_names(&mut self, params: &[lin_parse::ast::Param], declared: &std::collections::HashSet<(u32, usize)>, fn_start: u32) -> Vec<(usize, String)> {
         fn mentions_name(t: &lin_parse::ast::TypeExpr) -> bool {
             use lin_parse::ast::TypeExpr as T;
             match t {
@@ -383,7 +384,7 @@ impl Checker {
         let mut out = Vec::new();
         for (i, p) in params.iter().enumerate() {
             let Some(ann) = p.type_ann.as_ref() else { continue };
-            if mentions_name(ann) {
+            if mentions_name(ann) || declared.contains(&(fn_start, i)) {
                 continue;
             }
             let mut leaf = ann;
@@ -401,11 +402,6 @@ impl Checker {
             };
             if hidden {
                 out.push((i, format!("$rec{}", i)));
-            }
-        }
-        if let Some(extent) = extent.filter(|_| !out.is_empty()) {
-            if !self.hidden_fn_spans.contains(&extent) {
-                self.hidden_fn_spans.push(extent);
             }
         }
         out
@@ -502,8 +498,9 @@ impl Checker {
             replacements: Vec::new(),
             own_sum_aliases: Vec::new(),
             own_record_bounds: Vec::new(),
-            hidden_opt_out: std::collections::HashSet::new(),
-            hidden_fn_spans: Vec::new(),
+            import_sigs: std::collections::HashMap::new(),
+            local_mix: Vec::new(),
+            bound_returns: std::collections::HashSet::new(),
             module_tag: String::new(),
             generic_tv_base: 0,
             import_module_tags: std::collections::HashMap::new(),
@@ -619,27 +616,6 @@ impl Checker {
     }
 
     pub fn check_module(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
-        let pristine = self.clone();
-        let mut result = self.check_module_once(module);
-        loop {
-            let Err(diags) = &result else { return result };
-            let innermost = self
-                .hidden_fn_spans
-                .iter()
-                .filter(|sp| !self.hidden_opt_out.contains(&sp.start))
-                .filter(|sp| diags.iter().any(|d| d.severity == lin_common::Severity::Error && d.file.is_none() && d.span.start >= sp.start && d.span.end <= sp.end))
-                .min_by_key(|sp| sp.end - sp.start)
-                .copied();
-            let Some(sp) = innermost else { return result };
-            let mut opt = self.hidden_opt_out.clone();
-            opt.insert(sp.start);
-            *self = pristine.clone();
-            self.hidden_opt_out = opt;
-            result = self.check_module_once(module);
-        }
-    }
-
-    fn check_module_once(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
         self.diagnostics.extend(lin_parse::return_check::check_return_placement(module));
         self.mocked_exports.extend(same_record::replaced_exports(module));
         crate::compat::reset_type_param_names();
@@ -655,6 +631,19 @@ impl Checker {
         // Pre-scan: forward-declare all top-level type aliases as Named placeholders
         // so that recursive types (type Tree = { ..., children: Tree[] }) can be resolved.
         self.forward_declare_types(module);
+
+        self.import_sigs.clear();
+        for stmt in &module.statements {
+            let Stmt::Import { bindings, path, .. } = stmt else { continue };
+            for b in bindings {
+                let key = (path.clone(), b.name.clone());
+                let sigs: Vec<Type> = match self.import_overloads.get(&key) {
+                    Some(members) => members.iter().map(|(t, _)| t.clone()).collect(),
+                    None => self.import_types.get(&key).cloned().into_iter().collect(),
+                };
+                self.import_sigs.insert(b.alias.clone().unwrap_or_else(|| b.name.clone()), (path.clone(), sigs));
+            }
+        }
 
         // Pre-scan: forward-declare all top-level val bindings whose RHS is a
         // function literal so mutual recursion works (mirrors ADR-024).
@@ -1473,6 +1462,8 @@ impl Checker {
     /// Called for module-level statements and for every block body, enabling
     /// hoisting of inner function literals within a closure or function body.
     pub(crate) fn forward_declare_functions_in(&mut self, stmts: &[lin_parse::ast::Stmt]) {
+        let plan = self.plan_record_params(stmts);
+        self.bound_returns.extend(plan.bound_returns.iter().copied());
         for stmt in stmts {
             if let Stmt::Val { pattern, value, type_ann, .. } = stmt {
                 if let Expr::Function { type_params, params, return_type, span: fn_span, .. } = value {
@@ -1481,7 +1472,7 @@ impl Checker {
                         _ => None,
                     };
                     if let Some((name, name_span)) = name_and_span {
-                        let rec_tps = self.record_param_names(params, *fn_span, Some(value.full_span()));
+                        let rec_tps = self.record_param_names(params, &plan.declared, fn_span.start);
                         let type_params_ext: Vec<String> = type_params.iter().cloned().chain(rec_tps.iter().map(|(_, n)| n.clone())).collect();
                         let type_params = &type_params_ext;
                         let (env_for_resolve, param_assign) = if type_params.is_empty() {
@@ -1537,6 +1528,7 @@ impl Checker {
                                 self.resolve_type_with_number_in(t, &env_for_resolve)
                                     .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
                                 &param_types,
+                                plan.bound_returns.contains(&fn_span.start),
                             ),
                             _ => Type::TypeVar(self.env.next_slot() as u32),
                         };
@@ -1618,7 +1610,6 @@ pub(crate) fn fn_annotation_is_opaque(ann: &lin_parse::ast::TypeExpr, params: &[
 }
 
 /// A call whose result is a parameterised opaque handle, recorded for `report_uninferred_handle_calls`.
-#[derive(Clone)]
 struct HandleCall {
     span: Span,
     result: Type,
