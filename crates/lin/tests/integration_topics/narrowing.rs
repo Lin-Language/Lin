@@ -753,3 +753,18 @@ field_pair!(test_field_pair_bool_or_null, "Boolean | Null", "Boolean", "true", "
 field_pair!(test_field_pair_three_members, "String | Int32 | Null", "String", "\"s3\"", "r[\"x\"]", "s3");
 field_pair!(test_field_pair_array_or_null, "String[] | Null", "String[]", "[\"e\"]", "r[\"x\"]", "[\"e\"]");
 field_pair!(test_field_pair_float32_or_int, "Float32 | Int32", "Float32", "1.5", "r[\"x\"]", "1.5");
+
+#[test]
+fn test_a_replaced_library_function_drops_the_facts() {
+    let body = r##"import { join } from "std/string"
+val user: User | Int32 = { "name": "Al" }
+match user
+  is Named =>
+    print(join(["a"], ","))
+    print("${need(user["name"])}")
+  else => print("else")
+"##;
+    assert_eq!(run_same(body), vec!["a", "2"]);
+    let msg = refused_same(&format!("{body}replace join = (a: String[], sep: String): String => \"m\"\n"));
+    assert!(msg.contains("this call may change the value"), "{msg}");
+}
