@@ -53,6 +53,43 @@ impl Checker {
         }
     }
 
+    /// Check an `is` arm's pattern and narrow the scrutinee binding inside the arm's scope. The narrowed
+    /// binding reuses the original slot so `LocalGet` can unbox the tagged value. A structural test on a
+    /// value with one matching record member narrows to that member and records facts (`same_record`).
+    fn enter_is_arm(
+        &mut self,
+        pat: &Pattern,
+        scrutinee_ty: &Type,
+        scrutinee_name: Option<&str>,
+        narrow_to: Option<&Type>,
+    ) -> Result<TypedMatchPattern, Diagnostic> {
+        let tp = self.check_pattern(pat, scrutinee_ty)?;
+        let mut narrowed = self.is_arm_narrowing(pat, &tp, scrutinee_ty, narrow_to);
+        let mut plan = None;
+        if let (Some(_), TypedPattern::TypeCheck(ty, _) | TypedPattern::TypeCheckDeep(ty, _, _)) = (scrutinee_name, &tp) {
+            if narrowed.as_ref() == Some(ty) {
+                plan = self.same_record_plan(narrow_to.unwrap_or(scrutinee_ty), ty);
+                if let Some(p) = &plan {
+                    narrowed = Some(p.member.clone());
+                }
+            }
+        }
+        if let (Some(name), Some(narrowed_ty)) = (scrutinee_name, narrowed) {
+            if let Some(orig_info) = self.env.lookup(name) {
+                let orig_slot = orig_info.slot;
+                let orig_mutable = orig_info.mutable;
+                let orig_declared = orig_info.declared_ty.clone().unwrap_or_else(|| orig_info.ty.clone());
+                self.env.define_narrowed(name.to_string(), narrowed_ty.clone(), orig_slot, orig_mutable, orig_declared);
+            } else {
+                self.env.define(name.to_string(), narrowed_ty.clone(), false);
+            }
+            if let Some(p) = &plan {
+                self.push_same_record_facts(name, p);
+            }
+        }
+        Ok(TypedMatchPattern::Is(tp))
+    }
+
     pub(crate) fn check_match_arm(
         &mut self,
         arm: &lin_parse::ast::MatchArm,
@@ -61,25 +98,10 @@ impl Checker {
         narrow_to: Option<&Type>,
     ) -> Result<TypedMatchArm, Diagnostic> {
         self.env.push_scope();
+        let views_base = self.same_record_views.len();
 
         let typed_pattern = match &arm.pattern {
-            MatchPattern::Is(pat) => {
-                let tp = self.check_pattern(pat, scrutinee_ty)?;
-                // Narrow the scrutinee variable within this arm's scope.
-                // Reuse the same slot so LocalGet can unbox the TaggedVal pointer correctly.
-                let narrowed = self.is_arm_narrowing(pat, &tp, scrutinee_ty, narrow_to);
-                if let (Some(name), Some(narrowed_ty)) = (scrutinee_name, narrowed) {
-                    if let Some(orig_info) = self.env.lookup(name) {
-                        let orig_slot = orig_info.slot;
-                        let orig_mutable = orig_info.mutable;
-                        let orig_declared = orig_info.declared_ty.clone().unwrap_or_else(|| orig_info.ty.clone());
-                        self.env.define_narrowed(name.to_string(), narrowed_ty.clone(), orig_slot, orig_mutable, orig_declared);
-                    } else {
-                        self.env.define(name.to_string(), narrowed_ty.clone(), false);
-                    }
-                }
-                TypedMatchPattern::Is(tp)
-            }
+            MatchPattern::Is(pat) => self.enter_is_arm(pat, scrutinee_ty, scrutinee_name, narrow_to)?,
             MatchPattern::Has(pat) => {
                 self.apply_arm_complement_narrowing(scrutinee_name, narrow_to);
                 TypedMatchPattern::Has(self.check_pattern(pat, scrutinee_ty)?)
@@ -106,6 +128,7 @@ impl Checker {
         let typed_body = self.infer_expr(&arm.body)?;
 
         self.env.pop_scope();
+        self.end_same_record_scope(views_base);
 
         Ok(TypedMatchArm {
             pattern: typed_pattern,
@@ -232,23 +255,10 @@ impl Checker {
         narrow_to: Option<&Type>,
     ) -> Result<TypedMatchArm, Diagnostic> {
         self.env.push_scope();
+        let views_base = self.same_record_views.len();
 
         let typed_pattern = match &arm.pattern {
-            MatchPattern::Is(pat) => {
-                let tp = self.check_pattern(pat, scrutinee_ty)?;
-                let narrowed = self.is_arm_narrowing(pat, &tp, scrutinee_ty, narrow_to);
-                if let (Some(name), Some(narrowed_ty)) = (scrutinee_name, narrowed) {
-                    if let Some(orig_info) = self.env.lookup(name) {
-                        let orig_slot = orig_info.slot;
-                        let orig_mutable = orig_info.mutable;
-                        let orig_declared = orig_info.declared_ty.clone().unwrap_or_else(|| orig_info.ty.clone());
-                        self.env.define_narrowed(name.to_string(), narrowed_ty.clone(), orig_slot, orig_mutable, orig_declared);
-                    } else {
-                        self.env.define(name.to_string(), narrowed_ty.clone(), false);
-                    }
-                }
-                TypedMatchPattern::Is(tp)
-            }
+            MatchPattern::Is(pat) => self.enter_is_arm(pat, scrutinee_ty, scrutinee_name, narrow_to)?,
             MatchPattern::Has(pat) => {
                 self.apply_arm_complement_narrowing(scrutinee_name, narrow_to);
                 TypedMatchPattern::Has(self.check_pattern(pat, scrutinee_ty)?)
@@ -272,6 +282,7 @@ impl Checker {
         let typed_body = self.check_branch_against(&arm.body, expected)?;
 
         self.env.pop_scope();
+        self.end_same_record_scope(views_base);
 
         Ok(TypedMatchArm {
             pattern: typed_pattern,

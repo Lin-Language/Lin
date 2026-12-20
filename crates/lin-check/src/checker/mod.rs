@@ -17,6 +17,7 @@ pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval
 mod intrinsics;
 mod ops;
 mod pattern;
+pub(crate) mod same_record;
 mod stmt;
 pub(crate) mod thread_globals;
 pub(crate) mod returns;
@@ -242,6 +243,8 @@ pub struct Checker {
     pub(crate) last_branch_events: Vec<Option<String>>,
     /// Reads of an index place whose narrowing was dropped, with why. Used to explain a later error.
     pub(crate) dropped_reads: Vec<(Span, crate::checker::expr::DropCause)>,
+    /// The facts of every structural `is` test that kept its value as the same record.
+    pub(crate) same_record_views: Vec<same_record::SameView>,
     /// Definition-site (`name_span`, inferred `Type`) entry for EVERY function/lambda parameter
     /// with a name span — recorded when the param is typed in `infer_function`(`_with_hints`),
     /// whether or not the param is ever used. At the end of `check_module` each `Type` is zonked
@@ -445,6 +448,7 @@ impl Checker {
             index_events: Vec::new(),
             last_branch_events: Vec::new(),
             dropped_reads: Vec::new(),
+            same_record_views: Vec::new(),
             param_def_span_types: Vec::new(),
             handle_calls: Vec::new(),
             binding_def_span_types: Vec::new(),
@@ -515,7 +519,6 @@ impl Checker {
     /// An error whose span covers a read of an index place that had lost its narrowing gets a note
     /// naming the write or function literal that dropped it, and the way to keep the value.
     fn explain_dropped_reads(&mut self) {
-        use crate::checker::expr::DropKind;
         if self.dropped_reads.is_empty() {
             return;
         }
@@ -527,11 +530,7 @@ impl Checker {
                 read.file_id == d.span.file_id && d.span.start <= read.start && read.end <= d.span.end
             });
             let Some((_, cause)) = cause else { continue };
-            let why = match cause.kind {
-                DropKind::Write => "this write may set the value to `Null` through another name, so the earlier check no longer holds",
-                DropKind::FunctionBody => "a function body may run later, after the earlier check stopped holding",
-            };
-            d.notes.push((cause.span, why.to_string()));
+            d.notes.push((cause.span, Self::drop_reason(cause.kind).to_string()));
             let advice = "read the value once and check that: `val o = a[\"o\"]`, then `if o != null then ...`";
             d.help = Some(match d.help.take() {
                 Some(h) => format!("{h}; {advice}"),
@@ -1538,7 +1537,7 @@ mod snapshot_tests {
     fn restore_rolls_back_all_speculative_state() {
         let mut c = Checker::new();
         let path = PlacePath::Index(Box::new(PlacePath::Root("m".into())), IndexKey::StrLit("a".into()));
-        c.index_narrowings.push(IndexNarrow { path, ty: Type::Int32, dropped: None });
+        c.index_narrowings.push(IndexNarrow { path, ty: Type::Int32, dropped: None, group: None });
         c.capture_stack.push(std::collections::HashMap::new());
         c.record_solved(1, Type::Int32);
         c.span_type_map.push((Span::new(0, 0, 0), "T".into(), None));

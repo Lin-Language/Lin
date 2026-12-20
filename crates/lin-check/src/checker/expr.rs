@@ -58,6 +58,8 @@ pub(crate) struct IndexNarrow {
     /// literal boundary). It stays on the stack so a later read of the place can say why it lost its
     /// narrowing, and so the stack keeps the length that branch exits truncate back to.
     pub(crate) dropped: Option<DropCause>,
+    /// The structural `is` test that recorded this fact (an index into `Checker::same_record_views`).
+    pub(crate) group: Option<usize>,
 }
 
 /// Why an index fact was dropped, and the source position responsible.
@@ -69,8 +71,10 @@ pub(crate) struct DropCause {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DropKind {
-    /// An index write that may have stored `Null` into the place.
+    /// An index write that may have stored into the place a value the fact does not allow.
     Write,
+    /// A call that may write through another name for the record.
+    Call,
     /// A function literal: its body may run after the fact stopped holding.
     FunctionBody,
 }
@@ -144,6 +148,35 @@ fn type_mentions_null(ty: &Type) -> bool {
     }
 }
 
+/// The identifier a place path starts from.
+fn place_path_root(p: &PlacePath) -> &str {
+    match p {
+        PlacePath::Root(n) => n,
+        PlacePath::Index(base, _) => place_path_root(base),
+    }
+}
+
+/// Two places of the same container that differ at the first step where their keys differ, both
+/// string literals: a write to one cannot change the other.
+fn paths_are_disjoint(a: &PlacePath, b: &PlacePath) -> bool {
+    fn steps<'a>(p: &'a PlacePath, out: &mut Vec<&'a IndexKey>) {
+        if let PlacePath::Index(base, key) = p {
+            steps(base, out);
+            out.push(key);
+        }
+    }
+    let (mut sa, mut sb) = (Vec::new(), Vec::new());
+    steps(a, &mut sa);
+    steps(b, &mut sb);
+    for (x, y) in sa.iter().zip(sb.iter()) {
+        if x == y {
+            continue;
+        }
+        return matches!((x, y), (IndexKey::StrLit(_), IndexKey::StrLit(_)));
+    }
+    false
+}
+
 /// The root identifier of a place EXPRESSION (the object of an index-assign target), peeling index
 /// steps. Used to invalidate narrowings rooted at the same identifier after a write through it.
 fn expr_place_root(expr: &Expr) -> Option<&str> {
@@ -164,6 +197,9 @@ fn merge_side_into(acc: &mut Vec<NarrowTest>, incoming: Vec<NarrowTest>, side: S
     'outer: for new_fact in incoming {
         for existing in acc.iter_mut() {
             if existing.place == new_fact.place {
+                if existing.same_record.is_some() || new_fact.same_record.is_some() {
+                    continue 'outer;
+                }
                 let (acc_slot, new_slot) = match side {
                     Side::Then => (&mut existing.then_ty, &new_fact.then_ty),
                     Side::Else => (&mut existing.else_ty, &new_fact.else_ty),
@@ -201,6 +237,9 @@ pub(crate) struct NarrowTest {
     pub(crate) place: NarrowPlace,
     then_ty: Option<Type>,
     else_ty: Option<Type>,
+    /// A structural `is` test that keeps the value as the same record, and the branch (`true`: then)
+    /// that holds it. The other branch learns nothing.
+    same_record: Option<(super::same_record::SamePlan, bool)>,
 }
 
 impl NarrowTest {
@@ -516,6 +555,14 @@ impl Checker {
     }
 
     fn check_expr_node(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
+        if let Expr::Ident(name, span) = expr {
+            let current = self.env.lookup(name).map(|i| i.ty.clone());
+            if let Some(view) = current.and_then(|c| self.whole_value_view(name, &c, expected)) {
+                if let TypedExpr::LocalGet { slot, span, .. } = self.infer_ident(name, *span)? {
+                    return Ok(TypedExpr::LocalGet { slot, ty: view, span });
+                }
+            }
+        }
         if let Expr::Return(value, span) = expr {
             return self.check_return(value.as_deref(), *span, Some(expected));
         }
@@ -835,6 +882,7 @@ impl Checker {
                 let consumed_before = self.consumed_streams.clone();
                 let narrowing_facts = self.compound_condition_narrowings(condition);
                 let index_narrow_base = self.index_narrowings.len();
+                let views_base = self.same_record_views.len();
                 let mut kills = std::collections::HashSet::new();
                 let mut then_kills = std::collections::HashSet::new();
                 let ev0 = self.index_events.len();
@@ -843,7 +891,7 @@ impl Checker {
                     this.apply_narrowings_list(&narrowing_facts, true);
                     let r = this.check_branch_against(then_branch, expected);
                     this.env.pop_scope();
-                    this.index_narrowings.truncate(index_narrow_base);
+                    this.truncate_facts(index_narrow_base, views_base);
                     r
                 })?;
                 let then_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
@@ -861,7 +909,7 @@ impl Checker {
                     this.apply_narrowings_list(&narrowing_facts, false);
                     let r = this.check_branch_against(else_branch, expected);
                     this.env.pop_scope();
-                    this.index_narrowings.truncate(index_narrow_base);
+                    this.truncate_facts(index_narrow_base, views_base);
                     r
                 })?;
                 let else_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
@@ -963,6 +1011,7 @@ impl Checker {
             // (inferred via `infer_block`) worked.
             self.forward_declare_functions_in(stmts);
             let index_narrow_base = self.index_narrowings.len();
+            let views_base = self.same_record_views.len();
             let mut typed_stmts = Vec::new();
             // A block's non-final statements are NOT in tail position; only its final expression
             // is. Clear the flag while checking the statements (mirroring `infer_block`) so a
@@ -983,7 +1032,7 @@ impl Checker {
             self.in_tail_position = block_tail;
             let block_ty = if diverged { Type::Never } else { typed_final.ty() };
             self.env.pop_scope();
-            self.index_narrowings.truncate(index_narrow_base);
+            self.truncate_facts(index_narrow_base, views_base);
             return Ok(TypedExpr::Block {
                 stmts: typed_stmts,
                 expr: Box::new(typed_final),
@@ -1212,7 +1261,7 @@ impl Checker {
                 let log_mark = self.closure_log.len();
                 let r = self.infer_call(func, args, *partial, *span);
                 self.note_typed_call(Self::callee_name(func), &r, log_mark);
-                self.clear_index_narrowings_after_call();
+                self.clear_index_narrowings_after_call(*span);
                 if let Ok(t) = &r { self.note_handle_call(t); }
                 r
             }
@@ -1220,7 +1269,7 @@ impl Checker {
                 let log_mark = self.closure_log.len();
                 let r = self.infer_dot_call(receiver, method, *method_span, args, *partial, *span);
                 self.note_typed_call(Some(method.as_str()), &r, log_mark);
-                self.clear_index_narrowings_after_call();
+                self.clear_index_narrowings_after_call(*span);
                 if let Ok(t) = &r { self.note_handle_call(t); }
                 r
             }
@@ -2086,7 +2135,7 @@ impl Checker {
                         if let Some((variant, rest)) = self.sum_variant_split(&place_ty, Some(disc_key), disc_val) {
                             let eq = matches!(op, lin_parse::ast::BinOp::Eq);
                             let (then_ty, else_ty) = if eq { (Some(variant), rest) } else { (rest, Some(variant)) };
-                            return Some(NarrowTest { place: NarrowPlace::Ident(name.clone()), then_ty, else_ty });
+                            return Some(NarrowTest { place: NarrowPlace::Ident(name.clone()), then_ty, else_ty, same_record: None });
                         }
                     }
                 }
@@ -2141,7 +2190,7 @@ impl Checker {
         // cannot express.
         if self.literal_members(&matched).is_some() {
             let (then_ty, else_ty) = self.literal_test_narrowing(&place_ty, &matched)?;
-            return Some(NarrowTest { place, then_ty, else_ty });
+            return Some(NarrowTest { place, then_ty, else_ty, same_record: None });
         }
         // A sum-typed identifier narrows to the variant its discriminant names, even when the written
         // variant type spells a recursive child differently from the union's own member.
@@ -2150,9 +2199,17 @@ impl Checker {
                 if let Some(disc) = Type::sum_type_discriminant(&self.resolve_named_body(&place_ty).unwrap_or_else(|| place_ty.clone())) {
                     if let Some(Type::StrLit(v)) = fields.get(&disc) {
                         if let Some((variant, rest)) = self.sum_variant_split(&place_ty, None, v) {
-                            return Some(NarrowTest { place, then_ty: Some(variant), else_ty: rest });
+                            return Some(NarrowTest { place, then_ty: Some(variant), else_ty: rest, same_record: None });
                         }
                     }
+                }
+            }
+        }
+        // A structural test on a value with one matching record member keeps the value as that record.
+        if then_gets_matched {
+            if let NarrowPlace::Ident(_) = &place {
+                if let Some(plan) = self.same_record_plan(&place_ty, &matched) {
+                    return Some(NarrowTest { place, then_ty: Some(plan.member.clone()), else_ty: None, same_record: Some((plan, true)) });
                 }
             }
         }
@@ -2166,7 +2223,7 @@ impl Checker {
         } else {
             (Some(complement), Some(matched))
         };
-        Some(NarrowTest { place, then_ty, else_ty })
+        Some(NarrowTest { place, then_ty, else_ty, same_record: None })
     }
 
     /// Split a sum-typed place type at the variant whose discriminant is `disc_val`: that variant and the
@@ -2280,7 +2337,12 @@ impl Checker {
                 let facts_b = self.compound_condition_narrowings(right);
                 merge_side_into(&mut facts_a, facts_b, Side::Then);
                 // Null out the else side — De Morgan: ¬A ∨ ¬B, can't guarantee a single branch.
-                for f in &mut facts_a { f.else_ty = None; }
+                for f in &mut facts_a {
+                    f.else_ty = None;
+                    if matches!(f.same_record, Some((_, false))) {
+                        f.same_record = None;
+                    }
+                }
                 facts_a
             }
             // `A || B` — else_ty = intersect; then_ty = None.
@@ -2289,7 +2351,12 @@ impl Checker {
                 let facts_b = self.compound_condition_narrowings(right);
                 merge_side_into(&mut facts_a, facts_b, Side::Else);
                 // Null out the then side — De Morgan.
-                for f in &mut facts_a { f.then_ty = None; }
+                for f in &mut facts_a {
+                    f.then_ty = None;
+                    if matches!(f.same_record, Some((_, true))) {
+                        f.same_record = None;
+                    }
+                }
                 facts_a
             }
             // `!inner` — swap then_ty and else_ty for every inner fact.
@@ -2297,6 +2364,9 @@ impl Checker {
                 let mut facts = self.compound_condition_narrowings(operand);
                 for f in &mut facts {
                     std::mem::swap(&mut f.then_ty, &mut f.else_ty);
+                    if let Some((_, holds_in_then)) = &mut f.same_record {
+                        *holds_in_then = !*holds_in_then;
+                    }
                 }
                 facts
             }
@@ -2381,6 +2451,17 @@ impl Checker {
     /// `push_scope` for the branch and undone by the matching `pop_scope`.
     pub(crate) fn apply_null_narrowing(&mut self, narrowing: &Option<NarrowTest>, entering_then: bool) {
         if let Some(test) = narrowing {
+            if let (NarrowPlace::Ident(name), Some((plan, holds_in_then))) = (&test.place, &test.same_record) {
+                if *holds_in_then == entering_then {
+                    if let Some(info) = self.env.lookup(name) {
+                        let (slot, mutable) = (info.slot, info.mutable);
+                        let declared = info.declared_ty.clone().unwrap_or_else(|| info.ty.clone());
+                        self.env.define_narrowed(name.clone(), plan.member.clone(), slot, mutable, declared);
+                        self.push_same_record_facts(name, plan);
+                    }
+                }
+                return;
+            }
             let narrowed_ty = if entering_then { &test.then_ty } else { &test.else_ty };
             if let Some(narrowed_ty) = narrowed_ty {
                 match &test.place {
@@ -2393,7 +2474,7 @@ impl Checker {
                         if let Some(sum_ty) = info_ty.as_ref().and_then(|t| self.resolve_named_body(t).or_else(|| Some(t.clone()))) {
                             if Type::sum_type_eligible(&sum_ty) {
                                 if matches!(narrowed_ty, Type::Object { .. }) {
-                                    self.index_narrowings.push(IndexNarrow { path: PlacePath::Root(name.clone()), ty: narrowed_ty.clone(), dropped: None });
+                                    self.index_narrowings.push(IndexNarrow { path: PlacePath::Root(name.clone()), ty: narrowed_ty.clone(), dropped: None, group: None });
                                 }
                                 return;
                             }
@@ -2417,6 +2498,7 @@ impl Checker {
                             path: path.clone(),
                             ty: self.unroll_named_record_elem(narrowed_ty.clone()),
                             dropped: None,
+                            group: None,
                         });
                     }
                 }
@@ -2461,14 +2543,26 @@ impl Checker {
         outer
     }
 
-    pub(crate) fn clear_index_narrowings_after_call(&mut self) {
+    pub(crate) fn clear_index_narrowings_after_call(&mut self, span: Span) {
         self.index_events.push(None);
         // A sum-variant hint on an immutable binding survives a call: the binding cannot be reassigned
         // and a field write never changes the variant.
-        let kept: Vec<IndexNarrow> = std::mem::take(&mut self.index_narrowings)
-            .into_iter()
-            .filter(|n| matches!(&n.path, PlacePath::Root(name) if self.env.lookup(name).is_some_and(|i| !i.mutable)))
-            .collect();
+        let mut kept = Vec::new();
+        for mut n in std::mem::take(&mut self.index_narrowings) {
+            match &n.path {
+                PlacePath::Root(name) => {
+                    if self.env.lookup(name).is_some_and(|i| !i.mutable) {
+                        kept.push(n);
+                    }
+                }
+                PlacePath::Index(..) => {
+                    if n.dropped.is_none() {
+                        n.dropped = Some(DropCause { span, kind: DropKind::Call });
+                    }
+                    kept.push(n);
+                }
+            }
+        }
         self.index_narrowings = kept;
     }
 
@@ -2533,18 +2627,58 @@ impl Checker {
         self.write_may_hit(base, w_ty, w_key, v_may_null, false)
     }
 
-    /// Drop every index fact the write `container[key] = value` may invalidate. A write through
-    /// another name for the same record can store `Null` where a fact says it is not null.
+    /// Drop every index fact the write `container[key] = value` may invalidate: one through another name
+    /// for the same container, with a key that may be equal and a value the fact does not allow.
     fn drop_facts_hit_by_write(&mut self, w_ty: &Type, w_key: Option<&str>, v_ty: &Type, span: Span) {
         let v = self.drop_resolved(v_ty);
         let v_may_null = type_mentions_null(v_ty) || v.is_any_val() || matches!(v, Type::TypeVar(_) | Type::Null);
         let mut facts = std::mem::take(&mut self.index_narrowings);
         for n in facts.iter_mut() {
-            if n.dropped.is_none() && matches!(n.path, PlacePath::Index(..)) && self.write_may_hit(&n.path, w_ty, w_key, v_may_null, true) {
+            if n.dropped.is_some() || !matches!(n.path, PlacePath::Index(..)) {
+                continue;
+            }
+            if self.write_may_hit(&n.path, w_ty, w_key, self.value_breaks_fact(n, v_ty, v_may_null), true) {
                 n.dropped = Some(DropCause { span, kind: DropKind::Write });
             }
         }
         self.index_narrowings = facts;
+    }
+
+    /// Can storing a value of type `v_ty` into the place of `fact` make the fact false? A fact that only
+    /// says the place is not `Null` is broken by a value that may be `Null`; any other fact by a value that
+    /// is not within its type.
+    fn value_breaks_fact(&self, fact: &IndexNarrow, v_ty: &Type, v_may_null: bool) -> bool {
+        let only_not_null = self.place_path_type(&fact.path).and_then(|t| t.without_null()).is_some_and(|t| t == fact.ty);
+        if only_not_null {
+            v_may_null
+        } else {
+            !self.value_fits_fact(v_ty, &fact.ty)
+        }
+    }
+
+    /// Settle the facts rooted at `root` after a write to `written` (when it is a stable place): a fact
+    /// about a different literal key of the same container still holds, and so does the written place's
+    /// own fact when the value is within its type. Every other fact that mentions `root` is dropped.
+    fn drop_facts_under_root(&mut self, root: &str, written: Option<&PlacePath>, v_ty: &Type, span: Span) {
+        let facts = std::mem::take(&mut self.index_narrowings);
+        let mut kept = Vec::with_capacity(facts.len());
+        for mut n in facts {
+            let sum_hint = matches!(&n.path, PlacePath::Root(r) if r == root);
+            if sum_hint || !place_path_mentions(&n.path, root) {
+                kept.push(n);
+                continue;
+            }
+            if place_path_root(&n.path) != root {
+                continue;
+            }
+            let holds = n.dropped.is_none()
+                && written.is_some_and(|w| paths_are_disjoint(&n.path, w) || (n.group.is_some() && *w == n.path && self.value_fits_fact(v_ty, &n.ty)));
+            if !holds && n.dropped.is_none() {
+                n.dropped = Some(DropCause { span, kind: DropKind::Write });
+            }
+            kept.push(n);
+        }
+        self.index_narrowings = kept;
     }
 
     pub(crate) fn infer_if(&mut self, condition: &Expr, then_branch: &Expr, else_branch: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
@@ -2569,6 +2703,7 @@ impl Checker {
         // a branch are truncated back to here after the branch is checked (the ident-place
         // narrowings are scoped by push_scope/pop_scope instead).
         let index_narrow_base = self.index_narrowings.len();
+        let views_base = self.same_record_views.len();
         let mut kills = std::collections::HashSet::new();
         let mut then_kills = std::collections::HashSet::new();
         let typed_then = self.in_branch(&mut then_kills, |this| {
@@ -2576,7 +2711,7 @@ impl Checker {
             this.apply_narrowings_list(&narrowing_facts, true);
             let r = this.infer_expr(then_branch);
             this.env.pop_scope();
-            this.index_narrowings.truncate(index_narrow_base);
+            this.truncate_facts(index_narrow_base, views_base);
             r
         })?;
         let then_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
@@ -2594,7 +2729,7 @@ impl Checker {
             this.apply_narrowings_list(&narrowing_facts, false);
             let r = this.infer_expr(else_branch);
             this.env.pop_scope();
-            this.index_narrowings.truncate(index_narrow_base);
+            this.truncate_facts(index_narrow_base, views_base);
             r
         })?;
         let else_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
@@ -3227,6 +3362,7 @@ impl Checker {
         // null-test index narrowings. Any narrowing that mentions a block-local binding necessarily
         // goes away here too, since that binding is out of scope after the block.
         let index_narrow_base = self.index_narrowings.len();
+        let views_base = self.same_record_views.len();
         // Forward-declare any function-literal `val` bindings in this block so they can refer
         // to each other regardless of definition order (hoisting, mirrors module-level ADR-024).
         self.forward_declare_functions_in(stmts);
@@ -3237,7 +3373,7 @@ impl Checker {
         for stmt in stmts {
             match self.check_stmt_and_flow(stmt, &mut typed_stmts, &mut diverged) {
                 Ok(()) => {}
-                Err(diag) => { self.env.pop_scope(); self.index_narrowings.truncate(index_narrow_base); return Err(diag); }
+                Err(diag) => { self.env.pop_scope(); self.truncate_facts(index_narrow_base, views_base); return Err(diag); }
             }
         }
         self.in_tail_position = block_tail && !diverged;
@@ -3246,12 +3382,12 @@ impl Checker {
         }
         let typed_final = match self.infer_expr(final_expr) {
             Ok(t) => t,
-            Err(diag) => { self.env.pop_scope(); self.index_narrowings.truncate(index_narrow_base); return Err(diag); }
+            Err(diag) => { self.env.pop_scope(); self.truncate_facts(index_narrow_base, views_base); return Err(diag); }
         };
         self.in_tail_position = block_tail;
         let ty = if diverged { Type::Never } else { typed_final.ty() };
         self.env.pop_scope();
-        self.index_narrowings.truncate(index_narrow_base);
+        self.truncate_facts(index_narrow_base, views_base);
         Ok(TypedExpr::Block { stmts: typed_stmts, expr: Box::new(typed_final), ty, span })
     }
 
@@ -4491,7 +4627,12 @@ impl Checker {
         if let Some(root) = expr_place_root(object) {
             self.index_events.push(Some(root.to_string()));
             // A field write never changes a sum value's variant, so the root's own variant hint survives.
-            self.index_narrowings.retain(|n| matches!(&n.path, PlacePath::Root(r) if r == root) || !place_path_mentions(&n.path, root));
+            let written = match (place_path_of_expr(object), index_key_of_expr(key)) {
+                (Some(base), Some(k)) => Some(PlacePath::Index(Box::new(base), k)),
+                _ => None,
+            };
+            let v_ty = typed_value.ty();
+            self.drop_facts_under_root(root, written.as_ref(), &v_ty, span);
         }
         {
             let w_key = match &typed_key {
@@ -4512,7 +4653,7 @@ impl Checker {
                 // read was nullable) and is NOT a union (codegen hazard, see above).
                 if let Some(slot_value_ty) = read_ty.without_null() {
                     if !matches!(slot_value_ty, Type::Union(_)) && !type_mentions_null(&value_ty) {
-                        self.index_narrowings.push(IndexNarrow { path, ty: slot_value_ty, dropped: None });
+                        self.index_narrowings.push(IndexNarrow { path, ty: slot_value_ty, dropped: None, group: None });
                     }
                 }
             }

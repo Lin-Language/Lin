@@ -1,0 +1,226 @@
+//! A structural `is` test on a value that holds exactly one record member that can match keeps the
+//! value as that same record (issue #1030). The arm sees the member's own type, and for each field the
+//! test tightens it records a fact (an index narrowing) saying what the field holds now. Reading the value
+//! therefore reads the real record, and a write through it changes the real record.
+//!
+//! A fact lasts until something may have changed the field (see `drop_facts_hit_by_write` and
+//! `clear_index_narrowings_after_call`). Using the whole value where the tested type is needed converts it
+//! to that type, as `val n: Named = user` does, and is allowed only while every fact of the test still holds.
+use super::expr::{DropKind, IndexKey, IndexNarrow, PlacePath};
+use super::Checker;
+use crate::types::Type;
+
+/// What a structural `is` test teaches about one record member of the tested value.
+#[derive(Clone)]
+pub(crate) struct SamePlan {
+    /// The one record member that can match. The tested binding has this type inside the arm.
+    pub(crate) member: Type,
+    /// The tested type, for a use of the whole value.
+    pub(crate) target: Type,
+    /// Per tightened field, the path of field names from the member and the type the test leaves it.
+    pub(crate) facts: Vec<(Vec<String>, Type)>,
+}
+
+/// The facts of one test on one binding, kept so the whole value can be offered as the tested type.
+pub(crate) struct SameView {
+    pub(crate) name: String,
+    pub(crate) slot: usize,
+    pub(crate) target: Type,
+    pub(crate) paths: Vec<(PlacePath, Type)>,
+}
+
+enum Refined {
+    /// The field cannot hold the tested type, so this member cannot match.
+    CannotMatch,
+    /// A shape this feature does not handle: the test keeps converting.
+    Unsupported,
+    Holds,
+}
+
+const MAX_DEPTH: usize = 6;
+
+fn field_path(name: &str, fields: &[String]) -> PlacePath {
+    let mut p = PlacePath::Root(name.to_string());
+    for f in fields {
+        p = PlacePath::Index(Box::new(p), IndexKey::StrLit(f.clone()));
+    }
+    p
+}
+
+impl Checker {
+    fn resolved(&self, t: &Type) -> Type {
+        self.resolve_named_body(t).unwrap_or_else(|| t.clone())
+    }
+
+    fn union_members(&self, t: &Type) -> Vec<Type> {
+        match self.resolved(t) {
+            Type::Union(ms) => ms.iter().map(|m| self.resolved(m)).collect(),
+            other => vec![other],
+        }
+    }
+
+    /// The plan for `scrutinee is target`, when the scrutinee holds exactly one record member that can
+    /// match and the test is not an exact-member test (which already narrows to that member).
+    pub(crate) fn same_record_plan(&self, scrutinee: &Type, target: &Type) -> Option<SamePlan> {
+        let t = self.resolved(target);
+        let Type::Object { fields: target_fields, .. } = &t else { return None };
+        if target_fields.is_empty() {
+            return None;
+        }
+        let s = self.resolved(scrutinee);
+        if Type::sum_type_eligible(&s) || s == t || scrutinee.without_variant(target).is_some() {
+            return None;
+        }
+        let members: Vec<Type> = match &s {
+            Type::Union(ms) => ms.clone(),
+            other => vec![other.clone()],
+        };
+        let dynamic = |m: &Type| {
+            let r = self.resolved(m);
+            r.is_any_val() || matches!(r, Type::TypeVar(_) | Type::Map { .. })
+        };
+        if members.iter().any(dynamic) {
+            return None;
+        }
+        let mut found: Option<SamePlan> = None;
+        for m in &members {
+            let r = self.resolved(m);
+            if !matches!(r, Type::Object { .. }) {
+                continue;
+            }
+            let mut facts = Vec::new();
+            match self.refine_fields(&r, &t, &mut Vec::new(), &mut facts, 0) {
+                Refined::CannotMatch => {}
+                Refined::Unsupported => return None,
+                Refined::Holds => {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(SamePlan { member: m.clone(), target: target.clone(), facts });
+                }
+            }
+        }
+        found
+    }
+
+    fn refine_fields(&self, member: &Type, target: &Type, prefix: &mut Vec<String>, facts: &mut Vec<(Vec<String>, Type)>, depth: usize) -> Refined {
+        let (Type::Object { fields: mf, .. }, Type::Object { fields: tf, .. }) = (member, target) else { return Refined::Unsupported };
+        for (k, target_field) in tf {
+            let Some(member_field) = mf.get(k) else { return Refined::CannotMatch };
+            prefix.push(k.clone());
+            let r = self.refine_value(member_field, target_field, prefix, facts, depth);
+            prefix.pop();
+            match r {
+                Refined::Holds => {}
+                other => return other,
+            }
+        }
+        Refined::Holds
+    }
+
+    fn refine_value(&self, member_field: &Type, target_field: &Type, prefix: &mut Vec<String>, facts: &mut Vec<(Vec<String>, Type)>, depth: usize) -> Refined {
+        let (r, t) = (self.resolved(member_field), self.resolved(target_field));
+        if r == t {
+            return Refined::Holds;
+        }
+        if depth >= MAX_DEPTH || Type::sum_type_eligible(&r) || Type::sum_type_eligible(&t) {
+            return Refined::Unsupported;
+        }
+        let (rm, tm) = (self.union_members(&r), self.union_members(&t));
+        let literal_of = |lit: &Type| match lit {
+            Type::StrLit(_) => rm.iter().any(|b| matches!(b, Type::Str)),
+            Type::IntLit(_) => rm.iter().any(|b| matches!(b, Type::Int32)),
+            _ => false,
+        };
+        if let (Type::Object { .. }, Type::Object { .. }) = (&r, &t) {
+            return self.refine_fields(&r, &t, prefix, facts, depth + 1);
+        }
+        if tm.iter().all(|x| rm.contains(x) || literal_of(x)) {
+            facts.push((prefix.clone(), target_field.clone()));
+            return Refined::Holds;
+        }
+        if rm.iter().all(|x| tm.contains(x)) {
+            return Refined::Holds;
+        }
+        if let ([tm @ Type::Object { .. }], Type::Union(_)) = (tm.as_slice(), &r) {
+            let records: Vec<&Type> = rm.iter().filter(|m| matches!(m, Type::Object { .. })).collect();
+            if let [only] = records.as_slice() {
+                facts.push((prefix.clone(), (*only).clone()));
+                return self.refine_fields(only, tm, prefix, facts, depth + 1);
+            }
+        }
+        Refined::Unsupported
+    }
+
+    /// Record the facts of `plan` for the binding `name` and remember them as one view of it.
+    pub(crate) fn push_same_record_facts(&mut self, name: &str, plan: &SamePlan) {
+        if plan.facts.is_empty() {
+            return;
+        }
+        let Some(slot) = self.env.lookup(name).map(|i| i.slot) else { return };
+        let group = self.same_record_views.len();
+        let mut paths = Vec::new();
+        for (fields, ty) in &plan.facts {
+            let path = field_path(name, fields);
+            self.index_narrowings.push(IndexNarrow { path: path.clone(), ty: ty.clone(), dropped: None, group: Some(group) });
+            paths.push((path, ty.clone()));
+        }
+        self.same_record_views.push(SameView { name: name.to_string(), slot, target: plan.target.clone(), paths });
+    }
+
+    /// Drop the facts above `len` and those of every test made since `views_base`, which a scope that
+    /// removed earlier entries may have left below `len`.
+    pub(crate) fn truncate_facts(&mut self, len: usize, views_base: usize) {
+        self.index_narrowings.truncate(len);
+        self.end_same_record_scope(views_base);
+    }
+
+    /// Forget the facts of every test made since `views_base` (the length of `same_record_views` when the
+    /// scope opened).
+    pub(crate) fn end_same_record_scope(&mut self, views_base: usize) {
+        self.index_narrowings.retain(|n| n.group.is_none_or(|g| g < views_base));
+    }
+
+    /// The tested type of `name`, while every fact its structural `is` test recorded still holds.
+    pub(crate) fn live_same_record_view(&self, name: &str) -> Option<Type> {
+        let slot = self.env.lookup(name)?.slot;
+        let group = self.index_narrowings.iter().rev().filter_map(|n| n.group).find(|g| {
+            let v = &self.same_record_views[*g];
+            v.name == name && v.slot == slot
+        })?;
+        let view = &self.same_record_views[group];
+        let live = view.paths.iter().all(|(p, ty)| {
+            self.index_narrowings.iter().rev().find(|n| n.path == *p).is_some_and(|n| n.dropped.is_none() && n.group == Some(group) && n.ty == *ty)
+        });
+        live.then(|| view.target.clone())
+    }
+
+    /// A use of the whole binding `name` where `expected` is needed: when the binding does not fit but
+    /// its tested type does and every fact still holds, the use is typed as the tested type, which
+    /// converts the value as `val n: Named = user` does.
+    pub(crate) fn whole_value_view(&self, name: &str, current: &Type, expected: &Type) -> Option<Type> {
+        let view = self.live_same_record_view(name)?;
+        let flexible = expected.is_any_val() || expected.contains_type_var();
+        (!flexible && !self.types_compatible(current, expected) && self.types_compatible(&view, expected)).then_some(view)
+    }
+
+    /// Does storing a value of type `value` leave a place known to hold `fact` within `fact`?
+    pub(crate) fn value_fits_fact(&self, value: &Type, fact: &Type) -> bool {
+        let fact_members = self.flat_union_members(fact);
+        self.flat_union_members(value).iter().all(|v| {
+            fact_members.iter().any(|f| match (v, f) {
+                (Type::StrLit(_), Type::Str) | (Type::IntLit(_), Type::Int32) => true,
+                _ => v == f,
+            })
+        })
+    }
+
+    /// The explanation of a dropped fact, by what dropped it.
+    pub(crate) fn drop_reason(kind: DropKind) -> &'static str {
+        match kind {
+            DropKind::Write => "this write may change the value through another name, so the earlier check no longer holds",
+            DropKind::Call => "this call may change the value, so the earlier check no longer holds",
+            DropKind::FunctionBody => "a function body may run later, after the earlier check stopped holding",
+        }
+    }
+}
