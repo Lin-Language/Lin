@@ -845,3 +845,36 @@ print("${need(u["name"])}")
 "##);
     assert!(msg.contains("String | Null"), "{msg}");
 }
+
+#[test]
+fn test_is_on_an_inline_record_parameter_keeps_the_callers_record() {
+    let out = run(r##"import { print } from "std/io"
+import { length } from "std/array"
+type User = { "name": String | Null }
+type Wide = { "name": String | Null, "age": Int32 }
+type Named = { "name": String }
+val need = (s: String): Int32 => length(s)
+val f = (u: { "name": String | Null }): Int32 =>
+  match u
+    is Named =>
+      u["name"] = "Bob"
+      val n: String = u["name"]
+      return need(u["name"]) + need(n)
+    else => return -1
+val g = (u: { "name": String | Null } | Int32): Int32 =>
+  match u
+    is Named =>
+      u["name"] = "Zed"
+      return need(u["name"])
+    else => return -1
+val exact: User = { "name": "Al" }
+val wide: Wide = { "name": "Al", "age": 3 }
+val wide2: Wide = { "name": null, "age": 3 }
+print("${f(exact)} ${exact["name"]}")
+print("${f(wide)} ${wide["name"]}")
+print("${f(wide2)} ${wide2["name"]} ${wide2["age"]}")
+print("${g(exact)} ${exact["name"]}")
+print("${g(wide)} ${wide["name"]}")
+"##);
+    assert_eq!(out, vec!["6 Bob", "6 Bob", "-1 null 3", "3 Zed", "3 Zed"]);
+}

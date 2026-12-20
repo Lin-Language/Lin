@@ -71,14 +71,15 @@ impl Checker {
         if target_fields.is_empty() {
             return None;
         }
-        let s = self.resolved(scrutinee);
+        let s = crate::compat::declared_object_type(&self.resolved(scrutinee));
         if Type::sum_type_eligible(&s) || s == t || scrutinee.without_variant(target).is_some() {
             return None;
         }
-        let members: Vec<Type> = match &s {
-            Type::Union(ms) => ms.clone(),
-            other => vec![other.clone()],
+        let originals: Vec<Type> = match self.resolved(scrutinee) {
+            Type::Union(ms) => ms,
+            other => vec![other],
         };
+        let members: Vec<Type> = originals.iter().map(crate::compat::declared_object_type).collect();
         let dynamic = |m: &Type| {
             let r = self.resolved(m);
             r.is_any_val() || matches!(r, Type::TypeVar(_) | Type::Map { .. })
@@ -87,7 +88,7 @@ impl Checker {
             return None;
         }
         let mut found: Option<SamePlan> = None;
-        for m in &members {
+        for (m, original) in members.iter().zip(&originals) {
             let r = self.resolved(m);
             if !matches!(r, Type::Object { .. }) {
                 continue;
@@ -100,7 +101,7 @@ impl Checker {
                     if found.is_some() {
                         return None;
                     }
-                    found = Some(SamePlan { member: m.clone(), target: target.clone(), facts });
+                    found = Some(SamePlan { member: original.clone(), target: target.clone(), facts });
                 }
             }
         }
