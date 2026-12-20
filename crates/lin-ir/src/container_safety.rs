@@ -316,9 +316,6 @@ impl<'a> Pass<'a> {
 
     fn copy_use_def(&self, module: &str, def: &TypedExpr, idx: usize, declared: &Type, caller: &Type) -> Option<CopyUse> {
         let TypedExpr::Function { params, body, .. } = def else { return None };
-        if params.get(idx).is_some_and(|p| lin_check::compat::record_bound_of(&p.ty).is_some()) {
-            return Some(CopyUse::default());
-        }
         let id = (def as *const TypedExpr as usize, idx);
         if self.copy_visiting.borrow().len() >= 12 {
             return None;
@@ -422,8 +419,9 @@ impl<'a> Pass<'a> {
             self.copy_visiting.borrow_mut().clear();
             self.copy_use(key, f, i, d, c)
         };
+        let shares = |f: &TypedExpr, i: usize| self.takes_caller_record(key, f, i);
         let seen: HashSet<u32> = out.iter().map(|d| d.span.start).collect();
-        for r in module_copy_writes(&m.statements, &ix.decl, &classify, &anon_fn, &sub, &copy_sub) {
+        for r in module_copy_writes(&m.statements, &ix.decl, &classify, &anon_fn, &sub, &copy_sub, &shares) {
             let RejectReason::WriteToCopy { declared, caller, .. } = &r.reason else { continue };
             if seen.contains(&r.span.start) {
                 continue;
@@ -447,13 +445,13 @@ impl<'a> Pass<'a> {
         let callee = self.callee_name(key, func);
         let use_of = |declared: &Type, origin: &Type| self.copy_use(key, func, idx, declared, origin);
         let same_file = matches!(self.resolve(key, func), Res::Def { module, .. } if module == key);
-        self.check_copy(key, ix, &callee, &use_of, same_file, arg, param, out);
-        self.check_function_value_arg(key, func, arg, param, out);
+        self.check_copy(key, ix, &callee, &use_of, same_file, self.takes_caller_record(key, func, idx), arg, param, out);
+        self.check_function_value_arg(key, ix, func, arg, param, out);
     }
 
     /// A function handed over as a value is called with what the receiver passes it: a record of
     /// another layout is converted to a copy on each call.
-    fn check_function_value_arg(&self, key: &str, func: &TypedExpr, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
+    fn check_function_value_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
         let (Type::Function { params: want, .. }, Type::Function { params: have, .. }) = (param, arg.ty()) else { return };
         let inner = strip_coerce(arg);
         if !matches!(inner, TypedExpr::LocalGet { .. }) {
@@ -467,13 +465,32 @@ impl<'a> Pass<'a> {
                 }
             }
         }
+        // The values of an array literal of narrowed names were converted when the literal was built.
+        let mut origin_binds: HashMap<u32, Type> = HashMap::new();
+        if let (Type::Function { params: all, .. }, TypedExpr::Call { args, .. }) = (func.ty(), self.current_call.borrow().as_ref().unwrap_or(arg)) {
+            for (p, a) in all.iter().zip(args) {
+                if !matches!(p, Type::Function { .. }) {
+                    bind_tvars(p, &literal_origin_ty(ix, a), &mut origin_binds);
+                }
+            }
+        }
         for (j, (w, h)) in want.iter().zip(&have).enumerate() {
-            let w = subst_tvars(w, &binds);
-            if w.contains_type_var() || h.contains_type_var() || !conversion_copies(&w, h) || matches!(h, Type::Array(_) | Type::Map { .. }) {
+            let (origin, w) = (subst_tvars(w, &origin_binds), subst_tvars(w, &binds));
+            let hidden = lin_check::compat::record_bound_of(h).is_some();
+            if w.contains_type_var() || (h.contains_type_var() && !hidden) || matches!(h, Type::Array(_) | Type::Map { .. }) {
                 continue;
             }
+            let narrowed_copy = !origin.contains_type_var() && conversion_copies(&origin, &w);
+            let (declared, from) = if narrowed_copy {
+                (w.clone(), origin)
+            } else if !hidden && conversion_copies(&w, h) && !self.takes_caller_record(key, inner, j) {
+                (h.clone(), w.clone())
+            } else {
+                continue;
+            };
             self.copy_visiting.borrow_mut().clear();
-            let Some(wr) = self.copy_use(key, inner, j, h, &w).and_then(|u| u.write) else { continue };
+            let Some(wr) = self.copy_use(key, inner, j, &declared, &from).and_then(|u| u.write) else { continue };
+            let (w, h) = (from, &declared);
             let name = self.callee_name(key, inner);
             let RejectReason::WriteToCopy { path, .. } = &wr.reason else { continue };
             out.push(
@@ -494,7 +511,7 @@ impl<'a> Pass<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn check_copy(&self, key: &str, ix: &ModIndex<'a>, callee: &str, use_of: &dyn Fn(&Type, &Type) -> Option<CopyUse>, same_file: bool, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
+    fn check_copy(&self, key: &str, ix: &ModIndex<'a>, callee: &str, use_of: &dyn Fn(&Type, &Type) -> Option<CopyUse>, same_file: bool, callee_shares: bool, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
         let mut tos: Vec<Type> = Vec::new();
         let mut inner = arg;
         while let TypedExpr::Coerce { expr, to, .. } = inner {
@@ -515,11 +532,14 @@ impl<'a> Pass<'a> {
         };
         let mut from = origin.clone();
         let mut copied: Option<Type> = None;
-        for to in tos.iter().rev().chain(std::iter::once(param)) {
+        let steps = tos.len() + 1;
+        for (n, to) in tos.iter().rev().chain(std::iter::once(param)).enumerate() {
             if to.contains_type_var() && !to.is_any_val() {
                 continue;
             }
-            if conversion_copies(&from, to) {
+            // A callee that takes the caller's own record is not handed a converted copy by its parameter.
+            let is_param_step = n + 1 == steps;
+            if conversion_copies(&from, to) && !(is_param_step && callee_shares) {
                 copied = Some(to.clone());
             }
             from = to.clone();
@@ -712,7 +732,7 @@ impl<'a> Pass<'a> {
             for (i, p) in params.iter().enumerate() {
                 let Some(d) = &p.default else { continue };
                 let use_of = |declared: &Type, origin: &Type| self.copy_use_def(key, e, i, declared, origin);
-                self.check_copy(key, ix, "this function", &use_of, true, d, &p.ty, out);
+                self.check_copy(key, ix, "this function", &use_of, true, false, d, &p.ty, out);
             }
         }
         for_each_child(e, &mut |c| self.walk(key, ix, c, out));
@@ -880,6 +900,19 @@ fn subst_tvars(t: &Type, binds: &HashMap<u32, Type>) -> Type {
 /// that goes to a copy.
 fn lost_write(span: lin_common::Span, may: bool, message: String) -> Diagnostic {
     if may { Diagnostic::warning(span, message) } else { Diagnostic::error(span, message) }
+}
+
+/// The type of an array literal as its elements were declared: an element that is a narrowed name has
+/// the type it was declared with.
+fn literal_origin_ty(ix: &ModIndex<'_>, e: &TypedExpr) -> Type {
+    if let TypedExpr::MakeArray { elements, .. } = strip_coerce(e) {
+        if let Some(TypedExpr::LocalGet { slot, ty, .. }) = elements.first().map(strip_coerce) {
+            if let Some(d) = ix.decl.get(slot).filter(|d| *d != ty) {
+                return Type::Array(Box::new(d.clone()));
+            }
+        }
+    }
+    e.ty()
 }
 
 fn strip_coerce(mut e: &TypedExpr) -> &TypedExpr {

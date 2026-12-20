@@ -117,6 +117,9 @@ pub type CopySub<'a> = dyn Fn(&TypedExpr, usize, &Type, &Type) -> Option<CopyUse
 
 /// The lost write of a known function whose inline record parameter at a position holds a caller's
 /// record of the given type; `None` when there is none or the function cannot be looked into.
+/// Whether the function called takes the caller's own record at an argument position.
+pub type SharesFn<'a> = dyn Fn(&TypedExpr, usize) -> bool + 'a;
+
 pub type LayoutSub<'a> = dyn Fn(&TypedExpr, usize, &Type) -> Option<Reject> + 'a;
 
 fn contains_copied(k: &Kind) -> bool {
@@ -433,6 +436,8 @@ struct Walker<'a> {
     /// Slots that hold a caller's record of a known type (an inline record parameter and its aliases).
     layouts: HashMap<usize, Type>,
     layout_sub: Option<&'a LayoutSub<'a>>,
+    /// Whether a known function takes the caller's own record at an argument position (an inline record parameter).
+    shares: Option<&'a SharesFn<'a>>,
 }
 
 fn is_fresh_literal(e: &TypedExpr) -> bool {
@@ -750,6 +755,7 @@ impl Walker<'_> {
             decl: None,
             layouts: HashMap::new(),
             layout_sub: None,
+            shares: None,
         };
         let top = w.eval(&body);
         w.escape(&top);
@@ -869,7 +875,7 @@ impl Walker<'_> {
                         }
                         // A named or local record of another layout handed to a record parameter is a copy
                         // there: what the callee returns of it is still that copy.
-                        (None, Some(p)) if self.decl.is_some() && matches!(k, Kind::Plain) && !p.contains_type_var() && !matches!(p, Type::Array(_) | Type::Map { .. }) => {
+                        (None, Some(p)) if self.decl.is_some() && !self.shares.is_some_and(|s| s(func, i)) && matches!(k, Kind::Plain) && !p.contains_type_var() && !matches!(p, Type::Array(_) | Type::Map { .. }) => {
                             let mut inner = a;
                             while let TypedExpr::Coerce { expr, .. } = inner {
                                 inner = expr;
@@ -1286,7 +1292,7 @@ pub fn judge(
     if !any_view {
         return Verdict::Share;
     }
-    let mut w = Walker { classify, anon_fn, sub, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false, may_alias: HashSet::new(), copy_sub: None, copy_use: CopyUse::default(), fn_depth: 0, copy_writes: Vec::new(), decl: None, layouts: HashMap::new(), layout_sub: None };
+    let mut w = Walker { classify, anon_fn, sub, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false, may_alias: HashSet::new(), copy_sub: None, copy_use: CopyUse::default(), fn_depth: 0, copy_writes: Vec::new(), decl: None, layouts: HashMap::new(), layout_sub: None, shares: None };
     let top = w.eval(body);
     w.escape(&top);
     if let Some(r) = w.reject {
@@ -1341,6 +1347,7 @@ pub fn judge_copy(
         decl: None,
         layouts: HashMap::new(),
         layout_sub: None,
+        shares: None,
     };
     let top = w.eval(body);
     let mut u = w.copy_use;
@@ -1358,6 +1365,7 @@ pub fn module_copy_writes(
     anon_fn: &dyn Fn(&TypedExpr) -> Option<TypedExpr>,
     sub: &SubJudge<'_>,
     copy_sub: &CopySub<'_>,
+    shares: &SharesFn<'_>,
 ) -> Vec<Reject> {
     let mut w = Walker {
         classify,
@@ -1380,6 +1388,7 @@ pub fn module_copy_writes(
         decl: Some(decl),
         layouts: HashMap::new(),
         layout_sub: None,
+        shares: Some(shares),
     };
     for s in stmts {
         w.stmt(s);
@@ -1423,6 +1432,7 @@ pub fn judge_layout(
         decl: None,
         layouts: HashMap::from([(p.slot, caller.clone())]),
         layout_sub: Some(layout_sub),
+        shares: None,
     };
     w.eval(body);
     w.copy_writes.into_iter().next()
