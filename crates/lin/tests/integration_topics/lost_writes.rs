@@ -199,3 +199,36 @@ print("${{e}}")
     );
     assert_eq!(run(&src), &[r#"[{"v": 50, "id": 2}, {"v": 1, "id": 9}]"#, "{\"v\": 7} []", r#"[{"v": 60}]"#]);
 }
+
+const NARROWED: &str = r##"import { print } from "std/io"
+import { for } from "std/iter"
+type Base = { "v": Int32 }
+type Acc = { "v": Int32, "id": Int32 }
+type Opt = { "v": Int32 | Null }
+val hw = (q: Base): Null =>
+  q["v"] = q["v"] + 1000
+  return null
+val hwi = (q: { "v": Int32 }): Null =>
+  q["v"] = q["v"] + 2000
+  return null
+"##;
+
+#[test]
+fn test_a_narrowed_value_in_an_array_literal_passed_to_a_callback_is_not_lost_silently() {
+    let nullable = |f: &str| {
+        format!(
+            "{NARROWED}{f}\nval c: Opt = {{ \"v\": 1 }}\nmatch c\n  is Base =>\n    [c].for(f)\n    null\n  else => print(\"else\")\nprint(\"root ${{c[\"v\"] ?? -1}}\")\n"
+        )
+    };
+    let through_helper = nullable("val f = (p: { \"v\": Int32 }) =>\n  hw(p)\n  return null");
+    let (ok, text) = check(&through_helper);
+    assert!(!ok && text.contains("would not reach"), "got: {text}");
+    let through_inline = nullable("val f = (p: { \"v\": Int32 }) =>\n  hwi(p)\n  return null");
+    let (ok, text) = check(&through_inline);
+    assert!(!ok && text.contains("would not reach"), "got: {text}");
+    let any = format!(
+        "{NARROWED}val f = (p: {{ \"v\": Int32 }}) =>\n  hw(p)\n  return null\nval a: Acc = {{ \"v\": 1, \"id\": 5 }}\nval c: AnyVal = a\nmatch c\n  is Base =>\n    [c].for(f)\n    null\n  else => print(\"else\")\nprint(\"root ${{a[\"v\"]}}\")\n"
+    );
+    let (ok, text) = check(&any);
+    assert!(ok && text.contains("may"), "got: {text}");
+}

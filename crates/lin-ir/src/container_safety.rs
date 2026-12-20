@@ -392,9 +392,14 @@ impl<'a> Pass<'a> {
         let inner = strip_coerce(arg);
         let who = value_name(ix, inner);
         let callee = self.callee_name(key, func);
+        self.push_layout_error(&r, who, callee, &caller, inner.span(), out);
+    }
+
+    fn push_layout_error(&self, r: &Reject, who: String, callee: String, caller: &Type, span: lin_common::Span, out: &mut Vec<Diagnostic>) {
+        let RejectReason::WriteToCopy { declared, .. } = &r.reason else { return };
         out.push(
             Diagnostic::error(
-                inner.span(),
+                span,
                 format!(
                     "{who} is a {caller}, but {callee} hands its parameter `{p}` on to a function that takes a `{declared}`, which holds exactly its own fields, so that function gets a copy; it writes through the copy, and that write would not reach {who}",
                     p = r.param
@@ -480,8 +485,39 @@ impl<'a> Pass<'a> {
             if w.contains_type_var() || (h.contains_type_var() && !hidden) || matches!(h, Type::Array(_) | Type::Map { .. }) {
                 continue;
             }
-            let narrowed_copy = !origin.contains_type_var() && conversion_copies(&origin, &w);
-            let (declared, from) = if narrowed_copy {
+            if hidden && !w.contains_type_var() && matches!(w, Type::Object { .. }) {
+                self.copy_visiting.borrow_mut().clear();
+                self.depth.set(0);
+                let jv = self.judge_hidden(key, inner, j, &w);
+                if let Some(Verdict::Reject(r)) = jv {
+                    let callee = self.callee_name(key, inner);
+                    let what = match &r.reason {
+                        RejectReason::Write { path, declared, caller } => format!("writes `{}{path}` as {declared}, but the value it is called with has the field as {caller}", r.param),
+                        RejectReason::Passed { callee: c, path, declared, caller } => format!("passes `{}{path}` to '{c}', which writes through it as {declared}, but the value it is called with has the field as {caller}", r.param),
+                        _ => String::new(),
+                    };
+                    if !what.is_empty() {
+                        out.push(
+                            Diagnostic::error(inner.span(), format!("{callee} {what}, so the write would go to a copy"))
+                                .with_help(format!("declare the field with the caller's type, or pass a value typed exactly as `{callee}` expects")),
+                        );
+                        continue;
+                    }
+                }
+                self.copy_visiting.borrow_mut().clear();
+                if let Some(r) = self.layout_use(key, inner, j, &w) {
+                    let callee = self.callee_name(key, inner);
+                    self.push_layout_error(&r, format!("the value passed to {callee}"), callee, &w, inner.span(), out);
+                    continue;
+                }
+            }
+            let narrowed_copy = (!origin.contains_type_var() || origin.is_any_val()) && conversion_copies(&origin, &w);
+            // A record narrowed by `is` to a type it is not assignable to keeps its own layout, so an inline
+            // record parameter gets a converted copy of it.
+            let bound = lin_check::compat::record_bound_of(h).filter(|b| matches!(b, Type::Object { .. }) && matches!(w, Type::Object { .. }) && !lin_check::compat::is_compatible(&w, b));
+            let (declared, from) = if let Some(b) = bound.filter(|b| conversion_copies(&w, b)) {
+                (b, w.clone())
+            } else if narrowed_copy {
                 (w.clone(), origin)
             } else if !hidden && conversion_copies(&w, h) && !self.takes_caller_record(key, inner, j) {
                 (h.clone(), w.clone())
@@ -493,12 +529,15 @@ impl<'a> Pass<'a> {
             let (w, h) = (from, &declared);
             let name = self.callee_name(key, inner);
             let RejectReason::WriteToCopy { path, .. } = &wr.reason else { continue };
+            let may = w.is_any_val();
             out.push(
-                Diagnostic::error(
+                lost_write(
                     inner.span(),
+                    may,
                     format!(
-                        "{name} is called here with a {w}, but it takes a `{h}`, which holds exactly its own fields, so each call passes it a copy; {name} writes `{p}{path}`, and that write would not reach the {w}",
-                        p = wr.param
+                        "{name} is called here with a {w}, but it takes a `{h}`, which holds exactly its own fields, so each call {may_pass} it a copy; {name} writes `{p}{path}`, and that write would not reach the {w}",
+                        p = wr.param,
+                        may_pass = if may { "may pass" } else { "passes" }
                     ),
                 )
                 .with_help(format!(
@@ -592,6 +631,20 @@ impl<'a> Pass<'a> {
         v
     }
 
+    /// The verdict for giving the record `real` to the inline record parameter at `idx` of the function `func`.
+    fn judge_hidden(&self, key: &str, func: &TypedExpr, idx: usize, real: &Type) -> Option<Verdict> {
+        let Res::Def { func: TypedExpr::Function { params, body, .. }, module, .. } = self.resolve(key, func) else { return None };
+        let closed = close_hidden_params(params);
+        let module = module.as_str();
+        let classify = |f: &TypedExpr| self.classify(module, f);
+        let anon_fn = |f: &TypedExpr| match self.resolve(module, f) {
+            Res::Def { func, .. } => Some(func.clone()),
+            _ => None,
+        };
+        let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(module, f, i, r);
+        Some(judge(&closed, body, &[(idx, real.clone())], &classify, &anon_fn, &sub))
+    }
+
     fn judge_def(&self, module: &str, def: &TypedExpr, idx: usize, real: &Type) -> Option<Verdict> {
         let TypedExpr::Function { params, body, .. } = def else { return None };
         let classify = |f: &TypedExpr| self.classify(module, f);
@@ -600,7 +653,8 @@ impl<'a> Pass<'a> {
             _ => None,
         };
         let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(module, f, i, r);
-        Some(judge(params, body, &[(idx, real.clone())], &classify, &anon_fn, &sub))
+        let closed = close_hidden_params(params);
+        Some(judge(&closed, body, &[(idx, real.clone())], &classify, &anon_fn, &sub))
     }
 
     fn check_module(&self, key: &str, out: &mut Vec<Diagnostic>) {
@@ -913,6 +967,17 @@ fn literal_origin_ty(ix: &ModIndex<'_>, e: &TypedExpr) -> Type {
         }
     }
     e.ty()
+}
+
+/// The parameters with each inline record parameter typed as the record it declares.
+fn close_hidden_params(params: &[TypedParam]) -> Vec<TypedParam> {
+    let mut closed = params.to_vec();
+    for p in closed.iter_mut() {
+        if let Some(Type::Object { fields, .. }) = lin_check::compat::record_bound_of(&p.ty) {
+            p.ty = Type::object_sealing(fields);
+        }
+    }
+    closed
 }
 
 fn strip_coerce(mut e: &TypedExpr) -> &TypedExpr {
