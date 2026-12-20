@@ -1449,6 +1449,9 @@ impl Checker {
         // `obj`/`key` denote the same slot; the narrowing only drops `Null`.
         match self.lookup_index_narrowing(object, key).map(|n| (n.ty.clone(), n.dropped)) {
             Some((narrowed, None)) => {
+                if let Some(read) = self.stored_field_read(&typed_obj, object, &typed_key, &narrowed, span) {
+                    return Ok(read);
+                }
                 return Ok(TypedExpr::Index {
                     object: Box::new(typed_obj),
                     key: Box::new(typed_key),
@@ -2457,7 +2460,7 @@ impl Checker {
                         let (slot, mutable) = (info.slot, info.mutable);
                         let declared = info.declared_ty.clone().unwrap_or_else(|| info.ty.clone());
                         self.env.define_narrowed(name.clone(), plan.member.clone(), slot, mutable, declared);
-                        self.push_same_record_facts(name, plan);
+                        self.enter_same_record(name, plan);
                     }
                 }
                 return;
@@ -4658,6 +4661,7 @@ impl Checker {
                 }
             }
         }
+        let stored_target = if sum_write_ty.is_none() { self.stored_value_chain(&typed_obj, object) } else { None };
         let typed_value = match (&sum_write_ty, &obj_ty, &typed_key) {
             (Some(_), Type::Object { fields, .. }, TypedExpr::StringLit(k, _, _)) => match fields.get(k) {
                 Some(field_ty) if typed_value.ty() != *field_ty => {
@@ -4678,6 +4682,12 @@ impl Checker {
             }
             None => (typed_obj, obj_ty),
         };
+        if let Some(chain) = stored_target {
+            let any = Type::TypeVar(u32::MAX);
+            let from = typed_value.ty();
+            let value = if from.is_any_val() { typed_value } else { TypedExpr::Coerce { span: typed_value.span(), expr: Box::new(typed_value), from, to: any.clone() } };
+            return Ok(TypedExpr::IndexSet { object: Box::new(chain), key: Box::new(typed_key), value: Box::new(value), obj_ty: any, span });
+        }
         Ok(TypedExpr::IndexSet {
             object: Box::new(typed_obj),
             key: Box::new(typed_key),

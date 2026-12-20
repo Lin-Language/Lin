@@ -84,7 +84,7 @@ impl Checker {
                 self.env.define(name.to_string(), narrowed_ty.clone(), false);
             }
             if let Some(p) = &plan {
-                self.push_same_record_facts(name, p);
+                self.enter_same_record(name, p);
             }
         }
         Ok(TypedMatchPattern::Is(tp))

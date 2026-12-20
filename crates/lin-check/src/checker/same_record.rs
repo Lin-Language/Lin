@@ -8,7 +8,11 @@
 //! to that type, as `val n: Named = user` does, and is allowed only while every fact of the test still holds.
 use super::expr::{DropKind, IndexKey, IndexNarrow, PlacePath};
 use super::Checker;
+use crate::classify::{classify, BoxedKind, TypeClass};
+use crate::typed_ir::TypedExpr;
 use crate::types::Type;
+use lin_common::Span;
+use lin_parse::ast::Expr;
 
 /// What a structural `is` test teaches about one record member of the tested value.
 #[derive(Clone)]
@@ -152,8 +156,10 @@ impl Checker {
         Refined::Unsupported
     }
 
-    /// Record the facts of `plan` for the binding `name` and remember them as one view of it.
-    pub(crate) fn push_same_record_facts(&mut self, name: &str, plan: &SamePlan) {
+    /// Keep the binding `name` (just narrowed to the plan's member) as the same record, and record the
+    /// facts of `plan` as one view of it.
+    pub(crate) fn enter_same_record(&mut self, name: &str, plan: &SamePlan) {
+        self.env.mark_same_record(name);
         if plan.facts.is_empty() {
             return;
         }
@@ -179,6 +185,50 @@ impl Checker {
     /// scope opened).
     pub(crate) fn end_same_record_scope(&mut self, views_base: usize) {
         self.index_narrowings.retain(|n| n.group.is_none_or(|g| g < views_base));
+    }
+
+    /// The slot of `name` when it is kept as the same record and its value is stored as a boxed union, so
+    /// that a read or write has to go to the stored value to see (or change) the real record.
+    fn boxed_same_record_slot(&self, name: &str) -> Option<usize> {
+        let info = self.env.lookup(name)?;
+        if !info.same_record || !matches!(self.resolved(&info.ty), Type::Object { .. }) {
+            return None;
+        }
+        let declared = self.resolved(info.declared_ty.as_ref()?);
+        matches!(classify(&declared), TypeClass::Boxed(BoxedKind::Union)).then_some(info.slot)
+    }
+
+    /// `expr` (typed as `typed`) read straight off the stored boxed value: the binding itself, or a chain
+    /// of string-literal field reads through records from it. `None` unless it starts at a binding kept as
+    /// the same record and stored as a boxed union.
+    pub(crate) fn stored_value_chain(&self, typed: &TypedExpr, expr: &Expr) -> Option<TypedExpr> {
+        let any = Type::TypeVar(u32::MAX);
+        match (typed, expr) {
+            (TypedExpr::LocalGet { slot, span, .. }, Expr::Ident(name, _)) => {
+                (self.boxed_same_record_slot(name)? == *slot).then(|| TypedExpr::LocalGet { slot: *slot, ty: any, span: *span })
+            }
+            (TypedExpr::Index { object, key, span, .. }, Expr::Index { object: inner, .. }) => {
+                if !matches!(key.as_ref(), TypedExpr::StringLit(..)) {
+                    return None;
+                }
+                let holder = self.resolved(&object.ty().without_null().unwrap_or_else(|| object.ty()));
+                if !matches!(holder, Type::Object { .. }) {
+                    return None;
+                }
+                let base = self.stored_value_chain(object, inner)?;
+                Some(TypedExpr::Index { object: Box::new(base), key: key.clone(), result_type: any, span: *span })
+            }
+            _ => None,
+        }
+    }
+
+    /// The read of the field `key` of `object`, tightened by a fact to `fact_ty`, taken from the stored
+    /// value and unwrapped.
+    pub(crate) fn stored_field_read(&self, object: &TypedExpr, object_expr: &Expr, key: &TypedExpr, fact_ty: &Type, span: Span) -> Option<TypedExpr> {
+        let base = self.stored_value_chain(object, object_expr)?;
+        let any = Type::TypeVar(u32::MAX);
+        let read = TypedExpr::Index { object: Box::new(base), key: Box::new(key.clone()), result_type: any.clone(), span };
+        Some(TypedExpr::Coerce { expr: Box::new(read), from: any, to: fact_ty.clone(), span })
     }
 
     /// The tested type of `name`, while every fact its structural `is` test recorded still holds.
