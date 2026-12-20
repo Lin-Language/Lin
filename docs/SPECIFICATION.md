@@ -971,8 +971,18 @@ view and converts.
 
 A record-literal seed behaves the same way. `xs.reduce({ "v": 0 }, (acc, x) => if x["v"] > acc["v"] then x else acc)`
 over an inline record array parameter has the join of the seed and the caller's element as its accumulator type, so
-the result is the caller's own record when it is an element, and the fresh seed otherwise. (`scan` with such a seed
-still returns copies of the elements.)
+the result is the caller's own record when it is an element, and the fresh seed otherwise. (`scan` with such a seed does the same for each
+accumulator it returns.)
+
+A call through a function value whose type is not known to the compiler cannot be checked for this: with
+`g: (Named) => Null` bound to a function that writes its parameter, `g(user)` hands `g` a copy of `user`, and the
+write is not reported. Declare the parameter of such a function value with an inline record type, or pass a record of
+exactly the declared type.
+
+```
+val g: (Named) => Null = readFromSomewhere()
+g(user)   // accepted: the compiler cannot see what g does with its argument
+```
 
 The same holds for the elements of an array or the values of a map written with an inline record, at any depth of
 arrays and maps (`(xs: { "balance": Int32 }[])`, `(m: { String: { "balance": Int32 } })`,

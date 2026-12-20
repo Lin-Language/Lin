@@ -232,3 +232,20 @@ fn test_a_narrowed_value_in_an_array_literal_passed_to_a_callback_is_not_lost_si
     let (ok, text) = check(&any);
     assert!(ok && text.contains("may"), "got: {text}");
 }
+
+#[test]
+fn test_scan_with_a_record_seed_returns_the_callers_records() {
+    let src = r##"import { print } from "std/io"
+import { scan } from "std/array"
+type Acc = { "v": Int32, "id": Int32 }
+val b: Acc[] = [{ "v": 3, "id": 2 }]
+val f = (xs: { "v": Int32 }[]) => xs.scan({ "v": 0 }, (acc, x) => if x["v"] > acc["v"] then x else acc)
+val r = f(b)
+r[1]["v"] = 50
+print(b[0]["v"])
+print(r)
+val e: Acc[] = []
+print(f(e))
+"##;
+    assert_eq!(run(src), &["50", r#"[{"v": 0}, {"v": 50, "id": 2}]"#, r#"[{"v": 0}]"#]);
+}
