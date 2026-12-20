@@ -835,3 +835,265 @@ print("${b}")
     assert!(err.contains("`b` is a Acc[], but 'f' passes `xs` to 'push', which writes through it"), "{err}");
     assert_no_internal_names(&err);
 }
+
+/// `body` run once with the caller's records typed exactly as the parameter declares them (`Base`) and once with
+/// records that carry more fields (`Acc`, which adds `owner`): `{R}` stands for the record type, `{lit}` for a
+/// literal of it, `{lit2}` for a second one.
+fn both_callers(body: &str) -> (Vec<String>, Vec<String>) {
+    let head = "import { print } from \"std/io\"\nimport { length, push, at } from \"std/array\"\nimport { for, map, filter, reduce } from \"std/iter\"\ntype Base = { \"balance\": Int32 }\ntype Acc = { \"balance\": Int32, \"owner\": String }\n";
+    let exact = body.replace("{R}", "Base").replace("{lit}", "{ \"balance\": 1 }").replace("{lit2}", "{ \"balance\": 2 }");
+    let wide = body.replace("{R}", "Acc").replace("{lit}", "{ \"balance\": 1, \"owner\": \"Ann\" }").replace("{lit2}", "{ \"balance\": 2, \"owner\": \"Bob\" }");
+    (run(&format!("{head}{exact}")), run(&format!("{head}{wide}")))
+}
+
+#[test]
+fn test_inline_param_a_var_that_is_later_given_a_record_of_its_own_still_writes_to_the_callers_record() {
+    let (exact, wide) = both_callers(
+        r##"val a: {R} = {lit}
+val f = (x: { "balance": Int32 }): Null =>
+  var cur = x
+  cur["balance"] = 7
+  cur = { "balance": 1 }
+  cur["balance"] = 8
+  return null
+f(a)
+print("${a["balance"]}")
+val g = (x: { "balance": Int32 }) =>
+  var cur = x
+  if x["balance"] > 5 then cur = { "balance": 1 }
+  return cur
+val a2: {R} = {lit}
+val r = g(a2)
+r["balance"] = 3
+print("${a2["balance"]} ${r["balance"]}")
+val r2 = g(a)
+r2["balance"] = 4
+print("${a["balance"]} ${r2["balance"]}")
+"##,
+    );
+    assert_eq!(exact, vec!["7", "3 3", "7 4"]);
+    assert_eq!(wide, vec!["7", "3 3", "7 4"]);
+}
+
+#[test]
+fn test_inline_param_a_local_array_of_the_parameter_given_a_record_of_its_own_keeps_the_callers_record() {
+    let (exact, wide) = both_callers(
+        r##"val a: {R} = {lit}
+val f = (x: { "balance": Int32 }) =>
+  val l = [x]
+  push(l, { "balance": 1 })
+  l.for(y => y["balance"] = y["balance"] + 5)
+  return l
+val r = f(a)
+r[0]["balance"] = r[0]["balance"] + 100
+print("${a["balance"]} ${length(r)} ${r[1]["balance"]}")
+"##,
+    );
+    assert_eq!(exact, vec!["106 2 6"]);
+    assert_eq!(wide, vec!["106 2 6"]);
+}
+
+#[test]
+fn test_inline_param_array_parameters_are_decided_one_by_one() {
+    let (exact, wide) = both_callers(
+        r##"val a: {R} = {lit}
+val b: {R} = {lit2}
+val accs: {R}[] = [a, b]
+val f = (xs: { "balance": Int32 }[], out: { "balance": Int32 }[]): Null =>
+  xs.for(x => x["balance"] = 50)
+  push(out, { "balance": 3 })
+  return null
+val out: Base[] = []
+f(accs, out)
+print("${a["balance"]} ${b["balance"]} ${out[0]["balance"]}")
+"##,
+    );
+    assert_eq!(exact, vec!["50 50 3"]);
+    assert_eq!(wide, vec!["50 50 3"]);
+    let refused = run_expect_err(
+        r##"import { push } from "std/array"
+import { for } from "std/iter"
+type Acc = { "balance": Int32, "owner": String }
+val f = (xs: { "balance": Int32 }[], out: { "balance": Int32 }[]): Null =>
+  xs.for(x => x["balance"] = 50)
+  push(out, { "balance": 3 })
+  return null
+val accs: Acc[] = [{ "balance": 1, "owner": "Ann" }]
+val out: Acc[] = []
+f(accs, out)
+"##,
+    );
+    assert!(refused.contains("`out` is a Acc[], but 'f' passes `out` to 'push', which writes through it"), "{refused}");
+    assert_no_internal_names(&refused);
+}
+
+#[test]
+fn test_inline_param_a_chain_of_functions_that_ends_in_a_store_is_judged_for_each_caller() {
+    let body = r##"val f = (xs: { "balance": Int32 }[]): Null =>
+  push(xs, { "balance": 4 })
+  return null
+val g = (ys: { "balance": Int32 }[]): Null => f(ys)
+val h = (zs: { "balance": Int32 }[]): Null => g(zs)
+val bs: {R}[] = [{lit}]
+h(bs)
+print("${length(bs)}")
+"##;
+    let head = "import { print } from \"std/io\"\nimport { length, push } from \"std/array\"\ntype Base = { \"balance\": Int32 }\ntype Acc = { \"balance\": Int32, \"owner\": String }\n";
+    let exact = run(&format!("{head}{}", body.replace("{R}", "Base").replace("{lit}", "{ \"balance\": 1 }")));
+    assert_eq!(exact, vec!["2"]);
+    let wide = run_expect_err(&format!("{head}{}", body.replace("{R}", "Acc").replace("{lit}", "{ \"balance\": 1, \"owner\": \"Ann\" }")));
+    assert!(wide.contains("`bs` is a Acc[], but 'h' passes `zs` to 'g'") || wide.contains("which writes through it"), "{wide}");
+    assert_no_internal_names(&wide);
+}
+
+#[test]
+fn test_inline_param_a_chain_of_reads_and_element_writes_reaches_the_callers_records_for_each_caller() {
+    let (exact, wide) = both_callers(
+        r##"val bump = (xs: { "balance": Int32 }[]) =>
+  xs.for(x => x["balance"] = x["balance"] + 1)
+  return xs
+val twice = (ys: { "balance": Int32 }[]) =>
+  bump(ys)
+  return bump(ys)
+val total = (zs: { "balance": Int32 }[]): Int32 => zs.reduce(0, (s, z) => s + z["balance"])
+val accs: {R}[] = [{lit}, {lit2}]
+val r = twice(accs)
+r[0]["balance"] = r[0]["balance"] + 10
+print("${accs[0]["balance"]} ${total(accs)} ${length(r)}")
+"##,
+    );
+    assert_eq!(exact, vec!["13 17 2"]);
+    assert_eq!(wide, vec!["13 17 2"]);
+}
+
+#[test]
+fn test_inline_param_an_element_var_that_is_later_given_a_record_of_its_own_writes_to_the_callers_record() {
+    let (exact, wide) = both_callers(
+        r##"val f = (xs: { "balance": Int32 }[]) =>
+  var best = xs[0]
+  best["balance"] = 50
+  if length(xs) > 5 then best = { "balance": 1 }
+  return best
+val accs: {R}[] = [{lit}]
+val r = f(accs)
+r["balance"] = r["balance"] + 1
+print("${r["balance"]} ${accs[0]["balance"]}")
+"##,
+    );
+    assert_eq!(exact, vec!["51 51"]);
+    assert_eq!(wide, vec!["51 51"]);
+}
+
+#[test]
+fn test_inline_param_a_spread_of_the_parameter_keeps_the_callers_records() {
+    let (exact, wide) = both_callers(
+        r##"val f = (xs: { "balance": Int32 }[]) =>
+  val ys = [...xs]
+  ys[0]["balance"] = 9
+  return ys
+val accs: {R}[] = [{lit}, {lit2}]
+val r = f(accs)
+print("${accs[0]["balance"]} ${length(r)}")
+"##,
+    );
+    assert_eq!(exact, vec!["9 2"]);
+    assert_eq!(wide, vec!["9 2"]);
+}
+
+#[test]
+fn test_inline_param_a_spread_of_the_parameter_beside_a_record_of_its_own_is_judged_per_caller() {
+    let body = r##"val f = (xs: { "balance": Int32 }[]) =>
+  val ys = [...xs, { "balance": 5 }]
+  ys[0]["balance"] = 9
+  return ys
+val accs: {R}[] = [{lit}]
+val r = f(accs)
+print("${accs[0]["balance"]} ${length(r)}")
+"##;
+    let head = "import { print } from \"std/io\"\nimport { length } from \"std/array\"\ntype Base = { \"balance\": Int32 }\ntype Acc = { \"balance\": Int32, \"owner\": String }\n";
+    let exact = run(&format!("{head}{}", body.replace("{R}", "Base").replace("{lit}", "{ \"balance\": 1 }")));
+    assert_eq!(exact, vec!["9 2"]);
+    let wide = run(&format!("{head}{}", body.replace("{R}", "Acc").replace("{lit}", "{ \"balance\": 1, \"owner\": \"Ann\" }")));
+    assert_eq!(wide.len(), 1, "{wide:?}");
+}
+
+#[test]
+fn test_inline_param_array_chain_through_another_module_is_judged_for_each_caller() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_recgen_arr_{}", id));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::create_dir_all(&dir);
+    fs::write(dir.join("lib.lin"), r#"import { push } from "std/array"
+import { for } from "std/iter"
+export val add = (xs: { "v": Int32 }[]): Null =>
+  push(xs, { "v": 9 })
+  return null
+export val bump = (xs: { "v": Int32 }[]) =>
+  xs.for(x => x["v"] = x["v"] + 1)
+  return xs
+"#).unwrap();
+    let head = r#"import { print } from "std/io"
+import { add, bump } from "./lib"
+type Base = { "v": Int32 }
+type Acc = { "v": Int32, "id": Int32 }
+val viaAdd = (ys: { "v": Int32 }[]): Null => add(ys)
+val viaBump = (ys: { "v": Int32 }[]) => bump(ys)
+val bs: Base[] = [{ "v": 1 }]
+val accs: Acc[] = [{ "v": 1, "id": 5 }]
+"#;
+    let build = |tail: &str| {
+        let main = dir.join("main.lin");
+        fs::write(&main, format!("{head}{tail}")).unwrap();
+        let bin = dir.join("main_bin");
+        let out = lin_cmd().args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout));
+        }
+        let run_out = Command::new(&bin).output().unwrap();
+        let _ = fs::remove_file(&bin);
+        Ok(String::from_utf8_lossy(&run_out.stdout).lines().map(str::to_string).collect::<Vec<_>>())
+    };
+    for pass in ["cold", "warm"] {
+        let ok = build("viaAdd(bs)\nval r = viaBump(accs)\nprint(\"${bs} ${accs} ${r[0][\"id\"]}\")\n").unwrap();
+        assert_eq!(ok, vec![r#"[{"v": 1}, {"v": 9}] [{"v": 2, "id": 5}] 5"#], "{pass}");
+        let err = build("viaAdd(accs)\n").unwrap_err();
+        assert!(err.contains("`accs` is a Acc[], but 'viaAdd' passes `ys` to 'add', which writes through it") || err.contains("`accs` is a Acc[], but 'viaAdd'"), "{pass}: {err}");
+        assert_no_internal_names(&err);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_inline_param_check_time_grows_in_proportion_to_the_number_of_functions() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_recgen_time_{}", id));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::create_dir_all(&dir);
+    let source = |n: usize| {
+        let mut s = String::from("import { push } from \"std/array\"\nimport { for } from \"std/iter\"\n");
+        for i in 0..n {
+            s.push_str(&format!("val f{i} = (xs: {{ \"b\": Int32 }}[]): Null =>\n  push(xs, {{ \"b\": {i} }})\n  xs.for(x => x[\"b\"] = x[\"b\"] + 1)\n  return null\n"));
+        }
+        s.push_str("val bs: { \"b\": Int32 }[] = []\nf0(bs)\n");
+        s
+    };
+    let fastest = |n: usize| {
+        let file = dir.join(format!("m{n}.lin"));
+        fs::write(&file, source(n)).unwrap();
+        (0..3)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                let out = lin_cmd().args(["check", file.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+                assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+                t.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let small = fastest(30);
+    let large = fastest(300);
+    let _ = fs::remove_dir_all(&dir);
+    assert!(large < small * 30, "checking 300 functions took {large:?} against {small:?} for 30: more than linear growth");
+}
