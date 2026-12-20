@@ -11068,6 +11068,555 @@ print(if await(b) is Error then "b-error" else "b-ok")
 print("done")
 "##;
 
+/// One function per way a frame can hold a sum value when a fault unwinds through it (#1016): a local, a parameter,
+/// a temporary, a field or element, a nullable or recursive sum, a value moved into a call, a loop, a `match` arm, a
+/// closure, a nested `async`, a tail call, and each kind of fault. Each is run in a thunk that faults (`9`) and in
+/// one that does not (`0`).
+pub(crate) const SUM_FAULT_CASES: usize = 43;
+pub(crate) const SUM_FAULT_MATRIX: &str = r###"import { print } from "std/io"
+import { async, await } from "std/async"
+import { push, length } from "std/array"
+import { range, for, map, while } from "std/iter"
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "s": String, "xs": Int32[] }
+type S = A | B
+type Nil = { "t": "nil" }
+type Cons = { "t": "cons", "head": Int32, "tail": L }
+type L = Nil | Cons
+type R = { "s": S, "n": Int32 }
+val boom = (n: Int32): Int32 =>
+  val w: Int32[] = [1]
+  return w[n]
+val mk = (i: Int32): S =>
+  return if i % 2 == 0 then { "k": "a", "v": i } else { "k": "b", "s": "s${i}", "xs": [i, i] }
+val describe = (s: S): String =>
+  return match s
+    is A => "a${s["v"]}"
+    is B => "b${s["s"]}${length(s["xs"])}"
+val sumList = (l: L): Int32 =>
+  return match l
+    is Nil => 0
+    is Cons => l["head"] + sumList(l["tail"])
+val build = (n: Int32): L =>
+  var l: L = { "t": "nil" }
+  range(0, n).for(i => l = { "t": "cons", "head": i, "tail": l })
+  return l
+// 01_local
+val run1 = (n: Int32): Int32 =>
+  val keepA: S = mk(2)
+  val keepB: S = mk(1)
+  val x = boom(n)
+  print(describe(keepA))
+  print(describe(keepB))
+  return x
+
+// 02_param
+val f2 = (s: S, n: Int32): Int32 =>
+  val x = boom(n)
+  print(describe(s))
+  return x
+val run2 = (n: Int32): Int32 =>
+  return f2(mk(1), n)
+
+// 03_temp_mid_expr
+val g3 = (s: S, x: Int32): Int32 =>
+  return x + length(describe(s))
+val run3 = (n: Int32): Int32 =>
+  return g3(mk(1), boom(n)) + g3(mk(3), 1)
+
+// 04_record_field
+val run4 = (n: Int32): Int32 =>
+  val r: R = { "s": mk(1), "n": n }
+  val x = boom(n)
+  print(describe(r["s"]))
+  return x
+
+// 05_array_elems
+val run5 = (n: Int32): Int32 =>
+  val arr: S[] = [mk(1), mk(2)]
+  push(arr, mk(3))
+  val x = boom(n)
+  print("${length(arr)}")
+  return x
+
+// 06_array_elem_read
+val run6 = (n: Int32): Int32 =>
+  val arr: S[] = [mk(1), mk(2)]
+  val e = arr[0]
+  val x = boom(n)
+  print(describe(e))
+  print("${length(arr)}")
+  return x
+
+// 07_nullable
+val run7 = (n: Int32): Int32 =>
+  val s: S | Null = if n > 100 then null else mk(1)
+  val x = boom(n)
+  print(if s is Null then "null" else describe(s))
+  return x
+
+// 08_recursive
+val run8 = (n: Int32): Int32 =>
+  val l = build(5)
+  val x = boom(n)
+  print("${sumList(l)}")
+  return x
+
+// 09_recursive_deep_fault
+val walk9 = (l: L, n: Int32): Int32 =>
+  return match l
+    is Nil => boom(n)
+    is Cons => l["head"] + walk9(l["tail"], n)
+val run9 = (n: Int32): Int32 =>
+  return walk9(build(5), n)
+
+// 10_recursive_child_read
+val run10 = (n: Int32): Int32 =>
+  val l = build(5)
+  return match l
+    is Nil => 0
+    is Cons =>
+      val t = l["tail"]
+      val x = boom(n)
+      x + sumList(t)
+
+// 11_moved_into_faulting_call
+val eat11 = (s: S, n: Int32): Int32 =>
+  return boom(n)
+val run11 = (n: Int32): Int32 =>
+  return eat11(mk(1), n)
+
+// 12_returned_after_fault
+val mkf12 = (n: Int32): S =>
+  val s: S = mk(1)
+  val x = boom(n)
+  return if x > 100 then mk(2) else s
+val run12 = (n: Int32): Int32 =>
+  return length(describe(mkf12(n)))
+
+// 13_returned_direct
+val mkf13 = (n: Int32): S =>
+  val s: S = mk(1)
+  boom(n)
+  return s
+val run13 = (n: Int32): Int32 =>
+  return length(describe(mkf13(n)))
+
+// 14_loop_for
+val run14 = (n: Int32): Int32 =>
+  var total = 0
+  range(0, 12).for(i =>
+    val s: S = mk(i)
+    if i == 7 then
+      total = total + boom(n)
+    total = total + length(describe(s))
+  )
+  return total
+
+// 15_loop_while_var
+val run15 = (n: Int32): Int32 =>
+  var cur: S = mk(1)
+  var i = 0
+  while(() =>
+    cur = mk(i)
+    if i == 7 then
+      i = i + boom(n)
+    i = i + 1
+    return i < 10
+  )
+  print(describe(cur))
+  return i
+
+// 16_match_arm
+val run16 = (n: Int32): Int32 =>
+  val s: S = mk(1)
+  return match s
+    is A => s["v"]
+    is B => length(s["xs"]) + boom(n) + length(s["xs"])
+
+// 17_closure_called
+val run17 = (n: Int32): Int32 =>
+  val s: S = mk(1)
+  val f = (k: Int32): Int32 => boom(k) + length(describe(s))
+  return f(n)
+
+// 18_closure_before_call
+val run18 = (n: Int32): Int32 =>
+  val s: S = mk(1)
+  val f = (k: Int32): Int32 => k + length(describe(s))
+  val x = boom(n)
+  return x + f(0)
+
+// 19_nested_async_outer_faults
+val run19 = (n: Int32): Int32 =>
+  val s: S = mk(1)
+  val inner = async(() => boom(n))
+  val r = await(inner)
+  val x = if r is Error then 100 else 0
+  val y = boom(n)
+  print(describe(s))
+  return x + y
+
+// 20_nested_async_inner_faults
+val run20 = (n: Int32): Int32 =>
+  val s: S = mk(1)
+  val inner = async(() =>
+    val t: S = mk(3)
+    val x = boom(n)
+    print(describe(t))
+    return x
+  )
+  val r = await(inner)
+  print(describe(s))
+  return if r is Error then boom(n) else 0
+
+// 21_fault_div_zero
+val run21 = (n: Int32): Int32 =>
+  val keep: S = mk(1)
+  val x = 10 / (n - 9)
+  print(describe(keep))
+  return x
+
+// 22_fault_mod_zero
+val run22 = (n: Int32): Int32 =>
+  val keep: S = mk(1)
+  val x = 10 % (n - 9)
+  print(describe(keep))
+  return x
+
+// 23_fault_generic_array_oob
+val run23 = (n: Int32): Int32 =>
+  val keep: S = mk(1)
+  val ws: S[] = [mk(3)]
+  val x = length(describe(ws[n]))
+  print(describe(keep))
+  return x
+
+// 24_fault_nonexhaustive_match
+val run24 = (n: Int32): Int32 =>
+  val keep: S = mk(1)
+  val x = match n
+    is 0 => 1
+    is 1 => 2
+  print(describe(keep))
+  return x
+
+// 25_fault_bad_destructure
+val run25 = (n: Int32): Int32 =>
+  val keep: S = mk(1)
+  val any: AnyVal = if n == 9 then 5 else [1, 2]
+  val [a, b] = any
+  print(describe(keep))
+  return 1
+
+// 26_var_cell_captured
+val run26 = (n: Int32): Int32 =>
+  var cur: S = mk(1)
+  val setIt = (i: Int32): Int32 =>
+    cur = mk(i)
+    return i
+  setIt(3)
+  val x = boom(n)
+  print(describe(cur))
+  return x
+
+// 27_tail_call
+val loop27 = (s: S, i: Int32, n: Int32): Int32 =>
+  if i == 0 then
+    return boom(n) + length(describe(s))
+  return loop27(mk(i), i - 1, n)
+val run27 = (n: Int32): Int32 =>
+  return loop27(mk(1), 5, n)
+
+// 28_map_callback
+val run28 = (n: Int32): Int32 =>
+  val arr: S[] = [mk(1), mk(2), mk(3)]
+  val ls = arr.map(s => length(describe(s)) + boom(n))
+  return length(ls)
+
+// 29_anyval_view
+val run29 = (n: Int32): Int32 =>
+  val s: S = mk(1)
+  val a: AnyVal = s
+  val x = boom(n)
+  print("${a}")
+  return x
+
+// 30_if_phi
+val run30 = (n: Int32): Int32 =>
+  val s: S = if n > 4 then mk(1) else mk(3)
+  val x = boom(n)
+  print(describe(s))
+  return x
+
+// 31_cons_child_adopted
+val run31 = (n: Int32): Int32 =>
+  val tail = build(3)
+  val l: L = { "t": "cons", "head": boom(n), "tail": tail }
+  return sumList(l)
+
+// 32_nullable_recursive
+type T32 = { "v": Int32, "next": S | Null }
+val run32 = (n: Int32): Int32 =>
+  val t: T32 = { "v": 1, "next": mk(1) }
+  val nx = t["next"]
+  val x = boom(n)
+  print(if nx is Null then "null" else describe(nx))
+  return x
+
+// 33_map_built_then_fault
+val run33 = (n: Int32): Int32 =>
+  val made = range(0, 6).map(i => mk(i))
+  val x = boom(n)
+  print("${length(made)}")
+  return x
+
+// 34_two_frames
+val inner34 = (n: Int32): Int32 =>
+  val a: S = mk(1)
+  val x = boom(n)
+  print(describe(a))
+  return x
+val mid34 = (n: Int32): Int32 =>
+  val b: S = mk(3)
+  val l = build(4)
+  val x = inner34(n)
+  print(describe(b))
+  return x + sumList(l)
+val run34 = (n: Int32): Int32 =>
+  val c: S = mk(5)
+  val x = mid34(n)
+  print(describe(c))
+  return x
+
+// 35_fault_nonexhaustive_in_callee
+val pick35 = (n: Int32): Int32 =>
+  return match n
+    is 0 => 1
+    is 1 => 2
+val run35 = (n: Int32): Int32 =>
+  val keep: S = mk(1)
+  val x = pick35(n)
+  print(describe(keep))
+  return x
+
+// 36_fault_destructure_in_callee
+val split36 = (n: Int32): Int32 =>
+  val any: AnyVal = if n == 9 then 5 else [1, 2]
+  val [a, b] = any
+  return 1
+val run36 = (n: Int32): Int32 =>
+  val keep: S = mk(1)
+  val x = split36(n)
+  print(describe(keep))
+  return x
+
+// 37_loop_carried_var
+val run37 = (n: Int32): Int32 =>
+  var acc: S = mk(1)
+  range(0, 6).for(i =>
+    acc = if i % 2 == 0 then mk(i + 1) else acc
+    if i == 4 then
+      boom(n)
+  )
+  print(describe(acc))
+  return 1
+
+// 38_early_return
+val f38 = (n: Int32): Int32 =>
+  val s: S = mk(1)
+  if n == 0 then
+    return length(describe(s))
+  val t: S = mk(3)
+  val x = boom(n)
+  return x + length(describe(s)) + length(describe(t))
+val run38 = (n: Int32): Int32 =>
+  return f38(n)
+
+// 39_callback
+val apply39 = (f: (S) => Int32, s: S): Int32 =>
+  return f(s)
+val run39 = (n: Int32): Int32 =>
+  return apply39(s => boom(n) + length(describe(s)), mk(1))
+
+// 40_array_for_view
+val run40 = (n: Int32): Int32 =>
+  val arr: S[] = [mk(1), mk(2), mk(3)]
+  var total = 0
+  arr.for(s =>
+    total = total + boom(n) + length(describe(s))
+  )
+  return total
+
+// 41_tree_nullable_children
+type N41 = { "t": "n", "l": Tree41 | Null, "r": Tree41 | Null }
+type Leaf41 = { "t": "leaf", "v": Int32 }
+type Tree41 = N41 | Leaf41
+val grow41 = (d: Int32): Tree41 =>
+  return if d == 0 then { "t": "leaf", "v": d } else { "t": "n", "l": grow41(d - 1), "r": if d % 2 == 0 then null else grow41(d - 1) }
+val count41 = (t: Tree41 | Null): Int32 =>
+  return match t
+    is Null => 0
+    is Leaf41 => 1
+    is N41 => count41(t["l"]) + count41(t["r"])
+val run41 = (n: Int32): Int32 =>
+  val t = grow41(4)
+  val l: Tree41 | Null = match t
+    is N41 => t["l"]
+    is Leaf41 => null
+  val x = boom(n)
+  return x + count41(t) + count41(l)
+
+// 42_shared_twice
+val run42 = (n: Int32): Int32 =>
+  val s: S = mk(1)
+  val arr: S[] = []
+  push(arr, s)
+  push(arr, s)
+  val r: R = { "s": s, "n": 1 }
+  val x = boom(n)
+  print(describe(s))
+  print("${length(arr)}${r["n"]}")
+  return x
+
+// 43_fault_in_node_literal_args
+val run43 = (n: Int32): Int32 =>
+  val a = build(2)
+  val l: L = { "t": "cons", "head": 1, "tail": { "t": "cons", "head": boom(n), "tail": a } }
+  val m: S = { "k": "b", "s": "x${n}", "xs": [boom(n)] }
+  return sumList(l) + length(describe(m))
+
+val p1 = async(() => run1(9))
+val q1 = async(() => run1(0))
+print("c1 ${if await(p1) is Error then "error" else "ok"} ${if await(q1) is Error then "error" else "ok"}")
+val p2 = async(() => run2(9))
+val q2 = async(() => run2(0))
+print("c2 ${if await(p2) is Error then "error" else "ok"} ${if await(q2) is Error then "error" else "ok"}")
+val p3 = async(() => run3(9))
+val q3 = async(() => run3(0))
+print("c3 ${if await(p3) is Error then "error" else "ok"} ${if await(q3) is Error then "error" else "ok"}")
+val p4 = async(() => run4(9))
+val q4 = async(() => run4(0))
+print("c4 ${if await(p4) is Error then "error" else "ok"} ${if await(q4) is Error then "error" else "ok"}")
+val p5 = async(() => run5(9))
+val q5 = async(() => run5(0))
+print("c5 ${if await(p5) is Error then "error" else "ok"} ${if await(q5) is Error then "error" else "ok"}")
+val p6 = async(() => run6(9))
+val q6 = async(() => run6(0))
+print("c6 ${if await(p6) is Error then "error" else "ok"} ${if await(q6) is Error then "error" else "ok"}")
+val p7 = async(() => run7(9))
+val q7 = async(() => run7(0))
+print("c7 ${if await(p7) is Error then "error" else "ok"} ${if await(q7) is Error then "error" else "ok"}")
+val p8 = async(() => run8(9))
+val q8 = async(() => run8(0))
+print("c8 ${if await(p8) is Error then "error" else "ok"} ${if await(q8) is Error then "error" else "ok"}")
+val p9 = async(() => run9(9))
+val q9 = async(() => run9(0))
+print("c9 ${if await(p9) is Error then "error" else "ok"} ${if await(q9) is Error then "error" else "ok"}")
+val p10 = async(() => run10(9))
+val q10 = async(() => run10(0))
+print("c10 ${if await(p10) is Error then "error" else "ok"} ${if await(q10) is Error then "error" else "ok"}")
+val p11 = async(() => run11(9))
+val q11 = async(() => run11(0))
+print("c11 ${if await(p11) is Error then "error" else "ok"} ${if await(q11) is Error then "error" else "ok"}")
+val p12 = async(() => run12(9))
+val q12 = async(() => run12(0))
+print("c12 ${if await(p12) is Error then "error" else "ok"} ${if await(q12) is Error then "error" else "ok"}")
+val p13 = async(() => run13(9))
+val q13 = async(() => run13(0))
+print("c13 ${if await(p13) is Error then "error" else "ok"} ${if await(q13) is Error then "error" else "ok"}")
+val p14 = async(() => run14(9))
+val q14 = async(() => run14(0))
+print("c14 ${if await(p14) is Error then "error" else "ok"} ${if await(q14) is Error then "error" else "ok"}")
+val p15 = async(() => run15(9))
+val q15 = async(() => run15(0))
+print("c15 ${if await(p15) is Error then "error" else "ok"} ${if await(q15) is Error then "error" else "ok"}")
+val p16 = async(() => run16(9))
+val q16 = async(() => run16(0))
+print("c16 ${if await(p16) is Error then "error" else "ok"} ${if await(q16) is Error then "error" else "ok"}")
+val p17 = async(() => run17(9))
+val q17 = async(() => run17(0))
+print("c17 ${if await(p17) is Error then "error" else "ok"} ${if await(q17) is Error then "error" else "ok"}")
+val p18 = async(() => run18(9))
+val q18 = async(() => run18(0))
+print("c18 ${if await(p18) is Error then "error" else "ok"} ${if await(q18) is Error then "error" else "ok"}")
+val p19 = async(() => run19(9))
+val q19 = async(() => run19(0))
+print("c19 ${if await(p19) is Error then "error" else "ok"} ${if await(q19) is Error then "error" else "ok"}")
+val p20 = async(() => run20(9))
+val q20 = async(() => run20(0))
+print("c20 ${if await(p20) is Error then "error" else "ok"} ${if await(q20) is Error then "error" else "ok"}")
+val p21 = async(() => run21(9))
+val q21 = async(() => run21(0))
+print("c21 ${if await(p21) is Error then "error" else "ok"} ${if await(q21) is Error then "error" else "ok"}")
+val p22 = async(() => run22(9))
+val q22 = async(() => run22(0))
+print("c22 ${if await(p22) is Error then "error" else "ok"} ${if await(q22) is Error then "error" else "ok"}")
+val p23 = async(() => run23(9))
+val q23 = async(() => run23(0))
+print("c23 ${if await(p23) is Error then "error" else "ok"} ${if await(q23) is Error then "error" else "ok"}")
+val p24 = async(() => run24(9))
+val q24 = async(() => run24(0))
+print("c24 ${if await(p24) is Error then "error" else "ok"} ${if await(q24) is Error then "error" else "ok"}")
+val p25 = async(() => run25(9))
+val q25 = async(() => run25(0))
+print("c25 ${if await(p25) is Error then "error" else "ok"} ${if await(q25) is Error then "error" else "ok"}")
+val p26 = async(() => run26(9))
+val q26 = async(() => run26(0))
+print("c26 ${if await(p26) is Error then "error" else "ok"} ${if await(q26) is Error then "error" else "ok"}")
+val p27 = async(() => run27(9))
+val q27 = async(() => run27(0))
+print("c27 ${if await(p27) is Error then "error" else "ok"} ${if await(q27) is Error then "error" else "ok"}")
+val p28 = async(() => run28(9))
+val q28 = async(() => run28(0))
+print("c28 ${if await(p28) is Error then "error" else "ok"} ${if await(q28) is Error then "error" else "ok"}")
+val p29 = async(() => run29(9))
+val q29 = async(() => run29(0))
+print("c29 ${if await(p29) is Error then "error" else "ok"} ${if await(q29) is Error then "error" else "ok"}")
+val p30 = async(() => run30(9))
+val q30 = async(() => run30(0))
+print("c30 ${if await(p30) is Error then "error" else "ok"} ${if await(q30) is Error then "error" else "ok"}")
+val p31 = async(() => run31(9))
+val q31 = async(() => run31(0))
+print("c31 ${if await(p31) is Error then "error" else "ok"} ${if await(q31) is Error then "error" else "ok"}")
+val p32 = async(() => run32(9))
+val q32 = async(() => run32(0))
+print("c32 ${if await(p32) is Error then "error" else "ok"} ${if await(q32) is Error then "error" else "ok"}")
+val p33 = async(() => run33(9))
+val q33 = async(() => run33(0))
+print("c33 ${if await(p33) is Error then "error" else "ok"} ${if await(q33) is Error then "error" else "ok"}")
+val p34 = async(() => run34(9))
+val q34 = async(() => run34(0))
+print("c34 ${if await(p34) is Error then "error" else "ok"} ${if await(q34) is Error then "error" else "ok"}")
+val p35 = async(() => run35(9))
+val q35 = async(() => run35(0))
+print("c35 ${if await(p35) is Error then "error" else "ok"} ${if await(q35) is Error then "error" else "ok"}")
+val p36 = async(() => run36(9))
+val q36 = async(() => run36(0))
+print("c36 ${if await(p36) is Error then "error" else "ok"} ${if await(q36) is Error then "error" else "ok"}")
+val p37 = async(() => run37(9))
+val q37 = async(() => run37(0))
+print("c37 ${if await(p37) is Error then "error" else "ok"} ${if await(q37) is Error then "error" else "ok"}")
+val p38 = async(() => run38(9))
+val q38 = async(() => run38(0))
+print("c38 ${if await(p38) is Error then "error" else "ok"} ${if await(q38) is Error then "error" else "ok"}")
+val p39 = async(() => run39(9))
+val q39 = async(() => run39(0))
+print("c39 ${if await(p39) is Error then "error" else "ok"} ${if await(q39) is Error then "error" else "ok"}")
+val p40 = async(() => run40(9))
+val q40 = async(() => run40(0))
+print("c40 ${if await(p40) is Error then "error" else "ok"} ${if await(q40) is Error then "error" else "ok"}")
+val p41 = async(() => run41(9))
+val q41 = async(() => run41(0))
+print("c41 ${if await(p41) is Error then "error" else "ok"} ${if await(q41) is Error then "error" else "ok"}")
+val p42 = async(() => run42(9))
+val q42 = async(() => run42(0))
+print("c42 ${if await(p42) is Error then "error" else "ok"} ${if await(q42) is Error then "error" else "ok"}")
+val p43 = async(() => run43(9))
+val q43 = async(() => run43(0))
+print("c43 ${if await(p43) is Error then "error" else "ok"} ${if await(q43) is Error then "error" else "ok"}")
+"###;
+
 #[test]
 fn test_sum_array_push_keeps_one_node_shared_by_every_holder() {
     let src = sum_array_src(SUM_ARRAY_SHARE);
@@ -11215,11 +11764,6 @@ fn test_sum_array_is_sent_to_another_thread_and_frozen() {
 
 #[test]
 fn test_sum_array_fault_part_way_through_building_in_a_thread() {
-    // The sum-typed local `keep` leaks when the thread faults (#1016), which the sanitizer job reports for
-    // any program; the ASan test of this fixture runs it with leak detection off.
-    if std::env::var_os("LIN_SANITIZE").is_some() {
-        return;
-    }
     let src = sum_array_src(SUM_ARRAY_FAULT);
     let expected = run(&src);
     assert_eq!(

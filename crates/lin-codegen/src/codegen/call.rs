@@ -187,19 +187,46 @@ impl<'ctx> Codegen<'ctx> {
             }
             fwd_args.push(unboxed.into());
         }
+        // The wrapper owns what it projected: when the body faults inside an async boundary, the unwind releases
+        // it here, as the body's own cleanup blocks release what the body holds.
+        let owns = !(projected_sealed_args.is_empty() && forced_map_args.is_empty() && projected_nr_args.is_empty() && projected_sum_args.is_empty());
+        let pad = (self.uses_async && self.unwind_pads && owns).then(|| (self.context.append_basic_block(wf, "unwind"), std::rc::Rc::new(std::cell::Cell::new(false))));
+        let outer_site = super::builder_ext::unwind_site();
+        if let Some((block, used)) = &pad {
+            super::builder_ext::set_unwind_site(Some((*block, wf, used.clone())));
+        }
         let call = self.builder.call(named_fn, &fwd_args, "wfwd");
-        for (node, fields) in projected_sealed_args {
-            self.emit_sealed_release(node, &fields);
+        super::builder_ext::set_unwind_site(outer_site);
+        let release_projected = |cg: &mut Self| {
+            for (node, fields) in &projected_sealed_args {
+                cg.emit_sealed_release(*node, fields);
+            }
+            for m in &forced_map_args {
+                cg.builder.call(cg.rt.map_release, &[(*m).into()], "");
+            }
+            for (p, fields) in &projected_nr_args {
+                cg.emit_raw_nullable_record_release(p.into_pointer_value(), fields);
+            }
+            for (node, sum_ty) in &projected_sum_args {
+                cg.emit_sumnode_release_inline(node.into_pointer_value(), sum_ty);
+            }
+        };
+        if let Some((block, used)) = pad {
+            if used.get() {
+                let cont = self.builder.get_insert_block().unwrap();
+                self.builder.position_at_end(block);
+                let lp_ty = self.context.struct_type(&[ptr_ty.into(), self.context.i32_type().into()], false);
+                let personality = self.eh_personality();
+                let lp = self.builder.build_landing_pad(lp_ty, personality, &[], true, "unwind_lp").unwrap();
+                release_projected(self);
+                self.builder.build_resume(lp).unwrap();
+                wf.set_personality_function(personality);
+                self.builder.position_at_end(cont);
+            } else {
+                let _ = unsafe { block.delete() };
+            }
         }
-        for m in forced_map_args {
-            self.builder.call(self.rt.map_release, &[m.into()], "");
-        }
-        for (p, fields) in projected_nr_args {
-            self.emit_raw_nullable_record_release(p.into_pointer_value(), &fields);
-        }
-        for (node, sum_ty) in projected_sum_args {
-            self.emit_sumnode_release_inline(node.into_pointer_value(), &sum_ty);
-        }
+        release_projected(self);
         // Box the concrete return to a TaggedVal*. Prefer the true Lin return type; fall back
         // to inferring from the LLVM return kind (scalars only — a bare pointer of unknown Lin
         // type is assumed already-boxed AnyVal).

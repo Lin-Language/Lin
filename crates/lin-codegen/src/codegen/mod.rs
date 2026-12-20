@@ -1900,7 +1900,11 @@ impl<'ctx> Codegen<'ctx> {
                 for (instr_idx, instr) in block.instructions.iter().enumerate() {
                     builder_ext::set_unwind_site(None);
                     self.unwind_items.clear();
-                    if let Some(releases) = unwind_sets.as_ref().and_then(|m| m.get(&(func.id, block.id, instr_idx))) {
+                    // A tail-call slot the loop owns is released by every cleanup block, so an instruction of such a
+                    // function has one even when it holds nothing else.
+                    let no_releases = Vec::new();
+                    let held = unwind_sets.as_ref().and_then(|m| m.get(&(func.id, block.id, instr_idx)).or_else(|| tco_owns.iter().any(|o| o.is_some()).then_some(&no_releases)));
+                    if let Some(releases) = held {
                         let items: Vec<UnwindItem<'ctx>> = releases
                             .iter()
                             .filter_map(|r| {
@@ -1913,7 +1917,7 @@ impl<'ctx> Codegen<'ctx> {
                                 owned.then(|| UnwindItem { val: v, release_fn: None, ty: r.ty.clone(), repr, count: r.count, shell: r.shell, cell: r.cell })
                             })
                             .collect();
-                        if !items.is_empty() {
+                        if !items.is_empty() || tco_owns.iter().any(|o| o.is_some()) {
                             let key: Vec<(usize, u32, bool, Option<bool>)> = items.iter().map(|i| (inkwell::values::AsValueRef::as_value_ref(&i.val) as usize, i.count, i.shell, i.cell)).collect();
                             let at = match unwind_pads.iter().position(|p| p.key == key) {
                                 Some(i) => i,

@@ -10901,15 +10901,23 @@ fn test_sum_array_fault_part_way_through_building_touches_no_freed_node_under_as
     }
 }
 
-/// The unwind cleanup does not release a sum-typed local held across a fault (#1016, also on master), so
-/// the leak check stays off until the exact model counts sum nodes.
 #[test]
-#[ignore = "#1016: a sum-typed local held across a fault in an async thunk leaks"]
 fn test_sum_array_fault_part_way_through_building_releases_every_node_under_asan() {
     let src = super::sums::sum_array_src(super::sums::SUM_ARRAY_FAULT);
     for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
         if let Some(out) = run_asan_case_full_env(&src, None, true, true, true, env) {
             assert_eq!(out, vec!["a-ok", "b-error", "done"], "{env:?}");
+        }
+    }
+}
+
+#[test]
+fn test_a_sum_value_held_while_a_thread_faults_is_released_under_asan() {
+    let want: Vec<String> = (1..=super::sums::SUM_FAULT_CASES).map(|i| format!("c{i} error ok")).collect();
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(super::sums::SUM_FAULT_MATRIX, None, true, true, true, env) {
+            let got: Vec<String> = out.into_iter().filter(|l| l.starts_with('c') && (l.ends_with(" ok") || l.ends_with(" error"))).collect();
+            assert_eq!(got, want, "{env:?}");
         }
     }
 }

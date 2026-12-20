@@ -137,7 +137,7 @@ impl<'ctx> Codegen<'ctx> {
         result
     }
 
-    fn eh_personality(&self) -> FunctionValue<'ctx> {
+    pub(crate) fn eh_personality(&self) -> FunctionValue<'ctx> {
         let i32_ty = self.context.i32_type();
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let ty = i32_ty.fn_type(&[i32_ty.into(), i32_ty.into(), self.context.i64_type().into(), ptr_ty.into(), ptr_ty.into()], false);
