@@ -307,7 +307,7 @@ fn unwind_facts<'a>(cx: &'a Cx) -> &'a UnwindFacts {
             let r = cls.find(t);
             members.entry(r).or_default().push(t);
         }
-        UnwindFacts { released, cells, members }
+        UnwindFacts { released, cells, members, live_edges: Liveness::compute(func) }
     })
 }
 
@@ -346,7 +346,11 @@ fn record_unwind(cx: &Cx, block: &BasicBlock, k: usize, nphi: usize, pre: &[(Tem
         cands.push(rep);
         cands.sort_by_key(|t| t.0);
         cands.dedup();
-        let live: Vec<Temp> = cands.into_iter().filter(|t| cx.live.is_live_before(block.id, k, *t) || phi_inputs.contains(t)).collect();
+        let mut live: Vec<Temp> = cands.iter().copied().filter(|t| cx.live.is_live_before(block.id, k, *t) || phi_inputs.contains(t)).collect();
+        if live.is_empty() {
+            // Held for a merge further on than the next block: live only as a phi operand on a later edge.
+            live = cands.into_iter().filter(|t| facts.live_edges.is_live_before(block.id, nphi + k, *t)).collect();
+        }
         let pick = live.iter().copied().find(|t| facts.released.contains(t)).or_else(|| live.first().copied());
         if let Some(t) = pick {
             out.push(UnwindRelease { temp: t, ty: ty_of(func, t), count: n as u32, shell, cell: None });
@@ -525,6 +529,8 @@ struct UnwindFacts {
     cells: Vec<(Temp, Type, bool)>,
     /// The members of each alias class, by representative.
     members: HashMap<Temp, Vec<Temp>>,
+    /// Liveness of the function as it is, where a phi operand is a use on the edge out of its predecessor.
+    live_edges: Liveness,
 }
 
 impl<'a> Cx<'a> {

@@ -10937,6 +10937,53 @@ print(if await(q) is Error then "q-error" else "q-ok")
     }
 }
 
+/// A value whose only later use is a merge two blocks further on (both arms of the `if` are empty blocks) is still
+/// held at the faulting call before the branch.
+#[test]
+fn test_a_value_held_for_a_later_merge_is_released_when_a_thread_faults_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "s": String }
+type S = A | B
+val boom = (n: Int32): Int32 =>
+  val w: Int32[] = [1]
+  return w[n]
+val mk = (i: Int32): S =>
+  return if i % 2 == 0 then { "k": "a", "v": i } else { "k": "b", "s": "s${i}" }
+val describe = (s: S): String =>
+  return match s
+    is A => "a${s["v"]}"
+    is B => s["s"]
+val sum = (n: Int32): Int32 =>
+  val v: S = mk(3)
+  val x = boom(n)
+  val w: S = if n > 4 then v else v
+  print(describe(w))
+  return x
+val str = (n: Int32): Int32 =>
+  val v: String = "s${n}"
+  val x = boom(n)
+  val w: String = if n > 4 then v else v
+  print(w)
+  return x
+val p = async(() => sum(9))
+val q = async(() => sum(0))
+val r = async(() => str(9))
+val t = async(() => str(0))
+print(if await(p) is Error then "p-error" else "p-ok")
+print(if await(q) is Error then "q-error" else "q-ok")
+print(if await(r) is Error then "r-error" else "r-ok")
+print(if await(t) is Error then "t-error" else "t-ok")
+"#;
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(src, None, true, true, true, env) {
+            let got: Vec<&str> = out.iter().map(String::as_str).filter(|l| l.ends_with("-error") || l.ends_with("-ok")).collect();
+            assert_eq!(got, vec!["p-error", "q-ok", "r-error", "t-ok"], "{env:?}");
+        }
+    }
+}
+
 #[test]
 fn test_a_sum_value_held_while_a_thread_faults_is_released_under_asan() {
     let want: Vec<String> = (1..=super::sums::SUM_FAULT_CASES).map(|i| format!("c{i} error ok")).collect();

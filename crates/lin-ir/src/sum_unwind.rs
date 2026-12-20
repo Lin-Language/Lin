@@ -415,14 +415,9 @@ pub(crate) fn unwind_sets(func: &LinFunction, writes: &crate::rc_elide::Writes, 
     }
     sets.owned = m.cls_of.iter().filter(|(_, c)| bad[**c].is_none()).map(|(t, _)| *t).collect();
 
-    let live = {
-        let mut f2 = func.clone();
-        for b in &mut f2.blocks {
-            b.instructions.retain(|i| !matches!(i, Instruction::Phi { .. }));
-            b.instr_spans.clear();
-        }
-        Liveness::compute(&f2)
-    };
+    // A phi operand is a use on the edge out of its predecessor, so a value read only by a later merge stays live
+    // through every block on the way there.
+    let live = Liveness::compute(func);
     let released: HashSet<Temp> = func
         .blocks
         .iter()
@@ -441,20 +436,13 @@ pub(crate) fn unwind_sets(func: &LinFunction, writes: &crate::rc_elide::Writes, 
             if crate::rc_exact::never_faults(instr) {
                 continue;
             }
-            let defined_from_here: HashSet<Temp> = block.instructions[np + k..].iter().flat_map(|i| instr_use_def(i).1).collect();
             let mut out = Vec::new();
             for c in 0..n {
                 let held = pre[c].min(st[c]);
                 if bad[c].is_some() || held < 1 {
                     continue;
                 }
-                let feeds_phi = |t: Temp| {
-                    !defined_from_here.contains(&t)
-                        && successors(&block.terminator).iter().filter_map(|s| func.block(*s)).any(|sb| {
-                            sb.instructions.iter().any(|i| matches!(i, Instruction::Phi { incomings, .. } if incomings.iter().any(|(x, p)| *x == t && *p == block.id)))
-                        })
-                };
-                let cands: Vec<Temp> = members[c].iter().copied().filter(|t| live.is_live_before(block.id, k, *t) || feeds_phi(*t)).collect();
+                let cands: Vec<Temp> = members[c].iter().copied().filter(|t| live.is_live_before(block.id, np + k, *t)).collect();
                 let pick = cands.iter().copied().find(|t| released.contains(t)).or_else(|| cands.first().copied());
                 if let Some(t) = pick {
                     let ty = func.temp_types.get(&t).cloned().unwrap_or(lin_check::types::Type::Null);
