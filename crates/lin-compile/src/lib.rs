@@ -722,7 +722,8 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
 // (`Name@<tag>`); `TypedModule`/`ModuleSignature` gained `module_tag`, `TypedModule` gained `decls`.
 // v16 (ADR-040): `Type::Opaque` gained type arguments (`Opaque(String, Vec<Type>)`), shifting its
 // bincode payload.
-const CACHE_FORMAT_VERSION: u32 = 16;
+// v17: `TypedModule` and `ModuleSignature` gained `record_bounds` (bounds of inline-record hidden type parameters).
+const CACHE_FORMAT_VERSION: u32 = 17;
 
 /// Hash of the compiler sources that affect typed output, computed by `build.rs`.
 const COMPILER_FINGERPRINT: &str = env!("LIN_COMPILER_FINGERPRINT");
@@ -1611,6 +1612,7 @@ fn resolve_singleton(
     if let Some(cached) = load_cache(&key, &m.base_dir) {
         // Re-register the sum aliases a fresh check of this module would have (PERFORMANCE.md § Nullable sum children).
         lin_check::types::Type::restore_sum_aliases(&cached.sum_aliases);
+        lin_check::compat::restore_record_bounds(&cached.record_bounds);
         let sig = load_signature(&key, &m.base_dir)
             .unwrap_or_else(|| ModuleSignature::from_module(&cached));
         // Likewise the opaque-type display registry: a cached module never re-resolves its `type Name = opaque`

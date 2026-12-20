@@ -738,6 +738,8 @@ impl Checker {
         // the nested argument inference below (each arg goes through `infer_expr` → `infer_call`,
         // which would otherwise re-read it). `None` for a non-directed call — the fallback path.
         let expected_result = self.expected_call_result.take();
+        if let Expr::Ident(_, sp) = func { self.rec_keep.insert(sp.start); }
+        for a in args { if let Expr::Ident(_, sp) = a { self.rec_keep.insert(sp.start); } }
         // fromJson special form: `fromJson(T, value)` (ADR-028). Intercept before the callee
         // is inferred, since arg0 is a type name, not a value.
         if let Expr::Ident(name, _) = func {
@@ -877,8 +879,14 @@ impl Checker {
                 // still refine/override entries — when nothing seeds, behaviour is unchanged.
                 self.seed_subs_from_expected_result(expected_result.as_ref(), ret, &mut subs);
                 let mut partially_typed: Vec<Option<TypedExpr>> = vec![None; args.len()];
-                for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
+                for (i, (arg, orig_param_ty)) in args.iter().zip(params.iter()).enumerate() {
                     if !matches!(arg, Expr::Function { .. }) {
+                        // An argument for an inline record parameter is checked against the declared record,
+                        // exactly as it would be against an ordinary record type; the hidden type parameter
+                        // is bound from the argument's own type afterwards.
+                        let hidden_declared = crate::compat::record_bound_of(orig_param_ty)
+                            .filter(|_| !matches!(orig_param_ty, Type::TypeVar(id) if crate::compat::is_rigid_type_param(*id)));
+                        let param_ty = hidden_declared.as_ref().unwrap_or(orig_param_ty);
                         // An array-literal argument must adopt the parameter's element
                         // representation rather than its own bottom-up inference. Pure
                         // inference of an EMPTY literal `[]` yields `Array(Never)` (no
@@ -1122,7 +1130,7 @@ impl Checker {
                         // runtime representation. Literals defer to the literal-retyping pass below,
                         // which adopts the resolved param type and re-types the literal at that width.
                         let defer_literal_sub = matches!(arg, Expr::IntLit(_, None, _))
-                            && matches!(param_ty, Type::TypeVar(id) if *id != u32::MAX);
+                            && matches!(orig_param_ty, Type::TypeVar(id) if *id != u32::MAX);
                         // Also DEFER an EMPTY array literal `[]` flowing into a generic `T[]` param
                         // (TypeVar element): inferring it bottom-up yields `Array(Never)` and would
                         // bind `T = Never`, then a concrete sibling item (`[].append(1)`) fails as
@@ -1130,13 +1138,13 @@ impl Checker {
                         // empty literal is RE-CHECKED against the resolved `T[]` so its element type
                         // is concrete at codegen.
                         let defer_empty_array_sub = matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
-                            && matches!(param_ty, Type::Array(e) if matches!(**e, Type::TypeVar(id) if id != u32::MAX));
+                            && matches!(orig_param_ty, Type::Array(e) if matches!(**e, Type::TypeVar(id) if id != u32::MAX));
                         // An EMPTY `{}` literal into a generic `{ K: V }` param carries no key/value
                         // evidence: do not let it seed `K := String, V := AnyVal` (ADR-026) ahead of
                         // the other arguments. It is typed AS the resolved map below.
                         let defer_empty_object_map_sub =
                             matches!(empty_literal_kind(arg), Some(super::helpers::EmptyLiteralKind::Object))
-                                && super::helpers::is_generic_keyed_map(param_ty);
+                                && super::helpers::is_generic_keyed_map(orig_param_ty);
                         // An empty `[]` / `{}` into any OTHER generic-mentioning param (a bare `d: T`,
                         // or `Opt<T>`): the same hazard — it would pin `T = Never[]` ahead of a
                         // sibling that determines `T` (issue #113). Deferred; falls back to its
@@ -1144,15 +1152,15 @@ impl Checker {
                         let defer_empty_generic_sub = matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
                             && !defer_empty_array_sub
                             && !defer_empty_object_map_sub
-                            && super::expr::type_mentions_generic_tv(param_ty);
+                            && super::expr::type_mentions_generic_tv(orig_param_ty);
                         if !defer_literal_sub && !defer_empty_array_sub && !defer_empty_object_map_sub && !defer_empty_generic_sub {
                             // First arg establishes the canonical TypeVar binding; later args must not
                             // clobber it with an assignable (narrower) candidate (`push(out, item)`
                             // where `item` widens into `out`'s element type — see no_clobber doc).
                             if i == 0 {
-                                self.collect_and_save_subs(param_ty, &typed.ty(), &mut subs);
+                                self.collect_and_save_subs(orig_param_ty, &typed.ty(), &mut subs);
                             } else {
-                                self.collect_and_save_subs_no_clobber(param_ty, &typed.ty(), &mut subs);
+                                self.collect_and_save_subs_no_clobber(orig_param_ty, &typed.ty(), &mut subs);
                             }
                         }
                         partially_typed[i] = Some(typed);
@@ -1447,6 +1455,50 @@ impl Checker {
                         || poly_rec_own_ids.as_ref().is_some_and(|own| own.contains(id))
                 });
 
+                // a hidden record-bounded parameter binds to the argument's
+                // record type only when that type has every declared field at the identical type;
+                // otherwise it is instantiated at exactly the declared fields (the argument is then
+                // converted like any value flowing into a closed record type).
+                for p in params.iter() {
+                    if let Type::TypeVar(id) = p {
+                        if crate::compat::is_rigid_type_param(*id) { continue; }
+                        if let Some(Type::Object { fields: bf, .. }) = crate::compat::record_bound(*id) {
+                            let ok = match subs.get(id) {
+                                None => false,
+                                Some(t) => crate::compat::record_param_instance(*id, &self.expand_named_aliases(t), Some(&self.env)).is_some_and(|r| !matches!(&r, Type::Object { fields, .. } if *fields == bf) || matches!(self.expand_named_aliases(t), Type::Object { ref fields, sealed: true, .. } if *fields == bf)),
+                            };
+                            if !ok {
+                                subs.insert(*id, Type::object_sealing(bf));
+                            }
+                        }
+                    }
+                }
+
+                // a function passed BY NAME whose own parameter is a hidden
+                // record-bounded type parameter is instantiated at the type the callee calls it with.
+                {
+                    let mut qmap: std::collections::HashMap<u32, Type> = std::collections::HashMap::new();
+                    for (p, a) in params.iter().zip(typed_args.iter()) {
+                        if let (Type::Function { params: pp, .. }, Type::Function { params: ap, .. }) = (p, &a.ty()) {
+                            for (ppj, apj) in pp.iter().zip(ap.iter()) {
+                                if let Type::TypeVar(q) = apj {
+                                    if crate::compat::is_rigid_type_param(*q) { continue; }
+                                    if let Some(Type::Object { fields: bf, .. }) = crate::compat::record_bound(*q) {
+                                        let want = self.expand_named_aliases(&apply_type_subs(ppj, &subs));
+                                        let ok = matches!(&want, Type::Object { fields: af, sealed: true, .. } if bf.iter().all(|(k, t)| af.get(k).is_some_and(|u| format!("{:?}", u.erase_lambda_sets()) == format!("{:?}", t.erase_lambda_sets()))));
+                                        qmap.entry(*q).or_insert(if ok { apply_type_subs(ppj, &subs) } else { Type::object_sealing(bf) });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !qmap.is_empty() {
+                        for (_, t) in subs.iter_mut() {
+                            *t = apply_type_subs(t, &qmap);
+                        }
+                    }
+                }
+
                 // Re-apply substitutions (may have new entries from lambda args).
                 let concrete_params: Vec<Type> = params.iter()
                     .map(|p| apply_type_subs(p, &subs))
@@ -1597,6 +1649,9 @@ impl Checker {
                         }
                     }
                 }
+                if let Some(d) = Self::hidden_param_join_conflict(params, &typed_args, args) {
+                    return Err(d);
+                }
                 // Check argument compatibility against concrete params.
                 //
                 // ONE carve-out: a STREAMISH ARGUMENT flowing into a STREAM-ACCEPTING param. A
@@ -1643,6 +1698,14 @@ impl Checker {
                         crate::compat::RigidSuspend::many(&ids)
                     });
                     let arg_ty = arg.ty();
+                    let declared_param;
+                    let param_ty = match params.get(i).and_then(crate::compat::record_bound_of) {
+                        Some(b) => {
+                            declared_param = b;
+                            &declared_param
+                        }
+                        None => param_ty,
+                    };
                     if super::expr::type_is_streamish(&arg_ty) && param_accepts_stream(param_ty) {
                         continue;
                     }
@@ -1681,6 +1744,7 @@ impl Checker {
                         continue;
                     }
                     if !self.fresh_arg_compatible(&args[i], &arg_ty, param_ty) {
+                        let arg_ty = crate::compat::declared_object_type(&arg_ty);
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to
                         // get a contextual type and collapsed to a degenerate `Object{}` /
                         // `Array(Never)`, the real issue is that the type cannot be inferred —
@@ -2084,7 +2148,23 @@ impl Checker {
     }
 
     /// Pure overload-resolution core (ADR-014): pick the unique most-specific applicable candidate.
+    /// A hidden record parameter ranks as the record it declares.
     fn select_overload(
+        &self,
+        candidates: &[(usize, Type)],
+        arg_tys: &[Option<Type>],
+        arg_exact: &[bool],
+        partial: bool,
+        name: &str,
+        span: Span,
+    ) -> Result<(usize, Type), Diagnostic> {
+        let declared: Vec<(usize, Type)> = candidates.iter().map(|(slot, ty)| (*slot, crate::compat::declared_view(ty))).collect();
+        let (slot, _) = self.select_overload_declared(&declared, arg_tys, arg_exact, partial, name, span)?;
+        let ty = candidates.iter().find(|(s, _)| *s == slot).map(|(_, t)| t.clone()).unwrap_or(Type::Never);
+        Ok((slot, ty))
+    }
+
+    fn select_overload_declared(
         &self,
         candidates: &[(usize, Type)],
         arg_tys: &[Option<Type>],

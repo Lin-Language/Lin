@@ -37,6 +37,7 @@ pub(crate) struct TypeParamGuard {
 }
 
 impl Checker {
+
     /// Bind a generic function's type parameters into the type-decl environment so bare `T`
     /// annotations resolve to a quantified TypeVar (≥9000). For a named function we reuse the id
     /// assignment recorded by `forward_declare_functions` (so signature and body agree); for an
@@ -285,7 +286,7 @@ impl Checker {
             }
             TypeExpr::Function(params, ret, _) => {
                 let param_types: Result<Vec<Type>, String> =
-                    params.iter().map(|p| self.resolve_type_with_number_in(p, env).map(Type::open_param)).collect();
+                    params.iter().map(|p| self.resolve_type_with_number_in(p, env).map(|t| t)).collect();
                 let ret_type = self.resolve_type_with_number_in(ret, env)?;
                 Ok(Type::func(param_types?, ret_type))
             }
@@ -518,6 +519,12 @@ impl Checker {
         // mint fresh ids on the fly. These TypeVars live in the ≥9000 range and so are never
         // globally solved — each call site instantiates them locally (Phase 0 monomorphization).
         // The guard is restored after the body so the param names don't leak (hygiene).
+        let rec_tps: Vec<(usize, String)> = {
+            let fwd = fn_name.and_then(|n| self.generic_fn_params.get(n)).map_or(false, |d| d.iter().any(|(sp, a)| *sp == span && a.iter().any(|(n, _)| n.starts_with("$rec"))));
+            if fwd && expected_sig.is_none() { self.record_param_names(params) } else { Vec::new() }
+        };
+        let type_params_ext: Vec<String> = type_params.iter().cloned().chain(rec_tps.iter().map(|(_, n)| n.clone())).collect();
+        let type_params: &[String] = &type_params_ext;
         let type_param_guard = self.bind_type_params(type_params, fn_name, span);
         // Held to the end of the function so the body AND the declared-return check see the
         // type params as rigid (#508); dropped on every exit path.
@@ -537,9 +544,13 @@ impl Checker {
             let mut abi_ty: Option<Type> = None;
             let ty = if let Some(ref type_ann) = param.type_ann {
                 let lit_ty = match sig_param {
+                    _ if rec_tps.iter().any(|(pi, _)| *pi == i) => {
+                        let tpn = &rec_tps.iter().find(|(pi, _)| *pi == i).unwrap().1;
+                        self.env.type_decls.get(tpn).map(|d| d.body.clone()).unwrap()
+                    }
                     // A bare `Number` param under a numeric annotated param simply takes it.
                     Some(p) if Self::is_bare_number(type_ann) && p.is_numeric() => p.clone(),
-                    _ => self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?.open_param(),
+                    _ => self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?,
                 };
                 if let Some(p) = sig_param {
                     if &lit_ty != p {
@@ -596,7 +607,8 @@ impl Checker {
             let typed_default = match &param.default {
                 Some(default_expr) => {
                     let _pin = Self::default_pins_type_param(&ty, params, i).map(crate::compat::RigidSuspend::new);
-                    let typed = self.check_expr(default_expr, &ty)?;
+                    let declared = crate::compat::record_bound_of(&ty).unwrap_or_else(|| ty.clone());
+                    let typed = self.check_expr(default_expr, &declared)?;
                     seen_default = true;
                     Some(Box::new(typed))
                 }
@@ -1022,6 +1034,10 @@ impl Checker {
 
         let lambda_id = self.next_lambda_id();
         let mut typed_body = typed_body;
+        {
+            let env = &mut self.env;
+            super::join_narrow::narrow_read_only_joins(&mut typed_body, &mut |n, ty| env.define(n.to_string(), ty, false));
+        }
         if early_returns {
             Self::set_body_ty(&mut typed_body, &ret_type);
         }
@@ -1088,7 +1104,21 @@ impl Checker {
                 {
                     expected_params[i].clone()
                 } else {
-                    self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?.open_param()
+                    let declared = self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?;
+                    // an inline record annotation on a lambda whose context
+                    // fixes the parameter type takes that type when it has every declared field at the
+                    // identical type; otherwise the parameter is exactly the declared record.
+                    let ctx = if matches!(type_ann, lin_parse::ast::TypeExpr::Object(f, _) if !f.is_empty()) {
+                        match (&declared, expected_params.get(i).map(|t| self.expand_named_aliases(t))) {
+                            (Type::Object { fields: bf, .. }, Some(Type::Object { fields: af, sealed: true, .. }))
+                                if bf.iter().all(|(k, t)| af.get(k).is_some_and(|u| format!("{:?}", u.erase_lambda_sets()) == format!("{:?}", t.erase_lambda_sets()))) => Some(expected_params[i].clone()),
+                            _ => None,
+                        }
+                    } else { None };
+                    match ctx {
+                        Some(t) => t,
+                        None => declared,
+                    }
                 }
             } else if i < expected_params.len()
                 && (!matches!(expected_params[i], Type::TypeVar(_))
@@ -1123,7 +1153,8 @@ impl Checker {
             let typed_default = match &param.default {
                 Some(default_expr) => {
                     let _pin = Self::default_pins_type_param(&ty, params, i).map(crate::compat::RigidSuspend::new);
-                    let typed = self.check_expr(default_expr, &ty)?;
+                    let declared = crate::compat::record_bound_of(&ty).unwrap_or_else(|| ty.clone());
+                    let typed = self.check_expr(default_expr, &declared)?;
                     seen_default = true;
                     Some(Box::new(typed))
                 }
@@ -1599,6 +1630,10 @@ impl Checker {
 
         let lambda_id = self.next_lambda_id();
         let mut typed_body = typed_body;
+        {
+            let env = &mut self.env;
+            super::join_narrow::narrow_read_only_joins(&mut typed_body, &mut |n, ty| env.define(n.to_string(), ty, false));
+        }
         if early_returns {
             Self::set_body_ty(&mut typed_body, &ret_type);
         }
