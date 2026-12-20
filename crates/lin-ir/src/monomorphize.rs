@@ -230,7 +230,11 @@ pub(crate) fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
                 fields.iter().map(|(k, v)| (k.clone(), subst_type(v, subs))).collect();
             // A literal type left unsealed because a field was a hidden record parameter is the packed
             // record once the parameter has its instance.
-            if !*sealed && fields.values().any(|f| lin_check::compat::record_bound_of(f).is_some()) {
+            let hidden = |f: &Type| match f {
+                Type::Union(ms) => ms.iter().any(|m| lin_check::compat::record_bound_of(m).is_some()),
+                other => lin_check::compat::record_bound_of(other).is_some(),
+            };
+            if !*sealed && fields.values().any(hidden) {
                 Type::object_sealing(substituted)
             } else {
                 Type::Object { fields: substituted, sealed: *sealed, name: None }
@@ -4986,7 +4990,17 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
             }
         }
     }
+    let hidden_join = matches!(&*expr, TypedExpr::Coerce { from: Type::TypeVar(id), to: Type::Union(_), .. } if lin_check::compat::record_bound(*id).is_some());
     subst_expr_inner(expr, subs);
+    if hidden_join {
+        if let TypedExpr::Coerce { from, to, .. } = &*expr {
+            if from == to && !matches!(to, Type::Union(_)) {
+                let span = expr.span();
+                let TypedExpr::Coerce { expr: inner, .. } = std::mem::replace(expr, TypedExpr::NullLit(span)) else { unreachable!() };
+                *expr = *inner;
+            }
+        }
+    }
     if let Some((natural, declared)) = view {
         if let TypedExpr::Index { result_type, .. } = expr { *result_type = natural.clone(); }
         let span = expr.span();

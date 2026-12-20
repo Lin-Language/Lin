@@ -83,7 +83,7 @@ impl Checker {
         }
         let name = match stmt {
             Stmt::Var { name, type_ann: None, .. } => name,
-            Stmt::Val { pattern: Pattern::Ident(name, _), type_ann: None, value: Expr::Array(..), .. } => name,
+            Stmt::Val { pattern: Pattern::Ident(name, _), type_ann: None, value: Expr::Array(..) | Expr::Object(..), .. } => name,
             _ => return,
         };
         self.local_mix = mixes_of(name, rest, block_tail);
@@ -92,6 +92,29 @@ impl Checker {
     /// The initialiser of an unannotated local. One that holds a hidden parameter's record and is later
     /// given other records (`mix`) is checked against the join of the two.
     pub(crate) fn infer_local_initialiser(&mut self, value: &Expr, mix: &[Expr]) -> Result<(TypedExpr, Option<Type>), Diagnostic> {
+        if matches!(value, Expr::Object(..)) && !mix.is_empty() {
+            if let Some(joined) = self.join_fresh(value, mix) {
+                return Ok((self.check_expr(value, &joined)?, Some(joined)));
+            }
+            let typed = self.infer_expr(value)?;
+            return Ok(match (self.join_record_fields(&typed.ty(), mix), typed) {
+                (Some(joined), TypedExpr::MakeObject { fields, spreads, computed_fields, order, spread_shadows, span, .. }) if spreads.is_empty() && computed_fields.is_empty() => {
+                    let Type::Object { fields: joined_fields, .. } = &joined else { unreachable!() };
+                    let fields = fields
+                        .into_iter()
+                        .map(|(k, v)| match joined_fields.get(&k) {
+                            Some(to) if *to != v.ty() => {
+                                let from = v.ty();
+                                (k, TypedExpr::Coerce { span: v.span(), from, to: to.clone(), expr: Box::new(v) })
+                            }
+                            _ => (k, v),
+                        })
+                        .collect();
+                    (TypedExpr::MakeObject { fields, spreads, computed_fields, order, spread_shadows, ty: joined.clone(), span }, Some(joined))
+                }
+                (_, typed) => (typed, None),
+            });
+        }
         match self.mixed_local_type(value, mix) {
             Some(joined) => Ok((self.check_expr(value, &joined)?, Some(joined))),
             None => Ok((self.infer_expr(value)?, None)),
@@ -138,8 +161,55 @@ impl Checker {
         if mix.is_empty() {
             return None;
         }
-        let joined = self.join_hidden(&self.hidden_shape(value)?, mix)?;
-        Some(joined)
+        let Some(shape) = self.hidden_shape(value) else { return self.join_fresh(value, mix) };
+        self.join_hidden(&shape, mix)
+    }
+
+    /// A local that starts as a record literal and is later given hidden parameters' records: the join of
+    /// the literal's record and those parameters, so the caller's record stays shared when it is stored.
+    fn join_fresh(&self, value: &Expr, mix: &[Expr]) -> Option<Type> {
+        if !matches!(tail(value), Expr::Object(..)) {
+            return None;
+        }
+        let mut members: Vec<Type> = Vec::new();
+        let mut declared: Option<Type> = None;
+        for e in mix {
+            let mut leaves = Vec::new();
+            super::param_use::each_leaf(e, &mut leaves);
+            for l in leaves {
+                let Expr::Ident(n, _) = l else { continue };
+                let Some(t @ Type::TypeVar(id)) = self.env.lookup(&n).map(|i| &i.ty) else { continue };
+                if !crate::compat::is_rigid_type_param(*id) {
+                    continue;
+                }
+                let Some(Type::Object { fields, .. }) = crate::compat::record_bound(*id) else { continue };
+                declared.get_or_insert_with(|| Type::object_sealing(fields));
+                if !members.contains(t) {
+                    members.push(t.clone());
+                }
+            }
+        }
+        let mut all = vec![declared?];
+        all.extend(members);
+        Some(Type::flatten_union(all))
+    }
+
+    /// A record literal with a field that holds a hidden parameter's record, which the rest of the block
+    /// gives other records: its type with that field the join of the two.
+    fn join_record_fields(&self, ty: &Type, mix: &[Expr]) -> Option<Type> {
+        let Type::Object { fields, .. } = ty else { return None };
+        let mut changed = false;
+        let joined: indexmap::IndexMap<String, Type> = fields
+            .iter()
+            .map(|(k, t)| match self.join_hidden(t, mix) {
+                Some(j) => {
+                    changed = true;
+                    (k.clone(), j)
+                }
+                None => (k.clone(), t.clone()),
+            })
+            .collect();
+        changed.then(|| Type::object_sealing(joined))
     }
 
     fn join_hidden(&self, ty: &Type, mix: &[Expr]) -> Option<Type> {

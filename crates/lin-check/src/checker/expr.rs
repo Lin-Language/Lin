@@ -4286,6 +4286,12 @@ impl Checker {
     }
 
     pub(crate) fn infer_array(&mut self, elements: &[ArrayElement], span: Span) -> Result<TypedExpr, Diagnostic> {
+        self.infer_array_with(elements, span, None)
+    }
+
+    /// As `infer_array`, but a record literal element is checked against `literal_as` (the declared
+    /// record of an inline record parameter) while the other elements keep the type they have.
+    pub(crate) fn infer_array_with(&mut self, elements: &[ArrayElement], span: Span, literal_as: Option<&Type>) -> Result<TypedExpr, Diagnostic> {
         let mut typed_elements: Vec<TypedExpr> = Vec::new();
         let mut typed_spreads: Vec<(usize, TypedExpr)> = Vec::new();
         let mut elem_types: Vec<Type> = Vec::new();
@@ -4296,7 +4302,10 @@ impl Checker {
             match elem {
                 ArrayElement::Expr(e) => {
                     self.reject_unpinned_generic_value(e, "an array element")?;
-                    let te = self.infer_expr(e)?;
+                    let te = match (literal_as, e) {
+                        (Some(declared), Expr::Object(..)) => self.check_expr(e, declared)?,
+                        _ => self.infer_expr(e)?,
+                    };
                     plain_slots.push(elem_types.len());
                     elem_types.push(te.ty());
                     typed_elements.push(te);
