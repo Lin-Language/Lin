@@ -17,6 +17,8 @@ mod join_narrow;
 pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval_bind};
 mod intrinsics;
 mod ops;
+mod local_mix;
+mod param_use;
 mod pattern;
 pub(crate) mod same_record;
 mod stmt;
@@ -212,6 +214,14 @@ pub struct Checker {
     own_sum_aliases: Vec<(String, Type)>,
     /// Record bounds of the hidden type parameters this module declared (`TypedModule.record_bounds`).
     own_record_bounds: Vec<(u32, indexmap::IndexMap<String, Type>)>,
+    /// The signatures of this module's imported functions by local name, with the module path
+    /// (`param_use` reads them before the import statements are checked).
+    import_sigs: std::collections::HashMap<String, (String, Vec<Type>)>,
+    /// The records a local about to be declared is later given beside a hidden parameter's record.
+    pub(crate) local_mix: Vec<lin_parse::ast::Expr>,
+    /// The functions, by the start of their span, whose declared record return type is the type of
+    /// the hidden record parameter at this index (the body returns only that parameter).
+    bound_returns: std::collections::HashMap<u32, crate::compat::BoundReturn>,
     /// This module's identity tag (hash of its source). Every `type` declaration it makes gets the
     /// module-qualified id `Name@<tag>`, which is what `Type::Named` cycle references carry
     /// (simplification stage 3). Empty for tag-less checkers (unit tests, the LSP): ids are then
@@ -356,7 +366,8 @@ impl Checker {
     /// A fresh quantified type-parameter id from this module's range. A module's range holds 65536
     /// ids; running past it would alias the next module's range, so it is a hard error.
     /// the hidden type-parameter names for parameters annotated with an inline record.
-    pub(crate) fn record_param_names(&mut self, params: &[lin_parse::ast::Param]) -> Vec<(usize, String)> {
+    /// `declared` lists the parameters, by function start and index, that keep their declared type.
+    pub(crate) fn record_param_names(&mut self, params: &[lin_parse::ast::Param], declared: &std::collections::HashSet<(u32, usize)>, fn_start: u32) -> Vec<(usize, String)> {
         fn mentions_name(t: &lin_parse::ast::TypeExpr) -> bool {
             use lin_parse::ast::TypeExpr as T;
             match t {
@@ -373,15 +384,19 @@ impl Checker {
         let mut out = Vec::new();
         for (i, p) in params.iter().enumerate() {
             let Some(ann) = p.type_ann.as_ref() else { continue };
-            if mentions_name(ann) {
+            if mentions_name(ann) || declared.contains(&(fn_start, i)) {
                 continue;
             }
-            let hidden = match ann {
+            let mut leaf = ann;
+            while let lin_parse::ast::TypeExpr::Array(inner, _) | lin_parse::ast::TypeExpr::IndexSig(_, inner, _) = leaf {
+                leaf = inner;
+            }
+            let hidden = match leaf {
                 lin_parse::ast::TypeExpr::Object(f, _) => !f.is_empty(),
                 lin_parse::ast::TypeExpr::Intersection(..) => true,
                 lin_parse::ast::TypeExpr::Generic(..) => {
                     let env = self.env.clone();
-                    matches!(self.resolve_type_with_number_in(ann, &env), Ok(Type::Object { sealed: false, ref fields, .. }) if !fields.is_empty())
+                    matches!(self.resolve_type_with_number_in(leaf, &env), Ok(Type::Object { sealed: false, ref fields, .. }) if !fields.is_empty())
                 }
                 _ => false,
             };
@@ -483,6 +498,9 @@ impl Checker {
             replacements: Vec::new(),
             own_sum_aliases: Vec::new(),
             own_record_bounds: Vec::new(),
+            import_sigs: std::collections::HashMap::new(),
+            local_mix: Vec::new(),
+            bound_returns: std::collections::HashMap::new(),
             module_tag: String::new(),
             generic_tv_base: 0,
             import_module_tags: std::collections::HashMap::new(),
@@ -613,6 +631,19 @@ impl Checker {
         // Pre-scan: forward-declare all top-level type aliases as Named placeholders
         // so that recursive types (type Tree = { ..., children: Tree[] }) can be resolved.
         self.forward_declare_types(module);
+
+        self.import_sigs.clear();
+        for stmt in &module.statements {
+            let Stmt::Import { bindings, path, .. } = stmt else { continue };
+            for b in bindings {
+                let key = (path.clone(), b.name.clone());
+                let sigs: Vec<Type> = match self.import_overloads.get(&key) {
+                    Some(members) => members.iter().map(|(t, _)| t.clone()).collect(),
+                    None => self.import_types.get(&key).cloned().into_iter().collect(),
+                };
+                self.import_sigs.insert(b.alias.clone().unwrap_or_else(|| b.name.clone()), (path.clone(), sigs));
+            }
+        }
 
         // Pre-scan: forward-declare all top-level val bindings whose RHS is a
         // function literal so mutual recursion works (mirrors ADR-024).
@@ -1217,10 +1248,29 @@ impl Checker {
         }
     }
 
+    /// A mismatch whose two types print the same (one side is an inline record parameter's own type, which
+    /// prints as the record it is bounded by) says what the difference is instead of repeating the type.
+    fn same_type_twice(message: &str) -> Option<String> {
+        let first = message.lines().next()?;
+        let (a, b) = match (first.strip_prefix("Expected type "), first.strip_prefix("Function body has type ")) {
+            (Some(rest), _) => rest.split_once(", got ").map(|(e, g)| (g, e))?,
+            (_, Some(rest)) => rest.split_once(", declared return type is ")?,
+            _ => return None,
+        };
+        (a == b).then(|| {
+            format!(
+                "a value of type {a} cannot be used here: the position holds the record the caller passed in for an inline record parameter, which may have fields beyond {a}, and a record of exactly {a} is not that record"
+            )
+        })
+    }
+
     /// Attach `rigid_type_param_help` to a mismatch diagnostic of `value` into `target` when it
     /// applies, and show rigid type parameters by their source names rather than `?T` ids.
     pub(crate) fn with_rigid_type_param_help(&self, mut diag: Diagnostic, value: &Type, target: &Type) -> Diagnostic {
         diag.message = crate::compat::name_rigid_type_params(&diag.message);
+        if let Some(rewritten) = Self::same_type_twice(&diag.message) {
+            diag.message = rewritten;
+        }
         if let Some(b) = crate::compat::record_bound_of(target) {
             return diag.with_help(format!(
                 "this is the record the caller passed in, which may have fields beyond {b}; a different record cannot be put in its place. Copy the fields you need into a new record, or annotate the variable with a record type to take a copy"
@@ -1431,6 +1481,8 @@ impl Checker {
     /// Called for module-level statements and for every block body, enabling
     /// hoisting of inner function literals within a closure or function body.
     pub(crate) fn forward_declare_functions_in(&mut self, stmts: &[lin_parse::ast::Stmt]) {
+        let plan = self.plan_record_params(stmts);
+        self.bound_returns.extend(plan.bound_returns.iter().map(|(k, v)| (*k, v.clone())));
         for stmt in stmts {
             if let Stmt::Val { pattern, value, type_ann, .. } = stmt {
                 if let Expr::Function { type_params, params, return_type, span: fn_span, .. } = value {
@@ -1439,7 +1491,7 @@ impl Checker {
                         _ => None,
                     };
                     if let Some((name, name_span)) = name_and_span {
-                        let rec_tps = self.record_param_names(params);
+                        let rec_tps = self.record_param_names(params, &plan.declared, fn_span.start);
                         let type_params_ext: Vec<String> = type_params.iter().cloned().chain(rec_tps.iter().map(|(_, n)| n.clone())).collect();
                         let type_params = &type_params_ext;
                         let (env_for_resolve, param_assign) = if type_params.is_empty() {
@@ -1470,11 +1522,17 @@ impl Checker {
                                 Some(t) if rec_tps.iter().any(|(i, _)| *i == pi) => {
                                     let tpn = &rec_tps.iter().find(|(i, _)| *i == pi).unwrap().1;
                                     let id = param_assign_copy.iter().find(|(n, _)| n == tpn).unwrap().1;
-                                    if let Ok(Type::Object { fields, .. }) = self.resolve_type_with_number_in(t, &env_for_resolve) {
-                                        crate::compat::set_record_bound(id, fields.clone());
-                                        self.own_record_bounds.push((id, fields));
+                                    match self.resolve_type_with_number_in(t, &env_for_resolve) {
+                                        Ok(resolved) => match crate::compat::hidden_leaf_fields(&resolved) {
+                                            Some(fields) => {
+                                                crate::compat::set_record_bound(id, fields.clone());
+                                                self.own_record_bounds.push((id, fields));
+                                                crate::compat::rewrap_hidden(&resolved, id)
+                                            }
+                                            None => Type::TypeVar(id),
+                                        },
+                                        Err(_) => Type::TypeVar(id),
                                     }
-                                    Type::TypeVar(id)
                                 }
                                 Some(t) => self
                                     .resolve_type_with_number_in(t, &env_for_resolve)
@@ -1485,9 +1543,12 @@ impl Checker {
                             param_types.push(ty);
                         }
                         let ret_type = match return_type {
-                            Some(t) if !Self::is_bare_number(t) => self
-                                .resolve_type_with_number_in(t, &env_for_resolve)
-                                .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
+                            Some(t) if !Self::is_bare_number(t) => crate::compat::hidden_return(
+                                self.resolve_type_with_number_in(t, &env_for_resolve)
+                                    .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
+                                &param_types,
+                                plan.bound_returns.get(&fn_span.start),
+                            ),
                             _ => Type::TypeVar(self.env.next_slot() as u32),
                         };
                         let required = params.iter().filter(|p| p.default.is_none()).count();

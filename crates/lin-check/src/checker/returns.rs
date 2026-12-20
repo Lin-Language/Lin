@@ -264,6 +264,11 @@ impl Checker {
                 span,
             };
         }
+        if let Some(declared) = self.ret_frames.last().and_then(|f| f.declared.as_ref()) {
+            if crate::compat::hidden_leaf_id(declared).is_some() && (crate::compat::mentions_hidden_join(&typed.ty()) || typed.ty().is_any_val()) {
+                return Err(Diagnostic::error(typed.span(), "cannot return a dynamically typed or newly built container as the caller's record container"));
+            }
+        }
         if tail {
             return Ok(typed);
         }

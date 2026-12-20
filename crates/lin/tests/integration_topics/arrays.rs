@@ -5038,3 +5038,59 @@ range(0, 3).for(i => if xs[i] != null then print("${xs[i] * 2}"))
 "#);
     assert_eq!(out, ["4", "6", "8", "8.75", "6", "10"]);
 }
+
+#[test]
+fn test_array_literal_spread_of_a_record_array_keeps_the_spread_elements() {
+    let src = r##"import { print } from "std/io"
+type Base = { "v": Int32 }
+type Acc = { "id": Int32, "v": Int32 }
+type Named = { "s": String, "v": Int32 }
+type Nest = { "tag": String, "inner": Base }
+val c0: Base[] = [{ "v": 10 }, { "v": 20 }]
+val c1: Base[] = [{ "v": 30 }]
+val none: Base[] = []
+val accs: Acc[] = [{ "id": 7, "v": 1 }]
+val named: Named[] = [{ "s": "x", "v": 4 }]
+val ns: Nest[] = [{ "tag": "a", "inner": { "v": 3 } }]
+print("${[...c0, { "v": 114 }]}")
+print("${[{ "v": 114 }, ...c0]}")
+print("${[{ "v": 1 }, ...c0, { "v": 2 }]}")
+print("${[...c0, ...c1]}")
+print("${[...c0, { "v": 5 }, ...c1, { "v": 6 }]}")
+print("${[...none, { "v": 7 }]}")
+print("${[...none, ...none]}")
+print("${[...c0]}")
+print("${[...ns, { "tag": "b", "inner": { "v": 4 } }]}")
+val narrower: Base[] = [...accs, ...named, { "v": 8 }]
+print("${narrower}")
+narrower[0]["v"] = 55
+print("${accs}")
+val wider: Acc[] = [...accs, { "id": 9, "v": 9 }]
+print("${wider}")
+val shared: Base[] = [...c0, { "v": 114 }]
+shared[0]["v"] = 99
+print("${c0}")
+val mp: { String: Base } = { "a": { "v": 1 } }
+print("${{ ...mp, "b": { "v": 2 } }}")
+print("${{ "b": { "v": 2 }, ...mp }}")
+"##;
+    let want = vec![
+        r#"[{"v": 10}, {"v": 20}, {"v": 114}]"#,
+        r#"[{"v": 114}, {"v": 10}, {"v": 20}]"#,
+        r#"[{"v": 1}, {"v": 10}, {"v": 20}, {"v": 2}]"#,
+        r#"[{"v": 10}, {"v": 20}, {"v": 30}]"#,
+        r#"[{"v": 10}, {"v": 20}, {"v": 5}, {"v": 30}, {"v": 6}]"#,
+        r#"[{"v": 7}]"#,
+        "[]",
+        r#"[{"v": 10}, {"v": 20}]"#,
+        r#"[{"tag": "a", "inner": {"v": 3}}, {"tag": "b", "inner": {"v": 4}}]"#,
+        r#"[{"v": 1}, {"v": 4}, {"v": 8}]"#,
+        r#"[{"id": 7, "v": 1}]"#,
+        r#"[{"id": 7, "v": 1}, {"id": 9, "v": 9}]"#,
+        r#"[{"v": 99}, {"v": 20}]"#,
+        r#"{"a": {"v": 1}, "b": {"v": 2}}"#,
+        r#"{"b": {"v": 2}, "a": {"v": 1}}"#,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+}

@@ -108,6 +108,7 @@ impl Checker {
                 ..
             } => {
                 if let (None, Expr::Ident(_, sp)) = (type_ann, value) { self.rec_keep.insert(sp.start); }
+                let mix = std::mem::take(&mut self.local_mix);
                 let expected = type_ann
                     .as_ref()
                     .map(|t| resolve_type_spanned(t, &self.env))
@@ -192,7 +193,7 @@ impl Checker {
                             if let Some(kind) = empty_literal_kind(value) {
                                 return Err(Diagnostic::error(value.span(), kind.message()));
                             }
-                            self.infer_expr(value)?
+                            self.infer_local_initialiser(value, &mix)?.0
                         }
                     }
                 };
@@ -420,7 +421,7 @@ impl Checker {
                 span,
                 ..
             } => {
-                let expected = type_ann
+                let mut expected = type_ann
                     .as_ref()
                     .map(|t| resolve_type_spanned(t, &self.env))
                     .transpose()
@@ -440,7 +441,10 @@ impl Checker {
                     if let Some(kind) = empty_literal_kind(value) {
                         return Err(Diagnostic::error(value.span(), kind.message()));
                     }
-                    self.infer_expr(value)?
+                    let mix = std::mem::take(&mut self.local_mix);
+                    let (typed, joined) = self.infer_local_initialiser(value, &mix)?;
+                    expected = joined;
+                    typed
                 };
 
                 let ty = expected.unwrap_or_else(|| typed_value.ty());

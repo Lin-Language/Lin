@@ -52,6 +52,10 @@ pub struct Reject {
 
 #[derive(Debug, Clone)]
 pub enum RejectReason {
+    /// A write to a record `path` reached through an array or map whose element the caller types with
+    /// more fields than the parameter declares: the function is given a copy of the element, so the
+    /// write would never reach the caller's record.
+    WriteToCopy { path: String, declared: Type, caller: Type },
     /// A write to `path` whose declared type differs from the caller's.
     Write { path: String, declared: Type, caller: Type },
     /// A differently typed part is passed to a function that writes through its argument.
@@ -77,6 +81,21 @@ enum Kind {
     /// exactly the caller's layout wherever it flows, so returning, storing or passing it on needs no
     /// conversion. Reads and writes through it behave as through the kind inside.
     AtT(Box<Kind>),
+    /// A record element of a looser array or map view whose layout differs from the caller's: it is a
+    /// copy, so reads are safe and a write to it is lost. Declared `.0`, the caller's `.1`, reached through `.2`.
+    Copied(Type, Type, String),
+}
+
+/// The type parameter a generic parameter type holds as the element of an array or map.
+fn element_type_param(t: &Type) -> Option<u32> {
+    match t {
+        Type::Array(e) | Type::Map { value: e, .. } => match &**e {
+            Type::TypeVar(t) if *t != u32::MAX => Some(*t),
+            _ => None,
+        },
+        Type::Union(ms) => ms.iter().find_map(element_type_param),
+        _ => None,
+    }
 }
 
 fn strip_t(k: Kind) -> Kind {
@@ -229,6 +248,11 @@ fn same_shape_in(a: &Type, b: &Type, seen: &mut HashSet<(String, String)>) -> bo
     }
 }
 
+/// True when the record the caller passes (`real`) is typed exactly as the record a parameter declares.
+pub fn record_is_exact(declared: &Type, real: &Type) -> bool {
+    same_shape(real, declared)
+}
+
 /// True when the array or map the caller passes (`real`) is typed exactly as the parameter declares it
 /// (`declared`), so a write through the parameter is as safe as at the caller. A tuple is exact only
 /// when every element is.
@@ -314,6 +338,10 @@ impl Walker<'_> {
                 return a;
             }
         }
+        if matches!(a, Kind::Copied(..)) || matches!(b, Kind::Copied(..)) {
+            let (c, other) = if matches!(a, Kind::Copied(..)) { (a, b) } else { (b, a) };
+            return if matches!(other, Kind::Plain | Kind::Exact | Kind::Copied(..)) { c } else { other };
+        }
         if contains_view(&a) && contains_view(&b) {
             self.opaque = true;
             self.escaped = true;
@@ -324,6 +352,7 @@ impl Walker<'_> {
             (c @ (Kind::Cell(..) | Kind::Elems(..)), _) | (_, c @ (Kind::Cell(..) | Kind::Elems(..))) => c,
             (Kind::Exact, Kind::Exact) => Kind::Exact,
             (Kind::AtT(k), _) | (_, Kind::AtT(k)) => *k,
+            (c @ Kind::Copied(..), _) | (_, c @ Kind::Copied(..)) => c,
         }
     }
 
@@ -355,6 +384,7 @@ impl Walker<'_> {
                 }
             },
             Kind::Elems(k) => Self::norm(*k, result_ty),
+            Kind::Copied(..) => Self::norm(Kind::Exact, result_ty),
             Kind::View(p, l, path) => {
                 let (pf, lf, seg) = match (&p, &l, sel) {
                     (Type::Object { fields: pf, .. }, Type::Object { fields: lf, .. }, Some(f)) => {
@@ -376,7 +406,10 @@ impl Walker<'_> {
                         return Kind::Plain;
                     }
                 };
-                if pf == lf || only_wider(&pf, &lf) {
+                let element = matches!(&p, Type::Array(_) | Type::Map { .. });
+                if element && pf != lf && matches!((&pf, &lf), (Type::Object { .. }, Type::Object { .. })) && only_wider(&pf, &lf) {
+                    Kind::Copied(pf, lf, format!("{}{}", path, seg))
+                } else if pf == lf || only_wider(&pf, &lf) {
                     Self::norm(Kind::Exact, &pf)
                 } else if !is_container(&pf) {
                     Kind::Plain
@@ -394,6 +427,16 @@ impl Walker<'_> {
             Kind::Exact => {
                 self.may_write = true;
                 self.any_write = true;
+            }
+            Kind::Copied(p, l, path) => {
+                self.any_write = true;
+                if self.reject.is_none() {
+                    let path = match sel {
+                        Some(f) => format!("{}[\"{}\"]", path, f),
+                        None => path.clone(),
+                    };
+                    self.reject = Some(Reject { param: self.param.clone(), reason: RejectReason::WriteToCopy { path, declared: p.clone(), caller: l.clone() }, span });
+                }
             }
             Kind::View(p, l, path) => {
                 self.any_write = true;
@@ -576,6 +619,7 @@ impl Walker<'_> {
                 Kind::Plain
             }
             TypedExpr::Call { func, args, span, .. } => {
+                let result_ty = e.ty();
                 let kf = self.eval(func);
                 self.escape(&kf);
                 let callee = (self.classify)(func);
@@ -583,8 +627,27 @@ impl Walker<'_> {
                     Type::Function { params, .. } => params,
                     _ => Vec::new(),
                 };
+                let mut element_view: Option<(Type, Kind)> = None;
+                let mut element_tv: Option<u32> = None;
                 for (i, a) in args.iter().enumerate() {
+                    // A callback over a looser view of an array or map is handed its elements: they are
+                    // the view's elements, so a write to one is judged like a write through the view.
+                    if let (TypedExpr::Function { params, .. }, Some((pf, ek))) = (a, &element_view) {
+                        if let Some(p0) = params.first().filter(|p| p.ty == *pf) {
+                            self.env.insert(p0.slot, ek.clone());
+                        }
+                    }
                     let k = self.eval(a);
+                    if element_view.is_none() {
+                        if let Kind::View(Type::Array(pf) | Type::Map { value: pf, .. }, _, _) = &k {
+                            let pf = (**pf).clone();
+                            let ek = self.project(k.clone(), None, &pf);
+                            if matches!(ek, Kind::Copied(..) | Kind::View(..)) {
+                                element_view = Some((pf, ek));
+                                element_tv = param_tys.get(i).and_then(element_type_param);
+                            }
+                        }
+                    }
                     // A record handed to a record parameter is either laid out as that parameter
                     // declares (so the callee's writes fit) or copied into it.
                     let callee = if matches!(param_tys.get(i), Some(Type::Object { .. })) || param_tys.get(i).is_some_and(|t| lin_check::compat::record_bound_of(t).is_some()) { Callee::Anon } else { callee.clone() };
@@ -613,6 +676,20 @@ impl Walker<'_> {
                             self.may_write = true;
                         }
                         (Kind::Plain, _) | (_, Callee::ReadOnly) => {}
+                        (Kind::Copied(p, l, path), Callee::Library { .. } | Callee::Anon) => {
+                            let writes = matches!(callee, Callee::Library { .. }) || self.arg_written(func, i);
+                            if writes {
+                                self.any_write = true;
+                                if self.reject.is_none() {
+                                    self.reject = Some(Reject {
+                                        param: self.param.clone(),
+                                        reason: RejectReason::WriteToCopy { path: path.clone(), declared: p.clone(), caller: l.clone() },
+                                        span: *span,
+                                    });
+                                }
+                            }
+                        }
+                        (Kind::Copied(..), Callee::Unknown) => {}
                         (_, Callee::Anon) => {
                             if self.arg_written(func, i) {
                                 self.may_write = true;
@@ -633,6 +710,17 @@ impl Walker<'_> {
                             self.opaque = true;
                             self.may_write = true;
                         }
+                    }
+                }
+                // A function that hands back the elements it was given (`filter`, `find`, `at`) hands back
+                // the copies when the elements of the view are copies.
+                if let (Some((pf, ek @ Kind::Copied(..))), Some(t), Type::Function { ret, .. }) = (element_view, element_tv, func.ty()) {
+                    let is_elem = |r: &Type| matches!(r, Type::TypeVar(x) if *x == t);
+                    match &*ret {
+                        r if is_elem(r) => return ek,
+                        Type::Union(ms) if ms.iter().any(is_elem) && result_ty.without_null().is_some_and(|r| r == pf) => return ek,
+                        Type::Array(e) | Type::Map { value: e, .. } if is_elem(e) => return Kind::Elems(Box::new(ek)),
+                        _ => {}
                     }
                 }
                 Kind::Plain
@@ -760,7 +848,7 @@ impl Walker<'_> {
                                 entry(&mut cell, f.clone(), fk.clone());
                             }
                         }
-                        Kind::Elems(_) | Kind::Plain | Kind::AtT(_) => {}
+                        Kind::Elems(_) | Kind::Plain | Kind::AtT(_) | Kind::Copied(..) => {}
                     }
                 }
                 for (k, v) in computed_fields {

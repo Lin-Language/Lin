@@ -981,6 +981,14 @@ impl<'ctx> Codegen<'ctx> {
         if matches!(to_ty, Type::Object { .. }) && !Self::is_union_type(to_ty) {
             return self.sumnode_materialize_shallow(val, &sum_ty);
         }
+        // sum → a generic type parameter `T` (the boxed ABI of a generic body): hand over the node itself,
+        // so the value the body stores and returns is the caller's node, not a copy.
+        if matches!(to_ty, Type::TypeVar(id) if *id != u32::MAX && *id >= 9000) && val.is_pointer_value() {
+            let boxed = self.compile_ir_box_keep_sumnode(val);
+            let retain_fn = self.get_or_declare_fn("lin_tagged_retain", self.context.void_type().fn_type(&[self.context.ptr_type(AddressSpace::default()).into()], false));
+            self.builder.call(retain_fn, &[boxed.into()], "");
+            return boxed;
+        }
         let obj = self.sumnode_materialize_to_object(val, &sum_ty, llvm_fn);
         if Self::is_union_type(to_ty) || matches!(to_ty, Type::TypeVar(_)) {
             return self.box_map_of(obj);

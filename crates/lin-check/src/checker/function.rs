@@ -519,9 +519,12 @@ impl Checker {
         // mint fresh ids on the fly. These TypeVars live in the ≥9000 range and so are never
         // globally solved — each call site instantiates them locally (Phase 0 monomorphization).
         // The guard is restored after the body so the param names don't leak (hygiene).
-        let rec_tps: Vec<(usize, String)> = {
-            let fwd = fn_name.and_then(|n| self.generic_fn_params.get(n)).map_or(false, |d| d.iter().any(|(sp, a)| *sp == span && a.iter().any(|(n, _)| n.starts_with("$rec"))));
-            if fwd && expected_sig.is_none() { self.record_param_names(params) } else { Vec::new() }
+        let rec_tps: Vec<(usize, String)> = match fn_name.and_then(|n| self.generic_fn_params.get(n)).and_then(|d| d.iter().find(|(sp, _)| *sp == span)) {
+            Some((_, assigned)) if expected_sig.is_none() => assigned
+                .iter()
+                .filter_map(|(n, _)| Some((n.strip_prefix("$rec")?.parse().ok()?, n.clone())))
+                .collect(),
+            _ => Vec::new(),
         };
         let type_params_ext: Vec<String> = type_params.iter().cloned().chain(rec_tps.iter().map(|(_, n)| n.clone())).collect();
         let type_params: &[String] = &type_params_ext;
@@ -546,11 +549,18 @@ impl Checker {
                 let lit_ty = match sig_param {
                     _ if rec_tps.iter().any(|(pi, _)| *pi == i) => {
                         let tpn = &rec_tps.iter().find(|(pi, _)| *pi == i).unwrap().1;
-                        self.env.type_decls.get(tpn).map(|d| d.body.clone()).unwrap()
+                        let tv = self.env.type_decls.get(tpn).map(|d| d.body.clone()).unwrap();
+                        match (&tv, type_ann) {
+                            (Type::TypeVar(id), lin_parse::ast::TypeExpr::Array(..) | lin_parse::ast::TypeExpr::IndexSig(..)) => {
+                                let resolved = self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?;
+                                crate::compat::rewrap_hidden(&resolved, *id)
+                            }
+                            _ => tv,
+                        }
                     }
                     // A bare `Number` param under a numeric annotated param simply takes it.
                     Some(p) if Self::is_bare_number(type_ann) && p.is_numeric() => p.clone(),
-                    _ => self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?,
+                    _ => self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?.open_param(),
                 };
                 if let Some(p) = sig_param {
                     if &lit_ty != p {
@@ -607,7 +617,7 @@ impl Checker {
             let typed_default = match &param.default {
                 Some(default_expr) => {
                     let _pin = Self::default_pins_type_param(&ty, params, i).map(crate::compat::RigidSuspend::new);
-                    let declared = crate::compat::record_bound_of(&ty).unwrap_or_else(|| ty.clone());
+                    let declared = crate::compat::hidden_view(&ty).unwrap_or_else(|| ty.clone());
                     let typed = self.check_expr(default_expr, &declared)?;
                     seen_default = true;
                     Some(Box::new(typed))
@@ -713,7 +723,9 @@ impl Checker {
         let number_return = return_type.as_ref().is_some_and(|rt| Self::is_bare_number(rt));
         let declared_ret = match return_type {
             Some(rt) if !Self::is_bare_number(rt) => {
-                Some(self.resolve_type_with_number(rt).map_err(|e| Diagnostic::error(span, e))?)
+                let ret = self.resolve_type_with_number(rt).map_err(|e| Diagnostic::error(span, e))?;
+                let ptys: Vec<Type> = typed_params.iter().map(|p| p.ty.clone()).collect();
+                Some(crate::compat::hidden_return(ret, &ptys, self.bound_returns.get(&span.start)))
             }
             // ADR-018: no written return type, but the binding's annotation fixes a concrete one —
             // check the body against it (so literals adopt its width, string-literal singletons
@@ -1117,7 +1129,7 @@ impl Checker {
                     } else { None };
                     match ctx {
                         Some(t) => t,
-                        None => declared,
+                        None => declared.open_param(),
                     }
                 }
             } else if i < expected_params.len()
@@ -1153,7 +1165,7 @@ impl Checker {
             let typed_default = match &param.default {
                 Some(default_expr) => {
                     let _pin = Self::default_pins_type_param(&ty, params, i).map(crate::compat::RigidSuspend::new);
-                    let declared = crate::compat::record_bound_of(&ty).unwrap_or_else(|| ty.clone());
+                    let declared = crate::compat::hidden_view(&ty).unwrap_or_else(|| ty.clone());
                     let typed = self.check_expr(default_expr, &declared)?;
                     seen_default = true;
                     Some(Box::new(typed))
@@ -1276,7 +1288,9 @@ impl Checker {
         let number_return = return_type.as_ref().is_some_and(|rt| Self::is_bare_number(rt));
         let declared_ret = match return_type {
             Some(rt) if !Self::is_bare_number(rt) => {
-                Some(self.resolve_type_with_number(rt).map_err(|e| Diagnostic::error(span, e))?)
+                let ret = self.resolve_type_with_number(rt).map_err(|e| Diagnostic::error(span, e))?;
+                let ptys: Vec<Type> = typed_params.iter().map(|p| p.ty.clone()).collect();
+                Some(crate::compat::hidden_return(ret, &ptys, self.bound_returns.get(&span.start)))
             }
             _ => None,
         };

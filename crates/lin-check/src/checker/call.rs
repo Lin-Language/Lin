@@ -7,6 +7,10 @@ use crate::resolve::{error_type, any_val_type};
 use crate::typed_ir::*;
 use crate::types::Type;
 
+fn type_has_rigid_hidden(t: &Type) -> bool {
+    crate::compat::hidden_leaf_id(t).is_some_and(crate::compat::is_rigid_type_param)
+}
+
 /// Cost assigned to a non-numeric (or unknown) conversion in the overload numeric tie-break
 /// (ADR-014). Constant across candidates so non-numeric argument positions never drive the ranking —
 /// only numeric widenings (which get smaller, differentiated costs) decide a tie.
@@ -162,6 +166,23 @@ fn arg_satisfies_numeric_bound(arg_ty: &Type) -> bool {
 }
 
 impl Checker {
+    /// The record type shared by the values of a map literal whose values are all names of existing
+    /// records of one type, so the literal can be typed as a map of that type.
+    fn map_literal_of_records(&self, fields: &[lin_parse::ast::ObjectField]) -> Option<Type> {
+        let mut shared: Option<Type> = None;
+        if fields.is_empty() {
+            return None;
+        }
+        for f in fields {
+            let lin_parse::ast::ObjectField::Pair(Expr::StringLit(..), Expr::Ident(n, _)) = f else { return None };
+            let ty = self.env.lookup(n)?.ty.clone();
+            if shared.get_or_insert_with(|| ty.clone()) != &ty {
+                return None;
+            }
+        }
+        shared
+    }
+
     /// Replace every `Type::Named(n)` whose alias resolves to a structural type with that resolved
     /// type, recursing into containers. Repairs a forward-declared function's return type that
     /// still carries an unresolved `Named` placeholder (mutual-recursion forward declaration). A
@@ -884,8 +905,8 @@ impl Checker {
                         // An argument for an inline record parameter is checked against the declared record,
                         // exactly as it would be against an ordinary record type; the hidden type parameter
                         // is bound from the argument's own type afterwards.
-                        let hidden_declared = crate::compat::record_bound_of(orig_param_ty)
-                            .filter(|_| !matches!(orig_param_ty, Type::TypeVar(id) if crate::compat::is_rigid_type_param(*id)));
+                        let hidden_declared = crate::compat::hidden_view(orig_param_ty)
+                            .filter(|_| !type_has_rigid_hidden(orig_param_ty));
                         let param_ty = hidden_declared.as_ref().unwrap_or(orig_param_ty);
                         // An array-literal argument must adopt the parameter's element
                         // representation rather than its own bottom-up inference. Pure
@@ -1028,7 +1049,24 @@ impl Checker {
                             && param_ty.contains_type_var()
                             && substituted_param != *param_ty
                             && !super::expr::type_mentions_generic_tv(&substituted_param);
-                        let typed = if array_lit_against_concrete_array
+                        let existing_records_literal = match (arg, hidden_declared.as_ref()) {
+                            (Expr::Array(elems, span, _), Some(Type::Array(declared))) if matches!(**declared, Type::Object { .. }) => elems
+                                .iter()
+                                .any(|e| !matches!(e, lin_parse::ast::ArrayElement::Expr(Expr::Object(..))))
+                                .then_some((elems, *span, (**declared).clone())),
+                            _ => None,
+                        };
+                        let existing_records_map = match (arg, hidden_declared.as_ref()) {
+                            (Expr::Object(fields, _, _), Some(Type::Map { key, value, .. })) if matches!(**value, Type::Object { .. }) && matches!(**key, Type::Str) => {
+                                self.map_literal_of_records(fields).map(|elem| Type::Map { key: key.clone(), value: Box::new(elem), name: None })
+                            }
+                            _ => None,
+                        };
+                        let typed = if let Some(map_ty) = existing_records_map {
+                            self.check_expr(arg, &map_ty)?
+                        } else if let Some((elems, span, declared)) = existing_records_literal {
+                            self.infer_array_with(elems, span, Some(&declared))?
+                        } else if array_lit_against_concrete_array
                             || object_lit_against_concrete_record
                             || array_lit_against_tuple_array
                         {
@@ -1460,12 +1498,12 @@ impl Checker {
                 // otherwise it is instantiated at exactly the declared fields (the argument is then
                 // converted like any value flowing into a closed record type).
                 for p in params.iter() {
-                    if let Type::TypeVar(id) = p {
+                    if let Some(id) = &crate::compat::hidden_leaf_id(p) {
                         if crate::compat::is_rigid_type_param(*id) { continue; }
                         if let Some(Type::Object { fields: bf, .. }) = crate::compat::record_bound(*id) {
                             let ok = match subs.get(id) {
                                 None => false,
-                                Some(t) => crate::compat::record_param_instance(*id, &self.expand_named_aliases(t), Some(&self.env)).is_some_and(|r| !matches!(&r, Type::Object { fields, .. } if *fields == bf) || matches!(self.expand_named_aliases(t), Type::Object { ref fields, sealed: true, .. } if *fields == bf)),
+                                Some(t) => crate::compat::record_param_instance(*id, &self.expand_named_aliases(t), Some(&self.env), !matches!(p, Type::TypeVar(_))).is_some_and(|r| !matches!(&r, Type::Object { fields, .. } if *fields == bf) || matches!(self.expand_named_aliases(t), Type::Object { ref fields, sealed: true, .. } if *fields == bf)),
                             };
                             if !ok {
                                 subs.insert(*id, Type::object_sealing(bf));
@@ -1709,7 +1747,7 @@ impl Checker {
                     });
                     let arg_ty = arg.ty();
                     let declared_param;
-                    let param_ty = match params.get(i).and_then(crate::compat::record_bound_of) {
+                    let param_ty = match params.get(i).filter(|p| matches!(p, Type::TypeVar(_))).and_then(crate::compat::hidden_view) {
                         Some(b) => {
                             declared_param = b;
                             &declared_param
