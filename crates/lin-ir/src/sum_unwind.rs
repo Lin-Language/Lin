@@ -9,7 +9,7 @@
 //! A cleanup that releases a reference the frame does not hold is a double free, so a class is only named when its
 //! counts are consistent everywhere: never negative, equal on every path into a block, zero at every exit, and every
 //! definition and use of it is in the tables. Any other class is left out (it leaks on unwind, as all of them did).
-//! Every temp of a class this pass looks at is this pass's alone: [`crate::rc_exact::unwind_cleanup_sets`] drops
+//! Every temp of a class this pass covers is this pass's alone: [`crate::rc_exact::unwind_cleanup_sets`] drops
 //! what the exact model says about it (the model counts a nullable sum it sees made, and no other).
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -284,7 +284,8 @@ impl Model<'_> {
 pub(crate) struct Sets {
     /// By block and instruction index, as [`crate::rc_exact::unwind_cleanup_sets`] reports the exact model's.
     pub releases: HashMap<(BlockId, usize), Vec<UnwindRelease>>,
-    /// Every temp of a class this pass looked at, covered or not: the exact model's word on them is dropped.
+    /// Every temp of a class this pass covers: the exact model's word on them is dropped. (A class it does not
+    /// cover keeps whatever the exact model releases for it, as before this pass existed.)
     pub owned: HashSet<Temp>,
 }
 
@@ -338,7 +339,6 @@ pub(crate) fn unwind_sets(func: &LinFunction, writes: &crate::rc_elide::Writes, 
         let r = uf.find(t);
         if let Some(&c) = root_id.get(&r) {
             cls_of.insert(t, c);
-            sets.owned.insert(t);
             let fits = match kind[c] {
                 Kind::Node => is_node(func, t),
                 Kind::Box => is_box(func, t),
@@ -402,6 +402,7 @@ pub(crate) fn unwind_sets(func: &LinFunction, writes: &crate::rc_elide::Writes, 
     if bad.iter().all(|b| b.is_some()) {
         return sets;
     }
+    sets.owned = m.cls_of.iter().filter(|(_, c)| bad[**c].is_none()).map(|(t, _)| *t).collect();
 
     let live = {
         let mut f2 = func.clone();
