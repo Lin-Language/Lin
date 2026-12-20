@@ -9562,3 +9562,20 @@ print("9 ${a["balance"]}")
 "##;
     assert_eq!(run(src), vec!["1 9", "2 10", "3 11", "4 12", "5 13", "6 14", "7 14 99", "8 15", "9 16"]);
 }
+
+#[test]
+fn test_write_through_an_if_joining_a_named_record_and_a_narrower_literal() {
+    let src = r##"import { print } from "std/io"
+type A = { "b": Int32, "a": String }
+val f = (o: A, c: Boolean): Int32 =>
+  val pick = if c then o else { "b": 5 }
+  pick["b"] = 100
+  return o["b"]
+val w: A = { "b": 1, "a": "s" }
+val w2: A = { "b": 1, "a": "s" }
+print(f(w2, false))
+print(f(w, true))
+print(f(w, false))
+"##;
+    assert_eq!(run(src), vec!["1", "100", "100"]);
+}
