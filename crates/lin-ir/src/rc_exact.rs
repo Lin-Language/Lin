@@ -190,15 +190,24 @@ fn unwind_cleanup_sets_capped(module: &LinModule, cap: Option<usize>) -> HashMap
         let mut out = Vec::new();
         let mut cov = Coverage::default();
         verify_fn_with(func, &writes, &mut out, &mut cov, Some(&mut sets), cap);
-        for ((b, i), v) in sets {
-            all.insert((func.id, b, i), v);
+        let sums = crate::sum_unwind::unwind_sets(func, &writes);
+        for ((b, i), mut v) in sets {
+            v.retain(|r| !sums.owned.contains(&r.temp));
+            if !v.is_empty() {
+                all.insert((func.id, b, i), v);
+            }
+        }
+        for ((b, i), v) in sums.releases {
+            let at: &mut Vec<UnwindRelease> = all.entry((func.id, b, i)).or_default();
+            at.extend(v);
+            at.sort_by_key(|r| r.temp.0);
         }
     }
     all
 }
 
 /// An instruction that never reaches a runtime call that can unwind.
-fn never_faults(i: &Instruction) -> bool {
+pub(crate) fn never_faults(i: &Instruction) -> bool {
     matches!(
         i,
         Instruction::Const { .. }
@@ -438,23 +447,35 @@ pub(crate) fn scalar_into_boxed_flat_union(func: &LinFunction, dst: Temp, src: T
         && !is_tracked_temp(func, src)
 }
 
+/// The two temps an instruction makes one alias class: a `Copy`, a `Bind`, or a `Coerce` that carries the same counted
+/// value (or the same box) through.
+pub(crate) fn alias_pair(func: &LinFunction, instr: &Instruction) -> Option<(Temp, Temp)> {
+    match instr {
+        Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => Some((*dst, *src)),
+        Instruction::Coerce { dst, src, from_ty, to_ty }
+            if coerce_is_one_class(func, *src, from_ty, to_ty) || boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) =>
+        {
+            Some((*dst, *src))
+        }
+        _ => None,
+    }
+}
+
+/// A `Coerce` whose result is the same counted value as its source: one alias class.
+fn coerce_is_one_class(func: &LinFunction, src: Temp, from_ty: &Type, to_ty: &Type) -> bool {
+    conv::aliases_source(from_ty, to_ty)
+        && is_tracked_ty(from_ty)
+        && is_tracked_ty(to_ty)
+        && !conv::named_record_projection_is_fresh(from_ty, to_ty)
+        && !conv::nullable_record_projection_is_fresh(&func.repr_of(src), from_ty, to_ty)
+}
+
 fn build_classes(func: &LinFunction) -> Classes {
     let mut c = Classes { parent: HashMap::new() };
     for b in &func.blocks {
         for i in &b.instructions {
-            match i {
-                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => c.union(*dst, *src),
-                Instruction::Coerce { dst, src, from_ty, to_ty }
-                    if (conv::aliases_source(from_ty, to_ty)
-                        && is_tracked_ty(from_ty)
-                        && is_tracked_ty(to_ty)
-                        && !conv::named_record_projection_is_fresh(from_ty, to_ty)
-                        && !conv::nullable_record_projection_is_fresh(&func.repr_of(*src), from_ty, to_ty))
-                        || boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) =>
-                {
-                    c.union(*dst, *src)
-                }
-                _ => {}
+            if let Some((a, b)) = alias_pair(func, i) {
+                c.union(a, b);
             }
         }
     }
@@ -1814,14 +1835,14 @@ fn is_known_finding(where_: &str, func: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn arr_ty() -> Type {
         Type::Array(Box::new(Type::Str))
     }
 
-    fn func(blocks: Vec<BasicBlock>, params: Vec<(Temp, Type)>, temps: Vec<(Temp, Type)>, ret: Type) -> LinFunction {
+    pub(crate) fn func(blocks: Vec<BasicBlock>, params: Vec<(Temp, Type)>, temps: Vec<(Temp, Type)>, ret: Type) -> LinFunction {
         let mut temp_types = HashMap::new();
         for (t, ty) in params.iter().chain(temps.iter()) {
             temp_types.insert(*t, ty.clone());
@@ -1853,7 +1874,7 @@ mod tests {
         }
     }
 
-    fn blk(id: u32, instrs: Vec<Instruction>, term: Terminator) -> BasicBlock {
+    pub(crate) fn blk(id: u32, instrs: Vec<Instruction>, term: Terminator) -> BasicBlock {
         BasicBlock { id: BlockId(id), label: None, instructions: instrs, terminator: term, span: None, instr_spans: Vec::new() }
     }
 

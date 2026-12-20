@@ -484,7 +484,7 @@ fn union_audit(func: &LinFunction, out: &mut BTreeMap<String, usize>) {
 // ---- facts -------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Use {
+pub(crate) enum Use {
     Borrow,
     Consume,
     /// A boxed union whose PAYLOAD reference is taken by the instruction while the 16-byte shell stays with the
@@ -494,7 +494,7 @@ enum Use {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Def {
+pub(crate) enum Def {
     /// A fresh +1.
     Owned,
     /// Borrowed from the value `.0` (a field / element read): valid while the parent is alive and
@@ -685,7 +685,7 @@ fn is_value_ty(ty: &Type) -> bool {
 
 /// A `Coerce` whose result is the same managed pointer as its source. A boxed nullable record narrowed into its record is
 /// not one, even though the type table calls it the identity: codegen projects a fresh +1 (`nullable_record_projection_is_fresh`).
-fn is_alias_coerce(func: &LinFunction, src: Temp, from_ty: &Type, to_ty: &Type) -> bool {
+pub(crate) fn is_alias_coerce(func: &LinFunction, src: Temp, from_ty: &Type, to_ty: &Type) -> bool {
     conv::aliases_source(from_ty, to_ty)
         && managed_ty(from_ty)
         && managed_ty(to_ty)
@@ -1163,7 +1163,7 @@ fn container_may_change_under(func: &LinFunction, writes: &crate::rc_elide::Writ
     false
 }
 
-fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Writes) -> Cx<'a> {
+pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Writes) -> Cx<'a> {
     let fresh_merges = fresh_box_merges(func);
     let mut shelled = HashSet::new();
     let mut candidates: Vec<(Temp, Temp)> = Vec::new();
@@ -1595,7 +1595,7 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
     }
 }
 
-fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)> {
+pub(crate) fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)> {
     use Instruction::*;
     let one = |t: Temp, d: Def| vec![(t, d)];
     if let Some(d) = crate::liveness::instr_use_def(instr).1.into_iter().find(|d| is_union(func, *d)) {
@@ -1725,7 +1725,7 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
 /// The uses of `instr`, with the boxed-union operands re-read under the union model: a plain class's
 /// `Consume` takes a reference, a union's takes (at most) the payload reference, and many things a plain value
 /// does freely (stored in a record, captured, handed to a runtime symbol) are not yet audited for a box.
-fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Use)> {
+pub(crate) fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Use)> {
     let mut v = uses_of_base(func, instr, cx);
     for (t, u) in v.iter_mut() {
         if is_union(func, *t) {
@@ -2277,7 +2277,7 @@ pub(crate) fn clobbers(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool
 
 /// Whether `func` is a generated `{module_key}_{name}__valref` wrapper, whose `Return` hands back a BORROWED
 /// reference to its module global (see `lower::emit_global_val_wrappers`): the caller holds nothing to release.
-fn returns_borrowed(func: &LinFunction) -> bool {
+pub(crate) fn returns_borrowed(func: &LinFunction) -> bool {
     func.name.as_deref().is_some_and(crate::lower::is_borrowed_val_wrapper)
 }
 
