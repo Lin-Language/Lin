@@ -5520,3 +5520,57 @@ print("${q}")
     assert_eq!(out, vec![r#"{"s": 11}"#]);
 }
 
+
+#[test]
+fn test_module_var_keeps_its_initial_value_when_a_closure_in_a_narrowed_branch_uses_it() {
+    let out = run(r#"import { print } from "std/io"
+var x: Int32 | Null = 1
+print("before ${x}")
+if x != null then
+  val f = (): Null => x = null
+  print("inside")
+print("after ${x}")
+"#);
+    assert_eq!(out, ["before 1", "inside", "after 1"]);
+}
+
+#[test]
+fn test_module_var_closures_in_narrowed_branches_share_the_global() {
+    let out = run(r#"import { print } from "std/io"
+var x: Float64 | Null = 1.5
+var s: String | Null = "q"
+var c: Int32 = 0
+if x != null then
+  if s != null then
+    val f1 = (): Null => x = 2.5
+    val f2 = (): Null => s = "r"
+    val f3 = (): Int32 => c = c + 10
+    f1()
+    f2()
+    f3()
+    print("in ${x} ${s} ${c}")
+print("after ${x} ${s} ${c}")
+var y: Int32 | Null = 1
+val read = (): Int32 | Null => y
+if y != null then
+  val g = (): Int32 => y + 1
+  print("${g()} ${read()}")
+else print("else")
+"#);
+    assert_eq!(out, ["in 2.5 r 10", "after 2.5 r 10", "2 1"]);
+}
+
+#[test]
+fn test_module_var_closure_in_narrowed_loop_body_sees_the_global() {
+    let out = run(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+var x: Int32 | Null = 1
+range(0, 3).for(i => if x != null then
+  val f = (): Null => x = null
+  print("${i} ${x}")
+  f()
+)
+print("after ${x}")
+"#);
+    assert_eq!(out, ["0 1", "after null"]);
+}

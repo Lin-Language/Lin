@@ -388,10 +388,12 @@ impl TypeEnv {
         self.scopes.len()
     }
 
-    /// Look up a name and return the scope index where it lives (0 = global).
+    /// Look up a name and return the scope index where it lives (0 = global). A flow-narrowing
+    /// shadow reports the scope of the declaration it narrows, since the variable still lives there.
     pub fn lookup_with_depth(&self, name: &str) -> Option<(usize, &VarInfo)> {
         for (depth, scope) in self.scopes.iter().enumerate().rev() {
             if let Some(info) = scope.bindings.get(name) {
+                let depth = if info.declared_ty.is_some() { self.decl_depth(info.slot).unwrap_or(depth) } else { depth };
                 return Some((depth, info));
             }
         }
