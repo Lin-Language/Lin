@@ -11069,7 +11069,7 @@ print("done")
 "##;
 
 /// The numbers of the `runN` functions in [`SUM_FAULT_FUNCTIONS`].
-pub(crate) const SUM_FAULT_CASES: &[usize] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 55, 56, 57, 58];
+pub(crate) const SUM_FAULT_CASES: &[usize] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58];
 
 /// One function per way a frame can hold a sum value when a fault unwinds through it (#1016): a local, a parameter,
 /// a temporary, a field or element, a nullable or recursive sum, a value moved into a call, a loop, a `match` arm, a
@@ -11619,6 +11619,21 @@ val withPartial58 = (n: Int32, s: S): Int32 =>
 val run58 = (n: Int32): Int32 =>
   val f = withPartial58(n,)
   return f(mk(1))
+// 27_tail_call
+val loop27 = (s: S, i: Int32, n: Int32): Int32 =>
+  if i == 0 then
+    return boom(n) + length(describe(s))
+  return loop27(mk(i), i - 1, n)
+val run27 = (n: Int32): Int32 =>
+  return loop27(mk(1), 5, n)
+
+// 54_tail_call_two_slots
+val spin54 = (s: S, t: S, i: Int32, n: Int32): Int32 =>
+  if i == 0 then
+    return boom(n) + length(describe(s)) + length(describe(t))
+  return spin54(t, mk(i), i - 1, n)
+val run54 = (n: Int32): Int32 =>
+  return spin54(mk(1), mk(2), 6, n)
 "###;
 
 /// [`SUM_FAULT_FUNCTIONS`] with one pair of thunks per function, and a line `cN <faulting> <not faulting>` for each.

@@ -10956,6 +10956,32 @@ print("${if await(p1) is Error then "e" else "ok"}${if await(p2) is Error then "
     }
 }
 
+/// A self tail call stores its argument into the parameter slot, which then owns it. A fault in a later iteration
+/// unwinds with nothing else held, and the slot's value must still be released.
+#[test]
+fn test_a_tail_call_slot_is_released_when_a_thread_faults_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { length } from "std/array"
+val boom = (n: Int32): Int32 =>
+  val w: Int32[] = [1]
+  return w[n]
+val loop = (s: Int32[], i: Int32, n: Int32): Int32 =>
+  if i == 0 then
+    return boom(n) + length(s)
+  return loop([i, i, i], i - 1, n)
+val p = async(() => loop([1], 5, 9))
+val q = async(() => loop([1], 5, 0))
+print(if await(p) is Error then "p-error" else "p-ok")
+print(if await(q) is Error then "q-error" else "q-ok")
+"#;
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(src, None, true, true, true, env) {
+            assert_eq!(out, vec!["p-error", "q-ok"], "{env:?}");
+        }
+    }
+}
+
 #[test]
 fn test_sum_array_nodes_owned_only_by_the_array_are_released_when_a_thread_faults_under_asan() {
     let src = super::sums::sum_array_src(
