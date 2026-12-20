@@ -1120,3 +1120,22 @@ print("${a["balance"]} ${b["balance"]} ${r["balance"]} ${rs[0]["balance"]}")
     assert_eq!(exact, vec!["10101 1002 1002 10101"]);
     assert_eq!(wide, vec!["10101 1002 1002 10101"]);
 }
+
+#[test]
+fn test_inline_param_stored_through_another_function_is_refused_for_a_wider_caller() {
+    let head = r##"import { print } from "std/io"
+import { push } from "std/array"
+type Base = { "v": Int32 }
+type Acc = { "v": Int32, "id": Int32 }
+val add = (xs: { "v": Int32 }[], p: { "v": Int32 }): Null =>
+  push(xs, p)
+  return null
+val via = (ys: { "v": Int32 }[], q: { "v": Int32 }): Null => add(ys, q)
+val b: Base[] = [{ "v": 1 }]
+"##;
+    let exact = run(&format!("{head}val c: Base = {{ \"v\": 2 }}\nvia(b, c)\nc[\"v\"] = 3\nprint(\"${{b}}\")\n"));
+    assert_eq!(exact, vec![r#"[{"v": 1}, {"v": 3}]"#]);
+    let wide = run_expect_err(&format!("{head}val c: Acc = {{ \"v\": 2, \"id\": 5 }}\nvia(b, c)\n"));
+    assert!(wide.contains("`c` is a Acc, but 'via' stores its `q` parameter with 'push'"), "{wide}");
+    assert_no_internal_names(&wide);
+}

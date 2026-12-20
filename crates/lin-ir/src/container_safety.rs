@@ -312,8 +312,8 @@ impl<'a> Pass<'a> {
                 return;
             }
             match e {
-                TypedExpr::Call { func, args, .. } => {
-                    if let Res::Std(path, name) = this.resolve(module, func) {
+                TypedExpr::Call { func, args, .. } => match this.resolve(module, func) {
+                    Res::Std(path, name) => {
                         if let Some((_, keeps)) = crate::stdlib_effects::lookup(&path, &name) {
                             let kept = keeps.iter().any(|i| args.get(*i).is_some_and(|a| is_param(a, param.slot)));
                             if kept && !args.iter().any(|a| holds(&a.ty(), &param.ty)) {
@@ -321,7 +321,22 @@ impl<'a> Pass<'a> {
                             }
                         }
                     }
-                }
+                    Res::Def { func: TypedExpr::Function { params, body, .. }, module: callee_module, .. } if this.depth.get() < 4 => {
+                        this.depth.set(this.depth.get() + 1);
+                        for (i, a) in args.iter().enumerate() {
+                            if let (true, Some(callee_param)) = (is_param(a, param.slot), params.get(i)) {
+                                if lin_check::compat::record_bound_of(&callee_param.ty).is_some() {
+                                    if let Some(op) = this.stores_param(&callee_module, body, callee_param) {
+                                        *found = Some(op);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        this.depth.set(this.depth.get() - 1);
+                    }
+                    _ => {}
+                },
                 TypedExpr::IndexSet { value, obj_ty, .. } if is_param(value, param.slot) && !holds(obj_ty, &param.ty) => {
                     *found = Some("an element store".to_string())
                 }

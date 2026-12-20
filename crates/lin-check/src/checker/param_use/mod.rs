@@ -88,7 +88,7 @@ impl Checker {
             shadowed: HashSet<String>,
             params: Vec<(usize, &'a str)>,
         }
-        let env = self.env.clone();
+        let mut env: Option<crate::env::TypeEnv> = None;
         let mut cands: Vec<Candidate> = Vec::new();
         for stmt in stmts {
             let Stmt::Val { pattern: Pattern::Ident(name, _), value: Expr::Function { params, return_type: Some(rt), body, span, .. }, .. } = stmt else { continue };
@@ -97,7 +97,8 @@ impl Checker {
                 TypeExpr::Array(inner, _) if matches!(**inner, TypeExpr::Object(..)) => (&**inner, true),
                 _ => continue,
             };
-            let Ok(ret) = self.resolve_type_with_number_in(leaf, &env) else { continue };
+            let env = env.get_or_insert_with(|| self.env.clone());
+            let Ok(ret) = self.resolve_type_with_number_in(leaf, env) else { continue };
             let mut shadowed = HashSet::new();
             bound_names(body, &mut shadowed);
             let params: Vec<(usize, &str)> = self
@@ -106,7 +107,7 @@ impl Checker {
                 .filter_map(|(i, _)| {
                     let Pattern::Ident(n, _) = &params[i].pattern else { return None };
                     let same = matches!(params[i].type_ann, Some(TypeExpr::Object(..)))
-                        && params[i].type_ann.as_ref().and_then(|t| self.resolve_type_with_number_in(t, &env).ok()).as_ref() == Some(&ret);
+                        && params[i].type_ann.as_ref().and_then(|t| self.resolve_type_with_number_in(t, &*env).ok()).as_ref() == Some(&ret);
                     (same && !shadowed.contains(n)).then_some((i, n.as_str()))
                 })
                 .collect();
