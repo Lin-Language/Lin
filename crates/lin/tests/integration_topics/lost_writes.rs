@@ -249,3 +249,29 @@ print(f(e))
 "##;
     assert_eq!(run(src), &["50", r#"[{"v": 0}, {"v": 50, "id": 2}]"#, r#"[{"v": 0}]"#]);
 }
+
+/// A record put in a union is stored as the member it fits only when that member is a named record; an
+/// inline member shares the caller's record. The rule holds through aliases, `T`-typed flows and pushes
+/// into a generic container.
+#[test]
+fn test_named_and_inline_union_members_are_told_apart_through_aliases_and_generics() {
+    let case = |decl: &str, ut: &str, body: &str| {
+        let write = "match v\n  is Int32 => null\n  else =>\n    v[\"name\"] = \"Bob\"\n    null\nprint(user[\"name\"])\n";
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\ntype User = {{ \"name\": String, \"age\": Int32 }}\nval user: User = {{ \"name\": \"Al\", \"age\": 3 }}\n{decl}{}{write}",
+            body.replace("UT", ut)
+        );
+        run(&src).join(" ")
+    };
+    let flows = [
+        "val v: UT = user\n",
+        "val a: UT[] = []\npush(a, user)\nval v = a[0]\n",
+        "val idf = <T>(t: T): T => t\nval v: UT = idf(user)\n",
+    ];
+    for flow in flows {
+        assert_eq!(case("type N = { \"name\": String }\n", "(N | Int32)", flow), "Al", "named member: {flow}");
+        assert_eq!(case("type N0 = { \"name\": String }\ntype N = N0\n", "(N | Int32)", flow), "Al", "aliased named member: {flow}");
+        assert_eq!(case("", "({ \"name\": String } | Int32)", flow), "Bob", "inline member: {flow}");
+        assert_eq!(case("type U2 = { \"name\": String } | Int32\n", "U2", flow), "Bob", "aliased inline union: {flow}");
+    }
+}
