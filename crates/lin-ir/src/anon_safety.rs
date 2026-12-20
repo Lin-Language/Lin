@@ -838,6 +838,16 @@ impl Walker<'_> {
                             }
                             k
                         }
+                        // A named or local record of another layout handed to a record parameter is a copy
+                        // there: what the callee returns of it is still that copy.
+                        (None, Some(p)) if self.decl.is_some() && matches!(k, Kind::Plain) && !p.contains_type_var() && !matches!(p, Type::Array(_) | Type::Map { .. }) => {
+                            let mut inner = a;
+                            while let TypedExpr::Coerce { expr, .. } = inner {
+                                inner = expr;
+                            }
+                            let named = matches!(inner, TypedExpr::LocalGet { .. } | TypedExpr::Index { .. } | TypedExpr::FieldGet { .. });
+                            if named && conversion_copies(&inner.ty(), p) { Kind::Copied(p.clone(), inner.ty(), String::new()) } else { k }
+                        }
                         _ => k,
                     };
                     if element_view.is_none() {

@@ -461,7 +461,8 @@ impl<'a> Pass<'a> {
             Res::Unknown => "this function".to_string(),
         };
         let use_of = |declared: &Type, origin: &Type| self.copy_use(key, func, idx, declared, origin);
-        self.check_copy(key, ix, &callee, &use_of, arg, param, mode, out);
+        let same_file = matches!(self.resolve(key, func), Res::Def { module, .. } if module == key);
+        self.check_copy(key, ix, &callee, &use_of, same_file, arg, param, mode, out);
         // A function handed over as a value is called with what the receiver passes it: a record
         // of another layout is converted to a copy on each call.
         if let (Type::Function { params: want, .. }, Type::Function { params: have, .. }) = (param, arg.ty()) {
@@ -518,7 +519,7 @@ impl<'a> Pass<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn check_copy(&self, key: &str, ix: &ModIndex<'a>, callee: &str, use_of: &dyn Fn(&Type, &Type) -> Option<CopyUse>, arg: &TypedExpr, param: &Type, mode: &str, out: &mut Vec<Diagnostic>) {
+    fn check_copy(&self, key: &str, ix: &ModIndex<'a>, callee: &str, use_of: &dyn Fn(&Type, &Type) -> Option<CopyUse>, same_file: bool, arg: &TypedExpr, param: &Type, mode: &str, out: &mut Vec<Diagnostic>) {
         let mut tos: Vec<Type> = Vec::new();
         let mut inner = arg;
         while let TypedExpr::Coerce { expr, to, .. } = inner {
@@ -597,9 +598,9 @@ impl<'a> Pass<'a> {
             format!(
                 "{who} is a {origin}, but {callee} takes a `{declared}`, which holds exactly its own fields, so the call passes a copy of {who}; {callee} writes `{pname}{path}`, and that write would not reach {who}",
             ),
-        )
-        .with_note(w.span, format!("the write through `{}`", pname))
-        .with_help(format!(
+        );
+        let d = if same_file { d.with_note(w.span, format!("the write through `{}`", pname)) } else { d };
+        let d = d.with_help(format!(
             "to change {who}, declare the parameter with an inline record type (`{pname}: {inline}`), which shares the caller's record; to change a copy, make it first (`val copy: {declared} = {copy_of}`) and pass that",
             inline = inline_type(&declared),
         ));
@@ -676,7 +677,7 @@ impl<'a> Pass<'a> {
                 for (i, p) in params.iter().enumerate() {
                     let Some(d) = &p.default else { continue };
                     let use_of = |declared: &Type, origin: &Type| self.copy_use_def(key, e, i, declared, origin);
-                    self.check_copy(key, ix, "this function", &use_of, d, &p.ty, &mode, out);
+                    self.check_copy(key, ix, "this function", &use_of, true, d, &p.ty, &mode, out);
                 }
             }
         }
