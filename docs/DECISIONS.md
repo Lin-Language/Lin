@@ -718,20 +718,26 @@ a field read through a union argument 4.6 s to 0.8 s; a direct call with a write
 **Limits and trade-offs.**
 - A union of records holds its member records by shared pointer, so a join of the parameter with a fresh record
   (`if c then a else { "balance": 0 }`) may be returned, stored and written through: the write reaches whichever
-  record the value is. Two cases stay compile errors because the result would be a copy: reassigning a `var` that
-  holds the parameter to a fresh record or to another inline parameter, and pushing a fresh record into an array
-  of the parameter.
+  record the value is. A `var` that holds the parameter and is reassigned to a fresh record or to another inline
+  parameter, and a local array of the parameter that gets a fresh record pushed into it (through any name for
+  the array), are typed as the join of both. A fresh record stored into a field of a record that holds the
+  parameter is refused.
 - A value whose static type is the hidden parameter has exactly the caller's layout. Returning, storing, capturing
   or passing on the whole parameter at that type shares it; only a flow into a slot of the declared type is a
   view, and converts.
 - The parameter itself, and the elements of arrays and the values of maps of it at any depth, are bounded
   (`{ "balance": Int32 }[]`, `{ String: { "balance": Int32 } }`, `{ "balance": Int32 }[][]`): the elements are the
-  caller's records, shared and returned with the caller's type. Storing a record of the declared type into them is
-  judged per call: fine for a caller whose element type is exactly the declared record, an error for a wider one.
-  A function whose body does such a store (or reassigns a single record parameter, or returns a container mixing the
-  parameter with new records) is checked a second time with concrete declared types for its inline record parameters,
-  which is the pre-ADR behaviour (per-call judgement in `anon_safety`); only a failing body takes that path. The element must carry every declared field at the identical type. A nested inline
-  record inside a parameter, and an array of inline records in a union or a field, keep the declared type; there a
+  caller's records, shared and returned with the caller's type. A single record parameter is always bounded. An array
+  or map parameter is decided one by one from the syntax of the body, before checking (`param_use`): it stays bounded
+  only when every use of it is one that cannot put another record into it; any other use, including a call the pass
+  cannot see into or a name the body rebinds, gives it the declared type. The decision is part of the signature, so
+  nothing is checked twice. A parameter of the declared type is judged per call (`container_safety`): fine for a
+  caller whose element type is exactly the declared record, an error for a wider one. For example a function that
+  pushes a record of its own into `xs` accepts a `Base[]` and refuses an `Acc[]`, while one that only writes the
+  fields of its elements accepts both and its writes reach the caller's records. Storing a second inline parameter
+  into such a container (`push(xs, p)`) is likewise an error for a caller whose `p` is wider. A declared return that is
+  exactly the parameter's record (or the array or map of it) is the parameter's type when the body returns only
+  the parameter. A nested inline record inside a parameter, and an array of inline records in a union or a field, keep the declared type; there a
   looser element is a copy, so a write through it (also from a callback such as `xs.for(x => ..)`) is a compile
   error rather than a lost write.
 - Past the specialisation budget (50 layouts per function) one shared copy that reads fields by name serves the

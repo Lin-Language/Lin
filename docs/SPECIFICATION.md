@@ -949,14 +949,48 @@ view and converts.
 The same holds for the elements of an array or the values of a map written with an inline record, at any depth of
 arrays and maps (`(xs: { "balance": Int32 }[])`, `(m: { String: { "balance": Int32 } })`,
 `(xss: { "balance": Int32 }[][])`): the elements are the caller's own records, so a write to one reaches the caller's
-record and an element returned from the function keeps the caller's type. Storing a record that is not of the
-caller's element type (`xs.push({ "balance": 1 })`, `xs[0] = { "balance": 1 }`) is judged on each call: it is accepted
-when the caller's element type is exactly the declared record, and a compile error naming the function, the parameter
-and the caller's type when the caller's records have other fields. A function whose body stores a record of its own into
-such a parameter (this, a reassignment of the parameter, or a returned container that mixes the parameter with new
-records) takes the declared record as the parameter's type, so a function value or a caller of an unknown type gets
-that type. An element whose declared fields have a different type from the caller's (`Int8` for `Int32`) is not
-accepted, as for any array or map of a different element type.
+record and an element returned from the function keeps the caller's type. The element must carry every declared
+field at the identical type: an element whose declared fields have a different type from the caller's (`Int8` for
+`Int32`) is not accepted, as for any array or map of a different element type.
+
+Whether such an array or map parameter is carried is decided for each parameter, from the body alone, before anything
+is checked. It is carried when every use of it, and of the values made from it, is an element read, an element field
+write, an alias, a spread into a new array, a return, or a call of a function that treats its argument the same way
+(a library function that only reads it, a function of the same block, an imported function). Anything else makes the
+parameter take the declared array or map type: a record of the function's own put into it (`xs.push({ "balance": 1 })`,
+`xs[0] = { "balance": 1 }`), a container that mixes it with other records, a call the compiler cannot see into, or a
+name the body rebinds (a local or parameter of the same name as a function is unknown). A parameter of the declared
+type is judged on each call: it is accepted when the caller's element type is exactly the declared record, and a
+compile error naming the function, the parameter and the caller's type when the caller's records have other fields.
+The other parameters of the same function are decided on their own.
+
+```
+val addOne = (xs: { "balance": Int32 }[]): Null =>
+  xs.push({ "balance": 1 })
+  return null
+val bump = (xs: { "balance": Int32 }[]): Null => xs.for(x => x["balance"] = x["balance"] + 1)
+```
+
+`addOne` takes the declared type, so it accepts a `Base[]` and refuses an `Acc[]` (an `Acc` has an `owner` the new
+record cannot have). `bump` only writes elements, so it is carried and accepts both, and the writes reach the
+caller's records.
+
+A single inline record parameter is always carried. A local that holds it and is later given a record of the
+function's own (`var cur = a` then `cur = { "balance": 1 }`; `val l = [a]` then `push(l, { "balance": 1 })`, also
+through a second name for the array) has the join of the two as its type, so a write reaches the caller's record when
+the value is that record and the new record otherwise. A record literal stored into a field of a record that holds the
+parameter (`val box = { "r": a }` then `box["r"] = { "balance": 1 }`) is refused.
+
+A declared return type that is exactly the parameter's declared record (`(a: { "balance": Int32 }): { "balance": Int32 } => a`),
+or an array or map of it for an array or map parameter, is the parameter's type when the body returns only the
+parameter (for an array return of a single record parameter: an array literal, or a local one, that holds only the
+parameter), so the result is the caller's record. A body that returns anything else gives the result the declared
+type, a copy for a wider caller.
+
+A function that stores one of its record parameters into a container whose elements are the declared record
+(`xs.push(p)` with `xs` and `p` both inline) keeps a copy cut down to the declared fields when the caller's record is
+wider, and a write to the caller's record would not reach it: the call is a compile error for such a caller, naming the
+caller's value and type, the function and the operation, and works for a caller whose record is exactly the declared one.
 
 An array or map of inline records in any other position (`{ "balance": Int32 }[] | Null`, a field of an inline
 record) is not carried: the function is given a copy of each element whose layout differs from the caller's, so it
