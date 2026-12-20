@@ -8762,7 +8762,7 @@ print(toString(w))
     assert_eq!(run(src), expected);
     assert_eq!(run_rc_exact(src), expected);
 
-    let err = run_expect_err(r##"import { print } from "std/io"
+    let src = r##"import { print } from "std/io"
 import { push } from "std/array"
 val f4 = (o: { "b": Int32 }) =>
   val a = [o]
@@ -8770,9 +8770,9 @@ val f4 = (o: { "b": Int32 }) =>
   a.push(z)
   return a
 print(f4({ "b": 1, "a": "s" }))
-"##);
-    assert!(err.contains("cannot store a new record where `a` holds the caller's record"), "{err}");
-    assert!(!err.contains("$rec"), "{err}");
+print(f4({ "b": 1 }))
+"##;
+    assert_eq!(run(src), vec![r#"[{"b": 1, "a": "s"}, {"b": 8}]"#, r#"[{"b": 1}, {"b": 8}]"#]);
 
     let src = r##"import { print } from "std/io"
 import { toString } from "std/string"

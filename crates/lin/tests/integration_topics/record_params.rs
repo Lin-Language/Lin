@@ -225,37 +225,65 @@ print("${u} ${a}")
 }
 
 #[test]
-fn test_inline_param_three_misuses_have_their_own_errors() {
-    let reassign = run_expect_err(r##"import { print } from "std/io"
+fn test_inline_param_stores_of_a_new_record_are_judged_per_call() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
 val f = (a: { "balance": Int32 }) =>
   var cur = a
   cur = { "balance": 1 }
   return cur
-print(f({ "balance": 2, "x": 1 }))
-"##);
-    assert!(reassign.contains("this is the record the caller passed in"), "{reassign}");
-    assert!(!reassign.contains("$rec"), "{reassign}");
-
-    let push = run_expect_err(r##"import { print } from "std/io"
-import { push } from "std/array"
-val f = (a: { "balance": Int32 }) =>
+val g = (a: { "balance": Int32 }) =>
   val all = [a]
   all.push({ "balance": 1 })
   return all
-print(f({ "balance": 2, "x": 1 }))
-"##);
-    assert!(push.contains("cannot store a new record where `all` holds the caller's record"), "{push}");
-    assert!(!push.contains("$rec"), "{push}");
-
-    let other = run_expect_err(r##"import { print } from "std/io"
-val f = (a: { "balance": Int32 }, b: { "balance": Int32 }) =>
+val h = (a: { "balance": Int32 }, b: { "balance": Int32 }) =>
   var cur = a
   cur = b
   return cur
-print(f({ "balance": 2, "x": 1 }, { "balance": 3, "y": 2 }))
-"##);
-    assert!(other.contains("this is the record the caller passed in"), "{other}");
-    assert!(!other.contains("$rec"), "{other}");
+print(f({ "balance": 2, "x": 1 }))
+print(g({ "balance": 2, "x": 1 }))
+print(h({ "balance": 2, "x": 1 }, { "balance": 3, "y": 2 }))
+print(f({ "balance": 2 }))
+print(g({ "balance": 2 }))
+"##;
+    let want = vec![
+        r#"{"balance": 1}"#,
+        r#"[{"balance": 2, "x": 1}, {"balance": 1}]"#,
+        r#"{"balance": 3, "y": 2}"#,
+        r#"{"balance": 1}"#,
+        r#"[{"balance": 2}, {"balance": 1}]"#,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+}
+
+#[test]
+fn test_inline_param_array_and_map_adds_are_accepted_for_the_exact_caller_and_refused_for_a_wider_one() {
+    let body = |decl: &str, f: &str, call: &str| format!(
+        "import {{ print }} from \"std/io\"\nimport {{ push, length }} from \"std/array\"\nimport {{ concat, for, range }} from \"std/iter\"\n{decl}\n{f}\n{call}\n"
+    );
+    let forms: Vec<(&str, &str, &str, &str, &str)> = vec![
+        ("push", "val f = (xs: { \"balance\": Int32 }[]): Null =>\n  push(xs, { \"balance\": 9 })\n  return null", "[{ \"balance\": 1 }]", "[{ \"balance\": 1, \"id\": 5 }]", "f(b)\nprint(\"${b}\")"),
+        ("set", "val f = (xs: { \"balance\": Int32 }[]): Null =>\n  xs[0] = { \"balance\": 9 }\n  return null", "[{ \"balance\": 1 }]", "[{ \"balance\": 1, \"id\": 5 }]", "f(b)\nprint(\"${b}\")"),
+        ("map", "val f = (m: { String: { \"balance\": Int32 } }): Null =>\n  m[\"k\"] = { \"balance\": 9 }\n  return null", "{ \"a\": { \"balance\": 1 } }", "{ \"a\": { \"balance\": 1, \"id\": 5 } }", "f(b)\nprint(\"${b}\")"),
+        ("callback", "val f = (xs: { \"balance\": Int32 }[]): Null =>\n  range(0, 1).for(i => push(xs, { \"balance\": 9 }))\n  return null", "[{ \"balance\": 1 }]", "[{ \"balance\": 1, \"id\": 5 }]", "f(b)\nprint(\"${b}\")"),
+        ("mixed", "val f = (xs: { \"balance\": Int32 }[]): { \"balance\": Int32 }[] =>\n  val fresh: { \"balance\": Int32 }[] = [{ \"balance\": 9 }]\n  return if length(xs) > 5 then xs else fresh", "[{ \"balance\": 1 }]", "[{ \"balance\": 1, \"id\": 5 }]", "val r = f(b)\nr[0][\"balance\"] = 3\nprint(\"${r}\")"),
+    ];
+    let want_exact = [
+        r#"[{"balance": 1}, {"balance": 9}]"#,
+        r#"[{"balance": 9}]"#,
+        r#"{"a": {"balance": 1}, "k": {"balance": 9}}"#,
+        r#"[{"balance": 1}, {"balance": 9}]"#,
+        r#"[{"balance": 3}]"#,
+    ];
+    for ((name, f, exact, wide, call), want) in forms.iter().zip(want_exact) {
+        let (ty_e, ty_w) = if *name == "map" { ("{ String: Base }", "{ String: Base }") } else { ("Base[]", "Base[]") };
+        let src = body("type Base = { \"balance\": Int32 }", f, &format!("val b: {ty_e} = {exact}\n{call}"));
+        assert_eq!(run(&src), vec![want.to_string()], "{name} exact");
+        let src = body("type Base = { \"balance\": Int32, \"id\": Int32 }", f, &format!("val b: {ty_w} = {wide}\n{call}"));
+        let err = run_expect_err(&src);
+        assert!(err.contains("`b` is a") && err.contains("'f'"), "{name} wide: {err}");
+    }
 }
 
 #[test]
@@ -576,7 +604,7 @@ val add = (xs: { "balance": Int32 }[]): Null =>
 val arr: Acc[] = []
 add(arr)
 "##);
-    assert!(push.contains("cannot store a new record where `xs` holds the caller's record"), "{push}");
+    assert!(push.contains("`arr` is a Acc[], but 'add' passes `xs` to 'push', which writes through it"), "{push}");
     let set = run_expect_err(r##"type Acc = { "balance": Int32, "owner": String }
 val set0 = (xs: { "balance": Int32 }[]): Null =>
   xs[0] = { "balance": 1 }
@@ -584,7 +612,7 @@ val set0 = (xs: { "balance": Int32 }[]): Null =>
 val arr: Acc[] = [{ "balance": 2, "owner": "a" }]
 set0(arr)
 "##);
-    assert!(set.contains("a different record cannot be put in its place"), "{set}");
+    assert!(set.contains("`arr` is a Acc[], but 'set0' writes `xs[..]`"), "{set}");
     let map = run_expect_err(r##"type Acc = { "balance": Int32, "owner": String }
 val set0 = (m: { String: { "balance": Int32 } }): Null =>
   m["a"] = { "balance": 1 }
@@ -592,7 +620,7 @@ val set0 = (m: { String: { "balance": Int32 } }): Null =>
 val mm: { String: Acc } = { "a": { "balance": 2, "owner": "a" } }
 set0(mm)
 "##);
-    assert!(map.contains("a different record cannot be put in its place"), "{map}");
+    assert!(map.contains("`mm` is a { String: Acc }, but 'set0' writes `m[..]`"), "{map}");
 }
 
 #[test]
@@ -657,4 +685,26 @@ print("${f(wide)} ${wide[0]["name"]} ${wide[0]["age"]}")
 print("${f(ex)} ${ex[0]["name"]}")
 "##;
     assert_eq!(run(src), vec!["3 Bob 3", "3 Bob"]);
+}
+
+#[test]
+fn test_inline_param_array_add_through_function_values_and_callbacks() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { for } from "std/iter"
+type Base = { "balance": Int32 }
+val add = (xs: { "balance": Int32 }[]): Null =>
+  push(xs, { "balance": 9 })
+  return null
+val bs: Base[] = [{ "balance": 1 }]
+val g = add
+g(bs)
+val each = (lists: Base[][]): Null =>
+  lists.for(l => add(l))
+  return null
+each([bs])
+[bs].for(add)
+print("${bs}")
+"##;
+    assert_eq!(run(src), vec![r#"[{"balance": 1}, {"balance": 9}, {"balance": 9}, {"balance": 9}]"#]);
 }

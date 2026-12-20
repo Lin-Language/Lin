@@ -26,6 +26,7 @@ pub(crate) struct SamePlan {
 }
 
 /// The facts of one test on one binding, kept so the whole value can be offered as the tested type.
+#[derive(Clone)]
 pub(crate) struct SameView {
     pub(crate) name: String,
     pub(crate) slot: usize,

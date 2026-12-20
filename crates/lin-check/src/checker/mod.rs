@@ -45,6 +45,7 @@ pub(crate) struct CheckerSnapshot {
     discard_tail: bool,
 }
 
+#[derive(Clone)]
 pub struct Checker {
     env: TypeEnv,
     diagnostics: Vec<Diagnostic>,
@@ -212,6 +213,12 @@ pub struct Checker {
     own_sum_aliases: Vec<(String, Type)>,
     /// Record bounds of the hidden type parameters this module declared (`TypedModule.record_bounds`).
     own_record_bounds: Vec<(u32, indexmap::IndexMap<String, Type>)>,
+    /// Functions (by the start of their span) that keep a concrete declared record type for their inline-record
+    /// parameters, because a body that stores a record of its own into the caller's place cannot be checked
+    /// against the hidden type; the safety of each call is then judged on the call.
+    hidden_opt_out: std::collections::HashSet<u32>,
+    /// The spans of the functions this run gave hidden record parameters.
+    hidden_fn_spans: Vec<Span>,
     /// This module's identity tag (hash of its source). Every `type` declaration it makes gets the
     /// module-qualified id `Name@<tag>`, which is what `Type::Named` cycle references carry
     /// (simplification stage 3). Empty for tag-less checkers (unit tests, the LSP): ids are then
@@ -356,7 +363,10 @@ impl Checker {
     /// A fresh quantified type-parameter id from this module's range. A module's range holds 65536
     /// ids; running past it would alias the next module's range, so it is a hard error.
     /// the hidden type-parameter names for parameters annotated with an inline record.
-    pub(crate) fn record_param_names(&mut self, params: &[lin_parse::ast::Param]) -> Vec<(usize, String)> {
+    pub(crate) fn record_param_names(&mut self, params: &[lin_parse::ast::Param], fn_span: Span, extent: Option<Span>) -> Vec<(usize, String)> {
+        if self.hidden_opt_out.contains(&fn_span.start) {
+            return Vec::new();
+        }
         fn mentions_name(t: &lin_parse::ast::TypeExpr) -> bool {
             use lin_parse::ast::TypeExpr as T;
             match t {
@@ -391,6 +401,11 @@ impl Checker {
             };
             if hidden {
                 out.push((i, format!("$rec{}", i)));
+            }
+        }
+        if let Some(extent) = extent.filter(|_| !out.is_empty()) {
+            if !self.hidden_fn_spans.contains(&extent) {
+                self.hidden_fn_spans.push(extent);
             }
         }
         out
@@ -487,6 +502,8 @@ impl Checker {
             replacements: Vec::new(),
             own_sum_aliases: Vec::new(),
             own_record_bounds: Vec::new(),
+            hidden_opt_out: std::collections::HashSet::new(),
+            hidden_fn_spans: Vec::new(),
             module_tag: String::new(),
             generic_tv_base: 0,
             import_module_tags: std::collections::HashMap::new(),
@@ -602,6 +619,27 @@ impl Checker {
     }
 
     pub fn check_module(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
+        let pristine = self.clone();
+        let mut result = self.check_module_once(module);
+        loop {
+            let Err(diags) = &result else { return result };
+            let innermost = self
+                .hidden_fn_spans
+                .iter()
+                .filter(|sp| !self.hidden_opt_out.contains(&sp.start))
+                .filter(|sp| diags.iter().any(|d| d.severity == lin_common::Severity::Error && d.file.is_none() && d.span.start >= sp.start && d.span.end <= sp.end))
+                .min_by_key(|sp| sp.end - sp.start)
+                .copied();
+            let Some(sp) = innermost else { return result };
+            let mut opt = self.hidden_opt_out.clone();
+            opt.insert(sp.start);
+            *self = pristine.clone();
+            self.hidden_opt_out = opt;
+            result = self.check_module_once(module);
+        }
+    }
+
+    fn check_module_once(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
         self.diagnostics.extend(lin_parse::return_check::check_return_placement(module));
         self.mocked_exports.extend(same_record::replaced_exports(module));
         crate::compat::reset_type_param_names();
@@ -1443,7 +1481,7 @@ impl Checker {
                         _ => None,
                     };
                     if let Some((name, name_span)) = name_and_span {
-                        let rec_tps = self.record_param_names(params);
+                        let rec_tps = self.record_param_names(params, *fn_span, Some(value.full_span()));
                         let type_params_ext: Vec<String> = type_params.iter().cloned().chain(rec_tps.iter().map(|(_, n)| n.clone())).collect();
                         let type_params = &type_params_ext;
                         let (env_for_resolve, param_assign) = if type_params.is_empty() {
@@ -1580,6 +1618,7 @@ pub(crate) fn fn_annotation_is_opaque(ann: &lin_parse::ast::TypeExpr, params: &[
 }
 
 /// A call whose result is a parameterised opaque handle, recorded for `report_uninferred_handle_calls`.
+#[derive(Clone)]
 struct HandleCall {
     span: Span,
     result: Type,
