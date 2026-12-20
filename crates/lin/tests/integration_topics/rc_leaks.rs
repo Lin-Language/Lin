@@ -10982,6 +10982,34 @@ print(if await(q) is Error then "q-error" else "q-ok")
     }
 }
 
+/// A value whose only later use is a merge two blocks further on (both arms of the `if` are empty blocks) is still
+/// held at the faulting call before the branch.
+#[test]
+fn test_a_value_held_for_a_later_merge_is_released_when_a_thread_faults_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+val boom = (n: Int32): Int32 =>
+  val w: Int32[] = [1]
+  return w[n]
+val str = (n: Int32): Int32 =>
+  val v: String = "s${n}"
+  val x = boom(n)
+  val w: String = if n > 4 then v else v
+  print(w)
+  return x
+val r = async(() => str(9))
+val t = async(() => str(0))
+print(if await(r) is Error then "r-error" else "r-ok")
+print(if await(t) is Error then "t-error" else "t-ok")
+"#;
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(src, None, true, true, true, env) {
+            let got: Vec<&str> = out.iter().map(String::as_str).filter(|l| l.ends_with("-error") || l.ends_with("-ok")).collect();
+            assert_eq!(got, vec!["r-error", "t-ok"], "{env:?}");
+        }
+    }
+}
+
 #[test]
 fn test_sum_array_nodes_owned_only_by_the_array_are_released_when_a_thread_faults_under_asan() {
     let src = super::sums::sum_array_src(
