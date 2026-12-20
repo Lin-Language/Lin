@@ -4707,3 +4707,235 @@ print(toString(length(a)))
 "#;
     assert_eq!(run(src), vec!["5050", "101"]);
 }
+
+// #1021: an array passed where a looser element type is expected shares its storage, so a write
+// through the looser type would put a value of the wrong type into the caller's array. A function
+// that only reads the array keeps accepting it.
+const VIEW_HEADER: &str = "import { print } from \"std/io\"\nimport { length, push, set } from \"std/array\"\nimport { for, map } from \"std/iter\"\n";
+
+fn view_source(body: &str) -> String {
+    format!("{VIEW_HEADER}{body}")
+}
+
+fn assert_view_refused(body: &str, needles: &[&str]) {
+    let src = view_source(body);
+    let (ok, msg) = check_source(&src);
+    assert!(!ok, "expected a compile error for:\n{src}");
+    for n in needles {
+        assert!(msg.contains(n), "message lacks {n:?}:\n{msg}\nsource:\n{src}");
+    }
+}
+
+#[test]
+fn test_view_push_through_looser_parameter_is_refused() {
+    assert_view_refused(
+        "val add = (xs: (Int32 | String)[]): Null => push(xs, 42)\nval names: String[] = [\"Ann\"]\nadd(names)\nprint(length(names[1]))\n",
+        &["`names` is a String[]", "'add'", "`xs`", "'push'", "writes through it", "declare `names` as `(Int32 | String)[]`", "[...names]"],
+    );
+}
+
+#[test]
+fn test_view_index_assignment_through_looser_parameter_is_refused() {
+    assert_view_refused(
+        "val put = (xs: (Int32 | String)[]): Null => xs[0] = 42\nval names: String[] = [\"Ann\"]\nput(names)\n",
+        &["`names` is a String[]", "'put' writes `xs[..]` as Int32 | String"],
+    );
+}
+
+#[test]
+fn test_view_set_and_shuffle_in_place_are_refused() {
+    assert_view_refused(
+        "val put = (xs: (Int32 | String)[]): Null => set(xs, 0, 1)\nval names: String[] = [\"a\"]\nput(names)\n",
+        &["'set'"],
+    );
+    let src = "import { shuffleInPlace, seed } from \"std/random\"\nval run = (xs: (Int32 | String)[]): Null =>\n  shuffleInPlace(seed(1), xs)\n  return null\nval names: String[] = [\"a\", \"b\"]\nrun(names)\n";
+    let (ok, msg) = check_source(src);
+    assert!(!ok && msg.contains("'shuffleInPlace'"), "{msg}");
+}
+
+#[test]
+fn test_view_write_reached_through_helper_closure_and_alias_is_refused() {
+    let names = "val names: String[] = [\"a\"]\n";
+    assert_view_refused(
+        &format!("val inner = (ys: (Int32 | String)[]): Null => push(ys, 1)\nval outer = (xs: (Int32 | String)[]): Null => inner(xs)\n{names}outer(names)\n"),
+        &["'outer'", "'push'"],
+    );
+    assert_view_refused(
+        &format!("val f = (xs: (Int32 | String)[]): Null =>\n  val ys = xs\n  push(ys, 1)\n{names}f(names)\n"),
+        &["'push'"],
+    );
+    assert_view_refused(
+        &format!("val f = (xs: (Int32 | String)[]): Null =>\n  val add = (): Null => push(xs, 1)\n  add()\n{names}f(names)\n"),
+        &["'push'"],
+    );
+    assert_view_refused(
+        &format!("val f = (xs: (Int32 | String)[]): Null =>\n  xs.for(x => push(xs, 1))\n{names}f(names)\n"),
+        &["'push'"],
+    );
+    assert_view_refused(
+        &format!("val f = (xs: (Int32 | String)[]): Null => xs.push(1)\n{names}names.f()\n"),
+        &["'push'"],
+    );
+}
+
+#[test]
+fn test_view_returned_or_kept_by_callee_is_refused() {
+    assert_view_refused(
+        "val same = (xs: (Int32 | String)[]): (Int32 | String)[] => xs\nval names: String[] = [\"a\"]\nval ys = same(names)\npush(ys, 1)\n",
+        &["'same' keeps or returns"],
+    );
+    assert_view_refused(
+        "val keep = (xs: (Int32 | String)[]): { \"xs\": (Int32 | String)[] } => { \"xs\": xs }\nval names: String[] = [\"a\"]\nkeep(names)\n",
+        &["'keep'"],
+    );
+}
+
+#[test]
+fn test_view_passed_to_function_that_cannot_be_seen_is_refused() {
+    assert_view_refused(
+        "val run = (xs: (Int32 | String)[], h: ((Int32 | String)[]) => Null): Null => h(xs)\nval names: String[] = [\"a\"]\nrun(names, ys => print(\"x\"))\n",
+        &["`names` is a String[]"],
+    );
+    assert_view_refused(
+        "val fs = { \"add\": (xs: (Int32 | String)[]): Null => push(xs, 1) }\nval names: String[] = [\"a\"]\nfs[\"add\"](names)\n",
+        &["`names` is a String[]", "can see into", "exact type `String[]`"],
+    );
+    assert_view_refused(
+        "val add = (xs: (Int32 | String)[]): Null => push(xs, 1)\nval g = [add]\nval names: String[] = [\"a\"]\ng[0](names)\n",
+        &["`names` is a String[]"],
+    );
+}
+
+#[test]
+fn test_view_stored_in_a_looser_binding_is_refused() {
+    let hint = "shares its storage";
+    assert_view_refused("val names: String[] = [\"a\"]\nval ys: (Int32 | String)[] = names\npush(ys, 1)\n", &[hint]);
+    assert_view_refused("val names: String[] = [\"a\"]\nvar ys: (Int32 | String)[] = []\nys = names\npush(ys, 1)\n", &[hint]);
+    assert_view_refused("val names: String[] = [\"a\"]\nval get = (): (Int32 | String)[] => names\npush(get(), 1)\n", &[hint]);
+    assert_view_refused("val names: String[] = [\"a\"]\nval rows: (Int32 | String)[][] = [names]\npush(rows[0], 1)\n", &["Expected type"]);
+    assert_view_refused(
+        "type Row = { \"xs\": (Int32 | String)[] }\nval names: String[] = [\"a\"]\nval r: Row = { \"xs\": names }\npush(r[\"xs\"], 1)\n",
+        &[hint],
+    );
+    assert_view_refused(
+        "type Row = { \"xs\": (Int32 | String)[] }\ntype Narrow = { \"xs\": String[] }\nval n: Narrow = { \"xs\": [\"a\"] }\nval r: Row = n\n",
+        &["Expected type Row"],
+    );
+    assert_view_refused("val names: String[] = [\"a\"]\nval ys: (Int32 | String)[] | Null = names\n", &["Expected type"]);
+}
+
+#[test]
+fn test_view_of_null_and_literal_unions_and_tuples_is_refused() {
+    assert_view_refused(
+        "val ns: Int32[] = [1]\nval add = (xs: (Int32 | Null)[]): Null => push(xs, null)\nadd(ns)\n",
+        &["`ns` is a Int32[]", "'add'"],
+    );
+    assert_view_refused(
+        "val ns: (1 | 2)[] = [1]\nval add = (xs: (1 | 2 | 3)[]): Null => push(xs, 3)\nadd(ns)\n",
+        &["`ns` is a (1 | 2)[]", "(1 | 2 | 3)[]"],
+    );
+    assert_view_refused(
+        "val t: [String, Int32] = [\"a\", 1]\nval put = (xs: (Int32 | String)[]): Null => xs[0] = 5\nput(t)\n",
+        &["`t` is a [String, Int32]"],
+    );
+    assert_view_refused(
+        "val ns: Int32[][] = [[1]]\nval f = (xs: (Int32 | String)[][]): Null => push(xs[0], \"s\")\nf(ns)\n",
+        &["Argument 1"],
+    );
+}
+
+#[test]
+fn test_view_generic_that_writes_is_refused_and_one_that_reads_is_not() {
+    assert_view_refused(
+        "val add = <T>(xs: (T | Null)[]): Null => push(xs, null)\nval names: String[] = [\"a\"]\nadd(names)\n",
+        &["'add'"],
+    );
+    let ok = view_source("val count = <T>(xs: (T | Null)[]): Int32 => length(xs)\nval names: String[] = [\"a\"]\nprint(count(names))\n");
+    assert_eq!(run(&ok), vec!["1"]);
+}
+
+#[test]
+fn test_view_in_async_thunk_is_refused() {
+    let src = "import { async, await } from \"std/async\"\nimport { push } from \"std/array\"\nval add = (xs: (Int32 | String)[]): Null => push(xs, 1)\nval start = (names: String[]) => async(() => add(names))\nawait(start([\"a\"]))\n";
+    let (ok, msg) = check_source(src);
+    assert!(!ok && msg.contains("'add'"), "{msg}");
+}
+
+#[test]
+fn test_view_in_another_module_is_refused_and_stays_refused_with_a_warm_cache() {
+    let proj = TempProject::new("view_mod", &[(
+        "lib.lin",
+        "import { push, length } from \"std/array\"\nexport val addInt = (xs: (Int32 | String)[]): Null => push(xs, 42)\nexport val count = (xs: (Int32 | String)[]): Int32 => length(xs)\nexport val viaHelper = (xs: (Int32 | String)[]): Null => addInt(xs)\n",
+    )]);
+    let lib = proj.path("lib");
+    for call in ["addInt(names)", "viaHelper(names)"] {
+        let src = format!("import {{ addInt, viaHelper }} from \"{lib}\"\nval names: String[] = [\"a\"]\n{call}\n");
+        for _ in 0..2 {
+            let (ok, msg) = check_source(&src);
+            assert!(!ok && msg.contains("`names` is a String[]") && msg.contains("'push'"), "{msg}");
+        }
+    }
+    let reader = format!("import {{ print }} from \"std/io\"\nimport {{ count }} from \"{lib}\"\nval names: String[] = [\"a\"]\nprint(count(names))\n");
+    assert_eq!(run(&reader), vec!["1"]);
+    assert_eq!(run(&reader), vec!["1"]);
+}
+
+#[test]
+fn test_view_of_an_array_by_a_function_that_only_reads_it_still_compiles() {
+    let src = view_source(
+        r#"val count = (xs: (Int32 | String)[]): Int32 => length(xs)
+val label = (xs: (Int32 | String)[]): String =>
+  var out = ""
+  xs.for(x => out = "${out}${x},")
+  return out
+val twice = (xs: (Int32 | String)[]): Int32 => count(xs) + count(xs)
+val firstOr = (xs: (Int32 | Null)[]): Int32 => xs[0] ?? 0
+val copies = (xs: (Int32 | String)[]): (Int32 | String)[] => xs.map(x => x)
+val local = (xs: (Int32 | String)[]): Int32 =>
+  val inner = (ys: (Int32 | String)[]): Int32 => length(ys)
+  return inner(xs)
+val names: String[] = ["a", "b"]
+val nums: Int32[] = [7]
+print(count(names))
+print(label(names))
+print(twice(names))
+print(firstOr(nums))
+print(length(copies(names)))
+print(local(names))
+names.push("c")
+print(count(names))
+"#,
+    );
+    assert_eq!(run(&src), vec!["2", "a,b,", "4", "7", "2", "2", "3"]);
+}
+
+#[test]
+fn test_view_a_fresh_literal_and_an_explicit_copy_are_accepted() {
+    let src = view_source(
+        r#"val add = (xs: (Int32 | String)[]): Null => push(xs, 42)
+val names: String[] = ["a"]
+add(["fresh"])
+val copy: (Int32 | String)[] = [...names]
+add(copy)
+print(names)
+print(copy)
+"#,
+    );
+    assert_eq!(run(&src), vec![r#"["a"]"#, r#"["a", 42]"#]);
+}
+
+#[test]
+fn test_view_a_user_function_named_like_a_library_writer_is_not_the_library_one() {
+    let src = view_source(
+        "val push = (xs: (Int32 | String)[], x: Int32): Int32 => length(xs) + x\nval names: String[] = [\"a\"]\nprint(push(names, 1))\n",
+    );
+    assert_eq!(run(&src), vec!["2"]);
+}
+
+#[test]
+fn test_view_passed_to_a_library_function_that_keeps_it_is_refused() {
+    assert_view_refused(
+        "import { shared } from \"std/async\"\nval keep = (xs: (Int32 | String)[]) => shared(xs)\nval names: String[] = [\"a\"]\nkeep(names)\n",
+        &["`names` is a String[]"],
+    );
+}

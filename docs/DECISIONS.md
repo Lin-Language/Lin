@@ -385,6 +385,9 @@ captured by closures is one shared mutable cell.
   written before it with a field its type does not list.
 - **Containers are invariant**: `T[]` is not an `AnyVal[]`, `{ K: T }` not a `{ K: AnyVal }`. Code that accepts
   any array is generic (`<T>(xs: T[])`).
+  A looser element type that is still a supertype (`String[]` as `(Int32 | String)[]`) is accepted only as a
+  call argument to a function that never writes through it, never keeps it and is known (SPECIFICATION §5.8);
+  everywhere else it would let a write through the looser alias put a wrong-typed value into the original.
 - **Order.** A record prints, serialises and compares its fields in declaration order; an omitted nullable field
   is `null`.
 - **Joins.** An `if` over record literals of different field sets has a union type; over the same field set in a
