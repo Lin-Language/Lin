@@ -200,44 +200,25 @@ impl Checker {
         boxed.then_some(info.slot)
     }
 
-    /// A record that flows into a boxed union it is not a member of is converted to the first record
-    /// member it fits, as a literal is built as that member. A boxed union therefore always holds a
-    /// record in the layout of one of its members, and narrowing to that member shares it.
+    /// A record that flows into a boxed union it is not a member of is converted to the record member
+    /// it fits (`crate::compat::boxed_record_member`).
     pub(crate) fn as_union_member(&self, typed: TypedExpr, expected: &Type) -> TypedExpr {
-        if std::env::var_os("LIN_NO_MEMBER_CONV").is_some() {
-            return typed;
-        }
-        let e = self.resolved(expected);
-        let Type::Union(ms) = &e else { return typed };
-        if !matches!(classify(&e), TypeClass::Boxed(BoxedKind::Union)) {
-            return typed;
-        }
         let t = typed.ty();
-        let rt = self.resolved(&t);
-        if !matches!(rt, Type::Object { sealed: true, .. }) || t.contains_type_var() || ms.iter().any(|m| m.is_any_val() || matches!(m, Type::TypeVar(_) | Type::Map { .. })) {
-            return typed;
-        }
-        if ms.iter().any(|m| self.resolved(m) == rt) {
-            return typed;
-        }
-        let member = ms.iter().find(|m| matches!(self.resolved(m), Type::Object { .. }) && self.types_compatible(&t, m));
+        let member = crate::compat::boxed_record_member(&self.resolved(&t), &self.resolved(expected), &|v, m| self.types_compatible(v, m));
         match member {
-            // An inline record member shares the caller's record, like an inline record parameter.
-            Some(m) if matches!(self.resolved(m), Type::Object { name: None, .. }) => typed,
             Some(m) => {
                 let span = typed.span();
-                TypedExpr::Coerce { expr: Box::new(typed), from: t, to: m.clone(), span }
+                TypedExpr::Coerce { expr: Box::new(typed), from: t, to: m, span }
             }
             None => typed,
         }
     }
 
-    /// `val v = name` where `name` is a record narrowing of a boxed value whose conversion to the record
-    /// would copy it (an `AnyVal`, or a union with another record that can match): `v` becomes a second
-    /// name for the stored value, narrowed like `name`, so a write through `v` changes the real record.
+    /// `val v = name` where `name` is a record narrowing of a boxed value (an `AnyVal` or a union) and
+    /// `v` is written in its block: `v` becomes a second name for the stored value, narrowed like `name`,
+    /// so a write through `v` changes the real record whatever layout the box holds.
     pub(crate) fn boxed_alias(&mut self, src: &str, src_span: Span, vname: &str, name_span: Span, span: Span, written: bool) -> Option<crate::typed_ir::TypedStmt> {
-        let mode = std::env::var("LIN_ALIAS_BOXED").unwrap_or_default();
-        if mode == "off" || (!written && mode != "always") {
+        if !written {
             return None;
         }
         let slot = self.boxed_record_binding_slot(src)?;
@@ -247,20 +228,6 @@ impl Checker {
         }
         let declared = info.declared_ty.clone()?;
         let narrowed = info.ty.clone();
-        let (d, n) = (self.resolved(&declared), self.resolved(&narrowed));
-        let copies = d.is_any_val()
-            || match (&d, &n) {
-                (Type::Union(ms), Type::Object { fields: nf, .. }) => ms.iter().map(|m| self.resolved(m)).any(|m| match &m {
-                    Type::Object { name: None, .. } if m == n => true,
-                    Type::Object { fields: mf, .. } => m != n && nf.keys().all(|k| mf.contains_key(k)),
-                    Type::Map { .. } => true,
-                    other => other.is_any_val(),
-                }),
-                _ => false,
-            };
-        if !copies {
-            return None;
-        }
         self.check_shadowing(vname, name_span);
         let vslot = self.env.define_at(vname.to_string(), declared.clone(), false, Some(name_span));
         self.env.define_narrowed(vname.to_string(), narrowed, vslot, false, declared.clone());

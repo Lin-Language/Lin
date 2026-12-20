@@ -17,6 +17,7 @@ mod join_narrow;
 pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval_bind};
 mod intrinsics;
 mod ops;
+mod alias_written;
 mod local_mix;
 mod param_use;
 mod pattern;
@@ -219,6 +220,8 @@ pub struct Checker {
     import_sigs: std::collections::HashMap<String, (String, Vec<Type>)>,
     /// The records a local about to be declared is later given beside a hidden parameter's record.
     pub(crate) local_mix: Vec<lin_parse::ast::Expr>,
+    /// The `val` about to be checked is written through later in its block (`v["f"] = ..`).
+    pub(crate) alias_written: bool,
     /// The functions, by the start of their span, whose declared record return type is the type of
     /// the hidden record parameter at this index (the body returns only that parameter).
     bound_returns: std::collections::HashMap<u32, usize>,
@@ -500,6 +503,7 @@ impl Checker {
             own_record_bounds: Vec::new(),
             import_sigs: std::collections::HashMap::new(),
             local_mix: Vec::new(),
+            alias_written: false,
             bound_returns: std::collections::HashMap::new(),
             module_tag: String::new(),
             generic_tv_base: 0,

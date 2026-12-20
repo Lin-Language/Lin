@@ -722,6 +722,9 @@ a field read through a union argument 4.6 s to 0.8 s; a direct call with a write
   parameter, and a local array of the parameter that gets a fresh record pushed into it (through any name for
   the array), are typed as the join of both. A fresh record stored into a field of a record that holds the
   parameter is refused.
+- A record boxed into a union it is not a member of is stored as the first named record member it fits
+  (`compat::boxed_record_member`, applied by the checker where a value flows into the union); an inline record
+  member keeps the caller's record. `val v = x` of a narrowed boxed value, with `v` written, aliases the box.
 - A parameter of a named record type that a wider record is converted to is a copy, so a write through it is lost.
   `container_safety` refuses the call (`rename(user)` above, spec §5.9.1) from the lowering's own conversion plan
   (`lower::conv`), not from a second table of layouts; a callee whose parameter is an inline record shares the record
