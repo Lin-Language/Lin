@@ -36,7 +36,8 @@ struct Uses {
 /// A function literal bound by `val` in the block being forward-declared.
 struct Sibling<'a> {
     name: &'a str,
-    return_type: Option<&'a TypeExpr>,
+    /// The candidates whose declared type is the function's declared return type.
+    returning: Vec<usize>,
     start: u32,
     type_params: &'a [String],
     params: &'a [Param],
@@ -176,6 +177,17 @@ impl Uses {
         }
     }
 
+    /// An array literal that spreads the parameter beside values that are not its own.
+    fn literal_with_others(&self, e: &Expr) -> bool {
+        match tail(e) {
+            Expr::Array(elems, ..) => elems.iter().any(|el| match el {
+                ArrayElement::Spread(x) => !self.is_alias(x),
+                ArrayElement::Expr(x) => !self.is_own(x),
+            }),
+            _ => false,
+        }
+    }
+
     /// The branches of a join hold the parameter beside something else.
     fn mixed(&self, branches: &[&Expr]) -> bool {
         let n = branches.iter().filter(|b| self.is_alias(tail(b))).count();
@@ -205,6 +217,7 @@ impl Uses {
             Expr::Index { object, .. } if self.is_alias(object) => Accepts::YesAndReturnsAnElement,
             Expr::If { then_branch, else_branch, .. } if self.is_alias(tail(then_branch)) || self.is_alias(tail(else_branch)) => Accepts::YesAndReturnsIt,
             Expr::Match { arms, .. } if arms.iter().any(|a| self.is_alias(tail(&a.body))) => Accepts::YesAndReturnsIt,
+            Expr::Array(elems, ..) if elems.iter().any(|el| matches!(el, ArrayElement::Spread(x) if self.is_alias(x))) => Accepts::YesAndReturnsIt,
             call @ (Expr::Call { .. } | Expr::DotCall { .. }) => {
                 let (callee, args) = call_parts(call);
                 let own: Vec<bool> = args.iter().map(|a| self.is_own(a)).collect();
@@ -280,11 +293,20 @@ impl Uses {
             }
             Expr::Array(elems, ..) => {
                 for el in elems {
-                    let (ArrayElement::Expr(x) | ArrayElement::Spread(x)) = el;
-                    if self.is_alias(x) {
-                        self.declared = true;
+                    match el {
+                        ArrayElement::Expr(x) => {
+                            if self.is_alias(x) {
+                                self.declared = true;
+                            }
+                            self.scan(x);
+                        }
+                        // `[...xs, r]` is a new array whose element type is the join of the two.
+                        ArrayElement::Spread(x) => {
+                            if !self.is_alias(x) {
+                                self.scan(x);
+                            }
+                        }
                     }
-                    self.scan(x);
                 }
             }
             Expr::Object(fields, ..) => {
@@ -457,7 +479,22 @@ impl Checker {
                 .map(|(i, _)| i)
                 .filter(|i| matches!(params[*i].type_ann, Some(TypeExpr::Array(..) | TypeExpr::IndexSig(..))))
                 .collect();
-            siblings.push(Sibling { name, return_type: return_type.as_ref(), start: span.start, type_params, params, candidates });
+            let returning: Vec<usize> = match return_type {
+                Some(rt @ (TypeExpr::Array(..) | TypeExpr::IndexSig(..))) => {
+                    let env = self.env.clone();
+                    let ret = self.resolve_type_with_number_in(rt, &env).ok();
+                    candidates
+                        .iter()
+                        .copied()
+                        .filter(|i| {
+                            let param = params[*i].type_ann.as_ref().and_then(|t| self.resolve_type_with_number_in(t, &env).ok());
+                            ret.is_none() || param.is_none() || ret == param
+                        })
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            siblings.push(Sibling { name, returning, start: span.start, type_params, params, candidates });
             bodies.push(body);
         }
         let mut declared: HashSet<(u32, usize)> = HashSet::new();
@@ -468,7 +505,6 @@ impl Checker {
         let mut pending: Vec<(u32, usize, Vec<CallUse>)> = Vec::new();
         for (s, body) in siblings.iter().zip(&bodies) {
             for &i in &s.candidates {
-                let return_type = s.return_type;
                 let Pattern::Ident(pname, _) = &s.params[i].pattern else {
                     declared.insert((s.start, i));
                     continue;
@@ -487,13 +523,16 @@ impl Checker {
                     uses.scan_bindings(body, &resolve);
                 }
                 uses.scan(body);
-                // A declared array or map return type is read as this parameter's (`compat::hidden_return`),
-                // which only holds when everything returned is the parameter or made from it.
-                if return_type.is_some_and(|t| matches!(t, TypeExpr::Array(..) | TypeExpr::IndexSig(..))) {
+                // A declared array or map return type is read as the type of the first parameter declared
+                // with that type (`compat::hidden_return`), which only holds when everything returned is
+                // that parameter or made from it. Otherwise every such parameter keeps the declared type.
+                if s.returning.first() == Some(&i) {
                     let mut other = false;
-                    each_returned(body, true, &mut |v| other |= !matches!(v, Expr::NullLit(_)) && uses.makes(v, &resolve) != Accepts::YesAndReturnsIt);
+                    each_returned(body, true, &mut |v| {
+                        other |= !matches!(v, Expr::NullLit(_)) && (uses.makes(v, &resolve) != Accepts::YesAndReturnsIt || uses.literal_with_others(v))
+                    });
                     if other {
-                        uses.declared = true;
+                        declared.extend(s.returning.iter().map(|j| (s.start, *j)));
                     }
                 }
                 let mut deferred = Vec::new();
