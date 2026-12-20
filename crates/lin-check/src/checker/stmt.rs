@@ -600,6 +600,9 @@ impl Checker {
                     if path == "std/array" && binding.name == "push" {
                         self.std_push_slots.insert(slot);
                     }
+                    if path.starts_with("std/") && !matches!(ty, Type::TypeVar(_)) {
+                        self.std_import_slots.insert(slot, (path.clone(), binding.name.clone()));
+                    }
                     if path == "std/async" {
                         self.std_async_slots.insert(slot, binding.name.clone());
                     }

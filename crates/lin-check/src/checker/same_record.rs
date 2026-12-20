@@ -258,6 +258,26 @@ impl Checker {
         (!flexible && !self.types_compatible(current, expected) && self.types_compatible(&view, expected)).then_some(view)
     }
 
+    /// A use of the whole binding `name` that needed the tested type but found a fact dropped: remember the
+    /// span and the cause, so the error that follows can name the write or call.
+    pub(crate) fn note_dropped_whole_use(&mut self, name: &str, span: Span, current: &Type, expected: &Type) {
+        let Some(slot) = self.env.lookup(name).map(|i| i.slot) else { return };
+        let Some(group) = self.index_narrowings.iter().rev().filter_map(|n| n.group).find(|g| {
+            let v = &self.same_record_views[*g];
+            v.name == name && v.slot == slot
+        }) else {
+            return;
+        };
+        let target = self.same_record_views[group].target.clone();
+        if expected.is_any_val() || self.types_compatible(current, expected) || !self.types_compatible(&target, expected) {
+            return;
+        }
+        let cause = self.index_narrowings.iter().filter(|n| n.group == Some(group)).find_map(|n| n.dropped);
+        if let Some(cause) = cause {
+            self.dropped_reads.push((span, cause));
+        }
+    }
+
     /// Does storing a value of type `value` leave a place known to hold `fact` within `fact`?
     pub(crate) fn value_fits_fact(&self, value: &Type, fact: &Type) -> bool {
         let fact_members = self.flat_union_members(fact);
@@ -276,5 +296,66 @@ impl Checker {
             DropKind::Call => "this call may change the value, so the earlier check no longer holds",
             DropKind::FunctionBody => "a function body may run later, after the earlier check stopped holding",
         }
+    }
+}
+
+/// The `(module, export)` pairs the module mocks with `replace`, sorted and without duplicates.
+pub fn replaced_exports(module: &lin_parse::ast::Module) -> Vec<(String, String)> {
+    use lin_parse::ast::Stmt;
+    let mut origins: std::collections::HashMap<&str, (&str, &str)> = std::collections::HashMap::new();
+    for stmt in &module.statements {
+        if let Stmt::Import { bindings, path, .. } = stmt {
+            for b in bindings {
+                origins.insert(b.alias.as_ref().unwrap_or(&b.name), (path, &b.name));
+            }
+        }
+    }
+    let mut out: Vec<(String, String)> = module
+        .statements
+        .iter()
+        .filter_map(|s| match s {
+            Stmt::Replace { name, .. } => origins.get(name.as_str()).map(|(p, n)| (p.to_string(), n.to_string())),
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+impl Checker {
+    /// Does the argument type hold only data a library function can read, never run (no function, handle
+    /// or iterator inside)? `scalar_only` additionally refuses records, arrays and maps.
+    fn plain_data(&self, t: &Type, scalar_only: bool, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match self.resolved(t) {
+            Type::Null | Type::Bool | Type::Str | Type::StrLit(_) | Type::IntLit(_) => true,
+            r if r.is_any_val() => !scalar_only,
+            r if r.is_numeric() => true,
+            Type::Union(ms) => ms.iter().all(|m| self.plain_data(m, scalar_only, depth + 1)),
+            Type::Array(e) => !scalar_only && self.plain_data(&e, false, depth + 1),
+            Type::Map { value, .. } => !scalar_only && self.plain_data(&value, false, depth + 1),
+            Type::Object { fields, .. } => !scalar_only && fields.values().all(|f| self.plain_data(f, false, depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// A call that cannot change a record the caller holds: a library function (by its resolved module and
+    /// name, not mocked by a `replace`) that only reads its arguments, or takes nothing but scalars, and is
+    /// handed no function or handle that could run other code. Anything unknown may write.
+    pub(crate) fn call_keeps_facts(&self, call: &TypedExpr) -> bool {
+        if let TypedExpr::Coerce { expr, .. } = call {
+            return self.call_keeps_facts(expr);
+        }
+        let TypedExpr::Call { func, args, .. } = call else { return false };
+        let TypedExpr::LocalGet { slot, .. } = func.as_ref() else { return false };
+        let Some((path, name)) = self.std_import_slots.get(slot) else { return false };
+        if self.mocked_exports.contains(&(path.clone(), name.clone())) {
+            return false;
+        }
+        let reads = lin_common::stdlib_effects::only_reads(path, name);
+        args.iter().all(|a| self.plain_data(&a.ty(), !reads, 0))
     }
 }

@@ -557,9 +557,13 @@ impl Checker {
     fn check_expr_node(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
         if let Expr::Ident(name, span) = expr {
             let current = self.env.lookup(name).map(|i| i.ty.clone());
-            if let Some(view) = current.and_then(|c| self.whole_value_view(name, &c, expected)) {
-                if let TypedExpr::LocalGet { slot, span, .. } = self.infer_ident(name, *span)? {
-                    return Ok(TypedExpr::LocalGet { slot, ty: view, span });
+            if let Some(current) = current {
+                if let Some(view) = self.whole_value_view(name, &current, expected) {
+                    if let TypedExpr::LocalGet { slot, span, .. } = self.infer_ident(name, *span)? {
+                        return Ok(TypedExpr::LocalGet { slot, ty: view, span });
+                    }
+                } else {
+                    self.note_dropped_whole_use(name, *span, &current, expected);
                 }
             }
         }
@@ -1261,7 +1265,9 @@ impl Checker {
                 let log_mark = self.closure_log.len();
                 let r = self.infer_call(func, args, *partial, *span);
                 self.note_typed_call(Self::callee_name(func), &r, log_mark);
-                self.clear_index_narrowings_after_call(*span);
+                if !r.as_ref().is_ok_and(|t| self.call_keeps_facts(t)) {
+                    self.clear_index_narrowings_after_call(*span);
+                }
                 if let Ok(t) = &r { self.note_handle_call(t); }
                 r
             }
@@ -1269,7 +1275,9 @@ impl Checker {
                 let log_mark = self.closure_log.len();
                 let r = self.infer_dot_call(receiver, method, *method_span, args, *partial, *span);
                 self.note_typed_call(Some(method.as_str()), &r, log_mark);
-                self.clear_index_narrowings_after_call(*span);
+                if !r.as_ref().is_ok_and(|t| self.call_keeps_facts(t)) {
+                    self.clear_index_narrowings_after_call(*span);
+                }
                 if let Ok(t) = &r { self.note_handle_call(t); }
                 r
             }

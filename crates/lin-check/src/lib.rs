@@ -12,6 +12,7 @@ pub mod types;
 pub mod widen;
 pub mod zonk;
 
+pub use checker::same_record::replaced_exports;
 pub use checker::{dynamic_container_record_item_bind, integer_range, weak_anyval_bind, Checker};
 pub use signature::ModuleSignature;
 pub use typed_ir::TypedModule;

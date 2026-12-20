@@ -1637,6 +1637,9 @@ impl Checker {
                     if let (Expr::Ident(name, _), Some(TypedExpr::LocalGet { slot, ty, span })) = (arg_expr, typed_args.get(i)) {
                         if let Some(view) = self.whole_value_view(name, ty, &concrete_params[i]) {
                             typed_args[i] = TypedExpr::LocalGet { slot: *slot, ty: view, span: *span };
+                        } else {
+                            let (ty, span) = (ty.clone(), *span);
+                            self.note_dropped_whole_use(name, span, &ty, &concrete_params[i]);
                         }
                     }
                 }

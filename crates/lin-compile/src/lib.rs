@@ -169,6 +169,7 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
 
     // 2. Lex + Parse
     let mut ast_module = parse_source(&source).map_err(CompileError::TypeCheck)?;
+    MOCKED.with(|m| *m.borrow_mut() = lin_check::replaced_exports(&ast_module));
 
     // 3a. Pre-resolve imports so we know real export types before checking the main module.
     // `import_order` preserves DFS insertion order so codegen registers dependencies first.
@@ -276,6 +277,9 @@ fn emit_lambda_set_stats(
 
 thread_local! {
     static MIGRATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The library exports the program being compiled mocks with `replace`, sorted. A checked module
+    /// treats a call to one as unknown, so what it was checked as depends on this set.
+    static MOCKED: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
     static LAST_EXPR_TYPES: std::cell::RefCell<Vec<(lin_common::Span, lin_common::Span, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -757,7 +761,12 @@ fn cache_stamp_for(fingerprint: &str) -> Vec<u8> {
 /// file. Kept in sync with the stamp components.
 fn cache_key_salt() -> String {
     let meaning = if MIGRATING.with(|m| m.get()) { "legacy-block-tail" } else { "return" };
-    format!("linc:v{}:{}:{}:{}", CACHE_FORMAT_VERSION, env!("CARGO_PKG_VERSION"), COMPILER_FINGERPRINT, meaning)
+    let mocked = MOCKED.with(|m| m.borrow().iter().map(|(p, n)| format!("{p}:{n}")).collect::<Vec<_>>().join(","));
+    if mocked.is_empty() {
+        format!("linc:v{}:{}:{}:{}", CACHE_FORMAT_VERSION, env!("CARGO_PKG_VERSION"), COMPILER_FINGERPRINT, meaning)
+    } else {
+        format!("linc:v{}:{}:{}:{}:mocked={}", CACHE_FORMAT_VERSION, env!("CARGO_PKG_VERSION"), COMPILER_FINGERPRINT, meaning, mocked)
+    }
 }
 
 /// Compute a module's cache key. Folds in (a) the module's own source bytes, (b) a stable,
@@ -997,6 +1006,7 @@ fn check_module_with_imports(
     let mut checker = Checker::new();
     checker.record_expr_types = MIGRATING.with(|m| m.get());
     checker.legacy_block_tail = MIGRATING.with(|m| m.get());
+    checker.mocked_exports = MOCKED.with(|m| m.borrow().iter().cloned().collect());
     checker.source_dir = source_dir.map(|d| d.to_string_lossy().into_owned());
     checker.set_module_tag_avoiding(tag.to_string(), taken_bases.iter().copied());
     checker.import_module_tags = import_module_tags;
@@ -1095,6 +1105,7 @@ fn check_module_with_seeded_imports(
     let mut checker = Checker::new();
     checker.set_module_tag_avoiding(tag.to_string(), scc_taken_generic_bases(tag, taken_bases, peer_tags));
     checker.source_dir = source_dir.map(|d| d.to_string_lossy().into_owned());
+    checker.mocked_exports = MOCKED.with(|m| m.borrow().iter().cloned().collect());
     checker.import_module_tags = import_module_tags;
     checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
     checker.import_types = import_type_map;

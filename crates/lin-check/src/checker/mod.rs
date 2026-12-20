@@ -245,6 +245,10 @@ pub struct Checker {
     pub(crate) dropped_reads: Vec<(Span, crate::checker::expr::DropCause)>,
     /// The facts of every structural `is` test that kept its value as the same record.
     pub(crate) same_record_views: Vec<same_record::SameView>,
+    /// Library functions (module, export) imported as plain bindings, by the slot they were bound to.
+    pub(crate) std_import_slots: std::collections::HashMap<usize, (String, String)>,
+    /// Exports a `replace` in the program mocks: a call to one may run any code.
+    pub mocked_exports: std::collections::HashSet<(String, String)>,
     /// Definition-site (`name_span`, inferred `Type`) entry for EVERY function/lambda parameter
     /// with a name span — recorded when the param is typed in `infer_function`(`_with_hints`),
     /// whether or not the param is ever used. At the end of `check_module` each `Type` is zonked
@@ -449,6 +453,8 @@ impl Checker {
             last_branch_events: Vec::new(),
             dropped_reads: Vec::new(),
             same_record_views: Vec::new(),
+            std_import_slots: std::collections::HashMap::new(),
+            mocked_exports: std::collections::HashSet::new(),
             param_def_span_types: Vec::new(),
             handle_calls: Vec::new(),
             binding_def_span_types: Vec::new(),
@@ -549,6 +555,7 @@ impl Checker {
 
     pub fn check_module(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
         self.diagnostics.extend(lin_parse::return_check::check_return_placement(module));
+        self.mocked_exports.extend(same_record::replaced_exports(module));
         crate::compat::reset_type_param_names();
         self.register_intrinsics();
         self.assign_positions.clear();
