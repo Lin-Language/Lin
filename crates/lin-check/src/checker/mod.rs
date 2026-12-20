@@ -240,6 +240,8 @@ pub struct Checker {
     /// Every index-narrowing invalidation so far, in order; `in_branch` slices it per region.
     pub(crate) index_events: Vec<Option<String>>,
     pub(crate) last_branch_events: Vec<Option<String>>,
+    /// Reads of an index place whose narrowing was dropped, with why. Used to explain a later error.
+    pub(crate) dropped_reads: Vec<(Span, crate::checker::expr::DropCause)>,
     /// Definition-site (`name_span`, inferred `Type`) entry for EVERY function/lambda parameter
     /// with a name span — recorded when the param is typed in `infer_function`(`_with_hints`),
     /// whether or not the param is ever used. At the end of `check_module` each `Type` is zonked
@@ -442,6 +444,7 @@ impl Checker {
             survivor_events: Vec::new(),
             index_events: Vec::new(),
             last_branch_events: Vec::new(),
+            dropped_reads: Vec::new(),
             param_def_span_types: Vec::new(),
             handle_calls: Vec::new(),
             binding_def_span_types: Vec::new(),
@@ -506,6 +509,34 @@ impl Checker {
                     self.diagnostics.push(diag);
                 }
             }
+        }
+    }
+
+    /// An error whose span covers a read of an index place that had lost its narrowing gets a note
+    /// naming the write or function literal that dropped it, and the way to keep the value.
+    fn explain_dropped_reads(&mut self) {
+        use crate::checker::expr::DropKind;
+        if self.dropped_reads.is_empty() {
+            return;
+        }
+        for d in self.diagnostics.iter_mut() {
+            if d.severity != lin_common::Severity::Error {
+                continue;
+            }
+            let cause = self.dropped_reads.iter().find(|(read, _)| {
+                read.file_id == d.span.file_id && d.span.start <= read.start && read.end <= d.span.end
+            });
+            let Some((_, cause)) = cause else { continue };
+            let why = match cause.kind {
+                DropKind::Write => "this write may set the value to `Null` through another name, so the earlier check no longer holds",
+                DropKind::FunctionBody => "a function body may run later, after the earlier check stopped holding",
+            };
+            d.notes.push((cause.span, why.to_string()));
+            let advice = "read the value once and check that: `val o = a[\"o\"]`, then `if o != null then ...`";
+            d.help = Some(match d.help.take() {
+                Some(h) => format!("{h}; {advice}"),
+                None => advice.to_string(),
+            });
         }
     }
 
@@ -608,6 +639,8 @@ impl Checker {
         }
 
         self.report_uninferred_handle_calls();
+
+        self.explain_dropped_reads();
 
         // No internal type-variable id (`?T900014889`) reaches the user: name type parameters,
         // render unsolved inference variables as `_`.
@@ -1505,7 +1538,7 @@ mod snapshot_tests {
     fn restore_rolls_back_all_speculative_state() {
         let mut c = Checker::new();
         let path = PlacePath::Index(Box::new(PlacePath::Root("m".into())), IndexKey::StrLit("a".into()));
-        c.index_narrowings.push(IndexNarrow { path, ty: Type::Int32 });
+        c.index_narrowings.push(IndexNarrow { path, ty: Type::Int32, dropped: None });
         c.capture_stack.push(std::collections::HashMap::new());
         c.record_solved(1, Type::Int32);
         c.span_type_map.push((Span::new(0, 0, 0), "T".into(), None));

@@ -508,7 +508,7 @@ impl Checker {
         self.fn_starts.push(span.start);
         self.frame_assigned.push(std::collections::HashSet::new());
         let closure_flow_mark = self.enter_closure(span.start);
-        let outer_narrowings = self.enter_function_narrowings();
+        let outer_narrowings = self.enter_function_narrowings(span);
 
         self.env.push_scope();
 
@@ -1056,7 +1056,7 @@ impl Checker {
         self.fn_starts.push(span.start);
         self.frame_assigned.push(std::collections::HashSet::new());
         let closure_flow_mark = self.enter_closure(span.start);
-        let outer_narrowings = self.enter_function_narrowings();
+        let outer_narrowings = self.enter_function_narrowings(span);
 
         self.env.push_scope();
 
