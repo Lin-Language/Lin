@@ -220,8 +220,8 @@ pub struct Checker {
     /// The records a local about to be declared is later given beside a hidden parameter's record.
     pub(crate) local_mix: Vec<lin_parse::ast::Expr>,
     /// The functions, by the start of their span, whose declared record return type is the type of
-    /// their hidden record parameter (the body returns only that parameter).
-    bound_returns: std::collections::HashSet<u32>,
+    /// the hidden record parameter at this index (the body returns only that parameter).
+    bound_returns: std::collections::HashMap<u32, usize>,
     /// This module's identity tag (hash of its source). Every `type` declaration it makes gets the
     /// module-qualified id `Name@<tag>`, which is what `Type::Named` cycle references carry
     /// (simplification stage 3). Empty for tag-less checkers (unit tests, the LSP): ids are then
@@ -500,7 +500,7 @@ impl Checker {
             own_record_bounds: Vec::new(),
             import_sigs: std::collections::HashMap::new(),
             local_mix: Vec::new(),
-            bound_returns: std::collections::HashSet::new(),
+            bound_returns: std::collections::HashMap::new(),
             module_tag: String::new(),
             generic_tv_base: 0,
             import_module_tags: std::collections::HashMap::new(),
@@ -1463,7 +1463,7 @@ impl Checker {
     /// hoisting of inner function literals within a closure or function body.
     pub(crate) fn forward_declare_functions_in(&mut self, stmts: &[lin_parse::ast::Stmt]) {
         let plan = self.plan_record_params(stmts);
-        self.bound_returns.extend(plan.bound_returns.iter().copied());
+        self.bound_returns.extend(plan.bound_returns.iter().map(|(k, v)| (*k, *v)));
         for stmt in stmts {
             if let Stmt::Val { pattern, value, type_ann, .. } = stmt {
                 if let Expr::Function { type_params, params, return_type, span: fn_span, .. } = value {
@@ -1528,7 +1528,7 @@ impl Checker {
                                 self.resolve_type_with_number_in(t, &env_for_resolve)
                                     .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
                                 &param_types,
-                                plan.bound_returns.contains(&fn_span.start),
+                                plan.bound_returns.get(&fn_span.start).copied(),
                             ),
                             _ => Type::TypeVar(self.env.next_slot() as u32),
                         };

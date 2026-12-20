@@ -725,7 +725,7 @@ impl Checker {
             Some(rt) if !Self::is_bare_number(rt) => {
                 let ret = self.resolve_type_with_number(rt).map_err(|e| Diagnostic::error(span, e))?;
                 let ptys: Vec<Type> = typed_params.iter().map(|p| p.ty.clone()).collect();
-                Some(crate::compat::hidden_return(ret, &ptys, self.bound_returns.contains(&span.start)))
+                Some(crate::compat::hidden_return(ret, &ptys, self.bound_returns.get(&span.start).copied()))
             }
             // ADR-018: no written return type, but the binding's annotation fixes a concrete one —
             // check the body against it (so literals adopt its width, string-literal singletons
@@ -1290,7 +1290,7 @@ impl Checker {
             Some(rt) if !Self::is_bare_number(rt) => {
                 let ret = self.resolve_type_with_number(rt).map_err(|e| Diagnostic::error(span, e))?;
                 let ptys: Vec<Type> = typed_params.iter().map(|p| p.ty.clone()).collect();
-                Some(crate::compat::hidden_return(ret, &ptys, self.bound_returns.contains(&span.start)))
+                Some(crate::compat::hidden_return(ret, &ptys, self.bound_returns.get(&span.start).copied()))
             }
             _ => None,
         };

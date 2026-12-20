@@ -9,6 +9,9 @@
 //! another record. Each use is one of: an element read or an element field write, a call that treats
 //! it the same way, an alias, or a return. Anything else gives the parameter its declared type, and
 //! each call is then judged by `container_safety`.
+//!
+//! The same pass decides which single record parameter a declared record (or array of records) return
+//! type is bound to: the one the body returns and nothing else.
 
 mod scan;
 mod signature;
@@ -26,8 +29,8 @@ use std::collections::{HashMap, HashSet};
 pub(crate) struct RecordPlan {
     /// The inline array and map parameters, by function start and index, that keep their declared type.
     pub(crate) declared: HashSet<(u32, usize)>,
-    /// The functions, by the start of their span, whose declared record return is their parameter's type.
-    pub(crate) bound_returns: HashSet<u32>,
+    /// The functions, by the start of their span, whose declared record return is the type of the parameter at this index.
+    pub(crate) bound_returns: HashMap<u32, usize>,
 }
 
 /// A function literal bound by `val` in the block being forward-declared.
@@ -71,45 +74,80 @@ impl Checker {
         RecordPlan { declared: self.declared_container_params(stmts), bound_returns: self.bound_record_returns(stmts) }
     }
 
-    /// The functions bound in `stmts` whose declared return type is the record of their first inline
-    /// record parameter, or an array of it, and whose body returns nothing but that parameter (or an
-    /// array literal, or a local one, holding only it).
-    fn bound_record_returns(&mut self, stmts: &[Stmt]) -> HashSet<u32> {
-        let mut out = HashSet::new();
+    /// The functions bound in `stmts` whose declared return type is the record of one of their inline
+    /// record parameters, or an array of it, and whose body returns nothing but that parameter (an array
+    /// literal, or a local one, holding only it; or the result of a function of the block that returns
+    /// the argument it is given), with the index of that parameter.
+    fn bound_record_returns(&mut self, stmts: &[Stmt]) -> HashMap<u32, usize> {
+        struct Candidate<'a> {
+            name: &'a str,
+            start: u32,
+            body: &'a Expr,
+            array: bool,
+            ret: Type,
+            shadowed: HashSet<String>,
+            params: Vec<(usize, &'a str)>,
+        }
+        let env = self.env.clone();
+        let mut cands: Vec<Candidate> = Vec::new();
         for stmt in stmts {
-            let Stmt::Val { value: Expr::Function { params, return_type: Some(rt), body, span, .. }, .. } = stmt else { continue };
+            let Stmt::Val { pattern: Pattern::Ident(name, _), value: Expr::Function { params, return_type: Some(rt), body, span, .. }, .. } = stmt else { continue };
             let (leaf, array) = match rt {
                 TypeExpr::Object(..) => (rt, false),
                 TypeExpr::Array(inner, _) if matches!(**inner, TypeExpr::Object(..)) => (&**inner, true),
                 _ => continue,
             };
-            let env = self.env.clone();
             let Ok(ret) = self.resolve_type_with_number_in(leaf, &env) else { continue };
-            let hidden = self.record_param_names(params, &HashSet::new(), span.start);
-            let first = hidden.iter().map(|(i, _)| *i).find(|i| {
-                matches!(params[*i].type_ann, Some(TypeExpr::Object(..))) && params[*i].type_ann.as_ref().and_then(|t| self.resolve_type_with_number_in(t, &env).ok()).as_ref() == Some(&ret)
-            });
-            let Some(Pattern::Ident(name, _)) = first.map(|i| &params[i].pattern) else { continue };
             let mut shadowed = HashSet::new();
             bound_names(body, &mut shadowed);
-            let only_param = |e: &Expr| matches!(e, Expr::Ident(n, _) if n == name);
-            let holds_only_param = |e: &Expr| matches!(e, Expr::Array(elems, ..) if elems.iter().all(|el| matches!(el, ArrayElement::Expr(x) if only_param(x))));
-            let mut ok = !shadowed.contains(name);
-            let mut any = false;
-            each_returned(body, true, &mut |v| {
-                any = true;
-                ok &= match v {
-                    _ if !array => only_param(v),
-                    _ if holds_only_param(v) => true,
-                    Expr::Ident(local, _) => local_holds_only(body, local, &holds_only_param),
-                    _ => false,
-                };
-            });
-            if ok && any {
-                out.insert(span.start);
+            let params: Vec<(usize, &str)> = self
+                .record_param_names(params, &HashSet::new(), span.start)
+                .into_iter()
+                .filter_map(|(i, _)| {
+                    let Pattern::Ident(n, _) = &params[i].pattern else { return None };
+                    let same = matches!(params[i].type_ann, Some(TypeExpr::Object(..)))
+                        && params[i].type_ann.as_ref().and_then(|t| self.resolve_type_with_number_in(t, &env).ok()).as_ref() == Some(&ret);
+                    (same && !shadowed.contains(n)).then_some((i, n.as_str()))
+                })
+                .collect();
+            cands.push(Candidate { name, start: span.start, body, array, ret, shadowed, params });
+        }
+        let mut out: HashMap<u32, usize> = HashMap::new();
+        loop {
+            let before = out.len();
+            for c in &cands {
+                if out.contains_key(&c.start) {
+                    continue;
+                }
+                for &(i, pname) in &c.params {
+                    let only_param = |e: &Expr| matches!(e, Expr::Ident(n, _) if n == pname);
+                    let holds_only_param = |e: &Expr| matches!(e, Expr::Array(elems, ..) if elems.iter().all(|el| matches!(el, ArrayElement::Expr(x) if only_param(x))));
+                    let hands_back = |e: &Expr| {
+                        let Expr::Call { func, args, .. } = e else { return false };
+                        let Expr::Ident(callee, _) = &**func else { return false };
+                        !c.shadowed.contains(callee)
+                            && cands.iter().any(|d| {
+                                d.name == callee && d.array == c.array && d.ret == c.ret && out.get(&d.start).is_some_and(|k| args.get(*k).is_some_and(|a| only_param(a)))
+                            })
+                    };
+                    let mut ok = true;
+                    let mut any = false;
+                    each_returned(c.body, true, &mut |v| {
+                        any = true;
+                        ok &= (!c.array && only_param(v))
+                            || hands_back(v)
+                            || (c.array && (holds_only_param(v) || matches!(v, Expr::Ident(local, _) if local_holds_only(c.body, local, &holds_only_param))));
+                    });
+                    if ok && any {
+                        out.insert(c.start, i);
+                        break;
+                    }
+                }
+            }
+            if out.len() == before {
+                return out;
             }
         }
-        out
     }
 
     /// The inline record array and map parameters, by function start and index, of the function
@@ -149,6 +187,8 @@ impl Checker {
         }
         let sibling_names: HashSet<&str> = siblings.iter().map(|s| s.name).collect();
         let mut pending: Vec<(u32, usize, Vec<CallUse>)> = Vec::new();
+        // Whether everything a function returns is, or is made from, one of its returning candidates.
+        let mut clean_returns: HashMap<(u32, usize), bool> = HashMap::new();
         for (s, body) in siblings.iter().zip(&bodies) {
             for &i in &s.candidates {
                 let Pattern::Ident(pname, _) = &s.params[i].pattern else {
@@ -162,17 +202,12 @@ impl Checker {
                     self.outer_accepts(callee, pos, own).unwrap_or(Accepts::No)
                 };
                 let mut uses = Uses::scan_param(pname, s.params, body, &resolve);
-                // A declared array or map return type is read as the type of the first parameter declared
-                // with that type (`compat::hidden_return`), which only holds when everything returned is
-                // that parameter or made from it. Otherwise every such parameter keeps the declared type.
-                if s.returning.first() == Some(&i) {
-                    let mut other = false;
+                if s.returning.contains(&i) {
+                    let mut clean = true;
                     each_returned(body, true, &mut |v| {
-                        other |= !matches!(v, Expr::NullLit(_)) && (uses.makes(v, &resolve) != Accepts::YesAndReturnsIt || uses.literal_with_others(v))
+                        clean &= matches!(v, Expr::NullLit(_)) || (uses.makes(v, &resolve) == Accepts::YesAndReturnsIt && !uses.literal_with_others(v))
                     });
-                    if other {
-                        declared.extend(s.returning.iter().map(|j| (s.start, *j)));
-                    }
+                    clean_returns.insert((s.start, i), clean);
                 }
                 let mut deferred = Vec::new();
                 for c in std::mem::take(&mut uses.calls) {
@@ -216,6 +251,16 @@ impl Checker {
         };
         loop {
             let before = declared.len();
+            // A declared array or map return type is read as the type of the first parameter declared
+            // with that type that keeps the hidden type (`compat::hidden_return`), which only holds when
+            // everything returned is that parameter or made from it. Otherwise every such parameter
+            // keeps the declared type.
+            for s in &siblings {
+                let bound = s.returning.iter().find(|j| !declared.contains(&(s.start, **j)));
+                if bound.is_some_and(|j| !clean_returns.get(&(s.start, *j)).copied().unwrap_or(false)) {
+                    declared.extend(s.returning.iter().map(|j| (s.start, *j)));
+                }
+            }
             for (start, i, calls) in &pending {
                 if declared.contains(&(*start, *i)) {
                     continue;

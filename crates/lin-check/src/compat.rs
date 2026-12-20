@@ -1708,29 +1708,38 @@ pub fn hidden_view(ty: &Type) -> Option<Type> {
     }
 }
 
+fn same_fields(a: &Type, b: &Type) -> bool {
+    matches!((a, b), (Type::Object { fields: x, .. }, Type::Object { fields: y, .. }) if x == y)
+}
+
 /// A declared return type that is exactly the record a hidden parameter is bounded by (`(a: {..}): {..} => a`),
 /// or an array or map of it (`(xs: {..}[]): {..}[] => xs`), is that parameter's type, so the result keeps the
-/// caller's type. `bind_record` says the body returns nothing but the parameter (or an array of it), which is
-/// what lets a bare record parameter bind a record return or an array of records return.
-pub fn hidden_return(ret: Type, params: &[Type], bind_record: bool) -> Type {
+/// caller's type. `bound` is the index of the bare record parameter the body returns (or an array of), which is
+/// what lets a record parameter bind a record return or an array of records return.
+pub fn hidden_return(ret: Type, params: &[Type], bound: Option<usize>) -> Type {
     match &ret {
-        Type::Array(_) | Type::Map { .. } => {
+        Type::Array(e) => {
             for p in params {
                 if matches!(p, Type::Array(_) | Type::Map { .. }) && hidden_leaf_id(p).is_some() && hidden_view(p).as_ref() == Some(&ret) {
                     return p.clone();
                 }
             }
-            if let (true, Type::Array(e)) = (bind_record, &ret) {
-                if let Type::Object { fields, .. } = &**e {
-                    if let Some(p) = params.iter().find(|p| matches!(p, Type::TypeVar(id) if matches!(record_bound(*id), Some(Type::Object { fields: f, .. }) if &f == fields))) {
-                        return Type::Array(Box::new(p.clone()));
-                    }
+            if let (Some(p @ Type::TypeVar(_)), Type::Object { .. }) = (bound.and_then(|i| params.get(i)), &**e) {
+                if hidden_view(p).as_ref().is_some_and(|v| same_fields(v, e)) {
+                    return Type::Array(Box::new(p.clone()));
                 }
             }
         }
-        Type::Object { fields, .. } if bind_record => {
+        Type::Map { .. } => {
             for p in params {
-                if matches!(p, Type::TypeVar(id) if matches!(record_bound(*id), Some(Type::Object { fields: f, .. }) if &f == fields)) {
+                if matches!(p, Type::Array(_) | Type::Map { .. }) && hidden_leaf_id(p).is_some() && hidden_view(p).as_ref() == Some(&ret) {
+                    return p.clone();
+                }
+            }
+        }
+        Type::Object { .. } => {
+            if let Some(p @ Type::TypeVar(_)) = bound.and_then(|i| params.get(i)) {
+                if hidden_view(p).as_ref().is_some_and(|v| same_fields(v, &ret)) {
                     return p.clone();
                 }
             }

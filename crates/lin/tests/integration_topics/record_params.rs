@@ -1097,3 +1097,26 @@ fn test_inline_param_check_time_grows_in_proportion_to_the_number_of_functions()
     let _ = fs::remove_dir_all(&dir);
     assert!(large < small * 30, "checking 300 functions took {large:?} against {small:?} for 30: more than linear growth");
 }
+
+#[test]
+fn test_inline_param_declared_record_return_binds_the_parameter_the_body_returns_through_a_chain() {
+    let (exact, wide) = both_callers(
+        r##"val pick = (a: { "balance": Int32 }, b: { "balance": Int32 }): { "balance": Int32 } => b
+val outer = (a: { "balance": Int32 }, b: { "balance": Int32 }): { "balance": Int32 } => pick(a, b)
+val wrap = (p: { "balance": Int32 }): { "balance": Int32 }[] =>
+  val l = [p]
+  p["balance"] = p["balance"] + 100
+  return l
+val wrapAgain = (p: { "balance": Int32 }): { "balance": Int32 }[] => wrap(p)
+val a: {R} = {lit}
+val b: {R} = {lit2}
+val r = outer(a, b)
+r["balance"] = r["balance"] + 1000
+val rs = wrapAgain(a)
+rs[0]["balance"] = rs[0]["balance"] + 10000
+print("${a["balance"]} ${b["balance"]} ${r["balance"]} ${rs[0]["balance"]}")
+"##,
+    );
+    assert_eq!(exact, vec!["10101 1002 1002 10101"]);
+    assert_eq!(wide, vec!["10101 1002 1002 10101"]);
+}
