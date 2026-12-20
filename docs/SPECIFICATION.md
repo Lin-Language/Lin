@@ -1639,6 +1639,8 @@ An **assignment** to an index place narrows a re-read of that same place to its 
 
 Narrowing is invalidated on the first assignment to a `var` whose narrowed type would no longer hold.
 
+A structural `is` test on a value whose type has exactly one record member that can match (`user is Named`, with `User = { "name": String | Null }` and `Named = { "name": String }`; the value may be a `User`, a `User | Int32`, a union with `Error` or `Null`, or any record whose field types the test tightens) keeps the value as that **same record**. It is not converted, so writes through the narrowed name change the real record, and every field the test tightens gets a place fact (`user["name"]` is `String`). Reads of such a field come straight from the stored record, and a write `user["name"] = "Bob"` changes it. A fact ends like an index-place fact: by a reassignment, by a write through another name whose value may not fit the fact's type (a write of `null` or of a differently typed value; a write to another field leaves it), by a function-literal boundary, and by a call, except a call to a library function that only reads its arguments (`print`, `length`, string and number functions) and is not replaced by a mock. A use of the whole value (`greet(user)`, `val n: Named = user`) converts it as for any value, and is accepted only while every fact still holds; when one was dropped, the error names the write or call that dropped it. Sum types with a discriminator, exact members, maps, and fields whose type is itself a sum get no facts and narrow as before. A map narrowed by `is Named` is read and written as the map.
+
 ---
 
 # Part V — Functions
@@ -2399,6 +2401,8 @@ compile-time error. The narrowing used for a write is dropped when the identifie
 for a `var`, after any call (a call could reassign it); re-test the variant after the call. It does not
 carry into a function body for a `var` (the body may run after the `var` is reassigned); a `val` or
 parameter keeps it, since it cannot be reassigned.
+
+A write through a record narrowing of a boxed value (`P | Int32` tested `is P`, `AnyVal` tested `is P`, a union of several record types) is made on the stored value, so it is visible through every other name of that value. For `AnyVal` the write is checked against the stored field's type at run time; reads of an `AnyVal` narrowing still convert.
 
 ## 20. Errors
 
