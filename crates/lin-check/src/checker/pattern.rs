@@ -67,7 +67,7 @@ impl Checker {
         let mut narrowed = self.is_arm_narrowing(pat, &tp, scrutinee_ty, narrow_to);
         let mut plan = None;
         if let (Some(_), TypedPattern::TypeCheck(ty, _) | TypedPattern::TypeCheckDeep(ty, _, _)) = (scrutinee_name, &tp) {
-            if narrowed.as_ref() == Some(ty) {
+            if narrowed.as_ref() == Some(ty) && !self.declared_as_sum(scrutinee_name) {
                 plan = self.same_record_plan(narrow_to.unwrap_or(scrutinee_ty), ty);
                 if let Some(p) = &plan {
                     narrowed = Some(p.member.clone());

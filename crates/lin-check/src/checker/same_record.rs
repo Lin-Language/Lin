@@ -199,6 +199,14 @@ impl Checker {
         boxed.then_some(info.slot)
     }
 
+    /// Whether the binding is declared as a sum type with a discriminator (or that plus `Null`), which the
+    /// sum representation narrows by its tag.
+    pub(crate) fn declared_as_sum(&self, name: Option<&str>) -> bool {
+        let Some(info) = name.and_then(|n| self.env.lookup(n)) else { return false };
+        let declared = self.resolved(info.declared_ty.as_ref().unwrap_or(&info.ty));
+        Type::sum_type_eligible(&declared) || Type::nullable_sum(&declared).is_some()
+    }
+
     /// A write to a map narrowed to a record (`match m is Named`): the slot, the map type, its value type and
     /// the span of the binding, so the write lands in the map instead of in a record converted from it.
     pub(crate) fn map_behind_record_narrowing(&self, object: &Expr, typed: &TypedExpr) -> Option<(usize, Type, Type, Span)> {
