@@ -60,6 +60,8 @@ pub(crate) struct IndexNarrow {
     pub(crate) dropped: Option<DropCause>,
     /// The structural `is` test that recorded this fact (an index into `Checker::same_record_views`).
     pub(crate) group: Option<usize>,
+    /// The fact comes from an assignment to the place, not from a test.
+    pub(crate) assigned: bool,
 }
 
 /// Why an index fact was dropped, and the source position responsible.
@@ -2485,7 +2487,7 @@ impl Checker {
                         if let Some(sum_ty) = info_ty.as_ref().and_then(|t| self.resolve_named_body(t).or_else(|| Some(t.clone()))) {
                             if Type::sum_type_eligible(&sum_ty) {
                                 if matches!(narrowed_ty, Type::Object { .. }) {
-                                    self.index_narrowings.push(IndexNarrow { path: PlacePath::Root(name.clone()), ty: narrowed_ty.clone(), dropped: None, group: None });
+                                    self.index_narrowings.push(IndexNarrow { path: PlacePath::Root(name.clone()), ty: narrowed_ty.clone(), dropped: None, group: None, assigned: false });
                                 }
                                 return;
                             }
@@ -2510,6 +2512,7 @@ impl Checker {
                             ty: self.unroll_named_record_elem(narrowed_ty.clone()),
                             dropped: None,
                             group: None,
+                            assigned: false,
                         });
                     }
                 }
@@ -2554,9 +2557,9 @@ impl Checker {
         outer
     }
 
-    /// With `keep_same_record`, the facts of a same-record test survive (the call only reads its arguments);
-    /// every other index fact still ends at any call.
-    pub(crate) fn clear_index_narrowings_after_call(&mut self, span: Span, keep_same_record: bool) {
+    /// With `keep_tests`, the facts a test recorded survive (the call only reads its arguments);
+    /// a fact from an assignment still ends at any call.
+    pub(crate) fn clear_index_narrowings_after_call(&mut self, span: Span, keep_tests: bool) {
         self.index_events.push(None);
         // A sum-variant hint on an immutable binding survives a call: the binding cannot be reassigned
         // and a field write never changes the variant.
@@ -2569,7 +2572,7 @@ impl Checker {
                     }
                 }
                 PlacePath::Index(..) => {
-                    if n.dropped.is_none() && !(keep_same_record && n.group.is_some()) {
+                    if n.dropped.is_none() && !(keep_tests && !n.assigned) {
                         n.dropped = Some(DropCause { span, kind: DropKind::Call });
                     }
                     kept.push(n);
@@ -4667,7 +4670,7 @@ impl Checker {
                 if let Some(slot_value_ty) = read_ty.without_null() {
                     let kept_group_fact = self.index_narrowings.iter().any(|n| n.path == path && n.group.is_some() && n.dropped.is_none());
                     if !kept_group_fact && !matches!(slot_value_ty, Type::Union(_)) && !type_mentions_null(&value_ty) {
-                        self.index_narrowings.push(IndexNarrow { path, ty: slot_value_ty, dropped: None, group: None });
+                        self.index_narrowings.push(IndexNarrow { path, ty: slot_value_ty, dropped: None, group: None, assigned: true });
                     }
                 }
             }

@@ -768,3 +768,80 @@ match user
     let msg = refused_same(&format!("{body}replace join = (a: String[], sep: String): String => \"m\"\n"));
     assert!(msg.contains("this call may change the value"), "{msg}");
 }
+
+#[test]
+fn test_write_through_a_narrowed_array_element_keeps_the_borrowed_array_alive() {
+    let out = run_rc_exact(r##"import { print } from "std/io"
+import { for } from "std/iter"
+type Leg = { "origin": String, "destination": String }
+type Transfer = Leg & { "duration": Int32 }
+type TimetableLeg = Leg & { "tripId": String, "n": Int32 }
+type AnyLeg = Transfer | TimetableLeg
+type Journey = { "legs": AnyLeg[], "dep": Int32 }
+val setDefaultTrip = (results: Journey[]): Null =>
+  results.for(journey =>
+    journey["legs"].for(leg =>
+      match leg
+        is TimetableLeg =>
+          leg["tripId"] = "1"
+        else =>
+          null
+    )
+  )
+val leg: TimetableLeg = { "origin": "a", "destination": "b", "tripId": "x", "n": 1 }
+val js: Journey[] = [{ "legs": [leg, leg], "dep": 1 }]
+setDefaultTrip(js)
+print("${js[0]["legs"][1]["tripId"]}")
+"##);
+    assert_eq!(out, vec!["1"]);
+}
+
+#[test]
+fn test_writes_through_anyval_map_and_union_narrowings_pass_the_exact_verifier() {
+    let out = run_rc_exact(r##"import { print } from "std/io"
+type User = { "name": String | Null }
+type Named = { "name": String }
+type Other = { "id": Int32 }
+val viaAny = (v: AnyVal): Null =>
+  match v
+    is Named =>
+      v["name"] = "any"
+    else => null
+  return null
+val m: { String: String | Null } = { "name": "Al" }
+match m
+  is Named => m["name"] = "map"
+  else => print("else")
+val r: User | Other = { "name": "Al" }
+match r
+  is User => r["name"] = "union"
+  else => print("else")
+val w: User = { "name": "Al" }
+viaAny(w)
+print("${w["name"]} ${m["name"]}")
+match r
+  is User => print("${r["name"]}")
+  else => print("else")
+"##);
+    assert_eq!(out, vec!["any map", "union"]);
+}
+
+#[test]
+fn test_a_null_test_fact_survives_a_read_only_library_call() {
+    let out = run_same(r##"val u: User = { "name": "Al" }
+if u["name"] != null then
+  print("hi")
+  print("${need(u["name"])}")
+"##);
+    assert_eq!(out, vec!["hi", "2"]);
+}
+
+#[test]
+fn test_an_assignment_fact_ends_at_any_call() {
+    let msg = refused_same(r##"val u: User = { "name": null }
+u["name"] = "Al"
+print("hi")
+print("${need(u["name"])}")
+"##);
+    assert!(msg.contains("String | Null"), "{msg}");
+}

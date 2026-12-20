@@ -168,7 +168,7 @@ impl Checker {
         let mut paths = Vec::new();
         for (fields, ty) in &plan.facts {
             let path = field_path(name, fields);
-            self.index_narrowings.push(IndexNarrow { path: path.clone(), ty: ty.clone(), dropped: None, group: Some(group) });
+            self.index_narrowings.push(IndexNarrow { path: path.clone(), ty: ty.clone(), dropped: None, group: Some(group), assigned: false });
             paths.push((path, ty.clone()));
         }
         self.same_record_views.push(SameView { name: name.to_string(), slot, target: plan.target.clone(), paths });

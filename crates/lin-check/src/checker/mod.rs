@@ -1544,7 +1544,7 @@ mod snapshot_tests {
     fn restore_rolls_back_all_speculative_state() {
         let mut c = Checker::new();
         let path = PlacePath::Index(Box::new(PlacePath::Root("m".into())), IndexKey::StrLit("a".into()));
-        c.index_narrowings.push(IndexNarrow { path, ty: Type::Int32, dropped: None, group: None });
+        c.index_narrowings.push(IndexNarrow { path, ty: Type::Int32, dropped: None, group: None, assigned: false });
         c.capture_stack.push(std::collections::HashMap::new());
         c.record_solved(1, Type::Int32);
         c.span_type_map.push((Span::new(0, 0, 0), "T".into(), None));
