@@ -2220,6 +2220,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 _ => None,
             };
             let result_type = resolved_sum_result.as_ref().unwrap_or(result_type);
+            if let Some(stored) = narrowed_union_elem_read(object, result_type) {
+                let read = TypedExpr::Index { object: object.clone(), key: key.clone(), result_type: stored.clone(), span: expr.span() };
+                return lower_expr(&convert_read(read, stored, result_type), builder, ctx);
+            }
             if let TypedExpr::StringLit(name, _, _) = key.as_ref() {
                 if let Some(stored) = differently_typed_record_field(object, name, result_type) {
                     let read = TypedExpr::Index { object: object.clone(), key: key.clone(), result_type: stored.clone(), span: expr.span() };
@@ -3591,6 +3595,17 @@ fn differently_typed_record_field(object: &TypedExpr, field: &str, result_type: 
         (from, to) => (from, to),
     };
     (Type::sealed_fields(from)? != Type::sealed_fields(to)?).then_some(stored)
+}
+
+/// The element type an array stores when a read of it is typed as a narrower non-RC type (`xs[j]` after
+/// `xs[j] != null`): the storage holds tagged union elements, so the read is made at that type and then
+/// unwrapped, not decoded as a flat scalar.
+fn narrowed_union_elem_read(object: &TypedExpr, result_type: &Type) -> Option<Type> {
+    let Type::Array(elem) = object.ty() else { return None };
+    if !matches!(elem.as_ref(), Type::Union(_)) || elem.as_ref() == result_type || is_rc_type(result_type) {
+        return None;
+    }
+    Some(elem.as_ref().clone())
 }
 
 fn convert_read(read: TypedExpr, from: Type, to: &Type) -> TypedExpr {
