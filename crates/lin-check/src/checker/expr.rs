@@ -2347,6 +2347,7 @@ impl Checker {
             PlacePath::Root(name) => Some(self.env.lookup(name)?.ty.clone()),
             PlacePath::Index(base, key) => {
                 let base_ty = self.place_path_type(base)?;
+                let base_ty = crate::compat::declared_object_type(&base_ty);
                 let base_ty = self.resolve_named_body(&base_ty).unwrap_or(base_ty);
                 match base_ty {
                     Type::Map { value: val_ty, .. } => {
