@@ -11069,7 +11069,7 @@ print("done")
 "##;
 
 /// The numbers of the `runN` functions in [`SUM_FAULT_FUNCTIONS`].
-pub(crate) const SUM_FAULT_CASES: &[usize] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 44, 46, 47, 48, 49, 50, 51, 52, 53, 55, 56, 57];
+pub(crate) const SUM_FAULT_CASES: &[usize] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 55, 56, 57, 58];
 
 /// One function per way a frame can hold a sum value when a fault unwinds through it (#1016): a local, a parameter,
 /// a temporary, a field or element, a nullable or recursive sum, a value moved into a call, a loop, a `match` arm, a
@@ -11598,6 +11598,27 @@ val run56 = (n: Int32): Int32 =>
       val u = describe(t)
       boom(n) + length(u) + length(s["xs"])
 
+// 39_callback
+val apply39 = (f: (S) => Int32, s: S): Int32 =>
+  return f(s)
+val run39 = (n: Int32): Int32 =>
+  return apply39(s => boom(n) + length(describe(s)), mk(1))
+
+// 45_fault_in_lock_callback
+val run45 = (n: Int32): Int32 =>
+  val sh = shared(mk(1))
+  val keep: S = mk(2)
+  val r = sh.withLock(s => boom(n) + length(describe(s)))
+  print(describe(keep))
+  return r
+
+// 58_partial_application
+val withPartial58 = (n: Int32, s: S): Int32 =>
+  val x = boom(n)
+  return x + length(describe(s))
+val run58 = (n: Int32): Int32 =>
+  val f = withPartial58(n,)
+  return f(mk(1))
 "###;
 
 /// [`SUM_FAULT_FUNCTIONS`] with one pair of thunks per function, and a line `cN <faulting> <not faulting>` for each.

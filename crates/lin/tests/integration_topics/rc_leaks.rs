@@ -10924,6 +10924,38 @@ fn test_a_sum_value_held_while_a_thread_faults_is_released_under_asan() {
     }
 }
 
+/// A closure called through the boxed ABI (here by `withLock`) gets its sealed, open and nullable record arguments
+/// projected out of their boxes by the wrapper, which owns the projections: a fault in the body releases them.
+#[test]
+fn test_boxed_abi_wrapper_releases_projected_arguments_when_a_thread_faults_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { async, await, shared, withLock } from "std/async"
+import { length } from "std/array"
+type P = { "x": Int32, "name": String }
+val boom = (n: Int32): Int32 =>
+  val w: Int32[] = [1]
+  return w[n]
+val sealedCb = (n: Int32): Int32 =>
+  val sh = shared({ "x": 1, "name": "ab" })
+  return sh.withLock((p: P) => boom(n) + length(p["name"]))
+val openCb = (n: Int32): Int32 =>
+  val sh = shared({ "x": 1, "name": "ab" })
+  return sh.withLock((p: { "x": Int32 }) => boom(n) + p["x"])
+val nullCb = (n: Int32): Int32 =>
+  val sh = shared(if n > 100 then null else { "x": 1, "name": "ab" })
+  return sh.withLock((q: P | Null) => boom(n) + (if q is Null then 0 else 1))
+val p1 = async(() => sealedCb(9))
+val p2 = async(() => openCb(9))
+val p3 = async(() => nullCb(9))
+print("${if await(p1) is Error then "e" else "ok"}${if await(p2) is Error then "e" else "ok"}${if await(p3) is Error then "e" else "ok"}")
+"#;
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(src, None, true, true, true, env) {
+            assert_eq!(out, vec!["eee"], "{env:?}");
+        }
+    }
+}
+
 #[test]
 fn test_sum_array_nodes_owned_only_by_the_array_are_released_when_a_thread_faults_under_asan() {
     let src = super::sums::sum_array_src(

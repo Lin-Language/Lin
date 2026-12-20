@@ -137,7 +137,36 @@ impl<'ctx> Codegen<'ctx> {
         result
     }
 
-    fn eh_personality(&self) -> FunctionValue<'ctx> {
+    /// Run `body` in a hand-written frame `llvm_fn` (one with no IR function behind it) so that a fault in its calls
+    /// runs `release` and then resumes the unwind.
+    pub(crate) fn with_unwind_cleanup<R>(&mut self, llvm_fn: FunctionValue<'ctx>, release: &dyn Fn(&mut Self), body: impl FnOnce(&mut Self) -> R) -> R {
+        if !(self.uses_async && self.unwind_pads) {
+            return body(self);
+        }
+        let outer = super::builder_ext::unwind_site();
+        let block = self.context.append_basic_block(llvm_fn, "unwind");
+        let used = std::rc::Rc::new(std::cell::Cell::new(false));
+        super::builder_ext::set_unwind_site(Some((block, llvm_fn, used.clone())));
+        let result = body(self);
+        super::builder_ext::set_unwind_site(outer);
+        if used.get() {
+            let resume_at = self.builder.get_insert_block().unwrap();
+            self.builder.position_at_end(block);
+            let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+            let lp_ty = self.context.struct_type(&[ptr_ty.into(), self.context.i32_type().into()], false);
+            let personality = self.eh_personality();
+            let lp = self.builder.build_landing_pad(lp_ty, personality, &[], true, "unwind_lp").unwrap();
+            release(self);
+            self.builder.build_resume(lp).unwrap();
+            llvm_fn.set_personality_function(personality);
+            self.builder.position_at_end(resume_at);
+        } else {
+            let _ = unsafe { block.delete() };
+        }
+        result
+    }
+
+    pub(crate) fn eh_personality(&self) -> FunctionValue<'ctx> {
         let i32_ty = self.context.i32_type();
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let ty = i32_ty.fn_type(&[i32_ty.into(), i32_ty.into(), self.context.i64_type().into(), ptr_ty.into(), ptr_ty.into()], false);
