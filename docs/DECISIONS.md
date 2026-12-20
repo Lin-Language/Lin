@@ -726,8 +726,11 @@ a field read through a union argument 4.6 s to 0.8 s; a direct call with a write
   view, and converts.
 - The parameter itself, and the elements of arrays and the values of maps of it at any depth, are bounded
   (`{ "balance": Int32 }[]`, `{ String: { "balance": Int32 } }`, `{ "balance": Int32 }[][]`): the elements are the
-  caller's records, shared and returned with the caller's type, and a record that is not of the caller's element type
-  cannot be stored into them. The element must carry every declared field at the identical type. A nested inline
+  caller's records, shared and returned with the caller's type. Storing a record of the declared type into them is
+  judged per call: fine for a caller whose element type is exactly the declared record, an error for a wider one.
+  A function whose body does such a store (or reassigns a single record parameter, or returns a container mixing the
+  parameter with new records) is checked a second time with concrete declared types for its inline record parameters,
+  which is the pre-ADR behaviour (per-call judgement in `anon_safety`); only a failing body takes that path. The element must carry every declared field at the identical type. A nested inline
   record inside a parameter, and an array of inline records in a union or a field, keep the declared type; there a
   looser element is a copy, so a write through it (also from a callback such as `xs.for(x => ..)`) is a compile
   error rather than a lost write.
