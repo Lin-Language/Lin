@@ -3689,11 +3689,32 @@ impl<'ctx> Codegen<'ctx> {
                                 let push_fn = self.get_or_declare_fn(
                                     "lin_sealed_ptr_array_push",
                                     self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                                for e_temp in elements {
+                                let spread_fn = if !spreads.is_empty() {
+                                    Some(self.get_or_declare_fn(
+                                        "lin_sealed_ptr_array_spread_into",
+                                        void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false)))
+                                } else { None };
+                                let mut spread_idx = 0;
+                                let mut spread_here = |this: &mut Self, upto: usize, spread_idx: &mut usize| {
+                                    while *spread_idx < spreads.len() && spreads[*spread_idx].0 <= upto {
+                                        let (_, s_temp) = &spreads[*spread_idx];
+                                        if let Some(&sv) = temp_map.get(s_temp) {
+                                            let s_ty = func.temp_types.get(s_temp).cloned().unwrap_or(Type::Null);
+                                            let src = if Self::is_union_type(&s_ty) {
+                                                this.builder.call(this.rt.unbox_ptr, &[sv.into()], "ir_spread_unbox").try_as_basic_value().unwrap_basic()
+                                            } else { sv };
+                                            this.builder.call(spread_fn.unwrap(), &[arr_v.into(), src.into()], "");
+                                        }
+                                        *spread_idx += 1;
+                                    }
+                                };
+                                for (elem_idx, e_temp) in elements.iter().enumerate() {
+                                    spread_here(self, elem_idx, &mut spread_idx);
                                     if let Some(&ev) = temp_map.get(e_temp) {
                                         self.builder.call(push_fn, &[arr_v.into(), ev.into()], "");
                                     }
                                 }
+                                spread_here(self, usize::MAX, &mut spread_idx);
                                 arr_v
                             } else if Self::is_flat_scalar(elem_ty) {
                                 let suffix = Self::flat_suffix(elem_ty);

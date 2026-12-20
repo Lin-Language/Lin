@@ -2195,6 +2195,14 @@ unsafe fn append_sealed_boxed(dst: *mut LinArray, src: *const LinArray) {
     }
 }
 
+/// Append every element of `src` to `dst`, a pointer-backed sealed-record array built for an array literal
+/// with a spread. `src` stays alive and `dst` takes its own reference to each element.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_spread_into(dst: *mut LinArray, src: *const LinArray) {
+    if src.is_null() || dst.is_null() { return; }
+    copy_all_retaining(dst, src);
+}
+
 /// Append all elements of `src` into `dst` (a tagged array built by `lin_array_alloc`),
 /// handling both flat-scalar and tagged source arrays. For a flat source, scalars are widened
 /// to TaggedVal and retained; for a tagged source, each element's heap payload is retained.
@@ -2315,7 +2323,7 @@ unsafe fn copy_all_retaining(out: *mut LinArray, src: *const LinArray) {
         TAG_INT16   => lin_flat_array_concat_into_i16(out, src),
         TAG_UINT32  => lin_flat_array_concat_into_u32(out, src),
         TAG_UINT64  => lin_flat_array_concat_into_u64(out, src),
-        SEALED_PTR_ARRAY_TAG if (*out).elem_tag == SEALED_PTR_ARRAY_TAG => {
+        SEALED_PTR_ARRAY_TAG if (*out).elem_tag == SEALED_PTR_ARRAY_TAG && (*out).elem_named_desc == (*src).elem_named_desc => {
             let len = (*src).len as usize;
             let from = (*src).data as *const *mut u8;
             for i in 0..len {
