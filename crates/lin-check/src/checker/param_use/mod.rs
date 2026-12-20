@@ -18,10 +18,11 @@ mod signature;
 
 use super::local_mix::mixes_of;
 use super::Checker;
+use crate::compat::BoundReturn;
 use crate::types::Type;
 use lin_parse::ast::{ArrayElement, Expr, Param, Pattern, Stmt, TypeExpr};
-pub(in crate::checker) use scan::tail;
-use scan::{bound_names, each_returned, CallUse, Uses};
+pub(in crate::checker) use scan::{each_leaf, tail};
+use scan::{bound_names, call_parts, each_returned, CallUse, Uses};
 use signature::{ast_data_names, signature_accepts, Accepts};
 use std::collections::{HashMap, HashSet};
 
@@ -30,7 +31,7 @@ pub(crate) struct RecordPlan {
     /// The inline array and map parameters, by function start and index, that keep their declared type.
     pub(crate) declared: HashSet<(u32, usize)>,
     /// The functions, by the start of their span, whose declared record return is the type of the parameter at this index.
-    pub(crate) bound_returns: HashMap<u32, usize>,
+    pub(crate) bound_returns: HashMap<u32, BoundReturn>,
 }
 
 /// A function literal bound by `val` in the block being forward-declared.
@@ -78,7 +79,7 @@ impl Checker {
     /// record parameters, or an array of it, and whose body returns nothing but that parameter (an array
     /// literal, or a local one, holding only it; or the result of a function of the block that returns
     /// the argument it is given), with the index of that parameter.
-    fn bound_record_returns(&mut self, stmts: &[Stmt]) -> HashMap<u32, usize> {
+    fn bound_record_returns(&mut self, stmts: &[Stmt]) -> HashMap<u32, BoundReturn> {
         struct Candidate<'a> {
             name: &'a str,
             start: u32,
@@ -113,11 +114,32 @@ impl Checker {
                 .collect();
             cands.push(Candidate { name, start: span.start, body, array, ret, shadowed, params });
         }
-        let mut out: HashMap<u32, usize> = HashMap::new();
+        let mut out: HashMap<u32, BoundReturn> = HashMap::new();
         loop {
             let before = out.len();
             for c in &cands {
                 if out.contains_key(&c.start) {
+                    continue;
+                }
+                if !c.array {
+                    let sibling_fresh = std::cell::Cell::new(false);
+                    let handed = |e: &Expr| -> Option<Option<usize>> {
+                        let (Some(callee), args) = call_parts(e) else { return None };
+                        if c.shadowed.contains(callee) {
+                            return None;
+                        }
+                        if callee == c.name {
+                            return Some(None);
+                        }
+                        let sibling = cands.iter().find(|d| d.name == callee && !d.array && d.ret == c.ret).and_then(|d| out.get(&d.start))?;
+                        let handed = c.params.iter().find(|(_, pn)| sibling.params.iter().any(|k| matches!(args.get(*k), Some(Expr::Ident(n, _)) if n == pn)))?;
+                        sibling_fresh.set(sibling_fresh.get() || sibling.fresh);
+                        Some(Some(handed.0))
+                    };
+                    if let Some(mut bound) = record_leaf_params(c.body, &c.params, &handed) {
+                        bound.fresh |= sibling_fresh.get();
+                        out.insert(c.start, bound);
+                    }
                     continue;
                 }
                 for &(i, pname) in &c.params {
@@ -128,19 +150,20 @@ impl Checker {
                         let Expr::Ident(callee, _) = &**func else { return false };
                         !c.shadowed.contains(callee)
                             && cands.iter().any(|d| {
-                                d.name == callee && d.array == c.array && d.ret == c.ret && out.get(&d.start).is_some_and(|k| args.get(*k).is_some_and(|a| only_param(a)))
+                                d.name == callee
+                                    && d.array
+                                    && d.ret == c.ret
+                                    && out.get(&d.start).is_some_and(|ks| ks.params.iter().any(|k| args.get(*k).is_some_and(|a| only_param(a))))
                             })
                     };
                     let mut ok = true;
                     let mut any = false;
                     each_returned(c.body, true, &mut |v| {
                         any = true;
-                        ok &= (!c.array && only_param(v))
-                            || hands_back(v)
-                            || (c.array && (holds_only_param(v) || matches!(v, Expr::Ident(local, _) if local_holds_only(c.body, local, &holds_only_param))));
+                        ok &= hands_back(v) || holds_only_param(v) || matches!(v, Expr::Ident(local, _) if local_holds_only(c.body, local, &holds_only_param));
                     });
                     if ok && any {
-                        out.insert(c.start, i);
+                        out.insert(c.start, BoundReturn { params: vec![i], fresh: false });
                         break;
                     }
                 }
@@ -276,6 +299,60 @@ impl Checker {
             }
         }
     }
+}
+
+/// The inline record parameters (by index) that a record-returning function body may hand back: the
+/// parameter itself, a local, `if`, `match`, `??` or block that yields it, or the result of a sibling
+/// function that hands its argument back (`handed`), beside records the body builds itself. `None` when
+/// the body returns anything else, or never returns a parameter.
+fn record_leaf_params(body: &Expr, params: &[(usize, &str)], handed: &dyn Fn(&Expr) -> Option<Option<usize>>) -> Option<BoundReturn> {
+    fn leaves(e: &Expr) -> Vec<Expr> {
+        let mut out = Vec::new();
+        each_returned(e, true, &mut |v| out.push(v.clone()));
+        out
+    }
+    fn visit(body: &Expr, params: &[(usize, &str)], handed: &dyn Fn(&Expr) -> Option<Option<usize>>, v: &Expr, depth: u32, found: &mut BoundReturn) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        match v {
+            Expr::NullLit(..) => true,
+            Expr::Object(..) => {
+                found.fresh = true;
+                true
+            }
+            Expr::Coalesce { left, right, .. } => {
+                leaves(left).iter().chain(leaves(right).iter()).all(|x| visit(body, params, handed, x, depth + 1, found))
+            }
+            Expr::Ident(n, _) => {
+                if let Some((i, _)) = params.iter().find(|(_, pn)| pn == n) {
+                    if !found.params.contains(i) {
+                        found.params.push(*i);
+                    }
+                    return true;
+                }
+                let Expr::Block(stmts, tail_expr, ..) = body else { return false };
+                let Some(at) = stmts.iter().position(|s| matches!(s, Stmt::Val { pattern: Pattern::Ident(x, _), .. } | Stmt::Var { name: x, .. } if x == n)) else { return false };
+                let (Stmt::Val { value, .. } | Stmt::Var { value, .. }) = &stmts[at] else { return false };
+                let mut sources = vec![value.clone()];
+                sources.extend(mixes_of(n, &stmts[at + 1..], tail_expr));
+                sources.iter().flat_map(leaves).all(|x| visit(body, params, handed, &x, depth + 1, found))
+            }
+            _ => match handed(v) {
+                Some(Some(i)) => {
+                    if !found.params.contains(&i) {
+                        found.params.push(i);
+                    }
+                    true
+                }
+                Some(None) => true,
+                None => false,
+            },
+        }
+    }
+    let mut found = BoundReturn::default();
+    let ok = leaves(body).iter().all(|v| visit(body, params, handed, v, 0, &mut found));
+    (ok && !found.params.is_empty()).then_some(found)
 }
 
 /// True when `local` is a `val` of the body's own block whose array literal holds only the parameter

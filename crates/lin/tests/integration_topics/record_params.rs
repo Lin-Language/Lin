@@ -735,7 +735,7 @@ val m = mixed(c0, true)
 m["v"] = 7
 print("${c0["v"]}")
 "##;
-    assert_eq!(run(src), vec!["5 x", "6 x", "6 99", "6"]);
+    assert_eq!(run(src), vec!["5 x", "6 x", "6 99", "7"]);
 }
 
 #[test]
@@ -1138,4 +1138,153 @@ val b: Base[] = [{ "v": 1 }]
     let wide = run_expect_err(&format!("{head}val c: Acc = {{ \"v\": 2, \"id\": 5 }}\nvia(b, c)\n"));
     assert!(wide.contains("`c` is a Acc, but 'via' stores its `q` parameter with 'push'"), "{wide}");
     assert_no_internal_names(&wide);
+}
+
+#[test]
+fn test_inline_param_declared_record_return_joining_the_parameter_with_a_record_of_its_own_gives_the_callers_record() {
+    let r = r#"{ "balance": Int32 }"#;
+    let shapes: Vec<(&str, String, bool, &str)> = vec![
+        ("if/else", format!("(p: {r}, c: Boolean): {r} => if c then p else {{ \"balance\": 5 }}"), false, "9 2 9 7"),
+        ("else/if", format!("(p: {r}, c: Boolean): {r} => if c then {{ \"balance\": 5 }} else p"), false, "7 2 9 7"),
+        ("match", format!("(p: {r}, c: Boolean): {r} =>\n  return match c\n    is true => p\n    else => {{ \"balance\": 5 }}"), false, "9 2 9 7"),
+        ("nested if", format!("(p: {r}, c: Boolean): {r} => if c then (if p[\"balance\"] > 100 then {{ \"balance\": 6 }} else p) else {{ \"balance\": 5 }}"), false, "9 2 9 7"),
+        ("early return", format!("(p: {r}, c: Boolean): {r} =>\n  if c then return p\n  return {{ \"balance\": 5 }}"), false, "9 2 9 7"),
+        ("two parameters", format!("(p: {r}, q: {r}, c: Boolean): {r} => if c then p else q"), true, "9 7 9 7"),
+        ("two parameters and a record", format!("(p: {r}, q: {r}, c: Boolean): {r} => if c then p else (if p[\"balance\"] > 100 then q else {{ \"balance\": 5 }})"), true, "9 2 9 7"),
+        ("val", format!("(p: {r}, c: Boolean): {r} =>\n  val u = if c then p else {{ \"balance\": 5 }}\n  return u"), false, "9 2 9 7"),
+        ("alias", format!("(p: {r}, c: Boolean): {r} =>\n  val u = p\n  return if c then u else {{ \"balance\": 5 }}"), false, "9 2 9 7"),
+        ("var", format!("(p: {r}, c: Boolean): {r} =>\n  var cur = {{ \"balance\": 5 }}\n  if c then cur = p\n  return cur"), false, "9 2 9 7"),
+        ("coalesce", format!("(p: {r}, c: Boolean): {r} =>\n  val n = if c then p else null\n  return n ?? {{ \"balance\": 5 }}"), false, "9 2 9 7"),
+    ];
+    for (name, f, two, want) in shapes {
+        let args = |c: &str| if two { format!("a, b, {c}") } else { format!("a, {c}") };
+        let body = format!(
+            "val f = {f}\nval a: {{R}} = {{lit}}\nval b: {{R}} = {{lit2}}\nval r1 = f({})\nr1[\"balance\"] = 9\nval r2 = f({})\nr2[\"balance\"] = 7\nprint(\"${{a[\"balance\"]}} ${{b[\"balance\"]}} ${{r1[\"balance\"]}} ${{r2[\"balance\"]}}\")\n",
+            args("true"),
+            args("false")
+        );
+        let (exact, wide) = both_callers(&body);
+        assert_eq!(exact, vec![want.to_string()], "{name}, exact caller");
+        assert_eq!(wide, vec![want.to_string()], "{name}, wider caller");
+    }
+}
+
+#[test]
+fn test_inline_param_declared_record_return_joined_through_siblings_recursion_and_dot_calls() {
+    let (exact, wide) = both_callers(
+        r##"val f = (p: { "balance": Int32 }, c: Boolean): { "balance": Int32 } => if c then p else { "balance": 5 }
+val g = (p: { "balance": Int32 }): { "balance": Int32 } => f(p, true)
+val h = (p: { "balance": Int32 }): { "balance": Int32 } => p.g()
+val rec = (p: { "balance": Int32 }, n: Int32): { "balance": Int32 } => if n == 0 then p else rec(p, n - 1)
+val a: {R} = {lit}
+val r = h(a)
+r["balance"] = 9
+print("${a["balance"]}")
+val s = a.f(true)
+s["balance"] = 10
+print("${a["balance"]}")
+val t = rec(a, 3)
+t["balance"] = 11
+print("${a["balance"]}")
+val u = a.g()
+u["balance"] = 12
+print("${a["balance"]}")
+"##,
+    );
+    assert_eq!(exact, vec!["9", "10", "11", "12"]);
+    assert_eq!(wide, vec!["9", "10", "11", "12"]);
+}
+
+#[test]
+fn test_inline_param_array_and_map_literal_arguments_take_their_element_type_from_existing_records() {
+    let (exact, wide) = both_callers(
+        r##"val bump = (xs: { "balance": Int32 }[]): Null =>
+  xs.for(x => x["balance"] = 20)
+  return null
+val bumpMap = (m: { String: { "balance": Int32 } }): Null =>
+  m["k"]["balance"] = 30
+  return null
+val top = (xs: { "balance": Int32 }[]) => xs[0]
+val a: {R} = {lit}
+val b: {R} = {lit2}
+bump([a, b])
+print("${a["balance"]} ${b["balance"]}")
+val c: {R} = {lit}
+bump([c, { "balance": 5 }])
+print("${c["balance"]}")
+val d: {R} = {lit}
+bumpMap({ "k": d })
+print("${d["balance"]}")
+val e: {R} = {lit}
+val es = [e]
+bump(es)
+print("${e["balance"]}")
+val f: {R} = {lit}
+bump([...[f], f])
+print("${f["balance"]}")
+val g: {R} = {lit}
+val first = top([g])
+first["balance"] = 40
+print("${g["balance"]}")
+bump([{ "balance": 7 }])
+"##,
+    );
+    assert_eq!(exact, vec!["20 20", "20", "30", "20", "20", "40"]);
+    assert_eq!(wide, vec!["20 20", "20", "30", "20", "20", "40"]);
+}
+
+#[test]
+fn test_inline_param_literal_records_inside_a_literal_argument_keep_the_declared_field_types() {
+    let out = run(r##"import { print } from "std/io"
+type Acc = { "n": Int64, "owner": String }
+val a: Acc = { "n": 1, "owner": "Ann" }
+val first = (xs: { "n": Int64 }[]): Int64 => xs[0]["n"]
+val total = (xs: { "n": Int64 }[]): Int64 => xs[0]["n"] + xs[1]["n"]
+print("${first([{ "n": -44 }])} ${total([a, { "n": -44 }])}")
+"##);
+    assert_eq!(out, vec!["-44 -43"]);
+}
+
+#[test]
+fn test_inline_param_a_record_holding_the_parameter_that_is_later_given_a_record_of_its_own_shares_the_callers_record() {
+    let (exact, wide) = both_callers(
+        r##"val f = (p: { "balance": Int32 }, c: Boolean): Int32 =>
+  val box = { "n": 1, "r": p }
+  if c then box["r"] = { "balance": 2 }
+  box["r"]["balance"] = 50
+  return box["n"]
+val g = (p: { "balance": Int32 }): Null =>
+  val box = { "r": p }
+  box["r"] = { "balance": 2 }
+  return null
+val a: {R} = {lit}
+f(a, false)
+print("${a["balance"]}")
+val b: {R} = {lit}
+f(b, true)
+print("${b["balance"]}")
+val c: {R} = {lit}
+g(c)
+g({ "balance": 1 })
+print("${c["balance"]}")
+"##,
+    );
+    assert_eq!(exact, vec!["50", "1", "1"]);
+    assert_eq!(wide, vec!["50", "1", "1"]);
+}
+
+#[test]
+fn test_inline_param_a_mismatch_between_two_records_of_the_same_shape_does_not_print_the_type_twice() {
+    let err = run_expect_err(
+        r##"import { print } from "std/io"
+val f = (p: { "balance": Int32 }): Null =>
+  val h = { "r": { "x": p } }
+  h["r"]["x"] = { "balance": 3 }
+  return null
+f({ "balance": 1 })
+"##,
+    );
+    assert!(!err.contains("Expected type"), "{err}");
+    assert!(err.contains("inline record parameter"), "{err}");
+    assert_no_internal_names(&err);
 }

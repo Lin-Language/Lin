@@ -224,7 +224,7 @@ pub struct Checker {
     pub(crate) alias_written: bool,
     /// The functions, by the start of their span, whose declared record return type is the type of
     /// the hidden record parameter at this index (the body returns only that parameter).
-    bound_returns: std::collections::HashMap<u32, usize>,
+    bound_returns: std::collections::HashMap<u32, crate::compat::BoundReturn>,
     /// This module's identity tag (hash of its source). Every `type` declaration it makes gets the
     /// module-qualified id `Name@<tag>`, which is what `Type::Named` cycle references carry
     /// (simplification stage 3). Empty for tag-less checkers (unit tests, the LSP): ids are then
@@ -1252,10 +1252,29 @@ impl Checker {
         }
     }
 
+    /// A mismatch whose two types print the same (one side is an inline record parameter's own type, which
+    /// prints as the record it is bounded by) says what the difference is instead of repeating the type.
+    fn same_type_twice(message: &str) -> Option<String> {
+        let first = message.lines().next()?;
+        let (a, b) = match (first.strip_prefix("Expected type "), first.strip_prefix("Function body has type ")) {
+            (Some(rest), _) => rest.split_once(", got ").map(|(e, g)| (g, e))?,
+            (_, Some(rest)) => rest.split_once(", declared return type is ")?,
+            _ => return None,
+        };
+        (a == b).then(|| {
+            format!(
+                "a value of type {a} cannot be used here: the position holds the record the caller passed in for an inline record parameter, which may have fields beyond {a}, and a record of exactly {a} is not that record"
+            )
+        })
+    }
+
     /// Attach `rigid_type_param_help` to a mismatch diagnostic of `value` into `target` when it
     /// applies, and show rigid type parameters by their source names rather than `?T` ids.
     pub(crate) fn with_rigid_type_param_help(&self, mut diag: Diagnostic, value: &Type, target: &Type) -> Diagnostic {
         diag.message = crate::compat::name_rigid_type_params(&diag.message);
+        if let Some(rewritten) = Self::same_type_twice(&diag.message) {
+            diag.message = rewritten;
+        }
         if let Some(b) = crate::compat::record_bound_of(target) {
             return diag.with_help(format!(
                 "this is the record the caller passed in, which may have fields beyond {b}; a different record cannot be put in its place. Copy the fields you need into a new record, or annotate the variable with a record type to take a copy"
@@ -1467,7 +1486,7 @@ impl Checker {
     /// hoisting of inner function literals within a closure or function body.
     pub(crate) fn forward_declare_functions_in(&mut self, stmts: &[lin_parse::ast::Stmt]) {
         let plan = self.plan_record_params(stmts);
-        self.bound_returns.extend(plan.bound_returns.iter().map(|(k, v)| (*k, *v)));
+        self.bound_returns.extend(plan.bound_returns.iter().map(|(k, v)| (*k, v.clone())));
         for stmt in stmts {
             if let Stmt::Val { pattern, value, type_ann, .. } = stmt {
                 if let Expr::Function { type_params, params, return_type, span: fn_span, .. } = value {
@@ -1532,7 +1551,7 @@ impl Checker {
                                 self.resolve_type_with_number_in(t, &env_for_resolve)
                                     .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
                                 &param_types,
-                                plan.bound_returns.get(&fn_span.start).copied(),
+                                plan.bound_returns.get(&fn_span.start),
                             ),
                             _ => Type::TypeVar(self.env.next_slot() as u32),
                         };

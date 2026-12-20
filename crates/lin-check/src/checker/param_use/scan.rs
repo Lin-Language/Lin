@@ -314,6 +314,11 @@ pub(super) fn bound_names(e: &Expr, out: &mut HashSet<String>) {
     for_each_child(e, &mut |c| bound_names(c, out));
 }
 
+/// The values `e` can evaluate to: `e` itself, or the branches of an `if`, `match` or block it is.
+pub(in crate::checker) fn each_leaf(e: &Expr, out: &mut Vec<Expr>) {
+    each_returned(e, true, &mut |v| out.push(v.clone()));
+}
+
 /// Calls `f` with every value a function body can return: its tail values and the operands of its
 /// `return`s.
 pub(super) fn each_returned(e: &Expr, in_tail: bool, f: &mut dyn FnMut(&Expr)) {

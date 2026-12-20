@@ -1712,11 +1712,22 @@ fn same_fields(a: &Type, b: &Type) -> bool {
     matches!((a, b), (Type::Object { fields: x, .. }, Type::Object { fields: y, .. }) if x == y)
 }
 
+/// The inline record parameters a function with a declared record return type may hand back, by index,
+/// and whether it also returns records it builds itself.
+#[derive(Clone, Debug, Default)]
+pub struct BoundReturn {
+    pub params: Vec<usize>,
+    pub fresh: bool,
+}
+
 /// A declared return type that is exactly the record a hidden parameter is bounded by (`(a: {..}): {..} => a`),
 /// or an array or map of it (`(xs: {..}[]): {..}[] => xs`), is that parameter's type, so the result keeps the
-/// caller's type. `bound` is the index of the bare record parameter the body returns (or an array of), which is
-/// what lets a record parameter bind a record return or an array of records return.
-pub fn hidden_return(ret: Type, params: &[Type], bound: Option<usize>) -> Type {
+/// caller's type. `bound` holds the indexes of the bare record parameters the body may return (or an array of
+/// one), which is what lets record parameters bind a record return or an array of records return; several
+/// parameters give the union of their types.
+pub fn hidden_return(ret: Type, params: &[Type], bound: Option<&BoundReturn>) -> Type {
+    let fresh = bound.is_some_and(|b| b.fresh);
+    let bound: &[usize] = bound.map_or(&[], |b| b.params.as_slice());
     match &ret {
         Type::Array(e) => {
             for p in params {
@@ -1724,7 +1735,7 @@ pub fn hidden_return(ret: Type, params: &[Type], bound: Option<usize>) -> Type {
                     return p.clone();
                 }
             }
-            if let (Some(p @ Type::TypeVar(_)), Type::Object { .. }) = (bound.and_then(|i| params.get(i)), &**e) {
+            if let (Some(p @ Type::TypeVar(_)), Type::Object { .. }) = (bound.first().and_then(|i| params.get(*i)), &**e) {
                 if hidden_view(p).as_ref().is_some_and(|v| same_fields(v, e)) {
                     return Type::Array(Box::new(p.clone()));
                 }
@@ -1738,10 +1749,18 @@ pub fn hidden_return(ret: Type, params: &[Type], bound: Option<usize>) -> Type {
             }
         }
         Type::Object { .. } => {
-            if let Some(p @ Type::TypeVar(_)) = bound.and_then(|i| params.get(i)) {
-                if hidden_view(p).as_ref().is_some_and(|v| same_fields(v, &ret)) {
-                    return p.clone();
+            let bound_params: Vec<Type> = bound
+                .iter()
+                .filter_map(|i| params.get(*i))
+                .filter(|p| matches!(p, Type::TypeVar(_)) && hidden_view(p).as_ref().is_some_and(|v| same_fields(v, &ret)))
+                .cloned()
+                .collect();
+            if !bound_params.is_empty() {
+                let mut members = bound_params;
+                if fresh {
+                    members.push(ret.clone());
                 }
+                return Type::flatten_union(members);
             }
         }
         _ => {}
