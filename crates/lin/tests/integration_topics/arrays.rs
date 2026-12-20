@@ -4708,38 +4708,6 @@ print(toString(length(a)))
     assert_eq!(run(src), vec!["5050", "101"]);
 }
 
-fn nullable_read_prog(elem: &str, a: &str, b: &str, use_expr: &str) -> String {
-    format!(
-        "import {{ print }} from \"std/io\"\n\
-         val f = (xs: ({elem} | Null)[], j: Int32): String =>\n  \
-           if xs[j] != null then return \"${{{use_expr}}}\"\n  \
-           return \"N\"\n\
-         print(f([null, {a}], 1))\nprint(f([{b}, null], 0))\nprint(f([{b}, null], 1))\n"
-    )
-}
-
-#[test]
-fn test_narrowed_read_of_nullable_numeric_array_element_reads_the_value() {
-    let cases: &[(&str, &str, &str, &str, [&str; 3])] = &[
-        ("Int32", "7", "5", "xs[j] + 1", ["8", "6", "N"]),
-        ("Int64", "7", "5", "xs[j] + 1", ["8", "6", "N"]),
-        ("Int8", "7", "5", "xs[j] + 1", ["8", "6", "N"]),
-        ("Int16", "7", "5", "xs[j] + 1", ["8", "6", "N"]),
-        ("UInt8", "7", "5", "xs[j] + 1", ["8", "6", "N"]),
-        ("UInt16", "7", "5", "xs[j] + 1", ["8", "6", "N"]),
-        ("UInt32", "7", "5", "xs[j] + 1", ["8", "6", "N"]),
-        ("UInt64", "7", "5", "xs[j] + 1", ["8", "6", "N"]),
-        ("Float64", "2.5", "1.5", "xs[j] * 2.0", ["5.0", "3.0", "N"]),
-        ("Float32", "2.5", "1.5", "xs[j] * 2.0", ["5.0", "3.0", "N"]),
-        ("Boolean", "true", "false", "xs[j]", ["true", "false", "N"]),
-        ("1 | 2 | 3", "2", "3", "xs[j] + 1", ["3", "4", "N"]),
-        ("\"a\" | \"b\"", "\"b\"", "\"a\"", "xs[j]", ["b", "a", "N"]),
-        ("Int32 | String", "7", "\"s\"", "xs[j]", ["7", "s", "N"]),
-    ];
-    for (elem, a, b, use_expr, want) in cases {
-        let out = run(&nullable_read_prog(elem, a, b, use_expr));
-        assert_eq!(out, *want, "element type {elem}");
-
 // #1021: an array passed where a looser element type is expected shares its storage, so a write
 // through the looser type would put a value of the wrong type into the caller's array. A function
 // that only reads the array keeps accepting it.
@@ -4759,69 +4727,6 @@ fn assert_view_refused(body: &str, needles: &[&str]) {
 }
 
 #[test]
-fn test_narrowed_read_of_nullable_array_element_by_each_narrowing_form() {
-    let out = run(r#"import { print } from "std/io"
-val eqElse = (xs: (Int32 | Null)[], j: Int32): Int32 =>
-  if xs[j] == null then return -1 else return xs[j] * 2
-val early = (xs: (Float64 | Null)[], j: Int32): Float64 =>
-  if xs[j] == null then return -1.0
-  return xs[j] * 2.0
-val both = (xs: (Int64 | Null)[], j: Int32): Boolean =>
-  return xs[j] != null && xs[j] > 4
-val either = (xs: (Int64 | Null)[], j: Int32): Boolean =>
-  return xs[j] == null || xs[j] > 4
-val asExpr = (xs: (Int32 | Null)[], j: Int32): Int32 =>
-  return if xs[j] != null then xs[j] + 100 else 0
-print("${eqElse([null, 7], 1)} ${eqElse([5], 0)} ${eqElse([null], 0)}")
-print("${early([null, 2.5], 1)} ${early([null], 0)}")
-print("${both([null, 7], 1)} ${both([3], 0)} ${both([null], 0)}")
-print("${either([null, 7], 1)} ${either([3], 0)} ${either([null], 0)}")
-print("${asExpr([null, 7], 1)} ${asExpr([null], 0)}")
-"#);
-    assert_eq!(out, ["14 10 -1", "5.0 -1.0", "true false false", "true false true", "107 0"]);
-}
-
-#[test]
-fn test_narrowed_read_of_nullable_element_in_nested_container_reads_the_value() {
-    let out = run(r#"import { print } from "std/io"
-type R = { "xs": (Int32 | Null)[] }
-val nested = (xs: (Float64 | Null)[][], i: Int32, j: Int32): Float64 =>
-  if xs[i][j] != null then return xs[i][j] + 1.0
-  return 0.0
-val inRecord = (q: R, j: Int32): Int32 =>
-  if q["xs"][j] != null then return q["xs"][j] + 1
-  return 0
-val inMap = (m: { String: Int64 | Null }, k: String, j: Int32): Int64 =>
-  if m[k] != null then return m[k] + j
-  return 0
-val viaGeneric = <T>(xs: (T | Null)[], j: Int32, d: T): T =>
-  if xs[j] != null then return xs[j]
-  return d
-val inlineRec = (p: { "xs": (Int32 | Null)[] }, j: Int32): Int32 =>
-  if p["xs"][j] != null then return p["xs"][j] + 1
-  return 0
-print("${nested([[null, 2.5], [3.5]], 0, 1)} ${nested([[null, 2.5], [3.5]], 1, 0)}")
-print("${inRecord({ "xs": [null, 7] }, 1)} ${inRecord({ "xs": [null, 7] }, 0)}")
-print("${inMap({ "a": 7 }, "a", 1)} ${inMap({ "a": null }, "a", 0)}")
-print("${viaGeneric([null, 7], 1, 0)} ${viaGeneric([null, 2.5], 1, 0.0)} ${viaGeneric([null, 4], 0, 9)}")
-print("${inlineRec({ "xs": [null, 7] }, 1)}")
-"#);
-    assert_eq!(out, ["3.5 4.5", "8 0", "8 0", "7 2.5 9", "8"]);
-}
-
-#[test]
-fn test_narrowed_read_of_nullable_element_in_callbacks_reads_the_value() {
-    let out = run(r#"import { print } from "std/io"
-import { for, map, reduce, range } from "std/iter"
-val xs: (Int32 | Null)[] = [3, null, 5]
-val fs: (Float64 | Null)[] = [3.5, null, 5.25]
-xs.for(x => if x != null then print("${x + 1}"))
-print("${range(0, 3).reduce(0, (a, i) => if xs[i] != null then a + xs[i] else a)}")
-print("${range(0, 3).reduce(0.0, (a, i) => if fs[i] != null then a + fs[i] else a)}")
-range(0, 3).for(i => if xs[i] != null then print("${xs[i] * 2}"))
-"#);
-    assert_eq!(out, ["4", "6", "8", "8.75", "6", "10"]);
-
 fn test_view_push_through_looser_parameter_is_refused() {
     assert_view_refused(
         "val add = (xs: (Int32 | String)[]): Null => push(xs, 42)\nval names: String[] = [\"Ann\"]\nadd(names)\nprint(length(names[1]))\n",
@@ -5033,4 +4938,103 @@ fn test_view_passed_to_a_library_function_that_keeps_it_is_refused() {
         "import { shared } from \"std/async\"\nval keep = (xs: (Int32 | String)[]) => shared(xs)\nval names: String[] = [\"a\"]\nkeep(names)\n",
         &["`names` is a String[]"],
     );
+}
+
+fn nullable_read_prog(elem: &str, a: &str, b: &str, use_expr: &str) -> String {
+    format!(
+        "import {{ print }} from \"std/io\"\n\
+         val f = (xs: ({elem} | Null)[], j: Int32): String =>\n  \
+           if xs[j] != null then return \"${{{use_expr}}}\"\n  \
+           return \"N\"\n\
+         print(f([null, {a}], 1))\nprint(f([{b}, null], 0))\nprint(f([{b}, null], 1))\n"
+    )
+}
+
+#[test]
+fn test_narrowed_read_of_nullable_numeric_array_element_reads_the_value() {
+    let cases: &[(&str, &str, &str, &str, [&str; 3])] = &[
+        ("Int32", "7", "5", "xs[j] + 1", ["8", "6", "N"]),
+        ("Int64", "7", "5", "xs[j] + 1", ["8", "6", "N"]),
+        ("Int8", "7", "5", "xs[j] + 1", ["8", "6", "N"]),
+        ("Int16", "7", "5", "xs[j] + 1", ["8", "6", "N"]),
+        ("UInt8", "7", "5", "xs[j] + 1", ["8", "6", "N"]),
+        ("UInt16", "7", "5", "xs[j] + 1", ["8", "6", "N"]),
+        ("UInt32", "7", "5", "xs[j] + 1", ["8", "6", "N"]),
+        ("UInt64", "7", "5", "xs[j] + 1", ["8", "6", "N"]),
+        ("Float64", "2.5", "1.5", "xs[j] * 2.0", ["5.0", "3.0", "N"]),
+        ("Float32", "2.5", "1.5", "xs[j] * 2.0", ["5.0", "3.0", "N"]),
+        ("Boolean", "true", "false", "xs[j]", ["true", "false", "N"]),
+        ("1 | 2 | 3", "2", "3", "xs[j] + 1", ["3", "4", "N"]),
+        ("\"a\" | \"b\"", "\"b\"", "\"a\"", "xs[j]", ["b", "a", "N"]),
+        ("Int32 | String", "7", "\"s\"", "xs[j]", ["7", "s", "N"]),
+    ];
+    for (elem, a, b, use_expr, want) in cases {
+        let out = run(&nullable_read_prog(elem, a, b, use_expr));
+        assert_eq!(out, *want, "element type {elem}");
+    }
+}
+
+#[test]
+fn test_narrowed_read_of_nullable_array_element_by_each_narrowing_form() {
+    let out = run(r#"import { print } from "std/io"
+val eqElse = (xs: (Int32 | Null)[], j: Int32): Int32 =>
+  if xs[j] == null then return -1 else return xs[j] * 2
+val early = (xs: (Float64 | Null)[], j: Int32): Float64 =>
+  if xs[j] == null then return -1.0
+  return xs[j] * 2.0
+val both = (xs: (Int64 | Null)[], j: Int32): Boolean =>
+  return xs[j] != null && xs[j] > 4
+val either = (xs: (Int64 | Null)[], j: Int32): Boolean =>
+  return xs[j] == null || xs[j] > 4
+val asExpr = (xs: (Int32 | Null)[], j: Int32): Int32 =>
+  return if xs[j] != null then xs[j] + 100 else 0
+print("${eqElse([null, 7], 1)} ${eqElse([5], 0)} ${eqElse([null], 0)}")
+print("${early([null, 2.5], 1)} ${early([null], 0)}")
+print("${both([null, 7], 1)} ${both([3], 0)} ${both([null], 0)}")
+print("${either([null, 7], 1)} ${either([3], 0)} ${either([null], 0)}")
+print("${asExpr([null, 7], 1)} ${asExpr([null], 0)}")
+"#);
+    assert_eq!(out, ["14 10 -1", "5.0 -1.0", "true false false", "true false true", "107 0"]);
+}
+
+#[test]
+fn test_narrowed_read_of_nullable_element_in_nested_container_reads_the_value() {
+    let out = run(r#"import { print } from "std/io"
+type R = { "xs": (Int32 | Null)[] }
+val nested = (xs: (Float64 | Null)[][], i: Int32, j: Int32): Float64 =>
+  if xs[i][j] != null then return xs[i][j] + 1.0
+  return 0.0
+val inRecord = (q: R, j: Int32): Int32 =>
+  if q["xs"][j] != null then return q["xs"][j] + 1
+  return 0
+val inMap = (m: { String: Int64 | Null }, k: String, j: Int32): Int64 =>
+  if m[k] != null then return m[k] + j
+  return 0
+val viaGeneric = <T>(xs: (T | Null)[], j: Int32, d: T): T =>
+  if xs[j] != null then return xs[j]
+  return d
+val inlineRec = (p: { "xs": (Int32 | Null)[] }, j: Int32): Int32 =>
+  if p["xs"][j] != null then return p["xs"][j] + 1
+  return 0
+print("${nested([[null, 2.5], [3.5]], 0, 1)} ${nested([[null, 2.5], [3.5]], 1, 0)}")
+print("${inRecord({ "xs": [null, 7] }, 1)} ${inRecord({ "xs": [null, 7] }, 0)}")
+print("${inMap({ "a": 7 }, "a", 1)} ${inMap({ "a": null }, "a", 0)}")
+print("${viaGeneric([null, 7], 1, 0)} ${viaGeneric([null, 2.5], 1, 0.0)} ${viaGeneric([null, 4], 0, 9)}")
+print("${inlineRec({ "xs": [null, 7] }, 1)}")
+"#);
+    assert_eq!(out, ["3.5 4.5", "8 0", "8 0", "7 2.5 9", "8"]);
+}
+
+#[test]
+fn test_narrowed_read_of_nullable_element_in_callbacks_reads_the_value() {
+    let out = run(r#"import { print } from "std/io"
+import { for, map, reduce, range } from "std/iter"
+val xs: (Int32 | Null)[] = [3, null, 5]
+val fs: (Float64 | Null)[] = [3.5, null, 5.25]
+xs.for(x => if x != null then print("${x + 1}"))
+print("${range(0, 3).reduce(0, (a, i) => if xs[i] != null then a + xs[i] else a)}")
+print("${range(0, 3).reduce(0.0, (a, i) => if fs[i] != null then a + fs[i] else a)}")
+range(0, 3).for(i => if xs[i] != null then print("${xs[i] * 2}"))
+"#);
+    assert_eq!(out, ["4", "6", "8", "8.75", "6", "10"]);
 }
