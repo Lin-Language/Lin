@@ -9516,3 +9516,49 @@ fn test_inline_record_parameter_with_looser_array_field() {
     let read = format!("{hdr}val s: {{ \"xs\": String[] }} = {{ \"xs\": [\"a\"] }}\nval f = (o: {{ \"xs\": (Int32 | String)[] }}): Int32 => length(o[\"xs\"])\nprint(f(s))\n");
     assert_eq!(run(&read), vec!["1"]);
 }
+
+#[test]
+fn test_union_of_records_with_a_literal_branch_shares_the_other_record() {
+    let src = r##"import { print } from "std/io"
+type Base = { "balance": Int32 }
+type Acc = { "balance": Int32, "owner": String }
+val a: Acc = { "balance": 1, "owner": "o" }
+val pick = (c: Boolean): Acc | Base => if c then a else { "balance": 2 }
+val r = pick(true)
+r["balance"] = 9
+print("1 ${a["balance"]}")
+val d: Acc | Base = if true then a else { "balance": 3 }
+d["balance"] = 10
+print("2 ${a["balance"]}")
+val take = (x: Acc | Base): Null =>
+  x["balance"] = 11
+  return null
+take(if true then a else { "balance": 4 })
+print("3 ${a["balance"]}")
+val holder: { "v": Acc | Base } = { "v": if true then a else { "balance": 5 } }
+holder["v"]["balance"] = 12
+print("4 ${a["balance"]}")
+val arr: (Acc | Base)[] = [if true then a else { "balance": 6 }]
+arr[0]["balance"] = 13
+print("5 ${a["balance"]}")
+val m = (c: Boolean): Acc | Base =>
+  match c
+    is true => a
+    else => { "balance": 7 }
+val q = m(true)
+q["balance"] = 14
+print("6 ${a["balance"]}")
+val fresh = pick(false)
+fresh["balance"] = 99
+print("7 ${a["balance"]} ${fresh["balance"]}")
+val literalFirst = (c: Boolean): Acc | Base => if c then { "balance": 5 } else a
+val s = literalFirst(false)
+s["balance"] = 15
+print("8 ${a["balance"]}")
+val nullable = (c: Boolean): Acc | Base | Null => if c then a else { "balance": 8 }
+val t = nullable(true)
+if t is Null then print("null") else t["balance"] = 16
+print("9 ${a["balance"]}")
+"##;
+    assert_eq!(run(src), vec!["1 9", "2 10", "3 11", "4 12", "5 13", "6 14", "7 14 99", "8 15", "9 16"]);
+}

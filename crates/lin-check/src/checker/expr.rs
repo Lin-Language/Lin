@@ -3912,11 +3912,8 @@ impl Checker {
                         }
                     }
                     if structural_candidates.len() == 1 {
-                        let (vf, _sealed) = structural_candidates[0];
-                        // Union literals are stored as TAG_MAP (boxed) by the consumer — pass
-                        // sealed=false to avoid a producer/consumer repr mismatch (see gate B in
-                        // check_object_fields). Mirrors the discriminant path above.
-                        return Ok(Some(self.check_object_fields(fields, vf, false, span)?));
+                        let (vf, sealed) = structural_candidates[0];
+                        return Ok(Some(self.check_object_fields(fields, vf, *sealed, span)?));
                     }
                     return Ok(None);
                 }

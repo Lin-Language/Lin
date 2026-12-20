@@ -939,7 +939,10 @@ a copy and the write would not reach the caller. These are compile errors with t
 
 A join of the parameter with a fresh record (`if c then a else { "balance": 0 }`, `[a, { "balance": 0 }]`) is
 an ordinary union of records. It may be returned, stored and written through: a write reaches the caller's record
-when the value is the parameter, and the fresh record otherwise. Returning, storing or passing on the whole
+when the value is the parameter, and the fresh record otherwise. The same holds when the join is checked against a
+declared union of records (`(c: Boolean): Acc | Base => if c then a else { "balance": 0 }`), a `val`, argument,
+field, array element or `match` arm of that type: a record literal there is built as the union member it matches,
+and a record that is already a member of the union is shared, never copied. Returning, storing or passing on the whole
 parameter at the caller's type (`(a: {...}) => a`) shares it; only a flow into a slot of the declared type is a
 view and converts.
 
