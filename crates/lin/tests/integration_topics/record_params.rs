@@ -456,8 +456,11 @@ import { push } from "std/array"
 type H = { "items": String[], "n": Int32 }
 val h: H = { "items": ["a"], "n": 1 }
 "##;
-    let read = format!("{head}val f = (a: {{ \"items\": (Int32 | String)[] }}) => a[\"items\"]\nprint(\"${{f(h)}} ${{h}}\")\n");
-    assert_eq!(run(&read), vec![r#"["a"] {"items": ["a"], "n": 1}"#]);
+    let read = format!("{head}import {{ length }} from \"std/array\"\nval f = (a: {{ \"items\": (Int32 | String)[] }}) => length(a[\"items\"])\nprint(\"${{f(h)}} ${{h}}\")\n");
+    assert_eq!(run(&read), vec![r#"1 {"items": ["a"], "n": 1}"#]);
+    let returned = format!("{head}val f = (a: {{ \"items\": (Int32 | String)[] }}) => a[\"items\"]\nval r = f(h)\npush(r, 5)\nprint(\"${{h}}\")\n");
+    let err = run_expect_err(&returned);
+    assert!(err.contains("returns or stores `a[\"items\"]`"), "{err}");
     let push_it = format!("{head}val f = (a: {{ \"items\": (Int32 | String)[] }}) =>\n  push(a[\"items\"], 5)\n  return 0\nf(h)\nprint(\"${{h}}\")\n");
     let err = run_expect_err(&push_it);
     assert!(err.contains("passes a[\"items\"] to 'push'"), "{err}");

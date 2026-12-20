@@ -1597,7 +1597,7 @@ pub fn record_param_instance(id: u32, cand: &Type, env: Option<&TypeEnv>) -> Opt
         _ => cand.clone(),
     };
     let same = |a: &Type, b: &Type| format!("{:?}", a.erase_lambda_sets()) == format!("{:?}", b.erase_lambda_sets());
-    let fits = |u: &Type, t: &Type| same(u, t) || is_compatible_env(u, t, env, false, &mut 0);
+    let fits = |u: &Type, t: &Type| same(u, t) || with_view_allowance(ViewAllowance::Nested, || is_compatible_env(u, t, env, false, &mut 0));
     let ok = match &expanded {
         Type::Object { fields: af, sealed: true, .. } => bf.iter().all(|(k, t)| af.get(k).is_some_and(|u| fits(u, t))),
         Type::Union(ms) => ms.iter().all(|m| matches!(m, Type::Object { fields: af, .. } if bf.iter().all(|(k, t)| af.get(k).is_some_and(|u| fits(u, t))))),

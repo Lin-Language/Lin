@@ -749,7 +749,25 @@ fn judge_share_layouts(
     };
     match judge(params, body, &layouts, &classify, &anon_fn, &|_, _, _| None) {
         Verdict::Share => Some(layouts),
-        Verdict::Copy => Some(Vec::new()),
+        Verdict::Copy => {
+            if let Some((name, field, declared, caller)) = layouts.iter().find_map(|(i, caller)| {
+                let p = params.get(*i)?;
+                looser_container_field(&p.ty, caller).map(|(f, d, c)| (p.name.clone(), f, d, c))
+            }) {
+                state.diagnostics.push(
+                    Diagnostic::error(
+                        span,
+                        format!(
+                            "'{}' returns or stores `{}{}` as {}, but this call passes a record whose field is {}",
+                            fname, name, field, declared, caller
+                        ),
+                    )
+                    .with_help("the result would be a view of the caller's array or map that accepts values it cannot hold; declare the field with the caller's type, or copy it (`[...x]`) first"),
+                );
+                return None;
+            }
+            Some(Vec::new())
+        }
         Verdict::Reject(r) => {
             let fname = fname.to_string();
             let msg = match &r.reason {
@@ -779,6 +797,23 @@ fn judge_share_layouts(
             None
         }
     }
+}
+
+/// The first array or map field (`["items"]`, or nested `["in"]["items"]`) that the declared record
+/// types as a looser container than the caller's record does, with both types.
+fn looser_container_field(declared: &Type, caller: &Type) -> Option<(String, Type, Type)> {
+    let (Type::Object { fields: df, .. }, Type::Object { fields: cf, .. }) = (declared, caller) else { return None };
+    for (k, d) in df {
+        let Some(c) = cf.get(k) else { continue };
+        if let Some((dc, cc)) = crate::anon_safety::container_pair(d, c) {
+            if !crate::anon_safety::view_is_exact(&dc, &cc) {
+                return Some((format!("[\"{k}\"]"), d.clone(), c.clone()));
+            }
+        } else if let Some((path, dd, cc)) = looser_container_field(d, c) {
+            return Some((format!("[\"{k}\"]{path}"), dd, cc));
+        }
+    }
+    None
 }
 
 /// True when a module declares any top-level function with an anonymous structural parameter.
