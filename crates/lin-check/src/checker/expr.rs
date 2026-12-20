@@ -73,6 +73,8 @@ pub(crate) struct DropCause {
 pub(crate) enum DropKind {
     /// An index write that may have stored into the place a value the fact does not allow.
     Write,
+    /// Such a write whose value may be `Null`.
+    WriteNull,
     /// A call that may write through another name for the record.
     Call,
     /// A function literal: its body may run after the fact stopped holding.
@@ -2649,7 +2651,7 @@ impl Checker {
                 continue;
             }
             if self.write_may_hit(&n.path, w_ty, w_key, self.value_breaks_fact(n, v_ty, v_may_null), true) {
-                n.dropped = Some(DropCause { span, kind: DropKind::Write });
+                n.dropped = Some(DropCause { span, kind: if v_may_null { DropKind::WriteNull } else { DropKind::Write } });
             }
         }
         self.index_narrowings = facts;
@@ -4690,6 +4692,12 @@ impl Checker {
             }
             None => (typed_obj, obj_ty),
         };
+        if let Some((slot, map_ty, value_ty, span_o)) = self.map_behind_record_narrowing(object, &typed_obj) {
+            let from = typed_value.ty();
+            let value = if from == value_ty { typed_value } else { TypedExpr::Coerce { span: typed_value.span(), expr: Box::new(typed_value), from, to: value_ty } };
+            let obj = TypedExpr::LocalGet { slot, ty: map_ty.clone(), span: span_o };
+            return Ok(TypedExpr::IndexSet { object: Box::new(obj), key: Box::new(typed_key), value: Box::new(value), obj_ty: map_ty, span });
+        }
         if let Some(chain) = stored_target {
             let any = Type::TypeVar(u32::MAX);
             let from = typed_value.ty();

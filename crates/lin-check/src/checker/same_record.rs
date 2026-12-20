@@ -199,12 +199,28 @@ impl Checker {
         boxed.then_some(info.slot)
     }
 
+    /// A write to a map narrowed to a record (`match m is Named`): the slot, the map type, its value type and
+    /// the span of the binding, so the write lands in the map instead of in a record converted from it.
+    pub(crate) fn map_behind_record_narrowing(&self, object: &Expr, typed: &TypedExpr) -> Option<(usize, Type, Type, Span)> {
+        let (Expr::Ident(name, _), TypedExpr::LocalGet { slot, span, .. }) = (object, typed) else { return None };
+        let info = self.env.lookup(name)?;
+        let declared = self.resolved(info.declared_ty.as_ref()?);
+        match (&declared, self.resolved(&info.ty)) {
+            (Type::Map { value, .. }, Type::Object { .. }) => Some((*slot, declared.clone(), (**value).clone(), *span)),
+            _ => None,
+        }
+    }
+
     /// `expr` (typed as `typed`) read straight off the stored boxed value: the binding itself, or a chain
     /// of string-literal field reads through records from it. `None` unless it starts at a record-typed
     /// narrowing of a boxed value (and, with `same_record_only`, one kept as the same record).
     pub(crate) fn stored_value_chain(&self, typed: &TypedExpr, expr: &Expr, same_record_only: bool) -> Option<TypedExpr> {
         let any = Type::TypeVar(u32::MAX);
         match (typed, expr) {
+            (TypedExpr::Coerce { expr: inner, .. }, _) => match inner.as_ref() {
+                TypedExpr::Index { object, result_type, .. } if result_type.is_any_val() && object.ty().is_any_val() => Some(inner.as_ref().clone()),
+                _ => self.stored_value_chain(inner, expr, same_record_only),
+            },
             (TypedExpr::LocalGet { slot, span, .. }, Expr::Ident(name, _)) => {
                 if same_record_only && !self.env.lookup(name)?.same_record {
                     return None;
@@ -292,6 +308,7 @@ impl Checker {
     /// The explanation of a dropped fact, by what dropped it.
     pub(crate) fn drop_reason(kind: DropKind) -> &'static str {
         match kind {
+            DropKind::WriteNull => "this write may set the value to `Null` through another name, so the earlier check no longer holds",
             DropKind::Write => "this write may change the value through another name, so the earlier check no longer holds",
             DropKind::Call => "this call may change the value, so the earlier check no longer holds",
             DropKind::FunctionBody => "a function body may run later, after the earlier check stopped holding",
