@@ -1692,6 +1692,12 @@ impl Checker {
                 // argument whose parameter mentions one: `t(x, x)` into `(x: T, n: Int32)` still
                 // rejects `T` into `Int32`, and a nested non-generic helper whose parameter is the
                 // enclosing function's `T` does not re-instantiate it.
+                for (i, param_ty) in concrete_params.iter().enumerate() {
+                    if i < typed_args.len() && !param_ty.contains_type_var() {
+                        let a = std::mem::replace(&mut typed_args[i], TypedExpr::NullLit(Span::dummy()));
+                        typed_args[i] = self.as_union_member(a, param_ty);
+                    }
+                }
                 for (i, arg_expr) in args.iter().enumerate().take(concrete_params.len()) {
                     if let (Expr::Ident(name, _), Some(TypedExpr::LocalGet { slot, ty, span })) = (arg_expr, typed_args.get(i)) {
                         if let Some(view) = self.whole_value_view(name, ty, &concrete_params[i]) {

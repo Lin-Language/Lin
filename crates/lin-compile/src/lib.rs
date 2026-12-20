@@ -215,6 +215,30 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
     // after checking and before the integer-literal erasure, which would hide that `(1 | 2)[]` and
     // `(1 | 2 | 3)[]` differ. The standard library is trusted.
     let mut view_errors = lin_ir::container_safety::check_module(&typed_module, &imported_modules);
+    if let Ok(log) = std::env::var("LIN_LOST_WRITE_LOG") {
+        use std::io::Write;
+        let line_of = |src: &str, off: u32| src[..(off as usize).min(src.len())].matches('\n').count() + 1;
+        let mut lines = Vec::new();
+        for (kind, span, detail) in lin_ir::container_safety::take_reports() {
+            lines.push(format!("{}\t{}:{}\t{}", kind, source_path.display(), line_of(&source, span.start), detail));
+        }
+        let mut keys: Vec<&String> = imported_modules.keys().collect();
+        keys.sort();
+        for key in keys {
+            let m = &imported_modules[key];
+            let _ = lin_ir::container_safety::check_module(m, &imported_modules);
+            for (kind, span, detail) in lin_ir::container_safety::take_reports() {
+                let at = match import_sources.get(key) {
+                    Some((abs, src)) => format!("{}:{}", abs, line_of(src, span.start)),
+                    None => format!("{}@{}", key, span.start),
+                };
+                lines.push(format!("{}\t{}\t{}", kind, at, detail));
+            }
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+            let _ = f.write_all(lines.iter().map(|l| format!("{}\n", l)).collect::<String>().as_bytes());
+        }
+    }
     for (key, (abs, _)) in &import_sources {
         if let Some(m) = imported_modules.get(key) {
             view_errors.extend(

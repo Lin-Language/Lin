@@ -218,6 +218,8 @@ pub struct Checker {
     import_sigs: std::collections::HashMap<String, (String, Vec<Type>)>,
     /// The records a local about to be declared is later given beside a hidden parameter's record.
     pub(crate) local_mix: Vec<lin_parse::ast::Expr>,
+    /// The `val` about to be checked is written through later in its block (`v["f"] = ..`).
+    pub(crate) alias_written: bool,
     /// This module's identity tag (hash of its source). Every `type` declaration it makes gets the
     /// module-qualified id `Name@<tag>`, which is what `Type::Named` cycle references carry
     /// (simplification stage 3). Empty for tag-less checkers (unit tests, the LSP): ids are then
@@ -496,6 +498,7 @@ impl Checker {
             own_record_bounds: Vec::new(),
             import_sigs: std::collections::HashMap::new(),
             local_mix: Vec::new(),
+            alias_written: false,
             module_tag: String::new(),
             generic_tv_base: 0,
             import_module_tags: std::collections::HashMap::new(),

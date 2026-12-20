@@ -407,6 +407,8 @@ mod returns;
 mod local_fns;
 #[path = "integration_topics/var_narrowing.rs"]
 mod var_narrowing;
+#[path = "integration_topics/lost_writes.rs"]
+mod lost_writes;
 #[path = "integration_topics/narrowing.rs"]
 mod narrowing;
 
