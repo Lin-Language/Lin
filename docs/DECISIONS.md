@@ -720,8 +720,10 @@ a field read through a union argument 4.6 s to 0.8 s; a direct call with a write
   (`if c then a else { "balance": 0 }`) may be returned, stored and written through: the write reaches whichever
   record the value is. A `var` that holds the parameter and is reassigned to a fresh record or to another inline
   parameter, and a local array of the parameter that gets a fresh record pushed into it (through any name for
-  the array), are typed as the join of both. A fresh record stored into a field of a record that holds the
-  parameter is refused.
+  the array), are typed as the join of both, as is a field of a record literal that holds the parameter and is later
+  given a fresh record, and a local that starts as a record literal and is later given the parameter. A record
+  literal nested one level deeper (`{ "r": { "x": a } }`) is not joined and a fresh record assigned there is refused,
+  with a message that says the position holds the caller's record.
 - A record boxed into a union it is not a member of is stored as the first named record member it fits
   (`compat::boxed_record_member`, applied by the checker where a value flows into the union); an inline record
   member keeps the caller's record. `val v = x` of a narrowed boxed value, with `v` written, aliases the box.
@@ -730,10 +732,6 @@ a field read through a union argument 4.6 s to 0.8 s; a direct call with a write
   (`lower::conv`), not from a second table of layouts; a callee whose parameter is an inline record shares the record
   and is never refused. A call through an unknown function value, and an `AnyVal` narrowed to the record (a warning),
   are the cases the pass cannot decide.
-  the array), are typed as the join of both, as is a field of a record literal that holds the parameter and is later
-  given a fresh record, and a local that starts as a record literal and is later given the parameter. A record
-  literal nested one level deeper (`{ "r": { "x": a } }`) is not joined and a fresh record assigned there is refused,
-  with a message that says the position holds the caller's record.
 - A value whose static type is the hidden parameter has exactly the caller's layout. Returning, storing, capturing
   or passing on the whole parameter at that type shares it; only a flow into a slot of the declared type is a
   view, and converts.
