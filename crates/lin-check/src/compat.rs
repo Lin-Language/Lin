@@ -1717,6 +1717,8 @@ fn same_fields(a: &Type, b: &Type) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct BoundReturn {
     pub params: Vec<usize>,
+    /// Array and map parameters, by index, whose elements the body may hand back (`xs[0]`, `xs.at(0)`).
+    pub elems: Vec<usize>,
     pub fresh: bool,
 }
 
@@ -1727,6 +1729,7 @@ pub struct BoundReturn {
 /// parameters give the union of their types.
 pub fn hidden_return(ret: Type, params: &[Type], bound: Option<&BoundReturn>) -> Type {
     let fresh = bound.is_some_and(|b| b.fresh);
+    let elems: &[usize] = bound.map_or(&[], |b| b.elems.as_slice());
     let bound: &[usize] = bound.map_or(&[], |b| b.params.as_slice());
     match &ret {
         Type::Array(e) => {
@@ -1755,8 +1758,20 @@ pub fn hidden_return(ret: Type, params: &[Type], bound: Option<&BoundReturn>) ->
                 .filter(|p| matches!(p, Type::TypeVar(_)) && hidden_view(p).as_ref().is_some_and(|v| same_fields(v, &ret)))
                 .cloned()
                 .collect();
-            if !bound_params.is_empty() {
+            let elem_members: Vec<Type> = elems
+                .iter()
+                .filter_map(|i| params.get(*i))
+                .filter(|p| matches!(p, Type::Array(_) | Type::Map { .. }))
+                .filter_map(|p| hidden_leaf_id(p).map(Type::TypeVar))
+                .filter(|m| hidden_view(m).as_ref().is_some_and(|v| same_fields(v, &ret)))
+                .collect();
+            if !bound_params.is_empty() || !elem_members.is_empty() {
                 let mut members = bound_params;
+                for m in elem_members {
+                    if !members.contains(&m) {
+                        members.push(m);
+                    }
+                }
                 if fresh {
                     members.push(ret.clone());
                 }

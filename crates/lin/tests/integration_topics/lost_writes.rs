@@ -275,3 +275,43 @@ fn test_named_and_inline_union_members_are_told_apart_through_aliases_and_generi
         assert_eq!(case("type U2 = { \"name\": String } | Int32\n", "U2", flow), "Bob", "aliased inline union: {flow}");
     }
 }
+
+#[test]
+fn test_a_declared_record_return_of_an_element_keeps_the_callers_record() {
+    let src = r##"import { print } from "std/io"
+import { find } from "std/iter"
+import { at } from "std/array"
+type Acc = { "balance": Int32, "owner": String }
+type Base = { "balance": Int32 }
+val a: Acc = { "balance": 1, "owner": "Ann" }
+val accs: Acc[] = [a]
+val idx = (xs: { "balance": Int32 }[]): { "balance": Int32 } => xs[0]
+val local = (xs: { "balance": Int32 }[]): { "balance": Int32 } =>
+  val t = xs[0]
+  return t
+val join = (xs: { "balance": Int32 }[], c: Boolean): { "balance": Int32 } => if c then xs[0] else { "balance": 9 }
+val first = (xs: { "balance": Int32 }[]): { "balance": Int32 } => xs.at(0) ?? { "balance": 0 }
+val found = (xs: { "balance": Int32 }[]): { "balance": Int32 } => xs.find(x => x["balance"] > 0) ?? { "balance": 0 }
+val fromMap = (m: { String: { "balance": Int32 } }): { "balance": Int32 } => m["k"] ?? { "balance": 0 }
+idx(accs)["balance"] = 2
+print("${a["balance"]}")
+local(accs)["balance"] = 3
+print("${a["balance"]}")
+join(accs, true)["balance"] = 4
+print("${a["balance"]}")
+first(accs)["balance"] = 5
+print("${a["balance"]}")
+found(accs)["balance"] = 6
+print("${a["balance"]}")
+fromMap({ "k": a })["balance"] = 7
+print("${a["balance"]}")
+val e: Base[] = [{ "balance": 1 }]
+idx(e)["balance"] = 8
+print("${e}")
+val none: Acc[] = []
+val f = first(none)
+f["balance"] = 1
+print("${none}")
+"##;
+    assert_eq!(run(src), &["2", "3", "4", "5", "6", "7", r#"[{"balance": 8}]"#, "[]"]);
+}
