@@ -290,7 +290,9 @@ fn test_a_wider_record_in_a_union_parameter_is_written_without_refusal() {
 fn test_a_write_to_an_element_that_is_a_converted_copy_is_refused() {
     refused("val names: Named[] = []\nnames.push(user)\nnames[0][\"name\"] = \"Al\"\n");
     refused("val names: Named[] = [user]\nnames[0][\"name\"] = \"Al\"\n");
-    refused("val names: Named[] = [{ \"name\": \"x\" }]\nnames[0] = user\nnames[0][\"name\"] = \"Al\"\n");
+    refused("val names: Named[] = [user]\nnames[0] = user\nnames[0][\"name\"] = \"Al\"\n");
+    warned("val names: Named[] = [{ \"name\": \"x\" }]\nnames[0] = user\nnames[0][\"name\"] = \"Al\"\n");
+    warned("val add = (xs: Named[], u: User): Null =>\n  push(xs, u)\n  xs[0][\"name\"] = \"Al\"\n  return null\n");
     refused("val names: Named[] = []\nnames.push(user)\nval first = names[0]\nfirst[\"name\"] = \"Al\"\n");
     refused("val names: Named[] = []\nnames.push(user)\nnames.for(n => n[\"name\"] = \"Al\")\n");
     refused("val wr = (xs: Named[]): Null =>\n  xs[0][\"name\"] = \"Al\"\n  return null\nval names: Named[] = []\nnames.push(user)\nwr(names)\n");

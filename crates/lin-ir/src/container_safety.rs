@@ -548,6 +548,7 @@ impl<'a> Pass<'a> {
             exact: bool,
         }
         let mut stores: HashMap<usize, Stores> = HashMap::new();
+        let mut literal_arrays: HashSet<usize> = HashSet::new();
         let mut record = |arr: &TypedExpr, value: &TypedExpr| {
             let TypedExpr::LocalGet { slot, .. } = strip_coerce(arr) else { return };
             let Some(Type::Array(elem)) = ix.decl.get(slot) else { return };
@@ -568,12 +569,19 @@ impl<'a> Pass<'a> {
             }
         };
         for s in &m.statements {
-            self.store_stmt(s, &mut record);
+            self.store_stmt(s, &mut record, &mut literal_arrays);
             match s {
-                TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => self.store_visit(key, value, &mut record),
-                TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => self.store_visit(key, value, &mut record),
-                TypedStmt::Expr(e) => self.store_visit(key, e, &mut record),
+                TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => self.store_visit(key, value, &mut record, &mut literal_arrays),
+                TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => self.store_visit(key, value, &mut record, &mut literal_arrays),
+                TypedStmt::Expr(e) => self.store_visit(key, e, &mut record, &mut literal_arrays),
                 _ => {}
+            }
+        }
+        // An array that does not start as a literal of this module (a parameter, a call result) may already hold
+        // records that were not converted.
+        for (slot, st) in stores.iter_mut() {
+            if !literal_arrays.contains(slot) {
+                st.exact = true;
             }
         }
         stores
@@ -593,7 +601,7 @@ impl<'a> Pass<'a> {
             .collect()
     }
 
-    fn store_visit(&self, key: &str, e: &TypedExpr, record: &mut dyn FnMut(&TypedExpr, &TypedExpr)) {
+    fn store_visit(&self, key: &str, e: &TypedExpr, record: &mut dyn FnMut(&TypedExpr, &TypedExpr), literals: &mut HashSet<usize>) {
         match e {
             TypedExpr::Call { func, args, .. } => {
                 if let Res::Std(path, name) = self.resolve(key, func) {
@@ -609,17 +617,18 @@ impl<'a> Pass<'a> {
             TypedExpr::IndexSet { object, value, .. } if matches!(object.ty(), Type::Array(_)) => record(object, value),
             TypedExpr::Block { stmts, .. } => {
                 for s in stmts {
-                    self.store_stmt(s, record);
+                    self.store_stmt(s, record, literals);
                 }
             }
             _ => {}
         }
-        for_each_child(e, &mut |c| self.store_visit(key, c, record));
+        for_each_child(e, &mut |c| self.store_visit(key, c, record, literals));
     }
 
-    fn store_stmt(&self, s: &TypedStmt, record: &mut dyn FnMut(&TypedExpr, &TypedExpr)) {
+    fn store_stmt(&self, s: &TypedStmt, record: &mut dyn FnMut(&TypedExpr, &TypedExpr), literals: &mut HashSet<usize>) {
         if let TypedStmt::Val { slot, value, ty, .. } | TypedStmt::Var { slot, value, ty, .. } = s {
             if let TypedExpr::MakeArray { elements, .. } = strip_coerce(value) {
+                literals.insert(*slot);
                 let slot_get = TypedExpr::LocalGet { slot: *slot, ty: ty.clone(), span: value.span() };
                 for el in elements {
                     record(&slot_get, el);
