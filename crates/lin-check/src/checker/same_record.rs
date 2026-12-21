@@ -200,6 +200,27 @@ impl Checker {
         boxed.then_some(info.slot)
     }
 
+    /// `val v = name` where `name` is a record narrowing of a boxed value (an `AnyVal` or a union) and
+    /// `v` is written in its block: `v` becomes a second name for the stored value, narrowed like `name`,
+    /// so a write through `v` changes the real record whatever layout the box holds.
+    pub(crate) fn boxed_alias(&mut self, src: &str, src_span: Span, vname: &str, name_span: Span, span: Span, written: bool) -> Option<crate::typed_ir::TypedStmt> {
+        if !written {
+            return None;
+        }
+        let slot = self.boxed_record_binding_slot(src)?;
+        let info = self.env.lookup(src)?.clone();
+        if info.mutable || info.same_record {
+            return None;
+        }
+        let declared = info.declared_ty.clone()?;
+        let narrowed = info.ty.clone();
+        self.check_shadowing(vname, name_span);
+        let vslot = self.env.define_at(vname.to_string(), declared.clone(), false, Some(name_span));
+        self.env.define_narrowed(vname.to_string(), narrowed, vslot, false, declared.clone());
+        let value = TypedExpr::LocalGet { slot, ty: declared.clone(), span: src_span };
+        Some(crate::typed_ir::TypedStmt::Val { slot: vslot, name: Some(vname.to_string()), value, ty: declared, annotated: false, span })
+    }
+
     /// Whether the binding is declared as a sum type with a discriminator (or that plus `Null`), which the
     /// sum representation narrows by its tag.
     pub(crate) fn declared_as_sum(&self, name: Option<&str>) -> bool {

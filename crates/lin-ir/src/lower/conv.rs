@@ -398,6 +398,7 @@ pub(crate) fn anon_object(from: &Type, to: &Type) -> Option<ConvKind> {
     }
 }
 
+
 /// `M | Null` -> `M` (a null-narrowing of a map the type already says is a map): codegen unboxes the payload
 /// of a `TAG_MAP` box and retains it, so the result is +1 like the map `lin_to_map` materialises for any other
 /// source. The predicate only selects codegen's tag-dispatching arm (it compares the member types structurally,

@@ -738,18 +738,18 @@ fn judge_share_layouts(
             _ => Callee::Unknown,
         }
     };
-    let anon_fn = |func: &TypedExpr| -> Option<TypedExpr> {
+    let anon_fn = |func: &TypedExpr| -> Option<std::rc::Rc<TypedExpr>> {
         let TypedExpr::LocalGet { slot, .. } = func else { return None };
         if let Some(origin) = origin.as_deref() {
             return state.imports.get(origin).and_then(|m| {
                 m.statements.iter().find_map(|st| match st {
-                    TypedStmt::Val { slot: s, value: v @ TypedExpr::Function { .. }, .. } if s == slot => Some(v.clone()),
+                    TypedStmt::Val { slot: s, value: v @ TypedExpr::Function { .. }, .. } if s == slot => Some(std::rc::Rc::new(v.clone())),
                     _ => None,
                 })
             });
         }
         let slot = state.aliases.get(slot).copied().unwrap_or(*slot);
-        state.generics.get(&slot).filter(|g| has_hidden_record_param(&g.func)).map(|g| g.func.clone())
+        state.generics.get(&slot).filter(|g| has_hidden_record_param(&g.func)).map(|g| std::rc::Rc::new(g.func.clone()))
     };
     match judge(params, body, &layouts, &classify, &anon_fn, &|_, _, _| None) {
         Verdict::Share => Some(layouts),
@@ -3097,6 +3097,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         }
                     }
                     seed_subs(&ret_type, result_type, &mut subs);
+                    widen_to_record_join(&ret_type, result_type, &mut subs);
                     // A bare `AnyVal` argument against a generic tuple param binds its
                     // still-unbound type parameters to `AnyVal`, after everything else and never
                     // overriding a binding — the same last pass as the checker (ADR-017).
@@ -3576,6 +3577,21 @@ fn type_depth(ty: &Type) -> usize {
 /// Seed bindings from the call's EXPECTED result type: only fills type parameters the arguments
 /// left unbound, never overrides one (the result type is a hint, not evidence — letting it widen
 /// or replace an argument's binding would corrupt `T`).
+/// A type parameter that the checker joined with the caller's record (a record seed that a callback
+/// replaces with an element, `join_seed_with_hidden_elements`) is bound by the arguments to the seed's
+/// record alone; the call's result type carries the join.
+fn widen_to_record_join(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
+    let mut fresh: HashMap<u32, Type> = HashMap::new();
+    collect_subs(pattern, actual, &mut fresh);
+    for (id, ty) in fresh {
+        let Type::Union(ms) = &ty else { continue };
+        let joins_bound = matches!(subs.get(&id), Some(b @ Type::Object { .. }) if ms.iter().all(|m| matches!(m, Type::Object { .. })) && ms.contains(b));
+        if joins_bound {
+            subs.insert(id, ty);
+        }
+    }
+}
+
 fn seed_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
     let mut fresh: HashMap<u32, Type> = HashMap::new();
     collect_subs(pattern, actual, &mut fresh);

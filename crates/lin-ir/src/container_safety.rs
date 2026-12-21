@@ -15,12 +15,12 @@
 //!
 //! A fresh array literal is never aliased and is always accepted.
 
-use crate::anon_safety::{container_pair, judge, record_is_exact, set_decls, view_is_exact, Callee, RejectReason, Verdict};
+use crate::anon_safety::{may_hold_wider, container_pair, conversion_copies, judge, judge_copy, judge_layout, module_copy_writes, record_is_exact, set_decls, view_is_exact, Callee, CopyUse, Reject, RejectReason, Verdict};
 use lin_check::typed_ir::{TypedExpr, TypedModule, TypedParam, TypedStmt, TypedStringPart};
 use lin_check::types::Type;
 use lin_common::Diagnostic;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 const MAIN: &str = "";
@@ -31,12 +31,60 @@ struct ModIndex<'a> {
     aliases: HashMap<usize, usize>,
     imports: HashMap<usize, (String, String)>,
     names: HashMap<usize, String>,
+    /// The type each slot was declared with, which a narrowed read of it is converted from.
+    decl: HashMap<usize, Type>,
+    /// Whether some read of a slot has a type other than the one the slot was declared with.
+    narrowed: bool,
+    /// Whether some call hands an argument of one record type to a parameter of another.
+    converting_call: bool,
+}
+
+fn index_pattern(p: &lin_check::typed_ir::TypedPattern, ix: &mut ModIndex<'_>) {
+    use lin_check::typed_ir::TypedPattern as P;
+    match p {
+        P::Binding(slot, ty, _) => {
+            ix.decl.insert(*slot, ty.clone());
+        }
+        P::Object { fields, .. } => {
+            for f in fields {
+                if let Some(s) = f.binding_slot {
+                    ix.decl.insert(s, f.ty.clone());
+                }
+                if let Some(t) = &f.type_test {
+                    index_pattern(t, ix);
+                }
+            }
+        }
+        P::Array { elements, .. } => elements.iter().for_each(|e| index_pattern(e, ix)),
+        _ => {}
+    }
 }
 
 fn index_expr<'a>(e: &'a TypedExpr, ix: &mut ModIndex<'a>) {
+    if let TypedExpr::LocalGet { slot, ty, .. } = e {
+        if ix.decl.get(slot).is_some_and(|d| d != ty) {
+            ix.narrowed = true;
+        }
+    }
+    if let TypedExpr::Call { func, args, .. } = e {
+        if !ix.converting_call {
+            if let Type::Function { params, .. } = func.ty() {
+                let aggregate = |t: &Type| matches!(t, Type::Object { .. } | Type::Named(_) | Type::Union(_));
+                ix.converting_call = args.iter().zip(&params).any(|(a, p)| aggregate(p) && !p.contains_type_var() && a.ty() != *p);
+            }
+        }
+    }
     if let TypedExpr::Function { params, .. } = e {
         for p in params {
             ix.names.insert(p.slot, p.name.clone());
+            ix.decl.insert(p.slot, p.ty.clone());
+        }
+    }
+    if let TypedExpr::Match { arms, .. } = e {
+        for arm in arms {
+            if let lin_check::typed_ir::TypedMatchPattern::Is(p) | lin_check::typed_ir::TypedMatchPattern::Has(p) = &arm.pattern {
+                index_pattern(p, ix);
+            }
         }
     }
     if let TypedExpr::Block { stmts, .. } = e {
@@ -49,7 +97,8 @@ fn index_expr<'a>(e: &'a TypedExpr, ix: &mut ModIndex<'a>) {
 
 fn index_stmt<'a>(s: &'a TypedStmt, ix: &mut ModIndex<'a>) {
     match s {
-        TypedStmt::Val { slot, name, value, .. } | TypedStmt::Var { slot, name, value, .. } => {
+        TypedStmt::Val { slot, name, value, ty, .. } | TypedStmt::Var { slot, name, value, ty, .. } => {
+            ix.decl.insert(*slot, ty.clone());
             if let Some(n) = name {
                 ix.names.insert(*slot, n.clone());
             }
@@ -71,8 +120,9 @@ fn index_stmt<'a>(s: &'a TypedStmt, ix: &mut ModIndex<'a>) {
             }
         }
         TypedStmt::Destructure { value, fields, .. } => {
-            for (n, slot, _) in fields {
+            for (n, slot, t) in fields {
                 ix.names.insert(*slot, n.clone());
+                ix.decl.insert(*slot, t.clone());
             }
             index_expr(value, ix);
         }
@@ -188,11 +238,18 @@ struct Pass<'a> {
     imports: &'a HashMap<String, TypedModule>,
     index: RefCell<HashMap<String, Rc<ModIndex<'a>>>>,
     depth: Cell<usize>,
+    copy_visiting: RefCell<HashSet<(usize, usize)>>,
+    current_call: RefCell<Option<&'a TypedExpr>>,
+    fn_cache: RefCell<HashMap<usize, Rc<TypedExpr>>>,
 }
 
 impl<'a> Pass<'a> {
     fn module(&self, key: &str) -> Option<&'a TypedModule> {
         if key == MAIN { Some(self.main) } else { self.imports.get(key) }
+    }
+
+    fn shared_fn(&self, f: &TypedExpr) -> Rc<TypedExpr> {
+        self.fn_cache.borrow_mut().entry(f as *const TypedExpr as usize).or_insert_with(|| Rc::new(f.clone())).clone()
     }
 
     fn index_of(&self, key: &str) -> Rc<ModIndex<'a>> {
@@ -230,7 +287,14 @@ impl<'a> Pass<'a> {
         if path.starts_with("std/") {
             return Res::Std(path.clone(), name.clone());
         }
-        let Some(m) = self.imports.get(path) else { return Res::Unknown };
+        match self.export_def(path, name, ty) {
+            Some(f) => Res::Def { name: name.clone(), func: f, module: path.clone() },
+            None => Res::Unknown,
+        }
+    }
+
+    fn export_def(&self, path: &str, name: &str, ty: &Type) -> Option<&'a TypedExpr> {
+        let m = self.imports.get(path)?;
         let want = ty.erase_lambda_sets();
         let mut found: Vec<&'a TypedExpr> = m
             .statements
@@ -244,9 +308,336 @@ impl<'a> Pass<'a> {
             found.retain(|f| f.ty().erase_lambda_sets() == want);
         }
         match found.as_slice() {
-            [f] => Res::Def { name: name.clone(), func: f, module: path.clone() },
-            _ => Res::Unknown,
+            [f] => Some(f),
+            _ => None,
         }
+    }
+
+    /// What `func` does with a copy (typed `declared`, of a caller's `caller`) passed as its `idx`th argument.
+    fn copy_use(&self, key: &str, func: &TypedExpr, idx: usize, declared: &Type, caller: &Type) -> Option<CopyUse> {
+        match self.resolve(key, func) {
+            Res::Std(path, name) => match crate::stdlib_effects::lookup(&path, &name) {
+                Some((writes, keeps)) => Some(CopyUse {
+                    write: writes.contains(&idx).then(|| Reject {
+                        param: String::new(),
+                        reason: RejectReason::WriteToCopy { path: String::new(), declared: declared.clone(), caller: caller.clone() },
+                        span: func.span(),
+                    }),
+                    kept: keeps.contains(&idx),
+                    ..CopyUse::default()
+                }),
+                None => {
+                    let def = self.export_def(&path, &name, &func.ty())?;
+                    self.copy_use_def(&path, def, idx, declared, caller)
+                }
+            },
+            Res::Def { func: def, module, .. } => self.copy_use_def(&module, def, idx, declared, caller),
+            Res::Unknown => None,
+        }
+    }
+
+    fn copy_use_def(&self, module: &str, def: &TypedExpr, idx: usize, declared: &Type, caller: &Type) -> Option<CopyUse> {
+        let TypedExpr::Function { params, body, .. } = def else { return None };
+        let id = (def as *const TypedExpr as usize, idx);
+        if self.copy_visiting.borrow().len() >= 12 {
+            return None;
+        }
+        if !self.copy_visiting.borrow_mut().insert(id) {
+            return Some(CopyUse::default());
+        }
+        let classify = |f: &TypedExpr| self.classify(module, f);
+        let anon_fn = |f: &TypedExpr| match self.resolve(module, f) {
+            Res::Def { func, .. } => Some(self.shared_fn(func)),
+            _ => None,
+        };
+        let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(module, f, i, r);
+        let copy_sub = |f: &TypedExpr, i: usize, d: &Type, c: &Type| self.copy_use(module, f, i, d, c);
+        let u = judge_copy(params, body, idx, declared, caller, &classify, &anon_fn, &sub, &copy_sub);
+        self.copy_visiting.borrow_mut().remove(&id);
+        Some(u)
+    }
+
+    /// The lost write of `func` when its inline record parameter at `idx` holds a record typed `caller`.
+    fn layout_use(&self, key: &str, func: &TypedExpr, idx: usize, caller: &Type) -> Option<Reject> {
+        let Res::Def { func: def, module, .. } = self.resolve(key, func) else { return None };
+        let TypedExpr::Function { params, body, .. } = def else { return None };
+        let id = (def as *const TypedExpr as usize, idx + 1000);
+        if self.copy_visiting.borrow().len() >= 12 || !self.copy_visiting.borrow_mut().insert(id) {
+            return None;
+        }
+        let module = module.as_str();
+        let classify = |f: &TypedExpr| self.classify(module, f);
+        let anon_fn = |f: &TypedExpr| match self.resolve(module, f) {
+            Res::Def { func, .. } => Some(self.shared_fn(func)),
+            _ => None,
+        };
+        let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(module, f, i, r);
+        let copy_sub = |f: &TypedExpr, i: usize, d: &Type, c: &Type| self.copy_use(module, f, i, d, c);
+        let layout_sub = |f: &TypedExpr, i: usize, c: &Type| self.layout_use(module, f, i, c);
+        let r = judge_layout(params, body, idx, caller, &classify, &anon_fn, &sub, &copy_sub, &layout_sub);
+        self.copy_visiting.borrow_mut().remove(&id);
+        r
+    }
+
+    /// The name a diagnostic gives the function a call resolves to.
+    fn callee_name(&self, key: &str, func: &TypedExpr) -> String {
+        match self.resolve(key, func) {
+            Res::Def { name, .. } | Res::Std(_, name) => format!("'{}'", name),
+            Res::Unknown => "this function".to_string(),
+        }
+    }
+
+    /// Whether the function a call resolves to declares an inline record at `idx`, which shares the
+    /// caller's record whatever the type of the function value it was reached through.
+    fn takes_caller_record(&self, key: &str, func: &TypedExpr, idx: usize) -> bool {
+        match self.resolve(key, func) {
+            Res::Def { func: TypedExpr::Function { params, .. }, .. } => {
+                params.get(idx).is_some_and(|p| lin_check::compat::record_bound_of(&p.ty).is_some())
+            }
+            _ => false,
+        }
+    }
+
+    /// A record handed to an inline record parameter is shared, but the function may hand it on to
+    /// one that takes a copy and writes it.
+    fn check_layout_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
+        if lin_check::compat::record_bound_of(param).is_none() && !self.takes_caller_record(key, func, idx) {
+            return;
+        }
+        let caller = arg.ty();
+        if caller.contains_type_var() || !matches!(caller, Type::Object { .. }) {
+            return;
+        }
+        self.copy_visiting.borrow_mut().clear();
+        let Some(r) = self.layout_use(key, func, idx, &caller) else { return };
+        let RejectReason::WriteToCopy { declared, .. } = &r.reason else { return };
+        let inner = strip_coerce(arg);
+        let who = value_name(ix, inner);
+        let callee = self.callee_name(key, func);
+        self.push_layout_error(&r, who, callee, &caller, inner.span(), out);
+    }
+
+    fn push_layout_error(&self, r: &Reject, who: String, callee: String, caller: &Type, span: lin_common::Span, out: &mut Vec<Diagnostic>) {
+        let RejectReason::WriteToCopy { declared, .. } = &r.reason else { return };
+        out.push(
+            Diagnostic::error(
+                span,
+                format!(
+                    "{who} is a {caller}, but {callee} hands its parameter `{p}` on to a function that takes a `{declared}`, which holds exactly its own fields, so that function gets a copy; it writes through the copy, and that write would not reach {who}",
+                    p = r.param
+                ),
+            )
+            .with_help(format!("declare that function's parameter with an inline record type (`{}`), which shares the caller's record", inline_type(declared))),
+        );
+    }
+
+    /// Writes through a converted copy of a narrowed value (`match a is Named => val v = a; v["name"] = ..`
+    /// where `a` is an `AnyVal` or a union with several records that can match).
+    fn check_narrowed_copies(&self, key: &str, out: &mut Vec<Diagnostic>) {
+        let Some(m) = self.module(key) else { return };
+        let ix = self.index_of(key);
+        if !ix.narrowed && !ix.converting_call {
+            return;
+        }
+        let classify = |f: &TypedExpr| self.classify(key, f);
+        let anon_fn = |f: &TypedExpr| match self.resolve(key, f) {
+            Res::Def { func, .. } => Some(self.shared_fn(func)),
+            _ => None,
+        };
+        let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(key, f, i, r);
+        let copy_sub = |f: &TypedExpr, i: usize, d: &Type, c: &Type| {
+            self.copy_visiting.borrow_mut().clear();
+            self.copy_use(key, f, i, d, c)
+        };
+        let shares = |f: &TypedExpr, i: usize| self.takes_caller_record(key, f, i);
+        let seen: HashSet<u32> = out.iter().map(|d| d.span.start).collect();
+        for r in module_copy_writes(&m.statements, &ix.decl, &classify, &anon_fn, &sub, &copy_sub, &shares) {
+            let RejectReason::WriteToCopy { declared, caller, .. } = &r.reason else { continue };
+            if seen.contains(&r.span.start) {
+                continue;
+            }
+            let may = may_hold_wider(caller, declared);
+            let message = if may {
+                format!("this write may go to a copy: the value is a {caller} narrowed to `{declared}`, which holds exactly its own fields, so it is a copy unless the value was built as exactly that type")
+            } else {
+                format!("this writes to a copy: the value is a {caller} that was converted to a `{declared}` (which holds exactly its own fields), so the write would not reach the original value")
+            };
+            let help = format!(
+                "write through the name that was tested (`name[\"field\"] = ..` changes the original), or make the copy explicit with an annotation (`val copy: {declared} = ..`)"
+            );
+            out.push(lost_write(r.span, may, message).with_help(help));
+        }
+    }
+
+    /// An argument that the call converts to a copy of the caller's record, handed to a function that
+    /// writes through the parameter: the write would land on the copy.
+    fn check_copy_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
+        let aggregate = |t: &Type| matches!(t, Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::Array(_) | Type::Map { .. } | Type::TypeVar(_) | Type::Function { .. });
+        if !aggregate(&arg.ty()) {
+            return;
+        }
+        let callee = self.callee_name(key, func);
+        let use_of = |declared: &Type, origin: &Type| self.copy_use(key, func, idx, declared, origin);
+        let same_file = matches!(self.resolve(key, func), Res::Def { module, .. } if module == key);
+        self.check_copy(key, ix, &callee, &use_of, same_file, self.takes_caller_record(key, func, idx), arg, param, out);
+        self.check_function_value_arg(key, ix, func, arg, param, out);
+    }
+
+    /// A function handed over as a value is called with what the receiver passes it: a record of
+    /// another layout is converted to a copy on each call.
+    fn check_function_value_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
+        let (Type::Function { params: want, .. }, Type::Function { params: have, .. }) = (param, arg.ty()) else { return };
+        let inner = strip_coerce(arg);
+        if !matches!(inner, TypedExpr::LocalGet { .. }) {
+            return;
+        }
+        let mut binds: HashMap<u32, Type> = HashMap::new();
+        if let (Type::Function { params: all, .. }, TypedExpr::Call { args, .. }) = (func.ty(), self.current_call.borrow().unwrap_or(arg)) {
+            for (p, a) in all.iter().zip(args) {
+                if !matches!(p, Type::Function { .. }) {
+                    bind_tvars(p, &a.ty(), &mut binds);
+                }
+            }
+        }
+        // The values of an array literal of narrowed names were converted when the literal was built.
+        let mut origin_binds: HashMap<u32, Type> = HashMap::new();
+        if let (Type::Function { params: all, .. }, TypedExpr::Call { args, .. }) = (func.ty(), self.current_call.borrow().unwrap_or(arg)) {
+            for (p, a) in all.iter().zip(args) {
+                if !matches!(p, Type::Function { .. }) {
+                    bind_tvars(p, &literal_origin_ty(ix, a), &mut origin_binds);
+                }
+            }
+        }
+        for (j, (w, h)) in want.iter().zip(&have).enumerate() {
+            let (origin, w) = (subst_tvars(w, &origin_binds), subst_tvars(w, &binds));
+            let hidden = lin_check::compat::record_bound_of(h).is_some();
+            if w.contains_type_var() || (h.contains_type_var() && !hidden) || matches!(h, Type::Array(_) | Type::Map { .. }) {
+                continue;
+            }
+            if hidden && !w.contains_type_var() && matches!(w, Type::Object { .. }) {
+                self.copy_visiting.borrow_mut().clear();
+                self.depth.set(0);
+                let jv = self.judge_hidden(key, inner, j, &w);
+                if let Some(Verdict::Reject(r)) = jv {
+                    let callee = self.callee_name(key, inner);
+                    let what = match &r.reason {
+                        RejectReason::Write { path, declared, caller } => format!("writes {}{path} as {declared}, but this call passes a record whose field is {caller}", r.param),
+                        RejectReason::Passed { callee: c, path, declared, caller } => format!("passes {}{path} to '{c}', which writes through it as {declared}, but this call passes a record whose field is {caller}", r.param),
+                        _ => String::new(),
+                    };
+                    if !what.is_empty() {
+                        out.push(
+                            Diagnostic::error(inner.span(), format!("{callee} {what}"))
+                                .with_help(format!("declare the field with the caller's type, or pass a value typed exactly as `{callee}` expects")),
+                        );
+                        continue;
+                    }
+                }
+                self.copy_visiting.borrow_mut().clear();
+                if let Some(r) = self.layout_use(key, inner, j, &w) {
+                    let callee = self.callee_name(key, inner);
+                    self.push_layout_error(&r, format!("the value passed to {callee}"), callee, &w, inner.span(), out);
+                    continue;
+                }
+            }
+            let narrowed_copy = (!origin.contains_type_var() || origin.is_any_val()) && conversion_copies(&origin, &w);
+            // A record narrowed by `is` to a type it is not assignable to keeps its own layout, so an inline
+            // record parameter gets a converted copy of it.
+            let bound = lin_check::compat::record_bound_of(h).filter(|b| matches!(b, Type::Object { .. }) && matches!(w, Type::Object { .. }) && !lin_check::compat::is_compatible(&w, b));
+            let (declared, from) = if let Some(b) = bound.filter(|b| conversion_copies(&w, b)) {
+                (b, w.clone())
+            } else if narrowed_copy {
+                (w.clone(), origin)
+            } else if !hidden && conversion_copies(&w, h) && !self.takes_caller_record(key, inner, j) {
+                (h.clone(), w.clone())
+            } else {
+                continue;
+            };
+            self.copy_visiting.borrow_mut().clear();
+            let Some(wr) = self.copy_use(key, inner, j, &declared, &from).and_then(|u| u.write) else { continue };
+            let (w, h) = (from, &declared);
+            let name = self.callee_name(key, inner);
+            let RejectReason::WriteToCopy { path, .. } = &wr.reason else { continue };
+            let may = may_hold_wider(&w, &h);
+            out.push(
+                lost_write(
+                    inner.span(),
+                    may,
+                    format!(
+                        "{name} is called here with a {w}, but it takes a `{h}`, which holds exactly its own fields, so each call {may_pass} it a copy; {name} writes `{p}{path}`, and that write would not reach the {w}",
+                        p = wr.param,
+                        may_pass = if may { "may pass" } else { "passes" }
+                    ),
+                )
+                .with_help(format!(
+                    "declare the parameter with an inline record type (`{p}: {inline}`), which shares the caller's record",
+                    p = wr.param,
+                    inline = inline_type(h)
+                )),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_copy(&self, key: &str, ix: &ModIndex<'a>, callee: &str, use_of: &dyn Fn(&Type, &Type) -> Option<CopyUse>, same_file: bool, callee_shares: bool, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
+        let mut tos: Vec<Type> = Vec::new();
+        let mut inner = arg;
+        while let TypedExpr::Coerce { expr, to, .. } = inner {
+            tos.push(to.clone());
+            inner = expr;
+        }
+        if self.is_fresh_result(key, inner, 0) {
+            return;
+        }
+        if let TypedExpr::LocalGet { slot, ty, .. } = inner {
+            if ix.decl.get(slot).is_some_and(|d| d != ty) {
+                tos.push(ty.clone());
+            }
+        }
+        let origin = match inner {
+            TypedExpr::LocalGet { slot, .. } => ix.decl.get(slot).cloned().unwrap_or_else(|| inner.ty()),
+            _ => inner.ty(),
+        };
+        let mut from = origin.clone();
+        let mut copied: Option<Type> = None;
+        let steps = tos.len() + 1;
+        for (n, to) in tos.iter().rev().chain(std::iter::once(param)).enumerate() {
+            if to.contains_type_var() && !to.is_any_val() {
+                continue;
+            }
+            // A callee that takes the caller's own record is not handed a converted copy by its parameter.
+            let is_param_step = n + 1 == steps;
+            if conversion_copies(&from, to) && !(is_param_step && callee_shares) {
+                copied = Some(to.clone());
+            }
+            from = to.clone();
+        }
+        let Some(declared) = copied else { return };
+        if matches!(declared, Type::Array(_) | Type::Map { .. }) {
+            return;
+        }
+        self.copy_visiting.borrow_mut().clear();
+        let Some(w) = use_of(&declared, &origin).and_then(|u| u.write) else { return };
+        let RejectReason::WriteToCopy { path, .. } = &w.reason else { return };
+        let who = value_name(ix, inner);
+        let span = inner.span();
+        let pname = if w.param.is_empty() { "the argument".to_string() } else { w.param.clone() };
+        let copy_of = match inner {
+            TypedExpr::LocalGet { slot, .. } => ix.names.get(slot).cloned().unwrap_or_else(|| "value".to_string()),
+            _ => "value".to_string(),
+        };
+        let may = may_hold_wider(&origin, &declared);
+        let message = if may {
+            format!("{who} is a {origin}, and {callee} takes a `{declared}`, which holds exactly its own fields, so the call may pass a copy of {who}; {callee} writes `{pname}{path}`, and that write may not reach {who}")
+        } else {
+            format!("{who} is a {origin}, but {callee} takes a `{declared}`, which holds exactly its own fields, so the call passes a copy of {who}; {callee} writes `{pname}{path}`, and that write would not reach {who}")
+        };
+        let d = lost_write(span, may, message);
+        let d = if same_file { d.with_note(w.span, format!("the write through `{}`", pname)) } else { d };
+        out.push(d.with_help(format!(
+            "to change {who}, declare the parameter with an inline record type (`{pname}: {inline}`), which shares the caller's record; to change a copy, make it first (`val copy: {declared} = {copy_of}`) and pass that",
+            inline = inline_type(&declared),
+        )));
     }
 
     fn classify(&self, key: &str, func: &TypedExpr) -> Callee {
@@ -269,15 +660,30 @@ impl<'a> Pass<'a> {
         v
     }
 
+    /// The verdict for giving the record `real` to the inline record parameter at `idx` of the function `func`.
+    fn judge_hidden(&self, key: &str, func: &TypedExpr, idx: usize, real: &Type) -> Option<Verdict> {
+        let Res::Def { func: TypedExpr::Function { params, body, .. }, module, .. } = self.resolve(key, func) else { return None };
+        let closed = close_hidden_params(params);
+        let module = module.as_str();
+        let classify = |f: &TypedExpr| self.classify(module, f);
+        let anon_fn = |f: &TypedExpr| match self.resolve(module, f) {
+            Res::Def { func, .. } => Some(self.shared_fn(func)),
+            _ => None,
+        };
+        let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(module, f, i, r);
+        Some(judge(&closed, body, &[(idx, real.clone())], &classify, &anon_fn, &sub))
+    }
+
     fn judge_def(&self, module: &str, def: &TypedExpr, idx: usize, real: &Type) -> Option<Verdict> {
         let TypedExpr::Function { params, body, .. } = def else { return None };
         let classify = |f: &TypedExpr| self.classify(module, f);
         let anon_fn = |f: &TypedExpr| match self.resolve(module, f) {
-            Res::Def { func, .. } => Some(func.clone()),
+            Res::Def { func, .. } => Some(self.shared_fn(func)),
             _ => None,
         };
         let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(module, f, i, r);
-        Some(judge(params, body, &[(idx, real.clone())], &classify, &anon_fn, &sub))
+        let closed = close_hidden_params(params);
+        Some(judge(&closed, body, &[(idx, real.clone())], &classify, &anon_fn, &sub))
     }
 
     fn check_module(&self, key: &str, out: &mut Vec<Diagnostic>) {
@@ -387,18 +793,53 @@ impl<'a> Pass<'a> {
         }
     }
 
-    fn walk(&self, key: &str, ix: &ModIndex<'a>, e: &TypedExpr, out: &mut Vec<Diagnostic>) {
+    fn walk(&self, key: &str, ix: &ModIndex<'a>, e: &'a TypedExpr, out: &mut Vec<Diagnostic>) {
         if let TypedExpr::Call { func, args, .. } = e {
             self.check_stored_params(key, ix, func, args, out);
             if let Type::Function { params, .. } = func.ty() {
+                if args.iter().any(|a| matches!(a.ty(), Type::Function { .. })) {
+                    *self.current_call.borrow_mut() = Some(e);
+                } else {
+                    *self.current_call.borrow_mut() = None;
+                }
                 for (i, a) in args.iter().enumerate() {
                     if let Some(p) = params.get(i) {
                         self.check_arg(key, ix, func, i, a, p, out);
+                        self.check_copy_arg(key, ix, func, i, a, p, out);
+                        self.check_layout_arg(key, ix, func, i, a, p, out);
                     }
                 }
             }
         }
+        if let TypedExpr::Function { params, .. } = e {
+            for (i, p) in params.iter().enumerate() {
+                let Some(d) = &p.default else { continue };
+                let use_of = |declared: &Type, origin: &Type| self.copy_use_def(key, e, i, declared, origin);
+                self.check_copy(key, ix, "this function", &use_of, true, false, d, &p.ty, out);
+            }
+        }
         for_each_child(e, &mut |c| self.walk(key, ix, c, out));
+    }
+
+    /// A value the expression builds itself, or the result of a function that always builds its result.
+    fn is_fresh_result(&self, key: &str, e: &TypedExpr, depth: usize) -> bool {
+        match e {
+            TypedExpr::MakeObject { .. } | TypedExpr::MakeArray { .. } | TypedExpr::FromJson { .. } => true,
+            TypedExpr::Coerce { expr, .. } => self.is_fresh_result(key, expr, depth),
+            TypedExpr::If { then_br, else_br, .. } => self.is_fresh_result(key, then_br, depth) && self.is_fresh_result(key, else_br, depth),
+            TypedExpr::Block { expr, .. } => self.is_fresh_result(key, expr, depth),
+            TypedExpr::Match { arms, .. } => arms.iter().all(|a| self.is_fresh_result(key, &a.body, depth)),
+            TypedExpr::Return { value, .. } => self.is_fresh_result(key, value, depth),
+            TypedExpr::Call { func, .. } if depth < 4 => match self.resolve(key, func) {
+                Res::Def { func: TypedExpr::Function { body, .. }, module, .. } => {
+                    let mut all = self.is_fresh_result(&module, body, depth + 1) || matches!(tail_of(body), TypedExpr::Return { .. });
+                    returns_of(body, &mut |r| all &= self.is_fresh_result(&module, r, depth + 1));
+                    all
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -501,6 +942,101 @@ impl<'a> Pass<'a> {
     }
 }
 
+fn tail_of(e: &TypedExpr) -> &TypedExpr {
+    match e {
+        TypedExpr::Block { expr, .. } => tail_of(expr),
+        other => other,
+    }
+}
+
+/// Every `return` value of a function body, not looking into nested functions.
+fn returns_of<'e>(e: &'e TypedExpr, f: &mut dyn FnMut(&'e TypedExpr)) {
+    match e {
+        TypedExpr::Function { .. } => {}
+        TypedExpr::Return { value, .. } => f(value),
+        other => for_each_child(other, &mut |c| returns_of(c, f)),
+    }
+}
+
+/// Bind the type parameters of `param` from the argument type `arg`.
+fn bind_tvars(param: &Type, arg: &Type, out: &mut HashMap<u32, Type>) {
+    match (param, arg) {
+        (Type::TypeVar(id), a) if *id != u32::MAX => {
+            out.entry(*id).or_insert_with(|| a.clone());
+        }
+        (Type::Array(p), Type::Array(a)) | (Type::Iterator(p), Type::Iterator(a)) => bind_tvars(p, a, out),
+        (Type::Map { value: p, .. }, Type::Map { value: a, .. }) => bind_tvars(p, a, out),
+        (Type::Union(ms), a) => ms.iter().for_each(|m| bind_tvars(m, a, out)),
+        _ => {}
+    }
+}
+
+fn subst_tvars(t: &Type, binds: &HashMap<u32, Type>) -> Type {
+    match t {
+        Type::TypeVar(id) => binds.get(id).cloned().unwrap_or_else(|| t.clone()),
+        Type::Array(e) => Type::Array(Box::new(subst_tvars(e, binds))),
+        other => other.clone(),
+    }
+}
+
+/// The error, or for a value that may be exactly the target type at run time the warning, for a write
+/// that goes to a copy.
+fn lost_write(span: lin_common::Span, may: bool, message: String) -> Diagnostic {
+    if may { Diagnostic::warning(span, message) } else { Diagnostic::error(span, message) }
+}
+
+/// The type of an array literal as its elements were declared: an element that is a narrowed name has
+/// the type it was declared with.
+fn literal_origin_ty(ix: &ModIndex<'_>, e: &TypedExpr) -> Type {
+    if let TypedExpr::MakeArray { elements, .. } = strip_coerce(e) {
+        if let Some(TypedExpr::LocalGet { slot, ty, .. }) = elements.first().map(strip_coerce) {
+            if let Some(d) = ix.decl.get(slot).filter(|d| *d != ty) {
+                return Type::Array(Box::new(d.clone()));
+            }
+        }
+    }
+    e.ty()
+}
+
+/// The parameters with each inline record parameter typed as the record it declares.
+fn close_hidden_params(params: &[TypedParam]) -> Vec<TypedParam> {
+    let mut closed = params.to_vec();
+    for p in closed.iter_mut() {
+        if let Some(Type::Object { fields, .. }) = lin_check::compat::record_bound_of(&p.ty) {
+            p.ty = Type::object_sealing(fields);
+        }
+    }
+    closed
+}
+
+fn strip_coerce(mut e: &TypedExpr) -> &TypedExpr {
+    while let TypedExpr::Coerce { expr, .. } = e {
+        e = expr;
+    }
+    e
+}
+
+/// How a diagnostic names the value an argument expression reads.
+fn value_name(ix: &ModIndex<'_>, e: &TypedExpr) -> String {
+    match e {
+        TypedExpr::LocalGet { slot, .. } => ix.names.get(slot).map(|n| format!("`{}`", n)),
+        _ => None,
+    }
+    .unwrap_or_else(|| "this value".to_string())
+}
+
+/// The inline spelling of a record type: its fields without its name.
+fn inline_type(t: &Type) -> String {
+    match t {
+        Type::Object { fields, .. } => {
+            let fs: Vec<String> = fields.iter().map(|(k, v)| format!("\"{}\": {}", k, v)).collect();
+            format!("{{ {} }}", fs.join(", "))
+        }
+        Type::Union(ms) => ms.iter().map(inline_type).collect::<Vec<_>>().join(" | "),
+        other => other.to_string(),
+    }
+}
+
 fn is_fresh(e: &TypedExpr) -> bool {
     match e {
         TypedExpr::MakeObject { .. } | TypedExpr::MakeArray { .. } => true,
@@ -514,8 +1050,9 @@ fn is_fresh(e: &TypedExpr) -> bool {
 /// by import path.
 pub fn check_module(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> Vec<Diagnostic> {
     set_decls(std::iter::once(module).chain(imports.values()));
-    let pass = Pass { main: module, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0) };
+    let pass = Pass { main: module, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()) };
     let mut out = Vec::new();
     pass.check_module(MAIN, &mut out);
+    pass.check_narrowed_copies(MAIN, &mut out);
     out
 }

@@ -5323,7 +5323,7 @@ print("${qs}")
 
 #[test]
 fn test_anon_record_param_value_forms_forW() {
-    let out = run(r##"import { print } from "std/io"
+    let err = run_expect_err(r##"import { print } from "std/io"
 import { map, for } from "std/iter"
 type S = { "s": Int32 }
 type B = { "s": Int32, "t": String }
@@ -5333,7 +5333,7 @@ val qs: B[] = [{ "s": 1, "t": "x" }]
 qs.for(bumpN)
 print("${qs}")
 "##);
-    assert_eq!(out, vec![r#"[{"s": 1, "t": "x"}]"#]);
+    assert!(err.contains("would not reach"), "{err}");
 }
 
 #[test]
@@ -5411,7 +5411,7 @@ print("${q}")
 
 #[test]
 fn test_anon_record_param_value_forms_wideN() {
-    let out = run(r##"import { print } from "std/io"
+    let err = run_expect_err(r##"import { print } from "std/io"
 import { map, for } from "std/iter"
 type S = { "s": Int32 }
 type B = { "s": Int32, "t": String }
@@ -5421,7 +5421,7 @@ val q: B = { "s": 1, "t": "x" }
 bumpN(q)
 print("${q}")
 "##);
-    assert_eq!(out, vec![r#"{"s": 1, "t": "x"}"#]);
+    assert!(err.contains("would not reach"), "{err}");
 }
 
 #[test]
