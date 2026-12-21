@@ -450,3 +450,12 @@ fn test_a_declared_record_return_of_an_imported_value_or_function_keeps_the_reco
     ]);
     assert!(ok && !text.contains("would not reach"), "got: {text}");
 }
+
+#[test]
+fn test_a_variant_stored_in_a_sum_array_is_a_copy_when_written() {
+    let src = format!(
+        "{SUM}import {{ push }} from \"std/array\"\nval ss: S[] = []\npush(ss, a)\nval e = ss[0]\nmatch e\n  is A =>\n    e[\"v\"] = e[\"v\"] + 1\n    null\n  else => null\n"
+    );
+    let (ok, text) = check(&src);
+    assert!(!ok && text.contains("stored in an array of"), "{text}");
+}
