@@ -15,7 +15,7 @@
 //!
 //! A fresh array literal is never aliased and is always accepted.
 
-use crate::anon_safety::{may_hold_wider, container_pair, conversion_copies, judge, judge_copy, judge_layout, module_copy_writes, record_is_exact, set_decls, view_is_exact, Callee, CopyUse, Reject, RejectReason, Verdict};
+use crate::anon_safety::{unfolded, may_hold_wider, container_pair, conversion_copies, judge, judge_copy, judge_layout, module_copy_writes, record_is_exact, set_decls, view_is_exact, Callee, CopyUse, Reject, RejectReason, Verdict};
 use lin_check::typed_ir::{TypedExpr, TypedModule, TypedParam, TypedStmt, TypedStringPart};
 use lin_check::types::Type;
 use lin_common::Diagnostic;
@@ -37,6 +37,8 @@ struct ModIndex<'a> {
     narrowed: bool,
     /// Whether some call hands an argument of one record type to a parameter of another.
     converting_call: bool,
+    /// The slots of the module's own top-level values and imports.
+    toplevel: HashSet<usize>,
 }
 
 fn index_pattern(p: &lin_check::typed_ir::TypedPattern, ix: &mut ModIndex<'_>) {
@@ -260,6 +262,13 @@ impl<'a> Pass<'a> {
         if let Some(m) = self.module(key) {
             for s in &m.statements {
                 index_stmt(s, &mut ix);
+                match s {
+                    TypedStmt::Val { slot, .. } | TypedStmt::Var { slot, .. } => {
+                        ix.toplevel.insert(*slot);
+                    }
+                    TypedStmt::Import { bindings, .. } => ix.toplevel.extend(bindings.iter().map(|b| b.slot)),
+                    _ => {}
+                }
             }
         }
         let ix = Rc::new(ix);
@@ -436,9 +445,14 @@ impl<'a> Pass<'a> {
     fn check_narrowed_copies(&self, key: &str, out: &mut Vec<Diagnostic>) {
         let Some(m) = self.module(key) else { return };
         let ix = self.index_of(key);
-        if !ix.narrowed && !ix.converting_call {
+        let returning_copy = ix.fns.values().any(|f| self.returned_copy(key, f).is_some());
+        if !ix.narrowed && !ix.converting_call && !returning_copy {
             return;
         }
+        let returned_copy = |f: &TypedExpr| match self.resolve(key, f) {
+            Res::Def { func, module, .. } => self.returned_copy(&module, func),
+            _ => None,
+        };
         let classify = |f: &TypedExpr| self.classify(key, f);
         let anon_fn = |f: &TypedExpr| match self.resolve(key, f) {
             Res::Def { func, .. } => Some(self.shared_fn(func)),
@@ -451,22 +465,69 @@ impl<'a> Pass<'a> {
         };
         let shares = |f: &TypedExpr, i: usize| self.takes_caller_record(key, f, i);
         let seen: HashSet<u32> = out.iter().map(|d| d.span.start).collect();
-        for r in module_copy_writes(&m.statements, &ix.decl, &classify, &anon_fn, &sub, &copy_sub, &shares) {
-            let RejectReason::WriteToCopy { declared, caller, .. } = &r.reason else { continue };
+        for r in module_copy_writes(&m.statements, &ix.decl, &classify, &anon_fn, &sub, &copy_sub, &shares, &returned_copy) {
+            let RejectReason::WriteToCopy { declared, caller, path } = &r.reason else { continue };
             if seen.contains(&r.span.start) {
                 continue;
             }
             let may = may_hold_wider(caller, declared);
-            let message = if may {
-                format!("this write may go to a copy: the value is a {caller} narrowed to `{declared}`, which holds exactly its own fields, so it is a copy unless the value was built as exactly that type")
-            } else {
-                format!("this writes to a copy: the value is a {caller} that was converted to a `{declared}` (which holds exactly its own fields), so the write would not reach the original value")
+            let returned = path.starts_with(crate::anon_safety::RETURNED_COPY);
+            let message = match (may, returned) {
+                (true, true) => format!("this write may go to a copy: the function returns a {caller} as its declared `{declared}`, which holds exactly its own fields, so the result is a copy unless the function built it as exactly that type"),
+                (false, true) => format!("this writes to a copy: the function returns a {caller} that it converts to its declared `{declared}` (which holds exactly its own fields), so the write would not reach the {caller}"),
+                (true, false) => format!("this write may go to a copy: the value is a {caller} narrowed to `{declared}`, which holds exactly its own fields, so it is a copy unless the value was built as exactly that type"),
+                (false, false) => format!("this writes to a copy: the value is a {caller} that was converted to a `{declared}` (which holds exactly its own fields), so the write would not reach the original value"),
             };
-            let help = format!(
-                "write through the name that was tested (`name[\"field\"] = ..` changes the original), or make the copy explicit with an annotation (`val copy: {declared} = ..`)"
-            );
+            let help = if returned {
+                format!("declare the function's return type as `{caller}` so it returns the record itself, or have the function build its own copy of it (`{{ ...value }}`)")
+            } else {
+                format!("write through the name that was tested (`name[\"field\"] = ..` changes the original), or make the copy explicit with an annotation (`val copy: {declared} = ..`)")
+            };
             out.push(lost_write(r.span, may, message).with_help(help));
         }
+    }
+
+    /// The declared record return type of `def` and the type of the record it hands back converted to it,
+    /// when the function returns a record it did not build (a module value, a field or element, a call
+    /// result) as a record with fewer fields: each caller then gets a copy. A returned parameter is the
+    /// caller's own argument and is judged at the call. When only some returns are such records the
+    /// origin includes the inline return type, so a write through the result is a warning.
+    fn returned_copy(&self, key: &str, def: &TypedExpr) -> Option<(Type, Type)> {
+        let TypedExpr::Function { params, body, ret_type, .. } = def else { return None };
+        if !matches!(unfolded(ret_type), Type::Object { .. }) {
+            return None;
+        }
+        let ix = self.index_of(key);
+        let outer = &ix.toplevel;
+        let mut origins: Vec<Type> = Vec::new();
+        let mut exact = false;
+        let mut judge = |leaf: &TypedExpr| {
+            let inner = strip_coerce(leaf);
+            let is_param = |slot: usize| params.iter().any(|p| p.slot == slot);
+            let shared = match inner {
+                TypedExpr::LocalGet { slot, .. } => outer.contains(slot) && !is_param(*slot),
+                TypedExpr::FieldGet { .. } | TypedExpr::Index { .. } => root_slot(inner).is_some_and(|r| outer.contains(&r) || is_param(r)),
+                TypedExpr::Call { func, .. } => matches!(self.resolve(key, func), Res::Def { .. }) && !self.is_fresh_result(key, inner, 0),
+                _ => false,
+            };
+            let origin = inner.ty();
+            if !shared || origin.contains_type_var() || !matches!(unfolded(&origin), Type::Object { .. }) || !conversion_copies(&origin, ret_type) {
+                exact = true;
+            } else if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        };
+        leaves_of(body, &mut judge);
+        returns_of(body, &mut |r| leaves_of(r, &mut judge));
+        if origins.is_empty() {
+            return None;
+        }
+        if exact {
+            let Type::Object { fields, .. } = unfolded(ret_type) else { return None };
+            origins.push(Type::object_sealing(fields));
+        }
+        let origin = if origins.len() == 1 { origins.remove(0) } else { Type::Union(origins) };
+        Some((ret_type.clone(), origin))
     }
 
     /// An argument that the call converts to a copy of the caller's record, handed to a function that
@@ -627,17 +688,21 @@ impl<'a> Pass<'a> {
             _ => "value".to_string(),
         };
         let may = may_hold_wider(&origin, &declared);
+        let sum = Type::sum_type_eligible(&unfolded(&declared));
+        let holds = if sum { "a sum, which stores its own copy of a variant's fields" } else { "which holds exactly its own fields" };
         let message = if may {
-            format!("{who} is a {origin}, and {callee} takes a `{declared}`, which holds exactly its own fields, so the call may pass a copy of {who}; {callee} writes `{pname}{path}`, and that write may not reach {who}")
+            format!("{who} is a {origin}, and {callee} takes a `{declared}`, {holds}, so the call may pass a copy of {who}; {callee} writes `{pname}{path}`, and that write may not reach {who}")
         } else {
-            format!("{who} is a {origin}, but {callee} takes a `{declared}`, which holds exactly its own fields, so the call passes a copy of {who}; {callee} writes `{pname}{path}`, and that write would not reach {who}")
+            format!("{who} is a {origin}, but {callee} takes a `{declared}`, {holds}, so the call passes a copy of {who}; {callee} writes `{pname}{path}`, and that write would not reach {who}")
         };
         let d = lost_write(span, may, message);
         let d = if same_file { d.with_note(w.span, format!("the write through `{}`", pname)) } else { d };
-        out.push(d.with_help(format!(
-            "to change {who}, declare the parameter with an inline record type (`{pname}: {inline}`), which shares the caller's record; to change a copy, make it first (`val copy: {declared} = {copy_of}`) and pass that",
-            inline = inline_type(&declared),
-        )));
+        let help = if sum {
+            format!("a sum value is its own node, not the `{origin}` record it was built from, so no parameter of the sum type can share {who}: take the variant where the function writes (`{pname}: {origin}`), or build the sum first (`val sum: {declared} = {copy_of}`), pass that and read the result from `sum`")
+        } else {
+            format!("to change {who}, declare the parameter with an inline record type (`{pname}: {inline}`), which shares the caller's record; to change a copy, make it first (`val copy: {declared} = {copy_of}`) and pass that", inline = inline_type(&declared))
+        };
+        out.push(d.with_help(help));
     }
 
     fn classify(&self, key: &str, func: &TypedExpr) -> Callee {
@@ -946,6 +1011,29 @@ fn tail_of(e: &TypedExpr) -> &TypedExpr {
     match e {
         TypedExpr::Block { expr, .. } => tail_of(expr),
         other => other,
+    }
+}
+
+/// The slot a chain of field and element reads starts from.
+fn root_slot(e: &TypedExpr) -> Option<usize> {
+    match strip_coerce(e) {
+        TypedExpr::LocalGet { slot, .. } => Some(*slot),
+        TypedExpr::FieldGet { object, .. } | TypedExpr::Index { object, .. } => root_slot(object),
+        _ => None,
+    }
+}
+
+/// The values an expression may evaluate to, through blocks, `if` and `match`.
+fn leaves_of<'e>(e: &'e TypedExpr, f: &mut dyn FnMut(&'e TypedExpr)) {
+    match strip_coerce(e) {
+        TypedExpr::Block { expr, .. } => leaves_of(expr, f),
+        TypedExpr::If { then_br, else_br, .. } => {
+            leaves_of(then_br, f);
+            leaves_of(else_br, f);
+        }
+        TypedExpr::Match { arms, .. } => arms.iter().for_each(|a| leaves_of(&a.body, f)),
+        TypedExpr::Return { .. } => {}
+        _ => f(e),
     }
 }
 

@@ -725,7 +725,10 @@ impl Checker {
             Some(rt) if !Self::is_bare_number(rt) => {
                 let ret = self.resolve_type_with_number(rt).map_err(|e| Diagnostic::error(span, e))?;
                 let ptys: Vec<Type> = typed_params.iter().map(|p| p.ty.clone()).collect();
-                Some(crate::compat::hidden_return(ret, &ptys, self.bound_returns.get(&span.start)))
+                let bound = self.bound_returns.get(&span.start).cloned();
+                let handed = crate::compat::hidden_return(ret, &ptys, bound.as_ref());
+                // The record types a body hands back were named before the block's aliases were resolved.
+                Some(if bound.is_some_and(|b| !b.shared.is_empty()) { self.expand_named_aliases(&handed) } else { handed })
             }
             // ADR-018: no written return type, but the binding's annotation fixes a concrete one —
             // check the body against it (so literals adopt its width, string-literal singletons
@@ -1290,7 +1293,10 @@ impl Checker {
             Some(rt) if !Self::is_bare_number(rt) => {
                 let ret = self.resolve_type_with_number(rt).map_err(|e| Diagnostic::error(span, e))?;
                 let ptys: Vec<Type> = typed_params.iter().map(|p| p.ty.clone()).collect();
-                Some(crate::compat::hidden_return(ret, &ptys, self.bound_returns.get(&span.start)))
+                let bound = self.bound_returns.get(&span.start).cloned();
+                let handed = crate::compat::hidden_return(ret, &ptys, bound.as_ref());
+                // The record types a body hands back were named before the block's aliases were resolved.
+                Some(if bound.is_some_and(|b| !b.shared.is_empty()) { self.expand_named_aliases(&handed) } else { handed })
             }
             _ => None,
         };

@@ -120,6 +120,13 @@ pub type CopySub<'a> = dyn Fn(&TypedExpr, usize, &Type, &Type) -> Option<CopyUse
 /// Whether the function called takes the caller's own record at an argument position.
 pub type SharesFn<'a> = dyn Fn(&TypedExpr, usize) -> bool + 'a;
 
+/// The path marker of a copy that a function returned.
+pub const RETURNED_COPY: &str = "\u{21a9}";
+
+/// The declared record return type of a known function and the type of the shared record it converts to that
+/// type, when its result is such a copy.
+pub type ReturnedCopyFn<'a> = dyn Fn(&TypedExpr) -> Option<(Type, Type)> + 'a;
+
 pub type LayoutSub<'a> = dyn Fn(&TypedExpr, usize, &Type) -> Option<Reject> + 'a;
 
 fn contains_copied(k: &Kind) -> bool {
@@ -141,7 +148,7 @@ fn non_null(t: &Type) -> Type {
     }
 }
 
-fn unfolded(t: &Type) -> Type {
+pub fn unfolded(t: &Type) -> Type {
     let mut t = t.clone();
     for _ in 0..8 {
         match unfold(&t) {
@@ -444,6 +451,8 @@ struct Walker<'a> {
     layout_sub: Option<&'a LayoutSub<'a>>,
     /// Whether a known function takes the caller's own record at an argument position (an inline record parameter).
     shares: Option<&'a SharesFn<'a>>,
+    /// A call of a known function whose declared record return converts a shared record to a copy.
+    returned_copy: Option<&'a ReturnedCopyFn<'a>>,
 }
 
 fn is_fresh_literal(e: &TypedExpr) -> bool {
@@ -733,6 +742,10 @@ impl Walker<'_> {
     /// Whether the function called through `func` may write through its `idx`th argument, when
     /// that function is known and shallow enough to look into; otherwise it is assumed to.
     fn arg_written(&self, func: &TypedExpr, idx: usize) -> bool {
+        self.arg_written_as(func, idx, Kind::Exact)
+    }
+
+    fn arg_written_as(&self, func: &TypedExpr, idx: usize, seed: Kind) -> bool {
         if self.depth >= 3 {
             return true;
         }
@@ -740,7 +753,7 @@ impl Walker<'_> {
         let TypedExpr::Function { params, body, .. } = &*def else { return true };
         let Some(p) = params.get(idx) else { return true };
         let mut env = HashMap::new();
-        env.insert(p.slot, Kind::Exact);
+        env.insert(p.slot, seed);
         let mut w = Walker {
             classify: self.classify,
             anon_fn: self.anon_fn,
@@ -763,6 +776,7 @@ impl Walker<'_> {
             layouts: HashMap::new(),
             layout_sub: None,
             shares: None,
+            returned_copy: None,
         };
         let top = w.eval(&body);
         w.escape(&top);
@@ -1010,6 +1024,9 @@ impl Walker<'_> {
                 }
                 if let Some(k) = ret_copied {
                     return k;
+                }
+                if let Some((declared, origin)) = self.returned_copy.and_then(|f| f(func)) {
+                    return Kind::Copied(declared, origin, RETURNED_COPY.to_string());
                 }
                 Kind::Plain
             }
@@ -1299,7 +1316,7 @@ pub fn judge(
     if !any_view {
         return Verdict::Share;
     }
-    let mut w = Walker { classify, anon_fn, sub, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false, may_alias: HashSet::new(), copy_sub: None, copy_use: CopyUse::default(), fn_depth: 0, copy_writes: Vec::new(), decl: None, layouts: HashMap::new(), layout_sub: None, shares: None };
+    let mut w = Walker { classify, anon_fn, sub, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false, may_alias: HashSet::new(), copy_sub: None, copy_use: CopyUse::default(), fn_depth: 0, copy_writes: Vec::new(), decl: None, layouts: HashMap::new(), layout_sub: None, shares: None, returned_copy: None };
     let top = w.eval(body);
     w.escape(&top);
     if let Some(r) = w.reject {
@@ -1355,6 +1372,7 @@ pub fn judge_copy(
         layouts: HashMap::new(),
         layout_sub: None,
         shares: None,
+        returned_copy: None,
     };
     let top = w.eval(body);
     let mut u = w.copy_use;
@@ -1373,6 +1391,7 @@ pub fn module_copy_writes(
     sub: &SubJudge<'_>,
     copy_sub: &CopySub<'_>,
     shares: &SharesFn<'_>,
+    returned_copy: &ReturnedCopyFn<'_>,
 ) -> Vec<Reject> {
     let mut w = Walker {
         classify,
@@ -1396,6 +1415,7 @@ pub fn module_copy_writes(
         layouts: HashMap::new(),
         layout_sub: None,
         shares: Some(shares),
+        returned_copy: Some(returned_copy),
     };
     for s in stmts {
         w.stmt(s);
@@ -1440,6 +1460,7 @@ pub fn judge_layout(
         layouts: HashMap::from([(p.slot, caller.clone())]),
         layout_sub: Some(layout_sub),
         shares: None,
+        returned_copy: None,
     };
     w.eval(body);
     w.copy_writes.into_iter().next()
