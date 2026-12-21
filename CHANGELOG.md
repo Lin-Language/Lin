@@ -1,7 +1,370 @@
 # Changelog
 
 All notable changes to Lin are documented here.
-## [2.0.2](https://github.com/Lin-Language/Lin/compare/v2.0.1...v2.0.2) - 2026-12-15
+## [2.0.3](https://github.com/Lin-Language/Lin/compare/v2.0.2...v2.0.3) - 2026-12-21
+
+### What can break when upgrading from 2.0.2
+
+2.0.3 is the first public 2.x release and the first with `return`. Most programs build unchanged; these are the cases that need an edit.
+
+- **`return` in multi-statement bodies.** A function body that is a single expression still returns it implicitly. A body with more than one statement now needs `return` for its result.
+- **Null checks don't survive everything.** A check like `if x != null` no longer narrows `x` after anything that might undo it (an assignment, or a call that can write to it), or inside a loop body or function literal. Check again where the compiler asks.
+- **Looser list types need a copy.** A list can't be used as two different element types at once. Write `[...names]` to make a copy with the other type.
+- **Records passed to functions with inline record parameters are the caller's record.** Writes inside the function now reach the caller's record, where 2.0.2 sometimes changed a copy.
+- **Writes that would be lost are compile errors.** Passing a record to a parameter of a narrower named type, or a variant to a sum-typed parameter, makes a copy. If the function writes to that copy, the call is now refused, with a message saying how to keep the write. Writing to a returned copy is refused the same way. Explicit copies such as `val v: Named = user`, and storing a record in a declared `Named[]`, are still allowed.
+- **A few other programs 2.0.2 accepted are now refused** because they lost a write silently: storing a wider record into another parameter's list or map, writes through a list returned under a declared list type, and similar cases. Each error explains the copy and the fix.
+
+Known limits: a call through a function held in a variable is not checked for lost writes (spec §13).
+
+
+### Bug Fixes
+
+- **codegen**: Release the owned box when a union-receiver field read projects into a sum node
+- **ir**: Keep a var assigned as a branch tail, merge && / || RHS rebinds, support local mutual recursion; fix(check): invalidate stale var narrowing in all enclosing scopes
+- **ir**: Lambda-lift local mutual recursion; fix(ir): stop sinking vals whose call may have effects; fix(check): closure-assigned vars are not narrowed in closures, int-literal types are numbers; fix(lex): keep line breaks before synthetic tokens; fix(codegen): capture descriptor symbol names
+- **ir**: Place local function groups after the bindings they capture; fix(check): literal unions outside Int32 are not operands; remove narrowing changes
+- **check**: Var narrowing as a flow analysis
+- **check**: Closures that escape a finished callback stay reachable; per-function non-retaining callee list
+- Keep an empty array branch joined with a non-array type; near-linear postdom and liveness; large compiler stack
+- Canonicalise the executable directory so it matches sourceDir on every platform
+- Fix merge
+- Materialise empty arrays in the joined type through objects, spreads and calls
+- Named function with anonymous record params as a combinator callback
+- By-name callbacks with anonymous record params act on the caller's record
+- Drop the compile error for stored anonymous-record-parameter functions
+- A static array literal stored under several globals is one aliased array, keep it on the heap
+- Return in unit functions, formatter keeps meaning and comments, migrate fixtures
+- **check**: Early returns are equivalent to tail values in narrowing, typing, widening, lowering and the formatter
+- **check**: Literal-pattern arms, dynamic literal retag, returns in initialisers, stream affinity, thunk globals, parser branch column
+- Return in non-block lambda bodies, index facts after survivors, match stream flow, migrate-return atomicity
+- Unreachable fallthrough of an all-paths-return inline lambda body no longer feeds the exit phi
+- Store integer-literal types with a member outside Int32 as Int64
+- Keep bare narrow literal types in records, parse negative wide literal patterns
+- Reject a wide literal type where an integer it does not fit is expected, keep containers invariant across storage widths, reject integer literal types beyond Int64
+- Print i64::MIN as an Int64 however it is lexed, reject a negated literal below it
+- Reject or copy unsafe sharing of a caller's record with an inline record parameter, and keep a spread from retyping earlier fields
+- A spread cannot retype fields written before it; tests and docs for inline record parameter sharing
+- A record literal assigned into a sum array is built as the sum's node; tests for the fault fixture and the shared node
+- A spread of a dynamic value types earlier fields AnyVal instead of being an error
+- A library mutator writes through only its mutated argument; two different views joined are opaque; explain a dynamic-spread type mismatch
+- Assigning a slot of a literal built in the function is not a write through a parameter
+- Storing an inline record parameter in a map or array is not a write through it
+- A nested record or record array read at a different type no longer leaks the converted value
+- A looser view of an array or map is refused unless the callee only reads it
+- View analysis follows match, rest destructuring and var; library functions that keep an argument are not read-only
+- Classify library functions by module and name from one shared table; unlisted functions may write; clearer message when a callee cannot be seen
+- A narrowed read of a nullable numeric array element reads the stored value
+- A module var read by a closure in a narrowed branch keeps its initial value
+- An index fact no longer outlives a write through another name or a function literal boundary
+- A structural is on a map, a sum field and a nested nullable field no longer crash; nested and null writes reach the stored value
+- **check**: A sum-typed scrutinee keeps the tag-based narrowing
+- **check**: Only a same-record test's facts survive a read-only call
+- **rc**: A store into a container counts as a clobber of a borrowed read of it; test-origin facts survive read-only calls
+- **ir**: Release the sum nodes a frame holds when a fault unwinds through it
+- **codegen**: Release the arguments a closure wrapper projected when its body faults
+- **codegen**: Release a tail-call slot's owned value when its function faults
+- **ir**: A value held only for a later merge is released when its function faults
+- **codegen**: Free the argument boxes of an indirect closure call when the callee faults
+- **ir**: Release the value of an element store that faults on an out-of-range index
+- **codegen**: Do not let LLVM assume a closure release leaves its captures alone
+
+### Documentation
+
+- Say which record fields toString prints
+- Correct the struct-of-arrays snippet and claims
+- Record measured flat-array header hoisting results
+- Refresh the struct-of-arrays numbers against host-tuned Rust
+- Scan-loop hoist and partial unroll in the performance catalogue
+- Keep the length-load comment with its load
+- Docs and tests for the single-expression body rule; warn on discarded call results
+- Early returns and the flow analysis
+- Drop return from single-expression examples, describe return in the Lin guide
+- Catalogue sum-array stores, immortal variants and in-place parsing; update IR snapshots
+- PR number in the sum-array catalogue rows
+- **bench**: Do not attribute C# gaps from a generic-target NativeAOT build
+- Docs, LSP: ADR-050, spec 5.9.1; hidden parameter never shown in editor output
+- Looser array and map views in the specification; unit tests
+- Narrowing is dropped by possibly aliasing writes and function literals
+- Same-record narrowing (spec 13, 19.1, ADR-015)
+- Colour return in the docs site's code examples
+- Per-call judgement of stores into inline record parameters
+- Per-parameter decision, joins of locals, record returns and stored parameters for inline record parameters
+- Joins of declared record returns, literal arguments and records holding the parameter
+- Restore the ADR-050 limits bullets after the merge
+
+### Features
+
+- Return statements (Node.js-style; implicit only for one-line bodies)
+- Implicit return for any single-expression body that is not an indented block
+- Make return a checked, lowered statement instead of an AST rewrite
+- Forgotten-return warning, migrate-return fixes, tests and docs
+- **check**: A structural is on one matching record member keeps the value as that record
+- **check**: Read and write a same-record binding through its stored value
+- **check**: A write through a record narrowing of a boxed value reaches the stored value
+- **check**: A call to a read-only library function keeps the facts
+- **check**: A structural is on a hidden record parameter plans from its declared record
+
+### Other
+
+- Merge pull request #998 from Lin-Language/fix/if-is-narrow-leak
+
+fix(codegen): release the owned box when a union-receiver field read projects into a sum node
+- Merge pull request #1001 from Lin-Language/docs/record-extra-fields
+
+docs: say which record fields toString prints
+- Particle layout study (records vs struct of arrays) with Rust references
+- Merge origin/master
+- Merge pull request #1000 from Lin-Language/fix/branch-tail-assign
+
+fix(ir): lost branch-tail assignments, dropped effectful calls, local mutual recursion
+- Merge remote-tracking branch 'origin/master' into bench/particle-layout
+- Merge pull request #1003 from Lin-Language/bench/particle-layout
+
+bench: particle layout study and struct-of-arrays guidance
+- Merge origin/master into perf/scalar-array-tbaa
+- Var narrowing as a flow analysis
+- Adopt joined array type for empty array branches
+- Merge origin/master
+- Merge pull request #1002 from Lin-Language/fix/anyval-empty-array-and-postdom
+
+fix: AnyVal empty-array joins, near-linear compile time in long functions, deep nesting, executableDir
+- Merge origin/master
+- Merge pull request #1005 from Lin-Language/fix/var-narrowing
+
+fix(check): var narrowing as a flow analysis
+- Merge origin/master into perf/scalar-array-tbaa
+- Merge pull request #1006 from Lin-Language/perf/scalar-array-tbaa
+
+perf(codegen): vectorise loops over every flat scalar array type
+- **dijkstra**: Declare the graph as Edge[][]; fix(fmt): keep the parentheses of an argument lambda with a return type
+- Merge pull request #1007 from Lin-Language/bench/dijkstra-types
+
+fix(fmt): keep parentheses on typed argument lambdas; type the dijkstra benchmark graph
+- Merge bench/dijkstra-types
+- Merge pull request #1008 from Lin-Language/perf/scan-loop
+
+perf: hoist flat-array data pointer and partially unroll scan loops
+- Merge pull request #1009 from Lin-Language/fix/reduce-unannotated-reducer
+
+fix: by-name callbacks with anonymous record params (segfaults and lost writes)
+- Build the Rust comparison programs for the host CPU
+- Merge pull request #1012 from Lin-Language/bench/native-rust
+
+bench: build the Rust comparison programs for the host CPU
+- Merge origin/master into feat/return-statement
+- Merge remote-tracking branch 'origin/master' into feat/return-statement
+- Check early returns flow to the declared return type in the mono verifier
+- A single-expression function body returns its value however it is laid out; redo the migration from master
+- Merge master: flow-based narrowing, local function groups; migrate new .lin and test programs
+- Materialise empty arrays in every returned value; tests for early returns with flow narrowing, local function groups, short-circuit reassignment and val sinking
+- Keep a narrowing after a diverging branch unless the surviving branch widened it; generator cases for early returns with flow analysis
+- Merge remote-tracking branch 'origin/master' into feat/return-statement
+- Merge remote-tracking branch 'origin/master' into feat/return-statement
+- Merge pull request #995 from Lin-Language/feat/return-statement
+
+feat!: return statements (single-expression bodies return implicitly)
+- Merge origin/master into fix/static-array-alias
+- Merge pull request #1013 from Lin-Language/fix/static-array-alias
+
+fix: keep an array aliased by another global on the heap instead of static storage
+- Merge remote-tracking branch 'origin/master' into fix/literal-union-width
+- Merge fix/static-array-alias into fix/literal-union-width
+- Merge origin/master into fix/literal-union-width
+- Merge origin/master into fix/literal-union-width
+- Merge pull request #1011 from Lin-Language/fix/literal-union-width
+
+fix: store integer-literal unions with a member outside Int32 as Int64
+- Inline record parameter safety analysis refinements
+- Merge remote-tracking branch 'origin/master' into perf/sum-arrays
+- Interp uses a tagged-union token type like the Rust enum
+- Merge remote-tracking branch 'origin/master' into perf/sum-arrays
+- Merge pull request #1015 from Lin-Language/perf/sum-arrays
+
+perf: arrays of sum types without boxes, generated drops, immortal variants, in-place substring parsing
+- Merge remote-tracking branch 'origin/master' into fix/inline-record-safety
+- Merge origin/master into bench/java-csharp-nim
+- Merge pull request #1019 from Lin-Language/bench/java-csharp-nim
+
+test(bench): add Java, C# and Nim to the cross-language comparison
+- Merge remote-tracking branch 'origin/master' into fix/inline-record-safety
+- Hidden record-bounded type parameter for inline record parameters, bounds persisted in the module cache
+- Judge sharing of hidden record parameters at instantiation
+- Unions for joins, spread, overload ranking, value forms
+- Bound check at call sites, declared view in patterns
+- Nested sealing, annotated local, errors for joins, tests updated
+- Join error at instantiation, tests adjusted
+- Merge pull request #1020 from Lin-Language/fix/inline-record-safety
+
+Fix memory-safety holes when a caller's record is shared with an inline record parameter
+- Merge origin/master into feat/inline-record-generics
+- Whole-parameter flows at the hidden type share, unions of records are written in place, alias parameters get the hidden parameter
+- Annotated local takes exactly the declared fields; docs and tests
+- Delete the per-layout specialisation: every inline record parameter, alias instances included, takes the hidden parameter; docs
+- A write into a wider nested record of an inline parameter reaches the caller's record
+- A join of an inline parameter with a fresh record that is only read is typed at the declared record
+- A read-only join pushes each read into its branches so the source is read live; tests for writes to the source
+- Merge pull request #1027 from Lin-Language/fix/array-element-writes
+
+fix: a looser view of an array or map can only be taken by a function that does not write it
+- Merge origin/master into feat/inline-record-generics; hidden parameters converted to the declared record are judged for looser array and map views
+- Hidden parameters: accept looser container views as master does, refuse returning or storing one
+- Merge origin/master into fix/nullable-reads
+- Merge pull request #1032 from Lin-Language/fix/nullable-reads
+
+fix: nullable array element reads after a null check, and module vars captured in narrowed branches
+- Merge remote-tracking branch 'origin/master' into feat/inline-record-generics
+- Index narrowing sees through an inline record parameter
+- Merge origin/master into fix/stale-narrowing
+- Merge remote-tracking branch 'origin/master' into fix/stale-narrowing
+- Merge pull request #1033 from Lin-Language/fix/stale-narrowing
+
+fix: an index fact no longer outlives a write through another name or a function literal boundary
+- Merge remote-tracking branch 'origin/master' into feat/inline-record-generics
+- Check record literal arguments and defaults against an inline record parameter's declared fields
+- Merge pull request #1026 from Lin-Language/feat/inline-record-generics
+
+An inline record parameter keeps the caller's record type
+- Carry the element type of an array or map of inline records as a hidden parameter; refuse a write that would reach a copy of an element
+
+An inline record parameter that is the element of an array or map, at any depth, is bounded by the declared fields
+like a single inline record parameter, so the function reads and writes the caller's own records and a returned
+element keeps the caller's type. A looser array of inline records in a union or field is given a copy of each
+differing element, and a write through it, including from a callback, is a compile error.
+
+Fixes #1035
+- A record literal checked against a union of records is built as the member it matches, so the join shares the other record
+
+A branch literal directed at a union of records was typed as an unsealed record, which made the union a map-backed
+one and copied the record on the other branch. It is now typed as the sealed member, so the join holds the record
+itself.
+
+Fixes #1031
+- A generic function handed a sum-typed element receives the node itself, so sort and the other array functions share the elements of a sum array like a record array
+
+Fixes #1017
+- Merge remote-tracking branch 'origin/master' into feat/is-same-record
+- Merge origin/master into feat/is-same-record
+- Merge pull request #1034 from Lin-Language/feat/is-same-record
+
+A structural is keeps the value as the same record (#1030)
+- Merge origin/master into fix/record-sharing
+- A declared array or map return type that is the element type of a hidden parameter keeps the caller's element type
+
+Refs #1035
+- A function whose body stores a record of its own into an inline record parameter keeps the declared record type, so each call is judged as before: accepted for an exact caller, refused for a wider one
+
+Refs #1035
+- Merge pull request #1039 from Lin-Language/fix/return-highlighting
+
+docs: colour return in the docs site's code examples
+- Merge origin/master into fix/record-sharing
+- Decide per parameter whether an inline record array or map keeps its declared type
+
+An inline record array or map parameter carries the caller's element type unless its body can
+store another record into it. A syntactic pass over the body (param_use) decides this per
+parameter before anything is checked, so the module is no longer checked a second time with
+declared types: a parameter keeps the hidden type only when every use of it is a read, an element
+write, an alias, a return, or a call to a function that treats it the same way. Anything unknown
+(including a name the body rebinds) gives it the declared type, and each call is then judged by
+container_safety.
+
+A local that holds a hidden parameter's record and is later given other records is typed as the
+join of both, so the caller's record stays shared. A spread of the parameter into a new array
+literal keeps the hidden type. A call result made from the parameter is tracked, so a write to a
+copied element reached through filter, find or at is refused. A declared record return type that is
+the type of the parameter, and is only ever the parameter, is the parameter's type.
+- A local array of a hidden record parameter may be returned under its declared type or stored into through an alias
+
+A declared array-of-record return that only ever returns the parameter, or a local array holding only
+it, is the array of the caller's record type. A store of a record of its own through a second alias
+of a local array joins the local's element type like a store through the local itself.
+- Storing a wider inline record parameter into a container of the declared record is a compile error for that caller
+
+A function that keeps its inline record parameter in an array or map whose elements are the declared
+record (push, set, an element store) keeps a copy cut down to the declared fields when the caller's
+record is wider, so a later write to the caller's record did not reach it. The call is now refused,
+naming the caller's value, its type, the function and the operation. Exact callers work as before.
+- An array literal with a spread of a record array keeps the spread elements (#1040)
+
+The pointer-backed sealed array branch of MakeArray pushed the literal elements and never looked at the
+spreads, so [...c0, { "v": 114 }] was just the literal and [...c0] was empty. The spreads are now
+appended in position, and an element of another record layout is converted to the destination's record
+instead of its pointer being copied.
+- Per-parameter decisions, chains, both caller kinds, element var, spreads, cross-module, check time
+- A declared record return binds the parameter the body returns, also through a function of the block that hands its argument back
+- A stored inline record parameter is judged through the functions that pass it on; the return binding no longer clones the environment per block
+- A stored inline record parameter is refused for a wider caller only when it lands in another parameter's container
+- Refuse a call whose callee writes through a parameter that the call converts to a copy (#1036)
+
+A record handed to a named record parameter of another layout is converted to a copy, so a write the
+callee makes never reaches the caller. container_safety now reports it per call, naming the value, the
+function, the parameter and the write, and suggests an inline record parameter or an explicit copy. Whether
+a conversion copies comes from the lowering's own plan. An AnyVal narrowed to the record gets a warning.
+- Share a written alias of a narrowed boxed value and store a record boxed into a union as the member it fits (#1037)
+
+Inside a structural is arm of a boxed union or AnyVal, val v = value keeps the boxed value when v is written,
+so the write reaches the real record. A record that flows into a union it is not a member of is converted to
+the named member it fits, at the places a value flows in, so narrowing to that member shares it.
+- A declared record return that may hand back an inline record parameter keeps the caller's record; array and map literal arguments of existing records, and records holding the parameter, share it
+- Merge remote-tracking branch 'origin/fix/record-sharing' into fix/lost-writes
+- A record-literal seed over an inline record array parameter joins with the caller's element type (#1041)
+
+reduce with a record literal seed fixed the accumulator at the seed's record, so an element the callback
+returned was converted to a copy and a write to the result was lost. The type parameter the seed fixes is
+now the join of the seed and the hidden record when the callback returns it, as for a default-value join.
+- Do not refuse a write through a function that takes the caller's record, and judge a narrowed array literal passed to a callback
+- Merge remote-tracking branch 'origin/fix/record-sharing' into fix/lost-writes
+- Refuse or warn about a write lost through a narrowed value in an array literal handed to a callback
+- Scan with a record seed returns the caller's records; spec note on calls through unknown function values
+- Test that named and inline union members are told apart through aliases and generics
+- Merge pull request #1038 from Lin-Language/fix/record-sharing
+
+Share records through arrays, maps, unions and sum arrays (#1035 #1031 #1017)
+- Merge origin/master into fix/lost-writes
+- A declared record return of an element of an array or map parameter keeps the caller's record (#1043)
+
+The declared return type fixed the result to the parameter's record, so an element handed back to a wider caller was converted to a cut-down copy. The element type parameter now joins the result type, as for the parameter itself.
+- Cut the cost of the copy checks: skip the narrowed-copy walk for modules that cannot have one, share function bodies, avoid cloning calls
+- Word the callback write diagnostic like the call one
+- A record put in a union stays the caller's record instead of a converted copy of the named member
+- Warn when a narrowed union member may be a wider record handed to a function that takes a copy
+- Keep a union parameter's record shared; refine the may-be-a-copy test for union origins
+- Merge pull request #1047 from Lin-Language/fix/lost-writes
+
+Refuse writes that land on a converted copy; share records in unions, seeds and element returns
+- Refuse a write to a record converted into an array element; share a declared record return of a module value or call result; explain the sum parameter refusal
+- Refuse a write to a copy that a function returns of a record it did not build
+- Treat the elements of an array that received converted records as copies, and document the three cases
+- Treat an array that does not start as a literal as possibly holding unconverted records
+- Bind a declared inline record return to an imported value's type
+- Tidy
+- Test a variant stored in a sum array
+- Merge remote-tracking branch 'origin/master' into fix/sum-unwind
+- Merge remote-tracking branch 'origin/master' into fix/sum-unwind
+- Merge pull request #1050 from Lin-Language/fix/sum-unwind
+
+fix: release what a frame holds when a fault unwinds out of an async thunk (sum nodes, element stores, call boxes, closure release)
+- Merge remote-tracking branch 'origin/master' into fix/lost-writes-2
+- Accept stores into a declared named array as explicit copies, as for val v: Named = user
+- Merge pull request #1051 from Lin-Language/fix/lost-writes-2
+
+Closes #1044, closes #1048
+
+### Performance
+
+- **codegen**: Tag every flat scalar element access for TBAA and hoist array headers of fresh flat arrays
+- Hoist flat-array data pointer past the bounds check and partially unroll scan loops
+- **ir**: Phi operands are live only on their incoming edge
+- Push a sum node into a tagged array without boxing it
+- Sum arrays drop their elements through a generated loop and store sum literals and index writes without boxes
+- Payload-less variants of an immutable sum are one immortal node
+- Parse a substring's number in place instead of allocating the substring
+- Read a sum's discriminant off its tag
+
+### Refactor
+
+- Index callees by reference; improve view diagnostics
+## [2.0.2](https://github.com/Lin-Language/Lin/compare/v2.0.1...v2.0.2) - 2026-12-16
 
 ### Bug Fixes
 
@@ -181,6 +544,9 @@ ffi: transitive foreign libraries, file-relative paths, sourceDir/executableDir
 - Merge pull request #996 from Lin-Language/fix/788c-readonly-aggregates
 
 fix(check)!: off-thread reads of module aggregates are allowed only when never mutated (#788)
+- Merge pull request #997 from Lin-Language/chore/release-2.0.2
+
+chore: release v2.0.2
 
 ### Performance
 
