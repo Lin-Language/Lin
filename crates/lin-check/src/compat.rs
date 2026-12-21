@@ -1774,10 +1774,9 @@ pub fn hidden_return(ret: Type, params: &[Type], bound: Option<&BoundReturn>) ->
                 .filter_map(|p| hidden_leaf_id(p).map(Type::TypeVar))
                 .filter(|m| hidden_view(m).as_ref().is_some_and(|v| same_fields(v, &ret)))
                 .collect();
-            let shared_members: Vec<Type> = shared.to_vec();
-            if !bound_params.is_empty() || !elem_members.is_empty() || !shared_members.is_empty() {
+            if !bound_params.is_empty() || !elem_members.is_empty() || !shared.is_empty() {
                 let mut members = bound_params;
-                for m in elem_members.into_iter().chain(shared_members) {
+                for m in elem_members.into_iter().chain(shared.iter().cloned()) {
                     if !members.contains(&m) {
                         members.push(m);
                     }

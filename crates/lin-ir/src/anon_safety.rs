@@ -120,11 +120,11 @@ pub type CopySub<'a> = dyn Fn(&TypedExpr, usize, &Type, &Type) -> Option<CopyUse
 /// Whether the function called takes the caller's own record at an argument position.
 pub type SharesFn<'a> = dyn Fn(&TypedExpr, usize) -> bool + 'a;
 
-/// The declared record return type of a known function and the type of the shared record it converts to that
-/// type, when its result is such a copy.
 /// The path marker of a copy that a function returned.
 pub const RETURNED_COPY: &str = "\u{21a9}";
 
+/// The declared record return type of a known function and the type of the shared record it converts to that
+/// type, when its result is such a copy.
 pub type ReturnedCopyFn<'a> = dyn Fn(&TypedExpr) -> Option<(Type, Type)> + 'a;
 
 pub type LayoutSub<'a> = dyn Fn(&TypedExpr, usize, &Type) -> Option<Reject> + 'a;
