@@ -338,7 +338,7 @@ impl<'ctx> RuntimeFns<'ctx> {
     /// | lin_tagged_to_string    | Opaque         | allocates + may recurse into map/array stringification |
     /// | lin_string_release      | RC             | dec refcount in argmem, may free (inaccessible) — string.rs:319 |
     /// | lin_array_release       | RC             | dec refcount + recursive element releases — array.rs:219 |
-    /// | lin_closure_release     | RC             | dec refcount + env walk + free — memory.rs:95 |
+    /// | lin_closure_release     | Opaque          | dec refcount + env walk + free — memory.rs:95 |
     /// | lin_tagged_release      | RC             | dec inner refcount + free TaggedVal box — tagged.rs:644 |
     /// | lin_obj_alloc           | ObjAlloc       | raw uninitialised block, `lin_obj` alloc family; header written inline by codegen |
     /// | lin_sealed_free / lin_sumnode_free | ObjFree | free member of the `lin_obj` family |
@@ -517,7 +517,9 @@ impl<'ctx> RuntimeFns<'ctx> {
         // Writes through both args and frees `fresh`'s old contents → Opaque.
         let array_adopt_contents = decl("lin_array_adopt_contents", MemClass::Opaque, module.add_function(
             "lin_array_adopt_contents", ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None));
-        let closure_release = decl("lin_closure_release", MemClass::RC, module.add_function(
+        // Drops the captures, which are memory reachable through the closure but not the closure itself, so `RC`
+        // (argument and inaccessible memory only) would let LLVM keep a captured value's count across the call.
+        let closure_release = decl("lin_closure_release", MemClass::Opaque, module.add_function(
             "lin_closure_release", void_type.fn_type(&[ptr_type.into()], false), None));
         let tagged_release = decl("lin_tagged_release", MemClass::RC, module.add_function(
             "lin_tagged_release", void_type.fn_type(&[ptr_type.into()], false), None));

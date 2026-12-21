@@ -217,6 +217,9 @@ pub struct Codegen<'ctx> {
     unwind_pads: bool,
     /// The references the instruction being emitted holds, and the cleanup blocks of its call sites that hold more.
     unwind_items: Vec<UnwindItem<'ctx>>,
+    /// The references the current instruction is about to consume (an element store's value): released only by a
+    /// fault that comes before the consumption, i.e. the checks ahead of the store.
+    unwind_before_consume: Vec<UnwindItem<'ctx>>,
     extra_unwind_pads: Vec<UnwindPad<'ctx>>,
     /// The lowered function whose instructions are being emitted: the only one cleanup blocks are filled for.
     unwind_owner: Option<FunctionValue<'ctx>>,
@@ -384,6 +387,7 @@ impl<'ctx> Codegen<'ctx> {
             uses_async: false,
             unwind_pads: false,
             unwind_items: Vec::new(),
+            unwind_before_consume: Vec::new(),
             extra_unwind_pads: Vec::new(),
             unwind_owner: None,
             seal_globals: false,
@@ -1847,6 +1851,11 @@ impl<'ctx> Codegen<'ctx> {
             let statically_typed = boxed_temps_of_static_type(func);
             let mut unwind_pads: Vec<UnwindPad<'ctx>> = Vec::new();
             self.unwind_owner = Some(llvm_fn);
+            // A tail call that stores a fresh argument makes its parameter slot own a reference that only the
+            // function's exits and cleanup blocks release.
+            let tco_slot_may_own = func.blocks.iter().any(|b| {
+                matches!(&b.terminator, Terminator::TailCall { fresh, .. } if fresh.iter().any(|i| tco_owns.get(*i + tco_env_offset).copied().flatten().is_some()))
+            });
             // A phi of by-value temps (`Repr::Copy`) is a copy through staging storage: each predecessor
             // writes its incoming value there before it branches, and the phi copies it into its own
             // storage. Staging is read only on arrival, so a write on an edge not taken is harmless and
@@ -1900,7 +1909,12 @@ impl<'ctx> Codegen<'ctx> {
                 for (instr_idx, instr) in block.instructions.iter().enumerate() {
                     builder_ext::set_unwind_site(None);
                     self.unwind_items.clear();
-                    if let Some(releases) = unwind_sets.as_ref().and_then(|m| m.get(&(func.id, block.id, instr_idx))) {
+                    self.unwind_before_consume.clear();
+                    // A tail-call slot the loop owns is released by every cleanup block, so an instruction of such a
+                    // function has one even when it holds nothing else.
+                    let no_releases = Vec::new();
+                    let held = unwind_sets.as_ref().and_then(|m| m.get(&(func.id, block.id, instr_idx)).or_else(|| tco_slot_may_own.then_some(&no_releases)));
+                    if let Some(releases) = held {
                         let items: Vec<UnwindItem<'ctx>> = releases
                             .iter()
                             .filter_map(|r| {
@@ -1910,10 +1924,13 @@ impl<'ctx> Codegen<'ctx> {
                                     && !v.into_pointer_value().is_const()
                                     && !slice_byte_map.contains_key(&r.temp)
                                     && (!r.shell || matches!(repr, lin_ir::repr::Repr::Boxed(_) | lin_ir::repr::Repr::Unknown));
-                                owned.then(|| UnwindItem { val: v, release_fn: None, ty: r.ty.clone(), repr, count: r.count, shell: r.shell, cell: r.cell })
+                                owned.then(|| (r.before_consume, UnwindItem { val: v, release_fn: None, ty: r.ty.clone(), repr, count: r.count, shell: r.shell, cell: r.cell }))
                             })
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .filter_map(|(before, item)| if before { self.unwind_before_consume.push(item); None } else { Some(item) })
                             .collect();
-                        if !items.is_empty() {
+                        if !items.is_empty() || tco_slot_may_own {
                             let key: Vec<(usize, u32, bool, Option<bool>)> = items.iter().map(|i| (inkwell::values::AsValueRef::as_value_ref(&i.val) as usize, i.count, i.shell, i.cell)).collect();
                             let at = match unwind_pads.iter().position(|p| p.key == key) {
                                 Some(i) => i,
@@ -3072,7 +3089,7 @@ impl<'ctx> Codegen<'ctx> {
                                                 } else {
                                                     ptr_ty.fn_type(&fn_param_types, false)
                                                 };
-                                                let call = self.builder.indirect_call(fn_ty, entry_fn, &call_args, "ir_desc_call");
+                                                let call = self.with_arg_boxes_unwind(&scalar_arg_shells, &owned_arg_boxes, |cg| cg.builder.indirect_call(fn_ty, entry_fn, &call_args, "ir_desc_call"));
                                                 let result = if returns_void {
                                                     self.free_arg_shells_if_distinct(&scalar_arg_shells, ptr_ty.const_null().into());
                                                     self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, ptr_ty.const_null().into());
@@ -3179,7 +3196,7 @@ impl<'ctx> Codegen<'ctx> {
                                             } else {
                                                 ptr_ty.fn_type(&fn_param_types, false)
                                             };
-                                            let call = self.builder.indirect_call(fn_ty, fn_ptr, &call_args, "ir_ind");
+                                            let call = self.with_arg_boxes_unwind(&scalar_arg_shells, &owned_arg_boxes, |cg| cg.builder.indirect_call(fn_ty, fn_ptr, &call_args, "ir_ind"));
                                             let boxed_result: BasicValueEnum = if returns_void {
                                                 self.free_arg_shells_if_distinct(&scalar_arg_shells, ptr_ty.const_null().into());
                                                 self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, ptr_ty.const_null().into());

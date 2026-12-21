@@ -187,19 +187,28 @@ impl<'ctx> Codegen<'ctx> {
             }
             fwd_args.push(unboxed.into());
         }
-        let call = self.builder.call(named_fn, &fwd_args, "wfwd");
-        for (node, fields) in projected_sealed_args {
-            self.emit_sealed_release(node, &fields);
-        }
-        for m in forced_map_args {
-            self.builder.call(self.rt.map_release, &[m.into()], "");
-        }
-        for (p, fields) in projected_nr_args {
-            self.emit_raw_nullable_record_release(p.into_pointer_value(), &fields);
-        }
-        for (node, sum_ty) in projected_sum_args {
-            self.emit_sumnode_release_inline(node.into_pointer_value(), &sum_ty);
-        }
+        let release_projected = |cg: &mut Self| {
+            for (node, fields) in &projected_sealed_args {
+                cg.emit_sealed_release(*node, fields);
+            }
+            for m in &forced_map_args {
+                cg.builder.call(cg.rt.map_release, &[(*m).into()], "");
+            }
+            for (p, fields) in &projected_nr_args {
+                cg.emit_raw_nullable_record_release(p.into_pointer_value(), fields);
+            }
+            for (node, sum_ty) in &projected_sum_args {
+                cg.emit_sumnode_release_inline(node.into_pointer_value(), sum_ty);
+            }
+        };
+        // The wrapper owns what it projected, so a fault in the body releases it here too.
+        let owns = !(projected_sealed_args.is_empty() && forced_map_args.is_empty() && projected_nr_args.is_empty() && projected_sum_args.is_empty());
+        let call = if owns {
+            self.with_unwind_cleanup(wf, &release_projected, |cg| cg.builder.call(named_fn, &fwd_args, "wfwd"))
+        } else {
+            self.builder.call(named_fn, &fwd_args, "wfwd")
+        };
+        release_projected(self);
         // Box the concrete return to a TaggedVal*. Prefer the true Lin return type; fall back
         // to inferring from the LLVM return kind (scalars only — a bare pointer of unknown Lin
         // type is assumed already-boxed AnyVal).
@@ -537,13 +546,21 @@ impl<'ctx> Codegen<'ctx> {
                     bv.is_pointer_value().then(|| (bv, f.clone()))
                 })
                 .collect();
-            let call = self.builder.call(llvm_fn, &call_args, "papp_call");
-            for (node, fields) in projected_sealed {
-                self.emit_sealed_release(node, &fields);
-            }
-            for (node, sum_ty) in projected {
-                self.emit_sumnode_release_inline(node.into_pointer_value(), &sum_ty);
-            }
+            let release_projected = |cg: &mut Self| {
+                for (node, fields) in &projected_sealed {
+                    cg.emit_sealed_release(*node, fields);
+                }
+                for (node, sum_ty) in &projected {
+                    cg.emit_sumnode_release_inline(node.into_pointer_value(), sum_ty);
+                }
+            };
+            // The wrapper owns what it projected, so a fault in the body releases it here too.
+            let call = if projected.is_empty() && projected_sealed.is_empty() {
+                self.builder.call(llvm_fn, &call_args, "papp_call")
+            } else {
+                self.with_unwind_cleanup(wrapper_fn, &release_projected, |cg| cg.builder.call(llvm_fn, &call_args, "papp_call"))
+            };
+            release_projected(self);
             // Box the concrete result to a TaggedVal* (uniform closure return ABI).
             match call.try_as_basic_value().basic() {
                 Some(v) => {

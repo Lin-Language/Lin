@@ -116,13 +116,35 @@ impl<'ctx> Codegen<'ctx> {
     /// Run `body` with an unwind of its calls that also releases `val` with `release_fn`: a value codegen holds for
     /// the duration of the call (a forced map, a clone) that has no IR temp and so is not in the instruction's set.
     pub(crate) fn with_unwind_release<R>(&mut self, val: BasicValueEnum<'ctx>, release_fn: FunctionValue<'ctx>, body: impl FnOnce(&mut Self) -> R) -> R {
+        self.with_unwind_releases(&[(val, release_fn)], body)
+    }
+
+    /// [`Self::with_unwind_release`] for several values, each with its own release function.
+    pub(crate) fn with_unwind_releases<R>(&mut self, vals: &[(BasicValueEnum<'ctx>, FunctionValue<'ctx>)], body: impl FnOnce(&mut Self) -> R) -> R {
+        // `ty` and `repr` are never read: an item with a `release_fn` is released by calling it, not by type.
+        let items = vals
+            .iter()
+            .filter(|(v, _)| v.is_pointer_value())
+            .map(|(val, release_fn)| UnwindItem { val: *val, release_fn: Some(*release_fn), ty: Type::Null, repr: Repr::Unknown, count: 1, shell: false, cell: None })
+            .collect();
+        self.with_unwind_items(items, body)
+    }
+
+    /// Run `body` (the checks ahead of an element store) with an unwind that also releases the reference the
+    /// store is about to consume.
+    pub(crate) fn with_unwind_before_consume<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        let items = self.unwind_before_consume.clone();
+        self.with_unwind_items(items, body)
+    }
+
+    /// Run `body` with an unwind of its calls that also drops `extra`, on top of what the instruction holds.
+    fn with_unwind_items<R>(&mut self, extra: Vec<UnwindItem<'ctx>>, body: impl FnOnce(&mut Self) -> R) -> R {
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-        if !(self.uses_async && self.unwind_pads) || !val.is_pointer_value() || self.unwind_owner != Some(llvm_fn) {
+        if !(self.uses_async && self.unwind_pads) || extra.is_empty() || self.unwind_owner != Some(llvm_fn) {
             return body(self);
         }
         let outer = super::builder_ext::unwind_site();
-        // `ty` and `repr` are never read: an item with a `release_fn` is released by calling it, not by type.
-        let mut items = vec![UnwindItem { val, release_fn: Some(release_fn), ty: Type::Null, repr: Repr::Unknown, count: 1, shell: false, cell: None }];
+        let mut items = extra;
         items.extend(self.unwind_items.iter().cloned());
         let block = self.context.append_basic_block(llvm_fn, "unwind");
         let used = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -137,7 +159,36 @@ impl<'ctx> Codegen<'ctx> {
         result
     }
 
-    fn eh_personality(&self) -> FunctionValue<'ctx> {
+    /// Run `body` in a hand-written frame `llvm_fn` (one with no IR function behind it) so that a fault in its calls
+    /// runs `release` and then resumes the unwind.
+    pub(crate) fn with_unwind_cleanup<R>(&mut self, llvm_fn: FunctionValue<'ctx>, release: &dyn Fn(&mut Self), body: impl FnOnce(&mut Self) -> R) -> R {
+        if !(self.uses_async && self.unwind_pads) {
+            return body(self);
+        }
+        let outer = super::builder_ext::unwind_site();
+        let block = self.context.append_basic_block(llvm_fn, "unwind");
+        let used = std::rc::Rc::new(std::cell::Cell::new(false));
+        super::builder_ext::set_unwind_site(Some((block, llvm_fn, used.clone())));
+        let result = body(self);
+        super::builder_ext::set_unwind_site(outer);
+        if used.get() {
+            let resume_at = self.builder.get_insert_block().unwrap();
+            self.builder.position_at_end(block);
+            let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+            let lp_ty = self.context.struct_type(&[ptr_ty.into(), self.context.i32_type().into()], false);
+            let personality = self.eh_personality();
+            let lp = self.builder.build_landing_pad(lp_ty, personality, &[], true, "unwind_lp").unwrap();
+            release(self);
+            self.builder.build_resume(lp).unwrap();
+            llvm_fn.set_personality_function(personality);
+            self.builder.position_at_end(resume_at);
+        } else {
+            let _ = unsafe { block.delete() };
+        }
+        result
+    }
+
+    pub(crate) fn eh_personality(&self) -> FunctionValue<'ctx> {
         let i32_ty = self.context.i32_type();
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let ty = i32_ty.fn_type(&[i32_ty.into(), i32_ty.into(), self.context.i64_type().into(), ptr_ty.into(), ptr_ty.into()], false);
