@@ -198,7 +198,7 @@ fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
 /// Whether a value of type `origin` may be a wider record than `declared`: an `AnyVal`, or a union with a
 /// member of exactly `declared`'s fields, which holds whatever record was put into it.
 pub fn may_hold_wider(origin: &Type, declared: &Type) -> bool {
-    origin.is_any_val() || matches!(origin, Type::Union(ms) if ms.iter().map(unfolded).any(|m| matches!(m, Type::Object { .. }) && same_shape(&m, &unfolded(declared))))
+    origin.is_any_val() || (matches!(origin, Type::Union(_)) && !Type::sum_type_eligible(&unfolded(origin)) && matches!(origin, Type::Union(ms) if ms.iter().map(unfolded).any(|m| matches!(m, Type::Object { .. }) && same_shape(&m, &unfolded(declared)) && matches!(m, Type::Object { name: None, .. }))))
 }
 
 fn leaves_box_as_copy(f: &Type, t: &Type) -> bool {
@@ -209,7 +209,7 @@ fn leaves_box_as_copy(f: &Type, t: &Type) -> bool {
     let Type::Object { fields: tf, .. } = t else { return false };
     ms.iter().map(unfolded).any(|m| match &m {
         // An inline record member holds the caller's own record, which may be wider.
-        Type::Object { .. } if same_shape(&m, t) => true,
+        Type::Object { name: None, .. } if same_shape(&m, t) => true,
         Type::Object { fields: mf, .. } => !same_shape(&m, t) && tf.keys().all(|k| mf.contains_key(k)),
         Type::Map { .. } => true,
         m => m.is_any_val(),

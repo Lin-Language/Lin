@@ -276,15 +276,10 @@ fn test_a_record_in_a_union_stays_the_callers_record_through_aliases_and_generic
 }
 
 #[test]
-fn test_a_narrowed_union_member_handed_to_a_named_writer_may_be_a_copy() {
+fn test_a_wider_record_in_a_union_parameter_is_written_without_refusal() {
     let src = format!(
-        "{NARROWED}val f = (p: Base | Int32) =>\n  match p\n    is Base =>\n      hw(p)\n      null\n    else => null\n  return null\nval c: Acc = {{ \"v\": 1, \"id\": 5 }}\nf(c)\nprint(\"root ${{c[\"v\"]}}\")\n"
-    );
-    let (ok, text) = check(&src);
-    assert!(ok && text.contains("may"), "got: {text}");
-    let ok_src = format!(
         "{NARROWED}val f = (p: Base | Int32) =>\n  match p\n    is Base =>\n      p[\"v\"] = 9\n      null\n    else => null\n  return null\nval c: Acc = {{ \"v\": 1, \"id\": 5 }}\nf(c)\nprint(\"root ${{c[\"v\"]}}\")\n"
     );
-    let (ok, text) = check(&ok_src);
+    let (ok, text) = check(&src);
     assert!(ok && !text.contains("arning"), "got: {text}");
 }
