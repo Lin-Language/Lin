@@ -171,6 +171,10 @@ pub struct UnwindRelease {
     /// For a cell this frame made and has not freed: `Some(stack)`, and `ty` is the type of its contents. The cleanup
     /// does what `FreeCell` would.
     pub cell: Option<bool>,
+    /// The instruction itself consumes this reference (an element store takes the value it stores). It is released
+    /// only if the fault comes before the instruction has consumed it, which codegen arranges for the checks that
+    /// precede the store; after that point the consumer owns it.
+    pub before_consume: bool,
 }
 
 /// For every instruction that may fault, the references its function still holds when the instruction unwinds: the
@@ -190,15 +194,24 @@ fn unwind_cleanup_sets_capped(module: &LinModule, cap: Option<usize>) -> HashMap
         let mut out = Vec::new();
         let mut cov = Coverage::default();
         verify_fn_with(func, &writes, &mut out, &mut cov, Some(&mut sets), cap);
-        for ((b, i), v) in sets {
-            all.insert((func.id, b, i), v);
+        let sums = crate::sum_unwind::unwind_sets(func, &writes);
+        for ((b, i), mut v) in sets {
+            v.retain(|r| !sums.owned.contains(&r.temp));
+            if !v.is_empty() {
+                all.insert((func.id, b, i), v);
+            }
+        }
+        for ((b, i), v) in sums.releases {
+            let at: &mut Vec<UnwindRelease> = all.entry((func.id, b, i)).or_default();
+            at.extend(v);
+            at.sort_by_key(|r| r.temp.0);
         }
     }
     all
 }
 
 /// An instruction that never reaches a runtime call that can unwind.
-fn never_faults(i: &Instruction) -> bool {
+pub(crate) fn never_faults(i: &Instruction) -> bool {
     matches!(
         i,
         Instruction::Const { .. }
@@ -294,7 +307,7 @@ fn unwind_facts<'a>(cx: &'a Cx) -> &'a UnwindFacts {
             let r = cls.find(t);
             members.entry(r).or_default().push(t);
         }
-        UnwindFacts { released, cells, members }
+        UnwindFacts { released, cells, members, live_edges: Liveness::compute(func) }
     })
 }
 
@@ -309,9 +322,32 @@ fn record_unwind(cx: &Cx, block: &BasicBlock, k: usize, nphi: usize, pre: &[(Tem
     }
     let func = cx.func;
     let facts = unwind_facts(cx);
+    let mut consumed_by_store: Vec<UnwindRelease> = Vec::new();
+    if let Instruction::IndexSet { value, .. } = instr {
+        let rep = pre.iter().map(|(r, _)| *r).find(|r| r == value || facts.members.get(r).is_some_and(|m| m.contains(value)));
+        if let Some(rep) = rep {
+            let refs = |a: Option<Acct>| match a {
+                Some(Acct::Held(n) | Acct::View(n)) => Some(n),
+                Some(Acct::Dead) => Some(0),
+                _ => None,
+            };
+            let before = refs(pre.iter().find(|(r, _)| *r == rep).map(|(_, a)| *a));
+            // A boxed union's payload goes into the slot and the function keeps the shell: before the store both are
+            // still the function's, so one release of the whole box covers them.
+            let after = match post.get(&rep).copied() {
+                Some(Acct::Shell) if before == Some(1) => Some(0),
+                other => refs(other),
+            };
+            if let (Some(n), Some(after)) = (before, after) {
+                if after < n {
+                    consumed_by_store.push(UnwindRelease { temp: *value, ty: ty_of(func, *value), count: (n - after) as u32, shell: false, cell: None, before_consume: true });
+                }
+            }
+        }
+    }
     let open_cells: Vec<(Temp, Type, bool)> =
         facts.cells.iter().filter(|(c, _, _)| cx.live.is_live_before(block.id, k, *c)).cloned().collect();
-    if held.is_empty() && open_cells.is_empty() {
+    if held.is_empty() && open_cells.is_empty() && consumed_by_store.is_empty() {
         return;
     }
     // Liveness is computed without the phis, so a value whose only later use is a successor's phi input (read on
@@ -333,17 +369,22 @@ fn record_unwind(cx: &Cx, block: &BasicBlock, k: usize, nphi: usize, pre: &[(Tem
         cands.push(rep);
         cands.sort_by_key(|t| t.0);
         cands.dedup();
-        let live: Vec<Temp> = cands.into_iter().filter(|t| cx.live.is_live_before(block.id, k, *t) || phi_inputs.contains(t)).collect();
+        let mut live: Vec<Temp> = cands.iter().copied().filter(|t| cx.live.is_live_before(block.id, k, *t) || phi_inputs.contains(t)).collect();
+        if live.is_empty() {
+            // Held for a merge further on than the next block: live only as a phi operand on a later edge.
+            live = cands.into_iter().filter(|t| facts.live_edges.is_live_before(block.id, nphi + k, *t)).collect();
+        }
         let pick = live.iter().copied().find(|t| facts.released.contains(t)).or_else(|| live.first().copied());
         if let Some(t) = pick {
-            out.push(UnwindRelease { temp: t, ty: ty_of(func, t), count: n as u32, shell, cell: None });
+            out.push(UnwindRelease { temp: t, ty: ty_of(func, t), count: n as u32, shell, cell: None, before_consume: false });
         }
     }
     for (c, ty, stack) in open_cells {
-        out.push(UnwindRelease { temp: c, ty, count: 1, shell: false, cell: Some(stack) });
+        out.push(UnwindRelease { temp: c, ty, count: 1, shell: false, cell: Some(stack), before_consume: false });
     }
+    out.extend(consumed_by_store);
     if !out.is_empty() {
-        out.sort_by_key(|r| r.temp.0);
+        out.sort_by_key(|r| (r.temp.0, r.before_consume));
         cx.unwind.borrow_mut().insert((block.id, nphi + k), out);
     }
 }
@@ -438,23 +479,35 @@ pub(crate) fn scalar_into_boxed_flat_union(func: &LinFunction, dst: Temp, src: T
         && !is_tracked_temp(func, src)
 }
 
+/// The two temps an instruction makes one alias class: a `Copy`, a `Bind`, or a `Coerce` that carries the same counted
+/// value (or the same box) through.
+pub(crate) fn alias_pair(func: &LinFunction, instr: &Instruction) -> Option<(Temp, Temp)> {
+    match instr {
+        Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => Some((*dst, *src)),
+        Instruction::Coerce { dst, src, from_ty, to_ty }
+            if coerce_is_one_class(func, *src, from_ty, to_ty) || boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) =>
+        {
+            Some((*dst, *src))
+        }
+        _ => None,
+    }
+}
+
+/// A `Coerce` whose result is the same counted value as its source: one alias class.
+fn coerce_is_one_class(func: &LinFunction, src: Temp, from_ty: &Type, to_ty: &Type) -> bool {
+    conv::aliases_source(from_ty, to_ty)
+        && is_tracked_ty(from_ty)
+        && is_tracked_ty(to_ty)
+        && !conv::named_record_projection_is_fresh(from_ty, to_ty)
+        && !conv::nullable_record_projection_is_fresh(&func.repr_of(src), from_ty, to_ty)
+}
+
 fn build_classes(func: &LinFunction) -> Classes {
     let mut c = Classes { parent: HashMap::new() };
     for b in &func.blocks {
         for i in &b.instructions {
-            match i {
-                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => c.union(*dst, *src),
-                Instruction::Coerce { dst, src, from_ty, to_ty }
-                    if (conv::aliases_source(from_ty, to_ty)
-                        && is_tracked_ty(from_ty)
-                        && is_tracked_ty(to_ty)
-                        && !conv::named_record_projection_is_fresh(from_ty, to_ty)
-                        && !conv::nullable_record_projection_is_fresh(&func.repr_of(*src), from_ty, to_ty))
-                        || boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) =>
-                {
-                    c.union(*dst, *src)
-                }
-                _ => {}
+            if let Some((a, b)) = alias_pair(func, i) {
+                c.union(a, b);
             }
         }
     }
@@ -508,6 +561,8 @@ struct UnwindFacts {
     cells: Vec<(Temp, Type, bool)>,
     /// The members of each alias class, by representative.
     members: HashMap<Temp, Vec<Temp>>,
+    /// Liveness of the function as it is, where a phi operand is a use on the edge out of its predecessor.
+    live_edges: Liveness,
 }
 
 impl<'a> Cx<'a> {
@@ -1814,14 +1869,14 @@ fn is_known_finding(where_: &str, func: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn arr_ty() -> Type {
         Type::Array(Box::new(Type::Str))
     }
 
-    fn func(blocks: Vec<BasicBlock>, params: Vec<(Temp, Type)>, temps: Vec<(Temp, Type)>, ret: Type) -> LinFunction {
+    pub(crate) fn func(blocks: Vec<BasicBlock>, params: Vec<(Temp, Type)>, temps: Vec<(Temp, Type)>, ret: Type) -> LinFunction {
         let mut temp_types = HashMap::new();
         for (t, ty) in params.iter().chain(temps.iter()) {
             temp_types.insert(*t, ty.clone());
@@ -1853,7 +1908,7 @@ mod tests {
         }
     }
 
-    fn blk(id: u32, instrs: Vec<Instruction>, term: Terminator) -> BasicBlock {
+    pub(crate) fn blk(id: u32, instrs: Vec<Instruction>, term: Terminator) -> BasicBlock {
         BasicBlock { id: BlockId(id), label: None, instructions: instrs, terminator: term, span: None, instr_spans: Vec::new() }
     }
 

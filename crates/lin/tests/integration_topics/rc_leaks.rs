@@ -10901,16 +10901,241 @@ fn test_sum_array_fault_part_way_through_building_touches_no_freed_node_under_as
     }
 }
 
-/// The unwind cleanup does not release a sum-typed local held across a fault (#1016, also on master), so
-/// the leak check stays off until the exact model counts sum nodes.
 #[test]
-#[ignore = "#1016: a sum-typed local held across a fault in an async thunk leaks"]
 fn test_sum_array_fault_part_way_through_building_releases_every_node_under_asan() {
     let src = super::sums::sum_array_src(super::sums::SUM_ARRAY_FAULT);
     for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
         if let Some(out) = run_asan_case_full_env(&src, None, true, true, true, env) {
             assert_eq!(out, vec!["a-ok", "b-error", "done"], "{env:?}");
         }
+    }
+}
+
+/// One function per way a frame can hold a sum value across a fault (#1016), each run in a thunk that faults and in
+/// one that does not, with every cleanup block emitted (`LIN_UNWIND_PADS`) and without.
+#[test]
+fn test_a_sum_value_held_while_a_thread_faults_is_released_under_asan() {
+    let want: Vec<String> = super::sums::SUM_FAULT_CASES.iter().map(|i| format!("c{i} error ok")).collect();
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(&super::sums::sum_fault_matrix(), None, true, true, true, env) {
+            let got: Vec<String> = out.into_iter().filter(|l| l.starts_with('c') && (l.ends_with(" ok") || l.ends_with(" error"))).collect();
+            assert_eq!(got, want, "{env:?}");
+        }
+    }
+}
+
+/// A closure called through the boxed ABI (here by `withLock`) gets its sealed, open and nullable record arguments
+/// projected out of their boxes by the wrapper, which owns the projections: a fault in the body releases them.
+#[test]
+fn test_boxed_abi_wrapper_releases_projected_arguments_when_a_thread_faults_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { async, await, shared, withLock } from "std/async"
+import { length } from "std/array"
+type P = { "x": Int32, "name": String }
+val boom = (n: Int32): Int32 =>
+  val w: Int32[] = [1]
+  return w[n]
+val sealedCb = (n: Int32): Int32 =>
+  val sh = shared({ "x": 1, "name": "ab" })
+  return sh.withLock((p: P) => boom(n) + length(p["name"]))
+val openCb = (n: Int32): Int32 =>
+  val sh = shared({ "x": 1, "name": "ab" })
+  return sh.withLock((p: { "x": Int32 }) => boom(n) + p["x"])
+val nullCb = (n: Int32): Int32 =>
+  val sh = shared(if n > 100 then null else { "x": 1, "name": "ab" })
+  return sh.withLock((q: P | Null) => boom(n) + (if q is Null then 0 else 1))
+val p1 = async(() => sealedCb(9))
+val p2 = async(() => openCb(9))
+val p3 = async(() => nullCb(9))
+print("${if await(p1) is Error then "e" else "ok"}${if await(p2) is Error then "e" else "ok"}${if await(p3) is Error then "e" else "ok"}")
+"#;
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(src, None, true, true, true, env) {
+            assert_eq!(out, vec!["eee"], "{env:?}");
+        }
+    }
+}
+
+/// A self tail call stores its argument into the parameter slot, which then owns it. A fault in a later iteration
+/// unwinds with nothing else held, and the slot's value must still be released.
+#[test]
+fn test_a_tail_call_slot_is_released_when_a_thread_faults_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { length } from "std/array"
+val boom = (n: Int32): Int32 =>
+  val w: Int32[] = [1]
+  return w[n]
+val loop = (s: Int32[], i: Int32, n: Int32): Int32 =>
+  if i == 0 then
+    return boom(n) + length(s)
+  return loop([i, i, i], i - 1, n)
+val p = async(() => loop([1], 5, 9))
+val q = async(() => loop([1], 5, 0))
+print(if await(p) is Error then "p-error" else "p-ok")
+print(if await(q) is Error then "q-error" else "q-ok")
+"#;
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(src, None, true, true, true, env) {
+            assert_eq!(out, vec!["p-error", "q-ok"], "{env:?}");
+        }
+    }
+}
+
+/// A value whose only later use is a merge two blocks further on (both arms of the `if` are empty blocks) is still
+/// held at the faulting call before the branch.
+#[test]
+fn test_a_value_held_for_a_later_merge_is_released_when_a_thread_faults_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+val boom = (n: Int32): Int32 =>
+  val w: Int32[] = [1]
+  return w[n]
+val str = (n: Int32): Int32 =>
+  val v: String = "s${n}"
+  val x = boom(n)
+  val w: String = if n > 4 then v else v
+  print(w)
+  return x
+val r = async(() => str(9))
+val t = async(() => str(0))
+print(if await(r) is Error then "r-error" else "r-ok")
+print(if await(t) is Error then "t-error" else "t-ok")
+"#;
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(src, None, true, true, true, env) {
+            let got: Vec<&str> = out.iter().map(String::as_str).filter(|l| l.ends_with("-error") || l.ends_with("-ok")).collect();
+            assert_eq!(got, vec!["r-error", "t-ok"], "{env:?}");
+        }
+    }
+}
+
+/// The boxes an indirect closure call makes for its arguments (a shell around a borrowed string, a boxed record) belong
+/// to the caller, so a fault inside the callee must free them on the way out.
+#[test]
+fn test_boxed_call_arguments_are_released_when_the_callee_faults_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { length } from "std/array"
+type P = { "x": Int32, "name": String }
+val boom = (n: Int32): Int32 =>
+  val w: Int32[] = [1]
+  return w[n]
+val withRec = (n: Int32, p: P): Int32 =>
+  val x = boom(n)
+  return x + length(p["name"])
+val withStr = (n: Int32, s: String, k: Int32): Int32 =>
+  val x = boom(n)
+  return x + length(s) + k
+val viaRecord = (n: Int32): Int32 =>
+  val f = withRec(n,)
+  val pr: P = { "x": 1, "name": "abc" }
+  val r = f(pr)
+  print(pr["name"])
+  return r
+val viaScalars = (n: Int32): Int32 =>
+  val f = withStr(n,)
+  val s = "s${n}"
+  val r = f(s, 4)
+  print(s)
+  return r
+val p = async(() => viaRecord(9))
+val q = async(() => viaRecord(0))
+val r = async(() => viaScalars(9))
+val t = async(() => viaScalars(0))
+print("${if await(p) is Error then "error" else "ok"} ${if await(q) is Error then "error" else "ok"} ${if await(r) is Error then "error" else "ok"} ${if await(t) is Error then "error" else "ok"}")
+"#;
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(src, None, true, true, true, env) {
+            assert!(out.iter().any(|l| l == "error ok error ok"), "{env:?}: {out:?}");
+        }
+    }
+}
+
+/// An element store whose index is out of range faults before it has taken the value, so the value it was about to
+/// consume is still the function's to release.
+#[test]
+fn test_a_value_stored_past_the_end_of_an_array_is_released_when_a_thread_faults_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { length } from "std/array"
+import { map } from "std/iter"
+import { join } from "std/string"
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "s": String, "xs": Int32[] }
+type S = A | B
+type P = { "x": Int32, "name": String }
+val str = (n: Int32): Int32 =>
+  val arr: String[] = ["a", "b"]
+  val s: String = "x${n}"
+  arr[n] = s
+  return length(arr)
+val arrs = (n: Int32): Int32 =>
+  val arr: Int32[][] = [[1], [2]]
+  val s: Int32[] = [n, n]
+  arr[n] = s
+  return length(arr)
+val any = (n: Int32): Int32 =>
+  val arr: AnyVal[] = [1, "b"]
+  val s: AnyVal = "x${n}"
+  arr[n] = s
+  return length(arr)
+val un = (n: Int32): Int32 =>
+  val arr: (Int32 | String)[] = [1, "b"]
+  val s: Int32 | String = "x${n}"
+  arr[n] = s
+  return length(arr)
+val sumAt = (n: Int32): Int32 =>
+  val arr: S[] = [{ "k": "a", "v": 1 }]
+  val s: S = { "k": "b", "s": "x${n}", "xs": [n] }
+  arr[n] = s
+  return length(arr)
+val recAt = (n: Int32): Int32 =>
+  val arr: P[] = [{ "x": 1, "name": "a" }]
+  val p: P = { "x": n, "name": "x${n}" }
+  arr[n] = p
+  return length(arr)
+val bad1 = async(() => str(9))
+val bad2 = async(() => arrs(9))
+val bad3 = async(() => any(9))
+val bad4 = async(() => un(9))
+val bad5 = async(() => sumAt(9))
+val bad6 = async(() => recAt(9))
+val good = async(() => str(0) + arrs(0) + any(0) + un(0) + sumAt(0) + recAt(0))
+print("${[bad1, bad2, bad3, bad4, bad5, bad6].map(p => if await(p) is Error then "e" else "ok").join("")} ${await(good)}")
+"#;
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(src, None, true, true, true, env) {
+            assert!(out.iter().any(|l| l == "eeeeee 10"), "{env:?}: {out:?}");
+        }
+    }
+}
+
+/// Two closures that capture the same freshly built sum node and are dropped at once: LLVM must not assume the
+/// node's count survives the first `lin_closure_release`, which drops the capture.
+#[test]
+fn test_two_closures_capturing_one_sum_node_release_it_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { length } from "std/array"
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "s": String }
+type S = A | B
+val mk = (i: Int32): S =>
+  return if i % 2 == 0 then { "k": "a", "v": i } else { "k": "b", "s": "s${i}" }
+val describe = (s: S): String =>
+  return match s
+    is A => "a${s["v"]}"
+    is B => s["s"]
+val run = (n: Int32): Int32 =>
+  val v2: S = mk(0)
+  val v3 = (k: Int32): Int32 => k + length(describe(v2))
+  val v4 = (k: Int32): Int32 => k + length(describe(v2))
+  print(describe(v2))
+  return n
+print("${run(0)}")
+"#;
+    if let Some(out) = run_asan_case_full_env(src, None, true, true, true, &[]) {
+        assert_eq!(out, vec!["a0", "0"]);
     }
 }
 
