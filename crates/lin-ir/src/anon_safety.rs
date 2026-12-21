@@ -162,6 +162,9 @@ pub fn conversion_copies(from: &Type, to: &Type) -> bool {
 
 fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
     use crate::lower::ConvKind;
+    if from == to || !matches!(from, Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::Array(_) | Type::Map { .. } | Type::TypeVar(_)) {
+        return false;
+    }
     let (f, t) = (unfolded(&non_null(from)), unfolded(&non_null(to)));
     if depth > 8 || t.is_any_val() {
         return false;
@@ -407,7 +410,7 @@ pub type SubJudge<'a> = dyn Fn(&TypedExpr, usize, &Type) -> Option<Verdict> + 'a
 struct Walker<'a> {
     classify: &'a dyn Fn(&TypedExpr) -> Callee,
     /// The definition of a callee that has an anonymous record parameter, when known.
-    anon_fn: &'a dyn Fn(&TypedExpr) -> Option<TypedExpr>,
+    anon_fn: &'a dyn Fn(&TypedExpr) -> Option<std::rc::Rc<TypedExpr>>,
     /// The verdict on a known function that receives a looser view of an array or map as its
     /// argument at the given position (the argument's real type is the third parameter); `None` when
     /// the function cannot be looked into.
@@ -730,7 +733,8 @@ impl Walker<'_> {
         if self.depth >= 3 {
             return true;
         }
-        let Some(TypedExpr::Function { params, body, .. }) = (self.anon_fn)(func) else { return true };
+        let Some(def) = (self.anon_fn)(func) else { return true };
+        let TypedExpr::Function { params, body, .. } = &*def else { return true };
         let Some(p) = params.get(idx) else { return true };
         let mut env = HashMap::new();
         env.insert(p.slot, Kind::Exact);
@@ -875,7 +879,7 @@ impl Walker<'_> {
                         }
                         // A named or local record of another layout handed to a record parameter is a copy
                         // there: what the callee returns of it is still that copy.
-                        (None, Some(p)) if self.decl.is_some() && !self.shares.is_some_and(|s| s(func, i)) && matches!(k, Kind::Plain) && !p.contains_type_var() && !matches!(p, Type::Array(_) | Type::Map { .. }) => {
+                        (None, Some(p)) if self.decl.is_some() && matches!(k, Kind::Plain) && matches!(p, Type::Object { .. } | Type::Named(_) | Type::Union(_)) && !p.contains_type_var() && !self.shares.is_some_and(|s| s(func, i)) => {
                             let mut inner = a;
                             while let TypedExpr::Coerce { expr, .. } = inner {
                                 inner = expr;
@@ -1257,7 +1261,7 @@ pub fn judge(
     body: &TypedExpr,
     layouts: &[(usize, Type)],
     classify: &dyn Fn(&TypedExpr) -> Callee,
-    anon_fn: &dyn Fn(&TypedExpr) -> Option<TypedExpr>,
+    anon_fn: &dyn Fn(&TypedExpr) -> Option<std::rc::Rc<TypedExpr>>,
     sub: &SubJudge<'_>,
 ) -> Verdict {
     let mut env: HashMap<usize, Kind> = HashMap::new();
@@ -1319,7 +1323,7 @@ pub fn judge_copy(
     declared: &Type,
     caller: &Type,
     classify: &dyn Fn(&TypedExpr) -> Callee,
-    anon_fn: &dyn Fn(&TypedExpr) -> Option<TypedExpr>,
+    anon_fn: &dyn Fn(&TypedExpr) -> Option<std::rc::Rc<TypedExpr>>,
     sub: &SubJudge<'_>,
     copy_sub: &CopySub<'_>,
 ) -> CopyUse {
@@ -1362,7 +1366,7 @@ pub fn module_copy_writes(
     stmts: &[TypedStmt],
     decl: &HashMap<usize, Type>,
     classify: &dyn Fn(&TypedExpr) -> Callee,
-    anon_fn: &dyn Fn(&TypedExpr) -> Option<TypedExpr>,
+    anon_fn: &dyn Fn(&TypedExpr) -> Option<std::rc::Rc<TypedExpr>>,
     sub: &SubJudge<'_>,
     copy_sub: &CopySub<'_>,
     shares: &SharesFn<'_>,
@@ -1405,7 +1409,7 @@ pub fn judge_layout(
     idx: usize,
     caller: &Type,
     classify: &dyn Fn(&TypedExpr) -> Callee,
-    anon_fn: &dyn Fn(&TypedExpr) -> Option<TypedExpr>,
+    anon_fn: &dyn Fn(&TypedExpr) -> Option<std::rc::Rc<TypedExpr>>,
     sub: &SubJudge<'_>,
     copy_sub: &CopySub<'_>,
     layout_sub: &LayoutSub<'_>,

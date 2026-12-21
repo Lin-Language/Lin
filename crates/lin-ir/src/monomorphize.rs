@@ -738,18 +738,18 @@ fn judge_share_layouts(
             _ => Callee::Unknown,
         }
     };
-    let anon_fn = |func: &TypedExpr| -> Option<TypedExpr> {
+    let anon_fn = |func: &TypedExpr| -> Option<std::rc::Rc<TypedExpr>> {
         let TypedExpr::LocalGet { slot, .. } = func else { return None };
         if let Some(origin) = origin.as_deref() {
             return state.imports.get(origin).and_then(|m| {
                 m.statements.iter().find_map(|st| match st {
-                    TypedStmt::Val { slot: s, value: v @ TypedExpr::Function { .. }, .. } if s == slot => Some(v.clone()),
+                    TypedStmt::Val { slot: s, value: v @ TypedExpr::Function { .. }, .. } if s == slot => Some(std::rc::Rc::new(v.clone())),
                     _ => None,
                 })
             });
         }
         let slot = state.aliases.get(slot).copied().unwrap_or(*slot);
-        state.generics.get(&slot).filter(|g| has_hidden_record_param(&g.func)).map(|g| g.func.clone())
+        state.generics.get(&slot).filter(|g| has_hidden_record_param(&g.func)).map(|g| std::rc::Rc::new(g.func.clone()))
     };
     match judge(params, body, &layouts, &classify, &anon_fn, &|_, _, _| None) {
         Verdict::Share => Some(layouts),

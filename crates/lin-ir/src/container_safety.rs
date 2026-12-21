@@ -33,6 +33,10 @@ struct ModIndex<'a> {
     names: HashMap<usize, String>,
     /// The type each slot was declared with, which a narrowed read of it is converted from.
     decl: HashMap<usize, Type>,
+    /// Whether some read of a slot has a type other than the one the slot was declared with.
+    narrowed: bool,
+    /// Whether some call hands an argument of one record type to a parameter of another.
+    converting_call: bool,
 }
 
 fn index_pattern(p: &lin_check::typed_ir::TypedPattern, ix: &mut ModIndex<'_>) {
@@ -57,6 +61,19 @@ fn index_pattern(p: &lin_check::typed_ir::TypedPattern, ix: &mut ModIndex<'_>) {
 }
 
 fn index_expr<'a>(e: &'a TypedExpr, ix: &mut ModIndex<'a>) {
+    if let TypedExpr::LocalGet { slot, ty, .. } = e {
+        if ix.decl.get(slot).is_some_and(|d| d != ty) {
+            ix.narrowed = true;
+        }
+    }
+    if let TypedExpr::Call { func, args, .. } = e {
+        if !ix.converting_call {
+            if let Type::Function { params, .. } = func.ty() {
+                let aggregate = |t: &Type| matches!(t, Type::Object { .. } | Type::Named(_) | Type::Union(_));
+                ix.converting_call = args.iter().zip(&params).any(|(a, p)| aggregate(p) && !p.contains_type_var() && a.ty() != *p);
+            }
+        }
+    }
     if let TypedExpr::Function { params, .. } = e {
         for p in params {
             ix.names.insert(p.slot, p.name.clone());
@@ -222,12 +239,17 @@ struct Pass<'a> {
     index: RefCell<HashMap<String, Rc<ModIndex<'a>>>>,
     depth: Cell<usize>,
     copy_visiting: RefCell<HashSet<(usize, usize)>>,
-    current_call: RefCell<Option<TypedExpr>>,
+    current_call: RefCell<Option<&'a TypedExpr>>,
+    fn_cache: RefCell<HashMap<usize, Rc<TypedExpr>>>,
 }
 
 impl<'a> Pass<'a> {
     fn module(&self, key: &str) -> Option<&'a TypedModule> {
         if key == MAIN { Some(self.main) } else { self.imports.get(key) }
+    }
+
+    fn shared_fn(&self, f: &TypedExpr) -> Rc<TypedExpr> {
+        self.fn_cache.borrow_mut().entry(f as *const TypedExpr as usize).or_insert_with(|| Rc::new(f.clone())).clone()
     }
 
     fn index_of(&self, key: &str) -> Rc<ModIndex<'a>> {
@@ -325,7 +347,7 @@ impl<'a> Pass<'a> {
         }
         let classify = |f: &TypedExpr| self.classify(module, f);
         let anon_fn = |f: &TypedExpr| match self.resolve(module, f) {
-            Res::Def { func, .. } => Some(func.clone()),
+            Res::Def { func, .. } => Some(self.shared_fn(func)),
             _ => None,
         };
         let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(module, f, i, r);
@@ -346,7 +368,7 @@ impl<'a> Pass<'a> {
         let module = module.as_str();
         let classify = |f: &TypedExpr| self.classify(module, f);
         let anon_fn = |f: &TypedExpr| match self.resolve(module, f) {
-            Res::Def { func, .. } => Some(func.clone()),
+            Res::Def { func, .. } => Some(self.shared_fn(func)),
             _ => None,
         };
         let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(module, f, i, r);
@@ -414,9 +436,12 @@ impl<'a> Pass<'a> {
     fn check_narrowed_copies(&self, key: &str, out: &mut Vec<Diagnostic>) {
         let Some(m) = self.module(key) else { return };
         let ix = self.index_of(key);
+        if !ix.narrowed && !ix.converting_call {
+            return;
+        }
         let classify = |f: &TypedExpr| self.classify(key, f);
         let anon_fn = |f: &TypedExpr| match self.resolve(key, f) {
-            Res::Def { func, .. } => Some(func.clone()),
+            Res::Def { func, .. } => Some(self.shared_fn(func)),
             _ => None,
         };
         let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(key, f, i, r);
@@ -447,6 +472,10 @@ impl<'a> Pass<'a> {
     /// An argument that the call converts to a copy of the caller's record, handed to a function that
     /// writes through the parameter: the write would land on the copy.
     fn check_copy_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
+        let aggregate = |t: &Type| matches!(t, Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::Array(_) | Type::Map { .. } | Type::TypeVar(_) | Type::Function { .. });
+        if !aggregate(&arg.ty()) {
+            return;
+        }
         let callee = self.callee_name(key, func);
         let use_of = |declared: &Type, origin: &Type| self.copy_use(key, func, idx, declared, origin);
         let same_file = matches!(self.resolve(key, func), Res::Def { module, .. } if module == key);
@@ -463,7 +492,7 @@ impl<'a> Pass<'a> {
             return;
         }
         let mut binds: HashMap<u32, Type> = HashMap::new();
-        if let (Type::Function { params: all, .. }, TypedExpr::Call { args, .. }) = (func.ty(), self.current_call.borrow().as_ref().unwrap_or(arg)) {
+        if let (Type::Function { params: all, .. }, TypedExpr::Call { args, .. }) = (func.ty(), self.current_call.borrow().unwrap_or(arg)) {
             for (p, a) in all.iter().zip(args) {
                 if !matches!(p, Type::Function { .. }) {
                     bind_tvars(p, &a.ty(), &mut binds);
@@ -472,7 +501,7 @@ impl<'a> Pass<'a> {
         }
         // The values of an array literal of narrowed names were converted when the literal was built.
         let mut origin_binds: HashMap<u32, Type> = HashMap::new();
-        if let (Type::Function { params: all, .. }, TypedExpr::Call { args, .. }) = (func.ty(), self.current_call.borrow().as_ref().unwrap_or(arg)) {
+        if let (Type::Function { params: all, .. }, TypedExpr::Call { args, .. }) = (func.ty(), self.current_call.borrow().unwrap_or(arg)) {
             for (p, a) in all.iter().zip(args) {
                 if !matches!(p, Type::Function { .. }) {
                     bind_tvars(p, &literal_origin_ty(ix, a), &mut origin_binds);
@@ -638,7 +667,7 @@ impl<'a> Pass<'a> {
         let module = module.as_str();
         let classify = |f: &TypedExpr| self.classify(module, f);
         let anon_fn = |f: &TypedExpr| match self.resolve(module, f) {
-            Res::Def { func, .. } => Some(func.clone()),
+            Res::Def { func, .. } => Some(self.shared_fn(func)),
             _ => None,
         };
         let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(module, f, i, r);
@@ -649,7 +678,7 @@ impl<'a> Pass<'a> {
         let TypedExpr::Function { params, body, .. } = def else { return None };
         let classify = |f: &TypedExpr| self.classify(module, f);
         let anon_fn = |f: &TypedExpr| match self.resolve(module, f) {
-            Res::Def { func, .. } => Some(func.clone()),
+            Res::Def { func, .. } => Some(self.shared_fn(func)),
             _ => None,
         };
         let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(module, f, i, r);
@@ -764,12 +793,12 @@ impl<'a> Pass<'a> {
         }
     }
 
-    fn walk(&self, key: &str, ix: &ModIndex<'a>, e: &TypedExpr, out: &mut Vec<Diagnostic>) {
+    fn walk(&self, key: &str, ix: &ModIndex<'a>, e: &'a TypedExpr, out: &mut Vec<Diagnostic>) {
         if let TypedExpr::Call { func, args, .. } = e {
             self.check_stored_params(key, ix, func, args, out);
             if let Type::Function { params, .. } = func.ty() {
                 if args.iter().any(|a| matches!(a.ty(), Type::Function { .. })) {
-                    *self.current_call.borrow_mut() = Some(e.clone());
+                    *self.current_call.borrow_mut() = Some(e);
                 } else {
                     *self.current_call.borrow_mut() = None;
                 }
@@ -1021,7 +1050,7 @@ fn is_fresh(e: &TypedExpr) -> bool {
 /// by import path.
 pub fn check_module(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> Vec<Diagnostic> {
     set_decls(std::iter::once(module).chain(imports.values()));
-    let pass = Pass { main: module, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None) };
+    let pass = Pass { main: module, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()) };
     let mut out = Vec::new();
     pass.check_module(MAIN, &mut out);
     pass.check_narrowed_copies(MAIN, &mut out);
