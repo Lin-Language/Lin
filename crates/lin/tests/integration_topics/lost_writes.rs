@@ -438,3 +438,15 @@ fn test_a_returned_record_that_the_function_builds_is_written_freely() {
         assert!(ok && !text.contains("arning"), "expected no error and no warning for:\n{body}\ngot: {text}");
     }
 }
+
+#[test]
+fn test_a_declared_record_return_of_an_imported_value_or_function_keeps_the_record() {
+    let (ok, text) = check_modules(&[
+        ("m.lin", "export type Acc = { \"balance\": Int32, \"owner\": String }\nexport val g: Acc = { \"balance\": 1, \"owner\": \"Ann\" }\nexport val mk = (): Acc => g\n"),
+        (
+            "main.lin",
+            "import { g, mk } from \"./m\"\nval f = (): { \"balance\": Int32 } => g\nval f2 = (): { \"balance\": Int32 } => mk()\nval r = f()\nr[\"balance\"] = 5\nval r2 = f2()\nr2[\"balance\"] = 6\n",
+        ),
+    ]);
+    assert!(ok && !text.contains("would not reach"), "got: {text}");
+}

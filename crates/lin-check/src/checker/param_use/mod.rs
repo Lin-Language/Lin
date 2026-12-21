@@ -101,7 +101,13 @@ impl Checker {
         let ty = match last {
             Some(Stmt::Val { type_ann: Some(ann), value, .. } | Stmt::Var { type_ann: Some(ann), value, .. }) if !matches!(value, Expr::Function { .. }) => self.resolve_type_with_number_in(ann, env).ok()?,
             Some(_) => return None,
-            None => self.env.lookup(name)?.ty.clone(),
+            None => match self.import_sigs.get(name) {
+                Some((path, sigs)) if !path.starts_with("std/") => match sigs.as_slice() {
+                    [t] => t.clone(),
+                    _ => return None,
+                },
+                _ => self.env.lookup(name)?.ty.clone(),
+            },
         };
         self.record_body(stmts, env, &ty).is_some().then_some(ty)
     }
