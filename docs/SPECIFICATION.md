@@ -939,9 +939,71 @@ a copy and the write would not reach the caller. These are compile errors with t
 
 A join of the parameter with a fresh record (`if c then a else { "balance": 0 }`, `[a, { "balance": 0 }]`) is
 an ordinary union of records. It may be returned, stored and written through: a write reaches the caller's record
-when the value is the parameter, and the fresh record otherwise. Returning, storing or passing on the whole
+when the value is the parameter, and the fresh record otherwise. The same holds when the join is checked against a
+declared union of records (`(c: Boolean): Acc | Base => if c then a else { "balance": 0 }`), a `val`, argument,
+field, array element or `match` arm of that type: a record literal there is built as the union member it matches,
+and a record that is already a member of the union is shared, never copied. Returning, storing or passing on the whole
 parameter at the caller's type (`(a: {...}) => a`) shares it; only a flow into a slot of the declared type is a
 view and converts.
+
+The same holds for the elements of an array or the values of a map written with an inline record, at any depth of
+arrays and maps (`(xs: { "balance": Int32 }[])`, `(m: { String: { "balance": Int32 } })`,
+`(xss: { "balance": Int32 }[][])`): the elements are the caller's own records, so a write to one reaches the caller's
+record and an element returned from the function keeps the caller's type. The element must carry every declared
+field at the identical type: an element whose declared fields have a different type from the caller's (`Int8` for
+`Int32`) is not accepted, as for any array or map of a different element type.
+
+Whether such an array or map parameter is carried is decided for each parameter, from the body alone, before anything
+is checked. It is carried when every use of it, and of the values made from it, is an element read, an element field
+write, an alias, a spread into a new array, a return, or a call of a function that treats its argument the same way
+(a library function that only reads it, a function of the same block, an imported function). Anything else makes the
+parameter take the declared array or map type: a record of the function's own put into it (`xs.push({ "balance": 1 })`,
+`xs[0] = { "balance": 1 }`), a container that mixes it with other records, a call the compiler cannot see into, or a
+name the body rebinds (a local or parameter of the same name as a function is unknown). A parameter of the declared
+type is judged on each call: it is accepted when the caller's element type is exactly the declared record, and a
+compile error naming the function, the parameter and the caller's type when the caller's records have other fields.
+The other parameters of the same function are decided on their own.
+
+```
+val addOne = (xs: { "balance": Int32 }[]): Null =>
+  xs.push({ "balance": 1 })
+  return null
+val bump = (xs: { "balance": Int32 }[]): Null => xs.for(x => x["balance"] = x["balance"] + 1)
+```
+
+`addOne` takes the declared type, so it accepts a `Base[]` and refuses an `Acc[]` (an `Acc` has an `owner` the new
+record cannot have). `bump` only writes elements, so it is carried and accepts both, and the writes reach the
+caller's records.
+
+A single inline record parameter is always carried. A local that holds it and is later given a record of the
+function's own (`var cur = a` then `cur = { "balance": 1 }`; `val l = [a]` then `push(l, { "balance": 1 })`, also
+through a second name for the array) has the join of the two as its type, so a write reaches the caller's record when
+the value is that record and the new record otherwise. The same holds for a field of a record literal that holds the
+parameter (`val box = { "r": a }` then `box["r"] = { "balance": 1 }`, a write through `box["r"]["balance"]` reaches the
+caller's record while `box["r"]` is it), and for a local that starts as a record literal and is later given the
+parameter (`var cur = { "balance": 5 }` then `cur = a`). A record literal nested one level deeper
+(`{ "r": { "x": a } }`) is not joined: assigning a record of the function's own to `h["r"]["x"]` is a compile error.
+
+A declared return type that is exactly the parameter's declared record (`(a: { "balance": Int32 }): { "balance": Int32 } => a`),
+or an array or map of it for an array or map parameter, is the parameter's type when the body returns only the
+parameter (for an array return of a single record parameter: an array literal, or a local one, that holds only the
+parameter), so the result is the caller's record. A record return type may also be handed the parameter on some paths
+and records the body builds on others (`if c then a else { "balance": 5 }`, an early `return a` before a later
+`return { .. }`, a `match`, a `??`, a local or `var` holding either, or a function of the same block that returns its
+argument): the result is then the join of the parameter's type and the declared record, so a write reaches the
+caller's record exactly when the value is that parameter. With several parameters of the declared record (`if c then a
+else b`) the result is the join of those parameters. A body that returns anything else (a global, a call, an element of
+an array) gives the result the declared type, a copy for a wider caller.
+
+A function that stores one of its record parameters into a container whose elements are the declared record
+(`xs.push(p)` with `xs` and `p` both inline) keeps a copy cut down to the declared fields when the caller's record is
+wider, and a write to the caller's record would not reach it: the call is a compile error for such a caller, naming the
+caller's value and type, the function and the operation, and works for a caller whose record is exactly the declared one.
+
+An array or map of inline records in any other position (`{ "balance": Int32 }[] | Null`, a field of an inline
+record) is not carried: the function is given a copy of each element whose layout differs from the caller's, so it
+may read them; a function that writes through such an element, or hands it to one that does, is a compile error
+naming the function, the element type and the caller's type, since the write would not reach the caller's record.
 
 A parameter annotated with a generic alias that resolves to an inline record (`(w: W<Int32>)`) keeps the caller's
 type the same way.

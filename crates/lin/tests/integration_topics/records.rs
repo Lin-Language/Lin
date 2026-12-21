@@ -8762,7 +8762,7 @@ print(toString(w))
     assert_eq!(run(src), expected);
     assert_eq!(run_rc_exact(src), expected);
 
-    let err = run_expect_err(r##"import { print } from "std/io"
+    let src = r##"import { print } from "std/io"
 import { push } from "std/array"
 val f4 = (o: { "b": Int32 }) =>
   val a = [o]
@@ -8770,9 +8770,9 @@ val f4 = (o: { "b": Int32 }) =>
   a.push(z)
   return a
 print(f4({ "b": 1, "a": "s" }))
-"##);
-    assert!(err.contains("cannot store a new record where `a` holds the caller's record"), "{err}");
-    assert!(!err.contains("$rec"), "{err}");
+print(f4({ "b": 1 }))
+"##;
+    assert_eq!(run(src), vec![r#"[{"b": 1, "a": "s"}, {"b": 8}]"#, r#"[{"b": 1}, {"b": 8}]"#]);
 
     let src = r##"import { print } from "std/io"
 import { toString } from "std/string"
@@ -9441,7 +9441,8 @@ val f = (a: { "items": { "v": Int32 | String }[] }): Null => a["items"].for(i =>
 f(b)
 print("${length(b["items"][0]["v"])}")
 "#;
-    assert_eq!(run(&prog(body)), vec!["5"]);
+    let err = run_expect_err(&prog(body));
+    assert!(err.contains("writes a[\"items\"][..][\"v\"] as Int32 | String"), "{err}");
 }
 
 #[test]
@@ -9514,4 +9515,67 @@ fn test_inline_record_parameter_with_looser_array_field() {
     assert!(msg.contains("'push'"), "{msg}");
     let read = format!("{hdr}val s: {{ \"xs\": String[] }} = {{ \"xs\": [\"a\"] }}\nval f = (o: {{ \"xs\": (Int32 | String)[] }}): Int32 => length(o[\"xs\"])\nprint(f(s))\n");
     assert_eq!(run(&read), vec!["1"]);
+}
+
+#[test]
+fn test_union_of_records_with_a_literal_branch_shares_the_other_record() {
+    let src = r##"import { print } from "std/io"
+type Base = { "balance": Int32 }
+type Acc = { "balance": Int32, "owner": String }
+val a: Acc = { "balance": 1, "owner": "o" }
+val pick = (c: Boolean): Acc | Base => if c then a else { "balance": 2 }
+val r = pick(true)
+r["balance"] = 9
+print("1 ${a["balance"]}")
+val d: Acc | Base = if true then a else { "balance": 3 }
+d["balance"] = 10
+print("2 ${a["balance"]}")
+val take = (x: Acc | Base): Null =>
+  x["balance"] = 11
+  return null
+take(if true then a else { "balance": 4 })
+print("3 ${a["balance"]}")
+val holder: { "v": Acc | Base } = { "v": if true then a else { "balance": 5 } }
+holder["v"]["balance"] = 12
+print("4 ${a["balance"]}")
+val arr: (Acc | Base)[] = [if true then a else { "balance": 6 }]
+arr[0]["balance"] = 13
+print("5 ${a["balance"]}")
+val m = (c: Boolean): Acc | Base =>
+  match c
+    is true => a
+    else => { "balance": 7 }
+val q = m(true)
+q["balance"] = 14
+print("6 ${a["balance"]}")
+val fresh = pick(false)
+fresh["balance"] = 99
+print("7 ${a["balance"]} ${fresh["balance"]}")
+val literalFirst = (c: Boolean): Acc | Base => if c then { "balance": 5 } else a
+val s = literalFirst(false)
+s["balance"] = 15
+print("8 ${a["balance"]}")
+val nullable = (c: Boolean): Acc | Base | Null => if c then a else { "balance": 8 }
+val t = nullable(true)
+if t is Null then print("null") else t["balance"] = 16
+print("9 ${a["balance"]}")
+"##;
+    assert_eq!(run(src), vec!["1 9", "2 10", "3 11", "4 12", "5 13", "6 14", "7 14 99", "8 15", "9 16"]);
+}
+
+#[test]
+fn test_write_through_an_if_joining_a_named_record_and_a_narrower_literal() {
+    let src = r##"import { print } from "std/io"
+type A = { "b": Int32, "a": String }
+val f = (o: A, c: Boolean): Int32 =>
+  val pick = if c then o else { "b": 5 }
+  pick["b"] = 100
+  return o["b"]
+val w: A = { "b": 1, "a": "s" }
+val w2: A = { "b": 1, "a": "s" }
+print(f(w2, false))
+print(f(w, true))
+print(f(w, false))
+"##;
+    assert_eq!(run(src), vec!["1", "100", "100"]);
 }

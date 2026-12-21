@@ -230,7 +230,11 @@ pub(crate) fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
                 fields.iter().map(|(k, v)| (k.clone(), subst_type(v, subs))).collect();
             // A literal type left unsealed because a field was a hidden record parameter is the packed
             // record once the parameter has its instance.
-            if !*sealed && fields.values().any(|f| lin_check::compat::record_bound_of(f).is_some()) {
+            let hidden = |f: &Type| match f {
+                Type::Union(ms) => ms.iter().any(|m| lin_check::compat::record_bound_of(m).is_some()),
+                other => lin_check::compat::record_bound_of(other).is_some(),
+            };
+            if !*sealed && fields.values().any(hidden) {
                 Type::object_sealing(substituted)
             } else {
                 Type::Object { fields: substituted, sealed: *sealed, name: None }
@@ -771,6 +775,10 @@ fn judge_share_layouts(
         Verdict::Reject(r) => {
             let fname = fname.to_string();
             let msg = match &r.reason {
+                RejectReason::WriteToCopy { path, declared, caller } => format!(
+                    "'{}' writes {}{}, a record the function is given as a copy ({}) of the caller's {}, so the write would not reach the caller's record",
+                    fname, r.param, path, declared, caller
+                ),
                 RejectReason::Write { path, declared, caller } => format!(
                     "'{}' writes {}{} as {}, but this call passes a record whose field is {}",
                     fname, r.param, path, declared, caller
@@ -3055,7 +3063,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         merge_arg_subs(&p.ty, &a.ty(), &mut subs, &state.bind_env, state.lenient_json);
                     }
                     for p in params.iter() {
-                        if let Type::TypeVar(id) = &p.ty {
+                        if let Some(id) = &lin_check::compat::hidden_leaf_id(&p.ty) {
                             if !subs.contains_key(id) {
                                 if let Some(Type::Object { fields, .. }) = lin_check::compat::record_bound(*id) {
                                     subs.insert(*id, Type::object_sealing(fields));
@@ -3594,7 +3602,7 @@ pub(crate) fn merge_arg_subs(
     let mut fresh: HashMap<u32, Type> = HashMap::new();
     collect_subs(pattern, actual, &mut fresh);
     for (id, ty) in fresh {
-        let ty = lin_check::compat::record_param_instance(id, &ty, Some(env)).unwrap_or(ty);
+        let ty = lin_check::compat::record_param_instance(id, &ty, Some(env), !matches!(pattern, Type::TypeVar(_))).unwrap_or(ty);
         match subs.get(&id) {
             Some(prev) if *prev == ty => {}
             Some(prev) if lin_check::compat::keep_established_binding(prev, &ty, Some(env), lenient_json) => {}
@@ -4982,7 +4990,17 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
             }
         }
     }
+    let hidden_join = matches!(&*expr, TypedExpr::Coerce { from: Type::TypeVar(id), to: Type::Union(_), .. } if lin_check::compat::record_bound(*id).is_some());
     subst_expr_inner(expr, subs);
+    if hidden_join {
+        if let TypedExpr::Coerce { from, to, .. } = &*expr {
+            if from == to && !matches!(to, Type::Union(_)) {
+                let span = expr.span();
+                let TypedExpr::Coerce { expr: inner, .. } = std::mem::replace(expr, TypedExpr::NullLit(span)) else { unreachable!() };
+                *expr = *inner;
+            }
+        }
+    }
     if let Some((natural, declared)) = view {
         if let TypedExpr::Index { result_type, .. } = expr { *result_type = natural.clone(); }
         let span = expr.span();

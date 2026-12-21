@@ -11887,3 +11887,76 @@ print(describe(pushed[0]))
     assert_eq!(expected, vec!["a73", "a80", "a71"]);
     assert_eq!(run_rc_exact(&src), expected);
 }
+
+#[test]
+fn test_sort_of_a_sum_array_shares_its_elements_like_a_record_array() {
+    let src = r##"import { print } from "std/io"
+import { sort } from "std/array"
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "s": String }
+type S = A | B
+type R = { "k": String, "v": Int32 }
+val cmpS = (x: S, y: S): Int32 => 0
+val main = (): Null =>
+  val u: S[] = [{ "k": "a", "v": 1 }, { "k": "a", "v": 2 }]
+  val us = sort(u, (x, y) => 0)
+  val vu: AnyVal = us
+  vu[0]["v"] = 99
+  val named: S[] = [{ "k": "a", "v": 1 }, { "k": "a", "v": 2 }]
+  val ns = sort(named, cmpS)
+  val vn: AnyVal = ns
+  vn[1]["v"] = 98
+  val r: R[] = [{ "k": "a", "v": 1 }, { "k": "a", "v": 2 }]
+  val rs = sort(r, (x, y) => 0)
+  val vr: AnyVal = rs
+  vr[0]["v"] = 99
+  print("union: ${u[0]["v"]}  named: ${named[1]["v"]}  record: ${r[0]["v"]}")
+  return null
+main()
+"##;
+    assert_eq!(run(src), vec!["union: 99  named: 98  record: 99"]);
+}
+
+#[test]
+fn test_array_functions_share_the_elements_of_a_sum_array() {
+    let src = r##"import { print } from "std/io"
+import { sort, sortBy, reverse, slice, unique, partition, groupBy } from "std/array"
+import { filter, concat, take, drop, map } from "std/iter"
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "s": String }
+type S = A | B
+val check = (name: String, make: (S[]) => AnyVal): Null =>
+  val u: S[] = [{ "k": "a", "v": 1 }, { "k": "a", "v": 2 }]
+  val r = make(u)
+  r[0]["v"] = 99
+  print("${name} ${if u[0]["v"] == 99 || u[1]["v"] == 99 then "shared" else "copied"}")
+  return null
+val cmp = (x: S, y: S): Int32 => 0
+val part = (u: S[]): S[] =>
+  val g: S[] = partition(u, (p, i) => i == 0)[0]
+  return g
+val same = (u: S[]): S[] =>
+  val g: S[] = map(u, p => p)
+  return g
+val grp = (u: S[]): S[] =>
+  val g: S[] = groupBy(u, p => "g")["g"] ?? []
+  return g
+check("sort", u => sort(u, cmp))
+check("sortBy", u => sortBy(u, p => 0))
+check("reverse", u => reverse(u))
+check("filter", u => filter(u, p => true))
+check("slice", u => slice(u, 0, 2))
+check("concat", u => concat(u, u))
+check("unique", u => unique(u))
+check("partition", part)
+check("groupBy", grp)
+check("take", u => take(u, 2))
+check("drop", u => drop(u, 0))
+check("map", same)
+"##;
+    let want: Vec<String> = ["sort", "sortBy", "reverse", "filter", "slice", "concat", "unique", "partition", "groupBy", "take", "drop", "map"]
+        .iter()
+        .map(|n| format!("{n} shared"))
+        .collect();
+    assert_eq!(run(src), want);
+}

@@ -15,8 +15,8 @@
 //!
 //! A fresh array literal is never aliased and is always accepted.
 
-use crate::anon_safety::{container_pair, judge, set_decls, view_is_exact, Callee, RejectReason, Verdict};
-use lin_check::typed_ir::{TypedExpr, TypedModule, TypedStmt, TypedStringPart};
+use crate::anon_safety::{container_pair, judge, record_is_exact, set_decls, view_is_exact, Callee, RejectReason, Verdict};
+use lin_check::typed_ir::{TypedExpr, TypedModule, TypedParam, TypedStmt, TypedStringPart};
 use lin_check::types::Type;
 use lin_common::Diagnostic;
 use std::cell::{Cell, RefCell};
@@ -293,8 +293,103 @@ impl<'a> Pass<'a> {
         }
     }
 
+    /// The operation of `body` that stores the parameter `param` into a container whose elements are not
+    /// of the parameter's own type and which is itself another parameter of `owner`, so the copy of a
+    /// wider record lands in the caller's container: a library function that keeps it, or an element store.
+    fn stores_param(&self, module: &str, body: &TypedExpr, owner: &[TypedParam], param: &TypedParam) -> Option<String> {
+        fn is_param(e: &TypedExpr, slot: usize) -> bool {
+            let mut inner = e;
+            while let TypedExpr::Coerce { expr, .. } = inner {
+                inner = expr;
+            }
+            matches!(inner, TypedExpr::LocalGet { slot: s, .. } if *s == slot)
+        }
+        fn holds(container: &Type, own: &Type) -> bool {
+            matches!(container, Type::Array(e) | Type::Map { value: e, .. } if **e == *own)
+        }
+        fn visit(this: &Pass, module: &str, e: &TypedExpr, owner: &[TypedParam], param: &TypedParam, found: &mut Option<String>) {
+            if found.is_some() {
+                return;
+            }
+            match e {
+                TypedExpr::Call { func, args, .. } => match this.resolve(module, func) {
+                    Res::Std(path, name) => {
+                        if let Some((_, keeps)) = crate::stdlib_effects::lookup(&path, &name) {
+                            let kept = keeps.iter().any(|i| args.get(*i).is_some_and(|a| is_param(a, param.slot)));
+                            let into_param = args.iter().any(|a| owner.iter().any(|o| o.slot != param.slot && is_param(a, o.slot)));
+                            if kept && into_param && !args.iter().any(|a| holds(&a.ty(), &param.ty)) {
+                                *found = Some(format!("'{}'", name));
+                            }
+                        }
+                    }
+                    Res::Def { func: TypedExpr::Function { params, body, .. }, module: callee_module, .. } if this.depth.get() < 4 => {
+                        this.depth.set(this.depth.get() + 1);
+                        for (i, a) in args.iter().enumerate() {
+                            if let (true, Some(callee_param)) = (is_param(a, param.slot), params.get(i)) {
+                                if lin_check::compat::record_bound_of(&callee_param.ty).is_some() {
+                                    if let Some(op) = this.stores_param(&callee_module, body, params, callee_param) {
+                                        *found = Some(op);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        this.depth.set(this.depth.get() - 1);
+                    }
+                    _ => {}
+                },
+                TypedExpr::IndexSet { object, value, obj_ty, .. }
+                    if is_param(value, param.slot) && !holds(obj_ty, &param.ty) && owner.iter().any(|o| o.slot != param.slot && is_param(object, o.slot)) =>
+                {
+                    *found = Some("an element store".to_string())
+                }
+                _ => {}
+            }
+            for_each_child(e, &mut |c| visit(this, module, c, owner, param, found));
+        }
+        let mut found = None;
+        visit(self, module, body, owner, param, &mut found);
+        found
+    }
+
+    /// A function that stores one of its inline record parameters where the declared record is expected
+    /// keeps a copy cut down to the declared fields when the caller's record is wider, so a later write
+    /// to the caller's record would not reach it.
+    fn check_stored_params(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, args: &[TypedExpr], out: &mut Vec<Diagnostic>) {
+        let Res::Def { name, func: def, module } = self.resolve(key, func) else { return };
+        let TypedExpr::Function { params, body, .. } = def else { return };
+        for (j, p) in params.iter().enumerate() {
+            let Some(declared @ Type::Object { .. }) = lin_check::compat::hidden_view(&p.ty) else { continue };
+            let Some(arg) = args.get(j) else { continue };
+            let mut inner = arg;
+            while let TypedExpr::Coerce { expr, .. } = inner {
+                inner = expr;
+            }
+            let real = inner.ty();
+            if real.contains_type_var() || !matches!(real, Type::Object { .. } | Type::Named(_)) || record_is_exact(&declared, &real) {
+                continue;
+            }
+            let Some(op) = self.stores_param(&module, body, params, p) else { continue };
+            let who = match inner {
+                TypedExpr::LocalGet { slot, .. } => ix.names.get(slot).map_or_else(|| "this value".to_string(), |n| format!("`{}`", n)),
+                _ => "this value".to_string(),
+            };
+            out.push(
+                Diagnostic::error(
+                    inner.span(),
+                    format!(
+                        "{} is a {}, but '{}' stores its `{}` parameter with {}, which keeps a copy typed `{}` of it, so a later write to {} would not reach what was stored",
+                        who, real, name, p.name, op, declared, who
+                    ),
+                )
+                .with_help(format!("pass a value typed exactly `{}`, or store a copy on purpose inside the function", declared)),
+            );
+        }
+    }
+
     fn walk(&self, key: &str, ix: &ModIndex<'a>, e: &TypedExpr, out: &mut Vec<Diagnostic>) {
         if let TypedExpr::Call { func, args, .. } = e {
+            self.check_stored_params(key, ix, func, args, out);
             if let Type::Function { params, .. } = func.ty() {
                 for (i, a) in args.iter().enumerate() {
                     if let Some(p) = params.get(i) {
@@ -362,6 +457,10 @@ impl<'a> Pass<'a> {
                 let name = if r.param.is_empty() { "the argument".to_string() } else { r.param.clone() };
                 let param = format!("`{}`", name);
                 let what = match &r.reason {
+                    RejectReason::WriteToCopy { path, declared: d, caller: c } => format!(
+                        "{} writes `{}{}` into an element that is a copy typed `{}` of the `{}` held by {}, so the write would not reach {}",
+                        callee, name, path, d, c, who, who
+                    ),
                     RejectReason::Write { path, declared: d, .. } => format!(
                         "{} writes `{}{}` as {}, which could store a value {} cannot hold",
                         callee, name, path, shown(d), who

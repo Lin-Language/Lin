@@ -1029,7 +1029,8 @@ impl Checker {
             let block_tail = self.in_tail_position;
             self.in_tail_position = false;
             let mut diverged = false;
-            for stmt in stmts {
+            for (i, stmt) in stmts.iter().enumerate() {
+                self.note_local_mix(stmt, &stmts[i + 1..], final_expr);
                 self.check_stmt_and_flow(stmt, &mut typed_stmts, &mut diverged)?;
             }
             self.in_tail_position = block_tail && !diverged;
@@ -3419,7 +3420,8 @@ impl Checker {
         let block_tail = self.in_tail_position;
         self.in_tail_position = false;
         let mut diverged = false;
-        for stmt in stmts {
+        for (i, stmt) in stmts.iter().enumerate() {
+            self.note_local_mix(stmt, &stmts[i + 1..], final_expr);
             match self.check_stmt_and_flow(stmt, &mut typed_stmts, &mut diverged) {
                 Ok(()) => {}
                 Err(diag) => { self.env.pop_scope(); self.truncate_facts(index_narrow_base, views_base); return Err(diag); }
@@ -4064,11 +4066,8 @@ impl Checker {
                         }
                     }
                     if structural_candidates.len() == 1 {
-                        let (vf, _sealed) = structural_candidates[0];
-                        // Union literals are stored as TAG_MAP (boxed) by the consumer — pass
-                        // sealed=false to avoid a producer/consumer repr mismatch (see gate B in
-                        // check_object_fields). Mirrors the discriminant path above.
-                        return Ok(Some(self.check_object_fields(fields, vf, false, span)?));
+                        let (vf, sealed) = structural_candidates[0];
+                        return Ok(Some(self.check_object_fields(fields, vf, *sealed, span)?));
                     }
                     return Ok(None);
                 }
@@ -4287,6 +4286,12 @@ impl Checker {
     }
 
     pub(crate) fn infer_array(&mut self, elements: &[ArrayElement], span: Span) -> Result<TypedExpr, Diagnostic> {
+        self.infer_array_with(elements, span, None)
+    }
+
+    /// As `infer_array`, but a record literal element is checked against `literal_as` (the declared
+    /// record of an inline record parameter) while the other elements keep the type they have.
+    pub(crate) fn infer_array_with(&mut self, elements: &[ArrayElement], span: Span, literal_as: Option<&Type>) -> Result<TypedExpr, Diagnostic> {
         let mut typed_elements: Vec<TypedExpr> = Vec::new();
         let mut typed_spreads: Vec<(usize, TypedExpr)> = Vec::new();
         let mut elem_types: Vec<Type> = Vec::new();
@@ -4297,7 +4302,10 @@ impl Checker {
             match elem {
                 ArrayElement::Expr(e) => {
                     self.reject_unpinned_generic_value(e, "an array element")?;
-                    let te = self.infer_expr(e)?;
+                    let te = match (literal_as, e) {
+                        (Some(declared), Expr::Object(..)) => self.check_expr(e, declared)?,
+                        _ => self.infer_expr(e)?,
+                    };
                     plain_slots.push(elem_types.len());
                     elem_types.push(te.ty());
                     typed_elements.push(te);
@@ -4742,7 +4750,11 @@ impl Checker {
             let value = if from.is_any_val() { typed_value } else { TypedExpr::Coerce { span: typed_value.span(), expr: Box::new(typed_value), from, to: any.clone() } };
             return Ok(TypedExpr::IndexSet { object: Box::new(chain), key: Box::new(typed_key), value: Box::new(value), obj_ty: any, span });
         }
-        let obj_ty = if crate::compat::declared_object_type(&typed_obj.ty()) != typed_obj.ty() { typed_obj.ty() } else { obj_ty };
+        let obj_ty = {
+            let full = typed_obj.ty();
+            let place_ty = full.without_null().unwrap_or(full);
+            if crate::compat::declared_object_type(&place_ty) != place_ty { place_ty } else { obj_ty }
+        };
         Ok(TypedExpr::IndexSet {
             object: Box::new(typed_obj),
             key: Box::new(typed_key),
