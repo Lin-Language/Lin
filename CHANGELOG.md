@@ -1,7 +1,21 @@
 # Changelog
 
 All notable changes to Lin are documented here.
-## [3.0.0](https://github.com/Lin-Language/Lin/compare/v2.0.2...v3.0.0) - 2026-12-21
+## [2.0.3](https://github.com/Lin-Language/Lin/compare/v2.0.2...v2.0.3) - 2026-12-21
+
+### What can break when upgrading from 2.0.2
+
+2.0.3 is the first public 2.x release and the first with `return`. Most programs build unchanged; these are the cases that need an edit.
+
+- **`return` in multi-statement bodies.** A function body that is a single expression still returns it implicitly. A body with more than one statement now needs `return` for its result.
+- **Null checks don't survive everything.** A check like `if x != null` no longer narrows `x` after anything that might undo it (an assignment, or a call that can write to it), or inside a loop body or function literal. Check again where the compiler asks.
+- **Looser list types need a copy.** A list can't be used as two different element types at once. Write `[...names]` to make a copy with the other type.
+- **Records passed to functions with inline record parameters are the caller's record.** Writes inside the function now reach the caller's record, where 2.0.2 sometimes changed a copy.
+- **Writes that would be lost are compile errors.** Passing a record to a parameter of a narrower named type, or a variant to a sum-typed parameter, makes a copy. If the function writes to that copy, the call is now refused, with a message saying how to keep the write. Writing to a returned copy is refused the same way. Explicit copies such as `val v: Named = user`, and storing a record in a declared `Named[]`, are still allowed.
+- **A few other programs 2.0.2 accepted are now refused** because they lost a write silently: storing a wider record into another parameter's list or map, writes through a list returned under a declared list type, and similar cases. Each error explains the copy and the fix.
+
+Known limits: a call through a function held in a variable is not checked for lost writes (spec §13).
+
 
 ### Bug Fixes
 
