@@ -217,6 +217,9 @@ pub struct Codegen<'ctx> {
     unwind_pads: bool,
     /// The references the instruction being emitted holds, and the cleanup blocks of its call sites that hold more.
     unwind_items: Vec<UnwindItem<'ctx>>,
+    /// The references the current instruction is about to consume (an element store's value): released only by a
+    /// fault that comes before the consumption, i.e. the checks ahead of the store.
+    unwind_before_consume: Vec<UnwindItem<'ctx>>,
     extra_unwind_pads: Vec<UnwindPad<'ctx>>,
     /// The lowered function whose instructions are being emitted: the only one cleanup blocks are filled for.
     unwind_owner: Option<FunctionValue<'ctx>>,
@@ -384,6 +387,7 @@ impl<'ctx> Codegen<'ctx> {
             uses_async: false,
             unwind_pads: false,
             unwind_items: Vec::new(),
+            unwind_before_consume: Vec::new(),
             extra_unwind_pads: Vec::new(),
             unwind_owner: None,
             seal_globals: false,
@@ -1905,6 +1909,7 @@ impl<'ctx> Codegen<'ctx> {
                 for (instr_idx, instr) in block.instructions.iter().enumerate() {
                     builder_ext::set_unwind_site(None);
                     self.unwind_items.clear();
+                    self.unwind_before_consume.clear();
                     // A tail-call slot the loop owns is released by every cleanup block, so an instruction of such a
                     // function has one even when it holds nothing else.
                     let no_releases = Vec::new();
@@ -1919,8 +1924,11 @@ impl<'ctx> Codegen<'ctx> {
                                     && !v.into_pointer_value().is_const()
                                     && !slice_byte_map.contains_key(&r.temp)
                                     && (!r.shell || matches!(repr, lin_ir::repr::Repr::Boxed(_) | lin_ir::repr::Repr::Unknown));
-                                owned.then(|| UnwindItem { val: v, release_fn: None, ty: r.ty.clone(), repr, count: r.count, shell: r.shell, cell: r.cell })
+                                owned.then(|| (r.before_consume, UnwindItem { val: v, release_fn: None, ty: r.ty.clone(), repr, count: r.count, shell: r.shell, cell: r.cell }))
                             })
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .filter_map(|(before, item)| if before { self.unwind_before_consume.push(item); None } else { Some(item) })
                             .collect();
                         if !items.is_empty() || tco_slot_may_own {
                             let key: Vec<(usize, u32, bool, Option<bool>)> = items.iter().map(|i| (inkwell::values::AsValueRef::as_value_ref(&i.val) as usize, i.count, i.shell, i.cell)).collect();

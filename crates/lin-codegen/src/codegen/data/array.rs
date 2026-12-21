@@ -598,7 +598,7 @@ impl<'ctx> Codegen<'ctx> {
             self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
         self.add_fn_attrs(oob_fn, &["noreturn"]);
         let loc = self.fault_loc_arg();
-        self.builder.call(oob_fn, &[arr.into(), idx.into(), loc.into()], "");
+        self.with_unwind_before_consume(|cg| cg.builder.call(oob_fn, &[arr.into(), idx.into(), loc.into()], ""));
         self.builder.unreachable();
         self.builder.position_at_end(ok_b);
     }

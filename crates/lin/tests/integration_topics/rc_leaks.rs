@@ -11052,6 +11052,65 @@ print("${if await(p) is Error then "error" else "ok"} ${if await(q) is Error the
     }
 }
 
+/// An element store whose index is out of range faults before it has taken the value, so the value it was about to
+/// consume is still the function's to release.
+#[test]
+fn test_a_value_stored_past_the_end_of_an_array_is_released_when_a_thread_faults_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { length } from "std/array"
+import { map } from "std/iter"
+import { join } from "std/string"
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "s": String, "xs": Int32[] }
+type S = A | B
+type P = { "x": Int32, "name": String }
+val str = (n: Int32): Int32 =>
+  val arr: String[] = ["a", "b"]
+  val s: String = "x${n}"
+  arr[n] = s
+  return length(arr)
+val arrs = (n: Int32): Int32 =>
+  val arr: Int32[][] = [[1], [2]]
+  val s: Int32[] = [n, n]
+  arr[n] = s
+  return length(arr)
+val any = (n: Int32): Int32 =>
+  val arr: AnyVal[] = [1, "b"]
+  val s: AnyVal = "x${n}"
+  arr[n] = s
+  return length(arr)
+val un = (n: Int32): Int32 =>
+  val arr: (Int32 | String)[] = [1, "b"]
+  val s: Int32 | String = "x${n}"
+  arr[n] = s
+  return length(arr)
+val sumAt = (n: Int32): Int32 =>
+  val arr: S[] = [{ "k": "a", "v": 1 }]
+  val s: S = { "k": "b", "s": "x${n}", "xs": [n] }
+  arr[n] = s
+  return length(arr)
+val recAt = (n: Int32): Int32 =>
+  val arr: P[] = [{ "x": 1, "name": "a" }]
+  val p: P = { "x": n, "name": "x${n}" }
+  arr[n] = p
+  return length(arr)
+val bad1 = async(() => str(9))
+val bad2 = async(() => arrs(9))
+val bad3 = async(() => any(9))
+val bad4 = async(() => un(9))
+val bad5 = async(() => sumAt(9))
+val bad6 = async(() => recAt(9))
+val good = async(() => str(0) + arrs(0) + any(0) + un(0) + sumAt(0) + recAt(0))
+print("${[bad1, bad2, bad3, bad4, bad5, bad6].map(p => if await(p) is Error then "e" else "ok").join("")} ${await(good)}")
+"#;
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(src, None, true, true, true, env) {
+            assert!(out.iter().any(|l| l == "eeeeee 10"), "{env:?}: {out:?}");
+        }
+    }
+}
+
 #[test]
 fn test_sum_array_nodes_owned_only_by_the_array_are_released_when_a_thread_faults_under_asan() {
     let src = super::sums::sum_array_src(

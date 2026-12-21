@@ -415,7 +415,13 @@ pub(crate) fn unwind_sets(func: &LinFunction, writes: &crate::rc_elide::Writes) 
                 let pick = cands.iter().copied().find(|t| released.contains(t)).or_else(|| cands.first().copied());
                 if let Some(t) = pick {
                     let ty = func.temp_types.get(&t).cloned().unwrap_or(lin_check::types::Type::Null);
-                    out.push(UnwindRelease { temp: t, ty, count: held as u32, shell: false, cell: None });
+                    out.push(UnwindRelease { temp: t, ty, count: held as u32, shell: false, cell: None, before_consume: false });
+                }
+            }
+            if let Instruction::IndexSet { value, .. } = instr {
+                if let Some(c) = m.cls(*value).filter(|c| !bad[*c] && pre[*c] > st[*c]) {
+                    let ty = func.temp_types.get(value).cloned().unwrap_or(lin_check::types::Type::Null);
+                    out.push(UnwindRelease { temp: *value, ty, count: (pre[c] - st[c]) as u32, shell: false, cell: None, before_consume: true });
                 }
             }
             if !out.is_empty() {

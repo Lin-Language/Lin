@@ -121,17 +121,30 @@ impl<'ctx> Codegen<'ctx> {
 
     /// [`Self::with_unwind_release`] for several values, each with its own release function.
     pub(crate) fn with_unwind_releases<R>(&mut self, vals: &[(BasicValueEnum<'ctx>, FunctionValue<'ctx>)], body: impl FnOnce(&mut Self) -> R) -> R {
+        // `ty` and `repr` are never read: an item with a `release_fn` is released by calling it, not by type.
+        let items = vals
+            .iter()
+            .filter(|(v, _)| v.is_pointer_value())
+            .map(|(val, release_fn)| UnwindItem { val: *val, release_fn: Some(*release_fn), ty: Type::Null, repr: Repr::Unknown, count: 1, shell: false, cell: None })
+            .collect();
+        self.with_unwind_items(items, body)
+    }
+
+    /// Run `body` (the checks ahead of an element store) with an unwind that also releases the reference the
+    /// store is about to consume.
+    pub(crate) fn with_unwind_before_consume<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        let items = self.unwind_before_consume.clone();
+        self.with_unwind_items(items, body)
+    }
+
+    /// Run `body` with an unwind of its calls that also drops `extra`, on top of what the instruction holds.
+    fn with_unwind_items<R>(&mut self, extra: Vec<UnwindItem<'ctx>>, body: impl FnOnce(&mut Self) -> R) -> R {
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-        let vals: Vec<(BasicValueEnum<'ctx>, FunctionValue<'ctx>)> = vals.iter().copied().filter(|(v, _)| v.is_pointer_value()).collect();
-        if !(self.uses_async && self.unwind_pads) || vals.is_empty() || self.unwind_owner != Some(llvm_fn) {
+        if !(self.uses_async && self.unwind_pads) || extra.is_empty() || self.unwind_owner != Some(llvm_fn) {
             return body(self);
         }
         let outer = super::builder_ext::unwind_site();
-        // `ty` and `repr` are never read: an item with a `release_fn` is released by calling it, not by type.
-        let mut items: Vec<UnwindItem<'ctx>> = vals
-            .iter()
-            .map(|(val, release_fn)| UnwindItem { val: *val, release_fn: Some(*release_fn), ty: Type::Null, repr: Repr::Unknown, count: 1, shell: false, cell: None })
-            .collect();
+        let mut items = extra;
         items.extend(self.unwind_items.iter().cloned());
         let block = self.context.append_basic_block(llvm_fn, "unwind");
         let used = std::rc::Rc::new(std::cell::Cell::new(false));
