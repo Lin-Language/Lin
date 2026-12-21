@@ -521,13 +521,13 @@ impl<'a> Pass<'a> {
                 if let Some(Verdict::Reject(r)) = jv {
                     let callee = self.callee_name(key, inner);
                     let what = match &r.reason {
-                        RejectReason::Write { path, declared, caller } => format!("writes `{}{path}` as {declared}, but the value it is called with has the field as {caller}", r.param),
-                        RejectReason::Passed { callee: c, path, declared, caller } => format!("passes `{}{path}` to '{c}', which writes through it as {declared}, but the value it is called with has the field as {caller}", r.param),
+                        RejectReason::Write { path, declared, caller } => format!("writes {}{path} as {declared}, but this call passes a record whose field is {caller}", r.param),
+                        RejectReason::Passed { callee: c, path, declared, caller } => format!("passes {}{path} to '{c}', which writes through it as {declared}, but this call passes a record whose field is {caller}", r.param),
                         _ => String::new(),
                     };
                     if !what.is_empty() {
                         out.push(
-                            Diagnostic::error(inner.span(), format!("{callee} {what}, so the write would go to a copy"))
+                            Diagnostic::error(inner.span(), format!("{callee} {what}"))
                                 .with_help(format!("declare the field with the caller's type, or pass a value typed exactly as `{callee}` expects")),
                         );
                         continue;
