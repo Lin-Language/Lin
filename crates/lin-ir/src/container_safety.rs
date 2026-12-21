@@ -15,7 +15,7 @@
 //!
 //! A fresh array literal is never aliased and is always accepted.
 
-use crate::anon_safety::{may_hold_wider, container_pair, conversion_copies, judge, judge_copy, judge_layout, module_copy_writes, record_is_exact, set_decls, view_is_exact, Callee, CopyUse, Reject, RejectReason, Verdict};
+use crate::anon_safety::{unfolded, may_hold_wider, container_pair, conversion_copies, judge, judge_copy, judge_layout, module_copy_writes, record_is_exact, set_decls, view_is_exact, Callee, CopyUse, Reject, RejectReason, Verdict};
 use lin_check::typed_ir::{TypedExpr, TypedModule, TypedParam, TypedStmt, TypedStringPart};
 use lin_check::types::Type;
 use lin_common::Diagnostic;
@@ -436,7 +436,8 @@ impl<'a> Pass<'a> {
     fn check_narrowed_copies(&self, key: &str, out: &mut Vec<Diagnostic>) {
         let Some(m) = self.module(key) else { return };
         let ix = self.index_of(key);
-        if !ix.narrowed && !ix.converting_call {
+        let array_copies = self.array_copies(key, &ix, m);
+        if !ix.narrowed && !ix.converting_call && array_copies.is_empty() {
             return;
         }
         let classify = |f: &TypedExpr| self.classify(key, f);
@@ -451,21 +452,117 @@ impl<'a> Pass<'a> {
         };
         let shares = |f: &TypedExpr, i: usize| self.takes_caller_record(key, f, i);
         let seen: HashSet<u32> = out.iter().map(|d| d.span.start).collect();
-        for r in module_copy_writes(&m.statements, &ix.decl, &classify, &anon_fn, &sub, &copy_sub, &shares) {
-            let RejectReason::WriteToCopy { declared, caller, .. } = &r.reason else { continue };
+        for r in module_copy_writes(&m.statements, &ix.decl, &classify, &anon_fn, &sub, &copy_sub, &shares, &array_copies) {
+            let RejectReason::WriteToCopy { declared, caller, path } = &r.reason else { continue };
             if seen.contains(&r.span.start) {
                 continue;
             }
             let may = may_hold_wider(caller, declared);
-            let message = if may {
-                format!("this write may go to a copy: the value is a {caller} narrowed to `{declared}`, which holds exactly its own fields, so it is a copy unless the value was built as exactly that type")
-            } else {
-                format!("this writes to a copy: the value is a {caller} that was converted to a `{declared}` (which holds exactly its own fields), so the write would not reach the original value")
+            let element = path.starts_with("[..]");
+            let message = match (may, element) {
+                (true, true) => format!("this write may go to a copy: the array holds `{declared}` records, so a {caller} stored in it is a copy that holds exactly the `{declared}` fields, and the write would not reach the stored record"),
+                (false, true) => format!("this writes to a copy: a {caller} stored in an array of `{declared}` is converted to a `{declared}` (which holds exactly its own fields), so the write would not reach the {caller}"),
+                (true, false) => format!("this write may go to a copy: the value is a {caller} narrowed to `{declared}`, which holds exactly its own fields, so it is a copy unless the value was built as exactly that type"),
+                (false, false) => format!("this writes to a copy: the value is a {caller} that was converted to a `{declared}` (which holds exactly its own fields), so the write would not reach the original value"),
             };
-            let help = format!(
-                "write through the name that was tested (`name[\"field\"] = ..` changes the original), or make the copy explicit with an annotation (`val copy: {declared} = ..`)"
-            );
+            let help = if element {
+                format!("declare the array with the stored record's type, or make the copy explicit and store that (`val copy: {declared} = ..`)")
+            } else {
+                format!("write through the name that was tested (`name[\"field\"] = ..` changes the original), or make the copy explicit with an annotation (`val copy: {declared} = ..`)")
+            };
             out.push(lost_write(r.span, may, message).with_help(help));
+        }
+    }
+
+    /// The array slots that are handed a converted copy of a record wider than their element type
+    /// (`names.push(user)` into a `Named[]`, `names[0] = user`, `[user]` annotated `Named[]`), with the
+    /// declared array type and the type the stored records came from. When the slot also receives records
+    /// that are not converted the origin includes the inline element type, which makes a write through
+    /// an element a warning instead of an error.
+    fn array_copies(&self, key: &str, ix: &ModIndex<'a>, m: &'a TypedModule) -> HashMap<usize, (Type, Type)> {
+        #[derive(Default)]
+        struct Stores {
+            copies: Vec<Type>,
+            exact: bool,
+        }
+        let mut stores: HashMap<usize, Stores> = HashMap::new();
+        let mut record = |arr: &TypedExpr, value: &TypedExpr| {
+            let TypedExpr::LocalGet { slot, .. } = strip_coerce(arr) else { return };
+            let Some(Type::Array(elem)) = ix.decl.get(slot) else { return };
+            let inner = strip_coerce(value);
+            let entry = stores.entry(*slot).or_default();
+            if self.is_fresh_result(key, inner, 0) {
+                entry.exact = true;
+                return;
+            }
+            let origin = match inner {
+                TypedExpr::LocalGet { slot, .. } => ix.decl.get(slot).cloned().unwrap_or_else(|| inner.ty()),
+                _ => inner.ty(),
+            };
+            if origin.contains_type_var() || !conversion_copies(&origin, elem) {
+                entry.exact = true;
+            } else if !entry.copies.contains(&origin) {
+                entry.copies.push(origin);
+            }
+        };
+        for s in &m.statements {
+            self.store_stmt(s, &mut record);
+            match s {
+                TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => self.store_visit(key, value, &mut record),
+                TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => self.store_visit(key, value, &mut record),
+                TypedStmt::Expr(e) => self.store_visit(key, e, &mut record),
+                _ => {}
+            }
+        }
+        stores
+            .into_iter()
+            .filter(|(_, st)| !st.copies.is_empty())
+            .filter_map(|(slot, st)| {
+                let declared = ix.decl.get(&slot)?.clone();
+                let Type::Array(elem) = &declared else { return None };
+                let mut origins = st.copies;
+                if st.exact {
+                    let Type::Object { fields, .. } = unfolded(elem) else { return None };
+                    origins.push(Type::object_sealing(fields));
+                }
+                let origin = if origins.len() == 1 { origins.remove(0) } else { Type::Union(origins) };
+                Some((slot, (declared.clone(), Type::Array(Box::new(origin)))))
+            })
+            .collect()
+    }
+
+    fn store_visit(&self, key: &str, e: &TypedExpr, record: &mut dyn FnMut(&TypedExpr, &TypedExpr)) {
+        match e {
+            TypedExpr::Call { func, args, .. } => {
+                if let Res::Std(path, name) = self.resolve(key, func) {
+                    if path == "std/array" {
+                        match (name.as_str(), args.as_slice()) {
+                            ("push", [arr, v]) => record(arr, v),
+                            ("set", [arr, _, v]) => record(arr, v),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            TypedExpr::IndexSet { object, value, .. } if matches!(object.ty(), Type::Array(_)) => record(object, value),
+            TypedExpr::Block { stmts, .. } => {
+                for s in stmts {
+                    self.store_stmt(s, record);
+                }
+            }
+            _ => {}
+        }
+        for_each_child(e, &mut |c| self.store_visit(key, c, record));
+    }
+
+    fn store_stmt(&self, s: &TypedStmt, record: &mut dyn FnMut(&TypedExpr, &TypedExpr)) {
+        if let TypedStmt::Val { slot, value, ty, .. } | TypedStmt::Var { slot, value, ty, .. } = s {
+            if let TypedExpr::MakeArray { elements, .. } = strip_coerce(value) {
+                let slot_get = TypedExpr::LocalGet { slot: *slot, ty: ty.clone(), span: value.span() };
+                for el in elements {
+                    record(&slot_get, el);
+                }
+            }
         }
     }
 
@@ -627,17 +724,21 @@ impl<'a> Pass<'a> {
             _ => "value".to_string(),
         };
         let may = may_hold_wider(&origin, &declared);
+        let sum = Type::sum_type_eligible(&unfolded(&declared));
+        let holds = if sum { "a sum, which stores its own copy of a variant's fields" } else { "which holds exactly its own fields" };
         let message = if may {
-            format!("{who} is a {origin}, and {callee} takes a `{declared}`, which holds exactly its own fields, so the call may pass a copy of {who}; {callee} writes `{pname}{path}`, and that write may not reach {who}")
+            format!("{who} is a {origin}, and {callee} takes a `{declared}`, {holds}, so the call may pass a copy of {who}; {callee} writes `{pname}{path}`, and that write may not reach {who}")
         } else {
-            format!("{who} is a {origin}, but {callee} takes a `{declared}`, which holds exactly its own fields, so the call passes a copy of {who}; {callee} writes `{pname}{path}`, and that write would not reach {who}")
+            format!("{who} is a {origin}, but {callee} takes a `{declared}`, {holds}, so the call passes a copy of {who}; {callee} writes `{pname}{path}`, and that write would not reach {who}")
         };
         let d = lost_write(span, may, message);
         let d = if same_file { d.with_note(w.span, format!("the write through `{}`", pname)) } else { d };
-        out.push(d.with_help(format!(
-            "to change {who}, declare the parameter with an inline record type (`{pname}: {inline}`), which shares the caller's record; to change a copy, make it first (`val copy: {declared} = {copy_of}`) and pass that",
-            inline = inline_type(&declared),
-        )));
+        let help = if sum {
+            format!("a sum value is its own node, not the `{origin}` record it was built from, so no parameter of the sum type can share {who}: take the variant where the function writes (`{pname}: {origin}`), or build the sum first (`val sum: {declared} = {copy_of}`), pass that and read the result from `sum`")
+        } else {
+            format!("to change {who}, declare the parameter with an inline record type (`{pname}: {inline}`), which shares the caller's record; to change a copy, make it first (`val copy: {declared} = {copy_of}`) and pass that", inline = inline_type(&declared))
+        };
+        out.push(d.with_help(help));
     }
 
     fn classify(&self, key: &str, func: &TypedExpr) -> Callee {

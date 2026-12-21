@@ -22,7 +22,7 @@ use crate::compat::BoundReturn;
 use crate::types::Type;
 use lin_parse::ast::{ArrayElement, Expr, Param, Pattern, Stmt, TypeExpr};
 pub(in crate::checker) use scan::{each_leaf, tail};
-use scan::{bound_names, call_parts, each_returned, CallUse, Uses};
+use scan::{bound_names, call_parts, each_returned, pattern_names, CallUse, Uses};
 use signature::{ast_data_names, signature_accepts, Accepts};
 use std::collections::{HashMap, HashSet};
 
@@ -70,6 +70,70 @@ impl Checker {
         Some(all)
     }
 
+    /// The record a type stands for: itself, or the body of the alias it names. The block's own aliases are
+    /// not resolved yet when its functions are forward-declared, so they are read from their declarations.
+    fn record_body(&mut self, stmts: &[Stmt], env: &crate::env::TypeEnv, ty: &Type) -> Option<Type> {
+        match ty {
+            Type::Object { .. } => Some(ty.clone()),
+            Type::Named(n) => {
+                let expanded = self.expand_named_aliases(ty);
+                if matches!(expanded, Type::Object { .. }) {
+                    return Some(expanded);
+                }
+                let local = n.split('@').next().unwrap_or(n);
+                let body = stmts.iter().find_map(|s| match s {
+                    Stmt::TypeDecl { name, params, body: body @ TypeExpr::Object(..), .. } if name == local && params.is_empty() => Some(body),
+                    _ => None,
+                })?;
+                self.resolve_type_with_number_in(body, env).ok().filter(|t| matches!(t, Type::Object { .. }))
+            }
+            _ => None,
+        }
+    }
+
+    /// The declared record type of the module value or outer binding `name` as the function at statement `at` sees it.
+    fn shared_value_type(&mut self, stmts: &[Stmt], at: usize, name: &str, env: &crate::env::TypeEnv) -> Option<Type> {
+        let last = stmts[..at].iter().rev().find(|s| match s {
+            Stmt::Val { pattern: Pattern::Ident(n, _), .. } => n == name,
+            Stmt::Var { name: n, .. } => n == name,
+            _ => false,
+        });
+        let ty = match last {
+            Some(Stmt::Val { type_ann: Some(ann), value, .. } | Stmt::Var { type_ann: Some(ann), value, .. }) if !matches!(value, Expr::Function { .. }) => self.resolve_type_with_number_in(ann, env).ok()?,
+            Some(_) => return None,
+            None => self.env.lookup(name)?.ty.clone(),
+        };
+        self.record_body(stmts, env, &ty).is_some().then_some(ty)
+    }
+
+    /// The declared record type a call of `name` gives back, when the function is one of `stmts` with a named return
+    /// type that does not always build its result, or an outer or imported function with a record return type.
+    fn shared_call_type(&mut self, stmts: &[Stmt], name: &str, env: &crate::env::TypeEnv) -> Option<Type> {
+        let defs: Vec<&Stmt> = stmts.iter().filter(|s| matches!(s, Stmt::Val { pattern: Pattern::Ident(n, _), value: Expr::Function { .. }, .. } if n == name)).collect();
+        let ret = match defs.as_slice() {
+            [Stmt::Val { value: Expr::Function { type_params, return_type: Some(rt), body, .. }, .. }] => {
+                if !type_params.is_empty() || matches!(rt, TypeExpr::Object(..)) {
+                    return None;
+                }
+                let mut builds = true;
+                each_returned(body, true, &mut |v| builds &= matches!(v, Expr::Object(..)));
+                if builds {
+                    return None;
+                }
+                self.resolve_type_with_number_in(rt, env).ok()?
+            }
+            [] => {
+                let (sigs, library) = self.outer_signatures(name)?;
+                match sigs.as_slice() {
+                    [Type::Function { ret, .. }] if !library && !ret.contains_type_var() => (**ret).clone(),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        self.record_body(stmts, env, &ret).is_some().then_some(ret)
+    }
+
     /// What the function literals bound in `stmts` do with their inline record parameters.
     pub(crate) fn plan_record_params(&mut self, stmts: &[Stmt]) -> RecordPlan {
         RecordPlan { declared: self.declared_container_params(stmts), bound_returns: self.bound_record_returns(stmts) }
@@ -89,10 +153,13 @@ impl Checker {
             shadowed: HashSet<String>,
             params: Vec<(usize, &'a str)>,
             elem_params: Vec<(usize, &'a str)>,
+            /// The declared record types of the module values the body names, and of the functions it calls, that are wider than `ret`.
+            shared_values: HashMap<String, Type>,
+            shared_calls: HashMap<String, Type>,
         }
         let mut env: Option<crate::env::TypeEnv> = None;
         let mut cands: Vec<Candidate> = Vec::new();
-        for stmt in stmts {
+        for (at, stmt) in stmts.iter().enumerate() {
             let Stmt::Val { pattern: Pattern::Ident(name, _), value: Expr::Function { params, return_type: Some(rt), body, span, .. }, .. } = stmt else { continue };
             let (leaf, array) = match rt {
                 TypeExpr::Object(..) => (rt, false),
@@ -128,7 +195,27 @@ impl Checker {
                     })
                     .collect()
             };
-            cands.push(Candidate { name, start: span.start, body, array, ret, shadowed, params, elem_params });
+            let (mut shared_values, mut shared_calls) = (HashMap::new(), HashMap::new());
+            if !array {
+                let mut own: HashSet<String> = shadowed.clone();
+                for p in ast_params {
+                    let mut names = Vec::new();
+                    pattern_names(&p.pattern, &mut names);
+                    own.extend(names);
+                }
+                let mut seen: Vec<(String, bool)> = Vec::new();
+                collect_names(body, &mut seen);
+                for (n, called) in seen {
+                    if own.contains(&n) {
+                        continue;
+                    }
+                    let found = if called { self.shared_call_type(stmts, &n, env) } else { self.shared_value_type(stmts, at, &n, env) };
+                    if let Some(t) = found.filter(|t| self.record_body(stmts, env, t).is_some_and(|body| crate::compat::is_wider_record(&body, &ret))) {
+                        if called { shared_calls.insert(n, t); } else { shared_values.insert(n, t); }
+                    }
+                }
+            }
+            cands.push(Candidate { name, start: span.start, body, array, ret, shadowed, params, elem_params, shared_values, shared_calls });
         }
         let mut out: HashMap<u32, BoundReturn> = HashMap::new();
         loop {
@@ -152,7 +239,13 @@ impl Checker {
                         sibling_fresh.set(sibling_fresh.get() || sibling.fresh);
                         Some(Some(handed.0))
                     };
-                    if let Some(mut bound) = record_leaf_params(c.body, &c.params, &c.elem_params, &handed) {
+                    let shared = |e: &Expr| -> Option<Type> {
+                        match e {
+                            Expr::Ident(n, _) => c.shared_values.get(n).cloned(),
+                            _ => call_parts(e).0.and_then(|callee| c.shared_calls.get(callee).cloned()),
+                        }
+                    };
+                    if let Some(mut bound) = record_leaf_params(c.body, &c.params, &c.elem_params, &handed, &shared) {
                         bound.fresh |= sibling_fresh.get();
                         out.insert(c.start, bound);
                     }
@@ -179,7 +272,7 @@ impl Checker {
                         ok &= hands_back(v) || holds_only_param(v) || matches!(v, Expr::Ident(local, _) if local_holds_only(c.body, local, &holds_only_param));
                     });
                     if ok && any {
-                        out.insert(c.start, BoundReturn { params: vec![i], elems: Vec::new(), fresh: false });
+                        out.insert(c.start, BoundReturn { params: vec![i], ..BoundReturn::default() });
                         break;
                     }
                 }
@@ -321,13 +414,13 @@ impl Checker {
 /// parameter itself, a local, `if`, `match`, `??` or block that yields it, or the result of a sibling
 /// function that hands its argument back (`handed`), beside records the body builds itself. `None` when
 /// the body returns anything else, or never returns a parameter.
-fn record_leaf_params(body: &Expr, params: &[(usize, &str)], elem_params: &[(usize, &str)], handed: &dyn Fn(&Expr) -> Option<Option<usize>>) -> Option<BoundReturn> {
+fn record_leaf_params(body: &Expr, params: &[(usize, &str)], elem_params: &[(usize, &str)], handed: &dyn Fn(&Expr) -> Option<Option<usize>>, shared: &dyn Fn(&Expr) -> Option<Type>) -> Option<BoundReturn> {
     fn leaves(e: &Expr) -> Vec<Expr> {
         let mut out = Vec::new();
         each_returned(e, true, &mut |v| out.push(v.clone()));
         out
     }
-    fn visit(body: &Expr, params: &[(usize, &str)], elem_params: &[(usize, &str)], handed: &dyn Fn(&Expr) -> Option<Option<usize>>, v: &Expr, depth: u32, found: &mut BoundReturn) -> bool {
+    fn visit(body: &Expr, params: &[(usize, &str)], elem_params: &[(usize, &str)], handed: &dyn Fn(&Expr) -> Option<Option<usize>>, shared: &dyn Fn(&Expr) -> Option<Type>, v: &Expr, depth: u32, found: &mut BoundReturn) -> bool {
         if depth > 6 {
             return false;
         }
@@ -338,7 +431,7 @@ fn record_leaf_params(body: &Expr, params: &[(usize, &str)], elem_params: &[(usi
                 true
             }
             Expr::Coalesce { left, right, .. } => {
-                leaves(left).iter().chain(leaves(right).iter()).all(|x| visit(body, params, elem_params, handed, x, depth + 1, found))
+                leaves(left).iter().chain(leaves(right).iter()).all(|x| visit(body, params, elem_params, handed, shared, x, depth + 1, found))
             }
             Expr::Ident(n, _) => {
                 if let Some((i, _)) = params.iter().find(|(_, pn)| pn == n) {
@@ -347,12 +440,18 @@ fn record_leaf_params(body: &Expr, params: &[(usize, &str)], elem_params: &[(usi
                     }
                     return true;
                 }
+                if let Some(t) = shared(v) {
+                    if !found.shared.contains(&t) {
+                        found.shared.push(t);
+                    }
+                    return true;
+                }
                 let Expr::Block(stmts, tail_expr, ..) = body else { return false };
                 let Some(at) = stmts.iter().position(|s| matches!(s, Stmt::Val { pattern: Pattern::Ident(x, _), .. } | Stmt::Var { name: x, .. } if x == n)) else { return false };
                 let (Stmt::Val { value, .. } | Stmt::Var { value, .. }) = &stmts[at] else { return false };
                 let mut sources = vec![value.clone()];
                 sources.extend(mixes_of(n, &stmts[at + 1..], tail_expr));
-                sources.iter().flat_map(leaves).all(|x| visit(body, params, elem_params, handed, &x, depth + 1, found))
+                sources.iter().flat_map(leaves).all(|x| visit(body, params, elem_params, handed, shared, &x, depth + 1, found))
             }
             _ if element_of(v, elem_params).is_some() => {
                 let i = element_of(v, elem_params).unwrap_or_default();
@@ -369,13 +468,21 @@ fn record_leaf_params(body: &Expr, params: &[(usize, &str)], elem_params: &[(usi
                     true
                 }
                 Some(None) => true,
-                None => false,
+                None => match shared(v) {
+                    Some(t) => {
+                        if !found.shared.contains(&t) {
+                            found.shared.push(t);
+                        }
+                        true
+                    }
+                    None => false,
+                },
             },
         }
     }
     let mut found = BoundReturn::default();
-    let ok = leaves(body).iter().all(|v| visit(body, params, elem_params, handed, v, 0, &mut found));
-    (ok && !(found.params.is_empty() && found.elems.is_empty())).then_some(found)
+    let ok = leaves(body).iter().all(|v| visit(body, params, elem_params, handed, shared, v, 0, &mut found));
+    (ok && !(found.params.is_empty() && found.elems.is_empty() && found.shared.is_empty())).then_some(found)
 }
 
 /// The index of the array or map parameter whose element `e` is: `xs[k]`, `xs.at(k)`, `xs.first()`, `xs.last()`, `xs.find(f)`.
@@ -399,4 +506,20 @@ fn local_holds_only(body: &Expr, local: &str, holds_only_param: &dyn Fn(&Expr) -
     let Some(i) = stmts.iter().position(|s| matches!(s, Stmt::Val { pattern: Pattern::Ident(n, _), .. } if n == local)) else { return false };
     let Stmt::Val { value, .. } = &stmts[i] else { return false };
     holds_only_param(value) && mixes_of(local, &stmts[i + 1..], tail_expr).is_empty()
+}
+
+/// Every name `e` mentions, and whether it is called (`f(..)`, `x.f(..)`), for the module values and functions a
+/// returned value may be made of.
+fn collect_names(e: &Expr, out: &mut Vec<(String, bool)>) {
+    match e {
+        Expr::Ident(n, _) => out.push((n.clone(), false)),
+        Expr::Call { func, .. } => {
+            if let Expr::Ident(n, _) = &**func {
+                out.push((n.clone(), true));
+            }
+        }
+        Expr::DotCall { method, .. } => out.push((method.clone(), true)),
+        _ => {}
+    }
+    lin_parse::return_check::for_each_child(e, &mut |c| collect_names(c, out));
 }

@@ -141,7 +141,7 @@ fn non_null(t: &Type) -> Type {
     }
 }
 
-fn unfolded(t: &Type) -> Type {
+pub fn unfolded(t: &Type) -> Type {
     let mut t = t.clone();
     for _ in 0..8 {
         match unfold(&t) {
@@ -444,6 +444,9 @@ struct Walker<'a> {
     layout_sub: Option<&'a LayoutSub<'a>>,
     /// Whether a known function takes the caller's own record at an argument position (an inline record parameter).
     shares: Option<&'a SharesFn<'a>>,
+    /// Array slots that received a converted copy of a wider record: the declared array type and the
+    /// type the stored records were converted from.
+    array_copies: Option<&'a HashMap<usize, (Type, Type)>>,
 }
 
 fn is_fresh_literal(e: &TypedExpr) -> bool {
@@ -763,6 +766,7 @@ impl Walker<'_> {
             layouts: HashMap::new(),
             layout_sub: None,
             shares: None,
+            array_copies: None,
         };
         let top = w.eval(&body);
         w.escape(&top);
@@ -799,7 +803,10 @@ impl Walker<'_> {
                 Some(k) => k.clone(),
                 None => match self.decl.and_then(|d| d.get(slot)) {
                     Some(d) if d != ty && conversion_copies(d, ty) => Kind::Copied(ty.clone(), d.clone(), String::new()),
-                    _ => Kind::Plain,
+                    _ => match self.array_copies.and_then(|m| m.get(slot)) {
+                        Some((declared, origin)) => Kind::Copied(declared.clone(), origin.clone(), String::new()),
+                        None => Kind::Plain,
+                    },
                 },
             },
             TypedExpr::FieldGet { object, field, result_type, .. } => {
@@ -893,7 +900,7 @@ impl Walker<'_> {
                         _ => k,
                     };
                     if element_view.is_none() {
-                        if let Kind::View(Type::Array(pf) | Type::Map { value: pf, .. }, _, _) = &k {
+                        if let Kind::View(Type::Array(pf) | Type::Map { value: pf, .. }, _, _) | Kind::Copied(Type::Array(pf) | Type::Map { value: pf, .. }, _, _) = &k {
                             let pf = (**pf).clone();
                             let ek = self.project(k.clone(), None, &pf);
                             if matches!(ek, Kind::Copied(..) | Kind::View(..)) {
@@ -1299,7 +1306,7 @@ pub fn judge(
     if !any_view {
         return Verdict::Share;
     }
-    let mut w = Walker { classify, anon_fn, sub, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false, may_alias: HashSet::new(), copy_sub: None, copy_use: CopyUse::default(), fn_depth: 0, copy_writes: Vec::new(), decl: None, layouts: HashMap::new(), layout_sub: None, shares: None };
+    let mut w = Walker { classify, anon_fn, sub, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false, may_alias: HashSet::new(), copy_sub: None, copy_use: CopyUse::default(), fn_depth: 0, copy_writes: Vec::new(), decl: None, layouts: HashMap::new(), layout_sub: None, shares: None, array_copies: None };
     let top = w.eval(body);
     w.escape(&top);
     if let Some(r) = w.reject {
@@ -1355,6 +1362,7 @@ pub fn judge_copy(
         layouts: HashMap::new(),
         layout_sub: None,
         shares: None,
+        array_copies: None,
     };
     let top = w.eval(body);
     let mut u = w.copy_use;
@@ -1373,6 +1381,7 @@ pub fn module_copy_writes(
     sub: &SubJudge<'_>,
     copy_sub: &CopySub<'_>,
     shares: &SharesFn<'_>,
+    array_copies: &HashMap<usize, (Type, Type)>,
 ) -> Vec<Reject> {
     let mut w = Walker {
         classify,
@@ -1396,6 +1405,7 @@ pub fn module_copy_writes(
         layouts: HashMap::new(),
         layout_sub: None,
         shares: Some(shares),
+        array_copies: Some(array_copies),
     };
     for s in stmts {
         w.stmt(s);
@@ -1440,6 +1450,7 @@ pub fn judge_layout(
         layouts: HashMap::from([(p.slot, caller.clone())]),
         layout_sub: Some(layout_sub),
         shares: None,
+        array_copies: None,
     };
     w.eval(body);
     w.copy_writes.into_iter().next()

@@ -10,6 +10,7 @@ use super::*;
 const HDR: &str = r##"import { print } from "std/io"
 import { for, map } from "std/iter"
 import { async, await } from "std/async"
+import { push } from "std/array"
 type User = { "name": String, "age": Int32 }
 type Named = { "name": String }
 val rename = (n: Named): Null =>
@@ -282,4 +283,127 @@ fn test_a_wider_record_in_a_union_parameter_is_written_without_refusal() {
     );
     let (ok, text) = check(&src);
     assert!(ok && !text.contains("arning"), "got: {text}");
+}
+
+/// #1042: a record converted to the element type of an array it is stored into is a copy.
+#[test]
+fn test_a_write_to_an_element_that_is_a_converted_copy_is_refused() {
+    refused("val names: Named[] = []\nnames.push(user)\nnames[0][\"name\"] = \"Al\"\n");
+    refused("val names: Named[] = [user]\nnames[0][\"name\"] = \"Al\"\n");
+    refused("val names: Named[] = [{ \"name\": \"x\" }]\nnames[0] = user\nnames[0][\"name\"] = \"Al\"\n");
+    refused("val names: Named[] = []\nnames.push(user)\nval first = names[0]\nfirst[\"name\"] = \"Al\"\n");
+    refused("val names: Named[] = []\nnames.push(user)\nnames.for(n => n[\"name\"] = \"Al\")\n");
+    refused("val wr = (xs: Named[]): Null =>\n  xs[0][\"name\"] = \"Al\"\n  return null\nval names: Named[] = []\nnames.push(user)\nwr(names)\n");
+    refused("val inl: { \"name\": String }[] = []\ninl.push(user)\ninl[0][\"name\"] = \"Al\"\n");
+    refused("val mk = (): User => user\nval names: Named[] = []\nnames.push(mk())\nnames[0][\"name\"] = \"Al\"\n");
+}
+
+#[test]
+fn test_the_element_write_error_names_the_stored_record() {
+    let (ok, text) = check(&format!("{HDR}val names: Named[] = []\nnames.push(user)\nnames[0][\"name\"] = \"Al\"\n"));
+    assert!(!ok && text.contains("stored in an array of `Named`") && text.contains("would not reach the User"), "{text}");
+}
+
+#[test]
+fn test_an_array_that_may_hold_a_copy_or_the_record_warns() {
+    warned("val names: Named[] = []\nnames.push(user)\nnames.push({ \"name\": \"x\" })\nnames[1][\"name\"] = \"Al\"\n");
+}
+
+#[test]
+fn test_arrays_without_a_converted_copy_are_written_freely() {
+    accepted("val names: Named[] = []\nnames.push({ \"name\": \"x\" })\nnames[0][\"name\"] = \"Al\"\n");
+    accepted("val one: Named = { \"name\": \"o\" }\nval names: Named[] = [one]\nnames[0][\"name\"] = \"Al\"\nprint(one[\"name\"])\n");
+    accepted("val names: Named[] = []\nnames.push(user)\nprint(names[0][\"name\"])\n");
+    accepted("val users: User[] = []\nusers.push(user)\nusers[0][\"name\"] = \"Al\"\n");
+}
+
+/// #1044: a declared inline record return that hands back a module value or a call result keeps the
+/// value's own record.
+const WIDE: &str = r##"import { print } from "std/io"
+type Acc = { "balance": Int32, "owner": String }
+val g: Acc = { "balance": 1, "owner": "Ann" }
+"##;
+
+#[test]
+fn test_a_declared_record_return_of_a_global_keeps_the_callers_record() {
+    let src = format!(
+        r##"{WIDE}val f = (): {{ "balance": Int32 }} => g
+val r = f()
+r["balance"] = 5
+print("${{g["balance"]}}")
+print("${{f()["owner"]}}")
+"##
+    );
+    assert_eq!(run(&src), &["5", "Ann"]);
+}
+
+#[test]
+fn test_a_declared_record_return_of_a_call_result_keeps_the_callers_record() {
+    let src = format!(
+        r##"{WIDE}val mk = (): Acc => g
+val f = (): {{ "balance": Int32 }} => mk()
+val r = f()
+r["balance"] = 6
+print("${{g["balance"]}}")
+val h = (c: Boolean): {{ "balance": Int32 }} => if c then g else {{ "balance": 0 }}
+val s = h(true)
+s["balance"] = 8
+val t = h(false)
+t["balance"] = 9
+print("${{g["balance"]}} ${{t["balance"]}}")
+"##
+    );
+    assert_eq!(run(&src), &["6", "8 9"]);
+}
+
+#[test]
+fn test_a_record_return_of_a_function_that_builds_its_result_is_unchanged() {
+    let src = format!(
+        r##"{WIDE}val mk = (): Acc => {{ "balance": 7, "owner": "Z" }}
+val f = (): {{ "balance": Int32 }} => mk()
+print("${{f()}}")
+val fs: (() => {{ "balance": Int32 }})[] = [f]
+print("${{fs[0]()}}")
+"##
+    );
+    assert_eq!(run(&src), &[r#"{"balance": 7}"#, r#"{"balance": 7}"#]);
+}
+
+#[test]
+fn test_a_function_value_of_a_wider_return_is_usable_as_the_declared_one() {
+    let src = format!(
+        r##"{WIDE}val f = (): {{ "balance": Int32 }} => g
+val fs: (() => {{ "balance": Int32 }})[] = [f]
+val c = fs[0]()
+print("${{c}}")
+val h: () => {{ "balance": Int32 }} = f
+print("${{h()}}")
+"##
+    );
+    assert_eq!(run(&src), &[r#"{"balance": 1}"#, r#"{"balance": 1}"#]);
+}
+
+/// #1048: a variant handed to a parameter of its sum type is a copy.
+const SUM: &str = r##"import { print } from "std/io"
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "s": String }
+type S = A | B
+val a: A = { "k": "a", "v": 1 }
+"##;
+
+#[test]
+fn test_a_variant_handed_to_a_sum_parameter_that_writes_is_refused_with_the_reason() {
+    let src = format!(
+        "{SUM}val bump = (s: S): S =>\n  match s\n    is A => s[\"v\"] = s[\"v\"] + 1\n    is B => s[\"s\"] = \"x\"\n  return s\nbump(a)\n"
+    );
+    let (ok, text) = check(&src);
+    assert!(!ok && text.contains("would not reach `a`") && text.contains("a sum value is its own node") && text.contains("`s: A`"), "{text}");
+}
+
+#[test]
+fn test_the_remedies_for_a_sum_parameter_keep_the_write() {
+    let src = format!(
+        "{SUM}val bumpA = (x: A): Null =>\n  x[\"v\"] = x[\"v\"] + 1\n  return null\nbumpA(a)\nprint(\"${{a[\"v\"]}}\")\nval bump = (s: S): S =>\n  match s\n    is A => s[\"v\"] = s[\"v\"] + 1\n    is B => s[\"s\"] = \"x\"\n  return s\nval sum: S = a\nval out = bump(sum)\nprint(\"${{out}}\")\n"
+    );
+    assert_eq!(run(&src), &["2", r#"{"k": "a", "v": 3}"#]);
 }

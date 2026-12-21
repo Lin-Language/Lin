@@ -1720,6 +1720,14 @@ pub struct BoundReturn {
     /// Array and map parameters, by index, whose elements the body may hand back (`xs[0]`, `xs.at(0)`).
     pub elems: Vec<usize>,
     pub fresh: bool,
+    /// The types of the records the body hands back that are not its parameters (a module value, the
+    /// result of a function), each a wider record than the declared one.
+    pub shared: Vec<Type>,
+}
+
+/// Whether `wide` is a record that has every field of `narrow` at the same type, and more.
+pub fn is_wider_record(wide: &Type, narrow: &Type) -> bool {
+    matches!((wide, narrow), (Type::Object { fields: w, .. }, Type::Object { fields: n, .. }) if w.len() > n.len() && n.iter().all(|(k, t)| w.get(k) == Some(t)))
 }
 
 /// A declared return type that is exactly the record a hidden parameter is bounded by (`(a: {..}): {..} => a`),
@@ -1730,6 +1738,7 @@ pub struct BoundReturn {
 pub fn hidden_return(ret: Type, params: &[Type], bound: Option<&BoundReturn>) -> Type {
     let fresh = bound.is_some_and(|b| b.fresh);
     let elems: &[usize] = bound.map_or(&[], |b| b.elems.as_slice());
+    let shared: &[Type] = bound.map_or(&[], |b| b.shared.as_slice());
     let bound: &[usize] = bound.map_or(&[], |b| b.params.as_slice());
     match &ret {
         Type::Array(e) => {
@@ -1765,9 +1774,10 @@ pub fn hidden_return(ret: Type, params: &[Type], bound: Option<&BoundReturn>) ->
                 .filter_map(|p| hidden_leaf_id(p).map(Type::TypeVar))
                 .filter(|m| hidden_view(m).as_ref().is_some_and(|v| same_fields(v, &ret)))
                 .collect();
-            if !bound_params.is_empty() || !elem_members.is_empty() {
+            let shared_members: Vec<Type> = shared.to_vec();
+            if !bound_params.is_empty() || !elem_members.is_empty() || !shared_members.is_empty() {
                 let mut members = bound_params;
-                for m in elem_members {
+                for m in elem_members.into_iter().chain(shared_members) {
                     if !members.contains(&m) {
                         members.push(m);
                     }
