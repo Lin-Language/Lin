@@ -2931,3 +2931,73 @@ print("${a8(3)}")
 "##);
     assert_eq!(out, vec!["3"]);
 }
+
+/// Four adjacent field stores the SLP vectoriser would pack into one 256-bit store on AVX2, next
+/// to an array sum the loop vectoriser widens.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn test_slp_vectoriser_is_capped_at_128_bits() {
+    if !std::arch::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    let src = r#"
+import { print } from "std/io"
+import { push } from "std/array"
+import { for, range } from "std/iter"
+
+type V = { "a": Float64, "b": Float64, "c": Float64, "d": Float64 }
+
+val step = (p: V, v: V): Null =>
+  p["a"] = p["a"] + 0.001 * v["a"]
+  p["b"] = p["b"] + 0.001 * v["b"]
+  p["c"] = p["c"] + 0.001 * v["c"]
+  p["d"] = p["d"] + 0.001 * v["d"]
+  null
+
+val p: V = { "a": 1.0, "b": 2.0, "c": 3.0, "d": 4.0 }
+val v: V = { "a": 0.5, "b": 0.25, "c": 0.125, "d": 1.5 }
+step(p, v)
+print("${p["a"]} ${p["b"]} ${p["c"]} ${p["d"]}")
+
+val xs: Int32[] = []
+range(0, 1000).for(i => push(xs, i))
+var total = 0
+range(0, 1000).for(i => total = total + xs[i])
+print("${total}")
+"#;
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = ws.join(format!("target/lin_test_slp_{}_{id}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let src_path = dir.join("slp.lin");
+    fs::write(&src_path, src).unwrap();
+    let optimised_ir = |envs: &[(&str, &str)]| {
+        let out = lin_cmd()
+            .args(["build", src_path.to_str().unwrap(), "-o", dir.join("slp").to_str().unwrap()])
+            .env("LIN_EMIT_IR", "1")
+            .env_remove("LIN_NO_OPT")
+            .env_remove("LIN_NO_AVX512")
+            .env_remove("LIN_SANITIZE")
+            .env_remove("LIN_LAYOUT_FLAGS")
+            .env_remove("LIN_SLP_MAX_BITS")
+            .envs(envs.iter().copied())
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        assert!(out.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        fs::read_to_string(dir.join("slp.ll")).expect("LLVM IR .ll not emitted")
+    };
+    let capped = optimised_ir(&[]);
+    assert!(!capped.contains("store <4 x double>"), "SLP built a 256-bit store");
+    assert!(
+        capped.contains("<8 x i32>") || capped.contains("<16 x i32>"),
+        "the loop vectoriser must keep its full width"
+    );
+    // Replacing the layout flags must not drop the cap, including by naming the option itself.
+    for layout in ["--align-all-functions=4", "--align-all-functions=4 -slp-max-reg-size=128"] {
+        let ir = optimised_ir(&[("LIN_LAYOUT_FLAGS", layout)]);
+        assert!(!ir.contains("store <4 x double>"), "LIN_LAYOUT_FLAGS={layout} lost the SLP cap");
+    }
+    assert!(optimised_ir(&[("LIN_SLP_MAX_BITS", "256")]).contains("store <4 x double>"), "the escape hatch had no effect");
+    let _ = fs::remove_dir_all(&dir);
+}

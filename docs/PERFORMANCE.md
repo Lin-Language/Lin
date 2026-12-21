@@ -590,6 +590,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Immutable top-level `val` globals** are interned constants GlobalOpt can fold | codegen | `b0977c6d` | |
 | **Math intrinsics.** `sqrt`/`abs`/`floor`/`ceil` lower to LLVM intrinsics | codegen | `ffe4991e` | nbody −5% |
 | **Stable layout.** Functions and non-fallthrough blocks are aligned to 64 bytes (`LIN_LAYOUT_FLAGS`), so timings do not depend on where the linker places code | codegen | #322, #365 | |
+| **SLP capped at 128 bits** (`-slp-max-reg-size`, applied before the optimisation pipeline). Wider straight-line stores lose more to lane shuffles and store forwarding than they gain; loop vectorisation keeps the full width, and LLVM does not apply the limit to every SLP tree. `LIN_SLP_MAX_BITS=<n>` changes the cap, `0` removes it | codegen | | nbody 834 → 679 ms |
 | **Dead-code stripping** at link (`--gc-sections` / `-dead_strip`); the bundled musl runtime archive is shrunk | `lin-compile` | `3c392575`, #72 | test-suite link 109 s → 22 s |
 | **Profile-guided optimisation**, opt-in (`LIN_PGO_GEN=1`, `LIN_PGO_USE=<profdata>`) | `lin-codegen` | `16a94cf6` | |
 
