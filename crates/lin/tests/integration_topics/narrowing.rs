@@ -878,3 +878,117 @@ print("${g(wide)} ${wide["name"]}")
 "##);
     assert_eq!(out, vec!["6 Bob", "6 Bob", "-1 null 3", "3 Zed", "3 Zed"]);
 }
+
+/// #1037: `val v = value` inside a structural `is` arm of a boxed value shares the stored record when
+/// `v` is written, whatever layout the box holds.
+#[test]
+fn test_val_alias_of_a_narrowed_boxed_value_shares_it() {
+    let src = r##"import { print } from "std/io"
+type User = { "name": String | Null }
+type Named = { "name": String }
+type Wide = { "name": String, "age": Int32 }
+val wd: Wide = { "name": "Al", "age": 1 }
+val viaAny = (w: AnyVal): Null =>
+  match w
+    is Named =>
+      val v = w
+      v["name"] = "Fy"
+      print("${v["name"]} ${w["name"]}")
+    else => print("else")
+  return null
+viaAny(wd)
+print(wd["name"])
+val several = (w: Wide | User): Null =>
+  match w
+    is Named =>
+      val v = w
+      v["name"] = "Hu"
+      print("${v["name"]} ${w["name"]}")
+    else => print("else")
+  return null
+several(wd)
+print(wd["name"])
+val lit: User | Int32 = { "name": "Al" }
+match lit
+  is Named =>
+    val v = lit
+    v["name"] = "Bob"
+    print("${v["name"]} ${lit["name"]}")
+  else => print("else")
+"##;
+    assert_eq!(run(src), &["Fy Fy", "Fy", "Hu Hu", "Hu", "Bob Bob"]);
+}
+
+/// #1037: a record that flows into a union holds the caller's own record, at every place a value flows
+/// in, so narrowing to a member and writing through an alias of it reaches the caller's record.
+#[test]
+fn test_record_boxed_into_a_union_stays_the_callers_record() {
+    let hd = r##"import { print } from "std/io"
+import { push, set } from "std/array"
+import { map } from "std/iter"
+type User = { "name": String, "age": Int32 }
+type Named = { "name": String }
+type H = { "f": Named | Int32 }
+val acc: User = { "name": "Al", "age": 3 }
+val tail = (e: Named | Int32): Null =>
+  match e
+    is Named =>
+      val v = e
+      v["name"] = "Bob"
+      print("${v["name"]} ${e["name"]} ${acc["name"]}")
+    else => print("else")
+  return null
+"##;
+    let sites = [
+        "val e: Named | Int32 = acc\ntail(e)\n",
+        "val a: (Named | Int32)[] = [acc]\ntail(a[0])\n",
+        "val a: (Named | Int32)[] = []\npush(a, acc)\ntail(a[0])\n",
+        "val a: (Named | Int32)[] = []\na.push(acc)\ntail(a[0])\n",
+        "val a: (Named | Int32)[] = [1]\nset(a, 0, acc)\ntail(a[0])\n",
+        "val h: H = { \"f\": acc }\ntail(h[\"f\"])\n",
+        "val h: H = { \"f\": 1 }\nh[\"f\"] = acc\ntail(h[\"f\"])\n",
+        "val mk = (): Named | Int32 => acc\ntail(mk())\n",
+        "var x: Named | Int32 = 1\nx = acc\ntail(x)\n",
+        "val c = acc[\"age\"] > 1\nval e: Named | Int32 = if c then acc else 1\ntail(e)\n",
+        "val a: (Named | Int32)[] = [1].map((i): Named | Int32 => acc)\ntail(a[0])\n",
+    ];
+    for site in sites {
+        assert_eq!(run(&format!("{hd}{site}")), &["Bob Bob Bob"], "{site}");
+    }
+}
+
+/// #1037: a write that would go to a copy of the narrowed value is a compile error.
+#[test]
+fn test_write_to_a_copy_of_a_narrowed_value_is_refused() {
+    let err = run_expect_err(r##"import { print } from "std/io"
+type User = { "name": String | Null }
+type Named = { "name": String }
+val rename = (n: Named): Null =>
+  n["name"] = "Bob"
+  return null
+val user: User | Int32 = { "name": "Al" }
+match user
+  is Named => rename(user)
+  else => print("else")
+"##);
+    assert!(err.contains("would not reach"), "{err}");
+}
+
+/// #1037: a record handed to a union parameter whose named member it fits stays the caller's record, so a
+/// write through the parameter reaches it.
+#[test]
+fn test_write_through_a_union_parameter_reaches_the_callers_record() {
+    let out = run(r##"import { print } from "std/io"
+type User = { "name": String, "age": Int32 }
+type Named = { "name": String }
+val user: User = { "name": "Al", "age": 3 }
+val ru = (x: Named | Int32): Null =>
+  match x
+    is Named => x["name"] = "Bob"
+    else => null
+  return null
+ru(user)
+print(user["name"])
+"##);
+    assert_eq!(out, &["Bob"]);
+}

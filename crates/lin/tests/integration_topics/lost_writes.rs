@@ -1,0 +1,285 @@
+//! A write must never land silently on a copy (#1036). A named record type holds exactly its declared
+//! fields, so a record of another layout handed to it is converted to a copy: a call whose callee
+//! writes through such a parameter is a compile error naming the value, the function, the parameter
+//! and the write. A value that is an `AnyVal` narrowed to a record may be exactly that record at run
+//! time, so there the finding is a warning.
+
+#[allow(unused_imports)]
+use super::*;
+
+const HDR: &str = r##"import { print } from "std/io"
+import { for, map } from "std/iter"
+import { async, await } from "std/async"
+type User = { "name": String, "age": Int32 }
+type Named = { "name": String }
+val rename = (n: Named): Null =>
+  n["name"] = "Bob"
+  return null
+val user: User = { "name": "Al", "age": 3 }
+"##;
+
+/// `lin check` output and whether it succeeded, for a program that is only type-checked.
+fn check(source: &str) -> (bool, String) {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = workspace_root().join(format!("target/lin_lost_{}.lin", id));
+    fs::write(&path, source).unwrap();
+    let out = lin_cmd().args(["check", path.to_str().unwrap()]).current_dir(workspace_root()).output().unwrap();
+    let _ = fs::remove_file(&path);
+    (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout)))
+}
+
+fn refused(body: &str) {
+    let (ok, text) = check(&format!("{HDR}{body}"));
+    assert!(!ok && text.contains("would not reach"), "expected a lost-write error for:\n{body}\ngot: {text}");
+}
+
+fn accepted(body: &str) {
+    let (ok, text) = check(&format!("{HDR}{body}"));
+    assert!(ok && !text.contains("arning"), "expected no error and no warning for:\n{body}\ngot: {text}");
+}
+
+fn warned(body: &str) {
+    let (ok, text) = check(&format!("{HDR}{body}"));
+    assert!(ok && text.contains("may"), "expected a warning only for:\n{body}\ngot: {text}");
+}
+
+/// Build the modules of a program in a directory and return whether the build succeeded with its text.
+fn check_modules(files: &[(&str, &str)]) -> (bool, String) {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = workspace_root().join(format!("target/lin_lost_dir_{}", id));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for (name, src) in files {
+        fs::write(dir.join(name), src).unwrap();
+    }
+    let out = lin_cmd().args(["check", dir.join("main.lin").to_str().unwrap()]).current_dir(workspace_root()).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout)))
+}
+
+#[test]
+fn test_write_through_a_copied_named_parameter_is_refused() {
+    refused("rename(user)\n");
+    refused("user.rename()\n");
+    refused("val f = rename\nf(user)\n");
+    refused("val viaAlias = (n: Named): Null =>\n  val m = n\n  m[\"name\"] = \"Bob\"\n  return null\nviaAlias(user)\n");
+    refused("val viaVar = (n: Named): Null =>\n  var m = n\n  m[\"name\"] = \"Bob\"\n  return null\nviaVar(user)\n");
+    refused("val outer = (n: Named): Null =>\n  rename(n)\n  return null\nouter(user)\n");
+    refused("val mk = (n: Named): (() => Null) =>\n  return () => rename(n)\nmk(user)\n");
+    refused("val rd = (x: Int32, n: Named = user): Null =>\n  n[\"name\"] = \"Bob\"\n  return null\nrd(1)\n");
+    refused("val inl = (n: { \"name\": String }): Null =>\n  rename(n)\n  return null\ninl(user)\n");
+}
+
+#[test]
+fn test_the_error_names_the_value_the_function_and_the_write() {
+    let (ok, text) = check(&format!("{HDR}rename(user)\n"));
+    assert!(!ok);
+    assert!(text.contains("`user` is a User"), "{text}");
+    assert!(text.contains("'rename' takes a `Named`"), "{text}");
+    assert!(text.contains("n[\"name\"]"), "{text}");
+    assert!(text.contains("val copy: Named = user"), "{text}");
+    assert!(text.contains("inline record type"), "{text}");
+}
+
+#[test]
+fn test_writes_of_every_shape_through_a_copy_are_refused() {
+    refused("val ew = (ns: Named[]): Null =>\n  ns[0][\"name\"] = \"B\"\n  return null\nval us: User[] = [user]\new(us)\n");
+    refused("val stored = (n: Named): Null =>\n  val l = [n]\n  l[0][\"name\"] = \"Bob\"\n  return null\nstored(user)\n");
+    refused("val viaAsync = (n: Named): Null =>\n  val p = async(() => rename(n))\n  await(p)\n  return null\nviaAsync(user)\n");
+    refused("val id = (n: Named): Named => n\nval c = id(user)\nc[\"name\"] = \"Z\"\n");
+    refused("type Team = { \"lead\": User, \"size\": Int32 }\ntype NTeam = { \"lead\": Named }\nval rl = (t: NTeam): Null =>\n  t[\"lead\"][\"name\"] = \"Bob\"\n  return null\nval team: Team = { \"lead\": user, \"size\": 1 }\nrl(team)\n");
+}
+
+#[test]
+fn test_calls_through_library_functions_and_function_values_are_refused() {
+    refused("val us: User[] = [user]\nus.for(rename)\n");
+    refused("val us: User[] = [user]\nus.for(u => rename(u))\n");
+    refused("val us: User[] = [user]\nval r = us.map(rename)\n");
+    refused("val g: ({ \"name\": String }) => Null = rename\ng(user)\n");
+}
+
+#[test]
+fn test_overloads_and_imports_are_refused() {
+    refused("val w = (n: Named): Null =>\n  n[\"name\"] = \"Bob\"\n  return null\nval w = (i: Int32): Null => null\nw(user)\n");
+    let (ok, text) = check_modules(&[
+        ("lib.lin", "export type Named = { \"name\": String }\nexport val rename = (n: Named): Null =>\n  n[\"name\"] = \"Bob\"\n  return null\n"),
+        ("main.lin", "import { rename } from \"./lib\"\ntype User = { \"name\": String, \"age\": Int32 }\nval user: User = { \"name\": \"Al\", \"age\": 3 }\nrename(user)\n"),
+    ]);
+    assert!(!ok && text.contains("would not reach"), "{text}");
+}
+
+#[test]
+fn test_unions_and_sum_variants_are_refused() {
+    refused("val ru = (x: Named | Null): Null =>\n  if x != null then x[\"name\"] = \"Bob\"\n  return null\nru(user)\n");
+    let sum = "type Circle = { \"kind\": \"circle\", \"r\": Int32 }\ntype Sq = { \"kind\": \"sq\", \"s\": Int32 }\ntype Shape = Circle | Sq\nval sh: Shape = { \"kind\": \"circle\", \"r\": 1 }\n";
+    refused(&format!("{sum}val grow = (c: Circle): Null =>\n  c[\"r\"] = 99\n  return null\nmatch sh\n  is Circle => grow(sh)\n  else => null\n"));
+}
+
+#[test]
+fn test_write_through_a_copy_made_after_an_is_test_is_refused() {
+    refused("type Opt = { \"name\": String | Null }\nval o: Opt = { \"name\": \"Al\" }\nmatch o\n  is Named => rename(o)\n  else => null\n");
+    refused("val u2: User | Int32 = user\nmatch u2\n  is Named => rename(u2)\n  else => null\n");
+}
+
+#[test]
+fn test_a_value_that_may_be_exactly_the_record_is_warned_about() {
+    warned("val ra = (x: AnyVal): Null =>\n  match x\n    is Named => rename(x)\n    else => null\n  return null\nra(user)\n");
+    warned("val ra = (x: AnyVal): Null =>\n  match x\n    is Named =>\n      var v = x\n      v[\"name\"] = \"Bob\"\n    else => null\n  return null\nra(user)\n");
+    warned("val ra = (x: AnyVal): Null =>\n  match x\n    is Named =>\n      val l = [x]\n      l[0][\"name\"] = \"Bob\"\n    else => null\n  return null\nra(user)\n");
+}
+
+#[test]
+fn test_a_warned_program_still_builds_and_runs() {
+    let src = format!(
+        "{HDR}val ra = (x: AnyVal): Null =>\n  match x\n    is Named => rename(x)\n    else => null\n  return null\nval exact: Named = {{ \"name\": \"Al\" }}\nra(exact)\nprint(exact[\"name\"])\n"
+    );
+    assert_eq!(run(&src), &["Bob"]);
+}
+
+#[test]
+fn test_calls_that_lose_no_write_are_accepted() {
+    accepted("val read = (n: Named): String => n[\"name\"]\nprint(read(user))\n");
+    accepted("rename({ \"name\": \"x\", \"age\": 4 })\n");
+    accepted("val mkU = (): User => { \"name\": \"x\", \"age\": 4 }\nrename(mkU())\n");
+    accepted("val exact: Named = { \"name\": \"Al\" }\nrename(exact)\n");
+    accepted("val copy: Named = user\nrename(copy)\n");
+    accepted("val id = (n: Named): Named => n\nval c = id(user)\nprint(c[\"name\"])\n");
+    accepted("val inl = (n: { \"name\": String }): Null =>\n  n[\"name\"] = \"Cy\"\n  return null\ninl(user)\n");
+    accepted("val inl = (n: { \"name\": String }): Null =>\n  n[\"name\"] = \"Cy\"\n  return null\nval f: ({ \"name\": String }) => Null = inl\nf(user)\n");
+    accepted("val inl = (n: { \"name\": String }): Null =>\n  n[\"name\"] = \"Cy\"\n  return null\nval g: (Named) => Null = inl\ng(user)\n");
+    accepted("type Team = { \"lead\": User, \"size\": Int32 }\ntype LTeam = { \"lead\": User }\nval rl = (t: LTeam): Null =>\n  t[\"lead\"][\"name\"] = \"Ed\"\n  return null\nval team: Team = { \"lead\": user, \"size\": 1 }\nrl(team)\n");
+    accepted("val call = (g: (Named) => Null, u: User): Null =>\n  g(u)\n  return null\ncall(rename, user)\n");
+}
+
+#[test]
+fn test_accepted_calls_keep_their_writes() {
+    let src = format!(
+        r##"{HDR}val inl = (n: {{ "name": String }}): Null =>
+  n["name"] = "Cy"
+  return null
+inl(user)
+print(user["name"])
+val f: ({{ "name": String }}) => Null = inl
+user["name"] = "Dd"
+f(user)
+print(user["name"])
+val copy: Named = user
+rename(copy)
+print("${{copy["name"]}} ${{user["name"]}}")
+"##
+    );
+    assert_eq!(run(&src), &["Cy", "Cy", "Bob Cy"]);
+}
+
+const BEST: &str = r##"import { print } from "std/io"
+import { reduce } from "std/iter"
+type Acc = { "v": Int32, "id": Int32 }
+type Base = { "v": Int32 }
+val best = (xs: { "v": Int32 }[]) => xs.reduce({ "v": 0 }, (acc, x) => if x["v"] > acc["v"] then x else acc)
+"##;
+
+/// #1041: a record-literal seed over an inline record array parameter gives the caller's record when the
+/// result is an element, and the fresh seed otherwise.
+#[test]
+fn test_reduce_with_a_record_seed_returns_the_callers_record() {
+    let src = format!(
+        r##"{BEST}val b: Acc[] = [{{ "v": 3, "id": 2 }}, {{ "v": 1, "id": 9 }}]
+val r = best(b)
+r["v"] = 50
+print("${{b}}")
+val none: Acc[] = []
+val s = best(none)
+s["v"] = 7
+print("${{s}} ${{none}}")
+val e: Base[] = [{{ "v": 4 }}]
+val t = best(e)
+t["v"] = 60
+print("${{e}}")
+"##
+    );
+    assert_eq!(run(&src), &[r#"[{"v": 50, "id": 2}, {"v": 1, "id": 9}]"#, "{\"v\": 7} []", r#"[{"v": 60}]"#]);
+}
+
+const NARROWED: &str = r##"import { print } from "std/io"
+import { for } from "std/iter"
+type Base = { "v": Int32 }
+type Acc = { "v": Int32, "id": Int32 }
+type Opt = { "v": Int32 | Null }
+val hw = (q: Base): Null =>
+  q["v"] = q["v"] + 1000
+  return null
+val hwi = (q: { "v": Int32 }): Null =>
+  q["v"] = q["v"] + 2000
+  return null
+"##;
+
+#[test]
+fn test_a_narrowed_value_in_an_array_literal_passed_to_a_callback_is_not_lost_silently() {
+    let nullable = |f: &str| {
+        format!(
+            "{NARROWED}{f}\nval c: Opt = {{ \"v\": 1 }}\nmatch c\n  is Base =>\n    [c].for(f)\n    null\n  else => print(\"else\")\nprint(\"root ${{c[\"v\"] ?? -1}}\")\n"
+        )
+    };
+    let through_helper = nullable("val f = (p: { \"v\": Int32 }) =>\n  hw(p)\n  return null");
+    let (ok, text) = check(&through_helper);
+    assert!(!ok && text.contains("would not reach"), "got: {text}");
+    let through_inline = nullable("val f = (p: { \"v\": Int32 }) =>\n  hwi(p)\n  return null");
+    let (ok, text) = check(&through_inline);
+    assert!(!ok && text.contains("would not reach"), "got: {text}");
+    let any = format!(
+        "{NARROWED}val f = (p: {{ \"v\": Int32 }}) =>\n  hw(p)\n  return null\nval a: Acc = {{ \"v\": 1, \"id\": 5 }}\nval c: AnyVal = a\nmatch c\n  is Base =>\n    [c].for(f)\n    null\n  else => print(\"else\")\nprint(\"root ${{a[\"v\"]}}\")\n"
+    );
+    let (ok, text) = check(&any);
+    assert!(ok && text.contains("may"), "got: {text}");
+}
+
+#[test]
+fn test_scan_with_a_record_seed_returns_the_callers_records() {
+    let src = r##"import { print } from "std/io"
+import { scan } from "std/array"
+type Acc = { "v": Int32, "id": Int32 }
+val b: Acc[] = [{ "v": 3, "id": 2 }]
+val f = (xs: { "v": Int32 }[]) => xs.scan({ "v": 0 }, (acc, x) => if x["v"] > acc["v"] then x else acc)
+val r = f(b)
+r[1]["v"] = 50
+print(b[0]["v"])
+print(r)
+val e: Acc[] = []
+print(f(e))
+"##;
+    assert_eq!(run(src), &["50", r#"[{"v": 0}, {"v": 50, "id": 2}]"#, r#"[{"v": 0}]"#]);
+}
+
+/// A record put in a union stays the caller's record, whether the member it fits is named or inline,
+/// through aliases and `T`-typed flows.
+#[test]
+fn test_a_record_in_a_union_stays_the_callers_record_through_aliases_and_generics() {
+    let case = |decl: &str, ut: &str, body: &str| {
+        let write = "match v\n  is Int32 => null\n  else =>\n    v[\"name\"] = \"Bob\"\n    null\nprint(user[\"name\"])\n";
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\ntype User = {{ \"name\": String, \"age\": Int32 }}\nval user: User = {{ \"name\": \"Al\", \"age\": 3 }}\n{decl}{}{write}",
+            body.replace("UT", ut)
+        );
+        run(&src).join(" ")
+    };
+    let flows = [
+        "val v: UT = user\n",
+        "val a: UT[] = []\npush(a, user)\nval v = a[0]\n",
+        "val idf = <T>(t: T): T => t\nval v: UT = idf(user)\n",
+    ];
+    for flow in flows {
+        assert_eq!(case("type N = { \"name\": String }\n", "(N | Int32)", flow), "Bob", "named member: {flow}");
+        assert_eq!(case("type N0 = { \"name\": String }\ntype N = N0\n", "(N | Int32)", flow), "Bob", "aliased named member: {flow}");
+        assert_eq!(case("", "({ \"name\": String } | Int32)", flow), "Bob", "inline member: {flow}");
+        assert_eq!(case("type U2 = { \"name\": String } | Int32\n", "U2", flow), "Bob", "aliased inline union: {flow}");
+    }
+}
+
+#[test]
+fn test_a_wider_record_in_a_union_parameter_is_written_without_refusal() {
+    let src = format!(
+        "{NARROWED}val f = (p: Base | Int32) =>\n  match p\n    is Base =>\n      p[\"v\"] = 9\n      null\n    else => null\n  return null\nval c: Acc = {{ \"v\": 1, \"id\": 5 }}\nf(c)\nprint(\"root ${{c[\"v\"]}}\")\n"
+    );
+    let (ok, text) = check(&src);
+    assert!(ok && !text.contains("arning"), "got: {text}");
+}

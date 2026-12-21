@@ -88,6 +88,7 @@ impl Checker {
             ret: Type,
             shadowed: HashSet<String>,
             params: Vec<(usize, &'a str)>,
+            elem_params: Vec<(usize, &'a str)>,
         }
         let mut env: Option<crate::env::TypeEnv> = None;
         let mut cands: Vec<Candidate> = Vec::new();
@@ -102,6 +103,7 @@ impl Checker {
             let Ok(ret) = self.resolve_type_with_number_in(leaf, env) else { continue };
             let mut shadowed = HashSet::new();
             bound_names(body, &mut shadowed);
+            let ast_params = params;
             let params: Vec<(usize, &str)> = self
                 .record_param_names(params, &HashSet::new(), span.start)
                 .into_iter()
@@ -112,7 +114,21 @@ impl Checker {
                     (same && !shadowed.contains(n)).then_some((i, n.as_str()))
                 })
                 .collect();
-            cands.push(Candidate { name, start: span.start, body, array, ret, shadowed, params });
+            let elem_params: Vec<(usize, &str)> = if array {
+                Vec::new()
+            } else {
+                self.record_param_names(ast_params, &HashSet::new(), span.start)
+                    .into_iter()
+                    .filter_map(|(i, _)| {
+                        let Pattern::Ident(n, _) = &ast_params[i].pattern else { return None };
+                        let ann = ast_params[i].type_ann.as_ref()?;
+                        let (TypeExpr::Array(inner, _) | TypeExpr::IndexSig(_, inner, _)) = ann else { return None };
+                        let same = matches!(**inner, TypeExpr::Object(..)) && self.resolve_type_with_number_in(inner, &*env).ok().as_ref() == Some(&ret);
+                        (same && !shadowed.contains(n)).then_some((i, n.as_str()))
+                    })
+                    .collect()
+            };
+            cands.push(Candidate { name, start: span.start, body, array, ret, shadowed, params, elem_params });
         }
         let mut out: HashMap<u32, BoundReturn> = HashMap::new();
         loop {
@@ -136,7 +152,7 @@ impl Checker {
                         sibling_fresh.set(sibling_fresh.get() || sibling.fresh);
                         Some(Some(handed.0))
                     };
-                    if let Some(mut bound) = record_leaf_params(c.body, &c.params, &handed) {
+                    if let Some(mut bound) = record_leaf_params(c.body, &c.params, &c.elem_params, &handed) {
                         bound.fresh |= sibling_fresh.get();
                         out.insert(c.start, bound);
                     }
@@ -163,7 +179,7 @@ impl Checker {
                         ok &= hands_back(v) || holds_only_param(v) || matches!(v, Expr::Ident(local, _) if local_holds_only(c.body, local, &holds_only_param));
                     });
                     if ok && any {
-                        out.insert(c.start, BoundReturn { params: vec![i], fresh: false });
+                        out.insert(c.start, BoundReturn { params: vec![i], elems: Vec::new(), fresh: false });
                         break;
                     }
                 }
@@ -305,13 +321,13 @@ impl Checker {
 /// parameter itself, a local, `if`, `match`, `??` or block that yields it, or the result of a sibling
 /// function that hands its argument back (`handed`), beside records the body builds itself. `None` when
 /// the body returns anything else, or never returns a parameter.
-fn record_leaf_params(body: &Expr, params: &[(usize, &str)], handed: &dyn Fn(&Expr) -> Option<Option<usize>>) -> Option<BoundReturn> {
+fn record_leaf_params(body: &Expr, params: &[(usize, &str)], elem_params: &[(usize, &str)], handed: &dyn Fn(&Expr) -> Option<Option<usize>>) -> Option<BoundReturn> {
     fn leaves(e: &Expr) -> Vec<Expr> {
         let mut out = Vec::new();
         each_returned(e, true, &mut |v| out.push(v.clone()));
         out
     }
-    fn visit(body: &Expr, params: &[(usize, &str)], handed: &dyn Fn(&Expr) -> Option<Option<usize>>, v: &Expr, depth: u32, found: &mut BoundReturn) -> bool {
+    fn visit(body: &Expr, params: &[(usize, &str)], elem_params: &[(usize, &str)], handed: &dyn Fn(&Expr) -> Option<Option<usize>>, v: &Expr, depth: u32, found: &mut BoundReturn) -> bool {
         if depth > 6 {
             return false;
         }
@@ -322,7 +338,7 @@ fn record_leaf_params(body: &Expr, params: &[(usize, &str)], handed: &dyn Fn(&Ex
                 true
             }
             Expr::Coalesce { left, right, .. } => {
-                leaves(left).iter().chain(leaves(right).iter()).all(|x| visit(body, params, handed, x, depth + 1, found))
+                leaves(left).iter().chain(leaves(right).iter()).all(|x| visit(body, params, elem_params, handed, x, depth + 1, found))
             }
             Expr::Ident(n, _) => {
                 if let Some((i, _)) = params.iter().find(|(_, pn)| pn == n) {
@@ -336,7 +352,14 @@ fn record_leaf_params(body: &Expr, params: &[(usize, &str)], handed: &dyn Fn(&Ex
                 let (Stmt::Val { value, .. } | Stmt::Var { value, .. }) = &stmts[at] else { return false };
                 let mut sources = vec![value.clone()];
                 sources.extend(mixes_of(n, &stmts[at + 1..], tail_expr));
-                sources.iter().flat_map(leaves).all(|x| visit(body, params, handed, &x, depth + 1, found))
+                sources.iter().flat_map(leaves).all(|x| visit(body, params, elem_params, handed, &x, depth + 1, found))
+            }
+            _ if element_of(v, elem_params).is_some() => {
+                let i = element_of(v, elem_params).unwrap_or_default();
+                if !found.elems.contains(&i) {
+                    found.elems.push(i);
+                }
+                true
             }
             _ => match handed(v) {
                 Some(Some(i)) => {
@@ -351,8 +374,22 @@ fn record_leaf_params(body: &Expr, params: &[(usize, &str)], handed: &dyn Fn(&Ex
         }
     }
     let mut found = BoundReturn::default();
-    let ok = leaves(body).iter().all(|v| visit(body, params, handed, v, 0, &mut found));
-    (ok && !found.params.is_empty()).then_some(found)
+    let ok = leaves(body).iter().all(|v| visit(body, params, elem_params, handed, v, 0, &mut found));
+    (ok && !(found.params.is_empty() && found.elems.is_empty())).then_some(found)
+}
+
+/// The index of the array or map parameter whose element `e` is: `xs[k]`, `xs.at(k)`, `xs.first()`, `xs.last()`, `xs.find(f)`.
+fn element_of(e: &Expr, elem_params: &[(usize, &str)]) -> Option<usize> {
+    let is_param = |x: &Expr| match x {
+        Expr::Ident(n, _) => elem_params.iter().find(|(_, pn)| pn == n).map(|(i, _)| *i),
+        _ => None,
+    };
+    match e {
+        Expr::Index { object, .. } => is_param(object),
+        Expr::DotCall { receiver, method, .. } if matches!(method.as_str(), "at" | "first" | "last" | "find") => is_param(receiver),
+        Expr::Call { func, args, .. } if matches!(&**func, Expr::Ident(m, _) if matches!(m.as_str(), "at" | "first" | "last" | "find")) => args.first().and_then(is_param),
+        _ => None,
+    }
 }
 
 /// True when `local` is a `val` of the body's own block whose array literal holds only the parameter

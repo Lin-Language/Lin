@@ -876,6 +876,29 @@ through `s` and every other holder. Sum values are otherwise read through `match
 form exists only for such dynamic views, and only a variant's payload fields can be written
 (not the discriminant, and not a recursive sum-typed field).
 
+**A write through a converted copy is a compile error.** A record handed to a parameter of a named record
+type that has fewer fields (or other layout) is converted to a copy holding exactly the parameter's fields, so a
+write the function makes goes to the copy and the caller never sees it. A call where that would happen is refused,
+naming the caller's value, its type, the function, the parameter and the write:
+
+```txt
+type User = { "name": String, "age": Int32 }
+type Named = { "name": String }
+val rename = (n: Named): Null =>
+  n["name"] = "Bob"
+  return null
+rename(user)   // error: `user` is a User, but 'rename' takes a `Named` ... that write would not reach `user`
+```
+
+The write may be direct, through an alias, nested or an element write, in a closure or `async`, passed on to another
+function that writes, or made by the caller to a copy the callee returned. It applies to dot calls, default
+arguments, overloads, imports, a named function used as a value (`users.for(rename)`), library callbacks, a
+`Named | Null` or union parameter, and a sum variant. A fresh argument, a value of exactly the parameter's type, a
+callee that only reads, an inline record parameter (which shares the caller's record) and an explicit copy
+(`val copy: Named = user`) are accepted. A call through a function value whose function is not known
+(`g: (Named) => Null`) is accepted with a wider record, as the type says. An `AnyVal` narrowed to `Named` may be
+exactly a `Named` at run time, where nothing is copied, so a write that may go to a copy is a warning there.
+
 **Anonymous and un-annotated records are packed too (ADR-025).** The inferred type of a
 record literal (`val r = { "id": 1, "name": "x" }`) and an anonymous record annotation
 (`{ "x": Int32 }`, `{ "f": P }`, `{ "x": Int32 }[]`) are packed structs of their field list, with
@@ -945,6 +968,23 @@ field, array element or `match` arm of that type: a record literal there is buil
 and a record that is already a member of the union is shared, never copied. Returning, storing or passing on the whole
 parameter at the caller's type (`(a: {...}) => a`) shares it; only a flow into a slot of the declared type is a
 view and converts.
+
+A declared record return that hands back an element of an inline record array or map parameter (`xs[0]`, `xs.at(0)`, `xs.find(f)`, directly, through a local, or joined with a fresh record) is the caller's own record too: `(xs: { "balance": Int32 }[]): { "balance": Int32 } => xs[0]` called with an `Acc[]` returns the `Acc` element, so a write to the result reaches it.
+
+A record-literal seed behaves the same way. `xs.reduce({ "v": 0 }, (acc, x) => if x["v"] > acc["v"] then x else acc)`
+over an inline record array parameter has the join of the seed and the caller's element as its accumulator type, so
+the result is the caller's own record when it is an element, and the fresh seed otherwise. (`scan` with such a seed does the same for each
+accumulator it returns.)
+
+A call through a function value whose type is not known to the compiler cannot be checked for this: with
+`g: (Named) => Null` bound to a function that writes its parameter, `g(user)` hands `g` a copy of `user`, and the
+write is not reported. Declare the parameter of such a function value with an inline record type, or pass a record of
+exactly the declared type.
+
+```
+val g: (Named) => Null = readFromSomewhere()
+g(user)   // accepted: the compiler cannot see what g does with its argument
+```
 
 The same holds for the elements of an array or the values of a map written with an inline record, at any depth of
 arrays and maps (`(xs: { "balance": Int32 }[])`, `(m: { String: { "balance": Int32 } })`,
@@ -1739,6 +1779,18 @@ An **assignment** to an index place narrows a re-read of that same place to its 
 Narrowing is invalidated on the first assignment to a `var` whose narrowed type would no longer hold.
 
 A structural `is` test on a value whose type has exactly one record member that can match (`user is Named`, with `User = { "name": String | Null }` and `Named = { "name": String }`; the value may be a `User`, a `User | Int32`, a union with `Error` or `Null`, or any record whose field types the test tightens) keeps the value as that **same record**. It is not converted, so writes through the narrowed name change the real record, and every field the test tightens gets a place fact (`user["name"]` is `String`). Reads of such a field come straight from the stored record, and a write `user["name"] = "Bob"` changes it. A fact ends like an index-place fact (and, like a null-test fact, survives a read-only library call; a fact from an assignment ends at any call): by a reassignment, by a write through another name whose value may not fit the fact's type (a write of `null` or of a differently typed value; a write to another field leaves it), by a function-literal boundary, and by a call, except a call to a library function that only reads its arguments (`print`, `length`, string and number functions) and is not replaced by a mock. A use of the whole value (`greet(user)`, `val n: Named = user`) converts it as for any value, and is accepted only while every fact still holds; when one was dropped, the error names the write or call that dropped it. Sum types with a discriminator, exact members, maps, and fields whose type is itself a sum get no facts and narrow as before. A map narrowed by `is Named` is read and written as the map.
+
+When the tested value is a boxed union or an `AnyVal`, a binding `val v = user` inside the arm keeps the boxed value with the narrowed type whenever `v` is written in its block, so the write changes the real record; a `v` that is only read is an ordinary projection. A record put into a union whose named member it fits is stored as the caller's own record, wherever it flows in (an argument, `push`, a field, an array element, a return), so narrowing to that member shares it. (Assigning into an element of a union array, `a[0] = user`, and sum types such as `A | B` with tagged variants still store a converted copy.) Any other use that would write to a converted copy of the narrowed value is the compile error of §5.9.1.
+
+```txt
+val user: User | Int32 = { "name": "Al" }
+match user
+  is Named =>
+    val v = user
+    v["name"] = "Bob"   // user["name"] is "Bob"
+  else => print("else")
+```
+
 
 ---
 
