@@ -11111,6 +11111,34 @@ print("${[bad1, bad2, bad3, bad4, bad5, bad6].map(p => if await(p) is Error then
     }
 }
 
+/// Two closures that capture the same freshly built sum node and are dropped at once: LLVM must not assume the
+/// node's count survives the first `lin_closure_release`, which drops the capture.
+#[test]
+fn test_two_closures_capturing_one_sum_node_release_it_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { length } from "std/array"
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "s": String }
+type S = A | B
+val mk = (i: Int32): S =>
+  return if i % 2 == 0 then { "k": "a", "v": i } else { "k": "b", "s": "s${i}" }
+val describe = (s: S): String =>
+  return match s
+    is A => "a${s["v"]}"
+    is B => s["s"]
+val run = (n: Int32): Int32 =>
+  val v2: S = mk(0)
+  val v3 = (k: Int32): Int32 => k + length(describe(v2))
+  val v4 = (k: Int32): Int32 => k + length(describe(v2))
+  print(describe(v2))
+  return n
+print("${run(0)}")
+"#;
+    if let Some(out) = run_asan_case_full_env(src, None, true, true, true, &[]) {
+        assert_eq!(out, vec!["a0", "0"]);
+    }
+}
+
 #[test]
 fn test_sum_array_nodes_owned_only_by_the_array_are_released_when_a_thread_faults_under_asan() {
     let src = super::sums::sum_array_src(
