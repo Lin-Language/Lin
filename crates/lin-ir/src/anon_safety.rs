@@ -451,7 +451,7 @@ struct Walker<'a> {
     layout_sub: Option<&'a LayoutSub<'a>>,
     /// Whether a known function takes the caller's own record at an argument position (an inline record parameter).
     shares: Option<&'a SharesFn<'a>>,
-    /// Array slots that received a converted copy of a wider record: the declared array type and the
+    /// Array slots that received a converted copy of a wider record: the declared element type and the
     /// type the stored records were converted from.
     array_copies: Option<&'a HashMap<usize, (Type, Type)>>,
     /// A call of a known function whose declared record return converts a shared record to a copy.
@@ -745,6 +745,15 @@ impl Walker<'_> {
     /// Whether the function called through `func` may write through its `idx`th argument, when
     /// that function is known and shallow enough to look into; otherwise it is assumed to.
     fn arg_written(&self, func: &TypedExpr, idx: usize) -> bool {
+        self.arg_written_as(func, idx, Kind::Exact)
+    }
+
+    /// Whether the function called through `func` may write a field of an element of its `idx`th argument.
+    fn arg_elements_written(&self, func: &TypedExpr, idx: usize) -> bool {
+        self.arg_written_as(func, idx, Kind::Elems(Box::new(Kind::Exact)))
+    }
+
+    fn arg_written_as(&self, func: &TypedExpr, idx: usize, seed: Kind) -> bool {
         if self.depth >= 3 {
             return true;
         }
@@ -752,7 +761,7 @@ impl Walker<'_> {
         let TypedExpr::Function { params, body, .. } = &*def else { return true };
         let Some(p) = params.get(idx) else { return true };
         let mut env = HashMap::new();
-        env.insert(p.slot, Kind::Exact);
+        env.insert(p.slot, seed);
         let mut w = Walker {
             classify: self.classify,
             anon_fn: self.anon_fn,
@@ -814,7 +823,7 @@ impl Walker<'_> {
                 None => match self.decl.and_then(|d| d.get(slot)) {
                     Some(d) if d != ty && conversion_copies(d, ty) => Kind::Copied(ty.clone(), d.clone(), String::new()),
                     _ => match self.array_copies.and_then(|m| m.get(slot)) {
-                        Some((declared, origin)) => Kind::Copied(declared.clone(), origin.clone(), String::new()),
+                        Some((declared, origin)) => Kind::Elems(Box::new(Kind::Copied(declared.clone(), origin.clone(), "[..]".to_string()))),
                         None => Kind::Plain,
                     },
                 },
@@ -910,7 +919,13 @@ impl Walker<'_> {
                         _ => k,
                     };
                     if element_view.is_none() {
-                        if let Kind::View(Type::Array(pf) | Type::Map { value: pf, .. }, _, _) | Kind::Copied(Type::Array(pf) | Type::Map { value: pf, .. }, _, _) = &k {
+                        if let Kind::Elems(inner) = &k {
+                            if let Kind::Copied(pf, ..) = &**inner {
+                                element_view = Some((pf.clone(), (**inner).clone()));
+                                element_tv = param_tys.get(i).and_then(element_type_param);
+                            }
+                        }
+                        if let Kind::View(Type::Array(pf) | Type::Map { value: pf, .. }, _, _) = &k {
                             let pf = (**pf).clone();
                             let ek = self.project(k.clone(), None, &pf);
                             if matches!(ek, Kind::Copied(..) | Kind::View(..)) {
@@ -939,6 +954,19 @@ impl Walker<'_> {
                         }
                     }
                     let k = if matches!(callee, Callee::Anon) { k } else { strip_t(k) };
+                    if let (Kind::Elems(inner), Callee::Anon) = (&k, &callee) {
+                        if let Kind::Copied(p, l, _) = &**inner {
+                            if self.arg_elements_written(func, i) {
+                                self.any_write = true;
+                                let r = Reject { param: self.param.clone(), reason: RejectReason::WriteToCopy { path: "[..]".to_string(), declared: p.clone(), caller: l.clone() }, span: a.span() };
+                                self.copy_writes.push(r.clone());
+                                if self.reject.is_none() {
+                                    self.reject = Some(r);
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     match (&k, &callee) {
                         (Kind::AtT(_), _) => {}
                         (Kind::Cell(_) | Kind::Elems(_), _) => {

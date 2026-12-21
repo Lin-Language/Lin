@@ -37,6 +37,8 @@ struct ModIndex<'a> {
     narrowed: bool,
     /// Whether some call hands an argument of one record type to a parameter of another.
     converting_call: bool,
+    /// The slots of the module's own top-level values and imports.
+    toplevel: HashSet<usize>,
 }
 
 fn index_pattern(p: &lin_check::typed_ir::TypedPattern, ix: &mut ModIndex<'_>) {
@@ -260,6 +262,13 @@ impl<'a> Pass<'a> {
         if let Some(m) = self.module(key) {
             for s in &m.statements {
                 index_stmt(s, &mut ix);
+                match s {
+                    TypedStmt::Val { slot, .. } | TypedStmt::Var { slot, .. } => {
+                        ix.toplevel.insert(*slot);
+                    }
+                    TypedStmt::Import { bindings, .. } => ix.toplevel.extend(bindings.iter().map(|b| b.slot)),
+                    _ => {}
+                }
             }
         }
         let ix = Rc::new(ix);
@@ -494,19 +503,8 @@ impl<'a> Pass<'a> {
         if !matches!(unfolded(ret_type), Type::Object { .. }) {
             return None;
         }
-        let outer: HashSet<usize> = self
-            .module(key)
-            .map(|m| {
-                m.statements
-                    .iter()
-                    .flat_map(|s| match s {
-                        TypedStmt::Val { slot, .. } | TypedStmt::Var { slot, .. } => vec![*slot],
-                        TypedStmt::Import { bindings, .. } => bindings.iter().map(|b| b.slot).collect(),
-                        _ => Vec::new(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let ix = self.index_of(key);
+        let outer = &ix.toplevel;
         let mut origins: Vec<Type> = Vec::new();
         let mut exact = false;
         let mut judge = |leaf: &TypedExpr| {
@@ -540,7 +538,7 @@ impl<'a> Pass<'a> {
 
     /// The array slots that are handed a converted copy of a record wider than their element type
     /// (`names.push(user)` into a `Named[]`, `names[0] = user`, `[user]` annotated `Named[]`), with the
-    /// declared array type and the type the stored records came from. When the slot also receives records
+    /// declared element type and the type the stored records came from. When the slot also receives records
     /// that are not converted the origin includes the inline element type, which makes a write through
     /// an element a warning instead of an error.
     fn array_copies(&self, key: &str, ix: &ModIndex<'a>, m: &'a TypedModule) -> HashMap<usize, (Type, Type)> {
@@ -590,7 +588,7 @@ impl<'a> Pass<'a> {
                     origins.push(Type::object_sealing(fields));
                 }
                 let origin = if origins.len() == 1 { origins.remove(0) } else { Type::Union(origins) };
-                Some((slot, (declared.clone(), Type::Array(Box::new(origin)))))
+                Some((slot, ((**elem).clone(), origin)))
             })
             .collect()
     }
