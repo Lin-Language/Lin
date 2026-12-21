@@ -851,6 +851,98 @@ unsafe fn sort_perm_uniform_numeric(views: &[TaggedVal]) -> Option<Vec<u32>> {
     }
 }
 
+/// Below this many keys `sort_unstable` on the packed words beats the radix passes.
+const RADIX_MIN_LEN: usize = 1500;
+const RADIX_BITS: u32 = 11;
+const RADIX_BUCKETS: usize = 1 << RADIX_BITS;
+
+/// Writes the stable ascending permutation of the integer `keys` (at most `i32::MAX` of them) to
+/// `out`. Returns false, having written nothing, when the keys are unordered and `(key - min, index)`
+/// does not fit in 64 bits.
+///
+/// # Safety
+/// `out` must be valid for `keys.len()` writes.
+unsafe fn sort_perm_int_keys<K: Copy + Into<i64>>(keys: &[K], out: *mut i32) -> bool {
+    let n = keys.len();
+    let Some(&first) = keys.first() else {
+        return true;
+    };
+    let mut prev: i64 = first.into();
+    let (mut lo, mut hi) = (prev, prev);
+    let (mut ascending, mut descending) = (true, true);
+    for &k in &keys[1..] {
+        let k: i64 = k.into();
+        ascending &= prev <= k;
+        descending &= prev > k;
+        lo = lo.min(k);
+        hi = hi.max(k);
+        prev = k;
+    }
+    if ascending {
+        for i in 0..n {
+            *out.add(i) = i as i32;
+        }
+        return true;
+    }
+    // Only strictly: reversing equal keys would reorder ties.
+    if descending {
+        for i in 0..n {
+            *out.add(i) = (n - 1 - i) as i32;
+        }
+        return true;
+    }
+    let range = hi.wrapping_sub(lo) as u64;
+    let key_bits = u64::BITS - range.leading_zeros();
+    let index_bits = u64::BITS - (n as u64 - 1).leading_zeros();
+    if key_bits + index_bits > u64::BITS {
+        return false;
+    }
+    let mut words: Vec<u64> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| ((k.into().wrapping_sub(lo) as u64) << index_bits) | i as u64)
+        .collect();
+    if n < RADIX_MIN_LEN {
+        words.sort_unstable();
+    } else {
+        radix_sort_high_bits(&mut words, index_bits, key_bits);
+    }
+    let mask = (1u64 << index_bits) - 1;
+    for (j, &w) in words.iter().enumerate() {
+        *out.add(j) = (w & mask) as i32;
+    }
+    true
+}
+
+/// Stable LSD radix sort of `words` by the `bits` bits starting at bit `low`.
+fn radix_sort_high_bits(words: &mut Vec<u64>, low: u32, bits: u32) {
+    let n = words.len();
+    let passes = bits.div_ceil(RADIX_BITS) as usize;
+    let digit = |w: u64, pass: usize| (w >> (low + RADIX_BITS * pass as u32)) as usize & (RADIX_BUCKETS - 1);
+    let mut counts = vec![[0u32; RADIX_BUCKETS]; passes];
+    for &w in words.iter() {
+        for (pass, count) in counts.iter_mut().enumerate() {
+            count[digit(w, pass)] += 1;
+        }
+    }
+    let mut scratch = vec![0u64; n];
+    for (pass, next) in counts.iter_mut().enumerate() {
+        if next[digit(words[0], pass)] as usize == n {
+            continue;
+        }
+        let mut start = 0;
+        for slot in next.iter_mut() {
+            start += std::mem::replace(slot, start);
+        }
+        for &w in words.iter() {
+            let slot = &mut next[digit(w, pass)];
+            scratch[*slot as usize] = w;
+            *slot += 1;
+        }
+        std::mem::swap(words, &mut scratch);
+    }
+}
+
 /// `lin_sort_perm` for a flat `Int32`/`Int64`/`Float64` key array: reads the keys straight from the flat
 /// buffer (no per-key `TaggedVal` view) and writes the permutation into the output array's buffer in
 /// place. Same order as `sort_perm_uniform_numeric`: ascending, ties by original index, NaN after every
@@ -863,13 +955,11 @@ unsafe fn sort_perm_flat_numeric(arr: *const crate::array::LinArray, et: u8, n: 
     let od = (*out).data as *mut i32;
     match et {
         TAG_INT32 => {
-            let d = (*arr).data as *const i32;
-            let mut keyed: Vec<(i32, u32)> = (0..n).map(|i| (*d.add(i), i as u32)).collect();
-            keyed.sort_unstable();
-            for (j, &(_, i)) in keyed.iter().enumerate() {
-                *od.add(j) = i as i32;
-            }
+            // An `Int32` key range and an index below 2^31 always pack into one word.
+            let packed = sort_perm_int_keys(std::slice::from_raw_parts((*arr).data as *const i32, n), od);
+            debug_assert!(packed);
         }
+        TAG_INT64 if sort_perm_int_keys(std::slice::from_raw_parts((*arr).data as *const i64, n), od) => {}
         TAG_INT64 => {
             let d = (*arr).data as *const i64;
             let mut keyed: Vec<(i64, u32)> = (0..n).map(|i| (*d.add(i), i as u32)).collect();
@@ -2138,6 +2228,77 @@ mod sort_order_tests {
                 lin_flat_array_push_f64(a, k);
             }
             assert_eq!(perm(a), vec![6, 2, 3, 0, 4, 1, 5]);
+        }
+    }
+
+    /// Every integer-key shape `lin_sort_perm` treats differently must agree with a stable sort.
+    #[test]
+    fn sort_perm_integer_keys_match_a_stable_sort() {
+        use crate::array::*;
+        unsafe fn check<K: Copy + Ord + std::fmt::Debug>(keys: &[K], arr: *mut LinArray) {
+            let mut expected: Vec<i32> = (0..keys.len() as i32).collect();
+            expected.sort_by_key(|&i| keys[i as usize]);
+            let out = lin_sort_perm(arr);
+            assert_eq!((*out).len as usize, keys.len());
+            let got = std::slice::from_raw_parts((*out).data as *const i32, keys.len());
+            assert_eq!(got, &expected[..], "{} keys, first {:?}", keys.len(), &keys[..keys.len().min(8)]);
+            lin_array_release(out);
+            lin_array_release(arr);
+        }
+        unsafe fn check_i64(keys: &[i64]) {
+            let arr = lin_flat_array_alloc_i64(keys.len() as u64);
+            keys.iter().for_each(|&k| lin_flat_array_push_i64(arr, k));
+            check(keys, arr);
+        }
+        unsafe fn check_i32(keys: &[i32]) {
+            let arr = lin_flat_array_alloc_i32(keys.len() as u64);
+            keys.iter().for_each(|&k| lin_flat_array_push_i32(arr, k));
+            check(keys, arr);
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let t = RADIX_MIN_LEN;
+        for n in [0, 1, 2, 3, 17, 100, t - 1, t, t + 1, 5000] {
+            // The index takes `index_bits`, so key ranges of `64 - index_bits` bits just fit and one
+            // more bit does not.
+            let index_bits = u64::BITS - (n.max(2) as u64 - 1).leading_zeros();
+            for range_bits in [0, 1, 7, 11, 12, 23, 40, 63 - index_bits, 64 - index_bits, 65 - index_bits, 64] {
+                let mask = u64::MAX.checked_shr(64 - range_bits).unwrap_or(0);
+                let mut keys: Vec<i64> = (0..n).map(|_| (next() & mask).wrapping_sub(mask / 2) as i64).collect();
+                // Pin the range to exactly `range_bits`.
+                if n >= 3 {
+                    keys[n / 3] = (mask / 2).wrapping_neg() as i64;
+                    keys[n / 2] = mask.wrapping_sub(mask / 2) as i64;
+                }
+                unsafe { check_i64(&keys) };
+                let narrow: Vec<i32> = keys.iter().map(|&k| k as i32).collect();
+                unsafe { check_i32(&narrow) };
+                keys.sort();
+                unsafe { check_i64(&keys) };
+                keys.reverse();
+                unsafe { check_i64(&keys) };
+                if n >= 2 {
+                    keys.swap(0, n - 1);
+                    unsafe { check_i64(&keys) };
+                }
+            }
+            let extremes: Vec<i64> = (0..n).map(|_| [i64::MIN, i64::MAX, -1, 0, 1][(next() % 5) as usize]).collect();
+            unsafe { check_i64(&extremes) };
+            let narrow: Vec<i32> = (0..n).map(|_| [i32::MIN, i32::MAX, -1, 0, 1][(next() % 5) as usize]).collect();
+            unsafe { check_i32(&narrow) };
+            let few: Vec<i64> = (0..n).map(|_| (next() % 3) as i64 - 1).collect();
+            unsafe { check_i64(&few) };
+            // Strictly descending, and descending with ties (which must not be simply reversed).
+            let strict: Vec<i64> = (0..n as i64).rev().collect();
+            unsafe { check_i64(&strict) };
+            let tied: Vec<i64> = (0..n as i64).rev().map(|k| k / 4).collect();
+            unsafe { check_i64(&tied) };
+            unsafe { check_i64(&vec![-5; n]) };
         }
     }
 
