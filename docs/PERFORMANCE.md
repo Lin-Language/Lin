@@ -384,6 +384,7 @@ dominate the function's exits (a loop or branch body) is never freed by its crea
 | **Convention-aware elision.** `Borrow`/`Inout` parameters (non-escaping array arguments, e.g. `set(arr, i, v)`) are not interference, including calls into imports (conventions threaded across modules) | `rc_elide.rs` | `a8a2b23a`, `ef05dede` | nbody 779 → 358 ms; RAPTOR GROUP −5% |
 | **Borrowed container bases.** The container of an `Index`/`IndexSet` is borrowed | lowering | `d4d0123e` | |
 | **Read-only borrowed results.** A field, element or map-get result used only for reads is a borrowed view (no clone or retain), for unions too | `rc_elide.rs`, `rc_insert` | `e97c95d0`, `a99da7de`, `049df279` | RAPTOR clones −53%, −8–12% |
+| **Record elements read in place.** An `Index` of a packed record array whose result is only read for its fields becomes one `SealedArrayFieldGet` per field, before ownership insertion: the element takes no reference (an inline element is not copied out), and each field is a view of the array, retained only across something that may change it (a called closure field keeps its own retain) | `lin-ir/src/elem_field_fuse.rs` | | closures 634 → 597 ms |
 | **Immutable globals are borrowed.** Reads of a top-level `val` take no reference | lowering | `fab1fd9f` | nbody 1319 → 779 ms |
 | **Immutable pinned records** (§ Immutability inference): borrowed reads need no reference across calls | `rc_insert::immutable_pinned` | #906 | |
 | **A sealed array passed through as `AnyVal[]`** is an alias, not a retain/release pair | `rc_insert` | `131a9f0e` | |

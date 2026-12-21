@@ -42,6 +42,7 @@ pub fn run(
     import_named_convs: &HashMap<String, Vec<Convention>>,
     passes: PassSet,
 ) -> crate::rc_insert::Stats {
+    crate::elem_field_fuse::run(module);
     crate::box_shell::resolve_guarded_shell_frees(module, import_ret_alias, true);
     let stats = crate::rc_insert::run(module, import_ret_alias, true);
     if !stats.untaken.is_empty() {
