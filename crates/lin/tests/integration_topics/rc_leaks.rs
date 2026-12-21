@@ -11010,6 +11010,48 @@ print(if await(t) is Error then "t-error" else "t-ok")
     }
 }
 
+/// The boxes an indirect closure call makes for its arguments (a shell around a borrowed string, a boxed record) belong
+/// to the caller, so a fault inside the callee must free them on the way out.
+#[test]
+fn test_boxed_call_arguments_are_released_when_the_callee_faults_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { length } from "std/array"
+type P = { "x": Int32, "name": String }
+val boom = (n: Int32): Int32 =>
+  val w: Int32[] = [1]
+  return w[n]
+val withRec = (n: Int32, p: P): Int32 =>
+  val x = boom(n)
+  return x + length(p["name"])
+val withStr = (n: Int32, s: String, k: Int32): Int32 =>
+  val x = boom(n)
+  return x + length(s) + k
+val viaRecord = (n: Int32): Int32 =>
+  val f = withRec(n,)
+  val pr: P = { "x": 1, "name": "abc" }
+  val r = f(pr)
+  print(pr["name"])
+  return r
+val viaScalars = (n: Int32): Int32 =>
+  val f = withStr(n,)
+  val s = "s${n}"
+  val r = f(s, 4)
+  print(s)
+  return r
+val p = async(() => viaRecord(9))
+val q = async(() => viaRecord(0))
+val r = async(() => viaScalars(9))
+val t = async(() => viaScalars(0))
+print("${if await(p) is Error then "error" else "ok"} ${if await(q) is Error then "error" else "ok"} ${if await(r) is Error then "error" else "ok"} ${if await(t) is Error then "error" else "ok"}")
+"#;
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(src, None, true, true, true, env) {
+            assert!(out.iter().any(|l| l == "error ok error ok"), "{env:?}: {out:?}");
+        }
+    }
+}
+
 #[test]
 fn test_sum_array_nodes_owned_only_by_the_array_are_released_when_a_thread_faults_under_asan() {
     let src = super::sums::sum_array_src(

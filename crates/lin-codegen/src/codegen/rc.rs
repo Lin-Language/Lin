@@ -116,13 +116,22 @@ impl<'ctx> Codegen<'ctx> {
     /// Run `body` with an unwind of its calls that also releases `val` with `release_fn`: a value codegen holds for
     /// the duration of the call (a forced map, a clone) that has no IR temp and so is not in the instruction's set.
     pub(crate) fn with_unwind_release<R>(&mut self, val: BasicValueEnum<'ctx>, release_fn: FunctionValue<'ctx>, body: impl FnOnce(&mut Self) -> R) -> R {
+        self.with_unwind_releases(&[(val, release_fn)], body)
+    }
+
+    /// [`Self::with_unwind_release`] for several values, each with its own release function.
+    pub(crate) fn with_unwind_releases<R>(&mut self, vals: &[(BasicValueEnum<'ctx>, FunctionValue<'ctx>)], body: impl FnOnce(&mut Self) -> R) -> R {
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-        if !(self.uses_async && self.unwind_pads) || !val.is_pointer_value() || self.unwind_owner != Some(llvm_fn) {
+        let vals: Vec<(BasicValueEnum<'ctx>, FunctionValue<'ctx>)> = vals.iter().copied().filter(|(v, _)| v.is_pointer_value()).collect();
+        if !(self.uses_async && self.unwind_pads) || vals.is_empty() || self.unwind_owner != Some(llvm_fn) {
             return body(self);
         }
         let outer = super::builder_ext::unwind_site();
         // `ty` and `repr` are never read: an item with a `release_fn` is released by calling it, not by type.
-        let mut items = vec![UnwindItem { val, release_fn: Some(release_fn), ty: Type::Null, repr: Repr::Unknown, count: 1, shell: false, cell: None }];
+        let mut items: Vec<UnwindItem<'ctx>> = vals
+            .iter()
+            .map(|(val, release_fn)| UnwindItem { val: *val, release_fn: Some(*release_fn), ty: Type::Null, repr: Repr::Unknown, count: 1, shell: false, cell: None })
+            .collect();
         items.extend(self.unwind_items.iter().cloned());
         let block = self.context.append_basic_block(llvm_fn, "unwind");
         let used = std::rc::Rc::new(std::cell::Cell::new(false));

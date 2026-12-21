@@ -1071,6 +1071,19 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// An indirect closure call (`call`) whose argument boxes are the caller's: when the callee faults inside an async
+    /// boundary the unwind frees the shells and releases the owned boxes the call site made, as the normal path does
+    /// after the call. A box the callee hands back as its result cannot exist on that path.
+    pub(crate) fn with_arg_boxes_unwind<R>(&mut self, scalar_arg_shells: &[BasicValueEnum<'ctx>], owned_arg_boxes: &[BasicValueEnum<'ctx>], call: impl FnOnce(&mut Self) -> R) -> R {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let void_fn = self.context.void_type().fn_type(&[ptr_ty.into()], false);
+        let free_shell = self.get_or_declare_fn("lin_tagged_free_box", void_fn);
+        let release_box = self.get_or_declare_fn("lin_tagged_release", void_fn);
+        let mut vals: Vec<(BasicValueEnum<'ctx>, inkwell::values::FunctionValue<'ctx>)> = scalar_arg_shells.iter().map(|v| (*v, free_shell)).collect();
+        vals.extend(owned_arg_boxes.iter().map(|v| (*v, release_box)));
+        self.with_unwind_releases(&vals, call)
+    }
+
     /// After an INDIRECT closure call whose concrete (non-union) return was unboxed out of the
     /// boxed-ABI return `TaggedVal*`: free that box's 16-byte SHELL. The wrapper boxed the callee's
     /// result into a fresh box (cached small-int/bool boxes are immutable statics, which

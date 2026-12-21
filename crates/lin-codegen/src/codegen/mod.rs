@@ -3081,7 +3081,7 @@ impl<'ctx> Codegen<'ctx> {
                                                 } else {
                                                     ptr_ty.fn_type(&fn_param_types, false)
                                                 };
-                                                let call = self.builder.indirect_call(fn_ty, entry_fn, &call_args, "ir_desc_call");
+                                                let call = self.with_arg_boxes_unwind(&scalar_arg_shells, &owned_arg_boxes, |cg| cg.builder.indirect_call(fn_ty, entry_fn, &call_args, "ir_desc_call"));
                                                 let result = if returns_void {
                                                     self.free_arg_shells_if_distinct(&scalar_arg_shells, ptr_ty.const_null().into());
                                                     self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, ptr_ty.const_null().into());
@@ -3188,7 +3188,7 @@ impl<'ctx> Codegen<'ctx> {
                                             } else {
                                                 ptr_ty.fn_type(&fn_param_types, false)
                                             };
-                                            let call = self.builder.indirect_call(fn_ty, fn_ptr, &call_args, "ir_ind");
+                                            let call = self.with_arg_boxes_unwind(&scalar_arg_shells, &owned_arg_boxes, |cg| cg.builder.indirect_call(fn_ty, fn_ptr, &call_args, "ir_ind"));
                                             let boxed_result: BasicValueEnum = if returns_void {
                                                 self.free_arg_shells_if_distinct(&scalar_arg_shells, ptr_ty.const_null().into());
                                                 self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, ptr_ty.const_null().into());
