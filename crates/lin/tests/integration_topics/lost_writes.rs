@@ -285,38 +285,23 @@ fn test_a_wider_record_in_a_union_parameter_is_written_without_refusal() {
     assert!(ok && !text.contains("arning"), "got: {text}");
 }
 
-/// #1042: a record converted to the element type of an array it is stored into is a copy.
+/// #1042 is by design: an array declared with a named element type holds records of exactly that type,
+/// so storing a wider record in it is an explicit copy, as in `val v: Named = user`.
 #[test]
-fn test_a_write_to_an_element_that_is_a_converted_copy_is_refused() {
-    refused("val names: Named[] = []\nnames.push(user)\nnames[0][\"name\"] = \"Al\"\n");
-    refused("val names: Named[] = [user]\nnames[0][\"name\"] = \"Al\"\n");
-    refused("val names: Named[] = [user]\nnames[0] = user\nnames[0][\"name\"] = \"Al\"\n");
-    warned("val names: Named[] = [{ \"name\": \"x\" }]\nnames[0] = user\nnames[0][\"name\"] = \"Al\"\n");
-    warned("val add = (xs: Named[], u: User): Null =>\n  push(xs, u)\n  xs[0][\"name\"] = \"Al\"\n  return null\n");
-    refused("val names: Named[] = []\nnames.push(user)\nval first = names[0]\nfirst[\"name\"] = \"Al\"\n");
-    refused("val names: Named[] = []\nnames.push(user)\nnames.for(n => n[\"name\"] = \"Al\")\n");
-    refused("val wr = (xs: Named[]): Null =>\n  xs[0][\"name\"] = \"Al\"\n  return null\nval names: Named[] = []\nnames.push(user)\nwr(names)\n");
-    refused("val inl: { \"name\": String }[] = []\ninl.push(user)\ninl[0][\"name\"] = \"Al\"\n");
-    refused("val mk = (): User => user\nval names: Named[] = []\nnames.push(mk())\nnames[0][\"name\"] = \"Al\"\n");
+fn test_storing_a_wider_record_in_a_declared_named_array_is_an_explicit_copy() {
+    accepted("val names: Named[] = []\nnames.push(user)\nnames[0][\"name\"] = \"Al\"\n");
+    accepted("val names: Named[] = [user]\nnames[0][\"name\"] = \"Al\"\n");
+    accepted("val names: Named[] = [user]\nnames[0] = user\nnames[0][\"name\"] = \"Al\"\n");
+    accepted("val names: Named[] = []\nnames.push(user)\nnames.for(n => n[\"name\"] = \"Al\")\n");
+    accepted("val v: Named = user\nv[\"name\"] = \"Al\"\n");
 }
 
 #[test]
-fn test_the_element_write_error_names_the_stored_record() {
-    let (ok, text) = check(&format!("{HDR}val names: Named[] = []\nnames.push(user)\nnames[0][\"name\"] = \"Al\"\n"));
-    assert!(!ok && text.contains("stored in an array of `Named`") && text.contains("would not reach the User"), "{text}");
-}
-
-#[test]
-fn test_an_array_that_may_hold_a_copy_or_the_record_warns() {
-    warned("val names: Named[] = []\nnames.push(user)\nnames.push({ \"name\": \"x\" })\nnames[1][\"name\"] = \"Al\"\n");
-}
-
-#[test]
-fn test_arrays_without_a_converted_copy_are_written_freely() {
-    accepted("val names: Named[] = []\nnames.push({ \"name\": \"x\" })\nnames[0][\"name\"] = \"Al\"\n");
-    accepted("val one: Named = { \"name\": \"o\" }\nval names: Named[] = [one]\nnames[0][\"name\"] = \"Al\"\nprint(one[\"name\"])\n");
-    accepted("val names: Named[] = []\nnames.push(user)\nprint(names[0][\"name\"])\n");
-    accepted("val users: User[] = []\nusers.push(user)\nusers[0][\"name\"] = \"Al\"\n");
+fn test_a_write_to_an_element_of_a_declared_named_array_changes_the_copy_not_the_original() {
+    let out = run(&format!(
+        "{HDR}val names: Named[] = []\nnames.push(user)\nnames[0][\"name\"] = \"Z\"\nprint(\"${{names}}\")\nprint(user[\"name\"])\n"
+    ));
+    assert_eq!(out, vec![r#"[{"name": "Z"}]"#.to_string(), "Al".to_string()]);
 }
 
 /// #1044: a declared inline record return that hands back a module value or a call result keeps the
@@ -449,13 +434,4 @@ fn test_a_declared_record_return_of_an_imported_value_or_function_keeps_the_reco
         ),
     ]);
     assert!(ok && !text.contains("would not reach"), "got: {text}");
-}
-
-#[test]
-fn test_a_variant_stored_in_a_sum_array_is_a_copy_when_written() {
-    let src = format!(
-        "{SUM}import {{ push }} from \"std/array\"\nval ss: S[] = []\npush(ss, a)\nval e = ss[0]\nmatch e\n  is A =>\n    e[\"v\"] = e[\"v\"] + 1\n    null\n  else => null\n"
-    );
-    let (ok, text) = check(&src);
-    assert!(!ok && text.contains("stored in an array of"), "{text}");
 }

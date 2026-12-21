@@ -451,9 +451,6 @@ struct Walker<'a> {
     layout_sub: Option<&'a LayoutSub<'a>>,
     /// Whether a known function takes the caller's own record at an argument position (an inline record parameter).
     shares: Option<&'a SharesFn<'a>>,
-    /// Array slots that received a converted copy of a wider record: the declared element type and the
-    /// type the stored records were converted from.
-    array_copies: Option<&'a HashMap<usize, (Type, Type)>>,
     /// A call of a known function whose declared record return converts a shared record to a copy.
     returned_copy: Option<&'a ReturnedCopyFn<'a>>,
 }
@@ -748,11 +745,6 @@ impl Walker<'_> {
         self.arg_written_as(func, idx, Kind::Exact)
     }
 
-    /// Whether the function called through `func` may write a field of an element of its `idx`th argument.
-    fn arg_elements_written(&self, func: &TypedExpr, idx: usize) -> bool {
-        self.arg_written_as(func, idx, Kind::Elems(Box::new(Kind::Exact)))
-    }
-
     fn arg_written_as(&self, func: &TypedExpr, idx: usize, seed: Kind) -> bool {
         if self.depth >= 3 {
             return true;
@@ -784,7 +776,6 @@ impl Walker<'_> {
             layouts: HashMap::new(),
             layout_sub: None,
             shares: None,
-            array_copies: None,
             returned_copy: None,
         };
         let top = w.eval(&body);
@@ -822,10 +813,7 @@ impl Walker<'_> {
                 Some(k) => k.clone(),
                 None => match self.decl.and_then(|d| d.get(slot)) {
                     Some(d) if d != ty && conversion_copies(d, ty) => Kind::Copied(ty.clone(), d.clone(), String::new()),
-                    _ => match self.array_copies.and_then(|m| m.get(slot)) {
-                        Some((declared, origin)) => Kind::Elems(Box::new(Kind::Copied(declared.clone(), origin.clone(), "[..]".to_string()))),
-                        None => Kind::Plain,
-                    },
+                    _ => Kind::Plain,
                 },
             },
             TypedExpr::FieldGet { object, field, result_type, .. } => {
@@ -919,12 +907,6 @@ impl Walker<'_> {
                         _ => k,
                     };
                     if element_view.is_none() {
-                        if let Kind::Elems(inner) = &k {
-                            if let Kind::Copied(pf, ..) = &**inner {
-                                element_view = Some((pf.clone(), (**inner).clone()));
-                                element_tv = param_tys.get(i).and_then(element_type_param);
-                            }
-                        }
                         if let Kind::View(Type::Array(pf) | Type::Map { value: pf, .. }, _, _) = &k {
                             let pf = (**pf).clone();
                             let ek = self.project(k.clone(), None, &pf);
@@ -954,19 +936,6 @@ impl Walker<'_> {
                         }
                     }
                     let k = if matches!(callee, Callee::Anon) { k } else { strip_t(k) };
-                    if let (Kind::Elems(inner), Callee::Anon) = (&k, &callee) {
-                        if let Kind::Copied(p, l, _) = &**inner {
-                            if self.arg_elements_written(func, i) {
-                                self.any_write = true;
-                                let r = Reject { param: self.param.clone(), reason: RejectReason::WriteToCopy { path: "[..]".to_string(), declared: p.clone(), caller: l.clone() }, span: a.span() };
-                                self.copy_writes.push(r.clone());
-                                if self.reject.is_none() {
-                                    self.reject = Some(r);
-                                }
-                            }
-                            continue;
-                        }
-                    }
                     match (&k, &callee) {
                         (Kind::AtT(_), _) => {}
                         (Kind::Cell(_) | Kind::Elems(_), _) => {
@@ -1347,7 +1316,7 @@ pub fn judge(
     if !any_view {
         return Verdict::Share;
     }
-    let mut w = Walker { classify, anon_fn, sub, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false, may_alias: HashSet::new(), copy_sub: None, copy_use: CopyUse::default(), fn_depth: 0, copy_writes: Vec::new(), decl: None, layouts: HashMap::new(), layout_sub: None, shares: None, array_copies: None, returned_copy: None };
+    let mut w = Walker { classify, anon_fn, sub, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false, may_alias: HashSet::new(), copy_sub: None, copy_use: CopyUse::default(), fn_depth: 0, copy_writes: Vec::new(), decl: None, layouts: HashMap::new(), layout_sub: None, shares: None, returned_copy: None };
     let top = w.eval(body);
     w.escape(&top);
     if let Some(r) = w.reject {
@@ -1403,7 +1372,6 @@ pub fn judge_copy(
         layouts: HashMap::new(),
         layout_sub: None,
         shares: None,
-        array_copies: None,
         returned_copy: None,
     };
     let top = w.eval(body);
@@ -1423,7 +1391,6 @@ pub fn module_copy_writes(
     sub: &SubJudge<'_>,
     copy_sub: &CopySub<'_>,
     shares: &SharesFn<'_>,
-    array_copies: &HashMap<usize, (Type, Type)>,
     returned_copy: &ReturnedCopyFn<'_>,
 ) -> Vec<Reject> {
     let mut w = Walker {
@@ -1448,7 +1415,6 @@ pub fn module_copy_writes(
         layouts: HashMap::new(),
         layout_sub: None,
         shares: Some(shares),
-        array_copies: Some(array_copies),
         returned_copy: Some(returned_copy),
     };
     for s in stmts {
@@ -1494,7 +1460,6 @@ pub fn judge_layout(
         layouts: HashMap::from([(p.slot, caller.clone())]),
         layout_sub: Some(layout_sub),
         shares: None,
-        array_copies: None,
         returned_copy: None,
     };
     w.eval(body);

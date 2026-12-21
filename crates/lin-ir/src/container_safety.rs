@@ -445,9 +445,8 @@ impl<'a> Pass<'a> {
     fn check_narrowed_copies(&self, key: &str, out: &mut Vec<Diagnostic>) {
         let Some(m) = self.module(key) else { return };
         let ix = self.index_of(key);
-        let array_copies = self.array_copies(key, &ix, m);
         let returning_copy = ix.fns.values().any(|f| self.returned_copy(key, f).is_some());
-        if !ix.narrowed && !ix.converting_call && array_copies.is_empty() && !returning_copy {
+        if !ix.narrowed && !ix.converting_call && !returning_copy {
             return;
         }
         let returned_copy = |f: &TypedExpr| match self.resolve(key, f) {
@@ -466,26 +465,21 @@ impl<'a> Pass<'a> {
         };
         let shares = |f: &TypedExpr, i: usize| self.takes_caller_record(key, f, i);
         let seen: HashSet<u32> = out.iter().map(|d| d.span.start).collect();
-        for r in module_copy_writes(&m.statements, &ix.decl, &classify, &anon_fn, &sub, &copy_sub, &shares, &array_copies, &returned_copy) {
+        for r in module_copy_writes(&m.statements, &ix.decl, &classify, &anon_fn, &sub, &copy_sub, &shares, &returned_copy) {
             let RejectReason::WriteToCopy { declared, caller, path } = &r.reason else { continue };
             if seen.contains(&r.span.start) {
                 continue;
             }
             let may = may_hold_wider(caller, declared);
-            let element = path.starts_with("[..]");
             let returned = path.starts_with(crate::anon_safety::RETURNED_COPY);
-            let message = match (may, element) {
-                (true, _) if returned => format!("this write may go to a copy: the function returns a {caller} as its declared `{declared}`, which holds exactly its own fields, so the result is a copy unless the function built it as exactly that type"),
-                (false, _) if returned => format!("this writes to a copy: the function returns a {caller} that it converts to its declared `{declared}` (which holds exactly its own fields), so the write would not reach the {caller}"),
-                (true, true) => format!("this write may go to a copy: the array holds `{declared}` records, so a {caller} stored in it is a copy that holds exactly the `{declared}` fields, and the write would not reach the stored record"),
-                (false, true) => format!("this writes to a copy: a {caller} stored in an array of `{declared}` is converted to a `{declared}` (which holds exactly its own fields), so the write would not reach the {caller}"),
+            let message = match (may, returned) {
+                (true, true) => format!("this write may go to a copy: the function returns a {caller} as its declared `{declared}`, which holds exactly its own fields, so the result is a copy unless the function built it as exactly that type"),
+                (false, true) => format!("this writes to a copy: the function returns a {caller} that it converts to its declared `{declared}` (which holds exactly its own fields), so the write would not reach the {caller}"),
                 (true, false) => format!("this write may go to a copy: the value is a {caller} narrowed to `{declared}`, which holds exactly its own fields, so it is a copy unless the value was built as exactly that type"),
                 (false, false) => format!("this writes to a copy: the value is a {caller} that was converted to a `{declared}` (which holds exactly its own fields), so the write would not reach the original value"),
             };
             let help = if returned {
                 format!("declare the function's return type as `{caller}` so it returns the record itself, or have the function build its own copy of it (`{{ ...value }}`)")
-            } else if element {
-                format!("declare the array with the stored record's type, or make the copy explicit and store that (`val copy: {declared} = ..`)")
             } else {
                 format!("write through the name that was tested (`name[\"field\"] = ..` changes the original), or make the copy explicit with an annotation (`val copy: {declared} = ..`)")
             };
@@ -534,107 +528,6 @@ impl<'a> Pass<'a> {
         }
         let origin = if origins.len() == 1 { origins.remove(0) } else { Type::Union(origins) };
         Some((ret_type.clone(), origin))
-    }
-
-    /// The array slots that are handed a converted copy of a record wider than their element type
-    /// (`names.push(user)` into a `Named[]`, `names[0] = user`, `[user]` annotated `Named[]`), with the
-    /// declared element type and the type the stored records came from. When the slot also receives records
-    /// that are not converted the origin includes the inline element type, which makes a write through
-    /// an element a warning instead of an error.
-    fn array_copies(&self, key: &str, ix: &ModIndex<'a>, m: &'a TypedModule) -> HashMap<usize, (Type, Type)> {
-        #[derive(Default)]
-        struct Stores {
-            copies: Vec<Type>,
-            exact: bool,
-        }
-        let mut stores: HashMap<usize, Stores> = HashMap::new();
-        let mut literal_arrays: HashSet<usize> = HashSet::new();
-        let mut record = |arr: &TypedExpr, value: &TypedExpr| {
-            let TypedExpr::LocalGet { slot, .. } = strip_coerce(arr) else { return };
-            let Some(Type::Array(elem)) = ix.decl.get(slot) else { return };
-            let inner = strip_coerce(value);
-            let entry = stores.entry(*slot).or_default();
-            if self.is_fresh_result(key, inner, 0) {
-                entry.exact = true;
-                return;
-            }
-            let origin = match inner {
-                TypedExpr::LocalGet { slot, .. } => ix.decl.get(slot).cloned().unwrap_or_else(|| inner.ty()),
-                _ => inner.ty(),
-            };
-            if origin.contains_type_var() || !conversion_copies(&origin, elem) {
-                entry.exact = true;
-            } else if !entry.copies.contains(&origin) {
-                entry.copies.push(origin);
-            }
-        };
-        for s in &m.statements {
-            self.store_stmt(s, &mut record, &mut literal_arrays);
-            match s {
-                TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => self.store_visit(key, value, &mut record, &mut literal_arrays),
-                TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => self.store_visit(key, value, &mut record, &mut literal_arrays),
-                TypedStmt::Expr(e) => self.store_visit(key, e, &mut record, &mut literal_arrays),
-                _ => {}
-            }
-        }
-        // An array that does not start as a literal of this module (a parameter, a call result) may already hold
-        // records that were not converted.
-        for (slot, st) in stores.iter_mut() {
-            if !literal_arrays.contains(slot) {
-                st.exact = true;
-            }
-        }
-        stores
-            .into_iter()
-            .filter(|(_, st)| !st.copies.is_empty())
-            .filter_map(|(slot, st)| {
-                let declared = ix.decl.get(&slot)?.clone();
-                let Type::Array(elem) = &declared else { return None };
-                let mut origins = st.copies;
-                if st.exact {
-                    let Type::Object { fields, .. } = unfolded(elem) else { return None };
-                    origins.push(Type::object_sealing(fields));
-                }
-                let origin = if origins.len() == 1 { origins.remove(0) } else { Type::Union(origins) };
-                Some((slot, ((**elem).clone(), origin)))
-            })
-            .collect()
-    }
-
-    fn store_visit(&self, key: &str, e: &TypedExpr, record: &mut dyn FnMut(&TypedExpr, &TypedExpr), literals: &mut HashSet<usize>) {
-        match e {
-            TypedExpr::Call { func, args, .. } => {
-                if let Res::Std(path, name) = self.resolve(key, func) {
-                    if path == "std/array" {
-                        match (name.as_str(), args.as_slice()) {
-                            ("push", [arr, v]) => record(arr, v),
-                            ("set", [arr, _, v]) => record(arr, v),
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            TypedExpr::IndexSet { object, value, .. } if matches!(object.ty(), Type::Array(_)) => record(object, value),
-            TypedExpr::Block { stmts, .. } => {
-                for s in stmts {
-                    self.store_stmt(s, record, literals);
-                }
-            }
-            _ => {}
-        }
-        for_each_child(e, &mut |c| self.store_visit(key, c, record, literals));
-    }
-
-    fn store_stmt(&self, s: &TypedStmt, record: &mut dyn FnMut(&TypedExpr, &TypedExpr), literals: &mut HashSet<usize>) {
-        if let TypedStmt::Val { slot, value, ty, .. } | TypedStmt::Var { slot, value, ty, .. } = s {
-            if let TypedExpr::MakeArray { elements, .. } = strip_coerce(value) {
-                literals.insert(*slot);
-                let slot_get = TypedExpr::LocalGet { slot: *slot, ty: ty.clone(), span: value.span() };
-                for el in elements {
-                    record(&slot_get, el);
-                }
-            }
-        }
     }
 
     /// An argument that the call converts to a copy of the caller's record, handed to a function that

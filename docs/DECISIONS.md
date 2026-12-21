@@ -734,10 +734,7 @@ a field read through a union argument 4.6 s to 0.8 s; a direct call with a write
 - A parameter of a named record type that a wider record is converted to is a copy, so a write through it is lost.
   `container_safety` refuses the call (`rename(user)` above, spec §5.9.1) from the lowering's own conversion plan
   (`lower::conv`), not from a second table of layouts; a callee whose parameter is an inline record shares the record
-  and is never refused. A record stored in an array of a narrower named record is the same kind of copy:
-  `container_safety` collects the array slots that are handed one (`push`, `set`, an index assignment, an annotated
-  literal) and refuses a write to their elements, or warns when the array also holds records that were not converted
-  (#1042). A declared inline record return that hands back a module value or a call result is bound to that value's
+  and is never refused. A record stored in an array declared with a narrower named element type is an explicit copy, as in `val v: Named = user`; it is accepted without a diagnostic (#1042, by design). A declared inline record return that hands back a module value or a call result is bound to that value's
   type, like a return of a parameter (`param_use`, `BoundReturn::shared`), when the type is known from the declarations
   before the block is checked and the function does not build its result (#1044); every other converted record return
   is a copy, and a write to its result is refused. A call through an unknown function value, and an `AnyVal` narrowed to the record (a warning),

@@ -978,12 +978,11 @@ over an inline record array parameter has the join of the seed and the caller's 
 the result is the caller's own record when it is an element, and the fresh seed otherwise. (`scan` with such a seed does the same for each
 accumulator it returns.)
 
-The same holds where a record is stored rather than passed. A record put into an array whose element type is a
-narrower named record (`names.push(user)`, `names[0] = user`, `[user]` annotated `Named[]`) is stored as a converted
-copy, so a write to an element (`names[0]["name"] = ..`, through a local bound to the element, a callback such as
-`names.for(n => ..)`, or a function that writes the elements of its parameter) is the same compile error. When the
-array also receives records that need no conversion, the write is a warning. Reading the elements, and writing to
-arrays that hold only records built for them, is unaffected.
+A record stored in an array declared with a narrower named element type is an explicit copy, like `val v: Named = user`:
+the declared type says the element holds exactly the `Named` fields. After `val names: Named[] = []`,
+`names.push(user)` and `names[0]["name"] = "Z"`, `names` prints `[{"name": "Z"}]` and `user` is unchanged. This is by
+design and is not an error or a warning; to write through the original, keep a reference to it (`user["name"] = "Z"`)
+or declare the array with the wider type (`User[]`).
 
 A function whose declared return type is an inline record type that hands back a module value or the result of
 another function (`(): { "balance": Int32 } => g`, with `g: Acc`) returns the value's own record: the function's type is
@@ -1798,7 +1797,7 @@ Narrowing is invalidated on the first assignment to a `var` whose narrowed type 
 
 A structural `is` test on a value whose type has exactly one record member that can match (`user is Named`, with `User = { "name": String | Null }` and `Named = { "name": String }`; the value may be a `User`, a `User | Int32`, a union with `Error` or `Null`, or any record whose field types the test tightens) keeps the value as that **same record**. It is not converted, so writes through the narrowed name change the real record, and every field the test tightens gets a place fact (`user["name"]` is `String`). Reads of such a field come straight from the stored record, and a write `user["name"] = "Bob"` changes it. A fact ends like an index-place fact (and, like a null-test fact, survives a read-only library call; a fact from an assignment ends at any call): by a reassignment, by a write through another name whose value may not fit the fact's type (a write of `null` or of a differently typed value; a write to another field leaves it), by a function-literal boundary, and by a call, except a call to a library function that only reads its arguments (`print`, `length`, string and number functions) and is not replaced by a mock. A use of the whole value (`greet(user)`, `val n: Named = user`) converts it as for any value, and is accepted only while every fact still holds; when one was dropped, the error names the write or call that dropped it. Sum types with a discriminator, exact members, maps, and fields whose type is itself a sum get no facts and narrow as before. A map narrowed by `is Named` is read and written as the map.
 
-When the tested value is a boxed union or an `AnyVal`, a binding `val v = user` inside the arm keeps the boxed value with the narrowed type whenever `v` is written in its block, so the write changes the real record; a `v` that is only read is an ordinary projection. A record put into a union whose named member it fits is stored as the caller's own record, wherever it flows in (an argument, `push`, a field, an array element, a return), so narrowing to that member shares it. (Assigning into an element of a union array, `a[0] = user`, and the nodes of a sum type such as `A | B` with tagged variants are converted copies; writing to one is the compile error of §5.9.1.) Any other use that would write to a converted copy of the narrowed value is the compile error of §5.9.1.
+When the tested value is a boxed union or an `AnyVal`, a binding `val v = user` inside the arm keeps the boxed value with the narrowed type whenever `v` is written in its block, so the write changes the real record; a `v` that is only read is an ordinary projection. A record put into a union whose named member it fits is stored as the caller's own record, wherever it flows in (an argument, `push`, a field, an array element, a return), so narrowing to that member shares it. (Assigning into an element of a union array, `a[0] = user`, stores an explicit copy as for any declared array element type; the nodes of a sum type such as `A | B` with tagged variants are converted copies, and writing to one through a call is the compile error of §5.9.1.) Any other use that would write to a converted copy of the narrowed value is the compile error of §5.9.1.
 
 ```txt
 val user: User | Int32 = { "name": "Al" }
