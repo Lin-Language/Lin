@@ -200,20 +200,6 @@ impl Checker {
         boxed.then_some(info.slot)
     }
 
-    /// A record that flows into a boxed union it is not a member of is converted to the record member
-    /// it fits (`crate::compat::boxed_record_member`).
-    pub(crate) fn as_union_member(&self, typed: TypedExpr, expected: &Type) -> TypedExpr {
-        let t = typed.ty();
-        let member = crate::compat::boxed_record_member(&self.resolved(&t), &self.resolved(expected), &|v, m| self.types_compatible(v, m));
-        match member {
-            Some(m) => {
-                let span = typed.span();
-                TypedExpr::Coerce { expr: Box::new(typed), from: t, to: m, span }
-            }
-            None => typed,
-        }
-    }
-
     /// `val v = name` where `name` is a record narrowing of a boxed value (an `AnyVal` or a union) and
     /// `v` is written in its block: `v` becomes a second name for the stored value, narrowed like `name`,
     /// so a write through `v` changes the real record whatever layout the box holds.

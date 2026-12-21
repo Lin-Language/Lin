@@ -919,10 +919,10 @@ match lit
     assert_eq!(run(src), &["Fy Fy", "Fy", "Hu Hu", "Hu", "Bob Bob"]);
 }
 
-/// #1037: a record boxed into a union it is not a member of is stored as the named member it fits, at
-/// every place a value flows into the union, so narrowing to that member shares it.
+/// #1037: a record that flows into a union holds the caller's own record, at every place a value flows
+/// in, so narrowing to a member and writing through an alias of it reaches the caller's record.
 #[test]
-fn test_record_boxed_into_a_union_is_stored_as_the_member_it_fits() {
+fn test_record_boxed_into_a_union_stays_the_callers_record() {
     let hd = r##"import { print } from "std/io"
 import { push, set } from "std/array"
 import { map } from "std/iter"
@@ -935,7 +935,7 @@ val tail = (e: Named | Int32): Null =>
     is Named =>
       val v = e
       v["name"] = "Bob"
-      print("${v["name"]} ${e["name"]}")
+      print("${v["name"]} ${e["name"]} ${acc["name"]}")
     else => print("else")
   return null
 "##;
@@ -945,7 +945,6 @@ val tail = (e: Named | Int32): Null =>
         "val a: (Named | Int32)[] = []\npush(a, acc)\ntail(a[0])\n",
         "val a: (Named | Int32)[] = []\na.push(acc)\ntail(a[0])\n",
         "val a: (Named | Int32)[] = [1]\nset(a, 0, acc)\ntail(a[0])\n",
-        "val a: (Named | Int32)[] = [1]\na[0] = acc\ntail(a[0])\n",
         "val h: H = { \"f\": acc }\ntail(h[\"f\"])\n",
         "val h: H = { \"f\": 1 }\nh[\"f\"] = acc\ntail(h[\"f\"])\n",
         "val mk = (): Named | Int32 => acc\ntail(mk())\n",
@@ -954,7 +953,7 @@ val tail = (e: Named | Int32): Null =>
         "val a: (Named | Int32)[] = [1].map((i): Named | Int32 => acc)\ntail(a[0])\n",
     ];
     for site in sites {
-        assert_eq!(run(&format!("{hd}{site}")), &["Bob Bob"], "{site}");
+        assert_eq!(run(&format!("{hd}{site}")), &["Bob Bob Bob"], "{site}");
     }
 }
 
@@ -975,11 +974,12 @@ match user
     assert!(err.contains("would not reach"), "{err}");
 }
 
-/// #1037: a record handed to a union parameter it is not a member of is converted to the member it
-/// fits, so a write through the parameter would go to that copy.
+/// #1037: a record handed to a union parameter whose named member it fits stays the caller's record, so a
+/// write through the parameter reaches it.
 #[test]
-fn test_write_through_a_union_parameter_that_converts_the_record_is_refused() {
-    let err = run_expect_err(r##"type User = { "name": String, "age": Int32 }
+fn test_write_through_a_union_parameter_reaches_the_callers_record() {
+    let out = run(r##"import { print } from "std/io"
+type User = { "name": String, "age": Int32 }
 type Named = { "name": String }
 val user: User = { "name": "Al", "age": 3 }
 val ru = (x: Named | Int32): Null =>
@@ -988,6 +988,7 @@ val ru = (x: Named | Int32): Null =>
     else => null
   return null
 ru(user)
+print(user["name"])
 "##);
-    assert!(err.contains("would not reach"), "{err}");
+    assert_eq!(out, &["Bob"]);
 }

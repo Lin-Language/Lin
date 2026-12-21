@@ -306,7 +306,6 @@ impl Checker {
             self.check_expr_node(expr, expected)
         };
         let typed = self.coerce_literal_dynamic_parts(r?, expected);
-        let typed = self.as_union_member(typed, expected);
         if !crate::compat::mentions_anyval_or_typevar(expected, Some(&self.env)) {
             return self.adopt_joined_type(typed, expected);
         }

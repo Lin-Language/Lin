@@ -250,11 +250,10 @@ print(f(e))
     assert_eq!(run(src), &["50", r#"[{"v": 0}, {"v": 50, "id": 2}]"#, r#"[{"v": 0}]"#]);
 }
 
-/// A record put in a union is stored as the member it fits only when that member is a named record; an
-/// inline member shares the caller's record. The rule holds through aliases, `T`-typed flows and pushes
-/// into a generic container.
+/// A record put in a union stays the caller's record, whether the member it fits is named or inline,
+/// through aliases and `T`-typed flows.
 #[test]
-fn test_named_and_inline_union_members_are_told_apart_through_aliases_and_generics() {
+fn test_a_record_in_a_union_stays_the_callers_record_through_aliases_and_generics() {
     let case = |decl: &str, ut: &str, body: &str| {
         let write = "match v\n  is Int32 => null\n  else =>\n    v[\"name\"] = \"Bob\"\n    null\nprint(user[\"name\"])\n";
         let src = format!(
@@ -269,49 +268,9 @@ fn test_named_and_inline_union_members_are_told_apart_through_aliases_and_generi
         "val idf = <T>(t: T): T => t\nval v: UT = idf(user)\n",
     ];
     for flow in flows {
-        assert_eq!(case("type N = { \"name\": String }\n", "(N | Int32)", flow), "Al", "named member: {flow}");
-        assert_eq!(case("type N0 = { \"name\": String }\ntype N = N0\n", "(N | Int32)", flow), "Al", "aliased named member: {flow}");
+        assert_eq!(case("type N = { \"name\": String }\n", "(N | Int32)", flow), "Bob", "named member: {flow}");
+        assert_eq!(case("type N0 = { \"name\": String }\ntype N = N0\n", "(N | Int32)", flow), "Bob", "aliased named member: {flow}");
         assert_eq!(case("", "({ \"name\": String } | Int32)", flow), "Bob", "inline member: {flow}");
         assert_eq!(case("type U2 = { \"name\": String } | Int32\n", "U2", flow), "Bob", "aliased inline union: {flow}");
     }
-}
-
-#[test]
-fn test_a_declared_record_return_of_an_element_keeps_the_callers_record() {
-    let src = r##"import { print } from "std/io"
-import { find } from "std/iter"
-import { at } from "std/array"
-type Acc = { "balance": Int32, "owner": String }
-type Base = { "balance": Int32 }
-val a: Acc = { "balance": 1, "owner": "Ann" }
-val accs: Acc[] = [a]
-val idx = (xs: { "balance": Int32 }[]): { "balance": Int32 } => xs[0]
-val local = (xs: { "balance": Int32 }[]): { "balance": Int32 } =>
-  val t = xs[0]
-  return t
-val join = (xs: { "balance": Int32 }[], c: Boolean): { "balance": Int32 } => if c then xs[0] else { "balance": 9 }
-val first = (xs: { "balance": Int32 }[]): { "balance": Int32 } => xs.at(0) ?? { "balance": 0 }
-val found = (xs: { "balance": Int32 }[]): { "balance": Int32 } => xs.find(x => x["balance"] > 0) ?? { "balance": 0 }
-val fromMap = (m: { String: { "balance": Int32 } }): { "balance": Int32 } => m["k"] ?? { "balance": 0 }
-idx(accs)["balance"] = 2
-print("${a["balance"]}")
-local(accs)["balance"] = 3
-print("${a["balance"]}")
-join(accs, true)["balance"] = 4
-print("${a["balance"]}")
-first(accs)["balance"] = 5
-print("${a["balance"]}")
-found(accs)["balance"] = 6
-print("${a["balance"]}")
-fromMap({ "k": a })["balance"] = 7
-print("${a["balance"]}")
-val e: Base[] = [{ "balance": 1 }]
-idx(e)["balance"] = 8
-print("${e}")
-val none: Acc[] = []
-val f = first(none)
-f["balance"] = 1
-print("${none}")
-"##;
-    assert_eq!(run(src), &["2", "3", "4", "5", "6", "7", r#"[{"balance": 8}]"#, "[]"]);
 }

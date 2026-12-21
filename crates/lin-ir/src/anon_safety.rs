@@ -181,9 +181,6 @@ fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
         (Type::Map { .. }, Type::Object { fields, .. }) => return !fields.is_empty(),
         _ => {}
     }
-    if let Some(member) = crate::lower::boxed_member(&f, &unfolded(to)) {
-        return conversion_copies_at(&f, &member, depth + 1);
-    }
     if !(matches!(&t, Type::Object { fields, .. } if !fields.is_empty()) || Type::sum_type_eligible(&t)) {
         return false;
     }
