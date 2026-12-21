@@ -437,9 +437,14 @@ impl<'a> Pass<'a> {
         let Some(m) = self.module(key) else { return };
         let ix = self.index_of(key);
         let array_copies = self.array_copies(key, &ix, m);
-        if !ix.narrowed && !ix.converting_call && array_copies.is_empty() {
+        let returning_copy = ix.fns.values().any(|f| self.returned_copy(key, f).is_some());
+        if !ix.narrowed && !ix.converting_call && array_copies.is_empty() && !returning_copy {
             return;
         }
+        let returned_copy = |f: &TypedExpr| match self.resolve(key, f) {
+            Res::Def { func, module, .. } => self.returned_copy(&module, func),
+            _ => None,
+        };
         let classify = |f: &TypedExpr| self.classify(key, f);
         let anon_fn = |f: &TypedExpr| match self.resolve(key, f) {
             Res::Def { func, .. } => Some(self.shared_fn(func)),
@@ -452,26 +457,85 @@ impl<'a> Pass<'a> {
         };
         let shares = |f: &TypedExpr, i: usize| self.takes_caller_record(key, f, i);
         let seen: HashSet<u32> = out.iter().map(|d| d.span.start).collect();
-        for r in module_copy_writes(&m.statements, &ix.decl, &classify, &anon_fn, &sub, &copy_sub, &shares, &array_copies) {
+        for r in module_copy_writes(&m.statements, &ix.decl, &classify, &anon_fn, &sub, &copy_sub, &shares, &array_copies, &returned_copy) {
             let RejectReason::WriteToCopy { declared, caller, path } = &r.reason else { continue };
             if seen.contains(&r.span.start) {
                 continue;
             }
             let may = may_hold_wider(caller, declared);
             let element = path.starts_with("[..]");
+            let returned = path.starts_with(crate::anon_safety::RETURNED_COPY);
             let message = match (may, element) {
+                (true, _) if returned => format!("this write may go to a copy: the function returns a {caller} as its declared `{declared}`, which holds exactly its own fields, so the result is a copy unless the function built it as exactly that type"),
+                (false, _) if returned => format!("this writes to a copy: the function returns a {caller} that it converts to its declared `{declared}` (which holds exactly its own fields), so the write would not reach the {caller}"),
                 (true, true) => format!("this write may go to a copy: the array holds `{declared}` records, so a {caller} stored in it is a copy that holds exactly the `{declared}` fields, and the write would not reach the stored record"),
                 (false, true) => format!("this writes to a copy: a {caller} stored in an array of `{declared}` is converted to a `{declared}` (which holds exactly its own fields), so the write would not reach the {caller}"),
                 (true, false) => format!("this write may go to a copy: the value is a {caller} narrowed to `{declared}`, which holds exactly its own fields, so it is a copy unless the value was built as exactly that type"),
                 (false, false) => format!("this writes to a copy: the value is a {caller} that was converted to a `{declared}` (which holds exactly its own fields), so the write would not reach the original value"),
             };
-            let help = if element {
+            let help = if returned {
+                format!("declare the function's return type as `{caller}` so it returns the record itself, or have the function build its own copy of it (`{{ ...value }}`)")
+            } else if element {
                 format!("declare the array with the stored record's type, or make the copy explicit and store that (`val copy: {declared} = ..`)")
             } else {
                 format!("write through the name that was tested (`name[\"field\"] = ..` changes the original), or make the copy explicit with an annotation (`val copy: {declared} = ..`)")
             };
             out.push(lost_write(r.span, may, message).with_help(help));
         }
+    }
+
+    /// The declared record return type of `def` and the type of the record it hands back converted to it,
+    /// when the function returns a record it did not build (a module value, a field or element, a call
+    /// result) as a record with fewer fields: each caller then gets a copy. A returned parameter is the
+    /// caller's own argument and is judged at the call. When only some returns are such records the
+    /// origin includes the inline return type, so a write through the result is a warning.
+    fn returned_copy(&self, key: &str, def: &TypedExpr) -> Option<(Type, Type)> {
+        let TypedExpr::Function { params, body, ret_type, .. } = def else { return None };
+        if !matches!(unfolded(ret_type), Type::Object { .. }) {
+            return None;
+        }
+        let outer: HashSet<usize> = self
+            .module(key)
+            .map(|m| {
+                m.statements
+                    .iter()
+                    .flat_map(|s| match s {
+                        TypedStmt::Val { slot, .. } | TypedStmt::Var { slot, .. } => vec![*slot],
+                        TypedStmt::Import { bindings, .. } => bindings.iter().map(|b| b.slot).collect(),
+                        _ => Vec::new(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut origins: Vec<Type> = Vec::new();
+        let mut exact = false;
+        let mut judge = |leaf: &TypedExpr| {
+            let inner = strip_coerce(leaf);
+            let is_param = |slot: usize| params.iter().any(|p| p.slot == slot);
+            let shared = match inner {
+                TypedExpr::LocalGet { slot, .. } => outer.contains(slot) && !is_param(*slot),
+                TypedExpr::FieldGet { .. } | TypedExpr::Index { .. } => root_slot(inner).is_some_and(|r| outer.contains(&r) || is_param(r)),
+                TypedExpr::Call { func, .. } => matches!(self.resolve(key, func), Res::Def { .. }) && !self.is_fresh_result(key, inner, 0),
+                _ => false,
+            };
+            let origin = inner.ty();
+            if !shared || origin.contains_type_var() || !matches!(unfolded(&origin), Type::Object { .. }) || !conversion_copies(&origin, ret_type) {
+                exact = true;
+            } else if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        };
+        leaves_of(body, &mut judge);
+        returns_of(body, &mut |r| leaves_of(r, &mut judge));
+        if origins.is_empty() {
+            return None;
+        }
+        if exact {
+            let Type::Object { fields, .. } = unfolded(ret_type) else { return None };
+            origins.push(Type::object_sealing(fields));
+        }
+        let origin = if origins.len() == 1 { origins.remove(0) } else { Type::Union(origins) };
+        Some((ret_type.clone(), origin))
     }
 
     /// The array slots that are handed a converted copy of a record wider than their element type
@@ -1047,6 +1111,29 @@ fn tail_of(e: &TypedExpr) -> &TypedExpr {
     match e {
         TypedExpr::Block { expr, .. } => tail_of(expr),
         other => other,
+    }
+}
+
+/// The slot a chain of field and element reads starts from.
+fn root_slot(e: &TypedExpr) -> Option<usize> {
+    match strip_coerce(e) {
+        TypedExpr::LocalGet { slot, .. } => Some(*slot),
+        TypedExpr::FieldGet { object, .. } | TypedExpr::Index { object, .. } => root_slot(object),
+        _ => None,
+    }
+}
+
+/// The values an expression may evaluate to, through blocks, `if` and `match`.
+fn leaves_of<'e>(e: &'e TypedExpr, f: &mut dyn FnMut(&'e TypedExpr)) {
+    match strip_coerce(e) {
+        TypedExpr::Block { expr, .. } => leaves_of(expr, f),
+        TypedExpr::If { then_br, else_br, .. } => {
+            leaves_of(then_br, f);
+            leaves_of(else_br, f);
+        }
+        TypedExpr::Match { arms, .. } => arms.iter().for_each(|a| leaves_of(&a.body, f)),
+        TypedExpr::Return { .. } => {}
+        _ => f(e),
     }
 }
 

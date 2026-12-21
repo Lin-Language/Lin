@@ -407,3 +407,32 @@ fn test_the_remedies_for_a_sum_parameter_keep_the_write() {
     );
     assert_eq!(run(&src), &["2", r#"{"k": "a", "v": 3}"#]);
 }
+
+#[test]
+fn test_a_write_to_a_copy_returned_by_a_function_is_refused() {
+    let wide = "type Acc = { \"balance\": Int32, \"owner\": String }\ntype Base = { \"balance\": Int32 }\nval g = { \"balance\": 1, \"owner\": \"Ann\" }\n";
+    let refused_src = |body: &str| {
+        let (ok, text) = check(&format!("{HDR}{wide}{body}"));
+        assert!(!ok && text.contains("the function returns a") && text.contains("would not reach"), "expected a refusal for:\n{body}\ngot: {text}");
+    };
+    refused_src("val f = (): { \"balance\": Int32 } => g\nval r = f()\nr[\"balance\"] = 5\n");
+    refused_src("val f = (): Base => g\nval r = f()\nr[\"balance\"] = 5\n");
+    refused_src("val holder = { \"acc\": g }\nval f = (): Base => holder[\"acc\"]\nf()[\"balance\"] = 5\n");
+    refused_src("val f = (p: { \"acc\": Acc }): Base => p[\"acc\"]\nval r = f({ \"acc\": g })\nr[\"balance\"] = 5\n");
+}
+
+#[test]
+fn test_a_returned_record_that_the_function_builds_is_written_freely() {
+    let wide = "type Acc = { \"balance\": Int32, \"owner\": String }\ntype Base = { \"balance\": Int32 }\nval g: Acc = { \"balance\": 1, \"owner\": \"Ann\" }\n";
+    for body in [
+        "val f = (): Base => { \"balance\": 2 }\nval r = f()\nr[\"balance\"] = 5\n",
+        "val f = (): Base =>\n  val tmp = { \"balance\": 2, \"owner\": \"x\" }\n  return tmp\nval r = f()\nr[\"balance\"] = 5\n",
+        "val f = (): Base => { ...g }\nval r = f()\nr[\"balance\"] = 5\n",
+        "val mk = (): Acc => { \"balance\": 3, \"owner\": \"y\" }\nval f = (): Base => mk()\nval r = f()\nr[\"balance\"] = 5\n",
+        "val f = (): Acc => g\nval r = f()\nr[\"balance\"] = 5\n",
+        "val f = (): Base => g\nprint(f()[\"balance\"])\n",
+    ] {
+        let (ok, text) = check(&format!("{HDR}{wide}{body}"));
+        assert!(ok && !text.contains("arning"), "expected no error and no warning for:\n{body}\ngot: {text}");
+    }
+}
