@@ -195,6 +195,12 @@ fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
 /// A record narrowed out of a boxed value of type `f` to `t`: a copy unless the box can only hold `t`'s
 /// own layout. A box holds a record in the layout of one of its members, so `t` is shared when it is
 /// the only member a record of that shape can have been boxed as.
+/// Whether a value of type `origin` may be a wider record than `declared`: an `AnyVal`, or a union with a
+/// member of exactly `declared`'s fields, which holds whatever record was put into it.
+pub fn may_hold_wider(origin: &Type, declared: &Type) -> bool {
+    origin.is_any_val() || matches!(origin, Type::Union(ms) if ms.iter().map(unfolded).any(|m| matches!(m, Type::Object { .. }) && same_shape(&m, &unfolded(declared))))
+}
+
 fn leaves_box_as_copy(f: &Type, t: &Type) -> bool {
     if f.is_any_val() || Type::sum_type_eligible(f) {
         return true;
@@ -203,7 +209,7 @@ fn leaves_box_as_copy(f: &Type, t: &Type) -> bool {
     let Type::Object { fields: tf, .. } = t else { return false };
     ms.iter().map(unfolded).any(|m| match &m {
         // An inline record member holds the caller's own record, which may be wider.
-        Type::Object { name: None, .. } if same_shape(&m, t) => true,
+        Type::Object { .. } if same_shape(&m, t) => true,
         Type::Object { fields: mf, .. } => !same_shape(&m, t) && tf.keys().all(|k| mf.contains_key(k)),
         Type::Map { .. } => true,
         m => m.is_any_val(),

@@ -15,7 +15,7 @@
 //!
 //! A fresh array literal is never aliased and is always accepted.
 
-use crate::anon_safety::{container_pair, conversion_copies, judge, judge_copy, judge_layout, module_copy_writes, record_is_exact, set_decls, view_is_exact, Callee, CopyUse, Reject, RejectReason, Verdict};
+use crate::anon_safety::{may_hold_wider, container_pair, conversion_copies, judge, judge_copy, judge_layout, module_copy_writes, record_is_exact, set_decls, view_is_exact, Callee, CopyUse, Reject, RejectReason, Verdict};
 use lin_check::typed_ir::{TypedExpr, TypedModule, TypedParam, TypedStmt, TypedStringPart};
 use lin_check::types::Type;
 use lin_common::Diagnostic;
@@ -456,9 +456,9 @@ impl<'a> Pass<'a> {
             if seen.contains(&r.span.start) {
                 continue;
             }
-            let may = caller.is_any_val();
+            let may = may_hold_wider(caller, declared);
             let message = if may {
-                format!("this write may go to a copy: the value is an AnyVal narrowed to `{declared}`, which holds exactly its own fields, so it is a copy unless the value was built as exactly that type")
+                format!("this write may go to a copy: the value is a {caller} narrowed to `{declared}`, which holds exactly its own fields, so it is a copy unless the value was built as exactly that type")
             } else {
                 format!("this writes to a copy: the value is a {caller} that was converted to a `{declared}` (which holds exactly its own fields), so the write would not reach the original value")
             };
@@ -558,7 +558,7 @@ impl<'a> Pass<'a> {
             let (w, h) = (from, &declared);
             let name = self.callee_name(key, inner);
             let RejectReason::WriteToCopy { path, .. } = &wr.reason else { continue };
-            let may = w.is_any_val();
+            let may = may_hold_wider(&w, &h);
             out.push(
                 lost_write(
                     inner.span(),
@@ -626,9 +626,9 @@ impl<'a> Pass<'a> {
             TypedExpr::LocalGet { slot, .. } => ix.names.get(slot).cloned().unwrap_or_else(|| "value".to_string()),
             _ => "value".to_string(),
         };
-        let may = origin.is_any_val();
+        let may = may_hold_wider(&origin, &declared);
         let message = if may {
-            format!("{who} is an AnyVal, and {callee} takes a `{declared}`, which holds exactly its own fields, so the call may pass a copy of {who}; {callee} writes `{pname}{path}`, and that write may not reach {who}")
+            format!("{who} is a {origin}, and {callee} takes a `{declared}`, which holds exactly its own fields, so the call may pass a copy of {who}; {callee} writes `{pname}{path}`, and that write may not reach {who}")
         } else {
             format!("{who} is a {origin}, but {callee} takes a `{declared}`, which holds exactly its own fields, so the call passes a copy of {who}; {callee} writes `{pname}{path}`, and that write would not reach {who}")
         };
