@@ -449,6 +449,38 @@ bounds checks, so an out-of-bounds read faults with the same index. `lin-ir/src/
 `LIN_NO_SCAN_UNROLL=1`. dijkstra (typed graph) min over 8 layout shifts 857 -> 763 ms (-11%); no other benchmark's
 binary changed. Unroll factors 2/8/16 measured no better than 4.
 
+**Position of the minimum or maximum.** A loop over a flat integer array that does nothing but
+`if a[base + j] R a[best] then best = base + j`, with `R` one of `<`, `<=`, `>`, `>=`, gets a check in front of it
+(`lin-ir/src/arg_extreme.rs`, codegen `arg_extreme.rs`, `LIN_NO_ARGMIN=1`). When at least 16 elements remain and the
+whole range and the starting `best` are in bounds, a search returns the index and the loop state moves to the end, so
+only the loop's exit test runs; otherwise the loop runs unchanged and faults as before. The search takes the extreme
+with 16-element vector operations and then finds its first (`<`, `>`) or last (`<=`, `>=`) occurrence.
+
+Measured (Threadripper 9980X, pinned, interleaved; each build linked with its own runtime):
+
+| | before | after | `LIN_NO_AVX512=1` before / after |
+|---|---:|---:|---:|
+| dijkstra, min / median of 15, ms | 807 / 889 | 170 / 187 | 806 / 883 to 172 / 189 |
+| dijkstra, Rust `-C target-cpu=native` | 744 / 811 | | |
+
+A search of 16 to 64 elements called in a loop is 2 to 6 times faster; 2 to 15 elements are unchanged. No other
+program under `benchmarks/`, RAPTOR included, compiles differently.
+
+Three details are load-bearing for the no-slower-anywhere result:
+- Short ranges stay on the loop: its predicted branches beat a scalar search holding the extreme in a register (8
+  elements: 3.3 ns a call against 5.6).
+- The search is `noinline` and holds the bounds checks, and a searched tail-recursive function is `inlinehint`. With
+  the search inlined into it, or without the hint, the function stopped being inlined into its caller (8 elements: 80
+  to 111 ms).
+- It is emitted into the program's module so it is compiled for the host CPU (a baseline x86-64 build of the same code
+  was only 696 vs 947 ms on dijkstra).
+
+It matches a self-tail-recursive function (not a closure) and the inline loop of `range(a, b).reduce(...)`, with
+either operand and branch order, a counter test of `<`, `<=` or `!=`, and a limit that is a parameter, a global, a
+constant or the array's `length`. It does not match floats (NaN), record arrays, steps other than 1, `.for` or
+`while` loops that update a `var`, `reduce` over the array itself, a body with any call, store or other read, a tail
+loop short and constant enough to be unrolled whole, or `--debug` and `--coverage` builds.
+
 **Rejected.** A trampoline: a heap allocation per call and more call-site machinery.
 
 #### Inline for loops
@@ -825,6 +857,11 @@ timed a second time; each cell is from the pass with the lower min. The median t
 | analytics | 968 | 833 | 2952 | 4220 | 3074 | 2478 | 2299 | 1.16 |
 | csvparse | 1088 | 990 | 1861 | 2889 | 1166 | 1622 | 1220 | 1.10 |
 | hashjoin | 839 | 968 | 1380 | 3694 | 1265 | 933 | 1026 | 0.87 |
+
+Note on `dijkstra`: any advantage Lin now shows there comes from the compiler recognising its search for the nearest
+queue entry and replacing it with a vectorised one (§ 2.4, position of the minimum or maximum). The other languages'
+plain loops do not get this (LLVM vectorises only the comparisons of the Rust port's scan), so it does not reflect
+general speed. The table predates the change.
 
 `pipeline` is listed separately and left out of every mean: Lin fuses it to tens of ms, below the 500 ms floor
 (§ 1.1), so the ratio measures the fusion, not a language speed.

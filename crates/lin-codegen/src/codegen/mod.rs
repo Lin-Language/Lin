@@ -1510,6 +1510,10 @@ impl<'ctx> Codegen<'ctx> {
             if self.unroll_hint.contains(&func.id) {
                 self.add_fn_attrs(llvm_fn, &["alwaysinline"]);
             }
+            // The check in front of a searched loop must not cost the function its place in its callers.
+            if self.arg_extremes.get(&func.id).is_some_and(|v| v.iter().any(|s| matches!(s.site, lin_ir::arg_extreme::Site::Entry { .. }))) {
+                self.add_fn_attrs(llvm_fn, &["inlinehint"]);
+            }
             self.named_fns.insert(name.clone(), llvm_fn);
             // Nothing calls the C entry point, so LLVM may localise a module global that only `main` touches.
             if name == "main" {

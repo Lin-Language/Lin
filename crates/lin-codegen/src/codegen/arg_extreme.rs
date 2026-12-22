@@ -9,11 +9,12 @@ use inkwell::values::{IntValue, VectorValue};
 use inkwell::IntPredicate;
 use lin_ir::arg_extreme::{ArgExtreme, Limit, Source};
 
-/// Elements compared per step; also the length below which the search is a scalar loop.
+/// Elements compared per step. A shorter range is left to the loop itself, whose predicted branches
+/// beat a search there.
 const LANES: u32 = 16;
 
 impl<'ctx> Codegen<'ctx> {
-    /// Emit the bounds check for the loop `spec` and, when it holds, the search. Returns the counter
+    /// Emit the length and bounds checks for the loop `spec` and, when they hold, the search. Returns the counter
     /// and best index to enter the loop with, as i64: the final ones after a search, otherwise `c0`
     /// and `b0`. `source` yields the value of an invariant other than a constant or a global.
     pub(super) fn emit_arg_extreme_guard(
@@ -24,8 +25,6 @@ impl<'ctx> Codegen<'ctx> {
         source: &dyn Fn(&mut Self, &Source) -> BasicValueEnum<'ctx>,
         globals: &mut HashMap<usize, inkwell::values::GlobalValue<'ctx>>,
     ) -> (IntValue<'ctx>, IntValue<'ctx>) {
-        let ptr_ty = self.context.ptr_type(AddressSpace::default());
-        let i8_ty = self.context.i8_type();
         let i64_ty = self.context.i64_type();
         let int_max = i64_ty.const_int(i32::MAX as u64, false);
         let c0 = self.arg_extreme_widen(c0);
@@ -51,16 +50,8 @@ impl<'ctx> Codegen<'ctx> {
 
         let function = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let entry = self.builder.get_insert_block().unwrap();
-        let bounds_b = self.context.append_basic_block(function, "arg_bounds");
         let search_b = self.context.append_basic_block(function, "arg_search");
         let join_b = self.context.append_basic_block(function, "arg_join");
-
-        let header_field = |cg: &mut Self, arr: PointerValue<'ctx>, offset: u64, ty: inkwell::types::BasicTypeEnum<'ctx>| {
-            let p = unsafe { cg.builder.gep(i8_ty, arr, &[i64_ty.const_int(offset, false)], "arg_hdr_p") };
-            let v = cg.builder.load(ty, p, "arg_hdr");
-            cg.tbaa_tag_hdr(v);
-            v
-        };
 
         let array = load(self, &spec.array).into_pointer_value();
         let limit = match &spec.limit {
@@ -68,7 +59,7 @@ impl<'ctx> Codegen<'ctx> {
                 let v = load(self, s).into_int_value();
                 self.arg_extreme_widen(v)
             }
-            Limit::ArrayLength => header_field(self, array, 8, i64_ty.into()).into_int_value(),
+            Limit::ArrayLength => self.arg_extreme_header(array, 8, i64_ty.into()).into_int_value(),
         };
         let base = match &spec.base {
             Some(s) => {
@@ -80,43 +71,49 @@ impl<'ctx> Codegen<'ctx> {
         let end = self.builder.int_add(limit, i64_ty.const_int(spec.inclusive as u64, false), "arg_end");
         let first_idx = self.builder.int_add(base, c0, "arg_first");
         let end_idx = self.builder.int_add(base, end, "arg_end_idx");
+        let remaining = self.builder.int_sub(end, c0, "arg_remaining");
         let checks = [
             self.builder.int_compare(IntPredicate::SLT, c0, end, "arg_nonempty"),
+            self.builder.int_compare(IntPredicate::UGE, remaining, i64_ty.const_int(LANES as u64, false), "arg_long"),
             self.builder.int_compare(IntPredicate::SLE, end, int_max, "arg_end_fits"),
-            self.builder.int_compare(IntPredicate::SGE, first_idx, i64_ty.const_zero(), "arg_first_ok"),
-            self.builder.int_compare(IntPredicate::SLT, first_idx, end_idx, "arg_ordered"),
         ];
         let ok = checks.into_iter().reduce(|a, b| self.builder.and(a, b, "arg_ok")).unwrap();
-        self.builder.conditional_branch(ok, bounds_b, join_b);
-
-        self.builder.position_at_end(bounds_b);
-        let len = header_field(self, array, 8, i64_ty.into()).into_int_value();
-        let len_small = self.builder.int_compare(IntPredicate::ULT, len, int_max, "arg_len_small");
-        let bound = self.builder.select(len_small, len, int_max, "arg_bound").into_int_value();
-        let end_ok = self.builder.int_compare(IntPredicate::SLE, end_idx, bound, "arg_end_ok");
-        let best_ok = self.builder.int_compare(IntPredicate::ULT, b0, bound, "arg_best_ok");
-        let ok = self.builder.and(end_ok, best_ok, "arg_ok");
         self.builder.conditional_branch(ok, search_b, join_b);
 
         self.builder.position_at_end(search_b);
-        let data = header_field(self, array, 24, ptr_ty.into()).into_pointer_value();
         let search = self.arg_extreme_fn(&spec.elem, spec.max, spec.last);
         // A plain call: the search cannot unwind, and `join_b`'s phis name this block.
         let found = self
             .builder
-            .build_call(search, &[data.into(), first_idx.into(), end_idx.into(), b0.into()], "arg_found")
+            .build_call(search, &[array.into(), first_idx.into(), end_idx.into(), b0.into()], "arg_found")
             .unwrap()
             .try_as_basic_value()
             .unwrap_basic()
             .into_int_value();
+        let hit = self.builder.int_compare(IntPredicate::SGE, found, i64_ty.const_zero(), "arg_hit");
+        let counter_hit = self.builder.select(hit, end, c0, "arg_counter_hit").into_int_value();
+        let best_hit = self.builder.select(hit, found, b0, "arg_best_hit").into_int_value();
         self.builder.unconditional_branch(join_b);
 
         self.builder.position_at_end(join_b);
         let counter = self.builder.phi(i64_ty, "arg_counter");
         let best = self.builder.phi(i64_ty, "arg_best");
-        counter.add_incoming(&[(&c0, entry), (&c0, bounds_b), (&end, search_b)]);
-        best.add_incoming(&[(&b0, entry), (&b0, bounds_b), (&found, search_b)]);
+        counter.add_incoming(&[(&c0, entry), (&counter_hit, search_b)]);
+        best.add_incoming(&[(&b0, entry), (&best_hit, search_b)]);
         (counter.as_basic_value().into_int_value(), best.as_basic_value().into_int_value())
+    }
+
+    fn arg_extreme_header(
+        &mut self,
+        array: PointerValue<'ctx>,
+        offset: u64,
+        ty: inkwell::types::BasicTypeEnum<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let offset = self.context.i64_type().const_int(offset, false);
+        let p = unsafe { self.builder.gep(self.context.i8_type(), array, &[offset], "arg_hdr_p") };
+        let v = self.builder.load(ty, p, "arg_hdr");
+        self.tbaa_tag_hdr(v);
+        v
     }
 
     fn arg_extreme_widen(&mut self, v: IntValue<'ctx>) -> IntValue<'ctx> {
@@ -128,9 +125,9 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// `i64 (ptr data, i64 start, i64 end, i64 best)`: the index the loop
-    /// `for j in start..end { if data[j] R data[best] { best = j } }` ends with. `start < end` and
-    /// every index is in bounds.
+    /// `i64 (ptr array, i64 start, i64 end, i64 best)`: the index the loop
+    /// `for j in start..end { if a[j] R a[best] { best = j } }` ends with, or -1 when an index it
+    /// would read is out of bounds. The caller guarantees `end - start >= LANES` (modulo 2^64).
     fn arg_extreme_fn(&mut self, elem: &Type, max: bool, last: bool) -> FunctionValue<'ctx> {
         let int_ty = self.llvm_type(elem).into_int_type();
         let signed = !elem.is_unsigned();
@@ -171,8 +168,9 @@ impl<'ctx> Codegen<'ctx> {
         let vec_ty = int_ty.vec_type(LANES);
         let fn_ty = i64_ty.fn_type(&[ptr_ty.into(), i64_ty.into(), i64_ty.into(), i64_ty.into()], false);
         let f = self.module.add_function(&name, fn_ty, Some(inkwell::module::Linkage::Internal));
-        self.add_fn_attrs(f, &["nounwind"]);
-        let data = f.get_nth_param(0).unwrap().into_pointer_value();
+        // Kept out of line so the loop's function stays as small as it was for the inliner.
+        self.add_fn_attrs(f, &["nounwind", "noinline"]);
+        let array = f.get_nth_param(0).unwrap().into_pointer_value();
         let start = f.get_nth_param(1).unwrap().into_int_value();
         let end = f.get_nth_param(2).unwrap().into_int_value();
         let best = f.get_nth_param(3).unwrap().into_int_value();
@@ -188,9 +186,8 @@ impl<'ctx> Codegen<'ctx> {
 
         let block = |cg: &Self, name: &str| cg.context.append_basic_block(f, name);
         let entry_b = block(self, "entry");
-        let scalar_b = block(self, "scalar");
-        let scalar_done_b = block(self, "scalar_done");
-        let wide_b = block(self, "wide");
+        let search_b = block(self, "search");
+        let out_b = block(self, "out_of_bounds");
         let reduce_b = block(self, "reduce");
         let reduce_body_b = block(self, "reduce_body");
         let reduced_b = block(self, "reduced");
@@ -199,6 +196,24 @@ impl<'ctx> Codegen<'ctx> {
         let next_b = block(self, "next");
         let found_b = block(self, "found");
 
+        self.builder.position_at_end(entry_b);
+        let int_max = i64_ty.const_int(i32::MAX as u64, false);
+        let len = self.arg_extreme_header(array, 8, i64_ty.into()).into_int_value();
+        let len_small = self.builder.int_compare(ULT, len, int_max, "len_small");
+        let bound = self.builder.select(len_small, len, int_max, "bound").into_int_value();
+        let checks = [
+            self.builder.int_compare(SGE, start, i64_ty.const_zero(), "start_ok"),
+            self.builder.int_compare(SLT, start, end, "ordered"),
+            self.builder.int_compare(SLE, end, bound, "end_ok"),
+            self.builder.int_compare(ULT, best, bound, "best_ok"),
+        ];
+        let ok = checks.into_iter().reduce(|a, b| self.builder.and(a, b, "ok")).unwrap();
+        self.builder.conditional_branch(ok, search_b, out_b);
+        self.builder.position_at_end(out_b);
+        self.builder.r#return(Some(&i64_ty.const_all_ones()));
+
+        self.builder.position_at_end(search_b);
+        let data = self.arg_extreme_header(array, 24, ptr_ty.into()).into_pointer_value();
         let elem_ptr = |cg: &Self, i: IntValue<'ctx>| unsafe { cg.builder.in_bounds_gep(int_ty, data, &[i], "p") };
         let load_elem = |cg: &Self, i: IntValue<'ctx>| {
             let v = cg.builder.load(int_ty, elem_ptr(cg, i), "v");
@@ -215,34 +230,9 @@ impl<'ctx> Codegen<'ctx> {
             v.into_vector_value()
         };
         let lanes = i64_ty.const_int(LANES as u64, false);
-        let one = i64_ty.const_int(1, false);
-
-        self.builder.position_at_end(entry_b);
-        let best_value = load_elem(self, best);
-        let n = self.builder.int_sub(end, start, "n");
-        let short = self.builder.int_compare(SLT, n, lanes, "short");
-        self.builder.conditional_branch(short, scalar_b, wide_b);
-
-        self.builder.position_at_end(scalar_b);
-        let j = self.builder.phi(i64_ty, "j");
-        let b = self.builder.phi(i64_ty, "b");
-        let m = self.builder.phi(int_ty, "m");
-        let jv = j.as_basic_value().into_int_value();
-        let v = load_elem(self, jv);
-        let take = self.builder.int_compare(beats, v, m.as_basic_value().into_int_value(), "take");
-        let b_next = self.builder.select(take, jv, b.as_basic_value().into_int_value(), "b_next").into_int_value();
-        let m_next = self.builder.select(take, v, m.as_basic_value().into_int_value(), "m_next").into_int_value();
-        let j_next = self.builder.int_add(jv, one, "j_next");
-        j.add_incoming(&[(&start, entry_b), (&j_next, scalar_b)]);
-        b.add_incoming(&[(&best, entry_b), (&b_next, scalar_b)]);
-        m.add_incoming(&[(&best_value, entry_b), (&m_next, scalar_b)]);
-        let more = self.builder.int_compare(SLT, j_next, end, "more");
-        self.builder.conditional_branch(more, scalar_b, scalar_done_b);
-        self.builder.position_at_end(scalar_done_b);
-        self.builder.r#return(Some(&b_next));
 
         // The extreme of the range. The last block overlaps the one before it, so there is no tail.
-        self.builder.position_at_end(wide_b);
+        let best_value = load_elem(self, best);
         let last_block = self.builder.int_sub(end, lanes, "last_block");
         let head = load_vec(self, start);
         let second = self.builder.int_add(start, lanes, "second");
@@ -261,8 +251,8 @@ impl<'ctx> Codegen<'ctx> {
             .try_as_basic_value()
             .unwrap_basic();
         let j_next = self.builder.int_add(jv, lanes, "j_next");
-        j.add_incoming(&[(&second, wide_b), (&j_next, reduce_body_b)]);
-        acc.add_incoming(&[(&head, wide_b), (&acc_next, reduce_body_b)]);
+        j.add_incoming(&[(&second, search_b), (&j_next, reduce_body_b)]);
+        acc.add_incoming(&[(&head, search_b), (&acc_next, reduce_body_b)]);
         self.builder.unconditional_branch(reduce_b);
         self.builder.position_at_end(reduced_b);
         let chunk = load_vec(self, last_block);
