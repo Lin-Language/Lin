@@ -5588,3 +5588,37 @@ print(toString(range(0, n).map(grow)))
         ]
     );
 }
+
+#[test]
+fn test_scalar_map_writes_its_preallocated_result_in_place() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map } from "std/iter"
+import { push, set } from "std/array"
+import { async, await } from "std/async"
+val double = (xs: Int32[]): Int32[] => xs.map(x => x * 2)
+var grows: Int32[] = [1, 2, 3]
+val grow = (x: Int32): Int32 =>
+  push(grows, x + 10)
+  return x * 2
+var edits: Int32[] = [1, 2, 3]
+val edit = (x: Int32): Int32 =>
+  set(edits, 2, x + 40)
+  return x
+val fault = (n: Int32): Int32[] =>
+  val two = [1, 2]
+  return range(0, n).map(i => two[i])
+print(toString(double([4, 5, 6])))
+print(toString(grows.map(grow)))
+print(toString(grows))
+print(toString(edits.map(edit)))
+print(toString(range(3, 0).map(i => i)))
+print(toString(await(async(() => fault(1000)))))
+"#;
+    let ir = ir_function(&build_ir(src), "double");
+    assert!(ir.contains("fwrite_elem_p"), "no in-place store:\n{ir}");
+    assert!(!ir.contains("lin_flat_array_push"), "the result is still pushed to:\n{ir}");
+    let out = run(src);
+    assert_eq!(out[..5], ["[8, 10, 12]", "[2, 4, 6]", "[1, 2, 3, 11, 12, 13]", "[1, 2, 42]", "[]"]);
+    assert!(out[5].contains("array index 2 out of bounds (len 2)"), "{}", out[5]);
+}

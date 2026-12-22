@@ -155,6 +155,8 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // is void/the array. CONFIDENT — this is the canonical `(inout, own)` from the brief.
         Push | ArrayPush => IntrinsicConv::new(vec![Inout, Own], Own),
         FlatArrayPush(_) => IntrinsicConv::new(vec![Inout, Own], Own),
+        FlatArrayWrite(_) => IntrinsicConv::new(vec![Inout, Own, Own], Own),
+        FlatArraySetLen => IntrinsicConv::new(vec![Inout, Own], Own),
         // lin_object_set(obj, key, val): obj mutated in place (Inout); key + val transferred into
         // the entry (Own — the runtime retains/stores them). CONFIDENT.
         ObjectSet | ObjectSetDyn => IntrinsicConv::new(vec![Inout, Own, Own], Own),

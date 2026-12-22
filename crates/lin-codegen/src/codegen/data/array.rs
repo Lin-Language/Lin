@@ -113,6 +113,32 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(cont_b);
     }
 
+    /// Store `data[index] = val` in a flat array: no capacity check, no length update.
+    pub(crate) fn flat_array_write(&mut self, arr: BasicValueEnum<'ctx>, index: inkwell::values::IntValue<'ctx>, val: BasicValueEnum<'ctx>, elem_ty: &Type) {
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let llvm_elem_ty = self.llvm_type(elem_ty);
+        let data_ptr_ptr = unsafe {
+            self.builder.gep(self.context.i8_type(), arr.into_pointer_value(), &[i64_ty.const_int(24, false)], "fwrite_data_pp")
+        };
+        let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "fwrite_data");
+        self.tbaa_tag_hdr(data_raw);
+        let elem_ptr = unsafe {
+            self.builder.in_bounds_gep(llvm_elem_ty, data_raw.into_pointer_value(), &[index], "fwrite_elem_p")
+        };
+        let elem_store = self.builder.store(elem_ptr, val);
+        self.tbaa_tag_elem_instr(elem_store, elem_ty);
+    }
+
+    pub(crate) fn flat_array_set_len(&mut self, arr: BasicValueEnum<'ctx>, len: inkwell::values::IntValue<'ctx>) {
+        let i64_ty = self.context.i64_type();
+        let len_ptr = unsafe {
+            self.builder.gep(self.context.i8_type(), arr.into_pointer_value(), &[i64_ty.const_int(8, false)], "fsetlen_p")
+        };
+        let len_store = self.builder.store(len_ptr, len);
+        self.tbaa_tag_hdr_instr(len_store);
+    }
+
     /// Inline `lin_sealed_ptr_array_push_owned` for a pointer-backed (0xFD) record array: when the
     /// element is non-null, the array is not immortal (an immortal array seals the stored shell,
     /// which only the runtime does) and `len < cap`, store the pointer and bump `len`. Every other

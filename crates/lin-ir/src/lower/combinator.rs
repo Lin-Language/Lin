@@ -672,25 +672,7 @@ pub(crate) fn push_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type,
     let push_dst = builder.alloc_temp(Type::Null);
     match flat {
         Some(kind) => {
-            // Flat arrays store raw scalars at the OUTPUT element width. Coerce the value when it
-            // arrived BOXED (AnyVal → unbox) OR as a concrete numeric of a DIFFERENT width than the
-            // output element — e.g. an `Int32` element read from a `[1,2,3]` literal pushed into an
-            // `Int64`-elem output, which happens when a combinator callback's WIDER param widens the
-            // result element (`[1,2,3].map((x: Int64) => …)`, or a widening bare-fn callback whose
-            // eta-expanded inline body now reaches this push). Without the width coercion the raw i32
-            // feeds the i64 flat-push intrinsic — an LLVM signature mismatch (`Both operands … not of
-            // the same type` / wrong push-arg width).
-            let scalar = if is_union_ty(val_ty)
-                || (val_ty.is_numeric() && elem_ty.is_numeric() && val_ty != elem_ty)
-            {
-                let dst = builder.alloc_temp(elem_ty.clone());
-                builder.emit(Instruction::Coerce {
-                    dst, src: val, from_ty: val_ty.clone(), to_ty: elem_ty.clone(),
-                });
-                dst
-            } else {
-                val
-            };
+            let scalar = coerce_flat_scalar(val, val_ty, elem_ty, builder);
             builder.emit(Instruction::CallIntrinsic {
                 dst: push_dst, intrinsic: Intrinsic::FlatArrayPush(kind), args: vec![out, scalar], ret_ty: Type::Null,
             });
@@ -702,6 +684,43 @@ pub(crate) fn push_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type,
             });
         }
     }
+}
+
+/// The raw scalar a flat array of `elem_ty` stores for `val`: unboxed when it arrives as a union,
+/// converted when it is a numeric of another width (`[1,2,3].map((x: Int64) => …)`).
+fn coerce_flat_scalar(val: Temp, val_ty: &Type, elem_ty: &Type, builder: &mut FuncBuilder) -> Temp {
+    if is_union_ty(val_ty) || (val_ty.is_numeric() && elem_ty.is_numeric() && val_ty != elem_ty) {
+        let dst = builder.alloc_temp(elem_ty.clone());
+        builder.emit(Instruction::Coerce { dst, src: val, from_ty: val_ty.clone(), to_ty: elem_ty.clone() });
+        dst
+    } else {
+        val
+    }
+}
+
+/// Store the result of iteration `i` of a `map` whose output was allocated for every iteration. A
+/// flat output is written in place and stays empty until [`finish_output`], so a fault part way
+/// through never exposes an unwritten slot.
+fn store_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type, i: Temp, val: Temp, val_ty: &Type, builder: &mut FuncBuilder) {
+    let Some(kind) = flat else {
+        push_output(out, flat, elem_ty, val, val_ty, builder);
+        return;
+    };
+    let scalar = coerce_flat_scalar(val, val_ty, elem_ty, builder);
+    let dst = builder.alloc_temp(Type::Null);
+    builder.emit(Instruction::CallIntrinsic {
+        dst, intrinsic: Intrinsic::FlatArrayWrite(kind), args: vec![out, i, scalar], ret_ty: Type::Null,
+    });
+}
+
+fn finish_output(out: Temp, flat: Option<FlatElemKind>, len: Temp, builder: &mut FuncBuilder) {
+    if flat.is_none() {
+        return;
+    }
+    let dst = builder.alloc_temp(Type::Null);
+    builder.emit(Instruction::CallIntrinsic {
+        dst, intrinsic: Intrinsic::FlatArraySetLen, args: vec![out, len], ret_ty: Type::Null,
+    });
 }
 
 /// True when crossing from `from` to `to` changes the runtime representation across the box / project
@@ -3417,8 +3436,9 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
             let idx = narrow_loop_index(i, b);
             let mapped = call_body_direct(
                 target.clone(), &[(elem, elem_ty.clone()), (idx, Type::Int32)], &native_params, &cb_ret, b);
-            push_output(out, flat, &out_elem_ty, mapped, &cb_ret, b);
+            store_output(out, flat, &out_elem_ty, i, mapped, &cb_ret, b);
         });
+        finish_output(out, flat, out_cap, builder);
         return out;
     }
 
@@ -3443,10 +3463,11 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
                 let idx = narrow_loop_index(i, b);
                 let (mapped, mapped_ty) = inline_lambda_body_packed_view(
                     &lam_params, &lam_body, array, i, &static_elem, idx, b, c);
-                push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, b);
+                store_output(out, flat, &out_elem_ty, i, mapped, &mapped_ty, b);
                 // A tagged field read (`x => x["named"]`, a union) is a fresh +1 box the retaining push
                 // left with the loop: give it up (stage 7).
             });
+            finish_output(out, flat, out_cap, builder);
             return out;
         }
         emit_index_loop_with_len(source, &iterable_ty, &elem_ty, out_cap, builder, ctx, |i, elem, b, c| {
@@ -3456,10 +3477,11 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
             let (mapped, mapped_ty) =
                 inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], b, c);
             // `mapped` is the lambda's freshly-owned result (+1) — MOVE it into the result array.
-            push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, b);
+            store_output(out, flat, &out_elem_ty, i, mapped, &mapped_ty, b);
             // A PACKED sealed-array source materialized a fresh +1 element struct; the body read a
             // copy out of it (scalar field / re-boxed object), so release it or it leaks per element.
         });
+        finish_output(out, flat, out_cap, builder);
         return out;
     }
 
@@ -3470,8 +3492,9 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
         let idx = narrow_loop_index(i, b);
         let mapped = call_body_closure(f, &[(elem, elem_ty.clone()), (idx, Type::Int32)], &param_tys, &cb_ret, b);
         // `mapped` is the callback's freshly-owned result (+1) — MOVE it into the result array.
-        push_output(out, flat, &out_elem_ty, mapped, &cb_ret, b);
+        store_output(out, flat, &out_elem_ty, i, mapped, &cb_ret, b);
     });
+    finish_output(out, flat, out_cap, builder);
     out
 }
 
