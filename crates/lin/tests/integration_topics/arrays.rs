@@ -6388,15 +6388,16 @@ val run = (xs: Float64[]): Null =>
   )
   print(n)
   return null
-// A list inside an `AnyVal` passed on without a test keeps its tagged storage.
+// A callback parameter inferred from an `AnyVal` element is not checked, so a list passed on
+// that way keeps its tagged storage.
 val firstRow = (rows: Float64[][]): Float64[] => rows[0]
 val eachRow = (rows: Float64[][]): Null => rows.for(r => run(r))
 writeFile("JSONPATH", "{\"row\": [[1, 2.5, 3]], \"packed\": [1.0, 2.5, 3.0], \"rows\": [[4, 0.5]], \"rec\": {\"v\": [3.5, 1.5]}}")
 val doc: AnyVal = readJson("JSONPATH")
 val raw: AnyVal = doc["row"]
-run(firstRow(raw))
+[raw].for(x => run(firstRow(x)))
 val rows: AnyVal = doc["rows"]
-eachRow(rows)
+[rows].for(x => eachRow(x))
 val rec: AnyVal = doc["rec"]
 match rec
   is Rec => run(rec["v"])
@@ -6444,7 +6445,7 @@ val large = (xs: Row): Null =>
     return "${acc}${x}:${if c > 10.0 then c / 2.0 else c * 2.0 + a + b};"
   ))
   return null
-large(firstRow(raw))
+[raw].for(x => large(firstRow(x)))
 large(built)
 large([1.5, 2.0])
 val mutate = (xs: Row): Null =>
@@ -6634,8 +6635,14 @@ type Narrow = Int32[][]
 val one: AnyVal = 1
 val zero: Int64 = 0
 val fresh = (): AnyVal => [[3, one, 2]]
-val rowOf = (rows: Int64[][]): Int64[] => rows[0]
-val rowsOf = (rows: Int64[][]): Int64[][] => rows
+// A callback parameter inferred from an `AnyVal` element is not checked, which leaves a tagged list
+// under a number list type.
+val rowOf = (v: AnyVal): Int64[] =>
+  val first = (rows: Int64[][]): Int64[] => rows[0]
+  return [v].map(x => first(x))[0]
+val rowsOf = (v: AnyVal): Int64[][] =>
+  val all = (rows: Int64[][]): Int64[][] => rows
+  return [v].map(x => all(x))[0]
 "#;
 
 #[test]

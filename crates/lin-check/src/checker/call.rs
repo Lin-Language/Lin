@@ -1759,6 +1759,7 @@ impl Checker {
                     }
                 }
                 // Literals accepted only because they are fresh, to be rebuilt at the parameter's type.
+                let mut proven_args = Vec::new();
                 let mut narrow_literals: Vec<(usize, Type)> = Vec::new();
                 for (i, (arg, param_ty)) in
                     typed_args.iter().zip(concrete_params.iter()).enumerate()
@@ -1815,6 +1816,15 @@ impl Checker {
                     {
                         continue;
                     }
+                    if self.proven_as(&args[i], param_ty) {
+                        proven_args.push((i, param_ty.clone()));
+                        continue;
+                    }
+                    // `push`/`set` only write through their list, so an `AnyVal` holding one needs no
+                    // check when the other argument names the element type.
+                    if i == 0 && arg_ty.is_any_val() && self.callee_is_std_list_writer(func) {
+                        continue;
+                    }
                     if !self.fresh_arg_compatible(&args[i], &arg_ty, param_ty) {
                         let arg_ty = crate::compat::declared_object_type(&arg_ty);
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to
@@ -1852,6 +1862,10 @@ impl Checker {
                     {
                         narrow_literals.push((i, param_ty.clone()));
                     }
+                }
+
+                for (i, param_ty) in proven_args {
+                    typed_args[i] = Self::coerce_proven(typed_args[i].clone(), &param_ty);
                 }
 
                 for (i, param_ty) in narrow_literals {
@@ -2173,6 +2187,12 @@ impl Checker {
             Some(list) => TypedExpr::Coerce { span, from: result_type, to: list, expr: Box::new(call) },
             None => call,
         })
+    }
+
+    fn callee_is_std_list_writer(&self, func: &Expr) -> bool {
+        Self::callee_name(func)
+            .and_then(|name| self.import_origins.get(name))
+            .is_some_and(|(module, name)| module == "std/array" && matches!(name.as_str(), "push" | "set"))
     }
 
     fn is_std_iter_concat(&self, local_name: &str) -> bool {

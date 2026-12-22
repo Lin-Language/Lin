@@ -931,7 +931,7 @@ fn explain_walk(
     }
     if matches!(value, Type::TypeVar(s) if *s == u32::MAX) && !lenient_json && holds_unconverted_list(target, env) {
         out.push(format!(
-            "an `AnyVal` value is not converted to `{target}` implicitly, as the lists in it are unchecked and would be misread; give the type a name (`type T = ...`) and decode with `T.fromJson(v)` (an `Error` on a mismatch) or narrow with `match v is T => ...`"
+            "an `AnyVal` value is not converted to `{target}` implicitly, as the lists in it are unchecked and would be misread; give the type a name (`type T = ...`), then either test the value first (`if v is T then ...`, `v` being a variable) or decode it with `T.fromJson(v)` (an `Error` on a mismatch)"
         ));
         return;
     }

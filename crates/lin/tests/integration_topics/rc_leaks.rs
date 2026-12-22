@@ -1873,7 +1873,7 @@ fn test_narrowing_anyval_to_a_sum_checks_heap_payload_tags() {
     // #412 review: array / object payload fields are tag-checked too.
     let hdr = r#"import { print } from "std/io"
 
-type Arr = { "k": "arr", "xs": Int32[] }
+type Arr = { "k": "arr", "xs": String[] }
 type Obj = { "k": "obj", "o": { "a": Int32 } }
 type S = Arr | Obj
 "#;

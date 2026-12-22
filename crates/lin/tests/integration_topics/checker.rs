@@ -3829,3 +3829,142 @@ fn test_anyval_is_refused_where_a_list_in_the_type_would_not_be_converted() {
     let narrowed = format!("{prelude}val f = (g: Int32[][]): Int32 => g[0][1]\nval g = (x: AnyVal): Null =>\n  match x\n    is Rows => print(\"${{f(x)}}\")\n    else => print(\"no\")\ng(a)\nmatch a\n  is Rows => print(\"${{f(a)}}\")\n  else => print(\"no\")\n");
     assert_eq!(run(&narrowed), vec!["2", "2"]);
 }
+
+const PROVEN_ANYVAL_PRELUDE: &str = r#"import { print } from "std/io"
+import { writeFile, readJson } from "std/fs"
+type N = Int32[]
+type L = Int64[]
+type Rows = Int64[][]
+type U = Int64[] | String
+type NU = Int32[] | String
+type Pair = [Int64[], String]
+type NPair = [Int32[], String]
+type H = { "v": Int64[] }
+type NH = { "v": Int32[] }
+type Arr = { "k": "arr", "xs": Int64[] }
+type Obj = { "k": "obj", "o": { "a": Int32 } }
+type S = Arr | Obj
+val rows = (g: Int64[][]): Int64 => g[0][1]
+val opt = (g: Int64[] | Null): Int64 => if g != null then g[1] else -1
+val uni = (g: Int64[] | String): Int64 => match g
+  is L => g[1]
+  else => -1
+val pair = (g: [Int64[], String]): Int64 => g[0][1]
+val rec = (g: H | Null): Int64 => if g != null then g["v"][1] else -1
+val sum = (s: S): Int64 => match s
+  is Arr => s["xs"][1]
+  else => -1
+writeFile("PATH", "[[[1, 2, 3]], [1, 2, 3], [[1, 2, 3], \"x\"], {\"v\": [1, 2, 3]}, {\"k\": \"arr\", \"xs\": [1, 2, 3]}]")
+val doc: AnyVal = readJson("PATH")
+val a: AnyVal = doc[0]
+val l: AnyVal = doc[1]
+val t: AnyVal = doc[2]
+val h: AnyVal = doc[3]
+val j: AnyVal = doc[4]
+"#;
+
+fn proven_anyval_prelude(file: &str) -> String {
+    let json = workspace_root().join("target").join(file);
+    PROVEN_ANYVAL_PRELUDE.replace("PATH", &json.display().to_string())
+}
+
+#[test]
+fn test_anyval_tested_with_is_can_be_passed_as_the_tested_type() {
+    let body = r#"if a is Rows then print(rows(a))
+if !(a is Rows) then print(-9) else print(rows(a))
+if a is Rows && rows(a) > 0 then print("and")
+if !(a is Rows) || rows(a) == 0 then print(-9) else print("or")
+if l is L && a is Rows && opt(l) == rows(a) then print("chain")
+val get = (x: AnyVal): Rows => if x is Rows then x else []
+print(get(a))
+val early = (x: AnyVal): Int64 =>
+  if !(x is Rows) then return -1
+  return rows(x)
+val early_tail = (x: AnyVal): Rows =>
+  if !(x is Rows) then return []
+  return x
+val inline_if = (x: AnyVal): Int64 => rows(if x is Rows then x else [])
+val bound = (x: AnyVal): Int64 =>
+  val g: Rows = if x is Rows then x else []
+  return rows(g)
+print("${early(a)} ${early_tail(a)} ${inline_if(a)} ${bound(a)}")
+if l is L then print("${opt(l)} ${uni(l)} ${l.opt()}")
+if l is U then print(uni(l))
+if t is Pair then print(pair(t))
+if h is H then print(rec(h))
+if j is S then
+  val s: S = j
+  print("${sum(j)} ${sum(s)}")
+if h is H then
+  val wrapped: { "w": H } = { "w": h }
+  val listed: H[] = [h]
+  print("${wrapped} ${listed}")
+var v: AnyVal = a
+if v is Rows then
+  val look = (): Int64 => rows(v)
+  print("${rows(v)} ${look()}")
+"#;
+    let out = run_rc_strict(&format!("{}{body}", proven_anyval_prelude("proven_anyval.json")));
+    assert_eq!(out, [
+        "2", "2", "and", "or", "chain", "[[1, 2, 3]]", "2 [[1, 2, 3]] 2 2", "2 2 2", "2", "2", "2", "2 2",
+        r#"{"w": {"v": [1, 2, 3]}} [{"v": [1, 2, 3]}]"#, "2 2",
+    ]);
+}
+
+#[test]
+fn test_an_is_test_proves_only_its_own_type_until_reassigned() {
+    let prelude = proven_anyval_prelude("proven_anyval_refused.json");
+    for body in [
+        "if l is N then print(opt(l))\n",
+        "if l is N then print(uni(l))\n",
+        "if l is NU then print(uni(l))\n",
+        "if t is NPair then print(pair(t))\n",
+        "if h is NH then print(rec(h))\n",
+        "if a is Rows || l is L then print(rows(a))\n",
+        "val f = (x: AnyVal): Int64 =>\n  if x is Rows then print(1)\n  return rows(x)\n",
+        "if h is H then print(rows(h[\"v\"]))\n",
+        "var v: AnyVal = a\nif v is Rows then\n  v = a\n  print(rows(v))\n",
+        "var v: AnyVal = a\nif v is Rows then\n  if 1 > 0 then v = a\n  print(rows(v))\n",
+        "var v: AnyVal = a\nval f = (): Null =>\n  v = a\n  null\nif v is Rows then\n  f()\n  print(rows(v))\n",
+        "var v: AnyVal = a\nif v is Rows then\n  val look = (): Int64 => rows(v)\n  v = a\n  print(look())\n",
+    ] {
+        let (ok, msg) = check_source(&format!("{prelude}{body}"));
+        assert!(!ok && msg.contains("if v is T"), "accepted or wrong error: {body}: {msg}");
+    }
+}
+
+#[test]
+fn test_anyval_passed_to_a_generic_list_parameter_is_not_misread() {
+    let prelude = format!(
+        "import {{ push, set }} from \"std/array\"\n{}",
+        proven_anyval_prelude("proven_anyval_generic.json")
+    );
+    let accepted = r#"type R = { "n": Int64[] }
+val w: L = [7, 8]
+val r: R = { "n": [7, 8] }
+val recs: AnyVal = [r]
+val first = <T>(xs: T[], d: T): T => xs[0]
+val x = first(a, w)
+print("${x} ${x[1]}")
+print(first(recs, r)["n"][1])
+val typed: R[] = [r]
+val view: AnyVal = typed
+push(view, { "n": [3] })
+view.push({ "n": [5] })
+set(view, 0, { "n": [4] })
+print("${typed} ${typed[1]["n"][0] + typed[0]["n"][0]}")
+push(a, w)
+print(a)
+"#;
+    assert_eq!(run_rc_strict(&format!("{prelude}{accepted}")), [
+        "[1, 2, 3] 2", "8", r#"[{"n": [4]}, {"n": [3]}, {"n": [5]}] 7"#, "[[1, 2, 3], [7, 8]]",
+    ]);
+    for body in [
+        "val w: L = [7]\nval f = <T>(d: T, xs: T[]): T => xs[0]\nprint(f(w, a)[1])\n",
+        "val w: L = [7]\nval f = <T>(d: T[], xs: T[]): T => xs[0]\nprint(f([w], a)[1])\n",
+        "val f = <T>(g: (T) => Int64, xs: T[]): Int64 => g(xs[0])\nprint(f((v: L) => v[1], a))\n",
+    ] {
+        let (ok, msg) = check_source(&format!("{prelude}{body}"));
+        assert!(!ok && msg.contains("misread"), "accepted or wrong error: {body}: {msg}");
+    }
+}
