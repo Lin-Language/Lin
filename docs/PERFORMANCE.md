@@ -833,62 +833,62 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 
 ## 4. Current standing
 
-Cross-language suite, `benchmarks/compare/compare.sh`, 2026-12-19, `RUNS=5`, on commit `52d7f397` (master `fdf97742`
-plus the Java/C#/Nim ports), min wall-clock ms including process startup (lower is faster). All seven languages
-agreed on every `RESULT`. Toolchains: Lin built from this commit, rustc 1.100.0 (`-O -C target-cpu=native`), Go 1.27.5,
-Node v26.15.1, Temurin JDK 25.0.5.1 (no flags), .NET SDK 10.0.405 (Release build, no flags), Nim 2.4.4
-(`-d:release --mm:orc --passC:-march=native`). Machine: AMD Threadripper 9980X, shared with other sessions: 1-minute load
-was 2.0 before the run and 2.5 after (1.2 to 8.2 while it ran, most of it the benchmark's own 8-thread workloads).
-`dijkstra`, `recursion`, `records`, `knucleotide`, `hashjoin` and `bytecode` showed wide min-to-median gaps and were
-timed a second time; each cell is from the pass with the lower min. The median table is in
-`benchmarks/compare/results/2026-12-19.txt`.
+Cross-language suite, `benchmarks/compare/compare.sh`, 2026-12-22, `RUNS=5`, on master `ee5b1c61` (2.0.3 plus #1053 and
+#1054), min wall-clock ms including process startup (lower is faster). The whole suite ran twice and each cell is the lower of
+the two passes. All seven languages agreed on every `RESULT`. Toolchains: Lin built from this commit, rustc 1.100.0
+(`-O -C target-cpu=native`), Go 1.27.5, Node v26.15.1, Temurin JDK 25.0.5.1 (no flags), .NET SDK 10.0.405 (Release build, no
+flags), Nim 2.4.4 (`-d:release --mm:orc --passC:-march=native`). Machine: AMD Threadripper 9980X, shared with other sessions:
+1-minute load was 4 to 19 while it ran, some of it the benchmark's own 8-thread workloads. That is busier than the 2026-12-19
+run, so compare languages within this table, not cells between dates. The median table is in
+`benchmarks/compare/results/2026-12-22.txt`.
 
 | Workload | Lin | Rust | Go | Node | Java | C# | Nim | Lin / Rust |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| dijkstra | 990 | 932 | 1579 | 1092 | 1052 | 1172 | 1712 | 1.06 |
-| interp | 846 | 785 | 2771 | 938 | 790 | 652 | 681 | 1.08 |
-| parallel | 535 | 539 | 939 | 23844 | 1078 | 995 | 1334 | 0.99 |
-| recursion | 1198 | 1218 | 2088 | 4065 | 1454 | 1363 | 1264 | 0.98 |
-| records | 1547 | 1693 | 3866 | 8104 | 2883 | 1565 | 3570 | 0.91 |
-| nbody | 1070 | 923 | 1266 | 1570 | 1416 | 1405 | 1616 | 1.16 |
-| knucleotide | 695 | 1017 | 719 | 5574 | 1994 | 1171 | 1699 | 0.68 |
-| binarytrees | 1089 | 1345 | 1956 | 1843 | 653 | 1335 | 1154 | 0.81 |
-| revcomp | 749 | 686 | 747 | 3411 | 717 | 784 | 696 | 1.09 |
-| closures | 812 | 704 | 789 | 3031 | 911 | 787 | 640 | 1.15 |
-| optres | 770 | 750 | 1457 | 7827 | 1580 | 1449 | 1504 | 1.03 |
-| bytecode | 806 | 726 | 1428 | 4906 | 1017 | 1092 | 1079 | 1.11 |
-| analytics | 968 | 833 | 2952 | 4220 | 3074 | 2478 | 2299 | 1.16 |
-| csvparse | 1088 | 990 | 1861 | 2889 | 1166 | 1622 | 1220 | 1.10 |
-| hashjoin | 839 | 968 | 1380 | 3694 | 1265 | 933 | 1026 | 0.87 |
+| dijkstra | 118 | 752 | 1366 | 1041 | 1163 | 1169 | 1683 | 0.16 |
+| interp | 791 | 649 | 2412 | 1004 | 652 | 640 | 607 | 1.22 |
+| parallel | 548 | 514 | 941 | 24226 | 1042 | 942 | 1368 | 1.07 |
+| recursion | 1300 | 1193 | 2246 | 4409 | 1493 | 1377 | 1280 | 1.09 |
+| records | 1403 | 1442 | 3862 | 9083 | 2712 | 1412 | 3484 | 0.97 |
+| nbody | 699 | 718 | 1146 | 1447 | 1445 | 1399 | 1411 | 0.97 |
+| knucleotide | 731 | 1029 | 595 | 5544 | 2015 | 1331 | 2002 | 0.71 |
+| binarytrees | 955 | 1295 | 1968 | 1842 | 577 | 1159 | 1001 | 0.74 |
+| revcomp | 659 | 624 | 664 | 3373 | 652 | 606 | 596 | 1.06 |
+| closures | 603 | 584 | 785 | 3144 | 733 | 712 | 692 | 1.03 |
+| optres | 607 | 573 | 1359 | 8570 | 1415 | 1506 | 1530 | 1.06 |
+| bytecode | 1012 | 901 | 1516 | 5491 | 875 | 932 | 1116 | 1.12 |
+| analytics | 599 | 801 | 2961 | 4594 | 2913 | 2356 | 2308 | 0.75 |
+| csvparse | 962 | 991 | 1815 | 2359 | 990 | 1469 | 1118 | 0.97 |
+| hashjoin | 1048 | 1290 | 1444 | 3822 | 1356 | 755 | 1025 | 0.81 |
 
-Note on `dijkstra`: any advantage Lin now shows there comes from the compiler recognising its search for the nearest
-queue entry and replacing it with a vectorised one (§ 2.4, position of the minimum or maximum). The other languages'
-plain loops do not get this (LLVM vectorises only the comparisons of the Rust port's scan), so it does not reflect
-general speed. The table predates the change.
+**`dijkstra` does not reflect general speed.** Lin's lead there comes from the compiler recognising the search for the nearest
+queue entry and replacing it with a vectorised one (§ 2.4, position of the minimum or maximum). The other languages' plain
+loops do not get this (LLVM vectorises only the comparisons of the Rust port's scan). The means below are given with and
+without it.
 
 `pipeline` is listed separately and left out of every mean: Lin fuses it to tens of ms, below the 500 ms floor
 (§ 1.1), so the ratio measures the fusion, not a language speed.
 
 | Workload | Lin | Rust | Go | Node | Java | C# | Nim | Lin / Rust |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| pipeline | 42 | 3564 | 1804 | 10427 | 1903 | 2067 | 1369 | 0.01 |
+| pipeline | 42 | 3186 | 1775 | 10257 | 1705 | 1800 | 1276 | 0.01 |
 
 Geometric mean of each language's time divided by Lin's (above 1 means slower than Lin), from
 `benchmarks/compare/summarize.py`:
 
-| Language | 15 workloads (without `pipeline`) | 14 workloads (without `pipeline` and `parallel`) |
-|---|---:|---:|
-| Rust | 1.00 | 1.00 |
-| Go | 1.68 | 1.68 |
-| Node | 3.99 | 3.36 |
-| Java | 1.39 | 1.36 |
-| C# | 1.31 | 1.28 |
-| Nim | 1.43 | 1.37 |
+| Language | 14 workloads (without `pipeline` and `dijkstra`) | 15 workloads (without `pipeline`) | 13 workloads (without `pipeline`, `dijkstra` and `parallel`) |
+|---|---:|---:|---:|
+| Rust | 1.05 | 1.18 | 1.05 |
+| Go | 1.80 | 2.04 | 1.81 |
+| Node | 4.95 | 5.14 | 4.18 |
+| Java | 1.45 | 1.65 | 1.42 |
+| C# | 1.36 | 1.55 | 1.33 |
+| Nim | 1.52 | 1.76 | 1.46 |
 
-Lin's geometric mean ratio to Rust is 1.00 in both cases. Lin is more than 5% faster than Rust on `knucleotide`,
-`binarytrees`, `hashjoin` and `records`, within 3% on `recursion`, `parallel` and `optres`, and more than 5% slower on
-`dijkstra`, `interp`, `nbody`, `revcomp`, `closures`, `bytecode`, `analytics` and `csvparse`. Java, C# and Nim beat Lin on `interp` (all three),
-`binarytrees` (Java), `revcomp` (Java, Nim) and `closures` (C#, Nim); no new language is ahead on the geometric mean.
+Leaving out `dijkstra`, Lin is about 5% faster than Rust on the geometric mean. Lin is more than 5% faster than Rust on
+`dijkstra`, `knucleotide`, `binarytrees`, `analytics` and `hashjoin`, within 5% on `records`, `nbody`, `csvparse` and
+`closures`, and more than 5% slower on `revcomp`, `optres`, `parallel`, `recursion`, `bytecode` and `interp`. Others beat Lin on
+`interp` (Java, C#, Nim), `binarytrees` (Java), `bytecode` (Java, C#), `hashjoin` (C#, Nim), `revcomp` (Java, C#, Nim),
+`knucleotide` (Go) and `recursion` (Nim); none is ahead on the geometric mean.
 
 Where the new languages are slow, only what was checked: on `optres` Rust and Lin (LLVM) emit `cmov` and a 32-bit
 `div` where gcc and the .NET JIT emit branches and a 64-bit `idiv` (narrowing the division changed nothing); on
@@ -896,7 +896,7 @@ Where the new languages are slow, only what was checked: on `optres` Rust and Li
 loop and gcc does not; on `analytics` the comparator sort is 76% (Java) and 89% (Nim) of the process. The README of
 the suite lists the rest as not established.
 
-Sidebars (not in the table; same machine, load 1.5 to 4.5):
+Sidebars (not in the table; measured 2026-12-19 on the same machine, load 1.5 to 4.5):
 
 - **Process startup**, an empty program printing one line, min of 30 runs: Lin 0.6 ms, Nim 0.4 ms, Java 14 ms
   (JDK 25, default CDS), C# 15 ms (apphost). Startup is about 15 ms of each Java and C# number; warm-up was not measured separately.
