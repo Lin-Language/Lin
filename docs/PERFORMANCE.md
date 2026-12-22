@@ -454,24 +454,27 @@ binary changed. Unroll factors 2/8/16 measured no better than 4.
 (`lin-ir/src/arg_extreme.rs`, codegen `arg_extreme.rs`, `LIN_NO_ARGMIN=1`). When at least 16 elements remain and the
 whole range and the starting `best` are in bounds, a search returns the index and the loop state moves to the end, so
 only the loop's exit test runs; otherwise the loop runs unchanged and faults as before. The search takes the extreme
-with 16-element vector operations and then finds its first (`<`, `>`) or last (`<=`, `>=`) occurrence.
+with 16-element vector operations, four accumulators at a time from 64 elements, and then finds its first (`<`, `>`) or
+last (`<=`, `>=`) occurrence.
 
 Measured (Threadripper 9980X, pinned, interleaved; each build linked with its own runtime):
 
 | | before | after | `LIN_NO_AVX512=1` before / after |
 |---|---:|---:|---:|
-| dijkstra, min / median of 15, ms | 807 / 889 | 170 / 187 | 806 / 883 to 172 / 189 |
-| dijkstra, Rust `-C target-cpu=native` | 744 / 811 | | |
+| dijkstra, min / median of 15, ms | 887 / 919 | 117 / 121 | 898 / 922 to 133 / 138 |
+| dijkstra, Rust `-C target-cpu=native` | 813 / 845 | | |
 
 A search of 16 to 64 elements called in a loop is 2 to 6 times faster; 2 to 15 elements are unchanged. No other
 program under `benchmarks/`, RAPTOR included, compiles differently.
 
-Three details are load-bearing for the no-slower-anywhere result:
+Details that are load-bearing:
 - Short ranges stay on the loop: its predicted branches beat a scalar search holding the extreme in a register (8
   elements: 3.3 ns a call against 5.6).
 - The search is `noinline` and holds the bounds checks, and a searched tail-recursive function is `inlinehint`. With
   the search inlined into it, or without the hint, the function stopped being inlined into its caller (8 elements: 80
   to 111 ms).
+- The four accumulators and a find loop whose index advances by a constant (the overlapping last block is a separate
+  exit, not a clamp) are both needed: with either one missing, dijkstra was about a third slower.
 - It is emitted into the program's module so it is compiled for the host CPU (a baseline x86-64 build of the same code
   was only 696 vs 947 ms on dijkstra).
 

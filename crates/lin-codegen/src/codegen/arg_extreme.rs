@@ -9,6 +9,8 @@ use inkwell::values::{IntValue, VectorValue};
 use inkwell::IntPredicate;
 use lin_ir::arg_extreme::{ArgExtreme, Limit, Source};
 
+/// Accumulators of the extreme pass over a long range, to run independent of each other's latency.
+const WAYS: u32 = 4;
 /// Elements compared per step. A shorter range is left to the loop itself, whose predicted branches
 /// beat a search there.
 const LANES: u32 = 16;
@@ -188,12 +190,17 @@ impl<'ctx> Codegen<'ctx> {
         let entry_b = block(self, "entry");
         let search_b = block(self, "search");
         let out_b = block(self, "out_of_bounds");
+        let unrolled_b = block(self, "unrolled");
+        let unrolled_head_b = block(self, "unrolled_head");
+        let unrolled_body_b = block(self, "unrolled_body");
+        let unrolled_done_b = block(self, "unrolled_done");
         let reduce_b = block(self, "reduce");
         let reduce_body_b = block(self, "reduce_body");
         let reduced_b = block(self, "reduced");
         let kept_b = block(self, "kept");
         let find_b = block(self, "find");
         let next_b = block(self, "next");
+        let tail_b = block(self, "tail");
         let found_b = block(self, "found");
 
         self.builder.position_at_end(entry_b);
@@ -236,7 +243,51 @@ impl<'ctx> Codegen<'ctx> {
         let last_block = self.builder.int_sub(end, lanes, "last_block");
         let head = load_vec(self, start);
         let second = self.builder.int_add(start, lanes, "second");
+        let stride = i64_ty.const_int((LANES * WAYS) as u64, false);
+        let length = self.builder.int_sub(end, start, "length");
+        let long = self.builder.int_compare(SGE, length, stride, "long");
+        self.builder.conditional_branch(long, unrolled_b, reduce_b);
+
+        let fold = |cg: &Self, a: VectorValue<'ctx>, b: VectorValue<'ctx>| {
+            cg.builder
+                .call(extreme_vec, &[a.into(), b.into()], "extreme")
+                .try_as_basic_value()
+                .unwrap_basic()
+                .into_vector_value()
+        };
+        let way = |cg: &Self, from: IntValue<'ctx>, k: u32| {
+            let at = cg.builder.int_add(from, i64_ty.const_int((LANES * k) as u64, false), "way");
+            load_vec(cg, at)
+        };
+        self.builder.position_at_end(unrolled_b);
+        let heads: Vec<VectorValue<'ctx>> = (1..WAYS).map(|k| way(self, start, k)).collect();
+        let heads: Vec<VectorValue<'ctx>> = std::iter::once(head).chain(heads).collect();
+        let after_heads = self.builder.int_add(start, stride, "after_heads");
+        let last_stride = self.builder.int_sub(end, stride, "last_stride");
+        self.builder.unconditional_branch(unrolled_head_b);
+        self.builder.position_at_end(unrolled_head_b);
+        let uj = self.builder.phi(i64_ty, "uj");
+        let accs: Vec<_> = (0..WAYS).map(|_| self.builder.phi(vec_ty, "way_acc")).collect();
+        let ujv = uj.as_basic_value().into_int_value();
+        let whole = self.builder.int_compare(SLE, ujv, last_stride, "whole");
+        self.builder.conditional_branch(whole, unrolled_body_b, unrolled_done_b);
+        self.builder.position_at_end(unrolled_body_b);
+        let uj_next = self.builder.int_add(ujv, stride, "uj_next");
+        uj.add_incoming(&[(&after_heads, unrolled_b), (&uj_next, unrolled_body_b)]);
+        for (k, (acc, head)) in accs.iter().zip(&heads).enumerate() {
+            let chunk = way(self, ujv, k as u32);
+            let next = fold(self, acc.as_basic_value().into_vector_value(), chunk);
+            acc.add_incoming(&[(head, unrolled_b), (&next, unrolled_body_b)]);
+        }
+        self.builder.unconditional_branch(unrolled_head_b);
+        self.builder.position_at_end(unrolled_done_b);
+        let merged = accs
+            .iter()
+            .map(|a| a.as_basic_value().into_vector_value())
+            .reduce(|a, b| fold(self, a, b))
+            .expect("at least one accumulator");
         self.builder.unconditional_branch(reduce_b);
+
         self.builder.position_at_end(reduce_b);
         let j = self.builder.phi(i64_ty, "j");
         let acc = self.builder.phi(vec_ty, "acc");
@@ -251,8 +302,8 @@ impl<'ctx> Codegen<'ctx> {
             .try_as_basic_value()
             .unwrap_basic();
         let j_next = self.builder.int_add(jv, lanes, "j_next");
-        j.add_incoming(&[(&second, search_b), (&j_next, reduce_body_b)]);
-        acc.add_incoming(&[(&head, search_b), (&acc_next, reduce_body_b)]);
+        j.add_incoming(&[(&second, search_b), (&ujv, unrolled_done_b), (&j_next, reduce_body_b)]);
+        acc.add_incoming(&[(&head, search_b), (&merged, unrolled_done_b), (&acc_next, reduce_body_b)]);
         self.builder.unconditional_branch(reduce_b);
         self.builder.position_at_end(reduced_b);
         let chunk = load_vec(self, last_block);
@@ -271,27 +322,39 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(kept_b);
         self.builder.r#return(Some(&best));
 
-        // Its first (or last) occurrence, which exists.
+        // Its first (or last) occurrence, which exists. The overlapping block at the far end is a
+        // separate exit so the loop's index advances by a constant, with no select in its chain.
+        let matches = |cg: &Self, at: IntValue<'ctx>| {
+            let chunk = load_vec(cg, at);
+            let eq = cg.builder.build_int_compare(EQ, chunk, splat, "eq").unwrap();
+            cg.builder.build_bit_cast(eq, i16_ty, "mask").unwrap().into_int_value()
+        };
         self.builder.position_at_end(find_b);
         let j = self.builder.phi(i64_ty, "j");
         let jv = j.as_basic_value().into_int_value();
-        let chunk = load_vec(self, jv);
-        let eq = self.builder.build_int_compare(EQ, chunk, splat, "eq").unwrap();
-        let mask = self.builder.build_bit_cast(eq, i16_ty, "mask").unwrap().into_int_value();
+        let mask = matches(self, jv);
         let any = self.builder.int_compare(NE, mask, i16_ty.const_zero(), "any");
         self.builder.conditional_branch(any, found_b, next_b);
         self.builder.position_at_end(next_b);
-        let (stepped, limit, keep) = if last {
+        let (stepped, far, keep) = if last {
             (self.builder.int_sub(jv, lanes, "stepped"), start, SGT)
         } else {
             (self.builder.int_add(jv, lanes, "stepped"), last_block, SLT)
         };
-        let within = self.builder.int_compare(keep, stepped, limit, "within");
-        let j_next = self.builder.select(within, stepped, limit, "j_next").into_int_value();
-        j.add_incoming(&[(&from, reduced_b), (&j_next, next_b)]);
-        self.builder.unconditional_branch(find_b);
+        let within = self.builder.int_compare(keep, stepped, far, "within");
+        j.add_incoming(&[(&from, reduced_b), (&stepped, next_b)]);
+        self.builder.conditional_branch(within, find_b, tail_b);
+        self.builder.position_at_end(tail_b);
+        let tail_mask = matches(self, far);
+        self.builder.unconditional_branch(found_b);
 
         self.builder.position_at_end(found_b);
+        let found_at = self.builder.phi(i64_ty, "found_at");
+        found_at.add_incoming(&[(&jv, find_b), (&far, tail_b)]);
+        let found_mask = self.builder.phi(i16_ty, "found_mask");
+        found_mask.add_incoming(&[(&mask, find_b), (&tail_mask, tail_b)]);
+        let mask = found_mask.as_basic_value().into_int_value();
+        let jv = found_at.as_basic_value().into_int_value();
         let zeros = self
             .builder
             .call(if last { ctlz } else { cttz }, &[mask.into(), i1_ty.const_int(1, false).into()], "zeros")

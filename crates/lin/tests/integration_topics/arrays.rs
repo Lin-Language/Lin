@@ -5291,7 +5291,7 @@ fn arg_case(e: &ArgElem, lengths: &[usize], every_spelling: bool) {
     arg_differential(&format!("{ARG_IMPORTS}{defs}{builders}{body}"), &want);
 }
 
-const ARG_LENGTHS: [usize; 11] = [0, 1, 2, 15, 16, 17, 31, 32, 33, 100, 5000];
+const ARG_LENGTHS: [usize; 16] = [0, 1, 2, 15, 16, 17, 31, 32, 33, 64, 65, 66, 100, 129, 145, 5000];
 
 #[test]
 fn test_arg_extreme_int32_every_spelling_matches_reference() {
