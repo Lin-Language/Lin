@@ -37,6 +37,7 @@ mod intrinsics;
 mod rc;
 use rc::{UnwindItem, UnwindPad};
 mod r#match;
+mod arg_extreme;
 mod debug_info;
 
 use debug_info::DebugInfoState;
@@ -263,6 +264,8 @@ pub struct Codegen<'ctx> {
     /// Scan loops of the module being compiled whose back edge is partially unrolled
     /// (`lin_ir::unroll_hint::scan_tail_loops`).
     scan_loops: std::collections::HashSet<lir::FuncId>,
+    /// Position searches of the module being compiled (`lin_ir::arg_extreme`).
+    arg_extremes: HashMap<lir::FuncId, Vec<lin_ir::arg_extreme::ArgExtreme>>,
     /// Whether any module compiled so far carried an unroll hint (decides the diagnostic handler).
     unroll_hint_used: bool,
     /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
@@ -415,6 +418,7 @@ impl<'ctx> Codegen<'ctx> {
             static_array_headers: std::cell::RefCell::new(HashMap::new()),
             unroll_hint: Default::default(),
             scan_loops: Default::default(),
+            arg_extremes: Default::default(),
             unroll_hint_used: false,
             str_literal_contents: std::cell::RefCell::new(HashMap::new()),
             static_record_globals: std::cell::RefCell::new(HashMap::new()),
@@ -1403,6 +1407,8 @@ impl<'ctx> Codegen<'ctx> {
         self.unroll_hint = if self.ir_anon_prefix.is_empty() { lin_ir::unroll_hint::constant_trip_tail_loops(module) } else { Default::default() };
         self.unroll_hint_used |= !self.unroll_hint.is_empty();
         self.scan_loops = if self.ir_anon_prefix.is_empty() { lin_ir::unroll_hint::scan_tail_loops(module) } else { Default::default() };
+        // The search skips the loop's blocks, which coverage counts and a debugger steps through.
+        self.arg_extremes = if self.coverage.is_none() && !self.debug { lin_ir::arg_extreme::find(module) } else { Default::default() };
 
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
@@ -1747,6 +1753,24 @@ impl<'ctx> Codegen<'ctx> {
                         tco_owns.push(None);
                     }
                 }
+                for spec in self.arg_extremes.get(&func.id).cloned().unwrap_or_default() {
+                    let lin_ir::arg_extreme::Site::Entry { counter, best } = spec.site else { continue };
+                    let int_ty = |i: usize| self.slot_type(&func.params[i].1).into_int_type();
+                    let (counter_ty, best_ty) = (int_ty(counter), int_ty(best));
+                    let c0 = self.builder.load(counter_ty, param_allocs[counter], "arg_c0").into_int_value();
+                    let b0 = self.builder.load(best_ty, param_allocs[best], "arg_b0").into_int_value();
+                    let param = |cg: &mut Self, source: &lin_ir::arg_extreme::Source| -> BasicValueEnum<'ctx> {
+                        let lin_ir::arg_extreme::Source::Param(k) = source else {
+                            unreachable!("a tail-recursive loop's invariant is a parameter or a global: {source:?}")
+                        };
+                        cg.builder.load(cg.slot_type(&func.params[*k].1), param_allocs[*k], "arg_param")
+                    };
+                    let (c, b) = self.emit_arg_extreme_guard(&spec, c0, b0, &param, &mut ir_global_vals);
+                    for (slot, ty, v) in [(counter, counter_ty, c), (best, best_ty, b)] {
+                        let v = self.builder.build_int_truncate_or_bit_cast(v, ty, "arg_state").unwrap();
+                        self.builder.store(param_allocs[slot], v);
+                    }
+                }
                 if let Some(first_ir_bb) = func.blocks.first().and_then(|b| ir_block_to_llvm.get(&b.id)) {
                     self.builder.unconditional_branch(*first_ir_bb);
                 }
@@ -1775,6 +1799,8 @@ impl<'ctx> Codegen<'ctx> {
             // back-edge incoming values (e.g. a loop's `i+1`, defined in a block emitted
             // after the header) are available in temp_map when we wire up the edges.
             let mut pending_phis: Vec<(inkwell::values::PhiValue<'ctx>, Vec<(lir::Temp, lir::BlockId)>)> = Vec::new();
+            // Incoming values that replace a loop header phi's own: `(phi temp, predecessor, value)`.
+            let mut arg_extreme_incomings: Vec<(lir::Temp, lir::BlockId, BasicValueEnum<'ctx>)> = Vec::new();
             // A pair-typed IR phi, split into its tag and payload phis (`flat_nullable`: the `{ i1, i64 }` pair).
             let mut pending_pair_phis: Vec<(inkwell::values::PhiValue<'ctx>, inkwell::values::PhiValue<'ctx>, bool, Vec<(lir::Temp, lir::BlockId)>)> = Vec::new();
 
@@ -4854,6 +4880,27 @@ impl<'ctx> Codegen<'ctx> {
                     }
                     Terminator::Jump(target) => {
                         let target_bb = ir_block_to_llvm[target];
+                        for spec in self.arg_extremes.get(&func.id).cloned().unwrap_or_default() {
+                            let lin_ir::arg_extreme::Site::Preheader { pred, header, counter_phi, best_phi, counter_init, best_init } = spec.site else { continue };
+                            if pred != block.id || header != *target {
+                                continue;
+                            }
+                            let value = |t: lir::Temp| *temp_map.get(&t).unwrap_or_else(|| panic!("arg_extreme: undefined temp {t:?}"));
+                            let (c0, b0) = (value(counter_init).into_int_value(), value(best_init).into_int_value());
+                            let outside = |_: &mut Self, source: &lin_ir::arg_extreme::Source| -> BasicValueEnum<'ctx> {
+                                let lin_ir::arg_extreme::Source::Temp(t) = source else {
+                                    unreachable!("an inline loop's invariant is a temp or a global: {source:?}")
+                                };
+                                value(*t)
+                            };
+                            let (c, b) = self.emit_arg_extreme_guard(&spec, c0, b0, &outside, &mut ir_global_vals);
+                            // The phis' LLVM types are those of their initial values.
+                            for (phi, ty, v) in [(counter_phi, c0.get_type(), c), (best_phi, b0.get_type(), b)] {
+                                let v = self.builder.build_int_truncate_or_bit_cast(v, ty, "arg_state").unwrap();
+                                arg_extreme_incomings.push((phi, block.id, v.into()));
+                            }
+                            ir_block_exit.insert(block.id, self.builder.get_insert_block().unwrap());
+                        }
                         self.builder.unconditional_branch(target_bb);
                     }
                     Terminator::CondJump { cond, then_block, else_block } => {
@@ -5037,7 +5084,11 @@ impl<'ctx> Codegen<'ctx> {
                     // Use the predecessor's EXIT block (where its branch to the merge was
                     // actually emitted), not its entry block.
                     let pred_bb = ir_block_exit.get(pred_block).or_else(|| ir_block_to_llvm.get(pred_block));
-                    if let (Some(&v), Some(&pred_bb)) = (temp_map.get(val_temp), pred_bb) {
+                    let replaced = arg_extreme_incomings
+                        .iter()
+                        .find(|(dst, pred, _)| pred == pred_block && temp_map.get(dst) == Some(&phi.as_basic_value()))
+                        .map(|(_, _, v)| *v);
+                    if let (Some(v), Some(&pred_bb)) = (replaced.or_else(|| temp_map.get(val_temp).copied()), pred_bb) {
                         phi.add_incoming(&[(&v, pred_bb)]);
                     }
                 }
