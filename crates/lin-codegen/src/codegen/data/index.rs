@@ -2487,7 +2487,6 @@ impl<'ctx> Codegen<'ctx> {
         }
         let (field_off, _total) = Self::sealed_field_layout(&fields, field);
         let fld_ty = fields.get(field).cloned().unwrap_or(Type::Null);
-        let llvm_fld = self.llvm_type(&fld_ty);
 
         // Normalise idx to i64.
         let idx = if idx.is_int_value() {
@@ -2562,6 +2561,10 @@ impl<'ctx> Codegen<'ctx> {
             phi.add_incoming(&[(&fe_fld_p, fe_fld_p_exit), (&fd_fld_p, fd_fld_p_exit)]);
             phi.as_basic_value().into_pointer_value()
         };
+        if Self::field_slot(&fld_ty).is_tagged() {
+            return self.tagged_slot_read_as(fld_p.into(), result_ty);
+        }
+        let llvm_fld = self.llvm_type(&fld_ty);
         let loaded = self.builder.load(llvm_fld, fld_p, "sarr_fld");
         if &fld_ty == result_ty { loaded } else { self.compile_ir_coerce(loaded, &fld_ty, result_ty) }
     }

@@ -604,13 +604,13 @@ export val scan = <T, U>(arr: T[], init: U, f: (U, T) => U): U[] =>
 // @param keyFn  maps each element to its `String` group key.
 // @returns a `{ String: T[] }` map from key to the elements with that key, each group in source order.
 export val groupBy = <T>(arr: T[], keyFn: (T) => String): { String: T[] } =>
-  var result: { String: T[] } = {}
+  val result: { String: T[] } = {}
   arr.for(item =>
     val key = keyFn(item)
     // A group already in the map is read as a `T[]` aliasing the stored array, so the typed
     // `push` extends it in place; only the first item of a key stores a new array.
     val group = result[key]
-    return match group
+    match group
       is Null => result[key] = [item]
       else => push(group, item)
   )
@@ -621,7 +621,7 @@ export val groupBy = <T>(arr: T[], keyFn: (T) => String): { String: T[] } =>
 // @param keyFn  maps each element to its `String` bucket key.
 // @returns a `{ String: Int32 }` map from key to the number of elements with that key.
 export val countBy = <T>(arr: T[], keyFn: (T) => String): { String: Int32 } =>
-  var result: { String: Int32 } = {}
+  val result: { String: Int32 } = {}
   arr.for(item =>
     val key = keyFn(item)
     // `result[key]` is `Int32 | Null`; only the positive `is Int32` match arm narrows it (an

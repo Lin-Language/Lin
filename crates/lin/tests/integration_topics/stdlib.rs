@@ -3254,3 +3254,47 @@ print(toString(blockTail(10)))
 "####, &["28", "29", "28", "31", "21"]),
     ]);
 }
+
+/// `groupBy`'s per-row loop reads its map and grows the groups without taking a reference on the
+/// map or boxing the callback's discarded result.
+#[test]
+fn test_group_by_loop_takes_no_reference_on_its_map() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_groupby_{}_{id}.lin", std::process::id()));
+    let bin_path = src_path.with_extension("");
+    fs::write(
+        &src_path,
+        r#"
+import { print } from "std/io"
+import { groupBy, length } from "std/array"
+
+val words = ["apple", "avocado", "banana", "cherry", "cantaloupe"]
+val groups = words.groupBy(w => if w < "b" then "a" else if w < "c" then "b" else "c")
+print("${length(groups["a"] ?? [])} ${length(groups["b"] ?? [])} ${length(groups["c"] ?? [])}")
+"#,
+    )
+    .unwrap();
+    let build = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_DUMP_FINAL_IR", "groupBy")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&src_path);
+    assert!(build.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&build.stderr));
+    let out = Command::new(&bin_path).output().unwrap();
+    let _ = fs::remove_file(&bin_path);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2 1 2");
+    let dump = String::from_utf8_lossy(&build.stderr).to_string() + &String::from_utf8_lossy(&build.stdout);
+    let body = dump
+        .split("=== FINAL fn ")
+        .find(|f| f.starts_with("groupBy$"))
+        .expect("the specialised groupBy in the IR dump");
+    let kept: Vec<&str> = body
+        .lines()
+        .filter(|l| (l.contains("Retain {") && l.contains("ty: Map")) || (l.contains("Coerce {") && l.contains("to_ty: Union([Array")))
+        .filter(|l| !l.contains("from_ty: Union"))
+        .collect();
+    assert!(kept.is_empty(), "per-row work is back:\n{}", kept.join("\n"));
+}

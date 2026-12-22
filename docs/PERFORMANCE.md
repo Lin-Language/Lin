@@ -384,6 +384,7 @@ dominate the function's exits (a loop or branch body) is never freed by its crea
 | **Convention-aware elision.** `Borrow`/`Inout` parameters (non-escaping array arguments, e.g. `set(arr, i, v)`) are not interference, including calls into imports (conventions threaded across modules) | `rc_elide.rs` | `a8a2b23a`, `ef05dede` | nbody 779 → 358 ms; RAPTOR GROUP −5% |
 | **Borrowed container bases.** The container of an `Index`/`IndexSet` is borrowed | lowering | `d4d0123e` | |
 | **Read-only borrowed results.** A field, element or map-get result used only for reads is a borrowed view (no clone or retain), for unions too | `rc_elide.rs`, `rc_insert` | `e97c95d0`, `a99da7de`, `049df279` | RAPTOR clones −53%, −8–12% |
+| **Record elements read in place.** An `Index` of a packed record array whose result is only read for its fields becomes one `SealedArrayFieldGet` per field, before ownership insertion: the element takes no reference (an inline element is not copied out), and each field is a view of the array, retained only across something that may change it (a called closure field keeps its own retain) | `lin-ir/src/elem_field_fuse.rs` | | closures 634 → 597 ms |
 | **Immutable globals are borrowed.** Reads of a top-level `val` take no reference | lowering | `fab1fd9f` | nbody 1319 → 779 ms |
 | **Immutable pinned records** (§ Immutability inference): borrowed reads need no reference across calls | `rc_insert::immutable_pinned` | #906 | |
 | **A sealed array passed through as `AnyVal[]`** is an alias, not a retain/release pair | `rc_insert` | `131a9f0e` | |
@@ -516,6 +517,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Packed-array views.** `for`/`length`/`map`/`reduce`/`some`/`every`/`join` read fields in place from packed record arrays; `arr[i]["f"]` is one fused read for packed and boxed arrays | lowering, codegen `SealedArrayFieldGet`, `BoxedArrayFieldGet` | `a28c1097`, `ca5832ea`, `a7ea9daa`, `0c914f93`, `f93ebd0e`, `4de24771` | in-place iteration ~4.5x |
 | **Native record-array specialisations** of `sortBy`, `minBy`, `maxBy`, `partition`, `sort`, `reverse`, `unique`, `take`, `drop`, `filter`, `slice`, `chunk`, `groupBy`; pointer-copy slice/copy | stdlib + lowering | #838, #927, #926, #625 | |
 | **Sorting.** `sortBy` sorts a key array by a runtime index sort (no closure call per comparison; direct compare for uniform numeric keys, `i64` keys kept); `minBy`/`maxBy` are typed folds; literal comparators get an inline unboxed merge sort | runtime, lowering | #678, #720, #629, #732, `7d47ec83`, `98df4f97` | |
+| **Integer sort keys.** A flat `Int32`/`Int64` key array is sorted as packed `(key - min, index)` words: `sort_unstable` below 1500 keys, 11-bit LSD radix passes above (constant digits skipped); already ascending or strictly descending keys are answered in one scan. Keys too wide to pack keep the pair sort | runtime | | analytics 749 → 536 ms |
 | **Typed `sum`/`product`** overloads | stdlib | #732 | |
 | **Capture-free local functions are called by name**, with their declared return | lowering | #869 | |
 | **Direct dispatch of `find`/`some`/`every` with bare-function predicates** | lowering | `c6146e27` | |
@@ -589,6 +591,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Immutable top-level `val` globals** are interned constants GlobalOpt can fold | codegen | `b0977c6d` | |
 | **Math intrinsics.** `sqrt`/`abs`/`floor`/`ceil` lower to LLVM intrinsics | codegen | `ffe4991e` | nbody −5% |
 | **Stable layout.** Functions and non-fallthrough blocks are aligned to 64 bytes (`LIN_LAYOUT_FLAGS`), so timings do not depend on where the linker places code | codegen | #322, #365 | |
+| **SLP capped at 128 bits** (`-slp-max-reg-size`, applied before the optimisation pipeline). Wider straight-line stores lose more to lane shuffles and store forwarding than they gain; loop vectorisation keeps the full width, and LLVM does not apply the limit to every SLP tree. `LIN_SLP_MAX_BITS=<n>` changes the cap, `0` removes it | codegen | | nbody 834 → 679 ms |
 | **Dead-code stripping** at link (`--gc-sections` / `-dead_strip`); the bundled musl runtime archive is shrunk | `lin-compile` | `3c392575`, #72 | test-suite link 109 s → 22 s |
 | **Profile-guided optimisation**, opt-in (`LIN_PGO_GEN=1`, `LIN_PGO_USE=<profdata>`) | `lin-codegen` | `16a94cf6` | |
 
@@ -598,6 +601,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 |---|---|---|---|
 | **CSV loading.** Unquoted bytes bulk-copied, field buffers pooled, intern table borrowed once per row, string maps committed up front, unused columns skipped, header keys interned | runtime, `std/csv` | `4c277336`, `840284d7`, `c3137b30`, #867, `0acff3a0`, `5bcafebd` | |
 | **Algorithmic stdlib fixes.** csv scanners O(N²) → O(N), `buildQuery` via `join`, `chunk` via `slice`, `sliding` O(w), `unique` single probe, `append`/`prepend`/`groupBy` as runtime intrinsics | stdlib | `90406c8c`, `5961181b`, `baa5fc2a`, `673951df`, `d8e50b0e`, `3ee9c9f6` | csv ~60x on large input |
+| **`groupBy` per-row work.** The map is a `val` (not a captured cell read and retained per row) and the callback's `match` is a statement (no boxed, discarded result) | stdlib | | about 40 ms of 750 on analytics |
 | **Typed `unique` over record arrays.** Record elements are deduplicated with a structural hash of their fields plus the typed same-layout equality (no per-element key string or box); records with array/map/tagged fields keep the dynamic key path | runtime `array.rs`/`sealed.rs` | #596 | `micro_unique_records` 100k records x10: 1960 ms to 19 ms (~100x) |
 | **Faster `fromJson`.** Map values validated by a slot-table pass, union probes without path clones, object fields read by byte key | runtime `decode.rs` | #217, `a0dae76f`, `9c7a72a4` | `micro_fromjson_map` −41% |
 | **Threads.** Scalar worker replies and cached-box messages cross threads without a copy | runtime | #449 | |

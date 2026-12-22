@@ -901,6 +901,7 @@ impl<'ctx> Codegen<'ctx> {
             }
         };
 
+        set_llvm_options();
         let options = PassBuilderOptions::create();
         use inkwell::context::AsContextRef;
         let ctx = self.module.get_context().as_ctx_ref();
@@ -939,7 +940,7 @@ impl<'ctx> Codegen<'ctx> {
             )
             .ok_or("Failed to create target machine")?;
 
-        set_layout_options();
+        set_llvm_options();
         machine
             .write_to_file(&self.module, FileType::Object, output_path)
             .map_err(|e| e.to_string())
@@ -5106,26 +5107,52 @@ fn type_mentions_typevar(ty: &Type) -> bool {
 /// code. `--align-loops` does not help here (the loop was already fall-through-aligned inside
 /// the function); function alignment pins the whole function's position. `--align-all-nofallthru-blocks=6` additionally puts blocks reached only by a jump (loop headers after a `jmp`) on a 64-byte line, so a loop's position no longer depends on how much code precedes it inside its function (dijkstra `step`, #346 investigation). Override or disable with
 /// `LIN_LAYOUT_FLAGS` (whitespace-separated LLVM options, e.g. `--align-all-functions=4`).
-fn set_layout_options() {
+fn layout_options() -> Vec<String> {
+    let default = "--align-all-functions=6 --align-all-nofallthru-blocks=6";
+    let raw = std::env::var("LIN_LAYOUT_FLAGS").unwrap_or_else(|_| default.to_string());
+    // Only codegen options are supported. `-help`/`-version`/`-print-*` make LLVM's option
+    // parser call exit(0), so refuse them (and fall back to the default).
+    let bad = |t: &str| {
+        let n = t.trim_start_matches('-');
+        n.starts_with("help") || n.starts_with("version") || n.starts_with("print-")
+    };
+    let raw = if raw.split_whitespace().any(bad) {
+        eprintln!("warning: LIN_LAYOUT_FLAGS ignored: help/version/print-* options are not supported");
+        default.to_string()
+    } else {
+        raw
+    };
+    raw.split_whitespace().map(str::to_string).collect()
+}
+
+/// Register width the SLP vectoriser is told it has, which bounds its store chains (LLVM does not
+/// apply it to every other kind of SLP tree). Wider straight-line stores cost more in lane shuffles
+/// and store-forwarding stalls than they save. The loop vectoriser is not affected.
+/// `LIN_SLP_MAX_BITS=<n>` changes the cap; `0` leaves LLVM's default.
+fn slp_option() -> Option<String> {
+    let bits = match std::env::var("LIN_SLP_MAX_BITS") {
+        Ok(v) => v.trim().parse::<u32>().unwrap_or_else(|_| {
+            eprintln!("warning: LIN_SLP_MAX_BITS ignored: expected a number of bits");
+            128
+        }),
+        Err(_) => 128,
+    };
+    (bits != 0).then(|| format!("-slp-max-reg-size={bits}"))
+}
+
+/// Apply the process-wide LLVM options. Must run before the optimisation pipeline, which reads the
+/// vectoriser's, as well as before object emission, which reads the layout ones.
+fn set_llvm_options() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        let mut options = layout_options();
+        // LLVM exits on an option given twice, so one named in `LIN_LAYOUT_FLAGS` takes precedence.
+        if !options.iter().any(|o| o.trim_start_matches('-').starts_with("slp-max-reg-size")) {
+            options.extend(slp_option());
+        }
         let argv0 = CString::new("lin").unwrap();
-        let default = "--align-all-functions=6 --align-all-nofallthru-blocks=6";
-        let raw = std::env::var("LIN_LAYOUT_FLAGS").unwrap_or_else(|_| default.to_string());
-        // Only codegen options are supported. `-help`/`-version`/`-print-*` make LLVM's option
-        // parser call exit(0), so refuse them (and fall back to the default).
-        let bad = |t: &str| {
-            let n = t.trim_start_matches('-');
-            n.starts_with("help") || n.starts_with("version") || n.starts_with("print-")
-        };
-        let raw = if raw.split_whitespace().any(bad) {
-            eprintln!("warning: LIN_LAYOUT_FLAGS ignored: help/version/print-* options are not supported");
-            default.to_string()
-        } else {
-            raw
-        };
-        let args: Vec<CString> = raw.split_whitespace().map(|s| CString::new(s).unwrap()).collect();
+        let args: Vec<CString> = options.into_iter().map(|s| CString::new(s).unwrap()).collect();
         let mut argv: Vec<*const std::os::raw::c_char> = vec![argv0.as_ptr()];
         argv.extend(args.iter().map(|a| a.as_ptr()));
         let _guard = LLVM_OPTIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5140,7 +5167,7 @@ fn set_layout_options() {
 }
 
 /// LLVM's `cl::ParseCommandLineOptions` mutates process-global state and is not thread-safe;
-/// every caller (PGO-use, layout options) takes this lock.
+/// every caller (PGO-use, `set_llvm_options`) takes this lock.
 static LLVM_OPTIONS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// `(block, temp) -> types` where `block` is entered only through the TRUE edge of a

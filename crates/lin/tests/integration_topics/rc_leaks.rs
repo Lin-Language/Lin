@@ -11194,3 +11194,166 @@ print(total)
         "sum_array_build_write_copy_drop",
     );
 }
+
+/// Record elements read only for their fields are read in place (no reference on the element). Every
+/// field must then survive whatever the code after the read does to the array: a closure that
+/// overwrites the slot it came from and grows the array, stores through another name for it, a
+/// reassigned `var`, and a `frozen()` array, whose elements are inline.
+const ELEMENT_FIELD_DEFS: &str = r#"import { print } from "std/io"
+import { push, length, set } from "std/array"
+import { for, range, reduce } from "std/iter"
+import { toString } from "std/string"
+import { frozen } from "std/async"
+
+type Pt = { "x": Int32 }
+type H = { "name": String, "run": (Int32) => Int32, "tags": String[], "at": Pt, "seen": { String: Int32 } }
+
+var hs: H[] = []
+
+val mk = (i: Int32): H =>
+  val label = "h-${i}"
+  val bias = [i, i + 1]
+  return {
+    "name": label,
+    "run": (x: Int32): Int32 => x + bias[0] + length(label),
+    "tags": [label, "t-${i}"],
+    "at": { "x": i * 10 },
+    "seen": { "k-${i}": i }
+  }
+
+val clobber = (n: Int32): H =>
+  val label = "c-${n}"
+  return {
+    "name": label,
+    "run": (x: Int32): Int32 =>
+      set(hs, 0, mk(n + 100))
+      set(hs, 1, mk(n + 101))
+      range(0, 40).for(i => push(hs, mk(i)))
+      return x + length(label),
+    "tags": [label],
+    "at": { "x": n },
+    "seen": { "c": n }
+  }
+
+val reset = (): Null =>
+  hs = []
+  push(hs, clobber(1))
+  push(hs, clobber(2))
+  null
+
+val callEach = (list: H[]): Int32 => list.reduce(0, (acc, h) => h["run"](acc))
+
+val first = (list: H[], other: H[]): String =>
+  val h = list[0]
+  val name = h["name"]
+  val tags = h["tags"]
+  val at = h["at"]
+  val seen = h["seen"]
+  set(other, 0, mk(7))
+  return "${name} ${tags[0]} ${at["x"]} ${toString(seen)}"
+
+val closureThenOverwrite = (list: H[]): Int32 =>
+  val f = list[0]["run"]
+  val g = list[1]["run"]
+  set(list, 0, mk(8))
+  set(list, 1, mk(9))
+  return f(1) + g(1)
+
+val fieldOverwrite = (list: H[]): String =>
+  val h = list[0]
+  val name = h["name"]
+  list[0]["name"] = "replaced-${length(name)}"
+  list[0]["run"] = (x: Int32): Int32 => x
+  return "${name} ${list[0]["name"]}"
+
+var cur: H[] = []
+
+val viaVar = (): String =>
+  val h = cur[0]
+  val name = h["name"]
+  cur = []
+  return name
+
+val names = (list: H[]): String => list.reduce("", (acc, h) => "${acc}${h["name"]}${h["tags"][1]}${h["at"]["x"]};")
+"#;
+
+const ELEMENT_FIELD_MAIN: &str = r#"reset()
+print(toString(callEach(hs)))
+reset()
+print(first(hs, hs))
+reset()
+print(toString(closureThenOverwrite(hs)))
+reset()
+print(fieldOverwrite(hs))
+val reassigning: H[] = []
+push(reassigning, mk(3))
+cur = reassigning
+print(viaVar())
+val inline: H[] = []
+push(inline, mk(4))
+push(inline, mk(5))
+val sealedInline = frozen(inline)
+print(names(sealedInline))
+print(toString(callEach(sealedInline)))
+"#;
+
+#[test]
+fn test_fields_read_in_place_from_a_record_element_outlive_the_element() {
+    assert_eq!(
+        run(&format!("{ELEMENT_FIELD_DEFS}{ELEMENT_FIELD_MAIN}")),
+        ["110", "c-1 c-1 1 {\"c\": 1}", "8", "c-1 replaced-3", "h-3", "h-4t-440;h-5t-550;", "15"]
+    );
+}
+
+#[test]
+fn test_fields_read_in_place_from_a_record_element_do_not_leak_per_call() {
+    assert_no_per_call_leak(
+        |n| format!(
+            r#"{ELEMENT_FIELD_DEFS}
+range(0, {n}).for(i =>
+  reset()
+  val a = callEach(hs)
+  reset()
+  val b = first(hs, hs)
+  val c = closureThenOverwrite(hs)
+  val d = fieldOverwrite(hs)
+  cur = [mk(i)]
+  val e = viaVar()
+  null
+)
+reset()
+"#
+        ),
+        "elem_field",
+    );
+}
+
+#[test]
+fn test_calling_a_closure_field_takes_no_reference_on_the_record() {
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+import { push } from "std/array"
+import { reduce } from "std/iter"
+import { toString } from "std/string"
+
+type Handler = { "kind": Int32, "run": (Int32) => Int32 }
+
+val applyAll = (handlers: Handler[], x: Int32): Int32 =>
+  handlers.reduce(x, (acc, h) => h["run"](acc))
+
+val handlers: Handler[] = []
+push(handlers, { "kind": 0, "run": (x: Int32): Int32 => x + 1 })
+print(toString(applyAll(handlers, 1)))
+"#,
+    );
+    let start = ir
+        .match_indices("\ndefine ")
+        .map(|(i, _)| i)
+        .find(|&i| ir[i + 1..].lines().next().is_some_and(|l| l.contains("applyAll(")))
+        .expect("a definition of applyAll");
+    let end = start + ir[start..].find("\n}").unwrap();
+    let body = &ir[start..end];
+    assert!(body.contains("sarr_fld"), "expected the field to be read out of the array:\n{body}");
+    assert!(!body.contains("smat_") && !body.contains("lin_sealed_alloc"), "the element is still materialised:\n{body}");
+}
