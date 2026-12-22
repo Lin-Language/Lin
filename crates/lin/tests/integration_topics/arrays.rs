@@ -6726,3 +6726,75 @@ print(spread(xs, (x: Int32): Int32[] => [x, x]))
     let local = format!("import {{ print }} from \"std/io\"\n{}{body}", wraps.replace("export ", ""));
     assert_eq!(run(&local), want, "local");
 }
+
+/// Sum types are held as bare nodes where other unions are boxes, so a generic wrapper around a combinator
+/// must cross that boundary both ways.
+const SUM_WRAPPERS: &str = r#"import { reduce, find } from "std/iter"
+export type Sum = { "k": "a", "v": Int32 } | { "k": "b" }
+export type Enum = { "k": "p" } | { "k": "q" }
+export type Tree = { "k": "leaf" } | { "k": "node", "l": Tree, "v": Int32 }
+export val fold = <T>(ys: Int32[], init: T, f: (T, Int32) => T): T => ys.reduce(init, f)
+export val first = <T>(ys: T[], p: (T) => Boolean): T | Null => ys.find(p)
+"#;
+
+const SUM_WRAPPERS_BODY: &str = r#"val two = [1, 2]
+val boom = (x: Int32): Int32 => if x == 9 then two[9] else x
+val grow = (a: Sum, x: Int32): Sum => { "k": "a", "v": boom(x) }
+val run = (ys: Int32[]): Null =>
+  val s: Sum = { "k": "b" }
+  val e: Enum = { "k": "p" }
+  val t: Tree = { "k": "leaf" }
+  val o: Sum | Null = null
+  val seven: Sum = { "k": "a", "v": 7 }
+  print("${fold(ys, s, grow)}")
+  print("${fold(ys, s, (a: Sum, x: Int32): Sum => { "k": "a", "v": boom(x) })}")
+  print("${fold(ys, seven, (a: Sum, x: Int32): Sum => a)}")
+  print("${fold(ys, e, (a: Enum, x: Int32): Enum => { "k": "q" })}")
+  print("${fold(ys, t, (a: Tree, x: Int32): Tree => { "k": "node", "l": a, "v": boom(x) })}")
+  print("${fold(ys, o, (a: Sum | Null, x: Int32): Sum | Null => { "k": "a", "v": boom(x) })}")
+  val xs: Sum[] = [{ "k": "b" }, { "k": "a", "v": ys.length() }]
+  print("${first(xs, (x: Sum): Boolean => x["k"] == "a")}")
+  val unused = first(xs, (x: Sum): Boolean => true)
+  print("${first(xs, (x: Sum): Boolean => false)}")
+run([])
+run([1, 2])
+val faulted = await(async(() => run([1, 9])))
+print(if faulted is Error then "faulted" else "no fault")
+"#;
+
+#[test]
+fn test_sum_type_results_of_combinators_in_generic_wrappers() {
+    let header = "import { print } from \"std/io\"\nimport { length } from \"std/array\"\nimport { async, await } from \"std/async\"\n";
+    let want: Vec<String> = [
+        r#"{"k": "b"}"#,
+        r#"{"k": "b"}"#,
+        r#"{"k": "a", "v": 7}"#,
+        r#"{"k": "p"}"#,
+        r#"{"k": "leaf"}"#,
+        "null",
+        r#"{"k": "a", "v": 0}"#,
+        "null",
+        r#"{"k": "a", "v": 2}"#,
+        r#"{"k": "a", "v": 2}"#,
+        r#"{"k": "a", "v": 7}"#,
+        r#"{"k": "q"}"#,
+        r#"{"k": "node", "l": {"k": "node", "l": {"k": "leaf"}, "v": 1}, "v": 2}"#,
+        r#"{"k": "a", "v": 2}"#,
+        r#"{"k": "a", "v": 2}"#,
+        "null",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let imported = format!(
+        "{header}import {{ Sum, Enum, Tree, fold, first }} from \"./{{LIB}}\"\n{SUM_WRAPPERS_BODY}"
+    );
+    let out = run_asan_case_lib(&imported, Some(SUM_WRAPPERS), false, false).unwrap();
+    assert_eq!(out[..want.len()], want[..], "imported");
+    assert_eq!(out.last().unwrap(), "faulted", "imported");
+    if let Some(checked) = run_asan_case_lib(&imported, Some(SUM_WRAPPERS), true, true) {
+        assert_eq!(checked, out, "imported, under ASan");
+    }
+    let local = format!("{header}{}{SUM_WRAPPERS_BODY}", SUM_WRAPPERS.replace("export ", ""));
+    assert_eq!(run_asan_case(&local, false, false), Some(out), "local");
+}
