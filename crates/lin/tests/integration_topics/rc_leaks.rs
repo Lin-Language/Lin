@@ -11489,3 +11489,185 @@ print("${{length(g)}}")
         "string_append",
     );
 }
+
+// Every way of writing a reducer, faulting on the second element so the accumulator being held is one the first
+// call made.
+const REDUCE_FAULT_SRC: &str = r#"import { print } from "std/io"
+import { map, filter, range, for, reduce } from "std/iter"
+import { async, await } from "std/async"
+
+type R = { "n": Int32, "s": String }
+val boom = (n: Int32): Int32 =>
+  val two = [1, 2]
+  return two[n - 1]
+val pick = <F>(b: Boolean, f: F, g: F) => if b then f else g
+val step = (a: {T}, x: Int32): {T} => {STEP}
+val other = (a: {T}, x: Int32): {T} => a
+
+val lambda = (xs: Int32[]): Null => print(xs.reduce({INIT}, (a, x) => {STEP}))
+val indexed = (xs: Int32[]): Null => print(xs.reduce({INIT}, (a, x, i) => {STEP}))
+val named = (xs: Int32[]): Null => print(xs.reduce({INIT}, step))
+val value = (xs: Int32[]): Null => print(xs.reduce({INIT}, pick(true, step, other)))
+val counted = (): Null => print(range(1, 4).reduce({INIT}, (a, x) => {STEP}))
+val fused = (xs: Int32[]): Null => print(xs.map(x => x).filter(x => x > 0).reduce({INIT}, (a, x) => {STEP}))
+val variable = (xs: Int32[]): Null =>
+  val init: {T} = {INIT}
+  print(xs.reduce(init, step))
+  print(init)
+
+range(0, {N}).for(i =>
+  val a = await(async(() => lambda([1, 2, 3])))
+  val b = await(async(() => indexed([1, 2, 3])))
+  val c = await(async(() => named([1, 2, 3])))
+  val d = await(async(() => value([1, 2, 3])))
+  val e = await(async(() => counted()))
+  val f = await(async(() => fused([1, 2, 3])))
+  val g = await(async(() => variable([1, 2, 3])))
+  return if !(a is Error && b is Error && c is Error && d is Error && e is Error && f is Error && g is Error) then
+    print("no fault")
+)
+print("done")
+"#;
+
+fn assert_faulting_reduce_releases_its_accumulator(ty: &str, init: &str, step: &str, tag: &str) {
+    let src = |n: u32| {
+        REDUCE_FAULT_SRC.replace("{T}", ty).replace("{INIT}", init).replace("{STEP}", step).replace("{N}", &n.to_string())
+    };
+    if let Some(out) = run_asan_case(&src(3), true, true) {
+        assert_eq!(out, vec!["done"]);
+    }
+    assert_no_per_call_leak_with_slack(src, tag);
+}
+
+#[test]
+fn test_async_fault_in_reducer_frees_a_string_accumulator() {
+    assert_faulting_reduce_releases_its_accumulator("String", r#""""#, r#""${a}${boom(x)}""#, "reduce_fault_string");
+}
+
+#[test]
+fn test_async_fault_in_reducer_frees_a_record_accumulator() {
+    assert_faulting_reduce_releases_its_accumulator(
+        "R",
+        r#"{ "n": 0, "s": "" }"#,
+        r#"{ "n": boom(x), "s": "${a["s"]}x" }"#,
+        "reduce_fault_record",
+    );
+}
+
+#[test]
+fn test_async_fault_in_reducer_frees_an_array_accumulator() {
+    assert_faulting_reduce_releases_its_accumulator("String[]", r#"["z"]"#, r#"["${boom(x)}${a[0]}"]"#, "reduce_fault_array");
+}
+
+#[test]
+fn test_async_fault_after_a_union_value_merged_from_branches_frees_it() {
+    let src = |n: u32| {
+        r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { async, await } from "std/async"
+
+type U = String | Int32
+val two = [1, 2]
+val mk = (n: Int32): U => "u${n}"
+val run = (at: Int32): Null =>
+  val init: U = mk(at)
+  val merged: U = if at % 2 == 0 then init else mk(at + 1)
+  print(two[9])
+  print("${init} ${merged}")
+range(0, {N}).for(i =>
+  val a = await(async(() => run(i)))
+  return if !(a is Error) then print("no fault")
+)
+print("done")
+"#
+        .replace("{N}", &n.to_string())
+    };
+    if let Some(out) = run_asan_case(&src(3), true, true) {
+        assert_eq!(out, vec!["done"]);
+    }
+    assert_no_per_call_leak_with_slack(src, "fault_merged_union");
+}
+
+fn assert_fault_after_releases_everything(body: &str, tag: &str) {
+    let src = |n: u32| {
+        r#"import { print } from "std/io"
+import { range, for, reduce } from "std/iter"
+import { async, await } from "std/async"
+
+type R = { "n": Int32, "s": String }
+type U = String | Int32
+val two = [1, 2]
+val mk = (n: Int32): U => "u${n}"
+val global: U = mk(7)
+val run = (at: Int32): Null =>
+{BODY}
+range(0, {N}).for(i =>
+  val a = await(async(() => run(i)))
+  return if !(a is Error) then print("no fault")
+)
+print("done")
+"#
+        .replace("{BODY}", body)
+        .replace("{N}", &n.to_string())
+    };
+    if let Some(out) = run_asan_case(&src(3), true, true) {
+        assert_eq!(out, vec!["done"]);
+    }
+    assert_no_per_call_leak_with_slack(src, tag);
+}
+
+#[test]
+fn test_async_fault_while_a_boxed_record_is_still_in_use_frees_both_references() {
+    assert_fault_after_releases_everything(
+        r#"  val init: R = { "n": at, "s": "i${at}" }
+  val boxed: AnyVal = init
+  print(two[9])
+  print("${boxed} ${init}")"#,
+        "fault_boxed_record",
+    );
+    assert_fault_after_releases_everything(
+        r#"  val init: R = { "n": at, "s": "i${at}" }
+  val v = [1].reduce(init, (a, x) => a)
+  print(two[9])
+  print("${v} ${init}")"#,
+        "fault_record_after_reduce",
+    );
+}
+
+#[test]
+fn test_async_fault_after_a_branch_copies_a_union_value_frees_it() {
+    assert_fault_after_releases_everything(
+        r#"  val init: U = mk(at)
+  val picked: U = if at > 2 then init else global
+  print(two[9])
+  print("${picked} ${init}")"#,
+        "fault_branch_copy",
+    );
+}
+
+// A directly called reducer that takes the accumulator under its own type: the loop releases the old one
+// through that renaming, and a fault inside the reducer must release it too.
+#[test]
+fn test_fault_in_a_directly_called_reducer_releases_the_accumulator_it_takes_by_another_type() {
+    let src = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+import { async, await } from "std/async"
+val two = [1, 2]
+val boom = (x: Int32): Int32 => if x == 9 then two[9] else x
+val fold = <T>(ys: Int32[], init: T, f: (T, Int32) => T): T => ys.reduce(init, f)
+val run = (ys: Int32[]): Null =>
+  val init: Float64 | Null = 2.5
+  val r: Float64 | Null = fold(ys, init, (a: Float64 | Null, x0: Int32): Float64 | Null =>
+      val x = boom(x0)
+      return 1.5)
+  print("${r} ${init}")
+run([1, 2])
+val faulted = await(async(() => run([1, 2, 9])))
+print(if faulted is Error then "faulted" else "no fault")
+"#;
+    let want: Vec<String> = ["1.5 2.5", "faulted"].iter().map(|s| s.to_string()).collect();
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+    assert_eq!(run_asan_case(src, false, false), Some(want));
+}

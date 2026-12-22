@@ -4825,7 +4825,7 @@ fn array_branches_pushable(expected: &Type, expr: &lin_parse::ast::Expr) -> bool
     !matches!(expected, Type::Array(_)) || all_tails_array_literals(expr)
 }
 
-fn all_tails_array_literals(e: &lin_parse::ast::Expr) -> bool {
+pub(crate) fn all_tails_array_literals(e: &lin_parse::ast::Expr) -> bool {
     use lin_parse::ast::Expr;
     match e {
         Expr::Array(..) => true,
