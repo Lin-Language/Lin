@@ -6,9 +6,9 @@ name: Release
 # crate be independently cargo-packageable — which this binary-shipping workspace is not):
 #   1. release-pr: on every push to master, compute the next semver from the commits since
 #      the last vX.Y.Z tag, and keep a "chore: release vX.Y.Z" PR updated with the version
-#      bump (Cargo.toml + Cargo.lock) and regenerated CHANGELOG.md.
+#      bump (Cargo.toml + Cargo.lock) and a new CHANGELOG.md section.
 #   2. release: when that PR is merged, master's version has no matching tag yet, so this job
-#      creates the vX.Y.Z tag + GitHub release (git-cliff release notes) and triggers the
+#      creates the vX.Y.Z tag + GitHub release (notes: its CHANGELOG.md section) and triggers the
 #      binary build. Ordinary pushes are a no-op (the version already has a tag).
 #   3. attach-artifacts (build-binaries.yml with release_tag): every platform leg uploads its own
 #      tarball + VSIX to the release as soon as it succeeds, so a slow/failed/cancelled platform
@@ -81,7 +81,8 @@ jobs:
           # fails to resolve external deps. --workspace still only rewrites the workspace
           # members' own versions in Cargo.lock; external deps stay pinned.
           cargo update --workspace
-          git cliff --tag "v$next" -o CHANGELOG.md
+          # Prepend rather than regenerate: earlier sections can hold hand-written notes.
+          git cliff --unreleased --tag "v$next" --prepend CHANGELOG.md
 
       - name: Create/update release PR
         if: steps.ver.outputs.changed == 'true'
@@ -98,8 +99,9 @@ jobs:
             `release` job tags the merge commit, publishes the GitHub release, and attaches the
             platform binaries/VSIX.
 
-            This PR bumps the workspace version and regenerates `CHANGELOG.md`. It is kept up to
-            date on every push to `master`; close it to skip the release.
+            This PR bumps the workspace version and adds the new section to `CHANGELOG.md`, which
+            becomes the GitHub release notes. It is kept up to date on every push to `master`;
+            close it to skip the release.
 
   release:
     name: Release
@@ -116,11 +118,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install git-cliff
-        uses: taiki-e/install-action@v2
-        with:
-          tool: git-cliff@2.13.1
-
       - name: Tag + release when a version bump has landed
         id: tag
         env:
@@ -134,6 +131,8 @@ jobs:
             exit 0
           fi
           echo "Version $version has no tag — the release PR has merged. Cutting the release."
+          # Before the tag exists, so a changelog without this version stops the release.
+          scripts/release-notes.sh "$version" > "$RUNNER_TEMP/release-notes.md"
           # Tag the commit that bumped the workspace version (the release-PR merge), not HEAD: this
           # run may be a later push whose release job replaced the merge run's queued one. Walk
           # master's first-parent history back to the oldest consecutive commit still at $version.
@@ -154,17 +153,15 @@ jobs:
           vsix_version=$(scripts/release-versions.sh vsix "$bump")
           echo "VSIX version: $vsix_version"
           echo "vsix_version=$vsix_version" >> "$GITHUB_OUTPUT"
-          # Check it out so the tag and the git-cliff notes (--unreleased = since the last tag, up
-          # to HEAD) both cover exactly the released commit, not any later pushes.
+          # Check it out so the tag covers exactly the released commit, not any later pushes.
           git checkout --detach "$bump"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "v$version" -m "Release v$version"
           git push origin "v$version"
-          git cliff --unreleased --tag "v$version" --strip all > release-notes.md
           gh release create "v$version" \
             --title "v$version" \
-            --notes-file release-notes.md \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
             --latest
           echo "released=true" >> "$GITHUB_OUTPUT"
 

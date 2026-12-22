@@ -30,6 +30,7 @@ tag_pattern = "v[0-9]*"
 topo_order = false
 sort_commits = "oldest"
 commit_parsers = [
+  { message = "^Merge (pull request|branch|remote-tracking branch) ", skip = true },
   { message = "^feat", group = "Features" },
   { message = "^fix", group = "Bug Fixes" },
   { message = "^perf", group = "Performance" },
