@@ -2,9 +2,7 @@
 //
 // Threads a SINGLE record through field-read + reconstruct cycles, so FIELD
 // ACCESS dominates. State is a NAMED all-scalar record type, so it gets Lin's
-// sealed-record struct layout: each `s["a"]` read is a constant-offset load, not
-// a boxed string-keyed `lin_object_get` hash lookup. This is exactly what the
-// sealed-record work (Stages 1/2) accelerates.
+// sealed-record struct layout: each `s["a"]` read is a constant-offset load.
 //
 // The mix is a bounded LCG-style update keeping every value in [0, MOD) so it is
 // bit-identical across i64 / int64 / JS-BigInt / Python-int (the transient
