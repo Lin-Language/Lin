@@ -1712,8 +1712,8 @@ impl<'ctx> Codegen<'ctx> {
             // pointer and `is_new` alloca produced by the upsert call at Index-emit time.
             // Used at IndexSet-emit time to write the new value directly into the already-located slot.
             // Key = Index.key temp, Value = (Index.dst, slot_ptr, is_new_alloca).
-            // Cross-block case: Index.object and IndexSet.object may be different temps (both
-            // GlobalValGet of the same slot); the IR pass has already validated soundness, so
+            // Cross-block case: Index.object and IndexSet.object may be different temps (two loads
+            // of one global slot or cell); the IR pass has already validated soundness, so
             // matching on key_temp alone is sufficient.
             let mut upsert_slot_map: StdMap<lir::Temp, (lir::Temp, inkwell::values::PointerValue<'ctx>, inkwell::values::PointerValue<'ctx>)> = StdMap::new();
 
@@ -4030,7 +4030,8 @@ impl<'ctx> Codegen<'ctx> {
                                 // Get-set fusion: if this Index is part of a get-set pair, emit
                                 // lin_map_upsert_slot_bytes now and defer the actual value read;
                                 // the IndexSet emitter will write the new value to the slot directly.
-                                let upsert_key = if func.getset_fuse.contains(dst) {
+                                let may_fault = func.getset_fuse.get(dst).copied();
+                                let upsert_key = if may_fault.is_some() {
                                     if let Some(&(data_ptr, key_len)) = slice_byte_map.get(key) {
                                         Some(UpsertKey::Bytes(data_ptr, key_len))
                                     } else if key_ty.is_integer() {
@@ -4044,7 +4045,7 @@ impl<'ctx> Codegen<'ctx> {
                                 if let Some(upsert_key) = upsert_key {
                                     result = Some(self.emit_upsert_index(
                                         obj_v, upsert_key, obj_ty, result_ty,
-                                        *key, &mut upsert_slot_map, *dst,
+                                        *key, &mut upsert_slot_map, *dst, may_fault == Some(true),
                                     ));
                                 }
                                 // Substring-key fusion (non-getset): if key is a fused slice temp, use the
