@@ -1572,9 +1572,15 @@ impl FuncBuilder {
             .collect()
     }
 
-    /// Restore the plain var-slot bindings captured by `plain_var_slot_snapshot` so a sibling
-    /// branch lowers against the pre-if slot temps rather than the previous branch's rebindings.
-    fn restore_plain_var_slots(&mut self, pre: &[(usize, Temp, Type)]) {
+    /// Restore the plain var-slot bindings captured by `plain_var_slot_snapshot`, and drop those a
+    /// branch declared, so code lowered later never names a temp that does not dominate it. A branch
+    /// can be lowered twice (an inlined lambda), binding the same slot again.
+    fn restore_plain_var_slots(&mut self, pre: &[(usize, Temp, Type)], ctx: &LowerCtx) {
+        let outer: std::collections::HashSet<usize> = pre.iter().map(|(slot, _, _)| *slot).collect();
+        let cells = &self.cell_slots;
+        self.slots.retain(|slot, _| {
+            outer.contains(slot) || cells.contains_key(slot) || ctx.global_var_slots.contains(slot)
+        });
         for (slot, temp, _) in pre {
             self.slots.insert(*slot, *temp);
         }
