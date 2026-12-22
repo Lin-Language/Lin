@@ -6291,3 +6291,58 @@ print(add([200u8, 100u8]))
     }
     assert_eq!(run(src), ["10", "6", "[3.0]", "[1, 3]", "300"]);
 }
+
+/// Each case iterates a row that is still tagged under its `Int64[]` type, and the callback narrows
+/// the list holding it, which packs the row under the loop.
+const NARROWED_DURING_ITERATION: &str = r#"import { print } from "std/io"
+import { map, filter, reduce, for, while, some, every, find } from "std/iter"
+import { sort } from "std/array"
+type Rows = Int64[][]
+type Narrow = Int32[][]
+val one: AnyVal = 1
+val zero: Int64 = 0
+val fresh = (): AnyVal => [[3, one, 2]]
+val rowOf = (rows: Int64[][]): Int64[] => rows[0]
+val rowsOf = (rows: Int64[][]): Int64[][] => rows
+"#;
+
+#[test]
+fn test_callback_narrowing_the_list_being_iterated() {
+    let body = |setup: &str, expr: &str| {
+        format!("val run = (v: AnyVal): Null =>\n  val xs = rowOf(v)\n{setup}  print({expr})\n  print(v is Narrow)\n  print(xs)\nrun(fresh())\n")
+    };
+    let pad = " + one_ - one_".repeat(30).replace("one_", "zero");
+    let large = |x: &str| format!("(if v is Rows then {x} else zero){pad}");
+    let total = |body: &str| format!("  var t = zero\n  {body}\n");
+    let cases = [
+        ("map", body("", "xs.map(x => if v is Rows then x + 10 else zero)"), "[13, 11, 12]"),
+        ("map with a large callback", body("", &format!("xs.map(x => {})", large("x"))), "[3, 1, 2]"),
+        ("filter", body("", "xs.filter(x => v is Rows && x > 1)"), "[3, 2]"),
+        ("filter with a large callback", body("", &format!("xs.filter(x => {} > 1)", large("x"))), "[3, 2]"),
+        ("reduce", body("", "xs.reduce(zero, (t, x) => if v is Rows then t + x else zero)"), "6"),
+        ("reduce with a large callback", body("", &format!("xs.reduce(zero, (t, x) => t + {})", large("x"))), "6"),
+        ("for", body(&total("xs.for(x =>\n    if v is Rows then t = t + x\n  )"), "t"), "6"),
+        ("for with a large callback", body(&total(&format!("xs.for(x =>\n    t = t + {}\n  )", large("x"))), "t"), "6"),
+        ("while", body(&total("val step = (x: Int64): Boolean =>\n    if v is Rows then t = t + x\n    return true\n  xs.while(step)"), "t"), "6"),
+        ("some", body("", "xs.some(x => v is Rows && x == 2)"), "true"),
+        ("every", body("", "xs.every(x => v is Rows && x > 0)"), "true"),
+        ("find", body("", "xs.find(x => v is Rows && x < 2)"), "1"),
+        ("sort", body("", "xs.sort((a, b) => if v is Rows && a < b then -1 else 1)"), "[1, 2, 3]"),
+        ("a fused chain", body("", "xs.map(x => if v is Rows then x + 1 else zero).filter(x => x > 2)"), "[4, 3]"),
+        (
+            "nested rows",
+            body(&total("rowsOf(v).for(row =>\n    row.for(x =>\n      if v is Rows then t = t + x\n    )\n  )"), "t"),
+            "6",
+        ),
+    ];
+    for (name, case, expected) in &cases {
+        let out = run(&format!("{NARROWED_DURING_ITERATION}{case}"));
+        assert_eq!(out, [*expected, "false", "[3, 1, 2]"], "{name}");
+    }
+    for (case, versioned) in [(&cases[0], true), (&cases[1], false)] {
+        let ir = build_ir(&format!("{NARROWED_DURING_ITERATION}{}", case.1));
+        assert_eq!(ir_function(&ir, "run").contains("is_packed"), versioned, "{}", case.0);
+    }
+    let untouched = run(&format!("{NARROWED_DURING_ITERATION}print(fresh() is Narrow)\n"));
+    assert_eq!(untouched, ["true"], "a row nothing has narrowed still passes at another width");
+}
