@@ -1,8 +1,7 @@
 //! Storing a narrowed number list packed (issue #1060).
 //!
 //! A value typed `Float64[]`, `Int32[]` … is read and written as a raw buffer, but a list built
-//! behind `AnyVal` holds tagged 16-byte slots. A successful `is` (or the `AnyVal` coercion
-//! boundary) repacks every number list inside the value in place, so all holders keep sharing one
+//! behind `AnyVal` holds tagged 16-byte slots. A successful `is` repacks every number list inside the value in place, so all holders keep sharing one
 //! list. A list is only ever repacked from tagged to packed, never back and never between widths,
 //! so a loop or typed holder that sees a packed buffer keeps it.
 

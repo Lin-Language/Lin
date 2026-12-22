@@ -1147,24 +1147,6 @@ impl<'ctx> Codegen<'ctx> {
         val
     }
 
-    /// A list or map type with a number list below its top level (`Float64[][]`).
-    fn holds_nested_number_list(ty: &Type) -> bool {
-        fn holds(ty: &Type) -> bool {
-            match ty {
-                Type::Array(e) => e.is_numeric() || holds(e),
-                Type::Map { value, .. } => holds(value),
-                Type::FixedArray(es) => es.iter().any(holds),
-                _ => false,
-            }
-        }
-        match ty {
-            Type::Array(e) => holds(e),
-            Type::Map { value, .. } => holds(value),
-            Type::FixedArray(es) => es.iter().any(holds),
-            _ => false,
-        }
-    }
-
     pub(crate) fn compile_ir_coerce(&mut self, val: BasicValueEnum<'ctx>, from_ty: &Type, to_ty: &Type) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         // A packed sealed record flowing into a self-recursive `Named("T") | Null` slot / param (the
@@ -1322,14 +1304,6 @@ impl<'ctx> Codegen<'ctx> {
         // TAGGED (0xFF) array (e.g. a literal bound to AnyVal, or parsed JSON `[1, 2]`) or a flat
         // array of another kind. `lin_array_as_flat` returns a +1-owned flat array of the target
         // kind (same buffer retained when the kind already matches, else a converted copy).
-        if from_ty.is_any_val() && val.is_pointer_value() && Self::holds_nested_number_list(to_ty) {
-            let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
-            let desc = self.emit_from_json_descriptor(to_ty, &[]);
-            let f = self.get_or_declare_fn(
-                "lin_narrow_coerce",
-                self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-            self.builder.call(f, &[val.into(), desc.into()], "");
-        }
         if let Type::Array(to_e) = to_ty {
             if from_ty.is_any_val() && Self::is_flat_scalar(to_e) && val.is_pointer_value() {
                 let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());

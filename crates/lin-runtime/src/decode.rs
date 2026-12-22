@@ -224,7 +224,7 @@ unsafe fn validate(
             let elem_off = desc.u32_at(node + 1) as usize;
             let arr = lin_unbox_ptr(value) as *const LinArray;
             let len = if arr.is_null() { 0 } else { lin_array_length(arr) };
-            if (cx.is_mode || !cx.plan.is_null()) && !arr.is_null() {
+            if cx.is_mode && !arr.is_null() {
                 if let Some(fits) = packed_fits(desc, elem_off, (*arr).elem_tag) {
                     return if fits { Ok(()) } else { Err(format!("expected another element type at {}", path)) };
                 }
@@ -1252,19 +1252,4 @@ pub(crate) unsafe fn settle_deferred(matched: bool) {
     if matched && !plan.conflicts() {
         plan.commit();
     }
-}
-
-/// The `AnyVal` coercion boundary into a type holding number lists below its top level
-/// (`Float64[][]`): repack them, with the conversions the boundary makes for a number list
-/// (any number is a float, an integral one an integer).
-#[no_mangle]
-pub unsafe extern "C-unwind" fn lin_narrow_coerce(value: *const u8, desc: *const u8) {
-    let d = Desc { base: desc };
-    let mut path = String::from("$");
-    let mut plan = Plan::default();
-    let cx = Cx { is_mode: false, in_map: false, plan: &mut plan };
-    if let Err(msg) = validate(value, &d, 0, &mut path, cx) {
-        crate::fault::runtime_fault(&format!("Runtime error: {}", msg));
-    }
-    plan.commit();
 }
