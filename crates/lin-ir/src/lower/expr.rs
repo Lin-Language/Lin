@@ -4,6 +4,12 @@ use super::*;
 // Null/union elision helpers (CK.2)
 // -------------------------------------------------------------------------
 
+/// The one numeric type every position of a fixed-length array has, if they all have the same one.
+fn uniform_flat_scalar(positions: &[Type]) -> Option<Type> {
+    let first = positions.first().filter(|t| t.is_flat_scalar())?;
+    positions.iter().all(|t| t == first).then(|| first.clone())
+}
+
 /// True iff `ty` is fully concrete — no `TypeVar` or `Named` anywhere in its tree.
 /// Used as a safety guard before calling `is_compatible` as a definite-subtype check:
 /// `is_compatible` is permissive for `Named` targets (returns `true` when the env is
@@ -2047,9 +2053,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // element is boxed (null box / materialized map) into the AnyVal element slot.
                 Type::Array(inner) if is_nullable_sum(inner) => Type::TypeVar(u32::MAX),
                 Type::Array(inner) => *inner.clone(),
-                // KEEP: a fixed-length array (`[T1, T2, ...]`, §5.3) has heterogeneous positional types,
-                // so it is stored as a TAGGED (AnyVal) array — each element boxes to TaggedVal* uniformly.
-                // Index reads unbox per the positional result type. AnyVal slot lets every element coerce.
+                // A fixed-length array whose positions all have ONE numeric type is also a `T[]`
+                // (nested in a list, or as a member of a union, with no conversion on the way), and
+                // `T[]` reads and writes a packed buffer: build it as one.
+                Type::FixedArray(positions) if spreads.is_empty() && uniform_flat_scalar(positions).is_some() => {
+                    uniform_flat_scalar(positions).unwrap()
+                }
+                // Any other fixed-length array (`[T1, T2, ...]`, §5.3) is stored as a TAGGED (AnyVal)
+                // array: each element boxes to a TaggedVal*, and index reads unbox per the
+                // positional result type.
                 Type::FixedArray(_) => Type::TypeVar(u32::MAX),
                 _ => Type::Null,
             };
@@ -3217,7 +3229,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         || matches!(**inner, Type::TypeVar(_) | Type::Union(_)))
                         && (crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty))
                 }
-                // A tuple's slots are always tagged, so any sum-typed value needs the same box.
+                // A tuple holding a sum is tagged, so any sum-typed value needs the same box.
                 Type::FixedArray(_) => crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty),
                 _ => false,
             };

@@ -786,7 +786,20 @@ impl Checker {
                 .map(|(e, t)| self.check_expr(e, t))
                 .collect();
             let typed_elements = typed_elements?;
-            let types: Vec<Type> = typed_elements.iter().map(|t| t.ty()).collect();
+            // The lowerer packs a tuple whose positions share one numeric type, so a position must
+            // carry its declared type where that is numeric, generic, or looser than a numeric
+            // element.
+            let types: Vec<Type> = typed_elements
+                .iter()
+                .zip(expected_elems.iter())
+                .map(|(e, t)| {
+                    let declared = match t {
+                        Type::TypeVar(id) => *id == u32::MAX || crate::compat::is_rigid_type_param(*id),
+                        t => t.is_flat_scalar() || e.ty().is_flat_scalar(),
+                    };
+                    if declared { t.clone() } else { e.ty() }
+                })
+                .collect();
             return Ok(TypedExpr::MakeArray {
                 elements: typed_elements,
                 spreads: vec![],

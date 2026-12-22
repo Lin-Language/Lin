@@ -1491,6 +1491,13 @@ unsafe fn check_flat_set_compatible(arr: *mut LinArray, idx: i64, tagged: *const
     ));
 }
 
+/// `check_flat_set_compatible` for a value known by its tag alone.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_array_check_store(arr: *mut LinArray, idx: i64, tag: u8) {
+    let value = crate::tagged::TaggedVal { tag, _pad: [0; 7], payload: 0 };
+    check_flat_set_compatible(arr, idx, &value);
+}
+
 /// Like `lin_array_set`, but CONSUMES the caller's owned box `tagged` (a fresh +1 `TaggedVal*`).
 /// Only a tagged (0xFF) in-range slot MOVES the box's 16 bytes (and so its inner reference) in; the
 /// source shell is then freed. Every other destination (flat scalar buffer, sealed 0xFE/0xFD array,

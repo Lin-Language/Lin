@@ -259,6 +259,53 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// A numeric element of a tuple: the packed load of a `T`-packed buffer, the slot of a tagged
+    /// one, and the runtime's conversion for a buffer packed at another width.
+    fn tuple_scalar_get(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, elem_ty: &Type, proven_inbounds: bool) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let tag_p = unsafe { self.builder.gep(i8_ty, arr.into_pointer_value(), &[i64_ty.const_int(4, false)], "tup_tag_p") };
+        let tag = self.builder.load(i8_ty, tag_p, "tup_tag").into_int_value();
+        let want = i8_ty.const_int(self.flat_elem_tag(elem_ty) as u64, false);
+        let packed = self.builder.int_compare(IntPredicate::EQ, tag, want, "tup_packed");
+        let flat_bb = self.context.append_basic_block(llvm_fn, "tup_flat");
+        let other_bb = self.context.append_basic_block(llvm_fn, "tup_other");
+        let slot_bb = self.context.append_basic_block(llvm_fn, "tup_slot");
+        let dyn_bb = self.context.append_basic_block(llvm_fn, "tup_dyn");
+        let merge_bb = self.context.append_basic_block(llvm_fn, "tup_merge");
+        self.builder.conditional_branch(packed, flat_bb, other_bb);
+
+        self.builder.position_at_end(flat_bb);
+        let flat = self.flat_array_get(arr, idx, elem_ty, proven_inbounds);
+        let flat_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+
+        self.builder.position_at_end(other_bb);
+        let tagged = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(0xFF, false), "tup_tagged");
+        self.builder.conditional_branch(tagged, slot_bb, dyn_bb);
+
+        self.builder.position_at_end(slot_bb);
+        let slot = self.builder.call(self.rt.array_get, &[arr.into(), idx.into()], "tup_slot").try_as_basic_value().unwrap_basic();
+        let from_slot = self.unbox_tagged_val_to_type(slot, elem_ty);
+        let slot_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+
+        self.builder.position_at_end(dyn_bb);
+        let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+        let boxed = self.builder.call(get_tagged_fn, &[arr.into(), idx.into()], "tup_get").try_as_basic_value().unwrap_basic();
+        let from_box = self.unbox_tagged_val_to_type(boxed, elem_ty);
+        self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+        let dyn_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.phi(flat.get_type(), "tup_elem");
+        phi.add_incoming(&[(&flat, flat_end), (&from_slot, slot_end), (&from_box, dyn_end)]);
+        phi.as_basic_value()
+    }
+
     pub(crate) fn compile_ir_index(&mut self, obj: BasicValueEnum<'ctx>, key: BasicValueEnum<'ctx>, obj_ty: &Type, key_ty: &Type, result_ty: &Type, obj_repr: &lin_ir::repr::Repr, proven_inbounds: bool) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         if !obj.is_pointer_value() {
@@ -657,10 +704,8 @@ impl<'ctx> Codegen<'ctx> {
                 }
             }
             // Flat scalar element: read the unboxed scalar directly (mirrors AST `flat_array_get`).
-            // A fixed-length array (`[T1, T2, ...]`) is always stored TAGGED — its positional
-            // element types are heterogeneous — so even when the result type is a scalar the
-            // slot is a TaggedVal*, not raw bytes. Skip the flat shortcut and take the tagged
-            // read + unbox path below; reading it as flat would return garbage.
+            // A fixed-length array (`[T1, T2, ...]`) may be packed or tagged: it is read by
+            // `tuple_scalar_get` below, which dispatches on the runtime tag.
             if Self::is_flat_scalar(result_ty) && !matches!(obj_ty, Type::FixedArray(_)) {
                 return self.flat_array_get(container, idx, result_ty, proven_inbounds);
             }
@@ -893,6 +938,11 @@ impl<'ctx> Codegen<'ctx> {
                 let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
                     ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
                 return self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_aget_tv").try_as_basic_value().unwrap_basic();
+            }
+            // A tuple's buffer is packed when its positions share one numeric type, also when it is
+            // read at a looser tuple type, and tagged otherwise: dispatch on the runtime tag.
+            if Self::is_flat_scalar(result_ty) && matches!(obj_ty, Type::FixedArray(_)) {
+                return self.tuple_scalar_get(container, idx, result_ty, proven_inbounds);
             }
             let tagged = self.builder.call(self.rt.array_get, &[container.into(), idx.into()], "ir_aget").try_as_basic_value().unwrap_basic();
             return self.unbox_tagged_val_to_type(tagged, result_ty);
@@ -1678,7 +1728,7 @@ impl<'ctx> Codegen<'ctx> {
         fn dyn_container(t: &Type) -> bool {
             match t {
                 Type::Array(e) => dyn_slot(e),
-                // Tuples are always tagged, whatever their element types.
+                // A tuple's positional types say nothing about its slots: box the value.
                 Type::FixedArray(_) => true,
                 // Mirrors `index_set_dynamic_container` (lin-ir): a map slot is always a boxed `TaggedVal`.
                 Type::Map { value: e, .. } => dyn_slot(e) || Type::sealed_fields(e).is_some(),
@@ -1873,6 +1923,10 @@ impl<'ctx> Codegen<'ctx> {
             }
             Type::FixedArray(_) => {
                 let idx = self.array_index_to_i64(key, key_ty);
+                // Written through a looser tuple type, the value may not fit a packed buffer.
+                if !val_ty.is_integer() {
+                    self.check_tuple_store(obj, idx, value, val_ty);
+                }
                 self.emit_array_set(obj, idx, value, val_ty);
             }
             Type::TypeVar(_) | Type::Union(_) => {
@@ -2029,6 +2083,25 @@ impl<'ctx> Codegen<'ctx> {
         let owned_set = self.get_or_declare_fn("lin_array_set_owned",
             self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
         self.builder.call(owned_set, &[arr.into(), idx.into(), boxed.into()], "");
+    }
+
+    /// Fault if `value` cannot be stored in `arr` when it is a packed scalar buffer.
+    fn check_tuple_store(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>, val_ty: &Type) {
+        let tag = if !Self::is_union_type(val_ty) {
+            self.context.i8_type().const_int(Self::type_tag(val_ty) as u64, false)
+        } else if value.is_struct_value() {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let boxed = self.materialize_flat_union_if_needed(value, val_ty, llvm_fn);
+            let tag = self.builder.call(self.rt.get_tag, &[boxed.into()], "tset_tag").try_as_basic_value().unwrap_basic().into_int_value();
+            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            tag
+        } else {
+            self.builder.call(self.rt.get_tag, &[value.into()], "tset_tag").try_as_basic_value().unwrap_basic().into_int_value()
+        };
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let check = self.get_or_declare_fn("lin_array_check_store", self.context.void_type().fn_type(
+            &[ptr_ty.into(), self.context.i64_type().into(), self.context.i8_type().into()], false));
+        self.builder.call(check, &[arr.into(), idx.into(), tag.into()], "");
     }
 
     /// Owned `+1` box of field `key` of a boxed `TAG_RECORD` or `TAG_SUMNODE` value `obj` (`tag` is its
