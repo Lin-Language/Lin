@@ -11357,3 +11357,101 @@ print(toString(applyAll(handlers, 1)))
     assert!(body.contains("sarr_fld"), "expected the field to be read out of the array:\n{body}");
     assert!(!body.contains("smat_") && !body.contains("lin_sealed_alloc"), "the element is still materialised:\n{body}");
 }
+
+#[test]
+fn test_record_returned_by_a_function_value_does_not_leak_its_box() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { map, range, for } from "std/iter"
+
+type R = { "a": String, "b": Int32 }
+type T = { "v": Int32, "kids": T[] }
+val cb = (x: Int32): R => { "a": "s${x}", "b": x }
+val tree = (x: Int32): T => { "v": x, "kids": [] }
+val pick = (b: Boolean) => if b then cb else cb
+val pickTree = (b: Boolean) => if b then tree else tree
+val st = pick(true)
+val tr = pickTree(true)
+val xs: Int32[] = [1, 2, 3, 4]
+val many = (f: (Int32) => R, ys: Int32[]) => ys.map(f)
+range(0, {N}).for(i =>
+  val a = xs.map(st)
+  val b = range(0, 4).map(st)
+  val c = many(st, xs)
+  val d = xs.map(tr)
+)
+print("done")
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "fnvalue_record",
+    );
+}
+
+const SUM_FUNCTION_VALUES_SRC: &str = r#"import { print } from "std/io"
+import { map, range, for } from "std/iter"
+
+type A = { "t": "a", "v": Int32 }
+type B = { "t": "b", "s": String }
+type S = A | B
+val cb = (x: Int32): S => if x > 1 then { "t": "a", "v": x } else { "t": "b", "s": "s${x}" }
+val mk = (x: Int32): S | Null => if x > 1 then { "t": "a", "v": x } else null
+val id = (v: S): S => v
+val nid = (v: S | Null): S | Null => v
+val show = (v: S): String => "${v}"
+val pick = <F>(b: Boolean, f: F) => if b then f else f
+val global = cb(7)
+val get = (x: Int32): S => global
+val xs: Int32[] = [1, 2]
+val many = (f: (Int32) => S, ys: Int32[]) => ys.map(f)
+range(0, {N}).for(i =>
+  val made = xs.map(pick(true, cb))
+  val same = made.map(pick(true, id))
+  made.map(pick(true, show))
+  made.for(pick(true, show))
+  val passed = many(pick(true, cb), xs)
+  val held = xs.map(pick(true, get))
+  val maybe = xs.map(x => mk(x))
+  val kept = maybe.map(pick(true, nid))
+  if i == 0 then print("${same} ${made.map(pick(true, show))} ${passed} ${held} ${kept} ${global}")
+)
+"#;
+
+#[test]
+fn test_sum_values_to_and_from_a_function_value_are_converted_and_released() {
+    let want = r#"[{"t": "b", "s": "s1"}, {"t": "a", "v": 2}] ["{"t": "b", "s": "s1"}", "{"t": "a", "v": 2}"] [{"t": "b", "s": "s1"}, {"t": "a", "v": 2}] [{"t": "a", "v": 7}, {"t": "a", "v": 7}] [null, {"t": "a", "v": 2}] {"t": "a", "v": 7}"#;
+    let src = |n: u32| SUM_FUNCTION_VALUES_SRC.replace("{N}", &n.to_string());
+    if let Some(out) = run_asan_case(&src(3), true, true) {
+        assert_eq!(out, vec![want]);
+    }
+    assert_no_per_call_leak_with_slack(src, "fnvalue_sum");
+}
+
+#[test]
+fn test_async_fault_in_map_join_frees_the_string_builder() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { map, range, for } from "std/iter"
+import { join } from "std/string"
+import { async, await } from "std/async"
+
+val boom = (n: Int32): Int32 =>
+  val two = [1, 2]
+  return two[n]
+val calls = (xs: Int32[]): Null => print(xs.map(x => "j${x + boom(x)}").join(";"))
+val nested = (xs: Int32[]): Null =>
+  print(xs.map(x => xs.map(y => if boom(y) > 0 then "a" else "b").join(",")).join(";"))
+range(0, {N}).for(i =>
+  val a = await(async(() => calls([1, 2, 3])))
+  val b = await(async(() => nested([1, 2, 3])))
+  return if !(a is Error) || !(b is Error) then print("no fault")
+)
+print("done")
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "async_fault_map_join",
+    );
+}

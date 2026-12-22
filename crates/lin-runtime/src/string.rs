@@ -2402,6 +2402,12 @@ pub unsafe extern "C" fn lin_strbuf_push_borrow(buf: *mut LinStrBuf, s: *const L
     }
 }
 
+/// Discard a buffer that will never be finished: a fault is unwinding the frame that made it.
+#[no_mangle]
+pub unsafe extern "C" fn lin_strbuf_free(buf: *mut LinStrBuf) {
+    drop(Box::from_raw(buf));
+}
+
 /// Materialise the buffer into a fresh owned (+1) LinString, then free the buffer.
 /// Returns a null pointer for an empty buffer (represents "").
 #[no_mangle]
