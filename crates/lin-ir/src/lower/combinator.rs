@@ -2951,6 +2951,25 @@ pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
 
 /// `find(iterable, predicate)` → first element satisfying predicate, or `Null`.
 /// Short-circuits on first match. Returns `T | Null`.
+/// What an inline `find` carries its result as: a box, except for a sum type's `S | Null`, which is a raw
+/// nullable node that a box-typed temp would hold without being one.
+fn find_carry_ty(result_type: &Type) -> Type {
+    if crate::repr::nullable_sum(result_type).is_some() { result_type.clone() } else { Type::TypeVar(u32::MAX) }
+}
+
+/// A box-typed phi takes the `Null` constant as it is; a node-typed one takes it as the null node.
+fn find_carry_null(null: Temp, carry: &Type, builder: &mut FuncBuilder) -> Temp {
+    if matches!(carry, Type::TypeVar(_)) { null } else { coerce_arg_to_param_repr(null, &Type::Null, carry, builder) }
+}
+
+fn find_carry_elem(elem: Temp, elem_ty: &Type, carry: &Type, builder: &mut FuncBuilder) -> Temp {
+    if matches!(carry, Type::TypeVar(_)) {
+        box_to_json(elem, elem_ty, builder)
+    } else {
+        coerce_arg_to_param_repr(elem, elem_ty, carry, builder)
+    }
+}
+
 pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let iterable_ty = args[0].ty();
     let (ni_param_tys, _) = callback_signature(&args[1]);
@@ -2961,10 +2980,11 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
     // is called DIRECTLY per element — no closure shell / boxed-ABI / indirect dispatch.
     if let Some((target, native_params)) = bare_fn_call_target(&args[1], builder, ctx) {
         let elem_ty = read_elem_ty.clone();
-        let json = Type::TypeVar(u32::MAX);
+        let carry = find_carry_ty(result_type);
         let len = source.len(&iterable_ty, builder);
         let zero = builder.const_temp(Const::Int(0, Type::Int64));
         let null_val = builder.const_temp(Const::Null);
+        let null_val = find_carry_null(null_val, &carry, builder);
         let false_val = builder.const_temp(Const::Bool(false));
         let preheader = builder.current_block;
         let header = builder.alloc_block("find_header");
@@ -2973,8 +2993,8 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         let exit = builder.alloc_block("find_exit");
         let i = builder.alloc_temp(Type::Int64);
         let i_next = builder.alloc_temp(Type::Int64);
-        let result = builder.alloc_temp(json.clone());
-        let result_next = builder.alloc_temp(json.clone());
+        let result = builder.alloc_temp(carry.clone());
+        let result_next = builder.alloc_temp(carry.clone());
         let found = builder.alloc_temp(Type::Bool);
         let found_next = builder.alloc_temp(Type::Bool);
         builder.terminate(Terminator::Jump(header));
@@ -2983,7 +3003,7 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
             dst: i, ty: Type::Int64, incomings: vec![(zero, preheader), (i_next, latch)],
         });
         builder.emit(Instruction::Phi {
-            dst: result, ty: json.clone(), incomings: vec![(null_val, preheader), (result_next, latch)],
+            dst: result, ty: carry.clone(), incomings: vec![(null_val, preheader), (result_next, latch)],
         });
         builder.emit(Instruction::Phi {
             dst: found, ty: Type::Bool, incomings: vec![(false_val, preheader), (found_next, latch)],
@@ -3009,7 +3029,7 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         let llvm_skip = builder.alloc_block("find_skip");
         builder.terminate(Terminator::CondJump { cond: pred, then_block: llvm_keep, else_block: llvm_skip });
         builder.switch_to(llvm_keep);
-        let elem_boxed = box_to_json(elem, &elem_ty, builder);
+        let elem_boxed = find_carry_elem(elem, &elem_ty, &carry, builder);
         let keep_end = builder.current_block;
         builder.terminate(Terminator::Jump(llvm_merge));
         builder.switch_to(llvm_skip);
@@ -3017,7 +3037,7 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         builder.terminate(Terminator::Jump(llvm_merge));
         builder.switch_to(llvm_merge);
         builder.emit(Instruction::Phi {
-            dst: result_next, ty: json.clone(),
+            dst: result_next, ty: carry.clone(),
             incomings: vec![(elem_boxed, keep_end), (result, skip_end)],
         });
         builder.emit(Instruction::Binary {
@@ -3036,9 +3056,9 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         // A PACKED sealed-record element is kept as a `lin_box_record` box (+1, RETAINS the struct):
         // that fresh phi box is the caller's to release too, on top of the projection the coerce
         // below makes (#273: `find` leaked a box + a struct per hit).
-        if !matches!(result_type, Type::TypeVar(_)) {
+        if carry != *result_type && !matches!(result_type, Type::TypeVar(_)) {
             let dst = builder.alloc_temp(result_type.clone());
-            builder.emit(Instruction::Coerce { dst, src: result, from_ty: json, to_ty: result_type.clone() });
+            builder.emit(Instruction::Coerce { dst, src: result, from_ty: carry, to_ty: result_type.clone() });
             return dst;
         }
         return result;
@@ -3049,11 +3069,12 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         let lam_params = lam_params.to_vec();
         let lam_body = lam_body.clone();
         let elem_ty = read_elem_ty.clone();
-        let json = Type::TypeVar(u32::MAX);
+        let carry = find_carry_ty(result_type);
 
         let len = source.len(&iterable_ty, builder);
         let zero = builder.const_temp(Const::Int(0, Type::Int64));
         let null_val = builder.const_temp(Const::Null);
+        let null_val = find_carry_null(null_val, &carry, builder);
 
         let preheader = builder.current_block;
         let header = builder.alloc_block("find_header");
@@ -3064,8 +3085,8 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         let i = builder.alloc_temp(Type::Int64);
         let i_next = builder.alloc_temp(Type::Int64);
         // result: union (T | Null), starts Null
-        let result = builder.alloc_temp(json.clone());
-        let result_next = builder.alloc_temp(json.clone());
+        let result = builder.alloc_temp(carry.clone());
+        let result_next = builder.alloc_temp(carry.clone());
         // found: Bool phi to short-circuit
         let found = builder.alloc_temp(Type::Bool);
         let found_next = builder.alloc_temp(Type::Bool);
@@ -3078,7 +3099,7 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
             dst: i, ty: Type::Int64, incomings: vec![(zero, preheader), (i_next, latch)],
         });
         builder.emit(Instruction::Phi {
-            dst: result, ty: json.clone(), incomings: vec![(null_val, preheader), (result_next, latch)],
+            dst: result, ty: carry.clone(), incomings: vec![(null_val, preheader), (result_next, latch)],
         });
         builder.emit(Instruction::Phi {
             dst: found, ty: Type::Bool, incomings: vec![(false_val, preheader), (found_next, latch)],
@@ -3123,7 +3144,7 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
 
         // pred_true: box the element, retain it (+1)
         builder.switch_to(llvm_keep);
-        let elem_boxed = box_to_json(elem, &elem_ty, builder);
+        let elem_boxed = find_carry_elem(elem, &elem_ty, &carry, builder);
         let keep_end = builder.current_block;
         builder.terminate(Terminator::Jump(llvm_merge));
 
@@ -3135,7 +3156,7 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         // merge: pick elem_boxed or result
         builder.switch_to(llvm_merge);
         builder.emit(Instruction::Phi {
-            dst: result_next, ty: json.clone(),
+            dst: result_next, ty: carry.clone(),
             incomings: vec![(elem_boxed, keep_end), (result, skip_end)],
         });
         builder.emit(Instruction::Binary {
@@ -3161,9 +3182,9 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         // A PACKED sealed-record element is kept as a `lin_box_record` box (+1, RETAINS the struct):
         // that fresh phi box is the caller's to release too, on top of the projection the coerce
         // below makes (#273: `find` leaked a box + a struct per hit).
-        if !matches!(result_type, Type::TypeVar(_)) {
+        if carry != *result_type && !matches!(result_type, Type::TypeVar(_)) {
             let dst = builder.alloc_temp(result_type.clone());
-            builder.emit(Instruction::Coerce { dst, src: result, from_ty: json, to_ty: result_type.clone() });
+            builder.emit(Instruction::Coerce { dst, src: result, from_ty: carry, to_ty: result_type.clone() });
             return dst;
         }
         return result;
@@ -4260,9 +4281,11 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         let back_block = builder.current_block;
         builder.terminate(Terminator::Jump(header));
         builder.patch_phi_incoming(header, i, body_blk, back_block);
-        builder.patch_phi_incoming_value(header, acc, acc, new_acc_coerced, back_block);
+        builder.patch_phi_incoming_value(header, acc, acc_next, new_acc_coerced, back_block);
         builder.switch_to(exit);
-        let result = if is_union_ty(result_type) || acc_ty == *result_type {
+        // A union result is the box itself, except a sum type, which callers hold as a `*SumNode`.
+        let boxed_result = is_union_ty(result_type) && !crate::repr::sum_type_eligible(result_type);
+        let result = if boxed_result || acc_ty == *result_type {
             acc
         } else {
             let out = builder.alloc_temp(result_type.clone());
