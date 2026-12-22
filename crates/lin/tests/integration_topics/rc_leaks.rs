@@ -11357,3 +11357,34 @@ print(toString(applyAll(handlers, 1)))
     assert!(body.contains("sarr_fld"), "expected the field to be read out of the array:\n{body}");
     assert!(!body.contains("smat_") && !body.contains("lin_sealed_alloc"), "the element is still materialised:\n{body}");
 }
+
+#[test]
+fn test_record_returned_by_a_function_value_does_not_leak_its_box() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { map, range, for } from "std/iter"
+
+type R = { "a": String, "b": Int32 }
+type T = { "v": Int32, "kids": T[] }
+val cb = (x: Int32): R => { "a": "s${x}", "b": x }
+val tree = (x: Int32): T => { "v": x, "kids": [] }
+val pick = (b: Boolean) => if b then cb else cb
+val pickTree = (b: Boolean) => if b then tree else tree
+val st = pick(true)
+val tr = pickTree(true)
+val xs: Int32[] = [1, 2, 3, 4]
+val many = (f: (Int32) => R, ys: Int32[]) => ys.map(f)
+range(0, {N}).for(i =>
+  val a = xs.map(st)
+  val b = range(0, 4).map(st)
+  val c = many(st, xs)
+  val d = xs.map(tr)
+)
+print("done")
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "fnvalue_record",
+    );
+}

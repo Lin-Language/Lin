@@ -557,46 +557,42 @@ pub(crate) fn call_body_closure(body: Temp, raw_args: &[(Temp, Type)], param_tys
     // `param_tys.len()` parameters, so calling it with surplus args would be ABI UB — drop them.
     // (The checker normally PADS a shorter callback to the expected arity, but this stays correct
     // even for a callback value that reached here un-padded.)
-    let n = param_tys.len();
     let call_args: Vec<Temp> = raw_args
         .iter()
-        .take(n)
+        .take(param_tys.len())
         .enumerate()
         .map(|(i, (t, ty))| coerce_arg_to_param(*t, ty, param_tys.get(i), builder))
         .collect();
-    // #270: a closure ALWAYS returns a boxed `TaggedVal*`. A declared `R | Null` (raw nullable `*R`
-    // repr) result must go through the same boxed->raw bridge `lower_call`'s indirect path uses
-    // (call as AnyVal, register the +1 box, `Coerce` to the raw nullable); a `Call` typed `R | Null`
-    // would seed the result `Packed(NullableRecord)` over a boxed pointer (garbage `{}` / segfault).
-    let bridge_nr = is_nullable_sealed_record(ret_ty) || is_nullable_sum(ret_ty);
-    let dst = if bridge_nr {
-        let json_ty = Type::TypeVar(u32::MAX);
-        let call_dst = builder.alloc_temp(json_ty.clone());
-        builder.emit(Instruction::Call {
-            dst: call_dst,
-            callee: CallTarget::Indirect(body),
-            args: call_args,
-            ret_ty: json_ty.clone(),
-        });
-        // Project into a fresh +1 raw value (null -> null), then drop the closure's result box right
-        // away (a scope-exit release would land outside the combinator loop body).
-        let raw = builder.alloc_temp(ret_ty.clone());
-        builder.emit(Instruction::Coerce { dst: raw, src: call_dst, from_ty: json_ty.clone(), to_ty: ret_ty.clone() });
-        raw
-    } else {
-        let dst = builder.alloc_temp(ret_ty.clone());
-        builder.emit(Instruction::Call {
-            dst,
-            callee: CallTarget::Indirect(body),
-            args: call_args,
-            ret_ty: ret_ty.clone(),
-        });
-        dst
-    };
+    emit_closure_call(body, call_args, ret_ty, builder)
+}
+
+/// Call a closure value whose declared result is `ret_ty`.
+///
+/// A closure returns a boxed `TaggedVal*`. A result held in another form (a sum node, a sealed
+/// record, or either one `| Null`) is called as AnyVal and converted: the box then has an owner and
+/// is released, and the repr pass never takes the box for the raw value.
+pub(crate) fn emit_closure_call(fn_temp: Temp, args: Vec<Temp>, ret_ty: &Type, builder: &mut FuncBuilder) -> Temp {
+    let converted = crate::repr::sum_type_eligible(ret_ty)
+        || is_nullable_sealed_record(ret_ty)
+        || is_nullable_sum(ret_ty)
+        || is_sealed_scalar_repr(ret_ty);
+    let call_ty = if converted { Type::TypeVar(u32::MAX) } else { ret_ty.clone() };
+    let call_dst = builder.alloc_temp(call_ty.clone());
+    builder.emit(Instruction::Call {
+        dst: call_dst,
+        callee: CallTarget::Indirect(fn_temp),
+        args,
+        ret_ty: call_ty.clone(),
+    });
+    if !converted {
+        return call_dst;
+    }
+    let dst = builder.alloc_temp(ret_ty.clone());
+    builder.emit(Instruction::Coerce { dst, src: call_dst, from_ty: call_ty, to_ty: ret_ty.clone() });
     dst
 }
 
-/// `call_body_closure` without the `R | Null` result bridge: the call is typed at `ret_ty` as is.
+/// `call_body_closure` without the result conversion: the call is typed at `ret_ty` as is.
 pub(crate) fn call_body_closure_unbridged(body: Temp, raw_args: &[(Temp, Type)], param_tys: &[Type], ret_ty: &Type, builder: &mut FuncBuilder) -> Temp {
     // TRUNCATE to the closure's REAL arity (see `call_body_closure`): never pass surplus
     // combinator args (e.g. the trailing index) to a callback that declares fewer parameters.
