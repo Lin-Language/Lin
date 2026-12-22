@@ -1955,7 +1955,8 @@ impl<'ctx> Codegen<'ctx> {
                                     && !v.into_pointer_value().is_const()
                                     && !slice_byte_map.contains_key(&r.temp)
                                     && (!r.shell || matches!(repr, lin_ir::repr::Repr::Boxed(_) | lin_ir::repr::Repr::Unknown));
-                                owned.then(|| (r.before_consume, UnwindItem { val: v, release_fn: None, ty: r.ty.clone(), repr, count: r.count, shell: r.shell, cell: r.cell }))
+                                let release_fn = r.strbuf.then(|| self.get_or_declare_fn("lin_strbuf_free", self.context.void_type().fn_type(&[ptr_ty.into()], false)));
+                                owned.then(|| (r.before_consume, UnwindItem { val: v, release_fn, ty: r.ty.clone(), repr, count: r.count, shell: r.shell, cell: r.cell }))
                             })
                             .collect::<Vec<_>>()
                             .into_iter()

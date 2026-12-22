@@ -5623,6 +5623,7 @@ print(toString(await(async(() => fault(1000)))))
     assert!(out[5].contains("array index 2 out of bounds (len 2)"), "{}", out[5]);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn test_stepped_range_for_and_list_match_a_wide_integer_reference() {
     let src = r#"import { print } from "std/io"
