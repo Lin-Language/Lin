@@ -1,9 +1,10 @@
 //! Direct reads of a number list whose storage the static type does not prove.
 //!
-//! A `T[]` of numbers is usually a packed buffer, but it can be a tagged one (a list narrowed from
-//! `AnyVal`, a `[]` + `push` build). A combinator over such a source tests the buffer's `elem_tag`
-//! once and is lowered twice: a loop that loads elements directly, and the tag-checking loop. With a
-//! callback too large to copy it is lowered once, and each read tests the tag and loads unboxed.
+//! A `T[]` of numbers is usually a packed buffer, but it can be a tagged one (a list inside an
+//! `AnyVal` passed on without a test, a `[]` + `push` build). A combinator over such a source tests
+//! the buffer's `elem_tag` once and is lowered twice: a loop that loads elements directly, and the
+//! tag-checking loop. With a callback too large to copy it is lowered once, and each read tests the
+//! tag and loads unboxed.
 
 use lin_check::typed_ir::{for_each_child_mut, TypedExpr, TypedStmt};
 

@@ -58,6 +58,10 @@ pub struct TypedModule {
     /// nothing in the program can mutate it (ADR-042).
     #[serde(default)]
     pub thread_reads: Vec<ThreadRead>,
+    /// Slots of this module's top-level values that another thread reads, filled by the
+    /// whole-program pass before lowering.
+    #[serde(skip)]
+    pub thread_visible: Vec<usize>,
     /// For each top-level function: the module-level aggregates it reaches (its own module's, and
     /// other modules' through imports). A thread that calls the function reaches all of them.
     #[serde(default)]

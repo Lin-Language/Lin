@@ -1783,6 +1783,10 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     // no reference, frees nothing and stores nothing. The sealed count makes every later retain / release of the
     // value a no-op, so the class's own accounting stays balanced whoever placed it.
     "lin_immortalize",
+    // `lin_mark_thread_visible` (narrow.rs) flags the lists inside a value and `lin_narrow_settle` takes only
+    // a flag byte: neither takes a reference to its argument or keeps it.
+    "lin_mark_thread_visible",
+    "lin_narrow_settle",
     // The `Decimal` / `BigInt` operators (decimal.rs, bignum.rs): every one of them reads its operands through
     // `borrow`, which checks the tag and copies (`Decimal`) or reborrows (`BigInt`) the payload behind the box,
     // and returns a new `DecimalBox` / `BigNumBox`, a new string, a scalar or `make_error_tagged`. No retain, no
@@ -2013,7 +2017,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                 } else if matches!(ty_of(func, *a), Type::Function { .. }) {
                     // (`lin_stream_for` retains the body closure it calls: `retain_closure`, stream.rs; `lin_immortalize`
                     // seals a closure-valued module `val` in place, see `RUNTIME_BORROWS_UNION_ARGS`)
-                    if runtime && !matches!(callee, CallTarget::Named(n) if n == "lin_stream_for" || n == "lin_immortalize" || n == "lin_test_guard") { Use::Unknown("function arg of a runtime symbol") } else { Use::Borrow }
+                    if runtime && !matches!(callee, CallTarget::Named(n) if n == "lin_stream_for" || n == "lin_immortalize" || n == "lin_mark_thread_visible" || n == "lin_test_guard") { Use::Unknown("function arg of a runtime symbol") } else { Use::Borrow }
                 } else {
                     Use::Borrow
                 };

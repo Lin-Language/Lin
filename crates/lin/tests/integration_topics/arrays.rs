@@ -5864,6 +5864,497 @@ range(0, 600).for(i =>
 }
 
 #[test]
+fn test_narrowed_module_value_read_inside_a_function() {
+    let out = run(r#"
+import { print } from "std/io"
+type Floats = Float64[]
+val weights: AnyVal = [1.5, 2.5]
+val second = (xs: Float64[]): Float64 => xs[1]
+val work = (): Float64 =>
+  match weights
+    is Floats => second(weights)
+    else => -1.0
+val name: AnyVal = "lin"
+val greet = (s: String): String => "hi ${s}"
+val hello = (): String => if name is String then greet(name) else "?"
+print("${work()} ${hello()}")
+"#);
+    assert_eq!(out, vec!["2.5 hi lin"]);
+}
+
+#[test]
+fn test_is_on_a_list_type_checks_the_elements() {
+    let out = run(r#"
+import { print } from "std/io"
+type Int32s = Int32[]
+type Int64s = Int64[]
+type Bytes = UInt8[]
+type Floats = Float64[]
+type Strings = String[]
+type Rows = Float64[][]
+type Point = { "x": Int32 }
+type Points = Point[]
+type Pair = [Int32, String]
+val kind = (x: AnyVal): String =>
+  match x
+    is Int32s => "i32"
+    is Floats => "f64"
+    is Strings => "str"
+    is Rows => "rows"
+    is Points => "points"
+    is Pair => "pair"
+    else => "other"
+val w: Int32[] = [1, 2]
+val widened: AnyVal = w
+val tagged: AnyVal = [1, 2]
+val large: AnyVal = [300]
+print(kind([1, 2]))
+print(kind([1.5]))
+print(kind(["a"]))
+print(kind([[1.5]]))
+print(kind([{ "x": 1 }]))
+print(kind([1, "a"]))
+val halves: AnyVal[] = [1, 2.5]
+print(kind(halves))
+print(kind([["a"]]))
+print(kind([]))
+print("${widened is Int32s} ${widened is Int64s} ${widened is Floats} ${widened is Strings}")
+print("${tagged is Int32s} ${tagged is Int64s} ${tagged is Floats} ${large is Bytes}")
+val mixed = (v: [Int64, String] | Int64[]): String => if v is Int64s then "list" else "tuple"
+val longs: Int64[] = [1, 2, 3]
+print("${mixed([1, "a"])} ${mixed(longs)}")
+val isA = <T>(x: AnyVal, sample: T): Boolean => x is T
+print("${isA(["a"], w)} ${isA([3], w)}")
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "i32", "f64", "str", "rows", "points", "pair", "other", "other", "i32",
+            "true false false false", "true false false false",
+            "tuple list", "false true",
+        ]
+    );
+}
+
+const NARROWED_LIST_CASES: &[(&str, &str, &[&str])] = &[
+    (
+        "shapes",
+        r#"
+import { print } from "std/io"
+type F = Float64[]
+type Rows = Float64[][]
+type Deep = Int32[][][]
+type M = { String: Float64[] }
+type U = Float64[] | Null
+type L = { "v": Float64[] }[]
+type T = [Float64[], String]
+val at = (xs: Float64[]): Float64 => xs[1]
+val m: AnyVal = { "a": [1.5, 2.5] }
+if m is M then
+  val row = m["a"]
+  if row != null then print("map ${at(row)}")
+val d: AnyVal = [[[1, 2]]]
+if d is Deep then print("deep ${d[0][0][1] + 1}")
+val u: AnyVal = [1.5, 3.5]
+if u is U then print("union ${u}")
+val l: AnyVal = [{ "v": [1.5, 4.5] }]
+match l
+  is L => print("records ${at(l[0]["v"])}")
+  else => print("no")
+val t: AnyVal = [[1.5, 5.5], "x"]
+match t
+  is T => print("tuple ${at(t[0])}")
+  else => print("no")
+val o: AnyVal = { "v": [1.5, 6.5] }
+match o
+  is { "v": F } when at(o["v"]) > 100.0 => print("big")
+  is { "v": F } => print("object ${at(o["v"])}")
+  else => print("no")
+val isA = <T>(x: AnyVal, sample: T[][]): Float64 => if x is Rows then at(x[0]) else 0.0
+val sample: Float64[][] = [[0.0]]
+print("generic ${isA([[1.5, 7.5]], sample)}")
+val get = (x: AnyVal): Rows => if x is Rows then x else []
+print("return ${get([[1.5, 8.5]])[0][1]}")
+"#,
+        &[
+            "map 2.5", "deep 3", "union [1.5, 3.5]", "records 4.5", "tuple 5.5", "object 6.5", "generic 7.5",
+            "return 8.5",
+        ],
+    ),
+    (
+        "rows",
+        r#"
+import { print } from "std/io"
+type Rows = Float64[][]
+val second = (xs: Float64[]): Float64 => xs[1]
+val rows: AnyVal = [[1.5, 2.5]]
+match rows
+  is Rows =>
+    val row = rows[0]
+    print("${row[1]} ${second(rows[0])}")
+  else => print("no")
+"#,
+        &["2.5 2.5"],
+    ),
+    (
+        "writes_are_shared",
+        r#"
+import { print } from "std/io"
+import { push } from "std/array"
+type Floats = Float64[]
+type Rows = Float64[][]
+type Holder = { "v": Float64[] }
+val put = (xs: Float64[]): Null =>
+  xs[0] = 9.0
+  xs.push(7.0)
+  null
+val flat: AnyVal = [1.5]
+if flat is Floats then put(flat)
+val rows: AnyVal = [[1.5]]
+if rows is Rows then put(rows[0])
+val held: AnyVal = { "v": [1.5] }
+if held is Holder then put(held["v"])
+print("${flat} ${rows} ${held}")
+"#,
+        &[r#"[9.0, 7.0] [[9.0, 7.0]] {"v": [9.0, 7.0]}"#],
+    ),
+    (
+        "while_iterating",
+        r#"
+import { print } from "std/io"
+import { for } from "std/iter"
+type Floats = Float64[]
+val built: AnyVal[] = [1.5, 2.5, 3.5]
+val list: AnyVal = built
+var total = 0.0
+list.for(x =>
+  if list is Floats then total = total + list[2]
+  total = total + x
+)
+print("${total}")
+"#,
+        &["18.0"],
+    ),
+    (
+        "one_width",
+        r#"
+import { print } from "std/io"
+type Ints = Int32[]
+type Longs = Int64[]
+type Strings = String[]
+type Clash = [Int32[], Int64[]]
+type Both = [Int32[], Int32[]]
+val inner: AnyVal = [1, 2]
+val twice: AnyVal = [inner, inner]
+print("${twice is Clash} ${twice is Both} ${inner is Longs} ${inner is Ints}")
+val empty: AnyVal = []
+print("${empty is Ints} ${empty is Strings} ${empty is Longs} ${empty is Ints}")
+val other: AnyVal = []
+print("${other is Strings} ${other is Ints} ${other is Strings}")
+val widths = (v: [Int32, Int64] | Int64[]): Int64 => if v is Longs then v[0] + v[1] else -1
+val pair: [Int32, Int64] = [7, 5]
+print("${widths(pair)} ${pair[0]} ${pair[1]}")
+"#,
+        &["false true false true", "true false false true", "true false true", "12 7 5"],
+    ),
+    (
+        "failed_compound_pattern_changes_nothing",
+        r#"
+import { print } from "std/io"
+type Ints = Int32[]
+type Longs = Int64[]
+val inner: AnyVal = [1, 2]
+val built: AnyVal[] = [inner, "no"]
+val outer: AnyVal = built
+val verdict = match outer
+  is [Ints, Ints] => "both"
+  else => "not"
+print("${verdict} ${inner is Longs}")
+"#,
+        &["not true"],
+    ),
+    (
+        "threads_that_do_not_read_the_value",
+        r#"
+import { print } from "std/io"
+import { async, await } from "std/async"
+type Rows = Float64[][]
+val bump = (xs: Float64[][]): Null =>
+  xs[0][0] = 9.0
+  null
+val mine: AnyVal = [[1.5, 2.5]]
+val task = (): Float64 =>
+  val own: AnyVal = [[3.5]]
+  return if own is Rows then own[0][0] else 0.0
+print("${await(async(task))}")
+if mine is Rows then bump(mine)
+print("${mine}")
+"#,
+        &["3.5", "[[9.0, 2.5]]"],
+    ),
+];
+
+#[test]
+fn test_narrowing_packs_number_lists_in_place() {
+    run_cases(NARROWED_LIST_CASES);
+}
+
+#[test]
+fn test_narrowing_parsed_lists_across_shapes() {
+    let src = r#"import { print } from "std/io"
+import { readJson, writeFile } from "std/fs"
+import { push, sortBy, length } from "std/array"
+import { reduce, map, for } from "std/iter"
+writeFile("DIR/thread_probe_r.json", "[1.5, 2.5]")
+writeFile("DIR/thread_probe_g.json", "[[1, 2], [3, 4]]")
+writeFile("DIR/thread_probe_o.json", "{\"v\": [1.5, 2.5], \"n\": {\"a\": [1, 2]}}")
+writeFile("DIR/thread_probe_mix.json", "[1, 2.5]")
+type F = Float64[]
+type I = Int32[]
+type L = Int64[]
+type S = String[]
+type G = Int32[][]
+type GL = Int64[][]
+type R = { "v": Float64[], "n": { String: Int32[] } }
+val r = readJson("DIR/thread_probe_r.json")
+match r
+  is F =>
+    print("row ${r[1]} ${r.reduce(0.0, (a, x) => a + x)}")
+    r[0] = 9.0
+    push(r, 7.0)
+  else => print("no")
+print("after ${r}")
+val g = readJson("DIR/thread_probe_g.json")
+match g
+  is G =>
+    print("grid ${g[0][1]} ${g[1].map(x => x * 2)}")
+    g[0][0] = 50
+    push(g[1], 60)
+  else => print("no")
+print("after ${g} L=${g is GL} G=${g is G}")
+val o = readJson("DIR/thread_probe_o.json")
+match o
+  is R => print("rec ${o["v"][1]}")
+  else => print("no")
+val m = readJson("DIR/thread_probe_mix.json")
+print("mix F=${m is F} I=${m is I} ${m}")
+val t = (d: AnyVal): String => "I=${d is I} L=${d is L} F=${d is F} S=${d is S}"
+val li: Int32[] = [1, 2]
+print("${t(["a", "b"])} | ${t([1, 2.5])} | ${t(li)} | ${t([])}")
+val both = readJson("DIR/thread_probe_g.json")
+val asI = (d: AnyVal): Int32 => match d
+  is G => d[0][1]
+  else => -1
+val asL = (d: AnyVal): Int64 => match d
+  is GL => d[0][1]
+  else => -1i64
+print("two types ${asI(both)} ${asL(both)} ${asI(both)}")
+val e: AnyVal = []
+match e
+  is I => push(e, 5)
+  else => print("no")
+print("empty ${e} ${t(e)}")
+val part: AnyVal = [[1, 2], ["x"]]
+print("fail ${part is G} ${part}")
+val u = (b: [Int32, Int64] | Int64[]): String => match b
+  is L => "list ${b[0]}"
+  else => "tuple"
+print("${u([1, 5])}")
+"#
+    .replace("DIR", &workspace_root().join("target").display().to_string());
+    assert_eq!(run(&src), [
+        "row 2.5 4.0",
+        "after [9.0, 2.5, 7.0]",
+        "grid 2 [6, 8]",
+        "after [[50, 2], [3, 4, 60]] L=false G=true",
+        "rec 2.5",
+        "mix F=false I=false [1, 2.5]",
+        "I=false L=false F=false S=true | I=false L=false F=true S=false | I=true L=false F=false S=false | I=true L=false F=false S=false",
+        "two types 2 -1 2",
+        "empty [5] I=true L=false F=false S=false",
+        "fail false [[1, 2], [\"x\"]]",
+        "list 1",
+    ]);
+}
+
+const THREAD_SHARED_PRELUDE: &str = r#"import { print } from "std/io"
+import { readJson, writeFile } from "std/fs"
+import { push } from "std/array"
+import { reduce, map, for, range } from "std/iter"
+import { async, await, frozen } from "std/async"
+type F = Float64[]
+type G = Float64[][]
+type I = Int32[]
+type L = Int64[]
+val sum = (r: AnyVal | Error): Float64 => match r
+  is F => r.reduce(0.0, (a, x) => a + x)
+  else => -1.0
+"#;
+
+#[test]
+fn test_narrowing_a_list_shared_between_threads() {
+    let json = workspace_root().join("target/thread_shared_lists.json");
+    let read = format!("writeFile(\"{0}\", \"[1.5, 2.5]\")\nval row = readJson(\"{0}\")\n", json.display());
+    let cases: &[(&str, String, &[&str])] = &[
+        (
+            "read through a val inside the thread",
+            r#"val row: AnyVal = [1.5, 2.5]
+val total = (): Float64 =>
+  val r = row
+  return sum(r)
+print("${await(async(() => total()))}")
+"#
+            .into(),
+            &["4.0"],
+        ),
+        (
+            "passed to the thread's function",
+            "val row: AnyVal = [1.5, 2.5]\nprint(\"${await(async(() => sum(row)))}\")\n".into(),
+            &["4.0"],
+        ),
+        ("parsed", format!("{read}print(\"${{await(async(() => sum(row)))}}\")\n"), &["4.0"]),
+        (
+            "nested rows",
+            r#"val g: AnyVal = [[1.5, 2.5], [3.0, 4.0]]
+val total = (r: AnyVal): Float64 => match r
+  is G => r.reduce(0.0, (a, xs) => a + xs.reduce(0.0, (b, x) => b + x)) + r[1][0]
+  else => -1.0
+print("${await(async(() => total(g)))}")
+"#
+            .into(),
+            &["14.0"],
+        ),
+        (
+            "captured by the thread",
+            r#"val run = (): Float64 =>
+  val row: AnyVal = [1.5, 2.5]
+  val r = await(async(() => sum(row)))
+  return if r is Error then -2.0 else r
+print("${run()}")
+"#
+            .into(),
+            &["4.0"],
+        ),
+        (
+            "frozen",
+            "val row: AnyVal = frozen([1.5, 2.5])\nprint(\"${await(async(() => sum(row)))} ${sum(row)}\")\n".into(),
+            &["4.0 4.0"],
+        ),
+        (
+            "indexed and passed to a typed parameter",
+            r#"val weights: AnyVal = [1.5, 2.5]
+val first = (xs: Float64[]): Float64 => xs[1]
+val work = (): Float64 => match weights
+  is F => first(weights) + weights[0]
+  else => -1.0
+print("${await(async(work))}")
+"#
+            .into(),
+            &["4.0"],
+        ),
+        (
+            "frozen after parsing",
+            format!(
+                r#"{read}val held: AnyVal = frozen({{ "v": row }})
+type H = {{ "v": Float64[] }}
+val second = (): Float64 => if held is H then held["v"][1] else -1.0
+print("${{await(async(second))}} ${{second()}}")
+"#
+            ),
+            &["2.5 2.5"],
+        ),
+        (
+            "frozen in a function and captured",
+            {
+                let nested = json.with_file_name("thread_shared_rows.json");
+                format!(
+                    r#"writeFile("{0}", "[[0.5, 1.5]]")
+val second = (xs: Float64[]): Float64 => xs[1]
+val pick = (rows: Float64[][]): Float64 => second(rows[0])
+val run = (): Null =>
+  val held: AnyVal = frozen(readJson("{0}"))
+  val look = (): Float64 => if held is G then pick(held) else -1.0
+  print("${{await(async(look))}} ${{look()}}")
+run()
+"#,
+                    nested.display()
+                )
+            },
+            &["1.5 1.5"],
+        ),
+        (
+            "nested rows read by many threads",
+            r#"val cfg: AnyVal = [[1.5, 2.5], [3.0, 4.0]]
+val look = (i: Int32): Float64 => match cfg
+  is G => cfg[i % 2][1]
+  else => -1.0
+val jobs = range(0, 8).map(j => async(() => range(0, 2000).reduce(0.0, (a, i) => a + look(i))))
+jobs.for(p => print("${await(p)}"))
+print("${cfg}")
+"#
+            .into(),
+            &["6500.0", "6500.0", "6500.0", "6500.0", "6500.0", "6500.0", "6500.0", "6500.0", "[[1.5, 2.5], [3.0, 4.0]]"],
+        ),
+        (
+            // Whole numbers are not packed ahead of the threads: two widths can both test true.
+            "whole numbers",
+            r#"val ints: AnyVal = [1, 2]
+val both = (): String =>
+  val a = if ints is I then ints.reduce(0, (t, x) => t + x) else -1
+  val b = if ints is L then ints.reduce(0, (t, x) => t + 1) else -1
+  return "${a} ${b}"
+print(await(async(both)))
+"#
+            .into(),
+            &["3 2"],
+        ),
+    ];
+    for (name, case, expected) in cases {
+        assert_eq!(run(&format!("{THREAD_SHARED_PRELUDE}{case}")), *expected, "{name}");
+    }
+}
+
+#[test]
+fn test_narrowing_a_thread_shared_list_again_does_not_allocate() {
+    const SRC: &str = r#"
+import { range, reduce } from "std/iter"
+import { async, await } from "std/async"
+type G = Float64[][]
+val cfg: AnyVal = [[1.5, 2.5], [3.0, 4.0]]
+val look = (i: Int32): Float64 => match cfg
+  is G => cfg[i % 2][1]
+  else => -1.0
+await(async(() => range(0, 3000).reduce(0.0, (a, i) => a + look(i))))
+"#;
+    let few = leak_counts_with_leak_runtime_env(SRC, "shared_narrow_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&SRC.replace("range(0, 3000)", "range(0, 6000)"), "shared_narrow_b", &[]);
+    if let (Some((few_live, _)), Some((many_live, _))) = (few, many) {
+        assert_eq!(few_live, many_live, "live allocations grow with the number of narrowings");
+    }
+}
+
+#[test]
+fn test_narrowing_the_same_list_again_does_not_allocate() {
+    const SRC: &str = r#"
+import { for, range } from "std/iter"
+type Rows = Float64[][]
+type Holder = { "v": Float64[] }
+type Pair = [Holder, Rows]
+val rows: AnyVal = [[1.5]]
+range(0, 600).for(i =>
+  val held: AnyVal = [{ "v": [1.5] }, [[2.5]]]
+  if held is Pair then null
+  if rows is Rows then null
+)
+"#;
+    let few = leak_counts_with_leak_runtime_env(SRC, "narrow_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&SRC.replace("range(0, 600)", "range(0, 1200)"), "narrow_b", &[]);
+    if let (Some((few_live, _)), Some((many_live, _))) = (few, many) {
+        assert_eq!(few_live, many_live, "live allocations grow with the number of narrowings");
+    }
+}
+
+#[test]
 fn test_combinators_read_a_tagged_list_under_a_flat_static_type() {
     let json_path = workspace_root().join("target/tagged_list_combinators.json");
     let src = r#"import { print } from "std/io"
@@ -5872,7 +6363,6 @@ import { toString, join } from "std/string"
 import { map, filter, some, every, find, for, while, reduce } from "std/iter"
 import { push, indexOf, sum, set } from "std/array"
 type Row = Float64[]
-type Rows = Float64[][]
 type Rec = { "v": Float64[] }
 val halve = (x: Float64): Float64 => x / 2.0
 val run = (xs: Float64[]): Null =>
@@ -5898,16 +6388,15 @@ val run = (xs: Float64[]): Null =>
   )
   print(n)
   return null
-writeFile("JSONPATH", "{\"row\": [1, 2.5, 3], \"rows\": [[4, 0.5]], \"rec\": {\"v\": [3.5, 1.5]}}")
+// A list inside an `AnyVal` passed on without a test keeps its tagged storage.
+val firstRow = (rows: Float64[][]): Float64[] => rows[0]
+val eachRow = (rows: Float64[][]): Null => rows.for(r => run(r))
+writeFile("JSONPATH", "{\"row\": [[1, 2.5, 3]], \"packed\": [1.0, 2.5, 3.0], \"rows\": [[4, 0.5]], \"rec\": {\"v\": [3.5, 1.5]}}")
 val doc: AnyVal = readJson("JSONPATH")
 val raw: AnyVal = doc["row"]
-match raw
-  is Row => run(raw)
-  else => print("no row")
+run(firstRow(raw))
 val rows: AnyVal = doc["rows"]
-match rows
-  is Rows => rows.for(r => run(r))
-  else => print("no rows")
+eachRow(rows)
 val rec: AnyVal = doc["rec"]
 match rec
   is Rec => run(rec["v"])
@@ -5955,9 +6444,7 @@ val large = (xs: Row): Null =>
     return "${acc}${x}:${if c > 10.0 then c / 2.0 else c * 2.0 + a + b};"
   ))
   return null
-match raw
-  is Row => large(raw)
-  else => print("no row")
+large(firstRow(raw))
 large(built)
 large([1.5, 2.0])
 val mutate = (xs: Row): Null =>
@@ -5971,8 +6458,9 @@ val mutate = (xs: Row): Null =>
   )
   print(xs)
   return null
-match raw
-  is Row => mutate(raw)
+val packed: AnyVal = doc["packed"]
+match packed
+  is Row => mutate(packed)
   else => print("no row")
 mutate(built)
 "#
@@ -6024,4 +6512,59 @@ print(add([200u8, 100u8]))
         assert!(body.contains("is_packed") && body.contains("flat_get"), "{name} has no direct read:\n{body}");
     }
     assert_eq!(run(src), ["10", "6", "[3.0]", "[1, 3]", "300"]);
+}
+
+/// Each case iterates a row that is still tagged under its `Int64[]` type, and the callback narrows
+/// the list holding it, which packs the row under the loop.
+const NARROWED_DURING_ITERATION: &str = r#"import { print } from "std/io"
+import { map, filter, reduce, for, while, some, every, find } from "std/iter"
+import { sort } from "std/array"
+type Rows = Int64[][]
+type Narrow = Int32[][]
+val one: AnyVal = 1
+val zero: Int64 = 0
+val fresh = (): AnyVal => [[3, one, 2]]
+val rowOf = (rows: Int64[][]): Int64[] => rows[0]
+val rowsOf = (rows: Int64[][]): Int64[][] => rows
+"#;
+
+#[test]
+fn test_callback_narrowing_the_list_being_iterated() {
+    let body = |setup: &str, expr: &str| {
+        format!("val run = (v: AnyVal): Null =>\n  val xs = rowOf(v)\n{setup}  print({expr})\n  print(v is Narrow)\n  print(xs)\nrun(fresh())\n")
+    };
+    let pad = " + one_ - one_".repeat(30).replace("one_", "zero");
+    let large = |x: &str| format!("(if v is Rows then {x} else zero){pad}");
+    let total = |body: &str| format!("  var t = zero\n  {body}\n");
+    let cases = [
+        ("map", body("", "xs.map(x => if v is Rows then x + 10 else zero)"), "[13, 11, 12]"),
+        ("map with a large callback", body("", &format!("xs.map(x => {})", large("x"))), "[3, 1, 2]"),
+        ("filter", body("", "xs.filter(x => v is Rows && x > 1)"), "[3, 2]"),
+        ("filter with a large callback", body("", &format!("xs.filter(x => {} > 1)", large("x"))), "[3, 2]"),
+        ("reduce", body("", "xs.reduce(zero, (t, x) => if v is Rows then t + x else zero)"), "6"),
+        ("reduce with a large callback", body("", &format!("xs.reduce(zero, (t, x) => t + {})", large("x"))), "6"),
+        ("for", body(&total("xs.for(x =>\n    if v is Rows then t = t + x\n  )"), "t"), "6"),
+        ("for with a large callback", body(&total(&format!("xs.for(x =>\n    t = t + {}\n  )", large("x"))), "t"), "6"),
+        ("while", body(&total("val step = (x: Int64): Boolean =>\n    if v is Rows then t = t + x\n    return true\n  xs.while(step)"), "t"), "6"),
+        ("some", body("", "xs.some(x => v is Rows && x == 2)"), "true"),
+        ("every", body("", "xs.every(x => v is Rows && x > 0)"), "true"),
+        ("find", body("", "xs.find(x => v is Rows && x < 2)"), "1"),
+        ("sort", body("", "xs.sort((a, b) => if v is Rows && a < b then -1 else 1)"), "[1, 2, 3]"),
+        ("a fused chain", body("", "xs.map(x => if v is Rows then x + 1 else zero).filter(x => x > 2)"), "[4, 3]"),
+        (
+            "nested rows",
+            body(&total("rowsOf(v).for(row =>\n    row.for(x =>\n      if v is Rows then t = t + x\n    )\n  )"), "t"),
+            "6",
+        ),
+    ];
+    for (name, case, expected) in &cases {
+        let out = run(&format!("{NARROWED_DURING_ITERATION}{case}"));
+        assert_eq!(out, [*expected, "false", "[3, 1, 2]"], "{name}");
+    }
+    for (case, versioned) in [(&cases[0], true), (&cases[1], false)] {
+        let ir = build_ir(&format!("{NARROWED_DURING_ITERATION}{}", case.1));
+        assert_eq!(ir_function(&ir, "run").contains("is_packed"), versioned, "{}", case.0);
+    }
+    let untouched = run(&format!("{NARROWED_DURING_ITERATION}print(fresh() is Narrow)\n"));
+    assert_eq!(untouched, ["true"], "a row nothing has narrowed still passes at another width");
 }

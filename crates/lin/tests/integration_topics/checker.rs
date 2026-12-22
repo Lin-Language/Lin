@@ -3748,3 +3748,48 @@ print(toString(r["f"](1) + pick[0](2)))
     ));
     assert_eq!(ok, vec!["5"]);
 }
+
+#[test]
+fn test_warns_when_parsed_data_is_tested_for_a_float() {
+    let (ok, out) = check_source(r#"
+import { print } from "std/io"
+import { readJson } from "std/fs"
+type Floats = Float64[]
+type Price = { "price": Float64 | Null }
+val data = readJson("x.json")
+print(if data is Floats then "a" else "b")
+print(if data is Price then "a" else "b")
+print(if data is Float64 then "a" else "b")
+val kind = (path: String): String =>
+  match path.readJson()
+    is { "v": Float64 } => "object"
+    else => "other"
+print(kind("x.json"))
+"#);
+    assert!(ok, "{out}");
+    assert!(out.contains("4 warnings"), "{out}");
+    assert!(out.contains("Floats.fromJson(value)") || out.contains("T.fromJson(value)"), "{out}");
+}
+
+#[test]
+fn test_no_float_warning_without_the_trap() {
+    let (ok, out) = check_source(r#"
+import { print } from "std/io"
+import { readJson } from "std/fs"
+type Floats = Float64[]
+type Ints = Int32[]
+type Numbers = (Int64 | Float64)[]
+val data = readJson("x.json")
+print(if data is Ints then "a" else "b")
+print(if data is Numbers then "a" else "b")
+val decoded = Floats.fromJson(data)
+print(if decoded is Error then "a" else "b")
+val built: AnyVal = [1.5]
+print(if built is Floats then "a" else "b")
+var changing: AnyVal = readJson("x.json")
+changing = [2.5]
+print(if changing is Floats then "a" else "b")
+"#);
+    assert!(ok, "{out}");
+    assert!(!out.contains("Warning"), "{out}");
+}

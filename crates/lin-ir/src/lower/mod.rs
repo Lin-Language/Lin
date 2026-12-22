@@ -127,6 +127,7 @@ pub fn lower_entry_module_with_imports(
     let module: &TypedModule = &owned;
 
     let mut ctx = LowerCtx::new();
+    ctx.thread_visible = module.thread_visible.iter().copied().collect();
     ctx.replaced_syms = replaced_symbols(replaced);
     ctx.intrinsics = module.intrinsics.clone();
 
@@ -659,6 +660,7 @@ pub fn lower_import_module_with_imports(
     let module: &TypedModule = &owned;
 
     let mut ctx = LowerCtx::new();
+    ctx.thread_visible = module.thread_visible.iter().copied().collect();
     ctx.replaced_syms = replaced_symbols(all_replaced);
     ctx.intrinsics = module.intrinsics.clone();
 
@@ -977,6 +979,8 @@ pub(crate) struct LowerCtx {
     /// closure call may have mutated the global since the last local write. Writes go through
     /// `GlobalValSet`.
     global_var_slots: std::collections::HashSet<usize>,
+    /// Top-level values another thread reads.
+    thread_visible: std::collections::HashSet<usize>,
     /// Default-argument adapters for top-level functions. `(real fid, arity k)` → adapter fid.
     /// The adapter takes the first `k` parameters, fills the remaining defaults, and tail-calls
     /// the real function. A non-partial call supplying `k < total` args is routed here.
@@ -1103,6 +1107,7 @@ impl LowerCtx {
             global_fn_slots: HashMap::new(),
             global_fn_params: HashMap::new(),
             global_var_slots: std::collections::HashSet::new(),
+            thread_visible: std::collections::HashSet::new(),
             import_fn_slots: HashMap::new(),
             runtime_record_ret_slots: HashMap::new(),
             runtime_flat_ret_slots: std::collections::HashSet::new(),
@@ -1161,6 +1166,10 @@ pub(crate) struct FuncBuilder {
     /// A raw `SumNode` match scrutinee -> its boxed copy, materialised once per match for the
     /// `is R` schema-walk fallback (`MatchesSchema` needs a `TaggedVal*`).
     sum_scrut_box: HashMap<Temp, Temp>,
+    /// Depth of the compound (array or object) pattern being tested, and whether one of its parts
+    /// left repacking to be settled.
+    compound_pattern: u32,
+    deferred_narrowing: bool,
     block_counter: u32,
     /// Lin slot → temp mapping for the current scope.
     slots: HashMap<usize, Temp>,
@@ -1294,6 +1303,8 @@ impl FuncBuilder {
             temp_count,
             temp_types,
             sum_scrut_box: HashMap::new(),
+            compound_pattern: 0,
+            deferred_narrowing: false,
             block_counter: 1,
             slots: HashMap::new(),
             intrinsic_slots,

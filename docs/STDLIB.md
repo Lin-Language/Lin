@@ -3588,6 +3588,8 @@ val readJson: (path: String) -> AnyVal | Error
 
 Reads and parses the file at `path` as JSON.
 
+`is` does not convert numbers, and JSON writes `1.0` and `1` alike, so `data is Float64[]` depends on the data: decode with `T.fromJson(data)` when a float is expected (the compiler warns).
+
 ---
 
 ### readLines
@@ -3921,6 +3923,8 @@ val fetchJson: (url: String) -> AnyVal | Error
 
 GET `url`, parse the body as JSON. Returns an `Error` if transport fails, the status is not 2xx, or the body is not valid JSON.
 
+`is` does not convert numbers, and JSON writes `1.0` and `1` alike, so `data is Float64[]` depends on the data: decode with `T.fromJson(data)` when a float is expected (the compiler warns).
+
 ```txt
 val users = fetchJson("https://api.example.com/users")
 match users
@@ -4089,6 +4093,8 @@ match body
   is Error => badRequest(body["message"])
   else     => createItem(body)
 ```
+
+`is` does not convert numbers, and JSON writes `1.0` and `1` alike, so `data is Float64[]` depends on the data: decode with `T.fromJson(data)` when a float is expected (the compiler warns).
 
 ---
 
