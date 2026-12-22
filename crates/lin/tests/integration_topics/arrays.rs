@@ -5735,8 +5735,165 @@ print("${isA(["a"], w)} ${isA([3], w)}")
         out,
         vec![
             "i32", "f64", "str", "rows", "points", "pair", "other", "other", "i32",
-            "true false false false", "true true false false",
+            "true false false false", "true false false false",
             "tuple list", "false true",
         ]
     );
+}
+
+const NARROWED_LIST_CASES: &[(&str, &str, &[&str])] = &[
+    (
+        "rows",
+        r#"
+import { print } from "std/io"
+type Rows = Float64[][]
+val second = (xs: Float64[]): Float64 => xs[1]
+val rows: AnyVal = [[1.5, 2.5]]
+match rows
+  is Rows =>
+    val row = rows[0]
+    print("${row[1]} ${second(rows[0])}")
+  else => print("no")
+"#,
+        &["2.5 2.5"],
+    ),
+    (
+        "writes_are_shared",
+        r#"
+import { print } from "std/io"
+import { push } from "std/array"
+type Floats = Float64[]
+type Rows = Float64[][]
+type Holder = { "v": Float64[] }
+val put = (xs: Float64[]): Null =>
+  xs[0] = 9.0
+  xs.push(7.0)
+  null
+val flat: AnyVal = [1.5]
+if flat is Floats then put(flat)
+val rows: AnyVal = [[1.5]]
+if rows is Rows then put(rows[0])
+val held: AnyVal = { "v": [1.5] }
+if held is Holder then put(held["v"])
+val coerced: AnyVal = [1.5]
+put(coerced)
+val ints: AnyVal = [1]
+put(ints)
+print("${flat} ${rows} ${held} ${coerced} ${ints}")
+"#,
+        &[r#"[9.0, 7.0] [[9.0, 7.0]] {"v": [9.0, 7.0]} [9.0, 7.0] [9.0, 7.0]"#],
+    ),
+    (
+        "while_iterating",
+        r#"
+import { print } from "std/io"
+import { for } from "std/iter"
+type Floats = Float64[]
+val built: AnyVal[] = [1.5, 2.5, 3.5]
+val list: AnyVal = built
+var total = 0.0
+list.for(x =>
+  if list is Floats then total = total + list[2]
+  total = total + x
+)
+print("${total}")
+"#,
+        &["18.0"],
+    ),
+    (
+        "one_width",
+        r#"
+import { print } from "std/io"
+type Ints = Int32[]
+type Longs = Int64[]
+type Strings = String[]
+type Clash = [Int32[], Int64[]]
+type Both = [Int32[], Int32[]]
+val inner: AnyVal = [1, 2]
+val twice: AnyVal = [inner, inner]
+print("${twice is Clash} ${twice is Both} ${inner is Longs} ${inner is Ints}")
+val empty: AnyVal = []
+print("${empty is Ints} ${empty is Strings} ${empty is Longs} ${empty is Ints}")
+val other: AnyVal = []
+print("${other is Strings} ${other is Ints} ${other is Strings}")
+val widths = (v: [Int32, Int64] | Int64[]): Int64 => if v is Longs then v[0] + v[1] else -1
+val pair: [Int32, Int64] = [7, 5]
+print("${widths(pair)} ${pair[0]} ${pair[1]}")
+"#,
+        &["false true false true", "true false false true", "true false true", "12 7 5"],
+    ),
+    (
+        "failed_compound_pattern_changes_nothing",
+        r#"
+import { print } from "std/io"
+type Ints = Int32[]
+type Longs = Int64[]
+val inner: AnyVal = [1, 2]
+val built: AnyVal[] = [inner, "no"]
+val outer: AnyVal = built
+val verdict = match outer
+  is [Ints, Ints] => "both"
+  else => "not"
+print("${verdict} ${inner is Longs}")
+"#,
+        &["not true"],
+    ),
+    (
+        "threads_that_do_not_read_the_value",
+        r#"
+import { print } from "std/io"
+import { async, await } from "std/async"
+type Rows = Float64[][]
+val bump = (xs: Float64[][]): Null =>
+  xs[0][0] = 9.0
+  null
+val mine: AnyVal = [[1.5, 2.5]]
+val task = (): Float64 =>
+  val own: AnyVal = [[3.5]]
+  return if own is Rows then own[0][0] else 0.0
+print("${await(async(task))}")
+if mine is Rows then bump(mine)
+print("${mine}")
+"#,
+        &["3.5", "[[9.0, 2.5]]"],
+    ),
+];
+
+#[test]
+fn test_narrowing_packs_number_lists_in_place() {
+    run_cases(NARROWED_LIST_CASES);
+}
+
+#[test]
+fn test_narrowing_a_list_another_thread_reads_faults() {
+    let out = run(r#"
+import { print } from "std/io"
+import { async, await } from "std/async"
+type Floats = Float64[]
+val shared: AnyVal = [1.5, 2.5]
+val task = (): Float64 => if shared is Floats then shared[1] else 0.0
+print("${await(async(task))}")
+"#);
+    assert!(out[0].contains("cannot narrow a list shared between threads"), "{out:?}");
+}
+
+#[test]
+fn test_narrowing_the_same_list_again_does_not_allocate() {
+    const SRC: &str = r#"
+import { for, range } from "std/iter"
+type Rows = Float64[][]
+type Holder = { "v": Float64[] }
+type Pair = [Holder, Rows]
+val rows: AnyVal = [[1.5]]
+range(0, 600).for(i =>
+  val held: AnyVal = [{ "v": [1.5] }, [[2.5]]]
+  if held is Pair then null
+  if rows is Rows then null
+)
+"#;
+    let few = leak_counts_with_leak_runtime_env(SRC, "narrow_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&SRC.replace("range(0, 600)", "range(0, 1200)"), "narrow_b", &[]);
+    if let (Some((few_live, _)), Some((many_live, _))) = (few, many) {
+        assert_eq!(few_live, many_live, "live allocations grow with the number of narrowings");
+    }
 }

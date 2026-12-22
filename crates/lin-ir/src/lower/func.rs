@@ -381,6 +381,8 @@ pub(crate) fn lower_function_expr_with_id(
             m
         },
         sum_scrut_box: HashMap::new(),
+        compound_pattern: 0,
+        deferred_narrowing: false,
         block_counter: 1,
         slots: slot_to_temp,
         intrinsic_slots: builder.intrinsic_slots.clone(),

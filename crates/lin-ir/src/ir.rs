@@ -639,6 +639,8 @@ pub enum Instruction {
         val: Temp,
         target: Type,
         named_defs: Vec<(String, Type)>,
+        /// A part of a compound pattern: any repacking waits for `lin_narrow_settle`.
+        deferred: bool,
     },
     /// result = box(val, ty) — wrap a scalar as a tagged union value
     Box { dst: Temp, val: Temp, ty: Type },

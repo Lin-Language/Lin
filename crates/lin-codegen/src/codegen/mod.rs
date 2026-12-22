@@ -4593,10 +4593,10 @@ impl<'ctx> Codegen<'ctx> {
                                 temp_map.insert(*dst, result.into());
                             }
                         }
-                        Instruction::MatchesSchema { dst, val, target, named_defs } => {
+                        Instruction::MatchesSchema { dst, val, target, named_defs, deferred } => {
                             if let Some(&v) = temp_map.get(val) {
                                 let v = if func.repr_of(*val).is_flat_box() && v.is_struct_value() { self.fb_view(v.into_struct_value()).into() } else { v };
-                                let result = self.compile_ir_matches_schema(v, target, named_defs);
+                                let result = self.compile_ir_matches_schema(v, target, named_defs, *deferred);
                                 temp_map.insert(*dst, result.into());
                             }
                         }

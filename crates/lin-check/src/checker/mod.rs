@@ -778,6 +778,7 @@ impl Checker {
                 }
             }
             let mut typed_module = TypedModule {
+                thread_visible: Vec::new(),
                 statements: stmts,
                 span: module.span,
                 intrinsics: self.intrinsic_slots.clone(),
