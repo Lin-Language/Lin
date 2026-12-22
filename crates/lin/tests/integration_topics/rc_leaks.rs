@@ -11610,3 +11610,30 @@ fn test_async_fault_after_a_branch_copies_a_union_value_frees_it() {
         "fault_branch_copy",
     );
 }
+
+// A directly called reducer that takes the accumulator under its own type: the loop releases the old one
+// through that renaming, and a fault inside the reducer must release it too.
+#[test]
+fn test_fault_in_a_directly_called_reducer_releases_the_accumulator_it_takes_by_another_type() {
+    let src = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+import { async, await } from "std/async"
+val two = [1, 2]
+val boom = (x: Int32): Int32 => if x == 9 then two[9] else x
+val fold = <T>(ys: Int32[], init: T, f: (T, Int32) => T): T => ys.reduce(init, f)
+val run = (ys: Int32[]): Null =>
+  val init: Float64 | Null = 2.5
+  val r: Float64 | Null = fold(ys, init, (a: Float64 | Null, x0: Int32): Float64 | Null =>
+      val x = boom(x0)
+      return 1.5)
+  print("${r} ${init}")
+run([1, 2])
+val faulted = await(async(() => run([1, 2, 9])))
+print(if faulted is Error then "faulted" else "no fault")
+"#;
+    let want: Vec<String> = ["1.5 2.5", "faulted"].iter().map(|s| s.to_string()).collect();
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+    assert_eq!(run_asan_case(src, false, false), Some(want));
+}

@@ -739,7 +739,7 @@ fn verify_fn_with(
             _ => None,
         })
         .collect();
-    let released_merges = if unwind_out.is_some() { released_merges(func) } else { HashSet::new() };
+    let released_merges = if unwind_out.is_some() { released_merges(func, &mut cls0) } else { HashSet::new() };
     let merged_clones = clones_into(func, &released_merges);
     let cx = Cx {
         for_unwind: unwind_out.is_some(),
@@ -918,18 +918,18 @@ fn verify_fn_with(
     cov.tracked_classes += classes_seen.intersection(&tracked).count();
 }
 
-/// The phi results some `Release` names.
-fn released_merges(func: &LinFunction) -> HashSet<Temp> {
+/// The phi results some `Release` names, by themselves or by another name of the same reference (`classes`).
+fn released_merges(func: &LinFunction, classes: &mut Classes) -> HashSet<Temp> {
     let instructions = || func.blocks.iter().flat_map(|b| b.instructions.iter());
     let released: HashSet<Temp> = instructions()
         .filter_map(|i| match i {
-            Instruction::Release { val, .. } => Some(*val),
+            Instruction::Release { val, .. } => Some(classes.find(*val)),
             _ => None,
         })
         .collect();
     instructions()
         .filter_map(|i| match i {
-            Instruction::Phi { dst, .. } if released.contains(dst) => Some(*dst),
+            Instruction::Phi { dst, .. } if released.contains(&classes.find(*dst)) => Some(*dst),
             _ => None,
         })
         .collect()
