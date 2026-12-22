@@ -16,10 +16,9 @@
 // matches on them. The AST is an UNBOXED recursive tagged sum type
 // (`Ast = Num | BinOp`): each node is a packed heap SumNode whose recursive
 // children are owned *SumNode pointer slots, dispatch is an O(1) inline-tag
-// switch, and a child read is a constant-offset pointer load — no boxed
-// LinObject / lin_object_get. The operator is a small scalar Int32 (its
-// character code), not a String, so every node stays sum-eligible (every
-// non-discriminant field is scalar or recursive).
+// switch, and a child read is a constant-offset pointer load. The operator is a
+// small scalar Int32 (its character code), not a String, so every node stays
+// sum-eligible (every non-discriminant field is scalar or recursive).
 //
 // Every expression here evaluates successfully (no div-by-zero), so the result
 // is deterministic. RESULT = sum of all evaluated values across all REPS.

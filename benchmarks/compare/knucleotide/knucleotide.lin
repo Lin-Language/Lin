@@ -14,7 +14,7 @@
 // (state = state*16807 mod 2147483647, seed 42); every intermediate stays < 2^53 so
 // it is bit-identical across i64 / int64 / Python-int / JS Number.
 import { print } from "std/io"
-import { toString, substringBytes, fromCodePoints } from "std/string"
+import { toString, substringBytes, fromUtf8 } from "std/string"
 import { keys } from "std/object"
 import { set, arrayAllocateFilled } from "std/array"
 import { while, for } from "std/iter"
@@ -24,11 +24,11 @@ val N = 40000000
 val K = 8
 
 // ACGT code points, indexed by (state % 4).
-val codeOf = [65, 67, 71, 84]
+val codeOf: UInt8[] = [65, 67, 71, 84]
 
-// Build the N-base sequence as a String (codes -> fromCodePoints). Tail-recursive
+// Build the N-base sequence as a String (codes -> fromUtf8). Tail-recursive
 // fill (TCO -> loop), so the only per-base cost is the generator step + array store.
-val gen = (i: Int32, state: Int64, arr: Int32[]): Null =>
+val gen = (i: Int32, state: Int64, arr: UInt8[]): Null =>
   if i >= N then
     null
   else
@@ -36,12 +36,13 @@ val gen = (i: Int32, state: Int64, arr: Int32[]): Null =>
     set(arr, i, codeOf[toInt32(ns % 4i64)])
     gen(i + 1, ns, arr)
 
-val codes: Int32[] = arrayAllocateFilled(N, 0)
+val codes: UInt8[] = arrayAllocateFilled(N, 0)
 val ignore = gen(0, 42i64, codes)
-val seq = fromCodePoints(codes)
+val decoded = fromUtf8(codes)
+val seq = if decoded is Error then "" else decoded
 
 // Slide a K-window over the sequence, counting each k-mer in a string-keyed map.
-var counts: { String: Int64 } = {}
+val counts: { String: Int64 } = {}
 val end = N - K + 1
 var i = 0
 while(() =>
