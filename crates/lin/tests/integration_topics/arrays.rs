@@ -5509,6 +5509,200 @@ fn test_arg_extreme_near_misses_are_left_alone() {
     }
 }
 
+#[test]
+fn test_range_map_filter_some_every_find_do_not_materialise_the_range() {
+    let src = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { range, map, filter, some, every, find } from "std/iter"
+val run = (n: Int32): String =>
+  val a = range(0, n).map(i => i * 2)
+  val b = range(0, n).filter(i => i % 2 == 0)
+  val c = range(0, n).some(i => i == 3)
+  val d = range(0, n).every(i => i < 3)
+  val e = range(0, n).find(i => i == 3)
+  val f = range(0, n).map(i => "x${i}")
+  val g = range(0, n).map(i => { "v": i })
+  val h = range(0, n).map(i => "y${i}").join(",")
+  val k = range(0, n).map(i => i + 1).filter(i => i > 1)
+  return "${toString(a)} ${toString(b)} ${toString(c)} ${toString(d)} ${toString(e)} ${toString(f)} ${toString(g)} ${h} ${toString(k)}"
+print(run(5))
+print(run(0))
+print(run(-4))
+"#;
+    let ir = ir_function(&build_ir(src), "run");
+    assert!(!ir.is_empty());
+    assert!(!ir.contains("std_iter_range"), "the range is materialised:\n{ir}");
+    assert_eq!(
+        run(src),
+        vec![
+            "[0, 2, 4, 6, 8] [0, 2, 4] true false 3 [\"x0\", \"x1\", \"x2\", \"x3\", \"x4\"] [{\"v\": 0}, {\"v\": 1}, {\"v\": 2}, {\"v\": 3}, {\"v\": 4}] y0,y1,y2,y3,y4 [2, 3, 4, 5]",
+            "[] [] false true null [] []  []",
+            "[] [] false true null [] []  []",
+        ]
+    );
+}
+
+#[test]
+fn test_counted_range_keeps_bound_order_short_circuit_and_int32_limits() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, some, every, find } from "std/iter"
+import { push } from "std/array"
+var order: String[] = []
+val bound = (n: Int32): Int32 =>
+  push(order, "bound ${n}")
+  return n
+var visited: Int32[] = []
+val visit = (x: Int32): Boolean =>
+  push(visited, x)
+  return x == 2
+print(toString(range(bound(0), bound(2000000000)).some(visit)))
+print(toString(range(0, 2000000000).find(x => x == 7)))
+print(toString(range(0, 2000000000).every(x => x < 3)))
+print(toString(order))
+print(toString(visited))
+print(toString(range(2147483645, 2147483647).map((x, i) => "${x}:${i}")))
+print(toString(range(-2147483647 - 1, -2147483646).filter(x => x < 0)))
+print(toString(range(2147483647, -2147483647 - 1).map(x => x)))
+val lo: Int64 = 4294967296
+print(toString(range(lo, lo + 2).map(x => x)))
+var n: Int32 = 3
+val grow = (x: Int32): Int32 =>
+  n = n + 10
+  return x + n
+print(toString(range(0, n).map(grow)))
+"#;
+    assert_eq!(
+        run(src),
+        vec![
+            "true",
+            "7",
+            "false",
+            "[\"bound 0\", \"bound 2000000000\"]",
+            "[0, 1, 2]",
+            "[\"2147483645:0\", \"2147483646:1\"]",
+            "[-2147483648, -2147483647]",
+            "[]",
+            "[0, 1]",
+            "[13, 24, 35]",
+        ]
+    );
+}
+
+#[test]
+fn test_scalar_map_writes_its_preallocated_result_in_place() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map } from "std/iter"
+import { push, set } from "std/array"
+import { async, await } from "std/async"
+val double = (xs: Int32[]): Int32[] => xs.map(x => x * 2)
+var grows: Int32[] = [1, 2, 3]
+val grow = (x: Int32): Int32 =>
+  push(grows, x + 10)
+  return x * 2
+var edits: Int32[] = [1, 2, 3]
+val edit = (x: Int32): Int32 =>
+  set(edits, 2, x + 40)
+  return x
+val fault = (n: Int32): Int32[] =>
+  val two = [1, 2]
+  return range(0, n).map(i => two[i])
+print(toString(double([4, 5, 6])))
+print(toString(grows.map(grow)))
+print(toString(grows))
+print(toString(edits.map(edit)))
+print(toString(range(3, 0).map(i => i)))
+print(toString(await(async(() => fault(1000)))))
+"#;
+    let ir = ir_function(&build_ir(src), "double");
+    assert!(ir.contains("fwrite_elem_p"), "no in-place store:\n{ir}");
+    assert!(!ir.contains("lin_flat_array_push"), "the result is still pushed to:\n{ir}");
+    let out = run(src);
+    assert_eq!(out[..5], ["[8, 10, 12]", "[2, 4, 6]", "[1, 2, 3, 11, 12, 13]", "[1, 2, 42]", "[]"]);
+    assert!(out[5].contains("array index 2 out of bounds (len 2)"), "{}", out[5]);
+}
+
+#[test]
+fn test_stepped_range_for_and_list_match_a_wide_integer_reference() {
+    let src = r#"import { print } from "std/io"
+import { range, for, map, while } from "std/iter"
+import { push } from "std/array"
+import { toString } from "std/string"
+
+val reference = (s: Int32, e: Int32, st: Int32): String[] =>
+  val out: String[] = []
+  val step: Int64 = st
+  val end: Int64 = e
+  var cur: Int64 = s
+  var k = 0
+  while(() =>
+    val keep = if st > 0 then cur < end else cur > end
+    if keep then push(out, "${cur}@${k}")
+    cur = cur + step
+    k = k + 1
+    return keep
+  )
+  return out
+
+val check = (s: Int32, e: Int32, st: Int32): Null =>
+  val want = toString(reference(s, e, st))
+  val visited: String[] = []
+  range(s, e, st).for((x, k) => push(visited, "${x}@${k}"))
+  val list = range(s, e, st)
+  val listed = list.map((x, k) => "${x}@${k}")
+  if toString(visited) != want then print("for ${s} ${e} ${st}: ${visited} want ${want}")
+  if toString(listed) != want then print("list ${s} ${e} ${st}: ${listed} want ${want}")
+  return null
+
+val max = 2147483647
+val min = -2147483647 - 1
+check(0, 100000, 30000)
+check(100000, 0, -30000)
+check(0, 10, 3)
+check(10, 0, -3)
+check(5, -10, -3)
+check(0, 0, 5)
+check(3, 3, -1)
+check(10, 0, 3)
+check(0, 10, -3)
+check(-2000000000, 2000000000, 1000000000)
+check(2000000000, -2000000000, -1000000000)
+check(min, max, max)
+check(max, min, min)
+check(max, min, -max)
+check(min, max, min)
+check(min, max, 1000000007)
+check(0, max, max)
+check(0, min, min)
+check(-1, min, min)
+check(max - 7, max, 5)
+check(max - 7, max, 1)
+check(max - 2, max, max)
+check(min + 7, min, -5)
+check(min + 7, min, -1)
+check(min + 2, min, min)
+val literal: Int32[] = []
+range(0, 100000, 30000).for(i => push(literal, i))
+range(10, 0, -4).for(i => push(literal, i))
+range(2147483640, 2147483647, 5).for(i => push(literal, i))
+val positions: Int32[] = []
+range(5, 8).for((x, k) => push(positions, k))
+val byName = (x: Int32, k: Int32): Null => push(positions, x * 10 + k)
+range(5, 8).for(byName)
+range(20, 0, -7).for(byName)
+print(toString(literal))
+print(toString(positions))
+"#;
+    assert_eq!(
+        run_with_vmem_cap_kb(src, 4_000_000),
+        vec![
+            "[0, 30000, 60000, 90000, 10, 6, 2, 2147483640, 2147483645]",
+            "[0, 1, 2, 50, 61, 72, 200, 131, 62]",
+        ]
+    );
+}
+
 // A tuple of one numeric type is a `T[]` wherever its static type says so (#1057): nested in a list,
 // through a union, or behind a function type, where no conversion happens on the way.
 const TUPLE_AS_LIST_CASES: &[(&str, &str, &[&str])] = &[
@@ -5936,4 +6130,164 @@ range(0, 600).for(i =>
     if let (Some((few_live, _)), Some((many_live, _))) = (few, many) {
         assert_eq!(few_live, many_live, "live allocations grow with the number of narrowings");
     }
+}
+
+#[test]
+fn test_combinators_read_a_tagged_list_under_a_flat_static_type() {
+    let json_path = workspace_root().join("target/tagged_list_combinators.json");
+    let src = r#"import { print } from "std/io"
+import { writeFile, readJson } from "std/fs"
+import { toString, join } from "std/string"
+import { map, filter, some, every, find, for, while, reduce } from "std/iter"
+import { push, indexOf, sum, set } from "std/array"
+type Row = Float64[]
+type Rec = { "v": Float64[] }
+val halve = (x: Float64): Float64 => x / 2.0
+val run = (xs: Float64[]): Null =>
+  var t = 0.0
+  xs.for(x => t = t + x)
+  print(t)
+  print(xs.map(x => x))
+  print(xs.map(x => x * 2.0))
+  print(xs.map((x, i) => "${x}@${i}").join(","))
+  print(xs.map(halve))
+  print(xs.filter(x => x > 1.0))
+  print(xs.filter(x => x > 1.0).map(x => x + 1.0))
+  print(xs.reduce(0.0, (a, x) => a + x))
+  print(xs.some(x => x == 3.0))
+  print(xs.every(x => x > 0.0))
+  print(xs.find(x => x < 1.5))
+  print(xs.indexOf(3.0))
+  print(sum(xs))
+  var n = 0
+  xs.while(x =>
+    n = n + 1
+    return x < 2.0
+  )
+  print(n)
+  return null
+// A list inside an `AnyVal` passed on without a test keeps its tagged storage.
+val firstRow = (rows: Float64[][]): Float64[] => rows[0]
+val eachRow = (rows: Float64[][]): Null => rows.for(r => run(r))
+writeFile("JSONPATH", "{\"row\": [[1, 2.5, 3]], \"packed\": [1.0, 2.5, 3.0], \"rows\": [[4, 0.5]], \"rec\": {\"v\": [3.5, 1.5]}}")
+val doc: AnyVal = readJson("JSONPATH")
+val raw: AnyVal = doc["row"]
+run(firstRow(raw))
+val rows: AnyVal = doc["rows"]
+eachRow(rows)
+val rec: AnyVal = doc["rec"]
+match rec
+  is Rec => run(rec["v"])
+  else => print("no rec")
+val built: Float64[] = []
+push(built, 1.0)
+push(built, 3.0)
+run(built)
+// A callback too large to copy: the list is read unboxed, testing its storage on each element.
+val large = (xs: Row): Null =>
+  var t = 0.0
+  var text = ""
+  xs.for((x, i) =>
+    val a = x * 2.0 + 1.0
+    val b = if a > 4.0 then a - 4.0 else a + 4.0
+    val c = b * b + a * x - (x + 1.0) * (x - 1.0)
+    val d = if c > 10.0 then c / 2.0 else c * 2.0
+    t = t + a + b + c + d
+    text = "${text}${x}@${i};"
+  )
+  print(t)
+  print(text)
+  print(xs.map(x =>
+    val a = x * 2.0 + 1.0
+    val b = if a > 4.0 then a - 4.0 else a + 4.0
+    val c = b * b + a * x - (x + 1.0) * (x - 1.0)
+    return if c > 10.0 then c / 2.0 else c * 2.0 + a + b
+  ))
+  print(xs.filter(x =>
+    val a = x * 2.0 + 1.0
+    val b = if a > 4.0 then a - 4.0 else a + 4.0
+    val c = b * b + a * x - (x + 1.0) * (x - 1.0)
+    return c > 10.0 && a + b + c > 0.0 && x * x > 1.0
+  ))
+  print(xs.reduce(0.0, (acc, x) =>
+    val a = x * 2.0 + 1.0
+    val b = if a > 4.0 then a - 4.0 else a + 4.0
+    val c = b * b + a * x - (x + 1.0) * (x - 1.0)
+    return acc + if c > 10.0 then c / 2.0 else c * 2.0 + a + b
+  ))
+  print(xs.reduce("", (acc, x) =>
+    val a = x * 2.0 + 1.0
+    val b = if a > 4.0 then a - 4.0 else a + 4.0
+    val c = b * b + a * x - (x + 1.0) * (x - 1.0)
+    return "${acc}${x}:${if c > 10.0 then c / 2.0 else c * 2.0 + a + b};"
+  ))
+  return null
+large(firstRow(raw))
+large(built)
+large([1.5, 2.0])
+val mutate = (xs: Row): Null =>
+  var c = 0
+  xs.for(x =>
+    if c < 3 then
+      push(xs, x + 10.0)
+      set(xs, c, x + 20.0)
+    c = c + 1
+    print(x)
+  )
+  print(xs)
+  return null
+val packed: AnyVal = doc["packed"]
+match packed
+  is Row => mutate(packed)
+  else => print("no row")
+mutate(built)
+"#
+    .replace("JSONPATH", &json_path.display().to_string());
+    assert_eq!(run_rc_strict(&src), vec![
+        "6.5", "[1.0, 2.5, 3.0]", "[2.0, 5.0, 6.0]", "1.0@0,2.5@1,3.0@2", "[0.5, 1.25, 1.5]",
+        "[2.5, 3.0]", "[3.5, 4.0]", "6.5", "true", "true", "1.0", "2", "6.5", "2", "4.5",
+        "[4.0, 0.5]", "[8.0, 1.0]", "4.0@0,0.5@1", "[2.0, 0.25]", "[4.0]", "[5.0]", "4.5", "false",
+        "true", "0.5", "-1", "4.5", "1", "5.0", "[3.5, 1.5]", "[7.0, 3.0]", "3.5@0,1.5@1",
+        "[1.75, 0.75]", "[3.5, 1.5]", "[4.5, 2.5]", "5.0", "false", "true", "null", "-1", "5.0",
+        "1", "4.0", "[1.0, 3.0]", "[2.0, 6.0]", "1.0@0,3.0@1", "[0.5, 1.5]", "[3.0]", "[4.0]",
+        "4.0", "true", "true", "1.0", "1", "4.0", "2", "159.625", "1.0@0;2.5@1;3.0@2;",
+        "[26.0, 6.875, 11.0]", "[2.5, 3.0]", "43.875", "1.0:26.0;2.5:6.875;3.0:11.0;", "131.0",
+        "1.0@0;3.0@1;", "[26.0, 11.0]", "[3.0]", "37.0", "1.0:26.0;3.0:11.0;", "145.125",
+        "1.5@0;2.0@1;", "[34.375, 22.0]", "[1.5]", "56.375", "1.5:34.375;2.0:22.0;", "1.0", "2.5",
+        "3.0", "[21.0, 22.5, 23.0, 11.0, 12.5, 13.0]", "1.0", "3.0", "[21.0, 23.0, 11.0, 13.0]",
+    ]);
+}
+
+#[test]
+fn test_combinators_over_a_number_list_parameter_read_it_without_boxing() {
+    let src = r#"import { print } from "std/io"
+import { for, map, filter, reduce } from "std/iter"
+val visit = (xs: Int32[]): Int32 =>
+  var total = 0
+  xs.for(x => total = total + x)
+  return total
+val double = (xs: Float64[]): Float64[] => xs.map(x => x * 2.0)
+val odd = (xs: Int64[]): Int64[] => xs.filter(x => x % 2i64 == 1i64)
+val add = (xs: UInt8[]): Int32 => xs.reduce(0, (a, x) => a + x)
+// A `val` inside a branch of a callback that is emitted twice.
+val last = (xs: Int32[]): Int32 =>
+  var best = 0
+  xs.for(x =>
+    if x > best then
+      val k = x * 2
+      best = k
+  )
+  return best
+print(last([1, 5]))
+print(visit([1, 2, 3]))
+print(double([1.5]))
+print(odd([1i64, 2i64, 3i64]))
+print(add([200u8, 100u8]))
+"#;
+    let ir = build_ir(src);
+    for name in ["visit", "double", "odd", "add"] {
+        let body = ir_function(&ir, name);
+        assert!(body.contains("is_packed") && body.contains("flat_get"), "{name} has no direct read:\n{body}");
+    }
+    assert_eq!(run(src), ["10", "6", "[3.0]", "[1, 3]", "300"]);
 }

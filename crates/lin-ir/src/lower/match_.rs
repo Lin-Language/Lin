@@ -97,7 +97,7 @@ pub(crate) fn lower_if(
     };
     // Restore the slot map to its pre-if state so the else branch sees the ORIGINAL slot temps,
     // not the then-branch's rebindings (each branch must lower against the pre-if values).
-    builder.restore_plain_var_slots(&pre_slots);
+    builder.restore_plain_var_slots(&pre_slots, ctx);
 
     // --- else branch ---
     builder.switch_to(else_block);
@@ -146,6 +146,7 @@ pub(crate) fn lower_if(
     } else {
         false
     };
+    builder.restore_plain_var_slots(&pre_slots, ctx);
 
     builder.switch_to(merge_block);
 
@@ -292,7 +293,7 @@ pub(crate) fn lower_short_circuit(
         incomings.push((rhs_raw, builder.current_block));
         builder.terminate(Terminator::Jump(merge_block));
     }
-    builder.restore_plain_var_slots(&pre_slots);
+    builder.restore_plain_var_slots(&pre_slots, ctx);
 
     // --- short-circuit block: yield the constant that the LHS already determined ---
     builder.switch_to(short_block);
@@ -1059,7 +1060,7 @@ pub(crate) fn lower_match(
             arm_branches.push((arm_reassigned, Some(builder.current_block)));
             builder.terminate(Terminator::Jump(merge_block));
         }
-        builder.restore_plain_var_slots(&pre_slots);
+        builder.restore_plain_var_slots(&pre_slots, ctx);
 
         builder.switch_to(next_block);
     }

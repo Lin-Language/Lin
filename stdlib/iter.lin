@@ -125,18 +125,21 @@ export val range = (start: Int64, end: Int64, step: Int64): Int32[] =>
   if st == 0 then lin_type_fault("range: step must not be 0")
   val result: Int32[] = []
   var cur = s
+  // A step past an `Int32` limit wraps round; the counter then stops at `e`.
   if st > 0 then
     whileLoop(() =>
       val keep = cur < e
       if keep then push(result, cur)
-      cur = cur + st
+      val next = cur + st
+      cur = if next < cur then e else next
       return keep
     )
   else if st < 0 then
     whileLoop(() =>
       val keep = cur > e
       if keep then push(result, cur)
-      cur = cur + st
+      val next = cur + st
+      cur = if next > cur then e else next
       return keep
     )
   return result

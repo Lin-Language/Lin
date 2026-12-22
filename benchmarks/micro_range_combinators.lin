@@ -1,0 +1,30 @@
+// Micro: combinators over `range(a, b)`, short and long ranges.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, some, every, find, for } from "std/iter"
+import { length, push } from "std/array"
+
+// Read back out of a list so LLVM cannot prove the searches never match and drop them.
+val absent: Int32[] = []
+push(absent, 1000003)
+
+val run = (n: Int32, reps: Int32): Int64 =>
+  val never = absent[0]
+  var total: Int64 = 0i64
+  var k: Int32 = 0
+  range(0, reps).for(r =>
+    k = r % 7
+    val a = range(0, n).map(i => i + k)
+    val b = range(0, n).filter(i => i % 3 == 0)
+    total = total + a[r % n] + length(b)
+    if range(0, n).some(i => (i * 31 + k) % 1000003 == never) then
+      total = total + 1
+    if range(0, n).every(i => (i * 31 + k) % 1000003 != never) then
+      total = total + 1
+    total = total + (range(0, n).find(i => (i * 31 + k) % 1000003 == never) ?? k)
+  )
+  return total
+
+print(toString(run(8, 2000000)))
+print(toString(run(1000, 40000)))
+print(toString(run(100000, 400)))

@@ -23,6 +23,7 @@ mod expr;
 mod call;
 mod runtime_ffi;
 mod combinator;
+mod packed_source;
 mod conv;
 pub use conv::{aliases_source, named_record_projection_is_fresh, nullable_record_projection_is_fresh, nullable_record_target_is_identity, repr_box_is_fresh, repr_projection_is_fresh, map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
 mod match_;
@@ -35,6 +36,7 @@ pub(crate) use stmt::*;
 pub(crate) use expr::*;
 pub(crate) use call::*;
 pub(crate) use combinator::*;
+pub(crate) use packed_source::*;
 pub(crate) use match_::*;
 pub(crate) use func::*;
 
@@ -918,6 +920,12 @@ pub(crate) struct LowerCtx {
     functions: Vec<LinFunction>,
     pending_functions: Vec<LinFunction>,
     func_counter: u32,
+    /// Bindings made by lowering itself, numbered far above any source slot.
+    synthetic_slots: usize,
+    /// Sources `version_over_packed_source` has already decided to read tag-checked.
+    tagged_source_slots: std::collections::HashSet<usize>,
+    /// Bindings of a number list whose every combinator read tests the buffer's tag.
+    checked_source_slots: std::collections::HashSet<usize>,
     intrinsics: HashMap<usize, String>,
     global_fn_slots: HashMap<usize, FuncId>,
     /// Top-level function slot → its DECLARED parameter types (the resolved types the callee's body
@@ -1073,6 +1081,11 @@ pub(crate) struct AdapterSpec {
 }
 
 impl LowerCtx {
+    pub(crate) fn fresh_slot(&mut self) -> usize {
+        self.synthetic_slots += 1;
+        (1 << 48) + self.synthetic_slots
+    }
+
     /// True if `slot` should be lowered as a heap CELL rather than a plain SSA temp: either it is
     /// mutably captured by a closure (ADR-024) or it is an owning-typed `var` reassigned inside a
     /// branch (release-old + post-join coherence). A top-level (module-global) var is excluded —
@@ -1087,6 +1100,9 @@ impl LowerCtx {
             functions: Vec::new(),
             pending_functions: Vec::new(),
             func_counter: 0,
+            synthetic_slots: 0,
+            tagged_source_slots: Default::default(),
+            checked_source_slots: Default::default(),
             intrinsics: HashMap::new(),
             global_fn_slots: HashMap::new(),
             global_fn_params: HashMap::new(),
@@ -1161,6 +1177,8 @@ pub(crate) struct FuncBuilder {
     /// `val` slots in this function bound directly to a provably flat runtime-returned array, so
     /// a later read of the slot is as flat as the call that produced it (a `val` is never rebound).
     flat_val_slots: std::collections::HashSet<usize>,
+    /// The temps a `checked_source_slots` binding has been read into.
+    checked_read_temps: std::collections::HashSet<Temp>,
     /// Blocks that are dead continuations after a diverging TailCall. They carry a fresh
     /// temp so `lower_expr` can return one, but control never reaches them; they must not
     /// become phi predecessors of an enclosing if/match merge.
@@ -1291,6 +1309,7 @@ impl FuncBuilder {
             slots: HashMap::new(),
             intrinsic_slots,
             flat_val_slots: std::collections::HashSet::new(),
+            checked_read_temps: Default::default(),
             diverged_blocks: std::collections::HashSet::new(),
             cell_slots: HashMap::new(),
             created_cells: Vec::new(),
@@ -1583,9 +1602,15 @@ impl FuncBuilder {
             .collect()
     }
 
-    /// Restore the plain var-slot bindings captured by `plain_var_slot_snapshot` so a sibling
-    /// branch lowers against the pre-if slot temps rather than the previous branch's rebindings.
-    fn restore_plain_var_slots(&mut self, pre: &[(usize, Temp, Type)]) {
+    /// Restore the plain var-slot bindings captured by `plain_var_slot_snapshot`, and drop those a
+    /// branch declared, so code lowered later never names a temp that does not dominate it. A branch
+    /// can be lowered twice (an inlined lambda), binding the same slot again.
+    fn restore_plain_var_slots(&mut self, pre: &[(usize, Temp, Type)], ctx: &LowerCtx) {
+        let outer: std::collections::HashSet<usize> = pre.iter().map(|(slot, _, _)| *slot).collect();
+        let cells = &self.cell_slots;
+        self.slots.retain(|slot, _| {
+            outer.contains(slot) || cells.contains_key(slot) || ctx.global_var_slots.contains(slot)
+        });
         for (slot, temp, _) in pre {
             self.slots.insert(*slot, *temp);
         }

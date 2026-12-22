@@ -1,0 +1,18 @@
+// Micro: `map` to a flat scalar list over a list and over a range.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, for } from "std/iter"
+
+val run = (n: Int32, reps: Int32): Int64 =>
+  val xs = range(0, n).map(i => i % 1000)
+  var total: Int64 = 0i64
+  range(0, reps).for(r =>
+    val a = xs.map(x => x * 2 + r)
+    val b = range(0, n).map(i => i + r)
+    total = total + a[n - 1] + b[n - 1]
+  )
+  return total
+
+print(toString(run(8, 500000)))
+print(toString(run(1000, 10000)))
+print(toString(run(100000, 100)))

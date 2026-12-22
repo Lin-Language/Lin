@@ -656,6 +656,25 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 ptr_ty.const_null().into()
             }
+            Intrinsic::FlatArrayWrite(kind) => {
+                if args.len() >= 3 {
+                    let elem_ty = kind.elem_type();
+                    self.flat_array_write(args[0], args[1].into_int_value(), args[2], &elem_ty);
+                }
+                ptr_ty.const_null().into()
+            }
+            Intrinsic::FlatArraySetLen => {
+                if args.len() >= 2 {
+                    self.flat_array_set_len(args[0], args[1].into_int_value());
+                }
+                ptr_ty.const_null().into()
+            }
+            Intrinsic::FlatArrayIsPacked(kind) => {
+                self.flat_array_is_packed(args[0], &kind.elem_type()).into()
+            }
+            Intrinsic::FlatArrayGetChecked(kind) => {
+                self.tuple_scalar_get(args[0], args[1].into_int_value(), &kind.elem_type(), false)
+            }
             Intrinsic::StringConcat | Intrinsic::Concat => {
                 if args.len() >= 2 {
                     let a = args[0];
