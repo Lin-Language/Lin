@@ -11388,3 +11388,42 @@ print("done")
         "fnvalue_record",
     );
 }
+
+const SUM_FUNCTION_VALUES_SRC: &str = r#"import { print } from "std/io"
+import { map, range, for } from "std/iter"
+
+type A = { "t": "a", "v": Int32 }
+type B = { "t": "b", "s": String }
+type S = A | B
+val cb = (x: Int32): S => if x > 1 then { "t": "a", "v": x } else { "t": "b", "s": "s${x}" }
+val mk = (x: Int32): S | Null => if x > 1 then { "t": "a", "v": x } else null
+val id = (v: S): S => v
+val nid = (v: S | Null): S | Null => v
+val show = (v: S): String => "${v}"
+val pick = <F>(b: Boolean, f: F) => if b then f else f
+val global = cb(7)
+val get = (x: Int32): S => global
+val xs: Int32[] = [1, 2]
+val many = (f: (Int32) => S, ys: Int32[]) => ys.map(f)
+range(0, {N}).for(i =>
+  val made = xs.map(pick(true, cb))
+  val same = made.map(pick(true, id))
+  made.map(pick(true, show))
+  made.for(pick(true, show))
+  val passed = many(pick(true, cb), xs)
+  val held = xs.map(pick(true, get))
+  val maybe = xs.map(x => mk(x))
+  val kept = maybe.map(pick(true, nid))
+  if i == 0 then print("${same} ${made.map(pick(true, show))} ${passed} ${held} ${kept} ${global}")
+)
+"#;
+
+#[test]
+fn test_sum_values_to_and_from_a_function_value_are_converted_and_released() {
+    let want = r#"[{"t": "b", "s": "s1"}, {"t": "a", "v": 2}] ["{"t": "b", "s": "s1"}", "{"t": "a", "v": 2}"] [{"t": "b", "s": "s1"}, {"t": "a", "v": 2}] [{"t": "a", "v": 7}, {"t": "a", "v": 7}] [null, {"t": "a", "v": 2}] {"t": "a", "v": 7}"#;
+    let src = |n: u32| SUM_FUNCTION_VALUES_SRC.replace("{N}", &n.to_string());
+    if let Some(out) = run_asan_case(&src(3), true, true) {
+        assert_eq!(out, vec![want]);
+    }
+    assert_no_per_call_leak_with_slack(src, "fnvalue_sum");
+}

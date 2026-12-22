@@ -547,6 +547,29 @@ pub(crate) fn coerce_arg_to_param_repr(arg: Temp, arg_ty: &Type, param_ty: &Type
     dst
 }
 
+/// The arguments for a closure call, truncated to its arity (surplus arguments would be ABI UB) and
+/// boxed where the parameter is a union.
+fn closure_args(raw_args: &[(Temp, Type)], param_tys: &[Type], builder: &mut FuncBuilder) -> Vec<Temp> {
+    raw_args
+        .iter()
+        .take(param_tys.len())
+        .enumerate()
+        .map(|(i, (t, ty))| {
+            // An element read from an array may be a raw sum node, which the boxed ABI cannot take.
+            // Converting it here gives the box an owner.
+            let raw_sum = crate::repr::sum_type_eligible(ty) || is_nullable_sum(ty);
+            if raw_sum && param_tys.get(i).is_some_and(|p| is_union_ty(p) || is_nullable_sum(p)) {
+                let json = Type::TypeVar(u32::MAX);
+                let boxed = builder.alloc_temp(json.clone());
+                builder.emit(Instruction::Coerce { dst: boxed, src: *t, from_ty: ty.clone(), to_ty: json });
+                boxed
+            } else {
+                coerce_arg_to_param(*t, ty, param_tys.get(i), builder)
+            }
+        })
+        .collect()
+}
+
 /// Call a body closure temp with arguments, coercing each argument to the closure's
 /// declared parameter type (e.g. box a concrete element to AnyVal when the callback param
 /// is AnyVal) so the closure ABI lines up. Returns the result temp typed as the closure's
@@ -557,12 +580,7 @@ pub(crate) fn call_body_closure(body: Temp, raw_args: &[(Temp, Type)], param_tys
     // `param_tys.len()` parameters, so calling it with surplus args would be ABI UB — drop them.
     // (The checker normally PADS a shorter callback to the expected arity, but this stays correct
     // even for a callback value that reached here un-padded.)
-    let call_args: Vec<Temp> = raw_args
-        .iter()
-        .take(param_tys.len())
-        .enumerate()
-        .map(|(i, (t, ty))| coerce_arg_to_param(*t, ty, param_tys.get(i), builder))
-        .collect();
+    let call_args = closure_args(raw_args, param_tys, builder);
     emit_closure_call(body, call_args, ret_ty, builder)
 }
 
@@ -596,13 +614,7 @@ pub(crate) fn emit_closure_call(fn_temp: Temp, args: Vec<Temp>, ret_ty: &Type, b
 pub(crate) fn call_body_closure_unbridged(body: Temp, raw_args: &[(Temp, Type)], param_tys: &[Type], ret_ty: &Type, builder: &mut FuncBuilder) -> Temp {
     // TRUNCATE to the closure's REAL arity (see `call_body_closure`): never pass surplus
     // combinator args (e.g. the trailing index) to a callback that declares fewer parameters.
-    let n = param_tys.len();
-    let call_args: Vec<Temp> = raw_args
-        .iter()
-        .take(n)
-        .enumerate()
-        .map(|(i, (t, ty))| coerce_arg_to_param(*t, ty, param_tys.get(i), builder))
-        .collect();
+    let call_args = closure_args(raw_args, param_tys, builder);
     let dst = builder.alloc_temp(ret_ty.clone());
     builder.emit(Instruction::Call {
         dst,
