@@ -604,7 +604,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Integer keys** stored raw; dense array representation for unsigned keys; folded-multiply int hash; int get without thread-local access | runtime | `cf213742`, #745 | |
 | **Fast paths**: inline first-probe get for string keys with an inline literal/pointer-equal key check, inline capacity check with a cold grow path, scalar set fast path, string values taking the set fast path | codegen, runtime | `6a056526`, `ce7e5169`, #617, #745, #867 | |
 | **Map-key fusion.** A substring used only as a map key is looked up from the source bytes | `lin-ir/src/substr_map_fuse.rs` | `76bb5cff` | knucleotide 216 → 159 ms |
-| **Get-then-set fusion.** `m[k] = f(m[k])` is one upsert probe for string and integer keys | `lin-ir/src/getset_map_fuse.rs` | `cb878d6d`, #755, #787 | knucleotide 159 → 115 ms |
+| **Get-then-set fusion.** `m[k] = f(m[k])` is one upsert probe for string and integer keys, on a map that is a module global, a parameter, a local or a capture. The window between the read and the write may hold no call, no write to anything that might be a map and no read of any map; where it can fault, no slot is taken inside a fault boundary | `lin-ir/src/getset_map_fuse.rs` | `cb878d6d`, #755, #787 | knucleotide 159 → 115 ms; knucleotide with its loop in a function 1.06 s → 0.67 s |
 | **Key kinds.** An empty map commits to the kind of its first key; a key of another kind on a non-empty map faults. An integer-keyed spread into a String-keyed map stringifies its keys; the reverse faults | runtime `map.rs` | | |
 
 ### 2.8 Records and sums: operations

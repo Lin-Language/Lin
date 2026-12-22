@@ -37,6 +37,13 @@ pub struct FaultPanic {
     pub message: String,
 }
 
+/// `in_async_boundary` for generated code: non-zero when a fault raised now would be caught rather than
+/// end the process.
+#[no_mangle]
+pub extern "C" fn lin_fault_catchable() -> u8 {
+    in_async_boundary() as u8
+}
+
 /// Raise a runtime fault. Inside an async boundary this `panic!`s (caught at the boundary
 /// and turned into an `Error`); otherwise it prints to stderr and exits the process — the
 /// historical, uncatchable top-level behaviour (spec §20.1).

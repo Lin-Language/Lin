@@ -259,6 +259,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub map_upsert_slot: FunctionValue<'ctx>,
     /// `lin_map_upsert_slot_int(map, key: i64, value_tag, is_new_out) -> *mut u8`: the integer-key twin.
     pub map_upsert_slot_int: FunctionValue<'ctx>,
+    /// `lin_fault_catchable() -> u8`: whether a fault raised now would be caught by a fault boundary.
+    pub fault_catchable: FunctionValue<'ctx>,
     /// Cold path for the inline sealed-release when rc hits zero: walks heap fields and frees.
     /// `lin_sealed_drop_at_zero(ptr, size)`. Called after the inline dec reaches zero.
     pub sealed_drop_at_zero: FunctionValue<'ctx>,
@@ -581,6 +583,9 @@ impl<'ctx> RuntimeFns<'ctx> {
             "lin_map_upsert_slot_int",
             ptr_type.fn_type(&[ptr_type.into(), i64_type.into(), i8_type.into(), ptr_type.into()], false), None));
 
+        let fault_catchable = decl("lin_fault_catchable", MemClass::AllocatorNoRead, module.add_function(
+            "lin_fault_catchable", i8_type.fn_type(&[], false), None));
+
         // lin_sealed_drop_at_zero(ptr, size: i64) -> void — heap-field walk + free after dec→0
         let sealed_drop_at_zero = decl("lin_sealed_drop_at_zero", MemClass::Opaque, module.add_function(
             "lin_sealed_drop_at_zero",
@@ -724,6 +729,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             map_upsert_slot_bytes,
             map_upsert_slot,
             map_upsert_slot_int,
+            fault_catchable,
             sealed_drop_at_zero,
             sealed_free,
             sealed_drop_at_zero_depth,
