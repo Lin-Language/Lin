@@ -5622,3 +5622,83 @@ print(toString(await(async(() => fault(1000)))))
     assert_eq!(out[..5], ["[8, 10, 12]", "[2, 4, 6]", "[1, 2, 3, 11, 12, 13]", "[1, 2, 42]", "[]"]);
     assert!(out[5].contains("array index 2 out of bounds (len 2)"), "{}", out[5]);
 }
+
+#[test]
+fn test_stepped_range_for_and_list_match_a_wide_integer_reference() {
+    let src = r#"import { print } from "std/io"
+import { range, for, map, while } from "std/iter"
+import { push } from "std/array"
+import { toString } from "std/string"
+
+val reference = (s: Int32, e: Int32, st: Int32): String[] =>
+  val out: String[] = []
+  val step: Int64 = st
+  val end: Int64 = e
+  var cur: Int64 = s
+  var k = 0
+  while(() =>
+    val keep = if st > 0 then cur < end else cur > end
+    if keep then push(out, "${cur}@${k}")
+    cur = cur + step
+    k = k + 1
+    return keep
+  )
+  return out
+
+val check = (s: Int32, e: Int32, st: Int32): Null =>
+  val want = toString(reference(s, e, st))
+  val visited: String[] = []
+  range(s, e, st).for((x, k) => push(visited, "${x}@${k}"))
+  val list = range(s, e, st)
+  val listed = list.map((x, k) => "${x}@${k}")
+  if toString(visited) != want then print("for ${s} ${e} ${st}: ${visited} want ${want}")
+  if toString(listed) != want then print("list ${s} ${e} ${st}: ${listed} want ${want}")
+  return null
+
+val max = 2147483647
+val min = -2147483647 - 1
+check(0, 100000, 30000)
+check(100000, 0, -30000)
+check(0, 10, 3)
+check(10, 0, -3)
+check(5, -10, -3)
+check(0, 0, 5)
+check(3, 3, -1)
+check(10, 0, 3)
+check(0, 10, -3)
+check(-2000000000, 2000000000, 1000000000)
+check(2000000000, -2000000000, -1000000000)
+check(min, max, max)
+check(max, min, min)
+check(max, min, -max)
+check(min, max, min)
+check(min, max, 1000000007)
+check(0, max, max)
+check(0, min, min)
+check(-1, min, min)
+check(max - 7, max, 5)
+check(max - 7, max, 1)
+check(max - 2, max, max)
+check(min + 7, min, -5)
+check(min + 7, min, -1)
+check(min + 2, min, min)
+val literal: Int32[] = []
+range(0, 100000, 30000).for(i => push(literal, i))
+range(10, 0, -4).for(i => push(literal, i))
+range(2147483640, 2147483647, 5).for(i => push(literal, i))
+val positions: Int32[] = []
+range(5, 8).for((x, k) => push(positions, k))
+val byName = (x: Int32, k: Int32): Null => push(positions, x * 10 + k)
+range(5, 8).for(byName)
+range(20, 0, -7).for(byName)
+print(toString(literal))
+print(toString(positions))
+"#;
+    assert_eq!(
+        run_with_vmem_cap_kb(src, 4_000_000),
+        vec![
+            "[0, 30000, 60000, 90000, 10, 6, 2, 2147483640, 2147483645]",
+            "[0, 1, 2, 50, 61, 72, 200, 131, 62]",
+        ]
+    );
+}

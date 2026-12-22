@@ -2132,6 +2132,12 @@ pub(crate) fn lower_range_for(
     // call path boxes i through the generic closure ABI anyway.
     let start_is_nonneg = builder.temp_is_nonneg_int_const(start_raw)
         || builder.temp_is_nonneg_int_const(start);
+    let ascending = match step_e {
+        None => true,
+        Some(TypedExpr::IntLit(v, _, _)) => *v as i32 > 0,
+        Some(_) => false,
+    };
+    let trip_count = step.map(|step_val| stepped_range_len(start, end, step_val, builder));
 
     let preheader = builder.current_block;
     let header = builder.alloc_block("range_for_header");
@@ -2149,36 +2155,30 @@ pub(crate) fn lower_range_for(
         incomings: vec![(start, preheader), (i_next, body_block)],
     });
     let cond = builder.alloc_temp(Type::Bool);
-    match step {
-        // 2-arg range (step=1 implicit): i < end.
+    // A stepped loop counts its iterations: comparing the element with `end` would overflow near the
+    // `Int32` limits. `k` is the position of the element.
+    let counter = match trip_count {
         None => {
             builder.emit(Instruction::Binary {
                 dst: cond, op: BinOp::Lt, lhs: i, rhs: end,
                 operand_ty: Type::Int32, ty: Type::Bool,
             });
+            None
         }
-        // 3-arg range with general step: continue while (end - i) and step have the same sign,
-        // i.e. (end - i) * step > 0. This is equivalent to the stdlib's direction-switch logic
-        // (step > 0 → i < end, step < 0 → i > end; step == 0 faults before the loop), is a single comparison
-        // in the loop header, and LLVM simplifies it to `i < end` for a constant step=1.
-        Some(step_val) => {
-            let diff = builder.alloc_temp(Type::Int32);
-            builder.emit(Instruction::Binary {
-                dst: diff, op: BinOp::Sub, lhs: end, rhs: i,
-                operand_ty: Type::Int32, ty: Type::Int32,
+        Some(count) => {
+            let zero = builder.const_temp(Const::Int(0, Type::Int64));
+            let k = builder.alloc_temp(Type::Int64);
+            let k_next = builder.alloc_temp(Type::Int64);
+            builder.emit(Instruction::Phi {
+                dst: k, ty: Type::Int64, incomings: vec![(zero, preheader), (k_next, body_block)],
             });
-            let prod = builder.alloc_temp(Type::Int32);
             builder.emit(Instruction::Binary {
-                dst: prod, op: BinOp::Mul, lhs: diff, rhs: step_val,
-                operand_ty: Type::Int32, ty: Type::Int32,
+                dst: cond, op: BinOp::Lt, lhs: k, rhs: count,
+                operand_ty: Type::Int64, ty: Type::Bool,
             });
-            let zero = builder.const_temp(Const::Int(0, Type::Int32));
-            builder.emit(Instruction::Binary {
-                dst: cond, op: BinOp::Gt, lhs: prod, rhs: zero,
-                operand_ty: Type::Int32, ty: Type::Bool,
-            });
+            Some((k, k_next))
         }
-    }
+    };
     builder.terminate(Terminator::CondJump { cond, then_block: body_block, else_block: exit });
 
     builder.switch_to(body_block);
@@ -2190,22 +2190,22 @@ pub(crate) fn lower_range_for(
         // flat-array read path to skip the negative-wrap select, emitting the canonical
         // `0 <= i < len` IRCE-eligible bounds check. The signal is scoped to this inline
         // body: we remove it after the body is lowered.
-        if start_is_nonneg {
+        if start_is_nonneg && ascending {
             builder.nonneg_range_ivs.insert(i);
         }
         // Bind the element param (and optional index param) to the unboxed i32 counter, lower the body
         // inline, then discard its (owned) result. Captured slots are NOT rebound — they resolve to the
         // enclosing function's live bindings. `inline_lambda_body` binds by the lambda's OWN param count
         // (a 1-param `i => …` ignores the surplus index arg).
+        let index = if lam_params.len() >= 2 { range_position(i, start, counter, builder) } else { i };
         let _ = inline_lambda_body(
-            &lam_params, &lam_body, &[(i, elem_ty.clone()), (i, Type::Int32)], builder, ctx,
+            &lam_params, &lam_body, &[(i, elem_ty.clone()), (index, Type::Int32)], builder, ctx,
         );
         // Clean up: remove `i` from nonneg set after body inlining (its scope ends here).
         builder.nonneg_range_ivs.remove(&i);
     } else {
         let body = body.expect("non-inline range-for lowers the callback closure");
-        // The callback receives `i` (Int32) as BOTH the element and the optional 0-based source index
-        // (for a range, element == index). Box BOTH in IR up front: the uniform closure ABI takes every
+        // The callback receives the element and, optionally, its position. Box BOTH in IR up front: the uniform closure ABI takes every
         // arg as a `TaggedVal*`, so codegen would otherwise box each raw `Int32` itself — fresh
         // per-iteration boxes invisible to the IR and therefore never freed (the index-box leak; see
         // the generic `for` path). Boxing here makes them tracked union temps that join `elem_boxes`
@@ -2216,7 +2216,8 @@ pub(crate) fn lower_range_for(
         let elem_box = box_to_json(i, &Type::Int32, builder);
         let mut raw_args = vec![(elem_box, json.clone())];
         if param_tys.len() >= 2 {
-            raw_args.push((box_to_json(i, &Type::Int32, builder), json.clone()));
+            let index = range_position(i, start, counter, builder);
+            raw_args.push((box_to_json(index, &Type::Int32, builder), json.clone()));
         }
         call_body_closure_unbridged(
             body, &raw_args, param_tys, &boxed, builder,
@@ -2234,11 +2235,68 @@ pub(crate) fn lower_range_for(
         dst: i_next, op: BinOp::Add, lhs: i, rhs: increment,
         operand_ty: Type::Int32, ty: Type::Int32,
     });
+    if let Some((k, k_next)) = counter {
+        let one = builder.const_temp(Const::Int(1, Type::Int64));
+        builder.emit(Instruction::Binary {
+            dst: k_next, op: BinOp::Add, lhs: k, rhs: one,
+            operand_ty: Type::Int64, ty: Type::Int64,
+        });
+    }
     builder.terminate(Terminator::Jump(header));
     builder.patch_phi_incoming(header, i, body_block, latch);
+    if let Some((k, _)) = counter {
+        builder.patch_phi_incoming(header, k, body_block, latch);
+    }
 
     builder.switch_to(exit);
     builder.const_temp(Const::Null)
+}
+
+/// The position of element `i` in a fused `range.for`.
+fn range_position(i: Temp, start: Temp, counter: Option<(Temp, Temp)>, builder: &mut FuncBuilder) -> Temp {
+    if let Some((k, _)) = counter {
+        return narrow_loop_index(k, builder);
+    }
+    let position = builder.alloc_temp(Type::Int32);
+    builder.emit(Instruction::Binary {
+        dst: position, op: BinOp::Sub, lhs: i, rhs: start, operand_ty: Type::Int32, ty: Type::Int32,
+    });
+    position
+}
+
+/// How many elements `range(start, end, step)` holds, as an `Int64` that is zero or negative for an
+/// empty range: `(end - start + step - sign(step)) / step`. `step` is not zero.
+fn stepped_range_len(start: Temp, end: Temp, step: Temp, builder: &mut FuncBuilder) -> Temp {
+    let [start, end, step] = [start, end, step].map(|t| {
+        let dst = builder.alloc_temp(Type::Int64);
+        builder.emit(Instruction::Coerce { dst, src: t, from_ty: Type::Int32, to_ty: Type::Int64 });
+        dst
+    });
+    let int64 = |op: BinOp, lhs: Temp, rhs: Temp, builder: &mut FuncBuilder| {
+        let dst = builder.alloc_temp(Type::Int64);
+        builder.emit(Instruction::Binary { dst, op, lhs, rhs, operand_ty: Type::Int64, ty: Type::Int64 });
+        dst
+    };
+    let zero = builder.const_temp(Const::Int(0, Type::Int64));
+    let one = builder.const_temp(Const::Int(1, Type::Int64));
+    let minus_one = builder.const_temp(Const::Int(-1, Type::Int64));
+    let negative = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::Binary {
+        dst: negative, op: BinOp::Lt, lhs: step, rhs: zero, operand_ty: Type::Int64, ty: Type::Bool,
+    });
+    let down = builder.alloc_block("range_step_down");
+    let join = builder.alloc_block("range_step_sign");
+    let preheader = builder.current_block;
+    builder.terminate(Terminator::CondJump { cond: negative, then_block: down, else_block: join });
+    builder.switch_to(down);
+    builder.terminate(Terminator::Jump(join));
+    builder.switch_to(join);
+    let sign = builder.alloc_temp(Type::Int64);
+    builder.emit(Instruction::Phi { dst: sign, ty: Type::Int64, incomings: vec![(minus_one, down), (one, preheader)] });
+    let span = int64(BinOp::Sub, end, start, builder);
+    let reach = int64(BinOp::Add, span, step, builder);
+    let numerator = int64(BinOp::Sub, reach, sign, builder);
+    int64(BinOp::Div, numerator, step, builder)
 }
 
 /// `while(iterable, body)` → like `for`, but stops early when `body(elem)` returns false.
