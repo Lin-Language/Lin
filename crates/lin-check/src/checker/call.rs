@@ -1019,19 +1019,24 @@ impl Checker {
                                 None
                             };
                         // The same for a list literal, or an `if` / `match` / block of them, whose elements
-                        // must be built at the parameter's width: `[1]` into `Int64[] | Null`. As above, the
-                        // literal keeps its own type when that already fits (`[1]` into `Float64[] |
-                        // Int32[]`); an empty one has no type of its own to keep.
-                        let list_lit_target: Option<Type> = (super::expr::all_tails_array_literals(arg)
-                            && !super::expr::type_mentions_generic_tv(&substituted_param)
-                            && match &substituted_param {
-                                Type::Union(arms) => arms.iter().any(|t| matches!(t, Type::Array(_))),
-                                Type::Array(_) => !matches!(arg, Expr::Array(..)),
-                                _ => false,
-                            })
-                        .then(|| substituted_param.clone());
+                        // must be built at the parameter's width: `[1]` into `Int64[] | Null`. With several
+                        // list members to choose from, the literal keeps its own type when that already
+                        // fits (`[1]` into `Float64[] | Int32[]`), as a tuple-shaped target does. Otherwise
+                        // it is checked against the parameter at once: inferring it first would check it
+                        // twice, doubling the work at every level of nesting.
+                        let list_members = match &substituted_param {
+                            Type::Union(arms) => arms.iter().filter(|t| matches!(t, Type::Array(_))).count(),
+                            Type::Array(_) if !matches!(arg, Expr::Array(..)) => 1,
+                            _ => 0,
+                        };
+                        let list_lit = list_members > 0
+                            && super::expr::all_tails_array_literals(arg)
+                            && !super::expr::type_mentions_generic_tv(&substituted_param);
+                        // An empty literal has no type of its own to keep.
                         let empty_list_lit = matches!(arg, Expr::Array(elems, _, _) if elems.is_empty());
-                        let literal_target = tuple_lit_target.or(list_lit_target);
+                        let sole_list_lit = list_lit && (list_members == 1 || empty_list_lit) && tuple_lit_target.is_none();
+                        let literal_target = tuple_lit_target
+                            .or_else(|| (list_lit && !sole_list_lit).then(|| substituted_param.clone()));
                         let object_lit_against_determined_union_or_record =
                             matches!(arg, Expr::Object(..))
                                 && matches!(&substituted_param, Type::Union(_) | Type::Object { .. } | Type::Named(_) | Type::Map { .. })
@@ -1111,7 +1116,7 @@ impl Checker {
                             // `["click", (e) => e + 1]`) falls through to the tuple-directed check.
                             let inferred = self.infer_expr(arg).ok();
                             if let Some(inferred) = inferred
-                                .filter(|t| !empty_list_lit && self.arg_compatible(&t.ty(), &substituted_param))
+                                .filter(|t| self.arg_compatible(&t.ty(), &substituted_param))
                             {
                                 inferred
                             } else {
@@ -1126,6 +1131,7 @@ impl Checker {
                                 }
                             }
                         } else if call_arg_against_determined_param
+                            || sole_list_lit
                             || literal_against_bound_param
                             || object_lit_against_determined_union_or_record
                             || empty_array_lit_against_determined_array

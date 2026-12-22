@@ -6090,3 +6090,18 @@ g([])
 "#;
     assert_eq!(run(src), vec!["[1, 2]", "[1.5]", "s", "[]"]);
 }
+
+// Each level of nesting is checked once: twice per level would take minutes at this depth.
+#[test]
+fn test_nested_list_literal_arguments_are_checked_once_per_level() {
+    let mut literal = "[1, 2]".to_string();
+    for _ in 0..22 {
+        literal = format!("[w({literal}), 2]");
+    }
+    let src = format!(
+        "import {{ print }} from \"std/io\"\nval w = (v: Int64[] | Null): Int32 => if v != null then 1 else 0\nprint(\"${{w({literal})}}\")\n"
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(run(&src), vec!["1"]);
+    assert!(started.elapsed().as_secs() < 30, "nested literal arguments took {:?}", started.elapsed());
+}
