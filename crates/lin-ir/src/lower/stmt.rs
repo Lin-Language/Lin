@@ -109,6 +109,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                     // An entry-module init function releases its scope temps, so the global owns its
                     // own reference there (`lazy_global_init`), exactly as for an imported `var`.
                     builder.emit(Instruction::GlobalValSet { slot: *slot, value: t, ty: ty.clone(), immutable: !ctx.lazy_global_init });
+                    mark_thread_visible(*slot, t, ty, builder, ctx);
                 }
             }
         }
@@ -432,7 +433,37 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
 fn publish_destructured_global(slot: usize, t: Temp, ty: &Type, builder: &mut FuncBuilder, ctx: &LowerCtx) {
     if ctx.global_val_slots.contains_key(&slot) {
         builder.emit(Instruction::GlobalValSet { slot, value: t, ty: ty.clone(), immutable: !ctx.lazy_global_init });
+        mark_thread_visible(slot, t, ty, builder, ctx);
     }
+}
+
+/// Whether a value of type `ty` can hold something typed `AnyVal`, the only place an unpacked list
+/// that a test could later repack is found.
+fn may_hold_dynamic(ty: &Type) -> bool {
+    match ty {
+        Type::TypeVar(_) | Type::Named(_) => true,
+        Type::Array(e) => may_hold_dynamic(e),
+        Type::FixedArray(es) | Type::Union(es) => es.iter().any(may_hold_dynamic),
+        Type::Object { fields, .. } => fields.values().any(may_hold_dynamic),
+        Type::Map { value, .. } => may_hold_dynamic(value),
+        _ => false,
+    }
+}
+
+/// Tell the runtime a module value is read by another thread, so its lists are never repacked.
+fn mark_thread_visible(slot: usize, t: Temp, ty: &Type, builder: &mut FuncBuilder, ctx: &LowerCtx) {
+    let kind = cell_content_kind(ty).code();
+    if !ctx.thread_visible.contains(&slot) || kind == 0 || kind == 6 || !may_hold_dynamic(ty) {
+        return;
+    }
+    let kind = builder.const_temp(Const::Int(kind as i64, Type::UInt8));
+    let dst = builder.alloc_temp(Type::Null);
+    builder.emit(Instruction::Call {
+        dst,
+        callee: CallTarget::Named("lin_mark_thread_visible".to_string()),
+        args: vec![t, kind],
+        ret_ty: Type::Null,
+    });
 }
 
 // -------------------------------------------------------------------------

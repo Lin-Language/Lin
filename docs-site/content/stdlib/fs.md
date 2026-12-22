@@ -114,6 +114,7 @@ val readJson = (path: String): AnyVal | Error
 ```
 
 Read a file and parse its contents as JSON.
+`is` does not convert `1` to a float: decode with `T.fromJson(value)` when a float is expected.
 - **`path`** — the file to read.
 - **Returns** the parsed AnyVal value, or an Error if the file cannot be read or is not valid JSON.
 

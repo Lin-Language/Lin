@@ -14,6 +14,7 @@ mod expr;
 mod function;
 mod helpers;
 mod join_narrow;
+mod json_float;
 pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval_bind};
 mod intrinsics;
 mod ops;
@@ -778,6 +779,7 @@ impl Checker {
                 }
             }
             let mut typed_module = TypedModule {
+                thread_visible: Vec::new(),
                 statements: stmts,
                 span: module.span,
                 intrinsics: self.intrinsic_slots.clone(),
@@ -797,6 +799,9 @@ impl Checker {
             // Zonking pass: replace solved TypeVar nodes with their concrete types.
             let subs = self.solved_type_vars.clone();
             crate::zonk::zonk_module(&mut typed_module, &subs);
+            if !self.lenient_json {
+                self.diagnostics.extend(json_float::warnings(&typed_module.statements));
+            }
             // Append a definition-site entry to `span_type_map` for every function/lambda
             // parameter, using the FINAL zonked type (so a parameter whose type was inferred from
             // its call context resolves to the concrete type, not an unsolved `?T`). The use-span

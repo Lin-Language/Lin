@@ -165,6 +165,11 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
     if arr.is_null() || already_sealed(crate::string::rc_peek(&(*arr).refcount)) {
         return; // null or already frozen (also breaks any accidental sharing/cycle)
     }
+    // `frozen()` shares its graph between threads; a module-global walk keeps every layout.
+    #[cfg(feature = "shared-rc")]
+    if !KEEP_LAYOUT.with(|k| k.get()) {
+        crate::narrow::pack_floats_before_sharing(arr);
+    }
     // Repack 0xFD → 0xFE BEFORE setting IMMORTAL_RC: the repack modifies the array header
     // (elem_tag, data, elem_stride, cap) and must happen while the array is still mutable.
     if (*arr).elem_tag == SEALED_PTR_ARRAY_TAG {

@@ -1156,6 +1156,18 @@ fn lower_fn_group(group: &[&TypedStmt], builder: &mut FuncBuilder, ctx: &mut Low
     }
 }
 
+/// `t` is a module-level value just loaded at its declared type, read by `expr` at `want`: apply the
+/// same narrowing a local slot read does.
+fn read_narrowed(t: Temp, expr: &TypedExpr, slot: usize, declared: &Type, want: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    if declared == want {
+        return t;
+    }
+    builder.slots.insert(slot, t);
+    let result = lower_expr(expr, builder, ctx);
+    builder.slots.remove(&slot);
+    result
+}
+
 pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     // Attribute instructions emitted while lowering this expression to its source span (debug-only
     // metadata for DWARF line tables). Restore the enclosing span afterwards so instructions emitted
@@ -1429,12 +1441,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     args: vec![],
                     ret_ty: val_ty.clone(),
                 });
-                if ctx.import_val_borrowed.contains(slot) {
-                    // Borrowed from the entry's global: take a reference only where this read needs
-                    // one (retain-on-escape; `rc_elide` drops it for a borrowing consumer).
-                    return dst;
-                }
-                dst
+                read_narrowed(dst, expr, *slot, &val_ty, ty, builder, ctx)
             } else if let Some(gty) = ctx.global_val_slots.get(slot).cloned() {
                 // A top-level val referenced where it isn't an in-scope temp (e.g. inside a
                 // closure) — load it from its module global. Owning read: take an
@@ -1446,10 +1453,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // (the var branch above returns first), i.e. a top-level immutable `val` read
                 // from inside a closure. Foldable: `immutable: true`.
                 builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty.clone(), immutable: !ctx.lazy_global_init });
-                if literal_union_narrowing(&gty, ty) {
-                    return box_literal_narrowed_read(dst, &gty, ty, builder);
-                }
-                dst
+                read_narrowed(dst, expr, *slot, &gty, ty, builder, ctx)
             } else if let Some(&fid) = ctx.global_fn_slots.get(slot) {
                 // A top-level NAMED function referenced as a VALUE (not in call position):
                 // e.g. passed as a `Function`-typed argument `combine(t, l, p, leaf)`, or stored
@@ -2811,7 +2815,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // A literal pattern (`x is "r"`) tests a VALUE, which no static type proves (ADR-010).
             let elidable = match pattern {
                 TypedPattern::Object { .. } | TypedPattern::Array { .. } | TypedPattern::Literal(_) => false,
-                TypedPattern::TypeCheckDeep(t, _, _) => matches!(t, Type::Map { .. }),
+                TypedPattern::TypeCheckDeep(t, _, _) => matches!(t, Type::Map { .. }) || super::match_::names_a_list(t),
                 _ => true,
             };
             if elidable {
@@ -2947,6 +2951,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             }
             let dst = builder.alloc_temp(Type::Bool);
             let (check_ty, _span) = pattern_type_check(pattern);
+            if super::match_::names_a_list(&check_ty) && !super::match_::list_test_decided_by_tag(&val_ty, &check_ty) {
+                builder.emit(Instruction::MatchesSchema { dst, val: val_temp, target: check_ty, named_defs: vec![], deferred: false });
+                return dst;
+            }
             builder.emit(Instruction::IsType {
                 dst,
                 val: val_temp,
