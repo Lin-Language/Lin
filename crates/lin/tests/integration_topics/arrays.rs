@@ -6263,6 +6263,25 @@ print("${{await(async(second))}} ${{second()}}")
             &["2.5 2.5"],
         ),
         (
+            "frozen in a function and captured",
+            {
+                let nested = json.with_file_name("thread_shared_rows.json");
+                format!(
+                    r#"writeFile("{0}", "[[0.5, 1.5]]")
+val second = (xs: Float64[]): Float64 => xs[1]
+val pick = (rows: Float64[][]): Float64 => second(rows[0])
+val run = (): Null =>
+  val held: AnyVal = frozen(readJson("{0}"))
+  val look = (): Float64 => if held is G then pick(held) else -1.0
+  print("${{await(async(look))}} ${{look()}}")
+run()
+"#,
+                    nested.display()
+                )
+            },
+            &["1.5 1.5"],
+        ),
+        (
             "nested rows read by many threads",
             r#"val cfg: AnyVal = [[1.5, 2.5], [3.0, 4.0]]
 val look = (i: Int32): Float64 => match cfg
