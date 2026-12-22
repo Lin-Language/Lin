@@ -1165,6 +1165,10 @@ pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut 
     builder.set_span(expr.span());
     let result = lower_expr_inner(expr, builder, ctx);
     builder.current_span = saved_span;
+    // Whichever temp a checked list arrives in, the element reads over it must test its tag.
+    if matches!(expr, TypedExpr::LocalGet { slot, .. } if ctx.checked_source_slots.contains(slot)) {
+        builder.checked_read_temps.insert(result);
+    }
     result
 }
 

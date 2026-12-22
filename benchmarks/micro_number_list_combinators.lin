@@ -1,0 +1,28 @@
+// Micro: combinators over a number list that arrives as a parameter, short and long.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, for, reduce } from "std/iter"
+import { length, push, indexOf, sum } from "std/array"
+
+val kernel = (xs: Int32[], r: Int32): Int64 =>
+  var seen = 0
+  xs.for(x => seen = seen + (x ^ r))
+  val doubled = xs.map(x => x + r)
+  val thirds = xs.filter(x => x % 3 == r % 3)
+  val folded = xs.reduce(r, (a, x) => a + x)
+  var total: Int64 = 0i64
+  total = total + seen + doubled[r % length(doubled)] + length(thirds)
+  return total + folded + sum(xs) + xs.indexOf(-1 - r)
+
+val run = (n: Int32, reps: Int32): Int64 =>
+  val xs: Int32[] = []
+  range(0, n).for(i => push(xs, i))
+  var total: Int64 = 0i64
+  range(0, reps).for(r =>
+    total = total + kernel(xs, r)
+  )
+  return total
+
+print(toString(run(8, 1000000)))
+print(toString(run(1000, 20000)))
+print(toString(run(100000, 200)))

@@ -5574,3 +5574,25 @@ print("after ${x}")
 "#);
     assert_eq!(out, ["0 1", "after null"]);
 }
+
+#[test]
+fn test_lambda_declaring_a_val_in_a_branch_can_be_inlined_twice() {
+    let src = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+val f = (n: Int32): Null =>
+  val g = (x: Int32) =>
+    if x > 1 then
+      val k = x * 2
+      print(k)
+    else
+      val j = x - 1
+      print(j)
+  range(0, n).for(g)
+  range(0, n).for(g)
+  return null
+f(4)
+"#;
+    // Unoptimised builds verify the module, which rejects a phi over another copy's temp.
+    build_ir(src);
+    assert_eq!(run(src), ["-1", "0", "4", "6", "-1", "0", "4", "6"]);
+}

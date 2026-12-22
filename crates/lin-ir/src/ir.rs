@@ -56,6 +56,14 @@ pub enum Intrinsic {
     ArrayRelease,
     FlatArrayAlloc(FlatElemKind),
     FlatArrayPush(FlatElemKind),
+    /// `(arr, i, val)`: store slot `i` of a flat array below its capacity, leaving the length alone.
+    FlatArrayWrite(FlatElemKind),
+    /// `(arr, len)`: publish the slots `FlatArrayWrite` filled.
+    FlatArraySetLen,
+    /// `(arr) -> Bool`: whether the buffer is packed with this element kind.
+    FlatArrayIsPacked(FlatElemKind),
+    /// `(arr, i)`: element `i` unboxed, whether or not the buffer is packed with this kind.
+    FlatArrayGetChecked(FlatElemKind),
     FlatArrayGet(FlatElemKind),
     ObjectAlloc,
     ObjectSet,

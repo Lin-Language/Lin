@@ -1,0 +1,141 @@
+//! Direct reads of a number list whose storage the static type does not prove.
+//!
+//! A `T[]` of numbers is usually a packed buffer, but it can be a tagged one (a list narrowed from
+//! `AnyVal`, a `[]` + `push` build). A combinator over such a source tests the buffer's `elem_tag`
+//! once and is lowered twice: a loop that loads elements directly, and the tag-checking loop. With a
+//! callback too large to copy it is lowered once, and each read tests the tag and loads unboxed.
+
+use lin_check::typed_ir::{for_each_child_mut, TypedExpr, TypedStmt};
+
+use super::*;
+
+/// The largest argument expressions (callback bodies included) worth emitting twice.
+const MAX_DUPLICATED_NODES: usize = 48;
+
+pub(crate) fn version_over_packed_source(
+    name: &str,
+    args: &[TypedExpr],
+    result_type: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    let callback = match name {
+        "lin_for" | "lin_while" | "lin_map" | "lin_filter" | "lin_some" | "lin_every" | "lin_find" => 1,
+        "lin_reduce" => 2,
+        _ => return None,
+    };
+    if args.len() <= callback {
+        return None;
+    }
+    let (base, stages) = match name {
+        "lin_for" | "lin_map" | "lin_filter" | "lin_reduce" => extract_fuse_chain(&args[0], builder, ctx),
+        _ => (&args[0], Vec::new()),
+    };
+    let base = base.clone();
+    let Type::Array(elem) = base.ty() else { return None };
+    FlatElemKind::from_type(&elem)?;
+    // A source this rewrite has already named keeps the read chosen for it.
+    let decided = matches!(&base, TypedExpr::LocalGet { slot, .. }
+        if ctx.tagged_source_slots.contains(slot) || ctx.checked_source_slots.contains(slot));
+    if decided || is_provably_flat_producer(&base, builder, ctx) {
+        return None;
+    }
+
+    // Only a callback that is inlined or called directly gains from an unboxed element.
+    let inlined = inlinable_local_fn(&args[callback], builder, ctx);
+    if inlined.is_none() {
+        bare_fn_call_target(&args[callback], builder, ctx)?;
+    }
+    let copied = inlined.iter().map(|(_, body)| body).chain(stages.iter().map(|stage| {
+        let (FuseStage::Map { body, .. } | FuseStage::Filter { body, .. } | FuseStage::FlatMap { body, .. }) = stage;
+        body
+    }));
+    let copied = copied.chain(args.iter().enumerate().skip(1).filter(|(i, _)| *i != callback).map(|(_, a)| a));
+    let nodes = copied.map(node_count).try_fold(0, |total, n| Some(total + n?));
+    let copyable = nodes.is_some_and(|n| n <= MAX_DUPLICATED_NODES);
+
+    let span = base.span();
+    let base_ty = base.ty();
+    let local = |slot: usize, ty: &Type| TypedExpr::LocalGet { slot, ty: ty.clone(), span };
+    let bind = |slot: usize, value: TypedExpr, ty: Type| TypedStmt::Val {
+        slot, name: None, value, ty, annotated: false, span,
+    };
+    let call_over = |slot: usize, func_slot: usize| {
+        let mut args = args.to_vec();
+        let mut source = &mut args[0];
+        for _ in 0..stages.len() {
+            let TypedExpr::Call { args: inner, .. } = source else { unreachable!("a fused stage is a call") };
+            source = &mut inner[0];
+        }
+        *source = local(slot, &base_ty);
+        TypedExpr::Call {
+            func: Box::new(local(func_slot, &Type::Null)),
+            args,
+            result_type: result_type.clone(),
+            is_tail: false,
+            partial: false,
+            span,
+        }
+    };
+
+    let [source, packed_source, is_packed, combinator, test] = std::array::from_fn(|_| ctx.fresh_slot());
+    builder.intrinsic_slots.insert(combinator, name.to_string());
+    if !copyable {
+        ctx.checked_source_slots.insert(source);
+        let checked = TypedExpr::Block {
+            stmts: vec![bind(source, base, base_ty.clone())],
+            expr: Box::new(call_over(source, combinator)),
+            ty: result_type.clone(),
+            span,
+        };
+        let outer = builder.checked_read_temps.clone();
+        let out = lower_expr(&checked, builder, ctx);
+        builder.checked_read_temps = outer;
+        return Some(out);
+    }
+    builder.intrinsic_slots.insert(test, "lin_array_is_packed".to_string());
+    builder.flat_val_slots.insert(packed_source);
+    ctx.tagged_source_slots.insert(source);
+
+    let check = TypedExpr::Call {
+        func: Box::new(local(test, &Type::Null)),
+        args: vec![local(source, &base_ty)],
+        result_type: Type::Bool,
+        is_tail: false,
+        partial: false,
+        span,
+    };
+    // A packed buffer stays packed, so this one test holds for the whole loop, whatever the callback
+    // does. A tagged one can be packed under the loop, so the other arm tests on every read.
+    let versioned = TypedExpr::Block {
+        stmts: vec![bind(source, base, base_ty.clone()), bind(is_packed, check, Type::Bool)],
+        expr: Box::new(TypedExpr::If {
+            cond: Box::new(local(is_packed, &Type::Bool)),
+            then_br: Box::new(TypedExpr::Block {
+                stmts: vec![bind(packed_source, local(source, &base_ty), base_ty.clone())],
+                expr: Box::new(call_over(packed_source, combinator)),
+                ty: result_type.clone(),
+                span,
+            }),
+            else_br: Box::new(call_over(source, combinator)),
+            result_type: result_type.clone(),
+            span,
+        }),
+        ty: result_type.clone(),
+        span,
+    };
+    Some(lower_expr(&versioned, builder, ctx))
+}
+
+/// The size of `e`, or `None` when it holds a function literal, which a second copy would compile
+/// twice.
+fn node_count(e: &TypedExpr) -> Option<usize> {
+    fn walk(e: &mut TypedExpr, nodes: &mut usize, closure: &mut bool) {
+        *nodes += 1;
+        *closure |= matches!(e, TypedExpr::Function { .. });
+        for_each_child_mut(e, &mut |c| walk(c, nodes, closure));
+    }
+    let (mut nodes, mut closure) = (0, false);
+    walk(&mut e.clone(), &mut nodes, &mut closure);
+    (!closure).then_some(nodes)
+}
