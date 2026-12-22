@@ -1,0 +1,183 @@
+//! Appending to a string in place (PERFORMANCE.md § Appending to a string in place).
+//!
+//! The ownership facts are already in the IR: an interpolation whose first part's references are all
+//! released right after it, or held by a variable the result is about to overwrite, consumes that
+//! string. Such a build calls `lin_string_append`, which extends the string when its runtime count
+//! is exactly the number of references about to go. Counting is unchanged either way, so no pass
+//! and no verifier sees a difference: only the address of the released string may have moved.
+
+use std::collections::{HashMap, HashSet};
+
+use inkwell::values::{BasicValueEnum, PointerValue};
+use inkwell::AddressSpace;
+use lin_check::types::Type;
+use lin_ir::ir as lir;
+use lin_ir::ir::{Instruction, Terminator};
+use lin_ir::liveness::{instr_use_def, terminator_uses, Liveness};
+
+use super::builder_ext::BuilderExt;
+use super::Codegen;
+
+/// The variable the build's result overwrites.
+pub(crate) enum Slot {
+    Cell(lir::Temp),
+    Global(usize),
+    Field { object: lir::Temp, field: String },
+    /// A parameter of a self-tail-calling function, by position among the user parameters.
+    TailParam(usize),
+}
+
+pub(crate) struct Plan {
+    /// Temps holding the first part's string: a moved string is rebound in all of them.
+    pub(crate) members: Vec<lir::Temp>,
+    /// How many of those references are released right after the build.
+    pub(crate) releases: u32,
+    pub(crate) slot: Option<Slot>,
+}
+
+fn is_str(func: &lir::LinFunction, t: lir::Temp) -> bool {
+    matches!(func.temp_types.get(&t), Some(Type::Str | Type::StrLit(_)))
+}
+
+/// `(dst, src)` when `ins` makes `dst` another reference to the same string as `src`.
+fn same_string(func: &lir::LinFunction, ins: &Instruction) -> Option<(lir::Temp, lir::Temp)> {
+    let (dst, src) = match ins {
+        Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => (*dst, *src),
+        Instruction::CallIntrinsic { dst, intrinsic: lir::Intrinsic::ToString, args, .. } => (*dst, *args.first()?),
+        _ => return None,
+    };
+    (is_str(func, dst) && is_str(func, src)).then_some((dst, src))
+}
+
+fn members_of(func: &lir::LinFunction, first: lir::Temp, source: &HashMap<lir::Temp, lir::Temp>) -> Vec<lir::Temp> {
+    let mut root = first;
+    let mut seen = HashSet::from([root]);
+    while let Some(&s) = source.get(&root) {
+        if !seen.insert(s) {
+            break;
+        }
+        root = s;
+    }
+    let mut members = vec![root];
+    let mut i = 0;
+    while i < members.len() {
+        for block in &func.blocks {
+            for ins in &block.instructions {
+                if let Some((dst, src)) = same_string(func, ins) {
+                    if src == members[i] && !members.contains(&dst) {
+                        members.push(dst);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    members
+}
+
+/// The builds of `func` that may append in place, keyed by their result. `scalar_parts` are the temps
+/// that never become strings (`interp_scalar_parts`).
+pub(crate) fn plans(func: &lir::LinFunction, scalar_parts: &HashMap<lir::Temp, lir::Temp>) -> HashMap<lir::Temp, Plan> {
+    let builds = |ins: &Instruction| match ins {
+        Instruction::CallIntrinsic { dst, intrinsic: lir::Intrinsic::StringBuildN, args, .. }
+            if args.len() >= 2 && is_str(func, args[0]) && !scalar_parts.contains_key(&args[0]) =>
+        {
+            Some((*dst, args[0]))
+        }
+        _ => None,
+    };
+    let mut out = HashMap::new();
+    if !func.blocks.iter().any(|b| b.instructions.iter().any(|i| builds(i).is_some())) {
+        return out;
+    }
+    let source: HashMap<lir::Temp, lir::Temp> =
+        func.blocks.iter().flat_map(|b| &b.instructions).filter_map(|i| same_string(func, i)).collect();
+    let liveness = Liveness::compute(func);
+    for block in &func.blocks {
+        for (at, ins) in block.instructions.iter().enumerate() {
+            let Some((result, first)) = builds(ins) else { continue };
+            let members = members_of(func, first, &source);
+            // A literal is never unshared.
+            if func.blocks.iter().flat_map(|b| &b.instructions).any(|i| matches!(i, Instruction::Const { dst, .. } if *dst == members[0])) {
+                continue;
+            }
+            let mut releases = 0u32;
+            let mut slot = None;
+            let mut end = at + 1;
+            while let Some(next) = block.instructions.get(end) {
+                match next {
+                    Instruction::Release { val, .. } => releases += members.contains(val) as u32,
+                    Instruction::FreeBoxShell { val } if !members.contains(val) => {}
+                    Instruction::CellSet { cell, value, ty: Type::Str } if *value == result && slot.is_none() => {
+                        slot = Some(Slot::Cell(*cell));
+                    }
+                    Instruction::GlobalValSet { slot: global, value, ty: Type::Str, immutable: false }
+                        if *value == result && slot.is_none() =>
+                    {
+                        slot = Some(Slot::Global(*global));
+                    }
+                    Instruction::FieldSet { object, field, value, val_ty: Type::Str, .. }
+                        if *value == result && slot.is_none() =>
+                    {
+                        slot = Some(Slot::Field { object: *object, field: field.clone() });
+                    }
+                    Instruction::DebugDeclare { .. } => {}
+                    _ => break,
+                }
+                end += 1;
+            }
+            if slot.is_none() {
+                if let Terminator::TailCall { args, .. } = &block.terminator {
+                    slot = args
+                        .iter()
+                        .position(|a| *a == result)
+                        .filter(|i| func.tco_exact_slots.contains(i))
+                        .map(Slot::TailParam);
+                }
+            }
+            if releases == 0 && slot.is_none() {
+                continue;
+            }
+            // Nothing may read the old string again: it has changed, and may have moved.
+            let used_later = block.instructions[end..]
+                .iter()
+                .flat_map(|i| instr_use_def(i).0)
+                .chain(terminator_uses(&block.terminator))
+                .chain(liveness.live_out.get(&block.id).into_iter().flatten().copied())
+                .any(|t| members.contains(&t));
+            if !used_later {
+                out.insert(result, Plan { members, releases, slot });
+            }
+        }
+    }
+    out
+}
+
+impl<'ctx> Codegen<'ctx> {
+    /// The `lin_string_append` call for a planned build. `slot` is the address of the variable being
+    /// overwritten (null when there is none) and `expected` the count at which the string is unshared.
+    /// Returns the result and the address of the first part afterwards, which the releases that follow
+    /// must name: in place it may have moved.
+    pub(crate) fn compile_string_append(
+        &mut self,
+        parts: &[(BasicValueEnum<'ctx>, Option<&Type>)],
+        slot: PointerValue<'ctx>,
+        expected: inkwell::values::IntValue<'ctx>,
+    ) -> (BasicValueEnum<'ctx>, BasicValueEnum<'ctx>) {
+        let (kinds, vals, n) = self.compile_string_parts(parts);
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i32_ty = self.context.i32_type();
+        let append = self.get_or_declare_fn(
+            "lin_string_append",
+            ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i32_ty.into(), ptr_ty.into(), i32_ty.into()], false),
+        );
+        let result = self
+            .builder
+            .call(append, &[kinds.into(), vals.into(), n.into(), slot.into(), expected.into()], "ir_append")
+            .try_as_basic_value()
+            .unwrap_basic();
+        // The first element of `vals` is the first part's address.
+        let first = self.builder.load(ptr_ty, vals, "append_first");
+        (result, first)
+    }
+}

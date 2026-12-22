@@ -2466,6 +2466,29 @@ impl<'ctx> Codegen<'ctx> {
     /// pointer is released and the new one retained, so the struct keeps exactly one +1 reference and
     /// the source value stays owned by its caller (released at scope exit) — the same retain semantics
     /// as a boxed `lin_map_set`.
+    /// The address of a sealed record's `String` field, for appending to it in place.
+    pub(crate) fn string_field_ptr(
+        &mut self,
+        base: inkwell::values::PointerValue<'ctx>,
+        field: &str,
+        obj_ty: &Type,
+        obj_repr: &lin_ir::repr::Repr,
+    ) -> Option<inkwell::values::PointerValue<'ctx>> {
+        if Self::is_sum_type(obj_ty) {
+            return None;
+        }
+        let fields = obj_repr
+            .packed_struct_fields()
+            .cloned()
+            .or_else(|| Self::sealed_scalar_fields(obj_ty).cloned())?;
+        if !matches!(fields.get(field), Some(Type::Str | Type::StrLit(_))) {
+            return None;
+        }
+        let (offset, _total) = Self::sealed_field_layout(&fields, field);
+        let offset = self.context.i64_type().const_int(offset, false);
+        Some(unsafe { self.builder.gep(self.context.i8_type(), base, &[offset], "append_fld_p") })
+    }
+
     pub(crate) fn compile_ir_field_set(
         &mut self,
         obj: BasicValueEnum<'ctx>,
