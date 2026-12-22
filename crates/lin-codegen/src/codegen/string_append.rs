@@ -1,10 +1,10 @@
 //! Appending to a string in place (PERFORMANCE.md § Strings).
 //!
-//! The ownership facts are already in the IR: an interpolation whose first part's references are all
-//! released right after it, or held by a variable the result is about to overwrite, consumes that
-//! string. Such a build calls `lin_string_append`, which extends the string when its runtime count
-//! is exactly the number of references about to go. Counting is unchanged either way, so no pass
-//! and no verifier sees a difference: only the address of the released string may have moved.
+//! The ownership facts are already in the IR: an interpolation that overwrites a variable, or whose
+//! first part is a loop's accumulator released right after it, consumes that string. Such a build
+//! calls `lin_string_append`, which extends the string when its runtime count is exactly the number
+//! of references about to go. Counting is unchanged either way, so no pass and no verifier sees a
+//! difference: only the address of the released string may have moved.
 
 use std::collections::{HashMap, HashSet};
 
@@ -110,18 +110,6 @@ fn members_of(func: &lir::LinFunction, root: lir::Temp) -> Vec<lir::Temp> {
         i += 1;
     }
     members
-}
-
-/// Whether `t` is read out of somewhere that keeps its own reference.
-fn is_view(func: &lir::LinFunction, t: lir::Temp) -> bool {
-    func.blocks.iter().flat_map(|b| &b.instructions).any(|ins| match ins {
-        Instruction::CellGet { dst, .. }
-        | Instruction::GlobalValGet { dst, .. }
-        | Instruction::EnvCapture { dst, .. }
-        | Instruction::FieldGet { dst, .. }
-        | Instruction::Index { dst, .. } => *dst == t,
-        _ => false,
-    })
 }
 
 /// What happens to the first part and the `result` straight after a build: how many references to
@@ -230,15 +218,20 @@ pub(crate) fn plans(func: &lir::LinFunction, scalar_parts: &HashMap<lir::Temp, l
             if releases == 0 && slot.is_none() {
                 continue;
             }
-            // With no variable to overwrite, a string that a caller, a variable or a container still
-            // holds is never unshared. Nor is a parameter anywhere but in its own tail-call slot.
+            // With no variable to overwrite, only a loop's or branch's merged value is an accumulator: a
+            // parameter, a variable or a container keeps its own reference, and any other string is built
+            // once. A parameter is never unshared outside its own tail-call slot.
             let param = func.params.iter().any(|(t, _)| *t == root);
-            let held = match slot {
-                None => param || is_view(func, root),
-                Some(Slot::TailParam(_)) => false,
-                Some(_) => param,
+            let accumulator = match slot {
+                None => func
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .any(|i| matches!(i, Instruction::Phi { dst, .. } if *dst == root)),
+                Some(Slot::TailParam(_)) => true,
+                Some(_) => !param,
             };
-            if held {
+            if !accumulator {
                 continue;
             }
             // Nothing may read the old string again: it has changed, and may have moved.
