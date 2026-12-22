@@ -462,7 +462,6 @@ unsafe fn packed_fits(desc: &Desc, node: usize, tag: u8) -> Option<bool> {
     }
 }
 
-/// The element tag a list of the node at `node` is packed with, when it is a list of one number type.
 unsafe fn is_scalar(desc: &Desc, node: usize) -> bool {
     matches!(
         desc.u8_at(unwrap_node(desc, node)),
@@ -470,6 +469,7 @@ unsafe fn is_scalar(desc: &Desc, node: usize) -> bool {
     )
 }
 
+/// The element tag a list of the node at `node` is packed with, when it is a list of one number type.
 unsafe fn number_tag(desc: &Desc, node: usize) -> Option<u8> {
     match desc.u8_at(node) {
         KIND_CONV => number_tag(desc, desc.u32_at(node + 1) as usize),
