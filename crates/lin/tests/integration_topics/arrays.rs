@@ -6025,3 +6025,68 @@ print(add([200u8, 100u8]))
     }
     assert_eq!(run(src), ["10", "6", "[3.0]", "[1, 3]", "300"]);
 }
+
+#[test]
+fn test_list_literal_argument_is_built_at_the_element_width_of_a_union_parameter() {
+    let src = r#"import { print } from "std/io"
+import { length } from "std/array"
+
+val opt = (v: {E}[] | Null): Null =>
+  if v != null then print("${v} ${v[1]}")
+val either = (v: Boolean | {E}[]): Null =>
+  match v
+    is Boolean => print("b")
+    else => print("${v} ${v[1]}")
+val nested = (v: {E}[][] | Null): Null =>
+  if v != null then print("${v} ${v[1][1]}")
+val later = (n: Int32, v: {E}[] | Null = [7, 8]): Null =>
+  if v != null then print("${n} ${v} ${v[1]}")
+val call = (cb: ({E}[] | Null) => Null): Null => cb([1, 2, 3])
+val both = <X>(v: {E}[] | Null, x: X): Null =>
+  if v != null then print("${v} ${v[1]} ${x}")
+
+val run = (): Null =>
+  opt([1, 2, 3])
+  [1, 2, 3].opt()
+  opt(if length([1]) > 0 then [1, 2, 3] else [4])
+  either([1, 2, 3])
+  nested([[1, 2, 3], [4, 5, 6]])
+  later(1)
+  later(2, [1, 2, 3])
+  call(v =>
+    if v != null then print("${v} ${v[1]}"))
+  both([1, 2, 3], "x")
+  val f = opt
+  f([1, 2, 3])
+run()
+"#;
+    for (elem, one, two, three, four, five, six, seven, eight) in [
+        ("Int64", "1", "2", "3", "4", "5", "6", "7", "8"),
+        ("Float64", "1.0", "2.0", "3.0", "4.0", "5.0", "6.0", "7.0", "8.0"),
+        ("UInt8", "1", "2", "3", "4", "5", "6", "7", "8"),
+    ] {
+        let list = format!("[{one}, {two}, {three}]");
+        let line = format!("{list} {two}");
+        let mut want = vec![line.clone(); 4];
+        want.push(format!("[{list}, [{four}, {five}, {six}]] {five}"));
+        want.push(format!("1 [{seven}, {eight}] {eight}"));
+        want.push(format!("2 {line}"));
+        want.push(line.clone());
+        want.push(format!("{line} x"));
+        want.push(line);
+        assert_eq!(run(&src.replace("{E}", elem)), want, "element type {elem}");
+    }
+}
+
+#[test]
+fn test_list_literal_argument_keeps_its_own_type_when_a_union_parameter_accepts_it() {
+    let src = r#"import { print } from "std/io"
+val f = (v: Float64[] | Int32[]): Null => print("${v}")
+val g = (v: Int64[] | String): Null => print("${v}")
+f([1, 2])
+f([1.5])
+g("s")
+g([])
+"#;
+    assert_eq!(run(src), vec!["[1, 2]", "[1.5]", "s", "[]"]);
+}
