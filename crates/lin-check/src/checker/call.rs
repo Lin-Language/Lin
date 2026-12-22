@@ -1018,6 +1018,25 @@ impl Checker {
                             } else {
                                 None
                             };
+                        // The same for a list literal, or an `if` / `match` / block of them, whose elements
+                        // must be built at the parameter's width: `[1]` into `Int64[] | Null`. With several
+                        // list members to choose from, the literal keeps its own type when that already
+                        // fits (`[1]` into `Float64[] | Int32[]`), as a tuple-shaped target does. Otherwise
+                        // it is checked against the parameter at once: inferring it first would check it
+                        // twice, doubling the work at every level of nesting.
+                        let list_members = match &substituted_param {
+                            Type::Union(arms) => arms.iter().filter(|t| matches!(t, Type::Array(_))).count(),
+                            Type::Array(_) if !matches!(arg, Expr::Array(..)) => 1,
+                            _ => 0,
+                        };
+                        let list_lit = list_members > 0
+                            && super::expr::all_tails_array_literals(arg)
+                            && !super::expr::type_mentions_generic_tv(&substituted_param);
+                        // An empty literal has no type of its own to keep.
+                        let empty_list_lit = matches!(arg, Expr::Array(elems, _, _) if elems.is_empty());
+                        let sole_list_lit = list_lit && (list_members == 1 || empty_list_lit) && tuple_lit_target.is_none();
+                        let literal_target = tuple_lit_target
+                            .or_else(|| (list_lit && !sole_list_lit).then(|| substituted_param.clone()));
                         let object_lit_against_determined_union_or_record =
                             matches!(arg, Expr::Object(..))
                                 && matches!(&substituted_param, Type::Union(_) | Type::Object { .. } | Type::Named(_) | Type::Map { .. })
@@ -1091,7 +1110,7 @@ impl Checker {
                             } else {
                                 self.check_expr(arg, param_ty)?
                             }
-                        } else if let Some(target) = &tuple_lit_target {
+                        } else if let Some(target) = &literal_target {
                             let snap = self.checker_state_snapshot();
                             // Speculative: a bottom-up failure (e.g. an unannotated lambda element
                             // `["click", (e) => e + 1]`) falls through to the tuple-directed check.
@@ -1112,6 +1131,7 @@ impl Checker {
                                 }
                             }
                         } else if call_arg_against_determined_param
+                            || sole_list_lit
                             || literal_against_bound_param
                             || object_lit_against_determined_union_or_record
                             || empty_array_lit_against_determined_array
@@ -1738,6 +1758,8 @@ impl Checker {
                         }
                     }
                 }
+                // Literals accepted only because they are fresh, to be rebuilt at the parameter's type.
+                let mut narrow_literals: Vec<(usize, Type)> = Vec::new();
                 for (i, (arg, param_ty)) in
                     typed_args.iter().zip(concrete_params.iter()).enumerate()
                 {
@@ -1824,6 +1846,16 @@ impl Checker {
                         }
                         return Err(diag);
                     }
+                    if matches!(args[i], Expr::Array(..))
+                        && !self.arg_compatible(&arg_ty, param_ty)
+                        && !super::expr::type_mentions_generic_tv(param_ty)
+                    {
+                        narrow_literals.push((i, param_ty.clone()));
+                    }
+                }
+
+                for (i, param_ty) in narrow_literals {
+                    typed_args[i] = self.check_expr(&args[i], &param_ty)?;
                 }
 
                 // Mixed numeric families in ONE call of a `Number`-returning function (e.g.

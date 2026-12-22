@@ -608,6 +608,14 @@ struct Cx<'a> {
     /// Boxes made by a `Box` conversion of an existing value: they alias that value's payload, so
     /// freeing the shell moves nothing to an unbox of it.
     shell_boxes: HashSet<Temp>,
+    /// For [`unwind_cleanup_sets`] only: the boxed-union merge results the function releases itself. The model does
+    /// not otherwise follow a merged box (see `apply_phis`), which would leave a loop-carried accumulator or the
+    /// value of an `if` out of the cleanup.
+    released_merges: HashSet<Temp>,
+    /// The `CloneBox`es handed to one of [`Cx::released_merges`], counted for the same reason.
+    merged_clones: HashSet<Temp>,
+    /// Computing [`unwind_cleanup_sets`] rather than verifying.
+    for_unwind: bool,
     /// Boxed unions the function `Retain`s directly: a retain on a box retains its payload, which an
     /// unbox alias of that box may then consume, so such an alias is not followed.
     retained_boxes: HashSet<Temp>,
@@ -731,7 +739,11 @@ fn verify_fn_with(
             _ => None,
         })
         .collect();
+    let released_merges = if unwind_out.is_some() { released_merges(func, &mut cls0) } else { HashSet::new() };
+    let merged_clones = clones_into(func, &released_merges);
     let cx = Cx {
+        for_unwind: unwind_out.is_some(),
+        merged_clones,
         func,
         writes,
         views,
@@ -739,6 +751,7 @@ fn verify_fn_with(
         view_mates,
         local_containers,
         cls: std::cell::RefCell::new(cls0),
+        released_merges,
         // Liveness with the phis removed: a phi operand is a use on its own edge, not in the merge
         // block, so counting it there makes every loop-carried incoming look live around the loop.
         live: {
@@ -905,6 +918,41 @@ fn verify_fn_with(
     cov.tracked_classes += classes_seen.intersection(&tracked).count();
 }
 
+/// The phi results some `Release` names, by themselves or by another name of the same reference (`classes`).
+fn released_merges(func: &LinFunction, classes: &mut Classes) -> HashSet<Temp> {
+    let instructions = || func.blocks.iter().flat_map(|b| b.instructions.iter());
+    let released: HashSet<Temp> = instructions()
+        .filter_map(|i| match i {
+            Instruction::Release { val, .. } => Some(classes.find(*val)),
+            _ => None,
+        })
+        .collect();
+    instructions()
+        .filter_map(|i| match i {
+            Instruction::Phi { dst, .. } if released.contains(&classes.find(*dst)) => Some(*dst),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `CloneBox` results that are incoming values of one of `merges`.
+fn clones_into(func: &LinFunction, merges: &HashSet<Temp>) -> HashSet<Temp> {
+    let instructions = || func.blocks.iter().flat_map(|b| b.instructions.iter());
+    let incoming: HashSet<Temp> = instructions()
+        .filter_map(|i| match i {
+            Instruction::Phi { dst, incomings, .. } if merges.contains(dst) => Some(incomings.iter().map(|(t, _)| *t)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    instructions()
+        .filter_map(|i| match i {
+            Instruction::CloneBox { dst, .. } if incoming.contains(dst) => Some(*dst),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The state entering `succ` along the edge from `pred`: the `Phi`s at the top of `succ` take their
 /// incoming value for this edge.
 fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
@@ -925,7 +973,7 @@ fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
                     // A loop-carried value that comes back around as itself (`m = phi(m0, m)` over a map updated in
                     // place): the same value, so its count carries through the back edge unchanged.
                     let a = exit.get(&cx.rep(t)).copied();
-                    let merge_box = !counted_rc_ty(&ty_of(cx.func, *dst));
+                    let merge_box = !counted_rc_ty(&ty_of(cx.func, *dst)) && !cx.released_merges.contains(dst);
                     results.push((*dst, if merge_box { None } else { a }, None));
                 }
                 Some(t) => {
@@ -961,7 +1009,9 @@ fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
                     // A merged boxed union is not followed through the merge: codegen forwards or clones
                     // the box per path (the lowerer then clones before returning), so the count of the
                     // merge box is not an IR fact. The incoming that was moved in is simply dropped.
-                    let merge_box = !counted_rc_ty(&ty_of(cx.func, *dst)) && !cx.scalar_boxes.contains(dst);
+                    let merge_box = !counted_rc_ty(&ty_of(cx.func, *dst))
+                        && !cx.scalar_boxes.contains(dst)
+                        && !cx.released_merges.contains(dst);
                     results.push((*dst, if merge_box { None } else { given }, if moved { Some(r) } else { None }));
                 }
                 None => results.push((*dst, None, None)),
@@ -1763,7 +1813,10 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                     define(cx, &mut st, *dst, Acct::Held(1), block, sink);
                     continue;
                 }
-                if matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) && is_concrete_rc_ty(from_ty) {
+                // A record box retains its struct (`lin_box_record`), so the source stays held: the cleanup of a fault
+                // must release both.
+                let retains = cx.for_unwind && crate::lower::is_sealed_scalar_repr(from_ty);
+                if matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) && is_concrete_rc_ty(from_ty) && !retains {
                     st.remove(&cx.rep(*src));
                 }
                 // (Unboxing a union to a scalar only reads the value out: the box stays the function's to release. A
@@ -1775,6 +1828,9 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 if let Some(a) = conv_result(cx, &st, *src, from_ty, to_ty) {
                     define(cx, &mut st, *dst, a, block, sink);
                 }
+            }
+            Instruction::CloneBox { dst, .. } if cx.merged_clones.contains(dst) && counted(cx, *dst) => {
+                define(cx, &mut st, *dst, Acct::Held(1), block, sink);
             }
             Instruction::Unbox { dst, val, result_ty } => {
                 // (a read: the box stays the function's to release, as for a `Coerce` unbox)

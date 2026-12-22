@@ -6514,6 +6514,116 @@ print(add([200u8, 100u8]))
     assert_eq!(run(src), ["10", "6", "[3.0]", "[1, 3]", "300"]);
 }
 
+#[test]
+fn test_list_literal_argument_is_built_at_the_element_width_of_a_union_parameter() {
+    let src = r#"import { print } from "std/io"
+import { length } from "std/array"
+
+val opt = (v: {E}[] | Null): Null =>
+  if v != null then print("${v} ${v[1]}")
+val either = (v: Boolean | {E}[]): Null =>
+  match v
+    is Boolean => print("b")
+    else => print("${v} ${v[1]}")
+val nested = (v: {E}[][] | Null): Null =>
+  if v != null then print("${v} ${v[1][1]}")
+val later = (n: Int32, v: {E}[] | Null = [7, 8]): Null =>
+  if v != null then print("${n} ${v} ${v[1]}")
+val call = (cb: ({E}[] | Null) => Null): Null => cb([1, 2, 3])
+val both = <X>(v: {E}[] | Null, x: X): Null =>
+  if v != null then print("${v} ${v[1]} ${x}")
+
+val run = (): Null =>
+  opt([1, 2, 3])
+  [1, 2, 3].opt()
+  opt(if length([1]) > 0 then [1, 2, 3] else [4])
+  either([1, 2, 3])
+  nested([[1, 2, 3], [4, 5, 6]])
+  later(1)
+  later(2, [1, 2, 3])
+  call(v =>
+    if v != null then print("${v} ${v[1]}"))
+  both([1, 2, 3], "x")
+  val f = opt
+  f([1, 2, 3])
+run()
+"#;
+    for (elem, one, two, three, four, five, six, seven, eight) in [
+        ("Int64", "1", "2", "3", "4", "5", "6", "7", "8"),
+        ("Float64", "1.0", "2.0", "3.0", "4.0", "5.0", "6.0", "7.0", "8.0"),
+        ("UInt8", "1", "2", "3", "4", "5", "6", "7", "8"),
+    ] {
+        let list = format!("[{one}, {two}, {three}]");
+        let line = format!("{list} {two}");
+        let mut want = vec![line.clone(); 4];
+        want.push(format!("[{list}, [{four}, {five}, {six}]] {five}"));
+        want.push(format!("1 [{seven}, {eight}] {eight}"));
+        want.push(format!("2 {line}"));
+        want.push(line.clone());
+        want.push(format!("{line} x"));
+        want.push(line);
+        assert_eq!(run(&src.replace("{E}", elem)), want, "element type {elem}");
+    }
+}
+
+#[test]
+fn test_list_literal_argument_keeps_its_own_type_when_a_union_parameter_accepts_it() {
+    let src = r#"import { print } from "std/io"
+val f = (v: Float64[] | Int32[]): Null => print("${v}")
+val g = (v: Int64[] | String): Null => print("${v}")
+f([1, 2])
+f([1.5])
+g("s")
+g([])
+"#;
+    assert_eq!(run(src), vec!["[1, 2]", "[1.5]", "s", "[]"]);
+}
+
+// Each level of nesting is checked once: twice per level would take minutes at this depth.
+#[test]
+fn test_nested_list_literal_arguments_are_checked_once_per_level() {
+    let mut literal = "[1, 2]".to_string();
+    for _ in 0..22 {
+        literal = format!("[w({literal}), 2]");
+    }
+    let src = format!(
+        "import {{ print }} from \"std/io\"\nval w = (v: Int64[] | Null): Int32 => if v != null then 1 else 0\nprint(\"${{w({literal})}}\")\n"
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(run(&src), vec!["1"]);
+    assert!(started.elapsed().as_secs() < 30, "nested literal arguments took {:?}", started.elapsed());
+}
+
+// A reducer passed through a generic wrapper is called directly, and its result must reach the next step.
+#[test]
+fn test_reduce_in_a_generic_wrapper_accumulates_every_step() {
+    let src = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+type R = { "n": Int32, "s": String }
+val fold = <T>(ys: Int32[], init: T, f: (T, Int32) => T): T => ys.reduce(init, f)
+print(fold([1, 2, 3], 100, (a: Int32, x: Int32): Int32 => a + x))
+print(fold([1, 2, 3], "", (a: String, x: Int32): String => "${a}${x}"))
+print(fold([1, 2, 3], { "n": 0, "s": "" }, (a: R, x: Int32): R => { "n": a["n"] + x, "s": "${a["s"]}${x}" }))
+print(fold([1, 2, 3], ["z"], (a: String[], x: Int32): String[] => ["${x}${a[0]}"]))
+"#;
+    let want = vec!["106", "123", r#"{"n": 6, "s": "123"}"#, r#"["321z"]"#];
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+    assert_eq!(run(src), want);
+}
+
+#[test]
+fn test_reduce_in_a_generic_wrapper_with_a_scalar_accumulator_does_not_return_the_initial_value() {
+    let src = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val fold = <T>(ys: Int32[], init: T, f: (T, Int32) => T): T => ys.reduce(init, f)
+print(fold([1, 2, 3], 100, (a: Int32, x: Int32): Int32 => a + x))
+print(fold([1, 2, 3], 1.5, (a: Float64, x: Int32): Float64 => a + x))
+"#;
+    assert_eq!(run(src), vec!["106", "7.5"]);
+}
+
 /// Each case iterates a row that is still tagged under its `Int64[]` type, and the callback narrows
 /// the list holding it, which packs the row under the loop.
 const NARROWED_DURING_ITERATION: &str = r#"import { print } from "std/io"
@@ -6567,6 +6677,126 @@ fn test_callback_narrowing_the_list_being_iterated() {
     }
     let untouched = run(&format!("{NARROWED_DURING_ITERATION}print(fresh() is Narrow)\n"));
     assert_eq!(untouched, ["true"], "a row nothing has narrowed still passes at another width");
+}
+
+// Every combinator behind a generic wrapper, imported and local: a wrapped `reduce` once returned its
+// initial value with no error.
+#[test]
+fn test_combinators_in_generic_wrappers_give_the_same_answers_local_or_imported() {
+    let wraps = r#"import { map, filter, reduce, for, while, some, every, find, flatMap } from "std/iter"
+export val fold = <T>(ys: Int32[], init: T, f: (T, Int32) => T): T => ys.reduce(init, f)
+export val folds = <T, U>(ys: T[], init: U, f: (U, T) => U): U => ys.reduce(init, f)
+export val mapped = <U>(ys: Int32[], f: (Int32) => U): U[] => ys.map(f)
+export val kept = <T>(ys: T[], f: (T) => Boolean): T[] => ys.filter(f)
+export val each = <T>(ys: T[], f: (T) => Null): Null => ys.for(f)
+export val until = <T>(ys: T[], f: (T) => Boolean): Null => ys.while(f)
+export val any = <T>(ys: T[], f: (T) => Boolean): Boolean => ys.some(f)
+export val all = <T>(ys: T[], f: (T) => Boolean): Boolean => ys.every(f)
+export val first = <T>(ys: T[], f: (T) => Boolean): T | Null => ys.find(f)
+export val spread = <T, U>(ys: T[], f: (T) => U[]): U[] => ys.flatMap(f)
+"#;
+    let body = r#"val add = (a: Int32, x: Int32): Int32 => a + x
+val xs = [1, 2, 3]
+print(fold(xs, 100, (a: Int32, x: Int32): Int32 => a + x))
+print(fold(xs, 100, add))
+print(fold(xs, 1.5, (a: Float64, x: Int32): Float64 => a + x))
+print(fold(xs, false, (a: Boolean, x: Int32): Boolean => a || x == 2))
+print(folds([1.5, 2.5], 10.0, (a: Float64, x: Float64): Float64 => a + x))
+print(folds(["a", "b"], 7, (a: Int32, x: String): Int32 => a + 1))
+print(mapped(xs, (x: Int32): Int32 => x * 2))
+print(mapped(xs, (x: Int32): String => "${x}"))
+print(kept(xs, (x: Int32): Boolean => x > 1))
+each(xs, (x: Int32): Null => print(x))
+until(xs, (x: Int32): Boolean =>
+  print(x)
+  return x < 2)
+print(any(xs, (x: Int32): Boolean => x == 3))
+print(all(xs, (x: Int32): Boolean => x > 1))
+print(first(xs, (x: Int32): Boolean => x > 1))
+print(spread(xs, (x: Int32): Int32[] => [x, x]))
+"#;
+    let want = vec![r#"106"#, r#"106"#, r#"7.5"#, r#"true"#, r#"14.0"#, r#"9"#, r#"[2, 4, 6]"#, r#"["1", "2", "3"]"#, r#"[2, 3]"#, r#"1"#, r#"2"#, r#"3"#, r#"1"#, r#"2"#, r#"true"#, r#"false"#, r#"2"#, r#"[1, 1, 2, 2, 3, 3]"#];
+    let imported = format!(
+        "import {{ print }} from \"std/io\"\nimport {{ fold, folds, mapped, kept, each, until, any, all, first, spread }} from \"./{{LIB}}\"\n{body}"
+    );
+    assert_eq!(run_asan_case_lib(&imported, Some(wraps), false, false), Some(want.iter().map(|s| s.to_string()).collect()), "imported");
+    if let Some(out) = run_asan_case_lib(&imported, Some(wraps), true, true) {
+        assert_eq!(out, want, "imported, under ASan");
+    }
+    let local = format!("import {{ print }} from \"std/io\"\n{}{body}", wraps.replace("export ", ""));
+    assert_eq!(run(&local), want, "local");
+}
+
+/// Sum types are held as bare nodes where other unions are boxes, so a generic wrapper around a combinator
+/// must cross that boundary both ways.
+const SUM_WRAPPERS: &str = r#"import { reduce, find } from "std/iter"
+export type Sum = { "k": "a", "v": Int32 } | { "k": "b" }
+export type Enum = { "k": "p" } | { "k": "q" }
+export type Tree = { "k": "leaf" } | { "k": "node", "l": Tree, "v": Int32 }
+export val fold = <T>(ys: Int32[], init: T, f: (T, Int32) => T): T => ys.reduce(init, f)
+export val first = <T>(ys: T[], p: (T) => Boolean): T | Null => ys.find(p)
+"#;
+
+const SUM_WRAPPERS_BODY: &str = r#"val two = [1, 2]
+val boom = (x: Int32): Int32 => if x == 9 then two[9] else x
+val grow = (a: Sum, x: Int32): Sum => { "k": "a", "v": boom(x) }
+val run = (ys: Int32[]): Null =>
+  val s: Sum = { "k": "b" }
+  val e: Enum = { "k": "p" }
+  val t: Tree = { "k": "leaf" }
+  val o: Sum | Null = null
+  val seven: Sum = { "k": "a", "v": 7 }
+  print("${fold(ys, s, grow)}")
+  print("${fold(ys, s, (a: Sum, x: Int32): Sum => { "k": "a", "v": boom(x) })}")
+  print("${fold(ys, seven, (a: Sum, x: Int32): Sum => a)}")
+  print("${fold(ys, e, (a: Enum, x: Int32): Enum => { "k": "q" })}")
+  print("${fold(ys, t, (a: Tree, x: Int32): Tree => { "k": "node", "l": a, "v": boom(x) })}")
+  print("${fold(ys, o, (a: Sum | Null, x: Int32): Sum | Null => { "k": "a", "v": boom(x) })}")
+  val xs: Sum[] = [{ "k": "b" }, { "k": "a", "v": ys.length() }]
+  print("${first(xs, (x: Sum): Boolean => x["k"] == "a")}")
+  val unused = first(xs, (x: Sum): Boolean => true)
+  print("${first(xs, (x: Sum): Boolean => false)}")
+run([])
+run([1, 2])
+val faulted = await(async(() => run([1, 9])))
+print(if faulted is Error then "faulted" else "no fault")
+"#;
+
+#[test]
+fn test_sum_type_results_of_combinators_in_generic_wrappers() {
+    let header = "import { print } from \"std/io\"\nimport { length } from \"std/array\"\nimport { async, await } from \"std/async\"\n";
+    let want: Vec<String> = [
+        r#"{"k": "b"}"#,
+        r#"{"k": "b"}"#,
+        r#"{"k": "a", "v": 7}"#,
+        r#"{"k": "p"}"#,
+        r#"{"k": "leaf"}"#,
+        "null",
+        r#"{"k": "a", "v": 0}"#,
+        "null",
+        r#"{"k": "a", "v": 2}"#,
+        r#"{"k": "a", "v": 2}"#,
+        r#"{"k": "a", "v": 7}"#,
+        r#"{"k": "q"}"#,
+        r#"{"k": "node", "l": {"k": "node", "l": {"k": "leaf"}, "v": 1}, "v": 2}"#,
+        r#"{"k": "a", "v": 2}"#,
+        r#"{"k": "a", "v": 2}"#,
+        "null",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let imported = format!(
+        "{header}import {{ Sum, Enum, Tree, fold, first }} from \"./{{LIB}}\"\n{SUM_WRAPPERS_BODY}"
+    );
+    let out = run_asan_case_lib(&imported, Some(SUM_WRAPPERS), false, false).unwrap();
+    assert_eq!(out[..want.len()], want[..], "imported");
+    assert_eq!(out.last().unwrap(), "faulted", "imported");
+    if let Some(checked) = run_asan_case_lib(&imported, Some(SUM_WRAPPERS), true, true) {
+        assert_eq!(checked, out, "imported, under ASan");
+    }
+    let local = format!("{header}{}{SUM_WRAPPERS_BODY}", SUM_WRAPPERS.replace("export ", ""));
+    assert_eq!(run_asan_case(&local, false, false), Some(out), "local");
 }
 
 const SHORT_CIRCUIT_AND_SLICING: &str = r#"import { print } from "std/io"
