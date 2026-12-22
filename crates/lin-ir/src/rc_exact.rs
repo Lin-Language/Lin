@@ -608,6 +608,10 @@ struct Cx<'a> {
     /// Boxes made by a `Box` conversion of an existing value: they alias that value's payload, so
     /// freeing the shell moves nothing to an unbox of it.
     shell_boxes: HashSet<Temp>,
+    /// For [`unwind_cleanup_sets`] only: the boxed-union merge results the function releases itself. The model does
+    /// not otherwise follow a merged box (see `apply_phis`), which would leave a loop-carried accumulator or the
+    /// value of an `if` out of the cleanup.
+    released_merges: HashSet<Temp>,
     /// Boxed unions the function `Retain`s directly: a retain on a box retains its payload, which an
     /// unbox alias of that box may then consume, so such an alias is not followed.
     retained_boxes: HashSet<Temp>,
@@ -739,6 +743,7 @@ fn verify_fn_with(
         view_mates,
         local_containers,
         cls: std::cell::RefCell::new(cls0),
+        released_merges: if unwind_out.is_some() { released_merges(func) } else { HashSet::new() },
         // Liveness with the phis removed: a phi operand is a use on its own edge, not in the merge
         // block, so counting it there makes every loop-carried incoming look live around the loop.
         live: {
@@ -905,6 +910,23 @@ fn verify_fn_with(
     cov.tracked_classes += classes_seen.intersection(&tracked).count();
 }
 
+/// The phi results some `Release` names.
+fn released_merges(func: &LinFunction) -> HashSet<Temp> {
+    let instructions = || func.blocks.iter().flat_map(|b| b.instructions.iter());
+    let released: HashSet<Temp> = instructions()
+        .filter_map(|i| match i {
+            Instruction::Release { val, .. } => Some(*val),
+            _ => None,
+        })
+        .collect();
+    instructions()
+        .filter_map(|i| match i {
+            Instruction::Phi { dst, .. } if released.contains(dst) => Some(*dst),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The state entering `succ` along the edge from `pred`: the `Phi`s at the top of `succ` take their
 /// incoming value for this edge.
 fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
@@ -925,7 +947,7 @@ fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
                     // A loop-carried value that comes back around as itself (`m = phi(m0, m)` over a map updated in
                     // place): the same value, so its count carries through the back edge unchanged.
                     let a = exit.get(&cx.rep(t)).copied();
-                    let merge_box = !counted_rc_ty(&ty_of(cx.func, *dst));
+                    let merge_box = !counted_rc_ty(&ty_of(cx.func, *dst)) && !cx.released_merges.contains(dst);
                     results.push((*dst, if merge_box { None } else { a }, None));
                 }
                 Some(t) => {
@@ -961,7 +983,9 @@ fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
                     // A merged boxed union is not followed through the merge: codegen forwards or clones
                     // the box per path (the lowerer then clones before returning), so the count of the
                     // merge box is not an IR fact. The incoming that was moved in is simply dropped.
-                    let merge_box = !counted_rc_ty(&ty_of(cx.func, *dst)) && !cx.scalar_boxes.contains(dst);
+                    let merge_box = !counted_rc_ty(&ty_of(cx.func, *dst))
+                        && !cx.scalar_boxes.contains(dst)
+                        && !cx.released_merges.contains(dst);
                     results.push((*dst, if merge_box { None } else { given }, if moved { Some(r) } else { None }));
                 }
                 None => results.push((*dst, None, None)),
