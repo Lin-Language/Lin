@@ -1450,6 +1450,10 @@ fn array_receiver_variant(
     let guarded = Type::packed_sealed_elem(&arg_elem).is_some();
     let TypedExpr::Function { params, .. } = &generic.func else { return None };
     let elem = Type::TypeVar(iterable_union_elem_tv(&params.first()?.ty)?);
+    // `concat` walks both operands in the runtime.
+    if params[1..].iter().any(|p| iterable_union_elem_tv(&p.ty).is_some()) {
+        return None;
+    }
     let list = Type::Array(Box::new(elem.clone()));
     let slot = match state.array_variants.get(&(gslot, guarded)) {
         Some(&slot) => slot,
