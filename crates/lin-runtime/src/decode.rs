@@ -232,7 +232,26 @@ unsafe fn validate(
                     return Err(format!("expected another element type at {}", path));
                 }
             }
-            for i in 0..len {
+            // Scalar elements are checked where they lie. A failure falls through to the walk below,
+            // which names the element.
+            let scalars_fit = !arr.is_null() && (*arr).elem_tag == 0xFF && is_scalar(desc, elem_off) && {
+                let slots = std::slice::from_raw_parts((*arr).data, len as usize);
+                let exact = number_tag(desc, elem_off);
+                let leaf = unwrap_node(desc, elem_off);
+                let ints = (desc.u8_at(leaf) == KIND_INT)
+                    .then(|| int_range(desc.u8_at(leaf + 1), desc.u8_at(leaf + 2) != 0));
+                let mut unused = String::new();
+                slots.iter().all(|slot| {
+                    Some(slot.tag) == exact
+                        || ints.is_some_and(|(lo, hi)| {
+                            is_numeric_tag(slot.tag)
+                                && !matches!(slot.tag, TAG_FLOAT32 | TAG_FLOAT64)
+                                && (lo..=hi).contains(&num_as_i128(slot.tag, slot.payload))
+                        })
+                        || validate(slot as *const _ as *const u8, desc, elem_off, &mut unused, cx).is_ok()
+                })
+            };
+            for i in 0..if scalars_fit { 0 } else { len } {
                 let elem = crate::array::lin_array_get_tagged(arr, i);
                 let base_len = path.len();
                 // Append the index directly into `path` (no throwaway String — this is the hot
@@ -444,6 +463,13 @@ unsafe fn packed_fits(desc: &Desc, node: usize, tag: u8) -> Option<bool> {
 }
 
 /// The element tag a list of the node at `node` is packed with, when it is a list of one number type.
+unsafe fn is_scalar(desc: &Desc, node: usize) -> bool {
+    matches!(
+        desc.u8_at(unwrap_node(desc, node)),
+        KIND_NULL | KIND_BOOL | KIND_INT | KIND_FLOAT | KIND_STRING | KIND_STRLIT
+    )
+}
+
 unsafe fn number_tag(desc: &Desc, node: usize) -> Option<u8> {
     match desc.u8_at(node) {
         KIND_CONV => number_tag(desc, desc.u32_at(node + 1) as usize),

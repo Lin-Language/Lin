@@ -25,7 +25,12 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// Record what `arr` is owed. A list another thread can read is left as it is, and not even its
+    /// count is touched.
     pub(crate) unsafe fn push(&mut self, arr: *mut LinArray, want: Want) {
+        if !can_repack(arr) {
+            return;
+        }
         crate::string::rc_inc!(arr as *mut u32);
         self.entries.push((arr, want));
     }
@@ -53,11 +58,6 @@ impl Plan {
                 Want::Keep => mark_kept(arr),
                 Want::Pack(tag) => {
                     if (*arr).elem_tag == 0xFF {
-                        if !can_repack(arr) {
-                            crate::fault::runtime_fault(
-                                "Runtime error: cannot narrow a list shared between threads to a number list; decode it with fromJson instead",
-                            );
-                        }
                         repack(arr, tag);
                     }
                 }
@@ -99,6 +99,20 @@ unsafe fn can_repack(_arr: *const LinArray) -> bool {
     true
 }
 
+/// Pack a list of nothing but `Float64` before it is shared between threads, while its storage can
+/// still change. No test can tell it from a list narrowed to `Float64[]`, and nothing can be stored
+/// into it afterwards.
+#[cfg(feature = "shared-rc")]
+pub(crate) unsafe fn pack_floats_before_sharing(arr: *mut LinArray) {
+    if (*arr).elem_tag != 0xFF || (*arr).len == 0 || is_kept(arr) {
+        return;
+    }
+    let slots = std::slice::from_raw_parts((*arr).data, (*arr).len as usize);
+    if slots.iter().all(|s| s.tag == TAG_FLOAT64) {
+        repack(arr, TAG_FLOAT64);
+    }
+}
+
 /// Replace the tagged slots of `arr` with a packed buffer of `tag`. Every element is a number that
 /// converts to `tag`.
 pub(crate) unsafe fn repack(arr: *mut LinArray, tag: u8) {
@@ -107,22 +121,25 @@ pub(crate) unsafe fn repack(arr: *mut LinArray, tag: u8) {
     let (esize, ealign) = crate::array::flat_elem_size_align(tag);
     let data = alloc(Layout::from_size_align_unchecked(esize * cap, ealign));
     let old = (*arr).data;
-    for i in 0..len {
-        let elem = &*old.add(i);
-        let (vtag, payload) = (elem.tag, elem.payload);
-        let int: i128 = crate::decode::num_as_i128(vtag, payload);
-        let float = || match vtag {
-            TAG_FLOAT32 | TAG_FLOAT64 => tagged_as_f64(vtag, payload),
-            _ => int as f64,
-        };
-        match tag {
-            TAG_INT8 | TAG_UINT8 => *data.add(i) = int as u8,
-            TAG_INT16 | TAG_UINT16 => *(data as *mut u16).add(i) = int as u16,
-            TAG_INT32 | TAG_UINT32 => *(data as *mut u32).add(i) = int as u32,
-            TAG_INT64 | TAG_UINT64 => *(data as *mut u64).add(i) = int as u64,
-            TAG_FLOAT32 => *(data as *mut f32).add(i) = float() as f32,
-            _ => *(data as *mut f64).add(i) = float(),
-        }
+    let slots = std::slice::from_raw_parts(old, len);
+    // Integer payloads are sign- or zero-extended to 64 bits, so truncating one is exact.
+    let int = |e: &LinArrayElem| match e.tag {
+        TAG_FLOAT32 | TAG_FLOAT64 => crate::decode::num_as_i128(e.tag, e.payload) as u64,
+        _ => e.payload,
+    };
+    let float = |e: &LinArrayElem| match e.tag {
+        TAG_FLOAT64 => f64::from_bits(e.payload),
+        TAG_FLOAT32 => tagged_as_f64(e.tag, e.payload),
+        TAG_UINT64 => e.payload as f64,
+        _ => e.payload as i64 as f64,
+    };
+    match tag {
+        TAG_INT8 | TAG_UINT8 => fill(data, slots, |e| int(e) as u8),
+        TAG_INT16 | TAG_UINT16 => fill(data as *mut u16, slots, |e| int(e) as u16),
+        TAG_INT32 | TAG_UINT32 => fill(data as *mut u32, slots, |e| int(e) as u32),
+        TAG_INT64 | TAG_UINT64 => fill(data as *mut u64, slots, int),
+        TAG_FLOAT32 => fill(data as *mut f32, slots, |e| float(e) as f32),
+        _ => fill(data as *mut f64, slots, float),
     }
     dealloc(
         old as *mut u8,
@@ -137,7 +154,15 @@ pub(crate) unsafe fn repack(arr: *mut LinArray, tag: u8) {
     (*arr).elem_drop = std::ptr::null();
 }
 
-/// Mark every list inside a module value that another thread reads: it may never be repacked.
+#[inline]
+unsafe fn fill<T>(data: *mut T, slots: &[LinArrayElem], value: impl Fn(&LinArrayElem) -> T) {
+    for (i, slot) in slots.iter().enumerate() {
+        data.add(i).write(value(slot));
+    }
+}
+
+/// Mark every list inside a module value that another thread reads: it may not be repacked once this
+/// returns.
 /// Called once the value is built, before any thread can reach it. The program may not mutate such
 /// a value (ADR-042), so nothing is added to it later.
 #[no_mangle]
@@ -180,6 +205,7 @@ unsafe fn mark_visible(tag: u8, payload: u64, depth: u32) {
                     return;
                 }
                 (*arr)._pad3[1] = 1;
+                pack_floats_before_sharing(arr);
             }
             if !matches!((*arr).elem_tag, 0xFF | 0xFE | 0xFD) {
                 return;
@@ -231,6 +257,36 @@ pub unsafe extern "C-unwind" fn lin_narrow_settle(matched: u8) {
 mod tests {
     use super::*;
     use crate::array::{lin_array_alloc, lin_array_push_tagged, lin_array_release};
+
+    /// ThreadSanitizer checks that threads testing one shared list write nothing to it.
+    #[cfg(feature = "shared-rc")]
+    #[test]
+    fn a_thread_shared_list_is_never_written_by_a_test() {
+        unsafe {
+            let arr = lin_array_alloc(4);
+            let tv = TaggedVal { tag: TAG_INT32, _pad: [0; 7], payload: 1 };
+            lin_array_push_tagged(arr, &tv as *const TaggedVal as *const u8);
+            lin_mark_thread_visible(arr as *mut u8, crate::transfer::CAP_ARRAY);
+            let shared = arr as usize;
+            let readers: Vec<_> = (0..4)
+                .map(|i| {
+                    std::thread::spawn(move || {
+                        let arr = shared as *mut LinArray;
+                        for _ in 0..100 {
+                            let mut plan = Plan::default();
+                            plan.push(arr, if i % 2 == 0 { Want::Pack(TAG_INT64) } else { Want::Keep });
+                            plan.commit();
+                        }
+                    })
+                })
+                .collect();
+            for reader in readers {
+                reader.join().unwrap();
+            }
+            assert_eq!(((*arr).elem_tag, is_kept(arr)), (0xFF, false));
+            lin_array_release(arr);
+        }
+    }
 
     #[test]
     fn repack_keeps_the_array_and_its_elements() {

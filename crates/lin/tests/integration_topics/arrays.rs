@@ -6099,16 +6099,218 @@ fn test_narrowing_packs_number_lists_in_place() {
 }
 
 #[test]
-fn test_narrowing_a_list_another_thread_reads_faults() {
-    let out = run(r#"
-import { print } from "std/io"
+fn test_narrowing_parsed_lists_across_shapes() {
+    let src = r#"import { print } from "std/io"
+import { readJson, writeFile } from "std/fs"
+import { push, sortBy, length } from "std/array"
+import { reduce, map, for } from "std/iter"
+writeFile("DIR/thread_probe_r.json", "[1.5, 2.5]")
+writeFile("DIR/thread_probe_g.json", "[[1, 2], [3, 4]]")
+writeFile("DIR/thread_probe_o.json", "{\"v\": [1.5, 2.5], \"n\": {\"a\": [1, 2]}}")
+writeFile("DIR/thread_probe_mix.json", "[1, 2.5]")
+type F = Float64[]
+type I = Int32[]
+type L = Int64[]
+type S = String[]
+type G = Int32[][]
+type GL = Int64[][]
+type R = { "v": Float64[], "n": { String: Int32[] } }
+val r = readJson("DIR/thread_probe_r.json")
+match r
+  is F =>
+    print("row ${r[1]} ${r.reduce(0.0, (a, x) => a + x)}")
+    r[0] = 9.0
+    push(r, 7.0)
+  else => print("no")
+print("after ${r}")
+val g = readJson("DIR/thread_probe_g.json")
+match g
+  is G =>
+    print("grid ${g[0][1]} ${g[1].map(x => x * 2)}")
+    g[0][0] = 50
+    push(g[1], 60)
+  else => print("no")
+print("after ${g} L=${g is GL} G=${g is G}")
+val o = readJson("DIR/thread_probe_o.json")
+match o
+  is R => print("rec ${o["v"][1]}")
+  else => print("no")
+val m = readJson("DIR/thread_probe_mix.json")
+print("mix F=${m is F} I=${m is I} ${m}")
+val t = (d: AnyVal): String => "I=${d is I} L=${d is L} F=${d is F} S=${d is S}"
+val li: Int32[] = [1, 2]
+print("${t(["a", "b"])} | ${t([1, 2.5])} | ${t(li)} | ${t([])}")
+val both = readJson("DIR/thread_probe_g.json")
+val asI = (d: AnyVal): Int32 => match d
+  is G => d[0][1]
+  else => -1
+val asL = (d: AnyVal): Int64 => match d
+  is GL => d[0][1]
+  else => -1i64
+print("two types ${asI(both)} ${asL(both)} ${asI(both)}")
+val e: AnyVal = []
+match e
+  is I => push(e, 5)
+  else => print("no")
+print("empty ${e} ${t(e)}")
+val part: AnyVal = [[1, 2], ["x"]]
+print("fail ${part is G} ${part}")
+val u = (b: [Int32, Int64] | Int64[]): String => match b
+  is L => "list ${b[0]}"
+  else => "tuple"
+print("${u([1, 5])}")
+"#
+    .replace("DIR", &workspace_root().join("target").display().to_string());
+    assert_eq!(run(&src), [
+        "row 2.5 4.0",
+        "after [9.0, 2.5, 7.0]",
+        "grid 2 [6, 8]",
+        "after [[50, 2], [3, 4, 60]] L=false G=true",
+        "rec 2.5",
+        "mix F=false I=false [1, 2.5]",
+        "I=false L=false F=false S=true | I=false L=false F=true S=false | I=true L=false F=false S=false | I=true L=false F=false S=false",
+        "two types 2 -1 2",
+        "empty [5] I=true L=false F=false S=false",
+        "fail false [[1, 2], [\"x\"]]",
+        "list 1",
+    ]);
+}
+
+const THREAD_SHARED_PRELUDE: &str = r#"import { print } from "std/io"
+import { readJson, writeFile } from "std/fs"
+import { push } from "std/array"
+import { reduce, map, for, range } from "std/iter"
+import { async, await, frozen } from "std/async"
+type F = Float64[]
+type G = Float64[][]
+type I = Int32[]
+type L = Int64[]
+val sum = (r: AnyVal | Error): Float64 => match r
+  is F => r.reduce(0.0, (a, x) => a + x)
+  else => -1.0
+"#;
+
+#[test]
+fn test_narrowing_a_list_shared_between_threads() {
+    let json = workspace_root().join("target/thread_shared_lists.json");
+    let read = format!("writeFile(\"{0}\", \"[1.5, 2.5]\")\nval row = readJson(\"{0}\")\n", json.display());
+    let cases: &[(&str, String, &[&str])] = &[
+        (
+            "read through a val inside the thread",
+            r#"val row: AnyVal = [1.5, 2.5]
+val total = (): Float64 =>
+  val r = row
+  return sum(r)
+print("${await(async(() => total()))}")
+"#
+            .into(),
+            &["4.0"],
+        ),
+        (
+            "passed to the thread's function",
+            "val row: AnyVal = [1.5, 2.5]\nprint(\"${await(async(() => sum(row)))}\")\n".into(),
+            &["4.0"],
+        ),
+        ("parsed", format!("{read}print(\"${{await(async(() => sum(row)))}}\")\n"), &["4.0"]),
+        (
+            "nested rows",
+            r#"val g: AnyVal = [[1.5, 2.5], [3.0, 4.0]]
+val total = (r: AnyVal): Float64 => match r
+  is G => r.reduce(0.0, (a, xs) => a + xs.reduce(0.0, (b, x) => b + x)) + r[1][0]
+  else => -1.0
+print("${await(async(() => total(g)))}")
+"#
+            .into(),
+            &["14.0"],
+        ),
+        (
+            "captured by the thread",
+            r#"val run = (): Float64 =>
+  val row: AnyVal = [1.5, 2.5]
+  val r = await(async(() => sum(row)))
+  return if r is Error then -2.0 else r
+print("${run()}")
+"#
+            .into(),
+            &["4.0"],
+        ),
+        (
+            "frozen",
+            "val row: AnyVal = frozen([1.5, 2.5])\nprint(\"${await(async(() => sum(row)))} ${sum(row)}\")\n".into(),
+            &["4.0 4.0"],
+        ),
+        (
+            "indexed and passed to a typed parameter",
+            r#"val weights: AnyVal = [1.5, 2.5]
+val first = (xs: Float64[]): Float64 => xs[1]
+val work = (): Float64 => match weights
+  is F => first(weights) + weights[0]
+  else => -1.0
+print("${await(async(work))}")
+"#
+            .into(),
+            &["4.0"],
+        ),
+        (
+            "frozen after parsing",
+            format!(
+                r#"{read}val held: AnyVal = frozen({{ "v": row }})
+type H = {{ "v": Float64[] }}
+val second = (): Float64 => if held is H then held["v"][1] else -1.0
+print("${{await(async(second))}} ${{second()}}")
+"#
+            ),
+            &["2.5 2.5"],
+        ),
+        (
+            "nested rows read by many threads",
+            r#"val cfg: AnyVal = [[1.5, 2.5], [3.0, 4.0]]
+val look = (i: Int32): Float64 => match cfg
+  is G => cfg[i % 2][1]
+  else => -1.0
+val jobs = range(0, 8).map(j => async(() => range(0, 2000).reduce(0.0, (a, i) => a + look(i))))
+jobs.for(p => print("${await(p)}"))
+print("${cfg}")
+"#
+            .into(),
+            &["6500.0", "6500.0", "6500.0", "6500.0", "6500.0", "6500.0", "6500.0", "6500.0", "[[1.5, 2.5], [3.0, 4.0]]"],
+        ),
+        (
+            // Whole numbers are not packed ahead of the threads: two widths can both test true.
+            "whole numbers",
+            r#"val ints: AnyVal = [1, 2]
+val both = (): String =>
+  val a = if ints is I then ints.reduce(0, (t, x) => t + x) else -1
+  val b = if ints is L then ints.reduce(0, (t, x) => t + 1) else -1
+  return "${a} ${b}"
+print(await(async(both)))
+"#
+            .into(),
+            &["3 2"],
+        ),
+    ];
+    for (name, case, expected) in cases {
+        assert_eq!(run(&format!("{THREAD_SHARED_PRELUDE}{case}")), *expected, "{name}");
+    }
+}
+
+#[test]
+fn test_narrowing_a_thread_shared_list_again_does_not_allocate() {
+    const SRC: &str = r#"
+import { range, reduce } from "std/iter"
 import { async, await } from "std/async"
-type Floats = Float64[]
-val shared: AnyVal = [1.5, 2.5]
-val task = (): Float64 => if shared is Floats then shared[1] else 0.0
-print("${await(async(task))}")
-"#);
-    assert!(out[0].contains("cannot narrow a list shared between threads"), "{out:?}");
+type G = Float64[][]
+val cfg: AnyVal = [[1.5, 2.5], [3.0, 4.0]]
+val look = (i: Int32): Float64 => match cfg
+  is G => cfg[i % 2][1]
+  else => -1.0
+await(async(() => range(0, 3000).reduce(0.0, (a, i) => a + look(i))))
+"#;
+    let few = leak_counts_with_leak_runtime_env(SRC, "shared_narrow_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&SRC.replace("range(0, 3000)", "range(0, 6000)"), "shared_narrow_b", &[]);
+    if let (Some((few_live, _)), Some((many_live, _))) = (few, many) {
+        assert_eq!(few_live, many_live, "live allocations grow with the number of narrowings");
+    }
 }
 
 #[test]
