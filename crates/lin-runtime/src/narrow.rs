@@ -142,7 +142,7 @@ pub(crate) unsafe fn repack(arr: *mut LinArray, tag: u8) {
 /// Called once the value is built, before any thread can reach it. The program may not mutate such
 /// a value (ADR-042), so nothing is added to it later.
 #[no_mangle]
-pub unsafe extern "C" fn lin_mark_thread_visible(ptr: *mut u8, kind: u8) {
+pub unsafe extern "C-unwind" fn lin_mark_thread_visible(ptr: *mut u8, kind: u8) {
     #[cfg(feature = "shared-rc")]
     {
         use crate::transfer::{CAP_ARRAY, CAP_OBJECT, CAP_SEALED, CAP_SUMNODE, CAP_TAGGED};

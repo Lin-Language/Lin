@@ -5743,6 +5743,50 @@ print("${isA(["a"], w)} ${isA([3], w)}")
 
 const NARROWED_LIST_CASES: &[(&str, &str, &[&str])] = &[
     (
+        "shapes",
+        r#"
+import { print } from "std/io"
+type F = Float64[]
+type Rows = Float64[][]
+type Deep = Int32[][][]
+type M = { String: Float64[] }
+type U = Float64[] | Null
+type L = { "v": Float64[] }[]
+type T = [Float64[], String]
+val at = (xs: Float64[]): Float64 => xs[1]
+val m: AnyVal = { "a": [1.5, 2.5] }
+if m is M then
+  val row = m["a"]
+  if row != null then print("map ${at(row)}")
+val d: AnyVal = [[[1, 2]]]
+if d is Deep then print("deep ${d[0][0][1] + 1}")
+val u: AnyVal = [1.5, 3.5]
+if u is U then print("union ${u}")
+val l: AnyVal = [{ "v": [1.5, 4.5] }]
+match l
+  is L => print("records ${at(l[0]["v"])}")
+  else => print("no")
+val t: AnyVal = [[1.5, 5.5], "x"]
+match t
+  is T => print("tuple ${at(t[0])}")
+  else => print("no")
+val o: AnyVal = { "v": [1.5, 6.5] }
+match o
+  is { "v": F } when at(o["v"]) > 100.0 => print("big")
+  is { "v": F } => print("object ${at(o["v"])}")
+  else => print("no")
+val isA = <T>(x: AnyVal, sample: T[][]): Float64 => if x is Rows then at(x[0]) else 0.0
+val sample: Float64[][] = [[0.0]]
+print("generic ${isA([[1.5, 7.5]], sample)}")
+val get = (x: AnyVal): Rows => if x is Rows then x else []
+print("return ${get([[1.5, 8.5]])[0][1]}")
+"#,
+        &[
+            "map 2.5", "deep 3", "union [1.5, 3.5]", "records 4.5", "tuple 5.5", "object 6.5", "generic 7.5",
+            "return 8.5",
+        ],
+    ),
+    (
         "rows",
         r#"
 import { print } from "std/io"
