@@ -945,6 +945,9 @@ unsafe fn seal_packed_slot_if_immortal(arr: *const LinArray, slot: *mut u8) {
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_push(arr: *mut LinArray, elem_ptr: *const u8, tag: u8) {
     if !arr.is_null() && (*arr)._pad3[2] != 0 {
+        // The element was handed over.
+        let tv = crate::tagged::TaggedVal { tag, _pad: [0; 7], payload: *(elem_ptr as *const u64) };
+        crate::tagged::release_tagged_payload_pub(&tv);
         crate::view::fault_read_only();
     }
     #[cfg(feature = "shared-rc")]
@@ -1044,6 +1047,9 @@ pub unsafe extern "C-unwind" fn lin_array_push(arr: *mut LinArray, elem_ptr: *co
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_push_tagged(arr: *mut LinArray, tagged: *const u8) {
     if !arr.is_null() && (*arr)._pad3[2] != 0 {
+        if !tagged.is_null() {
+            crate::tagged::release_tagged_payload_pub(&*(tagged as *const crate::tagged::TaggedVal));
+        }
         crate::view::fault_read_only();
     }
     #[cfg(feature = "shared-rc")]
@@ -1128,6 +1134,7 @@ pub unsafe extern "C-unwind" fn lin_array_push_tagged(arr: *mut LinArray, tagged
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_push_sumnode_owned(arr: *mut LinArray, node: *mut u8) {
     if !arr.is_null() && (*arr)._pad3[2] != 0 {
+        crate::sumnode::lin_sumnode_release_self(node);
         crate::view::fault_read_only();
     }
     if arr.is_null() || (*arr).elem_tag != 0xFF || (*arr).refcount >= crate::string::IMMORTAL_RC {
@@ -1516,9 +1523,6 @@ pub unsafe extern "C-unwind" fn lin_array_check_store(arr: *mut LinArray, idx: i
 /// The runtime decides, so the caller never has to guess from the static type whether the set moved.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64, tagged: *mut u8) {
-    if !arr.is_null() && (*arr)._pad3[2] != 0 {
-        crate::view::fault_read_only();
-    }
     // The caller handed over `tagged`; a fault from the check unwinds before anything consumes it.
     struct ReleaseOnUnwind(*mut u8);
     impl Drop for ReleaseOnUnwind {
@@ -1527,6 +1531,9 @@ pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64
         }
     }
     let guard = ReleaseOnUnwind(tagged);
+    if !arr.is_null() && (*arr)._pad3[2] != 0 {
+        crate::view::fault_read_only();
+    }
     check_flat_set_compatible(arr, idx, tagged as *const crate::tagged::TaggedVal);
     std::mem::forget(guard);
     let moved = if arr.is_null() {
@@ -1547,9 +1554,6 @@ pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64
 /// reference is released afterwards.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set_sumnode_owned(arr: *mut LinArray, idx: i64, node: *mut u8) {
-    if !arr.is_null() && (*arr)._pad3[2] != 0 {
-        crate::view::fault_read_only();
-    }
     struct ReleaseOnUnwind(*mut u8);
     impl Drop for ReleaseOnUnwind {
         fn drop(&mut self) {
@@ -1558,6 +1562,9 @@ pub unsafe extern "C-unwind" fn lin_array_set_sumnode_owned(arr: *mut LinArray, 
     }
     let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_SUMNODE, _pad: [0; 7], payload: node as u64 };
     let guard = ReleaseOnUnwind(node);
+    if !arr.is_null() && (*arr)._pad3[2] != 0 {
+        crate::view::fault_read_only();
+    }
     check_flat_set_compatible(arr, idx, &tv);
     lin_array_set(arr, idx, &tv);
     std::mem::forget(guard);

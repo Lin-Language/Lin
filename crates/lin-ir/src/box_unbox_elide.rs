@@ -430,7 +430,7 @@ mod tests {
             repr: vec![],
             coverage_origin: None,
             substr_fuse: std::collections::HashMap::new(),
-            getset_fuse: std::collections::HashSet::new(),
+            getset_fuse: Default::default(),
             rc_inserted: false,
             read_parent: std::collections::HashMap::new(),
             tco_exact_slots: Vec::new(),

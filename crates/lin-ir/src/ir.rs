@@ -806,14 +806,14 @@ pub struct LinFunction {
     /// (`lin_map_get_bytes` / `lin_map_set_bytes`) directly, eliminating the per-iteration alloc.
     /// Empty by default; the pass is a no-op when the pattern is absent.
     pub substr_fuse: HashMap<Temp, [Temp; 3]>,
-    /// Get-set fusion set (populated by `getset_map_fuse::run`). Contains the `dst` temp of an
-    /// `Index` on a flat-scalar `{ String: T }` or `{ Int: T }` global map whose key temp is written back by an
-    /// `IndexSet` on EVERY path before the function exits, with nothing else touching the map in
+    /// Get-set fusion set (populated by `getset_map_fuse::run`). Keyed by the `dst` temp of an
+    /// `Index` on a flat-scalar `{ String: T }` or `{ Int: T }` map whose key temp is written back by an
+    /// `IndexSet` on EVERY path before the function exits, with nothing else touching a map in
     /// between (see the pass header for the full contract). Codegen emits ONE find-or-insert probe
     /// (`lin_map_upsert_slot` / `_bytes` / `_int`) at the `Index` and writes the new value
     /// through the returned slot at each such `IndexSet`, falling back to the plain get/set when the
-    /// runtime declines the slot.
-    pub getset_fuse: std::collections::HashSet<Temp>,
+    /// runtime declines the slot. The value says whether the pair's window can fault.
+    pub getset_fuse: std::collections::HashMap<Temp, bool>,
     /// Set by `rc_insert` when it took at least one class of this function: its retains and releases
     /// are then placed by liveness (a parent can be released at its last use), and `rc_elide` must not
     /// pair a retain with a release across a release of another value.
@@ -950,6 +950,13 @@ impl LinModule {
 /// via this predicate (adding them would double-retain match scrutinees and leak the tree).
 pub fn is_concrete_rc_ty(ty: &Type) -> bool {
     lin_check::classify::classify(ty).is_concrete_rc()
+}
+
+/// Whether any module reads a value through `lin_view_as`.
+pub fn program_reads_views(modules: &[&LinModule]) -> bool {
+    modules.iter().flat_map(|m| &m.functions).flat_map(|f| &f.blocks).flat_map(|b| &b.instructions).any(|i| {
+        matches!(i, Instruction::CallIntrinsic { intrinsic: Intrinsic::FromJson { view: true, .. }, .. })
+    })
 }
 
 /// Whether the program really spawns an async boundary: some function reachable from the entry module's top level

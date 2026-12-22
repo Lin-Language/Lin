@@ -199,10 +199,80 @@ pub(crate) fn fault_read_only() -> ! {
     crate::fault::runtime_fault(READ_ONLY)
 }
 
-/// End the program on a write to a map `lin_view_as` made. The map setters cannot unwind, and are
-/// reached by too much of the runtime to make all of it able to.
-#[cold]
-pub(crate) fn exit_read_only() -> ! {
-    eprintln!("{READ_ONLY}");
-    std::process::exit(1)
+// The map writers of a program that can hold a copy. The ordinary writers cannot unwind and do not
+// look for one, so codegen calls these instead only in a program that reads a value through
+// `lin_view_as`.
+
+unsafe fn check_writable(map: *const LinMap) {
+    if !map.is_null() && (*map).read_only != 0 {
+        fault_read_only();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_map_set_checked(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
+    check_writable(map);
+    crate::map::lin_map_set(map, key, val);
+}
+
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_map_set_int_checked(map: *mut LinMap, key: i64, val: *const TaggedVal) {
+    check_writable(map);
+    crate::map::lin_map_set_int(map, key, val);
+}
+
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_map_set_bytes_checked(
+    map: *mut LinMap,
+    key_ptr: *const u8,
+    key_len: u32,
+    val: *const TaggedVal,
+) {
+    check_writable(map);
+    crate::map::lin_map_set_bytes(map, key_ptr, key_len, val);
+}
+
+// A null slot makes a fused read-then-write fall back to a checked set.
+
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_upsert_slot_checked(
+    map: *mut LinMap,
+    key: *mut LinString,
+    value_tag: u8,
+    is_new_out: *mut u8,
+) -> *mut u8 {
+    if !map.is_null() && (*map).read_only != 0 {
+        *is_new_out = 0;
+        return std::ptr::null_mut();
+    }
+    crate::map::lin_map_upsert_slot(map, key, value_tag, is_new_out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_upsert_slot_int_checked(
+    map: *mut LinMap,
+    key: i64,
+    value_tag: u8,
+    is_new_out: *mut u8,
+) -> *mut u8 {
+    if !map.is_null() && (*map).read_only != 0 {
+        *is_new_out = 0;
+        return std::ptr::null_mut();
+    }
+    crate::map::lin_map_upsert_slot_int(map, key, value_tag, is_new_out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_upsert_slot_bytes_checked(
+    map: *mut LinMap,
+    key_ptr: *const u8,
+    key_len: u32,
+    value_tag: u8,
+    is_new_out: *mut u8,
+) -> *mut u8 {
+    if !map.is_null() && (*map).read_only != 0 {
+        *is_new_out = 0;
+        return std::ptr::null_mut();
+    }
+    crate::map::lin_map_upsert_slot_bytes(map, key_ptr, key_len, value_tag, is_new_out)
 }

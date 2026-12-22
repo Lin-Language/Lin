@@ -1159,7 +1159,6 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
     if !map.is_null() && !val.is_null() && !key.is_null()
         && (*map).key_kind == KEY_KIND_STRING
         && !(*map).ctrl.is_null()
-        && (*map).read_only == 0
     {
         let tag = (*val).tag;
         let payload = (*val).payload;
@@ -1221,9 +1220,6 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
 
 #[inline(never)]
 unsafe fn lin_map_set_slow(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
-    if !map.is_null() && (*map).read_only != 0 {
-        crate::view::exit_read_only();
-    }
     if map.is_null() { return; }
     #[cfg(feature = "shared-rc")]
     store_into_immortal(map, val);
@@ -1289,9 +1285,6 @@ pub unsafe extern "C" fn lin_map_get(map: *const LinMap, key: *const LinString) 
 /// committed to that tag take the RC-free fast path described on `lin_map_set`.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const TaggedVal) {
-    if !map.is_null() && (*map).read_only != 0 {
-        crate::view::exit_read_only();
-    }
     if !map.is_null() && !val.is_null()
         && (*map).key_kind == KEY_KIND_INT
         && !(*map).ctrl.is_null()
@@ -1462,7 +1455,7 @@ pub unsafe extern "C" fn lin_map_get_tagged_key(map: *const LinMap, key: *const 
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set_tagged_key(map: *mut LinMap, key: *const TaggedVal, val: *const TaggedVal) {
     if !map.is_null() && (*map).read_only != 0 {
-        crate::view::exit_read_only();
+        crate::view::fault_read_only();
     }
     if map.is_null() { return; }
     // Re-committing the kind is only safe before any storage exists: the String / Int SwissTable
@@ -1557,9 +1550,6 @@ pub unsafe extern "C" fn lin_map_set_bytes(
     key_len: u32,
     val: *const TaggedVal,
 ) {
-    if !map.is_null() && (*map).read_only != 0 {
-        crate::view::exit_read_only();
-    }
     if map.is_null() { return; }
     #[cfg(feature = "shared-rc")]
     store_into_immortal(map, val);
@@ -2164,6 +2154,9 @@ pub unsafe extern "C-unwind" fn lin_map_eq(a: *const LinMap, b: *const LinMap) -
 /// Merge `src` into `dst` (object spread). Iterates in insertion order.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_merge(dst: *mut LinMap, src: *const LinMap) {
+    if !dst.is_null() && (*dst).read_only != 0 {
+        crate::view::fault_read_only();
+    }
     if src.is_null() || dst.is_null() { return; }
     let len = (*src).len as usize;
     if (*src).order.is_null() || len == 0 { return; }
