@@ -1,0 +1,48 @@
+// Micro: short-circuiting, slicing and flattening combinators over lists that arrive as parameters.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, for, some, every, find, filter, findMap, flatMap, flatten, take, drop, takeWhile, dropWhile, dedup, pairwise, sliding, intersperse, zipWith } from "std/iter"
+import { length, push, zip, findLast } from "std/array"
+
+type R = { "n": Int32 }
+
+val numbers = (xs: Int32[], r: Int32): Int32 =>
+  var total = 0
+  if xs.some(x => x == r) then total = total + 1
+  if xs.every(x => x != r) then total = total + 1
+  total = total + (xs.find(x => x == r) ?? 0) + (xs.findLast(x => x == r) ?? 0)
+  total = total + (xs.findMap(x => if x == r then x * 2 else null) ?? 0)
+  total = total + length(xs.flatMap(x => [x, x + r]))
+  total = total + length(xs.take(r)) + length(xs.drop(r))
+  total = total + length(xs.takeWhile(x => x < r)) + length(xs.dropWhile(x => x < r))
+  total = total + length(xs.dedup()) + length(xs.pairwise()) + length(xs.sliding(3))
+  total = total + length(xs.intersperse(r)) + length(xs.zipWith(xs, (a, b) => a + b)) + length(xs.zip(xs))
+  return total
+
+val strings = (ss: String[], want: String): Int32 =>
+  var total = 0
+  if ss.some(s => s == want) then total = total + 1
+  total = total + length(ss.filter(s => s != want)) + length(ss.map(s => s))
+  total = total + length(ss.takeWhile(s => s != want)) + length(ss.dedup())
+  return total
+
+val records = (rs: R[], r: Int32): Int32 =>
+  return length(rs.filter(x => x["n"] > r)) + length(rs.take(r)) + length(rs.flatMap(x => [x, x]))
+
+val nested = (ns: Int32[][]): Int32 =>
+  return length(ns.flatten())
+
+val run = (n: Int32, reps: Int32): Int64 =>
+  val xs: Int32[] = range(0, n).map(i => i)
+  val ss: String[] = xs.map(i => "k${i}")
+  val rs: R[] = xs.map((i): R => { "n": i })
+  val ns: Int32[][] = range(0, n / 8).map((i): Int32[] => [i, i, i, i, i, i, i, i])
+  var total: Int64 = 0i64
+  range(0, reps).for(r =>
+    total = total + numbers(xs, r % n) + strings(ss, "k1") + records(rs, r % n) + nested(ns)
+  )
+  return total
+
+print(toString(run(8, 100000)))
+print(toString(run(1000, 1000)))
+print(toString(run(100000, 10)))

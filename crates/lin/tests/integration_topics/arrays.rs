@@ -6568,3 +6568,125 @@ fn test_callback_narrowing_the_list_being_iterated() {
     let untouched = run(&format!("{NARROWED_DURING_ITERATION}print(fresh() is Narrow)\n"));
     assert_eq!(untouched, ["true"], "a row nothing has narrowed still passes at another width");
 }
+
+const SHORT_CIRCUIT_AND_SLICING: &str = r#"import { print } from "std/io"
+import { some, every, find, filter, findMap, takeWhile, dropWhile, take, drop, flatMap, dedup, pairwise, sliding, intersperse, range, map, for } from "std/iter"
+import { findLast, findIndex, push } from "std/array"
+type R = { "n": Int32 }
+val numbers = (xs: Int32[]): Null =>
+  print(xs.some((x, i) =>
+    print("some ${i}")
+    return x == 2
+  ))
+  print(xs.every(x => x < 3))
+  print(xs.find(x => x > 1))
+  print(xs.findLast(x => x < 3))
+  print(xs.findMap(x => if x > 1 then x * 10 else null))
+  print(xs.takeWhile(x => x < 3))
+  print(xs.dropWhile(x => x < 3))
+  print(xs.take(2))
+  print(xs.drop(2))
+  print(xs.dedup())
+  print(xs.pairwise())
+  print(xs.sliding(3))
+  print(xs.intersperse(0))
+val records = (rs: R[]): Null =>
+  val kept = rs.filter(r => r["n"] > 0).take(2).flatMap(r => [r, r])
+  kept[0]["n"] = 100
+  print(rs)
+numbers([1, 2, 2, 3])
+records([{ "n": 1 }, { "n": 2 }, { "n": 3 }])
+"#;
+
+#[test]
+fn test_short_circuit_and_slicing_combinators() {
+    assert_eq!(
+        run(SHORT_CIRCUIT_AND_SLICING),
+        [
+            "some 0",
+            "some 1",
+            "true",
+            "false",
+            "2",
+            "2",
+            "20",
+            "[1, 2, 2]",
+            "[3]",
+            "[1, 2]",
+            "[2, 3]",
+            "[1, 2, 3]",
+            "[[1, 2], [2, 2], [2, 3]]",
+            "[[1, 2, 2], [2, 2, 3]]",
+            "[1, 0, 2, 0, 2, 0, 3]",
+            r#"[{"n": 100}, {"n": 2}, {"n": 3}]"#,
+        ]
+    );
+}
+
+#[test]
+fn test_some_every_and_find_call_their_predicate_directly() {
+    let src = r#"import { print } from "std/io"
+import { some, every, find } from "std/iter"
+val probe = (xs: Int32[], t: Int32): Int32 =>
+  val a = xs.some(x => x == t)
+  val b = xs.every(x => x != t)
+  val c = xs.find(x => x == t)
+  return if a && !b && c != null then c else 0
+print(probe([1, 2, 3], 2))
+"#;
+    let body = ir_function(&build_ir(src), "probe");
+    assert!(!body.contains("@std_iter_"), "a combinator is still called:\n{body}");
+    assert_eq!(run(src), ["2"]);
+}
+
+#[test]
+fn test_flatmap_list_literal_appends_without_an_inner_list() {
+    let src = r#"import { print } from "std/io"
+import { flatMap } from "std/iter"
+import { push, length } from "std/array"
+val twice = (xs: Int32[]): Int32[] => xs.flatMap(x => [x, x + 1])
+val grown = (xs: Int32[]): Int32[] =>
+  xs.flatMap(x =>
+    if length(xs) < 4 then push(xs, x + 10)
+    return [x, length(xs)]
+  )
+print(twice([1, 5]))
+print(grown([1, 2]))
+"#;
+    let body = ir_function(&build_ir(src), "twice");
+    assert!(!body.contains("lin_flat_array_alloc_i32(i64 2)"), "an inner list is built:\n{body}");
+    assert_eq!(run(src), ["[1, 2, 5, 6]", "[1, 3, 2, 4]"]);
+}
+
+#[test]
+fn test_box_read_again_in_a_later_block_is_kept() {
+    let src = r#"import { print } from "std/io"
+import { for, range, map } from "std/iter"
+import { push } from "std/array"
+val double = (n: Int32): Int32 => n * 2
+val keep = (xs: Int32[]): Null =>
+  val result: AnyVal[] = []
+  xs.for((item: AnyVal) =>
+    val k = double(item)
+    if k > 1 then push(result, item)
+  )
+  print(result)
+val xs: Int32[] = range(0, 4).map(i => i)
+keep(xs)
+"#;
+    assert_eq!(run(src), ["[1, 2, 3]"]);
+}
+
+#[test]
+fn test_discarded_if_over_different_types_runs_its_branch() {
+    let src = r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { push } from "std/array"
+val out: String[] = []
+["a", "b", "c"].for(s =>
+  if s == "b" then "skip" else push(out, "${s}!")
+)
+print(out)
+"#;
+    assert_eq!(run_rc_strict(src), [r#"["a!", "c!"]"#]);
+}

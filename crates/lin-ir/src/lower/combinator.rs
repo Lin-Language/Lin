@@ -40,6 +40,17 @@ pub(crate) fn combinator_read_elem_ty(iterable: &TypedExpr, builder: &FuncBuilde
     if checked || is_provably_flat_producer(iterable, builder, ctx) { static_elem } else { Type::TypeVar(u32::MAX) }
 }
 
+/// The type to read a number list's elements at when `read_ty` says its storage is not proven: the
+/// element type itself, with each read of `list` testing the buffer's tag.
+fn checked_elem_ty(list: Temp, list_ty: &Type, read_ty: Type, builder: &mut FuncBuilder) -> Type {
+    let elem = iter_elem_type(list_ty);
+    if read_ty == elem || !matches!(list_ty, Type::Array(_)) || FlatElemKind::from_type(&elem).is_none() {
+        return read_ty;
+    }
+    builder.checked_read_temps.insert(list);
+    elem
+}
+
 /// Emit the LOOP-BOUND length for a combinator (`for`/`while`/`map`/`filter`/`reduce`) over
 /// `iterable` (already lowered to `iterable_temp`, typed `iterable_ty`).
 ///
@@ -364,15 +375,7 @@ pub(crate) fn inline_lambda_body(
     // purely defensive.
     let cells_before = builder.created_cells.len();
     let body_start_block = builder.current_block;
-    for (i, param) in params.iter().enumerate() {
-        if let Some((t, arg_ty)) = arg_temps.get(i) {
-            // Coerce the argument to the param's declared representation (e.g. unbox an AnyVal
-            // element into a concrete scalar param, or box a scalar into an AnyVal param). For the
-            // common monomorphic-scalar case the representations already match and this is a no-op.
-            let bound = coerce_arg_to_param_repr(*t, arg_ty, &param.ty, builder);
-            builder.slots.insert(param.slot, bound);
-        }
-    }
+    bind_inline_params(params, arg_temps, builder);
     begin_ret_exit(builder, body.ty());
     let raw = lower_expr(body, builder, ctx);
     let raw_ty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| body.ty());
@@ -395,6 +398,33 @@ pub(crate) fn inline_lambda_body(
         }
     }
     (raw, body_ty)
+}
+
+fn bind_inline_params(params: &[TypedParam], arg_temps: &[(Temp, Type)], builder: &mut FuncBuilder) {
+    for (param, (t, arg_ty)) in params.iter().zip(arg_temps) {
+        // Coerce the argument to the param's declared representation (e.g. unbox an AnyVal element
+        // into a concrete scalar param, or box a scalar into an AnyVal param).
+        let bound = coerce_arg_to_param_repr(*t, arg_ty, &param.ty, builder);
+        builder.slots.insert(param.slot, bound);
+    }
+}
+
+/// The elements of a callback body that is a list literal of plain values, so a `flatMap` can push
+/// them straight into its result instead of building the list.
+fn literal_list_elements(body: &TypedExpr) -> Option<&[TypedExpr]> {
+    fn returns(e: &mut TypedExpr) -> bool {
+        let mut found = matches!(e, TypedExpr::Return { .. });
+        lin_check::typed_ir::for_each_child_mut(e, &mut |c| found = found || returns(c));
+        found
+    }
+    let TypedExpr::MakeArray { elements, spreads, ty: Type::Array(elem), .. } = body else { return None };
+    let plain = |e: &TypedExpr| {
+        let ty = e.ty();
+        ty == **elem
+            || (ty.is_numeric() && elem.is_numeric())
+            || (is_union_ty(elem) && (ty.is_numeric() || matches!(ty, Type::Str | Type::Bool | Type::Null)))
+    };
+    (spreads.is_empty() && elements.iter().all(|e| plain(e) && !returns(&mut e.clone()))).then_some(elements.as_slice())
 }
 
 /// PATH-1 in-place packed iteration eligibility: true iff EVERY use of the element param `slot` in
@@ -687,7 +717,9 @@ pub(crate) fn push_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type,
             });
         }
         None => {
-            let boxed = box_to_json(val, val_ty, builder);
+            // A list of strings, lists or records takes the element as it is, with no box.
+            let unboxed = val_ty == elem_ty && (matches!(val_ty, Type::Str | Type::Array(_)) || is_sealed_scalar_repr(val_ty));
+            let boxed = if unboxed { val } else { box_to_json(val, val_ty, builder) };
             builder.emit(Instruction::CallIntrinsic {
                 dst: push_dst, intrinsic: Intrinsic::Push, args: vec![out, boxed], ret_ty: Type::Null,
             });
@@ -1735,6 +1767,7 @@ pub(crate) fn fm_process(
             // Read the inner element at the inner array's PROVABLE repr (a `[x, x*2]` literal is a flat
             // scalar buffer; anything else reads tagged — sound for both). Reclaim uses that same type.
             let inner_read_ty = combinator_read_elem_ty(body, builder, ctx);
+            let inner_read_ty = checked_elem_ty(inner, &inner_arr_ty, inner_read_ty, builder);
             let _ = inner_elem_ty; // the gate type; `inner_read_ty` is the read/reclaim repr.
             let rest = &stages[1..];
             let inner_pos = pos + 1;
@@ -1817,7 +1850,7 @@ pub(crate) fn emit_flatmap_fused_loop<T>(
     T: FnMut(Temp, Type, Temp, &mut FuncBuilder, &mut LowerCtx),
 {
     let counters = fm_alloc_counters(stages, terminal_param_count, builder);
-    let read_elem_ty = read_elem_ty.clone();
+    let read_elem_ty = checked_elem_ty(iterable, iterable_ty, read_elem_ty.clone(), builder);
     {
         let counters = &counters;
         let stages = &stages;
@@ -3418,7 +3451,10 @@ pub(crate) fn lower_flatmap_terminal(
     if !fuse_elem_repr_reclaimable(&iter_elem_type(&base.ty())) {
         return None;
     }
-    stages.push(FuseStage::FlatMap { params: fm_params, body: fm_body, inner_elem_ty });
+    let literal = literal_list_elements(&fm_body);
+    if literal.is_none() {
+        stages.push(FuseStage::FlatMap { params: fm_params.clone(), body: fm_body.clone(), inner_elem_ty });
+    }
     let base_ty = base.ty();
     let read_elem_ty = combinator_read_elem_ty(base, builder, ctx);
     let out_elem_ty = match result_type {
@@ -3429,10 +3465,19 @@ pub(crate) fn lower_flatmap_terminal(
     };
     let (out, flat) = alloc_output_array(&out_elem_ty, result_type, builder);
     let iterable = lower_expr(base, builder, ctx);
-    // The push terminal reads no output index → terminal_param_count = 1 (no counter cell allocated).
-    emit_flatmap_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, 1, builder, ctx,
-        |val, val_ty, _idx, b, _c| {
-            push_output(out, flat, &out_elem_ty, val, &val_ty, b);
+    // A push terminal reads no output index; a literal body does when it declares one.
+    let terminal_params = if literal.is_some() { fm_params.len() } else { 1 };
+    emit_flatmap_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, terminal_params, builder, ctx,
+        |val, val_ty, idx, b, c| {
+            let Some(elements) = literal else {
+                push_output(out, flat, &out_elem_ty, val, &val_ty, b);
+                return;
+            };
+            bind_inline_params(&fm_params, &[(val, val_ty), (idx, Type::Int32)], b);
+            let values: Vec<(Temp, Type)> = elements.iter().map(|e| (lower_expr(e, b, c), e.ty())).collect();
+            for (value, ty) in values {
+                push_output(out, flat, &out_elem_ty, value, &ty, b);
+            }
             // Reclaim the survivor: a no-op for a scalar / borrowed-heap (push_output self-balanced
             // those), a full release for a fresh +1 union/sealed box (the result took its own ref).
         });
