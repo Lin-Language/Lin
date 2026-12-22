@@ -1893,7 +1893,7 @@ mod tests {
             repr: Vec::new(),
             coverage_origin: None,
             substr_fuse: HashMap::new(),
-            getset_fuse: HashSet::new(),
+            getset_fuse: Default::default(),
             rc_inserted: false,
             read_parent: HashMap::new(),
             tco_exact_slots: Vec::new(),

@@ -2445,3 +2445,303 @@ print(s["k"])
 "#;
     assert_eq!(run(src), vec!["1", "5", "null"]);
 }
+
+/// Whether the function `name` of `ir` reads and writes a map entry through one `lin_map_upsert_slot*` probe.
+fn upserts(ir: &str, name: &str) -> bool {
+    ir_function(ir, name).contains("@lin_map_upsert_slot")
+}
+
+const UPSERT_IN_FUNCTIONS: &str = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+
+val keys: String[] = ["a", "b", "c", "d"]
+
+val param = (m: { String: Int64 }): Null =>
+  range(0, 1000).for(i =>
+    val k = keys[i % 4]
+    val c = m[k]
+    m[k] = if c == null then 1i64 else c + 1i64
+  )
+
+val local = (): Null =>
+  val m: { String: Int64 } = {}
+  range(0, 1001).for(i =>
+    val k = keys[i % 4]
+    val c = m[k]
+    m[k] = if c == null then 1i64 else c + 1i64
+  )
+  print(m)
+
+val matched = (m: { String: Int64 }): Null =>
+  range(0, 7).for(i =>
+    val k = keys[i % 4]
+    val c = m[k]
+    match c
+      is Int64 => m[k] = c + 1i64
+      else => m[k] = 1i64
+  )
+
+val coalesced = (m: { String: Int64 }, k: String): Null =>
+  m[k] = (m[k] ?? 0i64) + 1i64
+
+val intKeys = (m: { Int32: Int64 }): Null =>
+  range(0, 1000).for(i =>
+    val k = i % 7
+    val c = m[k]
+    m[k] = if c == null then 1i64 else c + 1i64
+  )
+
+val bump = (m: { Int32: Int64 }, k: Int32): Null =>
+  val c = m[k]
+  m[k] = if c == null then 1i64 else c + 1i64
+
+val floats = (m: { String: Float64 }, k: String): Null =>
+  m[k] = (m[k] ?? 0.5) + 1.0
+
+val each = (n: Int32, f: (Int32) => Null): Null =>
+  if n > 0 then
+    f(n)
+    each(n - 1, f)
+
+val captured = (): Null =>
+  val m: { String: Int64 } = {}
+  val k = "x"
+  each(10, i =>
+    val c = m[k]
+    m[k] = if c == null then 1i64 else c + 1i64
+  )
+  print(m)
+
+val capturedVar = (): Null =>
+  var m: { String: Int64 } = {}
+  val k = "x"
+  each(5, i =>
+    val c = m[k]
+    m[k] = if c == null then 1i64 else c + 1i64
+  )
+  print(m)
+  m = {}
+  print(m)
+
+val a: { String: Int64 } = { "c": 10i64 }
+param(a)
+print(a)
+local()
+val b: { String: Int64 } = { "a": 100i64 }
+matched(b)
+print(b)
+val d: { String: Int64 } = {}
+coalesced(d, "z")
+coalesced(d, "z")
+print(d)
+val e: { Int32: Int64 } = { 3: 5i64 }
+intKeys(e)
+print(e)
+bump(e, 3)
+bump(e, 99)
+print("${e[3]} ${e[99]}")
+val f: { String: Float64 } = {}
+floats(f, "q")
+floats(f, "q")
+print(f)
+captured()
+capturedVar()
+"#;
+
+#[test]
+fn test_map_upsert_fires_inside_functions() {
+    assert_eq!(
+        run(UPSERT_IN_FUNCTIONS),
+        vec![
+            r#"{"c": 260, "a": 250, "b": 250, "d": 250}"#,
+            r#"{"a": 251, "b": 250, "c": 250, "d": 250}"#,
+            r#"{"a": 102, "b": 2, "c": 2, "d": 1}"#,
+            r#"{"z": 2}"#,
+            r#"{"3": 148, "0": 143, "1": 143, "2": 143, "4": 143, "5": 143, "6": 142}"#,
+            "149 1",
+            r#"{"q": 2.5}"#,
+            r#"{"x": 10}"#,
+            r#"{"x": 5}"#,
+            "{}",
+        ]
+    );
+    let ir = build_ir(UPSERT_IN_FUNCTIONS);
+    for name in ["param", "local", "matched", "coalesced", "intKeys", "bump", "floats"] {
+        assert!(upserts(&ir, name), "{name} does two probes");
+    }
+    // The two closures of `captured` / `capturedVar` are lifted functions.
+    assert_eq!(ir.matches("call ptr @lin_map_upsert_slot").count(), 9, "a captured map does two probes");
+}
+
+const UPSERT_REFUSED: &str = r#"import { print } from "std/io"
+
+val aliasRead = (m: { String: Int64 }, other: { String: Int64 }, k: String): Null =>
+  val c = m[k]
+  m[k] = (other[k] ?? 100i64) + 1i64
+
+val aliasWrite = (m: { String: Int64 }, other: { String: Int64 }, k: String): Null =>
+  val c = m[k]
+  other["grow"] = 1i64
+  m[k] = if c == null then 1i64 else c + 1i64
+
+val aliasEquals = (m: { String: Int64 }, other: { String: Int64 }, k: String): Null =>
+  val empty: { String: Int64 } = {}
+  val c = m[k]
+  m[k] = if other == empty then 1i64 else 2i64
+
+val grow = (m: { String: Int64 }): Int64 =>
+  m["g1"] = 1i64
+  m["g2"] = 1i64
+  return 1i64
+
+val callInWindow = (m: { String: Int64 }, k: String): Null =>
+  val c = m[k]
+  val step = grow(m)
+  m[k] = if c == null then step else c + step
+
+val oneArm = (m: { String: Int64 }, k: String, write: Boolean): Null =>
+  val c = m[k]
+  if c == null && write then m[k] = 1i64
+
+val secondRead = (m: { String: Int64 }, k: String): Null =>
+  val c = m[k]
+  m[k] = if c == null then (m[k] ?? 100i64) + 1i64 else 2i64
+
+val nested = (m: { String: { String: Int64 } }, k: String): Null =>
+  val inner = m[k]
+  if inner == null then m[k] = { "n": 1i64 }
+
+val reassigned = (k: String): Null =>
+  var m: { String: Int64 } = {}
+  val first = m
+  val c = m[k]
+  m = {}
+  m[k] = if c == null then 1i64 else c + 1i64
+  print("${first} ${m}")
+
+val a: { String: Int64 } = {}
+aliasRead(a, a, "k")
+print(a)
+aliasWrite(a, a, "w")
+print(a)
+val b: { String: Int64 } = {}
+aliasEquals(b, b, "k")
+print(b)
+val d: { String: Int64 } = {}
+callInWindow(d, "k")
+print(d)
+val e: { String: Int64 } = {}
+oneArm(e, "no", false)
+oneArm(e, "yes", true)
+print(e)
+val f: { String: Int64 } = {}
+secondRead(f, "k")
+print(f)
+val g: { String: { String: Int64 } } = {}
+nested(g, "k")
+print(g)
+reassigned("k")
+"#;
+
+#[test]
+fn test_map_upsert_is_refused_where_the_map_is_reachable_in_the_window() {
+    assert_eq!(
+        run(UPSERT_REFUSED),
+        vec![
+            r#"{"k": 101}"#,
+            r#"{"k": 101, "grow": 1, "w": 1}"#,
+            r#"{"k": 1}"#,
+            r#"{"g1": 1, "g2": 1, "k": 1}"#,
+            r#"{"yes": 1}"#,
+            r#"{"k": 101}"#,
+            r#"{"k": {"n": 1}}"#,
+            r#"{} {"k": 1}"#,
+        ]
+    );
+    let ir = build_ir(UPSERT_REFUSED);
+    for name in ["aliasRead", "aliasWrite", "aliasEquals", "callInWindow", "oneArm", "secondRead", "nested", "reassigned"] {
+        assert!(!upserts(&ir, name), "{name} must not hold a slot across its window");
+    }
+}
+
+#[test]
+fn test_map_upsert_on_a_global_does_not_see_its_own_entry_through_an_alias() {
+    let output = run(r#"import { print } from "std/io"
+
+val m: { String: Int64 } = {}
+val none: { String: Int64 } = {}
+
+val viaAlias = (other: { String: Int64 }, k: String): Null =>
+  val c = m[k]
+  m[k] = (other[k] ?? 100i64) + 1i64
+
+val viaEquals = (other: { String: Int64 }, k: String): Null =>
+  val c = m[k]
+  m[k] = if other == none then 1i64 else 2i64
+
+viaEquals(m, "a")
+viaAlias(m, "b")
+print(m)
+"#);
+    assert_eq!(output, vec![r#"{"a": 1, "b": 101}"#]);
+}
+
+/// A fault caught by a test body abandons the write of a read-modify-write: a key that was absent must
+/// stay absent, and a present one keep its value.
+#[test]
+fn test_map_upsert_leaves_no_entry_when_the_window_faults_inside_a_boundary() {
+    let fixture = write_test_fixture(
+        r#"import { print } from "std/io"
+import { test, suite, run } from "std/test"
+
+val counts: { String: Int64 } = {}
+val byParam: { String: Int64 } = {}
+val byIndex: { Int32: Int64 } = { 1: 7i64 }
+val zeros: Int64[] = [0i64]
+
+val global = (k: String): Null =>
+  val c = counts[k]
+  counts[k] = if c == null then 10i64 / zeros[0] else c + 1i64
+
+val param = (m: { String: Int64 }, k: String): Null =>
+  val c = m[k]
+  m[k] = (c ?? 0i64) + 10i64 / zeros[0]
+
+val index = (m: { Int32: Int64 }, k: Int32): Null =>
+  val c = m[k]
+  m[k] = (c ?? 0i64) + zeros[5]
+
+run(suite("faults", [
+  test("global", () =>
+    global("a")
+    return []
+  ),
+  test("param", () =>
+    param(byParam, "a")
+    return []
+  ),
+  test("index absent", () =>
+    index(byIndex, 2)
+    return []
+  ),
+  test("index present", () =>
+    index(byIndex, 1)
+    return []
+  ),
+  test("observes", () =>
+    print("${counts} ${byParam} ${byIndex}")
+    return []
+  )
+]))
+"#,
+    );
+    let out = lin_cmd()
+        .args(["test", fixture.to_str().unwrap()])
+        .current_dir(workspace_root())
+        .output()
+        .expect("failed to invoke lin test");
+    let _ = fs::remove_file(&fixture);
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("4 failed, 1 passed"), "{text}");
+    assert!(text.contains(r#"{} {} {"1": 7}"#), "{text}");
+}
