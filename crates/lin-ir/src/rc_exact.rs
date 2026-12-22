@@ -34,7 +34,8 @@
 //!
 //! Gate: `LIN_VERIFY_RC=exact` reports and fails the build; `exact-report` only reports.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use lin_check::types::Type;
 
@@ -175,6 +176,8 @@ pub struct UnwindRelease {
     /// only if the fault comes before the instruction has consumed it, which codegen arranges for the checks that
     /// precede the store; after that point the consumer owns it.
     pub before_consume: bool,
+    /// `temp` is a `LinStrBuf*`, a raw handle with no reference count: the cleanup frees it.
+    pub strbuf: bool,
 }
 
 /// For every instruction that may fault, the references its function still holds when the instruction unwinds: the
@@ -206,8 +209,74 @@ fn unwind_cleanup_sets_capped(module: &LinModule, cap: Option<usize>) -> HashMap
             at.extend(v);
             at.sort_by_key(|r| r.temp.0);
         }
+        for ((b, i), temps) in live_strbufs(func) {
+            all.entry((func.id, b, i)).or_default().extend(temps.into_iter().map(|temp| UnwindRelease {
+                temp, ty: Type::Null, count: 1, shell: false, cell: None, before_consume: false, strbuf: true,
+            }));
+        }
     }
     all
+}
+
+/// The string buffers open at each instruction that may fault: made by `lin_strbuf_new` and not yet taken by
+/// `lin_strbuf_finish`. The lowerer keeps one open while it runs a callback (`map(...).join`), and no value owns it.
+fn live_strbufs(func: &LinFunction) -> Vec<((BlockId, usize), Vec<Temp>)> {
+    let step = |i: &Instruction, open: &mut BTreeSet<u32>| {
+        if let Instruction::Call { dst, callee: CallTarget::Named(n), args, .. } = i {
+            if n == "lin_strbuf_new" {
+                open.insert(dst.0);
+            } else if n == "lin_strbuf_finish" {
+                if let Some(buf) = args.first() {
+                    open.remove(&buf.0);
+                }
+            }
+        }
+    };
+    let makes_one = func.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+        matches!(i, Instruction::Call { callee: CallTarget::Named(n), .. } if n == "lin_strbuf_new")
+    });
+    if !makes_one {
+        return Vec::new();
+    }
+    let mut entry: HashMap<BlockId, BTreeSet<u32>> = HashMap::new();
+    let mut work: Vec<BlockId> = func.blocks.first().map(|b| b.id).into_iter().collect();
+    for id in &work {
+        entry.insert(*id, BTreeSet::new());
+    }
+    while let Some(id) = work.pop() {
+        let Some(block) = func.blocks.iter().find(|b| b.id == id) else { continue };
+        let mut open = entry[&id].clone();
+        for i in &block.instructions {
+            step(i, &mut open);
+        }
+        for succ in successors(&block.terminator) {
+            let changed = match entry.entry(succ) {
+                Entry::Vacant(e) => {
+                    e.insert(open.clone());
+                    true
+                }
+                Entry::Occupied(mut e) => {
+                    let before = e.get().len();
+                    e.get_mut().extend(open.iter().copied());
+                    e.get().len() != before
+                }
+            };
+            if changed {
+                work.push(succ);
+            }
+        }
+    }
+    let mut at = Vec::new();
+    for block in &func.blocks {
+        let Some(mut open) = entry.get(&block.id).cloned() else { continue };
+        for (idx, i) in block.instructions.iter().enumerate() {
+            if !open.is_empty() && !never_faults(i) {
+                at.push(((block.id, idx), open.iter().map(|t| Temp(*t)).collect()));
+            }
+            step(i, &mut open);
+        }
+    }
+    at
 }
 
 /// An instruction that never reaches a runtime call that can unwind.
@@ -340,7 +409,7 @@ fn record_unwind(cx: &Cx, block: &BasicBlock, k: usize, nphi: usize, pre: &[(Tem
             };
             if let (Some(n), Some(after)) = (before, after) {
                 if after < n {
-                    consumed_by_store.push(UnwindRelease { temp: *value, ty: ty_of(func, *value), count: (n - after) as u32, shell: false, cell: None, before_consume: true });
+                    consumed_by_store.push(UnwindRelease { temp: *value, ty: ty_of(func, *value), count: (n - after) as u32, shell: false, cell: None, before_consume: true, strbuf: false });
                 }
             }
         }
@@ -376,11 +445,11 @@ fn record_unwind(cx: &Cx, block: &BasicBlock, k: usize, nphi: usize, pre: &[(Tem
         }
         let pick = live.iter().copied().find(|t| facts.released.contains(t)).or_else(|| live.first().copied());
         if let Some(t) = pick {
-            out.push(UnwindRelease { temp: t, ty: ty_of(func, t), count: n as u32, shell, cell: None, before_consume: false });
+            out.push(UnwindRelease { temp: t, ty: ty_of(func, t), count: n as u32, shell, cell: None, before_consume: false, strbuf: false });
         }
     }
     for (c, ty, stack) in open_cells {
-        out.push(UnwindRelease { temp: c, ty, count: 1, shell: false, cell: Some(stack), before_consume: false });
+        out.push(UnwindRelease { temp: c, ty, count: 1, shell: false, cell: Some(stack), before_consume: false, strbuf: false });
     }
     out.extend(consumed_by_store);
     if !out.is_empty() {

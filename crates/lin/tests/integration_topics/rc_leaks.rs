@@ -11427,3 +11427,31 @@ fn test_sum_values_to_and_from_a_function_value_are_converted_and_released() {
     }
     assert_no_per_call_leak_with_slack(src, "fnvalue_sum");
 }
+
+#[test]
+fn test_async_fault_in_map_join_frees_the_string_builder() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { map, range, for } from "std/iter"
+import { join } from "std/string"
+import { async, await } from "std/async"
+
+val boom = (n: Int32): Int32 =>
+  val two = [1, 2]
+  return two[n]
+val calls = (xs: Int32[]): Null => print(xs.map(x => "j${x + boom(x)}").join(";"))
+val nested = (xs: Int32[]): Null =>
+  print(xs.map(x => xs.map(y => if boom(y) > 0 then "a" else "b").join(",")).join(";"))
+range(0, {N}).for(i =>
+  val a = await(async(() => calls([1, 2, 3])))
+  val b = await(async(() => nested([1, 2, 3])))
+  return if !(a is Error) || !(b is Error) then print("no fault")
+)
+print("done")
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "async_fault_map_join",
+    );
+}
