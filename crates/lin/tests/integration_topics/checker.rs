@@ -3793,3 +3793,39 @@ print(if changing is Floats then "a" else "b")
     assert!(ok, "{out}");
     assert!(!out.contains("Warning"), "{out}");
 }
+
+// An `AnyVal` is not taken as a type holding a list that would be read without being converted (#1064).
+#[test]
+fn test_anyval_is_refused_where_a_list_in_the_type_would_not_be_converted() {
+    let prelude = "import { print } from \"std/io\"\ntype P = { \"n\": Int32 }\ntype Q = { \"xs\": Int64[] }\ntype Rows = Int32[][]\nval a: AnyVal = [[1, 2]]\n";
+    for target in [
+        "Int32[][]",
+        "Float64[][]",
+        "P[][]",
+        "Int64[] | Null",
+        "UInt8[] | Null",
+        "Boolean | Int64[]",
+        "Int32[][] | Null",
+        "Q | Null",
+        "Q[]",
+        "[Int64[], String]",
+        "{ String: Int32 }[]",
+    ] {
+        for use_of_it in [
+            format!("val f = (g: {target}): Int32 => 1\nprint(\"${{f(a)}}\")\n"),
+            format!("val g: {target} = a\n"),
+            format!("val f = (): {target} => a\n"),
+            format!("val gs: ({target})[] = [a]\n"),
+        ] {
+            let (ok, msg) = check_source(&format!("{prelude}{use_of_it}"));
+            assert!(!ok, "{target} accepted an AnyVal: {use_of_it}");
+            assert!(msg.contains("AnyVal") && msg.contains("fromJson"), "{use_of_it}: {msg}");
+        }
+    }
+    for target in ["Int32[]", "Float64[]", "P[]", "String[]", "String[][]", "String[] | Null", "P[] | Null", "[Int32, Int32]", "AnyVal[][]"] {
+        let (ok, msg) = check_source(&format!("{prelude}val f = (g: {target}): Int32 => 1\nprint(\"${{f(a)}}\")\n"));
+        assert!(ok || !msg.contains("misread"), "{target} refused an AnyVal: {msg}");
+    }
+    let narrowed = format!("{prelude}val f = (g: Int32[][]): Int32 => g[0][1]\nval g = (x: AnyVal): Null =>\n  match x\n    is Rows => print(\"${{f(x)}}\")\n    else => print(\"no\")\ng(a)\nmatch a\n  is Rows => print(\"${{f(a)}}\")\n  else => print(\"no\")\n");
+    assert_eq!(run(&narrowed), vec!["2", "2"]);
+}

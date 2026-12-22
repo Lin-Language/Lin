@@ -1378,6 +1378,8 @@ A nested write whose intermediate is a stored **array** (`m[k][i] = v` over `{ K
 
 An `AnyVal` value is **not** implicitly convertible to a concrete structured object type (an object with a required, non-nullable field). Binding or passing an `AnyVal` value where such a type is expected is a compile-time error; convert it explicitly with `fromJson` (validated decode, `std/json`) or narrow it with `is`/`has` (runtime tag checks). `AnyVal → AnyVal` and `AnyVal` flowing into scalars/handles/buffers/open objects remain permissive. See ADR-009, and ADR-028.
 
+Nor is it convertible to a type holding a list that would be read without being converted. A list of numbers or records is read as a packed buffer, while the same list behind `AnyVal` may hold tagged values or numbers of another width. Passing an `AnyVal` to a plain `T[]` converts a copy of that one list, so `Int32[]`, `Float64[]` and `User[]` are accepted. It is a compile-time error where a list sits anywhere else: inside another list (`Int32[][]`), as a number list in a union (`Int64[] | Null`), or as a number or record list in a tuple element or a record field. A list of maps counts in the same way. `String[] | Null` and `User[] | Null` are accepted. Decode with `T.fromJson(v)`, or narrow with `is T` or `match`, naming the type with `type T = ...`.
+
 ## 8. Operators
 
 ### 8.1 Operator List
@@ -2467,7 +2469,8 @@ map(f)                    U[]                     Stream<U>            (lazy ada
 filter(p)                 T[]                     Stream<T>            (lazy adapter)
 take(n) / drop(n)         T[]                     Stream<T>            (lazy adapter)
 flatMap / take|dropWhile  ...[]                   Stream<...>          (lazy adapter)
-flatten / concat          AnyVal[]                  Stream               (lazy adapter)
+flatten                   AnyVal[]                  Stream               (lazy adapter)
+concat                    T[] or AnyVal[]           Stream               (lazy adapter)
 for(f)                    Null                    Null | Error         (terminal)
 while(p)                  Null                    Null | Error         (terminal)
 reduce(init, f)           U                       U | Error            (terminal)
