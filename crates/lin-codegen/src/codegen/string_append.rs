@@ -75,6 +75,78 @@ fn members_of(func: &lir::LinFunction, first: lir::Temp, source: &HashMap<lir::T
     members
 }
 
+/// What happens to the first part and the `result` straight after a build: how many references to
+/// `members` are released, and the variable the result is stored into. A store may be behind the
+/// joins of an `if` or `match` whose value the build is.
+fn follow<'a>(
+    func: &'a lir::LinFunction,
+    mut block: &'a lir::BasicBlock,
+    mut at: usize,
+    mut result: lir::Temp,
+    members: &[lir::Temp],
+) -> (u32, Option<Slot>) {
+    let mut releases = 0u32;
+    let mut visited = HashSet::from([block.id]);
+    loop {
+        while let Some(next) = block.instructions.get(at) {
+            let store = match next {
+                Instruction::Release { val, .. } => {
+                    releases += members.contains(val) as u32;
+                    None
+                }
+                Instruction::FreeBoxShell { val } if !members.contains(val) => None,
+                Instruction::Retain { val, .. } if *val == result => None,
+                Instruction::DebugDeclare { .. } => None,
+                Instruction::CellSet { cell, value, ty: Type::Str } if *value == result => Some(Slot::Cell(*cell)),
+                Instruction::GlobalValSet { slot, value, ty: Type::Str, immutable: false } if *value == result => {
+                    Some(Slot::Global(*slot))
+                }
+                Instruction::FieldSet { object, field, value, val_ty: Type::Str, .. } if *value == result => {
+                    Some(Slot::Field { object: *object, field: field.clone() })
+                }
+                // A tail call's other arguments are computed between the build and the call.
+                _ => break,
+            };
+            at += 1;
+            if store.is_some() {
+                // The first part may be released only after the store.
+                while let Some(Instruction::Release { val, .. }) = block.instructions.get(at) {
+                    releases += members.contains(val) as u32;
+                    at += 1;
+                }
+                return (releases, store);
+            }
+        }
+        match &block.terminator {
+            Terminator::Jump(target) if at == block.instructions.len() && visited.insert(*target) => {
+                let Some(next) = func.blocks.iter().find(|b| b.id == *target) else { break };
+                let from = block.id;
+                at = 0;
+                let mut joined = None;
+                while let Some(Instruction::Phi { dst, incomings, .. }) = next.instructions.get(at) {
+                    if incomings.contains(&(result, from)) {
+                        joined = Some(*dst);
+                    }
+                    at += 1;
+                }
+                let Some(joined) = joined else { break };
+                result = joined;
+                block = next;
+            }
+            Terminator::TailCall { args, .. } => {
+                let slot = args
+                    .iter()
+                    .position(|a| *a == result)
+                    .filter(|i| func.tco_exact_slots.contains(i))
+                    .map(Slot::TailParam);
+                return (releases, slot);
+            }
+            _ => break,
+        }
+    }
+    (releases, None)
+}
+
 /// The builds of `func` that may append in place, keyed by their result. `scalar_parts` are the temps
 /// that never become strings (`interp_scalar_parts`).
 pub(crate) fn plans(func: &lir::LinFunction, scalar_parts: &HashMap<lir::Temp, lir::Temp>) -> HashMap<lir::Temp, Plan> {
@@ -101,46 +173,14 @@ pub(crate) fn plans(func: &lir::LinFunction, scalar_parts: &HashMap<lir::Temp, l
             if func.blocks.iter().flat_map(|b| &b.instructions).any(|i| matches!(i, Instruction::Const { dst, .. } if *dst == members[0])) {
                 continue;
             }
-            let mut releases = 0u32;
-            let mut slot = None;
-            let mut end = at + 1;
-            while let Some(next) = block.instructions.get(end) {
-                match next {
-                    Instruction::Release { val, .. } => releases += members.contains(val) as u32,
-                    Instruction::FreeBoxShell { val } if !members.contains(val) => {}
-                    Instruction::CellSet { cell, value, ty: Type::Str } if *value == result && slot.is_none() => {
-                        slot = Some(Slot::Cell(*cell));
-                    }
-                    Instruction::GlobalValSet { slot: global, value, ty: Type::Str, immutable: false }
-                        if *value == result && slot.is_none() =>
-                    {
-                        slot = Some(Slot::Global(*global));
-                    }
-                    Instruction::FieldSet { object, field, value, val_ty: Type::Str, .. }
-                        if *value == result && slot.is_none() =>
-                    {
-                        slot = Some(Slot::Field { object: *object, field: field.clone() });
-                    }
-                    Instruction::DebugDeclare { .. } => {}
-                    _ => break,
-                }
-                end += 1;
-            }
-            if slot.is_none() {
-                if let Terminator::TailCall { args, .. } = &block.terminator {
-                    slot = args
-                        .iter()
-                        .position(|a| *a == result)
-                        .filter(|i| func.tco_exact_slots.contains(i))
-                        .map(Slot::TailParam);
-                }
-            }
+            let (releases, slot) = follow(func, block, at + 1, result, &members);
             if releases == 0 && slot.is_none() {
                 continue;
             }
             // Nothing may read the old string again: it has changed, and may have moved.
-            let used_later = block.instructions[end..]
+            let used_later = block.instructions[at + 1..]
                 .iter()
+                .filter(|i| !matches!(i, Instruction::Release { .. }))
                 .flat_map(|i| instr_use_def(i).0)
                 .chain(terminator_uses(&block.terminator))
                 .chain(liveness.live_out.get(&block.id).into_iter().flatten().copied())
