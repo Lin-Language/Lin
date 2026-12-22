@@ -595,7 +595,7 @@ fn as_map_ty(ty: &Type) -> Option<&Type> {
 /// whose value is a non-map (the final leaf set's parent, e.g. `{ String: Int32 }`) is handled by
 /// the recursion's base level, not here; a record/array parent returns `None` (records are total;
 /// arrays can't be vivified by key).
-fn vivifiable_level_map_ty(parent_ty: &Type) -> Option<Type> {
+pub(super) fn vivifiable_level_map_ty(parent_ty: &Type) -> Option<Type> {
     let Type::Map { value, .. } = as_map_ty(parent_ty)? else {
         return None;
     };
@@ -1185,6 +1185,15 @@ pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut 
 }
 
 pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    let through_narrowed = match expr {
+        TypedExpr::LocalGet { .. } | TypedExpr::Index { .. } | TypedExpr::FieldGet { .. } => super::narrowed_chain::lower_read(expr, builder, ctx),
+        TypedExpr::IndexSet { .. } => super::narrowed_chain::lower_write(expr, builder, ctx),
+        TypedExpr::Coerce { .. } | TypedExpr::StringInterp { .. } => super::narrowed_chain::lower_dynamic_use(expr, builder, ctx),
+        _ => None,
+    };
+    if let Some(result) = through_narrowed {
+        return result;
+    }
     match expr {
         TypedExpr::IntLit(v, ty, _) => {
             // A literal typed as a `Number` parameter that no specialisation resolved (the boxed
@@ -1745,7 +1754,16 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
 
         TypedExpr::Call { func, args, result_type, is_tail, partial, span, .. } => {
-            lower_call(func, args, result_type, *is_tail, *partial, *span, builder, ctx)
+            match super::narrowed_chain::view_record_args(args, builder, ctx) {
+                Some((args, slots)) => {
+                    let result = lower_call(func, &args, result_type, false, *partial, *span, builder, ctx);
+                    for slot in slots {
+                        builder.slots.remove(&slot);
+                    }
+                    result
+                }
+                None => lower_call(func, args, result_type, *is_tail, *partial, *span, builder, ctx),
+            }
         }
 
         TypedExpr::If { cond, then_br, else_br, result_type, .. } => {

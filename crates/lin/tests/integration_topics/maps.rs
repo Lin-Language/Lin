@@ -2445,3 +2445,177 @@ print(s["k"])
 "#;
     assert_eq!(run(src), vec!["1", "5", "null"]);
 }
+
+/// Every way a parsed object can be read as a map after `is` (issue #1067), for each source a value
+/// can come from.
+const PARSED_AS_MAP: &str = r#"import { print } from "std/io"
+import { readJson, writeFile } from "std/fs"
+import { keys } from "std/object"
+import { push, length } from "std/array"
+import { for, range, reduce } from "std/iter"
+type M = { String: Int32[] }
+type R = { "n": M, "l": M[], "o": { String: M }, "g": M[][] }
+val show = (d: AnyVal | Error): Null =>
+  match d
+    is R =>
+      val k = "a"
+      print("${d["n"]["a"]} ${d["n"][k][1]} ${d["n"]["zz"]} ${d["l"][0]["a"]} ${d["o"]["k"]["a"]} ${d["g"][0][0]["a"]}")
+      print(d)
+      val m = d["n"]
+      print("${m} ${keys(m)} ${keys(d["n"])}")
+      d["n"]["a"] = [7, 8]
+      d["n"]["a"][0] = 70
+      d["l"][0]["a"] = [5]
+      d["o"]["k"]["a"] = [6]
+      print("${d} ${m["a"]}")
+      d["l"].for(x => print(x["a"]))
+    else => print("no")
+  return null
+"#;
+
+#[test]
+fn test_parsed_object_read_as_a_map() {
+    let json = workspace_root().join("target/parsed_as_map.json");
+    let text = r#"{"n": {"a": [1, 2]}, "l": [{"a": [3]}], "o": {"k": {"a": [4]}}, "g": [[{"a": [9]}]]}"#;
+    let shown = |after_write: &str| {
+        vec![
+            "[1, 2] 2 null [3] [4] [9]".to_string(),
+            text.to_string(),
+            r#"{"a": [1, 2]} ["a"] ["a"]"#.to_string(),
+            format!(
+                r#"{{"n": {{"a": [70, 8]}}, "l": [{{"a": [5]}}], "o": {{"k": {{"a": [6]}}}}, "g": [[{{"a": [9]}}]]}} {after_write}"#
+            ),
+            "[5]".to_string(),
+        ]
+    };
+    let written = text.replace('"', "\\\"");
+    let path = json.display();
+    // A map the value already is stays the same map: a name bound to it sees the writes. A parsed
+    // object is a record, so the name holds a copy.
+    let sources = [
+        ("parsed", format!("writeFile(\"{path}\", \"{written}\")\nshow(readJson(\"{path}\"))\n"), "[1, 2]"),
+        ("a literal", format!("show({text})\n"), "[70, 8]"),
+        ("decoded", format!("writeFile(\"{path}\", \"{written}\")\nshow(R.fromJson(readJson(\"{path}\")))\n"), "[70, 8]"),
+    ];
+    for (name, source, bound) in sources {
+        assert_eq!(run_rc_strict(&format!("{PARSED_AS_MAP}{source}")), shown(bound), "{name}");
+    }
+}
+
+#[test]
+fn test_writes_through_a_narrowed_name_create_missing_maps() {
+    let out = run_rc_strict(r#"
+import { print } from "std/io"
+type C = { String: { String: Int32 } }
+type W = { "c": C }
+val d: AnyVal = { "c": { "x": { "a": 1 } } }
+match d
+  is W =>
+    d["c"]["y"]["b"] = 2
+    d["c"]["x"]["z"] = 3
+    print(d)
+  else => print("no")
+"#);
+    assert_eq!(out, [r#"{"c": {"x": {"a": 1, "z": 3}, "y": {"b": 2}}}"#]);
+}
+
+#[test]
+fn test_lin_record_behind_anyval_read_as_a_map() {
+    let out = run_rc_strict(r#"
+import { print } from "std/io"
+import { keys } from "std/object"
+type M = { String: Int32 }
+type R = { "n": M }
+type P = { "a": Int32, "b": Int32 }
+val p: P = { "a": 1, "b": 2 }
+val d: AnyVal = { "n": p }
+val f = (m: M) => print("${keys(m)} ${m["b"]}")
+match d
+  is R =>
+    f(d["n"])
+    print(d["n"]["a"])
+    d["n"]["a"] = 10
+    print(d["n"])
+  else => print("no")
+"#);
+    assert_eq!(out, [r#"["a", "b"] 2"#, "1", r#"{"a": 10, "b": 2}"#]);
+}
+
+#[test]
+fn test_record_holding_a_map_passed_to_a_function() {
+    let json = workspace_root().join("target/record_with_map_arg.json");
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ readJson, writeFile }} from "std/fs"
+type R = {{ "n": {{ String: Int32 }}, "s": String }}
+val f = (r: R) => print("${{r["n"]["a"]}} ${{r["s"]}}")
+writeFile("{0}", "{{\"n\": {{\"a\": 1}}, \"s\": \"x\"}}")
+val d = readJson("{0}")
+match d
+  is R => f(d)
+  else => print("no")
+"#,
+        json.display()
+    );
+    assert_eq!(run_rc_strict(&src), ["1 x"]);
+}
+
+#[test]
+fn test_write_to_a_copy_of_a_parsed_object_faults() {
+    let json = workspace_root().join("target/copy_write.json");
+    let program = |body: &str| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ readJson, writeFile }} from "std/fs"
+import {{ push }} from "std/array"
+type M = {{ String: Int32 }}
+type R = {{ "l": M[] }}
+writeFile("{0}", "{{\"l\": [{{\"a\": 1}}]}}")
+val d = readJson("{0}")
+match d
+  is R =>
+{body}  else => print("no")
+"#,
+            json.display()
+        )
+    };
+    let pushed = run_expecting_fault(&program("    val items = d[\"l\"]\n    push(items, { \"b\": 2 })\n"));
+    assert!(pushed.contains("copy of parsed data"), "{pushed}");
+    let in_a_function = run_expecting_fault(
+        &program("    add(d[\"l\"][0])\n").replace("type R =", "val add = (m: M) =>\n  m[\"zz\"] = 1\ntype R ="),
+    );
+    assert!(in_a_function.contains("copy of parsed data"), "{in_a_function}");
+    let set = run_expecting_fault(&program("    d[\"l\"][0][\"b\"] = 2\n"));
+    assert!(set.contains("cannot add the field"), "{set}");
+}
+
+#[test]
+fn test_parsed_map_read_in_a_loop_does_not_leak() {
+    let json = workspace_root().join("target/parsed_map_loop.json");
+    let src = format!(
+        r#"import {{ readJson, writeFile }} from "std/fs"
+import {{ keys }} from "std/object"
+import {{ for, range }} from "std/iter"
+type M = {{ String: Int32[] }}
+type R = {{ "n": M, "l": M[] }}
+writeFile("{0}", "{{\"n\": {{\"a\": [1, 2]}}, \"l\": [{{\"a\": [1]}}]}}")
+val d = readJson("{0}")
+match d
+  is R => range(0, 600).for(i =>
+    val x = d["n"]["a"]
+    val m = d["n"]
+    val l = d["l"]
+    keys(d["n"])
+    d["n"]["a"][0] = i
+    d["n"]["a"] = [i, i]
+  )
+  else => null
+"#,
+        json.display()
+    );
+    let few = leak_counts_with_leak_runtime_env(&src, "parsed_map_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&src.replace("range(0, 600)", "range(0, 1200)"), "parsed_map_b", &[]);
+    if let (Some((few_live, _)), Some((many_live, _))) = (few, many) {
+        assert_eq!(few_live, many_live, "live allocations grow with the number of reads");
+    }
+}

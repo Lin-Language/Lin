@@ -27,6 +27,7 @@ mod packed_source;
 mod conv;
 pub use conv::{aliases_source, named_record_projection_is_fresh, nullable_record_projection_is_fresh, nullable_record_target_is_identity, repr_box_is_fresh, repr_projection_is_fresh, map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
 mod match_;
+mod narrowed_chain;
 mod func;
 pub use func::cell_content_kind;
 

@@ -19,7 +19,8 @@ use std::alloc::{alloc, alloc_zeroed, dealloc, realloc, Layout};
 pub struct LinArray {
     pub refcount: u32,
     pub elem_tag: u8,
-    /// `[0]` narrowed to a list of non-numbers, `[1]` reachable from another thread (see `narrow`).
+    /// `[0]` narrowed to a list of non-numbers, `[1]` reachable from another thread (see `narrow`),
+    /// `[2]` a read-only copy (see `view`).
     pub(crate) _pad3: [u8; 3],
     pub len: u64,
     pub cap: u64,
@@ -943,6 +944,9 @@ unsafe fn seal_packed_slot_if_immortal(arr: *const LinArray, slot: *mut u8) {
 /// Push an element. `elem_ptr` points to the value; `tag` is the type tag.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_push(arr: *mut LinArray, elem_ptr: *const u8, tag: u8) {
+    if !arr.is_null() && (*arr)._pad3[2] != 0 {
+        crate::view::fault_read_only();
+    }
     #[cfg(feature = "shared-rc")]
     if (*arr).refcount >= crate::string::IMMORTAL_RC && !packs_records(arr) && is_heap_tag(tag) {
         crate::frozen::immortalize_stored(tag, *(elem_ptr as *const u64));
@@ -1039,6 +1043,9 @@ pub unsafe extern "C-unwind" fn lin_array_push(arr: *mut LinArray, elem_ptr: *co
 /// The array takes ownership of the inner heap value (no retain performed).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_push_tagged(arr: *mut LinArray, tagged: *const u8) {
+    if !arr.is_null() && (*arr)._pad3[2] != 0 {
+        crate::view::fault_read_only();
+    }
     #[cfg(feature = "shared-rc")]
     store_tagged_into_immortal(arr, tagged as *const crate::tagged::TaggedVal);
     // SEALED (0xFE) destination: pack instead of blind-copying a 16-byte TaggedVal into the
@@ -1120,6 +1127,9 @@ pub unsafe extern "C-unwind" fn lin_array_push_tagged(arr: *mut LinArray, tagged
 /// caller's reference is released afterwards.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_push_sumnode_owned(arr: *mut LinArray, node: *mut u8) {
+    if !arr.is_null() && (*arr)._pad3[2] != 0 {
+        crate::view::fault_read_only();
+    }
     if arr.is_null() || (*arr).elem_tag != 0xFF || (*arr).refcount >= crate::string::IMMORTAL_RC {
         let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_SUMNODE, _pad: [0; 7], payload: node as u64 };
         lin_push_dyn(arr, &tv);
@@ -1506,6 +1516,9 @@ pub unsafe extern "C-unwind" fn lin_array_check_store(arr: *mut LinArray, idx: i
 /// The runtime decides, so the caller never has to guess from the static type whether the set moved.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64, tagged: *mut u8) {
+    if !arr.is_null() && (*arr)._pad3[2] != 0 {
+        crate::view::fault_read_only();
+    }
     // The caller handed over `tagged`; a fault from the check unwinds before anything consumes it.
     struct ReleaseOnUnwind(*mut u8);
     impl Drop for ReleaseOnUnwind {
@@ -1534,6 +1547,9 @@ pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64
 /// reference is released afterwards.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set_sumnode_owned(arr: *mut LinArray, idx: i64, node: *mut u8) {
+    if !arr.is_null() && (*arr)._pad3[2] != 0 {
+        crate::view::fault_read_only();
+    }
     struct ReleaseOnUnwind(*mut u8);
     impl Drop for ReleaseOnUnwind {
         fn drop(&mut self) {
@@ -1555,6 +1571,9 @@ pub unsafe extern "C-unwind" fn lin_array_set_sumnode_owned(arr: *mut LinArray, 
 /// out-of-bounds index (negative or past the end) is a runtime fault (spec §6.1).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
+    if !arr.is_null() && (*arr)._pad3[2] != 0 {
+        crate::view::fault_read_only();
+    }
     use crate::tagged::*;
     if arr.is_null() { return; }
     let len = (*arr).len as i64;
