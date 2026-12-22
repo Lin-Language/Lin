@@ -6678,3 +6678,51 @@ fn test_callback_narrowing_the_list_being_iterated() {
     let untouched = run(&format!("{NARROWED_DURING_ITERATION}print(fresh() is Narrow)\n"));
     assert_eq!(untouched, ["true"], "a row nothing has narrowed still passes at another width");
 }
+
+// Every combinator behind a generic wrapper, imported and local: a wrapped `reduce` once returned its
+// initial value with no error.
+#[test]
+fn test_combinators_in_generic_wrappers_give_the_same_answers_local_or_imported() {
+    let wraps = r#"import { map, filter, reduce, for, while, some, every, find, flatMap } from "std/iter"
+export val fold = <T>(ys: Int32[], init: T, f: (T, Int32) => T): T => ys.reduce(init, f)
+export val folds = <T, U>(ys: T[], init: U, f: (U, T) => U): U => ys.reduce(init, f)
+export val mapped = <U>(ys: Int32[], f: (Int32) => U): U[] => ys.map(f)
+export val kept = <T>(ys: T[], f: (T) => Boolean): T[] => ys.filter(f)
+export val each = <T>(ys: T[], f: (T) => Null): Null => ys.for(f)
+export val until = <T>(ys: T[], f: (T) => Boolean): Null => ys.while(f)
+export val any = <T>(ys: T[], f: (T) => Boolean): Boolean => ys.some(f)
+export val all = <T>(ys: T[], f: (T) => Boolean): Boolean => ys.every(f)
+export val first = <T>(ys: T[], f: (T) => Boolean): T | Null => ys.find(f)
+export val spread = <T, U>(ys: T[], f: (T) => U[]): U[] => ys.flatMap(f)
+"#;
+    let body = r#"val add = (a: Int32, x: Int32): Int32 => a + x
+val xs = [1, 2, 3]
+print(fold(xs, 100, (a: Int32, x: Int32): Int32 => a + x))
+print(fold(xs, 100, add))
+print(fold(xs, 1.5, (a: Float64, x: Int32): Float64 => a + x))
+print(fold(xs, false, (a: Boolean, x: Int32): Boolean => a || x == 2))
+print(folds([1.5, 2.5], 10.0, (a: Float64, x: Float64): Float64 => a + x))
+print(folds(["a", "b"], 7, (a: Int32, x: String): Int32 => a + 1))
+print(mapped(xs, (x: Int32): Int32 => x * 2))
+print(mapped(xs, (x: Int32): String => "${x}"))
+print(kept(xs, (x: Int32): Boolean => x > 1))
+each(xs, (x: Int32): Null => print(x))
+until(xs, (x: Int32): Boolean =>
+  print(x)
+  return x < 2)
+print(any(xs, (x: Int32): Boolean => x == 3))
+print(all(xs, (x: Int32): Boolean => x > 1))
+print(first(xs, (x: Int32): Boolean => x > 1))
+print(spread(xs, (x: Int32): Int32[] => [x, x]))
+"#;
+    let want = vec![r#"106"#, r#"106"#, r#"7.5"#, r#"true"#, r#"14.0"#, r#"9"#, r#"[2, 4, 6]"#, r#"["1", "2", "3"]"#, r#"[2, 3]"#, r#"1"#, r#"2"#, r#"3"#, r#"1"#, r#"2"#, r#"true"#, r#"false"#, r#"2"#, r#"[1, 1, 2, 2, 3, 3]"#];
+    let imported = format!(
+        "import {{ print }} from \"std/io\"\nimport {{ fold, folds, mapped, kept, each, until, any, all, first, spread }} from \"./{{LIB}}\"\n{body}"
+    );
+    assert_eq!(run_asan_case_lib(&imported, Some(wraps), false, false), Some(want.iter().map(|s| s.to_string()).collect()), "imported");
+    if let Some(out) = run_asan_case_lib(&imported, Some(wraps), true, true) {
+        assert_eq!(out, want, "imported, under ASan");
+    }
+    let local = format!("import {{ print }} from \"std/io\"\n{}{body}", wraps.replace("export ", ""));
+    assert_eq!(run(&local), want, "local");
+}
