@@ -1,0 +1,5 @@
+every$Int32: lin_array_get_tagged=1 lin_box_int32=1 lin_iterable_length=1 lin_tagged_free_box=1 lin_tagged_release=2 lin_unbox_bool=1 lin_unbox_ptr=1
+find$Int32: lin_anyval_expect=1 lin_array_get_tagged=1 lin_box_int32=1 lin_get_tag=1 lin_iterable_length=1 lin_tagged_free_box_if_distinct=1 lin_tagged_release=5 lin_unbox_bool=1 lin_unbox_int32=1 lin_unbox_ptr=1
+main: lin_box_int64=3 lin_box_str=3 lin_closure_release=4 lin_string_release=3 lin_tagged_free_box=3 lin_tagged_release=3
+run: lin_anyval_expect=1 lin_array_release=2 lin_box_int32=1 lin_flat_array_alloc_i32=2 lin_flat_array_oob_at=1 lin_flat_array_push_i32=2 lin_panic=2 lin_tagged_release=3 lin_unbox_int32=1
+some$Int32: lin_array_get_tagged=1 lin_box_int32=1 lin_iterable_length=1 lin_tagged_free_box=1 lin_tagged_release=2 lin_unbox_bool=1 lin_unbox_ptr=1

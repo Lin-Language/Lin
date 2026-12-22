@@ -5508,3 +5508,83 @@ fn test_arg_extreme_near_misses_are_left_alone() {
         assert!(!build_ir(&src).contains("@__lin_arg"), "{what} must not be matched");
     }
 }
+
+#[test]
+fn test_range_map_filter_some_every_find_do_not_materialise_the_range() {
+    let src = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { range, map, filter, some, every, find } from "std/iter"
+val run = (n: Int32): String =>
+  val a = range(0, n).map(i => i * 2)
+  val b = range(0, n).filter(i => i % 2 == 0)
+  val c = range(0, n).some(i => i == 3)
+  val d = range(0, n).every(i => i < 3)
+  val e = range(0, n).find(i => i == 3)
+  val f = range(0, n).map(i => "x${i}")
+  val g = range(0, n).map(i => { "v": i })
+  val h = range(0, n).map(i => "y${i}").join(",")
+  val k = range(0, n).map(i => i + 1).filter(i => i > 1)
+  return "${toString(a)} ${toString(b)} ${toString(c)} ${toString(d)} ${toString(e)} ${toString(f)} ${toString(g)} ${h} ${toString(k)}"
+print(run(5))
+print(run(0))
+print(run(-4))
+"#;
+    let ir = ir_function(&build_ir(src), "run");
+    assert!(!ir.is_empty());
+    assert!(!ir.contains("std_iter_range"), "the range is materialised:\n{ir}");
+    assert_eq!(
+        run(src),
+        vec![
+            "[0, 2, 4, 6, 8] [0, 2, 4] true false 3 [\"x0\", \"x1\", \"x2\", \"x3\", \"x4\"] [{\"v\": 0}, {\"v\": 1}, {\"v\": 2}, {\"v\": 3}, {\"v\": 4}] y0,y1,y2,y3,y4 [2, 3, 4, 5]",
+            "[] [] false true null [] []  []",
+            "[] [] false true null [] []  []",
+        ]
+    );
+}
+
+#[test]
+fn test_counted_range_keeps_bound_order_short_circuit_and_int32_limits() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, some, every, find } from "std/iter"
+import { push } from "std/array"
+var order: String[] = []
+val bound = (n: Int32): Int32 =>
+  push(order, "bound ${n}")
+  return n
+var visited: Int32[] = []
+val visit = (x: Int32): Boolean =>
+  push(visited, x)
+  return x == 2
+print(toString(range(bound(0), bound(2000000000)).some(visit)))
+print(toString(range(0, 2000000000).find(x => x == 7)))
+print(toString(range(0, 2000000000).every(x => x < 3)))
+print(toString(order))
+print(toString(visited))
+print(toString(range(2147483645, 2147483647).map((x, i) => "${x}:${i}")))
+print(toString(range(-2147483647 - 1, -2147483646).filter(x => x < 0)))
+print(toString(range(2147483647, -2147483647 - 1).map(x => x)))
+val lo: Int64 = 4294967296
+print(toString(range(lo, lo + 2).map(x => x)))
+var n: Int32 = 3
+val grow = (x: Int32): Int32 =>
+  n = n + 10
+  return x + n
+print(toString(range(0, n).map(grow)))
+"#;
+    assert_eq!(
+        run(src),
+        vec![
+            "true",
+            "7",
+            "false",
+            "[\"bound 0\", \"bound 2000000000\"]",
+            "[0, 1, 2]",
+            "[\"2147483645:0\", \"2147483646:1\"]",
+            "[-2147483648, -2147483647]",
+            "[]",
+            "[0, 1]",
+            "[13, 24, 35]",
+        ]
+    );
+}

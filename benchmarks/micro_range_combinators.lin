@@ -1,0 +1,23 @@
+// Micro: combinators over `range(a, b)`, short and long ranges.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, some, every, find, for } from "std/iter"
+import { length } from "std/array"
+
+val run = (n: Int32, reps: Int32): Int64 =>
+  var total: Int64 = 0i64
+  var k: Int32 = 0
+  range(0, reps).for(r =>
+    k = r % 7
+    val a = range(0, n).map(i => i + k)
+    val b = range(0, n).filter(i => i % 3 == 0)
+    total = total + a[n - 1] + length(b)
+    if range(0, n).some(i => i == n - 1 - k) then total = total + 1
+    if range(0, n).every(i => i < n + k) then total = total + 1
+    total = total + (range(0, n).find(i => i == k) ?? 0)
+  )
+  return total
+
+print(toString(run(8, 100000)))
+print(toString(run(1000, 2000)))
+print(toString(run(100000, 20)))

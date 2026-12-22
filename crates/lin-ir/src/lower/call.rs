@@ -321,6 +321,9 @@ pub(crate) fn lower_call(
             if let Some(intr) = concrete_array_shortcircuit_intrinsic_name(&sym, args) {
                 return lower_intrinsic_call(intr, args, result_type, builder, ctx);
             }
+            if let Some(intr) = range_shortcircuit_intrinsic_name(combinator_base_name(&sym), args, builder, ctx) {
+                return lower_intrinsic_call(intr, args, result_type, builder, ctx);
+            }
             // FUSED MAP→JOIN (R3-B): `xs.map(f).join(sep)` where `f` is an inlinable literal
             // lambda returning String.  Eliminates the intermediate String[] by building the
             // joined result directly into a growable buffer, one element at a time.
@@ -372,7 +375,9 @@ pub(crate) fn lower_call(
             // inline lambda, emitting an unboxed loop with `Index { result_ty: T }` (direct
             // sealed-struct access, no per-element `lin_array_get_tagged` materialization).
             if let Some(&spec_name) = ctx.combinator_spec_slots.get(slot) {
-                if let Some(intr) = concrete_array_shortcircuit_intrinsic_name_for_spec(spec_name, args) {
+                if let Some(intr) = concrete_array_shortcircuit_intrinsic_name_for_spec(spec_name, args)
+                    .or_else(|| range_shortcircuit_intrinsic_name(Some(spec_name), args, builder, ctx))
+                {
                     return lower_intrinsic_call(intr, args, result_type, builder, ctx);
                 }
             }
@@ -973,6 +978,23 @@ pub(crate) fn concrete_array_shortcircuit_intrinsic_name_for_spec(
         "find" => Some("lin_find"),
         _ => None,
     }
+}
+
+/// `range(a, b).some/every/find(f)`: lowered inline so the range is counted, not materialised.
+fn range_shortcircuit_intrinsic_name(
+    name: Option<&str>,
+    args: &[TypedExpr],
+    builder: &FuncBuilder,
+    ctx: &LowerCtx,
+) -> Option<&'static str> {
+    let intrinsic = match name? {
+        "some" => "lin_some",
+        "every" => "lin_every",
+        "find" => "lin_find",
+        _ => return None,
+    };
+    let (_, _, step) = range_for_bounds(args.first()?, builder, ctx)?;
+    step.is_none().then_some(intrinsic)
 }
 
 /// SPIKE (6b monomorphic/specialized dispatch): redirect a concrete-typed `std/array` op
