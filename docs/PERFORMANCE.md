@@ -595,6 +595,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Interpolation in one allocation.** Interpolation is one `lin_string_build_n` call; typed parts are sized by digit count and formatted straight into the result; `xs.map(f).join(sep)` fuses into one buffer | lowering, runtime `strbuf` | `25dadf10`, #735, `3d43340a`, `b33dcd1a`, `27550dba` | |
 | **Direct digit writes** (`lin_strbuf_push_i64`), float formatting through a stack buffer, a display stringifier into one buffer | runtime | #868, `e14223a7`, `8834758a` | |
 | **One-pass intrinsics** for `utf8Bytes`, `fromCodePoints`, `tryParseInt32`/`Float64`; O(1) `byteAt`; `split` without a boxed iterator | runtime | `10b2339e`, `bb365056`, `6a506cf5`, `b8be27f1`, `f628bb20` | |
+| **Appending to a string in place.** An interpolation whose first part is dropped by the same step (a `var` or sealed record field being overwritten, a `reduce` accumulator, a tail-call argument, a last use) calls `lin_string_append`, which extends the string when its runtime count is exactly the references about to go, growing by half again into the allocator's usable size. Aliased, literal, shared and frozen strings are copied as before | codegen `string_append.rs`, runtime `string.rs`, lowering (`String` `reduce` inlined) | #1076 | 160,000 appended lines 1.8 s to under 10 ms; `micro_string_append` |
 
 ### 2.7 Maps
 

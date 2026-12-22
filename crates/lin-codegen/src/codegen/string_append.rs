@@ -39,17 +39,22 @@ fn is_str(func: &lir::LinFunction, t: lir::Temp) -> bool {
     matches!(func.temp_types.get(&t), Some(Type::Str | Type::StrLit(_)))
 }
 
-/// `(dst, src)` when `ins` makes `dst` another reference to the same string as `src`.
-fn same_string(func: &lir::LinFunction, ins: &Instruction) -> Option<(lir::Temp, lir::Temp)> {
-    let (dst, src) = match ins {
-        Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => (*dst, *src),
-        Instruction::CallIntrinsic { dst, intrinsic: lir::Intrinsic::ToString, args, .. } => (*dst, *args.first()?),
-        _ => return None,
-    };
-    (is_str(func, dst) && is_str(func, src)).then_some((dst, src))
+/// `(dst, src)` when `dst` may be, or point into, the memory of `src`: the same string under another
+/// name, or a box borrowing it.
+fn alias_step(ins: &Instruction) -> Option<(lir::Temp, lir::Temp)> {
+    match ins {
+        Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } | Instruction::Coerce { dst, src, .. } => {
+            Some((*dst, *src))
+        }
+        Instruction::CallIntrinsic { dst, intrinsic: lir::Intrinsic::ToString | lir::Intrinsic::UnboxPtr, args, .. } => {
+            Some((*dst, *args.first()?))
+        }
+        _ => None,
+    }
 }
 
-fn members_of(func: &lir::LinFunction, first: lir::Temp, source: &HashMap<lir::Temp, lir::Temp>) -> Vec<lir::Temp> {
+/// The temp the first part's string came from, following `source` steps back.
+fn root_of(first: lir::Temp, source: &HashMap<lir::Temp, lir::Temp>) -> lir::Temp {
     let mut root = first;
     let mut seen = HashSet::from([root]);
     while let Some(&s) = source.get(&root) {
@@ -58,21 +63,65 @@ fn members_of(func: &lir::LinFunction, first: lir::Temp, source: &HashMap<lir::T
         }
         root = s;
     }
+    root
+}
+
+/// Every temp that may reach the memory of `root`'s string. The `joins` the result flows through hold
+/// the result there, not the old string.
+fn reach_of(func: &lir::LinFunction, root: lir::Temp, joins: &HashSet<lir::Temp>) -> HashSet<lir::Temp> {
+    let mut reach = HashSet::from([root]);
+    loop {
+        let before = reach.len();
+        for ins in func.blocks.iter().flat_map(|b| &b.instructions) {
+            match ins {
+                Instruction::Phi { dst, incomings, .. } => {
+                    if !joins.contains(dst) && incomings.iter().any(|(t, _)| reach.contains(t)) {
+                        reach.insert(*dst);
+                    }
+                }
+                _ => {
+                    if let Some((dst, src)) = alias_step(ins) {
+                        if reach.contains(&src) {
+                            reach.insert(dst);
+                        }
+                    }
+                }
+            }
+        }
+        if reach.len() == before {
+            break;
+        }
+    }
+    reach
+}
+
+/// The temps holding `root`'s string itself.
+fn members_of(func: &lir::LinFunction, root: lir::Temp) -> Vec<lir::Temp> {
     let mut members = vec![root];
     let mut i = 0;
     while i < members.len() {
-        for block in &func.blocks {
-            for ins in &block.instructions {
-                if let Some((dst, src)) = same_string(func, ins) {
-                    if src == members[i] && !members.contains(&dst) {
-                        members.push(dst);
-                    }
+        for ins in func.blocks.iter().flat_map(|b| &b.instructions) {
+            if let Some((dst, src)) = alias_step(ins) {
+                if src == members[i] && is_str(func, dst) && is_str(func, src) && !members.contains(&dst) {
+                    members.push(dst);
                 }
             }
         }
         i += 1;
     }
     members
+}
+
+/// Whether `t` is read out of somewhere that keeps its own reference.
+fn is_view(func: &lir::LinFunction, t: lir::Temp) -> bool {
+    func.blocks.iter().flat_map(|b| &b.instructions).any(|ins| match ins {
+        Instruction::CellGet { dst, .. }
+        | Instruction::GlobalValGet { dst, .. }
+        | Instruction::EnvCapture { dst, .. }
+        | Instruction::FieldGet { dst, .. }
+        | Instruction::Index { dst, .. } => *dst == t,
+        _ => false,
+    })
 }
 
 /// What happens to the first part and the `result` straight after a build: how many references to
@@ -84,6 +133,7 @@ fn follow<'a>(
     mut at: usize,
     mut result: lir::Temp,
     members: &[lir::Temp],
+    joins: &mut HashSet<lir::Temp>,
 ) -> (u32, Option<Slot>) {
     let mut releases = 0u32;
     let mut visited = HashSet::from([block.id]);
@@ -130,6 +180,7 @@ fn follow<'a>(
                     at += 1;
                 }
                 let Some(joined) = joined else { break };
+                joins.insert(joined);
                 result = joined;
                 block = next;
             }
@@ -163,28 +214,42 @@ pub(crate) fn plans(func: &lir::LinFunction, scalar_parts: &HashMap<lir::Temp, l
         return out;
     }
     let source: HashMap<lir::Temp, lir::Temp> =
-        func.blocks.iter().flat_map(|b| &b.instructions).filter_map(|i| same_string(func, i)).collect();
+        func.blocks.iter().flat_map(|b| &b.instructions).filter_map(alias_step).collect();
     let liveness = Liveness::compute(func);
     for block in &func.blocks {
         for (at, ins) in block.instructions.iter().enumerate() {
             let Some((result, first)) = builds(ins) else { continue };
-            let members = members_of(func, first, &source);
+            let root = root_of(first, &source);
+            let members = members_of(func, root);
             // A literal is never unshared.
-            if func.blocks.iter().flat_map(|b| &b.instructions).any(|i| matches!(i, Instruction::Const { dst, .. } if *dst == members[0])) {
+            if func.blocks.iter().flat_map(|b| &b.instructions).any(|i| matches!(i, Instruction::Const { dst, .. } if *dst == root)) {
                 continue;
             }
-            let (releases, slot) = follow(func, block, at + 1, result, &members);
+            let mut joins = HashSet::new();
+            let (releases, slot) = follow(func, block, at + 1, result, &members, &mut joins);
             if releases == 0 && slot.is_none() {
                 continue;
             }
+            // With no variable to overwrite, a string that a caller, a variable or a container still
+            // holds is never unshared. Nor is a parameter anywhere but in its own tail-call slot.
+            let param = func.params.iter().any(|(t, _)| *t == root);
+            let held = match slot {
+                None => param || is_view(func, root),
+                Some(Slot::TailParam(_)) => false,
+                Some(_) => param,
+            };
+            if held {
+                continue;
+            }
             // Nothing may read the old string again: it has changed, and may have moved.
+            let reach = reach_of(func, root, &joins);
             let used_later = block.instructions[at + 1..]
                 .iter()
                 .filter(|i| !matches!(i, Instruction::Release { .. }))
                 .flat_map(|i| instr_use_def(i).0)
                 .chain(terminator_uses(&block.terminator))
                 .chain(liveness.live_out.get(&block.id).into_iter().flatten().copied())
-                .any(|t| members.contains(&t));
+                .any(|t| reach.contains(&t));
             if !used_later {
                 out.insert(result, Plan { members, releases, slot });
             }

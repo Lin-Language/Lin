@@ -5142,6 +5142,8 @@ impl<'ctx> Codegen<'ctx> {
                 }
             }
 
+            temp_map.extend(moved_strings.drain(..));
+
             // Backpatch phi incoming edges now that every block (including back-edge
             // sources) has been compiled and all temps are in temp_map.
             for (phi, incomings) in &pending_phis {

@@ -102,7 +102,6 @@ impl<'ctx> Codegen<'ctx> {
         &mut self,
         parts: &[(BasicValueEnum<'ctx>, Option<&Type>)],
     ) -> (inkwell::values::PointerValue<'ctx>, inkwell::values::PointerValue<'ctx>, inkwell::values::IntValue<'ctx>) {
-        let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i8_ty = self.context.i8_type();
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();
