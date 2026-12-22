@@ -5667,3 +5667,22 @@ range(0, 600).for(i =>
         assert_eq!(few_live, many_live, "live allocations grow with the number of stores");
     }
 }
+
+#[test]
+fn test_narrowed_module_value_read_inside_a_function() {
+    let out = run(r#"
+import { print } from "std/io"
+type Floats = Float64[]
+val weights: AnyVal = [1.5, 2.5]
+val second = (xs: Float64[]): Float64 => xs[1]
+val work = (): Float64 =>
+  match weights
+    is Floats => second(weights)
+    else => -1.0
+val name: AnyVal = "lin"
+val greet = (s: String): String => "hi ${s}"
+val hello = (): String => if name is String then greet(name) else "?"
+print("${work()} ${hello()}")
+"#);
+    assert_eq!(out, vec!["2.5 hi lin"]);
+}
