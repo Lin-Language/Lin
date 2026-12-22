@@ -11553,3 +11553,60 @@ print("done")
     }
     assert_no_per_call_leak_with_slack(src, "fault_merged_union");
 }
+
+fn assert_fault_after_releases_everything(body: &str, tag: &str) {
+    let src = |n: u32| {
+        r#"import { print } from "std/io"
+import { range, for, reduce } from "std/iter"
+import { async, await } from "std/async"
+
+type R = { "n": Int32, "s": String }
+type U = String | Int32
+val two = [1, 2]
+val mk = (n: Int32): U => "u${n}"
+val global: U = mk(7)
+val run = (at: Int32): Null =>
+{BODY}
+range(0, {N}).for(i =>
+  val a = await(async(() => run(i)))
+  return if !(a is Error) then print("no fault")
+)
+print("done")
+"#
+        .replace("{BODY}", body)
+        .replace("{N}", &n.to_string())
+    };
+    if let Some(out) = run_asan_case(&src(3), true, true) {
+        assert_eq!(out, vec!["done"]);
+    }
+    assert_no_per_call_leak_with_slack(src, tag);
+}
+
+#[test]
+fn test_async_fault_while_a_boxed_record_is_still_in_use_frees_both_references() {
+    assert_fault_after_releases_everything(
+        r#"  val init: R = { "n": at, "s": "i${at}" }
+  val boxed: AnyVal = init
+  print(two[9])
+  print("${boxed} ${init}")"#,
+        "fault_boxed_record",
+    );
+    assert_fault_after_releases_everything(
+        r#"  val init: R = { "n": at, "s": "i${at}" }
+  val v = [1].reduce(init, (a, x) => a)
+  print(two[9])
+  print("${v} ${init}")"#,
+        "fault_record_after_reduce",
+    );
+}
+
+#[test]
+fn test_async_fault_after_a_branch_copies_a_union_value_frees_it() {
+    assert_fault_after_releases_everything(
+        r#"  val init: U = mk(at)
+  val picked: U = if at > 2 then init else global
+  print(two[9])
+  print("${picked} ${init}")"#,
+        "fault_branch_copy",
+    );
+}

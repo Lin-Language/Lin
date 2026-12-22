@@ -612,6 +612,10 @@ struct Cx<'a> {
     /// not otherwise follow a merged box (see `apply_phis`), which would leave a loop-carried accumulator or the
     /// value of an `if` out of the cleanup.
     released_merges: HashSet<Temp>,
+    /// The `CloneBox`es handed to one of [`Cx::released_merges`], counted for the same reason.
+    merged_clones: HashSet<Temp>,
+    /// Computing [`unwind_cleanup_sets`] rather than verifying.
+    for_unwind: bool,
     /// Boxed unions the function `Retain`s directly: a retain on a box retains its payload, which an
     /// unbox alias of that box may then consume, so such an alias is not followed.
     retained_boxes: HashSet<Temp>,
@@ -735,7 +739,11 @@ fn verify_fn_with(
             _ => None,
         })
         .collect();
+    let released_merges = if unwind_out.is_some() { released_merges(func) } else { HashSet::new() };
+    let merged_clones = clones_into(func, &released_merges);
     let cx = Cx {
+        for_unwind: unwind_out.is_some(),
+        merged_clones,
         func,
         writes,
         views,
@@ -743,7 +751,7 @@ fn verify_fn_with(
         view_mates,
         local_containers,
         cls: std::cell::RefCell::new(cls0),
-        released_merges: if unwind_out.is_some() { released_merges(func) } else { HashSet::new() },
+        released_merges,
         // Liveness with the phis removed: a phi operand is a use on its own edge, not in the merge
         // block, so counting it there makes every loop-carried incoming look live around the loop.
         live: {
@@ -922,6 +930,24 @@ fn released_merges(func: &LinFunction) -> HashSet<Temp> {
     instructions()
         .filter_map(|i| match i {
             Instruction::Phi { dst, .. } if released.contains(dst) => Some(*dst),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `CloneBox` results that are incoming values of one of `merges`.
+fn clones_into(func: &LinFunction, merges: &HashSet<Temp>) -> HashSet<Temp> {
+    let instructions = || func.blocks.iter().flat_map(|b| b.instructions.iter());
+    let incoming: HashSet<Temp> = instructions()
+        .filter_map(|i| match i {
+            Instruction::Phi { dst, incomings, .. } if merges.contains(dst) => Some(incomings.iter().map(|(t, _)| *t)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    instructions()
+        .filter_map(|i| match i {
+            Instruction::CloneBox { dst, .. } if incoming.contains(dst) => Some(*dst),
             _ => None,
         })
         .collect()
@@ -1787,7 +1813,10 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                     define(cx, &mut st, *dst, Acct::Held(1), block, sink);
                     continue;
                 }
-                if matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) && is_concrete_rc_ty(from_ty) {
+                // A record box retains its struct (`lin_box_record`), so the source stays held: the cleanup of a fault
+                // must release both.
+                let retains = cx.for_unwind && crate::lower::is_sealed_scalar_repr(from_ty);
+                if matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) && is_concrete_rc_ty(from_ty) && !retains {
                     st.remove(&cx.rep(*src));
                 }
                 // (Unboxing a union to a scalar only reads the value out: the box stays the function's to release. A
@@ -1799,6 +1828,9 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 if let Some(a) = conv_result(cx, &st, *src, from_ty, to_ty) {
                     define(cx, &mut st, *dst, a, block, sink);
                 }
+            }
+            Instruction::CloneBox { dst, .. } if cx.merged_clones.contains(dst) && counted(cx, *dst) => {
+                define(cx, &mut st, *dst, Acct::Held(1), block, sink);
             }
             Instruction::Unbox { dst, val, result_ty } => {
                 // (a read: the box stays the function's to release, as for a `Coerce` unbox)
