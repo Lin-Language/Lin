@@ -1145,6 +1145,33 @@ fn mutation_reason(p: &Prog, root: Key) -> Option<String> {
     a.run(&seeds)
 }
 
+/// The top-level values another thread reads, as slots per module (`None` = the main module).
+pub fn thread_visible_vals(
+    main: &TypedModule,
+    imports: &HashMap<String, TypedModule>,
+    entry_key: &str,
+) -> HashMap<Option<String>, Vec<usize>> {
+    let mut out: HashMap<Option<String>, Vec<usize>> = HashMap::new();
+    let any = std::iter::once(main).chain(imports.values()).any(|m| !m.thread_reads.is_empty());
+    if !any {
+        return out;
+    }
+    let p = Prog::new(main, imports, entry_key);
+    for (m, info) in p.mods.iter().enumerate() {
+        for tr in &info.module.thread_reads {
+            let mut roots = Vec::new();
+            p.expand(m, &tr.root, &mut roots, &mut HashSet::new());
+            for (module, slot) in roots {
+                let slots = out.entry(p.mods[module].key.map(str::to_string)).or_default();
+                if !slots.contains(&slot) {
+                    slots.push(slot);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The errors for thread reads of module-level aggregates that something in the program mutates,
 /// each tagged with the module (`None` = the main module) whose source the span belongs to.
 pub fn check_thread_reads(

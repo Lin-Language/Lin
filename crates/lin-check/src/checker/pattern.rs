@@ -399,7 +399,9 @@ impl Checker {
                         matches!(m, Type::Object { fields, .. } if !fields.is_empty())
                             || matches!(m, Type::Map { key, value, .. }
                                 if key.is_integer() || !matches!(**value, Type::TypeVar(_)))
+                            || is_checkable_list(m)
                     }),
+                    Type::Array(_) | Type::FixedArray(_) => is_checkable_list(&ty),
                     _ => false,
                 };
                 if needs_deep {
@@ -1001,5 +1003,25 @@ impl Checker {
                 key, field_ty, required
             ),
         ));
+    }
+}
+
+/// An array or tuple type whose elements `is` can test at run time (§11.1). `AnyVal[]` has
+/// nothing to check.
+fn is_checkable_list(ty: &Type) -> bool {
+    fn is_data(ty: &Type) -> bool {
+        match ty {
+            Type::Union(members) => members.iter().all(is_data),
+            Type::Array(elem) => matches!(**elem, Type::TypeVar(u32::MAX)) || is_data(elem),
+            Type::FixedArray(elems) => elems.iter().all(is_data),
+            Type::Object { .. } | Type::Map { .. } | Type::Named(_) => true,
+            Type::Null | Type::Bool | Type::Str | Type::StrLit(_) | Type::IntLit(_) => true,
+            other => other.is_numeric(),
+        }
+    }
+    match ty {
+        Type::Array(elem) => is_data(elem),
+        Type::FixedArray(elems) => elems.iter().all(|e| matches!(e, Type::TypeVar(u32::MAX)) || is_data(e)),
+        _ => false,
     }
 }

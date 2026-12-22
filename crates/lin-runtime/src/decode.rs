@@ -23,6 +23,7 @@ use crate::tagged::{
     alloc_tagged, string_map_shape,
 };
 use crate::map::{LinMap, KEY_KIND_STRING};
+use crate::narrow::{Plan, Want};
 
 // Descriptor opcodes — keep in sync with DescEncoder in lin-codegen.
 const KIND_JSON: u8 = 0;
@@ -46,6 +47,9 @@ const KIND_CONV: u8 = 12;
 struct Cx {
     is_mode: bool,
     in_map: bool,
+    /// Where to record the lists to repack or mark if the whole value matches; null for a test or
+    /// decode that changes nothing.
+    plan: *mut Plan,
 }
 
 /// Read-only cursor over the descriptor blob. The blob is a static const global (never freed).
@@ -220,7 +224,34 @@ unsafe fn validate(
             let elem_off = desc.u32_at(node + 1) as usize;
             let arr = lin_unbox_ptr(value) as *const LinArray;
             let len = if arr.is_null() { 0 } else { lin_array_length(arr) };
-            for i in 0..len {
+            if cx.is_mode && !arr.is_null() {
+                if let Some(fits) = packed_fits(desc, elem_off, (*arr).elem_tag) {
+                    return if fits { Ok(()) } else { Err(format!("expected another element type at {}", path)) };
+                }
+                if (*arr).elem_tag == 0xFF && number_tag(desc, elem_off).is_some() && crate::narrow::is_kept(arr) {
+                    return Err(format!("expected another element type at {}", path));
+                }
+            }
+            // Scalar elements are checked where they lie. A failure falls through to the walk below,
+            // which names the element.
+            let scalars_fit = !arr.is_null() && (*arr).elem_tag == 0xFF && is_scalar(desc, elem_off) && {
+                let slots = std::slice::from_raw_parts((*arr).data, len as usize);
+                let exact = number_tag(desc, elem_off);
+                let leaf = unwrap_node(desc, elem_off);
+                let ints = (desc.u8_at(leaf) == KIND_INT)
+                    .then(|| int_range(desc.u8_at(leaf + 1), desc.u8_at(leaf + 2) != 0));
+                let mut unused = String::new();
+                slots.iter().all(|slot| {
+                    Some(slot.tag) == exact
+                        || ints.is_some_and(|(lo, hi)| {
+                            is_numeric_tag(slot.tag)
+                                && !matches!(slot.tag, TAG_FLOAT32 | TAG_FLOAT64)
+                                && (lo..=hi).contains(&num_as_i128(slot.tag, slot.payload))
+                        })
+                        || validate(slot as *const _ as *const u8, desc, elem_off, &mut unused, cx).is_ok()
+                })
+            };
+            for i in 0..if scalars_fit { 0 } else { len } {
                 let elem = crate::array::lin_array_get_tagged(arr, i);
                 let base_len = path.len();
                 // Append the index directly into `path` (no throwaway String — this is the hot
@@ -232,6 +263,13 @@ unsafe fn validate(
                 // On error, leave `path` at the failure site for the reported location.
                 r?;
                 path.truncate(base_len);
+            }
+            if !cx.plan.is_null() && !arr.is_null() && (*arr).elem_tag == 0xFF {
+                if let Some(tag) = number_tag(desc, elem_off) {
+                    (*cx.plan).push(arr as *mut LinArray, Want::Pack(tag));
+                } else if non_number_slots(desc, elem_off) {
+                    (*cx.plan).push(arr as *mut LinArray, Want::Keep);
+                }
             }
             Ok(())
         }
@@ -254,6 +292,16 @@ unsafe fn validate(
                 crate::tagged::lin_tagged_release(elem as *mut u8);
                 r?;
                 path.truncate(base_len);
+            }
+            // A tuple of one numeric type is also a `T[]`, so it is stored as one.
+            if !cx.plan.is_null() && !arr.is_null() && (*arr).elem_tag == 0xFF && count > 0 {
+                let tags: Vec<Option<u8>> =
+                    (0..count).map(|i| number_tag(desc, desc.u32_at(node + 5 + i * 4) as usize)).collect();
+                if let Some(tag) = tags[0] {
+                    if tags.iter().all(|t| *t == Some(tag)) {
+                        (*cx.plan).push(arr as *mut LinArray, Want::Pack(tag));
+                    }
+                }
             }
             Ok(())
         }
@@ -369,9 +417,13 @@ unsafe fn validate(
             let base_len = path.len();
             for i in 0..nvariants {
                 let off = desc.u32_at(node + 5 + i * 4) as usize;
+                let planned = if cx.plan.is_null() { 0 } else { (*cx.plan).len() };
                 if validate(value, desc, off, path, cx).is_ok() {
                     path.truncate(base_len);
                     return Ok(());
+                }
+                if !cx.plan.is_null() {
+                    (*cx.plan).truncate(planned);
                 }
                 path.truncate(base_len);
             }
@@ -381,6 +433,74 @@ unsafe fn validate(
     }
 }
 
+
+/// Whether a packed list of element tag `tag` is a list of the node at `node`: its width decides,
+/// whatever its length. `None` when the list is not packed, or the node has to see the elements.
+unsafe fn packed_fits(desc: &Desc, node: usize, tag: u8) -> Option<bool> {
+    if !matches!(tag, TAG_BOOL) && !is_numeric_tag(tag) {
+        return None;
+    }
+    match desc.u8_at(node) {
+        KIND_CONV => packed_fits(desc, desc.u32_at(node + 1) as usize, tag),
+        KIND_JSON => Some(true),
+        KIND_BOOL => Some(tag == TAG_BOOL),
+        KIND_FLOAT => Some(tag == if desc.u8_at(node + 1) == 4 { TAG_FLOAT32 } else { TAG_FLOAT64 }),
+        KIND_INT => Some(int_tag(desc.u8_at(node + 1), desc.u8_at(node + 2) != 0) == tag),
+        KIND_UNION => {
+            let n = desc.u32_at(node + 1) as usize;
+            let fits = |i: usize| packed_fits(desc, desc.u32_at(node + 5 + i * 4) as usize, tag);
+            if (0..n).any(|i| fits(i) == Some(true)) {
+                Some(true)
+            } else if (0..n).all(|i| fits(i) == Some(false)) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        KIND_STRLIT => None,
+        _ => Some(false),
+    }
+}
+
+unsafe fn is_scalar(desc: &Desc, node: usize) -> bool {
+    matches!(
+        desc.u8_at(unwrap_node(desc, node)),
+        KIND_NULL | KIND_BOOL | KIND_INT | KIND_FLOAT | KIND_STRING | KIND_STRLIT
+    )
+}
+
+/// The element tag a list of the node at `node` is packed with, when it is a list of one number type.
+unsafe fn number_tag(desc: &Desc, node: usize) -> Option<u8> {
+    match desc.u8_at(node) {
+        KIND_CONV => number_tag(desc, desc.u32_at(node + 1) as usize),
+        KIND_FLOAT => Some(if desc.u8_at(node + 1) == 4 { TAG_FLOAT32 } else { TAG_FLOAT64 }),
+        KIND_INT => Some(int_tag(desc.u8_at(node + 1), desc.u8_at(node + 2) != 0)),
+        _ => None,
+    }
+}
+
+/// Whether holders of a list of the node at `node` read its slots as pointers or booleans, without
+/// looking at how the list is stored. A union element is read through its tag.
+unsafe fn non_number_slots(desc: &Desc, node: usize) -> bool {
+    match desc.u8_at(node) {
+        KIND_CONV => non_number_slots(desc, desc.u32_at(node + 1) as usize),
+        KIND_BOOL | KIND_STRING | KIND_STRLIT | KIND_ARRAY | KIND_FIXED | KIND_OBJECT | KIND_MAP => true,
+        _ => false,
+    }
+}
+
+fn int_tag(width: u8, signed: bool) -> u8 {
+    match (width, signed) {
+        (1, true) => TAG_INT8,
+        (2, true) => TAG_INT16,
+        (4, true) => TAG_INT32,
+        (_, true) => TAG_INT64,
+        (1, false) => TAG_UINT8,
+        (2, false) => TAG_UINT16,
+        (4, false) => TAG_UINT32,
+        (_, false) => TAG_UINT64,
+    }
+}
 
 /// Validate every value of a string-keyed `map` against the value node. Borrows keys and values
 /// straight out of the map (no per-entry allocation); each value is copied by value (16 bytes,
@@ -565,7 +685,7 @@ unsafe fn decode(
     }
     let wrapped = desc.u8_at(node) == KIND_CONV;
     let n = unwrap_node(desc, node);
-    let cx = Cx { is_mode: false, in_map };
+    let cx = Cx { is_mode: false, in_map, plan: std::ptr::null_mut() };
     if !wrapped && !in_map {
         validate(value, desc, n, path, cx)?;
         return Ok(None);
@@ -614,7 +734,7 @@ unsafe fn decode_map(
     }
     let val_off = desc.u32_at(n + 1) as usize;
     let needs = desc.u8_at(n + 5) != 0;
-    let vcx = Cx { is_mode: false, in_map: true };
+    let vcx = Cx { is_mode: false, in_map: true, plan: std::ptr::null_mut() };
     let (src, owned) = if tag == TAG_MAP {
         (payload as *const LinMap, false)
     } else {
@@ -970,7 +1090,7 @@ unsafe fn decode_array(
     // element is a number of that kind, so validate in one pass and keep the original (zero-copy).
     if !fixed && !in_map && !arr.is_null() {
         if flat_tag(desc, desc.u32_at(n + 1) as usize) == Some((*arr).elem_tag) {
-            validate(value, desc, n, path, Cx { is_mode: false, in_map })?;
+            validate(value, desc, n, path, Cx { is_mode: false, in_map, plan: std::ptr::null_mut() })?;
             return Ok(None);
         }
     }
@@ -1046,7 +1166,7 @@ unsafe fn decode_object(
     in_map: bool,
 ) -> Result<Option<*mut u8>, String> {
     let (tag, payload) = tag_payload(value);
-    let cx = Cx { is_mode: false, in_map };
+    let cx = Cx { is_mode: false, in_map, plan: std::ptr::null_mut() };
     if tag != TAG_MAP {
         // A sealed record carries its own statically-correct field representations.
         validate(value, desc, n, path, cx)?;
@@ -1126,7 +1246,36 @@ pub unsafe extern "C-unwind" fn lin_from_json(value: *const u8, desc: *const u8)
 /// "strict numerics" flag).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_matches_schema(value: *const u8, desc: *const u8) -> u8 {
+    let mut plan = Plan::default();
+    let matched = is_matches(value, desc, &mut plan);
+    if matched {
+        plan.commit();
+    }
+    matched as u8
+}
+
+unsafe fn is_matches(value: *const u8, desc: *const u8, plan: &mut Plan) -> bool {
     let d = Desc { base: desc };
     let mut p = String::new();
-    validate(value, &d, 0, &mut p, Cx { is_mode: true, in_map: true }).is_ok() as u8
+    let cx = Cx { is_mode: true, in_map: true, plan };
+    validate(value, &d, 0, &mut p, cx).is_ok() && !plan.conflicts()
+}
+
+thread_local! {
+    /// The lists owed by the parts of a compound pattern tested so far.
+    static DEFERRED: std::cell::RefCell<Plan> = std::cell::RefCell::new(Plan::default());
+}
+
+/// `lin_matches_schema` for one part of a compound pattern: nothing changes until the whole pattern
+/// matches and calls `lin_narrow_commit`.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_matches_schema_deferred(value: *const u8, desc: *const u8) -> u8 {
+    DEFERRED.with(|plan| is_matches(value, desc, &mut plan.borrow_mut()) as u8)
+}
+
+pub(crate) unsafe fn settle_deferred(matched: bool) {
+    let mut plan = DEFERRED.with(|plan| plan.take());
+    if matched && !plan.conflicts() {
+        plan.commit();
+    }
 }

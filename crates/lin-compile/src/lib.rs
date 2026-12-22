@@ -192,7 +192,7 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
     // 3b. Type check main module with pre-resolved import types.
     // `check_warnings` carries non-error diagnostics (e.g. the streams must-use WARNING); the
     // callers (`check()` / `compile()`) render them — `check_front_end` only collects.
-    let (typed_module, check_warnings) = check_module_with_imports(&ast_module, &imported_modules, false, &main_tag, &imported_modules.values().map(|m| m.generic_tv_base).collect(), Some(&entry_source_dir))
+    let (mut typed_module, check_warnings) = check_module_with_imports(&ast_module, &imported_modules, false, &main_tag, &imported_modules.values().map(|m| m.generic_tv_base).collect(), Some(&entry_source_dir))
         .map_err(CompileError::TypeCheck)?;
 
     // ADR-042: a module-level aggregate read from a thread must be one nothing in the program mutates.
@@ -209,6 +209,13 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
                 })
                 .collect(),
         ));
+    }
+
+    // Which module values another thread reads, for lowering.
+    let mut visible = lin_check::program_check::thread_visible_vals(&typed_module, &imported_modules, &entry_key);
+    typed_module.thread_visible = visible.remove(&None).unwrap_or_default();
+    for (key, module) in imported_modules.iter_mut() {
+        module.thread_visible = visible.remove(&Some(key.clone())).unwrap_or_default();
     }
 
     // A non-fresh array or map passed as a looser view of itself must not be written through. Judged
