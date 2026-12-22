@@ -3693,11 +3693,6 @@ pub unsafe extern "C-unwind" fn lin_array_as_flat(arr: *mut LinArray, elem_tag: 
         crate::string::rc_inc!(arr as *mut u32);
         return arr;
     }
-    // A tagged list this thread alone holds is repacked where it is, so its holders keep sharing it.
-    if (*arr).elem_tag == 0xFF && crate::narrow::repack_if_private(arr, elem_tag) {
-        crate::string::rc_inc!(arr as *mut u32);
-        return arr;
-    }
     let len = (*arr).len;
     let (esize, ealign) = flat_elem_size_align(elem_tag);
     let cap = len.max(4);

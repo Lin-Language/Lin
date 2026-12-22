@@ -5775,13 +5775,9 @@ val rows: AnyVal = [[1.5]]
 if rows is Rows then put(rows[0])
 val held: AnyVal = { "v": [1.5] }
 if held is Holder then put(held["v"])
-val coerced: AnyVal = [1.5]
-put(coerced)
-val ints: AnyVal = [1]
-put(ints)
-print("${flat} ${rows} ${held} ${coerced} ${ints}")
+print("${flat} ${rows} ${held}")
 "#,
-        &[r#"[9.0, 7.0] [[9.0, 7.0]] {"v": [9.0, 7.0]} [9.0, 7.0] [9.0, 7.0]"#],
+        &[r#"[9.0, 7.0] [[9.0, 7.0]] {"v": [9.0, 7.0]}"#],
     ),
     (
         "while_iterating",

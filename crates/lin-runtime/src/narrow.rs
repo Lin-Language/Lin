@@ -100,27 +100,6 @@ unsafe fn can_repack(_arr: *const LinArray) -> bool {
     true
 }
 
-/// Repack a tagged list at the `AnyVal` coercion boundary, if its storage may change and every
-/// element converts to `tag`. Otherwise the caller copies it (or faults on the element).
-pub(crate) unsafe fn repack_if_private(arr: *mut LinArray, tag: u8) -> bool {
-    if is_kept(arr) || !can_repack(arr) {
-        return false;
-    }
-    let float = matches!(tag, TAG_FLOAT32 | TAG_FLOAT64);
-    for i in 0..(*arr).len as usize {
-        let vtag = (*(*arr).data.add(i)).tag;
-        let int = matches!(
-            vtag,
-            TAG_INT8 | TAG_INT16 | TAG_INT32 | TAG_INT64 | TAG_UINT8 | TAG_UINT16 | TAG_UINT32 | TAG_UINT64
-        );
-        if !(int || float && matches!(vtag, TAG_FLOAT32 | TAG_FLOAT64)) {
-            return false;
-        }
-    }
-    repack(arr, tag);
-    true
-}
-
 /// Replace the tagged slots of `arr` with a packed buffer of `tag`. Every element is a number that
 /// converts to `tag`.
 pub(crate) unsafe fn repack(arr: *mut LinArray, tag: u8) {
