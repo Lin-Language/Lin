@@ -5861,3 +5861,166 @@ range(0, 600).for(i =>
         assert_eq!(few_live, many_live, "live allocations grow with the number of stores");
     }
 }
+
+#[test]
+fn test_combinators_read_a_tagged_list_under_a_flat_static_type() {
+    let json_path = workspace_root().join("target/tagged_list_combinators.json");
+    let src = r#"import { print } from "std/io"
+import { writeFile, readJson } from "std/fs"
+import { toString, join } from "std/string"
+import { map, filter, some, every, find, for, while, reduce } from "std/iter"
+import { push, indexOf, sum, set } from "std/array"
+type Row = Float64[]
+type Rows = Float64[][]
+type Rec = { "v": Float64[] }
+val halve = (x: Float64): Float64 => x / 2.0
+val run = (xs: Float64[]): Null =>
+  var t = 0.0
+  xs.for(x => t = t + x)
+  print(t)
+  print(xs.map(x => x))
+  print(xs.map(x => x * 2.0))
+  print(xs.map((x, i) => "${x}@${i}").join(","))
+  print(xs.map(halve))
+  print(xs.filter(x => x > 1.0))
+  print(xs.filter(x => x > 1.0).map(x => x + 1.0))
+  print(xs.reduce(0.0, (a, x) => a + x))
+  print(xs.some(x => x == 3.0))
+  print(xs.every(x => x > 0.0))
+  print(xs.find(x => x < 1.5))
+  print(xs.indexOf(3.0))
+  print(sum(xs))
+  var n = 0
+  xs.while(x =>
+    n = n + 1
+    return x < 2.0
+  )
+  print(n)
+  return null
+writeFile("JSONPATH", "{\"row\": [1, 2.5, 3], \"rows\": [[4, 0.5]], \"rec\": {\"v\": [3.5, 1.5]}}")
+val doc: AnyVal = readJson("JSONPATH")
+val raw: AnyVal = doc["row"]
+match raw
+  is Row => run(raw)
+  else => print("no row")
+val rows: AnyVal = doc["rows"]
+match rows
+  is Rows => rows.for(r => run(r))
+  else => print("no rows")
+val rec: AnyVal = doc["rec"]
+match rec
+  is Rec => run(rec["v"])
+  else => print("no rec")
+val built: Float64[] = []
+push(built, 1.0)
+push(built, 3.0)
+run(built)
+// A callback too large to copy: the list is read unboxed, testing its storage on each element.
+val large = (xs: Row): Null =>
+  var t = 0.0
+  var text = ""
+  xs.for((x, i) =>
+    val a = x * 2.0 + 1.0
+    val b = if a > 4.0 then a - 4.0 else a + 4.0
+    val c = b * b + a * x - (x + 1.0) * (x - 1.0)
+    val d = if c > 10.0 then c / 2.0 else c * 2.0
+    t = t + a + b + c + d
+    text = "${text}${x}@${i};"
+  )
+  print(t)
+  print(text)
+  print(xs.map(x =>
+    val a = x * 2.0 + 1.0
+    val b = if a > 4.0 then a - 4.0 else a + 4.0
+    val c = b * b + a * x - (x + 1.0) * (x - 1.0)
+    return if c > 10.0 then c / 2.0 else c * 2.0 + a + b
+  ))
+  print(xs.filter(x =>
+    val a = x * 2.0 + 1.0
+    val b = if a > 4.0 then a - 4.0 else a + 4.0
+    val c = b * b + a * x - (x + 1.0) * (x - 1.0)
+    return c > 10.0 && a + b + c > 0.0 && x * x > 1.0
+  ))
+  print(xs.reduce(0.0, (acc, x) =>
+    val a = x * 2.0 + 1.0
+    val b = if a > 4.0 then a - 4.0 else a + 4.0
+    val c = b * b + a * x - (x + 1.0) * (x - 1.0)
+    return acc + if c > 10.0 then c / 2.0 else c * 2.0 + a + b
+  ))
+  print(xs.reduce("", (acc, x) =>
+    val a = x * 2.0 + 1.0
+    val b = if a > 4.0 then a - 4.0 else a + 4.0
+    val c = b * b + a * x - (x + 1.0) * (x - 1.0)
+    return "${acc}${x}:${if c > 10.0 then c / 2.0 else c * 2.0 + a + b};"
+  ))
+  return null
+match raw
+  is Row => large(raw)
+  else => print("no row")
+large(built)
+large([1.5, 2.0])
+val mutate = (xs: Row): Null =>
+  var c = 0
+  xs.for(x =>
+    if c < 3 then
+      push(xs, x + 10.0)
+      set(xs, c, x + 20.0)
+    c = c + 1
+    print(x)
+  )
+  print(xs)
+  return null
+match raw
+  is Row => mutate(raw)
+  else => print("no row")
+mutate(built)
+"#
+    .replace("JSONPATH", &json_path.display().to_string());
+    assert_eq!(run_rc_strict(&src), vec![
+        "6.5", "[1.0, 2.5, 3.0]", "[2.0, 5.0, 6.0]", "1.0@0,2.5@1,3.0@2", "[0.5, 1.25, 1.5]",
+        "[2.5, 3.0]", "[3.5, 4.0]", "6.5", "true", "true", "1.0", "2", "6.5", "2", "4.5",
+        "[4.0, 0.5]", "[8.0, 1.0]", "4.0@0,0.5@1", "[2.0, 0.25]", "[4.0]", "[5.0]", "4.5", "false",
+        "true", "0.5", "-1", "4.5", "1", "5.0", "[3.5, 1.5]", "[7.0, 3.0]", "3.5@0,1.5@1",
+        "[1.75, 0.75]", "[3.5, 1.5]", "[4.5, 2.5]", "5.0", "false", "true", "null", "-1", "5.0",
+        "1", "4.0", "[1.0, 3.0]", "[2.0, 6.0]", "1.0@0,3.0@1", "[0.5, 1.5]", "[3.0]", "[4.0]",
+        "4.0", "true", "true", "1.0", "1", "4.0", "2", "159.625", "1.0@0;2.5@1;3.0@2;",
+        "[26.0, 6.875, 11.0]", "[2.5, 3.0]", "43.875", "1.0:26.0;2.5:6.875;3.0:11.0;", "131.0",
+        "1.0@0;3.0@1;", "[26.0, 11.0]", "[3.0]", "37.0", "1.0:26.0;3.0:11.0;", "145.125",
+        "1.5@0;2.0@1;", "[34.375, 22.0]", "[1.5]", "56.375", "1.5:34.375;2.0:22.0;", "1.0", "2.5",
+        "3.0", "[21.0, 22.5, 23.0, 11.0, 12.5, 13.0]", "1.0", "3.0", "[21.0, 23.0, 11.0, 13.0]",
+    ]);
+}
+
+#[test]
+fn test_combinators_over_a_number_list_parameter_read_it_without_boxing() {
+    let src = r#"import { print } from "std/io"
+import { for, map, filter, reduce } from "std/iter"
+val visit = (xs: Int32[]): Int32 =>
+  var total = 0
+  xs.for(x => total = total + x)
+  return total
+val double = (xs: Float64[]): Float64[] => xs.map(x => x * 2.0)
+val odd = (xs: Int64[]): Int64[] => xs.filter(x => x % 2i64 == 1i64)
+val add = (xs: UInt8[]): Int32 => xs.reduce(0, (a, x) => a + x)
+// A `val` inside a branch of a callback that is emitted twice.
+val last = (xs: Int32[]): Int32 =>
+  var best = 0
+  xs.for(x =>
+    if x > best then
+      val k = x * 2
+      best = k
+  )
+  return best
+print(last([1, 5]))
+print(visit([1, 2, 3]))
+print(double([1.5]))
+print(odd([1i64, 2i64, 3i64]))
+print(add([200u8, 100u8]))
+"#;
+    let ir = build_ir(src);
+    for name in ["visit", "double", "odd", "add"] {
+        let body = ir_function(&ir, name);
+        assert!(body.contains("is_packed") && body.contains("flat_get"), "{name} has no direct read:\n{body}");
+    }
+    assert_eq!(run(src), ["10", "6", "[3.0]", "[1, 3]", "300"]);
+}

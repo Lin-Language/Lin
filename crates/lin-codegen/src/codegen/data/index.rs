@@ -259,9 +259,9 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// A numeric element of a tuple: the packed load of a `T`-packed buffer, the slot of a tagged
+    /// A numeric element of a tuple or number list: the packed load of a `T`-packed buffer, the slot of a tagged
     /// one, and the runtime's conversion for a buffer packed at another width.
-    fn tuple_scalar_get(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, elem_ty: &Type, proven_inbounds: bool) -> BasicValueEnum<'ctx> {
+    pub(crate) fn tuple_scalar_get(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, elem_ty: &Type, proven_inbounds: bool) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i8_ty = self.context.i8_type();
         let i64_ty = self.context.i64_type();

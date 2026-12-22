@@ -36,7 +36,8 @@ pub(crate) fn combinator_read_elem_ty(iterable: &TypedExpr, builder: &FuncBuilde
         // Heap/union element: already read tagged; nothing to gate.
         return static_elem;
     }
-    if is_provably_flat_producer(iterable, builder, ctx) { static_elem } else { Type::TypeVar(u32::MAX) }
+    let checked = matches!(iterable, TypedExpr::LocalGet { slot, .. } if ctx.checked_source_slots.contains(slot));
+    if checked || is_provably_flat_producer(iterable, builder, ctx) { static_elem } else { Type::TypeVar(u32::MAX) }
 }
 
 /// Emit the LOOP-BOUND length for a combinator (`for`/`while`/`map`/`filter`/`reduce`) over
@@ -924,14 +925,7 @@ impl LoopSource {
     pub(crate) fn elem(self, iterable_ty: &Type, elem_ty: &Type, i: Temp, builder: &mut FuncBuilder) -> Temp {
         match self {
             LoopSource::Values(object) => {
-                let elem = builder.alloc_temp(elem_ty.clone());
-                builder.emit(Instruction::Index {
-                    dst: elem, object, key: i,
-                    obj_ty: iterable_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone(),
-                    nonneg: false,
-                    proven_inbounds: false,
-                });
-                elem
+                read_element(object, iterable_ty, elem_ty, i, builder)
             }
             LoopSource::Counter { start, .. } => {
                 let idx = narrow_loop_index(i, builder);
@@ -940,6 +934,23 @@ impl LoopSource {
             }
         }
     }
+}
+
+/// `iterable[i]` as a combinator loop reads it.
+fn read_element(iterable: Temp, iterable_ty: &Type, elem_ty: &Type, i: Temp, builder: &mut FuncBuilder) -> Temp {
+    let elem = builder.alloc_temp(elem_ty.clone());
+    match FlatElemKind::from_type(elem_ty).filter(|_| builder.checked_read_temps.contains(&iterable)) {
+        Some(kind) => builder.emit(Instruction::CallIntrinsic {
+            dst: elem, intrinsic: Intrinsic::FlatArrayGetChecked(kind), args: vec![iterable, i], ret_ty: elem_ty.clone(),
+        }),
+        None => builder.emit(Instruction::Index {
+            dst: elem, object: iterable, key: i,
+            obj_ty: iterable_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone(),
+            nonneg: false,
+            proven_inbounds: false,
+        }),
+    }
+    elem
 }
 
 fn emit_clamp_nonneg_i64(v: Temp, builder: &mut FuncBuilder) -> Temp {
@@ -1825,7 +1836,7 @@ pub(crate) fn emit_flatmap_fused_loop<T>(
 /// Returns `(target, param_tys)` where `param_tys` are the callee's DECLARED parameter types (its
 /// native signature), used to coerce the loop's element/index args to the native representation.
 /// Returns `None` for any non-bare callback (a literal lambda or a stored/passed `Function` value).
-fn bare_fn_call_target(
+pub(crate) fn bare_fn_call_target(
     expr: &TypedExpr,
     builder: &FuncBuilder,
     ctx: &LowerCtx,
@@ -3857,13 +3868,7 @@ pub(crate) fn lower_fused_reduce(
     let elem = match (&counter, iterable) {
         (Some((start, _)), _) => range_counter_elem(*start, idx, builder),
         (None, Some(it)) => {
-            let elem = builder.alloc_temp(read_elem_ty.clone());
-            builder.emit(Instruction::Index {
-                dst: elem, object: it, key: i,
-                obj_ty: iterable_ty.clone(), key_ty: Type::Int64, result_ty: read_elem_ty.clone(),
-                nonneg: false,
-                proven_inbounds: false,
-            });
+            let elem = read_element(it, &iterable_ty, &read_elem_ty, i, builder);
             elem
         }
         (None, None) => unreachable!("a non-counter source is lowered above"),
@@ -4067,13 +4072,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
                 let elem = match &counter {
                     Some((start, _)) => range_counter_elem(*start, idx, builder),
                     None => {
-                        let elem = builder.alloc_temp(elem_ty.clone());
-                        builder.emit(Instruction::Index {
-                            dst: elem, object: iterable, key: i,
-                            obj_ty: iterable_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone(),
-                            nonneg: false,
-                            proven_inbounds: false,
-                        });
+                        let elem = read_element(iterable, &iterable_ty, &elem_ty, i, builder);
                         elem
                     }
                 };
@@ -4170,13 +4169,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             builder.terminate(Terminator::CondJump { cond, then_block: body, else_block: exit });
 
             builder.switch_to(body);
-            let elem = builder.alloc_temp(elem_ty.clone());
-            builder.emit(Instruction::Index {
-                dst: elem, object: iterable, key: i,
-                obj_ty: iterable_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone(),
-                nonneg: false,
-                proven_inbounds: false,
-            });
+            let elem = read_element(iterable, &iterable_ty, &elem_ty, i, builder);
             let idx = narrow_loop_index(i, builder);
             // Inline body: (acc, elem, idx) → acc_next_raw. The body may switch blocks.
             let (acc_next_raw, acc_next_ty) = inline_lambda_body(
@@ -4242,13 +4235,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         });
         builder.terminate(Terminator::CondJump { cond, then_block: body_blk, else_block: exit });
         builder.switch_to(body_blk);
-        let elem = builder.alloc_temp(read_elem_ty.clone());
-        builder.emit(Instruction::Index {
-            dst: elem, object: iterable, key: i,
-            obj_ty: iterable_ty.clone(), key_ty: Type::Int64, result_ty: read_elem_ty.clone(),
-            nonneg: false,
-                proven_inbounds: false,
-        });
+        let elem = read_element(iterable, &iterable_ty, &read_elem_ty, i, builder);
         let idx = narrow_loop_index(i, builder);
         // Direct call: pass (acc, elem, idx) coerced to callee's native params. call_body_direct
         // truncates to the declared arity so a 2-param reducer ignores the index arg.
@@ -4345,13 +4332,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     // A flat scalar element keeps its concrete read (no owned box to balance); only heap/union
     // elements are forced tagged here.
     let read_elem_ty = if is_inline_scalar(&elem_ty) { elem_ty.clone() } else { json.clone() };
-    let elem = builder.alloc_temp(read_elem_ty.clone());
-    builder.emit(Instruction::Index {
-        dst: elem, object: iterable, key: i,
-        obj_ty: iterable_ty.clone(), key_ty: Type::Int64, result_ty: read_elem_ty.clone(),
-    nonneg: false,
-                proven_inbounds: false,
-    });
+    let elem = read_element(iterable, &iterable_ty, &read_elem_ty, i, builder);
     // acc_next = f(acc, elem[, i]). acc is carried as AnyVal; coerce both args to the reducer's
     // declared param types. A 3-param reducer `(acc, item, i) => …` also receives the OPTIONAL
     // 0-based SOURCE index (narrowed Int64→Int32); a 2-param reducer omits it (its closure wrapper

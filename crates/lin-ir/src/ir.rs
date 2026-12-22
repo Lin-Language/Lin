@@ -60,6 +60,10 @@ pub enum Intrinsic {
     FlatArrayWrite(FlatElemKind),
     /// `(arr, len)`: publish the slots `FlatArrayWrite` filled.
     FlatArraySetLen,
+    /// `(arr) -> Bool`: whether the buffer is packed with this element kind.
+    FlatArrayIsPacked(FlatElemKind),
+    /// `(arr, i)`: element `i` unboxed, whether or not the buffer is packed with this kind.
+    FlatArrayGetChecked(FlatElemKind),
     FlatArrayGet(FlatElemKind),
     ObjectAlloc,
     ObjectSet,

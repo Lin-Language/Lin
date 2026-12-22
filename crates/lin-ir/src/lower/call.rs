@@ -679,6 +679,9 @@ pub(crate) fn lower_intrinsic_call(
     // Control-flow / iteration intrinsics are lowered to explicit LinIR basic blocks
     // (Option B) rather than opaque runtime calls, so liveness/rc_elide can see through
     // them. Each is handled by a dedicated lowering routine.
+    if let Some(out) = version_over_packed_source(name, args, result_type, builder, ctx) {
+        return out;
+    }
     match name {
         "lin_range" => return lower_range(args, builder, ctx),
         "lin_for" => return lower_for(args, builder, ctx),
@@ -696,6 +699,13 @@ pub(crate) fn lower_intrinsic_call(
 
     let intrinsic = match name {
         "lin_print" => Intrinsic::Print,
+        "lin_array_is_packed" => {
+            let kind = match args[0].ty() {
+                Type::Array(elem) => FlatElemKind::from_type(&elem),
+                _ => None,
+            };
+            Intrinsic::FlatArrayIsPacked(kind.expect("only asked of a number list"))
+        }
         "lin_to_string" => Intrinsic::ToString,
         "lin_length" => Intrinsic::Length,
         "lin_push" => Intrinsic::Push,
