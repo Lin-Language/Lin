@@ -62,6 +62,8 @@ pub enum Intrinsic {
     FlatArraySetLen,
     /// `(arr) -> Bool`: whether the buffer is packed with this element kind.
     FlatArrayIsPacked(FlatElemKind),
+    /// Whether a list holds packed records, rather than tagged values.
+    ArrayIsRecords,
     /// `(arr, i)`: element `i` unboxed, whether or not the buffer is packed with this kind.
     FlatArrayGetChecked(FlatElemKind),
     FlatArrayGet(FlatElemKind),

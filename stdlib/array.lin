@@ -23,7 +23,7 @@ import foreign "lin-runtime"
 // functions below that need them internally (reverse/partition/zip/unique/chunk/sort/scan/groupBy/
 // countBy) import them back here. std/array is the HIGHER-LEVEL module: std/iter must NOT import
 // from std/array (avoids an array->iter->array import cycle).
-import { for, while, concat, reduce } from "std/iter"
+import { for, concat, reduce } from "std/iter"
 
 // Append `item` to the end of `arr`, mutating it in place. The primitive for building up an
 // accumulator (`val acc: Int32[] = []; xs.for(x => acc.push(x))`).
@@ -100,7 +100,7 @@ export val indexOf = <T>(arr: T[], target: T, fromIndex: Int32 = 0): Int32 =>
   val start = if fromIndex < 0 then length(arr) + fromIndex else fromIndex
   var result = -1
   var i = 0
-  arr.while(item =>
+  lin_while(arr, item =>
     if result == -1 && i >= start && item == target then result = i
     i = i + 1
     return result == -1
@@ -165,9 +165,13 @@ export val partition = <T>(arr: T[], f: (T, Int32) => Boolean): T[][] =>
 export val zip = <A, B>(a: A[], b: B[]): [A, B][] =>
   val n = if length(a) < length(b) then length(a) else length(b)
   val result: [A, B][] = []
-  lin_range(0, n).for(i =>
-    val pair: [A, B] = [a[i], b[i]]
-    push(result, pair)
+  var i = 0
+  // `a` is walked, not indexed: a list still stored tagged is only converted by the iteration.
+  a.for(item =>
+    if i < n then
+      val pair: [A, B] = [item, b[i]]
+      push(result, pair)
+    i = i + 1
   )
   return result
 
@@ -639,7 +643,7 @@ export val countBy = <T>(arr: T[], keyFn: (T) => String): { String: Int32 } =>
 export val findIndex = <T>(arr: T[], f: (T, Int32) => Boolean): Int32 =>
   var result = -1
   var i = 0
-  arr.while(item =>
+  lin_while(arr, item =>
     if result == -1 && f(item, i) then result = i
     i = i + 1
     return result == -1

@@ -2986,8 +2986,12 @@ pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
 pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let iterable_ty = args[0].ty();
     let (ni_param_tys, _) = callback_signature(&args[1]);
-    let read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
+    let mut read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
     let source = LoopSource::lower(&args[0], builder, ctx);
+    // The element kept is the result, so it must be read as the list's element type.
+    if let LoopSource::Values(list) = source {
+        read_elem_ty = checked_elem_ty(list, &iterable_ty, read_elem_ty, builder);
+    }
 
     // DEVIRTUALIZED FAST PATH (path-8-B): a BARE statically-known predicate (`xs.find(isEven)`)
     // is called DIRECTLY per element — no closure shell / boxed-ABI / indirect dispatch.

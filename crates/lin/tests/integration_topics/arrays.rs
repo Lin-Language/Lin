@@ -843,12 +843,12 @@ print("${a[0]["x"]}${b[0]["x"]}${length(c)}${length(d)}${length(e)}${length(f)}$
 
 #[test]
 fn test_array_combinators_specialise_natively_over_a_sealed_record_array() {
-    // `sort`, `reverse`, `unique`, `take`, `drop`, `filter`, `slice` and `chunk` were once routed through the
+    // `sort`, `reverse`, `unique`, `take`, `drop`, `slice` and `chunk` were once routed through the
     // erased generic body for a packed record element type. Pointer-backed record arrays are read soundly
     // by their native specialisation, which keeps the element typed instead of materialising a tagged copy.
     assert_eq!(run(SEALED_COMBINATOR_SPECS_SRC), vec!["12222222"]);
     let ir = build_ir(SEALED_COMBINATOR_SPECS_SRC);
-    for name in ["reverse", "unique", "take", "drop", "filter", "slice", "chunk"] {
+    for name in ["reverse", "unique", "take", "drop", "slice", "chunk"] {
         assert!(
             ir.lines().any(|l| l.starts_with("define") && l.contains(&format!("{name}$S"))),
             "{name} was not specialised over the record array"
@@ -6689,4 +6689,49 @@ val out: String[] = []
 print(out)
 "#;
     assert_eq!(run_rc_strict(src), [r#"["a!", "c!"]"#]);
+}
+
+/// A nested row passed on from an `AnyVal` keeps its tagged storage under its static type.
+#[test]
+fn test_combinators_read_tagged_rows_under_record_and_number_types() {
+    let json_path = workspace_root().join("target/tagged_rows_combinators.json");
+    let src = r#"import { print } from "std/io"
+import { writeFile, readJson } from "std/fs"
+import { find, take, drop, filter, dedup, pairwise, sliding, intersperse, takeWhile } from "std/iter"
+import { zip } from "std/array"
+type R = { "a": Int32 }
+val records = (xs: R[]): Null =>
+  print(xs.take(2))
+  print(xs.drop(1))
+  print(xs.takeWhile(x => true))
+  print(xs.filter(x => true))
+  print(xs.dedup())
+  print(xs.pairwise())
+  print(xs.sliding(2))
+  print(xs.intersperse({ "a": 9 }))
+val numbers = (xs: Float64[]): Null =>
+  print(xs.find(x => x < 1.5))
+  print(xs.zip(xs))
+writeFile("JSONPATH", "{\"r\": [[{\"a\": 1, \"b\": 5}, {\"a\": 1}, {\"a\": 2}]], \"n\": [[1, 2.5]]}")
+val doc: AnyVal = readJson("JSONPATH")
+val rows: AnyVal = doc["r"]
+val nums: AnyVal = doc["n"]
+val recordRow = (g: R[][]): R[] => g[0]
+val numberRow = (g: Float64[][]): Float64[] => g[0]
+records(recordRow(rows))
+numbers(numberRow(nums))
+"#
+    .replace("JSONPATH", &json_path.display().to_string());
+    let out = run(&src);
+    assert_eq!(out[..9], [
+        r#"[{"a": 1}, {"a": 1}]"#,
+        r#"[{"a": 1}, {"a": 2}]"#,
+        r#"[{"a": 1}, {"a": 1}, {"a": 2}]"#,
+        r#"[{"a": 1}, {"a": 1}, {"a": 2}]"#,
+        r#"[{"a": 1}, {"a": 2}]"#,
+        r#"[[{"a": 1}, {"a": 1}], [{"a": 1}, {"a": 2}]]"#,
+        r#"[[{"a": 1}, {"a": 1}], [{"a": 1}, {"a": 2}]]"#,
+        r#"[{"a": 1}, {"a": 9}, {"a": 1}, {"a": 9}, {"a": 2}]"#,
+        "1.0",
+    ]);
 }

@@ -346,7 +346,7 @@ export val sliding = <T>(src: T[] | Iterator | Stream, size: Int32): T[][] =>
   // coming item overwrites, which once the ring is full holds the oldest.
   val ring: T[] = []
   var next = 0
-  src.for(item =>
+  src.for((item: T) =>
     if lin_length(ring) < w then push(ring, item) else ring[next] = item
     next = if next + 1 == w then 0 else next + 1
     if lin_length(ring) == w then
@@ -368,7 +368,7 @@ export val pairwise = <T>(src: T[] | Iterator | Stream): [T, T][] =>
   // Built inline rather than delegating to `sliding(src, 2)` (a generic-wrapper-result map mismatch).
   val result: [T, T][] = []
   val prev: T[] = []
-  src.for(item =>
+  src.for((item: T) =>
     if lin_length(prev) == 0 then
       push(prev, item)
     else

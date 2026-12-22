@@ -672,6 +672,7 @@ impl<'ctx> Codegen<'ctx> {
             Intrinsic::FlatArrayIsPacked(kind) => {
                 self.flat_array_is_packed(args[0], &kind.elem_type()).into()
             }
+            Intrinsic::ArrayIsRecords => self.array_is_records(args[0]).into(),
             Intrinsic::FlatArrayGetChecked(kind) => {
                 self.tuple_scalar_get(args[0], args[1].into_int_value(), &kind.elem_type(), false)
             }
