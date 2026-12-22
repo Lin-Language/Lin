@@ -2811,7 +2811,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // A literal pattern (`x is "r"`) tests a VALUE, which no static type proves (ADR-010).
             let elidable = match pattern {
                 TypedPattern::Object { .. } | TypedPattern::Array { .. } | TypedPattern::Literal(_) => false,
-                TypedPattern::TypeCheckDeep(t, _, _) => matches!(t, Type::Map { .. }),
+                TypedPattern::TypeCheckDeep(t, _, _) => matches!(t, Type::Map { .. }) || super::match_::names_a_list(t),
                 _ => true,
             };
             if elidable {
@@ -2947,6 +2947,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             }
             let dst = builder.alloc_temp(Type::Bool);
             let (check_ty, _span) = pattern_type_check(pattern);
+            if super::match_::names_a_list(&check_ty) && !super::match_::list_test_decided_by_tag(&val_ty, &check_ty) {
+                builder.emit(Instruction::MatchesSchema { dst, val: val_temp, target: check_ty, named_defs: vec![] });
+                return dst;
+            }
             builder.emit(Instruction::IsType {
                 dst,
                 val: val_temp,

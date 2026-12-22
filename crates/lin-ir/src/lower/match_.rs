@@ -1283,6 +1283,14 @@ pub(crate) fn lower_match_pattern(
         // Deep-validate field types recursively via the `fromJson` structural walker (ADR-029).
         // `scrut` is the already-boxed scrutinee; `MatchesSchema` borrows it (no ownership change).
         TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(target, named_defs, _)) => {
+            if list_test_decided_by_tag(scrut_ty, target) {
+                if is_definitely_subtype(scrut_ty, target) {
+                    return PatternTest::Always;
+                }
+                let dst = builder.alloc_temp(Type::Bool);
+                builder.emit(Instruction::IsType { dst, val: scrut, ty: target.clone() });
+                return PatternTest::Cond(dst);
+            }
             // FAST PATH: when the scrutinee's static type is a closed concrete union
             // the value is type-guaranteed to conform to exactly one variant, so a
             // cheap discriminator (StrLit field value / field presence) suffices to
@@ -1320,6 +1328,11 @@ pub(crate) fn lower_match_pattern(
                 return test;
             }
             let dst = builder.alloc_temp(Type::Bool);
+            // A list test that only became one by specialising a generic `is T`.
+            if names_a_list(&check_ty) && !list_test_decided_by_tag(scrut_ty, &check_ty) {
+                builder.emit(Instruction::MatchesSchema { dst, val: scrut, target: check_ty, named_defs: vec![] });
+                return PatternTest::Cond(dst);
+            }
             builder.emit(Instruction::IsType {
                 dst,
                 val: scrut,
@@ -1334,6 +1347,36 @@ pub(crate) fn lower_match_pattern(
         }
         TypedMatchPattern::Has(tp) => lower_object_pattern_test(tp, scrut, scrut_ty, false, builder, ctx),
     }
+}
+
+fn union_members(ty: &Type) -> &[Type] {
+    match ty {
+        Type::Union(members) => members,
+        other => std::slice::from_ref(other),
+    }
+}
+
+/// An `is` target that is an array or tuple type (or a union holding one) with elements to check.
+pub(crate) fn names_a_list(ty: &Type) -> bool {
+    union_members(ty).iter().any(|m| match m {
+        Type::Array(elem) => !matches!(**elem, Type::TypeVar(_)),
+        Type::FixedArray(_) => true,
+        _ => false,
+    })
+}
+
+/// Whether `is <target>` over a list type needs no look at the elements: every list the scrutinee's
+/// static type allows is already one of the target's lists.
+pub(crate) fn list_test_decided_by_tag(scrut_ty: &Type, target: &Type) -> bool {
+    let is_list = |t: &Type| matches!(t, Type::Array(_) | Type::FixedArray(_));
+    let targets = union_members(target);
+    targets.iter().any(is_list)
+        && !targets.iter().any(|t| matches!(t, Type::Object { .. } | Type::Map { .. } | Type::Named(_)))
+        && union_members(scrut_ty).iter().all(|m| match m {
+            Type::TypeVar(_) | Type::Named(_) => false,
+            m if is_list(m) => targets.iter().any(|t| is_list(t) && is_definitely_subtype(m, t)),
+            _ => true,
+        })
 }
 
 /// ADR-010: `is L` where `L` is (or is a union containing) a string/integer LITERAL type tests by

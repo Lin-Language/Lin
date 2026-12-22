@@ -5686,3 +5686,57 @@ print("${work()} ${hello()}")
 "#);
     assert_eq!(out, vec!["2.5 hi lin"]);
 }
+
+#[test]
+fn test_is_on_a_list_type_checks_the_elements() {
+    let out = run(r#"
+import { print } from "std/io"
+type Int32s = Int32[]
+type Int64s = Int64[]
+type Bytes = UInt8[]
+type Floats = Float64[]
+type Strings = String[]
+type Rows = Float64[][]
+type Point = { "x": Int32 }
+type Points = Point[]
+type Pair = [Int32, String]
+val kind = (x: AnyVal): String =>
+  match x
+    is Int32s => "i32"
+    is Floats => "f64"
+    is Strings => "str"
+    is Rows => "rows"
+    is Points => "points"
+    is Pair => "pair"
+    else => "other"
+val w: Int32[] = [1, 2]
+val widened: AnyVal = w
+val tagged: AnyVal = [1, 2]
+val large: AnyVal = [300]
+print(kind([1, 2]))
+print(kind([1.5]))
+print(kind(["a"]))
+print(kind([[1.5]]))
+print(kind([{ "x": 1 }]))
+print(kind([1, "a"]))
+val halves: AnyVal[] = [1, 2.5]
+print(kind(halves))
+print(kind([["a"]]))
+print(kind([]))
+print("${widened is Int32s} ${widened is Int64s} ${widened is Floats} ${widened is Strings}")
+print("${tagged is Int32s} ${tagged is Int64s} ${tagged is Floats} ${large is Bytes}")
+val mixed = (v: [Int64, String] | Int64[]): String => if v is Int64s then "list" else "tuple"
+val longs: Int64[] = [1, 2, 3]
+print("${mixed([1, "a"])} ${mixed(longs)}")
+val isA = <T>(x: AnyVal, sample: T): Boolean => x is T
+print("${isA(["a"], w)} ${isA([3], w)}")
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "i32", "f64", "str", "rows", "points", "pair", "other", "other", "i32",
+            "true false false false", "true true false false",
+            "tuple list", "false true",
+        ]
+    );
+}

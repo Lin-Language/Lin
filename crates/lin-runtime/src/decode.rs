@@ -220,6 +220,11 @@ unsafe fn validate(
             let elem_off = desc.u32_at(node + 1) as usize;
             let arr = lin_unbox_ptr(value) as *const LinArray;
             let len = if arr.is_null() { 0 } else { lin_array_length(arr) };
+            if cx.is_mode && !arr.is_null() {
+                if let Some(fits) = packed_fits(desc, elem_off, (*arr).elem_tag) {
+                    return if fits { Ok(()) } else { Err(format!("expected another element type at {}", path)) };
+                }
+            }
             for i in 0..len {
                 let elem = crate::array::lin_array_get_tagged(arr, i);
                 let base_len = path.len();
@@ -381,6 +386,47 @@ unsafe fn validate(
     }
 }
 
+
+/// Whether a packed list of element tag `tag` is a list of the node at `node`: its width decides,
+/// whatever its length. `None` when the list is not packed, or the node has to see the elements.
+unsafe fn packed_fits(desc: &Desc, node: usize, tag: u8) -> Option<bool> {
+    if !matches!(tag, TAG_BOOL) && !is_numeric_tag(tag) {
+        return None;
+    }
+    match desc.u8_at(node) {
+        KIND_CONV => packed_fits(desc, desc.u32_at(node + 1) as usize, tag),
+        KIND_JSON => Some(true),
+        KIND_BOOL => Some(tag == TAG_BOOL),
+        KIND_FLOAT => Some(tag == if desc.u8_at(node + 1) == 4 { TAG_FLOAT32 } else { TAG_FLOAT64 }),
+        KIND_INT => Some(int_tag(desc.u8_at(node + 1), desc.u8_at(node + 2) != 0) == tag),
+        KIND_UNION => {
+            let n = desc.u32_at(node + 1) as usize;
+            let fits = |i: usize| packed_fits(desc, desc.u32_at(node + 5 + i * 4) as usize, tag);
+            if (0..n).any(|i| fits(i) == Some(true)) {
+                Some(true)
+            } else if (0..n).all(|i| fits(i) == Some(false)) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        KIND_STRLIT => None,
+        _ => Some(false),
+    }
+}
+
+fn int_tag(width: u8, signed: bool) -> u8 {
+    match (width, signed) {
+        (1, true) => TAG_INT8,
+        (2, true) => TAG_INT16,
+        (4, true) => TAG_INT32,
+        (_, true) => TAG_INT64,
+        (1, false) => TAG_UINT8,
+        (2, false) => TAG_UINT16,
+        (4, false) => TAG_UINT32,
+        (_, false) => TAG_UINT64,
+    }
+}
 
 /// Validate every value of a string-keyed `map` against the value node. Borrows keys and values
 /// straight out of the map (no per-entry allocation); each value is copied by value (16 bytes,
