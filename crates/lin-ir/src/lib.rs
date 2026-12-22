@@ -35,6 +35,7 @@ pub mod sum_unwind;
 pub mod dead_union_result;
 pub mod static_array;
 pub mod unroll_hint;
+pub mod arg_extreme;
 pub mod union_roundtrip;
 pub mod unbox_closure_ret;
 pub mod getset_map_fuse;

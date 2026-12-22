@@ -5094,3 +5094,417 @@ print("${{ "b": { "v": 2 }, ...mp }}")
     assert_eq!(run(src), want);
     assert_eq!(run_rc_exact(src), want);
 }
+
+// Position-of-extreme loops are searched vectorised behind a bounds check (`lin_ir::arg_extreme`).
+// Every check below compares with an expected answer computed here and with the same program built
+// with `LIN_NO_ARGMIN=1`.
+const ARG_IMPORTS: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { arrayAllocateFilled, set, length, push } from "std/array"
+import { for, range, reduce } from "std/iter"
+"#;
+
+const ARG_OPS: [(&str, &str, &str); 4] = [("<", ">", ">="), ("<=", ">=", ">"), (">", "<", "<="), (">=", "<=", "<")];
+
+/// The ways of writing "take `j` if `a[j] OP a[best]`": either operand order, either branch order.
+fn arg_picks(op: usize, j: &str) -> [String; 4] {
+    let (op, mirrored, negated) = ARG_OPS[op];
+    let negated_mirrored = match negated {
+        ">=" => "<=",
+        "<=" => ">=",
+        ">" => "<",
+        _ => ">",
+    };
+    [
+        format!("if a[{j}] {op} a[best] then {j} else best"),
+        format!("if a[best] {mirrored} a[{j}] then {j} else best"),
+        format!("if a[{j}] {negated} a[best] then best else {j}"),
+        format!("if a[best] {negated_mirrored} a[{j}] then best else {j}"),
+    ]
+}
+
+fn arg_recursive(name: &str, ty: &str, pick: &str) -> String {
+    format!(
+        "val {name} = (a: {ty}[], j: Int32, best: Int32, n: Int32): Int32 =>\n  if j >= n then\n    best\n  else\n    {name}(a, j + 1, {pick}, n)\n\n"
+    )
+}
+
+fn arg_reduce(name: &str, ty: &str, pick: &str) -> String {
+    format!(
+        "val {name} = (a: {ty}[], j: Int32, start: Int32, n: Int32): Int32 =>\n  range(j, n).reduce(start, (best, i) => {pick})\n\n"
+    )
+}
+
+/// What the loop computes, or `None` where it would fault.
+fn arg_expected(a: &[i128], j: i64, best: i64, n: i64, op: usize) -> Option<i64> {
+    let mut best = best;
+    for i in j..n {
+        let x = *a.get(usize::try_from(i).ok()?)?;
+        let y = *a.get(usize::try_from(best).ok()?)?;
+        let take = match ARG_OPS[op].0 {
+            "<" => x < y,
+            "<=" => x <= y,
+            ">" => x > y,
+            _ => x >= y,
+        };
+        if take {
+            best = i;
+        }
+    }
+    Some(best)
+}
+
+struct ArgElem {
+    ty: &'static str,
+    suffix: &'static str,
+    lo: i128,
+    hi: i128,
+}
+
+const ARG_ELEMS: [ArgElem; 8] = [
+    ArgElem { ty: "Int32", suffix: "i32", lo: -2147483647, hi: 2147483647 },
+    ArgElem { ty: "Int64", suffix: "i64", lo: -9223372036854775807, hi: 9223372036854775807 },
+    ArgElem { ty: "Int8", suffix: "i8", lo: -127, hi: 127 },
+    ArgElem { ty: "UInt8", suffix: "u8", lo: 0, hi: 255 },
+    ArgElem { ty: "Int16", suffix: "i16", lo: -32767, hi: 32767 },
+    ArgElem { ty: "UInt16", suffix: "u16", lo: 0, hi: 65535 },
+    ArgElem { ty: "UInt32", suffix: "u32", lo: 0, hi: 4294967295 },
+    ArgElem { ty: "UInt64", suffix: "u64", lo: 0, hi: 9223372036854775807 },
+];
+
+/// Arrays for every length, as Lin builders and as the values they hold.
+fn arg_arrays(e: &ArgElem, lengths: &[usize]) -> (String, Vec<Vec<i128>>) {
+    let lit = |v: i128| format!("{v}{}", e.suffix);
+    let (lo, hi) = (e.lo, e.hi);
+    let mut src = String::new();
+    let mut arrays = Vec::new();
+    let mut add = |values: Vec<i128>| {
+        let k = arrays.len();
+        let n = values.len();
+        // The commonest value fills the array; the others are set one by one.
+        let fill = values.first().copied().unwrap_or(lo);
+        src.push_str(&format!("val arr{k}: {}[] = arrayAllocateFilled({n}, {})\n", e.ty, lit(fill)));
+        for (i, v) in values.iter().enumerate().filter(|(_, v)| **v != fill) {
+            src.push_str(&format!("set(arr{k}, {i}, {})\n", lit(*v)));
+        }
+        arrays.push(values);
+    };
+    for &n in lengths {
+        let small = |i: usize| 50 + (i % 3) as i128;
+        add(vec![7; n]);
+        if n == 0 {
+            continue;
+        }
+        if n <= 100 {
+            add((0..n).map(small).collect());
+            add((0..n).map(|i| [hi, lo, 1, hi, lo][i % 5]).collect());
+            add((0..n).map(|i| ((i * 37 + 11) % 101) as i128).collect());
+        }
+        let mut places = vec![0, n - 1, 15, 16, 31, 32, n.saturating_sub(16), n.saturating_sub(17)];
+        places.retain(|p| *p < n);
+        places.sort_unstable();
+        places.dedup();
+        if n > 100 {
+            places.truncate(3);
+            places.push(n - 1);
+        }
+        for p in places {
+            let mut v = vec![50; n];
+            v[p] = lo;
+            v[(p + n / 2) % n] = hi;
+            add(v);
+        }
+    }
+    (src, arrays)
+}
+
+/// `(j, best, n)` for an array of length `len`, as Lin expressions and as values. A call that would
+/// fault (`j < n` with `best` out of bounds) is skipped by both.
+fn arg_calls(len: i64) -> Vec<(&'static str, (i64, i64, i64))> {
+    vec![
+        ("1, 0, len", (1, 0, len)),
+        ("0, 0, len", (0, 0, len)),
+        ("0, len - 1, len", (0, len - 1, len)),
+        ("len / 2, 0, len", (len / 2, 0, len)),
+        ("0, len - 1, len / 2", (0, len - 1, len / 2)),
+        ("if len < 3 then len else 3, len - 1, len", (len.min(3), len - 1, len)),
+        ("len, 0, len", (len, 0, len)),
+        ("len, 99, 2", (len, 99, 2)),
+        ("0, 99, 0", (0, 99, 0)),
+        ("3, -5, 1", (3, -5, 1)),
+    ]
+}
+
+/// Build and run with and without the search; both must print `want`.
+fn arg_differential(src: &str, want: &[String]) {
+    let on = run_env(src, &[]);
+    let off = run_env(src, &[("LIN_NO_ARGMIN", "1")]);
+    assert_eq!(on.len(), want.len());
+    for (i, ((on, off), want)) in on.iter().zip(&off).zip(want).enumerate() {
+        assert_eq!(on, want, "line {i} with the search");
+        assert_eq!(off, want, "line {i} with LIN_NO_ARGMIN=1");
+    }
+}
+
+fn arg_case(e: &ArgElem, lengths: &[usize], every_spelling: bool) {
+    let (builders, arrays) = arg_arrays(e, lengths);
+    let mut defs = String::new();
+    let mut functions = Vec::new();
+    for op in 0..4 {
+        for (s, pick) in arg_picks(op, "j").iter().enumerate().take(if every_spelling { 4 } else { 1 }) {
+            let name = format!("rec{op}_{s}");
+            defs.push_str(&arg_recursive(&name, e.ty, pick));
+            functions.push((name, op));
+        }
+        for (s, pick) in arg_picks(op, "i").iter().enumerate().take(if every_spelling { 4 } else { 1 }) {
+            let name = format!("red{op}_{s}");
+            defs.push_str(&arg_reduce(&name, e.ty, pick));
+            functions.push((name, op));
+        }
+    }
+    let calls: Vec<String> = functions.iter().map(|(f, _)| format!("${{toString({f}(a, j, best, n))}}")).collect();
+    let mut body = format!(
+        "val line = (k: Int32, a: {}[], j: Int32, best: Int32, n: Int32) =>\n  if j >= n || (best >= 0 && best < length(a)) then\n    print(\"${{toString(k)}}: {}\")\n\n",
+        e.ty,
+        calls.join(" "),
+    );
+    body.push_str(&format!("val check = (k: Int32, a: {}[]) =>\n  val len = length(a)\n", e.ty));
+    for (args, _) in arg_calls(0) {
+        body.push_str(&format!("  line(k, a, {args})\n"));
+    }
+    body.push('\n');
+    let mut want = Vec::new();
+    for (k, a) in arrays.iter().enumerate() {
+        body.push_str(&format!("check({k}, arr{k})\n"));
+        let len = a.len() as i64;
+        for (_, (j, best, n)) in arg_calls(len) {
+            if j < n && !(0..len).contains(&best) {
+                continue;
+            }
+            let answers: Vec<String> = functions
+                .iter()
+                .map(|(_, op)| arg_expected(a, j, best, n, *op).expect("an in-bounds call").to_string())
+                .collect();
+            want.push(format!("{k}: {}", answers.join(" ")));
+        }
+    }
+    arg_differential(&format!("{ARG_IMPORTS}{defs}{builders}{body}"), &want);
+}
+
+const ARG_LENGTHS: [usize; 16] = [0, 1, 2, 15, 16, 17, 31, 32, 33, 64, 65, 66, 100, 129, 145, 5000];
+
+#[test]
+fn test_arg_extreme_int32_every_spelling_matches_reference() {
+    arg_case(&ARG_ELEMS[0], &ARG_LENGTHS, true);
+}
+
+#[test]
+fn test_arg_extreme_int64_every_spelling_matches_reference() {
+    arg_case(&ARG_ELEMS[1], &ARG_LENGTHS, true);
+}
+
+#[test]
+fn test_arg_extreme_other_integer_widths_match_reference() {
+    for e in &ARG_ELEMS[2..] {
+        arg_case(e, &[0, 1, 15, 16, 17, 33, 100], false);
+    }
+}
+
+/// Global array and limit, a length limit, a select, inclusive and `!=` counter tests, an offset
+/// index, an `Int64` counter and a captured array.
+#[test]
+fn test_arg_extreme_other_loop_shapes_match_reference() {
+    let src = format!(
+        r#"{ARG_IMPORTS}
+var data = arrayAllocateFilled(200, 0)
+range(0, 200).for(i => set(data, i, (i * 73 + 19) % 101))
+var count = 200
+
+val global = (j: Int32, best: Int32): Int32 =>
+  if j >= count then best
+  else if data[j] < data[best] then global(j + 1, j)
+  else global(j + 1, best)
+
+val byLength = (a: Int32[], j: Int32, best: Int32): Int32 =>
+  if j >= length(a) then best
+  else byLength(a, j + 1, if a[j] < a[best] then j else best)
+
+val inclusive = (a: Int32[], j: Int32, best: Int32, last: Int32): Int32 =>
+  if j <= last then inclusive(a, j + 1, if a[j] > a[best] then j else best, last)
+  else best
+
+val untilEqual = (a: Int32[], j: Int32, best: Int32, n: Int32): Int32 =>
+  if j == n then best
+  else untilEqual(a, 1 + j, if a[j] <= a[best] then j else best, n)
+
+val offset = (a: Int32[], off: Int32, j: Int32, best: Int32, n: Int32): Int32 =>
+  if j >= n then best
+  else offset(a, off, j + 1, if a[off + j] < a[best] then off + j else best, n)
+
+val wide = (a: Int32[], j: Int64, best: Int64, n: Int64): Int64 =>
+  if j >= n then best
+  else wide(a, j + 1i64, if a[j] >= a[best] then j else best, n)
+
+val captured = (a: Int32[]): Int32 =>
+  val pick = (from: Int32) => range(from, length(a)).reduce(0, (best, i) => if a[i] < a[best] then i else best)
+  return pick(1)
+
+val twice = (n: Int32): Int32 =>
+  val low = range(1, n).reduce(0, (best, i) => if data[i] < data[best] then i else best)
+  val high = range(1, n).reduce(0, (best, i) => if data[i] > data[best] then i else best)
+  return low + high
+
+print(toString(global(1, 0)))
+print(toString(global(150, 3)))
+print(toString(byLength(data, 1, 0)))
+print(toString(inclusive(data, 1, 0, 199)))
+print(toString(inclusive(data, 1, 0, 40)))
+print(toString(untilEqual(data, 1, 0, 200)))
+print(toString(offset(data, 50, 0, 0, 150)))
+print(toString(offset(data, -10, 10, 0, 150)))
+print(toString(wide(data, 1i64, 0i64, 200i64)))
+print(toString(captured(data)))
+print(toString(twice(200)))
+"#
+    );
+    let data: Vec<i128> = (0..200).map(|i| (i * 73 + 19) % 101).collect();
+    let go = |j, best, n, op| arg_expected(&data, j, best, n, op).unwrap();
+    let want = [
+        go(1, 0, 200, 0),
+        go(150, 3, 200, 0),
+        go(1, 0, 200, 0),
+        go(1, 0, 200, 2),
+        go(1, 0, 41, 2),
+        go(1, 0, 200, 1),
+        go(50, 0, 200, 0),
+        go(0, 0, 140, 0),
+        go(1, 0, 200, 3),
+        go(1, 0, 200, 0),
+        go(1, 0, 200, 0) + go(1, 0, 200, 2),
+    ]
+    .map(|v| v.to_string());
+    arg_differential(&src, &want);
+}
+
+/// Exit status and stderr of a build that must fault, with the source at a fixed path so the two
+/// builds' messages can be compared whole.
+fn arg_fault(path: &std::path::Path, src: &str, envs: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let bin = path.with_extension("bin");
+    fs::write(path, src).unwrap();
+    let mut cmd = lin_cmd();
+    cmd.args(["build", path.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(workspace_root());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let compile = cmd.output().expect("failed to invoke lin binary");
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let out = Command::new(&bin).output().expect("failed to run compiled binary");
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(&bin);
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn test_arg_extreme_out_of_bounds_faults_as_without_the_search() {
+    let pick = |j: &str| format!("if a[{j}] < a[best] then {j} else best");
+    let defs = format!("{}{}", arg_recursive("rec", "Int32", &pick("j")), arg_reduce("red", "Int32", &pick("i")));
+    let calls = [
+        // limit past the end
+        (0, 0, 41),
+        (1, 0, 5000),
+        (20, 3, 41),
+        // best out of range
+        (1, 40, 40),
+        (1, 4000, 40),
+        (1, -1, 40),
+        // negative index
+        (-1, 0, 40),
+        (-100, 0, -50),
+        // an Int32 limit at its maximum
+        (1, 0, 2147483647),
+    ];
+    let path = workspace_root().join(format!("target/lin_test_arg_{}.lin", TEST_COUNTER.fetch_add(1, Ordering::SeqCst)));
+    for f in ["rec", "red"] {
+        for (j, best, n) in calls {
+            let src = format!(
+                "{ARG_IMPORTS}{defs}val a: Int32[] = arrayAllocateFilled(40, 1)\nprint(\"go\")\nprint(toString({f}(a, {j}, {best}, {n})))\n"
+            );
+            let on = arg_fault(&path, &src, &[]);
+            let off = arg_fault(&path, &src, &[("LIN_NO_ARGMIN", "1")]);
+            assert_eq!(on, off, "{f}({j}, {best}, {n})");
+            assert!(on.2.contains("out of bounds"), "{f}({j}, {best}, {n}) must fault: {on:?}");
+        }
+    }
+}
+
+/// An empty range reads nothing, so a `best` out of range is returned as it is.
+#[test]
+fn test_arg_extreme_empty_range_reads_nothing() {
+    let pick = |j: &str| format!("if a[{j}] < a[best] then {j} else best");
+    let src = format!(
+        "{ARG_IMPORTS}{}{}val a: Int32[] = arrayAllocateFilled(0, 0)\nprint(toString(rec(a, 0, 7, 0)))\nprint(toString(red(a, 5, -3, 2)))\n",
+        arg_recursive("rec", "Int32", &pick("j")),
+        arg_reduce("red", "Int32", &pick("i")),
+    );
+    arg_differential(&src, &["7".to_string(), "-3".to_string()]);
+}
+
+#[test]
+fn test_arg_extreme_search_is_emitted_for_both_source_forms() {
+    let mut defs = String::new();
+    let mut calls = String::new();
+    for op in 0..4 {
+        for (s, pick) in arg_picks(op, "j").iter().enumerate() {
+            defs.push_str(&arg_recursive(&format!("rec{op}_{s}"), "Int32", pick));
+            calls.push_str(&format!("print(toString(rec{op}_{s}(a, 1, 0, 3)))\n"));
+        }
+        for (s, pick) in arg_picks(op, "i").iter().enumerate() {
+            defs.push_str(&arg_reduce(&format!("red{op}_{s}"), "Int64", pick));
+            calls.push_str(&format!("print(toString(red{op}_{s}(b, 1, 0, 3)))\n"));
+        }
+    }
+    let ir = build_ir(&format!("{ARG_IMPORTS}{defs}val a: Int32[] = [3, 1, 2]\nval b: Int64[] = [3i64, 1i64, 2i64]\n{calls}"));
+    assert_eq!(ir.matches("call i64 @__lin_arg").count(), 32);
+    for f in ["min_first_i32", "min_last_i32", "max_first_i32", "max_last_i32", "min_first_i64", "max_last_i64"] {
+        assert!(ir.contains(&format!("define internal i64 @__lin_arg{f}(")), "{f}");
+    }
+}
+
+#[test]
+fn test_arg_extreme_near_misses_are_left_alone() {
+    let near = |ty: &str, extra: &str, step: &str, read: &str| {
+        format!(
+            "{ARG_IMPORTS}{extra}\nval m = (a: {ty}[], j: Int32, best: Int32, n: Int32): Int32 =>\n  if j >= n then best\n  else m(a, j + {step}, if {read} then j else best, n)\n\nval a: {ty}[] = arrayAllocateFilled(8, {})\nprint(toString(m(a, 1, 0, 8)))\n",
+            if ty == "Float64" { "1.5" } else { "1" },
+        )
+    };
+    let less = "a[j] < a[best]";
+    let cases = [
+        ("float elements", near("Float64", "", "1", less)),
+        ("a step of two", near("Int32", "", "2", less)),
+        ("another element read", near("Int32", "", "1", "a[j] < a[best + 1]")),
+        ("an equality test", near("Int32", "", "1", "a[j] == a[best]")),
+        ("a compare with a constant", near("Int32", "", "1", "a[j] < 3")),
+        (
+            "a call in the body",
+            format!(
+                "{ARG_IMPORTS}val m = (a: Int32[], j: Int32, best: Int32): Int32 =>\n  if j >= length(a) then best\n  else\n    print(toString(j))\n    return m(a, j + 1, if a[j] < a[best] then j else best)\n\nprint(toString(m([1, 2], 1, 0)))\n"
+            ),
+        ),
+        (
+            "a push in the body",
+            format!(
+                "{ARG_IMPORTS}var seen: Int32[] = []\nval r = range(1, 3).reduce(0, (best, i) =>\n  push(seen, i)\n  return if seen[i - 1] < seen[best] then i else best\n)\nprint(toString(r))\n"
+            ),
+        ),
+        (
+            "a record array",
+            format!(
+                "{ARG_IMPORTS}type R = {{ \"d\": Int32 }}\nval a: R[] = [{{ \"d\": 2 }}, {{ \"d\": 1 }}]\nprint(toString(range(1, 2).reduce(0, (best, i) => if a[i][\"d\"] < a[best][\"d\"] then i else best)))\n"
+            ),
+        ),
+    ];
+    for (what, src) in cases {
+        assert!(!build_ir(&src).contains("@__lin_arg"), "{what} must not be matched");
+    }
+}
