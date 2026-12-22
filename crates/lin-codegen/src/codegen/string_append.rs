@@ -1,4 +1,4 @@
-//! Appending to a string in place (PERFORMANCE.md § Appending to a string in place).
+//! Appending to a string in place (PERFORMANCE.md § Strings).
 //!
 //! The ownership facts are already in the IR: an interpolation whose first part's references are all
 //! released right after it, or held by a variable the result is about to overwrite, consumes that
