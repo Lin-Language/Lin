@@ -4259,7 +4259,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         let back_block = builder.current_block;
         builder.terminate(Terminator::Jump(header));
         builder.patch_phi_incoming(header, i, body_blk, back_block);
-        builder.patch_phi_incoming_value(header, acc, acc, new_acc_coerced, back_block);
+        builder.patch_phi_incoming_value(header, acc, acc_next, new_acc_coerced, back_block);
         builder.switch_to(exit);
         let result = if is_union_ty(result_type) || acc_ty == *result_type {
             acc

@@ -6105,3 +6105,33 @@ fn test_nested_list_literal_arguments_are_checked_once_per_level() {
     assert_eq!(run(&src), vec!["1"]);
     assert!(started.elapsed().as_secs() < 30, "nested literal arguments took {:?}", started.elapsed());
 }
+
+// A reducer passed through a generic wrapper is called directly, and its result must reach the next step.
+#[test]
+fn test_reduce_in_a_generic_wrapper_accumulates_every_step() {
+    let src = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+type R = { "n": Int32, "s": String }
+val fold = <T>(ys: Int32[], init: T, f: (T, Int32) => T): T => ys.reduce(init, f)
+print(fold([1, 2, 3], 100, (a: Int32, x: Int32): Int32 => a + x))
+print(fold([1, 2, 3], "", (a: String, x: Int32): String => "${a}${x}"))
+print(fold([1, 2, 3], { "n": 0, "s": "" }, (a: R, x: Int32): R => { "n": a["n"] + x, "s": "${a["s"]}${x}" }))
+print(fold([1, 2, 3], ["z"], (a: String[], x: Int32): String[] => ["${x}${a[0]}"]))
+"#;
+    let want = vec!["106", "123", r#"{"n": 6, "s": "123"}"#, r#"["321z"]"#];
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+    assert_eq!(run(src), want);
+}
+
+#[test]
+fn test_reduce_in_a_generic_wrapper_with_a_scalar_accumulator_does_not_return_the_initial_value() {
+    let src = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val fold = <T>(ys: Int32[], init: T, f: (T, Int32) => T): T => ys.reduce(init, f)
+print(fold([1, 2, 3], 100, (a: Int32, x: Int32): Int32 => a + x))
+print(fold([1, 2, 3], 1.5, (a: Float64, x: Int32): Float64 => a + x))
+"#;
+    assert_eq!(run(src), vec!["106", "7.5"]);
+}
