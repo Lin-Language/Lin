@@ -5702,3 +5702,162 @@ print(toString(positions))
         ]
     );
 }
+
+// A tuple of one numeric type is a `T[]` wherever its static type says so (#1057): nested in a list,
+// through a union, or behind a function type, where no conversion happens on the way.
+const TUPLE_AS_LIST_CASES: &[(&str, &str, &[&str])] = &[
+    (
+        "union narrowed to the list member",
+        r#"import { print } from "std/io"
+type I64s = Int64[]
+val k = (b: [Int64, Int64] | Int64[]) =>
+  if b is I64s then print("${b[0]} ${b[1]}") else print("tuple")
+k([1, 5])
+"#,
+        &["1 5"],
+    ),
+    (
+        "nested in a list",
+        r#"import { print } from "std/io"
+import { length } from "std/array"
+import { range, reduce } from "std/iter"
+type M = [Float64, Float64]
+val firsts = (xss: Float64[][]): Float64 =>
+  range(0, length(xss)).reduce(0.0, (a, i) => a + xss[i][0])
+val second = <T>(xss: T[][]): T => xss[1][1]
+val r0: M = [1.5, 2.5]
+val r1: M = [3.0, 4.0]
+val rows = [r0, r1]
+print("${firsts(rows)} ${second(rows)}")
+"#,
+        &["4.5 4.0"],
+    ),
+    (
+        "behind a function type",
+        r#"import { print } from "std/io"
+val mk = (a: Float64, b: Float64): [Float64, Float64] => [a, b]
+val apply = (f: (Float64, Float64) => Float64[]): Float64 => f(1.0, 2.0)[1]
+print("${apply(mk)}")
+"#,
+        &["2.0"],
+    ),
+    (
+        "a generic pair literal with an indexed position",
+        r#"import { print } from "std/io"
+import { entries } from "std/object"
+val m: { Int32: Int32 } = { 3: 4 }
+val pair0 = (xss: Int32[][]): Int32 => xss[0][0] * 10 + xss[0][1]
+print("${pair0(m.entries())}")
+"#,
+        &["34"],
+    ),
+    (
+        "writes through the list member reach the tuple",
+        r#"import { print } from "std/io"
+import { set } from "std/array"
+type Words = Int64[]
+val write = (b: [Int64, Int64] | Int64[]) =>
+  if b is Words then
+    b[0] = 9
+    b.set(1, 8)
+val t: [Int64, Int64] = [1, 2]
+write(t)
+print("${t} ${t[0]} ${t[1]}")
+"#,
+        &["[9, 8] 9 8"],
+    ),
+    (
+        "tuple reads, writes and patterns",
+        r#"import { print } from "std/io"
+val u: [Float64, Float64] = [1.5, 2.5]
+u[0] = 3.5
+val [p, q] = u
+print("${u} ${u[0]} ${u[1]} ${p} ${q} ${u == [3.5, 2.5]}")
+match u
+  is [3.5, y] => print("matched ${y}")
+  else => print("no match")
+val bytes: [UInt8, UInt8] = [200, 100]
+val loose: [Int32 | String, UInt8] = [7, 1]
+val view: [UInt8 | String, UInt8] = bytes
+val any: [AnyVal, Int32] = [1, 2]
+any[0] = "s"
+print("${bytes[0] + bytes[1]} ${view[1]} ${loose[1]} ${any}")
+"#,
+        &["[3.5, 2.5] 3.5 2.5 3.5 2.5 true", "matched 2.5", "44 100 1 [\"s\", 2]"],
+    ),
+    (
+        "tuples narrowed out of dynamic data",
+        r#"import { print } from "std/io"
+import { push } from "std/array"
+type Pair = [Float64, Float64]
+type Longs = [Int64, Int64]
+val both = (pair: Pair): Float64 => pair[0] + pair[1]
+val tagged: AnyVal[] = []
+tagged.push(1.5)
+tagged.push(2.5)
+val t: AnyVal = tagged
+val packed: AnyVal = [3.5, 4.5]
+val narrow: Int32[] = [5, 6]
+val n: AnyVal = narrow
+if t is Pair then print("${both(t)}")
+if packed is Pair then print("${both(packed)}")
+if n is Longs then print("${n[0] + n[1]}")
+"#,
+        &["4.0", "8.0", "11"],
+    ),
+    (
+        "decoded tuples",
+        r#"import { print } from "std/io"
+import { push } from "std/array"
+type Pairs = [Float64, Float64][]
+val second01 = (xss: Float64[][]): Float64 => xss[0][1]
+val inner: AnyVal[] = []
+inner.push(1.5)
+inner.push(2.5)
+val data: AnyVal = [inner]
+val decoded = Pairs.fromJson(data)
+match decoded
+  is Error => print("error")
+  else => print("${second01(decoded)} ${decoded[0][1]}")
+"#,
+        &["2.5 2.5"],
+    ),
+];
+
+#[test]
+fn test_tuple_of_one_numeric_type_reads_as_a_list() {
+    run_cases(TUPLE_AS_LIST_CASES);
+}
+
+#[test]
+fn test_tuple_store_that_does_not_fit_the_buffer_faults() {
+    let err = run_expecting_fault(
+        r#"import { print } from "std/io"
+val a: [Int32, Int32] = [1, 2]
+val b: [Int32 | String, Int32] = a
+b[0] = "x"
+"#,
+    );
+    assert!(err.contains("cannot store a String into a flat Int32 array"), "{err}");
+}
+
+/// Union values written into a packed tuple through a looser tuple type leave no box behind.
+#[test]
+fn test_tuple_union_store_into_packed_buffer_does_not_leak() {
+    const SRC: &str = r#"
+import { for, range } from "std/iter"
+val pick = (i: Int32): Float64 | Null => if i >= 0 then 1.5 else null
+val t: [Float64, Float64] = [0.5, 0.5]
+val u: [Float64 | Null, Float64] = t
+range(0, 600).for(i =>
+  u[0] = pick(i)
+  val fresh: [Float64, Float64] = [1.0, 2.0]
+  val rows = [fresh]
+)
+"#;
+    let few = leak_counts_with_leak_runtime_env(SRC, "tuple_store_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&SRC.replace("range(0, 600)", "range(0, 1200)"), "tuple_store_b", &[]);
+    if let (Some((few_live, _)), Some((many_live, _))) = (few, many) {
+        assert_eq!(few_live, many_live, "live allocations grow with the number of stores");
+    }
+}

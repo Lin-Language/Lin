@@ -932,6 +932,16 @@ unsafe fn finish_map(
     Ok(None)
 }
 
+/// The flat-array element tag of a numeric target node.
+unsafe fn flat_tag(desc: &Desc, node: usize) -> Option<u8> {
+    let elem = unwrap_node(desc, node);
+    match desc.u8_at(elem) {
+        KIND_FLOAT => Some(if desc.u8_at(elem + 1) == 4 { TAG_FLOAT32 } else { TAG_FLOAT64 }),
+        KIND_INT => Some(int_elem_tag(desc.u8_at(elem + 1), desc.u8_at(elem + 2) != 0)),
+        _ => None,
+    }
+}
+
 unsafe fn decode_array(
     value: *const u8,
     desc: &Desc,
@@ -959,13 +969,7 @@ unsafe fn decode_array(
     // Already the target's flat representation (e.g. an `Int64[]` literal into `Int64[]`): any
     // element is a number of that kind, so validate in one pass and keep the original (zero-copy).
     if !fixed && !in_map && !arr.is_null() {
-        let elem = unwrap_node(desc, desc.u32_at(n + 1) as usize);
-        let target = match desc.u8_at(elem) {
-            KIND_FLOAT => Some(if desc.u8_at(elem + 1) == 4 { TAG_FLOAT32 } else { TAG_FLOAT64 }),
-            KIND_INT => Some(int_elem_tag(desc.u8_at(elem + 1), desc.u8_at(elem + 2) != 0)),
-            _ => None,
-        };
-        if target == Some((*arr).elem_tag) {
+        if flat_tag(desc, desc.u32_at(n + 1) as usize) == Some((*arr).elem_tag) {
             validate(value, desc, n, path, Cx { is_mode: false, in_map })?;
             return Ok(None);
         }
@@ -1013,12 +1017,14 @@ unsafe fn decode_array(
     // element type's FLAT stride, so hand back the flat representation (#174): a tagged array of
     // converted elements would be read as packed scalars (garbage). Not under a string-keyed map,
     // whose values keep the tagged form.
-    if !fixed && !in_map {
-        let elem = unwrap_node(desc, desc.u32_at(n + 1) as usize);
-        let tag = match desc.u8_at(elem) {
-            KIND_FLOAT => Some(if desc.u8_at(elem + 1) == 4 { TAG_FLOAT32 } else { TAG_FLOAT64 }),
-            KIND_INT => Some(int_elem_tag(desc.u8_at(elem + 1), desc.u8_at(elem + 2) != 0)),
-            _ => None,
+    // A fixed-length array of one numeric type is packed like the `T[]` it can be viewed as.
+    if !in_map {
+        let tag = if fixed {
+            let position = |i: usize| flat_tag(desc, desc.u32_at(n + 5 + i * 4) as usize);
+            let count = desc.u32_at(n + 1) as usize;
+            (count > 0).then(|| position(0)).flatten().filter(|t| (1..count).all(|i| position(i) == Some(*t)))
+        } else {
+            flat_tag(desc, desc.u32_at(n + 1) as usize)
         };
         if let Some(tag) = tag {
             let src = if out.is_null() { arr as *mut LinArray } else { out };
