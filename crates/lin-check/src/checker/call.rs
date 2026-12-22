@@ -804,7 +804,7 @@ impl Checker {
             _ => func_ty,
         };
 
-        let (typed_args, mut result_type) = match &func_ty {
+        let (mut typed_args, mut result_type) = match &func_ty {
             Type::Function { params, ret, required, .. } => {
                 // Opaque `Function` annotation (resolve.rs: `func([TypeVar(MAX)], TypeVar(MAX))`):
                 // a bare `Function` type means "any function" — accept any arity and return a
@@ -2152,14 +2152,81 @@ impl Checker {
             }
         }
 
-        Ok(TypedExpr::Call {
+        // `concat` of two lists of one element type is a list of that type (#1073). The function itself
+        // returns `AnyVal`, so the call is converted here, as a declared `val` would convert it.
+        let concat_of = match func {
+            Expr::Ident(callee, _) if !partial && self.is_std_iter_concat(callee) => {
+                self.concat_list_type(args, &mut typed_args, expected_result.as_ref())
+            }
+            _ => None,
+        };
+
+        let call = TypedExpr::Call {
             func: Box::new(typed_func),
             args: typed_args,
-            result_type,
+            result_type: result_type.clone(),
             is_tail,
             partial,
             span,
+        };
+        Ok(match concat_of {
+            Some(list) => TypedExpr::Coerce { span, from: result_type, to: list, expr: Box::new(call) },
+            None => call,
         })
+    }
+
+    fn is_std_iter_concat(&self, local_name: &str) -> bool {
+        self.import_origins.get(local_name).is_some_and(|(m, e)| m == "std/iter" && e == "concat")
+    }
+
+    /// The list type a `concat(a, b)` call has, or `None` to leave it `AnyVal`: when the two are not
+    /// lists of one concrete element type, or when a list of another element type is expected, which
+    /// takes a converted copy of the `AnyVal`. A list literal argument takes the expected element type.
+    fn concat_list_type(&mut self, args: &[Expr], typed_args: &mut [TypedExpr], expected: Option<&Type>) -> Option<Type> {
+        if args.len() != 2 || typed_args.len() != 2 {
+            return None;
+        }
+        let expected_list = expected.and_then(|t| match t {
+            Type::Array(_) => Some(t.clone()),
+            Type::Union(arms) => {
+                let mut lists = arms.iter().filter(|a| matches!(a, Type::Array(_)));
+                lists.next().filter(|_| lists.next().is_none()).cloned()
+            }
+            _ => None,
+        });
+        if let Some(list) = expected_list.as_ref().filter(|t| !t.contains_type_var()) {
+            for (arg, typed) in args.iter().zip(typed_args.iter_mut()) {
+                if super::expr::all_tails_array_literals(arg) && typed.ty() != *list {
+                    let snap = self.checker_state_snapshot();
+                    match self.check_expr(arg, list) {
+                        Ok(t) => *typed = t,
+                        Err(_) => self.restore_checker_state(snap),
+                    }
+                }
+            }
+        }
+        let is_empty_literal = |e: &Expr| matches!(e, Expr::Array(els, _, _) if els.is_empty());
+        let elem_of = |e: &Expr, t: Type| match t {
+            Type::Array(elem) if !is_empty_literal(e) => Some(Some(*elem)),
+            Type::Array(_) => Some(None),
+            _ => None,
+        };
+        let a = elem_of(&args[0], typed_args[0].ty())?;
+        let b = elem_of(&args[1], typed_args[1].ty())?;
+        let elem = match (a, b) {
+            (Some(a), Some(b)) if a == b => a,
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            _ => return None,
+        };
+        if elem.contains_type_var() {
+            return None;
+        }
+        let list = Type::Array(Box::new(elem));
+        match expected_list {
+            Some(want) if want != list && matches!(expected, Some(Type::Array(_))) => None,
+            _ => Some(list),
+        }
     }
 
     /// ADR-014: select the overload of `name` to call, given the argument expressions. Returns the

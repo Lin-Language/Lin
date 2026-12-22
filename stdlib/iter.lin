@@ -166,7 +166,7 @@ export val iter = <S, T>(init: () => S, hasNext: (S) => Boolean, next: (S) => S,
 // `AnyVal[]`. Over streams (`s.lines().concat(other.lines())`) the result is a lazy concatenated Stream.
 // @param a  the first iterable (Array, Iterator, or Stream).
 // @param b  the second iterable, appended after `a`.
-// @returns the concatenation; flat when both inputs are the same flat type, tagged/`AnyVal[]` otherwise.
+// @returns the concatenation: a `T[]` for two lists of one element type `T`, an `AnyVal[]` otherwise.
 // @example concat([1, 2], [3, 4])   // [1, 2, 3, 4]
 export val concat = <A, B>(a: A[] | Iterator | Stream, b: B[] | Iterator | Stream): AnyVal =>
   // Return stays `AnyVal` because `concat` may mix element types across its two operands, and

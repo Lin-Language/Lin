@@ -6798,3 +6798,60 @@ fn test_sum_type_results_of_combinators_in_generic_wrappers() {
     let local = format!("{header}{}{SUM_WRAPPERS_BODY}", SUM_WRAPPERS.replace("export ", ""));
     assert_eq!(run_asan_case(&local, false, false), Some(out), "local");
 }
+
+// `concat` of two lists of one element type is a list of that type, built at the width expected (#1073).
+#[test]
+fn test_concat_of_one_element_type_is_a_list_of_it() {
+    let src = r#"import { print } from "std/io"
+import { concat, range } from "std/iter"
+type R = { "n": Int32 }
+val opt = (v: Int64[] | Null): Null => if v != null then print("${v} ${v[1]}")
+val plain = (v: Int64[]): Null => print("${v} ${v[1]}")
+val both = <T>(p: T[], q: T[]): T[] => concat(p, q)
+val run = (): Null =>
+  val xs: Int32[] = [1, 2]
+  val ys: Int64[] = [3, 4]
+  val ss: String[] = ["a"]
+  opt([1, 2].concat([3]))
+  opt(concat(ys, ys))
+  opt([5].concat(ys))
+  plain([1, 2].concat([3]))
+  plain(concat(xs, xs))
+  val wide: Int64[] = concat(xs, xs)
+  val narrow: UInt8[] = concat([5], [6])
+  print("${wide} ${narrow}")
+  val nested: Int32[][] = concat([[1]], [[2, 3]])
+  val twice = concat(nested, nested)
+  print("${twice[3][1] + 1}")
+  val rs: R[] = [{ "n": 1 }]
+  val rr = concat(rs, rs)
+  print("${rr} ${rr[1]["n"] + 1}")
+  print("${both(ys, ys)[2]} ${both(ss, ss)}")
+  var acc: Int32[] = []
+  acc = concat(acc, xs)
+  acc = acc.concat([7])
+  print("${acc}")
+  print("${concat(xs, ss)} ${concat(ys, xs)} ${concat(range(0, 2), xs)}")
+run()
+"#;
+    let want: Vec<String> = [
+        "[1, 2, 3] 2",
+        "[3, 4, 3, 4] 4",
+        "[5, 3, 4] 3",
+        "[1, 2, 3] 2",
+        "[1, 2, 1, 2] 2",
+        "[1, 2, 1, 2] [5, 6]",
+        "4",
+        r#"[{"n": 1}, {"n": 1}] 2"#,
+        r#"3 ["a", "a"]"#,
+        "[1, 2, 7]",
+        r#"[1, 2, "a"] [3, 4, 1, 2] [0, 1, 1, 2]"#,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+    assert_eq!(run_asan_case(src, false, false), Some(want));
+}
