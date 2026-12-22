@@ -2956,6 +2956,11 @@ fn find_carry_ty(result_type: &Type) -> Type {
     if crate::repr::nullable_sum(result_type).is_some() { result_type.clone() } else { Type::TypeVar(u32::MAX) }
 }
 
+/// A box-typed phi takes the `Null` constant as it is; a node-typed one takes it as the null node.
+fn find_carry_null(null: Temp, carry: &Type, builder: &mut FuncBuilder) -> Temp {
+    if matches!(carry, Type::TypeVar(_)) { null } else { coerce_arg_to_param_repr(null, &Type::Null, carry, builder) }
+}
+
 fn find_carry_elem(elem: Temp, elem_ty: &Type, carry: &Type, builder: &mut FuncBuilder) -> Temp {
     if matches!(carry, Type::TypeVar(_)) {
         box_to_json(elem, elem_ty, builder)
@@ -2978,7 +2983,7 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         let len = source.len(&iterable_ty, builder);
         let zero = builder.const_temp(Const::Int(0, Type::Int64));
         let null_val = builder.const_temp(Const::Null);
-        let null_val = coerce_arg_to_param_repr(null_val, &Type::Null, &carry, builder);
+        let null_val = find_carry_null(null_val, &carry, builder);
         let false_val = builder.const_temp(Const::Bool(false));
         let preheader = builder.current_block;
         let header = builder.alloc_block("find_header");
@@ -3068,7 +3073,7 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         let len = source.len(&iterable_ty, builder);
         let zero = builder.const_temp(Const::Int(0, Type::Int64));
         let null_val = builder.const_temp(Const::Null);
-        let null_val = coerce_arg_to_param_repr(null_val, &Type::Null, &carry, builder);
+        let null_val = find_carry_null(null_val, &carry, builder);
 
         let preheader = builder.current_block;
         let header = builder.alloc_block("find_header");
