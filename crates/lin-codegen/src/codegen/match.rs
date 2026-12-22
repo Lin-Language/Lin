@@ -413,6 +413,7 @@ impl<'ctx> Codegen<'ctx> {
         val: BasicValueEnum<'ctx>,
         target: &Type,
         named_defs: &[(String, Type)],
+        deferred: bool,
     ) -> inkwell::values::IntValue<'ctx> {
         let bool_ty = self.context.bool_type();
         if !val.is_pointer_value() {
@@ -422,7 +423,7 @@ impl<'ctx> Codegen<'ctx> {
         let i8_ty = self.context.i8_type();
         let desc_ptr = self.emit_from_json_descriptor(target, named_defs);
         let matches_fn = self.get_or_declare_fn(
-            "lin_matches_schema",
+            if deferred { "lin_matches_schema_deferred" } else { "lin_matches_schema" },
             i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
         );
         let r_i8 = self

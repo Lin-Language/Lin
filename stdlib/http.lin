@@ -54,6 +54,7 @@ export val fetchWith = (url: String, options: HttpOptions): HttpResponse | Error
   lin_http_fetch_with(url, options)
 
 // GET `url` and parse the response body as JSON.
+// `is` does not convert `1` to a float: decode with `T.fromJson(value)` when a float is expected.
 // @param url  the URL to fetch.
 // @returns the parsed JSON value, or an `Error` if the request fails (the error is passed through
 //          unparsed).
@@ -124,6 +125,7 @@ export val badRequest = (message: String): HttpResponse =>
   }
 
 // Parse a request's body as JSON.
+// `is` does not convert `1` to a float: decode with `T.fromJson(value)` when a float is expected.
 // @param req  the `HttpRequest`, or any record with a String `body` field (that field is parsed).
 // @returns the parsed JSON value, or an `Error` if the body is not valid JSON.
 export val parseBody = (req: { "body": String }): AnyVal | Error =>

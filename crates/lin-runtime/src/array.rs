@@ -19,7 +19,8 @@ use std::alloc::{alloc, alloc_zeroed, dealloc, realloc, Layout};
 pub struct LinArray {
     pub refcount: u32,
     pub elem_tag: u8,
-    _pad3: [u8; 3],
+    /// `[0]` narrowed to a list of non-numbers, `[1]` reachable from another thread (see `narrow`).
+    pub(crate) _pad3: [u8; 3],
     pub len: u64,
     pub cap: u64,
     pub data: *mut LinArrayElem,
@@ -81,7 +82,7 @@ unsafe fn array_elem_layout(cap: u64) -> Layout {
 /// The data buffer MUST be freed with the same layout it was allocated with, so this
 /// must match each flat family's `$alloc`/`$free` (e.g. lin_flat_array_alloc_u8 uses
 /// size_of::<u8>()). Using the tagged 16-byte layout to free a flat array corrupts the heap.
-fn flat_elem_size_align(elem_tag: u8) -> (usize, usize) {
+pub(crate) fn flat_elem_size_align(elem_tag: u8) -> (usize, usize) {
     use crate::tagged::*;
     match elem_tag {
         TAG_INT32 | TAG_UINT32 | TAG_FLOAT32 => (4, 4),
@@ -1460,7 +1461,7 @@ fn flat_set_value_name(tag: u8) -> &'static str {
 /// point) calls this.
 ///
 /// Arrays are shared by pointer and a statically typed `Int32[]` alias reads/writes the buffer inline
-/// as raw scalars, so an array's representation must never change under a possible alias (widening in
+/// as raw scalars, so a packed array's representation must never change (widening in
 /// place corrupted the alias, even when the array looked unshared). The store is therefore a clear
 /// runtime fault instead of a silent truncation to 0. Numeric values keep the existing narrowing
 /// store, and a Bool into a flat Bool array is a matching store.

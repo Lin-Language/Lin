@@ -1284,6 +1284,14 @@ pub(crate) fn lower_match_pattern(
         // Deep-validate field types recursively via the `fromJson` structural walker (ADR-029).
         // `scrut` is the already-boxed scrutinee; `MatchesSchema` borrows it (no ownership change).
         TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(target, named_defs, _)) => {
+            if list_test_decided_by_tag(scrut_ty, target) {
+                if is_definitely_subtype(scrut_ty, target) {
+                    return PatternTest::Always;
+                }
+                let dst = builder.alloc_temp(Type::Bool);
+                builder.emit(Instruction::IsType { dst, val: scrut, ty: target.clone() });
+                return PatternTest::Cond(dst);
+            }
             // FAST PATH: when the scrutinee's static type is a closed concrete union
             // the value is type-guaranteed to conform to exactly one variant, so a
             // cheap discriminator (StrLit field value / field presence) suffices to
@@ -1306,7 +1314,9 @@ pub(crate) fn lower_match_pattern(
                 val,
                 target: target.clone(),
                 named_defs: named_defs.clone(),
+                deferred: builder.compound_pattern > 0,
             });
+            builder.deferred_narrowing |= builder.compound_pattern > 0;
             PatternTest::Cond(dst)
         }
         TypedMatchPattern::Is(tp) => {
@@ -1321,6 +1331,13 @@ pub(crate) fn lower_match_pattern(
                 return test;
             }
             let dst = builder.alloc_temp(Type::Bool);
+            // A list test that only became one by specialising a generic `is T`.
+            if names_a_list(&check_ty) && !list_test_decided_by_tag(scrut_ty, &check_ty) {
+                let deferred = builder.compound_pattern > 0;
+                builder.emit(Instruction::MatchesSchema { dst, val: scrut, target: check_ty, named_defs: vec![], deferred });
+                builder.deferred_narrowing |= deferred;
+                return PatternTest::Cond(dst);
+            }
             builder.emit(Instruction::IsType {
                 dst,
                 val: scrut,
@@ -1335,6 +1352,36 @@ pub(crate) fn lower_match_pattern(
         }
         TypedMatchPattern::Has(tp) => lower_object_pattern_test(tp, scrut, scrut_ty, false, builder, ctx),
     }
+}
+
+fn union_members(ty: &Type) -> &[Type] {
+    match ty {
+        Type::Union(members) => members,
+        other => std::slice::from_ref(other),
+    }
+}
+
+/// An `is` target that is an array or tuple type (or a union holding one) with elements to check.
+pub(crate) fn names_a_list(ty: &Type) -> bool {
+    union_members(ty).iter().any(|m| match m {
+        Type::Array(elem) => !matches!(**elem, Type::TypeVar(_)),
+        Type::FixedArray(_) => true,
+        _ => false,
+    })
+}
+
+/// Whether `is <target>` over a list type needs no look at the elements: every list the scrutinee's
+/// static type allows is already one of the target's lists.
+pub(crate) fn list_test_decided_by_tag(scrut_ty: &Type, target: &Type) -> bool {
+    let is_list = |t: &Type| matches!(t, Type::Array(_) | Type::FixedArray(_));
+    let targets = union_members(target);
+    targets.iter().any(is_list)
+        && !targets.iter().any(|t| matches!(t, Type::Object { .. } | Type::Map { .. } | Type::Named(_)))
+        && union_members(scrut_ty).iter().all(|m| match m {
+            Type::TypeVar(_) | Type::Named(_) => false,
+            m if is_list(m) => targets.iter().any(|t| is_list(t) && is_definitely_subtype(m, t)),
+            _ => true,
+        })
 }
 
 /// ADR-010: `is L` where `L` is (or is a union containing) a string/integer LITERAL type tests by
@@ -1406,6 +1453,38 @@ pub(crate) fn lower_literal_type_test(
 /// sub-tests only run once the length check has passed (branch + Phi) so an out-of-range index is
 /// never evaluated.
 pub(crate) fn lower_array_pattern_test(
+    elements: &[TypedPattern],
+    at_least: bool,
+    scrut: Temp,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> PatternTest {
+    builder.compound_pattern += 1;
+    let test = array_pattern_parts(elements, at_least, scrut, builder, ctx);
+    settle_compound(test, builder)
+}
+
+/// Close one level of a compound pattern; the outermost applies or drops what its parts recorded.
+fn settle_compound(test: PatternTest, builder: &mut FuncBuilder) -> PatternTest {
+    builder.compound_pattern -= 1;
+    if builder.compound_pattern == 0 && std::mem::take(&mut builder.deferred_narrowing) {
+        let matched = match test {
+            PatternTest::Cond(c) => c,
+            PatternTest::Always => builder.const_temp(Const::Bool(true)),
+        };
+        let dst = builder.alloc_temp(Type::Null);
+        builder.emit(Instruction::Call {
+            dst,
+            callee: CallTarget::Named("lin_narrow_settle".to_string()),
+            args: vec![matched],
+            ret_ty: Type::Null,
+        });
+        return PatternTest::Cond(matched);
+    }
+    test
+}
+
+fn array_pattern_parts(
     elements: &[TypedPattern],
     at_least: bool,
     scrut: Temp,
@@ -1514,6 +1593,19 @@ pub(crate) fn lower_object_pattern_test(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> PatternTest {
+    builder.compound_pattern += 1;
+    let test = object_pattern_parts(tp, scrut, static_ty, is_form, builder, ctx);
+    settle_compound(test, builder)
+}
+
+fn object_pattern_parts(
+    tp: &TypedPattern,
+    scrut: Temp,
+    static_ty: &Type,
+    is_form: bool,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> PatternTest {
     // Heap-field SumNode Stage 3: `HasPattern` (→ `lin_value_has_field`) checks the tag byte at
     // offset 0 of the pointer, expecting a TaggedVal. A raw `*SumNode` has its RC field at offset 0
     // (not a tag byte), so `lin_value_has_field` misidentifies it and returns false for every field.
@@ -1601,8 +1693,9 @@ pub(crate) fn lower_object_pattern_test(
                     TypedPattern::TypeCheckDeep(target, named_defs, _) => {
                         let dst = builder.alloc_temp(Type::Bool);
                         builder.emit(Instruction::MatchesSchema {
-                            dst, val: got, target: target.clone(), named_defs: named_defs.clone(),
+                            dst, val: got, target: target.clone(), named_defs: named_defs.clone(), deferred: true,
                         });
+                        builder.deferred_narrowing = true;
                         dst
                     }
                     other => {

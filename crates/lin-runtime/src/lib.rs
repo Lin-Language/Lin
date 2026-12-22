@@ -65,6 +65,7 @@ pub mod io;
 pub mod jq;
 pub mod json;
 pub mod map;
+pub mod narrow;
 pub mod math;
 pub mod memory;
 pub mod net;
