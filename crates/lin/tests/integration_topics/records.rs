@@ -6366,7 +6366,7 @@ print(toString(f(e)))
 /// the exact ownership verifier (it reported the merge as leaked; the re-projected source is now
 /// released, and a match merge whose arms all hand it a +1 is owned like an `if`'s).
 #[test]
-fn test_reordered_nullable_record_through_if_and_match_is_reprojected() {
+fn test_reordered_nullable_record_through_if_and_match_is_the_same_record() {
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
 type Pt = { "x": Int32, "y": Int32 }
@@ -6399,7 +6399,7 @@ print(toString(keepM(1, r) + keepM(2, r)))
 print(toString(r))
 "#;
     let expected = vec![
-        "4", r#"{"x": 4, "y": 3}"#, "null", "4", "null", "6", r#"{"x": 6, "y": 5}"#, "4", "null", "1",
+        "4", r#"{"y": 3, "x": 4}"#, "null", "4", "null", "6", r#"{"x": 6, "y": 5}"#, "4", "null", "1",
         r#"{"y": 3, "x": 4}"#,
     ];
     assert_eq!(run(src), expected);
@@ -10775,6 +10775,287 @@ l.for(x => print(show(x)))
     );
 }
 
+// Field order is no part of a record's type: a record written in another order than a parameter or
+// variable declares is read at the right fields and written in place (#1145).
+#[test]
+fn test_a_record_in_another_field_order_is_read_and_written_in_place() {
+    check_shared(
+        r##"import { print } from "std/io"
+import { keys } from "std/object"
+type $T = { "flag": Boolean, "s": String, "n": Int32, "big": Int64, "in": { "p": Int32, "q": String } }
+val dump = (r: $T): String => "${r["flag"]} ${r["s"]} ${r["n"]} ${r["big"]} ${r["in"]["p"]} ${r["in"]["q"]}"
+val bump = (r: $T): Null =>
+  r["n"] = r["n"] + 1
+  r["in"]["p"] = r["in"]["p"] + 1
+  return null
+val gen = <A>(h: { "r": { "x": A, "s": String, "n": Int32 } }): String => "${h["r"]["x"]} ${h["r"]["s"]} ${h["r"]["n"]}"
+val inline = (h: { "r": { "s": String, "n": Int32 } }): Null =>
+  h["r"]["n"] = h["r"]["n"] + 10
+  return null
+val o = { "in": { "q": "qq", "p": 5 }, "big": 10000000000, "n": 1, "s": "str", "flag": true }
+val t: $T = o
+bump(t)
+print(dump(o))
+val l: $T[] = [o]
+bump(l[0])
+print(dump(o))
+val m: { String: $T } = {}
+m["k"] = o
+val g = m["k"]
+if g != null then bump(g)
+val u: $T | String = o
+if u is $T then bump(u)
+val a: AnyVal = o
+if a is $T then bump(a)
+print(dump(o))
+print(o)
+print(keys(o))
+print(gen({ "r": { "n": 1, "s": "x", "x": 5 } }))
+val w = { "r": { "n": 1, "s": "x" } }
+inline(w)
+print(w)
+"##,
+        &[
+            "true str 2 10000000000 6 qq",
+            "true str 3 10000000000 7 qq",
+            "true str 6 10000000000 10 qq",
+            r#"{"in": {"q": "qq", "p": 10}, "big": 10000000000, "n": 6, "s": "str", "flag": true}"#,
+            r#"["in", "big", "n", "s", "flag"]"#,
+            "5 x 1",
+            r#"{"r": {"n": 11, "s": "x"}}"#,
+        ],
+    );
+}
+
+// A record prints and serialises in the order it was created with, however it is stored: in a list,
+// a frozen list, on another thread, through another module's type. `keys`, `entries` and a spread
+// follow the type it is read at (#1145).
+#[test]
+fn test_a_record_keeps_its_own_field_order_wherever_it_is_stored() {
+    let lib = TempProject::new("field_order", &[(
+        "lib.lin",
+        "export type T = { \"n\": Int32, \"m\": Int32 }\n\
+         export val bump = (t: T): Null =>\n  t[\"n\"] = t[\"n\"] + 1\n  return null\n",
+    )]);
+    let src = format!(
+        r##"import {{ print }} from "std/io"
+import {{ concat, map }} from "std/iter"
+import {{ push, set, sortBy }} from "std/array"
+import {{ keys, entries }} from "std/object"
+import {{ toString }} from "std/string"
+import {{ toJson }} from "std/json"
+import {{ async, await, frozen }} from "std/async"
+import {{ T, bump }} from "{}"
+val o = {{ "m": 5, "n": 6 }}
+val t: T = o
+bump(t)
+print(o)
+print(t.toString())
+print(toJson(t))
+print(keys(t))
+print(entries(t))
+print({{ ...t }})
+print(t == {{ "n": 7, "m": 5 }})
+val a = {{ "n": 1, "m": 2 }}
+val xs: T[] = [a]
+xs.push(o)
+print(xs)
+print(xs[1])
+xs.set(0, o)
+print(xs.concat([a]))
+print(xs.sortBy(x => x["n"]))
+print(frozen(xs))
+val mixed: T[] = [{{ "n": 1, "m": 2 }}]
+val b = {{ "m": 3, "n": 4 }}
+mixed.push(b)
+val f = frozen(mixed)
+print(f)
+print(f[1])
+val c = {{ "m": 8, "n": 9 }}
+val zs: T[] = [c]
+val p = async(() => zs)
+print(await(p))
+"##,
+        lib.path("lib")
+    );
+    let want = [
+        r#"{{"m": 5, "n": 7}}"#,
+        r#"{{"m": 5, "n": 7}}"#,
+        r#"{{"m":5,"n":7}}"#,
+        r#"["n", "m"]"#,
+        r#"[["n", 7], ["m", 5]]"#,
+        r#"{{"n": 7, "m": 5}}"#,
+        "true",
+        r#"[{{"n": 1, "m": 2}}, {{"m": 5, "n": 7}}]"#,
+        r#"{{"m": 5, "n": 7}}"#,
+        r#"[{{"m": 5, "n": 7}}, {{"m": 5, "n": 7}}, {{"n": 1, "m": 2}}]"#,
+        r#"[{{"m": 5, "n": 7}}, {{"m": 5, "n": 7}}]"#,
+        r#"[{{"m": 5, "n": 7}}, {{"m": 5, "n": 7}}]"#,
+        r#"[{{"n": 1, "m": 2}}, {{"m": 3, "n": 4}}]"#,
+        r#"{{"m": 3, "n": 4}}"#,
+        r#"[{{"m": 8, "n": 9}}]"#,
+    ]
+    .map(|line| line.replace("{{", "{").replace("}}", "}"));
+    assert_eq!(run(&src), want);
+    assert_eq!(run_rc_exact(&src), want);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_writes_through_a_reordered_type_reach_the_original() {
+    let cases: [(&str, &[&str]); 2] = [
+        (
+            r##"import { print } from "std/io"
+import { map, for, range } from "std/iter"
+type P = { "x": Int32, "y": Int32 }
+type Q = { "y": Int32, "x": Int32 }
+val mk = (i: Int32): P => { "x": i, "y": i + 1 }
+val ps: P[] = range(0, 3).map(i => mk(i))
+val bump = (q: Q): Null =>
+  q["x"] = q["x"] + 100
+  return null
+val one = mk(7)
+bump(one)
+print(one)
+bump(ps[1])
+print(ps)
+val q: Q = ps[2]
+q["y"] = 55
+print(ps[2]["y"])
+val keep = ps.map(p => p)
+val qs: Q[] = keep
+qs[0]["x"] = 9
+print(keep[0]["x"])
+print(ps[0]["x"])
+"##,
+            &[r#"{"x": 107, "y": 8}"#, r#"[{"x": 0, "y": 1}, {"x": 101, "y": 2}, {"x": 2, "y": 3}]"#, "55", "9", "9"],
+        ),
+        (
+            r##"import { print } from "std/io"
+type Node = { "v": Int32, "next": Node | Null }
+type Node2 = { "next": Node2 | Null, "v": Int32 }
+val list: Node = { "v": 1, "next": { "v": 2, "next": null } }
+val setLast = (n: Node2): Null =>
+  val next = n["next"]
+  if next == null then n["v"] = 99 else setLast(next)
+  return null
+setLast(list)
+print(list)
+val n = list["next"]
+if n != null then print(n["v"])
+"##,
+            &[r#"{"v": 1, "next": {"v": 99, "next": null}}"#, "99"],
+        ),
+    ];
+    for (src, want) in cases {
+        assert_eq!(run(src), want);
+        assert_eq!(run_rc_exact(src), want);
+        if let Some(out) = run_asan_case(src, true, true) {
+            assert_eq!(out, want);
+        }
+    }
+}
+
+// A field typed as an integer literal is as wide as the integer that stores it (#1152): a lone
+// literal got a 1-byte slot and was written as an i32 or i64 over its neighbours.
+#[test]
+fn test_integer_literal_fields_have_the_slot_of_their_storage() {
+    let src = r#"import { print } from "std/io"
+import { push } from "std/array"
+import { fromJson, toJson } from "std/json"
+import { frozen } from "std/async"
+type W = { "b": Boolean, "ver": 1, "n": Int32 }
+val w: W = { "b": true, "ver": 1, "n": 77 }
+print(w)
+type N = { "ver": 1, "a": Boolean, "c": Boolean, "d": Boolean, "e": UInt8 }
+val n: N = { "ver": 1, "a": true, "c": true, "d": true, "e": 9 }
+print(n)
+print(n["ver"] == 1)
+type V = { "b": Boolean, "id": 5000000000, "n": Int32 }
+val vs: V[] = [{ "b": true, "id": 5000000000, "n": 1 }]
+vs.push(vs[0])
+vs[0]["n"] = 5
+print(vs)
+print(vs[0] == vs[1])
+print(frozen(vs)[1]["id"])
+val j: AnyVal = { "n": 9, "id": 5000000000, "b": true }
+val v = V.fromJson(j)
+print(toJson(v))
+type U = { "b": Boolean, "id": 1 | 5000000000, "n": Int32 }
+val u: U = { "b": true, "id": 5000000000, "n": 77 }
+u["id"] = 1
+print(u)
+u["id"] = 5000000000
+print(u)
+type S = { "type": "a", "b": Boolean, "ver": 1, "id": 5000000000, "n": UInt8 } | { "type": "b", "ver": 2, "m": UInt8 }
+val mk = (i: Int32): S => if i == 0 then { "type": "a", "b": true, "ver": 1, "id": 5000000000, "n": 7 } else { "type": "b", "ver": 2, "m": 8 }
+print(mk(0))
+print(mk(1))
+type At = { "x": Int32, "y": Float64 }
+type X = { "b": Boolean, "f": Float64[], "os": At | Null, "kind": "a" | "b", "ver": 1, "type": String | Null }
+val x: AnyVal = { "os": { "x": -3, "y": 1000.0 }, "kind": "a", "ver": 1, "type": null, "b": true, "f": [2.5] }
+print(X.fromJson(x))
+"#;
+    let want = [
+        r#"{"b": true, "ver": 1, "n": 77}"#,
+        r#"{"ver": 1, "a": true, "c": true, "d": true, "e": 9}"#,
+        "true",
+        r#"[{"b": true, "id": 5000000000, "n": 5}, {"b": true, "id": 5000000000, "n": 5}]"#,
+        "true",
+        "5000000000",
+        r#"{"b":true,"id":5000000000,"n":9}"#,
+        r#"{"b": true, "id": 1, "n": 77}"#,
+        r#"{"b": true, "id": 5000000000, "n": 77}"#,
+        r#"{"type": "a", "b": true, "ver": 1, "id": 5000000000, "n": 7}"#,
+        r#"{"type": "b", "ver": 2, "m": 8}"#,
+        r#"{"b": true, "f": [2.5], "os": {"x": -3, "y": 1000.0}, "kind": "a", "ver": 1, "type": null}"#,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// A list of wider records reaching a `| Null` or `| String` list of narrower ones is rebuilt, not
+// indexed at the narrow layout's offsets (#1152). `LIN_VERIFY_LAYOUT` checks every static read.
+#[test]
+fn test_a_list_of_wider_records_behind_a_union_is_read_at_its_own_offsets() {
+    let src = r#"import { print } from "std/io"
+type Acc = { "id": Float64, "balance": Int32, "owner": String }
+type B = { "balance": Int32 }
+val a: Acc = { "id": 1.5, "balance": 100, "owner": "Ann" }
+val arr: Acc[] = [a]
+val named = (p: B[] | Null): Int32 =>
+  if p is Null then return 0
+  return p[0]["balance"]
+val inline = (p: { "balance": Int32 }[] | Null): Int32 =>
+  if p is Null then return 0
+  return p[0]["balance"]
+val other = (p: B[] | String): Int32 =>
+  if p is String then return 0
+  return p[0]["balance"]
+val fields: { "r": Acc }[] = [{ "r": a }]
+val nested = (p: { "r": B }[] | Null): Int32 =>
+  if p is Null then return 0
+  return p[0]["r"]["balance"]
+val same: B[] = [{ "balance": 5 }]
+print(named(arr))
+print(inline(arr))
+print(other(arr))
+print(nested(fields))
+print(named(same))
+"#;
+    let want = ["100", "100", "100", "100", "5"];
+    assert_eq!(run_env(src, &[("LIN_VERIFY_LAYOUT", "1")]), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
 #[test]
 fn test_object_rest_holds_every_other_field_of_the_value() {
     let src = r##"import { print } from "std/io"
@@ -10817,6 +11098,50 @@ fn test_an_anyval_arm_against_a_declared_record_is_refused() {
         let err = run_expect_err(&format!("{prelude}{body}"));
         for wanted in ["Expected type R, got AnyVal", "R.fromJson(v)", "match v is R"] {
             assert!(err.contains(wanted), "{wanted}: {err}");
+        }
+    }
+}
+
+// A checked `AnyVal` may hold a packed list of any record layout, which no static type relates to
+// the target's: it is projected by name unless its descriptor is the target's (#1133, #1145).
+#[test]
+fn test_a_packed_list_held_as_an_anyval_is_read_at_the_targets_offsets() {
+    let layouts = [
+        (r#"{ "n": Int32, "s": String }"#, r#"{ "n": 1, "s": "a" }"#),
+        (r#"{ "id": Float64, "n": Int32, "s": String }"#, r#"{ "id": 1.5, "n": 1, "s": "a" }"#),
+        (r#"{ "s": String, "n": Int32 }"#, r#"{ "s": "a", "n": 1 }"#),
+        (r#"{ "n": UInt8, "s": String }"#, r#"{ "n": 1, "s": "a" }"#),
+        (r#"{ "n": Int64, "s": String }"#, r#"{ "n": 1, "s": "a" }"#),
+        (r#"{ "n": Int32 | Null, "s": String }"#, r#"{ "n": 1, "s": "a" }"#),
+        (r#"{ "n": AnyVal, "s": String }"#, r#"{ "n": 1, "s": "a" }"#),
+        (r#"{ "n": 1, "s": String }"#, r#"{ "n": 1, "s": "a" }"#),
+    ];
+    for (ty, value) in layouts {
+        let src = format!(
+            r##"import {{ print }} from "std/io"
+type R = {{ "n": Int32, "s": String }}
+type Rs = R[]
+type S = {ty}
+val src: S[] = [{value}]
+val y: AnyVal = src
+val show = (r: R[]) => print("${{r[0]["n"]}} ${{r[0]["s"]}}")
+val plain: R[] = y
+show(plain)
+val opt: R[] | Null = y
+if opt != null then show(opt)
+val matched = (v: AnyVal) =>
+  match v
+    is Rs => show(v)
+    else => print("no")
+matched(y)
+show(y)
+"##
+        );
+        let want = ["1 a"; 4];
+        assert_eq!(run_env(&src, &[("LIN_VERIFY_LAYOUT", "1")]), want, "{ty}");
+        assert_eq!(run_rc_exact(&src), want, "{ty}");
+        if let Some(out) = run_asan_case(&src, true, true) {
+            assert_eq!(out, want, "{ty}");
         }
     }
 }

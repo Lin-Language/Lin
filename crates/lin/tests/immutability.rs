@@ -82,7 +82,8 @@ cases! {
     union_holds_wider_record: written ["P", "W"], immutable [];
     structural_param_write: written ["W"], immutable [];
     container_and_closure_writes: written ["P"], immutable ["Q"];
-    recursive_reprojection_write: written ["Node2"], immutable [];
+    recursive_reprojection_write: written [r#"{ "v": Int32, "next": Node | Null }"#], immutable [];
+    reordered_type_write: written ["P"], immutable [];
     shared_and_fromjson: written ["P"], immutable [];
     dynamic_flows_reach_writes: written ["P", "Q", "R"], immutable [];
     shared_sink_is_not_a_write: written ["Q"], immutable ["P"];
