@@ -741,6 +741,19 @@ pub(crate) fn lower_intrinsic_call(
         }
     }
 
+    // The stream runtime holds the accumulator as a tagged value, and a sum type is not stored as one.
+    if matches!(intrinsic, Intrinsic::StreamReduce) {
+        if let (Some(init), Some(lowered)) = (args.get(1), lowered_args.get_mut(1)) {
+            let init_ty = init.ty();
+            if matches!(init_ty, Type::Union(_)) {
+                let json_ty = Type::TypeVar(u32::MAX);
+                let boxed = builder.alloc_temp(json_ty.clone());
+                builder.emit(Instruction::Coerce { dst: boxed, src: *lowered, from_ty: init_ty, to_ty: json_ty });
+                *lowered = boxed;
+            }
+        }
+    }
+
     // `push(arr, elem)` / `set(arr, idx, elem)` / `object_set(obj, key, val)` all transfer a
     // reference to their LAST argument into the container. For push/set, codegen stores the
     // pointer / copies the boxed value without retaining; for object_set, codegen boxes the
