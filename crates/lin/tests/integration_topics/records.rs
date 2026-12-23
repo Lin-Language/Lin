@@ -9870,66 +9870,39 @@ else
     if let (Some(few), Some(many)) = (few, many) {
         assert_eq!(few, many, "each read of a decoded list allocated");
     }
+}
 
 // A record read out of an inline or generic record parameter is the stored record (issue #1108).
+// Runs `src` with `$T` as a one-letter type name, which reads like a type parameter, and as a longer one.
 fn check_shared(src: &str, want: &[&str]) {
-    assert_eq!(run(src), want);
-    assert_eq!(run_rc_exact(src), want);
-    if let Some(out) = run_asan_case(src, true, true) {
-        assert_eq!(out, want);
+    for name in ["R", "Rec"] {
+        let src = src.replace("$T", name);
+        assert_eq!(run(&src), want, "{name}");
+        assert_eq!(run_rc_exact(&src), want, "{name}");
+        if let Some(out) = run_asan_case(&src, true, true) {
+            assert_eq!(out, want, "{name}");
+        }
     }
 }
 
 // A record field of an inline or generic record parameter is the caller's record, however it is read,
-// and whether the declared type's name is short (which reads like a type parameter) or not (#1108).
+// whatever the length of the declared type's name (#1108).
 #[test]
 fn test_nested_record_read_from_an_inline_or_generic_record_parameter_is_shared() {
     check_shared(
         r##"import { print } from "std/io"
-type R = { "n": Int32, "s": String }
-type H = { "p": R }
-val inlineD = (h: { "p": R }): R =>
+type $T = { "n": Int32, "s": String }
+type H = { "p": $T }
+val inlineD = (h: { "p": $T }): $T =>
   val { "p": x } = h
   return x
-val inlineR = (h: { "p": R }): R => h["p"]
+val inlineR = (h: { "p": $T }): $T => h["p"]
 val gD = <T>(h: { "p": T }): T =>
   val { "p": x } = h
   return x
 val gR = <T>(h: { "p": T }): T => h["p"]
-val c = (h: { "p": R }): Null => h["p"] = { "n": 70, "s": "z" }
-val r: R = { "n": 1, "s": "a" }
-val h: H = { "p": r }
-val a = inlineD(h)
-a["n"] = 2
-print(r["n"])
-val b = inlineR(h)
-b["n"] = 3
-print(r["n"])
-val x = gD(h)
-x["n"] = 4
-print(r["n"])
-val d = gR(h)
-d["n"] = 5
-print(r["n"])
-c(h)
-print(h["p"]["n"])
-"##,
-        &["2", "3", "4", "5", "70"],
-    );
-    check_shared(
-        r##"import { print } from "std/io"
-type Rec = { "n": Int32, "s": String }
-type H = { "p": Rec }
-val inlineD = (h: { "p": Rec }): Rec =>
-  val { "p": x } = h
-  return x
-val inlineR = (h: { "p": Rec }): Rec => h["p"]
-val gD = <T>(h: { "p": T }): T =>
-  val { "p": x } = h
-  return x
-val gR = <T>(h: { "p": T }): T => h["p"]
-val c = (h: { "p": Rec }): Null => h["p"] = { "n": 70, "s": "z" }
-val r: Rec = { "n": 1, "s": "a" }
+val c = (h: { "p": $T }): Null => h["p"] = { "n": 70, "s": "z" }
+val r: $T = { "n": 1, "s": "a" }
 val h: H = { "p": r }
 val a = inlineD(h)
 a["n"] = 2
@@ -9956,23 +9929,23 @@ fn test_nested_records_reached_through_inline_and_generic_parameters_are_shared(
         r##"import { print } from "std/io"
 import { push } from "std/array"
 import { toJson } from "std/json"
-type R = { "n": Int32, "s": String }
-type H = { "p": R }
+type $T = { "n": Int32, "s": String }
+type H = { "p": $T }
 type Outer = { "h": H }
-type Opt = { "p": R | Null }
-type Lst = { "p": R[] }
-type M = { "p": { String: R } }
+type Opt = { "p": $T | Null }
+type Lst = { "p": $T[] }
+type M = { "p": { String: $T } }
 val gd = <T>(h: { "p": T }): T =>
   val { "p": x } = h
   return x
 val gi = <T>(h: { "p": T }): T => h["p"]
-val id = (h: { "p": R }): R =>
+val id = (h: { "p": $T }): $T =>
   val { "p": x } = h
   return x
-val ii = (h: { "p": R }): R => h["p"]
-val bump = (r: R) => r["n"] = r["n"] + 1
+val ii = (h: { "p": $T }): $T => h["p"]
+val bump = (r: $T) => r["n"] = r["n"] + 1
 
-val r: R = { "n": 0, "s": "a" }
+val r: $T = { "n": 0, "s": "a" }
 val h: H = { "p": r }
 bump(gd(h))
 bump(gi(h))
@@ -9987,7 +9960,7 @@ print("literals ${r["n"]}")
 
 val o: Outer = { "h": h }
 val nested = <T>(x: { "h": { "p": T } }): T => x["h"]["p"]
-val nestedI = (x: { "h": H }): R => x["h"]["p"]
+val nestedI = (x: { "h": H }): $T => x["h"]["p"]
 bump(nested(o))
 bump(nested({ "h": { "p": r } }))
 bump(nestedI(o))
@@ -10001,7 +9974,7 @@ val x = gi(opt)
 if x != null then bump(x)
 val y = gd(opt)
 if y != null then bump(y)
-val on = (q: { "p": R | Null }) =>
+val on = (q: { "p": $T | Null }) =>
   val { "p": z } = q
   if z != null then
     bump(z)
@@ -10010,7 +9983,7 @@ on(opt)
 on({ "p": r })
 print("nullable ${r["n"]}")
 
-val l: R[] = [r]
+val l: $T[] = [r]
 val lst: Lst = { "p": l }
 push(gi(lst), { "n": 100, "s": "b" })
 push(gd({ "p": l }), { "n": 101, "s": "c" })
@@ -10018,7 +9991,7 @@ bump(gi(lst)[0])
 bump(gd({ "p": l })[0])
 print("list ${r["n"]} ${toJson(l)}")
 
-val m: { String: R } = { "k": r }
+val m: { String: $T } = { "k": r }
 val mm: M = { "p": m }
 val got = gi(mm)["k"]
 if got != null then bump(got)
@@ -10038,12 +10011,12 @@ print("inline nested shape ${r["n"]}")
 fn test_a_record_literal_argument_holds_the_records_it_is_given() {
     check_shared(
         r##"import { print } from "std/io"
-type Rec = { "n": Int32, "s": String }
-type H = { "p": Rec }
+type $T = { "n": Int32, "s": String }
+type H = { "p": $T }
 val named = (h: H) => h["p"]
 val gen = <T>(h: { "p": T }) => h["p"]
-val scal = (h: { "p": Rec, "q": Int32 }) => h["p"]
-val r: Rec = { "n": 1, "s": "a" }
+val scal = (h: { "p": $T, "q": Int32 }) => h["p"]
+val r: $T = { "n": 1, "s": "a" }
 val a = named({ "p": r })
 a["n"] = 2
 print(r["n"])
@@ -10061,9 +10034,9 @@ print(r["n"])
     );
     check_shared(
         r##"import { print } from "std/io"
-type Rec = { "n": Int32, "s": String }
+type $T = { "n": Int32, "s": String }
 type Wide = { "n": Int32, "s": String, "e": Int32 }
-val wr = (h: { "p": Rec }) =>
+val wr = (h: { "p": $T }) =>
   h["p"]["n"] = h["p"]["n"] + 1
 val w: Wide = { "n": 1, "s": "w", "e": 0 }
 wr({ "p": w })
@@ -10076,4 +10049,27 @@ print(hw["p"]["n"])
         &["2", "3", "3"],
     );
 }
+
+// A type parameter wins over a type of the same name (#1108).
+#[test]
+fn test_a_type_parameter_wins_over_a_type_of_the_same_name() {
+    let src = r##"import { print } from "std/io"
+type R = { "n": Int32, "s": String }
+val get = <R>(h: { "p": R }): R => h["p"]
+val bare = <R>(x: R): R => x
+val pair = <R>(h: { "p": R, "q": R }): R[] => [h["p"], h["q"]]
+print(get({ "p": 5 }) + 1)
+print(get({ "p": "text" }))
+print(bare(true))
+print(pair({ "p": 1, "q": 2 }))
+val r: R = { "n": 1, "s": "a" }
+get({ "p": r })["n"] = 2
+print(r["n"])
+val outer = <R>(v: R) =>
+  val inner = (h: { "p": R }): R => h["p"]
+  return inner({ "p": v })
+print(outer(7) + 1)
+print(outer("z"))
+"##;
+    assert_eq!(run(src), vec!["6", "text", "true", "[1, 2]", "2", "8", "z"]);
 }
