@@ -1082,6 +1082,7 @@ fn test_an_owner_write_after_the_test_is_not_seen_where_a_shape_cannot_tell() {
         (r#"{ String: { "f": (String | Int32)[] } }"#, r#"{ String: { "f": String[] } }"#, r#"{ "q": { "f": ["s"] } }"#, "val o = m[\"q\"]\n    if o != null then o[\"f\"].push(5)", "u"),
         (r#"{ "a": (String | Int32)[] }"#, "{ String: String[] }", r#"{ "a": ["s"] }"#, "m[\"a\"].push(5)", "u"),
     ];
+    // `is [..]` written out is a list pattern, so the type tested is named.
     for (owner, tested, value, write, read) in cases {
         let program = format!(
             r#"
@@ -1092,10 +1093,11 @@ type B = {{ "t": "b", "n": Int32 }}
 type C = {{ "t": "c", "s": Int32 }}
 val a: A = {{ "t": "a", "s": "s" }}
 val c: C = {{ "t": "c", "s": 5 }}
+type Tested = {tested}
 val m: {owner} = {value}
 val f = (v: AnyVal) =>
-  if v is {tested} then
-    val u: {tested} = v
+  if v is Tested then
+    val u: Tested = v
     print("${{{read}}}")
     {write}
     print("${{{read}}}")
