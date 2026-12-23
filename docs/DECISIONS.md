@@ -565,6 +565,21 @@ receiver is definitely a stream), never a separate list of consuming operations,
 
 **Limit.** A stream passed through a user's generic parameter is combined eagerly (correct, not lazy).
 
+## ADR-051: Each step of a combinator chain finishes before the next starts
+
+**Decision.** Over arrays and eager iterators `xs.map(f).for(g)` runs every `f` before the first `g`. Naming an
+intermediate list never changes what a program does.
+
+The compiler runs a chain as one loop when at most one of its steps (the stage callbacks and the final callback) has a
+side effect that another could see: input or output, a write to a `var` or to a list, map or record visible outside
+the callback, or a call to code it cannot see into. A step that reads what another writes is also kept apart, as is a
+step that writes a list while an earlier loop would still be reading it. The chain then splits at that point and each
+side is fused on its own.
+
+**Faults.** A step that can only fault does not prevent fusion, so which earlier side effects of other steps happened
+before a fault is unspecified. Stopping a chain early is stricter: a callback that is skipped must have no effects and
+be unable to fault.
+
 ## ADR-039: `TarEntry` handles
 
 **Decision.** `std/archive.entries(s)` yields `TarEntry` handles with `header(e)` and `body(e)`. A handle is
