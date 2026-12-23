@@ -1074,6 +1074,10 @@ fn lower_fused_total(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Option<Temp> {
+    // A mocked overload is called, however the list it is given was built.
+    if ctx.replaced_syms.contains(sym) {
+        return None;
+    }
     let (op, unit) = match sym.split('$').next()? {
         "std_array_sum" => (BinOp::Add, 0),
         "std_array_product" => (BinOp::Mul, 1),

@@ -2809,6 +2809,10 @@ Semantics:
   (a mock that calls its own replaced name recurses).
 - **Type-checked.** The body is checked against the export's declared signature; a
   mismatch is a compile error.
+- **Overloaded exports.** A `replace` of an overloaded export (such as `std/array.sum`,
+  one overload for each numeric element type) mocks every overload its body fits, and
+  must fit at least one. A body that fits only some overloads is used for those whose
+  parameter types it names. Calls that resolve to any other overload reach the original.
 - **Functions and vals.** Both a function export and a non-function `val` export may
   be replaced.
 - **Stdlib is mockable** at the Lin-API level (e.g. `std/fs.readFile`,
