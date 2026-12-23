@@ -32,6 +32,7 @@ mod func;
 mod effects;
 mod zip;
 pub use func::cell_content_kind;
+pub use expr::index_set_source_stays_owned;
 
 pub(crate) use rc::*;
 pub use coerce::*;
