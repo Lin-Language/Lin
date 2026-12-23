@@ -4839,8 +4839,8 @@ fn try_inline_combinator_wrapper(
 /// Conditions (all required — gated TIGHTLY, fails safe to the generic boxed merge-sort path):
 ///   - the generic is the `std/array` export named `sort`;
 ///   - exactly two args: `arr` whose static element type is a flat NUMERIC scalar (Int*/UInt*/Float*),
-///     and a CAPTURE-LESS literal lambda comparator (`(T, T) => Int32`). A capturing/stored comparator
-///     or a non-scalar (object/string/union/AnyVal) array is NOT eligible and keeps the boxed path.
+///     a sealed record or `String`, and a two-parameter comparator. Other element types (open object,
+///     union, AnyVal) keep the generic path.
 ///
 /// Soundness note: the buffers `lower_sort` allocates are FLAT scalar arrays (sound for a numeric
 /// scalar `T`), and the comparator reads them flat — identical to the element representation the
@@ -4860,10 +4860,12 @@ fn try_inline_scalar_sort(
     if args.len() != 2 {
         return false;
     }
-    // arg0: a statically-known flat NUMERIC scalar array OR sealed-record array element type.
-    // Sealed-record elements are stored as struct pointers; `lower_sort` handles both paths.
+    // arg0: a statically-known flat NUMERIC scalar, sealed-record or String element type. `lower_sort`
+    // merges numbers directly and orders the positions of anything else.
     let elem_ok = match args[0].ty() {
-        Type::Array(t) | Type::Iterator(t) => t.is_flat_scalar() || Type::sealed_fields(&t).is_some(),
+        Type::Array(t) | Type::Iterator(t) => {
+            t.is_flat_scalar() || Type::sealed_fields(&t).is_some() || matches!(*t, Type::Str)
+        }
         _ => false,
     };
     if !elem_ok {

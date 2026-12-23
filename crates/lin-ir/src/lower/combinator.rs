@@ -4793,7 +4793,8 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         return out;
     }
 
-    // Records: the merge orders a list of positions, so it moves no record and counts no reference. The
+    // Records and strings: the merge orders a list of positions, so it moves no element and counts no
+    // reference. The
     // positions index a snapshot taken before the first call, which the comparator cannot reach.
     let snapshot = copy_records(arr, &arr_ty, n, &elem_ty, result_type, builder, None);
     let index_ty = Type::Array(Box::new(Type::Int32));
