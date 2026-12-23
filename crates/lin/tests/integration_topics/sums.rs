@@ -12719,3 +12719,47 @@ print("${eval({ "kind": "bin", "op": "+", "code": 0, "left": n, "right": n })} $
     );
     assert!(!ir.contains("call i8 @lin_matches_schema"), "a member test walked the schema");
 }
+
+#[test]
+fn test_a_failed_narrower_test_keeps_the_member() {
+    let types = r#"
+import { while } from "std/iter"
+type Opt = { "t": "o", "s": String | Null }
+type OptN = { "t": "o", "s": String }
+type Z = { "t": "z", "n": Int32 }
+type Y = { "t": "y", "n": Int32 }
+type V = Opt | Z
+val isZ = (z: Z): Boolean => true
+"#;
+    let bodies = [
+        "val f = (v: V): Int32 =>\n  if v is OptN then\n    return 1\n  else\n    val z: Z = v\n    return z[\"n\"]\n",
+        "val f = (v: V): Int32 =>\n  if !(v is OptN) then\n    val z: Z = v\n    return z[\"n\"]\n  return 1\n",
+        "val f = (v: V): Int32 =>\n  if v is OptN then\n    return 1\n  val z: Z = v\n  return z[\"n\"]\n",
+        "val f = (v: V): Boolean => v is OptN || isZ(v)\n",
+        "val f = (v: V): Int32 =>\n  match v\n    is OptN => return 1\n    else =>\n      val z: Z = v\n      return z[\"n\"]\n",
+        "val f = (v: V): Null =>\n  while(() =>\n    if v is OptN then\n      return false\n    val z: Z = v\n    return false\n  )\n",
+        "val f = (v: Opt | Z | Y): Int32 =>\n  if v is OptN then\n    return 1\n  val z: Z | Y = v\n  return z[\"n\"]\n",
+    ];
+    for body in bodies {
+        let (ok, out) = check_source(&format!("{types}{body}"));
+        let refused = out.contains("Expected type Z") || out.contains("expected Z");
+        assert!(!ok && refused, "the member was dropped:\n{body}\n{out}");
+    }
+}
+
+#[test]
+fn test_a_failed_exact_member_test_drops_the_member() {
+    let (ok, out) = check_source(
+        r#"
+type Opt = { "t": "o", "s": String | Null }
+type Z = { "t": "z", "n": Int32 }
+type V = Opt | Z
+val f = (v: V): Int32 =>
+  if v is Opt then
+    return 1
+  val z: Z = v
+  return z["n"]
+"#,
+    );
+    assert!(ok, "{out}");
+}

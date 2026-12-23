@@ -2882,6 +2882,7 @@ impl Checker {
                 if let Some(disc) = Type::sum_type_discriminant(&self.resolve_named_body(&place_ty).unwrap_or_else(|| place_ty.clone())) {
                     if let Some(Type::StrLit(v)) = fields.get(&disc) {
                         if let Some((variant, rest)) = self.sum_variant_split(&place_ty, None, v) {
+                            let rest = rest.filter(|_| self.test_takes_its_member(&place_ty, &matched));
                             return Some(NarrowTest { place, then_ty: Some(variant), else_ty: rest, same_record: None, proves: Vec::new() });
                         }
                     }
@@ -2912,6 +2913,15 @@ impl Checker {
             (Some(complement), Some(matched))
         };
         Some(NarrowTest { place, then_ty, else_ty, same_record: None, proves: Vec::new() })
+    }
+
+    /// Whether a value of `place` failing `is tested` cannot be the member with the tested tag.
+    fn test_takes_its_member(&self, place: &Type, tested: &Type) -> bool {
+        let mut named_defs = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        crate::checker::call::collect_named_defs(&self.env, place, &mut seen, &mut named_defs);
+        crate::checker::call::collect_named_defs(&self.env, tested, &mut seen, &mut named_defs);
+        crate::exhaustiveness::member_takes_every_value(place, tested, &named_defs)
     }
 
     /// Split a sum-typed place type at the variant whose discriminant is `disc_val`: that variant and the
