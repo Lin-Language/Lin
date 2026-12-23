@@ -509,6 +509,14 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_set(arr: *mut LinArray, idx: i6
 // Field access in codegen: load the struct pointer from `data + idx*8`, then GEP `ptr + field_off`
 // using the full struct-relative field offset (including SEALED_HEADER) — no subtraction needed.
 
+/// Make the pointer array `arr` a read-only copy: it faults on a push, as on any other write.
+pub(crate) unsafe fn seal_read_only_copy(arr: *mut LinArray) {
+    let len = (*arr).len;
+    (*arr).data = realloc((*arr).data as *mut u8, ptr_array_data_layout((*arr).cap), ptr_array_data_layout(len).size()) as *mut LinArrayElem;
+    (*arr).cap = len;
+    (*arr)._pad3[2] = 1;
+}
+
 unsafe fn ptr_array_data_layout(cap: u64) -> Layout {
     Layout::from_size_align_unchecked((8 * cap.max(1)) as usize, 8)
 }
@@ -583,13 +591,17 @@ pub unsafe fn lin_sealed_ptr_array_alloc_with(initial_cap: u64, named_desc: *con
 /// Push a sealed struct pointer into a pointer-backed array, RETAINING the struct (+1 rc).
 /// The caller keeps its own reference; the array gets an independent +1. Grows by doubling.
 #[no_mangle]
-pub unsafe extern "C" fn lin_sealed_ptr_array_push(arr: *mut LinArray, sptr: *mut u8) {
+pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_push(arr: *mut LinArray, sptr: *mut u8) {
     if sptr.is_null() { return; }
     #[cfg(feature = "shared-rc")]
     seal_shell_if_immortal(arr, sptr);
     let len = (*arr).len;
     let cap = (*arr).cap;
     if len == cap {
+        // A copy of parsed data is made full, so that no push reaches it without passing here.
+        if (*arr)._pad3[2] != 0 {
+            crate::view::fault_read_only();
+        }
         let new_cap = cap * 2;
         let old_layout = ptr_array_data_layout(cap);
         (*arr).data = realloc((*arr).data as *mut u8, old_layout, (8 * new_cap) as usize) as *mut LinArrayElem;
@@ -606,13 +618,19 @@ pub unsafe extern "C" fn lin_sealed_ptr_array_push(arr: *mut LinArray, sptr: *mu
 /// [`lin_sealed_ptr_array_push`] for a struct pointer the caller hands over: the array takes the
 /// caller's reference instead of retaining its own, so no retain and no release by the caller.
 #[no_mangle]
-pub unsafe extern "C" fn lin_sealed_ptr_array_push_owned(arr: *mut LinArray, sptr: *mut u8) {
+pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_push_owned(arr: *mut LinArray, sptr: *mut u8) {
     if sptr.is_null() { return; }
     #[cfg(feature = "shared-rc")]
     seal_shell_if_immortal(arr, sptr);
     let len = (*arr).len;
     let cap = (*arr).cap;
     if len == cap {
+        // A copy of parsed data is made full, so that no push reaches it without passing here.
+        if (*arr)._pad3[2] != 0 {
+            // The array owns the struct from the call, so a refused push drops it.
+            crate::sealed::lin_sealed_release_self(sptr);
+            crate::view::fault_read_only();
+        }
         let new_cap = cap * 2;
         let old_layout = ptr_array_data_layout(cap);
         (*arr).data = realloc((*arr).data as *mut u8, old_layout, (8 * new_cap) as usize) as *mut LinArrayElem;
@@ -721,6 +739,9 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_get_ptr(arr: *const LinArra
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_set(arr: *mut LinArray, idx: i64, new_sptr: *mut u8) {
     if arr.is_null() || new_sptr.is_null() { return; }
+    if (*arr)._pad3[2] != 0 {
+        crate::view::fault_read_only();
+    }
     let len = (*arr).len as i64;
     let actual = write_index(arr, idx);
     if actual >= len { lin_flat_array_oob(arr, idx) }

@@ -89,13 +89,13 @@ unsafe fn mark_kept(arr: *mut LinArray) {
 /// threads is either frozen or reachable from a module value a thread reads (`lin_mark_thread_visible`);
 /// every other one, including a module value only this thread uses, is private.
 #[cfg(feature = "shared-rc")]
-unsafe fn can_repack(arr: *const LinArray) -> bool {
+pub(crate) unsafe fn can_repack(arr: *const LinArray) -> bool {
     let rc = crate::string::rc_peek(&(*arr).refcount);
     !crate::string::rc_is_frozen(rc) && (*arr)._pad3[1] == 0
 }
 
 #[cfg(not(feature = "shared-rc"))]
-unsafe fn can_repack(_arr: *const LinArray) -> bool {
+pub(crate) unsafe fn can_repack(_arr: *const LinArray) -> bool {
     true
 }
 

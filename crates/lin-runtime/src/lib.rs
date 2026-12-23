@@ -66,6 +66,7 @@ pub mod jq;
 pub mod json;
 pub mod map;
 pub mod narrow;
+pub mod narrow_records;
 pub mod view;
 pub mod math;
 pub mod memory;
