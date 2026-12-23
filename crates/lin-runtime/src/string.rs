@@ -3049,3 +3049,27 @@ mod cursor_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod int_to_string_tests {
+    use super::*;
+
+    #[test]
+    fn digits_match_the_formatter_at_every_length() {
+        let mut values = vec![0i64, -1, i64::MIN, i64::MAX, 65535, 65536];
+        for k in 0..19 {
+            let p = 10i64.pow(k);
+            values.extend([p - 1, p, p + 1, -p, 1 - p]);
+        }
+        for v in values {
+            unsafe {
+                let s = lin_int_to_string(v);
+                assert_eq!((*s).as_str(), v.to_string());
+                lin_string_release(s);
+                let u = lin_uint_to_string(v as u64);
+                assert_eq!((*u).as_str(), (v as u64).to_string());
+                lin_string_release(u);
+            }
+        }
+    }
+}

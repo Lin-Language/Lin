@@ -614,6 +614,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **One-pass intrinsics** for `utf8Bytes`, `fromCodePoints`, `tryParseInt32`/`Float64`; O(1) `byteAt`; `split` without a boxed iterator | runtime | `10b2339e`, `bb365056`, `6a506cf5`, `b8be27f1`, `f628bb20` | |
 | **Appending to a string in place.** An interpolation whose first part is dropped by the same step (a `var`, a `String \| Null` variable, a sealed record field or a map entry being overwritten, a `reduce` accumulator, a tail-call argument) calls `lin_string_append`, which extends the string when its runtime count is exactly the references about to go, growing by half again into the allocator's usable size. Aliased, literal, shared and frozen strings are copied as before | codegen `string_append.rs`, runtime `string.rs`, lowering (`String` `reduce` inlined) | #1076 | 160,000 appended lines 1.8 s to under 10 ms; `micro_string_append` |
 | **Padding in one allocation.** `padStart`/`padEnd` call one runtime function instead of building the fill with `repeat` and `substring` and interpolating it | runtime `string.rs`, `std/string` | | a padded short string 45 to 18 ns; `micro_string_pad` |
+| **Integers formatted in place**, two digits at a time, into the new string. `std/string` `toString` still boxes the integer first (17 ns against 14 ns for `"${n}"`) | runtime `string.rs` | | |
 
 ### 2.7 Maps
 
@@ -852,6 +853,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Lazy materialise-at-escape of array elements | Unsound in practice (use-after-free) | Needs records stored inline, not a borrow-across-escape pass. |
 | Thread-local string pool | Broke a use-after-free test | The pool mutex is real churn, but a per-thread pool is unsound for strings that cross threads. |
 | One map lookup for get-or-create (`if m[k] == null then ...` then `(m[k] ?? []).push(x)`) | Ceiling 23% of that line; typed-IR rewrites were 2x slower | Keeping the first read in a binding boxes it, which costs more than the second lookup. Needs a borrowed read forwarded through the `if` in the IR. |
+| Faster interpolation of two numbers, `parseInt32`, float `toString` | Not built | 24 ns, 6 ns and 72 ns an operation; no change found that pays for its complexity. |
 | Not building fields a program never reads (`fromJson`) | Not built: ceiling 1.25x | Two unread string fields of six cost 10 ms of 52 ms; it needs a whole-program field-read analysis. |
 | Fusing `toJson(xs.map(literal))` | Not built: ceiling 1.3x | The one-buffer form written by hand takes 68 ns a record against 88 ns. |
 | Splitting strings as a fused source | Not built: 1.07x | A loop rewritten with `indexOf` and the parse of a substring range matches `split` and indexing. |
