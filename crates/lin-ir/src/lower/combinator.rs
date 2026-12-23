@@ -1525,6 +1525,7 @@ pub(crate) fn combinator_base_name(sym: &str) -> Option<&'static str> {
         "every" => Some("every"),
         "find" => Some("find"),
         "zip" => Some("zip"),
+        "zipWith" => Some("zipWith"),
         "append" => Some("append"),
         "concat" => Some("concat"),
         _ => None,
