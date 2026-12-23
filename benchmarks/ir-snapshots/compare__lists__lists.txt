@@ -27,7 +27,7 @@ foldShorts$__cb86: lin_array_get=1 lin_array_release=1 lin_unbox_ptr=1
 foldShorts$__cb87: lin_array_get=1 lin_array_release=1 lin_unbox_ptr=1
 foldShorts$__cb88: lin_array_get=1 lin_array_release=1 lin_unbox_ptr=1
 foldShorts$__cb89: lin_array_get=1 lin_array_release=1 lin_unbox_ptr=1
-foldShorts$__cb90: lin_array_get=1 lin_array_release=1 lin_unbox_ptr=1
+foldShorts$__cb90: lin_array_get=1 lin_unbox_ptr=1
 forIndexed: lin_array_get_tagged=1 lin_flat_array_oob_at=1 lin_panic=4 lin_tagged_release=1 lin_unbox_int32=1
 groupBy$SObj_id_Int32_name_String_category_String_price_Int32_stock_Int32__cb578: lin_array_get_tagged=1 lin_array_release=1 lin_box_array=1 lin_get_tag=2 lin_map_alloc=1 lin_map_get=6 lin_map_release=1 lin_map_set=1 lin_named_desc_same=1 lin_obj_alloc=2 lin_packed_array_holds=1 lin_panic=1 lin_record_read_i64=3 lin_record_read_ptr_retain=2 lin_sealed_alloc=1 lin_sealed_array_elem_fault=1 lin_sealed_array_elem_ptr=1 lin_sealed_ptr_array_alloc_d=2 lin_sealed_ptr_array_from_tagged_records=1 lin_sealed_ptr_array_get_ptr=1 lin_sealed_ptr_array_push=2 lin_sealed_ptr_array_push_owned=1 lin_string_eq=1 lin_string_release=2 lin_tagged_release=2 lin_unbox_int32=3 lin_unbox_ptr=4 lin_union_force_to_map=1
 indexOf$Int32: lin_array_get_tagged=1 lin_flat_array_oob_at=1 lin_tagged_release=1 lin_unbox_int32=1
@@ -60,7 +60,7 @@ shortRecords: lin_anyval_expect=2 lin_array_get=1 lin_array_get_tagged=1 lin_arr
 shortRotate: lin_array_get_tagged=1 lin_array_release=2 lin_flat_array_oob_at=1 lin_list_joined=1 lin_panic=1 lin_tagged_release=1 lin_unbox_int32=1
 shortSearch: lin_anyval_expect=2 lin_array_get=1 lin_array_get_tagged=3 lin_box_int32=2 lin_flat_array_oob_at=1 lin_get_tag=1 lin_panic=10 lin_tagged_release=7 lin_unbox_int32=5
 shortStats: lin_array_release=1 lin_panic=1
-shortZip: lin_array_get=3 lin_array_get_tagged=2 lin_array_release=2 lin_flat_array_oob_at=2 lin_panic=1 lin_tagged_release=2 lin_unbox_int32=4 lin_unbox_ptr=1
+shortZip: lin_flat_array_oob_at=2 lin_panic=1
 slice$Int32: lin_list_copy=1
 slice$SObj_id_Int32_x_Int32_y_Int32_weight_Int32_score_Int32_alive_Bool: lin_array_get_tagged=1 lin_array_release=1 lin_get_tag=1 lin_list_copy=1 lin_map_get=6 lin_map_release=1 lin_named_desc_same=1 lin_obj_alloc=2 lin_packed_array_holds=1 lin_record_read_i64=6 lin_sealed_array_elem_fault=1 lin_sealed_drop_at_zero=1 lin_sealed_free=1 lin_sealed_ptr_array_alloc_d=1 lin_sealed_ptr_array_from_tagged_records=1 lin_sealed_ptr_array_push=1 lin_tagged_release=1 lin_unbox_bool=1 lin_unbox_int32=5 lin_unbox_ptr=1 lin_union_force_to_map=1
 slice$String: lin_list_copy=1
@@ -85,4 +85,4 @@ values$String_Arr_SObj_id_Int32_name_String_category_String_price_Int32_stock_In
 weighted: lin_panic=1 lin_sealed_ptr_array_get_ptr=4
 windows: lin_array_get=2 lin_array_get_tagged=2 lin_array_release=5 lin_flat_array_alloc_i32=4 lin_flat_array_oob_at=4 lin_panic=4 lin_tagged_release=2 lin_unbox_int32=4
 zip$Int32_Int32: lin_array_alloc=1 lin_array_get_tagged=1 lin_array_push=2 lin_flat_array_alloc_i32=2 lin_flat_array_oob_at=3 lin_flat_array_push_i32=4 lin_tagged_release=1 lin_unbox_int32=1
-zipNumbers: lin_array_get=3 lin_array_get_tagged=2 lin_array_release=1 lin_flat_array_oob_at=2 lin_panic=1 lin_tagged_release=2 lin_unbox_int32=4 lin_unbox_ptr=1
+zipNumbers: lin_flat_array_oob_at=2 lin_panic=1
