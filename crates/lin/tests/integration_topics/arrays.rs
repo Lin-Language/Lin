@@ -7781,6 +7781,137 @@ fn test_tuple_literal_of_a_type_parameter_is_a_tuple_in_every_position() {
     }
 }
 
+#[test]
+fn test_list_pushed_or_set_into_a_list_of_tuples_is_refused() {
+    let pairs = "val tl: [Int32, Int32][] = [[1, 2]]\nval xs: Int32[] = [1]\n";
+    assert_view_refused(&format!("{pairs}push(tl, xs)\n"), &["`tl` is a [Int32, Int32][], but 'push' writes through it"]);
+    assert_view_refused(&format!("{pairs}set(tl, 0, xs)\n"), &["`tl` is a [Int32, Int32][], but 'set' writes through it"]);
+    assert_view_refused(
+        &format!("val add = <V>(l: V[], x: V): Null => push(l, x)\n{pairs}add(tl, xs)\n"),
+        &["`tl` is a [Int32, Int32][]", "'add'", "writes through it"],
+    );
+    assert_view_refused(
+        "val g = <T>(x: T[]): Null =>\n  val l: [T, T][] = []\n  push(l, x)\ng([1])\n",
+        &["'push' writes through it", "[T, T][]"],
+    );
+}
+
+#[test]
+fn test_push_of_a_value_the_list_cannot_hold_is_refused() {
+    assert_view_refused(
+        "val l: Int32[] = []\nval x: Int32 | String = \"s\"\npush(l, x)\n",
+        &["`l` is a Int32[], but 'push' writes through it"],
+    );
+}
+
+#[test]
+fn test_user_generic_writing_a_value_the_list_cannot_hold_is_refused() {
+    let ints = "val l: Int32[] = []\nval x: Int32 | String = \"s\"\n";
+    assert_view_refused(
+        &format!("val add = <V>(xs: V[], v: V): Null => push(xs, v)\n{ints}add(l, x)\n"),
+        &["`l` is a Int32[]", "'add'", "writes through it"],
+    );
+    assert_view_refused(
+        &format!("val put = <V>(xs: V[], v: V): Null =>\n  xs[0] = v\n{ints}put(l, x)\n"),
+        &["`l` is a Int32[]", "'put'"],
+    );
+}
+
+#[test]
+fn test_user_generic_that_only_reads_accepts_a_wider_value() {
+    let src = view_source(
+        "val count = <V>(xs: V[], v: V): Int32 => length(xs)\nval l: Int32[] = [1, 2]\nval x: Int32 | String = \"s\"\nprint(count(l, x))\n",
+    );
+    assert_eq!(run(&src), vec!["2".to_string()]);
+}
+
+#[test]
+fn test_optional_and_narrowed_values_are_accepted_by_a_list_of_their_type() {
+    let src = r#"import { print } from "std/io"
+import { push, set } from "std/array"
+type R = { "n": Int32 }
+type S = { "k": "c", "r": Int32 } | { "k": "r", "w": Int32 }
+val add = <V>(xs: V[], v: V): Null => push(xs, v)
+
+val ints = (m: { String: Int32 }): Null =>
+  val out: Int32[] = [0]
+  val x = m["a"]
+  push(out, x)
+  set(out, 0, x)
+  add(out, x)
+  if x != null then push(out, x)
+  if x is Int32 then set(out, 0, x)
+  add(out, m["zz"] ?? 9)
+  print(out)
+
+val strings = (m: { String: String }): Null =>
+  val out: String[] = [""]
+  val x = m["a"]
+  push(out, x)
+  set(out, 0, x)
+  add(out, x)
+  if x != null then push(out, x)
+  if x is String then set(out, 0, x)
+  add(out, m["zz"] ?? "d")
+  print(out)
+
+val records = (m: { String: R }): Null =>
+  val out: R[] = [{ "n": 0 }]
+  val x = m["a"]
+  if x != null then push(out, x)
+  if x is R then set(out, 0, x)
+  add(out, m["zz"] ?? { "n": 9 })
+  print(out)
+
+val sums = (m: { String: S }): Null =>
+  val out: S[] = [{ "k": "r", "w": 0 }]
+  val x = m["a"]
+  push(out, x)
+  set(out, 0, x)
+  add(out, x)
+  if x != null then push(out, x)
+  if x is S then set(out, 0, x)
+  add(out, m["zz"] ?? { "k": "r", "w": 9 })
+  print(out)
+
+ints({ "a": 1 })
+strings({ "a": "s" })
+records({ "a": { "n": 1 } })
+sums({ "a": { "k": "c", "r": 1 } })
+"#;
+    let c = r#"{"k": "c", "r": 1}"#;
+    let want = vec![
+        "[1, 1, 1, 1, 9]".to_string(),
+        r#"["s", "s", "s", "s", "d"]"#.to_string(),
+        r#"[{"n": 1}, {"n": 1}, {"n": 9}]"#.to_string(),
+        format!(r#"[{c}, {c}, {c}, {c}, {{"k": "r", "w": 9}}]"#),
+    ];
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_flatten_of_a_literal_with_an_empty_list_inside_a_generic() {
+    let src = r#"import { print } from "std/io"
+import { flatten } from "std/iter"
+type R = { "n": Int32 }
+val g = <T>(a: T, b: T): T[] => [[b], [], [a]].flatten()
+val h = <T>(a: T): T[] => [[], [a]].flatten()
+val r: R = { "n": 1 }
+print(g(1, 2))
+print(g("x", "y"))
+print(g(r, { "n": 2 }))
+print(h(r))
+"#;
+    let want: Vec<String> = ["[2, 1]", r#"["y", "x"]"#, r#"[{"n": 2}, {"n": 1}]"#, r#"[{"n": 1}]"#].iter().map(|s| s.to_string()).collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
 /// Narrowed parsed data passed on, bound and iterated, whose lists and maps typed code cannot read
 /// as they were parsed (#1110, #1113).
 #[test]

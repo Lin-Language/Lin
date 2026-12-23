@@ -822,6 +822,15 @@ impl Checker {
         let expected_result = self.expected_call_result.clone();
         let first = self.infer_call_as_typed(func, args, partial, span);
         let Err(error) = first else { return first };
+        let mut slots: Vec<usize> = proven.iter().map(|p| p.2).collect();
+        if let Some((at, message, narrowed)) = &self.failed_narrowed_retry {
+            if *at == error.span && *message == error.message {
+                if slots.iter().all(|slot| narrowed.contains(slot)) {
+                    return Err(error);
+                }
+                slots.extend(narrowed);
+            }
+        }
         self.restore_checker_state(snapshot);
         let snapshot = self.checker_state_snapshot();
         self.env.push_scope();
@@ -833,6 +842,7 @@ impl Checker {
         self.env.pop_scope();
         narrowed.or_else(|_| {
             self.restore_checker_state(snapshot);
+            self.failed_narrowed_retry = Some((error.span, error.message.clone(), slots));
             Err(error)
         })
     }
@@ -2517,7 +2527,7 @@ impl Checker {
             if !matches!(arg, Some(t) if t.is_any_val()) {
                 continue;
             }
-            let fits: Vec<&(usize, Type)> = candidates
+            let mut fits: Vec<&(usize, Type)> = candidates
                 .iter()
                 .filter(|(_, ty)| {
                     let Type::Function { params, required, .. } = ty else { return false };
@@ -2531,6 +2541,14 @@ impl Checker {
                     })
                 })
                 .collect();
+            // Dynamic data is never a live stream: a `Stream` overload beside one that takes data
+            // is not a choice an `AnyVal` argument has to make.
+            let takes_stream = |t: &Type| matches!(t, Type::Function { params, .. }
+                if matches!(params.get(i), Some(Type::Stream(_))));
+            if fits.iter().any(|(_, t)| !takes_stream(t)) {
+                fits.retain(|(_, t)| !takes_stream(t));
+                applicable.retain(|(_, t)| !takes_stream(t));
+            }
             let params_at: Vec<&Type> = fits
                 .iter()
                 .filter_map(|(_, t)| match t {

@@ -11853,3 +11853,49 @@ g(r, { "n": 2 })
         assert_eq!(out, want);
     }
 }
+
+#[test]
+fn test_pushing_a_field_of_a_nullable_record_of_a_type_parameter_does_not_leak() {
+    let src = r#"import { print } from "std/io"
+import { push } from "std/array"
+type R = { "n": Int32 }
+val g = <T>(a: T): Null =>
+  val m: { String: { "p": T } } = {}
+  m["k"] = { "p": a }
+  val e = m["k"]
+  val l: T[] = []
+  if e != null then l.push(e["p"])
+  print(l)
+  null
+val r: R = { "n": 1 }
+g(r)
+g(r)
+"#;
+    let want = vec![r#"[{"n": 1}]"#.to_string(); 2];
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_destructuring_an_array_of_records_out_of_a_generic_object_does_not_leak() {
+    let src = r#"import { print } from "std/io"
+type R = { "n": Int32, "s": String }
+val g = <T>(a: T): Null =>
+  val h = { "p": { "r": a }, "q": [a, a] }
+  val { "p": t, "q": v } = h
+  print(t)
+  print(v)
+
+val r: R = { "n": 1, "s": "x" }
+g(r)
+g(r)
+"#;
+    let line = r#"[{"n": 1, "s": "x"}, {"n": 1, "s": "x"}]"#;
+    let want = vec![r#"{"r": {"n": 1, "s": "x"}}"#.to_string(), line.to_string(), r#"{"r": {"n": 1, "s": "x"}}"#.to_string(), line.to_string()];
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}

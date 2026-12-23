@@ -5621,3 +5621,74 @@ f(1)
         assert_eq!(out, want);
     }
 }
+
+#[test]
+fn test_default_parameters_of_a_local_function_are_filled_and_read_its_captures() {
+    let src = r#"import { print } from "std/io"
+import { push } from "std/array"
+val g = (a: Int32, name: String): Null =>
+  val constant = (x: Int32 = 1): Int32 => x
+  val captured = (x: Int32 = a): Int32 => x
+  val heap = (x: String = name, y: String = "${name}!"): String => "${x}${y}"
+  val after = (x: Int32, y: Int32 = x + a): Int32 => y
+  var total = a
+  val cell = (x: Int32 = total): Int32 => x
+  total = total + 1
+  val calls: Int32[] = [constant(), constant(2), captured(), captured(3), after(10), after(10, 4), cell()]
+  print(calls)
+  print(heap())
+  print(heap("p"))
+  print(heap("p", "q"))
+g(5, "n")
+g(7, "m")
+"#;
+    let want: Vec<String> = [
+        "[1, 2, 5, 3, 15, 4, 6]", "nn!", "pn!", "pq",
+        "[1, 2, 7, 3, 17, 4, 8]", "mm!", "pm!", "pq",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_default_parameters_of_a_local_function_in_recursion_values_and_threads() {
+    let src = r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { async, await } from "std/async"
+
+val g = (a: Int32, name: String): Null =>
+  val down = (n: Int32, acc: Int32 = a): Int32 => if n == 0 then acc else down(n - 1, acc + 1)
+  val again = (n: Int32, step: Int32 = a): Int32 => if n <= 0 then 0 else step + again(n - 1)
+  print([down(3), down(3, 0), again(3), again(3, 1)])
+  val greet = (who: String = name): String => "hi ${who}"
+  val h = greet
+  print([h(), h("z")])
+  val add = (x: Int32, y: Int32 = a): Int32 => x + y
+  print([1, 2].map(add))
+  val apply = (f: (Int32, Int32) => Int32): Int32 => f(10, 20)
+  print(apply(add))
+  print(await(async(() => "${greet()} ${greet("t")} ${down(2)}")))
+  val even = (n: Int32, k: Int32 = a): Boolean => if n == 0 then true else odd(n - 1)
+  val odd = (n: Int32, k: Int32 = a): Boolean => if n == 0 then false else even(n - 1)
+  print([even(4), odd(4)])
+
+g(5, "n")
+g(7, "m")
+"#;
+    let want: Vec<String> = [
+        "[8, 3, 15, 11]", r#"["hi n", "hi z"]"#, "[1, 3]", "30", "hi n hi t 7", "[true, false]",
+        "[10, 3, 21, 15]", r#"["hi m", "hi z"]"#, "[1, 3]", "30", "hi m hi t 9", "[true, false]",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}

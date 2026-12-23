@@ -367,6 +367,25 @@ fn test_replace_stream_receiver_call_of_mocked_export_rejected() {
 }
 
 #[test]
+fn test_replace_find_map_covers_its_overloads() {
+    let (ok, out) = check_test_lin(
+        "import { findMap } from \"std/iter\"\nreplace findMap = <T, U>(arr: T[] | Iterator | Stream, f: (T, Int32) => U | Null): U | Null => null\n",
+    );
+    assert!(ok, "got:\n{out}");
+}
+
+#[test]
+fn test_replace_stream_call_of_mocked_overloaded_export_rejected() {
+    let (ok, out) = check_test_lin(
+        "import { flatten, repeat, take } from \"std/iter\"\nreplace flatten = <T>(arr: T[][]): T[] => []\nval s = repeat([1]).take(3).flatten()\n",
+    );
+    assert!(
+        !ok && out.contains("`flatten` is mocked in this test, but calls on a Stream use the built-in lazy version"),
+        "got:\n{out}"
+    );
+}
+
+#[test]
 fn test_replace_ordinary_std_iter_export_still_allowed() {
     let (ok, out) = check_test_lin(
         "import { repeat } from \"std/iter\"\nreplace repeat = <T>(value: T, n: Int32 = -1): Stream => repeat(value, n)\n",

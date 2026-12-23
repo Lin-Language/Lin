@@ -322,6 +322,10 @@ pub struct Checker {
     /// expected type for the receiver call, propagating through method chains). When `None` (or it
     /// fails to determine a param), inference falls back to today's bottom-up, argument-driven path.
     expected_call_result: Option<Type>,
+    /// The last call error that a retry under its `is`-proven arguments did not clear, with the
+    /// slots that were narrowed. An enclosing call that would narrow no others need not retry it,
+    /// which would otherwise double the work at every level of nesting.
+    failed_narrowed_retry: Option<(Span, String, Vec<usize>)>,
     /// Set while an expression is inferred under an expected type that mentions a function type: a bare generic
     /// function in a branch or array element there is instantiated at that type, so it is not reported.
     pub(crate) function_typed_context: bool,
@@ -539,6 +543,7 @@ impl Checker {
             plain_sum_field_reads: false,
             raw_type_decls: std::collections::HashMap::new(),
             expected_call_result: None,
+            failed_narrowed_retry: None,
             function_typed_context: false,
             reported_shadow_spans: std::collections::HashSet::new(),
             current_fn_self_slots: Vec::new(),
@@ -713,7 +718,7 @@ impl Checker {
             let mocked = self
                 .replacements
                 .iter()
-                .any(|r| r.module_path == "std/iter" && r.export_name == export);
+                .any(|r| r.module_path == "std/iter" && r.binding_name == export);
             if mocked && seen_spans.insert((span.start, span.end)) {
                 self.diagnostics.push(Diagnostic::error(
                     span,
