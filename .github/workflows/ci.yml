@@ -228,7 +228,7 @@ jobs:
   test-ubuntu:
     name: Test (ubuntu-22.04)
     needs: [test-integration, test-rest]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-22.04
     steps:
       - name: Every part passed
@@ -495,7 +495,7 @@ jobs:
   asan:
     name: ASan (LinIR path, Linux)
     needs: [asan-integration]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-22.04
     steps:
       - name: Every shard passed
