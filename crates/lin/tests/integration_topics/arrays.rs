@@ -7680,3 +7680,37 @@ print("list ${length(a["kids"])}")
 "#);
     assert_eq!(output, vec!["field 5", "push 6", "index 7", "list 2"]);
 }
+
+#[test]
+fn test_a_list_stored_into_typed_record_lists_stays_shared() {
+    let output = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+type P = { "a": Int32, "t": Int32[] }
+type Rows = P[][]
+type ByKey = { String: P[] }
+val d: AnyVal = [[{ "a": 1, "t": [1] }]]
+val m: AnyVal = { "k": [{ "a": 1, "t": [1] }] }
+val mine: AnyVal = [{ "a": 2, "t": [] }]
+val other: AnyVal = [{ "a": 2, "t": [] }]
+val go = (): Null =>
+  if d is Rows && m is ByKey then
+    val typed: Rows = d
+    val typedMap: ByKey = m
+    push(d, mine)
+    push(mine, { "a": 3, "t": [] })
+    m["m"] = other
+    push(other, { "a": 4, "t": [] })
+    print(typed[1])
+    print(typedMap["m"])
+  else print("no")
+  return null
+go()
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"[{"a": 2, "t": []}, {"a": 3, "t": []}]"#,
+            r#"[{"a": 2, "t": []}, {"a": 4, "t": []}]"#,
+        ]
+    );
+}

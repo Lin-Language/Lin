@@ -340,6 +340,8 @@ unsafe fn conform_list(shape: *const Shape, arr: *mut LinArray) -> Conformed {
             return Ok(None);
         }
         let desc = element_shape.record;
+        // Converting the list itself keeps every holder on it, when nothing else holds what changes.
+        let in_place = tag == 0xFF && may_repack(arr) && (0..len).all(|i| becomes_record_unseen(arr, i, desc));
         let out = crate::array::lin_sealed_ptr_array_alloc_with(
             len.max(4) as u64,
             desc,
@@ -353,6 +355,12 @@ unsafe fn conform_list(shape: *const Shape, arr: *mut LinArray) -> Conformed {
                 return Err(Misfit::Value(None));
             }
             crate::array::lin_sealed_ptr_array_push(out, record.0.payload as *mut u8);
+        }
+        if in_place {
+            // The header keeps its address and count; the old slots leave with the temporary one.
+            std::ptr::swap_nonoverlapping(arr, out, 1);
+            std::mem::swap(&mut (*arr).refcount, &mut (*out).refcount);
+            return Ok(None);
         }
         return Ok(Some(owned));
     }
@@ -420,6 +428,26 @@ unsafe fn conform_map(shape: *const Shape, map: *mut LinMap) -> Conformed {
     set_map_shape(copy, shape);
     stamp_values(&*shape, shape, copy);
     Ok(Some(Owned::new(TAG_MAP, copy as u64)))
+}
+
+/// Whether element `i` of the tagged list `arr` is a `desc` record, or an object only the list holds
+/// with exactly its fields.
+unsafe fn becomes_record_unseen(arr: *const LinArray, i: i64, desc: *const u8) -> bool {
+    let slot = &*((*arr).data.add(i as usize) as *const TaggedVal);
+    match slot.tag {
+        TAG_RECORD => crate::sealed::named_desc_same(*((slot.payload as *const u8).add(16) as *const *const u8), desc),
+        TAG_MAP => {
+            let map = slot.payload as *const LinMap;
+            let mut fields = 0;
+            let mut present = true;
+            crate::sealed::record_walk_fields(desc, |name, _, _, _| {
+                fields += 1;
+                present &= !crate::map::lin_map_get(map, crate::sealed::field_name_key(name)).is_null();
+            });
+            present && crate::string::rc_peek(&(*map).refcount) == 1 && (*map).read_only == 0 && (*map).len == fields
+        }
+        _ => false,
+    }
 }
 
 /// Whether `value` is a tagged list of `desc` records, held in a field of a `desc` record.
