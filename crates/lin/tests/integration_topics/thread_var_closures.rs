@@ -177,3 +177,99 @@ print(await(q))");
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), vec!["2", "7"], "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+const BUMP: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, map } from "std/iter"
+import { at } from "std/array"
+import { async, await, parallel } from "std/async"
+var n = 0
+val bump = (x: Int32): Int32 =>
+  n = n + x
+  return n
+val pure = (x: Int32): Int32 => x + 1
+val i = 1
+val k = "b"
+"#;
+
+#[test]
+fn test_a_var_reaching_member_picked_at_runtime_is_refused() {
+    for body in [
+        "val tasks = [bump, bump]\nval p = async(() => tasks[i](1))",
+        "val tasks = [pure, bump]\nval p = async(() => tasks[i](1))",
+        "val tasks = [pure, bump]\nval h = tasks[i]\nval p = async(() => h(1))",
+        "val tasks = { \"a\": pure, \"b\": bump }\nval p = async(() =>\n  val h = tasks[k]\n  return if h != null then h(1) else 0\n)",
+        "val tasks = [{ \"f\": bump }]\nval p = async(() => tasks[i][\"f\"](1))",
+        "val some = [bump]\nval tasks = [pure, ...some]\nval p = async(() => tasks[i](1))",
+        "val some = { \"b\": bump }\nval tasks = { \"a\": pure, ...some }\nval p = async(() =>\n  val h = tasks[k]\n  return if h != null then h(1) else 0\n)",
+        "val some = { \"b\": bump }\nval tasks = { \"a\": pure, ...some }\nval p = async(() => tasks[\"b\"](1))",
+        "val [first, ...tasks] = [pure, bump]\nval p = async(() => tasks[0](1))",
+        "val { a, ...tasks } = { \"a\": pure, \"b\": bump }\nval p = async(() => tasks[\"b\"](1))",
+        "val tasks = [pure, bump]\nval p = async(() => tasks.for(f => print(f(1))))",
+        "val tasks = [pure, bump]\nval p = async(() => tasks.map(f => f(1)))",
+        "val tasks = [pure, bump]\nval p = async(() => tasks.at(i))",
+        "val tasks = [pure, bump]\nval run = () => tasks[i](1)\nval p = async(() => run())",
+        "val tasks = [pure, bump]\nval other = tasks\nval p = async(() => other[i](1))",
+    ] {
+        let err = run_expect_err(&format!("{BUMP}{body}\nn = 100\n"));
+        assert!(err.contains("runs on another thread") && err.contains("var n"), "{body}: {err}");
+    }
+}
+
+#[test]
+fn test_a_table_of_pure_functions_and_a_literal_pick_stay_allowed() {
+    let out = run(&format!(
+        "{BUMP}val table = [pure, (x: Int32): Int32 => x * 10]
+val mixed = {{ \"a\": pure, \"b\": bump, \"name\": \"t\" }}
+val counts = {{ \"seen\": n }}
+val a = async(() => table[i](1))
+val b = async(() => table.map(f => f(2)))
+val c = async(() => mixed[\"a\"](3))
+val d = async(() => mixed[\"name\"])
+val e = async(() => counts[k])
+print(await(a))
+print(await(b))
+print(await(c))
+print(await(d))
+print(await(e))
+"
+    ));
+    assert_eq!(out, vec!["10", "[3, 20]", "4", "t", "null"]);
+}
+
+#[test]
+fn test_an_imported_table_with_a_var_reaching_member_is_refused_when_picked_at_runtime() {
+    let dir = std::env::temp_dir().join(format!("lin_thread_table_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("lib.lin"),
+        "var n = 0
+val bump = (x: Int32): Int32 =>
+  n = n + x
+  return n
+val pure = (x: Int32): Int32 => x + 1
+export val tasks = [pure, bump]
+export val spread = [pure, ...tasks]
+export val table = [pure, pure]
+",
+    )
+    .unwrap();
+    let head = "import { print } from \"std/io\"\nimport { for } from \"std/iter\"\nimport { async, await } from \"std/async\"\nimport { tasks, spread, table } from \"./lib\"\nval i = 1\n";
+    let main = dir.join("main.lin");
+    let lin = |body: &str| {
+        fs::write(&main, format!("{head}{body}\n")).unwrap();
+        lin_cmd().args(["run", main.to_str().unwrap()]).output().unwrap()
+    };
+    for body in [
+        "val p = async(() => tasks[i](1))",
+        "val p = async(() => tasks.for(f => print(f(1))))",
+        "val p = async(() => spread[i](1))",
+    ] {
+        let out = lin(body);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("runs on another thread"), "{body}: {err}");
+    }
+    let out = lin("val a = async(() => table[i](1))\nval b = async(() => tasks[0](2))\nprint(await(a))\nprint(await(b))");
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), vec!["2", "3"], "{}", String::from_utf8_lossy(&out.stderr));
+}
