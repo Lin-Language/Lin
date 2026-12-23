@@ -77,7 +77,7 @@ fn mentions_generic_tv(ty: &Type) -> bool {
 /// at the argument boundary (`box_value` → `sealed_array_to_tagged`) and re-coerces the boxed result
 /// back to the sealed type. Heap-field sealed records stay boxed (Stage 3a gate), so they flow
 /// through the generic combinator's boxed body correctly and do NOT need the detour.
-fn mentions_sealed(ty: &Type) -> bool {
+pub(crate) fn mentions_sealed(ty: &Type) -> bool {
     match ty {
         // A sealed record that packs into an array row is the PACKED representation codegen lays out
         // as a contiguous struct / packed array — the boxed-vs-packed mismatch source for the unsound
@@ -4710,6 +4710,8 @@ fn expected_callback_params(
     }
 }
 
+const MAX_TWICE_LOWERED_NODES: usize = 96;
+
 /// Try to inline a thin intrinsic-combinator wrapper call (`map`/`filter`/`reduce`) at the call
 /// site when its callback argument is a LITERAL lambda — CAPTURING or capture-less. On success,
 /// repoints the call's `func` at a (re-homed) intrinsic slot for `lin_map`/`lin_filter`/`lin_reduce`
@@ -4762,9 +4764,13 @@ fn try_inline_combinator_wrapper(
     if args.first().map(|a| matches!(a.ty(), Type::Stream(_))).unwrap_or(false) {
         return false;
     }
-    // A record list is filtered through the specialisation, which tests how the list is stored.
+    // A record list is inlined only for a list with a predicate small enough to lower twice, once per
+    // storage of the list; any other goes through the specialisation, which makes the same test.
     if intrinsic == "lin_filter"
-        && args.first().map(|a| mentions_sealed(&a.ty())).unwrap_or(false)
+        && args.first().is_some_and(|a| mentions_sealed(&a.ty()))
+        && !(matches!(args[0].ty(), Type::Array(_))
+            && matches!(args.get(1), Some(TypedExpr::Function { body, .. })
+                if crate::lower::node_count(body).is_some_and(|n| n <= MAX_TWICE_LOWERED_NODES)))
     {
         return false;
     }

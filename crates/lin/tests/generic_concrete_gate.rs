@@ -828,6 +828,15 @@ fn generic_number_bodies_match_master() {
         .map(|(_, r)| r)
         .collect();
     let branch_lin = workspace_root().join("target/debug/lin");
+    let expected: HashMap<String, String> = match record {
+        Some(_) => HashMap::new(),
+        None => fs::read_to_string(expected_path())
+            .expect("generic_concrete_gate.expected")
+            .lines()
+            .filter_map(|l| l.split_once('\t').map(|(k, v)| (k.to_string(), v.to_string())))
+            .collect(),
+    };
+    let verbose = std::env::var_os("LIN_GATE_VERBOSE").is_some();
     let next = AtomicUsize::new(0);
     // (key, generic, concrete)
     let results: Mutex<Vec<(String, Result<String, String>, Option<Result<String, String>>)>> = Mutex::new(Vec::new());
@@ -841,8 +850,14 @@ fn generic_number_bodies_match_master() {
                 let extra: Vec<(&str, String)> = row.extra.iter().map(|(n, s)| (*n, instantiate(s, "Number", ty))).collect();
                 let lin = record.as_deref().unwrap_or(&branch_lin);
                 let generic = build_and_run(lin, &instantiate(&row.tpl, "Number", ty), &extra);
+                // A row that prints what master printed, or that both reject, passes without
+                // the concrete program, so it is not built.
+                let agrees = expected.get(&row.key).is_some_and(|m| match &generic {
+                    Ok(g) => m.strip_prefix("OK ") == Some(g.as_str()) || (m == "OK" && g.is_empty()),
+                    Err(_) => m == "ERR",
+                });
                 let concrete = match (row.ty, &record) {
-                    (Some(t), None) => {
+                    (Some(t), None) if verbose || !agrees => {
                         let extra: Vec<(&str, String)> = row.extra.iter().map(|(n, s)| (*n, instantiate(s, t, t))).collect();
                         Some(build_and_run(&branch_lin, &instantiate(&row.tpl, t, t), &extra))
                     }
@@ -869,16 +884,10 @@ fn generic_number_bodies_match_master() {
         println!("recorded {} rows", results.len());
         return;
     }
-    let expected: HashMap<String, String> = fs::read_to_string(expected_path())
-        .expect("generic_concrete_gate.expected")
-        .lines()
-        .filter_map(|l| l.split_once('\t').map(|(k, v)| (k.to_string(), v.to_string())))
-        .collect();
     let listed = |tab: &[(&str, &str)], key: &str| {
         let (n, t) = key.split_once('/').unwrap();
         tab.iter().any(|(a, b)| *a == n && *b == t)
     };
-    let verbose = std::env::var_os("LIN_GATE_VERBOSE").is_some();
     let mut failures = Vec::new();
     let mut passed = 0;
     for (key, generic, concrete) in &results {

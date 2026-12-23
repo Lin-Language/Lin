@@ -98,6 +98,36 @@ fn documents() -> Vec<(&'static str, Option<String>)> {
         docs.push(("V[]", Some(format!("[{d}]"))));
         docs.push(("V", Some(d.into())));
     }
+    let sh = r#"{"kind":"t","body":"b","at":{"x":1,"y":2}}"#;
+    let m = |sh: &str, last: &str| {
+        format!(
+            r#"{{"sh":{sh},"shs":[{sh},{{"w":1,"h":2,"kind":"r"}}],"counts":{{"b":1,"a":2,"b":3}},"fs":{{"z":1}},"recs":{{"q":{{"x":1,"y":2}}}},"nest":{{"o":{{"n":null}}}},"rs":"s","al":[1],"lm":{{"k":1}},"oe":{{"type":"t","message":"m"}},"two":{{"x":"s"}}{last}}}"#
+        )
+    };
+    for d in [
+        m(sh, ""),
+        m(sh, r#","byKey":{"k":{"kind":"c","r":1}},"osh":null"#),
+        m(sh, r#","byKey":{"k":{"kind":"c","r":"no"}}"#),
+        m(sh, r#","al":{"x":1,"y":"no"}"#),
+        m(&sh.replace("\"y\":2", "\"y\":\"no\""), ""),
+        m(&sh.replace("\"t\"", "\"z\""), ""),
+    ] {
+        docs.push(("M", Some(d)));
+    }
+    for (t, d) in [
+        ("Sh[]", r#"[{"kind":"c","r":1},{"r":2,"kind":"c","extra":[{}]}]"#),
+        ("Sh", r#"{"kind":"r","w":1,"h":"x"}"#),
+        ("Counts", r#"{"b":1,"a":2}"#),
+        ("Counts", r#"{"b":1,"a":"x"}"#),
+        ("Counts", r#"{"type":"error","message":"m"}"#),
+        ("ByName", r#"{"n":{"kind":"c","r":1}}"#),
+        ("Either", "[1,2]"),
+        ("Either", r#"{"x":1,"y":2}"#),
+        ("Either", "\"s\""),
+        ("Loaded", r#"{"type":"error","message":"m"}"#),
+    ] {
+        docs.push((t, Some(d.into())));
+    }
     docs
 }
 
@@ -115,6 +145,10 @@ enum Shape {
     Either(&'static Shape, &'static Shape),
     Pair(&'static Shape, &'static Shape),
     Any,
+    /// One of several shapes, as a sum type or a union holds them.
+    OneOf(&'static [Shape]),
+    /// A map whose keys come unsorted and sometimes repeated.
+    Keyed(&'static Shape),
 }
 
 const AT: Shape = Shape::Record(&[("x", Shape::Int), ("y", Shape::Float)]);
@@ -133,6 +167,35 @@ const U: Shape = Shape::Record(&[
     ("t", Shape::Pair(&Shape::Int, &Shape::Str)),
     ("j", Shape::Any),
 ]);
+const SH: Shape = Shape::OneOf(&[
+    Shape::Record(&[("kind", Shape::Lit(&["\"c\""])), ("r", Shape::Float)]),
+    Shape::Record(&[("kind", Shape::Lit(&["\"r\""])), ("w", Shape::Int), ("h", Shape::Int)]),
+    Shape::Record(&[("kind", Shape::Lit(&["\"t\""])), ("body", Shape::Str), ("at", Shape::Nullable(&AT))]),
+]);
+const M: Shape = Shape::Record(&[
+    ("sh", SH),
+    ("shs", Shape::List(&SH)),
+    ("osh", Shape::Nullable(&SH)),
+    ("counts", Shape::Keyed(&Shape::Int)),
+    ("fs", Shape::Keyed(&Shape::Float)),
+    ("recs", Shape::Keyed(&AT)),
+    ("nest", Shape::Keyed(&Shape::Keyed(&Shape::Nullable(&Shape::Int)))),
+    ("byKey", Shape::Nullable(&Shape::Keyed(&SH))),
+    ("rs", Shape::OneOf(&[AT, Shape::Str])),
+    ("al", Shape::OneOf(&[AT, Shape::List(&Shape::Int)])),
+    ("lm", Shape::OneOf(&[Shape::List(&AT), Shape::Keyed(&Shape::Float)])),
+    ("oe", Shape::OneOf(&[AT, Shape::Record(&[("type", Shape::Str), ("message", Shape::Str)])])),
+    ("two", Shape::OneOf(&[AT, Shape::Record(&[("x", Shape::Str)])])),
+]);
+const M_TYPE: &str = r#"
+type Sh = { "kind": "c", "r": Float64 } | { "kind": "r", "w": Int32, "h": Int32 } | { "kind": "t", "body": String, "at": At | Null }
+type M = { "sh": Sh, "shs": Sh[], "osh": Sh | Null, "counts": { String: Int32 }, "fs": { String: Float64 }, "recs": { String: At }, "nest": { String: { String: Int32 | Null } }, "byKey": { String: Sh } | Null, "rs": At | String, "al": At | Int32[], "lm": At[] | { String: Float64 }, "oe": At | Error, "two": At | { "x": String } }
+type Counts = { String: Int32 }
+type ByName = { String: Sh }
+type Either = At | Int32[]
+type Loaded = At | Error
+"#;
+
 const WIDE: Shape = Shape::Record(&[
     ("b", Shape::Bool),
     ("f", Shape::List(&Shape::Float)),
@@ -223,6 +286,19 @@ impl Rng {
             }
             Shape::Pair(a, b) => format!("[{},{}]", self.document(a, damage), self.document(b, damage)),
             Shape::Any => self.junk().to_string(),
+            Shape::OneOf(of) => {
+                let at = self.below(of.len() as u64) as usize;
+                self.document(&of[at], damage)
+            }
+            Shape::Keyed(of) => {
+                let parts: Vec<String> = (0..self.below(4))
+                    .map(|_| {
+                        let key = self.pick(&["b", "a", "k10", "k2", "\\u00e9", "type", "message"]);
+                        format!("\"{key}\":{}", self.document(of, damage))
+                    })
+                    .collect();
+                format!("{{{}}}", parts.join(","))
+            }
         }
     }
 
@@ -248,12 +324,26 @@ fn test_one_pass_decode_matches_two_step_on_generated_documents() {
     const PER_TARGET: usize = 500;
     let dir = scratch_dir("generated");
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    let targets: [(&str, &Shape); 4] = [("P[]", &P), ("U", &U), ("W", &WIDE), ("W[]", &WIDE)];
+    let targets: [(&str, &Shape); 12] = [
+        ("P[]", &P),
+        ("U", &U),
+        ("W", &WIDE),
+        ("W[]", &WIDE),
+        ("M", &M),
+        ("M[]", &M),
+        ("Sh", &SH),
+        ("Sh[]", &SH),
+        ("Counts", &Shape::Keyed(&Shape::Int)),
+        ("ByName", &Shape::Keyed(&SH)),
+        ("Either", &Shape::OneOf(&[AT, Shape::List(&Shape::Int)])),
+        ("Loaded", &Shape::OneOf(&[AT, Shape::Record(&[("type", Shape::Str), ("message", Shape::Str)])])),
+    ];
     let mut src = String::from(
         "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\nimport { range, for } from \"std/iter\"\nimport { readJson } from \"std/fs\"\nimport { fromJson, toJson } from \"std/json\"\n",
     );
     src.push_str(TYPES);
     src.push_str(WIDE_TYPE);
+    src.push_str(M_TYPE);
     for (t, (target, shape)) in targets.iter().enumerate() {
         for i in 0..PER_TARGET {
             let damage = [0, 5, 30, 100][i % 4];
@@ -286,6 +376,8 @@ fn decode_program(dir: &Path) -> String {
         "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\nimport { readJson } from \"std/fs\"\nimport { fromJson, toJson } from \"std/json\"\n",
     );
     src.push_str(TYPES);
+    src.push_str(WIDE_TYPE);
+    src.push_str(M_TYPE);
     let mut targets: Vec<&str> = Vec::new();
     let mut calls = String::new();
     for (i, (target, doc)) in documents().into_iter().enumerate() {
