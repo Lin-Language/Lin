@@ -12383,3 +12383,88 @@ print(toString(out))
         assert!(!body.iter().any(|l| l.contains("@lin_sealed_alloc")), "{name} copies the record:\n{}", body.join("\n"));
     }
 }
+
+#[test]
+fn test_find_over_records_keeps_the_record_its_predicate_tested() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, for, find } from "std/iter"
+import { push, set, length } from "std/array"
+type R = { "id": Int32, "name": String }
+val mk = (i: Int32): R => { "id": i, "name": "n${i}" }
+val rows = (): R[] => range(0, 5).map(i => mk(i))
+val show = (r: R | Null): String =>
+  return match r
+    is Null => "null"
+    else => "${r["id"]} ${r["name"]}"
+val plain = (xs: R[], n: Int32) =>
+  print("plain ${show(xs.find(p => p["id"] == n))}")
+val byIndex = (xs: R[]) =>
+  print("index ${show(xs.find((p, i) => i == 3 && p["name"] == "n3"))}")
+val replacing = (xs: R[]) =>
+  val f = xs.find(p =>
+    set(xs, p["id"] % 5, mk(p["id"] + 100))
+    return p["id"] >= 2
+  )
+  print("replaced ${show(f)} ${xs[2]["id"]}")
+val replacedThenRead = (xs: R[]) =>
+  val f = xs.find(p =>
+    val id = p["id"]
+    set(xs, id % 5, mk(id + 100))
+    return id == 2 && p["name"] == "n2"
+  )
+  print("after ${show(f)}")
+val growing = (xs: R[]) =>
+  val f = xs.find(p =>
+    if xs.length() < 40 then push(xs, mk(xs.length()))
+    return p["id"] == 9
+  )
+  print("grown ${show(f)} ${xs.length()}")
+val kept = (): R | Null =>
+  val xs = rows()
+  return xs.find(p => p["id"] == 4)
+plain(rows(), 2)
+plain(rows(), 9)
+byIndex(rows())
+replacing(rows())
+replacedThenRead(rows())
+growing(rows())
+print(show(kept()))
+"#;
+    assert_eq!(
+        run_rc_strict(program),
+        [
+            "plain 2 n2",
+            "plain null",
+            "index 3 n3",
+            "replaced 2 n2 102",
+            "after 2 n2",
+            "grown null 10",
+            "4 n4",
+        ]
+    );
+    run_asan_case(program, true, true);
+}
+
+#[test]
+fn test_find_over_records_reads_in_place() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, flatMap, filter, find, for, take } from "std/iter"
+type R = { "id": Int32 }
+val rows: R[] = range(0, 10).map(i => { "id": i })
+val lookup = (xs: R[], n: Int32): R | Null => xs.find(p => p["id"] == n)
+val found = lookup(rows, 3)
+print(toString(found))
+"#,
+    );
+    let body: Vec<&str> = ir
+        .lines()
+        .skip_while(|l| !(l.starts_with("define") && l.contains("@lookup(")))
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(!body.is_empty(), "@lookup was not found:\n{ir}");
+    let body = body.join("\n");
+    assert!(body.contains("sarr_fld"), "the predicate is not handed the record in place:\n{body}");
+}
