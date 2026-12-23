@@ -23,7 +23,7 @@ import foreign "lin-runtime"
 // functions below that need them internally (reverse/partition/zip/unique/chunk/sort/scan/groupBy/
 // countBy) import them back here. std/array is the HIGHER-LEVEL module: std/iter must NOT import
 // from std/array (avoids an array->iter->array import cycle).
-import { for, take, concat, reduce } from "std/iter"
+import { for, take, concat, reduce, range } from "std/iter"
 
 // Append `item` to the end of `arr`, mutating it in place. The primitive for building up an
 // accumulator (`val acc: Int32[] = []; xs.for(x => acc.push(x))`).
@@ -205,51 +205,6 @@ export val compact = <T>(arr: (T | Null)[]): T[] =>
   arr.for(x => if x != null then push(result, x) else null)
   return result
 
-// The merge helpers below implement `sort`'s bottom-up merge sort. They are generic over the element
-// `T`, which threads through the chain. CRITICAL: the `src`/`dst`/`buf`/`work` ping-pong buffers must
-// be REAL `T[]` arrays with the SAME runtime representation as `arr` (flat unboxed for a scalar `T`,
-// tagged otherwise) — the generic `cmp` is monomorphized to read its args in `T`'s representation and
-// is called on `src[i]`/`src[j]`, so the buffer reads must yield that representation. Hence the buffers
-// are built with `arrayAllocateFilled(n, arr[0])`, NOT `arrayAllocate` (a tagged `AnyVal` array, which a
-// flat-typed read reinterprets as a packed scalar: a misaligned-pointer crash).
-//
-// Merge two already-sorted runs src[i..loB) and src[loB..hi) into dst[k..). On a tie (cmp <= 0, i.e.
-// left not strictly after right) the LEFT run is taken first → stable.
-val _mergeStep = <T>(src: T[], dst: T[], i: Int32, j: Int32, loB: Int32, hi: Int32, k: Int32, cmp: (T, T) => Int32): Null =>
-  if k >= hi then
-    null
-  else if i >= loB then
-    set(dst, k, src[j])
-    _mergeStep(src, dst, i, j + 1, loB, hi, k + 1, cmp)
-  else if j >= hi then
-    set(dst, k, src[i])
-    _mergeStep(src, dst, i + 1, j, loB, hi, k + 1, cmp)
-  else if cmp(src[i], src[j]) <= 0 then
-    set(dst, k, src[i])
-    _mergeStep(src, dst, i + 1, j, loB, hi, k + 1, cmp)
-  else
-    set(dst, k, src[j])
-    _mergeStep(src, dst, i, j + 1, loB, hi, k + 1, cmp)
-
-// Merge every adjacent pair of `width`-sized runs across the array (one pass).
-val _mergeRuns = <T>(src: T[], dst: T[], n: Int32, width: Int32, lo: Int32, cmp: (T, T) => Int32): Null =>
-  if lo >= n then
-    null
-  else
-    val loB = if lo + width < n then lo + width else n
-    val hi = if lo + width * 2 < n then lo + width * 2 else n
-    _mergeStep(src, dst, lo, loB, loB, hi, lo, cmp)
-    _mergeRuns(src, dst, n, width, lo + width * 2, cmp)
-
-// Run merge passes of doubling width, ping-ponging buf <-> work; returns the buffer holding
-// the fully-sorted result.
-val _mergePass = <T>(buf: T[], work: T[], n: Int32, width: Int32, cmp: (T, T) => Int32): T[] =>
-  if width >= n then
-    buf
-  else
-    _mergeRuns(buf, work, n, width, 0, cmp)
-    _mergePass(work, buf, n, width * 2, cmp)
-
 // Sort with a **comparator** of two elements, `(a, b) => Int32` (vs `sortBy`, which takes a key
 // function of one element). Use `sort` for descending order, multi-field ordering/tie-breaks, or any
 // custom ordering; for "sort ascending by one field" `sortBy` is shorter. Stable, O(n log n)
@@ -269,14 +224,43 @@ export val sort = <T>(arr: T[], cmp: (T, T) => Int32): T[] =>
     // `arrayAllocateFilled(n, arr[0])` pins the buffer element type to `T` and matches `arr`'s
     // runtime representation (flat for scalar `T`, tagged otherwise) — so the generic `cmp`, which
     // reads its args in `T`'s representation, sees the same layout it was monomorphized for.
-    val buf: T[] = arrayAllocateFilled(n, arr[0])
-    val work: T[] = arrayAllocateFilled(n, arr[0])
+    var src: T[] = arrayAllocateFilled(n, arr[0])
+    var dst: T[] = arrayAllocateFilled(n, arr[0])
     var i = 0
     arr.for(item =>
-      set(buf, i, item)
+      src[i] = item
       i = i + 1
     )
-    _mergePass(buf, work, n, 1, cmp)
+    // Loops in this body rather than recursive generic helpers, which would read the buffers boxed.
+    var width = 1
+    range(0, 31).for(_pass =>
+      if width < n then
+        var next = 0
+        var a = 0
+        var b = 0
+        var mid = 0
+        var hi = 0
+        range(0, n).for(k =>
+          if k == next then
+            a = next
+            mid = if next + width < n then next + width else n
+            hi = if next + width * 2 < n then next + width * 2 else n
+            b = mid
+            next = next + width * 2
+          // On a tie the left run is taken first, which keeps the sort stable.
+          if a < mid && (b >= hi || cmp(src[a], src[b]) <= 0) then
+            dst[k] = src[a]
+            a = a + 1
+          else
+            dst[k] = src[b]
+            b = b + 1
+        )
+        val merged = dst
+        dst = src
+        src = merged
+        width = width * 2
+    )
+    src
 
 // Sort ascending by a **key function** of one element, `(item) => key` (vs `sort`, which takes a
 // comparator of two elements). The best fit for "sort by a field": shorter than a comparator, and
