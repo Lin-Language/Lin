@@ -19,6 +19,7 @@ mod is_proof;
 mod json_float;
 mod unannotated;
 mod poisoned;
+mod destructure;
 pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval_bind};
 mod intrinsics;
 mod pair_shape;
