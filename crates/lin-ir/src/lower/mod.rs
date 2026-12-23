@@ -187,8 +187,11 @@ pub fn lower_entry_module_with_imports(
                 // Tag a monomorphized flat-producer spec (`arrayAllocateFilled$Int32`, …) so
                 // `is_provably_flat_producer` recognises its result as a flat buffer. Gate on a
                 // trusted std/iter|std/array origin so a user fn named `range` is never tagged.
-                if params.len() == 1 && is_entries_spec(n, module.spec_origins.get(slot)) {
+                if params.len() == 1 && is_object_spec(n, "entries", module.spec_origins.get(slot)) {
                     ctx.entries_spec_slots.insert(*slot);
+                }
+                if is_object_spec(n, "values", module.spec_origins.get(slot)) {
+                    ctx.values_spec_slots.insert(*slot);
                 }
                 if is_flat_producer_spec_name(n)
                     && module.spec_origins.get(slot).map(|o| o == "std/iter" || o == "std/array").unwrap_or(false)
@@ -653,8 +656,8 @@ pub fn take_lowering_errors() -> Vec<lin_common::Diagnostic> {
     LOWERING_ERRORS.with(|e| std::mem::take(&mut *e.borrow_mut()))
 }
 
-fn is_entries_spec(name: &str, origin: Option<&String>) -> bool {
-    name.split('$').next() == Some("entries") && origin.is_some_and(|o| o == "std/object")
+fn is_object_spec(name: &str, export: &str, origin: Option<&String>) -> bool {
+    name.split('$').next() == Some(export) && origin.is_some_and(|o| o == "std/object")
 }
 
 /// Stamp `LinFunction.coverage_origin` for cross-module monomorphized specializations. `spec_origins`
@@ -795,9 +798,12 @@ pub fn lower_import_module_with_imports(
                 }
             }
             if matches!(ty, Type::Function { params, .. } if params.len() == 1)
-                && is_entries_spec(name, module.spec_origins.get(slot))
+                && is_object_spec(name, "entries", module.spec_origins.get(slot))
             {
                 ctx.entries_spec_slots.insert(*slot);
+            }
+            if is_object_spec(name, "values", module.spec_origins.get(slot)) {
+                ctx.values_spec_slots.insert(*slot);
             }
             // See `lower_module`: tag a monomorphized flat-producer spec so its result reads flat.
             if is_flat_producer_spec_name(name)
@@ -1096,6 +1102,9 @@ pub(crate) struct LowerCtx {
     combinator_spec_slots: HashMap<usize, &'static str>,
     /// Slots of the specialisations of `std/object`'s `entries(map)`.
     entries_spec_slots: std::collections::HashSet<usize>,
+    values_spec_slots: std::collections::HashSet<usize>,
+    /// The `values(m)` calls, by span, whose loop may read `m` itself ([`mark_map_values_view`]).
+    map_values_views: std::collections::HashSet<lin_common::Span>,
     /// Slots of monomorphized FLAT-PRODUCER specs (`range`/`map`/`filter`/`arrayAllocate`/
     /// `arrayAllocateFilled`) that resolve via `global_fn_slots` (rehomed local specs, e.g.
     /// `arrayAllocateFilled$Int32`). `is_provably_flat_producer` consults this so a combinator
@@ -1223,6 +1232,8 @@ impl LowerCtx {
             safe_combinator_slots: HashMap::new(),
             combinator_spec_slots: HashMap::new(),
             entries_spec_slots: Default::default(),
+            values_spec_slots: Default::default(),
+            map_values_views: Default::default(),
             flat_producer_spec_slots: std::collections::HashSet::new(),
             range2_spec_slots: std::collections::HashSet::new(),
             range3_spec_slots: std::collections::HashSet::new(),

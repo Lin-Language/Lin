@@ -228,6 +228,10 @@ pub(crate) fn lower_call(
         if let Some(rewritten) = rewrite_zip_chain(func, args, result_type, span, builder, ctx) {
             return lower_expr(&rewritten, builder, ctx);
         }
+        mark_map_values_view(func, args, builder, ctx);
+        if let Some(list) = lower_union_map_values(func, args, result_type, builder, ctx) {
+            return list;
+        }
     }
     // Check if this is an intrinsic call.
     if let TypedExpr::LocalGet { slot, .. } = func {
