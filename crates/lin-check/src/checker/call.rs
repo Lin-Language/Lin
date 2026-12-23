@@ -805,6 +805,21 @@ impl Checker {
         partial: bool,
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
+        let typed = self.infer_call_proven(func, args, partial, span)?;
+        let sources = std::mem::take(&mut self.split_sources);
+        if sources.is_empty() {
+            return Ok(typed);
+        }
+        self.split_call_on_stream(func, args, span, sources)
+    }
+
+    fn infer_call_proven(
+        &mut self,
+        func: &Expr,
+        args: &[Expr],
+        partial: bool,
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
         let proven: Vec<(String, Type, usize, bool, Type)> = args
             .iter()
             .filter_map(|arg| {
@@ -859,7 +874,10 @@ impl Checker {
         // the nested argument inference below (each arg goes through `infer_expr` → `infer_call`,
         // which would otherwise re-read it). `None` for a non-directed call — the fallback path.
         let expected_result = self.expected_call_result.take();
-        if let Expr::Ident(_, sp) = func { self.rec_keep.insert(sp.start); }
+        if let Expr::Ident(_, sp) = func {
+            self.rec_keep.insert(sp.start);
+            self.callee_starts.insert(sp.start);
+        }
         for a in args { if let Expr::Ident(_, sp) = a { self.rec_keep.insert(sp.start); } }
         // fromJson special form: `fromJson(T, value)` (ADR-028). Intercept before the callee
         // is inferred, since arg0 is a type name, not a value.
@@ -1332,6 +1350,14 @@ impl Checker {
                             }
                         }
                         partially_typed[i] = Some(typed);
+                    }
+                    // A source that may be a stream is split here, before the rest of the call is
+                    // typed: each branch types it for itself.
+                    // (`concat` has a second source)
+                    if !partial && partially_typed[i].as_ref().is_some_and(|t| self.splits_on_stream(func, i, t)) {
+                        self.in_tail_position = prev_tail;
+                        self.split_sources = partially_typed.drain(..=i).flatten().collect();
+                        return Ok(TypedExpr::NullLit(span));
                     }
                 }
                 // Second sub-pass: collect substitutions from the deferred integer-literal and empty
@@ -2250,7 +2276,10 @@ impl Checker {
                         }
                     }
                 }
-                self.streamish_combinator_ret(callee, result_type, &arg0.ty())
+                // `concat` is lazy when either of its two sources is a stream.
+                let sources = if self.is_std_iter_concat(callee) { 2 } else { 1 };
+                let source = typed_args.iter().take(sources).map(|a| a.ty()).find(is_definitely_stream);
+                self.streamish_combinator_ret(callee, result_type, &source.unwrap_or_else(|| arg0.ty()))
             } else {
                 result_type
             }
@@ -2912,7 +2941,7 @@ fn is_std_stream_consuming_export(export_name: &str) -> bool {
 /// redirects the call to the lazy backend, which MOVES the stream — so these consume it too.
 /// `concat` takes TWO streams; BOTH are moved into the ConcatSource (handled by per-argument
 /// consumption below, not arity-special-cased here).
-fn is_std_iter_stream_combinator(export_name: &str) -> bool {
+pub(super) fn is_std_iter_stream_combinator(export_name: &str) -> bool {
     matches!(
         export_name,
         "map" | "filter" | "take" | "drop" | "flatMap" | "takeWhile" | "dropWhile"

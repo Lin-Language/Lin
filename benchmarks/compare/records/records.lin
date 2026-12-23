@@ -15,6 +15,7 @@ import { toString } from "std/string"
 
 type State = { "a": Int64, "b": Int64, "c": Int64, "d": Int64, "e": Int64, "f": Int64 }
 
+val N = 400000000i64
 val MOD = 2147483647i64
 
 // Tail-recursive step: read all 6 fields, build a fresh State, recurse. TCO turns
@@ -24,12 +25,12 @@ val step = (i: Int64, s: State): State =>
   if i == 0i64 then
     s
   else
-    val a = (s["a"] * 1103515245i64 + s["f"] + 12345i64) - (s["a"] * 1103515245i64 + s["f"] + 12345i64) / MOD * MOD
-    val b = (s["b"] + s["a"] * 3i64) - (s["b"] + s["a"] * 3i64) / MOD * MOD
-    val c = s["c"] * 5i64 + s["b"] - (s["c"] * 5i64 + s["b"]) / MOD * MOD
-    val d = (s["d"] + s["c"] * 7i64) - (s["d"] + s["c"] * 7i64) / MOD * MOD
-    val e = s["e"] * 9i64 + s["d"] - (s["e"] * 9i64 + s["d"]) / MOD * MOD
-    val f = (s["f"] + s["e"] * 11i64) - (s["f"] + s["e"] * 11i64) / MOD * MOD
+    val a = (s["a"] * 1103515245i64 + s["f"] + 12345i64) % MOD
+    val b = (s["b"] + s["a"] * 3i64) % MOD
+    val c = (s["c"] * 5i64 + s["b"]) % MOD
+    val d = (s["d"] + s["c"] * 7i64) % MOD
+    val e = (s["e"] * 9i64 + s["d"]) % MOD
+    val f = (s["f"] + s["e"] * 11i64) % MOD
     step(i - 1i64, {
       "a": a,
       "b": b,
@@ -47,9 +48,9 @@ val init: State = {
   "e": 5i64,
   "f": 6i64
 }
-val final = step(400000000i64, init)
+val final = step(N, init)
 
 val sum = final["a"] + final["b"] + final["c"] + final["d"] + final["e"] + final["f"]
-val result = sum - (sum / MOD) * MOD
+val result = sum % MOD
 
 print("RESULT=${toString(result)}")

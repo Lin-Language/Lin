@@ -14,7 +14,7 @@
 // Parameters (identical across all languages): CUSTOMERS=60000, EVENTS=32000000.
 import { print } from "std/io"
 import { toString } from "std/string"
-import { for, range } from "std/iter"
+import { for, range, reduce } from "std/iter"
 import { toInt32 } from "std/number"
 
 val CUSTOMERS = 60000
@@ -33,39 +33,20 @@ range(0, EVENTS).for(_ =>
   state = next(state)
   val id = toInt32(state % 300000i64)
   val amount = (state / 1000i64) % 1000i64
-  val region = customers[id]
-  match region
-    is Int32 =>
-      val key = "c${id}"
-      val cur = totals[key]
-      match cur
-        is Int64 => totals[key] = cur + amount
-        else => totals[key] = amount
-    else =>
-      val bucket = id % 1024
-      val cur = misses[bucket]
-      match cur
-        is Int32 => misses[bucket] = cur + 1
-        else => misses[bucket] = 1
+  if customers[id] != null then
+    val key = "c${id}"
+    totals[key] = (totals[key] ?? 0i64) + amount
+  else
+    val bucket = id % 1024
+    misses[bucket] = (misses[bucket] ?? 0) + 1
 )
 
-var result = 0i64
-range(0, CUSTOMERS).for(i =>
+val joined = range(0, CUSTOMERS).reduce(0i64, (acc, i) =>
   val id = i * 5 + 1
   val t = totals["c${id}"]
   val region = customers[id]
-  match t
-    is Int64 =>
-      match region
-        is Int32 => result = result + t * (region + 1)
-        else => null
-    else => null
+  return if t != null && region != null then acc + t * (region + 1) else acc
 )
-range(0, 1024).for(b =>
-  val m = misses[b]
-  match m
-    is Int32 => result = result + m * (b + 1)
-    else => null
-)
+val result = range(0, 1024).reduce(joined, (acc, b) => acc + (misses[b] ?? 0) * (b + 1i64))
 
 print("RESULT=${toString(result)}")

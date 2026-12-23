@@ -15,8 +15,8 @@
 // ROWS=20000, ROUNDS=300.
 import { print } from "std/io"
 import { toString, charCode, split, join } from "std/string"
-import { push, length } from "std/array"
-import { for, range } from "std/iter"
+import { length } from "std/array"
+import { for, range, map, reduce } from "std/iter"
 import { parseInt32 } from "std/number"
 
 val ROWS = 20000
@@ -29,13 +29,12 @@ var state = 31i64
 var total = 0i64
 
 range(0, ROUNDS).for(_ =>
-  val lines: String[] = []
-  range(0, ROWS).for(i =>
+  val lines = range(0, ROWS).map(i =>
     val s1 = next(state)
     val s2 = next(s1)
     val s3 = next(s2)
     state = s3
-    push(lines, "${i},item${s1 % 1000i64},${s2 % 97i64},${s3 % 10007i64}")
+    return "${i},item${s1 % 1000i64},${s2 % 97i64},${s3 % 10007i64}"
   )
   val text = lines.join("\n")
 
@@ -46,10 +45,9 @@ range(0, ROUNDS).for(_ =>
       val id = parseInt32(f[0])
       val name = f[1]
       val qp = parseInt32(f[2]) * parseInt32(f[3])
-      var h = 0i64
-      range(0, length(name)).for(k => h = (h * 31i64 + charCode(name, k)) % P)
+      val h = range(0, name.length()).reduce(0i64, (acc, k) => (acc * 31i64 + name.charCode(k)) % P)
       val out = "${name}:${qp}"
-      total = (total + h + qp + 3i64 * length(out) + id) % P
+      total = (total + h + qp + 3i64 * out.length() + id) % P
     )
 )
 
