@@ -11760,3 +11760,78 @@ range(0, {n}).for(i =>
 )
 "#), "is_record_list");
 }
+
+const DIRECT_COMBINATORS_SRC: &str = r#"import { print } from "std/io"
+import { some, every, find, filter, findMap, takeWhile, dropWhile, take, drop, flatMap, flatten, dedup, pairwise, sliding, zipWith, intersperse, range, map, for, iterOf } from "std/iter"
+import { findLast, findIndex, indexOf, zip, push } from "std/array"
+type R = { "n": Int32, "s": String }
+val strings = (xs: String[], want: String): Null =>
+  val a = xs.some(x => x == want)
+  val b = xs.every(x => x != want)
+  val c = xs.find(x => x == want)
+  val d = xs.findLast(x => x == want)
+  val e = xs.findMap(x => if x == want then "${x}!" else null)
+  val f = [xs.takeWhile(x => x != want), xs.dropWhile(x => x != want), xs.take(2), xs.drop(2), xs.dedup()]
+  val g = xs.flatMap(x => [x, "${x}?"])
+  val h = [xs.pairwise(), xs.zip(xs), xs.zipWith(xs, (p, q) => "${p}${q}")]
+  val i = [xs.sliding(2), [xs, xs].flatten(), [xs.intersperse(want)]]
+  val j = [xs.iterOf().sliding(2), xs.iterOf().pairwise()]
+  val k = xs.filter(x => x != want).indexOf(want)
+val records = (rs: R[]): Null =>
+  val a = rs.filter(r => r["n"] > 1)
+  val b = rs.find(r => r["n"] == 2)
+  val c = rs.flatMap(r => [r, r])
+  val d = [rs.takeWhile(r => r["n"] < 3), rs.drop(1), rs.dedup()]
+  val e = [rs.pairwise(), rs.sliding(2), rs.zip(rs)]
+val mixed = (us: (Int32 | String)[]): Null =>
+  val a = us.find(x => x == "b")
+  val b = [us.takeWhile(x => x != "b"), us.dedup(), us.flatMap(x => [x, x])]
+  val c = [us.pairwise(), us.sliding(2)]
+range(0, {N}).for(i =>
+  val xs = range(0, 6).map(n => "s${n / 2}")
+  strings(xs, "s1")
+  records(range(0, 4).map((n): R => { "n": n, "s": "r${n}" }))
+  mixed([1, 1, "b", "b", 2])
+)
+print("done")
+"#;
+
+#[test]
+fn test_direct_combinators_over_heap_elements_release_everything() {
+    let src = |n: u32| DIRECT_COMBINATORS_SRC.replace("{N}", &n.to_string());
+    if let Some(out) = run_asan_case(&src(3), true, true) {
+        assert_eq!(out, vec!["done"]);
+    }
+    assert_no_per_call_leak(src, "direct_combinators");
+}
+
+#[test]
+fn test_fault_in_a_direct_combinator_callback_releases_everything() {
+    assert_no_per_call_leak(
+        |n| {
+            r#"import { print } from "std/io"
+import { some, find, filter, flatMap, takeWhile, findMap, dedup, range, map, for } from "std/iter"
+import { async, await } from "std/async"
+val run = (which: Int32): Int32 =>
+  val xs = range(0, 5).map(i => "s${i}")
+  val at = (x: String): Int32 => if x == "s2" then 9 else 0
+  if which == 0 then print(xs.some(x => xs[at(x)] == "z"))
+  else if which == 1 then print(xs.find(x => xs[at(x)] == "z"))
+  else if which == 2 then print(xs.flatMap(x => ["${x}a", xs[at(x)]]))
+  else if which == 3 then print(xs.filter(x => xs[at(x)] == x))
+  else if which == 4 then print(xs.takeWhile(x => xs[at(x)] != "z"))
+  else print(xs.findMap(x => if xs[at(x)] == "z" then x else null))
+  return 0
+range(0, {N}).for(i =>
+  range(0, 6).for(which =>
+    val r = await(async(() => run(which)))
+    return if !(r is Error) then print("no fault")
+  )
+)
+print("done")
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "direct_combinator_fault",
+    );
+}

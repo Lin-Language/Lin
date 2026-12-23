@@ -51,8 +51,16 @@ pub fn elide_box_unbox(module: &mut LinModule) {
 }
 
 fn elide_in_function(func: &mut LinFunction) {
+    // Every use of every temp in the function: a box read again in a later block must survive.
+    let mut total_uses: HashMap<Temp, usize> = HashMap::new();
+    for block in &func.blocks {
+        let uses = block.instructions.iter().flat_map(all_uses).chain(all_term_uses(&block.terminator));
+        for u in uses {
+            *total_uses.entry(u).or_insert(0) += 1;
+        }
+    }
     for block in &mut func.blocks {
-        elide_in_block(block);
+        elide_in_block(block, &total_uses);
     }
 }
 
@@ -178,7 +186,7 @@ fn uses_of(instr: &Instruction, t: Temp) -> usize {
     }
 }
 
-fn elide_in_block(block: &mut BasicBlock) {
+fn elide_in_block(block: &mut BasicBlock, total_uses: &HashMap<Temp, usize>) {
     // Cancel same-block unbox(box(x)) pairs (Direction A only):
     //
     //   i = Coerce(concrete_scalar → Union) [box]   or  Box { ty: scalar }
@@ -192,20 +200,6 @@ fn elide_in_block(block: &mut BasicBlock) {
     // release would corrupt the refcount. Direction B (box(unbox(x))) is excluded —
     // the fresh re-box allocation may be owned and freed by the caller; replacing it
     // with an alias to the original union value would cause a double-free.
-
-    // First pass: build a use-count map for every temp used as an input in this block.
-    let total_uses: HashMap<Temp, usize> = {
-        let mut map: HashMap<Temp, usize> = HashMap::new();
-        for instr in &block.instructions {
-            for u in all_uses(instr) {
-                *map.entry(u).or_insert(0) += 1;
-            }
-        }
-        for u in all_term_uses(&block.terminator) {
-            *map.entry(u).or_insert(0) += 1;
-        }
-        map
-    };
 
     // Collected cancels: (remove_idx, replace_idx, new_src, new_dst)
     // `remove_idx` → drop the instruction; `replace_idx` → Copy { dst: new_dst, src: new_src }.
