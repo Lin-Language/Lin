@@ -12332,3 +12332,24 @@ zz({ "x": 5 })
         assert_eq!(out, want);
     }
 }
+
+// #1227: a variant's recursive field is at the offset that variant's own layout gives it.
+#[test]
+fn test_a_recursive_field_at_a_different_offset_in_each_variant_is_kept() {
+    let src = include_str!("../fixtures/sum_child_offsets.lin");
+    let want: Vec<String> = include_str!("../fixtures/sum_child_offsets.out").lines().map(String::from).collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_fields_shared_by_union_members_are_read_at_each_members_offset() {
+    let src = include_str!("../fixtures/union_shared_fields.lin");
+    let want: Vec<String> = include_str!("../fixtures/union_shared_fields.out").lines().map(String::from).collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
