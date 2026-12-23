@@ -3205,7 +3205,7 @@ print("done")
             "Runtime error: cannot write with a Boolean as the key",
             "Runtime error: the value stored in the map is not of the map's element type",
             "Runtime error: cannot write key -1 into a map with unsigned keys",
-            "Runtime error: cannot add the field `9` to a record (a record has a fixed set of fields; use a `{ String: T }` map)",
+            "Runtime error: cannot add the field `9` to a record: a record has a fixed set of fields. Declare the field in a type and, for parsed data, decode into it with `T.fromJson(value)`",
             "done",
         ]
     );
