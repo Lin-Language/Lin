@@ -3097,3 +3097,5 @@ mod match_held_raw;
 mod spread_sum_append;
 #[path = "integration_topics/sum_pattern_reads.rs"]
 mod sum_pattern_reads;
+#[path = "integration_topics/nullable_record_dynamic_read.rs"]
+mod nullable_record_dynamic_read;

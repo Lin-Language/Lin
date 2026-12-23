@@ -115,7 +115,15 @@ pub(crate) unsafe fn typed_value(value: *const TaggedVal, layout: *const Layout)
         }
         SUM if is_object => {
             let project: unsafe extern "C-unwind" fn(*mut LinMap) -> *mut u8 = std::mem::transmute(l.a);
-            let source = crate::map::dynamic_to_map(value);
+            let mut source = crate::map::dynamic_to_map(value);
+            // A decoded value is the reader's own, so it is writable.
+            if (*source).read_only & crate::map::MAP_UNION_COPIES != 0 {
+                if tag == TAG_MAP {
+                    source = crate::view::copy_map(source);
+                } else {
+                    (*source).read_only = 0;
+                }
+            }
             let node = project(source);
             crate::map::lin_map_release(source);
             alloc_tagged(TAG_SUMNODE, node as u64)

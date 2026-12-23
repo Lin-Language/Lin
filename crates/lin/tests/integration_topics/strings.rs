@@ -1699,3 +1699,66 @@ print(toString(any(range(0, 5).map(i => "w${i}x"), "3")))
     assert!(!body.is_empty(), "any was not found:\n{ir}");
     assert!(!body.iter().any(|l| l.contains("lin_string_release") || l.starts_with("rcret_inc")), "{}", body.join("\n"));
 }
+
+// `at(s, i) == "x"` is lowered to a code point compare (`char_fuse`): out-of-range and negative
+// indices, non-ASCII text and two `at` results must answer as the string compare did.
+#[test]
+fn test_at_compared_with_characters() {
+    let src = r#"import { print } from "std/io"
+import { at } from "std/string"
+
+val check = (s: String, i: Int32, j: Int32): String =>
+  val c = at(s, i)
+  val literal = at(s, i) == "é"
+  val unequal = c != "a" && "b" != c
+  val pair = at(s, i) == at(s, j)
+  val arm = match at(s, i)
+    is "é" => "accent"
+    is "😀" => "face"
+    else => "other"
+  return "${literal} ${unequal} ${pair} ${arm}"
+
+val s = "aébé😀"
+print(check(s, 1, 3))
+print(check(s, 0, 2))
+print(check(s, 4, -1))
+print(check(s, -4, 1))
+print(check(s, 9, -9))
+print(check(s, 9, 0))
+"#;
+    assert_eq!(
+        run(src),
+        [
+            "true true true accent",
+            "false false false other",
+            "false true true face",
+            "true true true accent",
+            "false true true other",
+            "false true false other",
+        ]
+    );
+}
+
+// `startsWith`/`endsWith` are open-coded in codegen: empty and over-long affixes, affixes that are
+// not literals, and multi-byte text.
+#[test]
+fn test_starts_with_and_ends_with() {
+    let src = r#"import { print } from "std/io"
+import { startsWith, endsWith } from "std/string"
+
+val both = (s: String, affix: String): String => "${startsWith(s, affix)}/${endsWith(s, affix)}"
+
+val s = "héllo wörld, héllo wörld"
+print("${startsWith(s, "héllo")} ${startsWith(s, "hello")} ${endsWith(s, "wörld")} ${endsWith(s, "world")}")
+print("${startsWith(s, "")} ${endsWith(s, "")} ${startsWith("", "")} ${startsWith("", "a")} ${endsWith("ab", "cab")}")
+print(both(s, "héllo wörld, héllo wörld"))
+print(both(s, "h"))
+print(both(s, "d"))
+print(both("ab", "abc"))
+print(both("", ""))
+"#;
+    assert_eq!(
+        run(src),
+        ["true false true false", "true true true false false", "true/true", "true/false", "false/true", "false/false", "true/true"]
+    );
+}

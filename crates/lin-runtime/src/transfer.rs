@@ -134,7 +134,7 @@ pub(crate) unsafe fn clone_sumnode(src: *mut u8) -> *mut u8 {
         return std::ptr::null_mut();
     }
     // Header: [u32 rc | u32 size | u64 desc_ptr | u32 tag | u32 pad | payload...]
-    let size = *((src as *const u32).add(1)) as usize;
+    let size = crate::sealed::header_size(src);
     let desc = *((src.add(8)) as *const *const u8); // SumDesc ptr @ 8
     let fresh = crate::sumnode::lin_sumnode_alloc(size, desc);
     // Byte-copy the entire node (header + payload). The tag, scalar fields, and heap pointers are
@@ -179,7 +179,7 @@ unsafe fn clone_sealed(src: *const u8) -> *mut u8 {
     if src.is_null() {
         return std::ptr::null_mut();
     }
-    let size = *((src as *const u32).add(1)) as usize;
+    let size = crate::sealed::header_size(src);
     let desc = *((src.add(8)) as *const *const u8);   // heap descriptor @ 8
     let named_desc = *((src.add(16)) as *const *const u8); // named descriptor @ 16 (SEALED_HEADER=24)
     let fresh = crate::sealed::lin_sealed_alloc(size, desc, named_desc);

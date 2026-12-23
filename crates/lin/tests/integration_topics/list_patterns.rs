@@ -931,3 +931,603 @@ print(run(20))
     assert!(!f.contains("@lin_sealed_ptr_array_set"), "run stores records while merging:\n{f}");
     assert!(!f.contains("@\"sort$"), "run calls the generic sort:\n{f}");
 }
+
+const ZIP_CHAINS: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, for, reduce, some, every, find, while, flatMap, zipWith } from "std/iter"
+import { zip, sum, product, min, max, length, push, reverse } from "std/array"
+import { join } from "std/string"
+
+type R = { "n": Int32, "s": String }
+val twice = (x: Int32): Int32 => x * 2
+
+val run = (xs: Int32[], ys: Int32[], words: String[], rs: R[], fs: Float64[], salt: Int32): Null =>
+  print(toString(zip(xs, xs.reverse()).map(p => (p[0] * p[1] + salt) % 1000).sum()))
+  print(toString(zip(xs, ys).map(p => p[0] + p[1] * 3).sum()))
+  print(toString(xs.zip(ys).map(([x, y]) => x - y).product()))
+  print(toString(zip(ys, xs).map(([x, y]) => x * y).min()))
+  print(toString(zip(xs, ys).map(([x, y]) => x * y).max()))
+  print(toString(zip(xs, ys).map(([x, y]) => x + y).filter(v => v % 2 == 0).map(v => v * 10).sum()))
+  print(toString(zip(xs, ys).filter(([x, y]) => x < y).map(([x, y]) => x + y).sum()))
+  print(toString(zip(xs, ys).filter(([x, y]) => x < y).length()))
+  print(toString(zip(xs, ys).map(([x, y]) => x + y).length()))
+  print(toString(zip(xs, ys).map(([x, y]) => x + y).some(v => v > 9)))
+  print(toString(zip(xs, ys).some(([x, y]) => x > y)))
+  print(toString(zip(xs, ys).every(([x, y]) => x != y)))
+  print(toString(zip(xs, ys).map(([x, y]) => x + y).find(v => v > 7)))
+  print(toString(zip(xs, ys).find(([x, y]) => x > 2)))
+  zip(xs, ys).map(([x, y]) => x + y).for(v => print(toString(v)))
+  zip(xs, words).filter(([x, w]) => x > 1).for(([x, w]) => print("${x}${w}"))
+  zip(xs, ys).while(([x, y]) => x < y)
+  print(toString(zip(xs, ys).filter(([x, y]) => x > 1).reduce(0, (a, [x, y]) => a + x * y)))
+  print(toString(zip(xs, ys).map(([x, y]) => x + y).reduce([salt], (a, v) =>
+    push(a, v)
+    return a
+  )))
+  print(zip(words, words.reverse()).map(([a, b]) => "${a}${b}").join(","))
+  print(toString(zip(xs, ys).map(([x, y]) => x + y)))
+  print(toString(zip(xs, ys).filter(([x, y]) => x < y)))
+  print(toString(zip(xs, ys).map(([x, y]) => [y, x])))
+  print(toString(zip(xs.map(twice), ys.filter(y => y > 0)).map(([x, y]) => x + y).sum()))
+  print(toString(zip(rs, words).map(([r, w]) => "${r["n"]}${r["s"]}${w}").join(" ")))
+  print(toString(zip(rs, rs.reverse()).filter(([a, b]) => a["n"] < b["n"]).map(([a, b]) => b["n"] - a["n"]).sum()))
+  print(toString(zip(fs, fs).filter(([a, b]) => a > 1.0).map(([a, b]) => a * b).sum()))
+  print(toString(zipWith(xs, ys, (x, y) => x * 100 + y).sum()))
+  print(toString(zipWith(xs, words, (x, w) => "${x}${w}")))
+  print(toString(zip(xs, ys).map((p, i) => p[0] * 10 + i).sum()))
+  print(toString(zip(xs, ys).filter(([x, y]) => y > 1).map((p, i) => p[0] * 10 + i)))
+  val empty: Int32[] = []
+  print(toString(zip(empty, xs).map(([x, y]) => x + y).sum()))
+  print(toString(zip(xs, empty).some(([x, y]) => true)))
+  print(toString(zip(xs, ys).map(p => p).map(p => p[0]).sum()))
+  print("-- effects in a side chain")
+  val log = (tag: String, x: Int32): Int32 =>
+    print("${tag}${x}")
+    return x
+  print(toString(zip(xs.map(x => log("a", x)), ys.map(y => log("b", y))).map(([x, y]) => log("m", x + y)).sum()))
+  print(toString(zip(xs, ys).map(([x, y]) => log("f", x + y)).map(v => log("g", v)).sum()))
+  var seen = 0
+  print(toString(zip(xs, ys).map(([x, y]) =>
+    seen = seen + x
+    return seen
+  ).filter(v => v + seen > 0).sum()))
+  print("-- writes a list")
+  val grow: Int32[] = [1, 2, 3]
+  print(toString(zip(grow, grow).map(([x, y]) =>
+    push(grow, x)
+    return x + y
+  ).sum()))
+  print(toString(grow))
+  val alias: Int32[] = [1, 2, 3]
+  zip(alias, ys).for(([x, y]) => alias[2] = 100)
+  print(toString(alias))
+  return null
+
+range(0, 1).for(i =>
+  run([1, 2, 3, 4], [5, 1, 7, 2, 9], ["a", "b", "c"], [{ "n": 1, "s": "x" }, { "n": 5, "s": "y" }, { "n": 9, "s": "z" }], [0.5, 1.5, 2.5], i)
+)
+"##;
+
+#[test]
+fn zip_chains_match_the_materialised_pairs() {
+    assert_union_case(ZIP_CHAINS, &[
+        r#"20"#,
+        r#"55"#,
+        r#"32"#,
+        r#"2"#,
+        r#"21"#,
+        r#"220"#,
+        r#"16"#,
+        r#"2"#,
+        r#"4"#,
+        r#"true"#,
+        r#"true"#,
+        r#"true"#,
+        r#"10"#,
+        r#"[3, 7]"#,
+        r#"6"#,
+        r#"3"#,
+        r#"10"#,
+        r#"6"#,
+        r#"2b"#,
+        r#"3c"#,
+        r#"31"#,
+        r#"[0, 6, 3, 10, 6]"#,
+        r#"ac,bb,ca"#,
+        r#"[6, 3, 10, 6]"#,
+        r#"[[1, 5], [3, 7]]"#,
+        r#"[[5, 1], [1, 2], [7, 3], [2, 4]]"#,
+        r#"35"#,
+        r#"1xa 5yb 9zc"#,
+        r#"8"#,
+        r#"8.5"#,
+        r#"1015"#,
+        r#"["1a", "2b", "3c"]"#,
+        r#"106"#,
+        r#"[10, 31, 42]"#,
+        r#"0"#,
+        r#"false"#,
+        r#"10"#,
+        r#"-- effects in a side chain"#,
+        r#"a1"#,
+        r#"a2"#,
+        r#"a3"#,
+        r#"a4"#,
+        r#"b5"#,
+        r#"b1"#,
+        r#"b7"#,
+        r#"b2"#,
+        r#"b9"#,
+        r#"m6"#,
+        r#"m3"#,
+        r#"m10"#,
+        r#"m6"#,
+        r#"25"#,
+        r#"f6"#,
+        r#"f3"#,
+        r#"f10"#,
+        r#"f6"#,
+        r#"g6"#,
+        r#"g3"#,
+        r#"g10"#,
+        r#"g6"#,
+        r#"25"#,
+        r#"20"#,
+        r#"-- writes a list"#,
+        r#"12"#,
+        r#"[1, 2, 3, 1, 2, 3]"#,
+        r#"[1, 2, 100]"#,
+    ]);
+}
+
+const ZIP_HEAP: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, for, reduce, some, find, zipWith } from "std/iter"
+import { zip, sum, push } from "std/array"
+import { fromJson } from "std/json"
+
+type R = { "n": Int32, "s": String }
+type T = { "tag": "a", "v": Int32 } | { "tag": "b", "w": String }
+type Nums = Int32[]
+type Strs = String[]
+type Rs = R[]
+
+val plus = (a: Int32, b: Int32): Int32 => a + b
+val label = (r: R, s: String): String => "${r["s"]}${r["n"]}:${s}"
+val show = (t: T): String => match t
+  is { "tag": "a" } => "a${t["v"]}"
+  is { "tag": "b" } => "b${t["w"]}"
+
+val heap = (k: Int32): Null =>
+  val rs: R[] = range(0, 4).map(i => { "n": i + k, "s": "r${i}" })
+  val words: String[] = range(0, 3).map(i => "w${i + k}")
+  val nest: Int32[][] = range(0, 3).map(i => range(0, i + 1).map(j => j + k))
+  val opt: (Int32 | Null)[] = [1, null, 3]
+  val ts: T[] = [{ "tag": "a", "v": k }, { "tag": "b", "w": "q" }]
+  print(toString(zip(rs, words).map(([r, w]) => label(r, w))))
+  print(toString(zip(words, rs).map(([w, r]) => r)))
+  print(toString(zip(rs, words).filter(([r, w]) => r["n"] > 1).map(([r, w]) => w)))
+  print(toString(zip(nest, words).map(([xs, w]) => xs)))
+  print(toString(zip(nest, nest).map(([x, y]) => x.sum() + y.sum()).sum()))
+  print(toString(zip(opt, words).map(([o, w]) => "${toString(o)}${w}")))
+  print(toString(zip(ts, words).map(([t, w]) => "${show(t)}${w}")))
+  print(toString(zip(words, words).some(([x, y]) => x == y)))
+  print(toString(zip(words, rs).find(([w, r]) => r["n"] > k)))
+  print(toString(zip([1, 2, 3], [4, 5]).map(([x, y]) => plus(x, y))))
+  zip(rs, rs).for(([x, y]) => print(label(x, y["s"])))
+  print(toString(zip([1, 2, 3], words).reduce("", (acc, [x, w]) => "${acc}${plus(x, x)}${w}")))
+  print(toString(zipWith(rs, words, label)))
+  print(toString(zipWith(words, words, (x, y) => "${x}${y}")))
+  print(toString(zipWith(nest, rs, (x, r) => x)))
+  return null
+
+val loose = (v: AnyVal, w: AnyVal): Null =>
+  if v is Nums && w is Strs then
+    print(toString(zip(v, w).map(([n, s]) => "${n + 1}${s}")))
+    print(toString(zip(v, v).map(([n, m]) => n * m).sum()))
+  else
+    print("no")
+  if v is Rs then
+    print(toString(zip(v, v).map(([a, b]) => a["n"] + b["n"]).sum()))
+  return null
+
+range(0, 2).for(k =>
+  heap(k)
+  val mixed: AnyVal = [1, 2, k]
+  val names: AnyVal = ["a", "b"]
+  loose(mixed, names)
+  val records: AnyVal = [{ "n": k, "s": "x", "extra": 1 }, { "n": 2, "s": "y" }]
+  loose(records, names)
+  val parsed = Nums.fromJson([7, 8, k])
+  match parsed
+    is Error => print("bad")
+    is Nums => print(toString(zip(parsed, parsed).map(([a, b]) => a + b).filter(n => n > 1).sum()))
+)
+"##;
+
+#[test]
+fn zip_chains_over_heap_elements_match_the_materialised_pairs() {
+    assert_union_case(ZIP_HEAP, &[
+        r#"["r00:w0", "r11:w1", "r22:w2"]"#,
+        r#"[{"n": 0, "s": "r0"}, {"n": 1, "s": "r1"}, {"n": 2, "s": "r2"}]"#,
+        r#"["w2"]"#,
+        r#"[[0], [0, 1], [0, 1, 2]]"#,
+        r#"8"#,
+        r#"["1w0", "nullw1", "3w2"]"#,
+        r#"["a0w0", "bqw1"]"#,
+        r#"true"#,
+        r#"["w1", {"n": 1, "s": "r1"}]"#,
+        r#"[5, 7]"#,
+        r#"r00:r0"#,
+        r#"r11:r1"#,
+        r#"r22:r2"#,
+        r#"r33:r3"#,
+        r#"2w04w16w2"#,
+        r#"["r00:w0", "r11:w1", "r22:w2"]"#,
+        r#"["w0w0", "w1w1", "w2w2"]"#,
+        r#"[[0], [0, 1], [0, 1, 2]]"#,
+        r#"["2a", "3b"]"#,
+        r#"5"#,
+        r#"no"#,
+        r#"4"#,
+        r#"30"#,
+        r#"["r01:w1", "r12:w2", "r23:w3"]"#,
+        r#"[{"n": 1, "s": "r0"}, {"n": 2, "s": "r1"}, {"n": 3, "s": "r2"}]"#,
+        r#"["w2", "w3"]"#,
+        r#"[[1], [1, 2], [1, 2, 3]]"#,
+        r#"20"#,
+        r#"["1w1", "nullw2", "3w3"]"#,
+        r#"["a1w1", "bqw2"]"#,
+        r#"true"#,
+        r#"["w2", {"n": 2, "s": "r1"}]"#,
+        r#"[5, 7]"#,
+        r#"r01:r0"#,
+        r#"r12:r1"#,
+        r#"r23:r2"#,
+        r#"r34:r3"#,
+        r#"2w14w26w3"#,
+        r#"["r01:w1", "r12:w2", "r23:w3"]"#,
+        r#"["w1w1", "w2w2", "w3w3"]"#,
+        r#"[[1], [1, 2], [1, 2, 3]]"#,
+        r#"["2a", "3b"]"#,
+        r#"6"#,
+        r#"no"#,
+        r#"6"#,
+        r#"32"#,
+    ]);
+}
+
+const ZIP_REVERSED: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, for, some } from "std/iter"
+import { zip, sum, push, reverse } from "std/array"
+
+val run = (xs: Int32[], ys: Int32[], ss: String[], k: Int32): Null =>
+  print(toString(zip(xs.reverse(), ys).map(([x, y]) => x * 100 + y).filter(v => v > k).sum()))
+  print(toString(zip(ys.reverse(), xs.reverse()).map(([x, y]) => x * 100 + y).map(v => v + 1)))
+  print(toString(zip(xs, xs.reverse()).some(([x, y]) => x == y)))
+  print(toString(zip(ss.reverse(), ys.reverse()).map(([s, y]) => "${s}${y}").map(s => s)))
+  print(toString(zip(xs.reverse().reverse(), ys).map(([x, y]) => x - y).sum()))
+  print(toString(zip(xs.reverse(), xs.map(x => x + k)).map(([x, y]) => x - y).map(v => v)))
+  val grow: Int32[] = [1, 2, 3]
+  print(toString(zip(grow.reverse(), grow.map(x =>
+    push(grow, x)
+    return x
+  )).map(([x, y]) => x * 10 + y).map(v => v)))
+  var cur: Int32[] = [1, 2, 3]
+  print(toString(zip(cur, cur.reverse()).map(([x, y]) =>
+    cur = [9, 9]
+    return x * 10 + y
+  ).map(v => v)))
+  print(toString(cur))
+  var words: String[] = ["a", "b"]
+  zip(words.reverse(), words).map(([a, b]) => "${a}${b}").for(s =>
+    words = ["zz"]
+    print(s)
+  )
+  return null
+
+range(0, 2).for(k => run([1, 2, 3, 4], [5, 1, 7], ["a", "b", "c", "d"], k))
+"##;
+
+#[test]
+fn zip_over_reversed_sides_and_reassigned_lists_matches() {
+    assert_union_case(ZIP_REVERSED, &[
+        r#"913"#,
+        r#"[705, 104, 503]"#,
+        r#"false"#,
+        r#"["d7", "c1", "b5"]"#,
+        r#"-7"#,
+        r#"[3, 1, -1, -3]"#,
+        r#"[31, 22, 13]"#,
+        r#"[13, 22, 31]"#,
+        r#"[9, 9]"#,
+        r#"ba"#,
+        r#"ab"#,
+        r#"913"#,
+        r#"[705, 104, 503]"#,
+        r#"false"#,
+        r#"["d7", "c1", "b5"]"#,
+        r#"-7"#,
+        r#"[2, 0, -2, -4]"#,
+        r#"[31, 22, 13]"#,
+        r#"[13, 22, 31]"#,
+        r#"[9, 9]"#,
+        r#"ba"#,
+        r#"ab"#,
+    ]);
+}
+
+#[test]
+fn zip_feeding_any_chain_builds_no_pairs() {
+    let ir = build_ir(r#"
+import { print } from "std/io"
+import { range, map, filter, reduce, some, every, find, for, zipWith } from "std/iter"
+import { zip, sum, product, min, max, length, reverse } from "std/array"
+import { join } from "std/string"
+val summed = (xs: Int32[], ys: Int32[]): Int32 => zip(xs, ys).map(p => p[0] * p[1]).sum()
+val multiplied = (xs: Int32[], ys: Int32[]): Int32 => zip(xs, ys).map(([x, y]) => x - y).product()
+val least = (xs: Int32[], ys: Int32[]): Int32 | Null => zip(xs, ys).map(([x, y]) => x + y).min()
+val counted = (xs: Int32[], ys: Int32[]): Int32 => zip(xs, ys).filter(([x, y]) => x < y).length()
+val filtered = (xs: Int32[], ys: Int32[]): Int32 => zip(xs, ys).filter(([x, y]) => x < y).map(([x, y]) => x + y).sum()
+val folded = (xs: Int32[], ys: Int32[]): Int32 => zip(xs, ys).filter(([x, y]) => x < y).reduce(0, (a, [x, y]) => a + x * y)
+val any = (xs: Int32[], ys: Int32[]): Boolean => zip(xs, ys).some(([x, y]) => x > y)
+val all = (xs: Int32[], ys: Int32[]): Boolean => zip(xs, ys).every(([x, y]) => x != y)
+val found = (xs: Int32[], ys: Int32[]): Int32 | Null => zip(xs, ys).map(([x, y]) => x + y).find(v => v > 7)
+val kept = (xs: Int32[], ys: Int32[]): Int32[] => zip(xs, ys).map(([x, y]) => x + y).filter(v => v > 2)
+val withWith = (xs: Int32[], ys: Int32[]): Int32 => zipWith(xs, ys, (x, y) => x * 100 + y).sum()
+val backwards = (xs: Int32[]): Int32 => zip(xs, xs.reverse()).map(([x, y]) => x * y).sum()
+val joined = (xs: Int32[], ys: Int32[]): String => zip(xs, ys).map(([x, y]) => "${x}${y}").join(",")
+val pairs = (xs: Int32[], ys: Int32[]): Int32 => zip(xs, ys).map(p => p).map(p => p[0]).sum()
+val xs = range(0, 3).map(i => i)
+print(summed(xs, xs))
+print(multiplied(xs, xs))
+print(least(xs, xs))
+print(counted(xs, xs))
+print(filtered(xs, xs))
+print(folded(xs, xs))
+print(any(xs, xs))
+print(all(xs, xs))
+print(found(xs, xs))
+print(kept(xs, xs))
+print(withWith(xs, xs))
+print(backwards(xs))
+print(joined(xs, xs))
+print(pairs(xs, xs))
+"#);
+    for name in ["summed", "multiplied", "least", "counted", "filtered", "folded", "any", "all", "found", "kept", "withWith", "backwards", "joined"] {
+        let f = ir_function(&ir, name);
+        let built = ["zip$", "zipWith$", "reverse$"].iter().any(|c| f.contains(&format!("@\"{c}")));
+        assert!(!built, "{name} builds a list it only reads:
+{f}");
+    }
+    assert!(ir_function(&ir, "pairs").contains("@\"zip$"), "a pair that escapes must still be built");
+}
+
+#[test]
+fn a_replaced_combinator_is_called_in_a_chain_over_zip() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let fixture = workspace_root().join(format!("target/lin_zip_mock_{id}.test.lin"));
+    fs::write(&fixture, r#"import { expect, toBe, test, suite, run } from "std/test"
+import { map, zipWith } from "std/iter"
+import { zip, reverse, sum } from "std/array"
+
+replace reverse = <T>(arr: T[]): T[] => arr
+replace zipWith = <A, B, C>(a: A[] | Stream, b: B[], f: (A, B) => C): C[] => []
+
+val xs: Int32[] = [1, 2, 3]
+
+val s = suite("mocks win over the zip rewrite", [
+  test("reverse", () => [expect(zip(xs, xs.reverse()).map(([x, y]) => x * y).sum()).toBe(14)]),
+  test("zipWith", () => [expect(zipWith(xs, xs, (x, y) => x * 10 + y).sum()).toBe(0)])
+])
+
+run([s])
+"#).unwrap();
+    let out = lin_cmd()
+        .args(["test", fixture.to_str().unwrap()])
+        .current_dir(workspace_root())
+        .output()
+        .expect("failed to invoke lin test");
+    let _ = fs::remove_file(&fixture);
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+const ZIP_ENDING_ARGS: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, filter, reduce, for } from "std/iter"
+import { zip, push, length } from "std/array"
+
+val go = (xs: Int32[], n: Int32, acc: Int32): Int32 =>
+  if n == 0 then return acc
+  return go(zip(xs, xs).map(([x, y]) => (x + y) % 3), n - 1, (acc + length(xs)) % 1000)
+
+val grow = (xs: Int32[]): Int32 =>
+  xs[0] = 100
+  return 0
+
+val seeded = (): String =>
+  val xs: Int32[] = [1, 2, 3]
+  val a = zip(xs, xs).reduce(grow(xs), (acc, [x, y]) => acc + x + y)
+  val ys: Int32[] = [1, 2, 3]
+  val b = zip(ys, ys).filter(([x, y]) => x > 1).reduce(grow(ys), (acc, [x, y]) => acc + x + y)
+  val zs: Int32[] = [1, 2, 3]
+  val c = zip(zs, zs).map(([x, y]) => x + y).reduce(grow(zs), (acc, v) => acc + v)
+  return "${a} ${b} ${c} ${xs} ${ys} ${zs}"
+
+print(toString(go([1, 2, 3], 3000000, 0)))
+print(seeded())
+"##;
+
+#[test]
+fn zip_keeps_tail_calls_and_builds_before_an_ending_argument_writes() {
+    assert_union_case(ZIP_ENDING_ARGS, &[
+        r#"0"#,
+        r#"210 10 12 [100, 2, 3] [100, 2, 3] [100, 2, 3]"#,
+    ]);
+}
+
+const ZIP_RECORDS: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, reduce, for, some, find, zipWith } from "std/iter"
+import { zip, sum, reverse, push, length } from "std/array"
+import { fromJson } from "std/json"
+
+type R = { "a": Int32, "s": String }
+type S = { "a": Int32 }
+
+val mk = (n: Int32): R[] => range(0, n).map((i: Int32): R => { "a": i, "s": "r${i}" })
+
+val run = (k: Int32): Null =>
+  val xs = mk(4)
+  val ys = mk(3)
+  zip(xs, ys).for(([x, y]) => x["a"] = x["a"] + 10)
+  print(toString(xs))
+  print(toString(zip(xs, ys).map(([x, y]) =>
+    x["a"] = x["a"] + 100
+    y["s"] = "${y["s"]}!"
+    return x["a"]
+  ).sum()))
+  print("${xs} ${ys}")
+  print(toString(zip(xs, xs).map(([x, y]) =>
+    x["a"] = x["a"] + 1
+    return y["a"]
+  )))
+  print(toString(zip(xs, ys).filter(([x, y]) => x["a"] > k).map(([x, y]) => y)))
+  val kept = zip(xs, ys).map(([x, y]) => x)
+  kept[0]["a"] = 999
+  print("${kept} ${xs}")
+  print(toString(zip(xs, ys).find(([x, y]) => y["a"] == 1)))
+  print(toString(zip(xs, ys.reverse()).map(p => p[1]["s"]).map(s => s)))
+  print(toString(zipWith(xs, ys, (x, y) => x["a"] + y["a"]).sum()))
+  print(toString(zip(xs, ys).map(p => p[0]["a"] + k).filter(v => v > 1).length()))
+  val wide: S[] = [...xs]
+  zip(wide, xs).for(([w, x]) => w["a"] = w["a"] + x["a"])
+  print("${toString(zip(wide, wide).map(([p, q]) => p["a"] + q["a"]).sum())} ${wide} ${xs}")
+  val loose: AnyVal = [{ "a": k, "s": "j", "more": 1 }]
+  match R[].fromJson(loose)
+    is Error => print("bad")
+    else => print("?")
+  return null
+
+range(0, 2).for(k => run(k))
+"##;
+
+#[test]
+fn zip_over_record_lists_shares_the_records_with_the_callbacks() {
+    assert_union_case(ZIP_RECORDS, &[
+        r#"[{"a": 10, "s": "r0"}, {"a": 11, "s": "r1"}, {"a": 12, "s": "r2"}, {"a": 3, "s": "r3"}]"#,
+        r#"333"#,
+        r#"[{"a": 110, "s": "r0"}, {"a": 111, "s": "r1"}, {"a": 112, "s": "r2"}, {"a": 3, "s": "r3"}] [{"a": 0, "s": "r0!"}, {"a": 1, "s": "r1!"}, {"a": 2, "s": "r2!"}]"#,
+        r#"[111, 112, 113, 4]"#,
+        r#"[{"a": 0, "s": "r0!"}, {"a": 1, "s": "r1!"}, {"a": 2, "s": "r2!"}]"#,
+        r#"[{"a": 999, "s": "r0"}, {"a": 112, "s": "r1"}, {"a": 113, "s": "r2"}] [{"a": 999, "s": "r0"}, {"a": 112, "s": "r1"}, {"a": 113, "s": "r2"}, {"a": 4, "s": "r3"}]"#,
+        r#"[{"a": 112, "s": "r1"}, {"a": 1, "s": "r1!"}]"#,
+        r#"["r2!", "r1!", "r0!"]"#,
+        r#"1227"#,
+        r#"3"#,
+        r#"4912 [{"a": 1998}, {"a": 224}, {"a": 226}, {"a": 8}] [{"a": 999, "s": "r0"}, {"a": 112, "s": "r1"}, {"a": 113, "s": "r2"}, {"a": 4, "s": "r3"}]"#,
+        r#"?"#,
+        r#"[{"a": 10, "s": "r0"}, {"a": 11, "s": "r1"}, {"a": 12, "s": "r2"}, {"a": 3, "s": "r3"}]"#,
+        r#"333"#,
+        r#"[{"a": 110, "s": "r0"}, {"a": 111, "s": "r1"}, {"a": 112, "s": "r2"}, {"a": 3, "s": "r3"}] [{"a": 0, "s": "r0!"}, {"a": 1, "s": "r1!"}, {"a": 2, "s": "r2!"}]"#,
+        r#"[111, 112, 113, 4]"#,
+        r#"[{"a": 0, "s": "r0!"}, {"a": 1, "s": "r1!"}, {"a": 2, "s": "r2!"}]"#,
+        r#"[{"a": 999, "s": "r0"}, {"a": 112, "s": "r1"}, {"a": 113, "s": "r2"}] [{"a": 999, "s": "r0"}, {"a": 112, "s": "r1"}, {"a": 113, "s": "r2"}, {"a": 4, "s": "r3"}]"#,
+        r#"[{"a": 112, "s": "r1"}, {"a": 1, "s": "r1!"}]"#,
+        r#"["r2!", "r1!", "r0!"]"#,
+        r#"1227"#,
+        r#"3"#,
+        r#"4912 [{"a": 1998}, {"a": 224}, {"a": 226}, {"a": 8}] [{"a": 999, "s": "r0"}, {"a": 112, "s": "r1"}, {"a": 113, "s": "r2"}, {"a": 4, "s": "r3"}]"#,
+        r#"?"#,
+    ]);
+}
+
+#[test]
+fn zip_over_record_lists_builds_no_pairs() {
+    let ir = build_ir(r#"
+import { print } from "std/io"
+import { range, map, filter, for } from "std/iter"
+import { zip, sum } from "std/array"
+type R = { "a": Int32 }
+val chained = (xs: R[], ys: R[]): Int32 => zip(xs, ys).map(p => p[1]["a"]).sum()
+val lone = (xs: R[], ys: R[]): Int32[] => zip(xs, ys).map(p => p[1]["a"])
+val filtered = (xs: R[], ys: R[]): Int32 => zip(xs, ys).filter(([a, b]) => a["a"] > 0).map(([a, b]) => b["a"]).sum()
+val walked = (xs: R[], ys: R[]): Null => zip(xs, ys).for(([a, b]) => print(a["a"] + b["a"]))
+val xs: R[] = range(0, 3).map((i: Int32): R => { "a": i })
+print(chained(xs, xs))
+print(lone(xs, xs))
+print(filtered(xs, xs))
+walked(xs, xs)
+"#);
+    for name in ["chained", "lone", "filtered", "walked"] {
+        let f = ir_function(&ir, name);
+        assert!(!f.contains("@std_array_zip") && !f.contains("@\"zip$"), "{name} builds the pairs:\n{f}");
+    }
+}
+
+const ZIP_NESTED_CLOSURES: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, filter, reduce, range, some } from "std/iter"
+import { zip, sum } from "std/array"
+import { async, await } from "std/async"
+
+type R = { "a": Int32, "s": String }
+
+val a = [1, 2, 3, 4]
+val b = [10, 20, 30]
+val xs = [5, 6]
+
+val rs: R[] = [{ "a": 1, "s": "x" }, { "a": 2, "s": "y" }]
+val ws = ["u", "v", "w"]
+
+val inside = (l: Int32[], r: Int32[]): Int32 => zip(l, r).map(p => zip(l, r).map(q => q[0] * p[1]).sum()).sum()
+
+print(toString(zip(a, b).map(p => xs.map(q => q + p[1]).sum()).sum()))
+print(toString(zip(a, b).map(p => xs.map(q => q + p[1]).sum())))
+print(toString(zip(a, b).map(p => zip(a, b).map(q => q[0] * p[1]).sum()).sum()))
+val fs = zip(a, b).map(p => () => p[0] + p[1])
+print(toString(fs.map(f => f()).sum()))
+print(toString(zip(a, b).filter(p => xs.some(q => q + p[0] == 7)).map(p => p[1]).sum()))
+print(toString(zip(a, b).map(p =>
+  val h = (z: Int32): Int32 => if z > 100 then z else h(z + p[0])
+  return h(p[1])
+).sum()))
+print(toString(zip(a, b).map(p => a.reduce(0, (t, q) => t + xs.map(z => z * p[0] + q).sum())).sum()))
+print(toString(inside(a, b)))
+print(toString(zip(a, b).map(([x, y]) => xs.map(q => xs.map(r => q + r + x + y).sum()).sum())))
+print(toString(zip(a, b).map(p => await(async(() => p[0] * p[1])))))
+
+print(toString(zip(rs, ws).map(p => xs.map(q => "${p[0]["s"]}${p[1]}${q}"))))
+val later = zip(rs, rs).map(p => () => "${p[0]["s"]}${p[1]["a"]}")
+print(toString(later.map(f => f())))
+print(toString(zip(rs, ws).map(([r, w]) => zip(rs, ws).map(q => "${q[0]["s"]}${r["s"]}${w}"))))
+print(toString(zip(ws, rs).filter(p => xs.some(q => q > p[1]["a"])).map(p => p[0])))
+print(toString(zip(rs, rs).map(p => await(async(() => "${p[0]["s"]}${p[1]["s"]}")))))
+"##;
+
+#[test]
+fn a_function_nested_in_a_zip_callback_captures_the_pair_components() {
+    assert_union_case(ZIP_NESTED_CLOSURES, &[
+        r#"153"#,
+        r#"[31, 51, 71]"#,
+        r#"360"#,
+        r#"66"#,
+        r#"30"#,
+        r#"305"#,
+        r#"324"#,
+        r#"360"#,
+        r#"[88, 132, 176]"#,
+        r#"[10, 40, 90]"#,
+        r#"[["xu5", "xu6"], ["yv5", "yv6"]]"#,
+        r#"["x1", "y2"]"#,
+        r#"[["xxu", "yxu"], ["xyv", "yyv"]]"#,
+        r#"["u", "v"]"#,
+        r#"["xx", "yy"]"#,
+    ]);
+}

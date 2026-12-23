@@ -1483,7 +1483,8 @@ impl FuncBuilder {
         // (`TaggedVal*`) form, but a `S | Null` operand is a raw nullable `*SumNode`. Box it (a fresh
         // +1 materialized map, or the null box) for the duration of the scope.
         let ns_operands: Vec<Temp> = match &instr {
-            Instruction::CallIntrinsic { args, .. } => args.clone(),
+            // `BoxSum` boxes the node itself.
+            Instruction::CallIntrinsic { intrinsic, args, .. } if !matches!(intrinsic, Intrinsic::BoxSum) => args.clone(),
             Instruction::IsType { val, .. }
             | Instruction::HasPattern { val, .. }
             | Instruction::MatchesSchema { val, .. } => vec![*val],

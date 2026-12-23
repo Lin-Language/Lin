@@ -1380,6 +1380,16 @@ impl Type {
             && ms.iter().any(|m| matches!(m, Type::Named(n) if n == name))
     }
 
+    /// [`Type::sum_type_eligible`], for the union or its nullable form.
+    pub fn sum_type_or_null(ty: &Type) -> bool {
+        let Type::Union(ms) = ty else { return false };
+        if ms.iter().any(|m| matches!(m, Type::Null)) {
+            let rest = ms.iter().filter(|m| !matches!(m, Type::Null)).cloned().collect();
+            return Type::sum_type_eligible(&Type::Union(rest));
+        }
+        Type::sum_type_eligible(ty)
+    }
+
     /// True when `ty` is a Stage-1-eligible unboxed sum type.
     pub fn sum_type_eligible(ty: &Type) -> bool {
         Type::sum_type_discriminant(ty).is_some()

@@ -319,6 +319,7 @@ pub struct Codegen<'ctx> {
     /// `LIN_VERIFY_IMMUT`: the keys (`lin_ir::immut`) of the layouts inferred immutable. `Some` only in
     /// that mode, where every record field write checks the written object's layout against it.
     pub verify_immut: Option<std::sync::Arc<std::collections::HashSet<String>>>,
+    copied_records: lin_ir::ir::CopiedRecords,
 }
 
 /// Errors LLVM reported through the diagnostic handler while the optimisation pipeline ran.
@@ -454,6 +455,7 @@ impl<'ctx> Codegen<'ctx> {
             import_ret_alias: HashMap::new(),
             rc_untaken: Vec::new(),
             verify_immut: None,
+            copied_records: Default::default(),
         }
     }
 
@@ -648,6 +650,12 @@ impl<'ctx> Codegen<'ctx> {
     /// `lin_view_as`, so a map it writes may be a read-only copy.
     pub fn set_checked_map_writes(&mut self) {
         self.rt.check_map_writes(&self.module);
+    }
+
+    /// Set by the driver before any module is compiled: the records whose stores must look for a
+    /// read-only copy.
+    pub fn set_copied_records(&mut self, copied: lin_ir::ir::CopiedRecords) {
+        self.copied_records = copied;
     }
 
     /// Set by the driver before any module is compiled, once it has scanned the whole program
@@ -2868,6 +2876,14 @@ impl<'ctx> Codegen<'ctx> {
                                         if matches!(ret_ty, Type::Null | Type::Never) { ptr_ty.const_null().into() }
                                         else { call.try_as_basic_value().unwrap_basic() }
                                     }
+                                }
+                                CallTarget::Named(name)
+                                    if (name == "lin_string_starts_with" || name == "lin_string_ends_with")
+                                        && arg_vals.len() == 2
+                                        && arg_vals.iter().all(|v| v.is_pointer_value()) =>
+                                {
+                                    let at_end = name == "lin_string_ends_with";
+                                    self.emit_string_affix_test(arg_vals[0].into_pointer_value(), arg_vals[1].into_pointer_value(), at_end).into()
                                 }
                                 CallTarget::Named(name) if name == "lin_string_byte_at" && arg_vals.len() == 2 => {
                                     // INLINE the O(1) byte accessor (mirrors flat_array_get, PERFORMANCE.md § Combinator inlining and fusion):
