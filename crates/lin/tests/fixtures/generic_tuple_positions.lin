@@ -1,0 +1,392 @@
+import { print } from "std/io"
+import { map } from "std/iter"
+import { push, set } from "std/array"
+val id = <U>(x: U): U => x
+type R = { "n": Int32, "s": String }
+
+val p_push = <T>(a: T, b: T): [T, T][] =>
+  val l: [T, T][] = []
+  l.push([a, b])
+  return l
+
+val p_ifarm = <T>(a: T, b: T): [T, T][] =>
+  val l: [T, T][] = []
+  l.push(if true then [a, b] else [b, a])
+  return l
+
+val p_matcharm = <T>(a: T, b: T): [T, T][] =>
+  val l: [T, T][] = []
+  val p: [T, T] = match 1
+    is Int32 => [a, b]
+    else => [b, a]
+  l.push(p)
+  return l
+
+val p_identity = <T>(a: T, b: T): [T, T][] =>
+  val l: [T, T][] = [id([a, b])]
+  return l
+
+val p_identitypush = <T>(a: T, b: T): [T, T][] =>
+  val l: [T, T][] = []
+  l.push(id([a, b]))
+  return l
+
+val p_recfield = <T>(a: T, b: T): [T, T][] =>
+  val h: { "p": [T, T] } = { "p": [a, b] }
+  val l: [T, T][] = [h["p"]]
+  return l
+
+val p_reclitarg = <T>(a: T, b: T): [T, T][] =>
+  val hs: { "p": [T, T] }[] = []
+  hs.push({ "p": [a, b] })
+  val l: [T, T][] = [hs[0]["p"]]
+  return l
+
+val p_ret = <T>(a: T, b: T): [T, T][] =>
+  val mk = (): [T, T] => [a, b]
+  val l: [T, T][] = [mk()]
+  return l
+
+val p_retif = <T>(a: T, b: T): [T, T][] =>
+  val mk = (): [T, T] => if true then [a, b] else [b, a]
+  val l: [T, T][] = [mk()]
+  return l
+
+val p_declared = <T>(a: T, b: T): [T, T][] =>
+  val p: [T, T] = [a, b]
+  val l: [T, T][] = [p]
+  return l
+
+val p_declif = <T>(a: T, b: T): [T, T][] =>
+  val p: [T, T] = if true then [a, b] else [b, a]
+  val l: [T, T][] = [p]
+  return l
+
+val p_nested = <T>(a: T, b: T): [T, T][] =>
+  val n: [[T, T], T] = [[a, b], a]
+  val l: [T, T][] = [n[0]]
+  return l
+
+val p_nestedpush = <T>(a: T, b: T): [T, T][] =>
+  val ns: [[T, T], T][] = []
+  ns.push([[a, b], a])
+  val l: [T, T][] = [ns[0][0]]
+  return l
+
+val p_listof = <T>(a: T, b: T): [T, T][] =>
+  val ls: [T, T][][] = []
+  ls.push([[a, b]])
+  val l = ls[0]
+  return l
+
+val p_listofif = <T>(a: T, b: T): [T, T][] =>
+  val ls: [T, T][][] = []
+  ls.push(if true then [[a, b]] else [])
+  val l = ls[0]
+  return l
+
+val p_mapval = <T>(a: T, b: T): [T, T][] =>
+  val m: { String: [T, T] } = {}
+  m["k"] = [a, b]
+  val got = m["k"]
+  val l: [T, T][] = []
+  if got != null then l.push(got)
+  return l
+
+val p_maplit = <T>(a: T, b: T): [T, T][] =>
+  val m: { String: [T, T] } = { "k": [a, b] }
+  val got = m["k"]
+  val l: [T, T][] = []
+  if got != null then l.push(got)
+  return l
+
+val p_cbret = <T>(a: T, b: T): [T, T][] =>
+  val l: [T, T][] = [1].map((i: Int32): [T, T] => [a, b])
+  return l
+
+val p_cbinfer = <T>(a: T, b: T): [T, T][] =>
+  val l: [T, T][] = [1].map(i => [a, b])
+  return l
+
+val p_fnarg = <T>(a: T, b: T): [T, T][] =>
+  val f = (x: [T, T]): [T, T] => x
+  val l: [T, T][] = [f(if true then [a, b] else [b, a])]
+  return l
+
+val p_gencall = <T>(a: T, b: T): [T, T][] =>
+  val l: [T, T][] = []
+  val add = <V>(xs: V[], x: V): Null =>
+    xs.push(x)
+    null
+  add(l, [a, b])
+  return l
+
+val p_union = <T>(a: T, b: T): [T, T][] =>
+  val p: [T, T] | Null = [a, b]
+  val l: [T, T][] = []
+  if p != null then l.push(p)
+  return l
+
+val p_coalesce = <T>(a: T, b: T): [T, T][] =>
+  val none: [T, T] | Null = null
+  val l: [T, T][] = [none ?? [a, b]]
+  return l
+
+val p_idxset = <T>(a: T, b: T): [T, T][] =>
+  val l: [T, T][] = [[a, a]]
+  l[0] = [a, b]
+  return l
+
+val p_set = <T>(a: T, b: T): [T, T][] =>
+  val l: [T, T][] = [[a, a]]
+  set(l, 0, [a, b])
+  return l
+
+val p_var = <T>(a: T, b: T): [T, T][] =>
+  var p: [T, T] = [a, a]
+  p = [a, b]
+  val l: [T, T][] = [p]
+  return l
+
+val p_listret = <T>(a: T, b: T): [T, T][] =>
+  val mk = (): [T, T][] => [[a, b]]
+  val l = mk()
+  return l
+
+val p_nest2 = <T>(a: T, b: T): [T, T][] =>
+  val n: [[T, T], [T, T]] = [[a, b], [b, a]]
+  val l: [T, T][] = [n[0]]
+  return l
+
+val p_nest2list = <T>(a: T, b: T): [T, T][] =>
+  val n: [[T, T], [T, T]][] = []
+  n.push([[a, b], [b, a]])
+  val l: [T, T][] = [n[0][0]]
+  return l
+
+val p_maplist = <T>(a: T, b: T): [T, T][] =>
+  val m: { String: [T, T][] } = { "k": [[a, b]] }
+  val e = m["k"]
+  val l: [T, T][] = if e != null then e else []
+  return l
+
+val p_recarg = <T>(a: T, b: T): [T, T][] =>
+  val f = (h: { "p": [T, T] }): [T, T] => h["p"]
+  val l: [T, T][] = [f({ "p": [a, b] })]
+  return l
+
+val p_recret = <T>(a: T, b: T): [T, T][] =>
+  val f = (): { "p": [T, T] } => { "p": [a, b] }
+  val l: [T, T][] = [f()["p"]]
+  return l
+
+val p_errret = <T>(a: T, b: T): [T, T][] =>
+  val f = (): [T, T] | Error => [a, b]
+  val r = f()
+  val l: [T, T][] = []
+  if !(r is Error) then l.push(r)
+  return l
+
+val p_recfieldif = <T>(a: T, b: T): [T, T][] =>
+  val h: { "p": [T, T] } = { "p": if true then [a, b] else [b, a] }
+  val l: [T, T][] = [h["p"]]
+  return l
+
+val p_mixed = <T>(a: T, b: T): [T, T][] =>
+  val h: { "p": [T, Int32, T] } = { "p": [a, 1, b] }
+  val l: [T, T][] = [[h["p"][0], h["p"][2]]]
+  return l
+
+val p_field_assign = <T>(a: T, b: T): [T, T][] =>
+  var h: { "p": [T, T] } = { "p": [a, a] }
+  h["p"] = [a, b]
+  val l: [T, T][] = [h["p"]]
+  return l
+
+val p_identity2 = <T>(a: T, b: T): [T, T][] =>
+  val p: [T, T] = id(id([a, b]))
+  val l: [T, T][] = [p]
+  return l
+
+val p_genrec = <T>(a: T, b: T): [T, T][] =>
+  val wrap = <U>(x: U): { "v": U } => { "v": x }
+  val h: { "v": [T, T] } = wrap([a, b])
+  val l: [T, T][] = [h["v"]]
+  return l
+
+val p_genlist = <T>(a: T, b: T): [T, T][] =>
+  val one = <U>(x: U): U[] => [x]
+  val l: [T, T][] = one([a, b])
+  return l
+
+val p_directret = <T>(a: T, b: T): [T, T][] => [[a, b]]
+
+val i1: Int32 = 1
+val i2: Int32 = 2
+val s1: String = "x"
+val s2: String = "y"
+val r1: R = { "n": 1, "s": "x" }
+val r2: R = { "n": 2, "s": "y" }
+val u1: Int32 | String = 1
+val u2: Int32 | String = "y"
+
+print(p_push(i1, i2)[0])
+print(p_push(s1, s2)[0])
+print(p_push(r1, r2)[0])
+print(p_push(u1, u2)[0])
+print(p_ifarm(i1, i2)[0])
+print(p_ifarm(s1, s2)[0])
+print(p_ifarm(r1, r2)[0])
+print(p_ifarm(u1, u2)[0])
+print(p_matcharm(i1, i2)[0])
+print(p_matcharm(s1, s2)[0])
+print(p_matcharm(r1, r2)[0])
+print(p_matcharm(u1, u2)[0])
+print(p_identity(i1, i2)[0])
+print(p_identity(s1, s2)[0])
+print(p_identity(r1, r2)[0])
+print(p_identity(u1, u2)[0])
+print(p_identitypush(i1, i2)[0])
+print(p_identitypush(s1, s2)[0])
+print(p_identitypush(r1, r2)[0])
+print(p_identitypush(u1, u2)[0])
+print(p_recfield(i1, i2)[0])
+print(p_recfield(s1, s2)[0])
+print(p_recfield(r1, r2)[0])
+print(p_recfield(u1, u2)[0])
+print(p_reclitarg(i1, i2)[0])
+print(p_reclitarg(s1, s2)[0])
+print(p_reclitarg(r1, r2)[0])
+print(p_reclitarg(u1, u2)[0])
+print(p_ret(i1, i2)[0])
+print(p_ret(s1, s2)[0])
+print(p_ret(r1, r2)[0])
+print(p_ret(u1, u2)[0])
+print(p_retif(i1, i2)[0])
+print(p_retif(s1, s2)[0])
+print(p_retif(r1, r2)[0])
+print(p_retif(u1, u2)[0])
+print(p_declared(i1, i2)[0])
+print(p_declared(s1, s2)[0])
+print(p_declared(r1, r2)[0])
+print(p_declared(u1, u2)[0])
+print(p_declif(i1, i2)[0])
+print(p_declif(s1, s2)[0])
+print(p_declif(r1, r2)[0])
+print(p_declif(u1, u2)[0])
+print(p_nested(i1, i2)[0])
+print(p_nested(s1, s2)[0])
+print(p_nested(r1, r2)[0])
+print(p_nested(u1, u2)[0])
+print(p_nestedpush(i1, i2)[0])
+print(p_nestedpush(s1, s2)[0])
+print(p_nestedpush(r1, r2)[0])
+print(p_nestedpush(u1, u2)[0])
+print(p_listof(i1, i2)[0])
+print(p_listof(s1, s2)[0])
+print(p_listof(r1, r2)[0])
+print(p_listof(u1, u2)[0])
+print(p_listofif(i1, i2)[0])
+print(p_listofif(s1, s2)[0])
+print(p_listofif(r1, r2)[0])
+print(p_listofif(u1, u2)[0])
+print(p_mapval(i1, i2)[0])
+print(p_mapval(s1, s2)[0])
+print(p_mapval(r1, r2)[0])
+print(p_mapval(u1, u2)[0])
+print(p_maplit(i1, i2)[0])
+print(p_maplit(s1, s2)[0])
+print(p_maplit(r1, r2)[0])
+print(p_maplit(u1, u2)[0])
+print(p_cbret(i1, i2)[0])
+print(p_cbret(s1, s2)[0])
+print(p_cbret(r1, r2)[0])
+print(p_cbret(u1, u2)[0])
+print(p_cbinfer(i1, i2)[0])
+print(p_cbinfer(s1, s2)[0])
+print(p_cbinfer(r1, r2)[0])
+print(p_cbinfer(u1, u2)[0])
+print(p_fnarg(i1, i2)[0])
+print(p_fnarg(s1, s2)[0])
+print(p_fnarg(r1, r2)[0])
+print(p_fnarg(u1, u2)[0])
+print(p_gencall(i1, i2)[0])
+print(p_gencall(s1, s2)[0])
+print(p_gencall(r1, r2)[0])
+print(p_gencall(u1, u2)[0])
+print(p_union(i1, i2)[0])
+print(p_union(s1, s2)[0])
+print(p_union(r1, r2)[0])
+print(p_union(u1, u2)[0])
+print(p_coalesce(i1, i2)[0])
+print(p_coalesce(s1, s2)[0])
+print(p_coalesce(r1, r2)[0])
+print(p_coalesce(u1, u2)[0])
+print(p_idxset(i1, i2)[0])
+print(p_idxset(s1, s2)[0])
+print(p_idxset(r1, r2)[0])
+print(p_idxset(u1, u2)[0])
+print(p_set(i1, i2)[0])
+print(p_set(s1, s2)[0])
+print(p_set(r1, r2)[0])
+print(p_set(u1, u2)[0])
+print(p_var(i1, i2)[0])
+print(p_var(s1, s2)[0])
+print(p_var(r1, r2)[0])
+print(p_var(u1, u2)[0])
+print(p_listret(i1, i2)[0])
+print(p_listret(s1, s2)[0])
+print(p_listret(r1, r2)[0])
+print(p_listret(u1, u2)[0])
+print(p_nest2(i1, i2)[0])
+print(p_nest2(s1, s2)[0])
+print(p_nest2(r1, r2)[0])
+print(p_nest2(u1, u2)[0])
+print(p_nest2list(i1, i2)[0])
+print(p_nest2list(s1, s2)[0])
+print(p_nest2list(r1, r2)[0])
+print(p_nest2list(u1, u2)[0])
+print(p_maplist(i1, i2)[0])
+print(p_maplist(s1, s2)[0])
+print(p_maplist(r1, r2)[0])
+print(p_maplist(u1, u2)[0])
+print(p_recarg(i1, i2)[0])
+print(p_recarg(s1, s2)[0])
+print(p_recarg(r1, r2)[0])
+print(p_recarg(u1, u2)[0])
+print(p_recret(i1, i2)[0])
+print(p_recret(s1, s2)[0])
+print(p_recret(r1, r2)[0])
+print(p_recret(u1, u2)[0])
+print(p_errret(i1, i2)[0])
+print(p_errret(s1, s2)[0])
+print(p_errret(r1, r2)[0])
+print(p_errret(u1, u2)[0])
+print(p_recfieldif(i1, i2)[0])
+print(p_recfieldif(s1, s2)[0])
+print(p_recfieldif(r1, r2)[0])
+print(p_recfieldif(u1, u2)[0])
+print(p_mixed(i1, i2)[0])
+print(p_mixed(s1, s2)[0])
+print(p_mixed(r1, r2)[0])
+print(p_mixed(u1, u2)[0])
+print(p_field_assign(i1, i2)[0])
+print(p_field_assign(s1, s2)[0])
+print(p_field_assign(r1, r2)[0])
+print(p_field_assign(u1, u2)[0])
+print(p_identity2(i1, i2)[0])
+print(p_identity2(s1, s2)[0])
+print(p_identity2(r1, r2)[0])
+print(p_identity2(u1, u2)[0])
+print(p_genrec(i1, i2)[0])
+print(p_genrec(s1, s2)[0])
+print(p_genrec(r1, r2)[0])
+print(p_genrec(u1, u2)[0])
+print(p_genlist(i1, i2)[0])
+print(p_genlist(s1, s2)[0])
+print(p_genlist(r1, r2)[0])
+print(p_genlist(u1, u2)[0])
+print(p_directret(i1, i2)[0])
+print(p_directret(s1, s2)[0])
+print(p_directret(r1, r2)[0])
+print(p_directret(u1, u2)[0])
