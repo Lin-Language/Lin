@@ -738,8 +738,10 @@ the parsed storage it would be converted to a fresh copy at every use, and write
 would not reach the next.
 
 `T.fromJson(readJson(path))` is one call, `lin_read_json_typed`, when the parsed value has no other
-use (`lin-ir/src/json_source_fuse.rs`). It parses records and lists directly by the same descriptor
-and layout tree, and gives up on anything but success, running `readJson` and `fromJson` instead, so
+use (`lin-ir/src/json_source_fuse.rs`). It parses records, lists and string-keyed maps directly by the same
+descriptor and layout tree (keys sorted and a repeated key's last value kept, as `readJson`'s tree has
+them), a sum type's object into the map its projector reads, and a `T | U` as the one member that can
+hold the JSON object or list met, whatever the members are. It gives up on anything but success, running `readJson` and `fromJson` instead, so
 there is one source of errors. A `replace` of `readJson` turns the pass off.
 
 ### Error recovery

@@ -855,7 +855,7 @@ fn coerce_flat_scalar(val: Temp, val_ty: &Type, elem_ty: &Type, builder: &mut Fu
 /// Store the result of iteration `i` of a `map` whose output was allocated for every iteration. A
 /// flat output is written in place and stays empty until [`finish_output`], so a fault part way
 /// through never exposes an unwritten slot.
-fn store_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type, i: Temp, val: Temp, val_ty: &Type, builder: &mut FuncBuilder) {
+pub(crate) fn store_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type, i: Temp, val: Temp, val_ty: &Type, builder: &mut FuncBuilder) {
     let Some(kind) = flat else {
         push_output(out, flat, elem_ty, val, val_ty, builder);
         return;
@@ -867,7 +867,7 @@ fn store_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type, i: Temp, 
     });
 }
 
-fn finish_output(out: Temp, flat: Option<FlatElemKind>, len: Temp, builder: &mut FuncBuilder) {
+pub(crate) fn finish_output(out: Temp, flat: Option<FlatElemKind>, len: Temp, builder: &mut FuncBuilder) {
     if flat.is_none() {
         return;
     }
@@ -1092,7 +1092,7 @@ impl LoopSource {
 }
 
 /// `iterable[i]` as a combinator loop reads it.
-fn read_element(iterable: Temp, iterable_ty: &Type, elem_ty: &Type, i: Temp, builder: &mut FuncBuilder) -> Temp {
+pub(crate) fn read_element(iterable: Temp, iterable_ty: &Type, elem_ty: &Type, i: Temp, builder: &mut FuncBuilder) -> Temp {
     let elem = builder.alloc_temp(elem_ty.clone());
     match FlatElemKind::from_type(elem_ty).filter(|_| builder.checked_read_temps.contains(&iterable)) {
         Some(kind) => builder.emit(Instruction::CallIntrinsic {
@@ -1527,13 +1527,15 @@ pub(crate) fn combinator_base_name(sym: &str) -> Option<&'static str> {
         "zip" => Some("zip"),
         "append" => Some("append"),
         "concat" => Some("concat"),
+        "sliding" => Some("sliding"),
+        "chunk" => Some("chunk"),
         _ => None,
     }
 }
 
 /// The module whose export a specialisation must come from to be tagged as [`combinator_base_name`].
 pub(crate) fn combinator_origin(base: &str) -> &'static str {
-    if matches!(base, "zip" | "append") { "std/array" } else { "std/iter" }
+    if matches!(base, "zip" | "append" | "chunk") { "std/array" } else { "std/iter" }
 }
 
 /// Resolve `expr` to a combinator NAME ("map"/"filter"/"reduce"/"for"/"range"/"flatMap"/...) when it
@@ -1559,6 +1561,8 @@ pub(crate) fn combinator_callee_name(expr: &TypedExpr, builder: &FuncBuilder, ct
     };
     Some(match trailing {
         "map" => "map",
+        // A record filter tests its source's storage, which a fused stage would skip.
+        "filter" if args.first().is_some_and(|a| crate::monomorphize::mentions_sealed(&a.ty())) => return None,
         "filter" => "filter",
         "reduce" => "reduce",
         "for" => "for",
@@ -1646,6 +1650,10 @@ pub(crate) fn extract_fuse_chain<'a>(
             break;
         }
         let Some((params, body)) = inlinable_local_fn(&args[1], builder, ctx) else { break };
+        // Lowered by itself, over one reused window.
+        if is_map && match_windowed_map(&args[0], &args[1], builder, ctx).is_some() {
+            break;
+        }
         let effects = stage_effects(&params, &body, is_flat_map, ctx);
         if effects.conflicts(&downstream) {
             break;
@@ -2909,6 +2917,14 @@ pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mu
         let zero = builder.const_temp(Const::Int(0, Type::Int64));
         let false_val = builder.const_temp(Const::Bool(false));
 
+        let start = skip_undecided_blocks(
+            source, &iterable_ty, &elem_ty, len, &lam_params, &lam_body, true, builder, ctx,
+        );
+        let skipped = match (start, source) {
+            (Some(_), LoopSource::Values(list)) => Some(list),
+            _ => None,
+        };
+        let start = start.unwrap_or(zero);
         let preheader = builder.current_block;
         let header = builder.alloc_block("some_header");
         let body_block = builder.alloc_block("some_body");
@@ -2924,7 +2940,7 @@ pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mu
 
         builder.switch_to(header);
         builder.emit(Instruction::Phi {
-            dst: i, ty: Type::Int64, incomings: vec![(zero, preheader), (i_next, latch)],
+            dst: i, ty: Type::Int64, incomings: vec![(start, preheader), (i_next, latch)],
         });
         builder.emit(Instruction::Phi {
             dst: found, ty: Type::Bool, incomings: vec![(false_val, preheader), (found_next, latch)],
@@ -2947,7 +2963,10 @@ pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mu
         builder.terminate(Terminator::CondJump { cond, then_block: body_block, else_block: exit });
 
         builder.switch_to(body_block);
-        let elem = source.elem(&iterable_ty, &elem_ty, i, builder);
+        let elem = match skipped {
+            Some(list) => read_in_bounds(list, &iterable_ty, &elem_ty, i, builder),
+            None => source.elem(&iterable_ty, &elem_ty, i, builder),
+        };
         let idx = narrow_loop_index(i, builder);
         let (pred_raw, pred_ty) =
             inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx);
@@ -3157,6 +3176,14 @@ pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
         let zero = builder.const_temp(Const::Int(0, Type::Int64));
         let true_val = builder.const_temp(Const::Bool(true));
 
+        let start = skip_undecided_blocks(
+            source, &iterable_ty, &elem_ty, len, &lam_params, &lam_body, false, builder, ctx,
+        );
+        let skipped = match (start, source) {
+            (Some(_), LoopSource::Values(list)) => Some(list),
+            _ => None,
+        };
+        let start = start.unwrap_or(zero);
         let preheader = builder.current_block;
         let header = builder.alloc_block("every_header");
         let body_block = builder.alloc_block("every_body");
@@ -3172,7 +3199,7 @@ pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
 
         builder.switch_to(header);
         builder.emit(Instruction::Phi {
-            dst: i, ty: Type::Int64, incomings: vec![(zero, preheader), (i_next, latch)],
+            dst: i, ty: Type::Int64, incomings: vec![(start, preheader), (i_next, latch)],
         });
         builder.emit(Instruction::Phi {
             dst: all_match, ty: Type::Bool, incomings: vec![(true_val, preheader), (all_match_next, latch)],
@@ -3191,7 +3218,10 @@ pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
         builder.terminate(Terminator::CondJump { cond, then_block: body_block, else_block: exit });
 
         builder.switch_to(body_block);
-        let elem = source.elem(&iterable_ty, &elem_ty, i, builder);
+        let elem = match skipped {
+            Some(list) => read_in_bounds(list, &iterable_ty, &elem_ty, i, builder),
+            None => source.elem(&iterable_ty, &elem_ty, i, builder),
+        };
         let idx = narrow_loop_index(i, builder);
         let (pred_raw, pred_ty) =
             inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx);
@@ -3388,6 +3418,14 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         let null_val = builder.const_temp(Const::Null);
         let null_val = find_carry_null(null_val, &carry, builder);
 
+        let start = skip_undecided_blocks(
+            source, &iterable_ty, &elem_ty, len, &lam_params, &lam_body, true, builder, ctx,
+        );
+        let skipped = match (start, source) {
+            (Some(_), LoopSource::Values(list)) => Some(list),
+            _ => None,
+        };
+        let start = start.unwrap_or(zero);
         let preheader = builder.current_block;
         let header = builder.alloc_block("find_header");
         let body_block = builder.alloc_block("find_body");
@@ -3408,7 +3446,7 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
 
         builder.switch_to(header);
         builder.emit(Instruction::Phi {
-            dst: i, ty: Type::Int64, incomings: vec![(zero, preheader), (i_next, latch)],
+            dst: i, ty: Type::Int64, incomings: vec![(start, preheader), (i_next, latch)],
         });
         builder.emit(Instruction::Phi {
             dst: result, ty: carry.clone(), incomings: vec![(null_val, preheader), (result_next, latch)],
@@ -3434,7 +3472,10 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         builder.terminate(Terminator::CondJump { cond, then_block: body_block, else_block: exit });
 
         builder.switch_to(body_block);
-        let elem = source.elem(&iterable_ty, &elem_ty, i, builder);
+        let elem = match skipped {
+            Some(list) => read_in_bounds(list, &iterable_ty, &elem_ty, i, builder),
+            None => source.elem(&iterable_ty, &elem_ty, i, builder),
+        };
         let idx = narrow_loop_index(i, builder);
         let (pred_raw, pred_ty) =
             inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx);
@@ -3859,6 +3900,10 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
             store_output(out, flat, &out_elem_ty, i, mapped, &mapped_ty, b);
         });
         finish_output(out, flat, lists.len, builder);
+        return out;
+    }
+
+    if let Some(out) = lower_windowed_map(args, &out_elem_ty, result_type, builder, ctx) {
         return out;
     }
 
