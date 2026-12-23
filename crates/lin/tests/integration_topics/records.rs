@@ -10931,3 +10931,64 @@ if n != null then print(n["v"])
         }
     }
 }
+
+// A field typed as an integer literal is as wide as the integer that stores it (#1152): a lone
+// literal got a 1-byte slot and was written as an i32 or i64 over its neighbours.
+#[test]
+fn test_integer_literal_fields_have_the_slot_of_their_storage() {
+    let src = r#"import { print } from "std/io"
+import { push } from "std/array"
+import { fromJson, toJson } from "std/json"
+import { frozen } from "std/async"
+type W = { "b": Boolean, "ver": 1, "n": Int32 }
+val w: W = { "b": true, "ver": 1, "n": 77 }
+print(w)
+type N = { "ver": 1, "a": Boolean, "c": Boolean, "d": Boolean, "e": UInt8 }
+val n: N = { "ver": 1, "a": true, "c": true, "d": true, "e": 9 }
+print(n)
+print(n["ver"] == 1)
+type V = { "b": Boolean, "id": 5000000000, "n": Int32 }
+val vs: V[] = [{ "b": true, "id": 5000000000, "n": 1 }]
+vs.push(vs[0])
+vs[0]["n"] = 5
+print(vs)
+print(vs[0] == vs[1])
+print(frozen(vs)[1]["id"])
+val j: AnyVal = { "n": 9, "id": 5000000000, "b": true }
+val v = V.fromJson(j)
+print(toJson(v))
+type U = { "b": Boolean, "id": 1 | 5000000000, "n": Int32 }
+val u: U = { "b": true, "id": 5000000000, "n": 77 }
+u["id"] = 1
+print(u)
+u["id"] = 5000000000
+print(u)
+type S = { "type": "a", "b": Boolean, "ver": 1, "id": 5000000000, "n": UInt8 } | { "type": "b", "ver": 2, "m": UInt8 }
+val mk = (i: Int32): S => if i == 0 then { "type": "a", "b": true, "ver": 1, "id": 5000000000, "n": 7 } else { "type": "b", "ver": 2, "m": 8 }
+print(mk(0))
+print(mk(1))
+type At = { "x": Int32, "y": Float64 }
+type X = { "b": Boolean, "f": Float64[], "os": At | Null, "kind": "a" | "b", "ver": 1, "type": String | Null }
+val x: AnyVal = { "os": { "x": -3, "y": 1000.0 }, "kind": "a", "ver": 1, "type": null, "b": true, "f": [2.5] }
+print(X.fromJson(x))
+"#;
+    let want = [
+        r#"{"b": true, "ver": 1, "n": 77}"#,
+        r#"{"ver": 1, "a": true, "c": true, "d": true, "e": 9}"#,
+        "true",
+        r#"[{"b": true, "id": 5000000000, "n": 5}, {"b": true, "id": 5000000000, "n": 5}]"#,
+        "true",
+        "5000000000",
+        r#"{"b":true,"id":5000000000,"n":9}"#,
+        r#"{"b": true, "id": 1, "n": 77}"#,
+        r#"{"b": true, "id": 5000000000, "n": 77}"#,
+        r#"{"type": "a", "b": true, "ver": 1, "id": 5000000000, "n": 7}"#,
+        r#"{"type": "b", "ver": 2, "m": 8}"#,
+        r#"{"b": true, "f": [2.5], "os": {"x": -3, "y": 1000.0}, "kind": "a", "ver": 1, "type": null}"#,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}

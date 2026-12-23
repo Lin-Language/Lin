@@ -745,6 +745,10 @@ impl<'ctx> Codegen<'ctx> {
             return;
         }
         if !slot.is_heap() {
+            debug_assert!(
+                !stored.is_int_value() || u64::from(stored.into_int_value().get_type().get_bit_width().div_ceil(8)) == Self::sealed_slot_size(fld_ty),
+                "a value wider or narrower than the slot of `{fld_ty}` is stored into it"
+            );
             self.builder.store(slot_ptr, stored);
             return;
         }

@@ -672,10 +672,10 @@ impl<'ctx> Codegen<'ctx> {
             // struct_size_from_named_desc / sealed_elem_payload_to_record_box use the correct slot size.
             Type::Int8 => Some(Self::NKIND_INT8),
             Type::Int16 => Some(Self::NKIND_INT16),
-            Type::Int32 | Type::IntLit(_) => Some(Self::NKIND_INT32),
-            // Pure IntLit-union: stored as i32 in the sealed slot, boxed as TAG_INT32 on
-            // materialize — same runtime kind as Int32/IntLit.
-            Type::Union(_) if ty.is_pure_int_lit_union() => Some(Self::NKIND_INT32),
+            Type::Int32 => Some(Self::NKIND_INT32),
+            Type::IntLit(_) | Type::Union(_) if ty.int_lit_storage() == Some(Type::Int64) => Some(Self::NKIND_INT64),
+            // A literal type or a union of literals reads back as the integer that stores it.
+            Type::IntLit(_) | Type::Union(_) if ty.int_lit_storage().is_some() => Some(Self::NKIND_INT32),
             Type::Int64 => Some(Self::NKIND_INT64),
             // UInt8/UInt16/UInt32 occupy 1/2/4-byte slots in the packed struct (native unsigned widths).
             // The dynamic boxing path zero-extends to i64 and uses TAG_INT64 (matching type_tag /
@@ -714,11 +714,15 @@ impl<'ctx> Codegen<'ctx> {
             FieldSlot::Tagged => 16,
             // A heap field: an owned pointer slot.
             FieldSlot::Ptr(_) => 8,
-            // Pure IntLit-union: stored as i32 (4 bytes). bit_width() returns None for Union, so
-            // it must be special-cased before the fallback to avoid a wrong 1-byte slot.
-            FieldSlot::Scalar if fty.is_pure_int_lit_union() => 4,
-            FieldSlot::Scalar => fty.bit_width().map(|b| (b as u64) / 8).unwrap_or(1).max(1),
+            FieldSlot::Scalar => Self::scalar_width(fty),
         }
+    }
+
+    /// Bytes of an unboxed scalar slot. A literal type and a union of literals have no
+    /// `bit_width`; they are as wide as the integer that stores them.
+    fn scalar_width(ty: &Type) -> u64 {
+        let ty = ty.int_lit_storage().unwrap_or_else(|| ty.clone());
+        ty.bit_width().map(|b| (b as u64) / 8).unwrap_or(1).max(1)
     }
 
     /// Byte offset of every field (from the struct base, including the header), in the record's
@@ -937,10 +941,8 @@ impl<'ctx> Codegen<'ctx> {
             16 // inline `TaggedVal` slot (8-aligned)
         } else if Self::field_slot(fty).is_heap() && !Self::is_sum_scalar_field(fty) {
             8 // heap field (String/Array/nested-sealed): owned heap pointer slot (Stage 3)
-        } else if fty.is_pure_int_lit_union() || matches!(fty, Type::IntLit(_)) {
-            4 // stored as i32, like a sealed record field; `bit_width()` is None for a union
         } else {
-            fty.bit_width().map(|b| (b as u64) / 8).unwrap_or(1).max(1)
+            Self::scalar_width(fty)
         }
     }
 
