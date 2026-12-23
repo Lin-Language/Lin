@@ -4929,7 +4929,7 @@ type P = { "a": Int64 }
 val xs: P[] = arrayAllocate(10)
 print(length(xs))
 "#);
-    assert!(err.contains("cannot convert a Null element to a record array"), "got: {}", err);
+    assert!(err.contains("expected an object at $[0]"), "got: {}", err);
 }
 
 #[test]
@@ -4958,7 +4958,7 @@ set(buf, 1, "y")
 val xs: P[] = buf
 print(xs[0]["a"])
 "#);
-    assert!(err.contains("cannot convert a String element to a record array"), "got: {}", err);
+    assert!(err.contains("expected an object at $[0]"), "got: {}", err);
 }
 
 #[test]
@@ -4971,7 +4971,7 @@ set(buf, 0, { "a": 1 })
 val xs: P[] = buf
 print(xs[0]["a"])
 "#);
-    assert!(err.contains("cannot convert a Null element to a record array"), "got: {}", err);
+    assert!(err.contains("expected an object at $[1]"), "got: {}", err);
 }
 
 #[test]

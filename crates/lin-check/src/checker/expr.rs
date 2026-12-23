@@ -313,10 +313,69 @@ impl Checker {
         if expected.is_any_val() {
             typed = Self::loosen_dynamic_literal(typed);
         }
+        if !self.lenient_json && self.is_dynamic(&typed.ty()) && self.needs_shape_check(expected, 0) {
+            return self.shape_checked(typed, expected);
+        }
         if !crate::compat::mentions_anyval_or_typevar(expected, Some(&self.env)) {
             return self.adopt_joined_type(typed, expected);
         }
         Ok(typed)
+    }
+
+    pub(super) fn is_dynamic(&self, t: &Type) -> bool {
+        t.is_any_val() || matches!(t, Type::Union(ms) if ms.iter().any(Type::is_any_val))
+    }
+
+    /// Whether converting an `AnyVal` to `target` needs more than a look at the value's kind: it
+    /// is, or may be, a list, a tuple or a sum of records.
+    pub(super) fn needs_shape_check(&self, target: &Type, depth: usize) -> bool {
+        match target {
+            Type::Array(element) => !element.is_any_val(),
+            Type::FixedArray(_) => true,
+            Type::Union(ms) => {
+                ms.iter().filter(|m| matches!(m, Type::Object { .. } | Type::Named(_))).count() > 1
+                    || ms.iter().any(|m| self.needs_shape_check(m, depth + 1))
+            }
+            Type::Named(n) if depth < 4 => match self.env.lookup_type(n) {
+                Some(decl) if decl.params.is_empty() => self.needs_shape_check(&decl.body, depth + 1),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// A function body converted to its declared result, checked if it is an `AnyVal`.
+    pub(super) fn check_result_shape(&mut self, body: TypedExpr, declared: &Type) -> Result<TypedExpr, Diagnostic> {
+        let checked = !self.lenient_json
+            && self.is_dynamic(&body.ty())
+            && self.needs_shape_check(declared, 0);
+        if checked { self.shape_checked(body, declared) } else { Ok(body) }
+    }
+
+    /// `value` (an `AnyVal`) converted to `target` after checking all of it.
+    pub(super) fn shape_checked(&mut self, value: TypedExpr, target: &Type) -> Result<TypedExpr, Diagnostic> {
+        let span = value.span();
+        let from = value.ty();
+        if !self.types_compatible(&from, target) {
+            return Ok(value);
+        }
+        let mut named_defs = Vec::new();
+        self.collect_named_defs(target, &mut std::collections::HashSet::new(), &mut named_defs);
+        if mentions_function_value(target, &named_defs, &mut Vec::new()) {
+            return Err(Diagnostic::error(
+                span,
+                format!("an AnyVal value cannot be used as {target}: a function inside it cannot be checked"),
+            ));
+        }
+        let checked = TypedExpr::FromJson {
+            check: true,
+            target: target.clone(),
+            value: Box::new(value),
+            result_type: from.clone(),
+            named_defs,
+            span,
+        };
+        Ok(TypedExpr::Coerce { expr: Box::new(checked), from, to: target.clone(), span })
     }
 
     /// A literal made as an `AnyVal` has no declared types, at any depth: its lists, records and
@@ -6024,5 +6083,20 @@ fn spread_holds_exactly_its_type(t: &Type) -> bool {
         Type::Null => true,
         Type::Union(ts) => ts.iter().all(spread_holds_exactly_its_type),
         other => Type::sealed_fields(other).is_some(),
+    }
+}
+
+fn mentions_function_value(t: &Type, named: &[(String, Type)], seen: &mut Vec<String>) -> bool {
+    match t {
+        Type::Function { .. } => true,
+        Type::Array(e) => mentions_function_value(e, named, seen),
+        Type::FixedArray(es) | Type::Union(es) => es.iter().any(|e| mentions_function_value(e, named, seen)),
+        Type::Object { fields, .. } => fields.values().any(|f| mentions_function_value(f, named, seen)),
+        Type::Map { value, .. } => mentions_function_value(value, named, seen),
+        Type::Named(n) if !seen.contains(n) => {
+            seen.push(n.clone());
+            named.iter().any(|(m, body)| m == n && mentions_function_value(body, named, seen))
+        }
+        _ => false,
     }
 }

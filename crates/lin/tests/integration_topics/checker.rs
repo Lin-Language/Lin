@@ -4309,3 +4309,113 @@ val f = (xs: Int32[] | Stream<Int32>) => xs.map(x =>
     assert!(!ok, "{out}");
     assert_eq!(out.matches("Undefined variable").count(), 2, "{out}");
 }
+
+/// A program converting the `AnyVal` `data` by `body`, after `type R = { "n": Int32 }`.
+fn anyval_conversion(data: &str, body: &str) -> String {
+    format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ push }} from "std/array"
+type R = {{ "n": Int32 }}
+val y: AnyVal = {data}
+{body}
+"#
+    )
+}
+
+#[test]
+fn test_an_anyval_converted_to_a_list_or_tuple_is_checked_all_the_way_down() {
+    let cases = [
+        (r#"["a", 1]"#, "String[]", "expected String at $[1]"),
+        (r#"[["a"], [1]]"#, "String[][]", "expected String at $[1][0]"),
+        (r#"[true, 1]"#, "Boolean[]", "expected Boolean at $[1]"),
+        (r#"[1, 300]"#, "UInt8[]", "integer at $[1] is out of range"),
+        (r#"[1, 3000000000]"#, "Int32[]", "integer at $[1] is out of range"),
+        (r#"[1.5]"#, "(Int32 | Null)[]", "at $[0]"),
+        (r#"[true]"#, "(Int32 | String)[]", "at $[0]"),
+        (r#"[{ "m": 1 }]"#, "R[]", "missing required field \"n\" at $[0]"),
+        (r#"[{ "n": "x" }]"#, "R[]", "expected an integer at $[0].n"),
+        (r#"[{ "n": 1.5 }]"#, "R[]", "at $[0].n"),
+        (r#"[{ "n": "x" }]"#, "R[] | Null", "at $"),
+        (r#"1"#, "R[] | Null", "at $"),
+        (r#"[{ "r": { "n": "x" } }]"#, r#"{ "r": R }[]"#, "expected an integer at $[0].r.n"),
+        (r#"[{ "v": 2 }]"#, r#"{ "v": 1 }[]"#, "expected 1 at $[0].v"),
+        (r#"[2]"#, "(1 | 3)[]", "at $[0]"),
+        (r#"[1]"#, "[Int32, String]", "expected an array of length 2 at $"),
+        (r#"["x", 1]"#, "[Int32, String]", "expected an integer at $[0]"),
+    ];
+    // The conversion itself faults: nothing is read afterwards.
+    let routes = [
+        "val r: T = y",
+        "val f = (r: T) => print(\"called\")\nf(y)",
+        "val f = (): T => y\nval r = f()",
+    ];
+    for (data, ty, problem) in cases {
+        for route in routes {
+            let src = anyval_conversion(data, &format!("{}\nprint(\"converted\")", route.replace('T', ty)));
+            let err = run_expecting_fault(&src);
+            assert!(err.contains(problem), "{ty} <- {data} via {route}: {err}");
+        }
+    }
+}
+
+#[test]
+fn test_an_anyval_is_checked_wherever_it_becomes_a_typed_list() {
+    let routes = [
+        "var r: String[] = []\nr = y",
+        "val r: String[][] = [y]",
+        "var r: { \"xs\": String[] } = { \"xs\": [] }\nr[\"xs\"] = y",
+        "var r: { String: String[] } = {}\nr[\"a\"] = y",
+        "val f = (c: Boolean): String[] => if c then y else []\nval r = f(true)",
+        "val f = <T>(x: T, v: T[]) => v\nval r = f(\"s\", y)",
+        "val f = <T>(x: T, v: AnyVal): T[] => v\nval r = f(\"s\", y)",
+        "val f = (v: String[]) => v\nval r = y.f()",
+    ];
+    for route in routes {
+        let src = anyval_conversion(r#"["a", 1]"#, &format!("{route}\nprint(\"converted\")"));
+        let err = run_expecting_fault(&src);
+        assert!(
+            err.contains("an AnyVal value used as String[] is wrong: expected String at $[1] (check it with `match v is String[]` first)"),
+            "{route}: {err}"
+        );
+    }
+    let src = anyval_conversion(
+        r#"["a", 1]"#,
+        "import { async, await } from \"std/async\"\nval f = (v: String[]) => \"ran\"\nprint(toString(await(async(() => f(y)))))",
+    );
+    let out = run(&src).join("\n");
+    assert!(out.contains("\"type\": \"error\"") && out.contains("expected String at $[1]"), "{out}");
+}
+
+#[test]
+fn test_a_checked_anyval_conversion_keeps_its_sharing() {
+    let src = anyval_conversion(
+        r#"["a"]"#,
+        r#"val h: String[] = y
+push(h, "b")
+push(y, "c")
+print(toString(h))
+print(toString(y))
+val z: AnyVal = [{ "n": 1 }, { "n": 2, "extra": true }]
+var rs: R[] = z
+rs[0]["n"] = 7
+print(toString(rs[0]["n"]))
+print(toString(z[0]["n"]))
+val w: AnyVal = [{ "n": 1 }, { "m": 2 }]
+val opt: { "n": Int32 | Null }[] = w
+print(toString(opt))
+val f: AnyVal = [1, 2]
+val fs: Float64[] = f
+print(toString(fs))"#,
+    );
+    assert_eq!(
+        run(&src),
+        [r#"["a", "b", "c"]"#, r#"["a", "b", "c"]"#, "7", "1", r#"[{"n": 1}, {"n": null}]"#, "[1.0, 2.0]"]
+    );
+}
+
+#[test]
+fn test_an_anyval_cannot_become_a_list_of_functions() {
+    let err = run_expect_err(&anyval_conversion("[1]", "val r: ((Int32) => Int32)[] = y"));
+    assert!(err.contains("a function inside it cannot be checked"), "{err}");
+}
