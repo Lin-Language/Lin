@@ -12017,17 +12017,17 @@ val loose = (s: Shape | Null): String =>
 
 range(0, 5).for(i =>
   val s = shapes[i]
-  print("${has_(s)} / ${is_(s)} / ${loose(s)}"))
+  print("${has_(s)} / ${is_(s)} / ${loose(s)} / ${s has { "kind": "rect" }} ${s has { "kind": "circle", "r": _ }}"))
 print(loose(null))
 "#;
     assert_eq!(
         run(src),
         [
-            "circle 3 / circle 3 / r 3",
-            "flat / rect 5 / h 5",
-            "rect 10 / rect 5 / h 5",
-            "noted null / tag héllo null / else",
-            "noted n / tag x n / else",
+            "circle 3 / circle 3 / r 3 / false true",
+            "flat / rect 5 / h 5 / true false",
+            "rect 10 / rect 5 / h 5 / true false",
+            "noted null / tag héllo null / else / false false",
+            "noted n / tag x n / else / false false",
             "null",
         ]
     );
