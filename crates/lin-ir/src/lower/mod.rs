@@ -32,6 +32,7 @@ mod func;
 mod effects;
 mod fused_ends;
 mod zip;
+mod find_position;
 mod from_entries;
 mod block_search;
 mod joined_ranges;

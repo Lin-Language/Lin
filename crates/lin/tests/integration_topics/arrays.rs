@@ -9626,3 +9626,84 @@ print(toString(rows.sort((a, b) => a["k"] - b["k"])))
         ]
     );
 }
+
+#[test]
+fn test_find_index_and_find_last_index_with_a_predicate_at_the_call() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, for, range } from "std/iter"
+import { push, findIndex, findLastIndex, length } from "std/array"
+type R = { "k": Int32, "s": String }
+
+val basic = (): String =>
+  val rs: R[] = range(0, 5).map(i => { "k": i % 3, "s": "s${i}" })
+  val none: R[] = []
+  val anys: AnyVal[] = [1, "a", null, 1]
+  val strs = ["a", "b", "a"]
+  return "${rs.findIndex(r => r["k"] == 1)} ${rs.findLastIndex(r => r["k"] == 1)} ${rs.findIndex(r => r["s"] == "zz")} ${rs.findLastIndex(r => r["s"] == "zz")} ${none.findIndex(r => r["k"] == 1)} ${none.findLastIndex(r => r["k"] == 1)} ${anys.findIndex(x => x == null)} ${anys.findLastIndex(x => x == 1)} ${strs.findIndex((x, i) => x == "a" && i > 0)} ${strs.findLastIndex((x, i) => i < 2)} ${toString(rs)}"
+
+val calls = (): String =>
+  val log: String[] = []
+  val xs = [5, 6, 7, 6]
+  val a = xs.findIndex((x, i) =>
+    push(log, "a${i}")
+    return x == 6
+  )
+  val b = xs.findLastIndex((x, i) =>
+    push(log, "b${i}")
+    return x == 6
+  )
+  return "${a} ${b} ${toString(log)}"
+
+val growing = (): String =>
+  val xs = [1, 2, 3]
+  val a = xs.findIndex(x =>
+    if length(xs) < 6 then push(xs, x + 10)
+    return x == 11
+  )
+  val ys = [1, 2, 3]
+  val b = ys.findLastIndex(y =>
+    if length(ys) < 6 then push(ys, y + 10)
+    return y > 10
+  )
+  return "${a} ${toString(xs)} ${b} ${toString(ys)}"
+
+val early = (): String =>
+  val xs = [1, 2, 3, 4]
+  val a = xs.findIndex(x =>
+    if x < 3 then return false
+    return true
+  )
+  val b = xs.findLastIndex(x =>
+    if x > 2 then return false
+    return true
+  )
+  return "${a} ${b}"
+
+val nested = (): String =>
+  val rows = [[1, 2], [3], [4, 5]]
+  var seen = 0
+  val at = rows.findIndex(row => row.findLastIndex(x =>
+    seen = seen + 1
+    return x == 3
+  ) >= 0)
+  return "${at} ${seen}"
+
+range(0, 100).for(_ => basic())
+print(basic())
+print(calls())
+print(growing())
+print(early())
+print(nested())
+"#);
+    assert_eq!(
+        output,
+        [
+            r#"1 4 -1 -1 -1 -1 2 3 2 1 [{"k": 0, "s": "s0"}, {"k": 1, "s": "s1"}, {"k": 2, "s": "s2"}, {"k": 0, "s": "s3"}, {"k": 1, "s": "s4"}]"#,
+            r#"1 3 ["a0", "a1", "b0", "b1", "b2", "b3"]"#,
+            r#"-1 [1, 2, 3, 11, 12, 13] -1 [1, 2, 3, 11, 12, 13]"#,
+            r#"2 1"#,
+            r#"1 3"#,
+        ]
+    );
+}

@@ -82,7 +82,7 @@ pub(crate) fn rewrite_from_entries(
     Some(TypedExpr::Block { stmts, expr: Box::new(target), ty: result_type.clone(), span })
 }
 
-fn returns_early(e: &TypedExpr) -> bool {
+pub(crate) fn returns_early(e: &TypedExpr) -> bool {
     let mut found = matches!(e, TypedExpr::Return { .. });
     if !found && !matches!(e, TypedExpr::Function { .. }) {
         crate::monomorphize::for_each_child(e, &mut |child| found = found || returns_early(child));
