@@ -2899,7 +2899,7 @@ A promise (`Promise<T>`) represents a value of type `T` being computed on anothe
 
 #### 24.2.1 Spawning
 
-`async` spawns a thunk on a new OS thread and immediately returns a promise:
+`async` runs a thunk on a thread of its own and immediately returns a promise. A thread that has finished one thunk may be reused for a later one:
 
 ```txt
 val p = async(() => 1 + 1)
@@ -3059,7 +3059,7 @@ val data = await(p)
 
 ### 24.5 Thread Pools
 
-By default each `async` call spawns a new OS thread. For high-fan-out work, a thread pool distributes tasks across a fixed number of threads:
+By default each running `async` thunk has an OS thread to itself. For high-fan-out work, a thread pool distributes tasks across a fixed number of threads:
 
 ```txt
 threadPool: (Int32) => ThreadPool
