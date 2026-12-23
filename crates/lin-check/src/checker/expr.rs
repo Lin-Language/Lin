@@ -329,19 +329,11 @@ impl Checker {
     /// Whether converting an `AnyVal` to `target` needs more than a look at the value's kind: it
     /// is, or may be, a list, a tuple or a sum of records.
     pub(super) fn needs_shape_check(&self, target: &Type, depth: usize) -> bool {
-        match target {
-            Type::Array(element) => !element.is_any_val(),
-            Type::FixedArray(_) => true,
-            Type::Union(ms) => {
-                ms.iter().filter(|m| matches!(m, Type::Object { .. } | Type::Named(_))).count() > 1
-                    || ms.iter().any(|m| self.needs_shape_check(m, depth + 1))
-            }
-            Type::Named(n) if depth < 4 => match self.env.lookup_type(n) {
-                Some(decl) if decl.params.is_empty() => self.needs_shape_check(&decl.body, depth + 1),
-                _ => false,
-            },
-            _ => false,
-        }
+        crate::compat::needs_shape_check(target, &|n| self.plain_decl(n), depth)
+    }
+
+    fn plain_decl(&self, name: &str) -> Option<Type> {
+        self.env.lookup_type(name).filter(|d| d.params.is_empty()).map(|d| d.body.clone())
     }
 
     /// Deal with every `AnyVal` that `typed` passes on as an `expected`: one reached through
@@ -353,6 +345,21 @@ impl Checker {
             return Ok(typed);
         }
         self.settle_anyval_at(typed, expected, 0)
+    }
+
+    /// An `AnyVal` passed for a parameter of a type that another argument or the expected result
+    /// fixed (`x: T`) is converted here, as a declared `val` converts it: the instantiated function
+    /// would take it unchecked.
+    pub(super) fn convert_anyval_argument(&mut self, typed: TypedExpr, param: &Type) -> Result<TypedExpr, Diagnostic> {
+        if self.lenient_json || self.takes_anything(param) || self.is_dynamic(param) || !self.passes_on_anyval(&typed, 0) {
+            return Ok(typed);
+        }
+        let typed = self.settle_anyval_at(typed, param, 1)?;
+        let from = typed.ty();
+        if !self.is_dynamic(&from) {
+            return Ok(typed);
+        }
+        Ok(TypedExpr::Coerce { span: typed.span(), expr: Box::new(typed), from, to: param.clone() })
     }
 
     /// Whether a value `typed` evaluates to, or holds as a literal, is an `AnyVal`.
@@ -512,7 +519,7 @@ impl Checker {
         }
         let mut named_defs = Vec::new();
         self.collect_named_defs(target, &mut std::collections::HashSet::new(), &mut named_defs);
-        if mentions_function_value(target, &named_defs, &mut Vec::new()) {
+        if crate::compat::mentions_function_value(target, &named_defs, &mut Vec::new()) {
             return Err(Diagnostic::error(
                 span,
                 format!("an AnyVal value cannot be used as {target}: a function inside it cannot be checked"),
@@ -4445,8 +4452,44 @@ impl Checker {
                         _ => None,
                     })
                     .collect();
-                if literal_variants.is_empty() {
-                    // No discriminant variants. Try structural matching: check the object literal
+                let field_expr = |key: &str| {
+                    fields.iter().find_map(|f| match f {
+                        ObjectField::Pair(Expr::StringLit(k, _), v) if k == key => Some(v),
+                        _ => None,
+                    })
+                };
+                // Pick the first variant all of whose literal tags are matched by the literal.
+                let chosen = literal_variants.iter().find(|vf| {
+                    vf.iter().all(|(k, t)| match t {
+                        Type::StrLit(want) => matches!(field_expr(k), Some(Expr::StringLit(got, _)) if got == want),
+                        Type::IntLit(want) => field_expr(k).and_then(extract_int_key) == Some(*want),
+                        _ => true,
+                    })
+                });
+                // The union also has a record member without a literal tag (an untagged `T` in
+                // `T | Error`), which the literal may be.
+                let has_untagged_record = variants.iter().any(|v| {
+                    let resolved = match v {
+                        Type::Named(n) => self.expand_alias_record(n),
+                        other => Some(other.clone()),
+                    };
+                    matches!(resolved, Some(Type::Object { ref fields, .. })
+                        if !fields.values().any(is_literal_tag))
+                });
+                // A tag written as something other than a literal (a `val` of the tag's type) may
+                // name a tagged member, so the untagged one is not assumed.
+                let computed_tag = literal_variants.iter().flat_map(|vf| vf.iter()).any(|(k, t)| {
+                    is_literal_tag(t)
+                        && field_expr(k).is_some_and(|e| {
+                            !matches!(e, Expr::StringLit(..)) && extract_int_key(e).is_none()
+                        })
+                });
+                if chosen.is_none() && has_untagged_record && computed_tag {
+                    return Ok(None);
+                }
+                if chosen.is_none() && (literal_variants.is_empty() || has_untagged_record) {
+                    // No discriminant variant matches. Try structural matching against the others: check
+                    // the object literal
                     // against each Object variant whose required (non-nullable) fields are all
                     // present in the literal. Pick the first compatible variant so field values
                     // are directed against the variant's expected types rather than inferred
@@ -4464,6 +4507,8 @@ impl Checker {
                     // Resolve each variant to its Object form (expanding a Named alias once).
                     let resolved_variants: Vec<(IndexMap<String, Type>, bool)> = variants
                         .iter()
+                        .filter(|v| !matches!(v, Type::Object { fields: f, .. }
+                            if f.values().any(is_literal_tag)))
                         .filter_map(|v| {
                             let resolved = match v {
                                 Type::Named(n) => {
@@ -4528,20 +4573,6 @@ impl Checker {
                     }
                     return Ok(None);
                 }
-                let field_expr = |key: &str| {
-                    fields.iter().find_map(|f| match f {
-                        ObjectField::Pair(Expr::StringLit(k, _), v) if k == key => Some(v),
-                        _ => None,
-                    })
-                };
-                // Pick the first variant all of whose literal tags are matched by the literal.
-                let chosen = literal_variants.iter().find(|vf| {
-                    vf.iter().all(|(k, t)| match t {
-                        Type::StrLit(want) => matches!(field_expr(k), Some(Expr::StringLit(got, _)) if got == want),
-                        Type::IntLit(want) => field_expr(k).and_then(extract_int_key) == Some(*want),
-                        _ => true,
-                    })
-                });
                 match chosen {
                     // A union variant selected by its discriminant is a named record variant; the
                     // chosen field map came from a `Type::Object` variant whose seal flag is not
@@ -4550,27 +4581,12 @@ impl Checker {
                     // them UNSEALED preserves existing behaviour (the discriminant still narrows).
                     Some(vf) => Ok(Some(self.check_object_fields(fields, vf, false, span)?)),
                     None => {
-                        // The union also has a non-discriminated record member (an untagged `T` in
-                        // `T | Error`): the literal may be that member, so leave it to plain
-                        // inference + the compatibility check
-                        // instead of rejecting on the tagged variants alone (#252).
                         // An integer tag written as something other than a literal (a `val` of the
                         // tag's type) is judged by the compatibility check.
                         let computed_int_tag = literal_variants.iter().flat_map(|vf| vf.iter()).any(|(k, t)| {
                             matches!(t, Type::IntLit(_)) && field_expr(k).is_some_and(|e| extract_int_key(e).is_none())
                         });
                         if computed_int_tag {
-                            return Ok(None);
-                        }
-                        let has_untagged_record = variants.iter().any(|v| {
-                            let resolved = match v {
-                                Type::Named(n) => self.expand_alias_record(n),
-                                other => Some(other.clone()),
-                            };
-                            matches!(resolved, Some(Type::Object { ref fields, .. })
-                                if !fields.values().any(is_literal_tag))
-                        });
-                        if has_untagged_record {
                             return Ok(None);
                         }
                         // No variant matched: report the valid discriminant tags.
@@ -6273,26 +6289,14 @@ fn spread_holds_exactly_its_type(t: &Type) -> bool {
     }
 }
 
-fn mentions_function_value(t: &Type, named: &[(String, Type)], seen: &mut Vec<String>) -> bool {
-    match t {
-        Type::Function { .. } => true,
-        Type::Array(e) => mentions_function_value(e, named, seen),
-        Type::FixedArray(es) | Type::Union(es) => es.iter().any(|e| mentions_function_value(e, named, seen)),
-        Type::Object { fields, .. } => fields.values().any(|f| mentions_function_value(f, named, seen)),
-        Type::Map { value, .. } => mentions_function_value(value, named, seen),
-        Type::Named(n) if !seen.contains(n) => {
-            seen.push(n.clone());
-            named.iter().any(|(m, body)| m == n && mentions_function_value(body, named, seen))
-        }
-        _ => false,
-    }
-}
-
 /// An `AnyVal` stored as a type parameter is checked against the type the parameter is instantiated at.
 fn check_dynamic_element(value: TypedExpr, elem: &Type) -> TypedExpr {
     let from = value.ty();
     if !from.is_any_val() || elem.is_any_val() || !elem.contains_type_var() {
         return value;
     }
-    TypedExpr::Coerce { span: value.span(), expr: Box::new(value), from, to: elem.clone() }
+    let span = value.span();
+    // Lowering drops the shape check where the instantiated type only needs the value's kind.
+    let checked = TypedExpr::FromJson { check: true, target: elem.clone(), value: Box::new(value), result_type: from.clone(), named_defs: Vec::new(), span };
+    TypedExpr::Coerce { span, expr: Box::new(checked), from, to: elem.clone() }
 }

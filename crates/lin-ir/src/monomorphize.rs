@@ -4090,6 +4090,7 @@ fn instantiate_generic_ref_at(expr: &mut TypedExpr, gslot: usize, expected: &Typ
             captures: vec![],
             span,
             lambda_id: 0,
+            thread_bound: false,
         };
         rewrite_expr(&mut lam, state);
         *expr = lam;
@@ -4664,6 +4665,7 @@ fn eta_expand_named_arg(arg: &mut TypedExpr, supplied: &[Option<Type>], state: &
         // Synthesized eta-expansion wrapper — runs AFTER checking, so it has no checker-assigned
         // lambda identity; `0` => `Top` (lambda-set inference never sees this node).
         lambda_id: 0,
+        thread_bound: false,
     };
     if specialised_params {
         rewrite_expr(arg, state);
@@ -4861,11 +4863,13 @@ fn try_inline_scalar_sort(
     if !elem_ok {
         return false;
     }
-    // arg1: a capture-less literal lambda comparator (a capturing/stored comparator is NOT inlinable
-    // here — the merge loop would need its captured environment, which the closure path provides).
-    match &args[1] {
-        TypedExpr::Function { captures, .. } if captures.is_empty() => {}
-        _ => return false,
+    // arg1: a two-parameter comparator of known parameter types.
+    let cmp_ok = match args[1].ty() {
+        Type::Function { params, .. } => params.len() == 2 && !params.iter().any(Type::contains_type_var),
+        _ => false,
+    };
+    if !cmp_ok {
+        return false;
     }
 
     // Mint (deduped by name) a fresh importer intrinsic slot for `lin_sort` and repoint the callee.

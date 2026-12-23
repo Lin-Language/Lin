@@ -27,7 +27,7 @@ cargo run -p lin -- check examples/calc/main.lin    # type check only
 cargo run -p lin -- test stdlib/ examples/      # run stdlib + example-project test suites (*.test.lin)
 ```
 
-Before pushing, run `scripts/pre-push.sh`: the CI checks that fail cheaply (formatting, generated stdlib pages, IR snapshots, unit tests, the generic `Number` gate, the corpus under the exact ownership verifier).
+Before pushing, run `scripts/pre-push.sh`: the CI checks that fail cheaply (formatting, generated stdlib pages, IR snapshots, unit tests, a sample of the generic `Number` gate, the corpus under the exact ownership verifier).
 
 On Linux the test harness links test programs with lld when it finds it (`apt install lld-22`, or any `ld.lld` on `PATH`): GNU ld is several times slower against the runtime archive. Without it the suite still runs, with the system linker.
 

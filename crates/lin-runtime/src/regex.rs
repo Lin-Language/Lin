@@ -73,14 +73,20 @@ unsafe fn tagged_str(s: &str) -> TaggedVal {
     tv
 }
 
-/// Map a byte offset within `s` to a codepoint offset. O(byte_off); short-circuits to the
-/// byte offset itself for the all-ASCII prefix (each ASCII byte is one codepoint), which is
-/// the common case.
-fn byte_to_cp(s: &str, byte_off: usize) -> i32 {
-    if s.is_ascii() {
-        return byte_off as i32;
+/// Maps byte offsets within one string to codepoint offsets. Offsets must not decrease, so that
+/// converting every match of a string reads it once.
+#[derive(Default)]
+struct CpCursor {
+    byte: usize,
+    cp: usize,
+}
+
+impl CpCursor {
+    fn to_cp(&mut self, s: &str, byte_off: usize) -> i32 {
+        self.cp += s[self.byte..byte_off].chars().count();
+        self.byte = byte_off;
+        self.cp as i32
     }
-    s[..byte_off].chars().count() as i32
 }
 
 /// The fields of a `Match` from a `regex::Captures`, for `sealed::record_from_fields` (PERFORMANCE.md § Runtime-built records):
@@ -88,7 +94,7 @@ fn byte_to_cp(s: &str, byte_off: usize) -> i32 {
 /// `groups[0]` is the whole match; a non-participating positional group is a genuine `Null`
 /// hole. `named` is a LinMap carrying only the named groups that matched, so an absent named group
 /// reads back as `Null` via ordinary map indexing. Each value holds one +1 payload reference.
-unsafe fn match_fields(s: &str, re: &Regex, caps: &regex::Captures) -> Vec<(&'static str, TaggedVal)> {
+unsafe fn match_fields(s: &str, re: &Regex, caps: &regex::Captures, cursor: &mut CpCursor) -> Vec<(&'static str, TaggedVal)> {
     let whole = caps.get(0).expect("captures always have group 0");
     let int32 = |v: i32| TaggedVal { tag: TAG_INT32, _pad: [0; 7], payload: v as i64 as u64 };
 
@@ -120,8 +126,8 @@ unsafe fn match_fields(s: &str, re: &Regex, caps: &regex::Captures) -> Vec<(&'st
     vec![
         ("text", tagged_str(whole.as_str())),
         // codepoint offsets
-        ("start", int32(byte_to_cp(s, whole.start()))),
-        ("end", int32(byte_to_cp(s, whole.end()))),
+        ("start", int32(cursor.to_cp(s, whole.start()))),
+        ("end", int32(cursor.to_cp(s, whole.end()))),
         ("groups", TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: groups as u64 }),
         ("named", TaggedVal { tag: TAG_MAP, _pad: [0; 7], payload: named as u64 }),
     ]
@@ -202,7 +208,7 @@ pub unsafe extern "C" fn lin_regex_is_match(handle: *const u8, s: *const u8) -> 
 unsafe fn find_fields(handle: *const u8, s: *const u8) -> Option<Vec<(&'static str, TaggedVal)>> {
     let re = handle_to_regex(handle)?;
     let hay = resolve_lin_str(s)?;
-    re.captures(&hay).map(|caps| match_fields(&hay, re, &caps))
+    re.captures(&hay).map(|caps| match_fields(&hay, re, &caps, &mut CpCursor::default()))
 }
 
 /// Every non-overlapping match, left to right, as `Match` fields.
@@ -210,7 +216,8 @@ unsafe fn find_all_fields(handle: *const u8, s: *const u8) -> Vec<Vec<(&'static 
     let (Some(re), Some(hay)) = (handle_to_regex(handle), resolve_lin_str(s)) else {
         return Vec::new();
     };
-    re.captures_iter(&hay).map(|caps| match_fields(&hay, re, &caps)).collect()
+    let mut cursor = CpCursor::default();
+    re.captures_iter(&hay).map(|caps| match_fields(&hay, re, &caps, &mut cursor)).collect()
 }
 
 /// First (leftmost) match, or null. Declared `=> Match | Null`, so (PERFORMANCE.md § Runtime-built records) the call passes
@@ -333,6 +340,18 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn cursor_offsets_match_a_count_from_the_start() {
+        let s = "é a🎉 bb éé ccc";
+        let re = Regex::new(r"\w+|🎉|\b|").unwrap();
+        let mut cursor = CpCursor::default();
+        for m in re.find_iter(s) {
+            for off in [m.start(), m.end()] {
+                assert_eq!(cursor.to_cp(s, off), s[..off].chars().count() as i32);
+            }
+        }
+    }
 
     #[test]
     fn compile_ok_and_bad() {

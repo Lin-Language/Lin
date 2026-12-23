@@ -1710,7 +1710,7 @@ pub(crate) fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(
         CellGet { dst, ty, .. } => {
             if managed_ty(ty) { one(*dst, Def::RetainAtDef) } else { vec![] }
         }
-        CellSet { .. } | FreeCell { .. } | IndexSet { .. } | FieldSet { .. } => vec![],
+        CellSet { .. } | FreeCell { .. } | IndexSet { .. } | FieldSet { .. } | PrefetchElem { .. } => vec![],
         Retain { .. } | Release { .. } | FreeBoxShell { .. } | FreeBoxShellIfDistinct { .. } | ReleaseIfDistinct { .. } | ReleaseRawIfDistinct { .. } => vec![],
         CloneBox { dst, src, .. } if is_retain_clone(func, *dst, *src) => one(*dst, Def::Alias),
         CloneBox { dst, .. } => one(*dst, Def::Unknown("clone box")),
@@ -1918,6 +1918,9 @@ fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use, cx: &C
         // A cell, a closure environment and a mutable module slot take over the WHOLE box (a union cell holds its
         // own, `CloneBox`ed, box and releases it on reassignment / at the end), which `base` already says
         MakeCell { .. } | CellSet { .. } | MakeClosure { .. } | GlobalValSet { .. } => base,
+        // `lin_stream_reduce` takes its initial accumulator's box whole, as a cell does
+        CallIntrinsic { intrinsic: Intrinsic::StreamReduce, args, .. }
+            if args.get(1) == Some(&t) && args.first() != Some(&t) && args.get(2) != Some(&t) => base,
         // `Push` of a union element goes through the retaining `lin_push_dyn`: the caller keeps its box
         CallIntrinsic { intrinsic: Intrinsic::Push, args, .. } if args.get(1) == Some(&t) && args.first() != Some(&t) => Use::Borrow,
         IndexSet { value, obj_ty, .. } if *value == t => {
@@ -2110,7 +2113,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             v.push((*object, Use::Borrow));
             v.push((*value, if crate::lower::field_set_borrows_value(obj_ty) { Use::Borrow } else { Use::Consume }));
         }
-        SealedArrayFieldGet { array, index, .. } | BoxedArrayFieldGet { array, index, .. } => {
+        PrefetchElem { array, index, .. } | SealedArrayFieldGet { array, index, .. } | BoxedArrayFieldGet { array, index, .. } => {
             v.push((*array, Use::Borrow));
             v.push((*index, Use::Borrow));
         }
@@ -3665,6 +3668,11 @@ fn redirect_consumers(instr: &mut Instruction, old: Temp, keep: usize, clones: &
     match instr {
         Instruction::MakeCell { init, .. } => take(init),
         Instruction::CellSet { value, .. } | Instruction::GlobalValSet { value, .. } => take(value),
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::StreamReduce, args, .. } => {
+            if let Some(init) = args.get_mut(1) {
+                take(init);
+            }
+        }
         Instruction::MakeClosure { captures, capture_kinds, .. } => {
             for (i, c) in captures.iter_mut().enumerate() {
                 if capture_kinds.get(i).copied().unwrap_or(CaptureRelease::None) != CaptureRelease::None {

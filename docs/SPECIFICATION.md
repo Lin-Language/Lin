@@ -871,6 +871,10 @@ spread list the fields in the order of the type they are read at. Arrays *of* re
 are pointer-backed (each element a shared sealed pointer), so `push` shares rather
 than copies. Records have **reference semantics** — `val b = a` makes `b` and `a`
 the same record, and mutation through a parameter is visible to all aliases.
+A record put into a union with `Null`, `Error` or other record types is that same record, not a
+copy: a write made through the union is seen by every other holder. (A record converted to a type
+with other fields is still a copy, as below, and so is a record that could itself pass `is Error`,
+because of its `type` field, put into a union with `Error`.)
 Every record is mutable: there is no `mut` or read-only modifier. The compiler infers which
 record types no code of the program ever writes and may then hold such a record by value
 instead of by reference (`docs/PERFORMANCE.md` § Immutability inference and § Copy records); a record that is never written behaves the same
@@ -2513,6 +2517,24 @@ find(p)                   T | Null                T | Null | Error     (terminal
 some(p) / every(p)        Boolean                 Boolean | Error      (terminal)
 ```
 
+#### Order of callbacks
+
+Over an array or `Iterator`, each combinator of a chain finishes before the next one starts. With `f` and `g` applied
+to three elements,
+
+```lin
+xs.map(f).for(g)
+```
+
+runs `f f f g g g`, exactly as when the intermediate list is named (`val ys = xs.map(f)` then `ys.for(g)`). A
+`reduce` initial value is likewise evaluated after the stages before it have finished.
+
+An implementation may run a chain as one loop only where a program cannot tell the difference. A step that can only
+stop with a fault is the exception: which side effects of the other steps had happened before a fault is not
+specified.
+
+A `Stream` chain is lazy and runs item by item (§27.9).
+
 #### Condition-only `while` overload
 
 `while` has a second overload that takes a **zero-argument closure** `() => Boolean` and repeatedly calls it, looping while it returns `true`. This is the imperative `while`-loop idiom:
@@ -2809,6 +2831,10 @@ Semantics:
   (a mock that calls its own replaced name recurses).
 - **Type-checked.** The body is checked against the export's declared signature; a
   mismatch is a compile error.
+- **Overloaded exports.** A `replace` of an overloaded export (such as `std/array.sum`,
+  one overload for each numeric element type) mocks every overload its body fits, and
+  must fit at least one. A body that fits only some overloads is used for those whose
+  parameter types it names. Calls that resolve to any other overload reach the original.
 - **Functions and vals.** Both a function export and a non-function `val` export may
   be replaced.
 - **Stdlib is mockable** at the Lin-API level (e.g. `std/fs.readFile`,

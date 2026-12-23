@@ -87,13 +87,13 @@ fn test_anyval_into_sum_variant_sealed_record_field_does_not_leak_per_call() {
 val load = (raw: AnyVal): Res =>
   val cfg = mk(raw)
   val n = check(cfg)
-  return if n == 0 then
-    {{ "type": "success", "value": cfg }}
-  else
-    {{ "type": "failure", "error": "bad" }}
+  return match cfg
+    is Cfg when n == 0 => {{ "type": "success", "value": cfg }}
+    else => {{ "type": "failure", "error": "bad" }}
+val success = [0]
 range(0, {n}).for(i =>
   val r = load({{ "host": "h", "port": i }})
-  return tag(r)
+  return success[tag(r) - 1]
 )
 "#), "anyval_sum_field");
 }
@@ -105,11 +105,14 @@ fn test_anyval_object_projected_into_sum_with_sealed_record_field_does_not_leak_
     assert_no_per_call_leak(|n| format!(r#"import {{ range, for }} from "std/iter"
 {ANYVAL_SUM_PRELUDE}
 val load = (raw: AnyVal): Res =>
-  val cfg = mk(raw)
-  return {{ "type": "success", "value": cfg }}
+  val boxed: AnyVal = {{ "type": "success", "value": mk(raw) }}
+  return match boxed
+    is Res => boxed
+    else => {{ "type": "failure", "error": "bad" }}
+val success = [0]
 range(0, {n}).for(i =>
   val r = load({{ "host": "h", "port": i }})
-  return tag(r)
+  return success[tag(r) - 1]
 )
 "#), "anyval_sum_proj");
 }
@@ -132,6 +135,15 @@ val host = (r: Res): String =>
     is Bad => r["error"]
 "#;
 
+// An `AnyVal` is narrowed before it goes into a record field.
+#[test]
+fn test_an_anyval_call_result_is_refused_as_a_sum_variant_record_field() {
+    let err = run_expect_err(&format!(
+        "{ANYVAL_SUM_PRELUDE}val load = (raw: AnyVal): Res =>\n  val cfg = mk(raw)\n  return {{ \"type\": \"success\", \"value\": cfg }}\n"
+    ));
+    assert!(err.contains("got AnyVal") && err.contains("is not converted to"), "{err}");
+}
+
 #[test]
 fn test_anyval_sum_field_projection_is_readable_after_the_node_is_used_under_asan() {
     // Reading the projected record after another use of the node would show an over-release as a
@@ -140,10 +152,9 @@ fn test_anyval_sum_field_projection_is_readable_after_the_node_is_used_under_asa
 val load = (raw: AnyVal): Res =>
   val cfg = mk(raw)
   val n = check(cfg)
-  return if n == 0 then
-    {{ "type": "success", "value": cfg }}
-  else
-    {{ "type": "failure", "error": "bad" }}
+  return match cfg
+    is Cfg when n == 0 => {{ "type": "success", "value": cfg }}
+    else => {{ "type": "failure", "error": "bad" }}
 range(0, 3).for(i =>
   val r = load({{ "host": "h${{i}}", "port": i }})
   val t = tag(r)
@@ -152,8 +163,10 @@ range(0, 3).for(i =>
 "#);
     let projector = format!(r#"{ANYVAL_SUM_READ_PRELUDE}
 val load = (raw: AnyVal): Res =>
-  val cfg = mk(raw)
-  return {{ "type": "success", "value": cfg }}
+  val boxed: AnyVal = {{ "type": "success", "value": mk(raw) }}
+  return match boxed
+    is Res => boxed
+    else => {{ "type": "failure", "error": "bad" }}
 range(0, 3).for(i =>
   val r = load({{ "host": "h${{i}}", "port": i }})
   val t = tag(r)
@@ -7306,7 +7319,7 @@ print(h["p"]["x"])
 
 #[test]
 fn test_s7b_record_boxed_into_a_union_of_another_layout_is_heap_allocated() {
-    // Codegen boxes a packed record BY POINTER into any union that passes `union_keep_packed_record_safe`,
+    // Codegen boxes a packed record BY POINTER into any union that passes `union_keeps_record_packed`,
     // whatever the source's layout; the escape analysis shares that gate, so `{a, b}` returned as
     // `{a} | String` must not be stack allocated.
     let src = r#"import { print } from "std/io"
@@ -11899,4 +11912,118 @@ g(r)
     if let Some(out) = run_asan_case(src, true, true) {
         assert_eq!(out, want);
     }
+}
+
+/// A stream callback's position is boxed for the call. Past the cached small integers the box is
+/// allocated, so it has to be freed after the callback returns.
+#[test]
+fn stream_callback_positions_do_not_leak() {
+    let source = r#"import { print } from "std/io"
+import { count, map, filter, take, reduce, for } from "std/iter"
+var seen = 0
+count(0).map((x, i) => i).filter(x => x % 2 == 0).take(40000).for((x, i) => seen = seen + 1)
+val total = count(0).take(80000).reduce(0, (acc, x) => acc + 1)
+print("${seen} ${total}")
+"#;
+    let Some((live, _)) = leak_counts_with_leak_runtime_env(source, "stream_positions", &[]) else { return };
+    assert!(live < 16, "stream pipeline leaks per element: live_allocs={live}");
+    assert_eq!(run(source), vec!["40000 80000"]);
+}
+
+const STREAM_FOLD_ACCUMULATORS: &str = r##"import { print } from "std/io"
+import { range, count, take, map, reduce, for } from "std/iter"
+type R = { "a": Int32 }
+type T = { "k": "leaf", "v": Int32 } | { "k": "node", "l": T, "r": T }
+val leaf: T = { "k": "leaf", "v": 7 }
+val anySeed: AnyVal = [1, "x"]
+val unionSeed: Int32 | String = "s${1}"
+val rec: R | Null = { "a": 5 }
+val none: R | Null = null
+val xs: Int32[] = [9]
+
+val run = (leafP: T, a: AnyVal, u: Int32 | String, r: R | Null, l: Int32[]) =>
+  print(count(0).take(2).reduce(leafP, (acc: T, x: AnyVal): T => { "k": "node", "l": acc, "r": leafP }))
+  print(count(0).take(0).reduce(leafP, (acc: T, x: AnyVal): T => acc))
+  print(count(0).take(2).reduce(a, (acc: AnyVal, x: AnyVal): AnyVal => [acc, x]))
+  print(count(0).take(0).reduce(a, (acc: AnyVal, x: AnyVal): AnyVal => acc))
+  print(count(0).take(2).reduce(u, (acc: Int32 | String, x: AnyVal): Int32 | String => "${acc}+"))
+  print(count(0).take(0).reduce(u, (acc: Int32 | String, x: AnyVal): Int32 | String => acc))
+  print(count(0).take(2).reduce(r, (acc: R | Null, x: AnyVal): R | Null => acc))
+  print(count(0).take(2).reduce(r, (acc: R | Null, x: AnyVal): R | Null => { "a": 1 }))
+  print(count(0).take(2).reduce(l, (acc: Int32[], x: AnyVal): Int32[] => [...acc, 1]))
+  print("${leafP} ${a} ${u} ${r} ${l}")
+  return null
+
+range(0, 3).for(i => run(leaf, anySeed, unionSeed, rec, xs))
+run(leaf, anySeed, unionSeed, none, xs)
+print("${leaf} ${anySeed} ${unionSeed} ${rec} ${xs}")
+print(count(0).take(2).reduce(rec, (acc: R | Null, x: AnyVal): R | Null => acc))
+var keep: AnyVal = anySeed
+keep = count(0).take(2).reduce(keep, (acc: AnyVal, x: AnyVal): AnyVal => keep)
+print("${keep} ${anySeed}")
+
+val tnone: T | Null = null
+print(count(0).take(1).reduce(tnone, (acc: T | Null, x: AnyVal): T | Null => leaf))
+print(count(0).take(2).reduce(leaf, (acc: T, x: AnyVal): T => acc))
+print(count(0).take(2).reduce(unionSeed, (acc: Int32 | String, x: AnyVal): Int32 | String => 3))
+print([1].map(i => count(0).take(i).reduce(anySeed, (acc: AnyVal, x: AnyVal): AnyVal => x)))
+"##;
+
+/// A stream `reduce` takes its initial accumulator's box whole: an `AnyVal`, union, nullable or sum
+/// seed, borrowed from a parameter or a module binding, is still intact afterwards.
+#[test]
+fn stream_reduce_takes_a_union_accumulator() {
+    let out = run_rc_strict(STREAM_FOLD_ACCUMULATORS);
+    let want = [
+        r##"{"k": "node", "l": {"k": "node", "l": {"k": "leaf", "v": 7}, "r": {"k": "leaf", "v": 7}}, "r": {"k": "leaf", "v": 7}}"##,
+        r##"{"k": "leaf", "v": 7}"##,
+        r##"[[[1, "x"], 0], 1]"##,
+        r##"[1, "x"]"##,
+        r##"s1++"##,
+        r##"s1"##,
+        r##"{"a": 5}"##,
+        r##"{"a": 1}"##,
+        r##"[9, 1, 1]"##,
+        r##"{"k": "leaf", "v": 7} [1, "x"] s1 {"a": 5} [9]"##,
+        r##"{"k": "node", "l": {"k": "node", "l": {"k": "leaf", "v": 7}, "r": {"k": "leaf", "v": 7}}, "r": {"k": "leaf", "v": 7}}"##,
+        r##"{"k": "leaf", "v": 7}"##,
+        r##"[[[1, "x"], 0], 1]"##,
+        r##"[1, "x"]"##,
+        r##"s1++"##,
+        r##"s1"##,
+        r##"{"a": 5}"##,
+        r##"{"a": 1}"##,
+        r##"[9, 1, 1]"##,
+        r##"{"k": "leaf", "v": 7} [1, "x"] s1 {"a": 5} [9]"##,
+        r##"{"k": "node", "l": {"k": "node", "l": {"k": "leaf", "v": 7}, "r": {"k": "leaf", "v": 7}}, "r": {"k": "leaf", "v": 7}}"##,
+        r##"{"k": "leaf", "v": 7}"##,
+        r##"[[[1, "x"], 0], 1]"##,
+        r##"[1, "x"]"##,
+        r##"s1++"##,
+        r##"s1"##,
+        r##"{"a": 5}"##,
+        r##"{"a": 1}"##,
+        r##"[9, 1, 1]"##,
+        r##"{"k": "leaf", "v": 7} [1, "x"] s1 {"a": 5} [9]"##,
+        r##"{"k": "node", "l": {"k": "node", "l": {"k": "leaf", "v": 7}, "r": {"k": "leaf", "v": 7}}, "r": {"k": "leaf", "v": 7}}"##,
+        r##"{"k": "leaf", "v": 7}"##,
+        r##"[[[1, "x"], 0], 1]"##,
+        r##"[1, "x"]"##,
+        r##"s1++"##,
+        r##"s1"##,
+        r##"null"##,
+        r##"{"a": 1}"##,
+        r##"[9, 1, 1]"##,
+        r##"{"k": "leaf", "v": 7} [1, "x"] s1 null [9]"##,
+        r##"{"k": "leaf", "v": 7} [1, "x"] s1 {"a": 5} [9]"##,
+        r##"{"a": 5}"##,
+        r##"[1, "x"] [1, "x"]"##,
+        r##"{"k": "leaf", "v": 7}"##,
+        r##"{"k": "leaf", "v": 7}"##,
+        r##"3"##,
+        r##"[0]"##,
+    ];
+    assert_eq!(out, want);
+    let Some((live, _)) = leak_counts_with_leak_runtime_env(STREAM_FOLD_ACCUMULATORS, "stream_fold", &[]) else { return };
+    assert!(live < 64, "stream reduce leaks: live_allocs={live}");
 }

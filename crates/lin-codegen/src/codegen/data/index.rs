@@ -2668,6 +2668,69 @@ impl<'ctx> Codegen<'ctx> {
     ///   `data + actual*stride + (field_off - SEALED_HEADER)`; stride is loaded from `arr+32`.
     ///
     /// `arr_ty` is `Array(elem)`. LinArray layout: len u64 @ 8, data ptr @ 24, stride u64 @ 32.
+    /// Fetch the record `PREFETCH_DISTANCE` elements after `idx` into cache. Only a pointer-backed
+    /// (0xFD) list has records to fetch; the element pointer is read only inside the list's length.
+    /// A list shorter than `PREFETCH_MIN_LEN` stays in cache, where the hint only costs time.
+    pub(crate) fn compile_ir_prefetch_elem(
+        &mut self,
+        arr: BasicValueEnum<'ctx>,
+        idx: BasicValueEnum<'ctx>,
+        arr_ty: &Type,
+        arr_repr: &lin_ir::repr::Repr,
+    ) {
+        const PREFETCH_DISTANCE: u64 = 16;
+        const PREFETCH_MIN_LEN: u64 = 128 * 1024;
+        if !arr.is_pointer_value() || !idx.is_int_value() || Self::sealed_array_elem(arr_ty).is_none()
+            || arr_repr.packed_sealed_array_layout().is_none()
+        {
+            return;
+        }
+        let arr_ptr = arr.into_pointer_value();
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let header = |s: &mut Self, off: u64, name: &str| unsafe {
+            s.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(off, false)], name)
+        };
+        let idx = idx.into_int_value();
+        let idx = if idx.get_type().get_bit_width() < 64 { self.builder.int_s_extend(idx, i64_ty, "pf_idx64") } else { idx };
+        let len_p = header(self, 8, "pf_len_p");
+        let len = self.builder.load(i64_ty, len_p, "pf_len").into_int_value();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let long_b = self.context.append_basic_block(llvm_fn, "pf_long");
+        let fetch_b = self.context.append_basic_block(llvm_fn, "pf_fetch");
+        let done_b = self.context.append_basic_block(llvm_fn, "pf_done");
+        let long = self.builder.int_compare(IntPredicate::UGE, len, i64_ty.const_int(PREFETCH_MIN_LEN, false), "pf_islong");
+        let br = self.builder.conditional_branch(long, long_b, done_b);
+        self.set_branch_weights(br, 1, 2000);
+
+        self.builder.position_at_end(long_b);
+        let ahead = self.builder.int_add(idx, i64_ty.const_int(PREFETCH_DISTANCE, false), "pf_i");
+        let inside = self.builder.int_compare(IntPredicate::ULT, ahead, len, "pf_in");
+        let etag_p = header(self, 4, "pf_etag_p");
+        let etag = self.builder.load(i8_ty, etag_p, "pf_etag").into_int_value();
+        let pointers = self.builder.int_compare(IntPredicate::EQ, etag, i8_ty.const_int(0xFD, false), "pf_fd");
+        let go = self.builder.and(inside, pointers, "pf_go");
+
+        self.builder.conditional_branch(go, fetch_b, done_b);
+
+        self.builder.position_at_end(fetch_b);
+        let data_pp = header(self, 24, "pf_data_pp");
+        let data = self.builder.load(ptr_ty, data_pp, "pf_data").into_pointer_value();
+        let off = self.builder.int_mul(ahead, i64_ty.const_int(8, false), "pf_off");
+        let slot = unsafe { self.builder.gep(i8_ty, data, &[off], "pf_slot") };
+        let record = self.builder.load(ptr_ty, slot, "pf_record");
+        let prefetch = inkwell::intrinsics::Intrinsic::find("llvm.prefetch")
+            .and_then(|i| i.get_declaration(&self.module, &[ptr_ty.into()]))
+            .expect("llvm.prefetch");
+        let i32_ty = self.context.i32_type();
+        // read, keep in all cache levels, data cache
+        self.builder.call(prefetch, &[record.into(), i32_ty.const_zero().into(), i32_ty.const_int(3, false).into(), i32_ty.const_int(1, false).into()], "");
+        self.builder.unconditional_branch(done_b);
+
+        self.builder.position_at_end(done_b);
+    }
+
     pub(crate) fn compile_ir_sealed_array_field_get(
         &mut self,
         arr: BasicValueEnum<'ctx>,

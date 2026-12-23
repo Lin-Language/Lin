@@ -182,6 +182,13 @@ fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
     if same_shape(&f, &t) || same_shape(&t, &f) {
         return false;
     }
+    // A record put into `R | Error` is converted as it would be into `R`.
+    if let Type::Union(ms) = &t {
+        let (errors, others): (Vec<&Type>, Vec<&Type>) = ms.iter().partition(|m| unfolded(m).is_error_shape());
+        if let ([record], false, Type::Object { .. }) = (others.as_slice(), errors.is_empty(), &f) {
+            return !f.is_error_shape() && conversion_copies_at(&f, record, depth + 1);
+        }
+    }
     match (&f, &t) {
         (Type::Array(a), Type::Array(b)) => return conversion_copies_at(a, b, depth + 1),
         (Type::Map { value: a, .. }, Type::Map { value: b, .. }) => return conversion_copies_at(a, b, depth + 1),
