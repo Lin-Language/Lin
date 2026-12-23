@@ -671,6 +671,105 @@ def proven_case(rng):
     return {"code": IMPORTS + ANY_PRELUDE + code, "expect": [(["len 1"], False), ([], True)]}
 
 
+RECURSIVE_ANY = {
+    "Tree": 'type Tree = { "n": Int32, "kids": Tree[] }\n',
+    "Node": 'type Node = { "n": Int32, "next": Node | Null }\n',
+    "Dir": 'type Dir = { "n": Int32, "sub": { String: Dir } }\n',
+    "Ex": 'type Lit = { "t": "lit", "n": Int32 }\ntype Add = { "t": "add", "n": Int32, "l": Ex, "r": Ex }\ntype Ex = Lit | Add\n',
+    "Knot": 'type P = { "t": "p", "n": Int32, "k": Knot | Null }\ntype Q = { "t": "q", "n": Int32 }\ntype Knot = P | Q\n',
+}
+
+
+def recursive_value(rng, name, depth):
+    n = rng.randint(1, 9)
+    again = lambda: recursive_value(rng, name, depth + 1)
+    deep = depth >= 2
+    if name == "Tree":
+        return {"n": n, "kids": [] if deep else [again() for _ in range(rng.randint(0, 2))]}
+    if name == "Node":
+        return {"n": n, "next": None if deep or rng.random() < 0.3 else again()}
+    if name == "Dir":
+        return {"n": n, "sub": {} if deep else {k: again() for k in "ab"[:rng.randint(0, 2)]}}
+    if name == "Ex":
+        if deep or rng.random() < 0.3:
+            return {"t": "lit", "n": n}
+        return {"t": "add", "n": n, "l": again(), "r": again()}
+    if deep or rng.random() < 0.3:
+        return {"t": "q", "n": n}
+    return {"t": "p", "n": n, "k": None if rng.random() < 0.3 else again()}
+
+
+def nodes(v):
+    if isinstance(v, dict):
+        if "n" in v:
+            yield v
+        for x in v.values():
+            yield from nodes(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from nodes(x)
+
+
+def recursive_case(rng):
+    """A recursive type proven on an AnyVal, then read and written under the proof."""
+    name = rng.choice(sorted(RECURSIVE_ANY))
+    value = recursive_value(rng, name, 0)
+    ok = rng.random() > 0.3
+    if not ok:
+        rng.choice(list(nodes(value)))["n"] = "bad"
+    field = {"Tree": "kids", "Node": "next", "Dir": "sub", "Knot": "k"}.get(name)
+    member, narrowed = name, name
+    if name == "Ex":
+        narrowed = "Add" if value["t"] == "add" else "Lit"
+        field = "l" if value["t"] == "add" else None
+    if name == "Knot":
+        narrowed = "P" if value["t"] == "p" else "Q"
+        field = "k" if value["t"] == "p" else None
+    if rng.random() < 0.5:
+        member = narrowed
+    ftype = {"Tree": "Tree[]", "Node": "Node | Null", "Dir": "{ String: Dir }", "Ex": "Ex", "Knot": "Knot | Null"}[name]
+    lines, out = [], []
+    after = copy.deepcopy(value)
+    if field and member != "Ex" and member != "Knot" and rng.random() < 0.6:
+        lines += ["val r: %s = u[\"%s\"]" % (ftype, field), "print(toString(r))"]
+        out.append(show(value[field]))
+    if rng.random() < 0.4:
+        lines += ["val w: %s = u" % member, "print(toString(w))"]
+        out.append(show(value))
+        target = "w"
+    else:
+        target = "u"
+    write = rng.choice(["n", "n", "field", "none"]) if member not in ("Ex", "Knot") else "none"
+    if write == "n":
+        after["n"] = 77
+        lines.append('%s["n"] = 77' % target)
+    elif write == "field" and field:
+        after[field] = recursive_value(rng, name, 3)
+        if name in ("Tree", "Dir"):
+            after[field] = after[field][field]
+        lines.append("%s[\"%s\"] = %s" % (target, field, lin(after[field])))
+    lines.append("print(toString(u))")
+    out.append(show(after))
+    form = rng.choice(["if", "match", "not"])
+    body = "\n".join("    " + l for l in lines)
+    if form == "if":
+        code = "  if u is %s then\n%s\n  else print(\"no\")\n" % (member, body)
+    elif form == "not":
+        code = "  if !(u is %s) then print(\"no\")\n  else\n%s\n" % (member, body)
+    else:
+        code = "  match u\n    is %s =>\n%s\n    else => print(\"no\")\n" % (
+            member, "\n".join("      " + l for l in lines))
+    text = "%s%sval source: %s = %s\nval f = (u: AnyVal): Null =>\n%s  return null\n" % (
+        IMPORTS, RECURSIVE_ANY[name], "AnyVal" if not ok else name, lin(value), code)
+    # The write shows through the name the value was declared under.
+    text += "f(source)\nprint(toString(source))\n"
+    shown = out if ok else ["no"]
+    # A tagged sum becomes a copy as an AnyVal. Remove #1218 from KNOWN_OPEN to check these writes.
+    copied = ok and name in ("Ex", "Knot") and after != value
+    return {"code": text, "expect": [(shown + [show(after if ok else value)], False)],
+            "known": lambda keep: ["#1218"] if copied else []}
+
+
 def element_type(v):
     if isinstance(v, list) and v:
         for ty, holds in (("Int32", integer), ("String", lambda i: isinstance(i, str)), ("Boolean", lambda i: i is True or i is False)):
@@ -686,6 +785,8 @@ def any_case(rng):
     ok = conforms(v, t)
     if rng.random() < 0.1:
         return proven_case(rng)
+    if rng.random() < 0.15:
+        return recursive_case(rng)
     sink = rng.choice(["is", "isGeneric", "isGeneric", "pass", "pass", "convert", "order", "order", "library", "library"])
     body = lambda name: "\n".join("  " + line for line in use(t, name))
     d = lin(DEFAULTS[t]) if t != "Rn" else "null"
@@ -2004,8 +2105,12 @@ class Types:
         if kind == "rec":
             return {f: self.value(x, depth) for f, x in self.fields[t[1]]}
         if kind == "list":
+            if t[1][0] == "ref" and depth > 1:
+                return []
             return [self.value(t[1], depth) for _ in range(rng.randint(1, 2))]
         if kind == "map":
+            if t[1][0] == "ref" and depth > 1:
+                return {}
             return {"k": self.value(t[1], depth)}
         if kind == "tup":
             return [self.value(x, depth) for x in t[1]]
@@ -2044,8 +2149,8 @@ class Types:
                 members[i] = self.mutate(members[i], depth + 1)
                 return proof_union(members)
         if kind == "ref":
-            options = self.refs[t[1]][1]
-            if rng.random() < 0.6:
+            options = self.refs[t[1]][1] if self.refs[t[1]][0] == "union" else []
+            if options and rng.random() < 0.6:
                 return self.mutate(proof_union(options), depth + 1) if rng.random() < 0.5 else rng.choice(options)
         if kind == "str" and rng.random() < 0.6:
             return ("lit", rng.choice("ab"))
@@ -2059,9 +2164,17 @@ def map_all(f, a, b):
 def proof_case(rng):
     types = Types(rng)
     types.refs = {}
-    shape = rng.choice(["tagged", "tagged", "untagged", "recursive"])
+    shape = rng.choice(["tagged", "tagged", "untagged", "recursive", "selfrec"])
     members = []
-    if shape == "recursive":
+    if shape == "selfrec":
+        me = ("ref", "S")
+        link = rng.choice([("list", me), proof_union([me, ("null",)]), ("map", me),
+                           proof_union([("list", me), ("int",)]), proof_union([me, ("str",), ("null",)])])
+        types.fields["S"] = (("t", ("lit", "s")), ("f", types.scalar()), ("k", link))
+        types.refs["S"] = ("rec", "S")
+        members = [("rec", "S"), rng.choice([types.record([("t", ("lit", "q"))]), ("null",),
+                                             types.record([("t", ("lit", "q")), ("f", types.any(1))])])]
+    elif shape == "recursive":
         tail = proof_union([("ref", "U"), ("null",)])
         p = types.record([("t", ("lit", "p")), ("k", tail)])
         q = types.record([("t", ("lit", "q")), ("z", rng.choice([("int",), ("str",), types.any(1)]))])
@@ -2149,7 +2262,9 @@ def proof_case(rng):
 
     def paths(t, v, expr, steps):
         kind = t[0]
-        if kind == "rec":
+        if kind == "ref" and types.refs[t[1]][0] == "rec" and len(steps) < 3 and isinstance(v, dict):
+            yield from paths(types.refs[t[1]], v, expr, steps)
+        elif kind == "rec":
             for f, x in types.fields[t[1]]:
                 yield from paths(x, v.get(f) if isinstance(v, dict) else None, '%s["%s"]' % (expr, f), steps + (f,))
         elif kind == "list" and len(steps) < 3:
@@ -2221,6 +2336,30 @@ def proof_case(rng):
                         lines.append("print(toString(%s))" % leaf)
                         output.append(show(v))
             probes[key] = {"arm": i, "lines": lines, "out": output, "claim": claim, "sound": conforming}
+        if a is not None and types.conforms(value, a):
+            for n, (t, v, expr, steps) in enumerate(paths(a, value, subject, ())):
+                if n == 4 or not steps:
+                    break
+                leaf = "r%d_%d" % (i, n)
+                printed = str(len(v)) if t == ("str",) else str(v + 1) if t == ("int",) else show(v)
+                using = {"str": "length(%s)", "int": "%s + 1"}.get(t[0], "%s") % leaf
+                probes[leaf] = {"arm": i, "claim": a, "sound": True, "out": [printed],
+                                "lines": ["val %s: %s = %s" % (leaf, types.text(t), expr),
+                                          "print(toString(%s))" % using]}
+            targets = [p for p in paths(a, value, subject, ()) if p[3]]
+            if targets:
+                t, v, expr, steps = rng.choice(targets)
+                new = types.value(t, 1)
+                after = copy.deepcopy(value)
+                node = after
+                for step in steps[:-1]:
+                    node = node[step]
+                node[steps[-1]] = new
+                stored = storage_at(steps)
+                probes["d%d" % i] = {"arm": i, "claim": a, "sound": True, "out": [],
+                                     "write": (show(after), stored is not None and types.conforms(new, stored), True,
+                                               show(value)),
+                                     "lines": ["%s = %s" % (expr, lin(new)), "print(toString(%s))" % subject]}
         # One write through a claimed name, then the original.
         options = [c for c in claimed if types.conforms(value, c)]
         rng.shuffle(options)
@@ -2325,12 +2464,650 @@ def proof_case(rng):
         text = PROOF_IMPORTS + "\n".join(decls) + "\n" + start + "\n" + run + "\n"
         return text, outcomes, unsound
 
-    return {"probe": order, "build": build, "form": form}
+    return {"probe": order, "build": build, "form": form, "taken": lambda key: probes[key]["arm"] == taken_arm()}
+
+
+# ---------------------------------------------------------------- windows
+
+WINDOW_IMPORTS = """import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, reduce, for, some, every, sliding, find, findMap, flatMap, takeWhile, dropWhile, take, drop, dedup, intersperse, pairwise, zipWith, concat } from "std/iter"
+import { push, length, sum, product, chunk, findIndex, findLast, findLastIndex, slice, unique, zip, reverse, sortBy, sort, at, append, prepend, indexOf, partition, countBy, groupBy, min, max, minBy, maxBy } from "std/array"
+import { async, await } from "std/async"
+"""
+
+
+class Outside(Exception):
+    """A window index out of its range."""
+
+
+def distinct(items, key):
+    """The first item of each key, in order."""
+    seen, out = [], []
+    for x in items:
+        if key(x) not in seen:
+            seen.append(key(x))
+            out.append(x)
+    return out
+
+
+def grouped(items, key):
+    out = {}
+    for x in items:
+        out.setdefault(key(x), []).append(x)
+    return out
+
+
+def while_true(items, f):
+    out = 0
+    while out < len(items) and f(items[out]):
+        out += 1
+    return out
+
+
+def combinators(elem, pred, holds, k):
+    """name -> (expression over the window `w`, its value)."""
+    s = show
+    first = lambda w: next((x for x in w if holds(x)), None)
+    index = lambda w: next((i for i, x in enumerate(w) if holds(x)), -1)
+    last = lambda w: next((i for i in range(len(w) - 1, -1, -1) if holds(w[i])), -1)
+    table = {
+        "mapi": ('w.map((x, i) => "${i}${toString(x)}")', lambda w: ["%d%s" % (i, s(x)) for i, x in enumerate(w)]),
+        "filteri": ("w.filter((x, i) => i %% 2 == %d)" % (k % 2), lambda w: w[abs(k) % 2::2]),
+        "find": ("w.find(x => %s)" % pred, first),
+        "findIndex": ("w.findIndex(x => %s)" % pred, index),
+        "findLast": ("w.findLast(x => %s)" % pred, lambda w: None if last(w) < 0 else w[last(w)]),
+        "findLastIndex": ("w.findLastIndex(x => %s)" % pred, last),
+        "findMap": ("w.findMap(x => if %s then toString(x) else null)" % pred,
+                    lambda w: None if first(w) is None else s(first(w))),
+        "flatMap": ("w.flatMap(x => [x, x])", lambda w: [x for x in w for _ in range(2)]),
+        "takeWhile": ("w.takeWhile(x => %s)" % pred, lambda w: w[:while_true(w, holds)]),
+        "dropWhile": ("w.dropWhile(x => %s)" % pred, lambda w: w[while_true(w, holds):]),
+        "take": ("w.take(%d)" % abs(k), lambda w: w[:abs(k)]),
+        "drop": ("w.drop(%d)" % abs(k), lambda w: w[abs(k):]),
+        "slice": ("w.slice(%d)" % min(abs(k), 1), lambda w: w[min(abs(k), 1):]),
+        "dedup": ("w.dedup()", lambda w: [x for i, x in enumerate(w) if i == 0 or w[i - 1] != x]),
+        "unique": ("w.unique()", lambda w: distinct(w, lambda x: x)),
+        "intersperse": ("w.intersperse(w[0])", lambda w: [y for i, x in enumerate(w) for y in ([w[0], x] if i else [x])]),
+        "pairwise": ("w.pairwise()", lambda w: [[a, b] for a, b in zip(w, w[1:])]),
+        "sliding": ("w.sliding(2)", lambda w: [w[i:i + 2] for i in range(len(w) - 1)]),
+        "chunk": ("w.chunk(2)", lambda w: [w[i:i + 2] for i in range(0, len(w), 2)]),
+        "chunkMap": ("w.chunk(2).map(c => length(c))", lambda w: [len(w[i:i + 2]) for i in range(0, len(w), 2)]),
+        "slidingMap": ("w.sliding(2).map(c => toString(c))", lambda w: [s(w[i:i + 2]) for i in range(len(w) - 1)]),
+        "mapInner": ('w.map(x => w.map(y => "${toString(x)}${toString(y)}"))',
+                     lambda w: [[s(x) + s(y) for y in w] for x in w]),
+        "zip": ("w.zip(w.reverse())", lambda w: [[a, b] for a, b in zip(w, w[::-1])]),
+        "zipWith": ('w.zipWith(w.drop(1), (a, b) => "${toString(a)}${toString(b)}")',
+                    lambda w: [s(a) + s(b) for a, b in zip(w, w[1:])]),
+        "concat": ("w.concat(w)", lambda w: w + w),
+        "reverse": ("w.reverse()", lambda w: w[::-1]),
+        "sortBy": ("w.sortBy(x => toString(x))", lambda w: sorted(w, key=s)),
+        "at": ("w.at(%d)" % k, lambda w: w[k] if -len(w) <= k < len(w) else None),
+        "append": ("w.append(w[0])", lambda w: w + [w[0]]),
+        "prepend": ("w.prepend(w[0])", lambda w: [w[0]] + w),
+        "indexOf": ("w.indexOf(w[length(w) - 1])", lambda w: w.index(w[-1])),
+        "partition": ("w.partition(x => %s)" % pred,
+                      lambda w: [[x for x in w if holds(x)], [x for x in w if not holds(x)]]),
+        "countBy": ("w.countBy(x => toString(x))", lambda w: {key: len(v) for key, v in grouped(w, s).items()}),
+        "groupBy": ("w.groupBy(x => toString(x))", lambda w: grouped(w, s)),
+        "reducei": ('w.reduce("", (a, x, i) => "${a};${i}${toString(x)}")',
+                    lambda w: "".join(";%d%s" % (i, s(x)) for i, x in enumerate(w))),
+    }
+    if elem in ("Int32", "Int64", "Float64", "String"):
+        table["min"], table["max"] = ("w.min()", min), ("w.max()", max)
+    if elem in ("Int32", "R"):
+        field, get = ('x["n"]', lambda x: x["n"]) if elem == "R" else ("x", lambda x: x)
+        table["minBy"] = ("w.minBy(x => %s)" % field, lambda w: min(w, key=get))
+        table["maxBy"] = ("w.maxBy(x => %s)" % field, lambda w: max(w, key=get))
+    if elem == "Int32":
+        table["sort"] = ("w.sort((a, b) => a - b)", sorted)
+    return table
+
+
+def window_case(rng):
+    elem = rng.choice(["Int32", "Int64", "String", "Float64", "R", "Int32 | String"])
+    dynamic = elem in ("Int32", "R") and rng.random() < 0.3
+    fresh_value = {
+        "Int32": lambda: rng.randint(1, 9), "Int64": lambda: rng.randint(1, 9),
+        "String": lambda: rng.choice(["a", "bb", "ccc", "d"]),
+        "Float64": lambda: rng.choice([0.5, 1.0, 1.5, 2.0]),
+        "R": lambda: {"n": rng.randint(1, 9), "s": rng.choice("xy")},
+        "Int32 | String": lambda: rng.choice([1, 2, "a", "bb"]),
+    }[elem]
+    suffix = {"Int64": "i64"}.get(elem, "")
+
+    def literal(v):
+        return lin(v) + suffix
+
+    source = [fresh_value() for _ in range(rng.choice([0, 1, 2, 3, 4, 5, 7]))]
+    length_ = len(source)
+    size = rng.choice([-2, 0, 1, 2, 2, 3, 3, length_, length_ + 1, 2147483647])
+    how = rng.choice(["chunk", "sliding"])
+
+    def windows(xs):
+        width = max(1, size)
+        if how == "chunk":
+            return [xs[i:i + width] for i in range(0, len(xs), width)]
+        return [xs[i:i + width] for i in range(len(xs) - width + 1)]
+
+    text_of = show
+    pred, holds = {
+        "Int32": ("x % 2 == 0", lambda x: x % 2 == 0), "Int64": ("x % 2i64 == 0i64", lambda x: x % 2 == 0),
+        "String": ('x != "a"', lambda x: x != "a"), "Float64": ("x > 1.0", lambda x: x > 1.0),
+        "R": ('x["n"] % 2 == 0', lambda x: x["n"] % 2 == 0),
+        "Int32 | String": ('toString(x) != "1"', lambda x: text_of(x) != "1"),
+    }[elem]
+
+    def concat(w):
+        return "".join(";" + text_of(x) for x in w)
+
+    def at(w, k):
+        if not 0 <= k < len(w):
+            raise Outside()
+        return w[k]
+
+    def body():
+        """(statements, result expression, its value for a window)"""
+        k = rng.choice([-1, 0, 0, 0, 1, 1, 2, 3])
+        choices = ["index", "length", "reduce", "some", "every", "map", "filter", "window", "captured", "written", "for"]
+        if elem in ("Int32", "Int64", "Float64"):
+            choices += ["sum", "product", "sum"]
+        table = combinators(elem, pred, holds, k)
+        kind = rng.choice(choices + sorted(table))
+        if kind in table and (kind not in choices or rng.random() < 0.5):
+            expression, value = table[kind]
+            return [], expression, value
+        if kind == "index":
+            return ["val k: Int32 = %d" % k], "w[k]", lambda w: at(w, k)
+        if kind == "length":
+            return [], "length(w)", len
+        if kind == "reduce":
+            return [], 'w.reduce("", (a, x) => "${a};${toString(x)}")', concat
+        if kind in ("some", "every"):
+            f = any if kind == "some" else all
+            return [], "w.%s(x => %s)" % (kind, pred), lambda w: f(holds(x) for x in w)
+        if kind == "map":
+            return [], "w.map(x => toString(x))", lambda w: [text_of(x) for x in w]
+        if kind == "filter":
+            return [], "w.filter(x => %s)" % pred, lambda w: [x for x in w if holds(x)]
+        if kind == "window":
+            return [], "w", list
+        if kind == "captured":
+            return ["val k: Int32 = %d" % k, "val g = () => w[k]"], "g()", lambda w: at(w, k)
+        if kind == "written":
+            new = fresh_value()
+
+            def written(w):
+                at(w, k)
+                return w[:k] + [new] + w[k + 1:]
+            return ["val k: Int32 = %d" % k, "w[k] = %s" % literal(new)], "w", written
+        if kind == "for":
+            return ['var c = ""', 'w.for(x => c = "${c};${toString(x)}")'], "c", concat
+        if kind == "sum":
+            zero = 0.0 if elem == "Float64" else 0
+            return [], "sum(w)", lambda w: sum(w, zero)
+
+        def times(w):
+            total = 1.0 if elem == "Float64" else 1
+            for x in w:
+                total *= x
+            return total
+        return [], "product(w)", times
+
+    statements, result, value = body()
+    step = rng.choice(["map", "map", "for", "for", "reduce", "some", "every", "async"])
+    effect = rng.choice(["", "", "", "log", "reassign"]) if step == "for" else ""
+    bool_body = step in ("some", "every")
+    if bool_body:
+        threshold = rng.randint(0, 3)
+        result, value = 'length("${toString(%s)}") > %d' % (result, threshold), \
+            (lambda inner, t: lambda w: len(show(inner(w))) > t)(value, threshold)
+
+    def callback(params, extra, last):
+        lines = extra + statements
+        if not lines:
+            return "%s => %s" % (params, last)
+        return "%s =>\n%s\n    return %s\n  " % (params, "\n".join("    " + l for l in lines), last)
+
+    def run(receiver):
+        if step in ("map", "async"):
+            return "print(toString(%s.map(%s)))" % (receiver, callback("w", [], result))
+        if step == "for":
+            before = {"": [], "log": ["push(log, length(w))"], "reassign": ["xs = []"]}[effect]
+            lines = before + statements + ["print(toString(%s))" % result, "return null"]
+            return "%s.for(w =>\n%s\n  )" % (receiver, "\n".join("    " + l for l in lines))
+        if step == "reduce":
+            return 'print(%s.reduce("", %s))' % (receiver, callback("(z, w)", [], '"${z}|${toString(%s)}"' % result))
+        return "print(toString(%s.%s(%s)))" % (receiver, step, callback("w", [], result))
+
+    def model():
+        ws, out = windows(source), []
+        try:
+            if step in ("map", "async"):
+                out.append(show([value(w) for w in ws]))
+            elif step == "for":
+                for w in ws:
+                    out.append(show(value(w)))
+            elif step == "reduce":
+                acc = ""
+                for w in ws:
+                    acc += "|" + show(value(w))
+                out.append(acc)
+            else:
+                out.append(show((any if step == "some" else all)(value(w) for w in ws)))
+        except Outside:
+            return out, True
+        return out, False
+
+    out, fault = model()
+    call = "xs.%s(n)" % how
+    forms = {"place": [run(call)], "bound": ["val ws = %s" % call, run("ws")]}
+    if step == "async":
+        if effect or "var c" in "".join(statements):
+            step_form = None
+        forms = {name: ["val r = await(async(() =>\n%s\n  return %s\n))" % (
+            "\n".join("  " + l for l in ([] if name == "place" else ["val ws = %s" % call])),
+            "%s.map(%s)" % (call if name == "place" else "ws", callback("w", [], result))),
+            'print(if r is Error then "error" else toString(r))'] for name in forms}
+        if fault:
+            out, fault = ["error"], False
+    if fault:
+        order = [rng.choice(["place", "place", "bound"])]
+    else:
+        order = ["place", "bound"]
+        rng.shuffle(order)
+    lines, expect = [], []
+    for index, name in enumerate(order):
+        declare = "var" if effect == "reassign" else "val"
+        inner = []
+        if dynamic:
+            inner += ["val raw: AnyVal = [%s]" % ", ".join(literal(v) for v in source), "%s xs: %s[] = raw" % (declare, elem)]
+        else:
+            inner += ["%s xs: (%s)[] = [%s]" % (declare, elem, ", ".join(literal(v) for v in source))]
+        inner += ["val log: Int32[] = []", "val n: Int32 = %d" % size] + forms[name]
+        expected = list(out)
+        if effect == "log":
+            inner.append("print(toString(log))")
+            if not fault:
+                expected.append(show([len(w) for w in windows(source)]))
+        elif effect == "reassign":
+            inner.append("print(toString(length(xs)))")
+            if not fault:
+                expected.append(str(0 if windows(source) else len(source)))
+        expect += expected
+        flat = "\n".join("  " + l for line in inner for l in line.split("\n"))
+        lines.append("val run%d = (): Null =>\n%s\n  return null\nrun%d()" % (index, flat, index))
+    decls = 'type R = { "n": Int32, "s": String }\n'
+    return {"code": WINDOW_IMPORTS + decls + "\n".join(lines) + "\n", "expect": [(expect, fault)], "faults_ok": True}
+
+
+# ---------------------------------------------------------------- fields
+
+FIELD_IMPORTS = """import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, filter, reduce, find, some } from "std/iter"
+import { push, set, length, sortBy, reverse } from "std/array"
+import { async, await } from "std/async"
+"""
+
+FIELD_DECLS = """type N = { "n": Int32 }
+type C = { "t": "c", "n": Int32 }
+type Q = { "t": "q", "s": String }
+"""
+
+
+def field_kind(rng):
+    """(type of the field, a new value for it, whether writing its record copies it)."""
+    text = lambda: rng.choice(["a", "bb", "a longer string that lives on the heap %d" % rng.randint(0, 9)])
+    num = lambda: rng.randint(0, 99)
+    ints = lambda: [num() for _ in range(rng.randint(0, 3))]
+    node = lambda: {"n": num()}
+    table = lambda: {k: num() for k in "kj"[:rng.randint(1, 2)]}
+    tagged = lambda: {"t": "c", "n": num()} if rng.random() < 0.5 else {"t": "q", "s": text()}
+    pick = lambda *makers: lambda: rng.choice(makers)()
+    null = lambda: None
+    return rng.choice([
+        ("Int32 | String", pick(num, text), False),
+        ("Float64 | Null", pick(lambda: rng.choice([0.5, 1.5, 2.0]), null), False),
+        ("Boolean | String | Null", pick(lambda: rng.random() < 0.5, text, null), False),
+        ("Int32[] | Null", pick(ints, ints, null), False),
+        ("String[] | Int32", pick(lambda: [text() for _ in range(rng.randint(0, 2))], num), False),
+        ("N | Null", pick(node, node, null), False),
+        ("N | String", pick(node, text), False),
+        ("{ String: Int32 } | Null", pick(table, table, null), False),
+        ("C | Q", tagged, True),
+        ("C | Q | Null", pick(tagged, tagged, null), True),
+        ("(Int32 | String)[] | N | Null", pick(lambda: [rng.choice([num(), text()]) for _ in range(rng.randint(0, 3))],
+                                               node, null), False),
+        ("Int32[][] | String", pick(lambda: [ints() for _ in range(rng.randint(1, 2))], text), False),
+    ])
+
+
+class Fault(Exception):
+    pass
+
+
+class FieldOp:
+    def __init__(self, lines, run, known=None):
+        self.lines, self.run, self.known = lines, run, known
+
+
+def field_ops(rng, ftype, new, copies, size, reassignable):
+    ops = []
+    fresh = [0]
+
+    def name(prefix):
+        fresh[0] += 1
+        return "%s%d" % (prefix, fresh[0])
+
+    def stored(v):
+        return copy.deepcopy(v)
+
+    def record(env, rid, v):
+        return {"id": rid, "f": stored(v)}
+
+    def keep(env, label, value):
+        env["kept"].append((label, value))
+
+    def overwrite(i):
+        """Code that replaces what element `i` holds, or the element, and its effect."""
+        v = new()
+        how = rng.choice(["field", "alias", "element", "set", "other", "reverse", "none"] +
+                         (["list"] if reassignable else []))
+        a = name("al")
+        if how == "field":
+            return ['rs[%d]["f"] = %s' % (i, lin(v))], lambda env: env["rs"][i].__setitem__("f", stored(v))
+        if how == "alias":
+            return (['val %s = rs[%d]' % (a, i), '%s["f"] = %s' % (a, lin(v))],
+                    lambda env: env["rs"][i].__setitem__("f", stored(v)))
+        if how == "element":
+            return ['rs[%d] = { "id": %d, "f": %s }' % (i, i + 10, lin(v))], \
+                lambda env: env["rs"].__setitem__(i, record(env, i + 10, v))
+        if how == "set":
+            return ['set(rs, %d, { "id": %d, "f": %s })' % (i, i + 10, lin(v))], \
+                lambda env: env["rs"].__setitem__(i, record(env, i + 10, v))
+        if how == "other":
+            return ['val %s: R[] = rs' % a, '%s[%d] = { "id": %d, "f": %s }' % (a, i, i + 20, lin(v))], \
+                lambda env: env["rs"].__setitem__(i, record(env, i + 20, v))
+        if how == "list":
+            return ['rs = [{ "id": 90, "f": %s }, { "id": 91, "f": %s }, { "id": 92, "f": %s }, { "id": 93, "f": %s }, { "id": 94, "f": %s }]'
+                    % ((lin(v),) * 5)], lambda env: env.__setitem__("rs", [record(env, 90 + k, v) for k in range(5)])
+        if how == "reverse":
+            return ['val %s = reverse(rs)' % a, 'rs[%d]["f"] = %s' % (i, lin(v)), 'print(toString(%s[0]["f"]))' % a], \
+                lambda env: (env["rs"].__setitem__(i, env["rs"][i]), mutate_reverse(env, i, v))
+        return [], lambda env: None
+
+    def mutate_reverse(env, i, v):
+        first = env["rs"][-1]
+        env["rs"][i]["f"] = stored(v)
+        env["out"].append(show(first["f"]))
+
+    for _ in range(rng.randint(2, 5)):
+        i = rng.randrange(size)
+        how = rng.choice(["val", "var", "push", "return", "capture", "pass", "for", "map", "filter", "reduce", "find",
+                          "some", "sortBy", "during", "during", "during", "inside"])
+        k = name("k")
+        write, apply = overwrite(i)
+        if how in ("val", "var"):
+            lines = ['%s %s = rs[%d]["f"]' % (how, k, i)] + write
+            run = lambda env, i=i, k=k, apply=apply: (keep(env, k, env["rs"][i]["f"]), apply(env))
+        elif how == "push":
+            lines = ['val %s: (%s)[] = []' % (k, ftype), 'push(%s, rs[%d]["f"])' % (k, i)] + write
+            run = lambda env, i=i, k=k, apply=apply: (keep(env, k, [env["rs"][i]["f"]]), apply(env))
+        elif how == "return":
+            g = name("g")
+            lines = ['val %s = (): %s => rs[%d]["f"]' % (g, ftype, i), 'val %s = %s()' % (k, g)] + write
+            run = lambda env, i=i, k=k, apply=apply: (keep(env, k, env["rs"][i]["f"]), apply(env))
+        elif how == "capture":
+            g = name("g")
+            lines = ['val %s = rs[%d]["f"]' % (g, i), 'val c%s = () => %s' % (k, g)] + write + ['val %s = c%s()' % (k, k)]
+            run = lambda env, i=i, k=k, apply=apply: (keep(env, k, env["rs"][i]["f"]), apply(env))
+        elif how == "pass":
+            g = name("g")
+            body = "\n".join("  " + l for l in write + ["return v"])
+            lines = ['val %s = (v: %s): %s =>\n%s' % (g, ftype, ftype, body), 'val %s = %s(rs[%d]["f"])' % (k, g, i)]
+            run = lambda env, i=i, k=k, apply=apply: (keep(env, k, env["rs"][i]["f"]), apply(env))
+        elif how == "for":
+            lines = ['val %s: (%s)[] = []' % (k, ftype), 'rs.for(x => push(%s, x["f"]))' % k] + write
+            run = lambda env, k=k, apply=apply: (keep(env, k, [r["f"] for r in env["rs"]]), apply(env))
+        elif how == "map":
+            lines = ['val %s = rs.map(x => x["f"])' % k] + write
+            run = lambda env, k=k, apply=apply: (keep(env, k, [r["f"] for r in env["rs"]]), apply(env))
+        elif how == "filter":
+            limit = rng.randrange(size)
+            lines = ['val %s = rs.filter(x => x["id"] > %d).map(x => x["f"])' % (k, limit)] + write
+            run = lambda env, k=k, apply=apply, limit=limit: (
+                keep(env, k, [r["f"] for r in env["rs"] if r["id"] > limit]), apply(env))
+        elif how == "reduce":
+            init = new()
+            lines = ['val i%s: %s = %s' % (k, ftype, lin(init)), 'val %s = rs.reduce(i%s, (a, x) => x["f"])' % (k, k)] + write
+            run = lambda env, k=k, apply=apply, init=init: (
+                keep(env, k, env["rs"][-1]["f"] if env["rs"] else init), apply(env))
+        elif how == "find":
+            lines = ['val h%s = rs.find(x => x["id"] == %d)' % (k, i),
+                     'var %s: %s = %s' % (k, ftype, lin(new())), 'if h%s != null then %s = h%s["f"]' % (k, k, k)] + write
+            default = lines[1].split(" = ", 1)[1]
+
+            def run(env, i=i, k=k, apply=apply, default=default):
+                found = [r for r in env["rs"] if r["id"] == i]
+                value = found[0]["f"] if found else parsed(default)
+                keep(env, k, value)
+                apply(env)
+        elif how == "some":
+            lines = ['val %s: (%s)[] = []' % (k, ftype),
+                     'print(toString(rs.some(x =>\n  val v = x["f"]\n  push(%s, v)\n  return x["id"] == %d\n)))' % (k, i)] + write
+
+            def run(env, i=i, k=k, apply=apply):
+                seen, hit = [], False
+                for r in env["rs"]:
+                    seen.append(r["f"])
+                    if r["id"] == i:
+                        hit = True
+                        break
+                env["out"].append(show(hit))
+                keep(env, k, seen)
+                apply(env)
+        elif how == "sortBy":
+            lines = ['val s%s = rs.sortBy(x => 0 - x["id"])' % k, 'val %s = s%s[0]["f"]' % (k, k)] + write + \
+                ['print(toString(s%s[0]["f"]))' % k]
+
+            def run(env, k=k, apply=apply):
+                top = sorted(env["rs"], key=lambda r: -r["id"])[0]
+                keep(env, k, top["f"])
+                apply(env)
+                env["out"].append(show(top["f"]))
+        elif how == "during":
+            # The element is overwritten while the value read from it is still in hand.
+            v = new()
+            walk = rng.choice(["for", "map", "plain"])
+            target = rng.choice(['x["f"] = %s' % lin(v), 'rs[0]["f"] = %s' % lin(v)] +
+                                (['rs = []'] if reassignable and walk != "plain" else []))
+            body = ['val v = x["f"]', target, 'print(toString(v))']
+            if walk == "for":
+                lines = ['rs.for(x =>\n%s\n  return null\n)' % "\n".join("  " + l for l in body)]
+            elif walk == "map":
+                lines = ['val %s = rs.map(x =>\n%s\n  return v\n)' % (k, "\n".join("  " + l for l in body))]
+            else:
+                lines = ['range(0, length(rs)).for(j =>\n  val x = rs[j]\n%s\n  return null\n)' % "\n".join("  " + l for l in body)]
+
+            def run(env, k=k, v=v, walk=walk, target=target):
+                walked, seen = env["rs"], []
+                for r in list(walked):
+                    old = r["f"]
+                    if target.startswith("x["):
+                        r["f"] = stored(v)
+                    elif target.startswith("rs[0]"):
+                        env["rs"][0]["f"] = stored(v)
+                    else:
+                        env["rs"] = []
+                    env["out"].append(show(old))
+                    seen.append(old)
+                if walk == "map":
+                    keep(env, k, seen)
+        else:
+            # Change what is inside the value read, which every holder of it sees.
+            kind = "list" if "[]" in ftype else "record" if ftype.startswith("N") else "map" if ftype.startswith("{") else None
+            if kind is None or copies or ftype.startswith("Int32[][]") and rng.random() < 0.5:
+                continue
+            test, change = {
+                "record": ("N", '%s["n"] = 77'), "map": ("{ String: Int32 }", '%s["k"] = 77'),
+                "list": (ftype.rsplit(" | ", 2 if ftype.endswith("N | Null") else 1)[0], "push(%s, %s)"),
+            }[kind]
+            if kind == "list":
+                item = "[7]" if test == "Int32[][]" else '"z"' if test.startswith("String") else "7"
+                change = "push(%%s, %s)" % item
+            lines = ['val %s = rs[%d]["f"]' % (k, i), 'if %s is %s then %s' % (k, test, change % k)] + write
+
+            def run(env, i=i, k=k, apply=apply, kind=kind, test=test):
+                value = env["rs"][i]["f"]
+                if kind == "record" and isinstance(value, dict):
+                    value["n"] = 77
+                elif kind == "map" and isinstance(value, dict):
+                    value["k"] = 77
+                elif kind == "list" and isinstance(value, list):
+                    value.append([7] if test == "Int32[][]" else "z" if test.startswith("String") else 7)
+                keep(env, k, value)
+                apply(env)
+        ops.append(FieldOp(lines, run))
+    return ops
+
+
+def parsed(text):
+    return json.loads(text)
+
+
+def bool_ops(rng, size):
+    """Stores into a Boolean[] reached by every kind of name."""
+    ops = []
+    for n in range(rng.randint(2, 6)):
+        wrong = False
+        holder = rng.choice(["plain", "alias", "any", "nullable", "nested", "field", "worker", "loop", "walk"])
+        i = rng.choice([0, 1, size - 1, size - 1, -1, -2, size, size + 3]) if rng.random() < 0.35 else rng.randrange(size)
+        value = rng.random() < 0.5
+        h, j = "h%d" % n, "j%d" % n
+        lines = ["val %s: Int32 = %d" % (j, i)]
+
+        def store(target, i, value):
+            if not 0 <= i < len(target):
+                raise Fault()
+            target[i] = value
+
+        if holder == "plain":
+            lines += ["bs[%s] = %s" % (j, lin(value))]
+            run = lambda env, i=i, v=value: store(env["bs"], i, v)
+        elif holder == "alias":
+            lines += ["val %s: Boolean[] = bs" % h, "%s[%s] = !%s[%s]" % (h, j, h, j)]
+
+            def run(env, i=i):
+                if not 0 <= i < len(env["bs"]):
+                    raise Fault()
+                env["bs"][i] = not env["bs"][i]
+        elif holder == "any":
+            wrong = rng.random() < 0.15
+            lines += ["val %s: AnyVal = bs" % h, "%s[%s] = %s" % (h, j, "1" if wrong else lin(value))]
+
+            def run(env, i=i, v=value, wrong=wrong):
+                if wrong:
+                    raise Fault()
+                store(env["bs"], i, v)
+        elif holder == "nullable":
+            v = rng.choice([True, False, None])
+            lines += ["ns[%s] = %s" % (j, lin(v)), "print(toString(ns[0]))"]
+
+            def run(env, i=i, v=v):
+                store(env["ns"], i, v)
+                env["out"].append(show(env["ns"][0]))
+        elif holder == "nested":
+            row = rng.randrange(2)
+            lines += ["gs[%d][%s] = %s" % (row, j, lin(value))]
+            run = lambda env, i=i, v=value, row=row: store(env["gs"][row], i, v)
+        elif holder == "field":
+            lines += ['held["b"][%s] = %s' % (j, lin(value))]
+            run = lambda env, i=i, v=value: store(env["held"]["b"], i, v)
+        elif holder == "worker":
+            lines += ["val %s = await(async(() => [%s]))" % (h, ", ".join(["false"] * size)),
+                      "if %s is Boolean[] then\n  %s[%s] = %s\n  print(toString(%s))" % (h, h, j, lin(value), h)]
+
+            def run(env, i=i, v=value):
+                local = [False] * size
+                store(local, i, v)
+                env["out"].append(show(local))
+        elif holder == "loop":
+            stop = rng.choice([size, size, size - 1, size + 1])
+            lines += ["range(0, %d).for(x => bs[x] = x %% 2 == %d)" % (stop, n % 2)]
+
+            def run(env, stop=stop, n=n):
+                for x in range(stop):
+                    store(env["bs"], x, x % 2 == n % 2)
+        else:
+            lines += ["bs.for((x, at) => bs[at] = !x)"]
+            run = lambda env: env["bs"].__setitem__(slice(None), [not x for x in env["bs"]])
+        lines.append("print(toString(bs))")
+
+        def full(env, run=run):
+            run(env)
+            env["out"].append(show(env["bs"]))
+        ops.append(FieldOp(lines, full, "#1249" if holder == "any" and wrong else None))
+    return ops
+
+
+def field_case(rng):
+    scoped = rng.random() < 0.6
+    if rng.random() < 0.25:
+        size = rng.randint(2, 5)
+        bits = [rng.random() < 0.5 for _ in range(size)]
+        ops = bool_ops(rng, size)
+        header = ["val bs: Boolean[] = %s" % lin(bits), "val ns: (Boolean | Null)[] = %s" % lin(bits),
+                  "val gs: Boolean[][] = [bs, %s]" % lin(bits),
+                  'val held: { "b": Boolean[] } = { "b": bs }']
+
+        def start():
+            bs = list(bits)
+            return {"bs": bs, "ns": list(bits), "gs": [bs, list(bits)], "held": {"b": bs}, "kept": [], "out": []}
+        finals = ["ns", "gs"]
+        decls = ""
+    else:
+        ftype, new, copies = field_kind(rng)
+        size = rng.randint(2, 5)
+        reassignable = rng.random() < 0.5
+        values = [new() for _ in range(size)]
+        ops = field_ops(rng, ftype, new, copies, size, reassignable)
+        header = ["%s rs: R[] = [%s]" % ("var" if reassignable else "val",
+                                         ", ".join('{ "id": %d, "f": %s }' % (i, lin(v)) for i, v in enumerate(values)))]
+
+        def start():
+            return {"rs": [{"id": i, "f": copy.deepcopy(v)} for i, v in enumerate(values)], "kept": [], "out": []}
+        finals = ["rs"]
+        decls = 'type R = { "id": Int32, "f": %s }\n' % ftype
+
+    def build(keep):
+        env, lines, fault = start(), list(header), False
+        for i in keep:
+            lines += ops[i].lines
+        try:
+            for i in keep:
+                ops[i].run(env)
+            for label, value in env["kept"]:
+                env["out"].append(show(value))
+            for label in finals:
+                env["out"].append(show(env[label]))
+        except Fault:
+            fault = True
+        labels = [label for label, _ in env["kept"]] if not fault else []
+        lines += ["print(toString(%s))" % label for label in labels + finals]
+        if scoped:
+            body = "\n".join("  " + l for line in lines for l in line.split("\n"))
+            lines = ["val main = (): Null =>\n%s\n  return null" % body, "main()"]
+        return FIELD_IMPORTS + FIELD_DECLS + decls + "\n".join(lines) + "\n", [(env["out"], fault)]
+
+    return {"ops": ops, "build": build, "files": {}, "faults_ok": True,
+            "known": lambda keep: sorted({ops[i].known for i in keep if ops[i].known})}
 
 
 # Open issues a program can reach. Programs that reach one are not run; they are counted by issue.
 KNOWN_OPEN = {
-    "#1218": "a discriminated union widened to a larger union and back is copied",
+    "#1249": "a value that is no Boolean is stored into a Boolean[] through AnyVal",
+    "#1218": "a discriminated union widened to a larger union or to AnyVal is copied",
 }
 
 WRITE_TYPES = {
@@ -2687,7 +3464,7 @@ def writes_case(rng):
 
 # ---------------------------------------------------------------- running
 
-FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case}
+FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case, "windows": window_case, "fields": field_case}
 
 
 def render(case, keep):
@@ -2729,6 +3506,12 @@ def render(case, keep):
     return case["header"] + text + "\n", [(out, False)]
 
 
+def broke(returncode, log):
+    """Whether a failed build is the compiler's fault: a type error never says any of these."""
+    return returncode < 0 or any(sign in log for sign in (
+        "panicked", "LLVM", "Build failed", "internal component", "compiler bug", "undefined symbol", "undefined reference"))
+
+
 class Runner:
     def __init__(self, args):
         self.args = args
@@ -2757,6 +3540,27 @@ class Runner:
         errors = [block for block in re.split(r"(?m)^(?=\S*Error|\S*Warning|Advice)", log) if "Error" in block[:40]]
         return ({int(n) for block in errors for n in re.findall(r"a\.lin:(\d+):", block)} if found.returncode else set()), log
 
+    def compiles(self, text, tag, files=None):
+        """The log of a build the compiler broke on, optimised or not; a refusal is no failure."""
+        work = os.path.join(self.args.out, "work", tag)
+        os.makedirs(work, exist_ok=True)
+        try:
+            for name, content in (files or {"a.lin": text}).items():
+                with open(os.path.join(work, name), "w") as f:
+                    f.write(content)
+            for extra in ({}, {"LIN_NO_OPT": "1"}):
+                built = subprocess.run([self.args.lin, "build", os.path.join(work, "a.lin"), "-o",
+                                        os.path.join(work, "a.bin")], env=dict(self.env, **extra),
+                                       capture_output=True, text=True, errors="replace", timeout=180, cwd=work)
+                log = built.stdout + built.stderr
+                if built.returncode != 0 and broke(built.returncode, log):
+                    return log[-800:]
+            return ""
+        except subprocess.TimeoutExpired:
+            return "build timeout"
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
     def check(self, text, expect, tag, as_json=False, files=None, faults_ok=False):
         work = os.path.join(self.args.out, "work", tag)
         os.makedirs(work, exist_ok=True)
@@ -2773,7 +3577,7 @@ class Runner:
                     return "build-timeout", ""
                 if build.returncode != 0:
                     log = build.stdout + build.stderr
-                    if build.returncode < 0 or "panicked" in log or "LLVM" in log:
+                    if broke(build.returncode, log):
                         return "build-crash", log[-800:]
                     return "rejected", log[:800]
                 try:
@@ -2805,11 +3609,154 @@ class Runner:
             shutil.rmtree(work, ignore_errors=True)
 
 
+# ---------------------------------------------------------------- over-refusal
+
+
+def outcome(runner, text, tag, files=None):
+    """("refused", message), ("fault", message) or ("ran", lines) for one optimised build."""
+    work = os.path.join(runner.args.out, "work", tag)
+    os.makedirs(work, exist_ok=True)
+    try:
+        for name, content in (files or {"a.lin": text}).items():
+            with open(os.path.join(work, name), "w") as f:
+                f.write(content)
+        out = os.path.join(work, "a.bin")
+        build = subprocess.run([runner.args.lin, "build", os.path.join(work, "a.lin"), "-o", out], env=runner.env,
+                               capture_output=True, text=True, errors="replace", timeout=180, cwd=work)
+        if build.returncode != 0:
+            log = re.sub(r"\x1b\[[0-9;]*m", "", build.stdout + build.stderr)
+            if broke(build.returncode, log):
+                return "crash", log[-800:]
+            found = re.search(r"(?m)^\S*Error.*$", log)
+            return "refused", found.group(0) if found else log[:200]
+        run = subprocess.run([out], env=runner.env, capture_output=True, text=True, errors="replace", timeout=20)
+        os.remove(out)
+        if run.returncode != 0:
+            found = re.search(r"Runtime error.*", run.stderr)
+            return "fault", found.group(0) if found else "exit %d" % run.returncode
+        return "ran", run.stdout.split("\n")[:-1]
+    except subprocess.TimeoutExpired:
+        return "timeout", ""
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def over_refusals(case, runner, refs, tag):
+    """(message, references that run it, program, parts) where a reference prints what the model expects and the
+    compiler under test refuses or faults."""
+
+    def judge(text, expect, files):
+        new = outcome(runner, text, tag, files)
+        # A compiler that breaks has failed whatever the references do.
+        if new[0] == "crash":
+            symbol = re.search(r"undefined symbol `\w+`|panicked.*", new[1])
+            return "BUILD CRASH: %s" % (symbol.group(0) if symbol else new[1][-200:]), []
+        if new[0] not in ("refused", "fault"):
+            return None
+        # Only the first outcome is what the model expects; the others are behaviour it merely tolerates.
+        good = [] if expect[0][1] else [expect[0][0]]
+        ran = []
+        for name, ref in refs:
+            got = outcome(ref, text, tag + "-" + name, files)
+            if got[0] == "ran" and got[1] in good:
+                ran.append(name)
+        return ("%s: %s" % new, ran) if ran else None
+
+    def program(text, extra):
+        return dict(extra, **{"a.lin": text}) if extra else None
+
+    if "probe" in case:
+        found = []
+        for key in case["probe"]:
+            text, expect, unsound = case["build"]([key])
+            new = judge(text, expect, None)
+            if new and new[0].startswith("BUILD CRASH"):
+                found.append((new[0], [], text, None))
+                continue
+            # Only the branch the value takes shows what a reference prints for this probe.
+            if unsound or len(expect[0][0]) < 1 or not case["taken"](key):
+                continue
+            verdict = new
+            if verdict:
+                found.append((verdict[0], verdict[1], text, None))
+        return found
+    keep = list(range(len(case.get("ops", []))))
+    try:
+        text, expect = render(case, keep)
+    except (KeyError, IndexError):
+        return []
+    extra = case.get("files")
+    files = program(text, extra) if "build" in case else extra
+    verdict = judge(text, expect, files)
+    if not verdict:
+        return []
+    if "spec" in case:
+        smaller = True
+        while smaller:
+            smaller = False
+            for spec in smaller_specs(case["spec"]):
+                try:
+                    candidate = effects_render(spec)
+                except Invalid:
+                    continue
+                again = judge(candidate["code"], candidate["expect"], candidate["files"])
+                if again and again[0] == verdict[0]:
+                    case, verdict, text, files, smaller = candidate, again, candidate["code"], candidate["files"], True
+                    break
+    elif "ops" in case:
+        position = len(keep) - 1
+        while position >= 0:
+            candidate = keep[:position] + keep[position + 1:]
+            try:
+                smaller_text, expect = render(case, candidate)
+                again = judge(smaller_text, expect, program(smaller_text, extra) if "build" in case else extra)
+                if again and again[0] == verdict[0]:
+                    keep, verdict, text = candidate, again, smaller_text
+                    files = program(text, extra) if "build" in case else extra
+            except (KeyError, IndexError):
+                pass
+            position -= 1
+    return [(verdict[0], verdict[1], text, files)]
+
+
+def over_report(args, families, runner):
+    refs = []
+    for name, path, runtime in (r.split(":") for r in args.over):
+        refs.append((name, Runner(argparse.Namespace(lin=os.path.abspath(path), runtime=os.path.abspath(runtime),
+                                                     asan=False, out=args.out))))
+
+    def one(index):
+        family = families[index % len(families)]
+        case = FAMILIES[family](random.Random("%d:%s:%d" % (args.seed, family, index)))
+        return family, index, over_refusals(case, runner, refs, str(index))
+
+    groups = {}
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        for family, index, found in pool.map(one, range(args.start, args.start + args.count)):
+            for message, ran, text, files in found:
+                if files and len(files) > 1:
+                    text = "".join("//// %s\n%s" % item for item in sorted(files.items()))
+                group = re.sub(r"`[^`]*`", "`_`", re.sub(r"\{[^{}]*\}|\{[^{}]*\}", "{..}", message))
+                group = re.sub(r"\b[NTQ]\d+\b|\b\d+\b", "_", group)[:160]
+                groups.setdefault(group, []).append((len(text), family, index, ran, message, text))
+    with open(os.path.join(args.out, "over.txt"), "w") as f:
+        for group, rows in sorted(groups.items(), key=lambda item: -len(item[1])):
+            rows.sort()
+            size, family, index, ran, message, text = rows[0]
+            f.write("=== %d x %s\nfamilies %s; run by %s\nsmallest (%s %d): %s\n%s\n" % (
+                len(rows), group, sorted({r[1] for r in rows}), sorted({n for r in rows for n in r[3]}),
+                family, index, message, text))
+    print("%d refused or faulted but run by a reference, in %d groups; see over.txt" % (
+        sum(map(len, groups.values())), len(groups)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--lin", required=True, help="compiler under test")
     parser.add_argument("--runtime", help="its liblin_runtime.a")
     parser.add_argument("--ref", help="a released compiler; failures it does not share are marked ref-ok")
+    parser.add_argument("--over", action="append", metavar="NAME:LIN:RUNTIME",
+                        help="list what this compiler refuses and that reference runs; repeatable")
     parser.add_argument("--family", choices=sorted(FAMILIES), action="append", help="default: all")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--start", type=int, default=0, help="index of the first program")
@@ -2825,6 +3772,8 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     families = args.family or sorted(FAMILIES)
     runner = Runner(args)
+    if args.over:
+        return over_report(args, families, runner)
     ref = None
     if args.ref:
         ref = Runner(argparse.Namespace(lin=os.path.abspath(args.ref), runtime=None, asan=False, out=args.out))
@@ -2863,11 +3812,17 @@ def main():
         except (KeyError, IndexError):
             return index, family, "skip", "", ""
         as_json = case.get("json", False)
-        if "known" in case and case["known"](keep):
+        if "known" in case and any(issue in KNOWN_OPEN for issue in case["known"](keep)):
+            # Not run, but it must still build.
+            files = dict(case["files"], **{"a.lin": text}) if "build" in case else case.get("files")
+            broken = runner.compiles(text, str(index), files)
+            if broken:
+                return index, family, "build-crash", broken, text
             return index, family, "skip-known-" + "-".join(case["known"](keep)), "", ""
         files = dict(case["files"], **{"a.lin": text}) if "build" in case else case.get("files")
-        kind, detail = runner.check(text, expect, str(index), as_json, files)
-        if ref and kind not in ("ok", "rejected") and ref.check(text, expect, "ref-%d" % index, as_json, files)[0] == "ok":
+        faults_ok = case.get("faults_ok", False)
+        kind, detail = runner.check(text, expect, str(index), as_json, files, faults_ok)
+        if ref and kind not in ("ok", "rejected") and ref.check(text, expect, "ref-%d" % index, as_json, files, faults_ok)[0] == "ok":
             kind += "+ref-ok"
         if files and len(files) > 1:
             text = "".join("//// %s\n%s" % item for item in sorted(files.items()))
@@ -2905,7 +3860,8 @@ def main():
             try:
                 text, expect = render(case, candidate)
                 files = dict(case["files"], **{"a.lin": text}) if "build" in case else None
-                if runner.check(text, expect, "shrink-%d" % index, files=files)[0] == kind:
+                if runner.check(text, expect, "shrink-%d" % index, files=files,
+                                faults_ok=case.get("faults_ok", False))[0] == kind:
                     keep = candidate
             except (KeyError, IndexError):
                 pass
