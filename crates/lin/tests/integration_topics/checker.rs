@@ -5716,3 +5716,176 @@ fn test_an_applied_lambda_types_its_parameters_for_arithmetic() {
     let out = run("import { print } from \"std/io\"\nprint(\"${((a, b) => a - b)(5, 3)}\")\n");
     assert_eq!(out, vec!["2"]);
 }
+
+/// Each source fails to check, saying `hint`.
+fn assert_hinted(cases: &[(&str, &str)]) {
+    for (source, hint) in cases {
+        let (ok, errors) = check_source(source);
+        assert!(!ok && errors.contains(hint), "{source}\nwanted: {hint}\n{errors}");
+    }
+}
+
+/// Each source fails to check, without `hint` anywhere.
+fn assert_not_hinted(sources: &[&str], hint: &str) {
+    for source in sources {
+        let (ok, errors) = check_source(source);
+        assert!(!ok && !errors.contains(hint), "{source}\nunwanted: {hint}\n{errors}");
+    }
+}
+
+#[test]
+fn test_hint_an_undefined_name_the_stdlib_exports() {
+    assert_hinted(&[
+        ("val x = print(1)\n", "`print` is exported by std/io: add `import { print } from \"std/io\"`"),
+        ("val xs = [1].map(x => x)\n", "`map` is exported by std/iter: add `import { map } from \"std/iter\"`"),
+        ("val f = map\n", "`map` is exported by std/iter"),
+        ("val n = [1].length()\n", "`length` is exported by std/array"),
+        (
+            "import { push } from \"std/array\"\nvar xs = [1]\nval n = xs.length()\n",
+            "add `length` to the import from \"std/array\"",
+        ),
+    ]);
+}
+
+#[test]
+fn test_no_import_hint_where_an_import_would_not_help() {
+    assert_not_hinted(
+        &["val x = nonesuch(1)\n", "val v: Int32 = contains([1], 1)\n"],
+        "exported by",
+    );
+    // A close slip for a name in scope comes before any import.
+    assert_hinted(&[("val prnt = 1\nval x = prin\n", "did you mean 'prnt'?")]);
+}
+
+#[test]
+fn test_hint_an_assignment_where_a_condition_is_expected() {
+    assert_hinted(&[
+        ("val x = 1\nval y = if x = 1 then 2 else 3\n", "use `==` to compare"),
+        ("var x = 1\nval y = if x = 1 then 2 else 3\n", "use `==` to compare"),
+        ("val x = 1\nif x = 1 then 2\n", "use `==` to compare"),
+    ]);
+    assert_not_hinted(
+        &["val x = 1\nx = 2\n", "val x = 1\nval y = if x then 2 else 3\n"],
+        "use `==`",
+    );
+}
+
+#[test]
+fn test_hint_a_type_name_from_another_language_or_misspelt() {
+    assert_hinted(&[
+        ("val x: string = \"a\"\n", "did you mean 'String'?"),
+        ("val x: str = \"a\"\n", "did you mean 'String'?"),
+        ("val x: int = 1\n", "did you mean 'Int32'?"),
+        ("val x: number = 1\n", "use 'Int32' or 'Float64'"),
+        ("val x: double = 1.0\n", "did you mean 'Float64'?"),
+        ("val x: bool = true\n", "did you mean 'Boolean'?"),
+        ("val x: any = 1\n", "did you mean 'AnyVal'?"),
+        ("type Person = { \"a\": Int32 }\nval x: Persn = { \"a\": 1 }\n", "did you mean 'Person'?"),
+        ("type Person = { \"a\": Int32 }\nval x: person = { \"a\": 1 }\n", "did you mean 'Person'?"),
+    ]);
+    assert_not_hinted(&["val x: Widget = 1\n", "val x: UInt = 1\n", "val x: Int = Tree\nval y: Qq = 1\n"], "use '");
+    assert_not_hinted(&["val x: Widget = 1\n", "val x: UInt = 1\n", "val x: Int33 = 1\n"], "did you mean");
+}
+
+#[test]
+fn test_hint_a_field_read_with_a_dot() {
+    assert_hinted(&[
+        ("val p = { \"name\": \"a\" }\nval n = p.name\n", "fields are read with p[\"name\"]"),
+        (
+            "type A = { \"n\": Int32 }\ntype B = { \"n\": String }\nval f = (v: A | B) => v.n\n",
+            "fields are read with v[\"n\"]",
+        ),
+    ]);
+    assert_not_hinted(
+        &[
+            "val p = { \"name\": \"a\" }\nval n = p.nope\n",
+            "val p = { \"name\": \"a\" }\nval n = p.name()\n",
+            "val f = (v: { \"n\": Int32 } | Int32) => v.n\n",
+        ],
+        "fields are read with",
+    );
+}
+
+#[test]
+fn test_hint_how_to_handle_a_null() {
+    assert_hinted(&[
+        ("val f = (s: String | Null): String => s\n", "check it with `!= null` first, or give a default with `?? \"\"`"),
+        ("val f = (s: Int32 | Null) =>\n  val n: Int32 = s\n  return n\n", "give a default with `?? 0`"),
+        ("type P = { \"a\": Int32 }\nval f = (p: P | Null): P => p\n", "check it with `!= null` first"),
+        ("val f = (n: Int32 | Null) => n + 1\n", "the left operand can be `Null`"),
+    ]);
+    assert_not_hinted(
+        &[
+            "type P = { \"a\": Int32 }\nval f = (p: P | Null): P => p\n",
+            "val f = (s: String | Int32 | Null): String => s\n",
+        ],
+        "give a default with",
+    );
+    assert_not_hinted(&["val f = (s: String | Int32 | Null): String => s\n"], "!= null");
+}
+
+#[test]
+fn test_hint_arguments_in_the_wrong_order() {
+    assert_hinted(&[
+        (
+            "val greet = (name: String, times: Int32) => name\nval g = greet(3, \"b\")\n",
+            "the arguments look swapped: `greet` takes `name` as argument 1 and `times` as argument 2",
+        ),
+        (
+            "import { map } from \"std/iter\"\nval f = (xs: Int32[]) => map((x: Int32) => x, xs)\n",
+            "the arguments look swapped: `map` takes `arr` as argument 1 and `f` as argument 2",
+        ),
+        (
+            "val greet = (times: Int32, name: String) => name\nval g = \"b\".greet(3)\n",
+            "the arguments look swapped",
+        ),
+    ]);
+    // The list, iterator or stream that `map` takes is named in words.
+    assert_hinted(&[(
+        "import { map } from \"std/iter\"\nval f = map(1, 2)\n",
+        "expected a list, iterator or stream",
+    )]);
+}
+
+#[test]
+fn test_no_swap_hint_unless_one_swap_type_checks() {
+    assert_not_hinted(
+        &[
+            "val add = (a: Int32, b: String) => a\nval f = add(true, \"x\")\n",
+            // Either of the first two arguments could be the one moved.
+            "val f = (a: Int32, b: String, c: String) => a\nval g = f(\"x\", 1, true)\n",
+            "val f = (a: String, b: Int32, c: Int32) => b\nval g = f(1, \"x\", \"y\")\n",
+        ],
+        "swap",
+    );
+}
+
+#[test]
+fn test_hint_a_misspelt_field_in_a_literal() {
+    assert_hinted(&[(
+        "type P = { \"name\": String }\nval p: P = { \"nmae\": \"a\" }\n",
+        "unknown field `nmae`, did you mean `name`?",
+    )]);
+    assert_not_hinted(
+        &[
+            "type P = { \"name\": String }\nval p: P = { \"date\": \"a\" }\n",
+            "type P = { \"name\": String }\nval p: P = { \"nmae\": 1 }\n",
+            "type P = { \"name\": String }\nval p: P = {}\n",
+        ],
+        "unknown field",
+    );
+}
+
+#[test]
+fn test_hint_which_operand_can_be_a_string() {
+    assert_hinted(&[
+        (
+            "val xs = [1, \"two\", 3]\nval t = xs[0] + xs[2]\n",
+            "each operand can be a `String`: the elements of `xs` are `Int32 | String`",
+        ),
+        ("val f = (a: Int32 | String) => a + 1\n", "the left operand can be a `String`"),
+        ("val f = (a: Boolean | String) => 1 + a\n", "the right operand can be a `String`"),
+    ]);
+    assert_not_hinted(&["val f = (a: Int32 | Boolean) => a + 1\n", "val x = 1 + true\n"], "can be a");
+    assert_not_hinted(&["val f = (a: Int32 | String) => a * 2\n"], "can be a `String`");
+}

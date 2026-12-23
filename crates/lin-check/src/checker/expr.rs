@@ -1430,7 +1430,10 @@ impl Checker {
             {
                 let in_tail = self.in_tail_position;
                 self.in_tail_position = false;
-                let typed_cond = self.check_expr(condition, &Type::Bool)?;
+                let typed_cond = self.check_expr(condition, &Type::Bool).map_err(|mut error| {
+            Self::add_condition_help(condition, &mut error);
+            error
+        })?;
                 self.in_tail_position = in_tail;
                 let consumed_before = self.consumed_streams.clone();
                 let narrowing_facts = self.compound_condition_narrowings(condition);
@@ -1942,12 +1945,8 @@ impl Checker {
             ));
         }
         let ty = self.env.effective_type(name).ok_or_else(|| {
-            let all_names = self.env.all_names();
-            let suggestion = lin_common::closest_match(name, all_names.into_iter(), 2);
             let mut diag = Diagnostic::error(span, format!("Undefined variable '{}'", name));
-            if let Some(s) = suggestion {
-                diag = diag.with_help(format!("did you mean '{}'?", s));
-            }
+            diag.help = self.undefined_name_help(name, None);
             diag
         })?;
         let ty = match ty {
@@ -3438,7 +3437,10 @@ impl Checker {
         // Condition is not in tail position; branches inherit it.
         let in_tail = self.in_tail_position;
         self.in_tail_position = false;
-        let typed_cond = self.check_expr(condition, &Type::Bool)?;
+        let typed_cond = self.check_expr(condition, &Type::Bool).map_err(|mut error| {
+            Self::add_condition_help(condition, &mut error);
+            error
+        })?;
         self.in_tail_position = in_tail;
         // Affine branch merge (streams brief §7): each branch starts from the consumed set as it
         // was BEFORE the `if`; afterwards a Stream is consumed if it was consumed in EITHER branch

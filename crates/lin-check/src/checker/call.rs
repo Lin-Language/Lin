@@ -935,8 +935,16 @@ impl Checker {
         let expected = self.expected_call_result.clone();
         let typed = match self.infer_call_proven(func, args, partial, span) {
             Ok(typed) => typed,
-            Err(error) if partial => return Err(error),
-            Err(error) => return Err(self.explain_fold_mismatch(func, args, expected.as_ref(), error)),
+            Err(mut error) if partial => {
+                self.add_receiver_help(func, args, &mut error);
+                return Err(error);
+            }
+            Err(error) => {
+                let mut error = self.explain_fold_mismatch(func, args, expected.as_ref(), error);
+                self.add_receiver_help(func, args, &mut error);
+                self.add_swapped_arguments_help(func, args, span, &mut error);
+                return Err(error);
+            }
         };
         let sources = std::mem::take(&mut self.split_sources);
         if sources.is_empty() {
@@ -3346,7 +3354,13 @@ impl Checker {
         // Re-stash the expected result so `infer_call` consumes it for ADR-017 seeding/push (it was
         // `take`n at the top of this fn to keep it out of the early special-form paths above).
         self.expected_call_result = expected_result;
-        self.infer_call(&synthetic_func, &synthetic_args, partial, span)
+        let typed = self.infer_call(&synthetic_func, &synthetic_args, partial, span);
+        typed.map_err(|mut error| {
+            if args.is_none() {
+                self.add_field_read_help(receiver, method, &mut error);
+            }
+            error
+        })
     }
 
     pub(crate) fn is_tail_call(&self, func_expr: &Expr) -> bool {

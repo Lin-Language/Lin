@@ -1219,53 +1219,7 @@ fn find_name_in_import(source: &str, import_start: usize, name: &str) -> Option<
 
 // ── import resolution (mirrors lin-compile logic) ────────────────────────────
 
-// NOTE: this list MUST stay in sync with `lin_compile::stdlib_source`
-// (crates/lin-compile/src/lib.rs). The LSP can't simply call that function
-// because `lin-compile` pulls in LLVM/inkwell, which we don't want to link into
-// the language server. The `stdlib_modules_match_compiler` test below pins the
-// two lists together so any future drift fails CI rather than silently breaking
-// editor support for a module. If you add a stdlib module, add it in BOTH places.
-fn stdlib_source(path: &str) -> Option<&'static str> {
-    match path {
-        "std/io"       => Some(include_str!("../../../stdlib/io.lin")),
-        "std/json"     => Some(include_str!("../../../stdlib/json.lin")),
-        "std/string"   => Some(include_str!("../../../stdlib/string.lin")),
-        "std/number"   => Some(include_str!("../../../stdlib/number.lin")),
-        "std/array"    => Some(include_str!("../../../stdlib/array.lin")),
-        "std/iter"     => Some(include_str!("../../../stdlib/iter.lin")),
-        "std/object"   => Some(include_str!("../../../stdlib/object.lin")),
-        "std/fs"       => Some(include_str!("../../../stdlib/fs.lin")),
-        "std/ffi"      => Some(include_str!("../../../stdlib/ffi.lin")),
-        "std/http"     => Some(include_str!("../../../stdlib/http.lin")),
-        "std/template" => Some(include_str!("../../../stdlib/template.lin")),
-        "std/async"    => Some(include_str!("../../../stdlib/async.lin")),
-        "std/test"     => Some(include_str!("../../../stdlib/test.lin")),
-        "std/time"     => Some(include_str!("../../../stdlib/time.lin")),
-        "std/datetime" => Some(include_str!("../../../stdlib/datetime.lin")),
-        "std/path"     => Some(include_str!("../../../stdlib/path.lin")),
-        "std/math"     => Some(include_str!("../../../stdlib/math.lin")),
-        "std/env"      => Some(include_str!("../../../stdlib/env.lin")),
-        "std/bytes"    => Some(include_str!("../../../stdlib/bytes.lin")),
-        "std/regex"       => Some(include_str!("../../../stdlib/regex.lin")),
-        "std/crypto"      => Some(include_str!("../../../stdlib/crypto.lin")),
-        "std/csv"         => Some(include_str!("../../../stdlib/csv.lin")),
-        "std/encoding"    => Some(include_str!("../../../stdlib/encoding.lin")),
-        "std/random"      => Some(include_str!("../../../stdlib/random.lin")),
-        "std/bignum"      => Some(include_str!("../../../stdlib/bignum.lin")),
-        "std/decimal"     => Some(include_str!("../../../stdlib/decimal.lin")),
-        "std/net"      => Some(include_str!("../../../stdlib/net.lin")),
-        "std/process"  => Some(include_str!("../../../stdlib/process.lin")),
-        "std/tty"      => Some(include_str!("../../../stdlib/tty.lin")),
-        "std/signal"   => Some(include_str!("../../../stdlib/signal.lin")),
-        "std/yaml"     => Some(include_str!("../../../stdlib/yaml.lin")),
-        "std/jq"       => Some(include_str!("../../../stdlib/jq.lin")),
-        "std/stream"   => Some(include_str!("../../../stdlib/stream.lin")),
-        "std/compress" => Some(include_str!("../../../stdlib/compress.lin")),
-        "std/archive"  => Some(include_str!("../../../stdlib/archive.lin")),
-        "std/event"    => Some(include_str!("../../../stdlib/event.lin")),
-        _ => None,
-    }
-}
+use lin_check::stdlib::source as stdlib_source;
 
 /// A module's stable identity for cycle detection. Mirrors
 /// `lin_compile::module_identity`: stdlib paths (`std/...`) are already canonical;
@@ -7365,7 +7319,10 @@ fn lsp_diagnostic(source: &str, d: &lin_common::Diagnostic) -> Diagnostic {
             Severity::Error => DiagnosticSeverity::ERROR,
             Severity::Warning => DiagnosticSeverity::WARNING,
         }),
-        message: d.message.clone(),
+        message: match &d.help {
+            Some(help) => format!("{}\n{help}", d.message),
+            None => d.message.clone(),
+        },
         source: Some("lin".to_string()),
         data,
         ..Default::default()
@@ -8291,7 +8248,7 @@ fn seed_stdlib_index(index: &mut WorkspaceIndex) {
     }
 }
 
-/// The full set of stdlib module ids (kept in sync with `stdlib_source` by the
+/// The full set of stdlib module ids (kept in sync with `lin_check::stdlib` by the
 /// `stdlib_modules_match_compiler` test, which enumerates the on-disk set).
 const STDLIB_MODULE_IDS: &[&str] = &[
     "std/io", "std/json", "std/string", "std/number", "std/array", "std/iter",
@@ -9458,10 +9415,7 @@ export val thingCount = 7
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Every stdlib module on disk must be resolvable by the LSP's `stdlib_source`,
-    /// which in turn must match `lin_compile::stdlib_source` (kept in sync by hand;
-    /// see the note on `stdlib_source`). This pins the two lists together: if a new
-    /// stdlib module is added but not wired into the LSP, this fails.
+    /// Every stdlib module on disk must be in `lin_check::stdlib::MODULES`.
     #[test]
     fn stdlib_modules_match_compiler() {
         // Canonical set = every non-test .lin file in stdlib/.
@@ -9482,7 +9436,7 @@ export val thingCount = 7
         }
         assert!(
             missing.is_empty(),
-            "LSP stdlib_source is missing modules (sync with lin_compile::stdlib_source): {:?}",
+            "lin_check::stdlib::MODULES is missing modules: {:?}",
             missing
         );
     }
@@ -12887,3 +12841,15 @@ export val thingCount = 7
 
 
 
+
+#[cfg(test)]
+mod hint_tests {
+    #[test]
+    fn diagnostic_shows_the_same_help_as_the_command_line() {
+        let source = "val x = prnt";
+        let diagnostic = lin_common::Diagnostic::error(lin_common::Span::new(0, 8, 12), "Undefined variable 'prnt'")
+            .with_help("did you mean 'print'?");
+        let shown = super::lsp_diagnostic(source, &diagnostic);
+        assert_eq!(shown.message, "Undefined variable 'prnt'\ndid you mean 'print'?");
+    }
+}

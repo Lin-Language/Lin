@@ -1212,7 +1212,17 @@ fn explain_walk(
                 .find(|b| !is_compatible_env(b, target, env, lenient_json, &mut 0));
             if let Some(b) = bad_variant {
                 if matches!(b, Type::Null) {
-                    out.push(format!("this can be `Null`, but `Null` is not assignable to `{target}`"));
+                    let mut line = format!("this can be `Null`, but `Null` is not assignable to `{target}`");
+                    let rest_fits = vs.iter().all(|v| {
+                        matches!(v, Type::Null) || is_compatible_env(v, target, env, lenient_json, &mut 0)
+                    });
+                    if rest_fits {
+                        line.push_str("; check it with `!= null` first");
+                        if let Some(default) = obvious_default(target) {
+                            line.push_str(&format!(", or give a default with `?? {default}`"));
+                        }
+                    }
+                    out.push(line);
                 } else {
                     out.push(format!("the `{b}` case is not assignable to `{target}`"));
                     // Recurse only for structural types to avoid restating the obvious.
@@ -1283,6 +1293,14 @@ fn explain_walk(
                         out.push(format!(
                             "the field \"{k}\" (type `{tf}`) is required but missing"
                         ));
+                        let misspelt = value_fields.iter().find(|(other, ty)| {
+                            !target_fields.contains_key(*other)
+                                && crate::checker::is_typo(other, k)
+                                && is_compatible_env(ty, tf, env, lenient_json, &mut 0)
+                        });
+                        if let Some((other, _)) = misspelt.filter(|_| exact_literal) {
+                            out.push(format!("unknown field `{other}`, did you mean `{k}`?"));
+                        }
                     } else {
                         out.push(format!("field \"{k}\" doesn't match:"));
                         explain_walk(&value_field_ty, tf, env, lenient_json, depth + 1, out, false);
@@ -2321,8 +2339,28 @@ pub fn render_type_vars(msg: &str) -> String {
 }
 
 /// `render_type_vars` over a diagnostic's message, notes and help.
+/// The default a `??` would obviously give a value of type `ty`.
+fn obvious_default(ty: &Type) -> Option<&'static str> {
+    Some(match ty {
+        Type::Str => "\"\"",
+        Type::Bool => "false",
+        Type::Float32 | Type::Float64 => "0.0",
+        Type::Array(_) => "[]",
+        Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8 | Type::UInt16
+        | Type::UInt32 | Type::UInt64 => "0",
+        _ => return None,
+    })
+}
+
+/// An iterable parameter's union, in words.
+fn name_iterables(text: &str) -> String {
+    ["_[] | Iterator<AnyVal> | Stream<AnyVal>", "`_[]`, `Iterator<AnyVal>`, `Stream<AnyVal>`"]
+        .iter()
+        .fold(text.to_string(), |text, union| text.replace(union, "a list, iterator or stream"))
+}
+
 pub fn render_diagnostic_type_vars(d: &mut lin_common::Diagnostic) {
-    d.message = render_type_vars(&d.message);
+    d.message = name_iterables(&render_type_vars(&d.message));
     for (_, n) in d.notes.iter_mut() {
         *n = render_type_vars(n);
     }
