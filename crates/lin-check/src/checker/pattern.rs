@@ -104,7 +104,7 @@ impl Checker {
             MatchPattern::Is(pat) => self.enter_is_arm(pat, scrutinee_ty, scrutinee_name, narrow_to)?,
             MatchPattern::Has(pat) => {
                 self.apply_arm_complement_narrowing(scrutinee_name, narrow_to);
-                TypedMatchPattern::Has(self.check_pattern(pat, scrutinee_ty)?)
+                TypedMatchPattern::Has(self.check_has_pattern(pat, scrutinee_ty)?)
             }
             MatchPattern::Else => {
                 // Flow-narrow the scrutinee to the complement of every preceding guard-free `is X`
@@ -261,7 +261,7 @@ impl Checker {
             MatchPattern::Is(pat) => self.enter_is_arm(pat, scrutinee_ty, scrutinee_name, narrow_to)?,
             MatchPattern::Has(pat) => {
                 self.apply_arm_complement_narrowing(scrutinee_name, narrow_to);
-                TypedMatchPattern::Has(self.check_pattern(pat, scrutinee_ty)?)
+                TypedMatchPattern::Has(self.check_has_pattern(pat, scrutinee_ty)?)
             }
             MatchPattern::Else => {
                 self.apply_arm_complement_narrowing(scrutinee_name, narrow_to);
@@ -339,6 +339,13 @@ impl Checker {
         }
     }
 
+    pub(crate) fn check_has_pattern(&mut self, pattern: &Pattern, scrutinee_ty: &Type) -> Result<TypedPattern, Diagnostic> {
+        let outer = std::mem::replace(&mut self.in_has_pattern, true);
+        let typed = self.check_pattern(pattern, scrutinee_ty);
+        self.in_has_pattern = outer;
+        typed
+    }
+
     pub(crate) fn check_pattern(
         &mut self,
         pattern: &Pattern,
@@ -359,6 +366,9 @@ impl Checker {
                 // carries `"type": "error"`; a decoded value of any other shape does not.
                 if name == "Error" {
                     return Ok(self.error_discriminant_pattern(*span));
+                }
+                if !self.in_has_pattern {
+                    self.require_provable_test(scrutinee_ty, &ty, name, *span)?;
                 }
                 // `is <Opaque>` (ADR-040): only the handle kinds the runtime can tell apart (`Worker`,
                 // `ThreadPool`) and the boxed numeric/archive kinds have a runtime test. Any other
@@ -508,6 +518,10 @@ impl Checker {
                     };
 
                     let type_test = match &type_pat {
+                        // A key the record type does not declare may still be there, holding anything.
+                        Some(tp) if !key_declared && matches!(scrutinee_ty, Type::Object { .. }) => {
+                            Some(Box::new(self.check_pattern(tp, &crate::resolve::any_val_type())?))
+                        }
                         Some(tp) => Some(Box::new(self.check_pattern(tp, &field_ty)?)),
                         // A nested object/array sub-pattern (`{ "p": [a, b] }`, `{ "o": { "k": v } }`):
                         // recorded in `type_test` too — it is tested against (and binds from) the
