@@ -648,7 +648,16 @@ impl Cursor {
 
 /// The codepoint at `index` (negative counts from the end) of a string indexed through a cursor, `None`
 /// inside when out of range. `None` outside when `s` has no cursor.
+#[inline]
 unsafe fn cursor_char(s: *const LinString, index: i32) -> Option<Option<char>> {
+    if (*s).len as usize <= CURSOR_MIN_LEN {
+        return None;
+    }
+    long_cursor_char(s, index)
+}
+
+#[inline(never)]
+unsafe fn long_cursor_char(s: *const LinString, index: i32) -> Option<Option<char>> {
     let scan_len = if index < 0 { (*s).len as usize } else { (index as usize + 1).min((*s).len as usize) };
     if !uses_cursor(s, scan_len) {
         return None;
@@ -981,19 +990,34 @@ unsafe fn usable_size(_p: *const u8, size: usize) -> usize {
 /// byte count.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_length(s: *const LinString) -> i32 {
-    match LinString::ascii_known(s, (*s).len as usize) {
-        Some(true) => return (*s).len as i32,
-        Some(false) if (*s).len as usize > CURSOR_MIN_LEN => {
-            return with_cursor(s, |bytes, cursor| cursor.count(bytes)) as i32;
-        }
-        _ => {}
+    if LinString::is_ascii_cached(s, false) == Some(true) {
+        return (*s).len as i32;
     }
     let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
+    if bytes.len() > CURSOR_MIN_LEN {
+        return long_length(s);
+    }
+    scan_length(bytes)
+}
+
+#[inline]
+fn scan_length(bytes: &[u8]) -> i32 {
     // `is_ascii` checks a word at a time, so an ASCII string (the common case) costs a few instructions.
     if bytes.is_ascii() {
         return bytes.len() as i32;
     }
     count_codepoints(bytes) as i32
+}
+
+/// Out of line so that the short and the known-ASCII cases need no stack frame.
+#[inline(never)]
+unsafe fn long_length(s: *const LinString) -> i32 {
+    let len = (*s).len as usize;
+    match LinString::ascii_known(s, len) {
+        Some(true) => len as i32,
+        Some(false) => with_cursor(s, |bytes, cursor| cursor.count(bytes)) as i32,
+        None => scan_length(std::slice::from_raw_parts((*s).data.as_ptr(), len)),
+    }
 }
 
 /// Number of UTF-8 codepoints in `bytes`: every byte that is not a continuation byte (`10xxxxxx`),
@@ -1087,15 +1111,7 @@ unsafe fn codepoint_slice_range(s: *const LinString, start: i32, end: i32) -> (u
         return (b0, b1, true);
     }
     if uses_cursor(s, scan_len) {
-        return with_cursor(s, |bytes, cursor| {
-            let n = if nonneg { i64::MAX } else { cursor.count(bytes) as i64 };
-            let clamp = |i: i32| (if i < 0 { i as i64 + n } else { i as i64 }).clamp(0, n.min(COUNT_UNKNOWN as i64 - 1)) as u32;
-            let start = clamp(start);
-            let end = clamp(end).max(start);
-            let b0 = cursor.seek(bytes, start);
-            let b1 = cursor.seek(bytes, end);
-            (b0, b1, false)
-        });
+        return cursor_range(s, start, end);
     }
     let st = (*s).as_str();
     let n = st.chars().count() as i32;
@@ -1106,6 +1122,20 @@ unsafe fn codepoint_slice_range(s: *const LinString, start: i32, end: i32) -> (u
     let b0 = byte_of(start);
     let b1 = if end == n as usize { st.len() } else { byte_of(end) };
     (b0, b1, false)
+}
+
+/// `codepoint_slice_range` of a string indexed through a cursor.
+#[inline(never)]
+unsafe fn cursor_range(s: *const LinString, start: i32, end: i32) -> (usize, usize, bool) {
+    with_cursor(s, |bytes, cursor| {
+        let n = if start >= 0 && end >= 0 { i64::MAX } else { cursor.count(bytes) as i64 };
+        let clamp = |i: i32| (if i < 0 { i as i64 + n } else { i as i64 }).clamp(0, n.min(COUNT_UNKNOWN as i64 - 1)) as u32;
+        let start = clamp(start);
+        let end = clamp(end).max(start);
+        let b0 = cursor.seek(bytes, start);
+        let b1 = cursor.seek(bytes, end);
+        (b0, b1, false)
+    })
 }
 
 /// The text of the codepoint substring `[start, end)` of `s`, borrowed from `s`: the bytes
@@ -1176,7 +1206,7 @@ unsafe fn ascii_byte_at(s: *const LinString, index: i32) -> Option<u8> {
 /// cached (see `LinString::ascii_known`), otherwise O(n) — walks the UTF-8 string from the start.
 /// Matches the codepoint indexing of `lin_string_char_code` / `std/string.charCode`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_char_at(s: *const LinString, index: i32) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_string_char_at(s: *const LinString, index: i32) -> *mut LinString {
     // ASCII fast path: codepoint index == byte index when the prefix through `index` is ASCII
     // (a SIMD-width `is_ascii` scan instead of a per-codepoint `chars().nth` walk).
     if let Some(b) = ascii_byte_at(s, index) {
@@ -1211,7 +1241,7 @@ pub unsafe extern "C" fn lin_string_char_at(s: *const LinString, index: i32) -> 
 /// otherwise O(n): walks the UTF-8 string from the start (codepoint-correct). `lin_string_byte_at`
 /// (exposed as `std/string.byteAt`) is O(1) unconditionally.
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_char_code(s: *const LinString, index: i32) -> i32 {
+pub unsafe extern "C-unwind" fn lin_string_char_code(s: *const LinString, index: i32) -> i32 {
     if let Some(b) = ascii_byte_at(s, index) {
         return b as i32;
     }
