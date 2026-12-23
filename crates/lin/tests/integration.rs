@@ -3078,3 +3078,5 @@ val zero = (): Int32 => length(["x"]) - 1
 mod sum_bindings;
 #[path = "integration_topics/sum_child_reads.rs"]
 mod sum_child_reads;
+#[path = "integration_topics/int_tagged_literals.rs"]
+mod int_tagged_literals;
