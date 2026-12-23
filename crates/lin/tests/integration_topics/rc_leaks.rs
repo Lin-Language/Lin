@@ -12211,14 +12211,15 @@ print(round(7))
     let ir = build_ir(&prog(4));
     assert!(ir.contains("@lin_map_raw_value_words("), "the value read no longer uses stack storage");
     assert!(ir.contains("@lin_map_values("), "`values` of a union map boxes each value again");
-    // The function's closure wrapper is the one caller left.
+    // The function's closure entries are the only callers left.
     let mut function = "";
     for line in ir.lines() {
         if line.starts_with("define ") {
             function = line;
         }
         let calls = line.contains("call ") && line.contains("@\"values$");
-        assert!(!calls || function.contains("__cls_wrap"), "a values() loop builds the list again: {line}");
+        let entry = function.contains("__cls_wrap") || function.contains("__cls_typed");
+        assert!(!calls || entry, "a values() loop builds the list again: {line}");
     }
     assert_no_per_call_leak(prog, "union_values_loop");
 }
