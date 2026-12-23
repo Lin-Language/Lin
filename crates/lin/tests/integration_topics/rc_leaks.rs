@@ -87,13 +87,13 @@ fn test_anyval_into_sum_variant_sealed_record_field_does_not_leak_per_call() {
 val load = (raw: AnyVal): Res =>
   val cfg = mk(raw)
   val n = check(cfg)
-  return if n == 0 then
-    {{ "type": "success", "value": cfg }}
-  else
-    {{ "type": "failure", "error": "bad" }}
+  return match cfg
+    is Cfg when n == 0 => {{ "type": "success", "value": cfg }}
+    else => {{ "type": "failure", "error": "bad" }}
+val success = [0]
 range(0, {n}).for(i =>
   val r = load({{ "host": "h", "port": i }})
-  return tag(r)
+  return success[tag(r) - 1]
 )
 "#), "anyval_sum_field");
 }
@@ -105,11 +105,14 @@ fn test_anyval_object_projected_into_sum_with_sealed_record_field_does_not_leak_
     assert_no_per_call_leak(|n| format!(r#"import {{ range, for }} from "std/iter"
 {ANYVAL_SUM_PRELUDE}
 val load = (raw: AnyVal): Res =>
-  val cfg = mk(raw)
-  return {{ "type": "success", "value": cfg }}
+  val boxed: AnyVal = {{ "type": "success", "value": mk(raw) }}
+  return match boxed
+    is Res => boxed
+    else => {{ "type": "failure", "error": "bad" }}
+val success = [0]
 range(0, {n}).for(i =>
   val r = load({{ "host": "h", "port": i }})
-  return tag(r)
+  return success[tag(r) - 1]
 )
 "#), "anyval_sum_proj");
 }
@@ -132,6 +135,15 @@ val host = (r: Res): String =>
     is Bad => r["error"]
 "#;
 
+// An `AnyVal` is narrowed before it goes into a record field.
+#[test]
+fn test_an_anyval_call_result_is_refused_as_a_sum_variant_record_field() {
+    let err = run_expect_err(&format!(
+        "{ANYVAL_SUM_PRELUDE}val load = (raw: AnyVal): Res =>\n  val cfg = mk(raw)\n  return {{ \"type\": \"success\", \"value\": cfg }}\n"
+    ));
+    assert!(err.contains("got AnyVal") && err.contains("is not converted to"), "{err}");
+}
+
 #[test]
 fn test_anyval_sum_field_projection_is_readable_after_the_node_is_used_under_asan() {
     // Reading the projected record after another use of the node would show an over-release as a
@@ -140,10 +152,9 @@ fn test_anyval_sum_field_projection_is_readable_after_the_node_is_used_under_asa
 val load = (raw: AnyVal): Res =>
   val cfg = mk(raw)
   val n = check(cfg)
-  return if n == 0 then
-    {{ "type": "success", "value": cfg }}
-  else
-    {{ "type": "failure", "error": "bad" }}
+  return match cfg
+    is Cfg when n == 0 => {{ "type": "success", "value": cfg }}
+    else => {{ "type": "failure", "error": "bad" }}
 range(0, 3).for(i =>
   val r = load({{ "host": "h${{i}}", "port": i }})
   val t = tag(r)
@@ -152,8 +163,10 @@ range(0, 3).for(i =>
 "#);
     let projector = format!(r#"{ANYVAL_SUM_READ_PRELUDE}
 val load = (raw: AnyVal): Res =>
-  val cfg = mk(raw)
-  return {{ "type": "success", "value": cfg }}
+  val boxed: AnyVal = {{ "type": "success", "value": mk(raw) }}
+  return match boxed
+    is Res => boxed
+    else => {{ "type": "failure", "error": "bad" }}
 range(0, 3).for(i =>
   val r = load({{ "host": "h${{i}}", "port": i }})
   val t = tag(r)
