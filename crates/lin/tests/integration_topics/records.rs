@@ -12069,3 +12069,179 @@ fn test_a_union_shares_or_refuses_a_record_in_every_place_it_flows() {
         assert!(err.contains(&format!("u{n}[\"k\"] = \"ww\"")), "{}, {place} is not refused", UNIONS_OF_A_RECORD[*union].0);
     }
 }
+
+// #1204: a record given to a literal beside a spread, or under a computed key, is the same record.
+#[test]
+fn test_a_record_given_beside_a_spread_is_shared() {
+    let src = r##"import { print } from "std/io"
+type V = { "k": Int32 }
+type U = { "u": String }
+type W = { "x": Int32, "g": V }
+type Wu = { "x": Int32, "g": V | U }
+type Wn = { "x": Int32, "g": V | Null }
+type Wa = { "x": Int32, "g": AnyVal }
+type Wl = { "x": Int32, "g": V[] }
+type M = { String: V }
+val a: W = { "x": 1, "g": { "k": 1 } }
+val typed = (v: V): Null =>
+  val s: W = { ...a, "g": v }
+  v["k"] = 9
+  print(s)
+  s["g"]["k"] = 10
+  print(v)
+typed({ "k": 2 })
+val inferred = (p: W, v: V): Null =>
+  val s = { ...p, "g": v }
+  v["k"] = 9
+  print(s)
+  s["g"]["k"] = 10
+  print(v)
+inferred(a, { "k": 2 })
+val union = (p: Wu, v: V): Null =>
+  val s: Wu = { ...p, "g": v }
+  v["k"] = 9
+  print(s)
+  val g = s["g"]
+  if g has { "k" } then g["k"] = 10
+  print(v)
+union({ "x": 1, "g": { "u": "a" } }, { "k": 2 })
+val nullable = (p: Wn, v: V): Null =>
+  val s: Wn = { ...p, "g": v }
+  v["k"] = 9
+  print(s)
+  val g = s["g"]
+  if g != null then g["k"] = 10
+  print(v)
+nullable({ "x": 1, "g": null }, { "k": 2 })
+val any = (p: Wa, v: V): Null =>
+  val s: Wa = { ...p, "g": v }
+  v["k"] = 9
+  print(s)
+  s["g"]["k"] = 10
+  print(v)
+any({ "x": 1, "g": 1 }, { "k": 2 })
+val list = (p: Wl, v: V, l: V[]): Null =>
+  val s: Wl = { ...p, "g": l }
+  v["k"] = 9
+  print(s)
+  s["g"][0]["k"] = 10
+  print(v)
+  val s2: Wl = { ...p, "g": [v] }
+  v["k"] = 11
+  print(s2)
+val lv: V = { "k": 2 }
+list({ "x": 1, "g": [] }, lv, [lv])
+val mapf = (m: M, v: V): Null =>
+  val s: M = { ...m, "g": v }
+  val key = "c"
+  val t: M = { ...m, [key]: v }
+  v["k"] = 9
+  print(s)
+  print(t)
+mapf({ "a": { "k": 1 } }, { "k": 2 })
+val acc = (v: V): Null =>
+  var m: M = {}
+  m = { ...m, "g": v }
+  m = { ...m, ["c"]: v }
+  var w: W = { "x": 1, "g": { "k": 0 } }
+  w = { ...w, "g": v }
+  v["k"] = 9
+  print(m)
+  print(w)
+acc({ "k": 2 })
+val top: V = { "k": 2 }
+val ts: W = { ...a, "g": top }
+val tn = { ...a, "g": { ...a, "g": top } }
+top["k"] = 9
+print(ts)
+print(tn)
+"##;
+    let want = [
+        r#"{"x": 1, "g": {"k": 9}}"#,
+        r#"{"k": 10}"#,
+        r#"{"x": 1, "g": {"k": 9}}"#,
+        r#"{"k": 10}"#,
+        r#"{"x": 1, "g": {"k": 9}}"#,
+        r#"{"k": 10}"#,
+        r#"{"x": 1, "g": {"k": 9}}"#,
+        r#"{"k": 10}"#,
+        r#"{"x": 1, "g": {"k": 9}}"#,
+        r#"{"k": 10}"#,
+        r#"{"x": 1, "g": [{"k": 9}]}"#,
+        r#"{"k": 10}"#,
+        r#"{"x": 1, "g": [{"k": 11}]}"#,
+        r#"{"a": {"k": 1}, "g": {"k": 9}}"#,
+        r#"{"a": {"k": 1}, "c": {"k": 9}}"#,
+        r#"{"g": {"k": 9}, "c": {"k": 9}}"#,
+        r#"{"x": 1, "g": {"k": 9}}"#,
+        r#"{"x": 1, "g": {"k": 9}}"#,
+        r#"{"x": 1, "g": {"x": 1, "g": {"k": 9}}}"#,
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_a_record_given_beside_a_spread_is_counted() {
+    let src = r##"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { push } from "std/array"
+type V = { "k": Int32, "n": String }
+type W = { "x": Int32, "g": V }
+type Wv = { "k": Int32, "n": String, "extra": Int32 }
+val mk = (i: Int32): V => { "k": i, "n": "s${i}" }
+val a: W = { "x": 1, "g": mk(1) }
+val show = (w: W): Null => print(w)
+val build = (p: W, v: V): W => { ...p, "g": v }
+val v = mk(2)
+val anyv: AnyVal = { ...a, "g": v }
+val opt: W | Null = { ...a, "g": v }
+val r = build(a, v)
+show({ ...a, "g": v })
+v["k"] = 9
+print(anyv)
+print(opt)
+print(r)
+anyv["g"]["k"] = 10
+print(v)
+val wide: Wv = { "k": 3, "n": "w", "extra": 5 }
+val pw: W = { "x": 1, "g": wide }
+val sw: W = { ...a, "g": wide }
+wide["k"] = 4
+print(pw)
+print(sw)
+val loop = (n: Int32): Int32 =>
+  var acc: W = { "x": 0, "g": mk(0) }
+  var keep: W[] = []
+  range(0, n).for(i =>
+    val e = mk(i)
+    acc = { ...acc, "g": e }
+    keep.push({ ...acc, "x": i })
+    e["k"] = e["k"] + 100
+  )
+  print(keep)
+  return acc["g"]["k"]
+print(loop(3))
+"##;
+    let want = [
+        r#"{"x": 1, "g": {"k": 2, "n": "s2"}}"#,
+        r#"{"x": 1, "g": {"k": 9, "n": "s2"}}"#,
+        r#"{"x": 1, "g": {"k": 9, "n": "s2"}}"#,
+        r#"{"x": 1, "g": {"k": 9, "n": "s2"}}"#,
+        r#"{"k": 10, "n": "s2"}"#,
+        r#"{"x": 1, "g": {"k": 3, "n": "w"}}"#,
+        r#"{"x": 1, "g": {"k": 3, "n": "w"}}"#,
+        r#"[{"x": 0, "g": {"k": 100, "n": "s0"}}, {"x": 1, "g": {"k": 101, "n": "s1"}}, {"x": 2, "g": {"k": 102, "n": "s2"}}]"#,
+        r#"102"#,
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
