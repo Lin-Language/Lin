@@ -275,6 +275,14 @@ unsafe fn validate(
             if cx.checking && !arr.is_null() && packed_fits(desc, elem_off, (*arr).elem_tag) == Some(true) {
                 return Ok(());
             }
+            // So has a list of packed records whose layout holds the target's fields at their types.
+            if cx.checking
+                && !arr.is_null()
+                && matches!((*arr).elem_tag, crate::array::SEALED_ARRAY_TAG | crate::array::SEALED_PTR_ARRAY_TAG)
+                && layout_proves(desc, elem_off, (*arr).elem_named_desc, 0)
+            {
+                return Ok(());
+            }
             // Scalar elements are checked where they lie. A failure falls through to the walk below,
             // which names the element.
             let scalars_fit = !arr.is_null() && (*arr).elem_tag == 0xFF && is_scalar(desc, elem_off) && {
@@ -487,6 +495,48 @@ unsafe fn validate(
     }
 }
 
+
+/// Whether every record of the layout `named` is a value of the node at `node`: each of its fields
+/// is stored as exactly the wanted type.
+unsafe fn layout_proves(desc: &Desc, node: usize, named: *const u8, depth: u32) -> bool {
+    use lin_common::tags::*;
+    let node = unwrap_node(desc, node);
+    if named.is_null() || depth > 8 || desc.u8_at(node) != KIND_OBJECT {
+        return false;
+    }
+    desc.object_fields(node).all(|(name, off)| {
+        let off = unwrap_node(desc, off);
+        let kind = desc.u8_at(off);
+        let mut proved = false;
+        crate::sealed::record_walk_fields(named, |field, _, nkind, nested| {
+            if field != name.as_bytes() {
+                return;
+            }
+            proved = match kind {
+                KIND_JSON => true,
+                KIND_BOOL => nkind == NKIND_BOOL,
+                KIND_STRING => nkind == NKIND_STRING,
+                KIND_FLOAT => nkind == if desc.u8_at(off + 1) == 4 { NKIND_FLOAT32 } else { NKIND_FLOAT64 },
+                KIND_INT => {
+                    let wanted = match (desc.u8_at(off + 1), desc.u8_at(off + 2) != 0) {
+                        (1, true) => NKIND_INT8,
+                        (2, true) => NKIND_INT16,
+                        (4, true) => NKIND_INT32,
+                        (8, true) => NKIND_INT64,
+                        (1, false) => NKIND_UINT8,
+                        (2, false) => NKIND_UINT16,
+                        (4, false) => NKIND_UINT32,
+                        _ => NKIND_UINT64,
+                    };
+                    nkind == wanted
+                }
+                KIND_OBJECT => nkind == NKIND_SEALED && layout_proves(desc, off, nested, depth + 1),
+                _ => false,
+            };
+        });
+        proved
+    })
+}
 
 /// Whether the object `value` holds every string-literal field of the record node at `node`; `None`
 /// when that node has none, or `value` is not a map.

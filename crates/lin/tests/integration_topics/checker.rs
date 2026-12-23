@@ -4419,3 +4419,17 @@ fn test_an_anyval_cannot_become_a_list_of_functions() {
     let err = run_expect_err(&anyval_conversion("[1]", "val r: ((Int32) => Int32)[] = y"));
     assert!(err.contains("a function inside it cannot be checked"), "{err}");
 }
+
+#[test]
+fn test_a_typed_list_held_as_an_anyval_is_checked_against_another_type() {
+    let prelude = "type Src = { \"n\": Float64, \"s\": String }\nval src: Src[] = [{ \"n\": 1.5, \"s\": \"a\" }]\nval z: AnyVal = src";
+    let same = anyval_conversion(
+        "0",
+        &format!("{prelude}\nval r: {{ \"s\": String }}[] = z\nprint(toString(r[0][\"s\"]))"),
+    );
+    assert_eq!(run(&same), ["a"]);
+    for (ty, problem) in [("R[]", "at $[0].n"), ("{ \"n\": Float64, \"s\": Int32 }[]", "at $[0].s")] {
+        let err = run_expecting_fault(&anyval_conversion("0", &format!("{prelude}\nval r: {ty} = z\nprint(\"converted\")")));
+        assert!(err.contains(problem), "{ty}: {err}");
+    }
+}
