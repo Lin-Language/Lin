@@ -695,7 +695,7 @@ pub(crate) fn try_lower_sealed_literal(
 /// A literal that spreads records, such as `{ ...p, "x": 1 }`, rewritten to name every field of
 /// the sealed record it builds: the fields taken from a spread are read at the spread's place in
 /// the literal, so a later entry that writes to the source does not change them. `None` unless
-/// every spread is a sealed record and every field has an entry that provides it.
+/// every spread is a sealed record and every field has an entry that provides it at its type.
 fn spread_as_fields(
     value: &TypedExpr,
     slot_ty: &Type,
@@ -727,7 +727,16 @@ fn spread_as_fields(
             ObjEntry::Computed(_) => return None,
         }
     }
-    if !target_fields.keys().all(|key| provider.contains_key(key)) {
+    // Each value must already have its field's type: nothing here converts one. A literal that needs
+    // converting is built at its own type, then converted as a whole.
+    let typed_as_target = target_fields.iter().all(|(key, target)| {
+        provider.get(key).is_some_and(|&at| match order[at] {
+            ObjEntry::Field(i) => fields[i].1.ty() == *target,
+            ObjEntry::Spread(i) => sources[i][key] == *target,
+            ObjEntry::Computed(_) => false,
+        })
+    });
+    if !typed_as_target {
         return None;
     }
 
