@@ -919,16 +919,23 @@ impl Type {
 
     /// KEEP-PACKED-INTO-UNION gate: `true` iff a SEALED record of type `from` stored into a slot of this
     /// union is boxed BY POINTER (`lin_box_record`, TAG_RECORD), shared, instead of being copied into a
-    /// map. The record must be laid out as one of the union's record members (a packed record of another
-    /// layout could be written through that member with a value its own fields cannot hold), and no other
-    /// member may ever see it as a map of its own (see [`Self::never_detaches`]).
+    /// map. Some record member's fields must all be in the record at the same type (extra fields are
+    /// kept), no record member the record could be narrowed to may type a field differently (a write
+    /// through it could store a value the record's own field cannot hold), and no other member may ever
+    /// see it as a map of its own (see [`Self::never_detaches`]).
     /// Shared by codegen (the boxing decision) and the escape analysis (a record boxed by pointer
     /// escapes with the box), so the two can never disagree.
     pub fn union_keeps_record_packed(&self, from: &Type) -> bool {
         let Type::Union(variants) = self else { return false };
         let Some(fields) = Type::sealed_fields(from) else { return false };
         !Type::sum_type_eligible(self)
-            && variants.iter().any(|v| Type::sealed_fields(v).is_some_and(|m| Type::same_layout(fields, m)))
+            && variants.iter().filter_map(Type::sealed_fields).any(|m| {
+                m.iter().all(|(k, t)| fields.get(k).is_some_and(|have| t.layout_eq(have)))
+            })
+            && variants.iter().filter_map(Type::sealed_fields).all(|m| {
+                !Type::record_has_every_field(fields, m)
+                    || m.iter().all(|(k, t)| fields.get(k).is_none_or(|have| t.layout_eq(have)))
+            })
             && variants.iter().all(|v| v.never_detaches(fields))
     }
 
@@ -960,6 +967,11 @@ impl Type {
         if literals.peek().is_some() {
             return literals.any(|(k, lit)| fields.get(k).is_some_and(|t| t.may_overlap(lit)));
         }
+        Type::record_has_every_field(fields, member)
+    }
+
+    /// Whether a record of exactly `fields` could hold a value for every field of `member`.
+    fn record_has_every_field(fields: &IndexMap<String, Type>, member: &IndexMap<String, Type>) -> bool {
         member.iter().all(|(k, want)| match fields.get(k) {
             Some(have) => have.may_overlap(want),
             None => want.may_overlap(&Type::Null),

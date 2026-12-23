@@ -874,8 +874,9 @@ the same record, and mutation through a parameter is visible to all aliases.
 A record put into a union, `R | U` for any `U`, is that same record, not a copy, in whatever place
 holds the union (a binding, a field, a list or tuple element, a map value): a write made through one is
 seen by every other holder. It is a converted copy, as below, only where the record cannot stay itself:
-when its fields are not exactly those of a record member of the union (extra fields, or narrower field
-types); when `U` includes a `{ String: T }` map, which takes any record and accepts new keys; when `U`
+when no record member of the union has all its fields at the record's own types (extra fields are kept),
+or a member the record could be narrowed to types one of its fields differently (`String` where the
+member says `String | Null`); when `U` includes a `{ String: T }` map, which takes any record and accepts new keys; when `U`
 includes a record type the record could be taken for that is not held by layout, as `Error` is for a
 record whose `type` field could read `"error"`; and in a tagged sum type.
 Every record is mutable: there is no `mut` or read-only modifier. The compiler infers which

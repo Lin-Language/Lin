@@ -11250,32 +11250,12 @@ print(clear(lit))
 }
 
 #[test]
-fn test_a_write_through_a_converted_copy_into_a_union_with_error_is_refused() {
-    let err = run_expect_err(
-        r#"
-type User = { "name": String, "age": Int32 }
-type Named = { "name": String }
-val rename = (n: Named | Error): Null =>
-  if n is Named then
-    n["name"] = "Bob"
-  return null
-val user: User = { "name": "Al", "age": 3 }
-rename(user)
-"#,
-    );
-    for wanted in ["`user` is a User", "that write would not reach `user`"] {
-        assert!(err.contains(wanted), "{wanted}: {err}");
-    }
-}
-
-#[test]
 fn test_a_write_through_an_error_narrowed_record_reaches_the_union() {
     let out = run(r#"
 import { print } from "std/io"
 import { push } from "std/array"
 type Msg = { "type": String, "message": String }
-val m: Msg = { "type": "error", "message": "one" }
-val u: Msg | Error = m
+val u: Msg | Error = { "type": "error", "message": "one" }
 if u is Error then
   val e: Error = u
   e["message"] = "bound"
@@ -11306,6 +11286,7 @@ fn test_a_record_is_shared_with_every_union_it_is_put_into() {
         ("Error | Other", true),
     ];
     for (member, shared) in members {
+        let write = if shared { "if u is R then u[\"y\"] = 7" } else { "" };
         let out = run(&format!(
             r#"
 import {{ print }} from "std/io"
@@ -11317,7 +11298,7 @@ val p: R = {{ "x": 1, "y": 2 }}
 val u: U = p
 p["x"] = 99
 print(u)
-if u is R then u["y"] = 7
+{write}
 print(p)
 val back: R = {{ "x": 99, "y": 7 }}
 print(u == back)
@@ -11327,7 +11308,7 @@ print(toJson(u))
         let want: [&str; 4] = if shared {
             [r#"{"x": 99, "y": 2}"#, r#"{"x": 99, "y": 7}"#, "true", r#"{"x":99,"y":7}"#]
         } else {
-            [r#"{"x": 1, "y": 2}"#, r#"{"x": 99, "y": 2}"#, "false", r#"{"x":1,"y":7}"#]
+            [r#"{"x": 1, "y": 2}"#, r#"{"x": 99, "y": 2}"#, "false", r#"{"x":1,"y":2}"#]
         };
         assert_eq!(out, want, "R | {member}");
     }
@@ -11417,24 +11398,45 @@ print(n)
     assert_eq!(out, [r#"{"k": null}"#, r#"{"k": null}"#, r#"{"k": null}"#]);
 }
 
+/// Every way of putting `w` into a place typed `{U}` and then writing its `k` through it.
+const WRITES_THROUGH_A_UNION: [(&str, &str); 11] = [
+    ("top level", "val w: W = make()\nval u: {U} = w\nif u is P then u[\"k\"] = null\nprint(w[\"k\"])\n"),
+    ("in a function", "val f = (w: W): Null =>\n  val u: {U} = w\n  if u is P then u[\"k\"] = null\n  print(w[\"k\"])\nf(make())\n"),
+    ("match arm", "val w: W = make()\nval u: {U} = w\nmatch u\n  is P => u[\"k\"] = null\n  else => print(0)\nprint(w[\"k\"])\n"),
+    ("alias", "val w: W = make()\nval u: {U} = w\nif u is P then\n  val v = u\n  v[\"k\"] = null\nprint(w[\"k\"])\n"),
+    ("parameter", "val g = (u: {U}): Null =>\n  if u is P then u[\"k\"] = null\nval w: W = make()\ng(w)\nprint(w[\"k\"])\n"),
+    ("list element", "val w: W = make()\nval xs: ({U})[] = [w]\nval u = xs[0]\nif u is P then u[\"k\"] = null\nprint(w[\"k\"])\n"),
+    ("pushed element", "val w: W = make()\nval xs: ({U})[] = []\npush(xs, w)\nval u = xs[0]\nif u is P then u[\"k\"] = null\nprint(w[\"k\"])\n"),
+    ("map value", "val w: W = make()\nval m: { String: {U} } = { \"k\": w }\nval u = m[\"k\"]\nif u is P then u[\"k\"] = null\nprint(w[\"k\"])\n"),
+    ("map store", "val w: W = make()\nval m: { String: {U} } = {}\nm[\"k\"] = w\nval u = m[\"k\"]\nif u is P then u[\"k\"] = null\nprint(w[\"k\"])\n"),
+    ("record field", "type B = { \"f\": {U} }\nval w: W = make()\nval b: B = { \"f\": w }\nval u = b[\"f\"]\nif u is P then u[\"k\"] = null\nprint(w[\"k\"])\n"),
+    ("returned", "val same = (w: W): {U} => w\nval w: W = make()\nval u = same(w)\nif u is P then u[\"k\"] = null\nprint(w[\"k\"])\n"),
+];
+
+fn writing_through_a_union(w: &str, make: &str, union: &str, body: &str) -> String {
+    format!(
+        "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\ntype W = {w}\ntype P = {{ \"k\": String | Null }}\ntype Q = {{ \"n\": Int32 }}\nval make = (): W => {make}\n{}",
+        body.replace("{U}", union)
+    )
+}
+
 #[test]
-fn test_a_write_through_a_converted_copy_into_a_union_of_records_is_refused() {
-    for other in ["String", "Other"] {
-        let err = run_expect_err(&format!(
-            r#"
-type User = {{ "name": String, "age": Int32 }}
-type Named = {{ "name": String }}
-type Other = {{ "n": Int32 }}
-val rename = (n: Named | {other}): Null =>
-  if n is Named then
-    n["name"] = "Bob"
-  return null
-val user: User = {{ "name": "Al", "age": 3 }}
-rename(user)
-"#
-        ));
-        for wanted in ["`user` is a User", "that write would not reach `user`"] {
-            assert!(err.contains(wanted), "{other}: {wanted}: {err}");
+fn test_a_record_with_extra_fields_is_shared_with_a_union() {
+    for union in ["P | Q", "P | String", "P | Error"] {
+        for (form, body) in WRITES_THROUGH_A_UNION {
+            let source = writing_through_a_union(r#"{ "k": String | Null, "x": Int32 }"#, r#"{ "k": "a", "x": 1 }"#, union, body);
+            assert_eq!(run(&source), ["null"], "{union}, {form}");
+        }
+    }
+}
+
+#[test]
+fn test_every_write_through_a_copy_made_for_a_union_is_refused() {
+    for union in ["P | Q", "P | String", "P | Error", "P | { String: String }"] {
+        for (form, body) in WRITES_THROUGH_A_UNION {
+            let err = run_expect_err(&writing_through_a_union(r#"{ "k": String }"#, r#"{ "k": "a" }"#, union, body));
+            assert!(err.contains("cop"), "{union}, {form}: {err}");
+            assert!(err.contains("would not reach") || err.contains("may not reach"), "{union}, {form}: {err}");
         }
     }
 }
