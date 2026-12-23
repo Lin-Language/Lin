@@ -9627,3 +9627,36 @@ run(m, "a", "a", w)
         assert_eq!(out, want);
     }
 }
+
+// A record read out of an inline or generic record parameter is the stored record (issue #1108).
+#[test]
+fn test_nested_record_read_from_an_inline_or_generic_record_parameter_is_shared() {
+    let out = run(r#"import { print } from "std/io"
+type R = { "n": Int32, "s": String }
+type H = { "p": R }
+val inlineDestructure = (h: { "p": R }): R =>
+  val { "p": x } = h
+  return x
+val inlineRead = (h: { "p": R }): R => h["p"]
+val genericDestructure = <T>(h: { "p": T }): T =>
+  val { "p": x } = h
+  return x
+val genericRead = <T>(h: { "p": T }): T => h["p"]
+
+val r: R = { "n": 1, "s": "a" }
+val h: H = { "p": r }
+val a = inlineDestructure(h)
+a["n"] = 2
+print(r["n"])
+val b = inlineRead({ "p": r })
+b["n"] = 3
+print(r["n"])
+val c = genericDestructure(h)
+c["n"] = 4
+print(r["n"])
+val d = genericRead({ "p": r })
+d["n"] = 5
+print(r["n"])
+"#);
+    assert_eq!(out, vec!["2", "3", "4", "5"]);
+}
