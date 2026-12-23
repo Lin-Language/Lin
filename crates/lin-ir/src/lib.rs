@@ -31,6 +31,7 @@ pub mod redundant_read;
 pub mod self_unroll;
 pub mod repr;
 pub mod sink_pure_val;
+mod to_string;
 pub mod json_source_fuse;
 pub mod parse_range_fuse;
 pub mod substr_map_fuse;

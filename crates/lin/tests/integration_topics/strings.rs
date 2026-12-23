@@ -1559,5 +1559,51 @@ print(toString(made.reduce(0, (acc, d) => acc + d)))
     assert_eq!(out[9], "0");
     if let Some(asan) = run_asan_case(src, true, true) {
         assert_eq!(asan, out);
+}
+
+const TYPED_TO_STRING: &str = r#"
+import { print } from "std/io"
+import { toString, join } from "std/string"
+import { range, map } from "std/iter"
+
+val each = (n: Int32, f: (Int32) => String): String => f(n)
+
+val ints = (a: Int8, b: UInt8, c: Int32, d: UInt32, e: Int64, f: UInt64): String =>
+  "${toString(a)} ${b.toString()} ${toString(c)} ${toString(d)} ${toString(e)} ${toString(f)}"
+
+val others = (x: Float32, y: Float64, t: Boolean, s: String): String =>
+  "${toString(x)} ${toString(y)} ${toString(t)} ${toString(s)}"
+
+val lists = (ns: Int32[], xs: Float64[], ws: String[]): String =>
+  "${ns.map(toString).join(",")} ${xs.map(toString).join(",")} ${ws.map(toString).join(",")}"
+
+val rest = (n: Int32): String => "${range(0, n).map(toString).join("")} ${each(n, toString)}"
+
+print(ints(-128, 255, -2147483647, 4294967295, -9223372036854775807, 18446744073709551615))
+print(others(0.1, 2.0, false, "s"))
+print(lists([1, -2], [1.5, 3.0], ["a", "b"]))
+print(rest(4))
+"#;
+
+#[test]
+fn test_to_string_of_a_known_type_gives_the_same_text() {
+    let want = [
+        "-128 255 -2147483647 4294967295 -9223372036854775807 18446744073709551615",
+        "0.1 2.0 false s",
+        "1,-2 1.5,3.0 a,b",
+        "0123 4",
+    ];
+    assert_eq!(run(TYPED_TO_STRING), want);
+    if let Some(out) = run_asan_case(TYPED_TO_STRING, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_to_string_of_a_known_type_boxes_nothing() {
+    let ir = build_ir(TYPED_TO_STRING);
+    for name in ["ints", "others", "lists", "rest"] {
+        let body = ir_function(&ir, name);
+        assert!(!body.contains("std_string_toString") && !body.contains("lin_box_"), "{name}:\n{body}");
     }
 }

@@ -2624,7 +2624,7 @@ fn collect_no_capture_fn_slots(module: &TypedModule, imports: &HashMap<String, T
 }
 
 /// Highest slot index referenced anywhere in the module (Val/Var/param/destructure/LocalGet).
-fn max_slot(module: &TypedModule) -> usize {
+pub(crate) fn max_slot(module: &TypedModule) -> usize {
     let mut m = 0usize;
     for (slot, _) in module.intrinsics.iter() {
         m = m.max(*slot);
