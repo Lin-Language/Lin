@@ -1635,7 +1635,8 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             Instruction::MakeClosure { dst, captures, capture_kinds, .. } => {
                 for (i, t) in captures.iter().enumerate() {
                     match capture_kinds.get(i).copied().unwrap_or(CaptureRelease::None) {
-                        CaptureRelease::None => {}
+                        // Codegen takes the env's reference on a shared `var` cell itself (`lin_cell_retain`).
+                        CaptureRelease::None | CaptureRelease::Cell(_) => {}
                         // A MOVED `Stream` hands the whole box to the env (box and payload, verbatim),
                         // so it is consumed in full, never left as a shell to free. `consume_if_heap`
                         // skipped it (a Stream is not a concrete refcounted type), so the +1 the source's
