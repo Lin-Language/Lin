@@ -3149,6 +3149,34 @@ fn test_fmt_keeps_an_else_block_that_starts_with_an_if() {
     assert_eq!(fmt(chain), chain);
 }
 
+#[test]
+fn test_lin_run_reports_the_signal_that_killed_the_program() {
+    let dir = TempProject::new("run_signal", &[]);
+    let run_program = |name: &str, body: &str| {
+        let path = dir.path(&format!("{name}.lin"));
+        fs::write(&path, format!("import {{ print }} from \"std/io\"\nimport {{ shell }} from \"std/process\"\n{body}")).unwrap();
+        // The program is built without AddressSanitizer, which reports a SIGSEGV itself and exits 1.
+        let mut lin = lin_cmd();
+        if std::env::var_os("LIN_SANITIZE").is_some() {
+            lin.env_remove("LIN_SANITIZE").env_remove("LIN_RUNTIME_LIB");
+        }
+        let out = lin.args(["run", path.as_str()]).output().expect("failed to invoke lin run");
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let killed = |signal: &str| format!("print(\"before\")\nshell(\"kill -{signal} $PPID\")\nprint(\"after\")\n");
+    for (signal, number, message) in [
+        ("SEGV", 11, "the program crashed: segmentation fault (signal 11)\n"),
+        ("ABRT", 6, "the program crashed: aborted (signal 6)\n"),
+        ("INT", 2, ""),
+        ("PIPE", 13, ""),
+    ] {
+        assert_eq!(run_program(signal, &killed(signal)), (Some(128 + number), "before\n".to_string(), message.to_string()), "SIG{signal}");
+    }
+    let (code, stdout, stderr) = run_program("fault", "print(\"before\")\nval xs = [1]\nprint(xs[3])\n");
+    assert_eq!((code, stdout.as_str()), (Some(1), "before\n"), "{stderr}");
+    assert!(stderr.ends_with("Runtime error: array index 3 out of bounds (len 1)\n") && !stderr.contains("the program crashed"), "{stderr}");
+}
+
 /// Self recursion of every shape the unrolling takes: two calls, one call, a call whose argument calls again,
 /// effects in order, and a fault at depth.
 #[test]
