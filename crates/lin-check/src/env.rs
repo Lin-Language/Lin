@@ -99,6 +99,11 @@ impl TypeEnv {
         });
     }
 
+    /// Whether the innermost scope binds `name`.
+    pub fn binds_in_current_scope(&self, name: &str) -> bool {
+        self.scopes.last().is_some_and(|s| s.bindings.contains_key(name))
+    }
+
     pub fn pop_scope(&mut self) {
         self.scopes.pop();
     }

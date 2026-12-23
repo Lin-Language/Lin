@@ -992,3 +992,66 @@ print(user["name"])
 "##);
     assert_eq!(out, &["Bob"]);
 }
+
+// `if m[k] == null then m[k] = v` leaves `m[k]` non-null on both paths (#1169).
+#[test]
+fn test_get_or_create_narrows_after_the_paths_meet() {
+    let src = r#"import { print } from "std/io"
+import { push } from "std/array"
+type R = { "n": Int32 }
+type Shape = { "kind": "ci", "r": Int32 } | { "kind": "sq", "s": Int32 }
+
+val area = (s: Shape | Null): Int32 =>
+  return match s
+    is Null => -1
+    else => 1
+
+val run = (m: { String: Int32[] }, rs: { Int32: R }, nest: { String: { String: Int32 } }, o: { "m": { String: Int32 | String } }, shapes: { String: Shape }, k: String, i: Int32): Null =>
+  if m[k] == null then m[k] = []
+  m[k].push(1)
+  if m[k] is Null then m[k] = []
+  m[k].push(2)
+  match m[k]
+    is Null => m[k] = []
+    else => null
+  m[k].push(3)
+  if rs[i] == null then rs[i] = { "n": 0 }
+  rs[i]["n"] = rs[i]["n"] + 5
+  if nest[k] == null then nest[k] = {}
+  if nest[k][k] == null then nest[k][k] = 0
+  nest[k][k] = nest[k][k] + 2
+  if o["m"][k] == null then o["m"][k] = "a"
+  val v: Int32 | String = o["m"][k]
+  if shapes[k] == null then shapes[k] = { "kind": "sq", "s": 2 }
+  val s: Shape = shapes[k]
+  print("${m[k]} ${rs[i]} ${nest[k]} ${v} ${area(shapes[k])} ${area(s)} ${m[k] ?? []}")
+
+run({}, {}, {}, { "m": {} }, {}, "x", 4)
+"#;
+    assert_eq!(run(src), vec!["[1, 2, 3] {\"n\": 5} {\"x\": 2} a 1 1 [1, 2, 3]"]);
+}
+
+macro_rules! still_nullable {
+    ($name:ident, $body:expr) => {
+        #[test]
+        fn $name() {
+            let src = format!(
+                "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\ntype M = {{ String: Int32[] | Null }}\nval f = (m: M, k: String, j: String): Null =>\n{}\n",
+                $body
+            );
+            let (ok, msg) = check_source(&src);
+            assert!(!ok, "a narrowing that no longer holds was accepted:\n{src}");
+            assert!(msg.contains("Null"), "expected a nullability error, got: {msg}");
+        }
+    };
+}
+
+still_nullable!(test_call_after_get_or_create_drops_it, "  if m[k] == null then m[k] = []\n  f(m, k, j)\n  m[k].push(1)");
+still_nullable!(test_alias_write_after_get_or_create_drops_it, "  val n = m\n  if m[k] == null then m[k] = []\n  if j == \"y\" then n[k] = null\n  m[k].push(1)");
+still_nullable!(test_rekeying_after_get_or_create_drops_it, "  var q = k\n  if m[q] == null then m[q] = []\n  q = j\n  m[q].push(1)");
+still_nullable!(test_closure_after_get_or_create_does_not_see_it, "  if m[k] == null then m[k] = []\n  val c = (): Null => m[k].push(1)\n  c()");
+still_nullable!(test_assignment_on_one_path_only_does_not_narrow, "  if j == \"y\" then m[k] = []\n  m[k].push(1)");
+still_nullable!(test_assignment_in_one_match_arm_does_not_narrow, "  match j\n    is \"y\" => m[k] = []\n    else => null\n  m[k].push(1)");
+still_nullable!(test_right_of_and_does_not_narrow_what_follows, "  val y = j == \"y\" && m[k] != null\n  m[k].push(1)");
+still_nullable!(test_default_of_coalesce_does_not_narrow_what_follows, "  val y = m[j] ?? (m[k] = [1])\n  m[k].push(1)");
+still_nullable!(test_call_in_a_match_guard_drops_it_for_later_arms, "  if m[k] == null then m[k] = []\n  match j\n    is \"y\" when f(m, k, j) == null => null\n    else => m[k].push(1)");

@@ -6,7 +6,7 @@
 //! A fact lasts until something may have changed the field (see `drop_facts_hit_by_write` and
 //! `clear_index_narrowings_after_call`). Using the whole value where the tested type is needed converts it
 //! to that type, as `val n: Named = user` does, and is allowed only while every fact of the test still holds.
-use super::expr::{DropKind, IndexKey, IndexNarrow, PlacePath};
+use super::expr::{place_path_names, DropKind, IndexKey, IndexNarrow, PlacePath};
 use super::Checker;
 use crate::classify::{classify, BoxedKind, TypeClass};
 use crate::typed_ir::TypedExpr;
@@ -180,6 +180,79 @@ impl Checker {
     pub(crate) fn truncate_facts(&mut self, len: usize, views_base: usize) {
         self.index_narrowings.truncate(len);
         self.end_same_record_scope(views_base);
+    }
+
+    /// Run `f` as one of the alternative paths that start from the facts in `before`. Returns its
+    /// result and the facts that hold where the path ends, and leaves `before` in place for the next.
+    pub(crate) fn on_path<R>(&mut self, before: &[IndexNarrow], f: impl FnOnce(&mut Self) -> R) -> (R, Vec<IndexNarrow>) {
+        let views_base = self.same_record_views.len();
+        let r = f(self);
+        let end = std::mem::replace(&mut self.index_narrowings, before.to_vec());
+        self.end_same_record_scope(views_base);
+        (r, end)
+    }
+
+    /// The facts after alternative paths meet: an index place is narrowed only if every path in `ends`
+    /// leaves it narrowed to the same type, whether that fact predates the paths or each made it.
+    pub(crate) fn join_facts(&mut self, before: Vec<IndexNarrow>, ends: &[Vec<IndexNarrow>]) {
+        fn latest<'a>(facts: &'a [IndexNarrow], path: &PlacePath) -> Option<&'a IndexNarrow> {
+            facts.iter().rev().find(|n| n.path == *path)
+        }
+        let Some((first, rest)) = ends.split_first() else {
+            self.index_narrowings = before;
+            return;
+        };
+        let same = |c: &Checker, a: &Type, b: &Type| a == b || c.drop_resolved(a) == c.drop_resolved(b);
+        let mut joined: Vec<IndexNarrow> = Vec::with_capacity(before.len());
+        for mut fact in before {
+            if fact.dropped.is_none() {
+                let ends_with = ends.iter().map(|end| latest(end, &fact.path)).collect::<Vec<_>>();
+                let holds = ends_with.iter().all(|n| n.is_some_and(|n| n.dropped.is_none() && same(self, &n.ty, &fact.ty)));
+                if holds {
+                    fact.assigned |= ends_with.iter().flatten().any(|n| n.assigned);
+                } else {
+                    match ends_with.iter().flatten().find_map(|n| n.dropped) {
+                        Some(cause) => fact.dropped = Some(cause),
+                        None => continue,
+                    }
+                }
+            }
+            joined.push(fact);
+        }
+        for fact in first {
+            if !matches!(fact.path, PlacePath::Index(..)) || fact.group.is_some() {
+                continue;
+            }
+            let Some(fact) = latest(first, &fact.path).filter(|n| n.dropped.is_none()) else { continue };
+            if latest(&joined, &fact.path).is_some_and(|n| n.dropped.is_none()) {
+                continue;
+            }
+            let others = rest.iter().map(|end| latest(end, &fact.path)).collect::<Vec<_>>();
+            if others.iter().all(|n| n.is_some_and(|n| n.dropped.is_none() && same(self, &n.ty, &fact.ty))) {
+                let assigned = fact.assigned || others.iter().flatten().any(|n| n.assigned);
+                joined.push(IndexNarrow { assigned, group: None, ..fact.clone() });
+            }
+        }
+        self.index_narrowings = joined;
+    }
+
+    /// End the current scope's facts: those made inside it stay only if they are about places the
+    /// enclosing scope can name, so none that mentions a binding of this scope.
+    pub(crate) fn leave_block_facts(&mut self, len: usize, views_base: usize) {
+        self.end_same_record_scope(views_base);
+        if self.index_narrowings.len() <= len {
+            return;
+        }
+        let inner = self.index_narrowings.split_off(len);
+        for fact in inner {
+            if fact.dropped.is_none()
+                && fact.group.is_none()
+                && matches!(fact.path, PlacePath::Index(..))
+                && !place_path_names(&fact.path).iter().any(|n| self.env.binds_in_current_scope(n))
+            {
+                self.index_narrowings.push(fact);
+            }
+        }
     }
 
     /// Forget the facts of every test made since `views_base` (the length of `same_record_views` when the

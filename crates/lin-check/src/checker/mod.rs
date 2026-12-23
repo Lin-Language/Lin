@@ -318,9 +318,13 @@ pub struct Checker {
     /// same value — the narrowing only tightens the type, never widens. Any assignment to `obj`
     /// (or `key`) within the branch invalidates the matching entries (`clear_index_narrowings_for`).
     pub(crate) index_narrowings: Vec<crate::checker::expr::IndexNarrow>,
+    /// The index facts as the last `match` guard left them.
+    pub(crate) guard_facts: Vec<crate::checker::expr::IndexNarrow>,
     /// Set while checking the left operand of `??`: a field read through a sum identifier narrowed to one variant
     /// is then typed as the unnarrowed (nullable) read.
     pub(crate) plain_sum_field_reads: bool,
+    /// The index read about to be inferred is the left of a `??`.
+    pub(crate) coalesced_read: bool,
     /// Raw AST type bodies for every top-level `type` declaration in the current module,
     /// keyed by name. Populated during `forward_declare_types` so error messages can show
     /// the source-level shape of a Named type even before `check_stmt` has resolved it.
@@ -557,7 +561,9 @@ impl Checker {
             binding_def_span_types: Vec::new(),
             next_lambda_id: 1,
             index_narrowings: Vec::new(),
+            guard_facts: Vec::new(),
             plain_sum_field_reads: false,
+            coalesced_read: false,
             raw_type_decls: std::collections::HashMap::new(),
             expected_call_result: None,
             failed_narrowed_retry: None,
