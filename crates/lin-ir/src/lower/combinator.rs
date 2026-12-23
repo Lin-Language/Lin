@@ -628,6 +628,11 @@ pub(crate) fn elem_used_only_for_scalar_fields(slot: usize, body: &TypedExpr) ->
     walk(slot, body)
 }
 
+/// Whether a callback's element parameter `slot` can be read in place in its list.
+pub(crate) fn elem_view_eligible(slot: usize, body: &TypedExpr, ctx: &LowerCtx) -> bool {
+    elem_used_only_for_scalar_fields(slot, body) && ctx.effects.view_survives(slot, &[], Some(body))
+}
+
 /// PATH-1 in-place packed iteration: inline a lambda body whose ELEMENT param (index 0) is bound to
 /// a BORROWED packed-array element VIEW — the recorded `(array, index)` — instead of a materialized
 /// struct. `param["field"]` reads inside the body lower to const-offset `SealedArrayFieldGet`
@@ -2324,7 +2329,7 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
         // call, storing it, comparing it) falls through to the generic materialize path below —
         // identical to today's boxed behaviour, so no correctness regression.
         if is_sealed_scalar_array(&iterable_ty)
-            && lam_params.first().map(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)).unwrap_or(false)
+            && lam_params.first().map(|p| elem_view_eligible(p.slot, &lam_body, ctx)).unwrap_or(false)
         {
             let static_elem = iter_elem_type(&iterable_ty);
             emit_packed_index_loop(iterable, &iterable_ty, builder, ctx, |i, array, b, c| {
@@ -2845,7 +2850,7 @@ pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mu
         // `SealedArrayFieldGet` loads. Falls back to the generic materialize path when the
         // predicate uses the element as a whole value (passing it, storing it, etc.).
         if is_sealed_scalar_array(&iterable_ty)
-            && lam_params.first().map(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)).unwrap_or(false)
+            && lam_params.first().map(|p| elem_view_eligible(p.slot, &lam_body, ctx)).unwrap_or(false)
         {
             let static_elem = iter_elem_type(&iterable_ty);
             let len = source.len(&iterable_ty, builder);
@@ -3112,7 +3117,7 @@ pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
         // PATH-1 in-place packed iteration: mirrors lower_some's packed path but tracks `all_match`
         // (starts true, set to false on first failing element). No per-element materialize.
         if is_sealed_scalar_array(&iterable_ty)
-            && lam_params.first().map(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)).unwrap_or(false)
+            && lam_params.first().map(|p| elem_view_eligible(p.slot, &lam_body, ctx)).unwrap_or(false)
         {
             let static_elem = iter_elem_type(&iterable_ty);
             let len = source.len(&iterable_ty, builder);
@@ -3946,7 +3951,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
         // use the element ONLY for scalar field reads (`x => x["a"]`, `(x,i) => x["a"]+i`); a
         // whole-value map (`x => x`, `x => {…x…}`) needs the materialized struct and falls through.
         if is_sealed_scalar_array(&iterable_ty)
-            && lam_params.first().map(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)).unwrap_or(false)
+            && lam_params.first().map(|p| elem_view_eligible(p.slot, &lam_body, ctx)).unwrap_or(false)
         {
             let static_elem = iter_elem_type(&iterable_ty);
             emit_packed_index_loop_with_len(source.values(), &iterable_ty, out_cap, builder, ctx, |i, array, b, c| {
@@ -4486,7 +4491,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             // materialize).
             let packed_values = match source {
                 LoopSource::Values(list) if lists.is_none() && is_sealed_scalar_array(&iterable_ty)
-                    && lam_params.get(1).is_some_and(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)) => Some(list),
+                    && lam_params.get(1).is_some_and(|p| elem_view_eligible(p.slot, &lam_body, ctx)) => Some(list),
                 _ => None,
             };
             let (acc_next_raw, acc_next_ty) = if let Some(list) = packed_values {
@@ -5820,7 +5825,7 @@ pub(crate) fn lower_map_join(
     // struct per element. No `lin_sealed_alloc` + memcpy + RC per iteration.
     // Gated identically to the packed-view paths in `lower_map` and `lower_for`.
     if is_sealed_scalar_array(&iterable_ty)
-        && lam_params.first().map(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)).unwrap_or(false)
+        && lam_params.first().map(|p| elem_view_eligible(p.slot, &lam_body, ctx)).unwrap_or(false)
     {
         let static_elem = iter_elem_type(&iterable_ty);
         if let Some(ref parts) = interp_parts {
