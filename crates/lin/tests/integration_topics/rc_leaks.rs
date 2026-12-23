@@ -7319,7 +7319,7 @@ print(h["p"]["x"])
 
 #[test]
 fn test_s7b_record_boxed_into_a_union_of_another_layout_is_heap_allocated() {
-    // Codegen boxes a packed record BY POINTER into any union that passes `union_keep_packed_record_safe`,
+    // Codegen boxes a packed record BY POINTER into any union that passes `union_keeps_record_packed`,
     // whatever the source's layout; the escape analysis shares that gate, so `{a, b}` returned as
     // `{a} | String` must not be stack allocated.
     let src = r#"import { print } from "std/io"

@@ -167,6 +167,14 @@ val s = suite("std/regex", [
     ]
   ),
 
+  test("findAll offsets count codepoints across multibyte text", () =>
+    val ms = compile("é+").unwrapRe().findAll("é🎉éé a é")
+    return [
+      expect(ms.map(m => m["start"])).toBe([0, 2, 7]),
+      expect(ms.map(m => m["end"])).toBe([1, 4, 8])
+    ]
+  ),
+
   test("findAll returns an empty array when there are no matches", () => [
     expect(word.findAll("12345").length()).toBe(0)
   ]),

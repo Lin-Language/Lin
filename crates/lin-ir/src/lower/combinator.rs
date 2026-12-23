@@ -855,7 +855,7 @@ fn coerce_flat_scalar(val: Temp, val_ty: &Type, elem_ty: &Type, builder: &mut Fu
 /// Store the result of iteration `i` of a `map` whose output was allocated for every iteration. A
 /// flat output is written in place and stays empty until [`finish_output`], so a fault part way
 /// through never exposes an unwritten slot.
-fn store_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type, i: Temp, val: Temp, val_ty: &Type, builder: &mut FuncBuilder) {
+pub(crate) fn store_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type, i: Temp, val: Temp, val_ty: &Type, builder: &mut FuncBuilder) {
     let Some(kind) = flat else {
         push_output(out, flat, elem_ty, val, val_ty, builder);
         return;
@@ -867,7 +867,7 @@ fn store_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type, i: Temp, 
     });
 }
 
-fn finish_output(out: Temp, flat: Option<FlatElemKind>, len: Temp, builder: &mut FuncBuilder) {
+pub(crate) fn finish_output(out: Temp, flat: Option<FlatElemKind>, len: Temp, builder: &mut FuncBuilder) {
     if flat.is_none() {
         return;
     }
@@ -1092,7 +1092,7 @@ impl LoopSource {
 }
 
 /// `iterable[i]` as a combinator loop reads it.
-fn read_element(iterable: Temp, iterable_ty: &Type, elem_ty: &Type, i: Temp, builder: &mut FuncBuilder) -> Temp {
+pub(crate) fn read_element(iterable: Temp, iterable_ty: &Type, elem_ty: &Type, i: Temp, builder: &mut FuncBuilder) -> Temp {
     let elem = builder.alloc_temp(elem_ty.clone());
     match FlatElemKind::from_type(elem_ty).filter(|_| builder.checked_read_temps.contains(&iterable)) {
         Some(kind) => builder.emit(Instruction::CallIntrinsic {
@@ -1529,13 +1529,15 @@ pub(crate) fn combinator_base_name(sym: &str) -> Option<&'static str> {
         "reverse" => Some("reverse"),
         "append" => Some("append"),
         "concat" => Some("concat"),
+        "sliding" => Some("sliding"),
+        "chunk" => Some("chunk"),
         _ => None,
     }
 }
 
 /// The module whose export a specialisation must come from to be tagged as [`combinator_base_name`].
 pub(crate) fn combinator_origin(base: &str) -> &'static str {
-    if matches!(base, "zip" | "append" | "reverse") { "std/array" } else { "std/iter" }
+    if matches!(base, "zip" | "append" | "reverse" | "chunk") { "std/array" } else { "std/iter" }
 }
 
 /// Resolve `expr` to a combinator NAME ("map"/"filter"/"reduce"/"for"/"range"/"flatMap"/...) when it
@@ -1650,6 +1652,10 @@ pub(crate) fn extract_fuse_chain<'a>(
             break;
         }
         let Some((params, body)) = inlinable_local_fn(&args[1], builder, ctx) else { break };
+        // Lowered by itself, over one reused window.
+        if is_map && match_windowed_map(&args[0], &args[1], builder, ctx).is_some() {
+            break;
+        }
         let effects = stage_effects(&params, &body, is_flat_map, ctx);
         if effects.conflicts(&downstream) {
             break;
@@ -3896,6 +3902,10 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
             store_output(out, flat, &out_elem_ty, i, mapped, &mapped_ty, b);
         });
         finish_output(out, flat, lists.len, builder);
+        return out;
+    }
+
+    if let Some(out) = lower_windowed_map(args, &out_elem_ty, result_type, builder, ctx) {
         return out;
     }
 

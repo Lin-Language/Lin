@@ -724,6 +724,10 @@ const FIXED_ROWS: &[(&str, &str)] = &[
     ("neg_op_declP", "Int8"),
 ];
 
+/// Rows where the generic calls another specialisation of itself (`n - 1` at a `Float32` `n` is a
+/// `Float64`), which no concrete program can, so the expected output is written here.
+const SELF_SPECIALISATION_ROWS: &[(&str, &str, &str)] = &[("recur_lit", "Float32", "300 | 300 | 300")];
+
 fn shape_template(def: &str, takes_array: bool) -> String {
     let mut src = String::from("import { print } from \"std/io\"\nimport { reduce, map } from \"std/iter\"\nimport { partition, groupBy, length } from \"std/array\"\n");
     // A bare `Number` return is not tied to a `Number` parameter (each `Number` is its own
@@ -824,6 +828,15 @@ fn generic_number_bodies_match_master() {
         .map(|(_, r)| r)
         .collect();
     let branch_lin = workspace_root().join("target/debug/lin");
+    let expected: HashMap<String, String> = match record {
+        Some(_) => HashMap::new(),
+        None => fs::read_to_string(expected_path())
+            .expect("generic_concrete_gate.expected")
+            .lines()
+            .filter_map(|l| l.split_once('\t').map(|(k, v)| (k.to_string(), v.to_string())))
+            .collect(),
+    };
+    let verbose = std::env::var_os("LIN_GATE_VERBOSE").is_some();
     let next = AtomicUsize::new(0);
     // (key, generic, concrete)
     let results: Mutex<Vec<(String, Result<String, String>, Option<Result<String, String>>)>> = Mutex::new(Vec::new());
@@ -837,8 +850,14 @@ fn generic_number_bodies_match_master() {
                 let extra: Vec<(&str, String)> = row.extra.iter().map(|(n, s)| (*n, instantiate(s, "Number", ty))).collect();
                 let lin = record.as_deref().unwrap_or(&branch_lin);
                 let generic = build_and_run(lin, &instantiate(&row.tpl, "Number", ty), &extra);
+                // A row that prints what master printed, or that both reject, passes without
+                // the concrete program, so it is not built.
+                let agrees = expected.get(&row.key).is_some_and(|m| match &generic {
+                    Ok(g) => m.strip_prefix("OK ") == Some(g.as_str()) || (m == "OK" && g.is_empty()),
+                    Err(_) => m == "ERR",
+                });
                 let concrete = match (row.ty, &record) {
-                    (Some(t), None) => {
+                    (Some(t), None) if verbose || !agrees => {
                         let extra: Vec<(&str, String)> = row.extra.iter().map(|(n, s)| (*n, instantiate(s, t, t))).collect();
                         Some(build_and_run(&branch_lin, &instantiate(&row.tpl, t, t), &extra))
                     }
@@ -865,16 +884,10 @@ fn generic_number_bodies_match_master() {
         println!("recorded {} rows", results.len());
         return;
     }
-    let expected: HashMap<String, String> = fs::read_to_string(expected_path())
-        .expect("generic_concrete_gate.expected")
-        .lines()
-        .filter_map(|l| l.split_once('\t').map(|(k, v)| (k.to_string(), v.to_string())))
-        .collect();
     let listed = |tab: &[(&str, &str)], key: &str| {
         let (n, t) = key.split_once('/').unwrap();
         tab.iter().any(|(a, b)| *a == n && *b == t)
     };
-    let verbose = std::env::var_os("LIN_GATE_VERBOSE").is_some();
     let mut failures = Vec::new();
     let mut passed = 0;
     for (key, generic, concrete) in &results {
@@ -883,6 +896,7 @@ fn generic_number_bodies_match_master() {
             continue;
         };
         let concrete_ok = |g: &str| concrete.as_ref().is_some_and(|c| c.as_deref() == Ok(g));
+        let own = SELF_SPECIALISATION_ROWS.iter().find(|(n, t, _)| key.split_once('/') == Some((*n, *t)));
         let ok = match (master.strip_prefix("OK "), master == "OK", generic) {
             (Some(m), _, Ok(g)) if m == g => true,
             (_, true, Ok(g)) if g.is_empty() => true,
@@ -896,6 +910,7 @@ fn generic_number_bodies_match_master() {
         // A listed row that now matches master is a stale entry: drop it from the table.
         let matches_master = generic.as_ref().is_ok_and(|g| master.strip_prefix("OK ") == Some(g.as_str()));
         let ok = ok && !(matches_master && (listed(HOLES, key) || listed(TIGHTENINGS, key) || listed(FIXED_ROWS, key)));
+        let ok = own.map_or(ok, |(_, _, want)| generic.as_deref() == Ok(*want));
         let line = format!("{key}: branch={generic:?} master={master:?} concrete={concrete:?}");
         if verbose {
             println!("{} {line}", if ok { "ok  " } else { "FAIL" });

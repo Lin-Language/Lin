@@ -917,12 +917,17 @@ impl Type {
         }
     }
 
-    /// KEEP-PACKED-INTO-UNION gate: `true` iff a SEALED record stored into a slot of this union is
-    /// boxed BY POINTER (`lin_box_record`, TAG_RECORD) instead of being materialised to a map. Every
-    /// object-shaped member must be a sealed record and nothing else may need a raw-`LinMap` read-back.
+    /// KEEP-PACKED-INTO-UNION gate: `true` iff a SEALED record of type `from` stored into a slot of this
+    /// union is boxed BY POINTER (`lin_box_record`, TAG_RECORD) instead of being materialised to a map.
+    /// Every object-shaped member must be a sealed record or the open `Error` shape, and no other member
+    /// may need a raw-`LinMap` read-back.
+    /// Beside `Error`, only a record laid out as one of the sealed members is shared (any other is a
+    /// converted copy, which may hold values its own field types do not), and only one that can never
+    /// pass `is Error`: narrowing to the open `Error` unboxes a packed record into a fresh map
+    /// (`lin_map_force`), which a write would not come back from.
     /// Shared by codegen (the boxing decision) and the escape analysis (a record boxed by pointer
     /// escapes with the box), so the two can never disagree.
-    pub fn union_keep_packed_record_safe(&self) -> bool {
+    pub fn union_keeps_record_packed(&self, from: &Type) -> bool {
         let variants = match self {
             Type::Union(vs) => vs,
             _ => return false,
@@ -930,9 +935,11 @@ impl Type {
         if Type::sum_type_eligible(self) {
             return false;
         }
+        let mut has_error = false;
         for v in variants {
             match v {
                 Type::Object { .. } if Type::sealed_fields(v).is_some() => {}
+                Type::Object { .. } if v.is_error_shape() => has_error = true,
                 Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
                 | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
                 | Type::Float32 | Type::Float64 | Type::IntLit(_)
@@ -941,7 +948,22 @@ impl Type {
                 _ => return false,
             }
         }
-        true
+        !has_error
+            || Type::sealed_fields(from).is_some_and(|fields| {
+                !Type::may_be_error(fields)
+                    && variants.iter().any(|v| Type::sealed_fields(v).is_some_and(|m| Type::same_layout(fields, m)))
+            })
+    }
+
+    /// Whether a record of exactly `fields` could hold `"type": "error"`.
+    fn may_be_error(fields: &IndexMap<String, Type>) -> bool {
+        fields.get("type").is_some_and(|tag| !matches!(tag, Type::StrLit(literal) if literal != "error"))
+    }
+
+    /// An open record tagged `"type": "error"`: `Error` and its extensions.
+    pub fn is_error_shape(&self) -> bool {
+        matches!(self, Type::Object { fields, sealed: false, .. }
+            if matches!(fields.get("type"), Some(Type::StrLit(tag)) if tag == "error"))
     }
 
     /// THE sealed-record gate. `Some(fields)` iff `ty` is a `Type::Object { sealed: true }` whose
@@ -969,6 +991,9 @@ impl Type {
         fn typed(t: &Type) -> bool {
             !t.is_any_val() && !matches!(t, Type::Union(_))
         }
+        if Type::same_child_storage(inner_from, inner_to) {
+            return true;
+        }
         match (inner_from, inner_to) {
             (Type::Array(ef), Type::Array(et)) => Type::sum_type_eligible(et) && typed(ef),
             (Type::FixedArray(fs), Type::FixedArray(ts)) => {
@@ -977,6 +1002,23 @@ impl Type {
                     && fs.iter().all(typed)
             }
             _ => false,
+        }
+    }
+
+    /// Whether `a` and `b` differ only in how they spell a recursive sum's child: the alias reference
+    /// or the sum itself, at any depth of lists, tuples and maps. Both are stored the same way, so a
+    /// value passes between them as it is.
+    pub fn same_child_storage(a: &Type, b: &Type) -> bool {
+        match (a, b) {
+            (Type::Named(n), other) | (other, Type::Named(n)) => {
+                a == b || Type::unique_sum_alias_body(n).is_some_and(|body| Type::same_sum_tags(&body, other))
+            }
+            (Type::Array(x), Type::Array(y)) => Type::same_child_storage(x, y),
+            (Type::FixedArray(xs), Type::FixedArray(ys)) => {
+                xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| Type::same_child_storage(x, y))
+            }
+            (Type::Map { value: x, .. }, Type::Map { value: y, .. }) => Type::same_child_storage(x, y),
+            _ => a == b,
         }
     }
 

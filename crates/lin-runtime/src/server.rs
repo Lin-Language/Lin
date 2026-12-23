@@ -427,9 +427,8 @@ pub unsafe extern "C-unwind" fn lin_serve(
 
         let wire = match parsed {
             Some(req) => {
-                // Build the request object (owned), hand it to the handler. The handler
-                // consumes its argument per Lin's arg-passing convention (same as the
-                // worker message path), so we do NOT release `req_obj` here.
+                // The handler borrows the request object and returns an owned result, the same
+                // convention as a worker's message handler.
                 let req_obj = build_request_object(&req);
                 let outcome = crate::fault::with_async_boundary(|| {
                     call_serve_handler(handler_fn, handler_env, has_env, req_obj)
@@ -437,13 +436,13 @@ pub unsafe extern "C-unwind" fn lin_serve(
                 match outcome {
                     Ok(resp) => {
                         let wire = serialize_response(resp);
-                        // The handler returns its result owned; release it after serializing.
-                        if !resp.is_null() {
-                            crate::tagged::lin_tagged_release(resp);
-                        }
+                        crate::async_rt::release_handler_temps(req_obj, resp);
                         wire
                     }
-                    Err(_) => wire_response(500, &[], "Internal Server Error"),
+                    Err(_) => {
+                        crate::async_rt::release_handler_temps(req_obj, std::ptr::null_mut());
+                        wire_response(500, &[], "Internal Server Error")
+                    }
                 }
             }
             None => wire_response(400, &[], "Bad Request"),
