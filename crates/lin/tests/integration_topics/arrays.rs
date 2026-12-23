@@ -8158,6 +8158,289 @@ message(async((): Null =>
     assert_eq!(run(src), vec!["Runtime error: cannot store a String into a flat Int32 array"; 2]);
 }
 
+// `take`, `drop`, `slice` and `reverse` of a list are one bulk copy (`lin_list_copy` /
+// `lin_list_reversed`). The result shares the elements, never the list's own storage.
+#[test]
+fn test_list_copies_are_independent_of_their_source() {
+    assert_union_case(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { take, drop, range, map } from "std/iter"
+import { push, slice, reverse } from "std/array"
+type P = { "n": Int32, "name": String }
+val show = (label: String, xs: Int32[], ys: Int32[]): Null => print("${label} ${toString(xs)} ${toString(ys)}")
+
+val ints: Int32[] = [1, 2, 3, 4, 5]
+val a = ints.take(3)
+val b = ints.drop(3)
+val c = ints.slice(1, -1)
+val d = ints.reverse()
+a[0] = 100
+b[0] = 200
+c[0] = 300
+d[0] = 400
+ints[1] = 20
+push(a, 6)
+show("ints", ints, a)
+show("parts", b, c)
+show("rev", d, ints.reverse())
+show("bounds", ints.take(-1), ints.drop(-1))
+show("over", ints.take(9), ints.drop(9))
+show("empty", ints.take(0).reverse(), ints.slice(4, 2))
+
+val floats: Float64[] = [1.5, 2.5, 3.5]
+print("${toString(floats.reverse())} ${toString(floats.drop(1))}")
+val bytes: UInt8[] = [1u8, 2u8, 3u8]
+print(toString(bytes.reverse().take(2)))
+val flags: Boolean[] = [true, false, false]
+print(toString(flags.reverse()))
+
+val strs: String[] = range(0, 4).map(i => "s${i}")
+val s = strs.reverse()
+val t = strs.drop(2)
+s[0] = "x"
+t[0] = "y"
+print("${toString(strs)} ${toString(s)} ${toString(t)} ${toString(strs.take(2))}")
+
+val nested: Int32[][] = [[1], [2], [3]]
+val inner = nested.reverse()
+push(inner[0], 9)
+print("${toString(nested)} ${toString(inner)}")
+
+val rows: P[] = range(0, 3).map(i => { "n": i, "name": "r${i}" })
+val some = rows.drop(1)
+val back = rows.reverse()
+some[0]["n"] = 41
+back[0] = { "n": 7, "name": "new" }
+push(some, { "n": 8, "name": "extra" })
+print("${toString(rows)}")
+print("${toString(some)}")
+print("${toString(back)}")
+
+val mixed: (Int32 | String)[] = [1, "two", 3]
+print(toString(mixed.reverse().take(2)))
+val gaps: (Int32 | Null)[] = [1, null, 3]
+print(toString(gaps.drop(1)))
+"#,
+        &[
+            "ints [1, 20, 3, 4, 5] [100, 2, 3, 6]",
+            "parts [200, 5] [300, 3, 4]",
+            "rev [400, 4, 3, 2, 1] [5, 4, 3, 20, 1]",
+            "bounds [] [1, 20, 3, 4, 5]",
+            "over [1, 20, 3, 4, 5] []",
+            "empty [] []",
+            "[3.5, 2.5, 1.5] [2.5, 3.5]",
+            "[3, 2]",
+            "[false, false, true]",
+            r#"["s0", "s1", "s2", "s3"] ["x", "s2", "s1", "s0"] ["y", "s3"] ["s0", "s1"]"#,
+            "[[1], [2], [3, 9]] [[3, 9], [2], [1]]",
+            r#"[{"n": 0, "name": "r0"}, {"n": 41, "name": "r1"}, {"n": 2, "name": "r2"}]"#,
+            r#"[{"n": 41, "name": "r1"}, {"n": 2, "name": "r2"}, {"n": 8, "name": "extra"}]"#,
+            r#"[{"n": 7, "name": "new"}, {"n": 41, "name": "r1"}, {"n": 0, "name": "r0"}]"#,
+            r#"[3, "two"]"#,
+            "[null, 3]",
+        ],
+    );
+}
+
+// A list reached through `AnyVal` can be stored tagged under its static type: the copy of one reads
+// as its type says, and writing to the copy or the source is not seen by the other.
+#[test]
+fn test_list_copies_of_a_tagged_list() {
+    assert_union_case(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { take, drop, reduce } from "std/iter"
+import { slice, reverse, sum } from "std/array"
+type P = { "n": Int32 }
+type Ints = Int32[]
+type Ps = P[]
+val anyInts: AnyVal = [1, 2, 3, 4]
+val anyRows: AnyVal = [{ "n": 1 }, { "n": 2 }, { "n": 3 }]
+val run = (ints: Int32[], rows: P[]): Null =>
+  val a = ints.drop(1)
+  val b = ints.reverse()
+  val c = rows.reverse()
+  val d = rows.take(2)
+  a[0] = 50
+  ints[3] = 40
+  print("${toString(ints)} ${toString(a)} ${toString(b)} ${ints.slice(1).sum()}")
+  c[0]["n"] = 30
+  print("${toString(rows)} ${toString(c)} ${toString(d)} ${d.reduce(0, (acc, p) => acc + p["n"])}")
+if anyInts is Ints && anyRows is Ps then run(anyInts, anyRows) else print("no")
+"#,
+        &[
+            "[1, 2, 3, 40] [50, 3, 4] [4, 3, 2, 1] 45",
+            r#"[{"n": 1}, {"n": 2}, {"n": 30}] [{"n": 30}, {"n": 2}, {"n": 1}] [{"n": 1}, {"n": 2}] 3"#,
+        ],
+    );
+}
+
+// The copy of a list widened to `AnyVal` still refuses an element its type rules out.
+#[test]
+fn test_list_copy_keeps_its_element_type_when_widened() {
+    let err = run_failing_binary(
+        r#"import { print } from "std/io"
+import { take } from "std/iter"
+val put = (v: AnyVal): Null => v[0] = 1
+val strs: String[] = ["a", "b"]
+put(strs.take(1))
+print("unreachable")
+"#,
+    );
+    assert!(err.contains("not of the list's element type"), "{err}");
+}
+
+// Copies of a list shared between threads are each thread's own.
+#[test]
+fn test_list_copies_of_a_list_shared_between_threads() {
+    assert_union_case(
+        r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { async, await } from "std/async"
+import { take, drop, map, range } from "std/iter"
+import { reverse, sum } from "std/array"
+val names: String[] = range(0, 50).map(i => "n${i}")
+val nums: Int32[] = range(0, 50).map(i => i)
+val job = (k: Int32): Int32 =>
+  val mine = nums.reverse().drop(k).take(3)
+  mine[0] = mine[0] + 1000
+  val labels = names.drop(k).take(2).reverse()
+  labels[0] = "z"
+  return mine.sum()
+val ps = range(0, 8).map(k => async(() => job(k)))
+print(toString(ps.map(p => await(p))))
+print("${nums.take(3).sum()} ${names.take(2).join(",")}")
+"#,
+        &["[1144, 1141, 1138, 1135, 1132, 1129, 1126, 1123]", "3 n0,n1"],
+    );
+}
+
+#[test]
+fn test_list_copies_do_not_leak() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ take, drop, range, map, for }} from "std/iter"
+import {{ slice, reverse, length }} from "std/array"
+type P = {{ "n": Int32, "name": String }}
+var t = 0
+range(0, {n}).for(i =>
+  val strs = [ "a${{i}}", "b${{i}}", "c${{i}}" ]
+  val rows: P[] = [ {{ "n": i, "name": "p${{i}}" }} ]
+  val nested = [[i], [i + 1]]
+  t = t + strs.drop(1).reverse().take(1).length() + rows.reverse().slice(0).length() + nested.reverse().drop(1).length()
+)
+print(toString(t))
+"#
+            )
+        },
+        "list_copies",
+    );
+}
+
+#[test]
+fn test_list_copies_and_string_reads_stay_bulk() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { take, drop, find } from "std/iter"
+import { reverse, length } from "std/array"
+val rotate = (xs: Int32[], cut: Int32): Int32[] => xs.drop(cut).reverse().take(cut)
+val six = (ws: String[]): String | Null => ws.find(w => length(w) == 6)
+print(toString(rotate([1, 2, 3], 1)))
+print(toString(six(["abcdef"])))
+"#,
+    );
+    let rotate = ir_function(&ir, "rotate");
+    assert!(!rotate.contains("_array_push"), "a list copy pushes per element:\n{rotate}");
+    assert!(ir.contains("call ptr @lin_list_copy("), "take and drop are not bulk copies");
+    assert!(ir.contains("call ptr @lin_list_reversed("), "reverse is not a bulk copy");
+    assert!(ir.contains("slot_ok"), "a tagged list element is read through a call");
+    assert!(ir.contains("slen_fast"), "a string's length is not open-coded");
+}
+
+// `filter(…).map((x, i) => …).sum()` folds inside the chain's loop. The position a callback is given
+// after a `filter` is its position in the filtered list.
+#[test]
+fn test_total_of_a_chain_counts_positions_after_the_filter() {
+    assert_union_case(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter, map, range } from "std/iter"
+import { sum, product } from "std/array"
+type P = { "n": Int32, "on": Boolean }
+type Ints = Int32[]
+val ints: Int32[] = [5, 6, 7, 8, 9, 10]
+print(toString(ints.filter(x => x % 2 == 0).map((x, i) => x * (i + 1)).sum()))
+print(toString(ints.filter((x, i) => i > 1).map((x, i) => i).sum()))
+print(toString(ints.filter(x => x > 5).filter((x, i) => i % 2 == 0).map((x, i) => x * 100 + i).sum()))
+print(toString(ints.filter(x => x > 7).map((x, i) => x - i).product()))
+print(toString(ints.filter(x => x > 99).map(x => x).sum()))
+print(toString(ints.filter(x => x > 99).map(x => x).product()))
+print(toString(range(0, 5).map((x, i) => x + i).sum()))
+val rows: P[] = range(0, 6).map(i => { "n": i * 10, "on": i % 2 == 1 })
+print(toString(rows.filter(p => p["on"]).map((p, i) => p["n"] + i).sum()))
+val floats: Float64[] = [1.5, 2.0, 4.0]
+print(toString(floats.filter(x => x < 3.0).map((x, i) => x * 2.0).sum()))
+val small: Int8[] = [100i8, 100i8]
+print(toString(small.map(x => x).sum()))
+val logged = ints.filter(x =>
+  print("f${x}")
+  return x > 8
+).map((x, i) =>
+  print("m${x} ${i}")
+  return x
+).sum()
+print(toString(logged))
+val anyInts: AnyVal = [1, 2, 3]
+if anyInts is Ints then print(toString(anyInts.filter(x => x > 1).map((x, i) => x * 10 + i).sum()))
+"#,
+        &[
+            "52", "6", "2403", "512", "0", "1", "20", "93", "7.0", "-56",
+            "f5", "f6", "f7", "f8", "f9", "m9 0", "f10", "m10 1", "19", "51",
+        ],
+    );
+}
+
+#[test]
+fn test_total_of_a_chain_builds_no_list() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter, map } from "std/iter"
+import { sum } from "std/array"
+val total = (xs: Int32[]): Int32 => xs.filter(x => x > 1).map((x, i) => x * i).sum()
+print(toString(total([1, 2, 3])))
+"#,
+    );
+    let total = ir_function(&ir, "total");
+    assert!(!total.contains("array_alloc"), "the chain still builds a list to add up:\n{total}");
+}
+
+#[test]
+fn test_string_list_index_out_of_bounds_still_faults() {
+    let err = run_failing_binary(
+        r#"import { print } from "std/io"
+val ws: String[] = ["a", "b"]
+val at = (i: Int32): String => ws[i]
+print(at(1))
+print(at(2))
+"#,
+    );
+    assert!(err.contains("array index 2 out of bounds (len 2)"), "{err}");
+    let err = run_failing_binary(
+        r#"import { print } from "std/io"
+val ws: String[] = ["a", "b"]
+val at = (i: Int32): String => ws[i]
+print(at(0 - 1))
+"#,
+    );
+    assert!(err.contains("array index -1 out of bounds"), "{err}");
+}
+
 // #1122: an `AnyVal` stored in a typed list by a call is checked as `a[0] = y` checks it.
 #[test]
 fn test_a_dynamic_value_stored_by_a_call_is_checked_like_an_index_store() {
@@ -8235,5 +8518,74 @@ print(records)
     assert_eq!(out[4], "[{\"n\": 8}]");
     if let Some(san) = run_asan_case_full(&src, None, true, true, true) {
         assert_eq!(san, out);
+    }
+}
+
+/// `sum` and `product` after a `flatMap` add up the finished list: folding inside the chain's loop
+/// builds every inner list at a much higher cost.
+#[test]
+fn test_total_of_a_flat_map_chain_allocates_no_more_than_the_listed_form() {
+    const PAIR: &str = "flatMap(x => [x, x + r])";
+    let chains = [
+        ("first", format!("xs.{PAIR}.map(x => x + 1).filter(x => x % 3 != 0)")),
+        ("middle", format!("xs.map(x => x + 1).{PAIR}.filter(x => x % 3 != 0)")),
+        ("last", format!("xs.map(x => x + 1).filter(x => x % 3 != 0).{PAIR}")),
+    ];
+    for (position, chain) in &chains {
+        for total in ["sum", "product"] {
+            let program = |step: String| {
+                format!(
+                    r#"import {{ print }} from "std/io"
+import {{ range, map, filter, flatMap, for }} from "std/iter"
+import {{ sum, product }} from "std/array"
+val xs: Int32[] = range(0, 1000).map(i => i % 7)
+var t = 0
+range(0, 1).for(r =>
+{step}
+)
+print(t)
+"#
+                )
+            };
+            let direct = program(format!("  t = t + {chain}.{total}()"));
+            let listed = program(format!("  val ys = {chain}\n  t = t + ys.{total}()"));
+            let tag = format!("flatmap_{total}_{position}");
+            let Some((live, allocs)) = leak_counts_with_leak_runtime_env(&direct, &tag, &[]) else { return };
+            let (_, listed_allocs) = leak_counts_with_leak_runtime_env(&listed, &tag, &[]).unwrap();
+            assert!(live < 16, "{total} with flatMap {position} leaks: live_allocs={live}");
+            assert!(
+                allocs <= listed_allocs + 4,
+                "{total} with flatMap {position}: total_allocs={allocs}, listed form {listed_allocs}"
+            );
+            assert_eq!(run(&direct), run(&listed));
+        }
+    }
+}
+
+/// A float total behind a `filter` adds up the finished list; behind `map` alone it folds in the loop.
+#[test]
+fn test_float_total_of_a_filtered_chain_is_not_folded_into_it() {
+    let program = |step: &str| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, map, filter, for }} from "std/iter"
+import {{ sum, push }} from "std/array"
+val xs: Float64[] = []
+range(0, 100).for(i => push(xs, i))
+var t: Float64 = 0.0
+range(0, 50).for(r =>
+{step}
+)
+print(t)
+"#
+        )
+    };
+    for (chain, folded) in [("xs.filter(x => x > r)", false), ("xs.map(x => x + r)", true)] {
+        let direct = program(&format!("  t = t + {chain}.sum()"));
+        let listed = program(&format!("  val ys = {chain}\n  t = t + ys.sum()"));
+        let Some((_, allocs)) = leak_counts_with_leak_runtime_env(&direct, "float_total", &[]) else { return };
+        let (_, listed_allocs) = leak_counts_with_leak_runtime_env(&listed, "float_total", &[]).unwrap();
+        assert_eq!(allocs + 50 <= listed_allocs, folded, "{chain}: total_allocs={allocs}, listed form {listed_allocs}");
+        assert_eq!(run(&direct), run(&listed));
     }
 }
