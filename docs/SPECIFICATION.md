@@ -871,6 +871,10 @@ spread list the fields in the order of the type they are read at. Arrays *of* re
 are pointer-backed (each element a shared sealed pointer), so `push` shares rather
 than copies. Records have **reference semantics** — `val b = a` makes `b` and `a`
 the same record, and mutation through a parameter is visible to all aliases.
+A record put into a union with `Null`, `Error` or other record types is that same record, not a
+copy: a write made through the union is seen by every other holder. (A record converted to a type
+with other fields is still a copy, as below, and so is a record that could itself pass `is Error`,
+because of its `type` field, put into a union with `Error`.)
 Every record is mutable: there is no `mut` or read-only modifier. The compiler infers which
 record types no code of the program ever writes and may then hold such a record by value
 instead of by reference (`docs/PERFORMANCE.md` § Immutability inference and § Copy records); a record that is never written behaves the same
