@@ -11637,3 +11637,29 @@ print(if faulted is Error then "faulted" else "no fault")
     }
     assert_eq!(run_asan_case(src, false, false), Some(want));
 }
+
+// A record array converts the value stored through an `AnyVal` view, so it must release the value it
+// was handed.
+#[test]
+fn test_set_through_an_anyval_view_of_a_record_array_does_not_leak_per_call() {
+    assert_no_per_call_leak(|n| format!(r#"import {{ print }} from "std/io"
+import {{ set }} from "std/array"
+import {{ range, for }} from "std/iter"
+type Heap = {{ "n": Int64[] }}
+type Flat = {{ "a": Int32, "b": Int32 }}
+val once = (i: Int64): Null =>
+  val heap: Heap[] = [{{ "n": [7, 8] }}]
+  val view: AnyVal = heap
+  set(view, 0, {{ "n": [i] }})
+  view[0] = {{ "n": [i, i] }}
+  val item: Heap = {{ "n": [i] }}
+  set(view, 0, item)
+  val flat: Flat[] = [{{ "a": 1, "b": 2 }}]
+  val flatView: AnyVal = flat
+  set(flatView, 0, {{ "a": 3, "b": 4 }})
+  val wide = {{ "b": 6, "a": 5 }}
+  set(flatView, 0, wide)
+  print("${{heap}} ${{flat}} ${{item}} ${{wide}}")
+range(0, {n}).for(i => once(i))
+"#), "anyview_set_record");
+}
