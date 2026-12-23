@@ -42,6 +42,10 @@ pub enum Intrinsic {
     Length,
     Push,
     Concat,
+    /// `append(list, item)`: a new list, or `list` extended (`codegen/spread_reuse.rs`).
+    ArrayAppend,
+    /// `concat(a, b)` of two lists, boxed: a new list, or `a` extended.
+    ArrayConcat,
     StringConcat,
     /// Single-allocation multi-part string build: `lin_string_build_n(parts_ptr, n)`.
     /// All `n` input parts are BORROWED (read-only). Returns a fresh +1 string.
@@ -64,6 +68,10 @@ pub enum Intrinsic {
     FlatArrayIsPacked(FlatElemKind),
     /// Whether a list holds packed records, rather than tagged values.
     ArrayIsRecords,
+    /// `(arr, start, end) -> T[]`: a fresh list of `arr[start..end]`, bounds clamped, sharing the elements.
+    ListCopy,
+    /// `(arr) -> T[]`: a fresh list of `arr`'s elements last to first.
+    ListReversed,
     /// `(arr, i)`: element `i` unboxed, whether or not the buffer is packed with this kind.
     FlatArrayGetChecked(FlatElemKind),
     FlatArrayGet(FlatElemKind),
