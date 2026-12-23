@@ -2562,7 +2562,7 @@ def window_case(rng):
             lines = before + statements + ["print(toString(%s))" % result, "return null"]
             return "%s.for(w =>\n%s\n  )" % (receiver, "\n".join("    " + l for l in lines))
         if step == "reduce":
-            return 'print(%s.reduce("", %s))' % (receiver, callback("(a, w)", [], '"${a}|${toString(%s)}"' % result))
+            return 'print(%s.reduce("", %s))' % (receiver, callback("(z, w)", [], '"${z}|${toString(%s)}"' % result))
         return "print(toString(%s.%s(%s)))" % (receiver, step, callback("w", [], result))
 
     def model():
