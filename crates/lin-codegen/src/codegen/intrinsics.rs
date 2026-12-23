@@ -1242,12 +1242,22 @@ impl<'ctx> Codegen<'ctx> {
                 let fnv = self.get_or_declare_fn(name, ptr_ty.fn_type(&[ptr_ty.into()], false));
                 self.builder.call(fnv, &[s.into()], "ir_stream_compress").try_as_basic_value().unwrap_basic()
             }
-            // concat(a, b): (stream, stream) → Stream. BOTH streams are moved into the adapter.
+            // concat(a, b) → Stream. Either side may be a list, which the runtime takes as a box.
             Intrinsic::StreamConcat => {
-                let a = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
-                let b = args.get(1).copied().unwrap_or_else(|| ptr_ty.const_null().into());
+                let mut sides = Vec::new();
+                for i in 0..2 {
+                    let orig = args.get(i).copied().unwrap_or_else(|| ptr_ty.const_null().into());
+                    let ty = arg_tys.get(i).cloned().unwrap_or(Type::Null);
+                    let raw_nr = Self::arg_is_raw_nullable_record(arg_reprs, i);
+                    let side = if matches!(ty, Type::Stream(_)) { orig } else { self.box_arg_for_runtime(orig, &ty, raw_nr) };
+                    sides.push((orig, side, ty, raw_nr));
+                }
                 let fnv = self.get_or_declare_fn("lin_stream_concat", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                self.builder.call(fnv, &[a.into(), b.into()], "ir_stream_concat").try_as_basic_value().unwrap_basic()
+                let r = self.builder.call(fnv, &[sides[0].1.into(), sides[1].1.into()], "ir_stream_concat").try_as_basic_value().unwrap_basic();
+                for (i, (orig, side, ty, raw_nr)) in sides.into_iter().enumerate() {
+                    self.release_materialised_sum_box(orig, side, &ty, raw_nr, arg_reprs.get(i));
+                }
+                r
             }
             Intrinsic::StreamWrite | Intrinsic::StreamWriteLines => {
                 let s = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());

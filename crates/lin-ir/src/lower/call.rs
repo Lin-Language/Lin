@@ -800,8 +800,9 @@ pub(crate) fn stream_combinator_intrinsic_name(sym: &str, args: &[TypedExpr]) ->
     // The receiver must be DEFINITELY a stream — not a mixed `Array | Iterator | Stream` union
     // (which would mean the eager array body must still run). A bare `Stream(_)` is the only shape
     // that reaches a concrete call site here (the checker resolves the receiver before lowering).
-    let arg0_is_stream = args.first().map(|a| matches!(a.ty(), Type::Stream(_))).unwrap_or(false);
-    if !arg0_is_stream {
+    // (`concat` is lazy when either of its two sources is a stream)
+    let sources = if export == "concat" { 2 } else { 1 };
+    if !args.iter().take(sources).any(|a| matches!(a.ty(), Type::Stream(_))) {
         return None;
     }
     lin_common::inline_lowered::std_iter_stream_intrinsic(export)
