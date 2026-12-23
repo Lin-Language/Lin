@@ -190,8 +190,9 @@ pub struct Checker {
     pub(crate) rec_keep: std::collections::HashSet<u32>,
     /// Where an identifier is the callee of a call, not a value.
     callee_starts: std::collections::HashSet<u32>,
-    /// The typed source of a call that `split_call_on_stream` has to finish.
-    split_source: Option<TypedExpr>,
+    /// The typed arguments, up to the source that may be a stream, of a call that
+    /// `split_call_on_stream` has to finish.
+    split_sources: Vec<TypedExpr>,
     /// Phase 4.5b: element-type hint for an INTERMEDIATE `val <name> = lin_array_allocate(..)`
     /// binding inside a combinator whose declared return is `Array(elem)`. When the active value
     /// binding's name matches `.0` and its RHS is a fresh `lin_array_allocate` call, `check_stmt`
@@ -511,7 +512,7 @@ impl Checker {
             numeric_tvs: std::collections::HashSet::new(),
             rec_keep: std::collections::HashSet::new(),
             callee_starts: std::collections::HashSet::new(),
-            split_source: None,
+            split_sources: Vec::new(),
             array_alloc_elem_hint: None,
             import_origins: std::collections::HashMap::new(),
             source_dir: None,
