@@ -33,7 +33,6 @@ impl<'ctx> Codegen<'ctx> {
         self.layout_node(target, &named, &mut HashMap::new())
     }
 
-    /// Whether a value of `ty` can hold a list of records typed code reads as a pointer array.
     /// Whether typed code may read a value of `ty` as copies of its stored elements.
     pub(crate) fn holds_union_container(ty: &Type, named_defs: &[(String, Type)]) -> bool {
         let is_container = |t: &Type| match t {
@@ -44,6 +43,7 @@ impl<'ctx> Codegen<'ctx> {
         Self::any_type_part(ty, &mut Vec::new(), named_defs, &is_container)
     }
 
+    /// Whether a value of `ty` can hold a list of records typed code reads as a pointer array.
     pub(crate) fn holds_record_list(ty: &Type, named_defs: &[(String, Type)]) -> bool {
         let is_list = |t: &Type| Self::sealed_array_elem(t).is_some();
         Self::any_type_part(ty, &mut Vec::new(), named_defs, &is_list)

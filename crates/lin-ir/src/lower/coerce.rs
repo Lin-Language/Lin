@@ -1213,6 +1213,13 @@ pub(crate) fn is_fresh_nr_box(value_ty: &Type, slot_ty: &Type) -> bool {
         && !crate::repr::is_named_nullable_union(slot_ty)
 }
 
+/// The box a tuple slot holds for the sum value `t`: the value itself, not a copy.
+pub(crate) fn box_sum_for_slot(t: Temp, builder: &mut FuncBuilder) -> Temp {
+    let dst = builder.alloc_temp(Type::TypeVar(u32::MAX));
+    builder.emit(Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::BoxSum, args: vec![t], ret_ty: Type::TypeVar(u32::MAX) });
+    dst
+}
+
 /// Coerce a value temp to a slot's declared type when their runtime representations
 /// differ (box concrete → union, or unbox union → concrete). Returns the (possibly new)
 /// temp; a no-op when representations match.
