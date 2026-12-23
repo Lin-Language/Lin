@@ -807,10 +807,11 @@ impl Checker {
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
         let typed = self.infer_call_proven(func, args, partial, span)?;
-        match self.split_source.take() {
-            Some(source) => self.split_call_on_stream(func, args, span, source),
-            None => Ok(typed),
+        let sources = std::mem::take(&mut self.split_sources);
+        if sources.is_empty() {
+            return Ok(typed);
         }
+        self.split_call_on_stream(func, args, span, sources)
     }
 
     fn infer_call_proven(
@@ -1353,12 +1354,11 @@ impl Checker {
                     }
                     // A source that may be a stream is split here, before the rest of the call is
                     // typed: each branch types it for itself.
-                    if i == 0 && !partial {
-                        if let Some(source) = partially_typed[0].take_if(|t| self.splits_on_stream(func, t)) {
-                            self.in_tail_position = prev_tail;
-                            self.split_source = Some(source);
-                            return Ok(TypedExpr::NullLit(span));
-                        }
+                    // (`concat` has a second source)
+                    if !partial && partially_typed[i].as_ref().is_some_and(|t| self.splits_on_stream(func, i, t)) {
+                        self.in_tail_position = prev_tail;
+                        self.split_sources = partially_typed.drain(..=i).flatten().collect();
+                        return Ok(TypedExpr::NullLit(span));
                     }
                 }
                 // Second sub-pass: collect substitutions from the deferred integer-literal and empty
@@ -2288,7 +2288,10 @@ impl Checker {
                         }
                     }
                 }
-                self.streamish_combinator_ret(callee, result_type, &arg0.ty())
+                // `concat` is lazy when either of its two sources is a stream.
+                let sources = if self.is_std_iter_concat(callee) { 2 } else { 1 };
+                let source = typed_args.iter().take(sources).map(|a| a.ty()).find(is_definitely_stream);
+                self.streamish_combinator_ret(callee, result_type, &source.unwrap_or_else(|| arg0.ty()))
             } else {
                 result_type
             }

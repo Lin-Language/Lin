@@ -14,9 +14,9 @@
 // Parameters (identical across all languages): ROWS=60000, ROUNDS=600, TOP=500.
 import { print } from "std/io"
 import { toString } from "std/string"
-import { push, length, slice, sortBy, partition, groupBy, minBy } from "std/array"
+import { length, slice, sortBy, partition, groupBy, minBy } from "std/array"
 import { values } from "std/object"
-import { for, range, reduce } from "std/iter"
+import { range, map, reduce } from "std/iter"
 import { toInt32 } from "std/number"
 
 val ROWS = 60000
@@ -27,40 +27,39 @@ type Row = { "id": Int32, "region": String, "qty": Int32, "price": Int64, "score
 
 val next = (s: Int64): Int64 => (s * 16807i64) % 2147483647i64
 
-val rows: Row[] = []
 var state = 2024i64
-range(0, ROWS).for(i =>
+val rows: Row[] = range(0, ROWS).map(i =>
   val s1 = next(state)
   val s2 = next(s1)
   val s3 = next(s2)
   val s4 = next(s3)
   state = s4
-  push(rows, {
+  return {
     "id": i,
-    "region": "r${toString(toInt32(s1 % 16i64))}",
+    "region": "r${s1 % 16i64}",
     "qty": toInt32(s2 % 50i64) + 1,
     "price": s3 % 100000i64 + 100i64,
     "score": toInt32(s4 % 100i64)
-  })
+  }
 )
 
-var total = 0i64
-range(0, ROUNDS).for(r =>
+val total = range(0, ROUNDS).reduce(0i64, (total, r) =>
   val t = (r * 7) % 100
-  val parts = rows.partition(row => row["score"] >= t)
-  val hi = parts[0]
-  val lo = parts[1]
+  val [hi, lo] = rows.partition(row => row["score"] >= t)
 
   val top = hi.sortBy(row => row["price"] * 100000i64 + row["id"]).slice(0, TOP)
   val topSum = top.reduce(0i64, (acc, row) => acc + row["qty"] * row["price"])
 
-  var groupAcc = 0i64
-  values(lo.groupBy(row => row["region"])).for(g =>
-    groupAcc = groupAcc + length(g) * 31i64 + g.minBy(row => row["price"])["price"]
-  )
+  val groupAcc = lo
+    .groupBy(row => row["region"])
+    .values()
+    .reduce(
+      0i64,
+      (acc, g) => acc + g.length() * 31i64 + g.minBy(row => row["price"])["price"]
+    )
 
   val best = hi.minBy(row => row["qty"] * 100000 + row["id"])
-  total = total + topSum + groupAcc + best["id"]
+  return total + topSum + groupAcc + best["id"]
 )
 
 print("RESULT=${toString(total)}")

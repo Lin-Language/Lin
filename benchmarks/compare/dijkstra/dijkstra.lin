@@ -15,8 +15,8 @@
 import { print } from "std/io"
 import { toString } from "std/string"
 import { toInt32 } from "std/number"
-import { arrayAllocateFilled, set, push, length } from "std/array"
-import { for, map, range } from "std/iter"
+import { arrayAllocateFilled, push } from "std/array"
+import { for, map, range, reduce, while } from "std/iter"
 
 val N = 90000
 val INF = 1000000000
@@ -26,59 +26,34 @@ type Edge = { "to": Int32, "w": Int32 }
 // adj[u] = the edges leaving u. Each slot gets its OWN array.
 val adj: Edge[][] = range(0, N).map((i): Edge[] => [])
 
-// Forward edges i -> i+1 .. i+8 (only those in range consume a random weight),
-// threading the LCG state functionally (TCO -> loop).
-val genFwd = (i: Int32, d: Int32, state: Int64): Int64 =>
-  if d > 8 then
-    state
-  else
-    val j = i + d
-    if j >= N then
-      genFwd(i, d + 1, state)
-    else
-      val s = (state * 16807i64) % 2147483647i64
-      val w = toInt32(s % 100i64) + 1
-      push(adj[i], { "to": j, "w": w })
-      genFwd(i, d + 1, s)
+var state = 1234i64
+val next = (): Int64 =>
+  state = (state * 16807i64) % 2147483647i64
+  return state
 
-// With probability 0.3, one extra "skip" edge i -> j (i < j < N).
-val genSkip = (i: Int32, state: Int64): Int64 =>
-  if i + 1 >= N then
-    state
-  else
-    val s1 = (state * 16807i64) % 2147483647i64
-    if s1 % 10i64 < 3i64 then
-      val span: Int64 = N - (i + 1)
-      val s2 = (s1 * 16807i64) % 2147483647i64
-      val j = (i + 1) + toInt32(s2 % span)
-      val s3 = (s2 * 16807i64) % 2147483647i64
-      val w = toInt32(s3 % 100i64) + 1
-      push(adj[i], { "to": j, "w": w })
-      s3
-    else
-      s1
+val addEdge = (from: Int32, to: Int32): Null =>
+  adj[from].push({ "to": to, "w": toInt32(next() % 100i64) + 1 })
 
-val genAll = (i: Int32, state: Int64): Null =>
-  if i >= N then
-    null
-  else
-    val s = genFwd(i, 1, state)
-    val s2 = genSkip(i, s)
-    genAll(i + 1, s2)
+range(0, N).for(i =>
+  // Forward edges i -> i+1 .. i+8; only those in range consume a random weight.
+  range(i + 1, i + 9).for(j => if j < N then addEdge(i, j) else null)
+  // With probability 0.3, one extra "skip" edge i -> j (i < j < N).
+  if i + 1 < N && next() % 10i64 < 3i64 then
+    val span: Int64 = N - (i + 1)
+    addEdge(i, i + 1 + toInt32(next() % span))
+)
 
-val ig = genAll(0, 1234i64)
-
-var dist = arrayAllocateFilled(N, INF)
-var visited = arrayAllocateFilled(N, false)
-set(dist, 0, 0)
+val dist = arrayAllocateFilled(N, INF)
+val visited = arrayAllocateFilled(N, false)
+dist[0] = 0
 
 // Linear-scan priority queue as two parallel Int32 arrays + a length counter.
 // Capacity bound: each edge relaxes at most once, plus the initial entry.
 val cap = N * 9 + 1
-var pqNode = arrayAllocateFilled(cap, 0)
-var pqDist = arrayAllocateFilled(cap, 0)
-set(pqNode, 0, 0)
-set(pqDist, 0, 0)
+val pqNode = arrayAllocateFilled(cap, 0)
+val pqDist = arrayAllocateFilled(cap, 0)
+pqNode[0] = 0
+pqDist[0] = 0
 var pqLen = 1
 
 val minFrom = (j: Int32, best: Int32): Int32 =>
@@ -89,36 +64,34 @@ val minFrom = (j: Int32, best: Int32): Int32 =>
   else
     minFrom(j + 1, best)
 
-val step = (): Null =>
+while(() =>
   if pqLen > 0 then
     val minIdx = minFrom(1, 0)
     val u = pqNode[minIdx]
     val last = pqLen - 1
-    set(pqNode, minIdx, pqNode[last])
-    set(pqDist, minIdx, pqDist[last])
+    pqNode[minIdx] = pqNode[last]
+    pqDist[minIdx] = pqDist[last]
     pqLen = last
-    if visited[u] == false then
-      set(visited, u, true)
+    if !visited[u] then
+      visited[u] = true
       val du = dist[u]
       adj[u].for(edge =>
         val v = edge["to"]
         val nd = du + edge["w"]
         if nd < dist[v] then
-          set(dist, v, nd)
-          set(pqNode, pqLen, v)
-          set(pqDist, pqLen, nd)
+          dist[v] = nd
+          pqNode[pqLen] = v
+          pqDist[pqLen] = nd
           pqLen = pqLen + 1
       )
-    step()
-step()
-
-var total = 0i64
-range(0, N).for(k =>
-  val d = dist[k]
-  if d < INF then total = total + d
+    true
+  else
+    false
 )
 
+val total = dist.reduce(0i64, (acc, d) => if d < INF then acc + d else acc)
+
 val targetDist: Int64 = dist[N - 1]
-val checksum = targetDist * 1000003i64 + (total - (total / 1000000000i64) * 1000000000i64)
+val checksum = targetDist * 1000003i64 + (total % 1000000000i64)
 
 print("RESULT=${toString(checksum)}")
