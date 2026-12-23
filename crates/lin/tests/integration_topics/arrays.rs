@@ -8214,7 +8214,7 @@ push(ints, seven)
 val wide: AnyVal[] = []
 push(wide, bad)
 val failed = await(async(() =>
-  val own: String[] = ["o" + "w"]
+  val own: String[] = ["ow"]
   push(own, bad)
 ))
 print(names)
