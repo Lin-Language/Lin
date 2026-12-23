@@ -778,7 +778,7 @@ Concretely:
   add(copy)                                     // ok: writes the copy
   ```
 - **A value that may be `null` is not stored in a list, map or `Shared` cell that cannot hold `null`.** `push`, `set`, and a generic that passes its value on to a store take their element type from every argument, so `push(ints, maybe)` would view `ints` as `(Int32 | Null)[]`; it is a compile error, as `ints[0] = maybe` is. Check for `null` first (`!= null`, `is`, `??`, `match`) or declare the container to hold it (`(Int32 | Null)[]`). A generic type parameter may stand for a type without `null`, so a `T | Null` is not stored in a `T[]` either.
-- **An `AnyVal` stored that way is checked when it runs,** as `strings[0] = value` checks it: `push(strings, value)` is a runtime error when the value is not a `String`, and so is `xs[0] = value` inside a generic once `xs` is a `String[]`. Where the index assignment is a compile error (an `AnyVal` into a record element, say), so is the call.
+- **An `AnyVal` stored that way is checked when it runs,** as `strings[0] = value` checks it: `push(strings, value)` is a runtime error when the value is not a `String`, and so is `xs[0] = value` inside a generic once `xs` is a `String[]`. Where the index assignment is a compile error (an `AnyVal` into a record element, say), so is the call. The same check applies to an `AnyVal` passed for a type parameter that a typed list or map argument fixes, such as the target of `lowerBound` over an `Int32[]`, which the comparison function then receives as an `Int32`. `indexOf` and `toBe` only compare for equality, so they take the value as it is. Where an argument fixes the parameter to an integer type, an `AnyVal` holding a whole float in the type's range also converts (`push(ints, value)` stores `2` for `2.0`); `2.5`, an infinity, NaN or an out-of-range number is a runtime error. `ints[0] = value` takes no float.
 - `Iterator<Person>` is assignable to `Iterator<AnyVal>`.
 - **A store through an `AnyVal` name is checked against the container's type.** A list, map or record viewed as `AnyVal` keeps the type of its elements, values or fields. A value of another kind, or a number the slot cannot hold exactly (`2.5` into an `Int32`, `300` into a `UInt8`), is a runtime fault, catchable at an `async` boundary. A whole number stored into a decimal slot, or `2.0` into an integer map value or field, is converted. A stored list, map or record whose representation differs from the one the type needs (a list of numbers of another width, say) is stored as a **converted copy**, so later writes to the value that was passed in do not reach the container; a list that is only tagged where a packed one is needed, and that no other thread can see, is packed in place and stays shared. The element type is the one the container was declared with: a later, wider or narrower view does not change it. A literal written where an `AnyVal` is expected has no declared element or field types, at any depth, and takes any value. **A write `v[k] = x` through an `AnyVal` with a whole-number key follows what `v` holds:** an element of a list, the entry `k` of an integer-keyed map, the key or field named `"k"` of a string-keyed map or record; any other value, or a key that is not a whole number or a String, is a runtime fault. Not checked: what is inside a value whose type is a union of two list types, two map types or two record types; the payload lists of tagged sum variants; the contents of `Shared` and `Promise` handles; functions' signatures; and tuple positions.
 - **Narrowing an `AnyVal` to a flat-array parameter** (`Int32[]`, `UInt8[]`, `Float64[]`, ...) aliases the original array only when its runtime element representation already matches the parameter. Otherwise (for example a parsed `[1, 2, 3]`, or an array of another numeric kind) the callee receives a **converted copy**, so its mutations (`push`, element stores, filling a buffer) do not propagate to the caller (ADR-009). To mutate a shared array, type it at its source, or use an `AnyVal[]` or generic `<T>` parameter, which alias.
@@ -1160,29 +1160,18 @@ once a value is typed as a named record, its extra fields are gone. Code that mu
 preserve arbitrary extra keys (a heterogeneous bag, a pass-through envelope) should
 type the value `AnyVal`, not a named record type.
 
-**A record stored in an anonymous generic record is copied (ADR-025, #372).** The rule above
-(a value whose layout is not exactly the target slot's is copied) also applies when a record is
-stored into a generic record whose field is a type parameter, such as `{ "v": T }` returned by
-`<T>(x: T): { "v": T }`. While `T` is a parameter that record is not a packed struct, so once
-`T` is bound to a record type `P` the value is stored as a **copy** of the argument and a read
-back through the wrapper (`w["v"]`) is a copy again. Mutations therefore do not cross the
-wrapper in either direction: a write to the original is not visible through the wrapper, a write
-to a value read back from the wrapper (`val b: P = w["v"]; b["x"] = 9`, or `w["v"]["x"] = 9`)
-is visible neither through the original nor through the wrapper. To keep a shared reference, use
-a record type that names the field's type (`{ "v": P }`, or a named `type Box = { "v": P }`),
-which does store the same record, or copy explicitly and treat the wrapper as a snapshot.
+**A record stored in an anonymous generic record is the same record.** `{ "v": T }` returned by
+`<T>(x: T): { "v": T }` holds the record it is given, as `{ "v": P }` does, so a write to the
+original is visible through the wrapper and a write through the wrapper reaches the original.
 
 ```txt
 type P = { "x": Int32 }
 val wrap = <T>(x: T): { "v": T } => { "v": x }
 
 val a: P = { "x": 1 }
-val w = wrap(a)            // w["v"] is a COPY of a
+val w = wrap(a)
 a["x"] = 7
-w["v"]["x"]                // 1 -- not 7
-val c: { "v": P } = { "v": a }
-a["x"] = 8
-c["v"]["x"]                // 8 -- a concrete field type stores the same record
+w["v"]["x"]                // 7
 ```
 
 ### 5.10 Utility Types and Type Operators
@@ -1636,6 +1625,11 @@ A single `match` arm may not combine `is` and `has` patterns — each arm uses o
 
 - For a named object type `T`, `value has T` is true if every field of `T` is **present** in `value` (its keys exist). Field *types* are **not** validated — that is what `is T` adds (§11.1). Extra fields are permitted.
 - For an inline shape `{ a, b }`, `value has { a, b }` is true if `value` is an object containing at least those keys.
+- A literal is compared by value: in `value has { "kind": "rect" }` the field must be present **and** equal `"rect"`, and `value has "rect"` is `value is "rect"`.
+- For a union `U`, `value has U` is true if `value has M` is true for any member `M`.
+- For any other type (a scalar, `Null`, a list or a map), `has T` tests what `is T` tests.
+
+`has` narrows nothing. `v has P` used as an expression gives the same answer as the match arm `has P`.
 
 So `has` is the presence-only check and `is` is the presence-and-type check; both allow extra fields. Use `has` to test/destructure shape when the field types are already known or unimportant, and `is` when a successful match must guarantee the fields' types (e.g. before narrowing an `AnyVal` value to a typed shape).
 
@@ -3917,9 +3911,11 @@ Use a named type to limit the output to the declared fields.
 
 ### 28.10 Comparison
 
-`<`, `<=`, `>`, `>=` on strings compare by codepoint order. On numbers, by mathematical value after widening (§21). On other types (Booleans, arrays, records, functions): compile-time error, as is ordering a number against a string. A union is ordered when all its non-null members are numbers or all are strings.
+`<`, `<=`, `>`, `>=` on strings compare by codepoint order. On numbers, by mathematical value after widening (§21). On other types (Booleans, arrays, records, functions): compile-time error, as is ordering a number against a string. A union is ordered when all its non-null members are numbers or all are strings. A `null` held by a statically typed nullable operand (`m["k"] < 3` on a missing key) orders before every number and string. A comparison of NaN with a number is `false`, whether or not the operand's type is a union.
 
-The key order used by `std/array`'s `sortBy` is a separate, wider order (booleans `false` before `true`, arrays lexicographically, object keys rejected at compile time); it is defined in `docs/STDLIB.md` and does not extend these operators.
+Where an operand is an `AnyVal`, the two kinds are known only when the program runs. Two numbers (of any widths) and two strings compare as above, and a comparison with NaN is `false`. Any other pair, `null` included, has no order and is a runtime fault naming both kinds (§24.2.2 catches it at an async boundary). As with typed operands, that includes a `BigInt` or `Decimal`, which `std/bignum` and `std/decimal` compare (`lt`, `lte`, `gt`, `gte`). `==` and `!=` never fault.
+
+The key order used by `std/array`'s `sortBy` and `searchBy` is a separate, wider order (booleans `false` before `true`, arrays lexicographically, object keys rejected at compile time); it is defined in `docs/STDLIB.md` and does not extend these operators.
 
 ### 28.11 `length()`
 

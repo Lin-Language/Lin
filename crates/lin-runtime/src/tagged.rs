@@ -454,6 +454,8 @@ fn anyval_kind_name(tag: u8) -> &'static str {
         TAG_PROMISE => "a Promise",
         TAG_STREAM => "a Stream",
         TAG_SHARED => "a Shared value",
+        TAG_BIGNUM => "a BigInt",
+        TAG_DECIMAL => "a Decimal",
         _ => "an opaque value",
     }
 }
@@ -502,6 +504,37 @@ pub unsafe extern "C-unwind" fn lin_anyval_expect(p: *const u8, expect: u32, lit
     crate::fault::runtime_fault(&format!(
         "Runtime error: an AnyVal value used as {name} is {actual} (check it with `match v is {name}` first)"
     ));
+}
+
+/// The integer of an `AnyVal` passed as an integer type: an integer that fits, or a float holding a
+/// whole number in range. Anything else is the fault [`lin_anyval_expect`] raises.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_anyval_whole_int(p: *const u8, kind: u32, expected: *const crate::string::LinString) -> i64 {
+    if !p.is_null() {
+        let tv = &*(p as *const TaggedVal);
+        if is_int_tag(tv.tag) {
+            if lin_tagged_int_fits(p, kind) != 0 {
+                return crate::decode::num_as_i128(tv.tag, tv.payload) as i64;
+            }
+        } else if matches!(tv.tag, TAG_FLOAT32 | TAG_FLOAT64) {
+            let v = lin_unbox_float64(p);
+            let (lo, above): (f64, f64) = match kind {
+                ANYVAL_EXPECT_INT8 => (-128.0, 128.0),
+                ANYVAL_EXPECT_INT16 => (-32768.0, 32768.0),
+                ANYVAL_EXPECT_INT32 => (i32::MIN as f64, -(i32::MIN as f64)),
+                ANYVAL_EXPECT_INT64 => (i64::MIN as f64, -(i64::MIN as f64)),
+                ANYVAL_EXPECT_UINT8 => (0.0, 256.0),
+                ANYVAL_EXPECT_UINT16 => (0.0, 65536.0),
+                ANYVAL_EXPECT_UINT32 => (0.0, 4294967296.0),
+                _ => (0.0, 18446744073709551616.0),
+            };
+            if v.fract() == 0.0 && v >= lo && v < above {
+                return v as i128 as i64;
+            }
+        }
+    }
+    lin_anyval_expect(p, kind, 0, expected);
+    unreachable!("an AnyVal that is no whole number in range is a fault")
 }
 
 /// Is the value boxed in `p` the integer `lit`? For an integer-literal field type (`IntLit(n)`),
@@ -672,6 +705,95 @@ pub unsafe extern "C" fn lin_tagged_cmp(a: *const u8, b: *const u8) -> i32 {
         }
         _ => at.cmp(&bt) as i32,
     }
+}
+
+/// An operand of an ordering comparison: the kinds that have an order (§28.10), or anything else.
+enum Ordered {
+    Int(i128),
+    Float(f64),
+    Str(*const crate::string::LinString),
+    Unordered,
+}
+
+unsafe fn ordered_operand(v: *const TaggedVal) -> (u8, Ordered) {
+    if v.is_null() {
+        return (TAG_NULL, Ordered::Unordered);
+    }
+    let (tag, p) = ((*v).tag, (*v).payload);
+    let kind = match tag {
+        TAG_INT8 => Ordered::Int((p as i8) as i128),
+        TAG_INT16 => Ordered::Int((p as i16) as i128),
+        TAG_INT32 => Ordered::Int((p as i32) as i128),
+        TAG_INT64 => Ordered::Int((p as i64) as i128),
+        TAG_UINT8 => Ordered::Int((p as u8) as i128),
+        TAG_UINT16 => Ordered::Int((p as u16) as i128),
+        TAG_UINT32 => Ordered::Int((p as u32) as i128),
+        TAG_UINT64 => Ordered::Int(p as i128),
+        TAG_FLOAT32 => Ordered::Float(f32::from_bits(p as u32) as f64),
+        TAG_FLOAT64 => Ordered::Float(f64::from_bits(p)),
+        TAG_STR => Ordered::Str(p as *const crate::string::LinString),
+        _ => Ordered::Unordered,
+    };
+    (tag, kind)
+}
+
+/// `a < b`, `a <= b`, `a > b` or `a >= b` (`op` 0 to 3) where an operand is an `AnyVal`. Faults
+/// unless both are numbers or both are strings. A comparison with NaN is false. Only READS its
+/// operands.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_anyval_order(a: *const u8, b: *const u8, op: u8) -> u8 {
+    use std::cmp::Ordering as O;
+    let (at, av) = ordered_operand(a as *const TaggedVal);
+    let (bt, bv) = ordered_operand(b as *const TaggedVal);
+    let order = match (av, bv) {
+        (Ordered::Int(x), Ordered::Int(y)) => Some(x.cmp(&y)),
+        (Ordered::Int(x), Ordered::Float(y)) => (x as f64).partial_cmp(&y),
+        (Ordered::Float(x), Ordered::Int(y)) => x.partial_cmp(&(y as f64)),
+        (Ordered::Float(x), Ordered::Float(y)) => x.partial_cmp(&y),
+        (Ordered::Str(x), Ordered::Str(y)) => Some(crate::string::lin_string_cmp(x, y).cmp(&0)),
+        _ => anyval_order_fault(at, bt, op),
+    };
+    order.is_some_and(|o| satisfies(o, op)) as u8
+}
+
+fn satisfies(order: std::cmp::Ordering, op: u8) -> bool {
+    use std::cmp::Ordering as O;
+    match op {
+        0 => order == O::Less,
+        1 => order != O::Greater,
+        2 => order == O::Greater,
+        _ => order != O::Less,
+    }
+}
+
+/// `lin_tagged_cmp` as `a < b`, `a <= b`, `a > b` or `a >= b` (`op` 0 to 3), for unions with a float
+/// member: a NaN is unordered against any number. Only READS its operands.
+#[no_mangle]
+pub unsafe extern "C" fn lin_union_float_order(a: *const u8, b: *const u8, op: u8) -> u8 {
+    let (at, av) = ordered_operand(a as *const TaggedVal);
+    let (bt, bv) = ordered_operand(b as *const TaggedVal);
+    let nan = |v: &Ordered| matches!(v, Ordered::Float(x) if x.is_nan());
+    if (nan(&av) && bt != TAG_NULL) || (nan(&bv) && at != TAG_NULL) {
+        return 0;
+    }
+    satisfies(lin_tagged_cmp(a, b).cmp(&0), op) as u8
+}
+
+#[cold]
+fn anyval_order_fault(a: u8, b: u8, op: u8) -> ! {
+    let (op, named) = [("<", "lt"), ("<=", "lte"), (">", "gt"), (">=", "gte")][(op & 3) as usize];
+    let library = [(TAG_BIGNUM, "BigInt", "std/bignum"), (TAG_DECIMAL, "Decimal", "std/decimal")]
+        .into_iter()
+        .find(|(tag, ..)| *tag == a || *tag == b);
+    let advice = match library {
+        Some((_, ty, module)) => format!("the operators do not order a {ty}; compare two with `{named}` from {module}"),
+        None => "only two numbers or two strings have an order (check an AnyVal value with `match v is X` first)".to_string(),
+    };
+    crate::fault::runtime_fault(&format!(
+        "Runtime error: cannot order {} against {} with `{op}`: {advice}",
+        anyval_kind_name(a),
+        anyval_kind_name(b),
+    ))
 }
 
 /// Rank of a runtime tag in the `sortBy` key order (`lin_tagged_sort_cmp`): keys of different

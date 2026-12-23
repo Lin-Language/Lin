@@ -3280,3 +3280,277 @@ print(walk(20))
     let (with, without) = (binary_len(true), binary_len(false));
     assert!(with < without + 64 * 1024, "unrolled {with} bytes, not unrolled {without}");
 }
+
+#[test]
+fn test_ordering_an_anyval_of_a_kind_with_no_order_is_a_fault() {
+    for (left, right, kinds) in [
+        ("\"s\"", "1", "String against Int32"),
+        ("1.5", "\"s\"", "Float64 against String"),
+        ("null", "1", "Null against Int32"),
+        ("true", "false", "Boolean against Boolean"),
+        ("[1]", "[1]", "an array against an array"),
+        ("{ \"a\": 1 }", "2", "an object against Int32"),
+    ] {
+        for op in ["<", "<=", ">", ">="] {
+            let err = run_expect_err(&format!("val a: AnyVal = {left}\nval b: AnyVal = {right}\nval x = a {op} b\n"));
+            assert!(err.contains(&format!("cannot order {kinds} with `{op}`")), "{left} {op} {right}: {err}");
+        }
+    }
+    let err = run_expect_err("val a: AnyVal = \"s\"\nval x = 1 < a\n");
+    assert!(err.contains("cannot order Int32 against String"), "{err}");
+}
+
+#[test]
+fn test_ordering_a_bad_anyval_in_a_loop_or_a_combinator_is_catchable() {
+    let output = run(r#"import { print } from "std/io"
+import { while } from "std/iter"
+import { min, sort } from "std/array"
+import { async, await } from "std/async"
+val any = (v: AnyVal): AnyVal => v
+val run = (f: () => String) =>
+  val r = f.async().await()
+  print(if r is Error then r["message"] else r)
+
+run(() =>
+  var i = 0
+  while(() =>
+    i = i + 1
+    return i < any("s")
+  )
+  return "looped"
+)
+run(() => "${min([any(1.5), any("a")])}")
+run(() => "${sort([any(1), any(null)], (a, b) => if a < b then -1 else 1)}")
+"#);
+    assert_eq!(output.len(), 3);
+    for (line, kinds) in output.iter().zip(["Int32 against String", "String against Float64", "against"]) {
+        assert!(line.contains("cannot order") && line.contains(kinds), "{line}");
+    }
+}
+
+#[test]
+fn test_ordering_anyval_numbers_and_strings() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { min, max, sort, sortBy } from "std/array"
+val any = (v: AnyVal): AnyVal => v
+val xs: AnyVal[] = [any(2), any(1.5), any(3000000000u32), any(-3i16), any(200u8)]
+print(toString(sort(xs, (a, b) => if a < b then -1 else 1)))
+print("${min(xs)} ${max(xs)}")
+val words: AnyVal[] = [any("b"), any("a")]
+print("${min(words)} ${max(words)} ${any("a") <= any("a")}")
+print(any(18000000000000000000u64) > any(9223372036854775807i64))
+val nan = any(0.0 / 0.0)
+print([nan < any(1), nan <= any(1), nan > any(1), nan >= any(1), any(1) <= nan, nan >= nan])
+print([any("s") == any(1), any("s") != any(1), any(null) == any(null)])
+print(toString(sortBy([any("a"), any(1), any(null)], v => v)))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "[-3, 1.5, 2, 200, 3000000000]",
+            "-3 3000000000",
+            "a b true",
+            "true",
+            "[false, false, false, false, false, false]",
+            "[false, true, true]",
+            "[null, 1, \"a\"]",
+        ]
+    );
+}
+
+#[test]
+fn test_ordering_a_typed_nullable_is_not_an_anyval_fault() {
+    let output = run(r#"import { print } from "std/io"
+val m: { String: Int32 } = { "a": 1 }
+print([m["z"] < 0, m["a"] < m["z"], m["a"] > 0])
+"#);
+    assert_eq!(output, vec!["[true, false, true]"]);
+}
+
+#[test]
+fn test_ordering_a_union_holding_nan_is_false() {
+    let output = run(r#"import { print } from "std/io"
+val nan = 0.0 / 0.0
+val all = (a: Float64 | Null, b: Float64 | Null) => [a < b, a <= b, a > b, a >= b]
+print(all(nan, 1.0))
+print(all(1.0, nan))
+print(all(nan, nan))
+print(all(null, nan))
+print(all(1.0, 1.0))
+val small: { String: Float32 } = { "n": 0.0f32 / 0.0f32 }
+val whole: { String: Int32 } = { "a": 1 }
+print([small["n"] <= 1.0, small["n"] >= 1.0, nan <= whole["a"], whole["a"] >= nan])
+val number = (a: Number | Null) => a <= 1
+print([number(nan), number(1), number(null)])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "[false, false, false, false]",
+            "[false, false, false, false]",
+            "[false, false, false, false]",
+            "[true, true, false, false]",
+            "[false, true, false, true]",
+            "[false, false, false, false]",
+            "[false, true, true]",
+        ]
+    );
+}
+
+#[test]
+fn test_ordering_a_bigint_or_decimal_held_as_anyval_names_the_comparison_function() {
+    for (module, make, ty) in [("bignum", "bigInt(1)", "BigInt"), ("decimal", "fromInt(1)", "Decimal")] {
+        let ctor = make.split('(').next().unwrap();
+        for (op, named) in [("<", "lt"), ("<=", "lte"), (">", "gt"), (">=", "gte")] {
+            for other in ["xs[0]", "1"] {
+                let err = run_expect_err(&format!(
+                    "import {{ {ctor} }} from \"std/{module}\"\nval held = [{make}]\nval xs: AnyVal = held\nval x = xs[0] {op} {other}\n"
+                ));
+                assert!(
+                    err.contains(&format!("cannot order a {ty} against"))
+                        && err.contains(&format!("compare two with `{named}` from std/{module}")),
+                    "{ty} {op} {other}: {err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_search_by_rejects_an_object_key() {
+    let (ok, err) = check_source(
+        "import { searchBy } from \"std/array\"\nval rows = [{ \"k\": { \"n\": 1 } }]\nval x = searchBy(rows, { \"n\": 1 }, r => r[\"k\"])\n",
+    );
+    assert!(!ok, "{err}");
+    assert!(err.contains("searchBy key must be a number, string, boolean or array"), "{err}");
+}
+
+// `has` as an expression and as a match arm are one test: literals compare by value, an object type
+// asks for its fields, a union for any member, and any other type for what `is` would.
+#[test]
+fn test_has_literals_types_and_unions() {
+    let src = r#"import { print } from "std/io"
+import { length, push } from "std/array"
+
+type Rec = { "n": Int32 }
+type Circle = { "kind": "circle", "r": Int32 }
+type Rect = { "kind": "rect", "w": Int32 }
+type Shape = Circle | Rect
+type Either = Rec | String
+type Tree = { "left": Tree | Null, "v": Int32 }
+type Counts = { String: Int32 }
+
+val calls: Int32[] = []
+val make = (): AnyVal =>
+  push(calls, 1)
+  return { "n": "x" }
+
+val show = (v: AnyVal): String =>
+  val a = v has Rec
+  val b = v has Shape
+  val c = v has Either
+  val d = v has Tree
+  val e = v has Counts
+  val f = v has { "n": "x" }
+  val g = v has "x" || v has 1 || v has null
+  val h = v has Int32 && !(v has String)
+  return "${a} ${b} ${c} ${d} ${e} ${f} ${g} ${h}"
+
+print(show({ "n": "x" }))
+print(show({ "kind": "rect" }))
+print(show({ "kind": "rect", "w": 1 }))
+print(show({ "left": null, "v": 1 }))
+print(show("x"))
+print(show(1))
+print(show(null))
+print(show([1]))
+
+val sum = (s: Shape): String =>
+  val a = s has Circle
+  val b = s has Rect
+  val c = s has Shape
+  val d = s has "circle"
+  return "${a} ${b} ${c} ${d}"
+print(sum({ "kind": "circle", "r": 1 }))
+print(sum({ "kind": "rect", "w": 1 }))
+
+val maybe = (s: Shape | Null): String =>
+  val a = s has Circle
+  val b = s has Shape
+  val c = s has null
+  return "${a} ${b} ${c}"
+print(maybe({ "kind": "circle", "r": 1 }))
+print(maybe(null))
+
+val arms = (v: AnyVal): String =>
+  match v
+    has Shape => return "shape"
+    has Either => return "either"
+    has 1 => return "one"
+    has Null => return "null"
+    else => return "other"
+print("${arms({ "kind": "circle", "r": 1 })} ${arms({ "n": 1 })} ${arms("s")} ${arms(1)} ${arms(2)} ${arms(null)} ${arms({})}")
+
+if make() has Rec then print("yes ${length(calls)}") else print("no")
+
+type Lists = Rec[]
+val deep = (v: AnyVal): String =>
+  val a = v has Counts
+  val b = v is Counts
+  val c = v has Lists
+  val d = v is Lists
+  return "${a} ${b} ${c} ${d}"
+print(deep({ "n": 1 }))
+print(deep({ "n": "x" }))
+print(deep([{ "n": 1 }]))
+print(deep([{ "n": "x" }]))
+"#;
+    assert_eq!(
+        run(src),
+        [
+            "true false true false false true false false",
+            "false false false false false false false false",
+            "false true false false false false false false",
+            "false false false true false false false false",
+            "false false true false false false true false",
+            "false false false false false false true true",
+            "false false false false false false true false",
+            "false false false false false false false false",
+            "true false true false",
+            "false true true false",
+            "true true false",
+            "false false true",
+            "shape either either one other null other",
+            "yes 1",
+            "true true false false",
+            "false false false false",
+            "false false true true",
+            "false false false false",
+        ]
+    );
+}
+
+/// `has T` with a generic `T` tests what `has` of the concrete record tests (presence), where `is T`
+/// tests the field types.
+#[test]
+fn test_has_a_generic_record_type_tests_presence() {
+    let out = run(r#"import { print } from "std/io"
+
+type N = { "n": Int32 }
+
+val hasT = <T>(v: AnyVal, d: T): Boolean => v has T
+val hasArm = <T>(v: AnyVal, d: T): Boolean =>
+  return match v
+    has T => true
+    else => false
+val isT = <T>(v: AnyVal, d: T): Boolean => v is T
+
+val d: N = { "n": 0 }
+val wrongType: AnyVal = { "n": "x" }
+val missing: AnyVal = { "q": 5 }
+print("${hasT(wrongType, d)} ${hasArm(wrongType, d)} ${isT(wrongType, d)}")
+print("${hasT(missing, d)} ${hasArm(missing, d)} ${isT(missing, d)}")
+"#);
+    assert_eq!(out, ["true true false", "false false false"]);
+}

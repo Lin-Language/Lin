@@ -11,6 +11,7 @@ use crate::types::Type;
 mod call;
 mod flow;
 mod expr;
+mod fold_diag;
 mod function;
 mod helpers;
 mod join_narrow;
@@ -219,10 +220,11 @@ pub struct Checker {
     /// record / `AnyVal` object into a generic `{ K: V }` param (ADR-026) — a shadowing local of
     /// the same name has a different slot.
     pub(crate) object_map_reader_slots: std::collections::HashSet<usize>,
-    /// Env slots of the import bindings of std/array's `sortBy`. A call through one of these
-    /// slots has its key function's return type checked for orderability (ADR-031): an object
-    /// key would silently compare equal at runtime, so it is a compile-time error.
-    pub(crate) sort_key_slots: std::collections::HashSet<usize>,
+    /// Env slots of the import bindings of std/array's `sortBy` and `searchBy`, each with the
+    /// position of its key function. A call through one of these slots has the key function's return
+    /// type checked for orderability (ADR-031): an object key would silently compare equal at
+    /// runtime, so it is a compile-time error.
+    pub(crate) sort_key_slots: std::collections::HashMap<usize, usize>,
     /// Import binding slots of std/array's `push` (`dynamic_container_record_item_bind`).
     pub(crate) std_push_slots: std::collections::HashSet<usize>,
     /// Collected `replace` overrides (ADR-036), threaded into `TypedModule::replacements`.
@@ -346,6 +348,8 @@ pub struct Checker {
     /// The type a callback's literal-bound result was widened to, by the callback's span, so a
     /// call typed again (inside an enclosing callback) does not rediscover it at every level.
     widened_literal_callbacks: std::collections::HashMap<(u32, u32), Type>,
+    /// What `explain_fold_mismatch` answered for an error, by its span and message.
+    fold_explanations: std::collections::HashMap<(u32, u32, String), Diagnostic>,
     /// Set while an expression is inferred under an expected type that mentions a function type: a bare generic
     /// function in a branch or array element there is instantiated at that type, so it is not reported.
     pub(crate) function_typed_context: bool,
@@ -534,7 +538,7 @@ impl Checker {
             source_dir: None,
             std_async_slots: std::collections::HashMap::new(),
             object_map_reader_slots: std::collections::HashSet::new(),
-            sort_key_slots: std::collections::HashSet::new(),
+            sort_key_slots: std::collections::HashMap::new(),
             std_push_slots: std::collections::HashSet::new(),
             replacements: Vec::new(),
             own_sum_aliases: Vec::new(),
@@ -572,6 +576,7 @@ impl Checker {
             seed_hint_only: false,
             check_callback_body: false,
             widened_literal_callbacks: Default::default(),
+            fold_explanations: Default::default(),
             function_typed_context: false,
             reported_shadow_spans: std::collections::HashSet::new(),
             current_fn_self_slots: Vec::new(),
