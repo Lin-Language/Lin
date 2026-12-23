@@ -4984,3 +4984,68 @@ fn test_a_literal_seed_fixes_the_type_parameter_over_the_expected_union() {
         }
     }
 }
+
+const WIDENING_PRELUDE: &str = r#"
+import { print } from "std/io"
+import { reduce } from "std/iter"
+type R = { "n": Int64, "f": Float64, "u": UInt32 }
+val big: Int64[] = [3000000000, 3000000000]
+val fs: Float32[] = [1.5, 2.0]
+val us: UInt32[] = [3000000000, 3]
+val rs: R[] = [{ "n": 3000000000, "f": 0.5, "u": 4000000000 }, { "n": 3000000000, "f": 0.25, "u": 1 }]
+val rows: Int64[][] = [[3000000000, 1], [3000000000]]
+val fold = <A>(seed: A, f: (A, Int64) => A): A => f(f(seed, 3000000000), 3000000000)
+val scan = <A, T>(seed: A, xs: T[], f: (A, T) => A): A[] => xs.reduce([seed], (acc, x) => [...acc, f(acc[0], x)])
+val apply = <A>(f: (A) => A, seed: A): A => f(seed)
+"#;
+
+/// A literal seed is only `Int32` by default: it takes the type the callback returns.
+#[test]
+fn test_a_literal_seed_takes_the_wider_type_its_callback_returns() {
+    let cases = [
+        ("big.reduce(0, (acc, x) => acc + x)", "6000000000"),
+        ("reduce(big, 0, (acc, x) => x + acc)", "6000000000"),
+        ("big.reduce(1, (acc, x) => acc * x)", "9000000000000000000"),
+        ("big.reduce(-1, (acc, x) => acc + x)", "5999999999"),
+        ("big.reduce(0, (acc, x: Int64): Int64 => acc + x)", "6000000000"),
+        ("big.reduce(0, (acc, x) => if x > acc then x else acc)", "3000000000"),
+        ("big.reduce(0, (acc, x) => acc + 2000000000 + 2000000000 + x)", "14000000000"),
+        ("fs.reduce(0, (acc, x) => acc + x)", "3.5"),
+        ("us.reduce(0, (acc, x) => acc + x)", "3000000003"),
+        ("rs.reduce(0, (acc, r) => acc + r[\"n\"])", "6000000000"),
+        ("rs.reduce(0, (acc, r) => acc + r[\"f\"])", "0.75"),
+        ("rs.reduce(0, (acc, r) => acc + r[\"u\"])", "4000000001"),
+        ("rows.reduce(0, (acc, r) => acc + r.reduce(0, (b, y) => b + y))", "6000000001"),
+        ("fold(0, (a, x) => a + x)", "6000000000"),
+        ("scan(0, big, (a, x) => a + x)", "[0, 3000000000, 3000000000]"),
+        ("apply((a) => a + big[0], 0)", "3000000000"),
+        ("big.reduce({ \"s\": 0 }, (acc, x) => { \"s\": acc[\"s\"] + x })", "{\"s\": 6000000000}"),
+    ];
+    for (call, printed) in cases {
+        let src = format!("{WIDENING_PRELUDE}\nval r = {call}\nprint(\"${{r}}\")");
+        assert_eq!(run(&src), [printed], "{call}");
+    }
+}
+
+/// Each level types its callback again only once, so a deep nest of folds that all widen checks.
+#[test]
+fn test_nested_widening_folds_are_typed_in_linear_time() {
+    let mut fold = "1".to_string();
+    for level in (0..24).rev() {
+        fold = format!("big.reduce(0, (a{level}, x{level}) => x{level} + {fold})");
+    }
+    let src = format!("{WIDENING_PRELUDE}\nval r = {fold}\nprint(\"checked\")");
+    assert!(lin_check_ok_source(&src));
+}
+
+#[test]
+fn test_a_seed_of_a_fixed_type_keeps_it() {
+    for body in [
+        "val zero: Int32 = 0\nval r = big.reduce(zero, (acc, x) => acc + x)",
+        "val r = big.reduce(0, (acc: Int32, x) => acc + x)",
+        "val r: Int32 = big.reduce(0, (acc, x) => acc + x)",
+    ] {
+        let msg = run_expect_err(&format!("{WIDENING_PRELUDE}\n{body}"));
+        assert!(msg.contains("expected (Int64, Int64, Int32) => Int64"), "{body}: {msg}");
+    }
+}

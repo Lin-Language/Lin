@@ -1598,9 +1598,32 @@ impl Checker {
 
                 // Second pass: infer function arguments with concrete expected types.
                 // Re-apply substitutions before each arg so earlier lambda results inform later ones.
+                // Type parameters only literals have fixed, so far at the literals' default type.
+                let literal_bound = if partial {
+                    Vec::new()
+                } else {
+                    literal_bound_params(args, params, &seeds, &partially_typed)
+                };
+                let mut widened: Vec<(Type, usize)> = Vec::new();
                 let mut typed_args = Vec::new();
                 for (i, arg) in args.iter().enumerate() {
-                    let typed = match partially_typed[i].take() {
+                    // A callback whose result is such a parameter may return a wider type than
+                    // the default, which the literal then takes.
+                    let widens: Vec<&LiteralBound> = match &params[i] {
+                        Type::Function { ret, .. } if partially_typed[i].is_none() => {
+                            literal_bound.iter().filter(|l| **ret == Type::TypeVar(l.id)).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    if let Some(l) = widens.first() {
+                        if let Some(ty) = self.widened_literal_callbacks.get(&(arg.span().start, arg.span().end)).cloned() {
+                            if self.holds_literal(&ty, &args[l.at]) {
+                                subs.insert(l.id, ty);
+                            }
+                        }
+                    }
+                    let before = (!widens.is_empty()).then(|| (subs.clone(), self.checker_state_snapshot()));
+                    let mut typed = match partially_typed[i].take() {
                         Some(t) => t,
                         None if (narrower.is_empty() && literals.is_empty()) || self.seed_hint_only => {
                             self.type_callback_arg(i, args, params, &subs)?
@@ -1667,7 +1690,42 @@ impl Checker {
                             self.collect_and_save_subs_no_clobber(&params[i], &typed.ty(), &mut subs);
                         }
                     }
+                    if let (Some(l), Some((old_subs, snap))) = (widens.first(), before) {
+                        let result = subs[&l.id].clone();
+                        if result != l.default
+                            && !self.arg_compatible(&typed.ty(), &apply_type_subs(&params[i], &subs))
+                            && !result.contains_type_var()
+                            && self.holds_literal(&result, &args[l.at])
+                        {
+                            self.restore_checker_state(snap.clone());
+                            let mut wide = old_subs.clone();
+                            wide.insert(l.id, result.clone());
+                            let retyped = self.type_callback_arg(i, args, params, &wide).ok().filter(|t| {
+                                self.arg_compatible(&t.ty(), &apply_type_subs(&params[i], &wide))
+                            });
+                            match retyped {
+                                Some(t) => {
+                                    typed = t;
+                                    subs = wide;
+                                    self.widened_literal_callbacks.insert((arg.span().start, arg.span().end), result);
+                                }
+                                // Keep the first typing, so its error is the one reported.
+                                None => {
+                                    self.restore_checker_state(snap);
+                                    typed = self.type_callback_arg(i, args, params, &old_subs)?;
+                                }
+                            }
+                        }
+                        if subs[&l.id] != l.default {
+                            widened.extend(literal_bound.iter().filter(|m| m.id == l.id).map(|m| (subs[&l.id].clone(), m.at)));
+                        }
+                    }
                     typed_args.push(typed);
+                }
+                for (ty, at) in widened {
+                    if self.holds_literal(&ty, &args[at]) {
+                        typed_args[at] = self.check_expr(&args[at], &ty)?;
+                    }
                 }
                 self.in_tail_position = prev_tail;
 
@@ -3137,6 +3195,41 @@ fn is_std_stream_consuming_export(export_name: &str) -> bool {
     )
 }
 
+/// A type parameter fixed by the literal argument `at` alone, at the literal's `default` type.
+struct LiteralBound {
+    id: u32,
+    at: usize,
+    default: Type,
+}
+
+/// The type parameters that literals fix and no other argument does (callbacks apart, and those
+/// the expected result seeded).
+fn literal_bound_params(
+    args: &[Expr],
+    params: &[Type],
+    seeds: &std::collections::HashMap<u32, Type>,
+    typed: &[Option<TypedExpr>],
+) -> Vec<LiteralBound> {
+    let mentions = |ty: &Type, id: u32| {
+        let probe: std::collections::HashMap<u32, Type> = [(id, Type::Null)].into_iter().collect();
+        apply_type_subs(ty, &probe) != *ty
+    };
+    let mut bound = Vec::new();
+    for (at, (arg, param)) in args.iter().zip(params).enumerate() {
+        let Type::TypeVar(id) = *param else { continue };
+        if id == u32::MAX || seeds.contains_key(&id) || !is_unfixed_literal(arg) {
+            continue;
+        }
+        let elsewhere = args.iter().zip(params).any(|(a, p)| {
+            !matches!(a, Expr::Function { .. }) && !is_unfixed_literal(a) && mentions(p, id)
+        });
+        if let (false, Some(t)) = (elsewhere, &typed[at]) {
+            bound.push(LiteralBound { id, at, default: t.ty() });
+        }
+    }
+    bound
+}
+
 /// Whether `expr` is a literal whose type its context can choose.
 fn is_unfixed_literal(expr: &Expr) -> bool {
     use lin_parse::ast::{ArrayElement, UnaryOp};
@@ -3144,7 +3237,9 @@ fn is_unfixed_literal(expr: &Expr) -> bool {
         Expr::IntLit(_, None, _) | Expr::FloatLit(_, None, _) | Expr::StringLit(..) | Expr::BoolLit(..) => true,
         Expr::UnaryOp { op: UnaryOp::Neg, operand, .. } => is_unfixed_literal(operand),
         Expr::Array(elements, ..) => elements.iter().all(|e| matches!(e, ArrayElement::Expr(e) if is_unfixed_literal(e))),
-        Expr::Object(fields, ..) => fields.is_empty(),
+        Expr::Object(fields, ..) => fields.iter().all(|f| {
+            matches!(f, lin_parse::ast::ObjectField::Pair(Expr::StringLit(..), value) if is_unfixed_literal(value))
+        }),
         _ => false,
     }
 }
