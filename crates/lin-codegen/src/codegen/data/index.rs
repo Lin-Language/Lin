@@ -1060,13 +1060,9 @@ impl<'ctx> Codegen<'ctx> {
                         }
                     }
                 }
-                // Stage 6b Phase 2: materialize sealed record to a fresh LinMap* then map_get.
-                let mat = self.sealed_materialize_to_map(obj, &fields).into_pointer_value();
-                // The materialized map always uses STRING keys (the field names are always strings,
-                // even when the original index-signature key was an integer-literal union, e.g.
-                // `{ DayOfWeek: V }` expands to fields "0", "1", ..., "6"). When the runtime key
-                // is an integer or an integer-literal-union value, convert it to a string first so
-                // the lookup matches the string field names in the materialized map.
+                // Any other layout: look the field up by name in the record's descriptor. Field names are
+                // strings even when the index-signature key is an integer-literal union
+                // (`{ DayOfWeek: V }` has fields "0".."6"), so an integer key is converted first.
                 let (key_str, int_key_str_to_release) = if key_ty.is_int_map_key() {
                     // Extract the raw i64 value from the (possibly boxed) key and convert to string.
                     let i64_val = if key.is_int_value() {
@@ -1088,20 +1084,18 @@ impl<'ctx> Codegen<'ctx> {
                 } else {
                     (key, false)
                 };
-                let entry = self.builder.call(self.rt.map_get, &[mat.into(), key_str.into()], "sealed_dynk_get").try_as_basic_value().unwrap_basic();
-                // `entry` is a borrowed interior `*TaggedVal` (or null) into `mat`; clone it into an
-                // independent owned box, then free `mat` (the clone keeps the inner alive).
-                let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
-                let owned = self.builder.call(clone_fn, &[entry.into()], "sealed_dynk_clone").try_as_basic_value().unwrap_basic();
+                // An owned +1 box (null for a missing or null field); a heap field is shared with the
+                // record, not copied.
+                let get_fn = self.get_or_declare_fn("lin_record_get_field", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                let owned = self.builder.call(get_fn, &[obj.into(), key_str.into()], "sealed_dynk_get").try_as_basic_value().unwrap_basic();
                 // Release the temporary int-to-string result if we created one.
                 if int_key_str_to_release {
                     self.builder.call(self.rt.string_release, &[key_str.into()], "");
                 }
-                self.builder.call(self.rt.map_release, &[mat.into()], "");
                 // A union result IS the `owned` +1 box: the lowerer registers it owned with no follow-up clone
                 // (`lower::expr`, `obj_ty_is_sealed && is_union_ty(result)`; `rc_exact::index_result_fresh`).
                 // Any other result type is unboxed out of it and the lowerer then takes its own reference (a
-                // borrowed read), so the clone's +1 and its box shell are released here, after the unbox: the
+                // borrowed read), so this +1 and its box shell are released here, after the unbox: the
                 // record (or the unboxed projection) keeps the payload alive.
                 if Self::is_union_type(result_ty) {
                     return owned;

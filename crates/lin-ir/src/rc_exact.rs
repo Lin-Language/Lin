@@ -1190,8 +1190,8 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
     }
     if lin_check::classify::classify(result_ty).is_boxed_union() {
         // A packed sealed record that still reaches `Index` is read through a RUNTIME key (a constant
-        // key was fused to a field read): codegen materialises it to a map, looks the key up and CLONES
-        // the slot into a fresh +1 box (`compile_ir_index`, `sealed_dynk_clone`). The lowerer registers
+        // key was fused to a field read): codegen reads the field by name
+        // into a fresh +1 box (`compile_ir_index`, `lin_record_get_field`). The lowerer registers
         // it owned on the same condition (`lower::expr`, `obj_ty_is_sealed && is_union_ty(result)`).
         // This is the TYPE-level fact, for the passes that run before representations exist (lowerer,
         // redundant-read). Passes that have `func.repr` (rc_insert, rc_exact) use `index_instr_fresh`,

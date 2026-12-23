@@ -11211,3 +11211,66 @@ print([anyP, anyR, m].unique().length())
 "#);
     assert_eq!(out, ["true true true", "1"]);
 }
+
+const COMPUTED_KEY_RECORD: &str = r#"type In = { "x": Int32 }
+type Ints = Int32[]
+type Shape = { "kind": "sq", "s": Int32 } | { "kind": "ci", "r": Int32 }
+type R = { "n": Int32, "f": Float64, "b": Boolean, "s": String, "a": Int32[], "in": In, "opt": Int32 | Null, "u": Int32 | String, "rs": In[], "m": { String: Int32 }, "sh": Shape, "g": (Int32) => Int32, "big": Int64, "maybe": In | Null, "t": [Int32, String] }
+val dbl = (x: Int32): Int32 => x * 2
+val keys: String[] = ["n", "f", "b", "s", "a", "in", "opt", "u", "rs", "m", "sh", "big", "maybe", "t", "nope"]
+"#;
+
+/// A computed-key read of a record yields every kind of field, a missing key is null, and a
+/// container read this way is the record's own, not a copy.
+#[test]
+fn test_record_computed_key_read() {
+    let out = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ push }} from "std/array"
+import {{ for, range }} from "std/iter"
+{COMPUTED_KEY_RECORD}
+val r: R = {{ "n": 1, "f": 2.5, "b": true, "s": "str", "a": [1, 2], "in": {{ "x": 3 }}, "opt": null, "u": "u", "rs": [{{ "x": 4 }}], "m": {{ "k": 1 }}, "sh": {{ "kind": "ci", "r": 2 }}, "g": dbl, "big": 5000000000, "maybe": {{ "x": 9 }}, "t": [1, "one"] }}
+keys.for(k => print("${{r[k]}}"))
+val nested: String = "in"
+match r[nested]
+  is In => r[nested]["x"] = 30
+  else => print("no")
+val maybe: String = "maybe"
+val m = r[maybe]
+match m
+  is In => m["x"] = 90
+  else => print("no")
+val list: String = "a"
+val a = r[list]
+match a
+  is Ints => a.push(3)
+  else => print("no")
+print("${{r["in"]["x"]}} ${{r["maybe"]}} ${{r["a"]}}")
+
+type Days = {{ "0": Int32, "1": String }}
+val days: Days = {{ "0": 10, "1": "one" }}
+range(0, 3).for(i => print("${{days[i]}}"))
+"#));
+    assert_eq!(out, vec![
+        "1", "2.5", "true", "str", "[1, 2]", r#"{"x": 3}"#, "null", "u", r#"[{"x": 4}]"#, r#"{"k": 1}"#,
+        r#"{"kind": "ci", "r": 2}"#, "5000000000", r#"{"x": 9}"#, r#"[1, "one"]"#, "null",
+        r#"30 {"x": 90} [1, 2, 3]"#, "10", "one", "null",
+    ]);
+}
+
+/// Computed-key reads of heap fields leave nothing behind.
+#[test]
+fn test_record_computed_key_read_does_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+{COMPUTED_KEY_RECORD}
+var seen = 0
+range(0, {n}).for(i =>
+  val r: R = {{ "n": i, "f": 2.5, "b": true, "s": "s${{i}}", "a": [i], "in": {{ "x": i }}, "opt": i, "u": "u${{i}}", "rs": [{{ "x": i }}], "m": {{ "k": i }}, "sh": {{ "kind": "ci", "r": i }}, "g": dbl, "big": 5000000000, "maybe": {{ "x": i }}, "t": [i, "t${{i}}"] }}
+  keys.for(k =>
+    val v = r[k]
+    if v != null then seen = seen + 1))
+print(seen > 0)
+"#);
+    assert_no_per_call_leak(prog, "record_computed_key");
+}
