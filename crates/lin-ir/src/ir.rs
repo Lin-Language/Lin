@@ -1026,6 +1026,10 @@ impl CopiedRecords {
         self.add(target, named, &mut Vec::new());
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty() && !self.any
+    }
+
     pub fn may_hold<'a>(&self, fields: impl Iterator<Item = &'a String>) -> bool {
         if self.any {
             return true;

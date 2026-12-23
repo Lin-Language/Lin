@@ -2608,7 +2608,7 @@ impl<'ctx> Codegen<'ctx> {
         let at = self.context.i64_type().const_int(7, false);
         let flag_p = unsafe { self.builder.gep(i8_ty, base, &[at], "ro_p") };
         let flag = self.builder.load(i8_ty, flag_p, "ro").into_int_value();
-        let set = self.builder.int_compare(inkwell::IntPredicate::NE, flag, i8_ty.const_zero(), "ro_set");
+        let set = self.builder.int_compare(inkwell::IntPredicate::SLT, flag, i8_ty.const_zero(), "ro_set");
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let fault_bb = self.context.append_basic_block(llvm_fn, "ro_fault");
         let ok_bb = self.context.append_basic_block(llvm_fn, "ro_ok");

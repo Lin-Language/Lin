@@ -73,16 +73,24 @@ pub const SEALED_HEADER: usize = 24;
 /// The allocation of a record whose size word is `size`.
 #[inline]
 pub(crate) unsafe fn record_layout(size: usize) -> Layout {
-    let size = size & !(READ_ONLY_BIT as usize);
+    let size = size & !(HEADER_FLAGS as usize);
     Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8)
 }
 
 /// Set in the header's size word of a copy that must not be written.
 pub const READ_ONLY_BIT: u32 = 1 << 31;
+/// Set in the header's size word of parsed data whose reads as a union value are read-only copies.
+pub const UNION_COPIES_BIT: u32 = 1 << 30;
+pub const HEADER_FLAGS: u32 = READ_ONLY_BIT | UNION_COPIES_BIT;
+
+#[inline]
+pub(crate) unsafe fn header_flags(ptr: *const u8) -> u32 {
+    *((ptr as *const u32).add(1)) & HEADER_FLAGS
+}
 
 #[inline]
 pub(crate) unsafe fn header_size(ptr: *const u8) -> usize {
-    (*((ptr as *const u32).add(1)) & !READ_ONLY_BIT) as usize
+    (*((ptr as *const u32).add(1)) & !HEADER_FLAGS) as usize
 }
 
 // Field-descriptor kind codes. MUST stay in lockstep with `Codegen::sealed_field_kind`.

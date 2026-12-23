@@ -249,7 +249,7 @@ unsafe fn set_field_by_rebuild(node: *mut u8, key: *const crate::string::LinStri
         DropChild::Sealed(c) => crate::sealed::lin_sealed_release_self(c),
     });
     std::ptr::copy_nonoverlapping(rebuilt.add(8), node.add(8), size.max(SUMNODE_HEADER) - 8);
-    dealloc(rebuilt, Layout::from_size_align_unchecked(size.max(SUMNODE_HEADER), 8));
+    dealloc(rebuilt, node_layout(size));
 }
 
 #[cold]
@@ -267,6 +267,9 @@ fn sumnode_write_fault(key_bytes: &[u8]) -> ! {
 pub unsafe extern "C-unwind" fn lin_sumnode_set_field(node: *mut u8, key: *const crate::string::LinString, val: *const u8) {
     if node.is_null() || key.is_null() {
         return;
+    }
+    if crate::sealed::header_flags(node) & crate::sealed::READ_ONLY_BIT != 0 {
+        crate::view::fault_read_only_record();
     }
     if *(node as *const u32) == crate::string::IMMORTAL_RC {
         crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
@@ -297,6 +300,13 @@ pub unsafe extern "C-unwind" fn lin_sumnode_set_field(node: *mut u8, key: *const
         }
         _ => set_field_by_rebuild(node, key, val, key_bytes),
     }
+}
+
+/// The allocation of a node whose size word is `size`.
+#[inline]
+unsafe fn node_layout(size: usize) -> Layout {
+    let size = size & !(crate::sealed::HEADER_FLAGS as usize);
+    Layout::from_size_align_unchecked(size.max(SUMNODE_HEADER), 8)
 }
 
 /// Read the descriptor pointer from a sum node's header (offset 8). Null = no heap fields anywhere.
@@ -421,7 +431,7 @@ pub(crate) unsafe fn drain_pending(pending: &mut DropStack) {
         let size = *((p as *const u32).add(1)) as usize;
         if is_sum {
             release_heap_fields(p, |c| pending.push(c));
-            dealloc(p, Layout::from_size_align_unchecked(size.max(SUMNODE_HEADER), 8));
+            dealloc(p, node_layout(size));
         } else {
             crate::sealed::release_heap_fields(p, |c| pending.push(c));
             dealloc(p, crate::sealed::record_layout(size));
@@ -653,7 +663,7 @@ pub unsafe extern "C" fn lin_sumnode_release_depth(ptr: *mut u8, depth: u32) {
 /// (generated per-type drop functions).
 #[no_mangle]
 pub unsafe extern "C" fn lin_sumnode_free(ptr: *mut u8, size: usize) {
-    dealloc(ptr, Layout::from_size_align_unchecked(size.max(SUMNODE_HEADER), 8));
+    dealloc(ptr, node_layout(size));
 }
 
 /// Finish, iteratively, a sum node whose rc just reached zero: release its heap fields, free it, and
