@@ -346,6 +346,10 @@ fn is_int_tag(tag: u8) -> bool {
     )
 }
 
+pub(crate) fn is_number_tag(tag: u8) -> bool {
+    is_int_tag(tag) || matches!(tag, TAG_FLOAT32 | TAG_FLOAT64)
+}
+
 /// Does the integer boxed in `p` (any integer tag) fit the target integer type `kind`?
 /// `kind`: 0=Int8 1=Int16 2=Int32 3=Int64 4=UInt8 5=UInt16 6=UInt32 7=UInt64. Used by the AnyVal->sum
 /// projector so a payload is range-checked instead of silently truncated to the field width (#429).

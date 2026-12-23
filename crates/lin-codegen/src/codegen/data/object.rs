@@ -190,8 +190,9 @@ impl<'ctx> Codegen<'ctx> {
                 // nested layout (field ORDER included) is part of the key too: `{ "in": { "y", "x" } }`
                 // and `{ "in": { "x", "y" } }` must not share one descriptor (the second type would
                 // silently inherit the first's nested layout).
-                let nested = if !Self::field_slot(fty).is_tagged()
-                    && (matches!(fty, Type::Object { .. } | Type::Array(_)) || Self::field_slot(fty) == FieldSlot::Ptr(PtrSlot::SumNode))
+                // A list, map or union row carries the field's shape, so its type is part of the key.
+                let nested = if (matches!(fty, Type::Union(_)) && Self::field_slot(fty).is_tagged()) || !Self::field_slot(fty).is_tagged()
+                    && (matches!(fty, Type::Object { .. } | Type::Array(_) | Type::Map { .. }) || Self::field_slot(fty) == FieldSlot::Ptr(PtrSlot::SumNode))
                 {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -238,7 +239,12 @@ impl<'ctx> Codegen<'ctx> {
                 nested_ptrs.push(Some(proj.as_global_value().as_pointer_value()));
                 continue;
             }
-            nested_ptrs.push(Some(ptr_ty.const_null()));
+            let shape = match fty {
+                Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } => self.shape_of(fty),
+                Type::Union(_) if Self::field_slot(fty).is_tagged() => self.shape_of(fty),
+                _ => None,
+            };
+            nested_ptrs.push(Some(shape.unwrap_or_else(|| ptr_ty.const_null())));
         }
         // Assemble the packed struct field-by-field so byte offsets are exact (no struct padding).
         //

@@ -233,9 +233,9 @@ unsafe fn set_field_by_rebuild(node: *mut u8, key: *const crate::string::LinStri
     }
     if val.is_null() {
         let null_tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
-        crate::map::lin_map_set(m, key as *mut crate::string::LinString, &null_tv);
+        crate::map::map_store(m, key as *mut crate::string::LinString, &null_tv);
     } else {
-        crate::map::lin_map_set(m, key as *mut crate::string::LinString, val as *const crate::tagged::TaggedVal);
+        crate::map::map_store(m, key as *mut crate::string::LinString, val as *const crate::tagged::TaggedVal);
     }
     let rebuilt = project(m as *mut u8);
     crate::map::lin_map_release(m);

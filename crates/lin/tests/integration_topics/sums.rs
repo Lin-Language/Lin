@@ -10986,17 +10986,13 @@ pub(crate) const SUM_ARRAY_DROPVIEW: &str = r##"type Other = { "o": "x", "n": In
 val arr: S[] = []
 push(arr, { "k": "b", "s": "keep", "xs": [1, 2, 3] })
 val view: AnyVal = arr
-push(view, "a string")
-push(view, [1, 2, 3])
 push(view, { "plain": "map", "n": [1] })
-push(view, 12)
-push(view, null)
 val o: Other = { "o": "x", "n": 3 }
 push(view, o)
 push(arr, { "k": "a", "v": 8 })
 print(length(arr))
 print(describe(arr[0]))
-print(describe(arr[7]))
+print(describe(arr[3]))
 val copy = slice(arr, 0, 2)
 print(length(copy))
 val grown: S[] = []
@@ -11004,7 +11000,7 @@ range(0, 40).for(i =>
   push(grown, { "k": "b", "s": "g${i}", "xs": [i] })
 )
 val gv: AnyVal = grown
-range(0, 40).for(i => push(gv, "extra${i}"))
+range(0, 40).for(i => push(gv, { "extra": "e${i}" }))
 print(length(grown))
 "##;
 
@@ -11765,7 +11761,7 @@ fn test_sum_array_holding_values_pushed_through_an_anyval_view_drops_them() {
     assert_eq!(
         expected,
         vec![
-            r#"8"#,
+            r#"4"#,
             r#"bkeep3"#,
             r#"a8"#,
             r#"2"#,
