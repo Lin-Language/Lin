@@ -1,0 +1,404 @@
+use super::*;
+
+const REDUCE_SHARED: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, reduce, map, for } from "std/iter"
+import { push, length } from "std/array"
+
+type S = { "a": Int64, "name": String }
+type N = { "inner": S, "hist": Int32[], "n": Int32 }
+
+val basic = (n: Int32): S =>
+  val init: S = { "a": 0i64, "name": "n" }
+  return range(0, n).reduce(init, (s, i) => { "a": s["a"] + i, "name": "${i}" })
+
+val keep = (n: Int32): String =>
+  val init: S = { "a": 7i64, "name": "init${n}" }
+  val r = range(0, n).reduce(init, (s, i) => if i % 3 == 0 then s else { "a": s["a"] + 1i64, "name": s["name"] })
+  return "${r} ${init}"
+
+val mutate = (n: Int32): String =>
+  val init: S = { "a": 0i64, "name": "m${n}" }
+  val r = range(0, n).reduce(init, (s, i) =>
+    s["a"] = s["a"] + i
+    return s
+  )
+  r["a"] = r["a"] + 100i64
+  return "${r} ${init}"
+
+val mutateThenNew = (n: Int32): String =>
+  val init: S = { "a": 1i64, "name": "q${n}" }
+  val r = range(0, n).reduce(init, (s, i) =>
+    s["a"] = s["a"] + 1i64
+    return { "a": s["a"], "name": "${s["name"]}." }
+  )
+  return "${r} ${init}"
+
+val early = (n: Int32): S =>
+  val init: S = { "a": 0i64, "name": "e" }
+  return range(0, n).reduce(init, (s, i) =>
+    if i % 2 == 0 then
+      return s
+    if i % 5 == 0 then
+      return { "a": s["a"] * 2i64, "name": "five${i}" }
+    return { "a": s["a"] + 1i64, "name": s["name"] }
+  )
+
+val nested = (n: Int32): N =>
+  val init: N = { "inner": { "a": 0i64, "name": "z" }, "hist": [], "n": 0 }
+  return range(0, n).reduce(init, (s, i) =>
+    s["hist"].push(i)
+    return { "inner": { "a": s["inner"]["a"] + i, "name": "i${i}" }, "hist": s["hist"], "n": s["n"] + 1 }
+  )
+
+val nestedKeep = (n: Int32): String =>
+  val inner: S = { "a": 5i64, "name": "shared${n}" }
+  val init: N = { "inner": inner, "hist": [], "n": 0 }
+  val r = range(0, n).reduce(init, (s, i) => { "inner": s["inner"], "hist": [i], "n": i })
+  r["inner"]["a"] = 99i64
+  return "${r} ${inner} ${init}"
+
+val best = (n: Int32): String =>
+  val xs: S[] = range(0, n).map((i: Int32): S => { "a": i * 7 % 11, "name": "x${i}" })
+  val none: S = { "a": -1i64, "name": "none" }
+  val r = xs.reduce(none, (b, x) => if x["a"] > b["a"] then x else b)
+  r["name"] = "${r["name"]}!"
+  return "${r} ${xs} ${none}"
+
+val useInit = (n: Int32): String =>
+  val init: S = { "a": 3i64, "name": "u${n}" }
+  val r = range(0, n).reduce(init, (s, i) => if i == 1 then init else { "a": s["a"] + 1i64, "name": "v" })
+  return "${r} ${init}"
+
+val str = (n: Int32): String =>
+  val init = "s${n}"
+  val r = range(0, n).reduce(init, (s, i) => if i % 4 == 0 then s else "${s}${i}")
+  return "${r} ${init}"
+
+val arr = (n: Int32): String =>
+  val init: Int32[] = [n]
+  val r = range(0, n).reduce(init, (s, i) =>
+    s.push(i)
+    return s
+  )
+  val fresh = range(0, n).reduce(init, (s, i) => [i, length(s)])
+  return "${r} ${init} ${fresh}"
+
+val mapAcc = (n: Int32): String =>
+  val init: { String: Int32 } = {}
+  val r = range(0, n).reduce(init, (m, i) =>
+    m["k${i % 3}"] = i
+    return m
+  )
+  return "${r} ${init}"
+
+val nullable = (n: Int32): S | Null =>
+  val init: S | Null = null
+  return range(0, n).reduce(init, (s: S | Null, i: Int32): S | Null => if i % 3 == 0 then null else { "a": i, "name": "nn" })
+
+val union = (n: Int32): Int32 | String =>
+  val init: Int32 | String = 0
+  return range(0, n).reduce(init, (s, i) => if i % 3 == 0 then "s${i}" else i)
+
+val wide = (n: Int32): S =>
+  val init: S = { "a": 0i64, "name": "w" }
+  return range(0, n).reduce(init, (s: S, i: Int32): S => { "a": i, "name": s["name"], "extra": i })
+
+val emptyRange = (n: Int32): String =>
+  val init: S = { "a": 9i64, "name": "empty${n}" }
+  val r = range(n, 0).reduce(init, (s, i) => { "a": 0i64, "name": "no" })
+  r["a"] = 10i64
+  return "${r} ${init}"
+
+print(basic(10))
+print(keep(10))
+print(mutate(10))
+print(mutateThenNew(5))
+print(early(20))
+print(nested(5))
+print(nestedKeep(4))
+print(best(9))
+print(useInit(1))
+print(useInit(2))
+print(useInit(5))
+print(str(10))
+print(arr(5))
+print(mapAcc(10))
+print(nullable(10))
+print(union(10))
+print(union(11))
+print(wide(4))
+print(emptyRange(3))
+"##;
+
+const REDUCE_HEAP: &str = r##"import { print } from "std/io"
+import { toString, split } from "std/string"
+import { range, reduce, map, for } from "std/iter"
+import { push, length } from "std/array"
+import { async, await } from "std/async"
+
+type S = { "a": Int64, "name": String, "tags": String[] }
+type P = { "x": Int32, "label": String }
+
+val arrEmpty = (n: Int32): String =>
+  val init: Int32[] = []
+  val r = range(0, n).reduce(init, (s, i) =>
+    s.push(i)
+    return s
+  )
+  return "${r} ${init}"
+
+val arrNew = (n: Int32): String =>
+  val init: Int32[] = [n]
+  val r = range(0, n).reduce(init, (s, i) => [i, length(s)])
+  return "${r} ${init}"
+
+val strArr = (n: Int32): String =>
+  val init: String[] = []
+  val r = range(0, n).reduce(init, (s, i) => if i % 2 == 0 then s else ["x${i}", "${length(s)}"])
+  return "${r} ${init}"
+
+val tuple = (n: Int32): String =>
+  val init: [Int32, String] = [0, "t${n}"]
+  val r = range(0, n).reduce(init, (s, i) => [s[0] + i, "${s[1]}."])
+  return "${r} ${init}"
+
+val recArr = (n: Int32): String =>
+  val init: P[] = []
+  val r = range(0, n).reduce(init, (s, i) =>
+    s.push({ "x": i, "label": "p${i}" })
+    return s
+  )
+  val r2 = r.reduce(init, (s, p) => [p])
+  return "${r} ${init} ${r2}"
+
+val packedSrc = (n: Int32): String =>
+  val xs: P[] = range(0, n).map((i: Int32): P => { "x": i, "label": "p${i}" })
+  val init: P = { "x": 0, "label": "sum${n}" }
+  val r = xs.reduce(init, (s, p) => { "x": s["x"] + p["x"], "label": p["label"] })
+  val m = xs.reduce(init, (s, p, i) => if i % 2 == 0 then p else s)
+  m["x"] = 1000
+  val q = xs.reduce(init, (s, p) => p)
+  return "${r} ${m} ${q} ${xs} ${init}"
+
+val strList = (n: Int32): String =>
+  val words = range(0, n).map(i => "w${i}")
+  val init = "start${n}"
+  val last = words.reduce(init, (s, w) => w)
+  val same = words.reduce(init, (s, w) => s)
+  val joined = words.reduce("", (s, w) => "${s}${w}")
+  return "${last} ${same} ${joined} ${init} ${words}"
+
+val heapFields = (n: Int32): String =>
+  val init: S = { "a": 0i64, "name": "h${n}", "tags": ["t"] }
+  val r = range(0, n).reduce(init, (s, i) =>
+    if i % 4 == 0 then
+      return { "a": s["a"], "name": "${s["name"]}+", "tags": s["tags"] }
+    if i % 4 == 1 then
+      return { "a": s["a"] + i, "name": s["name"], "tags": ["n${i}", ...s["tags"]] }
+    if i % 4 == 2 then
+      s["tags"] = ["m"]
+    return s
+  )
+  return "${r} ${init}"
+
+val boom = (n: Int32): Int64 =>
+  val init: S = { "a": 0i64, "name": "b${n}", "tags": ["z"] }
+  val r = range(0, n).reduce(init, (s, i) =>
+    val xs = [1, 2, 3]
+    return { "a": s["a"] + xs[i % 5], "name": "${s["name"]}.", "tags": ["q${i}", ...s["tags"]] }
+  )
+  return r["a"]
+
+val boomStr = (n: Int32): String =>
+  val xs = [1, 2, 3]
+  return range(0, n).reduce("s${n}", (s, i) => "${s}${xs[i]}")
+
+val boomArr = (n: Int32): String[] =>
+  val xs = [1, 2, 3]
+  val init: String[] = []
+  return range(0, n).reduce(init, (s, i) => ["${xs[i]}", ...s])
+
+val closures = (n: Int32): String =>
+  var seen = 0
+  val init: S = { "a": 0i64, "name": "c", "tags": [] }
+  val r = range(0, n).reduce(init, (s, i) =>
+    val f = () => s["a"] + i
+    seen = seen + 1
+    return { "a": f(), "name": s["name"], "tags": s["tags"] }
+  )
+  return "${r} ${seen}"
+
+val chained = (n: Int32): String =>
+  val init: S = { "a": 0i64, "name": "n", "tags": [] }
+  val r = range(0, n).reduce(init, (s, i) =>
+    range(0, i).reduce(s, (t, j) => { "a": t["a"] + j, "name": t["name"], "tags": t["tags"] })
+  )
+  return "${r} ${init}"
+
+print(arrEmpty(5))
+print(arrNew(5))
+print(strArr(6))
+print(tuple(5))
+print(recArr(4))
+print(packedSrc(5))
+print(strList(4))
+print(heapFields(9))
+print(heapFields(0))
+print(closures(5))
+print(chained(5))
+print(await(async(() => boom(3))))
+"##;
+
+#[test]
+fn reduce_record_and_heap_accumulators_keep_reference_semantics() {
+    assert_union_case(REDUCE_SHARED, &[
+        r#"{"a": 45, "name": "9"}"#,
+        r#"{"a": 13, "name": "init10"} {"a": 7, "name": "init10"}"#,
+        r#"{"a": 145, "name": "m10"} {"a": 145, "name": "m10"}"#,
+        r#"{"a": 6, "name": "q5....."} {"a": 2, "name": "q5"}"#,
+        r#"{"a": 18, "name": "five15"}"#,
+        r#"{"inner": {"a": 10, "name": "i4"}, "hist": [0, 1, 2, 3, 4], "n": 5}"#,
+        r#"{"inner": {"a": 99, "name": "shared4"}, "hist": [3], "n": 3} {"a": 99, "name": "shared4"} {"inner": {"a": 99, "name": "shared4"}, "hist": [], "n": 0}"#,
+        r#"{"a": 10, "name": "x3!"} [{"a": 0, "name": "x0"}, {"a": 7, "name": "x1"}, {"a": 3, "name": "x2"}, {"a": 10, "name": "x3!"}, {"a": 6, "name": "x4"}, {"a": 2, "name": "x5"}, {"a": 9, "name": "x6"}, {"a": 5, "name": "x7"}, {"a": 1, "name": "x8"}] {"a": -1, "name": "none"}"#,
+        r#"{"a": 4, "name": "v"} {"a": 3, "name": "u1"}"#,
+        r#"{"a": 3, "name": "u2"} {"a": 3, "name": "u2"}"#,
+        r#"{"a": 6, "name": "v"} {"a": 3, "name": "u5"}"#,
+        r#"s101235679 s10"#,
+        r#"[5, 0, 1, 2, 3, 4] [5, 0, 1, 2, 3, 4] [4, 2]"#,
+        r#"{"k0": 9, "k1": 7, "k2": 8} {"k0": 9, "k1": 7, "k2": 8}"#,
+        r#"null"#,
+        r#"s9"#,
+        r#"10"#,
+        r#"{"a": 3, "name": "w"}"#,
+        r#"{"a": 10, "name": "empty3"} {"a": 10, "name": "empty3"}"#,
+    ]);
+}
+
+#[test]
+fn reduce_heap_accumulators_from_lists_ranges_and_packed_records() {
+    assert_union_case(REDUCE_HEAP, &[
+        r#"[0, 1, 2, 3, 4] [0, 1, 2, 3, 4]"#,
+        r#"[4, 2] [5]"#,
+        r#"["x5", "2"] []"#,
+        r#"[10, "t5....."] [0, "t5"]"#,
+        r#"[{"x": 0, "label": "p0"}, {"x": 1, "label": "p1"}, {"x": 2, "label": "p2"}, {"x": 3, "label": "p3"}] [{"x": 0, "label": "p0"}, {"x": 1, "label": "p1"}, {"x": 2, "label": "p2"}, {"x": 3, "label": "p3"}] [{"x": 3, "label": "p3"}]"#,
+        r#"{"x": 10, "label": "p4"} {"x": 1000, "label": "p4"} {"x": 1000, "label": "p4"} [{"x": 0, "label": "p0"}, {"x": 1, "label": "p1"}, {"x": 2, "label": "p2"}, {"x": 3, "label": "p3"}, {"x": 1000, "label": "p4"}] {"x": 0, "label": "sum5"}"#,
+        r#"w3 start4 w0w1w2w3 start4 ["w0", "w1", "w2", "w3"]"#,
+        r#"{"a": 6, "name": "h9+++", "tags": ["m"]} {"a": 0, "name": "h9", "tags": ["t"]}"#,
+        r#"{"a": 0, "name": "h0", "tags": ["t"]} {"a": 0, "name": "h0", "tags": ["t"]}"#,
+        r#"{"a": 10, "name": "c", "tags": []} 5"#,
+        r#"{"a": 10, "name": "n", "tags": []} {"a": 0, "name": "n", "tags": []}"#,
+        r#"6"#,
+    ]);
+}
+
+/// One `reduce` per accumulator kind, called `n` times: `live_allocs` must not grow with `n`.
+fn reduce_leak_prog(call: &str, n: u32) -> String {
+    format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, reduce, for }} from "std/iter"
+import {{ push, length }} from "std/array"
+import {{ async, await }} from "std/async"
+type S = {{ "a": Int64, "name": String, "tags": String[] }}
+val record = (n: Int32): String =>
+  val init: S = {{ "a": 0i64, "name": "r${{n}}", "tags": [] }}
+  val r = range(0, n).reduce(init, (s, i) =>
+    if i % 3 == 0 then
+      return s
+    if i % 3 == 1 then
+      s["tags"] = ["m${{i}}"]
+      return s
+    return {{ "a": s["a"] + i, "name": "${{s["name"]}}.", "tags": ["t${{i}}", ...s["tags"]] }}
+  )
+  return "${{r}} ${{init}}"
+val fromList = (n: Int32): String =>
+  val xs = ["a${{n}}", "b${{n}}", "c"]
+  val init: S = {{ "a": 0i64, "name": "l", "tags": [] }}
+  val r = xs.reduce(init, (s, w) => {{ "a": s["a"] + 1i64, "name": w, "tags": [w] }})
+  return "${{r}} ${{xs.reduce("", (s, w) => w)}} ${{xs.reduce("", (s, w) => "${{s}}${{w}}")}}"
+val str = (n: Int32): String =>
+  val init = "s${{n}}"
+  val r = range(0, n).reduce(init, (s, i) => if i % 2 == 0 then s else "${{s}}x")
+  return "${{r}} ${{init}}"
+val arr = (n: Int32): String =>
+  val init: Int32[] = [n]
+  val r = range(0, n).reduce(init, (s, i) =>
+    s.push(i)
+    return s
+  )
+  val strs: String[] = []
+  val q = range(0, n).reduce(strs, (s, i) => ["q${{i}}", ...s])
+  val t: [Int32, String] = [0, "t${{n}}"]
+  val u = range(0, n).reduce(t, (s, i) => [s[0] + i, "${{s[1]}}."])
+  return "${{r}} ${{q}} ${{u}}"
+val map = (n: Int32): String =>
+  val init: {{ String: String }} = {{}}
+  val r = range(0, n).reduce(init, (m, i) =>
+    m["k${{i % 3}}"] = "v${{i}}"
+    return m
+  )
+  val fresh: {{ String: String }} = range(0, n).reduce(init, (m, i) => m)
+  return "${{r}} ${{fresh}}"
+val fault = (n: Int32): String =>
+  val xs = [1, 2, 3]
+  val init: S = {{ "a": 0i64, "name": "f${{n}}", "tags": ["z"] }}
+  val r = range(0, n).reduce(init, (s, i) => {{ "a": s["a"] + xs[i], "name": "${{s["name"]}}.", "tags": ["q${{i}}", ...s["tags"]] }})
+  return "${{r}}"
+range(0, {n}).for(_ =>
+  val r = {call}
+)
+print("done")
+"#)
+}
+
+#[test]
+fn reduce_record_accumulator_does_not_leak() {
+    assert_no_per_call_leak(|n| reduce_leak_prog("record(8)", n), "reduce_record");
+}
+
+#[test]
+fn reduce_accumulator_over_list_does_not_leak() {
+    assert_no_per_call_leak(|n| reduce_leak_prog("fromList(3)", n), "reduce_list");
+}
+
+#[test]
+fn reduce_string_accumulator_does_not_leak() {
+    assert_no_per_call_leak(|n| reduce_leak_prog("str(8)", n), "reduce_string");
+}
+
+#[test]
+fn reduce_array_accumulator_does_not_leak() {
+    assert_no_per_call_leak(|n| reduce_leak_prog("arr(6)", n), "reduce_array");
+}
+
+#[test]
+fn reduce_map_accumulator_does_not_leak() {
+    assert_no_per_call_leak(|n| reduce_leak_prog("map(6)", n), "reduce_map");
+}
+
+#[test]
+fn reduce_fault_inside_async_does_not_leak() {
+    assert_no_per_call_leak(|n| reduce_leak_prog("await(async(() => fault(6)))", n), "reduce_fault");
+}
+
+#[test]
+fn reduce_concrete_accumulator_is_carried_unboxed() {
+    let ir = build_ir(r#"
+import { print } from "std/io"
+import { range, reduce } from "std/iter"
+type S = { "a": Int64, "b": Int64 }
+val records = (n: Int32): S =>
+  val init: S = { "a": 1i64, "b": 2i64 }
+  return range(0, n).reduce(init, (s, i) => { "a": s["b"], "b": s["a"] + s["b"] })
+val strings = (n: Int32): String => range(0, n).reduce("", (s, i) => "${s}x")
+print(records(10))
+print(strings(10))
+"#);
+    for name in ["records", "strings"] {
+        let f = ir_function(&ir, name);
+        for boxed in ["@lin_box_record", "@lin_map_get", "@lin_array_get", "@lin_array_alloc", "@lin_flat_array_alloc"] {
+            assert!(!f.contains(boxed), "{name} calls {boxed}:\n{f}");
+        }
+    }
+}

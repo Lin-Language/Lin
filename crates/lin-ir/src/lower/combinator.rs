@@ -4119,32 +4119,28 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     let elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
     let init_ty = args[1].ty();
 
-    let counter = if is_inline_scalar(result_type) && inlinable_local_fn(&args[2], builder, ctx).is_some() {
-        range_counter_source(&args[0], builder, ctx)
-    } else {
-        None
-    };
-    let iterable = if let Some((_, len)) = &counter { *len } else { lower_expr(&args[0], builder, ctx) };
+    let source = LoopSource::lower(&args[0], builder, ctx);
 
-    // INLINE FAST PATH (PERFORMANCE.md § Combinator inlining and fusion): a capture-less literal reducer lambda with a CONCRETE SCALAR
-    // accumulator carries the accumulator UNBOXED through the loop phi and inlines the lambda body
-    // each iteration — no per-element box/unbox/closure call. Gated to a scalar `result_type` (the
-    // accumulator representation): a union/AnyVal/heap accumulator keeps the boxed AnyVal-phi path below
-    // (its phi must carry a uniform boxed ptr, and the inline machinery here assumes a value phi).
-    if is_inline_scalar(result_type) {
+    // INLINE PATH (PERFORMANCE.md § Combinator inlining and fusion): an inlinable reducer with a concrete accumulator
+    // (an unboxed scalar, or the raw pointer of a string, map, object, record or array) carries it in the
+    // loop phi in its own representation and splices the body in: no box, unbox or closure call per
+    // element. Ownership insertion places the accumulator's references. A union or AnyVal accumulator
+    // takes the boxed path below, whose phi carries a box.
+    let acc_is_raw = is_inline_scalar(result_type)
+        || (matches!(result_type,
+            Type::Map { .. } | Type::Object { .. } | Type::Str | Type::Array(_) | Type::FixedArray(_))
+            && !is_union_ty(result_type));
+    if acc_is_raw {
         if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[2], builder, ctx) {
             let lam_params = lam_params.to_vec();
             let lam_body = lam_body.clone();
             let acc_ty = result_type.clone();
             let init_raw = lower_expr(&args[1], builder, ctx);
-            // The init must match the accumulator representation (a concrete scalar).
+            // The init must match the accumulator representation.
             let init = coerce_arg_to_param_repr(init_raw, &init_ty, &acc_ty, builder);
 
             // Tag-checked length (0 for a non-array AnyVal) when union. See emit_iterable_len.
-            let len = match &counter {
-                Some((_, len)) => *len,
-                None => emit_iterable_len(iterable, &iterable_ty, builder),
-            };
+            let len = source.len(&iterable_ty, builder);
             let zero = builder.const_temp(Const::Int(0, Type::Int64));
 
             let preheader = builder.current_block;
@@ -4176,15 +4172,21 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             // PATH-1 in-place packed iteration: a reducer `(acc, x) => acc + x["a"]` over a packed
             // sealed-scalar array whose body uses the ELEMENT param (index 1) ONLY for scalar field
             // reads → bind that param to a borrowed (array, index) view (const-offset reads, no
-            // materialize). The accumulator param (index 0) carries the unboxed scalar phi as before.
-            let elem_param_only_fields = lam_params.get(1)
-                .map(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)).unwrap_or(false);
-            let idx = narrow_loop_index(i, builder);
-            let (acc_next_raw, acc_next_ty) = if counter.is_none() && is_sealed_scalar_array(&iterable_ty) && elem_param_only_fields {
+            // materialize).
+            let packed_values = match source {
+                LoopSource::Values(list) if is_sealed_scalar_array(&iterable_ty)
+                    && lam_params.get(1).is_some_and(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)) => Some(list),
+                _ => None,
+            };
+            let (acc_next_raw, acc_next_ty) = if let Some(list) = packed_values {
                 let static_elem = iter_elem_type(&iterable_ty);
-                if let Some(p) = lam_params.first() { builder.slots.insert(p.slot, acc); }
+                let idx = narrow_loop_index(i, builder);
+                if let Some(p) = lam_params.first() {
+                    let bound = coerce_arg_to_param_repr(acc, &acc_ty, &p.ty, builder);
+                    builder.slots.insert(p.slot, bound);
+                }
                 if let Some(p) = lam_params.get(1) {
-                    ctx.packed_elem_slots.insert(p.slot, (iterable, i, static_elem.clone()));
+                    ctx.packed_elem_slots.insert(p.slot, (list, i, static_elem.clone()));
                 }
                 if let Some(p) = lam_params.get(2) {
                     let b = coerce_arg_to_param_repr(idx, &Type::Int32, &p.ty, builder);
@@ -4197,16 +4199,11 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
                 if let Some(p) = lam_params.get(1) { ctx.packed_elem_slots.remove(&p.slot); }
                 (raw, bty)
             } else {
-                let elem = match &counter {
-                    Some((start, _)) => range_counter_elem(*start, idx, builder),
-                    None => {
-                        let elem = read_element(iterable, &iterable_ty, &elem_ty, i, builder);
-                        elem
-                    }
-                };
+                let elem = source.elem(&iterable_ty, &elem_ty, i, builder);
                 // acc_next = <lambda body>(acc, elem, i), inlined. The reducer params are (acc, elem)
                 // plus the OPTIONAL 0-based SOURCE index `i` (narrowed Int64→Int32). A 2-param
                 // `(acc, x) => …` reducer ignores the surplus index arg.
+                let idx = narrow_loop_index(i, builder);
                 inline_lambda_body(
                     &lam_params, &lam_body,
                     &[(acc, acc_ty.clone()), (elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx,
@@ -4229,101 +4226,6 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         }
     }
 
-    // HEAP-ACCUMULATOR INLINE PATH (CLOS2): a capturing/literal reducer lambda whose accumulator
-    // is a raw heap type (String, Map, open Object, sealed record) — NOT a scalar and NOT a union/AnyVal box.
-    // Carries the accumulator as a raw pointer through the phi; inlines the body with no closure
-    // alloc and no boxed-ABI indirect dispatch. RC management:
-    //   - init is lowered raw (no boxing) → phi starts at init (owned +1)
-    //   - body is inlined; the accumulator param binds to `acc` (borrowed)
-    //   - body result `acc_next` is the new accumulator (same ptr → identity; new ptr → +1)
-    //   - the old accumulator is released every iteration: unconditionally when the body result has
-    //     `acc_ty` (an independent +1; an identity body's owning read took a second reference on
-    //     the same pointer), or via `ReleaseRawIfDistinct` when the result needed a coerce back to
-    //     `acc_ty` (borrowed from a box; identity => no release)
-    //   - the final accumulator is registered owned at the exit block
-    //
-    // Gate: `result_type` is a CONCRETE non-union heap type (String, Map or non-sealed open Object); a
-    // sealed record accumulator would need a projection coerce not covered here; a union/AnyVal
-    // accumulator must use the generic boxed-phi path. The body must be inlinable.
-    //
-    // RAPTOR `getQueue`: `markedStops.reduce({}, (queue, stop) => ...; queue)` — the reducer
-    // mutates `queue` in-place and returns it unchanged (identity). This eliminates the per-call
-    // closure alloc + env alloc + per-stop indirect call that profiled at ~6% of RANGE time.
-    let acc_is_raw_heap = matches!(result_type,
-        Type::Map { .. } | Type::Object { .. } | Type::Str
-    ) && !is_union_ty(result_type) && !is_inline_scalar(result_type)
-        && !is_sealed_scalar_repr(result_type);
-    if acc_is_raw_heap {
-        if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[2], builder, ctx) {
-            let lam_params = lam_params.to_vec();
-            let lam_body = lam_body.clone();
-            let acc_ty = result_type.clone();
-            let init_raw = lower_expr(&args[1], builder, ctx);
-            // Coerce init to acc_ty representation (no-op when already matching).
-            let init = coerce_arg_to_param_repr(init_raw, &init_ty, &acc_ty, builder);
-            // The init value's ownership is transferred to the accumulator phi. Unregister it
-            // from the enclosing scope so the scope-exit Release does NOT double-free it. The phi
-            // carries exactly one +1: either the final accumulator is released by the caller
-            // (function scope exit), or by `ReleaseRawIfDistinct` each non-identity iteration.
-            // Only the MOST RECENT registration: a read of a `val` slot (`xs.reduce(v0, ..)`) retains
-            // and registers a second +1 on the same temp, and that one is what moves into the
-            // phi. Dropping every registration also dropped the binding's own, leaking the value
-            // once per call (#290, `reduce` over a record init).
-
-            let len = emit_iterable_len(iterable, &iterable_ty, builder);
-            let zero = builder.const_temp(Const::Int(0, Type::Int64));
-            let preheader = builder.current_block;
-            let header = builder.alloc_block("hreduce_header");
-            let body = builder.alloc_block("hreduce_body");
-            let exit = builder.alloc_block("hreduce_exit");
-
-            let i = builder.alloc_temp(Type::Int64);
-            let i_next = builder.alloc_temp(Type::Int64);
-            let acc = builder.alloc_temp(acc_ty.clone());
-            builder.terminate(Terminator::Jump(header));
-
-            builder.switch_to(header);
-            builder.emit(Instruction::Phi {
-                dst: i, ty: Type::Int64, incomings: vec![(zero, preheader), (i_next, body)],
-            });
-            // Accumulator phi: carries raw heap pointer; back-edge filled after body is lowered.
-            builder.emit(Instruction::Phi {
-                dst: acc, ty: acc_ty.clone(), incomings: vec![(init, preheader), (acc, body)],
-            });
-            let cond = builder.alloc_temp(Type::Bool);
-            builder.emit(Instruction::Binary {
-                dst: cond, op: BinOp::Lt, lhs: i, rhs: len, operand_ty: Type::Int64, ty: Type::Bool,
-            });
-            builder.terminate(Terminator::CondJump { cond, then_block: body, else_block: exit });
-
-            builder.switch_to(body);
-            let elem = read_element(iterable, &iterable_ty, &elem_ty, i, builder);
-            let idx = narrow_loop_index(i, builder);
-            // Inline body: (acc, elem, idx) → acc_next_raw. The body may switch blocks.
-            let (acc_next_raw, acc_next_ty) = inline_lambda_body(
-                &lam_params, &lam_body,
-                &[(acc, acc_ty.clone()), (elem, elem_ty.clone()), (idx, Type::Int32)],
-                builder, ctx,
-            );
-            let acc_next = coerce_arg_to_param_repr(acc_next_raw, &acc_next_ty, &acc_ty, builder);
-            let one = builder.const_temp(Const::Int(1, Type::Int64));
-            builder.emit(Instruction::Binary {
-                dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64,
-            });
-            // Patch back-edges: i and acc.
-            let back_block = builder.current_block;
-            builder.terminate(Terminator::Jump(header));
-            builder.patch_phi_incoming(header, i, body, back_block);
-            builder.patch_phi_incoming_value(header, acc, acc, acc_next, back_block);
-
-            builder.switch_to(exit);
-            // The phi's single +1 (init, then each owned body result) becomes the result's owning
-            // reference: register it so the enclosing scope releases it (otherwise the final
-            // accumulator leaks once per reduce call).
-            return acc;
-        }
-    }
-
     // DEVIRTUALIZED FAST PATH (path-8-B generalized): a BARE statically-known reducer
     // (`xs.reduce(init, add)`) calls it DIRECTLY per element — no closure shell, no boxed-ABI
     // wrapper, no indirect dispatch — so LLVM can inline the body. The accumulator phi uses the
@@ -4339,7 +4241,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         let init = coerce_arg_to_param_repr(init_raw, &init_ty, &acc_ty, builder);
         let read_elem_ty = if is_inline_scalar(&elem_ty) { elem_ty.clone() } else { json.clone() };
 
-        let len = emit_iterable_len(iterable, &iterable_ty, builder);
+        let len = source.len(&iterable_ty, builder);
         let zero = builder.const_temp(Const::Int(0, Type::Int64));
         let preheader = builder.current_block;
         let header = builder.alloc_block("reduce_header");
@@ -4363,7 +4265,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         });
         builder.terminate(Terminator::CondJump { cond, then_block: body_blk, else_block: exit });
         builder.switch_to(body_blk);
-        let elem = read_element(iterable, &iterable_ty, &read_elem_ty, i, builder);
+        let elem = source.elem(&iterable_ty, &read_elem_ty, i, builder);
         let idx = narrow_loop_index(i, builder);
         // Direct call: pass (acc, elem, idx) coerced to callee's native params. call_body_direct
         // truncates to the declared arity so a 2-param reducer ignores the index arg.
@@ -4425,7 +4327,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     let f = lower_callback_in_safe_ctx(&args[2], builder, ctx);
 
     // Tag-checked length (0 for a non-array AnyVal) when union. See emit_iterable_len.
-    let len = emit_iterable_len(iterable, &iterable_ty, builder);
+    let len = source.len(&iterable_ty, builder);
     let zero = builder.const_temp(Const::Int(0, Type::Int64));
 
     let preheader = builder.current_block;
@@ -4462,7 +4364,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     // A flat scalar element keeps its concrete read (no owned box to balance); only heap/union
     // elements are forced tagged here.
     let read_elem_ty = if is_inline_scalar(&elem_ty) { elem_ty.clone() } else { json.clone() };
-    let elem = read_element(iterable, &iterable_ty, &read_elem_ty, i, builder);
+    let elem = source.elem(&iterable_ty, &read_elem_ty, i, builder);
     // acc_next = f(acc, elem[, i]). acc is carried as AnyVal; coerce both args to the reducer's
     // declared param types. A 3-param reducer `(acc, item, i) => …` also receives the OPTIONAL
     // 0-based SOURCE index (narrowed Int64→Int32); a 2-param reducer omits it (its closure wrapper
