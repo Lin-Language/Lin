@@ -3706,3 +3706,28 @@ readStream(path).chunks(16).chunks(5).for(piece => print(length(piece)))
     assert_eq!(run(&src), want);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn replace_mocks_the_overloads_of_an_export_that_the_mock_fits() {
+    let (ok, out) = run_test_human(
+        r#"import { sum } from "std/array"
+import { map } from "std/iter"
+import { toString } from "std/string"
+import { expect, toBe, suite, test, run } from "std/test"
+
+replace sum = (arr: Int32[]): Int32 => 42
+
+val xs: Int32[] = [1, 2, 3]
+val fs: Float64[] = [1.5, 2.0]
+run([suite("mock", [
+  test("direct", () => [expect(toString(sum(xs))).toBe("42")]),
+  test("after a chain", () => [expect(toString(xs.map(x => x * 2).sum())).toBe("42")]),
+  test("other overload", () => [expect(toString(fs.map(x => x * 2.0).sum())).toBe("7.0")])
+])])
+"#,
+    );
+    assert!(ok, "got:\n{out}");
+
+    let (ok, out) = check_test_lin("import { sum } from \"std/array\"\nreplace sum = (arr: String[]): String => \"x\"\n");
+    assert!(!ok && out.contains("fits none of the overloads") && out.contains("(Int32[]) => Int32"), "got:\n{out}");
+}
