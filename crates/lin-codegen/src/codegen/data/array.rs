@@ -3,6 +3,7 @@ use inkwell::types::BasicType;
 use inkwell::values::BasicValueEnum;
 use inkwell::IntPredicate;
 use lin_check::types::Type;
+use lin_common::tags::TAG_FLOAT64;
 use super::super::Codegen;
 
 impl<'ctx> Codegen<'ctx> {
@@ -57,7 +58,17 @@ impl<'ctx> Codegen<'ctx> {
         let payload = self.builder.load(i64_ty, payload_p, "elem_payload_w");
         let drop_fn = self.get_or_declare_fn("lin_tagged_drop_value",
             self.context.void_type().fn_type(&[i64_ty.into(), i64_ty.into()], false));
+        let tag_byte = self.builder.int_truncate(tag.into_int_value(), self.context.i8_type(), "elem_tag_b");
+        let scalar_max = self.context.i8_type().const_int(TAG_FLOAT64 as u64, false);
+        let heap = self.builder.int_compare(inkwell::IntPredicate::UGT, tag_byte, scalar_max, "elem_heap");
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let drop_bb = self.context.append_basic_block(llvm_fn, "elem_drop");
+        let done_bb = self.context.append_basic_block(llvm_fn, "elem_done");
+        self.builder.conditional_branch(heap, drop_bb, done_bb);
+        self.builder.position_at_end(drop_bb);
         self.builder.call(drop_fn, &[tag.into(), payload.into()], "");
+        self.builder.unconditional_branch(done_bb);
+        self.builder.position_at_end(done_bb);
     }
 
     pub(crate) fn tagged_drop_payload_fn(&self) -> inkwell::values::FunctionValue<'ctx> {
