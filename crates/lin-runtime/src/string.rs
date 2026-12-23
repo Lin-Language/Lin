@@ -651,6 +651,44 @@ impl Cursor {
     }
 }
 
+/// The codepoint at `index` when it is the one the most recent cursor stands on, or the next one: the
+/// steps of an indexing loop. `None` leaves the answer to the general path.
+#[inline]
+unsafe fn cursor_step(s: *const LinString, index: i32) -> Option<char> {
+    let len = (*s).len;
+    if len as usize <= CURSOR_MIN_LEN || index < 0 {
+        return None;
+    }
+    CURSORS.with(|cell| {
+        // SAFETY: only this thread reaches the slots, and nothing here indexes or frees a string.
+        let c = &mut (*cell.as_ptr())[0];
+        let index = index as u32;
+        if c.addr != s as usize || c.len != len || index.wrapping_sub(c.cp) > 1 || c.word != LinString::load_hash(s) {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), len as usize);
+        // A stale cursor's offset need not be on a character boundary.
+        let starts_char = |at: usize| bytes.get(at).is_some_and(|b| b & 0xC0 != 0x80);
+        let mut at = c.byte as usize;
+        if !starts_char(at) {
+            return None;
+        }
+        if index != c.cp {
+            at += match bytes[at] {
+                0x00..=0x7F => 1,
+                0x80..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                _ => 4,
+            };
+            if !starts_char(at) {
+                return None;
+            }
+            (c.cp, c.byte) = (index, at as u32);
+        }
+        std::str::from_utf8_unchecked(&bytes[at..]).chars().next()
+    })
+}
+
 /// The codepoint at `index` (negative counts from the end) of a string indexed through a cursor, `None`
 /// inside when out of range. `None` outside when `s` has no cursor.
 #[inline]
@@ -924,23 +962,45 @@ pub unsafe extern "C-unwind" fn lin_string_append(
     }
     let n = n as usize;
     let old_len = (*first).len;
+    // One string appended to another, the usual `out = "${out}x"`, needs no part measuring.
+    if n == 2 && *kinds.add(1) == PART_STR {
+        let piece = *vals.add(1) as *const LinString;
+        let len = (*piece).len;
+        if let Some(new_len) = old_len.checked_add(len) {
+            let s = string_reserve(first, new_len);
+            std::ptr::copy_nonoverlapping((*piece).data.as_ptr(), (*s).data.as_mut_ptr().add(old_len as usize), len as usize);
+            return finish_append(s, new_len, vals, slot, expected);
+        }
+    }
     with_parts(kinds, vals, n, |slots, total| {
         let new_len = u32::try_from(total).unwrap_or_else(|_| {
             crate::fault::runtime_fault("string build_parts overflow: combined length exceeds 4 GB")
         });
         let s = string_reserve(first, new_len);
         write_parts((*s).data.as_mut_ptr().add(old_len as usize), kinds, vals, slots, 1, n);
-        (*s).len = new_len;
-        (*s).refcount = expected + 1;
-        LinString::store_hash(s, 0);
-        *vals = s as u64;
-        if !slot.is_null() {
-            *slot = s;
-        }
-        #[cfg(feature = "leak-count")]
-        crate::leak_count::note_append();
-        s
+        finish_append(s, new_len, vals, slot, expected)
     })
+}
+
+/// Publish a string appended to in place: see [`lin_string_append`] for `vals`, `slot` and `expected`.
+#[inline(always)]
+unsafe fn finish_append(
+    s: *mut LinString,
+    new_len: u32,
+    vals: *mut u64,
+    slot: *mut *mut LinString,
+    expected: u32,
+) -> *mut LinString {
+    (*s).len = new_len;
+    (*s).refcount = expected + 1;
+    LinString::store_hash(s, 0);
+    *vals = s as u64;
+    if !slot.is_null() {
+        *slot = s;
+    }
+    #[cfg(feature = "leak-count")]
+    crate::leak_count::note_append();
+    s
 }
 
 /// Make room for `new_len` bytes in the uniquely owned `s`, growing by half as much again so that
@@ -1219,6 +1279,11 @@ unsafe fn ascii_byte_at(s: *const LinString, index: i32) -> Option<u8> {
 /// Matches the codepoint indexing of `lin_string_char_code` / `std/string.charCode`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_char_at(s: *const LinString, index: i32) -> *mut LinString {
+    if let Some(c) = cursor_step(s, index) {
+        let mut buf = [0u8; 4];
+        let encoded = c.encode_utf8(&mut buf);
+        return lin_string_from_bytes(encoded.as_ptr(), encoded.len() as u32);
+    }
     // ASCII fast path: codepoint index == byte index when the prefix through `index` is ASCII
     // (a SIMD-width `is_ascii` scan instead of a per-codepoint `chars().nth` walk).
     if let Some(b) = ascii_byte_at(s, index) {
@@ -1254,6 +1319,9 @@ pub unsafe extern "C-unwind" fn lin_string_char_at(s: *const LinString, index: i
 /// (exposed as `std/string.byteAt`) is O(1) unconditionally.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_char_code(s: *const LinString, index: i32) -> i32 {
+    if let Some(c) = cursor_step(s, index) {
+        return c as i32;
+    }
     if let Some(b) = ascii_byte_at(s, index) {
         return b as i32;
     }
@@ -1702,7 +1770,7 @@ pub unsafe extern "C" fn lin_string_to_lower(s: *const LinString) -> *mut LinStr
 pub unsafe extern "C" fn lin_string_index_of(s: *const LinString, needle: *const LinString) -> i32 {
     let st = (*s).as_str();
     let nd = (*needle).as_str();
-    match st.find(nd) {
+    match find_bytes(st, nd) {
         Some(i) => byte_to_cp(s, st, i),
         None => -1,
     }
@@ -1712,7 +1780,7 @@ pub unsafe extern "C" fn lin_string_index_of(s: *const LinString, needle: *const
 pub unsafe extern "C" fn lin_string_last_index_of(s: *const LinString, needle: *const LinString) -> i32 {
     let st = (*s).as_str();
     let nd = (*needle).as_str();
-    match st.rfind(nd) {
+    match rfind_bytes(st, nd) {
         Some(byte_pos) => byte_to_cp(s, st, byte_pos),
         None => -1,
     }
@@ -1728,13 +1796,19 @@ pub unsafe extern "C" fn lin_string_find_byte(s: *const LinString, needle: *cons
     }
 }
 
-/// `str::find` for strings. A short haystack is scanned in place: setting up the general searcher
-/// costs more than the search.
+/// The search behind `contains` and `indexOf`. A short haystack is scanned in place: setting up a
+/// searcher, `memchr` included, costs more than the search.
 #[inline]
 fn find_bytes(haystack: &str, needle: &str) -> Option<usize> {
     let (h, n) = (haystack.as_bytes(), needle.as_bytes());
-    if h.len() > SHORT_HAYSTACK || n.is_empty() {
-        return haystack.find(needle);
+    if let [byte] = n {
+        return if h.len() > SHORT_HAYSTACK_ONE_BYTE { memchr::memchr(*byte, h) } else { h.iter().position(|b| b == byte) };
+    }
+    if h.len() > SHORT_HAYSTACK {
+        return memchr::memmem::find(h, n);
+    }
+    if n.is_empty() {
+        return Some(0);
     }
     if n.len() > h.len() {
         return None;
@@ -1754,6 +1828,32 @@ fn find_bytes(haystack: &str, needle: &str) -> Option<usize> {
 }
 
 const SHORT_HAYSTACK: usize = 32;
+/// `memchr` pays for its setup sooner than a substring searcher does.
+const SHORT_HAYSTACK_ONE_BYTE: usize = 16;
+
+/// `str::rfind` for strings.
+fn rfind_bytes(haystack: &str, needle: &str) -> Option<usize> {
+    match needle.as_bytes() {
+        [byte] => memchr::memrchr(*byte, haystack.as_bytes()),
+        _ => haystack.rfind(needle),
+    }
+}
+
+/// `haystack.replace(needle, with)`.
+fn replaced(haystack: &str, needle: &str, with: &str) -> String {
+    let [byte] = needle.as_bytes() else {
+        return haystack.replace(needle, with);
+    };
+    let mut out = String::with_capacity(haystack.len());
+    let mut from = 0;
+    for at in memchr::memchr_iter(*byte, haystack.as_bytes()) {
+        out.push_str(&haystack[from..at]);
+        out.push_str(with);
+        from = at + 1;
+    }
+    out.push_str(&haystack[from..]);
+    out
+}
 
 /// The longest string whose length computes and caches its ASCII state.
 const SHORT_CACHED_LEN: u32 = 32;
@@ -1794,7 +1894,7 @@ pub unsafe extern "C" fn lin_string_last_index_of_from(s: *const LinString, need
     // A match may START at <= before, so search the prefix ending at before + needle.len().
     let mut end = cp_to_byte(s, st, before as usize).saturating_add(nd.len()).min(st.len());
     while !st.is_char_boundary(end) { end -= 1; }
-    match st[..end].rfind(nd) {
+    match rfind_bytes(&st[..end], nd) {
         Some(byte_pos) => byte_to_cp(s, st, byte_pos),
         None => -1,
     }
@@ -1810,7 +1910,7 @@ pub unsafe extern "C" fn lin_string_is_blank(s: *const LinString) -> bool {
 pub unsafe extern "C" fn lin_string_contains(s: *const LinString, needle: *const LinString) -> bool {
     let st = (*s).as_str();
     let nd = (*needle).as_str();
-    st.contains(nd)
+    find_bytes(st, nd).is_some()
 }
 
 #[no_mangle]
@@ -1832,7 +1932,7 @@ pub unsafe extern "C" fn lin_string_replace(s: *const LinString, pattern: *const
     let st = (*s).as_str();
     let pat = (*pattern).as_str();
     let rep = (*replacement).as_str();
-    let result = st.replace(pat, rep);
+    let result = replaced(st, pat, rep);
     lin_string_from_bytes(result.as_ptr(), result.len() as u32)
 }
 
@@ -1896,6 +1996,13 @@ pub unsafe extern "C-unwind" fn lin_string_split(s: *const LinString, delimiter:
         for (i, c) in st.char_indices() {
             push_part(&st[i..i + c.len_utf8()]);
         }
+    } else if let [byte] = delim.as_bytes() {
+        let mut from = 0;
+        for at in memchr::memchr_iter(*byte, st.as_bytes()) {
+            push_part(&st[from..at]);
+            from = at + 1;
+        }
+        push_part(&st[from..]);
     } else {
         for part in st.split(delim) {
             push_part(part);
@@ -2372,35 +2479,25 @@ pub unsafe extern "C-unwind" fn lin_string_join_arr(arr: *const crate::array::Li
     let sep = (*separator).as_str();
     let sep_len = sep.len();
 
-    // Collect element string slices.
-    // Elements in a String[] array have the LinString* stored in the payload field
-    // (8 bytes after the tag byte). Read payload directly regardless of tag.
-    let mut strs: Vec<&str> = Vec::with_capacity(n);
-    for i in 0..n {
-        let elem = (*arr).data.add(i);
-        let s = (*elem).payload as *const LinString;
-        if !s.is_null() {
-            strs.push((*s).as_str());
-        } else {
-            strs.push("");
-        }
-    }
-
-    // Compute total length in one pass.
-    let total_len: usize = strs.iter().map(|s| s.len()).sum::<usize>()
-        + sep_len * (n - 1);
+    // A `String[]` holds each element's `LinString*` in the payload; the tag is not read.
+    let part = |i: usize| {
+        let s = (*(*arr).data.add(i)).payload as *const LinString;
+        if s.is_null() { "" } else { (*s).as_str() }
+    };
+    let total_len: usize = (0..n).map(|i| part(i).len()).sum::<usize>() + sep_len * (n - 1);
     let total_len_u32 = u32::try_from(total_len).unwrap_or_else(|_| {
         crate::fault::runtime_fault("string join overflow: combined length exceeds 4 GB")
     });
-    let result = lin_string_alloc(total_len_u32);
+    let result = string_alloc_uninit(total_len_u32);
     let mut dst = (*result).data.as_mut_ptr();
-    for (idx, s) in strs.iter().enumerate() {
-        std::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
-        dst = dst.add(s.len());
-        if idx + 1 < n {
+    for i in 0..n {
+        if i > 0 {
             std::ptr::copy_nonoverlapping(sep.as_ptr(), dst, sep_len);
             dst = dst.add(sep_len);
         }
+        let s = part(i);
+        std::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
+        dst = dst.add(s.len());
     }
     result
 }
@@ -2418,7 +2515,7 @@ pub unsafe extern "C" fn lin_string_replace_all(
     if pat.is_empty() {
         return lin_string_from_bytes(src.as_ptr(), src.len() as u32);
     }
-    let result = src.replace(pat, rep);
+    let result = replaced(src, pat, rep);
     lin_string_from_bytes(result.as_ptr(), result.len() as u32)
 }
 
@@ -3343,6 +3440,26 @@ mod json_escape_tests {
                     let mut bytes = vec![b'a'; len];
                     bytes[at] = special;
                     assert_eq!(json_escape_at(&bytes), bytes.iter().position(|b| !plain(b)));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::{find_bytes, replaced, rfind_bytes};
+
+    #[test]
+    fn searches_agree_with_std() {
+        let long = "ab,é€,ab ".repeat(40);
+        let mid = "abcdefgh,abcdefgh";
+        for haystack in ["", "a", ",", "a,b,,c", "éa€a", &mid[..16], mid, long.as_str()] {
+            for needle in ["", "a", ",", " ", "#", "ab", "é", "€,a", "ab ab", "nowhere"] {
+                assert_eq!(find_bytes(haystack, needle), haystack.find(needle), "{haystack:?} {needle:?}");
+                assert_eq!(rfind_bytes(haystack, needle), haystack.rfind(needle), "{haystack:?} {needle:?}");
+                if !needle.is_empty() {
+                    assert_eq!(replaced(haystack, needle, "xy"), haystack.replace(needle, "xy"), "{haystack:?} {needle:?}");
                 }
             }
         }

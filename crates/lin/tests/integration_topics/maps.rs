@@ -3225,3 +3225,156 @@ print(m)
 "##;
     assert_eq!(run(src), vec!["{\"1\": 11, \"2\": 31, \"9\": 3, \"-1\": 4}"]);
 }
+
+/// A destructuring `entries` callback reads scalar and string keys and values straight from the map,
+/// including while the callback adds to and overwrites the map it is walking.
+#[test]
+fn test_entries_unboxed_reads_over_a_changing_map() {
+    let out = run(r#"import { print } from "std/io"
+import { range, for, reduce } from "std/iter"
+import { entries } from "std/object"
+var total = 0
+var text = ""
+range(0, 50).for(round =>
+  val m: { Int32: Int32 } = {}
+  m[-5] = round
+  m[1000000] = 2
+  m.entries(([k, v]) =>
+    m[k + 1] = v
+    total = total + k + v)
+  val u: { UInt64: UInt64 } = {}
+  u[18446744073709551615u64] = 18446744073709551614u64
+  u.entries(([k, v]) => text = "${k} ${v}")
+  val s: { String: String } = { "a": "x${round}", "b": "y${round}" }
+  s.entries(([k, v]) =>
+    s["c"] = "z${round}"
+    s[k] = "new${round}"
+    text = "${text} ${k}=${v}")
+  val f: { String: Float64 } = { "p": 1.5 }
+  f["q"] = 2
+  f.entries(([k, v]) => text = "${text} ${k}:${v}")
+  val d: { Int32: String } = {}
+  range(0, 20).for(i => d[i] = "v${i}")
+  d.entries(([k, v]) => if k == 19 then text = "${text} ${v}"))
+print(total)
+print(text)
+"#);
+    assert_eq!(
+        out,
+        vec!["50001075", "18446744073709551615 18446744073709551614 a=x49 b=y49 p:1.5 q:2.0 v19"]
+    );
+}
+
+#[test]
+fn test_entries_unboxed_reads_do_not_leak() {
+    let prog = |n: u32| format!(
+        r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+import {{ entries }} from "std/object"
+var seen = 0
+range(0, {n}).for(i =>
+  val s: {{ String: String }} = {{ "a": "x${{i}}" }}
+  s.entries(([k, v]) =>
+    s["b"] = "y${{i}}"
+    if "${{k}}${{v}}" != "" then seen = seen + 1))
+print(seen > 0)
+"#
+    );
+    assert_no_per_call_leak(prog, "entries_unboxed");
+}
+
+const LITERAL_IN_A_UNION: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type M = { String: Int64 }
+type R = { "a": Int32 }
+type Inner = M | Boolean
+type A = { "t": "a", "v": Int32 }
+type E = A | String
+
+val show = (x: M | String) =>
+  if x is M then
+    x["z"] = 5000000000
+    print("map ${toString(x)}")
+  else print("str ${x}")
+
+val make = (): M | String => { "k": 3 }
+val bump = (x: A) => x["v"] = 99
+
+val beside = (x: M | Int32) => if x is M then print("int ${toString(x)}")
+
+val a: M | String = { "k": 1 }
+var b: M | String = "x"
+b = { "k": 2 }
+val f: { "m": M | String, "l": (M | String)[] } = { "m": { "k": 4 }, "l": [{ "k": 5 }, "s"] }
+val g: M[] | String = [{ "k": 6 }]
+val h: Inner | String = { "k": 7 }
+val n: (M | String) | Null = { "k": 8 }
+var key = "dyn"
+val d: M | String = { [key]: 9 }
+val base: M = { "x": 10 }
+val s: M | String = { ...base, "y": 11 }
+val e: M | Error = { "k": 12 }
+val i: M | Int32 = { "k": 13 }
+
+show(a)
+show(b)
+show(make())
+show(f["m"])
+val l = f["l"][0]
+if l is M then show(l)
+if g is String then print(g) else show(g[0])
+if h is M then show(h)
+if n is M then show(n)
+show(d)
+show(s)
+if e is M then show(e)
+beside(i)
+
+val r: R | M = { "a": 1 }
+val r2: R | M = { "b": 2 }
+print("${toString(r is R)} ${toString(r2 is M)}")
+val t: E = { "t": "a", "v": 1 }
+if t is A then bump(t)
+print(toString(t))
+"#;
+
+#[test]
+fn test_literal_in_a_union_is_built_as_the_member_it_fits() {
+    let out = run_rc_strict(LITERAL_IN_A_UNION);
+    let mut expected: Vec<String> = [
+        r#"{"k": 1, "z": 5000000000}"#,
+        r#"{"k": 2, "z": 5000000000}"#,
+        r#"{"k": 3, "z": 5000000000}"#,
+        r#"{"k": 4, "z": 5000000000}"#,
+        r#"{"k": 5, "z": 5000000000}"#,
+        r#"{"k": 6, "z": 5000000000}"#,
+        r#"{"k": 7, "z": 5000000000}"#,
+        r#"{"k": 8, "z": 5000000000}"#,
+        r#"{"dyn": 9, "z": 5000000000}"#,
+        r#"{"x": 10, "y": 11, "z": 5000000000}"#,
+        r#"{"k": 12, "z": 5000000000}"#,
+    ]
+    .iter()
+    .map(|m| format!("map {m}"))
+    .collect();
+    expected.extend([r#"int {"k": 13}"#, "true true", r#"{"t": "a", "v": 99}"#].map(String::from));
+    assert_eq!(out, expected);
+    if let Some(checked) = run_asan_case(LITERAL_IN_A_UNION, true, true) {
+        assert_eq!(checked, expected);
+    }
+}
+
+#[test]
+fn test_literal_fitting_no_union_member_names_the_closest() {
+    let out = run_expect_err(
+        r#"type R = { "a": Int32, "b": String }
+type S = { "c": Int32, "d": String, "e": Boolean }
+val x: R | S | String = { "c": 1, "d": "x" }
+"#,
+    );
+    assert!(out.contains("the closest is `S`"), "{out}");
+    assert!(out.contains(r#"the field "e""#), "{out}");
+    let out = run_expect_err("val x: { String: Int32 } | String = { \"k\": \"s\" }\n");
+    assert!(out.contains("Expected type Int32, got String"), "{out}");
+}

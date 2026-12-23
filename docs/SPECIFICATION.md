@@ -962,6 +962,15 @@ Each parameter is compared per call with the caller's type, part by part:
   a value the parameter was stored in, a function it was passed to);
 - a function that returns or stores a differently typed part without writing receives a copy instead.
 
+The nested records of the parameter are the caller's too. A record read out of it (`h["r"]`, `h["a"]["b"]`), directly or
+bound by a `val`, a destructuring, a `var` only ever assigned such reads, or an `if` or `match` over them, is the caller's
+record, and so is one passed on to another inline record parameter: a write through it reaches the caller. Any other use of a
+nested record that the caller types with more fields (handing it to a parameter of a named record type or a generic,
+putting it in a new record or array, returning it from a function) works on a copy holding the declared fields. Reading
+a copy is allowed. A write that would go to one, and storing or passing one where later writes cannot be followed, is a
+compile error for such a caller. An annotated `val` or `var` converts the record to that type: for such a caller it is a copy of its own, which may be written
+and stored; for a caller whose record has exactly those fields it is the same record.
+
 A union argument whose members all have the declared fields instantiates at the union; reading a field common to
 the members reads it from whichever member the value is.
 
@@ -2890,7 +2899,7 @@ A promise (`Promise<T>`) represents a value of type `T` being computed on anothe
 
 #### 24.2.1 Spawning
 
-`async` spawns a thunk on a new OS thread and immediately returns a promise:
+`async` runs a thunk on a thread of its own and immediately returns a promise. A thread that has finished one thunk may be reused for a later one:
 
 ```txt
 val p = async(() => 1 + 1)
@@ -3050,7 +3059,7 @@ val data = await(p)
 
 ### 24.5 Thread Pools
 
-By default each `async` call spawns a new OS thread. For high-fan-out work, a thread pool distributes tasks across a fixed number of threads:
+By default each running `async` thunk has an OS thread to itself. For high-fan-out work, a thread pool distributes tasks across a fixed number of threads:
 
 ```txt
 threadPool: (Int32) => ThreadPool

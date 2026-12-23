@@ -1185,6 +1185,10 @@ pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut 
 }
 
 pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    // A converted `concat` is one of these; `reverse` is taken as the call it is.
+    if let Some(joined) = super::lower_joined_ranges(expr, builder, ctx) {
+        return joined;
+    }
     let through_narrowed = match expr {
         TypedExpr::LocalGet { .. } | TypedExpr::Index { .. } | TypedExpr::FieldGet { .. } => super::narrowed_chain::lower_read(expr, builder, ctx),
         TypedExpr::IndexSet { .. } => super::narrowed_chain::lower_write(expr, builder, ctx),
@@ -2664,12 +2668,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 nonneg,
                 proven_inbounds: false,
             });
-            // A sealed record indexed by a NON-LITERAL key: codegen materializes the record to a
-            // boxed object, looks the key up, clones the (borrowed) result into a FRESH owned box and
-            // frees the temporary object — so `dst` is already an OWNED, container-independent value.
-            // Register it owned directly (the usual borrowed-interior CloneBox relocation does not
-            // apply: there is no live container to dangle off of).
-            if obj_ty_is_sealed && is_union_ty(result_type) {
+            // A sealed record indexed by a NON-LITERAL key: codegen reads the field by name and hands
+            // back an owned value of the result type, so `dst` needs no `CloneBox` or `Retain`.
+            if obj_ty_is_sealed {
                 return dst;
             }
             // A projection has VALUE (snapshot) semantics (ADR: projection is a value, not a
@@ -3435,7 +3436,7 @@ fn lower_boxed_elem_chain(e: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut Lo
 ///  - a sum node into a map is materialised and boxed (`emit_map_set`, sum arm).
 /// (The third carve-out, `sum_slot_store`, rewrites the stored value into a fresh box that the array MOVES in, so
 /// the IR's `IndexSet` already consumes its own temp: nothing to share there.)
-pub(crate) fn index_set_source_stays_owned(obj_ty: &Type, val_ty: &Type) -> bool {
+pub fn index_set_source_stays_owned(obj_ty: &Type, val_ty: &Type) -> bool {
     (is_sealed_scalar_repr(val_ty) && !is_sealed_scalar_array(obj_ty))
         // a sum node stored into a map is materialised into a map and boxed (`emit_map_set`'s sum arm); the node stays owned
         || (matches!(obj_ty, Type::Map { .. }) && crate::repr::sum_type_eligible(val_ty))

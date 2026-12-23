@@ -33,8 +33,10 @@ mod effects;
 mod fused_ends;
 mod zip;
 mod block_search;
+mod joined_ranges;
 mod windows;
 pub use func::cell_content_kind;
+pub use expr::index_set_source_stays_owned;
 
 pub(crate) use rc::*;
 pub use coerce::*;
@@ -49,6 +51,7 @@ pub(crate) use effects::*;
 pub(crate) use fused_ends::*;
 pub(crate) use zip::*;
 pub(crate) use block_search::*;
+pub(crate) use joined_ranges::*;
 pub(crate) use windows::*;
 
 /// Entry point: lower a TypedModule to a LinModule, plus any monomorphization diagnostics
@@ -643,7 +646,7 @@ pub(crate) fn push_lowering_error(d: lin_common::Diagnostic) {
     LOWERING_ERRORS.with(|e| e.borrow_mut().push(d));
 }
 
-fn take_lowering_errors() -> Vec<lin_common::Diagnostic> {
+pub fn take_lowering_errors() -> Vec<lin_common::Diagnostic> {
     LOWERING_ERRORS.with(|e| std::mem::take(&mut *e.borrow_mut()))
 }
 

@@ -1,11 +1,14 @@
-//! `zip(a, b)` consumed pair by pair by `map`, `reduce` or `for`: the two lists are walked directly and
-//! no pair or pair list is built.
+//! `zip(a, b)` consumed pair by pair: the two lists are read directly and no pair or pair list is
+//! built. A lone `map`, `reduce` or `for` walks them itself; a longer chain, a search and `zipWith`
+//! are rewritten to the same chain over the positions of the shorter list, which then fuses as any
+//! chain over a `range` does.
 //!
-//! Sound only when the pair is used as nothing but `pair[0]` and `pair[1]` and the callback cannot
-//! write either list, since the elements are then read as the loop reaches them rather than all before
-//! the first call.
+//! Sound only when a pair is used as nothing but `pair[0]` and `pair[1]` and no callback can write
+//! a list, since the elements are then read as the loop reaches them rather than all before the
+//! first call.
 
 use super::*;
+use lin_check::typed_ir::Capture;
 
 /// A matched `zip(a, b)` receiver, with the callback's pair parameter split into one per list.
 pub(crate) struct ZipCallback {
@@ -54,7 +57,7 @@ pub(crate) fn match_zip_callback(
     }
     // Slots no checked binding uses, distinct for each pair parameter.
     let base = usize::MAX / 4 + pair.slot * 2;
-    let split = PairSplit { pair: pair.slot, slots: [base, base + 1], tys: [*a_elem, *b_elem] };
+    let split = PairSplit { pair: pair.slot, slots: [base, base + 1], tys: [*a_elem, *b_elem], strict: true };
     let mut body = body.clone();
     if !split.rewrite(&mut body, ctx) {
         return None;
@@ -74,6 +77,8 @@ struct PairSplit {
     pair: usize,
     slots: [usize; 2],
     tys: [Type; 2],
+    /// Also refuse a body that could write a list.
+    strict: bool,
 }
 
 impl PairSplit {
@@ -97,8 +102,8 @@ impl PairSplit {
                 return true;
             }
             TypedExpr::LocalGet { slot, .. } => return *slot != self.pair,
-            TypedExpr::IndexSet { .. } | TypedExpr::Function { .. } => return false,
-            TypedExpr::Call { func, args, .. } => {
+            TypedExpr::IndexSet { .. } | TypedExpr::Function { .. } if self.strict => return false,
+            TypedExpr::Call { func, args, .. } if self.strict => {
                 // A library function given only numbers and strings cannot reach either list.
                 let library = matches!(func.as_ref(), TypedExpr::LocalGet { slot, .. }
                     if ctx.import_fn_slots.get(slot).is_some_and(|(sym, _)| sym.starts_with("std_")));
@@ -184,5 +189,374 @@ impl ZipLoop {
     /// `b[i]`; `a[i]` is the loop's own element.
     pub(crate) fn b_elem(&self, i: Temp, builder: &mut FuncBuilder) -> Temp {
         LoopSource::Values(self.b).elem(&self.b_ty, &self.b_elem_ty, i, builder)
+    }
+}
+
+/// The name a call's callee is known to the lowering by, for a library combinator.
+fn callee(func: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> Option<String> {
+    let TypedExpr::LocalGet { slot, .. } = func else { return None };
+    if let Some(name) = ctx.combinator_spec_slots.get(slot) {
+        return Some((*name).to_string());
+    }
+    if let Some(intrinsic) = builder.intrinsic_slots.get(slot) {
+        return intrinsic.strip_prefix("lin_").map(str::to_string);
+    }
+    let (sym, _) = ctx.import_fn_slots.get(slot)?;
+    let export = sym.split('$').next()?;
+    if ctx.replaced_syms.contains(sym) {
+        return None;
+    }
+    export.strip_prefix("std_iter_").or_else(|| export.strip_prefix("std_array_")).map(str::to_string)
+}
+
+/// The symbol of a standard library export outside `std/iter` and `std/array`, such as `join`.
+fn other_library_callee(func: &TypedExpr, ctx: &LowerCtx) -> Option<String> {
+    let TypedExpr::LocalGet { slot, .. } = func else { return None };
+    let (sym, _) = ctx.import_fn_slots.get(slot)?;
+    (sym.starts_with("std_") && !ctx.replaced_syms.contains(sym)).then(|| sym.clone())
+}
+
+/// A `map` or `filter` call of a rewritten chain: its parts, and whether it is a `map`.
+struct Link<'a> {
+    func: &'a TypedExpr,
+    args: &'a [TypedExpr],
+    result_type: &'a Type,
+    is_map: bool,
+}
+
+fn link<'a>(e: &'a TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> Option<Link<'a>> {
+    let TypedExpr::Call { func, args, result_type, partial: false, .. } = e else { return None };
+    let name = callee(func, builder, ctx)?;
+    let is_map = name == "map";
+    ((is_map || name == "filter") && args.len() == 2).then_some(Link { func, args, result_type, is_map })
+}
+
+/// The call `func(args)` rewritten to read two zipped lists by position, when its first argument is
+/// a chain over `zip(a, b)`, or it is a `zipWith`, and no pair is needed as a value.
+pub(crate) fn rewrite_zip_chain(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    result_type: &Type,
+    span: lin_common::Span,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<TypedExpr> {
+    // Only a library call is rewritten: a call of the module's own functions may be a tail call.
+    let name = callee(func, builder, ctx).or_else(|| other_library_callee(func, ctx))?;
+    if name == "zipWith" {
+        return rewrite_zip_with(args, result_type, span, builder, ctx);
+    }
+    let mut base = peel_combinator_coerce(args.first()?, builder, ctx);
+    while let Some(found) = link(base, builder, ctx) {
+        base = peel_combinator_coerce(&found.args[0], builder, ctx);
+    }
+    let TypedExpr::Call { func: zip, args: lists, partial: false, .. } = base else { return None };
+    let [a, b] = lists.as_slice() else { return None };
+    if callee(zip, builder, ctx).as_deref() != Some("zip") {
+        return None;
+    }
+    // The links from the outermost in, and the ending that takes the chain's list, if any.
+    let outer = TypedExpr::Call {
+        func: Box::new(func.clone()),
+        args: args.to_vec(),
+        result_type: result_type.clone(),
+        is_tail: false,
+        partial: false,
+        span,
+    };
+    let mut links = Vec::new();
+    let ending = link(&outer, builder, ctx).is_none();
+    let mut cur = if ending { peel_combinator_coerce(&args[0], builder, ctx) } else { &outer };
+    while let Some(found) = link(cur, builder, ctx) {
+        cur = peel_combinator_coerce(&found.args[0], builder, ctx);
+        links.push(found);
+    }
+    links.reverse();
+    let (Type::Array(a_elem), Type::Array(b_elem)) = (a.ty(), b.ty()) else { return None };
+    let first_map = links.iter().position(|l| l.is_map);
+    // A lone `map`, `reduce` or `for` over `zip` that [`match_zip_callback`] takes has its own loop.
+    let lone = match name.as_str() {
+        "map" if !ending && links.len() == 1 => Some((&links[0].args[0], &links[0].args[1], 0)),
+        "for" if links.is_empty() => args.get(1).map(|f| (&args[0], f, 0)),
+        "reduce" if links.is_empty() => args.get(2).map(|f| (&args[0], f, 1)),
+        _ => None,
+    };
+    if lone.is_some_and(|(receiver, f, at)| match_zip_callback(receiver, f, at, builder, ctx).is_some()) {
+        return None;
+    }
+    // The ending sees the pairs when no `map` comes before it.
+    let ending_takes_pairs = ending && first_map.is_none();
+    let callback_at = match name.as_str() {
+        "reduce" => Some(2),
+        "for" | "some" | "every" | "while" => Some(1),
+        _ => None,
+    };
+    if ending_takes_pairs && callback_at.is_none() && name != "length" {
+        return None;
+    }
+    if !ending && first_map.is_none() {
+        return None;
+    }
+    if links.is_empty() && !ending {
+        return None;
+    }
+    let pair_links = first_map.map_or(links.len(), |k| k + 1);
+    for l in &links {
+        if terminal_effects(&l.args[1], &[], builder, ctx).writes_lists() {
+            return None;
+        }
+    }
+    // The pairs are built before the ending's other arguments are evaluated.
+    for arg in args.iter().skip(1).filter(|_| ending) {
+        let effects = match arg.ty() {
+            Type::Function { .. } => terminal_effects(arg, &[], builder, ctx),
+            _ => ctx.effects.of_body(&[], arg),
+        };
+        if effects.writes_lists() {
+            return None;
+        }
+    }
+    let zipped = Zipped::new(a, b, *a_elem, *b_elem, span, builder, ctx);
+    let mut chain = zipped.positions(builder, ctx);
+    for (i, l) in links.iter().enumerate() {
+        let (func, callback, result_type) = if i < pair_links {
+            let callback = zipped.take_positions(&l.args[1], 0, builder, ctx)?;
+            let intrinsic = if l.is_map { "lin_map" } else { "lin_filter" };
+            let result = if l.is_map { l.result_type.clone() } else { Type::Array(Box::new(Type::Int32)) };
+            (intrinsic_ref(intrinsic, span, builder, ctx), callback, result)
+        } else {
+            (l.func.clone(), l.args[1].clone(), l.result_type.clone())
+        };
+        chain = call(func, vec![chain, callback], result_type, span);
+    }
+    let body = if ending {
+        let mut args = args.to_vec();
+        args[0] = chain;
+        let func = if ending_takes_pairs {
+            if let Some(at) = callback_at {
+                args[at] = zipped.take_positions(&args[at], at - 1, builder, ctx)?;
+            }
+            intrinsic_ref(&format!("lin_{name}"), span, builder, ctx)
+        } else {
+            func.clone()
+        };
+        call(func, args, result_type.clone(), span)
+    } else {
+        chain
+    };
+    Some(zipped.bind(body, result_type))
+}
+
+/// `zipWith(a, b, f)` as a `map` over the positions of the shorter list.
+fn rewrite_zip_with(
+    args: &[TypedExpr],
+    result_type: &Type,
+    span: lin_common::Span,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<TypedExpr> {
+    let [a, b, f] = args else { return None };
+    let (Type::Array(a_elem), Type::Array(b_elem)) = (a.ty(), b.ty()) else { return None };
+    let Type::Function { params, ret, .. } = f.ty() else { return None };
+    let Type::Array(mapped) = result_type else { return None };
+    if params.as_slice() != [(*a_elem).clone(), (*b_elem).clone()] || *ret != **mapped {
+        return None;
+    }
+    let read = [ctx.fresh_slot(), ctx.fresh_slot()];
+    // A function that was lifted out of the call is called; the call is direct.
+    let body = TypedExpr::Call {
+        func: Box::new(f.clone()),
+        args: (0..2).map(|k| TypedExpr::LocalGet { slot: read[k], ty: params[k].clone(), span }).collect(),
+        result_type: (*ret).clone(),
+        is_tail: false,
+        partial: false,
+        span,
+    };
+    let param = |k: usize| TypedParam { slot: read[k], name: String::new(), ty: params[k].clone(), default: None };
+    let effects = ctx.effects.of_body(&[param(0), param(1)], &body);
+    if effects.writes_lists() {
+        return None;
+    }
+    let zipped = Zipped::new(a, b, *a_elem, *b_elem, span, builder, ctx);
+    let position = zipped.position(ctx);
+    let callback = zipped.callback(vec![position.clone()], &position, read, body, &ret, &[], 0, builder, ctx);
+    let positions = zipped.positions(builder, ctx);
+    let map = intrinsic_ref("lin_map", span, builder, ctx);
+    Some(zipped.bind(call(map, vec![positions, callback], result_type.clone(), span), result_type))
+}
+
+fn call(func: TypedExpr, args: Vec<TypedExpr>, result_type: Type, span: lin_common::Span) -> TypedExpr {
+    TypedExpr::Call { func: Box::new(func), args, result_type, is_tail: false, partial: false, span }
+}
+
+fn intrinsic_ref(name: &str, span: lin_common::Span, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> TypedExpr {
+    let slot = ctx.fresh_slot();
+    builder.intrinsic_slots.insert(slot, name.to_string());
+    TypedExpr::LocalGet { slot, ty: Type::Null, span }
+}
+
+/// The two lists of a rewritten chain, each bound once before anything else runs.
+struct Zipped {
+    lists: [TypedExpr; 2],
+    /// The side is read from the end of its list: it was `reverse(list)`.
+    reversed: [bool; 2],
+    slots: [usize; 2],
+    elems: [Type; 2],
+    span: lin_common::Span,
+}
+
+impl Zipped {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        a: &TypedExpr,
+        b: &TypedExpr,
+        a_elem: Type,
+        b_elem: Type,
+        span: lin_common::Span,
+        builder: &FuncBuilder,
+        ctx: &mut LowerCtx,
+    ) -> Self {
+        // Reading a list in place of its reversed copy is the same only if nothing can run between
+        // the copy and the reads, so both sides must be names or reverses of names.
+        let named = |e: &TypedExpr| matches!(e, TypedExpr::LocalGet { .. });
+        let reverse_of = |e: &TypedExpr| {
+            let TypedExpr::Call { func, args, partial: false, .. } = peel_combinator_coerce(e, builder, ctx) else { return None };
+            let [list] = args.as_slice() else { return None };
+            (callee(func, builder, ctx).as_deref() == Some("reverse") && named(list) && list.ty() == e.ty()).then(|| list.clone())
+        };
+        let sides = [a, b].map(|e| (e, reverse_of(e)));
+        let in_place = sides.iter().all(|(e, source)| source.is_some() || named(e));
+        let reversed = [0, 1].map(|k| in_place && sides[k].1.is_some());
+        let lists = sides.map(|(e, source)| source.filter(|_| in_place).unwrap_or_else(|| e.clone()));
+        Zipped { lists, reversed, slots: [ctx.fresh_slot(), ctx.fresh_slot()], elems: [a_elem, b_elem], span }
+    }
+
+    fn list(&self, k: usize) -> TypedExpr {
+        TypedExpr::LocalGet { slot: self.slots[k], ty: self.lists[k].ty(), span: self.span }
+    }
+
+    fn position(&self, ctx: &mut LowerCtx) -> TypedParam {
+        TypedParam { slot: ctx.fresh_slot(), name: String::new(), ty: Type::Int32, default: None }
+    }
+
+    /// The index in list `k` of the pair at the position in `slot`.
+    fn key(&self, k: usize, slot: usize, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> TypedExpr {
+        let span = self.span;
+        let position = TypedExpr::LocalGet { slot, ty: Type::Int32, span };
+        if !self.reversed[k] {
+            return position;
+        }
+        let sub = |left: TypedExpr, right: TypedExpr| TypedExpr::BinaryOp {
+            left: Box::new(left),
+            op: lin_parse::ast::BinOp::Sub,
+            right: Box::new(right),
+            result_type: Type::Int32,
+            span,
+        };
+        let length = intrinsic_ref("lin_length", span, builder, ctx);
+        let len = call(length, vec![self.list(k)], Type::Int32, span);
+        sub(sub(len, TypedExpr::IntLit(1, Type::Int32, span)), position)
+    }
+
+    /// `range(0, n)` for the shorter of the two lengths.
+    fn positions(&self, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> TypedExpr {
+        let span = self.span;
+        let length = intrinsic_ref("lin_length", span, builder, ctx);
+        let len = |k: usize| call(length.clone(), vec![self.list(k)], Type::Int32, span);
+        let shorter = TypedExpr::If {
+            cond: Box::new(TypedExpr::BinaryOp {
+                left: Box::new(len(0)),
+                op: lin_parse::ast::BinOp::Lt,
+                right: Box::new(len(1)),
+                result_type: Type::Bool,
+                span,
+            }),
+            then_br: Box::new(len(0)),
+            else_br: Box::new(len(1)),
+            result_type: Type::Int32,
+            span,
+        };
+        let range = intrinsic_ref("lin_range", span, builder, ctx);
+        call(range, vec![TypedExpr::IntLit(0, Type::Int32, span), shorter], Type::Array(Box::new(Type::Int32)), span)
+    }
+
+    /// A callback over pairs, at parameter `at`, as one over positions.
+    fn take_positions(&self, callback: &TypedExpr, at: usize, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<TypedExpr> {
+        let TypedExpr::Function { params, body, ret_type, captures, lambda_id, .. } = callback else { return None };
+        let pair = params.get(at)?;
+        let Type::FixedArray(components) = &pair.ty else { return None };
+        if components.as_slice() != self.elems {
+            return None;
+        }
+        let read = [ctx.fresh_slot(), ctx.fresh_slot()];
+        let split = PairSplit { pair: pair.slot, slots: read, tys: self.elems.clone(), strict: false };
+        let mut body = (**body).clone();
+        if !split.rewrite(&mut body, ctx) {
+            return None;
+        }
+        let position = self.position(ctx);
+        let mut params = params.to_vec();
+        params[at] = position.clone();
+        Some(self.callback(params, &position, read, body, ret_type, captures, *lambda_id, builder, ctx))
+    }
+
+    /// `params => { val x = a[position]; val y = b[position]; body }`.
+    #[allow(clippy::too_many_arguments)]
+    fn callback(
+        &self,
+        params: Vec<TypedParam>,
+        position: &TypedParam,
+        read: [usize; 2],
+        body: TypedExpr,
+        ret_type: &Type,
+        captures: &[Capture],
+        lambda_id: u32,
+        builder: &mut FuncBuilder,
+        ctx: &mut LowerCtx,
+    ) -> TypedExpr {
+        let span = self.span;
+        let stmts = (0..2)
+            .map(|k| TypedStmt::Val {
+                slot: read[k],
+                name: None,
+                value: TypedExpr::Index {
+                    object: Box::new(self.list(k)),
+                    key: Box::new(self.key(k, position.slot, builder, ctx)),
+                    result_type: self.elems[k].clone(),
+                    span,
+                },
+                ty: self.elems[k].clone(),
+                annotated: false,
+                span,
+            })
+            .collect();
+        let mut captures = captures.to_vec();
+        captures.extend((0..2).map(|k| Capture {
+            name: String::new(),
+            outer_slot: self.slots[k],
+            is_mutable: false,
+            ty: self.lists[k].ty(),
+        }));
+        TypedExpr::Function {
+            thread_bound: false,
+            name: None,
+            params,
+            body: Box::new(TypedExpr::Block { stmts, expr: Box::new(body), ty: ret_type.clone(), span }),
+            ret_type: ret_type.clone(),
+            captures,
+            span,
+            lambda_id,
+        }
+    }
+
+    fn bind(self, body: TypedExpr, ty: &Type) -> TypedExpr {
+        let span = self.span;
+        let stmts = self
+            .lists
+            .into_iter()
+            .zip(self.slots)
+            .map(|(value, slot)| TypedStmt::Val { slot, name: None, ty: value.ty(), value, annotated: false, span })
+            .collect();
+        TypedExpr::Block { stmts, expr: Box::new(body), ty: ty.clone(), span }
     }
 }

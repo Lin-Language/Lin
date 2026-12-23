@@ -35,6 +35,7 @@ pub mod sink_pure_val;
 mod to_string;
 pub mod json_source_fuse;
 pub mod sort_first;
+pub mod char_fuse;
 pub mod parse_range_fuse;
 pub mod substr_map_fuse;
 pub mod sum_unwind;
@@ -51,6 +52,7 @@ pub use lower::{
     coerce_report as conv_coerce_report, repr_conversions as conv_repr_conversions, nullable_record_target_is_identity as conv_nullable_record_target_is_identity, ReprConv, contains_sealed as conv_contains_sealed, convert as conv_convert, plan as conv_plan, map_narrowing_is_bare_unbox as conv_map_narrowing_is_bare_unbox, ConvKind,
     ConvPlan, Ownership,
     lower_import_module, lower_import_module_with_imports, lower_entry_module_with_imports, lower_module, lower_module_with_imports,
+    take_lowering_errors,
     mangle_module_key,
 };
 pub use monomorphize::{

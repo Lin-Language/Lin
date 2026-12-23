@@ -219,6 +219,11 @@ pub(crate) fn lower_call(
             return builder.alloc_temp(result_type.clone());
         }
     }
+    if !partial {
+        if let Some(rewritten) = rewrite_zip_chain(func, args, result_type, span, builder, ctx) {
+            return lower_expr(&rewritten, builder, ctx);
+        }
+    }
     // Check if this is an intrinsic call.
     if let TypedExpr::LocalGet { slot, .. } = func {
         if let Some(name) = builder.intrinsic_slots.get(slot).cloned() {
@@ -387,6 +392,11 @@ pub(crate) fn lower_call(
                 }
                 if let Some(out) = lower_list_join(spec_name, args, result_type, partial, builder, ctx) {
                     return out;
+                }
+                if spec_name == "indexOf" && !partial {
+                    if let Some(out) = lower_index_of(args, fid, builder, ctx) {
+                        return out;
+                    }
                 }
             }
             // Box concrete args to AnyVal/union params, matching the callee's compiled signature

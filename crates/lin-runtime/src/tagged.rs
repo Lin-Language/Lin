@@ -824,6 +824,9 @@ pub unsafe extern "C" fn lin_tagged_sort_cmp(a: *const u8, b: *const u8) -> i32 
     let bv = b as *const TaggedVal;
     let at = if av.is_null() { TAG_NULL } else { (*av).tag };
     let bt = if bv.is_null() { TAG_NULL } else { (*bv).tag };
+    if at == TAG_STR && bt == TAG_STR {
+        return crate::string::lin_string_cmp((*av).payload as *const _, (*bv).payload as *const _);
+    }
     let (ar, br) = (sort_rank(at), sort_rank(bt));
     if ar != br {
         return ar.cmp(&br) as i32;

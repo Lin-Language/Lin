@@ -35,7 +35,7 @@ pub(super) fn pattern_names(p: &Pattern, out: &mut Vec<String>) {
             elems.iter().for_each(|e| pattern_names(e, out));
             out.extend(rest.iter().cloned());
         }
-        Pattern::TypeName(..) | Pattern::Literal(_) | Pattern::Wildcard(_) => {}
+        Pattern::TypeName(..) | Pattern::Type(..) | Pattern::Literal(_) | Pattern::Wildcard(_) => {}
     }
 }
 

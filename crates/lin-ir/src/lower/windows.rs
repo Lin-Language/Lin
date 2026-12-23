@@ -137,7 +137,7 @@ fn int_op(op: BinOp, lhs: Temp, rhs: Temp, builder: &mut FuncBuilder) -> Temp {
 }
 
 /// `if lhs op rhs then then_value else else_value`, over `Int64`s.
-fn choose(op: BinOp, lhs: Temp, rhs: Temp, then_value: Temp, else_value: Temp, builder: &mut FuncBuilder) -> Temp {
+pub(crate) fn choose(op: BinOp, lhs: Temp, rhs: Temp, then_value: Temp, else_value: Temp, builder: &mut FuncBuilder) -> Temp {
     let test = builder.alloc_temp(Type::Bool);
     builder.emit(Instruction::Binary { dst: test, op, lhs, rhs, operand_ty: Type::Int64, ty: Type::Bool });
     let then_block = builder.alloc_block("choose_then");

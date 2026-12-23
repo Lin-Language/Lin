@@ -2660,6 +2660,7 @@ impl Checker {
                         let place_ty = self.narrow_place_type(&NarrowPlace::Ident(ident.clone()))?;
                         self.resolve_is_type_name(name, *span, &place_ty).ok()?
                     }
+                    lin_parse::ast::Pattern::Type(written, _) => resolve_type(written, &self.env).ok()?,
                     lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
                         Type::Null
                     }
@@ -3759,6 +3760,7 @@ impl Checker {
                 // `is Worker` (ADR-040) resolves to the scrutinee's matching Worker member.
                 self.resolve_is_type_name(name, *span, scrutinee_ty).ok()
             }
+            lin_parse::ast::Pattern::Type(written, _) => resolve_type(written, &self.env).ok(),
             _ => None,
         }
     }
@@ -4168,7 +4170,7 @@ impl Checker {
         // Computed keys against other non-Map types: defer to ordinary inference.
         // Against Map types, the Map arm handles computed keys and spreads.
         // Plain spreads (no computed keys) against non-Map types: defer (original behaviour).
-        let handled_here = matches!(expected, Type::Map { .. } | Type::Named(_))
+        let handled_here = matches!(expected, Type::Map { .. } | Type::Named(_) | Type::Union(_))
             || (has_computed && matches!(expected, Type::Object { .. }));
         if (has_spread || has_computed) && !handled_here {
             return Ok(None);
@@ -4403,60 +4405,148 @@ impl Checker {
                 }))
             }
             Type::Union(variants) => {
-                // A literal with a non-string key (`{ 1: "a" }`) can only be a map: never direct it
-                // against a record variant (that path rejects non-string keys). Check it against the
-                // union's single Map variant if there is one, otherwise defer to inference.
+                let members = self.literal_target_members(variants);
+                let maps: Vec<Type> = members.iter().flatten().filter(|m| matches!(m, Type::Map { .. })).cloned().collect();
+                let records: Vec<&Type> = members.iter().flatten().filter(|m| matches!(m, Type::Object { .. })).collect();
+                // A literal with a non-string key (`{ 1: "a" }`), a computed key or a spread can only
+                // be a map here.
                 let has_non_string_key = fields.iter().any(|f| {
                     matches!(f, ObjectField::Pair(k, _) if !matches!(k, Expr::StringLit(..)))
                 });
                 if has_non_string_key {
-                    let map_variants: Vec<Type> = variants
-                        .iter()
-                        .filter_map(|v| {
-                            let resolved = match v {
-                                Type::Named(n) => self.env.lookup_type(n)
-                                    .filter(|d| d.params.is_empty())
-                                    .map(|d| d.body.clone())
-                                    .unwrap_or_else(|| v.clone()),
-                                other => other.clone(),
-                            };
-                            matches!(resolved, Type::Map { .. }).then_some(resolved)
-                        })
-                        .collect();
-                    if map_variants.len() == 1 {
-                        return self.check_object_against(fields, &map_variants[0], span);
-                    }
-                    return Ok(None);
+                    return match maps.as_slice() {
+                        [map] => self.check_object_against(fields, map, span),
+                        _ => Ok(None),
+                    };
                 }
-                // `R | Null` where `R` is a SEALED record (a NullableRecord target, PERFORMANCE.md § Nullable records): the
-                // literal can only be that record, so direct it against `R` itself. Building it
-                // through the generic structural path below produced an UNSEALED literal whose
-                // nested record fields (a recursive `Tree | Null` child) were coerced to an
-                // unsealed shape and read back empty (`"l": {}`).
-                {
-                    let non_null: Vec<&Type> = variants.iter().filter(|v| !matches!(v, Type::Null)).collect();
-                    if non_null.len() == 1 && variants.len() == 2 {
-                        let resolved = match non_null[0] {
-                            Type::Named(n) => self.expand_alias_record(n),
-                            other => Some(other.clone()),
-                        };
-                        if let Some(r @ Type::Object { sealed: true, .. }) = &resolved {
-                            if Type::sealed_fields(r).is_some() {
-                                return self.check_object_against(fields, r, span);
-                            }
+                if has_spread {
+                    return match (maps.as_slice(), records.is_empty()) {
+                        ([map], true) => self.check_object_against(fields, map, span),
+                        _ => Ok(None),
+                    };
+                }
+                // `None` when some member (`AnyVal`, a type parameter) may take the literal as it is.
+                if let Some(members) = &members {
+                    // Nested unions and aliases of unions are spelled out, so that every record
+                    // is selected by the same rules.
+                    let nested = variants.iter().any(|v| match v {
+                        Type::Union(_) => true,
+                        Type::Named(n) => matches!(self.expand_alias_record(n), Some(Type::Union(_))),
+                        _ => false,
+                    });
+                    if nested {
+                        return self.check_object_against(fields, &Type::Union(members.clone()), span);
+                    }
+                    match (maps.as_slice(), records.as_slice()) {
+                        ([map], []) => return self.check_object_against(fields, map, span),
+                        // Directed against the record itself, so that nested record fields are
+                        // built in its representation.
+                        ([], [record @ Type::Object { sealed: true, .. }]) if Type::sealed_fields(record).is_some() => {
+                            return self.check_object_against(fields, record, span);
                         }
-                        // `E | Null` where `E` is a UNION (a recursive alias `Named(E)`, e.g. a sum
-                        // type's nullable self-reference, or an un-flattened nested union): spell
-                        // it out flat so the literal is directed against the matching variant by
-                        // its discriminant below (issue #87). The flattened union has no nested
-                        // union or top-level `Named` member, so this cannot recurse.
-                        if let Some(Type::Union(vs)) = &resolved {
-                            let mut all = vs.clone();
-                            all.push(Type::Null);
-                            return self.check_object_against(fields, &Type::flatten_union(all), span);
-                        }
+                        _ => {}
                     }
                 }
+                if maps.is_empty() {
+                    return self.check_object_against_records(fields, expected, variants, span);
+                }
+                // A record which the literal could be keeps it, as long as its fields check.
+                if records.iter().any(|record| Self::literal_could_be(fields, record)) {
+                    let snapshot = self.checker_state_snapshot();
+                    let error = match self.check_object_against_records(fields, expected, variants, span) {
+                        Ok(typed) => return Ok(typed),
+                        Err(error) => error,
+                    };
+                    self.restore_checker_state(snapshot);
+                    return match self.check_object_against_maps(fields, &maps, span) {
+                        Ok(Some(typed)) => Ok(Some(typed)),
+                        _ => Err(error),
+                    };
+                }
+                self.check_object_against_maps(fields, &maps, span)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The members of a union an object literal may be checked against, with nested unions and
+    /// aliases spelled out. `None` when a member is dynamic or not yet known.
+    fn literal_target_members(&self, variants: &[Type]) -> Option<Vec<Type>> {
+        let mut members = Vec::new();
+        let mut pending: Vec<Type> = variants.iter().rev().cloned().collect();
+        let mut expanded = std::collections::HashSet::new();
+        while let Some(member) = pending.pop() {
+            match member {
+                Type::Union(inner) => pending.extend(inner.into_iter().rev()),
+                Type::Named(n) => {
+                    if expanded.insert(n.clone()) {
+                        match self.expand_alias_record(&n)? {
+                            Type::Named(body) if body == n => return None,
+                            body => pending.push(body),
+                        }
+                    }
+                }
+                Type::TypeVar(_) => return None,
+                other => members.push(other),
+            }
+        }
+        Some(members)
+    }
+
+    /// Whether `record`'s required fields are all written in the literal and no literal tag
+    /// contradicts it.
+    fn literal_could_be(fields: &[ObjectField], record: &Type) -> bool {
+        let Type::Object { fields: declared, .. } = record else { return false };
+        declared.iter().all(|(key, ty)| {
+            let written = fields.iter().find_map(|f| match f {
+                ObjectField::Pair(Expr::StringLit(k, _), v) if k == key => Some(v),
+                _ => None,
+            });
+            match (written, ty) {
+                (None, ty) => crate::compat::is_compatible(&Type::Null, ty),
+                (Some(Expr::StringLit(got, _)), Type::StrLit(want)) => got == want,
+                (Some(value), Type::IntLit(want)) => extract_int_key(value).is_none_or(|got| got == *want),
+                _ => true,
+            }
+        })
+    }
+
+    /// The literal as the one map of `maps` it checks against. With several that take it, or none
+    /// of several, the first one's error or plain inference decides.
+    fn check_object_against_maps(
+        &mut self,
+        fields: &[ObjectField],
+        maps: &[Type],
+        span: Span,
+    ) -> Result<Option<TypedExpr>, Diagnostic> {
+        if let [map] = maps {
+            return self.check_object_against(fields, map, span);
+        }
+        let mut fitting = Vec::new();
+        let mut first_error = None;
+        for map in maps {
+            let snapshot = self.checker_state_snapshot();
+            match self.check_object_against(fields, map, span) {
+                Ok(_) => fitting.push(map),
+                Err(error) => first_error = first_error.or(Some(error)),
+            }
+            self.restore_checker_state(snapshot);
+        }
+        match (fitting.as_slice(), first_error) {
+            ([map], _) => self.check_object_against(fields, map, span),
+            ([], Some(error)) => Err(error),
+            _ => Ok(None),
+        }
+    }
+
+    /// An object literal against the record members of a union.
+    fn check_object_against_records(
+        &mut self,
+        fields: &[ObjectField],
+        expected: &Type,
+        variants: &[Type],
+        span: Span,
+    ) -> Result<Option<TypedExpr>, Diagnostic> {
                 // Discriminant selection: find the variant whose literal-typed field matches a
                 // matching literal field in the object. Only consider variants that have a
                 // discriminant (a StrLit field) — these are the tagged-union cases.
@@ -4553,35 +4643,6 @@ impl Checker {
                             .collect();
                     // Unique match: direct against that variant. Ambiguous (multiple candidates
                     // that both accept this literal) or none: defer to plain inference.
-                    if resolved_variants.is_empty() {
-                        // The union is only a map plus `Null`/`Never` (e.g. `{ String: V } | Null`):
-                        // a string-keyed literal can only be the map, so direct it there (its values
-                        // are then checked against — and stored as — `V`). Any other variant (e.g.
-                        // `AnyVal`) may accept the literal as-is, so leave those to inference.
-                        let mut map_variants: Vec<Type> = variants
-                            .iter()
-                            .filter_map(|v| {
-                                let resolved = match v {
-                                    Type::Named(n) => self.env.lookup_type(n)
-                                        .filter(|d| d.params.is_empty())
-                                        .map(|d| d.body.clone())
-                                        .unwrap_or_else(|| v.clone()),
-                                    other => other.clone(),
-                                };
-                                matches!(resolved, Type::Map { .. }).then_some(resolved)
-                            })
-                            .collect();
-                        let others_null = variants.iter().all(|v| match v {
-                            Type::Null | Type::Never | Type::Map { .. } => true,
-                            Type::Named(n) => self.env.lookup_type(n)
-                                .filter(|d| d.params.is_empty())
-                                .is_some_and(|d| matches!(d.body, Type::Map { .. })),
-                            _ => false,
-                        });
-                        if map_variants.len() == 1 && others_null {
-                            return self.check_object_against(fields, &map_variants.remove(0), span);
-                        }
-                    }
                     if structural_candidates.len() == 1 {
                         let (vf, sealed) = structural_candidates[0];
                         return Ok(Some(self.check_object_fields(fields, vf, *sealed, span)?));
@@ -4623,9 +4684,6 @@ impl Checker {
                         ))
                     }
                 }
-            }
-            _ => Ok(None),
-        }
     }
 
     /// Check each object-literal field against the matching expected field type, narrowing
