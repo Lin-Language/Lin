@@ -2328,6 +2328,193 @@ def proof_case(rng):
     return {"probe": order, "build": build, "form": form}
 
 
+# ---------------------------------------------------------------- windows
+
+WINDOW_IMPORTS = """import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, reduce, for, some, every, sliding } from "std/iter"
+import { push, length, sum, product, chunk } from "std/array"
+import { async, await } from "std/async"
+"""
+
+
+class Outside(Exception):
+    """A window index out of its range."""
+
+
+def window_case(rng):
+    elem = rng.choice(["Int32", "Int64", "String", "Float64", "R", "Int32 | String"])
+    dynamic = elem in ("Int32", "R") and rng.random() < 0.3
+    fresh_value = {
+        "Int32": lambda: rng.randint(1, 9), "Int64": lambda: rng.randint(1, 9),
+        "String": lambda: rng.choice(["a", "bb", "ccc", "d"]),
+        "Float64": lambda: rng.choice([0.5, 1.0, 1.5, 2.0]),
+        "R": lambda: {"n": rng.randint(1, 9), "s": rng.choice("xy")},
+        "Int32 | String": lambda: rng.choice([1, 2, "a", "bb"]),
+    }[elem]
+    suffix = {"Int64": "i64"}.get(elem, "")
+
+    def literal(v):
+        return lin(v) + suffix
+
+    source = [fresh_value() for _ in range(rng.choice([0, 1, 2, 3, 4, 5, 7]))]
+    length_ = len(source)
+    size = rng.choice([-2, 0, 1, 2, 2, 3, 3, length_, length_ + 1, 2147483647])
+    how = rng.choice(["chunk", "sliding"])
+
+    def windows(xs):
+        width = max(1, size)
+        if how == "chunk":
+            return [xs[i:i + width] for i in range(0, len(xs), width)]
+        return [xs[i:i + width] for i in range(len(xs) - width + 1)]
+
+    text_of = show
+    pred, holds = {
+        "Int32": ("x % 2 == 0", lambda x: x % 2 == 0), "Int64": ("x % 2i64 == 0i64", lambda x: x % 2 == 0),
+        "String": ('x != "a"', lambda x: x != "a"), "Float64": ("x > 1.0", lambda x: x > 1.0),
+        "R": ('x["n"] % 2 == 0', lambda x: x["n"] % 2 == 0),
+        "Int32 | String": ('toString(x) != "1"', lambda x: text_of(x) != "1"),
+    }[elem]
+
+    def concat(w):
+        return "".join(";" + text_of(x) for x in w)
+
+    def at(w, k):
+        if not 0 <= k < len(w):
+            raise Outside()
+        return w[k]
+
+    def body():
+        """(statements, result expression, its value for a window)"""
+        k = rng.choice([-1, 0, 0, 0, 1, 1, 2, 3])
+        choices = ["index", "length", "reduce", "some", "every", "map", "filter", "window", "captured", "written", "for"]
+        if elem in ("Int32", "Int64", "Float64"):
+            choices += ["sum", "product", "sum"]
+        kind = rng.choice(choices)
+        if kind == "index":
+            return ["val k: Int32 = %d" % k], "w[k]", lambda w: at(w, k)
+        if kind == "length":
+            return [], "length(w)", len
+        if kind == "reduce":
+            return [], 'w.reduce("", (a, x) => "${a};${toString(x)}")', concat
+        if kind in ("some", "every"):
+            f = any if kind == "some" else all
+            return [], "w.%s(x => %s)" % (kind, pred), lambda w: f(holds(x) for x in w)
+        if kind == "map":
+            return [], "w.map(x => toString(x))", lambda w: [text_of(x) for x in w]
+        if kind == "filter":
+            return [], "w.filter(x => %s)" % pred, lambda w: [x for x in w if holds(x)]
+        if kind == "window":
+            return [], "w", list
+        if kind == "captured":
+            return ["val k: Int32 = %d" % k, "val g = () => w[k]"], "g()", lambda w: at(w, k)
+        if kind == "written":
+            new = fresh_value()
+
+            def written(w):
+                at(w, k)
+                return w[:k] + [new] + w[k + 1:]
+            return ["val k: Int32 = %d" % k, "w[k] = %s" % literal(new)], "w", written
+        if kind == "for":
+            return ['var c = ""', 'w.for(x => c = "${c};${toString(x)}")'], "c", concat
+        if kind == "sum":
+            zero = 0.0 if elem == "Float64" else 0
+            return [], "sum(w)", lambda w: sum(w, zero)
+
+        def times(w):
+            total = 1.0 if elem == "Float64" else 1
+            for x in w:
+                total *= x
+            return total
+        return [], "product(w)", times
+
+    statements, result, value = body()
+    step = rng.choice(["map", "map", "for", "for", "reduce", "some", "every", "async"])
+    effect = rng.choice(["", "", "", "log", "reassign"]) if step == "for" else ""
+    bool_body = step in ("some", "every")
+    if bool_body:
+        threshold = rng.randint(0, 3)
+        result, value = 'length("${toString(%s)}") > %d' % (result, threshold), \
+            (lambda inner, t: lambda w: len(show(inner(w))) > t)(value, threshold)
+
+    def callback(params, extra, last):
+        lines = extra + statements
+        if not lines:
+            return "%s => %s" % (params, last)
+        return "%s =>\n%s\n    return %s\n  " % (params, "\n".join("    " + l for l in lines), last)
+
+    def run(receiver):
+        if step in ("map", "async"):
+            return "print(toString(%s.map(%s)))" % (receiver, callback("w", [], result))
+        if step == "for":
+            before = {"": [], "log": ["push(log, length(w))"], "reassign": ["xs = []"]}[effect]
+            lines = before + statements + ["print(toString(%s))" % result, "return null"]
+            return "%s.for(w =>\n%s\n  )" % (receiver, "\n".join("    " + l for l in lines))
+        if step == "reduce":
+            return 'print(%s.reduce("", %s))' % (receiver, callback("(a, w)", [], '"${a}|${toString(%s)}"' % result))
+        return "print(toString(%s.%s(%s)))" % (receiver, step, callback("w", [], result))
+
+    def model():
+        ws, out = windows(source), []
+        try:
+            if step in ("map", "async"):
+                out.append(show([value(w) for w in ws]))
+            elif step == "for":
+                for w in ws:
+                    out.append(show(value(w)))
+            elif step == "reduce":
+                acc = ""
+                for w in ws:
+                    acc += "|" + show(value(w))
+                out.append(acc)
+            else:
+                out.append(show((any if step == "some" else all)(value(w) for w in ws)))
+        except Outside:
+            return out, True
+        return out, False
+
+    out, fault = model()
+    call = "xs.%s(n)" % how
+    forms = {"place": [run(call)], "bound": ["val ws = %s" % call, run("ws")]}
+    if step == "async":
+        if effect or "var c" in "".join(statements):
+            step_form = None
+        forms = {name: ["val r = await(async(() =>\n%s\n  return %s\n))" % (
+            "\n".join("  " + l for l in ([] if name == "place" else ["val ws = %s" % call])),
+            "%s.map(%s)" % (call if name == "place" else "ws", callback("w", [], result))),
+            'print(if r is Error then "error" else toString(r))'] for name in forms}
+        if fault:
+            out, fault = ["error"], False
+    if fault:
+        order = [rng.choice(["place", "place", "bound"])]
+    else:
+        order = ["place", "bound"]
+        rng.shuffle(order)
+    lines, expect = [], []
+    for index, name in enumerate(order):
+        declare = "var" if effect == "reassign" else "val"
+        inner = []
+        if dynamic:
+            inner += ["val raw: AnyVal = [%s]" % ", ".join(literal(v) for v in source), "%s xs: %s[] = raw" % (declare, elem)]
+        else:
+            inner += ["%s xs: (%s)[] = [%s]" % (declare, elem, ", ".join(literal(v) for v in source))]
+        inner += ["val log: Int32[] = []", "val n: Int32 = %d" % size] + forms[name]
+        expected = list(out)
+        if effect == "log":
+            inner.append("print(toString(log))")
+            if not fault:
+                expected.append(show([len(w) for w in windows(source)]))
+        elif effect == "reassign":
+            inner.append("print(toString(length(xs)))")
+            if not fault:
+                expected.append(str(0 if windows(source) else len(source)))
+        expect += expected
+        flat = "\n".join("  " + l for line in inner for l in line.split("\n"))
+        lines.append("val run%d = (): Null =>\n%s\n  return null\nrun%d()" % (index, flat, index))
+    decls = 'type R = { "n": Int32, "s": String }\n'
+    return {"code": WINDOW_IMPORTS + decls + "\n".join(lines) + "\n", "expect": [(expect, fault)], "faults_ok": True}
+
+
 # Open issues a program can reach. Programs that reach one are not run; they are counted by issue.
 KNOWN_OPEN = {
     "#1218": "a discriminated union widened to a larger union and back is copied",
@@ -2687,7 +2874,7 @@ def writes_case(rng):
 
 # ---------------------------------------------------------------- running
 
-FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case}
+FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case, "windows": window_case}
 
 
 def render(case, keep):
@@ -2866,8 +3053,9 @@ def main():
         if "known" in case and case["known"](keep):
             return index, family, "skip-known-" + "-".join(case["known"](keep)), "", ""
         files = dict(case["files"], **{"a.lin": text}) if "build" in case else case.get("files")
-        kind, detail = runner.check(text, expect, str(index), as_json, files)
-        if ref and kind not in ("ok", "rejected") and ref.check(text, expect, "ref-%d" % index, as_json, files)[0] == "ok":
+        faults_ok = case.get("faults_ok", False)
+        kind, detail = runner.check(text, expect, str(index), as_json, files, faults_ok)
+        if ref and kind not in ("ok", "rejected") and ref.check(text, expect, "ref-%d" % index, as_json, files, faults_ok)[0] == "ok":
             kind += "+ref-ok"
         if files and len(files) > 1:
             text = "".join("//// %s\n%s" % item for item in sorted(files.items()))
