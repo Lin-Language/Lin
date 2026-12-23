@@ -1111,8 +1111,10 @@ unsafe fn codepoint_slice_range(s: *const LinString, start: i32, end: i32) -> (u
         let (b0, b1) = byte_slice_range((*s).len as i32, start, end);
         return (b0, b1, true);
     }
-    if uses_cursor(s, scan_len) {
-        return cursor_range(s, start, end);
+    if bytes.len() > CURSOR_MIN_LEN {
+        if let Some(range) = cursor_range(s, start, end, scan_len) {
+            return range;
+        }
     }
     let st = (*s).as_str();
     let n = st.chars().count() as i32;
@@ -1125,10 +1127,13 @@ unsafe fn codepoint_slice_range(s: *const LinString, start: i32, end: i32) -> (u
     (b0, b1, false)
 }
 
-/// `codepoint_slice_range` of a string indexed through a cursor.
+/// `codepoint_slice_range` through a cursor, `None` when `s` has none.
 #[inline(never)]
-unsafe fn cursor_range(s: *const LinString, start: i32, end: i32) -> (usize, usize, bool) {
-    with_cursor(s, |bytes, cursor| {
+unsafe fn cursor_range(s: *const LinString, start: i32, end: i32, scan_len: usize) -> Option<(usize, usize, bool)> {
+    if !uses_cursor(s, scan_len) {
+        return None;
+    }
+    Some(with_cursor(s, |bytes, cursor| {
         let n = if start >= 0 && end >= 0 { i64::MAX } else { cursor.count(bytes) as i64 };
         let clamp = |i: i32| (if i < 0 { i as i64 + n } else { i as i64 }).clamp(0, n.min(COUNT_UNKNOWN as i64 - 1)) as u32;
         let start = clamp(start);
@@ -1136,7 +1141,7 @@ unsafe fn cursor_range(s: *const LinString, start: i32, end: i32) -> (usize, usi
         let b0 = cursor.seek(bytes, start);
         let b1 = cursor.seek(bytes, end);
         (b0, b1, false)
-    })
+    }))
 }
 
 /// The text of the codepoint substring `[start, end)` of `s`, borrowed from `s`: the bytes
