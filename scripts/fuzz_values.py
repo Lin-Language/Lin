@@ -2356,14 +2356,97 @@ def proof_case(rng):
 
 WINDOW_IMPORTS = """import { print } from "std/io"
 import { toString } from "std/string"
-import { range, map, filter, reduce, for, some, every, sliding } from "std/iter"
-import { push, length, sum, product, chunk } from "std/array"
+import { range, map, filter, reduce, for, some, every, sliding, find, findMap, flatMap, takeWhile, dropWhile, take, drop, dedup, intersperse, pairwise, zipWith, concat } from "std/iter"
+import { push, length, sum, product, chunk, findIndex, findLast, findLastIndex, slice, unique, zip, reverse, sortBy, sort, at, append, prepend, indexOf, partition, countBy, groupBy, min, max, minBy, maxBy } from "std/array"
 import { async, await } from "std/async"
 """
 
 
 class Outside(Exception):
     """A window index out of its range."""
+
+
+def distinct(items, key):
+    """The first item of each key, in order."""
+    seen, out = [], []
+    for x in items:
+        if key(x) not in seen:
+            seen.append(key(x))
+            out.append(x)
+    return out
+
+
+def grouped(items, key):
+    out = {}
+    for x in items:
+        out.setdefault(key(x), []).append(x)
+    return out
+
+
+def while_true(items, f):
+    out = 0
+    while out < len(items) and f(items[out]):
+        out += 1
+    return out
+
+
+def combinators(elem, pred, holds, k):
+    """name -> (expression over the window `w`, its value)."""
+    s = show
+    first = lambda w: next((x for x in w if holds(x)), None)
+    index = lambda w: next((i for i, x in enumerate(w) if holds(x)), -1)
+    last = lambda w: next((i for i in range(len(w) - 1, -1, -1) if holds(w[i])), -1)
+    table = {
+        "mapi": ('w.map((x, i) => "${i}${toString(x)}")', lambda w: ["%d%s" % (i, s(x)) for i, x in enumerate(w)]),
+        "filteri": ("w.filter((x, i) => i %% 2 == %d)" % (k % 2), lambda w: w[abs(k) % 2::2]),
+        "find": ("w.find(x => %s)" % pred, first),
+        "findIndex": ("w.findIndex(x => %s)" % pred, index),
+        "findLast": ("w.findLast(x => %s)" % pred, lambda w: None if last(w) < 0 else w[last(w)]),
+        "findLastIndex": ("w.findLastIndex(x => %s)" % pred, last),
+        "findMap": ("w.findMap(x => if %s then toString(x) else null)" % pred,
+                    lambda w: None if first(w) is None else s(first(w))),
+        "flatMap": ("w.flatMap(x => [x, x])", lambda w: [x for x in w for _ in range(2)]),
+        "takeWhile": ("w.takeWhile(x => %s)" % pred, lambda w: w[:while_true(w, holds)]),
+        "dropWhile": ("w.dropWhile(x => %s)" % pred, lambda w: w[while_true(w, holds):]),
+        "take": ("w.take(%d)" % abs(k), lambda w: w[:abs(k)]),
+        "drop": ("w.drop(%d)" % abs(k), lambda w: w[abs(k):]),
+        "slice": ("w.slice(%d)" % min(abs(k), 1), lambda w: w[min(abs(k), 1):]),
+        "dedup": ("w.dedup()", lambda w: [x for i, x in enumerate(w) if i == 0 or w[i - 1] != x]),
+        "unique": ("w.unique()", lambda w: distinct(w, lambda x: x)),
+        "intersperse": ("w.intersperse(w[0])", lambda w: [y for i, x in enumerate(w) for y in ([w[0], x] if i else [x])]),
+        "pairwise": ("w.pairwise()", lambda w: [[a, b] for a, b in zip(w, w[1:])]),
+        "sliding": ("w.sliding(2)", lambda w: [w[i:i + 2] for i in range(len(w) - 1)]),
+        "chunk": ("w.chunk(2)", lambda w: [w[i:i + 2] for i in range(0, len(w), 2)]),
+        "chunkMap": ("w.chunk(2).map(c => length(c))", lambda w: [len(w[i:i + 2]) for i in range(0, len(w), 2)]),
+        "slidingMap": ("w.sliding(2).map(c => toString(c))", lambda w: [s(w[i:i + 2]) for i in range(len(w) - 1)]),
+        "mapInner": ('w.map(x => w.map(y => "${toString(x)}${toString(y)}"))',
+                     lambda w: [[s(x) + s(y) for y in w] for x in w]),
+        "zip": ("w.zip(w.reverse())", lambda w: [[a, b] for a, b in zip(w, w[::-1])]),
+        "zipWith": ('w.zipWith(w.drop(1), (a, b) => "${toString(a)}${toString(b)}")',
+                    lambda w: [s(a) + s(b) for a, b in zip(w, w[1:])]),
+        "concat": ("w.concat(w)", lambda w: w + w),
+        "reverse": ("w.reverse()", lambda w: w[::-1]),
+        "sortBy": ("w.sortBy(x => toString(x))", lambda w: sorted(w, key=s)),
+        "at": ("w.at(%d)" % k, lambda w: w[k] if -len(w) <= k < len(w) else None),
+        "append": ("w.append(w[0])", lambda w: w + [w[0]]),
+        "prepend": ("w.prepend(w[0])", lambda w: [w[0]] + w),
+        "indexOf": ("w.indexOf(w[length(w) - 1])", lambda w: w.index(w[-1])),
+        "partition": ("w.partition(x => %s)" % pred,
+                      lambda w: [[x for x in w if holds(x)], [x for x in w if not holds(x)]]),
+        "countBy": ("w.countBy(x => toString(x))", lambda w: {key: len(v) for key, v in grouped(w, s).items()}),
+        "groupBy": ("w.groupBy(x => toString(x))", lambda w: grouped(w, s)),
+        "reducei": ('w.reduce("", (a, x, i) => "${a};${i}${toString(x)}")',
+                    lambda w: "".join(";%d%s" % (i, s(x)) for i, x in enumerate(w))),
+    }
+    if elem in ("Int32", "Int64", "Float64", "String"):
+        table["min"], table["max"] = ("w.min()", min), ("w.max()", max)
+    if elem in ("Int32", "R"):
+        field, get = ('x["n"]', lambda x: x["n"]) if elem == "R" else ("x", lambda x: x)
+        table["minBy"] = ("w.minBy(x => %s)" % field, lambda w: min(w, key=get))
+        table["maxBy"] = ("w.maxBy(x => %s)" % field, lambda w: max(w, key=get))
+    if elem == "Int32":
+        table["sort"] = ("w.sort((a, b) => a - b)", sorted)
+    return table
 
 
 def window_case(rng):
@@ -2414,7 +2497,11 @@ def window_case(rng):
         choices = ["index", "length", "reduce", "some", "every", "map", "filter", "window", "captured", "written", "for"]
         if elem in ("Int32", "Int64", "Float64"):
             choices += ["sum", "product", "sum"]
-        kind = rng.choice(choices)
+        table = combinators(elem, pred, holds, k)
+        kind = rng.choice(choices + sorted(table))
+        if kind in table and (kind not in choices or rng.random() < 0.5):
+            expression, value = table[kind]
+            return [], expression, value
         if kind == "index":
             return ["val k: Int32 = %d" % k], "w[k]", lambda w: at(w, k)
         if kind == "length":
