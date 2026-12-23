@@ -67,7 +67,7 @@ earlier" rule left unordered trips on one route.)
 
 ### 3. Trip sort is by first departureTime, must be STABLE
 `trips.sort((a,b) => a.stopTimes[0].departureTime - b.stopTimes[0].departureTime)`.
-JS Array.sort is **stable** (guaranteed since ES2019). Go `sort.SliceStable`, Rust `sort_by` (stable ✓), Lin `sort` — verify stability or the
+JS Array.sort is **stable** (guaranteed since ES2019). Go `sort.SliceStable`, Rust `sort_by` (stable ✓), Lin `sortBy` (stable ✓) — verify stability or the
 overtaking/route-grouping tie order can differ. Same for MultipleCriteriaFilter.sort.
 
 ### 4. MultipleCriteriaFilter sort + filter
