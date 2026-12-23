@@ -3001,3 +3001,24 @@ print("${total}")
     assert!(optimised_ir(&[("LIN_SLP_MAX_BITS", "256")]).contains("store <4 x double>"), "the escape hatch had no effect");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_build_reports_only_the_binary_when_a_bounds_check_is_elided() {
+    let ws = workspace_root();
+    let src = ws.join("benchmarks/micro_array_push_index.lin");
+    let bin = ws.join(format!("target/lin_test_{}", TEST_COUNTER.fetch_add(1, Ordering::SeqCst)));
+    let build = |debug: bool| {
+        let mut cmd = lin_cmd();
+        cmd.env_remove("LIN_DEBUG_BOUNDS");
+        if debug {
+            cmd.env("LIN_DEBUG_BOUNDS", "1");
+        }
+        let out = cmd.args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+        assert!(out.status.success(), "build failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let elided = build(true);
+    assert!(elided.lines().any(|l| l.starts_with("[bounds_elide] total") && !l.ends_with(": 0")), "nothing elided: {elided}");
+    assert_eq!(build(false), format!("Built: {}\n", bin.display()));
+    let _ = fs::remove_file(&bin);
+}
