@@ -1,5 +1,5 @@
-//! Endings that close a `map`/`filter` chain's loop instead of taking a built list: `sum`,
-//! `product`, `length`, `min` and `max` fold every element; `some`, `every`, `find` and `while`
+//! Endings that close a chain's loop instead of taking a built list: `sum`, `product` and
+//! `length` fold every element; `some`, `every`, `find` and `while`
 //! also leave the loop at the first element that decides them.
 
 use super::*;
@@ -22,8 +22,6 @@ pub(crate) fn lower_fused_fold(
         "std_array_sum" => fold_by_reduce(list, &elem, BinOp::Add, 0, true, result_type, builder, ctx),
         "std_array_product" => fold_by_reduce(list, &elem, BinOp::Mul, 1, true, result_type, builder, ctx),
         "std_array_length" | "std_iter_length" => fold_by_reduce(list, &elem, BinOp::Add, 0, false, result_type, builder, ctx),
-        "std_array_min" => fold_extreme(list, &elem, BinOp::Lt, result_type, builder, ctx),
-        "std_array_max" => fold_extreme(list, &elem, BinOp::Gt, result_type, builder, ctx),
         _ => None,
     }
 }
@@ -82,87 +80,6 @@ fn fold_by_reduce(
         lambda_id: 0,
     };
     Some(lower_intrinsic_call("lin_reduce", &[list.clone(), number(unit), fold], result_type, builder, ctx))
-}
-
-/// `min`/`max` as `std/array` defines them: the first element, then each later one that compares
-/// `op` against the best so far. An empty chain fails as reading element 0 of an empty list does.
-fn fold_extreme(
-    list: &TypedExpr,
-    elem_ty: &Type,
-    op: BinOp,
-    result_type: &Type,
-    builder: &mut FuncBuilder,
-    ctx: &mut LowerCtx,
-) -> Option<Temp> {
-    FlatElemKind::from_type(result_type)?;
-    if elem_ty != result_type || matches!(result_type, Type::Bool) {
-        return None;
-    }
-    let (base, stages) = extract_fuse_chain(list, &Effects::default(), builder, ctx);
-    if stages.is_empty() || !splices_every_flatmap(&stages) {
-        return None;
-    }
-    let base_ty = base.ty();
-    let read_elem_ty = combinator_read_elem_ty(base, builder, ctx);
-    let source = LoopSource::lower(base, builder, ctx);
-    let zero = if matches!(result_type, Type::Float32 | Type::Float64) {
-        Const::Float(0.0, result_type.clone())
-    } else {
-        Const::Int(0, result_type.clone())
-    };
-    let zero = builder.const_temp(zero);
-    let unseen = builder.const_temp(Const::Bool(false));
-    let best = builder.alloc_temp(Type::TypeVar(u32::MAX));
-    builder.emit(Instruction::MakeCell { dst: best, init: zero, ty: result_type.clone(), stack: true });
-    let seen = builder.alloc_temp(Type::TypeVar(u32::MAX));
-    builder.emit(Instruction::MakeCell { dst: seen, init: unseen, ty: Type::Bool, stack: true });
-
-    let counters = fm_alloc_counters(&stages, 1, builder);
-    emit_chain_loop(source, &base_ty, &read_elem_ty, &stages, &counters, builder, ctx, &mut |val, val_ty, _, b, _| {
-        let val = coerce_arg_to_param_repr(val, &val_ty, result_type, b);
-        let had = b.alloc_temp(Type::Bool);
-        b.emit(Instruction::CellGet { dst: had, cell: seen, ty: Type::Bool });
-        let compare = b.alloc_block("extreme_compare");
-        let take = b.alloc_block("extreme_take");
-        let done = b.alloc_block("extreme_done");
-        b.terminate(Terminator::CondJump { cond: had, then_block: compare, else_block: take });
-        b.switch_to(compare);
-        let so_far = b.alloc_temp(result_type.clone());
-        b.emit(Instruction::CellGet { dst: so_far, cell: best, ty: result_type.clone() });
-        let better = b.alloc_temp(Type::Bool);
-        b.emit(Instruction::Binary { dst: better, op, lhs: val, rhs: so_far, operand_ty: result_type.clone(), ty: Type::Bool });
-        b.terminate(Terminator::CondJump { cond: better, then_block: take, else_block: done });
-        b.switch_to(take);
-        b.emit(Instruction::CellSet { cell: best, value: val, ty: result_type.clone() });
-        let yes = b.const_temp(Const::Bool(true));
-        b.emit(Instruction::CellSet { cell: seen, value: yes, ty: Type::Bool });
-        b.terminate(Terminator::Jump(done));
-        b.switch_to(done);
-    });
-    fm_free_counters(&counters, builder);
-
-    let had = builder.alloc_temp(Type::Bool);
-    builder.emit(Instruction::CellGet { dst: had, cell: seen, ty: Type::Bool });
-    let empty = builder.alloc_block("extreme_empty");
-    let done = builder.alloc_block("extreme_result");
-    builder.terminate(Terminator::CondJump { cond: had, then_block: done, else_block: empty });
-    builder.switch_to(empty);
-    let span = list.span();
-    let none = TypedExpr::MakeArray { elements: Vec::new(), spreads: Vec::new(), ty: list.ty(), span };
-    let first = TypedExpr::Index {
-        object: Box::new(none),
-        key: Box::new(TypedExpr::IntLit(0, Type::Int32, span)),
-        result_type: result_type.clone(),
-        span,
-    };
-    lower_expr(&first, builder, ctx);
-    builder.terminate(Terminator::Jump(done));
-    builder.switch_to(done);
-    let result = builder.alloc_temp(result_type.clone());
-    builder.emit(Instruction::CellGet { dst: result, cell: best, ty: result_type.clone() });
-    builder.emit(Instruction::FreeCell { cell: best, ty: result_type.clone(), stack: true });
-    builder.emit(Instruction::FreeCell { cell: seen, ty: Type::Bool, stack: true });
-    Some(result)
 }
 
 #[derive(Clone, Copy, PartialEq)]

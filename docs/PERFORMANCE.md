@@ -572,7 +572,8 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Second read of a record in a map.** In one block, `m[k]` read again with nothing written in between, and only inspected, is the first read with another reference, not a second lookup | `lin-ir/src/redundant_read.rs` | | `m[k]["n"] = m[k]["n"] + 1` 20 to 12 ns; `micro_map_record_update` |
 | **Integer sort keys.** A flat `Int32`/`Int64` key array is sorted as packed `(key - min, index)` words: `sort_unstable` below 1500 keys, 11-bit LSD radix passes above (constant digits skipped); already ascending or strictly descending keys are answered in one scan. Keys too wide to pack keep the pair sort | runtime | | analytics 749 → 536 ms |
 | **Typed `sum`/`product`** overloads | stdlib | #732 | |
-| **Chains ending in `sum`/`product`.** `filter`/`map` chains followed by `.sum()` or `.product()` fold inside the chain's loop, so no list is built | lowering `lower_fused_total` | | `filter().map().sum()` 20 to 5 ms |
+| **Chains ending in a fold or a search.** `sum`, `product` and `length` fold inside the chain's loop, and so does a `reduce` with any accumulator after `map`/`filter`. `some`, `every`, `find` and `while` also leave the loop at the deciding element, only when the stage callbacks have no effects and cannot fault (ADR-051) | lowering `lower/fused_ends.rs` | | nullable `reduce` 88 to 34 ms; `map().filter().sum()` 26 to 9 MB; searches 2 to 11x |
+| **Written-out `flatMap` lists.** A callback that is a list literal, or an `if` between literals, feeds its elements straight to the next step, so no inner list exists. At most 8 copies of the later steps per chain. A fold or search after any other `flatMap` is left to the plain `flatMap` followed by the ending | lowering `fm_splice` | | `flatMap().reduce()` 78 to 2 ms; `flatMap(if).sum()` 66 to 3 ms |
 | **Capture-free local functions are called by name**, with their declared return | lowering | #869 | |
 | **Direct dispatch of `find`/`some`/`every` with bare-function predicates** | lowering | `c6146e27` | |
 
@@ -866,6 +867,8 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Preallocating record/`filter` results and storing without `push` | Ceiling about 8% of instructions with trivial callbacks | `lin_array_push` is cheap next to the record allocation and count traffic. |
 | `frozen()` on module data a single-threaded program loads once | 861 to 1,265 ms hand-applied to the list benchmarks | It brings in the atomic-count runtime; within that runtime it recovers only 13%. |
 | Tail recursion modulo context, for speed | A hand-written loop is 5% faster than building 1,000-node lists recursively | The allocation is the cost. It would remove the stack overflow at very deep recursion, which is not a speed question. |
+| Fusing `min`/`max` into the chain | 2 to 3x slower than building the list first (9 to 30 ms) | The first-element rule, or an extreme start value and a seen flag, stops the loop vectorising. |
+| A fused `flatMap` whose callback builds its list, under a fold | 10x slower (23 to 230 ms) | The fused engine allocates each inner list; the plain `flatMap` pushes literal elements. Written-out lists are now spliced. |
 
 ---
 

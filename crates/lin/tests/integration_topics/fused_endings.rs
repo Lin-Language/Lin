@@ -284,8 +284,6 @@ fn a_written_out_inner_list_is_never_built() {
         ("Int32", ".sum()"),
         ("Int32", ".product()"),
         ("Int32", ".length()"),
-        ("Int32", ".min()"),
-        ("Int32", ".max()"),
         ("Boolean", ".some(x => x == 4)"),
         ("Int32 | Null", ".find(x => x == 4)"),
         ("Int32", ".reduce(0, (a, x) => a + x)"),
@@ -337,8 +335,6 @@ fn no_ending_builds_the_list_it_consumes() {
         ("Int32", ".sum()"),
         ("Int32", ".product()"),
         ("Int32", ".length()"),
-        ("Int32", ".min()"),
-        ("Int32", ".max()"),
         ("Boolean", ".some(x => x == 4)"),
         ("Boolean", ".every(x => x > 4)"),
         ("Int32 | Null", ".find(x => x == 4)"),
@@ -373,18 +369,4 @@ print(run([1, 2]))
 "#;
     let err = run_expecting_fault(source);
     assert!(err.contains("out of bounds (len 0)"), "{err}");
-}
-
-#[test]
-fn a_replaced_fold_is_still_called_on_a_chain() {
-    let source = r#"import { map } from "std/iter"
-import { min, max } from "std/array"
-import { expect, toBe, test, suite, run as runTests } from "std/test"
-replace min = <T>(arr: T[]): T => arr[0]
-val run = (xs: Int32[]): Int32[] =>
-  return [xs.map(x => x * 2).min(), xs.map(x => x * 2).max()]
-runTests(suite("mock", [test("the mock is called", () => [expect(run([3, 1])).toBe([6, 6])])]))
-"#;
-    let (ok, out) = run_test_human(source);
-    assert!(ok, "{out}");
 }

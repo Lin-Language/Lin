@@ -385,12 +385,6 @@ pub(crate) fn lower_call(
                 {
                     return lower_intrinsic_call(intr, args, result_type, builder, ctx);
                 }
-                // `min`/`max` are generic, so their calls reach a local specialisation.
-                if matches!(spec_name, "min" | "max") {
-                    if let Some(out) = lower_fused_fold(&format!("std_array_{spec_name}"), args, result_type, builder, ctx) {
-                        return out;
-                    }
-                }
                 if let Some(out) = lower_list_join(spec_name, args, result_type, partial, builder, ctx) {
                     return out;
                 }
