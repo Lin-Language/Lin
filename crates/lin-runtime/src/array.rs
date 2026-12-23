@@ -2156,9 +2156,14 @@ unsafe fn append_tagged_slots(out: *mut LinArray, src: *const LinArrayElem, coun
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_list_reversed(arr: *const LinArray, want_tag: u8) -> *mut LinArray {
     let out = lin_list_copy(arr, 0, i64::MAX, want_tag);
+    reverse_unshared(out);
+    out
+}
+
+/// Reverse a list nothing else holds: its slots are moved about without touching any count.
+unsafe fn reverse_unshared(out: *mut LinArray) {
     let len = (*out).len as usize;
     let data = (*out).data as *mut u8;
-    // The copy is not shared yet, so its slots are moved about without touching any count.
     match (*out).elem_tag {
         0xFF => std::slice::from_raw_parts_mut(data as *mut [u64; 2], len).reverse(),
         SEALED_PTR_ARRAY_TAG => std::slice::from_raw_parts_mut(data as *mut *mut u8, len).reverse(),
@@ -2168,6 +2173,77 @@ pub unsafe extern "C-unwind" fn lin_list_reversed(arr: *const LinArray, want_tag
             2 => std::slice::from_raw_parts_mut(data as *mut u16, len).reverse(),
             _ => std::slice::from_raw_parts_mut(data, len).reverse(),
         },
+    }
+}
+
+/// The bounds `take(arr, n)` (kind 1), `drop(arr, n)` (2), `slice(arr, n, m)` (3) or `arr` itself (0)
+/// selects, before clamping to the list.
+fn range_bounds(kind: u8, len: i64, n: i64, m: i64) -> (i64, i64) {
+    match kind {
+        1 => (0, n),
+        2 => (n, len),
+        3 => (if n < 0 { len.saturating_add(n) } else { n }, if m < 0 { len.saturating_add(m) } else { m }),
+        _ => (0, len),
+    }
+}
+
+/// A fresh list of a range of `a` followed by a range of `b` (none when `b_kind` is 4), reversed when
+/// asked: the one-allocation form of `concat(a.drop(n), b.take(m)).reverse()` and its parts.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_list_joined(
+    a: *const LinArray, a_kind: u8, a_n: i64, a_m: i64,
+    b: *const LinArray, b_kind: u8, b_n: i64, b_m: i64,
+    reversed: u8, want_tag: u8,
+) -> *mut LinArray {
+    let clamped = |arr: *const LinArray, kind: u8, n: i64, m: i64| {
+        let len = if arr.is_null() || kind == 4 { 0 } else { (*arr).len as i64 };
+        let (start, end) = range_bounds(kind, len, n, m);
+        let start = start.max(0).min(len);
+        (start as usize, end.max(start).min(len) as usize)
+    };
+    let parts = [(a, clamped(a, a_kind, a_n, a_m)), (b, clamped(b, b_kind, b_n, b_m))];
+    let flat = |arr: *const LinArray| arr.is_null() || (*arr).elem_tag == want_tag;
+    let out = if want_tag != 0xFF && flat(a) && (b_kind == 4 || flat(b)) {
+        let total: usize = parts.iter().map(|(_, (start, end))| end - start).sum();
+        let out = alloc_flat(want_tag, total as u64);
+        let size = flat_elem_size_align(want_tag).0;
+        let mut at = 0;
+        for (arr, (start, end)) in parts {
+            if end > start {
+                std::ptr::copy_nonoverlapping(
+                    ((*arr).data as *const u8).add(start * size),
+                    ((*out).data as *mut u8).add(at * size),
+                    (end - start) * size,
+                );
+                at += end - start;
+            }
+        }
+        (*out).len = total as u64;
+        out
+    } else {
+        let copy = |(arr, (start, end)): (*const LinArray, (usize, usize))| {
+            lin_list_copy(arr, start as i64, end as i64, want_tag)
+        };
+        let out = copy(parts[0]);
+        if b_kind == 4 {
+            out
+        } else {
+            let rest = copy(parts[1]);
+            let out = if want_tag == 0xFF {
+                append_tagged(out, rest);
+                out
+            } else {
+                // Both copies are flat now.
+                let joined = lin_list_joined(out, 0, 0, 0, rest, 0, 0, 0, 0, want_tag);
+                lin_array_release(out);
+                joined
+            };
+            lin_array_release(rest);
+            out
+        }
+    };
+    if reversed != 0 {
+        reverse_unshared(out);
     }
     out
 }

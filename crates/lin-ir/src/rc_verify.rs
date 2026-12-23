@@ -245,6 +245,7 @@ fn intrinsic_ret_is_heap(intr: &Intrinsic) -> bool {
             | ArrayAllocateFilled
             | ListCopy
             | ListReversed
+            | ListJoined { .. }
             | Keys
             | ToString
             | TaggedToString

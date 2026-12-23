@@ -164,6 +164,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // The runtime copy retains every element it takes; the operand is only read.
         ListCopy => IntrinsicConv::new(vec![Borrow, Own, Own], Own),
         ListReversed => IntrinsicConv::new(vec![Borrow], Own),
+        ListJoined { .. } => IntrinsicConv::new(vec![Borrow, Own, Own, Borrow, Own, Own], Own),
         // lin_object_set(obj, key, val): obj mutated in place (Inout); key + val transferred into
         // the entry (Own — the runtime retains/stores them). CONFIDENT.
         ObjectSet | ObjectSetDyn => IntrinsicConv::new(vec![Inout, Own, Own], Own),
