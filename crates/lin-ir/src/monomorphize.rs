@@ -163,6 +163,7 @@ fn mentions_named(ty: &Type) -> bool {
 }
 
 /// A top-level generic function discovered in the module (or in an import).
+#[derive(Clone)]
 struct GenericFn {
     name: String,
     /// The full `Function` TypedExpr (params/body/ret_type/captures/span).
@@ -1095,6 +1096,8 @@ fn monomorphize_inner(
         bind_env,
         lenient_json: module.lenient_json,
         generics,
+        array_variants: HashMap::new(),
+        record_guards: HashMap::new(),
         hof_fns,
         lifted_callbacks: Vec::new(),
         lifted_slots: HashSet::new(),
@@ -1203,6 +1206,13 @@ fn monomorphize_inner(
         if let Some(origin_path) = &origin {
             rehome_imported_body(&mut func, origin_path, &mut state);
         }
+        let mut forwarded = match &func {
+            TypedExpr::Function { params, .. } if state.record_guards.contains_key(&generic_slot) => params
+                .iter()
+                .map(|p| TypedExpr::LocalGet { slot: p.slot, ty: p.ty.clone(), span })
+                .collect(),
+            _ => Vec::new(),
+        };
         // WAVE C: substitute the callback parameter with the named no-capture function `L`. Runs
         // AFTER rehome so the callback param's slot is in the importer's numbering, and BEFORE
         // `rewrite_expr` so the resulting direct `L(item)` call is seen by the call rewriter as an
@@ -1216,6 +1226,14 @@ fn monomorphize_inner(
                     params.remove(cb.param_index);
                 }
             }
+        }
+        if let Some((fallback, fallback_ty, union_ty)) = state.record_guards.get(&generic_slot).cloned() {
+            if let Some(cb) = &callback_devirt {
+                if let Some(ty) = state.no_capture_fn_slots.get(&cb.l_slot) {
+                    forwarded[cb.param_index] = TypedExpr::LocalGet { slot: cb.l_slot, ty: ty.clone(), span };
+                }
+            }
+            guard_record_list(&mut func, forwarded, fallback, fallback_ty, union_ty, &subs, &mut state);
         }
         // Re-monomorphize calls inside the now-concrete body (worklist fixpoint). The calls in a
         // re-homed body were checked in its ORIGIN module (stdlib bodies with `lenient_json`), so
@@ -1413,6 +1431,154 @@ fn iterable_union_elem_tv(ty: &Type) -> Option<u32> {
         }
     }
     if has_iter_or_stream { elem_id } else { None }
+}
+
+/// A `std/iter` combinator takes `T[] | Iterator | Stream`. Called on a list, it is specialised
+/// from a variant declaring `T[]`, so the body walks the list itself rather than a boxed union.
+/// Returns the variant's slot, parameters and body.
+fn array_receiver_variant(
+    state: &mut MonoState<'_>,
+    gslot: usize,
+    args: &[TypedExpr],
+) -> Option<(usize, Vec<TypedParam>, TypedExpr)> {
+    let generic = state.generics.get(&gslot)?;
+    if generic.origin.as_deref() != Some("std/iter") {
+        return None;
+    }
+    let Type::Array(arg_elem) = args.first()?.ty() else { return None };
+    // A record list can still be stored tagged under its static type, so it is tested at run time.
+    let guarded = Type::packed_sealed_elem(&arg_elem).is_some();
+    let TypedExpr::Function { params, .. } = &generic.func else { return None };
+    let elem = Type::TypeVar(iterable_union_elem_tv(&params.first()?.ty)?);
+    // `concat` walks both operands in the runtime.
+    if params[1..].iter().any(|p| iterable_union_elem_tv(&p.ty).is_some()) {
+        return None;
+    }
+    let list = Type::Array(Box::new(elem.clone()));
+    let slot = match state.array_variants.get(&(gslot, guarded)) {
+        Some(&slot) => slot,
+        None => {
+            let generic_ty = generic.func.ty();
+            let mut variant = generic.clone();
+            let mut union_ty = None;
+            if let TypedExpr::Function { params, body, .. } = &mut variant.func {
+                let receiver = params[0].slot;
+                union_ty = Some(std::mem::replace(&mut params[0].ty, list.clone()));
+                retype_slot(body, receiver, &list);
+                retype_element_params(body, receiver, &elem);
+            }
+            let slot = state.next_slot;
+            state.next_slot += 1;
+            if let Some(union_ty) = union_ty.filter(|_| guarded) {
+                state.record_guards.insert(slot, (gslot, generic_ty, union_ty));
+            }
+            state.generics.insert(slot, variant);
+            state.array_variants.insert((gslot, guarded), slot);
+            slot
+        }
+    };
+    let TypedExpr::Function { params, body, .. } = &state.generics[&slot].func else { return None };
+    Some((slot, params.clone(), (**body).clone()))
+}
+
+/// The importer's slot for the intrinsic `name`, minted on first use.
+fn lin_intrinsic_slot(state: &mut MonoState<'_>, name: &str) -> usize {
+    let key = (String::new(), name.to_string());
+    if let Some(&slot) = state.rehome_intrinsic_cache.get(&key) {
+        return slot;
+    }
+    let slot = state.next_slot;
+    state.next_slot += 1;
+    state.rehome_intrinsic_cache.insert(key, slot);
+    state.rehomed_intrinsics.insert(slot, name.to_string());
+    slot
+}
+
+/// Make the array form `func` run only on a list stored as records, and `fallback` (the generic it
+/// was made from, over its iterable union) on any other: a record list can still be stored tagged.
+fn guard_record_list(
+    func: &mut TypedExpr,
+    mut forwarded: Vec<TypedExpr>,
+    fallback: usize,
+    fallback_ty: Type,
+    union_ty: Type,
+    subs: &HashMap<u32, Type>,
+    state: &mut MonoState<'_>,
+) {
+    let TypedExpr::Function { body, ret_type, span, .. } = func else { return };
+    let span = *span;
+    let Some(receiver) = forwarded.first().cloned() else { return };
+    let list = receiver.ty();
+    let test = TypedExpr::Call {
+        func: Box::new(TypedExpr::LocalGet {
+            slot: lin_intrinsic_slot(state, "lin_array_is_records"),
+            ty: Type::func(vec![list.clone()], Type::Bool),
+            span,
+        }),
+        args: vec![receiver.clone()],
+        result_type: Type::Bool,
+        is_tail: false,
+        partial: false,
+        span,
+    };
+    forwarded[0] = TypedExpr::Coerce { expr: Box::new(receiver), from: list, to: union_ty, span };
+    let mut tagged = TypedExpr::Call {
+        func: Box::new(TypedExpr::LocalGet { slot: fallback, ty: fallback_ty, span }),
+        args: forwarded,
+        result_type: ret_type.clone(),
+        is_tail: false,
+        partial: false,
+        span,
+    };
+    subst_expr(&mut tagged, subs);
+    let packed = std::mem::replace(body, Box::new(TypedExpr::NullLit(span)));
+    **body = TypedExpr::If {
+        cond: Box::new(test),
+        then_br: packed,
+        else_br: Box::new(tagged),
+        result_type: ret_type.clone(),
+        span,
+    };
+}
+
+/// In a walk of the list `receiver` (`receiver.for(item => …)`), give the callback's element the
+/// list's element type: against the union the checker left it an unsolved type.
+fn retype_element_params(expr: &mut TypedExpr, receiver: usize, elem: &Type) {
+    let mut unsolved = None;
+    if let TypedExpr::Call { args, .. } = expr {
+        if let [TypedExpr::LocalGet { slot, .. }, callback @ TypedExpr::Function { .. }] = args.as_mut_slice() {
+            if let TypedExpr::Function { params, .. } = callback {
+                if let Some(Type::TypeVar(id)) = params.first().map(|item| &item.ty) {
+                    if *slot == receiver && *id < GENERIC_TV_BASE {
+                        unsolved = Some(*id);
+                    }
+                }
+            }
+            if let Some(id) = unsolved {
+                subst_expr(callback, &HashMap::from([(id, elem.clone())]));
+            }
+        }
+    }
+    lin_check::typed_ir::for_each_child_mut(expr, &mut |c| retype_element_params(c, receiver, elem));
+}
+
+/// Give every read and capture of `slot` in `expr` the type `ty`.
+fn retype_slot(expr: &mut TypedExpr, slot: usize, ty: &Type) {
+    match expr {
+        TypedExpr::LocalGet { slot: s, ty: t, .. } if *s == slot => *t = ty.clone(),
+        TypedExpr::Coerce { expr: inner, from, .. }
+            if matches!(inner.as_ref(), TypedExpr::LocalGet { slot: s, .. } if *s == slot) =>
+        {
+            *from = ty.clone();
+        }
+        TypedExpr::Function { captures, .. } => {
+            for capture in captures.iter_mut().filter(|c| c.outer_slot == slot) {
+                capture.ty = ty.clone();
+            }
+        }
+        _ => {}
+    }
+    lin_check::typed_ir::for_each_child_mut(expr, &mut |c| retype_slot(c, slot, ty));
 }
 
 /// True if a cross-module generic's body has a FREE reference to a top-level mutable `var` of its
@@ -2126,6 +2292,10 @@ struct MonoState<'a> {
     lenient_json: bool,
     /// Top-level generic functions, keyed by their `val` slot.
     generics: HashMap<usize, GenericFn>,
+    /// The array-receiver variant of each `std/iter` generic that has one (`array_receiver_variant`).
+    array_variants: HashMap<(usize, bool), usize>,
+    /// Array forms over record lists: the generic to run when the list is not stored as records.
+    record_guards: HashMap<usize, (usize, Type, Type)>,
     /// Non-generic functions cloned per known callback argument; kept apart from `generics` so they
     /// are never treated as generic originals (value-use diagnostics, original dropping).
     hof_fns: HashMap<usize, GenericFn>,
@@ -3391,6 +3561,15 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         // Sound to native-specialize (no sealed arg, or a sealed arg through a
                         // projection-style combinator that reads the packed element correctly).
                         // Respect the per-generic native-specialization budget.
+                        let variant = array_receiver_variant(state, gslot, args);
+                        let (gslot, params, body, callback_devirt) = match variant {
+                            Some((vslot, vparams, vbody)) => {
+                                let origin = state.generics[&vslot].origin.clone();
+                                let devirt = find_callback_devirt(&vparams, &vbody, vslot, origin.as_deref(), args, &subs, state);
+                                (vslot, vparams, vbody, devirt)
+                            }
+                            None => (gslot, params.clone(), body.clone(), callback_devirt),
+                        };
                         let callback_devirt = match callback_devirt {
                             Some(cb) => Some(cb),
                             None => {
@@ -4324,7 +4503,7 @@ fn native_spec_slot(
 /// `while` became generic in commit 9d6d2970, which incidentally routed them onto that slow
 /// specialization path; this restores their inline dispatch.)
 fn combinator_intrinsic(name: &str) -> bool {
-    matches!(name, "lin_map" | "lin_filter" | "lin_reduce" | "lin_for" | "lin_while")
+    matches!(name, "lin_map" | "lin_filter" | "lin_reduce" | "lin_for" | "lin_while" | "lin_some" | "lin_every" | "lin_find")
 }
 
 /// If `arg` is a bare reference to a direct-callable module function (see
@@ -4492,15 +4671,7 @@ fn try_inline_combinator_wrapper(
     if args.first().map(|a| matches!(a.ty(), Type::Stream(_))).unwrap_or(false) {
         return false;
     }
-    // SEALED-RECORD ARRAY RECEIVER (Problem A / Stage 3b): `lin_filter` over a packed sealed-record
-    // array (elem_tag 0xFE) PUSHES whole elements through `emit_index_loop`/`push_output` — which
-    // read/store them via the boxed `Object[]` machinery (`lin_array_get_tagged`/per-element retain),
-    // a misaligned read + garbage push for a packed struct (observed: a filtered `Pt[]` element's
-    // fields came back as garbage). Bail `lin_filter` to the type-erased boxed-fallback path, which
-    // materializes the array to its boxed view first (§3). `lin_map`/`lin_reduce` PROJECT each element
-    // through the callback to a derived (typically scalar) value rather than passing the whole struct
-    // to the output, so their inline element-field reads are sound over the packed representation and
-    // keep the zero-box win; they are NOT bailed.
+    // A record list is filtered through the specialisation, which tests how the list is stored.
     if intrinsic == "lin_filter"
         && args.first().map(|a| mentions_sealed(&a.ty())).unwrap_or(false)
     {
@@ -4552,17 +4723,8 @@ fn try_inline_combinator_wrapper(
         return false;
     }
 
-    // Mint (deduped by name) a fresh importer intrinsic slot for `lin_*` and repoint the callee.
-    let key = (String::new(), intrinsic.clone());
-    let slot = if let Some(&s) = state.rehome_intrinsic_cache.get(&key) {
-        s
-    } else {
-        let fresh = state.next_slot;
-        state.next_slot += 1;
-        state.rehome_intrinsic_cache.insert(key, fresh);
-        state.rehomed_intrinsics.insert(fresh, intrinsic.clone());
-        fresh
-    };
+    // Repoint the callee at the importer's slot for `lin_*`.
+    let slot = lin_intrinsic_slot(state, &intrinsic);
 
     if let TypedExpr::Call { func, .. } = expr {
         if let TypedExpr::LocalGet { slot: fslot, .. } = func.as_mut() {

@@ -1668,8 +1668,9 @@ val isEven = (x: Int32): Boolean => x % 2 == 0
 print(toString(find([1, 3, 6], isEven)))
 print(toString(some([1, 3, 6], isEven)))
 "#);
-    assert!(ir.contains("@\"find$Int32__cb"), "find with a named callback must get a devirtualised spec");
-    assert!(ir.contains("@\"some$Int32__cb"), "some with a named callback must get a devirtualised spec");
+    let main = ir_function(&ir, "main");
+    assert!(!main.contains("@\"find$") && !main.contains("@std_iter_"), "a combinator is still called:\n{main}");
+    assert!(main.matches("call i1 @isEven(").count() >= 2, "find and some must call a named callback directly:\n{main}");
 }
 
 #[test]
@@ -5595,4 +5596,28 @@ f(4)
     // Unoptimised builds verify the module, which rejects a phi over another copy's temp.
     build_ir(src);
     assert_eq!(run(src), ["-1", "0", "4", "6", "-1", "0", "4", "6"]);
+}
+
+#[test]
+fn test_var_captured_through_two_closure_levels_passes_the_exact_verifier() {
+    let src = r#"import { print } from "std/io"
+val again = (w: Int32, f: (Int32) => Null): Null =>
+  if w > 0 then
+    again(w - 1, f)
+    f(w - 1)
+val make = (w: Int32): ((Int32) => Null) =>
+  var next = 0
+  return (i: Int32) =>
+    next = next + 1
+    again(w, j => print(next + j))
+    print(next)
+val f = make(3)
+f(0)
+f(1)
+"#;
+    let want: Vec<String> = ["1", "2", "3", "1", "2", "3", "4", "2"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
 }

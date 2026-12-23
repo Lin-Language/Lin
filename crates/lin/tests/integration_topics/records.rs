@@ -9627,3 +9627,455 @@ run(m, "a", "a", w)
         assert_eq!(out, want);
     }
 }
+
+// A `fromJson` result is in the target type's storage at every level, so a write through any name for
+// it reaches the value itself, and none reaches the value it was decoded from (#1089).
+#[test]
+fn test_writes_to_a_from_json_result_are_kept() {
+    let src = r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { length, push } from "std/array"
+import { toJson, fromJson } from "std/json"
+import { parseBody } from "std/http"
+
+type Row = { "id": Int32, "name": String }
+type Rows = Row[]
+type Doc = { "rows": Row[], "one": Row, "n": Int32[], "f": Float64[], "s": String[], "note": String | Null }
+type Groups = { String: Row[] }
+type ById = { Int32: Row }
+type Pair = [Row, Int32[]]
+type Tree = { "v": Int32, "kids": Tree[] }
+type Circle = { "kind": "circle", "r": Int32 }
+type Square = { "kind": "square", "side": Int32 }
+type Shape = Circle | Square
+type Shapes = Shape[]
+type Opt = { "rows": Row[] | Null, "lists": Int32[][] }
+type Mixed = { "a": Row[] | String }
+type RowList = Row[]
+
+val parse = (s: String) => parseBody({ "body": s })
+val add = (xs: Row[], id: Int32) => push(xs, { "id": id, "name": "added" })
+
+val rowsIn = parse("[{\"id\":1,\"name\":\"a\",\"extra\":true}]")
+val before = toJson(rowsIn)
+val a = Row[].fromJson(rowsIn)
+if a is Error then print(a)
+else
+  val alias = a
+  val get = () => a[0]["id"]
+  a[0]["id"] = 5
+  push(alias, { "id": 2, "name": "b" })
+  add(a, 3)
+  print("${get()} ${length(a)} ${toJson(alias)}")
+print(before == toJson(rowsIn))
+
+val docText = "{\"rows\":[{\"id\":1,\"name\":\"a\"}],\"one\":{\"id\":2,\"name\":\"b\"},\"n\":[1,2],\"f\":[1,2.5],\"s\":[\"x\"]}"
+val docIn = parse(docText)
+val docBefore = toJson(docIn)
+val d = Doc.fromJson(docIn)
+if d is Error then print(d)
+else
+  d["rows"][0]["id"] = 10
+  add(d["rows"], 11)
+  d["one"]["name"] = "changed"
+  push(d["n"], 3)
+  d["f"][0] = 9.5
+  push(d["s"], "y")
+  d["note"] = "hello"
+  print(toJson(d))
+print(docBefore == toJson(docIn))
+
+val g = Groups.fromJson(parse("{\"a\":[{\"id\":1,\"name\":\"a\"}]}"))
+if g is Error then print(g)
+else
+  val first = g["a"]
+  if first != null then
+    first[0]["id"] = 7
+  g["b"] = [{ "id": 8, "name": "new" }]
+  val xs = g["a"]
+  if xs != null then
+    add(xs, 9)
+  print(toJson(g))
+
+val m = ById.fromJson(parse("{\"4\":{\"id\":1,\"name\":\"a\"}}"))
+if m is Error then print(m)
+else
+  val r = m[4]
+  if r != null then
+    r["id"] = 44
+  print(toJson(m))
+
+val p = Pair.fromJson(parse("[{\"id\":1,\"name\":\"a\"},[1,2]]"))
+if p is Error then print(p)
+else
+  p[0]["id"] = 12
+  push(p[1], 3)
+  print(toJson(p))
+
+val t = Tree.fromJson(parse("{\"v\":1,\"kids\":[{\"v\":2,\"kids\":[{\"v\":3,\"kids\":[]}]}]}"))
+if t is Error then print(t)
+else
+  t["kids"][0]["kids"][0]["v"] = 33
+  push(t["kids"], { "v": 4, "kids": [] })
+  print(toJson(t))
+
+val area = (s: Shape): Int32 =>
+  return match s
+    is Circle => s["r"] * 3
+    else => 0
+val ss = Shapes.fromJson(parse("[{\"kind\":\"circle\",\"r\":2},{\"kind\":\"square\",\"side\":3}]"))
+if ss is Error then print(ss)
+else
+  push(ss, { "kind": "circle", "r": 10 })
+  var total = 0
+  ss.for(s => total = total + area(s))
+  print("${total} ${toJson(ss)}")
+
+val o = Opt.fromJson(parse("{\"rows\":[{\"id\":1,\"name\":\"a\"}],\"lists\":[[1],[2]]}"))
+if o is Error then print(o)
+else
+  val rs = o["rows"]
+  if rs != null then
+    add(rs, 2)
+  push(o["lists"][0], 5)
+  print(toJson(o))
+val o2 = Opt.fromJson(parse("{\"lists\":[]}"))
+print(toJson(o2))
+
+val x = Mixed.fromJson(parse("{\"a\":[{\"id\":1,\"name\":\"a\"}]}"))
+if x is Error then print(x)
+else
+  val inner = x["a"]
+  if inner is RowList then
+    inner[0]["id"] = 2
+  print(toJson(x))
+
+val again = Row[].fromJson(a)
+if again is Error then print(again)
+else
+  again[0]["id"] = 100
+  print(toJson(again))
+  print(toJson(a))
+
+val bad = Row[].fromJson(parse("[{\"id\":\"x\"}]"))
+print(toJson(bad))
+"##;
+    let want = vec![
+        r##"5 3 [{"id":5,"name":"a"},{"id":2,"name":"b"},{"id":3,"name":"added"}]"##,
+        r##"true"##,
+        r##"{"rows":[{"id":10,"name":"a"},{"id":11,"name":"added"}],"one":{"id":2,"name":"changed"},"n":[1,2,3],"f":[9.5,2.5],"s":["x","y"],"note":"hello"}"##,
+        r##"true"##,
+        r##"{"a":[{"id":7,"name":"a"},{"id":9,"name":"added"}],"b":[{"id":8,"name":"new"}]}"##,
+        r##"{"4":{"id":44,"name":"a"}}"##,
+        r##"[{"id":12,"name":"a"},[1,2,3]]"##,
+        r##"{"v":1,"kids":[{"v":2,"kids":[{"v":33,"kids":[]}]},{"v":4,"kids":[]}]}"##,
+        r##"36 [{"kind":"circle","r":2},{"kind":"square","side":3},{"kind":"circle","r":10}]"##,
+        r##"{"rows":[{"id":1,"name":"a"},{"id":2,"name":"added"}],"lists":[[1,5],[2]]}"##,
+        r##"{"rows":null,"lists":[]}"##,
+        r##"{"a":[{"id":2,"name":"a"}]}"##,
+        r##"[{"id":100,"name":"a"},{"id":2,"name":"b"},{"id":3,"name":"added"}]"##,
+        r##"[{"id":5,"name":"a"},{"id":2,"name":"b"},{"id":3,"name":"added"}]"##,
+        r##"{"type":"error","message":"expected an integer at $[0].id","path":"$[0].id"}"##,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// The same for recursive records, whose definitions name themselves (#1089).
+#[test]
+fn test_writes_to_a_decoded_recursive_record_are_kept() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { toJson, fromJson } from "std/json"
+import { parseBody } from "std/http"
+type Tree = { "v": Int32, "kids": Tree[] }
+val n: Tree = { "v": 1, "kids": [{ "v": 2, "kids": [{ "v": 3, "kids": [] }] }] }
+n["kids"][0]["kids"][0]["v"] = 33
+print(toJson(n))
+val t = Tree.fromJson(parseBody({ "body": "{\"v\":1,\"kids\":[{\"v\":2,\"kids\":[{\"v\":3,\"kids\":[]}]}]}" }))
+if t is Error then print(t)
+else
+  t["kids"][0]["kids"][0]["v"] = 33
+  print(toJson(t))
+  val k = t["kids"][0]
+  k["kids"][0]["v"] = 44
+  print(toJson(t))
+  val u: Tree = t
+  u["kids"][0]["v"] = 22
+  print(toJson(t))
+type Node = { "v": Int32, "next": Node | Null }
+val l = Node.fromJson(parseBody({ "body": "{\"v\":1,\"next\":{\"v\":2,\"next\":{\"v\":3}}}" }))
+if l is Error then print(l)
+else
+  val second = l["next"]
+  if second != null then
+    second["v"] = 20
+    val third = second["next"]
+    if third != null then
+      third["v"] = 30
+  print(toJson(l))
+type Trees = Tree[]
+val ts = Trees.fromJson(parseBody({ "body": "[{\"v\":1,\"kids\":[{\"v\":2,\"kids\":[]}]}]" }))
+if ts is Error then print(ts)
+else
+  ts[0]["kids"][0]["v"] = 200
+  ts[0]["v"] = 100
+  push(ts[0]["kids"], { "v": 3, "kids": [] })
+  print(toJson(ts))
+"##;
+    let want = vec![
+        r##"{"v":1,"kids":[{"v":2,"kids":[{"v":33,"kids":[]}]}]}"##,
+        r##"{"v":1,"kids":[{"v":2,"kids":[{"v":33,"kids":[]}]}]}"##,
+        r##"{"v":1,"kids":[{"v":2,"kids":[{"v":44,"kids":[]}]}]}"##,
+        r##"{"v":1,"kids":[{"v":22,"kids":[{"v":44,"kids":[]}]}]}"##,
+        r##"{"v":1,"next":{"v":20,"next":{"v":30,"next":null}}}"##,
+        r##"[{"v":100,"kids":[{"v":200,"kids":[]},{"v":3,"kids":[]}]}]"##,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// Reading a decoded list converts nothing: the allocations do not depend on how often it is read.
+#[test]
+fn test_reading_a_from_json_result_does_not_convert_it_each_time() {
+    let program = |reads: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ range, for, map }} from "std/iter"
+import {{ fromJson }} from "std/json"
+type Row = {{ "id": Int32, "name": String }}
+type Rows = Row[]
+type Doc = {{ "rows": Rows }}
+val input: AnyVal = {{ "rows": range(0, 100).map(i => {{ "id": i, "name": "n" }}) }}
+val doc = Doc.fromJson(input)
+if doc is Error then print(doc)
+else
+  var total = 0
+  range(0, {reads}).for(i => total = total + doc["rows"][i % 100]["id"])
+  print(total > 0)
+"##
+        )
+    };
+    let few = leak_counts_with_leak_runtime_env(&program(10), "decode_reads_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&program(1000), "decode_reads_b", &[]);
+    if std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_some() {
+        assert!(few.is_some() && many.is_some(), "LIN_REQUIRE_LEAKCOUNT_RUNTIME is set but the leak-count runtime is not built");
+    }
+    if let (Some(few), Some(many)) = (few, many) {
+        assert_eq!(few, many, "each read of a decoded list allocated");
+    }
+}
+
+const IS_RECORD_LIST_PRELUDE: &str = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { map, for } from "std/iter"
+import { toJson } from "std/json"
+import { parseBody } from "std/http"
+import { async, await, frozen } from "std/async"
+type P = { "id": Int32 }
+type L = P[]
+type AL = AnyVal[]
+type Doc = { "rows": L }
+type ByName = { String: L }
+type Outer = { "id": Int32, "kids": L }
+type Outers = Outer[]
+type MaybeRows = { "rows": L | Null }
+val load = (s: String): AnyVal =>
+  val r = parseBody({ "body": s })
+  return match r
+    is Error => null
+    else => r
+val row = (): P => { "id": 9 }
+val pushIt = (l: L): Null => push(l, row())
+val setIt = (l: L): Null => l[0]["id"] = 8
+"##;
+
+// A list `is` accepted stays one list under every name, however deep it sits (issue #1089).
+#[test]
+fn test_writes_to_a_list_of_records_narrowed_by_is_are_shared() {
+    let body = r##"
+val top = (v: AnyVal, other: AnyVal): Null =>
+  match v
+    is L =>
+      pushIt(v)
+      setIt(v)
+      v[1]["id"] = 7
+      val add = () => push(v, row())
+      add()
+    else => print("not L")
+  print("top ${toJson(v)} ${toJson(other)}")
+val shared = load("[{\"id\":1},{\"id\":2}]")
+top(shared, shared)
+
+val nested = (s: String): Null =>
+  val d = load(s)
+  match d
+    is Doc =>
+      push(d["rows"], row())
+      pushIt(d["rows"])
+      d["rows"][0]["id"] = 5
+    else => print("not Doc")
+  print("doc ${toJson(d)}")
+nested("{\"rows\":[{\"id\":1}]}")
+
+val byName = (s: String): Null =>
+  val m = load(s)
+  match m
+    is ByName =>
+      val a = m["a"]
+      if a != null then pushIt(a)
+    else => print("not ByName")
+  print("map ${toJson(m)}")
+byName("{\"a\":[{\"id\":1}]}")
+
+val deep = (s: String): Null =>
+  val os = load(s)
+  match os
+    is Outers =>
+      push(os[0]["kids"], row())
+      os[0]["kids"][0]["id"] = 20
+      push(os, { "id": 3, "kids": [] })
+    else => print("not Outers")
+  print("deep ${toJson(os)}")
+deep("[{\"id\":1,\"kids\":[{\"id\":2}]}]")
+
+val maybe = (s: String): Null =>
+  val u = load(s)
+  match u
+    is MaybeRows =>
+      val r = u["rows"]
+      if r != null then pushIt(r)
+    else => print("not MaybeRows")
+  print("union ${toJson(u)}")
+maybe("{\"rows\":[{\"id\":1}]}")
+
+val held = (s: String): Null =>
+  val v = load(s)
+  val first = match v
+    is AL => v[0]
+    else => null
+  match v
+    is L => pushIt(v)
+    else => print("not L")
+  match first
+    is P => first["id"] = 50
+    else => print("not P")
+  print("held ${toJson(v)}")
+held("[{\"id\":1}]")
+
+val ifForm = (s: String): Null =>
+  val v = load(s)
+  if v is L then
+    push(v, row())
+    v[0]["id"] = 6
+  print("if ${toJson(v)}")
+ifForm("[{\"id\":1}]")
+"##;
+    let out = run(&format!("{IS_RECORD_LIST_PRELUDE}{body}"));
+    assert_eq!(
+        out.join("\n"),
+        r##"top [{"id":8},{"id":7},{"id":9},{"id":9}] [{"id":8},{"id":7},{"id":9},{"id":9}]
+doc {"rows":[{"id":5},{"id":9},{"id":9}]}
+map {"a":[{"id":1},{"id":9}]}
+deep [{"id":1,"kids":[{"id":20},{"id":9}]},{"id":3,"kids":[]}]
+union {"rows":[{"id":1},{"id":9}]}
+held [{"id":50},{"id":9}]
+if [{"id":6},{"id":9}]"##
+    );
+}
+
+// A list that cannot be converted keeps its storage, and a push to it faults rather than being lost.
+#[test]
+fn test_push_to_a_list_of_records_that_is_a_copy_faults() {
+    let body = r##"
+val attempt = (v: AnyVal): Null =>
+  match v
+    is L => pushIt(v)
+    else => print("not L")
+val extra = load("[{\"id\":1,\"x\":true}]")
+match extra
+  is L =>
+    extra[0]["id"] = extra[0]["id"] + 6
+    print("extra ${extra[0]["id"]}")
+  else => print("not L")
+val a = await(async(() =>
+  val v = load("[{\"id\":1,\"x\":true}]")
+  attempt(v)
+  return toJson(v)
+))
+print("${a}")
+val constant: AnyVal = frozen(load("[{\"id\":1}]"))
+val b = await(async(() =>
+  attempt(constant)
+  return 1
+))
+print("${b}")
+val empty: AnyVal = frozen(load("[]"))
+val c = await(async(() =>
+  attempt(empty)
+  return 1
+))
+print("${c}")
+val replace = (l: L): Null => l[0] = row()
+val d = await(async(() =>
+  val v = load("[{\"id\":1,\"x\":true}]")
+  match v
+    is L => replace(v)
+    else => null
+  return 1
+))
+print("${d}")
+val e = await(async(() =>
+  val v = load("[{\"id\":1,\"x\":true}]")
+  if v is L then pushIt(v)
+  return 1
+))
+print("${e}")
+print("after ${toJson(extra)} ${toJson(constant)}")
+"##;
+    let out = run(&format!("{IS_RECORD_LIST_PRELUDE}{body}"));
+    assert_eq!(out[0], "extra 7");
+    for line in &out[1..6] {
+        assert!(line.contains("cannot write to a copy of parsed data"), "{out:?}");
+    }
+    assert_eq!(out[6], r##"after [{"id":7,"x":true}] [{"id":1}]"##);
+}
+
+// Testing a converted list again, and reading it, copies nothing.
+#[test]
+fn test_reading_a_list_of_records_narrowed_by_is_does_not_copy_it() {
+    let program = |rows: usize| {
+        let body = vec![format!("{{\\\"id\\\":1}}"); rows].join(",");
+        format!(
+            r##"{IS_RECORD_LIST_PRELUDE}
+import {{ range }} from "std/iter"
+val read = (v: AnyVal): Null =>
+  var total = 0
+  range(0, 100).for(i =>
+    match v
+      is L => total = total + v[i % 2]["id"]
+      else => null
+  )
+  print(total)
+val body = load("[{body}]")
+read(body)
+read(body)
+"##
+        )
+    };
+    let few = leak_counts_with_leak_runtime_env(&program(2), "is_reads_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&program(200), "is_reads_b", &[]);
+    if std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_some() {
+        assert!(few.is_some() && many.is_some(), "LIN_REQUIRE_LEAKCOUNT_RUNTIME is set but the leak-count runtime is not built");
+    }
+    if let (Some(few), Some(many)) = (few, many) {
+        // Parsing allocates per row; a copy per read would add two hundred times as much.
+        assert!(many.1 < few.1 + 200 * 25, "reading a narrowed list copied it: {few:?} {many:?}");
+    }
+}

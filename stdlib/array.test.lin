@@ -227,6 +227,16 @@ val s = suite("std/array", [
     ]
   ),
 
+  test("zip pairs share the source records", () =>
+    val xs = [{ "n": 1 }, { "n": 2 }]
+    val pairs = xs.zip(["a", "b", "c"])
+    pairs[0][0]["n"] = 10
+    return [
+      expect(pairs.length()).toBe(2),
+      expect(xs.toString()).toBe("[{\"n\": 10}, {\"n\": 2}]")
+    ]
+  ),
+
   test("indexOf returns -1 when not found", () =>
     val result = [10, 20, 30].indexOf(99)
     return [

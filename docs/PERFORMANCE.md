@@ -526,7 +526,9 @@ boxed closure ABI's per-element allocation and indirect call.
 - `emit_combinator_loop` (`lin-ir/src/lower/combinator.rs`) is the single counted-loop scaffold for every
   combinator and `while`, parameterised by element access and early exit, with a latch block for the
   back edge.
-- `flatMap` fuses as a push-model inner loop over each produced array instead of splitting the chain.
+- `flatMap` fuses as a push-model inner loop over each produced array instead of splitting the chain. A
+  chain that ends in the list, with a callback that returns a list literal, appends the elements straight to
+  the result (all are evaluated before the first is appended) and builds no inner list.
 - A combinator called with a named top-level function as its callback is specialised per callback
   identity, turning the per-element boxed indirect call into a direct call (2.5x on a `find`/`some`
   microbenchmark). Higher-order functions are specialised per known callback in general, not by a name
@@ -549,6 +551,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Range sources.** `range(a, b)` followed by `map`, `filter`, `some`, `every`, `find`, `reduce` or a `map().join()` is counted, never built; `some`/`every`/`find` stop at the first answer. The step form still builds its array | lowering `LoopSource` | | 97 → 9 ms upper bound on a `map` over `range` |
 | **In-place `map` results.** A flat scalar `map` allocates for every iteration, writes each slot directly and publishes the length after the loop, so there is no per-element capacity check and a fault leaves an empty array. A `map` over `range` with a simple body vectorises | lowering `store_output` | | |
 | **Direct reads of number lists.** A combinator over a `T[]` of numbers whose storage the type does not prove (a parameter, field or nested row) tests the buffer's `elem_tag` once and is emitted twice: a direct loop, which vectorises, and the tag-checking loop for a tagged buffer (narrowed `AnyVal`, `[]` + `push`). A callback too large to copy is emitted once, with the test on each element | lowering `lower/packed_source.rs` | | a packed buffer never becomes tagged, so one test holds for the direct loop; the tagged loop must keep testing |
+| **Array forms of iterable generics.** A `std/iter` combinator declared over `T[] \| Iterator \| Stream` and called with an array is specialised again with the receiver typed `T[]`, so elements are read and passed to the callback in their own representation and results keep it. `some`, `every` and `find` inline like `map` and `filter`. A record list can be stored tagged under its type (#1064), so the array form over records tests the storage once and otherwise runs the union-receiver form; record `filter` goes through it too | monomorphizer `array_receiver_variant` | | on 1000 elements, `some`/`every`/`find`/`take`/`takeWhile`/`dropWhile`/`flatMap`/`flatten` within 1.2x of a hand loop (from 3x to 25x); `drop`, `zipWith` 1.4x; record `filter` 1.7x (from 10x); `sliding(3)` 1.8x (ring buffer copied per window) |
 | **`while` loops.** `while(() => Boolean)` and `.while(…)` inline into direct loops; bodies capturing a packed-array element view inline | lowering | `7d8da9fb`, `d7b341cf`, `20b2155b` | |
 | **`for`/`.for()` through the `lin_for` intrinsic** for inline dispatch | lowering | `4a7b7f59` | |
 | **Inline `entries` slot walk** for typed maps; `[k, v]` pair tuples are not allocated for destructuring callbacks | lowering `lower_entries_inline` | `db405f77`, `cfa3d5fd` | |
@@ -842,32 +845,33 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 
 ## 4. Current standing
 
-Cross-language suite, `benchmarks/compare/compare.sh`, 2026-12-22, `RUNS=5`, on master `ee5b1c61` (2.0.3 plus #1053 and
-#1054), min wall-clock ms including process startup (lower is faster). The whole suite ran twice and each cell is the lower of
+Cross-language suite, `benchmarks/compare/compare.sh`, 2026-12-23, `RUNS=5`, on master `459ad6f0` (after 2.0.3,
+up to #1096), min wall-clock ms including process startup (lower is faster). The whole suite ran twice and each cell is the lower of
 the two passes. All seven languages agreed on every `RESULT`. Toolchains: Lin built from this commit, rustc 1.100.0
 (`-O -C target-cpu=native`), Go 1.27.5, Node v26.15.1, Temurin JDK 25.0.5.1 (no flags), .NET SDK 10.0.405 (Release build, no
-flags), Nim 2.4.4 (`-d:release --mm:orc --passC:-march=native`). Machine: AMD Threadripper 9980X, shared with other sessions:
-1-minute load was 4 to 19 while it ran, some of it the benchmark's own 8-thread workloads. That is busier than the 2026-12-19
-run, so compare languages within this table, not cells between dates. The median table is in
-`benchmarks/compare/results/2026-12-22.txt`.
+flags), Nim 2.4.4 (`-d:release --mm:orc --passC:-march=native`). Machine: AMD Threadripper 9980X with no builds
+running: 1-minute load was 1 to 9, all of it the benchmark's own. Timings still drift by 10 to 15% between runs: Lin's
+`nbody` and `closures` were about 13% slower here than in side-by-side runs of the same programs shortly afterwards, and `revcomp`
+was 517 in one pass and 668 in the other. Compare languages within this table, not cells between dates. The median table is in
+`benchmarks/compare/results/2026-12-23.txt`.
 
 | Workload | Lin | Rust | Go | Node | Java | C# | Nim | Lin / Rust |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| dijkstra | 118 | 752 | 1366 | 1041 | 1163 | 1169 | 1683 | 0.16 |
-| interp | 791 | 649 | 2412 | 1004 | 652 | 640 | 607 | 1.22 |
-| parallel | 548 | 514 | 941 | 24226 | 1042 | 942 | 1368 | 1.07 |
-| recursion | 1300 | 1193 | 2246 | 4409 | 1493 | 1377 | 1280 | 1.09 |
-| records | 1403 | 1442 | 3862 | 9083 | 2712 | 1412 | 3484 | 0.97 |
-| nbody | 699 | 718 | 1146 | 1447 | 1445 | 1399 | 1411 | 0.97 |
-| knucleotide | 731 | 1029 | 595 | 5544 | 2015 | 1331 | 2002 | 0.71 |
-| binarytrees | 955 | 1295 | 1968 | 1842 | 577 | 1159 | 1001 | 0.74 |
-| revcomp | 659 | 624 | 664 | 3373 | 652 | 606 | 596 | 1.06 |
-| closures | 603 | 584 | 785 | 3144 | 733 | 712 | 692 | 1.03 |
-| optres | 607 | 573 | 1359 | 8570 | 1415 | 1506 | 1530 | 1.06 |
-| bytecode | 1012 | 901 | 1516 | 5491 | 875 | 932 | 1116 | 1.12 |
-| analytics | 599 | 801 | 2961 | 4594 | 2913 | 2356 | 2308 | 0.75 |
-| csvparse | 962 | 991 | 1815 | 2359 | 990 | 1469 | 1118 | 0.97 |
-| hashjoin | 1048 | 1290 | 1444 | 3822 | 1356 | 755 | 1025 | 0.81 |
+| dijkstra | 126 | 939 | 1540 | 1250 | 1193 | 1178 | 1765 | 0.13 |
+| interp | 962 | 832 | 2514 | 1151 | 807 | 656 | 700 | 1.16 |
+| parallel | 549 | 544 | 975 | 24369 | 1073 | 973 | 1362 | 1.01 |
+| recursion | 1263 | 1177 | 2206 | 4111 | 1320 | 1431 | 1312 | 1.07 |
+| records | 1398 | 1608 | 4052 | 8038 | 2981 | 1538 | 3478 | 0.87 |
+| nbody | 868 | 856 | 1287 | 1644 | 1158 | 1370 | 1310 | 1.01 |
+| knucleotide | 742 | 1206 | 835 | 6004 | 2112 | 1312 | 1686 | 0.62 |
+| binarytrees | 1062 | 1313 | 1850 | 1703 | 658 | 1297 | 1084 | 0.81 |
+| revcomp | 517 | 676 | 747 | 3525 | 714 | 779 | 691 | 0.76 |
+| closures | 784 | 737 | 797 | 3138 | 918 | 798 | 711 | 1.06 |
+| optres | 777 | 749 | 1574 | 7940 | 1548 | 1755 | 1558 | 1.04 |
+| bytecode | 924 | 911 | 1501 | 4915 | 1152 | 997 | 1154 | 1.01 |
+| analytics | 684 | 872 | 3101 | 4216 | 2637 | 2330 | 2680 | 0.78 |
+| csvparse | 974 | 1158 | 1856 | 2496 | 1230 | 1639 | 1175 | 0.84 |
+| hashjoin | 1086 | 1192 | 1379 | 3525 | 1222 | 918 | 1219 | 0.91 |
 
 **`dijkstra` does not reflect general speed.** Lin's lead there comes from the compiler recognising the search for the nearest
 queue entry and replacing it with a vectorised one (§ 2.4, position of the minimum or maximum). The other languages' plain
@@ -879,25 +883,25 @@ without it.
 
 | Workload | Lin | Rust | Go | Node | Java | C# | Nim | Lin / Rust |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| pipeline | 42 | 3186 | 1775 | 10257 | 1705 | 1800 | 1276 | 0.01 |
+| pipeline | 42 | 3663 | 1824 | 10046 | 1947 | 1933 | 1271 | 0.01 |
 
 Geometric mean of each language's time divided by Lin's (above 1 means slower than Lin), from
 `benchmarks/compare/summarize.py`:
 
 | Language | 14 workloads (without `pipeline` and `dijkstra`) | 15 workloads (without `pipeline`) | 13 workloads (without `pipeline`, `dijkstra` and `parallel`) |
 |---|---:|---:|---:|
-| Rust | 1.05 | 1.18 | 1.05 |
-| Go | 1.80 | 2.04 | 1.81 |
-| Node | 4.95 | 5.14 | 4.18 |
+| Rust | 1.09 | 1.24 | 1.10 |
+| Go | 1.80 | 2.04 | 1.80 |
+| Node | 4.59 | 4.83 | 3.86 |
 | Java | 1.45 | 1.65 | 1.42 |
-| C# | 1.36 | 1.55 | 1.33 |
-| Nim | 1.52 | 1.76 | 1.46 |
+| C# | 1.38 | 1.57 | 1.36 |
+| Nim | 1.49 | 1.73 | 1.43 |
 
-Leaving out `dijkstra`, Lin is about 5% faster than Rust on the geometric mean. Lin is more than 5% faster than Rust on
-`dijkstra`, `knucleotide`, `binarytrees`, `analytics` and `hashjoin`, within 5% on `records`, `nbody`, `csvparse` and
-`closures`, and more than 5% slower on `revcomp`, `optres`, `parallel`, `recursion`, `bytecode` and `interp`. Others beat Lin on
-`interp` (Java, C#, Nim), `binarytrees` (Java), `bytecode` (Java, C#), `hashjoin` (C#, Nim), `revcomp` (Java, C#, Nim),
-`knucleotide` (Go) and `recursion` (Nim); none is ahead on the geometric mean.
+Leaving out `dijkstra`, Lin is about 9% faster than Rust on the geometric mean. Lin is more than 5% faster than Rust on
+`dijkstra`, `knucleotide`, `revcomp`, `analytics`, `binarytrees`, `csvparse`, `records` and `hashjoin`, within 5% on
+`parallel`, `nbody`, `bytecode` and `optres`, and more than 5% slower on `closures`, `recursion` and `interp`. Others beat
+Lin on `binarytrees` (Java), `hashjoin` (C#), `closures` (Nim) and `interp` (Java, C#, Nim); none is ahead on the geometric
+mean.
 
 Where the new languages are slow, only what was checked: on `optres` Rust and Lin (LLVM) emit `cmov` and a 32-bit
 `div` where gcc and the .NET JIT emit branches and a 64-bit `idiv` (narrowing the division changed nothing); on

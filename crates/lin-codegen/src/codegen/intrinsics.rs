@@ -680,6 +680,7 @@ impl<'ctx> Codegen<'ctx> {
             Intrinsic::FlatArrayIsPacked(kind) => {
                 self.flat_array_is_packed(args[0], &kind.elem_type()).into()
             }
+            Intrinsic::ArrayIsRecords => self.array_is_records(args[0]).into(),
             Intrinsic::FlatArrayGetChecked(kind) => {
                 self.tuple_scalar_get(args[0], args[1].into_int_value(), &kind.elem_type(), false)
             }
@@ -1809,6 +1810,29 @@ impl<'ctx> Codegen<'ctx> {
             Intrinsic::FromJson { target, named_defs, view } => {
                 let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let desc_ptr = self.emit_from_json_descriptor(target, named_defs);
+                let layout = if *view { None } else { self.typed_layout(target, named_defs) };
+                if let Some(layout) = layout {
+                    let typed_fn = self.get_or_declare_fn(
+                        "lin_from_json_typed",
+                        ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false),
+                    );
+                    return self.builder
+                        .call(typed_fn, &[value.into(), desc_ptr.into(), layout.into()], "from_json")
+                        .try_as_basic_value()
+                        .unwrap_basic();
+                }
+                if *view && Self::holds_record_list(target, named_defs) {
+                    if let Some(layout) = self.typed_layout(target, named_defs) {
+                        let view_fn = self.get_or_declare_fn(
+                            "lin_view_records",
+                            ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false),
+                        );
+                        return self.builder
+                            .call(view_fn, &[value.into(), desc_ptr.into(), layout.into()], "from_json")
+                            .try_as_basic_value()
+                            .unwrap_basic();
+                    }
+                }
                 let from_json_fn = self.get_or_declare_fn(
                     if *view { "lin_view_as" } else { "lin_from_json" },
                     ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false),

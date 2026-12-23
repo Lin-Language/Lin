@@ -620,7 +620,7 @@ impl Checker {
         for (id, ty) in seeded {
             // Keep only fully-determined bindings: a generic var or `Never` value would just defer
             // the hole. The `AnyVal` wildcard is concrete enough (the dynamic element representation).
-            if ty.contains_type_var()
+            if crate::compat::contains_free_type_var(&ty)
                 && !matches!(ty, Type::TypeVar(n) if n == u32::MAX)
             {
                 continue;
@@ -1054,7 +1054,8 @@ impl Checker {
                             _ => false,
                         };
                         let tuple_lit_target: Option<Type> =
-                            if matches!(arg, Expr::Array(elems, _, _) if !elems.is_empty())
+                            if super::expr::all_tails_array_literals(arg)
+                                && !matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
                                 && !super::expr::type_mentions_generic_tv(&substituted_param)
                             {
                                 match &substituted_param {

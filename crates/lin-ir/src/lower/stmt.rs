@@ -275,12 +275,13 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
             // field's type means the raw nullable struct pointer, so the box was returned and then
             // read as a record (a heap-buffer-overflow). Read it as the `o["k"]` it is, which
             // projects the box into a fresh +1 struct (or null) the binding owns — the same routing
-            // #554 added for a boxed source and #538 for a match pattern. Gated on the VALUE's type
+            // #554 added for a boxed source and #538 for a match pattern. A non-nullable sealed-record
+            // field is projected the same way, so it too is owned. Gated on the VALUE's type
             // (`dobj_ty`), not the annotation (`obj_ty`): `val { next }: { ..unsealed.. } = node`
             // destructures a sealed `Node` struct, which the borrowed `FieldGet` reads correctly.
             let boxed_record_src = matches!(dobj_ty, Type::Object { sealed: false, .. });
             for (field_name, binding_slot, field_ty) in fields {
-                if is_map || is_boxed || (boxed_record_src && is_nullable_sealed_record(field_ty)) {
+                if is_map || is_boxed || (boxed_record_src && (is_nullable_sealed_record(field_ty) || is_sealed_scalar_repr(field_ty))) {
                     let idx = TypedExpr::Index {
                         object: Box::new(TypedExpr::LocalGet {
                             slot: *obj_slot,
@@ -420,10 +421,39 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
             }
             let _ = elem_ty;
         }
-        TypedStmt::Expr(expr) => {
-            lower_expr(expr, builder, ctx);
-        }
+        TypedStmt::Expr(expr) => match discarded_union_if(expr) {
+            Some(effects) => {
+                lower_expr(&effects, builder, ctx);
+            }
+            None => {
+                lower_expr(expr, builder, ctx);
+            }
+        },
     }
+}
+
+/// An `if` whose union value is thrown away, rewritten to run its branches for their effects, so no
+/// arm boxes a value nothing reads.
+fn discarded_union_if(expr: &TypedExpr) -> Option<TypedExpr> {
+    let TypedExpr::If { cond, then_br, else_br, result_type, span } = expr else { return None };
+    if !is_union_ty(result_type) {
+        return None;
+    }
+    let effects = |branch: &TypedExpr| {
+        Box::new(TypedExpr::Block {
+            stmts: vec![TypedStmt::Expr(branch.clone())],
+            expr: Box::new(TypedExpr::NullLit(*span)),
+            ty: Type::Null,
+            span: *span,
+        })
+    };
+    Some(TypedExpr::If {
+        cond: cond.clone(),
+        then_br: effects(then_br),
+        else_br: effects(else_br),
+        result_type: Type::Null,
+        span: *span,
+    })
 }
 
 /// A top-level destructured binding is an immutable module global (like a top-level `val`), so
