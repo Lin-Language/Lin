@@ -85,6 +85,9 @@ pub struct TypedModule {
     /// function types in the signature mention the ids but not the bounds.
     #[serde(default)]
     pub record_bounds: Vec<(u32, indexmap::IndexMap<String, Type>)>,
+    /// This module's type parameters whose values are converted to `AnyVal` (`compat::note_widened`).
+    #[serde(default)]
+    pub any_widened: Vec<u32>,
 }
 
 /// A module-level binding that thread code reaches, named so the whole-program pass can find it.

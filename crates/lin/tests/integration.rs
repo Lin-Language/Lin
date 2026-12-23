@@ -379,6 +379,8 @@ mod record_params;
 mod copy_records;
 #[path = "integration_topics/static_records.rs"]
 mod static_records;
+#[path = "integration_topics/anyval_functions.rs"]
+mod anyval_functions;
 #[path = "integration_topics/arrays.rs"]
 mod arrays;
 #[path = "integration_topics/static_arrays.rs"]

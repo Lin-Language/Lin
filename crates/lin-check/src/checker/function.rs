@@ -1674,6 +1674,9 @@ impl Checker {
             // polymorphic slot). Use TypeVar so codegen boxes the concrete result — ensures a
             // consistent tagged calling convention when the closure is called through a
             // polymorphic slot.
+            if expected_ret.is_any_val() {
+                self.widen_into_any(&body_ty, span);
+            }
             expected_ret.clone()
         } else if expected_ret.is_numeric()
             && body_ty.is_numeric()
