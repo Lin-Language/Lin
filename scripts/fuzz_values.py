@@ -9,6 +9,7 @@ Python objects, which share by reference as Lin records, lists and maps do. Thre
   anyval  right and wrong shapes given to generics, conversions, orderings and library functions;
           the answer must be right, or a fault that names AnyVal
   shape   recursive unions whose members differ in size, printed, compared, decoded, walked
+  effects chains of list steps whose callbacks, given in every form, print, count and write lists
 
     scripts/fuzz_values.py --lin target/release/lin --runtime target/release/liblin_runtime.a \\
         --seed 1 --count 500 --out /tmp/fuzz
@@ -904,9 +905,764 @@ def canonical(line):
     return json.dumps(parsed, sort_keys=True)
 
 
+# ---------------------------------------------------------------- effects
+
+# A program is data (a spec), so that it can be both emitted and interpreted, and shrunk. Kinds are
+# "int", "str", "rec", ("list", K) and ("pair", A, B). Nothing is generated whose meaning the
+# specification leaves open: a list is never grown while a step walks it.
+
+EFFECT_FORMS = ["literal", "local", "global", "parameter", "field", "element", "module", "nested", "partial"]
+STATE_KINDS = ["int", "str", "rec", ("list", "int")]
+
+
+class Invalid(Exception):
+    """The spec is ill-typed, or reaches behaviour the specification does not define."""
+
+
+def kind_type(kind):
+    if isinstance(kind, str):
+        return {"int": "Int32", "str": "String", "rec": "R"}[kind]
+    if kind[0] == "list":
+        return "%s[]" % kind_type(kind[1])
+    return "[%s, %s]" % (kind_type(kind[1]), kind_type(kind[2]))
+
+
+def kind_name(kind):
+    if isinstance(kind, str):
+        return kind
+    return "_".join(kind_name(k) if i else k for i, k in enumerate(kind))
+
+
+def make(kind, n):
+    """A fresh value of a state kind made from a non-negative number."""
+    if kind == "int":
+        return n % 100
+    if kind == "str":
+        return "w%d" % (n % 7)
+    if kind == "rec":
+        return {"n": n % 100, "s": "w%d" % (n % 7)}
+    if kind == ("list", "int"):
+        return [n % 100]
+    raise Invalid
+
+
+def number(kind, v):
+    if kind == "int":
+        return v
+    if kind == "str":
+        return len(v)
+    if kind == "rec":
+        return v["n"]
+    if kind[0] == "list":
+        return len(v)
+    return number(kind[1], v[0])
+
+
+def number_helpers(kind, seen):
+    """Lin definitions of num_<kind> and, for state kinds, mk_<kind>."""
+    name = kind_name(kind)
+    if name in seen:
+        return []
+    out = []
+    if not isinstance(kind, str) and kind[0] == "pair":
+        out += number_helpers(kind[1], seen)
+    body = {"int": "v", "str": "length(v)", "rec": 'v["n"]'}.get(kind if isinstance(kind, str) else None)
+    if body is None:
+        body = "length(v)" if kind[0] == "list" else "num_%s(v[0])" % kind_name(kind[1])
+    seen.add(name)
+    out.append("val num_%s = (v: %s): Int32 => %s" % (name, kind_type(kind), body))
+    return out
+
+
+MAKERS = [
+    "val mk_int = (n: Int32): Int32 => n % 100",
+    'val mk_str = (n: Int32): String => "w${n % 7}"',
+    'val mk_rec = (n: Int32): R => { "n": n % 100, "s": "w${n % 7}" }',
+    "val mk_list_int = (n: Int32): Int32[] => [n % 100]",
+    'val mk_entry = (n: Int32): [String, Int32] => ["k${n % 3}", n]',
+]
+
+
+class World:
+    def __init__(self, state):
+        self.vars = copy.deepcopy(state)
+        self.vars["log"] = []
+        self.count = 0
+        self.module_log = []
+        self.out = []
+        self.walking = []
+
+    def walk(self, items):
+        """(index, element) pairs, each element read when it is reached."""
+        self.walking.append(items)
+        try:
+            for i in range(len(items)):
+                yield items[i]
+        finally:
+            self._done(items)
+
+    def _done(self, items):
+        for i in range(len(self.walking) - 1, -1, -1):
+            if self.walking[i] is items:
+                del self.walking[i]
+                return
+
+    def busy(self, items):
+        return any(w is items for w in self.walking)
+
+
+def apply_effect(world, effect, kind, x, kinds, target, frozen):
+    """Run one effect of a callback given `x`. `target` is the list it writes, if it writes one."""
+    op = effect[0]
+    if op == "print":
+        world.out.append("%s %s" % (effect[1], show(x)))
+    elif op == "count":
+        world.count = (world.count + number(kind, x)) % 100003
+    elif op in ("set", "push"):
+        name, k = effect[1], kinds[effect[1]]
+        items = target
+        if frozen is not None and items is frozen:
+            raise Invalid
+        if op == "set":
+            if items:
+                items[number(kind, x) % len(items)] = make(k, number(kind, x) + effect[2])
+        else:
+            if world.busy(items):
+                raise Invalid
+            if len(items) < 7:
+                items.append(make(k, number(kind, x) + effect[2]))
+    elif op == "assign":
+        n = number(kind, x)
+        world.vars[effect[1]] = [make(kinds[effect[1]], n + effect[2]), make(kinds[effect[1]], n)]
+    elif op == "field":
+        if kind != "rec":
+            raise Invalid
+        x["n"] = (x["n"] + effect[1]) % 100
+    elif op == "modlog":
+        if len(world.module_log) < 40:
+            world.module_log.append(number(kind, x))
+
+
+def effect_code(effect, kind, x, kinds, listname):
+    op = effect[0]
+    n = "num_%s(%s)" % (kind_name(kind), x)
+    if op == "print":
+        return ['print("%s ${toString(%s)}")' % (effect[1], x)]
+    if op == "count":
+        return ["c = (c + %s) %% 100003" % n]
+    if op == "set":
+        mk = "mk_%s(%s + %d)" % (kind_name(kinds[effect[1]]), n, effect[2])
+        return ["if length(%s) > 0 then %s[%s %% length(%s)] = %s" % (listname, listname, n, listname, mk)]
+    if op == "push":
+        return ["if length(%s) < 7 then push(%s, mk_%s(%s + %d))" % (
+            listname, listname, kind_name(kinds[effect[1]]), n, effect[2])]
+    if op == "assign":
+        k = kind_name(kinds[effect[1]])
+        return ["%s = [mk_%s(%s + %d), mk_%s(%s)]" % (effect[1], k, n, effect[2], k, n)]
+    if op == "field":
+        return ['%s["n"] = (%s["n"] + %d) %% 100' % (x, x, effect[1])]
+    if op == "modlog":
+        return ["if length(mlog) < 40 then push(mlog, %s)" % n]
+    raise Invalid
+
+
+def result_kind(ret, kind):
+    if ret[0] == "same":
+        return kind
+    if ret[0] == "make":
+        return ret[1]
+    if ret[0] in ("test", "never"):
+        return "bool"
+    if ret[0] == "twice":
+        return ("list", kind)
+    if ret[0] == "mod":
+        return "int"
+    if ret[0] == "word":
+        return "str"
+    if ret[0] == "entry":
+        return ("pair", "str", "int")
+    if ret[0] == "none":
+        return "null"
+    raise Invalid
+
+
+def result_type(ret, kind):
+    k = result_kind(ret, kind)
+    return {"bool": "Boolean", "null": "Null"}.get(k if isinstance(k, str) else None) or kind_type(k)
+
+
+def result_code(ret, kind, x):
+    n = "num_%s(%s)" % (kind_name(kind), x)
+    op = ret[0]
+    if op == "same":
+        return x
+    if op == "make":
+        return "mk_%s(%s + %d)" % (kind_name(ret[1]), n, ret[2])
+    if op == "test":
+        return "%s %% %d != %d" % (n, ret[1], ret[2])
+    if op == "never":
+        return "%s < 0" % n
+    if op == "twice":
+        return "[%s, %s]" % (x, x)
+    if op == "mod":
+        return "%s %% %d" % (n, ret[1])
+    if op == "word":
+        return '"k${%s %% 3}"' % n
+    if op == "entry":
+        return "mk_entry(%s)" % n
+    return "null"
+
+
+def result_value(ret, kind, x):
+    op = ret[0]
+    if op == "same":
+        return x
+    n = number(kind, x)
+    if op == "make":
+        return make(ret[1], n + ret[2])
+    if op == "test":
+        return n % ret[1] != ret[2]
+    if op == "never":
+        return n < 0
+    if op == "twice":
+        return [x, x]
+    if op == "mod":
+        return n % ret[1]
+    if op == "word":
+        return "k%d" % (n % 3)
+    if op == "entry":
+        return ["k%d" % (n % 3), n]
+    return None
+
+
+# Steps with a callback that give another list, those without one, and those that end a chain.
+CALLING = ["map", "filter", "flatMap", "sortBy"]
+PLAIN = ["take", "drop", "slice", "concat", "spread", "reverse", "zip", "chunk", "unique"]
+ENDING = ["for", "reduce", "some", "every", "find", "findIndex", "sum", "min", "max", "minBy", "maxBy", "join",
+          "indexOf", "fromEntries", "groupBy"]
+CALLBACK_STEPS = CALLING + ["for", "reduce", "some", "every", "find", "findIndex", "minBy", "maxBy", "groupBy"]
+
+
+class Effects:
+    """Emits and interprets one spec."""
+
+    def __init__(self, spec):
+        self.spec = spec
+        self.kinds = dict(spec["kinds"])
+        self.kinds["log"] = "int"
+
+    def run(self):
+        spec = self.spec
+        self.world = world = World(spec["state"])
+        self.module = []
+        self.tops = []
+        self.setup = []
+        self.body = []
+        self.helpers = set()
+        self.helper_lines = []
+        self.number = 0
+        self.scoped = spec["scope"] == "local"
+        for name, kind in self.kinds.items():
+            self.need(kind)
+        for statement in spec["statements"]:
+            self.statement(statement)
+        for name in spec["kinds"]:
+            self.body.append("print(toString(%s))" % name)
+            world.out.append(show(world.vars[name]))
+        self.body += ["print(toString(log))", "print(toString(c))"]
+        world.out += [show(world.vars["log"]), str(world.count)]
+        if self.module:
+            self.body.append("print(toString(mlog))")
+            world.out.append(show(world.module_log))
+        return self
+
+    def need(self, kind):
+        self.helper_lines += number_helpers(kind, self.helpers)
+
+    def statement(self, statement):
+        source = statement["source"]
+        if source not in self.spec["kinds"]:
+            raise Invalid
+        kind = self.kinds[source]
+        items = self.world.vars[source]
+        text = source
+        steps = statement["steps"]
+        for position, step in enumerate(steps):
+            last = position == len(steps) - 1
+            if (step["op"] in ENDING) != last and step["op"] in ENDING:
+                raise Invalid
+            code, kind, items = self.step(step, kind, items)
+            text += "." + code
+            if not last and step.get("name"):
+                self.number += 1
+                self.body.append("val v%d = %s" % (self.number, text))
+                text = "v%d" % self.number
+        if steps[-1]["op"] == "for":
+            self.body.append(text)
+        else:
+            self.number += 1
+            self.body.append("val r%d = %s" % (self.number, text))
+            if steps[-1]["op"] in ("fromEntries", "groupBy"):
+                for key in ("k0", "k1", "k2"):
+                    self.body.append('print(toString(r%d["%s"]))' % (self.number, key))
+                    self.world.out.append(show(items.get(key)))
+            else:
+                self.body.append("print(toString(r%d))" % self.number)
+                self.world.out.append(show(items))
+
+    def state_list(self, name, kind=None):
+        if name not in self.kinds or (kind is not None and self.kinds[name] != kind):
+            raise Invalid
+        return self.world.vars[name]
+
+    def step(self, step, kind, items):
+        """(code, kind, value) of applying `step` to `items`; callbacks run now."""
+        op, world = step["op"], self.world
+        self.need(kind)
+        if op in ("take", "drop"):
+            n = step["n"]
+            out = items[:n] if op == "take" else items[n:]
+            return "%s(%d)" % (op, n), kind, list(out)
+        if op == "slice":
+            return "slice(%d, %d)" % (step["a"], step["b"]), kind, items[step["a"]:step["b"]]
+        if op == "concat":
+            other = self.state_list(step["other"], kind)
+            return "concat(%s)" % step["other"], kind, items + other
+        if op == "spread":
+            other = self.state_list(step["other"], kind)
+            helper = "spread_%s" % kind_name(kind)
+            line = "val %s = (a: %s[], b: %s[]): %s[] => [...a, ...b]" % ((helper,) + (kind_type(kind),) * 3)
+            if line not in self.helper_lines:
+                self.helper_lines.append(line)
+            return "%s(%s)" % (helper, step["other"]), kind, items + other
+        if op == "reverse":
+            return "reverse()", kind, items[::-1]
+        if op == "zip":
+            other = self.state_list(step["other"])
+            pair = ("pair", kind, self.kinds[step["other"]])
+            return "zip(%s)" % step["other"], pair, [[a, b] for a, b in zip(items, other)]
+        if op == "chunk":
+            size = step["n"]
+            return "chunk(%d)" % size, ("list", kind), [items[i:i + size] for i in range(0, len(items), size)]
+        if op == "unique":
+            out = []
+            for v in items:
+                if v not in out:
+                    out.append(v)
+            return "unique()", kind, out
+        if op == "sum":
+            if kind != "int":
+                raise Invalid
+            return "sum()", "int", sum(items)
+        if op in ("min", "max"):
+            if kind != "int" or not items:
+                raise Invalid
+            return "%s()" % op, "int", (min if op == "min" else max)(items)
+        if op == "join":
+            if kind != "str":
+                raise Invalid
+            return 'join("-")', "str", "-".join(items)
+        if op == "indexOf":
+            if kind not in ("int", "str"):
+                raise Invalid
+            target = make(kind, step["n"])
+            return "indexOf(%s)" % lin(target), "int", items.index(target) if target in items else -1
+        if op == "fromEntries":
+            if kind != ("pair", "str", "int"):
+                raise Invalid
+            return "fromEntries()", "map", {k: v for k, v in items}
+        return self.calling(step, kind, items)
+
+    def calling(self, step, kind, items):
+        op, world, call = step["op"], self.world, step["call"]
+        ret = call["ret"]
+        produced = result_kind(ret, kind)
+        wanted = {"filter": "bool", "some": "bool", "every": "bool", "find": "bool", "findIndex": "bool",
+                  "sortBy": "int", "minBy": "int", "maxBy": "int", "groupBy": "str"}.get(op)
+        if wanted and produced != wanted:
+            raise Invalid
+        if op in ("map", "flatMap") and produced in ("bool", "null"):
+            raise Invalid
+        if op == "flatMap" and (isinstance(produced, str) or produced[0] != "list"):
+            raise Invalid
+        if op == "reduce" and produced != "int":
+            raise Invalid
+        if produced not in ("bool", "null"):
+            self.need(produced)
+        frozen = items if op in ("sortBy", "minBy", "maxBy") else None
+        code, invoke = self.callback(call, kind, op == "reduce", frozen)
+
+        f = invoke
+        if op == "map":
+            return "%s(%s)" % self.named(op, step, kind, ret, code), produced, [f(x) for x in world.walk(items)]
+        if op == "filter":
+            out = [x for x in world.walk(items) if f(x)]
+            return "%s(%s)" % self.named(op, step, kind, ret, code), kind, out
+        if op == "flatMap":
+            out = []
+            for x in world.walk(items):
+                out += f(x)
+            return "%s(%s)" % self.named(op, step, kind, ret, code), produced[1], out
+        if op == "for":
+            for x in world.walk(items):
+                f(x)
+            return "%s(%s)" % self.named(op, step, kind, ret, code), "null", None
+        if op in ("some", "every", "find", "findIndex"):
+            result = {"some": False, "every": True, "find": None, "findIndex": -1}[op]
+            walker = world.walk(items)
+            index = 0
+            for x in walker:
+                hit = f(x)
+                if op == "some" and hit:
+                    result = True
+                elif op == "every" and not hit:
+                    result = False
+                elif op == "find" and hit:
+                    result = x
+                elif op == "findIndex" and hit:
+                    result = index
+                else:
+                    index += 1
+                    continue
+                break
+            walker.close()
+            return "%s(%s)" % self.named(op, step, kind, ret, code), "value", result
+        if op == "reduce":
+            acc = step["init"]
+            for x in world.walk(items):
+                acc = (acc * 3 + f(x)) % 100003
+            return "reduce(%d, %s)" % (step["init"], code), "int", acc
+        if op == "sortBy":
+            keys = [f(x) for x in world.walk(items)]
+            out = [items[i] for i in sorted(range(len(keys)), key=lambda i: keys[i])]
+            return "%s(%s)" % self.named(op, step, kind, ret, code), kind, out
+        if op in ("minBy", "maxBy"):
+            if not items:
+                raise Invalid
+            best, key = None, None
+            for i, x in enumerate(world.walk(items)):
+                k = f(x)
+                if i == 0 or (k < key if op == "minBy" else k > key):
+                    best, key = x, k
+            return "%s(%s)" % self.named(op, step, kind, ret, code), "value", best
+        if op == "groupBy":
+            groups = {}
+            for x in world.walk(items):
+                groups.setdefault(f(x), []).append(x)
+            return "%s(%s)" % self.named(op, step, kind, ret, code), "map", groups
+        raise Invalid
+
+    def named(self, op, step, kind, ret, code):
+        """How the step is spelled: directly, or through a function that receives the callback."""
+        if step["call"]["form"] != "parameter":
+            return op, code
+        self.number += 1
+        name = "via%d" % self.number
+        self.tops.append("val %s = (l: %s[], f: (%s) => %s) =>\n  return l.%s(f)" % (
+            name, kind_type(kind), kind_type(kind), result_type(ret, kind), op))
+        return name, code
+
+    def callback(self, call, kind, reducing, frozen):
+        """(Lin expression for the callback, the model's function of one element)."""
+        form, effects, ret = call["form"], call["effects"], call["ret"]
+        world = self.world
+        self.number += 1
+        name = "cb%d" % self.number
+        writes = [e for e in effects if e[0] in ("set", "push")]
+        lists = sorted({e[1] for e in writes})
+        if form == "global" and self.scoped:
+            raise Invalid
+        if form in ("module", "partial") and len(lists) > 1:
+            raise Invalid
+        if form == "module":
+            if any(e[0] in ("count", "assign") for e in effects) or reducing:
+                raise Invalid
+        elif any(e[0] == "modlog" for e in effects):
+            raise Invalid
+        for e in effects:
+            if e[0] in ("set", "push"):
+                self.state_list(e[1])
+            if e[0] == "assign" and (e[1] not in self.spec["vars"]):
+                raise Invalid
+            if e[0] in ("set", "push", "assign"):
+                self.need(self.kinds[e[1]])
+
+        # A partial or imported callback takes the list it writes as an argument, bound where it is made.
+        bound = lists[0] if form in ("module", "partial") and lists else None
+        if bound is not None:
+            if bound in self.spec["vars"]:
+                raise Invalid
+            bound_items = world.vars[bound]
+
+        def invoke(x):
+            for e in effects:
+                target = None
+                if e[0] in ("set", "push"):
+                    target = bound_items if bound is not None else world.vars[e[1]]
+                apply_effect(world, e, kind, x, self.kinds, target, frozen)
+            return result_value(ret, kind, x)
+
+        def lines(x, listname):
+            out = []
+            for e in effects:
+                out += effect_code(e, kind, x, self.kinds, listname or e[1] if e[0] in ("set", "push") else None)
+            return out
+
+        returns = result_type(ret, kind)
+        parameters = "x: %s" % kind_type(kind)
+        if reducing:
+            parameters = "a: Int32, " + parameters
+        tail = result_code(ret, kind, "x")
+        if reducing:
+            tail = "(a * 3 + %s) %% 100003" % tail
+
+        def definition(extra):
+            body = lines("x", "l" if bound is not None else None) + ["return %s" % tail]
+            return "val %s = (%s%s): %s =>\n%s" % (
+                name, extra, parameters, "Int32" if reducing else returns, "\n".join("  " + l for l in body))
+
+        argument = "a, x" if reducing else "x"
+        if form == "literal":
+            body = lines("x", None) + ["return %s" % tail]
+            text = "%s =>\n%s\n" % ("(a, x)" if reducing else "x", "\n".join("    " + l for l in body))
+            return text, invoke
+        place = self.tops if form == "global" else self.setup
+        if form == "module":
+            extra = "l: %s[], " % kind_type(self.kinds[bound]) if bound is not None else ""
+            self.module.append("export " + definition(extra))
+            place = None
+        elif form == "partial":
+            extra = "l: %s[], " % kind_type(self.kinds[bound]) if bound is not None else "n: Int32, "
+            place.append(definition(extra))
+        else:
+            place.append(definition(""))
+        if form in ("module", "partial"):
+            if bound is not None:
+                self.setup.append("val p%s = %s(%s,)" % (name, name, bound))
+                return "p" + name, invoke
+            if form == "partial":
+                self.setup.append("val p%s = %s(7,)" % (name, name))
+                return "p" + name, invoke
+            return name, invoke
+        types = "(%s) => %s" % (", ".join(p.split(": ", 1)[1] for p in parameters.split(", ", 1 if reducing else 0)),
+                                "Int32" if reducing else returns)
+        if form == "field":
+            self.setup.append('val h%s: { "f": %s } = { "f": %s }' % (name, types, name))
+            return 'h%s["f"]' % name, invoke
+        if form == "element":
+            self.setup.append("val l%s: (%s)[] = [%s]" % (name, types, name))
+            return "l%s[0]" % name, invoke
+        if form == "nested":
+            return "(%s) => %s(%s)" % (argument, name, argument), invoke
+        return name, invoke
+
+    def files(self):
+        """The program's files, by name."""
+        spec = self.spec
+        record = 'type R = { "n": Int32, "s": String }'
+        state = []
+        for name, value in spec["state"].items():
+            state.append("%s %s: %s[] = %s" % ("var" if name in spec["vars"] else "val", name,
+                                               kind_type(spec["kinds"][name]), lin(value)))
+        state += ["val log: Int32[] = []", "var c = 0"]
+        helpers = MAKERS + self.helper_lines
+        parts = [EFFECT_IMPORTS, record] + helpers
+        if self.module:
+            exported = [re.match(r"export val (\w+)", line).group(1) for line in self.module]
+            parts.insert(1, 'import { %s, mlog } from "m"' % ", ".join(exported))
+        statements = self.setup + self.body
+        if self.scoped:
+            inner = "\n".join("  " + l for block in state + statements for l in block.split("\n"))
+            parts += self.tops + ["val main = (): Null =>\n%s\n  return null" % inner, "main()"]
+        else:
+            parts += state + self.tops + statements
+        files = {"a.lin": "\n".join(parts) + "\n"}
+        if self.module:
+            files["m.lin"] = "\n".join([EFFECT_IMPORTS, record] + helpers
+                                       + ["export val mlog: Int32[] = []"] + self.module) + "\n"
+        return files
+
+
+EFFECT_IMPORTS = """import { print } from "std/io"
+import { toString, join } from "std/string"
+import { map, filter, reduce, for, find, some, every, take, drop, concat, flatMap } from "std/iter"
+import { push, length, slice, reverse, zip, chunk, sum, min, max, minBy, maxBy, sortBy, unique, indexOf, findIndex, groupBy } from "std/array"
+import { fromEntries } from "std/object\""""
+
+
+def effects_spec(rng):
+    kinds, state, variables = {}, {}, []
+    for name in ("xs", "ys", "zs"):
+        kind = rng.choice(STATE_KINDS) if name != "zs" else "int"
+        if name == "ys" and rng.random() < 0.5:
+            kind = kinds["xs"]
+        kinds[name] = kind
+        state[name] = [make(kind, rng.randint(0, 60)) for _ in range(rng.randint(1, 5))]
+        if rng.random() < (0.5 if name == "xs" else 0.25):
+            variables.append(name)
+    return {"kinds": kinds, "state": state, "vars": variables,
+            "scope": rng.choice(["top", "top", "local"]), "statements": []}
+
+
+def effects_call(rng, spec, kind, op):
+    form = rng.choice(EFFECT_FORMS)
+    if form == "global" and spec["scope"] == "local":
+        form = "local"
+    modulus = rng.randint(2, 4)
+    test = ("test", modulus, rng.randrange(modulus))
+    if op in ("filter", "every"):
+        ret = test
+    elif op in ("some", "find", "findIndex"):
+        ret = test if rng.random() < 0.8 else ("never",)
+    elif op in ("sortBy", "minBy", "maxBy", "reduce"):
+        ret = ("mod", rng.randint(2, 9))
+    elif op == "groupBy":
+        ret = ("word",)
+    elif op == "for":
+        ret = ("none",)
+    elif op == "flatMap":
+        ret = ("twice",)
+    else:
+        ret = rng.choice([("same",), ("same",), ("make", rng.choice(STATE_KINDS), rng.randint(1, 9)), ("entry",)])
+    effects = []
+    listnames = list(spec["kinds"]) + ["log"]
+    one = rng.choice(listnames)
+    for _ in range(rng.choice([0, 1, 1, 1, 2, 2, 3])):
+        choice = rng.choice(["print", "count", "set", "set", "push", "push", "assign", "field", "modlog"])
+        target = one if form in ("module", "partial") else rng.choice(listnames)
+        if choice == "print":
+            effects.append(("print", "t%d" % rng.randint(0, 99)))
+        elif choice == "count" and form != "module":
+            effects.append(("count",))
+        elif choice in ("set", "push"):
+            effects.append((choice, target, rng.randint(1, 9)))
+        elif choice == "assign" and form != "module" and spec["vars"]:
+            effects.append(("assign", rng.choice(spec["vars"]), rng.randint(1, 9)))
+        elif choice == "field" and kind == "rec":
+            effects.append(("field", rng.randint(1, 9)))
+        elif choice == "modlog" and form == "module":
+            effects.append(("modlog",))
+    return {"form": form, "effects": effects, "ret": ret}
+
+
+def effects_step(rng, spec, kind, final):
+    names = list(spec["kinds"])
+    if final:
+        choices = ["for", "for", "reduce", "some", "every", "find", "findIndex", "groupBy"]
+        if kind == "int":
+            choices += ["sum", "min", "max", "indexOf", "minBy", "maxBy"]
+        else:
+            choices += ["minBy", "maxBy"]
+        if kind == "str":
+            choices += ["join", "join", "indexOf"]
+        if kind == ("pair", "str", "int"):
+            choices += ["fromEntries"] * 8
+        op = rng.choice(choices)
+    else:
+        op = rng.choice(["map", "map", "map", "filter", "filter", "flatMap", "sortBy", "take", "drop", "slice",
+                         "concat", "spread", "reverse", "zip", "chunk", "unique"])
+    step = {"op": op, "name": rng.random() < 0.3}
+    if op in ("take", "drop"):
+        step["n"] = rng.randint(0, 4)
+    elif op == "slice":
+        step["a"] = rng.randint(0, 3)
+        step["b"] = rng.randint(step["a"], 6)
+    elif op in ("concat", "spread"):
+        same = [n for n in names if spec["kinds"][n] == kind]
+        step["other"] = rng.choice(same or names)
+    elif op == "zip":
+        step["other"] = rng.choice(names)
+    elif op == "chunk":
+        step["n"] = rng.randint(1, 3)
+    elif op == "indexOf":
+        step["n"] = rng.randint(0, 9)
+    elif op == "reduce":
+        step["init"] = rng.randint(0, 9)
+    if op in CALLBACK_STEPS:
+        step["call"] = effects_call(rng, spec, kind, op)
+    return step
+
+
+def effects_case(rng):
+    spec = effects_spec(rng)
+    wanted = rng.randint(1, 3)
+    for _ in range(wanted):
+        source = rng.choice(list(spec["kinds"]))
+        steps, length_wanted = [], rng.randint(1, 4)
+        for position in range(length_wanted):
+            final = position == length_wanted - 1 and rng.random() < 0.8
+            for _ in range(60):
+                trial = dict(spec, statements=spec["statements"] + [{"source": source, "steps": steps}])
+                kind = effects_kind(trial)
+                step = effects_step(rng, spec, kind, final)
+                trial = dict(spec, statements=spec["statements"] + [{"source": source, "steps": steps + [step]}])
+                try:
+                    Effects(trial).run()
+                except Invalid:
+                    continue
+                steps.append(step)
+                break
+        if steps:
+            spec["statements"].append({"source": source, "steps": steps})
+    return effects_render(spec)
+
+
+def effects_kind(spec):
+    """The element kind the next step of the last statement receives."""
+    statement = spec["statements"][-1]
+    kind = spec["kinds"][statement["source"]]
+    for step in statement["steps"]:
+        op = step["op"]
+        if op == "map":
+            kind = result_kind(step["call"]["ret"], kind)
+        elif op == "zip":
+            kind = ("pair", kind, spec["kinds"][step["other"]])
+        elif op == "chunk":
+            kind = ("list", kind)
+    return kind
+
+
+def effects_render(spec):
+    program = Effects(spec).run()
+    files = program.files()
+    return {"spec": spec, "files": files, "code": files["a.lin"], "expect": [(program.world.out, False)]}
+
+
+def smaller_specs(spec):
+    """Specs one simplification away."""
+    def edit(change):
+        other = copy.deepcopy(spec)
+        change(other)
+        return other
+
+    for i, statement in enumerate(spec["statements"]):
+        if len(spec["statements"]) > 1:
+            yield edit(lambda s: s["statements"].pop(i))
+        for j, step in enumerate(statement["steps"]):
+            if len(statement["steps"]) > 1:
+                yield edit(lambda s: s["statements"][i]["steps"].pop(j))
+            if step.get("name"):
+                yield edit(lambda s: s["statements"][i]["steps"][j].update(name=False))
+            call = step.get("call")
+            if not call:
+                continue
+            for k in range(len(call["effects"])):
+                yield edit(lambda s: s["statements"][i]["steps"][j]["call"]["effects"].pop(k))
+            for form in ("literal", "local"):
+                if call["form"] != form and (form == "literal" or call["form"] != "literal"):
+                    yield edit(lambda s: s["statements"][i]["steps"][j]["call"].update(form=form))
+    if spec["scope"] == "local":
+        yield edit(lambda s: s.update(scope="top"))
+    for name, value in spec["state"].items():
+        if len(value) > 1:
+            yield edit(lambda s: s["state"][name].pop())
+    for name in spec["vars"]:
+        yield edit(lambda s: s["vars"].remove(name))
+
+
 # ---------------------------------------------------------------- running
 
-FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case}
+FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case}
 
 
 def render(case, keep):
@@ -956,13 +1712,14 @@ class Runner:
         elif args.runtime:
             self.env["LIN_RUNTIME_LIB"] = args.runtime
 
-    def check(self, text, expect, tag, as_json=False):
+    def check(self, text, expect, tag, as_json=False, files=None):
         work = os.path.join(self.args.out, "work", tag)
         os.makedirs(work, exist_ok=True)
         try:
             src, out = os.path.join(work, "a.lin"), os.path.join(work, "a.bin")
-            with open(src, "w") as f:
-                f.write(text)
+            for name, content in (files or {"a.lin": text}).items():
+                with open(os.path.join(work, name), "w") as f:
+                    f.write(content)
             for name, extra in [("opt", {})] + ([] if self.args.asan else [("noopt", {"LIN_NO_OPT": "1"})]):
                 try:
                     build = subprocess.run([self.args.lin, "build", src, "-o", out], env=dict(self.env, **extra),
@@ -1032,10 +1789,11 @@ def main():
         except (KeyError, IndexError):
             return index, family, "skip", "", ""
         as_json = case.get("json", False)
-        kind, detail = runner.check(text, expect, str(index), as_json)
-        if ref and kind not in ("ok", "rejected") and ref.check(text, expect, "ref-%d" % index, as_json)[0] == "ok":
+        files = case.get("files")
+        kind, detail = runner.check(text, expect, str(index), as_json, files)
+        if ref and kind not in ("ok", "rejected") and ref.check(text, expect, "ref-%d" % index, as_json, files)[0] == "ok":
             kind += "+ref-ok"
-        return index, family, kind, detail, text
+        return index, family, kind, detail, files["m.lin"] + "//// a.lin\n" + text if files and "m.lin" in files else text
 
     counts, failures = {}, []
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
@@ -1056,6 +1814,8 @@ def main():
     def shrink(failure):
         index, family, kind = failure
         case = FAMILIES[family](random.Random("%d:%s:%d" % (args.seed, family, index)))
+        if "spec" in case:
+            return shrink_spec(index, case, kind.split("+")[0])
         if "code" in case:
             return
         keep = list(range(len(case["ops"])))
@@ -1071,6 +1831,26 @@ def main():
             position -= 1
         with open(os.path.join(args.out, "%d.small.lin" % index), "w") as f:
             f.write(render(case, keep)[0])
+
+    def shrink_spec(index, case, kind):
+        smaller = True
+        while smaller:
+            smaller = False
+            for spec in smaller_specs(case["spec"]):
+                try:
+                    candidate = effects_render(spec)
+                except Invalid:
+                    continue
+                if runner.check(candidate["code"], candidate["expect"], "shrink-%d" % index,
+                                files=candidate["files"])[0] == kind:
+                    case, smaller = candidate, True
+                    break
+        for name, content in case["files"].items():
+            out = "%d.small.lin" % index if name == "a.lin" else "%d.small.%s" % (index, name)
+            with open(os.path.join(args.out, out), "w") as f:
+                f.write(content)
+        with open(os.path.join(args.out, "%d.small.expected" % index), "w") as f:
+            f.write("\n".join(case["expect"][0][0]) + "\n")
 
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         list(pool.map(shrink, failures[:args.shrink]))
