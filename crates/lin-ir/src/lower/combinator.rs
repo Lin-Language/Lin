@@ -4187,25 +4187,21 @@ pub(crate) fn apply_fuse_stages_reduce(
 pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let json = Type::TypeVar(u32::MAX);
 
-    // FUSED CHAIN (path-6 6a): when the reducer's receiver is a map/filter chain of inlinable lambdas
-    // and the accumulator is a concrete scalar, fold the transformer stages INTO the reduce loop.
-    // Only fires with at least one fusible stage; else falls through to the single-combinator paths.
-    if is_inline_scalar(result_type) {
-        if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[2], builder, ctx) {
-            let terminal = terminal_effects(&args[2], &[&args[1]], builder, ctx);
-            let (base, stages) = extract_fuse_chain(&args[0], &terminal, builder, ctx);
-            if !stages.is_empty() {
-                let lam_params = lam_params.to_vec();
-                let lam_body = lam_body.clone();
-                let init_ty = args[1].ty();
-                // WAVE D: a flatMap-bearing chain can't use the acc-PHI loop (a loop nest has no single
-                // back-edge for the phi) — carry the accumulator in a heap cell through the CPS engine.
-                if chain_has_flatmap(&stages) {
-                    return lower_fused_reduce_flatmap(
-                        base, &stages, &lam_params, &lam_body, &args[1], &init_ty, result_type, builder, ctx);
-                }
-                return lower_fused_reduce(base, &stages, &lam_params, &lam_body, &args[1], &init_ty, result_type, builder, ctx);
+    // FUSED CHAIN: the stages of an inlinable map/filter/flatMap chain run inside the reduce loop.
+    if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[2], builder, ctx) {
+        let terminal = terminal_effects(&args[2], &[&args[1]], builder, ctx);
+        let (base, stages) = extract_fuse_chain(&args[0], &terminal, builder, ctx);
+        // A flatMap loop nest has no single back-edge for an accumulator phi, and the cell it uses
+        // instead holds scalars only.
+        if !stages.is_empty() && (is_inline_scalar(result_type) || !chain_has_flatmap(&stages)) {
+            let lam_params = lam_params.to_vec();
+            let lam_body = lam_body.clone();
+            let init_ty = args[1].ty();
+            if chain_has_flatmap(&stages) {
+                return lower_fused_reduce_flatmap(
+                    base, &stages, &lam_params, &lam_body, &args[1], &init_ty, result_type, builder, ctx);
             }
+            return lower_fused_reduce(base, &stages, &lam_params, &lam_body, &args[1], &init_ty, result_type, builder, ctx);
         }
     }
 
