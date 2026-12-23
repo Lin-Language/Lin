@@ -195,6 +195,43 @@ impl Checker {
         shared
     }
 
+    /// An object literal handed to an inline record parameter is built packed when it puts an
+    /// existing record in a record field, that field at the record's own type, so the literal holds
+    /// the very record (#1108). Works on the checked literal: nothing is inferred again. Returns
+    /// whether the literal holds such a record.
+    fn keep_record_layouts(&self, typed: &mut TypedExpr, declared: &Type) -> bool {
+        let TypedExpr::MakeObject { fields, spreads, computed_fields, ty, .. } = typed else { return false };
+        let (Type::Object { fields: wanted, .. }, Type::Object { fields: built, .. }) = (declared, &*ty) else { return false };
+        if !spreads.is_empty() || !computed_fields.is_empty() {
+            return false;
+        }
+        let mut out = built.clone();
+        let mut holds_record = false;
+        for (key, value) in fields.iter_mut() {
+            let Some(want) = wanted.get(key) else { continue };
+            let want = self.expand_named_aliases(want);
+            // A field typed by a type parameter takes whatever record it is given.
+            let generic = matches!(want, Type::TypeVar(id) if id != u32::MAX);
+            if !generic && !matches!(want, Type::Object { .. }) {
+                continue;
+            }
+            let keeps = if matches!(value, TypedExpr::MakeObject { .. }) {
+                !generic && self.keep_record_layouts(value, &want)
+            } else {
+                let own = self.expand_named_aliases(&value.ty());
+                matches!(own, Type::Object { sealed: true, .. }) && (generic || self.arg_compatible(&own, &want))
+            };
+            if keeps {
+                holds_record = true;
+                out.insert(key.clone(), value.ty());
+            }
+        }
+        if holds_record {
+            *ty = Type::object_sealing(out);
+        }
+        holds_record
+    }
+
     /// Replace every `Type::Named(n)` whose alias resolves to a structural type with that resolved
     /// type, recursing into containers. Repairs a forward-declared function's return type that
     /// still carries an unresolved `Named` placeholder (mutual-recursion forward declaration). A
@@ -785,6 +822,15 @@ impl Checker {
         let expected_result = self.expected_call_result.clone();
         let first = self.infer_call_as_typed(func, args, partial, span);
         let Err(error) = first else { return first };
+        let mut slots: Vec<usize> = proven.iter().map(|p| p.2).collect();
+        if let Some((at, message, narrowed)) = &self.failed_narrowed_retry {
+            if *at == error.span && *message == error.message {
+                if slots.iter().all(|slot| narrowed.contains(slot)) {
+                    return Err(error);
+                }
+                slots.extend(narrowed);
+            }
+        }
         self.restore_checker_state(snapshot);
         let snapshot = self.checker_state_snapshot();
         self.env.push_scope();
@@ -796,6 +842,7 @@ impl Checker {
         self.env.pop_scope();
         narrowed.or_else(|_| {
             self.restore_checker_state(snapshot);
+            self.failed_narrowed_retry = Some((error.span, error.message.clone(), slots));
             Err(error)
         })
     }
@@ -1135,7 +1182,7 @@ impl Checker {
                             }
                             _ => None,
                         };
-                        let typed = if let Some(map_ty) = existing_records_map {
+                        let mut typed = if let Some(map_ty) = existing_records_map {
                             self.check_expr(arg, &map_ty)?
                         } else if let Some((elems, span, declared)) = existing_records_literal {
                             self.infer_array_with(elems, span, Some(&declared))?
@@ -1233,11 +1280,15 @@ impl Checker {
                         } else {
                             self.infer_expr(arg)?
                         };
-                        let typed = if substituted_param.is_any_val() {
+                        let mut typed = if substituted_param.is_any_val() {
                             Self::loosen_dynamic_literal(typed)
                         } else {
                             typed
                         };
+                        let generic_record = matches!(param_ty, Type::Object { sealed: false, .. }) && param_ty.contains_type_var();
+                        if let Some(declared) = hidden_declared.as_ref().or(generic_record.then_some(param_ty)) {
+                            self.keep_record_layouts(&mut typed, declared);
+                        }
                         // DEFER substitution collection for a bare integer-literal argument whose
                         // parameter is a bare TypeVar (`item: T`). A suffixless literal infers as the
                         // Int32 default (spec §21), which would CLOBBER a binding the same TypeVar
@@ -2461,7 +2512,7 @@ impl Checker {
             if !matches!(arg, Some(t) if t.is_any_val()) {
                 continue;
             }
-            let fits: Vec<&(usize, Type)> = candidates
+            let mut fits: Vec<&(usize, Type)> = candidates
                 .iter()
                 .filter(|(_, ty)| {
                     let Type::Function { params, required, .. } = ty else { return false };
@@ -2475,6 +2526,14 @@ impl Checker {
                     })
                 })
                 .collect();
+            // Dynamic data is never a live stream: a `Stream` overload beside one that takes data
+            // is not a choice an `AnyVal` argument has to make.
+            let takes_stream = |t: &Type| matches!(t, Type::Function { params, .. }
+                if matches!(params.get(i), Some(Type::Stream(_))));
+            if fits.iter().any(|(_, t)| !takes_stream(t)) {
+                fits.retain(|(_, t)| !takes_stream(t));
+                applicable.retain(|(_, t)| !takes_stream(t));
+            }
             let params_at: Vec<&Type> = fits
                 .iter()
                 .filter_map(|(_, t)| match t {

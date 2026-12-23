@@ -126,7 +126,7 @@ arr[99]       // runtime error (out of bounds)
 
 ## `if` expression
 
-Every `if` requires an `else`. Two layout forms:
+An `if` without an `else` is `Null` when the condition is false, so `if c then 1` is `Int32 | Null`. Two layout forms:
 
 ```lin
 // Inline

@@ -803,7 +803,8 @@ pub(crate) fn iter_elem_type(iterable_ty: &Type) -> Type {
 /// by an actual lazy pipeline. The eager pure-Lin / `lin_map` bodies are bypassed entirely for a
 /// stream receiver.
 pub(crate) fn stream_combinator_intrinsic_name(sym: &str, args: &[TypedExpr]) -> Option<&'static str> {
-    let export = sym.strip_prefix("std_iter_")?;
+    // An overloaded export (`while`) carries its overload suffix after `$`.
+    let export = sym.strip_prefix("std_iter_")?.split('$').next()?;
     // The receiver must be DEFINITELY a stream — not a mixed `Array | Iterator | Stream` union
     // (which would mean the eager array body must still run). A bare `Stream(_)` is the only shape
     // that reaches a concrete call site here (the checker resolves the receiver before lowering).

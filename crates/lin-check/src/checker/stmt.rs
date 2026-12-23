@@ -258,7 +258,9 @@ impl Checker {
                                 lin_parse::ast::Pattern::Ident(n, _) => Some(n.clone()),
                                 _ => None,
                             }).unwrap_or_default();
-                            let field_ty = if let Type::Object { fields: ref obj_fields, .. } = ty {
+                            // An inline record parameter is typed by the record it declares, as `o["k"]` reads it.
+                            let declared = crate::compat::record_bound_of(&ty);
+                            let field_ty = if let Type::Object { fields: ref obj_fields, .. } = declared.as_ref().unwrap_or(&ty) {
                                 obj_fields.get(&key).cloned().unwrap_or(Type::Null)
                             } else if let Some(t) = self.string_map_field_ty(&ty) {
                                 t
@@ -722,7 +724,18 @@ impl Checker {
                     .get(&(module_path.clone(), export_name.clone()))
                 {
                     Some(members) if members.len() > 1 => {
-                        members.iter().map(|(t, sym)| (Some(t.clone()), sym.clone())).collect()
+                        // The `Stream` overload of a stream-only redirected export is out of a
+                        // mock's reach: a Stream call of a mocked one is rejected at module end.
+                        let stream_only = module_path == "std/iter"
+                            && lin_common::inline_lowered::STD_ITER_STREAM_ONLY.contains(&export_name.as_str());
+                        members
+                            .iter()
+                            .filter(|(t, _)| {
+                                !(stream_only
+                                    && matches!(t, Type::Function { params, .. } if matches!(params.first(), Some(Type::Stream(_)))))
+                            })
+                            .map(|(t, sym)| (Some(t.clone()), sym.clone()))
+                            .collect()
                     }
                     _ => vec![(
                         self.import_types.get(&(module_path.clone(), export_name.clone())).cloned(),
