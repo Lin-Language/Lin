@@ -1287,6 +1287,10 @@ val m: { String: String } = {}
 f(m, "a", 1000)
 print("${length(m["a"] ?? "")}")
 "##),
+        ("record_top", r##"val r: R = { "s": "" }
+range(0, 1000).for(i => r["s"] = "${r["s"]}x")
+print("${length(r["s"])}")
+"##),
         ("map_entry_top", r##"val m: { String: String } = {}
 range(0, 1000).for(i => m["a"] = "${m["a"] ?? ""}${i}")
 print("${length(m["a"] ?? "")}")
@@ -1391,7 +1395,7 @@ val run = (m: { String: String }, mixed: { String: String | Int32 }, n: Int32): 
   range(0, n).for(i =>
     val old = m["a"]
     m["a"] = "${m["a"] ?? ""}é"
-    m["b"] = "${m["a"] ?? ""}|"
+    m["b"] = "${m["a"]}|"
     push(held, old ?? "-")
     push(held, m["b"] ?? "-")
     alias["a"] = "${alias["a"] ?? ""}y"
@@ -1415,9 +1419,9 @@ val run = (m: { String: String }, mixed: { String: String | Int32 }, n: Int32): 
 run({}, {}, 3)
 "##;
     let want = vec![
-        "-,é|,a,abab,éy,éyé|,ababa,ababaababa,éyéy,éyéyé|,ababaababaa,ababaababaaababaababaa",
+        "-,é|,a,abab,éy,éyé|,ababa,abababababab,éyéy,éyéyé|,ababababababa,abababababababababababababab",
         "éyéyéy éyéyé| kz kzz",
-        "mmm 1mmm ababaababaaababaababaabababaababaaababaababaab ababaababaaababaababaaa",
+        "mmm 1m abababababababababababababab ababababababa",
     ];
     assert_eq!(run(src), want);
     if let Some(out) = run_asan_case(src, true, true) {

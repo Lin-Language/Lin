@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use inkwell::values::{BasicValueEnum, PointerValue};
+use inkwell::values::{BasicValueEnum, GlobalValue, PointerValue};
 use inkwell::AddressSpace;
 use lin_check::types::Type;
 use lin_ir::ir as lir;
@@ -18,16 +18,24 @@ use lin_ir::liveness::{instr_use_def, terminator_uses, Liveness};
 use super::builder_ext::BuilderExt;
 use super::Codegen;
 
+/// A record or map that holds the variable: a temp, or a top-level one read again for the store.
+#[derive(Clone, Copy)]
+pub(crate) enum Holder {
+    Temp(lir::Temp),
+    /// `temp` is the later read, which carries the type and representation.
+    Global { slot: usize, temp: lir::Temp },
+}
+
 /// The variable the build's result overwrites.
 pub(crate) enum Slot {
     Cell(lir::Temp),
     Global(usize),
-    Field { object: lir::Temp, field: String },
+    Field { object: Holder, field: String },
     /// A `String | Null` or wider variable, which holds a box around the string.
     BoxCell(lir::Temp),
     BoxGlobal(usize),
     /// The value of a map under a string key.
-    MapEntry { map: lir::Temp, key: lir::Temp },
+    MapEntry { map: Holder, key: lir::Temp },
     /// A parameter of a self-tail-calling function, by position among the user parameters.
     TailParam(usize),
 }
@@ -134,6 +142,8 @@ fn follow<'a>(
     joins: &mut HashSet<lir::Temp>,
 ) -> (u32, Option<Slot>) {
     let mut releases = 0u32;
+    let mut reread = HashMap::new();
+    let holder = |reread: &HashMap<lir::Temp, usize>, t: lir::Temp| reread.get(&t).map_or(Holder::Temp(t), |s| Holder::Global { slot: *s, temp: t });
     let mut visited = HashSet::from([block.id]);
     loop {
         while let Some(next) = block.instructions.get(at) {
@@ -154,12 +164,16 @@ fn follow<'a>(
                     None
                 }
                 Instruction::DebugDeclare { .. } => None,
+                Instruction::GlobalValGet { dst, slot, .. } => {
+                    reread.insert(*dst, *slot);
+                    None
+                }
                 Instruction::CellSet { cell, value, ty: Type::Str } if *value == result => Some(Slot::Cell(*cell)),
                 Instruction::GlobalValSet { slot, value, ty: Type::Str, immutable: false } if *value == result => {
                     Some(Slot::Global(*slot))
                 }
                 Instruction::FieldSet { object, field, value, val_ty: Type::Str, .. } if *value == result => {
-                    Some(Slot::Field { object: *object, field: field.clone() })
+                    Some(Slot::Field { object: holder(&reread, *object), field: field.clone() })
                 }
                 Instruction::CellSet { cell, value, ty } if *value == result && holds_str(ty) => Some(Slot::BoxCell(*cell)),
                 Instruction::GlobalValSet { slot, value, ty, immutable: false } if *value == result && holds_str(ty) => {
@@ -168,7 +182,7 @@ fn follow<'a>(
                 Instruction::IndexSet { object, key, value, obj_ty: Type::Map { .. }, key_ty: Type::Str | Type::StrLit(_), .. }
                     if *value == result =>
                 {
-                    Some(Slot::MapEntry { map: *object, key: *key })
+                    Some(Slot::MapEntry { map: holder(&reread, *object), key: *key })
                 }
                 // A tail call's other arguments are computed between the build and the call.
                 _ => break,
@@ -280,6 +294,25 @@ pub(crate) fn plans(func: &lir::LinFunction, scalar_parts: &HashMap<lir::Temp, l
 }
 
 impl<'ctx> Codegen<'ctx> {
+    /// The record or map `holder` names. A top-level one is read here because the temp the store uses
+    /// is only loaded after the build.
+    pub(crate) fn holder_value(
+        &mut self,
+        holder: Holder,
+        temps: &HashMap<lir::Temp, BasicValueEnum<'ctx>>,
+        globals: &mut HashMap<usize, GlobalValue<'ctx>>,
+    ) -> Option<(PointerValue<'ctx>, lir::Temp)> {
+        match holder {
+            Holder::Temp(t) => temps.get(&t).filter(|v| v.is_pointer_value()).map(|v| (v.into_pointer_value(), t)),
+            Holder::Global { slot, temp } => {
+                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                let debug = self.debug;
+                let glob = *globals.entry(slot).or_insert_with(|| Self::add_module_global(&self.module, ptr_ty.into(), slot, false, debug));
+                Some((self.builder.load(ptr_ty, glob.as_pointer_value(), "append_holder").into_pointer_value(), temp))
+            }
+        }
+    }
+
     /// The address of the string held by a box or map entry, found at run time by `finder`, with the
     /// count to expect there: zero, so that nothing is appended, when no string is held.
     pub(crate) fn found_string_slot(

@@ -3327,9 +3327,12 @@ impl<'ctx> Codegen<'ctx> {
                                         let boxed = self.builder.load(ptr_ty, glob.as_pointer_value(), "append_box").into_pointer_value();
                                         Some(self.found_string_slot("lin_tagged_string_slot", &[boxed.into()], with_slot))
                                     }
-                                    Some(string_append::Slot::MapEntry { map, key }) => pointer(map).zip(pointer(key)).map(|(map, key)| {
-                                        self.found_string_slot("lin_map_string_slot", &[map.into(), key.into()], with_slot)
-                                    }),
+                                    Some(string_append::Slot::MapEntry { map, key }) => {
+                                        let held = self.holder_value(*map, &temp_map, &mut ir_global_vals);
+                                        held.zip(pointer(key)).map(|((map, _), key)| {
+                                            self.found_string_slot("lin_map_string_slot", &[map.into(), key.into()], with_slot)
+                                        })
+                                    }
                                     Some(string_append::Slot::Global(slot)) => {
                                         let debug = self.debug;
                                         let glob = *ir_global_vals.entry(*slot).or_insert_with(|| {
@@ -3337,10 +3340,13 @@ impl<'ctx> Codegen<'ctx> {
                                         });
                                         Some((glob.as_pointer_value(), with_slot))
                                     }
-                                    Some(string_append::Slot::Field { object, field }) => pointer(object).and_then(|base| {
-                                        let ty = func.temp_types.get(object)?;
-                                        self.string_field_ptr(base, field, ty, &func.repr_of(*object)).map(|p| (p, with_slot))
-                                    }),
+                                    Some(string_append::Slot::Field { object, field }) => {
+                                        let held = self.holder_value(*object, &temp_map, &mut ir_global_vals);
+                                        held.and_then(|(base, at)| {
+                                            let ty = func.temp_types.get(&at)?;
+                                            self.string_field_ptr(base, field, ty, &func.repr_of(at)).map(|p| (p, with_slot))
+                                        })
+                                    }
                                     // The parameter's slot holds a reference of its own only once a tail call gave it one.
                                     Some(string_append::Slot::TailParam(i)) => {
                                         let i = *i + tco_env_offset;
