@@ -1559,6 +1559,7 @@ print(toString(made.reduce(0, (acc, d) => acc + d)))
     assert_eq!(out[9], "0");
     if let Some(asan) = run_asan_case(src, true, true) {
         assert_eq!(asan, out);
+    }
 }
 
 const TYPED_TO_STRING: &str = r#"
