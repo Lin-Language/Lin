@@ -1972,6 +1972,7 @@ impl Checker {
         }
         let is_mutable = info.mutable;
         let def_span = info.def_span;
+        self.note_use(slot, span);
         // Record as a capture in every enclosing function where the variable was defined
         // in a strictly outer scope. This handles multi-level captures: when an inner
         // closure (depth N) captures a variable from depth D < N, ALL intermediate
