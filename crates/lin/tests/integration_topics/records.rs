@@ -12245,3 +12245,101 @@ print(loop(3))
         assert_eq!(out, want);
     }
 }
+
+#[test]
+fn test_readers_of_a_generic_wrapper_holding_a_record() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { keys, values, entries } from "std/object"
+import { for, map } from "std/iter"
+import { push } from "std/array"
+import { async, await } from "std/async"
+type P = { "x": Int32, "name": String }
+type N = { "x": Int32 }
+val wrap = <T>(x: T): { "v": T } => { "v": x }
+val get = <T>(w: { "v": T }): T => w["v"]
+val narrow = (w: { "v": N }): Null =>
+  val n = w["v"]
+  print(n)
+  n["x"] = n["x"] + 1
+val open = (w: AnyVal): Null =>
+  print(w)
+  if w has { "v" } then print(w["v"])
+val g = (): Null =>
+  val a: P = { "x": 1, "name": "p" }
+  val w = wrap(a)
+  narrow(w)
+  open(w)
+  print(get(w))
+  print(w == { "v": a })
+  print(toString(w))
+  print(w.keys())
+  print(w.values())
+  print(w.entries())
+  match w
+    has { "v": { "x": x } } => print(x)
+    else => print("no")
+  val ww = wrap(wrap(a))
+  ww["v"]["v"]["x"] = 50
+  print(a)
+  print(ww)
+  val l: { "v": P }[] = []
+  l.push(w)
+  l[0]["v"]["x"] = 60
+  print(a)
+  val j: AnyVal = w
+  if j has { "v": { "name": "p" } } then print("has")
+  print(await(async(() => wrap(a))))
+  var acc = wrap(a)
+  for([1, 2, 3], i => acc = wrap({ "x": i, "name": "i" }))
+  print(acc)
+  val v2: P = w["v"]
+  v2["name"] = "q"
+  print(a)
+  val r = { "v": a }
+  print(r)
+  a["x"] = 8
+  print(r)
+g()
+val top: P = { "x": 1, "name": "t" }
+val tw = wrap(top)
+top["x"] = 3
+print(tw)
+val nul = (a: P | Null): Null =>
+  val w = wrap(a)
+  if a != null then a["x"] = 2
+  print(w)
+nul({ "x": 1, "name": "n" })
+nul(null)
+"##;
+    let want = [
+        r#"{"x": 1}"#,
+        r#"{"v": {"x": 1, "name": "p"}}"#,
+        r#"{"x": 1, "name": "p"}"#,
+        r#"{"x": 1, "name": "p"}"#,
+        r#"true"#,
+        r#"{"v": {"x": 1, "name": "p"}}"#,
+        r#"["v"]"#,
+        r#"[{"x": 1, "name": "p"}]"#,
+        r#"[["v", {"x": 1, "name": "p"}]]"#,
+        r#"1"#,
+        r#"{"x": 50, "name": "p"}"#,
+        r#"{"v": {"v": {"x": 50, "name": "p"}}}"#,
+        r#"{"x": 60, "name": "p"}"#,
+        r#"has"#,
+        r#"{"v": {"x": 60, "name": "p"}}"#,
+        r#"{"v": {"x": 3, "name": "i"}}"#,
+        r#"{"x": 60, "name": "q"}"#,
+        r#"{"v": {"x": 60, "name": "q"}}"#,
+        r#"{"v": {"x": 8, "name": "q"}}"#,
+        r#"{"v": {"x": 3, "name": "t"}}"#,
+        r#"{"v": {"x": 2, "name": "n"}}"#,
+        r#"{"v": null}"#,
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}

@@ -143,20 +143,8 @@ const KINDS: &[Kind] = &[
 ];
 
 /// (type, crossing) pairs that break and are therefore not generated unless `LIN_FUZZ_KNOWN_CRASHES=1`.
-/// The base crossings have no known crash (stage 7 step 2 closed #289 and #291). Every entry below is
-/// for a crossing in `EXTRA_CROSSINGS`, which is itself only generated with `LIN_FUZZ_EXTRA=1`:
-/// `wrap` (generic record `{ "v": T }`) copies instead of aliasing packed records (#372) and frees an
-/// invalid pointer for nullable ones (#371).
-const KNOWN_CRASHES: &[(&str, &str)] = &[
-    ("P", "wrap"),
-    ("N", "wrap"),
-    ("W", "wrap"),
-    ("{ \"x\": Int32, \"name\": String }", "wrap"),
-    ("{ \"x\": Int32, \"in\": { \"y\": Int32, \"s\": String | Null } }", "wrap"),
-    ("P | Null", "wrap"),
-    ("W | Null", "wrap"),
-    ("{ \"x\": Int32, \"name\": String } | Null", "wrap"),
-];
+/// The base crossings have no known crash (stage 7 step 2 closed #289 and #291).
+const KNOWN_CRASHES: &[(&str, &str)] = &[];
 
 const CROSSINGS: &[&str] = &[
     "id", "gid", "closure", "arr", "map", "rec", "var", "capvar", "if", "tail", "mapiter", "filter", "reduce",

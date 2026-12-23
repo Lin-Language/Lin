@@ -384,9 +384,8 @@ captured by closures is one shared mutable cell.
 - **Widening copies.** Passing a record where a record type with a different field set is expected copies it into
   that shape, so later writes to either are not shared. Where the shapes agree the record is shared, also inside
   a converted recursive structure (a copied list head can share its unchanged tail), and cycles are preserved.
-  Storing a record into an anonymous generic wrapper (`<T>(x: T): { "v": T }`) copies it too; use a concrete
-  wrapper type to share. (Resealing `{ "v": T }` after substitution was tried and crashed; if sharing is wanted
-  later, a provenance bit on the generic callee is the smallest sound change.) Converting a recursive record
+  Storing a record into an anonymous generic wrapper (`<T>(x: T): { "v": T }`) shares it, as any other record
+  field does. Converting a recursive record
   along a non-tail field can exhaust the stack on very deep trees.
 - **Inline parameters share only what is type-safe.** A call shares the caller's record with an anonymous
   record parameter only if the function never writes a field, element or nested record whose declared type differs
