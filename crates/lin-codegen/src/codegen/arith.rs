@@ -151,6 +151,55 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(ok_bb);
     }
 
+    /// `startsWith` (`endsWith` with `at_end`) as a length test and a `memcmp` of the affix's bytes.
+    /// Once the std wrapper is inlined into a caller passing a literal, LLVM knows the length and
+    /// expands the compare into integer loads.
+    pub(crate) fn emit_string_affix_test(
+        &mut self,
+        s: inkwell::values::PointerValue<'ctx>,
+        affix: inkwell::values::PointerValue<'ctx>,
+        at_end: bool,
+    ) -> inkwell::values::IntValue<'ctx> {
+        use inkwell::IntPredicate::{EQ, ULE};
+        let ctx = self.context;
+        let (bool_ty, i8_ty, i32_ty, i64_ty) = (ctx.bool_type(), ctx.i8_type(), ctx.i32_type(), ctx.i64_type());
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let entry_bb = self.builder.get_insert_block().unwrap();
+        let bytes_bb = ctx.append_basic_block(llvm_fn, "affix_bytes");
+        let done_bb = ctx.append_basic_block(llvm_fn, "affix_done");
+        let offset = |this: &Self, p, at| unsafe { this.builder.gep(i8_ty, p, &[at], "affix_p") };
+
+        let len = self.builder.load(i32_ty, offset(self, s, i64_ty.const_int(4, false)), "affix_slen").into_int_value();
+        let n = self.builder.load(i32_ty, offset(self, affix, i64_ty.const_int(4, false)), "affix_len").into_int_value();
+        let fits = self.builder.int_compare(ULE, n, len, "affix_fits");
+        self.builder.conditional_branch(fits, bytes_bb, done_bb);
+
+        self.builder.position_at_end(bytes_bb);
+        let mut data = offset(self, s, i64_ty.const_int(16, false));
+        if at_end {
+            let skip = self.builder.int_sub(len, n, "affix_skip");
+            let skip = self.builder.int_z_extend(skip, i64_ty, "affix_skip64");
+            data = offset(self, data, skip);
+        }
+        let affix_data = offset(self, affix, i64_ty.const_int(16, false));
+        let ptr_ty = s.get_type();
+        let memcmp = self.get_or_declare_fn("memcmp", i32_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i64_ty.into()], false));
+        let n64 = self.builder.int_z_extend(n, i64_ty, "affix_len64");
+        let order = self.builder
+            .call(memcmp, &[data.into(), affix_data.into(), n64.into()], "affix_memcmp")
+            .try_as_basic_value()
+            .unwrap_basic()
+            .into_int_value();
+        let same = self.builder.int_compare(EQ, order, i32_ty.const_zero(), "affix_same");
+        let bytes_end_bb = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(done_bb);
+
+        self.builder.position_at_end(done_bb);
+        let phi = self.builder.phi(bool_ty, "affix_res");
+        phi.add_incoming(&[(&bool_ty.const_zero(), entry_bb), (&same, bytes_end_bb)]);
+        phi.as_basic_value().into_int_value()
+    }
+
     /// Inline `lin_string_eq(p, lit)` for a constant literal: pointer identity, null, length, then a
     /// constant-width byte compare (one or two integer loads up to 16 bytes, `memcmp` beyond).
     /// `p` may be null (a null never equals a string), exactly as in `lin_string_eq`.

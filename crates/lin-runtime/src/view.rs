@@ -13,9 +13,10 @@ use crate::decode::{number_tag, unwrap_node, Desc, KIND_ARRAY, KIND_FIXED, KIND_
 use crate::map::LinMap;
 use crate::string::LinString;
 use crate::tagged::*;
+use std::sync::atomic::{AtomicU32, Ordering};
 use crate::typed_decode::{
     key_bytes, layout_children, member_accepts, Child, Layout, LIST, MAP, NUMBER_LIST, OPEN_RECORD, RECORD,
-    RECORD_LIST, TUPLE, UNION,
+    RECORD_LIST, SUM, TUPLE, UNION,
 };
 
 const MAX_DEPTH: u32 = 256;
@@ -198,7 +199,7 @@ unsafe fn view_map<N>(
     Some(alloc_tagged(TAG_MAP, out as u64))
 }
 
-unsafe fn copy_map(map: *mut LinMap) -> *mut LinMap {
+pub(crate) unsafe fn copy_map(map: *mut LinMap) -> *mut LinMap {
     let key_kind = (*map).key_kind
         | if (*map).key_unsigned != 0 { crate::map::KEY_FLAG_UNSIGNED } else { 0 };
     let out = crate::map::lin_map_alloc((*map).len, key_kind);
@@ -220,6 +221,7 @@ pub(crate) unsafe fn view_layout(value: *const TaggedVal, layout: *const Layout,
     let parts = layout_children(layout);
     let is_object = matches!(tag, TAG_MAP | TAG_RECORD);
     match (*layout).kind {
+        UNION if is_object && (*layout).extra != 0 => view_union_source(value),
         UNION => {
             let member = parts.iter().find(|c| member_accepts(value, c.desc))?;
             view_layout(value, member.layout, depth + 1)
@@ -241,8 +243,13 @@ pub(crate) unsafe fn view_layout(value: *const TaggedVal, layout: *const Layout,
             lin_tagged_release(fields);
             Some(alloc_tagged(TAG_RECORD, record as u64))
         }
+        SUM if is_object => view_union_source(value),
         NUMBER_LIST if tag == TAG_ARRAY && payload != 0 => view_numbers(payload as *mut LinArray, (*layout).extra as u8),
         RECORD_LIST if tag == TAG_ARRAY && payload != 0 => view_record_list(payload as *mut LinArray, layout, depth),
+        LIST if tag == TAG_ARRAY && payload != 0 && holds_union_values(parts[0].layout) => {
+            view_union_elements(payload as *mut LinArray, parts[0].layout, depth);
+            None
+        }
         LIST if tag == TAG_ARRAY && payload != 0 => view_list(payload as *mut LinArray, |_| parts[0].layout, depth, by_layout),
         TUPLE if tag == TAG_ARRAY && payload != 0 => {
             let part = |i: usize| parts.get(i).map_or(std::ptr::null(), |c| c.layout);
@@ -281,7 +288,9 @@ unsafe fn view_record_list(arr: *mut LinArray, layout: *const Layout, depth: u32
         if own {
             crate::array::lin_sealed_ptr_array_push(out, (*value).payload as *mut u8);
         } else {
-            crate::array::lin_sealed_ptr_array_push_owned(out, crate::typed_decode::typed_struct_of(value, row));
+            let copy = crate::typed_decode::typed_struct_of(value, row);
+            make_read_only(copy);
+            crate::array::lin_sealed_ptr_array_push_owned(out, copy);
         }
         if let Some(viewed) = viewed {
             lin_tagged_release(viewed);
@@ -290,6 +299,84 @@ unsafe fn view_record_list(arr: *mut LinArray, layout: *const Layout, depth: u32
     }
     crate::array::seal_read_only_copy(out);
     Some(alloc_tagged(TAG_ARRAY, out as u64))
+}
+
+unsafe fn holds_union_values(layout: *const Layout) -> bool {
+    !layout.is_null() && ((*layout).kind == SUM || (*layout).kind == UNION && (*layout).extra != 0)
+}
+
+/// [`view_union_source`] on each element of `arr`, which keeps being the same list. An element that
+/// cannot be flagged is replaced by a flagged copy, unless another thread can read the list.
+unsafe fn view_union_elements(arr: *mut LinArray, layout: *const Layout, depth: u32) {
+    let writable = (*arr).elem_tag == 0xFF && !is_shared(crate::string::rc_peek(&(*arr).refcount));
+    for i in 0..(*arr).len as i64 {
+        let elem = lin_array_get_tagged(arr, i);
+        if let Some(copy) = view_layout(elem, layout, depth + 1) {
+            if writable {
+                let slot = (*arr).data.add(i as usize) as *mut TaggedVal;
+                let old = std::ptr::read(slot);
+                std::ptr::write(slot, std::ptr::read(copy as *const TaggedVal));
+                crate::tagged::lin_tagged_free_box(copy);
+                crate::tagged::release_tagged_payload_pub(&old);
+            } else {
+                lin_tagged_release(copy);
+            }
+        }
+        lin_tagged_release(elem as *mut u8);
+    }
+}
+
+/// Typed code reads the object `value` as a union value by copying it, so it is flagged for the
+/// copy to be read-only. The flag is only ever set, atomically, since other threads may read the
+/// object. A constant object is in read-only memory: a flagged copy to stand in for it is returned.
+unsafe fn view_union_source(value: *const TaggedVal) -> Option<*mut u8> {
+    let (tag, payload) = ((*value).tag, (*value).payload as *mut u8);
+    let constant = crate::string::rc_is_frozen(crate::string::rc_peek(payload as *const u32));
+    let (word, flag) = if tag == TAG_MAP {
+        (std::ptr::addr_of_mut!((*(payload as *mut LinMap)).read_only), crate::map::MAP_UNION_COPIES)
+    } else {
+        ((payload as *mut u32).add(1), crate::sealed::UNION_COPIES_BIT)
+    };
+    let word = AtomicU32::from_ptr(word);
+    if word.load(Ordering::Relaxed) & flag != 0 {
+        return None;
+    }
+    if !constant {
+        word.fetch_or(flag, Ordering::Relaxed);
+        return None;
+    }
+    let mut map = crate::map::dynamic_to_map(value);
+    if tag == TAG_MAP {
+        map = copy_map(map);
+    }
+    (*map).read_only |= crate::map::MAP_UNION_COPIES;
+    Some(alloc_tagged(TAG_MAP, map as u64))
+}
+
+/// Marks the union value `node`, just copied from `source`, read-only if `source` is flagged.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_inherit_mark(source: *const LinMap, node: *mut u8) {
+    if !source.is_null() && (*source).read_only & crate::map::MAP_UNION_COPIES != 0 {
+        make_node_read_only(node);
+    }
+}
+
+unsafe fn make_node_read_only(node: *mut u8) {
+    use crate::sumnode::VariantSlot;
+    *((node as *mut u32).add(1)) |= crate::sealed::READ_ONLY_BIT;
+    let desc = *((node.add(8)) as *const *const u8);
+    crate::sumnode::for_each_variant_slot(node, desc, false, |slot| match slot {
+        VariantSlot::Child(p) if is_copy(*p) => make_node_read_only(*p),
+        VariantSlot::Sealed(p) if is_copy(*p) => make_read_only(*p),
+        VariantSlot::Array(p) if is_copy(*p) => make_array_read_only(*p as *mut LinArray),
+        VariantSlot::Tagged(value) if (*value).tag == TAG_RECORD && is_copy((*value).payload as *const u8) => {
+            make_read_only((*value).payload as *mut u8)
+        }
+        VariantSlot::Tagged(value) if (*value).tag == TAG_ARRAY && is_copy((*value).payload as *const u8) => {
+            make_array_read_only((*value).payload as *mut LinArray)
+        }
+        _ => {}
+    });
 }
 
 /// `lin_view_as` for a type holding lists of records.
@@ -314,12 +401,75 @@ pub(crate) fn fault_read_only() -> ! {
     crate::fault::runtime_fault(READ_ONLY)
 }
 
+const READ_ONLY_RECORD: &str = "Runtime error: this record was copied when it was converted to its type, so a write to it would be lost. Decode it with `T.fromJson(value)` (`T[].fromJson(value)` for a list) to get records you can change";
+
+#[cold]
+pub(crate) fn fault_read_only_record() -> ! {
+    crate::fault::runtime_fault(READ_ONLY_RECORD)
+}
+
+/// The fault of a store that generated code makes into a read-only record.
+#[no_mangle]
+pub extern "C-unwind" fn lin_fault_read_only_record() {
+    fault_read_only_record()
+}
+
+/// Mark a record that a conversion made by copying, so that a write to it faults rather than being
+/// lost. The program's stores look for the mark only in the records listed in `CopiedRecords`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_record_make_read_only(record: *mut u8) {
+    if !record.is_null() {
+        make_read_only(record);
+    }
+}
+
+/// Whether `value` is held by the copy being built and by nothing else. A value the source also holds
+/// is the original, and stays writable.
+unsafe fn is_copy(value: *const u8) -> bool {
+    !value.is_null() && crate::string::rc_peek(value as *const u32) == 1
+}
+
+/// Make a record that was copied for a view, and everything copied with it, fault when written.
+unsafe fn make_read_only(record: *mut u8) {
+    *((record as *mut u32).add(1)) |= crate::sealed::READ_ONLY_BIT;
+    let desc = *((record.add(8)) as *const *const u8);
+    crate::sealed::for_each_slot(record, desc, 0, |slot| make_slot_read_only(slot));
+}
+
+unsafe fn make_slot_read_only(slot: crate::sealed::Slot) {
+    use crate::sealed::{PtrKind, Slot};
+    match slot {
+        Slot::Ptr(PtrKind::Sealed, p) if is_copy(*p) => make_read_only(*p),
+        Slot::Ptr(PtrKind::Array, p) if is_copy(*p) => make_array_read_only(*p as *mut LinArray),
+        Slot::Tagged(value) if (*value).tag == TAG_RECORD && is_copy((*value).payload as *const u8) => {
+            make_read_only((*value).payload as *mut u8)
+        }
+        Slot::Tagged(value) if (*value).tag == TAG_ARRAY && is_copy((*value).payload as *const u8) => {
+            make_array_read_only((*value).payload as *mut LinArray)
+        }
+        _ => {}
+    }
+}
+
+unsafe fn make_array_read_only(arr: *mut LinArray) {
+    if (*arr).elem_tag != SEALED_PTR_ARRAY_TAG {
+        return;
+    }
+    for i in 0..(*arr).len as usize {
+        let record = *((*arr).data as *const *mut u8).add(i);
+        if is_copy(record) {
+            make_read_only(record);
+        }
+    }
+    crate::array::seal_read_only_copy(arr);
+}
+
 // The map writers of a program that can hold a copy. The ordinary writers cannot unwind and do not
 // look for one, so codegen calls these instead only in a program that reads a value through
 // `lin_view_as`.
 
 unsafe fn check_writable(map: *const LinMap) {
-    if !map.is_null() && (*map).read_only != 0 {
+    if !map.is_null() && (*map).read_only & crate::map::MAP_READ_ONLY != 0 {
         fault_read_only();
     }
 }
@@ -356,7 +506,7 @@ pub unsafe extern "C" fn lin_map_upsert_slot_checked(
     value_tag: u8,
     is_new_out: *mut u8,
 ) -> *mut u8 {
-    if !map.is_null() && (*map).read_only != 0 {
+    if !map.is_null() && (*map).read_only & crate::map::MAP_READ_ONLY != 0 {
         *is_new_out = 0;
         return std::ptr::null_mut();
     }
@@ -370,7 +520,7 @@ pub unsafe extern "C" fn lin_map_upsert_slot_int_checked(
     value_tag: u8,
     is_new_out: *mut u8,
 ) -> *mut u8 {
-    if !map.is_null() && (*map).read_only != 0 {
+    if !map.is_null() && (*map).read_only & crate::map::MAP_READ_ONLY != 0 {
         *is_new_out = 0;
         return std::ptr::null_mut();
     }
@@ -385,7 +535,7 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes_checked(
     value_tag: u8,
     is_new_out: *mut u8,
 ) -> *mut u8 {
-    if !map.is_null() && (*map).read_only != 0 {
+    if !map.is_null() && (*map).read_only & crate::map::MAP_READ_ONLY != 0 {
         *is_new_out = 0;
         return std::ptr::null_mut();
     }

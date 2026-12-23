@@ -849,6 +849,16 @@ impl Checker {
                 fitting.retain(|(.., exact)| *exact);
             }
         }
+        // A generic member accepts any result type for its own, so a body taken by such members
+        // alone, returning a fixed type where each returns a type parameter, mocks nothing.
+        let fills_generic_return = |expected: &Option<Type>, typed: &TypedExpr| {
+            matches!((expected, typed.ty()), (Some(Type::Function { ret, .. }), Type::Function { ret: actual, .. })
+                if matches!(**ret, Type::TypeVar(_)) && super::call::mentions_quantified_tv(ret)
+                    && !super::call::mentions_quantified_tv(&actual))
+        };
+        if fitting.iter().all(|(expected, _, typed, _)| fills_generic_return(expected, typed)) {
+            fitting.clear();
+        }
         if fitting.is_empty() {
             let signatures: Vec<String> =
                 targets.iter().filter_map(|(t, _)| t.as_ref().map(|t| format!("`{}`", t))).collect();
@@ -868,6 +878,9 @@ impl Checker {
     /// Whether the parameter types a function literal writes allow it to be `expected`. A body
     /// that is not a literal, or a parameter with no readable annotation, rules nothing out.
     fn parameters_may_match(&mut self, value: &Expr, expected: &Type) -> bool {
+        if self.replacement_instance(value, expected).is_some() {
+            return true;
+        }
         let (Expr::Function { params, .. }, Type::Function { params: wanted, .. }) = (value, expected) else {
             return true;
         };
@@ -881,6 +894,43 @@ impl Checker {
                 renames.retain(|_, v| matches!(v, Type::TypeVar(_)));
                 super::helpers::apply_type_subs(&written, &renames) == *wanted
             })
+    }
+
+    /// The types a generic `replace` body's type parameters take at `expected`, where its parameter
+    /// annotations fix every one of them as a concrete type. A generic signature is matched by
+    /// renaming instead, and is `None` here.
+    fn replacement_instance(&mut self, value: &Expr, expected: &Type) -> Option<Vec<(String, Type)>> {
+        let (Expr::Function { type_params, params, span, .. }, Type::Function { params: wanted, .. }) = (value, expected) else {
+            return None;
+        };
+        if type_params.is_empty() || params.len() != wanted.len() {
+            return None;
+        }
+        let guard = self.bind_type_params(type_params, None, *span);
+        let written: Vec<Option<Type>> = params
+            .iter()
+            .map(|p| p.type_ann.as_ref().and_then(|a| self.resolve_type_with_number(a).ok()))
+            .collect();
+        let ids: Vec<(String, u32)> = guard.rigid.iter().map(|(id, name)| (name.clone(), *id)).collect();
+        self.unbind_type_params(guard);
+        let mut subs = std::collections::HashMap::new();
+        for (written, wanted) in written.iter().zip(wanted) {
+            if let Some(written) = written {
+                super::helpers::collect_type_subs(written, wanted, &mut subs);
+            }
+        }
+        let fits = written
+            .iter()
+            .zip(wanted)
+            .all(|(written, wanted)| written.as_ref().is_none_or(|w| super::helpers::apply_type_subs(w, &subs) == *wanted));
+        let bound = ids
+            .into_iter()
+            .map(|(name, id)| {
+                let ty = subs.get(&id)?;
+                (!super::call::mentions_quantified_tv(ty)).then(|| (name, ty.clone()))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        fits.then_some(bound)
     }
 
     /// Check a `replace` body against one signature of the export it mocks: the typed body, and
@@ -897,7 +947,10 @@ impl Checker {
         };
         // Expected parameter types are only hints, which an annotation overrides, so compatibility
         // is verified afterwards: a mismatched body would be emitted under a mismatched ABI.
-        let typed = self.check_expr(value, ty)?;
+        let typed = match self.replacement_instance(value, ty) {
+            Some(bound) => self.check_instantiated(value, &bound, ty)?,
+            None => self.check_expr(value, ty)?,
+        };
         // A generic mock has its own type parameters (this module's id range), the export its own:
         // compare up to renaming them, by binding the mock's to the export's positionally first.
         let mut renames = std::collections::HashMap::new();
@@ -916,6 +969,35 @@ impl Checker {
         let written = !matches!(value, Expr::Function { params, .. } if params.iter().any(|p| p.type_ann.is_none()));
         let exact = written && matches!((&actual, ty), (Type::Function { params: a, .. }, Type::Function { params: b, .. }) if a == b);
         Ok((typed, exact))
+    }
+
+    /// Check a generic function literal as the instance `bound` gives, with its type parameters
+    /// standing for those types.
+    fn check_instantiated(&mut self, value: &Expr, bound: &[(String, Type)], expected: &Type) -> Result<TypedExpr, Diagnostic> {
+        let mut instance = value.clone();
+        if let Expr::Function { type_params, .. } = &mut instance {
+            type_params.clear();
+        }
+        let shadowed: Vec<_> = bound
+            .iter()
+            .map(|(name, ty)| {
+                let previous = self.env.type_decls.get(name).cloned();
+                self.env.define_type(name.clone(), Vec::new(), ty.clone());
+                (name, previous)
+            })
+            .collect();
+        let typed = self.check_expr(&instance, expected);
+        for (name, previous) in shadowed {
+            match previous {
+                Some(decl) => {
+                    self.env.type_decls.insert(name.clone(), decl);
+                }
+                None => {
+                    self.env.type_decls.shift_remove(name);
+                }
+            }
+        }
+        typed
     }
 }
 
