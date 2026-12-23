@@ -177,11 +177,9 @@ pub(crate) unsafe fn conform(shape: *const Shape, value: &TaggedVal) -> Conforme
     }
 }
 
-/// The element tag of the packed buffer a typed list of `element` is, or `None` for a tagged list.
+/// The element tag of the packed buffer a typed list of `element` is, or `None` for a tagged list: one
+/// of numbers is packed, a `Boolean[]` is not.
 pub(crate) fn packed_tag(element: &Shape) -> Option<u8> {
-    if element.accepts == bits::BOOL {
-        return Some(TAG_BOOL);
-    }
     (element.number != 0 && element.accepts & !bits::LITERAL == bits::NUMBER).then_some(element.number as u8)
 }
 

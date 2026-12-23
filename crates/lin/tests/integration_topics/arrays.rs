@@ -11042,3 +11042,58 @@ fn test_filled_tagged_lists_hold_a_reference_per_slot() {
         assert_eq!(checked, want, "ASan + leak detector");
     }
 }
+
+// A `Boolean[]` viewed as `AnyVal` takes no other value, at any depth (#1249).
+#[test]
+fn test_storing_a_non_boolean_into_a_boolean_array_through_anyval_faults() {
+    for (decl, write) in [
+        ("val bs: Boolean[] = [true, false]", "a[0] = 1"),
+        ("val bs: Boolean[] = [true, false]", "set(a, 0, 1)"),
+        ("val bs: Boolean[] = [true, false]", "push(a, 1)"),
+        ("val bs: Boolean[] = []", "if a is AnyVal[] then push(a, 1)"),
+        ("val bs: Boolean[] | Null = [true]", "a[0] = \"s\""),
+        ("val bs: Boolean[][] = [[true]]", "a[0][0] = 1"),
+        ("val bs: Boolean[][] = [[true]]", "a[0].push(1)"),
+        ("val bs: Boolean[][][] = [[[true]]]", "a[0][0][0] = 1"),
+        ("val bs: Boolean[][] = []", "a.push([1])"),
+        ("val bs: { String: Boolean[] } = { \"k\": [true] }", "a[\"k\"][0] = 1"),
+        ("val bs: { \"on\": Boolean[] }[] = [{ \"on\": [true] }]", "a[0][\"on\"].push(1)"),
+        ("val bs = arrayAllocateFilled(2, false)", "a[0] = 1"),
+        ("val bs = sliding([true, false, true], 2)", "a[0][0] = 1"),
+        ("val bs = chunk([true, false, true], 2)", "a[0].push(1)"),
+    ] {
+        let err = run_expecting_fault(&format!(
+            "import {{ push, set, arrayAllocateFilled, chunk }} from \"std/array\"\nimport {{ sliding }} from \"std/iter\"\n{decl}\nval f = (a: AnyVal): Null =>\n  {write}\nf(bs)\n"
+        ));
+        assert!(err.contains("element type"), "{decl}; {write}: {err}");
+    }
+}
+
+// A list stored into a `Boolean[][]` through `AnyVal` is one typed code reads.
+#[test]
+fn test_a_boolean_array_stored_through_anyval_is_read_back_under_asan() {
+    let source = r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { for, map, filter } from "std/iter"
+import { toString } from "std/string"
+
+val f = (a: AnyVal): Null =>
+  a[0] = [false, true]
+  a.push([true])
+
+val nest: Boolean[][] = [[true]]
+f(nest)
+val row = nest[0]
+print("${row[0]} ${row[1]} ${row.length()} ${nest[1][0]}")
+row[0] = true
+row.push(false)
+print(toString(nest))
+print(toString(row.map(x => !x)))
+print(toString(row.filter(x => x).length()))
+"#;
+    let want = vec!["false true 2 true", "[[true, true, false], [true]]", "[false, false, true]", "2"];
+    assert_eq!(run(source), want);
+    if let Some(out) = run_asan_case(source, true, true) {
+        assert_eq!(out, want);
+    }
+}
