@@ -713,7 +713,7 @@ impl Checker {
             let mocked = self
                 .replacements
                 .iter()
-                .any(|r| r.module_path == "std/iter" && r.export_name == export);
+                .any(|r| r.module_path == "std/iter" && r.binding_name == export);
             if mocked && seen_spans.insert((span.start, span.end)) {
                 self.diagnostics.push(Diagnostic::error(
                     span,

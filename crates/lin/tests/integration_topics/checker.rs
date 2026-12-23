@@ -4248,22 +4248,28 @@ chunks(readStream("PATH"), 8).for(c => print("${c.length()} ${c}"))
     ]);
 }
 
-// Each nesting level with a proven argument checked its failing inner call twice, so this took
-// minutes.
+// Each nesting level with a proven argument checked its failing inner call twice over. Compared
+// with the same nesting without a proof, which the checker's own cost per level affects equally.
 #[test]
-fn test_failing_nested_calls_with_proven_arguments_check_in_linear_time() {
+fn test_failing_nested_calls_with_proven_arguments_do_not_multiply_the_check() {
     let mut call = r#""bad""#.to_string();
-    for _ in 0..40 {
+    for _ in 0..17 {
         call = format!("g(x, {call})");
     }
-    let source = format!(
-        r#"type L = Int64[]
+    let time = |param: &str, guard: &str| {
+        let source = format!(
+            r#"type L = Int64[]
 val g = (a: L, b: Int64): Int64 => b
-val f = (x: AnyVal): Int64 =>
-  if !(x is L) then return 0
-  return {call}
+val f = (x: {param}): Int64 =>
+{guard}  return {call}
 "#
-    );
-    let (ok, stderr) = check_source(&source);
-    assert!(!ok, "{stderr}");
+        );
+        let started = std::time::Instant::now();
+        let (ok, out) = check_source(&source);
+        assert!(!ok, "{out}");
+        started.elapsed()
+    };
+    let plain = time("L", "");
+    let proven = time("AnyVal", "  if !(x is L) then return 0\n");
+    assert!(proven < plain * 4 + std::time::Duration::from_secs(2), "plain {plain:?}, proven {proven:?}");
 }

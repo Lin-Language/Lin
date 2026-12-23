@@ -2466,7 +2466,7 @@ impl Checker {
             if !matches!(arg, Some(t) if t.is_any_val()) {
                 continue;
             }
-            let fits: Vec<&(usize, Type)> = candidates
+            let mut fits: Vec<&(usize, Type)> = candidates
                 .iter()
                 .filter(|(_, ty)| {
                     let Type::Function { params, required, .. } = ty else { return false };
@@ -2480,6 +2480,14 @@ impl Checker {
                     })
                 })
                 .collect();
+            // Dynamic data is never a live stream: a `Stream` overload beside one that takes data
+            // is not a choice an `AnyVal` argument has to make.
+            let takes_stream = |t: &Type| matches!(t, Type::Function { params, .. }
+                if matches!(params.get(i), Some(Type::Stream(_))));
+            if fits.iter().any(|(_, t)| !takes_stream(t)) {
+                fits.retain(|(_, t)| !takes_stream(t));
+                applicable.retain(|(_, t)| !takes_stream(t));
+            }
             let params_at: Vec<&Type> = fits
                 .iter()
                 .filter_map(|(_, t)| match t {

@@ -3356,3 +3356,15 @@ print(flatten([[1], [2]]))
         "[1, 2]",
     ]);
 }
+
+#[test]
+fn test_stream_overloads_leave_dynamic_arguments_to_the_list_form() {
+    let out = run(r#"import { print } from "std/io"
+import { findMap, flatten } from "std/iter"
+val a: AnyVal = [1, 2]
+print(a.findMap(x => x))
+val nested: AnyVal = [[1], [2]]
+print(nested.flatten())
+"#);
+    assert_eq!(out, ["1", "[1, 2]"]);
+}
