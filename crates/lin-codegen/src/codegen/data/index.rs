@@ -2600,6 +2600,26 @@ impl<'ctx> Codegen<'ctx> {
         Some(unsafe { self.builder.gep(self.context.i8_type(), base, &[offset], "append_fld_p") })
     }
 
+    fn emit_read_only_check(&mut self, base: inkwell::values::PointerValue<'ctx>) {
+        if std::env::var_os("LIN_NO_RO_CHECK").is_some() {
+            return;
+        }
+        let i8_ty = self.context.i8_type();
+        let at = self.context.i64_type().const_int(7, false);
+        let flag_p = unsafe { self.builder.gep(i8_ty, base, &[at], "ro_p") };
+        let flag = self.builder.load(i8_ty, flag_p, "ro").into_int_value();
+        let set = self.builder.int_compare(inkwell::IntPredicate::NE, flag, i8_ty.const_zero(), "ro_set");
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let fault_bb = self.context.append_basic_block(llvm_fn, "ro_fault");
+        let ok_bb = self.context.append_basic_block(llvm_fn, "ro_ok");
+        self.builder.conditional_branch(set, fault_bb, ok_bb);
+        self.builder.position_at_end(fault_bb);
+        let fault = self.get_or_declare_fn("lin_fault_read_only_record", self.context.void_type().fn_type(&[], false));
+        self.builder.call(fault, &[], "");
+        self.builder.unreachable();
+        self.builder.position_at_end(ok_bb);
+    }
+
     pub(crate) fn compile_ir_field_set(
         &mut self,
         obj: BasicValueEnum<'ctx>,
@@ -2636,6 +2656,7 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.gep(self.context.i8_type(), base, &[i64_ty.const_int(offset, false)], "sealed_set_fld_p")
         };
         let raw_nr = val_repr.nullable_record_fields().is_some();
+        self.emit_read_only_check(base);
         if self.verify_immut.is_some() {
             let ptr_ty = self.context.ptr_type(AddressSpace::default());
             let chk = self.get_or_declare_fn("lin_immut_check_record", self.context.void_type().fn_type(&[ptr_ty.into()], false));

@@ -70,6 +70,14 @@ static HEAP_DESC_MEMO: Mutex<Option<HashMap<usize, (Vec<u8>, usize)>>> = Mutex::
 /// it recoverable from any sealed struct pointer without a side table.
 pub const SEALED_HEADER: usize = 24;
 
+/// Set in the header's size word of a copy that must not be written.
+pub const READ_ONLY_BIT: u32 = 1 << 31;
+
+#[inline]
+pub(crate) unsafe fn header_size(ptr: *const u8) -> usize {
+    (*((ptr as *const u32).add(1)) & !READ_ONLY_BIT) as usize
+}
+
 // Field-descriptor kind codes. MUST stay in lockstep with `Codegen::sealed_field_kind`.
 /// A scalar field — NEVER appears in a descriptor (scalars need no per-field RC). Reserved.
 pub const KIND_SCALAR: u32 = 0;
@@ -441,7 +449,7 @@ pub unsafe extern "C" fn lin_sealed_release_depth(ptr: *mut u8, depth: u32) {
     }
     let rc = ptr as *mut u32;
     crate::string::rc_release_zero_safe_then!(rc, {
-        let size = *((ptr as *const u32).add(1)) as usize;
+        let size = header_size(ptr);
         if depth <= crate::sumnode::MAX_DROP_DEPTH {
             drop_rec(ptr, size, depth);
         } else {
@@ -473,7 +481,7 @@ pub unsafe extern "C" fn lin_sealed_free(ptr: *mut u8, size: usize) {
 /// functions once they reach `MAX_DROP_DEPTH`, so a deep chain drops in bounded native stack.
 #[no_mangle]
 pub unsafe extern "C" fn lin_sealed_release_deep(ptr: *mut u8) {
-    let size = *((ptr as *const u32).add(1)) as usize;
+    let size = header_size(ptr);
     release_deep(ptr, size);
 }
 
@@ -494,7 +502,7 @@ pub unsafe extern "C" fn lin_sealed_release_self(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }
-    let size = *((ptr as *const u32).add(1)) as usize;
+    let size = header_size(ptr);
     lin_sealed_release(ptr, size);
 }
 

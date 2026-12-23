@@ -281,7 +281,9 @@ unsafe fn view_record_list(arr: *mut LinArray, layout: *const Layout, depth: u32
         if own {
             crate::array::lin_sealed_ptr_array_push(out, (*value).payload as *mut u8);
         } else {
-            crate::array::lin_sealed_ptr_array_push_owned(out, crate::typed_decode::typed_struct_of(value, row));
+            let copy = crate::typed_decode::typed_struct_of(value, row);
+            *((copy as *mut u32).add(1)) |= crate::sealed::READ_ONLY_BIT;
+            crate::array::lin_sealed_ptr_array_push_owned(out, copy);
         }
         if let Some(viewed) = viewed {
             lin_tagged_release(viewed);
@@ -312,6 +314,11 @@ const READ_ONLY: &str =
 #[cold]
 pub(crate) fn fault_read_only() -> ! {
     crate::fault::runtime_fault(READ_ONLY)
+}
+
+#[no_mangle]
+pub extern "C-unwind" fn lin_fault_read_only_record() {
+    fault_read_only()
 }
 
 // The map writers of a program that can hold a copy. The ordinary writers cannot unwind and do not
