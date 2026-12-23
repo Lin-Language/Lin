@@ -1901,6 +1901,15 @@ impl<'ctx> Codegen<'ctx> {
                         .try_as_basic_value()
                         .unwrap_basic();
                 }
+                // Containers declared wider than a tested `target` are swapped for copies first.
+                let narrowed = if *tested { self.emit_view_narrow(value, target) } else { None };
+                let value = match narrowed {
+                    Some(narrowed) => {
+                        let unchanged = self.builder.build_is_null(narrowed, "narrow_same").unwrap();
+                        self.builder.select(unchanged, value.into_pointer_value(), narrowed, "narrowed").into()
+                    }
+                    None => value,
+                };
                 if *view
                     && (Self::holds_record_list(target, named_defs)
                         || Self::holds_union_container(target, named_defs)
@@ -1915,6 +1924,9 @@ impl<'ctx> Codegen<'ctx> {
                             .call(view_fn, &[value.into(), layout.into()], "from_json")
                             .try_as_basic_value()
                             .unwrap_basic();
+                        if let Some(narrowed) = narrowed {
+                            self.builder.call(self.rt.tagged_release, &[narrowed.into()], "");
+                        }
                         return viewed;
                     }
                 }
@@ -1922,10 +1934,14 @@ impl<'ctx> Codegen<'ctx> {
                     if *view { "lin_view_as" } else { "lin_from_json" },
                     ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
                 );
-                self.builder
+                let result = self.builder
                     .call(from_json_fn, &[value.into(), desc_ptr.into()], "from_json")
                     .try_as_basic_value()
-                    .unwrap_basic()
+                    .unwrap_basic();
+                if let Some(narrowed) = narrowed {
+                    self.builder.call(self.rt.tagged_release, &[narrowed.into()], "");
+                }
+                result
             }
             Intrinsic::BoxSum => {
                 use lin_ir::repr::{Layout, Repr};

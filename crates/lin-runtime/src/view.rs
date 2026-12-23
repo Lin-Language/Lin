@@ -602,14 +602,20 @@ unsafe fn narrow_choice(value: *const TaggedVal, target: *const Shape, depth: u3
     }
 }
 
-/// The value `value` as `target` allows it: an owned box, a copy where a container is declared
-/// wider.
+/// [`narrow_containers`] for a value an `is` test has proven: an owned box, or null when `value`
+/// is to be used as it is.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_view_narrow(value: *const u8, target: *const Shape) -> *mut u8 {
+    narrow_containers(value as *const TaggedVal, target, 0).unwrap_or(std::ptr::null_mut())
+}
+
+/// [`lin_view_narrow`] returning an owned box either way.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_view_narrow_boxed(value: *const TaggedVal, target: *const Shape) -> *mut u8 {
     narrow_containers(value, target, 0).unwrap_or_else(|| crate::tagged::lin_tagged_clone(value as *const u8))
 }
 
-/// [`lin_view_narrow_boxed`] for a list held as itself. Returns an owned reference.
+/// [`lin_view_narrow`] for a list held as itself. Returns an owned reference.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_view_narrow_list(list: *mut LinArray, target: *const Shape) -> *mut LinArray {
     let held = TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: list as u64 };

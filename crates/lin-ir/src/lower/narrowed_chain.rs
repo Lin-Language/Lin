@@ -156,15 +156,6 @@ fn read_as(source: &TypedExpr, want: &Type, records: bool, builder: &mut FuncBui
     let mut value = lower_expr(source, builder, ctx);
     let mut from = source.ty();
     if escapes_as_other_storage(want, records) {
-        // Containers declared wider than `want` are swapped for copies first.
-        let narrowed = builder.alloc_temp(Type::TypeVar(u32::MAX));
-        builder.emit(Instruction::CallIntrinsic {
-            dst: narrowed,
-            intrinsic: Intrinsic::Narrow { boxed: true, target: Box::new(want.clone()) },
-            args: vec![value],
-            ret_ty: Type::TypeVar(u32::MAX),
-        });
-        value = narrowed;
         let boxed = builder.alloc_temp(Type::TypeVar(u32::MAX));
         builder.emit(Instruction::CallIntrinsic {
             dst: boxed,

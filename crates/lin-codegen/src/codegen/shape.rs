@@ -243,6 +243,23 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// `boxed` with any container declared wider than `ty` allows replaced by a read-only copy, as
+    /// an owned box, or `None` when a value of `ty` holds no container that can be.
+    pub(crate) fn emit_view_narrow(
+        &mut self,
+        boxed: BasicValueEnum<'ctx>,
+        ty: &Type,
+    ) -> Option<inkwell::values::PointerValue<'ctx>> {
+        if !boxed.is_pointer_value() || !Self::holds_container(ty) {
+            return None;
+        }
+        let shape = self.shape_of(ty)?;
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let narrow = self.get_or_declare_fn("lin_view_narrow", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let out = self.builder.call(narrow, &[boxed.into(), shape.into()], "view_narrow");
+        Some(out.try_as_basic_value().unwrap_basic().into_pointer_value())
+    }
+
     /// Stamp the shape of `ty` on the boxed value `boxed`, a `ty` crossing between typed code and a
     /// dynamic value.
     pub(crate) fn emit_shape_stamp(&mut self, boxed: BasicValueEnum<'ctx>, ty: &Type) {
