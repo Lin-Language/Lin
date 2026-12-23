@@ -70,6 +70,13 @@ static HEAP_DESC_MEMO: Mutex<Option<HashMap<usize, (Vec<u8>, usize)>>> = Mutex::
 /// it recoverable from any sealed struct pointer without a side table.
 pub const SEALED_HEADER: usize = 24;
 
+/// The allocation of a record whose size word is `size`.
+#[inline]
+pub(crate) unsafe fn record_layout(size: usize) -> Layout {
+    let size = size & !(READ_ONLY_BIT as usize);
+    Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8)
+}
+
 /// Set in the header's size word of a copy that must not be written.
 pub const READ_ONLY_BIT: u32 = 1 << 31;
 
@@ -248,7 +255,7 @@ pub extern "C" fn lin_sealed_alloc(size: usize, heap_desc: *const u8, named_desc
 #[no_mangle]
 pub extern "C" fn lin_obj_alloc(size: usize) -> *mut u8 {
     unsafe {
-        let layout = Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8);
+        let layout = record_layout(size);
         let ptr = alloc(layout);
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
@@ -325,7 +332,7 @@ unsafe fn drop_rec(ptr: *mut u8, size: usize, depth: u32) {
             });
         }
     });
-    let layout = Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8);
+    let layout = record_layout(size);
     dealloc(ptr, layout);
 }
 
@@ -335,7 +342,7 @@ unsafe fn drop_rec(ptr: *mut u8, size: usize, depth: u32) {
 unsafe fn release_deep(ptr: *mut u8, size: usize) {
     let mut pending = crate::sumnode::DropStack::new();
     release_heap_fields(ptr, |c| pending.push(c));
-    let layout = Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8);
+    let layout = record_layout(size);
     dealloc(ptr, layout);
     crate::sumnode::drain_pending(&mut pending);
 }
@@ -473,7 +480,7 @@ pub unsafe extern "C" fn lin_sealed_drop_at_zero_depth(ptr: *mut u8, size: usize
 /// (generated per-type drop functions; the all-scalar at-zero path).
 #[no_mangle]
 pub unsafe extern "C" fn lin_sealed_free(ptr: *mut u8, size: usize) {
-    let layout = Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8);
+    let layout = record_layout(size);
     dealloc(ptr, layout);
 }
 

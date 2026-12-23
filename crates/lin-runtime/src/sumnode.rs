@@ -424,7 +424,7 @@ pub(crate) unsafe fn drain_pending(pending: &mut DropStack) {
             dealloc(p, Layout::from_size_align_unchecked(size.max(SUMNODE_HEADER), 8));
         } else {
             crate::sealed::release_heap_fields(p, |c| pending.push(c));
-            dealloc(p, Layout::from_size_align_unchecked(size.max(crate::sealed::SEALED_HEADER), 8));
+            dealloc(p, crate::sealed::record_layout(size));
         }
     }
 }
