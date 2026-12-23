@@ -32,6 +32,7 @@ pub mod redundant_read;
 pub mod self_unroll;
 pub mod repr;
 pub mod sink_pure_val;
+mod to_string;
 pub mod json_source_fuse;
 pub mod sort_first;
 pub mod parse_range_fuse;

@@ -129,6 +129,7 @@ pub fn lower_entry_module_with_imports(
     // Runs after monomorphization (slot numbering is stable) and before lowering, so the lowerer
     // emits allocation+RC only when the branch is taken.
     crate::sink_pure_val::run(&mut owned);
+    crate::to_string::run(&mut owned, replaced);
     let module: &TypedModule = &owned;
 
     let mut ctx = LowerCtx::new();
@@ -715,6 +716,7 @@ pub fn lower_import_module_with_imports(
     // Val-sinking pass: same pass applied to imported modules so the optimization fires in
     // imported module bodies (e.g. raptor-algorithm-factory's sortedTrips.for callback).
     crate::sink_pure_val::run(&mut owned);
+    crate::to_string::run(&mut owned, all_replaced);
     let module: &TypedModule = &owned;
 
     let mut ctx = LowerCtx::new();
