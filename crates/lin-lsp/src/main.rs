@@ -2824,7 +2824,7 @@ fn collect_binders_from_pattern(
                 out.push(ScopeBinding { name: r.clone(), def_span: None, annotated_ty: None, is_function: false });
             }
         }
-        P::TypeName(..) | P::Literal(..) | P::Wildcard(..) => {}
+        P::TypeName(..) | P::Type(..) | P::Literal(..) | P::Wildcard(..) => {}
     }
 }
 
@@ -2855,7 +2855,7 @@ fn collect_binders_from_subpattern(pattern: &lin_parse::ast::Pattern, out: &mut 
                 out.push(ScopeBinding { name: r.clone(), def_span: None, annotated_ty: None, is_function: false });
             }
         }
-        P::TypeName(..) | P::Literal(..) | P::Wildcard(..) => {}
+        P::TypeName(..) | P::Type(..) | P::Literal(..) | P::Wildcard(..) => {}
     }
 }
 

@@ -1643,3 +1643,98 @@ go(1, 0.1, true)
         ]
     );
 }
+
+const ELEMENT_TESTS_SRC: &str = r#"import { print } from "std/io"
+import { toString, contains, startsWith, endsWith, indexOf, charCode } from "std/string"
+import { some, find, every, range, map, for } from "std/iter"
+import { push } from "std/array"
+val tests = (ws: String[], needle: String): String =>
+  val a = ws.some(w => w.contains(needle))
+  val b = ws.find(w => w.startsWith(needle))
+  val c = ws.every(w => w.endsWith(needle) || w.indexOf(needle) >= -1 && w.charCode(0) > 0)
+  return "${a} ${b} ${c}"
+val words = range(0, 5).map(i => "w${i}x")
+print(tests(words, "3"))
+print(tests(words, "w4"))
+print(toString(words))
+var held = range(0, 3).map(i => "h${i}")
+val seen = held.map(w =>
+  val before = w.startsWith("h")
+  held[0] = "changed${w}"
+  return "${before} ${w}"
+)
+print(toString([seen, held]))
+"#;
+
+/// A string test on a list element only reads it, so the element is not retained for the call.
+#[test]
+fn test_string_tests_on_elements_keep_them_alive() {
+    let want = [
+        "true null true",
+        "true w4x true",
+        "[\"w0x\", \"w1x\", \"w2x\", \"w3x\", \"w4x\"]",
+        "[[\"true h0\", \"true h1\", \"true h2\"], [\"changedh2\", \"h1\", \"h2\"]]",
+    ];
+    assert_eq!(run_rc_strict(ELEMENT_TESTS_SRC), want);
+    if let Some(out) = run_asan_case(ELEMENT_TESTS_SRC, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_string_tests_on_elements_take_no_reference() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString, contains } from "std/string"
+import { some, range, map } from "std/iter"
+val any = (ws: String[], needle: String): Boolean => ws.some(w => w.contains(needle))
+print(toString(any(range(0, 5).map(i => "w${i}x"), "3")))
+"#,
+    );
+    let body: Vec<&str> = ir
+        .lines()
+        .skip_while(|l| !(l.starts_with("define") && l.contains("@any(")))
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(!body.is_empty(), "any was not found:\n{ir}");
+    assert!(!body.iter().any(|l| l.contains("lin_string_release") || l.starts_with("rcret_inc")), "{}", body.join("\n"));
+}
+
+// `at(s, i) == "x"` is lowered to a code point compare (`char_fuse`): out-of-range and negative
+// indices, non-ASCII text and two `at` results must answer as the string compare did.
+#[test]
+fn test_at_compared_with_characters() {
+    let src = r#"import { print } from "std/io"
+import { at } from "std/string"
+
+val check = (s: String, i: Int32, j: Int32): String =>
+  val c = at(s, i)
+  val literal = at(s, i) == "é"
+  val unequal = c != "a" && "b" != c
+  val pair = at(s, i) == at(s, j)
+  val arm = match at(s, i)
+    is "é" => "accent"
+    is "😀" => "face"
+    else => "other"
+  return "${literal} ${unequal} ${pair} ${arm}"
+
+val s = "aébé😀"
+print(check(s, 1, 3))
+print(check(s, 0, 2))
+print(check(s, 4, -1))
+print(check(s, -4, 1))
+print(check(s, 9, -9))
+print(check(s, 9, 0))
+"#;
+    assert_eq!(
+        run(src),
+        [
+            "true true true accent",
+            "false false false other",
+            "false true true face",
+            "true true true accent",
+            "false true true other",
+            "false true false other",
+        ]
+    );
+}
