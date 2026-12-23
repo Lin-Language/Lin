@@ -1941,6 +1941,85 @@ mod cache_tests {
     }
 }
 
+/// What a fault calls a value of tag `tag`.
+fn kind_name(tag: u8) -> &'static str {
+    match tag {
+        TAG_NULL => "Null",
+        TAG_BOOL => "a Boolean",
+        TAG_STR => "a String",
+        TAG_FUNCTION => "a Function",
+        TAG_INT8 | TAG_INT16 | TAG_INT32 | TAG_INT64 | TAG_UINT8 | TAG_UINT16 | TAG_UINT32 | TAG_UINT64 | TAG_FLOAT32
+        | TAG_FLOAT64 => "a number",
+        _ => "a value without fields",
+    }
+}
+
+/// `tv[idx] = value` for an `AnyVal` that is not a list: the write `lin_union_get_int` reads back.
+/// Consumes the box `value`.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_union_set_int(tv: *const u8, idx: i64, value: *mut u8) {
+    struct Consume(*mut u8);
+    impl Drop for Consume {
+        fn drop(&mut self) {
+            unsafe { lin_tagged_release(self.0) }
+        }
+    }
+    let value = Consume(value);
+    let (tag, payload) = if tv.is_null() {
+        (TAG_NULL, 0)
+    } else {
+        let tv = &*(tv as *const TaggedVal);
+        (tv.tag, tv.payload)
+    };
+    let tagged = value.0 as *const TaggedVal;
+    match tag {
+        TAG_MAP if payload != 0 => {
+            let map = payload as *mut crate::map::LinMap;
+            if (*map).read_only != 0 {
+                crate::view::fault_read_only();
+            }
+            if (*map).key_kind == crate::map::KEY_KIND_STRING {
+                let s = idx.to_string();
+                crate::map::lin_map_set_bytes(map, s.as_ptr(), s.len() as u32, tagged);
+            } else {
+                if (*map).key_unsigned != 0 && idx < 0 {
+                    crate::fault::runtime_fault(&format!(
+                        "Runtime error: cannot write key {idx} into a map with unsigned keys"
+                    ));
+                }
+                crate::map::lin_map_set_int(map, idx, tagged);
+            }
+        }
+        TAG_RECORD | TAG_SUMNODE if payload != 0 => {
+            let s = idx.to_string();
+            struct Key(*mut crate::string::LinString);
+            impl Drop for Key {
+                fn drop(&mut self) {
+                    unsafe { crate::string::lin_string_release(self.0) }
+                }
+            }
+            let key = Key(crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32));
+            if tag == TAG_RECORD {
+                crate::sealed::lin_record_set_field(payload as *mut u8, key.0, value.0);
+            } else {
+                crate::sumnode::lin_sumnode_set_field(payload as *mut u8, key.0, value.0);
+            }
+        }
+        _ => crate::fault::runtime_fault(&format!(
+            "Runtime error: cannot write index {idx} into {}",
+            kind_name(tag)
+        )),
+    }
+}
+
+/// Fault a write through a key that is neither a whole number nor a String.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_union_set_bad_key(key: *const u8) {
+    let tag = if key.is_null() { TAG_NULL } else { (*(key as *const TaggedVal)).tag };
+    let kind = if matches!(tag, TAG_FLOAT32 | TAG_FLOAT64) { "a fractional number" } else { kind_name(tag) };
+    crate::fault::runtime_fault(&format!("Runtime error: cannot write with {kind} as the key"))
+}
+
 /// Integer index `v[i]` on a dynamically-typed (`AnyVal`/union) boxed value `tv`, dispatching on the
 /// RUNTIME tag (spec §7.1). Returns an OWNED +1 `TaggedVal*` (null = `Null`); `tv` is borrowed.
 ///   - TAG_ARRAY  → the element (negative / out-of-range index is a runtime error, as for typed arrays).
