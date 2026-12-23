@@ -1,0 +1,18 @@
+// Micro: updating a field of a record held in a map, `m[k]["n"] = m[k]["n"] + 1`.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+
+type S = { "n": Int32, "name": String }
+
+val bump = (m: { String: S }, keys: String[], n: Int32): Null =>
+  range(0, n).for(i =>
+    val k = keys[i % 1000]
+    m[k]["n"] = (m[k]["n"] ?? 0) + 1
+  )
+
+val keys = range(0, 1000).map(i => "key-${i}")
+val m: { String: S } = {}
+keys.for(k => m[k] = { "n": 0, "name": k })
+bump(m, keys, 30000000)
+print(toString(m["key-1"]["n"] ?? 0))

@@ -1093,34 +1093,6 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
     let mut keyed_module = module.clone();
     pre_resolve_imports(&mut keyed_module, &effective_base, &mut imported, &mut visiting);
 
-    let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
-    let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
-    let mut import_overloads: HashMap<(String, String), Vec<(Type, String)>> = HashMap::new();
-    for (path, imp_module) in &imported {
-        // Build the export view via ModuleSignature (the same path lin-compile uses) so that an
-        // OVERLOADED export name (e.g. a 2-arg and 3-arg `range`, ADR-014) is handled correctly:
-        // `exports` carries the PRIMARY (first) overload — not a last-wins HashMap collision that
-        // would otherwise leave the call site resolving against the wrong arm — and the full member
-        // set is fed into `import_overloads` so arity-based selection works in this lightweight
-        // analysis just as it does in the real compile.
-        let sig = lin_check::ModuleSignature::from_module(imp_module);
-        for (name, ty) in sig.exports {
-            import_type_map.insert((path.clone(), name), ty);
-        }
-        for (name, members) in sig.overloads {
-            import_overloads.insert(
-                (path.clone(), name),
-                members.into_iter().map(|o| (o.ty, o.symbol)).collect(),
-            );
-        }
-        // Imported `type` declarations live on `exported_types`, NOT in the val-export map
-        // above. They must be registered into `import_type_decls` or imported type aliases
-        // used in annotations resolve as "Unknown type" (mirrors lin-compile's import path).
-        for (name, decl) in &imp_module.exported_types {
-            import_type_decls.insert((path.clone(), name.clone()), decl.clone());
-        }
-    }
-
     let mut checker = Checker::new();
     // Same identity model as lin-compile: the analysed buffer gets its own tag (it has no path
     // here, and every real module's tag is a hash of a `.lin` path, so this cannot collide) and
@@ -1129,9 +1101,7 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
     checker.set_module_tag_avoiding(Type::module_tag_for("<buffer>"), imported.values().map(|m| m.generic_tv_base));
     checker.import_module_tags = imported.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
     checker.seed_foreign_decls(imported.values().flat_map(|m| m.decls.iter()));
-    checker.import_types = import_type_map;
-    checker.import_overloads = import_overloads;
-    checker.import_type_decls = import_type_decls;
+    register_imports(&mut checker, &imported);
     // Record every expression's type so dot completion can type any receiver (`f(x).▮`).
     checker.record_expr_types = true;
 
@@ -1521,26 +1491,11 @@ fn pre_resolve_imports_in(
 
             pre_resolve_imports_in(&mut ast_mod, &child_base, root, cache, visiting);
 
-            let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
-            let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> =
-                HashMap::new();
-            for (dep_path, dep_module) in cache.iter() {
-                for (name, ty) in extract_exports(dep_module.as_ref()) {
-                    import_type_map.insert((dep_path.clone(), name), ty);
-                }
-                // Register imported `type` declarations so transitively-imported types
-                // (a local module importing types from another local module) also resolve.
-                for (name, decl) in &dep_module.exported_types {
-                    import_type_decls.insert((dep_path.clone(), name.clone()), decl.clone());
-                }
-            }
-
             let mut checker = Checker::new();
             checker.set_module_tag_avoiding(tag, cache.values().map(|m| m.generic_tv_base));
             checker.import_module_tags = cache.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
             checker.seed_foreign_decls(cache.values().flat_map(|m| m.decls.iter()));
-            checker.import_types = import_type_map;
-            checker.import_type_decls = import_type_decls;
+            register_imports(&mut checker, cache);
             // Trusted stdlib modules legitimately reference `lin_*` intrinsics (ADR-032); allow
             // them here so resolving an imported `std/...` dependency doesn't spuriously error.
             let is_stdlib = stdlib_source(spelling.as_str()).is_some();
@@ -3425,6 +3380,24 @@ fn userland_completion_items(
     out
 }
 
+/// Give `checker` what the resolved `modules` export, as lin-compile does: built through
+/// `ModuleSignature` so that an overloaded name (`range` with two or three arguments) keeps every
+/// member, and with the `type` declarations, which are not in the value exports.
+fn register_imports(checker: &mut Checker, modules: &HashMap<String, Arc<TypedModule>>) {
+    for (path, module) in modules {
+        let signature = lin_check::ModuleSignature::from_module(module);
+        for (name, ty) in signature.exports {
+            checker.import_types.insert((path.clone(), name), ty);
+        }
+        for (name, members) in signature.overloads {
+            checker.import_overloads.insert((path.clone(), name), members.into_iter().map(|o| (o.ty, o.symbol)).collect());
+        }
+        for (name, decl) in &module.exported_types {
+            checker.import_type_decls.insert((path.clone(), name.clone()), decl.clone());
+        }
+    }
+}
+
 /// Type-check a single stdlib module (resolving its own imports first) and return its genuinely
 /// `export`ed `val`s as `(name, Type)`. The export flag is read from the PARSED AST (the typed
 /// module drops it), so private helpers like `_bisect` — declared `val`, not `export val` — are NOT
@@ -3447,13 +3420,6 @@ fn stdlib_module_exports(module_id: &str) -> Vec<(String, Type)> {
     let mut visiting: HashSet<String> = HashSet::new();
     pre_resolve_imports(&mut ast, &base, &mut cache, &mut visiting);
 
-    let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
-    for (dep_path, dep_module) in cache.iter() {
-        for (name, ty) in extract_exports(dep_module.as_ref()) {
-            import_type_map.insert((dep_path.clone(), name), ty);
-        }
-    }
-
     // The genuinely-`export`ed names, read from the AST (the typed module drops the flag — see
     // `ast_exported_names`). We INTERSECT the typed name→type pairs with this set so only real
     // exports become dot-completion candidates; private helpers like `_bisect` (declared `val`, not
@@ -3465,7 +3431,7 @@ fn stdlib_module_exports(module_id: &str) -> Vec<(String, Type)> {
     // path), so same-named types from different modules stay distinct (ADR-040).
     checker.set_module_tag_avoiding(Type::module_tag_for(module_id), cache.values().map(|m| m.generic_tv_base));
     checker.import_module_tags = cache.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
-    checker.import_types = import_type_map;
+    register_imports(&mut checker, &cache);
     // Trusted stdlib: it legitimately references `lin_*` intrinsics and forwards AnyVal (ADR-032).
     checker.lenient_json = true;
     checker.allow_intrinsics = true;

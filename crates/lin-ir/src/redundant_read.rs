@@ -31,6 +31,13 @@
 //! `Coerce` edges propagate alias information.  If temp `b` is an alias of `obj`, a write
 //! through `b` invalidates `obj`'s available reads.
 //!
+//! # Records projected out of a map
+//!
+//! A string-key read of a `{ String: R }` map hands back a counted pointer to the stored record, or
+//! a fresh copy when the stored one is wider than `R`. The second of two such reads becomes a `Copy`
+//! and a `Retain` only when nothing can be written between them and nothing is written while it is
+//! still read, so that which of the two it is cannot be told.
+//!
 //! # RC safety
 //!
 //! Replacing `Index { dst: t2, .. }` with `Copy { dst: t2, src: t1 }` is RC-safe because:
@@ -113,6 +120,9 @@ fn run_fn(func: &mut LinFunction, writes: Option<&crate::rc_elide::Writes>) {
     // We collect first, then apply, to avoid borrow conflicts.
     let mut replacements: Vec<(usize, usize, Temp, Temp)> = Vec::new(); // (bi, ii, old_dst, new_src)
 
+    // Reads of records out of maps to become a `Copy` and a `Retain` of an earlier one.
+    let mut shared_records: Vec<(usize, usize, Temp, Temp)> = Vec::new();
+
     // Pre-scan all blocks for Const::Str instructions so classify_key can recognise
     // a string-literal key temp (whose runtime type is `Str`, not `StrLit`) as a
     // canonical ReadKey::Field. Two `Const { val: Str("k"), .. }` temps in the same
@@ -128,6 +138,8 @@ fn run_fn(func: &mut LinFunction, writes: Option<&crate::rc_elide::Writes>) {
 
     for (bi, block) in func.blocks.iter().enumerate() {
         let mut avail: AvailMap = HashMap::new();
+        // Records read out of maps: ended by any write, so kept apart from `avail`.
+        let mut records: HashMap<(Temp, ReadKey), Temp> = HashMap::new();
         // alias_map: temp → canonical alias root (tracks Copy/Bind/Coerce aliases within block)
         let mut alias_map: HashMap<Temp, Temp> = HashMap::new();
         // Track which temps have "escaped" (passed to a call or container store earlier in block).
@@ -162,6 +174,31 @@ fn run_fn(func: &mut LinFunction, writes: Option<&crate::rc_elide::Writes>) {
             if kills_reads {
                 avail.clear();
                 gvget_canon.clear();
+            }
+            if kills_reads || is_write(instr) {
+                records.clear();
+            }
+            if let Instruction::Release { val, .. } = instr {
+                records.retain(|_, first| first != val);
+            }
+            records.retain(|(root, key), first| {
+                !defs.contains(root) && !defs.contains(first) && !matches!(key, ReadKey::TempKey(t) if defs.contains(t))
+            });
+            if let Instruction::Index { dst, object, key, obj_ty: lin_check::types::Type::Map { .. }, key_ty, result_ty, .. } = instr {
+                use lin_check::types::Type;
+                if matches!(key_ty, Type::Str | Type::StrLit(_)) && crate::lower::is_nullable_sealed_record(result_ty) {
+                    if let Some(read_key) = classify_key(*key, key_ty, &func.temp_types, &str_consts) {
+                        let at = (alias_root(*object, &alias_map), read_key);
+                        match records.get(&at) {
+                            Some(&first) if only_read_until_written(func, bi, ii, *dst) => {
+                                shared_records.push((bi, ii, *dst, first));
+                            }
+                            _ => {
+                                records.insert(at, *dst);
+                            }
+                        }
+                    }
+                }
             }
             match instr {
                 Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, .. } => {
@@ -444,6 +481,94 @@ fn run_fn(func: &mut LinFunction, writes: Option<&crate::rc_elide::Writes>) {
         }
         let _ = ty;
     }
+
+    // Last first, so that the inserted `Retain` does not shift a position still to be replaced.
+    shared_records.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    for (bi, ii, dst, first) in shared_records {
+        let ty = func.temp_types[&dst].clone();
+        let block = &mut func.blocks[bi];
+        let have_spans = block.instr_spans.len() == block.instructions.len();
+        block.instructions[ii] = Instruction::Copy { dst, src: first };
+        block.instructions.insert(ii + 1, Instruction::Retain { val: dst, ty });
+        if have_spans {
+            block.instr_spans.insert(ii + 1, block.instr_spans[ii]);
+        }
+    }
+}
+
+/// An instruction that changes something a later read could see.
+fn is_write(instr: &Instruction) -> bool {
+    matches!(
+        instr,
+        Instruction::FieldSet { .. }
+            | Instruction::IndexSet { .. }
+            | Instruction::CellSet { .. }
+            | Instruction::GlobalValSet { .. }
+            | Instruction::Call { .. }
+    )
+}
+
+/// Whether the record read into `dst` is only inspected, and never after a write that follows the
+/// read on some path.
+fn only_read_until_written(func: &LinFunction, bi: usize, ii: usize, dst: Temp) -> bool {
+    let mut names = HashSet::from([dst]);
+    loop {
+        let before = names.len();
+        for instr in func.blocks.iter().flat_map(|b| &b.instructions) {
+            if let Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } | Instruction::Coerce { dst, src, .. } = instr {
+                if names.contains(src) {
+                    names.insert(*dst);
+                }
+            }
+        }
+        if names.len() == before {
+            break;
+        }
+    }
+    let index: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let mut seen = HashSet::new();
+    let mut pending = vec![(bi, ii + 1, false)];
+    while let Some((bi, start, mut written)) = pending.pop() {
+        let block = &func.blocks[bi];
+        let mut redefined = false;
+        for instr in &block.instructions[start..] {
+            let (uses, defs) = instr_use_def(instr);
+            // Reaching the read again starts over with a new record.
+            if defs.contains(&dst) {
+                redefined = true;
+                break;
+            }
+            if uses.iter().any(|t| names.contains(t)) {
+                let inspects = match instr {
+                    Instruction::Release { .. } => continue,
+                    Instruction::FieldGet { .. }
+                    | Instruction::Binary { .. }
+                    | Instruction::IsType { .. }
+                    | Instruction::Copy { .. }
+                    | Instruction::Bind { .. }
+                    | Instruction::Coerce { .. } => true,
+                    _ => false,
+                };
+                if !inspects || written {
+                    return false;
+                }
+            }
+            written |= is_write(instr) || matches!(instr, Instruction::CallIntrinsic { intrinsic, .. } if intrinsic_may_mutate(intrinsic));
+        }
+        if redefined {
+            continue;
+        }
+        if crate::liveness::terminator_uses(&block.terminator).iter().any(|t| names.contains(t)) {
+            return false;
+        }
+        for next in crate::rc_exact::successors(&block.terminator) {
+            let next = index[&next];
+            if seen.insert((next, written)) {
+                pending.push((next, 0, written));
+            }
+        }
+    }
+    true
 }
 
 /// Get the canonical alias root of a temp (path-compressed union-find over alias_map).
