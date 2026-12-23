@@ -1954,6 +1954,9 @@ pub(crate) unsafe fn seal_stored_into_global_record(rec: *const u8, val: *const 
 /// [`lin_record_set_field`] over an explicit NamedDesc (see [`record_get_field_found_desc`]).
 pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_bytes: &[u8], val: *const u8) {
     immut_check_desc(named_desc);
+    if *((sealed as *const u32).add(1)) & READ_ONLY_BIT != 0 {
+        crate::view::fault_read_only_record();
+    }
     if *(sealed as *const u32) == crate::string::IMMORTAL_RC {
         crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
     }

@@ -282,7 +282,7 @@ unsafe fn view_record_list(arr: *mut LinArray, layout: *const Layout, depth: u32
             crate::array::lin_sealed_ptr_array_push(out, (*value).payload as *mut u8);
         } else {
             let copy = crate::typed_decode::typed_struct_of(value, row);
-            *((copy as *mut u32).add(1)) |= crate::sealed::READ_ONLY_BIT;
+            make_read_only(copy);
             crate::array::lin_sealed_ptr_array_push_owned(out, copy);
         }
         if let Some(viewed) = viewed {
@@ -316,9 +316,67 @@ pub(crate) fn fault_read_only() -> ! {
     crate::fault::runtime_fault(READ_ONLY)
 }
 
+const READ_ONLY_RECORD: &str = "Runtime error: this record was copied when it was converted to its type, so a write to it would be lost. Decode it with `T.fromJson(value)` (`T[].fromJson(value)` for a list) to get records you can change";
+
+#[cold]
+pub(crate) fn fault_read_only_record() -> ! {
+    crate::fault::runtime_fault(READ_ONLY_RECORD)
+}
+
+/// The fault of a store that generated code makes into a read-only record.
 #[no_mangle]
 pub extern "C-unwind" fn lin_fault_read_only_record() {
-    fault_read_only()
+    fault_read_only_record()
+}
+
+/// Mark a record that a conversion made by copying, so that a write to it faults rather than being
+/// lost. The program's stores look for the mark only in the records listed in `CopiedRecords`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_record_make_read_only(record: *mut u8) {
+    if !record.is_null() {
+        make_read_only(record);
+    }
+}
+
+/// Whether `value` is held by the copy being built and by nothing else. A value the source also holds
+/// is the original, and stays writable.
+unsafe fn is_copy(value: *const u8) -> bool {
+    !value.is_null() && crate::string::rc_peek(value as *const u32) == 1
+}
+
+/// Make a record that was copied for a view, and everything copied with it, fault when written.
+unsafe fn make_read_only(record: *mut u8) {
+    *((record as *mut u32).add(1)) |= crate::sealed::READ_ONLY_BIT;
+    let desc = *((record.add(8)) as *const *const u8);
+    crate::sealed::for_each_slot(record, desc, 0, |slot| make_slot_read_only(slot));
+}
+
+unsafe fn make_slot_read_only(slot: crate::sealed::Slot) {
+    use crate::sealed::{PtrKind, Slot};
+    match slot {
+        Slot::Ptr(PtrKind::Sealed, p) if is_copy(*p) => make_read_only(*p),
+        Slot::Ptr(PtrKind::Array, p) if is_copy(*p) => make_array_read_only(*p as *mut LinArray),
+        Slot::Tagged(value) if (*value).tag == TAG_RECORD && is_copy((*value).payload as *const u8) => {
+            make_read_only((*value).payload as *mut u8)
+        }
+        Slot::Tagged(value) if (*value).tag == TAG_ARRAY && is_copy((*value).payload as *const u8) => {
+            make_array_read_only((*value).payload as *mut LinArray)
+        }
+        _ => {}
+    }
+}
+
+unsafe fn make_array_read_only(arr: *mut LinArray) {
+    if (*arr).elem_tag != SEALED_PTR_ARRAY_TAG {
+        return;
+    }
+    for i in 0..(*arr).len as usize {
+        let record = *((*arr).data as *const *mut u8).add(i);
+        if is_copy(record) {
+            make_read_only(record);
+        }
+    }
+    crate::array::seal_read_only_copy(arr);
 }
 
 // The map writers of a program that can hold a copy. The ordinary writers cannot unwind and do not

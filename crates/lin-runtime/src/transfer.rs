@@ -179,7 +179,7 @@ unsafe fn clone_sealed(src: *const u8) -> *mut u8 {
     if src.is_null() {
         return std::ptr::null_mut();
     }
-    let size = *((src as *const u32).add(1)) as usize;
+    let size = crate::sealed::header_size(src);
     let desc = *((src.add(8)) as *const *const u8);   // heap descriptor @ 8
     let named_desc = *((src.add(16)) as *const *const u8); // named descriptor @ 16 (SEALED_HEADER=24)
     let fresh = crate::sealed::lin_sealed_alloc(size, desc, named_desc);

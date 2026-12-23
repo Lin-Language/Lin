@@ -975,9 +975,80 @@ pub fn is_concrete_rc_ty(ty: &Type) -> bool {
 
 /// Whether any module reads a value through `lin_view_as`.
 pub fn program_reads_views(modules: &[&LinModule]) -> bool {
-    modules.iter().flat_map(|m| &m.functions).flat_map(|f| &f.blocks).flat_map(|b| &b.instructions).any(|i| {
-        matches!(i, Instruction::CallIntrinsic { intrinsic: Intrinsic::FromJson { view: true, .. }, .. })
+    view_targets(modules).next().is_some()
+}
+
+type ViewTarget<'a> = (&'a Type, &'a [(String, Type)]);
+
+fn view_targets<'a>(modules: &'a [&'a LinModule]) -> impl Iterator<Item = ViewTarget<'a>> {
+    modules.iter().flat_map(|m| &m.functions).flat_map(|f| &f.blocks).flat_map(|b| &b.instructions).filter_map(|i| match i {
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::FromJson { view: true, target, named_defs, .. }, .. } => {
+            Some((&**target, named_defs.as_slice()))
+        }
+        _ => None,
     })
+}
+
+/// The records a view may have to copy, and so make read-only: every record type that a view's target
+/// holds, known by its field names.
+#[derive(Clone, Default)]
+pub struct CopiedRecords {
+    fields: std::collections::HashSet<Vec<String>>,
+    /// A target holds a type whose records cannot be listed.
+    any: bool,
+}
+
+impl CopiedRecords {
+    pub fn of(modules: &[&LinModule]) -> Self {
+        let mut found = CopiedRecords::default();
+        for (target, named) in view_targets(modules) {
+            found.add_target(target, named);
+        }
+        found
+    }
+
+    /// Record that the program converts to `target` by copying.
+    pub fn add_target(&mut self, target: &Type, named: &[(String, Type)]) {
+        self.add(target, named, &mut Vec::new());
+    }
+
+    pub fn may_hold<'a>(&self, fields: impl Iterator<Item = &'a String>) -> bool {
+        if self.any {
+            return true;
+        }
+        if self.fields.is_empty() {
+            return false;
+        }
+        let mut names: Vec<String> = fields.cloned().collect();
+        names.sort_unstable();
+        self.fields.contains(&names)
+    }
+
+    fn add<'a>(&mut self, ty: &'a Type, named: &'a [(String, Type)], seen: &mut Vec<&'a str>) {
+        match ty {
+            Type::Object { fields, .. } => {
+                let mut names: Vec<String> = fields.keys().cloned().collect();
+                names.sort_unstable();
+                self.fields.insert(names);
+                fields.values().for_each(|t| self.add(t, named, seen));
+            }
+            Type::Array(t) | Type::Map { value: t, .. } => self.add(t, named, seen),
+            Type::FixedArray(ts) | Type::Union(ts) => ts.iter().for_each(|t| self.add(t, named, seen)),
+            Type::Named(name) => {
+                if !seen.contains(&name.as_str()) {
+                    seen.push(name);
+                    match named.iter().find(|(n, _)| n == name) {
+                        Some((_, t)) => self.add(t, named, seen),
+                        None => self.any = true,
+                    }
+                }
+            }
+            Type::Null | Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8
+            | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::Float32 | Type::Float64 | Type::Str
+            | Type::StrLit(_) | Type::IntLit(_) => {}
+            _ => self.any = true,
+        }
+    }
 }
 
 /// Whether the program really spawns an async boundary: some function reachable from the entry module's top level

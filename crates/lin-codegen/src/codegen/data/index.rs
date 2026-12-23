@@ -2596,12 +2596,14 @@ impl<'ctx> Codegen<'ctx> {
         }
         let (offset, _total) = Self::sealed_field_layout(&fields, field);
         self.verify_layout("lin_verify_record_layout", base, &fields);
+        self.emit_read_only_check(base, &fields);
         let offset = self.context.i64_type().const_int(offset, false);
         Some(unsafe { self.builder.gep(self.context.i8_type(), base, &[offset], "append_fld_p") })
     }
 
-    fn emit_read_only_check(&mut self, base: inkwell::values::PointerValue<'ctx>) {
-        if std::env::var_os("LIN_NO_RO_CHECK").is_some() {
+    /// Fault where the record about to be written is a read-only copy (`view.rs`).
+    fn emit_read_only_check(&mut self, base: inkwell::values::PointerValue<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
+        if !self.copied_records.may_hold(fields.keys()) {
             return;
         }
         let i8_ty = self.context.i8_type();
@@ -2656,7 +2658,7 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.gep(self.context.i8_type(), base, &[i64_ty.const_int(offset, false)], "sealed_set_fld_p")
         };
         let raw_nr = val_repr.nullable_record_fields().is_some();
-        self.emit_read_only_check(base);
+        self.emit_read_only_check(base, &fields);
         if self.verify_immut.is_some() {
             let ptr_ty = self.context.ptr_type(AddressSpace::default());
             let chk = self.get_or_declare_fn("lin_immut_check_record", self.context.void_type().fn_type(&[ptr_ty.into()], false));
