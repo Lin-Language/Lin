@@ -229,6 +229,9 @@ pub enum Intrinsic {
         /// Run `lin_view_as` instead: convert nothing but storage, and only where `target` needs
         /// other storage than the value has (`lower::narrowed_chain`).
         view: bool,
+        /// The argument is the path of a JSON file, not a parsed value: `lin_read_json_typed`
+        /// (`json_source_fuse`).
+        from_file: bool,
     },
     /// Fault unless the `AnyVal` argument has the shape of `target`. Changes nothing.
     CheckShape {
