@@ -12332,3 +12332,56 @@ zz({ "x": 5 })
         assert_eq!(out, want);
     }
 }
+
+// #1217
+#[test]
+fn test_a_tuple_slot_of_a_union_holds_a_literal_as_the_union() {
+    let src = r##"import { print } from "std/io"
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type E = C | Q
+type T = [E, Int32]
+type H = { "t": T }
+val set = (e: E | Null, n: Int32): Null =>
+  if e is Q then e["w"] = n
+val id = <X>(x: X): X => x
+val mk = (): T => [{ "kind": "q", "w": 1 }, 1]
+val direct: [E, Int32] = [{ "kind": "q", "w": 1 }, 1]
+set(direct[0], 2)
+print(direct)
+val returned = mk()
+set(returned[0], 3)
+print(returned)
+val h: H = { "t": [{ "kind": "q", "w": 1 }, 1] }
+set(h["t"][0], 4)
+print(h)
+val l: T[] = [[{ "kind": "q", "w": 1 }, 1]]
+set(l[0][0], 5)
+print(l)
+val m: { String: T } = { "k": [{ "kind": "q", "w": 1 }, 1] }
+val got = m["k"]
+if got != null then set(got[0], 6)
+print(m)
+val n: [E | Null, Int32] = [{ "kind": "q", "w": 1 }, 1]
+set(n[0], 7)
+print(n)
+val g: T = id([{ "kind": "q", "w": 1 }, 1])
+set(g[0], 8)
+print(g)
+"##;
+    let want = [
+        r#"[{"kind": "q", "w": 2}, 1]"#,
+        r#"[{"kind": "q", "w": 3}, 1]"#,
+        r#"{"t": [{"kind": "q", "w": 4}, 1]}"#,
+        r#"[[{"kind": "q", "w": 5}, 1]]"#,
+        r#"{"k": [{"kind": "q", "w": 6}, 1]}"#,
+        r#"[{"kind": "q", "w": 7}, 1]"#,
+        r#"[{"kind": "q", "w": 8}, 1]"#,
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
