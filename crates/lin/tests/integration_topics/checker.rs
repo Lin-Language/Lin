@@ -5027,3 +5027,33 @@ fn assert_advice_compiles(stderr: &str, decls: &str) {
     );
     assert_eq!(run(&pasted), ["false"], "`{advice}` does not compile");
 }
+
+/// A reducer whose accumulator cannot be the whole expected union, under each literal seed.
+#[test]
+fn test_a_literal_seed_fixes_the_type_parameter_over_the_expected_union() {
+    let cases = [
+        ("Int32[]", "[1, 2]", "Int32 | String", "xs.reduce(0, (acc, x) => acc + x)", "3"),
+        ("Int32[]", "[1, 2]", "Int64 | String", "xs.reduce(-1, (acc, x) => acc + x)", "2"),
+        ("Int64[]", "[3000000000, 1]", "Int64 | String", "xs.reduce(0, (acc, x) => acc + x)", "3000000001"),
+        ("Float64[]", "[1.5, 2.0]", "Float64 | Null", "xs.reduce(0.0, (acc, x) => acc + x)", "3.5"),
+        ("Float64[]", "[1.5, 2.0]", "Float64 | String", "xs.reduce(0, (acc, x) => acc + x)", "3.5"),
+        ("Int32[]", "[1, 2]", "Int64 | Float64", "xs.reduce(0, (acc, x) => acc + x)", "3"),
+        ("Int32[]", "[1, 2]", "Int32[] | String", "xs.reduce([], (acc, x) => [...acc, x])", "[1, 2]"),
+        ("Int64[]", "[1, 2]", "Int64[] | Null", "xs.reduce([], (acc, x) => [...acc, x])", "[1, 2]"),
+        ("Int32[]", "[1, 2]", "Int64[] | String", "xs.reduce([0], (acc, x) => [...acc, x])", "[0, 1, 2]"),
+        ("String[]", "[\"a\"]", "{ String: Int32 } | String", "xs.reduce({}, (acc, x) => { ...acc, [x]: 1 })", "{\"a\": 1}"),
+        ("String[]", "[\"a\", \"b\"]", "String | Null", "xs.reduce(\"\", (acc, x) => acc.trim().padEnd(2, x))", "aa"),
+        ("Int32[]", "[1, 2]", "Boolean | String", "xs.reduce(true, (acc, x) => !acc)", "true"),
+    ];
+    for (input, value, ty, call, printed) in cases {
+        for body in [
+            format!("val f = (xs: {input}): {ty} => {call}\nprint(toString(f({value})))"),
+            format!("val xs: {input} = {value}\nval r: {ty} = {call}\nprint(toString(r))"),
+        ] {
+            let src = format!(
+                "import {{ print }} from \"std/io\"\nimport {{ toString, trim, padEnd }} from \"std/string\"\nimport {{ reduce }} from \"std/iter\"\n{body}"
+            );
+            assert_eq!(run(&src), [printed], "{body}");
+        }
+    }
+}

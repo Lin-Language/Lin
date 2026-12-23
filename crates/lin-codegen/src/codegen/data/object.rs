@@ -3527,6 +3527,13 @@ impl<'ctx> Codegen<'ctx> {
         let refs: Vec<(&dyn inkwell::values::BasicValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> =
             incoming.iter().map(|(v, b)| (v as &dyn inkwell::values::BasicValue<'ctx>, *b)).collect();
         phi.add_incoming(&refs);
+        if !self.copied_records.is_empty() {
+            let inherit = self.get_or_declare_fn(
+                "lin_sumnode_inherit_mark",
+                self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
+            );
+            self.builder.call(inherit, &[container.into(), phi.as_basic_value().into()], "");
+        }
         self.builder.r#return(Some(&phi.as_basic_value()));
         if let Some(b) = saved_block {
             self.builder.position_at_end(b);

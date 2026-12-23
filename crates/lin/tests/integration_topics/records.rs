@@ -11651,6 +11651,103 @@ print("${wrong is N} ${expr(wrong, n)} ${arm(wrong, n)}")
     assert_eq!(out, ["false false false", "true true true", "false false false"]);
 }
 
+// An element that had to be copied when a list was converted faults on every kind of write, so no
+// write is lost.
+#[test]
+fn test_a_write_to_a_record_copied_from_a_list_narrowed_by_is_faults() {
+    const PRELUDE: &str = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { for } from "std/iter"
+type In = { "n": Int32 }
+type P = { "id": Int32, "s": String, "tags": Int32[], "in": In }
+type Ps = P[]
+type Grid = P[][]
+val row = (): AnyVal => { "id": 1, "s": "a", "tags": [1], "in": { "n": 1 }, "x": true }
+"##;
+    let writes = [
+        r#"l[0]["id"] = 5"#,
+        "val p = l[0]\n  p[\"id\"] = 5",
+        "val a: AnyVal = l[0]\n  a[\"id\"] = 5",
+        "val p = l[0]\n  p[\"s\"] = \"${p[\"s\"]}b\"",
+        "val p = l[0]\n  p[\"tags\"] = [...p[\"tags\"], 2]",
+        r#"l[0]["in"]["n"] = 5"#,
+        "val i = l[0][\"in\"]\n  i[\"n\"] = 5",
+        r#"l.for(e => e["id"] = 5)"#,
+    ];
+    for write in writes {
+        let src = format!(
+            "{PRELUDE}val f = (l: Ps): Null =>\n  {write}\n  print(\"written\")\n  return null\nval v: AnyVal = [row()]\nif v is Ps then\n  f(v)\n"
+        );
+        let out = run_expect_err(&src);
+        assert!(out.contains("this record was copied"), "{write}: {out}");
+    }
+    let src = format!(
+        r##"{PRELUDE}val f = (g: Grid): Null =>
+  g[0][0]["id"] = 5
+  return null
+val v: AnyVal = [[row()]]
+if v is Grid then
+  f(v)
+"##
+    );
+    assert!(run_expect_err(&src).contains("this record was copied"));
+}
+
+// A copied record reads like any other, its spread is writable, shared containers stay shared, and
+// records that did not have to be copied stay writable.
+#[test]
+fn test_a_record_copied_from_a_list_narrowed_by_is_reads_as_any_record() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { toJson } from "std/json"
+import { async, await } from "std/async"
+type P = { "id": Int32, "tags": Int32[] }
+type Ps = P[]
+val f = (l: Ps): Null =>
+  val p = l[0]
+  print(p)
+  print(p.toJson())
+  print(p == { "id": 1, "tags": [1] })
+  val c = { ...p }
+  c["id"] = 9
+  print(c)
+  p["tags"].push(2)
+  print(await(async(() =>
+    p["id"] = 3
+    return p["id"]
+  )))
+  return null
+val v: AnyVal = [{ "id": 1, "tags": [1], "x": true }]
+if v is Ps then
+  f(v)
+print(v)
+val own: AnyVal = [{ "id": 1, "tags": [] }]
+if own is Ps then
+  own[0]["id"] = 4
+print(own)
+val decoded = Ps.fromJson(v)
+if decoded is Ps then
+  decoded[0]["id"] = 7
+  print(decoded)
+"##;
+    let want = [
+        r#"{"id": 1, "tags": [1]}"#,
+        r#"{"id":1,"tags":[1]}"#,
+        "true",
+        r#"{"id": 9, "tags": [1]}"#,
+        "3",
+        r#"[{"id": 1, "tags": [1, 2], "x": true}]"#,
+        r#"[{"id": 4, "tags": []}]"#,
+        r#"[{"id": 7, "tags": [1, 2]}]"#,
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
 const COMPUTED_KEY_RECORD: &str = r#"type In = { "x": Int32 }
 type Ints = Int32[]
 type Shape = { "kind": "sq", "s": Int32 } | { "kind": "ci", "r": Int32 }
