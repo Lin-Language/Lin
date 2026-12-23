@@ -1,0 +1,281 @@
+//! Appending to a string in place (PERFORMANCE.md § Strings).
+//!
+//! The ownership facts are already in the IR: an interpolation that overwrites a variable, or whose
+//! first part is a loop's accumulator released right after it, consumes that string. Such a build
+//! calls `lin_string_append`, which extends the string when its runtime count is exactly the number
+//! of references about to go. Counting is unchanged either way, so no pass and no verifier sees a
+//! difference: only the address of the released string may have moved.
+
+use std::collections::{HashMap, HashSet};
+
+use inkwell::values::{BasicValueEnum, PointerValue};
+use inkwell::AddressSpace;
+use lin_check::types::Type;
+use lin_ir::ir as lir;
+use lin_ir::ir::{Instruction, Terminator};
+use lin_ir::liveness::{instr_use_def, terminator_uses, Liveness};
+
+use super::builder_ext::BuilderExt;
+use super::Codegen;
+
+/// The variable the build's result overwrites.
+pub(crate) enum Slot {
+    Cell(lir::Temp),
+    Global(usize),
+    Field { object: lir::Temp, field: String },
+    /// A parameter of a self-tail-calling function, by position among the user parameters.
+    TailParam(usize),
+}
+
+pub(crate) struct Plan {
+    /// Temps holding the first part's string: a moved string is rebound in all of them.
+    pub(crate) members: Vec<lir::Temp>,
+    /// How many of those references are released right after the build.
+    pub(crate) releases: u32,
+    pub(crate) slot: Option<Slot>,
+}
+
+fn is_str(func: &lir::LinFunction, t: lir::Temp) -> bool {
+    matches!(func.temp_types.get(&t), Some(Type::Str | Type::StrLit(_)))
+}
+
+/// `(dst, src)` when `dst` may be, or point into, the memory of `src`: the same string under another
+/// name, or a box borrowing it.
+fn alias_step(ins: &Instruction) -> Option<(lir::Temp, lir::Temp)> {
+    match ins {
+        Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } | Instruction::Coerce { dst, src, .. } => {
+            Some((*dst, *src))
+        }
+        Instruction::CallIntrinsic { dst, intrinsic: lir::Intrinsic::ToString | lir::Intrinsic::UnboxPtr, args, .. } => {
+            Some((*dst, *args.first()?))
+        }
+        _ => None,
+    }
+}
+
+/// The temp the first part's string came from, following `source` steps back.
+fn root_of(first: lir::Temp, source: &HashMap<lir::Temp, lir::Temp>) -> lir::Temp {
+    let mut root = first;
+    let mut seen = HashSet::from([root]);
+    while let Some(&s) = source.get(&root) {
+        if !seen.insert(s) {
+            break;
+        }
+        root = s;
+    }
+    root
+}
+
+/// Every temp that may reach the memory of `root`'s string. The `joins` the result flows through hold
+/// the result there, not the old string.
+fn reach_of(func: &lir::LinFunction, root: lir::Temp, joins: &HashSet<lir::Temp>) -> HashSet<lir::Temp> {
+    let mut reach = HashSet::from([root]);
+    loop {
+        let before = reach.len();
+        for ins in func.blocks.iter().flat_map(|b| &b.instructions) {
+            match ins {
+                Instruction::Phi { dst, incomings, .. } => {
+                    if !joins.contains(dst) && incomings.iter().any(|(t, _)| reach.contains(t)) {
+                        reach.insert(*dst);
+                    }
+                }
+                _ => {
+                    if let Some((dst, src)) = alias_step(ins) {
+                        if reach.contains(&src) {
+                            reach.insert(dst);
+                        }
+                    }
+                }
+            }
+        }
+        if reach.len() == before {
+            break;
+        }
+    }
+    reach
+}
+
+/// The temps holding `root`'s string itself.
+fn members_of(func: &lir::LinFunction, root: lir::Temp) -> Vec<lir::Temp> {
+    let mut members = vec![root];
+    let mut i = 0;
+    while i < members.len() {
+        for ins in func.blocks.iter().flat_map(|b| &b.instructions) {
+            if let Some((dst, src)) = alias_step(ins) {
+                if src == members[i] && is_str(func, dst) && is_str(func, src) && !members.contains(&dst) {
+                    members.push(dst);
+                }
+            }
+        }
+        i += 1;
+    }
+    members
+}
+
+/// What happens to the first part and the `result` straight after a build: how many references to
+/// `members` are released, and the variable the result is stored into. A store may be behind the
+/// joins of an `if` or `match` whose value the build is.
+fn follow<'a>(
+    func: &'a lir::LinFunction,
+    mut block: &'a lir::BasicBlock,
+    mut at: usize,
+    mut result: lir::Temp,
+    members: &[lir::Temp],
+    joins: &mut HashSet<lir::Temp>,
+) -> (u32, Option<Slot>) {
+    let mut releases = 0u32;
+    let mut visited = HashSet::from([block.id]);
+    loop {
+        while let Some(next) = block.instructions.get(at) {
+            let store = match next {
+                Instruction::Release { val, .. } => {
+                    releases += members.contains(val) as u32;
+                    None
+                }
+                Instruction::FreeBoxShell { val } if !members.contains(val) => None,
+                Instruction::Retain { val, .. } if *val == result => None,
+                Instruction::DebugDeclare { .. } => None,
+                Instruction::CellSet { cell, value, ty: Type::Str } if *value == result => Some(Slot::Cell(*cell)),
+                Instruction::GlobalValSet { slot, value, ty: Type::Str, immutable: false } if *value == result => {
+                    Some(Slot::Global(*slot))
+                }
+                Instruction::FieldSet { object, field, value, val_ty: Type::Str, .. } if *value == result => {
+                    Some(Slot::Field { object: *object, field: field.clone() })
+                }
+                // A tail call's other arguments are computed between the build and the call.
+                _ => break,
+            };
+            at += 1;
+            if store.is_some() {
+                // The first part may be released only after the store.
+                while let Some(Instruction::Release { val, .. }) = block.instructions.get(at) {
+                    releases += members.contains(val) as u32;
+                    at += 1;
+                }
+                return (releases, store);
+            }
+        }
+        match &block.terminator {
+            Terminator::Jump(target) if at == block.instructions.len() && visited.insert(*target) => {
+                let Some(next) = func.blocks.iter().find(|b| b.id == *target) else { break };
+                let from = block.id;
+                at = 0;
+                let mut joined = None;
+                while let Some(Instruction::Phi { dst, incomings, .. }) = next.instructions.get(at) {
+                    if incomings.contains(&(result, from)) {
+                        joined = Some(*dst);
+                    }
+                    at += 1;
+                }
+                let Some(joined) = joined else { break };
+                joins.insert(joined);
+                result = joined;
+                block = next;
+            }
+            Terminator::TailCall { args, .. } => {
+                let slot = args
+                    .iter()
+                    .position(|a| *a == result)
+                    .filter(|i| func.tco_exact_slots.contains(i))
+                    .map(Slot::TailParam);
+                return (releases, slot);
+            }
+            _ => break,
+        }
+    }
+    (releases, None)
+}
+
+/// The builds of `func` that may append in place, keyed by their result. `scalar_parts` are the temps
+/// that never become strings (`interp_scalar_parts`).
+pub(crate) fn plans(func: &lir::LinFunction, scalar_parts: &HashMap<lir::Temp, lir::Temp>) -> HashMap<lir::Temp, Plan> {
+    let builds = |ins: &Instruction| match ins {
+        Instruction::CallIntrinsic { dst, intrinsic: lir::Intrinsic::StringBuildN, args, .. }
+            if args.len() >= 2 && is_str(func, args[0]) && !scalar_parts.contains_key(&args[0]) =>
+        {
+            Some((*dst, args[0]))
+        }
+        _ => None,
+    };
+    let mut out = HashMap::new();
+    if !func.blocks.iter().any(|b| b.instructions.iter().any(|i| builds(i).is_some())) {
+        return out;
+    }
+    let source: HashMap<lir::Temp, lir::Temp> =
+        func.blocks.iter().flat_map(|b| &b.instructions).filter_map(alias_step).collect();
+    let liveness = Liveness::compute(func);
+    for block in &func.blocks {
+        for (at, ins) in block.instructions.iter().enumerate() {
+            let Some((result, first)) = builds(ins) else { continue };
+            let root = root_of(first, &source);
+            let members = members_of(func, root);
+            // A literal is never unshared.
+            if func.blocks.iter().flat_map(|b| &b.instructions).any(|i| matches!(i, Instruction::Const { dst, .. } if *dst == root)) {
+                continue;
+            }
+            let mut joins = HashSet::new();
+            let (releases, slot) = follow(func, block, at + 1, result, &members, &mut joins);
+            if releases == 0 && slot.is_none() {
+                continue;
+            }
+            // With no variable to overwrite, only a loop's or branch's merged value is an accumulator: a
+            // parameter, a variable or a container keeps its own reference, and any other string is built
+            // once. A parameter is never unshared outside its own tail-call slot.
+            let param = func.params.iter().any(|(t, _)| *t == root);
+            let accumulator = match slot {
+                None => func
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .any(|i| matches!(i, Instruction::Phi { dst, .. } if *dst == root)),
+                Some(Slot::TailParam(_)) => true,
+                Some(_) => !param,
+            };
+            if !accumulator {
+                continue;
+            }
+            // Nothing may read the old string again: it has changed, and may have moved.
+            let reach = reach_of(func, root, &joins);
+            let used_later = block.instructions[at + 1..]
+                .iter()
+                .filter(|i| !matches!(i, Instruction::Release { .. }))
+                .flat_map(|i| instr_use_def(i).0)
+                .chain(terminator_uses(&block.terminator))
+                .chain(liveness.live_out.get(&block.id).into_iter().flatten().copied())
+                .any(|t| reach.contains(&t));
+            if !used_later {
+                out.insert(result, Plan { members, releases, slot });
+            }
+        }
+    }
+    out
+}
+
+impl<'ctx> Codegen<'ctx> {
+    /// The `lin_string_append` call for a planned build. `slot` is the address of the variable being
+    /// overwritten (null when there is none) and `expected` the count at which the string is unshared.
+    /// Returns the result and the address of the first part afterwards, which the releases that follow
+    /// must name: in place it may have moved.
+    pub(crate) fn compile_string_append(
+        &mut self,
+        parts: &[(BasicValueEnum<'ctx>, Option<&Type>)],
+        slot: PointerValue<'ctx>,
+        expected: inkwell::values::IntValue<'ctx>,
+    ) -> (BasicValueEnum<'ctx>, BasicValueEnum<'ctx>) {
+        let (kinds, vals, n) = self.compile_string_parts(parts);
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i32_ty = self.context.i32_type();
+        let append = self.get_or_declare_fn(
+            "lin_string_append",
+            ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i32_ty.into(), ptr_ty.into(), i32_ty.into()], false),
+        );
+        let result = self
+            .builder
+            .call(append, &[kinds.into(), vals.into(), n.into(), slot.into(), expected.into()], "ir_append")
+            .try_as_basic_value()
+            .unwrap_basic();
+        // The first element of `vals` is the first part's address.
+        let first = self.builder.load(ptr_ty, vals, "append_first");
+        (result, first)
+    }
+}

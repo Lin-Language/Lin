@@ -32,12 +32,12 @@ const KIND_BOOL: u8 = 2;
 const KIND_STRING: u8 = 3;
 const KIND_INT: u8 = 4;
 const KIND_FLOAT: u8 = 5;
-const KIND_ARRAY: u8 = 6;
-const KIND_FIXED: u8 = 7;
-const KIND_OBJECT: u8 = 8;
-const KIND_UNION: u8 = 9;
+pub(crate) const KIND_ARRAY: u8 = 6;
+pub(crate) const KIND_FIXED: u8 = 7;
+pub(crate) const KIND_OBJECT: u8 = 8;
+pub(crate) const KIND_UNION: u8 = 9;
 const KIND_STRLIT: u8 = 10;
-const KIND_MAP: u8 = 11;
+pub(crate) const KIND_MAP: u8 = 11;
 const KIND_CONV: u8 = 12;
 
 /// Validation context. `is_mode`: the `is <T>` test (no conversion follows, and the decode `Error`
@@ -53,13 +53,13 @@ struct Cx {
 }
 
 /// Read-only cursor over the descriptor blob. The blob is a static const global (never freed).
-struct Desc {
-    base: *const u8,
+pub(crate) struct Desc {
+    pub(crate) base: *const u8,
 }
 
 impl Desc {
     #[inline]
-    unsafe fn u8_at(&self, off: usize) -> u8 {
+    pub(crate) unsafe fn u8_at(&self, off: usize) -> u8 {
         *self.base.add(off)
     }
     #[inline]
@@ -68,7 +68,7 @@ impl Desc {
         u16::from_le_bytes([*p, *p.add(1)])
     }
     #[inline]
-    unsafe fn u32_at(&self, off: usize) -> u32 {
+    pub(crate) unsafe fn u32_at(&self, off: usize) -> u32 {
         let p = self.base.add(off);
         u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
     }
@@ -82,6 +82,20 @@ impl Desc {
     unsafe fn str_at(&self, off: usize, len: usize) -> &str {
         let slice = std::slice::from_raw_parts(self.base.add(off), len);
         std::str::from_utf8_unchecked(slice)
+    }
+}
+
+impl Desc {
+    /// The `(name, value node)` of each field of the `KIND_OBJECT` node at `node`.
+    pub(crate) unsafe fn object_fields(&self, node: usize) -> impl Iterator<Item = (&'static str, usize)> + '_ {
+        let mut at = node + 5;
+        (0..self.u32_at(node + 1)).map(move |_| {
+            let len = self.u16_at(at) as usize;
+            let name: &'static str = std::mem::transmute::<&str, &'static str>(self.str_at(at + 2, len));
+            let value = self.u32_at(at + 2 + len + 1) as usize;
+            at += 2 + len + 1 + 4;
+            (name, value)
+        })
     }
 }
 
@@ -470,7 +484,7 @@ unsafe fn is_scalar(desc: &Desc, node: usize) -> bool {
 }
 
 /// The element tag a list of the node at `node` is packed with, when it is a list of one number type.
-unsafe fn number_tag(desc: &Desc, node: usize) -> Option<u8> {
+pub(crate) unsafe fn number_tag(desc: &Desc, node: usize) -> Option<u8> {
     match desc.u8_at(node) {
         KIND_CONV => number_tag(desc, desc.u32_at(node + 1) as usize),
         KIND_FLOAT => Some(if desc.u8_at(node + 1) == 4 { TAG_FLOAT32 } else { TAG_FLOAT64 }),
@@ -620,7 +634,7 @@ fn int_elem_tag(width: u8, signed: bool) -> u8 {
 
 /// Follow a `KIND_CONV` wrapper to the node it wraps.
 #[inline]
-unsafe fn unwrap_node(desc: &Desc, node: usize) -> usize {
+pub(crate) unsafe fn unwrap_node(desc: &Desc, node: usize) -> usize {
     if desc.u8_at(node) == KIND_CONV { desc.u32_at(node + 1) as usize } else { node }
 }
 
@@ -1252,6 +1266,12 @@ pub unsafe extern "C-unwind" fn lin_matches_schema(value: *const u8, desc: *cons
         plan.commit();
     }
     matched as u8
+}
+
+/// Whether `value` passes `is` for the node at `node`, changing nothing.
+pub(crate) unsafe fn is_test(value: *const u8, desc: &Desc, node: usize) -> bool {
+    let cx = Cx { is_mode: true, in_map: true, plan: std::ptr::null_mut() };
+    validate(value, desc, node, &mut String::new(), cx).is_ok()
 }
 
 unsafe fn is_matches(value: *const u8, desc: *const u8, plan: &mut Plan) -> bool {

@@ -34,6 +34,7 @@ mod call;
 mod data;
 use data::UpsertKey;
 mod intrinsics;
+mod string_append;
 mod rc;
 use rc::{UnwindItem, UnwindPad};
 mod r#match;
@@ -619,6 +620,12 @@ impl<'ctx> Codegen<'ctx> {
     /// Set by the driver before any module is compiled. See `seal_globals`.
     pub fn set_seal_globals(&mut self, v: bool) {
         self.seal_globals = v;
+    }
+
+    /// Set by the driver before any module is compiled, when the program reads a value through
+    /// `lin_view_as`, so a map it writes may be a read-only copy.
+    pub fn set_checked_map_writes(&mut self) {
+        self.rt.check_map_writes(&self.module);
     }
 
     /// Set by the driver before any module is compiled, once it has scanned the whole program
@@ -1708,6 +1715,9 @@ impl<'ctx> Codegen<'ctx> {
             // skipping the actual lin_string_byte_slice heap allocation.
             let mut slice_byte_map: StdMap<lir::Temp, (BasicValueEnum<'ctx>, inkwell::values::IntValue<'ctx>)> = StdMap::new();
             let interp_scalar = intrinsics::interp_scalar_parts(func);
+            let string_appends = string_append::plans(func, &interp_scalar);
+            // Temps rebound to a moved string for the rest of its block, with their old values.
+            let mut moved_strings: Vec<(lir::Temp, BasicValueEnum<'ctx>)> = Vec::new();
             // Get-set fusion (getset_map_fuse pass): for each fused Index, stores the raw slot
             // pointer and `is_new` alloca produced by the upsert call at Index-emit time.
             // Used at IndexSet-emit time to write the new value directly into the already-located slot.
@@ -1911,6 +1921,7 @@ impl<'ctx> Codegen<'ctx> {
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
+                temp_map.extend(moved_strings.drain(..));
 
                 if self.seal_globals
                     && func.id == lir::FuncId(0)
@@ -3288,6 +3299,61 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::CallIntrinsic { dst, intrinsic, args, ret_ty } => {
                             if matches!(intrinsic, lir::Intrinsic::ToString) && interp_scalar.contains_key(dst) {
                                 continue;
+                            }
+                            if let Some(plan) = string_appends.get(dst) {
+                                let parts: Option<Vec<(BasicValueEnum<'ctx>, Option<&Type>)>> = args
+                                    .iter()
+                                    .map(|a| match interp_scalar.get(a) {
+                                        Some(src) => temp_map.get(src).map(|v| (*v, func.temp_types.get(src))),
+                                        None => temp_map.get(a).map(|v| (*v, None)),
+                                    })
+                                    .collect();
+                                let i32_ty = self.context.i32_type();
+                                let with_slot = i32_ty.const_int(plan.releases as u64 + 1, false);
+                                let null = ptr_ty.const_null();
+                                let pointer = |t: &lir::Temp| temp_map.get(t).filter(|v| v.is_pointer_value()).map(|v| v.into_pointer_value());
+                                let target = match &plan.slot {
+                                    None => Some((null, i32_ty.const_int(plan.releases as u64, false))),
+                                    Some(string_append::Slot::Cell(cell)) => pointer(cell).map(|p| (p, with_slot)),
+                                    Some(string_append::Slot::Global(slot)) => {
+                                        let debug = self.debug;
+                                        let glob = *ir_global_vals.entry(*slot).or_insert_with(|| {
+                                            Self::add_module_global(&self.module, ptr_ty.into(), *slot, false, debug)
+                                        });
+                                        Some((glob.as_pointer_value(), with_slot))
+                                    }
+                                    Some(string_append::Slot::Field { object, field }) => pointer(object).and_then(|base| {
+                                        let ty = func.temp_types.get(object)?;
+                                        self.string_field_ptr(base, field, ty, &func.repr_of(*object)).map(|p| (p, with_slot))
+                                    }),
+                                    // The parameter's slot holds a reference of its own only once a tail call gave it one.
+                                    Some(string_append::Slot::TailParam(i)) => {
+                                        let i = *i + tco_env_offset;
+                                        match (param_allocs.get(i), tco_owns.get(i).copied().flatten()) {
+                                            (Some(&alloc), Some(owns)) => {
+                                                let owns = self.builder.load(self.context.bool_type(), owns, "append_owns").into_int_value();
+                                                let expected = self
+                                                    .builder
+                                                    .build_select(owns, with_slot, i32_ty.const_zero(), "append_expected")
+                                                    .unwrap()
+                                                    .into_int_value();
+                                                Some((alloc, expected))
+                                            }
+                                            _ => None,
+                                        }
+                                    }
+                                };
+                                if let (Some(parts), Some((slot, expected))) = (parts, target) {
+                                    let (result, moved) = self.compile_string_append(&parts, slot, expected);
+                                    for m in &plan.members {
+                                        if let Some(old) = temp_map.get_mut(m) {
+                                            moved_strings.push((*m, *old));
+                                            *old = moved;
+                                        }
+                                    }
+                                    temp_map.insert(*dst, result);
+                                    continue;
+                                }
                             }
                             if matches!(intrinsic, lir::Intrinsic::StringBuildN) && args.iter().any(|a| interp_scalar.contains_key(a)) {
                                 let parts: Option<Vec<(BasicValueEnum<'ctx>, Option<&Type>)>> = args
@@ -5082,6 +5148,8 @@ impl<'ctx> Codegen<'ctx> {
                     }
                 }
             }
+
+            temp_map.extend(moved_strings.drain(..));
 
             // Backpatch phi incoming edges now that every block (including back-edge
             // sources) has been compiled and all temps are in temp_map.
