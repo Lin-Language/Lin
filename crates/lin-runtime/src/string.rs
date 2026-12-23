@@ -675,19 +675,24 @@ impl PartsScratch {
     }
 }
 
-/// Concatenate `n` typed parts in a single allocation. `kinds[i]` is a `PART_*` tag and `vals[i]`
-/// the part's raw 64 bits: a borrowed `*const LinString`, an `i64`/`u64`, `f64` bits, `f32` bits
-/// in the low half, or a bool. Scalars render exactly as their `toString`.
-#[no_mangle]
-pub unsafe extern "C-unwind" fn lin_string_build_parts(kinds: *const u8, vals: *const u64, n: u32) -> *mut LinString {
+/// Where each part's bytes are (a null pointer for an integer, formatted when written) and how many.
+type PartSlot = (*const u8, usize);
+
+/// Measure the parts of one interpolation and hand `f` their slots and total byte length.
+#[inline(always)]
+unsafe fn with_parts<R>(
+    kinds: *const u8,
+    vals: *const u64,
+    n: usize,
+    f: impl FnOnce(*const PartSlot, usize) -> R,
+) -> R {
     use std::mem::MaybeUninit;
-    let n = n as usize;
     let mut scratch_buf = MaybeUninit::<[u8; PARTS_SCRATCH]>::uninit();
     let mut scratch = PartsScratch { base: scratch_buf.as_mut_ptr() as *mut u8, used: 0, spill: Vec::new() };
-    let mut inline_slots = MaybeUninit::<[MaybeUninit<(*const u8, usize)>; PARTS_INLINE]>::uninit();
-    let mut heap_slots: Vec<MaybeUninit<(*const u8, usize)>>;
-    let slots: *mut MaybeUninit<(*const u8, usize)> = if n <= PARTS_INLINE {
-        inline_slots.as_mut_ptr() as *mut MaybeUninit<(*const u8, usize)>
+    let mut inline_slots = MaybeUninit::<[MaybeUninit<PartSlot>; PARTS_INLINE]>::uninit();
+    let mut heap_slots: Vec<MaybeUninit<PartSlot>>;
+    let slots: *mut MaybeUninit<PartSlot> = if n <= PARTS_INLINE {
+        inline_slots.as_mut_ptr() as *mut MaybeUninit<PartSlot>
     } else {
         heap_slots = vec![MaybeUninit::uninit(); n];
         heap_slots.as_mut_ptr()
@@ -718,13 +723,14 @@ pub unsafe extern "C-unwind" fn lin_string_build_parts(kinds: *const u8, vals: *
         (*slots.add(i)).write(slot);
         total += slot.1;
     }
-    let total_len = u32::try_from(total).unwrap_or_else(|_| {
-        crate::fault::runtime_fault("string build_parts overflow: combined length exceeds 4 GB")
-    });
-    let ptr = string_alloc_uninit(total_len);
-    let mut dst = (*ptr).data.as_mut_ptr();
-    for i in 0..n {
-        let (p, len) = (*slots.add(i)).assume_init();
+    f(slots as *const PartSlot, total)
+}
+
+/// Write parts `from..n` at `dst`.
+#[inline(always)]
+unsafe fn write_parts(mut dst: *mut u8, kinds: *const u8, vals: *const u64, slots: *const PartSlot, from: usize, n: usize) {
+    for i in from..n {
+        let (p, len) = *slots.add(i);
         if p.is_null() {
             let v = *vals.add(i);
             if *kinds.add(i) == PART_I64 {
@@ -737,7 +743,113 @@ pub unsafe extern "C-unwind" fn lin_string_build_parts(kinds: *const u8, vals: *
         }
         dst = dst.add(len);
     }
+}
+
+/// Concatenate `n` typed parts in a single allocation. `kinds[i]` is a `PART_*` tag and `vals[i]`
+/// the part's raw 64 bits: a borrowed `*const LinString`, an `i64`/`u64`, `f64` bits, `f32` bits
+/// in the low half, or a bool. Scalars render exactly as their `toString`.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_string_build_parts(kinds: *const u8, vals: *const u64, n: u32) -> *mut LinString {
+    let n = n as usize;
+    with_parts(kinds, vals, n, |slots, total| {
+        let total_len = u32::try_from(total).unwrap_or_else(|_| {
+            crate::fault::runtime_fault("string build_parts overflow: combined length exceeds 4 GB")
+        });
+        let ptr = string_alloc_uninit(total_len);
+        write_parts((*ptr).data.as_mut_ptr(), kinds, vals, slots, 0, n);
+        ptr
+    })
+}
+
+/// [`lin_string_build_parts`] for an interpolation whose first part is a string the caller is about
+/// to drop. When the only references to it are the `expected` ones the caller will give up (its own,
+/// and that of `slot` when that variable is about to be overwritten with the result), the other parts
+/// are appended to it in place: the string may move, `slot` is updated, and the result carries one
+/// reference on top of the `expected` ones, and `vals[0]` holds its address. Otherwise a fresh string
+/// is built and nothing changes.
+/// A shared, frozen or literal string has a count no `expected` equals.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_string_append(
+    kinds: *const u8,
+    vals: *mut u64,
+    n: u32,
+    slot: *mut *mut LinString,
+    expected: u32,
+) -> *mut LinString {
+    let first = *vals as *mut LinString;
+    if expected == 0
+        || rc_peek(first as *const u32) != expected
+        || (!slot.is_null() && *slot != first)
+        || (1..n as usize).any(|i| *kinds.add(i) == PART_STR && *vals.add(i) == first as u64)
+    {
+        return lin_string_build_parts(kinds, vals, n);
+    }
+    let n = n as usize;
+    let old_len = (*first).len;
+    with_parts(kinds, vals, n, |slots, total| {
+        let new_len = u32::try_from(total).unwrap_or_else(|_| {
+            crate::fault::runtime_fault("string build_parts overflow: combined length exceeds 4 GB")
+        });
+        let s = string_reserve(first, new_len);
+        write_parts((*s).data.as_mut_ptr().add(old_len as usize), kinds, vals, slots, 1, n);
+        (*s).len = new_len;
+        (*s).refcount = expected + 1;
+        LinString::store_hash(s, 0);
+        *vals = s as u64;
+        if !slot.is_null() {
+            *slot = s;
+        }
+        #[cfg(feature = "leak-count")]
+        crate::leak_count::note_append();
+        s
+    })
+}
+
+/// Make room for `new_len` bytes in the uniquely owned `s`, growing by half as much again so that
+/// repeated appends cost linear time. The spare capacity is the allocator's usable size, so the
+/// header needs no capacity field.
+unsafe fn string_reserve(s: *mut LinString, new_len: u32) -> *mut LinString {
+    let old_size = HEADER_SIZE + (*s).len as usize;
+    let need = HEADER_SIZE + new_len as usize;
+    let usable = usable_size(s as *const u8, old_size);
+    if need <= usable {
+        return s;
+    }
+    // The leak-count runtime accounts bytes by layout, so it keeps allocations exact.
+    let size = if cfg!(feature = "leak-count") { need } else { need.max(usable + usable / 2) };
+    let layout = Layout::from_size_align_unchecked(old_size, HEADER_ALIGN);
+    let ptr = std::alloc::realloc(s as *mut u8, layout, size) as *mut LinString;
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(Layout::from_size_align_unchecked(size, HEADER_ALIGN));
+    }
     ptr
+}
+
+#[cfg(all(feature = "mimalloc-allocator", not(feature = "leak-count")))]
+#[inline]
+unsafe fn usable_size(p: *const u8, _size: usize) -> usize {
+    extern "C" {
+        fn mi_usable_size(p: *const std::ffi::c_void) -> usize;
+    }
+    mi_usable_size(p as *const std::ffi::c_void)
+}
+
+#[cfg(feature = "leak-count")]
+#[inline]
+unsafe fn usable_size(_p: *const u8, size: usize) -> usize {
+    size
+}
+
+#[cfg(all(not(feature = "mimalloc-allocator"), not(feature = "leak-count"), target_os = "linux"))]
+#[inline]
+unsafe fn usable_size(p: *const u8, _size: usize) -> usize {
+    libc::malloc_usable_size(p as *mut libc::c_void)
+}
+
+#[cfg(all(not(feature = "mimalloc-allocator"), not(feature = "leak-count"), not(target_os = "linux")))]
+#[inline]
+unsafe fn usable_size(_p: *const u8, size: usize) -> usize {
+    size
 }
 
 /// Number of Unicode codepoints in `s`: counts every byte that is not a UTF-8 continuation byte.

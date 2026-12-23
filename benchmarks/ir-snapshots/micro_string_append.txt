@@ -1,0 +1,3 @@
+inTail: lin_string_append=1 lin_string_release=3
+inVar: lin_string_append=1 lin_string_release=3
+main: lin_array_length=1 lin_array_release=1 lin_box_int32=1 lin_box_str=1 lin_closure_release=2 lin_flat_array_oob_at=1 lin_string_append=1 lin_string_eq=2 lin_string_length=1 lin_string_release=7 lin_tagged_free_box=1 lin_tagged_release=1

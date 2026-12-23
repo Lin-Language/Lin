@@ -969,3 +969,377 @@ print(total)
     let (_, large) = leak_counts_with_leak_runtime_env(&program(2000), "pad_large", &[]).unwrap();
     assert!(large - small <= 2100, "two pads per iteration allocated {} times in 1000 iterations", large - small);
 }
+
+const ALIASED_APPEND_SRC: &str = r##"import { print } from "std/io"
+import { range, for, reduce, length, map } from "std/iter"
+import { push } from "std/array"
+import { toString } from "std/string"
+
+type R = { "s": String }
+
+val keep: String[] = []
+val byName: { String: Int32 } = {}
+
+val suffix = (p: String): String => "${p}!"
+val store = (p: String) => keep.push(p)
+val hold = (p: String) => () => p
+
+val vars = () =>
+  var s = "é"
+  val t = s
+  s = "${s}a"
+  val u = s
+  s = "${s}b"
+  keep.push(s)
+  s = "${s}c"
+  val r: R = { "s": s }
+  s = "${s}d"
+  val f = hold(s)
+  s = "${s}e"
+  val c = s
+  val g = () => c
+  s = "${s}€"
+  byName[s] = 1
+  s = "${s}g"
+  store(s)
+  s = "${s}h"
+  val v = suffix(s)
+  val l = [s, s]
+  s = "${s}${s}"
+  s = "x${s}"
+  print("${t} ${u} ${r["s"]} ${f()} ${g()} ${v} ${l[0]} ${l[1]}")
+  print("${s} ${length(s)}")
+
+val fields = () =>
+  var r: R = { "s": "" }
+  val held: String[] = []
+  range(0, 4).for(i =>
+    held.push(r["s"])
+    r["s"] = "${r["s"]}${i}"
+  )
+  val same = r
+  r["s"] = "${r["s"]}é"
+  print("${held} ${same["s"]} ${length(r["s"])}")
+
+val folds = () =>
+  var seed = "s"
+  seed = "${seed}0"
+  val one = range(0, 4).reduce(seed, (x, i) => "${x}${i}")
+  val two = range(0, 4).reduce(seed, (a, i) =>
+    if i % 2 == 0 then "${a}${a}" else "${a}.${seed}")
+  val three = range(0, 4).reduce("", (acc, i) =>
+    if i > 1 then "${acc}${i}" else acc)
+  print("${seed} ${one} ${two} ${three}")
+
+val bare = (p: String, k: Int32): String =>
+  if k == 0 then p
+  else bare("${p}t", k - 1)
+
+val carry = (p: String, q: String, k: Int32): String =>
+  if k == 0 then "${p}/${q}"
+  else carry("${p}x", p, k - 1)
+
+val back = (p: String, q: String, k: Int32): String =>
+  if k == 0 then "${p}/${q}"
+  else back("${q}y", q, k - 1)
+
+val sized = (p: String, k: Int32, n: Int32): String =>
+  if k == 0 then "${p}:${n}"
+  else sized("${p}é", k - 1, length(p))
+
+val tails = () =>
+  var s = "q"
+  s = "${s}r"
+  print("${bare(s, 3)} ${carry(s, s, 3)} ${back(s, s, 3)} ${sized(s, 2, 0)} ${s}")
+
+var g = ""
+val bang = (): String =>
+  g = "${g}!"
+  return "?"
+
+val globals = () =>
+  range(0, 3).for(i =>
+    keep.push(g)
+    g = "${g}${i}${bang()}"
+    keep.push(g)
+    g = "${g}${g}"
+  )
+  print(g)
+
+var empty = ""
+empty = "${empty}"
+empty = "${empty}${empty}"
+empty = "${empty}${1}${2.5}${true}"
+print(empty)
+vars()
+fields()
+folds()
+tails()
+globals()
+print("${keep}")
+print("${byName}")
+"##;
+
+const ALIASED_APPEND_OUT: &[&str] = &[
+    r##"12.5true"##,
+    r##"é éa éabc éabcd éabcde éabcde€gh! éabcde€gh éabcde€gh"##,
+    r##"xéabcde€ghéabcde€gh 19"##,
+    r##"["", "0", "01", "012"] 0123é 5"##,
+    r##"s0 s00123 s0s0.s0s0s0.s0.s0 23"##,
+    r##"qrttt qrxxx/qrxx qry/qr qréé:3 qr"##,
+    r##"0?0?1?0?0?1?2?0?0?1?0?0?1?2?"##,
+    r##"["éab", "éabcde€g", "", "0?", "0?0?", "0?0?1?", "0?0?1?0?0?1?", "0?0?1?0?0?1?2?"]"##,
+    r##"{"éabcde€": 1}"##,
+];
+
+/// Appending in place must never change a string anything else holds: aliases, containers,
+/// closures, records, map keys, parameters, repeated parts, tail calls and module variables.
+#[test]
+fn test_appending_never_changes_a_string_held_elsewhere() {
+    assert_eq!(run(ALIASED_APPEND_SRC), ALIASED_APPEND_OUT);
+    assert_eq!(run_rc_exact(ALIASED_APPEND_SRC), ALIASED_APPEND_OUT);
+    if let Some(out) = run_asan_case(ALIASED_APPEND_SRC, true, true) {
+        assert_eq!(out, ALIASED_APPEND_OUT);
+    }
+}
+
+const FAULTING_APPEND_SRC: &str = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { async, await } from "std/async"
+
+var g = "g"
+
+val inLoop = (n: Int32): String =>
+  val xs = ["a", "b", "c"]
+  var s = "é"
+  range(0, n).for(i => s = "${s}${s}${xs[i]}")
+  return s
+
+val inTail = (s: String, i: Int32): String =>
+  val xs = ["a", "b", "c"]
+  return if i == 9 then s
+  else inTail("${s}${xs[i]}", i + 1)
+
+val intoGlobal = (n: Int32): String =>
+  val xs = ["a", "b", "c"]
+  range(0, n).for(i => g = "${g}<${xs[i]}>")
+  return g
+
+val show = (r: String | Error) =>
+  if r is Error then print("error: ${r["message"]}")
+  else print(r)
+
+show(await(async(() => inLoop(3))))
+show(await(async(() => inLoop(5))))
+show(await(async(() => inTail("", 0))))
+print(intoGlobal(2))
+print(g)
+"##;
+
+#[test]
+fn test_fault_in_the_middle_of_an_appending_interpolation() {
+    let want: &[&str] = &[
+    r##"ééaééabééaééabc"##,
+    r##"error: Runtime error: array index 3 out of bounds (len 3)"##,
+    r##"error: Runtime error: array index 3 out of bounds (len 3)"##,
+    r##"g<a><b>"##,
+    r##"g<a><b>"##,
+    ];
+    assert_eq!(run(FAULTING_APPEND_SRC), want);
+    if let Some(out) = run_asan_case(FAULTING_APPEND_SRC, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+/// How many appends `source` did in place, from the leak-count runtime's report.
+fn in_place_appends(source: &str, tag: &str) -> Option<u64> {
+    let rt = leak_runtime::fresh_default_runtime();
+    let Some(rt) = rt else {
+        assert!(
+            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none_or(|v| v != "1"),
+            "leak-count runtime not built (scripts/build-leakcount-runtime.sh)"
+        );
+        return None;
+    };
+    let ws = workspace_root();
+    let src = ws.join(format!("target/lin_append_{tag}.lin"));
+    let bin = ws.join(format!("target/lin_append_{tag}"));
+    fs::write(&src, source).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_RUNTIME_LIB", &rt)
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let _ = fs::remove_file(&src);
+    assert!(compile.status.success(), "compile failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = Command::new(&bin).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    Some(err.lines().find_map(|l| l.strip_prefix("STRING_APPENDS: ")).map_or(0, |n| n.trim().parse().unwrap()))
+}
+
+/// Each accumulating form copies its string at most a few times out of a thousand steps; every other
+/// step extends it in place, so building it takes linear time.
+#[test]
+fn test_accumulating_strings_appends_in_place() {
+    let head = r##"import { print } from "std/io"
+import { range, for, reduce, length, map } from "std/iter"
+import { push } from "std/array"
+type R = { "s": String }
+"##;
+    let forms: &[(&str, &str)] = &[
+        ("top_var", r##"var s = ""
+range(0, 1000).for(i => s = "${s}l ${i}\n")
+print("${length(s)}")
+"##),
+        ("fn_var", r##"val f = (n: Int32): String =>
+  var s = ""
+  range(0, n).for(i => s = "${s}l ${i}\n")
+  return s
+print("${length(f(1000))}")
+"##),
+        ("closure_var", r##"val f = (n: Int32): String =>
+  var s = ""
+  val add = (i: Int32) =>
+    s = "${s}l ${i}\n"
+  range(0, n).for(add)
+  add(1)
+  return s
+print("${length(f(999))}")
+"##),
+        ("global_fn", r##"var s = ""
+val add = (i: Int32) =>
+  s = "${s}l ${i}\n"
+range(0, 1000).for(i => add(i))
+print("${length(s)}")
+"##),
+        ("if_assign", r##"var s = ""
+range(0, 1000).for(i =>
+  if i % 2 == 0 then
+    s = "${s}a"
+  else
+    s = "${s}b"
+)
+print("${length(s)}")
+"##),
+        ("if_value", r##"var s = ""
+range(0, 1000).for(i => s = if i >= 0 then "${s}a" else s)
+print("${length(s)}")
+"##),
+        ("record", r##"val f = (n: Int32): String =>
+  var r: R = { "s": "" }
+  range(0, n).for(i => r["s"] = "${r["s"]}x")
+  return r["s"]
+print("${length(f(1000))}")
+"##),
+        ("record_val", r##"val f = (r: R, n: Int32) =>
+  range(0, n).for(i => r["s"] = "${r["s"]}x")
+val r: R = { "s": "" }
+f(r, 1000)
+print("${length(r["s"])}")
+"##),
+        ("reduce_arr", r##"val xs = range(0, 1000).map(i => i)
+print("${length(xs.reduce("", (a, x) => "${a}${x}"))}")
+"##),
+        ("reduce_range", r##"print("${length(range(0, 1000).reduce("", (a, x) => "${a}${x}"))}")
+"##),
+        ("reduce_str", r##"val xs = range(0, 1000).map(i => "${i}")
+print("${length(xs.reduce("", (a, x) => "${a}${x},"))}")
+"##),
+        ("reduce_if", r##"print("${length(range(0, 1000).reduce("", (a, x) => if x > 10 then "${a}${x}" else a))}")
+"##),
+        ("tail", r##"val f = (s: String, i: Int32): String =>
+  if i == 1000 then s
+  else f("${s}l ${i}\n", i + 1)
+print("${length(f("", 0))}")
+"##),
+        ("tail_last", r##"val f = (i: Int32, s: String): String =>
+  if i == 1000 then s
+  else f(i + 1, "${s}l ${i}\n")
+print("${length(f(0, ""))}")
+"##),
+        ("two_appends", r##"var s = ""
+var t = ""
+range(0, 1000).for(i =>
+  s = "${s}a"
+  s = "${s}b${i}"
+  t = "${t}c"
+)
+print("${length(s)} ${length(t)}")
+"##),
+    ];
+    for (name, body) in forms {
+        if let Some(appends) = in_place_appends(&format!("{head}{body}"), name) {
+            assert!(appends >= 980, "{name}: only {appends} appends were in place");
+        }
+    }
+}
+
+/// A box borrows its string without a count of its own, so it must stop an append that would move it.
+#[test]
+fn test_appending_respects_boxes_borrowing_the_string() {
+    let src = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push } from "std/array"
+import { toString } from "std/string"
+
+val keep: AnyVal[] = []
+
+val boxedTail = (s: String, j: AnyVal, k: Int32): String =>
+  return if k == 0 then "${s}|${toString(j)}"
+  else
+    val b: AnyVal = s
+    boxedTail("${s}0123456789abcdef", b, k - 1)
+
+val unionTail = (s: String, j: String | Int32, k: Int32): String =>
+  return if k == 0 then "${s}|${j}"
+  else unionTail("${s}0123456789abcdef", s, k - 1)
+
+val storeTail = (s: String, k: Int32): String =>
+  return if k == 0 then s
+  else
+    keep.push(s)
+    storeTail("${s}0123456789abcdef", k - 1)
+
+val boxedVar = () =>
+  var s = "s"
+  range(0, 4).for(i =>
+    val b: AnyVal = s
+    s = "${s}0123456789abcdef"
+    print("${toString(b)} ${s}")
+  )
+
+val maybe = (s: String, i: Int32) =>
+  val pair = [s, "${i}"]
+  val t = if i % 2 == 0 then s else pair[1]
+  val u = "${s}0123456789abcdef"
+  print("${t} ${u}")
+
+print(boxedTail("s", 1, 5))
+print(unionTail("s", 1, 5))
+print(storeTail("s", 4))
+print("${keep}")
+boxedVar()
+range(0, 4).for(i => maybe("m${i}", i))
+"##;
+    let want: &[&str] = &[
+        r##"s0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef|s0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"##,
+        r##"s0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef|s0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"##,
+        r##"s0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"##,
+        r##"["s", "s0123456789abcdef", "s0123456789abcdef0123456789abcdef", "s0123456789abcdef0123456789abcdef0123456789abcdef"]"##,
+        r##"s s0123456789abcdef"##,
+        r##"s0123456789abcdef s0123456789abcdef0123456789abcdef"##,
+        r##"s0123456789abcdef0123456789abcdef s0123456789abcdef0123456789abcdef0123456789abcdef"##,
+        r##"s0123456789abcdef0123456789abcdef0123456789abcdef s0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"##,
+        r##"m0 m00123456789abcdef"##,
+        r##"1 m10123456789abcdef"##,
+        r##"m2 m20123456789abcdef"##,
+        r##"3 m30123456789abcdef"##,
+    ];
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
