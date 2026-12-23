@@ -12069,3 +12069,317 @@ fn test_a_union_shares_or_refuses_a_record_in_every_place_it_flows() {
         assert!(err.contains(&format!("u{n}[\"k\"] = \"ww\"")), "{}, {place} is not refused", UNIONS_OF_A_RECORD[*union].0);
     }
 }
+
+/// A record read in place is still the record it was bound to after its list slot is written (#1212).
+#[test]
+fn test_a_record_read_from_a_list_survives_writes_to_its_slot() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { some, every, find, range, map, for, reduce, filter, while } from "std/iter"
+import { set, push, sort, reverse, length, sortBy } from "std/array"
+import { async, await } from "std/async"
+
+type In = { "n": Int32 }
+type R = { "id": Int32, "name": String, "inner": In }
+val mk = (i: Int32): R => { "id": i, "name": "n${i}", "inner": { "n": i * 10 } }
+val fresh = (): R[] => [mk(1), mk(2), mk(3)]
+val show = (label: String, p: R): Null => print("${label} ${p["id"]} ${p["name"]} ${p["inner"]["n"]}")
+
+val bySet = (xs: R[]) =>
+  val p = xs[0]
+  set(xs, 0, mk(100))
+  show("set", p)
+
+val byIndex = (xs: R[]) =>
+  val p = xs[0]
+  xs[0] = mk(100)
+  print("index ${p["id"]} ${p["name"]}")
+
+val byPush = (xs: R[]) =>
+  val p = xs[0]
+  range(0, 200).for(i => push(xs, mk(i)))
+  xs[0] = mk(100)
+  print("push ${p["id"]} ${p["name"]}")
+
+val bySort = (xs: R[]) =>
+  val p = xs[0]
+  sort(xs, (a, b) => b["id"] - a["id"])
+  print("sort ${p["id"]} ${p["name"]}")
+
+val byReverse = (xs: R[]) =>
+  val p = xs[0]
+  val r = reverse(xs)
+  set(xs, 0, r[0])
+  print("reverse ${p["id"]} ${p["name"]}")
+
+val bySwap = (xs: R[]) =>
+  val a = xs[0]
+  val b = xs[1]
+  set(xs, 0, b)
+  set(xs, 1, a)
+  print("swap ${a["id"]} ${b["id"]} ${xs[0]["id"]} ${xs[1]["id"]}")
+
+type Box = { "list": R[] }
+val byField = (xs: R[]) =>
+  val box: Box = { "list": xs }
+  val p = xs[0]
+  set(box["list"], 0, mk(100))
+  print("field ${p["id"]} ${p["name"]}")
+
+val byParam = (xs: R[], ys: R[]) =>
+  val p = xs[0]
+  set(ys, 0, mk(100))
+  print("param ${p["id"]} ${p["name"]}")
+
+val byCapture = (xs: R[]) =>
+  val write = () => set(xs, 0, mk(100))
+  val p = xs[0]
+  write()
+  print("capture ${p["id"]} ${p["name"]}")
+
+val overwrite = (ys: R[]) => set(ys, 0, mk(100))
+
+val byCall = (xs: R[]) =>
+  val p = xs[0]
+  overwrite(xs)
+  print("call ${p["id"]} ${p["name"]}")
+
+val byAnyVal = (xs: R[]) =>
+  val any: AnyVal = xs
+  val p = xs[0]
+  push(any, mk(5))
+  xs[0] = mk(100)
+  print("anyval ${p["id"]} ${p["name"]}")
+
+val byVar = (): Null =>
+  var xs = fresh()
+  val p = xs[0]
+  xs = [mk(100)]
+  print("var ${p["id"]} ${p["name"]} ${xs[0]["id"]}")
+
+val byLocal = (): Null =>
+  val xs = [mk(1), mk(2)]
+  val p = xs[0]
+  set(xs, 0, mk(100))
+  print("local ${p["id"]} ${p["name"]}")
+
+val returned = (xs: R[]): R =>
+  val p = xs[0]
+  val id = p["id"]
+  set(xs, 0, mk(100))
+  print("returned-id ${id}")
+  return p
+
+val captured = (xs: R[]) =>
+  val p = xs[0]
+  set(xs, 0, mk(100))
+  val get = () => p["id"]
+  print("closure ${get()} ${p["name"]}")
+
+val storedBefore = (xs: R[]) =>
+  val p = xs[0]
+  val get = () => p["id"]
+  set(xs, 0, mk(100))
+  print("closure-before ${get()}")
+
+val identity = (xs: R[]) =>
+  val p = xs[0]
+  p["id"] = 5
+  print("identity ${xs[0]["id"]}")
+  val q = xs[1]
+  set(xs, 1, mk(100))
+  q["id"] = 7
+  print("identity-old ${q["id"]} ${xs[1]["id"]}")
+  val r = xs[2]
+  xs[2]["id"] = 9
+  print("identity-slot ${r["id"]}")
+
+val branches = (xs: R[], c: Boolean) =>
+  val p = xs[0]
+  if c then set(xs, 0, mk(100))
+  print("branch ${p["id"]} ${p["name"]}")
+
+val loopWrite = (xs: R[]) =>
+  val p = xs[0]
+  range(0, 3).for(i =>
+    print("loop ${p["id"]}")
+    set(xs, 0, mk(100 + i))
+  )
+
+val whileLoop = (xs: R[]) =>
+  var i = 0
+  while(() =>
+    if i >= 2 then return false
+    val p = xs[i]
+    set(xs, i, mk(100))
+    print("while ${p["id"]} ${p["name"]}")
+    i = i + 1
+    return true
+  )
+
+val nested = (xs: R[]) =>
+  val q = xs[0]["inner"]
+  set(xs, 0, mk(100))
+  print("nested ${q["n"]}")
+
+val lists = (xss: R[][]) =>
+  val p = xss[0][0]
+  set(xss, 0, [mk(100)])
+  print("rows ${p["id"]} ${p["name"]}")
+
+val cbFor = (xs: R[]) => xs.for(p =>
+  set(xs, 0, mk(100))
+  print("for ${p["id"]} ${p["name"]}")
+)
+val cbMap = (xs: R[]) => print(toString(xs.map(p =>
+  set(xs, 0, mk(100))
+  return p["id"]
+)))
+val cbSome = (xs: R[]) => print(toString(xs.some(p =>
+  set(xs, 0, mk(100))
+  return p["id"] == 1
+)))
+val cbEvery = (xs: R[]) => print(toString(xs.every(p =>
+  set(xs, 0, mk(100))
+  return p["id"] != 100
+)))
+val cbReduce = (xs: R[]) => print(toString(xs.reduce(0, (a, p) =>
+  set(xs, 0, mk(100))
+  return a + p["id"]
+)))
+val cbNested = (xs: R[]) => xs.for(p =>
+  range(0, 2).for(i =>
+    print("nest ${p["id"]}")
+    set(xs, 0, mk(100 + i))
+  )
+)
+val cbChain = (xs: R[]) => print(toString(xs.filter(p => p["id"] < 3).map(p =>
+  set(xs, 0, mk(100))
+  return p["id"]
+)))
+val cbPushOther = (xs: R[]) =>
+  val out: Int32[] = []
+  xs.for(p => push(out, p["id"]))
+  print(toString(out))
+val viaThread = (xs: R[]) =>
+  val p = xs[0]
+  val t = async(() => 1)
+  val n = await(t)
+  set(xs, 0, mk(100))
+  print("await ${p["id"]} ${p["name"]}")
+
+bySet(fresh())
+byIndex(fresh())
+byPush(fresh())
+bySort(fresh())
+byReverse(fresh())
+bySwap(fresh())
+byField(fresh())
+val same = fresh()
+byParam(same, same)
+byCapture(fresh())
+byCall(fresh())
+byAnyVal(fresh())
+byVar()
+byLocal()
+show("returned", returned(fresh()))
+captured(fresh())
+storedBefore(fresh())
+identity(fresh())
+branches(fresh(), true)
+loopWrite(fresh())
+whileLoop(fresh())
+nested(fresh())
+lists([fresh()])
+cbFor(fresh())
+cbMap(fresh())
+cbSome(fresh())
+cbEvery(fresh())
+cbReduce(fresh())
+cbNested(fresh())
+cbChain(fresh())
+cbPushOther(fresh())
+viaThread(fresh())
+"#;
+    let want = [
+        r#"set 1 n1 10"#,
+        r#"index 1 n1"#,
+        r#"push 1 n1"#,
+        r#"sort 1 n1"#,
+        r#"reverse 1 n1"#,
+        r#"swap 1 2 2 1"#,
+        r#"field 1 n1"#,
+        r#"param 1 n1"#,
+        r#"capture 1 n1"#,
+        r#"call 1 n1"#,
+        r#"anyval 1 n1"#,
+        r#"var 1 n1 100"#,
+        r#"local 1 n1"#,
+        r#"returned-id 1"#,
+        r#"returned 1 n1 10"#,
+        r#"closure 1 n1"#,
+        r#"closure-before 1"#,
+        r#"identity 5"#,
+        r#"identity-old 7 100"#,
+        r#"identity-slot 9"#,
+        r#"branch 1 n1"#,
+        r#"loop 1"#,
+        r#"loop 1"#,
+        r#"loop 1"#,
+        r#"while 1 n1"#,
+        r#"while 2 n2"#,
+        r#"nested 10"#,
+        r#"rows 1 n1"#,
+        r#"for 1 n1"#,
+        r#"for 2 n2"#,
+        r#"for 3 n3"#,
+        r#"[1, 2, 3]"#,
+        r#"true"#,
+        r#"true"#,
+        r#"6"#,
+        r#"nest 1"#,
+        r#"nest 1"#,
+        r#"nest 2"#,
+        r#"nest 2"#,
+        r#"nest 3"#,
+        r#"nest 3"#,
+        r#"[1, 2]"#,
+        r#"[1, 2, 3]"#,
+        r#"await 1 n1"#,
+    ];
+    assert_eq!(run_rc_strict(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_a_record_read_is_in_place_until_its_list_is_written() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, for } from "std/iter"
+import { push, set } from "std/array"
+type R = { "id": Int32 }
+val ids = (xs: R[], out: Int32[]): Null => xs.for(p => push(out, p["id"]))
+val bump = (xs: R[], out: Int32[]): Null =>
+  val p = xs[0]
+  val id = p["id"]
+  set(out, 0, id + p["id"])
+val rows: R[] = range(0, 10).map(i => { "id": i })
+val out: Int32[] = [0]
+bump(rows, out)
+ids(rows, out)
+print(toString(out))
+"#,
+    );
+    for name in ["@ids(", "@bump("] {
+        let body: Vec<&str> = ir
+            .lines()
+            .skip_while(|l| !(l.starts_with("define") && l.contains(name)))
+            .take_while(|l| *l != "}")
+            .collect();
+        assert!(!body.is_empty(), "{name} was not found:\n{ir}");
+        assert!(!body.iter().any(|l| l.contains("@lin_sealed_alloc")), "{name} copies the record:\n{}", body.join("\n"));
+    }
+}

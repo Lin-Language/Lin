@@ -907,7 +907,7 @@ pub(crate) fn lower_block_stmts(
                             TypedStmt::Import { .. } | TypedStmt::ForeignImport { .. } => true,
                         }
                     });
-                    if expr_ok && stmts_ok {
+                    if expr_ok && stmts_ok && ctx.effects.view_survives(*slot, remaining, block_expr) {
                         // Lower the array base (borrowed if possible) and index key. Stmts[0..i]
                         // have already been lowered, so their temps are in builder.slots.
                         let (array_temp, index_temp) = if lower_container_base_borrowed_check(object, ctx) {
