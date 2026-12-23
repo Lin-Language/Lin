@@ -254,6 +254,32 @@ impl<'a> Pass<'a> {
         if key == MAIN { Some(self.main) } else { self.imports.get(key) }
     }
 
+    /// The body of a `type` without parameters, from this module or one it imports.
+    fn decl_body(&self, name: &str) -> Option<Type> {
+        std::iter::once(self.main)
+            .chain(self.imports.values())
+            .flat_map(|m| &m.decls)
+            .find(|(n, params, _)| n == name && params.is_empty())
+            .map(|(_, _, body)| body.clone())
+    }
+
+    /// The named types `t` reaches, with their bodies.
+    fn collect_decls(&self, t: &Type, out: &mut Vec<(String, Type)>) {
+        match t {
+            Type::Named(n) if !out.iter().any(|(seen, _)| seen == n) => {
+                if let Some(body) = self.decl_body(n) {
+                    out.push((n.clone(), body.clone()));
+                    self.collect_decls(&body, out);
+                }
+            }
+            Type::Array(e) => self.collect_decls(e, out),
+            Type::Map { value, .. } => self.collect_decls(value, out),
+            Type::FixedArray(es) | Type::Union(es) => es.iter().for_each(|e| self.collect_decls(e, out)),
+            Type::Object { fields, .. } => fields.values().for_each(|f| self.collect_decls(f, out)),
+            _ => {}
+        }
+    }
+
     fn shared_fn(&self, f: &TypedExpr) -> Rc<TypedExpr> {
         self.fn_cache.borrow_mut().entry(f as *const TypedExpr as usize).or_insert_with(|| Rc::new(f.clone())).clone()
     }
@@ -1014,7 +1040,22 @@ impl<'a> Pass<'a> {
         if let (Some(w), Some(Verdict::Reject(_))) = (dynamic, &verdict) {
             // What `a[0] = v` accepts is checked when it runs; what it refuses is refused.
             if lin_check::compat::is_compatible(&w.value, &w.element) {
-                self.checks.borrow_mut().push(RuntimeCheck { span: w.span, to: w.element.clone() });
+                let decl = |n: &str| self.decl_body(n);
+                let mut named_defs = Vec::new();
+                // A type parameter is judged when it is lowered, at the type it was instantiated at.
+                let generic = w.element.contains_type_var();
+                let shape = (generic || lin_check::compat::needs_shape_check(&w.element, &decl, 0)).then(|| {
+                    self.collect_decls(&w.element, &mut named_defs);
+                    named_defs
+                });
+                if shape.as_ref().is_some_and(|defs| lin_check::compat::mentions_function_value(&w.element, defs, &mut Vec::new())) {
+                    out.push(Diagnostic::error(
+                        w.span,
+                        format!("an AnyVal value cannot be used as {}: a function inside it cannot be checked", w.element),
+                    ));
+                    return;
+                }
+                self.checks.borrow_mut().push(RuntimeCheck { span: w.span, to: w.element.clone(), shape });
             } else {
                 let into = who_or(&who, "the list");
                 out.push(Diagnostic::error(
@@ -1190,6 +1231,8 @@ fn widened_by_sibling(params: &[Type], args: &[TypedExpr], idx: usize) -> Option
         if j == idx {
             return None;
         }
+        // An argument already converted from `AnyVal` to the parameter's type has been checked.
+        let dynamic_arg = a.ty().is_any_val();
         let a = strip_coerce(a);
         let ty = a.ty();
         let (value, bare) = match p {
@@ -1201,7 +1244,7 @@ fn widened_by_sibling(params: &[Type], args: &[TypedExpr], idx: usize) -> Option
         };
         let holds_any = held.is_any_val() || matches!(held, Type::Union(ms) if ms.iter().any(|m| m.is_any_val()));
         // Only a value passed by itself can be checked here.
-        let dynamic = bare && value.is_any_val() && !holds_any;
+        let dynamic = bare && dynamic_arg && value.is_any_val() && !holds_any;
         let lost_null = !value.is_any_val() && !matches!(value, Type::TypeVar(_)) && holds_null(&value) && !holds_null(held);
         let core = value.without_null().unwrap_or_else(|| value.clone());
         // A list is laid out differently from a tuple, so it can be neither stored nor read as one.
@@ -1338,10 +1381,27 @@ pub fn check_module(module: &TypedModule, imports: &HashMap<String, TypedModule>
 pub struct RuntimeCheck {
     span: lin_common::Span,
     to: Type,
+    /// The named types of `to`, where the value's kind does not show that it fits.
+    shape: Option<Vec<(String, Type)>>,
 }
 
 /// Check each such argument where the call makes it, as `a[0] = v` checks `v`. The argument keeps its type.
-pub fn insert_checks(module: &mut TypedModule, checks: &[RuntimeCheck]) {
+pub fn insert_checks(module: &mut TypedModule, imports: &HashMap<String, TypedModule>, checks: &[RuntimeCheck]) {
+    // The type a generic check is instantiated at may name any declared type.
+    let declared: Vec<(String, Type)> = std::iter::once(&*module)
+        .chain(imports.values())
+        .flat_map(|m| &m.decls)
+        .filter(|(_, params, _)| params.is_empty())
+        .map(|(n, _, body)| (n.clone(), body.clone()))
+        .collect();
+    fn name_types(e: &mut TypedExpr, declared: &[(String, Type)]) {
+        lin_check::typed_ir::for_each_child_mut(e, &mut |c| name_types(c, declared));
+        if let TypedExpr::FromJson { check: true, target, named_defs, .. } = e {
+            if target.contains_type_var() {
+                *named_defs = declared.to_vec();
+            }
+        }
+    }
     fn visit(e: &mut TypedExpr, checks: &[RuntimeCheck]) {
         lin_check::typed_ir::for_each_child_mut(e, &mut |c| visit(c, checks));
         let TypedExpr::Call { args, .. } = e else { return };
@@ -1350,20 +1410,34 @@ pub fn insert_checks(module: &mut TypedModule, checks: &[RuntimeCheck]) {
             let Some(check) = checks.iter().find(|c| c.span == span) else { continue };
             let from = a.ty();
             let value = std::mem::replace(a, TypedExpr::NullLit(span));
+            let value = match &check.shape {
+                Some(named_defs) => TypedExpr::FromJson {
+                    check: true,
+                    target: check.to.clone(),
+                    value: Box::new(value),
+                    result_type: from.clone(),
+                    named_defs: named_defs.clone(),
+                    span,
+                },
+                None => value,
+            };
             let checked = TypedExpr::Coerce { expr: Box::new(value), from: from.clone(), to: check.to.clone(), span };
             *a = TypedExpr::Coerce { expr: Box::new(checked), from: check.to.clone(), to: from, span };
         }
-    }
-    if checks.is_empty() {
-        return;
     }
     for s in &mut module.statements {
         match s {
             TypedStmt::Val { value, .. }
             | TypedStmt::Var { value, .. }
             | TypedStmt::Destructure { value, .. }
-            | TypedStmt::ArrayDestructure { value, .. } => visit(value, checks),
-            TypedStmt::Expr(e) => visit(e, checks),
+            | TypedStmt::ArrayDestructure { value, .. } => {
+                visit(value, checks);
+                name_types(value, &declared);
+            }
+            TypedStmt::Expr(e) => {
+                visit(e, checks);
+                name_types(e, &declared);
+            }
             _ => {}
         }
     }

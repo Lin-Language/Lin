@@ -50,7 +50,7 @@ impl Effects {
         self.var_reads.extend(other.var_reads.iter().copied());
     }
 
-    fn has_side_effects(&self) -> bool {
+    pub(crate) fn has_side_effects(&self) -> bool {
         self.io || self.writes != 0 || self.opaque || !self.var_writes.is_empty()
     }
 
@@ -503,4 +503,23 @@ impl EffectIndex {
         }
         effects
     }
+}
+
+/// Whether evaluating `body` may stop the program: anything but reads that are safe by default,
+/// construction and arithmetic that cannot trap.
+pub(crate) fn may_fail(body: &TypedExpr) -> bool {
+    let own = match body {
+        TypedExpr::Call { .. } | TypedExpr::FromJson { .. } | TypedExpr::IndexSet { .. } => true,
+        TypedExpr::Index { object, .. } => !matches!(object.ty(), Type::Map { .. } | Type::Object { .. }),
+        TypedExpr::Coerce { from, to, .. } => !(super::is_inline_scalar(from) && super::is_inline_scalar(to)),
+        TypedExpr::BinaryOp { op: lin_parse::ast::BinOp::Div | lin_parse::ast::BinOp::Mod, right, .. } => {
+            !matches!(**right, TypedExpr::IntLit(n, ..) if n > 0) && !matches!(**right, TypedExpr::FloatLit(..))
+        }
+        _ => false,
+    };
+    let mut fails = own;
+    if !fails {
+        crate::monomorphize::for_each_child(body, &mut |child| fails |= may_fail(child));
+    }
+    fails
 }

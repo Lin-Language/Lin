@@ -1918,6 +1918,9 @@ fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use, cx: &C
         // A cell, a closure environment and a mutable module slot take over the WHOLE box (a union cell holds its
         // own, `CloneBox`ed, box and releases it on reassignment / at the end), which `base` already says
         MakeCell { .. } | CellSet { .. } | MakeClosure { .. } | GlobalValSet { .. } => base,
+        // `lin_stream_reduce` takes its initial accumulator's box whole, as a cell does
+        CallIntrinsic { intrinsic: Intrinsic::StreamReduce, args, .. }
+            if args.get(1) == Some(&t) && args.first() != Some(&t) && args.get(2) != Some(&t) => base,
         // `Push` of a union element goes through the retaining `lin_push_dyn`: the caller keeps its box
         CallIntrinsic { intrinsic: Intrinsic::Push, args, .. } if args.get(1) == Some(&t) && args.first() != Some(&t) => Use::Borrow,
         IndexSet { value, obj_ty, .. } if *value == t => {
@@ -3665,6 +3668,11 @@ fn redirect_consumers(instr: &mut Instruction, old: Temp, keep: usize, clones: &
     match instr {
         Instruction::MakeCell { init, .. } => take(init),
         Instruction::CellSet { value, .. } | Instruction::GlobalValSet { value, .. } => take(value),
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::StreamReduce, args, .. } => {
+            if let Some(init) = args.get_mut(1) {
+                take(init);
+            }
+        }
         Instruction::MakeClosure { captures, capture_kinds, .. } => {
             for (i, c) in captures.iter_mut().enumerate() {
                 if capture_kinds.get(i).copied().unwrap_or(CaptureRelease::None) != CaptureRelease::None {

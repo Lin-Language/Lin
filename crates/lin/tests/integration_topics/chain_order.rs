@@ -160,7 +160,7 @@ fn chained_and_named_intermediates_run_one_step_at_a_time() {
 }
 
 /// Whether `chain` builds a list in `source`'s unoptimised IR.
-fn builds_a_list(source: &str) -> bool {
+pub(super) fn builds_a_list(source: &str) -> bool {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let ws = workspace_root();
     let [path, ll] = ["lin", "ll"].map(|ext| ws.join(format!("target/lin_test_chain_{id}.{ext}")));
@@ -181,7 +181,7 @@ fn builds_a_list(source: &str) -> bool {
     assert!(out.status.success(), "build failed:\n{}", String::from_utf8_lossy(&out.stderr));
     let chain = ir.split("\ndefine ").find(|f| f.lines().next().is_some_and(|l| l.contains("@chain("))).expect("chain");
     let body = chain.split("\n}").next().unwrap_or(chain);
-    body.contains("@lin_flat_array_alloc")
+    body.contains("@lin_flat_array_alloc") || body.contains("@lin_array_alloc")
 }
 
 fn chain_program(source: &str, callback: &str, terminal: &str) -> String {
