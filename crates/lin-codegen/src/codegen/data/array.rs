@@ -276,6 +276,33 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(cont_b);
     }
 
+    /// The slot of element `idx` (an `i64`) in a tagged (0xFF) array: `lin_array_get` inlined, which
+    /// is still called to fault on an index out of bounds. The result is borrowed from the array.
+    pub(crate) fn tagged_array_slot(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>) -> BasicValueEnum<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let arr_ptr = arr.into_pointer_value();
+        let len_p = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(8, false)], "slot_len_p") };
+        let len = self.builder.load(i64_ty, len_p, "slot_len");
+        self.tbaa_tag_hdr(len);
+        // One unsigned compare also rejects a negative index.
+        let oob = self.builder.int_compare(IntPredicate::UGE, idx, len.into_int_value(), "slot_oob");
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let ok_b = self.context.append_basic_block(llvm_fn, "slot_ok");
+        let oob_b = self.context.append_basic_block(llvm_fn, "slot_oob");
+        self.builder.conditional_branch(oob, oob_b, ok_b);
+        self.builder.position_at_end(oob_b);
+        self.builder.call(self.rt.array_get, &[arr.into(), idx.into()], "slot_fault");
+        self.builder.unreachable();
+        self.builder.position_at_end(ok_b);
+        let data_pp = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(24, false)], "slot_data_pp") };
+        let data = self.builder.load(ptr_ty, data_pp, "slot_data");
+        self.tbaa_tag_hdr(data);
+        let off = self.builder.int_mul(idx, i64_ty.const_int(16, false), "slot_off");
+        unsafe { self.builder.gep(i8_ty, data.into_pointer_value(), &[off], "slot") }.into()
+    }
+
     /// Load a scalar element from a flat unboxed array.
     ///
     /// This is INLINED rather than a `call lin_flat_array_get_<suffix>`: the runtime accessor

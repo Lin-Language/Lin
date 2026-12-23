@@ -1447,3 +1447,34 @@ run({}, {}, 3)
         assert_eq!(out, want);
     }
 }
+
+// A short haystack is searched in place and a short string's length is cached: both must answer as
+// the general search does, repeated calls included.
+#[test]
+fn test_short_string_searches_and_lengths() {
+    assert_eq!(
+        run(r#"import { print } from "std/io"
+import { toString, contains, indexOf, repeat } from "std/string"
+import { length } from "std/array"
+val find = (s: String, n: String): Null =>
+  print("${toString(contains(s, n))} ${toString(indexOf(s, n))}")
+find("", "")
+find("abc", "")
+find("abc", "c")
+find("abc", "d")
+find("abc", "abc")
+find("abc", "abcd")
+find("aaab", "aab")
+find("ababac", "abac")
+find("héllo", "llo")
+find("${repeat("x", 40)}yz", "yz")
+find("${repeat("x", 30)}yz", "yz")
+val twice = (s: String): String => "${length(s)}/${length(s)}"
+print("${twice("")} ${twice("abc")} ${twice("héllo")} ${twice("${repeat("é", 40)}")}")
+"#),
+        vec![
+            "true 0", "true 0", "true 2", "false -1", "true 0", "false -1", "true 1", "true 2", "true 2",
+            "true 40", "true 30", "0/0 3/3 5/5 40/40",
+        ]
+    );
+}

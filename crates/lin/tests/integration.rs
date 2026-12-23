@@ -421,6 +421,8 @@ mod static_records;
 mod arrays;
 #[path = "integration_topics/static_arrays.rs"]
 mod static_arrays;
+#[path = "integration_topics/in_place.rs"]
+mod in_place;
 #[path = "integration_topics/maps.rs"]
 mod maps;
 #[path = "integration_topics/strings.rs"]

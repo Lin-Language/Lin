@@ -1294,14 +1294,21 @@ unsafe fn map_store_slow(map: *mut LinMap, key: *mut LinString, val: *const Tagg
 /// is absent or holds something else.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_string_slot(map: *const LinMap, key: *const LinString) -> *mut *mut LinString {
+    lin_map_pointer_slot(map, key, crate::tagged::TAG_STR as u32) as *mut *mut LinString
+}
+
+/// The address of the pointer to the value of kind `tag` stored under `key`, for extending that
+/// value in place; null when the entry is absent or holds something else.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_pointer_slot(map: *const LinMap, key: *const LinString, tag: u32) -> *mut *mut u8 {
     let value = lin_map_get(map, key);
-    if value.is_null() || (*value).tag != crate::tagged::TAG_STR {
+    if value.is_null() || (*value).tag as u32 != tag {
         return std::ptr::null_mut();
     }
     let vk = (*map).value_kind;
     let khash = hash_string_key(key);
     let slot = (*map).slots.add(find_slot_string(map, key, khash) * slot_stride(vk));
-    slot.add(SLOT_VAL_OFF + if vk == VKIND_MIXED { std::mem::offset_of!(TaggedVal, payload) } else { 0 }) as *mut *mut LinString
+    slot.add(SLOT_VAL_OFF + if vk == VKIND_MIXED { std::mem::offset_of!(TaggedVal, payload) } else { 0 }) as *mut *mut u8
 }
 
 /// Look up `key` (String map). Returns borrowed pointer or null if absent.
@@ -2222,6 +2229,24 @@ pub unsafe extern "C-unwind" fn lin_map_eq(a: *const LinMap, b: *const LinMap) -
 }
 
 /// Merge `src` into `dst` (object spread). Iterates in insertion order.
+/// [`crate::array::lin_array_take`] for the map a spread literal merges first.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_take(src: *mut LinMap, expected: u32, slot: *const *mut LinMap) -> *mut LinMap {
+    if expected == 0
+        || src.is_null()
+        || crate::string::rc_peek(src as *const u32) != expected
+        || (!slot.is_null() && *slot != src)
+        || (*src).read_only != 0
+        || !crate::shape::map_shape(src).is_null()
+    {
+        return std::ptr::null_mut();
+    }
+    (*src).refcount = expected + 1;
+    #[cfg(feature = "leak-count")]
+    crate::leak_count::note_in_place();
+    src
+}
+
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_merge(dst: *mut LinMap, src: *const LinMap) {
     if !dst.is_null() && (*dst).read_only != 0 {
