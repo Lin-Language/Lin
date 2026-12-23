@@ -301,9 +301,12 @@ pub(crate) struct RuntimeFns<'ctx> {
     /// (heap box; caller must `lin_tagged_release` it). Null when field absent or ptr is null.
     pub record_get_field: FunctionValue<'ctx>,
     /// `lin_record_read_i64(sealed_ptr: ptr, key: ptr) -> i64`
-    /// Unboxed scalar read: descriptor walk, returns raw i64 (zero/sign-extended for integers,
-    /// reinterpreted bits for floats). No heap allocation. Use for Int*/UInt*/Float*/Bool fields.
+    /// Unboxed scalar read: descriptor walk, converts the slot to an integer. No heap allocation.
+    /// Use for Int*/UInt*/Bool fields.
     pub record_read_i64: FunctionValue<'ctx>,
+    /// `lin_record_read_f64(sealed_ptr: ptr, key: ptr) -> f64`
+    /// The same for Float32/Float64 fields.
+    pub record_read_f64: FunctionValue<'ctx>,
     /// `lin_record_read_ptr_retain(sealed_ptr: ptr, key: ptr) -> ptr`
     /// Unboxed pointer read: descriptor walk, retains inner ptr (+1 rc), returns raw pointer.
     /// No TaggedVal box allocated. Use for String/Array/Map/Sealed fields.
@@ -670,6 +673,12 @@ impl<'ctx> RuntimeFns<'ctx> {
             None,
         );
 
+        let record_read_f64 = module.add_function(
+            "lin_record_read_f64",
+            context.f64_type().fn_type(&[ptr_type.into(), ptr_type.into()], false),
+            None,
+        );
+
         // lin_record_read_ptr_retain(sealed_ptr: ptr, key: ptr) -> ptr — unboxed ptr read, retains
         let record_read_ptr_retain = module.add_function(
             "lin_record_read_ptr_retain",
@@ -762,6 +771,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             sealed_release_depth,
             record_get_field,
             record_read_i64,
+            record_read_f64,
             record_read_ptr_retain,
         }
     }

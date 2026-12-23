@@ -1728,3 +1728,55 @@ f(s)
         assert_eq!(out, vec![expected.to_string()], "{wide} as {narrow}");
     }
 }
+
+// #1242: a record list converted to a type with other field types is a read-only copy whose fields
+// are converted, not reinterpreted.
+#[test]
+fn test_a_record_list_converted_to_other_field_types_is_a_converted_read_only_copy() {
+    let cases = [
+        ("Int32", "Float64", "7", r#"r["f"] + 0.5"#, "7.5"),
+        ("Float64", "Int32", "7.0", r#"r["f"] + 1"#, "8"),
+        ("Int32", "Int64", "-7", r#"r["f"] + 1"#, "-6"),
+        ("UInt8", "Float64", "200", r#"r["f"] + 0.5"#, "200.5"),
+        (r#"{ "a": Int32 }"#, r#"{ "a": Float64 }"#, r#"{ "a": 7 }"#, r#"r["f"]["a"] + 0.5"#, "7.5"),
+        (r#"{ "a": Float64 }"#, r#"{ "a": Int32 }"#, r#"{ "a": 7.0 }"#, r#"r["f"]["a"] + 1"#, "8"),
+    ];
+    for (held, target, value, read, expected) in cases {
+        let program = |write: &str| {
+            format!(
+                r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type W = {{ "f": {held} }}
+type T = {{ "f": {target} }}
+val s: W[] = [{{ "f": {value} }}]
+val a: AnyVal = s
+val u: T[] = a
+{write}
+val r = u[0]
+print("${{{read}}}")
+"#
+            )
+        };
+        assert_eq!(run(&program("")), vec![expected.to_string()], "{held} as {target}");
+        for write in ["u.push(u[0])", "u[0] = u[0]"] {
+            let err = run_failing_binary(&program(write));
+            assert!(err.contains("cannot write to this copy"), "{held} as {target}, {write}: {err}");
+        }
+    }
+}
+
+#[test]
+fn test_a_record_list_of_the_same_field_types_stays_shared() {
+    let out = run(r#"
+import { print } from "std/io"
+import { push } from "std/array"
+type W = { "f": Int32 | String }
+val s: W[] = [{ "f": 1 }]
+val a: AnyVal = s
+val u: W[] = a
+u.push({ "f": "b" })
+print("${s}")
+"#);
+    assert_eq!(out, vec![r#"[{"f": 1}, {"f": "b"}]"#]);
+}

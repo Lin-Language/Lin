@@ -1799,60 +1799,80 @@ unsafe fn find_indexed_field(named_desc: *const u8, index: *const u8, key: &[u8]
     }
 }
 
-/// Unboxed scalar read: look up one field by name in a TAG_RECORD sealed struct and return its
-/// value as a raw i64 (zero-extended for unsigned integers; reinterpreted bits for Float64/Float32).
-/// Returns 0 for missing/null fields. No heap allocation — faster than `lin_record_get_field` +
-/// `lin_unbox_*` + `lin_tagged_release` for scalar fields.
+/// A scalar field's value, as its slot holds it.
+enum Scalar {
+    Int(i64),
+    Float(f64),
+}
+
+/// The scalar field `key` of the TAG_RECORD struct `sealed`, or `None` when it is missing or holds
+/// no scalar.
+unsafe fn record_scalar(sealed: *const u8, key: *const crate::string::LinString) -> Option<Scalar> {
+    use crate::tagged::{TaggedVal, TAG_BOOL, TAG_FLOAT32, TAG_FLOAT64, TAG_INT32, TAG_NULL};
+    if sealed.is_null() || key.is_null() {
+        return None;
+    }
+    let named_desc = *((sealed.add(16)) as *const *const u8);
+    if named_desc.is_null() {
+        return None;
+    }
+    let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
+    let (offset, nkind, _nested) = record_find_field(named_desc, key_bytes)?;
+    let slot = sealed.add(offset as usize);
+    if nkind == NKIND_TAGGED {
+        let tv = &*(slot as *const TaggedVal);
+        return Some(match tv.tag {
+            TAG_NULL => return None,
+            TAG_INT32 => Scalar::Int(tv.payload as i32 as i64),
+            TAG_BOOL => Scalar::Int((tv.payload != 0) as i64),
+            TAG_FLOAT64 => Scalar::Float(f64::from_bits(tv.payload)),
+            TAG_FLOAT32 => Scalar::Float(f32::from_bits(tv.payload as u32) as f64),
+            _ => Scalar::Int(tv.payload as i64),
+        });
+    }
+    Some(match NKind::from_u32(nkind)? {
+        NKind::Int32 => Scalar::Int(*(slot as *const i32) as i64),
+        NKind::Int64 => Scalar::Int(*(slot as *const i64)),
+        NKind::UInt64 => Scalar::Int(*(slot as *const u64) as i64),
+        NKind::UInt32 => Scalar::Int(*(slot as *const u32) as i64),
+        NKind::UInt16 => Scalar::Int(*(slot as *const u16) as i64),
+        NKind::UInt8 => Scalar::Int(*(slot as *const u8) as i64),
+        NKind::Int16 => Scalar::Int(*(slot as *const i16) as i64),
+        NKind::Int8 => Scalar::Int(*(slot as *const i8) as i64),
+        NKind::Float64 => Scalar::Float(*(slot as *const f64)),
+        NKind::Float32 => Scalar::Float(*(slot as *const f32) as f64),
+        NKind::Bool => Scalar::Int(*(slot as *const u8) as i64),
+        NKind::Str | NKind::Array | NKind::Sealed | NKind::Map | NKind::SumNode | NKind::Tagged => return None,
+    })
+}
+
+/// Look up one field by name in a TAG_RECORD struct and return it as an integer, or 0 when it is
+/// missing or null. A float is converted.
 #[no_mangle]
 pub unsafe extern "C" fn lin_record_read_i64(
     sealed: *const u8,
     key: *const crate::string::LinString,
 ) -> i64 {
-    if sealed.is_null() || key.is_null() {
-        return 0;
+    match record_scalar(sealed, key) {
+        Some(Scalar::Int(n)) => n,
+        Some(Scalar::Float(f)) if f < 0.0 => f as i64,
+        Some(Scalar::Float(f)) => f as u64 as i64,
+        None => 0,
     }
-    let named_desc = *((sealed.add(16)) as *const *const u8);
-    if named_desc.is_null() {
-        return 0;
+}
+
+/// Look up one field by name in a TAG_RECORD struct and return it as a float, or 0 when it is
+/// missing or null. An integer is converted.
+#[no_mangle]
+pub unsafe extern "C" fn lin_record_read_f64(
+    sealed: *const u8,
+    key: *const crate::string::LinString,
+) -> f64 {
+    match record_scalar(sealed, key) {
+        Some(Scalar::Int(n)) => n as f64,
+        Some(Scalar::Float(f)) => f,
+        None => 0.0,
     }
-    let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
-    let Some((offset, nkind, _nested)) = record_find_field(named_desc, key_bytes) else {
-        return 0;
-    };
-    let mut result: i64 = 0;
-    'read: {
-    let slot = sealed.add(offset as usize);
-    if nkind == NKIND_TAGGED {
-        // A tagged source field read into a scalar target: decode by tag, in the same
-        // conventions as the fixed-width arms (floats as f64 bits, Float32 widened).
-        use crate::tagged::{TaggedVal, TAG_BOOL, TAG_FLOAT32, TAG_FLOAT64, TAG_INT32};
-        let tv = &*(slot as *const TaggedVal);
-        result = match tv.tag {
-            TAG_INT32 => tv.payload as i32 as i64,
-            TAG_BOOL => (tv.payload != 0) as i64,
-            TAG_FLOAT64 => tv.payload as i64,
-            TAG_FLOAT32 => (f32::from_bits(tv.payload as u32) as f64).to_bits() as i64,
-            _ => tv.payload as i64,
-        };
-        break 'read;
-    }
-    result = match NKind::from_u32(nkind) {
-        Some(NKind::Int32) => *(slot as *const i32) as i64,
-        Some(NKind::Int64) => *(slot as *const i64),
-        Some(NKind::UInt64) => *(slot as *const u64) as i64,
-        Some(NKind::UInt32) => *(slot as *const u32) as i64,
-        Some(NKind::UInt16) => *(slot as *const u16) as i64,
-        Some(NKind::UInt8) => *(slot as *const u8) as i64,
-        Some(NKind::Int16) => *(slot as *const i16) as i64,
-        Some(NKind::Int8) => *(slot as *const i8) as i64,
-        Some(NKind::Float64) => (*(slot as *const f64)).to_bits() as i64,
-        Some(NKind::Float32) => ((*(slot as *const f32)) as f64).to_bits() as i64,
-        Some(NKind::Bool) => *(slot as *const u8) as i64,
-        // not an integer-readable slot
-        Some(NKind::Str | NKind::Array | NKind::Sealed | NKind::Map | NKind::SumNode | NKind::Tagged) | None => 0,
-    };
-    }
-    result
 }
 
 /// Unboxed pointer read: look up one heap-pointer field by name in a TAG_RECORD sealed struct,

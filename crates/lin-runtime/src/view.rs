@@ -11,7 +11,10 @@ use crate::array::{
 };
 use crate::decode::{number_tag, unwrap_node, Desc, KIND_ARRAY, KIND_FIXED, KIND_MAP, KIND_OBJECT, KIND_UNION};
 use crate::map::LinMap;
-use lin_common::tags::{NKIND_ARRAY, NKIND_MAP, NKIND_SEALED, NKIND_TAGGED};
+use lin_common::tags::{
+    NKIND_ARRAY, NKIND_INT16, NKIND_INT32, NKIND_INT64, NKIND_INT8, NKIND_MAP, NKIND_SEALED, NKIND_TAGGED, NKIND_UINT16,
+    NKIND_UINT32, NKIND_UINT64, NKIND_UINT8,
+};
 use lin_common::shape::{self as shape_bits, Shape};
 use crate::string::LinString;
 use crate::tagged::*;
@@ -428,8 +431,8 @@ pub unsafe extern "C-unwind" fn lin_tuple_convert(value: *const u8, target: *con
 }
 
 /// An owned box holding the list `value` itself where the element shape it was stamped with fits
-/// `target`, or it has none, and otherwise a read-only copy. Only a copy walks the list. `value` is
-/// borrowed.
+/// `target`, or it has none, and otherwise a read-only copy. A list of records fits only the layout
+/// it is stored in. Only a copy walks the list. `value` is borrowed.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_list_convert(value: *const u8, target: *const Shape) -> *mut u8 {
     let held = value as *const TaggedVal;
@@ -443,22 +446,56 @@ pub unsafe extern "C-unwind" fn lin_list_convert(value: *const u8, target: *cons
             let of = crate::shape::list_shape(arr);
             of.is_null() || within(of, element, 0)
         }
-        // A list of records states what they were declared in its descriptor. One of another
-        // layout is converted to a copy as it is read.
+        // A list of records states what they were declared in its descriptor.
         SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG => {
             let of = (*arr).elem_named_desc;
             let target = (*element).record;
             of.is_null()
                 || target.is_null()
-                || crate::sealed::lin_named_desc_same(of, target) == 0
-                || !declared_wider(of, target, 0)
+                || crate::sealed::lin_named_desc_same(of, target) != 0 && !declared_wider(of, target, 0)
         }
         _ => true,
     };
     if fits {
         return lin_tagged_clone(value);
     }
+    if matches!((*arr).elem_tag, SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG) {
+        let record = (*element).record;
+        return copy_list(arr, |v| unsafe {
+            let copy = copy_containers(v, 1);
+            if let Some(copy) = copy {
+                whole_floats(&*(copy as *const TaggedVal), record, 0);
+            }
+            copy
+        });
+    }
     copy_list(arr, |v| unsafe { narrow_containers(v, element, 1) })
+}
+
+/// Make every whole float of `value`, a copy of a record held as a map, an integer where the record
+/// `desc` has an integer field, as a conversion to it does.
+unsafe fn whole_floats(value: &TaggedVal, desc: *const u8, depth: u32) {
+    if value.tag != TAG_MAP || desc.is_null() || depth > MAX_DEPTH {
+        return;
+    }
+    let map = value.payload as *mut LinMap;
+    crate::sealed::record_walk_fields(desc, |name, _, nkind, nested| {
+        let key = crate::sealed::field_name_key(name);
+        let found = crate::map::lin_map_get(map, key);
+        if found.is_null() {
+            return;
+        }
+        let field = std::ptr::read(found);
+        if nkind == NKIND_SEALED {
+            whole_floats(&field, nested, depth + 1);
+        } else if matches!(field.tag, TAG_FLOAT32 | TAG_FLOAT64)
+            && matches!(nkind, NKIND_INT8 | NKIND_INT16 | NKIND_INT32 | NKIND_INT64 | NKIND_UINT8 | NKIND_UINT16 | NKIND_UINT32 | NKIND_UINT64)
+        {
+            if let Ok(Some(number)) = crate::shape::conform_field(nkind, nested, &field) {
+                crate::map::map_store(map, key, &number.0);
+            }
+        }
+    });
 }
 
 /// A read-only copy of every list, map and record in `value`, for where no shape can prove they may be
