@@ -1135,6 +1135,98 @@ def result_value(ret, kind, x):
     return None
 
 
+# State held in an imported module, written through its functions: by name, through a lambda, a partial
+# application or a third module, over its own lists, and calling back into functions of the main module.
+LIB_WRITERS = {
+    "push": ["if length(mlist) < 7 then push(mlist, (x + k) % 100)", "return sum(mlist)"],
+    "set": ["if length(mlist) > 0 then mlist[x % length(mlist)] = (x + k) % 100", "return sum(mlist)"],
+    "assign": ["mlist = [(x + k) % 100, x % 100]", "return sum(mlist)"],
+    "text": ["if length(mtext) > 6 then mtext = \"\"", "mtext = \"${mtext}${(x + k) % 10}\"", "return length(mtext)"],
+    "field": ['mrec["n"] = (mrec["n"] + x + k) % 100', 'return mrec["n"]'],
+    "record": ['mrec = { "n": (x + k) % 100, "s": "q" }', 'return mrec["n"]'],
+    "key": ['mmap["k${x % 3}"] = x + k', 'return mmap["k0"] ?? 0'],
+    "map": ['mmap = { "k1": x + k }', 'return mmap["k1"] ?? 0'],
+    "read": ["return sum(mlist) + length(mtext) + mrec[\"n\"] + k + x"],
+}
+
+LIB_HEADER = """import { push, sum } from "std/array"
+import { length } from "std/array"
+import { map, for, take } from "std/iter"
+type R = { "n": Int32, "s": String }
+var mlist: Int32[] = %s
+var mtext = ""
+var mrec: R = { "n": 1, "s": "a" }
+var mmap: { String: Int32 } = { "k0": 5 }
+export val getList = (): Int32[] => mlist
+export val getText = (): String => mtext
+export val getRec = (): R => mrec
+export val getMap = (): { String: Int32 } => mmap
+export val runOn = (l: Int32[], f: (Int32) => Int32): Int32[] => l.map(f)
+export val own = (f: (Int32) => Int32): Int32[] => mlist.map(f)
+export val ownTake = (n: Int32, f: (Int32) => Int32): Int32[] => mlist.take(n).map(f)
+"""
+
+
+def lib_files(initial):
+    lib = LIB_HEADER.replace("import { push, sum } from \"std/array\"\nimport { length }", "import { push, sum, length }") % lin(initial)
+    mid = []
+    for op, lines in LIB_WRITERS.items():
+        lib += "export val k_%s = (k: Int32, x: Int32): Int32 =>\n%s\n" % (op, "\n".join("  " + l for l in lines))
+        lib += "export val w_%s = (x: Int32): Int32 => k_%s(1, x)\n" % (op, op)
+        mid.append('import { w_%s } from "lib"' % op)
+    for op in LIB_WRITERS:
+        mid.append("export val mid_%s = (x: Int32): Int32 => w_%s(x)" % (op, op))
+        mid.append("export val also_%s = w_%s" % (op, op))
+    return {"lib.lin": lib, "mid.lin": "\n".join(mid) + "\n"}
+
+
+def lib_write(state, op, k, x, walked):
+    """The model of the writer `op`; `walked` is the list a step is reading."""
+    items = state["list"]
+    if op == "push":
+        if len(items) < 7:
+            if items is walked:
+                raise Invalid
+            items.append((x + k) % 100)
+        return sum(items)
+    if op == "set":
+        if items:
+            items[x % len(items)] = (x + k) % 100
+        return sum(items)
+    if op == "assign":
+        state["list"] = [(x + k) % 100, x % 100]
+        return sum(state["list"])
+    if op == "text":
+        if len(state["text"]) > 6:
+            state["text"] = ""
+        state["text"] += str((x + k) % 10)
+        return len(state["text"])
+    if op == "field":
+        state["rec"]["n"] = (state["rec"]["n"] + x + k) % 100
+        return state["rec"]["n"]
+    if op == "record":
+        state["rec"] = {"n": (x + k) % 100, "s": "q"}
+        return state["rec"]["n"]
+    if op == "key":
+        state["map"]["k%d" % (x % 3)] = x + k
+        return state["map"].get("k0", 0)
+    if op == "map":
+        state["map"] = {"k1": x + k}
+        return state["map"].get("k1", 0)
+    return sum(items) + len(state["text"]) + state["rec"]["n"] + k + x
+
+
+def lib_spec(rng):
+    calls = []
+    for _ in range(rng.randint(1, 3)):
+        form = rng.choice(["name", "name", "lambda", "partial", "mid", "midval", "midlambda", "main"])
+        calls.append({"over": rng.choice(["getter", "getter", "own", "main"]), "take": rng.choice([None, None, 1, 2, 3]),
+                      "op": rng.choice(sorted(LIB_WRITERS)), "k": rng.randint(1, 9), "form": form,
+                      "by_lib": rng.random() < 0.4, "then": rng.choice([None, None] + sorted(LIB_WRITERS))})
+    return {"list": [rng.randint(0, 60) for _ in range(rng.randint(1, 5))],
+            "main": [rng.randint(0, 60) for _ in range(rng.randint(1, 5))], "calls": calls}
+
+
 # Steps with a callback that give another list, those without one, and those that end a chain.
 CALLING = ["map", "filter", "flatMap", "sortBy"]
 PLAIN = ["take", "drop", "slice", "concat", "spread", "reverse", "zip", "chunk", "unique"]
@@ -1174,7 +1266,102 @@ class Effects:
         if self.module:
             self.body.append("print(toString(mlog))")
             world.out.append(show(world.module_log))
+        self.fault = False
+        self.lib = spec.get("lib")
+        if self.lib:
+            self.lib_calls(self.lib)
+        if spec.get("probe") and not self.fault:
+            self.probe(spec["probe"])
         return self
+
+    def lib_calls(self, lib):
+        state = {"list": list(lib["list"]), "text": "", "rec": {"n": 1, "s": "a"}, "map": {"k0": 5}}
+        main = {"list": list(lib["main"])}
+        out = self.world.out
+        self.body.append("var mv: Int32[] = %s" % lin(lib["main"]))
+        for call in lib["calls"]:
+            self.number += 1
+            op, k, form = call["op"], call["k"], call["form"]
+            if form == "main":
+                # A main-module function that reassigns a main var and calls into the library.
+                name = "mf%d" % self.number
+                self.body.append("val %s = (x: Int32): Int32 =>\n  mv = [(x + %d) %% 100, x %% 100]\n  return w_%s(x) + length(mv)"
+                                 % (name, k, op))
+            else:
+                name = {"name": "w_" + op, "lambda": "x => w_%s(x)" % op, "partial": "k_%s(%d,)" % (op, k),
+                        "mid": "mid_" + op, "midval": "also_" + op, "midlambda": "x => mid_%s(x)" % op}[form]
+
+            def invoke(x, walked):
+                if form == "main":
+                    main["list"] = [(x + k) % 100, x % 100]
+                    return lib_write(state, op, 1, x, walked) + 2
+                return lib_write(state, op, k if form == "partial" else 1, x, walked)
+
+            def walk(items, walked):
+                results = []
+                for i in range(len(items)):
+                    results.append(invoke(items[i], walked))
+                return results
+
+            take = call["take"]
+            if call["over"] == "own":
+                walked = state["list"]
+                items = walked if take is None else walked[:take]
+                text = "own(%s)" % name if take is None else "ownTake(%d, %s)" % (take, name)
+            else:
+                source, expression = (state, "getList()") if call["over"] == "getter" else (main, "mv")
+                walked = source["list"]
+                items = walked if take is None else walked[:take]
+                if take is not None:
+                    expression += ".take(%d)" % take
+                text = ("runOn(%s, %s)" if call["by_lib"] else "%s.map(%s)") % (expression, name)
+            results = walk(items, walked if take is None else None)
+            if call["then"]:
+                text += ".map(w_%s)" % call["then"]
+                results = [lib_write(state, call["then"], 1, x, None) for x in results]
+            self.body.append("print(toString(%s))" % text)
+            out.append(show(results))
+            for reader, value in (("getList()", state["list"]), ("getText()", state["text"]),
+                                  ('getRec()', state["rec"]), ('getMap()["k0"]', state["map"].get("k0")),
+                                  ('getMap()["k1"]', state["map"].get("k1")), ("mv", main["list"])):
+                self.body.append("print(toString(%s))" % reader)
+                out.append(show(value))
+
+    def probe(self, probe):
+        """A function that indexes by one of its arguments, partially applied over that argument."""
+        name, write = probe["list"], probe["write"]
+        items, kind = self.state_list(name), self.kinds[name]
+        t = kind_type(kind)
+        k = kind_name(kind)
+        if write:
+            self.tops.append("val poke_at = (l: %s[], n: Int32, i: Int32): Int32 =>\n  l[i] = mk_%s(n)\n  return i" % (t, k))
+        else:
+            self.tops.append("val pick_at = (l: %s[], i: Int32): %s => l[i]" % (t, t))
+        if probe["direct"]:
+            # Every complete call is in range.
+            if write:
+                self.body.append("print(toString(range(0, length(%s)).map(i => poke_at(%s, i, i))))" % (name, name))
+                for i in range(len(items)):
+                    items[i] = make(kind, i)
+                self.world.out.append(show(list(range(len(items)))))
+            else:
+                self.body.append("print(toString(range(0, length(%s)).map(i => pick_at(%s, i))))" % (name, name))
+                self.world.out.append(show(items))
+        self.body.append("val open_at = %s" % ("poke_at(%s, 5,)" % name if write else "pick_at(%s,)" % name))
+        self.body.append("print(toString(%s.map(open_at)))" % lin(probe["args"]) if probe["args"] else "print(1)")
+        results = []
+        for i in probe["args"]:
+            if not 0 <= i < len(items):
+                self.fault = True
+                return
+            if write:
+                items[i] = make(kind, 5)
+                results.append(i)
+            else:
+                results.append(items[i])
+        self.world.out.append(show(results) if probe["args"] else "1")
+        self.body.append("print(toString(%s))" % name)
+        self.world.out.append(show(items))
 
     def need(self, kind):
         self.helper_lines += number_helpers(kind, self.helpers)
@@ -1470,6 +1657,13 @@ class Effects:
         if self.module:
             exported = [re.match(r"export val (\w+)", line).group(1) for line in self.module]
             parts.insert(1, 'import { %s, mlog } from "m"' % ", ".join(exported))
+        if self.lib:
+            ops = sorted(LIB_WRITERS)
+            imports = ["getList", "getText", "getRec", "getMap", "runOn", "own", "ownTake"]
+            imports += ["%s_%s" % (prefix, op) for prefix in ("w", "k") for op in ops]
+            parts.insert(1, 'import { %s } from "lib"' % ", ".join(imports))
+            parts.insert(2, 'import { %s } from "mid"' % ", ".join(
+                "%s_%s" % (prefix, op) for prefix in ("mid", "also") for op in ops))
         statements = self.setup + self.body
         if self.scoped:
             inner = "\n".join("  " + l for block in state + statements for l in block.split("\n"))
@@ -1480,12 +1674,14 @@ class Effects:
         if self.module:
             files["m.lin"] = "\n".join([EFFECT_IMPORTS, record] + helpers
                                        + ["export val mlog: Int32[] = []"] + self.module) + "\n"
+        if self.lib:
+            files.update(lib_files(self.lib["list"]))
         return files
 
 
 EFFECT_IMPORTS = """import { print } from "std/io"
 import { toString, join } from "std/string"
-import { map, filter, reduce, for, find, some, every, take, drop, concat, flatMap } from "std/iter"
+import { range, map, filter, reduce, for, find, some, every, take, drop, concat, flatMap } from "std/iter"
 import { push, length, slice, reverse, zip, chunk, sum, min, max, minBy, maxBy, sortBy, unique, indexOf, findIndex, groupBy } from "std/array"
 import { fromEntries } from "std/object\""""
 
@@ -1606,6 +1802,19 @@ def effects_case(rng):
                 break
         if steps:
             spec["statements"].append({"source": source, "steps": steps})
+    if rng.random() < 0.3:
+        name = rng.choice(list(spec["kinds"]))
+        size = len(spec["state"][name])
+        spec["probe"] = {"list": name, "write": rng.random() < 0.4, "direct": rng.random() < 0.7,
+                         "args": [rng.randrange(size) if rng.random() < 0.8 else rng.choice([-1, size, size + 3, 100000])
+                                  for _ in range(rng.randint(1, 4))]}
+    if rng.random() < 0.5:
+        for _ in range(40):
+            trial = dict(spec, lib=lib_spec(rng))
+            try:
+                return effects_render(trial)
+            except Invalid:
+                continue
     return effects_render(spec)
 
 
@@ -1627,7 +1836,7 @@ def effects_kind(spec):
 def effects_render(spec):
     program = Effects(spec).run()
     files = program.files()
-    return {"spec": spec, "files": files, "code": files["a.lin"], "expect": [(program.world.out, False)]}
+    return {"spec": spec, "files": files, "code": files["a.lin"], "expect": [(program.world.out, program.fault)]}
 
 
 def smaller_specs(spec):
@@ -1655,6 +1864,20 @@ def smaller_specs(spec):
                     yield edit(lambda s: s["statements"][i]["steps"][j]["call"].update(form=form))
     if spec["scope"] == "local":
         yield edit(lambda s: s.update(scope="top"))
+    if spec.get("probe"):
+        yield edit(lambda s: s.pop("probe"))
+    if spec.get("lib"):
+        yield edit(lambda s: s.pop("lib"))
+        calls = spec["lib"]["calls"]
+        for i, call in enumerate(calls):
+            if len(calls) > 1:
+                yield edit(lambda s: s["lib"]["calls"].pop(i))
+            if call["then"]:
+                yield edit(lambda s: s["lib"]["calls"][i].update(then=None))
+            if call["take"] is not None:
+                yield edit(lambda s: s["lib"]["calls"][i].update(take=None))
+        if len(spec["statements"]) == 1:
+            yield edit(lambda s: s.update(statements=[]))
     for name, value in spec["state"].items():
         if len(value) > 1:
             yield edit(lambda s: s["state"][name].pop())
@@ -1745,13 +1968,15 @@ class Runner:
                 detail = "%s: exit %d\n%s\n--- stderr\n%s\n--- expected\n%s" % (
                     name, run.returncode, run.stdout[-1500:], run.stderr[-800:],
                     "\n--- or\n".join("\n".join(lines) + ("\n<fault>" if fault else "") for lines, fault in expect))
-                if "AddressSanitizer" in run.stderr or "LeakSanitizer" in run.stderr:
+                # A fault ends the program without releasing anything, so what it still holds is no leak.
+                leaked = "LeakSanitizer" in run.stderr and "Runtime error" not in run.stderr
+                if "ERROR: AddressSanitizer" in run.stderr or leaked:
                     return "asan", run.stderr[:2000]
                 if run.returncode < 0:
                     return "signal", detail
                 if not any(got == lines and (run.returncode != 0) == fault for lines, fault in expect):
                     return ("fault" if run.returncode else "wrong"), detail
-                if run.returncode and "AnyVal" not in run.stderr:
+                if run.returncode and "AnyVal" not in run.stderr and "out of bounds" not in run.stderr:
                     return "fault-without-anyval", detail
             return "ok", ""
         finally:
@@ -1795,7 +2020,9 @@ def main():
         kind, detail = runner.check(text, expect, str(index), as_json, files)
         if ref and kind not in ("ok", "rejected") and ref.check(text, expect, "ref-%d" % index, as_json, files)[0] == "ok":
             kind += "+ref-ok"
-        return index, family, kind, detail, files["m.lin"] + "//// a.lin\n" + text if files and "m.lin" in files else text
+        if files and len(files) > 1:
+            text = "".join("//// %s\n%s" % item for item in sorted(files.items()))
+        return index, family, kind, detail, text
 
     counts, failures = {}, []
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
@@ -1847,11 +2074,13 @@ def main():
                                 files=candidate["files"])[0] == kind:
                     case, smaller = candidate, True
                     break
+        # A directory per failure keeps the module names its imports use.
+        directory = os.path.join(args.out, "%d.small" % index)
+        os.makedirs(directory, exist_ok=True)
         for name, content in case["files"].items():
-            out = "%d.small.lin" % index if name == "a.lin" else "%d.small.%s" % (index, name)
-            with open(os.path.join(args.out, out), "w") as f:
+            with open(os.path.join(directory, name), "w") as f:
                 f.write(content)
-        with open(os.path.join(args.out, "%d.small.expected" % index), "w") as f:
+        with open(os.path.join(directory, "expected"), "w") as f:
             f.write("\n".join(case["expect"][0][0]) + "\n")
 
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
