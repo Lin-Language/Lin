@@ -1174,7 +1174,7 @@ pub(crate) struct AdapterSpec {
 
 impl LowerCtx {
     fn tag_reader_spec(&mut self, slot: usize, name: &str, origin: Option<&String>) {
-        if !origin.is_some_and(|o| o == "std/array" || o == "std/iter") {
+        if !origin.is_some_and(|o| o == "std/array" || o == "std/iter" || o == "std/string") {
             return;
         }
         if let Some(name) = slice_view::reader_name(name.split('$').next().unwrap_or(name)) {

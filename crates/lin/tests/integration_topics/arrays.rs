@@ -9922,3 +9922,110 @@ print(toString(stats(numbers, 1) + written(numbers)))
     assert!(body("stats").contains("@lin_list_view("), "not a view:\n{}", body("stats"));
     assert!(!body("written").contains("@lin_list_view("), "a view of a list then written:\n{}", body("written"));
 }
+
+/// A slice view when its source is reassigned, captured by a writer, read on another thread, or
+/// loses its last other reference first.
+#[test]
+fn test_a_slice_view_outlives_changes_to_its_source() {
+    let program = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { range, map, for, filter, reduce, take, drop } from "std/iter"
+import { slice, sum, set, push, length } from "std/array"
+import { async, await } from "std/async"
+var shared = range(0, 8).map(i => "g${i}")
+val clobber = () =>
+  shared = range(0, 3).map(i => "new${i}")
+val reassigned = (k: Int32) =>
+  var xs = range(0, 8).map(i => "s${i + k}")
+  val part = xs.slice(1, 4)
+  xs = range(0, 8).map(i => "t${i}")
+  print("${part.join(",")} ${xs.slice(1, 4).join(",")}")
+val reassignedDuring = (k: Int32) =>
+  var xs = range(0, 8).map(i => "s${i + k}")
+  print(xs.slice(1, 4).map(s =>
+    xs = range(0, 2).map(i => "u${i}")
+    return s
+  ).join(","))
+  print(xs.join(","))
+val globalReassigned = () =>
+  val part = shared.take(3)
+  clobber()
+  print(part.join(","))
+  print(shared.slice(0, 2).map(s =>
+    clobber()
+    return s
+  ).join(","))
+val captured = (k: Int32) =>
+  val xs = range(0, 8).map(i => i + k)
+  val poke = () => set(xs, 2, 100)
+  val part = xs.slice(1, 5)
+  poke()
+  print("${part.sum()} ${xs.sum()}")
+  print(toString(xs.slice(1, 5).map(x =>
+    poke()
+    return x
+  ).sum()))
+  val keep = range(0, 4).map(i => "c${i}")
+  val later = () => keep.slice(1, 3).join(",")
+  push(keep, "c4")
+  print("${later()} ${keep.slice(3, 5).map(s => "${s}${keep.length()}").join(",")}")
+val dies = (k: Int32): String => range(0, 8).map(i => "d${i + k}").slice(2, 5).map(s => "${s}!").join(",")
+val diesBound = (k: Int32) =>
+  val part = range(0, 8).map(i => "b${i + k}").drop(5)
+  val churn = range(0, 8).map(i => "z${i}")
+  print("${part.join(",")} ${churn.take(2).join(",")}")
+val words: String[] = ["w0", "w1", "w2", "w3"]
+val threaded = () =>
+  val job = async(() => words.slice(1, 3).join("+"))
+  val here = words.slice(0, 2).join("-")
+  print("${here} ${job.await()}")
+range(0, 3).for(k =>
+  reassigned(k)
+  reassignedDuring(k)
+  globalReassigned()
+  captured(k)
+  print(dies(k))
+  diesBound(k)
+  threaded()
+)
+"#;
+    assert_eq!(
+        run_rc_strict(program),
+        [
+            r#"s1,s2,s3 t1,t2,t3"#,
+            r#"s1,s2,s3"#,
+            r#"u0,u1"#,
+            r#"g0,g1,g2"#,
+            r#"new0,new1"#,
+            r#"10 126"#,
+            r#"108"#,
+            r#"c1,c2 c35,c45"#,
+            r#"d2!,d3!,d4!"#,
+            r#"b5,b6,b7 z0,z1"#,
+            r#"w0-w1 w1+w2"#,
+            r#"s2,s3,s4 t1,t2,t3"#,
+            r#"s2,s3,s4"#,
+            r#"u0,u1"#,
+            r#"new0,new1,new2"#,
+            r#"new0,new1"#,
+            r#"14 133"#,
+            r#"111"#,
+            r#"c1,c2 c35,c45"#,
+            r#"d3!,d4!,d5!"#,
+            r#"b6,b7,b8 z0,z1"#,
+            r#"w0-w1 w1+w2"#,
+            r#"s3,s4,s5 t1,t2,t3"#,
+            r#"s3,s4,s5"#,
+            r#"u0,u1"#,
+            r#"new0,new1,new2"#,
+            r#"new0,new1"#,
+            r#"18 140"#,
+            r#"114"#,
+            r#"c1,c2 c35,c45"#,
+            r#"d4!,d5!,d6!"#,
+            r#"b7,b8,b9 z0,z1"#,
+            r#"w0-w1 w1+w2"#,
+        ]
+    );
+    run_asan_case(program, true, true);
+}

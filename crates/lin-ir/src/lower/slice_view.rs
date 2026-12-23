@@ -39,7 +39,8 @@ fn callee_name(func: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> Optio
     }
     let (symbol, _) = ctx.import_fn_slots.get(slot)?;
     let base = symbol.split('$').next().unwrap_or(symbol);
-    base.strip_prefix("std_array_").or_else(|| base.strip_prefix("std_iter_")).map(str::to_string)
+    let name = ["std_array_", "std_iter_", "std_string_"].iter().find_map(|module| base.strip_prefix(module))?;
+    Some(name.to_string())
 }
 
 fn is_reader(func: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
