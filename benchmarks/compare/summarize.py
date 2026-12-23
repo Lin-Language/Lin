@@ -4,13 +4,15 @@
 Usage: summarize.py results/<label>.txt [median]
 
 Prints, per language, the geometric mean of (language ms / Lin ms) over all
-workloads, excluding pipeline, and excluding pipeline and parallel (ratio > 1
-means slower than Lin), and the workloads on which each language is faster than Lin.
+workloads, excluding those below the 500 ms floor (pipeline, recursion), and
+excluding those and parallel (ratio > 1 means slower than Lin), and the workloads
+on which each language is faster than Lin.
 """
 import math
 import sys
 
-EXCLUSIONS = (("all", set()), ("excl pipeline", {"pipeline"}), ("excl pipeline,parallel", {"pipeline", "parallel"}))
+BELOW_FLOOR = {"pipeline", "recursion"}
+EXCLUSIONS = (("all", set()), ("excl below floor", BELOW_FLOOR), ("and parallel", BELOW_FLOOR | {"parallel"}))
 
 
 def parse(path, median=False):

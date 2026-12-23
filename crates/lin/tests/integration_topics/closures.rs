@@ -5692,3 +5692,184 @@ g(7, "m")
         assert_eq!(out, want);
     }
 }
+
+const CALLBACK_SPEC_LIB: &str = r#"
+import { for } from "std/iter"
+import { push } from "std/array"
+export val eachTwice = (xs: Int32[], f: (Int32) => Int32): Int32[] =>
+  val out: Int32[] = []
+  xs.for(x => push(out, f(f(x))))
+  return out
+val helper = (n: Int32, f: (Int32) => Int32): Int32 => if n == 0 then 0 else f(n) + helper(n - 1, f)
+export val sumDown = (n: Int32, f: (Int32) => Int32): Int32 => helper(n, f)
+export val both = (xs: Int32[], f: (Int32) => Int32, g: (Int32) => Boolean): Int32 =>
+  var t = 0
+  xs.for(x =>
+    if g(x) then t = t + f(x)
+  )
+  return t
+"#;
+
+/// Functions given capturing lambdas, in every shape the specialisation accepts or must refuse: captured vals,
+/// records, lists and `var`s, forwarded, recursive, tail-recursive and mutually recursive callees, callees that
+/// keep or return the callback, generic, imported and stdlib callees, and a captured value whose source changes.
+#[test]
+fn test_callback_specialisation_keeps_meaning() {
+    let src = r#"
+import { print } from "std/io"
+import { range, map, reduce, for, filter } from "std/iter"
+import { push, length, sortBy, minBy, partition, groupBy } from "std/array"
+import { toString } from "std/string"
+import { eachTwice, sumDown, both } from "./{LIB}"
+
+type P = { "name": String, "age": Int32 }
+
+val apply = (xs: Int32[], f: (Int32) => Int32): Int32 =>
+  var t = 0
+  xs.for(x => t = t + f(x))
+  return t
+val forward = (xs: Int32[], f: (Int32) => Int32): Int32 => apply(xs, f) + apply(xs, f)
+val rec = (n: Int32, f: (Int32) => String): String => if n == 0 then "" else "${f(n)}${rec(n - 1, f)}"
+val tail = (n: Int32, acc: Int32, f: (Int32) => Int32): Int32 => if n == 0 then acc else tail(n - 1, acc + f(n), f)
+val store = (keep: ((Int32) => Int32)[], f: (Int32) => Int32): Int32 =>
+  push(keep, f)
+  return f(1)
+val give = (f: (Int32) => Int32): (Int32) => Int32 =>
+  f(0)
+  return f
+val gen = <T, U>(xs: T[], f: (T) => U): U[] =>
+  val out: U[] = []
+  xs.for(x => push(out, f(x)))
+  return out
+val twice = (f: () => Null): Null =>
+  f()
+  f()
+  return null
+val mutual1 = (n: Int32, f: (Int32) => Int32): Int32 => if n == 0 then 0 else f(n) + mutual2(n - 1, f)
+val mutual2 = (n: Int32, f: (Int32) => Int32): Int32 => if n == 0 then 0 else f(n) * 2 + mutual1(n - 1, f)
+val nest = (n: Int32, f: (Int32) => Int32): Int32 =>
+  if n == 0 then
+    return f(0)
+  return nest(n - 1, x => f(x) + n)
+val two = (f: (Int32) => Int32, g: (Int32) => Int32): Int32 => f(1) * 100 + g(2)
+
+val run = (k: Int32): Null =>
+  val xs = [1, 2, 3, 4]
+  var seen = 0
+  var label = "s"
+  val names = ["a", "b"]
+  val person: P = { "name": "bo", "age": k }
+  print(apply(xs, x => x + k))
+  print(apply(xs, x =>
+    seen = seen + 1
+    return x * seen
+  ))
+  print(seen)
+  print(forward(xs, x => x + person["age"]))
+  print(rec(3, i => "${label}${i}${person["name"]}"))
+  print(tail(1000, 0, i => i % k + names.length()))
+  val keep: ((Int32) => Int32)[] = []
+  print(store(keep, x => x + k + seen))
+  print(keep[0](10))
+  val g = give(x => x + k + names.length())
+  print(g(5))
+  print(gen(xs, x => "${x}-${label}"))
+  print(gen(xs, x => { "n": x, "s": label }))
+  twice(() =>
+    label = "${label}!"
+    return null
+  )
+  print(label)
+  print(mutual1(5, x => x + k))
+  print(nest(4, x => x * k))
+  print(two(x => x + k, x => x * seen))
+  val name = person["name"]
+  val f = (i: Int32): String => name
+  person["name"] = "changed"
+  print(rec(2, f))
+  print(rec(2, f))
+  var cur = [0]
+  print(apply(xs, x =>
+    cur = [x]
+    return cur[0] + k
+  ))
+  print(cur)
+  val grow = [1]
+  print(apply(grow, x =>
+    if length(grow) < 5 then push(grow, x + 1)
+    return x
+  ))
+  print(grow)
+  print(eachTwice(xs, x => x * k))
+  print(sumDown(4, x => x * k + seen))
+  print(both(xs, x => x * k, x => x > seen - 9))
+  print(xs.sortBy(x => (x * k) % 5))
+  print(xs.minBy(x => (x - k) * (x - k)))
+  print(xs.partition(x => x < k))
+  var total = 0
+  range(0, 3).for(i =>
+    total = total + apply(xs, x => x * i + total)
+  )
+  print(total)
+  return null
+
+range(1, 4).for(k => run(k))
+val empty: Int32[] = []
+val z = 7
+print(apply(empty, x => x + z))
+"#;
+    let want = [r#"14"#, r#"30"#, r#"4"#, r#"28"#, r#"s3bos2bos1bo"#, r#"2000"#, r#"6"#, r#"15"#, r#"8"#, r#"["1-s", "2-s", "3-s", "4-s"]"#, r#"[{"n": 1, "s": "s"}, {"n": 2, "s": "s"}, {"n": 3, "s": "s"}, {"n": 4, "s": "s"}]"#, r#"s!!"#, r#"28"#, r#"10"#, r#"208"#, r#"bobo"#, r#"bobo"#, r#"14"#, r#"[4]"#, r#"1"#, r#"[1, 2]"#, r#"[1, 2, 3, 4]"#, r#"26"#, r#"10"#, r#"[1, 2, 3, 4]"#, r#"1"#, r#"[[], [1, 2, 3, 4]]"#, r#"70"#, r#"18"#, r#"30"#, r#"4"#, r#"36"#, r#"s3bos2bos1bo"#, r#"2500"#, r#"7"#, r#"16"#, r#"9"#, r#"["1-s", "2-s", "3-s", "4-s"]"#, r#"[{"n": 1, "s": "s"}, {"n": 2, "s": "s"}, {"n": 3, "s": "s"}, {"n": 4, "s": "s"}]"#, r#"s!!"#, r#"35"#, r#"10"#, r#"308"#, r#"bobo"#, r#"bobo"#, r#"18"#, r#"[4]"#, r#"1"#, r#"[1, 2]"#, r#"[4, 8, 12, 16]"#, r#"36"#, r#"20"#, r#"[3, 1, 4, 2]"#, r#"2"#, r#"[[1], [2, 3, 4]]"#, r#"70"#, r#"22"#, r#"30"#, r#"4"#, r#"44"#, r#"s3bos2bos1bo"#, r#"3000"#, r#"8"#, r#"17"#, r#"10"#, r#"["1-s", "2-s", "3-s", "4-s"]"#, r#"[{"n": 1, "s": "s"}, {"n": 2, "s": "s"}, {"n": 3, "s": "s"}, {"n": 4, "s": "s"}]"#, r#"s!!"#, r#"42"#, r#"10"#, r#"408"#, r#"bobo"#, r#"bobo"#, r#"22"#, r#"[4]"#, r#"1"#, r#"[1, 2]"#, r#"[9, 18, 27, 36]"#, r#"46"#, r#"30"#, r#"[2, 4, 1, 3]"#, r#"3"#, r#"[[1, 2], [3, 4]]"#, r#"70"#, r#"0"#];
+    let out = run_asan_case_lib(src, Some(CALLBACK_SPEC_LIB), false, false).expect("build");
+    assert_eq!(out, want);
+    if let Some(out) = run_asan_case_lib(src, Some(CALLBACK_SPEC_LIB), true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_capturing_lambda_to_user_function_needs_no_closure() {
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+import { for } from "std/iter"
+
+val apply = (xs: Int32[], f: (Int32) => Int32): Int32 =>
+  var t = 0
+  xs.for(x => t = t + f(x))
+  return t
+
+val go = (k: Int32): Int32 =>
+  var seen = 0
+  val total = apply([1, 2, 3], x =>
+    seen = seen + 1
+    return x + k
+  )
+  return total + seen
+
+print(go(1))
+"#,
+    );
+    let go = ir_function(&ir, "go");
+    assert!(!go.is_empty(), "no @go in the IR");
+    assert!(!go.contains("lin_closure_release") && !go.contains("call ptr @lin_alloc"), "{go}");
+}
+
+/// A fault inside an imported function keeps its location when the function is copied into its caller.
+#[test]
+fn test_specialised_imported_function_keeps_fault_location() {
+    let dir = std::env::temp_dir().join(format!("lin_callback_loc_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lib.lin"), "export val pick = (xs: Int32[], i: Int32, f: (Int32) => Int32): Int32 =>\n  return f(xs[i])\n").unwrap();
+    fs::write(
+        dir.join("main.lin"),
+        "import { print } from \"std/io\"\nimport { pick } from \"./lib\"\nval go = (n: Int32): Int32 => pick([5], n, x => x + n)\nprint(go(3))\n",
+    )
+    .unwrap();
+    let bin = dir.join("m.out");
+    let built = lin_cmd().args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()]).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let out = Command::new(&bin).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("lib.lin:2:") && err.contains("array index 3 out of bounds"), "{err}");
+}
