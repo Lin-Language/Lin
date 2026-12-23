@@ -936,6 +936,10 @@ val acc: Acc = { "balance": 5, "owner": "ann" }
 ident(acc)["owner"]    // "ann": the result is an Acc
 ```
 
+An inline record annotation on a generic function's parameter is the same: `(h: { "p": T, "q": Int32 })` in a
+function generic over `T` shares the caller's record, so a write to `h["q"]` reaches it. (An array or map of generic
+inline records takes the declared type.)
+
 This holds for direct calls, a function named as an argument (`accs.map(ident)`), `e => ident(e)`, calls across
 modules, default arguments, recursion, `&` parameters, overloads and `async`. The parameter shares the caller's
 record, so a write through it reaches the caller's record whatever other fields that record has.
