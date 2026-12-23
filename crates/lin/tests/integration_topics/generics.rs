@@ -4254,3 +4254,45 @@ print("${a} ${b} ${c} ${e}")
 "#);
     assert_eq!(out, [r#"{"x": 1, "k": "a"} {"x": 1, "k": "a"} {"x": 1, "k": "a"} [{"x": 1, "k": "a"}]"#]);
 }
+
+// #1209: an `AnyVal`, or a list or map of them, met with a type parameter is checked.
+#[test]
+fn test_an_anyval_taken_as_a_type_parameter_is_checked() {
+    let program = |body: &str, value: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type R = {{ "x": Int32, "k": String }}
+val dflt: R = {{ "x": 0, "k": "d" }}
+val value: AnyVal = {value}
+{body}
+print(f(value, dflt))
+"#
+        )
+    };
+    let bodies = [
+        "val f = <T>(v: AnyVal, d: T): T => v",
+        "val f = <T>(v: AnyVal, d: T): T =>\n  var u: T = d\n  u = v\n  return u",
+        "val f = <T>(v: AnyVal, d: T): T | Null => v",
+        "val g = <U>(a: U, b: U): U => b\nval f = <T>(v: AnyVal, d: T): T => g(d, v)",
+        "val f = <T>(v: AnyVal, d: T): T =>\n  val a: T[] = []\n  a.push(v)\n  return a[0]",
+        "val f = <T>(v: AnyVal, d: T): T =>\n  val m: { String: T } = {}\n  m[\"z\"] = v\n  val r = m[\"z\"]\n  return if r is Null then d else r",
+        "val f = <T>(v: AnyVal, d: T): T =>\n  val g = (): T => v\n  return g()",
+    ];
+    for body in bodies {
+        assert_eq!(run(&program(body, r#"{ "x": 1, "k": "a" }"#)), [r#"{"x": 1, "k": "a"}"#], "{body}");
+        let err = run_expecting_fault(&program(body, r#"{ "zz": 1 }"#));
+        assert!(err.contains("an AnyVal value used as"), "{body}: {err}");
+    }
+    let containers = [
+        ("val f = <T>(v: AnyVal, d: T): T[] =>\n  val l: AnyVal[] = [v]\n  return l", r#"[{"x": 1, "k": "a"}]"#),
+        ("val f = <T>(v: AnyVal, d: T): { String: T } =>\n  val m: { String: AnyVal } = { \"q\": v }\n  return m", r#"{"q": {"x": 1, "k": "a"}}"#),
+        ("val take = <U>(a: U[], b: U): U[] => a\nval f = <T>(v: AnyVal, d: T): T[] =>\n  val l: AnyVal[] = [v]\n  return take(l, d)", r#"[{"x": 1, "k": "a"}]"#),
+    ];
+    for (body, expected) in containers {
+        assert_eq!(run(&program(body, r#"{ "x": 1, "k": "a" }"#)), [expected], "{body}");
+        let err = run_expecting_fault(&program(body, r#"{ "zz": 1 }"#));
+        assert!(err.contains("an AnyVal value used as"), "{body}: {err}");
+    }
+}
