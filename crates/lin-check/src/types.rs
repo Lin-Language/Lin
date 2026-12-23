@@ -717,11 +717,28 @@ impl Type {
                 other => Self::push_union_member(&mut flat, other),
             }
         }
+        if flat.len() > 1 {
+            if let Some(i) = flat.iter().position(|record| Self::all_respell(&flat, record)) {
+                return flat.swap_remove(i);
+            }
+        }
         if flat.len() == 1 {
             flat.into_iter().next().unwrap()
         } else {
             Type::Union(flat)
         }
+    }
+
+    /// Whether every one of `members` is the named record `record` itself, written out or by name
+    /// (`State | Named("State")`, what joining a recursive call with a value of the record gives).
+    fn all_respell(members: &[Type], record: &Type) -> bool {
+        let Type::Object { name: Some(name), .. } = record else { return false };
+        let Some(own) = Type::sealed_fields(record) else { return false };
+        members.iter().all(|m| match m {
+            Type::Named(n) => n == name,
+            Type::Object { name: Some(n), .. } => n == name && Type::sealed_fields(m).is_some_and(|f| Type::same_layout(f, own)),
+            _ => false,
+        })
     }
 
     // ── Packed-repr gate predicates (PERFORMANCE.md § Representation is determined by the type / PERFORMANCE.md § Representation is determined by the type) ────────────────────────
@@ -957,22 +974,9 @@ impl Type {
         let Type::Union(variants) = self else { return false };
         let Some(fields) = Type::sealed_fields(from) else { return false };
         !Type::sum_type_eligible(self)
-            && !self.respells(from)
             && (variants.iter().any(|v| Type::sealed_fields(v).is_some_and(|own| Type::same_layout(own, fields)))
                 || variants.iter().any(|v| Type::sealed_fields(v).is_some())
                     && variants.iter().all(|v| v.never_detaches(fields)))
-    }
-
-    /// Whether every member of this union is the named record `record` itself, written out or by name
-    /// (`State | Named("State")`, what joining a recursive call with a value of the record gives).
-    fn respells(&self, record: &Type) -> bool {
-        let (Type::Union(members), Type::Object { name: Some(name), .. }) = (self, record) else { return false };
-        let Some(own) = Type::sealed_fields(record) else { return false };
-        members.iter().all(|m| match m {
-            Type::Named(n) => n == name,
-            Type::Object { name: Some(n), .. } => n == name && Type::sealed_fields(m).is_some_and(|f| Type::same_layout(f, own)),
-            _ => false,
-        })
     }
 
     /// Whether this type holds a union that shares a record by pointer although some member reads it
@@ -981,10 +985,7 @@ impl Type {
         match self {
             Type::Union(ms) => {
                 !Type::sum_type_eligible(self)
-                    && ms.iter().any(|record| {
-                        Type::sealed_fields(record)
-                            .is_some_and(|own| !self.respells(record) && !ms.iter().all(|m| m.never_detaches(own)))
-                    })
+                    && ms.iter().filter_map(Type::sealed_fields).any(|own| !ms.iter().all(|m| m.never_detaches(own)))
                     || ms.iter().any(Type::shares_a_record_beside_a_map)
             }
             Type::Array(t) | Type::Map { value: t, .. } | Type::Iterator(t) | Type::Shared(t) | Type::Promise(t) | Type::Stream(t) => {

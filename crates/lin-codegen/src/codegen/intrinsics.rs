@@ -1056,6 +1056,11 @@ impl<'ctx> Codegen<'ctx> {
             // which seals the graph in place; we then return the ORIGINAL value `v` unchanged.
             // For a boxed/union value we freeze it in place and return a CLONE of the box (a box is
             // not refcounted, so returning the same one would give two owners of one shell; #281).
+            Intrinsic::ReturnRecord => {
+                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                let f = self.get_or_declare_fn("lin_sealed_return", ptr_ty.fn_type(&[ptr_ty.into()], false));
+                self.builder.call(f, &[args[0].into()], "ret_record").try_as_basic_value().unwrap_basic()
+            }
             Intrinsic::Freeze => {
                 let v = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let v_ty = arg_tys.first().cloned().unwrap_or(Type::Null);

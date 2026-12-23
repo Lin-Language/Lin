@@ -627,7 +627,7 @@ impl<'ctx> Codegen<'ctx> {
         // named_desc_ptr @ 16 = static named descriptor (Stage 6a: needed so lin_box_record on
         // this stack-alloc produces a TAG_RECORD that lin_record_get_field can service).
         let rc_p = unsafe { self.builder.gep(i8_ty, obj, &[i64_ty.const_int(0, false)], "sealed_stk_rc") };
-        self.builder.store(rc_p, i32_ty.const_int(Self::SEALED_IMMORTAL_RC as u64, false));
+        self.builder.store(rc_p, i32_ty.const_int(Self::STACK_RECORD_RC as u64, false));
         let sz_p = unsafe { self.builder.gep(i8_ty, obj, &[i64_ty.const_int(4, false)], "sealed_stk_sz") };
         self.builder.store(sz_p, i32_ty.const_int(total, false));
         let desc_p = unsafe { self.builder.gep(i8_ty, obj, &[i64_ty.const_int(8, false)], "sealed_stk_desc") };
