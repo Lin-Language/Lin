@@ -559,11 +559,13 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Heap-accumulator `reduce` inlined** (map/object accumulator through a phi loop) | lowering | `af08bb7e` | RAPTOR −3.5% |
 | **Packed-array views.** `for`/`length`/`map`/`reduce`/`some`/`every`/`join` read fields in place from packed record arrays; `arr[i]["f"]` is one fused read for packed and boxed arrays | lowering, codegen `SealedArrayFieldGet`, `BoxedArrayFieldGet` | `a28c1097`, `ca5832ea`, `a7ea9daa`, `0c914f93`, `f93ebd0e`, `4de24771` | in-place iteration ~4.5x |
 | **Native record-array specialisations** of `sortBy`, `minBy`, `maxBy`, `partition`, `sort`, `reverse`, `unique`, `take`, `drop`, `filter`, `slice`, `chunk`, `groupBy`; pointer-copy slice/copy | stdlib + lowering | #838, #927, #926, #625 | |
+| **Bulk list copies.** `take`, `drop`, `slice`, `reverse` and each `sliding` window are one runtime copy of exact size (`lin_list_copy`, `lin_list_reversed`): elements are copied as a block and counted once, with no growth and no boxed receiver or result. The result never shares the source's storage. `concat` of number lists copies each operand as a block | stdlib, runtime `array.rs` | | on `Int32[]`: `drop`, `take`, `concat`, `reverse` in a short-list loop 68 to 48 ms; `concat`, `reverse`, `slice` of long lists 6 to 1 ms; `sliding` and `chunk` 28 to 19 ms |
 | **Sorting.** `sortBy` sorts a key array by a runtime index sort (no closure call per comparison; direct compare for uniform numeric keys, `i64` keys kept); `minBy`/`maxBy` are typed folds; literal comparators get an inline unboxed merge sort | runtime, lowering | #678, #720, #629, #732, `7d47ec83`, `98df4f97` | |
 | **`sort` merges in its own body.** The merge passes are loops inside `sort`, so they are specialised with it; as separate generic helpers they ran their boxed originals and allocated a box per element read | `std/array` | | string sort about 2x; `micro_sort_strings` |
 | **Second read of a record in a map.** In one block, `m[k]` read again with nothing written in between, and only inspected, is the first read with another reference, not a second lookup | `lin-ir/src/redundant_read.rs` | | `m[k]["n"] = m[k]["n"] + 1` 20 to 12 ns; `micro_map_record_update` |
 | **Integer sort keys.** A flat `Int32`/`Int64` key array is sorted as packed `(key - min, index)` words: `sort_unstable` below 1500 keys, 11-bit LSD radix passes above (constant digits skipped); already ascending or strictly descending keys are answered in one scan. Keys too wide to pack keep the pair sort | runtime | | analytics 749 → 536 ms |
 | **Typed `sum`/`product`** overloads | stdlib | #732 | |
+| **Chains ending in `sum`/`product`.** `filter`/`map` chains followed by `.sum()` or `.product()` fold inside the chain's loop, so no list is built | lowering `lower_fused_total` | | `filter().map().sum()` 20 to 5 ms |
 | **Capture-free local functions are called by name**, with their declared return | lowering | #869 | |
 | **Direct dispatch of `find`/`some`/`every` with bare-function predicates** | lowering | `c6146e27` | |
 
@@ -572,6 +574,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | Technique | Where | Introduced | Effect |
 |---|---|---|---|
 | **Inline flat-array reads** instead of runtime accessor calls; the bounds check is one unsigned compare | codegen `data/index.rs` | `4905054c`, `b9829914` | |
+| **Inline tagged-array reads.** The slot of a `String` (or other tagged) list is addressed inline after the same bounds check | codegen `tagged_array_slot` | | |
 | **Inline flat-array push and set**, guarded on a non-null array of the exact width | codegen `data/array.rs` | `bf31df1f`, #623 | |
 | **Open-coded array length** as a TBAA-tagged header load | codegen | #616 | |
 | **Bounds-check elision.** A forward dataflow proves `0 <= i < len` (also for `arrayAllocateFilled` lengths and range-for reads, with IRCE) and emits a plain load; this lets LLVM vectorise flat loops | `lin-ir/src/bounds_elide.rs` | `7bc94d4e`, `7dd2883f`, `bb36459b`, `ef1ce4ac` | nbody −10% |
@@ -596,6 +599,8 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 |---|---|---|---|
 | **Cached string hash.** The FNV-1a hash lives in the `LinString` header (shared between runtime and literal emitter); codegen loads it and hash-gates `memcmp` | runtime, codegen, `lin-common` | `94b3ca7b`, `9ddcf6b6` | RAPTOR −25% |
 | **Cached ASCII state** in the hash word makes `charCode`/`at`/`length`/`slice` O(1) on ASCII strings (amortised, tracked for several strings) | runtime `string.rs` | #620, `b61d8c79`, `92c0f79e` | |
+| **Open-coded length of an ASCII string**, and the state cached for short strings on first use | codegen, runtime | | |
+| **Short haystacks searched in place.** `contains`/`indexOf` of up to 32 bytes scan for the first byte instead of setting up a two-way searcher per call | runtime `string.rs` | | with the inline tagged read and length, a string search workload 100 to 55 ms |
 | **Word-at-a-time hashing and ASCII scans**; `length` counts codepoints eight bytes per step | runtime | #745, #824 | |
 | **Interning.** String literals are immortal; CSV field strings are interned in a thread-local table so equal keys compare by pointer; one-character and ASCII `charAt`/`at` strings are shared immortals | runtime | `42da6a14`, `9ab457a6`, #837, #421 | RAPTOR GROUP −22% |
 | **Inline compares against literals**; `lin_string_eq` marked read-only | codegen | #618 | |
