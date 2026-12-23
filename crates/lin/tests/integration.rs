@@ -3080,3 +3080,5 @@ mod sum_bindings;
 mod sum_child_reads;
 #[path = "integration_topics/int_tagged_literals.rs"]
 mod int_tagged_literals;
+#[path = "integration_topics/sum_child_lists.rs"]
+mod sum_child_lists;

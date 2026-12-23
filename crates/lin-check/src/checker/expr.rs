@@ -1071,6 +1071,8 @@ impl Checker {
         // expected element representation, matching the slot type at codegen). Mirrors the
         // per-element literal-coercion above for nested literals.
         if let (Expr::Array(elements, span, _), Type::Array(expected_elem)) = (expr, expected) {
+            // A recursive sum's child is spelled out: the elements are its nodes, not values already boxed.
+            let expected_elem = &Box::new(self.unroll_sum_child((**expected_elem).clone()));
             let mut typed_elements: Vec<TypedExpr> = Vec::new();
             let mut typed_spreads: Vec<(usize, TypedExpr)> = Vec::new();
             for elem in elements {
@@ -2245,6 +2247,22 @@ impl Checker {
         crate::resolve::expand_named_body(&Type::Named(n.to_string()), &self.env, &mut visiting).ok()
     }
 
+    /// A recursive union's reference to itself in a list, tuple or map, spelled out: left as an alias,
+    /// an element is taken for a value already in the slot's form. The union's own references stay
+    /// `Named`, so this is finite.
+    fn unroll_sum_child(&self, ty: Type) -> Type {
+        match ty {
+            Type::Named(ref n) => match self.expand_alias_record(n) {
+                Some(body) if matches!(body, Type::Union(_)) => body,
+                _ => ty,
+            },
+            Type::Array(e) => Type::Array(Box::new(self.unroll_sum_child(*e))),
+            Type::FixedArray(es) => Type::FixedArray(es.into_iter().map(|e| self.unroll_sum_child(e)).collect()),
+            Type::Map { key, value, name } => Type::Map { key, value: Box::new(self.unroll_sum_child(*value)), name },
+            other => other,
+        }
+    }
+
     /// PERFORMANCE.md § Nullable records: a recursive record's self-reference field (`type Tree = { "l": Tree | Null }`)
     /// is stored as the cycle-breaking `Union([Named("Tree"), Null])`. Reading it out gives a
     /// value whose static type hides the record's fields, so every downstream gate that dispatches
@@ -2254,15 +2272,10 @@ impl Checker {
     /// (the body's own recursive field stays `Named`, so the unrolling is finite and happens
     /// again at the next read).
     ///
-    /// A bare `Named` reference to a recursive sum is spelled out too: the value read is the sum's own
-    /// node, and left as an alias it would pass for an already boxed value.
+    /// A reference to a recursive sum is spelled out wherever a read yields it, alone or as the element
+    /// of a list, tuple or map (`unroll_sum_child`).
     pub(crate) fn unroll_named_nullable_record(&self, ty: Type) -> Type {
-        if let Type::Named(n) = &ty {
-            return match self.expand_alias_record(n) {
-                Some(body) if Type::sum_type_eligible(&body) => body,
-                _ => ty,
-            };
-        }
+        let ty = self.unroll_sum_child(ty);
         let Type::Union(members) = &ty else { return ty };
         if members.len() != 2 || !members.iter().any(|m| matches!(m, Type::Null)) {
             return ty;
