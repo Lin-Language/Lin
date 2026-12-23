@@ -73,6 +73,10 @@ impl Effects {
         self.writes & LIST != 0
     }
 
+    pub(crate) fn moves_records(&self) -> bool {
+        self.moves_records
+    }
+
     pub(crate) fn also_reads_lists(&mut self) {
         self.reads |= LIST;
     }

@@ -9634,3 +9634,124 @@ range(0, 50).for(k =>
     assert_eq!(output[..expected.len()], expected);
     run_asan_case(program, true, true);
 }
+
+#[test]
+fn test_min_by_and_max_by_over_records_keep_the_record_that_won() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, for } from "std/iter"
+import { minBy, maxBy, set, push, length } from "std/array"
+type R = { "id": Int32, "w": Float64, "name": String }
+val mk = (i: Int32): R => { "id": i, "w": 1.5 * ((i * 7) % 5), "name": "n${i}" }
+val rows = (): R[] => range(0, 12).map(i => mk(i))
+val say = (label: String, r: R) => print("${label} ${r["id"]} ${r["name"]}")
+val plain = (xs: R[], k: Int32) =>
+  say("min", xs.minBy(p => p["w"]))
+  say("max", xs.maxBy(p => p["w"]))
+  say("maxInt", xs.maxBy(p => (p["id"] + k) % 7))
+  say("nanFirst", xs.minBy(p => if p["id"] == 0 then 0.0 / 0.0 else p["w"]))
+  say("nanLater", xs.maxBy(p => if p["id"] > 2 then 0.0 / 0.0 else p["w"]))
+val one = () => say("one", [mk(3)].minBy(p => p["w"]))
+val outlives = () =>
+  val xs = rows()
+  val best = xs.maxBy(p => p["id"])
+  set(xs, 11, mk(100))
+  say("outlives", best)
+val replacing = () =>
+  val xs = rows()
+  val best = xs.minBy(p =>
+    val key = (p["id"] + 3) % 12
+    set(xs, p["id"] % 12, mk(p["id"] + 100))
+    return key
+  )
+  say("replaced", best)
+  say("after", xs[9])
+val growing = () =>
+  val xs = rows()
+  val best = xs.maxBy(p =>
+    if xs.length() < 20 then push(xs, mk(xs.length()))
+    return p["id"]
+  )
+  say("grown", best)
+  print(toString(xs.length()))
+val counting = () =>
+  val xs = rows()
+  var seen = 0
+  say("counted", xs.minBy(p =>
+    seen = seen + 1
+    print("key ${p["id"]}")
+    return p["w"]
+  ))
+  print(toString(seen))
+range(0, 1).for(k =>
+  plain(rows(), k)
+  one()
+  outlives()
+  replacing()
+  growing()
+  counting()
+)
+"#;
+    assert_eq!(
+        run_rc_strict(program),
+        [
+            "min 0 n0",
+            "max 2 n2",
+            "maxInt 6 n6",
+            "nanFirst 0 n0",
+            "nanLater 2 n2",
+            "one 3 n3",
+            "outlives 11 n11",
+            "replaced 9 n9",
+            "after 109 n109",
+            "grown 12 n12",
+            "20",
+            "key 0",
+            "key 1",
+            "key 2",
+            "key 3",
+            "key 4",
+            "key 5",
+            "key 6",
+            "key 7",
+            "key 8",
+            "key 9",
+            "key 10",
+            "key 11",
+            "counted 0 n0",
+            "12",
+        ]
+    );
+    run_asan_case(program, true, true);
+    let empty = run_expecting_fault(
+        r#"import { minBy } from "std/array"
+type R = { "w": Int32 }
+val none: R[] = []
+val best = none.minBy(p => p["w"])
+"#,
+    );
+    assert!(empty.contains("array index 0 out of bounds"), "{empty}");
+}
+
+#[test]
+fn test_max_by_over_records_reads_in_place() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map } from "std/iter"
+import { maxBy } from "std/array"
+type R = { "id": Int32, "w": Int32 }
+val rows: R[] = range(0, 10).map(i => { "id": i, "w": i % 4 })
+val heaviest = (xs: R[]): Int32 => xs.maxBy(p => p["w"])["id"]
+print(toString(heaviest(rows)))
+"#,
+    );
+    let body: Vec<&str> = ir
+        .lines()
+        .skip_while(|l| !(l.starts_with("define") && l.contains("@heaviest(")))
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(!body.is_empty(), "@heaviest was not found:\n{ir}");
+    let body = body.join("\n");
+    assert!(body.contains("argby_body"), "the stdlib function is still called:\n{body}");
+}

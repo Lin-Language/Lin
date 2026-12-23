@@ -35,6 +35,7 @@ mod zip;
 mod block_search;
 mod joined_ranges;
 mod windows;
+mod arg_by;
 pub use func::cell_content_kind;
 pub use expr::index_set_source_stays_owned;
 

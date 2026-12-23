@@ -400,6 +400,11 @@ pub(crate) fn lower_call(
                 {
                     return lower_intrinsic_call(intr, args, result_type, builder, ctx);
                 }
+                if !partial {
+                    if let Some(out) = crate::lower::arg_by::lower_arg_by(spec_name, args, result_type, builder, ctx) {
+                        return out;
+                    }
+                }
                 if let Some(out) = lower_list_join(spec_name, args, result_type, partial, builder, ctx) {
                     return out;
                 }
@@ -1129,7 +1134,7 @@ mod inline_lowered_tests {
         for n in ["for", "some", "every", "find", "while", "range", "length"] {
             assert!(is_inline_lowered_export("std/iter", n), "std/iter {n}");
         }
-        for n in ["length", "push"] {
+        for n in ["length", "push", "minBy", "maxBy"] {
             assert!(is_inline_lowered_export("std/array", n), "std/array {n}");
         }
         // Stream-only redirects stay mockable on arrays (#89); fused/array-inlined ones do not.

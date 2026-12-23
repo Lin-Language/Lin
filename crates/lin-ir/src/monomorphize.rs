@@ -4323,12 +4323,14 @@ fn module_fn_takes_callback(module: &TypedModule, slot: usize) -> bool {
 }
 
 /// A devirtualised spec drops the now-dead callback parameter, except for `find`/`some`/`every`/
-/// `flatMap`/`zipWith`, whose specs the lowerer recognises by name and redirects with the original
+/// `flatMap`/`zipWith`/`minBy`/`maxBy`, whose specs the lowerer recognises by name and redirects with the original
 /// call-site arguments.
 fn spec_drops_callback_param(callee: &str, origin: Option<&str>) -> bool {
     let base = callee.split('$').next().unwrap_or(callee);
     let base = base.rsplit('_').next().unwrap_or(base);
-    let redirected = base == "flatMap" || (origin == Some("std/iter") && matches!(base, "find" | "some" | "every" | "zipWith"));
+    let redirected = base == "flatMap"
+        || (origin == Some("std/iter") && matches!(base, "find" | "some" | "every" | "zipWith"))
+        || (origin == Some("std/array") && matches!(base, "minBy" | "maxBy"));
     !redirected
 }
 
@@ -4382,6 +4384,14 @@ fn lowerer_inlines_literal_callback(name: &str, origin: Option<&str>) -> bool {
         )
 }
 
+/// `minBy`/`maxBy` over a packed record list, which the lowerer turns into a loop over the literal
+/// key function (`lower_arg_by`).
+fn lowerer_reads_keys_in_place(name: &str, origin: Option<&str>, args: &[TypedExpr]) -> bool {
+    origin == Some("std/array")
+        && matches!(name, "minBy" | "maxBy")
+        && args.first().is_some_and(|list| crate::lower::is_sealed_scalar_array(&list.ty()))
+}
+
 /// True when any type appearing in `expr` (including declared types of block bindings) still names
 /// a quantified generic type variable.
 fn expr_mentions_generic_tv(expr: &TypedExpr) -> bool {
@@ -4431,6 +4441,7 @@ fn lift_capture_free_callback(
     if state.current_source == Some(gslot)
         || state.total_callback_specs >= CALLBACK_SPEC_TOTAL_CAP
         || lowerer_inlines_literal_callback(&g_name(state, gslot), origin)
+        || lowerer_reads_keys_in_place(&g_name(state, gslot), origin, args)
         || state.lambda_spec_count.get(&gslot).copied().unwrap_or(0) >= LAMBDA_SPEC_CAP
     {
         return None;
