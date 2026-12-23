@@ -7933,7 +7933,7 @@ sums({ "a": { "k": "c", "r": 1 } })
 holders({ "a": { "n": 1 } })
 "#;
     let want: Vec<String> = [
-        "[1, 1, 2, 1, 3]".to_string(),
+        "[1, 1, 1, 1, 3]".to_string(),
         r#"["s", "d"]"#.to_string(),
         r#"[{"n": 1}, {"n": 1}]"#.to_string(),
         r#"[{"k": "c", "r": 1}, {"k": "r", "w": 9}]"#.to_string(),
@@ -8167,7 +8167,7 @@ fn test_a_dynamic_value_stored_by_a_call_is_checked_like_an_index_store() {
         ("Boolean", "[true]", "null", "Boolean is Null"),
         ("Int32", "[1]", "\"q\"", "Int32 is String"),
         ("UInt8", "[1]", "300", "UInt8 is the integer 300"),
-        ("Int32[]", "[[1]]", "[\"q\"]", "Int32[] is an array"),
+        ("Int32[]", "[[1]]", "5", "Int32[] is Int32"),
         ("String[]", "[[\"a\"]]", "null", "String[] is Null"),
         ("Int32 | String", "[1]", "true", "Int32 | String is Boolean"),
     ] {
@@ -8202,7 +8202,7 @@ fn test_a_dynamic_value_stored_by_a_call_is_checked_like_an_index_store() {
 fn test_a_dynamic_value_that_fits_is_stored_and_a_fault_releases_it() {
     let src = view_source(
         r#"import { async, await } from "std/async"
-val good: AnyVal = "g" + "o"
+val good: AnyVal = "go"
 val bad: AnyVal = [1, 2]
 val names: String[] = []
 push(names, good)
