@@ -1243,6 +1243,11 @@ impl Checker {
                         } else {
                             self.infer_expr(arg)?
                         };
+                        let typed = if matches!(arg, Expr::Array(..) | Expr::If { .. } | Expr::Block(..)) && substituted_param.is_any_val() {
+                            Self::loosen_dynamic_list(typed)
+                        } else {
+                            typed
+                        };
                         // DEFER substitution collection for a bare integer-literal argument whose
                         // parameter is a bare TypeVar (`item: T`). A suffixless literal infers as the
                         // Int32 default (spec §21), which would CLOBBER a binding the same TypeVar

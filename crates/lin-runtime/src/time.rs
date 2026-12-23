@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH, Duration};
 use crate::string::{LinString, lin_string_from_bytes, lin_string_release};
 use crate::fs::{make_string, make_error_tagged, resolve_lin_str};
-use crate::map::{lin_map_alloc, lin_map_set};
+use crate::map::{lin_map_alloc, map_store};
 use crate::tagged::{lin_box_int64, TaggedVal, TAG_INT32, TAG_MAP, alloc_tagged};
 
 /// Current Unix timestamp in milliseconds.
@@ -448,7 +448,7 @@ unsafe fn map_set_int32(map: *mut crate::map::LinMap, key: &str, val: i32) {
     let mut tv: TaggedVal = std::mem::zeroed();
     tv.tag = TAG_INT32;
     tv.payload = val as i64 as u64;
-    lin_map_set(map, k, &tv);
+    map_store(map, k, &tv);
     lin_string_release(k);
 }
 

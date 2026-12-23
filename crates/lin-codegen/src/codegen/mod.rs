@@ -35,6 +35,7 @@ mod data;
 use data::UpsertKey;
 mod intrinsics;
 mod string_append;
+mod shape;
 mod typed_layout;
 mod rc;
 use rc::{UnwindItem, UnwindPad};
@@ -4822,6 +4823,13 @@ impl<'ctx> Codegen<'ctx> {
                                 {
                                     self.emit_rc_retain_inline(result.into_pointer_value());
                                 }
+                                // A typed container becoming a dynamic value, or a dynamic value
+                                // taken as a typed container, takes the shape of its static type.
+                                match (Self::is_union_type(from_ty), Self::is_union_type(to_ty)) {
+                                    (false, true) => self.emit_shape_stamp(result, from_ty),
+                                    (true, false) if Self::is_dynamic_source(from_ty) => self.emit_shape_stamp(sv, to_ty),
+                                    _ => {}
+                                }
                                 temp_map.insert(*dst, result);
                             }
                         }
@@ -4844,6 +4852,9 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::Box { dst, val, ty } => {
                             if let Some(&v) = temp_map.get(val) {
                                 let result = self.compile_ir_box(v, ty);
+                                if !Self::is_union_type(ty) {
+                                    self.emit_shape_stamp(result, ty);
+                                }
                                 temp_map.insert(*dst, result);
                             }
                         }

@@ -76,6 +76,7 @@ pub mod path;
 pub mod shared;
 pub mod process;
 pub mod sealed;
+pub mod shape;
 pub mod sumnode;
 pub mod server;
 pub mod signal;

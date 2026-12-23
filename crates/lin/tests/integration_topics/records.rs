@@ -6475,25 +6475,16 @@ print(toString(adj[1]))
     assert_eq!(run_rc_exact(src), want);
 }
 
-/// #529 review: `push` of a record through an `AnyVal` that holds a flat scalar array (`Int32[]`,
-/// `Float64[]`) must not write a 16-byte tagged slot into the flat buffer (an ASan heap-buffer-overflow):
-/// `lin_array_push` routes a flat destination through the converting dynamic push.
+/// `push` of a record through an `AnyVal` that holds a flat scalar array (`Int32[]`, `Float64[]`)
+/// faults rather than writing a 16-byte tagged slot into the flat buffer.
 #[test]
-fn test_push_of_a_record_into_an_anyval_flat_array_is_memory_safe() {
-    let cases = [
-        ("Int32[] = [1, 2, 3]", 5, "8"),
-        ("Float64[] = [1.5, 2.5]", 3, "5"),
-    ];
-    for (decl, n, want) in cases {
-        let pushes: String = (0..n).map(|i| format!("  push(x, {{ \"to\": {i}, \"w\": {i} }})\n")).collect();
+fn test_push_of_a_record_into_an_anyval_flat_array_faults() {
+    for decl in ["Int32[] = [1, 2, 3]", "Float64[] = [1.5, 2.5]"] {
         let src = format!(
-            "import {{ print }} from \"std/io\"\nimport {{ push, length }} from \"std/array\"\nimport {{ toString }} from \"std/string\"\nval run = (x: AnyVal) =>\n{pushes}val ys: {decl}\nrun(ys)\nprint(toString(length(ys)))\n"
+            "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\nval run = (x: AnyVal) =>\n  push(x, {{ \"to\": 1 }})\nval ys: {decl}\nrun(ys)\nprint(ys)\n"
         );
-        assert_eq!(run(&src), vec![want], "{decl}");
-        assert_eq!(run_rc_exact(&src), vec![want], "{decl}");
-        if let Some(out) = run_asan_case(&src, true, false) {
-            assert_eq!(out, vec![want], "asan {decl}");
-        }
+        let err = run_expecting_fault(&src);
+        assert!(err.contains("cannot store a Object into a flat"), "{decl}: {err}");
     }
 }
 
@@ -9578,6 +9569,112 @@ print(f(w, true))
 print(f(w, false))
 "##;
     assert_eq!(run(src), vec!["1", "100", "100"]);
+}
+
+/// Statements that store one value through an `AnyVal` name, and what the typed list or record the
+/// name views then holds.
+fn anyval_number_store(store: &str) -> String {
+    format!(
+        r##"import {{ print }} from "std/io"
+import {{ push, set }} from "std/array"
+type R = {{ "x": Int32, "f": Float64, "in": {{ "u": UInt8 }} }}
+val one: R = {{ "x": 1, "f": 1.5, "in": {{ "u": 1 }} }}
+val typed: R[] = [one]
+val xs: Int32[] = [1, 2]
+val us: UInt8[] = [1, 2]
+val o: AnyVal = one
+val view: AnyVal = typed
+val ys: AnyVal = xs
+val vs: AnyVal = us
+{store}
+"##
+    )
+}
+
+#[test]
+fn test_anyval_store_of_a_number_the_slot_cannot_hold_faults() {
+    for store in [
+        r#"val v: AnyVal = 2.5
+o["x"] = v"#,
+        r#"val v: AnyVal = 5000000000
+o["x"] = v"#,
+        r#"val v: AnyVal = 2.5
+view[0]["x"] = v"#,
+        r#"view[0] = { "x": 2.5, "f": 1.0, "in": { "u": 1 } }"#,
+        r#"set(view, 0, { "x": 1, "f": 1.0, "in": { "u": 300 } })"#,
+        r#"push(view, { "x": 5000000000, "f": 1.0, "in": { "u": 1 } })"#,
+        r#"push(view, { "x": "s", "f": 1.0, "in": { "u": 1 } })"#,
+        r#"push(view, { "f": 1.0, "in": { "u": 1 } })"#,
+        r#"val v: AnyVal = 5000000000
+ys[0] = v"#,
+        r#"val v: AnyVal = -1
+set(vs, 0, v)"#,
+        r#"val v: AnyVal = 2.5
+push(ys, v)"#,
+        r#"val v: AnyVal = 300
+push(vs, v)"#,
+        r#"val v: AnyVal = "s"
+push(ys, v)"#,
+    ] {
+        let err = run_expecting_fault(&anyval_number_store(store));
+        assert!(err.contains("is not of the field's type") || err.contains("cannot store"), "{store}: {err}");
+    }
+}
+
+#[test]
+fn test_anyval_store_of_a_number_the_slot_holds_exactly_converts() {
+    let src = anyval_number_store(
+        r#"val whole: AnyVal = 2.0
+val seven: AnyVal = 7
+o["x"] = whole
+o["f"] = seven
+print("${one["x"]} ${one["f"]}")
+push(view, { "x": 3.0, "f": 4, "in": { "u": 255 } })
+print("${typed[1]["x"]} ${typed[1]["f"]} ${typed[1]["in"]["u"]}")
+push(ys, whole)
+push(vs, seven)
+ys[0] = seven
+print("${xs} ${us}")"#,
+    );
+    assert_eq!(run(&src), vec!["2 7.0", "3 4.0 255", "[7, 2, 2] [1, 2, 7]"]);
+}
+
+#[test]
+fn test_caught_anyval_number_store_fault_leaves_the_list_and_does_not_leak() {
+    let prog = |rounds: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ push, set, length }} from "std/array"
+import {{ async, await }} from "std/async"
+import {{ range, for }} from "std/iter"
+type R = {{ "x": Int32, "name": String }}
+range(0, {rounds}).for(i =>
+  val r = await(async(() =>
+    val typed: R[] = [{{ "x": 1, "name": "n${{i}}" }}]
+    val view: AnyVal = typed
+    push(view, {{ "x": 2.5, "name": "m${{i}}" }})
+    length(typed)
+  ))
+  val s = await(async(() =>
+    val typed: R[] = [{{ "x": 1, "name": "n${{i}}" }}]
+    val view: AnyVal = typed
+    view[0] = {{ "x": 2.5, "name": "m${{i}}" }}
+    length(typed)
+  ))
+  if i == 0 then print("${{r is Error}} ${{s is Error}}")
+)
+"##
+        )
+    };
+    assert_eq!(run(&prog(1)), vec!["true true"]);
+    if let Some(out) = run_asan_case(&prog(3), true, true) {
+        assert_eq!(out, vec!["true true"]);
+    }
+    let few = live_allocs_with_leak_runtime(&prog(10), "anyval_store_fault_a");
+    let many = live_allocs_with_leak_runtime(&prog(40), "anyval_store_fault_b");
+    if let (Some(few), Some(many)) = (few, many) {
+        assert_eq!(few, many, "live allocations grow with the number of caught faults");
+    }
 }
 
 /// A second read of `m[k]` may reuse the first only when no difference could be seen: not across a

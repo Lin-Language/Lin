@@ -107,18 +107,19 @@ unsafe fn clone_map(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
             // Insert into the destination map. For String maps, deep-clone the key; for Int maps
             // the key is a scalar (no RC).
             if is_int {
-                crate::map::lin_map_set_int(dst, key_bits as i64, &v);
+                crate::map::map_store_int(dst, key_bits as i64, &v);
                 crate::tagged::release_tagged_payload_pub(&v);
             } else {
                 // Deep-clone the string key.
                 let key = clone_string(key_bits as *mut crate::string::LinString);
                 // lin_map_set retains the key (first insert) and retains the value payload.
-                crate::map::lin_map_set(dst, key, &v);
+                crate::map::map_store(dst, key, &v);
                 crate::string::lin_string_release(key);
                 crate::tagged::release_tagged_payload_pub(&v);
             }
         }
     }
+    crate::shape::copy_map_shape(dst, src);
     dst
 }
 
@@ -325,6 +326,7 @@ pub(crate) unsafe fn clone_array(src: *const LinArray) -> *mut LinArray {
         (*de).payload = cloned.payload;
     }
     (*dst).len = len;
+    crate::shape::copy_list_shape(dst, src);
     dst
 }
 
