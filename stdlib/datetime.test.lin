@@ -516,6 +516,22 @@ val s = suite("std/datetime", [
     ]
   ),
 
+  test("parseIso reads every form of the canonical text alike", () =>
+    val millisOf = (s: String): Int64 => toTimestamp(unwrapDt(parseIso(s)))
+    val base = millisOf("2024-02-29T23:59:59")
+    return [
+      expect(millisOf("2024-02-29T23:59:59Z")).toBe(base),
+      expect(millisOf("2024-02-29T23:59:59.007")).toBe(base + 7),
+      expect(millisOf("2024-02-29T23:59:59.007Z")).toBe(base + 7),
+      expect(millisOf("2024-02-29T23:59:59.7")).toBe(base + 7),
+      expect(millisOf("2024-02-29T23:59:59Zignored")).toBe(base),
+      expect(parseIso("2024-02-30T23:59:59") is Error).toBe(true),
+      expect(parseIso("2024-02-29T24:00:00") is Error).toBe(true),
+      expect(parseIso("2024-02-29T23:59:59.00x") is Error).toBe(true),
+      expect(parseIso("2024-02-29T23:59:5x") is Error).toBe(true)
+    ]
+  ),
+
   test("parseIso round-trips toIso for a known instant", () =>
     val dt = fromTimestamp(KNOWN)
     return [

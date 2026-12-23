@@ -60,6 +60,11 @@ unsafe fn map_set_str(map: *mut LinMap, key: &str, val: &str) -> *mut LinMap {
 /// LinString's leading u64 is `(len << 32) | refcount`, which only equals 6 for an empty
 /// string with refcount exactly 6 — a collision narrow enough not to arise in practice.
 pub unsafe fn resolve_lin_str(ptr: *const u8) -> Option<String> {
+    borrow_lin_str(ptr).map(str::to_owned)
+}
+
+/// `resolve_lin_str` without the copy; the borrow lasts as long as the caller's string.
+pub unsafe fn borrow_lin_str<'a>(ptr: *const u8) -> Option<&'a str> {
     if ptr.is_null() {
         return None;
     }
@@ -70,7 +75,7 @@ pub unsafe fn resolve_lin_str(ptr: *const u8) -> Option<String> {
         ptr as *const LinString
     };
     let slice = std::slice::from_raw_parts((*lin_str).data.as_ptr(), (*lin_str).len as usize);
-    std::str::from_utf8(slice).ok().map(|s| s.to_owned())
+    std::str::from_utf8(slice).ok()
 }
 
 /// Read entire file as string. Returns TaggedVal*(Str) or TaggedVal*(Object error) on failure.
