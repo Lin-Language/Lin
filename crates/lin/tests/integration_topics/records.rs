@@ -11069,3 +11069,47 @@ fn test_an_anyval_arm_against_a_declared_record_is_refused() {
         }
     }
 }
+
+// A checked `AnyVal` may hold a packed list of any record layout, which no static type relates to
+// the target's: it is projected by name unless its descriptor is the target's (#1133, #1145).
+#[test]
+fn test_a_packed_list_held_as_an_anyval_is_read_at_the_targets_offsets() {
+    let layouts = [
+        (r#"{ "n": Int32, "s": String }"#, r#"{ "n": 1, "s": "a" }"#),
+        (r#"{ "id": Float64, "n": Int32, "s": String }"#, r#"{ "id": 1.5, "n": 1, "s": "a" }"#),
+        (r#"{ "s": String, "n": Int32 }"#, r#"{ "s": "a", "n": 1 }"#),
+        (r#"{ "n": UInt8, "s": String }"#, r#"{ "n": 1, "s": "a" }"#),
+        (r#"{ "n": Int64, "s": String }"#, r#"{ "n": 1, "s": "a" }"#),
+        (r#"{ "n": Int32 | Null, "s": String }"#, r#"{ "n": 1, "s": "a" }"#),
+        (r#"{ "n": AnyVal, "s": String }"#, r#"{ "n": 1, "s": "a" }"#),
+        (r#"{ "n": 1, "s": String }"#, r#"{ "n": 1, "s": "a" }"#),
+    ];
+    for (ty, value) in layouts {
+        let src = format!(
+            r##"import {{ print }} from "std/io"
+type R = {{ "n": Int32, "s": String }}
+type Rs = R[]
+type S = {ty}
+val src: S[] = [{value}]
+val y: AnyVal = src
+val show = (r: R[]) => print("${{r[0]["n"]}} ${{r[0]["s"]}}")
+val plain: R[] = y
+show(plain)
+val opt: R[] | Null = y
+if opt != null then show(opt)
+val matched = (v: AnyVal) =>
+  match v
+    is Rs => show(v)
+    else => print("no")
+matched(y)
+show(y)
+"##
+        );
+        let want = ["1 a"; 4];
+        assert_eq!(run_env(&src, &[("LIN_VERIFY_LAYOUT", "1")]), want, "{ty}");
+        assert_eq!(run_rc_exact(&src), want, "{ty}");
+        if let Some(out) = run_asan_case(&src, true, true) {
+            assert_eq!(out, want, "{ty}");
+        }
+    }
+}
