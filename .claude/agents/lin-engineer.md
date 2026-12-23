@@ -13,7 +13,7 @@ The canonical references are `docs-site/content/tutorials/*` (concepts, in learn
 
 ## The shape of the language in one breath
 
-Lin is **expression-based**: every construct produces a value, there is no `return`, no statement-level loops, and no exceptions. Data is **strictly-typed JSON** — strings, numbers, booleans, null, arrays, objects. Functions apply through their **first argument** with dot syntax (`x.f(y)` ≡ `f(x, y)`). Errors are **ordinary values** (`T | Error`). Layout is **significant**: two-space indentation, LF endings, no tabs, no semicolons. The default style is **statically typed** — named records, unions, generics, and domain type aliases — with `AnyVal` reserved for genuinely unknowable external data.
+Lin is **expression-based**: nearly every construct produces a value, a single-expression function body is returned implicitly (a longer one uses `return`), and there are no statement-level loops and no exceptions. Data is **strictly-typed JSON** — strings, numbers, booleans, null, arrays, objects. Functions apply through their **first argument** with dot syntax (`x.f(y)` ≡ `f(x, y)`). Errors are **ordinary values** (`T | Error`). Layout is **significant**: two-space indentation, LF endings, no tabs, no semicolons. The default style is **statically typed** — named records, unions, generics, and domain type aliases — with `AnyVal` reserved for genuinely unknowable external data.
 
 Here is a complete module, to set the texture before the details:
 
