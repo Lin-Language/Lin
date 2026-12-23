@@ -886,16 +886,16 @@ impl Type {
         }
     }
 
-    /// True when two record field lists have the SAME PHYSICAL LAYOUT: same names in the same order,
-    /// and per field the same slot representation (`layout_eq`). `Type ==` is not enough: it ignores
-    /// the `sealed` flag (a sealed nested record is an 8-byte pointer slot, an unsealed one a 16-byte
-    /// tagged slot) and `IndexMap ==` ignores field order.
+    /// True when two record field lists have the SAME PHYSICAL LAYOUT: the same names, and per field
+    /// the same slot representation (`layout_eq`). Field order is no part of it
+    /// (`lin_common::layout`). `Type ==` is not enough: it ignores the `sealed` flag (a sealed nested
+    /// record is an 8-byte pointer slot, an unsealed one a 16-byte tagged slot).
     pub fn same_layout(a: &IndexMap<String, Type>, b: &IndexMap<String, Type>) -> bool {
-        a.len() == b.len() && a.iter().zip(b.iter()).all(|((ka, ta), (kb, tb))| ka == kb && ta.layout_eq(tb))
+        a.len() == b.len() && a.iter().all(|(k, ta)| b.get(k).is_some_and(|tb| ta.layout_eq(tb)))
     }
 
     /// Structural equality that also respects physical layout: a nested object that is packed on one
-    /// side and not on the other, or whose packed fields differ in order, is NOT equal.
+    /// side and not on the other is NOT equal.
     pub fn layout_eq(&self, other: &Type) -> bool {
         match (self, other) {
             (Type::Object { fields: fa, .. }, Type::Object { fields: fb, .. }) => {
@@ -1256,9 +1256,9 @@ impl Type {
         });
     }
 
-    /// Same ordered field names, each field the same type.
+    /// Same field names, each field the same type.
     fn same_record_fields(a: &IndexMap<String, Type>, b: &IndexMap<String, Type>) -> bool {
-        a.len() == b.len() && a.iter().zip(b.iter()).all(|((ka, ta), (kb, tb))| ka == kb && ta == tb)
+        a == b
     }
 
     /// True iff a sealed record alias `name` was registered with exactly the fields `variant`
@@ -1726,10 +1726,10 @@ impl Type {
             && va.iter().zip(vb.iter()).all(|(x, y)| match (x, y) {
                 (Type::Object { fields: fx, .. }, Type::Object { fields: fy, .. }) => {
                     fx.len() == fy.len()
-                        && fx.iter().zip(fy.iter()).all(|((nx, tx), (ny, ty))| {
-                            nx == ny
-                                && (tx == ty
-                                    || (child_like(tx) && child_like(ty) && nullable(tx) == nullable(ty)))
+                        && fx.iter().all(|(n, tx)| {
+                            fy.get(n).is_some_and(|ty| {
+                                tx == ty || (child_like(tx) && child_like(ty) && nullable(tx) == nullable(ty))
+                            })
                         })
                 }
                 _ => false,
@@ -1844,9 +1844,7 @@ impl Type {
         va.iter().zip(vb.iter()).all(|(x, y)| match (x, y) {
             (Type::Object { fields: fx, .. }, Type::Object { fields: fy, .. }) => {
                 fx.len() == fy.len()
-                    && fx.iter().zip(fy.iter()).all(|((nx, tx), (ny, ty))| {
-                        nx == ny && ((child(tx) && child(ty)) || tx == ty)
-                    })
+                    && fx.iter().all(|(n, tx)| fy.get(n).is_some_and(|ty| (child(tx) && child(ty)) || tx == ty))
             }
             _ => false,
         })
@@ -2033,11 +2031,10 @@ mod layout_tests {
         }
     }
 
-    /// #314 review: `Type ==` ignores the `sealed` flag and `IndexMap ==` ignores order, but a packed
-    /// nested record is an 8-byte pointer slot and an unsealed one a 16-byte tagged slot, and field
-    /// order is the layout.
+    /// #314 review: `Type ==` ignores the `sealed` flag, but a packed nested record is an 8-byte
+    /// pointer slot and an unsealed one a 16-byte tagged slot. Field order is no part of either.
     #[test]
-    fn layout_equality_respects_sealedness_and_order() {
+    fn layout_equality_respects_sealedness_and_ignores_order() {
         let inner_sealed = rec(&[("a", Type::Int32)], true);
         let inner_open = rec(&[("a", Type::Int32)], false);
         assert_eq!(inner_sealed, inner_open, "Type == ignores the sealed flag");
@@ -2048,7 +2045,7 @@ mod layout_tests {
         assert!(Type::same_layout(fields(&outer_a), fields(&outer_a.clone())));
         let xy = rec(&[("x", Type::Int32), ("y", Type::Str)], true);
         let yx = rec(&[("y", Type::Str), ("x", Type::Int32)], true);
-        assert!(!Type::same_layout(fields(&xy), fields(&yx)), "field order is part of the layout");
+        assert!(Type::same_layout(fields(&xy), fields(&yx)));
     }
 
     /// ADR-025: an `Iterator` is a raw array pointer, not a boxed value, so it is not a tagged field.

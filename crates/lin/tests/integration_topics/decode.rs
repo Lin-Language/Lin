@@ -520,3 +520,36 @@ print(toString(same))
     assert_eq!(run(&program(100)), vec!["200"]);
     assert_no_per_call_leak(program, "pattern_cache");
 }
+
+/// Each thread has its own cache, dropped with it (the leak check runs under `LIN_SANITIZE=address`).
+const PATTERNS_ON_THREADS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, filter, reduce, map } from "std/iter"
+import { length } from "std/array"
+import { async, await, parallel } from "std/async"
+import { matches } from "std/regex"
+import { jqFirst } from "std/jq"
+
+val work = (): Int32 =>
+  var hits = 0
+  range(0, 40).for(i =>
+    if matches("^a${i}$", "a${i}") == true then hits = hits + 1
+    if jqFirst({ "v": i }, ".v + ${i}") == i + i then hits = hits + 1
+    if matches("^a${i}$", "b") == false then hits = hits + 1
+  )
+  return hits
+
+var total = 0
+range(0, 8).for(round =>
+  parallel([work, work, work, work]).for(r =>
+    total = total + (if r is Int32 then r else 0)
+  )
+)
+print(toString(total))
+"#;
+
+#[test]
+fn test_compiled_patterns_on_worker_threads() {
+    assert_eq!(run(PATTERNS_ON_THREADS), vec!["3840"]);
+}

@@ -1,0 +1,10 @@
+import { print } from "std/io"
+type P = { "x": Int32, "y": Int32 }
+type Q = { "y": Int32, "x": Int32 }
+val mk = (i: Int32): P => { "x": i, "y": i + 1 }
+val bump = (q: Q): Null =>
+  q["x"] = q["x"] + 100
+  return null
+val one = mk(7)
+bump(one)
+print(one)

@@ -635,7 +635,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     fn deep_same_layout_in(&self, a: &indexmap::IndexMap<String, Type>, b: &indexmap::IndexMap<String, Type>, assumed: &mut std::collections::HashSet<(String, String)>) -> bool {
-        a.len() == b.len() && a.iter().zip(b.iter()).all(|((ka, ta), (kb, tb))| ka == kb && self.deep_layout_eq(ta, tb, assumed))
+        a.len() == b.len() && a.iter().all(|(k, ta)| b.get(k).is_some_and(|tb| self.deep_layout_eq(ta, tb, assumed)))
     }
 
     fn deep_layout_eq(&self, x: &Type, y: &Type, assumed: &mut std::collections::HashSet<(String, String)>) -> bool {

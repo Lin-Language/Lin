@@ -91,3 +91,44 @@ print(xs)
     ));
     assert_eq!(out, ["1", "{\"a\": [1]}", "3", "[object]", "[\"f\"]", "[1, {\"a\": \"b\"}]"]);
 }
+
+#[test]
+fn test_a_widening_generic_passed_as_a_value_refuses_a_function() {
+    const UP: &str = "import { map } from \"std/iter\"\ntype Fn = (Int32) => Int32\nval up = <T>(x: T): AnyVal => x\n";
+    for use_of_it in [
+        "print([inc].map(up))",
+        "val f = up\nprint([inc].map(f))",
+        "val f: (Fn) => AnyVal = up\nprint(f(inc))",
+        "val apply = (f: (Fn) => AnyVal, x: Fn): AnyVal => f(x)\nprint(apply(up, inc))",
+        "val apply = <A, B>(f: (A) => B, x: A): B => f(x)\nprint(apply(up, inc))",
+        "val apply = <A, B>(x: A, f: (A) => B): B => f(x)\nprint(apply(inc, up))",
+        "val apply = <A, B>(f: (A) => B, x: A): B => f(x)\nval g = apply(up,)\nprint(g(inc))",
+        "val both = <T>(x: T, y: T): AnyVal => y\nval g = both(inc,)\nprint(g(inc))",
+        "val r = { \"u\": up }\nprint(r[\"u\"](inc))",
+        "type R = { \"u\": (Fn) => AnyVal }\nval r: R = { \"u\": up }\nprint(r[\"u\"](inc))",
+        "val us: ((Fn) => AnyVal)[] = [up]\nprint(us[0](inc))",
+        "val get = (): (Fn) => AnyVal => up\nprint(get()(inc))",
+        "val get = (c: Boolean): (Fn) => AnyVal =>\n  if c then return up\n  return up\nprint(get(true)(inc))",
+        "val f: (Fn) => AnyVal = if true then up else up\nprint(f(inc))",
+    ] {
+        refused(&format!("{UP}{use_of_it}"));
+    }
+}
+
+#[test]
+fn test_a_widening_generic_passed_as_a_value_still_takes_data() {
+    let out = run(&format!(
+        r#"{PRELUDE}import {{ map }} from "std/iter"
+val up = <T>(x: T): AnyVal => x
+val apply = <A, B>(f: (A) => B, x: A): B => f(x)
+val asAny: (Int32) => AnyVal = up
+val pick = <T>(f: (T) => T): (T) => T => f
+print([1, 2].map(up))
+print(apply(up, "s"))
+print(asAny(3))
+print(pick(up)(4))
+print(apply(f => f, inc)(1))
+"#
+    ));
+    assert_eq!(out, ["[1, 2]", "s", "3", "4", "2"]);
+}

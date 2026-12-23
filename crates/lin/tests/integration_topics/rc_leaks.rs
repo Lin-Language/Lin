@@ -9160,19 +9160,20 @@ main()
     }
 }
 
-/// #490: the re-projected record and the merged source are both released (no per-call leak).
+/// #490: the re-projected record and the merged source are both released (no per-call leak). The
+/// source is wider than the target; a record that only differs in field order is not re-projected.
 #[test]
 fn test_reordered_nullable_record_reprojection_does_not_leak_per_call() {
     let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
 type Pt = {{ "x": Int32, "y": Int32 }}
-type PtR = {{ "y": Int32, "x": Int32 }}
+type PtR = {{ "y": Int32, "x": Int32, "z": Int32 }}
 val pick = (c: Boolean, r: PtR): Pt | Null => if c then r else null
 val pickM = (c: Int32, r: PtR): Pt | Null =>
   return match c
     is 1 => r
     else => null
 range(0, {n}).for(i =>
-  val r: PtR = {{ "y": 1, "x": 2 }}
+  val r: PtR = {{ "y": 1, "x": 2, "z": i }}
   val a = pick(i % 2 == 0, r)
   val b = pickM(i % 3, r)
   return a == null && b == null
