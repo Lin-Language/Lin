@@ -10561,3 +10561,19 @@ print(last)
         )],
     );
 }
+
+// A destructured nullable record field is the record, whether the argument is a literal or a typed
+// value (#1114).
+#[test]
+fn test_destructuring_a_nullable_record_field_keeps_the_record() {
+    check_shared(
+        r##"import { print } from "std/io"
+type $T = { "x": Int32 }
+val f = ({ v }: { "v": $T | Null }): $T | Null => v
+print(f({ "v": { "x": 3 } }))
+val q: { "v": $T | Null } = { "v": { "x": 4 } }
+print(f(q))
+"##,
+        &[r#"{"x": 3}"#, r#"{"x": 4}"#],
+    );
+}
