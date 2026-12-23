@@ -107,6 +107,8 @@ pub struct CopyUse {
     pub returned: bool,
     /// The copy is stored into something that outlives the call.
     pub kept: bool,
+    /// The declared type and path of the first copy found stored or handed on.
+    pub kept_copy: Option<(Type, String)>,
     /// The copy is handed to a function that cannot be looked into.
     pub passed_unknown: Option<Span>,
 }
@@ -128,6 +130,15 @@ pub const RETURNED_COPY: &str = "\u{21a9}";
 pub type ReturnedCopyFn<'a> = dyn Fn(&TypedExpr, &[TypedExpr]) -> Option<(Type, Type)> + 'a;
 
 pub type LayoutSub<'a> = dyn Fn(&TypedExpr, usize, &Type) -> Option<Reject> + 'a;
+
+fn first_copied(k: &Kind) -> Option<(Type, String)> {
+    match k {
+        Kind::Copied(declared, _, path) => Some((declared.clone(), path.clone())),
+        Kind::Cell(fs) => fs.iter().find_map(|(_, k)| first_copied(k)),
+        Kind::Elems(k) | Kind::AtT(k) => first_copied(k),
+        _ => None,
+    }
+}
 
 fn contains_copied(k: &Kind) -> bool {
     match k {
@@ -510,6 +521,12 @@ impl Walker<'_> {
         }
     }
 
+    fn note_kept(&mut self, k: &Kind) {
+        if self.copy_use.kept_copy.is_none() {
+            self.copy_use.kept_copy = first_copied(k);
+        }
+    }
+
     fn escape(&mut self, k: &Kind) {
         if contains_view(k) {
             self.escaped = true;
@@ -862,6 +879,7 @@ impl Walker<'_> {
                 self.escape(&kv);
                 if contains_copied(&kv) && !matches!(ko, Kind::Cell(_) | Kind::Elems(_)) {
                     self.copy_use.kept = true;
+                    self.note_kept(&kv);
                 }
                 match (&ko, Self::key_sel(key)) {
                     (Kind::View(Type::Object { .. }, _, _), None) => {
@@ -957,6 +975,7 @@ impl Walker<'_> {
                             if keeps.contains(&i) {
                                 self.escape(&k);
                                 self.copy_use.kept |= contains_copied(&k);
+                                self.note_kept(&k);
                             }
                             continue;
                         }
@@ -975,6 +994,9 @@ impl Walker<'_> {
                             match (self.copy_sub.unwrap())(func, i, p, l) {
                                 Some(u) => {
                                     self.copy_use.kept |= u.kept;
+                                    if u.kept || u.passed_unknown.is_some() {
+                                        self.note_kept(&k);
+                                    }
                                     if u.returned {
                                         ret_copied = Some(k.clone());
                                     }
@@ -997,6 +1019,7 @@ impl Walker<'_> {
                                 None => {
                                     if self.copy_use.passed_unknown.is_none() {
                                         self.copy_use.passed_unknown = Some(*span);
+                                        self.note_kept(&k);
                                     }
                                 }
                             }
@@ -1068,6 +1091,7 @@ impl Walker<'_> {
                 self.derive(*slot, value);
                 if let c @ Kind::Copied(..) = strip_t(k) {
                     self.copy_use.kept |= self.nested.is_some() && !self.bound.contains(slot);
+                    self.note_kept(&c);
                     self.env.insert(*slot, c);
                 }
                 Kind::Plain
@@ -1136,12 +1160,14 @@ impl Walker<'_> {
                 self.fn_depth -= 1;
                 self.escape(&k);
                 self.copy_use.kept |= contains_copied(&k);
+                self.note_kept(&k);
                 Kind::Plain
             }
             TypedExpr::Return { value, .. } => {
                 let k = self.eval(value);
                 self.escape(&k);
                 self.copy_use.kept |= self.nested.is_some() && holds_copied(&k);
+                self.note_kept(&k);
                 self.copy_use.returned |= self.fn_depth == 0 && contains_copied(&k);
                 self.copy_use.kept |= self.fn_depth > 0 && contains_copied(&k);
                 Kind::Plain
@@ -1378,7 +1404,7 @@ pub enum NestedLoss {
     /// Written through, here or by a function it is passed to.
     Written(Reject),
     /// Stored, captured by a returned closure, or passed to a function that cannot be looked into.
-    Kept,
+    Kept(Option<(Type, String)>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1421,7 +1447,8 @@ pub fn judge_nested_copies(
     if let Some(r) = w.reject.filter(|r| matches!(r.reason, RejectReason::WriteToCopy { .. })) {
         return Some(NestedLoss::Written(r));
     }
-    (w.copy_use.kept || w.copy_use.passed_unknown.is_some() || holds_copied(&top)).then_some(NestedLoss::Kept)
+    (w.copy_use.kept || w.copy_use.passed_unknown.is_some() || holds_copied(&top))
+        .then(|| NestedLoss::Kept(w.copy_use.kept_copy.take().or_else(|| first_copied(&top))))
 }
 
 /// Decide whether `body` (of a function with `params`) may share each caller record in `layouts`

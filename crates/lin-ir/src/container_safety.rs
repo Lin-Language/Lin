@@ -1470,14 +1470,14 @@ impl<'a> NestedCheck<'a> {
         NestedCheck { pass: Pass { main, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()) } }
     }
 
-    /// `func` is specialised from the module `origin` (`None`: the module being compiled), in whose
-    /// slots its calls are written.
     /// Whether the function `func` names, in the module `origin`, takes the caller's own record at `idx`.
     pub(crate) fn takes_record(&self, origin: Option<&str>, func: &TypedExpr, idx: usize) -> bool {
         self.pass.takes_caller_record(origin.unwrap_or(MAIN), func, idx)
     }
 
     /// The first of `func`'s parameters at the positions `records` whose nested copies lose a write.
+    /// `func` is specialised from the module `origin` (`None`: the module being compiled), in whose
+    /// slots its calls are written.
     pub(crate) fn judge(&self, origin: Option<&str>, func: &TypedExpr, records: &[usize]) -> Option<(String, NestedLoss)> {
         let TypedExpr::Function { params, body, .. } = func else { return None };
         let key = origin.unwrap_or(MAIN);

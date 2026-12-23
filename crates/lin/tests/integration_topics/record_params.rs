@@ -1442,3 +1442,47 @@ fn test_a_lost_nested_write_is_refused_across_modules() {
         let _ = fs::remove_file(f);
     }
 }
+
+// A record stored or handed on out of an inline record parameter is refused for a wider caller, and the
+// error names the binding that keeps a copy of it, which works wherever the copy goes.
+#[test]
+fn test_the_refusal_to_keep_a_copy_names_a_binding_that_works() {
+    let program = |body: &str| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type Addr = {{ "city": String }}
+type Box = {{ "last": Addr }}
+val f = (u: {{ "addr": {{ "city": String }} }}): Null =>
+{body}
+  return null
+val o = {{ "addr": {{ "city": "Leeds", "zip": "LS1" }} }}
+f(o)
+print(o)
+"##
+        )
+    };
+    let forms = [
+        ("  val seen: Addr[] = []\n  seen.push(KEPT)\n  print(seen)", r#"[{"city": "Leeds"}]"#),
+        ("  val by: {{ String: Addr }} = {{}}\n  by[\"a\"] = KEPT\n  print(by)", r#"{"a": {"city": "Leeds"}}"#),
+        ("  val box: Box = {{ \"last\": {{ \"city\": \"York\" }} }}\n  box[\"last\"] = KEPT\n  print(box)", r#"{"last": {"city": "Leeds"}}"#),
+        ("  val kept = KEPT\n  val get = (): String => kept[\"city\"]\n  val gets: (() => String)[] = []\n  gets.push(get)\n  print(gets[0]())", "Leeds"),
+    ];
+    for (form, want) in forms {
+        let form = form.replace("{{", "{").replace("}}", "}");
+        let direct = program(&form.replace("KEPT", "u[\"addr\"]"));
+        let bound = program(&format!(
+            "  val copy: {{ \"city\": String }} = u[\"addr\"]\n{}",
+            form.replace("KEPT", "copy")
+        ));
+        let out = run(&bound);
+        assert_eq!(out, [want, r#"{"addr": {"city": "Leeds", "zip": "LS1"}}"#], "{bound}");
+        if let Some(out) = run_asan_case(&bound, false, false) {
+            assert_eq!(out.len(), 2);
+        }
+        if !direct.contains("val kept =") {
+            let err = run_expect_err(&direct);
+            assert!(err.contains(r#"bind it first: `val copy: { "city": String } = u["addr"]`"#), "{direct}\n{err}");
+        }
+    }
+}

@@ -4579,13 +4579,19 @@ fn nested_loss_error(state: &MonoState<'_>, key: &SpecKey, param: &str, loss: cr
             }
             _ => format!("'{name}' writes through `{param}` in a way that cannot be proved safe for the record this call passes"),
         },
-        NestedLoss::Kept => format!(
+        NestedLoss::Kept(_) => format!(
             "'{name}' stores or passes on a copy of a record inside `{param}`, which has more fields in the record this call passes, so a write to it would not reach the caller's record"
         ),
     };
-    Diagnostic::error(site, message).with_help(format!(
-        "the write could put a value of the wrong type or shape into the caller's record; annotate the parameter `{param}` with the record's type"
-    ))
+    let annotate = format!("annotate the parameter `{param}` with the record's type");
+    let help = match &loss {
+        NestedLoss::Written(_) => format!("the write could put a value of the wrong type or shape into the caller's record; {annotate}"),
+        NestedLoss::Kept(Some((declared, path))) if path.starts_with("[\"") => format!(
+            "to keep a separate copy, bind it first: `val copy: {declared} = {param}{path}`; or {annotate}"
+        ),
+        NestedLoss::Kept(_) => annotate,
+    };
+    Diagnostic::error(site, message).with_help(help)
 }
 
 /// Mint (or look up) a native specialization for `gslot` at `subs`, returning its slot. New specs

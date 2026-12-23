@@ -964,7 +964,8 @@ record, and so is one passed on to another inline record parameter: a write thro
 nested record that the caller types with more fields (handing it to a parameter of a named record type or a generic,
 putting it in a new record or array, returning it from a function) works on a copy holding the declared fields. Reading
 a copy is allowed. A write that would go to one, and storing or passing one where later writes cannot be followed, is a
-compile error for such a caller. An annotated `val` or `var` asks for a copy of its own, which may be written.
+compile error for such a caller. An annotated `val` or `var` converts the record to that type: for such a caller it is a copy of its own, which may be written
+and stored; for a caller whose record has exactly those fields it is the same record.
 
 A union argument whose members all have the declared fields instantiates at the union; reading a field common to
 the members reads it from whichever member the value is.
