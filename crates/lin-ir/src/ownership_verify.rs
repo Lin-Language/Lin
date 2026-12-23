@@ -1311,6 +1311,7 @@ mod tests {
         let fj = intrinsic_conventions(&Intrinsic::FromJson {
             target: Box::new(Type::Null),
             named_defs: Vec::new(),
+            view: false,
         })
         .unwrap();
         assert_eq!(fj.params, vec![Convention::Borrow]);

@@ -1806,11 +1806,11 @@ impl<'ctx> Codegen<'ctx> {
             // descriptor as a static i8 global, then call the generic runtime walker. `args[0]`
             // is the (already boxed-to-AnyVal) input value. The result is owned by the caller
             // (the input retained on success, or a fresh Error).
-            Intrinsic::FromJson { target, named_defs } => {
+            Intrinsic::FromJson { target, named_defs, view } => {
                 let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let desc_ptr = self.emit_from_json_descriptor(target, named_defs);
                 let from_json_fn = self.get_or_declare_fn(
-                    "lin_from_json",
+                    if *view { "lin_view_as" } else { "lin_from_json" },
                     ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
                 );
                 self.builder

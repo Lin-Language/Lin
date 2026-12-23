@@ -816,6 +816,7 @@ pub(crate) fn lower_from_json(
         intrinsic: Intrinsic::FromJson {
             target: Box::new(target.clone()),
             named_defs: named_defs.to_vec(),
+            view: false,
         },
         args: vec![boxed],
         ret_ty: result_type.clone(),

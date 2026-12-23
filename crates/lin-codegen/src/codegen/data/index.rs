@@ -1340,7 +1340,7 @@ impl<'ctx> Codegen<'ctx> {
                 let sum_ty = sum_ty.clone();
                 let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                 let boxed = self.box_nullable_sumnode(value.into_pointer_value(), &sum_ty, llvm_fn);
-                self.builder.call(self.rt.map_set, &[map_ptr.into(), key_ptr.into(), boxed.into()], "");
+                self.map_write_boxed(self.rt.map_set, &[map_ptr.into(), key_ptr.into(), boxed.into()], Some(boxed), true);
                 self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
                 self.release_consumed_sum_operand(value, val_ty);
                 return;
@@ -1350,7 +1350,7 @@ impl<'ctx> Codegen<'ctx> {
                 let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                 let obj = self.sumnode_materialize_to_object(value, &sum_ty, llvm_fn);
                 let boxed = self.box_map_of(obj);
-                self.builder.call(self.rt.map_set, &[map_ptr.into(), key_ptr.into(), boxed.into()], "");
+                self.map_write_boxed(self.rt.map_set, &[map_ptr.into(), key_ptr.into(), boxed.into()], Some(boxed), true);
                 if boxed.is_pointer_value() {
                     self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
                 }
@@ -1380,8 +1380,8 @@ impl<'ctx> Codegen<'ctx> {
                 // reference — so the map drop's per-slot release frees it exactly once (ASan
                 // detect_leaks verified). Mirrors `emit_object_set`'s fresh-box contract.
                 let boxed = self.compile_ir_box_keep_packed(value, /*arr=*/true);
-                self.builder.call(self.rt.map_set,
-                    &[map_ptr.into(), key_ptr.into(), boxed.into()], "");
+                self.map_write_boxed(self.rt.map_set,
+                    &[map_ptr.into(), key_ptr.into(), boxed.into()], Some(boxed), false);
                 if boxed.is_pointer_value() {
                     self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
                 }
@@ -1398,16 +1398,16 @@ impl<'ctx> Codegen<'ctx> {
                 self.compile_ir_coerce(value, val_ty, elem_ty)
             };
             let stack_tagged = self.build_tagged_val_alloca(&coerced, elem_ty);
-            self.builder.call(self.rt.map_set,
-                &[map_ptr.into(), key_ptr.into(), stack_tagged.into()], "");
+            self.map_write(self.rt.map_set,
+                &[map_ptr.into(), key_ptr.into(), stack_tagged.into()]);
             return;
         }
         let val_is_fresh_box = !Self::is_union_type(val_ty);
         let val_tagged = if val_is_fresh_box {
             self.box_for_slot(value, val_ty, elem_ty)
         } else { value };
-        self.builder.call(self.rt.map_set,
-            &[map_ptr.into(), key_ptr.into(), val_tagged.into()], "");
+        self.map_write_boxed(self.rt.map_set,
+            &[map_ptr.into(), key_ptr.into(), val_tagged.into()], val_is_fresh_box.then_some(val_tagged), false);
         if val_is_fresh_box && val_tagged.is_pointer_value() {
             self.builder.call(self.rt.tagged_release, &[val_tagged.into()], "");
         }
@@ -1432,7 +1432,7 @@ impl<'ctx> Codegen<'ctx> {
                 None
             };
             if let Some((boxed, node_consumed)) = boxed {
-                self.builder.call(self.rt.map_set_int, &[map_ptr.into(), int_key.into(), boxed.into()], "");
+                self.map_write_boxed(self.rt.map_set_int, &[map_ptr.into(), int_key.into(), boxed.into()], Some(boxed), true);
                 if boxed.is_pointer_value() {
                     self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
                 }
@@ -1451,8 +1451,8 @@ impl<'ctx> Codegen<'ctx> {
                 self.compile_ir_coerce(value, val_ty, elem_ty)
             };
             let stack_tagged = self.build_tagged_val_alloca(&coerced, elem_ty);
-            self.builder.call(self.rt.map_set_int,
-                &[map_ptr.into(), int_key.into(), stack_tagged.into()], "");
+            self.map_write(self.rt.map_set_int,
+                &[map_ptr.into(), int_key.into(), stack_tagged.into()]);
             return;
         }
         // A flat-nullable union (`Int64 | Null` as `{ i1, i64 }`) is not a `TaggedVal*`: materialise a
@@ -1465,8 +1465,8 @@ impl<'ctx> Codegen<'ctx> {
         } else if val_is_fresh_box {
             self.box_for_slot(value, val_ty, elem_ty)
         } else { value };
-        self.builder.call(self.rt.map_set_int,
-            &[map_ptr.into(), int_key.into(), val_tagged.into()], "");
+        self.map_write_boxed(self.rt.map_set_int,
+            &[map_ptr.into(), int_key.into(), val_tagged.into()], val_is_fresh_box.then_some(val_tagged), false);
         if val_is_fresh_box && val_tagged.is_pointer_value() {
             self.builder.call(self.rt.tagged_release, &[val_tagged.into()], "");
         }
@@ -1883,7 +1883,7 @@ impl<'ctx> Codegen<'ctx> {
                     let val_tagged = if val_is_fresh_box { self.box_value(value, val_ty) } else { value };
                     let f = self.get_or_declare_fn("lin_map_set_tagged_key",
                         self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
-                    self.builder.call(f, &[obj.into(), key.into(), val_tagged.into()], "");
+                    self.map_write_boxed(f, &[obj.into(), key.into(), val_tagged.into()], val_is_fresh_box.then_some(val_tagged), false);
                     if val_is_fresh_box && val_tagged.is_pointer_value() {
                         self.builder.call(self.rt.tagged_release, &[val_tagged.into()], "");
                     }
@@ -3405,11 +3405,8 @@ impl<'ctx> Codegen<'ctx> {
                 self.compile_ir_coerce(value, val_ty, &elem_ty)
             };
             let stack_tagged = self.build_tagged_val_alloca(&coerced, &elem_ty);
-            self.builder.call(
-                self.rt.map_set_bytes,
-                &[map_ptr.into(), data_ptr.into(), key_len.into(), stack_tagged.into()],
-                "",
-            );
+            self.map_write(self.rt.map_set_bytes,
+                &[map_ptr.into(), data_ptr.into(), key_len.into(), stack_tagged.into()]);
             return;
         }
         let _ = val_repr;
@@ -3419,11 +3416,8 @@ impl<'ctx> Codegen<'ctx> {
         } else {
             value
         };
-        self.builder.call(
-            self.rt.map_set_bytes,
-            &[map_ptr.into(), data_ptr.into(), key_len.into(), val_tagged.into()],
-            "",
-        );
+        self.map_write_boxed(self.rt.map_set_bytes,
+            &[map_ptr.into(), data_ptr.into(), key_len.into(), val_tagged.into()], val_is_fresh_box.then_some(val_tagged), false);
         if val_is_fresh_box && val_tagged.is_pointer_value() {
             self.builder.call(self.rt.tagged_release, &[val_tagged.into()], "");
         }
