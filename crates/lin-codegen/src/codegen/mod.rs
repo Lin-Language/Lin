@@ -167,6 +167,8 @@ pub struct Codegen<'ctx> {
     // Global function slots: slot -> FunctionValue (top-level named functions)
     // Counter for anonymous closures
     closure_count: usize,
+    /// The coercion being emitted converts an `AnyVal` that `lin_anyval_check` has passed.
+    coercing_checked_anyval: bool,
     // Map from (module_path, export_name) -> FunctionValue for compiled imports
     imported_fns: HashMap<(String, String), FunctionValue<'ctx>>,
     // Map from (module_path, export_name) -> FunctionValue for non-function exported vals.
@@ -194,6 +196,12 @@ pub struct Codegen<'ctx> {
     /// static `path:line:col` location a runtime fault reports. `None` for modules whose source is
     /// not tracked (stdlib imports), whose faults stay unlocated.
     fault_source: Option<(String, std::rc::Rc<str>)>,
+    /// Source of each imported module, by import path, for the functions copied out of it.
+    import_fault_sources: HashMap<String, (String, std::rc::Rc<str>)>,
+    /// `closure_spec::Origins` of each module, by its anonymous-function prefix.
+    copied_functions: HashMap<String, lin_ir::closure_spec::Origins>,
+    /// Copies of self-recursive functions in the module being compiled, which are always inlined.
+    unrolled: std::collections::HashSet<lir::FuncId>,
     /// Span of the instruction currently being compiled, if it maps to `fault_source`.
     /// Only honoured while the insert point is still in that LLVM function, so a shared helper
     /// emitted lazily mid-instruction never embeds the location of whichever site first triggered it.
@@ -392,6 +400,7 @@ impl<'ctx> Codegen<'ctx> {
             named_records: HashMap::new(),
             intrinsic_slots: HashMap::new(),
             closure_count: 0,
+            coercing_checked_anyval: false,
             imported_fns: HashMap::new(),
             imported_val_wrappers: HashMap::new(),
             foreign_lib_paths: Vec::new(),
@@ -411,6 +420,9 @@ impl<'ctx> Codegen<'ctx> {
             },
             current_source: None,
             fault_source: None,
+            import_fault_sources: Default::default(),
+            copied_functions: Default::default(),
+            unrolled: Default::default(),
             fault_span: None,
             cls_descriptors: HashMap::new(),
             closure_sig_intern: HashMap::new(),
@@ -686,6 +698,8 @@ impl<'ctx> Codegen<'ctx> {
         // not emitted here; the main module supplies the canonical symbol instead.
         replaced_exports: &std::collections::HashSet<String>,
         all_replaced: &HashMap<String, std::collections::HashSet<String>>,
+        // Specialisable functions of the modules lowered so far; this module's are added.
+        callbacks: &mut lin_ir::closure_spec::Library,
     ) -> lir::LinModule {
         // Merge the imported module's intrinsic slot map (same as register_import) so the
         // importer's lowering still recognises re-exported intrinsics.
@@ -707,6 +721,11 @@ impl<'ctx> Codegen<'ctx> {
         // Ownership conventions (Path-10/11 Leg 1) — SHADOW MODE for imported/stdlib modules too,
         // so the corpus run covers std/* and example imports. Inference is pure data; the verifier
         // (gated by LIN_OWNERSHIP_SHADOW) is report-only. Neither changes codegen output.
+        if self.specialises_functions() {
+            lin_ir::closure_spec::export(&ir_module, path, callbacks);
+            let copied = lin_ir::closure_spec::run(&mut ir_module, callbacks, &format!("{module_key}_"));
+            self.copied_functions.insert(format!("{module_key}_"), copied);
+        }
         lin_ir::union_roundtrip::run(&mut ir_module);
         lin_ir::dead_union_result::run(&mut ir_module);
         lin_ir::ownership_verify::infer_conventions(&mut ir_module);
@@ -734,6 +753,23 @@ impl<'ctx> Codegen<'ctx> {
         ir_module
     }
 
+    pub fn set_copied_functions(&mut self, copied: lin_ir::closure_spec::Origins) {
+        self.copied_functions.insert(self.ir_anon_prefix.clone(), copied);
+    }
+
+    /// Unrolls the small self-recursive functions of a module whose passes have all run.
+    pub fn unroll_self_recursion(&mut self, module: &mut lir::LinModule) {
+        if self.specialises_functions() {
+            self.unrolled = lin_ir::self_unroll::run(module);
+        }
+    }
+
+    /// Coverage counts each source region once and a debugger steps through it once, so neither build clones
+    /// functions.
+    pub fn specialises_functions(&self) -> bool {
+        self.coverage.is_none() && !self.debug
+    }
+
     /// The rest of an import's pipeline (shell-free resolution, ownership insertion, RC elision, escape analysis,
     /// codegen), run once EVERY module of the program is lowered and `self.import_ret_alias` has been set to the whole
     /// program's return-alias facts (`box_shell::whole_program_alias_facts`); the passes therefore run with
@@ -754,9 +790,13 @@ impl<'ctx> Codegen<'ctx> {
         // OFF by default. Runs over each IMPORTED module's final lowered IR too (so the corpus run
         // covers std/* + example imports). Never mutates the IR.
         lin_ir::rc_verify::verify_if_enabled(&ir_module, &format!("import {module_key}"));
+        self.unroll_self_recursion(&mut ir_module);
         // Prefix this module's anonymous functions so `__lin_fn_<id>` symbols don't collide
         // with the main module's or other imports' (each module numbers FuncIds from 0).
         let saved_prefix = std::mem::replace(&mut self.ir_anon_prefix, format!("{}_", module_key));
+        if let Some((p, text)) = src {
+            self.import_fault_sources.insert(path.to_string(), (p.clone(), std::rc::Rc::from(text.as_str())));
+        }
         // Point coverage at this import's source (if any). Stdlib imports pass `None`, which
         // suppresses instrumentation for them (the compile pre-resolver only tracks
         // non-stdlib import sources).
@@ -1525,7 +1565,10 @@ impl<'ctx> Codegen<'ctx> {
             // PERF: mark small leaf user helpers `alwaysinline` so the O2 inliner cannot veto them
             // (sound only for leaves — see `maybe_mark_alwaysinline`).
             self.maybe_mark_alwaysinline(func, llvm_fn);
-            if self.unroll_hint.contains(&func.id) || self.range_loops.inline.contains(&func.id) {
+            if self.unroll_hint.contains(&func.id)
+                || self.unrolled.contains(&func.id)
+                || self.range_loops.inline.contains(&func.id)
+            {
                 self.add_fn_attrs(llvm_fn, &["alwaysinline"]);
             }
             // The check in front of a searched loop must not cost the function its place in its callers.
@@ -1624,8 +1667,14 @@ impl<'ctx> Codegen<'ctx> {
         let mut ir_global_vals: StdMap<usize, inkwell::values::GlobalValue<'ctx>> = StdMap::new();
 
         // ---- Pass 2: compile each function body ----
+        let copied = self.copied_functions.remove(&self.ir_anon_prefix).unwrap_or_default();
+        let own_fault_source = self.fault_source.clone();
         for func in &module.functions {
             let llvm_fn = ir_fn_to_llvm[&func.id];
+            self.fault_source = match copied.get(&func.id) {
+                Some(origin) => self.import_fault_sources.get(origin).cloned(),
+                None => own_fault_source.clone(),
+            };
             // Rather than leave it unset, install a function-level fallback location (the
             // subprogram's line) before ANY instruction of this function is emitted (incl. the TCO
             // entry allocas): calls to the inlinable `alwaysinline` `lin_get_tag`/`lin_unbox_*`
@@ -1646,6 +1695,15 @@ impl<'ctx> Codegen<'ctx> {
 
             // Map Temp → LLVM value (populated as we emit instructions)
             let mut temp_map: StdMap<lir::Temp, BasicValueEnum<'ctx>> = StdMap::new();
+            let checked_anyval: std::collections::HashSet<lir::Temp> = func
+                .blocks
+                .iter()
+                .flat_map(|blk| &blk.instructions)
+                .filter_map(|ins| match ins {
+                    Instruction::CallIntrinsic { intrinsic: lir::Intrinsic::CheckShape { .. }, args, .. } => args.first().copied(),
+                    _ => None,
+                })
+                .collect();
             // Plain-`SumNode` temps defined by a `Coerce` that BUILDS a fresh node (its source is not
             // already a sum node: a record/map projected into the sum) versus an identity `Coerce` (the
             // source is a sum node / nullable sum node, so the result is the SAME pointer). Only the
@@ -4811,6 +4869,7 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Instruction::Coerce { dst, .. } if lit_box_cmp.contains_key(dst) => {}
                         Instruction::Coerce { dst, src, from_ty, to_ty } => {
+                            self.coercing_checked_anyval = checked_anyval.contains(src);
                             if let Some(&sv) = temp_map.get(src) {
                                 // Between two by-value temps the pass only leaves an identity coerce.
                                 if func.is_copy_temp(*dst) && func.is_copy_temp(*src) {
@@ -5348,6 +5407,7 @@ impl<'ctx> Codegen<'ctx> {
             self.unwind_owner = None;
             self.emit_unwind_pads(llvm_fn, func, unwind_pads, &tco_owns, &param_allocs);
         }
+        self.fault_source = own_fault_source;
         // Don't leak the last function's `DILocation` into whatever the builder emits next.
         if self.debug_info.is_some() {
             self.unset_dbg_loc();
