@@ -669,6 +669,15 @@ impl Checker {
         }
     }
 
+    /// Whether `t` is a list of records, or a union with one as a member.
+    fn holds_record_list_member(t: &Type) -> bool {
+        match t {
+            Type::Array(e) => matches!(**e, Type::Object { .. } | Type::Named(_)),
+            Type::Union(ms) => ms.iter().any(Self::holds_record_list_member),
+            _ => false,
+        }
+    }
+
     /// The type an `is` test has proven of the `AnyVal` variable `expr` that makes it usable as
     /// `target`, where an unchecked `AnyVal` is refused for `target`.
     pub(crate) fn proven_as(&self, expr: &Expr, target: &Type) -> Option<Type> {
@@ -683,8 +692,8 @@ impl Checker {
             || (!generic_proof
                 && self.types_compatible(&info.ty, target)
                 && !crate::compat::holds_unconverted_list(target, Some(&self.env))
-                // A list of records passed untested is a copy; a proven one is the list the test saw.
-                && !matches!(target, Type::Array(e) if matches!(**e, Type::Object { .. } | Type::Named(_))))
+                // A list of records converts to a copy, also where the list is one member of a union.
+                && !Self::holds_record_list_member(target))
         {
             return None;
         }
