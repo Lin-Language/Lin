@@ -11113,3 +11113,69 @@ show(y)
         }
     }
 }
+
+#[test]
+fn test_a_union_of_record_types_equals_a_matching_record() {
+    let out = run(r#"
+import { print } from "std/io"
+import { error } from "std/object"
+import { indexOf, unique, length } from "std/array"
+type P = { "x": Int32, "s": String }
+type R = { "s": String, "x": Int32 }
+type Q = { "w": Int32 }
+val pq = (i: Int32): P | Q =>
+  if i < 0 then return { "w": i }
+  return { "x": i, "s": "v" }
+val pe = (i: Int32): P | Error =>
+  if i < 0 then return error("neg")
+  return { "x": i, "s": "v" }
+val pqn = (i: Int32): P | Q | Null =>
+  if i < 0 then return null
+  if i == 0 then return { "w": i }
+  return { "x": i, "s": "v" }
+val lit: P = { "x": 1, "s": "v" }
+val reordered: R = { "s": "v", "x": 1 }
+val w: Q = { "w": 0 }
+val other: P = { "x": 2, "s": "v" }
+print("${pq(1) == lit} ${lit == pq(1)} ${pq(1) != lit} ${lit != pq(1)}")
+print("${pe(1) == lit} ${reordered == pe(1)} ${pe(1) == other} ${pe(-1) == error("neg")}")
+print("${pqn(1) == lit} ${w == pqn(0)} ${pqn(0) == lit} ${pqn(-1) == null}")
+print("${pq(1) == pe(1)} ${pe(1) == pqn(1)} ${pq(1) == pq(2)}")
+val us: (P | Q)[] = [pq(1), pq(2)]
+val es: (P | Error)[] = [pe(1), pe(-1)]
+val ps: P[] = [lit, other]
+print("${us.indexOf(other)} ${es.indexOf(lit)} ${ps.indexOf(pe(2))} ${[pq(1), lit, reordered].unique().length()}")
+val held: { "u": P | Q } = { "u": pq(1) }
+print("${us == ps} ${ps == us} ${held["u"] == lit} ${held == { "u": lit }}")
+"#);
+    assert_eq!(
+        out,
+        [
+            "true true false false",
+            "true true false true",
+            "true true false true",
+            "true true false",
+            "1 0 1 1",
+            "true true true true",
+        ]
+    );
+}
+
+#[test]
+fn test_equal_records_and_maps_share_a_hash_whatever_their_field_order() {
+    let out = run(r#"
+import { print } from "std/io"
+import { hash } from "std/encoding"
+import { unique, length } from "std/array"
+type P = { "x": Int32, "s": String, "tags": String[] }
+type R = { "tags": String[], "s": String, "x": Int32 }
+val p: P = { "x": 1, "s": "a", "tags": ["t"] }
+val r: R = { "tags": ["t"], "s": "a", "x": 1 }
+val m: AnyVal = { "s": "a", "tags": ["t"], "x": 1 }
+val anyP: AnyVal = p
+val anyR: AnyVal = r
+print("${hash(p) == hash(r)} ${hash(p) == hash(m)} ${hash([p]) == hash([r])}")
+print([anyP, anyR, m].unique().length())
+"#);
+    assert_eq!(out, ["true true true", "1"]);
+}
