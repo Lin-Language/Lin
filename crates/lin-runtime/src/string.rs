@@ -990,7 +990,8 @@ unsafe fn usable_size(_p: *const u8, size: usize) -> usize {
 /// byte count.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_length(s: *const LinString) -> i32 {
-    if LinString::is_ascii_cached(s, false) == Some(true) {
+    // A short string's state is computed once and kept, so asking again is a load and a test.
+    if LinString::is_ascii_cached(s, (*s).len <= SHORT_CACHED_LEN) == Some(true) {
         return (*s).len as i32;
     }
     let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
@@ -1675,11 +1676,41 @@ pub unsafe extern "C" fn lin_string_last_index_of(s: *const LinString, needle: *
 /// for callers that only test presence or work in bytes.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_find_byte(s: *const LinString, needle: *const LinString) -> i32 {
-    match (*s).as_str().find((*needle).as_str()) {
+    match find_bytes((*s).as_str(), (*needle).as_str()) {
         Some(i) => i as i32,
         None => -1,
     }
 }
+
+/// `str::find` for strings. A short haystack is scanned in place: setting up the general searcher
+/// costs more than the search.
+#[inline]
+fn find_bytes(haystack: &str, needle: &str) -> Option<usize> {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    if h.len() > SHORT_HAYSTACK || n.is_empty() {
+        return haystack.find(needle);
+    }
+    if n.len() > h.len() {
+        return None;
+    }
+    let (first, rest) = (n[0], &n[1..]);
+    let mut from = 0;
+    loop {
+        let at = from + h[from..=h.len() - n.len()].iter().position(|&b| b == first)?;
+        if rest.is_empty() || &h[at + 1..at + n.len()] == rest {
+            return Some(at);
+        }
+        if at == h.len() - n.len() {
+            return None;
+        }
+        from = at + 1;
+    }
+}
+
+const SHORT_HAYSTACK: usize = 32;
+
+/// The longest string whose length computes and caches its ASCII state.
+const SHORT_CACHED_LEN: u32 = 32;
 
 /// Codepoint index of `byte_pos` within `st` (`byte_pos` must be a char boundary).
 unsafe fn byte_to_cp(s: *const LinString, st: &str, byte_pos: usize) -> i32 {
@@ -1701,7 +1732,7 @@ pub unsafe extern "C" fn lin_string_index_of_from(s: *const LinString, needle: *
     let st = (*s).as_str();
     let nd = (*needle).as_str();
     let from_byte = cp_to_byte(s, st, from.max(0) as usize);
-    match st[from_byte..].find(nd) {
+    match find_bytes(&st[from_byte..], nd) {
         Some(i) => byte_to_cp(s, st, from_byte + i),
         None => -1,
     }

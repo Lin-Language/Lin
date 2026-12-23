@@ -30,7 +30,6 @@
 // (`val f = find`) takes no stream.
 import foreign "lin-runtime"
   val lin_array_concat_dyn: (AnyVal, AnyVal) => AnyVal
-  val lin_array_slice_dyn: (AnyVal, Int32, Int32) => AnyVal
   val lin_stream_count: (Int32, Int32) => Stream
   val lin_stream_repeat: (AnyVal, Int32) => Stream
   val lin_stream_cycle: (AnyVal) => Stream
@@ -365,7 +364,7 @@ export val sliding = <T>(src: T[] | Iterator | Stream, size: Int32): T[][] =>
     next = if next + 1 == w then 0 else next + 1
     if lin_length(ring) == w then
       // Copying the ring gives a window of the right size and element type in one allocation.
-      val window: T[] = lin_array_slice_dyn(ring, 0, w)
+      val window: T[] = lin_list_copy(ring, 0, w)
       val oldest = next
       lin_range(0, w).for(i =>
         val at = oldest + i
