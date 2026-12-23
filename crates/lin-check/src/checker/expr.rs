@@ -588,6 +588,7 @@ impl Checker {
         }
         let checked = TypedExpr::FromJson {
             check: true,
+            tested: false,
             target: target.clone(),
             value: Box::new(value),
             result_type: from.clone(),
@@ -787,7 +788,7 @@ impl Checker {
 
     /// Whether `a` and `b` are one type once their aliases are written out. An alias met again is
     /// taken to agree.
-    fn same_spelled_out(&self, a: &Type, b: &Type, seen: &mut Vec<String>) -> bool {
+    pub(crate) fn same_spelled_out(&self, a: &Type, b: &Type, seen: &mut Vec<String>) -> bool {
         if a == b {
             return true;
         }
@@ -2882,6 +2883,7 @@ impl Checker {
                 if let Some(disc) = Type::sum_type_discriminant(&self.resolve_named_body(&place_ty).unwrap_or_else(|| place_ty.clone())) {
                     if let Some(Type::StrLit(v)) = fields.get(&disc) {
                         if let Some((variant, rest)) = self.sum_variant_split(&place_ty, None, v) {
+                            let rest = rest.filter(|_| self.test_takes_its_member(&place_ty, &matched));
                             return Some(NarrowTest { place, then_ty: Some(variant), else_ty: rest, same_record: None, proves: Vec::new() });
                         }
                     }
@@ -2912,6 +2914,15 @@ impl Checker {
             (Some(complement), Some(matched))
         };
         Some(NarrowTest { place, then_ty, else_ty, same_record: None, proves: Vec::new() })
+    }
+
+    /// Whether a value of `place` failing `is tested` cannot be the member with the tested tag.
+    fn test_takes_its_member(&self, place: &Type, tested: &Type) -> bool {
+        let mut named_defs = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        crate::checker::call::collect_named_defs(&self.env, place, &mut seen, &mut named_defs);
+        crate::checker::call::collect_named_defs(&self.env, tested, &mut seen, &mut named_defs);
+        crate::exhaustiveness::member_takes_every_value(place, tested, &named_defs)
     }
 
     /// Split a sum-typed place type at the variant whose discriminant is `disc_val`: that variant and the
@@ -5462,6 +5473,7 @@ impl Checker {
     }
 
     pub(crate) fn infer_index_assign(&mut self, object: &Expr, key: &Expr, value: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
+        self.refuse_copy_write(object, span)?;
         let typed_obj = self.infer_expr(object)?;
         let mut typed_key = self.infer_expr(key)?;
         // An integer-LITERAL key into a record whose fields are the closed integer-literal key set
@@ -5767,14 +5779,32 @@ impl Checker {
             let ty = typed_value.ty();
             self.widen_into_any(&ty, span);
         }
+        if let (Expr::Ident(name, _), TypedExpr::LocalGet { slot, span: obj_span, .. }) = (object, &typed_obj) {
+            if let Some(member) = self.written_member(name) {
+                let tested_slot = typed_value.ty();
+                let (stored, ty) = self.value_for_copied_member(name, &typed_key, value, typed_value, &tested_slot, span)?;
+                let from = stored.ty();
+                let stored = if from == ty { stored } else { TypedExpr::Coerce { expr: Box::new(stored), from, to: ty, span } };
+                let obj = TypedExpr::LocalGet { slot: *slot, ty: member.clone(), span: *obj_span };
+                return Ok(TypedExpr::IndexSet { object: Box::new(obj), key: Box::new(typed_key), value: Box::new(stored), obj_ty: member, span });
+            }
+        }
         let stored_target = if sum_write_ty.is_none() { self.stored_value_chain(&typed_obj, object, false) } else { None };
         let typed_value = match (&sum_write_ty, &obj_ty, &typed_key) {
             (Some(_), Type::Object { fields, .. }, TypedExpr::StringLit(k, _, _)) => match fields.get(k) {
-                Some(field_ty) if typed_value.ty() != *field_ty => {
-                    let from = typed_value.ty();
-                    TypedExpr::Coerce { expr: Box::new(typed_value), from, to: field_ty.clone(), span }
+                Some(field_ty) => {
+                    let (typed_value, field_ty) = match object {
+                        Expr::Ident(name, _) => self.value_for_copied_member(name, &typed_key, value, typed_value, field_ty, span)?,
+                        _ => (typed_value, field_ty.clone()),
+                    };
+                    if typed_value.ty() != field_ty {
+                        let from = typed_value.ty();
+                        TypedExpr::Coerce { expr: Box::new(typed_value), from, to: field_ty, span }
+                    } else {
+                        typed_value
+                    }
                 }
-                _ => typed_value,
+                None => typed_value,
             },
             _ => typed_value,
         };
@@ -6878,7 +6908,7 @@ fn check_dynamic_element(value: TypedExpr, elem: &Type) -> TypedExpr {
     }
     let span = value.span();
     // Lowering drops the shape check where the instantiated type only needs the value's kind.
-    let checked = TypedExpr::FromJson { check: true, target: elem.clone(), value: Box::new(value), result_type: from.clone(), named_defs: Vec::new(), span };
+    let checked = TypedExpr::FromJson { check: true, tested: false, target: elem.clone(), value: Box::new(value), result_type: from.clone(), named_defs: Vec::new(), span };
     TypedExpr::Coerce { span, expr: Box::new(checked), from, to: elem.clone() }
 }
 

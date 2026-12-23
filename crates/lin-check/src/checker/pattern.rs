@@ -63,7 +63,7 @@ impl Checker {
         scrutinee_ty: &Type,
         scrutinee_name: Option<&str>,
         narrow_to: Option<&Type>,
-    ) -> Result<TypedMatchPattern, Diagnostic> {
+    ) -> Result<(TypedMatchPattern, Option<super::narrow_copy::NarrowCopy>), Diagnostic> {
         let tp = self.check_pattern(pat, scrutinee_ty)?;
         let mut narrowed = self.is_arm_narrowing(pat, &tp, scrutinee_ty, narrow_to);
         let mut plan = None;
@@ -75,6 +75,12 @@ impl Checker {
                 }
             }
         }
+        let copy = match (scrutinee_name, &narrowed, &tp) {
+            (Some(name), Some(to), TypedPattern::TypeCheck(ty, _) | TypedPattern::TypeCheckDeep(ty, _, _)) if to == ty => {
+                self.env.lookup(name).and_then(|i| self.narrow_copy(i.slot, i.declared_ty.as_ref().unwrap_or(&i.ty), ty))
+            }
+            _ => None,
+        };
         if let (Some(name), Some(narrowed_ty)) = (scrutinee_name, narrowed) {
             if let Some(orig_info) = self.env.lookup(name) {
                 let orig_slot = orig_info.slot;
@@ -88,7 +94,7 @@ impl Checker {
                 self.enter_same_record(name, p);
             }
         }
-        Ok(TypedMatchPattern::Is(tp))
+        Ok((TypedMatchPattern::Is(tp), copy))
     }
 
     pub(crate) fn check_match_arm(
@@ -101,8 +107,13 @@ impl Checker {
         self.env.push_scope();
         let views_base = self.same_record_views.len();
 
+        let mut copy = None;
         let typed_pattern = match &arm.pattern {
-            MatchPattern::Is(pat) => self.enter_is_arm(pat, scrutinee_ty, scrutinee_name, narrow_to)?,
+            MatchPattern::Is(pat) => {
+                let (pattern, narrowed_copy) = self.enter_is_arm(pat, scrutinee_ty, scrutinee_name, narrow_to)?;
+                copy = narrowed_copy;
+                pattern
+            }
             MatchPattern::Has(pat) => {
                 self.apply_arm_complement_narrowing(scrutinee_name, narrow_to);
                 TypedMatchPattern::Has(self.check_has_pattern(pat, scrutinee_ty)?)
@@ -130,7 +141,16 @@ impl Checker {
             None
         };
 
-        let typed_body = self.infer_expr(&arm.body)?;
+        let copied = self.narrow_copied.len();
+        self.narrow_copied.extend(copy.clone());
+        let mut typed_body = self.infer_expr(&arm.body);
+        self.narrow_copied.truncate(copied);
+        let mut typed_body = typed_body?;
+        let mut typed_guard = typed_guard;
+        if let Some(copy) = &copy {
+            typed_guard = typed_guard.map(|g| self.copy_narrowed(copy, g));
+            typed_body = self.copy_narrowed(copy, typed_body);
+        }
 
         self.env.pop_scope();
         self.end_same_record_scope(views_base);
@@ -262,8 +282,13 @@ impl Checker {
         self.env.push_scope();
         let views_base = self.same_record_views.len();
 
+        let mut copy = None;
         let typed_pattern = match &arm.pattern {
-            MatchPattern::Is(pat) => self.enter_is_arm(pat, scrutinee_ty, scrutinee_name, narrow_to)?,
+            MatchPattern::Is(pat) => {
+                let (pattern, narrowed_copy) = self.enter_is_arm(pat, scrutinee_ty, scrutinee_name, narrow_to)?;
+                copy = narrowed_copy;
+                pattern
+            }
             MatchPattern::Has(pat) => {
                 self.apply_arm_complement_narrowing(scrutinee_name, narrow_to);
                 TypedMatchPattern::Has(self.check_has_pattern(pat, scrutinee_ty)?)
@@ -288,7 +313,16 @@ impl Checker {
             None
         };
 
-        let typed_body = self.check_branch_against(&arm.body, expected)?;
+        let copied = self.narrow_copied.len();
+        self.narrow_copied.extend(copy.clone());
+        let mut typed_body = self.check_branch_against(&arm.body, expected);
+        self.narrow_copied.truncate(copied);
+        let mut typed_body = typed_body?;
+        let mut typed_guard = typed_guard;
+        if let Some(copy) = &copy {
+            typed_guard = typed_guard.map(|g| self.copy_narrowed(copy, g));
+            typed_body = self.copy_narrowed(copy, typed_body);
+        }
 
         self.env.pop_scope();
         self.end_same_record_scope(views_base);

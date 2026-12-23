@@ -338,6 +338,7 @@ impl Checker {
         let result_type = Type::flatten_union(vec![target.clone(), error_type()]);
         Some(Ok(TypedExpr::FromJson {
             check: false,
+            tested: false,
             target,
             value: Box::new(typed_value),
             result_type,
