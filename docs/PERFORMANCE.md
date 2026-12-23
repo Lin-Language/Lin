@@ -696,6 +696,9 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Faster `fromJson`.** Map values validated by a slot-table pass, union probes without path clones, object fields read by byte key | runtime `decode.rs` | #217, `a0dae76f`, `9c7a72a4` | `micro_fromjson_map` −41% |
 | **Threads.** Scalar worker replies and cached-box messages cross threads without a copy | runtime | #449 | |
 | **`std/datetime`** day-of-year from a month table | runtime | `9c93a602` | |
+| **Stream buffers taken by cursor.** `lines`, `chunks` and the archive readers advance a start index and drop the consumed bytes only before the next chunk is appended; draining the front per item moved the rest of a 64 KiB chunk for every line | runtime `stream.rs` `ByteQueue` | | streaming a 1M-line file: 360 to 71 ns a line |
+| **Dates without temporaries.** `std/time` `toIso`/`format`/`parse`/`fromIso` write digits straight into the result and split by iterator | runtime `time.rs` | | toIso 172 to 57 ns, format 188 to 72, fromIso 91 to 48, parse 100 to 53 |
+| **Canonical `parseIso`.** `YYYY-MM-DDTHH:MM:SS[.mmm][Z]` is read by byte position; other text takes the splitting parser | stdlib `datetime.lin` | | 255 to 150 ns; the rest is the record in `DateTime \| Error` being built as a map |
 | **Tooling.** `lin test` compiles test files in parallel; the language server keeps checked imports and analyses cached across edits; the checker skips speculative re-checks of context-independent map spreads | `lin`, `lin-lsp`, `lin-check` | `2731d407`, `7c4a3923`, `1cf43bbc`, #54 | |
 
 ### 2.11 Whole-program facts
