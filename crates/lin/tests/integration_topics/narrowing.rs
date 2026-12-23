@@ -1080,6 +1080,7 @@ fn test_an_owner_write_after_the_test_is_not_seen_where_a_shape_cannot_tell() {
         (r#"[{ "f": String | Int32 }, Int32]"#, r#"[{ "f": String }, Int32]"#, r#"[{ "f": "s" }, 1]"#, "val o = m[0]\n    o[\"f\"] = 5", "u[0]"),
         (r#"[[{ "f": String | Int32 }, Int32], Int32]"#, r#"[[{ "f": String }, Int32], Int32]"#, r#"[[{ "f": "s" }, 1], 2]"#, "val t = m[0]\n    val o = t[0]\n    o[\"f\"] = 5", "u[0]"),
         (r#"{ String: { "f": (String | Int32)[] } }"#, r#"{ String: { "f": String[] } }"#, r#"{ "q": { "f": ["s"] } }"#, "val o = m[\"q\"]\n    if o != null then o[\"f\"].push(5)", "u"),
+        (r#"{ "a": (String | Int32)[] }"#, "{ String: String[] }", r#"{ "a": ["s"] }"#, "m[\"a\"].push(5)", "u"),
     ];
     for (owner, tested, value, write, read) in cases {
         let program = format!(

@@ -411,9 +411,10 @@ unsafe fn copy_containers(value: *const TaggedVal, depth: u32) -> Option<*mut u8
     }
 }
 
-/// An owned box holding `value` with every list and map in it that is not proven to take only what
-/// `target` allows replaced by a read-only copy, or `None` when all are: its owner could store such a
-/// value later. `value` is borrowed.
+/// An owned box holding `value` with every list and map in it that its owner may still give what
+/// `target` does not allow replaced by a read-only copy, or `None` when there is none. `value` is
+/// borrowed. A container that states no shape is parsed data or an `AnyVal` literal, which has no
+/// typed owner: `is` gives it the target's shape, which its later stores are checked against.
 unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth: u32) -> Option<*mut u8> {
     if value.is_null() || target.is_null() || depth > MAX_DEPTH {
         return None;
@@ -422,36 +423,50 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
     let value = &held as *const TaggedVal;
     let target_shape = &*target;
     if target_shape.accepts & shape_bits::UNDESCRIBED != 0 {
-        return copy_containers(value, depth);
+        if target_shape.accepts & shape_bits::OPAQUE != 0 {
+            return copy_containers(value, depth);
+        }
+        return narrow_choice(value, target, depth);
     }
     let narrow = |v: *const TaggedVal, s: *const Shape, d: u32| unsafe { narrow_containers(v, s, d) };
-    // A container with no shape is parsed data or an `AnyVal` literal: `is` gives it the target's,
-    // which its later stores are checked against.
-    let unproven = |of: *const Shape, element: *const Shape| unsafe {
-        (*element).accepts & shape_bits::UNDESCRIBED != 0 || !of.is_null() && !within(of, element, 0)
+    let opaque = |element: *const Shape| unsafe { (*element).accepts & shape_bits::OPAQUE != 0 };
+    let wider = |of: *const Shape, element: *const Shape| unsafe {
+        opaque(element) || !of.is_null() && !within(of, element, 0)
     };
     match held.tag {
         TAG_MAP if !target_shape.map.is_null() => {
             let element = target_shape.map;
-            let wider = unproven(crate::shape::map_shape(held.payload as *const LinMap), element);
-            if !wider && !holds_containers(element, 0) {
+            let copy = wider(crate::shape::map_shape(held.payload as *const LinMap), element);
+            if !copy && !holds_containers(element, 0) {
                 return None;
             }
-            let out = view_map(value, |_| Some(element), wider, depth, narrow)?;
+            let out = view_map(value, |_| Some(element), copy, depth, narrow)?;
             let map = (*(out as *const TaggedVal)).payload as *mut LinMap;
             (*map).shape.store(element as *mut Shape, Ordering::Relaxed);
             Some(out)
         }
-        TAG_MAP | TAG_RECORD if target_shape.map.is_null() && target_shape.accepts & shape_bits::OBJECT != 0 => {
+        // A typed record's lists and maps state no shape; its descriptor says what they were declared.
+        TAG_RECORD if !target_shape.map.is_null() => {
+            let element = target_shape.map;
+            let desc = *((held.payload as *const u8).add(16) as *const *const u8);
+            if desc.is_null() || !record_holds_containers(desc, 0) {
+                return None;
+            }
+            let declared = |name: &[u8]| rows(desc).find(|row| row.0.as_bytes() == name).map(|row| (row.1, row.2));
+            view_map(value, |name| Some(declared(name)), false, depth, |v, row, d| match row {
+                Some((NKIND_ARRAY | NKIND_MAP | NKIND_TAGGED, of)) if within(of as *const Shape, element, 0) => None,
+                _ => unsafe { copy_containers(v, d) },
+            })
+        }
+        TAG_MAP | TAG_RECORD if target_shape.map.is_null() && !target_shape.record.is_null() => {
             let record = target_shape.record;
-            if record.is_null() {
+            if held.tag == TAG_MAP {
+                return view_map(value, |name| Some(field_narrowing(record, name)), false, depth, narrow_field);
+            }
+            if record_within(*((held.payload as *const u8).add(16) as *const *const u8), record, 0) {
                 return None;
             }
-            let wider = held.tag == TAG_RECORD;
-            if wider && record_within(*((held.payload as *const u8).add(16) as *const *const u8), record, 0) {
-                return None;
-            }
-            view_map(value, |_| Some(()), wider, depth, |v, _, d| unsafe { copy_containers(v, d) })
+            view_map(value, |_| Some(()), true, depth, |v, _, d| unsafe { copy_containers(v, d) })
         }
         TAG_ARRAY if !target_shape.list.is_null() && held.payload != 0 => {
             let element = target_shape.list;
@@ -459,13 +474,86 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
             if !is_walked_list(arr) {
                 return None;
             }
-            if (*arr).elem_tag == 0xFF && unproven(crate::shape::list_shape(arr), element) {
+            if (*arr).elem_tag == 0xFF && wider(crate::shape::list_shape(arr), element) {
                 return Some(copy_list(arr, |v| unsafe { narrow_containers(v, element, depth + 1) }));
             }
             if !holds_containers(element, 0) {
                 return None;
             }
             view_list(arr, |_| element, depth, narrow)
+        }
+        _ => None,
+    }
+}
+
+/// What a field of a record read from parsed data is narrowed to: the shape of a list, map or union
+/// field, or the descriptor of a record field.
+#[derive(Clone, Copy)]
+enum FieldNarrowing {
+    Keep,
+    Shape(*const Shape),
+    Record(*const u8),
+}
+
+unsafe fn field_narrowing(record: *const u8, name: &[u8]) -> FieldNarrowing {
+    match rows(record).find(|row| row.0.as_bytes() == name) {
+        Some((_, NKIND_ARRAY | NKIND_MAP | NKIND_TAGGED, nested)) => FieldNarrowing::Shape(nested as *const Shape),
+        Some((_, NKIND_SEALED, nested)) => FieldNarrowing::Record(nested),
+        _ => FieldNarrowing::Keep,
+    }
+}
+
+fn narrow_field(value: *const TaggedVal, to: FieldNarrowing, depth: u32) -> Option<*mut u8> {
+    unsafe {
+        match to {
+            FieldNarrowing::Keep => None,
+            FieldNarrowing::Shape(shape) => narrow_containers(value, shape, depth),
+            FieldNarrowing::Record(record) => {
+                if record.is_null() {
+                    return None;
+                }
+                let shape = Shape {
+                    accepts: shape_bits::OBJECT,
+                    number: 0,
+                    list: std::ptr::null(),
+                    map: std::ptr::null(),
+                    record,
+                };
+                narrow_containers(value, &shape, depth)
+            }
+        }
+    }
+}
+
+/// [`narrow_containers`] where the target is one of several records, lists or maps: a shape cannot
+/// say which a container with a shape of its own was declared to hold.
+unsafe fn narrow_choice(value: *const TaggedVal, target: *const Shape, depth: u32) -> Option<*mut u8> {
+    let held = std::ptr::read(value);
+    let value = &held as *const TaggedVal;
+    let narrow = |v: *const TaggedVal, _: (), d: u32| unsafe { narrow_containers(v, target, d) };
+    match held.tag {
+        TAG_MAP => {
+            if !crate::shape::map_shape(held.payload as *const LinMap).is_null() {
+                return copy_containers(value, depth);
+            }
+            view_map(value, |_| Some(()), false, depth, narrow)
+        }
+        TAG_RECORD => {
+            let desc = *((held.payload as *const u8).add(16) as *const *const u8);
+            if desc.is_null() || !record_holds_containers(desc, 0) {
+                return None;
+            }
+            copy_containers(value, depth)
+        }
+        TAG_ARRAY if held.payload != 0 => {
+            let arr = held.payload as *mut LinArray;
+            if !is_walked_list(arr) {
+                return None;
+            }
+            if (*arr).elem_tag == 0xFF && !crate::shape::list_shape(arr).is_null() {
+                return copy_containers(value, depth);
+            }
+            view_list(arr, |_| (), depth, narrow)
         }
         _ => None,
     }

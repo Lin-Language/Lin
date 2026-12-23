@@ -10,9 +10,13 @@ pub const STRING: u32 = 16;
 pub const LIST: u32 = 32;
 pub const OBJECT: u32 = 64;
 pub const FUNCTION: u32 = 128;
-/// The type has parts a [`Shape`] cannot state (a tuple, a union of several records, lists or maps, a
-/// recursive type), so it proves nothing about what a container holds. Stores are not narrowed by it.
+/// The type has parts a [`Shape`] cannot state, so it proves nothing about what a container holds.
+/// Stores are not narrowed by it.
 pub const UNDESCRIBED: u32 = 256;
+/// With [`UNDESCRIBED`]: a tuple or recursive type, inside which a container that states no shape
+/// may still have a typed owner. Without it, a choice between records, lists or maps, where one that
+/// states no shape has none.
+pub const OPAQUE: u32 = 512;
 
 /// A number of any kind: a whole decimal may go into an integer, and any integer into a decimal.
 pub const NUMBER: u32 = INT | FLOAT;

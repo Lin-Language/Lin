@@ -16,7 +16,7 @@ impl<'ctx> Codegen<'ctx> {
             return Some(global.as_pointer_value());
         }
         let members: &[Type] = match ty {
-            _ if Type::sum_type_eligible(ty) => return Some(self.undescribed_shape()),
+            _ if Type::sum_type_eligible(ty) => return Some(self.undescribed_shape(false)),
             Type::Union(members) => members,
             single => std::slice::from_ref(single),
         };
@@ -57,7 +57,7 @@ impl<'ctx> Codegen<'ctx> {
                     list = self.shape_of(element).unwrap_or(null);
                 }
                 Type::FixedArray(_) => {
-                    accepts |= bits::LIST;
+                    accepts |= bits::LIST | bits::UNDESCRIBED | bits::OPAQUE;
                     lists += 2;
                 }
                 Type::Map { value, .. } => {
@@ -72,13 +72,13 @@ impl<'ctx> Codegen<'ctx> {
                         record = self.sealed_named_descriptor(&fields);
                     } else if let Type::Object { fields, .. } = member {
                         if fields.values().any(Self::holds_container) {
-                            accepts |= bits::UNDESCRIBED;
+                            accepts |= bits::UNDESCRIBED | bits::OPAQUE;
                         }
                     }
                 }
                 Type::Function { .. } => accepts |= bits::FUNCTION,
                 Type::TypeVar(_) => return None,
-                _ => return Some(self.undescribed_shape()),
+                _ => return Some(self.undescribed_shape(true)),
             }
         }
         if lists > 1 || maps > 1 || records > 1 {
@@ -103,16 +103,20 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// The shape of a type no shape describes: it accepts anything and proves nothing.
-    fn undescribed_shape(&mut self) -> inkwell::values::PointerValue<'ctx> {
-        const NAME: &str = "__shape_undescribed";
-        if let Some(global) = self.module.get_global(NAME) {
+    fn undescribed_shape(&mut self, opaque: bool) -> inkwell::values::PointerValue<'ctx> {
+        let (name, accepts) = if opaque {
+            ("__shape_opaque", bits::OPAQUE * 2 - 1)
+        } else {
+            ("__shape_choice", bits::OPAQUE - 1)
+        };
+        if let Some(global) = self.module.get_global(name) {
             return global.as_pointer_value();
         }
         let i32_ty = self.context.i32_type();
         let null = self.context.ptr_type(AddressSpace::default()).const_null();
         let value = self.context.const_struct(
             &[
-                i32_ty.const_int(u64::from(bits::UNDESCRIBED * 2 - 1), false).into(),
+                i32_ty.const_int(u64::from(accepts), false).into(),
                 i32_ty.const_zero().into(),
                 null.into(),
                 null.into(),
@@ -120,7 +124,7 @@ impl<'ctx> Codegen<'ctx> {
             ],
             false,
         );
-        let global = self.module.add_global(value.get_type(), None, NAME);
+        let global = self.module.add_global(value.get_type(), None, name);
         global.set_initializer(&value);
         global.set_constant(true);
         global.set_alignment(8);
