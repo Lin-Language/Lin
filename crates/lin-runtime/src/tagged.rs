@@ -504,6 +504,37 @@ pub unsafe extern "C-unwind" fn lin_anyval_expect(p: *const u8, expect: u32, lit
     ));
 }
 
+/// The integer of an `AnyVal` passed as an integer type: an integer that fits, or a float holding a
+/// whole number in range. Anything else is the fault [`lin_anyval_expect`] raises.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_anyval_whole_int(p: *const u8, kind: u32, expected: *const crate::string::LinString) -> i64 {
+    if !p.is_null() {
+        let tv = &*(p as *const TaggedVal);
+        if is_int_tag(tv.tag) {
+            if lin_tagged_int_fits(p, kind) != 0 {
+                return crate::decode::num_as_i128(tv.tag, tv.payload) as i64;
+            }
+        } else if matches!(tv.tag, TAG_FLOAT32 | TAG_FLOAT64) {
+            let v = lin_unbox_float64(p);
+            let (lo, above): (f64, f64) = match kind {
+                ANYVAL_EXPECT_INT8 => (-128.0, 128.0),
+                ANYVAL_EXPECT_INT16 => (-32768.0, 32768.0),
+                ANYVAL_EXPECT_INT32 => (i32::MIN as f64, -(i32::MIN as f64)),
+                ANYVAL_EXPECT_INT64 => (i64::MIN as f64, -(i64::MIN as f64)),
+                ANYVAL_EXPECT_UINT8 => (0.0, 256.0),
+                ANYVAL_EXPECT_UINT16 => (0.0, 65536.0),
+                ANYVAL_EXPECT_UINT32 => (0.0, 4294967296.0),
+                _ => (0.0, 18446744073709551616.0),
+            };
+            if v.fract() == 0.0 && v >= lo && v < above {
+                return v as i128 as i64;
+            }
+        }
+    }
+    lin_anyval_expect(p, kind, 0, expected);
+    unreachable!("an AnyVal that is no whole number in range is a fault")
+}
+
 /// Is the value boxed in `p` the integer `lit`? For an integer-literal field type (`IntLit(n)`),
 /// which accepts only that value.
 #[no_mangle]

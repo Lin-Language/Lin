@@ -354,12 +354,27 @@ impl Checker {
         if self.lenient_json || self.takes_anything(param) || self.is_dynamic(param) || !self.passes_on_anyval(&typed, 0) {
             return Ok(typed);
         }
+        let typed = Self::taking_whole_numbers(typed, param);
         let typed = self.settle_anyval_at(typed, param, 1)?;
         let from = typed.ty();
         if !self.is_dynamic(&from) {
             return Ok(typed);
         }
         Ok(TypedExpr::Coerce { span: typed.span(), expr: Box::new(typed), from, to: param.clone() })
+    }
+
+    /// An `AnyVal` a library or generic function takes as an integer converts from a whole float
+    /// too (`2.0` is `2`); `2.5`, or a value out of the type's range, is a fault.
+    pub(super) fn taking_whole_numbers(typed: TypedExpr, param: &Type) -> TypedExpr {
+        let integer = matches!(
+            param,
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
+        );
+        if !integer || !typed.ty().is_any_val() {
+            return typed;
+        }
+        let from = Type::any_val_or_whole_number();
+        TypedExpr::Coerce { span: typed.span(), expr: Box::new(typed), from, to: param.clone() }
     }
 
     /// Whether a value `typed` evaluates to, or holds as a literal, is an `AnyVal`.

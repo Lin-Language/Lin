@@ -540,6 +540,24 @@ impl Type {
         matches!(self, Type::TypeVar(u32::MAX))
     }
 
+    /// An `AnyVal` whose conversion to an integer type also takes a float holding a whole number.
+    pub fn any_val_or_whole_number() -> Type {
+        Type::Union(vec![Type::TypeVar(u32::MAX), Type::Float64])
+    }
+
+    pub fn is_any_val_or_whole_number(&self) -> bool {
+        matches!(self, Type::Union(ms) if ms.len() == 2 && ms[0].is_any_val() && ms[1] == Type::Float64)
+    }
+
+    /// An `AnyVal` handed to a library function that reads a value of any kind, so it is not checked.
+    pub fn unchecked_any_val() -> Type {
+        Type::Union(vec![Type::TypeVar(u32::MAX), Type::Never])
+    }
+
+    pub fn is_unchecked_any_val(&self) -> bool {
+        matches!(self, Type::Union(ms) if ms.len() == 2 && ms[0].is_any_val() && ms[1] == Type::Never)
+    }
+
     /// True for `Str` and for any string-literal singleton (`StrLit`). Used wherever
     /// a runtime-string representation is what matters (equality, comparison, boxing,
     /// RC), since a `StrLit` is a `Str` at runtime. See ADR-010.

@@ -9063,3 +9063,101 @@ print(entries(any([1])))
 "#);
     assert_eq!(output, vec!["[3, 1, 4]", "[]", "[]", "[]"]);
 }
+
+#[test]
+fn test_a_whole_float_anyval_converts_where_a_call_takes_an_integer() {
+    let output = run(r#"import { print } from "std/io"
+import { push, append, prepend, set } from "std/array"
+val any = (v: AnyVal): AnyVal => v
+val ints: Int32[] = [1]
+ints.push(any(2.0))
+val v: AnyVal = 3.0
+ints.push(v)
+ints.set(0, any(4.0))
+print(append(ints, any(5.0)))
+print(prepend(ints, any(6.0)))
+val bytes: UInt8[] = []
+bytes.push(any(255.0))
+print(bytes)
+val longs: Int64[] = []
+longs.push(any(-9223372036854775808.0))
+print(longs)
+"#);
+    assert_eq!(output, vec!["[4, 2, 3, 5]", "[6, 4, 2, 3]", "[255]", "[-9223372036854775808]"]);
+}
+
+#[test]
+fn test_a_float_anyval_that_is_no_whole_number_in_range_is_a_fault() {
+    for (ty, value) in [
+        ("Int32", "2.5"),
+        ("Int32", "0.0 / 0.0"),
+        ("Int32", "1.0 / 0.0"),
+        ("Int32", "2147483648.0"),
+        ("UInt8", "300.0"),
+        ("UInt32", "-1.0"),
+        ("Int64", "9223372036854775808.0"),
+        ("UInt64", "18446744073709551616.0"),
+    ] {
+        let err = run_expect_err(&format!(
+            "import {{ push }} from \"std/array\"\nval any = (v: AnyVal): AnyVal => v\nval a: {ty}[] = []\na.push(any({value}))\n"
+        ));
+        assert!(err.contains(&format!("an AnyVal value used as {ty} is Float64")), "{ty} {value}: {err}");
+    }
+    let err = run_expect_err("val v: AnyVal = 2.0\nval a: Int32[] = [1]\na[0] = v\n");
+    assert!(err.contains("an AnyVal value used as Int32 is Float64"), "{err}");
+}
+
+#[test]
+fn test_a_call_result_that_is_only_read_is_not_converted() {
+    let output = run(r#"import { print } from "std/io"
+import { indexOf } from "std/array"
+import { keys, entries, omit } from "std/object"
+val any = (v: AnyVal): AnyVal => v
+val m: { String: Int32 } = { "a": 1 }
+print(indexOf([[1], [2]], any("s")))
+print(indexOf([[1], [2]], any([2])))
+print(keys(any(5)))
+print(entries(any("s")))
+print(omit(m, any([1, 2])))
+"#);
+    assert_eq!(output, vec!["-1", "1", "[]", "[]", "{\"a\": 1}"]);
+}
+
+#[test]
+fn test_an_anyval_refused_for_a_map_parameter_says_how_to_pass_it() {
+    let err = run_expect_err(
+        "import { get } from \"std/object\"\nval v: AnyVal = 1\nval x = get(v, \"a\")\n",
+    );
+    assert!(err.contains("declare `type T = { String: AnyVal }`"), "{err}");
+    let output = run(r#"import { print } from "std/io"
+import { get, merge } from "std/object"
+import { fromJson } from "std/json"
+type T = { String: AnyVal }
+val v: AnyVal = { "a": 1 }
+if v is T then
+  print(get(v, "a"))
+val u = T.fromJson(v)
+if u is T then
+  print(merge(u, u))
+"#);
+    assert_eq!(output, vec!["1", "{\"a\": 1}"]);
+}
+
+#[test]
+fn test_concat_of_an_anyval_that_is_no_list_is_a_fault() {
+    let output = run(r#"import { print } from "std/io"
+import { concat } from "std/iter"
+val any = (v: AnyVal): AnyVal => v
+print(concat(any([3, 1]), any(null)))
+print([1, 2].concat(any(["a"])))
+"#);
+    assert_eq!(output, vec!["[3, 1]", "[1, 2, \"a\"]"]);
+    for value in ["5", "2.5", "\"s\"", "true", "{ \"a\": 1 }"] {
+        for call in ["concat(v, [4])", "concat([4], v)"] {
+            let err = run_expect_err(&format!(
+                "import {{ concat }} from \"std/iter\"\nval v: AnyVal = {value}\nval x = {call}\n"
+            ));
+            assert!(err.contains("an AnyVal value used as"), "{value} {call}: {err}");
+        }
+    }
+}
