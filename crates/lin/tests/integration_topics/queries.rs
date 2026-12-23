@@ -48,7 +48,8 @@ print(toString(shrinking.sortBy(v => v).take(3)))
 print(toString(rows.slice(0, 2).sortBy(p => p["x"])[7]["id"]))
 "#;
 
-/// The output of `source` (which ends in a fault) and the number of calls to `_sortByFirst` emitted.
+/// The output of `source`, with its own file name replaced, and the number of calls emitted to the
+/// runtime's partial sort.
 fn run_front_readers(source: &str, env: &[(&str, &str)]) -> (String, String, usize) {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let ws = workspace_root();
@@ -64,12 +65,14 @@ fn run_front_readers(source: &str, env: &[(&str, &str)]) -> (String, String, usi
         .output()
         .expect("failed to invoke lin");
     assert!(compile.status.success(), "compile failed: {}", String::from_utf8_lossy(&compile.stderr));
-    let calls = fs::read_to_string(&ir).unwrap().lines().filter(|l| l.contains("call") && l.contains("_sortByFirst")).count();
+    let calls = fs::read_to_string(&ir).unwrap().lines().filter(|l| l.contains("call") && l.contains("@lin_sort_perm_first(")).count();
     let out = Command::new(&bin).output().unwrap();
     for file in [&src, &bin, &ir] {
         let _ = fs::remove_file(file);
     }
-    (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned(), calls)
+    let name = format!("lin_queries_{id}.lin");
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(&name, "queries.lin");
+    (text(&out.stdout), text(&out.stderr), calls)
 }
 
 #[test]
