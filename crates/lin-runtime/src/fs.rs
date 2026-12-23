@@ -1,6 +1,6 @@
 use crate::string::{LinString, lin_string_from_bytes, lin_string_release};
 
-use crate::map::{LinMap, lin_map_alloc, lin_map_set};
+use crate::map::{LinMap, lin_map_alloc, map_store};
 use crate::array::{lin_array_alloc, LinArray, lin_array_length, lin_array_get_tagged,
                    lin_flat_array_alloc_u8, lin_flat_array_push_u8};
 use crate::tagged::{TaggedVal, TAG_STR, TAG_MAP, TAG_ARRAY, alloc_tagged, lin_unbox_ptr};
@@ -43,7 +43,7 @@ unsafe fn map_set_str(map: *mut LinMap, key: &str, val: &str) -> *mut LinMap {
     let mut tv: TaggedVal = std::mem::zeroed();
     tv.tag = TAG_STR;
     tv.payload = v as u64;
-    lin_map_set(map, k, &tv);
+    map_store(map, k, &tv);
     lin_string_release(k);
     lin_string_release(v);
     map

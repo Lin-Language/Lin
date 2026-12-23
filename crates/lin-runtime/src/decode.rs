@@ -821,7 +821,7 @@ unsafe fn decode_map(
             Ok(None) => {
                 path.truncate(base_len);
                 if !out.is_null() {
-                    crate::map::lin_map_set(out, key, &v);
+                    crate::map::map_store(out, key, &v);
                 }
             }
             Ok(Some(b)) => {
@@ -833,11 +833,11 @@ unsafe fn decode_map(
                         let pj = crate::map::lin_map_get(src, kj);
                         if !pj.is_null() {
                             let vj: TaggedVal = *pj;
-                            crate::map::lin_map_set(out, kj, &vj);
+                            crate::map::map_store(out, kj, &vj);
                         }
                     }
                 }
-                crate::map::lin_map_set(out, key, b as *const TaggedVal);
+                crate::map::map_store(out, key, b as *const TaggedVal);
                 crate::tagged::lin_tagged_release(b);
             }
         }
@@ -980,11 +980,11 @@ unsafe fn decode_int_map(
                     }
                     Ok(None) => {
                         path.truncate(base_len);
-                        crate::map::lin_map_set_int(out, key_i, &v);
+                        crate::map::map_store_int(out, key_i, &v);
                     }
                     Ok(Some(b)) => {
                         path.truncate(base_len);
-                        crate::map::lin_map_set_int(out, key_i, b as *const TaggedVal);
+                        crate::map::map_store_int(out, key_i, b as *const TaggedVal);
                         crate::tagged::lin_tagged_release(b);
                     }
                 }
@@ -1041,11 +1041,11 @@ unsafe fn decode_int_map(
             }
             Ok(None) => {
                 path.truncate(base_len);
-                crate::map::lin_map_set_int(out, key_i, &v);
+                crate::map::map_store_int(out, key_i, &v);
             }
             Ok(Some(b)) => {
                 path.truncate(base_len);
-                crate::map::lin_map_set_int(out, key_i, b as *const TaggedVal);
+                crate::map::map_store_int(out, key_i, b as *const TaggedVal);
                 crate::tagged::lin_tagged_release(b);
             }
         }
@@ -1248,7 +1248,7 @@ unsafe fn decode_object(
     let out = crate::map::lin_map_alloc(if map.is_null() { 0 } else { (*map).len }, KEY_KIND_STRING);
     crate::map::lin_map_merge(out, map);
     for (k, b) in changes {
-        crate::map::lin_map_set_bytes(out, k.as_ptr(), k.len() as u32, b as *const TaggedVal);
+        crate::map::map_store_bytes(out, k.as_ptr(), k.len() as u32, b as *const TaggedVal);
         crate::tagged::lin_tagged_release(b);
     }
     Ok(Some(alloc_tagged(TAG_MAP, out as u64)))

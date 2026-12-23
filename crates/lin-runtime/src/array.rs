@@ -1169,9 +1169,9 @@ pub unsafe extern "C-unwind" fn lin_push_dyn(arr: *mut LinArray, tagged: *const 
                 let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
                 if boxed.is_null() {
                     let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
-                    crate::map::lin_map_set(lmap, key, &tv);
+                    crate::map::map_store(lmap, key, &tv);
                 } else {
-                    crate::map::lin_map_set(lmap, key, boxed as *const crate::tagged::TaggedVal);
+                    crate::map::map_store(lmap, key, boxed as *const crate::tagged::TaggedVal);
                     crate::tagged::lin_tagged_release(boxed);
                 }
             });
@@ -1229,9 +1229,9 @@ pub unsafe extern "C-unwind" fn lin_push_dyn(arr: *mut LinArray, tagged: *const 
                 let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
                 if boxed.is_null() {
                     let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
-                    crate::map::lin_map_set(lmap, key, &tv);
+                    crate::map::map_store(lmap, key, &tv);
                 } else {
-                    crate::map::lin_map_set(lmap, key, boxed as *const crate::tagged::TaggedVal);
+                    crate::map::map_store(lmap, key, boxed as *const crate::tagged::TaggedVal);
                     crate::tagged::lin_tagged_release(boxed);
                 }
             });
@@ -1695,9 +1695,9 @@ unsafe fn array_store(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged
                     let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
                     if boxed.is_null() {
                         let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
-                        crate::map::lin_map_set(lmap, key, &tv);
+                        crate::map::map_store(lmap, key, &tv);
                     } else {
-                        crate::map::lin_map_set(lmap, key, boxed as *const crate::tagged::TaggedVal);
+                        crate::map::map_store(lmap, key, boxed as *const crate::tagged::TaggedVal);
                         crate::tagged::lin_tagged_release(boxed);
                     }
                 });
@@ -1750,9 +1750,9 @@ unsafe fn array_store(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged
                 let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
                 if boxed.is_null() {
                     let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
-                    crate::map::lin_map_set(lmap, key, &tv);
+                    crate::map::map_store(lmap, key, &tv);
                 } else {
-                    crate::map::lin_map_set(lmap, key, boxed as *const crate::tagged::TaggedVal);
+                    crate::map::map_store(lmap, key, boxed as *const crate::tagged::TaggedVal);
                     crate::tagged::lin_tagged_release(boxed);
                 }
             });
@@ -3431,7 +3431,7 @@ unsafe fn unique_sealed_typed(arr: *const LinArray) -> Option<*mut LinArray> {
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 {
     use crate::tagged::*;
-    use crate::map::{lin_map_alloc, lin_map_get_int, lin_map_set_int, lin_map_release, KEY_KIND_INT, KEY_KIND_STRING};
+    use crate::map::{lin_map_alloc, lin_map_get_int, map_store_int, lin_map_release, KEY_KIND_INT, KEY_KIND_STRING};
     use crate::string::lin_value_key;
 
     if arr_box.is_null() {
@@ -3467,7 +3467,7 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
                 for i in 0..len as usize {
                     let v = *data.add(i) as i64;
                     if lin_map_get_int(seen, v).is_null() {
-                        lin_map_set_int(seen, v, &true_tv);
+                        map_store_int(seen, v, &true_tv);
                         lin_flat_array_push_i32(out, v as i32);
                     }
                 }
@@ -3477,7 +3477,7 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
                 for i in 0..len as usize {
                     let v = *data.add(i);
                     if lin_map_get_int(seen, v).is_null() {
-                        lin_map_set_int(seen, v, &true_tv);
+                        map_store_int(seen, v, &true_tv);
                         lin_flat_array_push_i64(out, v);
                     }
                 }
@@ -3487,7 +3487,7 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
                 for i in 0..len as usize {
                     let v = *data.add(i) as i64;
                     if lin_map_get_int(seen, v).is_null() {
-                        lin_map_set_int(seen, v, &true_tv);
+                        map_store_int(seen, v, &true_tv);
                         lin_flat_array_push_u32(out, v as u32);
                     }
                 }
@@ -3497,7 +3497,7 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
                 for i in 0..len as usize {
                     let v = *data.add(i) as i64;
                     if lin_map_get_int(seen, v).is_null() {
-                        lin_map_set_int(seen, v, &true_tv);
+                        map_store_int(seen, v, &true_tv);
                         lin_flat_array_push_u64(out, *data.add(i));
                     }
                 }
@@ -3527,7 +3527,7 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
             let boxed = lin_array_get_tagged(arr, i as i64);
             let key = lin_value_key(boxed as *const TaggedVal);
             if crate::map::lin_map_get(seen, key).is_null() {
-                crate::map::lin_map_set(seen, key, &true_tv);
+                crate::map::map_store(seen, key, &true_tv);
                 lin_push_dyn(out, boxed as *const TaggedVal);
             }
             crate::string::lin_string_release(key);
@@ -3539,7 +3539,7 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
             let elem = (*arr).data.add(i) as *const TaggedVal;
             let key = lin_value_key(elem); // rc=1
             if crate::map::lin_map_get(seen, key).is_null() {
-                crate::map::lin_map_set(seen, key, &true_tv); // map retains key → rc=2
+                crate::map::map_store(seen, key, &true_tv); // map retains key → rc=2
                 lin_push_dyn(out, elem);
             }
             // Release caller's rc regardless; map holds its own ref if inserted.
@@ -3552,7 +3552,7 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
             let elem_tv = array_elem_as_tagged(arr, i);
             let key = lin_value_key(&elem_tv); // rc=1
             if crate::map::lin_map_get(seen, key).is_null() {
-                crate::map::lin_map_set(seen, key, &true_tv); // map retains key → rc=2
+                crate::map::map_store(seen, key, &true_tv); // map retains key → rc=2
                 match et {
                     TAG_FLOAT32 => lin_flat_array_push_f32(out, *((*arr).data as *const f32).add(i)),
                     TAG_FLOAT64 => lin_flat_array_push_f64(out, *((*arr).data as *const f64).add(i)),

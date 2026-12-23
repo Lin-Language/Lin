@@ -7240,3 +7240,100 @@ print(h)
         ]
     );
 }
+
+#[test]
+fn test_a_wrong_store_inside_async_is_an_error_value() {
+    let src = r##"import { print } from "std/io"
+import { push, set } from "std/array"
+import { async, await } from "std/async"
+
+type P = { "a": Int32 }
+
+val show = (label: String, r: Null | Error) =>
+  print("${label}: ${r}")
+
+val dyn = (): AnyVal => "x"
+
+show("push list", async((): Null =>
+  val xs: Int32[] = [1]
+  val v: AnyVal = xs
+  push(v, dyn())
+).await())
+show("push tagged list", async((): Null =>
+  val xs: (Int32 | Null)[] = [1]
+  val v: AnyVal = xs
+  push(v, dyn())
+).await())
+show("set", async((): Null =>
+  val xs: (Int32 | Null)[] = [1]
+  val v: AnyVal = xs
+  set(v, 0, dyn())
+).await())
+show("index list", async((): Null =>
+  val xs: Int32[] = [1]
+  val v: AnyVal = xs
+  v[0] = dyn()
+).await())
+show("index tagged list", async((): Null =>
+  val xs: (Int32 | Null)[] = [1]
+  val v: AnyVal = xs
+  v[0] = dyn()
+).await())
+show("map key", async((): Null =>
+  val m: { String: Int32 } = { "a": 1 }
+  val v: AnyVal = m
+  v["a"] = dyn()
+).await())
+show("map new key", async((): Null =>
+  val m: { String: Int32 } = {}
+  val v: AnyVal = m
+  v["b"] = dyn()
+).await())
+show("field", async((): Null =>
+  val p: P = { "a": 1 }
+  val v: AnyVal = p
+  v["a"] = dyn()
+).await())
+show("record list", async((): Null =>
+  val ps: P[] = [{ "a": 1 }]
+  val v: AnyVal = ps
+  push(v, dyn())
+).await())
+val captured = () =>
+  val shared: (Int32 | Null)[] = [1]
+  val sharedMap: { String: Int32 } = { "a": 1 }
+  val sv: AnyVal = shared
+  val smv: AnyVal = sharedMap
+  show("captured list", async((): Null =>
+    push(sv, dyn())
+  ).await())
+  show("captured map", async((): Null =>
+    smv["z"] = dyn()
+  ).await())
+captured()
+print("done")
+"##;
+    let list = "Runtime error: the value stored in the list is not of the list's element type";
+    let flat = "Runtime error: cannot store a String into a flat Int32 array";
+    let map = "Runtime error: the value stored in the map is not of the map's element type";
+    let field = "Runtime error: the value written to the record field `a` is not of the field's type";
+    let record = "Runtime error: cannot push a non-record value into a sealed-ptr record array";
+    let mut expected: Vec<String> = [
+        ("push list", flat),
+        ("push tagged list", list),
+        ("set", list),
+        ("index list", flat),
+        ("index tagged list", list),
+        ("map key", map),
+        ("map new key", map),
+        ("field", field),
+        ("record list", record),
+        ("captured list", list),
+        ("captured map", map),
+    ]
+    .iter()
+    .map(|(at, message)| format!("{at}: {{\"type\": \"error\", \"message\": \"{message}\"}}"))
+    .collect();
+    expected.push("done".to_string());
+    assert_eq!(run(src), expected);
+}

@@ -641,7 +641,7 @@ unsafe fn dense_spill_to_swiss(map: *mut LinMap) {
     (*map).len = 0;
     (*map).value_kind = VKIND_UNINIT;
 
-    // Re-insert each entry in insertion order. set_int retains the value (+1); we then release the
+    // Re-insert each entry in insertion order. The store retains the value (+1); we then release the
     // dense copy (−1), so the value's refcount is unchanged and ownership transfers dense → swiss.
     // The dense backing arrays are freed RAW below (no per-value release), completing the transfer.
     if !old_order.is_null() && old_cap > 0 && !old_slots.is_null() && !old_ctrl.is_null() {
@@ -656,7 +656,7 @@ unsafe fn dense_spill_to_swiss(map: *mut LinMap) {
                 let payload = *(old_slots.add(key as usize * 8) as *const u64);
                 TaggedVal { tag: old_vk as u8, _pad: [0; 7], payload }
             };
-            lin_map_set_int(map, key as i64, &tv);
+            map_store_int(map, key as i64, &tv);
             crate::tagged::release_tagged_payload_pub(&tv);
         }
     }
@@ -1174,13 +1174,24 @@ unsafe fn store_into_immortal(map: *const LinMap, val: *const TaggedVal) {
 ///
 /// A scalar value stored into a map already committed to that scalar tag, under a key whose hash is
 /// cached, needs no RC and no layout change: an overwrite stores the payload and a fresh insert
-/// fills the empty slot (when the table has room). Everything else takes `lin_map_set_slow`.
+/// fills the empty slot (when the table has room). Everything else takes `map_store_slow`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
+    if !map.is_null() && !crate::shape::map_shape(map).is_null() {
+        let converted = crate::shape::conform_entry(map, val);
+        map_store(map, key, converted.as_ref().map_or(val, |value| &value.0 as *const TaggedVal));
+        return;
+    }
+    map_store(map, key, val);
+}
+
+/// [`lin_map_set`] without the element type check: for a map the runtime is building, which has
+/// none. It cannot fault.
+#[inline]
+pub(crate) unsafe fn map_store(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     if !map.is_null() && !val.is_null() && !key.is_null()
         && (*map).key_kind == KEY_KIND_STRING
         && !(*map).ctrl.is_null()
-        && crate::shape::map_shape(map).is_null()
     {
         let tag = (*val).tag;
         let payload = (*val).payload;
@@ -1237,14 +1248,12 @@ pub unsafe extern "C-unwind" fn lin_map_set(map: *mut LinMap, key: *mut LinStrin
             }
         }
     }
-    lin_map_set_slow(map, key, val);
+    map_store_slow(map, key, val);
 }
 
 #[inline(never)]
-unsafe fn lin_map_set_slow(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
+unsafe fn map_store_slow(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     if map.is_null() { return; }
-    let converted = crate::shape::conform_entry(map, val);
-    let val = converted.as_ref().map_or(val, |value| &value.0 as *const TaggedVal);
     #[cfg(feature = "shared-rc")]
     store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
@@ -1323,10 +1332,20 @@ pub unsafe extern "C" fn lin_map_get(map: *const LinMap, key: *const LinString) 
 /// committed to that tag take the RC-free fast path described on `lin_map_set`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const TaggedVal) {
+    if !map.is_null() && !crate::shape::map_shape(map).is_null() {
+        let converted = crate::shape::conform_entry(map, val);
+        map_store_int(map, key, converted.as_ref().map_or(val, |value| &value.0 as *const TaggedVal));
+        return;
+    }
+    map_store_int(map, key, val);
+}
+
+/// [`lin_map_set_int`] without the element type check, as [`map_store`].
+#[inline]
+pub(crate) unsafe fn map_store_int(map: *mut LinMap, key: i64, val: *const TaggedVal) {
     if !map.is_null() && !val.is_null()
         && (*map).key_kind == KEY_KIND_INT
         && !(*map).ctrl.is_null()
-        && crate::shape::map_shape(map).is_null()
     {
         let tag = (*val).tag;
         let payload = (*val).payload;
@@ -1364,14 +1383,12 @@ pub unsafe extern "C-unwind" fn lin_map_set_int(map: *mut LinMap, key: i64, val:
             }
         }
     }
-    lin_map_set_int_slow(map, key, val);
+    map_store_int_slow(map, key, val);
 }
 
 #[inline(never)]
-unsafe fn lin_map_set_int_slow(map: *mut LinMap, key: i64, val: *const TaggedVal) {
+unsafe fn map_store_int_slow(map: *mut LinMap, key: i64, val: *const TaggedVal) {
     if map.is_null() { return; }
-    let converted = crate::shape::conform_entry(map, val);
-    let val = converted.as_ref().map_or(val, |value| &value.0 as *const TaggedVal);
     #[cfg(feature = "shared-rc")]
     store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
@@ -1592,8 +1609,17 @@ pub unsafe extern "C-unwind" fn lin_map_set_bytes(
     val: *const TaggedVal,
 ) {
     if map.is_null() { return; }
+    if crate::shape::map_shape(map).is_null() {
+        map_store_bytes(map, key_ptr, key_len, val);
+        return;
+    }
     let converted = crate::shape::conform_entry(map, val);
-    let val = converted.as_ref().map_or(val, |value| &value.0 as *const TaggedVal);
+    map_store_bytes(map, key_ptr, key_len, converted.as_ref().map_or(val, |value| &value.0 as *const TaggedVal));
+}
+
+/// [`lin_map_set_bytes`] without the element type check, as [`map_store`].
+pub(crate) unsafe fn map_store_bytes(map: *mut LinMap, key_ptr: *const u8, key_len: u32, val: *const TaggedVal) {
+    if map.is_null() { return; }
     #[cfg(feature = "shared-rc")]
     store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
@@ -2318,7 +2344,7 @@ pub(crate) unsafe fn dynamic_to_map(tv: *const TaggedVal) -> *mut LinMap {
                 let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
                 let null_tv = TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
                 let tv_val: &TaggedVal = if boxed.is_null() { &null_tv } else { &*(boxed as *const TaggedVal) };
-                lin_map_set(m, key_str as *mut crate::string::LinString, tv_val);
+                map_store(m, key_str as *mut crate::string::LinString, tv_val);
                 if !boxed.is_null() { crate::tagged::lin_tagged_release(boxed); }
                 crate::string::lin_string_release(key_str);
             });

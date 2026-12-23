@@ -1,4 +1,4 @@
-use crate::map::{lin_map_alloc, lin_map_set, lin_map_get_bytes, LinMap};
+use crate::map::{lin_map_alloc, map_store, lin_map_get_bytes, LinMap};
 use crate::tagged::{TaggedVal, TAG_STR, TAG_MAP, TAG_INT32, alloc_tagged};
 use crate::fs::{make_string, resolve_lin_str, make_error_tagged};
 use crate::string::{LinString, lin_string_release};
@@ -38,7 +38,7 @@ pub unsafe extern "C" fn lin_server_path_match(
             let mut tv: TaggedVal = std::mem::zeroed();
             tv.tag = TAG_STR;
             tv.payload = val_str as u64;
-            lin_map_set(map, key, &tv);
+            map_store(map, key, &tv);
             lin_string_release(key);
             lin_string_release(val_str);
         } else if *pp != *tp {
@@ -176,7 +176,7 @@ unsafe fn build_request_object(req: &ParsedRequest) -> *mut u8 {
         let mut tv: TaggedVal = std::mem::zeroed();
         tv.tag = TAG_STR;
         tv.payload = v as u64;
-        lin_map_set(m, k, &tv);
+        map_store(m, k, &tv);
         lin_string_release(k);
         lin_string_release(v);
     };
@@ -194,7 +194,7 @@ unsafe fn build_request_object(req: &ParsedRequest) -> *mut u8 {
     let mut headers_tv: TaggedVal = std::mem::zeroed();
     headers_tv.tag = TAG_MAP;
     headers_tv.payload = headers_map as u64;
-    lin_map_set(map, headers_key, &headers_tv);
+    map_store(map, headers_key, &headers_tv);
     lin_string_release(headers_key);
     // lin_map_set retains headers_map; drop our local +1
     crate::map::lin_map_release(headers_map);
@@ -226,7 +226,7 @@ unsafe fn map_get_i32(map: *const LinMap, key: &str) -> Option<i32> {
 
 /// Extract the LinMap from a TaggedVal that may be TAG_MAP or TAG_RECORD (sealed struct).
 /// Returns (map ptr, owned: bool) where owned=true means caller must call lin_map_release.
-/// TAG_RECORD: builds the map inline via record_walk_fields + lin_map_set (no generic materialize).
+/// TAG_RECORD: builds the map inline via record_walk_fields + map_store (no generic materialize).
 pub(crate) unsafe fn response_to_map(tv: *const TaggedVal) -> Option<(*const LinMap, bool)> {
     use crate::tagged::{TAG_RECORD, TAG_MAP};
     if tv.is_null() { return None; }
@@ -253,9 +253,9 @@ pub(crate) unsafe fn response_to_map(tv: *const TaggedVal) -> Option<(*const Lin
                 if boxed.is_null() {
                     use crate::tagged::{TaggedVal, TAG_NULL};
                     let tv_null = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
-                    lin_map_set(map, key, &tv_null);
+                    map_store(map, key, &tv_null);
                 } else {
-                    lin_map_set(map, key, boxed as *const TaggedVal);
+                    map_store(map, key, boxed as *const TaggedVal);
                     crate::tagged::lin_tagged_release(boxed);
                 }
             });

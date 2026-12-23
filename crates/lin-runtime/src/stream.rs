@@ -2497,7 +2497,7 @@ fn padded_len(size: usize) -> usize {
 /// Used by `lin_tar_header` — the stdlib wrapper's codegen calls `lin_map_get` directly on
 /// the return value (Phase 2: non-sealed objects are now backed by LinMap).
 unsafe fn make_meta_object_unboxed(meta: &TarEntryMeta) -> *mut u8 {
-    use crate::map::{lin_map_alloc, lin_map_set};
+    use crate::map::{lin_map_alloc, map_store};
     use crate::string::lin_string_release;
     use crate::tagged::{TAG_STR, TAG_INT64, TAG_BOOL, TaggedVal};
 
@@ -2509,7 +2509,7 @@ unsafe fn make_meta_object_unboxed(meta: &TarEntryMeta) -> *mut u8 {
     let mut tv: TaggedVal = std::mem::zeroed();
     tv.tag = TAG_STR;
     tv.payload = v as u64;
-    lin_map_set(map, k, &tv);
+    map_store(map, k, &tv);
     lin_string_release(k);
     lin_string_release(v);
 
@@ -2518,7 +2518,7 @@ unsafe fn make_meta_object_unboxed(meta: &TarEntryMeta) -> *mut u8 {
     let mut tv: TaggedVal = std::mem::zeroed();
     tv.tag = TAG_INT64;
     tv.payload = meta.size as u64;
-    lin_map_set(map, k, &tv);
+    map_store(map, k, &tv);
     lin_string_release(k);
 
     // typeflag
@@ -2529,7 +2529,7 @@ unsafe fn make_meta_object_unboxed(meta: &TarEntryMeta) -> *mut u8 {
     let mut tv: TaggedVal = std::mem::zeroed();
     tv.tag = TAG_STR;
     tv.payload = v as u64;
-    lin_map_set(map, k, &tv);
+    map_store(map, k, &tv);
     lin_string_release(k);
     lin_string_release(v);
 
@@ -2539,14 +2539,14 @@ unsafe fn make_meta_object_unboxed(meta: &TarEntryMeta) -> *mut u8 {
     let mut tv: TaggedVal = std::mem::zeroed();
     tv.tag = TAG_BOOL;
     tv.payload = is_dir as u64;
-    lin_map_set(map, k, &tv);
+    map_store(map, k, &tv);
     lin_string_release(k);
 
     map as *mut u8
 }
 
 unsafe fn make_meta_object(meta: &TarEntryMeta) -> *mut u8 {
-    use crate::map::{lin_map_alloc, lin_map_set};
+    use crate::map::{lin_map_alloc, map_store};
     use crate::string::lin_string_release;
     use crate::tagged::{alloc_tagged, TAG_MAP, TAG_STR, TAG_INT64, TAG_BOOL, TaggedVal};
 
@@ -2558,7 +2558,7 @@ unsafe fn make_meta_object(meta: &TarEntryMeta) -> *mut u8 {
     let mut tv: TaggedVal = std::mem::zeroed();
     tv.tag = TAG_STR;
     tv.payload = v as u64;
-    lin_map_set(map, k, &tv);
+    map_store(map, k, &tv);
     lin_string_release(k);
     lin_string_release(v);
 
@@ -2567,7 +2567,7 @@ unsafe fn make_meta_object(meta: &TarEntryMeta) -> *mut u8 {
     let mut tv: TaggedVal = std::mem::zeroed();
     tv.tag = TAG_INT64;
     tv.payload = meta.size as u64;
-    lin_map_set(map, k, &tv);
+    map_store(map, k, &tv);
     lin_string_release(k);
 
     // typeflag (the raw single byte as a 1-char String; '0'/'\0' = file, '5' = directory)
@@ -2578,7 +2578,7 @@ unsafe fn make_meta_object(meta: &TarEntryMeta) -> *mut u8 {
     let mut tv: TaggedVal = std::mem::zeroed();
     tv.tag = TAG_STR;
     tv.payload = v as u64;
-    lin_map_set(map, k, &tv);
+    map_store(map, k, &tv);
     lin_string_release(k);
     lin_string_release(v);
 
@@ -2588,7 +2588,7 @@ unsafe fn make_meta_object(meta: &TarEntryMeta) -> *mut u8 {
     let mut tv: TaggedVal = std::mem::zeroed();
     tv.tag = TAG_BOOL;
     tv.payload = is_dir as u64;
-    lin_map_set(map, k, &tv);
+    map_store(map, k, &tv);
     lin_string_release(k);
 
     alloc_tagged(TAG_MAP, map as u64)
@@ -2796,7 +2796,7 @@ impl FilesSource {
 }
 impl StreamSource for FilesSource {
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
-        use crate::map::{lin_map_alloc, lin_map_set};
+        use crate::map::{lin_map_alloc, map_store};
         use crate::string::lin_string_release;
         use crate::tagged::{alloc_tagged, TAG_MAP, TAG_STR, TAG_INT64, TAG_BOOL, TAG_ARRAY, TaggedVal};
 
@@ -2826,7 +2826,7 @@ impl StreamSource for FilesSource {
         let mut tv: TaggedVal = std::mem::zeroed();
         tv.tag = TAG_STR;
         tv.payload = v as u64;
-        lin_map_set(map, k, &tv);
+        map_store(map, k, &tv);
         lin_string_release(k);
         lin_string_release(v);
 
@@ -2836,7 +2836,7 @@ impl StreamSource for FilesSource {
         let mut tv: TaggedVal = std::mem::zeroed();
         tv.tag = TAG_ARRAY;
         tv.payload = crate::tagged::lin_unbox_ptr(data_box) as u64;
-        lin_map_set(map, k, &tv);
+        map_store(map, k, &tv);
         lin_string_release(k);
         crate::tagged::lin_tagged_release(data_box); // map now owns its own ref to the array
 
@@ -2844,7 +2844,7 @@ impl StreamSource for FilesSource {
         let mut tv: TaggedVal = std::mem::zeroed();
         tv.tag = TAG_INT64;
         tv.payload = meta.size as u64;
-        lin_map_set(map, k, &tv);
+        map_store(map, k, &tv);
         lin_string_release(k);
 
         let tf = if meta.typeflag == 0 { '0' } else { meta.typeflag as char };
@@ -2854,7 +2854,7 @@ impl StreamSource for FilesSource {
         let mut tv: TaggedVal = std::mem::zeroed();
         tv.tag = TAG_STR;
         tv.payload = v as u64;
-        lin_map_set(map, k, &tv);
+        map_store(map, k, &tv);
         lin_string_release(k);
         lin_string_release(v);
 
@@ -2863,7 +2863,7 @@ impl StreamSource for FilesSource {
         let mut tv: TaggedVal = std::mem::zeroed();
         tv.tag = TAG_BOOL;
         tv.payload = is_dir as u64;
-        lin_map_set(map, k, &tv);
+        map_store(map, k, &tv);
         lin_string_release(k);
 
         TaggedOutcome::Item(alloc_tagged(TAG_MAP, map as u64))
@@ -3599,7 +3599,7 @@ unsafe impl Send for CsvRecordsSource {}
 /// fresh insert, so we do NOT release keys here. Values are interned via `intern_csv_field_bytes`
 /// so equal byte sequences share ONE immortal LinString (pointer-identity key compare in map gets).
 unsafe fn record_to_object_cached(keys: &[*mut crate::string::LinString], row: &[Vec<u8>]) -> *mut u8 {
-    use crate::map::{lin_map_alloc, lin_map_set};
+    use crate::map::{lin_map_alloc, map_store};
     use crate::string::{intern_csv_field_in, with_csv_intern_table};
     use crate::tagged::{alloc_tagged, TAG_MAP, TAG_STR, TaggedVal};
     let map = lin_map_alloc(keys.len().max(1) as u32, 0);
@@ -3615,7 +3615,7 @@ unsafe fn record_to_object_cached(keys: &[*mut crate::string::LinString], row: &
             let mut tv: TaggedVal = std::mem::zeroed();
             tv.tag = TAG_STR;
             tv.payload = v as u64;
-            lin_map_set(map, k, &tv); // map retains key + value
+            map_store(map, k, &tv); // map retains key + value
             crate::string::lin_string_release(v); // no-op for immortal; safe for non-immortal
             // key NOT released here — source's persistent ref outlives all rows
         }
@@ -3626,7 +3626,7 @@ unsafe fn record_to_object_cached(keys: &[*mut crate::string::LinString], row: &
 /// Build a projected `{ String: String }` LinMap from `(row_index, interned_key)` pairs.
 /// Only the selected columns are materialized; others are never allocated.
 unsafe fn record_to_object_projected(proj: &[(usize, *mut crate::string::LinString)], row: &[Vec<u8>]) -> *mut u8 {
-    use crate::map::{lin_map_alloc_str_values, lin_map_set};
+    use crate::map::{lin_map_alloc_str_values, map_store};
     use crate::string::{intern_csv_field_in, with_csv_intern_table};
     use crate::tagged::{alloc_tagged, TAG_MAP, TAG_STR, TaggedVal};
     let map = lin_map_alloc_str_values(proj.len().max(1) as u32);
@@ -3640,7 +3640,7 @@ unsafe fn record_to_object_projected(proj: &[(usize, *mut crate::string::LinStri
             let mut tv: TaggedVal = std::mem::zeroed();
             tv.tag = TAG_STR;
             tv.payload = v as u64;
-            lin_map_set(map, k, &tv);
+            map_store(map, k, &tv);
             crate::string::lin_string_release(v); // no-op for immortal; safe for non-immortal
             // key NOT released here — source's persistent ref outlives all rows
         }

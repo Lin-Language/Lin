@@ -2072,7 +2072,7 @@ mod named_desc_tests {
         for (name, v) in [("x", xv), ("y", yv)] {
             let key = crate::string::lin_string_from_bytes(name.as_ptr(), name.len() as u32);
             let tv = TaggedVal { tag: TAG_INT32, _pad: [0; 7], payload: v as i64 as u64 };
-            crate::map::lin_map_set(map, key, &tv);
+            crate::map::map_store(map, key, &tv);
             crate::string::lin_string_release(key);
         }
         map
@@ -2174,7 +2174,7 @@ mod named_desc_tests {
             for (name, val) in [("a", 3.0f64), ("b", 4.5f64)] {
                 let key = crate::string::lin_string_from_bytes(name.as_ptr(), name.len() as u32);
                 let tv = TaggedVal { tag: TAG_FLOAT64, _pad: [0; 7], payload: val.to_bits() };
-                crate::map::lin_map_set(src_map, key, &tv);
+                crate::map::map_store(src_map, key, &tv);
                 crate::string::lin_string_release(key);
             }
             let heap_desc = build_heap_desc_from_named_desc(named.as_ptr());
@@ -2218,11 +2218,11 @@ mod named_desc_tests {
             let map = crate::map::lin_map_alloc(2, crate::map::KEY_KIND_STRING);
             let kname = crate::string::lin_string_from_bytes(b"name".as_ptr(), 4);
             let tv_name = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: s as u64 };
-            crate::map::lin_map_set(map, kname, &tv_name); // retains: s rc -> 2
+            crate::map::map_store(map, kname, &tv_name); // retains: s rc -> 2
             crate::string::lin_string_release(kname);
             let kn = crate::string::lin_string_from_bytes(b"n".as_ptr(), 1);
             let tv_n = TaggedVal { tag: TAG_INT32, _pad: [0; 7], payload: 42u64 };
-            crate::map::lin_map_set(map, kn, &tv_n);
+            crate::map::map_store(map, kn, &tv_n);
             crate::string::lin_string_release(kn);
             crate::string::lin_string_release(s); // drop our construction ref: map is sole owner (rc 1)
             assert_eq!((*s).refcount, 1);

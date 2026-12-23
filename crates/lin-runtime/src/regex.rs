@@ -17,7 +17,7 @@
 
 use crate::array::{lin_array_alloc, lin_array_push_tagged};
 use crate::fs::{make_error_tagged, make_string, resolve_lin_str};
-use crate::map::{lin_map_alloc, lin_map_set};
+use crate::map::{lin_map_alloc, map_store};
 use crate::string::{lin_string_release, LinString};
 use crate::tagged::{alloc_tagged, TaggedVal, TAG_ARRAY, TAG_INT32, TAG_MAP, TAG_NULL, TAG_STR};
 
@@ -110,7 +110,7 @@ unsafe fn match_fields(s: &str, re: &Regex, caps: &regex::Captures) -> Vec<(&'st
         if let Some(g) = caps.name(name) {
             let k = make_string(name);
             let tv = tagged_str(g.as_str());
-            lin_map_set(named, k, &tv);
+            map_store(named, k, &tv);
             lin_string_release(k);
             lin_string_release(tv.payload as *mut LinString);
         }
