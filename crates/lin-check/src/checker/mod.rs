@@ -14,6 +14,7 @@ mod expr;
 mod function;
 mod helpers;
 mod join_narrow;
+mod is_proof;
 mod json_float;
 pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval_bind};
 mod intrinsics;
@@ -61,6 +62,8 @@ pub struct Checker {
     /// Set while checking an object/array literal against the dynamic top type (`AnyVal`): such a
     /// literal is wire-shaped data, so it stays a string-keyed map (decision 2 packs typed records only).
     pub(crate) dynamic_literal: bool,
+    /// Set while checking a `has` pattern, which narrows nothing and so claims nothing (is_proof.rs).
+    in_has_pattern: bool,
     intrinsic_slots: std::collections::HashMap<usize, String>,
     /// Set of slots that were forward-declared and should reuse their slot on binding.
     forward_declared: std::collections::HashSet<usize>,
@@ -472,6 +475,7 @@ impl Checker {
             diagnostics: Vec::new(),
             current_function: None,
             in_tail_position: false,
+            in_has_pattern: false,
             dynamic_literal: false,
             intrinsic_slots: std::collections::HashMap::new(),
             forward_declared: std::collections::HashSet::new(),
