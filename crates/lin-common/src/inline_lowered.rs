@@ -55,8 +55,8 @@ pub const STD_ITER_STREAM_ONLY: &[&str] = &[
 pub const STD_ITER_OTHER_INLINE: &[&str] = &["range", "length"];
 
 /// `std/array` exports redirected to intrinsics for concrete receivers (`array_op_intrinsic_name`,
-/// `packed_array_combinator_intrinsic_name`).
-pub const STD_ARRAY_INLINE: &[&str] = &["length", "push"];
+/// `packed_array_combinator_intrinsic_name`), and `minBy`/`maxBy` (`lower_arg_by`).
+pub const STD_ARRAY_INLINE: &[&str] = &["length", "push", "minBy", "maxBy"];
 
 /// The lazy-stream intrinsic for a `std/iter` export, if it has one.
 pub fn std_iter_stream_intrinsic(export: &str) -> Option<&'static str> {

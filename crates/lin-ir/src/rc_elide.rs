@@ -939,18 +939,18 @@ struct CloneBoxElision {
 /// (no direct or transitive call to a function that assigns the variable, and no closure that assigns it
 /// can be run) leaves the read valid; any other callee may free the old value.
 ///
-/// Reachability follows direct calls (a `Named` call resolved to a function of this module too). A closure
-/// that assigns the variable can only be run through an indirect call, or by a callee that was handed it as
-/// an argument (a type that `can_hold_code`), and only exists when some `MakeClosure` / `MakeNamedClosure`
-/// targets a function that may write it. A slot this module never assigns may be an import's `export var`,
+/// Reachability follows direct calls (a `Named` call resolved to a function of this module too). When a function
+/// that may write the variable has callers this module does not show (`LinModule::callers_unseen`: a function
+/// value of it exists, or another module can call it), any indirect call may run it, and so may a call of another
+/// module's function, which may have been given the value earlier. A slot this module never assigns may be an import's `export var`,
 /// which any imported function can assign: every call is a write for it.
 #[derive(Default)]
 pub(crate) struct Writes {
     by_name: HashMap<String, FuncId>,
     /// per variable (slot, or [`Writes::CELL`]): the functions that may assign it, closed over callers
     may_write: HashMap<usize, HashSet<FuncId>>,
-    /// per variable: a closure that assigns it may be created, so an opaque call may run it
-    closure_writer: HashMap<usize, bool>,
+    /// per variable: a function that assigns it has callers this module does not show, so an opaque call may run it
+    outside_writer: HashMap<usize, bool>,
     /// the functions that may mutate or free heap memory a borrowed view could point into (a field or element store,
     /// a module-slot or cell write, a mutating or unaudited intrinsic, an opaque or unresolved call), closed over callers
     heap_mutators: HashSet<FuncId>,
@@ -1005,7 +1005,7 @@ impl Writes {
         let mut direct: HashMap<usize, HashSet<FuncId>> = HashMap::new();
         let mut callers: HashMap<FuncId, Vec<FuncId>> = HashMap::new();
         let mut opaque: HashSet<FuncId> = HashSet::new();
-        let mut closure_targets: HashSet<FuncId> = HashSet::new();
+        let callers_unseen = module.callers_unseen();
         let mut heap_seed: HashSet<FuncId> = HashSet::new();
         for f in &module.functions {
             for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
@@ -1033,7 +1033,8 @@ impl Writes {
                         let code_arg = args.iter().any(|a| f.temp_types.get(a).is_some_and(crate::rc_insert::can_hold_code));
                         match resolve(callee) {
                             Some(g) => callers.entry(g).or_default().push(f.id),
-                            None if matches!(callee, CallTarget::Indirect(_)) || code_arg => {
+                            // another module's function may run a function value it was given earlier
+                            None if code_arg || !matches!(callee, CallTarget::Named(n) if n.starts_with("lin_") || imported_pure.contains(n.as_str())) => {
                                 opaque.insert(f.id);
                             }
                             None => {}
@@ -1041,14 +1042,6 @@ impl Writes {
                     }
                     Instruction::CallIntrinsic { args, .. } if args.iter().any(|a| f.temp_types.get(a).is_some_and(crate::rc_insert::can_hold_code)) => {
                         opaque.insert(f.id);
-                    }
-                    Instruction::MakeClosure { func, .. } => {
-                        closure_targets.insert(*func);
-                    }
-                    Instruction::MakeNamedClosure { sym, .. } => {
-                        if let Some(g) = by_name.get(sym) {
-                            closure_targets.insert(*g);
-                        }
                     }
                     _ => {}
                 }
@@ -1068,16 +1061,16 @@ impl Writes {
         };
         let heap_mutators = close(heap_seed);
         let mut may_write = HashMap::new();
-        let mut closure_writer = HashMap::new();
+        let mut outside_writer = HashMap::new();
         for (key, seed) in direct {
             let set = close(seed);
-            let flag = set.iter().any(|g| closure_targets.contains(g));
-            // with a closure that assigns the variable around, any function that makes an opaque call may run it
+            let flag = set.iter().any(|g| callers_unseen.contains(g));
+            // a writer may be run from outside: so may any function that makes an opaque call
             let set = if flag { close(set.union(&opaque).copied().collect()) } else { set };
             may_write.insert(key, set);
-            closure_writer.insert(key, flag);
+            outside_writer.insert(key, flag);
         }
-        Writes { by_name, may_write, closure_writer, heap_mutators, known: module.functions.iter().map(|f| f.id).collect(), imported_pure, immutable: module.immutable.clone() }
+        Writes { by_name, may_write, outside_writer, heap_mutators, known: module.functions.iter().map(|f| f.id).collect(), imported_pure, immutable: module.immutable.clone() }
     }
 
     /// Can this call neither mutate nor free memory a borrowed view into a container points at? A call of a function of
@@ -1110,7 +1103,7 @@ impl Writes {
     /// May `instr` assign variable `key`, or run code that does? `types` are the temp types of its function.
     pub(crate) fn may_write(&self, types: &HashMap<Temp, Type>, instr: &Instruction, key: usize) -> bool {
         let local = self.may_write.contains_key(&key);
-        let flag = self.closure_writer.get(&key).copied().unwrap_or(false);
+        let flag = self.outside_writer.get(&key).copied().unwrap_or(false);
         let code_arg = |args: &[Temp]| args.iter().any(|a| types.get(a).is_some_and(crate::rc_insert::can_hold_code));
         match instr {
             Instruction::GlobalValSet { slot, .. } => *slot == key,
@@ -2225,7 +2218,7 @@ mod tests {
             global_fn_slots: std::collections::HashMap::new(),
             intrinsics: std::collections::HashMap::new(),
             default_descriptors: std::collections::HashMap::new(),
-            heap_facts: None, immutable: None,
+            heap_facts: None, immutable: None, imported: false,
         }
     }
 
@@ -3317,7 +3310,7 @@ mod tests {
         let kept = |reader: LinFunction, others: Vec<LinFunction>| {
             let mut functions = vec![reader];
             functions.extend(others);
-            let mut module = LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None };
+            let mut module = LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false };
             elide_rc(&mut module, &HashMap::new());
             count_clonebox(&module.functions[0], Temp(1))
         };
@@ -3355,7 +3348,7 @@ mod tests {
             maker.temp_types.insert(Temp(7), Type::Null);
             functions.push(maker);
         }
-        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None }
+        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false }
     }
 
     fn clone_read(callee: CallTarget, via_alias: bool) -> Vec<Instruction> {
@@ -3421,7 +3414,7 @@ mod tests {
             let mut writer = make_clonebox_fn(FuncId(1), vec![Instruction::GlobalValSet { slot: 3, value: Temp(5), ty: Type::Str, immutable: false }]);
             writer.temp_types.insert(Temp(5), Type::Str);
             let neutral = make_clonebox_fn(FuncId(2), vec![]);
-            let mut m = LinModule { functions: vec![reader, writer, neutral], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None };
+            let mut m = LinModule { functions: vec![reader, writer, neutral], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false };
             elide_rc(&mut m, &HashMap::new());
             let retains = m.functions[0].blocks[0].instructions.iter().filter(|i| matches!(i, Instruction::Retain { .. })).count();
             assert_eq!(retains, kept, "callee {callee:?}");

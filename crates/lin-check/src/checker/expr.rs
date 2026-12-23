@@ -717,11 +717,13 @@ impl Checker {
         }
     }
 
-    /// Whether `t` is a list of records, or a union with one as a member.
-    fn holds_record_list_member(t: &Type) -> bool {
+    /// Whether `t` is a list or map with a declared element type, or a union with one as a member.
+    fn holds_container_member(t: &Type) -> bool {
         match t {
-            Type::Array(e) => matches!(**e, Type::Object { .. } | Type::Named(_)),
-            Type::Union(ms) => ms.iter().any(Self::holds_record_list_member),
+            Type::Array(e) => !e.is_any_val(),
+            Type::Map { value, .. } => !value.is_any_val(),
+            Type::FixedArray(_) => true,
+            Type::Union(ms) => ms.iter().any(Self::holds_container_member),
             _ => false,
         }
     }
@@ -743,8 +745,8 @@ impl Checker {
             || (!generic_proof
                 && self.types_compatible(&info.ty, target)
                 && !crate::compat::holds_unconverted_list(target, Some(&self.env))
-                // A list of records converts to a copy, also where the list is one member of a union.
-                && !Self::holds_record_list_member(target))
+                // A list or map may convert to a copy, also where it is one member of a union.
+                && !Self::holds_container_member(target))
         {
             return None;
         }
@@ -1950,6 +1952,10 @@ impl Checker {
             }
             diag
         })?;
+        let ty = match ty {
+            Type::Function { .. } => self.resolve_inferred_params(ty),
+            _ => ty,
+        };
         let (var_scope_depth, info) = self.env.lookup_with_depth(name).unwrap();
         let slot = info.slot;
         // `lin_*` intrinsics are compiler-internal and must only be referenced from the trusted
@@ -3780,7 +3786,7 @@ impl Checker {
         self.plain_sum_field_reads = prev_plain_sum_reads;
         self.in_tail_position = outer_tail;
         let typed_left = typed_left?;
-        let left_ty = typed_left.ty();
+        let left_ty = self.coalesced_operand_type(&typed_left);
 
         // The left type must be able to be Null. `AnyVal` is dynamically nullable; a bare `Null` is
         // allowed (then the value is always null and the result is just `right`'s type); a union is
@@ -4673,7 +4679,9 @@ impl Checker {
                 //       sealed record(-array) — so the producer adopts the sealed element type and
                 //       builds the same packed/sealed representation the consumer reads back at
                 //       (Path-9C seal-propagation symmetry — see `expected_field_needs_directing`).
-                if !*sealed && !expected_fields.values().any(|t| expected_field_needs_directing(t)) {
+                if !*sealed
+                    && !expected_fields.values().any(|t| expected_field_needs_directing(t) || self.mentions_shape_var(t))
+                {
                     return Ok(None);
                 }
                 // OMISSION GUARD (§5.9.1 soundness): the directed path only checks the fields the
@@ -5180,7 +5188,8 @@ impl Checker {
         // below can confirm the parent record is sealable. Without this, a `Null` literal
         // for a `Tree|Null` field produces `field_ty = Null` → `all_fields_sealed = false`
         // → the parent record is not sealed, triggering an unnecessary map allocation.
-        let use_want = self.types_compatible(&typed_val.ty(), want)
+        let use_want = !self.mentions_shape_var(want)
+            && self.types_compatible(&typed_val.ty(), want)
             && (Type::sum_type_eligible(want)
                 // Stage 7 / D2: a TAGGED slot (`Int32 | Null`, `AnyVal`, a function, ...) is a
                 // 16-byte `TaggedVal` in the expected layout, so the literal records the

@@ -115,6 +115,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.store(idx_slot, next);
         self.builder.unconditional_branch(head);
         self.builder.position_at_end(done);
+        self.inherit_read_only(src_raw, out);
         out
     }
 

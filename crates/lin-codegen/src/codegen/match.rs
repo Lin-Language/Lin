@@ -461,6 +461,10 @@ impl<'ctx> Codegen<'ctx> {
     ///     then box to a union/AnyVal `TaggedVal` if the target is union/AnyVal.
     /// All other coercions (numeric, sealed-record, array, boxed sources) delegate to the existing
     /// type-driven `compile_ir_coerce`.
+    fn union_to_map_fn(&self) -> &'static str {
+        if self.marks_record_copies { "lin_to_map_view" } else { "lin_to_map" }
+    }
+
     pub(crate) fn compile_ir_coerce_with_repr(
         &mut self,
         val: BasicValueEnum<'ctx>,
@@ -1499,7 +1503,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.unconditional_branch(merge_bb);
                 let map_end = self.builder.get_insert_block().unwrap();
                 self.builder.position_at_end(other_bb);
-                let to_map = self.get_or_declare_fn("lin_to_map", ptr_ty.fn_type(&[ptr_ty.into()], false));
+                let to_map = self.get_or_declare_fn(self.union_to_map_fn(), ptr_ty.fn_type(&[ptr_ty.into()], false));
                 let materialised = self.builder.call(to_map, &[val.into()], "map_narrow_to_map")
                     .try_as_basic_value().unwrap_basic();
                 self.builder.unconditional_branch(merge_bb);
@@ -1523,7 +1527,8 @@ impl<'ctx> Codegen<'ctx> {
             } else {
                 self.box_value(val, from_ty)
             };
-            let f = self.get_or_declare_fn("lin_to_map", ptr_ty.fn_type(&[ptr_ty.into()], false));
+            let name = if Self::is_union_type(from_ty) { self.union_to_map_fn() } else { "lin_to_map" };
+            let f = self.get_or_declare_fn(name, ptr_ty.fn_type(&[ptr_ty.into()], false));
             let m = self.builder.call(f, &[boxed.into()], "to_map").try_as_basic_value().unwrap_basic();
             // If we boxed a concrete source just to read its tag, free that transient box shell
             // (its inner was not consumed by lin_to_map — the map took its own retains).

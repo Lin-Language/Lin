@@ -93,6 +93,8 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         ObjectGet => IntrinsicConv::new(vec![Borrow, Borrow], Borrow),
         // lin_sumnode_box_retained(node): retains the node, returns a fresh box.
         BoxSum => IntrinsicConv::new(vec![Borrow], Own),
+        // lin_sealed_return(record): copies a stack record or retains the record.
+        ReturnRecord => IntrinsicConv::new(vec![Borrow], Own),
         // lin_object_has(obj, key) -> bool: read-only membership test. CONFIDENT.
         ObjectHas => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // lin_object_eq(a, b) -> i8: deep structural equality, reads both. ret is a scalar bool
@@ -167,6 +169,8 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         ListCopy => IntrinsicConv::new(vec![Borrow, Own, Own], Own),
         ListReversed => IntrinsicConv::new(vec![Borrow], Own),
         ListJoined { .. } => IntrinsicConv::new(vec![Borrow, Own, Own, Borrow, Own, Own], Own),
+        // The view holds its own reference to the source.
+        ListView { .. } => IntrinsicConv::new(vec![Borrow, Own, Own], Own),
         // lin_object_set(obj, key, val): obj mutated in place (Inout); key + val transferred into
         // the entry (Own — the runtime retains/stores them). CONFIDENT.
         ObjectSet | ObjectSetDyn => IntrinsicConv::new(vec![Inout, Own, Own], Own),
@@ -393,7 +397,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // success or a fresh Error — unconditionally a fresh +1 union (Own). The IR `args` is `[value]`
         // only (the schema descriptor is a codegen-built static global, NOT an IR arg). CONFIDENT
         // (lower.rs:5844 lower_from_json, decode.rs:289).
-        FromJson { .. } => IntrinsicConv::new(vec![Borrow], Own),
+        FromJson { .. } | Narrow { .. } => IntrinsicConv::new(vec![Borrow], Own),
 
         // SealedDesc → the address of a static descriptor global, carried as an Int64 scalar (no
         // args, nothing to own or release). CONFIDENT (codegen `Intrinsic::SealedDesc`).
@@ -1321,6 +1325,7 @@ mod tests {
             target: Box::new(Type::Null),
             named_defs: Vec::new(),
             view: false,
+            tested: false,
             from_file: false,
         })
         .unwrap();

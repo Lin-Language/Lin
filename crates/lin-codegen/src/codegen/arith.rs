@@ -233,6 +233,71 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value().into_int_value()
     }
 
+    /// The types [`Self::emit_tagged_eq_value`] compares with a union.
+    fn compares_unboxed(ty: &Type) -> bool {
+        ty.is_string_ish() || ty.is_numeric() || matches!(ty, Type::Bool)
+    }
+
+    /// `lin_tagged_eq(boxed, box(value))` without allocating the box. The same kind of value is
+    /// compared in the caller. A number of another kind may still be equal, so numbers go on to the
+    /// runtime with a box on the stack; nothing else equals a string or a `Boolean`.
+    fn emit_tagged_eq_value(
+        &mut self,
+        boxed: inkwell::values::PointerValue<'ctx>,
+        value: BasicValueEnum<'ctx>,
+        ty: &Type,
+    ) -> inkwell::values::IntValue<'ctx> {
+        use inkwell::IntPredicate::EQ;
+        let ctx = self.context;
+        let (bool_ty, i8_ty, i64_ty) = (ctx.bool_type(), ctx.i8_type(), ctx.i64_type());
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let [same_bb, other_bb, done_bb] = ["teqv_same", "teqv_other", "teqv_done"].map(|n| ctx.append_basic_block(llvm_fn, n));
+        let safe = self.tagged_or_null_box(boxed);
+        let tag = self.builder.load(i8_ty, safe, "teqv_tag").into_int_value();
+        // A float is left to the runtime whole.
+        let tag_matches = if ty.is_float() {
+            bool_ty.const_zero()
+        } else {
+            self.builder.int_compare(EQ, tag, i8_ty.const_int(Self::type_tag(ty) as u64, false), "teqv_kind")
+        };
+        self.builder.conditional_branch(tag_matches, same_bb, other_bb);
+
+        self.builder.position_at_end(same_bb);
+        let payload_ptr = unsafe { self.builder.gep(i8_ty, safe, &[i64_ty.const_int(8, false)], "teqv_payp") };
+        let same = if ty.is_float() {
+            bool_ty.const_zero()
+        } else if ty.is_string_ish() {
+            let ptr_t = ctx.ptr_type(AddressSpace::default());
+            let held = self.builder.load(ptr_t, payload_ptr, "teqv_str").into_pointer_value();
+            self.emit_string_eq(held, value.into_pointer_value())
+        } else {
+            let held = self.builder.load(i64_ty, payload_ptr, "teqv_int").into_int_value();
+            let wanted = self.tagged_payload_i64(&value, ty);
+            self.builder.int_compare(EQ, held, wanted, "teqv_eq")
+        };
+        let same_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(done_bb);
+
+        self.builder.position_at_end(other_bb);
+        let other = if ty.is_numeric() {
+            let ptr_t = ctx.ptr_type(AddressSpace::default());
+            let view = self.build_tagged_val_alloca(&value, ty);
+            let eq_fn = self.get_or_declare_fn("lin_tagged_eq", i8_ty.fn_type(&[ptr_t.into(), ptr_t.into()], false));
+            let eq = self.builder.call(eq_fn, &[boxed.into(), view.into()], "teqv_call")
+                .try_as_basic_value().unwrap_basic().into_int_value();
+            self.builder.int_truncate(eq, bool_ty, "teqv_other_b")
+        } else {
+            bool_ty.const_zero()
+        };
+        let other_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(done_bb);
+
+        self.builder.position_at_end(done_bb);
+        let phi = self.builder.phi(bool_ty, "teqv_res");
+        phi.add_incoming(&[(&same, same_end), (&other, other_end)]);
+        phi.as_basic_value().into_int_value()
+    }
+
     /// `lin_string_eq(a, b)`, answering here when the pointers are the same or the lengths or last
     /// bytes differ. Either side may be null.
     fn emit_string_eq(
@@ -969,6 +1034,20 @@ impl<'ctx> Codegen<'ctx> {
             && ((Self::is_union_type(lty) && lv.is_pointer_value())
                 || (Self::is_union_type(rty) && rv.is_pointer_value()))
         {
+            // A union against a scalar or a string is compared as that member, without boxing it.
+            if matches!(op, BinOp::Eq | BinOp::NotEq) {
+                let pair = if Self::is_union_type(lty) && lv.is_pointer_value() && Self::compares_unboxed(rty) {
+                    Some((lv.into_pointer_value(), rv, rty))
+                } else if Self::is_union_type(rty) && rv.is_pointer_value() && Self::compares_unboxed(lty) {
+                    Some((rv.into_pointer_value(), lv, lty))
+                } else {
+                    None
+                };
+                if let Some((boxed, value, value_ty)) = pair {
+                    let eq = self.emit_tagged_eq_value(boxed, value, value_ty);
+                    return if matches!(op, BinOp::NotEq) { self.builder.not(eq, "ir_tne").into() } else { eq.into() };
+                }
+            }
             let lv_tagged = box_lhs(self, lv);
             let rv_tagged = box_rhs(self, rv);
             // box_lhs/box_rhs FRESHLY allocate a 16-byte TaggedVal shell only when the static

@@ -69,6 +69,8 @@ static HEAP_DESC_MEMO: Mutex<Option<HashMap<usize, (Vec<u8>, usize)>>> = Mutex::
 /// global emitted by `Codegen::sealed_named_descriptor`; storing its pointer in the header makes
 /// it recoverable from any sealed struct pointer without a side table.
 pub const SEALED_HEADER: usize = 24;
+/// The refcount codegen gives a record on the stack: immortal, so retain and release leave it alone.
+const STACK_RECORD_RC: u32 = crate::string::IMMORTAL_RC + 1;
 
 /// The allocation of a record whose size word is `size`.
 #[inline]
@@ -252,6 +254,24 @@ pub extern "C" fn lin_sealed_alloc(size: usize, heap_desc: *const u8, named_desc
         *((ptr.add(16)) as *mut *const u8) = named_desc; // named_desc @ 16
         ptr
     }
+}
+
+/// The +1 a function hands back for a record it may have built on its own stack: a heap copy of a
+/// stack record (refcount [`STACK_RECORD_RC`]), otherwise the same record, retained.
+///
+/// # Safety
+/// `ptr` is a sealed record whose fields are all scalars.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sealed_return(ptr: *mut u8) -> *mut u8 {
+    if *(ptr as *const u32) != STACK_RECORD_RC {
+        crate::memory::lin_rc_retain(ptr as *mut u32);
+        return ptr;
+    }
+    let size = *(ptr as *const u32).add(1) as usize;
+    let copy = lin_obj_alloc(size);
+    std::ptr::copy_nonoverlapping(ptr, copy, size);
+    *(copy as *mut u32) = 1;
+    copy
 }
 
 /// Raw UNINITIALISED, 8-aligned block for a sealed record or sum node: the caller initialises every
@@ -565,7 +585,7 @@ pub use lin_common::tags::{
 /// pad]`) so that every `nested_ptr` lands on an 8-byte boundary — macOS ld64 rejects misaligned
 /// pointer relocations. Hence the returned next-offset is rounded UP to the next multiple of 8.
 #[inline]
-unsafe fn read_named_field(base: *const u8, cur: usize) -> (u32, u32, *const u8, &'static str, usize) {
+pub(crate) unsafe fn read_named_field(base: *const u8, cur: usize) -> (u32, u32, *const u8, &'static str, usize) {
     #[cfg(test)]
     ROWS_READ.with(|n| n.set(n.get() + 1));
     let offset = (base.add(cur) as *const u32).read_unaligned();

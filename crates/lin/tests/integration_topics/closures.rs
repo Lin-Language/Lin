@@ -5874,3 +5874,270 @@ fn test_specialised_imported_function_keeps_fault_location() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("lib.lin:2:") && err.contains("array index 3 out of bounds"), "{err}");
 }
+
+#[test]
+fn test_a_lambda_applied_where_it_is_written() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type R = { "k": Int32 }
+
+val log: String[] = []
+val v = (n: Int32): Int32 =>
+  push(log, "a${n}")
+  return n
+val diff = ((a, b) =>
+  push(log, "body")
+  return a - b
+)(v(5), v(3))
+print("${diff} ${toString(log)}")
+
+val rs: R[] = [{ "k": 1 }]
+val same = ((r) => r)(rs[0])
+same["k"] = 10
+print("${toString(rs)} ${((r) => r["k"])(rs[0])} ${((x) => x + 1)(2)}")
+
+val sign = (n: Int32): String =>
+  val word = ((m) =>
+    if m > 1 then return "big"
+    return "small"
+  )(n)
+  return "${word}!"
+print("${sign(0)} ${sign(5)}")
+
+val down = (n: Int32): Int32 => if n <= 0 then 0 else ((m) => down(m - 1))(n) + 1
+print(toString(down(5)))
+"#);
+    assert_eq!(
+        output,
+        [r#"2 ["a5", "a3", "body"]"#, r#"[{"k": 10}] 10 3"#, "small! big!", "5"]
+    );
+}
+
+/// Each argument is typed once, so nesting applied lambdas does not double the checking per level.
+#[test]
+fn test_applied_lambdas_nested_thirty_deep() {
+    let output = run(r#"import { print } from "std/io"
+print(((x29) => x29 + 1)(((x28) => x28 + 1)(((x27) => x27 + 1)(((x26) => x26 + 1)(((x25) => x25 + 1)(((x24) => x24 + 1)(((x23) => x23 + 1)(((x22) => x22 + 1)(((x21) => x21 + 1)(((x20) => x20 + 1)(((x19) => x19 + 1)(((x18) => x18 + 1)(((x17) => x17 + 1)(((x16) => x16 + 1)(((x15) => x15 + 1)(((x14) => x14 + 1)(((x13) => x13 + 1)(((x12) => x12 + 1)(((x11) => x11 + 1)(((x10) => x10 + 1)(((x9) => x9 + 1)(((x8) => x8 + 1)(((x7) => x7 + 1)(((x6) => x6 + 1)(((x5) => x5 + 1)(((x4) => x4 + 1)(((x3) => x3 + 1)(((x2) => x2 + 1)(((x1) => x1 + 1)(((x0) => x0 + 1)(1)))))))))))))))))))))))))))))))
+"#);
+    assert_eq!(output, ["31"]);
+}
+
+/// A partial application makes a function value of its callee with no `MakeClosure` to show for it. A
+/// `var` the callee writes must still be held while a call of that value can run.
+#[test]
+fn test_a_partial_application_that_writes_a_var_being_read_under_asan() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+import { maxBy, length } from "std/array"
+var zs: Int32[] = [33, 41, 44]
+var ys: Int32[] = [5]
+val cb = (n: Int32, x: Int32): Int32 =>
+  zs = [x, x]
+  ys = [x]
+  return x
+val apply = (f: (Int32) => Int32, v: Int32): Int32 => f(v)
+val p = cb(7,)
+val r2 = zs.map(p)
+val xs: String[] = ["w0"]
+val k = length(xs)
+print(toString(r2))
+print(toString(ys.map(p)))
+print(toString(apply(x => x + k, 1)))
+print(toString(xs.maxBy(x => length(x))))
+"#;
+    if let Some(out) = run_asan_case(program, true, true) {
+        assert_eq!(out, vec!["[33, 41, 44]", "[44]", "2", "w0"]);
+    }
+}
+
+/// The arguments a partial application leaves open are unknown to the bounds checker: a direct call
+/// that passes a non-negative index proves nothing about them.
+#[test]
+fn test_a_partial_application_keeps_the_bounds_check_on_its_open_argument() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val xs: Int32[] = [1, 2, 3, 4]
+val at = (n: Int32, i: Int32): Int32 =>
+  if i < 4 then
+    return xs[i]
+  return n
+val go = (below: Int32) =>
+  print(toString(at(0, 1)))
+  val p = at(0,)
+  print(toString(p(below)))
+go(0 - 100000000)
+"#;
+    let dir = std::env::temp_dir().join(format!("lin_partial_bounds_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("main.lin"), program).unwrap();
+    let bin = dir.join("m.out");
+    let built = lin_cmd().args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()]).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let out = Command::new(&bin).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("array index -100000000 out of bounds"), "{err}");
+}
+
+/// Builds the files of a program under ASan in a directory of their own and returns what `main.lin` prints.
+/// `None` when the ASan runtime has not been built.
+fn run_asan_files(files: &[(&str, &str)]) -> Option<Vec<String>> {
+    if leak_runtime::fresh_asan_runtime().is_none() {
+        eprintln!("skipped: ASan runtime not built (scripts/build-asan-runtime.sh)");
+        return None;
+    }
+    let dir = std::env::temp_dir().join(format!("lin_module_var_{}_{}", std::process::id(), TEST_COUNTER.fetch_add(1, Ordering::SeqCst)));
+    fs::create_dir_all(&dir).unwrap();
+    for (name, source) in files {
+        fs::write(dir.join(name), source).unwrap();
+    }
+    let bin = dir.join("m.out");
+    let built = lin_cmd()
+        .env("LIN_SANITIZE", "address")
+        .env("LIN_VERIFY_RC", "exact")
+        .env_remove("LIN_RUNTIME_LIB")
+        .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .current_dir(workspace_root())
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let out = Command::new(&bin).env("ASAN_OPTIONS", "detect_leaks=0").output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    Some(String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect())
+}
+
+/// Module state that is written by a callback while the module reads it.
+const STATEFUL_LIB: &str = r#"import { map } from "std/iter"
+var zs: Int32[] = [33, 41, 44]
+var names: String[] = ["a${1}", "b${2}"]
+var who = "name"
+var rec: { "n": Int32, "s": String } = { "n": 1, "s": "one" }
+var table: { String: String } = { "k": "v${1}" }
+var step: () => String = () => "first${1}"
+export val put = (x: Int32): Int32 =>
+  zs = [x, x]
+  return x
+export val each = (f: (Int32) => Int32): Int32[] => zs.map(f)
+export val rename = (s: String): String =>
+  names = ["${s}!"]
+  return s
+export val eachName = (f: (String) => String): String[] => names.map(f)
+export val setWho = (s: String): Null =>
+  who = "${s}${s}"
+  return null
+export val withWho = (f: () => Null): String =>
+  who = "heap${who}"
+  val w = who
+  f()
+  return "${w}!"
+export val setRec = (n: Int32): Null =>
+  rec = { "n": n, "s": "s${n}" }
+  return null
+export val readRec = (f: (Int32) => Null): String =>
+  rec = { "n": 2, "s": "two${2}" }
+  val s = rec["s"]
+  f(5)
+  f(6)
+  return "${s} ${rec["s"]}"
+export val setKey = (k: String): Null =>
+  table = { "k": "new${k}" }
+  return null
+export val withKey = (f: (String) => Null): String =>
+  val v = table["k"]
+  f("x")
+  return "${v} ${table["k"]}"
+export val setStep = (s: String): Null =>
+  step = () => "second${s}"
+  return null
+export val runStep = (f: (String) => Null): String =>
+  val old = step
+  f("y")
+  return "${old()} ${step()}"
+"#;
+
+#[test]
+fn test_an_imported_modules_var_is_held_while_a_callback_writes_it_under_asan() {
+    let main = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { put, each, rename, eachName, setWho, withWho, setRec, readRec, setKey, withKey, setStep, runStep } from "./lib"
+print(toString(each(x => put(x))))
+print(toString(each(put)))
+print(toString(eachName(rename)))
+print(withWho(() => setWho("longer string here")))
+print(readRec(setRec))
+print(readRec(n => setRec(n * 2)))
+print(withKey(setKey))
+print(runStep(s => setStep(s)))
+"#;
+    if let Some(out) = run_asan_files(&[("main.lin", main), ("lib.lin", STATEFUL_LIB)]) {
+        assert_eq!(
+            out,
+            vec!["[33, 41, 44]", "[44, 44]", r#"["a1", "b2"]"#, "heapname!", "two2 s6", "two2 s12", "v1 newx", "first1 secondy"]
+        );
+    }
+}
+
+/// The writer is made into a function value by a third module, by partial application of the importer, and
+/// stored by the library to be called later from a call that takes no function.
+#[test]
+fn test_a_module_var_written_through_a_third_module_or_a_stored_callback_under_asan() {
+    let lib = r#"import { map } from "std/iter"
+var zs: Int32[] = [33, 41, 44]
+export val put = (n: Int32, x: Int32): Int32 =>
+  zs = [x, x]
+  return x
+export val each = (f: (Int32) => Int32): Int32[] => zs.map(f)
+"#;
+    let mid = r#"import { put, each } from "./lib"
+export val viaMid = (): Int32[] =>
+  val p = put(0,)
+  return each(p)
+"#;
+    let store = r#"var held: ((Int32) => Int32)[] = []
+export val on = (f: (Int32) => Int32): Null =>
+  held = [f]
+  return null
+export val fire = (x: Int32): Int32 => held[0](x)
+"#;
+    let main = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+import { viaMid } from "./mid"
+import { on, fire } from "./store"
+var zs: Int32[] = [3, 4, 5]
+val keep = (x: Int32): Int32 =>
+  zs = [x, x]
+  return x
+print(toString(viaMid()))
+on(keep)
+print(toString(zs.map(fire)))
+print(toString(zs))
+"#;
+    if let Some(out) = run_asan_files(&[("main.lin", main), ("lib.lin", lib), ("mid.lin", mid), ("store.lin", store)]) {
+        assert_eq!(out, vec!["[33, 41, 44]", "[3, 4, 5]", "[5, 5]"]);
+    }
+}
+
+/// Module state is shared by every thread, so a thread may not reach the writer at all.
+#[test]
+fn test_a_thread_may_not_reach_an_imported_modules_var() {
+    let dir = std::env::temp_dir().join(format!("lin_module_var_thread_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lib.lin"), STATEFUL_LIB).unwrap();
+    let main = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+import { put, each } from "./lib"
+val t = async(() => each(x => put(x)))
+print(toString(await(t)))
+"#;
+    fs::write(dir.join("main.lin"), main).unwrap();
+    let built = lin_cmd().args(["build", dir.join("main.lin").to_str().unwrap(), "-o", dir.join("m.out").to_str().unwrap()]).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(!built.status.success());
+    let err = String::from_utf8_lossy(&built.stderr);
+    assert!(err.contains("which every thread shares"), "{err}");
+}

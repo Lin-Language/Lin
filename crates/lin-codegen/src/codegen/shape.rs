@@ -16,7 +16,7 @@ impl<'ctx> Codegen<'ctx> {
             return Some(global.as_pointer_value());
         }
         let members: &[Type] = match ty {
-            _ if Type::sum_type_eligible(ty) => return None,
+            _ if Type::sum_type_eligible(ty) => return Some(self.undescribed_shape(ty, false)),
             Type::Union(members) => members,
             single => std::slice::from_ref(single),
         };
@@ -56,9 +56,11 @@ impl<'ctx> Codegen<'ctx> {
                     lists += 1;
                     list = self.shape_of(element).unwrap_or(null);
                 }
+                // A tuple is stamped with its own identity in the place of an element shape.
                 Type::FixedArray(_) => {
-                    accepts |= bits::LIST;
-                    lists += 2;
+                    accepts |= bits::LIST | bits::UNDESCRIBED | bits::OPAQUE;
+                    lists += 1;
+                    list = self.undescribed_shape(member, true);
                 }
                 Type::Map { value, .. } => {
                     accepts |= bits::OBJECT;
@@ -70,11 +72,19 @@ impl<'ctx> Codegen<'ctx> {
                     records += 1;
                     if let Some(fields) = Self::sealed_fields(member).cloned() {
                         record = self.sealed_named_descriptor(&fields);
+                    } else if let Type::Object { fields, .. } = member {
+                        if fields.values().any(Self::holds_container) {
+                            accepts |= bits::UNDESCRIBED | bits::OPAQUE;
+                        }
                     }
                 }
                 Type::Function { .. } => accepts |= bits::FUNCTION,
-                _ => return None,
+                Type::TypeVar(_) => return None,
+                _ => return Some(self.undescribed_shape(ty, true)),
             }
+        }
+        if lists > 1 || maps > 1 || records > 1 {
+            accepts |= bits::UNDESCRIBED;
         }
         let i32_ty = self.context.i32_type();
         let value = self.context.const_struct(
@@ -84,6 +94,7 @@ impl<'ctx> Codegen<'ctx> {
                 (if lists == 1 { list } else { null }).into(),
                 (if maps == 1 { map } else { null }).into(),
                 (if records == 1 { record } else { null }).into(),
+                self.context.i64_type().const_int(Self::type_identity(ty), false).into(),
             ],
             false,
         );
@@ -94,18 +105,123 @@ impl<'ctx> Codegen<'ctx> {
         Some(global.as_pointer_value())
     }
 
+    /// A hash that two types share only when they hold the same values, or 0 when it cannot be told.
+    fn type_identity(ty: &Type) -> u64 {
+        use std::hash::{Hash, Hasher};
+        fn write(ty: &Type, seen: &mut Vec<String>, out: &mut String) -> bool {
+            let mut parts = |items: &[String], open: char, close: char| {
+                out.push(open);
+                out.push_str(&items.join(","));
+                out.push(close);
+            };
+            let each = |types: &mut dyn Iterator<Item = &Type>, seen: &mut Vec<String>| {
+                types
+                    .map(|t| {
+                        let mut s = String::new();
+                        write(t, seen, &mut s).then_some(s)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            };
+            match ty {
+                Type::TypeVar(_) => false,
+                Type::Array(element) => each(&mut std::iter::once(&**element), seen).map(|e| parts(&e, '[', ']')).is_some(),
+                Type::Map { key, value, .. } => each(&mut [&**key, &**value].into_iter(), seen).map(|e| parts(&e, '<', '>')).is_some(),
+                Type::FixedArray(members) => each(&mut members.iter(), seen).map(|e| parts(&e, '(', ')')).is_some(),
+                Type::Union(members) => each(&mut members.iter(), seen)
+                    .map(|mut e| {
+                        e.sort_unstable();
+                        parts(&e, '|', '|')
+                    })
+                    .is_some(),
+                Type::Object { fields, .. } => {
+                    let mut names: Vec<&String> = fields.keys().collect();
+                    names.sort_unstable();
+                    each(&mut names.iter().map(|n| &fields[*n]), seen)
+                        .map(|types| {
+                            let fields: Vec<String> = names.iter().zip(types).map(|(n, t)| format!("{n:?}:{t}")).collect();
+                            parts(&fields, '{', '}')
+                        })
+                        .is_some()
+                }
+                Type::Named(name) if seen.contains(name) => {
+                    out.push_str(name);
+                    true
+                }
+                Type::Named(name) => {
+                    let Some(fields) = Type::named_record_fields(name) else { return false };
+                    seen.push(name.clone());
+                    out.push_str(name);
+                    write(&Type::object_sealing(fields), seen, out)
+                }
+                leaf => {
+                    out.push_str(&format!("{leaf:?}"));
+                    true
+                }
+            }
+        }
+        let mut key = String::new();
+        if !write(ty, &mut Vec::new(), &mut key) {
+            return 0;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        hasher.finish().max(1)
+    }
+
+    /// The shape of a type no shape describes: it accepts anything and states only which type it is.
+    fn undescribed_shape(&mut self, ty: &Type, opaque: bool) -> inkwell::values::PointerValue<'ctx> {
+        let accepts = if opaque { bits::OPAQUE * 2 - 1 } else { bits::OPAQUE - 1 };
+        let id = Self::type_identity(ty);
+        let name = &format!("__shape_{}_{id:x}", if opaque { "opaque" } else { "choice" });
+        if let Some(global) = self.module.get_global(name) {
+            return global.as_pointer_value();
+        }
+        let i32_ty = self.context.i32_type();
+        let null = self.context.ptr_type(AddressSpace::default()).const_null();
+        let value = self.context.const_struct(
+            &[
+                i32_ty.const_int(u64::from(accepts), false).into(),
+                i32_ty.const_zero().into(),
+                null.into(),
+                null.into(),
+                null.into(),
+                self.context.i64_type().const_int(id, false).into(),
+            ],
+            false,
+        );
+        let global = self.module.add_global(value.get_type(), None, name);
+        global.set_initializer(&value);
+        global.set_constant(true);
+        global.set_alignment(8);
+        global.as_pointer_value()
+    }
+
     /// Whether [`Self::shape_of`] has a shape for `ty`.
     fn has_shape(ty: &Type) -> bool {
-        let known = |member: &Type| {
-            member.is_flat_scalar()
-                || matches!(member, Type::Bool | Type::Null | Type::Str | Type::StrLit(_) | Type::IntLit(_))
-                || matches!(member, Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } | Type::Object { .. } | Type::Function { .. })
-        };
-        !Type::sum_type_eligible(ty)
-            && match ty {
-                Type::Union(members) => members.iter().all(known),
-                single => known(single),
-            }
+        match ty {
+            Type::TypeVar(_) => false,
+            Type::Union(members) => members.iter().all(Self::has_shape),
+            _ => true,
+        }
+    }
+
+    /// Whether a value of type `ty` is, or holds in a field or position, a list or map.
+    fn holds_container(ty: &Type) -> bool {
+        match ty {
+            Type::Array(_) | Type::Map { .. } | Type::Named(_) => true,
+            Type::FixedArray(members) | Type::Union(members) => members.iter().any(Self::holds_container),
+            Type::Object { fields, .. } => fields.values().any(Self::holds_container),
+            _ => false,
+        }
+    }
+
+    /// Whether a value of type `ty` is or holds something that can be written in place.
+    fn holds_writable(ty: &Type) -> bool {
+        match ty {
+            Type::Object { .. } => true,
+            Type::FixedArray(members) | Type::Union(members) => members.iter().any(Self::holds_writable),
+            _ => Self::holds_container(ty),
+        }
     }
 
     /// Whether a value of type `ty` holds, as a list or a map, a container that needs to know the
@@ -120,9 +236,29 @@ impl<'ctx> Codegen<'ctx> {
                     && Self::has_shape(element)
             }
             Type::Map { value, .. } => Self::has_shape(value),
+            // A tuple is stamped with its identity, which records in it need too.
+            Type::FixedArray(members) => members.iter().any(Self::holds_writable),
             Type::Union(members) => !Type::sum_type_eligible(ty) && members.iter().any(Self::takes_a_shape),
             _ => false,
         }
+    }
+
+    /// `boxed` with any container declared wider than `ty` allows replaced by a read-only copy, as
+    /// an owned box, or `None` when a value of `ty` holds no container that can be.
+    pub(crate) fn emit_view_narrow(
+        &mut self,
+        boxed: BasicValueEnum<'ctx>,
+        ty: &Type,
+    ) -> Option<inkwell::values::PointerValue<'ctx>> {
+        let tuple_of_writable = matches!(ty, Type::FixedArray(members) if members.iter().any(Self::holds_writable));
+        if !boxed.is_pointer_value() || !(Self::holds_container(ty) || tuple_of_writable) {
+            return None;
+        }
+        let shape = self.shape_of(ty)?;
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let narrow = self.get_or_declare_fn("lin_view_narrow", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let out = self.builder.call(narrow, &[boxed.into(), shape.into()], "view_narrow");
+        Some(out.try_as_basic_value().unwrap_basic().into_pointer_value())
     }
 
     /// Stamp the shape of `ty` on the boxed value `boxed`, a `ty` crossing between typed code and a

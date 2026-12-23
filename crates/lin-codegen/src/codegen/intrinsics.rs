@@ -704,6 +704,20 @@ impl<'ctx> Codegen<'ctx> {
                 let f = self.get_or_declare_fn("lin_list_joined", ptr_ty.fn_type(&params, false));
                 self.builder.call(f, &call, "list_joined").try_as_basic_value().unwrap_basic()
             }
+            Intrinsic::ListView { range } => {
+                let i8_ty = self.context.i8_type();
+                let i64_ty = self.context.i64_type();
+                // `lin_runtime::array::ListView`: the 64-byte list header and its source.
+                let header = self.entry_alloca(i64_ty.array_type(9), "list_view_header");
+                let mut call: Vec<inkwell::values::BasicMetadataValueEnum> =
+                    vec![header.into(), args[0].into(), i8_ty.const_int(*range as u64, false).into()];
+                for bound in &args[1..] {
+                    call.push(self.builder.int_s_extend(bound.into_int_value(), i64_ty, "view_bound").into());
+                }
+                let params = [ptr_ty.into(), ptr_ty.into(), i8_ty.into(), i64_ty.into(), i64_ty.into()];
+                let f = self.get_or_declare_fn("lin_list_view", ptr_ty.fn_type(&params, false));
+                self.builder.call(f, &call, "list_view").try_as_basic_value().unwrap_basic()
+            }
             Intrinsic::ListCopy | Intrinsic::ListReversed => {
                 let list_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
                 let list = if Self::is_union_type(&list_ty) {
@@ -1056,6 +1070,11 @@ impl<'ctx> Codegen<'ctx> {
             // which seals the graph in place; we then return the ORIGINAL value `v` unchanged.
             // For a boxed/union value we freeze it in place and return a CLONE of the box (a box is
             // not refcounted, so returning the same one would give two owners of one shell; #281).
+            Intrinsic::ReturnRecord => {
+                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                let f = self.get_or_declare_fn("lin_sealed_return", ptr_ty.fn_type(&[ptr_ty.into()], false));
+                self.builder.call(f, &[args[0].into()], "ret_record").try_as_basic_value().unwrap_basic()
+            }
             Intrinsic::Freeze => {
                 let v = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let v_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
@@ -1876,7 +1895,7 @@ impl<'ctx> Codegen<'ctx> {
             // descriptor as a static i8 global, then call the generic runtime walker. `args[0]`
             // is the (already boxed-to-AnyVal) input value. The result is owned by the caller
             // (the input retained on success, or a fresh Error).
-            Intrinsic::FromJson { target, named_defs, view, from_file } => {
+            Intrinsic::FromJson { target, named_defs, view, tested, from_file } => {
                 let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let desc_ptr = self.emit_from_json_descriptor(target, named_defs);
                 let layout = if *view { None } else { self.typed_layout(target, named_defs) };
@@ -1901,26 +1920,47 @@ impl<'ctx> Codegen<'ctx> {
                         .try_as_basic_value()
                         .unwrap_basic();
                 }
-                if *view && (Self::holds_record_list(target, named_defs) || Self::holds_union_container(target, named_defs)) {
+                // Containers declared wider than a tested `target` are swapped for copies first.
+                let narrowed = if *tested { self.emit_view_narrow(value, target) } else { None };
+                let value = match narrowed {
+                    Some(narrowed) => {
+                        let unchanged = self.builder.build_is_null(narrowed, "narrow_same").unwrap();
+                        self.builder.select(unchanged, value.into_pointer_value(), narrowed, "narrowed").into()
+                    }
+                    None => value,
+                };
+                if *view
+                    && (Self::holds_record_list(target, named_defs)
+                        || Self::holds_union_container(target, named_defs)
+                        || *tested && Self::holds_record_map(target, named_defs))
+                {
                     if let Some(layout) = self.typed_layout(target, named_defs) {
                         let view_fn = self.get_or_declare_fn(
-                            "lin_view_records",
+                            if *tested { "lin_view_records_tested" } else { "lin_view_records" },
                             ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
                         );
-                        return self.builder
+                        let viewed = self.builder
                             .call(view_fn, &[value.into(), layout.into()], "from_json")
                             .try_as_basic_value()
                             .unwrap_basic();
+                        if let Some(narrowed) = narrowed {
+                            self.builder.call(self.rt.tagged_release, &[narrowed.into()], "");
+                        }
+                        return viewed;
                     }
                 }
                 let from_json_fn = self.get_or_declare_fn(
                     if *view { "lin_view_as" } else { "lin_from_json" },
                     ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
                 );
-                self.builder
+                let result = self.builder
                     .call(from_json_fn, &[value.into(), desc_ptr.into()], "from_json")
                     .try_as_basic_value()
-                    .unwrap_basic()
+                    .unwrap_basic();
+                if let Some(narrowed) = narrowed {
+                    self.builder.call(self.rt.tagged_release, &[narrowed.into()], "");
+                }
+                result
             }
             Intrinsic::BoxSum => {
                 use lin_ir::repr::{Layout, Repr};
@@ -1933,6 +1973,16 @@ impl<'ctx> Codegen<'ctx> {
                 };
                 let boxer = self.get_or_declare_fn(boxer, ptr_ty.fn_type(&[ptr_ty.into()], false));
                 self.builder.call(boxer, &[args[0].into()], "box_sum").try_as_basic_value().unwrap_basic()
+            }
+            Intrinsic::Narrow { target, boxed } => {
+                let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
+                let name = if *boxed { "lin_view_narrow_boxed" } else { "lin_view_narrow_list" };
+                let shape = self.shape_of(target).unwrap_or_else(|| ptr_ty.const_null());
+                let narrow = self.get_or_declare_fn(name, ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                self.builder
+                    .call(narrow, &[value.into(), shape.into()], "narrow")
+                    .try_as_basic_value()
+                    .unwrap_basic()
             }
             Intrinsic::CheckShape { target, named_defs } => {
                 if let Some(value) = args.first().copied() {
