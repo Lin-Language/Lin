@@ -5913,3 +5913,12 @@ print(toString(down(5)))
         [r#"2 ["a5", "a3", "body"]"#, r#"[{"k": 10}] 10 3"#, "small! big!", "5"]
     );
 }
+
+/// Each argument is typed once, so nesting applied lambdas does not double the checking per level.
+#[test]
+fn test_applied_lambdas_nested_thirty_deep() {
+    let output = run(r#"import { print } from "std/io"
+print(((x29) => x29 + 1)(((x28) => x28 + 1)(((x27) => x27 + 1)(((x26) => x26 + 1)(((x25) => x25 + 1)(((x24) => x24 + 1)(((x23) => x23 + 1)(((x22) => x22 + 1)(((x21) => x21 + 1)(((x20) => x20 + 1)(((x19) => x19 + 1)(((x18) => x18 + 1)(((x17) => x17 + 1)(((x16) => x16 + 1)(((x15) => x15 + 1)(((x14) => x14 + 1)(((x13) => x13 + 1)(((x12) => x12 + 1)(((x11) => x11 + 1)(((x10) => x10 + 1)(((x9) => x9 + 1)(((x8) => x8 + 1)(((x7) => x7 + 1)(((x6) => x6 + 1)(((x5) => x5 + 1)(((x4) => x4 + 1)(((x3) => x3 + 1)(((x2) => x2 + 1)(((x1) => x1 + 1)(((x0) => x0 + 1)(1)))))))))))))))))))))))))))))))
+"#);
+    assert_eq!(output, ["31"]);
+}

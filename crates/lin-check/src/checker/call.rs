@@ -1026,6 +1026,8 @@ impl Checker {
         // ADR-014: when the callee names a function overload set, select the overload by argument
         // types here and pin the callee to the chosen overload's slot. The arg-checking block
         // below then runs unchanged against the selected signature.
+        // Arguments already typed to give a lambda's parameters their types.
+        let mut typed_first: Vec<Option<TypedExpr>> = Vec::new();
         let typed_func = match func {
             Expr::Ident(callee, callee_span) if self.env.is_overloaded(callee) => {
                 let (slot, fn_ty) =
@@ -1041,11 +1043,19 @@ impl Checker {
                     && params.iter().any(|p| p.type_ann.is_none())
                     && !args.iter().any(|a| matches!(a, Expr::Function { .. })) =>
             {
-                let snapshot = self.checker_state_snapshot();
-                let types = args.iter().map(|a| self.infer_expr(a).map(|a| a.ty())).collect::<Result<Vec<_>, _>>();
-                self.restore_checker_state(snapshot);
+                // Each argument is typed once, here or with the others: typing it again would double
+                // the work with every level of nesting.
+                let mut types = Vec::new();
+                for (arg, param) in args.iter().zip(params) {
+                    let typed = match param.type_ann {
+                        Some(_) => None,
+                        None => Some(self.infer_expr(arg)?),
+                    };
+                    types.push(typed.as_ref().map_or(Type::Never, |t| t.ty()));
+                    typed_first.push(typed);
+                }
                 // No context expects a result: the body's own type is the function's.
-                self.infer_function_with_hints(type_params, params, return_type, body, *span, None, &types?, &Type::Never)?
+                self.infer_function_with_hints(type_params, params, return_type, body, *span, None, &types, &Type::Never)?
             }
             _ => self.infer_expr(func)?,
         };
@@ -1344,7 +1354,9 @@ impl Checker {
                             }
                             _ => None,
                         };
-                        let typed = if self.reads_as_it_is(func, i, arg) {
+                        let typed = if let Some(typed) = typed_first.get_mut(i).and_then(Option::take) {
+                            typed
+                        } else if self.reads_as_it_is(func, i, arg) {
                             self.infer_expr(arg)?
                         } else if let Some(map_ty) = existing_records_map {
                             self.check_expr(arg, &map_ty)?
