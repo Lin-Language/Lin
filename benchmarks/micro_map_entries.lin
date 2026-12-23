@@ -13,7 +13,7 @@ val sum = (m: { String: Int32 }): Int32 => entries(m).reduce(0, (a, e) => a + e[
 val odd = (m: { String: Int32 }): Int32 => length(entries(m).filter(e => e[1] % 2 == 1).map(e => e[0]))
 val search = (xs: String[], target: String): Int32 => xs.indexOf(target)
 
-val index = (xs: String[]): Int32 => length(entries(xs.map(w => [w, 1]).fromEntries()))
+val index = (xs: String[]): Int32 => length(entries(xs.map((w): [String, Int32] => [w, 1]).fromEntries()))
 val position = (xs: String[]): Int32 => xs.findIndex(w => w == "word-999")
 val runs = (xs: String[]): Int32 => length(xs.dedupBy(w => w))
 
