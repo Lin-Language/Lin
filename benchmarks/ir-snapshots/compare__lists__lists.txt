@@ -3,21 +3,21 @@ __dropA_24_1,32_1: lin_sealed_release_deep=1
 __drop_24_1,32_1: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1 lin_string_release=2
 __lin_fn_96: lin_panic=1
 __lin_fn_98: lin_panic=1
-_sortByFirst$Int32_Int32: lin_array_get_tagged=1 lin_array_release=2 lin_box_int32=5 lin_flat_array_alloc_i32=2 lin_flat_array_oob_at=3 lin_flat_array_push_i32=3 lin_push_dyn=3 lin_sort_perm_first=1 lin_tagged_free_box=2 lin_tagged_free_box_if_distinct=2 lin_tagged_release=4 lin_unbox_int32=3
-_sortByFirst$Int32_Int32$cl99: lin_array_get_tagged=1 lin_array_release=2 lin_box_int32=3 lin_flat_array_alloc_i32=2 lin_flat_array_oob_at=3 lin_flat_array_push_i32=3 lin_push_dyn=3 lin_sort_perm_first=1 lin_tagged_release=4 lin_unbox_int32=1
+_sortByFirst$Int32_Int32: lin_array_get_into=1 lin_array_release=2 lin_box_int32=5 lin_flat_array_alloc_i32=2 lin_flat_array_oob_at=3 lin_flat_array_push_i32=3 lin_push_dyn=3 lin_sort_perm_first=1 lin_tagged_drop_payload=1 lin_tagged_free_box=2 lin_tagged_free_box_if_distinct=2 lin_tagged_release=3 lin_unbox_int32=3
+_sortByFirst$Int32_Int32$cl99: lin_array_get_into=1 lin_array_release=2 lin_box_int32=3 lin_flat_array_alloc_i32=2 lin_flat_array_oob_at=3 lin_flat_array_push_i32=3 lin_push_dyn=3 lin_sort_perm_first=1 lin_tagged_drop_payload=1 lin_tagged_release=3 lin_unbox_int32=1
 _sortByFirst$SObj_id_Int32_x_Int32_y_Int32_weight_Int32_score_Int32_alive_Bool_Int32__cb573: lin_array_release=2 lin_box_int32=1 lin_flat_array_alloc_i32=1 lin_flat_array_oob_at=1 lin_flat_array_push_i32=1 lin_push_dyn=1 lin_sealed_alloc=2 lin_sealed_array_elem_ptr=2 lin_sealed_drop_at_zero=1 lin_sealed_free=1 lin_sealed_ptr_array_alloc_d=1 lin_sealed_ptr_array_get_ptr=2 lin_sealed_ptr_array_push_owned=1 lin_sort_perm_first=1 lin_tagged_release=1
 buildParticles: lin_obj_alloc=1 lin_panic=2 lin_sealed_ptr_array_alloc_d=1 lin_sealed_ptr_array_get_ptr=3 lin_sealed_ptr_array_push_owned=1
 byCategory: lin_array_get=1 lin_array_release=1 lin_map_release=1 lin_panic=1 lin_unbox_ptr=1
-chain: lin_array_get_tagged=1 lin_flat_array_oob_at=1 lin_panic=4 lin_tagged_release=1 lin_unbox_int32=1
+chain: lin_array_get_into=1 lin_flat_array_oob_at=1 lin_panic=4 lin_tagged_drop_payload=1 lin_unbox_int32=1
 chunk$Int32: lin_array_alloc=1 lin_array_push=1 lin_panic=1
 concat$Int32_Int32: lin_array_concat_dyn=1
-distinctNumbers: lin_array_get_tagged=1 lin_array_release=2 lin_flat_array_alloc_i32=2 lin_flat_array_oob_at=2 lin_panic=2 lin_tagged_release=1 lin_unbox_int32=1
+distinctNumbers: lin_array_get_into=1 lin_array_release=2 lin_flat_array_alloc_i32=2 lin_flat_array_oob_at=2 lin_panic=2 lin_tagged_drop_payload=1 lin_unbox_int32=1
 draw: lin_panic=1
 drop$Int32: lin_list_copy=1
 expandWords: lin_array_alloc=1 lin_array_get=2 lin_array_push=3 lin_array_release=1 lin_panic=3 lin_string_build_n=1 lin_string_length=1 lin_string_release=1 lin_unbox_ptr=2
 extremes: lin_sealed_drop_at_zero=2 lin_sealed_free=2
-filterIndexed: lin_array_get_tagged=1 lin_flat_array_oob_at=1 lin_panic=4 lin_tagged_release=2 lin_unbox_int32=2
-flatMap$Arr_Int32_Int32: lin_array_get=1 lin_array_get_tagged=1 lin_array_release=3 lin_box_array=1 lin_box_int32=3 lin_flat_array_alloc_i32=1 lin_flat_array_oob_at=1 lin_flat_array_push_i32=2 lin_push_dyn=2 lin_tagged_free_box=1 lin_tagged_free_box_if_distinct=2 lin_tagged_release=3 lin_unbox_int32=1 lin_unbox_ptr=2
+filterIndexed: lin_array_get_into=1 lin_flat_array_oob_at=1 lin_panic=4 lin_tagged_drop_payload=2 lin_unbox_int32=2
+flatMap$Arr_Int32_Int32: lin_array_get=1 lin_array_get_into=1 lin_array_release=3 lin_box_array=1 lin_box_int32=3 lin_flat_array_alloc_i32=1 lin_flat_array_oob_at=1 lin_flat_array_push_i32=2 lin_push_dyn=2 lin_tagged_drop_payload=1 lin_tagged_free_box=1 lin_tagged_free_box_if_distinct=2 lin_tagged_release=2 lin_unbox_int32=1 lin_unbox_ptr=2
 flatMap$SObj_id_Int32_x_Int32_y_Int32_weight_Int32_score_Int32_alive_Bool_SObj_id_Int32_x_Int32_y_Int32_weight_Int32_score_Int32_alive_Bool: lin_anyval_expect=1 lin_array_get_tagged=1 lin_array_release=2 lin_box_array=1 lin_box_int32=2 lin_box_record=2 lin_get_tag=1 lin_iterable_length=1 lin_map_get=6 lin_map_release=1 lin_named_desc_same=1 lin_obj_alloc=2 lin_record_read_i64=6 lin_sealed_alloc=3 lin_sealed_array_elem_ptr=3 lin_sealed_drop_at_zero=2 lin_sealed_free=2 lin_sealed_ptr_array_alloc_d=2 lin_sealed_ptr_array_get_ptr=3 lin_sealed_ptr_array_push_owned=2 lin_tagged_free_box=3 lin_tagged_free_box_if_distinct=2 lin_tagged_release=1 lin_tagged_release_if_distinct=2 lin_unbox_bool=1 lin_unbox_int32=5 lin_unbox_ptr=4 lin_union_force_to_map=1
 flatMap$String_String: lin_array_alloc=1 lin_array_get=2 lin_array_push=1 lin_array_release=1 lin_box_int32=1 lin_box_str=1 lin_string_release=1 lin_tagged_free_box=1 lin_tagged_free_box_if_distinct=2 lin_unbox_ptr=3
 foldShorts: lin_array_get=1 lin_array_release=1 lin_box_array=1 lin_box_int32=1 lin_tagged_free_box=1 lin_tagged_free_box_if_distinct=2 lin_unbox_int32=1 lin_unbox_ptr=1
@@ -28,18 +28,18 @@ foldShorts$__cb87: lin_array_get=1 lin_array_release=1 lin_unbox_ptr=1
 foldShorts$__cb88: lin_array_get=1 lin_array_release=1 lin_unbox_ptr=1
 foldShorts$__cb89: lin_array_get=1 lin_array_release=1 lin_unbox_ptr=1
 foldShorts$__cb90: lin_array_get=1 lin_unbox_ptr=1
-forIndexed: lin_array_get_tagged=1 lin_flat_array_oob_at=1 lin_panic=4 lin_tagged_release=1 lin_unbox_int32=1
+forIndexed: lin_array_get_into=1 lin_flat_array_oob_at=1 lin_panic=4 lin_tagged_drop_payload=1 lin_unbox_int32=1
 groupBy$SObj_id_Int32_name_String_category_String_price_Int32_stock_Int32__cb578: lin_array_get_tagged=1 lin_array_release=1 lin_box_array=1 lin_get_tag=2 lin_map_alloc=1 lin_map_get=6 lin_map_release=1 lin_map_set=1 lin_named_desc_same=1 lin_obj_alloc=2 lin_packed_array_holds=1 lin_panic=1 lin_record_read_i64=3 lin_record_read_ptr_retain=2 lin_sealed_alloc=1 lin_sealed_array_elem_fault=1 lin_sealed_array_elem_ptr=1 lin_sealed_ptr_array_alloc_d=2 lin_sealed_ptr_array_from_tagged_records=1 lin_sealed_ptr_array_get_ptr=1 lin_sealed_ptr_array_push=2 lin_sealed_ptr_array_push_owned=1 lin_string_eq=1 lin_string_release=2 lin_tagged_release=2 lin_unbox_int32=3 lin_unbox_ptr=4 lin_union_force_to_map=1
-indexOf$Int32: lin_array_get_tagged=1 lin_flat_array_oob_at=1 lin_tagged_release=1 lin_unbox_int32=1
+indexOf$Int32: lin_array_get_into=1 lin_flat_array_oob_at=1 lin_tagged_drop_payload=1 lin_unbox_int32=1
 indexOf$String: lin_array_get=1 lin_string_eq=1 lin_unbox_ptr=1
 joinWords: lin_array_alloc=1 lin_array_get=2 lin_array_push=1 lin_array_release=1 lin_panic=2 lin_strbuf_finish=1 lin_strbuf_new=1 lin_strbuf_push_borrow=2 lin_strbuf_push_i64=1 lin_strbuf_push_owned=1 lin_string_length=2 lin_string_release=3 lin_unbox_ptr=2
 labels: lin_anyval_expect=1 lin_array_get_tagged=1 lin_array_release=1 lin_box_array=1 lin_get_tag=1 lin_iterable_length=1 lin_map_get=5 lin_map_release=1 lin_named_desc_same=1 lin_obj_alloc=2 lin_panic=3 lin_push_dyn=1 lin_record_read_i64=3 lin_record_read_ptr_retain=2 lin_sealed_alloc=1 lin_sealed_array_elem_ptr=1 lin_sealed_ptr_array_alloc_d=2 lin_sealed_ptr_array_get_ptr=2 lin_sealed_ptr_array_push_owned=1 lin_strbuf_finish=1 lin_strbuf_new=1 lin_strbuf_push_borrow=2 lin_strbuf_push_i64=1 lin_strbuf_push_owned=1 lin_string_length=2 lin_string_release=1 lin_tagged_free_box=1 lin_tagged_release=2 lin_unbox_int32=3 lin_unbox_ptr=3 lin_union_force_to_map=1 lin_union_get_int=1
 lookup: lin_flat_array_oob_at=1 lin_panic=2
 main: lin_array_alloc=4 lin_array_get=2 lin_array_get_tagged=1 lin_array_push=11 lin_array_release=13 lin_box_str=1 lin_closure_release=88 lin_flat_array_alloc_i32=3 lin_flat_array_oob_at=1 lin_flat_array_push_i32=1 lin_global_root=9 lin_obj_alloc=2 lin_panic=1 lin_sealed_ptr_array_alloc_d=2 lin_sealed_ptr_array_push_owned=2 lin_string_build_n=1 lin_string_build_parts=2 lin_string_release=3 lin_tagged_free_box=1 lin_tagged_release=1 lin_unbox_int32=2 lin_unbox_ptr=1
 makeWord: lin_array_get=3 lin_string_build_n=1 lin_string_release=3 lin_unbox_ptr=3
-max$Int32: lin_array_get_tagged=1 lin_flat_array_oob_at=3 lin_tagged_release=1 lin_unbox_int32=1
+max$Int32: lin_array_get_into=1 lin_flat_array_oob_at=3 lin_tagged_drop_payload=1 lin_unbox_int32=1
 maxBy$SObj_id_Int32_x_Int32_y_Int32_weight_Int32_score_Int32_alive_Bool_Int32__cb571: lin_sealed_alloc=2 lin_sealed_array_elem_ptr=2 lin_sealed_drop_at_zero=4 lin_sealed_free=4 lin_sealed_ptr_array_get_ptr=2
-min$Int32: lin_array_get_tagged=1 lin_flat_array_oob_at=3 lin_tagged_release=1 lin_unbox_int32=1
+min$Int32: lin_array_get_into=1 lin_flat_array_oob_at=3 lin_tagged_drop_payload=1 lin_unbox_int32=1
 minBy$SObj_id_Int32_x_Int32_y_Int32_weight_Int32_score_Int32_alive_Bool_Int32: lin_box_record=2 lin_sealed_alloc=2 lin_sealed_array_elem_ptr=2 lin_sealed_drop_at_zero=5 lin_sealed_free=5 lin_sealed_ptr_array_get_ptr=2 lin_tagged_free_box=2 lin_tagged_release_if_distinct=2 lin_unbox_int32=2
 minBy$SObj_id_Int32_x_Int32_y_Int32_weight_Int32_score_Int32_alive_Bool_Int32$cl97: lin_sealed_alloc=2 lin_sealed_array_elem_ptr=2 lin_sealed_drop_at_zero=4 lin_sealed_free=4 lin_sealed_ptr_array_get_ptr=2
 mix: lin_panic=1
@@ -48,17 +48,17 @@ next: lin_panic=1
 rearrange: lin_array_release=3 lin_flat_array_oob_at=2 lin_list_joined=1 lin_panic=1
 refresh: lin_flat_array_alloc_i32=1 lin_flat_array_oob_at=1 lin_panic=1
 reverse$Int32: lin_list_reversed=1
-search: lin_anyval_expect=2 lin_array_get=1 lin_array_get_tagged=5 lin_box_int32=2 lin_flat_array_oob_at=1 lin_get_tag=1 lin_panic=5 lin_tagged_release=9 lin_unbox_int32=7
+search: lin_anyval_expect=2 lin_array_get=1 lin_array_get_into=4 lin_array_get_tagged=1 lin_box_int32=2 lin_flat_array_oob_at=1 lin_get_tag=1 lin_panic=5 lin_tagged_drop_payload=4 lin_tagged_release=5 lin_unbox_int32=7
 searchParticles: lin_anyval_expect=1 lin_box_record=1 lin_get_tag=2 lin_map_get=6 lin_map_release=1 lin_named_desc_same=1 lin_obj_alloc=2 lin_panic=3 lin_record_read_i64=6 lin_sealed_alloc=1 lin_sealed_array_elem_ptr=1 lin_sealed_drop_at_zero=4 lin_sealed_free=4 lin_sealed_ptr_array_get_ptr=5 lin_tagged_release=2 lin_unbox_bool=1 lin_unbox_int32=5 lin_unbox_ptr=1 lin_union_force_to_map=1
 searchProducts: lin_anyval_expect=1 lin_box_record=1 lin_get_tag=2 lin_map_get=5 lin_map_release=1 lin_named_desc_same=1 lin_obj_alloc=2 lin_panic=3 lin_record_read_i64=3 lin_record_read_ptr_retain=2 lin_sealed_alloc=1 lin_sealed_array_elem_ptr=1 lin_sealed_ptr_array_get_ptr=4 lin_string_eq=1 lin_string_length=1 lin_tagged_release=2 lin_unbox_int32=3 lin_unbox_ptr=3 lin_union_force_to_map=1
 searchWords: lin_anyval_expect=1 lin_array_get=5 lin_box_str=1 lin_get_tag=1 lin_panic=4 lin_string_build_parts=1 lin_string_length=2 lin_string_release=3 lin_tagged_release=3 lin_tagged_retain=1 lin_unbox_ptr=6
 selected: lin_anyval_expect=1 lin_array_get_tagged=1 lin_array_release=1 lin_box_array=1 lin_get_tag=1 lin_iterable_length=1 lin_map_get=6 lin_map_release=1 lin_named_desc_same=1 lin_obj_alloc=2 lin_push_dyn=1 lin_record_read_i64=6 lin_sealed_alloc=1 lin_sealed_array_elem_ptr=1 lin_sealed_drop_at_zero=3 lin_sealed_free=3 lin_sealed_ptr_array_alloc_d=2 lin_sealed_ptr_array_get_ptr=1 lin_sealed_ptr_array_push_owned=1 lin_tagged_free_box=1 lin_tagged_release=2 lin_unbox_bool=1 lin_unbox_int32=5 lin_unbox_ptr=1 lin_union_force_to_map=1 lin_union_get_int=1
-shortChain: lin_array_get_tagged=1 lin_flat_array_oob_at=1 lin_panic=2 lin_tagged_release=1 lin_unbox_int32=1
-shortIndexed: lin_array_get_tagged=1 lin_flat_array_oob_at=1 lin_panic=2 lin_tagged_release=2 lin_unbox_int32=2
+shortChain: lin_array_get_into=1 lin_flat_array_oob_at=1 lin_panic=2 lin_tagged_drop_payload=1 lin_unbox_int32=1
+shortIndexed: lin_array_get_into=1 lin_flat_array_oob_at=1 lin_panic=2 lin_tagged_drop_payload=2 lin_unbox_int32=2
 shortLookup: lin_flat_array_oob_at=1 lin_panic=1
 shortRecords: lin_anyval_expect=1 lin_array_get=1 lin_box_record=1 lin_get_tag=2 lin_map_get=6 lin_map_release=1 lin_named_desc_same=1 lin_obj_alloc=2 lin_panic=3 lin_record_read_i64=6 lin_sealed_alloc=1 lin_sealed_array_elem_ptr=1 lin_sealed_drop_at_zero=4 lin_sealed_free=4 lin_sealed_ptr_array_get_ptr=4 lin_tagged_release=2 lin_unbox_bool=1 lin_unbox_int32=5 lin_unbox_ptr=2 lin_union_force_to_map=1
-shortRotate: lin_array_get_tagged=1 lin_array_release=2 lin_flat_array_oob_at=1 lin_list_joined=1 lin_panic=1 lin_tagged_release=1 lin_unbox_int32=1
-shortSearch: lin_anyval_expect=2 lin_array_get=1 lin_array_get_tagged=3 lin_box_int32=2 lin_flat_array_oob_at=1 lin_get_tag=1 lin_panic=10 lin_tagged_release=7 lin_unbox_int32=5
+shortRotate: lin_array_get_into=1 lin_array_release=2 lin_flat_array_oob_at=1 lin_list_joined=1 lin_panic=1 lin_tagged_drop_payload=1 lin_unbox_int32=1
+shortSearch: lin_anyval_expect=2 lin_array_get=1 lin_array_get_into=2 lin_array_get_tagged=1 lin_box_int32=2 lin_flat_array_oob_at=1 lin_get_tag=1 lin_panic=10 lin_tagged_drop_payload=2 lin_tagged_release=5 lin_unbox_int32=5
 shortStats: lin_array_release=1 lin_panic=1
 shortZip: lin_flat_array_oob_at=2 lin_panic=1
 slice$Int32: lin_list_copy=1
@@ -84,5 +84,5 @@ update: lin_panic=1 lin_sealed_alloc=1 lin_sealed_array_elem_ptr=1 lin_sealed_dr
 values$String_Arr_SObj_id_Int32_name_String_category_String_price_Int32_stock_Int32: lin_array_alloc=1 lin_array_get=1 lin_array_get_tagged=1 lin_array_push=1 lin_array_release=2 lin_get_tag=1 lin_map_get=6 lin_map_keys=1 lin_map_release=1 lin_named_desc_same=1 lin_obj_alloc=2 lin_packed_array_holds=1 lin_record_read_i64=3 lin_record_read_ptr_retain=2 lin_sealed_array_elem_fault=1 lin_sealed_ptr_array_alloc_d=1 lin_sealed_ptr_array_from_tagged_records=1 lin_sealed_ptr_array_push=1 lin_string_eq=1 lin_tagged_release=1 lin_unbox_int32=3 lin_unbox_ptr=5 lin_union_force_to_map=1
 weighted: lin_panic=1 lin_sealed_ptr_array_get_ptr=4
 windows: lin_array_get=2 lin_array_get_tagged=2 lin_array_release=5 lin_flat_array_alloc_i32=4 lin_flat_array_oob_at=4 lin_panic=4 lin_tagged_release=2 lin_unbox_int32=4
-zip$Int32_Int32: lin_array_alloc=1 lin_array_get_tagged=1 lin_array_push=2 lin_flat_array_alloc_i32=2 lin_flat_array_oob_at=3 lin_flat_array_push_i32=4 lin_tagged_release=1 lin_unbox_int32=1
+zip$Int32_Int32: lin_array_alloc=1 lin_array_get_into=1 lin_array_push=2 lin_flat_array_alloc_i32=2 lin_flat_array_oob_at=3 lin_flat_array_push_i32=4 lin_tagged_drop_payload=1 lin_unbox_int32=1
 zipNumbers: lin_flat_array_oob_at=2 lin_panic=1
