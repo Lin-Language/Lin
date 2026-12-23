@@ -3451,3 +3451,82 @@ print(order())
         ]
     );
 }
+
+#[test]
+fn test_map_then_from_entries_stores_each_pair_as_it_is_made() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, for, filter } from "std/iter"
+import { push, length, zip } from "std/array"
+import { entries, fromEntries } from "std/object"
+type R = { "k": Int32, "s": String }
+
+val dup = (): String =>
+  val rs: R[] = [{ "k": 1, "s": "a" }, { "k": 2, "s": "b" }, { "k": 3, "s": "a" }, { "k": 4, "s": "c" }]
+  val m = rs.map((x): [String, R] => [x["s"], x]).fromEntries()
+  val got = m["a"]
+  if got != null then got["k"] = 30
+  return "${toString(m)} ${toString(rs)}"
+
+val order = (): String =>
+  val log: String[] = []
+  val xs = [1, 2, 3]
+  val m = xs.map((x, i): [String, Int32] =>
+    push(log, "f${x}/${i}")
+    return ["k${x}", x]
+  ).fromEntries()
+  val n = xs.filter(x =>
+    push(log, "p${x}")
+    return x > 1
+  ).map((x): [Int32, String] =>
+    push(log, "g${x}")
+    return [x % 2, "v${x}"]
+  ).fromEntries()
+  return "${toString(m)} ${toString(n)} ${toString(log)}"
+
+val tails = (): String =>
+  val m = [1, 2, 3, 4].map((x): [Int32, Int32 | Null] => if x % 2 == 0 then [x, x * 10] else [x, null]).fromEntries()
+  return toString(m)
+
+val writes = (): String =>
+  val other: { String: Int32 } = { "a": 1 }
+  val xs = [1, 2, 3]
+  val m = xs.map((x): [String, Int32] =>
+    other["a"] = (other["a"] ?? 0) + x
+    return ["k${x}", other["a"]]
+  ).fromEntries()
+  val grow = [1, 2]
+  val g = grow.map((x): [Int32, Int32] =>
+    if length(grow) < 4 then push(grow, x + 2)
+    return [x, length(grow)]
+  ).fromEntries()
+  return "${toString(m)} ${toString(other)} ${toString(g)} ${toString(grow)}"
+
+val sources = (): String =>
+  val m: { String: Int32 } = { "a": 1, "b": 2 }
+  val d = entries(m).map((e): [String, Int32] => [e[0], e[1] * 2]).fromEntries()
+  val z = zip(["x", "y", "z"], [1, 2]).map((p): [String, Int32] => [p[0], p[1]]).fromEntries()
+  val r = range(0, 4).map((i): [Int32, String] => [i, "n${i}"]).fromEntries()
+  val e: Int32[] = []
+  val none = e.map((x): [Int32, Int32] => [x, x]).fromEntries()
+  val inner = [1, 2].map((x): [Int32, { Int32: Int32 }] => [x, [x, x + 1].map((y): [Int32, Int32] => [y, x]).fromEntries()]).fromEntries()
+  return "${toString(d)} ${toString(z)} ${toString(r)} ${toString(none)} ${toString(inner)}"
+
+range(0, 100).for(_ => dup())
+print(dup())
+print(order())
+print(tails())
+print(writes())
+print(sources())
+"#);
+    assert_eq!(
+        output,
+        [
+            r#"{"a": {"k": 30, "s": "a"}, "b": {"k": 2, "s": "b"}, "c": {"k": 4, "s": "c"}} [{"k": 1, "s": "a"}, {"k": 2, "s": "b"}, {"k": 30, "s": "a"}, {"k": 4, "s": "c"}]"#,
+            r#"{"k1": 1, "k2": 2, "k3": 3} {"0": "v2", "1": "v3"} ["f1/0", "f2/1", "f3/2", "p1", "p2", "p3", "g2", "g3"]"#,
+            r#"{"1": null, "2": 20, "3": null, "4": 40}"#,
+            r#"{"k1": 2, "k2": 4, "k3": 7} {"a": 7} {"1": 3, "2": 4} [1, 2, 3, 4]"#,
+            r#"{"a": 2, "b": 4} {"x": 1, "y": 2} {"0": "n0", "1": "n1", "2": "n2", "3": "n3"} {} {"1": {"1": 1, "2": 1}, "2": {"2": 2, "3": 2}}"#,
+        ]
+    );
+}

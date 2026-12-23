@@ -5521,3 +5521,94 @@ print("${or(null)} ${or(3)}")
     );
     assert_eq!(out, vec!["none two", "0 3"]);
 }
+
+/// A callback's `[k, v]` is a pair where the generic function it is fed to wants pairs (#1224).
+#[test]
+fn test_generic_pair_parameter_types_a_callback_result() {
+    let output = run(r#"import { print } from "std/io"
+import { map, filter, flatMap } from "std/iter"
+import { fromEntries, keys } from "std/object"
+type R = { "s": String, "n": Int32 }
+val rs: R[] = [{ "s": "a", "n": 1 }, { "s": "b", "n": 2 }]
+
+val two = (s: String): String => "${s}2"
+
+val a = rs.map(x => [x["s"], x]).fromEntries()
+print(a["b"])
+val b = fromEntries(rs.map(x => [x["s"], x["n"]]))
+print(b)
+val c = rs.map(x => [x["s"], x["n"]]).filter(p => p[1] > 1).fromEntries()
+print(c)
+val d = rs.flatMap(x => [[x["s"], 1], [two(x["s"]), x["n"]]]).fromEntries()
+print(d)
+val e = rs.map(x =>
+  val k = two(x["s"])
+  if x["n"] > 1 then
+    return [k, 0]
+  return [k, x["n"]]
+).fromEntries()
+print(e)
+val f = rs.map(x => if x["n"] > 1 then ["hi", x["n"]] else ["lo", x["n"]]).fromEntries()
+print(f)
+val g = rs.map((x, i) => [i, x["s"]]).fromEntries()
+print(g)
+val wrapped = <K, V>(p: { "pair": [K, V] }[]): [K, V][] => p.map(q => q["pair"])
+print(wrapped(rs.map(x => { "pair": [x["s"], x["n"]] })))
+val nest = <K, V>(p: [K, V[]][]): Int32 => 1
+print(nest(rs.map(x => [x["s"], [x["n"]]])))
+val pairs = <K, V>(p: [K, V][]): [K, V][] => p
+print(pairs(pairs(pairs(rs.map(x => [x["s"], x["n"]])))))
+"#);
+    assert_eq!(
+        output,
+        [
+            r#"{"s": "b", "n": 2}"#,
+            r#"{"a": 1, "b": 2}"#,
+            r#"{"b": 2}"#,
+            r#"{"a": 1, "a2": 1, "b": 1, "b2": 2}"#,
+            r#"{"a2": 1, "b2": 0}"#,
+            r#"{"lo": 1, "hi": 2}"#,
+            r#"{"0": "a", "1": "b"}"#,
+            r#"[["a", 1], ["b", 2]]"#,
+            "1",
+            r#"[["a", 1], ["b", 2]]"#,
+        ]
+    );
+}
+
+/// The hint is found once per call, so nesting does not double the checking at every level.
+#[test]
+fn test_generic_pair_parameters_nested_thirty_deep() {
+    let (ok, errors) = check_source(r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { fromEntries, keys } from "std/object"
+val xs = ["a", "b"]
+val pairs = <K, V>(p: [K, V][]): [K, V][] => p
+val take = <K, V>(p: [K, V][]): Int32 => 1
+print(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(xs.map(x => [x, 1]))))))))))))))))))))))))))))))).fromEntries())
+print(take(xs.map(x29 => [x29, take(xs.map(x28 => [x28, take(xs.map(x27 => [x27, take(xs.map(x26 => [x26, take(xs.map(x25 => [x25, take(xs.map(x24 => [x24, take(xs.map(x23 => [x23, take(xs.map(x22 => [x22, take(xs.map(x21 => [x21, take(xs.map(x20 => [x20, take(xs.map(x19 => [x19, take(xs.map(x18 => [x18, take(xs.map(x17 => [x17, take(xs.map(x16 => [x16, take(xs.map(x15 => [x15, take(xs.map(x14 => [x14, take(xs.map(x13 => [x13, take(xs.map(x12 => [x12, take(xs.map(x11 => [x11, take(xs.map(x10 => [x10, take(xs.map(x9 => [x9, take(xs.map(x8 => [x8, take(xs.map(x7 => [x7, take(xs.map(x6 => [x6, take(xs.map(x5 => [x5, take(xs.map(x4 => [x4, take(xs.map(x3 => [x3, take(xs.map(x2 => [x2, take(xs.map(x1 => [x1, take(xs.map(x0 => [x0, 1]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))])))
+print(xs.map(x29 => [x29, xs.map(x28 => [x28, xs.map(x27 => [x27, xs.map(x26 => [x26, xs.map(x25 => [x25, xs.map(x24 => [x24, xs.map(x23 => [x23, xs.map(x22 => [x22, xs.map(x21 => [x21, xs.map(x20 => [x20, xs.map(x19 => [x19, xs.map(x18 => [x18, xs.map(x17 => [x17, xs.map(x16 => [x16, xs.map(x15 => [x15, xs.map(x14 => [x14, xs.map(x13 => [x13, xs.map(x12 => [x12, xs.map(x11 => [x11, xs.map(x10 => [x10, xs.map(x9 => [x9, xs.map(x8 => [x8, xs.map(x7 => [x7, xs.map(x6 => [x6, xs.map(x5 => [x5, xs.map(x4 => [x4, xs.map(x3 => [x3, xs.map(x2 => [x2, xs.map(x1 => [x1, xs.map(x0 => [x0, 1]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys())
+"#);
+    assert!(ok, "{errors}");
+}
+
+/// A list that cannot be a pair is still reported as one.
+#[test]
+fn test_generic_pair_parameter_rejects_a_longer_list() {
+    let (ok, errors) = check_source(r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { fromEntries, keys } from "std/object"
+val xs = ["a", "b"]
+val pairs = <K, V>(p: [K, V][]): [K, V][] => p
+val take = <K, V>(p: [K, V][]): Int32 => 1
+print(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(xs.map(x => [x, 1, 2]))))))))))))))))))))))))))))))))
+"#);
+    assert!(!ok && errors.contains("expected [K, V][]"), "{errors}");
+}
+
+/// A lambda applied where it is written is typed by its arguments, so arithmetic in it is checked.
+#[test]
+fn test_an_applied_lambda_types_its_parameters_for_arithmetic() {
+    let out = run("import { print } from \"std/io\"\nprint(\"${((a, b) => a - b)(5, 3)}\")\n");
+    assert_eq!(out, vec!["2"]);
+}

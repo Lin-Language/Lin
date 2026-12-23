@@ -121,7 +121,8 @@ impl PairSplit {
                 return true;
             }
             TypedExpr::LocalGet { slot, .. } => return *slot != self.pair,
-            TypedExpr::IndexSet { .. } | TypedExpr::Function { .. } if self.strict => return false,
+            TypedExpr::IndexSet { object, .. } if self.strict && !ctx.effects.hides_writes_to(object) => return false,
+            TypedExpr::Function { .. } if self.strict => return false,
             TypedExpr::Call { func, args, .. } if self.strict => {
                 // A library function given only numbers and strings cannot reach either list.
                 let library = matches!(func.as_ref(), TypedExpr::LocalGet { slot, .. }
@@ -241,7 +242,7 @@ impl ZipLoop {
 }
 
 /// The name a call's callee is known to the lowering by, for a library combinator.
-fn callee(func: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> Option<String> {
+pub(crate) fn callee(func: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> Option<String> {
     let TypedExpr::LocalGet { slot, .. } = func else { return None };
     if let Some(name) = ctx.combinator_spec_slots.get(slot) {
         return Some((*name).to_string());
@@ -475,7 +476,7 @@ fn call(func: TypedExpr, args: Vec<TypedExpr>, result_type: Type, span: lin_comm
     TypedExpr::Call { func: Box::new(func), args, result_type, is_tail: false, partial: false, span }
 }
 
-fn intrinsic_ref(name: &str, span: lin_common::Span, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> TypedExpr {
+pub(crate) fn intrinsic_ref(name: &str, span: lin_common::Span, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> TypedExpr {
     let slot = ctx.fresh_slot();
     builder.intrinsic_slots.insert(slot, name.to_string());
     TypedExpr::LocalGet { slot, ty: Type::Null, span }

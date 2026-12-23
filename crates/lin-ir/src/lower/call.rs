@@ -203,6 +203,8 @@ pub(crate) fn lower_call(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {
+    let viewed = (!partial).then(|| crate::lower::slice_view::view_argument(func, args, result_type, builder, ctx)).flatten();
+    let args = viewed.as_deref().unwrap_or(args);
     // Arity of a non-partial call. The checker enforces it for every callee with a KNOWN function
     // type (#347), but a callee whose type is a type variable at check time (`val call1 = (f) =>
     // f(1)`) is only resolved after monomorphization, so a mismatch can surface here. Report it as
@@ -225,8 +227,19 @@ pub(crate) fn lower_call(
         }
     }
     if !partial {
+        if let Some(rewritten) = crate::lower::from_entries::rewrite_from_entries(func, args, result_type, span, builder, ctx) {
+            return lower_expr(&rewritten, builder, ctx);
+        }
+        if let Some(rewritten) = crate::lower::find_position::rewrite_find_position(func, args, result_type, span, builder, ctx) {
+            return lower_expr(&rewritten, builder, ctx);
+        }
         if let Some(rewritten) = rewrite_zip_chain(func, args, result_type, span, builder, ctx) {
             return lower_expr(&rewritten, builder, ctx);
+        }
+    }
+    if !partial {
+        if let Some(out) = lower_applied_lambda(func, args, result_type, builder, ctx) {
+            return out;
         }
     }
     // Check if this is an intrinsic call.
@@ -399,6 +412,11 @@ pub(crate) fn lower_call(
                     .or_else(|| range_shortcircuit_intrinsic_name(Some(spec_name), args, builder, ctx))
                 {
                     return lower_intrinsic_call(intr, args, result_type, builder, ctx);
+                }
+                if !partial {
+                    if let Some(out) = crate::lower::arg_by::lower_arg_by(spec_name, args, result_type, builder, ctx) {
+                        return out;
+                    }
                 }
                 if let Some(out) = lower_list_join(spec_name, args, result_type, partial, builder, ctx) {
                     return out;
@@ -1131,7 +1149,7 @@ mod inline_lowered_tests {
         for n in ["for", "some", "every", "find", "while", "range", "length"] {
             assert!(is_inline_lowered_export("std/iter", n), "std/iter {n}");
         }
-        for n in ["length", "push"] {
+        for n in ["length", "push", "minBy", "maxBy"] {
             assert!(is_inline_lowered_export("std/array", n), "std/array {n}");
         }
         // Stream-only redirects stay mockable on arrays (#89); fused/array-inlined ones do not.
@@ -1145,4 +1163,39 @@ mod inline_lowered_tests {
             assert!(!is_inline_lowered_export("std/iter", n), "std/iter {n}");
         }
     }
+}
+
+/// `((x) => body)(arg)` as `body` with `x` bound to `arg`: no function value is made or called.
+fn lower_applied_lambda(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    result_type: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    let (params, body) = inlinable_capturing_lambda(func, builder, ctx)?;
+    if params.len() != args.len() {
+        return None;
+    }
+    let mut body = body.clone();
+    // A tail call of the function around this one is not one once the lambda's body is part of it.
+    fn not_tail(e: &mut TypedExpr) {
+        if let TypedExpr::Call { is_tail, .. } = e {
+            *is_tail = false;
+        }
+        if !matches!(e, TypedExpr::Function { .. }) {
+            lin_check::typed_ir::for_each_child_mut(e, &mut not_tail);
+        }
+    }
+    not_tail(&mut body);
+    let args: Vec<(Temp, Type)> = args
+        .iter()
+        .map(|arg| {
+            let value = lower_expr(arg, builder, ctx);
+            let ty = builder.temp_types.get(&value).cloned().unwrap_or_else(|| arg.ty());
+            (value, ty)
+        })
+        .collect();
+    let (value, ty) = inline_lambda_body(params, &body, &args, builder, ctx);
+    Some(coerce_arg_to_param_repr(value, &ty, result_type, builder))
 }

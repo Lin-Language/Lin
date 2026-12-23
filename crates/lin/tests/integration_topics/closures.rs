@@ -5874,3 +5874,51 @@ fn test_specialised_imported_function_keeps_fault_location() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("lib.lin:2:") && err.contains("array index 3 out of bounds"), "{err}");
 }
+
+#[test]
+fn test_a_lambda_applied_where_it_is_written() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type R = { "k": Int32 }
+
+val log: String[] = []
+val v = (n: Int32): Int32 =>
+  push(log, "a${n}")
+  return n
+val diff = ((a, b) =>
+  push(log, "body")
+  return a - b
+)(v(5), v(3))
+print("${diff} ${toString(log)}")
+
+val rs: R[] = [{ "k": 1 }]
+val same = ((r) => r)(rs[0])
+same["k"] = 10
+print("${toString(rs)} ${((r) => r["k"])(rs[0])} ${((x) => x + 1)(2)}")
+
+val sign = (n: Int32): String =>
+  val word = ((m) =>
+    if m > 1 then return "big"
+    return "small"
+  )(n)
+  return "${word}!"
+print("${sign(0)} ${sign(5)}")
+
+val down = (n: Int32): Int32 => if n <= 0 then 0 else ((m) => down(m - 1))(n) + 1
+print(toString(down(5)))
+"#);
+    assert_eq!(
+        output,
+        [r#"2 ["a5", "a3", "body"]"#, r#"[{"k": 10}] 10 3"#, "small! big!", "5"]
+    );
+}
+
+/// Each argument is typed once, so nesting applied lambdas does not double the checking per level.
+#[test]
+fn test_applied_lambdas_nested_thirty_deep() {
+    let output = run(r#"import { print } from "std/io"
+print(((x29) => x29 + 1)(((x28) => x28 + 1)(((x27) => x27 + 1)(((x26) => x26 + 1)(((x25) => x25 + 1)(((x24) => x24 + 1)(((x23) => x23 + 1)(((x22) => x22 + 1)(((x21) => x21 + 1)(((x20) => x20 + 1)(((x19) => x19 + 1)(((x18) => x18 + 1)(((x17) => x17 + 1)(((x16) => x16 + 1)(((x15) => x15 + 1)(((x14) => x14 + 1)(((x13) => x13 + 1)(((x12) => x12 + 1)(((x11) => x11 + 1)(((x10) => x10 + 1)(((x9) => x9 + 1)(((x8) => x8 + 1)(((x7) => x7 + 1)(((x6) => x6 + 1)(((x5) => x5 + 1)(((x4) => x4 + 1)(((x3) => x3 + 1)(((x2) => x2 + 1)(((x1) => x1 + 1)(((x0) => x0 + 1)(1)))))))))))))))))))))))))))))))
+"#);
+    assert_eq!(output, ["31"]);
+}

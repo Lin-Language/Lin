@@ -704,6 +704,20 @@ impl<'ctx> Codegen<'ctx> {
                 let f = self.get_or_declare_fn("lin_list_joined", ptr_ty.fn_type(&params, false));
                 self.builder.call(f, &call, "list_joined").try_as_basic_value().unwrap_basic()
             }
+            Intrinsic::ListView { range } => {
+                let i8_ty = self.context.i8_type();
+                let i64_ty = self.context.i64_type();
+                // `lin_runtime::array::ListView`: the 64-byte list header and its source.
+                let header = self.entry_alloca(i64_ty.array_type(9), "list_view_header");
+                let mut call: Vec<inkwell::values::BasicMetadataValueEnum> =
+                    vec![header.into(), args[0].into(), i8_ty.const_int(*range as u64, false).into()];
+                for bound in &args[1..] {
+                    call.push(self.builder.int_s_extend(bound.into_int_value(), i64_ty, "view_bound").into());
+                }
+                let params = [ptr_ty.into(), ptr_ty.into(), i8_ty.into(), i64_ty.into(), i64_ty.into()];
+                let f = self.get_or_declare_fn("lin_list_view", ptr_ty.fn_type(&params, false));
+                self.builder.call(f, &call, "list_view").try_as_basic_value().unwrap_basic()
+            }
             Intrinsic::ListCopy | Intrinsic::ListReversed => {
                 let list_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
                 let list = if Self::is_union_type(&list_ty) {

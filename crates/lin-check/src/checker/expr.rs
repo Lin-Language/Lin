@@ -4677,7 +4677,9 @@ impl Checker {
                 //       sealed record(-array) — so the producer adopts the sealed element type and
                 //       builds the same packed/sealed representation the consumer reads back at
                 //       (Path-9C seal-propagation symmetry — see `expected_field_needs_directing`).
-                if !*sealed && !expected_fields.values().any(|t| expected_field_needs_directing(t)) {
+                if !*sealed
+                    && !expected_fields.values().any(|t| expected_field_needs_directing(t) || self.mentions_shape_var(t))
+                {
                     return Ok(None);
                 }
                 // OMISSION GUARD (§5.9.1 soundness): the directed path only checks the fields the
@@ -5184,7 +5186,8 @@ impl Checker {
         // below can confirm the parent record is sealable. Without this, a `Null` literal
         // for a `Tree|Null` field produces `field_ty = Null` → `all_fields_sealed = false`
         // → the parent record is not sealed, triggering an unnecessary map allocation.
-        let use_want = self.types_compatible(&typed_val.ty(), want)
+        let use_want = !self.mentions_shape_var(want)
+            && self.types_compatible(&typed_val.ty(), want)
             && (Type::sum_type_eligible(want)
                 // Stage 7 / D2: a TAGGED slot (`Int32 | Null`, `AnyVal`, a function, ...) is a
                 // 16-byte `TaggedVal` in the expected layout, so the literal records the
