@@ -33,6 +33,18 @@ pub enum Const {
     Str(String),
 }
 
+/// How an operand of [`Intrinsic::ListJoined`] is cut from its list. The discriminants are the
+/// runtime's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListRange {
+    Whole = 0,
+    Take = 1,
+    Drop = 2,
+    Slice = 3,
+    /// There is no such operand.
+    Absent = 4,
+}
+
 /// Known runtime operations that map 1:1 to lin-runtime functions.
 // Note: not `Eq` — `FromJson(Box<Type>)` carries a `Type`, which is only `PartialEq`.
 #[derive(Debug, Clone, PartialEq)]
@@ -72,6 +84,8 @@ pub enum Intrinsic {
     ListCopy,
     /// `(arr) -> T[]`: a fresh list of `arr`'s elements last to first.
     ListReversed,
+    /// `(a, n, m, b, n2, m2)`: a fresh list of a range of `a` followed by one of `b`, optionally reversed.
+    ListJoined { first: ListRange, second: ListRange, reversed: bool },
     /// `(arr, i)`: element `i` unboxed, whether or not the buffer is packed with this kind.
     FlatArrayGetChecked(FlatElemKind),
     FlatArrayGet(FlatElemKind),

@@ -476,6 +476,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
     // them runs (phase 2).
     let mut staged: Vec<(&String, lin_ir::LinModule)> = Vec::new();
     let mut callbacks = lin_ir::closure_spec::Library::default();
+    let mut import_errors = Vec::new();
     for path in &import_order {
         if entry_imported_back && *path == entry_key {
             continue;
@@ -483,6 +484,12 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         let imp_module = imported_modules.get(path).unwrap();
         let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
         staged.push((path, cg.lower_import_ir(path, imp_module, &imported_modules, replaced, &replaced_by_path, &mut callbacks)));
+        if let Some((abs, _)) = import_sources.get(path) {
+            import_errors.extend(lin_ir::take_lowering_errors().into_iter().map(|d| d.with_file(abs.clone())));
+        }
+    }
+    if !import_errors.is_empty() {
+        return Err(CompileError::TypeCheck(import_errors));
     }
 
     // Compile the main module through LinIR.

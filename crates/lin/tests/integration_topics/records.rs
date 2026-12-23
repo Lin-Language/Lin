@@ -11715,3 +11715,151 @@ if decoded is Ps then
         assert_eq!(out, want);
     }
 }
+
+const COMPUTED_KEY_RECORD: &str = r#"type In = { "x": Int32 }
+type Ints = Int32[]
+type Shape = { "kind": "sq", "s": Int32 } | { "kind": "ci", "r": Int32 }
+type R = { "n": Int32, "f": Float64, "b": Boolean, "s": String, "a": Int32[], "in": In, "opt": Int32 | Null, "u": Int32 | String, "rs": In[], "m": { String: Int32 }, "sh": Shape, "g": (Int32) => Int32, "big": Int64, "maybe": In | Null, "t": [Int32, String] }
+val dbl = (x: Int32): Int32 => x * 2
+val keys: String[] = ["n", "f", "b", "s", "a", "in", "opt", "u", "rs", "m", "sh", "big", "maybe", "t", "nope"]
+"#;
+
+/// Every consumer of a computed-key read, over records of each kind of field, with a string key and
+/// with an integer key, on a record and on a `R | Null` receiver.
+#[test]
+fn test_record_computed_key_read_consumers() {
+    let types = [
+    (r#"In"#, r#"{ "x": 1 }"#, r#"{ "x": 2 }"#, r#"{"x": 1}"#, r#"{"x": 2}"#),
+    (r#"In | Null"#, r#"{ "x": 1 }"#, r#"null"#, r#"{"x": 1}"#, r#"null"#),
+    (r#"Shape"#, r#"{ "kind": "ci", "r": 1 }"#, r#"{ "kind": "sq", "s": 2 }"#, r#"{"kind": "ci", "r": 1}"#, r#"{"kind": "sq", "s": 2}"#),
+    (r#"Int32"#, r#"1"#, r#"2"#, r#"1"#, r#"2"#),
+    (r#"String"#, r#""one""#, r#""two""#, r#"one"#, r#"two"#),
+    (r#"In[]"#, r#"[{ "x": 1 }]"#, r#"[]"#, r#"[{"x": 1}]"#, r#"[]"#),
+    (r#"In | String"#, r#"{ "x": 1 }"#, r#""two""#, r#"{"x": 1}"#, r#"two"#),
+    ];
+    for (ty, a, b, shown_a, shown_b) in types {
+        let opt = if ty.contains("Null") { ty.to_string() } else { format!("{ty} | Null") };
+        for (keys, key, fields, key0, key1) in [
+            ("", "String", ["a", "b"], r#""a""#, r#""b""#),
+            ("type K = 0 | 1", "K", ["0", "1"], "0", "1"),
+        ] {
+            let res = if key == "K" { ty.to_string() } else { opt.clone() };
+            let record = if key == "K" { format!("{{ K: {ty} }}") } else { format!(r#"{{ "a": {ty}, "b": {ty} }}"#) };
+            let [f0, f1] = fields;
+            let out = run(&format!(
+                r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+import {{ async, await }} from "std/async"
+type In = {{ "x": Int32 }}
+type Shape = {{ "kind": "sq", "s": Int32 }} | {{ "kind": "ci", "r": Int32 }}
+{keys}
+type R = {record}
+type W = {{ "f": {res} }}
+val s: R = {{ "{f0}": {a}, "{f1}": {b} }}
+val k0: {key} = {key0}
+val k1: {key} = {key1}
+val show = (v: {res}): String => "${{v}}"
+val returned = (k: {key}): {res} => s[k]
+val captured = (): () => String =>
+  val v = s[k0]
+  return () => "${{v}}"
+val narrowed = (r: R | Null): Null =>
+  if r != null then print("${{r[k1]}}")
+val optional = (r: R | Null): Null => print("${{r[k0]}}")
+val top = s[k0]
+print("${{top}}")
+print("${{returned(k0)}}")
+print(show(s[k1]))
+print(captured()())
+val xs: ({res})[] = [s[k0]]
+xs.push(s[k1])
+print("${{xs[0]}} ${{xs[1]}}")
+val m: {{ String: {res} }} = {{}}
+m["x"] = s[k0]
+val w: W = {{ "f": s[k1] }}
+print("${{m["x"]}} ${{w["f"]}}")
+print("${{await(async(() => s[k0]))}}")
+match s[k1]
+  is Null => print("null")
+  else => print("some")
+narrowed(s)
+optional(s)
+optional(null)
+"#
+            ));
+            let matched = if shown_b == "null" { "null" } else { "some" };
+            let pair = format!("{shown_a} {shown_b}");
+            let want = [shown_a, shown_a, shown_b, shown_a, &pair, &pair, shown_a, matched, shown_b, shown_a];
+            let want: Vec<&str> = want.into_iter().chain((key == "String").then_some("null")).chain((key == "K").then_some("null")).collect();
+            assert_eq!(out, want, "{ty} by {key}");
+        }
+    }
+}
+
+/// A computed-key read of a record yields every kind of field, a missing key is null, and a
+/// container read this way is the record's own, not a copy.
+#[test]
+fn test_record_computed_key_read() {
+    let out = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ push }} from "std/array"
+import {{ for, range }} from "std/iter"
+{COMPUTED_KEY_RECORD}
+val r: R = {{ "n": 1, "f": 2.5, "b": true, "s": "str", "a": [1, 2], "in": {{ "x": 3 }}, "opt": null, "u": "u", "rs": [{{ "x": 4 }}], "m": {{ "k": 1 }}, "sh": {{ "kind": "ci", "r": 2 }}, "g": dbl, "big": 5000000000, "maybe": {{ "x": 9 }}, "t": [1, "one"] }}
+keys.for(k => print("${{r[k]}}"))
+val nested: String = "in"
+match r[nested]
+  is In => r[nested]["x"] = 30
+  else => print("no")
+val maybe: String = "maybe"
+val m = r[maybe]
+match m
+  is In => m["x"] = 90
+  else => print("no")
+val list: String = "a"
+val a = r[list]
+match a
+  is Ints => a.push(3)
+  else => print("no")
+print("${{r["in"]["x"]}} ${{r["maybe"]}} ${{r["a"]}}")
+
+type Days = {{ "0": Int32, "1": String }}
+val days: Days = {{ "0": 10, "1": "one" }}
+range(0, 3).for(i => print("${{days[i]}}"))
+"#));
+    assert_eq!(out, vec![
+        "1", "2.5", "true", "str", "[1, 2]", r#"{"x": 3}"#, "null", "u", r#"[{"x": 4}]"#, r#"{"k": 1}"#,
+        r#"{"kind": "ci", "r": 2}"#, "5000000000", r#"{"x": 9}"#, r#"[1, "one"]"#, "null",
+        r#"30 {"x": 90} [1, 2, 3]"#, "10", "one", "null",
+    ]);
+}
+
+/// Computed-key reads of heap fields leave nothing behind.
+#[test]
+fn test_record_computed_key_read_does_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+{COMPUTED_KEY_RECORD}
+var seen = 0
+type K = 0 | 1
+type Digits = {{ K: Int32 }}
+val one: K = 1
+val narrowed = (r: R | Null, k: String): Null =>
+  if r != null then
+    if r[k] != null then seen = seen + 1
+val optional = (r: R | Null, k: String): Null =>
+  if r[k] != null then seen = seen + 1
+val digit = (r: Digits | Null): Null =>
+  if r[one] != null then seen = seen + 1
+range(0, {n}).for(i =>
+  val r: R = {{ "n": i, "f": 2.5, "b": true, "s": "s${{i}}", "a": [i], "in": {{ "x": i }}, "opt": i, "u": "u${{i}}", "rs": [{{ "x": i }}], "m": {{ "k": i }}, "sh": {{ "kind": "ci", "r": i }}, "g": dbl, "big": 5000000000, "maybe": {{ "x": i }}, "t": [i, "t${{i}}"] }}
+  keys.for(k =>
+    val v = r[k]
+    if v != null then seen = seen + 1)
+  narrowed(r, "s")
+  optional(r, "in")
+  digit({{ "0": i, "1": i }}))
+print(seen > 0)
+"#);
+    assert_no_per_call_leak(prog, "record_computed_key");
+}
