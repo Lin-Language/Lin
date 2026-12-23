@@ -360,6 +360,12 @@ fn compat_inner(
         }
 
         // Union on the target side: value must be compatible with at least one variant
+        (value @ Type::Object { .. }, Type::Union(variants)) => {
+            let flags = (lenient_json, exact_literal, VIEW_ALLOWANCE.with(|v| v.get()));
+            refute_once(value, target_type, flags, || {
+                variants.iter().any(|v| compat_impl(value, v, env, lenient_json, depth, exact_literal))
+            })
+        }
         (value, Type::Union(variants)) => {
             variants.iter().any(|v| compat_impl(value, v, env, lenient_json, depth, exact_literal))
         }
@@ -732,6 +738,41 @@ fn same_container_kind(a: &Type, b: &Type) -> bool {
 
 fn anyval_into_concrete(from: &Type, to: &Type, env: Option<&TypeEnv>) -> bool {
     mentions_anyval(from, env, false, 0) && !mentions_anyval(to, env, true, 0)
+}
+
+type Flags = (bool, bool, u8);
+
+#[derive(Default)]
+struct Refuted {
+    open: u32,
+    pairs: Vec<(Type, Type, Flags)>,
+}
+
+thread_local! {
+    static REFUTED: std::cell::RefCell<Refuted> = std::cell::RefCell::default();
+}
+
+/// Answer "is this record one of these" once per pair within one comparison: each member of a
+/// recursive union asks it again of the nested records, which doubles with every level.
+fn refute_once(value: &Type, target: &Type, flags: Flags, check: impl FnOnce() -> bool) -> bool {
+    let known = REFUTED.with(|r| {
+        r.borrow().pairs.iter().any(|(v, t, f)| *f == flags && v == value && t == target)
+    });
+    if known {
+        return false;
+    }
+    REFUTED.with(|r| r.borrow_mut().open += 1);
+    let holds = check();
+    REFUTED.with(|r| {
+        let mut r = r.borrow_mut();
+        r.open -= 1;
+        if r.open == 0 {
+            r.pairs.clear();
+        } else if !holds {
+            r.pairs.push((value.clone(), target.clone(), flags));
+        }
+    });
+    holds
 }
 
 /// Apply the union compatibility rules (used by the `Stream`↔`Union` arms, which must defer to

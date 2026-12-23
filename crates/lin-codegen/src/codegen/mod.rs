@@ -4381,6 +4381,17 @@ impl<'ctx> Codegen<'ctx> {
                             if let (Some(&obj_v), Some(&val_v)) =
                                 (temp_map.get(object), temp_map.get(value))
                             {
+                                // A record with no packed layout is a map, and `R | Null` of one is a box, not
+                                // the map itself: the store dispatches on the box's tag.
+                                let dynamic = Type::TypeVar(u32::MAX);
+                                let obj_ty = if matches!(obj_ty, Type::Object { .. })
+                                    && Type::sealed_fields(obj_ty).is_none()
+                                    && matches!(func.temp_types.get(object), Some(Type::Union(_)))
+                                {
+                                    &dynamic
+                                } else {
+                                    obj_ty
+                                };
                                 debug_assert!(
                                     !(lin_ir::repr::map_store_borrows_boxed_union(obj_ty, &func.repr_of(*value)) && Self::is_union_type(val_ty)) || val_v.is_pointer_value(),
                                     "a boxed union stored into a map must reach emit_map_set as a box it passes through"
@@ -4983,12 +4994,18 @@ impl<'ctx> Codegen<'ctx> {
                                         continue;
                                     }
                                 }
+                                if from_ty.is_any_val_or_whole_number() {
+                                    let result = self.emit_anyval_whole_int(sv, to_ty);
+                                    temp_map.insert(*dst, result);
+                                    continue;
+                                }
                                 let src_repr = func.repr_of(*src);
                                 // ADR-009 (#536): an `AnyVal` box (or an unresolved type variable, which
                                 // after monomorphisation is a dynamic box too) crossing into a concrete slot is a
                                 // CHECKED unbox: a value of the wrong kind is a runtime fault, never a
                                 // reinterpretation of its payload.
                                 if Self::is_dynamic_source(from_ty)
+                                    && !from_ty.is_unchecked_any_val()
                                     && matches!(src_repr, lin_ir::repr::Repr::Boxed(_) | lin_ir::repr::Repr::Unknown)
                                     && !tested.get(&(block.id, *src)).is_some_and(|ts| ts.contains(to_ty))
                                     && statically_typed.get(src) != Some(to_ty)

@@ -1,0 +1,929 @@
+// The tag of a tagged union, read in every way, before and after the arm that narrows it.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { toJson } from "std/json"
+val takes = (s: String): String => "took ${s}"
+type M2a = { "t": "a", "f": Float64, "k": T2 | Null }
+type M2b = { "t": "b", "f": Int64 | String, "k": T2 | Null }
+type T2 = M2a | M2b
+val type2 = (v: T2): Null =>
+  match v
+    is M2a =>
+      print("${v["t"] == "a"} ${v["t"] != "a"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held0 = [v["t"], v["t"]]
+      print(toString(held0))
+      print(takes(v["t"]))
+      val keyed0: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed0))
+      val kept0: String = v["t"]
+      print(kept0)
+      match v
+        is M2a =>
+          print("${v["t"] == "a"} ${v["t"] != "a"}")
+          print(v["t"])
+          print("<${v["t"]}>")
+          print(toJson(v["t"]))
+          val heldn0 = [v["t"], v["t"]]
+          print(toString(heldn0))
+          print(takes(v["t"]))
+          val keyedn0: { String: Int32 } = { [v["t"]]: 1 }
+          print(toString(keyedn0))
+          val keptn0: String = v["t"]
+          print(keptn0)
+        else => print("wrong")
+    is M2b =>
+      print("${v["t"] == "b"} ${v["t"] != "b"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held1 = [v["t"], v["t"]]
+      print(toString(held1))
+      print(takes(v["t"]))
+      val keyed1: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed1))
+      val kept1: String = v["t"]
+      print(kept1)
+  return null
+val object2 = (v: T2): Null =>
+  match v
+    is { "t": "a" } =>
+      print("${v["t"] == "a"} ${v["t"] != "a"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held0 = [v["t"], v["t"]]
+      print(toString(held0))
+      print(takes(v["t"]))
+      val keyed0: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed0))
+      val kept0: String = v["t"]
+      print(kept0)
+    is { "t": "b" } =>
+      print("${v["t"] == "b"} ${v["t"] != "b"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held1 = [v["t"], v["t"]]
+      print(toString(held1))
+      print(takes(v["t"]))
+      val keyed1: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed1))
+      val kept1: String = v["t"]
+      print(kept1)
+  return null
+val guard2 = (v: T2): Null =>
+  match v
+    is M2a when v["t"] == "a" =>
+      print("${v["t"] == "a"} ${v["t"] != "a"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held0 = [v["t"], v["t"]]
+      print(toString(held0))
+      print(takes(v["t"]))
+      val keyed0: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed0))
+      val kept0: String = v["t"]
+      print(kept0)
+    is M2b when v["t"] == "b" =>
+      print("${v["t"] == "b"} ${v["t"] != "b"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held1 = [v["t"], v["t"]]
+      print(toString(held1))
+      print(takes(v["t"]))
+      val keyed1: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed1))
+      val kept1: String = v["t"]
+      print(kept1)
+    else => print("wrong")
+  return null
+val else2 = (v: T2): Null =>
+  match v
+    is M2a =>
+      print("${v["t"] == "a"} ${v["t"] != "a"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held0 = [v["t"], v["t"]]
+      print(toString(held0))
+      print(takes(v["t"]))
+      val keyed0: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed0))
+      val kept0: String = v["t"]
+      print(kept0)
+    else =>
+      print("${v["t"] == "b"} ${v["t"] != "b"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val heldlast = [v["t"], v["t"]]
+      print(toString(heldlast))
+      print(takes(v["t"]))
+      val keyedlast: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyedlast))
+      val keptlast: String = v["t"]
+      print(keptlast)
+  return null
+val free2 = (v: T2): Null =>
+  print(v["t"])
+  print(toJson(v["t"]))
+  print(takes(v["t"]))
+  return null
+val if2 = (v: T2): Null =>
+  if v is M2a then
+    print("${v["t"] == "a"} ${v["t"] != "a"}")
+    print(v["t"])
+    print("<${v["t"]}>")
+    print(toJson(v["t"]))
+    val held0 = [v["t"], v["t"]]
+    print(toString(held0))
+    print(takes(v["t"]))
+    val keyed0: { String: Int32 } = { [v["t"]]: 1 }
+    print(toString(keyed0))
+    val kept0: String = v["t"]
+    print(kept0)
+  if v is M2b then
+    print("${v["t"] == "b"} ${v["t"] != "b"}")
+    print(v["t"])
+    print("<${v["t"]}>")
+    print(toJson(v["t"]))
+    val held1 = [v["t"], v["t"]]
+    print(toString(held1))
+    print(takes(v["t"]))
+    val keyed1: { String: Int32 } = { [v["t"]]: 1 }
+    print(toString(keyed1))
+    val kept1: String = v["t"]
+    print(kept1)
+  return null
+type M3a = { "t": "a", "f": Boolean, "k": T3 | Null }
+type M3b = { "t": "b", "f": Int32, "k": T3 | Null }
+type M3c = { "t": "c", "f": Float64, "k": T3 | Null }
+type T3 = M3a | M3b | M3c
+val type3 = (v: T3): Null =>
+  match v
+    is M3a =>
+      print("${v["t"] == "a"} ${v["t"] != "a"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held0 = [v["t"], v["t"]]
+      print(toString(held0))
+      print(takes(v["t"]))
+      val keyed0: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed0))
+      val kept0: String = v["t"]
+      print(kept0)
+      match v
+        is M3a =>
+          print("${v["t"] == "a"} ${v["t"] != "a"}")
+          print(v["t"])
+          print("<${v["t"]}>")
+          print(toJson(v["t"]))
+          val heldn0 = [v["t"], v["t"]]
+          print(toString(heldn0))
+          print(takes(v["t"]))
+          val keyedn0: { String: Int32 } = { [v["t"]]: 1 }
+          print(toString(keyedn0))
+          val keptn0: String = v["t"]
+          print(keptn0)
+        else => print("wrong")
+    is M3b =>
+      print("${v["t"] == "b"} ${v["t"] != "b"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held1 = [v["t"], v["t"]]
+      print(toString(held1))
+      print(takes(v["t"]))
+      val keyed1: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed1))
+      val kept1: String = v["t"]
+      print(kept1)
+    is M3c =>
+      print("${v["t"] == "c"} ${v["t"] != "c"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held2 = [v["t"], v["t"]]
+      print(toString(held2))
+      print(takes(v["t"]))
+      val keyed2: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed2))
+      val kept2: String = v["t"]
+      print(kept2)
+  return null
+val object3 = (v: T3): Null =>
+  match v
+    is { "t": "a" } =>
+      print("${v["t"] == "a"} ${v["t"] != "a"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held0 = [v["t"], v["t"]]
+      print(toString(held0))
+      print(takes(v["t"]))
+      val keyed0: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed0))
+      val kept0: String = v["t"]
+      print(kept0)
+    is { "t": "b" } =>
+      print("${v["t"] == "b"} ${v["t"] != "b"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held1 = [v["t"], v["t"]]
+      print(toString(held1))
+      print(takes(v["t"]))
+      val keyed1: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed1))
+      val kept1: String = v["t"]
+      print(kept1)
+    is { "t": "c" } =>
+      print("${v["t"] == "c"} ${v["t"] != "c"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held2 = [v["t"], v["t"]]
+      print(toString(held2))
+      print(takes(v["t"]))
+      val keyed2: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed2))
+      val kept2: String = v["t"]
+      print(kept2)
+  return null
+val guard3 = (v: T3): Null =>
+  match v
+    is M3a when v["t"] == "a" =>
+      print("${v["t"] == "a"} ${v["t"] != "a"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held0 = [v["t"], v["t"]]
+      print(toString(held0))
+      print(takes(v["t"]))
+      val keyed0: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed0))
+      val kept0: String = v["t"]
+      print(kept0)
+    is M3b when v["t"] == "b" =>
+      print("${v["t"] == "b"} ${v["t"] != "b"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held1 = [v["t"], v["t"]]
+      print(toString(held1))
+      print(takes(v["t"]))
+      val keyed1: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed1))
+      val kept1: String = v["t"]
+      print(kept1)
+    is M3c when v["t"] == "c" =>
+      print("${v["t"] == "c"} ${v["t"] != "c"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held2 = [v["t"], v["t"]]
+      print(toString(held2))
+      print(takes(v["t"]))
+      val keyed2: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed2))
+      val kept2: String = v["t"]
+      print(kept2)
+    else => print("wrong")
+  return null
+val else3 = (v: T3): Null =>
+  match v
+    is M3a =>
+      print("${v["t"] == "a"} ${v["t"] != "a"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held0 = [v["t"], v["t"]]
+      print(toString(held0))
+      print(takes(v["t"]))
+      val keyed0: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed0))
+      val kept0: String = v["t"]
+      print(kept0)
+    is M3b =>
+      print("${v["t"] == "b"} ${v["t"] != "b"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held1 = [v["t"], v["t"]]
+      print(toString(held1))
+      print(takes(v["t"]))
+      val keyed1: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed1))
+      val kept1: String = v["t"]
+      print(kept1)
+    else =>
+      print("${v["t"] == "c"} ${v["t"] != "c"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val heldlast = [v["t"], v["t"]]
+      print(toString(heldlast))
+      print(takes(v["t"]))
+      val keyedlast: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyedlast))
+      val keptlast: String = v["t"]
+      print(keptlast)
+  return null
+val free3 = (v: T3): Null =>
+  print(v["t"])
+  print(toJson(v["t"]))
+  print(takes(v["t"]))
+  return null
+val if3 = (v: T3): Null =>
+  if v is M3a then
+    print("${v["t"] == "a"} ${v["t"] != "a"}")
+    print(v["t"])
+    print("<${v["t"]}>")
+    print(toJson(v["t"]))
+    val held0 = [v["t"], v["t"]]
+    print(toString(held0))
+    print(takes(v["t"]))
+    val keyed0: { String: Int32 } = { [v["t"]]: 1 }
+    print(toString(keyed0))
+    val kept0: String = v["t"]
+    print(kept0)
+  if v is M3b then
+    print("${v["t"] == "b"} ${v["t"] != "b"}")
+    print(v["t"])
+    print("<${v["t"]}>")
+    print(toJson(v["t"]))
+    val held1 = [v["t"], v["t"]]
+    print(toString(held1))
+    print(takes(v["t"]))
+    val keyed1: { String: Int32 } = { [v["t"]]: 1 }
+    print(toString(keyed1))
+    val kept1: String = v["t"]
+    print(kept1)
+  if v is M3c then
+    print("${v["t"] == "c"} ${v["t"] != "c"}")
+    print(v["t"])
+    print("<${v["t"]}>")
+    print(toJson(v["t"]))
+    val held2 = [v["t"], v["t"]]
+    print(toString(held2))
+    print(takes(v["t"]))
+    val keyed2: { String: Int32 } = { [v["t"]]: 1 }
+    print(toString(keyed2))
+    val kept2: String = v["t"]
+    print(kept2)
+  return null
+type M4a = { "t": "a", "f": Boolean, "k": T4 | Null }
+type M4b = { "t": "b", "f": Int32, "k": T4 | Null }
+type M4c = { "t": "c", "f": Float64, "k": T4 | Null }
+type M4d = { "t": "d", "f": Int64 | String, "k": T4 | Null }
+type T4 = M4a | M4b | M4c | M4d
+val type4 = (v: T4): Null =>
+  match v
+    is M4a =>
+      print("${v["t"] == "a"} ${v["t"] != "a"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held0 = [v["t"], v["t"]]
+      print(toString(held0))
+      print(takes(v["t"]))
+      val keyed0: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed0))
+      val kept0: String = v["t"]
+      print(kept0)
+      match v
+        is M4a =>
+          print("${v["t"] == "a"} ${v["t"] != "a"}")
+          print(v["t"])
+          print("<${v["t"]}>")
+          print(toJson(v["t"]))
+          val heldn0 = [v["t"], v["t"]]
+          print(toString(heldn0))
+          print(takes(v["t"]))
+          val keyedn0: { String: Int32 } = { [v["t"]]: 1 }
+          print(toString(keyedn0))
+          val keptn0: String = v["t"]
+          print(keptn0)
+        else => print("wrong")
+    is M4b =>
+      print("${v["t"] == "b"} ${v["t"] != "b"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held1 = [v["t"], v["t"]]
+      print(toString(held1))
+      print(takes(v["t"]))
+      val keyed1: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed1))
+      val kept1: String = v["t"]
+      print(kept1)
+    is M4c =>
+      print("${v["t"] == "c"} ${v["t"] != "c"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held2 = [v["t"], v["t"]]
+      print(toString(held2))
+      print(takes(v["t"]))
+      val keyed2: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed2))
+      val kept2: String = v["t"]
+      print(kept2)
+    is M4d =>
+      print("${v["t"] == "d"} ${v["t"] != "d"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held3 = [v["t"], v["t"]]
+      print(toString(held3))
+      print(takes(v["t"]))
+      val keyed3: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed3))
+      val kept3: String = v["t"]
+      print(kept3)
+  return null
+val object4 = (v: T4): Null =>
+  match v
+    is { "t": "a" } =>
+      print("${v["t"] == "a"} ${v["t"] != "a"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held0 = [v["t"], v["t"]]
+      print(toString(held0))
+      print(takes(v["t"]))
+      val keyed0: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed0))
+      val kept0: String = v["t"]
+      print(kept0)
+    is { "t": "b" } =>
+      print("${v["t"] == "b"} ${v["t"] != "b"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held1 = [v["t"], v["t"]]
+      print(toString(held1))
+      print(takes(v["t"]))
+      val keyed1: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed1))
+      val kept1: String = v["t"]
+      print(kept1)
+    is { "t": "c" } =>
+      print("${v["t"] == "c"} ${v["t"] != "c"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held2 = [v["t"], v["t"]]
+      print(toString(held2))
+      print(takes(v["t"]))
+      val keyed2: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed2))
+      val kept2: String = v["t"]
+      print(kept2)
+    is { "t": "d" } =>
+      print("${v["t"] == "d"} ${v["t"] != "d"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held3 = [v["t"], v["t"]]
+      print(toString(held3))
+      print(takes(v["t"]))
+      val keyed3: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed3))
+      val kept3: String = v["t"]
+      print(kept3)
+  return null
+val guard4 = (v: T4): Null =>
+  match v
+    is M4a when v["t"] == "a" =>
+      print("${v["t"] == "a"} ${v["t"] != "a"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held0 = [v["t"], v["t"]]
+      print(toString(held0))
+      print(takes(v["t"]))
+      val keyed0: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed0))
+      val kept0: String = v["t"]
+      print(kept0)
+    is M4b when v["t"] == "b" =>
+      print("${v["t"] == "b"} ${v["t"] != "b"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held1 = [v["t"], v["t"]]
+      print(toString(held1))
+      print(takes(v["t"]))
+      val keyed1: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed1))
+      val kept1: String = v["t"]
+      print(kept1)
+    is M4c when v["t"] == "c" =>
+      print("${v["t"] == "c"} ${v["t"] != "c"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held2 = [v["t"], v["t"]]
+      print(toString(held2))
+      print(takes(v["t"]))
+      val keyed2: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed2))
+      val kept2: String = v["t"]
+      print(kept2)
+    is M4d when v["t"] == "d" =>
+      print("${v["t"] == "d"} ${v["t"] != "d"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held3 = [v["t"], v["t"]]
+      print(toString(held3))
+      print(takes(v["t"]))
+      val keyed3: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed3))
+      val kept3: String = v["t"]
+      print(kept3)
+    else => print("wrong")
+  return null
+val else4 = (v: T4): Null =>
+  match v
+    is M4a =>
+      print("${v["t"] == "a"} ${v["t"] != "a"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held0 = [v["t"], v["t"]]
+      print(toString(held0))
+      print(takes(v["t"]))
+      val keyed0: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed0))
+      val kept0: String = v["t"]
+      print(kept0)
+    is M4b =>
+      print("${v["t"] == "b"} ${v["t"] != "b"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held1 = [v["t"], v["t"]]
+      print(toString(held1))
+      print(takes(v["t"]))
+      val keyed1: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed1))
+      val kept1: String = v["t"]
+      print(kept1)
+    is M4c =>
+      print("${v["t"] == "c"} ${v["t"] != "c"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val held2 = [v["t"], v["t"]]
+      print(toString(held2))
+      print(takes(v["t"]))
+      val keyed2: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyed2))
+      val kept2: String = v["t"]
+      print(kept2)
+    else =>
+      print("${v["t"] == "d"} ${v["t"] != "d"}")
+      print(v["t"])
+      print("<${v["t"]}>")
+      print(toJson(v["t"]))
+      val heldlast = [v["t"], v["t"]]
+      print(toString(heldlast))
+      print(takes(v["t"]))
+      val keyedlast: { String: Int32 } = { [v["t"]]: 1 }
+      print(toString(keyedlast))
+      val keptlast: String = v["t"]
+      print(keptlast)
+  return null
+val free4 = (v: T4): Null =>
+  print(v["t"])
+  print(toJson(v["t"]))
+  print(takes(v["t"]))
+  return null
+val if4 = (v: T4): Null =>
+  if v is M4a then
+    print("${v["t"] == "a"} ${v["t"] != "a"}")
+    print(v["t"])
+    print("<${v["t"]}>")
+    print(toJson(v["t"]))
+    val held0 = [v["t"], v["t"]]
+    print(toString(held0))
+    print(takes(v["t"]))
+    val keyed0: { String: Int32 } = { [v["t"]]: 1 }
+    print(toString(keyed0))
+    val kept0: String = v["t"]
+    print(kept0)
+  if v is M4b then
+    print("${v["t"] == "b"} ${v["t"] != "b"}")
+    print(v["t"])
+    print("<${v["t"]}>")
+    print(toJson(v["t"]))
+    val held1 = [v["t"], v["t"]]
+    print(toString(held1))
+    print(takes(v["t"]))
+    val keyed1: { String: Int32 } = { [v["t"]]: 1 }
+    print(toString(keyed1))
+    val kept1: String = v["t"]
+    print(kept1)
+  if v is M4c then
+    print("${v["t"] == "c"} ${v["t"] != "c"}")
+    print(v["t"])
+    print("<${v["t"]}>")
+    print(toJson(v["t"]))
+    val held2 = [v["t"], v["t"]]
+    print(toString(held2))
+    print(takes(v["t"]))
+    val keyed2: { String: Int32 } = { [v["t"]]: 1 }
+    print(toString(keyed2))
+    val kept2: String = v["t"]
+    print(kept2)
+  if v is M4d then
+    print("${v["t"] == "d"} ${v["t"] != "d"}")
+    print(v["t"])
+    print("<${v["t"]}>")
+    print(toJson(v["t"]))
+    val held3 = [v["t"], v["t"]]
+    print(toString(held3))
+    print(takes(v["t"]))
+    val keyed3: { String: Int32 } = { [v["t"]]: 1 }
+    print(toString(keyed3))
+    val kept3: String = v["t"]
+    print(kept3)
+  return null
+type2({
+  "t": "a",
+  "f": 1.5,
+  "k": null
+})
+type2({
+  "t": "b",
+  "f": "u",
+  "k": null
+})
+object2({
+  "t": "a",
+  "f": 1.5,
+  "k": null
+})
+object2({
+  "t": "b",
+  "f": "u",
+  "k": null
+})
+guard2({
+  "t": "a",
+  "f": 1.5,
+  "k": null
+})
+guard2({
+  "t": "b",
+  "f": "u",
+  "k": null
+})
+else2({
+  "t": "a",
+  "f": 1.5,
+  "k": null
+})
+else2({
+  "t": "b",
+  "f": "u",
+  "k": null
+})
+free2({
+  "t": "a",
+  "f": 1.5,
+  "k": null
+})
+free2({
+  "t": "b",
+  "f": "u",
+  "k": null
+})
+if2({
+  "t": "a",
+  "f": 1.5,
+  "k": null
+})
+if2({
+  "t": "b",
+  "f": "u",
+  "k": null
+})
+type3({
+  "t": "a",
+  "f": true,
+  "k": null
+})
+type3({
+  "t": "b",
+  "f": 7,
+  "k": null
+})
+type3({
+  "t": "c",
+  "f": 1.5,
+  "k": null
+})
+object3({
+  "t": "a",
+  "f": true,
+  "k": null
+})
+object3({
+  "t": "b",
+  "f": 7,
+  "k": null
+})
+object3({
+  "t": "c",
+  "f": 1.5,
+  "k": null
+})
+guard3({
+  "t": "a",
+  "f": true,
+  "k": null
+})
+guard3({
+  "t": "b",
+  "f": 7,
+  "k": null
+})
+guard3({
+  "t": "c",
+  "f": 1.5,
+  "k": null
+})
+else3({
+  "t": "a",
+  "f": true,
+  "k": null
+})
+else3({
+  "t": "b",
+  "f": 7,
+  "k": null
+})
+else3({
+  "t": "c",
+  "f": 1.5,
+  "k": null
+})
+free3({
+  "t": "a",
+  "f": true,
+  "k": null
+})
+free3({
+  "t": "b",
+  "f": 7,
+  "k": null
+})
+free3({
+  "t": "c",
+  "f": 1.5,
+  "k": null
+})
+if3({
+  "t": "a",
+  "f": true,
+  "k": null
+})
+if3({
+  "t": "b",
+  "f": 7,
+  "k": null
+})
+if3({
+  "t": "c",
+  "f": 1.5,
+  "k": null
+})
+type4({
+  "t": "a",
+  "f": true,
+  "k": null
+})
+type4({
+  "t": "b",
+  "f": 7,
+  "k": null
+})
+type4({
+  "t": "c",
+  "f": 1.5,
+  "k": null
+})
+type4({
+  "t": "d",
+  "f": "u",
+  "k": null
+})
+object4({
+  "t": "a",
+  "f": true,
+  "k": null
+})
+object4({
+  "t": "b",
+  "f": 7,
+  "k": null
+})
+object4({
+  "t": "c",
+  "f": 1.5,
+  "k": null
+})
+object4({
+  "t": "d",
+  "f": "u",
+  "k": null
+})
+guard4({
+  "t": "a",
+  "f": true,
+  "k": null
+})
+guard4({
+  "t": "b",
+  "f": 7,
+  "k": null
+})
+guard4({
+  "t": "c",
+  "f": 1.5,
+  "k": null
+})
+guard4({
+  "t": "d",
+  "f": "u",
+  "k": null
+})
+else4({
+  "t": "a",
+  "f": true,
+  "k": null
+})
+else4({
+  "t": "b",
+  "f": 7,
+  "k": null
+})
+else4({
+  "t": "c",
+  "f": 1.5,
+  "k": null
+})
+else4({
+  "t": "d",
+  "f": "u",
+  "k": null
+})
+free4({
+  "t": "a",
+  "f": true,
+  "k": null
+})
+free4({
+  "t": "b",
+  "f": 7,
+  "k": null
+})
+free4({
+  "t": "c",
+  "f": 1.5,
+  "k": null
+})
+free4({
+  "t": "d",
+  "f": "u",
+  "k": null
+})
+if4({
+  "t": "a",
+  "f": true,
+  "k": null
+})
+if4({
+  "t": "b",
+  "f": 7,
+  "k": null
+})
+if4({
+  "t": "c",
+  "f": 1.5,
+  "k": null
+})
+if4({
+  "t": "d",
+  "f": "u",
+  "k": null
+})

@@ -12249,3 +12249,308 @@ print(m)
         assert_eq!(out, want);
     }
 }
+
+// #1214: a merge of nothing but `null` literals is the null pointer, whatever union it is typed as.
+#[test]
+fn test_a_merge_of_only_null_constants_compiles() {
+    let src = r##"import { print } from "std/io"
+import { length, push } from "std/array"
+import { for, range } from "std/iter"
+type W = { "x": Int32 }
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type N = { "v": Int32, "next": N | Null }
+val show = (w: W | Null): Null => print(w)
+val zz = (p: W | Null): Null =>
+  val flag = length([1, 2, 3]) > 2
+  val v0: W | Null = null
+  val v1: W | Null = if flag then v0 else v0
+  var t2: W | Null = v1
+  val v2: W | Null = t2
+  print(v2)
+  val m: W | Null = match flag
+    is Boolean => v0
+    else => v0
+  print(m)
+  show(m)
+  val nest: W | Null = if flag then (if flag then v0 else v0) else v1
+  print(nest)
+  t2 = p
+  print(t2)
+  val l: (W | Null)[] = []
+  l.push(if flag then v0 else v0)
+  print(l)
+  val s0: C | Q | Null = null
+  val s1: C | Q | Null = if flag then s0 else s0
+  var s2: C | Q | Null = s1
+  print(s2)
+  if flag then s2 = { "kind": "q", "w": 1 }
+  print(s2)
+  val n0: N | Null = null
+  val n1: N | Null = if flag then n0 else n0
+  print(n1)
+  val j: AnyVal = if flag then v0 else v0
+  print(j)
+  val r: { "g": W | Null } = { "g": if flag then v0 else v0 }
+  print(r)
+  if v1 != null then print(v1["x"]) else print("none")
+  range(0, 3).for(i =>
+    var a: W | Null = if i > 1 then v0 else v0
+    print(a)
+    a = { "x": i }
+    print(a)
+  )
+  val back = (): W | Null => if flag then v0 else v0
+  print(back())
+zz({ "x": 5 })
+"##;
+    let want = [
+        r#"null"#,
+        r#"null"#,
+        r#"null"#,
+        r#"null"#,
+        r#"{"x": 5}"#,
+        r#"[null]"#,
+        r#"null"#,
+        r#"{"kind": "q", "w": 1}"#,
+        r#"null"#,
+        r#"null"#,
+        r#"{"g": null}"#,
+        r#"none"#,
+        r#"null"#,
+        r#"{"x": 0}"#,
+        r#"null"#,
+        r#"{"x": 1}"#,
+        r#"null"#,
+        r#"{"x": 2}"#,
+        r#"null"#,
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// #1217
+#[test]
+fn test_a_tuple_slot_of_a_union_holds_a_literal_as_the_union() {
+    let src = r##"import { print } from "std/io"
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type E = C | Q
+type T = [E, Int32]
+type H = { "t": T }
+val set = (e: E | Null, n: Int32): Null =>
+  if e is Q then e["w"] = n
+val id = <X>(x: X): X => x
+val mk = (): T => [{ "kind": "q", "w": 1 }, 1]
+val direct: [E, Int32] = [{ "kind": "q", "w": 1 }, 1]
+set(direct[0], 2)
+print(direct)
+val returned = mk()
+set(returned[0], 3)
+print(returned)
+val h: H = { "t": [{ "kind": "q", "w": 1 }, 1] }
+set(h["t"][0], 4)
+print(h)
+val l: T[] = [[{ "kind": "q", "w": 1 }, 1]]
+set(l[0][0], 5)
+print(l)
+val m: { String: T } = { "k": [{ "kind": "q", "w": 1 }, 1] }
+val got = m["k"]
+if got != null then set(got[0], 6)
+print(m)
+val n: [E | Null, Int32] = [{ "kind": "q", "w": 1 }, 1]
+set(n[0], 7)
+print(n)
+val g: T = id([{ "kind": "q", "w": 1 }, 1])
+set(g[0], 8)
+print(g)
+"##;
+    let want = [
+        r#"[{"kind": "q", "w": 2}, 1]"#,
+        r#"[{"kind": "q", "w": 3}, 1]"#,
+        r#"{"t": [{"kind": "q", "w": 4}, 1]}"#,
+        r#"[[{"kind": "q", "w": 5}, 1]]"#,
+        r#"{"k": [{"kind": "q", "w": 6}, 1]}"#,
+        r#"[{"kind": "q", "w": 7}, 1]"#,
+        r#"[{"kind": "q", "w": 8}, 1]"#,
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// #1219
+#[test]
+fn test_set_and_push_on_a_nested_list_of_a_union_store_the_union() {
+    let src = r##"import { print } from "std/io"
+import { set, push } from "std/array"
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type E = C | Q
+type N = { "kind": "leaf", "w": Int32 } | { "kind": "node", "kids": N[] }
+type H = { "list": E[], "deep": E[][] }
+val setS = (v: E): Null =>
+  match v
+    is C => v["r"] = 9
+    is Q => v["w"] = 9
+val bump = (v: N): Null =>
+  if v["kind"] == "leaf" then v["w"] = 9
+val q = (n: Int32): E => { "kind": "q", "w": n }
+val run = (): Null =>
+  val xs: E[] = [q(1)]
+  val g: E[][] = [xs]
+  set(g[0], 0, { "kind": "q", "w": 2 })
+  setS(xs[0])
+  print("set literal ${xs}")
+  val new: E = q(3)
+  set(g[0], 0, new)
+  setS(g[0][0])
+  print("set declared ${xs} ${new}")
+  push(g[0], { "kind": "q", "w": 4 })
+  setS(g[0][1])
+  print("push ${xs}")
+  val h: H = { "list": [q(1)], "deep": [[q(1)]] }
+  val l = h["list"]
+  set(h["list"], 0, { "kind": "q", "w": 5 })
+  setS(l[0])
+  print("field set ${l}")
+  push(h["deep"][0], q(6))
+  setS(h["deep"][0][1])
+  print("deep push ${h["deep"]}")
+  val m: { String: E[] } = { "k": [q(1)] }
+  val ml = m["k"]
+  if ml != null then
+    push(ml, q(7))
+    setS(ml[1])
+  print("map ${m}")
+  val ks: N[] = [{ "kind": "leaf", "w": 1 }]
+  val kk: N[][] = [ks]
+  push(kk[0], { "kind": "leaf", "w": 2 })
+  bump(kk[0][1])
+  print("recursive ${ks}")
+
+run()
+"##;
+    let want = [
+        r#"set literal [{"kind": "q", "w": 9}]"#,
+        r#"set declared [{"kind": "q", "w": 9}] {"kind": "q", "w": 9}"#,
+        r#"push [{"kind": "q", "w": 9}, {"kind": "q", "w": 9}]"#,
+        r#"field set [{"kind": "q", "w": 9}]"#,
+        r#"deep push [[{"kind": "q", "w": 1}, {"kind": "q", "w": 9}]]"#,
+        r#"map {"k": [{"kind": "q", "w": 1}, {"kind": "q", "w": 9}]}"#,
+        r#"recursive [{"kind": "leaf", "w": 1}, {"kind": "leaf", "w": 9}]"#,
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// #1227: a variant's recursive field is at the offset that variant's own layout gives it.
+#[test]
+fn test_a_recursive_field_at_a_different_offset_in_each_variant_is_kept() {
+    let src = include_str!("../fixtures/sum_child_offsets.lin");
+    let want: Vec<String> = include_str!("../fixtures/sum_child_offsets.out").lines().map(String::from).collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_fields_shared_by_union_members_are_read_at_each_members_offset() {
+    let src = include_str!("../fixtures/union_shared_fields.lin");
+    let want: Vec<String> = include_str!("../fixtures/union_shared_fields.out").lines().map(String::from).collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// #1231: a tag is not a field of the packed variant, so reading it takes it from the node's tag.
+#[test]
+fn test_the_tag_of_a_narrowed_tagged_union_reads_as_its_literal() {
+    let src = include_str!("../fixtures/sum_tag_reads.lin");
+    let want: Vec<String> = include_str!("../fixtures/sum_tag_reads.out").lines().map(String::from).collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_a_tag_is_read_through_patterns_computed_keys_and_narrowing() {
+    for (src, want) in [(TAG_THROUGH_PATTERNS, &[r#"pat a a"#, r#"key a"#, r#"narrowed a 1"#, r#"two a"#, r#"a"#, r#"pat b b"#, r#"other b b"#, r#"two b"#, r#"b"#, r#"pat c c"#, r#"other c c"#, r#"c"#, r#"["a", "b", "c"]"#] as &[&str]), (INTEGER_TAGS, &[r#"true false 1"#, r#"1"#, r#"[1]"#, r#"took 1"#, r#"true false 2"#, r#"2"#, r#"[2]"#, r#"took 2"#, r#"true false 3"#, r#"3"#, r#"[3]"#, r#"took 3"#])] {
+        assert_eq!(run(src), want);
+        if let Some(out) = run_asan_case(src, true, true) {
+            assert_eq!(out, want);
+        }
+    }
+}
+
+const TAG_THROUGH_PATTERNS: &str = r##"import { print } from "std/io"
+import { map, for } from "std/iter"
+type MA = { "t": "a", "n": Int32 }
+type MB = { "t": "b", "s": String }
+type MC = { "t": "c", "f": Float64 }
+type T = MA | MB | MC
+val tagOf = (v: T): String => v["t"]
+val f = (v: T): Null =>
+  match v
+    has { "t": t } => print("pat ${t} ${tagOf(v)}")
+    else => print("none")
+  val key = "t"
+  match v
+    is MA => print("key ${v[key]}")
+    else => print("other ${v["t"]} ${v[key]}")
+  if v["t"] == "a" then
+    print("narrowed ${v["t"]} ${v["n"]}")
+  if v is MA || v is MB then
+    print("two ${v["t"]}")
+  val { "t": d } = v
+  print(d)
+  return null
+val all: T[] = [{ "t": "a", "n": 1 }, { "t": "b", "s": "x" }, { "t": "c", "f": 1.5 }]
+all.for(x => f(x))
+print(all.map((x: T) => x["t"]))
+"##;
+
+const INTEGER_TAGS: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { toJson } from "std/json"
+type A = { "t": 1, "n": Int32 }
+type B = { "t": 2, "s": String }
+type C = { "t": 3, "f": Float64 }
+type T = A | B | C
+val takes = (i: Int32): String => "took ${i}"
+val f = (v: T): Null =>
+  match v
+    is A =>
+      print("${v["t"] == 1} ${v["t"] != 1} ${v["t"]}")
+      print(toJson(v["t"]))
+      print(toString([v["t"]]))
+      print(takes(v["t"]))
+    is B =>
+      print("${v["t"] == 2} ${v["t"] != 2} ${v["t"]}")
+      print(toJson(v["t"]))
+      print(toString([v["t"]]))
+      print(takes(v["t"]))
+    is C =>
+      print("${v["t"] == 3} ${v["t"] != 3} ${v["t"]}")
+      print(toJson(v["t"]))
+      print(toString([v["t"]]))
+      print(takes(v["t"]))
+  return null
+f({ "t": 1, "n": 1 })
+f({ "t": 2, "s": "x" })
+f({ "t": 3, "f": 1.5 })
+"##;
