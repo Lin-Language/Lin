@@ -12060,6 +12060,8 @@ val round = (i: Int32): Int32 =>
       total = total + 1
   )
   range(0, 3).for(k => total = total + (if anys[k] is String then 1 else 2))
+  val rs: (R | Null)[] = [{{ "n": i, "name": "r${{i}}" }}, null]
+  range(0, 2).for(k => total = total + (if rs[k] is Null then 1 else 0))
   xs[0] = "gone"
   return total + kept.length()
 
@@ -12067,7 +12069,7 @@ print("${{range(0, {n}).reduce(0, (a, i) => (a + round(i)) % 100000)}}")
 "#
         )
     };
-    assert_eq!(run(&prog(4)), vec!["42"]);
+    assert_eq!(run(&prog(4)), vec!["46"]);
     assert!(build_ir(&prog(4)).contains("@lin_array_get_into("), "the element read no longer uses stack storage");
     assert_no_per_call_leak(prog, "union_elem_stack");
 }
