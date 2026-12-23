@@ -1351,7 +1351,6 @@ fn test_comment_edit_does_not_change_declaration_ids_or_dependent_cache_keys() {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let ws = workspace_root();
     let dir = ws.join(format!("target/lin_tag_cmt_{}", id));
-    let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("lib.lin"), "export type Node = { \"v\": Int32, \"next\": Node | Null }\nexport val one = (): Node => { \"v\": 1, \"next\": null }\n").unwrap();
     fs::write(dir.join("mid.lin"), "import { Node, one } from \"./lib\"\nexport val head = (): Node => one()\n").unwrap();
@@ -1385,7 +1384,6 @@ fn test_comment_edit_does_not_change_declaration_ids_or_dependent_cache_keys() {
     assert_eq!(new_sigs, 1, "only lib.lin's own key may change after a comment edit; before={mid_sig_before:?} after={after:?}");
     let run_out = Command::new(&bin).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "1");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2452,7 +2450,6 @@ print("${total}${id(1.5)}${id("s")}${length(words)}${length(fs)}")
             "LLVM IR differs between builds of the same program (round {round}); some emission order depends on HashMap iteration"
         );
     }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 fn build_test_shared_lib(dir: &Path, name: &str, c_src: &str) -> bool {
@@ -2999,7 +2996,6 @@ print("${total}")
         assert!(!ir.contains("store <4 x double>"), "LIN_LAYOUT_FLAGS={layout} lost the SLP cap");
     }
     assert!(optimised_ir(&[("LIN_SLP_MAX_BITS", "256")]).contains("store <4 x double>"), "the escape hatch had no effect");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3147,4 +3143,27 @@ fn test_fmt_keeps_an_else_block_that_starts_with_an_if() {
   )
 "#;
     assert_eq!(fmt(chain), chain);
+}
+
+#[test]
+fn test_lin_run_reports_the_signal_that_killed_the_program() {
+    let dir = TempProject::new("run_signal", &[]);
+    let run_program = |name: &str, body: &str| {
+        let path = dir.path(&format!("{name}.lin"));
+        fs::write(&path, format!("import {{ print }} from \"std/io\"\nimport {{ shell }} from \"std/process\"\n{body}")).unwrap();
+        let out = lin_cmd().args(["run", path.as_str()]).output().expect("failed to invoke lin run");
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let killed = |signal: &str| format!("print(\"before\")\nshell(\"kill -{signal} $PPID\")\nprint(\"after\")\n");
+    for (signal, number, message) in [
+        ("SEGV", 11, "the program crashed: segmentation fault (signal 11)\n"),
+        ("ABRT", 6, "the program crashed: aborted (signal 6)\n"),
+        ("INT", 2, ""),
+        ("PIPE", 13, ""),
+    ] {
+        assert_eq!(run_program(signal, &killed(signal)), (Some(128 + number), "before\n".to_string(), message.to_string()), "SIG{signal}");
+    }
+    let (code, stdout, stderr) = run_program("fault", "print(\"before\")\nval xs = [1]\nprint(xs[3])\n");
+    assert_eq!((code, stdout.as_str()), (Some(1), "before\n"), "{stderr}");
+    assert!(stderr.ends_with("Runtime error: array index 3 out of bounds (len 1)\n") && !stderr.contains("the program crashed"), "{stderr}");
 }
