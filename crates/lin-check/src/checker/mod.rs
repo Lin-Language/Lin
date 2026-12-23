@@ -409,7 +409,7 @@ impl Checker {
             let Some(ann) = p.type_ann.as_ref() else { continue };
             let env = &self.env;
             let is_param = |n: &str| type_params.iter().any(|t| t == n) || env.lookup_type(n).is_none_or(|d| matches!(d.body, Type::TypeVar(_)));
-            if mentions_name(ann, &is_param) || declared.contains(&(fn_start, i)) {
+            if (mentions_name(ann, &is_param) && !matches!(ann, lin_parse::ast::TypeExpr::Object(..))) || declared.contains(&(fn_start, i)) {
                 continue;
             }
             let mut leaf = ann;

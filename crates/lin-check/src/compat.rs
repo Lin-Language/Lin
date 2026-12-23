@@ -1748,6 +1748,12 @@ pub fn record_bound(id: u32) -> Option<Type> {
 /// `exact_fields` demands identical field types, as for a parameter that is the element of an array or map.
 pub fn record_param_instance(id: u32, cand: &Type, env: Option<&TypeEnv>, exact_fields: bool) -> Option<Type> {
     let Some(Type::Object { fields: bf, .. }) = record_bound(id) else { return None };
+    Some(record_instance(bf, cand, env, exact_fields))
+}
+
+/// `record_param_instance` for the declared fields `bf`, which for a generic record parameter are
+/// its bound with the type parameters filled in.
+pub fn record_instance(bf: indexmap::IndexMap<String, Type>, cand: &Type, env: Option<&TypeEnv>, exact_fields: bool) -> Type {
     let expanded = match (cand, env) {
         (Type::Named(n), Some(env)) => env.lookup_type(n).filter(|d| d.params.is_empty()).map(|d| d.body.clone()).unwrap_or_else(|| cand.clone()),
         _ => cand.clone(),
@@ -1763,7 +1769,7 @@ pub fn record_param_instance(id: u32, cand: &Type, env: Option<&TypeEnv>, exact_
         },
         _ => false,
     };
-    Some(if ok { cand.clone() } else { Type::object_sealing(bf) })
+    if ok { cand.clone() } else { Type::object_sealing(bf) }
 }
 
 /// `ty` with every hidden record parameter of a function type replaced by the record it declares:
