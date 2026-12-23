@@ -931,3 +931,41 @@ print("${parseInt32(part)} ${part} ${parseInt32(substring(s, 3, 5))}")
         vec!["123 123 12"]
     );
 }
+
+#[test]
+fn test_pad_counts_code_points_and_repeats_the_pad() {
+    let out = run(r#"
+import { print } from "std/io"
+import { padStart, padEnd } from "std/string"
+
+print(padStart("7", 4, "0"))
+print(padEnd("é", 4, "日本"))
+print(padStart("🙂", 6, "a-é"))
+print(padEnd("abc", 2))
+print(padStart("", 3))
+print(padEnd("x", 5, ""))
+"#);
+    assert_eq!(out, vec!["0007", "é日本日", "a-éa-🙂", "abc", "   ", "x"]);
+}
+
+#[test]
+fn test_pad_allocates_only_its_result() {
+    let program = |n: u32| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ padStart, padEnd }} from "std/string"
+import {{ length }} from "std/array"
+
+var total = 0
+val words = ["a", "bc"]
+range(0, {n}).for(i => total = total + length(padStart(words[i % 2], 12, "0")) + length(padEnd(words[i % 2], 12)))
+print(total)
+"#
+        )
+    };
+    let Some((_, small)) = leak_counts_with_leak_runtime_env(&program(1000), "pad_small", &[]) else { return };
+    let (_, large) = leak_counts_with_leak_runtime_env(&program(2000), "pad_large", &[]).unwrap();
+    assert!(large - small <= 2100, "two pads per iteration allocated {} times in 1000 iterations", large - small);
+}

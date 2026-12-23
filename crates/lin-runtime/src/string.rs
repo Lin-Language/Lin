@@ -1464,6 +1464,36 @@ pub unsafe extern "C" fn lin_string_repeat(s: *const LinString, count: i32) -> *
     lin_string_from_bytes(result.as_ptr(), result.len() as u32)
 }
 
+/// `s` with `needed` code points of the repeated `pad` before it, or after it when `at_end`.
+unsafe fn string_pad(s: *const LinString, pad: *const LinString, needed: i32, at_end: bool) -> *mut LinString {
+    let text = (*s).as_str().as_bytes();
+    let pad = (*pad).as_str();
+    let needed = needed.max(0) as usize;
+    let pad_chars = count_codepoints(pad.as_bytes()).max(1);
+    let partial = needed % pad_chars;
+    let partial_bytes = pad.char_indices().nth(partial).map_or(0, |(i, _)| i);
+    let fill = (needed / pad_chars) * pad.len() + partial_bytes;
+    let total = u32::try_from(fill + text.len()).expect("padded string is too long");
+    let out = string_alloc_uninit(total);
+    let buf = std::slice::from_raw_parts_mut((*out).data.as_mut_ptr(), total as usize);
+    let (fill_at, text_at) = if at_end { (text.len(), 0) } else { (0, fill) };
+    buf[text_at..text_at + text.len()].copy_from_slice(text);
+    for chunk in buf[fill_at..fill_at + fill].chunks_mut(pad.len().max(1)) {
+        chunk.copy_from_slice(&pad.as_bytes()[..chunk.len()]);
+    }
+    out
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lin_string_pad_start(s: *const LinString, pad: *const LinString, needed: i32) -> *mut LinString {
+    string_pad(s, pad, needed, false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lin_string_pad_end(s: *const LinString, pad: *const LinString, needed: i32) -> *mut LinString {
+    string_pad(s, pad, needed, true)
+}
+
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_split(s: *const LinString, delimiter: *const LinString) -> *mut crate::array::LinArray {
     use crate::array::{lin_array_alloc, lin_array_push};
