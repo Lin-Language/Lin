@@ -1121,6 +1121,7 @@ impl Checker {
         expected_ret: &Type,
     ) -> Result<TypedExpr, Diagnostic> {
         let declared_concrete = self.callback_declared_concrete.take();
+        let result_shape = self.callback_shapes.get(&(span.start, span.end)).cloned();
         let entry_scope_depth = self.env.scope_depth();
         self.function_scope_depths.push(entry_scope_depth);
         self.capture_stack.push(std::collections::HashMap::new());
@@ -1400,6 +1401,7 @@ impl Checker {
         } else {
             None
         };
+        let ret_hint = ret_hint.or_else(|| result_shape.clone());
         self.push_ret_frame(declared_ret.clone(), ret_hint, block_body, Self::body_end_span(body), true);
         let body_in_fn_ctx = self.function_typed_context || declared_ret.as_ref().is_some_and(super::expr::type_mentions_function);
         let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, body_in_fn_ctx);
@@ -1531,6 +1533,16 @@ impl Checker {
             {
                 let snap = self.checker_state_snapshot();
                 match self.check_expr(body, expected_ret) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        self.restore_checker_state(snap);
+                        self.infer_expr(body)?
+                    }
+                }
+            }
+            None if result_shape.is_some() => {
+                let snap = self.checker_state_snapshot();
+                match self.check_expr(body, result_shape.as_ref().unwrap()) {
                     Ok(t) => t,
                     Err(_) => {
                         self.restore_checker_state(snap);

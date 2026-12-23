@@ -1006,6 +1006,7 @@ impl Checker {
         // the nested argument inference below (each arg goes through `infer_expr` → `infer_call`,
         // which would otherwise re-read it). `None` for a non-directed call — the fallback path.
         let expected_result = self.expected_call_result.take();
+        let shape_hint = self.shape_hint.take();
         if let Expr::Ident(_, sp) = func {
             self.rec_keep.insert(sp.start);
             self.callee_starts.insert(sp.start);
@@ -1147,6 +1148,13 @@ impl Checker {
                 let mut narrower: std::collections::HashMap<u32, Type> = std::collections::HashMap::new();
                 let mut literals: Vec<(u32, usize)> = Vec::new();
                 let mut partially_typed: Vec<Option<TypedExpr>> = vec![None; args.len()];
+                let arg_shapes = match &shape_hint {
+                    Some(shape) => {
+                        let shaped = Self::shaped_type_params(ret, shape);
+                        self.shape_arguments(args, params, &shaped)
+                    }
+                    None => Vec::new(),
+                };
                 for (i, (arg, orig_param_ty)) in args.iter().zip(params.iter()).enumerate() {
                     if !matches!(arg, Expr::Function { .. }) {
                         // An argument for an inline record parameter is checked against the declared record,
@@ -1426,6 +1434,9 @@ impl Checker {
                                     }
                                 }
                             }
+                        } else if matches!(arg, Expr::Call { .. } | Expr::DotCall { .. }) {
+                            let hint = arg_shapes.get(i).cloned().flatten();
+                            self.infer_call_argument(arg, &substituted_param, hint)?
                         } else {
                             self.infer_expr(arg)?
                         };
