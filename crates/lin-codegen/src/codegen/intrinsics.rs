@@ -1876,7 +1876,7 @@ impl<'ctx> Codegen<'ctx> {
             // descriptor as a static i8 global, then call the generic runtime walker. `args[0]`
             // is the (already boxed-to-AnyVal) input value. The result is owned by the caller
             // (the input retained on success, or a fresh Error).
-            Intrinsic::FromJson { target, named_defs, view, from_file } => {
+            Intrinsic::FromJson { target, named_defs, view, tested, from_file } => {
                 let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let desc_ptr = self.emit_from_json_descriptor(target, named_defs);
                 let layout = if *view { None } else { self.typed_layout(target, named_defs) };
@@ -1904,20 +1904,17 @@ impl<'ctx> Codegen<'ctx> {
                 if *view
                     && (Self::holds_record_list(target, named_defs)
                         || Self::holds_union_container(target, named_defs)
-                        || Self::holds_record_map(target, named_defs))
+                        || *tested && Self::holds_record_map(target, named_defs))
                 {
                     if let Some(layout) = self.typed_layout(target, named_defs) {
                         let view_fn = self.get_or_declare_fn(
-                            "lin_view_records",
+                            if *tested { "lin_view_records_tested" } else { "lin_view_records" },
                             ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
                         );
                         let viewed = self.builder
                             .call(view_fn, &[value.into(), layout.into()], "from_json")
                             .try_as_basic_value()
                             .unwrap_basic();
-                        if let Some(narrowed) = narrowed {
-                            self.builder.call(self.rt.tagged_release, &[narrowed.into()], "");
-                        }
                         return viewed;
                     }
                 }
@@ -1925,14 +1922,10 @@ impl<'ctx> Codegen<'ctx> {
                     if *view { "lin_view_as" } else { "lin_from_json" },
                     ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
                 );
-                let result = self.builder
+                self.builder
                     .call(from_json_fn, &[value.into(), desc_ptr.into()], "from_json")
                     .try_as_basic_value()
-                    .unwrap_basic();
-                if let Some(narrowed) = narrowed {
-                    self.builder.call(self.rt.tagged_release, &[narrowed.into()], "");
-                }
-                result
+                    .unwrap_basic()
             }
             Intrinsic::BoxSum => {
                 use lin_ir::repr::{Layout, Repr};

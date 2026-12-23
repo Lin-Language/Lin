@@ -212,7 +212,7 @@ pub(crate) unsafe fn copy_map(map: *mut LinMap) -> *mut LinMap {
 
 /// [`view`] following a layout tree, which also says where typed code reads a struct or a pointer
 /// array of structs.
-pub(crate) unsafe fn view_layout(value: *const TaggedVal, layout: *const Layout, depth: u32) -> Option<*mut u8> {
+pub(crate) unsafe fn view_layout<const TESTED: bool>(value: *const TaggedVal, layout: *const Layout, depth: u32) -> Option<*mut u8> {
     if value.is_null() || layout.is_null() || depth > MAX_DEPTH {
         return None;
     }
@@ -226,18 +226,22 @@ pub(crate) unsafe fn view_layout(value: *const TaggedVal, layout: *const Layout,
         UNION if is_object && (*layout).extra != 0 => view_union_source(value),
         UNION => {
             let member = parts.iter().find(|c| member_accepts(value, c.desc))?;
-            view_layout(value, member.layout, depth + 1)
+            view_layout::<TESTED>(value, member.layout, depth + 1)
         }
         MAP if is_object || tag == TAG_SUMNODE => {
-            view_map(value, |_| Some(parts[0].layout), tag != TAG_MAP, depth, view_entry)
+            view_map(value, |_| Some(parts[0].layout), tag != TAG_MAP, depth, if TESTED { view_entry } else { by_layout::<false> })
         }
-        OPEN_RECORD if is_object => view_map(value, |key| Some(field_layout(parts, key)), false, depth, by_layout),
+        OPEN_RECORD if is_object => view_map(value, |key| Some(field_layout(parts, key)), false, depth, by_layout::<TESTED>),
         // A record of another layout is projected from its fields where it is read; only fields
         // typed code cannot read as they are need replacing first.
         RECORD if is_object => {
             let own = tag == TAG_RECORD
-                && record_within(*((payload as *const u8).add(16) as *const *const u8), (*layout).a, 0);
-            let fields = view_map(value, |key| Some(field_layout(parts, key)), false, depth, by_layout)?;
+                && if TESTED {
+                    record_within(*((payload as *const u8).add(16) as *const *const u8), (*layout).a, 0)
+                } else {
+                    crate::sealed::lin_named_desc_same(*((payload as *const u8).add(16) as *const *const u8), (*layout).a) != 0
+                };
+            let fields = view_map(value, |key| Some(field_layout(parts, key)), false, depth, by_layout::<TESTED>)?;
             if !own {
                 return Some(fields);
             }
@@ -247,15 +251,15 @@ pub(crate) unsafe fn view_layout(value: *const TaggedVal, layout: *const Layout,
         }
         SUM if is_object => view_union_source(value),
         NUMBER_LIST if tag == TAG_ARRAY && payload != 0 => view_numbers(payload as *mut LinArray, (*layout).extra as u8),
-        RECORD_LIST if tag == TAG_ARRAY && payload != 0 => view_record_list(payload as *mut LinArray, layout, depth),
+        RECORD_LIST if tag == TAG_ARRAY && payload != 0 => view_record_list::<TESTED>(payload as *mut LinArray, layout, depth),
         LIST if tag == TAG_ARRAY && payload != 0 && holds_union_values(parts[0].layout) => {
-            view_union_elements(payload as *mut LinArray, parts[0].layout, depth);
+            view_union_elements::<TESTED>(payload as *mut LinArray, parts[0].layout, depth);
             None
         }
-        LIST if tag == TAG_ARRAY && payload != 0 => view_list(payload as *mut LinArray, |_| parts[0].layout, depth, by_layout),
+        LIST if tag == TAG_ARRAY && payload != 0 => view_list(payload as *mut LinArray, |_| parts[0].layout, depth, by_layout::<TESTED>),
         TUPLE if tag == TAG_ARRAY && payload != 0 => {
             let part = |i: usize| parts.get(i).map_or(std::ptr::null(), |c| c.layout);
-            view_list(payload as *mut LinArray, part, depth, by_layout)
+            view_list(payload as *mut LinArray, part, depth, by_layout::<TESTED>)
         }
         _ => None,
     }
@@ -283,7 +287,7 @@ fn view_entry(value: *const TaggedVal, layout: *const Layout, depth: u32) -> Opt
                 {
                     return None;
                 }
-                let fields = view_layout(value, layout, depth);
+                let fields = view_layout::<true>(value, layout, depth);
                 let source = fields.map_or(value, |f| f as *const TaggedVal);
                 let record = crate::typed_decode::typed_struct_of(source, layout);
                 make_read_only(record);
@@ -292,7 +296,7 @@ fn view_entry(value: *const TaggedVal, layout: *const Layout, depth: u32) -> Opt
                 }
                 Some(alloc_tagged(TAG_RECORD, record as u64))
             }
-            _ => view_layout(value, layout, depth),
+            _ => view_layout::<true>(value, layout, depth),
         }
     }
 }
@@ -623,8 +627,8 @@ pub unsafe extern "C-unwind" fn lin_view_narrow_list(list: *mut LinArray, target
 }
 
 /// [`view_layout`] as the walkers' callback.
-fn by_layout(value: *const TaggedVal, layout: *const Layout, depth: u32) -> Option<*mut u8> {
-    unsafe { view_layout(value, layout, depth) }
+fn by_layout<const TESTED: bool>(value: *const TaggedVal, layout: *const Layout, depth: u32) -> Option<*mut u8> {
+    unsafe { view_layout::<TESTED>(value, layout, depth) }
 }
 
 unsafe fn field_layout(parts: &[Child], key: &[u8]) -> *const Layout {
@@ -633,7 +637,7 @@ unsafe fn field_layout(parts: &[Child], key: &[u8]) -> *const Layout {
 
 /// `arr` itself if it is a pointer array of the layout, else a read-only one over the same records
 /// where they can be shared.
-unsafe fn view_record_list(arr: *mut LinArray, layout: *const Layout, depth: u32) -> Option<*mut u8> {
+unsafe fn view_record_list<const TESTED: bool>(arr: *mut LinArray, layout: *const Layout, depth: u32) -> Option<*mut u8> {
     if (*arr).elem_tag == SEALED_PTR_ARRAY_TAG
         && record_within((*arr).elem_named_desc, (*layout).a, 0)
     {
@@ -644,7 +648,7 @@ unsafe fn view_record_list(arr: *mut LinArray, layout: *const Layout, depth: u32
     let out = crate::array::lin_sealed_ptr_array_alloc_d(len.max(1), (*layout).a, (*layout).b, (*layout).c);
     for i in 0..len as i64 {
         let elem = lin_array_get_tagged(arr, i);
-        let viewed = view_layout(elem, row, depth + 1);
+        let viewed = view_layout::<TESTED>(elem, row, depth + 1);
         let value = viewed.unwrap_or(elem as *mut u8) as *const TaggedVal;
         let own = (*value).tag == TAG_RECORD
             && record_within(*(((*value).payload as *const u8).add(16) as *const *const u8), (*row).a, 0);
@@ -670,11 +674,11 @@ unsafe fn holds_union_values(layout: *const Layout) -> bool {
 
 /// [`view_union_source`] on each element of `arr`, which keeps being the same list. An element that
 /// cannot be flagged is replaced by a flagged copy, unless another thread can read the list.
-unsafe fn view_union_elements(arr: *mut LinArray, layout: *const Layout, depth: u32) {
+unsafe fn view_union_elements<const TESTED: bool>(arr: *mut LinArray, layout: *const Layout, depth: u32) {
     let writable = (*arr).elem_tag == 0xFF && !is_shared(crate::string::rc_peek(&(*arr).refcount));
     for i in 0..(*arr).len as i64 {
         let elem = lin_array_get_tagged(arr, i);
-        if let Some(copy) = view_layout(elem, layout, depth + 1) {
+        if let Some(copy) = view_layout::<TESTED>(elem, layout, depth + 1) {
             if writable {
                 let slot = (*arr).data.add(i as usize) as *mut TaggedVal;
                 let old = std::ptr::read(slot);
@@ -745,7 +749,13 @@ unsafe fn make_node_read_only(node: *mut u8) {
 /// `lin_view_as` for a type holding lists of records.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_view_records(value: *const u8, layout: *const Layout) -> *mut u8 {
-    view_layout(value as *const TaggedVal, layout, 0).unwrap_or_else(|| lin_tagged_clone(value))
+    view_layout::<false>(value as *const TaggedVal, layout, 0).unwrap_or_else(|| lin_tagged_clone(value))
+}
+
+/// [`lin_view_records`] for a name an `is` test narrowed.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_view_records_tested(value: *const u8, layout: *const Layout) -> *mut u8 {
+    view_layout::<true>(value as *const TaggedVal, layout, 0).unwrap_or_else(|| lin_tagged_clone(value))
 }
 
 /// See the module documentation. Returns an owned box; `value` is borrowed.

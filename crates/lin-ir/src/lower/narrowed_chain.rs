@@ -168,7 +168,7 @@ fn read_as(source: &TypedExpr, want: &Type, records: bool, builder: &mut FuncBui
         let boxed = builder.alloc_temp(Type::TypeVar(u32::MAX));
         builder.emit(Instruction::CallIntrinsic {
             dst: boxed,
-            intrinsic: Intrinsic::FromJson { target: Box::new(want.clone()), named_defs: named_defs(want), view: true, from_file: false },
+            intrinsic: Intrinsic::FromJson { target: Box::new(want.clone()), named_defs: named_defs(want), view: true, tested: true, from_file: false },
             args: vec![value],
             ret_ty: Type::TypeVar(u32::MAX),
         });

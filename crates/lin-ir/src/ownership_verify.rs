@@ -1321,6 +1321,7 @@ mod tests {
             target: Box::new(Type::Null),
             named_defs: Vec::new(),
             view: false,
+            tested: false,
             from_file: false,
         })
         .unwrap();

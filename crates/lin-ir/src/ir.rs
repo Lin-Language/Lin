@@ -253,6 +253,8 @@ pub enum Intrinsic {
         view: bool,
         /// The argument is the path of a JSON file, not a parsed value: `lin_read_json_typed`
         /// (`json_source_fuse`).
+        /// The view is of a name an `is` test narrowed: what it cannot share is made read-only.
+        tested: bool,
         from_file: bool,
     },
     /// A new box owning a reference to the sum node argument (null for a null node), so that a tuple
