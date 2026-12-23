@@ -12683,6 +12683,17 @@ val t: T = { "w": 1, "o": true }
 val t2: T = { ...t, "w": 2, "o": 3 }
 print(toString(t2))
 print(toString(cond(true)))
+type A = { "t": "a", "k": Tagged | Null, "w": Int64 }
+type B = { "t": "b", "k": Tagged | Null, "w": Int64 }
+type C = { "t": "c", "k": Tagged | Null, "w": Int64 }
+type Tagged = A | B | C
+val tagged: A = { "t": "a", "k": null, "w": 1 }
+val kept: Tagged = { ...tagged, "w": 2 }
+val retagged: Tagged = { ...tagged, "t": "b", "w": 3, "k": { ...tagged, "w": 4 } }
+val third: Tagged = { ...tagged, "t": "c", "w": 5 }
+print(toString(kept))
+print(toString(retagged))
+print(toString(third))
 "#;
 
 #[test]
@@ -12710,6 +12721,9 @@ fn test_a_field_written_beside_a_spread_takes_the_expected_type() {
         r#"{"v": "t", "w": 2}"#.to_string(),
         r#"{"w": 2, "o": 3}"#.to_string(),
         n(a, 13, "1.0"),
+        r#"{"t": "a", "k": null, "w": 2}"#.to_string(),
+        r#"{"t": "b", "k": {"t": "a", "k": null, "w": 4}, "w": 3}"#.to_string(),
+        r#"{"t": "c", "k": null, "w": 5}"#.to_string(),
     ];
     assert_eq!(run(WRITTEN_BESIDE_A_SPREAD), expected);
     if let Some(out) = run_asan_case(WRITTEN_BESIDE_A_SPREAD, true, true) {
@@ -12746,4 +12760,77 @@ val n: N = { "id": 1, "w": 1, "m": {} }
         let (ok, err) = check_source(&format!("{decls}val a: N = {literal}\n"));
         assert!(!ok && err.contains(field), "{literal}: {err}");
     }
+}
+
+/// Whether `lin check` accepts `source`, failing if it has not answered in 20 seconds.
+fn check_answers(source: &str) -> bool {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let path = ws.join(format!("target/lin_check_nested_{}_{id}.lin", std::process::id()));
+    fs::write(&path, source).unwrap();
+    let mut child = lin_cmd()
+        .args(["check", path.to_str().unwrap()])
+        .current_dir(&ws)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed().as_secs() >= 20 {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("check did not finish:\n{source}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let _ = fs::remove_file(&path);
+    status.success()
+}
+
+// Each level of a nested literal is checked a bounded number of times, whatever it is wanted as.
+#[test]
+fn test_deeply_nested_literals_are_checked_once_per_level() {
+    let tagged = r#"type A = { "t": "a", "k": T | Null, "w": Int64 }
+type B = { "t": "b", "k": T | Null, "w": Int64 }
+type C = { "t": "c", "k": T | Null, "w": Int64 }
+type T = A | B | C
+val a: A = { "t": "a", "k": null, "w": 1 }
+val id = <X>(x: X): X => x
+"#;
+    let record = r#"type T = { "k": T | Null, "w": Int64 }
+val a: T = { "k": null, "w": 1 }
+val id = (n: T): T => n
+"#;
+    let holders = r#"type T = { "k": T[], "m": { String: T }, "w": Int64 }
+val a: T = { "k": [], "m": {}, "w": 1 }
+"#;
+    // The declarations, the innermost value, and what goes around the value below.
+    let spreads = [
+        (record, "null", r#"{ ...a, "w": 2, "k": "#, " }"),
+        (tagged, "null", r#"{ ...a, "w": 2, "k": "#, " }"),
+        (tagged, "a", r#"{ ...id("#, r#"), "w": 2 }"#),
+        (holders, "a", r#"{ ...a, "w": 2, "k": ["#, "] }"),
+        (holders, "a", r#"{ ...a, "w": 2, "m": { "z": "#, " } }"),
+        (record, "a", r#"{ ...a, "w": 2, "k": id("#, ") }"),
+        (tagged, "null", r#"{ "t": "a", "w": 2, "k": "#, " }"),
+    ];
+    for (decls, innermost, before, after) in spreads {
+        let nested = |leaf: &str| {
+            let value = (0..30).fold(leaf.to_string(), |value, _| format!("{before}{value}{after}"));
+            format!("{decls}val x: T = {value}\n")
+        };
+        assert!(check_answers(&nested(innermost)), "{before}");
+        assert!(!check_answers(&nested(r#"{ ...a, "k": "no" }"#)), "a wrong value under {before}");
+    }
+    // Two records nothing tells apart: the mismatch is refuted against both at every level.
+    let alike = r#"type P = { "k": T | Null, "w": Int64 }
+type Q = { "k": T | Null, "w": Float64 }
+type T = P | Q
+"#;
+    let value = (0..30).fold("null".to_string(), |v, _| format!(r#"{{ "w": 2, "k": {v} }}"#));
+    assert!(!check_answers(&format!("{alike}val x: T = {value}\n")));
 }
