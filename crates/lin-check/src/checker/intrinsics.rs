@@ -488,5 +488,10 @@ impl Checker {
         // This lets monomorphization emit a flat allocation (e.g. `Int32[]`) rather than a tagged
         // one, matching the flat reader codegen emits for `T[]`-typed variables.
         self.define_intrinsic("lin_array_allocate_filled", Type::func(vec![Type::Int32, Type::TypeVar(9201)], Type::Array(Box::new(Type::TypeVar(9201)))));
+
+        // (T[], start, end) => T[]: a fresh list of the range, bounds clamped to the list.
+        self.define_intrinsic("lin_list_copy", Type::func(vec![Type::Array(Box::new(Type::TypeVar(9202))), Type::Int32, Type::Int32], Type::Array(Box::new(Type::TypeVar(9202)))));
+        // (T[]) => T[]: a fresh list, last element first.
+        self.define_intrinsic("lin_list_reversed", Type::func(vec![Type::Array(Box::new(Type::TypeVar(9203)))], Type::Array(Box::new(Type::TypeVar(9203)))));
     }
 }
