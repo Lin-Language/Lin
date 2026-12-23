@@ -1,6 +1,6 @@
 use indexmap::IndexMap;
 use lin_common::{Diagnostic, Span};
-use lin_parse::ast::{ArrayElement, BinOp, Expr, MatchArm, ObjectField, Stmt, StringPart};
+use lin_parse::ast::{ArrayElement, BinOp, Expr, MatchArm, MatchPattern, ObjectField, Pattern, Stmt, StringPart};
 
 use super::Checker;
 use super::helpers::{check_int_literal_fits, check_suffixed_int_literal_fits, default_int_literal_type, suffix_to_type, unify_types};
@@ -102,6 +102,15 @@ fn index_key_of_expr(key: &Expr) -> Option<IndexKey> {
     }
 }
 
+/// `Null` written as the pattern of an `is`.
+fn is_null_pattern(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::TypeName(name, _) => name == "Null",
+        Pattern::Literal(e) => matches!(e.as_ref(), Expr::NullLit(_)),
+        _ => false,
+    }
+}
+
 /// Canonicalize a place expression into a `PlacePath` if it is stably re-readable — an identifier
 /// root with index steps whose keys are each a string-literal, a simple identifier, or a nested
 /// stable place-path. Otherwise `None` (a call, arithmetic, etc. in the path is not guaranteed to
@@ -129,6 +138,22 @@ pub(crate) fn place_path_mentions(path: &PlacePath, name: &str) -> bool {
     }
 }
 
+/// Every identifier a place path reads.
+pub(crate) fn place_path_names(path: &PlacePath) -> Vec<&str> {
+    match path {
+        PlacePath::Root(n) => vec![n],
+        PlacePath::Index(base, key) => {
+            let mut names = place_path_names(base);
+            match key {
+                IndexKey::StrLit(_) => {}
+                IndexKey::Ident(k) => names.push(k),
+                IndexKey::Path(p) => names.extend(place_path_names(p)),
+            }
+            names
+        }
+    }
+}
+
 /// True if `name` appears anywhere in an index KEY — directly as a simple identifier key, or as the
 /// root / an identifier key within a nested place-path key (`m[row["id"]]` mentions `row`).
 /// Reassigning such an identifier invalidates a narrowing keyed on it.
@@ -149,6 +174,14 @@ fn type_mentions_null(ty: &Type) -> bool {
         Type::Null => true,
         Type::Union(variants) => variants.iter().any(|t| matches!(t, Type::Null)),
         _ => false,
+    }
+}
+
+/// Whether `path` names a slot inside the container at `outer`.
+fn path_is_inside(path: &PlacePath, outer: &PlacePath) -> bool {
+    match path {
+        PlacePath::Root(_) => false,
+        PlacePath::Index(base, _) => **base == *outer || path_is_inside(base, outer),
     }
 }
 
@@ -1343,19 +1376,18 @@ impl Checker {
                 self.in_tail_position = in_tail;
                 let consumed_before = self.consumed_streams.clone();
                 let narrowing_facts = self.compound_condition_narrowings(condition);
-                let index_narrow_base = self.index_narrowings.len();
-                let views_base = self.same_record_views.len();
                 let mut kills = std::collections::HashSet::new();
                 let mut then_kills = std::collections::HashSet::new();
                 let ev0 = self.index_events.len();
-                let typed_then = self.in_branch(&mut then_kills, |this| {
+                let before = self.index_narrowings.clone();
+                let (typed_then, then_facts) = self.on_path(&before, |this| this.in_branch(&mut then_kills, |this| {
                     this.env.push_scope();
                     this.apply_narrowings_list(&narrowing_facts, true);
                     let r = this.check_branch_against(then_branch, expected);
                     this.env.pop_scope();
-                    this.truncate_facts(index_narrow_base, views_base);
                     r
-                })?;
+                }));
+                let typed_then = typed_then?;
                 let then_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
                 let then_events = std::mem::take(&mut self.last_branch_events);
                 let then_diverges = Self::diverges(&typed_then);
@@ -1366,14 +1398,14 @@ impl Checker {
                 self.consumed_streams = consumed_before.clone();
                 self.in_tail_position = in_tail;
                 let mut else_kills = std::collections::HashSet::new();
-                let typed_else = self.in_branch(&mut else_kills, |this| {
+                let (typed_else, else_facts) = self.on_path(&before, |this| this.in_branch(&mut else_kills, |this| {
                     this.env.push_scope();
                     this.apply_narrowings_list(&narrowing_facts, false);
                     let r = this.check_branch_against(else_branch, expected);
                     this.env.pop_scope();
-                    this.truncate_facts(index_narrow_base, views_base);
                     r
-                })?;
+                }));
+                let typed_else = typed_else?;
                 let else_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
                 let else_events = std::mem::take(&mut self.last_branch_events);
                 let else_diverges = Self::diverges(&typed_else);
@@ -1383,6 +1415,8 @@ impl Checker {
                     kills.extend(else_kills.iter().copied());
                 }
                 self.join_branches(&kills);
+                let ends: Vec<_> = [(then_diverges, then_facts), (else_diverges, else_facts)].into_iter().filter(|(diverges, _)| !diverges).map(|(_, facts)| facts).collect();
+                self.join_facts(before, &ends);
                 self.survivor_kills = match (then_diverges, else_diverges) {
                     (true, false) => else_touched,
                     (false, true) => then_touched,
@@ -1495,8 +1529,8 @@ impl Checker {
             let typed_final = if diverged { self.infer_expr(final_expr)? } else { self.check_expr(final_expr, expected)? };
             self.in_tail_position = block_tail;
             let block_ty = if diverged { Type::Never } else { typed_final.ty() };
+            self.leave_block_facts(index_narrow_base, views_base);
             self.env.pop_scope();
-            self.truncate_facts(index_narrow_base, views_base);
             return Ok(TypedExpr::Block {
                 stmts: typed_stmts,
                 expr: Box::new(typed_final),
@@ -1971,13 +2005,23 @@ impl Checker {
             .with_help("index an array with an `Int32`/`Int64`/… value; use `.at(i)` or an integer expression"))
     }
 
+    fn only_removes_null(&self, fact: &IndexNarrow) -> bool {
+        self.place_path_type(&fact.path)
+            .and_then(|declared| declared.without_null())
+            .is_some_and(|rest| self.drop_resolved(&rest) == self.drop_resolved(&fact.ty))
+    }
+
     pub(crate) fn infer_index(&mut self, object: &Expr, key: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
+        let coalesced = std::mem::take(&mut self.coalesced_read);
         let typed_obj = self.infer_expr(object)?;
         let typed_key = self.infer_expr(key)?;
         // Flow-narrowing for an index place (`m[k]`) under an active `if m[k] != null` test: read
         // the tightened type instead of the default `T | Null`. Sound because the same stable
         // `obj`/`key` denote the same slot; the narrowing only drops `Null`.
-        match self.lookup_index_narrowing(object, key).map(|n| (n.ty.clone(), n.dropped)) {
+        // The left of `??` keeps its `Null` when that is all a fact removes, so a default written for a
+        // place known to hold a value stays valid.
+        let fact = self.lookup_index_narrowing(object, key).filter(|n| !coalesced || !self.only_removes_null(n));
+        match fact.map(|n| (n.ty.clone(), n.dropped)) {
             Some((narrowed, None)) => {
                 if let Some(read) = self.stored_field_read(&typed_obj, object, &typed_key, &narrowed, span) {
                     return Ok(read);
@@ -2711,8 +2755,14 @@ impl Checker {
             }
             // `x is X`: `X` (the matched type) holds in THEN, the complement in ELSE. `X` may be
             // `Null`, a scalar (`Int32`), a named/structural type, or `Error` (the structural
-            // alias). Only simple-identifier subjects are narrowed here (index places use the
-            // `== null`/`!= null` form above).
+            // alias). Only simple-identifier subjects are narrowed here, and index places for
+            // `is Null`, which is their `== null`.
+            Expr::Is { expr, pattern, .. } if matches!(expr.as_ref(), Expr::Index { .. }) => {
+                if !is_null_pattern(pattern) {
+                    return None;
+                }
+                (self.narrow_place_of(expr)?, Type::Null, true)
+            }
             Expr::Is { expr, pattern, .. } => {
                 let ident = match expr.as_ref() {
                     Expr::Ident(n, _) => n,
@@ -2990,6 +3040,12 @@ impl Checker {
                 let base_ty = self.place_path_type(base)?;
                 let base_ty = crate::compat::declared_object_type(&base_ty);
                 let base_ty = self.resolve_named_body(&base_ty).unwrap_or(base_ty);
+                // A map that is itself a map entry may be read through while absent: a write through it
+                // makes it.
+                let base_ty = match base_ty.without_null().map(|t| self.resolve_named_body(&t).unwrap_or(t)) {
+                    Some(map @ Type::Map { .. }) => map,
+                    _ => base_ty,
+                };
                 match base_ty {
                     Type::Map { value: val_ty, .. } => {
                         Some(Type::flatten_union(vec![(*val_ty).clone(), Type::Null]))
@@ -3164,7 +3220,7 @@ impl Checker {
         self.index_narrowings.iter().rev().find(|n| n.path == path)
     }
 
-    fn drop_resolved(&self, ty: &Type) -> Type {
+    pub(crate) fn drop_resolved(&self, ty: &Type) -> Type {
         let t = self.resolve_named_body(ty).unwrap_or_else(|| ty.clone());
         match t.without_null() {
             Some(n) if type_mentions_null(&t) => self.resolve_named_body(&n).unwrap_or(n),
@@ -3254,8 +3310,15 @@ impl Checker {
             if place_path_root(&n.path) != root {
                 continue;
             }
+            // Writing inside the container at a non-null place leaves the place itself non-null.
             let holds = n.dropped.is_none()
-                && written.is_some_and(|w| paths_are_disjoint(&n.path, w) || (n.group.is_some() && *w == n.path && self.value_fits_fact(v_ty, &n.ty)));
+                && written.is_some_and(|w| {
+                    paths_are_disjoint(&n.path, w)
+                        || (n.group.is_some() && *w == n.path && self.value_fits_fact(v_ty, &n.ty))
+                        || (!type_mentions_null(v_ty)
+                            && path_is_inside(w, &n.path)
+                            && self.place_path_type(&n.path).and_then(|t| t.without_null()).is_some_and(|t| self.drop_resolved(&t) == self.drop_resolved(&n.ty)))
+                });
             if !holds && n.dropped.is_none() {
                 n.dropped = Some(DropCause { span, kind: DropKind::Write });
             }
@@ -3282,21 +3345,17 @@ impl Checker {
         // tests to `null_test_narrowing`. The returned then/else fact-lists are applied in a scope
         // around each branch and cleaned up after.
         let narrowing_facts = self.compound_condition_narrowings(condition);
-        // Depth of the index-narrowing stack before this `if`; index-place narrowings pushed for
-        // a branch are truncated back to here after the branch is checked (the ident-place
-        // narrowings are scoped by push_scope/pop_scope instead).
-        let index_narrow_base = self.index_narrowings.len();
-        let views_base = self.same_record_views.len();
         let mut kills = std::collections::HashSet::new();
         let mut then_kills = std::collections::HashSet::new();
-        let typed_then = self.in_branch(&mut then_kills, |this| {
+        let before = self.index_narrowings.clone();
+        let (typed_then, then_facts) = self.on_path(&before, |this| this.in_branch(&mut then_kills, |this| {
             this.env.push_scope();
             this.apply_narrowings_list(&narrowing_facts, true);
             let r = this.infer_expr(then_branch);
             this.env.pop_scope();
-            this.truncate_facts(index_narrow_base, views_base);
             r
-        })?;
+        }));
+        let typed_then = typed_then?;
         let then_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
                 let then_events = std::mem::take(&mut self.last_branch_events);
         let then_diverges = Self::diverges(&typed_then);
@@ -3307,14 +3366,14 @@ impl Checker {
         self.consumed_streams = consumed_before.clone();
         self.in_tail_position = in_tail;
         let mut else_kills = std::collections::HashSet::new();
-        let typed_else = self.in_branch(&mut else_kills, |this| {
+        let (typed_else, else_facts) = self.on_path(&before, |this| this.in_branch(&mut else_kills, |this| {
             this.env.push_scope();
             this.apply_narrowings_list(&narrowing_facts, false);
             let r = this.infer_expr(else_branch);
             this.env.pop_scope();
-            this.truncate_facts(index_narrow_base, views_base);
             r
-        })?;
+        }));
+        let typed_else = typed_else?;
         let else_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
                 let else_events = std::mem::take(&mut self.last_branch_events);
         let else_diverges = Self::diverges(&typed_else);
@@ -3324,6 +3383,8 @@ impl Checker {
             kills.extend(else_kills.iter().copied());
         }
         self.join_branches(&kills);
+        let ends: Vec<_> = [(then_diverges, then_facts), (else_diverges, else_facts)].into_iter().filter(|(diverges, _)| !diverges).map(|(_, facts)| facts).collect();
+        self.join_facts(before, &ends);
         self.survivor_kills = match (then_diverges, else_diverges) {
             (true, false) => else_touched,
             (false, true) => then_touched,
@@ -3613,7 +3674,9 @@ impl Checker {
         // A `x["f"] ?? d` on a sum identifier narrowed to a variant reads the field as a possibly-missing one,
         // as it did before such reads were narrowed, so existing defaults stay valid.
         let prev_plain_sum_reads = std::mem::replace(&mut self.plain_sum_field_reads, matches!(left, Expr::Index { .. }));
+        self.coalesced_read = matches!(left, Expr::Index { .. });
         let typed_left = self.infer_expr(left);
+        self.coalesced_read = false;
         self.plain_sum_field_reads = prev_plain_sum_reads;
         self.in_tail_position = outer_tail;
         let typed_left = typed_left?;
@@ -3656,7 +3719,8 @@ impl Checker {
         // Diagnostic-leak guard: check_expr_branch_inner only returns Err via Diagnostic return
         // (no self.diagnostics.push before Err for Object/Array arms), but snapshot defensively.
         let mut kills = std::collections::HashSet::new();
-        let (typed_right, right_ty) = self.in_branch(&mut kills, |this| -> Result<_, Diagnostic> {
+        let before = self.index_narrowings.clone();
+        let (right_result, right_facts) = self.on_path(&before, |this| this.in_branch(&mut kills, |this| -> Result<_, Diagnostic> {
             Ok(if !left_is_any_val && stripped != Type::Never {
             let diag_len_before = this.diagnostics.len();
             match this.check_expr_branch_inner(right, &stripped) {
@@ -3677,8 +3741,11 @@ impl Checker {
             let ty = typed.ty();
             (typed, ty)
         })
-        })?;
+        }));
+        let (typed_right, right_ty) = right_result?;
         self.join_branches(&kills);
+        // The default may not run.
+        self.join_facts(before.clone(), &[before, right_facts]);
 
         // Result type = stripped | D, collapsed to `stripped` when D is assignable to it. A bare
         // `Null` left collapses to `right`'s type (its stripped half is `Never`). For an `AnyVal` left
@@ -3831,6 +3898,19 @@ impl Checker {
     }
 
     /// Check a `match` expression with the expected type pushed into each arm body.
+    /// For arm `i` of a `match` on an index place that follows an `is Null` arm: the test showing the
+    /// place non-null. A guard above the arm could have changed the place, so none may precede it.
+    fn scrutinee_past_null(&self, scrutinee: &Expr, arms: &[MatchArm], i: usize) -> Option<NarrowTest> {
+        let above = &arms[..i];
+        let null_above = above.iter().any(|a| matches!(&a.pattern, MatchPattern::Is(p) if is_null_pattern(p)));
+        if !null_above || above.iter().any(|a| a.guard.is_some()) || !matches!(scrutinee, Expr::Index { .. }) {
+            return None;
+        }
+        let place = self.narrow_place_of(scrutinee)?;
+        let rest = self.narrow_place_type(&place)?.without_null()?;
+        Some(NarrowTest { place, then_ty: None, else_ty: Some(rest), same_record: None, proves: Vec::new() })
+    }
+
     pub(crate) fn check_match(
         &mut self,
         scrutinee: &Expr,
@@ -3852,6 +3932,8 @@ impl Checker {
         let mut typed_arms = Vec::new();
         let mut arm_types = Vec::new();
         let mut flow = self.begin_arms();
+        let mut before = self.index_narrowings.clone();
+        let mut ends = Vec::new();
         // Flow-narrow the scrutinee union across arms: once a preceding guard-free `is X` arm has
         // handled (and thus excluded) the `X` case, every subsequent arm (notably `else`) sees the
         // scrutinee narrowed to the complement (`union minus X`). Generalizes the old Null-only
@@ -3859,13 +3941,28 @@ impl Checker {
         // `complement_narrowing`.
         for (i, arm) in arms.iter().enumerate() {
             let narrowed = self.complement_narrowing(&scrutinee_ty, arms, i);
-            let typed_arm = self.run_arm(&mut flow, |a: &TypedMatchArm| Self::diverges(&a.body), |this| {
+            let not_null = self.scrutinee_past_null(scrutinee, arms, i);
+            let (typed_arm, facts) = self.on_path(&before, |this| {
+                this.apply_null_narrowing(&not_null, false);
+                this.run_arm(&mut flow, |a: &TypedMatchArm| Self::diverges(&a.body), |this| {
                 this.check_match_arm_against(arm, &scrutinee_ty, scrutinee_name, expected, narrowed.as_ref())
-            })?;
+            })
+            });
+            let typed_arm = typed_arm?;
+            if !Self::diverges(&typed_arm.body) {
+                ends.push(facts);
+            }
+            if arm.guard.is_some() {
+                // A guard runs before the arms after it, whether or not its own arm is taken.
+                let guarded = std::mem::take(&mut self.guard_facts);
+                self.join_facts(before.clone(), &[before, guarded]);
+                before = self.index_narrowings.clone();
+            }
             arm_types.push(typed_arm.body.ty());
             typed_arms.push(typed_arm);
         }
         self.finish_arms(flow);
+        self.join_facts(before, &ends);
         // Prefer the (structured) `expected` as the result type — every arm was CHECKED
         // compatible against it (see the `if` counterpart for the full rationale: re-`unify`ing
         // the arm types expands a recursive sum union's `Named` children to structural `Object`,
@@ -3913,17 +4010,34 @@ impl Checker {
         // scrutinee (the scrutinee runs once, before every arm); afterwards a Stream is consumed
         // if it was consumed in ANY arm (conservative). Mirrors `infer_if`.
         let mut flow = self.begin_arms();
+        let mut before = self.index_narrowings.clone();
+        let mut ends = Vec::new();
         // See `check_match`: narrow the scrutinee to the complement of every preceding guard-free
         // `is X` arm (the `X` cases are already handled) in arms reached after them.
         for (i, arm) in arms.iter().enumerate() {
             let narrowed = self.complement_narrowing(&scrutinee_ty, arms, i);
-            let typed_arm = self.run_arm(&mut flow, |a: &TypedMatchArm| Self::diverges(&a.body), |this| {
+            let not_null = self.scrutinee_past_null(scrutinee, arms, i);
+            let (typed_arm, facts) = self.on_path(&before, |this| {
+                this.apply_null_narrowing(&not_null, false);
+                this.run_arm(&mut flow, |a: &TypedMatchArm| Self::diverges(&a.body), |this| {
                 this.check_match_arm(arm, &scrutinee_ty, scrutinee_name, narrowed.as_ref())
-            })?;
+            })
+            });
+            let typed_arm = typed_arm?;
+            if !Self::diverges(&typed_arm.body) {
+                ends.push(facts);
+            }
+            if arm.guard.is_some() {
+                // A guard runs before the arms after it, whether or not its own arm is taken.
+                let guarded = std::mem::take(&mut self.guard_facts);
+                self.join_facts(before.clone(), &[before, guarded]);
+                before = self.index_narrowings.clone();
+            }
             arm_types.push(typed_arm.body.ty());
             typed_arms.push(typed_arm);
         }
         self.finish_arms(flow);
+        self.join_facts(before, &ends);
         self.reject_function_branch_crossing(&arm_types, span)?;
         let result_type = if arm_types.is_empty() { Type::Never } else { unify_types(&drop_empty_array_arms(&arm_types)) };
         // Path-11: a function-typed match (arms returning distinct lambdas) carries the JOIN of the
@@ -3970,7 +4084,7 @@ impl Checker {
             self.note_alias_written(stmt, &stmts[i + 1..], final_expr);
             match self.check_stmt_and_flow(stmt, &mut typed_stmts, &mut diverged) {
                 Ok(()) => {}
-                Err(diag) => { self.env.pop_scope(); self.truncate_facts(index_narrow_base, views_base); return Err(diag); }
+                Err(diag) => { self.leave_block_facts(index_narrow_base, views_base); self.env.pop_scope(); return Err(diag); }
             }
         }
         self.in_tail_position = block_tail && !diverged;
@@ -3979,12 +4093,12 @@ impl Checker {
         }
         let typed_final = match self.infer_expr(final_expr) {
             Ok(t) => t,
-            Err(diag) => { self.env.pop_scope(); self.truncate_facts(index_narrow_base, views_base); return Err(diag); }
+            Err(diag) => { self.leave_block_facts(index_narrow_base, views_base); self.env.pop_scope(); return Err(diag); }
         };
         self.in_tail_position = block_tail;
         let ty = if diverged { Type::Never } else { typed_final.ty() };
+        self.leave_block_facts(index_narrow_base, views_base);
         self.env.pop_scope();
-        self.truncate_facts(index_narrow_base, views_base);
         Ok(TypedExpr::Block { stmts: typed_stmts, expr: Box::new(typed_final), ty, span })
     }
 
@@ -5529,7 +5643,7 @@ impl Checker {
                 // read was nullable) and is NOT a union (codegen hazard, see above).
                 if let Some(slot_value_ty) = read_ty.without_null() {
                     let kept_group_fact = self.index_narrowings.iter().any(|n| n.path == path && n.group.is_some() && n.dropped.is_none());
-                    if !kept_group_fact && !matches!(slot_value_ty, Type::Union(_)) && !type_mentions_null(&value_ty) {
+                    if !kept_group_fact && !type_mentions_null(&value_ty) {
                         self.index_narrowings.push(IndexNarrow { path, ty: slot_value_ty, dropped: None, group: None, assigned: true });
                     }
                 }
