@@ -2132,7 +2132,10 @@ def proof_case(rng):
         arms.append(None)
     if len(arms) > 1 and arms[-1] is None and form not in ("match", "arms"):
         arms = [tested, None]
-    u_name = name_of(union)
+    dynamic = form != "arms-all" and rng.random() < 0.2
+    u_name = "AnyVal" if dynamic else name_of(union)
+    if dynamic:
+        union = ("any",)
     arm_names = [None if a is None else name_of(a) for a in arms]
     subject = "x" if form == "generic" else "u"
 
@@ -2190,13 +2193,16 @@ def proof_case(rng):
         return t
 
     claimed = []
-    for t in [a for a in arms if a is not None] + [tested, union] + members:
+    for t in [a for a in arms if a is not None] + [tested] + ([] if dynamic else [union]) + members:
         if t not in claimed and t[0] not in ("null", "lit"):
             claimed.append(t)
     for i, a in enumerate(arms):
         for j, claim in enumerate(claimed):
             key = "%d_%d" % (i, j)
             conforming = types.conforms(value, claim)
+            # An AnyVal converts to other types, checked when run, so accepting one claims nothing.
+            if dynamic and not conforming:
+                continue
             lines = ["val c%s: %s = %s" % (key, name_of(claim), subject)]
             output = []
             if conforming:
@@ -2232,7 +2238,9 @@ def proof_case(rng):
             stored = storage_at(steps)
             holds = stored is not None and types.conforms(new, stored)
             key = "w%d_%d" % (i, j)
-            probes[key] = {"arm": i, "claim": claim, "sound": True, "write": (show(after), holds),
+            # An annotation of some other type than the member's or the union's takes a copy of its own.
+            exact = claim == storage or claim == union
+            probes[key] = {"arm": i, "claim": claim, "sound": True, "write": (show(after), holds, exact, show(value)),
                            "lines": ["val w%d_%d: %s = %s" % (i, j, name_of(claim), subject),
                                      "%s = %s" % (expr, lin(new)), "print(toString(%s))" % subject],
                            "out": []}
@@ -2273,8 +2281,10 @@ def proof_case(rng):
         outcomes = [(out, False)]
         written = [probes[k] for k in keep if probes[k]["arm"] == taken and "write" in probes[k]]
         if written:
-            after, holds = written[0]["write"]
+            after, holds, exact, before = written[0]["write"]
             outcomes = [(out + [after], False)] if holds else [(out, True)]
+            if not exact:
+                outcomes.append((out + [before], False))
         decls = ["type %s = { %s }" % (name, ", ".join('"%s": %s' % (f, types.text(x)) for f, x in fields))
                  for name, fields in types.fields.items()]
         if shape == "recursive":
@@ -2308,6 +2318,8 @@ def proof_case(rng):
         else:
             run = "val f = (u: %s): Null =>\n%s\n  return null\nf(v)" % (u_name, inner)
         start = "val s: %s = %s\nval v: %s = s" % (name_of(member), lin(value), u_name)
+        if dynamic:
+            start = "val s: %s = %s\nval v: AnyVal = s" % (name_of(member), lin(value))
         if decls_needed := ["type %s = %s" % (n, types.text(t)) for t, n in named.items()]:
             decls = [d for d in decls if d not in decls_needed] + decls_needed
         text = PROOF_IMPORTS + "\n".join(decls) + "\n" + start + "\n" + run + "\n"
@@ -2782,7 +2794,7 @@ class Runner:
                     return "asan", run.stderr[:2000]
                 if run.returncode < 0:
                     return "signal", detail
-                if run.returncode > 0 and "copy" in run.stderr:
+                if run.returncode > 0 and ("copy" in run.stderr or "copied" in run.stderr):
                     continue
                 if not any(got == lines and (run.returncode != 0) == fault for lines, fault in expect):
                     return ("fault" if run.returncode else "wrong"), detail
