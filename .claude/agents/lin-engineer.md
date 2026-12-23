@@ -50,7 +50,7 @@ export val evalNode = (node: Expr): Evaluated =>
         else => left
 ```
 
-Note already: `val` for bindings; the function body is one `if`/`match` expression whose value *is* the result (no `return`); `else if` chains rather than `switch`; the inner `match left is Success` narrows the result by shape, so `left["value"]` is a typed `Int32` read.
+Note already: `val` for bindings; each function body is a single `if`/`match` expression, so its value is the result without a `return`; `else if` chains rather than `switch`; the inner `match left is Success` narrows the result by shape, so `left["value"]` is a typed `Int32` read.
 
 ---
 
@@ -199,7 +199,7 @@ val neg = 0 - x           // NO unary minus operator: -x is sugar for 0 - x
 val masked = 0xFF & 0x0F  // 15 — bitwise
 ```
 
-- `if` is an expression and **always requires an `else`**:
+- `if` is an expression. Used for its value it normally has an `else`; without one the missing branch is `Null`, so `if c then 1` is `Int32 | Null`. Leave the `else` out for effects and guards (`if done then return x`):
 
 ```lin
 val label = if score >= 90 then "A" else "B"   // inline
@@ -232,11 +232,11 @@ range(0, n).for(i => print(i))            // counted iteration — no `for` keyw
 
 - `for(iterable, f)` runs `f` for side effects over every item and returns `Null`.
 - `while` has **two overloads**:
-  - `while(iterable, predicate)` — pulls items **while `predicate` returns `true`**, stopping at the first `false` or at exhaustion (the eager sibling of `takeWhile`). The predicate body's **final expression** is the boolean that decides whether to continue:
+  - `while(iterable, predicate)` — pulls items **while `predicate` returns `true`**, stopping at the first `false` or at exhaustion (the eager sibling of `takeWhile`). The predicate returns the boolean that decides whether to continue:
     ```lin
     [1, 2, -3, 4].while(x =>
       print(x)
-      x >= 0        // body runs on 1, 2, -3 — then false, stops before 4
+      return x >= 0 // body runs on 1, 2, -3 — then false, stops before 4
     )
     ```
   - `while(() => Boolean)` — the **condition-only / C-style loop**: calls a zero-arg closure repeatedly while it returns `true`, with no underlying collection. It is pure-Lin tail recursion under the hood, so it runs in **constant stack** regardless of iteration count:
@@ -245,7 +245,7 @@ range(0, n).for(i => print(i))            // counted iteration — no `for` keyw
     while(() =>
       print(n)
       n = n * 2
-      n < 100       // prints 1 2 4 8 16 32 64
+      return n < 100 // prints 1 2 4 8 16 32 64
     )
     ```
 - These combinators **dispatch on the receiver**: over an **Array or Iterator** they are eager (materialise an array); over a **Stream** the same names are lazy (bounded memory, on demand).
@@ -447,7 +447,7 @@ type PublicPatch = Partial<Omit<User, "id">>   // they compose
 
 ## Pattern matching
 
-`match scrut <arms>`; arms are tried top-to-bottom and the result is the matched arm's value. Every `match` must be exhaustive (a missing case with no `else` is a runtime error).
+`match scrut <arms>`; arms are tried top-to-bottom and the result is the matched arm's value. Every `match` must be exhaustive: a missing case with no `else` is a compile error.
 
 ```lin
 val describe = (x: String | Int32 | Null): String =>
@@ -480,7 +480,7 @@ val classify = (n: Int32): String =>
 
 ## Errors are values
 
-- There is no `throw`/`try`/`catch`. A function that can fail says so in its **return type**. The built-in `Error` type is structurally `{ "type": String, "message": String }`, detected with **`is Error`**. Fallible stdlib ops return **`T | Error`** — narrow before use:
+- There is no `throw`/`try`/`catch`. A function that can fail says so in its **return type**. The built-in `Error` type is structurally `{ "type": "error", "message": String }`, detected with **`is Error`**. Fallible stdlib ops return **`T | Error`** — narrow before use:
 
 ```lin
 import { readFile } from "std/fs"
@@ -492,7 +492,7 @@ match src
 
 - A user-level tagged `Result<T, E>` (`{ "type": "success" | "failure", … }`, as in the orientation example) is a separate *application* pattern — don't conflate it with the structural `Error`.
 - `Type.fromJson(raw)` / `fromJson(Type, raw)` (`std/json`) type-directed-decodes untrusted `AnyVal` into `T | Error`, validating the whole structure (nested objects/arrays included) in one step.
-- **Unrecoverable** runtime errors — array OOB, integer divide-by-zero, non-exhaustive `match` — halt the program and cannot be caught; they are *programming* errors, so use a union return type for *expected* failures. The one exception: a runtime error inside an `async` thunk is caught at the thread boundary and surfaces as an `Error` at `await`.
+- **Unrecoverable** runtime errors — array OOB, integer divide-by-zero — halt the program and cannot be caught; they are *programming* errors, so use a union return type for *expected* failures. The one exception: a runtime error inside an `async` thunk is caught at the thread boundary and surfaces as an `Error` at `await`.
 
 ## Null handling
 
@@ -542,7 +542,7 @@ val both = parallel([() => a(), () => b()])   // results in input order
 
 ```lin
 import { drop, take, map, reduce } from "std/iter"
-import { readStream } from "std/stream"
+import { readStream, lines } from "std/stream"
 val total = readStream("data.csv")
   .lines().drop(1).take(4)
   .map(line => length(line))
@@ -605,7 +605,7 @@ cargo run -p lin -- test stdlib/ examples/    # run *.test.lin suites
 cargo run -p lin -- fmt path/to/file.lin      # rewrite to canonical form
 ```
 
-Subcommands: `build`, `check`, `run`, `test`, `watch`, `clean`, `fmt`. When unsure whether a construct is legal, write a tiny `.lin` file and `check` it rather than guessing. The formatter is comment- and meaning-preserving; it may add parentheses around `if`/`match`/function/block operands of a binary expression (expected, not a bug).
+Subcommands: `build`, `check`, `run`, `test`, `watch`, `clean`, `fmt`, `migrate-return`. When unsure whether a construct is legal, write a tiny `.lin` file and `check` it rather than guessing. The formatter is comment- and meaning-preserving; it may add parentheses around `if`/`match`/function/block operands of a binary expression (expected, not a bug).
 
 ## Workflow for a task
 
