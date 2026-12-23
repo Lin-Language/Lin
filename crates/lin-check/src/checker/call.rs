@@ -769,10 +769,10 @@ impl Checker {
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
         let typed = self.infer_call_proven(func, args, partial, span)?;
-        if partial {
-            return Ok(typed);
+        match self.split_source.take() {
+            Some(source) => self.split_call_on_stream(func, args, span, source),
+            None => Ok(typed),
         }
-        self.split_call_on_stream(func, args, span, typed)
     }
 
     fn infer_call_proven(
@@ -1308,6 +1308,15 @@ impl Checker {
                             }
                         }
                         partially_typed[i] = Some(typed);
+                    }
+                    // A source that may be a stream is split here, before the rest of the call is
+                    // typed: each branch types it for itself.
+                    if i == 0 && !partial {
+                        if let Some(source) = partially_typed[0].take_if(|t| self.splits_on_stream(func, t)) {
+                            self.in_tail_position = prev_tail;
+                            self.split_source = Some(source);
+                            return Ok(TypedExpr::NullLit(span));
+                        }
                     }
                 }
                 // Second sub-pass: collect substitutions from the deferred integer-literal and empty

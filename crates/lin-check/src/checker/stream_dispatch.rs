@@ -57,23 +57,25 @@ impl Checker {
         }
     }
 
-    /// Rewrite the checked call `typed` as `if source is <not a stream> then eager else lazy` when
-    /// its source may be a stream.
+    /// Whether `func` applied to `source` is a `std/iter` call that has to choose between the eager
+    /// and the lazy form at run time.
+    pub(crate) fn splits_on_stream(&self, func: &Expr, source: &TypedExpr) -> bool {
+        matches!(func, Expr::Ident(name, _) if self.std_iter_export(name).is_some())
+            && split_stream(&source_of(source).1).is_some()
+    }
+
+    /// Type the call as `if source is <not a stream> then eager else lazy`.
     pub(crate) fn split_call_on_stream(
         &mut self,
         func: &Expr,
         args: &[Expr],
         span: Span,
-        typed: TypedExpr,
+        source: TypedExpr,
     ) -> Result<TypedExpr, Diagnostic> {
-        let Expr::Ident(callee, _) = func else { return Ok(typed) };
-        if self.std_iter_export(callee).is_none() {
-            return Ok(typed);
-        }
-        let TypedExpr::Call { args: typed_args, .. } = &typed else { return Ok(typed) };
-        let Some(source) = typed_args.first() else { return Ok(typed) };
-        let (value, ty) = source_of(source);
-        let Some((rest, stream)) = split_stream(&ty) else { return Ok(typed) };
+        let (value, ty) = source_of(&source);
+        let Some((rest, stream)) = split_stream(&ty) else {
+            unreachable!("the source was split on")
+        };
 
         self.env.push_scope();
         let mut call_args = args.to_vec();
@@ -117,15 +119,27 @@ impl Checker {
         let info = self.env.lookup(name).expect("an inferred name is bound");
         let (slot, mutable) = (info.slot, info.mutable);
         let declared = info.declared_ty.clone().unwrap_or_else(|| info.ty.clone());
-        let mut branch = |ty: Type| {
-            self.env.push_scope();
-            self.env.define_narrowed(name.clone(), ty, slot, mutable, declared.clone());
-            let typed = self.infer_call(func, args, false, span);
-            self.env.pop_scope();
+        let mut branch = |checker: &mut Self, ty: Type| {
+            checker.env.push_scope();
+            checker.env.define_narrowed(name.clone(), ty, slot, mutable, declared.clone());
+            let typed = checker.infer_call(func, args, false, span);
+            checker.env.pop_scope();
             typed
         };
-        let eager = branch(rest.clone())?;
-        let lazy = branch(stream)?;
+        let first = self.diagnostics.len();
+        let eager = branch(self, rest.clone())?;
+        let second = self.diagnostics.len();
+        let lazy = branch(self, stream)?;
+        // Both branches check the same callbacks: report what they both found once.
+        let repeated = self.diagnostics.split_off(second);
+        for diagnostic in repeated {
+            let seen = self.diagnostics[first..second]
+                .iter()
+                .any(|d| d.message == diagnostic.message && d.span == diagnostic.span);
+            if !seen {
+                self.diagnostics.push(diagnostic);
+            }
+        }
         let result_type = Type::flatten_union(vec![eager.ty(), lazy.ty()]);
         Ok(TypedExpr::If {
             cond: Box::new(TypedExpr::Is {

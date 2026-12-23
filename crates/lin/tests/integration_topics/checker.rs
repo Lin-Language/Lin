@@ -4273,3 +4273,39 @@ val f = (x: {param}): Int64 =>
     let proven = time("AnyVal", "  if !(x is L) then return 0\n");
     assert!(proven < plain * 4 + std::time::Duration::from_secs(2), "plain {plain:?}, proven {proven:?}");
 }
+
+// Every call of the chain is split into a list and a stream form; a call that typed its source once
+// per form, or a later pass that walked a block's statements twice, would double the work per call.
+#[test]
+fn test_long_chain_over_a_value_that_may_be_a_stream_checks_in_linear_time() {
+    let chain = ".map(x => x + 1)".repeat(40);
+    let source = format!(
+        r#"import {{ map }} from "std/iter"
+val f = (xs: Int32[] | Stream<Int32>) => xs{chain}
+"#
+    );
+    let started = std::time::Instant::now();
+    let (ok, out) = check_source(&source);
+    assert!(ok, "{out}");
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+}
+
+#[test]
+fn test_a_callback_over_a_value_that_may_be_a_stream_is_reported_once() {
+    let program = |body: &str| {
+        format!(
+            r#"import {{ map }} from "std/iter"
+val f = (xs: Int32[] | Stream<Int32>) => xs.map(x =>
+{body})
+"#
+        )
+    };
+    let (ok, out) = check_source(&program("  val g = () =>\n    val y = x + 1\n    y\n  return x\n"));
+    assert!(ok, "{out}");
+    // one report prints its message twice: in the header and under the span
+    assert_eq!(out.matches("falls off its end and returns").count(), 2, "{out}");
+    let (ok, out) = check_source(&program("  return x + nope\n"));
+    assert!(!ok, "{out}");
+    assert_eq!(out.matches("Undefined variable").count(), 2, "{out}");
+}
