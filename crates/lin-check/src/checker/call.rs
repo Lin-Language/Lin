@@ -123,7 +123,7 @@ fn overload_signature(ty: &Type) -> String {
 ///     constrain it). The callback body is legitimate — there is simply no concrete element type to
 ///     check it against — so a `Never` param must fall back to inference rather than reject (`a - b`
 ///     would be "Sub to Never and Never"). `contains_never` mirrors the `contains_type_var` shape.
-fn expected_fn_params_fully_pinned(expected: &Type) -> bool {
+pub(super) fn expected_fn_params_fully_pinned(expected: &Type) -> bool {
     match expected {
         Type::Function { params, .. } => {
             // A rigid type parameter of the enclosing generic body (#508) is as pinned as a
@@ -648,7 +648,7 @@ impl Checker {
     }
 
     /// Type the function argument `args[i]` against its parameter under `subs`.
-    fn type_callback_arg(
+    pub(super) fn type_callback_arg(
         &mut self,
         i: usize,
         args: &[Expr],
@@ -932,7 +932,12 @@ impl Checker {
         partial: bool,
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
-        let typed = self.infer_call_proven(func, args, partial, span)?;
+        let expected = self.expected_call_result.clone();
+        let typed = match self.infer_call_proven(func, args, partial, span) {
+            Ok(typed) => typed,
+            Err(error) if partial => return Err(error),
+            Err(error) => return Err(self.explain_fold_mismatch(func, args, expected.as_ref(), error)),
+        };
         let sources = std::mem::take(&mut self.split_sources);
         if sources.is_empty() {
             return Ok(typed);
@@ -3229,7 +3234,7 @@ fn literal_bound_params(
 }
 
 /// Whether `expr` is a literal whose type its context can choose.
-fn is_unfixed_literal(expr: &Expr) -> bool {
+pub(super) fn is_unfixed_literal(expr: &Expr) -> bool {
     use lin_parse::ast::{ArrayElement, UnaryOp};
     match expr {
         Expr::IntLit(_, None, _) | Expr::FloatLit(_, None, _) | Expr::StringLit(..) | Expr::BoolLit(..) => true,
