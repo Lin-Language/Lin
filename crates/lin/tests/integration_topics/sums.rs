@@ -6083,7 +6083,7 @@ print(toString(v[0]["at"]["y"]))
 
 /// `push` of a sum value that arrives boxed (read from a typed map, narrowed from `AnyVal`) into a sum array (#591).
 #[test]
-fn test_push_of_optional_and_narrowed_sum_values_into_sum_array() {
+fn test_push_of_narrowed_sum_values_into_sum_array() {
     let src = r##"import { print } from "std/io"
 import { toString } from "std/string"
 import { for, range, map } from "std/iter"
@@ -6103,7 +6103,6 @@ val b = m["b"]
 match b
   is Null => print("none")
   else => push(out, b)
-push(out, a)
 val cl = (x: Shape): Null =>
   push(out, x)
   null
@@ -6118,8 +6117,8 @@ print(toString(out))
         assert_eq!(
             output,
             vec![
-            r##"[2.0, 8.0, 2.0, 8.0, 2.0]"##,
-            r##"[{"k": "c", "r": 2.0}, {"k": "r", "w": 2.0, "h": 4.0}, {"k": "c", "r": 2.0}, {"k": "r", "w": 2.0, "h": 4.0}, {"k": "c", "r": 2.0}]"##,
+            r##"[2.0, 8.0, 8.0, 2.0]"##,
+            r##"[{"k": "c", "r": 2.0}, {"k": "r", "w": 2.0, "h": 4.0}, {"k": "r", "w": 2.0, "h": 4.0}, {"k": "c", "r": 2.0}]"##,
             ]
         );
     }
@@ -11955,4 +11954,17 @@ check("map", same)
         .map(|n| format!("{n} shared"))
         .collect();
     assert_eq!(run(src), want);
+}
+
+#[test]
+fn test_push_of_an_optional_sum_value_into_a_sum_array_is_refused() {
+    let src = r#"import { push } from "std/array"
+type Shape = { "k": "c", "r": Float64 } | { "k": "r", "w": Float64 }
+val m: { String: Shape } = { "a": { "k": "c", "r": 2.0 } }
+val out: Shape[] = []
+push(out, m["a"])
+"#;
+    let (ok, msg) = check_source(src);
+    assert!(!ok, "expected a compile error");
+    assert!(msg.contains("which cannot hold null"), "{msg}");
 }

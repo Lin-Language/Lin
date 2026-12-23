@@ -751,6 +751,38 @@ impl<'a> Pass<'a> {
         Some(judge(&closed, body, &[(idx, real.clone())], &classify, &anon_fn, &sub))
     }
 
+    /// The verdict on a generic that is handed a widened container. Its signature alone cannot say what it
+    /// writes, so it is judged as specialised, and so is each generic it passes the container on to.
+    fn judge_widened(
+        &self,
+        module: &str,
+        def: &'a TypedExpr,
+        idx: usize,
+        value: &Type,
+        real: &Type,
+        seen: &mut HashSet<(*const TypedExpr, usize)>,
+    ) -> Option<Verdict> {
+        let Some(spec) = specialised_at(def, idx, value) else { return self.judge_def(module, def, idx, real) };
+        let verdict = self.judge_def(module, &spec, idx, real);
+        if matches!(verdict, Some(Verdict::Reject(_))) || !seen.insert((def as *const _, idx)) {
+            return verdict;
+        }
+        let TypedExpr::Function { params, body, .. } = def else { return verdict };
+        let Some(slot) = params.get(idx).map(|p| p.slot) else { return verdict };
+        let mut passed: Vec<(&'a TypedExpr, usize)> = Vec::new();
+        calls_passing(body, slot, &mut passed);
+        for (func, j) in passed {
+            if let Res::Def { func: inner, module, .. } = self.resolve(module, func) {
+                self.depth.set(0);
+                let next = self.judge_widened(&module, inner, j, value, real, seen);
+                if matches!(next, Some(Verdict::Reject(_))) {
+                    return next;
+                }
+            }
+        }
+        verdict
+    }
+
     fn check_module(&self, key: &str, out: &mut Vec<Diagnostic>) {
         let Some(m) = self.module(key) else { return };
         let ix = self.index_of(key);
@@ -909,18 +941,20 @@ impl<'a> Pass<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn check_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, wide: Option<&Type>, out: &mut Vec<Diagnostic>) {
-        let wide_param = wide.map(|w| Type::Array(Box::new(w.clone())));
-        let param = wide_param.as_ref().unwrap_or(param);
+    fn check_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, wide: Option<&Widened>, out: &mut Vec<Diagnostic>) {
+        let param = wide.map_or(param, |w| &w.container);
+        let lost_null = wide.filter(|w| w.lost_null);
         let mut inner = arg;
         while let TypedExpr::Coerce { expr, .. } = inner {
             inner = expr;
         }
-        if is_fresh(inner) {
+        // A null stored in a list nobody else holds still faults or is dropped.
+        if lost_null.is_none() && is_fresh(inner) {
             return;
         }
         let arg_ty = inner.ty();
-        let Some((declared, real)) = container_pair(param, &arg_ty) else { return };
+        let cell = || (wide.is_some() && matches!(param, Type::Shared(_))).then(|| (param.clone(), arg_ty.clone()));
+        let Some((declared, real)) = container_pair(param, &arg_ty).or_else(cell) else { return };
         if view_is_exact(&declared, &real) {
             return;
         }
@@ -938,7 +972,8 @@ impl<'a> Pass<'a> {
         let verdict = match self.resolve(key, func) {
             Res::Std(path, name) => match crate::stdlib_effects::lookup(&path, &name) {
                 None => None,
-                Some((writes, _)) if writes.contains(&idx) => Some(Verdict::Reject(crate::anon_safety::Reject {
+                // `set` of a shared cell replaces its content, which the effects table records as keeping it.
+                Some((writes, _)) if writes.contains(&idx) || (wide.is_some() && idx == 0 && path == "std/async" && name == "set") => Some(Verdict::Reject(crate::anon_safety::Reject {
                     param: String::new(),
                     reason: RejectReason::Passed { callee: name, path: String::new(), declared: declared.clone(), caller: real.clone() },
                     span,
@@ -948,9 +983,8 @@ impl<'a> Pass<'a> {
             },
             Res::Def { func: def, module, .. } => {
                 self.depth.set(0);
-                // The signature alone cannot say what a generic writes, so judge it as specialised.
-                match wide.and_then(|w| specialised_at(def, idx, w)) {
-                    Some(spec) => self.judge_def(&module, &spec, idx, &real),
+                match wide {
+                    Some(w) => self.judge_widened(&module, def, idx, &w.value, &real, &mut HashSet::new()),
                     None => self.judge_def(&module, def, idx, &real),
                 }
             }
@@ -966,6 +1000,19 @@ impl<'a> Pass<'a> {
         let held = format!("{} is a {}", who, shown(&real));
         // Widening a list the callee only reads, or copies, is what it is for.
         if wide.is_some() && !matches!(verdict, Some(Verdict::Reject(_))) {
+            return;
+        }
+        if let (Some(w), Some(Verdict::Reject(_))) = (lost_null, &verdict) {
+            let into = who_or(&who, "the list");
+            let d = Diagnostic::error(
+                w.span,
+                format!("this value is a {}, but {} stores it in {}, a {}, which cannot hold null", shown(&w.value), callee, into, shown(&real)),
+            );
+            out.push(d.with_help(format!(
+                "check for null first (`if v != null then ...`, or `v ?? default`), or declare {} as `{}`",
+                into,
+                shown(&declared)
+            )));
             return;
         }
         let diag = match verdict {
@@ -1058,35 +1105,104 @@ fn returns_of<'e>(e: &'e TypedExpr, f: &mut dyn FnMut(&'e TypedExpr)) {
     }
 }
 
-/// A container parameter `T[]` whose `T` a sibling argument instantiates with a value the
-/// container cannot hold (`push(ints, intOrString)`, `push(pairs, list)`): that value's type, which
-/// is what the callee's specialisation takes the container to hold, so it must not write through it.
-fn widened_by_sibling(params: &[Type], args: &[TypedExpr], idx: usize) -> Option<Type> {
-    let (Type::Array(declared), Type::Array(held)) = (params.get(idx)?, strip_coerce(args.get(idx)?).ty()) else { return None };
-    let Type::TypeVar(id) = **declared else { return None };
+/// The calls in `e` that pass the binding `slot` as it is, with the argument position.
+fn calls_passing<'e>(e: &'e TypedExpr, slot: usize, out: &mut Vec<(&'e TypedExpr, usize)>) {
+    if let TypedExpr::Call { func, args, .. } = e {
+        for (j, a) in args.iter().enumerate() {
+            if matches!(strip_coerce(a), TypedExpr::LocalGet { slot: s, .. } if *s == slot) {
+                out.push((func, j));
+            }
+        }
+    }
+    for_each_child(e, &mut |c| calls_passing(c, slot, out));
+}
+
+/// A container parameter whose element type a sibling argument widens.
+struct Widened {
+    /// The type the callee sees the container as.
+    container: Type,
+    value: Type,
+    /// Where the sibling argument is written.
+    span: lin_common::Span,
+    /// The value may be null and the container cannot hold one.
+    lost_null: bool,
+}
+
+/// The type parameter a `T[]`, `{ K: T }` or `Shared<T>` parameter holds, and the elements `arg` of it holds.
+fn element_of<'t>(param: &Type, arg: &'t Type) -> Option<(u32, &'t Type)> {
+    let (declared, held) = match (param, arg) {
+        (Type::Array(p), Type::Array(a)) | (Type::Shared(p), Type::Shared(a)) => (&**p, &**a),
+        (Type::Map { value: p, .. }, Type::Map { value: a, .. }) => (&**p, &**a),
+        _ => return None,
+    };
+    match declared {
+        Type::TypeVar(id) if *id != u32::MAX => Some((*id, held)),
+        _ => None,
+    }
+}
+
+/// Whether a slot of type `t` can hold null. A type parameter may be instantiated at a type that cannot.
+fn holds_null(t: &Type) -> bool {
+    match t {
+        Type::TypeVar(id) => *id == u32::MAX,
+        _ => lin_check::compat::is_compatible(&Type::Null, t),
+    }
+}
+
+/// A container parameter whose element type a sibling argument instantiates with a value the
+/// container cannot hold (`push(ints, intOrString)`, `push(ints, maybe)`, `push(pairs, list)`), which the
+/// callee must not write through.
+fn widened_by_sibling(params: &[Type], args: &[TypedExpr], idx: usize) -> Option<Widened> {
+    let param = params.get(idx)?;
+    let container = strip_coerce(args.get(idx)?).ty();
+    let (id, held) = element_of(param, &container)?;
     // `Never[]` is a shared list whose element type the checker never learnt.
-    if id == u32::MAX || *held == Type::Never {
+    if *held == Type::Never {
         return None;
     }
     params.iter().zip(args).enumerate().find_map(|(j, (p, a))| {
-        let value = strip_coerce(a).ty();
-        // An optional value is accepted by a list of its non-null type.
+        if j == idx {
+            return None;
+        }
+        let a = strip_coerce(a);
+        let ty = a.ty();
+        let value = match p {
+            Type::TypeVar(v) if *v == id => ty,
+            _ => match element_of(p, &ty) {
+                Some((v, elem)) if v == id => elem.clone(),
+                _ => return None,
+            },
+        };
+        // A dynamic value is checked where it is stored.
+        let lost_null = !value.is_any_val() && !matches!(value, Type::TypeVar(_)) && holds_null(&value) && !holds_null(held);
         let core = value.without_null().unwrap_or_else(|| value.clone());
         // A list is laid out differently from a tuple, so it can be neither stored nor read as one.
-        let list_for_tuple = matches!((&core, &*held), (Type::Array(_), Type::FixedArray(_)));
-        let unfit = j != idx
-            && matches!(p, Type::TypeVar(v) if *v == id)
-            && (list_for_tuple
-                || (!core.contains_type_var() && !held.contains_type_var() && !lin_check::compat::is_compatible(&core, &held)));
-        unfit.then_some(value)
+        let list_for_tuple = matches!((&core, held), (Type::Array(_), Type::FixedArray(_)));
+        let unfit = lost_null
+            || list_for_tuple
+            || (!core.contains_type_var() && !held.contains_type_var() && !lin_check::compat::is_compatible(&core, held));
+        if !unfit {
+            return None;
+        }
+        let wide = Box::new(value.clone());
+        let container = match &container {
+            Type::Map { key, name, .. } => Type::Map { key: key.clone(), value: wide, name: name.clone() },
+            Type::Shared(_) => Type::Shared(wide),
+            _ => Type::Array(wide),
+        };
+        Some(Widened { container, value, span: a.span(), lost_null })
     })
 }
 
-/// `def` with the type parameter that parameter `idx` lists instantiated at `elem`.
+fn who_or<'w>(who: &'w str, fallback: &'w str) -> &'w str {
+    if who == "this value" { fallback } else { who }
+}
+
+/// `def` with the type parameter that parameter `idx` holds instantiated at `elem`.
 fn specialised_at(def: &TypedExpr, idx: usize, elem: &Type) -> Option<TypedExpr> {
     let TypedExpr::Function { params, .. } = def else { return None };
-    let Type::Array(declared) = &params.get(idx)?.ty else { return None };
-    let Type::TypeVar(id) = **declared else { return None };
+    let declared = &params.get(idx)?.ty;
+    let (id, _) = element_of(declared, declared)?;
     Some(crate::monomorphize::specialise(def, &HashMap::from([(id, elem.clone())])))
 }
 
