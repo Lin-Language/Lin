@@ -117,10 +117,30 @@ impl PairSplit {
                 return args.iter_mut().all(|a| self.rewrite(a, ctx));
             }
             TypedExpr::Block { stmts, .. } => self.split_destructures(stmts),
+            TypedExpr::Function { captures, .. } if captures.iter().any(|c| c.outer_slot == self.pair) => {
+                return self.rewrite_closure(e, ctx);
+            }
             _ => {}
         }
         let mut ok = true;
         lin_check::typed_ir::for_each_child_mut(e, &mut |child| ok = ok && self.rewrite(child, ctx));
+        ok
+    }
+
+    /// A function that captures the pair captures the components its body reads instead.
+    fn rewrite_closure(&self, function: &mut TypedExpr, ctx: &LowerCtx) -> bool {
+        let mut ok = true;
+        lin_check::typed_ir::for_each_child_mut(function, &mut |child| ok = ok && self.rewrite(child, ctx));
+        let read = [0, 1].map(|k| reads(function, self.slots[k]));
+        if let TypedExpr::Function { captures, .. } = function {
+            captures.retain(|c| c.outer_slot != self.pair);
+            captures.extend((0..2).filter(|&k| read[k]).map(|k| Capture {
+                name: String::new(),
+                outer_slot: self.slots[k],
+                is_mutable: false,
+                ty: self.tys[k].clone(),
+            }));
+        }
         ok
     }
 
@@ -153,6 +173,15 @@ impl PairSplit {
         }
         *stmts = out;
     }
+}
+
+fn reads(e: &mut TypedExpr, slot: usize) -> bool {
+    if matches!(e, TypedExpr::LocalGet { slot: s, .. } if *s == slot) {
+        return true;
+    }
+    let mut found = false;
+    lin_check::typed_ir::for_each_child_mut(e, &mut |child| found = found || reads(child, slot));
+    found
 }
 
 impl ZipCallback {
