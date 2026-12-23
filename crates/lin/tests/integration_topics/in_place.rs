@@ -751,6 +751,11 @@ print(f())"##),
         ("var_concat", r##"var out: Int32[] = []
 range(0, 1000).for(i => out = concat(out, [i]))
 print(length(out))"##),
+        ("mixed_concat_numbers", r##"val bytes: UInt16[] = [60000]
+val start: AnyVal[] = []
+var out: AnyVal[] = start
+range(0, 1000).for(i => out = concat(out, bytes))
+print(length(out))"##),
         ("var_map", r##"var m: { String: Int32 } = {}
 range(0, 1000).for(i => m = { ...m, ["k${i}"]: i })
 print(length(keys(m)))"##),
@@ -767,22 +772,52 @@ print(length(groups["a"] ?? []))"##),
     }
 }
 
+/// A number list is packed at its own width; joining it onto a mixed list, whether that list is
+/// extended in place or copied, must box each number at that width.
 #[test]
 fn test_growing_a_mixed_list_by_a_number_list_keeps_the_numbers() {
     let src = r#"import { print } from "std/io"
 import { range, for, concat } from "std/iter"
-val bytes: UInt8[] = [1, 2]
-val floats: Float64[] = [1.5]
-val f = () =>
+val u8s: UInt8[] = [1, 200]
+val i8s: Int8[] = [-3]
+val u16s: UInt16[] = [60000]
+val i16s: Int16[] = [-30000]
+val i32s: Int32[] = [-2000000000]
+val u32s: UInt32[] = [4000000000]
+val i64s: Int64[] = [-9000000000000]
+val u64s: UInt64[] = [9000000000000]
+val f32s: Float32[] = [2.5]
+val f64s: Float64[] = [1.25]
+val loop = () =>
   var grown: AnyVal[] = ["a"]
-  range(0, 3).for(i => grown = concat(concat(grown, bytes), floats))
+  range(0, 2).for(i =>
+    grown = concat(concat(concat(grown, u8s), i8s), u16s)
+    grown = concat(concat(concat(grown, i16s), i32s), u32s)
+    grown = concat(concat(concat(concat(grown, i64s), u64s), f32s), f64s)
+  )
   print(grown)
-  print(concat(bytes, ["z"]))
+  print(concat(u8s, ["z"]))
   return 0
-f()
+val held = () =>
+  var grown: AnyVal[] = ["b"]
+  val before = grown
+  grown = concat(grown, u16s)
+  grown = concat(grown, f32s)
+  print(before)
+  print(grown)
+  return 0
+loop()
+held()
 "#;
-    let want = [r#"["a", 1, 2, 1.5, 1, 2, 1.5, 1, 2, 1.5]"#, r#"[1, 2, "z"]"#];
+    let one = "1, 200, -3, 60000, -30000, -2000000000, 4000000000, -9000000000000, 9000000000000, 2.5, 1.25";
+    let want = [
+        format!(r#"["a", {one}, {one}]"#),
+        r#"[1, 200, "z"]"#.to_string(),
+        r#"["b"]"#.to_string(),
+        r#"["b", 60000, 2.5]"#.to_string(),
+    ];
     assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
     if let Some(out) = run_asan_case(src, true, true) {
         assert_eq!(out, want);
     }
