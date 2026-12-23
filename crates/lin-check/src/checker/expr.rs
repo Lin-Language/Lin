@@ -386,24 +386,41 @@ impl Checker {
         }
     }
 
-    /// True when `expr` is an `AnyVal` variable that an `is` test has shown to be usable as
-    /// `target`, and `target` is a type an unchecked `AnyVal` is refused for.
-    pub(crate) fn proven_as(&self, expr: &Expr, target: &Type) -> bool {
-        let Expr::Ident(name, _) = expr else { return false };
-        let Some(info) = self.env.lookup(name) else { return false };
-        !info.proven.is_empty()
-            && info.ty.is_any_val()
-            && crate::compat::holds_unconverted_list(target, Some(&self.env))
-            && info.proven.iter().any(|proven| {
-                proven == target
-                    || (!crate::compat::mentions_anyval_or_typevar(proven, Some(&self.env))
-                        && self.types_compatible(proven, target))
+    /// The type an `is` test has proven of the `AnyVal` variable `expr` that makes it usable as
+    /// `target`, where an unchecked `AnyVal` is refused for `target`.
+    pub(crate) fn proven_as(&self, expr: &Expr, target: &Type) -> Option<Type> {
+        let Expr::Ident(name, _) = expr else { return None };
+        let info = self.env.lookup(name)?;
+        if info.proven.is_empty()
+            || !info.ty.is_any_val()
+            || (self.types_compatible(&info.ty, target) && !crate::compat::holds_unconverted_list(target, Some(&self.env)))
+        {
+            return None;
+        }
+        info.proven
+            .iter()
+            .find(|proven| *proven == target)
+            .or_else(|| {
+                info.proven.iter().find(|proven| {
+                    !crate::compat::mentions_anyval_or_typevar(proven, Some(&self.env))
+                        && self.types_compatible(proven, target)
+                })
             })
+            .cloned()
     }
 
-    pub(crate) fn coerce_proven(typed: TypedExpr, target: &Type) -> TypedExpr {
-        let span = typed.span();
-        TypedExpr::Coerce { from: typed.ty(), expr: Box::new(typed), to: target.clone(), span }
+    /// Check the proven variable `expr` against `target` with the variable narrowed to `proven` for
+    /// this use, so it is read exactly as a `match ... is` arm reads it.
+    pub(crate) fn check_proven(&mut self, expr: &Expr, proven: Type, target: &Type) -> Result<TypedExpr, Diagnostic> {
+        let Expr::Ident(name, _) = expr else { return self.check_expr(expr, target) };
+        let Some(info) = self.env.lookup(name) else { return self.check_expr(expr, target) };
+        let (slot, mutable) = (info.slot, info.mutable);
+        let declared = info.declared_ty.clone().unwrap_or_else(|| info.ty.clone());
+        self.env.push_scope();
+        self.env.define_narrowed(name.clone(), proven, slot, mutable, declared);
+        let typed = self.check_expr(expr, target);
+        self.env.pop_scope();
+        typed
     }
 
     /// ADR-009: a record or array LITERAL checked against a concrete target is built fresh, so an
@@ -665,9 +682,8 @@ impl Checker {
                 }
             }
         }
-        if self.proven_as(expr, expected) {
-            let typed = self.infer_expr(expr)?;
-            return Ok(Self::coerce_proven(typed, expected));
+        if let Some(proven) = self.proven_as(expr, expected) {
+            return self.check_proven(expr, proven, expected);
         }
         if let Expr::Return(value, span) = expr {
             return self.check_return(value.as_deref(), *span, Some(expected));
@@ -3357,7 +3373,7 @@ impl Checker {
     /// allowance). We can't call `check_expr` directly because it errors on an `AnyVal` value vs a
     /// structured object target.
     fn check_expr_branch_inner(&mut self, body: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
-        if self.proven_as(body, expected) {
+        if self.proven_as(body, expected).is_some() {
             return self.check_expr(body, expected);
         }
         match body {
