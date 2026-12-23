@@ -10525,3 +10525,39 @@ print(two({ "a": 1, "b": "s" }, 2001))
         &["10", "11"],
     );
 }
+
+// Destructuring an inline or generic record parameter reads each field at its declared type, whatever
+// the type the caller's record holds it at (#1114).
+#[test]
+fn test_destructuring_a_record_parameter_in_a_loop() {
+    check_shared(
+        r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+type R = { "n": Int32, "s": String }
+type Node = { "v": Int32, "next": Node | Null, "s": String }
+type H = { "r": R, "s": String, "o": R | Null }
+val tail: Node = { "v": 2, "next": null, "s": "b" }
+val node: Node = { "v": 1, "next": tail, "s": "a" }
+val h: H = { "r": { "n": 1, "s": "a" }, "s": "s${1}", "o": { "n": 4, "s": "d" } }
+val follow = <T>({ next }: { "v": Int32, "next": T, "s": String }): T => next
+val nextInline = ({ next }: { "v": Int32, "next": Node | Null, "s": String }): Node | Null => next
+val several = <T>({ r, s, o }: { "r": T, "s": String, "o": R | Null }) => "${r} ${s} ${o}"
+val nested = <T>({ "r": { "n": m, "s": t }, k }: { "r": R, "k": T }) => "${m} ${t} ${k}"
+val wider = ({ s, o }: { "s": String | Null, "o": { "n": Int32 } | Null }) => "${s} ${o}"
+val widerVal = <T>(q: { "s": String | Int32, "k": T }) =>
+  val { s, k } = q
+  return "${s} ${k}"
+var last = ""
+range(0, 50).for(i =>
+  val inLambda = ({ s, r }: { "s": String, "r": R }) => "${s} ${r["n"]}"
+  last = "${follow(node)}; ${nextInline(node)}; ${several(h)}; ${nested({ "r": h["r"], "k": "k${i}" })}"
+  last = "${last}; ${wider(h)}; ${widerVal({ "s": "w${i}", "k": i })}; ${inLambda(h)}; ${[h].map(inLambda)}"
+)
+print(last)
+"##,
+        &[concat!(
+            r#"{"v": 2, "next": null, "s": "b"}; {"v": 2, "next": null, "s": "b"}; "#,
+            r#"{"n": 1, "s": "a"} s1 {"n": 4, "s": "d"}; 1 a k49; s1 {"n": 4}; w49 49; s1 1; ["s1 1"]"#
+        )],
+    );
+}
