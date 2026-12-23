@@ -1115,6 +1115,7 @@ fn lower_fused_total(
         TypedExpr::IntLit(unit, result_type.clone(), span)
     };
     let fold = TypedExpr::Function {
+        thread_bound: false,
         name: None,
         params: params.to_vec(),
         body: Box::new(step),
