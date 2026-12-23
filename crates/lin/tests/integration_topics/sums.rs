@@ -11971,6 +11971,68 @@ push(out, m["a"])
     assert!(msg.contains("which cannot hold null"), "{msg}");
 }
 
+// An object pattern whose literal is on the discriminant of a sum is decided by the node's tag alone;
+// patterns the tag cannot decide (another literal, a nullable or undeclared key) still read the value.
+#[test]
+fn test_object_patterns_on_a_sum() {
+    let src = r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+
+type Circle = { "kind": "circle", "r": Int32 }
+type Rect = { "kind": "rect", "w": Int32, "h": Int32 }
+type Tag = { "kind": "tag", "label": String, "note": String | Null }
+type Shape = Circle | Rect | Tag
+
+val shapes: Shape[] = [
+  { "kind": "circle", "r": 3 },
+  { "kind": "rect", "w": 0, "h": 5 },
+  { "kind": "rect", "w": 2, "h": 5 },
+  { "kind": "tag", "label": "héllo", "note": null },
+  { "kind": "tag", "label": "x", "note": "n" }
+]
+
+val has_ = (s: Shape): String =>
+  match s
+    has { "kind": "circle", "r": r } => return "circle ${r}"
+    has { "kind": "rect", "w": 0 } => return "flat"
+    has { "kind": "rect", "w": w, "h": h } when w > 1 => return "rect ${w * h}"
+    has { "kind": "tag", "note": n } => return "noted ${n}"
+    has { "kind": "tag", "label": l } => return "tag ${l}"
+    else => return "other"
+
+val is_ = (s: Shape): String =>
+  match s
+    is { "kind": "circle", "r": r } => return "circle ${r}"
+    is { "kind": "tag", "label": l, "note": n } => return "tag ${l} ${n}"
+    is { "kind": "rect", "h": h } => return "rect ${h}"
+    else => return "other"
+
+val loose = (s: Shape | Null): String =>
+  match s
+    has { "r": r } => return "r ${r}"
+    has { "kind": "circle", "w": w } => return "never ${w}"
+    has { "kind": "rect", "h": h } => return "h ${h}"
+    is Null => return "null"
+    else => return "else"
+
+range(0, 5).for(i =>
+  val s = shapes[i]
+  print("${has_(s)} / ${is_(s)} / ${loose(s)} / ${s has { "kind": "rect" }} ${s has { "kind": "circle", "r": _ }}"))
+print(loose(null))
+"#;
+    assert_eq!(
+        run(src),
+        [
+            "circle 3 / circle 3 / r 3 / false true",
+            "flat / rect 5 / h 5 / true false",
+            "rect 10 / rect 5 / h 5 / true false",
+            "noted null / tag héllo null / else / false false",
+            "noted n / tag x n / else / false false",
+            "null",
+        ]
+    );
+}
+
 const UNION_FROM_ANYVAL: &str = r##"import { print } from "std/io"
 import { push } from "std/array"
 import { for } from "std/iter"

@@ -1758,7 +1758,19 @@ impl Checker {
                 let typed_pattern = self.check_has_pattern(pattern, &typed_expr.ty());
                 self.env.pop_scope();
                 let typed_pattern = typed_pattern?;
-                Ok(TypedExpr::Has { expr: Box::new(typed_expr), pattern: typed_pattern, span: *span })
+                // The expression is a match on the same pattern, so that the two cannot differ.
+                let arm = |pattern, result| TypedMatchArm {
+                    pattern,
+                    guard: None,
+                    body: TypedExpr::BoolLit(result, *span),
+                    span: *span,
+                };
+                Ok(TypedExpr::Match {
+                    scrutinee: Box::new(typed_expr),
+                    arms: vec![arm(TypedMatchPattern::Has(typed_pattern), true), arm(TypedMatchPattern::Else, false)],
+                    result_type: Type::Bool,
+                    span: *span,
+                })
             }
             Expr::TupleArgs(exprs, span) => {
                 if exprs.len() == 1 {

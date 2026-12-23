@@ -5287,7 +5287,7 @@ fn deepen_type_tests(expr: &mut TypedExpr, env: &lin_check::env::TypeEnv) {
         }
     }
     match expr {
-        TypedExpr::Is { pattern: p, .. } | TypedExpr::Has { pattern: p, .. } => pattern(p, env),
+        TypedExpr::Is { pattern: p, .. } => pattern(p, env),
         TypedExpr::Match { arms, .. } => {
             for arm in arms.iter_mut() {
                 if let TypedMatchPattern::Is(p) | TypedMatchPattern::Has(p) = &mut arm.pattern {
@@ -5778,7 +5778,7 @@ fn subst_expr_inner(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
             *result_type = subst_type(result_type, subs);
         }
         TypedExpr::IndexSet { obj_ty, .. } => *obj_ty = subst_type(obj_ty, subs),
-        TypedExpr::Is { pattern, .. } | TypedExpr::Has { pattern, .. } => {
+        TypedExpr::Is { pattern, .. } => {
             // `if v is T then …` (the standalone form). Same reason as the `Match` arms above:
             // the pattern's target type must be specialized or the `is T` tag check stays a dead
             // 0xFF comparison.
@@ -6086,7 +6086,7 @@ pub(crate) fn for_each_child(expr: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
         TypedExpr::StringInterp { parts, .. } => {
             for p in parts { if let TypedStringPart::Expr(e) = p { f(e); } }
         }
-        TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => f(expr),
+        TypedExpr::Is { expr, .. } => f(expr),
         TypedExpr::Return { value, .. } => f(value),
         _ => {}
     }
