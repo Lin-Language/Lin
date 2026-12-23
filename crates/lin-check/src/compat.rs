@@ -1798,6 +1798,17 @@ pub fn record_bound(id: u32) -> Option<Type> {
     RECORD_BOUNDS.with(|b| b.borrow().get(&id).map(|f| Type::Object { fields: f.clone(), sealed: false, name: None }))
 }
 
+/// `ty` with each hidden record-bounded parameter in a list, tuple or union replaced by its bound.
+pub(crate) fn with_record_bounds(ty: &Type) -> Type {
+    match ty {
+        Type::TypeVar(id) => record_bound(*id).unwrap_or_else(|| ty.clone()),
+        Type::Array(e) => Type::Array(Box::new(with_record_bounds(e))),
+        Type::FixedArray(es) => Type::FixedArray(es.iter().map(with_record_bounds).collect()),
+        Type::Union(ms) => Type::Union(ms.iter().map(with_record_bounds).collect()),
+        _ => ty.clone(),
+    }
+}
+
 /// the type a hidden record-bounded parameter `id` takes for an argument of type `cand`:
 /// `cand` itself when it is a packed record with every declared field at the identical type (or
 /// another such parameter), otherwise exactly the declared fields. `None` when `id` has no bound.

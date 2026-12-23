@@ -166,6 +166,8 @@ pub struct Codegen<'ctx> {
     // Global function slots: slot -> FunctionValue (top-level named functions)
     // Counter for anonymous closures
     closure_count: usize,
+    /// The coercion being emitted converts an `AnyVal` that `lin_anyval_check` has passed.
+    coercing_checked_anyval: bool,
     // Map from (module_path, export_name) -> FunctionValue for compiled imports
     imported_fns: HashMap<(String, String), FunctionValue<'ctx>>,
     // Map from (module_path, export_name) -> FunctionValue for non-function exported vals.
@@ -391,6 +393,7 @@ impl<'ctx> Codegen<'ctx> {
             named_records: HashMap::new(),
             intrinsic_slots: HashMap::new(),
             closure_count: 0,
+            coercing_checked_anyval: false,
             imported_fns: HashMap::new(),
             imported_val_wrappers: HashMap::new(),
             foreign_lib_paths: Vec::new(),
@@ -1645,6 +1648,15 @@ impl<'ctx> Codegen<'ctx> {
 
             // Map Temp → LLVM value (populated as we emit instructions)
             let mut temp_map: StdMap<lir::Temp, BasicValueEnum<'ctx>> = StdMap::new();
+            let checked_anyval: std::collections::HashSet<lir::Temp> = func
+                .blocks
+                .iter()
+                .flat_map(|blk| &blk.instructions)
+                .filter_map(|ins| match ins {
+                    Instruction::CallIntrinsic { intrinsic: lir::Intrinsic::CheckShape { .. }, args, .. } => args.first().copied(),
+                    _ => None,
+                })
+                .collect();
             // Plain-`SumNode` temps defined by a `Coerce` that BUILDS a fresh node (its source is not
             // already a sum node: a record/map projected into the sum) versus an identity `Coerce` (the
             // source is a sum node / nullable sum node, so the result is the SAME pointer). Only the
@@ -4703,6 +4715,7 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Instruction::Coerce { dst, .. } if lit_box_cmp.contains_key(dst) => {}
                         Instruction::Coerce { dst, src, from_ty, to_ty } => {
+                            self.coercing_checked_anyval = checked_anyval.contains(src);
                             if let Some(&sv) = temp_map.get(src) {
                                 // Between two by-value temps the pass only leaves an identity coerce.
                                 if func.is_copy_temp(*dst) && func.is_copy_temp(*src) {

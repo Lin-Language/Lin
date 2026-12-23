@@ -635,6 +635,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Static `is`.** Tests decided by the static type emit no runtime probe, deciding by exact type membership, never assignability (`(x: Int32) is Int64` is false); `is T` on `R \| Null` is a pointer test only when `T` is `R` or `Null`; redundant `is`/null checks are elided; scalar-scrutinee literal matches compare natively; pattern literal constraints compare inline | codegen `match.rs`, lowering | #911, `2be0b77c`, `f12e4a56`, `6420c5ed`, #679 | |
 | **Fused `is Error`.** A discriminant object test is one inline tag test plus one compare per discriminant; narrow-then-rebox of a union member cancels | codegen, `lin-ir/src/union_roundtrip.rs` | #821 | optres −56% Ir |
 | **Checked `AnyVal` unboxing kept cheap.** The primary tag is tested inline (Float32 too); a match arm whose `is` test already proved the kind skips the check; `lin_anyval_expect` is marked as not clobbering memory | codegen | `048cac4e`, `9e5a5ad3`, `63cdce05` | |
+| **Whole-value check of an `AnyVal` conversion.** Converting to a list, tuple or sum type walks the value once per conversion; a list already packed at the wanted type is proved by its tag or record descriptor and skipped. Cost: `readJson` of 100,000 records into `R[]` 0.85 → 7.9 ms (about 70 ns a record); an `AnyVal` `String[]` of 1,000 passed to a typed parameter 100,000 times 0 → 335 ms (3.4 µs a call, O(1) → O(n)); the same with an `Int32[]` from `readJson` 590 → 690 ms | runtime `decode.rs` `lin_anyval_check` | #1133 | a soundness cost: convert once, outside loops |
 | **Runtime-built records** are packed straight from field values, in the caller's layout (§ Runtime-built records) | runtime | `059f1157`, #530 | |
 
 ### 2.9 Code generation and linking
@@ -948,6 +949,8 @@ Sidebars (not in the table; measured 2026-12-19 on the same machine, load 1.5 to
    tag dispatch plus a hash probe and blocks optimisation. Use generics and named or `&`-composed records;
    keep `AnyVal` for genuinely unknown shapes.
 2. **Use `{ K: V }` for dictionaries**, and integer keys where the ids are integers.
+   Convert an `AnyVal` to its type once, outside a loop: each conversion to a list, tuple or sum type
+   checks the whole value.
 3. **Write combinator chains with literal lambdas.** They inline and fuse into one loop; a named
    top-level callback is specialised. A stored `Function` value goes through the boxed closure ABI.
 4. **Use concrete scalar arrays** (`Int32[]`, `UInt8[]`, `Float64[]`): packed and unboxed.

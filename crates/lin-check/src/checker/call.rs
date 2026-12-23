@@ -337,6 +337,7 @@ impl Checker {
 
         let result_type = Type::flatten_union(vec![target.clone(), error_type()]);
         Some(Ok(TypedExpr::FromJson {
+            check: false,
             target,
             value: Box::new(typed_value),
             result_type,
@@ -2116,6 +2117,17 @@ impl Checker {
                     }
                     concrete_ret
                 };
+                // `push` and `set` check each store themselves: the list they write is not converted.
+                if !self.lenient_json && !self.callee_is_std_list_writer(func) {
+                    for (arg, param) in typed_args.iter_mut().zip(params) {
+                        let param = crate::zonk::zonk_type(&apply_type_subs(param, &subs), &self.solved_type_vars);
+                        let param = crate::compat::with_record_bounds(&param);
+                        if !param.contains_generic_var() {
+                            let value = std::mem::replace(arg, TypedExpr::NullLit(span));
+                            *arg = self.settle_anyval(value, &param)?;
+                        }
+                    }
+                }
                 (typed_args, result_type)
             }
             _ => {

@@ -1770,6 +1770,20 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             lower_if(cond, then_br, else_br, result_type, builder, ctx)
         }
 
+        TypedExpr::FromJson { check: true, target, value, named_defs, .. } => {
+            let checked = lower_expr(value, builder, ctx);
+            if !target.contains_generic_var() {
+                let done = builder.alloc_temp(Type::Null);
+                builder.emit(Instruction::CallIntrinsic {
+                    dst: done,
+                    intrinsic: Intrinsic::CheckShape { target: Box::new(target.clone()), named_defs: named_defs.clone() },
+                    args: vec![checked],
+                    ret_ty: Type::Null,
+                });
+            }
+            checked
+        }
+
         TypedExpr::FromJson { target, value, result_type, named_defs, .. } => {
             lower_from_json(target, value, result_type, named_defs, builder, ctx)
         }
