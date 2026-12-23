@@ -495,8 +495,16 @@ pub(crate) fn lower_call(
     // it directly (#736). A self TAIL call is the TCO jump below.
     if let TypedExpr::LocalGet { slot, .. } = func {
         if let Some(sc) = builder.self_call.clone() {
-            if sc.slot == *slot && !partial && !is_tail && args.len() == sc.params.len() && !builder.slots.contains_key(slot) {
-                return lower_self_call(&sc, args, result_type, builder, ctx);
+            if sc.slot == *slot && !partial && !builder.slots.contains_key(slot) {
+                if !is_tail && args.len() == sc.params.len() {
+                    return lower_self_call(&sc, args, result_type, builder, ctx);
+                }
+                if let Some(&adapter) = ctx.default_adapters.get(&(sc.fid, args.len())) {
+                    let mut call = sc.clone();
+                    call.fid = adapter;
+                    call.params.truncate(args.len());
+                    return lower_self_call(&call, args, result_type, builder, ctx);
+                }
             }
         }
     }
@@ -795,7 +803,8 @@ pub(crate) fn iter_elem_type(iterable_ty: &Type) -> Type {
 /// by an actual lazy pipeline. The eager pure-Lin / `lin_map` bodies are bypassed entirely for a
 /// stream receiver.
 pub(crate) fn stream_combinator_intrinsic_name(sym: &str, args: &[TypedExpr]) -> Option<&'static str> {
-    let export = sym.strip_prefix("std_iter_")?;
+    // An overloaded export (`while`) carries its overload suffix after `$`.
+    let export = sym.strip_prefix("std_iter_")?.split('$').next()?;
     // The receiver must be DEFINITELY a stream — not a mixed `Array | Iterator | Stream` union
     // (which would mean the eager array body must still run). A bare `Stream(_)` is the only shape
     // that reaches a concrete call site here (the checker resolves the receiver before lowering).

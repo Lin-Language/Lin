@@ -3064,3 +3064,164 @@ v["n"]["zz"] = 1
     ));
     assert!(added.contains("cannot add the field `zz`"), "{added}");
 }
+
+#[test]
+fn test_a_whole_number_key_written_through_anyval_follows_the_container() {
+    let src = r##"import { print } from "std/io"
+import { async, await } from "std/async"
+
+type R = { "1": Int32, "b": Int32 }
+
+val show = (r: Null | Error) =>
+  if r is Error then print(r["message"]) else print("stored")
+
+val one = (v: AnyVal) =>
+  v[1] = 7
+  print(v)
+val boxed = (v: AnyVal, k: AnyVal) =>
+  v[k] = 8
+  print(v)
+
+val empty: AnyVal = {}
+one(empty)
+one({ "1": 1 })
+val r: R = { "1": 1, "b": 2 }
+val rv: AnyVal = r
+one(rv)
+print(r)
+val sm: { String: Int32 } = { "a": 1 }
+one(sm)
+val li: AnyVal = [1, 2, 3]
+one(li)
+val typed: Int32[] = [1, 2]
+one(typed)
+print(typed)
+val dense: { Int32: String } = {}
+dense[0] = "a"
+val dv: AnyVal = dense
+dv[1] = "b"
+dv[0] = "c"
+dv[1000000] = "d"
+dv[-3] = "e"
+print(dense)
+val u: { UInt32: Int32 } = { [1]: 1 }
+val uv: AnyVal = u
+val big: UInt32 = 4000000000
+uv[big] = 5
+print(uv[big])
+print(u)
+val w: { Int64: Int64 } = { [1]: 1 }
+val wv: AnyVal = w
+val huge: Int64 = 5000000000
+wv[huge] = 6
+print(wv[huge])
+print(w)
+val ub: { UInt64: Int32 } = { [1]: 1 }
+val ubv: AnyVal = ub
+val k64: UInt64 = 2
+val boxedKey: AnyVal = k64
+boxed(ubv, boxedKey)
+boxed(li, boxedKey)
+boxed({ "a": 1 }, "z")
+
+val nested: AnyVal = [{}]
+nested[0][1] = nested[0][1] ?? 4
+print(nested)
+
+show(async((): Null =>
+  val s: AnyVal = "text"
+  s[1] = 7
+).await())
+show(async((): Null =>
+  val s: AnyVal = 3
+  s[1] = 7
+).await())
+show(async((): Null =>
+  val s: AnyVal = null
+  s[1] = 7
+).await())
+show(async((): Null =>
+  val s: AnyVal = true
+  s[1] = "long enough to be on the heap"
+).await())
+show(async((): Null =>
+  val s: AnyVal = "text"
+  val k: AnyVal = 1
+  s[k] = 7
+).await())
+show(async((): Null =>
+  val s: AnyVal = {}
+  val k: AnyVal = 1.5
+  s[k] = 7
+).await())
+show(async((): Null =>
+  val s: AnyVal = [1]
+  val k: AnyVal = true
+  s[k] = 7
+).await())
+show(async((): Null =>
+  val m: { Int32: Int32 } = {}
+  val s: AnyVal = m
+  s[1] = "x"
+).await())
+show(async((): Null =>
+  val m: { UInt32: Int32 } = {}
+  val s: AnyVal = m
+  s[-1] = 1
+).await())
+show(async((): Null =>
+  val q: R = { "1": 1, "b": 2 }
+  val s: AnyVal = q
+  s[9] = 1
+).await())
+print("done")
+"##;
+    assert_eq!(
+        run(src),
+        vec![
+            "{\"1\": 7}",
+            "{\"1\": 7}",
+            "{\"1\": 7, \"b\": 2}",
+            "{\"1\": 7, \"b\": 2}",
+            "{\"a\": 1, \"1\": 7}",
+            "[1, 7, 3]",
+            "[1, 7]",
+            "[1, 7]",
+            "{\"0\": \"c\", \"1\": \"b\", \"1000000\": \"d\", \"-3\": \"e\"}",
+            "5",
+            "{\"1\": 1, \"4000000000\": 5}",
+            "6",
+            "{\"1\": 1, \"5000000000\": 6}",
+            "{\"1\": 1, \"2\": 8}",
+            "[1, 7, 8]",
+            "{\"a\": 1, \"z\": 8}",
+            "[{\"1\": 4}]",
+            "Runtime error: cannot write index 1 into a String",
+            "Runtime error: cannot write index 1 into a number",
+            "Runtime error: cannot write index 1 into Null",
+            "Runtime error: cannot write index 1 into a Boolean",
+            "Runtime error: cannot write index 1 into a String",
+            "Runtime error: cannot write with a fractional number as the key",
+            "Runtime error: cannot write with a Boolean as the key",
+            "Runtime error: the value stored in the map is not of the map's element type",
+            "Runtime error: cannot write key -1 into a map with unsigned keys",
+            "Runtime error: cannot add the field `9` to a record (a record has a fixed set of fields; use a `{ String: T }` map)",
+            "done",
+        ]
+    );
+}
+
+#[test]
+fn test_compound_and_coalescing_updates_of_a_map_held_as_anyval() {
+    let src = r##"import { print } from "std/io"
+val m: { Int32: Int32 } = { [1]: 10, [2]: 20 }
+val v: AnyVal = m
+v[1] = v[1] + 1
+v[9] = v[9] ?? 3
+v[-1] = 4
+val k = 2
+v[k] = v[k] + v[1]
+print(m)
+"##;
+    assert_eq!(run(src), vec!["{\"1\": 11, \"2\": 31, \"9\": 3, \"-1\": 4}"]);
+}

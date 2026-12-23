@@ -310,8 +310,8 @@ impl Checker {
             self.check_expr_node(expr, expected)
         };
         let mut typed = self.coerce_literal_dynamic_parts(r?, expected);
-        if expected.is_any_val() && matches!(expr, Expr::Array(..) | Expr::If { .. } | Expr::Block(..)) {
-            typed = Self::loosen_dynamic_list(typed);
+        if expected.is_any_val() {
+            typed = Self::loosen_dynamic_literal(typed);
         }
         if !crate::compat::mentions_anyval_or_typevar(expected, Some(&self.env)) {
             return self.adopt_joined_type(typed, expected);
@@ -319,55 +319,108 @@ impl Checker {
         Ok(typed)
     }
 
-    /// A list literal made as an `AnyVal` has no declared element type: stores into it are not held
-    /// to the types it happens to be built from. A list of scalars states nothing to hold them to.
-    pub(crate) fn loosen_dynamic_list(typed: TypedExpr) -> TypedExpr {
+    /// A literal made as an `AnyVal` has no declared types, at any depth: its lists, records and
+    /// maps are built to take any value. A value from anywhere else keeps the type it has.
+    pub(crate) fn loosen_dynamic_literal(typed: TypedExpr) -> TypedExpr {
         let any = Type::TypeVar(u32::MAX);
+        let widen = |e: TypedExpr| {
+            let from = e.ty();
+            if from.is_any_val() {
+                e
+            } else {
+                TypedExpr::Coerce { span: e.span(), from, expr: Box::new(e), to: Type::TypeVar(u32::MAX) }
+            }
+        };
+        // `[1, 2.5]` holds two floats whatever it is made as.
+        let as_number = |e: TypedExpr, slot: &Type| {
+            let from = e.ty();
+            if slot.is_numeric() && from != *slot {
+                TypedExpr::Coerce { span: e.span(), from, expr: Box::new(e), to: slot.clone() }
+            } else {
+                e
+            }
+        };
         match typed {
             TypedExpr::Coerce { span, expr, to, .. } if to.is_any_val() => {
-                let expr = Box::new(Self::loosen_dynamic_list(*expr));
+                let expr = Box::new(Self::loosen_dynamic_literal(*expr));
                 TypedExpr::Coerce { span, from: expr.ty(), expr, to }
+            }
+            TypedExpr::MakeArray { elements, spreads, ty, span } => {
+                let elements: Vec<TypedExpr> = elements.into_iter().map(Self::loosen_dynamic_literal).collect();
+                match ty {
+                    Type::Array(element) if Self::is_plain_data(&element) => TypedExpr::MakeArray {
+                        elements: elements.into_iter().map(|e| widen(as_number(e, &element))).collect(),
+                        spreads,
+                        ty: Type::Array(Box::new(any)),
+                        span,
+                    },
+                    Type::FixedArray(_) => {
+                        let ty = Type::FixedArray(elements.iter().map(TypedExpr::ty).collect());
+                        TypedExpr::MakeArray { elements, spreads, ty, span }
+                    }
+                    ty => TypedExpr::MakeArray { elements, spreads, ty, span },
+                }
+            }
+            TypedExpr::MakeObject { fields, spreads, computed_fields, order, spread_shadows, ty, span } => {
+                let spreads: Vec<_> = spreads.into_iter().map(Self::loosen_dynamic_literal).collect();
+                let mut fields: Vec<_> = fields.into_iter().map(|(k, v)| (k, Self::loosen_dynamic_literal(v))).collect();
+                let mut computed_fields: Vec<_> = computed_fields
+                    .into_iter()
+                    .map(|(k, v)| (k, Self::loosen_dynamic_literal(v)))
+                    .collect();
+                let ty = match ty {
+                    Type::Object { fields: mut declared, .. } => {
+                        for (k, v) in &fields {
+                            if let Some(slot) = declared.get_mut(k) {
+                                *slot = v.ty();
+                            }
+                        }
+                        Type::object(declared)
+                    }
+                    Type::Map { key, value, .. } if Self::is_plain_data(&value) => {
+                        fields = fields.into_iter().map(|(k, v)| (k, widen(as_number(v, &value)))).collect();
+                        computed_fields = computed_fields.into_iter().map(|(k, v)| (k, widen(as_number(v, &value)))).collect();
+                        Type::Map { key, value: Box::new(any), name: None }
+                    }
+                    other => other,
+                };
+                TypedExpr::MakeObject { fields, spreads, computed_fields, order, spread_shadows, ty, span }
             }
             TypedExpr::If { cond, then_br, else_br, result_type, span } => {
                 let (then_ty, else_ty) = (then_br.ty(), else_br.ty());
-                let then_br = Self::loosen_dynamic_list(*then_br);
-                let else_br = Self::loosen_dynamic_list(*else_br);
+                let then_br = Self::loosen_dynamic_literal(*then_br);
+                let else_br = Self::loosen_dynamic_literal(*else_br);
                 if then_br.ty() == then_ty && else_br.ty() == else_ty {
                     return TypedExpr::If { cond, then_br: Box::new(then_br), else_br: Box::new(else_br), result_type, span };
                 }
-                let widen = |e: TypedExpr| {
-                    let from = e.ty();
-                    if from.is_any_val() {
-                        Box::new(e)
-                    } else {
-                        Box::new(TypedExpr::Coerce { span: e.span(), from, expr: Box::new(e), to: any.clone() })
+                TypedExpr::If { cond, then_br: Box::new(widen(then_br)), else_br: Box::new(widen(else_br)), result_type: any, span }
+            }
+            TypedExpr::Match { scrutinee, arms, result_type, span } => {
+                let mut changed = false;
+                let mut arms: Vec<_> = arms
+                    .into_iter()
+                    .map(|mut arm| {
+                        let before = arm.body.ty();
+                        arm.body = Self::loosen_dynamic_literal(arm.body);
+                        changed |= arm.body.ty() != before;
+                        arm
+                    })
+                    .collect();
+                let mut result_type = result_type;
+                if changed {
+                    for arm in &mut arms {
+                        let body = std::mem::replace(&mut arm.body, TypedExpr::NullLit(span));
+                        arm.body = widen(body);
                     }
-                };
-                TypedExpr::If { cond, then_br: widen(then_br), else_br: widen(else_br), result_type: any.clone(), span }
+                    result_type = any;
+                }
+                TypedExpr::Match { scrutinee, arms, result_type, span }
             }
             TypedExpr::Block { stmts, expr, ty, span } => {
                 let before = expr.ty();
-                let expr = Self::loosen_dynamic_list(*expr);
+                let expr = Self::loosen_dynamic_literal(*expr);
                 let ty = if expr.ty() == before { ty } else { expr.ty() };
                 TypedExpr::Block { stmts, expr: Box::new(expr), ty, span }
-            }
-            TypedExpr::MakeArray { elements, spreads, ty: Type::Array(element), span }
-                if !element.is_any_val() && !element.is_flat_scalar() && !matches!(*element, Type::Bool)
-                    && Self::is_plain_data(&element) =>
-            {
-                let elements = elements
-                    .into_iter()
-                    .map(|e| {
-                        let e = Self::loosen_dynamic_list(e);
-                        let from = e.ty();
-                        if from.is_any_val() {
-                            e
-                        } else {
-                            TypedExpr::Coerce { span: e.span(), from, expr: Box::new(e), to: any.clone() }
-                        }
-                    })
-                    .collect();
-                TypedExpr::MakeArray { elements, spreads, ty: Type::Array(Box::new(any)), span }
             }
             other => other,
         }
@@ -4516,7 +4569,7 @@ impl Checker {
             .filter_map(|e| if let ArrayElement::Expr(x) = e { Some(x) } else { None })
             .collect();
         let sibling = typed_elements.iter().map(|t| t.ty()).find(|t| {
-            matches!(t, Type::Array(inner) if !matches!(**inner, Type::Never) && !inner.contains_type_var())
+            matches!(t, Type::Array(inner) if !matches!(**inner, Type::Never) && !crate::compat::contains_free_type_var(inner))
         });
         if let Some(sibling) = sibling {
             for (i, te) in typed_elements.iter_mut().enumerate() {
@@ -4813,6 +4866,15 @@ impl Checker {
             Type::TypeVar(_) | Type::Union(_) | Type::Null => self.infer_expr(value)?,
             _ => return Err(Diagnostic::error(span, format!("Cannot assign into type {}", obj_ty))),
         };
+        let slot_is_dynamic = {
+            let full = typed_obj.ty();
+            match full.without_null().unwrap_or(full) {
+                Type::Array(element) => element.is_any_val(),
+                Type::Map { value, .. } => value.is_any_val(),
+                container => container.is_any_val(),
+            }
+        };
+        let typed_value = if slot_is_dynamic { Self::loosen_dynamic_literal(typed_value) } else { typed_value };
         // Assignment-based narrowing (mirrors the `if m[k] != null` index-place narrowing): after a
         // write `m[k] = e` to a STABLE index place, a later read of that SAME place narrows to the
         // assigned (non-null) type. This admits the `m[k] = m[k] ?? []; m[k].push(x)` idiom — the

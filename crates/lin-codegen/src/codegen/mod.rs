@@ -1578,10 +1578,12 @@ impl<'ctx> Codegen<'ctx> {
                         // Each entry has its own arity/param types (the default-fill adapters take
                         // fewer params than the real fn). The boxed closure ABI passes every arg
                         // boxed, so the wrapper must unbox each to that entry's concrete param type.
+                        // A local function with captures takes its env first, as do its adapters.
+                        let is_closure = module.function(fid).is_some_and(|ef| ef.is_closure);
                         let entry_param_tys: Option<Vec<Type>> = module
                             .function(fid)
-                            .map(|ef| ef.params.iter().map(|(_, t)| t.clone()).collect());
-                        self.boxed_abi_wrapper_ret(f, real_ret_ty.as_ref(), entry_param_tys.as_deref())
+                            .map(|ef| ef.user_params().iter().map(|(_, t)| t.clone()).collect());
+                        self.boxed_abi_wrapper_full(f, real_ret_ty.as_ref(), entry_param_tys.as_deref(), is_closure)
                             .as_global_value().as_pointer_value().into()
                     })
                     .collect();
