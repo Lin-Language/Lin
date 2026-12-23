@@ -7238,3 +7238,23 @@ fn test_user_generic_that_only_reads_accepts_a_wider_value() {
     );
     assert_eq!(run(&src), vec!["2".to_string()]);
 }
+
+#[test]
+fn test_flatten_of_a_literal_with_an_empty_list_inside_a_generic() {
+    let src = r#"import { print } from "std/io"
+import { flatten } from "std/iter"
+type R = { "n": Int32 }
+val g = <T>(a: T, b: T): T[] => [[b], [], [a]].flatten()
+val h = <T>(a: T): T[] => [[], [a]].flatten()
+val r: R = { "n": 1 }
+print(g(1, 2))
+print(g("x", "y"))
+print(g(r, { "n": 2 }))
+print(h(r))
+"#;
+    let want: Vec<String> = ["[2, 1]", r#"["y", "x"]"#, r#"[{"n": 2}, {"n": 1}]"#, r#"[{"n": 1}]"#].iter().map(|s| s.to_string()).collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}

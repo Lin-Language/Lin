@@ -4443,7 +4443,7 @@ impl Checker {
             .filter_map(|e| if let ArrayElement::Expr(x) = e { Some(x) } else { None })
             .collect();
         let sibling = typed_elements.iter().map(|t| t.ty()).find(|t| {
-            matches!(t, Type::Array(inner) if !matches!(**inner, Type::Never) && !inner.contains_type_var())
+            matches!(t, Type::Array(inner) if !matches!(**inner, Type::Never) && !crate::compat::contains_free_type_var(inner))
         });
         if let Some(sibling) = sibling {
             for (i, te) in typed_elements.iter_mut().enumerate() {
