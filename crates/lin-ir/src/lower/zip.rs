@@ -209,6 +209,13 @@ fn callee(func: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> Option<Str
     export.strip_prefix("std_iter_").or_else(|| export.strip_prefix("std_array_")).map(str::to_string)
 }
 
+/// The symbol of a standard library export outside `std/iter` and `std/array`, such as `join`.
+fn other_library_callee(func: &TypedExpr, ctx: &LowerCtx) -> Option<String> {
+    let TypedExpr::LocalGet { slot, .. } = func else { return None };
+    let (sym, _) = ctx.import_fn_slots.get(slot)?;
+    (sym.starts_with("std_") && !ctx.replaced_syms.contains(sym)).then(|| sym.clone())
+}
+
 /// A `map` or `filter` call of a rewritten chain: its parts, and whether it is a `map`.
 struct Link<'a> {
     func: &'a TypedExpr,
@@ -234,9 +241,19 @@ pub(crate) fn rewrite_zip_chain(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Option<TypedExpr> {
-    let name = callee(func, builder, ctx);
-    if name.as_deref() == Some("zipWith") {
+    // Only a library call is rewritten: a call of the module's own functions may be a tail call.
+    let name = callee(func, builder, ctx).or_else(|| other_library_callee(func, ctx))?;
+    if name == "zipWith" {
         return rewrite_zip_with(args, result_type, span, builder, ctx);
+    }
+    let mut base = peel_combinator_coerce(args.first()?, builder, ctx);
+    while let Some(found) = link(base, builder, ctx) {
+        base = peel_combinator_coerce(&found.args[0], builder, ctx);
+    }
+    let TypedExpr::Call { func: zip, args: lists, partial: false, .. } = base else { return None };
+    let [a, b] = lists.as_slice() else { return None };
+    if callee(zip, builder, ctx).as_deref() != Some("zip") {
+        return None;
     }
     // The links from the outermost in, and the ending that takes the chain's list, if any.
     let outer = TypedExpr::Call {
@@ -249,24 +266,19 @@ pub(crate) fn rewrite_zip_chain(
     };
     let mut links = Vec::new();
     let ending = link(&outer, builder, ctx).is_none();
-    let mut cur = if ending { peel_combinator_coerce(args.first()?, builder, ctx) } else { &outer };
+    let mut cur = if ending { peel_combinator_coerce(&args[0], builder, ctx) } else { &outer };
     while let Some(found) = link(cur, builder, ctx) {
         cur = peel_combinator_coerce(&found.args[0], builder, ctx);
         links.push(found);
     }
     links.reverse();
-    let TypedExpr::Call { func: zip, args: lists, partial: false, .. } = cur else { return None };
-    let [a, b] = lists.as_slice() else { return None };
-    if callee(zip, builder, ctx).as_deref() != Some("zip") {
-        return None;
-    }
     let (Type::Array(a_elem), Type::Array(b_elem)) = (a.ty(), b.ty()) else { return None };
     let first_map = links.iter().position(|l| l.is_map);
     // A lone `map`, `reduce` or `for` over `zip` that [`match_zip_callback`] takes has its own loop.
-    let lone = match name.as_deref() {
-        Some("map") if !ending && links.len() == 1 => Some((&links[0].args[0], &links[0].args[1], 0)),
-        Some("for") if links.is_empty() => args.get(1).map(|f| (&args[0], f, 0)),
-        Some("reduce") if links.is_empty() => args.get(2).map(|f| (&args[0], f, 1)),
+    let lone = match name.as_str() {
+        "map" if !ending && links.len() == 1 => Some((&links[0].args[0], &links[0].args[1], 0)),
+        "for" if links.is_empty() => args.get(1).map(|f| (&args[0], f, 0)),
+        "reduce" if links.is_empty() => args.get(2).map(|f| (&args[0], f, 1)),
         _ => None,
     };
     if lone.is_some_and(|(receiver, f, at)| match_zip_callback(receiver, f, at, builder, ctx).is_some()) {
@@ -274,12 +286,12 @@ pub(crate) fn rewrite_zip_chain(
     }
     // The ending sees the pairs when no `map` comes before it.
     let ending_takes_pairs = ending && first_map.is_none();
-    let callback_at = match name.as_deref() {
-        Some("reduce") => Some(2),
-        Some("for" | "some" | "every" | "while") => Some(1),
+    let callback_at = match name.as_str() {
+        "reduce" => Some(2),
+        "for" | "some" | "every" | "while" => Some(1),
         _ => None,
     };
-    if ending_takes_pairs && callback_at.is_none() && name.as_deref() != Some("length") {
+    if ending_takes_pairs && callback_at.is_none() && name != "length" {
         return None;
     }
     if !ending && first_map.is_none() {
@@ -289,13 +301,21 @@ pub(crate) fn rewrite_zip_chain(
         return None;
     }
     let pair_links = first_map.map_or(links.len(), |k| k + 1);
-    let rest = args.iter().skip(1).filter(|a| ending && matches!(a.ty(), Type::Function { .. }));
-    for callback in links.iter().map(|l| &l.args[1]).chain(rest) {
-        if terminal_effects(callback, &[], builder, ctx).writes_lists() {
+    for l in &links {
+        if terminal_effects(&l.args[1], &[], builder, ctx).writes_lists() {
             return None;
         }
     }
-
+    // The pairs are built before the ending's other arguments are evaluated.
+    for arg in args.iter().skip(1).filter(|_| ending) {
+        let effects = match arg.ty() {
+            Type::Function { .. } => terminal_effects(arg, &[], builder, ctx),
+            _ => ctx.effects.of_body(&[], arg),
+        };
+        if effects.writes_lists() {
+            return None;
+        }
+    }
     let zipped = Zipped::new(a, b, *a_elem, *b_elem, span, builder, ctx);
     let mut chain = zipped.positions(builder, ctx);
     for (i, l) in links.iter().enumerate() {
@@ -316,7 +336,7 @@ pub(crate) fn rewrite_zip_chain(
             if let Some(at) = callback_at {
                 args[at] = zipped.take_positions(&args[at], at - 1, builder, ctx)?;
             }
-            intrinsic_ref(&format!("lin_{}", name?), span, builder, ctx)
+            intrinsic_ref(&format!("lin_{name}"), span, builder, ctx)
         } else {
             func.clone()
         };

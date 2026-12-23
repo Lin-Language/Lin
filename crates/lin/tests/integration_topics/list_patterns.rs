@@ -1264,6 +1264,7 @@ fn zip_feeding_any_chain_builds_no_pairs() {
 import { print } from "std/io"
 import { range, map, filter, reduce, some, every, find, for, zipWith } from "std/iter"
 import { zip, sum, product, min, max, length, reverse } from "std/array"
+import { join } from "std/string"
 val summed = (xs: Int32[], ys: Int32[]): Int32 => zip(xs, ys).map(p => p[0] * p[1]).sum()
 val multiplied = (xs: Int32[], ys: Int32[]): Int32 => zip(xs, ys).map(([x, y]) => x - y).product()
 val least = (xs: Int32[], ys: Int32[]): Int32 | Null => zip(xs, ys).map(([x, y]) => x + y).min()
@@ -1276,6 +1277,7 @@ val found = (xs: Int32[], ys: Int32[]): Int32 | Null => zip(xs, ys).map(([x, y])
 val kept = (xs: Int32[], ys: Int32[]): Int32[] => zip(xs, ys).map(([x, y]) => x + y).filter(v => v > 2)
 val withWith = (xs: Int32[], ys: Int32[]): Int32 => zipWith(xs, ys, (x, y) => x * 100 + y).sum()
 val backwards = (xs: Int32[]): Int32 => zip(xs, xs.reverse()).map(([x, y]) => x * y).sum()
+val joined = (xs: Int32[], ys: Int32[]): String => zip(xs, ys).map(([x, y]) => "${x}${y}").join(",")
 val pairs = (xs: Int32[], ys: Int32[]): Int32 => zip(xs, ys).map(p => p).map(p => p[0]).sum()
 val xs = range(0, 3).map(i => i)
 print(summed(xs, xs))
@@ -1290,9 +1292,10 @@ print(found(xs, xs))
 print(kept(xs, xs))
 print(withWith(xs, xs))
 print(backwards(xs))
+print(joined(xs, xs))
 print(pairs(xs, xs))
 "#);
-    for name in ["summed", "multiplied", "least", "counted", "filtered", "folded", "any", "all", "found", "kept", "withWith", "backwards"] {
+    for name in ["summed", "multiplied", "least", "counted", "filtered", "folded", "any", "all", "found", "kept", "withWith", "backwards", "joined"] {
         let f = ir_function(&ir, name);
         let built = ["zip$", "zipWith$", "reverse$"].iter().any(|c| f.contains(&format!("@\"{c}")));
         assert!(!built, "{name} builds a list it only reads:
@@ -1333,4 +1336,38 @@ run([s])
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+const ZIP_ENDING_ARGS: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, filter, reduce, for } from "std/iter"
+import { zip, push, length } from "std/array"
+
+val go = (xs: Int32[], n: Int32, acc: Int32): Int32 =>
+  if n == 0 then return acc
+  return go(zip(xs, xs).map(([x, y]) => (x + y) % 3), n - 1, (acc + length(xs)) % 1000)
+
+val grow = (xs: Int32[]): Int32 =>
+  xs[0] = 100
+  return 0
+
+val seeded = (): String =>
+  val xs: Int32[] = [1, 2, 3]
+  val a = zip(xs, xs).reduce(grow(xs), (acc, [x, y]) => acc + x + y)
+  val ys: Int32[] = [1, 2, 3]
+  val b = zip(ys, ys).filter(([x, y]) => x > 1).reduce(grow(ys), (acc, [x, y]) => acc + x + y)
+  val zs: Int32[] = [1, 2, 3]
+  val c = zip(zs, zs).map(([x, y]) => x + y).reduce(grow(zs), (acc, v) => acc + v)
+  return "${a} ${b} ${c} ${xs} ${ys} ${zs}"
+
+print(toString(go([1, 2, 3], 3000000, 0)))
+print(seeded())
+"##;
+
+#[test]
+fn zip_keeps_tail_calls_and_builds_before_an_ending_argument_writes() {
+    assert_union_case(ZIP_ENDING_ARGS, &[
+        r#"0"#,
+        r#"210 10 12 [100, 2, 3] [100, 2, 3] [100, 2, 3]"#,
+    ]);
 }
