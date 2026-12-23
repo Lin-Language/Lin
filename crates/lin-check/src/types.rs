@@ -1992,18 +1992,19 @@ fn is_unpacked(ty: &Type) -> bool {
 /// Whether `ty`, or `ty` without its `Null`, is a sum this compilation does not pack.
 pub fn is_unpacked_sum(ty: &Type) -> bool {
     let Type::Union(members) = ty else { return false };
-    is_unpacked(&Type::Union(members.iter().filter(|m| !matches!(m, Type::Null)).cloned().collect()))
+    let sum = Type::Union(members.iter().filter(|m| !matches!(m, Type::Null)).cloned().collect());
+    // `is_unpacked` first: it is false in every compilation that unpacks nothing.
+    is_unpacked(&sum) && Type::sum_type_discriminant_uncached(&sum).is_some()
 }
 
 /// The variant of the unpacked sum `ty` (or of `ty | Null`) whose literal-string fields are those of
 /// `literal`, the string fields of an object literal: the record the literal constructs.
 pub fn unpacked_sum_variant(ty: &Type, literal: &[(&str, &str)]) -> Option<Type> {
     let Type::Union(members) = ty else { return None };
-    let sum: Vec<Type> = members.iter().filter(|m| !matches!(m, Type::Null)).cloned().collect();
-    if !is_unpacked(&Type::Union(sum.clone())) {
+    if !is_unpacked_sum(ty) {
         return None;
     }
-    let mut matching = sum.into_iter().filter(|v| {
+    let mut matching = members.iter().cloned().filter(|v| {
         let Type::Object { fields, .. } = v else { return false };
         fields.iter().all(|(name, t)| match t {
             Type::StrLit(lit) => literal.iter().any(|(k, s)| k == name && s == lit),
