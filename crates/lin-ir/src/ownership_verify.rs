@@ -163,8 +163,10 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         FlatArraySetLen => IntrinsicConv::new(vec![Inout, Own], Own),
         FlatArrayIsPacked(_) | ArrayIsRecords => IntrinsicConv::new(vec![Borrow], Own),
         FlatArrayGetChecked(_) => IntrinsicConv::new(vec![Borrow, Own], Own),
+        CheckIndex => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // The runtime copy retains every element it takes; the operand is only read.
         ListCopy => IntrinsicConv::new(vec![Borrow, Own, Own], Own),
+        ListWindows => IntrinsicConv::new(vec![Borrow, Own], Own),
         ListReversed => IntrinsicConv::new(vec![Borrow], Own),
         ListJoined { .. } => IntrinsicConv::new(vec![Borrow, Own, Own, Borrow, Own, Own], Own),
         // The view holds its own reference to the source.

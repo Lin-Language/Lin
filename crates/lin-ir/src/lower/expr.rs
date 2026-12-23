@@ -1196,7 +1196,8 @@ pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut 
     // not this child's. No effect on IR semantics or non-debug codegen.
     let saved_span = builder.current_span;
     builder.set_span(expr.span());
-    let result = lower_expr_inner(expr, builder, ctx);
+    let windowed = if builder.windows.is_empty() { None } else { lower_window_use(expr, builder, ctx) };
+    let result = windowed.unwrap_or_else(|| lower_expr_inner(expr, builder, ctx));
     builder.current_span = saved_span;
     // Whichever temp a checked list arrives in, the element reads over it must test its tag.
     if matches!(expr, TypedExpr::LocalGet { slot, .. } if ctx.checked_source_slots.contains(slot)) {

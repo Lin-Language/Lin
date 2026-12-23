@@ -754,6 +754,42 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(self.rt.array_release, &[copy.into()], "");
                 records
             }
+            Intrinsic::ListWindows => {
+                let i8_ty = self.context.i8_type();
+                let i64_ty = self.context.i64_type();
+                let want = match ret_ty {
+                    Type::Array(window) => match window.as_ref() {
+                        Type::Array(elem) if Self::is_flat_scalar(elem) => self.flat_elem_tag(elem),
+                        _ => 0xFF,
+                    },
+                    _ => 0xFF,
+                };
+                let width = self.builder.int_s_extend(args[1].into_int_value(), i64_ty, "window_width");
+                let f = self.get_or_declare_fn("lin_list_windows",
+                    ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into(), i8_ty.into()], false));
+                let want = i8_ty.const_int(want as u64, false);
+                self.builder.call(f, &[args[0].into(), width.into(), want.into()], "list_windows")
+                    .try_as_basic_value().unwrap_basic()
+            }
+            Intrinsic::CheckIndex => {
+                let (index, len) = (args[0].into_int_value(), args[1].into_int_value());
+                let inside = self.builder.int_compare(inkwell::IntPredicate::ULT, index, len, "index_inside");
+                let function = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                let fault = self.context.append_basic_block(function, "index_fault");
+                let next = self.context.append_basic_block(function, "index_ok");
+                self.builder.conditional_branch(inside, next, fault);
+                self.builder.position_at_end(fault);
+                let i64_ty = self.context.i64_type();
+                let raise = self.get_or_declare_fn(
+                    "lin_array_index_fault",
+                    self.context.void_type().fn_type(&[i64_ty.into(), i64_ty.into(), ptr_ty.into()], false),
+                );
+                let loc = self.fault_loc_arg();
+                self.builder.call(raise, &[index.into(), len.into(), loc.into()], "");
+                self.builder.unreachable();
+                self.builder.position_at_end(next);
+                ptr_ty.const_null().into()
+            }
             Intrinsic::FlatArrayGetChecked(kind) => {
                 self.tuple_scalar_get(args[0], args[1].into_int_value(), &kind.elem_type(), false)
             }

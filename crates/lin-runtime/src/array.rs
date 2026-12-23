@@ -402,6 +402,12 @@ pub unsafe extern "C" fn lin_sealed_array_alloc(initial_cap: u64, stride: u64, d
     ptr
 }
 
+/// The fault of an index `idx` outside a list of length `len`, read at `loc`.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_array_index_fault(idx: i64, len: i64, loc: *const crate::string::LinString) {
+    crate::fault::runtime_fault_at(loc, &format!("Runtime error: array index {} out of bounds (len {})", idx, len));
+}
+
 /// Return a pointer to element `i`'s inline payload (`data + i*stride`). A negative
 /// index is out of bounds (spec §7.1); OOB is a runtime fault. This is an INTERIOR borrowed pointer into
 /// the array buffer — the codegen field-read path GEPs into it directly.
@@ -2146,6 +2152,23 @@ pub unsafe extern "C-unwind" fn lin_list_copy(arr: *const LinArray, start: i64, 
     let flat = lin_array_as_flat(out, want_tag);
     lin_array_release(out);
     flat
+}
+
+/// The lists `arr[i..i + width]` for each `i` that has `width` elements (`width` at least 1), each
+/// copied as [`lin_list_copy`] copies it.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_list_windows(arr: *const LinArray, width: i64, want_tag: u8) -> *mut LinArray {
+    let len = if arr.is_null() { 0 } else { (*arr).len as i64 };
+    let width = width.max(1);
+    let count = (len - width + 1).max(0) as usize;
+    let out = lin_array_alloc(count as u64);
+    for i in 0..count {
+        let window = lin_list_copy(arr, i as i64, i as i64 + width, want_tag);
+        let slot = (*out).data.add(i) as *mut crate::tagged::TaggedVal;
+        std::ptr::write(slot, crate::tagged::TaggedVal { tag: crate::tagged::TAG_ARRAY, _pad: [0; 7], payload: window as u64 });
+        (*out).len = i as u64 + 1;
+    }
+    out
 }
 
 /// An empty flat list of `tag` elements with room for `cap` of them.

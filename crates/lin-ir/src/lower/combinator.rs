@@ -36,7 +36,9 @@ pub(crate) fn combinator_read_elem_ty(iterable: &TypedExpr, builder: &FuncBuilde
         // Heap/union element: already read tagged; nothing to gate.
         return static_elem;
     }
-    let checked = matches!(iterable, TypedExpr::LocalGet { slot, .. } if ctx.checked_source_slots.contains(slot));
+    // A window is read out of its source, whose reads test the tag where they have to.
+    let checked = matches!(iterable, TypedExpr::LocalGet { slot, .. }
+        if ctx.checked_source_slots.contains(slot) || builder.windows.contains_key(slot));
     if checked || is_provably_flat_producer(iterable, builder, ctx) { static_elem } else { Type::TypeVar(u32::MAX) }
 }
 
@@ -360,6 +362,8 @@ pub(crate) fn inline_lambda_body(
     let cells_before = builder.created_cells.len();
     let body_start_block = builder.current_block;
     bind_inline_params(params, arg_temps, builder);
+    let rewritten = rewrite_window_reads(body, builder, ctx);
+    let body = rewritten.as_ref().unwrap_or(body);
     begin_ret_exit(builder, body.ty());
     let raw = lower_expr(body, builder, ctx);
     let raw_ty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| body.ty());
@@ -1046,6 +1050,10 @@ pub(crate) enum LoopSource {
     Values(Temp),
     /// A `range(a, b)` that is never materialised: element `k` is `start + k`, for `k < len`.
     Counter { start: Temp, len: Temp },
+    /// The windows of a `sliding` or `chunk` that is never made (`windows`).
+    Windows(usize),
+    /// One window itself: `len` elements of the source list from `from`.
+    Range { list: Temp, from: Temp, len: Temp },
 }
 
 impl LoopSource {
@@ -1061,6 +1069,7 @@ impl LoopSource {
         match self {
             LoopSource::Values(t) => t,
             LoopSource::Counter { .. } => unreachable!("a range counter has no backing array"),
+            LoopSource::Windows(_) | LoopSource::Range { .. } => unreachable!("windows have no backing array"),
         }
     }
 
@@ -1069,6 +1078,8 @@ impl LoopSource {
         match self {
             LoopSource::Values(t) => emit_iterable_len(t, iterable_ty, builder),
             LoopSource::Counter { len, .. } => len,
+            LoopSource::Windows(id) => builder.window_loops[id].count,
+            LoopSource::Range { len, .. } => len,
         }
     }
 
@@ -1078,6 +1089,7 @@ impl LoopSource {
         match self {
             LoopSource::Values(_) => len,
             LoopSource::Counter { .. } => emit_clamp_nonneg_i64(len, builder),
+            LoopSource::Windows(_) | LoopSource::Range { .. } => len,
         }
     }
 
@@ -1092,6 +1104,8 @@ impl LoopSource {
                 let elem = range_counter_elem(start, idx, builder);
                 if elem_ty == &Type::Int32 { elem } else { box_to_json(elem, &Type::Int32, builder) }
             }
+            LoopSource::Windows(id) => enter_window(id, i, builder),
+            LoopSource::Range { list, from, .. } => range_element(list, from, iterable_ty, elem_ty, i, builder),
         }
     }
 }
@@ -1665,7 +1679,7 @@ pub(crate) fn extract_fuse_chain<'a>(
         }
         let Some((params, body)) = inlinable_local_fn(&args[1], builder, ctx) else { break };
         // Lowered by itself, over one reused window.
-        if is_map && match_windowed_map(&args[0], &args[1], builder, ctx).is_some() {
+        if is_map && is_window_step(&args[0], &args[1], 0, &[], builder, ctx) {
             break;
         }
         let effects = stage_effects(&params, &body, is_flat_map, ctx);
@@ -2227,6 +2241,10 @@ fn call_body_direct(
 
 /// `for(iterable, body)` → index loop calling `body(elem)` for side effects; returns Null.
 pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    scoped(builder, |b| lower_for_step(args, b, ctx))
+}
+
+fn lower_for_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let iterable_ty = args[0].ty();
     // STREAM `.for(fn)` (Stage 5): a `for` over a Stream is driven by the runtime, not the
     // index-loop. EOF ends the loop normally (→ Null); the first read Error becomes the for-expr's
@@ -2303,6 +2321,16 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
     // Read elements at the source's PROVABLE runtime representation: flat-scalar only when the
     // source is a provably-flat producer, else the tagged AnyVal read (sound for a `[]`+push array
     // mistyped as flat). See `combinator_read_elem_ty` (PERFORMANCE.md § Combinator inlining and fusion).
+    if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[1], builder, ctx) {
+        if let Some(source) = window_source(&args[0], &args[1], 0, &[], builder, ctx) {
+            let elem_ty = iter_elem_type(&iterable_ty);
+            emit_index_loop(source, &iterable_ty, &elem_ty, builder, ctx, |i, elem, b, c| {
+                let idx = narrow_loop_index(i, b);
+                let _ = inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], b, c);
+            });
+            return builder.const_temp(Const::Null);
+        }
+    }
     let read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
     let iterable = lower_expr(&args[0], builder, ctx);
 
@@ -2782,13 +2810,18 @@ pub(crate) fn lower_zero_arg_while(
 /// Short-circuits on the first match. Uses the same `smat_fd` direct-struct-pointer path as
 /// `for`/`while` when the source is a sealed-ptr array — avoids per-element materialization.
 pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    scoped(builder, |b| lower_some_step(args, b, ctx))
+}
+
+fn lower_some_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     if let Some(out) = lower_fused_search(Search::Some, args, &Type::Bool, builder, ctx) {
         return out;
     }
     let iterable_ty = args[0].ty();
     let (param_tys, _) = callback_signature(&args[1]);
     let read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
-    let source = LoopSource::lower(&args[0], builder, ctx);
+    let source = window_source(&args[0], &args[1], 0, &[], builder, ctx)
+        .unwrap_or_else(|| LoopSource::lower(&args[0], builder, ctx));
 
     // DEVIRTUALIZED FAST PATH (path-8-B): a BARE statically-known predicate (`xs.some(isEven)`)
     // is called DIRECTLY per element — no closure shell / boxed-ABI / indirect dispatch.
@@ -3058,13 +3091,18 @@ pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mu
 /// `every(iterable, predicate)` → `true` if all elements satisfy predicate, `false` otherwise.
 /// Short-circuits on the first failure. Mirrors `lower_some` but inverts the semantics.
 pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    scoped(builder, |b| lower_every_step(args, b, ctx))
+}
+
+fn lower_every_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     if let Some(out) = lower_fused_search(Search::Every, args, &Type::Bool, builder, ctx) {
         return out;
     }
     let iterable_ty = args[0].ty();
     let (param_tys, _) = callback_signature(&args[1]);
     let read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
-    let source = LoopSource::lower(&args[0], builder, ctx);
+    let source = window_source(&args[0], &args[1], 0, &[], builder, ctx)
+        .unwrap_or_else(|| LoopSource::lower(&args[0], builder, ctx));
 
     // DEVIRTUALIZED FAST PATH (path-8-B): a BARE statically-known predicate (`xs.every(isPositive)`)
     // is called DIRECTLY per element — no closure shell / boxed-ABI / indirect dispatch.
@@ -3875,6 +3913,10 @@ pub(crate) fn lower_flatmap_terminal(
 
 /// `map(iterable, f)` → new array of `f(elem)` for each element.
 pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    scoped(builder, |b| lower_map_step(args, result_type, b, ctx))
+}
+
+fn lower_map_step(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let iterable_ty = args[0].ty();
     let (param_tys, cb_ret) = callback_signature(&args[1]);
 
@@ -3949,11 +3991,8 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
         return out;
     }
 
-    if let Some(out) = lower_windowed_map(args, &out_elem_ty, result_type, builder, ctx) {
-        return out;
-    }
-
-    let source = LoopSource::lower(&args[0], builder, ctx);
+    let source = window_source(&args[0], &args[1], 0, &[], builder, ctx)
+        .unwrap_or_else(|| LoopSource::lower(&args[0], builder, ctx));
     let out_cap = source.count(&iterable_ty, builder);
 
     // DEVIRTUALIZED FAST PATH (path-8-B): a BARE statically-known fn callback (`xs.map(square)`)
@@ -4428,6 +4467,10 @@ pub(crate) fn apply_fuse_stages_reduce(
 }
 
 pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    scoped(builder, |b| lower_reduce_step(args, result_type, b, ctx))
+}
+
+fn lower_reduce_step(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let json = Type::TypeVar(u32::MAX);
 
     // FUSED CHAIN: the stages of an inlinable map/filter/flatMap chain run inside the reduce loop.
@@ -4466,7 +4509,10 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     let lists = zip.as_ref().map(|z| z.lower_lists(builder, ctx));
     let source = match &lists {
         Some(lists) => LoopSource::Values(lists.a),
-        None => LoopSource::lower(&args[0], builder, ctx),
+        None => acc_is_raw
+            .then(|| window_source(&args[0], &args[2], 1, &[&args[1]], builder, ctx))
+            .flatten()
+            .unwrap_or_else(|| LoopSource::lower(&args[0], builder, ctx)),
     };
     let elem_ty = lists.as_ref().map_or(elem_ty, |l| l.a_elem_ty.clone());
 
@@ -4525,11 +4571,16 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             // reads → bind that param to a borrowed (array, index) view (const-offset reads, no
             // materialize).
             let packed_values = match source {
-                LoopSource::Values(list) if lists.is_none() && is_sealed_scalar_array(&iterable_ty)
+                LoopSource::Values(list) | LoopSource::Range { list, .. }
+                    if lists.is_none() && is_sealed_scalar_array(&iterable_ty)
                     && lam_params.get(1).is_some_and(|p| elem_view_eligible(p.slot, &lam_body, ctx)) => Some(list),
                 _ => None,
             };
             let (acc_next_raw, acc_next_ty) = if let Some(list) = packed_values {
+                let position = match source {
+                    LoopSource::Range { from, .. } => window_position(from, i, builder),
+                    _ => i,
+                };
                 let static_elem = iter_elem_type(&iterable_ty);
                 let idx = narrow_loop_index(i, builder);
                 if let Some(p) = lam_params.first() {
@@ -4537,7 +4588,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
                     builder.slots.insert(p.slot, bound);
                 }
                 if let Some(p) = lam_params.get(1) {
-                    ctx.packed_elem_slots.insert(p.slot, (list, i, static_elem.clone()));
+                    ctx.packed_elem_slots.insert(p.slot, (list, position, static_elem.clone()));
                 }
                 if let Some(p) = lam_params.get(2) {
                     let b = coerce_arg_to_param_repr(idx, &Type::Int32, &p.ty, builder);

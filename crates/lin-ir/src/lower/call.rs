@@ -678,6 +678,7 @@ pub(crate) fn lower_intrinsic_call(
         }
         "lin_array_is_records" => Intrinsic::ArrayIsRecords,
         "lin_list_copy" => Intrinsic::ListCopy,
+        "lin_list_windows" => Intrinsic::ListWindows,
         "lin_list_reversed" => Intrinsic::ListReversed,
         "lin_to_string" => Intrinsic::ToString,
         "lin_length" => Intrinsic::Length,
