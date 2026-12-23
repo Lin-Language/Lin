@@ -8985,3 +8985,94 @@ print(toString(sums(nums)))
     assert!(!body.is_empty(), "sums was not found:\n{ir}");
     assert!(!body.iter().any(|l| l.contains("@\"sliding$")), "the windows were built:\n{}", body.join("\n"));
 }
+
+const JOINED_RANGES_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, take, drop, concat, for } from "std/iter"
+import { reverse, slice, length, push } from "std/array"
+val same = (xs: Int32[], ys: Int32[], n: Int32, m: Int32): Boolean =>
+  val a = xs.drop(n)
+  val b = ys.take(m)
+  val c = xs.slice(n, m)
+  val d = ys.slice(m)
+  val joined = concat(a, b)
+  return toString(concat(xs.drop(n), ys.take(m))) == toString(joined)
+    && toString(concat(xs.drop(n), ys.take(m)).reverse()) == toString(joined.reverse())
+    && toString(concat(xs.slice(n, m), ys.slice(m))) == toString(concat(c, d))
+    && toString(concat(xs.take(n), ys)) == toString(concat([a, xs.take(n)][1], ys))
+    && toString(xs.slice(n, m).reverse()) == toString(c.reverse())
+    && toString(xs.drop(n).reverse()) == toString(a.reverse())
+    && toString(concat(xs, ys).reverse()) == toString([concat(xs, ys)][0].reverse())
+var wrong = 0
+val bounds: Int32[] = [-9, -2, -1, 0, 1, 2, 4, 5, 6, 99]
+[0, 1, 5].for(len =>
+  val xs: Int32[] = range(0, len).map(i => i + 1)
+  val ys: Int32[] = range(0, 3).map(i => i + 100)
+  bounds.for(n => bounds.for(m => if same(xs, ys, n, m) then null else wrong = wrong + 1))
+)
+print(toString(wrong))
+val floats: Float64[] = [1.5, 2.5, 3.5]
+print(toString(concat(floats.drop(1), floats.take(1)).reverse()))
+val words = ["a${1}", "b${2}", "c${3}"]
+val turned = concat(words.drop(1), words.take(1))
+print(toString(turned.reverse()))
+push(words, "d")
+push(turned, "e")
+print(toString([words, turned]))
+var tagged: Int32[][] = []
+val view: AnyVal = tagged
+push(view, [5, 6, 7, 8])
+val stored = tagged[0]
+val back = concat(stored.drop(2), stored.take(2)).reverse()
+push(stored, 9)
+print(toString([stored, back]))
+val nums: Int32[] = [1, 2, 3]
+val whole = concat(nums.take(3), nums.drop(3))
+push(nums, 4)
+push(whole, 5)
+print(toString([nums, whole]))
+var acc: Int32[] = []
+range(0, 4).for(i => acc = concat(acc, nums.take(i)))
+print(toString(acc))
+"#;
+
+/// `concat` and `reverse` over `take`, `drop` and `slice` copy their ranges into one list.
+#[test]
+fn test_joined_ranges_read_what_separate_lists_hold() {
+    let want = [
+        "0",
+        "[1.5, 3.5, 2.5]",
+        "[\"a1\", \"c3\", \"b2\"]",
+        "[[\"a1\", \"b2\", \"c3\", \"d\"], [\"b2\", \"c3\", \"a1\", \"e\"]]",
+        "[[5, 6, 7, 8, 9], [6, 5, 8, 7]]",
+        "[[1, 2, 3, 4], [1, 2, 3, 5]]",
+        "[1, 1, 2, 1, 2, 3]",
+    ];
+    assert_eq!(run_rc_strict(JOINED_RANGES_SRC), want);
+    if let Some(out) = run_asan_case(JOINED_RANGES_SRC, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_joined_ranges_build_no_part_lists() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, take, drop, concat } from "std/iter"
+import { reverse } from "std/array"
+val rotate = (xs: Int32[], c: Int32): Int32[] => concat(xs.drop(c), xs.take(c)).reverse()
+val nums: Int32[] = range(0, 10).map(i => i)
+print(toString(rotate(nums, 3)))
+"#,
+    );
+    let body: Vec<&str> = ir
+        .lines()
+        .skip_while(|l| !(l.starts_with("define") && l.contains("@rotate(")))
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(body.iter().any(|l| l.contains("@lin_list_joined(")), "not joined:\n{}", body.join("\n"));
+    for part in ["take$", "drop$", "lin_array_concat", "lin_list_reversed", "reverse$"] {
+        assert!(!body.iter().any(|l| l.contains(part)), "{part} remains:\n{}", body.join("\n"));
+    }
+}

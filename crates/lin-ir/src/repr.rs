@@ -856,10 +856,10 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // A string-keyed read of a UNION receiver (`person["addr"]` over `NP | Err`) is projected the same way
                 // (codegen's tag-dispatch union read finishes with the raw nullable struct, #384), so it is a
                 // NullableRecord too — never a boxed value that a packed record could meet at a phi unconverted.
-                if index_receiver_is_map(obj_ty) || array_like_container(obj_ty) || (matches!(obj_ty, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(key_ty)) || union_nullable_record_read(obj_ty, key_ty, result_ty) || anyval_int_nullable_record_read(obj_ty, key_ty, result_ty) {
+                if index_receiver_is_map(obj_ty) || array_like_container(obj_ty) || crate::lower::is_sealed_scalar_repr(obj_ty) || crate::lower::is_nullable_sealed_record(obj_ty) || (matches!(obj_ty, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(key_ty)) || union_nullable_record_read(obj_ty, key_ty, result_ty) || anyval_int_nullable_record_read(obj_ty, key_ty, result_ty) {
                     set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: nrfields.clone() }));
                 }
-            } else if is_named_nullable_union(result_ty) && array_like_container(obj_ty) {
+            } else if is_named_nullable_union(result_ty) && (array_like_container(obj_ty) || crate::lower::is_sealed_scalar_repr(obj_ty)) {
                 set(seeds, *dst, type_seed(result_ty));
             } else if let Some(f) = sealed_fields(result_ty) {
                 set(seeds, *dst, Repr::Packed(Layout::PackedStruct { fields: f.clone() }));
@@ -1204,7 +1204,8 @@ pub fn oracle_check(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
                     // sealed record. (A sealed-record obj reaching Index is the `p[k]` runtime-key case.)
                     match sealed_fields(obj_ty) {
                         Some(f) => {
-                            if !is_packed_struct(r, f) {
+                            // A receiver narrowed from `R | Null` stays the raw nullable record.
+                            if !is_packed_struct(r, f) && r.nullable_record_fields() != Some(f) {
                                 report(&mut bad, "Index(object packed struct)", *object, "Packed(struct)", r);
                             }
                         }
