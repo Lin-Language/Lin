@@ -1049,6 +1049,71 @@ pub unsafe extern "C-unwind" fn lin_sort_perm(arr: *const crate::array::LinArray
     out
 }
 
+/// `lin_sort_perm` for a reader of the first `count` indices: those, in the same order. A negative
+/// `count`, or one near the length, gives the whole permutation.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_sort_perm_first(
+    arr: *const crate::array::LinArray,
+    count: i32,
+) -> *mut crate::array::LinArray {
+    // Selecting is only worth it for a small part, a smaller one for numbers: their full sort is fast.
+    let part = |et: u8| if matches!(et, TAG_INT32 | TAG_INT64 | TAG_FLOAT64) { 16 } else { 4 };
+    if arr.is_null() || count < 0 || count as u64 >= (*arr).len / part((*arr).elem_tag) {
+        return lin_sort_perm(arr);
+    }
+    let et = (*arr).elem_tag;
+    let n = (*arr).len as usize;
+    if et == crate::array::SEALED_ARRAY_TAG || et == crate::array::SEALED_PTR_ARRAY_TAG || n > i32::MAX as usize {
+        return lin_sort_perm(arr);
+    }
+    let count = count as usize;
+    let order = match et {
+        TAG_INT32 => {
+            let keys = std::slice::from_raw_parts((*arr).data as *const i32, n);
+            first_in_order(n, count, &|a, b| keys[a].cmp(&keys[b]))
+        }
+        TAG_INT64 => {
+            let keys = std::slice::from_raw_parts((*arr).data as *const i64, n);
+            first_in_order(n, count, &|a, b| keys[a].cmp(&keys[b]))
+        }
+        TAG_FLOAT64 => {
+            let keys = std::slice::from_raw_parts((*arr).data as *const f64, n);
+            first_in_order(n, count, &|a, b| sort_cmp_floats(keys[a], keys[b]))
+        }
+        _ => {
+            let views: Vec<TaggedVal> = (0..n).map(|i| sort_elem(arr, i)).collect();
+            first_in_order(n, count, &|a, b| {
+                lin_tagged_sort_cmp(
+                    &views[a] as *const TaggedVal as *const u8,
+                    &views[b] as *const TaggedVal as *const u8,
+                )
+                .cmp(&0)
+            })
+        }
+    };
+    let out = crate::array::lin_flat_array_alloc_i32(count as u64);
+    for i in order {
+        crate::array::lin_flat_array_push_i32(out, i as i32);
+    }
+    out
+}
+
+/// The first `count` of the indices `0..n` (`count < n`) in the stable order `by`, which is dynamic
+/// so that there is one copy of the selection and sort in every binary, not one per key type.
+unsafe fn first_in_order(n: usize, count: usize, by: &dyn Fn(usize, usize) -> std::cmp::Ordering) -> Vec<u32> {
+    let total = |a: &u32, b: &u32| by(*a as usize, *b as usize).then(a.cmp(b));
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        order.select_nth_unstable_by(count, total);
+        order.truncate(count);
+        order.sort_unstable_by(total);
+    }));
+    if sorted.is_err() {
+        crate::fault::runtime_fault("sortBy: keys are not totally ordered");
+    }
+    order
+}
+
 pub(crate) unsafe fn tagged_as_f64(tag: u8, payload: u64) -> f64 {
     match tag {
         TAG_INT32 => (payload as i32) as f64,
@@ -2333,6 +2398,41 @@ mod sort_order_tests {
                 lin_flat_array_push_f64(a, k);
             }
             assert_eq!(perm(a), vec![6, 2, 3, 0, 4, 1, 5]);
+        }
+    }
+
+    #[test]
+    fn sort_perm_first_is_the_front_of_sort_perm() {
+        use crate::array::*;
+        unsafe fn check(keys: *mut LinArray) {
+            let n = (*keys).len as i32;
+            let whole = lin_sort_perm(keys);
+            for count in [-1, 0, 1, 2, n / 16 - 1, n / 16, n / 5, n / 4, n, n + 1] {
+                let first = lin_sort_perm_first(keys, count);
+                let got = std::slice::from_raw_parts((*first).data as *const i32, (*first).len as usize);
+                let want = if count < 0 { n } else { count.min(n) } as usize;
+                assert!(got.len() >= want, "{count} of {n}");
+                assert_eq!(&got[..want], &std::slice::from_raw_parts((*whole).data as *const i32, n as usize)[..want]);
+                lin_array_release(first);
+            }
+            lin_array_release(whole);
+            lin_array_release(keys);
+        }
+        unsafe {
+            for n in [0, 1, 7, 64, 1000] {
+                let narrow = lin_flat_array_alloc_i32(n);
+                let wide = lin_flat_array_alloc_i64(n);
+                let floats = lin_flat_array_alloc_f64(n);
+                for i in 0..n as i64 {
+                    let k = (i * 7919) % 13 - 6;
+                    lin_flat_array_push_i32(narrow, k as i32);
+                    lin_flat_array_push_i64(wide, k << 40);
+                    lin_flat_array_push_f64(floats, if k == 0 { f64::NAN } else { k as f64 / 2.0 });
+                }
+                check(narrow);
+                check(wide);
+                check(floats);
+            }
         }
     }
 

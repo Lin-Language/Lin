@@ -1022,6 +1022,7 @@ impl Checker {
         captures.sort_by_key(|c| c.outer_slot);
 
         let ret_type = if let Some(declared) = declared_ret {
+            self.note_generic_tails(body, &declared);
             // A `: Null` declared return is the unit/void position: the body's value is DISCARDED
             // (codegen gives such a function a void LLVM signature and `Return(None)`). Accept ANY
             // body type there — this is what lets a void-returning function END in an assignment
@@ -1636,6 +1637,7 @@ impl Checker {
         }
 
         let ret_type = if let Some(declared) = declared_ret {
+            self.note_generic_tails(body, &declared);
             if !checked_against_declared && !self.types_compatible(&body_ty, &declared) {
                 let mut msg = format!(
                     "Function body has type {}, declared return type is {}",
