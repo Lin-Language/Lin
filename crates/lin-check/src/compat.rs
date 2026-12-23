@@ -782,6 +782,28 @@ fn requires_structured_decode(target: &Type, env: Option<&TypeEnv>, depth: &mut 
         // BEFORE this lenient-gated path, so it also closes the trusted-stdlib hole). This branch is
         // retained as defensive intent — it keeps the user-code rejection self-evident here too.
         Type::Map { .. } => true,
+        // A discriminated sum is checked against its tag when it is converted, and no other union
+        // of records is: a member that needs a decode makes the union need one. An `Error` beside
+        // the others is told apart at run time.
+        Type::Union(members) => {
+            let error = error_type();
+            !members.iter().any(Type::is_any_val)
+                && !is_checked_sum(target, env)
+                && members.iter().filter(|m| **m != error).any(|m| {
+                    // A map is checked entry by entry as it is read, for what the reads check: the
+                    // fields of a record in it are not.
+                    let mut member = unfold_alias(m, env);
+                    let mut nested = 0;
+                    while let Type::Map { value, .. } = member {
+                        member = unfold_alias(&value, env);
+                        nested += 1;
+                        if nested > 32 {
+                            return false;
+                        }
+                    }
+                    requires_structured_decode(&member, env, depth)
+                })
+        }
         Type::Named(n) => {
             if let Some(env) = env {
                 if let Some(decl) = env.lookup_type(n) {
@@ -844,14 +866,30 @@ fn spelled_type(t: &Type, env: Option<&TypeEnv>) -> Option<String> {
     }
 }
 
+/// The member of a union beside `Null` and `Error`, if there is just one.
+fn sole_data_member(t: &Type) -> Option<&Type> {
+    let Type::Union(members) = t else { return None };
+    let error = error_type();
+    let mut data = members.iter().filter(|m| **m != error && !matches!(m, Type::Null));
+    let first = data.next()?;
+    data.next().is_none().then_some(first)
+}
+
 /// How to decode into `target` with `fromJson`, or `None` if data cannot be decoded into it.
 fn decode_call(target: &Type, env: Option<&TypeEnv>) -> Option<String> {
     if !is_decodable(target, env, &mut std::collections::HashSet::new()) {
         return None;
     }
-    Some(match spelled_type(target, env) {
-        Some(n) => format!("decode it with `{n}.fromJson(v)`"),
-        None => "declare a named type for it (`type T = ...`) and decode with `T.fromJson(v)`".to_string(),
+    Some(match (spelled_type(target, env), target) {
+        (Some(n), _) => format!("decode it with `{n}.fromJson(v)`"),
+        (None, Type::Union(members)) => {
+            let written: Vec<String> = members.iter().map(|m| spelled_type(m, env).unwrap_or_else(|| m.to_string())).collect();
+            format!(
+                "a union cannot be written before `.fromJson`, so declare an alias (`type T = {}`) and decode with `T.fromJson(v)`",
+                written.join(" | ")
+            )
+        }
+        (None, _) => "declare a named type for it (`type T = ...`) and decode with `T.fromJson(v)`".to_string(),
     })
 }
 
@@ -876,6 +914,20 @@ fn is_decodable(t: &Type, env: Option<&TypeEnv>, seen: &mut std::collections::Ha
         Type::Map { value, .. } => is_decodable(value, env, seen),
         _ => true,
     }
+}
+
+/// Whether converting an `AnyVal` into the union `t` checks the value against its variants.
+fn is_checked_sum(t: &Type, env: Option<&TypeEnv>) -> bool {
+    let Type::Union(members) = t else { return false };
+    let mut flat = Vec::new();
+    for member in members {
+        match unfold_alias(member, env) {
+            Type::Union(inner) => flat.extend(inner),
+            other => flat.push(other),
+        }
+    }
+    let flat = Type::Union(flat);
+    Type::sum_type_eligible(&flat) || Type::nullable_sum(&flat).is_some()
 }
 
 /// True when an `AnyVal` value taken as `target` without a check could hold a list that is then misread.
@@ -1010,7 +1062,11 @@ fn explain_walk(
         return;
     }
     // `readJson` and friends give `AnyVal | Error`, which `fromJson` takes whole.
-    if !lenient_json && is_any_val_or_error(value) && !is_compatible_env(&error_type(), target, env, false, &mut 0) {
+    if !lenient_json
+        && is_any_val_or_error(value)
+        && (!is_compatible_env(&error_type(), target, env, false, &mut 0)
+            || !is_compatible_env(&Type::TypeVar(u32::MAX), target, env, false, &mut 0))
+    {
         if let Some(decode) = decode_call(target, env) {
             out.push(format!(
                 "an `AnyVal | Error` value is not converted to `{target}` implicitly; {decode} (an `Error` on a mismatch or a failed load)"
@@ -1034,7 +1090,7 @@ fn explain_walk(
     {
         let hint = match decode_call(target, env) {
             Some(decode) => {
-                let narrow = match spelled_type(target, env) {
+                let narrow = match spelled_type(sole_data_member(target).unwrap_or(target), env) {
                     Some(n) => format!("`match v is {n} => ...`"),
                     None => "`match v is T => ...`".to_string(),
                 };
