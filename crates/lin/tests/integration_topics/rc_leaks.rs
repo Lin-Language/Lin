@@ -12027,3 +12027,138 @@ fn stream_reduce_takes_a_union_accumulator() {
     let Some((live, _)) = leak_counts_with_leak_runtime_env(STREAM_FOLD_ACCUMULATORS, "stream_fold", &[]) else { return };
     assert!(live < 64, "stream reduce leaks: live_allocs={live}");
 }
+
+/// A union element read that never leaves the function is read into stack storage, which holds its own
+/// reference: it survives a write to its slot, a value that is kept is cloned, and nothing leaks.
+#[test]
+fn test_union_list_element_read_into_stack_storage() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for, map, reduce }} from "std/iter"
+import {{ push, length }} from "std/array"
+
+type R = {{ "n": Int32, "name": String }}
+
+val kind = (v: R | String): Int32 =>
+  return match v
+    has {{ n }} => n
+    else => 1
+
+val keep = (v: R | String): R | String => v
+
+val round = (i: Int32): Int32 =>
+  val xs: (R | String)[] = [{{ "n": i, "name": "a${{i}}" }}, "s${{i}}"]
+  val fs: (Float64 | Null)[] = [1.5, null]
+  val anys: AnyVal[] = ["t${{i}}", 70000 + i, [i]]
+  var total = 0
+  val kept: (R | String)[] = []
+  range(0, 2).for(k =>
+    total = total + kind(xs[k])
+    kept.push(keep(xs[k]))
+    if fs[k] is Float64 then
+      total = total + 1
+  )
+  range(0, 3).for(k => total = total + (if anys[k] is String then 1 else 2))
+  val rs: (R | Null)[] = [{{ "n": i, "name": "r${{i}}" }}, null]
+  range(0, 2).for(k => total = total + (if rs[k] is Null then 1 else 0))
+  xs[0] = "gone"
+  return total + kept.length()
+
+print("${{range(0, {n}).reduce(0, (a, i) => (a + round(i)) % 100000)}}")
+"#
+        )
+    };
+    assert_eq!(run(&prog(4)), vec!["46"]);
+    assert!(build_ir(&prog(4)).contains("@lin_array_get_value("), "the element read no longer uses stack storage");
+    assert_no_per_call_leak(prog, "union_elem_stack");
+}
+
+/// A list element read into stack storage does not depend on its slot: the list is overwritten, grown
+/// past its capacity and emptied while the element is in use, the element is written through, and an
+/// element that is stored, returned or captured outlives the list.
+#[test]
+fn test_union_list_element_outlives_a_change_to_its_slot() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for, map, reduce }} from "std/iter"
+import {{ toString }} from "std/string"
+import {{ push, reverse, length }} from "std/array"
+
+type R = {{ "n": Int32, "name": String }}
+type P = {{ "x": String }}
+type U = R | P
+type S = R | String
+
+val text = (v: S): String =>
+  return match v
+    has {{ name }} => name
+    else => "${{v}}"
+
+val grow = (xs: S[], v: S, i: Int32): String =>
+  xs[0] = "gone${{i}}"
+  range(0, 40).for(k => xs.push("g${{k}}"))
+  return text(v)
+
+val moved = (xs: S[], v: S): String =>
+  xs.reverse()
+  xs[0] = 1.toString()
+  xs[1] = 2.toString()
+  return text(v)
+
+val write = (v: U): Null =>
+  match v
+    has {{ n }} => v["n"] = n + 1
+    else => v["x"] = "w"
+
+val same = (v: S): S => v
+
+val fresh = (i: Int32): S[] => [{{ "n": i, "name": "r${{i}}" }}, "s${{i}}"]
+
+val round = (i: Int32): Int32 =>
+  val a = fresh(i)
+  val g = grow(a, a[0], i)
+  val b = fresh(i)
+  val e = moved(b, b[1])
+  val us: U[] = [{{ "n": i, "name": "u${{i}}" }}, {{ "x": "p${{i}}" }}]
+  write(us[0])
+  write(us[1])
+  val stored: S[] = []
+  var held: S = "none"
+  var later: (() => String)[] = []
+  val c = fresh(i)
+  range(0, 2).for(k =>
+    stored.push(c[k])
+    held = same(c[k])
+    val v = c[k]
+    later.push(() => text(v))
+    c[k] = "over"
+  )
+  val anys: (String | Int32 | Null)[] = ["a${{i}}", 70000 + i, null]
+  val floats: (Float64 | Null)[] = [2.5, null]
+  val maybe: (R | Null)[] = [{{ "n": i, "name": "m${{i}}" }}, null]
+  val m = maybe[0]
+  maybe[0] = null
+  val first = anys[0]
+  anys[0] = 1
+  if i == 0 then
+    print("${{g}} ${{e}} ${{us}}")
+    print("${{stored}} ${{held}} ${{later[0]()}} ${{later[1]()}} ${{c}}")
+    print("${{m}} ${{first}} ${{anys}} ${{floats[0]}} ${{floats[1]}}")
+  return g.length() + e.length() + stored.length() + later.length() + (if anys[1] is Int32 then 1 else 0)
+
+print("${{range(0, {n}).reduce(0, (acc, i) => (acc + round(i)) % 100000)}}")
+"#
+        )
+    };
+    let want = [
+        r#"r0 s0 [{"n": 1, "name": "u0"}, {"x": "w"}]"#,
+        r#"[{"n": 0, "name": "r0"}, "s0"] s0 r0 s0 ["over", "over"]"#,
+        r#"{"n": 0, "name": "m0"} a0 [1, 70000, null] 2.5 null"#,
+        "36",
+    ];
+    assert_eq!(run(&prog(4)), want);
+    assert!(build_ir(&prog(4)).contains("@lin_array_get_value("), "the element reads no longer use stack storage");
+    assert_no_per_call_leak(prog, "union_elem_slot");
+}

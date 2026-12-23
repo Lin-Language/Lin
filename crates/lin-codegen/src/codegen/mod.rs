@@ -233,6 +233,12 @@ pub struct Codegen<'ctx> {
     /// The references the current instruction is about to consume (an element store's value): released only by a
     /// fault that comes before the consumption, i.e. the checks ahead of the store.
     unwind_before_consume: Vec<UnwindItem<'ctx>>,
+    /// The current function's list element reads that may use stack storage (`elem_scratch_temps`).
+    scratch_candidates: std::collections::HashSet<lin_ir::ir::Temp>,
+    /// Those of them that were read that way: their releases drop the payload and free no box.
+    scratch_temps: std::collections::HashSet<lin_ir::ir::Temp>,
+    /// Set while emitting the `Index` of a candidate, taken by the union element read.
+    scratch_request: bool,
     extra_unwind_pads: Vec<UnwindPad<'ctx>>,
     /// The lowered function whose instructions are being emitted: the only one cleanup blocks are filled for.
     unwind_owner: Option<FunctionValue<'ctx>>,
@@ -411,6 +417,9 @@ impl<'ctx> Codegen<'ctx> {
             unwind_pads: false,
             unwind_items: Vec::new(),
             unwind_before_consume: Vec::new(),
+            scratch_candidates: Default::default(),
+            scratch_temps: Default::default(),
+            scratch_request: false,
             extra_unwind_pads: Vec::new(),
             unwind_owner: None,
             seal_globals: false,
@@ -1980,6 +1989,8 @@ impl<'ctx> Codegen<'ctx> {
             // first block's calls to the inlinable helpers need a `!dbg`.
             self.set_fallback_debug_location(func.id);
             let tested = anyval_tested_in_block(func);
+            self.scratch_candidates = lin_ir::elem_scratch::elem_scratch_temps(func);
+            self.scratch_temps.clear();
             let statically_typed = boxed_temps_of_static_type(func);
             let mut unwind_pads: Vec<UnwindPad<'ctx>> = Vec::new();
             self.unwind_owner = Some(llvm_fn);
@@ -2058,7 +2069,9 @@ impl<'ctx> Codegen<'ctx> {
                                     && !slice_byte_map.contains_key(&r.temp)
                                     && (!r.shell || matches!(repr, lin_ir::repr::Repr::Boxed(_) | lin_ir::repr::Repr::Unknown));
                                 let release_fn = r.strbuf.then(|| self.get_or_declare_fn("lin_strbuf_free", self.context.void_type().fn_type(&[ptr_ty.into()], false)));
-                                owned.then(|| (r.before_consume, UnwindItem { val: v, release_fn, ty: r.ty.clone(), repr, count: r.count, shell: r.shell, cell: r.cell }))
+                                let scratch = self.scratch_temps.contains(&r.temp);
+                                let release_fn = if scratch { Some(self.tagged_drop_payload_fn()) } else { release_fn };
+                                (owned && !(scratch && r.shell)).then(|| (r.before_consume, UnwindItem { val: v, release_fn, ty: r.ty.clone(), repr, count: r.count, shell: r.shell, cell: r.cell }))
                             })
                             .collect::<Vec<_>>()
                             .into_iter()
@@ -2457,6 +2470,9 @@ impl<'ctx> Codegen<'ctx> {
                             // Substring-key fusion: the fused temp was never heap-allocated,
                             // so there is no string to release. Skip entirely.
                             if slice_byte_map.contains_key(val) { /* no-op */ }
+                            else if self.scratch_temps.contains(val) {
+                                self.drop_stack_elem(temp_map[val].into_pointer_value());
+                            }
                             else if let Some(&v) = temp_map.get(val) {
                                 // PART C: release shape from the pass-proven representation, not Type.
                                 let repr = func.repr_of(*val).clone();
@@ -2574,7 +2590,7 @@ impl<'ctx> Codegen<'ctx> {
                             }
                         }
                         Instruction::FreeBoxShell { val } => {
-                            if kp_array_elem_coerce.contains(val) {
+                            if kp_array_elem_coerce.contains(val) || self.scratch_temps.contains(val) {
                                 continue;
                             }
                             if let Some(&v) = temp_map.get(val) {
@@ -4367,7 +4383,12 @@ impl<'ctx> Codegen<'ctx> {
                                         _ => None,
                                     };
                                     self.index_trusted_form = trusted_sum_reads.contains(&(func.id, *dst));
+                                    self.scratch_request = self.scratch_candidates.contains(dst);
                                     result = Some(self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds));
+                                    // A request still pending was not taken: that read owns a box.
+                                    if !std::mem::take(&mut self.scratch_request) && self.scratch_candidates.contains(dst) {
+                                        self.scratch_temps.insert(*dst);
+                                    }
                                     self.index_trusted_form = false;
                                     if let Some((by_value, storage)) = fused {
                                         if self.index_copy_into.take().is_none() {

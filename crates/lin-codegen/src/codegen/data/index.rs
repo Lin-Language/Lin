@@ -901,11 +901,9 @@ impl<'ctx> Codegen<'ctx> {
                 // box (unwrapped as is), but `fromJson` stores a map, projected at the record's
                 // layout when the alias resolves (#714).
                 let map_fields = if fields.is_empty() { Type::nullable_record_fields(result_ty) } else { None };
-                let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
-                    ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
-                let res = self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_aget_nr").try_as_basic_value().unwrap_basic();
+                let res: BasicValueEnum = self.array_get_into_stack(container, idx).into();
                 let projected = self.project_nr_from_box_or_map(res, &fields, map_fields.as_ref());
-                self.builder.call(self.rt.tagged_release, &[res.into()], "");
+                self.drop_stack_elem(res.into_pointer_value());
                 return projected;
             }
             // A bare sealed-record element read off an array whose static type is NOT a packed sealed
@@ -920,16 +918,17 @@ impl<'ctx> Codegen<'ctx> {
             // elem_tag) and project it into a fresh +1 struct, as the `T | Null` arm above does.
             if let (Some(fields), true) = (Self::sealed_fields(result_ty), Self::array_like_container(obj_ty) && !matches!(obj_ty, Type::FixedArray(_))) {
                 let fields = fields.clone();
-                let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
-                    ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
-                let res = self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_aget_rec").try_as_basic_value().unwrap_basic();
+                let res: BasicValueEnum = self.array_get_into_stack(container, idx).into();
                 let projected = self.sealed_project_from(res, &Type::TypeVar(u32::MAX), &fields);
-                self.builder.call(self.rt.tagged_release, &[res.into()], "");
+                self.drop_stack_elem(res.into_pointer_value());
                 return projected;
             }
             // For TypeVar/Union result, use lin_array_get_tagged so the result is always
             // a valid TaggedVal* regardless of whether the array is flat or tagged.
             if Self::is_union_type(result_ty) {
+                if std::mem::take(&mut self.scratch_request) {
+                    return self.array_get_into_stack(container, idx).into();
+                }
                 let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
                     ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
                 return self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_aget_tv").try_as_basic_value().unwrap_basic();
