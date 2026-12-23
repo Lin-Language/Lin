@@ -3087,6 +3087,8 @@ mod sum_child_reads;
 mod int_tagged_literals;
 #[path = "integration_topics/sum_child_lists.rs"]
 mod sum_child_lists;
+#[path = "integration_topics/union_field_stores.rs"]
+mod union_field_stores;
 #[path = "integration_topics/narrowed_stores.rs"]
 mod narrowed_stores;
 #[path = "integration_topics/narrowed_variant_args.rs"]

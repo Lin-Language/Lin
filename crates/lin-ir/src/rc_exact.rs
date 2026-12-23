@@ -1334,11 +1334,12 @@ pub(crate) fn open_object_sealed_read(obj_ty: &Type, key_ty: &Type, result_ty: &
         && (crate::lower::is_sealed_scalar_repr(result_ty) || crate::lower::is_nullable_sealed_record(result_ty))
 }
 
-/// A read of an OPEN record out of a map or object slot: codegen unboxes it with `lin_union_force_to_map`, which hands
+/// A read of a record with no packed layout out of a map or object slot: codegen unboxes it with `lin_union_force_to_map`, which hands
 /// back a fresh +1 map.
 pub(crate) fn open_record_slot_read(obj_ty: &Type, result_ty: &Type) -> bool {
-    matches!(result_ty, Type::Object { sealed: false, .. })
-        && !matches!(obj_ty, Type::Array(_) | Type::FixedArray(_) | Type::Object { sealed: true, .. })
+    matches!(result_ty, Type::Object { .. }) && !crate::lower::is_sealed_scalar_repr(result_ty)
+        && !matches!(obj_ty, Type::Array(_) | Type::FixedArray(_))
+        && !crate::lower::is_sealed_scalar_repr(obj_ty)
 }
 
 /// Like [`consume_if_heap`] but also for boxed-union values: an array slot takes the box's payload by a

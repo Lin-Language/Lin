@@ -3318,6 +3318,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
                 // A tuple holding a sum is tagged, so any sum-typed value needs the same box.
                 Type::FixedArray(_) => crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty),
+                // A record with no packed layout is a map, whose field slot holds a box.
+                Type::Object { .. } if Type::sealed_fields(&obj_ty).is_none() => {
+                    crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty)
+                }
                 _ => false,
             };
             let orig_val = (val_temp, val_ty.clone());
