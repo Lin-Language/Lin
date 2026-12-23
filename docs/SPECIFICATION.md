@@ -860,12 +860,12 @@ packed struct: there is no map fallback for a record with a nullable, function o
 `AnyVal` field, and field access is always a constant-offset load, never an
 association-list or hash lookup; the only overhead over an all-scalar record is the
 reference counting of its heap fields. (A field typed with a generic type parameter keeps
-the generic record boxed until the function is specialised.) A packed record always
-prints, serialises and compares its declared fields in declaration order, and an omitted
-nullable field reads as `null`. Field order is no part of a record's type: a record keeps the field
-order it was created with when it is printed or serialised, whatever order the type it is used as
-declares (a literal written where a type is expected is created in that type's order), while
-`keys`, `entries` and a spread list the fields in the order of the type they are read at. Arrays *of* records (`Person[]`)
+the generic record boxed until the function is specialised.) A packed record has
+exactly its declared fields, and an omitted nullable one reads as `null`. Field order is no
+part of a record's type: equality ignores it, and a record keeps the order it was created
+with (a literal written where a type is expected is created in that type's order). It prints
+and serialises in that order, whatever type it is used as, while `keys`, `entries` and a
+spread list the fields in the order of the type they are read at. Arrays *of* records (`Person[]`)
 are pointer-backed (each element a shared sealed pointer), so `push` shares rather
 than copies. Records have **reference semantics** — `val b = a` makes `b` and `a`
 the same record, and mutation through a parameter is visible to all aliases.

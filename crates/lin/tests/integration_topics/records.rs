@@ -10876,3 +10876,58 @@ print(await(p))
         assert_eq!(out, want);
     }
 }
+
+#[test]
+fn test_writes_through_a_reordered_type_reach_the_original() {
+    let cases: [(&str, &[&str]); 2] = [
+        (
+            r##"import { print } from "std/io"
+import { map, for, range } from "std/iter"
+type P = { "x": Int32, "y": Int32 }
+type Q = { "y": Int32, "x": Int32 }
+val mk = (i: Int32): P => { "x": i, "y": i + 1 }
+val ps: P[] = range(0, 3).map(i => mk(i))
+val bump = (q: Q): Null =>
+  q["x"] = q["x"] + 100
+  return null
+val one = mk(7)
+bump(one)
+print(one)
+bump(ps[1])
+print(ps)
+val q: Q = ps[2]
+q["y"] = 55
+print(ps[2]["y"])
+val keep = ps.map(p => p)
+val qs: Q[] = keep
+qs[0]["x"] = 9
+print(keep[0]["x"])
+print(ps[0]["x"])
+"##,
+            &[r#"{"x": 107, "y": 8}"#, r#"[{"x": 0, "y": 1}, {"x": 101, "y": 2}, {"x": 2, "y": 3}]"#, "55", "9", "9"],
+        ),
+        (
+            r##"import { print } from "std/io"
+type Node = { "v": Int32, "next": Node | Null }
+type Node2 = { "next": Node2 | Null, "v": Int32 }
+val list: Node = { "v": 1, "next": { "v": 2, "next": null } }
+val setLast = (n: Node2): Null =>
+  val next = n["next"]
+  if next == null then n["v"] = 99 else setLast(next)
+  return null
+setLast(list)
+print(list)
+val n = list["next"]
+if n != null then print(n["v"])
+"##,
+            &[r#"{"v": 1, "next": {"v": 99, "next": null}}"#, "99"],
+        ),
+    ];
+    for (src, want) in cases {
+        assert_eq!(run(src), want);
+        assert_eq!(run_rc_exact(src), want);
+        if let Some(out) = run_asan_case(src, true, true) {
+            assert_eq!(out, want);
+        }
+    }
+}
