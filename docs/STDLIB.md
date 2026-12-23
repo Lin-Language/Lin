@@ -1740,7 +1740,7 @@ product(empty)             // 1   (an empty array needs an element-type annotati
 val push: <T>(arr: T[], item: T) -> Null
 ```
 
-Appends `item` to `arr` in place. This is one of the few mutating operations in Lin — it modifies the array that was passed in. Generic over the element type `T`, so the element type is enforced: `push(intArr, "s")` is a compile error. An empty accumulator literal must be annotated so `T` is pinned: an evidence-free `[]` cannot infer its element type — `val xs: Int32[] = []`, not `val xs = []`.
+Appends `item` to `arr` in place. This is one of the few mutating operations in Lin — it modifies the array that was passed in. Generic over the element type `T`, so the element type is enforced: `push(intArr, "s")` is a compile error, and so is a value that may be `null` unless the element type holds `null` (check it first, or declare the array `(T | Null)[]`). An empty accumulator literal must be annotated so `T` is pinned: an evidence-free `[]` cannot infer its element type — `val xs: Int32[] = []`, not `val xs = []`.
 
 ```txt
 val xs: Int32[] = []
@@ -1786,7 +1786,7 @@ Like `reduce`, but returns an array (`U[]`) of all intermediate accumulator valu
 val set: <T>(arr: T[], index: Int32, item: T) -> Null
 ```
 
-Sets the element at `index` to `item` **in place** — a mutating operation, the index-assignment counterpart to [`push`](#push). `index` must be in bounds (`0 <= index < length(arr)`); an out-of-bounds index is a runtime error. The index is positive-only: a negative `index` is out of bounds, it does not count from the end. Often paired with [`arrayAllocate`](#arrayAllocate) to fill a pre-sized buffer.
+Sets the element at `index` to `item` **in place** — a mutating operation, the index-assignment counterpart to [`push`](#push). A value that may be `null` is a compile error unless the element type holds `null`. `index` must be in bounds (`0 <= index < length(arr)`); an out-of-bounds index is a runtime error. The index is positive-only: a negative `index` is out of bounds, it does not count from the end. Often paired with [`arrayAllocate`](#arrayAllocate) to fill a pre-sized buffer.
 
 ```txt
 val buf = arrayAllocate(3)
