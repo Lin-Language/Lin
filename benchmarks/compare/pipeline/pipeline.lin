@@ -19,7 +19,7 @@ var total: Int64 = 0
 range(0, reps).for(r =>
   val part: Int64 = range(r, r + n)
     .map(x => x * 2)
-    .filter(x => x - (x / 3) * 3 == 0)
+    .filter(x => x % 3 == 0)
     .reduce(0i64, (a, x) => a + x)
   total = total + part
 )

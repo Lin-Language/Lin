@@ -29,9 +29,9 @@ Array-shaped operations (push, slice, sort, sum, …) live in std/array; stream 
 (readStream, writeStream, lines, drain, …) live in std/stream. The combinators here are the single
 vocabulary that spans all three.
 
-Lazy dispatch fires at a concrete combinator call with a `Stream` receiver. A stream passed
-through a user-defined generic `Iterable` parameter stays array-shaped (eager) inside that
-function.
+A call over a `Stream` is lazy. Over a value that may or may not be a stream (`T[] | Stream`) the
+choice is made at run time, and the result type covers both. A combinator used as a value
+(`val f = find`) takes no stream.
 
 ## Reference
 
@@ -179,7 +179,8 @@ val concat = <A, B>(a: A[] | Iterator | Stream, b: B[] | Iterator | Stream): Any
 
 Concatenate two iterables into one. Two flat arrays of the same type (e.g. `UInt8[]` ++ `UInt8[]`)
 yield a flat array (so byte-level consumers read packed bytes); mixed/tagged element types yield a
-`AnyVal[]`. Over streams (`s.lines().concat(other.lines())`) the result is a lazy concatenated Stream.
+`AnyVal[]`. When either side is a stream (`s.lines().concat(other.lines())`, `["header"].concat(s)`)
+the result is a lazy Stream, and a list on the other side is read as the stream is pulled.
 - **`a`** — the first iterable (Array, Iterator, or Stream).
 - **`b`** — the second iterable, appended after `a`.
 - **Returns** the concatenation: a `T[]` for two lists of one element type `T`, an `AnyVal[]` otherwise.

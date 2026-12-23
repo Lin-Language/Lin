@@ -89,10 +89,12 @@ fn index_expr<'a>(e: &'a TypedExpr, ix: &mut ModIndex<'a>) {
             }
         }
     }
-    if let TypedExpr::Block { stmts, .. } = e {
+    if let TypedExpr::Block { stmts, expr, .. } = e {
         for s in stmts {
             index_stmt(s, ix);
         }
+        index_expr(expr, ix);
+        return;
     }
     for_each_child(e, &mut |c| index_expr(c, ix));
 }

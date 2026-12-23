@@ -5,9 +5,8 @@
 // (unboxed flat arrays, libm sqrt) against the other native/JIT backends, the axis
 // every other cross-language suite leads with (n-body / mandelbrot / spectral-norm).
 //
-// All hot loops are tail-recursive so the compiler turns them into TCO loops (a
-// jump, not a closure call or stack frame) — the same idiom `records`/`recursion`
-// use — so this times float arithmetic, not loop-driver overhead.
+// The time-step loops are tail-recursive because the compiler unrolls them into
+// registers; nested `range(...).for` loops are not unrolled.
 //
 // DETERMINISM: bodies are 7 parallel flat Float64 arrays (0=sun..4=neptune). Every
 // product is bound to a `val` BEFORE any add/subtract, so no backend can contract a
@@ -18,6 +17,7 @@
 // Parameters (identical across all languages): N=30000000, dt=0.01.
 import { print } from "std/io"
 import { toString } from "std/string"
+import { range, reduce } from "std/iter"
 import { set } from "std/array"
 import { sqrt } from "std/math"
 import { toInt32 } from "std/number"
@@ -79,18 +79,11 @@ val mass: Float64[] = [
 ]
 
 // --- one-time: pin the Sun's velocity so total momentum is zero ---
-val sumMomentum = (i: Int32, px: Float64, py: Float64, pz: Float64): { "x": Float64, "y": Float64, "z": Float64 } =>
-  if i >= 5 then
-    {
-      "x": px,
-      "y": py,
-      "z": pz
-    }
-  else
-    val mvx = vx[i] * mass[i]
-    val mvy = vy[i] * mass[i]
-    val mvz = vz[i] * mass[i]
-    sumMomentum(i + 1, px + mvx, py + mvy, pz + mvz)
+val momentum = (v: Float64[]): Float64 =>
+  range(0, 5).reduce(0.0, (acc, i) =>
+    val p = v[i] * mass[i]
+    return acc + p
+  )
 
 // --- advance: pairwise velocity kicks (i<j order), then position drift ---
 val advancePairs = (i: Int32, j: Int32, dt: Float64): Null =>
@@ -143,35 +136,28 @@ val advance = (dt: Float64): Null =>
 
 // --- energy: kinetic per body interleaved with potential per pair (i<j order),
 //     threaded through one accumulator so the float-sum order matches exactly ---
-val energyInner = (i: Int32, j: Int32, acc: Float64): Float64 =>
-  if j >= 5 then
-    acc
-  else
-    val dx = x[i] - x[j]
-    val dy = y[i] - y[j]
-    val dz = z[i] - z[j]
-    val sxx = dx * dx
-    val syy = dy * dy
-    val szz = dz * dz
-    val d2 = sxx + syy + szz
-    val dist = sqrt(d2)
-    val mm = mass[i] * mass[j]
-    val pe = mm / dist
-    energyInner(i, j + 1, acc - pe)
-
-val energyOuter = (i: Int32, acc: Float64): Float64 =>
-  if i >= 5 then
-    acc
-  else
+val energy = (): Float64 =>
+  range(0, 5).reduce(0.0, (acc, i) =>
     val sx = vx[i] * vx[i]
     val sy = vy[i] * vy[i]
     val sz = vz[i] * vz[i]
     val v2 = sx + sy + sz
     val half = 0.5 * mass[i]
     val ke = half * v2
-    val acc2 = acc + ke
-    val acc3 = energyInner(i, i + 1, acc2)
-    energyOuter(i + 1, acc3)
+    return range(i + 1, 5).reduce(acc + ke, (inner, j) =>
+      val dx = x[i] - x[j]
+      val dy = y[i] - y[j]
+      val dz = z[i] - z[j]
+      val sxx = dx * dx
+      val syy = dy * dy
+      val szz = dz * dz
+      val d2 = sxx + syy + szz
+      val dist = sqrt(d2)
+      val mm = mass[i] * mass[j]
+      val pe = mm / dist
+      return inner - pe
+    )
+  )
 
 // --- N-step driver (tail-recursive -> TCO loop) ---
 val run = (step: Int32): Null =>
@@ -181,13 +167,12 @@ val run = (step: Int32): Null =>
     val ig = advance(0.01)
     run(step + 1)
 
-val p = sumMomentum(0, 0.0, 0.0, 0.0)
-set(vx, 0, -p["x"] / SOLAR_MASS)
-set(vy, 0, -p["y"] / SOLAR_MASS)
-set(vz, 0, -p["z"] / SOLAR_MASS)
+set(vx, 0, -momentum(vx) / SOLAR_MASS)
+set(vy, 0, -momentum(vy) / SOLAR_MASS)
+set(vz, 0, -momentum(vz) / SOLAR_MASS)
 
 val ig1 = run(0)
 
-val e1 = energyOuter(0, 0.0)
+val e1 = energy()
 val result = toInt32(e1 * 1000000000.0)
 print("RESULT=${toString(result)}")

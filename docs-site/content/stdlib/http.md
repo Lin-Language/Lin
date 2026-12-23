@@ -92,6 +92,8 @@ val fetchJson = (url: String): AnyVal | Error
 ```
 
 GET `url` and parse the response body as JSON.
+To load the body as a type, use `T.fromJson(fetchJson(url))` and match on `is Error`: `fromJson`
+passes a fetch `Error` on unchanged.
 `is` does not convert `1` to a float: decode with `T.fromJson(value)` when a float is expected.
 - **`url`** — the URL to fetch.
 - **Returns** the parsed JSON value, or an `Error` if the request fails (the error is passed through

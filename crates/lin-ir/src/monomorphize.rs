@@ -3232,16 +3232,18 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
             // (a user `<T>(s: Stream<T>) => …`, or a stdlib generic such as `std/stream.collect`)
             // must still be specialised normally — skipping it left the call pointing at the
             // never-emitted generic original, which silently evaluated to `null`.
-            let arg0_is_stream = args.first().map(|a| matches!(a.ty(), Type::Stream(_))).unwrap_or(false)
-                && callee_generic_slot
+            let is_stream = |a: &TypedExpr| matches!(a.ty(), Type::Stream(_));
+            let stream_source = callee_generic_slot
                     .and_then(|gs| state.generics.get(&gs))
                     .is_some_and(|g| {
                         // The SAME predicate as the IR redirect (`stream_combinator_intrinsic_name`,
                         // built from `STD_ITER_STREAM_REDIRECTS`): a std/iter export with a lazy backend.
                         g.origin.as_deref() == Some("std/iter")
                             && lin_common::inline_lowered::std_iter_stream_intrinsic(&g.name).is_some()
+                            // (`concat` is lazy when either of its two sources is a stream)
+                            && args.iter().take(if g.name == "concat" { 2 } else { 1 }).any(is_stream)
                     });
-            let generic_slot = if arg0_is_stream { None } else { callee_generic_slot };
+            let generic_slot = if stream_source { None } else { callee_generic_slot };
             if let Some(gslot) = generic_slot {
                 let g = &state.generics[&gslot];
                 if let TypedExpr::Function { params, ret_type, body, .. } = &g.func {

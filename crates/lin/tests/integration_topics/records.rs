@@ -10578,6 +10578,96 @@ print(f(q))
     );
 }
 
+const FROM_JSON_ERROR_PRELUDE: &str = r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+import { readJson } from "std/fs"
+type Config = { "host": String, "port": Int32 }
+type Loose = { "host": String | Null, "port": Int32 | Null }
+type Ports = { String: Int32 }
+type Tagged = { "type": String, "id": Int32 }
+type Note = { "type": String, "message": String }
+type MaybeConfig = Config | Null
+type NumberOrPorts = Int32 | Ports
+type Either = Config | Tagged
+type NoteOrConfig = Config | Note
+val missing = () => readJson("/nonexistent/lin-config.json")
+val message = (r: AnyVal) => if r is Error then r["message"] else "not an error"
+val cause: AnyVal = message(missing())
+"#;
+
+#[test]
+fn test_from_json_gives_a_load_error_back_unchanged() {
+    let src = [FROM_JSON_ERROR_PRELUDE, r#"val same = (r: AnyVal) => print(message(r) == cause)
+same(Config.fromJson(missing()))
+same(fromJson(Config, missing()))
+same(Loose.fromJson(missing()))
+same(Ports.fromJson(missing()))
+same(Config[].fromJson(missing()))
+same(MaybeConfig.fromJson(missing()))
+same(NumberOrPorts.fromJson(missing()))
+same(AnyVal.fromJson(missing()))
+same(Int32.fromJson(missing()))
+same(Tagged.fromJson(missing()))
+same(Either.fromJson(missing()))
+val made: Error = { "type": "error", "message": "made" }
+print(message(Config.fromJson(made)))
+"#].concat();
+    let mut want = vec!["true"; 11];
+    want.push("made");
+    assert_eq!(run(&src), want);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_from_json_reads_error_shaped_data_into_a_target_with_a_type_field() {
+    let src = [FROM_JSON_ERROR_PRELUDE, r#"val data: AnyVal = { "type": "error", "message": "boom", "id": 7 }
+val t = Tagged.fromJson(data)
+if t is Tagged then print(t["id"]) else print("lost")
+val n = NoteOrConfig.fromJson(data)
+if n is Note then print(n["message"]) else print("lost")
+val bad: AnyVal = { "host": "h" }
+print(message(Config.fromJson(bad)))
+val ok = Config.fromJson({ "host": "h", "port": 80 })
+if ok is Error then print("failed") else print(ok["port"])
+"#].concat();
+    assert_eq!(run(&src), vec!["7", "boom", "missing required field \"port\" at $", "80"]);
+}
+
+#[test]
+fn test_from_json_of_a_load_error_does_not_leak() {
+    assert_no_per_call_leak(
+        |n| [FROM_JSON_ERROR_PRELUDE, &format!(r#"import {{ range, for }} from "std/iter"
+range(0, {n}).for(i =>
+  Config.fromJson(missing())
+  Config[].fromJson(missing())
+  Ports.fromJson(missing())
+  Tagged.fromJson(missing())
+  Int32.fromJson(missing())
+)
+print("done")
+"#)].concat(),
+        "from_json_load_error",
+    );
+}
+
+#[test]
+fn test_changing_the_shape_of_a_record_held_as_anyval_names_from_json() {
+    let added = run_expect_err(r#"type P = { "a": Int32 }
+val p: P = { "a": 1 }
+val v: AnyVal = p
+v["b"] = 2
+"#);
+    assert!(added.contains("cannot add the field `b`") && added.contains("`T.fromJson(value)`"), "{added}");
+    let kind = run_expect_err(r#"type P = { "a": Int32 }
+val p: P = { "a": 1 }
+val v: AnyVal = p
+v["a"] = "one"
+"#);
+    assert!(kind.contains("record field `a`") && kind.contains("`T.fromJson(value)`"), "{kind}");
+}
+
 // A local bound to a nested record of a record parameter is the caller's record, also when the
 // caller's record has more fields than the parameter declares (#1135).
 #[test]

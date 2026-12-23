@@ -3022,3 +3022,129 @@ fn test_build_reports_only_the_binary_when_a_bounds_check_is_elided() {
     assert_eq!(build(false), format!("Built: {}\n", bin.display()));
     let _ = fs::remove_file(&bin);
 }
+
+const INLINE_ELSE_IF_PROGRAM: &str = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+
+var i = 0
+
+range(0, 3).for(c =>
+  if c == 0 then
+    print("zero")
+  else
+    if c == 1 then print("one")
+    i = i + 1
+  print("c=${c} i=${i}")
+)
+"#;
+
+#[test]
+fn test_statements_after_an_if_opening_an_inline_else_block_run() {
+    assert_eq!(run(INLINE_ELSE_IF_PROGRAM), vec!["zero", "c=0 i=0", "one", "c=1 i=1", "c=2 i=2"]);
+    let neighbours = r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+
+var n = 0
+val deep = (c: Int32) =>
+  [c].for(x =>
+    if x == 0 then
+      n = n + 1
+    else
+      // a comment between `else` and its first statement
+      if x == 1 then
+        n = n + 10
+      else
+        if x == 2 then n = n + 100
+        n = n + 1000
+      n = n + 10000
+    n = n + 100000
+  )
+
+val inThen = (c: Int32) =>
+  [c].for(x =>
+    if x > 0 then
+      if x > 1 then n = n + 1
+      n = n + 10
+    else
+      n = n + 100
+  )
+
+val inArm = (c: Int32) =>
+  [c].for(x =>
+    match x
+      is 0 => n = n + 1
+      else =>
+        if x > 5 then n = n + 10
+        n = n + 100
+  )
+
+val bound = (c: Int32): Int32[] => [c].map(x =>
+  if x == 0 then
+    return 1
+  else
+    if x == 1 then return 2
+    val y = x * 10
+    return y
+)
+
+val boxed = { "f": (c: Int32) =>
+  if c == 0 then
+    n = n + 1
+  else
+    if c == 1 then n = n + 2
+    n = n + 4
+}
+
+val listed = [(c: Int32) =>
+  if c == 0 then
+    n = n + 1
+  else
+    if c == 1 then n = n + 2
+    n = n + 4
+]
+
+val after = (run: () => Null) =>
+  n = 0
+  run()
+  print(n)
+
+[0, 1, 2, 3].for(c => after(() => deep(c)))
+[0, 1, 2].for(c => after(() => inThen(c)))
+[0, 1, 9].for(c => after(() => inArm(c)))
+[0, 1, 2].for(c => print(bound(c)))
+[0, 1, 2].for(c => after(() =>
+  val f = boxed["f"]
+  f(c)
+))
+[0, 1, 2].for(c => after(() =>
+  val f = listed[0]
+  f(c)
+))
+"#;
+    let want = [
+        "100001", "110010", "111100", "111000", // deep
+        "100", "10", "11", // inThen
+        "1", "100", "110", // inArm
+        "[1]", "[2]", "[20]", // bound
+        "1", "6", "4", // boxed
+        "1", "6", "4", // listed
+    ];
+    assert_eq!(run(neighbours), want);
+}
+
+#[test]
+fn test_fmt_keeps_an_else_block_that_starts_with_an_if() {
+    let formatted = fmt(INLINE_ELSE_IF_PROGRAM);
+    assert_eq!(formatted, INLINE_ELSE_IF_PROGRAM);
+    let chain = r#"val f = (c: Int32) =>
+  [c].for(x =>
+    if x == 0 then
+      print("a")
+    else if x == 1 then
+      print("b")
+    else
+      print("c")
+  )
+"#;
+    assert_eq!(fmt(chain), chain);
+}
