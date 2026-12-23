@@ -46,7 +46,7 @@ New integration tests go in the matching topic module `crates/lin/tests/integrat
 
 CI runs on GitHub Actions (`.github/workflows/ci.yml`): `cargo build`, `cargo test --workspace`, `lin fmt --check` over `stdlib/`/`examples/`/`benchmarks/`, and all non-network `examples/*.lin` on every push.
 
-On Linux the workspace tests and the ASan integration suite are split over several runners: `scripts/test-shard.sh` runs one shard of a test target, and a final job carries each required check name (`Test (ubuntu-22.04)`, `ASan (LinIR path, Linux)`) and fails unless every shard passed. The informational macOS leg is its own workflow (`ci-macos.yml`).
+On Linux the workspace tests and the ASan integration suite are split over several runners: `scripts/test-shard.sh` runs one shard of a test target, and a final job carries each required check name (`Test (ubuntu-22.04)`, `ASan (LinIR path, Linux)`) and fails unless every shard passed.
 
 A source formatter exists: `cargo run -p lin -- fmt <paths>` rewrites `.lin` files to canonical form in place; `lin fmt --check <paths>` verifies without writing (used by CI). It is comment-preserving and AST-faithful — it must never change program meaning, which is enforced by the corpus type-check + run-equivalence gate in the formatter tests (`crates/lin/tests/integration.rs`). See ADR-048 for comment handling.
 
