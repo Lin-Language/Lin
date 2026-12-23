@@ -1654,6 +1654,7 @@ fn resolve_singleton(
         // Re-register the sum aliases a fresh check of this module would have (PERFORMANCE.md § Nullable sum children).
         lin_check::types::Type::restore_sum_aliases(&cached.sum_aliases);
         lin_check::compat::restore_record_bounds(&cached.record_bounds);
+        lin_check::compat::restore_widened_params(&cached.any_widened);
         let sig = load_signature(&key, &m.base_dir)
             .unwrap_or_else(|| ModuleSignature::from_module(&cached));
         // Likewise the opaque-type display registry: a cached module never re-resolves its `type Name = opaque`

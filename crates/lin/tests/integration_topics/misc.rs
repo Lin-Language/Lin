@@ -582,10 +582,10 @@ fn test_ffi_end_to_end_c_library() {
     // test that scans examples/ can't race a transient file). The archive is rebuilt for the
     // CURRENT platform (a committed Linux x86-64 .a won't link on macOS), and the foreign
     // import references that freshly-built target/ archive.
-    let mathlib_a = ws.join("target/ffi_c_mathlib.a");
-    let obj = ws.join("target/ffi_c_mathlib.o");
-    let output_bin = ws.join("target/ffi_c_test");
-    let ffi_example = ws.join("target/ffi_c_smoke.lin");
+    let mathlib_a = scratch("ffi_c_mathlib.a");
+    let obj = scratch("ffi_c_mathlib.o");
+    let output_bin = scratch("ffi_c_test");
+    let ffi_example = scratch("ffi_c_smoke.lin");
 
     if !lin_bin.exists() {
         eprintln!("SKIP: lin binary not built; run `cargo build -p lin` first");
@@ -618,17 +618,17 @@ fn test_ffi_end_to_end_c_library() {
     std::fs::write(&ffi_example, concat!(
         "import { print } from \"std/io\"\n",
         "import { toString } from \"std/string\"\n",
-        "import foreign \"target/ffi_c_mathlib.a\"\n",
+        "import foreign \"{LIB}\"\n",
         "  val add: (Int32, Int32) => Int32\n",
         "  val square: (Float64) => Float64\n",
         "  val magnitude2: (Float64, Float64) => Float64\n",
         "print(\"3 + 4 = ${toString(add(3, 4))}\")\n",
         "print(\"2.5^2 = ${toString(square(2.5))}\")\n",
         "print(\"|3,4| = ${toString(magnitude2(3.0, 4.0))}\")\n",
-    )).expect("failed to write ffi smoke source");
+    ).replace("{LIB}", &format!("target/{}", mathlib_a.file_name().unwrap().to_str().unwrap()))).expect("failed to write ffi smoke source");
 
     let compile_out = Command::new(&lin_bin)
-        .args(["build", "target/ffi_c_smoke.lin", "-o", output_bin.to_str().unwrap()])
+        .args(["build", ffi_example.to_str().unwrap(), "-o", output_bin.to_str().unwrap()])
         .current_dir(&ws)
         .output()
         .expect("failed to run lin build");
@@ -702,7 +702,7 @@ fn test_vulkan_game_headless() {
         return;
     }
     let example_path = ws.join("examples/vulkan_game/main.lin");
-    let output_bin = ws.join("target").join("vulkan_game_test");
+    let output_bin = scratch("vulkan_game_test");
     let compile_out = Command::new(&lin_bin)
         .args(["build", example_path.to_str().unwrap(), "-o", output_bin.to_str().unwrap()])
         .current_dir(&ws)
@@ -713,7 +713,7 @@ fn test_vulkan_game_headless() {
         "lin build vulkan_game failed: {}",
         String::from_utf8_lossy(&compile_out.stderr)
     );
-    let screenshot = ws.join("target").join("vulkan_game_test.png");
+    let screenshot = scratch("vulkan_game_test.png");
     let _ = fs::remove_file(&screenshot);
     // Run from an unrelated directory: the shaders are found relative to the source and
     // LD_LIBRARY_PATH is cleared to prove the baked-in rpath finds the vendored libSDL3 and libvkshim.
@@ -1822,8 +1822,8 @@ print(toString(hits))
             eprintln!("skipped: leak-count runtime not built");
             return None;
         };
-        let src_path = ws.join(format!("target/lin_leak_{tag}.lin"));
-        let bin = ws.join(format!("target/lin_leak_{tag}"));
+        let src_path = scratch(&format!("lin_leak_{tag}.lin"));
+        let bin = scratch(&format!("lin_leak_{tag}"));
         fs::write(&src_path, src).unwrap();
         let compile = lin_cmd()
             .args(["build", src_path.to_str().unwrap(), "-o", bin.to_str().unwrap()])
@@ -2567,8 +2567,8 @@ fn test_source_dir_is_the_calling_files_directory_regardless_of_cwd() {
 /// Builds `source` and returns the built binary's stdout, failing if the compile exceeds `secs`.
 fn build_and_run_within(source: &str, tag: &str, secs: u64) -> (String, std::time::Duration) {
     let ws = workspace_root();
-    let src = ws.join(format!("target/lin_ct_{tag}.lin"));
-    let bin = ws.join(format!("target/lin_ct_{tag}"));
+    let src = scratch(&format!("lin_ct_{tag}.lin"));
+    let bin = scratch(&format!("lin_ct_{tag}"));
     fs::write(&src, source).unwrap();
     let start = std::time::Instant::now();
     let mut child = lin_cmd()
