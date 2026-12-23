@@ -1347,11 +1347,44 @@ fn retag_literal(expr: &TypedExpr, dynamic: bool) -> Option<TypedExpr> {
                         return None;
                     }
                     out.push(e.clone());
+                } else if matches!(e, TypedExpr::MakeObject { .. }) {
+                    out.push(retag_literal(e, false).unwrap_or_else(|| e.clone()));
+                } else if Type::sealed_fields(&t).is_some() {
+                    out.push(e.clone());
                 } else {
                     out.push(retag_literal(e, false)?);
                 }
             }
             Some(TypedExpr::MakeArray { elements: out, spreads: vec![], ty: any_arr, span: *span })
+        }
+        TypedExpr::MakeObject { fields, spreads, computed_fields, order, spread_shadows, ty: Type::Object { fields: tys, sealed: false, .. }, span }
+            if spreads.is_empty() && computed_fields.is_empty() =>
+        {
+            let mut tys = tys.clone();
+            let mut changed = false;
+            let mut out = Vec::with_capacity(fields.len());
+            for (k, v) in fields {
+                let t = v.ty();
+                // A record someone else holds is stored by pointer, as `val a: AnyVal = record` is.
+                let new = if Type::sealed_fields(&t).is_some() && !matches!(v, TypedExpr::MakeObject { .. }) {
+                    Some(TypedExpr::Coerce { expr: Box::new(v.clone()), from: t, to: any_val.clone(), span: v.span() })
+                } else {
+                    retag_literal(v, false)
+                };
+                changed |= new.is_some();
+                let new = new.unwrap_or_else(|| v.clone());
+                tys.insert(k.clone(), new.ty());
+                out.push((k.clone(), new));
+            }
+            changed.then(|| TypedExpr::MakeObject {
+                fields: out,
+                spreads: vec![],
+                computed_fields: vec![],
+                order: order.clone(),
+                spread_shadows: spread_shadows.clone(),
+                ty: Type::object(tys),
+                span: *span,
+            })
         }
         TypedExpr::Block { stmts, expr: tail, span, .. } => {
             let t = retag_literal(tail, dynamic)?;

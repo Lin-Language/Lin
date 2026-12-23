@@ -145,6 +145,11 @@ pub(crate) fn lower_call_arg_tracked(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {
+    // An object literal passed as `AnyVal` is built as any literal written where `AnyVal` is expected.
+    let retagged = param_ty
+        .filter(|p| p.is_any_val() && matches!(a, TypedExpr::MakeObject { .. }))
+        .and_then(|p| super::coerce::retag_for_slot(a, p));
+    let a = retagged.as_ref().unwrap_or(a);
     // Sealed record literal → `Named` param: construct the sealed struct directly (see helper).
     // Checked BEFORE the boxed-shell branch below, which would otherwise box the literal as AnyVal.
     if let Some(t) = try_lower_sealed_literal_into_named(a, param_ty, builder, ctx) {
