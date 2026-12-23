@@ -763,6 +763,8 @@ impl<'ctx> Codegen<'ctx> {
             Type::Float64 => 10,
             Type::Bool => 11,
             Type::Str | Type::StrLit(_) => 12,
+            Type::IntLit(_) if ty.int_lit_storage() == Some(Type::Int64) => 4,
+            Type::IntLit(_) => 3,
             Type::Null => 13,
             _ if Self::closure_sig_tagged(ty) => 14,
             Type::Function { .. } => 15,
