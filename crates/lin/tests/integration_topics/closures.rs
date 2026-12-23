@@ -6141,3 +6141,46 @@ print(toString(await(t)))
     let err = String::from_utf8_lossy(&built.stderr);
     assert!(err.contains("which every thread shares"), "{err}");
 }
+
+/// A `val`'s once-only store is not a reassignment, but any other store its initialiser makes is one:
+/// here the first read of `extra` runs inside `walk`'s map and reassigns the list being mapped.
+#[test]
+fn test_an_initialiser_that_reassigns_a_var_being_read_under_asan() {
+    let lib = r#"import { map } from "std/iter"
+var zs: Int32[] = [33, 41, 44]
+export val extra: Int32[] = if true then zs = [9, 9, 9] else []
+export val walk = (): Int32[] => zs.map(x => x + extra[0])
+"#;
+    let main = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { walk } from "./lib"
+print(toString(walk()))
+print(toString(walk()))
+"#;
+    if let Some(out) = run_asan_files(&[("main.lin", main), ("lib.lin", lib)]) {
+        assert_eq!(out, vec!["[42, 50, 53]", "[18, 18, 18]"]);
+    }
+}
+
+/// An import cycle reads a `val` of the module that is still being initialised from, through the
+/// once-guard: the value read is always the stored one.
+#[test]
+fn test_vals_read_across_an_import_cycle_during_initialisation_under_asan() {
+    let a = r#"import { map } from "std/iter"
+import { fromB } from "./libb"
+export val inA: Int32[] = [1, 2, 3]
+export val useB = (): Int32[] => inA.map((x: Int32): Int32 => x + fromB[0])
+export val backA = (): Int32 => inA[0]
+"#;
+    let b = r#"import { backA } from "./main_a"
+export val fromB: Int32[] = [backA() + 10]
+"#;
+    let main = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { useB } from "./main_a"
+print(toString(useB()))
+"#;
+    if let Some(out) = run_asan_files(&[("main.lin", main), ("main_a.lin", a), ("libb.lin", b)]) {
+        assert_eq!(out, vec!["[12, 13, 14]"]);
+    }
+}

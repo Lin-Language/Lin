@@ -210,7 +210,7 @@ pub struct LinMap {
     pub shape: std::sync::atomic::AtomicPtr<lin_common::shape::Shape>,
 }
 
-/// A copy of parsed data, which a write faults on.
+/// A read-only copy, which a write faults on.
 pub(crate) const MAP_READ_ONLY: u32 = 1;
 /// Parsed data read as a union value: each such value is a copy of the map and may not be written.
 pub(crate) const MAP_UNION_COPIES: u32 = 2;
@@ -2158,19 +2158,34 @@ pub unsafe extern "C" fn lin_map_raw_key_at(map: *const LinMap, i: i64) -> *mut 
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_raw_value_at(map: *const LinMap, i: i64) -> *mut u8 {
+    let v = raw_value(map, i);
+    crate::tagged::alloc_tagged(v.tag, v.payload)
+}
+
+/// [`lin_map_raw_value_at`] without the box: the tag and payload, returned in registers, with a
+/// reference of their own. Release them with `lin_tagged_drop_value`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_raw_value_words(map: *const LinMap, i: i64) -> crate::tagged::TaggedWords {
+    let v = raw_value(map, i);
+    crate::tagged::TaggedWords { tag: v.tag as u64, payload: v.payload }
+}
+
+/// The `i`th value in iteration order, with a reference for the caller.
+#[inline]
+unsafe fn raw_value(map: *const LinMap, i: i64) -> crate::tagged::TaggedVal {
+    let null = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
     if map.is_null() || i < 0 || i >= (*map).len as i64 || (*map).order.is_null() {
-        return crate::tagged::alloc_tagged(crate::tagged::TAG_NULL, 0);
+        return null;
     }
     let key = *(*map).order.add(i as usize);
-    let v = if (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE {
-        let p = lin_map_get_int(map, key as i64);
-        if p.is_null() { crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 } } else { *p }
+    let p = if (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE {
+        lin_map_get_int(map, key as i64)
     } else {
-        let p = lin_map_get(map, key as *const LinString);
-        if p.is_null() { crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 } } else { *p }
+        lin_map_get(map, key as *const LinString)
     };
+    let v = if p.is_null() { null } else { *p };
     crate::tagged::retain_tagged_payload_pub(&v);
-    crate::tagged::alloc_tagged(v.tag, v.payload)
+    v
 }
 
 /// The `i`th key in iteration order, unboxed: the walk behind `entries(([k, v]) => ...)` when the key

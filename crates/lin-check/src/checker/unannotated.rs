@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use lin_common::{Diagnostic, Span};
-use lin_parse::ast::{BinOp, Expr, Pattern};
+use lin_parse::ast::{BinOp, Expr, Module, Pattern};
 
 use super::thread_globals::{for_each_child, strip_coerce};
 use super::{collect_type_var_ids, Checker};
@@ -14,20 +14,128 @@ use crate::typed_ir::*;
 use crate::types::Type;
 use crate::widen::widen_numeric;
 
+/// The most passes over a module. A parameter typed only once another body has its types costs a
+/// pass each.
+const MAX_PASSES: usize = 8;
+
+/// What an earlier pass learned about a parameter.
+#[derive(Clone)]
+pub(crate) struct Seed {
+    ty: Type,
+    first_use: Option<Span>,
+}
+
 impl Checker {
+    /// Check `module`. A function body is checked before the uses that type its unannotated
+    /// parameters, so when that leaves errors the module is checked again from the start with the
+    /// types the uses gave, and each body is checked as if they were written.
+    pub fn check_module(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
+        let unchecked = self.clone();
+        let registries = crate::compat::ParamRegistries::current();
+        let mut result = self.check_module_pass(module);
+        for pass in 1..MAX_PASSES {
+            if result.is_ok() {
+                break;
+            }
+            // A recursive call may have typed a parameter as dynamic before any other use.
+            let typed_by_recursion = pass == 1 && self.has_dynamic_declared_param();
+            let mut seeds = self.param_seeds.clone();
+            let known = seeds.len();
+            for (span, seed) in self.solved_params() {
+                seeds.entry(span).or_insert(seed);
+            }
+            if seeds.len() == known && !typed_by_recursion {
+                break;
+            }
+            *self = unchecked.clone();
+            self.param_seeds = seeds;
+            self.rechecking = true;
+            registries.restore();
+            result = self.check_module_pass(module);
+        }
+        result
+    }
+
+    fn has_dynamic_declared_param(&self) -> bool {
+        self.declared_inferred_params
+            .iter()
+            .any(|id| self.solved_type_vars.get(id).is_some_and(Type::is_any_val))
+    }
+
+    /// Whether `ty` is what a recursive call passes for the function's own parameter `id` while
+    /// that has no type: dynamic for want of one, so it says nothing. The first pass still takes
+    /// it, which leaves a program that checks as it was.
+    pub(crate) fn is_own_dynamic_argument(&self, id: u32, ty: &Type) -> bool {
+        self.rechecking
+            && ty.is_any_val()
+            && self
+                .current_function
+                .as_ref()
+                .and_then(|name| self.env.lookup(name))
+                .and_then(|info| info.def_span)
+                .and_then(|span| self.inferred_of_function.get(&span))
+                .is_some_and(|params| params.iter().any(|(_, own)| *own == id))
+    }
+
+    /// The declared functions' parameters that a use gave a type with nothing left to solve.
+    fn solved_params(&self) -> Vec<(Span, Seed)> {
+        self.declared_inferred_params
+            .iter()
+            .filter_map(|id| {
+                let ty = self.resolve_inferred_params(Type::TypeVar(*id));
+                let first_use = self.inferred_first_use.get(id).copied();
+                (!ty.contains_type_var()).then(|| (self.inferred_params[id].1, Seed { ty, first_use }))
+            })
+            .collect()
+    }
+
+    /// Passing a function by name to a function-typed parameter is a use of it: its parameters
+    /// without a type take the expected ones.
+    pub(super) fn solve_passed_functions(&mut self, args: &[Expr], typed_args: &mut [TypedExpr], params: &[Type]) {
+        if self.inferred_params.is_empty() {
+            return;
+        }
+        for ((arg, typed), param) in args.iter().zip(typed_args).zip(params) {
+            let Type::Function { params: expected, .. } = param else { continue };
+            for (i, id) in self.inferred_params_of(arg) {
+                let Some(expected) = expected.get(i).filter(|t| !t.contains_type_var()) else { continue };
+                if self.solved_type_vars.contains_key(&id) {
+                    continue;
+                }
+                self.record_solved(id, expected.clone());
+                if self.solved_type_vars.contains_key(&id) {
+                    self.inferred_first_use.insert(id, arg.span());
+                }
+            }
+            if let TypedExpr::LocalGet { ty, .. } = typed {
+                *ty = self.resolve_inferred_params(ty.clone());
+            }
+        }
+    }
+
     pub(crate) fn inferred_param_type(&mut self, pattern: &Pattern) -> Type {
         let Pattern::Ident(name, span) = pattern else { return self.env.fresh_type_var() };
         // A forward declaration and the body it declares share the variable.
-        if let Some(id) = self.inferred_by_span.get(span) {
-            return self.resolve_inferred_params(Type::TypeVar(*id));
+        if let Some(&id) = self.inferred_by_span.get(span) {
+            self.apply_seed(id, span);
+            return self.resolve_inferred_params(Type::TypeVar(id));
         }
         let ty = self.env.fresh_type_var();
-        if let Type::TypeVar(id) = &ty {
-            self.inferred_params.insert(*id, (name.clone(), *span));
-            self.inferred_by_span.insert(*span, *id);
-            crate::compat::name_dynamic_type_var(*id);
+        if let Type::TypeVar(id) = ty {
+            self.inferred_params.insert(id, (name.clone(), *span));
+            self.inferred_by_span.insert(*span, id);
+            crate::compat::name_dynamic_type_var(id);
+            self.apply_seed(id, span);
         }
         ty
+    }
+
+    fn apply_seed(&mut self, id: u32, span: &Span) {
+        let Some(seed) = self.param_seeds.get(span).cloned() else { return };
+        self.record_solved(id, seed.ty);
+        if let Some(first_use) = seed.first_use {
+            self.inferred_first_use.insert(id, first_use);
+        }
     }
 
     pub(crate) fn note_inferred_slot(&mut self, slot: usize, name_span: Option<Span>) {
@@ -111,17 +219,8 @@ impl Checker {
     /// The `(position, variable)` of each inferred parameter of the function `expr` names.
     fn inferred_params_of(&self, expr: &Expr) -> Vec<(usize, u32)> {
         let Expr::Ident(name, _) = expr else { return Vec::new() };
-        let Some(Type::Function { params, .. }) = self.env.lookup(name).map(|info| &info.ty) else {
-            return Vec::new();
-        };
-        params
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| match p {
-                Type::TypeVar(id) if self.inferred_params.contains_key(id) => Some((i, *id)),
-                _ => None,
-            })
-            .collect()
+        let def_span = self.env.lookup(name).and_then(|info| info.def_span);
+        def_span.and_then(|span| self.inferred_of_function.get(&span)).cloned().unwrap_or_default()
     }
 
     fn explain_inferred_mismatch(&mut self, callee: &[(usize, u32)], args: &[Expr], error: Diagnostic) -> Diagnostic {

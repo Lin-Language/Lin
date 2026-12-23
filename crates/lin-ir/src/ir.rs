@@ -266,6 +266,11 @@ pub enum Intrinsic {
     /// A new box owning a reference to the sum node argument (null for a null node), so that a tuple
     /// slot holds the value itself and not a copy of it.
     BoxSum,
+    /// The `AnyVal` argument as the tuple `target`: itself where it was declared as exactly that
+    /// type, otherwise a copy. Returns an owned reference.
+    ConvertTuple {
+        target: Box<Type>,
+    },
     /// The list argument, or a read-only copy of it when it was declared with wider elements than
     /// `target` allows. Returns an owned reference.
     Narrow {
@@ -971,6 +976,8 @@ pub struct LinModule {
     pub default_descriptors: HashMap<FuncId, DefaultDescriptor>,
     /// An imported module: other modules call its functions.
     pub imported: bool,
+    /// Per once-guarded initialiser function, the slots its `val` or `var` definition binds.
+    pub initialises: HashMap<FuncId, Vec<usize>>,
     /// The whole-program effect facts (`box_shell::whole_program_alias_facts`) `rc_insert::run` was given for a closed
     /// world, kept so the passes after it (`rc_elide`, the exact verifier) judge a call's heap effects the same way.
     pub heap_facts: Option<std::sync::Arc<HashMap<String, bool>>>,
@@ -980,11 +987,9 @@ pub struct LinModule {
 }
 
 impl LinModule {
-    /// Functions with callers no `Call` instruction of this module shows: those a function value is made of (a
-    /// closure, a named closure, a default-argument descriptor, an under-applied call), and in an imported
-    /// module every named function, which any module may call. A pass that concludes something from the calls
-    /// it can see must not conclude it of these.
-    pub(crate) fn callers_unseen(&self) -> std::collections::HashSet<FuncId> {
+    /// The functions this module makes a function value of: a closure, a named closure, a default-argument
+    /// descriptor, an under-applied call.
+    pub(crate) fn function_values(&self) -> std::collections::HashSet<FuncId> {
         let mut out = self.partially_applied();
         let mut named: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for instr in self.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions) {
@@ -1002,7 +1007,18 @@ impl LinModule {
             out.insert(*id);
             out.extend(desc.entries.iter().copied());
         }
-        out.extend(self.functions.iter().filter(|f| f.name.as_deref().is_some_and(|n| self.imported || named.contains(n))).map(|f| f.id));
+        out.extend(self.functions.iter().filter(|f| f.name.as_deref().is_some_and(|n| named.contains(n))).map(|f| f.id));
+        out
+    }
+
+    /// Functions with callers no `Call` instruction of this module shows: [`Self::function_values`], and in an
+    /// imported module every named function, which any module may call. A pass that concludes something from the
+    /// calls it can see must not conclude it of these.
+    pub(crate) fn callers_unseen(&self) -> std::collections::HashSet<FuncId> {
+        let mut out = self.function_values();
+        if self.imported {
+            out.extend(self.functions.iter().filter(|f| f.name.is_some()).map(|f| f.id));
+        }
         out
     }
 

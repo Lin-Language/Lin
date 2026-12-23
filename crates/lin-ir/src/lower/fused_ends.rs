@@ -48,6 +48,7 @@ fn fold_by_reduce(
     if stages.is_empty() || !splices_every_flatmap(&stages) || float_fold_would_stall(result_type, &stages) {
         return None;
     }
+    mark_map_walk_chain(list, Vec::new(), builder, ctx);
     let span = list.span();
     let param = |ty: &Type, ctx: &mut LowerCtx| TypedParam {
         slot: ctx.fresh_slot(),

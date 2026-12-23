@@ -2880,11 +2880,11 @@ match d
         )
     };
     let pushed = run_expecting_fault(&program("    val items = d[\"l\"]\n    push(items, { \"b\": 2 })\n"));
-    assert!(pushed.contains("copy of parsed data"), "{pushed}");
+    assert!(pushed.contains("cannot write to this copy"), "{pushed}");
     let in_a_function = run_expecting_fault(
         &program("    add(d[\"l\"][0])\n").replace("type R =", "val add = (m: M) =>\n  m[\"zz\"] = 1\ntype R ="),
     );
-    assert!(in_a_function.contains("copy of parsed data"), "{in_a_function}");
+    assert!(in_a_function.contains("cannot write to this copy"), "{in_a_function}");
     let set = run_expecting_fault(&program("    d[\"l\"][0][\"b\"] = 2\n"));
     assert!(set.contains("cannot add the field"), "{set}");
 }
@@ -2971,7 +2971,7 @@ fn test_write_to_a_copy_of_a_parsed_object_is_caught_at_an_async_boundary() {
     let json = scratch("copy_write_async.json");
     let out = run_rc_strict(&writes_to_a_copy(&json.display().to_string(), 5));
     assert_eq!(out.len(), 6, "{out:?}");
-    assert!(out[..5].iter().all(|l| l.contains(r#""type": "error""#) && l.contains("copy of parsed data")), "{out:?}");
+    assert!(out[..5].iter().all(|l| l.contains(r#""type": "error""#) && l.contains("cannot write to this copy")), "{out:?}");
     assert_eq!(out[5], "done");
 }
 

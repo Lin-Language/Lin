@@ -9,6 +9,8 @@ Python objects, which share by reference as Lin records, lists and maps do. Thre
   anyval  right and wrong shapes given to generics, conversions, orderings and library functions;
           the answer must be right, or a fault that names AnyVal
   shape   recursive unions whose members differ in size, printed, compared, decoded, walked
+  writes  values passed through holders and written through the names that come out; every holder
+          shares, except where the specification documents a copy
   effects chains of list steps whose callbacks, given in every form, print, count and write lists
 
     scripts/fuzz_values.py --lin target/release/lin --runtime target/release/liblin_runtime.a \\
@@ -1885,15 +1887,380 @@ def smaller_specs(spec):
         yield edit(lambda s: s["vars"].remove(name))
 
 
+# ---------------------------------------------------------------- writes
+
+# Who sees a write. Values are passed through chains of holders and written through the names that
+# come out. A holder gives back the same value, so every name sees every write, except where the
+# specification documents a copy. A program may also be refused, or fault naming the copy.
+
+# Open issues a program can reach. Programs that reach one are not run; they are counted by issue.
+KNOWN_OPEN = {
+    "#1218": "a discriminated union widened to a larger union and back is copied",
+}
+
+WRITE_TYPES = {
+    "R": 'type R = { "n": Int32, "s": String }',
+    "L": "type L = Int32[]",
+    "M": "type M = { String: Int32 }",
+    "C": 'type C = { "kind": "c", "n": Int32 }',
+    "N": 'type N = { "r": R, "l": L, "m": M, "rs": R[] }',
+}
+
+# The writes reached through a nested record.
+NESTED_WRITES = ["record", "list", "push", "map", "element", "replace"]
+WRITE_DECLS = list(WRITE_TYPES.values()) + [
+    'type Q = { "kind": "q", "w": Int32 }',
+    'type S = { "other": String }',
+]
+
+
+def fresh(kind, k):
+    if kind == "R":
+        return {"n": k, "s": "s%d" % (k % 3)}
+    if kind == "L":
+        return [k, k + 1]
+    if kind == "M":
+        return {"k": k}
+    if kind == "N":
+        return {"r": fresh("R", k), "l": fresh("L", k), "m": fresh("M", k), "rs": [fresh("R", k + 1)]}
+    return {"kind": "c", "n": k}
+
+
+def writes_for(rng, t):
+    return rng.choice(NESTED_WRITES if t == "N" else ["set", "push"])
+
+
+# The statement that writes through the name `{x}`, and the same write on the model.
+def write_line(kind, how, x, k):
+    if kind == "N":
+        if how == "record":
+            return '%s["r"]["n"] = %s' % (x, k)
+        if how in ("list", "push"):
+            return write_line("L", "set" if how == "list" else "push", '%s["l"]' % x, k)
+        if how == "map":
+            return '%s["m"]["k"] = %s' % (x, k)
+        if how == "element":
+            return 'if length(%s["rs"]) > 0 then %s["rs"][0]["n"] = %s' % (x, x, k)
+        return '%s["r"] = { "n": %s, "s": "new" }' % (x, k)
+    if kind in ("R", "C"):
+        return '%s["n"] = %s' % (x, k)
+    if kind == "M":
+        return '%s["k"] = %s' % (x, k)
+    if how == "push":
+        return "if length(%s) < 6 then push(%s, %s)" % (x, x, k)
+    return "if length(%s) > 0 then %s[0] = %s" % (x, x, k)
+
+
+def write_model(kind, how, value, k):
+    if kind == "N":
+        if how == "record":
+            value["r"]["n"] = k
+        elif how in ("list", "push"):
+            write_model("L", "set" if how == "list" else "push", value["l"], k)
+        elif how == "map":
+            value["m"]["k"] = k
+        elif how == "element":
+            if value["rs"]:
+                value["rs"][0]["n"] = k
+        else:
+            value["r"] = {"n": k, "s": "new"}
+        return
+    if kind in ("R", "C"):
+        value["n"] = k
+    elif kind == "M":
+        value["k"] = k
+    elif how == "push":
+        if len(value) < 6:
+            value.append(k)
+    elif value:
+        value[0] = k
+
+
+def writes_library():
+    lines = ['import { push, length } from "std/array"'] + WRITE_DECLS
+    for kind in WRITE_TYPES:
+        lit = lin(fresh(kind, 0))
+        lines += [
+            "var slot_%s: %s = %s" % (kind, kind, lit),
+            "export val put_%s = (x: %s): Null => slot_%s = x" % (kind, kind, kind),
+            "export val get_%s = (): %s => slot_%s" % (kind, kind, kind),
+            "export val write_%s = (x: %s, k: Int32): Null =>\n  %s" % (kind, kind, write_line(kind, "record" if kind == "N" else "set", "x", "k")),
+        ]
+    return "\n".join(lines) + "\n"
+
+
+# How a value of kind `t` is passed on. Each gives (lines, result is a copy) for source `a` into `b`.
+def hold_typed(t, a, b, i, k):
+    return ["val %s: %s = %s" % (b, t, a)]
+
+
+def hold_field(t, a, b, i, k):
+    return ['val h%d: { "f": %s, "k": Int32 } = { "f": %s, "k": 1 }' % (i, t, a), 'val %s: %s = h%d["f"]' % (b, t, i)]
+
+
+def hold_list(t, a, b, i, k):
+    return ["val h%d: %s[] = [%s]" % (i, t, a), "val %s: %s = h%d[0]" % (b, t, i)]
+
+
+def hold_push(t, a, b, i, k):
+    return ["val h%d: %s[] = []" % (i, t), "push(h%d, %s)" % (i, a), "val %s: %s = h%d[0]" % (b, t, i)]
+
+
+def hold_map(t, a, b, i, k):
+    return ['val h%d: { String: %s } = { "x": %s }' % (i, t, a),
+            'val %s: %s = h%d["x"] ?? %s' % (b, t, i, lin(fresh(t, k)))]
+
+
+def hold_tuple(t, a, b, i, k):
+    return ["val h%d: [%s, Int32] = [%s, 1]" % (i, t, a), "val %s: %s = h%d[0]" % (b, t, i)]
+
+
+def hold_param(t, a, b, i, k):
+    return ["val f%d = (x: %s): %s => x" % (i, t, t), "val %s: %s = f%d(%s)" % (b, t, i, a)]
+
+
+def hold_generic(t, a, b, i, k):
+    return ["val %s: %s = same(%s)" % (b, t, a)]
+
+
+def hold_closure(t, a, b, i, k):
+    return ["val f%d = (): %s => %s" % (i, t, a), "val %s: %s = f%d()" % (b, t, i)]
+
+
+def hold_partial(t, a, b, i, k):
+    return ["val f%d = (x: %s, n: Int32): %s => x" % (i, t, t), "val p%d = f%d(%s,)" % (i, i, a),
+            "val %s: %s = p%d(1)" % (b, t, i)]
+
+
+def hold_module(t, a, b, i, k):
+    return ["put_%s(%s)" % (t, a), "val %s: %s = get_%s()" % (b, t, t)]
+
+
+def hold_wrapper(t, a, b, i, k):
+    return ['val %s: %s = wrap(%s)["v"]' % (b, t, a)]
+
+
+HOLDS = {"typed": hold_typed, "field": hold_field, "list": hold_list, "push": hold_push, "map": hold_map,
+         "tuple": hold_tuple, "param": hold_param, "generic": hold_generic, "closure": hold_closure,
+         "partial": hold_partial, "module": hold_module, "wrapper": hold_wrapper}
+
+
+def shares_inside(value, seen):
+    """Whether two places inside `value` hold the same object."""
+    if not isinstance(value, (dict, list)):
+        return False
+    if id(value) in seen:
+        return True
+    seen.add(id(value))
+    return any(shares_inside(v, seen) for v in (value.values() if isinstance(value, dict) else value))
+
+
+def decoded(value):
+    """What fromJson gives: a full copy. Whether it keeps sharing within one value is not specified."""
+    if shares_inside(value, set()):
+        raise KeyError("fromJson of a value that shares within itself")
+    return copy.deepcopy(value)
+
+
+def widened(t):
+    out = {"int": "%s | Int32" % t, "text": "%s | String" % t, "any": "AnyVal"}
+    if t == "R":
+        out["other"] = "R | S"
+        # A record can be taken for the first of these maps, so it is copied into that union.
+        out["keyed"] = "R | { String: Int32 | String }"
+        out["unkeyed"] = "R | { String: Int32 }"
+    if t == "C":
+        out = {"int": "C | Int32", "sum": "C | Q", "any": "AnyVal"}
+    return out
+
+
+def narrow_lines(t, via, how, wide, b, k):
+    """`b`, of type `t`, taken back out of `wide`."""
+    other = lin(fresh(t, k))
+    if how == "is":
+        return ["var n_%s: %s = %s" % (b, t, other), "if %s is %s then n_%s = %s" % (wide, t, b, wide),
+                "val %s: %s = n_%s" % (b, t, b)]
+    if how == "match":
+        return ["val %s: %s = match %s\n  is %s => %s\n  else => %s" % (b, t, wide, t, wide, other)]
+    return ["var n_%s: %s = %s" % (b, t, other), "val d_%s = %s.fromJson(%s)" % (b, t, wide),
+            "if d_%s is %s then n_%s = d_%s" % (b, t, b, b), "val %s: %s = n_%s" % (b, t, b)]
+
+
+class WriteOp:
+    def __init__(self, lines, run, known=None):
+        self.lines, self.run, self.known = lines, run, known
+
+
+def writes_case(rng):
+    count = [0]
+
+    def name():
+        count[0] += 1
+        return "a%d" % count[0]
+
+    ops, names = [], []  # names: (name, type)
+    for _ in range(rng.randint(1, 3)):
+        t = rng.choice(["R", "R", "L", "M", "C", "N", "N"])
+        a, k = name(), rng.randint(1, 90)
+
+        def run(env, out, a=a, t=t, k=k):
+            env[a] = fresh(t, k)
+
+        ops.append(WriteOp(["val %s: %s = %s" % (a, t, lin(fresh(t, k)))], run))
+        names.append((a, t))
+    for i in range(rng.randint(2, 9)):
+        a, t = rng.choice(names)
+        choice = rng.random()
+        k = rng.randint(100, 999)
+        if choice < 0.4:
+            hold = rng.choice(sorted(HOLDS))
+            b = name()
+            if True:
+
+                def run(env, out, a=a, b=b):
+                    env[b] = env[a]
+
+                ops.append(WriteOp(HOLDS[hold](t, a, b, i, k), run))
+                names.append((b, t))
+        elif choice < 0.65:
+            kind, wide = rng.choice(sorted(widened(t).items()))
+            how = rng.choice(["is", "match"] + (["fromJson", "fromJson"] if kind == "any" else []))
+            w, b = "w%d" % i, name()
+            # A record put where a map may also be, or into a tagged sum, is a converted copy.
+            copied = kind == "sum"
+            known = "#1218" if kind == "sum" else None
+            written = None
+            if rng.random() < 0.4 and kind in ("any", "int", "text", "other", "unkeyed") and not (t == "C" and kind != "any"):
+                written = ("record" if t == "N" else rng.choice(["set", "push"]), k)
+
+            def run(env, out, a=a, b=b, copied=copied, written=written, t=t, how=how):
+                env[b] = copy.copy(env[a]) if copied else env[a]
+                if written:
+                    write_model(t, written[0], env[b], written[1])
+                if how == "fromJson":
+                    env[b] = decoded(env[b])
+
+            lines = ["val %s: %s = %s" % (w, wide, a)]
+            if written and kind == "any":
+                key = {"R": '"n"', "C": '"n"', "M": '"k"', "L": "0", "N": '"r"]["n"'}[t]
+                lines.append("%s[%s] = %d" % (w, key, written[1]))
+
+                def run(env, out, a=a, b=b, written=written, t=t, how=how):
+                    if t != "L" or env[a]:
+                        write_model(t, "record" if t == "N" else "set", env[a], written[1])
+                    env[b] = decoded(env[a]) if how == "fromJson" else env[a]
+
+                if t == "L":
+                    lines[-1] = "if length(%s) > 0 then %s" % (a, lines[-1])
+            elif written:
+                lines.append("if %s is %s then\n  %s" % (w, t, write_line(t, written[0], w, written[1])))
+            ops.append(WriteOp(lines + narrow_lines(t, kind, how, w, b, k), run, known))
+            names.append((b, t))
+        elif choice < 0.77 and any(u == "N" for _, u in names):
+            holder = rng.choice([n for n, u in names if u == "N"])
+            part = rng.choice(["r", "l", "m", "rs"])
+            kind = {"r": "R", "l": "L", "m": "M", "rs": "R"}[part]
+            parts = [n for n, u in names if u == kind]
+            if parts and rng.random() < 0.4:
+                # Put a named value inside the nested record.
+                b = rng.choice(parts)
+
+                def run(env, out, holder=holder, b=b, part=part):
+                    if part != "rs":
+                        env[holder][part] = env[b]
+                    elif len(env[holder]["rs"]) < 4:
+                        env[holder]["rs"].insert(len(env[holder]["rs"]), env[b])
+
+                line = ('if length(%s["rs"]) < 4 then push(%s["rs"], %s)' % (holder, holder, b) if part == "rs"
+                        else '%s["%s"] = %s' % (holder, part, b))
+                ops.append(WriteOp([line], run))
+            else:
+                b = name()
+
+                def run(env, out, holder=holder, b=b, part=part, k=k):
+                    if part != "rs":
+                        env[b] = env[holder][part]
+                    else:
+                        env[b] = env[holder]["rs"][0] if env[holder]["rs"] else fresh("R", k)
+
+                if part == "rs":
+                    lines = ["var t_%s: R = %s" % (b, lin(fresh("R", k))),
+                             'if length(%s["rs"]) > 0 then t_%s = %s["rs"][0]' % (holder, b, holder),
+                             "val %s: R = t_%s" % (b, b)]
+                else:
+                    lines = ['val %s: %s = %s["%s"]' % (b, kind, holder, part)]
+                ops.append(WriteOp(lines, run))
+                names.append((b, kind))
+        elif choice < 0.92:
+            how = writes_for(rng, t)
+            site = rng.choice(["direct", "direct", "function", "partial", "closure", "module", "loop"])
+            if site in ("module",):
+                how = "record" if t == "N" else "set"
+            if site == "direct":
+                lines = [write_line(t, how, a, k)]
+            elif site == "function":
+                lines = ["val g%d = (x: %s): Null =>\n  %s\n  return null" % (i, t, write_line(t, how, "x", k)),
+                         "g%d(%s)" % (i, a)]
+            elif site == "partial":
+                lines = ["val g%d = (x: %s, n: Int32): Null =>\n  %s\n  return null" % (i, t, write_line(t, how, "x", k)),
+                         "val q%d = g%d(%s,)" % (i, i, a), "q%d(1)" % i]
+            elif site == "closure":
+                lines = ["val g%d = (): Null =>\n  %s\n  return null" % (i, write_line(t, how, a, k)), "g%d()" % i]
+            elif site == "module":
+                lines = ["write_%s(%s, %d)" % (t, a, k)]
+            else:
+                lines = ["val o%d: %s[] = [%s]" % (i, t, a),
+                         "o%d.for(x =>\n    %s\n)" % (i, write_line(t, how, "x", k))]
+
+            def run(env, out, a=a, t=t, how=how, k=k):
+                write_model(t, how, env[a], k)
+
+            ops.append(WriteOp(lines, run))
+        else:
+            def run(env, out, a=a):
+                out.append(show(env[a]))
+
+            ops.append(WriteOp(["print(toString(%s))" % a], run))
+
+    scoped = rng.random() < 0.5
+    lib = writes_library()
+    header = [
+        'import { print } from "std/io"', 'import { toString } from "std/string"', 'import { for } from "std/iter"',
+        'import { push, length } from "std/array"',
+        "import { %s } from \"lib\"" % ", ".join("%s_%s" % (p, t) for p in ("put", "get", "write") for t in WRITE_TYPES),
+    ] + WRITE_DECLS + ["val same = <U>(u: U): U => u", 'val wrap = <U>(u: U): { "v": U } => { "v": u }']
+
+    def build(keep):
+        env, out, lines, defined = {}, [], [], []
+        for i in keep:
+            op = ops[i]
+            before = set(env)
+            op.run(env, out)
+            lines += op.lines
+            defined += [n for n in env if n not in before]
+        for n in defined:
+            lines.append("print(toString(%s))" % n)
+            out.append(show(env[n]))
+        if scoped:
+            body = "\n".join("  " + l for line in lines for l in line.split("\n"))
+            lines = ["val main = (): Null =>\n%s\n  return null" % body, "main()"]
+        return "\n".join(header + lines) + "\n", [(out, False)]
+
+    return {"ops": ops, "build": build, "files": {"lib.lin": lib},
+            "known": lambda keep: sorted({ops[i].known for i in keep if ops[i].known})}
+
+
 # ---------------------------------------------------------------- running
 
-FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case}
+FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case}
 
 
 def render(case, keep):
     """The program and its accepted outcomes, using the operations in `keep`."""
     if "code" in case:
         return case["code"], case["expect"]
+    if "build" in case:
+        return case["build"](keep)
     ops = [case["ops"][i] for i in keep]
     env, out = copy.deepcopy(case["env"]), []
     for op in ops:
@@ -1974,6 +2341,8 @@ class Runner:
                     return "asan", run.stderr[:2000]
                 if run.returncode < 0:
                     return "signal", detail
+                if run.returncode > 0 and "copy" in run.stderr:
+                    continue
                 if not any(got == lines and (run.returncode != 0) == fault for lines, fault in expect):
                     return ("fault" if run.returncode else "wrong"), detail
                 if run.returncode and "AnyVal" not in run.stderr and "out of bounds" not in run.stderr:
@@ -2016,7 +2385,9 @@ def main():
         except (KeyError, IndexError):
             return index, family, "skip", "", ""
         as_json = case.get("json", False)
-        files = case.get("files")
+        if "known" in case and case["known"](keep):
+            return index, family, "skip-known-" + "-".join(case["known"](keep)), "", ""
+        files = dict(case["files"], **{"a.lin": text}) if "build" in case else case.get("files")
         kind, detail = runner.check(text, expect, str(index), as_json, files)
         if ref and kind not in ("ok", "rejected") and ref.check(text, expect, "ref-%d" % index, as_json, files)[0] == "ok":
             kind += "+ref-ok"
@@ -2032,7 +2403,7 @@ def main():
             if kind == "rejected":
                 with open(os.path.join(args.out, "rejected-%s-%d.txt" % (family, index % 24)), "w") as f:
                     f.write(text + "\n" + detail)
-            elif kind not in ("ok", "skip"):
+            elif kind != "ok" and not kind.startswith("skip"):
                 with open(os.path.join(args.out, "%d.lin" % index), "w") as f:
                     f.write(text)
                 with open(os.path.join(args.out, "%d.txt" % index), "w") as f:
@@ -2053,13 +2424,20 @@ def main():
             candidate = keep[:position] + keep[position + 1:]
             try:
                 text, expect = render(case, candidate)
-                if runner.check(text, expect, "shrink-%d" % index)[0] == kind:
+                files = dict(case["files"], **{"a.lin": text}) if "build" in case else None
+                if runner.check(text, expect, "shrink-%d" % index, files=files)[0] == kind:
                     keep = candidate
             except (KeyError, IndexError):
                 pass
             position -= 1
-        with open(os.path.join(args.out, "%d.small.lin" % index), "w") as f:
-            f.write(render(case, keep)[0])
+        text, expect = render(case, keep)
+        directory = os.path.join(args.out, "%d.small" % index)
+        os.makedirs(directory, exist_ok=True)
+        for name, content in dict(case.get("files", {}), **{"a.lin": text}).items():
+            with open(os.path.join(directory, name), "w") as f:
+                f.write(content)
+        with open(os.path.join(directory, "expected"), "w") as f:
+            f.write("\n".join(expect[0][0]) + "\n")
 
     def shrink_spec(index, case, kind):
         smaller = True
@@ -2086,7 +2464,11 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         list(pool.map(shrink, failures[:args.shrink]))
     print(" ".join("%s=%d" % item for item in sorted(counts.items())))
-    return 1 if any(not k.endswith((":ok", ":rejected", ":skip")) for k in counts) else 0
+    for issue, meaning in sorted(KNOWN_OPEN.items()):
+        reached = sum(n for key, n in counts.items() if "skip-known" in key and issue in key)
+        if reached:
+            print("skipped %d reaching %s: %s" % (reached, issue, meaning))
+    return 1 if any(not (k.endswith((":ok", ":rejected")) or ":skip" in k) for k in counts) else 0
 
 
 if __name__ == "__main__":

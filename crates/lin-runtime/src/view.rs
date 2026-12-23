@@ -4,7 +4,7 @@
 //! record where the type says `{ String: V }`, and a number list another thread can read stays
 //! tagged where the type says it is packed. Where such a value leaves the narrowed name as a typed
 //! value, `lin_view_as` gives it the type's storage: the value itself if it already has it, else a
-//! copy. A copy of parsed data is read-only, so a write to it cannot be lost unnoticed.
+//! copy. Such a copy is read-only, so a write to it cannot be lost unnoticed.
 
 use crate::array::{
     lin_array_alloc, lin_array_get_tagged, lin_push_dyn, LinArray, SEALED_ARRAY_TAG, SEALED_PTR_ARRAY_TAG,
@@ -282,10 +282,16 @@ fn view_entry(value: *const TaggedVal, layout: *const Layout, depth: u32) -> Opt
                 view_entry(value, member.layout, depth + 1)
             }
             RECORD if is_object => {
-                if held.tag == TAG_RECORD
-                    && record_within(*((held.payload as *const u8).add(16) as *const *const u8), (*layout).a, 0)
-                {
-                    return None;
+                if held.tag == TAG_RECORD {
+                    let desc = *((held.payload as *const u8).add(16) as *const *const u8);
+                    if record_within(desc, (*layout).a, 0) {
+                        return None;
+                    }
+                    // A parsed record states no shapes, so declares nothing wider: it stays itself,
+                    // with what typed code cannot read as it is replaced.
+                    if crate::sealed::lin_named_desc_same(desc, (*layout).a) != 0 && !declared_wider(desc, (*layout).a, 0) {
+                        return view_layout::<false>(value, layout, depth);
+                    }
                 }
                 let fields = view_layout::<true>(value, layout, depth);
                 let source = fields.map_or(value, |f| f as *const TaggedVal);
@@ -396,6 +402,23 @@ unsafe fn copy_list(arr: *mut LinArray, element: impl Fn(*const TaggedVal) -> Op
     }
     crate::array::seal_copy(out);
     alloc_tagged(TAG_ARRAY, out as u64)
+}
+
+/// An owned box holding the tuple `value` itself where it was declared as the very type of `target`,
+/// and otherwise a copy of it that the declared owner's later writes do not reach. `value` is
+/// borrowed.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_tuple_convert(value: *const u8, target: *const Shape) -> *mut u8 {
+    let held = value as *const TaggedVal;
+    if held.is_null() || target.is_null() || (*held).tag != TAG_ARRAY || (*held).payload == 0 {
+        return lin_tagged_clone(value);
+    }
+    if same_type(crate::shape::list_shape((*held).payload as *const LinArray), (*target).list) {
+        return lin_tagged_clone(value);
+    }
+    let copy = crate::transfer::transfer_clone_value(&*held);
+    crate::shape::clear_shapes(&copy, 0);
+    alloc_tagged(copy.tag, copy.payload)
 }
 
 /// A read-only copy of every list, map and record in `value`, for where no shape can prove they may be
@@ -761,7 +784,7 @@ pub unsafe extern "C-unwind" fn lin_view_records(value: *const u8, layout: *cons
 /// [`lin_view_records`] for a name an `is` test narrowed.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_view_records_tested(value: *const u8, layout: *const Layout) -> *mut u8 {
-    view_layout::<true>(value as *const TaggedVal, layout, 0).unwrap_or_else(|| lin_tagged_clone(value))
+    view_entry(value as *const TaggedVal, layout, 0).unwrap_or_else(|| lin_tagged_clone(value))
 }
 
 /// See the module documentation. Returns an owned box; `value` is borrowed.
@@ -772,7 +795,7 @@ pub unsafe extern "C-unwind" fn lin_view_as(value: *const u8, desc: *const u8) -
 }
 
 const READ_ONLY: &str =
-    "Runtime error: cannot write to a copy of parsed data; the write would not reach the original. Decode it with fromJson instead";
+    "Runtime error: cannot write to this copy: the value was declared with a wider type, or came from parsed data, so the write would not reach the original. Decode it with fromJson instead";
 
 /// Fault a write to a list `lin_view_as` made, from generated code.
 #[no_mangle]

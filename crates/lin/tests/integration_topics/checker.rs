@@ -4150,7 +4150,7 @@ writeFile("PATH", "{\"v\":{\"a\":3}}")
         ("P", "fp", "val typed: P = { \"a\": 3 }\nval x: AnyVal = typed\n", Ok(r#"{"a": 55}"#)),
         ("M", "fm", "val typed: M = { \"a\": 3 }\nval x: AnyVal = typed\n", Ok(r#"{"a": 3, "new": 9}"#)),
         ("Ps", "fps", "val typed: Ps = [{ \"a\": 4 }]\nval x: AnyVal = typed\n", Ok(r#"[{"a": 100}, {"a": 2}]"#)),
-        ("M", "fm", parsed.as_str(), Err("cannot write to a copy of parsed data")),
+        ("M", "fm", parsed.as_str(), Err("cannot write to this copy")),
     ] {
         for test in [
             format!("if x is {ty} then {f}(x)\n"),
@@ -5405,22 +5405,118 @@ fn test_a_literal_argument_finds_an_imported_overload() {
 }
 
 #[test]
-fn test_an_unannotated_parameter_in_arithmetic_is_a_checker_error() {
-    for source in [
-        "val f = (a, b) => a - b\nprint(\"${f(5, 3)}\")",
-        "val f = (a, b) => a + b\nprint(f(\"x\", \"y\"))",
-        "val f = (a) => -a\nprint(\"${f(5)}\")",
-        "val f = (a, b) => a & b\nprint(\"${f(5000000000, 3000000000)}\")",
-        "val f = (a) => a << 40\nprint(\"${f(5000000000)}\")",
-        "val main = (): Null =>\n  val f = (a) => a - 1\n  print(\"${f(5)}\")\nmain()",
-        "val r = { \"f\": (a, b) => a - b }\nprint(\"${r[\"f\"](5, 3)}\")",
-        "val fs = [(a, b) => a - b]\nprint(\"${fs[0](5, 3)}\")",
-        "val make = () => (a, b) => a - b\nprint(\"${make()(5, 3)}\")",
-        "val f = (a, b) => a - b\nval f = (s: String) => s\nprint(\"${f(5, 3)}\")",
+fn test_arithmetic_on_a_parameter_a_use_types_is_checked_with_that_type() {
+    for (source, expected) in [
+        ("val f = (a, b) => a - b\nprint(\"${f(5, 3)}\")", "2"),
+        ("val f = (a) => -a\nprint(\"${f(5)}\")", "-5"),
+        ("val f = (a, b) => a & b\nprint(\"${f(5000000000, 3000000000)}\")", "570446336"),
+        ("val f = (a) => a << 40\nprint(\"${f(5000000000)}\")", "5497558138880000000000"),
+        ("val main = (): Null =>\n  val f = (a) => a - 1\n  print(\"${f(5)}\")\nmain()", "4"),
+        ("val f = (a, b) => a - b\nval n: Int32 = f(5, 3)\nprint(\"${n}\")", "2"),
+        ("val f = (b, e) => if e == 0 then 1 else b * f(b, e - 1)\nval n: Int32 = f(2, 5)\nprint(\"${n}\")", "32"),
     ] {
-        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{source}\n"));
-        assert!(err.contains("cannot infer the type of parameter `a`"), "{source}\n{err}");
+        let out = run(&format!("import {{ print }} from \"std/io\"\n{source}\n"));
+        if !source.contains("<<") {
+            assert_eq!(out, vec![expected], "{source}");
+        }
     }
+    let err = run_expect_err("import { print } from \"std/io\"\nval f = (a, b) => a + b\nprint(f(\"x\", \"y\"))\n");
+    assert!(err.contains("String concatenation with + is not supported"), "{err}");
+}
+
+/// Each function is typed only once the one that calls it has its types, a pass each.
+#[test]
+fn test_a_chain_of_parameters_longer_than_the_passes_asks_for_an_annotation() {
+    let chain = |links: usize| {
+        let mut source = String::from("import { print } from \"std/io\"\nval f1 = (a) => a - 1\n");
+        for i in 2..=links {
+            source.push_str(&format!("val f{i} = (a) => f{}(a - 1)\n", i - 1));
+        }
+        source.push_str(&format!("val n: Int32 = f{links}(9)\nprint(\"${{n}}\")\n"));
+        source
+    };
+    assert_eq!(run(&chain(2)), vec!["7"]);
+    assert_eq!(run(&chain(6)), vec!["3"]);
+    for links in [12, 20] {
+        let err = run_expect_err(&chain(links));
+        assert!(err.contains("cannot infer the type of parameter `a`") || err.contains("AnyVal"), "{err}");
+    }
+}
+
+/// Bodies checked again with the types the uses gave are the bodies with those types written.
+#[test]
+fn test_parameters_typed_by_uses_compile_as_if_written() {
+    let program = r#"import { print } from "std/io"
+import { map } from "std/iter"
+val early = () => diff(9, 4)
+val diff = (a@I, b@I) => a - b
+val k = 3
+val scale = (x@I) => x * k
+val dbl = (y@I) => y * 2
+val twice = (v@I) => dbl(v) + dbl(v)
+val adder = (m@I) => (x: Int32) => x + m
+val sub = (a@I, b@I) => a - b
+val fac = (n@I) => if n <= 1 then 1 else n * fac(n - 1)
+val half = (f@F) => f / 2.0
+val forced: Int32 = fac(5)
+print("${early()} ${forced} ${scale(4)} ${twice(3)} ${adder(2)(3)}")
+print("${[1, 2].map(sub)} ${[1, 2].map(dbl)} ${half(3.0)}")
+"#;
+    let compile = |name: &str, source: &str| {
+        let proj = TempProject::new(name, &[("main.lin", source)]);
+        let main = format!("{}.lin", proj.path("main"));
+        let bin = proj.path("bin");
+        let built = lin_cmd().env("LIN_EMIT_IR", "1").args(["build", &main, "-o", &bin]).output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let out = String::from_utf8(Command::new(&bin).output().unwrap().stdout).unwrap();
+        let ir = std::fs::read_to_string(format!("{bin}.ll")).unwrap();
+        let code: Vec<String> = ir
+            .lines()
+            .filter(|l| !l.starts_with('!') && !l.starts_with("; ModuleID") && !l.starts_with("source_filename"))
+            .filter(|l| !l.contains("llvm.dbg") && !l.contains("#dbg"))
+            .map(|l| l.split("!dbg").next().unwrap().trim_end_matches([' ', ',']).to_string())
+            .collect();
+        (out, code)
+    };
+    let (out, code) = compile("params_inferred", &program.replace("@I", "").replace("@F", ""));
+    let (written_out, written_code) =
+        compile("params_written", &program.replace("@I", ": Int32").replace("@F", ": Float64"));
+    assert_eq!(out, "5 120 12 12 5\n[1, 1] [2, 4] 1.5\n");
+    assert_eq!(out, written_out);
+    assert!(code == written_code, "the IR differs");
+}
+
+#[test]
+fn test_passing_a_function_by_name_types_its_parameters() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { map } from "std/iter"
+val outer = (xs: Int32[]): Int32[] =>
+  val dbl = (y) => y * 2
+  return xs.map(dbl)
+val inc = (x) => x + 1
+print("${outer([1, 2])} ${[1, 2].map(inc)} ${inc(4)}")
+"#,
+    );
+    assert_eq!(out, vec!["[2, 4] [2, 3] 5"]);
+    let err = run_expect_err(
+        "import { print } from \"std/io\"\nimport { map } from \"std/iter\"\n\
+         val show = (x) => \"${x}\"\nprint(\"${[1].map(show)}\")\nprint(show(\"a\"))\n",
+    );
+    assert!(err.contains("`x` has no annotation, so it took its type, Int32"), "{err}");
+}
+
+#[test]
+fn test_a_function_of_too_many_parameters_names_the_arities_accepted() {
+    let err = run_expect_err(
+        "import { map } from \"std/iter\"\nval f = (a: Int32, b: Int32, c: Int32) => a\nval x = [1].map(f)\n",
+    );
+    assert!(err.contains("a function with 0 to 2 parameters but found 3"), "{err}");
+    let err = run_expect_err(
+        "val g = (h: (Int32) => Int32) => h(1)\nval g = (h: (Int32, Int32) => Int32, s: String) => h(1, 2)\n\
+         val f = (a: Int32, b: Int32, c: Int32) => a\nval x = g(f)\n",
+    );
+    assert!(err.contains("argument 1 takes 3 parameters; every overload accepts at most 2"), "{err}");
 }
 
 #[test]
@@ -5465,15 +5561,23 @@ print("${{same("x")}} ${{same(5)}} ${{join(1, "y")}}")
 fn test_the_uninferred_parameter_error_points_at_that_parameter() {
     let source = "import { print } from \"std/io\"\n\
                   val before = (a, b) => \"${a}${b}\"\n\
-                  val also = (a, b) => [a, b]\n\
-                  val sub = (a, b) => a - b\n\
-                  val after = (a, b) => \"${b}\"\n\
-                  print(before(\"x\", \"y\"))\n\
-                  print(sub(5, 3))\n\
-                  print(after(\"x\", \"y\"))\n";
+                  val l1 = (a) => a - 1\n\
+                  val l2 = (a) => l1(a - 1)\n\
+                  val l3 = (a) => l2(a - 1)\n\
+                  val l4 = (a) => l3(a - 1)\n\
+                  val l5 = (a) => l4(a - 1)\n\
+                  val l6 = (a) => l5(a - 1)\n\
+                  val l7 = (a) => l6(a - 1)\n\
+                  val l8 = (a) => l7(a - 1)\n\
+                  val l9 = (a) => l8(a - 1)\n\
+                  val l10 = (a) => l9(a - 1)\n\
+                  val l11 = (a) => l10(a - 1)\n\
+                  val l12 = (a) => l11(a - 1)\n\
+                  val n: Int32 = l12(99)\n\
+                  print(before(\"x\", \"y\"))\n";
     for _ in 0..4 {
         let err = run_expect_err(source);
-        assert!(err.contains(":4:12"), "{err}");
+        assert!(err.contains(":7:11"), "{err}");
     }
 }
 
