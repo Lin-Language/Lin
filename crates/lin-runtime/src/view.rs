@@ -778,7 +778,7 @@ pub unsafe extern "C-unwind" fn lin_view_records(value: *const u8, layout: *cons
 /// [`lin_view_records`] for a name an `is` test narrowed.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_view_records_tested(value: *const u8, layout: *const Layout) -> *mut u8 {
-    view_layout::<true>(value as *const TaggedVal, layout, 0).unwrap_or_else(|| lin_tagged_clone(value))
+    view_entry(value as *const TaggedVal, layout, 0).unwrap_or_else(|| lin_tagged_clone(value))
 }
 
 /// See the module documentation. Returns an owned box; `value` is borrowed.

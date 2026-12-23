@@ -1913,7 +1913,7 @@ impl<'ctx> Codegen<'ctx> {
                 if *view
                     && (Self::holds_record_list(target, named_defs)
                         || Self::holds_union_container(target, named_defs)
-                        || *tested && Self::holds_record_map(target, named_defs))
+                        || *tested && (Self::holds_record_map(target, named_defs) || Self::sealed_fields(target).is_some()))
                 {
                     if let Some(layout) = self.typed_layout(target, named_defs) {
                         let view_fn = self.get_or_declare_fn(
