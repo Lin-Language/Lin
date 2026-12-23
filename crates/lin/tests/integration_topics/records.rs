@@ -11492,3 +11492,27 @@ got["y"] = 2
     );
     assert!(err.contains("cannot add the field `y` to a record"), "{err}");
 }
+
+#[test]
+fn test_a_generic_is_test_for_a_map_checks_the_values() {
+    let out = run(r#"
+import { print } from "std/io"
+type M = { String: Int32 }
+type N = { Int32: Int32 }
+val expr = <T>(v: AnyVal, d: T): Boolean => v is T
+val arm = <T>(v: AnyVal, d: T): Boolean =>
+  match v
+    is T => return true
+    else => return false
+val words: { Int32: String } = { 1: "s" }
+val bad: AnyVal = { "a": 1, "b": "x" }
+val good: AnyVal = { "a": 1 }
+val wrong: AnyVal = words
+val d: M = { "z": 1 }
+val n: N = { 1: 1 }
+print("${bad is M} ${expr(bad, d)} ${arm(bad, d)}")
+print("${good is M} ${expr(good, d)} ${arm(good, d)}")
+print("${wrong is N} ${expr(wrong, n)} ${arm(wrong, n)}")
+"#);
+    assert_eq!(out, ["false false false", "true true true", "false false false"]);
+}

@@ -941,8 +941,8 @@ impl Type {
 
     /// Whether a union member of this type can never turn a packed record of `fields` into a separate
     /// map. Narrowing to a record member keeps the record, and scalars, lists, functions and handles
-    /// are never a record. A string-keyed map takes every record (`is T` with `T` a map looks only at
-    /// the shape) and grows keys a packed record cannot. An open record does whenever the record could
+    /// are never a record. A string-keyed map takes any record whose values fit and grows keys a
+    /// packed record cannot. An open record does whenever the record could
     /// be taken for it.
     pub fn never_detaches(&self, fields: &IndexMap<String, Type>) -> bool {
         match self {

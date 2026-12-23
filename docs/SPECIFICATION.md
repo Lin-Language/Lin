@@ -876,7 +876,7 @@ holds the union (a binding, a field, a list or tuple element, a map value): a wr
 seen by every other holder. It is a converted copy, as below, only where the record cannot stay itself:
 when no record member of the union has all its fields at the record's own types (extra fields are kept),
 or a member the record could be narrowed to types one of its fields differently (`String` where the
-member says `String | Null`); when `U` includes a `{ String: T }` map, which takes any record and accepts new keys; when `U`
+member says `String | Null`); when `U` includes a `{ String: T }` map, which a record can be taken for and which accepts new keys; when `U`
 includes a record type the record could be taken for that is not held by layout, as `Error` is for a
 record whose `type` field could read `"error"`; and in a tagged sum type.
 Every record is mutable: there is no `mut` or read-only modifier. The compiler infers which
