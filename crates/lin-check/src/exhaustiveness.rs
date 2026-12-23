@@ -189,9 +189,7 @@ fn check_union_exhaustiveness(
             // supertype arm, or an `is String`) → such an arm does not count as covering this
             // variant, so a partial/supertype cover still (correctly) requires `else`.
             if let Some(v_disc) = variant_discriminant(v, key) {
-                return !covered.iter().any(|c| {
-                    variant_discriminant(c, key).as_deref() == Some(v_disc.as_str())
-                });
+                return !arms.iter().any(|a| type_arm_covers(&a.pattern, key, &v_disc, v));
             }
         }
         // Structural `is { "k": T, .. }` arms (no literal discriminant) cover a record variant
@@ -269,6 +267,125 @@ fn is_bool_lit_arm(a: &TypedMatchArm, want: bool) -> bool {
         matches!(lit.as_ref(), crate::typed_ir::TypedExpr::BoolLit(b, _) if *b == want)
     } else {
         false
+    }
+}
+
+/// An `is V` arm covers the variant `variant` when `V` carries its discriminant and takes
+/// everything else the variant may hold.
+fn type_arm_covers(p: &TypedMatchPattern, key: &str, disc: &str, variant: &Type) -> bool {
+    let (tested, named_defs): (&Type, &[(String, Type)]) = match p {
+        TypedMatchPattern::Is(TypedPattern::TypeCheck(ty, _)) => (ty, &[]),
+        TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(ty, named_defs, _)) => (ty, named_defs),
+        _ => return false,
+    };
+    let Type::Object { fields: held, .. } = variant else { return false };
+    let members = match tested {
+        Type::Union(members) => members.as_slice(),
+        single => std::slice::from_ref(single),
+    };
+    members.iter().any(|member| match member {
+        Type::Object { fields: wanted, .. } => {
+            variant_discriminant(member, key).as_deref() == Some(disc)
+                && takes_every_value(wanted, held, named_defs, true)
+        }
+        _ => false,
+    })
+}
+
+/// Whether `is target` over a value of the tagged union `scrutinee` accepts everything the member
+/// with the target's tag can hold.
+pub fn member_takes_every_value(scrutinee: &Type, target: &Type, named_defs: &[(String, Type)]) -> bool {
+    fn body<'a>(ty: &'a Type, named_defs: &'a [(String, Type)]) -> &'a Type {
+        match ty {
+            Type::Named(n) => named_defs.iter().find(|(name, _)| name == n).map_or(ty, |(_, b)| b),
+            _ => ty,
+        }
+    }
+    let (Type::Union(members), Type::Object { fields: wanted, .. }) = (body(scrutinee, named_defs), body(target, named_defs))
+    else {
+        return false;
+    };
+    wanted.iter().any(|(key, ty)| {
+        if !matches!(ty, Type::StrLit(_)) {
+            return false;
+        }
+        let mut tagged = members.iter().filter_map(|m| match body(m, named_defs) {
+            Type::Object { fields, .. } if fields.get(key) == Some(ty) => Some(fields),
+            _ => None,
+        });
+        matches!((tagged.next(), tagged.next()), (Some(held), None) if takes_every_value(wanted, held, named_defs, false))
+    })
+}
+
+/// Whether every record with the fields `held` also passes a test for the record with the fields
+/// `wanted`. `named_defs` holds the bodies of the aliases they mention; `unsure` is the answer for
+/// a type that cannot be compared (an alias without a body, a type variable).
+pub fn takes_every_value(
+    wanted: &indexmap::IndexMap<String, Type>,
+    held: &indexmap::IndexMap<String, Type>,
+    named_defs: &[(String, Type)],
+    unsure: bool,
+) -> bool {
+    Coverage { named_defs, unsure, assumed: Vec::new() }.fields(wanted, held)
+}
+
+struct Coverage<'a> {
+    named_defs: &'a [(String, Type)],
+    unsure: bool,
+    /// Pairs whose bodies are being compared, which a recursive type meets again.
+    assumed: Vec<(Type, Type)>,
+}
+
+impl Coverage<'_> {
+    fn fields(&mut self, wanted: &indexmap::IndexMap<String, Type>, held: &indexmap::IndexMap<String, Type>) -> bool {
+        wanted.iter().all(|(key, want)| self.covers(want, held.get(key).unwrap_or(&Type::Null)))
+    }
+
+    fn body(&self, ty: &Type) -> Option<Type> {
+        let mut ty = ty.clone();
+        for _ in 0..64 {
+            let Type::Named(name) = &ty else { return Some(ty) };
+            ty = self.named_defs.iter().find(|(n, _)| n == name)?.1.clone();
+        }
+        None
+    }
+
+    /// Whether every value of type `held` is a `want`.
+    fn covers(&mut self, want: &Type, held: &Type) -> bool {
+        if want == held || want.is_any_val() {
+            return true;
+        }
+        if matches!(want, Type::Named(_)) || matches!(held, Type::Named(_)) {
+            let pair = (want.clone(), held.clone());
+            if self.assumed.contains(&pair) {
+                return true;
+            }
+            let (Some(want), Some(held)) = (self.body(want), self.body(held)) else { return self.unsure };
+            self.assumed.push(pair);
+            return self.covers(&want, &held);
+        }
+        match (want, held) {
+            (_, Type::Union(members)) => members.iter().all(|m| self.covers(want, m)),
+            (Type::Union(members), _) => members.iter().any(|m| {
+                let mark = self.assumed.len();
+                let found = self.covers(m, held);
+                if !found {
+                    self.assumed.truncate(mark);
+                }
+                found
+            }),
+            (Type::TypeVar(_), _) | (_, Type::TypeVar(_)) => self.unsure,
+            (Type::Str, Type::StrLit(_)) | (Type::Int32, Type::IntLit(_)) => true,
+            (Type::Object { fields: want, .. }, Type::Object { fields: held, .. }) => self.fields(want, held),
+            (Type::Array(want), Type::Array(held)) => self.covers(want, held),
+            (Type::Map { key: wk, value: wv, .. }, Type::Map { key: hk, value: hv, .. }) => {
+                wk == hk && self.covers(wv, hv)
+            }
+            (Type::FixedArray(want), Type::FixedArray(held)) => {
+                want.len() == held.len() && want.iter().zip(held).all(|(w, h)| self.covers(w, h))
+            }
+            _ => false,
+        }
     }
 }
 

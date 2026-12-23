@@ -505,7 +505,11 @@ pub(crate) fn union_discriminator(
             }
         }
         if eq_count == 1 {
-            return Some(Discriminator::StrLit { key: key.clone(), value: tval.clone() });
+            // The tag picks the one variant the value can be. That answers the test only if the
+            // target takes everything such a value may hold.
+            let selected = resolved.iter().find(|var| var.get(key) == Some(tty))?;
+            return lin_check::exhaustiveness::takes_every_value(target_fields, selected, named_defs, false)
+                .then(|| Discriminator::StrLit { key: key.clone(), value: tval.clone() });
         }
     }
 
