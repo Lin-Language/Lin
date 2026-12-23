@@ -166,7 +166,7 @@ unsafe fn view_map(
     // `dynamic_to_map` hands a map back as itself, which must not be written to.
     let out = if (*value).tag == TAG_MAP { copy_map(map) } else { map };
     for (name, new) in changed {
-        crate::map::lin_map_set(out, name, new as *const TaggedVal);
+        crate::map::map_store(out, name, new as *const TaggedVal);
         crate::string::lin_string_release(name);
         lin_tagged_release(new);
     }

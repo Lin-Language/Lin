@@ -1270,6 +1270,11 @@ impl Checker {
                         } else {
                             self.infer_expr(arg)?
                         };
+                        let mut typed = if matches!(arg, Expr::Array(..) | Expr::If { .. } | Expr::Block(..)) && substituted_param.is_any_val() {
+                            Self::loosen_dynamic_list(typed)
+                        } else {
+                            typed
+                        };
                         let generic_record = matches!(param_ty, Type::Object { sealed: false, .. }) && param_ty.contains_type_var();
                         if let Some(declared) = hidden_declared.as_ref().or(generic_record.then_some(param_ty)) {
                             self.keep_record_layouts(&mut typed, declared);

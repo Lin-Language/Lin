@@ -7242,6 +7242,536 @@ fn test_index_after_a_fused_filter_is_the_position_at_that_stage() {
 }
 
 #[test]
+fn test_anyval_store_of_a_list_is_read_at_the_typed_width() {
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "a list of another width pushed into and set in a record list field",
+            r##"import { print } from "std/io"
+import { push, set } from "std/array"
+type R = { "n": Int64[], "d": Float64[] }
+val typed: R[] = [{ "n": [7], "d": [7.0] }]
+val view: AnyVal = typed
+push(view, { "n": [3, 4], "d": [1, 2] })
+print("${typed[1]["n"][0]} ${typed[1]["d"][1]}")
+set(view, 0, { "n": [5], "d": [3] })
+print("${typed[0]["n"][0]} ${typed[0]["d"][0]}")
+view[0] = { "n": [6], "d": [4] }
+print("${typed[0]["n"][0]} ${typed[0]["d"][0]}")
+"##,
+            &["3 2.0", "5 3.0", "6 4.0"],
+        ),
+        (
+            "lists and maps of lists",
+            r##"import { print } from "std/io"
+import { push } from "std/array"
+val m: Int64[][] = [[1]]
+val v: AnyVal = m
+push(v, [3, 4])
+v[0] = [5, 6]
+print("${m[1][0]} ${m[0][1]} ${m}")
+val mm: { String: Int64[] } = { "a": [1] }
+val vm: AnyVal = mm
+vm["b"] = [8, 9]
+val b = mm["b"] ?? []
+print("${b[0]} ${b[1]}")
+val deep: Int64[][][] = [[[1]]]
+val dv: AnyVal = deep
+push(dv[0], [9])
+dv[0][0] = [7]
+print("${deep[0][1][0]} ${deep[0][0][0]}")
+"##,
+            &["3 6 [[5, 6], [3, 4]]", "8 9", "9 7"],
+        ),
+        (
+            "records and maps inside containers",
+            r##"import { print } from "std/io"
+import { push } from "std/array"
+type R = { "n": Int64[] }
+val m: { String: R } = { "a": { "n": [1] } }
+val v: AnyVal = m
+v["b"] = { "n": [3, 4] }
+match m["b"]
+  is Null => print("null")
+  else => print("ok ${m}")
+type Q = { "n": Int32, "s": String }
+val rows: Q[][] = [[{ "n": 1, "s": "a" }]]
+val rv: AnyVal = rows
+push(rv, [{ "s": "b", "n": 2 }])
+print("${rows[1][0]["n"]} ${rows[1][0]["s"]}")
+val maps: { String: Int32 }[] = [{ "k": 1 }]
+val mv: AnyVal = maps
+push(mv, { "k": 5 })
+print("${(maps[1]["k"] ?? 0) + 1}")
+val si: { String: Int32 } = { "a": 1 }
+val siv: AnyVal = si
+val two: AnyVal = 2.0
+siv["b"] = two
+print("${(si["b"] ?? 0) + 1}")
+"##,
+            &["ok {\"a\": {\"n\": [1]}, \"b\": {\"n\": [3, 4]}}", "2 b", "6", "3"],
+        ),
+        (
+            "nullable and union elements keep every member",
+            r##"import { print } from "std/io"
+import { push } from "std/array"
+val ss: (String | Null)[] = ["a"]
+val sv: AnyVal = ss
+push(sv, null)
+push(sv, "b")
+print(ss)
+val xs: (Int64 | String)[] = [1]
+val xv: AnyVal = xs
+push(xv, 2)
+push(xv, "s")
+print(xs)
+val fs: (Float64 | Null)[] = [1.0]
+val fv: AnyVal = fs
+push(fv, 2)
+print(fs)
+type R = { "n": Int32 }
+val rs: (R | Null)[] = [{ "n": 1 }]
+val rv: AnyVal = rs
+push(rv, { "n": 2.0 })
+push(rv, null)
+print(rs)
+"##,
+            &["[\"a\", null, \"b\"]", "[1, 2, \"s\"]", "[1.0, 2.0]", "[{\"n\": 1}, {\"n\": 2}, null]"],
+        ),
+        (
+            "copies, generics, threads and narrowing keep the element type",
+            r##"import { print } from "std/io"
+import { push, slice } from "std/array"
+import { concat } from "std/iter"
+import { async, await } from "std/async"
+type Strs = String[][]
+val raw: AnyVal = [["a"]]
+if raw is Strs then
+  push(raw, ["b"])
+  print(raw)
+else print("no")
+val ss: String[][] = [["x"], ["y"]]
+val part: String[][] = slice(ss, 0, 1)
+val joined: String[][] = concat(ss, ss)
+val pv: AnyVal = part
+push(pv[0], "q")
+print("${part} ${joined}")
+val box = <T>(x: T): AnyVal => x
+val go = () =>
+  val inner = box([["t"]])
+  push(inner[0], "u")
+  print(inner)
+  return 0
+val done = await(async(go))
+val deep: { String: { String: Int32[] } } = { "a": { "b": [1] } }
+val dv: AnyVal = deep
+dv["a"]["c"] = [2, 3]
+push(dv["a"]["b"], 4)
+print(deep)
+"##,
+            &[
+                "[[\"a\"], [\"b\"]]",
+                "[[\"x\", \"q\"]] [[\"x\", \"q\"], [\"y\"], [\"x\", \"q\"], [\"y\"]]",
+                "[[\"t\", \"u\"]]",
+                "{\"a\": {\"b\": [1, 4], \"c\": [2, 3]}}",
+            ],
+        ),
+    ];
+    for (name, src, expected) in cases {
+        assert_eq!(run(src), *expected, "{name}");
+    }
+}
+
+#[test]
+fn test_anyval_store_of_a_value_the_container_cannot_hold_faults() {
+    for (typed, store) in [
+        (r#"val t: { String: Int32 } = { "a": 1 }"#, r#"view["b"] = 2.5"#),
+        (r#"val t: { String: Int32 } = { "a": 1 }"#, r#"view["a"] = "s""#),
+        (r#"val t: { String: Int32 } = { "a": 1 }"#, r#"view["b"] = 5000000000"#),
+        (r#"val t: String[][] = [["a"]]"#, r#"push(view[0], 1.5)"#),
+        (r#"val t: String[][] = [["a"]]"#, r#"push(view, "s")"#),
+        (r#"val t: String[][] = [["a"]]"#, r#"view[0] = [1]"#),
+        (r#"val t: Int32[][] = [[1]]"#, r#"push(view, [1.5])"#),
+        (r#"val t: (String | Null)[] = ["a"]"#, r#"push(view, 1)"#),
+        (r#"type R = { "n": Int32 }
+val t: { String: R } = { "a": { "n": 1 } }"#, r#"view["b"] = { "n": "s" }"#),
+        (r#"type R = { "n": Int32 }
+val t: R[][] = [[{ "n": 1 }]]"#, r#"push(view, [{ "m": 1 }])"#),
+        (r#"type R = { "names": String[] }
+val t: R = { "names": ["a"] }"#, r#"push(view["names"], 1)"#),
+    ] {
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\n{typed}\nval view: AnyVal = t\n{store}\nprint(t)\n"
+        );
+        let err = run_expecting_fault(&src);
+        assert!(
+            err.contains("is not of the") && err.contains("type"),
+            "{typed} / {store}: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_a_container_viewed_more_widely_than_declared_does_not_compile() {
+    for wider in [
+        r#"val a: Int32[] = [1]
+val b: (Int32 | String)[] = a"#,
+        r#"val a: [Int32, Int32] = [1, 2]
+val b: (Int32 | String)[] = a"#,
+        r#"val a: { String: Int32 } = { "k": 1 }
+val b: { String: Int32 | Null } = a"#,
+        r#"val a: Int32[][] = [[1]]
+val b: (Int32 | String)[][] = a"#,
+    ] {
+        let (ok, out) = check_source(wider);
+        assert!(!ok, "{wider}: {out}");
+    }
+}
+
+#[test]
+fn test_caught_anyval_container_store_fault_does_not_leak() {
+    let prog = |rounds: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ push, length }} from "std/array"
+import {{ async, await }} from "std/async"
+import {{ range, for }} from "std/iter"
+type R = {{ "d": Float64[], "name": String }}
+range(0, {rounds}).for(i =>
+  val a = await(async(() =>
+    val m: {{ String: Int32 }} = {{ "a": i }}
+    val v: AnyVal = m
+    v["k${{i}}"] = "s${{i}}"
+    0
+  ))
+  val b = await(async(() =>
+    val l: String[][] = [["n${{i}}"]]
+    val v: AnyVal = l
+    push(v, ["x${{i}}", i])
+    length(l)
+  ))
+  val c = await(async(() =>
+    val t: R[] = [{{ "d": [1.0], "name": "n${{i}}" }}]
+    val v: AnyVal = t
+    push(v, {{ "d": [i], "name": "m${{i}}" }})
+    push(v, {{ "d": ["s${{i}}"], "name": "m${{i}}" }})
+    length(t)
+  ))
+  if i == 0 then print("${{a is Error}} ${{b is Error}} ${{c is Error}}")
+)
+"##
+        )
+    };
+    assert_eq!(run(&prog(1)), vec!["true true true"]);
+    if let Some(out) = run_asan_case(&prog(3), true, true) {
+        assert_eq!(out, vec!["true true true"]);
+    }
+    let few = live_allocs_with_leak_runtime(&prog(10), "anyval_container_store_a");
+    let many = live_allocs_with_leak_runtime(&prog(40), "anyval_container_store_b");
+    if let (Some(few), Some(many)) = (few, many) {
+        assert_eq!(few, many, "live allocations grow with the number of caught faults");
+    }
+}
+
+#[test]
+fn test_a_list_literal_made_as_anyval_takes_any_value() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+var t: AnyVal = [1, "x"]
+t[1] = { "a": 1 }
+print(t)
+val n: AnyVal = [["a"]]
+push(n, 1)
+push(n[0], 2)
+print(n)
+val o: AnyVal = { "l": ["a"], "d": [["b"]] }
+push(o["l"], 1)
+push(o["d"][0], 3)
+print(o)
+val rows: AnyVal = [{ "n": ["a"] }]
+push(rows[0]["n"], 1)
+push(rows, 7)
+print(rows)
+val take = (v: AnyVal) =>
+  push(v, true)
+  print(v)
+take(["a"])
+take(if true then [["a"]] else [["b"]])
+val c: AnyVal = if true then ["a"] else ["b"]
+push(c, 1)
+print(c)
+val h: AnyVal[] = [["a"], { "x": ["y"] }]
+push(h[0], 1)
+push(h[1]["x"], 2)
+print(h)
+"##;
+    assert_eq!(
+        run(src),
+        vec![
+            "[1, {\"a\": 1}]",
+            "[[\"a\", 2], 1]",
+            "{\"l\": [\"a\", 1], \"d\": [[\"b\", 3]]}",
+            "[{\"n\": [\"a\", 1]}, 7]",
+            "[\"a\", true]",
+            "[[\"a\"], true]",
+            "[\"a\", 1]",
+            "[[\"a\", 1], {\"x\": [\"y\", 2]}]",
+        ]
+    );
+}
+
+#[test]
+fn test_a_wrong_store_inside_async_is_an_error_value() {
+    let src = r##"import { print } from "std/io"
+import { push, set } from "std/array"
+import { async, await } from "std/async"
+
+type P = { "a": Int32 }
+
+val show = (label: String, r: Null | Error) =>
+  print("${label}: ${r}")
+
+val dyn = (): AnyVal => "x"
+
+show("push list", async((): Null =>
+  val xs: Int32[] = [1]
+  val v: AnyVal = xs
+  push(v, dyn())
+).await())
+show("push tagged list", async((): Null =>
+  val xs: (Int32 | Null)[] = [1]
+  val v: AnyVal = xs
+  push(v, dyn())
+).await())
+show("set", async((): Null =>
+  val xs: (Int32 | Null)[] = [1]
+  val v: AnyVal = xs
+  set(v, 0, dyn())
+).await())
+show("index list", async((): Null =>
+  val xs: Int32[] = [1]
+  val v: AnyVal = xs
+  v[0] = dyn()
+).await())
+show("index tagged list", async((): Null =>
+  val xs: (Int32 | Null)[] = [1]
+  val v: AnyVal = xs
+  v[0] = dyn()
+).await())
+show("map key", async((): Null =>
+  val m: { String: Int32 } = { "a": 1 }
+  val v: AnyVal = m
+  v["a"] = dyn()
+).await())
+show("map new key", async((): Null =>
+  val m: { String: Int32 } = {}
+  val v: AnyVal = m
+  v["b"] = dyn()
+).await())
+show("field", async((): Null =>
+  val p: P = { "a": 1 }
+  val v: AnyVal = p
+  v["a"] = dyn()
+).await())
+show("record list", async((): Null =>
+  val ps: P[] = [{ "a": 1 }]
+  val v: AnyVal = ps
+  push(v, dyn())
+).await())
+val captured = () =>
+  val shared: (Int32 | Null)[] = [1]
+  val sharedMap: { String: Int32 } = { "a": 1 }
+  val sv: AnyVal = shared
+  val smv: AnyVal = sharedMap
+  show("captured list", async((): Null =>
+    push(sv, dyn())
+  ).await())
+  show("captured map", async((): Null =>
+    smv["z"] = dyn()
+  ).await())
+captured()
+print("done")
+"##;
+    let list = "Runtime error: the value stored in the list is not of the list's element type";
+    let flat = "Runtime error: cannot store a String into a flat Int32 array";
+    let map = "Runtime error: the value stored in the map is not of the map's element type";
+    let field = "Runtime error: the value written to the record field `a` is not of the field's type";
+    let record = "Runtime error: cannot push a non-record value into a sealed-ptr record array";
+    let mut expected: Vec<String> = [
+        ("push list", flat),
+        ("push tagged list", list),
+        ("set", list),
+        ("index list", flat),
+        ("index tagged list", list),
+        ("map key", map),
+        ("map new key", map),
+        ("field", field),
+        ("record list", record),
+        ("captured list", list),
+        ("captured map", map),
+    ]
+    .iter()
+    .map(|(at, message)| format!("{at}: {{\"type\": \"error\", \"message\": \"{message}\"}}"))
+    .collect();
+    expected.push("done".to_string());
+    assert_eq!(run(src), expected);
+}
+
+#[test]
+fn test_writes_through_a_narrowed_record_reach_the_value() {
+    // A record that already has `P`'s layout is shared, not copied, so every way of writing through
+    // the narrowed name is seen through the original.
+    let parsed_path = workspace_root().join("target/anyval_narrowed_writes.json");
+    let parsed_list_path = workspace_root().join("target/anyval_narrowed_writes_list.json");
+    // Parsed records list their fields in key order; a `P` declared in that order shares them.
+    let parsed = (
+        r#"{ "id": Int32, "rec": In, "recs": In[], "s": String, "tags": Int32[], "w": In | Null }"#,
+        r#"{"id": 1, "rec": {"k": 1, "v": "x"}, "recs": [{"k": 1, "v": "x"}], "s": "a", "tags": [1], "w": {"k": 2, "v": "y"}}"#,
+        &[r#"["id"] = 9"#, r#"["rec"]["k"] = 8"#, r#"["recs"][0]["k"] = 11"#, r#"["s"] = "z""#, r#"["w"] = null"#][..],
+        &[r#"push(@["tags"], 7)"#, r#"push(@["recs"], { "k": 3, "v": "c" })"#][..],
+        r#"{"id": 9, "rec": {"k": 8, "v": "x"}, "recs": [{"k": 11, "v": "x"}, {"k": 3, "v": "c"}], "s": "z", "tags": [1, 7], "w": null}"#,
+    );
+    let typed = (
+        r#"{ "id": Int32, "m": { String: Int32 }, "rec": In, "recs": In[], "s": String, "tags": Int32[], "w": In | Null, "o": String | Null, "wide": Int64[], "f": Float64[], "ss": String[], "n": Int32[][] }"#,
+        r#"{"id": 1, "m": {"a": 1}, "rec": {"k": 1, "v": "x"}, "recs": [{"k": 1, "v": "x"}], "s": "a", "tags": [1], "w": {"k": 2, "v": "y"}, "o": null, "wide": [1], "f": [1.5], "ss": ["a"], "n": [[1]]}"#,
+        &[r#"["id"] = 9"#, r#"["m"]["b"] = 2"#, r#"["rec"]["k"] = 8"#, r#"["recs"][0]["k"] = 11"#, r#"["s"] = "z""#, r#"["w"] = null"#, r#"["o"] = "set""#][..],
+        &[
+            r#"push(@["tags"], 7)"#,
+            r#"push(@["recs"], { "k": 3, "v": "c" })"#,
+            r#"push(@["wide"], 7i64)"#,
+            r#"push(@["f"], 2.5)"#,
+            r#"push(@["ss"], "b")"#,
+            r#"push(@["n"][0], 3)"#,
+        ][..],
+        r#"{"id": 9, "m": {"a": 1, "b": 2}, "rec": {"k": 8, "v": "x"}, "recs": [{"k": 11, "v": "x"}, {"k": 3, "v": "c"}], "s": "z", "tags": [1, 7], "w": null, "o": "set", "wide": [1, 7], "f": [1.5, 2.5], "ss": ["a", "b"], "n": [[1, 3]]}"#,
+    );
+    for (from_json, (ty, data, sets, pushes, after)) in [(true, parsed), (false, typed)] {
+        let writes = |name: &str, indent: &str| -> String {
+            sets.iter()
+                .map(|set| format!("{indent}{name}{set}\n"))
+                .chain(pushes.iter().map(|push| format!("{indent}{}\n", push.replace('@', name))))
+                .collect()
+        };
+        let mut src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ readJson, writeFile }} from \"std/fs\"\nimport {{ push }} from \"std/array\"\n\
+             type In = {{ \"k\": Int32, \"v\": String }}\ntype P = {ty}\ntype L = P[]\n\
+             val edit = (p: P): Null =>\n{}  return null\nval editFirst = (l: L): Null =>\n  edit(l[0])\n  return null\n",
+            writes("p", "  ")
+        );
+        if from_json {
+            src += &format!(
+                "writeFile(\"{}\", {:?})\nwriteFile(\"{}\", {:?})\n",
+                parsed_path.display(),
+                data,
+                parsed_list_path.display(),
+                format!("[{data}]")
+            );
+        }
+        let mut expected = Vec::new();
+        for by_match in [true, false] {
+            for (form, list, body) in [
+                ("call", false, "edit(x)\n".to_string()),
+                ("list", true, "editFirst(x)\n".to_string()),
+                ("bind", false, format!("val p: P = x\n{}", writes("p", ""))),
+                ("push", false, format!("val acc: P[] = []\npush(acc, x)\n{}", writes("acc[0]", ""))),
+                ("listBind", true, format!("val l: L = x\nval p: P = l[0]\n{}", writes("p", ""))),
+                ("direct", false, writes("x", "")),
+                ("listDirect", true, writes("x[0]", "")),
+                ("twice", false, format!("val p: P = x\nval q: P = x\n{}", writes("p", ""))),
+            ] {
+                let name = format!("{form}{}", if by_match { "Match" } else { "If" });
+                let narrowed = if list { "L" } else { "P" };
+                let indent = if by_match { "      " } else { "    " };
+                let body: String = body.lines().chain(["print(x)"]).map(|l| format!("{indent}{l}\n")).collect();
+                src += &format!("val {name} = (x: AnyVal): Null =>\n");
+                src += &if by_match {
+                    format!("  match x\n    is {narrowed} =>\n{body}    else => print(\"no\")\n")
+                } else {
+                    format!("  if x is {narrowed} then\n{body}  else print(\"no\")\n")
+                };
+                src += "  return null\n";
+                if from_json {
+                    let path = if list { &parsed_list_path } else { &parsed_path };
+                    src += &format!("{name}(readJson(\"{}\"))\n", path.display());
+                } else {
+                    let value = if list { format!("[{data}]") } else { data.to_string() };
+                    src += &format!("val {name}Value: {narrowed} = {value}\n{name}({name}Value)\n");
+                }
+                expected.push(if list { format!("[{after}]") } else { after.to_string() });
+            }
+        }
+        assert_eq!(run(&src), expected, "from_json: {from_json}");
+    }
+}
+
+#[test]
+fn test_storing_a_self_listing_record_through_anyval_shares_it() {
+    let output = run(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+type Node = { "id": Int32, "kids": Node[] }
+type N = { "id": Int32, "kids": N[] }
+type H = { "one": N, "all": N[] }
+val h: H = { "one": { "id": 0, "kids": [] }, "all": [] }
+val x: AnyVal = h
+val y: Node = { "id": 1, "kids": [] }
+val z: AnyVal = y
+x["one"] = z
+y["id"] = 5
+print("field ${h["one"]["id"]}")
+y["id"] = 1
+push(x["all"], z)
+y["id"] = 6
+print("push ${h["all"][0]["id"]}")
+y["id"] = 1
+x["all"][0] = z
+y["id"] = 7
+print("index ${h["all"][0]["id"]}")
+val a: N = { "id": 1, "kids": [] }
+val b: N = { "id": 2, "kids": [] }
+push(b["kids"], { "id": 3, "kids": [] })
+val av: AnyVal = a
+val kids: AnyVal = b["kids"]
+av["kids"] = kids
+push(b["kids"], { "id": 4, "kids": [] })
+print("list ${length(a["kids"])}")
+"#);
+    assert_eq!(output, vec!["field 5", "push 6", "index 7", "list 2"]);
+}
+
+#[test]
+fn test_a_list_stored_into_typed_record_lists_stays_shared() {
+    let output = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+type P = { "a": Int32, "t": Int32[] }
+type Rows = P[][]
+type ByKey = { String: P[] }
+val d: AnyVal = [[{ "a": 1, "t": [1] }]]
+val m: AnyVal = { "k": [{ "a": 1, "t": [1] }] }
+val mine: AnyVal = [{ "a": 2, "t": [] }]
+val other: AnyVal = [{ "a": 2, "t": [] }]
+val go = (): Null =>
+  if d is Rows && m is ByKey then
+    val typed: Rows = d
+    val typedMap: ByKey = m
+    push(d, mine)
+    push(mine, { "a": 3, "t": [] })
+    m["m"] = other
+    push(other, { "a": 4, "t": [] })
+    print(typed[1])
+    print(typedMap["m"])
+  else print("no")
+  return null
+go()
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"[{"a": 2, "t": []}, {"a": 3, "t": []}]"#,
+            r#"[{"a": 2, "t": []}, {"a": 4, "t": []}]"#,
+        ]
+    );
+}
+
+#[test]
 fn test_tuple_literal_of_a_type_parameter_is_a_tuple_in_every_position() {
     let src = include_str!("../fixtures/generic_tuple_positions.lin");
     let want: Vec<String> = include_str!("../fixtures/generic_tuple_positions.out").lines().map(String::from).collect();

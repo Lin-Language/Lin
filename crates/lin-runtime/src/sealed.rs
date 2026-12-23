@@ -1179,6 +1179,15 @@ pub unsafe fn record_array_from_fields<'a>(
     arr
 }
 
+/// The boxed value of a list or map field, carrying the shape its row has.
+#[inline]
+unsafe fn stamp_field(shape: *const u8, boxed: *mut u8) -> *mut u8 {
+    if !shape.is_null() {
+        crate::shape::lin_shape_stamp(boxed as *const crate::tagged::TaggedVal, shape as *const _);
+    }
+    boxed
+}
+
 /// Box one field of a sealed struct (identified by its struct-relative `offset`, `nkind`, and
 /// `nested` named-desc pointer) into a fresh +1-owned TaggedVal*. The caller OWNS the returned
 /// box and must `lin_tagged_release` it.
@@ -1201,7 +1210,8 @@ pub(crate) unsafe fn box_field_value(
 ) -> *mut u8 {
     use crate::tagged::{TAG_INT32, TAG_INT64, TAG_UINT64, TAG_FLOAT64, TAG_BOOL, TAG_MAP, alloc_tagged};
     let slot = sealed.add(offset as usize);
-    let _ = nested; // carried for API symmetry; NKIND_SEALED uses lin_box_record (reads desc from struct header)
+    // A list, map or union field's nested slot is its shape; NKIND_SEALED reads the descriptor from
+    // the struct header.
     match NKind::from_u32(nkind) {
         Some(NKind::Int32) => {
             let v = *(slot as *const i32);
@@ -1257,13 +1267,13 @@ pub(crate) unsafe fn box_field_value(
             let p = *(slot as *const *mut u8);
             if p.is_null() { return std::ptr::null_mut(); }
             crate::memory::lin_rc_retain(p as *mut u32);
-            crate::tagged::lin_box_array(p)
+            stamp_field(nested, crate::tagged::lin_box_array(p))
         }
         Some(NKind::Map) => {
             let p = *(slot as *const *mut u8);
             if p.is_null() { return std::ptr::null_mut(); }
             crate::memory::lin_rc_retain(p as *mut u32);
-            crate::tagged::lin_box_map(p)
+            stamp_field(nested, crate::tagged::lin_box_map(p))
         }
         Some(NKind::Sealed) => {
             let p = *(slot as *const *mut u8);
@@ -1380,6 +1390,11 @@ pub unsafe fn named_desc_same(a: *const u8, b: *const u8) -> bool {
         // tagged field are never proven the same type here (they are copied, not aliased).
         if ka == NKIND_TAGGED {
             return false;
+        }
+        // A list or map row's nested slot is the field's shape, which is no part of the layout: a
+        // parsed record states none.
+        if ka == lin_common::tags::NKIND_ARRAY || ka == lin_common::tags::NKIND_MAP {
+            continue;
         }
         // A sum-typed row's nested slot is the sum's projector FUNCTION (not a descriptor): same type
         // iff the same function. Never walk it as a descriptor.
@@ -1784,40 +1799,6 @@ pub unsafe fn record_get_field_found_desc(sealed: *const u8, named_desc: *const 
     }
 }
 
-/// Panic when the value written through a runtime key is not of the target field's kind (it would be
-/// packed into a row of the wrong shape). A `Null`/missing value is only accepted by a tagged slot.
-unsafe fn check_set_field_kind(nkind: u32, val: *const u8, key: &[u8]) {
-    use crate::tagged::{
-        TAG_ARRAY, TAG_BOOL, TAG_FLOAT32, TAG_FLOAT64, TAG_INT32, TAG_INT64, TAG_MAP, TAG_RECORD, TAG_STR, TAG_UINT64,
-    };
-    let tag = if val.is_null() { crate::tagged::TAG_NULL } else { *val };
-    let numeric = matches!(tag, TAG_INT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64);
-    let ok = match NKind::from_u32(nkind) {
-        Some(NKind::Tagged) => true,
-        Some(NKind::Str) => tag == TAG_STR,
-        Some(NKind::Array) => tag == TAG_ARRAY,
-        Some(NKind::Map) => tag == TAG_MAP,
-        // A nullable record field (`R | Null`) is a raw nullable pointer: `null` clears it.
-        Some(NKind::Sealed) => tag == TAG_RECORD || tag == TAG_MAP || tag == crate::tagged::TAG_NULL,
-        Some(NKind::Bool) => tag == TAG_BOOL,
-        // A sum-typed field is a `*SumNode` projected by a per-type generated function the runtime
-        // cannot reach: it cannot be written through a runtime key. Refuse it explicitly.
-        Some(NKind::SumNode) => {
-            let mut m = String::from("Runtime error: the sum-typed record field `");
-            m.push_str(&String::from_utf8_lossy(key));
-            m.push_str("` cannot be written through a runtime key; assign it with a literal key");
-            crate::fault::runtime_fault(&m);
-        }
-        Some(NKind::Int32 | NKind::Int64 | NKind::UInt64 | NKind::Float64 | NKind::Float32 | NKind::Bool | NKind::UInt32 | NKind::UInt16 | NKind::UInt8 | NKind::Int16 | NKind::Int8) | None => numeric,
-    };
-    if !ok {
-        let mut m = String::from("Runtime error: the value written to the record field `");
-        m.push_str(&String::from_utf8_lossy(key));
-        m.push_str("` is not of the field's type");
-        crate::fault::runtime_fault(&m);
-    }
-}
-
 /// Dynamic-key WRITE into a packed record: `rec[k] = v` where `k` is not a compile-time literal.
 /// Finds the field named `key` and stores `val` (a borrowed `TaggedVal*`) converted to the field's
 /// slot kind: the old heap value is released, the new one retained (the box keeps its own
@@ -1861,7 +1842,22 @@ pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_
         crate::fault::runtime_fault(&m);
     };
     let slot = sealed.add(offset as usize);
-    check_set_field_kind(nkind, val, key_bytes);
+    if nkind == lin_common::tags::NKIND_SUMNODE {
+        // A sum-typed field is projected by a per-type generated function the runtime cannot reach.
+        let mut m = String::from("Runtime error: the sum-typed record field `");
+        m.push_str(&String::from_utf8_lossy(key_bytes));
+        m.push_str("` cannot be written through a runtime key; assign it with a literal key");
+        crate::fault::runtime_fault(&m);
+    }
+    let null = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
+    let given = if val.is_null() { &null } else { &*(val as *const crate::tagged::TaggedVal) };
+    let converted = match crate::shape::conform_field(nkind, nested, given) {
+        Ok(converted) => converted,
+        Err(crate::shape::Misfit::Value(detail) | crate::shape::Misfit::Field(_, detail)) => {
+            crate::shape::Misfit::Field(String::from_utf8_lossy(key_bytes).into_owned(), detail).fault("record")
+        }
+    };
+    let val = converted.as_ref().map_or(val, |c| &c.0 as *const crate::tagged::TaggedVal as *const u8);
     if nkind == NKIND_TAGGED {
         lin_tagged_slot_set(slot, val);
         return;
@@ -2074,7 +2070,7 @@ mod named_desc_tests {
         for (name, v) in [("x", xv), ("y", yv)] {
             let key = crate::string::lin_string_from_bytes(name.as_ptr(), name.len() as u32);
             let tv = TaggedVal { tag: TAG_INT32, _pad: [0; 7], payload: v as i64 as u64 };
-            crate::map::lin_map_set(map, key, &tv);
+            crate::map::map_store(map, key, &tv);
             crate::string::lin_string_release(key);
         }
         map
@@ -2176,7 +2172,7 @@ mod named_desc_tests {
             for (name, val) in [("a", 3.0f64), ("b", 4.5f64)] {
                 let key = crate::string::lin_string_from_bytes(name.as_ptr(), name.len() as u32);
                 let tv = TaggedVal { tag: TAG_FLOAT64, _pad: [0; 7], payload: val.to_bits() };
-                crate::map::lin_map_set(src_map, key, &tv);
+                crate::map::map_store(src_map, key, &tv);
                 crate::string::lin_string_release(key);
             }
             let heap_desc = build_heap_desc_from_named_desc(named.as_ptr());
@@ -2220,11 +2216,11 @@ mod named_desc_tests {
             let map = crate::map::lin_map_alloc(2, crate::map::KEY_KIND_STRING);
             let kname = crate::string::lin_string_from_bytes(b"name".as_ptr(), 4);
             let tv_name = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: s as u64 };
-            crate::map::lin_map_set(map, kname, &tv_name); // retains: s rc -> 2
+            crate::map::map_store(map, kname, &tv_name); // retains: s rc -> 2
             crate::string::lin_string_release(kname);
             let kn = crate::string::lin_string_from_bytes(b"n".as_ptr(), 1);
             let tv_n = TaggedVal { tag: TAG_INT32, _pad: [0; 7], payload: 42u64 };
-            crate::map::lin_map_set(map, kn, &tv_n);
+            crate::map::map_store(map, kn, &tv_n);
             crate::string::lin_string_release(kn);
             crate::string::lin_string_release(s); // drop our construction ref: map is sole owner (rc 1)
             assert_eq!((*s).refcount, 1);
