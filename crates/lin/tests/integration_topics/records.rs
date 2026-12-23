@@ -10419,6 +10419,167 @@ fn test_nested_record_parameter_calls_check_in_linear_time() {
     }
 }
 
+// A write to the record's own field through a generic record parameter reaches the caller's record
+// (#1114).
+#[test]
+fn test_writes_through_a_generic_record_parameter_reach_the_record() {
+    check_shared(
+        r##"import { print } from "std/io"
+type $T = { "n": Int32, "s": String }
+type O = { "p": $T, "q": Int32 }
+val set = <T>(h: { "p": T, "q": Int32 }): Null =>
+  h["q"] = h["q"] + 1
+  return null
+val deep = <T>(x: { "h": { "p": T, "q": Int32 } }): Null =>
+  set(x["h"])
+  x["h"]["q"] = x["h"]["q"] + 10
+  return null
+val o: O = { "p": { "n": 1, "s": "a" }, "q": 1 }
+set(o)
+print(o["q"])
+deep({ "h": o })
+print(o["q"])
+val w = { "p": "x", "q": 1, "extra": true }
+set(w)
+print(w["q"])
+"##,
+        &["2", "13", "2"],
+    );
+}
+
+// A function calling itself with its parameter wrapped in another record needs a new layout at every
+// level: the deeper levels share one copy of the function (#1114).
+#[test]
+fn test_recursion_with_a_wrapped_record_parameter() {
+    check_shared(
+        r##"import { print } from "std/io"
+val generic = <T>(h: { "p": T, "q": Int32 }, n: Int32): Int32 =>
+  h["q"] = h["q"] + 1
+  if n == 0 then
+    return h["q"]
+  return generic({ "p": h, "q": 0 }, n - 1)
+val inline = (h: { "q": Int32 }, n: Int32): Int32 =>
+  h["q"] = h["q"] + 1
+  if n == 0 then
+    return h["q"]
+  return inline({ "p": h, "q": 0 }, n - 1)
+val even = <T>(h: { "p": T, "q": Int32 }, n: Int32): Int32 =>
+  h["q"] = h["q"] + 1
+  if n == 0 then
+    return h["q"]
+  return odd({ "p": h, "q": 0 }, n - 1)
+val odd = <U>(h: { "p": U, "q": Int32 }, n: Int32): Int32 =>
+  if n == 0 then
+    return h["q"]
+  return even({ "p": h, "q": 0 }, n - 1)
+val wrap = <T>(x: T, n: Int32): Int32 => if n == 0 then 7 else wrap({ "p": x }, n - 1)
+val a = { "p": 1, "q": 0 }
+print(generic(a, 2000))
+print(a["q"])
+val b = { "p": 1, "q": 0 }
+print(inline(b, 2000))
+print(b["q"])
+print(wrap(1, 2000))
+val c = { "p": 1, "q": 0 }
+print(even(c, 2000))
+print(c["q"])
+"##,
+        &["1", "1", "1", "1", "7", "1", "1"],
+    );
+}
+
+// A generic record parameter called with more layouts than the specialisation budget shares one copy
+// of the function for the rest, and every write still reaches its record (#1114).
+#[test]
+fn test_a_generic_record_parameter_called_with_many_layouts_is_bounded() {
+    let mut src = String::from(
+        r#"import { print } from "std/io"
+val set = <T>(h: { "q": Int32, "p": T }): Null =>
+  h["q"] = h["q"] + 1
+  return null
+var sum = 0
+"#,
+    );
+    for i in 0..80 {
+        src.push_str(&format!(
+            "val v{i} = {{ \"p\": 1, \"q\": {i}, \"x{i}\": 0 }}\nset(v{i})\nsum = sum + v{i}[\"q\"]\n"
+        ));
+    }
+    src.push_str("print(sum)\n");
+    let (stderr, out) = run_with_spec_budget(&src, "4");
+    assert!(stderr.contains("exceeded the specialization budget of 4"), "{stderr}");
+    assert_eq!(out, vec!["3240"]);
+}
+
+// Mutual recursion that wraps the parameter in a list and in a record, and a self-call with the two
+// type parameters swapped (#1114).
+#[test]
+fn test_wrapping_and_swapping_recursion_through_generic_record_parameters() {
+    check_shared(
+        r##"import { print } from "std/io"
+val g = <T>(h: { "p": T }, n: Int32): Int32 => if n == 0 then 9 else k({ "p": [h] }, n - 1)
+val k = <T>(h: { "p": T }, n: Int32): Int32 => if n == 0 then 10 else g({ "p": { "v": h } }, n - 1)
+val two = <A, B>(h: { "a": A, "b": B }, n: Int32): Int32 =>
+  if n == 0 then 11 else two({ "a": h["b"], "b": h["a"] }, n - 1)
+print(g({ "p": 1 }, 51))
+print(two({ "a": 1, "b": "s" }, 2001))
+"##,
+        &["10", "11"],
+    );
+}
+
+// Destructuring an inline or generic record parameter reads each field at its declared type, whatever
+// the type the caller's record holds it at (#1114).
+#[test]
+fn test_destructuring_a_record_parameter_in_a_loop() {
+    check_shared(
+        r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+type R = { "n": Int32, "s": String }
+type Node = { "v": Int32, "next": Node | Null, "s": String }
+type H = { "r": R, "s": String, "o": R | Null }
+val tail: Node = { "v": 2, "next": null, "s": "b" }
+val node: Node = { "v": 1, "next": tail, "s": "a" }
+val h: H = { "r": { "n": 1, "s": "a" }, "s": "s${1}", "o": { "n": 4, "s": "d" } }
+val follow = <T>({ next }: { "v": Int32, "next": T, "s": String }): T => next
+val nextInline = ({ next }: { "v": Int32, "next": Node | Null, "s": String }): Node | Null => next
+val several = <T>({ r, s, o }: { "r": T, "s": String, "o": R | Null }) => "${r} ${s} ${o}"
+val nested = <T>({ "r": { "n": m, "s": t }, k }: { "r": R, "k": T }) => "${m} ${t} ${k}"
+val wider = ({ s, o }: { "s": String | Null, "o": { "n": Int32 } | Null }) => "${s} ${o}"
+val widerVal = <T>(q: { "s": String | Int32, "k": T }) =>
+  val { s, k } = q
+  return "${s} ${k}"
+var last = ""
+range(0, 50).for(i =>
+  val inLambda = ({ s, r }: { "s": String, "r": R }) => "${s} ${r["n"]}"
+  last = "${follow(node)}; ${nextInline(node)}; ${several(h)}; ${nested({ "r": h["r"], "k": "k${i}" })}"
+  last = "${last}; ${wider(h)}; ${widerVal({ "s": "w${i}", "k": i })}; ${inLambda(h)}; ${[h].map(inLambda)}"
+)
+print(last)
+"##,
+        &[concat!(
+            r#"{"v": 2, "next": null, "s": "b"}; {"v": 2, "next": null, "s": "b"}; "#,
+            r#"{"n": 1, "s": "a"} s1 {"n": 4, "s": "d"}; 1 a k49; s1 {"n": 4}; w49 49; s1 1; ["s1 1"]"#
+        )],
+    );
+}
+
+// A destructured nullable record field is the record, whether the argument is a literal or a typed
+// value (#1114).
+#[test]
+fn test_destructuring_a_nullable_record_field_keeps_the_record() {
+    check_shared(
+        r##"import { print } from "std/io"
+type $T = { "x": Int32 }
+val f = ({ v }: { "v": $T | Null }): $T | Null => v
+print(f({ "v": { "x": 3 } }))
+val q: { "v": $T | Null } = { "v": { "x": 4 } }
+print(f(q))
+"##,
+        &[r#"{"x": 3}"#, r#"{"x": 4}"#],
+    );
+}
+
 const FROM_JSON_ERROR_PRELUDE: &str = r#"import { print } from "std/io"
 import { fromJson } from "std/json"
 import { readJson } from "std/fs"

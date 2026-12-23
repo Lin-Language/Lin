@@ -94,7 +94,7 @@ benchmarks/compare/raptor/bench.sh
 Each language's `bench` entry point:
 - node:   `node bench.js [dataDir]`
 - go:     `go run ./cmd/bench [dataDir]`
-- rust:   `cargo run --release --bin bench -- [dataDir]`
+- rust:   `RUSTFLAGS="-C target-cpu=native" cargo run --release --bin bench -- [dataDir]` (`bench.sh` sets this; Lin is also built for the host CPU)
 - lin:    `target/release/lin run lin-manually-typed/src/bench.lin` (data dir hardcoded)
 
 All emit the same `LOAD/PREP/GROUP/RANGE/DIGEST` line format, which `bench.sh` parses.

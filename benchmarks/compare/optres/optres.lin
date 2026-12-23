@@ -51,9 +51,7 @@ range(0, EVENTS).for(_ =>
   state = (state * 16807i64) % 2147483647i64
   val x = state % M
   val first = halve(x)
-  val second = match first
-    is Int64 => halve(first)
-    else => null
+  val second = if first == null then null else halve(first)
   match second
     is Int64 => sumA = sumA + second
     else => misses = misses + 1i64

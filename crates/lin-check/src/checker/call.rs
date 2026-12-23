@@ -806,10 +806,11 @@ impl Checker {
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
         let typed = self.infer_call_proven(func, args, partial, span)?;
-        match self.split_source.take() {
-            Some(source) => self.split_call_on_stream(func, args, span, source),
-            None => Ok(typed),
+        let sources = std::mem::take(&mut self.split_sources);
+        if sources.is_empty() {
+            return Ok(typed);
         }
+        self.split_call_on_stream(func, args, span, sources)
     }
 
     fn infer_call_proven(
@@ -1347,17 +1348,24 @@ impl Checker {
                             } else {
                                 self.collect_and_save_subs_no_clobber(orig_param_ty, &typed.ty(), &mut subs);
                             }
+                            // A generic record parameter binds its type parameters from the fields.
+                            if let Some(Type::Object { fields, .. }) = crate::compat::record_bound_of(orig_param_ty) {
+                                if fields.values().any(super::expr::type_mentions_generic_tv) {
+                                    let bound = Type::object(fields);
+                                    let actual = self.expand_named_aliases(&typed.ty());
+                                    self.collect_and_save_subs_no_clobber(&bound, &actual, &mut subs);
+                                }
+                            }
                         }
                         partially_typed[i] = Some(typed);
                     }
                     // A source that may be a stream is split here, before the rest of the call is
                     // typed: each branch types it for itself.
-                    if i == 0 && !partial {
-                        if let Some(source) = partially_typed[0].take_if(|t| self.splits_on_stream(func, t)) {
-                            self.in_tail_position = prev_tail;
-                            self.split_source = Some(source);
-                            return Ok(TypedExpr::NullLit(span));
-                        }
+                    // (`concat` has a second source)
+                    if !partial && partially_typed[i].as_ref().is_some_and(|t| self.splits_on_stream(func, i, t)) {
+                        self.in_tail_position = prev_tail;
+                        self.split_sources = partially_typed.drain(..=i).flatten().collect();
+                        return Ok(TypedExpr::NullLit(span));
                     }
                 }
                 // Second sub-pass: collect substitutions from the deferred integer-literal and empty
@@ -1657,11 +1665,18 @@ impl Checker {
                 // converted like any value flowing into a closed record type).
                 for p in params.iter() {
                     if let Some(id) = &crate::compat::hidden_leaf_id(p) {
-                        if crate::compat::is_rigid_type_param(*id) { continue; }
-                        if let Some(Type::Object { fields: bf, .. }) = crate::compat::record_bound(*id) {
+                        if crate::compat::is_rigid_type_param(*id) && !poly_rec_own_ids.as_ref().is_some_and(|own| own.contains(id)) { continue; }
+                        if let Some(Type::Object { fields: mut bf, .. }) = crate::compat::record_bound(*id) {
+                            for field in bf.values_mut() {
+                                *field = apply_type_subs(field, &subs);
+                            }
                             let ok = match subs.get(id) {
                                 None => false,
-                                Some(t) => crate::compat::record_param_instance(*id, &self.expand_named_aliases(t), Some(&self.env), !matches!(p, Type::TypeVar(_))).is_some_and(|r| !matches!(&r, Type::Object { fields, .. } if *fields == bf) || matches!(self.expand_named_aliases(t), Type::Object { ref fields, sealed: true, .. } if *fields == bf)),
+                                Some(t) => {
+                                    let cand = self.expand_named_aliases(t);
+                                    let r = crate::compat::record_instance(bf.clone(), &cand, Some(&self.env), !matches!(p, Type::TypeVar(_)));
+                                    !matches!(&r, Type::Object { fields, .. } if *fields == bf) || matches!(cand, Type::Object { ref fields, sealed: true, .. } if *fields == bf)
+                                }
                             };
                             if !ok {
                                 subs.insert(*id, Type::object_sealing(bf));
@@ -2276,7 +2291,10 @@ impl Checker {
                         }
                     }
                 }
-                self.streamish_combinator_ret(callee, result_type, &arg0.ty())
+                // `concat` is lazy when either of its two sources is a stream.
+                let sources = if self.is_std_iter_concat(callee) { 2 } else { 1 };
+                let source = typed_args.iter().take(sources).map(|a| a.ty()).find(is_definitely_stream);
+                self.streamish_combinator_ret(callee, result_type, &source.unwrap_or_else(|| arg0.ty()))
             } else {
                 result_type
             }
