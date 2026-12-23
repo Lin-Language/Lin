@@ -1608,3 +1608,38 @@ fn test_to_string_of_a_known_type_boxes_nothing() {
         assert!(!body.contains("std_string_toString") && !body.contains("lin_box_"), "{name}:\n{body}");
     }
 }
+
+/// A widened number reads as the type it was widened to, also where the widening is the argument.
+#[test]
+fn test_to_string_keeps_a_numeric_widening() {
+    let src = r#"
+import { print } from "std/io"
+import { toString, join } from "std/string"
+import { map } from "std/iter"
+
+val each = (x: Float64, f: (Float64) => String): String => f(x)
+
+val go = (n: Int32, f: Float32, c: Boolean): Null =>
+  val a: Float64 = n
+  val b: Float64 = f
+  print("${toString(a)} ${toString(b)} ${each(n, toString)} ${each(f, toString)}")
+  print(toString(if c then n else 2.5))
+  print(toString(if c then f else 2.5))
+  val ns: Float64[] = [n, 2]
+  val fs: Float64[] = [f]
+  print("${ns.map(toString).join(",")} ${fs.map(toString).join(",")}")
+  print([1.5, n, f].map(toString).join(","))
+
+go(1, 0.1, true)
+"#;
+    assert_eq!(
+        run(src),
+        [
+            "1.0 0.10000000149011612 1.0 0.10000000149011612",
+            "1.0",
+            "0.10000000149011612",
+            "1.0,2.0 0.10000000149011612",
+            "1.5,1.0,0.10000000149011612",
+        ]
+    );
+}

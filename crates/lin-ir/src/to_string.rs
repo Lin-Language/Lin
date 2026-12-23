@@ -86,7 +86,7 @@ impl Pass {
         if self.to_string.contains(slot) {
             if let [value] = args.as_mut_slice() {
                 let value = match value {
-                    TypedExpr::Coerce { expr, .. } => expr.as_mut(),
+                    TypedExpr::Coerce { expr, to, .. } if to.is_any_val() => expr.as_mut(),
                     value => value,
                 };
                 if has_own_text(&value.ty()) {
@@ -117,21 +117,19 @@ impl Pass {
     /// Whether `expr` is `toString` as a value: the function itself, or `x => toString(x)` with `x` of
     /// any type, whose own call has not been rewritten.
     fn is_to_string(&self, expr: &TypedExpr) -> bool {
-        match expr {
-            TypedExpr::LocalGet { slot, .. } => return self.to_string.contains(slot),
-            TypedExpr::Coerce { expr, .. } => return self.is_to_string(expr),
-            _ => {}
+        if let TypedExpr::LocalGet { slot, .. } = expr {
+            return self.to_string.contains(slot);
         }
         let TypedExpr::Function { params, body, .. } = expr else { return false };
         let ([param], TypedExpr::Call { func, args, partial: false, .. }) = (params.as_slice(), body.as_ref()) else {
             return false;
         };
         let value = match args.as_slice() {
-            [TypedExpr::Coerce { expr, .. }] => expr.as_ref(),
+            [TypedExpr::Coerce { expr, to, .. }] if to.is_any_val() => expr.as_ref(),
             [value] => value,
             _ => return false,
         };
-        matches!(param.ty, Type::TypeVar(u32::MAX))
+        param.ty.is_any_val()
             && matches!(func.as_ref(), TypedExpr::LocalGet { slot, .. } if self.to_string.contains(slot))
             && matches!(value, TypedExpr::LocalGet { slot, .. } if *slot == param.slot)
     }
