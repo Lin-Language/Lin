@@ -226,6 +226,9 @@ pub enum Intrinsic {
     FromJson {
         target: Box<Type>,
         named_defs: Vec<(String, Type)>,
+        /// Run `lin_view_as` instead: convert nothing but storage, and only where `target` needs
+        /// other storage than the value has (`lower::narrowed_chain`).
+        view: bool,
     },
     /// The address of the codegen-emitted static descriptor of the sealed record `record`, as an
     /// `Int64` (no args, no ownership: the global lives for the whole process). `heap == false` is
@@ -949,6 +952,13 @@ impl LinModule {
 /// via this predicate (adding them would double-retain match scrutinees and leak the tree).
 pub fn is_concrete_rc_ty(ty: &Type) -> bool {
     lin_check::classify::classify(ty).is_concrete_rc()
+}
+
+/// Whether any module reads a value through `lin_view_as`.
+pub fn program_reads_views(modules: &[&LinModule]) -> bool {
+    modules.iter().flat_map(|m| &m.functions).flat_map(|f| &f.blocks).flat_map(|b| &b.instructions).any(|i| {
+        matches!(i, Instruction::CallIntrinsic { intrinsic: Intrinsic::FromJson { view: true, .. }, .. })
+    })
 }
 
 /// Whether the program really spawns an async boundary: some function reachable from the entry module's top level

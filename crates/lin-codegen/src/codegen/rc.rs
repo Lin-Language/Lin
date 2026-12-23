@@ -137,6 +137,28 @@ impl<'ctx> Codegen<'ctx> {
         self.with_unwind_items(items, body)
     }
 
+    /// A call that writes a map entry, which faults on a read-only copy before it takes anything.
+    pub(crate) fn map_write(&mut self, f: FunctionValue<'ctx>, args: &[inkwell::values::BasicMetadataValueEnum<'ctx>]) {
+        self.with_unwind_before_consume(|cg| {
+            cg.builder.call(f, args, "");
+        });
+    }
+
+    /// [`Self::map_write`] of a value boxed for the call, released by the caller afterwards. A fault
+    /// frees the box, and what it holds too when that is `whole`ly the box's own.
+    pub(crate) fn map_write_boxed(&mut self, f: FunctionValue<'ctx>, args: &[inkwell::values::BasicMetadataValueEnum<'ctx>], boxed: Option<BasicValueEnum<'ctx>>, whole: bool) {
+        let mut items = self.unwind_before_consume.clone();
+        if let Some(val) = boxed.filter(|v| v.is_pointer_value()) {
+            let name = if whole { "lin_tagged_release" } else { "lin_tagged_free_box" };
+            let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+            let release = self.get_or_declare_fn(name, self.context.void_type().fn_type(&[ptr_ty.into()], false));
+            items.push(UnwindItem { val, release_fn: Some(release), ty: Type::Null, repr: Repr::Unknown, count: 1, shell: false, cell: None });
+        }
+        self.with_unwind_items(items, |cg| {
+            cg.builder.call(f, args, "");
+        });
+    }
+
     /// Run `body` with an unwind of its calls that also drops `extra`, on top of what the instruction holds.
     fn with_unwind_items<R>(&mut self, extra: Vec<UnwindItem<'ctx>>, body: impl FnOnce(&mut Self) -> R) -> R {
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();

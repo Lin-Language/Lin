@@ -46,6 +46,12 @@ static LIVE_BYTES: AtomicI64 = AtomicI64::new(0);
 /// Every allocation ever made (a cost measure: an extra box or clone per call shows up here).
 static TOTAL_ALLOCS: AtomicI64 = AtomicI64::new(0);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
+/// String appends done in place.
+static APPENDS: AtomicI64 = AtomicI64::new(0);
+
+pub(crate) fn note_append() {
+    APPENDS.fetch_add(1, Ordering::Relaxed);
+}
 
 struct StackBuf {
     buf: [u8; 160],
@@ -74,6 +80,14 @@ extern "C" fn report() {
     );
     unsafe {
         libc::write(2, out.buf.as_ptr() as *const libc::c_void, out.len);
+    }
+    let appends = APPENDS.load(Ordering::SeqCst);
+    if appends > 0 {
+        let mut out = StackBuf { buf: [0; 160], len: 0 };
+        let _ = writeln!(out, "STRING_APPENDS: {appends}");
+        unsafe {
+            libc::write(2, out.buf.as_ptr() as *const libc::c_void, out.len);
+        }
     }
 }
 

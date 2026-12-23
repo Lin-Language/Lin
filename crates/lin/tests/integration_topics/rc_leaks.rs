@@ -11456,6 +11456,40 @@ print("done")
     );
 }
 
+#[test]
+fn test_appending_to_strings_does_not_leak_per_call() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"import {{ print }} from "std/io"
+import {{ range, for, reduce, length }} from "std/iter"
+
+type R = {{ "s": String }}
+
+val tail = (s: String, i: Int32): String =>
+  if i == 5 then s
+  else tail("${{s}}t${{i}}", i + 1)
+
+var g = ""
+val step = (i: Int32) =>
+  var s = "s"
+  val before = s
+  range(0, 3).for(j => s = "${{s}}${{j}}")
+  var r: R = {{ "s": before }}
+  r["s"] = "${{r["s"]}}${{s}}"
+  val folded = range(0, 3).reduce(s, (a, j) => "${{a}}${{j}}")
+  g = "${{tail(folded, 0)}}${{r["s"]}}"
+  g = "${{g}}${{i}}"
+
+range(0, {n}).for(i => step(i))
+print("${{length(g)}}")
+"#
+            )
+        },
+        "string_append",
+    );
+}
+
 // Every way of writing a reducer, faulting on the second element so the accumulator being held is one the first
 // call made.
 const REDUCE_FAULT_SRC: &str = r#"import { print } from "std/io"
