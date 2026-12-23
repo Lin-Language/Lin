@@ -316,3 +316,254 @@ fn scan_disabled() -> bool {
     static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *R.get_or_init(|| std::env::var_os("LIN_NO_SCAN_UNROLL").is_some())
 }
+
+/// Constant-trip counted loops of the `range` combinators, in one module.
+#[derive(Default)]
+pub struct RangeLoops {
+    /// The back edges to unroll fully: the blocks of each function that jump back to such a loop's header.
+    pub latches: HashMap<FuncId, HashSet<BlockId>>,
+    /// Functions to inline: every loop they have is in `latches`, and they are only worth unrolling in
+    /// their caller (too big for LLVM to inline once unrolled, like the thin drivers above).
+    pub inline: HashSet<FuncId>,
+}
+
+/// `range(a, b).for(…)` and `.reduce(…)` over small constant bounds, such as a fixed pair loop
+/// `range(0, 4).for(i => range(i + 1, 5).for(…))`. LLVM leaves a nest like that looped: the inner bound
+/// only becomes constant once the outer loop is unrolled, which it does not do unasked.
+///
+/// A loop is chosen when both bounds are constants or counters of an enclosing chosen loop plus a
+/// constant, it runs at most [`MAX_TRIP`] times, and its body is arithmetic, flat scalar array reads and
+/// writes, and calls to leaves (no allocation, closure or other loop). A nest expanding past
+/// [`MAX_EXPANDED`] instructions is left alone.
+pub fn constant_trip_range_loops(module: &LinModule) -> RangeLoops {
+    let mut out = RangeLoops::default();
+    if disabled() {
+        return out;
+    }
+    let calls_to = |f: &LinFunction| {
+        module
+            .functions
+            .iter()
+            .flat_map(|g| g.blocks.iter())
+            .flat_map(|b| b.instructions.iter())
+            .filter(|i| match i {
+                Instruction::Call { callee: CallTarget::Direct(c), .. } => *c == f.id,
+                Instruction::Call { callee: CallTarget::Named(n), .. } => f.name.as_deref() == Some(n.as_str()),
+                _ => false,
+            })
+            .count()
+    };
+    for f in &module.functions {
+        let loops = natural_loops(f);
+        if loops.is_empty() {
+            continue;
+        }
+        let Some(chosen) = small_counted_loops(module, f, &loops) else { continue };
+        if chosen.is_empty() {
+            continue;
+        }
+        let all = chosen.len() == loops.len();
+        out.latches.insert(f.id, chosen.iter().map(|l| l.latch).collect());
+        let inlinable = all
+            && !f.is_closure
+            && f.name.as_deref() != Some("main")
+            && f.blocks.iter().flat_map(|b| b.instructions.iter()).all(|i| !matches!(i, Instruction::Call { .. }) || leaf_call_size(module, i).is_some())
+            && !f.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. }))
+            && (1..=MAX_CALL_SITES).contains(&calls_to(f));
+        if inlinable {
+            out.inline.insert(f.id);
+        }
+    }
+    out
+}
+
+struct Loop {
+    header: BlockId,
+    latch: BlockId,
+    body: HashSet<BlockId>,
+}
+
+/// One loop per back edge of `f`.
+fn natural_loops(f: &LinFunction) -> Vec<Loop> {
+    let successors: HashMap<BlockId, Vec<BlockId>> = f
+        .blocks
+        .iter()
+        .map(|b| {
+            let next = match &b.terminator {
+                Terminator::Jump(t) => vec![*t],
+                Terminator::CondJump { then_block, else_block, .. } => vec![*then_block, *else_block],
+                Terminator::Switch { cases, default, .. } => cases.iter().map(|c| c.1).chain([*default]).collect(),
+                Terminator::Return(_) | Terminator::TailCall { .. } | Terminator::Unreachable => vec![],
+            };
+            (b.id, next)
+        })
+        .collect();
+    let mut predecessors: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+    for (from, next) in &successors {
+        for to in next {
+            predecessors.entry(*to).or_default().push(*from);
+        }
+    }
+    let Some(entry) = f.blocks.first().map(|b| b.id) else { return Vec::new() };
+    // Depth-first search: an edge to a block still on the stack is a back edge.
+    let mut on_stack = HashSet::from([entry]);
+    let mut seen = HashSet::from([entry]);
+    let mut stack = vec![(entry, 0usize)];
+    let mut back_edges = Vec::new();
+    while let Some((block, k)) = stack.pop() {
+        let Some(&next) = successors.get(&block).and_then(|s| s.get(k)) else {
+            on_stack.remove(&block);
+            continue;
+        };
+        stack.push((block, k + 1));
+        if on_stack.contains(&next) {
+            back_edges.push((block, next));
+        } else if seen.insert(next) {
+            on_stack.insert(next);
+            stack.push((next, 0));
+        }
+    }
+    back_edges
+        .into_iter()
+        .map(|(latch, header)| {
+            let mut body = HashSet::from([header]);
+            let mut todo = vec![latch];
+            while let Some(b) = todo.pop() {
+                if body.insert(b) {
+                    todo.extend(predecessors.get(&b).into_iter().flatten().copied());
+                }
+            }
+            Loop { header, latch, body }
+        })
+        .collect()
+}
+
+/// The size of the leaf `call` runs, `None` when it is not a call to a leaf or an imported function.
+fn leaf_call_size(module: &LinModule, call: &Instruction) -> Option<usize> {
+    let Instruction::Call { callee, .. } = call else { return None };
+    let target = match callee {
+        CallTarget::Direct(g) => Some(module.function(*g)?),
+        CallTarget::Named(n) => module.functions.iter().find(|g| g.name.as_deref() == Some(n.as_str())),
+        CallTarget::Indirect(_) => return None,
+    };
+    match target {
+        None => Some(1),
+        Some(g) => is_leaf(module, g).then(|| size_of(g)),
+    }
+}
+
+/// The instructions `i` expands to in an unrolled body, `None` when a body holding it is not unrolled.
+fn unrolled_size(module: &LinModule, i: &Instruction) -> Option<usize> {
+    use lin_check::types::Type;
+    let flat_list = |ty: &Type| matches!(ty, Type::Array(e) if e.is_flat_scalar());
+    match i {
+        Instruction::Const { .. }
+        | Instruction::Copy { .. }
+        | Instruction::Phi { .. }
+        | Instruction::Unary { .. }
+        | Instruction::Binary { .. }
+        | Instruction::Coerce { .. }
+        | Instruction::CallIntrinsic { .. }
+        | Instruction::GlobalValGet { .. }
+        | Instruction::GlobalValSet { .. }
+        | Instruction::Retain { .. }
+        | Instruction::Release { .. }
+        | Instruction::DebugDeclare { .. } => Some(1),
+        Instruction::Index { obj_ty, .. } | Instruction::IndexSet { obj_ty, .. } => flat_list(obj_ty).then_some(1),
+        Instruction::Call { .. } => leaf_call_size(module, i),
+        _ => None,
+    }
+}
+
+/// The loops of `f` to unroll, or `None` when the nests among them come to too much code.
+fn small_counted_loops<'a>(module: &LinModule, f: &LinFunction, loops: &'a [Loop]) -> Option<Vec<&'a Loop>> {
+    let defs: HashMap<Temp, &Instruction> = f
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter_map(|i| crate::liveness::instr_use_def(i).1.first().map(|d| (*d, i)))
+        .collect();
+    let mut order: Vec<&Loop> = loops.iter().collect();
+    // Outer loops first, so a counter is ranged before a bound that uses it.
+    order.sort_by_key(|l| (std::cmp::Reverse(l.body.len()), l.header.0));
+    let mut counters: HashMap<Temp, (i64, i64)> = HashMap::new();
+    let mut trips: HashMap<BlockId, usize> = HashMap::new();
+    for l in &order {
+        let Some(header) = f.blocks.iter().find(|b| b.id == l.header) else { continue };
+        let Terminator::CondJump { cond, .. } = header.terminator else { continue };
+        let Some(Instruction::Binary { op: BinOp::Lt, lhs: counter, rhs: end, .. }) = defs.get(&cond) else { continue };
+        let Some(Instruction::Phi { incomings, .. }) = defs.get(counter) else { continue };
+        let [(a, a_from), (b, b_from)] = incomings.as_slice() else { continue };
+        let (start, next) = if *a_from == l.latch { (b, a) } else if *b_from == l.latch { (a, b) } else { continue };
+        let by_one = matches!(defs.get(next), Some(Instruction::Binary { op: BinOp::Add, lhs, rhs, .. })
+            if lhs == counter && matches!(defs.get(rhs), Some(Instruction::Const { val: Const::Int(1, _), .. })));
+        let (Some(start), Some(end)) = (interval(*start, &defs, &counters, 0), interval(*end, &defs, &counters, 0)) else {
+            continue;
+        };
+        let trip = end.1.saturating_sub(start.0);
+        if by_one && (1..=MAX_TRIP).contains(&trip) {
+            counters.insert(*counter, (start.0, end.1 - 1));
+            trips.insert(l.header, trip as usize);
+        }
+    }
+    // Innermost first: a loop is chosen only if every loop inside it is.
+    let mut expanded: HashMap<BlockId, usize> = HashMap::new();
+    let mut chosen = Vec::new();
+    for l in order.iter().rev() {
+        let Some(&trip) = trips.get(&l.header) else { continue };
+        let inner: Vec<&&Loop> = order.iter().filter(|m| m.header != l.header && l.body.contains(&m.header)).collect();
+        if inner.iter().any(|m| !expanded.contains_key(&m.header)) {
+            continue;
+        }
+        // The loops directly inside `l`, whose expansion already counts those inside them.
+        let direct: Vec<&&&Loop> = inner
+            .iter()
+            .filter(|m| !inner.iter().any(|o| o.header != m.header && o.body.contains(&m.header)))
+            .collect();
+        let own: Option<usize> = f
+            .blocks
+            .iter()
+            .filter(|b| l.body.contains(&b.id) && !direct.iter().any(|m| m.body.contains(&b.id)))
+            .flat_map(|b| b.instructions.iter())
+            .map(|i| unrolled_size(module, i))
+            .sum();
+        let Some(own) = own else { continue };
+        let total = trip.saturating_mul(own.saturating_add(direct.iter().map(|m| expanded[&m.header]).sum()));
+        if total > MAX_EXPANDED {
+            return None;
+        }
+        expanded.insert(l.header, total);
+        chosen.push(*l);
+    }
+    let outermost: usize = chosen
+        .iter()
+        .filter(|l| !chosen.iter().any(|o| o.header != l.header && o.body.contains(&l.header)))
+        .map(|l| expanded[&l.header])
+        .sum();
+    (outermost <= MAX_EXPANDED).then_some(chosen)
+}
+
+/// The least and greatest value of the integer `t`, from constants and ranged loop counters.
+fn interval(t: Temp, defs: &HashMap<Temp, &Instruction>, counters: &HashMap<Temp, (i64, i64)>, depth: u8) -> Option<(i64, i64)> {
+    if let Some(range) = counters.get(&t) {
+        return Some(*range);
+    }
+    if depth > 8 {
+        return None;
+    }
+    let of = |t: Temp| interval(t, defs, counters, depth + 1);
+    match defs.get(&t)? {
+        Instruction::Const { val: Const::Int(v, _), .. } => Some((*v, *v)),
+        Instruction::Copy { src, .. } => of(*src),
+        Instruction::Coerce { src, from_ty, to_ty, .. } if is_int(from_ty) && is_int(to_ty) => of(*src),
+        Instruction::Binary { op, lhs, rhs, .. } => {
+            let (a, b) = (of(*lhs)?, of(*rhs)?);
+            match op {
+                BinOp::Add => Some((a.0.checked_add(b.0)?, a.1.checked_add(b.1)?)),
+                BinOp::Sub => Some((a.0.checked_sub(b.1)?, a.1.checked_sub(b.0)?)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}

@@ -668,3 +668,89 @@ print(ordered(xs))
     let f = ir_function(&ir, "ordered");
     assert!(!f.contains("@lin_sealed_ptr_array_set"), "the merge stores records:\n{f}");
 }
+
+/// Ten pairs of five bodies: `range(0, 4).for` around `range(i + 1, 5).for`, and the same as `reduce`.
+const PAIR_LOOPS: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, reduce } from "std/iter"
+import { set } from "std/array"
+import { sqrt } from "std/math"
+
+val x: Float64[] = [1.0, 2.0, 4.0, 8.0, 16.0]
+val v: Float64[] = [0.0, 0.0, 0.0, 0.0, 0.0]
+
+val advance = (dt: Float64): Null =>
+  range(0, 4).for(i =>
+    range(i + 1, 5).for(j =>
+      val d = sqrt((x[i] - x[j]) * (x[i] - x[j]) + dt)
+      set(v, i, v[i] - d)
+      set(v, j, v[j] + d)
+    )
+  )
+
+val energy = (): Float64 =>
+  range(0, 5).reduce(0.0, (acc, i) =>
+    range(i + 1, 5).reduce(acc, (e, j) => e + sqrt(x[i] * x[j] + v[i]))
+  )
+
+val run = (step: Int32): Null =>
+  return if step >= 100 then
+    null
+  else
+    advance(0.5)
+    run(step + 1)
+
+run(0)
+print(toString(energy() > 0.0))
+print("${v}")
+"#;
+
+#[test]
+fn small_constant_range_loop_nests_are_unrolled() {
+    let want = run_env(PAIR_LOOPS, &[("LIN_NO_UNROLL_HINT", "1")]);
+    assert_eq!(run(PAIR_LOOPS), want);
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let [src, bin, ll] = ["lin", "bin", "ll"].map(|ext| ws.join(format!("target/lin_test_unroll_{id}.{ext}")));
+    let bin = bin.with_extension("");
+    fs::write(&src, PAIR_LOOPS).unwrap();
+    let out = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env_remove("LIN_NO_OPT")
+        .env_remove("LIN_SANITIZE")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let ir = fs::read_to_string(&ll).unwrap_or_default();
+    for path in [&src, &bin, &ll] {
+        let _ = fs::remove_file(path);
+    }
+    assert!(out.status.success(), "build failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    // One square root for each of the ten pairs, in each nest.
+    let roots = ir.matches("call double @llvm.sqrt.f64").count() + ir.matches("tail call double @llvm.sqrt.f64").count();
+    assert!(roots >= 20, "the pair loops stayed looped ({roots} square roots):\n{ir}");
+}
+
+#[test]
+fn unrolled_range_loops_fault_where_the_looped_ones_do() {
+    let src = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { async, await } from "std/async"
+val walk = (n: Int32): Int32 =>
+  val xs = [10, 20, 30]
+  var total = 0
+  range(0, 3).for(i =>
+    range(i, 4).for(j =>
+      total = total + xs[j] + n
+    )
+  )
+  return total
+print(await(async(() => walk(1))))
+"#;
+    let looped = run_env(src, &[("LIN_NO_UNROLL_HINT", "1")]);
+    // The two builds differ only in the source path the message names.
+    let fault = "lin:9:25: Runtime error: array index 3 out of bounds (len 3)";
+    assert!(looped[0].contains(fault), "{looped:?}");
+    assert!(run(src)[0].contains(fault));
+}
