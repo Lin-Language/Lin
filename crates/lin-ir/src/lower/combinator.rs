@@ -225,20 +225,6 @@ pub(crate) fn is_range_spec_name(name: &str) -> bool {
     base == "range"
 }
 
-/// A capture-less literal lambda usable for INLINING into a combinator loop (PERFORMANCE.md § Combinator inlining and fusion): a
-/// `TypedExpr::Function` with no captures. Returns its params + body so the caller can bind each
-/// param to a loop temp and lower the body inline — no closure alloc, no boxed indirect call. A
-/// capturing lambda or a non-literal callback (a stored/passed `Function` value) returns `None` and
-/// the caller falls back to the closure-call path.
-pub(crate) fn inlinable_lambda(expr: &TypedExpr) -> Option<(&[TypedParam], &TypedExpr)> {
-    match expr {
-        TypedExpr::Function { params, body, captures, .. } if captures.is_empty() => {
-            Some((params, body))
-        }
-        _ => None,
-    }
-}
-
 /// A literal lambda at a combinator call site that is inlinable EVEN IF it captures. Returns its
 /// params + body. The captured outer slots are NOT rebound by the inliner — when the body is spliced
 /// into the enclosing function, its `LocalGet`/`CellGet`/`CellSet`/`GlobalValGet`/`GlobalValSet` on a
@@ -262,8 +248,6 @@ pub(crate) fn inlinable_capturing_lambda<'a>(
     ctx: &LowerCtx,
 ) -> Option<(&'a [TypedParam], &'a TypedExpr)> {
     let TypedExpr::Function { params, body, captures, .. } = expr else { return None };
-    // Capture-less lambdas are handled by the existing `inlinable_lambda` fast path; this predicate
-    // is only consulted as the relaxed fallback, but accepting the empty case too is harmless.
     for cap in captures {
         if !capture_resolvable(cap, builder, ctx) {
             return None;
@@ -4499,12 +4483,11 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         _ => iter_elem_type(&arr_ty),
     };
 
-    let (lam_params, lam_body) = inlinable_lambda(&args[1])
-        .expect("lower_sort gated on a capture-less literal comparator by try_inline_scalar_sort");
-    let lam_params = lam_params.to_vec();
-    let lam_body = lam_body.clone();
-
     let arr = lower_expr(&args[0], builder, ctx);
+    let (lam_params, lam_body) = match inlinable_capturing_lambda(&args[1], builder, ctx) {
+        Some((params, body)) => (params.to_vec(), body.clone()),
+        None => comparator_as_lambda(&args[1], builder, ctx),
+    };
     let n = emit_iterable_len(arr, &arr_ty, builder); // Int64
 
     if let Some(flat) = FlatElemKind::from_type(&elem_ty) {
@@ -5217,6 +5200,39 @@ pub(crate) fn lower_entries_inline(
 
     builder.switch_to(exit);
     Some(builder.const_temp(Const::Null))
+}
+
+/// Any other comparator, evaluated once here, as `(a, b) => cmp(a, b)` for `lower_sort` to inline.
+fn comparator_as_lambda(cmp: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> (Vec<TypedParam>, TypedExpr) {
+    let ty = cmp.ty();
+    let Type::Function { params: param_tys, ret, .. } = &ty else {
+        unreachable!("try_inline_sort admits only function-typed comparators")
+    };
+    let span = cmp.span();
+    // An immutable binding is called where it stands, so a known function is called directly.
+    let fixed = matches!(cmp, TypedExpr::LocalGet { slot, .. }
+        if !ctx.global_var_slots.contains(slot) && !builder.cell_slots.contains_key(slot));
+    let func = if fixed {
+        cmp.clone()
+    } else {
+        let value = lower_expr(cmp, builder, ctx);
+        let slot = ctx.fresh_slot();
+        builder.slots.insert(slot, value);
+        TypedExpr::LocalGet { slot, ty: ty.clone(), span }
+    };
+    let params: Vec<TypedParam> = param_tys
+        .iter()
+        .map(|ty| TypedParam { slot: ctx.fresh_slot(), name: String::new(), ty: ty.clone(), default: None })
+        .collect();
+    let call = TypedExpr::Call {
+        func: Box::new(func),
+        args: params.iter().map(|p| TypedExpr::LocalGet { slot: p.slot, ty: p.ty.clone(), span }).collect(),
+        result_type: (**ret).clone(),
+        is_tail: false,
+        partial: false,
+        span,
+    };
+    (params, call)
 }
 
 /// `min(a, b)` over two Int64 temps via a select-style CondJump+phi. Used by `lower_sort` for the

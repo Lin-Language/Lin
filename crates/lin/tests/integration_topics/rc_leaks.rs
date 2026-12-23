@@ -11900,3 +11900,19 @@ g(r)
         assert_eq!(out, want);
     }
 }
+
+/// A stream callback's position is boxed for the call. Past the cached small integers the box is
+/// allocated, so it has to be freed after the callback returns.
+#[test]
+fn stream_callback_positions_do_not_leak() {
+    let source = r#"import { print } from "std/io"
+import { count, map, filter, take, reduce, for } from "std/iter"
+var seen = 0
+count(0).map((x, i) => i).filter(x => x % 2 == 0).take(40000).for((x, i) => seen = seen + 1)
+val total = count(0).take(80000).reduce(0, (acc, x) => acc + 1)
+print("${seen} ${total}")
+"#;
+    let Some((live, _)) = leak_counts_with_leak_runtime_env(source, "stream_positions", &[]) else { return };
+    assert!(live < 16, "stream pipeline leaks per element: live_allocs={live}");
+    assert_eq!(run(source), vec!["40000 80000"]);
+}

@@ -4863,11 +4863,13 @@ fn try_inline_scalar_sort(
     if !elem_ok {
         return false;
     }
-    // arg1: a capture-less literal lambda comparator (a capturing/stored comparator is NOT inlinable
-    // here — the merge loop would need its captured environment, which the closure path provides).
-    match &args[1] {
-        TypedExpr::Function { captures, .. } if captures.is_empty() => {}
-        _ => return false,
+    // arg1: a two-parameter comparator of known parameter types.
+    let cmp_ok = match args[1].ty() {
+        Type::Function { params, .. } => params.len() == 2 && !params.iter().any(Type::contains_type_var),
+        _ => false,
+    };
+    if !cmp_ok {
+        return false;
     }
 
     // Mint (deduped by name) a fresh importer intrinsic slot for `lin_sort` and repoint the callee.
