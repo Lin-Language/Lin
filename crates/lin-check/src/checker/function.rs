@@ -136,6 +136,15 @@ impl Checker {
     /// True when the function body's tail expression is an array literal `[...]`. Used to gate the
     /// `FixedArray` (tuple) bidirectional-check path: only array literals need the positional
     /// element check — `if`/`match`/`??` and other non-literal bodies still infer bottom-up.
+    fn mentions_is_test(expr: &lin_parse::ast::Expr) -> bool {
+        if matches!(expr, lin_parse::ast::Expr::Is { .. }) {
+            return true;
+        }
+        let mut found = false;
+        lin_parse::return_check::for_each_child(expr, &mut |c| found = found || Self::mentions_is_test(c));
+        found
+    }
+
     fn body_tail_is_array_literal(body: &lin_parse::ast::Expr) -> bool {
         use lin_parse::ast::Expr;
         match body {
@@ -896,6 +905,14 @@ impl Checker {
                 checked_against_declared = true;
                 self.check_expr(body, declared)?
             }
+            // A nested list returned after an `is` test: the body must be checked where the proof
+            // holds, not inferred and compared afterwards.
+            Some(declared @ Type::Array(_))
+                if crate::compat::holds_unconverted_list(declared, Some(&self.env)) && Self::mentions_is_test(body) =>
+            {
+                checked_against_declared = true;
+                self.check_expr(body, declared)?
+            }
             // Phase 4.5: a generic combinator whose body is `=> arrayAllocate(n)` and whose
             // declared return is an `Array(_)` must be CHECKED against that return so the fresh
             // allocation's AnyVal-wildcard element type is refined to the declared element (the
@@ -1383,6 +1400,14 @@ impl Checker {
             // in `expected_pushes_into_branches`, so the first arm usually fires first; this arm is the fallback.)
             Some(declared @ Type::Map { .. })
                 if matches!(Self::body_tail_expr(body), Some(Expr::Call { .. } | Expr::DotCall { .. } | Expr::Object(..) | Expr::If { .. } | Expr::Match { .. })) =>
+            {
+                checked_against_declared = true;
+                self.check_expr(body, declared)?
+            }
+            // A nested list returned after an `is` test: the body must be checked where the proof
+            // holds, not inferred and compared afterwards.
+            Some(declared @ Type::Array(_))
+                if crate::compat::holds_unconverted_list(declared, Some(&self.env)) && Self::mentions_is_test(body) =>
             {
                 checked_against_declared = true;
                 self.check_expr(body, declared)?

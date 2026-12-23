@@ -201,6 +201,8 @@ fn merge_side_into(acc: &mut Vec<NarrowTest>, incoming: Vec<NarrowTest>, side: S
     'outer: for new_fact in incoming {
         for existing in acc.iter_mut() {
             if existing.place == new_fact.place {
+                let holds_in_then = matches!(side, Side::Then);
+                existing.proves.extend(new_fact.proves.iter().filter(|(_, then)| *then == holds_in_then).cloned());
                 if existing.same_record.is_some() || new_fact.same_record.is_some() {
                     continue 'outer;
                 }
@@ -244,6 +246,8 @@ pub(crate) struct NarrowTest {
     /// A structural `is` test that keeps the value as the same record, and the branch (`true`: then)
     /// that holds it. The other branch learns nothing.
     same_record: Option<(super::same_record::SamePlan, bool)>,
+    /// Types proven of an `AnyVal` identifier, each with the branch (`true`: then) that proves it.
+    pub(crate) proves: Vec<(Type, bool)>,
 }
 
 impl NarrowTest {
@@ -310,6 +314,26 @@ impl Checker {
             return self.adopt_joined_type(typed, expected);
         }
         Ok(typed)
+    }
+
+    /// True when `expr` is an `AnyVal` variable that an `is` test has shown to be usable as
+    /// `target`, and `target` is a type an unchecked `AnyVal` is refused for.
+    pub(crate) fn proven_as(&self, expr: &Expr, target: &Type) -> bool {
+        let Expr::Ident(name, _) = expr else { return false };
+        let Some(info) = self.env.lookup(name) else { return false };
+        !info.proven.is_empty()
+            && info.ty.is_any_val()
+            && crate::compat::holds_unconverted_list(target, Some(&self.env))
+            && info.proven.iter().any(|proven| {
+                proven == target
+                    || (!crate::compat::mentions_anyval_or_typevar(proven, Some(&self.env))
+                        && self.types_compatible(proven, target))
+            })
+    }
+
+    pub(crate) fn coerce_proven(typed: TypedExpr, target: &Type) -> TypedExpr {
+        let span = typed.span();
+        TypedExpr::Coerce { from: typed.ty(), expr: Box::new(typed), to: target.clone(), span }
     }
 
     /// ADR-009: a record or array LITERAL checked against a concrete target is built fresh, so an
@@ -570,6 +594,10 @@ impl Checker {
                     self.note_dropped_whole_use(name, *span, &current, expected);
                 }
             }
+        }
+        if self.proven_as(expr, expected) {
+            let typed = self.infer_expr(expr)?;
+            return Ok(Self::coerce_proven(typed, expected));
         }
         if let Expr::Return(value, span) = expr {
             return self.check_return(value.as_deref(), *span, Some(expected));
@@ -892,9 +920,14 @@ impl Checker {
             // And against a nullable SUM (`L | Null`): the variant literal in the other branch must be checked
             // against the sum's members, or its tag field is inferred as `String` and rejected.
             let nullable_sum_target = is_nullable_discriminated_sum_union(expected);
-            if (expected_pushes_into_branches(expected) || array_literal_tails(expected, expr))
-                && array_branches_pushable(expected, expr)
-                && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target || literal_target || nullable_sum_target)
+            // A branch passing a proven `AnyVal` variable must be checked against the type inside the
+            // condition's scope, where the proof holds.
+            let proving = crate::compat::holds_unconverted_list(expected, Some(&self.env))
+                && self.compound_condition_narrowings(condition).iter().any(|f| !f.proves.is_empty());
+            if proving
+                || ((expected_pushes_into_branches(expected) || array_literal_tails(expected, expr))
+                    && array_branches_pushable(expected, expr)
+                    && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target || literal_target || nullable_sum_target))
             {
                 let in_tail = self.in_tail_position;
                 self.in_tail_position = false;
@@ -2184,7 +2217,7 @@ impl Checker {
                         if let Some((variant, rest)) = self.sum_variant_split(&place_ty, Some(disc_key), disc_val) {
                             let eq = matches!(op, lin_parse::ast::BinOp::Eq);
                             let (then_ty, else_ty) = if eq { (Some(variant), rest) } else { (rest, Some(variant)) };
-                            return Some(NarrowTest { place: NarrowPlace::Ident(name.clone()), then_ty, else_ty, same_record: None });
+                            return Some(NarrowTest { place: NarrowPlace::Ident(name.clone()), then_ty, else_ty, same_record: None, proves: Vec::new() });
                         }
                     }
                 }
@@ -2234,12 +2267,21 @@ impl Checker {
         // The place's current static type — for an ident it is the binding's type; for an index
         // place it is the index read's result type (`T | Null` for a `{String:T}` map).
         let place_ty = self.narrow_place_type(&place)?;
+        // `is` converts nothing about an `AnyVal`'s static type, but it does store the lists inside the
+        // value at the tested type, so the value may then be passed as that type.
+        if place_ty.is_any_val() && then_gets_matched && matches!(place, NarrowPlace::Ident(_))
+            && self.literal_members(&matched).is_none()
+            && !matched.is_any_val()
+            && matched != Type::Null
+        {
+            return Some(NarrowTest { place, then_ty: None, else_ty: None, same_record: None, proves: vec![(matched, true)] });
+        }
         // A literal test (`is "r"`, `is StopId` with `StopId = "r" | "o"`) narrows a `String`-ish
         // place to the matching literals (ADR-010), which `without_variant` (exact members only)
         // cannot express.
         if self.literal_members(&matched).is_some() {
             let (then_ty, else_ty) = self.literal_test_narrowing(&place_ty, &matched)?;
-            return Some(NarrowTest { place, then_ty, else_ty, same_record: None });
+            return Some(NarrowTest { place, then_ty, else_ty, same_record: None, proves: Vec::new() });
         }
         // A sum-typed identifier narrows to the variant its discriminant names, even when the written
         // variant type spells a recursive child differently from the union's own member.
@@ -2248,7 +2290,7 @@ impl Checker {
                 if let Some(disc) = Type::sum_type_discriminant(&self.resolve_named_body(&place_ty).unwrap_or_else(|| place_ty.clone())) {
                     if let Some(Type::StrLit(v)) = fields.get(&disc) {
                         if let Some((variant, rest)) = self.sum_variant_split(&place_ty, None, v) {
-                            return Some(NarrowTest { place, then_ty: Some(variant), else_ty: rest, same_record: None });
+                            return Some(NarrowTest { place, then_ty: Some(variant), else_ty: rest, same_record: None, proves: Vec::new() });
                         }
                     }
                 }
@@ -2258,7 +2300,7 @@ impl Checker {
         if then_gets_matched {
             if let NarrowPlace::Ident(_) = &place {
                 if let Some(plan) = self.same_record_plan(&place_ty, &matched) {
-                    return Some(NarrowTest { place, then_ty: Some(plan.member.clone()), else_ty: None, same_record: Some((plan, true)) });
+                    return Some(NarrowTest { place, then_ty: Some(plan.member.clone()), else_ty: None, same_record: Some((plan, true)), proves: Vec::new() });
                 }
             }
         }
@@ -2272,7 +2314,7 @@ impl Checker {
         } else {
             (Some(complement), Some(matched))
         };
-        Some(NarrowTest { place, then_ty, else_ty, same_record: None })
+        Some(NarrowTest { place, then_ty, else_ty, same_record: None, proves: Vec::new() })
     }
 
     /// Split a sum-typed place type at the variant whose discriminant is `disc_val`: that variant and the
@@ -2388,6 +2430,7 @@ impl Checker {
                 // Null out the else side — De Morgan: ¬A ∨ ¬B, can't guarantee a single branch.
                 for f in &mut facts_a {
                     f.else_ty = None;
+                    f.proves.retain(|(_, then)| *then);
                     if matches!(f.same_record, Some((_, false))) {
                         f.same_record = None;
                     }
@@ -2402,6 +2445,7 @@ impl Checker {
                 // Null out the then side — De Morgan.
                 for f in &mut facts_a {
                     f.then_ty = None;
+                    f.proves.retain(|(_, then)| !*then);
                     if matches!(f.same_record, Some((_, true))) {
                         f.same_record = None;
                     }
@@ -2413,6 +2457,9 @@ impl Checker {
                 let mut facts = self.compound_condition_narrowings(operand);
                 for f in &mut facts {
                     std::mem::swap(&mut f.then_ty, &mut f.else_ty);
+                    for (_, then) in &mut f.proves {
+                        *then = !*then;
+                    }
                     if let Some((_, holds_in_then)) = &mut f.same_record {
                         *holds_in_then = !*holds_in_then;
                     }
@@ -2494,6 +2541,15 @@ impl Checker {
         }
     }
 
+    /// Record what `test` proves of an `AnyVal` variable in the branch being entered.
+    pub(crate) fn apply_proofs(&mut self, test: &NarrowTest, entering_then: bool) {
+        let NarrowPlace::Ident(name) = &test.place else { return };
+        if test.proves.iter().any(|(_, then)| *then == entering_then) {
+            let proven = test.proves.iter().filter(|(_, then)| *then == entering_then).map(|(t, _)| t.clone());
+            self.env.define_proven(name, proven);
+        }
+    }
+
     /// Apply a flow-narrowing (from `null_test_narrowing`) within the CURRENT scope, using the
     /// narrowed type for the branch being entered (if that branch tightens the type). Reuses the
     /// original slot via `define_narrowed` so `LocalGet` reads the same TaggedVal pointer (the value
@@ -2501,6 +2557,7 @@ impl Checker {
     /// `push_scope` for the branch and undone by the matching `pop_scope`.
     pub(crate) fn apply_null_narrowing(&mut self, narrowing: &Option<NarrowTest>, entering_then: bool) {
         if let Some(test) = narrowing {
+            self.apply_proofs(test, entering_then);
             if let (NarrowPlace::Ident(name), Some((plan, holds_in_then))) = (&test.place, &test.same_record) {
                 if *holds_in_then == entering_then {
                     if let Some(info) = self.env.lookup(name) {
@@ -3230,6 +3287,9 @@ impl Checker {
     /// allowance). We can't call `check_expr` directly because it errors on an `AnyVal` value vs a
     /// structured object target.
     fn check_expr_branch_inner(&mut self, body: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
+        if self.proven_as(body, expected) {
+            return self.check_expr(body, expected);
+        }
         match body {
             Expr::Object(..) | Expr::If { .. } | Expr::Match { .. } | Expr::StringLit(..)
             | Expr::IntLit(..) | Expr::FloatLit(..) | Expr::Array(..) | Expr::Block(..) | Expr::Function { .. } => {
@@ -4400,6 +4460,7 @@ impl Checker {
         // type. The narrowing is also invalidated after the assignment so subsequent reads in the
         // same block see the declared type rather than the stale refinement.
         let is_narrowing_shadow = info.declared_ty.is_some();
+        let proven = !info.proven.is_empty();
         let info_ty = info.ty.clone();
         let expected_ty = info.declared_ty.clone().unwrap_or_else(|| info.ty.clone());
         let slot = info.slot;
@@ -4428,7 +4489,7 @@ impl Checker {
         // The narrowing survives only when the stored value has the narrowed type's own
         // representation; otherwise the variable is back to its declared type from here on.
         let narrowed_ty = info_ty;
-        if is_narrowing_shadow && self.assignment_keeps_narrowing(&typed_value.ty(), &narrowed_ty) {
+        if is_narrowing_shadow && !proven && self.assignment_keeps_narrowing(&typed_value.ty(), &narrowed_ty) {
         } else if is_narrowing_shadow {
             self.env.widen_slot(slot);
         } else {
