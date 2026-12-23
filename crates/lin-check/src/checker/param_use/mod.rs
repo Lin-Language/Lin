@@ -166,7 +166,7 @@ impl Checker {
         let mut env: Option<crate::env::TypeEnv> = None;
         let mut cands: Vec<Candidate> = Vec::new();
         for (at, stmt) in stmts.iter().enumerate() {
-            let Stmt::Val { pattern: Pattern::Ident(name, _), value: Expr::Function { params, return_type: Some(rt), body, span, .. }, .. } = stmt else { continue };
+            let Stmt::Val { pattern: Pattern::Ident(name, _), value: Expr::Function { type_params, params, return_type: Some(rt), body, span, .. }, .. } = stmt else { continue };
             let (leaf, array) = match rt {
                 TypeExpr::Object(..) => (rt, false),
                 TypeExpr::Array(inner, _) if matches!(**inner, TypeExpr::Object(..)) => (&**inner, true),
@@ -178,7 +178,7 @@ impl Checker {
             bound_names(body, &mut shadowed);
             let ast_params = params;
             let params: Vec<(usize, &str)> = self
-                .record_param_names(params, &HashSet::new(), span.start)
+                .record_param_names(type_params, params, &HashSet::new(), span.start)
                 .into_iter()
                 .filter_map(|(i, _)| {
                     let Pattern::Ident(n, _) = &params[i].pattern else { return None };
@@ -190,7 +190,7 @@ impl Checker {
             let elem_params: Vec<(usize, &str)> = if array {
                 Vec::new()
             } else {
-                self.record_param_names(ast_params, &HashSet::new(), span.start)
+                self.record_param_names(type_params, ast_params, &HashSet::new(), span.start)
                     .into_iter()
                     .filter_map(|(i, _)| {
                         let Pattern::Ident(n, _) = &ast_params[i].pattern else { return None };
@@ -297,7 +297,7 @@ impl Checker {
         for stmt in stmts {
             let Stmt::Val { pattern: Pattern::Ident(name, _), value: Expr::Function { type_params, params, return_type, body, span, .. }, .. } = stmt else { continue };
             let candidates: Vec<usize> = self
-                .record_param_names(params, &HashSet::new(), span.start)
+                .record_param_names(type_params, params, &HashSet::new(), span.start)
                 .into_iter()
                 .map(|(i, _)| i)
                 .filter(|i| matches!(params[*i].type_ann, Some(TypeExpr::Array(..) | TypeExpr::IndexSig(..))))

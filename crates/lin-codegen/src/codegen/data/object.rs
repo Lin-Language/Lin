@@ -1471,7 +1471,20 @@ impl<'ctx> Codegen<'ctx> {
             // `LinMap` rather than shared by reference, so mutating the source afterwards cannot
             // change the materialized value. Null -> TAG_NULL.
             let raw_nullable = Self::nullable_sealed_record_type(&fld_ty).is_some() && v.is_pointer_value();
-            let boxed = if raw_nullable {
+            // A field the destination record types as this same record holds the very record, so a
+            // write through it reaches every name (#1108).
+            let record_fields = |t: &Type| Self::nullable_sealed_record_type(t)
+                .cloned()
+                .or_else(|| Self::sealed_scalar_fields(t).cloned());
+            let shared_record = match &keep {
+                KeepSum::IntoRecord(target) if v.is_pointer_value() => {
+                    matches!((target.get(k).and_then(|t| record_fields(t)), record_fields(&fld_ty)), (Some(a), Some(b)) if Type::same_layout(&a, &b))
+                }
+                _ => false,
+            };
+            let boxed = if shared_record && !raw_nullable {
+                self.builder.call(self.rt.box_record, &[v.into()], "mat_recbox").try_as_basic_value().unwrap_basic()
+            } else if raw_nullable {
                 let nested = Self::nullable_sealed_record_type(&fld_ty).unwrap().clone();
                 let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                 let p = v.into_pointer_value();
@@ -1487,8 +1500,12 @@ impl<'ctx> Codegen<'ctx> {
                 let null_pred = self.builder.get_insert_block().unwrap();
                 self.builder.unconditional_branch(merge_bb);
                 self.builder.position_at_end(nn_bb);
-                let nested_map = self.sealed_materialize_to_map(p.into(), &nested);
-                let copy = self.builder.call(self.rt.box_map, &[nested_map.into()], "mat_nr_mapbox").try_as_basic_value().unwrap_basic();
+                let copy = if shared_record {
+                    self.builder.call(self.rt.box_record, &[p.into()], "mat_nr_recbox").try_as_basic_value().unwrap_basic()
+                } else {
+                    let nested_map = self.sealed_materialize_to_map(p.into(), &nested);
+                    self.builder.call(self.rt.box_map, &[nested_map.into()], "mat_nr_mapbox").try_as_basic_value().unwrap_basic()
+                };
                 let nn_pred = self.builder.get_insert_block().unwrap();
                 self.builder.unconditional_branch(merge_bb);
                 self.builder.position_at_end(merge_bb);
@@ -1496,12 +1513,23 @@ impl<'ctx> Codegen<'ctx> {
                 phi.add_incoming(&[(&null_box, null_pred), (&copy, nn_pred)]);
                 phi.as_basic_value()
             } else {
-                self.box_value(v, &fld_ty)
+                // A record the destination keeps open is materialised, its own record fields still
+                // shared as the destination types them.
+                match (&keep, record_fields(&fld_ty)) {
+                    (KeepSum::IntoRecord(target), Some(nested)) if v.is_pointer_value() => match target.get(k) {
+                        Some(Type::Object { fields: inner, sealed: false, .. }) => {
+                            let map = self.sealed_materialize_to_map_opt(v, &nested, KeepSum::IntoRecord(inner));
+                            self.builder.call(self.rt.box_map, &[map.into()], "mat_open_box").try_as_basic_value().unwrap_basic()
+                        }
+                        _ => self.box_value(v, &fld_ty),
+                    },
+                    _ => self.box_value(v, &fld_ty),
+                }
             };
             let key_str = self.compile_string_lit(k).into_pointer_value();
             self.builder.call(self.rt.map_set, &[new_map.into(), key_str.into(), boxed.into()], "");
             if boxed.is_pointer_value() {
-                if is_heap && (raw_nullable || Self::box_value_yields_fresh_owned(&fld_ty)) {
+                if is_heap && (shared_record || raw_nullable || Self::box_value_yields_fresh_owned(&fld_ty)) {
                     // box_value produced a FRESH +1 value (a nested SEALED record materialized to a
                     // boxed LinMap, OR a sealed-record ARRAY materialized to a fresh tagged
                     // `Object[]` via `sealed_array_to_tagged`). map_set retained it (+2 on
