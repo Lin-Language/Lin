@@ -23,7 +23,7 @@ unsafe impl Send for SendPtr {}
 /// The resolved state of a promise: either a value (boxed `TaggedVal*`, owned by the promise)
 /// or an error message captured at the thread boundary (built into an `Error` object lazily at
 /// `await`, to keep object construction on the awaiting thread).
-enum PromiseState {
+pub(crate) enum PromiseState {
     Pending,
     Resolved(SendPtr),
     Failed(String),
@@ -45,7 +45,7 @@ impl Drop for PromiseState {
 }
 
 /// The mutex and condvar a promise and the thread resolving it share.
-type SharedPromise = (Mutex<PromiseState>, Condvar);
+pub(crate) type SharedPromise = (Mutex<PromiseState>, Condvar);
 
 /// Wakes `race`, which waits for any of several promises: a count of settlements seen while
 /// anything was racing.
@@ -53,7 +53,7 @@ static SETTLED: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 static RACERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Settle a promise with the outcome of its task and wake everything waiting for it.
-fn publish(promise: &SharedPromise, outcome: Result<*mut u8, String>) {
+pub(crate) fn publish(promise: &SharedPromise, outcome: Result<*mut u8, String>) {
     let (lock, cvar) = promise;
     {
         let mut state = lock.lock().unwrap();
@@ -79,8 +79,8 @@ pub struct LinPromise {
     /// thread). Starts at 1 (the creator's reference); freed when it reaches 0. ADR-041.
     rc: AtomicU32,
     inner: Arc<SharedPromise>,
-    /// The worker's join handle; taken (and joined) by the first awaiter. Dropped (detached) if
-    /// the promise is released before anyone awaits it.
+    /// The join handle of a thread that ends with the task; taken (and joined) by the first
+    /// awaiter. Dropped (detached) if the promise is released before anyone awaits it.
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -414,8 +414,8 @@ pub unsafe extern "C" fn lin_make_promise(value: *mut u8) -> *mut LinPromise {
     new_promise(inner, None)
 }
 
-/// Spawn the thunk closure `thunk` (a `*LinClosure` { rc, _pad, fn_ptr, env_ptr, .. }) on a
-/// new OS thread and return a `LinPromise` for its result. The thunk's captured env is
+/// Run the thunk closure `thunk` (a `*LinClosure` { rc, _pad, fn_ptr, env_ptr, .. }) on a
+/// thread of its own (`thread_cache`) and return a `LinPromise` for its result. The thunk's captured env is
 /// deep-copied (Option C, ADR-041) so the worker owns a private graph and the parent's
 /// non-atomic refcounts are never touched concurrently.
 ///
@@ -464,7 +464,7 @@ pub unsafe extern "C-unwind" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromi
     let env_addr = env_copy as usize;
     let desc_addr = cap_desc as usize;
 
-    let handle = std::thread::spawn(move || {
+    let handle = crate::thread_cache::run(inner_for_thread, Box::new(move || {
         let fn_ptr = fn_addr as *mut u8;
         let env_ptr = env_addr as *mut u8;
         let outcome = crate::fault::with_async_boundary(|| {
@@ -475,10 +475,10 @@ pub unsafe extern "C-unwind" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromi
         if !env_ptr.is_null() && env_size > 0 {
             crate::transfer::release_env_copy(env_ptr, desc_addr as *const u8, env_size);
         }
-        publish(&inner_for_thread, outcome);
-    });
+        outcome
+    }));
 
-    new_promise(inner, Some(handle))
+    new_promise(inner, handle)
 }
 
 /// `.promise()` (streams brief §5, Stage 8): MOVE the stream pipeline `s` onto a NEW worker

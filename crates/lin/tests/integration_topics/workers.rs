@@ -4900,3 +4900,76 @@ fn test_thread_reads_reach_aliases_through_calls_and_closures_788() {
         assert!(ok, "{body}\n{msg}");
     }
 }
+
+/// Far more tasks wait on tasks at once than there are threads kept parked: each still gets a
+/// thread, so none is queued behind one that is waiting for it.
+#[test]
+fn test_async_tasks_awaiting_tasks_do_not_deadlock() {
+    let out = run_with_timeout(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, reduce } from "std/iter"
+import { async, await } from "std/async"
+
+val value = (r: Int32 | Error): Int32 => if r is Int32 then r else -1000000
+
+val tree = (depth: Int32): Int32 =>
+  if depth == 0 then return 1
+  val d = depth - 1
+  val left = async(() => tree(d))
+  val right = async(() => tree(d))
+  return value(await(left)) + value(await(right))
+
+val chain = (n: Int32): Int32 =>
+  if n == 0 then return 0
+  val m = n - 1
+  return 1 + value(await(async(() => chain(m))))
+
+range(0, 3).for(i => print("${tree(8)} ${chain(300)}"))
+"#, "async_nested", 120);
+    assert_eq!(out, "256 300\n256 300\n256 300\n");
+}
+
+/// A fault reaches the `await` of its own task and no later task on the same thread.
+#[test]
+fn test_async_fault_stays_with_its_task() {
+    let out = run(r#"import { print } from "std/io"
+import { range, for, reduce } from "std/iter"
+import { async, await } from "std/async"
+
+val xs: Int32[] = [7]
+val bad = range(0, 500).reduce(0, (wrong, i) =>
+  val index = if i % 3 == 0 then 5 else 0
+  val r = await(async(() => xs[index]))
+  val ok = if r is Error then i % 3 == 0 else i % 3 != 0
+  return if ok then wrong else wrong + 1)
+print("${bad}")
+"#);
+    assert_eq!(out, ["0"]);
+}
+
+/// `race`, `timeout` and `parallel` over tasks that settle at different times.
+#[test]
+fn test_async_waiting_wakes_on_settlement() {
+    let out = run_with_timeout(r#"import { print } from "std/io"
+import { range, for, map, reduce } from "std/iter"
+import { async, await, race, timeout, parallel } from "std/async"
+import { sleep } from "std/time"
+
+val after = (ms: Int32, v: Int32): Int32 =>
+  sleep(ms)
+  return v
+
+val slow = async(() => after(400, 1))
+val fast = async(() => after(20, 2))
+print("${await(race([slow, fast]))}")
+print("${await(timeout(async(() => after(400, 3)), 10))}")
+print("${await(timeout(async(() => after(10, 4)), 5000))}")
+print("${parallel([slow, fast])}")
+range(0, 200).for(i =>
+  val won = await(race([async(() => i), async(() => i)]))
+  if won != i then print("wrong ${won}"))
+val running = async(() => after(60000, 5))
+print("done")
+"#, "async_waiting", 30);
+    assert_eq!(out, "2\nnull\n4\n[1, 2]\ndone\n");
+}

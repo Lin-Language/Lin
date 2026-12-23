@@ -86,6 +86,7 @@ pub mod stream;
 pub mod string;
 pub mod tagged;
 pub mod template;
+pub mod thread_cache;
 pub mod typed_decode;
 pub mod time;
 pub mod transfer;
