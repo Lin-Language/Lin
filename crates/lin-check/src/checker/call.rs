@@ -1486,14 +1486,6 @@ impl Checker {
                                 if is_unfixed_literal(arg) {
                                     if matches!(self.expand_named_aliases(seed), Type::Union(_)) {
                                         literals.push((*id, i));
-                                        // `{}` typed on its own is an empty record, which no map
-                                        // member of the union takes: give it the member now.
-                                        let fits = defer_literal_sub || self.arg_compatible(&typed.ty(), seed);
-                                        let member = if fits { None } else { self.literal_seed_type(arg, seed) };
-                                        if let Some(member) = member.filter(|m| self.arg_compatible(m, seed)) {
-                                            typed = self.check_expr(arg, &member)?;
-                                            subs.insert(*id, member);
-                                        }
                                     }
                                 } else if self.is_part_of(&typed.ty(), seed) {
                                     narrower.entry(*id).or_insert_with(|| typed.ty());
@@ -1614,9 +1606,14 @@ impl Checker {
                             self.seed_hint_only = true;
                             let seeded_attempt = self.type_callback_arg(i, args, params, &subs);
                             self.seed_hint_only = false;
+                            // A callback whose result the hint does not take has not been typed
+                            // with it either.
+                            let takes = |checker: &Self, t: &TypedExpr, subs: &std::collections::HashMap<u32, Type>| {
+                                checker.arg_compatible(&t.ty(), &apply_type_subs(&params[i], subs))
+                            };
                             match seeded_attempt {
-                                Ok(typed) => typed,
-                                Err(error) => {
+                                Ok(typed) if takes(self, &typed, &subs) => typed,
+                                first => {
                                     self.restore_checker_state(snap);
                                     let mut fixed = subs.clone();
                                     for &(id, at) in &literals {
@@ -1627,7 +1624,7 @@ impl Checker {
                                     fixed.extend(narrower.clone());
                                     let snap = self.checker_state_snapshot();
                                     match self.type_callback_arg(i, args, params, &fixed) {
-                                        Ok(typed) => {
+                                        Ok(typed) if takes(self, &typed, &fixed) => {
                                             subs = fixed;
                                             narrower.clear();
                                             // The literals were typed against the whole union.
@@ -1639,9 +1636,13 @@ impl Checker {
                                             literals.clear();
                                             typed
                                         }
-                                        Err(_) => {
+                                        // Neither typing works: report the first one.
+                                        _ => {
                                             self.restore_checker_state(snap);
-                                            return Err(error);
+                                            match first {
+                                                Ok(_) => self.type_callback_arg(i, args, params, &subs)?,
+                                                Err(error) => return Err(error),
+                                            }
                                         }
                                     }
                                 }
