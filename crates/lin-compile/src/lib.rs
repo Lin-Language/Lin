@@ -584,6 +584,9 @@ fn compile_once(opts: &CompileOptions, unpacked: &lin_check::types::UnpackedSums
         lin_ir::repr::mark_flat_nullable(&mut ir_module);
         lin_ir::flat_box::mark_flat_box(&mut ir_module);
         let modules: Vec<_> = std::iter::once(&ir_module).chain(staged.iter().map(|(_, m)| m)).collect();
+        if lin_ir::ir::program_copies_shared_records(&modules) {
+            cg.set_marked_record_copies();
+        }
         if lin_ir::ir::program_reads_views(&modules) {
             cg.set_checked_map_writes();
             cg.set_copied_records(lin_ir::ir::CopiedRecords::of(&modules));
