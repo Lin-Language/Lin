@@ -3327,7 +3327,7 @@ mod tests {
         assert_eq!(kept(reader(CallTarget::Direct(FuncId(1)), vec![]), vec![writer(1, None), neutral.clone()]), 1);
         assert_eq!(kept(reader(CallTarget::Direct(FuncId(3)), vec![]), vec![writer(1, None), neutral.clone(), writer(3, Some(1))]), 1);
         // an indirect call runs any closure, but only matters once a closure that assigns the slot exists
-        let mut maker = make_clonebox_fn(FuncId(4), vec![Instruction::MakeClosure { dst: Temp(7), func: FuncId(1), captures: vec![], capture_kinds: vec![], ret_ty: Type::Null }]);
+        let mut maker = make_clonebox_fn(FuncId(4), vec![Instruction::MakeClosure { dst: Temp(7), func: FuncId(1), captures: vec![], capture_kinds: vec![], ret_ty: Type::Null, thread_bound: false }]);
         maker.temp_types.insert(Temp(7), Type::Null);
         let indirect = |cl: bool| {
             let mut others = vec![writer(1, None), neutral.clone()];
@@ -3351,7 +3351,7 @@ mod tests {
         writer.temp_types.insert(Temp(5), union_ty);
         let mut functions = vec![reader, writer];
         if with_writer_closure {
-            let mut maker = make_clonebox_fn(FuncId(4), vec![Instruction::MakeClosure { dst: Temp(7), func: FuncId(1), captures: vec![], capture_kinds: vec![], ret_ty: Type::Null }]);
+            let mut maker = make_clonebox_fn(FuncId(4), vec![Instruction::MakeClosure { dst: Temp(7), func: FuncId(1), captures: vec![], capture_kinds: vec![], ret_ty: Type::Null, thread_bound: false }]);
             maker.temp_types.insert(Temp(7), Type::Null);
             functions.push(maker);
         }

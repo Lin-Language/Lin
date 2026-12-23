@@ -18,7 +18,7 @@
 // this gate's subject: the gate pins it to master.
 //
 // Run with: cargo test -p lin --test generic_concrete_gate (LIN_GATE_SHAPES=a,b for a subset,
-// LIN_GATE_VERBOSE=1 to print every row)
+// LIN_GATE_SAMPLE=1 for the sample `scripts/pre-push.sh` runs, LIN_GATE_VERBOSE=1 to print every row)
 
 use std::collections::HashMap;
 use std::fs;
@@ -788,6 +788,13 @@ fn rows() -> Vec<Row> {
     out
 }
 
+/// Every `SAMPLE_STRIDE`th row. The stride is below the number of types and coprime to it, so the
+/// sample has every shape and template and goes round the types.
+const SAMPLE_STRIDE: usize = 7;
+
+/// Sampled whole: a shape whose rows have failed where the others passed.
+const SAMPLE_SHAPES: &[&str] = &["rec_arg"];
+
 fn expected_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/generic_concrete_gate.expected")
 }
@@ -804,10 +811,17 @@ fn generic_number_bodies_match_master() {
     let only: Option<Vec<String>> =
         std::env::var("LIN_GATE_SHAPES").ok().map(|v| v.split(',').map(|s| s.trim().to_string()).collect());
     let record = std::env::var_os("LIN_GATE_RECORD").map(PathBuf::from);
+    let sample = std::env::var_os("LIN_GATE_SAMPLE").is_some();
     let all = rows();
     let rows: Vec<&Row> = all
         .iter()
-        .filter(|r| only.as_ref().is_none_or(|o| o.iter().any(|x| r.key.split('/').next() == Some(x.as_str()))))
+        .enumerate()
+        .filter(|(i, r)| {
+            let shape = r.key.split('/').next().unwrap_or_default();
+            let chosen = only.as_ref().is_none_or(|o| o.iter().any(|x| x == shape));
+            chosen && (!sample || i % SAMPLE_STRIDE == 0 || SAMPLE_SHAPES.contains(&shape))
+        })
+        .map(|(_, r)| r)
         .collect();
     let branch_lin = workspace_root().join("target/debug/lin");
     let next = AtomicUsize::new(0);

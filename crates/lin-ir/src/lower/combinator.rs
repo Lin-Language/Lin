@@ -225,20 +225,6 @@ pub(crate) fn is_range_spec_name(name: &str) -> bool {
     base == "range"
 }
 
-/// A capture-less literal lambda usable for INLINING into a combinator loop (PERFORMANCE.md § Combinator inlining and fusion): a
-/// `TypedExpr::Function` with no captures. Returns its params + body so the caller can bind each
-/// param to a loop temp and lower the body inline — no closure alloc, no boxed indirect call. A
-/// capturing lambda or a non-literal callback (a stored/passed `Function` value) returns `None` and
-/// the caller falls back to the closure-call path.
-pub(crate) fn inlinable_lambda(expr: &TypedExpr) -> Option<(&[TypedParam], &TypedExpr)> {
-    match expr {
-        TypedExpr::Function { params, body, captures, .. } if captures.is_empty() => {
-            Some((params, body))
-        }
-        _ => None,
-    }
-}
-
 /// A literal lambda at a combinator call site that is inlinable EVEN IF it captures. Returns its
 /// params + body. The captured outer slots are NOT rebound by the inliner — when the body is spliced
 /// into the enclosing function, its `LocalGet`/`CellGet`/`CellSet`/`GlobalValGet`/`GlobalValSet` on a
@@ -262,8 +248,6 @@ pub(crate) fn inlinable_capturing_lambda<'a>(
     ctx: &LowerCtx,
 ) -> Option<(&'a [TypedParam], &'a TypedExpr)> {
     let TypedExpr::Function { params, body, captures, .. } = expr else { return None };
-    // Capture-less lambdas are handled by the existing `inlinable_lambda` fast path; this predicate
-    // is only consulted as the relaxed fallback, but accepting the empty case too is harmless.
     for cap in captures {
         if !capture_resolvable(cap, builder, ctx) {
             return None;
@@ -1439,10 +1423,48 @@ pub(crate) fn combinator_callee_name(expr: &TypedExpr, builder: &FuncBuilder, ct
     })
 }
 
+/// What the terminal callback of a chain may do that a stage could see, together with any `others`
+/// the fused form would evaluate before the stages run (a `reduce`'s initial value).
+pub(crate) fn terminal_effects(callback: &TypedExpr, others: &[&TypedExpr], builder: &FuncBuilder, ctx: &LowerCtx) -> Effects {
+    let mut effects = match inlinable_local_fn(callback, builder, ctx) {
+        Some((params, body)) => ctx.effects.of_body(&params, &body),
+        None => ctx.effects.of_body(&[], &TypedExpr::Call {
+            func: Box::new(callback.clone()),
+            args: Vec::new(),
+            result_type: Type::Null,
+            is_tail: false,
+            partial: false,
+            span: callback.span(),
+        }),
+    };
+    for other in others {
+        effects.union(&ctx.effects.of_body(&[], other));
+    }
+    effects
+}
+
+/// The effects of one stage, whose inner lists (for a `flatMap` returning existing ones) are read while
+/// the later steps run.
+pub(crate) fn stage_effects(params: &[TypedParam], body: &TypedExpr, is_flat_map: bool, ctx: &LowerCtx) -> Effects {
+    let mut effects = ctx.effects.of_body(params, body);
+    if is_flat_map && literal_list_elements(body).is_none() {
+        effects.also_reads_lists();
+    }
+    effects
+}
+
+/// True when `source` is a list no callback can reach: a range, a literal, or a stage's new result.
+fn is_fresh_source(source: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+    matches!(source, TypedExpr::MakeArray { .. })
+        || matches!(combinator_callee_name(source, builder, ctx), Some("map" | "filter" | "flatMap" | "range" | "zip"))
+}
+
 /// Peel a chain of FUSIBLE map/filter/flatMap stages off a terminal's receiver `recv`, returning the
 /// base source + the stages in SOURCE ORDER. Stops at the first non-fusible stage (a non-literal
 /// lambda, a heap/non-scalar map output, a Stream receiver, wrong arity), returning THAT stage's call
-/// as the `base`.
+/// as the `base`. A stage is also a barrier when running it interleaved with the steps after it could
+/// be told apart from running it to completion first (`lower/effects.rs`); `terminal` is what those
+/// steps start from.
 ///
 /// BARRIER SPLITS, NOT KILLS (Wave D): a mid-chain unfusable stage does NOT de-fuse the whole chain.
 /// The stages peeled BELOW the barrier (downstream) are kept and fused into the terminal; the `base`
@@ -1452,10 +1474,14 @@ pub(crate) fn combinator_callee_name(expr: &TypedExpr, builder: &FuncBuilder, ct
 /// downstream pass over the barrier's output + an upstream pass producing it), never N unfused stages.
 pub(crate) fn extract_fuse_chain<'a>(
     recv: &'a TypedExpr,
+    terminal: &Effects,
     builder: &FuncBuilder,
     ctx: &LowerCtx,
 ) -> (&'a TypedExpr, Vec<FuseStage>) {
     let mut stages: Vec<FuseStage> = Vec::new();
+    // Each stage's call and effects, downstream first.
+    let mut peeled: Vec<(&TypedExpr, Effects)> = Vec::new();
+    let mut downstream = terminal.clone();
     let mut cur = peel_combinator_coerce(recv, builder, ctx);
     loop {
         let Some(name) = combinator_callee_name(cur, builder, ctx) else { break };
@@ -1470,6 +1496,10 @@ pub(crate) fn extract_fuse_chain<'a>(
             break;
         }
         let Some((params, body)) = inlinable_local_fn(&args[1], builder, ctx) else { break };
+        let effects = stage_effects(&params, &body, is_flat_map, ctx);
+        if effects.conflicts(&downstream) {
+            break;
+        }
         // REPR GATE (Step 8.1 widening — sound subset): fuse when the value FLOWING INTO this stage
         // has a representation whose per-element materialize-and-reclaim the fused loop's RC discipline
         // covers (`fuse_elem_repr_reclaimable`): an inline scalar (no RC), a SEALED-SCALAR record
@@ -1517,7 +1547,22 @@ pub(crate) fn extract_fuse_chain<'a>(
             FuseStage::Filter { params: params.to_vec(), body: body.clone() }
         };
         stages.push(stage);
+        downstream.union(&effects);
+        peeled.push((cur, effects));
         cur = peel_combinator_coerce(&args[0], builder, ctx);
+    }
+    // The fused loop reads its source while the later steps run: none of them may write a list it
+    // could be.
+    while !peeled.is_empty() && !is_fresh_source(cur, builder, ctx) {
+        let mut rest = terminal.clone();
+        for (_, effects) in &peeled[..peeled.len() - 1] {
+            rest.union(effects);
+        }
+        if !rest.writes_lists() {
+            break;
+        }
+        stages.pop();
+        cur = peeled.pop().expect("a peeled stage").0;
     }
     // After peeling, the BASE source element must also have a reclaimable repr. If not, drop the
     // peeled stages so the terminal lowers its receiver via `lower_expr` (which recurses and re-fuses
@@ -2039,7 +2084,8 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
     // FUSED CHAIN (path-6 6a): base.map/filter chain into the `for` loop (no intermediate array).
     // Requires an inlinable side-effecting body lambda and at least one fusible stage; bails otherwise.
     if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[1], builder, ctx) {
-        let (base, stages) = extract_fuse_chain(&args[0], builder, ctx);
+        let terminal = terminal_effects(&args[1], &[], builder, ctx);
+        let (base, stages) = extract_fuse_chain(&args[0], &terminal, builder, ctx);
         if !stages.is_empty() {
             let lam_params = lam_params.to_vec();
             let lam_body = lam_body.clone();
@@ -3536,7 +3582,8 @@ pub(crate) fn lower_flatmap_terminal(
     // Peel any upstream map/filter/flatMap stages off the receiver, then append THIS flatMap as the
     // final (downstream-most) stage. `extract_fuse_chain` may have cleared the upstream stages if the
     // base element repr is not reclaimable — re-check it ourselves so we never fuse over a leaky base.
-    let (base, mut stages) = extract_fuse_chain(&args[0], builder, ctx);
+    let terminal = stage_effects(&fm_params, &fm_body, true, ctx);
+    let (base, mut stages) = extract_fuse_chain(&args[0], &terminal, builder, ctx);
     if !fuse_elem_repr_reclaimable(&iter_elem_type(&base.ty())) {
         return None;
     }
@@ -3600,7 +3647,8 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
     // `Object[]`) is left to the per-stage path (the packed-struct-push repr boundary is out of scope).
     if is_inline_scalar(&out_elem_ty) {
     if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[1], builder, ctx) {
-        let (base, stages) = extract_fuse_chain(&args[0], builder, ctx);
+        let terminal = terminal_effects(&args[1], &[], builder, ctx);
+        let (base, stages) = extract_fuse_chain(&args[0], &terminal, builder, ctx);
         if !stages.is_empty() {
             let lam_params = lam_params.to_vec();
             let lam_body = lam_body.clone();
@@ -3746,7 +3794,8 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
     // chain) is left to the per-stage path — its packed/borrowed push RC is out of scope here.
     if is_inline_scalar(&out_elem_ty) {
         if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[1], builder, ctx) {
-            let (base, stages) = extract_fuse_chain(&args[0], builder, ctx);
+            let terminal = terminal_effects(&args[1], &[], builder, ctx);
+        let (base, stages) = extract_fuse_chain(&args[0], &terminal, builder, ctx);
             if !stages.is_empty() {
                 let lam_params = lam_params.to_vec();
                 let lam_body = lam_body.clone();
@@ -4129,7 +4178,8 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     // Only fires with at least one fusible stage; else falls through to the single-combinator paths.
     if is_inline_scalar(result_type) {
         if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[2], builder, ctx) {
-            let (base, stages) = extract_fuse_chain(&args[0], builder, ctx);
+            let terminal = terminal_effects(&args[2], &[&args[1]], builder, ctx);
+            let (base, stages) = extract_fuse_chain(&args[0], &terminal, builder, ctx);
             if !stages.is_empty() {
                 let lam_params = lam_params.to_vec();
                 let lam_body = lam_body.clone();
@@ -4499,12 +4549,11 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         _ => iter_elem_type(&arr_ty),
     };
 
-    let (lam_params, lam_body) = inlinable_lambda(&args[1])
-        .expect("lower_sort gated on a capture-less literal comparator by try_inline_scalar_sort");
-    let lam_params = lam_params.to_vec();
-    let lam_body = lam_body.clone();
-
     let arr = lower_expr(&args[0], builder, ctx);
+    let (lam_params, lam_body) = match inlinable_capturing_lambda(&args[1], builder, ctx) {
+        Some((params, body)) => (params.to_vec(), body.clone()),
+        None => comparator_as_lambda(&args[1], builder, ctx),
+    };
     let n = emit_iterable_len(arr, &arr_ty, builder); // Int64
 
     if let Some(flat) = FlatElemKind::from_type(&elem_ty) {
@@ -5217,6 +5266,39 @@ pub(crate) fn lower_entries_inline(
 
     builder.switch_to(exit);
     Some(builder.const_temp(Const::Null))
+}
+
+/// Any other comparator, evaluated once here, as `(a, b) => cmp(a, b)` for `lower_sort` to inline.
+fn comparator_as_lambda(cmp: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> (Vec<TypedParam>, TypedExpr) {
+    let ty = cmp.ty();
+    let Type::Function { params: param_tys, ret, .. } = &ty else {
+        unreachable!("try_inline_sort admits only function-typed comparators")
+    };
+    let span = cmp.span();
+    // An immutable binding is called where it stands, so a known function is called directly.
+    let fixed = matches!(cmp, TypedExpr::LocalGet { slot, .. }
+        if !ctx.global_var_slots.contains(slot) && !builder.cell_slots.contains_key(slot));
+    let func = if fixed {
+        cmp.clone()
+    } else {
+        let value = lower_expr(cmp, builder, ctx);
+        let slot = ctx.fresh_slot();
+        builder.slots.insert(slot, value);
+        TypedExpr::LocalGet { slot, ty: ty.clone(), span }
+    };
+    let params: Vec<TypedParam> = param_tys
+        .iter()
+        .map(|ty| TypedParam { slot: ctx.fresh_slot(), name: String::new(), ty: ty.clone(), default: None })
+        .collect();
+    let call = TypedExpr::Call {
+        func: Box::new(func),
+        args: params.iter().map(|p| TypedExpr::LocalGet { slot: p.slot, ty: p.ty.clone(), span }).collect(),
+        result_type: (**ret).clone(),
+        is_tail: false,
+        partial: false,
+        span,
+    };
+    (params, call)
 }
 
 /// `min(a, b)` over two Int64 temps via a select-style CondJump+phi. Used by `lower_sort` for the

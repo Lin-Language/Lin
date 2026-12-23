@@ -787,3 +787,147 @@ print(toString(length(items)))
     assert!(out.status.success(), "build failed:\n{}", String::from_utf8_lossy(&out.stderr));
     assert!(!ir.contains("llvm.loop.unroll.full"), "a setup loop was marked for unrolling");
 }
+
+const SORT_ANY_COMPARATOR: &str = r##"import { print } from "std/io"
+import { range, map, filter, for } from "std/iter"
+import { sort, push, length } from "std/array"
+import { async, await } from "std/async"
+
+type P = { "id": Int32, "x": Int32, "name": String }
+val make = (): P[] => range(0, 9).map(i => { "id": i, "x": (i * 5) % 4, "name": "p${(i * 7) % 3}" })
+val ids = (ps: P[]): String => "${ps.map(p => p["id"])}"
+
+val byX = (a: P, b: P): Int32 => a["x"] - b["x"]
+val rows = make()
+print(ids(rows.sort(byX)))
+print(ids(rows))
+
+val scaled = (d: Int32): String =>
+  return ids(rows.sort((a, b) => (a["x"] - b["x"]) * d))
+print(scaled(1))
+print(scaled(-1))
+
+val factory = (d: Int32): ((P, P) => Int32) =>
+  print("factory")
+  return (a: P, b: P): Int32 => (a["x"] - b["x"]) * d
+print(ids(rows.sort(factory(-1))))
+
+var current = byX
+val swapping = (a: P, b: P): Int32 => a["id"] - b["id"]
+current = (a: P, b: P): Int32 =>
+  current = swapping
+  return b["x"] - a["x"]
+print(ids(rows.sort(current)))
+
+var calls: String[] = []
+val traced = (a: P, b: P): Int32 =>
+  calls.push("${a["id"]}${b["id"]}")
+  return a["x"] - b["x"]
+print(ids(rows.sort(traced)))
+print("${calls}")
+
+val growing = make()
+val grow = (a: P, b: P): Int32 =>
+  growing.push({ "id": 99, "x": 0, "name": "new" })
+  return a["x"] - b["x"]
+print(ids(growing.sort(grow)))
+print(length(growing) > 9)
+
+val shared = make()
+val bump = (a: P, b: P): Int32 =>
+  a["id"] = a["id"] + 100
+  return a["x"] - b["x"]
+val bumped = shared.sort(bump)
+print(ids(bumped))
+print(ids(shared))
+
+val byAny = (a: AnyVal, b: AnyVal): Int32 => if a is { "x": Int32 } && b is { "x": Int32 } then a["x"] - b["x"] else 0
+val byId = (a: { "id": Int32 }, b: { "id": Int32 }): Int32 => b["id"] - a["id"]
+print(ids(rows.sort(byId)))
+val anyRows: AnyVal[] = [{ "x": 2 }, { "x": 1 }, { "x": 3 }]
+print("${anyRows.sort(byAny)}")
+
+val ints: Int32[] = [3, 1, 4, 1, 5, 9, 2, 6]
+val down = (a: Int32, b: Int32): Int32 => b - a
+print("${ints.sort(down)} ${ints}")
+val floats: Float64[] = [2.5, -1.0, 7.25]
+val up = (a: Float64, b: Float64): Int32 => if a < b then -1 else if a > b then 1 else 0
+print("${floats.sort(up)}")
+
+val words = ["pear", "fig", "apple", "fig", "date"]
+val alpha = (a: String, b: String): Int32 => if a < b then -1 else if a > b then 1 else 0
+print("${words.sort(alpha)} ${words}")
+print("${words.sort((a, b) => a.length() - b.length())}")
+val mixed: (Int32 | String)[] = [3, "b", 1, "a"]
+print("${mixed.sort((a, b) => if a is Int32 then -1 else 1)}")
+val nested: Int32[][] = [[3, 1], [1], [2, 2, 2]]
+print("${nested.sort((a, b) => a.length() - b.length())}")
+val none: String[] = []
+print("${none.sort(alpha)} ${["x"].sort(alpha)}")
+
+val faulty = (a: P, b: P): Int32 =>
+  val xs: Int32[] = [1]
+  return xs[a["id"] + 5]
+val r = await(async(() => make().sort((a: P, b: P): Int32 =>
+  val xs: Int32[] = [1]
+  return xs[a["id"] + 5]
+)))
+print(r)
+val q = await(async(() => ["b", "a", "c"].sort((a: String, b: String): Int32 =>
+  val xs: Int32[] = [1]
+  return xs[7]
+)))
+print(q)
+"##;
+
+/// A comparator that is not a literal reading its two elements (named, capturing, from a factory,
+/// reassigned while sorting, mutating the list or its records) sorts as a call per pair does.
+#[test]
+fn sort_takes_any_comparator() {
+    let out = run_rc_strict(SORT_ANY_COMPARATOR);
+    let want = [
+        r##"[0, 4, 8, 1, 5, 2, 6, 3, 7]"##,
+        r##"[0, 1, 2, 3, 4, 5, 6, 7, 8]"##,
+        r##"[0, 4, 8, 1, 5, 2, 6, 3, 7]"##,
+        r##"[3, 7, 2, 6, 1, 5, 0, 4, 8]"##,
+        r##"factory"##,
+        r##"[3, 7, 2, 6, 1, 5, 0, 4, 8]"##,
+        r##"[3, 7, 2, 6, 1, 5, 0, 4, 8]"##,
+        r##"[0, 4, 8, 1, 5, 2, 6, 3, 7]"##,
+        r##"["01", "23", "45", "67", "02", "12", "46", "56", "04", "14", "15", "25", "26", "36", "37", "08", "48", "18"]"##,
+        r##"[0, 4, 8, 1, 5, 2, 6, 3, 7]"##,
+        r##"true"##,
+        r##"[400, 304, 8, 401, 105, 302, 106, 203, 7]"##,
+        r##"[400, 401, 302, 203, 304, 105, 106, 7, 8]"##,
+        r##"[8, 7, 6, 5, 4, 3, 2, 1, 0]"##,
+        r##"[{"x": 1}, {"x": 2}, {"x": 3}]"##,
+        r##"[9, 6, 5, 4, 3, 2, 1, 1] [3, 1, 4, 1, 5, 9, 2, 6]"##,
+        r##"[-1.0, 2.5, 7.25]"##,
+        r##"["apple", "date", "fig", "fig", "pear"] ["pear", "fig", "apple", "fig", "date"]"##,
+        r##"["fig", "fig", "pear", "date", "apple"]"##,
+        r##"[3, 1, "a", "b"]"##,
+        r##"[[1], [3, 1], [2, 2, 2]]"##,
+        r##"[] ["x"]"##,
+    ];
+    assert_eq!(out[..want.len()], want);
+    let faults = &out[want.len()..];
+    assert!(faults[0].contains("out of bounds (len 1)") && faults[1].contains("out of bounds (len 1)"), "{faults:?}");
+}
+
+#[test]
+fn sort_under_a_named_comparator_stores_no_record() {
+    let ir = build_ir(r#"
+import { print } from "std/io"
+import { range, map } from "std/iter"
+import { sort } from "std/array"
+type P = { "id": Int32, "x": Int32 }
+val byX = (a: P, b: P): Int32 => a["x"] - b["x"]
+val run = (n: Int32): P[] =>
+  val rows: P[] = range(0, n).map(i => { "id": i, "x": i % 7 })
+  return rows.sort(byX)
+print(run(20))
+"#);
+    let f = ir_function(&ir, "run");
+    assert!(!f.contains("@lin_sealed_ptr_array_set"), "run stores records while merging:\n{f}");
+    assert!(!f.contains("@\"sort$"), "run calls the generic sort:\n{f}");
+}

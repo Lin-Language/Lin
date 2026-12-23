@@ -1448,6 +1448,46 @@ run({}, {}, 3)
     }
 }
 
+/// Indexing a long non-ASCII string moves a remembered position, and its length is counted once.
+#[test]
+fn test_non_ascii_indexing_and_length_agree_with_a_walk() {
+    let src = r#"
+import { print } from "std/io"
+import { charCode, at, substring, toString } from "std/string"
+import { range, for, reduce } from "std/iter"
+import { length } from "std/array"
+
+val s = range(0, 30).reduce("", (acc, i) => "${acc}a\u{00e9}\u{20ac}z")
+val forwards = range(0, s.length()).reduce(0, (acc, i) => acc + s.charCode(i))
+val backwards = range(0, s.length()).reduce(0, (acc, i) => acc + s.charCode(s.length() - 1 - i))
+print("${s.length()} ${forwards} ${backwards}")
+print("${s.charCode(-1)} ${s.charCode(61)} ${s.charCode(120)} ${s.charCode(-121)} ${s.at(62)}${s.at(-2)}${s.at(500)}")
+print("${s.substring(58, 66)}${s.substring(117)}")
+"#;
+    let want = ["120 264480 264480", "122 233 -1 -1 \u{20ac}\u{20ac}", "\u{20ac}za\u{e9}\u{20ac}za\u{e9}\u{e9}\u{20ac}z"];
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+/// A walk from the start on every call would take minutes over this string.
+#[test]
+fn test_non_ascii_index_loop_is_linear() {
+    let src = r#"
+import { print } from "std/io"
+import { charCode, repeat } from "std/string"
+import { range, reduce } from "std/iter"
+import { length } from "std/array"
+
+val s = "abcdefg\u{00e9}".repeat(250000)
+print(range(0, s.length()).reduce(0, (acc, i) => if i < s.length() then acc + s.charCode(i) % 2 else acc))
+"#;
+    let start = std::time::Instant::now();
+    assert_eq!(run(src), vec!["1250000"]);
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
 // A short haystack is searched in place and a short string's length is cached: both must answer as
 // the general search does, repeated calls included.
 #[test]
@@ -1477,4 +1517,47 @@ print("${twice("")} ${twice("abc")} ${twice("héllo")} ${twice("${repeat("é", 4
             "true 40", "true 30", "0/0 3/3 5/5 40/40",
         ]
     );
+}
+
+/// Each thread indexes through its own cursor: over one string frozen and captured by several
+/// thunks, and over strings that are made on one thread and dropped on another.
+#[test]
+fn test_shared_non_ascii_string_indexed_from_several_threads() {
+    let src = r#"
+import { print } from "std/io"
+import { charCode, at, substring, toString } from "std/string"
+import { range, reduce, map } from "std/iter"
+import { length } from "std/array"
+import { async, await, frozen } from "std/async"
+
+val sum = (s: String, step: Int32): Int32 =>
+  val n = s.length()
+  return range(0, n * 3).reduce(0, (acc, i) =>
+    val k = if i < n then i else if i < n * 2 then n * 2 - 1 - i else (i * step) % n
+    return acc + s.charCode(k) + s.substring(k, k + 2).length() + s.at(k).length())
+
+val text = (seed: Int32): String => range(0, 40).reduce("${seed}", (acc, i) => "${acc}a\u{00e9}\u{20ac}z")
+
+val shared = frozen(text(1))
+// The steps share no factor with the length, so each thread reads every character a third time.
+val readers = [2, 3, 4, 5, 8, 9, 10, 11].map((step) => async(() => sum(shared, step)))
+val here = sum(shared, 11)
+print("${here}")
+readers.map((p) => print("${await(p)}"))
+
+val made = range(0, 40).map((round) =>
+  val theirs = async(() => text(round % 9))
+  val mine = text(round % 9)
+  val reader = async(() => sum(mine, 13))
+  val got = await(theirs)
+  return if got is String then sum(got, 13) - sum(mine, 13) + (if await(reader) == sum(mine, 13) then 0 else 1) else 1)
+print(toString(made.reduce(0, (acc, d) => acc + d)))
+"#;
+    let out = run(src);
+    assert_eq!(out.len(), 10, "{out:?}");
+    assert!(out[..9].iter().all(|l| l == &out[0]), "{out:?}");
+    assert_eq!(out[9], "0");
+    if let Some(asan) = run_asan_case(src, true, true) {
+        assert_eq!(asan, out);
+    }
 }

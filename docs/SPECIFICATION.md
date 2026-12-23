@@ -2513,6 +2513,24 @@ find(p)                   T | Null                T | Null | Error     (terminal
 some(p) / every(p)        Boolean                 Boolean | Error      (terminal)
 ```
 
+#### Order of callbacks
+
+Over an array or `Iterator`, each combinator of a chain finishes before the next one starts. With `f` and `g` applied
+to three elements,
+
+```lin
+xs.map(f).for(g)
+```
+
+runs `f f f g g g`, exactly as when the intermediate list is named (`val ys = xs.map(f)` then `ys.for(g)`). A
+`reduce` initial value is likewise evaluated after the stages before it have finished.
+
+An implementation may run a chain as one loop only where a program cannot tell the difference. A step that can only
+stop with a fault is the exception: which side effects of the other steps had happened before a fault is not
+specified.
+
+A `Stream` chain is lazy and runs item by item (§27.9).
+
 #### Condition-only `while` overload
 
 `while` has a second overload that takes a **zero-argument closure** `() => Boolean` and repeatedly calls it, looping while it returns `true`. This is the imperative `while`-loop idiom:

@@ -565,6 +565,21 @@ receiver is definitely a stream), never a separate list of consuming operations,
 
 **Limit.** A stream passed through a user's generic parameter is combined eagerly (correct, not lazy).
 
+## ADR-051: Each step of a combinator chain finishes before the next starts
+
+**Decision.** Over arrays and eager iterators `xs.map(f).for(g)` runs every `f` before the first `g`. Naming an
+intermediate list never changes what a program does.
+
+The compiler runs a chain as one loop when at most one of its steps (the stage callbacks and the final callback) has a
+side effect that another could see: input or output, a write to a `var` or to a list, map or record visible outside
+the callback, or a call to code it cannot see into. A step that reads what another writes is also kept apart, as is a
+step that writes a list while an earlier loop would still be reading it. The chain then splits at that point and each
+side is fused on its own.
+
+**Faults.** A step that can only fault does not prevent fusion, so which earlier side effects of other steps happened
+before a fault is unspecified. Stopping a chain early is stricter: a callback that is skipped must have no effects and
+be unable to fault.
+
 ## ADR-039: `TarEntry` handles
 
 **Decision.** `std/archive.entries(s)` yields `TarEntry` handles with `header(e)` and `body(e)`. A handle is
@@ -613,6 +628,15 @@ other in-place stdlib or runtime mutator, reaches the value, an alias of it, or 
 including through function parameters that alias it. The same rule applies inside the defining module and across
 modules, so an unfrozen read-only table is fine everywhere; a `frozen(...)` value is always fine. The error suggests
 `frozen`, `Shared<T>` or passing the value in.
+
+A function that reaches a module-level `var` is followed through aliases, record and list literals, branches and imports.
+A part picked by a literal path is judged alone; a member picked at runtime (`tasks[i]`, `tasks.for(...)`, or the list
+or record passed on whole) stands for every member. Where such a function reaches a thread only as a value (a parameter,
+`Shared`, a worker message), its closure is marked non-transferable: it runs on the calling thread, or faults where it
+cannot.
+
+**Known limit.** A module-level value produced by a call the check cannot follow (a call through the opaque `Function`
+type, or an `AnyVal` read) may hold such a function, and a thread naming that global is not refused.
 
 The check is whole-program (`lin_check::program_check`, run by the driver after the main module is checked). Each module
 records the aggregates its thread code reaches (`TypedModule::thread_reads`) and, per top-level function, the aggregates it
