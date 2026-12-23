@@ -717,11 +717,13 @@ impl Checker {
         }
     }
 
-    /// Whether `t` is a list of records, or a union with one as a member.
-    fn holds_record_list_member(t: &Type) -> bool {
+    /// Whether `t` is a list or map with a declared element type, or a union with one as a member.
+    fn holds_container_member(t: &Type) -> bool {
         match t {
-            Type::Array(e) => matches!(**e, Type::Object { .. } | Type::Named(_)),
-            Type::Union(ms) => ms.iter().any(Self::holds_record_list_member),
+            Type::Array(e) => !e.is_any_val(),
+            Type::Map { value, .. } => !value.is_any_val(),
+            Type::FixedArray(_) => true,
+            Type::Union(ms) => ms.iter().any(Self::holds_container_member),
             _ => false,
         }
     }
@@ -743,8 +745,8 @@ impl Checker {
             || (!generic_proof
                 && self.types_compatible(&info.ty, target)
                 && !crate::compat::holds_unconverted_list(target, Some(&self.env))
-                // A list of records converts to a copy, also where the list is one member of a union.
-                && !Self::holds_record_list_member(target))
+                // A list or map may convert to a copy, also where it is one member of a union.
+                && !Self::holds_container_member(target))
         {
             return None;
         }

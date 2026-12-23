@@ -575,6 +575,7 @@ impl<'ctx> Codegen<'ctx> {
         let i64_ty = self.context.i64_type();
         let llvm_elem_ty = self.llvm_type(elem_ty);
         let arr_ptr = arr_ptr.into_pointer_value();
+        self.emit_read_only_list_check(arr_ptr);
         let idx = if idx_i64.get_type().get_bit_width() == 64 {
             idx_i64
         } else {
@@ -646,6 +647,29 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.unconditional_branch(cont_b);
 
         self.builder.position_at_end(cont_b);
+    }
+
+    /// Fault where the flat list about to be written is a read-only copy (`view.rs`). Nothing is
+    /// emitted in a program that makes no copy of one.
+    fn emit_read_only_list_check(&mut self, arr: inkwell::values::PointerValue<'ctx>) {
+        if !self.copied_records.may_copy_flat_lists() {
+            return;
+        }
+        let i8_ty = self.context.i8_type();
+        let at = self.context.i64_type().const_int(7, false);
+        let flag_p = unsafe { self.builder.gep(i8_ty, arr, &[at], "lro_p") };
+        let flag = self.builder.load(i8_ty, flag_p, "lro");
+        self.tbaa_tag_hdr(flag);
+        let set = self.builder.int_compare(IntPredicate::NE, flag.into_int_value(), i8_ty.const_zero(), "lro_set");
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let fault_bb = self.context.append_basic_block(llvm_fn, "lro_fault");
+        let ok_bb = self.context.append_basic_block(llvm_fn, "lro_ok");
+        self.builder.conditional_branch(set, fault_bb, ok_bb);
+        self.builder.position_at_end(fault_bb);
+        let fault = self.get_or_declare_fn("lin_fault_read_only_list", self.context.void_type().fn_type(&[], false));
+        self.builder.call(fault, &[], "");
+        self.builder.unreachable();
+        self.builder.position_at_end(ok_bb);
     }
 
     /// Fault, located at the current instruction, when `idx` is outside `arr`'s length (a negative
@@ -851,6 +875,18 @@ impl<'ctx> Codegen<'ctx> {
     /// `sealed_array_project_owned` — used only when the source is NOT already a sealed 0xFE/0xFD
     /// buffer (e.g. a `fromJson` result or a tagged literal). Split out so the keep-packed fast path
     /// is the common case. Stage 1: output is a 0xFD pointer-backed array.
+    /// A list rebuilt from a read-only copy is one too: its writes would not reach the original
+    /// either. Nothing is emitted in a program that makes no copy.
+    pub(crate) fn inherit_read_only(&mut self, source: BasicValueEnum<'ctx>, out: BasicValueEnum<'ctx>) {
+        if self.copied_records.is_empty() || !source.is_pointer_value() {
+            return;
+        }
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let mark = self.get_or_declare_fn("lin_array_inherit_mark",
+            self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        self.builder.call(mark, &[source.into(), out.into()], "");
+    }
+
     pub(crate) fn sealed_array_rebuild_from_boxed(&mut self, src_raw: BasicValueEnum<'ctx>, arr_ty: &Type, strict: bool) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let i64_ty = self.context.i64_type();
@@ -939,6 +975,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(join_b);
         let phi = self.builder.phi(ptr_ty, "sarrp_phi");
         phi.add_incoming(&[(&aliased, alias_hit), (&out, slow_exit)]);
+        self.inherit_read_only(src_raw, phi.as_basic_value());
         phi.as_basic_value()
     }
 

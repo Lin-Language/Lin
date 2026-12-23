@@ -178,14 +178,14 @@ pub(crate) unsafe fn conform(shape: *const Shape, value: &TaggedVal) -> Conforme
 }
 
 /// The element tag of the packed buffer a typed list of `element` is, or `None` for a tagged list.
-fn packed_tag(element: &Shape) -> Option<u8> {
+pub(crate) fn packed_tag(element: &Shape) -> Option<u8> {
     if element.accepts == bits::BOOL {
         return Some(TAG_BOOL);
     }
     (element.number != 0 && element.accepts == bits::NUMBER).then_some(element.number as u8)
 }
 
-fn is_record_list(element: &Shape) -> bool {
+pub(crate) fn is_record_list(element: &Shape) -> bool {
     element.accepts == bits::OBJECT && !element.record.is_null() && element.map.is_null()
 }
 
@@ -566,6 +566,7 @@ pub(crate) unsafe fn conform_field(nkind: u32, nested: *const u8, value: &Tagged
         list: std::ptr::null(),
         map: std::ptr::null(),
         record: std::ptr::null(),
+        id: 0,
     };
     let field = match nkind {
         NKIND_INT8 => plain(bits::NUMBER, TAG_INT8),
@@ -614,7 +615,7 @@ unsafe fn stamp_values(value_shape: &Shape, shape: *const Shape, map: *mut LinMa
 }
 
 /// Give the containers inside `value`, a value of type `shape`, the shapes of their elements.
-unsafe fn stamp_value(shape: *const Shape, value: &TaggedVal) {
+pub(crate) unsafe fn stamp_value(shape: *const Shape, value: &TaggedVal) {
     if shape.is_null() || value.payload == 0 {
         return;
     }
@@ -641,6 +642,26 @@ unsafe fn stamp_value(shape: *const Shape, value: &TaggedVal) {
     }
 }
 
+/// Give the list or map in the field `key` of a record described by `desc` the shape the field is
+/// declared with: a test is about to walk it, and may not change what its owner declared wider.
+#[inline(always)]
+pub(crate) unsafe fn stamp_field(desc: *const u8, key: &[u8], value: *const TaggedVal) {
+    if !value.is_null() && matches!((*value).tag, TAG_ARRAY | TAG_MAP) {
+        stamp_declared_field(desc, key, value);
+    }
+}
+
+#[inline(never)]
+unsafe fn stamp_declared_field(desc: *const u8, key: &[u8], value: *const TaggedVal) {
+    use lin_common::tags::{NKIND_ARRAY, NKIND_MAP, NKIND_TAGGED};
+    if desc.is_null() {
+        return;
+    }
+    if let Some((_, NKIND_ARRAY | NKIND_MAP | NKIND_TAGGED, nested)) = crate::sealed::record_find_field(desc, key) {
+        stamp_value(nested as *const Shape, &*value);
+    }
+}
+
 /// Called where a value of a typed container becomes an `AnyVal`: `value` is the boxed value and
 /// `shape` its static type.
 #[no_mangle]
@@ -660,6 +681,7 @@ mod tests {
         list: std::ptr::null(),
         map: std::ptr::null(),
         record: std::ptr::null(),
+        id: 0,
     };
     const STRINGS: Shape = Shape { accepts: bits::LIST, list: &STRING, ..STRING };
     const STRING_MAP: Shape = Shape { accepts: bits::OBJECT, map: &STRING, ..STRING };

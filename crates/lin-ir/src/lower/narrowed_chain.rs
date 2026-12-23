@@ -78,10 +78,21 @@ fn escapes_as_other_storage(ty: &Type, records: bool) -> bool {
             is_number(e) || Type::sealed_array_elem(ty).is_some() || is_union_container(ty) || escapes_as_other_storage(e, true)
         }
         Type::FixedArray(es) => es.iter().any(|e| is_number(e) || escapes_as_other_storage(e, true)),
-        Type::Union(vs) => vs.iter().any(|v| escapes_as_other_storage(v, records)),
+        Type::Union(vs) => vs.iter().any(|v| escapes_as_other_storage(v, records) || is_plain_list(v)),
         Type::Object { .. } | Type::Named(_) => records && (holds_map(ty) || holds_record_list(ty) || holds_union_container(ty)),
         _ => false,
     }
+}
+
+/// Whether `ty` is a list whose storage `is` accepts as it stands, but which its owner may have
+/// declared with wider elements.
+fn is_plain_list(ty: &Type) -> bool {
+    let list = match ty {
+        Type::Array(e) => !e.is_any_val(),
+        Type::FixedArray(es) => es.iter().any(|e| matches!(e, Type::Array(_) | Type::Map { .. })),
+        _ => false,
+    };
+    list && !escapes_as_other_storage(ty, true)
 }
 
 /// The type `slot` is stored at.
@@ -148,7 +159,7 @@ fn read_as(source: &TypedExpr, want: &Type, records: bool, builder: &mut FuncBui
         let boxed = builder.alloc_temp(Type::TypeVar(u32::MAX));
         builder.emit(Instruction::CallIntrinsic {
             dst: boxed,
-            intrinsic: Intrinsic::FromJson { target: Box::new(want.clone()), named_defs: named_defs(want), view: true, from_file: false },
+            intrinsic: Intrinsic::FromJson { target: Box::new(want.clone()), named_defs: named_defs(want), view: true, tested: true, from_file: false },
             args: vec![value],
             ret_ty: Type::TypeVar(u32::MAX),
         });
@@ -188,6 +199,17 @@ fn named_defs(ty: &Type) -> Vec<(String, Type)> {
 pub(crate) fn lower_read(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<Temp> {
     if let Some(root) = narrowed_root(expr, &|t| escapes_as_other_storage(t, true), builder, ctx) {
         return Some(read_as(&root, &expr.ty(), true, builder, ctx));
+    }
+    if let Some(root) = narrowed_root(expr, &is_plain_list, builder, ctx) {
+        let list = read_as(&root, &expr.ty(), true, builder, ctx);
+        let narrowed = builder.alloc_temp(expr.ty());
+        builder.emit(Instruction::CallIntrinsic {
+            dst: narrowed,
+            intrinsic: Intrinsic::Narrow { boxed: false, target: Box::new(expr.ty()) },
+            args: vec![list],
+            ret_ty: expr.ty(),
+        });
+        return Some(narrowed);
     }
     let (read, needed) = dynamic_access(expr, builder, ctx)?;
     // Reading an element of a list of records goes to the list itself: its storage may differ.

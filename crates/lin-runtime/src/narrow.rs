@@ -28,8 +28,15 @@ impl Plan {
     /// Record what `arr` is owed. A list another thread can read is left as it is, and not even its
     /// count is touched.
     pub(crate) unsafe fn push(&mut self, arr: *mut LinArray, want: Want) {
-        if !can_repack(arr) {
+        if !can_repack(arr) || (*arr)._pad3[2] != 0 {
             return;
+        }
+        // A list declared to hold more than this width stays as its owner reads it.
+        let declared = crate::shape::list_shape(arr);
+        if let Want::Pack(tag) = want {
+            if !declared.is_null() && crate::shape::packed_tag(&*declared) != Some(tag) {
+                return;
+            }
         }
         crate::string::rc_inc!(arr as *mut u32);
         self.entries.push((arr, want));
