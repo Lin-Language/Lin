@@ -5,7 +5,7 @@ import { toString } from "std/string"
 import { push, length } from "std/array"
 import { writeFile } from "std/fs"
 import { readStream, lines } from "std/stream"
-import { sliding, pairwise, zipWith, intersperse, dedup, count, repeat, cycle, take, map, for, while, findMap, range } from "std/iter"
+import { sliding, pairwise, zipWith, intersperse, dedup, count, repeat, cycle, take, map, for, while, findMap, range, iterOf } from "std/iter"
 
 // Empty-literal sources need an annotation to pin the element type (ADR-012): an unannotated `[]`
 // is `Never[]`, which a `T`-element combinator rejects. These module-level empties stand in for the
@@ -79,6 +79,47 @@ val s = suite("std/iter combinators", [
   test("pairwise deltas via map", () => [
     expect([10, 13, 9, 12].pairwise().map(p => p[1] - p[0]).toString()).toBe("[3, -4, 3]")
   ]),
+
+  test("sliding wraps its window many times over", () => [
+    expect(sliding([1, 2, 3, 4, 5, 6, 7], 3).toString()).toBe("[[1, 2, 3], [2, 3, 4], [3, 4, 5], [4, 5, 6], [5, 6, 7]]")
+  ]),
+
+  test("sliding treats a size below one as one", () => [
+    expect(sliding([5, 6], -2).toString()).toBe("[[5], [6]]")
+  ]),
+
+  test("sliding windows share the source records and not each other", () =>
+    val xs = [{ "n": 1 }, { "n": 2 }, { "n": 3 }]
+    val ws = xs.sliding(2)
+    ws[0][1]["n"] = 20
+    push(ws[0], { "n": 9 })
+    return [
+      expect(xs.toString()).toBe("[{\"n\": 1}, {\"n\": 20}, {\"n\": 3}]"),
+      expect(ws[1].toString()).toBe("[{\"n\": 20}, {\"n\": 3}]")
+    ]
+  ),
+
+  test("sliding and pairwise over an iterator", () => [
+    expect([1, 2, 3].iterOf().sliding(2).toString()).toBe("[[1, 2], [2, 3]]"),
+    expect([1, 2, 3].iterOf().pairwise().toString()).toBe("[[1, 2], [2, 3]]")
+  ]),
+
+  test("dedup compares records and unions by value", () =>
+    val rs = [{ "n": 1 }, { "n": 1 }, { "n": 2 }]
+    val us: (Int32 | String | Null)[] = [
+      1,
+      1,
+      "1",
+      null,
+      null,
+      1
+    ]
+    return [
+      expect(rs.dedup().toString()).toBe("[{\"n\": 1}, {\"n\": 2}]"),
+      expect(us.dedup().toString()).toBe("[1, \"1\", null, 1]"),
+      expect([1.5, 1.5, 2.5].iterOf().dedup().toString()).toBe("[1.5, 2.5]")
+    ]
+  ),
 
   // ---- zipWith (eager) ----
   test("zipWith fuses two columns", () => [

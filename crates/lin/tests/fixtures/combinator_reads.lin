@@ -1,0 +1,743 @@
+import { print } from "std/io"
+import { map, filter, for, some, every, find, findMap, flatMap, take, drop, takeWhile, dropWhile, flatten, sliding, pairwise, zipWith, intersperse, dedup } from "std/iter"
+import { push, length, zip, findLast } from "std/array"
+type R = { "n": Int32, "s": String }
+type U = Int32 | String | Null
+val showRec = (e: R): String => "${e["n"]}${e["s"]}"
+val xRec: R[] = [
+  { "n": 0, "s": "r0" },
+  { "n": 1, "s": "r1" },
+  { "n": 2, "s": "r2" },
+  { "n": 0, "s": "r3" },
+  { "n": 1, "s": "r4" }
+]
+val runRec = (xs: R[]): Null =>
+  val v_take = xs.take(3)
+  print(
+    "take ${v_take.length()} ${showRec(v_take[0])} ${showRec(v_take[v_take.length() - 1])}"
+  )
+  print(v_take.map(x => showRec(x)))
+  print(v_take.filter(x => showRec(x) != "").length())
+  v_take.for(x => print(showRec(x)))
+  print(v_take.some(x => showRec(x) == showRec(xs[4])))
+  val v_drop = xs.drop(2)
+  print(
+    "drop ${v_drop.length()} ${showRec(v_drop[0])} ${showRec(v_drop[v_drop.length() - 1])}"
+  )
+  print(v_drop.map(x => showRec(x)))
+  print(v_drop.filter(x => showRec(x) != "").length())
+  v_drop.for(x => print(showRec(x)))
+  print(v_drop.some(x => showRec(x) == showRec(xs[4])))
+  val v_takeWhile = xs.takeWhile((x, i) => i < 3)
+  print(
+    "takeWhile ${v_takeWhile.length()} ${showRec(v_takeWhile[0])} ${showRec(v_takeWhile[v_takeWhile.length() - 1])}"
+  )
+  print(v_takeWhile.map(x => showRec(x)))
+  print(v_takeWhile.filter(x => showRec(x) != "").length())
+  v_takeWhile.for(x => print(showRec(x)))
+  print(v_takeWhile.some(x => showRec(x) == showRec(xs[4])))
+  val v_dropWhile = xs.dropWhile((x, i) => i < 2)
+  print(
+    "dropWhile ${v_dropWhile.length()} ${showRec(v_dropWhile[0])} ${showRec(v_dropWhile[v_dropWhile.length() - 1])}"
+  )
+  print(v_dropWhile.map(x => showRec(x)))
+  print(v_dropWhile.filter(x => showRec(x) != "").length())
+  v_dropWhile.for(x => print(showRec(x)))
+  print(v_dropWhile.some(x => showRec(x) == showRec(xs[4])))
+  val v_filter = xs.filter((x, i) => i != 1)
+  print(
+    "filter ${v_filter.length()} ${showRec(v_filter[0])} ${showRec(v_filter[v_filter.length() - 1])}"
+  )
+  print(v_filter.map(x => showRec(x)))
+  print(v_filter.filter(x => showRec(x) != "").length())
+  v_filter.for(x => print(showRec(x)))
+  print(v_filter.some(x => showRec(x) == showRec(xs[4])))
+  val v_dedup = xs.dedup()
+  print(
+    "dedup ${v_dedup.length()} ${showRec(v_dedup[0])} ${showRec(v_dedup[v_dedup.length() - 1])}"
+  )
+  print(v_dedup.map(x => showRec(x)))
+  print(v_dedup.filter(x => showRec(x) != "").length())
+  v_dedup.for(x => print(showRec(x)))
+  print(v_dedup.some(x => showRec(x) == showRec(xs[4])))
+  val v_intersperse = xs.intersperse(xs[4])
+  print(
+    "intersperse ${v_intersperse.length()} ${showRec(v_intersperse[0])} ${showRec(v_intersperse[v_intersperse.length() - 1])}"
+  )
+  print(v_intersperse.map(x => showRec(x)))
+  print(v_intersperse.filter(x => showRec(x) != "").length())
+  v_intersperse.for(x => print(showRec(x)))
+  print(v_intersperse.some(x => showRec(x) == showRec(xs[4])))
+  val v_flatMap = xs.flatMap(x => [x, x])
+  print(
+    "flatMap ${v_flatMap.length()} ${showRec(v_flatMap[0])} ${showRec(v_flatMap[v_flatMap.length() - 1])}"
+  )
+  print(v_flatMap.map(x => showRec(x)))
+  print(v_flatMap.filter(x => showRec(x) != "").length())
+  v_flatMap.for(x => print(showRec(x)))
+  print(v_flatMap.some(x => showRec(x) == showRec(xs[4])))
+  val v_map = xs.map(x => x)
+  print(
+    "map ${v_map.length()} ${showRec(v_map[0])} ${showRec(v_map[v_map.length() - 1])}"
+  )
+  print(v_map.map(x => showRec(x)))
+  print(v_map.filter(x => showRec(x) != "").length())
+  v_map.for(x => print(showRec(x)))
+  print(v_map.some(x => showRec(x) == showRec(xs[4])))
+  val v_zipWith = xs.zipWith(xs, (a, b) => b)
+  print(
+    "zipWith ${v_zipWith.length()} ${showRec(v_zipWith[0])} ${showRec(v_zipWith[v_zipWith.length() - 1])}"
+  )
+  print(v_zipWith.map(x => showRec(x)))
+  print(v_zipWith.filter(x => showRec(x) != "").length())
+  v_zipWith.for(x => print(showRec(x)))
+  print(v_zipWith.some(x => showRec(x) == showRec(xs[4])))
+  val v_pairwise = xs.pairwise()
+  print(
+    "pairwise ${v_pairwise.length()} ${showRec(v_pairwise[0][0])} ${showRec(v_pairwise[1][1])}"
+  )
+  print(v_pairwise.map(p => "${showRec(p[0])}${showRec(p[1])}"))
+  print(v_pairwise.filter(p => showRec(p[1]) != "").length())
+  v_pairwise.for(p => print(showRec(p[0])))
+  print(v_pairwise.some(p => showRec(p[0]) == showRec(p[1])))
+  val v_sliding = xs.sliding(2)
+  print(
+    "sliding ${v_sliding.length()} ${showRec(v_sliding[0][0])} ${showRec(v_sliding[1][1])}"
+  )
+  print(v_sliding.map(p => "${showRec(p[0])}${showRec(p[1])}"))
+  print(v_sliding.filter(p => showRec(p[1]) != "").length())
+  v_sliding.for(p => print(showRec(p[0])))
+  print(v_sliding.some(p => showRec(p[0]) == showRec(p[1])))
+  val v_zip = xs.zip(xs)
+  print("zip ${v_zip.length()} ${showRec(v_zip[0][0])} ${showRec(v_zip[1][1])}")
+  print(v_zip.map(p => "${showRec(p[0])}${showRec(p[1])}"))
+  print(v_zip.filter(p => showRec(p[1]) != "").length())
+  v_zip.for(p => print(showRec(p[0])))
+  print(v_zip.some(p => showRec(p[0]) == showRec(p[1])))
+  val fd = xs.find((x, i) => i == 2)
+  val fl = xs.findLast((x, i) => i == 3)
+  val fm = xs.findMap((x, i) => if i == 1 then x else null)
+  if fd != null then print(showRec(fd))
+  if fl != null then print(showRec(fl))
+  if fm != null then print(showRec(fm))
+  print(xs.some(x => showRec(x) == showRec(xs[3])))
+  print(xs.every(x => showRec(x) != ""))
+  val flat = [xs, xs].flatten()
+  print(flat.map(x => showRec(x)))
+  null
+runRec(xRec)
+val showStr = (e: String): String => "${e}!"
+val xStr: String[] = [
+  "a",
+  "a",
+  "bb",
+  "",
+  "bb"
+]
+val runStr = (xs: String[]): Null =>
+  val v_take = xs.take(3)
+  print(
+    "take ${v_take.length()} ${showStr(v_take[0])} ${showStr(v_take[v_take.length() - 1])}"
+  )
+  print(v_take.map(x => showStr(x)))
+  print(v_take.filter(x => showStr(x) != "").length())
+  v_take.for(x => print(showStr(x)))
+  print(v_take.some(x => showStr(x) == showStr(xs[4])))
+  val v_drop = xs.drop(2)
+  print(
+    "drop ${v_drop.length()} ${showStr(v_drop[0])} ${showStr(v_drop[v_drop.length() - 1])}"
+  )
+  print(v_drop.map(x => showStr(x)))
+  print(v_drop.filter(x => showStr(x) != "").length())
+  v_drop.for(x => print(showStr(x)))
+  print(v_drop.some(x => showStr(x) == showStr(xs[4])))
+  val v_takeWhile = xs.takeWhile((x, i) => i < 3)
+  print(
+    "takeWhile ${v_takeWhile.length()} ${showStr(v_takeWhile[0])} ${showStr(v_takeWhile[v_takeWhile.length() - 1])}"
+  )
+  print(v_takeWhile.map(x => showStr(x)))
+  print(v_takeWhile.filter(x => showStr(x) != "").length())
+  v_takeWhile.for(x => print(showStr(x)))
+  print(v_takeWhile.some(x => showStr(x) == showStr(xs[4])))
+  val v_dropWhile = xs.dropWhile((x, i) => i < 2)
+  print(
+    "dropWhile ${v_dropWhile.length()} ${showStr(v_dropWhile[0])} ${showStr(v_dropWhile[v_dropWhile.length() - 1])}"
+  )
+  print(v_dropWhile.map(x => showStr(x)))
+  print(v_dropWhile.filter(x => showStr(x) != "").length())
+  v_dropWhile.for(x => print(showStr(x)))
+  print(v_dropWhile.some(x => showStr(x) == showStr(xs[4])))
+  val v_filter = xs.filter((x, i) => i != 1)
+  print(
+    "filter ${v_filter.length()} ${showStr(v_filter[0])} ${showStr(v_filter[v_filter.length() - 1])}"
+  )
+  print(v_filter.map(x => showStr(x)))
+  print(v_filter.filter(x => showStr(x) != "").length())
+  v_filter.for(x => print(showStr(x)))
+  print(v_filter.some(x => showStr(x) == showStr(xs[4])))
+  val v_dedup = xs.dedup()
+  print(
+    "dedup ${v_dedup.length()} ${showStr(v_dedup[0])} ${showStr(v_dedup[v_dedup.length() - 1])}"
+  )
+  print(v_dedup.map(x => showStr(x)))
+  print(v_dedup.filter(x => showStr(x) != "").length())
+  v_dedup.for(x => print(showStr(x)))
+  print(v_dedup.some(x => showStr(x) == showStr(xs[4])))
+  val v_intersperse = xs.intersperse(xs[4])
+  print(
+    "intersperse ${v_intersperse.length()} ${showStr(v_intersperse[0])} ${showStr(v_intersperse[v_intersperse.length() - 1])}"
+  )
+  print(v_intersperse.map(x => showStr(x)))
+  print(v_intersperse.filter(x => showStr(x) != "").length())
+  v_intersperse.for(x => print(showStr(x)))
+  print(v_intersperse.some(x => showStr(x) == showStr(xs[4])))
+  val v_flatMap = xs.flatMap(x => [x, x])
+  print(
+    "flatMap ${v_flatMap.length()} ${showStr(v_flatMap[0])} ${showStr(v_flatMap[v_flatMap.length() - 1])}"
+  )
+  print(v_flatMap.map(x => showStr(x)))
+  print(v_flatMap.filter(x => showStr(x) != "").length())
+  v_flatMap.for(x => print(showStr(x)))
+  print(v_flatMap.some(x => showStr(x) == showStr(xs[4])))
+  val v_map = xs.map(x => x)
+  print(
+    "map ${v_map.length()} ${showStr(v_map[0])} ${showStr(v_map[v_map.length() - 1])}"
+  )
+  print(v_map.map(x => showStr(x)))
+  print(v_map.filter(x => showStr(x) != "").length())
+  v_map.for(x => print(showStr(x)))
+  print(v_map.some(x => showStr(x) == showStr(xs[4])))
+  val v_zipWith = xs.zipWith(xs, (a, b) => b)
+  print(
+    "zipWith ${v_zipWith.length()} ${showStr(v_zipWith[0])} ${showStr(v_zipWith[v_zipWith.length() - 1])}"
+  )
+  print(v_zipWith.map(x => showStr(x)))
+  print(v_zipWith.filter(x => showStr(x) != "").length())
+  v_zipWith.for(x => print(showStr(x)))
+  print(v_zipWith.some(x => showStr(x) == showStr(xs[4])))
+  val v_pairwise = xs.pairwise()
+  print(
+    "pairwise ${v_pairwise.length()} ${showStr(v_pairwise[0][0])} ${showStr(v_pairwise[1][1])}"
+  )
+  print(v_pairwise.map(p => "${showStr(p[0])}${showStr(p[1])}"))
+  print(v_pairwise.filter(p => showStr(p[1]) != "").length())
+  v_pairwise.for(p => print(showStr(p[0])))
+  print(v_pairwise.some(p => showStr(p[0]) == showStr(p[1])))
+  val v_sliding = xs.sliding(2)
+  print(
+    "sliding ${v_sliding.length()} ${showStr(v_sliding[0][0])} ${showStr(v_sliding[1][1])}"
+  )
+  print(v_sliding.map(p => "${showStr(p[0])}${showStr(p[1])}"))
+  print(v_sliding.filter(p => showStr(p[1]) != "").length())
+  v_sliding.for(p => print(showStr(p[0])))
+  print(v_sliding.some(p => showStr(p[0]) == showStr(p[1])))
+  val v_zip = xs.zip(xs)
+  print("zip ${v_zip.length()} ${showStr(v_zip[0][0])} ${showStr(v_zip[1][1])}")
+  print(v_zip.map(p => "${showStr(p[0])}${showStr(p[1])}"))
+  print(v_zip.filter(p => showStr(p[1]) != "").length())
+  v_zip.for(p => print(showStr(p[0])))
+  print(v_zip.some(p => showStr(p[0]) == showStr(p[1])))
+  val fd = xs.find((x, i) => i == 2)
+  val fl = xs.findLast((x, i) => i == 3)
+  val fm = xs.findMap((x, i) => if i == 1 then x else null)
+  if fd != null then print(showStr(fd))
+  if fl != null then print(showStr(fl))
+  if fm != null then print(showStr(fm))
+  print(xs.some(x => showStr(x) == showStr(xs[3])))
+  print(xs.every(x => showStr(x) != ""))
+  val flat = [xs, xs].flatten()
+  print(flat.map(x => showStr(x)))
+  null
+runStr(xStr)
+val showUni = (e: U): String => "<${e}>"
+val xUni: U[] = [
+  1,
+  "x",
+  null,
+  null,
+  2
+]
+val runUni = (xs: U[]): Null =>
+  val v_take = xs.take(3)
+  print(
+    "take ${v_take.length()} ${showUni(v_take[0])} ${showUni(v_take[v_take.length() - 1])}"
+  )
+  print(v_take.map(x => showUni(x)))
+  print(v_take.filter(x => showUni(x) != "").length())
+  v_take.for(x => print(showUni(x)))
+  print(v_take.some(x => showUni(x) == showUni(xs[4])))
+  val v_drop = xs.drop(2)
+  print(
+    "drop ${v_drop.length()} ${showUni(v_drop[0])} ${showUni(v_drop[v_drop.length() - 1])}"
+  )
+  print(v_drop.map(x => showUni(x)))
+  print(v_drop.filter(x => showUni(x) != "").length())
+  v_drop.for(x => print(showUni(x)))
+  print(v_drop.some(x => showUni(x) == showUni(xs[4])))
+  val v_takeWhile = xs.takeWhile((x, i) => i < 3)
+  print(
+    "takeWhile ${v_takeWhile.length()} ${showUni(v_takeWhile[0])} ${showUni(v_takeWhile[v_takeWhile.length() - 1])}"
+  )
+  print(v_takeWhile.map(x => showUni(x)))
+  print(v_takeWhile.filter(x => showUni(x) != "").length())
+  v_takeWhile.for(x => print(showUni(x)))
+  print(v_takeWhile.some(x => showUni(x) == showUni(xs[4])))
+  val v_dropWhile = xs.dropWhile((x, i) => i < 2)
+  print(
+    "dropWhile ${v_dropWhile.length()} ${showUni(v_dropWhile[0])} ${showUni(v_dropWhile[v_dropWhile.length() - 1])}"
+  )
+  print(v_dropWhile.map(x => showUni(x)))
+  print(v_dropWhile.filter(x => showUni(x) != "").length())
+  v_dropWhile.for(x => print(showUni(x)))
+  print(v_dropWhile.some(x => showUni(x) == showUni(xs[4])))
+  val v_filter = xs.filter((x, i) => i != 1)
+  print(
+    "filter ${v_filter.length()} ${showUni(v_filter[0])} ${showUni(v_filter[v_filter.length() - 1])}"
+  )
+  print(v_filter.map(x => showUni(x)))
+  print(v_filter.filter(x => showUni(x) != "").length())
+  v_filter.for(x => print(showUni(x)))
+  print(v_filter.some(x => showUni(x) == showUni(xs[4])))
+  val v_dedup = xs.dedup()
+  print(
+    "dedup ${v_dedup.length()} ${showUni(v_dedup[0])} ${showUni(v_dedup[v_dedup.length() - 1])}"
+  )
+  print(v_dedup.map(x => showUni(x)))
+  print(v_dedup.filter(x => showUni(x) != "").length())
+  v_dedup.for(x => print(showUni(x)))
+  print(v_dedup.some(x => showUni(x) == showUni(xs[4])))
+  val v_intersperse = xs.intersperse(xs[4])
+  print(
+    "intersperse ${v_intersperse.length()} ${showUni(v_intersperse[0])} ${showUni(v_intersperse[v_intersperse.length() - 1])}"
+  )
+  print(v_intersperse.map(x => showUni(x)))
+  print(v_intersperse.filter(x => showUni(x) != "").length())
+  v_intersperse.for(x => print(showUni(x)))
+  print(v_intersperse.some(x => showUni(x) == showUni(xs[4])))
+  val v_flatMap = xs.flatMap(x => [x, x])
+  print(
+    "flatMap ${v_flatMap.length()} ${showUni(v_flatMap[0])} ${showUni(v_flatMap[v_flatMap.length() - 1])}"
+  )
+  print(v_flatMap.map(x => showUni(x)))
+  print(v_flatMap.filter(x => showUni(x) != "").length())
+  v_flatMap.for(x => print(showUni(x)))
+  print(v_flatMap.some(x => showUni(x) == showUni(xs[4])))
+  val v_map = xs.map(x => x)
+  print(
+    "map ${v_map.length()} ${showUni(v_map[0])} ${showUni(v_map[v_map.length() - 1])}"
+  )
+  print(v_map.map(x => showUni(x)))
+  print(v_map.filter(x => showUni(x) != "").length())
+  v_map.for(x => print(showUni(x)))
+  print(v_map.some(x => showUni(x) == showUni(xs[4])))
+  val v_zipWith = xs.zipWith(xs, (a, b) => b)
+  print(
+    "zipWith ${v_zipWith.length()} ${showUni(v_zipWith[0])} ${showUni(v_zipWith[v_zipWith.length() - 1])}"
+  )
+  print(v_zipWith.map(x => showUni(x)))
+  print(v_zipWith.filter(x => showUni(x) != "").length())
+  v_zipWith.for(x => print(showUni(x)))
+  print(v_zipWith.some(x => showUni(x) == showUni(xs[4])))
+  val v_pairwise = xs.pairwise()
+  print(
+    "pairwise ${v_pairwise.length()} ${showUni(v_pairwise[0][0])} ${showUni(v_pairwise[1][1])}"
+  )
+  print(v_pairwise.map(p => "${showUni(p[0])}${showUni(p[1])}"))
+  print(v_pairwise.filter(p => showUni(p[1]) != "").length())
+  v_pairwise.for(p => print(showUni(p[0])))
+  print(v_pairwise.some(p => showUni(p[0]) == showUni(p[1])))
+  val v_sliding = xs.sliding(2)
+  print(
+    "sliding ${v_sliding.length()} ${showUni(v_sliding[0][0])} ${showUni(v_sliding[1][1])}"
+  )
+  print(v_sliding.map(p => "${showUni(p[0])}${showUni(p[1])}"))
+  print(v_sliding.filter(p => showUni(p[1]) != "").length())
+  v_sliding.for(p => print(showUni(p[0])))
+  print(v_sliding.some(p => showUni(p[0]) == showUni(p[1])))
+  val v_zip = xs.zip(xs)
+  print("zip ${v_zip.length()} ${showUni(v_zip[0][0])} ${showUni(v_zip[1][1])}")
+  print(v_zip.map(p => "${showUni(p[0])}${showUni(p[1])}"))
+  print(v_zip.filter(p => showUni(p[1]) != "").length())
+  v_zip.for(p => print(showUni(p[0])))
+  print(v_zip.some(p => showUni(p[0]) == showUni(p[1])))
+  val fd = xs.find((x, i) => i == 2)
+  val fl = xs.findLast((x, i) => i == 3)
+  val fm = xs.findMap((x, i) => if i == 1 then x else null)
+  if fd != null then print(showUni(fd))
+  if fl != null then print(showUni(fl))
+  if fm != null then print(showUni(fm))
+  print(xs.some(x => showUni(x) == showUni(xs[3])))
+  print(xs.every(x => showUni(x) != ""))
+  val flat = [xs, xs].flatten()
+  print(flat.map(x => showUni(x)))
+  null
+runUni(xUni)
+val showNest = (e: Int32[]): String => "${e.length()}:${e}"
+val xNest: Int32[][] = [
+  [1, 2],
+  [1, 2],
+  [],
+  [3],
+  [4, 5]
+]
+val runNest = (xs: Int32[][]): Null =>
+  val v_take = xs.take(3)
+  print(
+    "take ${v_take.length()} ${showNest(v_take[0])} ${showNest(v_take[v_take.length() - 1])}"
+  )
+  print(v_take.map(x => showNest(x)))
+  print(v_take.filter(x => showNest(x) != "").length())
+  v_take.for(x => print(showNest(x)))
+  print(v_take.some(x => showNest(x) == showNest(xs[4])))
+  val v_drop = xs.drop(2)
+  print(
+    "drop ${v_drop.length()} ${showNest(v_drop[0])} ${showNest(v_drop[v_drop.length() - 1])}"
+  )
+  print(v_drop.map(x => showNest(x)))
+  print(v_drop.filter(x => showNest(x) != "").length())
+  v_drop.for(x => print(showNest(x)))
+  print(v_drop.some(x => showNest(x) == showNest(xs[4])))
+  val v_takeWhile = xs.takeWhile((x, i) => i < 3)
+  print(
+    "takeWhile ${v_takeWhile.length()} ${showNest(v_takeWhile[0])} ${showNest(v_takeWhile[v_takeWhile.length() - 1])}"
+  )
+  print(v_takeWhile.map(x => showNest(x)))
+  print(v_takeWhile.filter(x => showNest(x) != "").length())
+  v_takeWhile.for(x => print(showNest(x)))
+  print(v_takeWhile.some(x => showNest(x) == showNest(xs[4])))
+  val v_dropWhile = xs.dropWhile((x, i) => i < 2)
+  print(
+    "dropWhile ${v_dropWhile.length()} ${showNest(v_dropWhile[0])} ${showNest(v_dropWhile[v_dropWhile.length() - 1])}"
+  )
+  print(v_dropWhile.map(x => showNest(x)))
+  print(v_dropWhile.filter(x => showNest(x) != "").length())
+  v_dropWhile.for(x => print(showNest(x)))
+  print(v_dropWhile.some(x => showNest(x) == showNest(xs[4])))
+  val v_filter = xs.filter((x, i) => i != 1)
+  print(
+    "filter ${v_filter.length()} ${showNest(v_filter[0])} ${showNest(v_filter[v_filter.length() - 1])}"
+  )
+  print(v_filter.map(x => showNest(x)))
+  print(v_filter.filter(x => showNest(x) != "").length())
+  v_filter.for(x => print(showNest(x)))
+  print(v_filter.some(x => showNest(x) == showNest(xs[4])))
+  val v_dedup = xs.dedup()
+  print(
+    "dedup ${v_dedup.length()} ${showNest(v_dedup[0])} ${showNest(v_dedup[v_dedup.length() - 1])}"
+  )
+  print(v_dedup.map(x => showNest(x)))
+  print(v_dedup.filter(x => showNest(x) != "").length())
+  v_dedup.for(x => print(showNest(x)))
+  print(v_dedup.some(x => showNest(x) == showNest(xs[4])))
+  val v_intersperse = xs.intersperse(xs[4])
+  print(
+    "intersperse ${v_intersperse.length()} ${showNest(v_intersperse[0])} ${showNest(v_intersperse[v_intersperse.length() - 1])}"
+  )
+  print(v_intersperse.map(x => showNest(x)))
+  print(v_intersperse.filter(x => showNest(x) != "").length())
+  v_intersperse.for(x => print(showNest(x)))
+  print(v_intersperse.some(x => showNest(x) == showNest(xs[4])))
+  val v_flatMap = xs.flatMap(x => [x, x])
+  print(
+    "flatMap ${v_flatMap.length()} ${showNest(v_flatMap[0])} ${showNest(v_flatMap[v_flatMap.length() - 1])}"
+  )
+  print(v_flatMap.map(x => showNest(x)))
+  print(v_flatMap.filter(x => showNest(x) != "").length())
+  v_flatMap.for(x => print(showNest(x)))
+  print(v_flatMap.some(x => showNest(x) == showNest(xs[4])))
+  val v_map = xs.map(x => x)
+  print(
+    "map ${v_map.length()} ${showNest(v_map[0])} ${showNest(v_map[v_map.length() - 1])}"
+  )
+  print(v_map.map(x => showNest(x)))
+  print(v_map.filter(x => showNest(x) != "").length())
+  v_map.for(x => print(showNest(x)))
+  print(v_map.some(x => showNest(x) == showNest(xs[4])))
+  val v_zipWith = xs.zipWith(xs, (a, b) => b)
+  print(
+    "zipWith ${v_zipWith.length()} ${showNest(v_zipWith[0])} ${showNest(v_zipWith[v_zipWith.length() - 1])}"
+  )
+  print(v_zipWith.map(x => showNest(x)))
+  print(v_zipWith.filter(x => showNest(x) != "").length())
+  v_zipWith.for(x => print(showNest(x)))
+  print(v_zipWith.some(x => showNest(x) == showNest(xs[4])))
+  val v_pairwise = xs.pairwise()
+  print(
+    "pairwise ${v_pairwise.length()} ${showNest(v_pairwise[0][0])} ${showNest(v_pairwise[1][1])}"
+  )
+  print(v_pairwise.map(p => "${showNest(p[0])}${showNest(p[1])}"))
+  print(v_pairwise.filter(p => showNest(p[1]) != "").length())
+  v_pairwise.for(p => print(showNest(p[0])))
+  print(v_pairwise.some(p => showNest(p[0]) == showNest(p[1])))
+  val v_sliding = xs.sliding(2)
+  print(
+    "sliding ${v_sliding.length()} ${showNest(v_sliding[0][0])} ${showNest(v_sliding[1][1])}"
+  )
+  print(v_sliding.map(p => "${showNest(p[0])}${showNest(p[1])}"))
+  print(v_sliding.filter(p => showNest(p[1]) != "").length())
+  v_sliding.for(p => print(showNest(p[0])))
+  print(v_sliding.some(p => showNest(p[0]) == showNest(p[1])))
+  val v_zip = xs.zip(xs)
+  print("zip ${v_zip.length()} ${showNest(v_zip[0][0])} ${showNest(v_zip[1][1])}")
+  print(v_zip.map(p => "${showNest(p[0])}${showNest(p[1])}"))
+  print(v_zip.filter(p => showNest(p[1]) != "").length())
+  v_zip.for(p => print(showNest(p[0])))
+  print(v_zip.some(p => showNest(p[0]) == showNest(p[1])))
+  val fd = xs.find((x, i) => i == 2)
+  val fl = xs.findLast((x, i) => i == 3)
+  val fm = xs.findMap((x, i) => if i == 1 then x else null)
+  if fd != null then print(showNest(fd))
+  if fl != null then print(showNest(fl))
+  if fm != null then print(showNest(fm))
+  print(xs.some(x => showNest(x) == showNest(xs[3])))
+  print(xs.every(x => showNest(x) != ""))
+  val flat = [xs, xs].flatten()
+  print(flat.map(x => showNest(x)))
+  null
+runNest(xNest)
+val showInt = (e: Int32): String => "${e + 1}"
+val xInt: Int32[] = [
+  1,
+  1,
+  2,
+  3,
+  2
+]
+val runInt = (xs: Int32[]): Null =>
+  val v_take = xs.take(3)
+  print(
+    "take ${v_take.length()} ${showInt(v_take[0])} ${showInt(v_take[v_take.length() - 1])}"
+  )
+  print(v_take.map(x => showInt(x)))
+  print(v_take.filter(x => showInt(x) != "").length())
+  v_take.for(x => print(showInt(x)))
+  print(v_take.some(x => showInt(x) == showInt(xs[4])))
+  val v_drop = xs.drop(2)
+  print(
+    "drop ${v_drop.length()} ${showInt(v_drop[0])} ${showInt(v_drop[v_drop.length() - 1])}"
+  )
+  print(v_drop.map(x => showInt(x)))
+  print(v_drop.filter(x => showInt(x) != "").length())
+  v_drop.for(x => print(showInt(x)))
+  print(v_drop.some(x => showInt(x) == showInt(xs[4])))
+  val v_takeWhile = xs.takeWhile((x, i) => i < 3)
+  print(
+    "takeWhile ${v_takeWhile.length()} ${showInt(v_takeWhile[0])} ${showInt(v_takeWhile[v_takeWhile.length() - 1])}"
+  )
+  print(v_takeWhile.map(x => showInt(x)))
+  print(v_takeWhile.filter(x => showInt(x) != "").length())
+  v_takeWhile.for(x => print(showInt(x)))
+  print(v_takeWhile.some(x => showInt(x) == showInt(xs[4])))
+  val v_dropWhile = xs.dropWhile((x, i) => i < 2)
+  print(
+    "dropWhile ${v_dropWhile.length()} ${showInt(v_dropWhile[0])} ${showInt(v_dropWhile[v_dropWhile.length() - 1])}"
+  )
+  print(v_dropWhile.map(x => showInt(x)))
+  print(v_dropWhile.filter(x => showInt(x) != "").length())
+  v_dropWhile.for(x => print(showInt(x)))
+  print(v_dropWhile.some(x => showInt(x) == showInt(xs[4])))
+  val v_filter = xs.filter((x, i) => i != 1)
+  print(
+    "filter ${v_filter.length()} ${showInt(v_filter[0])} ${showInt(v_filter[v_filter.length() - 1])}"
+  )
+  print(v_filter.map(x => showInt(x)))
+  print(v_filter.filter(x => showInt(x) != "").length())
+  v_filter.for(x => print(showInt(x)))
+  print(v_filter.some(x => showInt(x) == showInt(xs[4])))
+  val v_dedup = xs.dedup()
+  print(
+    "dedup ${v_dedup.length()} ${showInt(v_dedup[0])} ${showInt(v_dedup[v_dedup.length() - 1])}"
+  )
+  print(v_dedup.map(x => showInt(x)))
+  print(v_dedup.filter(x => showInt(x) != "").length())
+  v_dedup.for(x => print(showInt(x)))
+  print(v_dedup.some(x => showInt(x) == showInt(xs[4])))
+  val v_intersperse = xs.intersperse(xs[4])
+  print(
+    "intersperse ${v_intersperse.length()} ${showInt(v_intersperse[0])} ${showInt(v_intersperse[v_intersperse.length() - 1])}"
+  )
+  print(v_intersperse.map(x => showInt(x)))
+  print(v_intersperse.filter(x => showInt(x) != "").length())
+  v_intersperse.for(x => print(showInt(x)))
+  print(v_intersperse.some(x => showInt(x) == showInt(xs[4])))
+  val v_flatMap = xs.flatMap(x => [x, x])
+  print(
+    "flatMap ${v_flatMap.length()} ${showInt(v_flatMap[0])} ${showInt(v_flatMap[v_flatMap.length() - 1])}"
+  )
+  print(v_flatMap.map(x => showInt(x)))
+  print(v_flatMap.filter(x => showInt(x) != "").length())
+  v_flatMap.for(x => print(showInt(x)))
+  print(v_flatMap.some(x => showInt(x) == showInt(xs[4])))
+  val v_map = xs.map(x => x)
+  print(
+    "map ${v_map.length()} ${showInt(v_map[0])} ${showInt(v_map[v_map.length() - 1])}"
+  )
+  print(v_map.map(x => showInt(x)))
+  print(v_map.filter(x => showInt(x) != "").length())
+  v_map.for(x => print(showInt(x)))
+  print(v_map.some(x => showInt(x) == showInt(xs[4])))
+  val v_zipWith = xs.zipWith(xs, (a, b) => b)
+  print(
+    "zipWith ${v_zipWith.length()} ${showInt(v_zipWith[0])} ${showInt(v_zipWith[v_zipWith.length() - 1])}"
+  )
+  print(v_zipWith.map(x => showInt(x)))
+  print(v_zipWith.filter(x => showInt(x) != "").length())
+  v_zipWith.for(x => print(showInt(x)))
+  print(v_zipWith.some(x => showInt(x) == showInt(xs[4])))
+  val v_pairwise = xs.pairwise()
+  print(
+    "pairwise ${v_pairwise.length()} ${showInt(v_pairwise[0][0])} ${showInt(v_pairwise[1][1])}"
+  )
+  print(v_pairwise.map(p => "${showInt(p[0])}${showInt(p[1])}"))
+  print(v_pairwise.filter(p => showInt(p[1]) != "").length())
+  v_pairwise.for(p => print(showInt(p[0])))
+  print(v_pairwise.some(p => showInt(p[0]) == showInt(p[1])))
+  val v_sliding = xs.sliding(2)
+  print(
+    "sliding ${v_sliding.length()} ${showInt(v_sliding[0][0])} ${showInt(v_sliding[1][1])}"
+  )
+  print(v_sliding.map(p => "${showInt(p[0])}${showInt(p[1])}"))
+  print(v_sliding.filter(p => showInt(p[1]) != "").length())
+  v_sliding.for(p => print(showInt(p[0])))
+  print(v_sliding.some(p => showInt(p[0]) == showInt(p[1])))
+  val v_zip = xs.zip(xs)
+  print("zip ${v_zip.length()} ${showInt(v_zip[0][0])} ${showInt(v_zip[1][1])}")
+  print(v_zip.map(p => "${showInt(p[0])}${showInt(p[1])}"))
+  print(v_zip.filter(p => showInt(p[1]) != "").length())
+  v_zip.for(p => print(showInt(p[0])))
+  print(v_zip.some(p => showInt(p[0]) == showInt(p[1])))
+  val fd = xs.find((x, i) => i == 2)
+  val fl = xs.findLast((x, i) => i == 3)
+  val fm = xs.findMap((x, i) => if i == 1 then x else null)
+  if fd != null then print(showInt(fd))
+  if fl != null then print(showInt(fl))
+  if fm != null then print(showInt(fm))
+  print(xs.some(x => showInt(x) == showInt(xs[3])))
+  print(xs.every(x => showInt(x) != ""))
+  val flat = [xs, xs].flatten()
+  print(flat.map(x => showInt(x)))
+  null
+runInt(xInt)
+val showFlt = (e: Float64): String => "${e * 2.0}"
+val xFlt: Float64[] = [
+  1.5,
+  1.5,
+  2.5,
+  0.5,
+  2.5
+]
+val runFlt = (xs: Float64[]): Null =>
+  val v_take = xs.take(3)
+  print(
+    "take ${v_take.length()} ${showFlt(v_take[0])} ${showFlt(v_take[v_take.length() - 1])}"
+  )
+  print(v_take.map(x => showFlt(x)))
+  print(v_take.filter(x => showFlt(x) != "").length())
+  v_take.for(x => print(showFlt(x)))
+  print(v_take.some(x => showFlt(x) == showFlt(xs[4])))
+  val v_drop = xs.drop(2)
+  print(
+    "drop ${v_drop.length()} ${showFlt(v_drop[0])} ${showFlt(v_drop[v_drop.length() - 1])}"
+  )
+  print(v_drop.map(x => showFlt(x)))
+  print(v_drop.filter(x => showFlt(x) != "").length())
+  v_drop.for(x => print(showFlt(x)))
+  print(v_drop.some(x => showFlt(x) == showFlt(xs[4])))
+  val v_takeWhile = xs.takeWhile((x, i) => i < 3)
+  print(
+    "takeWhile ${v_takeWhile.length()} ${showFlt(v_takeWhile[0])} ${showFlt(v_takeWhile[v_takeWhile.length() - 1])}"
+  )
+  print(v_takeWhile.map(x => showFlt(x)))
+  print(v_takeWhile.filter(x => showFlt(x) != "").length())
+  v_takeWhile.for(x => print(showFlt(x)))
+  print(v_takeWhile.some(x => showFlt(x) == showFlt(xs[4])))
+  val v_dropWhile = xs.dropWhile((x, i) => i < 2)
+  print(
+    "dropWhile ${v_dropWhile.length()} ${showFlt(v_dropWhile[0])} ${showFlt(v_dropWhile[v_dropWhile.length() - 1])}"
+  )
+  print(v_dropWhile.map(x => showFlt(x)))
+  print(v_dropWhile.filter(x => showFlt(x) != "").length())
+  v_dropWhile.for(x => print(showFlt(x)))
+  print(v_dropWhile.some(x => showFlt(x) == showFlt(xs[4])))
+  val v_filter = xs.filter((x, i) => i != 1)
+  print(
+    "filter ${v_filter.length()} ${showFlt(v_filter[0])} ${showFlt(v_filter[v_filter.length() - 1])}"
+  )
+  print(v_filter.map(x => showFlt(x)))
+  print(v_filter.filter(x => showFlt(x) != "").length())
+  v_filter.for(x => print(showFlt(x)))
+  print(v_filter.some(x => showFlt(x) == showFlt(xs[4])))
+  val v_dedup = xs.dedup()
+  print(
+    "dedup ${v_dedup.length()} ${showFlt(v_dedup[0])} ${showFlt(v_dedup[v_dedup.length() - 1])}"
+  )
+  print(v_dedup.map(x => showFlt(x)))
+  print(v_dedup.filter(x => showFlt(x) != "").length())
+  v_dedup.for(x => print(showFlt(x)))
+  print(v_dedup.some(x => showFlt(x) == showFlt(xs[4])))
+  val v_intersperse = xs.intersperse(xs[4])
+  print(
+    "intersperse ${v_intersperse.length()} ${showFlt(v_intersperse[0])} ${showFlt(v_intersperse[v_intersperse.length() - 1])}"
+  )
+  print(v_intersperse.map(x => showFlt(x)))
+  print(v_intersperse.filter(x => showFlt(x) != "").length())
+  v_intersperse.for(x => print(showFlt(x)))
+  print(v_intersperse.some(x => showFlt(x) == showFlt(xs[4])))
+  val v_flatMap = xs.flatMap(x => [x, x])
+  print(
+    "flatMap ${v_flatMap.length()} ${showFlt(v_flatMap[0])} ${showFlt(v_flatMap[v_flatMap.length() - 1])}"
+  )
+  print(v_flatMap.map(x => showFlt(x)))
+  print(v_flatMap.filter(x => showFlt(x) != "").length())
+  v_flatMap.for(x => print(showFlt(x)))
+  print(v_flatMap.some(x => showFlt(x) == showFlt(xs[4])))
+  val v_map = xs.map(x => x)
+  print(
+    "map ${v_map.length()} ${showFlt(v_map[0])} ${showFlt(v_map[v_map.length() - 1])}"
+  )
+  print(v_map.map(x => showFlt(x)))
+  print(v_map.filter(x => showFlt(x) != "").length())
+  v_map.for(x => print(showFlt(x)))
+  print(v_map.some(x => showFlt(x) == showFlt(xs[4])))
+  val v_zipWith = xs.zipWith(xs, (a, b) => b)
+  print(
+    "zipWith ${v_zipWith.length()} ${showFlt(v_zipWith[0])} ${showFlt(v_zipWith[v_zipWith.length() - 1])}"
+  )
+  print(v_zipWith.map(x => showFlt(x)))
+  print(v_zipWith.filter(x => showFlt(x) != "").length())
+  v_zipWith.for(x => print(showFlt(x)))
+  print(v_zipWith.some(x => showFlt(x) == showFlt(xs[4])))
+  val v_pairwise = xs.pairwise()
+  print(
+    "pairwise ${v_pairwise.length()} ${showFlt(v_pairwise[0][0])} ${showFlt(v_pairwise[1][1])}"
+  )
+  print(v_pairwise.map(p => "${showFlt(p[0])}${showFlt(p[1])}"))
+  print(v_pairwise.filter(p => showFlt(p[1]) != "").length())
+  v_pairwise.for(p => print(showFlt(p[0])))
+  print(v_pairwise.some(p => showFlt(p[0]) == showFlt(p[1])))
+  val v_sliding = xs.sliding(2)
+  print(
+    "sliding ${v_sliding.length()} ${showFlt(v_sliding[0][0])} ${showFlt(v_sliding[1][1])}"
+  )
+  print(v_sliding.map(p => "${showFlt(p[0])}${showFlt(p[1])}"))
+  print(v_sliding.filter(p => showFlt(p[1]) != "").length())
+  v_sliding.for(p => print(showFlt(p[0])))
+  print(v_sliding.some(p => showFlt(p[0]) == showFlt(p[1])))
+  val v_zip = xs.zip(xs)
+  print("zip ${v_zip.length()} ${showFlt(v_zip[0][0])} ${showFlt(v_zip[1][1])}")
+  print(v_zip.map(p => "${showFlt(p[0])}${showFlt(p[1])}"))
+  print(v_zip.filter(p => showFlt(p[1]) != "").length())
+  v_zip.for(p => print(showFlt(p[0])))
+  print(v_zip.some(p => showFlt(p[0]) == showFlt(p[1])))
+  val fd = xs.find((x, i) => i == 2)
+  val fl = xs.findLast((x, i) => i == 3)
+  val fm = xs.findMap((x, i) => if i == 1 then x else null)
+  if fd != null then print(showFlt(fd))
+  if fl != null then print(showFlt(fl))
+  if fm != null then print(showFlt(fm))
+  print(xs.some(x => showFlt(x) == showFlt(xs[3])))
+  print(xs.every(x => showFlt(x) != ""))
+  val flat = [xs, xs].flatten()
+  print(flat.map(x => showFlt(x)))
+  null
+runFlt(xFlt)

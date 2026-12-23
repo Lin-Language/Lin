@@ -420,10 +420,39 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
             }
             let _ = elem_ty;
         }
-        TypedStmt::Expr(expr) => {
-            lower_expr(expr, builder, ctx);
-        }
+        TypedStmt::Expr(expr) => match discarded_union_if(expr) {
+            Some(effects) => {
+                lower_expr(&effects, builder, ctx);
+            }
+            None => {
+                lower_expr(expr, builder, ctx);
+            }
+        },
     }
+}
+
+/// An `if` whose union value is thrown away, rewritten to run its branches for their effects, so no
+/// arm boxes a value nothing reads.
+fn discarded_union_if(expr: &TypedExpr) -> Option<TypedExpr> {
+    let TypedExpr::If { cond, then_br, else_br, result_type, span } = expr else { return None };
+    if !is_union_ty(result_type) {
+        return None;
+    }
+    let effects = |branch: &TypedExpr| {
+        Box::new(TypedExpr::Block {
+            stmts: vec![TypedStmt::Expr(branch.clone())],
+            expr: Box::new(TypedExpr::NullLit(*span)),
+            ty: Type::Null,
+            span: *span,
+        })
+    };
+    Some(TypedExpr::If {
+        cond: cond.clone(),
+        then_br: effects(then_br),
+        else_br: effects(else_br),
+        result_type: Type::Null,
+        span: *span,
+    })
 }
 
 /// A top-level destructured binding is an immutable module global (like a top-level `val`), so
