@@ -31,8 +31,6 @@ Before pushing, run `scripts/pre-push.sh`: the CI checks that fail cheaply (form
 
 On Linux the test harness links test programs with lld when it finds it (`apt install lld-22`, or any `ld.lld` on `PATH`): GNU ld is several times slower against the runtime archive. Without it the suite still runs, with the system linker.
 
-A test run stops at once if `target/debug/liblin_runtime*.a` is older than its sources (`cargo test -p lin` does not rebuild it), and after 60 minutes (`LIN_TEST_TIME_LIMIT`, in minutes; 0 removes the limit).
-
 Environment variables for `lin build`:
 - `LIN_EMIT_IR=1` — write the LLVM IR (`.ll`) alongside the binary
 - `LIN_NO_OPT=1` — skip LLVM optimisation passes (faster builds, slower output)
