@@ -230,6 +230,16 @@ fn leaves_box_as_copy(f: &Type, t: &Type) -> bool {
     })
 }
 
+/// The type of field `f` on the one member of the union `ms` that has the shape of `narrowed`.
+fn member_field(ms: &[Type], narrowed: &Type, f: &str) -> Option<Type> {
+    let mut same = ms.iter().map(unfolded).filter(|m| same_shape(m, narrowed) || same_shape(narrowed, m));
+    let Some(Type::Object { fields, .. }) = same.next() else { return None };
+    if same.next().is_some() {
+        return None;
+    }
+    fields.get(f).cloned()
+}
+
 fn strip_t(k: Kind) -> Kind {
     match k {
         Kind::AtT(k) => strip_t(*k),
@@ -539,6 +549,7 @@ impl Walker<'_> {
                             Type::Object { fields: lf, .. } => lf.get(f).cloned(),
                             Type::Map { value, .. } => Some((**value).clone()),
                             other if other.is_any_val() => Some(lu.clone()),
+                            Type::Union(ms) => member_field(ms, &pu, f),
                             _ => None,
                         };
                         match pf.get(f) {
@@ -814,18 +825,6 @@ impl Walker<'_> {
         }
     }
 
-    /// The object a field is read from. A sum value narrowed to one of its variants is still its own
-    /// node, so the field read off it is the original's.
-    fn eval_read_base(&mut self, object: &TypedExpr) -> Kind {
-        if let TypedExpr::LocalGet { slot, ty: Type::Object { .. }, .. } = object {
-            let declared = self.decl.and_then(|d| d.get(slot));
-            if !self.env.contains_key(slot) && declared.is_some_and(|d| Type::sum_type_eligible(&unfolded(d))) {
-                return Kind::Plain;
-            }
-        }
-        self.eval(object)
-    }
-
     fn eval_inner(&mut self, e: &TypedExpr) -> Kind {
         match e {
             TypedExpr::LocalGet { slot, ty, .. } => match self.env.get(slot) {
@@ -836,11 +835,11 @@ impl Walker<'_> {
                 },
             },
             TypedExpr::FieldGet { object, field, result_type, .. } => {
-                let k = self.eval_read_base(object);
+                let k = self.eval(object);
                 self.project(k, Some(field), result_type)
             }
             TypedExpr::Index { object, key, result_type, .. } => {
-                let k = strip_t(self.eval_read_base(object));
+                let k = strip_t(self.eval(object));
                 let kk = self.eval(key);
                 self.escape(&kk);
                 match (&k, Self::key_sel(key)) {

@@ -661,6 +661,9 @@ impl Checker {
     pub(crate) fn proven_as(&self, expr: &Expr, target: &Type) -> Option<Type> {
         let Expr::Ident(name, _) = expr else { return None };
         let info = self.env.lookup(name)?;
+        if let Some(variant) = self.tested_variant_as(name, &info.ty, target) {
+            return Some(variant);
+        }
         if info.proven.is_empty()
             || !info.ty.is_any_val()
             || (self.types_compatible(&info.ty, target)
@@ -680,6 +683,61 @@ impl Checker {
                 })
             })
             .cloned()
+    }
+
+    /// The variant an `if` test named of the sum variable `name`, where `target` takes that variant
+    /// but not the whole sum. The variable stays typed as the sum (one node); a use as the variant
+    /// converts it, as in a `match ... is` arm.
+    fn tested_variant_as(&self, name: &str, current: &Type, target: &Type) -> Option<Type> {
+        let hint = self.index_narrowings.iter().rev().find(|n| matches!(&n.path, PlacePath::Root(r) if r == name))?;
+        (matches!(hint.ty, Type::Object { .. } | Type::Union(_))
+            && !self.types_compatible(current, target)
+            && self.types_compatible(&hint.ty, target))
+        .then(|| hint.ty.clone())
+    }
+
+    /// The member of the union `place` that is `tested` but for how it spells a recursive child: by
+    /// the alias, or written out.
+    fn member_spelled_otherwise(&self, place: &Type, tested: &Type) -> Option<Type> {
+        let Type::Union(members) = self.resolve_named_body(place).unwrap_or_else(|| place.clone()) else { return None };
+        if members.contains(tested) {
+            return None;
+        }
+        let mut same = members.iter().filter(|m| self.same_spelled_out(m, tested, &mut Vec::new()));
+        let found = same.next()?;
+        same.next().is_none().then(|| found.clone())
+    }
+
+    /// Whether `a` and `b` are one type once their aliases are written out. An alias met again is
+    /// taken to agree.
+    fn same_spelled_out(&self, a: &Type, b: &Type, seen: &mut Vec<String>) -> bool {
+        if a == b {
+            return true;
+        }
+        match (a, b) {
+            (Type::Named(n), other) | (other, Type::Named(n)) => {
+                if seen.contains(n) {
+                    return true;
+                }
+                seen.push(n.clone());
+                let same = self.expand_alias_record(n).is_some_and(|body| self.same_spelled_out(&body, other, seen));
+                seen.pop();
+                same
+            }
+            (Type::Array(x), Type::Array(y)) => self.same_spelled_out(x, y, seen),
+            (Type::FixedArray(xs), Type::FixedArray(ys)) => {
+                xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.same_spelled_out(x, y, seen))
+            }
+            (Type::Map { value: x, .. }, Type::Map { value: y, .. }) => self.same_spelled_out(x, y, seen),
+            (Type::Object { fields: xs, .. }, Type::Object { fields: ys, .. }) => {
+                xs.len() == ys.len() && xs.iter().all(|(k, x)| ys.get(k).is_some_and(|y| self.same_spelled_out(x, y, seen)))
+            }
+            (Type::Union(_), _) | (_, Type::Union(_)) => {
+                let (xs, ys) = (self.flat_union_members(a), self.flat_union_members(b));
+                xs.len() == ys.len() && xs.iter().all(|x| ys.iter().any(|y| self.same_spelled_out(x, y, seen)))
+            }
+            _ => false,
+        }
     }
 
     /// Check the proven variable `expr` against `target` with the variable narrowed to `proven` for
@@ -2688,6 +2746,7 @@ impl Checker {
                 }
             }
         }
+        let matched = self.member_spelled_otherwise(&place_ty, &matched).unwrap_or(matched);
         // A structural test on a value with one matching record member keeps the value as that record.
         if then_gets_matched {
             if let NarrowPlace::Ident(_) = &place {
@@ -2972,7 +3031,7 @@ impl Checker {
                         let info_ty = self.env.lookup(name).map(|i| i.declared_ty.clone().unwrap_or_else(|| i.ty.clone()));
                         if let Some(sum_ty) = info_ty.as_ref().and_then(|t| self.resolve_named_body(t).or_else(|| Some(t.clone()))) {
                             if Type::sum_type_eligible(&sum_ty) {
-                                if matches!(narrowed_ty, Type::Object { .. }) {
+                                if matches!(narrowed_ty, Type::Object { .. } | Type::Union(_)) {
                                     self.index_narrowings.push(IndexNarrow { path: PlacePath::Root(name.clone()), ty: narrowed_ty.clone(), dropped: None, group: None, assigned: false });
                                 }
                                 return;
