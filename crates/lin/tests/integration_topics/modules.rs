@@ -1108,7 +1108,7 @@ fn test_imported_exported_function_keeps_its_bounds_check() {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let ws = workspace_root();
     let lib_name = format!("lin_test_bounds_lib_{id}");
-    let lib_path = ws.join(format!("target/{lib_name}.lin"));
+    let lib_path = scratch(&format!("{lib_name}.lin"));
     let src_path = ws.join(format!("target/lin_test_bounds_{id}.lin"));
     let bin_path = ws.join(format!("target/lin_test_bounds_{id}"));
     fs::write(&lib_path, r#"export val get = (i: Int32): Int32 =>

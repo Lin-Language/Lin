@@ -3300,7 +3300,7 @@ print("${length(groups["a"] ?? [])} ${length(groups["b"] ?? [])} ${length(groups
 }
 
 fn stream_lines_program(file: &str, body: &str) -> String {
-    let data = workspace_root().join("target").join(file);
+    let data = scratch(file);
     format!(
         r#"import {{ print }} from "std/io"
 import {{ writeFile }} from "std/fs"
