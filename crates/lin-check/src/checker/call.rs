@@ -2135,6 +2135,7 @@ impl Checker {
                         }
                     }
                 }
+                self.solve_passed_functions(args, &mut typed_args, &concrete_params);
                 // Literals accepted only because they are fresh, to be rebuilt at the parameter's type.
                 let mut proven_args = Vec::new();
                 let mut narrow_literals: Vec<(usize, Type)> = Vec::new();
@@ -3171,11 +3172,31 @@ impl Checker {
             .map(|(_, t)| format!("  • {}", overload_signature(t)))
             .collect::<Vec<_>>()
             .join("\n");
+        let arities: String = arg_tys
+            .iter()
+            .enumerate()
+            .filter_map(|(i, arg)| {
+                let Some(Type::Function { required, .. }) = arg else { return None };
+                let accepted = candidates
+                    .iter()
+                    .map(|(_, t)| match t {
+                        Type::Function { params, .. } => match params.get(i) {
+                            Some(Type::Function { params, .. }) => Some(params.len()),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .try_fold(0, |most, n| n.map(|n: usize| n.max(most)))?;
+                (*required > accepted).then(|| {
+                    format!("\nargument {} takes {required} parameters; every overload accepts at most {accepted}", i + 1)
+                })
+            })
+            .collect();
         Diagnostic::error(
             span,
             format!("{NO_MATCHING_OVERLOAD} for `{}({})`", name, got),
         )
-        .with_help(format!("the candidate overloads are:\n{}", cands))
+        .with_help(format!("the candidate overloads are:\n{}{arities}", cands))
     }
 
     fn ambiguous_overload_diag(

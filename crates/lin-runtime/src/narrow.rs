@@ -34,7 +34,10 @@ impl Plan {
         // A list declared to hold more than this width stays as its owner reads it.
         let declared = crate::shape::list_shape(arr);
         if let Want::Pack(tag) = want {
-            if !declared.is_null() && crate::shape::packed_tag(&*declared) != Some(tag) {
+            if !declared.is_null()
+                && (*declared).accepts & lin_common::shape::TUPLE == 0
+                && crate::shape::packed_tag(&*declared) != Some(tag)
+            {
                 return;
             }
         }
