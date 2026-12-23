@@ -1533,13 +1533,14 @@ pub(crate) fn combinator_base_name(sym: &str) -> Option<&'static str> {
         "drop" => Some("drop"),
         "slice" => Some("slice"),
         "reverse" => Some("reverse"),
+        "indexOf" => Some("indexOf"),
         _ => None,
     }
 }
 
 /// The module whose export a specialisation must come from to be tagged as [`combinator_base_name`].
 pub(crate) fn combinator_origin(base: &str) -> &'static str {
-    if matches!(base, "zip" | "append" | "chunk" | "slice" | "reverse") { "std/array" } else { "std/iter" }
+    if matches!(base, "zip" | "append" | "chunk" | "slice" | "reverse" | "indexOf") { "std/array" } else { "std/iter" }
 }
 
 /// Resolve `expr` to a combinator NAME ("map"/"filter"/"reduce"/"for"/"range"/"flatMap"/...) when it
