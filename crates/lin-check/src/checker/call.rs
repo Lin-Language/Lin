@@ -2539,13 +2539,15 @@ impl Checker {
     }
 
     /// Whether argument `i` is the result of a call that the library only reads, where a value of
-    /// another kind reads as empty or unequal: an `AnyVal` is passed there unconverted.
+    /// another kind reads as empty or unequal: an `AnyVal` is passed there unconverted. Only for a
+    /// parameter the library reads by each value's own tag, never one whose elements it reads as a
+    /// declared type (`omit`'s `String[]` keys).
     fn reads_as_it_is(&self, func: &Expr, i: usize, arg: &Expr) -> bool {
         matches!(arg, Expr::Call { .. } | Expr::DotCall { .. })
             && Self::callee_name(func).and_then(|name| self.import_origins.get(name)).is_some_and(|(module, name)| {
                 matches!(
                     (module.as_str(), name.as_str(), i),
-                    ("std/object", "keys" | "values" | "entries", 0) | ("std/object", "omit", 1) | ("std/array", "indexOf", _)
+                    ("std/object", "keys" | "values" | "entries", 0) | ("std/array", "indexOf", _)
                 )
             })
     }
