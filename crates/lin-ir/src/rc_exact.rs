@@ -1185,7 +1185,7 @@ fn consume_if_heap(cx: &Cx, st: &mut State, t: Temp, block: &BasicBlock, sink: &
 /// string-key read (`lower::expr`, the `Index` arm: `union_str_key_owned`, `result_is_fresh_owned`).
 pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
     use crate::lower::{is_nullable_sealed_record, is_nullable_sum, is_sealed_scalar_array, is_sealed_scalar_repr};
-    if open_object_sealed_read(obj_ty, key_ty, result_ty) {
+    if open_object_sealed_read(obj_ty, key_ty, result_ty) || open_record_slot_read(obj_ty, result_ty) {
         return true;
     }
     if lin_check::classify::classify(result_ty).is_boxed_union() {
@@ -1335,6 +1335,13 @@ pub(crate) fn open_object_sealed_read(obj_ty: &Type, key_ty: &Type, result_ty: &
     matches!(obj_ty, Type::Object { sealed: false, .. })
         && open_object_key_ty(key_ty)
         && (crate::lower::is_sealed_scalar_repr(result_ty) || crate::lower::is_nullable_sealed_record(result_ty))
+}
+
+/// A read of an OPEN record out of a map or object slot: codegen unboxes it with `lin_union_force_to_map`, which hands
+/// back a fresh +1 map.
+pub(crate) fn open_record_slot_read(obj_ty: &Type, result_ty: &Type) -> bool {
+    matches!(result_ty, Type::Object { sealed: false, .. })
+        && !matches!(obj_ty, Type::Array(_) | Type::FixedArray(_) | Type::Object { sealed: true, .. })
 }
 
 /// Like [`consume_if_heap`] but also for boxed-union values: an array slot takes the box's payload by a
