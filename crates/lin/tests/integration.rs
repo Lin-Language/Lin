@@ -415,6 +415,8 @@ mod decode;
 mod queries;
 #[path = "integration_topics/narrowing.rs"]
 mod narrowing;
+#[path = "integration_topics/list_patterns.rs"]
+mod list_patterns;
 
 struct TempProject(PathBuf);
 

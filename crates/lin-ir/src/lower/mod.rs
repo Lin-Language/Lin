@@ -29,6 +29,7 @@ pub use conv::{aliases_source, named_record_projection_is_fresh, nullable_record
 mod match_;
 mod narrowed_chain;
 mod func;
+mod zip;
 pub use func::cell_content_kind;
 
 pub(crate) use rc::*;
@@ -40,6 +41,7 @@ pub(crate) use combinator::*;
 pub(crate) use packed_source::*;
 pub(crate) use match_::*;
 pub(crate) use func::*;
+pub(crate) use zip::*;
 
 /// Entry point: lower a TypedModule to a LinModule, plus any monomorphization diagnostics
 /// (e.g. a generic call whose type parameters cannot be inferred). Diagnostics are empty for
@@ -158,7 +160,7 @@ pub fn lower_entry_module_with_imports(
             if let Some(n) = name {
                 if let Some(base) = combinator_base_name(n) {
                     let is_stdlib_spec = base == "flatMap"
-                        || module.spec_origins.get(slot).map(|o| o == "std/iter").unwrap_or(false);
+                        || module.spec_origins.get(slot).is_some_and(|o| o == combinator_origin(base));
                     if is_stdlib_spec {
                         ctx.combinator_spec_slots.insert(*slot, base);
                     }
@@ -711,7 +713,7 @@ pub fn lower_import_module_with_imports(
             // require spec_origins to confirm this is a stdlib-derived spec, not a user function.
             if let Some(base) = combinator_base_name(name) {
                 let is_stdlib_spec = base == "flatMap"
-                    || module.spec_origins.get(slot).map(|o| o == "std/iter").unwrap_or(false);
+                    || module.spec_origins.get(slot).is_some_and(|o| o == combinator_origin(base));
                 if is_stdlib_spec {
                     ctx.combinator_spec_slots.insert(*slot, base);
                 }

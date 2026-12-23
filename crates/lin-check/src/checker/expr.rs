@@ -1504,7 +1504,7 @@ impl Checker {
                 // The pattern's bindings are scoped to this boolean expression: they are never
                 // readable afterwards, and must not leak into the enclosing scope (#245).
                 self.env.push_scope();
-                let typed_pattern = self.check_pattern(pattern, &typed_expr.ty());
+                let typed_pattern = self.check_has_pattern(pattern, &typed_expr.ty());
                 self.env.pop_scope();
                 let typed_pattern = typed_pattern?;
                 Ok(TypedExpr::Has { expr: Box::new(typed_expr), pattern: typed_pattern, span: *span })
@@ -4840,12 +4840,14 @@ impl Checker {
                 }
                 {
                     let v = self.check_expr(value, val_ty)?;
-                    self.coerce_literal_part(v, val_ty, 0)
+                    let v = self.coerce_literal_part(v, val_ty, 0);
+                    check_dynamic_element(v, val_ty)
                 }
             }
             Type::Array(elem) => {
                 let v = self.check_expr(value, elem)?;
                 let v = self.coerce_literal_part(v, elem, 0);
+                let v = check_dynamic_element(v, elem);
                 // A record literal stored into an array of a sum is built as that sum's node, as
                 // `push` does, so every read of the slot yields the same node.
                 if Type::sum_type_eligible(elem) && matches!(v, TypedExpr::MakeObject { .. }) && v.ty() != **elem {
@@ -6025,4 +6027,13 @@ fn spread_holds_exactly_its_type(t: &Type) -> bool {
         Type::Union(ts) => ts.iter().all(spread_holds_exactly_its_type),
         other => Type::sealed_fields(other).is_some(),
     }
+}
+
+/// An `AnyVal` stored as a type parameter is checked against the type the parameter is instantiated at.
+fn check_dynamic_element(value: TypedExpr, elem: &Type) -> TypedExpr {
+    let from = value.ty();
+    if !from.is_any_val() || elem.is_any_val() || !elem.contains_type_var() {
+        return value;
+    }
+    TypedExpr::Coerce { span: value.span(), expr: Box::new(value), from, to: elem.clone() }
 }
