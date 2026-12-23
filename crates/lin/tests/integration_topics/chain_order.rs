@@ -215,3 +215,22 @@ fn a_chain_with_one_effectful_step_stays_one_loop() {
         assert_eq!(builds_a_list(&chain_program(source, callback, terminal)), builds, "{source}: {callback} then {terminal}");
     }
 }
+
+#[test]
+fn a_total_after_two_effectful_steps_runs_one_step_at_a_time() {
+    let source = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+import { sum, product } from "std/array"
+
+val log = (tag: String, x: Int32): Int32 =>
+  print("${tag} ${x}")
+  return x
+
+print(toString([1, 2, 3].map(x => log("f", x)).map(x => log("g", x)).sum()))
+print(toString([1, 2, 3].map(x => log("f", x)).map(x => log("g", x)).product()))
+"#;
+    let steps = ["f 1", "f 2", "f 3", "g 1", "g 2", "g 3"];
+    let want: Vec<String> = steps.iter().chain(["6"].iter()).chain(steps.iter()).chain(["6"].iter()).map(|s| s.to_string()).collect();
+    assert_eq!(run(source), want);
+}
