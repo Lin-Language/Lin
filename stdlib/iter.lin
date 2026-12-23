@@ -148,7 +148,7 @@ export val range = (start: Int64, end: Int64, step: Int64): Int32[] =>
 // @param arr  the backing array (its element type is recovered at the consuming combinator, not pinned here).
 // @returns an Iterator over `arr`'s elements.
 // @example val it = iterOf([10, 20, 30]); it.for(x => print(x))   // prints 10, 20, 30
-export val iterOf = <T>(arr: T[]) =>
+export val iterOf = <T>(arr: T[]): Iterator<T> =>
   lin_iter(() => 0, i => i < length(arr), i => i + 1, i => arr[i])
 
 // Build a custom Iterator from explicit state-machine closures.
@@ -158,7 +158,7 @@ export val iterOf = <T>(arr: T[]) =>
 // @param value    `(state) => item` projecting the current state to its yielded element.
 // @returns an Iterator driven by those closures.
 // @example iter(() => 0, s => s < 3, s => s + 1, s => s)   // yields 0, 1, 2
-export val iter = <S, T>(init: () => S, hasNext: (S) => Boolean, next: (S) => S, value: (S) => T) =>
+export val iter = <S, T>(init: () => S, hasNext: (S) => Boolean, next: (S) => S, value: (S) => T): Iterator<T> =>
   lin_iter(init, hasNext, next, value)
 
 // Concatenate two iterables into one. Two flat arrays of the same type (e.g. `UInt8[]` ++ `UInt8[]`)

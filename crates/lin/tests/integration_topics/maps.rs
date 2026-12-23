@@ -1227,7 +1227,7 @@ val mapped: Stream = s.map(x => x)
     let bad_src = r#"import { stdinStream } from "std/io"
 import { map } from "std/iter"
 val s: Stream = stdinStream()
-val mapped: Int32[] = s.map(x => x)
+val mapped: Int32[] = s.map(x => 1)
 "#;
     let (ok, out) = check_source(bad_src);
     assert!(

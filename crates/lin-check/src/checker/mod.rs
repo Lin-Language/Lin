@@ -147,6 +147,9 @@ pub struct Checker {
     /// variable bound only by a literal default). Set only for a bare lambda argument and taken at
     /// the start of `infer_function_with_hints` (issue #36). `None` = unknown, apply the check.
     pub(crate) callback_declared_concrete: Option<Vec<bool>>,
+    /// Parameter types already known to hold `AnyVal`, for a callback that is otherwise inferred
+    /// without hints. Taken at the start of `infer_function`.
+    callback_known_params: Option<Vec<Option<Type>>>,
     /// Affine resource tracking (streams brief §7): slots of `Stream`-typed `val` bindings that
     /// have already been CONSUMED (read as a value). A `Stream` is use-at-most-once; reading the
     /// same binding twice is a use-after-move ERROR. Flow-sensitive: if/match snapshot this set
@@ -484,6 +487,7 @@ impl Checker {
             protected_type_vars: std::collections::HashSet::new(),
             mutable_global_slots: std::collections::HashMap::new(),
             callback_declared_concrete: None,
+            callback_known_params: None,
             consumed_streams: std::collections::HashSet::new(),
             lenient_json: false,
             allow_intrinsics: false,
