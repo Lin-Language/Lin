@@ -305,6 +305,10 @@ fn compat_inner(
         }
         (Type::TypeVar(s), Type::Map { .. }) if *s == u32::MAX => false,
 
+        // AnyVal -> a type holding a list that would be read at the wrong layout: rejected (#1064, see
+        // `holds_unconverted_list`).
+        (Type::TypeVar(s), target) if *s == u32::MAX && !lenient_json && holds_unconverted_list(target, env) => false,
+
         // AnyVal -> a concrete structured Object (one with a required, non-nullable field):
         // this is the silent-unvalidated-decode hazard the cast-hole fix targets — e.g.
         // `val p: Person = readJson(...)`. Reject in user code; the value must be decoded
@@ -794,6 +798,54 @@ fn requires_structured_decode(target: &Type, env: Option<&TypeEnv>, depth: &mut 
     }
 }
 
+/// True when an `AnyVal` value taken as `target` without a check could hold a list that is then misread.
+///
+/// A list of numbers or of records is read as a packed buffer, while the same list behind `AnyVal` may
+/// hold tagged slots (or numbers of another width). Passing `AnyVal` to a plain `T[]` converts a copy of
+/// that one list, and nothing converts the lists inside it, or a list that is one member of a union, a
+/// tuple element or a record field.
+pub(crate) fn holds_unconverted_list(target: &Type, env: Option<&TypeEnv>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let target = unfold_alias(target, env);
+    match &target {
+        Type::Array(elem) => matches!(unfold_alias(elem, env), Type::Map { .. }) || holds_list_inside(elem, env, &mut seen),
+        // As a member of a union, a list is not converted. Records in one are projected as they are read.
+        Type::Union(members) => members.iter().any(|m| match unfold_alias(m, env) {
+            Type::Array(elem) => unfold_alias(&elem, env).is_numeric() || holds_list_inside(&elem, env, &mut seen),
+            other => holds_list_inside(&other, env, &mut seen),
+        }),
+        other => holds_list_inside(other, env, &mut seen),
+    }
+}
+
+/// Whether a value of type `t`, taken as it is, has a number or record list somewhere in it.
+fn holds_list_inside(t: &Type, env: Option<&TypeEnv>, seen: &mut std::collections::HashSet<String>) -> bool {
+    match t {
+        Type::Named(n) => seen.insert(n.clone()) && holds_list_inside(&unfold_alias(t, env), env, seen),
+        Type::Array(elem) => {
+            let unfolded = unfold_alias(elem, env);
+            unfolded.is_numeric()
+                || matches!(unfolded, Type::Map { .. })
+                || Type::sealed_fields(&unfolded).is_some()
+                || holds_list_inside(elem, env, seen)
+        }
+        Type::FixedArray(members) | Type::Union(members) => members.iter().any(|m| holds_list_inside(m, env, seen)),
+        Type::Object { fields, .. } => fields.values().any(|f| holds_list_inside(f, env, seen)),
+        Type::Map { value, .. } => holds_list_inside(value, env, seen),
+        _ => false,
+    }
+}
+
+fn unfold_alias(t: &Type, env: Option<&TypeEnv>) -> Type {
+    match t {
+        Type::Named(n) => match env.and_then(|e| e.lookup_type(n)) {
+            Some(decl) if decl.params.is_empty() => decl.body.clone(),
+            _ => t.clone(),
+        },
+        _ => t.clone(),
+    }
+}
+
 /// True if any runtime value of an `AnyVal` record field is a valid `t`: `t` is `Null`, `AnyVal`,
 /// or a union of those (ADR-021).
 fn accepts_unchecked(t: &Type) -> bool {
@@ -875,6 +927,12 @@ fn explain_walk(
             }
         }
         // Named without env or with params: no useful sub-explanation.
+        return;
+    }
+    if matches!(value, Type::TypeVar(s) if *s == u32::MAX) && !lenient_json && holds_unconverted_list(target, env) {
+        out.push(format!(
+            "an `AnyVal` value is not converted to `{target}` implicitly, as the lists in it are unchecked and would be misread; give the type a name (`type T = ...`), then either test the value first (`if v is T then ...`, `v` being a variable) or decode it with `T.fromJson(v)` (an `Error` on a mismatch)"
+        ));
         return;
     }
     // An `AnyVal` into a record that needs a structured decode (a required field, or an optional

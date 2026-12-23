@@ -182,7 +182,7 @@ yield a flat array (so byte-level consumers read packed bytes); mixed/tagged ele
 `AnyVal[]`. Over streams (`s.lines().concat(other.lines())`) the result is a lazy concatenated Stream.
 - **`a`** — the first iterable (Array, Iterator, or Stream).
 - **`b`** — the second iterable, appended after `a`.
-- **Returns** the concatenation; flat when both inputs are the same flat type, tagged/`AnyVal[]` otherwise.
+- **Returns** the concatenation: a `T[]` for two lists of one element type `T`, an `AnyVal[]` otherwise.
 
 **Example:**
 

@@ -29,6 +29,9 @@ pub struct VarInfo {
     /// type of the `var`. `None` for normal bindings. Assignment uses this as the expected type
     /// so `var x: T|Null; if x != null then x = newVal` checks `newVal` against `T|Null`.
     pub declared_ty: Option<Type>,
+    /// Types an `is` test has shown an `AnyVal` binding to hold. The binding stays `AnyVal`; these
+    /// only let it be passed where one of them is wanted. Ends as a narrowing does.
+    pub proven: Vec<Type>,
     /// The span of the binding site (the name token in val/var/param).
     pub def_span: Option<Span>,
     /// Additional function overloads sharing this name (ADR-014). Empty for the
@@ -124,11 +127,21 @@ impl TypeEnv {
             mutable: orig_mutable,
             narrowed_ty: None,
             declared_ty: Some(orig_declared_ty),
+            proven: Vec::new(),
             def_span: None,
             overloads: Vec::new(),
             same_record: false,
         };
         self.scopes.last_mut().unwrap().bindings.insert(name, info);
+    }
+
+    /// Shadow `name` with the same type, recording what an `is` test has proven of its value.
+    pub fn define_proven(&mut self, name: &str, types: impl Iterator<Item = Type>) {
+        let Some(old) = self.lookup(name) else { return };
+        let mut info = old.clone();
+        info.declared_ty = Some(info.declared_ty.unwrap_or_else(|| info.ty.clone()));
+        info.proven.extend(types);
+        self.scopes.last_mut().unwrap().bindings.insert(name.to_string(), info);
     }
 
     /// Mark the binding `name` (the innermost one) as kept as the same record by a structural `is` test.
@@ -150,11 +163,12 @@ impl TypeEnv {
                     continue;
                 }
                 let Some(declared) = info.declared_ty.clone() else { continue };
-                if info.ty == declared {
+                if info.ty == declared && info.proven.is_empty() {
                     continue;
                 }
                 self.widened.push((idx, name.clone(), info.clone()));
                 info.ty = declared;
+                info.proven.clear();
             }
         }
     }
@@ -201,7 +215,7 @@ impl TypeEnv {
         let mut out: Vec<(String, usize)> = Vec::new();
         for scope in &self.scopes {
             for (name, info) in &scope.bindings {
-                if info.mutable && info.declared_ty.as_ref().is_some_and(|d| *d != info.ty) && !out.iter().any(|(_, s)| *s == info.slot) {
+                if info.mutable && info.declared_ty.as_ref().is_some_and(|d| *d != info.ty || !info.proven.is_empty()) && !out.iter().any(|(_, s)| *s == info.slot) {
                     out.push((name.clone(), info.slot));
                 }
             }
@@ -223,6 +237,7 @@ impl TypeEnv {
             mutable,
             narrowed_ty: None,
             declared_ty: None,
+            proven: Vec::new(),
             def_span,
             overloads: Vec::new(),
             same_record: false,
@@ -262,6 +277,7 @@ impl TypeEnv {
             mutable: false,
             narrowed_ty: None,
             declared_ty: None,
+            proven: Vec::new(),
             def_span,
             overloads: Vec::new(),
             same_record: false,

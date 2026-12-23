@@ -95,7 +95,7 @@ below show the array/iterator (eager) form; the per-function reference notes the
 
 | Function | Signature | Summary |
 | --- | --- | --- |
-| [`concat`](#concat-iter) | `(AnyVal[], AnyVal[]) -> AnyVal[]` | Concatenate two iterables |
+| [`concat`](#concat-iter) | `(T[], T[]) -> T[]` | Concatenate two iterables |
 | [`drop`](#drop-iter) | `<T>(T[], Int32) -> T[]` | All elements after first n |
 | [`dropWhile`](#dropWhile-iter) | `<T>(T[], (T) -> Boolean) -> T[]` | Skip elements while predicate holds |
 | [`every`](#every-iter) | `<T>(T[], (T) -> Boolean) -> Boolean` | True if all elements match |
@@ -1277,11 +1277,14 @@ flatten([[1, 2], [3, 4]])   // [1, 2, 3, 4]
 ### concat (iter) {#concat-iter}
 
 ```txt
+val concat: <T>(a: T[], b: T[]) -> T[]
 val concat: (a: AnyVal[] | Iterator | Stream, b: AnyVal[] | Iterator | Stream) -> AnyVal[] | Stream
 ```
 
-Yields all of `a` followed by all of `b`. **Arrays/Iterators** → eager `AnyVal[]`. **Streams** → lazy
-(both stream arguments are consumed/moved into the concatenated source).
+Yields all of `a` followed by all of `b`. **Two lists of one element type** → a `T[]`. **Other
+arrays/Iterators** (mixed or `AnyVal` elements) → eager `AnyVal[]`. **Streams** → lazy (both stream
+arguments are consumed/moved into the concatenated source). Where a list of a different element type is
+expected (`val v: Int64[] = concat(int32s, int32s)`), the result is a converted copy.
 
 ```txt
 concat([1, 2], [3, 4])   // [1, 2, 3, 4]
