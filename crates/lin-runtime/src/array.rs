@@ -418,11 +418,12 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_elem_ptr(arr: *const LinArray, 
 /// `len`. Codegen then byte-copies the element payload into it. Grows by doubling, mirroring the
 /// flat families.
 #[no_mangle]
-pub unsafe extern "C" fn lin_sealed_array_push_slot(arr: *mut LinArray) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_sealed_array_push_slot(arr: *mut LinArray) -> *mut u8 {
     let len = (*arr).len;
     let cap = (*arr).cap;
     let stride = (*arr).elem_stride;
     if len == cap {
+        refuse_copy(arr);
         let new_cap = cap * 2;
         let old_layout = sealed_array_data_layout(stride, cap);
         (*arr).data = realloc((*arr).data as *mut u8, old_layout, (stride.max(1) * new_cap) as usize) as *mut LinArrayElem;
@@ -437,7 +438,7 @@ pub unsafe extern "C" fn lin_sealed_array_push_slot(arr: *mut LinArray) -> *mut 
 /// must have already arranged the per-field ownership transfer/retain into `src`'s payload; this is
 /// a verbatim byte copy of the payload (the heap pointers move into the array slot).
 #[no_mangle]
-pub unsafe extern "C" fn lin_sealed_array_push(arr: *mut LinArray, src: *const u8) {
+pub unsafe extern "C-unwind" fn lin_sealed_array_push(arr: *mut LinArray, src: *const u8) {
     let slot = lin_sealed_array_push_slot(arr);
     std::ptr::copy_nonoverlapping(src, slot, (*arr).elem_stride as usize);
     #[cfg(feature = "shared-rc")]
@@ -448,7 +449,7 @@ pub unsafe extern "C" fn lin_sealed_array_push(arr: *mut LinArray, src: *const u
 /// 16-byte header). Used by the `MyType[]` literal/push paths where the element value is produced as
 /// a normal sealed struct pointer.
 #[no_mangle]
-pub unsafe extern "C" fn lin_sealed_array_push_struct(arr: *mut LinArray, obj: *const u8) {
+pub unsafe extern "C-unwind" fn lin_sealed_array_push_struct(arr: *mut LinArray, obj: *const u8) {
     if obj.is_null() { return; }
     let slot = lin_sealed_array_push_slot(arr);
     std::ptr::copy_nonoverlapping(obj.add(crate::sealed::SEALED_HEADER), slot, (*arr).elem_stride as usize);
@@ -461,7 +462,7 @@ pub unsafe extern "C" fn lin_sealed_array_push_struct(arr: *mut LinArray, obj: *
 /// `[a, b]` literals / `push(arr, x)` where `x` stays owned by its caller. For a scalar-only record
 /// (NULL descriptor) it is identical to `lin_sealed_array_push_struct`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_sealed_array_push_struct_retaining(arr: *mut LinArray, obj: *const u8) {
+pub unsafe extern "C-unwind" fn lin_sealed_array_push_struct_retaining(arr: *mut LinArray, obj: *const u8) {
     if obj.is_null() { return; }
     let stride = (*arr).elem_stride;
     let desc = (*arr).elem_desc;
@@ -512,6 +513,21 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_set(arr: *mut LinArray, idx: i6
 // descriptor (`elem_named_desc`) stays on the array for dynamic dispatch (materialize, toString, eq).
 // Field access in codegen: load the struct pointer from `data + idx*8`, then GEP `ptr + field_off`
 // using the full struct-relative field offset (including SEALED_HEADER) — no subtraction needed.
+
+/// Make the new list `arr` a read-only copy. It is left full, so that no push reaches it without
+/// passing the growth path, which refuses; the allocator frees it by address alone.
+pub(crate) unsafe fn seal_copy(arr: *mut LinArray) {
+    (*arr)._pad3[2] = 1;
+    (*arr).cap = (*arr).len;
+}
+
+/// Refuse to grow a read-only copy.
+#[inline]
+unsafe fn refuse_copy(arr: *const LinArray) {
+    if (*arr)._pad3[2] != 0 {
+        crate::view::fault_read_only();
+    }
+}
 
 /// Make the pointer array `arr` a read-only copy: it faults on a push, as on any other write.
 pub(crate) unsafe fn seal_read_only_copy(arr: *mut LinArray) {
@@ -1243,6 +1259,7 @@ pub unsafe extern "C-unwind" fn lin_array_push_sumnode_owned(arr: *mut LinArray,
 pub unsafe extern "C-unwind" fn lin_push_dyn(arr: *mut LinArray, tagged: *const crate::tagged::TaggedVal) {
     use crate::tagged::*;
     if arr.is_null() { return; }
+    refuse_copy(arr);
     let mut tagged = tagged;
     let converted;
     if needs_conforming(arr) {
@@ -2769,7 +2786,7 @@ pub unsafe extern "C-unwind" fn lin_array_prepend_dyn(arr: *const u8, item: *con
 
 /// Copy all i32 elements from `src` flat array into `dst` flat array.
 #[no_mangle]
-pub unsafe extern "C" fn lin_flat_array_concat_into_i32(dst: *mut LinArray, src: *const LinArray) {
+pub unsafe extern "C-unwind" fn lin_flat_array_concat_into_i32(dst: *mut LinArray, src: *const LinArray) {
     if src.is_null() { return; }
     let src_len = (*src).len as usize;
     let src_data = (*src).data as *const i32;
@@ -2786,7 +2803,7 @@ pub unsafe extern "C" fn lin_flat_array_concat_into_i32(dst: *mut LinArray, src:
 
 /// Copy all i64 elements from `src` flat array into `dst` flat array.
 #[no_mangle]
-pub unsafe extern "C" fn lin_flat_array_concat_into_i64(dst: *mut LinArray, src: *const LinArray) {
+pub unsafe extern "C-unwind" fn lin_flat_array_concat_into_i64(dst: *mut LinArray, src: *const LinArray) {
     if src.is_null() { return; }
     let src_len = (*src).len as usize;
     let src_data = (*src).data as *const i64;
@@ -2803,7 +2820,7 @@ pub unsafe extern "C" fn lin_flat_array_concat_into_i64(dst: *mut LinArray, src:
 
 /// Copy all f32 elements from `src` flat array into `dst` flat array.
 #[no_mangle]
-pub unsafe extern "C" fn lin_flat_array_concat_into_f32(dst: *mut LinArray, src: *const LinArray) {
+pub unsafe extern "C-unwind" fn lin_flat_array_concat_into_f32(dst: *mut LinArray, src: *const LinArray) {
     if src.is_null() { return; }
     let src_len = (*src).len as usize;
     let src_data = (*src).data as *const f32;
@@ -2820,7 +2837,7 @@ pub unsafe extern "C" fn lin_flat_array_concat_into_f32(dst: *mut LinArray, src:
 
 /// Copy all f64 elements from `src` flat array into `dst` flat array.
 #[no_mangle]
-pub unsafe extern "C" fn lin_flat_array_concat_into_f64(dst: *mut LinArray, src: *const LinArray) {
+pub unsafe extern "C-unwind" fn lin_flat_array_concat_into_f64(dst: *mut LinArray, src: *const LinArray) {
     if src.is_null() { return; }
     let src_len = (*src).len as usize;
     let src_data = (*src).data as *const f64;
@@ -3032,10 +3049,11 @@ pub unsafe extern "C" fn lin_flat_array_alloc_i32(initial_cap: u64) -> *mut LinA
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_flat_array_push_i32(arr: *mut LinArray, val: i32) {
+pub unsafe extern "C-unwind" fn lin_flat_array_push_i32(arr: *mut LinArray, val: i32) {
     let len = (*arr).len;
     let cap = (*arr).cap;
     if len == cap {
+        refuse_copy(arr);
         let new_cap = cap * 2;
         let old_layout = Layout::from_size_align_unchecked(
             std::mem::size_of::<i32>() * cap as usize,
@@ -3091,10 +3109,11 @@ pub unsafe extern "C" fn lin_flat_array_alloc_i64(initial_cap: u64) -> *mut LinA
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_flat_array_push_i64(arr: *mut LinArray, val: i64) {
+pub unsafe extern "C-unwind" fn lin_flat_array_push_i64(arr: *mut LinArray, val: i64) {
     let len = (*arr).len;
     let cap = (*arr).cap;
     if len == cap {
+        refuse_copy(arr);
         let new_cap = cap * 2;
         let old_layout = Layout::from_size_align_unchecked(
             std::mem::size_of::<i64>() * cap as usize,
@@ -3150,10 +3169,11 @@ pub unsafe extern "C" fn lin_flat_array_alloc_f32(initial_cap: u64) -> *mut LinA
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_flat_array_push_f32(arr: *mut LinArray, val: f32) {
+pub unsafe extern "C-unwind" fn lin_flat_array_push_f32(arr: *mut LinArray, val: f32) {
     let len = (*arr).len;
     let cap = (*arr).cap;
     if len == cap {
+        refuse_copy(arr);
         let new_cap = cap * 2;
         let old_layout = Layout::from_size_align_unchecked(
             std::mem::size_of::<f32>() * cap as usize,
@@ -3209,10 +3229,11 @@ pub unsafe extern "C" fn lin_flat_array_alloc_f64(initial_cap: u64) -> *mut LinA
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_flat_array_push_f64(arr: *mut LinArray, val: f64) {
+pub unsafe extern "C-unwind" fn lin_flat_array_push_f64(arr: *mut LinArray, val: f64) {
     let len = (*arr).len;
     let cap = (*arr).cap;
     if len == cap {
+        refuse_copy(arr);
         let new_cap = cap * 2;
         let old_layout = Layout::from_size_align_unchecked(
             std::mem::size_of::<f64>() * cap as usize,
@@ -3434,10 +3455,11 @@ macro_rules! flat_small_int {
         }
 
         #[no_mangle]
-        pub unsafe extern "C" fn $push(arr: *mut LinArray, val: $t) {
+        pub unsafe extern "C-unwind" fn $push(arr: *mut LinArray, val: $t) {
             let len = (*arr).len;
             let cap = (*arr).cap;
             if len == cap {
+                refuse_copy(arr);
                 let new_cap = cap * 2;
                 let old_layout = Layout::from_size_align_unchecked(
                     std::mem::size_of::<$t>() * cap as usize,
@@ -4122,6 +4144,10 @@ pub unsafe extern "C-unwind" fn lin_array_as_flat(arr: *mut LinArray, elem_tag: 
             _ => {}
         }
         (*out).len = (i + 1) as u64;
+    }
+    // A conversion of a copy is a copy.
+    if (*arr)._pad3[2] != 0 {
+        seal_copy(out);
     }
     out
 }

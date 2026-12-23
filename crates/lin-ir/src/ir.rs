@@ -54,6 +54,9 @@ pub enum Intrinsic {
     Length,
     Push,
     Concat,
+    /// The return of a record the function may hold on its own stack: a heap copy of a stack record,
+    /// otherwise the record, retained (`escape::analyze`).
+    ReturnRecord,
     /// `append(list, item)`: a new list, or `list` extended (`codegen/spread_reuse.rs`).
     ArrayAppend,
     /// `concat(a, b)` of two lists, boxed: a new list, or `a` extended.
@@ -256,11 +259,20 @@ pub enum Intrinsic {
         view: bool,
         /// The argument is the path of a JSON file, not a parsed value: `lin_read_json_typed`
         /// (`json_source_fuse`).
+        /// The view is of a name an `is` test narrowed: what it cannot share is made read-only.
+        tested: bool,
         from_file: bool,
     },
     /// A new box owning a reference to the sum node argument (null for a null node), so that a tuple
     /// slot holds the value itself and not a copy of it.
     BoxSum,
+    /// The list argument, or a read-only copy of it when it was declared with wider elements than
+    /// `target` allows. Returns an owned reference.
+    Narrow {
+        /// The argument is a boxed value, not a list held as itself.
+        boxed: bool,
+        target: Box<Type>,
+    },
     /// Fault unless the `AnyVal` argument has the shape of `target`. Changes nothing.
     CheckShape {
         target: Box<Type>,
@@ -1047,6 +1059,12 @@ pub fn is_concrete_rc_ty(ty: &Type) -> bool {
     lin_check::classify::classify(ty).is_concrete_rc()
 }
 
+/// Whether any value in the program has a union that shares a record although a member reads it as a
+/// map ([`Type::shares_a_record_beside_a_map`]).
+pub fn program_copies_shared_records(modules: &[&LinModule]) -> bool {
+    modules.iter().flat_map(|m| &m.functions).flat_map(|f| f.temp_types.values()).any(Type::shares_a_record_beside_a_map)
+}
+
 /// Whether any module reads a value through `lin_view_as`.
 pub fn program_reads_views(modules: &[&LinModule]) -> bool {
     view_targets(modules).next().is_some()
@@ -1059,6 +1077,7 @@ fn view_targets<'a>(modules: &'a [&'a LinModule]) -> impl Iterator<Item = ViewTa
         Instruction::CallIntrinsic { intrinsic: Intrinsic::FromJson { view: true, target, named_defs, .. }, .. } => {
             Some((&**target, named_defs.as_slice()))
         }
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::Narrow { target, .. }, .. } => Some((&**target, &[][..])),
         _ => None,
     })
 }
@@ -1070,6 +1089,8 @@ pub struct CopiedRecords {
     fields: std::collections::HashSet<Vec<String>>,
     /// A target holds a type whose records cannot be listed.
     any: bool,
+    /// A target holds a list of numbers or booleans, which a view may copy too.
+    flat_lists: bool,
 }
 
 impl CopiedRecords {
@@ -1087,7 +1108,11 @@ impl CopiedRecords {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty() && !self.any
+        self.fields.is_empty() && !self.any && !self.flat_lists
+    }
+
+    pub fn may_copy_flat_lists(&self) -> bool {
+        self.flat_lists || self.any
     }
 
     pub fn may_hold<'a>(&self, fields: impl Iterator<Item = &'a String>) -> bool {
@@ -1110,7 +1135,11 @@ impl CopiedRecords {
                 self.fields.insert(names);
                 fields.values().for_each(|t| self.add(t, named, seen));
             }
-            Type::Array(t) | Type::Map { value: t, .. } => self.add(t, named, seen),
+            Type::Array(t) => {
+                self.flat_lists |= t.is_flat_scalar() || matches!(**t, Type::Bool);
+                self.add(t, named, seen)
+            }
+            Type::Map { value: t, .. } => self.add(t, named, seen),
             Type::FixedArray(ts) | Type::Union(ts) => ts.iter().for_each(|t| self.add(t, named, seen)),
             Type::Named(name) => {
                 if !seen.contains(&name.as_str()) {

@@ -1026,6 +1026,215 @@ f(l)
     assert_eq!(out, [format!(r#"{c} {{"f": {c}}} [{c}, {c}] {{"z": {c}}} {c} {c}"#)]);
 }
 
+// #1208: a list or map declared wider than an `is` test asks for is copied, so that what its owner
+// stores later never reaches the narrowed name.
+#[test]
+fn test_a_container_declared_wider_than_the_is_test_is_copied() {
+    // (the owner's type, the type tested, what the owner stores afterwards)
+    let cases = [
+        ("{ String: Int32 | String }", "{ String: Int32 }", r#"m["q"] = "s""#),
+        ("{ String: W }", "{ String: R }", r#"m["q"] = w"#),
+        ("{ String: W[] }", "{ String: R[] }", r#"m["q"] = [w]"#),
+        ("{ String: { String: W } }", "{ String: { String: R } }", r#"m["q"] = { "a": w }"#),
+        ("{ String: W | Int32 }", "{ String: R | Int32 }", r#"m["q"] = w"#),
+        ("(String | Int32)[]", "String[]", "m.push(5)"),
+        ("(String | Int32)[][]", "String[][]", "m.push([5])"),
+        ("{ String: String | Int32 }[]", "{ String: String }[]", r#"m.push({ "q": 5 })"#),
+    ];
+    for (owner, tested, store) in cases {
+        let empty = if owner.ends_with(']') { "[]" } else { "{}" };
+        let program = |held: &str, target: &str| {
+            format!(
+                r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type R = {{ "x": Int32, "k": String }}
+type W = {{ "x": Int32, "k": String | Null }}
+val w: W = {{ "x": 1, "k": null }}
+val m: {owner} = {empty}
+val f = (v: AnyVal) =>
+  if v is {tested} then
+    val u: {target} = {held}
+    {store}
+    print("${{u}}")
+f(m)
+"#
+            )
+        };
+        assert_eq!(run(&program("v", tested)), [empty], "{owner} as {tested}");
+        assert_eq!(run(&program("v", &format!("{tested} | Null"))), [empty], "{owner} as {tested} | Null");
+    }
+}
+
+// What no shape describes (a discriminated union, a tuple, a container in a record held in a map) is
+// copied, so a write by the typed owner afterwards is not seen.
+#[test]
+fn test_an_owner_write_after_the_test_is_not_seen_where_a_shape_cannot_tell() {
+    // (the owner's type, the type tested, the owner's value, the owner's write, the read)
+    let cases = [
+        ("{ String: A | B | C }", "{ String: A | B }", r#"{ "q": a }"#, r#"m["q"] = c"#, r#"u["q"]"#),
+        ("(A | B | C)[]", "(A | B)[]", "[a]", "m.push(c)", "u"),
+        ("{ String: (A | B | C)[] }", "{ String: (A | B)[] }", r#"{ "q": [a] }"#, r#"m["q"] = [c]"#, "u"),
+        ("[(String | Int32)[], Int32]", "[String[], Int32]", r#"[["s"], 1]"#, "val o = m[0]\n    o.push(5)", "u[0]"),
+        ("[{ String: String | Int32 }, Int32]", "[{ String: String }, Int32]", r#"[{ "q": "s" }, 1]"#, "val o = m[0]\n    o[\"q\"] = 5", "u[0]"),
+        (r#"[{ "f": String | Int32 }, Int32]"#, r#"[{ "f": String }, Int32]"#, r#"[{ "f": "s" }, 1]"#, "val o = m[0]\n    o[\"f\"] = 5", "u[0]"),
+        (r#"[[{ "f": String | Int32 }, Int32], Int32]"#, r#"[[{ "f": String }, Int32], Int32]"#, r#"[[{ "f": "s" }, 1], 2]"#, "val t = m[0]\n    val o = t[0]\n    o[\"f\"] = 5", "u[0]"),
+        (r#"{ String: { "f": (String | Int32)[] } }"#, r#"{ String: { "f": String[] } }"#, r#"{ "q": { "f": ["s"] } }"#, "val o = m[\"q\"]\n    if o != null then o[\"f\"].push(5)", "u"),
+        (r#"{ "a": (String | Int32)[] }"#, "{ String: String[] }", r#"{ "a": ["s"] }"#, "m[\"a\"].push(5)", "u"),
+    ];
+    // `is [..]` written out is a list pattern, so the type tested is named.
+    for (owner, tested, value, write, read) in cases {
+        let program = format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type A = {{ "t": "a", "s": String }}
+type B = {{ "t": "b", "n": Int32 }}
+type C = {{ "t": "c", "s": Int32 }}
+val a: A = {{ "t": "a", "s": "s" }}
+val c: C = {{ "t": "c", "s": 5 }}
+type Tested = {tested}
+val m: {owner} = {value}
+val f = (v: AnyVal) =>
+  if v is Tested then
+    val u: Tested = v
+    print("${{{read}}}")
+    {write}
+    print("${{{read}}}")
+f(m)
+"#
+        );
+        let out = run(&program);
+        assert_eq!(out.len(), 2, "{owner} as {tested}: {out:?}");
+        assert_eq!(out[0], out[1], "{owner} as {tested}");
+    }
+}
+
+// A record entry that is parsed data can change under its owner, so it is copied too.
+#[test]
+fn test_parsed_records_in_a_map_are_copied_by_the_is_test() {
+    let program = |body: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+type R = {{ "x": Int32, "k": String }}
+val inner: AnyVal = {{ "x": 1, "k": "a" }}
+val data: AnyVal = {{ "q": inner }}
+val f = (v: AnyVal) =>
+  if v is {{ String: R }} then
+    val u: {{ String: R }} = v
+{body}
+f(data)
+"#
+        )
+    };
+    assert_eq!(run(&program("    inner[\"k\"] = null\n    print(\"${u}\")")), [r#"{"q": {"x": 1, "k": "a"}}"#]);
+    let err = run_expecting_fault(&program("    u[\"n\"] = { \"x\": 2, \"k\": \"b\" }"));
+    assert!(err.contains("fromJson"), "{err}");
+    let err = run_expecting_fault(&program("    val r = u[\"q\"]\n    if r != null then r[\"x\"] = 9"));
+    assert!(err.contains("fromJson"), "{err}");
+}
+
+// A container that accepts no more than the test asks for is shared, and stays writable.
+#[test]
+fn test_a_container_that_fits_the_is_test_is_shared() {
+    let out = run(r#"
+import { print } from "std/io"
+import { push } from "std/array"
+type R = { "x": Int32, "k": String }
+val typed: { String: R } = { "q": { "x": 1, "k": "a" } }
+val strs: String[] = ["a"]
+val shapeless: AnyVal = { "a": 1 }
+val f = (v: AnyVal) =>
+  if v is { String: R } then
+    val u: { String: R } = v
+    u["n"] = { "x": 2, "k": "b" }
+val g = (v: AnyVal) =>
+  if v is String[] then
+    val u: String[] = v
+    u.push("z")
+val h = (v: AnyVal) =>
+  if v is { String: Int32 } then
+    val u: { String: Int32 } = v
+    u["b"] = 2
+f(typed)
+g(strs)
+h(shapeless)
+print("${typed} ${strs} ${shapeless}")
+"#);
+    assert_eq!(out, [r#"{"q": {"x": 1, "k": "a"}, "n": {"x": 2, "k": "b"}} ["a", "z"] {"a": 1, "b": 2}"#]);
+}
+
+// Read back at the very type it was declared with, a container is the owner's own: writes through
+// either name are seen by both.
+#[test]
+fn test_a_value_tested_at_its_declared_type_is_shared_and_writable() {
+    let out = run(r#"
+import { print } from "std/io"
+import { push, set } from "std/array"
+type A = { "t": "a", "x": Int32 }
+type B = { "t": "b", "y": String }
+val any = (v: AnyVal): AnyVal => v
+
+val xs: (A | B)[] = [{ "t": "a", "x": 1 }]
+val a = any(xs)
+if a is (A | B)[] then
+  val t: (A | B)[] = a
+  t.push({ "t": "b", "y": "z" })
+  t[0] = { "t": "b", "y": "w" }
+print(xs)
+
+val m: { String: A | B } = {}
+val b = any(m)
+if b is { String: A | B } then
+  val t: { String: A | B } = b
+  t["k"] = { "t": "a", "x": 2 }
+print(m)
+
+val ts: [(Int32 | String)[], Int32] = [[1], 2]
+val c = any(ts)
+if c is [(Int32 | String)[], Int32] then
+  val u: [(Int32 | String)[], Int32] = c
+  val inner = u[0]
+  inner.push("s")
+print(ts)
+"#);
+    assert_eq!(out, [
+        r#"[{"t": "b", "y": "w"}, {"t": "b", "y": "z"}]"#,
+        r#"{"k": {"t": "a", "x": 2}}"#,
+        r#"[[1, "s"], 2]"#,
+    ]);
+}
+
+// Every write that changes a list in place faults on a read-only copy, whatever its storage.
+#[test]
+fn test_a_write_to_a_copied_list_is_never_lost() {
+    for (narrow, wide, seed, new) in [
+        ("Int8", "Int8 | String", "1", "2"),
+        ("UInt16", "UInt16 | String", "1", "2"),
+        ("Int32", "Int32 | String", "1", "2"),
+        ("Float64", "Float64 | String", "1.5", "2.5"),
+        ("Boolean", "Boolean | String", "true", "false"),
+        ("String", "String | Int32", r#""a""#, r#""b""#),
+    ] {
+        for write in ["t.push(e)", "t[0] = e", "t.set(0, e)"] {
+            let err = run_expecting_fault(&format!(
+                r#"
+import {{ push, set }} from "std/array"
+val any = (v: AnyVal): AnyVal => v
+val xs: ({wide})[] = [{seed}]
+val a = any(xs)
+if a is ({narrow})[] then
+  val t: ({narrow})[] = a
+  val e: {narrow} = {new}
+  {write}
+"#
+            ));
+            assert!(err.contains("fromJson"), "{narrow} {write}: {err}");
+        }
+    }
+}
+
 // `if m[k] == null then m[k] = v` leaves `m[k]` non-null on both paths (#1169).
 #[test]
 fn test_get_or_create_narrows_after_the_paths_meet() {
@@ -1115,6 +1324,30 @@ print(m)
         if let Some(out) = run_asan_case(&src, true, true) {
             assert_eq!(out, want, "{value}");
         }
+    }
+}
+
+// A test may not change the storage of a list its owner declared wider.
+#[test]
+fn test_a_test_leaves_the_owner_able_to_write() {
+    for (owner, tested, value, write, expected) in [
+        (r#"{ "xs": (Int32 | String)[] }"#, r#"{ "xs": Int32[] }"#, r#"{ "xs": [1] }"#, r#"m["xs"][0] = "s""#, r#"{"xs": ["s"]}"#),
+        ("{ String: (Int32 | String)[] }", "{ String: Int32[] }", r#"{ "q": [1] }"#, r#"m["q"] = ["s"]"#, r#"{"q": ["s"]}"#),
+        ("[(Int32 | String)[], Int32]", "[Int32[], Int32]", "[[1], 2]", "val o = m[0]\no.push(\"s\")", r#"[[1, "s"], 2]"#),
+    ] {
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+val any = (v: AnyVal): AnyVal => v
+val m: {owner} = {value}
+val a = any(m)
+print(a is {tested})
+{write}
+print(m)
+"#
+        ));
+        assert_eq!(out[1], expected, "{owner} is {tested}");
     }
 }
 

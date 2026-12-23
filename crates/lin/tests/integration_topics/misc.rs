@@ -3554,3 +3554,156 @@ print("${hasT(missing, d)} ${hasArm(missing, d)} ${isT(missing, d)}")
 "#);
     assert_eq!(out, ["true true false", "false false false"]);
 }
+
+#[test]
+fn test_a_union_compared_with_one_of_its_members() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, for } from "std/iter"
+type R = { "k": Int32 }
+val built = (a: String, b: String): String => "${a}${b}"
+val f1 = (): String =>
+  val us: (String | Null)[] = [null, "", "a", "ab", built("a","b")]
+  val ms: String[] = ["", "a", "ab", built("a","b"), "b"]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f2 = (): String =>
+  val us: (Int32 | String)[] = ["", "a", "ab", built("a","b"), 1]
+  val ms: String[] = ["", "a", "ab", built("a","b"), "b"]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f3 = (): String =>
+  val us: (String | Boolean | R)[] = ["", "a", "ab", built("a","b"), true]
+  val ms: String[] = ["", "a", "ab", built("a","b"), "b"]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f4 = (): String =>
+  val us: (String | Int32[] | Null)[] = [null, "", "a", "ab", built("a","b")]
+  val ms: String[] = ["", "a", "ab", built("a","b"), "b"]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f5 = (): String =>
+  val us: (Int32 | Null)[] = [null, 0, 1, -1, 100, 200]
+  val ms: Int32[] = [0, 1, -1, 100]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f6 = (): String =>
+  val us: (Int32 | String)[] = [0, 1, -1, 100, "1", 200]
+  val ms: Int32[] = [0, 1, -1, 100]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f7 = (): String =>
+  val us: (Int32 | Int64 | Null)[] = [null, 0, 1, -1, 100, 4294967296, 200]
+  val ms: Int32[] = [0, 1, -1, 100]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f8 = (): String =>
+  val us: (Int8 | String)[] = [0, 1, -1, 100, "1"]
+  val ms: Int32[] = [0, 1, -1, 100]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f9 = (): String =>
+  val us: (UInt8 | Null)[] = [null, 0, 1, 100, 200]
+  val ms: Int32[] = [0, 1, -1, 100]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f10 = (): String =>
+  val us: (Float64 | String)[] = ["1", 1.0, 1.5]
+  val ms: Int32[] = [0, 1, -1, 100]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f11 = (): String =>
+  val us: (Int64 | Boolean)[] = [0, 1, -1, 100, true, 4294967296, 200]
+  val ms: Int32[] = [0, 1, -1, 100]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f12 = (): String =>
+  val us: (Int64 | String)[] = [0, -1, 4294967296, "x"]
+  val ms: Int64[] = [0, -1, 4294967296]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f13 = (): String =>
+  val us: (Int32 | Null)[] = [null, 0, -1]
+  val ms: Int64[] = [0, -1, 4294967296]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f14 = (): String =>
+  val us: (UInt64 | Null)[] = [null, 0, 4294967296]
+  val ms: Int64[] = [0, -1, 4294967296]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f15 = (): String =>
+  val us: (UInt8 | String)[] = [0, 1, 200, 255, "x"]
+  val ms: UInt8[] = [0, 1, 200, 255]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f16 = (): String =>
+  val us: (Int32 | Null)[] = [null, 0, 1, 200, 255, -1]
+  val ms: UInt8[] = [0, 1, 200, 255]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f17 = (): String =>
+  val us: (Int8 | String)[] = [0, 1, -1, -100, "x"]
+  val ms: Int8[] = [0, 1, -1, -100]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f18 = (): String =>
+  val us: (Int32 | Null)[] = [null, 0, 1, -1, -100, 156]
+  val ms: Int8[] = [0, 1, -1, -100]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f19 = (): String =>
+  val us: (Boolean | Null)[] = [null, true, false]
+  val ms: Boolean[] = [true, false]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f20 = (): String =>
+  val us: (Boolean | String | Int32)[] = [true, false, "true", 1, 0]
+  val ms: Boolean[] = [true, false]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f21 = (): String =>
+  val us: (Float64 | String)[] = [0.0, -0.0, 1.0, 1.5, "1"]
+  val ms: Float64[] = [0.0, -0.0, 1.0, 1.5]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f22 = (): String =>
+  val us: (Int32 | Null)[] = [null, 1]
+  val ms: Float64[] = [0.0, -0.0, 1.0, 1.5]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+val f23 = (): String =>
+  val us: (Float32 | Null)[] = [null, 0.0, -0.0, 1.0, 1.5]
+  val ms: Float64[] = [0.0, -0.0, 1.0, 1.5]
+  return toString(us.map(u => ms.map(m => "${u == m}${m == u}${u != m}${m != u}")))
+print("String String | Null: ${f1()}")
+print("String Int32 | String: ${f2()}")
+print("String String | Boolean | R: ${f3()}")
+print("String String | Int32[] | Null: ${f4()}")
+print("Int32 Int32 | Null: ${f5()}")
+print("Int32 Int32 | String: ${f6()}")
+print("Int32 Int32 | Int64 | Null: ${f7()}")
+print("Int32 Int8 | String: ${f8()}")
+print("Int32 UInt8 | Null: ${f9()}")
+print("Int32 Float64 | String: ${f10()}")
+print("Int32 Int64 | Boolean: ${f11()}")
+print("Int64 Int64 | String: ${f12()}")
+print("Int64 Int32 | Null: ${f13()}")
+print("Int64 UInt64 | Null: ${f14()}")
+print("UInt8 UInt8 | String: ${f15()}")
+print("UInt8 Int32 | Null: ${f16()}")
+print("Int8 Int8 | String: ${f17()}")
+print("Int8 Int32 | Null: ${f18()}")
+print("Boolean Boolean | Null: ${f19()}")
+print("Boolean Boolean | String | Int32: ${f20()}")
+print("Float64 Float64 | String: ${f21()}")
+print("Float64 Int32 | Null: ${f22()}")
+print("Float64 Float32 | Null: ${f23()}")
+"#);
+    assert_eq!(
+        output,
+        [
+            r#"String String | Null: [["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "truetruefalsefalse", "falsefalsetruetrue"]]"#,
+            r#"String Int32 | String: [["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"]]"#,
+            r#"String String | Boolean | R: [["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"]]"#,
+            r#"String String | Int32[] | Null: [["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "truetruefalsefalse", "falsefalsetruetrue"]]"#,
+            r#"Int32 Int32 | Null: [["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"]]"#,
+            r#"Int32 Int32 | String: [["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"]]"#,
+            r#"Int32 Int32 | Int64 | Null: [["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"]]"#,
+            r#"Int32 Int8 | String: [["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"]]"#,
+            r#"Int32 UInt8 | Null: [["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"]]"#,
+            r#"Int32 Float64 | String: [["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"]]"#,
+            r#"Int32 Int64 | Boolean: [["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"]]"#,
+            r#"Int64 Int64 | String: [["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"]]"#,
+            r#"Int64 Int32 | Null: [["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue"]]"#,
+            r#"Int64 UInt64 | Null: [["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse"]]"#,
+            r#"UInt8 UInt8 | String: [["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"]]"#,
+            r#"UInt8 Int32 | Null: [["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"]]"#,
+            r#"Int8 Int8 | String: [["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"]]"#,
+            r#"Int8 Int32 | Null: [["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"]]"#,
+            r#"Boolean Boolean | Null: [["falsefalsetruetrue", "falsefalsetruetrue"], ["truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse"]]"#,
+            r#"Boolean Boolean | String | Int32: [["truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "truetruefalsefalse"], ["falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue"]]"#,
+            r#"Float64 Float64 | String: [["truetruefalsefalse", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["truetruefalsefalse", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"]]"#,
+            r#"Float64 Int32 | Null: [["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue"]]"#,
+            r#"Float64 Float32 | Null: [["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue"], ["truetruefalsefalse", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["truetruefalsefalse", "truetruefalsefalse", "falsefalsetruetrue", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse", "falsefalsetruetrue"], ["falsefalsetruetrue", "falsefalsetruetrue", "falsefalsetruetrue", "truetruefalsefalse"]]"#,
+        ]
+    );
+}

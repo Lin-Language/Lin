@@ -5403,3 +5403,271 @@ fn test_a_literal_argument_finds_an_imported_overload() {
     ));
     assert_eq!(out, vec!["switch on switch off bool false"]);
 }
+
+#[test]
+fn test_an_unannotated_parameter_in_arithmetic_is_a_checker_error() {
+    for source in [
+        "val f = (a, b) => a - b\nprint(\"${f(5, 3)}\")",
+        "val f = (a, b) => a + b\nprint(f(\"x\", \"y\"))",
+        "val f = (a) => -a\nprint(\"${f(5)}\")",
+        "val f = (a, b) => a & b\nprint(\"${f(5000000000, 3000000000)}\")",
+        "val f = (a) => a << 40\nprint(\"${f(5000000000)}\")",
+        "val main = (): Null =>\n  val f = (a) => a - 1\n  print(\"${f(5)}\")\nmain()",
+        "val r = { \"f\": (a, b) => a - b }\nprint(\"${r[\"f\"](5, 3)}\")",
+        "val fs = [(a, b) => a - b]\nprint(\"${fs[0](5, 3)}\")",
+        "val make = () => (a, b) => a - b\nprint(\"${make()(5, 3)}\")",
+        "val f = (a, b) => a - b\nval f = (s: String) => s\nprint(\"${f(5, 3)}\")",
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{source}\n"));
+        assert!(err.contains("cannot infer the type of parameter `a`"), "{source}\n{err}");
+    }
+}
+
+#[test]
+fn test_a_later_use_of_an_unannotated_parameter_must_agree_with_the_first() {
+    for (body, uses) in [
+        ("a", "print(\"${f(5)}\")\nprint(f(\"x\"))"),
+        ("[a]", "print(\"${f(1.5)}\")\nprint(\"${f(true)}\")"),
+        ("a[\"x\"]", "print(\"${f({ \"x\": 1 })}\")\nprint(\"${f([1])}\")"),
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nval f = (a) => {body}\n{uses}\n"));
+        assert!(err.contains("`a` has no annotation"), "{body}\n{err}");
+    }
+}
+
+#[test]
+fn test_an_unannotated_parameter_is_typed_by_a_use_or_stays_dynamic() {
+    let proj = TempProject::new("unannotated_param_import", &[(
+        "lib.lin",
+        "export val same = (a) => a\nexport val join = (a, b) => \"${a}${b}\"\n",
+    )]);
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ map }} from "std/iter"
+import {{ same, join }} from "{}"
+val early = () => sub(5, 3)
+val sub = (a, b) => a - b
+val even = (n) => if n == 0 then true else odd(n - 1)
+val odd = (n) => if n == 0 then false else even(n - 1)
+val dec = (a) => a - 1
+val keep = (a) => a
+val any: AnyVal = "s"
+print("${{early()}} ${{even(4)}}")
+print("${{[1, 2].map(dec)}} ${{keep(any)}}")
+print("${{same("x")}} ${{same(5)}} ${{join(1, "y")}}")
+"#,
+        proj.path("lib")
+    ));
+    assert_eq!(out, vec!["2 true", "[0, 1] s", "x 5 1y"]);
+}
+
+#[test]
+fn test_the_uninferred_parameter_error_points_at_that_parameter() {
+    let source = "import { print } from \"std/io\"\n\
+                  val before = (a, b) => \"${a}${b}\"\n\
+                  val also = (a, b) => [a, b]\n\
+                  val sub = (a, b) => a - b\n\
+                  val after = (a, b) => \"${b}\"\n\
+                  print(before(\"x\", \"y\"))\n\
+                  print(sub(5, 3))\n\
+                  print(after(\"x\", \"y\"))\n";
+    for _ in 0..4 {
+        let err = run_expect_err(source);
+        assert!(err.contains(":4:12"), "{err}");
+    }
+}
+
+#[test]
+fn test_an_empty_array_does_not_type_an_unannotated_parameter() {
+    for uses in ["show([])\nshow([1])", "show([1])\nshow([])"] {
+        let out = run(&format!("import {{ print }} from \"std/io\"\nval show = (x) => print(\"${{x}}\")\n{uses}\n"));
+        assert!(out.contains(&"[]".to_string()) && out.contains(&"[1]".to_string()), "{out:?}");
+    }
+    let out = run(
+        "import { print } from \"std/io\"\nimport { for } from \"std/iter\"\n\
+         val each = (xs) => xs.for(x => print(\"item ${x}\"))\neach([])\neach([\"a\"])\neach([])\n",
+    );
+    assert_eq!(out, vec!["item a"]);
+}
+
+#[test]
+fn test_a_disagreeing_use_says_where_the_parameter_got_its_type() {
+    let prelude = "import { print } from \"std/io\"\nimport { map } from \"std/iter\"\n";
+    let err = run_expect_err(&format!("{prelude}val show = (x) => print(\"${{x}}\")\nshow(1)\nshow(2.5)\n"));
+    for part in ["`x` has no annotation", "took its type, Int32, from its first use", "first used here", "<T>(x: T)", ":5:6"] {
+        assert!(err.contains(part), "missing {part}\n{err}");
+    }
+    let err = run_expect_err(&format!("{prelude}val show = (x) => \"${{x}}\"\nshow(1)\nprint(\"${{[\"a\"].map(show)}}\")\n"));
+    assert!(err.contains("`show`'s parameter `x` took the type Int32"), "{err}");
+    let out = run(&format!(
+        "{prelude}val show = <T>(x: T) => print(\"${{x}}\")\nval same = <T>(x: T) => x\nshow(1)\nshow(2.5)\nprint(same(\"s\"))\nprint(\"${{same(3)}}\")\n"
+    ));
+    assert_eq!(out, vec!["1", "2.5", "s", "3"]);
+}
+
+#[test]
+fn test_coalescing_a_dynamic_parameter_is_allowed() {
+    let out = run(
+        r#"
+import { print } from "std/io"
+type P = { "n": Int32, "s": String | Null }
+val name = (p) => p["s"] ?? "none"
+val p1: P = { "n": 1, "s": null }
+val p2: P = { "n": 2, "s": "two" }
+val or = (x) => x ?? 0
+print("${name(p1)} ${name(p2)}")
+print("${or(null)} ${or(3)}")
+"#,
+    );
+    assert_eq!(out, vec!["none two", "0 3"]);
+}
+
+/// A callback's `[k, v]` is a pair where the generic function it is fed to wants pairs (#1224).
+#[test]
+fn test_generic_pair_parameter_types_a_callback_result() {
+    let output = run(r#"import { print } from "std/io"
+import { map, filter, flatMap } from "std/iter"
+import { fromEntries, keys } from "std/object"
+type R = { "s": String, "n": Int32 }
+val rs: R[] = [{ "s": "a", "n": 1 }, { "s": "b", "n": 2 }]
+
+val two = (s: String): String => "${s}2"
+
+val a = rs.map(x => [x["s"], x]).fromEntries()
+print(a["b"])
+val b = fromEntries(rs.map(x => [x["s"], x["n"]]))
+print(b)
+val c = rs.map(x => [x["s"], x["n"]]).filter(p => p[1] > 1).fromEntries()
+print(c)
+val d = rs.flatMap(x => [[x["s"], 1], [two(x["s"]), x["n"]]]).fromEntries()
+print(d)
+val e = rs.map(x =>
+  val k = two(x["s"])
+  if x["n"] > 1 then
+    return [k, 0]
+  return [k, x["n"]]
+).fromEntries()
+print(e)
+val f = rs.map(x => if x["n"] > 1 then ["hi", x["n"]] else ["lo", x["n"]]).fromEntries()
+print(f)
+val g = rs.map((x, i) => [i, x["s"]]).fromEntries()
+print(g)
+val wrapped = <K, V>(p: { "pair": [K, V] }[]): [K, V][] => p.map(q => q["pair"])
+print(wrapped(rs.map(x => { "pair": [x["s"], x["n"]] })))
+val nest = <K, V>(p: [K, V[]][]): Int32 => 1
+print(nest(rs.map(x => [x["s"], [x["n"]]])))
+val pairs = <K, V>(p: [K, V][]): [K, V][] => p
+print(pairs(pairs(pairs(rs.map(x => [x["s"], x["n"]])))))
+"#);
+    assert_eq!(
+        output,
+        [
+            r#"{"s": "b", "n": 2}"#,
+            r#"{"a": 1, "b": 2}"#,
+            r#"{"b": 2}"#,
+            r#"{"a": 1, "a2": 1, "b": 1, "b2": 2}"#,
+            r#"{"a2": 1, "b2": 0}"#,
+            r#"{"lo": 1, "hi": 2}"#,
+            r#"{"0": "a", "1": "b"}"#,
+            r#"[["a", 1], ["b", 2]]"#,
+            "1",
+            r#"[["a", 1], ["b", 2]]"#,
+        ]
+    );
+}
+
+/// The hint is found once per call, so nesting does not double the checking at every level.
+#[test]
+fn test_generic_pair_parameters_nested_thirty_deep() {
+    let (ok, errors) = check_source(r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { fromEntries, keys } from "std/object"
+val xs = ["a", "b"]
+val pairs = <K, V>(p: [K, V][]): [K, V][] => p
+val take = <K, V>(p: [K, V][]): Int32 => 1
+print(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(xs.map(x => [x, 1]))))))))))))))))))))))))))))))).fromEntries())
+print(take(xs.map(x29 => [x29, take(xs.map(x28 => [x28, take(xs.map(x27 => [x27, take(xs.map(x26 => [x26, take(xs.map(x25 => [x25, take(xs.map(x24 => [x24, take(xs.map(x23 => [x23, take(xs.map(x22 => [x22, take(xs.map(x21 => [x21, take(xs.map(x20 => [x20, take(xs.map(x19 => [x19, take(xs.map(x18 => [x18, take(xs.map(x17 => [x17, take(xs.map(x16 => [x16, take(xs.map(x15 => [x15, take(xs.map(x14 => [x14, take(xs.map(x13 => [x13, take(xs.map(x12 => [x12, take(xs.map(x11 => [x11, take(xs.map(x10 => [x10, take(xs.map(x9 => [x9, take(xs.map(x8 => [x8, take(xs.map(x7 => [x7, take(xs.map(x6 => [x6, take(xs.map(x5 => [x5, take(xs.map(x4 => [x4, take(xs.map(x3 => [x3, take(xs.map(x2 => [x2, take(xs.map(x1 => [x1, take(xs.map(x0 => [x0, 1]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))]))])))
+print(xs.map(x29 => [x29, xs.map(x28 => [x28, xs.map(x27 => [x27, xs.map(x26 => [x26, xs.map(x25 => [x25, xs.map(x24 => [x24, xs.map(x23 => [x23, xs.map(x22 => [x22, xs.map(x21 => [x21, xs.map(x20 => [x20, xs.map(x19 => [x19, xs.map(x18 => [x18, xs.map(x17 => [x17, xs.map(x16 => [x16, xs.map(x15 => [x15, xs.map(x14 => [x14, xs.map(x13 => [x13, xs.map(x12 => [x12, xs.map(x11 => [x11, xs.map(x10 => [x10, xs.map(x9 => [x9, xs.map(x8 => [x8, xs.map(x7 => [x7, xs.map(x6 => [x6, xs.map(x5 => [x5, xs.map(x4 => [x4, xs.map(x3 => [x3, xs.map(x2 => [x2, xs.map(x1 => [x1, xs.map(x0 => [x0, 1]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys()]).fromEntries().keys())
+"#);
+    assert!(ok, "{errors}");
+}
+
+/// A list that cannot be a pair is still reported as one.
+#[test]
+fn test_generic_pair_parameter_rejects_a_longer_list() {
+    let (ok, errors) = check_source(r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { fromEntries, keys } from "std/object"
+val xs = ["a", "b"]
+val pairs = <K, V>(p: [K, V][]): [K, V][] => p
+val take = <K, V>(p: [K, V][]): Int32 => 1
+print(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(xs.map(x => [x, 1, 2]))))))))))))))))))))))))))))))))
+"#);
+    assert!(!ok && errors.contains("expected [K, V][]"), "{errors}");
+}
+
+/// A written callback, an `if` and a `match` are given the same hint as a call argument.
+#[test]
+fn test_generic_pair_parameter_types_callbacks_and_branches() {
+    let output = run(r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { length } from "std/array"
+import { fromEntries } from "std/object"
+type R = { "s": String, "n": Int32 }
+val rs: R[] = [{ "s": "a", "n": 1 }, { "s": "b", "n": 2 }]
+val take = <K, V>(p: [K, V][]): Int32 => 1
+val ap = <A, B>(x: A, f: (A) => [A, B]): B => f(x)[1]
+print(ap(2, x => [x, "r${x}"]))
+print(ap(2, x => [x, x > 1]))
+val flag = rs.length() > 0
+print(take(if flag then rs.map(x => [x["s"], x]) else []))
+val a = (if flag then rs.map(x => [x["s"], x["n"]]) else rs.map(x => ["z", x["n"]])).fromEntries()
+print(a)
+val b = fromEntries(match rs.length()
+  is 0 => []
+  else => rs.map(x => [x["s"], x["n"]])
+)
+print(b)
+"#);
+    assert_eq!(output, ["r2", "true", "1", r#"{"a": 1, "b": 2}"#, r#"{"a": 1, "b": 2}"#]);
+}
+
+#[test]
+fn test_generic_pair_callbacks_and_branches_nested_thirty_deep() {
+    let (ok, errors) = check_source(r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { length } from "std/array"
+import { fromEntries } from "std/object"
+type R = { "s": String, "n": Int32 }
+val rs: R[] = [{ "s": "a", "n": 1 }, { "s": "b", "n": 2 }]
+val take = <K, V>(p: [K, V][]): Int32 => 1
+val ap = <A, B>(x: A, f: (A) => [A, B]): B => f(x)[1]
+print(ap(1, x29 => [x29, ap(1, x28 => [x28, ap(1, x27 => [x27, ap(1, x26 => [x26, ap(1, x25 => [x25, ap(1, x24 => [x24, ap(1, x23 => [x23, ap(1, x22 => [x22, ap(1, x21 => [x21, ap(1, x20 => [x20, ap(1, x19 => [x19, ap(1, x18 => [x18, ap(1, x17 => [x17, ap(1, x16 => [x16, ap(1, x15 => [x15, ap(1, x14 => [x14, ap(1, x13 => [x13, ap(1, x12 => [x12, ap(1, x11 => [x11, ap(1, x10 => [x10, ap(1, x9 => [x9, ap(1, x8 => [x8, ap(1, x7 => [x7, ap(1, x6 => [x6, ap(1, x5 => [x5, ap(1, x4 => [x4, ap(1, x3 => [x3, ap(1, x2 => [x2, ap(1, x1 => [x1, ap(1, x0 => [x0, 2])])])])])])])])])])])])])])])])])])])])])])])])])])])])])]))
+print(take(if true then rs.map(x29 => [x29, take(if true then rs.map(x28 => [x28, take(if true then rs.map(x27 => [x27, take(if true then rs.map(x26 => [x26, take(if true then rs.map(x25 => [x25, take(if true then rs.map(x24 => [x24, take(if true then rs.map(x23 => [x23, take(if true then rs.map(x22 => [x22, take(if true then rs.map(x21 => [x21, take(if true then rs.map(x20 => [x20, take(if true then rs.map(x19 => [x19, take(if true then rs.map(x18 => [x18, take(if true then rs.map(x17 => [x17, take(if true then rs.map(x16 => [x16, take(if true then rs.map(x15 => [x15, take(if true then rs.map(x14 => [x14, take(if true then rs.map(x13 => [x13, take(if true then rs.map(x12 => [x12, take(if true then rs.map(x11 => [x11, take(if true then rs.map(x10 => [x10, take(if true then rs.map(x9 => [x9, take(if true then rs.map(x8 => [x8, take(if true then rs.map(x7 => [x7, take(if true then rs.map(x6 => [x6, take(if true then rs.map(x5 => [x5, take(if true then rs.map(x4 => [x4, take(if true then rs.map(x3 => [x3, take(if true then rs.map(x2 => [x2, take(if true then rs.map(x1 => [x1, take(if true then rs.map(x0 => [x0, 2]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else []))
+"#);
+    assert!(ok, "{errors}");
+}
+
+/// A `val` keeps its list type, and the error says what to declare it as.
+#[test]
+fn test_list_val_given_as_pairs_says_what_to_declare() {
+    let (ok, errors) = check_source(r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { length } from "std/array"
+import { fromEntries } from "std/object"
+type R = { "s": String, "n": Int32 }
+val rs: R[] = [{ "s": "a", "n": 1 }, { "s": "b", "n": 2 }]
+val take = <K, V>(p: [K, V][]): Int32 => 1
+val ap = <A, B>(x: A, f: (A) => [A, B]): B => f(x)[1]
+val ps = rs.map(x => [x["s"], x])
+print(ps.fromEntries())
+"#);
+    assert!(!ok && errors.contains("write `val ps: [String, R][] = ...`"), "{errors}");
+}
+
+/// A lambda applied where it is written is typed by its arguments, so arithmetic in it is checked.
+#[test]
+fn test_an_applied_lambda_types_its_parameters_for_arithmetic() {
+    let out = run("import { print } from \"std/io\"\nprint(\"${((a, b) => a - b)(5, 3)}\")\n");
+    assert_eq!(out, vec!["2"]);
+}

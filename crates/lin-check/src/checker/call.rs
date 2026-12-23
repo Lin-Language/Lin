@@ -655,6 +655,21 @@ impl Checker {
         params: &[Type],
         subs: &std::collections::HashMap<u32, Type>,
     ) -> Result<TypedExpr, Diagnostic> {
+        match apply_type_subs(&params[i], subs) {
+            Type::Function { ret, .. } if matches!(args[i], Expr::Function { .. }) => {
+                self.type_shaped_callback(&args[i], &ret, |checker| checker.type_callback_arg_unshaped(i, args, params, subs))
+            }
+            _ => self.type_callback_arg_unshaped(i, args, params, subs),
+        }
+    }
+
+    fn type_callback_arg_unshaped(
+        &mut self,
+        i: usize,
+        args: &[Expr],
+        params: &[Type],
+        subs: &std::collections::HashMap<u32, Type>,
+    ) -> Result<TypedExpr, Diagnostic> {
         let arg = &args[i];
         let expected = apply_type_subs(&params[i], &subs);
         Ok(if matches!(expected, Type::Function { .. }) {
@@ -994,7 +1009,7 @@ impl Checker {
         })
     }
 
-    fn infer_call_as_typed(
+    pub(super) fn infer_call_checked(
         &mut self,
         func: &Expr,
         args: &[Expr],
@@ -1006,6 +1021,7 @@ impl Checker {
         // the nested argument inference below (each arg goes through `infer_expr` → `infer_call`,
         // which would otherwise re-read it). `None` for a non-directed call — the fallback path.
         let expected_result = self.expected_call_result.take();
+        let shape_hint = self.call_shapes.get(&(span.start, span.end)).cloned();
         if let Expr::Ident(_, sp) = func {
             self.rec_keep.insert(sp.start);
             self.callee_starts.insert(sp.start);
@@ -1026,11 +1042,36 @@ impl Checker {
         // ADR-014: when the callee names a function overload set, select the overload by argument
         // types here and pin the callee to the chosen overload's slot. The arg-checking block
         // below then runs unchanged against the selected signature.
+        // Arguments already typed to give a lambda's parameters their types.
+        let mut typed_first: Vec<Option<TypedExpr>> = Vec::new();
         let typed_func = match func {
             Expr::Ident(callee, callee_span) if self.env.is_overloaded(callee) => {
                 let (slot, fn_ty) =
                     self.select_overloaded_callee(callee, args, partial, *callee_span)?;
                 TypedExpr::LocalGet { slot, ty: fn_ty, span: *callee_span }
+            }
+            // A lambda applied where it is written: an unannotated parameter has its argument's type,
+            // as a `val` bound to the argument would.
+            Expr::Function { type_params, params, return_type, body, span, .. }
+                if !partial
+                    && type_params.is_empty()
+                    && args.len() == params.len()
+                    && params.iter().any(|p| p.type_ann.is_none())
+                    && !args.iter().any(|a| matches!(a, Expr::Function { .. })) =>
+            {
+                // Each argument is typed once, here or with the others: typing it again would double
+                // the work with every level of nesting.
+                let mut types = Vec::new();
+                for (arg, param) in args.iter().zip(params) {
+                    let typed = match param.type_ann {
+                        Some(_) => None,
+                        None => Some(self.infer_expr(arg)?),
+                    };
+                    types.push(typed.as_ref().map_or(Type::Never, |t| t.ty()));
+                    typed_first.push(typed);
+                }
+                // No context expects a result: the body's own type is the function's.
+                self.infer_function_with_hints(type_params, params, return_type, body, *span, None, &types, &Type::Never)?
             }
             _ => self.infer_expr(func)?,
         };
@@ -1147,6 +1188,13 @@ impl Checker {
                 let mut narrower: std::collections::HashMap<u32, Type> = std::collections::HashMap::new();
                 let mut literals: Vec<(u32, usize)> = Vec::new();
                 let mut partially_typed: Vec<Option<TypedExpr>> = vec![None; args.len()];
+                let arg_shapes = match &shape_hint {
+                    Some(shape) => {
+                        let shaped = Self::shaped_type_params(ret, shape);
+                        self.shape_arguments(args, params, &shaped)
+                    }
+                    None => Vec::new(),
+                };
                 for (i, (arg, orig_param_ty)) in args.iter().zip(params.iter()).enumerate() {
                     if !matches!(arg, Expr::Function { .. }) {
                         // An argument for an inline record parameter is checked against the declared record,
@@ -1329,7 +1377,9 @@ impl Checker {
                             }
                             _ => None,
                         };
-                        let typed = if self.reads_as_it_is(func, i, arg) {
+                        let typed = if let Some(typed) = typed_first.get_mut(i).and_then(Option::take) {
+                            typed
+                        } else if self.reads_as_it_is(func, i, arg) {
                             self.infer_expr(arg)?
                         } else if let Some(map_ty) = existing_records_map {
                             self.check_expr(arg, &map_ty)?
@@ -1426,6 +1476,9 @@ impl Checker {
                                     }
                                 }
                             }
+                        } else if super::pair_shape::yields_calls(arg) {
+                            let hint = arg_shapes.get(i).cloned().flatten();
+                            self.infer_call_argument(arg, &substituted_param, hint)?
                         } else {
                             self.infer_expr(arg)?
                         };
@@ -2185,6 +2238,9 @@ impl Checker {
                             msg.push_str(&breakdown);
                         }
                         let mut diag = self.with_rigid_type_param_help(Diagnostic::error(args[i].span(), msg), &arg_ty, param_ty);
+                        if let Some(help) = self.val_tuple_help(&args[i], param_ty, &arg_ty) {
+                            diag = diag.with_help(help);
+                        }
                         if arg_ty.is_any_val() && !matches!(param_ty, Type::Function { .. }) {
                             diag = diag.with_help(self.any_val_argument_help(param_ty));
                         }

@@ -626,7 +626,7 @@ impl Checker {
             } else if let Some(Some(known)) = known_params.as_ref().and_then(|k| k.get(i)) {
                 known.clone()
             } else {
-                self.env.fresh_type_var()
+                self.inferred_param_type(&param.pattern)
             };
 
             let (name, name_span) = match &param.pattern {
@@ -665,6 +665,7 @@ impl Checker {
                 self.check_shadowing(&name, ns);
             }
             let slot = self.env.define_at(name.clone(), ty.clone(), false, name_span);
+            self.note_inferred_slot(slot, name_span);
             // Record a definition-site type entry for this parameter (LSP inlay hints). The `ty`
             // may still be an unsolved TypeVar here; it is zonked to its final solution when
             // appended to `span_type_map` at the end of `check_module`. Done for every parameter
@@ -1121,6 +1122,7 @@ impl Checker {
         expected_ret: &Type,
     ) -> Result<TypedExpr, Diagnostic> {
         let declared_concrete = self.callback_declared_concrete.take();
+        let result_shape = self.callback_shapes.get(&(span.start, span.end)).cloned();
         let entry_scope_depth = self.env.scope_depth();
         self.function_scope_depths.push(entry_scope_depth);
         self.capture_stack.push(std::collections::HashMap::new());
@@ -1197,7 +1199,7 @@ impl Checker {
                 // fresh var below so the receiver can pin it.)
                 Type::TypeVar(u32::MAX)
             } else {
-                self.env.fresh_type_var()
+                self.inferred_param_type(&param.pattern)
             };
 
             let (name, name_span) = match &param.pattern {
@@ -1233,6 +1235,7 @@ impl Checker {
                 self.check_shadowing(&name, ns);
             }
             let slot = self.env.define(name.clone(), ty.clone(), false);
+            self.note_inferred_slot(slot, name_span);
             // Record a definition-site type entry for this parameter (LSP inlay hints). Here `ty`
             // is usually already the resolved hint from the call context (e.g. a `for` callback's
             // element type); any residual TypeVar is zonked when appended to `span_type_map` at
@@ -1400,6 +1403,7 @@ impl Checker {
         } else {
             None
         };
+        let ret_hint = ret_hint.or_else(|| result_shape.clone());
         self.push_ret_frame(declared_ret.clone(), ret_hint, block_body, Self::body_end_span(body), true);
         let body_in_fn_ctx = self.function_typed_context || declared_ret.as_ref().is_some_and(super::expr::type_mentions_function);
         let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, body_in_fn_ctx);
@@ -1531,6 +1535,16 @@ impl Checker {
             {
                 let snap = self.checker_state_snapshot();
                 match self.check_expr(body, expected_ret) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        self.restore_checker_state(snap);
+                        self.infer_expr(body)?
+                    }
+                }
+            }
+            None if result_shape.is_some() => {
+                let snap = self.checker_state_snapshot();
+                match self.check_expr(body, result_shape.as_ref().unwrap()) {
                     Ok(t) => t,
                     Err(_) => {
                         self.restore_checker_state(snap);

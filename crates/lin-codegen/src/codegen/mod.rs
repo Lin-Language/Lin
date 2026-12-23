@@ -320,6 +320,7 @@ pub struct Codegen<'ctx> {
     /// that mode, where every record field write checks the written object's layout against it.
     pub verify_immut: Option<std::sync::Arc<std::collections::HashSet<String>>>,
     copied_records: lin_ir::ir::CopiedRecords,
+    marks_record_copies: bool,
 }
 
 /// Errors LLVM reported through the diagnostic handler while the optimisation pipeline ran.
@@ -456,6 +457,7 @@ impl<'ctx> Codegen<'ctx> {
             rc_untaken: Vec::new(),
             verify_immut: None,
             copied_records: Default::default(),
+            marks_record_copies: false,
         }
     }
 
@@ -650,6 +652,15 @@ impl<'ctx> Codegen<'ctx> {
     /// `lin_view_as`, so a map it writes may be a read-only copy.
     pub fn set_checked_map_writes(&mut self) {
         self.rt.check_map_writes(&self.module);
+    }
+
+    /// Set by the driver before any module is compiled, when a union shares a record although a member
+    /// reads it as a map, so that map copy is made read-only.
+    pub fn set_marked_record_copies(&mut self) {
+        if !self.marks_record_copies {
+            self.marks_record_copies = true;
+            self.set_checked_map_writes();
+        }
     }
 
     /// Set by the driver before any module is compiled: the records whose stores must look for a

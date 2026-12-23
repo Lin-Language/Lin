@@ -41,7 +41,7 @@
 //! A carry class ESCAPES if ANY member temp is used by an ESCAPING consumer. An escaping consumer is
 //! ANYTHING that could make the value (or an alias of it) outlive the frame OR observe/own its heap
 //! identity:
-//!   - `Return(t)`                         — returned out of the frame
+//!   - `Return(t)`                         — returned out of the frame (but see below)
 //!   - stored into a container: `MakeObject` field/spread, `MakeArray` elem, `IndexSet` value,
 //!     `GlobalValSet` value, `MakeCell`/`CellSet` value
 //!   - captured by a closure: `MakeClosure` capture
@@ -59,6 +59,12 @@
 //! Note that `Index { key }` and `FieldGet`/`Index` used as a KEY position do not arise for a
 //! sealed record (its key is a literal). We classify a temp used anywhere OTHER than the listed
 //! read-only positions as escaping.
+//!
+//! # Returning a record the loop built
+//!
+//! In a self-tail-call function, returning the carried parameter does not move its class to the heap:
+//! the return goes through `Intrinsic::ReturnRecord`, which copies a record that is still on the
+//! stack and hands the caller's own record back as itself.
 //!
 //! # Termination / fixpoint
 //!
@@ -273,6 +279,12 @@ fn analyze_fn(func: &mut LinFunction) {
         return;
     }
 
+    let loops = func.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. }));
+    // In a self-tail-call loop, a record the loop builds may also be the one it returns: that class can
+    // still live on the stack, with the return handing back a copy (`Intrinsic::ReturnRecord`).
+    let mut returns: Vec<(usize, Temp)> = Vec::new();
+    let mut retained: Vec<Temp> = Vec::new();
+
     // Build carry classes (union-find) and the per-temp escape flag in a single walk.
     let mut uf = UnionFind::new(n);
     // `escaping[t]` = temp t (specifically) is used by an escaping consumer. Folded into classes
@@ -291,9 +303,12 @@ fn analyze_fn(func: &mut LinFunction) {
     // Such a class is treated as escaping. A literal candidate and the carry edges (Copy / Bind / Phi / carry Coerce)
     // are not such sources; a parameter (the self-tail-call slot) is not defined by an instruction.
     let candidate_dsts: std::collections::HashSet<Temp> = candidates.iter().map(|(_, _, d)| *d).collect();
-    for block in &func.blocks {
+    for (bi, block) in func.blocks.iter().enumerate() {
         for instr in &block.instructions {
-            classify_instr(instr, &mut uf, &mut escaping, &mark);
+            match instr {
+                Instruction::Retain { val, .. } if loops => retained.push(*val),
+                _ => classify_instr(instr, &mut uf, &mut escaping, &mark),
+            }
             let carries = match instr {
                 Instruction::Copy { .. } | Instruction::Bind { .. } | Instruction::Phi { .. } => true,
                 Instruction::Coerce { from_ty, to_ty, .. } => carry::coerce_is_carry(from_ty, to_ty),
@@ -309,6 +324,7 @@ fn analyze_fn(func: &mut LinFunction) {
         }
         // Terminator handling.
         match &block.terminator {
+            Terminator::Return(Some(t)) if loops => returns.push((bi, *t)),
             Terminator::Return(Some(t)) => mark(&mut escaping, *t),
             Terminator::CondJump { cond, .. } => {
                 // A cond is a scalar bool read; not an escape for a sealed record (a sealed record
@@ -366,6 +382,16 @@ fn analyze_fn(func: &mut LinFunction) {
         }
     }
 
+    // Only a carried class takes the copy-on-return; any other returned or retained value escapes.
+    let carried: std::collections::HashSet<u32> = func.user_params().iter().map(|(p, _)| uf.find(*p)).collect();
+    let returned: std::collections::HashSet<u32> =
+        returns.iter().map(|(_, t)| uf.find(*t)).filter(|r| carried.contains(r)).collect();
+    for t in returns.iter().map(|(_, t)| *t).chain(retained.iter().copied()) {
+        if !returned.contains(&uf.find(t)) {
+            mark(&mut escaping, t);
+        }
+    }
+
     // Fold per-temp escape into per-class escape.
     let mut class_escapes: HashMap<u32, bool> = HashMap::new();
     for t in 0..n {
@@ -399,6 +425,9 @@ fn analyze_fn(func: &mut LinFunction) {
     if stack_class_roots.is_empty() {
         return;
     }
+
+    let returns: Vec<(usize, Temp)> =
+        returns.into_iter().filter(|(_, t)| stack_class_roots.contains(&uf.find_const(*t))).collect();
 
     // RC-emission suppression (the whole point of this milestone): the owning model in `lower.rs`
     // emits per-read `Retain` and scope-exit `Release` instructions on a sealed-record value as if
@@ -440,6 +469,20 @@ fn analyze_fn(func: &mut LinFunction) {
         if have_spans {
             block.instr_spans = kept_spans;
         }
+    }
+    for (bi, value) in returns {
+        let dst = Temp(func.temp_count);
+        func.temp_count += 1;
+        let ty = func.temp_types[&value].clone();
+        func.temp_types.insert(dst, ty.clone());
+        let block = &mut func.blocks[bi];
+        if block.instr_spans.len() == block.instructions.len() {
+            if let Some(span) = block.instr_spans.last().copied() {
+                block.instr_spans.push(span);
+            }
+        }
+        block.instructions.push(Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::ReturnRecord, args: vec![value], ret_ty: ty });
+        block.terminator = Terminator::Return(Some(dst));
     }
 }
 

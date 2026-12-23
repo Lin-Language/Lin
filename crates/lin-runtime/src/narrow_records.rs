@@ -6,6 +6,7 @@
 //! list holds, with exactly the record's fields. Otherwise the list is left alone, and typed code
 //! reads it through a copy that cannot be pushed to.
 
+use lin_common::shape::Shape;
 use crate::array::{lin_array_get_tagged, LinArray, SEALED_PTR_ARRAY_TAG};
 use crate::map::LinMap;
 use crate::string::LinString;
@@ -97,6 +98,12 @@ unsafe fn can_be_field(value: *const TaggedVal, layout: *const Layout, depth: u3
     }
 }
 
+/// Whether a list declared with the element shape `declared` can hold only records of `desc`.
+unsafe fn declares_only(declared: *const Shape, desc: *const u8) -> bool {
+    declared.is_null()
+        || crate::shape::is_record_list(&*declared) && crate::view::record_within((*declared).record, desc, 0)
+}
+
 /// Whether the list `arr` is, or can be made, the pointer array `layout` describes.
 unsafe fn can_convert(arr: *const LinArray, layout: *const Layout, depth: u32) -> bool {
     if (*arr).elem_tag == SEALED_PTR_ARRAY_TAG {
@@ -106,6 +113,7 @@ unsafe fn can_convert(arr: *const LinArray, layout: *const Layout, depth: u32) -
     (*arr).elem_tag == 0xFF
         && crate::narrow::can_repack(arr)
         && (*arr)._pad3[2] == 0
+        && declares_only(crate::shape::list_shape(arr), (*layout).a)
         && (0..(*arr).len as usize).all(|i| can_become_record(element(arr, i), row, depth + 1))
 }
 

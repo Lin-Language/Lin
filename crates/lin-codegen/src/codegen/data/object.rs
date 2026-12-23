@@ -194,7 +194,7 @@ impl<'ctx> Codegen<'ctx> {
                 // silently inherit the first's nested layout).
                 // A list, map or union row carries the field's shape, so its type is part of the key.
                 let nested = if (matches!(fty, Type::Union(_)) && Self::field_slot(fty).is_tagged()) || !Self::field_slot(fty).is_tagged()
-                    && (matches!(fty, Type::Object { .. } | Type::Array(_) | Type::Map { .. }) || Self::field_slot(fty) == FieldSlot::Ptr(PtrSlot::SumNode))
+                    && (matches!(fty, Type::Object { .. } | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. }) || Self::field_slot(fty) == FieldSlot::Ptr(PtrSlot::SumNode))
                 {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -627,7 +627,7 @@ impl<'ctx> Codegen<'ctx> {
         // named_desc_ptr @ 16 = static named descriptor (Stage 6a: needed so lin_box_record on
         // this stack-alloc produces a TAG_RECORD that lin_record_get_field can service).
         let rc_p = unsafe { self.builder.gep(i8_ty, obj, &[i64_ty.const_int(0, false)], "sealed_stk_rc") };
-        self.builder.store(rc_p, i32_ty.const_int(Self::SEALED_IMMORTAL_RC as u64, false));
+        self.builder.store(rc_p, i32_ty.const_int(Self::STACK_RECORD_RC as u64, false));
         let sz_p = unsafe { self.builder.gep(i8_ty, obj, &[i64_ty.const_int(4, false)], "sealed_stk_sz") };
         self.builder.store(sz_p, i32_ty.const_int(total, false));
         let desc_p = unsafe { self.builder.gep(i8_ty, obj, &[i64_ty.const_int(8, false)], "sealed_stk_desc") };
@@ -2104,6 +2104,12 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.position_at_end(merge_bb);
             let phi = self.builder.phi(ptr_ty, "sproj_phi");
             phi.add_incoming(&[(&rec_result, rec_exit), (&map_result, map_exit)]);
+            // A record projected from a read-only copy is one too.
+            if !self.copied_records.is_empty() {
+                let mark = self.get_or_declare_fn("lin_record_inherit_mark",
+                    self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                self.builder.call(mark, &[src.into(), phi.as_basic_value().into()], "");
+            }
             return phi.as_basic_value();
         }
 

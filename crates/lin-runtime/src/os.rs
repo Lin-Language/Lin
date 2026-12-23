@@ -244,7 +244,7 @@ pub unsafe extern "C" fn lin_os_uptime() -> *mut u8 {
 /// `TAG_ARRAY`, like every `Float64[] | Error` return). Unix-only; returns an Error on platforms
 /// without a load-average concept (Windows).
 #[no_mangle]
-pub unsafe extern "C" fn lin_os_load_average() -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_os_load_average() -> *mut u8 {
     #[cfg(unix)]
     {
         let la = sysinfo::System::load_average();

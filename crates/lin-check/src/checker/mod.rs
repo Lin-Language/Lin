@@ -17,8 +17,10 @@ mod helpers;
 mod join_narrow;
 mod is_proof;
 mod json_float;
+mod unannotated;
 pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval_bind};
 mod intrinsics;
+mod pair_shape;
 mod ops;
 mod alias_written;
 mod any_widening;
@@ -294,6 +296,17 @@ pub struct Checker {
     /// directly at its name span for LSP inlay hints, including UNUSED unannotated params (which
     /// `infer_ident` never records, since only USES populate `span_type_map`). Metadata-only.
     param_def_span_types: Vec<(Span, Type)>,
+    /// The type variables created for parameters that have neither an annotation nor a type from
+    /// their context, with each parameter's name and span. A use of the function solves them.
+    inferred_params: std::collections::HashMap<u32, (String, Span)>,
+    /// The variable of each of `inferred_params`, by the parameter's name span.
+    inferred_by_span: std::collections::HashMap<Span, u32>,
+    /// The name span of each of `inferred_params`, by the parameter's slot.
+    inferred_slots: std::collections::HashMap<usize, Span>,
+    /// The argument whose use solved each of `inferred_params`.
+    inferred_first_use: std::collections::HashMap<u32, Span>,
+    /// Those of `inferred_params` that belong to a function a `val` declares.
+    declared_inferred_params: std::collections::HashSet<u32>,
     /// (call span, result type) of every call whose result is a parameterised opaque handle
     /// (`worker(...)` → `Worker<Msg, Reply>`, ADR-040) with a type-variable argument. Re-checked
     /// after inference finishes: an argument still unsolved then (`val w = worker(n => n + 1, ...)`)
@@ -355,6 +368,16 @@ pub struct Checker {
     /// The type a callback's literal-bound result was widened to, by the callback's span, so a
     /// call typed again (inside an enclosing callback) does not rediscover it at every level.
     widened_literal_callbacks: std::collections::HashMap<(u32, u32), Type>,
+    /// The tuple-shaped result expected of the calls at these positions (see `pair_shape`).
+    call_shapes: std::collections::HashMap<(u32, u32), Type>,
+    /// The unknowns standing in hints, which must not reach a type the program is given.
+    shape_vars: std::collections::HashSet<u32>,
+    /// The same for the callbacks at these positions, and whether the arguments at these positions
+    /// need a hint.
+    callback_shapes: std::collections::HashMap<(u32, u32), Type>,
+    shaped_args: std::collections::HashMap<(u32, u32), bool>,
+    /// The initialisers of unannotated `val`s holding lists of lists, by slot.
+    list_vals: std::collections::HashMap<usize, lin_parse::ast::Expr>,
     /// What `explain_fold_mismatch` answered for an error, by its span and message.
     fold_explanations: std::collections::HashMap<(u32, u32, String), Diagnostic>,
     /// Set while an expression is inferred under an expected type that mentions a function type: a bare generic
@@ -572,6 +595,11 @@ impl Checker {
             std_import_slots: std::collections::HashMap::new(),
             mocked_exports: std::collections::HashSet::new(),
             param_def_span_types: Vec::new(),
+            inferred_params: std::collections::HashMap::new(),
+            inferred_by_span: std::collections::HashMap::new(),
+            inferred_slots: std::collections::HashMap::new(),
+            inferred_first_use: std::collections::HashMap::new(),
+            declared_inferred_params: std::collections::HashSet::new(),
             handle_calls: Vec::new(),
             binding_def_span_types: Vec::new(),
             next_lambda_id: 1,
@@ -587,6 +615,11 @@ impl Checker {
             seed_hint_only: false,
             check_callback_body: false,
             widened_literal_callbacks: Default::default(),
+            call_shapes: Default::default(),
+            shape_vars: Default::default(),
+            callback_shapes: Default::default(),
+            shaped_args: Default::default(),
+            list_vals: Default::default(),
             fold_explanations: Default::default(),
             function_typed_context: false,
             reported_shadow_spans: std::collections::HashSet::new(),
@@ -866,8 +899,17 @@ impl Checker {
                 any_widened: crate::compat::widened_params().difference(&imported_widened).copied().collect(),
             };
             // Zonking pass: replace solved TypeVar nodes with their concrete types.
-            let subs = self.solved_type_vars.clone();
+            let mut subs = self.solved_type_vars.clone();
+            // A declared function's parameter that no use solved is dynamic, so an importer never sees an
+            // unsolved type. A callback's is left to the monomorphizer.
+            for id in &self.declared_inferred_params {
+                subs.entry(*id).or_insert(Type::TypeVar(u32::MAX));
+            }
             crate::zonk::zonk_module(&mut typed_module, &subs);
+            let stale = unannotated::stale_operators(&typed_module.statements, &self.inferred_slots, &self.inferred_params, &self.inferred_by_span);
+            if !stale.is_empty() {
+                return Err(stale);
+            }
             if !self.lenient_json {
                 self.diagnostics.extend(json_float::warnings(&typed_module.statements));
             }
@@ -1178,6 +1220,10 @@ impl Checker {
     /// Bind type variable `id` (first binding wins) and log it so a discarded speculative attempt
     /// can undo it.
     pub(crate) fn record_solved(&mut self, id: u32, ty: Type) {
+        // An empty array says nothing about what a parameter holds; a later use does.
+        if self.inferred_params.contains_key(&id) && unannotated::says_nothing(&ty) {
+            return;
+        }
         if let std::collections::hash_map::Entry::Vacant(e) = self.solved_type_vars.entry(id) {
             e.insert(ty);
             self.solved_type_var_log.push(id);
@@ -1617,7 +1663,13 @@ impl Checker {
                                     .resolve_type_with_number_in(t, &env_for_resolve)
                                     .map(Type::open_param)
                                     .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
-                                None => Type::TypeVar(self.env.next_slot() as u32),
+                                None => {
+                                    let ty = self.inferred_param_type(&p.pattern);
+                                    if let Type::TypeVar(id) = ty {
+                                        self.declared_inferred_params.insert(id);
+                                    }
+                                    ty
+                                }
                             };
                             param_types.push(ty);
                         }

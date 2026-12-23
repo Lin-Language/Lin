@@ -465,6 +465,8 @@ pub(crate) struct EffectIndex {
     modules: Vec<Module>,
     paths: HashMap<String, usize>,
     functions: HashMap<Var, Effects>,
+    /// Slots of containers the lowering makes and fills itself.
+    hidden: HashSet<usize>,
 }
 
 /// The effects of one body in module `module`, without those of the functions it calls, and those calls.
@@ -474,9 +476,11 @@ fn walk_body(
     module: usize,
     params: &[TypedParam],
     body: &TypedExpr,
+    hidden: &HashSet<usize>,
 ) -> (Effects, Vec<Var>) {
     let mut body = body.clone();
     let mut locals = Locals::of(&mut body);
+    locals.fresh.extend(hidden);
     locals.declared.extend(params.iter().map(|p| p.slot));
     let mut walk = Walk { modules, paths, module, locals, effects: Effects::default(), calls: Vec::new() };
     walk.visit(&mut body);
@@ -497,7 +501,7 @@ impl EffectIndex {
         let mut nodes: HashMap<Var, (Effects, Vec<Var>)> = HashMap::new();
         for (i, m) in modules.iter().enumerate() {
             for (slot, body) in &m.bodies {
-                nodes.insert((i, *slot), walk_body(&modules, &paths, i, &[], body));
+                nodes.insert((i, *slot), walk_body(&modules, &paths, i, &[], body, &HashSet::new()));
             }
         }
         let mut callers: HashMap<Var, Vec<Var>> = HashMap::new();
@@ -519,7 +523,17 @@ impl EffectIndex {
                 }
             }
         }
-        EffectIndex { modules, paths, functions }
+        EffectIndex { modules, paths, functions, hidden: HashSet::new() }
+    }
+
+    /// Leave reads and writes of the container in `slot`, which nothing else can reach, out of the
+    /// effects of a body.
+    pub(crate) fn hide_writes_to(&mut self, slot: usize) {
+        self.hidden.insert(slot);
+    }
+
+    pub(crate) fn hides_writes_to(&self, target: &TypedExpr) -> bool {
+        matches!(target, TypedExpr::LocalGet { slot, .. } if self.hidden.contains(slot))
     }
 
     /// The effects of running `body` with `params` bound, in the module being lowered.
@@ -527,7 +541,7 @@ impl EffectIndex {
         if self.modules.is_empty() {
             return Effects::everything();
         }
-        let (mut effects, calls) = walk_body(&self.modules, &self.paths, 0, params, body);
+        let (mut effects, calls) = walk_body(&self.modules, &self.paths, 0, params, body, &self.hidden);
         for callee in calls {
             match self.functions.get(&callee) {
                 Some(other) => effects.union(other),

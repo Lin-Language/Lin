@@ -214,6 +214,8 @@ pub struct LinMap {
 pub(crate) const MAP_READ_ONLY: u32 = 1;
 /// Parsed data read as a union value: each such value is a copy of the map and may not be written.
 pub(crate) const MAP_UNION_COPIES: u32 = 2;
+/// Set with [`MAP_READ_ONLY`] on the map a shared record is copied into to be read through a map type.
+pub(crate) const MAP_RECORD_COPY: u32 = 4;
 
 /// OR-ed into `lin_map_alloc`'s `key_kind` argument by codegen for an unsigned-keyed map
 /// (`{ UInt64: V }` etc.); stripped into `LinMap::key_unsigned`.
@@ -1525,7 +1527,7 @@ pub unsafe extern "C" fn lin_map_get_tagged_key(map: *const LinMap, key: *const 
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set_tagged_key(map: *mut LinMap, key: *const TaggedVal, val: *const TaggedVal) {
     if !map.is_null() && (*map).read_only & crate::map::MAP_READ_ONLY != 0 {
-        crate::view::fault_read_only();
+        crate::view::fault_read_only_map(map);
     }
     if map.is_null() { return; }
     // Re-committing the kind is only safe before any storage exists: the String / Int SwissTable
@@ -2224,6 +2226,18 @@ pub unsafe extern "C" fn lin_to_map(p: *const u8) -> *mut LinMap {
     dynamic_to_map(p as *const TaggedVal)
 }
 
+/// [`lin_to_map`] for a union value read through a map type, where the program shares records into
+/// such unions: the map a record is copied into is read-only, since a write would not reach it.
+#[no_mangle]
+pub unsafe extern "C" fn lin_to_map_view(p: *const u8) -> *mut LinMap {
+    let tv = p as *const TaggedVal;
+    let map = dynamic_to_map(tv);
+    if !tv.is_null() && (*tv).tag == TAG_RECORD {
+        (*map).read_only |= MAP_READ_ONLY | MAP_RECORD_COPY;
+    }
+    map
+}
+
 // ── object.rs-parity ops ─────────────────────────────────────────────────────────────────────
 
 /// Structural, order-independent equality of two maps.
@@ -2303,7 +2317,7 @@ pub unsafe extern "C" fn lin_map_take(src: *mut LinMap, expected: u32, slot: *co
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_merge(dst: *mut LinMap, src: *const LinMap) {
     if !dst.is_null() && (*dst).read_only & crate::map::MAP_READ_ONLY != 0 {
-        crate::view::fault_read_only();
+        crate::view::fault_read_only_map(dst);
     }
     if src.is_null() || dst.is_null() { return; }
     let len = (*src).len as usize;

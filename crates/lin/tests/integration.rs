@@ -409,6 +409,8 @@ mod workers;
 mod rc_leaks;
 #[path = "integration_topics/closures.rs"]
 mod closures;
+#[path = "integration_topics/record_returns.rs"]
+mod record_returns;
 #[path = "integration_topics/records.rs"]
 mod records;
 #[path = "integration_topics/record_params.rs"]
@@ -3085,6 +3087,8 @@ mod thread_var_closures;
 mod sum_child_reads;
 #[path = "integration_topics/int_tagged_literals.rs"]
 mod int_tagged_literals;
+#[path = "integration_topics/union_shares.rs"]
+mod union_shares;
 #[path = "integration_topics/sum_child_lists.rs"]
 mod sum_child_lists;
 #[path = "integration_topics/union_field_stores.rs"]
