@@ -196,6 +196,21 @@ val s = suite("std/json", [
     [
       expect(toJson({ "a": { "b": { "c": [1, { "d": true }] } } })).toBe("{\"a\":{\"b\":{\"c\":[1,{\"d\":true}]}}}")
     ]
+  ),
+
+  test("toJson escapes control characters and copies non-ASCII", () =>
+    [
+      expect(toJson("abcdefgh\u{1}ijklmnop\té€")).toBe("\"abcdefgh\\u0001ijklmnop\\té€\"")
+    ]
+  ),
+
+  test("toJson writes an integer-keyed map", () =>
+    var m: { Int32: String } = {}
+    m[10] = "a"
+    m[-2] = "b"
+    return [
+      expect(toJson(m)).toBe("{\"10\":\"a\",\"-2\":\"b\"}")
+    ]
   )
 ])
 

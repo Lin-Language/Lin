@@ -65,6 +65,7 @@ pub mod http;
 pub mod io;
 pub mod jq;
 pub mod json;
+mod json_serialize;
 pub mod json_typed;
 pub mod map;
 pub mod narrow;
