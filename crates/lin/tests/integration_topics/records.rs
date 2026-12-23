@@ -2619,7 +2619,7 @@ print(if decoded is P then "fromJson_ok" else "fromJson_fail")
     // toString is an object literal — just check it contains both keys+values.
     assert!(out[4].contains("\"x\"") && out[4].contains("10"), "toString(j) missing x: {}", out[4]);
     assert!(out[4].contains("\"y\"") && out[4].contains("20"), "toString(j) missing y: {}", out[4]);
-    assert_eq!(out[6], "fromJson_ok");
+    assert_eq!(out[5], "fromJson_ok");
 }
 
 // D3b: boxed wide source stored as a narrower-typed map value → extras dropped, mutation severed.
