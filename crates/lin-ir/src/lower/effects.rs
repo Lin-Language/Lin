@@ -69,6 +69,10 @@ impl Effects {
         self.writes & LIST != 0
     }
 
+    pub(crate) fn writes_maps(&self) -> bool {
+        self.writes & MAP != 0
+    }
+
     pub(crate) fn also_reads_lists(&mut self) {
         self.reads |= LIST;
     }
@@ -419,7 +423,9 @@ impl Walk<'_> {
             }
             "lin_array_allocate" | "lin_array_allocate_filled" | "lin_every" | "lin_filter" | "lin_find" | "lin_for"
             | "lin_iter" | "lin_keys" | "lin_length" | "lin_map" | "lin_range" | "lin_reduce" | "lin_some" | "lin_to_json"
-            | "lin_to_string" | "lin_value_key" | "lin_while" => self.arguments(args, &[]),
+            | "lin_to_string" | "lin_value_key" | "lin_while" | "lin_map_entry_key" | "lin_map_entry_value" => {
+                self.arguments(args, &[])
+            }
             _ => self.everything(),
         }
     }

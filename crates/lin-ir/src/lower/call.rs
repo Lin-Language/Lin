@@ -639,6 +639,8 @@ pub(crate) fn lower_intrinsic_call(
         "lin_some" => return lower_some(args, builder, ctx),
         "lin_every" => return lower_every(args, builder, ctx),
         "lin_find" => return lower_find(args, result_type, builder, ctx),
+        "lin_map_entry_key" => return lower_map_entry(true, args, result_type, builder, ctx),
+        "lin_map_entry_value" => return lower_map_entry(false, args, result_type, builder, ctx),
         _ => {}
     }
 

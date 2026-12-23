@@ -9387,3 +9387,38 @@ run(same, same)
     ];
     assert_eq!(run(src), want);
 }
+
+#[test]
+fn test_sort_by_a_difference_comparator() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sort } from "std/array"
+import { map } from "std/iter"
+
+type R = { "k": Int32, "s": String }
+val MIN: Int32 = -2147483647 - 1
+val MAX: Int32 = 2147483647
+val xs: Int32[] = [3, -1, 2, 3, 0]
+val wide: Int32[] = [MAX, -5, MIN, 7, 0]
+val rows: R[] = [{ "k": 2, "s": "a" }, { "k": 1, "s": "b" }, { "k": 2, "s": "c" }]
+print(toString(xs.sort((a, b) => a - b)))
+print(toString(xs.sort((a, b) => b - a)))
+print(toString(xs))
+print(toString(wide.sort((a, b) => a - b).map(x => x)) == toString(wide.sort((a, b) => 0 + (a - b))))
+val sorted = rows.sort((a, b) => b["k"] - a["k"])
+sorted[0]["s"] = "changed"
+print(toString(sorted))
+print(toString(rows.sort((a, b) => a["k"] - b["k"])))
+"#);
+    assert_eq!(
+        output,
+        [
+            "[-1, 0, 2, 3, 3]",
+            "[3, 3, 2, 0, -1]",
+            "[3, -1, 2, 3, 0]",
+            "true",
+            r#"[{"k": 2, "s": "changed"}, {"k": 2, "s": "c"}, {"k": 1, "s": "b"}]"#,
+            r#"[{"k": 1, "s": "b"}, {"k": 2, "s": "changed"}, {"k": 2, "s": "c"}]"#,
+        ]
+    );
+}
