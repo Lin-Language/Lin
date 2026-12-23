@@ -1854,7 +1854,7 @@ impl<'ctx> Codegen<'ctx> {
             }
             Intrinsic::CheckShape { target, named_defs } => {
                 if let Some(value) = args.first().copied() {
-                    let desc_ptr = self.emit_descriptor(target, named_defs, true);
+                    let desc_ptr = self.emit_from_json_descriptor(target, named_defs);
                     let name = self.compile_string_lit(&target.to_string());
                     let check = self.get_or_declare_fn(
                         "lin_anyval_check",
@@ -1893,21 +1893,9 @@ impl<'ctx> Codegen<'ctx> {
         target: &Type,
         named_defs: &[(String, Type)],
     ) -> inkwell::values::PointerValue<'ctx> {
-        self.emit_descriptor(target, named_defs, false)
-    }
-
-    /// [`Self::emit_from_json_descriptor`], holding an integer-literal node to its value if
-    /// `exact_int_literals`.
-    pub(crate) fn emit_descriptor(
-        &self,
-        target: &Type,
-        named_defs: &[(String, Type)],
-        exact_int_literals: bool,
-    ) -> inkwell::values::PointerValue<'ctx> {
         let named: std::collections::HashMap<String, Type> =
             named_defs.iter().cloned().collect();
         let mut enc = DescEncoder::new(&named);
-        enc.exact_int_literals = exact_int_literals;
         enc.encode(target);
         let bytes = enc.finish();
 
@@ -2050,7 +2038,7 @@ impl<'ctx> Codegen<'ctx> {
 //   KIND_NULL   (1)
 //   KIND_BOOL   (2)
 //   KIND_STRING (3)
-//   KIND_INT    (4)  u8 width_bytes, u8 signed     1/2/4/8 ; signed 0|1
+//   KIND_INT    (4)  u8 width_bytes, u8 signed     1/2/4/8 ; signed 0|1|2 (2: signed, then the i64 the value must equal)
 //   KIND_FLOAT  (5)  u8 width_bytes                4|8
 //   KIND_ARRAY  (6)  u32 elem_offset
 //   KIND_FIXED  (7)  u32 len, then len * u32 offsets
@@ -2061,7 +2049,6 @@ impl<'ctx> Codegen<'ctx> {
 //                    each JSON key is parsed as an integer in [lo, hi] and an int-keyed map built with `kind_flags`
 //   KIND_CONV   (12) u32 inner_offset          wraps a node whose subtree contains a string-keyed map
 //   KIND_STRLIT (10) u16 lit_len, lit_bytes      value must be a string equal to this literal
-//   KIND_INTLIT (13) i64 literal                  value must equal this integer (`AnyVal` checks only)
 const KIND_JSON: u8 = 0;
 const KIND_NULL: u8 = 1;
 const KIND_BOOL: u8 = 2;
@@ -2075,7 +2062,6 @@ const KIND_UNION: u8 = 9;
 const KIND_STRLIT: u8 = 10;
 const KIND_MAP: u8 = 11;
 const KIND_CONV: u8 = 12;
-const KIND_INTLIT: u8 = 13;
 
 /// Inclusive value range of an integer map-key type (`{ K: V }` with an integer `K`): the exact
 /// range for a fixed-width integer, the literal min..max for a union of int literals.
@@ -2125,12 +2111,11 @@ struct DescEncoder<'a> {
     /// repeated types share one node (and makes cycles terminate).
     memo: std::collections::HashMap<String, u32>,
     named: &'a std::collections::HashMap<String, Type>,
-    exact_int_literals: bool,
 }
 
 impl<'a> DescEncoder<'a> {
     fn new(named: &'a std::collections::HashMap<String, Type>) -> Self {
-        Self { buf: Vec::new(), memo: std::collections::HashMap::new(), named, exact_int_literals: false }
+        Self { buf: Vec::new(), memo: std::collections::HashMap::new(), named }
     }
 
     fn finish(self) -> Vec<u8> {
@@ -2279,16 +2264,13 @@ impl<'a> DescEncoder<'a> {
             Type::Int8 => { self.put_u8(KIND_INT); self.put_u8(1); self.put_u8(1); }
             Type::Int16 => { self.put_u8(KIND_INT); self.put_u8(2); self.put_u8(1); }
             Type::Int32 => { self.put_u8(KIND_INT); self.put_u8(4); self.put_u8(1); }
-            Type::IntLit(n) if self.exact_int_literals => {
-                self.put_u8(KIND_INTLIT);
-                self.buf.extend_from_slice(&(*n as i64).to_le_bytes());
-            }
             // An integer literal is held at the width of its storage type (`Type::int_lit_storage`).
-            Type::IntLit(_) => {
+            Type::IntLit(n) => {
                 let width = if ty.int_lit_storage() == Some(Type::Int64) { 8 } else { 4 };
                 self.put_u8(KIND_INT);
                 self.put_u8(width);
-                self.put_u8(1);
+                self.put_u8(2);
+                self.buf.extend_from_slice(&(*n as i64).to_le_bytes());
             }
             Type::Int64 => { self.put_u8(KIND_INT); self.put_u8(8); self.put_u8(1); }
             Type::UInt8 => { self.put_u8(KIND_INT); self.put_u8(1); self.put_u8(0); }

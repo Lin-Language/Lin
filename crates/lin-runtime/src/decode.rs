@@ -39,7 +39,6 @@ pub(crate) const KIND_UNION: u8 = 9;
 const KIND_STRLIT: u8 = 10;
 pub(crate) const KIND_MAP: u8 = 11;
 const KIND_CONV: u8 = 12;
-const KIND_INTLIT: u8 = 13;
 
 /// Validation context. `is_mode`: the `is <T>` test (no conversion follows, and the decode `Error`
 /// object is not a string map). `in_map`: strict numerics — numeric representations must match
@@ -77,6 +76,11 @@ impl Desc {
     pub(crate) unsafe fn u32_at(&self, off: usize) -> u32 {
         let p = self.base.add(off);
         u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
+    }
+    /// The one value the `KIND_INT` node at `node` accepts, for an integer literal type.
+    #[inline]
+    unsafe fn int_literal(&self, node: usize) -> Option<i64> {
+        (self.u8_at(node + 2) == 2).then(|| self.i64_at(node + 3))
     }
     #[inline]
     unsafe fn i64_at(&self, off: usize) -> i64 {
@@ -210,7 +214,10 @@ unsafe fn validate(
             }
             // A float-tagged number must be integral to satisfy an integer target. Under a map in
             // `is` mode nothing converts, so a float-tagged value cannot be read as an integer.
-            if (cx.strict_int || cx.is_mode && cx.in_map) && (tag == TAG_FLOAT32 || tag == TAG_FLOAT64) {
+            // Inside a value, `fromJson` takes no float for an integer literal, as `is` does not.
+            let literal = desc.int_literal(node);
+            let float_literal = literal.is_some() && !cx.is_mode && !cx.checking && path != "$";
+            if (cx.strict_int || cx.is_mode && cx.in_map || float_literal) && (tag == TAG_FLOAT32 || tag == TAG_FLOAT64) {
                 return Err(format!("expected an integer at {}", path));
             }
             let as_int: i128 = match tag {
@@ -224,22 +231,12 @@ unsafe fn validate(
                 _ => num_as_i128(tag, payload),
             };
             let (lo, hi) = int_range(width, signed);
-            if as_int < lo || as_int > hi {
+            if let Some(literal) = literal.filter(|l| as_int != *l as i128) {
+                Err(format!("expected {} at {}", literal, path))
+            } else if as_int < lo || as_int > hi {
                 Err(format!("integer at {} is out of range for the target type", path))
             } else {
                 Ok(())
-            }
-        }
-        KIND_INTLIT => {
-            let expected = desc.i64_at(node + 1);
-            let holds = match tag {
-                TAG_FLOAT32 | TAG_FLOAT64 => !cx.strict_int && tagged_as_f64(tag, payload) == expected as f64,
-                _ => is_numeric_tag(tag) && num_as_i128(tag, payload) == expected as i128,
-            };
-            if holds {
-                Ok(())
-            } else {
-                Err(format!("expected {} at {}", expected, path))
             }
         }
         KIND_FLOAT => {
@@ -287,9 +284,10 @@ unsafe fn validate(
             // which names the element.
             let scalars_fit = !arr.is_null() && (*arr).elem_tag == 0xFF && is_scalar(desc, elem_off) && {
                 let slots = std::slice::from_raw_parts((*arr).data, len as usize);
-                let exact = number_tag(desc, elem_off);
                 let leaf = unwrap_node(desc, elem_off);
-                let ints = (desc.u8_at(leaf) == KIND_INT)
+                let literal = desc.u8_at(leaf) == KIND_INT && desc.int_literal(leaf).is_some();
+                let exact = if literal { None } else { number_tag(desc, elem_off) };
+                let ints = (desc.u8_at(leaf) == KIND_INT && !literal)
                     .then(|| int_range(desc.u8_at(leaf + 1), desc.u8_at(leaf + 2) != 0));
                 let mut unused = String::new();
                 slots.iter().all(|slot| {
@@ -517,7 +515,7 @@ unsafe fn layout_proves(desc: &Desc, node: usize, named: *const u8, depth: u32) 
                 KIND_BOOL => nkind == NKIND_BOOL,
                 KIND_STRING => nkind == NKIND_STRING,
                 KIND_FLOAT => nkind == if desc.u8_at(off + 1) == 4 { NKIND_FLOAT32 } else { NKIND_FLOAT64 },
-                KIND_INT => {
+                KIND_INT if desc.int_literal(off).is_none() => {
                     let wanted = match (desc.u8_at(off + 1), desc.u8_at(off + 2) != 0) {
                         (1, true) => NKIND_INT8,
                         (2, true) => NKIND_INT16,
@@ -576,6 +574,7 @@ unsafe fn packed_fits(desc: &Desc, node: usize, tag: u8) -> Option<bool> {
         KIND_JSON => Some(true),
         KIND_BOOL => Some(tag == TAG_BOOL),
         KIND_FLOAT => Some(tag == if desc.u8_at(node + 1) == 4 { TAG_FLOAT32 } else { TAG_FLOAT64 }),
+        KIND_INT if desc.int_literal(node).is_some() => None,
         KIND_INT => Some(int_tag(desc.u8_at(node + 1), desc.u8_at(node + 2) != 0) == tag),
         KIND_UNION => {
             let n = desc.u32_at(node + 1) as usize;

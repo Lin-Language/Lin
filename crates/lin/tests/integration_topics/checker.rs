@@ -4457,3 +4457,64 @@ val v: AnyVal = 1
     let msg = run_expect_err(&format!("{prelude}type F = {{ \"f\": (Int32) => Int32 }}\nval f: F = v\n"));
     assert!(!msg.contains("fromJson"), "{msg}");
 }
+
+#[test]
+fn test_an_integer_literal_type_holds_from_json_is_and_match_to_its_value() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { readJson, writeFile } from "std/fs"
+type Top = -3
+type Either = 1 | -2
+type V = { "ver": 1 }
+type Neg = { "ver": -2 }
+type Vs = V[]
+type Es = Either[]
+val show = (s: String) =>
+  writeFile("@FILE@", s)
+  val y: AnyVal = readJson("@FILE@")
+  val is_ = [y is Top, y is Either, y is V, y is Neg, y is Vs, y is Es]
+  val matched = match y
+    is V => "V"
+    is Es => "Es"
+    else => "no"
+  val from = [!(Top.fromJson(y) is Error), !(Either.fromJson(y) is Error), !(V.fromJson(y) is Error), !(Neg.fromJson(y) is Error), !(Vs.fromJson(y) is Error), !(Es.fromJson(y) is Error)]
+  print("${toString(is_)} ${matched} ${toString(from)}")
+show("-3")
+show("2")
+show("-2")
+show("{\"ver\": 1}")
+show("{\"ver\": 2}")
+show("{\"ver\": -2}")
+show("{\"ver\": 1.0}")
+show("[{\"ver\": 1}]")
+show("[{\"ver\": 1}, {\"ver\": 2}]")
+show("[1, -2]")
+show("[1, 2]")
+show("[1.0]")
+show("-3.0")
+"#;
+    let row = |is_: [u8; 6], matched: &str, from: [u8; 6]| {
+        let list = |bits: [u8; 6]| format!("[{}]", bits.map(|b| (b == 1).to_string()).join(", "));
+        format!("{} {matched} {}", list(is_), list(from))
+    };
+    assert_eq!(
+        run(&src.replace("@FILE@", workspace_root().join("target/lin_literal_values.json").to_str().unwrap())),
+        [
+            row([1, 0, 0, 0, 0, 0], "no", [1, 0, 0, 0, 0, 0]),
+            row([0, 0, 0, 0, 0, 0], "no", [0, 0, 0, 0, 0, 0]),
+            row([0, 1, 0, 0, 0, 0], "no", [0, 1, 0, 0, 0, 0]),
+            row([0, 0, 1, 0, 0, 0], "V", [0, 0, 1, 0, 0, 0]),
+            row([0, 0, 0, 0, 0, 0], "no", [0, 0, 0, 0, 0, 0]),
+            row([0, 0, 0, 1, 0, 0], "no", [0, 0, 0, 1, 0, 0]),
+            // Inside a value, a float is not an integer literal.
+            row([0, 0, 0, 0, 0, 0], "no", [0, 0, 0, 0, 0, 0]),
+            row([0, 0, 0, 0, 1, 0], "no", [0, 0, 0, 0, 1, 0]),
+            row([0, 0, 0, 0, 0, 0], "no", [0, 0, 0, 0, 0, 0]),
+            row([0, 0, 0, 0, 0, 1], "Es", [0, 0, 0, 0, 0, 1]),
+            row([0, 0, 0, 0, 0, 0], "no", [0, 0, 0, 0, 0, 0]),
+            row([0, 0, 0, 0, 0, 0], "no", [0, 0, 0, 0, 0, 0]),
+            // On its own, it is compared by value.
+            row([1, 0, 0, 0, 0, 0], "no", [1, 0, 0, 0, 0, 0]),
+        ]
+    );
+}
