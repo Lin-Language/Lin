@@ -30,6 +30,7 @@ pub mod redundant_read;
 pub mod repr;
 pub mod sink_pure_val;
 pub mod json_source_fuse;
+pub mod sort_first;
 pub mod parse_range_fuse;
 pub mod substr_map_fuse;
 pub mod sum_unwind;

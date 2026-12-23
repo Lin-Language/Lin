@@ -411,6 +411,8 @@ mod var_narrowing;
 mod lost_writes;
 #[path = "integration_topics/decode.rs"]
 mod decode;
+#[path = "integration_topics/queries.rs"]
+mod queries;
 #[path = "integration_topics/narrowing.rs"]
 mod narrowing;
 

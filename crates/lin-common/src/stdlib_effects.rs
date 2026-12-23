@@ -73,7 +73,7 @@ const EFFECTS: &[Effect] = &[
 /// Functions that only read every argument they take.
 const READS: &[(&str, &[&str])] = &[
     ("std/archive", &["untar", "manifest", "files", "entries"]),
-    ("std/array", &["slice", "length", "indexOf", "reverse", "partition", "zip", "unique", "chunk", "compact", "sort", "sortBy", "lowerBound", "upperBound", "bisectLeft", "bisectRight", "binarySearch", "searchBy", "countInRange", "sum", "product", "min", "max", "minBy", "maxBy", "groupBy", "countBy", "findIndex", "findLast", "findLastIndex", "dedupBy"]),
+    ("std/array", &["slice", "length", "indexOf", "reverse", "partition", "zip", "unique", "chunk", "compact", "sort", "sortBy", "_sortByFirst", "lowerBound", "upperBound", "bisectLeft", "bisectRight", "binarySearch", "searchBy", "countInRange", "sum", "product", "min", "max", "minBy", "maxBy", "groupBy", "countBy", "findIndex", "findLast", "findLastIndex", "dedupBy"]),
     ("std/async", &["parallel", "race", "close"]),
     ("std/bytes", &["slice", "u16FromBe", "u32FromBe", "u64FromBe", "u16FromLe", "u32FromLe", "u64FromLe", "f32FromBe", "f64FromBe", "f32FromLe", "f64FromLe"]),
     ("std/compress", &["gunzip", "gzip", "inflate", "deflate"]),
