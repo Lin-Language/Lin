@@ -1067,12 +1067,16 @@ pub unsafe extern "C" fn lin_array_take(
     if !unshared(src, expected, slot) || (*src).elem_tag != elem_tag {
         return std::ptr::null_mut();
     }
-    // A tagged list keeps its stamped element type here, which the literal would not have.
-    let same_layout = (*src).elem_named_desc == named_desc
-        || (elem_tag != 0xFF
-            && !named_desc.is_null()
-            && !(*src).elem_named_desc.is_null()
-            && crate::sealed::lin_named_desc_same((*src).elem_named_desc, named_desc) != 0);
+    // Only a tagged list (its stamped element type, which a literal would not have) and a record list
+    // (its layout) give this field a meaning; a number list leaves it unset.
+    let same_layout = match elem_tag {
+        0xFF => (*src).elem_named_desc == named_desc,
+        SEALED_PTR_ARRAY_TAG => {
+            (*src).elem_named_desc == named_desc
+                || crate::sealed::lin_named_desc_same((*src).elem_named_desc, named_desc) != 0
+        }
+        _ => true,
+    };
     if !same_layout {
         return std::ptr::null_mut();
     }
@@ -1114,7 +1118,7 @@ pub unsafe extern "C-unwind" fn lin_array_concat_take(
     expected: u32,
     slot: *const *mut LinArray,
 ) -> *mut u8 {
-    if !unshared(a, expected, slot) || b.is_null() || a as *const LinArray == b || !(*a).elem_named_desc.is_null() {
+    if !unshared(a, expected, slot) || b.is_null() || a as *const LinArray == b || !crate::shape::list_shape(a).is_null() {
         return std::ptr::null_mut();
     }
     match (*a).elem_tag {
