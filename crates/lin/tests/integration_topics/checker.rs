@@ -4044,3 +4044,123 @@ later.for(x => print(x["a"]))
     let (ok, msg) = check_source(&format!("{ANYVAL_CALLBACK_PRELUDE}{body}"));
     assert!(ok, "{msg}");
 }
+
+const PROVEN_RECORD_PRELUDE: &str = r#"import { print } from "std/io"
+import { for, map } from "std/iter"
+import { push } from "std/array"
+import { readJson, writeFile } from "std/fs"
+type P = { "a": Int64 }
+type M = { String: Int64 }
+type U = P | Null
+type Box = { "p": P, "tags": String[] }
+val show = (p: P): Null => print(p["a"])
+val showm = (m: M): Null => print(m["a"])
+val showu = (u: U): Null => print("${u}")
+val showb = (b: Box): Null => print(b["p"]["a"])
+writeFile("PATH", "{\"p\":{\"a\":1},\"m\":{\"a\":3},\"b\":{\"p\":{\"a\":7},\"tags\":[]}}")
+val doc: AnyVal = readJson("PATH")
+val p: AnyVal = doc["p"]
+val m: AnyVal = doc["m"]
+val b: AnyVal = doc["b"]
+"#;
+
+fn proven_record_prelude(file: &str) -> String {
+    let json = workspace_root().join("target").join(file);
+    PROVEN_RECORD_PRELUDE.replace("PATH", &json.display().to_string())
+}
+
+#[test]
+fn test_anyval_tested_with_is_can_be_passed_as_a_record_or_map() {
+    let body = r#"if p is P then show(p)
+if !(p is P) then print("no") else show(p)
+if m is M then showm(m)
+if p is U then showu(p)
+if b is Box then showb(b)
+if p is P && m is M then
+  show(p)
+  showm(m)
+val early = (x: AnyVal): Null =>
+  if !(x is P) then return null
+  val typed: P = x
+  val wrapped: { "w": P } = { "w": x }
+  var held: P = { "a": 0 }
+  held = x
+  val acc: P[] = []
+  acc.push(x)
+  x.show()
+  print("${typed} ${wrapped} ${held} ${acc}")
+early(p)
+val ret = (x: AnyVal): P => if x is P then x else { "a": 0 }
+print(ret(p))
+val items: AnyVal[] = [p, m]
+items.for(x => if x is M then showm(x))
+print(items.map(x => if x is P then x else { "a": 9 }).map(q => q["a"]))
+var cur: AnyVal = p
+if cur is P then
+  val look = (): Null => show(cur)
+  look()
+  show(cur)
+"#;
+    let out = run_rc_strict(&format!("{}{body}", proven_record_prelude("proven_record.json")));
+    assert_eq!(out, [
+        "1", "1", "3", r#"{"a": 1}"#, "7", "1", "3", "1", r#"{"a": 1} {"w": {"a": 1}} {"a": 1} [{"a": 1}]"#,
+        r#"{"a": 1}"#, "1", "3", "[1, 3]", "1", "1",
+    ]);
+}
+
+#[test]
+fn test_an_is_test_on_a_record_has_the_same_lifetime_as_on_a_list() {
+    let prelude = proven_record_prelude("proven_record_refused.json");
+    for body in [
+        "show(p)\n",
+        "if m is M then show(m)\n",
+        "if !(p is P) then show(p)\n",
+        "if p is P then print(1) else show(p)\n",
+        "if p is P || m is M then show(p)\n",
+        "val f = (x: AnyVal): Null =>\n  if x is P then print(1)\n  show(x)\n",
+        "var v: AnyVal = p\nif v is P then\n  v = m\n  show(v)\n",
+        "var v: AnyVal = p\nif v is P then\n  val look = (): Null => show(v)\n  v = m\n  look()\n",
+    ] {
+        let (ok, msg) = check_source(&format!("{prelude}{body}"));
+        assert!(!ok && msg.contains("AnyVal"), "accepted or wrong error: {body}: {msg}");
+    }
+}
+
+// The value an `if ... is` test proves is read exactly as a `match ... is` arm reads it: shared,
+// copied for a map, or faulting on a write to a copy of parsed data.
+#[test]
+fn test_value_proven_by_if_is_behaves_as_a_match_arm() {
+    let pre = r#"import { print } from "std/io"
+import { push } from "std/array"
+import { readJson, writeFile } from "std/fs"
+type P = { "a": Int64 }
+type M = { String: Int64 }
+type Ps = P[]
+val fp = (p: P): Null => p["a"] = 55
+val fm = (m: M): Null => m["new"] = 9
+val fps = (ps: Ps): Null =>
+  ps[0]["a"] = 100
+  push(ps, { "a": 2 })
+writeFile("PATH", "{\"v\":{\"a\":3}}")
+"#;
+    let json = workspace_root().join("target").join("proven_same_as_match.json");
+    let pre = pre.replace("PATH", &json.display().to_string());
+    let parsed = format!("val doc: AnyVal = readJson(\"{}\")\nval x: AnyVal = doc[\"v\"]\n", json.display());
+    for (ty, f, source, want) in [
+        ("P", "fp", "val typed: P = { \"a\": 3 }\nval x: AnyVal = typed\n", Ok(r#"{"a": 55}"#)),
+        ("M", "fm", "val typed: M = { \"a\": 3 }\nval x: AnyVal = typed\n", Ok(r#"{"a": 3, "new": 9}"#)),
+        ("Ps", "fps", "val typed: Ps = [{ \"a\": 4 }]\nval x: AnyVal = typed\n", Ok(r#"[{"a": 100}, {"a": 2}]"#)),
+        ("M", "fm", parsed.as_str(), Err("cannot write to a copy of parsed data")),
+    ] {
+        for test in [
+            format!("if x is {ty} then {f}(x)\n"),
+            format!("match x\n  is {ty} => {f}(x)\n  else => print(\"no\")\n"),
+        ] {
+            let src = format!("{pre}{source}{test}print(x)\n");
+            match want {
+                Ok(line) => assert_eq!(run(&src), [line], "{src}"),
+                Err(fault) => assert!(run_expect_err(&src).contains(fault), "{src}"),
+            }
+        }
+    }
+}

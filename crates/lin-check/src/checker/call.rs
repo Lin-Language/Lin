@@ -759,7 +759,48 @@ impl Checker {
         }
     }
 
+    /// Type a call; where it fails and an argument is an `AnyVal` variable an `is` test has proven,
+    /// type it again with that variable narrowed, as a `match ... is` arm would hold it.
     pub(crate) fn infer_call(
+        &mut self,
+        func: &Expr,
+        args: &[Expr],
+        partial: bool,
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let proven: Vec<(String, Type, usize, bool, Type)> = args
+            .iter()
+            .filter_map(|arg| {
+                let Expr::Ident(name, _) = arg else { return None };
+                let info = self.env.lookup(name)?;
+                let proof = info.proven.last().filter(|_| info.ty.is_any_val())?;
+                let declared = info.declared_ty.clone().unwrap_or_else(|| info.ty.clone());
+                Some((name.clone(), proof.clone(), info.slot, info.mutable, declared))
+            })
+            .collect();
+        if proven.is_empty() {
+            return self.infer_call_as_typed(func, args, partial, span);
+        }
+        let snapshot = self.checker_state_snapshot();
+        let expected_result = self.expected_call_result.clone();
+        let first = self.infer_call_as_typed(func, args, partial, span);
+        let Err(error) = first else { return first };
+        self.restore_checker_state(snapshot);
+        let snapshot = self.checker_state_snapshot();
+        self.env.push_scope();
+        for (name, proof, slot, mutable, declared) in proven {
+            self.env.define_narrowed(name, proof, slot, mutable, declared);
+        }
+        self.expected_call_result = expected_result;
+        let narrowed = self.infer_call_as_typed(func, args, partial, span);
+        self.env.pop_scope();
+        narrowed.or_else(|_| {
+            self.restore_checker_state(snapshot);
+            Err(error)
+        })
+    }
+
+    fn infer_call_as_typed(
         &mut self,
         func: &Expr,
         args: &[Expr],
@@ -1828,8 +1869,8 @@ impl Checker {
                     {
                         continue;
                     }
-                    if self.proven_as(&args[i], param_ty) {
-                        proven_args.push((i, param_ty.clone()));
+                    if let Some(proven) = self.proven_as(&args[i], param_ty) {
+                        proven_args.push((i, proven, param_ty.clone()));
                         continue;
                     }
                     // `push`/`set` only write through their list, so an `AnyVal` holding one needs no
@@ -1876,8 +1917,8 @@ impl Checker {
                     }
                 }
 
-                for (i, param_ty) in proven_args {
-                    typed_args[i] = Self::coerce_proven(typed_args[i].clone(), &param_ty);
+                for (i, proven, param_ty) in proven_args {
+                    typed_args[i] = self.check_proven(&args[i], proven, &param_ty)?;
                 }
 
                 for (i, param_ty) in narrow_literals {
