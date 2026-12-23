@@ -3148,3 +3148,8 @@ fn test_fmt_keeps_an_else_block_that_starts_with_an_if() {
 "#;
     assert_eq!(fmt(chain), chain);
 }
+
+#[test]
+fn test_deliberate_failure_for_shard_demo() {
+    panic!("deliberate failure");
+}
