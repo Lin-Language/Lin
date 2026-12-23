@@ -3201,3 +3201,54 @@ print(fib(20))
     let fib = ir_function(&ir, "fib");
     assert!(fib.contains("@__lin_fn_") && !fib.contains("call i32 @fib("), "{fib}");
 }
+
+/// A self-recursive function with a small constant `range` loop is copied by the recursion unroller and
+/// has its loop unrolled; the two together must not multiply the code.
+#[test]
+fn test_recursion_and_range_loop_unrolling_stay_bounded() {
+    let source = r#"
+import { print } from "std/io"
+import { range, reduce } from "std/iter"
+
+val walk = (n: Int32): Int32 =>
+  if n <= 0 then
+    return 0
+  val row = range(0, 4).reduce(0, (acc, i) => acc + i * n)
+  return row + walk(n - 1) + walk(n - 2)
+
+print(walk(20))
+"#;
+    assert_eq!(run(source), vec!["278070"]);
+    let ir = build_ir(source);
+    assert!(ir_function(&ir, "walk").contains("@__lin_fn_"), "walk is not unrolled");
+    let mut function = "";
+    let mut loops = 0;
+    for line in ir.lines() {
+        if line.starts_with("define ") {
+            function = line;
+        } else if line.starts_with("reduce_header") && !function.contains("@std_") {
+            loops += 1;
+        }
+    }
+    assert_eq!(loops, 3, "the loop of walk and of its two copies");
+
+    let binary_len = |unroll: bool| {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let ws = workspace_root();
+        let src_path = ws.join(format!("target/lin_test_size_{id}.lin"));
+        let bin_path = ws.join(format!("target/lin_test_size_{id}"));
+        fs::write(&src_path, source).unwrap();
+        let mut build = lin_cmd();
+        build.args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()]).current_dir(&ws);
+        if !unroll {
+            build.env("LIN_NO_SELF_UNROLL", "1");
+        }
+        assert!(build.output().expect("failed to invoke lin binary").status.success());
+        let len = fs::metadata(&bin_path).unwrap().len();
+        let _ = fs::remove_file(&src_path);
+        let _ = fs::remove_file(&bin_path);
+        len
+    };
+    let (with, without) = (binary_len(true), binary_len(false));
+    assert!(with < without + 64 * 1024, "unrolled {with} bytes, not unrolled {without}");
+}
