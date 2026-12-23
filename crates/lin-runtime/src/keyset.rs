@@ -1,8 +1,7 @@
 //! The set behind `unique`: values are hashed and compared where they are.
 //!
-//! Two values are the same when they have the same kind and the same content. Numbers of different
-//! types differ (`Float32` and `Float64` are one kind), a record equals the map with its entries,
-//! and NaN matches NaN.
+//! Two values are the same when `==` says so (`lin_tagged_eq`): numbers by value whatever their
+//! type, lists element by element, records and maps by their entries. NaN equals nothing.
 
 use crate::array::{array_elem_as_tagged, lin_array_get_tagged, LinArray, SEALED_ARRAY_TAG, SEALED_PTR_ARRAY_TAG};
 use crate::map::LinMap;
@@ -15,6 +14,8 @@ pub(crate) struct KeySet {
     /// Index into `entries` plus one, zero for a free slot. The length is a power of two.
     table: Vec<u32>,
     entries: Vec<(u64, TaggedVal)>,
+    /// Each NaN equals nothing, so each is given a hash of its own.
+    nans: u64,
 }
 
 impl KeySet {
@@ -23,12 +24,12 @@ impl KeySet {
         if self.entries.len() * 2 >= self.table.len() {
             self.grow();
         }
-        let hash = key_hash(&value);
+        let hash = key_hash(&value, &mut self.nans);
         let mask = self.table.len() - 1;
         let mut slot = (hash >> 32) as usize & mask;
         while self.table[slot] != 0 {
             let (other_hash, other) = &self.entries[self.table[slot] as usize - 1];
-            if *other_hash == hash && key_eq(other, &value) {
+            if *other_hash == hash && equals(other, &value) {
                 return false;
             }
             slot = (slot + 1) & mask;
@@ -51,112 +52,49 @@ impl KeySet {
     }
 }
 
-#[derive(PartialEq, Clone, Copy)]
-enum Kind {
-    Null,
-    Bool,
-    Int32,
-    Int64,
-    UInt64,
-    Float,
-    Str,
-    List,
-    Object,
-    Other(u8),
-}
-
-fn kind(tag: u8) -> Kind {
-    match tag {
-        TAG_NULL => Kind::Null,
-        TAG_BOOL => Kind::Bool,
-        TAG_INT32 => Kind::Int32,
-        TAG_INT64 => Kind::Int64,
-        TAG_UINT64 => Kind::UInt64,
-        TAG_FLOAT32 | TAG_FLOAT64 => Kind::Float,
-        TAG_STR => Kind::Str,
-        TAG_ARRAY => Kind::List,
-        TAG_MAP | TAG_RECORD | TAG_SUMNODE => Kind::Object,
-        other => Kind::Other(other),
-    }
-}
-
-/// The bits two floats share exactly when they are the same key.
-fn float_bits(value: &TaggedVal) -> u64 {
-    let float = if value.tag == TAG_FLOAT32 {
-        f32::from_bits(value.payload as u32) as f64
-    } else {
-        f64::from_bits(value.payload)
-    };
-    if float.is_nan() { f64::NAN.to_bits() } else { float.to_bits() }
+unsafe fn equals(a: &TaggedVal, b: &TaggedVal) -> bool {
+    lin_tagged_eq(a as *const TaggedVal as *const u8, b as *const TaggedVal as *const u8) != 0
 }
 
 fn mix(a: u64, b: u64) -> u64 {
     (a.rotate_left(23) ^ b).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-unsafe fn str_bytes<'a>(string: *const LinString) -> &'a [u8] {
-    if string.is_null() { &[] } else { (*string).as_str().as_bytes() }
-}
-
-unsafe fn key_hash(value: &TaggedVal) -> u64 {
+/// A hash under which values `==` calls equal agree.
+unsafe fn key_hash(value: &TaggedVal, nans: &mut u64) -> u64 {
     let payload = value.payload;
-    match kind(value.tag) {
-        Kind::Null => mix(1, 0),
-        Kind::Bool => mix(2, (payload != 0) as u64),
-        Kind::Int32 => mix(3, payload as u32 as u64),
-        Kind::Int64 => mix(4, payload),
-        Kind::UInt64 => mix(5, payload),
-        Kind::Float => mix(6, float_bits(value)),
-        Kind::Str => {
+    match value.tag {
+        TAG_NULL => mix(1, 0),
+        TAG_BOOL => mix(2, payload),
+        // Numbers of different types compare as `f64`; adding zero turns -0.0 into 0.0.
+        TAG_INT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64 => {
+            let number = tagged_as_f64(value.tag, payload) + 0.0;
+            if number.is_nan() {
+                *nans += 1;
+                mix(4, *nans)
+            } else {
+                mix(3, number.to_bits())
+            }
+        }
+        TAG_STR => {
             let string = payload as *const LinString;
             let word = if string.is_null() { 0 } else { LinString::get_or_init_hash(string) };
-            mix(7, word)
+            mix(5, word)
         }
-        Kind::List => {
+        TAG_ARRAY => {
             let list = payload as *const LinArray;
             let len = if list.is_null() { 0 } else { (*list).len as usize };
-            (0..len).fold(mix(8, len as u64), |hash, i| mix(hash, key_hash(&Element::of(list, i).value)))
+            (0..len).fold(mix(6, len as u64), |hash, i| mix(hash, key_hash(&Element::of(list, i).value, nans)))
         }
-        Kind::Object => {
+        TAG_MAP | TAG_RECORD | TAG_SUMNODE => {
             let object = Object::of(value);
             // A sum, so that the order of the entries does not show.
             let entries = object.entries.iter().fold(0u64, |sum, (name, value)| {
-                sum.wrapping_add(mix(string_hash_word(name), key_hash(value)))
+                sum.wrapping_add(mix(string_hash_word(name), key_hash(value, nans)))
             });
-            mix(9, entries)
+            mix(7, entries)
         }
-        Kind::Other(tag) => mix(10 + tag as u64, payload),
-    }
-}
-
-unsafe fn key_eq(a: &TaggedVal, b: &TaggedVal) -> bool {
-    if kind(a.tag) != kind(b.tag) {
-        return false;
-    }
-    match kind(a.tag) {
-        Kind::Null => true,
-        Kind::Bool => (a.payload != 0) == (b.payload != 0),
-        Kind::Int32 => a.payload as u32 == b.payload as u32,
-        Kind::Int64 | Kind::UInt64 | Kind::Other(_) => a.payload == b.payload,
-        Kind::Float => float_bits(a) == float_bits(b),
-        Kind::Str => {
-            a.payload == b.payload || str_bytes(a.payload as *const LinString) == str_bytes(b.payload as *const LinString)
-        }
-        Kind::List => {
-            if a.payload == b.payload {
-                return true;
-            }
-            let (a, b) = (a.payload as *const LinArray, b.payload as *const LinArray);
-            let len = |list: *const LinArray| if list.is_null() { 0 } else { (*list).len as usize };
-            len(a) == len(b) && (0..len(a)).all(|i| key_eq(&Element::of(a, i).value, &Element::of(b, i).value))
-        }
-        Kind::Object => {
-            let (mut a, mut b) = (Object::of(a), Object::of(b));
-            a.entries.sort_by(|x, y| x.0.cmp(&y.0));
-            b.entries.sort_by(|x, y| x.0.cmp(&y.0));
-            a.entries.len() == b.entries.len()
-                && a.entries.iter().zip(&b.entries).all(|(x, y)| x.0 == y.0 && key_eq(&x.1, &y.1))
-        }
+        tag => mix(8 + tag as u64, payload),
     }
 }
 
@@ -184,6 +122,10 @@ impl Drop for Element {
             unsafe { lin_tagged_release(self.boxed) };
         }
     }
+}
+
+unsafe fn str_bytes<'a>(string: *const LinString) -> &'a [u8] {
+    if string.is_null() { &[] } else { (*string).as_str().as_bytes() }
 }
 
 /// The entries of a record, map or sum node, whichever holds them.

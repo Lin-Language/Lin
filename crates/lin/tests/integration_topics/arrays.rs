@@ -9621,8 +9621,8 @@ range(0, 50).for(k =>
 "#;
     let expected = [
         r#"[["a,s:b"], ["a", "b"], []]"#,
-        r#"[1, 1.0, "1", true, null]"#,
-        "[1.5, 2.0, -0.0, 0.0]",
+        r#"[1, "1", true, null]"#,
+        "[1.5, 2.0, -0.0]",
         "[true, false]",
         "2",
         "4",
@@ -9632,6 +9632,48 @@ range(0, 50).for(k =>
     let output = run_rc_strict(program);
     assert_eq!(output.len(), expected.len() * 50);
     assert_eq!(output[..expected.len()], expected);
+    run_asan_case(program, true, true);
+}
+
+/// `unique` keeps an element exactly when no earlier kept one is `==` to it.
+#[test]
+fn test_unique_agrees_with_equality() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { unique, length, push } from "std/array"
+import { some, for } from "std/iter"
+type P = { "w": Float64, "name": String }
+val nan = 0.0 / 0.0
+val byEquality = <T>(xs: T[]): T[] =>
+  val kept: T[] = []
+  xs.for(x => if kept.some(y => y == x) then null else push(kept, x))
+  return kept
+val check = <T>(label: String, xs: T[]) =>
+  print("${label} ${toString(xs.unique())} ${toString(xs.unique()) == toString(byEquality(xs))}")
+val floats: Float64[] = [nan, 0.0, -0.0, nan, 2.5, 2.5]
+check("floats", floats)
+val numbers: (Int32 | Float64)[] = [1, 1.0, 2.0, 2, nan, nan]
+check("numbers", numbers)
+val records: P[] = [
+  { "w": nan, "name": "a" }, { "w": nan, "name": "a" },
+  { "w": 0.0, "name": "b" }, { "w": -0.0, "name": "b" }, { "w": 0.0, "name": "c" }
+]
+check("records", records)
+val unions: (P | String | Null)[] = [{ "w": 1.0, "name": "a" }, "a", null, { "w": 1.0, "name": "a" }, null]
+check("unions", unions)
+val lists: Float64[][] = [[1.0], [1.0], [nan], [nan], [0.0], [-0.0], []]
+check("lists", lists)
+val any: AnyVal[] = [
+  [1], [1.0], { "a": 1, "b": [2] }, { "b": [2.0], "a": 1.0 }, { "a": nan }, { "a": nan },
+  2i64, 2, 2u8, 2.0f32, 9007199254740993i64, 9007199254740992i64, "2", true, 1
+]
+check("any", any)
+"#;
+    let output = run_rc_strict(program);
+    assert_eq!(output.len(), 6);
+    for line in &output {
+        assert!(line.ends_with(" true"), "{line}");
+    }
     run_asan_case(program, true, true);
 }
 
