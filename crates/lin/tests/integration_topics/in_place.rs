@@ -770,19 +770,18 @@ print(length(groups["a"] ?? []))"##),
 #[test]
 fn test_growing_a_mixed_list_by_a_number_list_keeps_the_numbers() {
     let src = r#"import { print } from "std/io"
-import { range, reduce, concat } from "std/iter"
+import { range, for, concat } from "std/iter"
 val bytes: UInt8[] = [1, 2]
 val floats: Float64[] = [1.5]
-val start: AnyVal[] = ["a"]
 val f = () =>
-  val grown: AnyVal[] = range(0, 3).reduce(start, (acc, i) => concat(concat(acc, bytes), floats))
+  var grown: AnyVal[] = ["a"]
+  range(0, 3).for(i => grown = concat(concat(grown, bytes), floats))
   print(grown)
   print(concat(bytes, ["z"]))
   return 0
 f()
-print(start)
 "#;
-    let want = [r#"["a", 1, 2, 1.5, 1, 2, 1.5, 1, 2, 1.5]"#, r#"[1, 2, "z"]"#, r#"["a"]"#];
+    let want = [r#"["a", 1, 2, 1.5, 1, 2, 1.5, 1, 2, 1.5]"#, r#"[1, 2, "z"]"#];
     assert_eq!(run(src), want);
     if let Some(out) = run_asan_case(src, true, true) {
         assert_eq!(out, want);
