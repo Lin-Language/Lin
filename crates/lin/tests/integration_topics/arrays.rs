@@ -7017,7 +7017,7 @@ fn test_combinators_read_tagged_rows_under_record_and_number_types() {
     let json_path = workspace_root().join("target/tagged_rows_combinators.json");
     let src = r#"import { print } from "std/io"
 import { writeFile, readJson } from "std/fs"
-import { find, take, drop, filter, dedup, pairwise, sliding, intersperse, takeWhile } from "std/iter"
+import { for, find, take, drop, filter, dedup, pairwise, sliding, intersperse, takeWhile } from "std/iter"
 import { zip } from "std/array"
 type R = { "a": Int32 }
 val records = (xs: R[]): Null =>
