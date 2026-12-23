@@ -3089,3 +3089,5 @@ mod int_tagged_literals;
 mod sum_child_lists;
 #[path = "integration_topics/spread_sum_append.rs"]
 mod spread_sum_append;
+#[path = "integration_topics/sum_pattern_reads.rs"]
+mod sum_pattern_reads;
