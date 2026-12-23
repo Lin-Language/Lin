@@ -2869,6 +2869,14 @@ impl<'ctx> Codegen<'ctx> {
                                         else { call.try_as_basic_value().unwrap_basic() }
                                     }
                                 }
+                                CallTarget::Named(name)
+                                    if (name == "lin_string_starts_with" || name == "lin_string_ends_with")
+                                        && arg_vals.len() == 2
+                                        && arg_vals.iter().all(|v| v.is_pointer_value()) =>
+                                {
+                                    let at_end = name == "lin_string_ends_with";
+                                    self.emit_string_affix_test(arg_vals[0].into_pointer_value(), arg_vals[1].into_pointer_value(), at_end).into()
+                                }
                                 CallTarget::Named(name) if name == "lin_string_byte_at" && arg_vals.len() == 2 => {
                                     // INLINE the O(1) byte accessor (mirrors flat_array_get, PERFORMANCE.md § Combinator inlining and fusion):
                                     // lin_string_byte_at is a hot per-byte call in Lin-side string
