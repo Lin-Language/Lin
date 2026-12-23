@@ -333,7 +333,7 @@ impl Checker {
         // can build the (possibly recursive) schema descriptor without a type environment.
         let mut named_defs: Vec<(String, Type)> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        self.collect_named_defs(&target, &mut seen, &mut named_defs);
+        collect_named_defs(&self.env, &target, &mut seen, &mut named_defs);
 
         let result_type = Type::flatten_union(vec![target.clone(), error_type()]);
         Some(Ok(TypedExpr::FromJson {
@@ -344,54 +344,6 @@ impl Checker {
             named_defs,
             span,
         }))
-    }
-
-    /// Walk `ty` collecting, for each `Type::Named(n)` reachable, the resolved body of `n` (from
-    /// the type environment) into `out` (deduplicated). Recurses into each collected body so
-    /// mutually-recursive named types are all captured. Recursion is bounded by `seen`.
-    pub(crate) fn collect_named_defs(
-        &self,
-        ty: &Type,
-        seen: &mut std::collections::HashSet<String>,
-        out: &mut Vec<(String, Type)>,
-    ) {
-        match ty {
-            Type::Named(n) => {
-                if seen.insert(n.clone()) {
-                    if let Some(decl) = self.env.lookup_type(n) {
-                        if decl.params.is_empty() {
-                            let body = decl.body.clone();
-                            out.push((n.clone(), body.clone()));
-                            self.collect_named_defs(&body, seen, out);
-                        }
-                    }
-                }
-            }
-            Type::Array(inner) | Type::Iterator(inner) | Type::Stream(inner) | Type::Shared(inner) => self.collect_named_defs(inner, seen, out),
-            Type::Map { value, .. } => self.collect_named_defs(value, seen, out),
-            Type::FixedArray(elems) => {
-                for e in elems {
-                    self.collect_named_defs(e, seen, out);
-                }
-            }
-            Type::Union(vs) => {
-                for v in vs {
-                    self.collect_named_defs(v, seen, out);
-                }
-            }
-            Type::Object { fields, .. } => {
-                for v in fields.values() {
-                    self.collect_named_defs(v, seen, out);
-                }
-            }
-            Type::Function { params, ret, .. } => {
-                for p in params {
-                    self.collect_named_defs(p, seen, out);
-                }
-                self.collect_named_defs(ret, seen, out);
-            }
-            _ => {}
-        }
     }
 
     /// Receiver-dependent return typing for the std/iter combinators (unification Stage 2).
@@ -3245,5 +3197,53 @@ fn flatten_nested_promise(ty: Type) -> Type {
             other => Type::Promise(Box::new(other)),
         },
         other => other,
+    }
+}
+
+/// Walk `ty` collecting, for each `Type::Named(n)` reachable, the resolved body of `n` (from
+/// the type environment) into `out` (deduplicated). Recurses into each collected body so
+/// mutually-recursive named types are all captured. Recursion is bounded by `seen`.
+pub(crate) fn collect_named_defs(
+    env: &crate::env::TypeEnv,
+    ty: &Type,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<(String, Type)>,
+) {
+    match ty {
+        Type::Named(n) => {
+            if seen.insert(n.clone()) {
+                if let Some(decl) = env.lookup_type(n) {
+                    if decl.params.is_empty() {
+                        let body = decl.body.clone();
+                        out.push((n.clone(), body.clone()));
+                        collect_named_defs(env, &body, seen, out);
+                    }
+                }
+            }
+        }
+        Type::Array(inner) | Type::Iterator(inner) | Type::Stream(inner) | Type::Shared(inner) => collect_named_defs(env, inner, seen, out),
+        Type::Map { value, .. } => collect_named_defs(env, value, seen, out),
+        Type::FixedArray(elems) => {
+            for e in elems {
+                collect_named_defs(env, e, seen, out);
+            }
+        }
+        Type::Union(vs) => {
+            for v in vs {
+                collect_named_defs(env, v, seen, out);
+            }
+        }
+        Type::Object { fields, .. } => {
+            for v in fields.values() {
+                collect_named_defs(env, v, seen, out);
+            }
+        }
+        Type::Function { params, ret, .. } => {
+            for p in params {
+                collect_named_defs(env, p, seen, out);
+            }
+            collect_named_defs(env, ret, seen, out);
+        }
+        _ => {}
     }
 }
