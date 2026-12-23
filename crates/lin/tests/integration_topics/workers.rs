@@ -970,7 +970,7 @@ fn test_worker_stream_val_capture_is_shared_not_moved_out_of_the_parent() {
     // A `val` stream the handler captures is SHARED with a retain (as a message is), never moved out
     // of the parent: two workers built from one handler, and the parent using the handler after
     // `close`, each hold their own reference (the old move double-freed the stream).
-    let path = workspace_root().join("target/lin_worker_cap_stream.txt");
+    let path = scratch("lin_worker_cap_stream.txt");
     fs::write(&path, "a\nb\n").unwrap();
     let src = format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"
@@ -1006,7 +1006,7 @@ run()
 fn test_worker_capturing_a_closure_over_a_stream_fails_creation() {
     // A captured FUNCTION value whose own env holds a stream cannot be copied to another thread
     // (nested closures never move or alias): `worker(...)` fails clearly instead of sharing it.
-    let path = workspace_root().join("target/lin_worker_cap_stream2.txt");
+    let path = scratch("lin_worker_cap_stream2.txt");
     fs::write(&path, "a\n").unwrap();
     let src = format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"
@@ -1244,7 +1244,7 @@ print(toString(lastLen))
 fn test_worker_stream_message_and_reply_do_not_free_senders_stream() {
     // Regression (use-after-free, caught by ASan): releasing the transferred message copy / the reply
     // freed the caller's Stream because the transfer passed TAG_STREAM through without a retain.
-    let path = workspace_root().join("target/lin_worker_stream_input.txt");
+    let path = scratch("lin_worker_stream_input.txt");
     fs::write(&path, "hello").unwrap();
     let output = run(&format!(r#"import {{ print }} from "std/io"
 import {{ worker, request, message, close }} from "std/async"
@@ -1361,7 +1361,7 @@ fn test_worker_composed_stream_request_is_an_error_and_plain_stream_still_works(
     // A stream composed with a closure (`map`) would run that closure's env on two threads: `request`
     // returns an Error value (nothing is retained or leaked, the caller's stream stays usable). A
     // plain file stream, and a closure-free adapter over it (`lines`), are shared.
-    let path = workspace_root().join("target/lin_worker_composed_stream.txt");
+    let path = scratch("lin_worker_composed_stream.txt");
     fs::write(&path, "ab").unwrap();
     let output = run(&format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"
@@ -1387,7 +1387,7 @@ print(readText(ls))
 #[test]
 fn test_worker_message_of_composed_stream_faults_clearly() {
     // `message` has no result to carry an Error, so it faults (cleanly, nothing queued).
-    let path = workspace_root().join("target/lin_worker_composed_stream_msg.txt");
+    let path = scratch("lin_worker_composed_stream_msg.txt");
     fs::write(&path, "ab").unwrap();
     let err = run_expect_err(&format!(r#"import {{ worker, message, close }} from "std/async"
 import {{ readStream }} from "std/stream"
