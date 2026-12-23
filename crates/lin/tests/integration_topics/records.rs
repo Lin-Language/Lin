@@ -9628,35 +9628,452 @@ run(m, "a", "a", w)
     }
 }
 
+// A `fromJson` result is in the target type's storage at every level, so a write through any name for
+// it reaches the value itself, and none reaches the value it was decoded from (#1089).
+#[test]
+fn test_writes_to_a_from_json_result_are_kept() {
+    let src = r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { length, push } from "std/array"
+import { toJson, fromJson } from "std/json"
+import { parseBody } from "std/http"
+
+type Row = { "id": Int32, "name": String }
+type Rows = Row[]
+type Doc = { "rows": Row[], "one": Row, "n": Int32[], "f": Float64[], "s": String[], "note": String | Null }
+type Groups = { String: Row[] }
+type ById = { Int32: Row }
+type Pair = [Row, Int32[]]
+type Tree = { "v": Int32, "kids": Tree[] }
+type Circle = { "kind": "circle", "r": Int32 }
+type Square = { "kind": "square", "side": Int32 }
+type Shape = Circle | Square
+type Shapes = Shape[]
+type Opt = { "rows": Row[] | Null, "lists": Int32[][] }
+type Mixed = { "a": Row[] | String }
+type RowList = Row[]
+
+val parse = (s: String) => parseBody({ "body": s })
+val add = (xs: Row[], id: Int32) => push(xs, { "id": id, "name": "added" })
+
+val rowsIn = parse("[{\"id\":1,\"name\":\"a\",\"extra\":true}]")
+val before = toJson(rowsIn)
+val a = Row[].fromJson(rowsIn)
+if a is Error then print(a)
+else
+  val alias = a
+  val get = () => a[0]["id"]
+  a[0]["id"] = 5
+  push(alias, { "id": 2, "name": "b" })
+  add(a, 3)
+  print("${get()} ${length(a)} ${toJson(alias)}")
+print(before == toJson(rowsIn))
+
+val docText = "{\"rows\":[{\"id\":1,\"name\":\"a\"}],\"one\":{\"id\":2,\"name\":\"b\"},\"n\":[1,2],\"f\":[1,2.5],\"s\":[\"x\"]}"
+val docIn = parse(docText)
+val docBefore = toJson(docIn)
+val d = Doc.fromJson(docIn)
+if d is Error then print(d)
+else
+  d["rows"][0]["id"] = 10
+  add(d["rows"], 11)
+  d["one"]["name"] = "changed"
+  push(d["n"], 3)
+  d["f"][0] = 9.5
+  push(d["s"], "y")
+  d["note"] = "hello"
+  print(toJson(d))
+print(docBefore == toJson(docIn))
+
+val g = Groups.fromJson(parse("{\"a\":[{\"id\":1,\"name\":\"a\"}]}"))
+if g is Error then print(g)
+else
+  val first = g["a"]
+  if first != null then
+    first[0]["id"] = 7
+  g["b"] = [{ "id": 8, "name": "new" }]
+  val xs = g["a"]
+  if xs != null then
+    add(xs, 9)
+  print(toJson(g))
+
+val m = ById.fromJson(parse("{\"4\":{\"id\":1,\"name\":\"a\"}}"))
+if m is Error then print(m)
+else
+  val r = m[4]
+  if r != null then
+    r["id"] = 44
+  print(toJson(m))
+
+val p = Pair.fromJson(parse("[{\"id\":1,\"name\":\"a\"},[1,2]]"))
+if p is Error then print(p)
+else
+  p[0]["id"] = 12
+  push(p[1], 3)
+  print(toJson(p))
+
+val t = Tree.fromJson(parse("{\"v\":1,\"kids\":[{\"v\":2,\"kids\":[{\"v\":3,\"kids\":[]}]}]}"))
+if t is Error then print(t)
+else
+  t["kids"][0]["kids"][0]["v"] = 33
+  push(t["kids"], { "v": 4, "kids": [] })
+  print(toJson(t))
+
+val area = (s: Shape): Int32 =>
+  return match s
+    is Circle => s["r"] * 3
+    else => 0
+val ss = Shapes.fromJson(parse("[{\"kind\":\"circle\",\"r\":2},{\"kind\":\"square\",\"side\":3}]"))
+if ss is Error then print(ss)
+else
+  push(ss, { "kind": "circle", "r": 10 })
+  var total = 0
+  ss.for(s => total = total + area(s))
+  print("${total} ${toJson(ss)}")
+
+val o = Opt.fromJson(parse("{\"rows\":[{\"id\":1,\"name\":\"a\"}],\"lists\":[[1],[2]]}"))
+if o is Error then print(o)
+else
+  val rs = o["rows"]
+  if rs != null then
+    add(rs, 2)
+  push(o["lists"][0], 5)
+  print(toJson(o))
+val o2 = Opt.fromJson(parse("{\"lists\":[]}"))
+print(toJson(o2))
+
+val x = Mixed.fromJson(parse("{\"a\":[{\"id\":1,\"name\":\"a\"}]}"))
+if x is Error then print(x)
+else
+  val inner = x["a"]
+  if inner is RowList then
+    inner[0]["id"] = 2
+  print(toJson(x))
+
+val again = Row[].fromJson(a)
+if again is Error then print(again)
+else
+  again[0]["id"] = 100
+  print(toJson(again))
+  print(toJson(a))
+
+val bad = Row[].fromJson(parse("[{\"id\":\"x\"}]"))
+print(toJson(bad))
+"##;
+    let want = vec![
+        r##"5 3 [{"id":5,"name":"a"},{"id":2,"name":"b"},{"id":3,"name":"added"}]"##,
+        r##"true"##,
+        r##"{"rows":[{"id":10,"name":"a"},{"id":11,"name":"added"}],"one":{"id":2,"name":"changed"},"n":[1,2,3],"f":[9.5,2.5],"s":["x","y"],"note":"hello"}"##,
+        r##"true"##,
+        r##"{"a":[{"id":7,"name":"a"},{"id":9,"name":"added"}],"b":[{"id":8,"name":"new"}]}"##,
+        r##"{"4":{"id":44,"name":"a"}}"##,
+        r##"[{"id":12,"name":"a"},[1,2,3]]"##,
+        r##"{"v":1,"kids":[{"v":2,"kids":[{"v":33,"kids":[]}]},{"v":4,"kids":[]}]}"##,
+        r##"36 [{"kind":"circle","r":2},{"kind":"square","side":3},{"kind":"circle","r":10}]"##,
+        r##"{"rows":[{"id":1,"name":"a"},{"id":2,"name":"added"}],"lists":[[1,5],[2]]}"##,
+        r##"{"rows":null,"lists":[]}"##,
+        r##"{"a":[{"id":2,"name":"a"}]}"##,
+        r##"[{"id":100,"name":"a"},{"id":2,"name":"b"},{"id":3,"name":"added"}]"##,
+        r##"[{"id":5,"name":"a"},{"id":2,"name":"b"},{"id":3,"name":"added"}]"##,
+        r##"{"type":"error","message":"expected an integer at $[0].id","path":"$[0].id"}"##,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// The same for recursive records, whose definitions name themselves (#1089).
+#[test]
+fn test_writes_to_a_decoded_recursive_record_are_kept() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { toJson, fromJson } from "std/json"
+import { parseBody } from "std/http"
+type Tree = { "v": Int32, "kids": Tree[] }
+val n: Tree = { "v": 1, "kids": [{ "v": 2, "kids": [{ "v": 3, "kids": [] }] }] }
+n["kids"][0]["kids"][0]["v"] = 33
+print(toJson(n))
+val t = Tree.fromJson(parseBody({ "body": "{\"v\":1,\"kids\":[{\"v\":2,\"kids\":[{\"v\":3,\"kids\":[]}]}]}" }))
+if t is Error then print(t)
+else
+  t["kids"][0]["kids"][0]["v"] = 33
+  print(toJson(t))
+  val k = t["kids"][0]
+  k["kids"][0]["v"] = 44
+  print(toJson(t))
+  val u: Tree = t
+  u["kids"][0]["v"] = 22
+  print(toJson(t))
+type Node = { "v": Int32, "next": Node | Null }
+val l = Node.fromJson(parseBody({ "body": "{\"v\":1,\"next\":{\"v\":2,\"next\":{\"v\":3}}}" }))
+if l is Error then print(l)
+else
+  val second = l["next"]
+  if second != null then
+    second["v"] = 20
+    val third = second["next"]
+    if third != null then
+      third["v"] = 30
+  print(toJson(l))
+type Trees = Tree[]
+val ts = Trees.fromJson(parseBody({ "body": "[{\"v\":1,\"kids\":[{\"v\":2,\"kids\":[]}]}]" }))
+if ts is Error then print(ts)
+else
+  ts[0]["kids"][0]["v"] = 200
+  ts[0]["v"] = 100
+  push(ts[0]["kids"], { "v": 3, "kids": [] })
+  print(toJson(ts))
+"##;
+    let want = vec![
+        r##"{"v":1,"kids":[{"v":2,"kids":[{"v":33,"kids":[]}]}]}"##,
+        r##"{"v":1,"kids":[{"v":2,"kids":[{"v":33,"kids":[]}]}]}"##,
+        r##"{"v":1,"kids":[{"v":2,"kids":[{"v":44,"kids":[]}]}]}"##,
+        r##"{"v":1,"kids":[{"v":22,"kids":[{"v":44,"kids":[]}]}]}"##,
+        r##"{"v":1,"next":{"v":20,"next":{"v":30,"next":null}}}"##,
+        r##"[{"v":100,"kids":[{"v":200,"kids":[]},{"v":3,"kids":[]}]}]"##,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// Reading a decoded list converts nothing: the allocations do not depend on how often it is read.
+#[test]
+fn test_reading_a_from_json_result_does_not_convert_it_each_time() {
+    let program = |reads: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ range, for, map }} from "std/iter"
+import {{ fromJson }} from "std/json"
+type Row = {{ "id": Int32, "name": String }}
+type Rows = Row[]
+type Doc = {{ "rows": Rows }}
+val input: AnyVal = {{ "rows": range(0, 100).map(i => {{ "id": i, "name": "n" }}) }}
+val doc = Doc.fromJson(input)
+if doc is Error then print(doc)
+else
+  var total = 0
+  range(0, {reads}).for(i => total = total + doc["rows"][i % 100]["id"])
+  print(total > 0)
+"##
+        )
+    };
+    let few = leak_counts_with_leak_runtime_env(&program(10), "decode_reads_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&program(1000), "decode_reads_b", &[]);
+    if std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_some() {
+        assert!(few.is_some() && many.is_some(), "LIN_REQUIRE_LEAKCOUNT_RUNTIME is set but the leak-count runtime is not built");
+    }
+    if let (Some(few), Some(many)) = (few, many) {
+        assert_eq!(few, many, "each read of a decoded list allocated");
+    }
+
 // A record read out of an inline or generic record parameter is the stored record (issue #1108).
+fn check_shared(src: &str, want: &[&str]) {
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// A record field of an inline or generic record parameter is the caller's record, however it is read,
+// and whether the declared type's name is short (which reads like a type parameter) or not (#1108).
 #[test]
 fn test_nested_record_read_from_an_inline_or_generic_record_parameter_is_shared() {
-    let out = run(r#"import { print } from "std/io"
+    check_shared(
+        r##"import { print } from "std/io"
 type R = { "n": Int32, "s": String }
 type H = { "p": R }
-val inlineDestructure = (h: { "p": R }): R =>
+val inlineD = (h: { "p": R }): R =>
   val { "p": x } = h
   return x
-val inlineRead = (h: { "p": R }): R => h["p"]
-val genericDestructure = <T>(h: { "p": T }): T =>
+val inlineR = (h: { "p": R }): R => h["p"]
+val gD = <T>(h: { "p": T }): T =>
   val { "p": x } = h
   return x
-val genericRead = <T>(h: { "p": T }): T => h["p"]
-
+val gR = <T>(h: { "p": T }): T => h["p"]
+val c = (h: { "p": R }): Null => h["p"] = { "n": 70, "s": "z" }
 val r: R = { "n": 1, "s": "a" }
 val h: H = { "p": r }
-val a = inlineDestructure(h)
+val a = inlineD(h)
 a["n"] = 2
 print(r["n"])
-val b = inlineRead({ "p": r })
+val b = inlineR(h)
 b["n"] = 3
 print(r["n"])
-val c = genericDestructure(h)
-c["n"] = 4
+val x = gD(h)
+x["n"] = 4
 print(r["n"])
-val d = genericRead({ "p": r })
+val d = gR(h)
 d["n"] = 5
 print(r["n"])
-"#);
-    assert_eq!(out, vec!["2", "3", "4", "5"]);
+c(h)
+print(h["p"]["n"])
+"##,
+        &["2", "3", "4", "5", "70"],
+    );
+    check_shared(
+        r##"import { print } from "std/io"
+type Rec = { "n": Int32, "s": String }
+type H = { "p": Rec }
+val inlineD = (h: { "p": Rec }): Rec =>
+  val { "p": x } = h
+  return x
+val inlineR = (h: { "p": Rec }): Rec => h["p"]
+val gD = <T>(h: { "p": T }): T =>
+  val { "p": x } = h
+  return x
+val gR = <T>(h: { "p": T }): T => h["p"]
+val c = (h: { "p": Rec }): Null => h["p"] = { "n": 70, "s": "z" }
+val r: Rec = { "n": 1, "s": "a" }
+val h: H = { "p": r }
+val a = inlineD(h)
+a["n"] = 2
+print(r["n"])
+val b = inlineR(h)
+b["n"] = 3
+print(r["n"])
+val x = gD(h)
+x["n"] = 4
+print(r["n"])
+val d = gR(h)
+d["n"] = 5
+print(r["n"])
+c(h)
+print(h["p"]["n"])
+"##,
+        &["2", "3", "4", "5", "70"],
+    );
+}
+
+#[test]
+fn test_nested_records_reached_through_inline_and_generic_parameters_are_shared() {
+    check_shared(
+        r##"import { print } from "std/io"
+import { push } from "std/array"
+import { toJson } from "std/json"
+type R = { "n": Int32, "s": String }
+type H = { "p": R }
+type Outer = { "h": H }
+type Opt = { "p": R | Null }
+type Lst = { "p": R[] }
+type M = { "p": { String: R } }
+val gd = <T>(h: { "p": T }): T =>
+  val { "p": x } = h
+  return x
+val gi = <T>(h: { "p": T }): T => h["p"]
+val id = (h: { "p": R }): R =>
+  val { "p": x } = h
+  return x
+val ii = (h: { "p": R }): R => h["p"]
+val bump = (r: R) => r["n"] = r["n"] + 1
+
+val r: R = { "n": 0, "s": "a" }
+val h: H = { "p": r }
+bump(gd(h))
+bump(gi(h))
+bump(id(h))
+bump(ii(h))
+print("vars ${r["n"]}")
+bump(gd({ "p": r }))
+bump(gi({ "p": r }))
+bump(id({ "p": r }))
+bump(ii({ "p": r }))
+print("literals ${r["n"]}")
+
+val o: Outer = { "h": h }
+val nested = <T>(x: { "h": { "p": T } }): T => x["h"]["p"]
+val nestedI = (x: { "h": H }): R => x["h"]["p"]
+bump(nested(o))
+bump(nested({ "h": { "p": r } }))
+bump(nestedI(o))
+bump(nestedI({ "h": h }))
+val whole = gi(o["h"])
+bump(gi({ "p": o })["h"]["p"])
+print("nested ${r["n"]}")
+
+val opt: Opt = { "p": r }
+val x = gi(opt)
+if x != null then bump(x)
+val y = gd(opt)
+if y != null then bump(y)
+val on = (q: { "p": R | Null }) =>
+  val { "p": z } = q
+  if z != null then
+    bump(z)
+    return null
+on(opt)
+on({ "p": r })
+print("nullable ${r["n"]}")
+
+val l: R[] = [r]
+val lst: Lst = { "p": l }
+push(gi(lst), { "n": 100, "s": "b" })
+push(gd({ "p": l }), { "n": 101, "s": "c" })
+bump(gi(lst)[0])
+bump(gd({ "p": l })[0])
+print("list ${r["n"]} ${toJson(l)}")
+
+val m: { String: R } = { "k": r }
+val mm: M = { "p": m }
+val got = gi(mm)["k"]
+if got != null then bump(got)
+gi({ "p": m })["z"] = { "n": 7, "s": "z" }
+print("map ${r["n"]} ${toJson(m)}")
+
+val hid = (q: { "p": { "n": Int32 } }): Null => q["p"]["n"] = q["p"]["n"] + 10
+hid({ "p": r })
+print("inline nested shape ${r["n"]}")
+"##,
+        &["vars 4", "literals 8", "nested 13", "nullable 17", "list 19 [{\"n\":19,\"s\":\"a\"},{\"n\":100,\"s\":\"b\"},{\"n\":101,\"s\":\"c\"}]", "map 20 {\"k\":{\"n\":20,\"s\":\"a\"},\"z\":{\"n\":7,\"s\":\"z\"}}", "inline nested shape 30"],
+    );
+}
+
+// A record literal built for a record parameter holds the records it is given, not copies (#1108).
+#[test]
+fn test_a_record_literal_argument_holds_the_records_it_is_given() {
+    check_shared(
+        r##"import { print } from "std/io"
+type Rec = { "n": Int32, "s": String }
+type H = { "p": Rec }
+val named = (h: H) => h["p"]
+val gen = <T>(h: { "p": T }) => h["p"]
+val scal = (h: { "p": Rec, "q": Int32 }) => h["p"]
+val r: Rec = { "n": 1, "s": "a" }
+val a = named({ "p": r })
+a["n"] = 2
+print(r["n"])
+val b = gen({ "p": r })
+b["n"] = 3
+print(r["n"])
+val c = scal({ "p": r, "q": 1 })
+c["n"] = 4
+print(r["n"])
+val w = { "p": r }
+w["p"]["n"] = 5
+print(r["n"])
+"##,
+        &["2", "3", "4", "5"],
+    );
+    check_shared(
+        r##"import { print } from "std/io"
+type Rec = { "n": Int32, "s": String }
+type Wide = { "n": Int32, "s": String, "e": Int32 }
+val wr = (h: { "p": Rec }) =>
+  h["p"]["n"] = h["p"]["n"] + 1
+val w: Wide = { "n": 1, "s": "w", "e": 0 }
+wr({ "p": w })
+print(w["n"])
+val hw = { "p": w }
+wr(hw)
+print(w["n"])
+print(hw["p"]["n"])
+"##,
+        &["2", "3", "3"],
+    );
+}
 }

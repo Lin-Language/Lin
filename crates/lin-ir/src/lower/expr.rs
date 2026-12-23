@@ -1914,11 +1914,20 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         };
                         let t = coerce_tuple_field_to_flat(t, &vty, target, builder);
                         if is_sealed_scalar_repr(&vty) {
-                            // A typed MAP value slot is a dynamic `TaggedVal`: box the record by pointer
-                            // (`TAG_RECORD`, a fresh +1) so the map holds the SAME record (#291). Any other
-                            // boxed object keeps the materialized-map form (an anonymous record field is
-                            // read back as an unsealed object, which needs a `LinMap`).
-                            let to = if matches!(ty, Type::Map { value, .. } if matches!((crate::repr::sealed_fields(value), crate::repr::sealed_fields(&vty)), (Some(a), Some(b)) if Type::same_layout(a, b))) {
+                            // A map value slot, or a field typed as a record, is a dynamic `TaggedVal`:
+                            // box the record by pointer (`TAG_RECORD`, a fresh +1) so the object holds
+                            // the SAME record (#291, #1108). A field typed as an open object is read
+                            // back as one, which needs a `LinMap`.
+                            let slot = match ty {
+                                Type::Map { value, .. } => Some(value.as_ref()),
+                                Type::Object { fields, .. } => fields.get(k),
+                                _ => None,
+                            };
+                            let same_record = slot.is_some_and(|slot| {
+                                let slot = Type::nullable_sealed_record(slot).or_else(|| crate::repr::sealed_fields(slot));
+                                matches!((slot, crate::repr::sealed_fields(&vty)), (Some(a), Some(b)) if Type::same_layout(a, b))
+                            });
+                            let to = if same_record {
                                 Type::TypeVar(u32::MAX)
                             } else {
                                 Type::object(match &vty {

@@ -195,6 +195,34 @@ impl Checker {
         shared
     }
 
+    /// The type to build an object literal at when it is handed to an inline record parameter and
+    /// fills a record field with a record of another layout: the declared record with that field at
+    /// the value's own type, so the literal holds the very value (#1108). `None` when no field does.
+    fn record_fields_of_literal(&mut self, arg: &Expr, declared: &Type) -> Option<Type> {
+        let (Expr::Object(entries, ..), Type::Object { fields, .. }) = (arg, declared) else { return None };
+        let mut out = fields.clone();
+        for entry in entries {
+            let lin_parse::ast::ObjectField::Pair(Expr::StringLit(key, _), value) = entry else { return None };
+            let Some(want) = fields.get(key) else { continue };
+            let want = self.expand_named_aliases(want);
+            if !matches!(want, Type::Object { .. }) {
+                continue;
+            }
+            let own = if matches!(value, Expr::Object(..)) {
+                self.record_fields_of_literal(value, &want)
+            } else {
+                let snap = self.checker_state_snapshot();
+                let inferred = self.infer_expr(value).ok().map(|t| self.expand_named_aliases(&t.ty()));
+                self.restore_checker_state(snap);
+                inferred.filter(|t| matches!(t, Type::Object { sealed: true, .. }) && *t != want && self.arg_compatible(t, &want))
+            };
+            if let Some(own) = own {
+                out.insert(key.clone(), own);
+            }
+        }
+        (out != *fields).then(|| Type::object_sealing(out))
+    }
+
     /// Replace every `Type::Named(n)` whose alias resolves to a structural type with that resolved
     /// type, recursing into containers. Repairs a forward-declared function's return type that
     /// still carries an unresolved `Named` placeholder (mutual-recursion forward declaration). A
@@ -1135,7 +1163,8 @@ impl Checker {
                             }
                             _ => None,
                         };
-                        let typed = if let Some(map_ty) = existing_records_map {
+                        let existing_record_fields = hidden_declared.as_ref().and_then(|d| self.record_fields_of_literal(arg, d));
+                        let typed = if let Some(map_ty) = existing_records_map.or(existing_record_fields) {
                             self.check_expr(arg, &map_ty)?
                         } else if let Some((elems, span, declared)) = existing_records_literal {
                             self.infer_array_with(elems, span, Some(&declared))?
