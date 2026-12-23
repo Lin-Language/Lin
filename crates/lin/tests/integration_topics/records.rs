@@ -10992,3 +10992,40 @@ print(X.fromJson(x))
         assert_eq!(out, want);
     }
 }
+
+// A list of wider records reaching a `| Null` or `| String` list of narrower ones is rebuilt, not
+// indexed at the narrow layout's offsets (#1152). `LIN_VERIFY_LAYOUT` checks every static read.
+#[test]
+fn test_a_list_of_wider_records_behind_a_union_is_read_at_its_own_offsets() {
+    let src = r#"import { print } from "std/io"
+type Acc = { "id": Float64, "balance": Int32, "owner": String }
+type B = { "balance": Int32 }
+val a: Acc = { "id": 1.5, "balance": 100, "owner": "Ann" }
+val arr: Acc[] = [a]
+val named = (p: B[] | Null): Int32 =>
+  if p is Null then return 0
+  return p[0]["balance"]
+val inline = (p: { "balance": Int32 }[] | Null): Int32 =>
+  if p is Null then return 0
+  return p[0]["balance"]
+val other = (p: B[] | String): Int32 =>
+  if p is String then return 0
+  return p[0]["balance"]
+val fields: { "r": Acc }[] = [{ "r": a }]
+val nested = (p: { "r": B }[] | Null): Int32 =>
+  if p is Null then return 0
+  return p[0]["r"]["balance"]
+val same: B[] = [{ "balance": 5 }]
+print(named(arr))
+print(inline(arr))
+print(other(arr))
+print(nested(fields))
+print(named(same))
+"#;
+    let want = ["100", "100", "100", "100", "5"];
+    assert_eq!(run_env(src, &[("LIN_VERIFY_LAYOUT", "1")]), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}

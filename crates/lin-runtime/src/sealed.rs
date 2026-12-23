@@ -1366,6 +1366,12 @@ pub unsafe extern "C" fn lin_tagged_payload_release(tag: u64, payload: u64) {
 /// a descriptor built at run time or emitted by another module. Used to decide that a boxed record
 /// IS already a value of the target type, so it is aliased (retained), not projected into a copy.
 pub unsafe fn named_desc_same(a: *const u8, b: *const u8) -> bool {
+    same_slots(a, b, false)
+}
+
+/// [`named_desc_same`]; with `typed`, the caller's static types already relate the two records, so
+/// only where the fields are matters and a tagged slot, which describes itself, always agrees.
+unsafe fn same_slots(a: *const u8, b: *const u8, typed: bool) -> bool {
     if a == b {
         return true;
     }
@@ -1402,7 +1408,7 @@ pub unsafe fn named_desc_same(a: *const u8, b: *const u8) -> bool {
         // the descriptor cannot tell them apart, so the records are not proven the same type here
         // (they are copied, not aliased).
         if ka == NKIND_TAGGED {
-            if na.is_null() || na != nb {
+            if !typed && (na.is_null() || na != nb) {
                 return false;
             }
             continue;
@@ -1425,11 +1431,22 @@ pub unsafe fn named_desc_same(a: *const u8, b: *const u8) -> bool {
         if na != nb && !(na.is_null() && nb.is_null()) && (na.is_null() || nb.is_null() || na == a || nb == b) {
             return false;
         }
-        if na != nb && !na.is_null() && !nb.is_null() && na != a && nb != b && !named_desc_same(na, nb) {
+        if na != nb && !na.is_null() && !nb.is_null() && na != a && nb != b && !same_slots(na, nb, typed) {
             return false;
         }
     }
     true
+}
+
+/// Whether `arr` is a sealed-record array that generated code may index as one of `expected`
+/// records, without rebuilding it.
+///
+/// # Safety
+/// `arr` is null or a `LinArray`, `expected` a named descriptor.
+#[no_mangle]
+pub unsafe extern "C" fn lin_packed_array_holds(arr: *const crate::array::LinArray, expected: *const u8) -> u8 {
+    let packed = !arr.is_null() && matches!((*arr).elem_tag, crate::array::SEALED_ARRAY_TAG | crate::array::SEALED_PTR_ARRAY_TAG);
+    (packed && ((*arr).elem_named_desc.is_null() || same_slots((*arr).elem_named_desc, expected, true))) as u8
 }
 
 /// Whether two NAMED descriptors of one layout list their fields in the same order, and so print and
@@ -1453,6 +1470,62 @@ pub(crate) unsafe fn named_desc_same_order(a: *const u8, b: *const u8) -> bool {
         (ca, cb) = (next_a, next_b);
         name_a == name_b
     })
+}
+
+/// The first field of `expected` that `actual` does not hold at the same offset and kind.
+unsafe fn misplaced_field(actual: *const u8, expected: *const u8) -> Option<&'static str> {
+    let count = |d: *const u8| (d as *const u32).read_unaligned();
+    let mut want = 8usize;
+    (0..count(expected)).find_map(|_| {
+        let (offset, nkind, _, name, next) = read_named_field(expected, want);
+        want = next;
+        let mut at = 8usize;
+        let found = (0..count(actual)).any(|_| {
+            let row = read_named_field(actual, at);
+            at = row.4;
+            row.3 == name && row.0 == offset && row.1 == nkind
+        });
+        (!found).then_some(name)
+    })
+}
+
+/// `LIN_VERIFY_LAYOUT` (see `docs/COMPILER.md`): generated code is about to use a record at the
+/// offsets of `expected`.
+///
+/// # Safety
+/// `rec` is null or a sealed record, `expected` a named descriptor.
+#[no_mangle]
+pub unsafe extern "C" fn lin_verify_record_layout(rec: *const u8, expected: *const u8) {
+    if rec.is_null() {
+        return;
+    }
+    let actual = *(rec.add(16) as *const *const u8);
+    if actual.is_null() {
+        return;
+    }
+    if let Some(field) = misplaced_field(actual, expected) {
+        eprintln!("LAYOUT VIOLATION: `{field}` of a record is not where the code reading it expects");
+        std::process::abort();
+    }
+}
+
+/// [`lin_verify_record_layout`] for the elements of a sealed-record array.
+///
+/// # Safety
+/// `arr` is null or a `LinArray`, `expected` a named descriptor.
+#[no_mangle]
+pub unsafe extern "C" fn lin_verify_array_layout(arr: *const crate::array::LinArray, expected: *const u8) {
+    if arr.is_null() || !matches!((*arr).elem_tag, crate::array::SEALED_ARRAY_TAG | crate::array::SEALED_PTR_ARRAY_TAG) {
+        return;
+    }
+    let actual = (*arr).elem_named_desc;
+    if actual.is_null() {
+        return;
+    }
+    if let Some(field) = misplaced_field(actual, expected) {
+        eprintln!("LAYOUT VIOLATION: `{field}` of a list element is not where the code reading it expects");
+        std::process::abort();
+    }
 }
 
 /// C entry point of `named_desc_same` for generated code (non-zero = same layout).

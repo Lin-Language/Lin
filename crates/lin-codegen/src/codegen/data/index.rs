@@ -2504,6 +2504,19 @@ impl<'ctx> Codegen<'ctx> {
     /// For a **pure-IntLit-union** field (e.g. `DayOfWeek = 0|1|…|6`) the physical slot is an
     /// i32 scalar. This method returns the raw i32 — callers that need a `TaggedVal*` (e.g.
     /// `sealed_materialize_to_map` → `box_value`, or `compile_ir_field_get`) must box it.
+    /// `LIN_VERIFY_LAYOUT=1`: check at run time that the value about to be read or written at the
+    /// static offsets of `fields` places each of them there.
+    pub(crate) fn verify_layout(&mut self, check: &str, ptr: inkwell::values::PointerValue<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("LIN_VERIFY_LAYOUT").is_some_and(|v| v != "0")) {
+            return;
+        }
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let f = self.get_or_declare_fn(check, self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let expected = self.sealed_named_descriptor(fields);
+        self.builder.call(f, &[ptr.into(), expected.into()], "");
+    }
+
     pub(crate) fn sealed_field_get(
         &mut self,
         obj: BasicValueEnum<'ctx>,
@@ -2514,6 +2527,7 @@ impl<'ctx> Codegen<'ctx> {
         let (offset, _total) = Self::sealed_field_layout(fields, field);
         let i64_ty = self.context.i64_type();
         let base = obj.into_pointer_value();
+        self.verify_layout("lin_verify_record_layout", base, fields);
         let fld_ty = fields.get(field).cloned().unwrap_or(Type::Null);
         // Stage 7 / D2: a TAGGED slot is a 16-byte inline `TaggedVal`, so its address IS a borrowed
         // `TaggedVal*` — exactly what a `lin_map_get` of the same field used to return. A boxed
@@ -2579,6 +2593,7 @@ impl<'ctx> Codegen<'ctx> {
             return None;
         }
         let (offset, _total) = Self::sealed_field_layout(&fields, field);
+        self.verify_layout("lin_verify_record_layout", base, &fields);
         let offset = self.context.i64_type().const_int(offset, false);
         Some(unsafe { self.builder.gep(self.context.i8_type(), base, &[offset], "append_fld_p") })
     }
@@ -2613,6 +2628,7 @@ impl<'ctx> Codegen<'ctx> {
         let (offset, _total) = Self::sealed_field_layout(&fields, field);
         let i64_ty = self.context.i64_type();
         let base = obj.into_pointer_value();
+        self.verify_layout("lin_verify_record_layout", base, &fields);
         let fld_ty = fields.get(field).cloned().unwrap_or(Type::Null);
         let p = unsafe {
             self.builder.gep(self.context.i8_type(), base, &[i64_ty.const_int(offset, false)], "sealed_set_fld_p")
@@ -2685,6 +2701,8 @@ impl<'ctx> Codegen<'ctx> {
         } else {
             self.unbox_value(idx, &Type::Int64).into_int_value()
         };
+
+        self.verify_layout("lin_verify_array_layout", arr_ptr, &fields);
 
         // len = *(u64*)(arr + 8)
         let len_ptr = unsafe { self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(8, false)], "sarr_len_p") };
