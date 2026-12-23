@@ -214,10 +214,6 @@ fn zonk_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
             zonk_expr(expr, subs);
             zonk_pattern(pattern, subs);
         }
-        TypedExpr::Has { expr, pattern, .. } => {
-            zonk_expr(expr, subs);
-            zonk_pattern(pattern, subs);
-        }
         TypedExpr::Return { value, .. } => zonk_expr(value, subs),
     }
 }

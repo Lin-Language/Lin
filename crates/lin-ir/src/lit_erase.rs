@@ -227,7 +227,7 @@ fn expr(e: &mut TypedExpr) {
         }
         TypedExpr::MakeObject { ty, .. } | TypedExpr::MakeArray { ty, .. } => set(ty),
         TypedExpr::IndexSet { obj_ty, .. } => set(obj_ty),
-        TypedExpr::Is { pattern: p, .. } | TypedExpr::Has { pattern: p, .. } => pattern(p),
+        TypedExpr::Is { pattern: p, .. } => pattern(p),
         TypedExpr::Return { .. } => {}
     }
     if let TypedExpr::Block { stmts, .. } = e {

@@ -1632,6 +1632,11 @@ A single `match` arm may not combine `is` and `has` patterns — each arm uses o
 
 - For a named object type `T`, `value has T` is true if every field of `T` is **present** in `value` (its keys exist). Field *types* are **not** validated — that is what `is T` adds (§11.1). Extra fields are permitted.
 - For an inline shape `{ a, b }`, `value has { a, b }` is true if `value` is an object containing at least those keys.
+- A literal is compared by value: in `value has { "kind": "rect" }` the field must be present **and** equal `"rect"`, and `value has "rect"` is `value is "rect"`.
+- For a union `U`, `value has U` is true if `value has M` is true for any member `M`.
+- For any other type (a scalar, `Null`, a list or a map), `has T` tests what `is T` tests.
+
+`has` narrows nothing. `v has P` used as an expression gives the same answer as the match arm `has P`.
 
 So `has` is the presence-only check and `is` is the presence-and-type check; both allow extra fields. Use `has` to test/destructure shape when the field types are already known or unimportant, and `is` when a successful match must guarantee the fields' types (e.g. before narrowing an `AnyVal` value to a typed shape).
 

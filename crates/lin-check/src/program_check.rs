@@ -820,7 +820,7 @@ impl<'p, 'a> Analysis<'p, 'a> {
                 }
                 Lvl::None
             }
-            TypedExpr::Is { expr, pattern, .. } | TypedExpr::Has { expr, pattern, .. } => {
+            TypedExpr::Is { expr, pattern, .. } => {
                 let l = self.walk(m, expr);
                 self.bind_pattern(m, pattern, l, true);
                 Lvl::None

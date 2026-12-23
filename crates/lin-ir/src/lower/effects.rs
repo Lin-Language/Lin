@@ -280,7 +280,7 @@ impl Walk<'_> {
                 }
             }
             TypedExpr::Match { scrutinee, .. } => self.read(scrutinee, true),
-            TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => self.read(expr, true),
+            TypedExpr::Is { expr, .. } => self.read(expr, true),
             TypedExpr::FromJson { value, .. } => self.read(value, true),
             TypedExpr::Block { stmts, .. } => {
                 for stmt in stmts.iter() {

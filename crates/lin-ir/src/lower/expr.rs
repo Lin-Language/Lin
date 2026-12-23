@@ -3000,40 +3000,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             dst
         }
 
-        TypedExpr::Has { expr, pattern, .. } => {
-            let val_ty = expr.ty();
-            let raw = lower_expr(expr, builder, ctx);
-            // HasPattern inspects an object via a boxed TaggedVal*; box a concrete object.
-            // Heap-field SumNode Stage 3: if the union is SumNode-eligible, the physical value
-            // is a `*SumNode` (TAG_SUMNODE). HasPattern needs a boxed TAG_MAP. Coerce to
-            // AnyVal first so codegen materializes the SumNode → boxed LinMap at this boundary.
-            let val_temp = if crate::repr::sum_type_eligible(&val_ty) {
-                let json = Type::TypeVar(u32::MAX);
-                let dst_coerce = builder.alloc_temp(json.clone());
-                builder.emit(Instruction::Coerce {
-                    dst: dst_coerce, src: raw, from_ty: val_ty.clone(), to_ty: json,
-                });
-                dst_coerce
-            } else {
-                box_to_json(raw, &val_ty, builder)
-            };
-            if let TypedPattern::Array { elements, rest, .. } = pattern {
-                let r = match lower_array_pattern_test(elements, rest.is_some(), val_temp, builder, ctx) {
-                    PatternTest::Cond(t) => t,
-                    PatternTest::Always => builder.const_temp(Const::Bool(true)),
-                };
-                return r;
-            }
-            let dst = builder.alloc_temp(Type::Bool);
-            let required_fields = pattern_required_fields(pattern);
-            builder.emit(Instruction::HasPattern {
-                dst,
-                val: val_temp,
-                pattern: HasDesc { required_fields, require_object: matches!(pattern, TypedPattern::Object { .. }), str_fields: vec![], by_type: false },
-            });
-            dst
-        }
-
         TypedExpr::IndexSet { object, key, value, obj_ty, span } => {
             // A write into a nested record the body reads at its declared type, while the caller stores it at a
             // wider layout, goes to the stored record itself: reading it at the declared type would write a copy.

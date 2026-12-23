@@ -3280,3 +3280,108 @@ print(walk(20))
     let (with, without) = (binary_len(true), binary_len(false));
     assert!(with < without + 64 * 1024, "unrolled {with} bytes, not unrolled {without}");
 }
+
+// `has` as an expression and as a match arm are one test: literals compare by value, an object type
+// asks for its fields, a union for any member, and any other type for what `is` would.
+#[test]
+fn test_has_literals_types_and_unions() {
+    let src = r#"import { print } from "std/io"
+import { length, push } from "std/array"
+
+type Rec = { "n": Int32 }
+type Circle = { "kind": "circle", "r": Int32 }
+type Rect = { "kind": "rect", "w": Int32 }
+type Shape = Circle | Rect
+type Either = Rec | String
+type Tree = { "left": Tree | Null, "v": Int32 }
+type Counts = { String: Int32 }
+
+val calls: Int32[] = []
+val make = (): AnyVal =>
+  push(calls, 1)
+  return { "n": "x" }
+
+val show = (v: AnyVal): String =>
+  val a = v has Rec
+  val b = v has Shape
+  val c = v has Either
+  val d = v has Tree
+  val e = v has Counts
+  val f = v has { "n": "x" }
+  val g = v has "x" || v has 1 || v has null
+  val h = v has Int32 && !(v has String)
+  return "${a} ${b} ${c} ${d} ${e} ${f} ${g} ${h}"
+
+print(show({ "n": "x" }))
+print(show({ "kind": "rect" }))
+print(show({ "kind": "rect", "w": 1 }))
+print(show({ "left": null, "v": 1 }))
+print(show("x"))
+print(show(1))
+print(show(null))
+print(show([1]))
+
+val sum = (s: Shape): String =>
+  val a = s has Circle
+  val b = s has Rect
+  val c = s has Shape
+  val d = s has "circle"
+  return "${a} ${b} ${c} ${d}"
+print(sum({ "kind": "circle", "r": 1 }))
+print(sum({ "kind": "rect", "w": 1 }))
+
+val maybe = (s: Shape | Null): String =>
+  val a = s has Circle
+  val b = s has Shape
+  val c = s has null
+  return "${a} ${b} ${c}"
+print(maybe({ "kind": "circle", "r": 1 }))
+print(maybe(null))
+
+val arms = (v: AnyVal): String =>
+  match v
+    has Shape => return "shape"
+    has Either => return "either"
+    has 1 => return "one"
+    has Null => return "null"
+    else => return "other"
+print("${arms({ "kind": "circle", "r": 1 })} ${arms({ "n": 1 })} ${arms("s")} ${arms(1)} ${arms(2)} ${arms(null)} ${arms({})}")
+
+if make() has Rec then print("yes ${length(calls)}") else print("no")
+
+type Lists = Rec[]
+val deep = (v: AnyVal): String =>
+  val a = v has Counts
+  val b = v is Counts
+  val c = v has Lists
+  val d = v is Lists
+  return "${a} ${b} ${c} ${d}"
+print(deep({ "n": 1 }))
+print(deep({ "n": "x" }))
+print(deep([{ "n": 1 }]))
+print(deep([{ "n": "x" }]))
+"#;
+    assert_eq!(
+        run(src),
+        [
+            "true false true false false true false false",
+            "false false false false false false false false",
+            "false true false false false false false false",
+            "false false false true false false false false",
+            "false false true false false false true false",
+            "false false false false false false true true",
+            "false false false false false false true false",
+            "false false false false false false false false",
+            "true false true false",
+            "false true true false",
+            "true true false",
+            "false false true",
+            "shape either either one other null other",
+            "yes 1",
+            "true true false false",
+            "false false false false",
+            "false false true true",
+            "false false false false",
+        ]
+    );
+}
