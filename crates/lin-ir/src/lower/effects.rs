@@ -1,0 +1,525 @@
+//! What a callback does that another step of a combinator chain could tell apart (spec, combinator
+//! order): input and output, and reads and writes of bindings and containers visible outside it.
+//!
+//! Two steps may run interleaved only when [`Effects::conflicts`] is false. Everything not understood
+//! is taken to do everything.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use lin_check::typed_ir::*;
+use lin_check::types::Type;
+
+const LIST: u8 = 1;
+const RECORD: u8 = 2;
+const MAP: u8 = 4;
+const ALL: u8 = LIST | RECORD | MAP;
+
+/// Library modules whose functions neither perform input or output nor hold state.
+const PLAIN_MODULES: &[&str] = &[
+    "std/array", "std/encoding", "std/iter", "std/json", "std/math", "std/number", "std/object",
+    "std/path", "std/string",
+];
+
+/// A `var` binding: the module that declares it and its slot.
+type Var = (usize, usize);
+
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Effects {
+    /// Input or output.
+    io: bool,
+    /// The kinds of container written and read.
+    writes: u8,
+    reads: u8,
+    var_writes: BTreeSet<Var>,
+    var_reads: BTreeSet<Var>,
+    /// Runs code that cannot be seen, which may read or write any `var`.
+    opaque: bool,
+}
+
+impl Effects {
+    fn everything() -> Effects {
+        Effects { io: true, writes: ALL, reads: ALL, opaque: true, ..Effects::default() }
+    }
+
+    pub(crate) fn union(&mut self, other: &Effects) {
+        self.io |= other.io;
+        self.writes |= other.writes;
+        self.reads |= other.reads;
+        self.opaque |= other.opaque;
+        self.var_writes.extend(other.var_writes.iter().copied());
+        self.var_reads.extend(other.var_reads.iter().copied());
+    }
+
+    pub(crate) fn has_side_effects(&self) -> bool {
+        self.io || self.writes != 0 || self.opaque || !self.var_writes.is_empty()
+    }
+
+    /// True when running the two interleaved could be told apart from running one after the other.
+    pub(crate) fn conflicts(&self, other: &Effects) -> bool {
+        let sees = |w: &Effects, r: &Effects| {
+            w.writes & r.reads != 0
+                || w.var_writes.iter().any(|v| r.var_reads.contains(v))
+                || (w.opaque && !r.var_reads.is_empty())
+                || (r.opaque && !w.var_writes.is_empty())
+        };
+        (self.has_side_effects() && other.has_side_effects()) || sees(self, other) || sees(other, self)
+    }
+
+    pub(crate) fn writes_lists(&self) -> bool {
+        self.writes & LIST != 0
+    }
+
+    pub(crate) fn also_reads_lists(&mut self) {
+        self.reads |= LIST;
+    }
+}
+
+/// The containers a value of type `ty` refers to, itself or (when `deep`) through what it holds.
+fn kinds(ty: &Type, deep: bool, depth: u8) -> u8 {
+    if depth > 6 {
+        return ALL;
+    }
+    let inner = |t: &Type| if deep { kinds(t, deep, depth + 1) } else { 0 };
+    match ty {
+        Type::Array(e) => LIST | inner(e),
+        Type::FixedArray(es) => es.iter().fold(LIST, |k, t| k | inner(t)),
+        Type::Object { fields, .. } => fields.values().fold(RECORD, |k, t| k | inner(t)),
+        Type::Map { value, .. } => MAP | inner(value),
+        Type::Union(ts) => ts.iter().fold(0, |k, t| k | kinds(t, deep, depth + 1)),
+        Type::Named(_) | Type::TypeVar(_) | Type::Iterator(_) | Type::Stream(_) | Type::Shared(_) | Type::Promise(_) | Type::Opaque(..) => ALL,
+        _ => 0,
+    }
+}
+
+/// The bindings of one module that a call or a read may name.
+struct Module {
+    intrinsics: HashMap<usize, String>,
+    spec_origins: HashMap<usize, String>,
+    /// Slot of every `val` bound to a function literal, and of every top-level `val`.
+    bodies: HashMap<usize, TypedExpr>,
+    names: HashMap<usize, String>,
+    exports: HashMap<String, Vec<usize>>,
+    imports: HashMap<usize, (String, String)>,
+    foreign: HashSet<usize>,
+    vars: HashSet<usize>,
+}
+
+impl Module {
+    fn new(module: &TypedModule) -> Module {
+        let mut m = Module {
+            intrinsics: module.intrinsics.clone(),
+            spec_origins: module.spec_origins.clone(),
+            bodies: HashMap::new(),
+            names: HashMap::new(),
+            exports: HashMap::new(),
+            imports: HashMap::new(),
+            foreign: HashSet::new(),
+            vars: HashSet::new(),
+        };
+        for stmt in &module.statements {
+            match stmt {
+                TypedStmt::Val { slot, name, value, .. } => {
+                    if let Some(name) = name {
+                        m.exports.entry(name.clone()).or_default().push(*slot);
+                        m.names.insert(*slot, name.clone());
+                    }
+                    m.bodies.insert(*slot, value.clone());
+                }
+                TypedStmt::Var { slot, name: Some(name), .. } => {
+                    m.exports.entry(name.clone()).or_default().push(*slot);
+                }
+                TypedStmt::Import { path, bindings, .. } => {
+                    for b in bindings {
+                        m.imports.insert(b.slot, (path.clone(), b.name.clone()));
+                    }
+                }
+                TypedStmt::ForeignImport { bindings, .. } => m.foreign.extend(bindings.iter().map(|b| b.slot)),
+                _ => {}
+            }
+            let mut stmt = stmt.clone();
+            for_each_child_stmt_mut(&mut stmt, &mut |e| m.collect(e));
+            if let TypedStmt::Var { slot, .. } = stmt {
+                m.vars.insert(slot);
+            }
+        }
+        m
+    }
+
+    /// Record the `var`s and local functions declared anywhere inside `e`.
+    fn collect(&mut self, e: &mut TypedExpr) {
+        if let TypedExpr::Block { stmts, .. } = e {
+            for stmt in stmts.iter() {
+                match stmt {
+                    TypedStmt::Var { slot, .. } => {
+                        self.vars.insert(*slot);
+                    }
+                    TypedStmt::Val { slot, value: value @ TypedExpr::Function { .. }, .. } => {
+                        self.bodies.insert(*slot, value.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for_each_child_mut(e, &mut |child| self.collect(child));
+    }
+}
+
+/// The slots a body declares, and those of them bound only to a container it built itself.
+#[derive(Default)]
+struct Locals {
+    declared: HashSet<usize>,
+    fresh: HashSet<usize>,
+    assigned: HashSet<usize>,
+}
+
+impl Locals {
+    fn of(e: &mut TypedExpr) -> Locals {
+        let mut locals = Locals::default();
+        locals.visit(e);
+        for slot in &locals.assigned {
+            locals.fresh.remove(slot);
+        }
+        locals
+    }
+
+    fn visit(&mut self, e: &mut TypedExpr) {
+        match e {
+            TypedExpr::Function { params, .. } => self.declared.extend(params.iter().map(|p| p.slot)),
+            TypedExpr::LocalSet { slot, .. } => {
+                self.assigned.insert(*slot);
+            }
+            TypedExpr::Block { stmts, .. } => {
+                for stmt in stmts.iter() {
+                    match stmt {
+                        TypedStmt::Val { slot, value, .. } | TypedStmt::Var { slot, value, .. } => {
+                            self.declared.insert(*slot);
+                            if matches!(value, TypedExpr::MakeArray { .. } | TypedExpr::MakeObject { .. }) {
+                                self.fresh.insert(*slot);
+                            }
+                        }
+                        TypedStmt::Destructure { obj_slot, fields, .. } => {
+                            self.declared.insert(*obj_slot);
+                            self.declared.extend(fields.iter().map(|f| f.1));
+                        }
+                        TypedStmt::ArrayDestructure { elements, .. } => self.declared.extend(elements.iter().map(|x| x.1)),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        for_each_child_mut(e, &mut |child| self.visit(child));
+    }
+}
+
+/// Effects of one body, and the bindings it calls whose effects are to be added.
+struct Walk<'m> {
+    modules: &'m [Module],
+    paths: &'m HashMap<String, usize>,
+    module: usize,
+    locals: Locals,
+    effects: Effects,
+    calls: Vec<Var>,
+}
+
+impl Walk<'_> {
+    fn fresh(&self, e: &TypedExpr) -> bool {
+        match e {
+            TypedExpr::LocalGet { slot, .. } => self.locals.fresh.contains(slot),
+            TypedExpr::Coerce { expr, .. } => self.fresh(expr),
+            _ => false,
+        }
+    }
+
+    fn read(&mut self, e: &TypedExpr, deep: bool) {
+        if !self.fresh(e) {
+            self.effects.reads |= kinds(&e.ty(), deep, 0);
+        }
+    }
+
+    fn write(&mut self, target: &TypedExpr, ty: &Type) {
+        if !self.fresh(target) {
+            self.effects.writes |= kinds(ty, false, 0);
+        }
+    }
+
+    fn visit(&mut self, e: &mut TypedExpr) {
+        match e {
+            TypedExpr::LocalGet { slot, .. } => {
+                let m = &self.modules[self.module];
+                if m.vars.contains(slot) && !self.locals.declared.contains(slot) {
+                    self.effects.var_reads.insert((self.module, *slot));
+                }
+            }
+            TypedExpr::LocalSet { slot, .. } => {
+                if !self.locals.declared.contains(slot) {
+                    self.effects.var_writes.insert((self.module, *slot));
+                }
+            }
+            TypedExpr::Index { object, .. } | TypedExpr::FieldGet { object, .. } => self.read(object, false),
+            TypedExpr::IndexSet { object, obj_ty, .. } => self.write(object, obj_ty),
+            TypedExpr::BinaryOp { left, right, .. } => {
+                self.read(left, true);
+                self.read(right, true);
+            }
+            TypedExpr::StringInterp { parts, .. } => {
+                for part in parts.iter() {
+                    if let TypedStringPart::Expr(e) = part {
+                        self.read(e, true);
+                    }
+                }
+            }
+            TypedExpr::MakeObject { spreads, .. } => {
+                for spread in spreads.iter() {
+                    self.read(spread, false);
+                }
+            }
+            TypedExpr::MakeArray { spreads, .. } => {
+                for (_, spread) in spreads.iter() {
+                    self.read(spread, false);
+                }
+            }
+            TypedExpr::Match { scrutinee, .. } => self.read(scrutinee, true),
+            TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => self.read(expr, true),
+            TypedExpr::FromJson { value, .. } => self.read(value, true),
+            TypedExpr::Block { stmts, .. } => {
+                for stmt in stmts.iter() {
+                    match stmt {
+                        TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => self.read(value, false),
+                        _ => {}
+                    }
+                }
+            }
+            TypedExpr::Call { func, args, .. } => {
+                self.call(func, args);
+                for arg in args.iter_mut() {
+                    self.visit(arg);
+                }
+                return;
+            }
+            _ => {}
+        }
+        for_each_child_mut(e, &mut |child| self.visit(child));
+    }
+
+    fn everything(&mut self) {
+        self.effects.union(&Effects::everything());
+    }
+
+    fn call(&mut self, func: &mut TypedExpr, args: &[TypedExpr]) {
+        let m = &self.modules[self.module];
+        let slot = match func {
+            TypedExpr::LocalGet { slot, .. } => *slot,
+            TypedExpr::Function { .. } => return self.visit(func),
+            TypedExpr::Coerce { expr, .. } => return self.call(expr, args),
+            _ => {
+                self.visit(func);
+                return self.everything();
+            }
+        };
+        if let Some(name) = m.intrinsics.get(&slot) {
+            return self.intrinsic(name, args);
+        }
+        if let Some((path, name)) = m.imports.get(&slot) {
+            if path.starts_with("std/") {
+                return self.library(path, name, args);
+            }
+            match self.paths.get(path).map(|&i| (i, self.modules[i].exports.get(name))) {
+                Some((i, Some(slots))) if slots.iter().all(|s| matches!(self.modules[i].bodies.get(s), Some(TypedExpr::Function { .. }))) => {
+                    self.calls.extend(slots.iter().map(|s| (i, *s)));
+                }
+                _ => self.everything(),
+            }
+            return;
+        }
+        match m.bodies.get(&slot) {
+            Some(TypedExpr::Function { name, .. }) => {
+                let spec = name.as_deref().or(m.names.get(&slot).map(String::as_str)).unwrap_or("");
+                match m.spec_origins.get(&slot) {
+                    Some(path) if path.starts_with("std/") && !spec.contains("__cblam") => {
+                        self.library(path, spec.split('$').next().unwrap_or(spec), args)
+                    }
+                    _ => self.calls.push((self.module, slot)),
+                }
+            }
+            _ => self.everything(),
+        }
+    }
+
+    /// A callback handed to a library function, which calls it.
+    fn argument_function(&mut self, arg: &TypedExpr) {
+        match arg {
+            TypedExpr::Function { .. } => {}
+            TypedExpr::Coerce { expr, .. } => self.argument_function(expr),
+            TypedExpr::LocalGet { slot, .. } => {
+                let m = &self.modules[self.module];
+                match (m.intrinsics.get(slot), m.imports.get(slot)) {
+                    (None, None) => self.call(&mut arg.clone(), &[]),
+                    (None, Some((path, _))) if !path.starts_with("std/") => self.call(&mut arg.clone(), &[]),
+                    // A library function used as a value: its arguments are not known here.
+                    (_, Some((path, name))) if path == "std/io" && matches!(name.as_str(), "print" | "printErr") => {
+                        self.effects.io = true;
+                    }
+                    (_, Some((path, _))) if matches!(path.as_str(), "std/math" | "std/number") => {}
+                    _ => self.everything(),
+                }
+            }
+            _ => self.everything(),
+        }
+    }
+
+    fn arguments(&mut self, args: &[TypedExpr], writes: &[usize]) {
+        for (i, arg) in args.iter().enumerate() {
+            let ty = arg.ty();
+            if matches!(ty, Type::Function { .. }) {
+                self.argument_function(arg);
+            } else if matches!(ty, Type::Stream(_)) {
+                self.everything();
+            } else if writes.contains(&i) {
+                self.write(arg, &ty);
+            } else {
+                self.read(arg, true);
+            }
+        }
+    }
+
+    fn library(&mut self, path: &str, name: &str, args: &[TypedExpr]) {
+        if path == "std/io" && matches!(name, "print" | "printErr") {
+            self.effects.io = true;
+            return self.arguments(args, &[]);
+        }
+        if !PLAIN_MODULES.contains(&path) {
+            return self.everything();
+        }
+        match lin_common::stdlib_effects::lookup(path, name) {
+            // `push` and `set` write their first argument and keep the value without reading it.
+            Some((writes, _)) if path == "std/array" && matches!(name, "push" | "set") => {
+                if let Some(target) = args.first() {
+                    self.write(target, &target.ty());
+                }
+                debug_assert_eq!(writes, [0]);
+            }
+            Some((writes, _)) => self.arguments(args, writes),
+            // An unclassified function may write any container it is given.
+            None if args.iter().all(|a| kinds(&a.ty(), false, 0) == 0) => self.arguments(args, &[]),
+            None => self.everything(),
+        }
+    }
+
+    fn intrinsic(&mut self, name: &str, args: &[TypedExpr]) {
+        match name {
+            "lin_push" | "lin_array_set" | "lin_object_set" => {
+                if let Some(target) = args.first() {
+                    self.write(target, &target.ty());
+                }
+            }
+            "lin_print" => {
+                self.effects.io = true;
+                self.arguments(args, &[]);
+            }
+            "lin_array_allocate" | "lin_array_allocate_filled" | "lin_every" | "lin_filter" | "lin_find" | "lin_for"
+            | "lin_iter" | "lin_keys" | "lin_length" | "lin_map" | "lin_range" | "lin_reduce" | "lin_some" | "lin_to_json"
+            | "lin_to_string" | "lin_value_key" | "lin_while" => self.arguments(args, &[]),
+            _ => self.everything(),
+        }
+    }
+}
+
+/// The effects of the functions of the module being lowered and of the modules it imports.
+#[derive(Default)]
+pub(crate) struct EffectIndex {
+    /// The module being lowered, then each imported user module.
+    modules: Vec<Module>,
+    paths: HashMap<String, usize>,
+    functions: HashMap<Var, Effects>,
+}
+
+/// The effects of one body in module `module`, without those of the functions it calls, and those calls.
+fn walk_body(
+    modules: &[Module],
+    paths: &HashMap<String, usize>,
+    module: usize,
+    params: &[TypedParam],
+    body: &TypedExpr,
+) -> (Effects, Vec<Var>) {
+    let mut body = body.clone();
+    let mut locals = Locals::of(&mut body);
+    locals.declared.extend(params.iter().map(|p| p.slot));
+    let mut walk = Walk { modules, paths, module, locals, effects: Effects::default(), calls: Vec::new() };
+    walk.visit(&mut body);
+    (walk.effects, walk.calls)
+}
+
+impl EffectIndex {
+    pub(crate) fn new(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> EffectIndex {
+        let mut modules = vec![Module::new(module)];
+        let mut paths = HashMap::new();
+        for (path, imported) in imports {
+            if !path.starts_with("std/") {
+                paths.insert(path.clone(), modules.len());
+                modules.push(Module::new(imported));
+            }
+        }
+        // A function's effects are those of its body; a `val`'s, those of computing it.
+        let mut nodes: HashMap<Var, (Effects, Vec<Var>)> = HashMap::new();
+        for (i, m) in modules.iter().enumerate() {
+            for (slot, body) in &m.bodies {
+                nodes.insert((i, *slot), walk_body(&modules, &paths, i, &[], body));
+            }
+        }
+        let mut callers: HashMap<Var, Vec<Var>> = HashMap::new();
+        for (key, (_, calls)) in &nodes {
+            for callee in calls {
+                callers.entry(*callee).or_default().push(*key);
+            }
+        }
+        let mut functions: HashMap<Var, Effects> = nodes.into_iter().map(|(key, (effects, _))| (key, effects)).collect();
+        let mut pending: Vec<Var> = callers.keys().copied().collect();
+        while let Some(callee) = pending.pop() {
+            let effects = functions.get(&callee).cloned().unwrap_or_else(Effects::everything);
+            for caller in callers.get(&callee).into_iter().flatten() {
+                let current = functions.get_mut(caller).expect("a caller has a body");
+                let before = current.clone();
+                current.union(&effects);
+                if *current != before {
+                    pending.push(*caller);
+                }
+            }
+        }
+        EffectIndex { modules, paths, functions }
+    }
+
+    /// The effects of running `body` with `params` bound, in the module being lowered.
+    pub(crate) fn of_body(&self, params: &[TypedParam], body: &TypedExpr) -> Effects {
+        if self.modules.is_empty() {
+            return Effects::everything();
+        }
+        let (mut effects, calls) = walk_body(&self.modules, &self.paths, 0, params, body);
+        for callee in calls {
+            match self.functions.get(&callee) {
+                Some(other) => effects.union(other),
+                None => effects.union(&Effects::everything()),
+            }
+        }
+        effects
+    }
+}
+
+/// Whether evaluating `body` may stop the program: anything but reads that are safe by default,
+/// construction and arithmetic that cannot trap.
+pub(crate) fn may_fail(body: &TypedExpr) -> bool {
+    let own = match body {
+        TypedExpr::Call { .. } | TypedExpr::FromJson { .. } | TypedExpr::IndexSet { .. } => true,
+        TypedExpr::Index { object, .. } => !matches!(object.ty(), Type::Map { .. } | Type::Object { .. }),
+        TypedExpr::Coerce { from, to, .. } => !(super::is_inline_scalar(from) && super::is_inline_scalar(to)),
+        TypedExpr::BinaryOp { op: lin_parse::ast::BinOp::Div | lin_parse::ast::BinOp::Mod, right, .. } => {
+            !matches!(**right, TypedExpr::IntLit(n, ..) if n > 0) && !matches!(**right, TypedExpr::FloatLit(..))
+        }
+        _ => false,
+    };
+    let mut fails = own;
+    if !fails {
+        crate::monomorphize::for_each_child(body, &mut |child| fails |= may_fail(child));
+    }
+    fails
+}

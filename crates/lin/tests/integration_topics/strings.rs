@@ -1448,6 +1448,46 @@ run({}, {}, 3)
     }
 }
 
+/// Indexing a long non-ASCII string moves a remembered position, and its length is counted once.
+#[test]
+fn test_non_ascii_indexing_and_length_agree_with_a_walk() {
+    let src = r#"
+import { print } from "std/io"
+import { charCode, at, substring, toString } from "std/string"
+import { range, for, reduce } from "std/iter"
+import { length } from "std/array"
+
+val s = range(0, 30).reduce("", (acc, i) => "${acc}a\u{00e9}\u{20ac}z")
+val forwards = range(0, s.length()).reduce(0, (acc, i) => acc + s.charCode(i))
+val backwards = range(0, s.length()).reduce(0, (acc, i) => acc + s.charCode(s.length() - 1 - i))
+print("${s.length()} ${forwards} ${backwards}")
+print("${s.charCode(-1)} ${s.charCode(61)} ${s.charCode(120)} ${s.charCode(-121)} ${s.at(62)}${s.at(-2)}${s.at(500)}")
+print("${s.substring(58, 66)}${s.substring(117)}")
+"#;
+    let want = ["120 264480 264480", "122 233 -1 -1 \u{20ac}\u{20ac}", "\u{20ac}za\u{e9}\u{20ac}za\u{e9}\u{e9}\u{20ac}z"];
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+/// A walk from the start on every call would take minutes over this string.
+#[test]
+fn test_non_ascii_index_loop_is_linear() {
+    let src = r#"
+import { print } from "std/io"
+import { charCode, repeat } from "std/string"
+import { range, reduce } from "std/iter"
+import { length } from "std/array"
+
+val s = "abcdefg\u{00e9}".repeat(250000)
+print(range(0, s.length()).reduce(0, (acc, i) => if i < s.length() then acc + s.charCode(i) % 2 else acc))
+"#;
+    let start = std::time::Instant::now();
+    assert_eq!(run(src), vec!["1250000"]);
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
 // A short haystack is searched in place and a short string's length is cached: both must answer as
 // the general search does, repeated calls included.
 #[test]
@@ -1475,6 +1515,131 @@ print("${twice("")} ${twice("abc")} ${twice("héllo")} ${twice("${repeat("é", 4
         vec![
             "true 0", "true 0", "true 2", "false -1", "true 0", "false -1", "true 1", "true 2", "true 2",
             "true 40", "true 30", "0/0 3/3 5/5 40/40",
+        ]
+    );
+}
+
+/// Each thread indexes through its own cursor: over one string frozen and captured by several
+/// thunks, and over strings that are made on one thread and dropped on another.
+#[test]
+fn test_shared_non_ascii_string_indexed_from_several_threads() {
+    let src = r#"
+import { print } from "std/io"
+import { charCode, at, substring, toString } from "std/string"
+import { range, reduce, map } from "std/iter"
+import { length } from "std/array"
+import { async, await, frozen } from "std/async"
+
+val sum = (s: String, step: Int32): Int32 =>
+  val n = s.length()
+  return range(0, n * 3).reduce(0, (acc, i) =>
+    val k = if i < n then i else if i < n * 2 then n * 2 - 1 - i else (i * step) % n
+    return acc + s.charCode(k) + s.substring(k, k + 2).length() + s.at(k).length())
+
+val text = (seed: Int32): String => range(0, 40).reduce("${seed}", (acc, i) => "${acc}a\u{00e9}\u{20ac}z")
+
+val shared = frozen(text(1))
+// The steps share no factor with the length, so each thread reads every character a third time.
+val readers = [2, 3, 4, 5, 8, 9, 10, 11].map((step) => async(() => sum(shared, step)))
+val here = sum(shared, 11)
+print("${here}")
+readers.map((p) => print("${await(p)}"))
+
+val made = range(0, 40).map((round) =>
+  val theirs = async(() => text(round % 9))
+  val mine = text(round % 9)
+  val reader = async(() => sum(mine, 13))
+  val got = await(theirs)
+  return if got is String then sum(got, 13) - sum(mine, 13) + (if await(reader) == sum(mine, 13) then 0 else 1) else 1)
+print(toString(made.reduce(0, (acc, d) => acc + d)))
+"#;
+    let out = run(src);
+    assert_eq!(out.len(), 10, "{out:?}");
+    assert!(out[..9].iter().all(|l| l == &out[0]), "{out:?}");
+    assert_eq!(out[9], "0");
+    if let Some(asan) = run_asan_case(src, true, true) {
+        assert_eq!(asan, out);
+    }
+}
+
+const TYPED_TO_STRING: &str = r#"
+import { print } from "std/io"
+import { toString, join } from "std/string"
+import { range, map } from "std/iter"
+
+val each = (n: Int32, f: (Int32) => String): String => f(n)
+
+val ints = (a: Int8, b: UInt8, c: Int32, d: UInt32, e: Int64, f: UInt64): String =>
+  "${toString(a)} ${b.toString()} ${toString(c)} ${toString(d)} ${toString(e)} ${toString(f)}"
+
+val others = (x: Float32, y: Float64, t: Boolean, s: String): String =>
+  "${toString(x)} ${toString(y)} ${toString(t)} ${toString(s)}"
+
+val lists = (ns: Int32[], xs: Float64[], ws: String[]): String =>
+  "${ns.map(toString).join(",")} ${xs.map(toString).join(",")} ${ws.map(toString).join(",")}"
+
+val rest = (n: Int32): String => "${range(0, n).map(toString).join("")} ${each(n, toString)}"
+
+print(ints(-128, 255, -2147483647, 4294967295, -9223372036854775807, 18446744073709551615))
+print(others(0.1, 2.0, false, "s"))
+print(lists([1, -2], [1.5, 3.0], ["a", "b"]))
+print(rest(4))
+"#;
+
+#[test]
+fn test_to_string_of_a_known_type_gives_the_same_text() {
+    let want = [
+        "-128 255 -2147483647 4294967295 -9223372036854775807 18446744073709551615",
+        "0.1 2.0 false s",
+        "1,-2 1.5,3.0 a,b",
+        "0123 4",
+    ];
+    assert_eq!(run(TYPED_TO_STRING), want);
+    if let Some(out) = run_asan_case(TYPED_TO_STRING, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_to_string_of_a_known_type_boxes_nothing() {
+    let ir = build_ir(TYPED_TO_STRING);
+    for name in ["ints", "others", "lists", "rest"] {
+        let body = ir_function(&ir, name);
+        assert!(!body.contains("std_string_toString") && !body.contains("lin_box_"), "{name}:\n{body}");
+    }
+}
+
+/// A widened number reads as the type it was widened to, also where the widening is the argument.
+#[test]
+fn test_to_string_keeps_a_numeric_widening() {
+    let src = r#"
+import { print } from "std/io"
+import { toString, join } from "std/string"
+import { map } from "std/iter"
+
+val each = (x: Float64, f: (Float64) => String): String => f(x)
+
+val go = (n: Int32, f: Float32, c: Boolean): Null =>
+  val a: Float64 = n
+  val b: Float64 = f
+  print("${toString(a)} ${toString(b)} ${each(n, toString)} ${each(f, toString)}")
+  print(toString(if c then n else 2.5))
+  print(toString(if c then f else 2.5))
+  val ns: Float64[] = [n, 2]
+  val fs: Float64[] = [f]
+  print("${ns.map(toString).join(",")} ${fs.map(toString).join(",")}")
+  print([1.5, n, f].map(toString).join(","))
+
+go(1, 0.1, true)
+"#;
+    assert_eq!(
+        run(src),
+        [
+            "1.0 0.10000000149011612 1.0 0.10000000149011612",
+            "1.0",
+            "0.10000000149011612",
+            "1.0,2.0 0.10000000149011612",
+            "1.5,1.0,0.10000000149011612",
         ]
     );
 }

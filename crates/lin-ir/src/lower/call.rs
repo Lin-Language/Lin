@@ -10,7 +10,7 @@ use super::*;
 /// (so an AST-compiled higher-order callee receives a raw value), bypassing the uniform
 /// boxed-return ABI.
 pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
-    if let (TypedExpr::Function { name, params, body, ret_type, captures, .. },
+    if let (TypedExpr::Function { name, params, body, ret_type, captures, thread_bound, .. },
             Some(Type::Function { params: cb_params, ret: cb_ret, .. })) = (a, param_ty)
     {
         // Only force a concrete return when the callback's params are ALSO concrete. If any
@@ -19,7 +19,7 @@ pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &m
         // closure must keep the uniform boxed ABI, not a forced concrete return.
         let concrete_params = cb_params.iter().all(|p| !is_union_ty(p));
         if concrete_params && !is_union_ty(cb_ret) && !matches!(**cb_ret, Type::Null | Type::Never) {
-            return lower_callback_arg(cb_ret, name.as_deref(), params, body, ret_type, captures, builder, ctx);
+            return lower_callback_arg(cb_ret, name.as_deref(), params, body, ret_type, captures, *thread_bound, builder, ctx);
         }
     }
     // Sum-variant literal → unboxed-sum param (#206): build the packed `SumNode` DIRECTLY, moving
@@ -263,6 +263,11 @@ pub(crate) fn lower_call(
             if let Some(stream_intr) = stream_combinator_intrinsic_name(&sym, args) {
                 return lower_intrinsic_call(stream_intr, args, result_type, builder, ctx);
             }
+            // FUSED CHAIN→FOLD: `xs.filter(p).map(f).sum()` folds inside the chain's loop instead of
+            // building the list only to add it up.
+            if let Some(out) = lower_fused_fold(&sym, args, result_type, builder, ctx) {
+                return out;
+            }
             // PATH-1 in-place packed-array op: a combinator over a PACKED sealed-scalar array
             // receiver is lowered via the matching intrinsic (`lin_for`/`lin_length`) at the
             // receiver's CONCRETE type — skipping the `AnyVal`-param whole-array `sealed_array_to_tagged`
@@ -328,11 +333,6 @@ pub(crate) fn lower_call(
             }
             if let Some(intr) = range_shortcircuit_intrinsic_name(combinator_base_name(&sym), args, builder, ctx) {
                 return lower_intrinsic_call(intr, args, result_type, builder, ctx);
-            }
-            // FUSED CHAIN→SUM: `xs.filter(p).map(f).sum()` folds inside the chain's loop instead of
-            // building the list only to add it up.
-            if let Some(out) = lower_fused_total(&sym, args, result_type, builder, ctx) {
-                return out;
             }
             // FUSED MAP→JOIN (R3-B): `xs.map(f).join(sep)` where `f` is an inlinable literal
             // lambda returning String.  Eliminates the intermediate String[] by building the
@@ -454,8 +454,10 @@ pub(crate) fn lower_call(
             };
             // A default-fill call routes to the adapter, which has a different (smaller) arity
             // than the current function — so it can never use the self-recursive TailCall fast
-            // path (which jumps to the current function's entry expecting all parameters).
-            if is_tail && !is_default_fill {
+            // path (which jumps to the current function's entry expecting all parameters). `is_tail`
+            // is decided by the callee's name, which an overload or another specialisation of a
+            // generic shares, so the jump also needs the callee to be this function.
+            if is_tail && !is_default_fill && callee_fid == builder.id {
                 // A tail call has no "after" block in which to free arg-box shells; the box is
                 // consumed by the jump and BECOMES the next iteration's param-slot value. `rc_insert`
                 // owns the RC on both sides of the back-edge (`box_shell` for a caller-owned shell).
@@ -581,7 +583,10 @@ pub(crate) fn lower_call(
         })
         .collect();
 
-    if is_tail {
+    // As above: only a function's call of itself is a jump.
+    let own = matches!(func, TypedExpr::LocalGet { slot, .. }
+        if builder.self_call.as_ref().is_some_and(|sc| sc.slot == *slot) && !builder.slots.contains_key(slot));
+    if is_tail && own {
         // `rc_insert` releases the per-iteration temps on the live block before the jump; an
         // owned arg's +1 moves into the param slot.
         let fresh = Vec::new();
@@ -742,6 +747,19 @@ pub(crate) fn lower_intrinsic_call(
                 let boxed = builder.alloc_temp(json_ty.clone());
                 builder.emit(Instruction::Coerce { dst: boxed, src: *last, from_ty: ety, to_ty: json_ty.clone() });
                 *last = boxed;
+            }
+        }
+    }
+
+    // The stream runtime holds the accumulator as a tagged value, and a sum type is not stored as one.
+    if matches!(intrinsic, Intrinsic::StreamReduce) {
+        if let (Some(init), Some(lowered)) = (args.get(1), lowered_args.get_mut(1)) {
+            let init_ty = init.ty();
+            if matches!(init_ty, Type::Union(_)) {
+                let json_ty = Type::TypeVar(u32::MAX);
+                let boxed = builder.alloc_temp(json_ty.clone());
+                builder.emit(Instruction::Coerce { dst: boxed, src: *lowered, from_ty: init_ty, to_ty: json_ty });
+                *lowered = boxed;
             }
         }
     }
@@ -1068,65 +1086,4 @@ mod inline_lowered_tests {
             assert!(!is_inline_lowered_export("std/iter", n), "std/iter {n}");
         }
     }
-}
-
-/// `sum` or `product` (`std/array`) of a `map`/`filter` chain, as the chain's terminal fold.
-/// Both are left folds from 0 or 1 over the element type, which is what this emits.
-fn lower_fused_total(
-    sym: &str,
-    args: &[TypedExpr],
-    result_type: &Type,
-    builder: &mut FuncBuilder,
-    ctx: &mut LowerCtx,
-) -> Option<Temp> {
-    let (op, unit) = match sym.split('$').next()? {
-        "std_array_sum" => (BinOp::Add, 0),
-        "std_array_product" => (BinOp::Mul, 1),
-        _ => return None,
-    };
-    let [list] = args else { return None };
-    FlatElemKind::from_type(result_type)?;
-    if !matches!(list.ty(), Type::Array(elem) if *elem == *result_type) {
-        return None;
-    }
-    let (_, stages) = extract_fuse_chain(list, builder, ctx);
-    // The fused loop builds each `flatMap` inner list, which costs far more than adding up the
-    // finished list. A float fold that skips filtered elements waits on the previous addition for
-    // every element, kept or not, and loses to adding up the finished list on large inputs.
-    let float = matches!(result_type, Type::Float32 | Type::Float64);
-    let filtered = stages.iter().any(|s| matches!(s, FuseStage::Filter { .. }));
-    if stages.is_empty() || chain_has_flatmap(&stages) || (float && filtered) {
-        return None;
-    }
-    let span = list.span();
-    let param = |ctx: &mut LowerCtx| TypedParam {
-        slot: ctx.fresh_slot(),
-        name: String::new(),
-        ty: result_type.clone(),
-        default: None,
-    };
-    let params = [param(ctx), param(ctx)];
-    let read = |p: &TypedParam| Box::new(TypedExpr::LocalGet { slot: p.slot, ty: p.ty.clone(), span });
-    let step = TypedExpr::BinaryOp {
-        left: read(&params[0]),
-        op,
-        right: read(&params[1]),
-        result_type: result_type.clone(),
-        span,
-    };
-    let init = if float {
-        TypedExpr::FloatLit(unit as f64, result_type.clone(), span)
-    } else {
-        TypedExpr::IntLit(unit, result_type.clone(), span)
-    };
-    let fold = TypedExpr::Function {
-        name: None,
-        params: params.to_vec(),
-        body: Box::new(step),
-        ret_type: result_type.clone(),
-        captures: Vec::new(),
-        span,
-        lambda_id: 0,
-    };
-    Some(lower_intrinsic_call("lin_reduce", &[list.clone(), init, fold], result_type, builder, ctx))
 }

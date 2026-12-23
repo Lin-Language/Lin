@@ -3,7 +3,7 @@ __dropS_H_|24_4r,32_4r: lin_sumnode_free=1 lin_sumnode_release_deep=3
 __drop_24M9afd318d0abeb2ec: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1 lin_sumnode_release_deep=1
 applyOp: lin_panic=2
 eval1: lin_array_release=1
-main: lin_array_alloc=1 lin_array_get=1 lin_array_push=8 lin_array_release=1 lin_box_int64=1 lin_box_str=1 lin_closure_release=15 lin_global_root=1 lin_string_build_n=1 lin_string_release=4 lin_tagged_free_box=1 lin_tagged_release=1 lin_unbox_ptr=1
+main: lin_array_alloc=1 lin_array_get=1 lin_array_push=8 lin_array_release=1 lin_box_str=1 lin_closure_release=15 lin_global_root=1 lin_string_build_n=1 lin_string_build_parts=1 lin_string_release=4 lin_tagged_free_box=1 lin_unbox_ptr=1
 opAt: lin_array_get_tagged=1 lin_flat_array_oob_at=1 lin_get_tag=1 lin_map_release=1 lin_panic=1 lin_sumnode_free=1 lin_sumnode_release_deep=1 lin_sumproj_H=1 lin_tagged_release=1 lin_unbox_ptr=1 lin_union_force_to_map=1
 parseExprLoop: lin_array_release=1 lin_obj_alloc=2
 parseExprLoop$dps: lin_array_release=1 lin_obj_alloc=1

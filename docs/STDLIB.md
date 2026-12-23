@@ -3439,6 +3439,20 @@ readStream("stops.txt")
 
 ---
 
+### stringifyRecords
+
+```txt
+val stringifyRecords: (records: {String:String}[], opts: CsvOptions = {}) -> String
+```
+
+Writes a header row and one row per record; a record with no value for a column gets an empty field. `columns` names the columns to write, in that order, and leaves every other field out. When it is omitted or empty, every key is written, in first-seen order. `delimiter` defaults to `,`. No records give `""`.
+
+```txt
+stringifyRecords([{ "b": "1", "a": "x" }], { "columns": ["a", "b"] })   // "a,b\nx,1\n"
+```
+
+---
+
 ## std/fs
 
 Import:

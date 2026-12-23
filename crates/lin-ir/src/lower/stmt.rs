@@ -49,7 +49,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
             // during the module pre-scan (so `CallTarget::Direct` references resolve).
             // Reuse that id when lowering the function body, otherwise a fresh id is
             // allocated and the Direct call target points at a non-existent function.
-            if let (TypedExpr::Function { name, params, body, ret_type, captures, span: fn_span, .. }, Some(&fid)) =
+            if let (TypedExpr::Function { name, params, body, ret_type, captures, span: fn_span, thread_bound, .. }, Some(&fid)) =
                 (value, ctx.global_fn_slots.get(slot))
             {
                 // Register default-fill adapters for this top-level function (no-op if it has
@@ -58,7 +58,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                     register_default_adapters(fid, *slot, real_name, params, ret_type, *fn_span, ctx);
                 }
                 let t = lower_function_expr_with_id(
-                    Some(fid), None, name.as_deref(), params, body, ret_type, captures, builder, ctx,
+                    Some(fid), None, name.as_deref(), params, body, ret_type, captures, *thread_bound, builder, ctx,
                 );
                 builder.slots.insert(*slot, t);
             } else {

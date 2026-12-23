@@ -478,13 +478,13 @@ pub enum Instruction {
     /// OWNS one reference per owning capture, so `lin_closure_release` drops it on free. The
     /// lowerer fills these (it knows `is_mutable` + the capture type); cell-pointer captures are
     /// `CaptureRelease::None` (borrow-only — the cell has its own lifecycle).
-    MakeClosure { dst: Temp, func: FuncId, captures: Vec<Temp>, capture_kinds: Vec<CaptureRelease>, ret_ty: Type },
+    MakeClosure { dst: Temp, func: FuncId, captures: Vec<Temp>, capture_kinds: Vec<CaptureRelease>, ret_ty: Type, thread_bound: bool },
     /// result = closure value wrapping an EXTERNAL named function symbol (an imported
     /// top-level function or FFI symbol) referenced as a value rather than called. `sym`
     /// is the mangled/foreign symbol; `ty` is the function's full Lin type (params + ret)
     /// so codegen can build the capture-less boxed-ABI wrapper. Mirrors `MakeClosure` for a
     /// local function, but the callee is resolved by symbol name, not FuncId.
-    MakeNamedClosure { dst: Temp, sym: String, ty: Type },
+    MakeNamedClosure { dst: Temp, sym: String, ty: Type, thread_bound: bool },
     /// result = { fields... }  — allocates object on heap.
     ///
     /// `stack` (sealed-records Stage 4): when `true`, this constructs an all-scalar SEALED record
@@ -542,6 +542,9 @@ pub enum Instruction {
     /// loads the scalar directly. `arr_ty` is the `Array(elem)` type (so codegen recovers the
     /// element fields/stride); `result_ty` is the field's type. Sound only for SCALAR fields (no RC).
     SealedArrayFieldGet { dst: Temp, array: Temp, index: Temp, field: String, arr_ty: Type, result_ty: Type },
+    /// Cache hint in front of an element read in a loop over a record list: fetch the record some elements ahead of
+    /// `index`. Reads one element pointer inside the list's bounds, writes nothing and cannot fault.
+    PrefetchElem { array: Temp, index: Temp, arr_ty: Type },
     /// result = (BOXED `Object[]` array)[index][field] — a single field read of one element of a
     /// BOXED array whose element is a sealed/typed record stored as a heap `LinObject` (the boxed
     /// `Token[]` representation: a record with heap fields, NOT a packed sealed-scalar array).

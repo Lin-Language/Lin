@@ -1386,6 +1386,36 @@ pub fn alias_display_type(ty: &Type, env: &TypeEnv) -> Type {
     go(ty, &alias)
 }
 
+/// Whether converting an `AnyVal` to `target` needs more than a look at the value's kind: it
+/// is, or may be, a list, a tuple or a sum of records. `decl` gives the body of a named type.
+pub fn needs_shape_check(target: &Type, decl: &dyn Fn(&str) -> Option<Type>, depth: usize) -> bool {
+    match target {
+        Type::Array(element) => !element.is_any_val(),
+        Type::FixedArray(_) => true,
+        Type::Union(ms) => {
+            ms.iter().filter(|m| matches!(m, Type::Object { .. } | Type::Named(_))).count() > 1
+                || ms.iter().any(|m| needs_shape_check(m, decl, depth + 1))
+        }
+        Type::Named(n) if depth < 4 => decl(n).is_some_and(|body| needs_shape_check(&body, decl, depth + 1)),
+        _ => false,
+    }
+}
+
+pub fn mentions_function_value(t: &Type, named: &[(String, Type)], seen: &mut Vec<String>) -> bool {
+    match t {
+        Type::Function { .. } => true,
+        Type::Array(e) => mentions_function_value(e, named, seen),
+        Type::FixedArray(es) | Type::Union(es) => es.iter().any(|e| mentions_function_value(e, named, seen)),
+        Type::Object { fields, .. } => fields.values().any(|f| mentions_function_value(f, named, seen)),
+        Type::Map { value, .. } => mentions_function_value(value, named, seen),
+        Type::Named(n) if !seen.contains(n) => {
+            seen.push(n.clone());
+            named.iter().any(|(m, body)| m == n && mentions_function_value(body, named, seen))
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

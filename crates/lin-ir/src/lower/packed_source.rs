@@ -29,8 +29,16 @@ pub(crate) fn version_over_packed_source(
         return None;
     }
     let (base, stages) = match name {
-        "lin_for" | "lin_map" | "lin_filter" | "lin_reduce" => extract_fuse_chain(&args[0], builder, ctx),
-        _ => (&args[0], Vec::new()),
+        "lin_for" | "lin_map" | "lin_filter" | "lin_reduce" => {
+            let initial = if name == "lin_reduce" { vec![&args[1]] } else { Vec::new() };
+            let terminal = terminal_effects(&args[callback], &initial, builder, ctx);
+            extract_fuse_chain(&args[0], &terminal, builder, ctx)
+        }
+        // A search fuses only some chains; any other is lowered whole, as the source.
+        _ => match extract_fuse_chain(&args[0], &terminal_effects(&args[callback], &[], builder, ctx), builder, ctx) {
+            (base, stages) if splices_every_flatmap(&stages) => (base, stages),
+            _ => (&args[0], Vec::new()),
+        },
     };
     let base = base.clone();
     let Type::Array(elem) = base.ty() else { return None };

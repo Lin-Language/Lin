@@ -10,6 +10,9 @@ import { for, range, map } from "std/iter"
 import { keys } from "std/object"
 import { join, byteAt, lengthBytes, substringBytes } from "std/string"
 
+import foreign "lin-runtime"
+  val lin_csv_write: (String[][], Int32, String) => String
+
 // ── byte constants ──────────────────────────────────────────────────────────
 val QUOTE = 34 // "
 val CR = 13    // \r
@@ -18,8 +21,8 @@ val LF = 10    // \n
 // ── options ───────────────────────────────────────────────────────────────
 // Parser/serialiser options; all keys optional (an omitted key reads as `Null`, taking the
 // default). `delimiter` must be a single ASCII byte that is not `"`/CR/LF; `trim` strips ASCII
-// space/tab from unquoted fields. `columns`, when present, limits `recordRows` to only the
-// named columns (others are never allocated).
+// space/tab from unquoted fields. `columns`, when present, limits `recordRows` to only the named
+// columns (others are never allocated) and sets which columns `stringifyRecords` writes, in order.
 export type CsvOptions = { "delimiter": String | Null, "trim": Boolean | Null, "columns": String[] | Null }
 
 // We read the delimiter's first byte once (validated to be a single ASCII byte that is not `"`/CR/LF).
@@ -306,43 +309,9 @@ export val parseWithHeader = (s: String, opts: CsvOptions = {}): { String: Strin
         records
 
 // ── stringify ──────────────────────────────────────────────────────────────
-// True if a field needs quoting: contains the delimiter, a `"`, a CR, or an LF.
-val needsQuote = (field: String, delim: Int32): Boolean =>
-  val n = lengthBytes(field)
-  var special = false
-  range(0, n).for(i =>
-    val b = byteAt(field, i)
-    if b == delim || b == QUOTE || b == CR || b == LF then special = true
-  )
-  return special
-
-// Render one field: quote-iff-special, doubling any embedded `"`.
-val renderField = (field: String, delim: Int32): String =>
-  if needsQuote(field, delim) then
-    val n = lengthBytes(field)
-    val parts: String[] = []
-    push(parts, "\"")
-    var segStart = 0
-    range(0, n).for(i =>
-      if byteAt(field, i) == QUOTE then
-        push(parts, substringBytes(field, segStart, i + 1))
-        push(parts, "\"") // double it
-        segStart = i + 1
-    )
-    push(parts, substringBytes(field, segStart, n))
-    push(parts, "\"")
-    join(parts, "")
-  else
-    field
-
 val delimString = (opts: CsvOptions): String =>
   val d = opts["delimiter"]
   return if d == null then "," else d
-
-// Render one positional row (a `String[]`) as a delimited CSV line, via `map`+`join`.
-val renderRow = (row: String[], delim: Int32, sep: String): String =>
-  val cells: String[] = row.map(field => renderField(field, delim))
-  return join(cells, sep)
 
 // Serialize positional rows to a CSV document. A field is quoted only when it contains the
 // delimiter, a `"`, a CR, or an LF (embedded `"` is doubled); rows are LF-terminated.
@@ -350,38 +319,19 @@ val renderRow = (row: String[], delim: Int32, sep: String): String =>
 // @param opts  accepts `{ delimiter }`; the delimiter defaults to `,`.
 // @returns the CSV text, or "" for no rows.
 export val stringify = (csvRows: String[][], opts: CsvOptions = {}): String =>
-  val delim = optDelimByte(opts)
-  val sep = delimString(opts)
-  return if length(csvRows) == 0 then
-    ""
-  else
-    val lines: String[] = csvRows.map(row => renderRow(row, delim, sep))
-    "${join(lines, "\n")}\n"
+  lin_csv_write(csvRows, optDelimByte(opts), delimString(opts))
 
-// Collect the union of all record keys in the order `keys()` reports them per record. DEVIATION
-// from the proposal: the proposal specifies FIRST-SEEN (insertion) column order, relying on typed
-// `{ String: String }` maps preserving insertion order — but in the current runtime a typed map is
-// a hash map whose `keys()` is in HASH order, not insertion order (a plain `AnyVal` object literal
-// DOES preserve insertion order, but the public signature is `{ String: String }[]`). So the column
-// order is deterministic but follows the map's key-iteration order. The union-of-keys property,
-// missing-column-as-empty-field, and parse∘stringify round-trip all still hold.
-val collectKeys = (records: { String: String }[], header: String[], seen: { String: Boolean }, i: Int32, total: Int32): Null =>
-  if i >= total then
-    null
-  else
-    val ks = keys(records[i])
-    addNewKeys(ks, header, seen, 0, length(ks))
-    collectKeys(records, header, seen, i + 1, total)
+val addKey = (k: String, header: String[], seen: { String: Boolean }): Null =>
+  if seen[k] == null then
+    seen[k] = true
+    push(header, k)
 
-val addNewKeys = (ks: String[], header: String[], seen: { String: Boolean }, j: Int32, kn: Int32): Null =>
-  if j >= kn then
-    null
-  else
-    val k = ks[j]
-    if seen[k] == null then
-      seen[k] = true
-      push(header, k)
-    addNewKeys(ks, header, seen, j + 1, kn)
+// The union of all record keys, in first-seen order.
+val unionKeys = (records: { String: String }[]): String[] =>
+  val header: String[] = []
+  val seen: { String: Boolean } = {}
+  records.for(rec => keys(rec).for(k => addKey(k, header, seen)))
+  return header
 
 // Build the positional row for one record over the resolved `header` (missing key -> ""). Returns a
 // fresh `String[]` via `map` (no captured push).
@@ -391,33 +341,24 @@ val recordRow = (rec: { String: String }, header: String[]): String[] =>
     return if v == null then "" else "${v}"
   )
 
-// Append each record's positional row to `csvRows` (threaded as a parameter).
-val appendRecordRows = (records: { String: String }[], header: String[], csvRows: String[][], i: Int32, total: Int32): Null =>
-  if i >= total then
-    null
-  else
-    push(csvRows, recordRow(records[i], header))
-    appendRecordRows(records, header, csvRows, i + 1, total)
-
-// Serialize keyed records to a CSV document with a header row. The header is the union of all keys
-// across all records; a record missing a column emits an empty field.
+// Serialize keyed records to a CSV document with a header row. A record missing a column emits an
+// empty field.
 // @param records  the records to render.
-// @param opts     accepts `{ delimiter }`; the delimiter defaults to `,`.
-// @returns the CSV text (header line first), or "" for no records. Column order follows the
-//          record map's key-iteration order — deterministic, but not necessarily first-seen.
+// @param opts     accepts `{ delimiter, columns }`; the delimiter defaults to `,`. `columns` names
+//                 the columns to write, in that order, and other fields are left out. When it is
+//                 omitted or empty, every key is written, in first-seen order.
+// @returns the CSV text (header line first), or "" for no records.
 export val stringifyRecords = (records: { String: String }[], opts: CsvOptions = {}): String =>
-  val total = length(records)
-  return if total == 0 then
+  return if length(records) == 0 then
     ""
   else
-    // Header = union of all keys across all records, in first-seen order.
-    val header: String[] = []
-    val seen: { String: Boolean } = {}
-    collectKeys(records, header, seen, 0, total)
-    // Positional rows: header first, then one row per record (missing key -> empty field).
-    val positionalRows: String[][] = []
-    push(positionalRows, header)
-    appendRecordRows(records, header, positionalRows, 0, total)
+    val columns = opts["columns"]
+    val header: String[] = if columns == null || length(columns) == 0 then
+      unionKeys(records)
+    else
+      columns
+    val positionalRows: String[][] = [header]
+    records.for(rec => push(positionalRows, recordRow(rec, header)))
     stringify(positionalRows, opts)
 
 // ── streaming adapters ────────────────────────────────────────────────────────
