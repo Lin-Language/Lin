@@ -4023,9 +4023,10 @@ impl Checker {
                 MapLitEntry::Int(..) | MapLitEntry::Computed(..) => unreachable!("record path has only string keys and spreads"),
             }
         }
-        // Object literal → anonymous structural type. Stage 7 / D2 (decision 2): a literal with no
-        // spread is a packed struct of its inferred field list.
-        let ty = if spreads.is_empty() && !self.dynamic_literal { Type::object_sealing(obj_type) } else { Type::object(obj_type) };
+        // Object literal → anonymous structural type. Stage 7 / D2 (decision 2): a literal is a packed
+        // struct of its inferred field list, unless a spread's fields are only known at run time.
+        let records_only = spreads.iter().all(|s| Type::sealed_fields(&s.ty()).is_some());
+        let ty = if records_only && !self.dynamic_literal { Type::object_sealing(obj_type) } else { Type::object(obj_type) };
         Ok(TypedExpr::MakeObject { fields: typed_fields, spreads, computed_fields: Vec::new(), order, spread_shadows, ty, span })
     }
 

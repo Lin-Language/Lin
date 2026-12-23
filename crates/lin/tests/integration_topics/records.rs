@@ -12069,3 +12069,78 @@ fn test_a_union_shares_or_refuses_a_record_in_every_place_it_flows() {
         assert!(err.contains(&format!("u{n}[\"k\"] = \"ww\"")), "{}, {place} is not refused", UNIONS_OF_A_RECORD[*union].0);
     }
 }
+
+const SPREAD_OF_RECORDS: &str = r#"
+import { print } from "std/io"
+import { range, reduce, map } from "std/iter"
+import { keys } from "std/object"
+import { push } from "std/array"
+type N = { "k": Int32 }
+type P = { "x": Int32, "name": String, "tags": String[], "n": N, "o": Int32 | Null }
+type Q = { "x": Int32, "extra": String }
+val mk = (i: Int32): P => { "x": i, "name": "p${i}", "tags": ["t${i}"], "n": { "k": i }, "o": null }
+val poke = (w: P): Int32 =>
+  w["name"] = "poked"
+  w["x"] = 99
+  return 7
+val after = (w: P): P => { ...w, "x": poke(w) }
+val before = (w: P): P => { "x": poke(w), ...w }
+val p = mk(1)
+print("${after(p)} ${p["name"]}")
+print("${before(mk(2))}")
+val p3 = mk(3)
+val c = { ...p3, "o": 5 }
+p3["n"]["k"] = 30
+push(p3["tags"], "more")
+print("${c}")
+val n: N = { "k": 4 }
+val d = { ...p3, "n": n }
+n["k"] = 40
+print("${d["n"]["k"]}")
+val q: Q = { "x": 8, "extra": "q" }
+print("${{ ...q, ...mk(6) }}")
+print("${keys({ "zz": 1, ...q, "aa": 2 })}")
+var v: P = mk(7)
+val i = { ...v, "x": (v = mk(8))["x"] }
+print("${i["name"]} ${i["x"]} ${v["name"]}")
+val acc = range(0, 200).reduce(mk(0), (acc, r) => { ...acc, "x": acc["x"] + r, "name": "n${r}" })
+print("${acc["x"]} ${acc["name"]}")
+val named = range(0, 50).map(k => mk(k)).map(w => { ...w, "name": "${w["name"]}!" })
+print("${named[49]["name"]}")
+"#;
+
+#[test]
+fn test_a_spread_of_records_reads_each_field_where_the_spread_is_written() {
+    let expected = [
+        r#"{"x": 7, "name": "p1", "tags": ["t1"], "n": {"k": 1}, "o": null} poked"#,
+        r#"{"x": 99, "name": "poked", "tags": ["t2"], "n": {"k": 2}, "o": null}"#,
+        r#"{"x": 3, "name": "p3", "tags": ["t3", "more"], "n": {"k": 30}, "o": 5}"#,
+        "40",
+        r#"{"x": 6, "extra": "q", "name": "p6", "tags": ["t6"], "n": {"k": 6}, "o": null}"#,
+        r#"["zz", "x", "extra", "aa"]"#,
+        "p7 8 p8",
+        "19900 n199",
+        "p49!",
+    ];
+    assert_eq!(run(SPREAD_OF_RECORDS), expected);
+    if let Some(out) = run_asan_case(SPREAD_OF_RECORDS, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// The record a spread builds is written field by field, not merged through a map.
+#[test]
+fn test_a_spread_of_records_builds_the_record_without_a_map() {
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+type P = { "x": Int32, "name": String }
+val named = (p: P): P => { ...p, "x": p["x"] + 1 }
+val moved = (ps: P[]): P[] => ps.map(w => { ...w, "name": "m" })
+val q = { ...named({ "x": 1, "name": "a" }), "extra": 2 }
+print("${moved([named(q)])[0]["x"]} ${q["extra"]}")
+"#,
+    );
+    assert!(!ir.contains("call void @lin_map_merge"), "a spread of records went through a map");
+}
