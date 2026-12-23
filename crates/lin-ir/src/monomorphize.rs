@@ -3258,6 +3258,14 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                             merge_arg_subs(&bound, &a.ty(), &mut subs, &state.bind_env, state.lenient_json);
                         }
                     }
+                    // An argument that is not itself a packed record instantiates the parameter at
+                    // its declared fields, which those bindings complete.
+                    for p in params.iter().filter(|p| generic_record_bound(&p.ty).is_some()) {
+                        let Type::TypeVar(id) = &p.ty else { continue };
+                        if let Some(inst) = subs.get(id).filter(|t| mentions_generic_tv(t)).map(|t| subst_type(t, &subs)) {
+                            subs.insert(*id, inst);
+                        }
+                    }
                     for p in params.iter() {
                         if let Some(id) = &lin_check::compat::hidden_leaf_id(&p.ty) {
                             if !subs.contains_key(id) {
@@ -3645,6 +3653,12 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                                 repoint_call_native(expr, &kept, &ret_type, &body, &subs, spec_slot, call_is_partial_app);
                             } else {
                                 repoint_call_native(expr, &params, &ret_type, &body, &subs, spec_slot, call_is_partial_app);
+                            }
+                            // Only a call of the specialisation being built is a jump back to its entry.
+                            if state.generics.get(&gslot).is_some_and(|g| has_hidden_record_param(&g.func))
+                                && state.current_spec.as_ref().is_some_and(|k| state.specs[k].slot != spec_slot)
+                            {
+                                clear_self_tail_call(expr);
                             }
                         } else {
                             // Budget exceeded: fall back to one shared boxed copy of the original.
@@ -4978,6 +4992,15 @@ fn repr_differs(a: &Type, b: &Type) -> bool {
     is_boxed(a) != is_boxed(b)
 }
 
+/// Mark the call under `expr` (itself, or inside the conversion of its result) as an ordinary call.
+fn clear_self_tail_call(expr: &mut TypedExpr) {
+    match expr {
+        TypedExpr::Call { is_tail, .. } => *is_tail = false,
+        TypedExpr::Coerce { expr, .. } => clear_self_tail_call(expr),
+        _ => {}
+    }
+}
+
 /// Rewrite `expr` (a generic Call) into a boxed/type-erased call to the kept generic original.
 ///
 /// The call's `func` is repointed at the generic original's slot with the *generic* (TypeVar)
@@ -4993,12 +5016,11 @@ fn boxed_fallback_call(
     state: &mut MonoState<'_>,
     is_partial_app: bool,
 ) {
-    let TypedExpr::Call { func, result_type, is_tail, .. } = expr else { return };
-    // A specialisation calling the shared copy of its own generic calls another function, so it
-    // cannot be compiled as a jump back to its own entry.
-    if state.current_spec.is_some() && state.current_source == Some(gslot) {
-        *is_tail = false;
+    // The shared copy is never the function being built.
+    if state.current_spec.is_some() {
+        clear_self_tail_call(expr);
     }
+    let TypedExpr::Call { func, result_type, .. } = expr else { return };
     let concrete_result = result_type.clone();
     let required = params.iter().filter(|p| p.default.is_none()).count();
     // Give the func LocalGet the generic original's slot + generic signature so lowering uses the

@@ -10508,3 +10508,20 @@ var sum = 0
     assert!(stderr.contains("exceeded the specialization budget of 4"), "{stderr}");
     assert_eq!(out, vec!["3240"]);
 }
+
+// Mutual recursion that wraps the parameter in a list and in a record, and a self-call with the two
+// type parameters swapped (#1114).
+#[test]
+fn test_wrapping_and_swapping_recursion_through_generic_record_parameters() {
+    check_shared(
+        r##"import { print } from "std/io"
+val g = <T>(h: { "p": T }, n: Int32): Int32 => if n == 0 then 9 else k({ "p": [h] }, n - 1)
+val k = <T>(h: { "p": T }, n: Int32): Int32 => if n == 0 then 10 else g({ "p": { "v": h } }, n - 1)
+val two = <A, B>(h: { "a": A, "b": B }, n: Int32): Int32 =>
+  if n == 0 then 11 else two({ "a": h["b"], "b": h["a"] }, n - 1)
+print(g({ "p": 1 }, 51))
+print(two({ "a": 1, "b": "s" }, 2001))
+"##,
+        &["10", "11"],
+    );
+}
