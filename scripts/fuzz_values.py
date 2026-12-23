@@ -764,7 +764,10 @@ def recursive_case(rng):
     # The write shows through the name the value was declared under.
     text += "f(source)\nprint(toString(source))\n"
     shown = out if ok else ["no"]
-    return {"code": text, "expect": [(shown + [show(after if ok else value)], False)]}
+    # A tagged sum becomes a copy as an AnyVal. Remove #1218 from KNOWN_OPEN to check these writes.
+    copied = ok and name in ("Ex", "Knot") and after != value
+    return {"code": text, "expect": [(shown + [show(after if ok else value)], False)],
+            "known": lambda keep: ["#1218"] if copied else []}
 
 
 def element_type(v):
@@ -2740,7 +2743,7 @@ def window_case(rng):
 
 # Open issues a program can reach. Programs that reach one are not run; they are counted by issue.
 KNOWN_OPEN = {
-    "#1218": "a discriminated union widened to a larger union and back is copied",
+    "#1218": "a discriminated union widened to a larger union or to AnyVal is copied",
 }
 
 WRITE_TYPES = {
@@ -3173,6 +3176,27 @@ class Runner:
         errors = [block for block in re.split(r"(?m)^(?=\S*Error|\S*Warning|Advice)", log) if "Error" in block[:40]]
         return ({int(n) for block in errors for n in re.findall(r"a\.lin:(\d+):", block)} if found.returncode else set()), log
 
+    def compiles(self, text, tag, files=None):
+        """The log of a build the compiler broke on, optimised or not; a refusal is no failure."""
+        work = os.path.join(self.args.out, "work", tag)
+        os.makedirs(work, exist_ok=True)
+        try:
+            for name, content in (files or {"a.lin": text}).items():
+                with open(os.path.join(work, name), "w") as f:
+                    f.write(content)
+            for extra in ({}, {"LIN_NO_OPT": "1"}):
+                built = subprocess.run([self.args.lin, "build", os.path.join(work, "a.lin"), "-o",
+                                        os.path.join(work, "a.bin")], env=dict(self.env, **extra),
+                                       capture_output=True, text=True, errors="replace", timeout=180, cwd=work)
+                log = built.stdout + built.stderr
+                if built.returncode != 0 and broke(built.returncode, log):
+                    return log[-800:]
+            return ""
+        except subprocess.TimeoutExpired:
+            return "build timeout"
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
     def check(self, text, expect, tag, as_json=False, files=None, faults_ok=False):
         work = os.path.join(self.args.out, "work", tag)
         os.makedirs(work, exist_ok=True)
@@ -3424,7 +3448,12 @@ def main():
         except (KeyError, IndexError):
             return index, family, "skip", "", ""
         as_json = case.get("json", False)
-        if "known" in case and case["known"](keep):
+        if "known" in case and any(issue in KNOWN_OPEN for issue in case["known"](keep)):
+            # Not run, but it must still build.
+            files = dict(case["files"], **{"a.lin": text}) if "build" in case else case.get("files")
+            broken = runner.compiles(text, str(index), files)
+            if broken:
+                return index, family, "build-crash", broken, text
             return index, family, "skip-known-" + "-".join(case["known"](keep)), "", ""
         files = dict(case["files"], **{"a.lin": text}) if "build" in case else case.get("files")
         faults_ok = case.get("faults_ok", False)
