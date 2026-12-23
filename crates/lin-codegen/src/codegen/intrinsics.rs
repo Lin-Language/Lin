@@ -1955,21 +1955,15 @@ impl<'ctx> Codegen<'ctx> {
                 let boxer = self.get_or_declare_fn(boxer, ptr_ty.fn_type(&[ptr_ty.into()], false));
                 self.builder.call(boxer, &[args[0].into()], "box_sum").try_as_basic_value().unwrap_basic()
             }
-            Intrinsic::NarrowList { target } => {
-                let list = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
-                match self.shape_of(target) {
-                    Some(shape) => {
-                        let narrow = self.get_or_declare_fn("lin_view_narrow_list", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                        self.builder
-                            .call(narrow, &[list.into(), shape.into()], "narrow_list")
-                            .try_as_basic_value()
-                            .unwrap_basic()
-                    }
-                    None => {
-                        self.emit_rc_retain_inline(list.into_pointer_value());
-                        list
-                    }
-                }
+            Intrinsic::Narrow { target, boxed } => {
+                let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
+                let name = if *boxed { "lin_view_narrow_boxed" } else { "lin_view_narrow_list" };
+                let shape = self.shape_of(target).unwrap_or_else(|| ptr_ty.const_null());
+                let narrow = self.get_or_declare_fn(name, ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                self.builder
+                    .call(narrow, &[value.into(), shape.into()], "narrow")
+                    .try_as_basic_value()
+                    .unwrap_basic()
             }
             Intrinsic::CheckShape { target, named_defs } => {
                 if let Some(value) = args.first().copied() {

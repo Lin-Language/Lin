@@ -674,6 +674,7 @@ impl Checker {
         match t {
             Type::Array(e) => !e.is_any_val(),
             Type::Map { value, .. } => !value.is_any_val(),
+            Type::FixedArray(_) => true,
             Type::Union(ms) => ms.iter().any(Self::holds_container_member),
             _ => false,
         }

@@ -260,7 +260,9 @@ pub enum Intrinsic {
     BoxSum,
     /// The list argument, or a read-only copy of it when it was declared with wider elements than
     /// `target` allows. Returns an owned reference.
-    NarrowList {
+    Narrow {
+        /// The argument is a boxed value, not a list held as itself.
+        boxed: bool,
         target: Box<Type>,
     },
     /// Fault unless the `AnyVal` argument has the shape of `target`. Changes nothing.
@@ -1007,7 +1009,7 @@ fn view_targets<'a>(modules: &'a [&'a LinModule]) -> impl Iterator<Item = ViewTa
         Instruction::CallIntrinsic { intrinsic: Intrinsic::FromJson { view: true, target, named_defs, .. }, .. } => {
             Some((&**target, named_defs.as_slice()))
         }
-        Instruction::CallIntrinsic { intrinsic: Intrinsic::NarrowList { target }, .. } => Some((&**target, &[][..])),
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::Narrow { target, .. }, .. } => Some((&**target, &[][..])),
         _ => None,
     })
 }

@@ -84,10 +84,29 @@ fn escapes_as_other_storage(ty: &Type, records: bool) -> bool {
     }
 }
 
+/// Whether an `AnyVal` converted to `ty` may share a list or map its owner declared with wider
+/// elements.
+pub(crate) fn may_share_wider(ty: &Type) -> bool {
+    match ty {
+        Type::Array(e) => !e.is_any_val(),
+        Type::Map { value, .. } => !value.is_any_val(),
+        Type::FixedArray(es) => es.iter().any(|e| {
+            any_part(e, &mut Vec::new(), &|t| matches!(t, Type::Array(_) | Type::Map { .. } | Type::Object { .. } | Type::Named(_)))
+        }),
+        Type::Union(vs) => vs.iter().any(may_share_wider),
+        _ => false,
+    }
+}
+
 /// Whether `ty` is a list whose storage `is` accepts as it stands, but which its owner may have
 /// declared with wider elements.
 fn is_plain_list(ty: &Type) -> bool {
-    matches!(ty, Type::Array(e) if !e.is_any_val()) && !escapes_as_other_storage(ty, true)
+    let list = match ty {
+        Type::Array(e) => !e.is_any_val(),
+        Type::FixedArray(es) => es.iter().any(|e| matches!(e, Type::Array(_) | Type::Map { .. })),
+        _ => false,
+    };
+    list && !escapes_as_other_storage(ty, true)
 }
 
 /// The type `slot` is stored at.
@@ -200,7 +219,7 @@ pub(crate) fn lower_read(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut 
         let narrowed = builder.alloc_temp(expr.ty());
         builder.emit(Instruction::CallIntrinsic {
             dst: narrowed,
-            intrinsic: Intrinsic::NarrowList { target: Box::new(expr.ty()) },
+            intrinsic: Intrinsic::Narrow { boxed: false, target: Box::new(expr.ty()) },
             args: vec![list],
             ret_ty: expr.ty(),
         });

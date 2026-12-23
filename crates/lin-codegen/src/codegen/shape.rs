@@ -16,7 +16,7 @@ impl<'ctx> Codegen<'ctx> {
             return Some(global.as_pointer_value());
         }
         let members: &[Type] = match ty {
-            _ if Type::sum_type_eligible(ty) => return None,
+            _ if Type::sum_type_eligible(ty) => return Some(self.undescribed_shape()),
             Type::Union(members) => members,
             single => std::slice::from_ref(single),
         };
@@ -70,11 +70,19 @@ impl<'ctx> Codegen<'ctx> {
                     records += 1;
                     if let Some(fields) = Self::sealed_fields(member).cloned() {
                         record = self.sealed_named_descriptor(&fields);
+                    } else if let Type::Object { fields, .. } = member {
+                        if fields.values().any(Self::holds_container) {
+                            accepts |= bits::UNDESCRIBED;
+                        }
                     }
                 }
                 Type::Function { .. } => accepts |= bits::FUNCTION,
-                _ => return None,
+                Type::TypeVar(_) => return None,
+                _ => return Some(self.undescribed_shape()),
             }
+        }
+        if lists > 1 || maps > 1 || records > 1 {
+            accepts |= bits::UNDESCRIBED;
         }
         let i32_ty = self.context.i32_type();
         let value = self.context.const_struct(
@@ -94,18 +102,48 @@ impl<'ctx> Codegen<'ctx> {
         Some(global.as_pointer_value())
     }
 
+    /// The shape of a type no shape describes: it accepts anything and proves nothing.
+    fn undescribed_shape(&mut self) -> inkwell::values::PointerValue<'ctx> {
+        const NAME: &str = "__shape_undescribed";
+        if let Some(global) = self.module.get_global(NAME) {
+            return global.as_pointer_value();
+        }
+        let i32_ty = self.context.i32_type();
+        let null = self.context.ptr_type(AddressSpace::default()).const_null();
+        let value = self.context.const_struct(
+            &[
+                i32_ty.const_int(u64::from(bits::UNDESCRIBED * 2 - 1), false).into(),
+                i32_ty.const_zero().into(),
+                null.into(),
+                null.into(),
+                null.into(),
+            ],
+            false,
+        );
+        let global = self.module.add_global(value.get_type(), None, NAME);
+        global.set_initializer(&value);
+        global.set_constant(true);
+        global.set_alignment(8);
+        global.as_pointer_value()
+    }
+
     /// Whether [`Self::shape_of`] has a shape for `ty`.
     fn has_shape(ty: &Type) -> bool {
-        let known = |member: &Type| {
-            member.is_flat_scalar()
-                || matches!(member, Type::Bool | Type::Null | Type::Str | Type::StrLit(_) | Type::IntLit(_))
-                || matches!(member, Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } | Type::Object { .. } | Type::Function { .. })
-        };
-        !Type::sum_type_eligible(ty)
-            && match ty {
-                Type::Union(members) => members.iter().all(known),
-                single => known(single),
-            }
+        match ty {
+            Type::TypeVar(_) => false,
+            Type::Union(members) => members.iter().all(Self::has_shape),
+            _ => true,
+        }
+    }
+
+    /// Whether a value of type `ty` is, or holds in a field or position, a list or map.
+    fn holds_container(ty: &Type) -> bool {
+        match ty {
+            Type::Array(_) | Type::Map { .. } | Type::Named(_) => true,
+            Type::FixedArray(members) | Type::Union(members) => members.iter().any(Self::holds_container),
+            Type::Object { fields, .. } => fields.values().any(Self::holds_container),
+            _ => false,
+        }
     }
 
     /// Whether a value of type `ty` holds, as a list or a map, a container that needs to know the
@@ -132,7 +170,7 @@ impl<'ctx> Codegen<'ctx> {
         boxed: BasicValueEnum<'ctx>,
         ty: &Type,
     ) -> Option<inkwell::values::PointerValue<'ctx>> {
-        if !boxed.is_pointer_value() || !Self::takes_a_shape(ty) {
+        if !boxed.is_pointer_value() || !Self::holds_container(ty) {
             return None;
         }
         let shape = self.shape_of(ty)?;

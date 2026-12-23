@@ -1066,6 +1066,47 @@ f(m)
     }
 }
 
+// What no shape describes (a discriminated union, a tuple, a container in a record held in a map) is
+// copied, so a write by the typed owner afterwards is not seen.
+#[test]
+fn test_an_owner_write_after_the_test_is_not_seen_where_a_shape_cannot_tell() {
+    // (the owner's type, the type tested, the owner's value, the owner's write, the read)
+    let cases = [
+        ("{ String: A | B | C }", "{ String: A | B }", r#"{ "q": a }"#, r#"m["q"] = c"#, r#"u["q"]"#),
+        ("(A | B | C)[]", "(A | B)[]", "[a]", "m.push(c)", "u"),
+        ("{ String: (A | B | C)[] }", "{ String: (A | B)[] }", r#"{ "q": [a] }"#, r#"m["q"] = [c]"#, "u"),
+        ("[(String | Int32)[], Int32]", "[String[], Int32]", r#"[["s"], 1]"#, "val o = m[0]\n    o.push(5)", "u[0]"),
+        ("[{ String: String | Int32 }, Int32]", "[{ String: String }, Int32]", r#"[{ "q": "s" }, 1]"#, "val o = m[0]\n    o[\"q\"] = 5", "u[0]"),
+        (r#"[{ "f": String | Int32 }, Int32]"#, r#"[{ "f": String }, Int32]"#, r#"[{ "f": "s" }, 1]"#, "val o = m[0]\n    o[\"f\"] = 5", "u[0]"),
+        (r#"[[{ "f": String | Int32 }, Int32], Int32]"#, r#"[[{ "f": String }, Int32], Int32]"#, r#"[[{ "f": "s" }, 1], 2]"#, "val t = m[0]\n    val o = t[0]\n    o[\"f\"] = 5", "u[0]"),
+        (r#"{ String: { "f": (String | Int32)[] } }"#, r#"{ String: { "f": String[] } }"#, r#"{ "q": { "f": ["s"] } }"#, "val o = m[\"q\"]\n    if o != null then o[\"f\"].push(5)", "u"),
+    ];
+    for (owner, tested, value, write, read) in cases {
+        let program = format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type A = {{ "t": "a", "s": String }}
+type B = {{ "t": "b", "n": Int32 }}
+type C = {{ "t": "c", "s": Int32 }}
+val a: A = {{ "t": "a", "s": "s" }}
+val c: C = {{ "t": "c", "s": 5 }}
+val m: {owner} = {value}
+val f = (v: AnyVal) =>
+  if v is {tested} then
+    val u: {tested} = v
+    print("${{{read}}}")
+    {write}
+    print("${{{read}}}")
+f(m)
+"#
+        );
+        let out = run(&program);
+        assert_eq!(out.len(), 2, "{owner} as {tested}: {out:?}");
+        assert_eq!(out[0], out[1], "{owner} as {tested}");
+    }
+}
+
 // A record entry that is parsed data can change under its owner, so it is copied too.
 #[test]
 fn test_parsed_records_in_a_map_are_copied_by_the_is_test() {
@@ -1089,6 +1130,26 @@ f(data)
     assert!(err.contains("fromJson"), "{err}");
     let err = run_expecting_fault(&program("    val r = u[\"q\"]\n    if r != null then r[\"x\"] = 9"));
     assert!(err.contains("fromJson"), "{err}");
+}
+
+// An implicit `AnyVal` conversion shares under the same rule as an `is` test.
+#[test]
+fn test_a_container_declared_wider_than_an_implicit_conversion_is_copied() {
+    let out = run(r#"
+import { print } from "std/io"
+import { push } from "std/array"
+val list: (String | Int32)[] = ["a"]
+val pair: [(String | Int32)[], Int32] = [["b"], 1]
+val f = (v: AnyVal, w: AnyVal) =>
+  val u: String[] = v
+  val t: [String[], Int32] = w
+  list.push(5)
+  val o = pair[0]
+  o.push(5)
+  print("${u} ${t}")
+f(list, pair)
+"#);
+    assert_eq!(out, [r#"["a"] [["b"], 1]"#]);
 }
 
 // A container that accepts no more than the test asks for is shared, and stays writable.

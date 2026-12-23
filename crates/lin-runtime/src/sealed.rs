@@ -565,7 +565,7 @@ pub use lin_common::tags::{
 /// pad]`) so that every `nested_ptr` lands on an 8-byte boundary — macOS ld64 rejects misaligned
 /// pointer relocations. Hence the returned next-offset is rounded UP to the next multiple of 8.
 #[inline]
-unsafe fn read_named_field(base: *const u8, cur: usize) -> (u32, u32, *const u8, &'static str, usize) {
+pub(crate) unsafe fn read_named_field(base: *const u8, cur: usize) -> (u32, u32, *const u8, &'static str, usize) {
     #[cfg(test)]
     ROWS_READ.with(|n| n.set(n.get() + 1));
     let offset = (base.add(cur) as *const u32).read_unaligned();

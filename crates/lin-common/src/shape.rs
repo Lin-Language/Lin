@@ -10,6 +10,9 @@ pub const STRING: u32 = 16;
 pub const LIST: u32 = 32;
 pub const OBJECT: u32 = 64;
 pub const FUNCTION: u32 = 128;
+/// The type has parts a [`Shape`] cannot state (a tuple, a union of several records, lists or maps, a
+/// recursive type), so it proves nothing about what a container holds. Stores are not narrowed by it.
+pub const UNDESCRIBED: u32 = 256;
 
 /// A number of any kind: a whole decimal may go into an integer, and any integer into a decimal.
 pub const NUMBER: u32 = INT | FLOAT;
