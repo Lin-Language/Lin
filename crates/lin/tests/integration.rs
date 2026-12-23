@@ -3085,3 +3085,5 @@ mod thread_var_closures;
 mod sum_child_reads;
 #[path = "integration_topics/int_tagged_literals.rs"]
 mod int_tagged_literals;
+#[path = "integration_topics/spread_sum_append.rs"]
+mod spread_sum_append;
