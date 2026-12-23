@@ -5487,3 +5487,62 @@ print(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pairs(pa
 "#);
     assert!(!ok && errors.contains("expected [K, V][]"), "{errors}");
 }
+
+/// A written callback, an `if` and a `match` are given the same hint as a call argument.
+#[test]
+fn test_generic_pair_parameter_types_callbacks_and_branches() {
+    let output = run(r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { length } from "std/array"
+import { fromEntries } from "std/object"
+type R = { "s": String, "n": Int32 }
+val rs: R[] = [{ "s": "a", "n": 1 }, { "s": "b", "n": 2 }]
+val take = <K, V>(p: [K, V][]): Int32 => 1
+val ap = <A, B>(x: A, f: (A) => [A, B]): B => f(x)[1]
+print(ap(2, x => [x, "r${x}"]))
+print(ap(2, x => [x, x > 1]))
+val flag = rs.length() > 0
+print(take(if flag then rs.map(x => [x["s"], x]) else []))
+val a = (if flag then rs.map(x => [x["s"], x["n"]]) else rs.map(x => ["z", x["n"]])).fromEntries()
+print(a)
+val b = fromEntries(match rs.length()
+  is 0 => []
+  else => rs.map(x => [x["s"], x["n"]])
+)
+print(b)
+"#);
+    assert_eq!(output, ["r2", "true", "1", r#"{"a": 1, "b": 2}"#, r#"{"a": 1, "b": 2}"#]);
+}
+
+#[test]
+fn test_generic_pair_callbacks_and_branches_nested_thirty_deep() {
+    let (ok, errors) = check_source(r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { length } from "std/array"
+import { fromEntries } from "std/object"
+type R = { "s": String, "n": Int32 }
+val rs: R[] = [{ "s": "a", "n": 1 }, { "s": "b", "n": 2 }]
+val take = <K, V>(p: [K, V][]): Int32 => 1
+val ap = <A, B>(x: A, f: (A) => [A, B]): B => f(x)[1]
+print(ap(1, x29 => [x29, ap(1, x28 => [x28, ap(1, x27 => [x27, ap(1, x26 => [x26, ap(1, x25 => [x25, ap(1, x24 => [x24, ap(1, x23 => [x23, ap(1, x22 => [x22, ap(1, x21 => [x21, ap(1, x20 => [x20, ap(1, x19 => [x19, ap(1, x18 => [x18, ap(1, x17 => [x17, ap(1, x16 => [x16, ap(1, x15 => [x15, ap(1, x14 => [x14, ap(1, x13 => [x13, ap(1, x12 => [x12, ap(1, x11 => [x11, ap(1, x10 => [x10, ap(1, x9 => [x9, ap(1, x8 => [x8, ap(1, x7 => [x7, ap(1, x6 => [x6, ap(1, x5 => [x5, ap(1, x4 => [x4, ap(1, x3 => [x3, ap(1, x2 => [x2, ap(1, x1 => [x1, ap(1, x0 => [x0, 2])])])])])])])])])])])])])])])])])])])])])])])])])])])])])]))
+print(take(if true then rs.map(x29 => [x29, take(if true then rs.map(x28 => [x28, take(if true then rs.map(x27 => [x27, take(if true then rs.map(x26 => [x26, take(if true then rs.map(x25 => [x25, take(if true then rs.map(x24 => [x24, take(if true then rs.map(x23 => [x23, take(if true then rs.map(x22 => [x22, take(if true then rs.map(x21 => [x21, take(if true then rs.map(x20 => [x20, take(if true then rs.map(x19 => [x19, take(if true then rs.map(x18 => [x18, take(if true then rs.map(x17 => [x17, take(if true then rs.map(x16 => [x16, take(if true then rs.map(x15 => [x15, take(if true then rs.map(x14 => [x14, take(if true then rs.map(x13 => [x13, take(if true then rs.map(x12 => [x12, take(if true then rs.map(x11 => [x11, take(if true then rs.map(x10 => [x10, take(if true then rs.map(x9 => [x9, take(if true then rs.map(x8 => [x8, take(if true then rs.map(x7 => [x7, take(if true then rs.map(x6 => [x6, take(if true then rs.map(x5 => [x5, take(if true then rs.map(x4 => [x4, take(if true then rs.map(x3 => [x3, take(if true then rs.map(x2 => [x2, take(if true then rs.map(x1 => [x1, take(if true then rs.map(x0 => [x0, 2]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else [])]) else []))
+"#);
+    assert!(ok, "{errors}");
+}
+
+/// A `val` keeps its list type, and the error says what to declare it as.
+#[test]
+fn test_list_val_given_as_pairs_says_what_to_declare() {
+    let (ok, errors) = check_source(r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { length } from "std/array"
+import { fromEntries } from "std/object"
+type R = { "s": String, "n": Int32 }
+val rs: R[] = [{ "s": "a", "n": 1 }, { "s": "b", "n": 2 }]
+val take = <K, V>(p: [K, V][]): Int32 => 1
+val ap = <A, B>(x: A, f: (A) => [A, B]): B => f(x)[1]
+val ps = rs.map(x => [x["s"], x])
+print(ps.fromEntries())
+"#);
+    assert!(!ok && errors.contains("write `val ps: [String, R][] = ...`"), "{errors}");
+}

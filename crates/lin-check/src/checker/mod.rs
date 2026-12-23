@@ -356,13 +356,16 @@ pub struct Checker {
     /// The type a callback's literal-bound result was widened to, by the callback's span, so a
     /// call typed again (inside an enclosing callback) does not rediscover it at every level.
     widened_literal_callbacks: std::collections::HashMap<(u32, u32), Type>,
-    /// The tuple-shaped result expected of the next call inferred (see `pair_shape`).
-    shape_hint: Option<Type>,
+    /// The tuple-shaped result expected of the calls at these positions (see `pair_shape`).
+    call_shapes: std::collections::HashMap<(u32, u32), Type>,
     /// The unknowns standing in hints, which must not reach a type the program is given.
     shape_vars: std::collections::HashSet<u32>,
-    /// The same for the callbacks at these positions, and whether the calls at these positions need it.
+    /// The same for the callbacks at these positions, and whether the arguments at these positions
+    /// need a hint.
     callback_shapes: std::collections::HashMap<(u32, u32), Type>,
-    shaped_calls: std::collections::HashMap<(u32, u32), bool>,
+    shaped_args: std::collections::HashMap<(u32, u32), bool>,
+    /// The initialisers of unannotated `val`s holding lists of lists, by slot.
+    list_vals: std::collections::HashMap<usize, lin_parse::ast::Expr>,
     /// What `explain_fold_mismatch` answered for an error, by its span and message.
     fold_explanations: std::collections::HashMap<(u32, u32, String), Diagnostic>,
     /// Set while an expression is inferred under an expected type that mentions a function type: a bare generic
@@ -595,10 +598,11 @@ impl Checker {
             seed_hint_only: false,
             check_callback_body: false,
             widened_literal_callbacks: Default::default(),
-            shape_hint: None,
+            call_shapes: Default::default(),
             shape_vars: Default::default(),
             callback_shapes: Default::default(),
-            shaped_calls: Default::default(),
+            shaped_args: Default::default(),
+            list_vals: Default::default(),
             fold_explanations: Default::default(),
             function_typed_context: false,
             reported_shadow_spans: std::collections::HashSet::new(),

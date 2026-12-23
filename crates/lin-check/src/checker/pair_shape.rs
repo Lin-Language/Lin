@@ -1,13 +1,15 @@
-//! A hint for a call whose result must hold pairs where its own inference would make lists:
-//! `take(xs.map(x => [f(x), x]))` with `take: <K, V>([K, V][]) => ..`.
+//! A hint for an argument that must hold pairs where its own inference would make lists:
+//! `take(xs.map(x => [f(x), x]))` with `take: <K, V>([K, V][]) => ..`, or `ap(x, y => [y, y])` with
+//! `ap: <A, B>(A, (A) => [A, B]) => ..`.
 //!
 //! The hint is the parameter's type with every unknown renamed to a fresh variable. It travels from a
 //! call's declared result to its arguments, and reaches a callback's result, where a list literal is
-//! then checked as a tuple. It is only tried once the call without it does not fit, so it never
+//! then checked as a tuple. It is only tried once the argument without it does not fit, so it never
 //! changes how a program that already checks is typed.
 
 use std::collections::HashMap;
 
+use lin_common::Span;
 use lin_parse::ast::Expr;
 
 use super::helpers::apply_type_subs;
@@ -68,7 +70,7 @@ impl Checker {
                         self.callback_shapes.insert((span.start, span.end), apply_type_subs(ret, shaped));
                         None
                     }
-                    (Expr::Call { .. } | Expr::DotCall { .. }, _) if mentions(param) => {
+                    (arg, _) if yields_calls(arg) && mentions(param) => {
                         Some(apply_type_subs(param, shaped))
                     }
                     _ => None,
@@ -77,57 +79,135 @@ impl Checker {
             .collect()
     }
 
-    /// Infer the call `arg`, handed to a parameter of type `param`. Where it does not check, or its
-    /// result has a list in a place that `param` has a tuple, infer it again with that as a hint.
+    /// Infer `arg`, a call or a branch or block that yields one, handed to a parameter of type
+    /// `param`.
     pub(super) fn infer_call_argument(&mut self, arg: &Expr, param: &Type, hint: Option<Type>) -> Result<TypedExpr, Diagnostic> {
-        // A callback's hint does not outlive the argument it was found for.
-        let shapes = self.callback_shapes.clone();
-        let typed = self.infer_shaped_argument(arg, param, hint, &shapes);
-        self.callback_shapes = shapes;
-        typed
+        self.infer_shaped(arg, param, hint, true, |ty| ty.clone(), |checker| checker.infer_expr(arg))
     }
 
-    fn infer_shaped_argument(
+    /// Type the callback `arg`, whose parameter declares the result `wanted`, by `run`.
+    pub(super) fn type_shaped_callback(
         &mut self,
         arg: &Expr,
-        param: &Type,
+        wanted: &Type,
+        run: impl FnMut(&mut Self) -> Result<TypedExpr, Diagnostic>,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let result = |ty: &Type| match ty {
+            Type::Function { ret, .. } => (**ret).clone(),
+            other => other.clone(),
+        };
+        self.infer_shaped(arg, wanted, None, false, result, run)
+    }
+
+    /// Run `run`, and where what it yields has a list in a place that `wanted` has a tuple (or, for
+    /// `retry_on_error`, does not check), run it again with that as a hint.
+    fn infer_shaped(
+        &mut self,
+        arg: &Expr,
+        wanted: &Type,
         hint: Option<Type>,
-        shapes: &HashMap<(u32, u32), Type>,
+        retry_on_error: bool,
+        result: impl Fn(&Type) -> Type,
+        mut run: impl FnMut(&mut Self) -> Result<TypedExpr, Diagnostic>,
     ) -> Result<TypedExpr, Diagnostic> {
         let key = (arg.span().start, arg.span().end);
-        // What an earlier attempt found, so that nested calls are not tried both ways at every level.
-        let known = self.shaped_calls.get(&key).copied();
-        let hint = hint.or_else(|| (known == Some(true)).then(|| self.shape_of(param)));
+        // What an earlier attempt found, so that nested arguments are not tried both ways at every
+        // level.
+        let known = self.shaped_args.get(&key).copied();
+        let hint = hint.or_else(|| (known == Some(true)).then(|| self.shape_of(wanted)));
         if let Some(hint) = hint {
-            return self.infer_with_shape(arg, hint);
+            return self.run_hinted(arg, hint, &mut run);
         }
-        if known == Some(false) || !holds_tuple(param) {
-            return self.infer_expr(arg);
+        if known == Some(false) || !holds_tuple(wanted) || self.callback_shapes.contains_key(&key) {
+            return run(self);
         }
         let before = self.checker_state_snapshot();
-        let first = self.infer_expr(arg);
-        if first.as_ref().is_ok_and(|typed| !lists_for_tuples(param, &typed.ty())) {
-            return first;
+        let first = run(self);
+        let fits = |typed: &TypedExpr| !lists_for_tuples(wanted, &result(&typed.ty()));
+        match &first {
+            Ok(typed) if fits(typed) => return first,
+            Err(_) if !retry_on_error => return first,
+            _ => {}
         }
         self.restore_checker_state(before.clone());
-        let hint = self.shape_of(param);
-        self.shaped_calls.insert(key, true);
-        match self.infer_with_shape(arg, hint) {
-            Ok(shaped) if !lists_for_tuples(param, &shaped.ty()) => Ok(shaped),
+        let hint = self.shape_of(wanted);
+        self.shaped_args.insert(key, true);
+        match self.run_hinted(arg, hint, &mut run) {
+            Ok(shaped) if fits(&shaped) => Ok(shaped),
             _ => {
                 self.restore_checker_state(before);
-                self.callback_shapes = shapes.clone();
-                self.shaped_calls.insert(key, false);
-                self.infer_expr(arg)
+                self.shaped_args.insert(key, false);
+                run(self)
             }
         }
     }
 
-    fn infer_with_shape(&mut self, arg: &Expr, hint: Type) -> Result<TypedExpr, Diagnostic> {
-        self.shape_hint = Some(hint);
-        let typed = self.infer_expr(arg);
-        self.shape_hint = None;
+    /// Run `run` with `hint` for what `arg` yields. No hint outlives its argument.
+    fn run_hinted(
+        &mut self,
+        arg: &Expr,
+        hint: Type,
+        run: &mut impl FnMut(&mut Self) -> Result<TypedExpr, Diagnostic>,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let calls = self.call_shapes.clone();
+        let callbacks = self.callback_shapes.clone();
+        if let Expr::Function { span, .. } = arg {
+            self.callback_shapes.insert((span.start, span.end), hint);
+        } else {
+            for_each_yielded_call(arg, &mut |span| {
+                self.call_shapes.insert((span.start, span.end), hint.clone());
+            });
+        }
+        let typed = run(self);
+        self.call_shapes = calls;
+        self.callback_shapes = callbacks;
         typed
+    }
+
+    /// What to write on the `val` named `name` for it to hold the tuples `param` wants.
+    pub(super) fn val_tuple_help(&mut self, arg: &Expr, param: &Type, actual: &Type) -> Option<String> {
+        let Expr::Ident(name, _) = arg else { return None };
+        if !lists_for_tuples(param, actual) {
+            return None;
+        }
+        let slot = self.env.lookup(name)?.slot;
+        let value = self.list_vals.get(&slot)?.clone();
+        let before = self.checker_state_snapshot();
+        let shape = self.shape_of(param);
+        let typed = self.run_hinted(&value, shape, &mut |checker| checker.infer_expr(&value));
+        self.restore_checker_state(before);
+        let written = typed
+            .ok()
+            .map(|typed| typed.ty())
+            .filter(|ty| !lists_for_tuples(param, ty) && !ty.contains_type_var())
+            .map(|ty| ty.to_string());
+        Some(match written {
+            Some(ty) => format!("a `val` keeps the type it was declared with: write `val {name}: {ty} = ...`"),
+            None => format!(
+                "a `val` keeps the type it was declared with, and a list written in it is a list, not a tuple: \
+                 annotate `{name}` with a tuple type such as `[String, Int32][]`"
+            ),
+        })
+    }
+}
+
+/// Whether `expr` is a call, or a branch or block whose value can be one.
+pub(super) fn yields_calls(expr: &Expr) -> bool {
+    let mut any = false;
+    for_each_yielded_call(expr, &mut |_| any = true);
+    any
+}
+
+fn for_each_yielded_call(expr: &Expr, f: &mut impl FnMut(Span)) {
+    match expr {
+        Expr::Call { span, .. } | Expr::DotCall { span, .. } => f(*span),
+        Expr::If { then_branch, else_branch, .. } => {
+            for_each_yielded_call(then_branch, f);
+            for_each_yielded_call(else_branch, f);
+        }
+        Expr::Match { arms, .. } => arms.iter().for_each(|arm| for_each_yielded_call(&arm.body, f)),
+        Expr::Block(_, tail, ..) => for_each_yielded_call(tail, f),
+        _ => {}
     }
 }
 
@@ -138,7 +218,7 @@ fn members(ty: &Type) -> &[Type] {
     }
 }
 
-fn holds_tuple(ty: &Type) -> bool {
+pub(super) fn holds_tuple(ty: &Type) -> bool {
     match ty {
         Type::Union(variants) => variants.iter().any(holds_tuple),
         Type::FixedArray(_) => true,
@@ -152,8 +232,16 @@ fn holds_tuple(ty: &Type) -> bool {
 /// Whether `actual` has a list in a place where `param` has a tuple.
 fn lists_for_tuples(param: &Type, actual: &Type) -> bool {
     match (param, actual) {
+        // A union that also has a member taking the list as it is does not call for a tuple.
         (Type::Union(variants), _) => {
-            variants.iter().any(|p| members(actual).iter().any(|a| lists_for_tuples(p, a)))
+            !variants.iter().any(|p| matches!(p, Type::TypeVar(_)))
+                && members(actual).iter().any(|a| {
+                    let mut alike = variants.iter().filter(|p| {
+                        std::mem::discriminant(*p) == std::mem::discriminant(a)
+                            || matches!((p, a), (Type::FixedArray(_), Type::Array(_)))
+                    });
+                    alike.next().is_some_and(|p| lists_for_tuples(p, a) && alike.all(|p| lists_for_tuples(p, a)))
+                })
         }
         (Type::FixedArray(_), Type::Array(e)) => !e.is_any_val(),
         (Type::FixedArray(ps), Type::FixedArray(es)) => ps.iter().zip(es).any(|(p, a)| lists_for_tuples(p, a)),

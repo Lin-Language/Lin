@@ -655,6 +655,21 @@ impl Checker {
         params: &[Type],
         subs: &std::collections::HashMap<u32, Type>,
     ) -> Result<TypedExpr, Diagnostic> {
+        match apply_type_subs(&params[i], subs) {
+            Type::Function { ret, .. } if matches!(args[i], Expr::Function { .. }) => {
+                self.type_shaped_callback(&args[i], &ret, |checker| checker.type_callback_arg_unshaped(i, args, params, subs))
+            }
+            _ => self.type_callback_arg_unshaped(i, args, params, subs),
+        }
+    }
+
+    fn type_callback_arg_unshaped(
+        &mut self,
+        i: usize,
+        args: &[Expr],
+        params: &[Type],
+        subs: &std::collections::HashMap<u32, Type>,
+    ) -> Result<TypedExpr, Diagnostic> {
         let arg = &args[i];
         let expected = apply_type_subs(&params[i], &subs);
         Ok(if matches!(expected, Type::Function { .. }) {
@@ -1006,7 +1021,7 @@ impl Checker {
         // the nested argument inference below (each arg goes through `infer_expr` → `infer_call`,
         // which would otherwise re-read it). `None` for a non-directed call — the fallback path.
         let expected_result = self.expected_call_result.take();
-        let shape_hint = self.shape_hint.take();
+        let shape_hint = self.call_shapes.get(&(span.start, span.end)).cloned();
         if let Expr::Ident(_, sp) = func {
             self.rec_keep.insert(sp.start);
             self.callee_starts.insert(sp.start);
@@ -1461,7 +1476,7 @@ impl Checker {
                                     }
                                 }
                             }
-                        } else if matches!(arg, Expr::Call { .. } | Expr::DotCall { .. }) {
+                        } else if super::pair_shape::yields_calls(arg) {
                             let hint = arg_shapes.get(i).cloned().flatten();
                             self.infer_call_argument(arg, &substituted_param, hint)?
                         } else {
@@ -2223,6 +2238,9 @@ impl Checker {
                             msg.push_str(&breakdown);
                         }
                         let mut diag = self.with_rigid_type_param_help(Diagnostic::error(args[i].span(), msg), &arg_ty, param_ty);
+                        if let Some(help) = self.val_tuple_help(&args[i], param_ty, &arg_ty) {
+                            diag = diag.with_help(help);
+                        }
                         if arg_ty.is_any_val() && !matches!(param_ty, Type::Function { .. }) {
                             diag = diag.with_help(self.any_val_argument_help(param_ty));
                         }
