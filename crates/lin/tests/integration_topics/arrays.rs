@@ -8289,3 +8289,18 @@ fn test_a_dynamic_value_stored_by_a_call_is_checked_element_by_element() {
         }
     }
 }
+
+// A list that was a `String[]` is not walked again; one that was wider still is.
+#[test]
+fn test_a_list_held_as_anyval_is_accepted_as_strings_only_when_it_holds_strings() {
+    let src = |ty: &str, items: &str| {
+        format!(
+            "import {{ print }} from \"std/io\"\nimport {{ length }} from \"std/array\"\nval typed: ({ty})[] = {items}\nval held: AnyVal = typed\nval count = (xs: String[]) => length(xs)\nprint(count(held))\nprint(count(held))\n"
+        )
+    };
+    assert_eq!(run(&src("String", "[\"a\", \"b\"]")), vec!["2", "2"]);
+    for (ty, items) in [("String | Int32", "[\"a\", 1]"), ("String | Null", "[\"a\", null]"), ("AnyVal", "[\"a\", 1]")] {
+        let err = run_expect_err(&src(ty, items));
+        assert!(err.contains("an AnyVal value used as"), "{ty}: {err}");
+    }
+}

@@ -280,6 +280,14 @@ unsafe fn validate(
             {
                 return Ok(());
             }
+            // And a list stamped as holding only strings: every store into it is checked.
+            if cx.checking
+                && !arr.is_null()
+                && desc.u8_at(unwrap_node(desc, elem_off)) == KIND_STRING
+                && crate::shape::holds_only_strings(arr)
+            {
+                return Ok(());
+            }
             // Scalar elements are checked where they lie. A failure falls through to the walk below,
             // which names the element.
             let scalars_fit = !arr.is_null() && (*arr).elem_tag == 0xFF && is_scalar(desc, elem_off) && {
