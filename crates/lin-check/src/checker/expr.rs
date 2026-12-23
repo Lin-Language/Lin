@@ -4842,6 +4842,13 @@ impl Checker {
                         {
                             ft.clone()
                         }
+                        // A record for a `R | Null` field keeps that type: the field is read back as `R`.
+                        Some(ft) if matches!(ft, Type::Union(_))
+                            && !sealed
+                            && ft.union_keeps_record_packed(&typed_val.ty()) =>
+                        {
+                            ft.clone()
+                        }
                         _ => typed_val.ty(),
                     };
                     obj_type.insert(key.clone(), field_ty);

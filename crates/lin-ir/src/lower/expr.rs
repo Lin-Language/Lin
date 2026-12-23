@@ -1953,8 +1953,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             // A typed MAP value slot is a dynamic `TaggedVal`: box the record by pointer
                             // (`TAG_RECORD`, a fresh +1) so the map holds the SAME record (#291). Any other
                             // boxed object keeps the materialized-map form (an anonymous record field is
-                            // read back as an unsealed object, which needs a `LinMap`).
-                            let to = if matches!(ty, Type::Map { value, .. } if matches!((crate::repr::sealed_fields(value), crate::repr::sealed_fields(&vty)), (Some(a), Some(b)) if Type::same_layout(a, b))) {
+                            // read back as an unsealed object, which needs a `LinMap`). A field typed as a
+                            // union of that record (`R | Null`) reads it back at its own type, so it is held by pointer.
+                            let declared_field = matches!(ty, Type::Object { fields, .. }
+                                if fields.get(k).is_some_and(|d| d.union_keeps_record_packed(&vty)));
+                            let to = if declared_field || matches!(ty, Type::Map { value, .. } if matches!((crate::repr::sealed_fields(value), crate::repr::sealed_fields(&vty)), (Some(a), Some(b)) if Type::same_layout(a, b))) {
                                 Type::TypeVar(u32::MAX)
                             } else {
                                 Type::object(match &vty {
@@ -3498,7 +3501,9 @@ pub(crate) fn index_set_dynamic_container(t: &Type) -> bool {
         // map (`result[k] = a[k]`, `a[k]: Row | Null`) is boxed too (#273: `merge` stored the raw struct
         // pointer as a box -> garbage values + a leaked struct per entry).
         Type::Map { value: e, .. } => dyn_slot(e) || is_sealed_scalar_repr(e),
-        Type::Object { sealed: false, .. } | Type::TypeVar(_) => true,
+        // A record with no packed layout is a map.
+        Type::Object { .. } if Type::sealed_fields(t).is_none() => true,
+        Type::TypeVar(_) => true,
         Type::Union(vs) => vs.iter().filter(|v| !matches!(v, Type::Null)).any(index_set_dynamic_container),
         _ => false,
     }
@@ -3735,6 +3740,11 @@ fn slot_type<'a>(container: &'a Type, key: &TypedExpr) -> Option<&'a Type> {
         Type::Map { value, .. } => Some(value),
         Type::Array(elem) => Some(elem),
         t if t.is_any_val() => Some(t),
+        // A record with no packed layout is a map: its field is a slot of the field's type.
+        Type::Object { fields, .. } if Type::sealed_fields(container).is_none() => match key {
+            TypedExpr::StringLit(name, _, _) => fields.get(name),
+            _ => None,
+        },
         Type::FixedArray(elems) => match key {
             TypedExpr::IntLit(i, _, _) => elems.get(usize::try_from(*i).ok()?),
             _ => None,

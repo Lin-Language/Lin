@@ -4,6 +4,7 @@ use super::*;
 
 const PRELUDE: &str = r#"import { print } from "std/io"
 import { push, set, append, prepend } from "std/array"
+import { for } from "std/iter"
 type Num = { "t": "num", "v": Int32 }
 type All = { "t": "all", "c": E[] | Null, "m": { String: E } | Null, "r": { "in": E[] | Null } }
 type Nam = { "t": "nam", "s": String }
@@ -116,5 +117,73 @@ early({ "t": "nam", "s": "e" })
 early(all())
 "#,
         &[r#"{"t": "num", "v": 1}"#, r#"{"t": "nam", "s": "q"}"#, "all", r#"{"t": "nam", "s": "e"}"#],
+    );
+}
+
+#[test]
+fn test_a_record_field_read_from_a_narrowed_recursive_variant_is_written() {
+    check(
+        r#"type Rc = { "n": Int32, "tags": Int32[] }
+type One = { "t": "one", "c": E2[] | Null, "rec": Rc | Null }
+type Two = { "t": "two", "v": Int32 }
+type E2 = One | Two
+val say = (r: Rc | Null): Null => print(if r == null then "none" else "${r["n"]} ${r["tags"]}")
+val bump = (x: Rc | Null): Null =>
+  if x != null then
+    x["n"] = x["n"] + 1
+    x["tags"].push(x["n"])
+  return null
+val byIs = (s: E2): Null =>
+  if s is One then
+    bump(s["rec"])
+    val x = s["rec"]
+    if x is Rc then x["n"] = x["n"] + 1
+  return null
+val byTag = (s: E2): Null =>
+  if s["t"] == "one" then
+    val x = s["rec"]
+    if x != null then x["n"] = x["n"] + 1
+  return null
+val byMatch = (s: E2): Null =>
+  match s
+    is One => bump(s["rec"])
+    else => print("two")
+val early = (s: E2): Null =>
+  if !(s is One) then return null
+  val x = s["rec"]
+  if x == null then return null
+  x["n"] = x["n"] + 1
+  return null
+val own: Rc = { "n": 1, "tags": [] }
+val lit: E2 = { "t": "one", "c": null, "rec": { "n": 1, "tags": [] } }
+val named: E2 = { "t": "one", "c": null, "rec": own }
+val typed: One = { "t": "one", "c": null, "rec": null }
+typed["rec"] = { "n": 10, "tags": [] }
+val stored: E2 = typed
+val empty: E2 = { "t": "one", "c": null, "rec": null }
+[lit, named, stored, empty].for(s =>
+  byIs(s)
+  byTag(s)
+  byMatch(s)
+  early(s)
+  if s is One then say(s["rec"]))
+say(own)
+"#,
+        &["6 [2, 5]", "6 [2, 5]", "15 [11, 14]", "none", "6 [2, 5]"],
+    );
+}
+
+#[test]
+fn test_a_map_literal_in_a_union_field_of_a_recursive_variant_is_built() {
+    check(
+        r#"type Tag = { "t": "tag", "m": { String: E2 } | Int32 }
+type E2 = Num | Tag
+val e: E2 = { "t": "tag", "m": { "a": { "t": "num", "v": 1 } } }
+if e is Tag then
+  val m = e["m"]
+  if !(m is Int32) then m["b"] = { "t": "num", "v": 2 }
+print(e)
+"#,
+        &[r#"{"t": "tag", "m": {"a": {"t": "num", "v": 1}, "b": {"t": "num", "v": 2}}}"#],
     );
 }
