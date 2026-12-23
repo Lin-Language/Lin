@@ -409,6 +409,10 @@ mod workers;
 mod rc_leaks;
 #[path = "integration_topics/closures.rs"]
 mod closures;
+#[path = "integration_topics/record_returns.rs"]
+mod record_returns;
+#[path = "integration_topics/function_value_copies.rs"]
+mod function_value_copies;
 #[path = "integration_topics/records.rs"]
 mod records;
 #[path = "integration_topics/record_params.rs"]

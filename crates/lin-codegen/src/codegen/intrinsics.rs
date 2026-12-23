@@ -1106,6 +1106,11 @@ impl<'ctx> Codegen<'ctx> {
             // which seals the graph in place; we then return the ORIGINAL value `v` unchanged.
             // For a boxed/union value we freeze it in place and return a CLONE of the box (a box is
             // not refcounted, so returning the same one would give two owners of one shell; #281).
+            Intrinsic::ReturnRecord => {
+                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                let f = self.get_or_declare_fn("lin_sealed_return", ptr_ty.fn_type(&[ptr_ty.into()], false));
+                self.builder.call(f, &[args[0].into()], "ret_record").try_as_basic_value().unwrap_basic()
+            }
             Intrinsic::Freeze => {
                 let v = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let v_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
@@ -1963,7 +1968,7 @@ impl<'ctx> Codegen<'ctx> {
                 if *view
                     && (Self::holds_record_list(target, named_defs)
                         || Self::holds_union_container(target, named_defs)
-                        || *tested && Self::holds_record_map(target, named_defs))
+                        || *tested && (Self::holds_record_map(target, named_defs) || Self::sealed_fields(target).is_some()))
                 {
                     if let Some(layout) = self.typed_layout(target, named_defs) {
                         let view_fn = self.get_or_declare_fn(
@@ -2004,6 +2009,15 @@ impl<'ctx> Codegen<'ctx> {
                 };
                 let boxer = self.get_or_declare_fn(boxer, ptr_ty.fn_type(&[ptr_ty.into()], false));
                 self.builder.call(boxer, &[args[0].into()], "box_sum").try_as_basic_value().unwrap_basic()
+            }
+            Intrinsic::ConvertTuple { target } => {
+                let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
+                let shape = self.shape_of(target).unwrap_or_else(|| ptr_ty.const_null());
+                let convert = self.get_or_declare_fn("lin_tuple_convert", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                self.builder
+                    .call(convert, &[value.into(), shape.into()], "tuple_convert")
+                    .try_as_basic_value()
+                    .unwrap_basic()
             }
             Intrinsic::Narrow { target, boxed } => {
                 let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());

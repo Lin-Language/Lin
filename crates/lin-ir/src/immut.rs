@@ -1261,6 +1261,13 @@ pub fn analyze(mods: &[ModuleInput], opts: &Options) -> Analysis {
                                     st.mv(&tr(a), p, false);
                                 }
                                 st.mv(&ret_of(tm, tf), &d, false);
+                                // under-applied: the rest of the arguments arrive through an indirect call
+                                if args.len() < ps.len() && matches!(ret_ty, Type::Function { .. }) {
+                                    for p in &ps {
+                                        st.to_global(p);
+                                    }
+                                    st.to_global(&ret_of(tm, tf));
+                                }
                             }
                             let arg_refs: Vec<TRef> = args.iter().map(&tr).collect();
                             if let Some(n) = unresolved {
@@ -1932,6 +1939,7 @@ mod tests {
             intrinsics: HashMap::new(),
             default_descriptors: HashMap::new(),
             heap_facts: None,
+            imported: false, initialises: Default::default(),
             immutable: None,
         };
         let analysis = analyze(&[ModuleInput { path: "t", module: &module }], &Options { record_key: key, user_foreign: HashSet::new(), debug: false });

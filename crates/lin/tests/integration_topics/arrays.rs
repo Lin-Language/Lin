@@ -10704,3 +10704,101 @@ fn test_window_step_makes_no_list_per_window() {
     // The 2,000 records and strings of the data, and no 2,000 windows on top.
     assert!(total < 3500, "{total} allocations");
 }
+
+/// A step over `ws` or the call that makes them, with `inner` run over each window.
+fn inner_steps(inner: &str) -> [String; 5] {
+    [
+        format!(".map(w => \"${{{inner}}}\").toString()"),
+        format!(".for(w => print(\"${{{inner}}}\"))"),
+        format!(".reduce(\"\", (acc, w) => \"${{acc}}|${{{inner}}}\")"),
+        format!(".some(w => \"${{{inner}}}\" == \"\")"),
+        format!(".every(w => \"${{{inner}}}\" != \"\")"),
+    ]
+}
+
+#[test]
+fn test_combinators_over_a_window_match_the_window_made_first() {
+    const ANY: &[&str] = &[
+        "w.map(x => x)",
+        "w.map((x, i) => \"${i}:${x}\")",
+        "w.filter((x, i) => i > 0)",
+        "w.flatMap(x => [x, x])",
+        "w.zip(w)",
+        "w.zip(w).map(p => p[1])",
+        "w.concat(w)",
+        "w.find((x, i) => i == 1)",
+        "w.findIndex((x, i) => i == 1)",
+        "w.reduce(\"\", (a, x) => \"${a}${x},\")",
+        "w.map(x => x).reduce(\"\", (a, x) => \"${a}${x},\")",
+        "w.filter((x, i) => i > 0).map(x => \"${x}\").join(\"-\")",
+        "w.some((x, i) => i > 0)",
+        "w.every((x, i) => i < 2)",
+        "w.chunk(2)",
+        "w.sliding(2)",
+        "w.chunk(2).map(c => c.map(x => x))",
+        "w.sliding(2).map(c => c[0])",
+        "w.sliding(2).map(c => c.sliding(1).map(d => d[0]))",
+        "w.indexOf(w[0])",
+        "length(w)",
+    ];
+    const INTS: &[&str] = &["w.sum()", "w.sort((a, b) => b - a)", "w.map(x => x * 2).sum()",
+        "w.sliding(2).map(c => c.sum())", "w.chunk(2).reduce(0, (a, c) => a + c[0])"];
+    const STRINGS: &[&str] = &["w.join(\"+\")", "w.sortBy(x => x)", "w.sort((a, b) => b.length() - a.length())",
+        "w.find(x => x == \"s2\")"];
+    const RECORDS: &[&str] = &[
+        "w.map(r => r[\"s\"])",
+        "w.map(r => r[\"n\"]).sum()",
+        "w.map(r => r[\"s\"]).join(\",\")",
+        "w.filter(r => r[\"n\"] > 1)",
+        "w.find(r => r[\"n\"] == 2)",
+        "w.findIndex(r => r[\"n\"] == 2)",
+        "w.some(r => r[\"n\"] > 1)",
+        "w.every(r => r[\"n\"] > 0)",
+        "w.flatMap(r => [r[\"n\"]])",
+        "w.sort((a, b) => b[\"n\"] - a[\"n\"])",
+        "w.sortBy(r => r[\"s\"])",
+        "w.reduce(0, (a, r) => a + r[\"n\"])",
+        "w.sliding(2).map(c => c.map(r => r[\"s\"]))",
+        "w.chunk(2).map(c => c.reduce(0, (a, r) => a + r[\"n\"]))",
+        "w.sliding(2).map(c => c.some(r => r[\"n\"] == 2))",
+    ];
+    let kinds: &[(&str, &str, &[&str])] = &[
+        ("Int32", "range(0, n).map(i => i * 3 - 4)", INTS),
+        ("String", "range(0, n).map(i => \"s${i}\")", STRINGS),
+        ("R", "range(0, n).map(i => { \"n\": i, \"s\": \"r${i}\" })", RECORDS),
+        ("Int32 | String", "range(0, n).map(i => if i % 2 == 0 then i else \"o${i}\")", &[]),
+    ];
+    for (elem, make, own) in kinds {
+        let mut src = format!(
+            "import {{ print }} from \"std/io\"\n\
+             import {{ range, map, filter, reduce, for, some, every, find, flatMap, concat, sliding }} from \"std/iter\"\n\
+             import {{ length, chunk, sum, zip, sort, sortBy, findIndex, indexOf }} from \"std/array\"\n\
+             import {{ toString, join }} from \"std/string\"\n\
+             type R = {{ \"n\": Int32, \"s\": String }}\n\
+             val make = (n: Int32): ({elem})[] => {make}\n"
+        );
+        let mut calls = String::new();
+        for (k, inner) in ANY.iter().chain(own.iter()).enumerate() {
+            for maker in ["sliding", "chunk"] {
+                let mut body = String::new();
+                for step in inner_steps(inner) {
+                    body.push_str(&window_cases(&format!("xs.{maker}(3)"), &[step.as_str()]));
+                }
+                src.push_str(&format!("val {maker}{k} = (xs: ({elem})[]) =>\n  val ws = xs.{maker}(3)\n{body}"));
+                calls.push_str(&format!("{maker}{k}(make(5))\n"));
+            }
+        }
+        src.push_str(&calls);
+        assert_window_sides_agree(&run(&src));
+        // Storage read as `AnyVal` and narrowed again.
+        if *elem == "Int32" {
+            let tagged = src.replace("(make(5))\n", "(stored)\n");
+            let tagged = tagged.replacen(
+                "val make = ",
+                "val anyNumbers: AnyVal = [5, 1, 4, 2, 3]\nval stored: Int32[] = anyNumbers\nval make = ",
+                1,
+            );
+            assert_window_sides_agree(&run(&tagged));
+        }
+    }
+}

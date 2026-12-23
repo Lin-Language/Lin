@@ -93,6 +93,8 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         ObjectGet => IntrinsicConv::new(vec![Borrow, Borrow], Borrow),
         // lin_sumnode_box_retained(node): retains the node, returns a fresh box.
         BoxSum => IntrinsicConv::new(vec![Borrow], Own),
+        // lin_sealed_return(record): copies a stack record or retains the record.
+        ReturnRecord => IntrinsicConv::new(vec![Borrow], Own),
         // lin_object_has(obj, key) -> bool: read-only membership test. CONFIDENT.
         ObjectHas => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // lin_object_eq(a, b) -> i8: deep structural equality, reads both. ret is a scalar bool
@@ -397,7 +399,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // success or a fresh Error — unconditionally a fresh +1 union (Own). The IR `args` is `[value]`
         // only (the schema descriptor is a codegen-built static global, NOT an IR arg). CONFIDENT
         // (lower.rs:5844 lower_from_json, decode.rs:289).
-        FromJson { .. } | Narrow { .. } => IntrinsicConv::new(vec![Borrow], Own),
+        FromJson { .. } | Narrow { .. } | ConvertTuple { .. } => IntrinsicConv::new(vec![Borrow], Own),
 
         // SealedDesc → the address of a static descriptor global, carried as an Int64 scalar (no
         // args, nothing to own or release). CONFIDENT (codegen `Intrinsic::SealedDesc`).

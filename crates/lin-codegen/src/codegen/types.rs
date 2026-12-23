@@ -538,6 +538,9 @@ impl<'ctx> Codegen<'ctx> {
     /// stack value entirely. MUST stay in lockstep with `lin_runtime::string::IMMORTAL_RC`
     /// (0x8000_0000).
     pub(crate) const SEALED_IMMORTAL_RC: u32 = 0x8000_0000;
+    /// A stack record's refcount: immortal, and told apart from a frozen record by `lin_sealed_return`
+    /// (`lin_runtime::sealed::STACK_RECORD_RC`).
+    pub(crate) const STACK_RECORD_RC: u32 = 0x8000_0001;
 
     /// True when `ty` is an unboxed scalar field of a sealed record: a fixed-width numeric,
     /// `Bool`, or `IntLit` (Int32 at runtime). Delegates to the canonical definition in

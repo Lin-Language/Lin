@@ -1206,6 +1206,17 @@ pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut 
     result
 }
 
+/// Whether every list `target` accepts is a tuple.
+fn converts_tuple(target: &Type) -> bool {
+    match target {
+        Type::FixedArray(_) => true,
+        Type::Union(members) => {
+            members.iter().any(converts_tuple) && !members.iter().any(|m| matches!(m, Type::Array(_)))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     // A converted `concat` is one of these; `reverse` is taken as the call it is.
     if let Some(joined) = super::lower_joined_ranges(expr, builder, ctx) {
@@ -1810,6 +1821,18 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     ret_ty: Type::Null,
                 });
             }
+            let checked = if converts_tuple(target) {
+                let converted = builder.alloc_temp(Type::TypeVar(u32::MAX));
+                builder.emit(Instruction::CallIntrinsic {
+                    dst: converted,
+                    intrinsic: Intrinsic::ConvertTuple { target: Box::new(target.clone()) },
+                    args: vec![checked],
+                    ret_ty: Type::TypeVar(u32::MAX),
+                });
+                converted
+            } else {
+                checked
+            };
             if !super::narrowed_chain::holds_union_container(target) {
                 return checked;
             }

@@ -2,8 +2,8 @@
 //! only reads the window it is given, walks the source once: no list of windows is made.
 //!
 //! Inside the step the window is a start and a width in the source. `w[k]` reads the source,
-//! `length` is the width, and `sum` and `product` of numbers loop over the range. Any other reader
-//! is given a view of that range.
+//! `length` is the width, `sum` and `product` of numbers loop over the range, and so does a step
+//! written over the window. Anything else that lowers the window is given a view of that range.
 //!
 //! The windows are otherwise all made before the step first runs, so neither the callback nor
 //! anything else evaluated on the way may write a list.
@@ -23,7 +23,6 @@ pub(crate) struct WindowLoop {
     fixed_width: Option<i64>,
     /// The callback's window parameter.
     param: usize,
-    needs_view: bool,
 }
 
 /// The window bound to a callback parameter in the current iteration.
@@ -58,23 +57,30 @@ pub(crate) fn scoped<T>(builder: &mut FuncBuilder, lower: impl FnOnce(&mut FuncB
 
 /// The loop over the windows of `list`, for a step that hands each to parameter `position` of
 /// `callback`. `others` are what else the step evaluates.
+///
+/// Where `list` is itself a window of an enclosing step, the loop walks its range of the source. A
+/// list of packed records takes that path only where the step reads elements by position
+/// (`by_position`); elsewhere it walks a view, whose records it can read in place.
 pub(crate) fn window_source(
     list: &TypedExpr,
     callback: &TypedExpr,
     position: usize,
     others: &[&TypedExpr],
+    by_position: bool,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Option<LoopSource> {
-    // A step over a window bound by an enclosing one.
     if let Some(window) = window_of(list, builder) {
+        if !by_position && is_sealed_scalar_array(&list.ty()) {
+            return None;
+        }
         let (source_slot, from_slot, held_slot) = (window.source_slot, window.from_slot, window.held_slot);
         let from = widen(builder.slots[&from_slot], builder);
         let len = widen(builder.slots[&held_slot], builder);
         return Some(LoopSource::Range { list: builder.slots[&source_slot], from, len });
     }
     let found = match_windows(list, callback, position, others, builder, ctx)?;
-    let Found { list, size, overlapping, param, needs_view } = found;
+    let Found { list, size, overlapping, param } = found;
     let list_ty = list.ty();
     let fixed_width = match size {
         TypedExpr::IntLit(n, ..) if overlapping => Some((*n).max(1)),
@@ -102,7 +108,7 @@ pub(crate) fn window_source(
         int_op(BinOp::Div, rounded, width, builder)
     };
     builder.window_loops.push(WindowLoop {
-        source, list_ty, len, width, count, overlapping, fixed_width, param, needs_view,
+        source, list_ty, len, width, count, overlapping, fixed_width, param,
     });
     let source_slot = ctx.fresh_view_slot();
     let from_slot = ctx.fresh_view_slot();
@@ -133,19 +139,29 @@ pub(crate) fn enter_window(id: usize, i: Temp, builder: &mut FuncBuilder) -> Tem
     let held32 = narrow_loop_index(held, builder);
     builder.slots.insert(window.from_slot, from32);
     builder.slots.insert(window.held_slot, held32);
-    if !loop_.needs_view {
-        // Every use of the window is rewritten, so nothing reads this.
-        return builder.const_temp(Const::Null);
-    }
+    // Every use of the window is rewritten or lowers a view of its own, so nothing reads this.
+    builder.const_temp(Const::Null)
+}
+
+/// The window as a list: a view of its range of the source.
+fn window_view(window: &Window, builder: &mut FuncBuilder) -> Temp {
+    let from = widen(builder.slots[&window.from_slot], builder);
+    let held = widen(builder.slots[&window.held_slot], builder);
     let end = int_op(BinOp::Add, from, held, builder);
+    let from32 = narrow_loop_index(from, builder);
     let end32 = narrow_loop_index(end, builder);
-    let view = builder.alloc_temp(loop_.list_ty.clone());
+    let source = builder.slots[&window.source_slot];
+    let view = builder.alloc_temp(window.list_ty.clone());
     builder.emit(Instruction::CallIntrinsic {
         dst: view,
         intrinsic: Intrinsic::ListView { range: ListRange::Slice },
-        args: vec![loop_.source, from32, end32],
-        ret_ty: loop_.list_ty.clone(),
+        args: vec![source, from32, end32],
+        ret_ty: window.list_ty.clone(),
     });
+    // The view shares the source's storage, so its reads test the tag where the source's do.
+    if builder.checked_read_temps.contains(&source) {
+        builder.checked_read_temps.insert(view);
+    }
     view
 }
 
@@ -193,9 +209,14 @@ pub(crate) fn rewrite_window_reads(body: &TypedExpr, builder: &mut FuncBuilder, 
     changed.then_some(body)
 }
 
-/// The position in the source a window read is of, and `length(w)`, `sum(w)` or `product(w)`.
+/// A window used as a list, the position in the source a window read is of, and `length(w)`,
+/// `sum(w)` or `product(w)`.
 pub(crate) fn lower_window_use(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<Temp> {
     match expr {
+        TypedExpr::LocalGet { slot, .. } if builder.windows.contains_key(slot) => {
+            let window = builder.windows[slot].clone();
+            Some(window_view(&window, builder))
+        }
         TypedExpr::LocalGet { slot, .. } => {
             let (key, window) = builder.window_keys.get(slot)?.clone();
             let key_ty = key.ty();
@@ -289,7 +310,6 @@ struct Found<'a> {
     size: &'a TypedExpr,
     overlapping: bool,
     param: usize,
-    needs_view: bool,
 }
 
 /// Whether `list` is a call of `sliding` or `chunk` that the step need not make.
@@ -327,80 +347,35 @@ fn match_windows<'a>(
     }
     let (params, body) = inlinable_local_fn(callback, builder, ctx)?;
     let param = params.get(position).filter(|p| matches!(&p.ty, Type::Array(e) if e == elem))?;
-    let mut needs_view = false;
-    if !only_read(&body, param.slot, elem, &mut needs_view, builder, ctx)
+    if !only_read(&body, param.slot, builder, ctx)
         || ctx.effects.of_body(&params, &body).writes_lists()
         || others.iter().any(|e| ctx.effects.of_body(&[], e).writes_lists())
     {
         return None;
     }
-    Some(Found { list, size, overlapping, param: param.slot, needs_view })
+    Some(Found { list, size, overlapping, param: param.slot })
 }
 
 /// Whether `body` only reads the list bound to `slot`: it cannot keep the list, pass it on or change
-/// it. Sets `needs_view` where some use has to see it as a list.
-fn only_read(
-    body: &TypedExpr,
-    slot: usize,
-    elem: &Type,
-    needs_view: &mut bool,
-    builder: &FuncBuilder,
-    ctx: &LowerCtx,
-) -> bool {
+/// it.
+fn only_read(body: &TypedExpr, slot: usize, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
     let is_list = |e: &TypedExpr| matches!(peel_widening(e), TypedExpr::LocalGet { slot: s, .. } if *s == slot);
-    let is_bare = |e: &TypedExpr| matches!(e, TypedExpr::LocalGet { slot: s, .. } if *s == slot);
     match body {
         TypedExpr::LocalGet { slot: s, .. } => *s != slot,
-        TypedExpr::LocalSet { slot: s, value, .. } => {
-            *s != slot && only_read(value, slot, elem, needs_view, builder, ctx)
-        }
+        TypedExpr::LocalSet { slot: s, value, .. } => *s != slot && only_read(value, slot, builder, ctx),
         TypedExpr::Function { captures, .. } => captures.iter().all(|c| c.outer_slot != slot),
-        TypedExpr::Index { object, key, .. } if is_list(object) => {
-            *needs_view |= !(is_bare(object) && key.ty().is_integer());
-            only_read(key, slot, elem, needs_view, builder, ctx)
-        }
-        TypedExpr::Call { func, args, result_type, partial: false, .. } if args.first().is_some_and(is_list) => {
-            let direct = args.len() == 1
-                && is_bare(&args[0])
-                && match callee_name(func, builder, ctx).as_deref() {
-                    Some("length") => true,
-                    Some("sum" | "product") => result_type == elem && FlatElemKind::from_type(elem).is_some(),
-                    _ => false,
-                };
-            // A step over the window with a written callback loops over the range itself.
-            let direct = direct || is_bare(&args[0]) && loops_in_place(func, args, result_type, builder, ctx);
-            if !direct {
-                if !is_reader(func, builder, ctx) {
-                    return false;
-                }
-                *needs_view = true;
-            }
-            args[1..].iter().all(|a| only_read(a, slot, elem, needs_view, builder, ctx))
+        TypedExpr::Index { object, key, .. } if is_list(object) => only_read(key, slot, builder, ctx),
+        TypedExpr::Call { func, args, partial: false, .. } if args.first().is_some_and(is_list) => {
+            is_reader(func, builder, ctx) && args[1..].iter().all(|a| only_read(a, slot, builder, ctx))
         }
         _ => {
             let mut read = true;
             crate::monomorphize::for_each_child(body, &mut |child| {
-                read = read && only_read(child, slot, elem, needs_view, builder, ctx)
+                read = read && only_read(child, slot, builder, ctx)
             });
             read
         }
     }
-}
-
-/// Whether the call is a `for`, `some`, `every` or `reduce` that `window_source` can give a range.
-fn loops_in_place(
-    func: &TypedExpr,
-    args: &[TypedExpr],
-    result_type: &Type,
-    builder: &FuncBuilder,
-    ctx: &LowerCtx,
-) -> bool {
-    let callback = match (callee_name(func, builder, ctx).as_deref(), args) {
-        (Some("for" | "some" | "every"), [_, callback]) => callback,
-        (Some("reduce"), [_, _, callback]) if is_inline_scalar(result_type) => callback,
-        _ => return false,
-    };
-    bare_fn_call_target(callback, builder, ctx).is_none() && inlinable_local_fn(callback, builder, ctx).is_some()
 }
 
 fn widen(value: Temp, builder: &mut FuncBuilder) -> Temp {

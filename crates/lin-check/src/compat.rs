@@ -1380,10 +1380,16 @@ fn explain_walk(
             Type::Function { params: vp, ret: vr, .. },
             Type::Function { params: tp, ret: tr, .. },
         ) => {
-            if vp.len() != tp.len() {
+            // A function may leave off the trailing `Int32` indexes it is given, and nothing else.
+            let fewest = tp.len() - tp.iter().rev().take_while(|t| **t == Type::Int32).count();
+            if vp.len() > tp.len() || vp.len() < fewest {
+                let accepted = match tp.len() - fewest {
+                    0 => tp.len().to_string(),
+                    1 => format!("{fewest} or {}", tp.len()),
+                    _ => format!("{fewest} to {}", tp.len()),
+                };
                 out.push(format!(
-                    "expected a function with {} parameter{} but found {}",
-                    tp.len(),
+                    "expected a function with {accepted} parameter{} but found {}",
                     if tp.len() == 1 { "" } else { "s" },
                     vp.len()
                 ));
@@ -1785,6 +1791,23 @@ pub(crate) fn is_widened(id: u32) -> bool {
 
 pub(crate) fn widened_params() -> std::collections::BTreeSet<u32> {
     ANY_WIDENED.with(|w| w.borrow().clone())
+}
+
+/// What checking a module adds to this thread's registries of type parameters.
+pub(crate) struct ParamRegistries {
+    widened: std::collections::BTreeSet<u32>,
+    record_bounds: std::collections::HashMap<u32, indexmap::IndexMap<String, Type>>,
+}
+
+impl ParamRegistries {
+    pub(crate) fn current() -> Self {
+        Self { widened: widened_params(), record_bounds: RECORD_BOUNDS.with(|b| b.borrow().clone()) }
+    }
+
+    pub(crate) fn restore(&self) {
+        ANY_WIDENED.with(|w| *w.borrow_mut() = self.widened.clone());
+        RECORD_BOUNDS.with(|b| *b.borrow_mut() = self.record_bounds.clone());
+    }
 }
 
 /// Re-register the widened parameters a cached module recorded (`TypedModule.any_widened`).

@@ -17,6 +17,8 @@ pub const UNDESCRIBED: u32 = 256;
 /// may still have a typed owner. Without it, a choice between records, lists or maps, where one that
 /// states no shape has none.
 pub const OPAQUE: u32 = 512;
+/// The shape is a tuple's own. Its storage may still be repacked as its members allow.
+pub const TUPLE: u32 = 1024;
 
 /// A number of any kind: a whole decimal may go into an integer, and any integer into a decimal.
 pub const NUMBER: u32 = INT | FLOAT;

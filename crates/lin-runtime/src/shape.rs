@@ -227,6 +227,35 @@ pub(crate) unsafe fn holds_only_strings(arr: *const LinArray) -> bool {
     !shape.is_null() && (*shape).accepts == bits::STRING
 }
 
+/// Forget what the lists and maps of a freshly copied `value` were declared to hold.
+pub(crate) unsafe fn clear_shapes(value: &TaggedVal, depth: u32) {
+    if depth > 32 || value.payload == 0 {
+        return;
+    }
+    match value.tag {
+        TAG_ARRAY => {
+            let arr = value.payload as *const LinArray;
+            if (*arr).elem_tag != 0xFF {
+                return;
+            }
+            list_slot(arr).store(std::ptr::null_mut(), Ordering::Relaxed);
+            for i in 0..(*arr).len as usize {
+                clear_shapes(&*((*arr).data.add(i) as *const TaggedVal), depth + 1);
+            }
+        }
+        TAG_MAP => {
+            let map = value.payload as *const LinMap;
+            (*map).shape.store(std::ptr::null_mut(), Ordering::Relaxed);
+            crate::map::map_try_for_each_value(map, |v| -> Result<(), ()> {
+                clear_shapes(v, depth + 1);
+                Ok(())
+            })
+            .ok();
+        }
+        _ => {}
+    }
+}
+
 /// Remember the element shape of a tagged list. The first shape stays: a later, wider view of the
 /// same list must not loosen it. A frozen or read-only list takes no stores and may be rodata.
 unsafe fn set_list_shape(arr: *mut LinArray, shape: *const Shape) {

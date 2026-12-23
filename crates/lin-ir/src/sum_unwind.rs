@@ -474,7 +474,7 @@ mod tests {
     }
 
     fn sets(f: &LinFunction) -> (HashMap<(BlockId, usize), Vec<UnwindRelease>>, HashSet<Temp>) {
-        let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None };
+        let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
         let writes = crate::rc_elide::Writes::build(&m);
         let sets = unwind_sets(f, &writes);
         return (sets.releases, sets.owned);

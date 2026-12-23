@@ -1520,7 +1520,41 @@ pub unsafe extern "C" fn lin_tagged_release(p: *mut u8) {
 
 #[inline(never)]
 unsafe fn lin_tagged_release_slow(p: *mut u8) {
-    let tv = p as *mut TaggedVal;
+    release_payload(p as *const TaggedVal);
+    if is_cached_box(p) {
+        return;
+    }
+    std::alloc::dealloc(p, std::alloc::Layout::new::<TaggedVal>());
+}
+
+/// A `TaggedVal` as the two words a function returns in registers (tag in the low byte of the first).
+#[repr(C)]
+pub struct TaggedWords {
+    pub tag: u64,
+    pub payload: u64,
+}
+
+/// `lin_tagged_drop_payload` for a value held in registers (see `lin_array_get_value`).
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_drop_value(tag: u64, payload: u64) {
+    if tag as u8 > TAG_FLOAT64 {
+        let tv = TaggedVal { tag: tag as u8, _pad: [0; 7], payload };
+        release_payload(&tv);
+    }
+}
+
+/// Release the payload of a box whose 16 bytes the caller owns as storage (a list element read into
+/// the reader's stack).
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_drop_payload(p: *const u8) {
+    let tv = p as *const TaggedVal;
+    if (*tv).tag > TAG_FLOAT64 {
+        release_payload(tv);
+    }
+}
+
+#[inline(always)]
+unsafe fn release_payload(tv: *const TaggedVal) {
     let tag = (*tv).tag;
     let payload = (*tv).payload;
     match tag {
@@ -1547,10 +1581,6 @@ unsafe fn lin_tagged_release_slow(p: *mut u8) {
         TAG_TAR_ENTRY => crate::stream::lin_tar_entry_release_box(payload as *const u8),
         _ => {}
     }
-    if is_cached_box(p) {
-        return;
-    }
-    std::alloc::dealloc(p, std::alloc::Layout::new::<TaggedVal>());
 }
 
 /// Retain the heap-allocated payload of a TaggedVal (increment refcount). Used when copying a

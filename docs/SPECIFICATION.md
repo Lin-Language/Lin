@@ -782,6 +782,7 @@ Concretely:
 - `Iterator<Person>` is assignable to `Iterator<AnyVal>`.
 - **A store through an `AnyVal` name is checked against the container's type.** A list, map or record viewed as `AnyVal` keeps the type of its elements, values or fields. A value of another kind, or a number the slot cannot hold exactly (`2.5` into an `Int32`, `300` into a `UInt8`), is a runtime fault, catchable at an `async` boundary. A whole number stored into a decimal slot, or `2.0` into an integer map value or field, is converted. A stored list, map or record whose representation differs from the one the type needs (a list of numbers of another width, say) is stored as a **converted copy**, so later writes to the value that was passed in do not reach the container; a list that is only tagged where a packed one is needed, and that no other thread can see, is packed in place and stays shared. The element type is the one the container was declared with: a later, wider or narrower view does not change it. A literal written where an `AnyVal` is expected has no declared element or field types, at any depth, and takes any value. **A write `v[k] = x` through an `AnyVal` with a whole-number key follows what `v` holds:** an element of a list, the entry `k` of an integer-keyed map, the key or field named `"k"` of a string-keyed map or record; any other value, or a key that is not a whole number or a String, is a runtime fault. Not checked: what is inside a value whose type is a union of two list types, two map types or two record types; the payload lists of tagged sum variants; the contents of `Shared` and `Promise` handles; functions' signatures; and tuple positions.
 - **Narrowing an `AnyVal` to a flat-array parameter** (`Int32[]`, `UInt8[]`, `Float64[]`, ...) aliases the original array only when its runtime element representation already matches the parameter. Otherwise (for example a parsed `[1, 2, 3]`, or an array of another numeric kind) the callee receives a **converted copy**, so its mutations (`push`, element stores, filling a buffer) do not propagate to the caller (ADR-009). To mutate a shared array, type it at its source, or use an `AnyVal[]` or generic `<T>` parameter, which alias.
+- **Narrowing an `AnyVal` to a tuple** shares the value only where it was declared with exactly that tuple type. Otherwise (parsed data, a literal, or a tuple declared with a wider type) the callee receives a **copy**, lists and records inside it included, so writes do not propagate either way.
 - `(Person) => Int32` is assignable to `(Bob) => Int32` for any `Bob` compatible with `Person`.
 - A function returning `Person` is assignable to one returning `AnyVal`.
 - A function whose signature has an `AnyVal` crossing is **not** assignable to a concrete function type: `(Int32) => AnyVal` (or a lambda with an `AnyVal` body) is not a `(Int32) => Int32`, and `(Int32) => Int32` is not an `(AnyVal) => Int32` (#552). An `AnyVal` that reaches a union-typed slot is checked against the union's member kinds at the boundary.
@@ -873,12 +874,12 @@ than copies. Records have **reference semantics** — `val b = a` makes `b` and 
 the same record, and mutation through a parameter is visible to all aliases.
 A record put into a union, `R | U` for any `U`, is that same record, not a copy, in whatever place
 holds the union (a binding, a field, a list or tuple element, a map value): a write made through one is
-seen by every other holder. That holds however the union's record members type its fields: a write through
-a member that the record's own field cannot hold (`null` into a `String`) is a runtime error. It is a
-converted copy, as below, only where the record cannot stay itself: when `U` includes a `{ String: T }`
-map, which a record can be taken for and which accepts new keys; when `U` includes a record type the
-record could be taken for that is not held by layout, as `Error` is for a record whose `type` field could
-read `"error"`; and in a tagged sum type.
+seen by every other holder. That holds however the union's other members type the record's fields,
+`Error` and `{ String: T }` maps among them: a write that the record's own field cannot hold (`null`
+into a `String`) is a runtime error. Where `U` includes a map, a write through the union works when the
+value is a map; when it is a record, a write that the record cannot hold (a new key, or a value its
+field's type refuses) is a runtime error, and so is every write made where `is` has narrowed the value
+to the map type. It is a converted copy, as below, only in a tagged sum type.
 Every record is mutable: there is no `mut` or read-only modifier. The compiler infers which
 record types no code of the program ever writes and may then hold such a record by value
 instead of by reference (`docs/PERFORMANCE.md` § Immutability inference and § Copy records); a record that is never written behaves the same
@@ -1129,7 +1130,8 @@ wide["age"]                                  // still 99 — `wide` is untouched
 ```
 
 `T.fromJson(json)` projects the same way: it validates and keeps exactly `T`'s
-fields, dropping unknown keys.
+fields, dropping unknown keys. The result is always a new value: writing to it does not change `json`,
+whatever its layout.
 
 **Recursive records are projected deeply (ADR-025, #501).** When a value of a recursive record
 type flows into a slot of another recursive record type whose layout differs (the same fields in
@@ -1883,21 +1885,21 @@ Each parameter (a name, an optional `: Type`, an optional `= default`, or a dest
 Return types may be inferred where possible.
 
 A parameter with neither an annotation nor a type from its context (§14.5, a callback's expected
-type) takes its type from the first use of the function, and every later use must agree with it
-(a parameter that should take several types is a type parameter, `<T>(x: T) => …`). An empty array
-argument types nothing. A parameter no use types is dynamic, as is one given a default with `??`.
-The body is checked before any later use, so arithmetic on a parameter that a use would give a
-static type is a compile-time error asking for the annotation:
+type) takes its type from the first use of the function: a call, or passing the function by name
+where a function type is expected. Every later use must agree with it (a parameter that should take
+several types is a type parameter, `<T>(x: T) => …`). An empty array argument types nothing. The
+body is then checked as if the type were written:
 
 ```txt
 val sub = (a, b) => a - b
-sub(5, 3)              // error: cannot infer the type of parameter `a`
+sub(5, 3)              // a and b are Int32: 2
+sub("x", "y")          // error: `a` took its type, Int32, from its first use
 ```
 
-```txt
-val add = (a: Int32, b: Int32) =>
-  a + b
-```
+A parameter no use types is dynamic, as is one given a default with `??`. Only uses in the
+function's own module type it: an importer of an exported function never does. Where a body's types
+depend on another body's, through a chain of more than seven such functions, arithmetic on a parameter
+may still be a compile-time error asking for the annotation.
 
 A function body takes one of two forms, as in a JavaScript arrow function:
 

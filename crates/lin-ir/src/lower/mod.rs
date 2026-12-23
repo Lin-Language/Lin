@@ -194,11 +194,20 @@ pub fn lower_entry_module_with_imports(
                 // Tag a monomorphized flat-producer spec (`arrayAllocateFilled$Int32`, …) so
                 // `is_provably_flat_producer` recognises its result as a flat buffer. Gate on a
                 // trusted std/iter|std/array origin so a user fn named `range` is never tagged.
-                if params.len() == 1 && is_object_spec(n, "entries", module.spec_origins.get(slot)) {
+                if params.len() == 1 && is_std_spec(n, "std/object", "entries", module.spec_origins.get(slot)) {
                     ctx.entries_spec_slots.insert(*slot);
                 }
-                if params.len() == 1 && is_object_spec(n, "fromEntries", module.spec_origins.get(slot)) {
+                if params.len() == 1 && is_std_spec(n, "std/object", "fromEntries", module.spec_origins.get(slot)) {
                     ctx.from_entries_spec_slots.insert(*slot);
+                }
+                if is_std_spec(n, "std/array", "at", module.spec_origins.get(slot)) {
+                    ctx.at_spec_slots.insert(*slot);
+                }
+                if is_std_spec(n, "std/object", "keys", module.spec_origins.get(slot)) {
+                    ctx.keys_spec_slots.insert(*slot);
+                }
+                if is_std_spec(n, "std/object", "values", module.spec_origins.get(slot)) {
+                    ctx.values_spec_slots.insert(*slot);
                 }
                 if is_flat_producer_spec_name(n)
                     && module.spec_origins.get(slot).map(|o| o == "std/iter" || o == "std/array").unwrap_or(false)
@@ -395,7 +404,7 @@ pub fn lower_entry_module_with_imports(
         global_fn_slots,
         intrinsics: ctx.intrinsics,
         default_descriptors: ctx.default_descriptors,
-        heap_facts: None, immutable: None,
+        heap_facts: None, immutable: None, imported: false, initialises: std::mem::take(&mut ctx.initialises),
     };
     // Lowering errors recorded by this module (and by imports lowered before it on this thread).
     diagnostics.extend(take_lowering_errors());
@@ -567,6 +576,7 @@ fn emit_entry_init_fn(stmt: &TypedStmt, id: u32, rt_id: u64, sym: &str, bound: &
     // A per-statement flag global; ids are small indices, so these never collide with real slots.
     let flag_slot = usize::MAX - 1 - id as usize;
     let fid = ctx.alloc_func_id();
+    ctx.initialises.insert(fid, bound.iter().map(|(slot, _)| *slot).collect());
     let mut ib = FuncBuilder::new(fid, Some(sym.to_string()), vec![], false, Type::Null, ctx.intrinsics.clone());
     let begin = ib.alloc_block("entry_init_begin");
     let cycle = ib.alloc_block("entry_init_cycle");
@@ -663,9 +673,8 @@ pub fn take_lowering_errors() -> Vec<lin_common::Diagnostic> {
     LOWERING_ERRORS.with(|e| std::mem::take(&mut *e.borrow_mut()))
 }
 
-/// Whether the specialisation `name` is of `std/object`'s `export`.
-fn is_object_spec(name: &str, export: &str, origin: Option<&String>) -> bool {
-    name.split('$').next() == Some(export) && origin.is_some_and(|o| o == "std/object")
+fn is_std_spec(name: &str, module: &str, export: &str, origin: Option<&String>) -> bool {
+    name.split('$').next() == Some(export) && origin.is_some_and(|o| o == module)
 }
 
 /// Stamp `LinFunction.coverage_origin` for cross-module monomorphized specializations. `spec_origins`
@@ -807,12 +816,21 @@ pub fn lower_import_module_with_imports(
                 }
             }
             if matches!(ty, Type::Function { params, .. } if params.len() == 1)
-                && is_object_spec(name, "entries", module.spec_origins.get(slot))
+                && is_std_spec(name, "std/object", "entries", module.spec_origins.get(slot))
             {
                 ctx.entries_spec_slots.insert(*slot);
             }
-            if is_object_spec(name, "fromEntries", module.spec_origins.get(slot)) {
+            if is_std_spec(name, "std/object", "fromEntries", module.spec_origins.get(slot)) {
                 ctx.from_entries_spec_slots.insert(*slot);
+            }
+            if is_std_spec(name, "std/array", "at", module.spec_origins.get(slot)) {
+                ctx.at_spec_slots.insert(*slot);
+            }
+            if is_std_spec(name, "std/object", "keys", module.spec_origins.get(slot)) {
+                ctx.keys_spec_slots.insert(*slot);
+            }
+            if is_std_spec(name, "std/object", "values", module.spec_origins.get(slot)) {
+                ctx.values_spec_slots.insert(*slot);
             }
             // See `lower_module`: tag a monomorphized flat-producer spec so its result reads flat.
             if is_flat_producer_spec_name(name)
@@ -1008,7 +1026,7 @@ pub fn lower_import_module_with_imports(
         global_fn_slots,
         intrinsics: ctx.intrinsics,
         default_descriptors: ctx.default_descriptors,
-        heap_facts: None, immutable: None,
+        heap_facts: None, immutable: None, imported: true, initialises: std::mem::take(&mut ctx.initialises),
     }
 }
 
@@ -1117,6 +1135,12 @@ pub(crate) struct LowerCtx {
     entries_spec_slots: std::collections::HashSet<usize>,
     /// Slots of the specialisations of `std/object`'s `fromEntries(pairs)`.
     from_entries_spec_slots: std::collections::HashSet<usize>,
+    values_spec_slots: std::collections::HashSet<usize>,
+    keys_spec_slots: std::collections::HashSet<usize>,
+    at_spec_slots: std::collections::HashSet<usize>,
+    /// The `values(m)` and `keys(m)` calls, by span, whose loop may read `m` itself
+    /// ([`mark_map_walk`]).
+    map_walks: std::collections::HashSet<lin_common::Span>,
     /// Slots of monomorphized FLAT-PRODUCER specs (`range`/`map`/`filter`/`arrayAllocate`/
     /// `arrayAllocateFilled`) that resolve via `global_fn_slots` (rehomed local specs, e.g.
     /// `arrayAllocateFilled$Int32`). `is_provably_flat_producer` consults this so a combinator
@@ -1173,6 +1197,7 @@ pub(crate) struct LowerCtx {
     /// Imported module: top-level globals are initialised lazily by the once-guarded init
     /// function, so reads must not be folded as link-time constants.
     lazy_global_init: bool,
+    initialises: HashMap<FuncId, Vec<usize>>,
     /// Slots of CROSS-MODULE generic monomorphization specs (e.g. `push$Obj_type_String` cloned
     /// from `std/array`). Populated from `module.spec_origins`. Used by D3b: when calling a
     /// cross-module spec with a wider unsealed object arg than the param type, project-copy the
@@ -1263,6 +1288,10 @@ impl LowerCtx {
             view_slot_count: 0,
             entries_spec_slots: Default::default(),
             from_entries_spec_slots: Default::default(),
+            values_spec_slots: Default::default(),
+            keys_spec_slots: Default::default(),
+            at_spec_slots: Default::default(),
+            map_walks: Default::default(),
             flat_producer_spec_slots: std::collections::HashSet::new(),
             range2_spec_slots: std::collections::HashSet::new(),
             range3_spec_slots: std::collections::HashSet::new(),
@@ -1277,6 +1306,7 @@ impl LowerCtx {
             entry_stmt_init: HashMap::new(),
             import_val_borrowed: std::collections::HashSet::new(),
             lazy_global_init: false,
+            initialises: HashMap::new(),
             spec_origin_slots: std::collections::HashSet::new(),
         }
     }
