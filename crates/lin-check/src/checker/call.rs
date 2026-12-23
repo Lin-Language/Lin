@@ -1320,6 +1320,14 @@ impl Checker {
                             } else {
                                 self.collect_and_save_subs_no_clobber(orig_param_ty, &typed.ty(), &mut subs);
                             }
+                            // A generic record parameter binds its type parameters from the fields.
+                            if let Some(Type::Object { fields, .. }) = crate::compat::record_bound_of(orig_param_ty) {
+                                if fields.values().any(super::expr::type_mentions_generic_tv) {
+                                    let bound = Type::object(fields);
+                                    let actual = self.expand_named_aliases(&typed.ty());
+                                    self.collect_and_save_subs_no_clobber(&bound, &actual, &mut subs);
+                                }
+                            }
                         }
                         partially_typed[i] = Some(typed);
                     }
@@ -1621,11 +1629,18 @@ impl Checker {
                 // converted like any value flowing into a closed record type).
                 for p in params.iter() {
                     if let Some(id) = &crate::compat::hidden_leaf_id(p) {
-                        if crate::compat::is_rigid_type_param(*id) { continue; }
-                        if let Some(Type::Object { fields: bf, .. }) = crate::compat::record_bound(*id) {
+                        if crate::compat::is_rigid_type_param(*id) && !poly_rec_own_ids.as_ref().is_some_and(|own| own.contains(id)) { continue; }
+                        if let Some(Type::Object { fields: mut bf, .. }) = crate::compat::record_bound(*id) {
+                            for field in bf.values_mut() {
+                                *field = apply_type_subs(field, &subs);
+                            }
                             let ok = match subs.get(id) {
                                 None => false,
-                                Some(t) => crate::compat::record_param_instance(*id, &self.expand_named_aliases(t), Some(&self.env), !matches!(p, Type::TypeVar(_))).is_some_and(|r| !matches!(&r, Type::Object { fields, .. } if *fields == bf) || matches!(self.expand_named_aliases(t), Type::Object { ref fields, sealed: true, .. } if *fields == bf)),
+                                Some(t) => {
+                                    let cand = self.expand_named_aliases(t);
+                                    let r = crate::compat::record_instance(bf.clone(), &cand, Some(&self.env), !matches!(p, Type::TypeVar(_)));
+                                    !matches!(&r, Type::Object { fields, .. } if *fields == bf) || matches!(cand, Type::Object { ref fields, sealed: true, .. } if *fields == bf)
+                                }
                             };
                             if !ok {
                                 subs.insert(*id, Type::object_sealing(bf));
