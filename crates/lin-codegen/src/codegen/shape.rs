@@ -94,17 +94,32 @@ impl<'ctx> Codegen<'ctx> {
         Some(global.as_pointer_value())
     }
 
+    /// Whether [`Self::shape_of`] has a shape for `ty`.
+    fn has_shape(ty: &Type) -> bool {
+        let known = |member: &Type| {
+            member.is_flat_scalar()
+                || matches!(member, Type::Bool | Type::Null | Type::Str | Type::StrLit(_) | Type::IntLit(_))
+                || matches!(member, Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } | Type::Object { .. } | Type::Function { .. })
+        };
+        !Type::sum_type_eligible(ty)
+            && match ty {
+                Type::Union(members) => members.iter().all(known),
+                single => known(single),
+            }
+    }
+
     /// Whether a value of type `ty` holds, as a list or a map, a container that needs to know the
     /// shape of its elements. A list of packed numbers states it already, and a list of records
     /// carries their descriptor.
     fn takes_a_shape(ty: &Type) -> bool {
         match ty {
-            Type::Array(element) => match &**element {
-                e if e.is_flat_scalar() || matches!(e, Type::Bool) => false,
-                e if Self::sealed_fields(e).is_some() => false,
-                e => !e.is_any_val() && !matches!(e, Type::TypeVar(_)),
-            },
-            Type::Map { value, .. } => !value.is_any_val() && !matches!(**value, Type::TypeVar(_)),
+            Type::Array(element) => {
+                !element.is_flat_scalar()
+                    && !matches!(**element, Type::Bool)
+                    && Self::sealed_fields(element).is_none()
+                    && Self::has_shape(element)
+            }
+            Type::Map { value, .. } => Self::has_shape(value),
             Type::Union(members) => !Type::sum_type_eligible(ty) && members.iter().any(Self::takes_a_shape),
             _ => false,
         }

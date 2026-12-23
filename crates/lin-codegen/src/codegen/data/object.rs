@@ -191,7 +191,7 @@ impl<'ctx> Codegen<'ctx> {
                 // and `{ "in": { "x", "y" } }` must not share one descriptor (the second type would
                 // silently inherit the first's nested layout).
                 // A list, map or union row carries the field's shape, so its type is part of the key.
-                let nested = if matches!(fty, Type::Union(_)) || !Self::field_slot(fty).is_tagged()
+                let nested = if (matches!(fty, Type::Union(_)) && Self::field_slot(fty).is_tagged()) || !Self::field_slot(fty).is_tagged()
                     && (matches!(fty, Type::Object { .. } | Type::Array(_) | Type::Map { .. }) || Self::field_slot(fty) == FieldSlot::Ptr(PtrSlot::SumNode))
                 {
                     use std::hash::{Hash, Hasher};
