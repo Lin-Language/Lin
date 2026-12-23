@@ -3494,3 +3494,100 @@ print(search(st(), x => x == "bb"))
     ));
     assert!(err.contains("Argument 1 has type Stream<String>"), "{err}");
 }
+
+#[test]
+fn test_concat_of_a_list_and_a_stream_in_either_order() {
+    let out = run_rc_strict(&stream_lines_program(
+        "concat_mixed.txt",
+        r#"import { concat, for, reduce } from "std/iter"
+val join = (s: Stream) => s.reduce("", (a, x) => "${a}|${x}")
+print(join(concat(["z", "y"], st())))
+print(join(concat(st(), ["z"])))
+print(join(["q"].concat(st())))
+print(join(concat(st(), st())))
+print(join(concat([1, 2], st())))
+print(join(concat(st(), [1.5])))
+print(join(concat([], st())))
+print(join(concat(st(), [])))
+print(join(concat([[1], [2]], st())))
+print(join(concat([{ "n": 1 }], st())))
+val c = (s: Stream<String>) => concat(["z"], s).reduce("", (a, x) => "${a}${x}")
+print(c(st()))
+"#,
+    ));
+    assert_eq!(out, [
+        "|z|y|a|bb|ccc", "|a|bb|ccc|z", "|q|a|bb|ccc", "|a|bb|ccc|a|bb|ccc", "|1|2|a|bb|ccc", "|a|bb|ccc|1.5",
+        "|a|bb|ccc", "|a|bb|ccc", "|[1]|[2]|a|bb|ccc", r#"|{"n": 1}|a|bb|ccc"#, "zabbccc",
+    ]);
+}
+
+#[test]
+fn test_concat_with_a_stream_is_lazy_and_stops_early() {
+    let out = run_rc_strict(&stream_lines_program(
+        "concat_lazy.txt",
+        r#"import { concat, for, take, count, find } from "std/iter"
+import { push } from "std/array"
+val traced = () => st().map(x =>
+  print("read ${x}")
+  return x
+)
+concat(["l"], traced()).take(2).for(x => print(x))
+concat(traced(), ["l"]).take(1).for(x => print(x))
+concat(["l"], count(7)).take(3).for(x => print(x))
+print(concat(traced(), traced()).find(x => x == "a"))
+val tail = ["m"]
+val pending = concat(st(), tail)
+tail.push("n")
+pending.for(x => print(x))
+"#,
+    ));
+    assert_eq!(out, [
+        "l", "read a", "a", "read a", "a", "l", "7", "8", "read a", "a", "a", "bb", "ccc", "m", "n",
+    ]);
+}
+
+#[test]
+fn test_concat_with_a_stream_passes_on_its_error() {
+    let out = run_rc_strict(&stream_lines_program(
+        "concat_error.txt",
+        r#"import { concat, for, reduce } from "std/iter"
+val join = (s: Stream) => s.reduce("", (a, x) => "${a}|${x}")
+val missing = () => lines(readStream("no-such-file"))
+print(join(concat(["z"], missing())))
+print(join(concat(missing(), ["z"])))
+print(concat(st(), missing()).for(x => print(x)))
+"#,
+    ));
+    assert!(out[..2].iter().all(|l| l.contains("No such file")), "{out:?}");
+    assert_eq!(&out[2..5], ["a", "bb", "ccc"]);
+    assert!(out[5].contains("No such file"), "{out:?}");
+}
+
+#[test]
+fn test_concat_of_values_that_may_be_streams() {
+    let out = run_rc_strict(&stream_lines_program(
+        "concat_union.txt",
+        r#"import { concat, for, reduce } from "std/iter"
+type Src = String[] | Stream<String>
+val f = (a: Src, b: Src) => concat(a, b).reduce("", (acc, x) => "${acc}|${x}")
+print(f(["p"], ["q"]))
+print(f(["p"], st()))
+print(f(st(), ["q"]))
+print(f(st(), st()))
+val g = (b: Src) => concat(["z"], b).reduce("", (acc, x) => "${acc}|${x}")
+print(g(["q"]))
+print(g(st()))
+val left = () =>
+  print("left")
+  return ["l"]
+val right = (): Src =>
+  print("right")
+  return st()
+concat(left(), right()).for(x => print(x))
+"#,
+    ));
+    assert_eq!(out, [
+        "|p|q", "|p|a|bb|ccc", "|a|bb|ccc|q", "|a|bb|ccc|a|bb|ccc", "|z|q", "|z|a|bb|ccc",
+        "left", "right", "l", "a", "bb", "ccc",
+    ]);
+}
