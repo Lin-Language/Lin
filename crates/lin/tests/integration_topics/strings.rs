@@ -1699,3 +1699,27 @@ print(toString(any(range(0, 5).map(i => "w${i}x"), "3")))
     assert!(!body.is_empty(), "any was not found:\n{ir}");
     assert!(!body.iter().any(|l| l.contains("lin_string_release") || l.starts_with("rcret_inc")), "{}", body.join("\n"));
 }
+
+// `startsWith`/`endsWith` are open-coded in codegen: empty and over-long affixes, affixes that are
+// not literals, and multi-byte text.
+#[test]
+fn test_starts_with_and_ends_with() {
+    let src = r#"import { print } from "std/io"
+import { startsWith, endsWith } from "std/string"
+
+val both = (s: String, affix: String): String => "${startsWith(s, affix)}/${endsWith(s, affix)}"
+
+val s = "héllo wörld, héllo wörld"
+print("${startsWith(s, "héllo")} ${startsWith(s, "hello")} ${endsWith(s, "wörld")} ${endsWith(s, "world")}")
+print("${startsWith(s, "")} ${endsWith(s, "")} ${startsWith("", "")} ${startsWith("", "a")} ${endsWith("ab", "cab")}")
+print(both(s, "héllo wörld, héllo wörld"))
+print(both(s, "h"))
+print(both(s, "d"))
+print(both("ab", "abc"))
+print(both("", ""))
+"#;
+    assert_eq!(
+        run(src),
+        ["true false true false", "true true true false false", "true/true", "true/false", "false/true", "false/false", "true/true"]
+    );
+}
