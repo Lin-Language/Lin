@@ -2846,3 +2846,13 @@ pub unsafe extern "C" fn lin_immut_check_record(sealed: *const u8) {
     }
     immut_check_desc(*((sealed.add(16)) as *const *const u8));
 }
+
+#[cfg(test)]
+mod read_only_tests {
+    #[test]
+    fn a_marked_size_word_frees_the_allocated_size() {
+        let size = super::SEALED_HEADER + 8;
+        let marked = size | super::READ_ONLY_BIT as usize;
+        assert_eq!(unsafe { super::record_layout(marked) }.size(), size);
+    }
+}
