@@ -3943,7 +3943,12 @@ impl<'ctx> Codegen<'ctx> {
                             let first_spread = usize::from(reuse.is_some());
                             let mut pins = Vec::new();
                             if reuse.is_some() {
-                                let later: Vec<lir::Temp> = spreads[1..].iter().map(|(_, t)| *t).chain(elements.iter().copied()).collect();
+                                // A keep-packed element is a raw node with a reference of its own, not a box.
+                                let later: Vec<lir::Temp> = spreads[1..]
+                                    .iter()
+                                    .map(|(_, t)| *t)
+                                    .chain(elements.iter().copied().filter(|e| !kp_array_elem_coerce.contains(e)))
+                                    .collect();
                                 pins = self.pin_operands(func, &later, &mut temp_map);
                             }
                             let arr = if let Some(fields) = arr_repr.packed_sealed_array_layout() {

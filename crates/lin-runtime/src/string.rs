@@ -1624,19 +1624,54 @@ pub unsafe extern "C" fn lin_string_trim_end(s: *const LinString) -> *mut LinStr
 /// string-only entry point used by std/test) and `lin_to_json` (the recursive value
 /// serializer) so the two can never drift. Produces a valid JSON string literal.
 fn push_json_escaped(out: &mut String, st: &str) {
+    out.reserve(st.len() + 2);
     out.push('"');
-    for c in st.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+    let mut plain = 0;
+    let mut i = 0;
+    let bytes = st.as_bytes();
+    while let Some(at) = json_escape_at(&bytes[i..]) {
+        i += at;
+        out.push_str(&st[plain..i]);
+        match bytes[i] {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            b => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", b);
+            }
         }
+        i += 1;
+        plain = i;
     }
+    out.push_str(&st[plain..]);
     out.push('"');
+}
+
+/// The index of the first byte JSON must escape (a control byte, `"` or `\`), eight bytes a step.
+#[inline]
+fn json_escape_at(bytes: &[u8]) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = ONES * 0x80;
+    // The high bit of each byte below `n` (n <= 128) is set; bytes above the first may be too.
+    let below = |w: u64, n: u8| w.wrapping_sub(ONES * u64::from(n)) & !w & HIGH;
+    let mut chunks = bytes.chunks_exact(8);
+    let mut i = 0;
+    for chunk in &mut chunks {
+        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+        let hit = below(w, 0x20) | below(w ^ (ONES * u64::from(b'"')), 1) | below(w ^ (ONES * u64::from(b'\\')), 1);
+        if hit != 0 {
+            return Some(i + hit.trailing_zeros() as usize / 8);
+        }
+        i += 8;
+    }
+    chunks.remainder().iter().position(|&b| b < 0x20 || b == b'"' || b == b'\\').map(|at| i + at)
+}
+
+fn push_json_int(out: &mut String, n: impl itoa::Integer) {
+    out.push_str(itoa::Buffer::new().format(n));
 }
 
 /// Escape a string and wrap it in double quotes, producing a valid JSON string literal.
@@ -1934,15 +1969,43 @@ unsafe fn push_json_sealed_struct(out: &mut String, sealed: *const u8, named_des
         first = false;
         push_json_escaped(out, std::str::from_utf8_unchecked(name_bytes));
         out.push(':');
-        let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
-        if boxed.is_null() {
-            out.push_str("null");
-        } else {
-            push_json_value(out, boxed as *const TaggedVal);
-            crate::tagged::lin_tagged_release(boxed);
-        }
+        push_json_field(out, sealed, offset, nkind, nested);
     });
     out.push('}');
+}
+
+/// One record field as strict JSON. Scalars and strings are read from the slot; the rest are
+/// boxed for [`push_json_value`].
+unsafe fn push_json_field(out: &mut String, sealed: *const u8, offset: u32, nkind: u32, nested: *const u8) {
+    use crate::sealed::NKind;
+    let slot = sealed.add(offset as usize);
+    match NKind::from_u32(nkind) {
+        Some(NKind::Int32) => push_json_int(out, *(slot as *const i32)),
+        Some(NKind::Int16) => push_json_int(out, *(slot as *const i16)),
+        Some(NKind::Int8) => push_json_int(out, *(slot as *const i8)),
+        Some(NKind::Int64) => push_json_int(out, *(slot as *const i64)),
+        Some(NKind::UInt32) => push_json_int(out, *(slot as *const u32)),
+        Some(NKind::UInt16) => push_json_int(out, *(slot as *const u16)),
+        Some(NKind::UInt8) => push_json_int(out, *slot),
+        Some(NKind::UInt64) => push_json_int(out, *(slot as *const u64)),
+        Some(NKind::Float64) => push_json_float(out, *(slot as *const f64)),
+        Some(NKind::Float32) => push_json_float(out, f32_display_f64(*(slot as *const f32))),
+        Some(NKind::Bool) => out.push_str(if *slot != 0 { "true" } else { "false" }),
+        Some(NKind::Str) => match (*(slot as *const *const LinString)).as_ref() {
+            Some(s) => push_json_escaped(out, s.as_str()),
+            None => out.push_str("null"),
+        },
+        Some(NKind::Tagged) => push_json_value(out, slot as *const TaggedVal),
+        _ => {
+            let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
+            if boxed.is_null() {
+                out.push_str("null");
+            } else {
+                push_json_value(out, boxed as *const TaggedVal);
+                crate::tagged::lin_tagged_release(boxed);
+            }
+        }
+    }
 }
 
 /// Same as push_display_sealed_payload but emits strict JSON.
@@ -2454,9 +2517,9 @@ unsafe fn push_json_value(out: &mut String, tagged: *const TaggedVal) {
     match tag {
         TAG_NULL => out.push_str("null"),
         TAG_BOOL => out.push_str(if payload != 0 { "true" } else { "false" }),
-        TAG_INT32 => out.push_str(&(payload as i32).to_string()),
-        TAG_INT64 => out.push_str(&(payload as i64).to_string()),
-        TAG_UINT64 => out.push_str(&payload.to_string()),
+        TAG_INT32 => push_json_int(out, payload as i32),
+        TAG_INT64 => push_json_int(out, payload as i64),
+        TAG_UINT64 => push_json_int(out, payload),
         TAG_FLOAT32 => push_json_float(out, f32_display_f64(f32::from_bits(payload as u32))),
         TAG_FLOAT64 => push_json_float(out, f64::from_bits(payload)),
         TAG_STR => {
@@ -2532,17 +2595,17 @@ unsafe fn push_json_array(out: &mut String, arr: *const crate::array::LinArray) 
                 let elem = (*arr).data.add(i) as *const TaggedVal;
                 push_json_value(out, elem);
             }
-            TAG_INT32 => out.push_str(&(*((*arr).data as *const i32).add(i)).to_string()),
-            TAG_INT64 => out.push_str(&(*((*arr).data as *const i64).add(i)).to_string()),
+            TAG_INT32 => push_json_int(out, *((*arr).data as *const i32).add(i)),
+            TAG_INT64 => push_json_int(out, *((*arr).data as *const i64).add(i)),
             TAG_FLOAT32 => push_json_float(out, f32_display_f64(*((*arr).data as *const f32).add(i))),
             TAG_FLOAT64 => push_json_float(out, *((*arr).data as *const f64).add(i)),
             TAG_BOOL => out.push_str(if *((*arr).data as *const u8).add(i) != 0 { "true" } else { "false" }),
-            TAG_UINT8 => out.push_str(&(*((*arr).data as *const u8).add(i)).to_string()),
-            TAG_INT8 => out.push_str(&(*((*arr).data as *const i8).add(i)).to_string()),
-            TAG_UINT16 => out.push_str(&(*((*arr).data as *const u16).add(i)).to_string()),
-            TAG_INT16 => out.push_str(&(*((*arr).data as *const i16).add(i)).to_string()),
-            TAG_UINT32 => out.push_str(&(*((*arr).data as *const u32).add(i)).to_string()),
-            TAG_UINT64 => out.push_str(&(*((*arr).data as *const u64).add(i)).to_string()),
+            TAG_UINT8 => push_json_int(out, *((*arr).data as *const u8).add(i)),
+            TAG_INT8 => push_json_int(out, *((*arr).data as *const i8).add(i)),
+            TAG_UINT16 => push_json_int(out, *((*arr).data as *const u16).add(i)),
+            TAG_INT16 => push_json_int(out, *((*arr).data as *const i16).add(i)),
+            TAG_UINT32 => push_json_int(out, *((*arr).data as *const u32).add(i)),
+            TAG_UINT64 => push_json_int(out, *((*arr).data as *const u64).add(i)),
             SEALED_ARRAY_TAG => {
                 // 0xFE inline packed element: walk descriptor directly, no intermediate LinMap.
                 let payload = ((*arr).data as *const u8).add(i * (*arr).elem_stride as usize);
@@ -3262,6 +3325,25 @@ mod int_to_string_tests {
                 let u = lin_uint_to_string(v as u64);
                 assert_eq!((*u).as_str(), (v as u64).to_string());
                 lin_string_release(u);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod json_escape_tests {
+    use super::json_escape_at;
+
+    #[test]
+    fn finds_the_first_byte_to_escape_at_every_position() {
+        let plain = |b: &u8| *b >= 0x20 && *b != b'"' && *b != b'\\';
+        for special in 0..=255u8 {
+            for len in 0..20 {
+                for at in 0..len {
+                    let mut bytes = vec![b'a'; len];
+                    bytes[at] = special;
+                    assert_eq!(json_escape_at(&bytes), bytes.iter().position(|b| !plain(b)));
+                }
             }
         }
     }

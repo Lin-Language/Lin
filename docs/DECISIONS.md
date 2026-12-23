@@ -534,7 +534,8 @@ plain integers, so passing the wrong one is not caught by the type system; newer
 
 **Decision — `replace`.** In a `*.test.lin` file, `replace name = <expr>` (after importing `name`) replaces that
 export for the whole test program: the test, the module under test, every transitive importer and stdlib wrappers
-all see the mock. The mock is checked against the real signature. Exports the compiler lowers inline (the
+all see the mock. The mock is checked against the real signature; a mock of an
+overloaded export applies to the overloads it fits (spec §22.8). Exports the compiler lowers inline (the
 polymorphic intrinsics, `std/iter` combinators) cannot be replaced, and `replace` outside a test file is an error.
 A mock that calls its own name recurses; there is no pass-through to the original.
 

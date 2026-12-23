@@ -451,7 +451,7 @@ pub(crate) fn coerce_copies_scalar_record(from_ty: &Type, to_ty: &Type) -> bool 
     is_stack_eligible_type(from_ty)
         && !carry::coerce_is_carry(from_ty, to_ty)
         && Type::nullable_sealed_record(to_ty).is_none()
-        && !to_ty.union_keep_packed_record_safe()
+        && !to_ty.union_keeps_record_packed(from_ty)
         && !matches!(to_ty, Type::TypeVar(_))
 }
 
@@ -481,9 +481,9 @@ fn classify_instr(
                 // A packed record into its own `R | Null` merge is an IDENTITY pointer cast (the same
                 // struct pointer flows on): the source escapes with the result.
                 mark(escaping, *src);
-            } else if is_stack_eligible_type(from_ty) && to_ty.union_keep_packed_record_safe() {
+            } else if is_stack_eligible_type(from_ty) && to_ty.union_keeps_record_packed(from_ty) {
                 // Codegen boxes a packed record BY POINTER into any union that passes
-                // `union_keep_packed_record_safe` (whatever the source's layout: `{a,b}` into
+                // `union_keeps_record_packed` (whatever the source's layout: `{a,b}` into
                 // `{a} | String`), so the source escapes with the box. The gate is shared with
                 // codegen so the two cannot disagree.
                 mark(escaping, *src);

@@ -724,6 +724,10 @@ const FIXED_ROWS: &[(&str, &str)] = &[
     ("neg_op_declP", "Int8"),
 ];
 
+/// Rows where the generic calls another specialisation of itself (`n - 1` at a `Float32` `n` is a
+/// `Float64`), which no concrete program can, so the expected output is written here.
+const SELF_SPECIALISATION_ROWS: &[(&str, &str, &str)] = &[("recur_lit", "Float32", "300 | 300 | 300")];
+
 fn shape_template(def: &str, takes_array: bool) -> String {
     let mut src = String::from("import { print } from \"std/io\"\nimport { reduce, map } from \"std/iter\"\nimport { partition, groupBy, length } from \"std/array\"\n");
     // A bare `Number` return is not tied to a `Number` parameter (each `Number` is its own
@@ -883,6 +887,7 @@ fn generic_number_bodies_match_master() {
             continue;
         };
         let concrete_ok = |g: &str| concrete.as_ref().is_some_and(|c| c.as_deref() == Ok(g));
+        let own = SELF_SPECIALISATION_ROWS.iter().find(|(n, t, _)| key.split_once('/') == Some((*n, *t)));
         let ok = match (master.strip_prefix("OK "), master == "OK", generic) {
             (Some(m), _, Ok(g)) if m == g => true,
             (_, true, Ok(g)) if g.is_empty() => true,
@@ -896,6 +901,7 @@ fn generic_number_bodies_match_master() {
         // A listed row that now matches master is a stale entry: drop it from the table.
         let matches_master = generic.as_ref().is_ok_and(|g| master.strip_prefix("OK ") == Some(g.as_str()));
         let ok = ok && !(matches_master && (listed(HOLES, key) || listed(TIGHTENINGS, key) || listed(FIXED_ROWS, key)));
+        let ok = own.map_or(ok, |(_, _, want)| generic.as_deref() == Ok(*want));
         let line = format!("{key}: branch={generic:?} master={master:?} concrete={concrete:?}");
         if verbose {
             println!("{} {line}", if ok { "ok  " } else { "FAIL" });
