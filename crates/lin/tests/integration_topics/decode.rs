@@ -9,6 +9,8 @@ type C = { "host": String, "port": UInt16 }
 type O = { "a": Int32 | Null, "b": { "x": Int32, "y": Int32 } | Null }
 type U = { "v": Int32 | String, "m": { String: Int32 }, "t": [Int32, String], "j": AnyVal }
 type Tree = { "v": Int32, "kids": Tree[] }
+type E = { "type": String, "host": String | Null }
+type V = { "ver": 1, "tag": "a" | "b", "kind": "k" }
 "#;
 
 /// `(target type, document)`; `None` is a missing file.
@@ -88,7 +90,195 @@ fn documents() -> Vec<(&'static str, Option<String>)> {
     ] {
         docs.push((t, Some(d.into())));
     }
+    for d in [r#"{"type":"error","message":"m"}"#, r#"{"type":"x","host":"h"}"#, r#"{"type":"error","message":1}"#, "{\"type\":"] {
+        docs.push(("E", Some(d.into())));
+    }
+    docs.push(("E", None));
+    for d in [r#"{"ver":1,"tag":"a","kind":"k"}"#, r#"{"ver":2,"tag":"a","kind":"k"}"#, r#"{"ver":1,"tag":"c","kind":"k"}"#] {
+        docs.push(("V[]", Some(format!("[{d}]"))));
+        docs.push(("V", Some(d.into())));
+    }
     docs
+}
+
+/// A shape to generate documents for.
+enum Shape {
+    Int,
+    Float,
+    Bool,
+    Str,
+    Lit(&'static [&'static str]),
+    Nullable(&'static Shape),
+    List(&'static Shape),
+    Map(&'static Shape),
+    Record(&'static [(&'static str, Shape)]),
+    Either(&'static Shape, &'static Shape),
+    Pair(&'static Shape, &'static Shape),
+    Any,
+}
+
+const AT: Shape = Shape::Record(&[("x", Shape::Int), ("y", Shape::Float)]);
+const P: Shape = Shape::Record(&[
+    ("id", Shape::Int),
+    ("name", Shape::Str),
+    ("score", Shape::Float),
+    ("tags", Shape::List(&Shape::Str)),
+    ("nums", Shape::List(&Shape::Int)),
+    ("at", AT),
+    ("note", Shape::Nullable(&Shape::Str)),
+]);
+const U: Shape = Shape::Record(&[
+    ("v", Shape::Either(&Shape::Int, &Shape::Str)),
+    ("m", Shape::Map(&Shape::Int)),
+    ("t", Shape::Pair(&Shape::Int, &Shape::Str)),
+    ("j", Shape::Any),
+]);
+const WIDE: Shape = Shape::Record(&[
+    ("b", Shape::Bool),
+    ("f", Shape::List(&Shape::Float)),
+    ("os", Shape::Nullable(&AT)),
+    ("ls", Shape::List(&Shape::List(&AT))),
+    ("opt", Shape::List(&Shape::Nullable(&AT))),
+    ("kind", Shape::Lit(&["\"a\"", "\"b\""])),
+    ("ver", Shape::Lit(&["1"])),
+    ("type", Shape::Nullable(&Shape::Str)),
+]);
+const WIDE_TYPE: &str = r#"
+type At = { "x": Int32, "y": Float64 }
+type W = { "b": Boolean, "f": Float64[], "os": At | Null, "ls": At[][], "opt": (At | Null)[], "kind": "a" | "b", "ver": 1, "type": String | Null }
+"#;
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+
+    fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+        of[self.below(of.len() as u64) as usize]
+    }
+
+    /// A value of the wrong or an awkward kind.
+    fn junk(&mut self) -> &'static str {
+        self.pick(&[
+            "null", "true", "0", "-1", "1.0", "1.5", "2", "3000000000", "9223372036854775808", "1e400", "\"\"",
+            "\"a\"", "\"error\"", "[]", "[1]", "{}", "{\"x\":1,\"y\":2}", "\"\\ud800\"",
+        ])
+    }
+
+    /// A document of `shape`; `damage` in a thousand of its parts are replaced, lost or repeated.
+    fn document(&mut self, shape: &Shape, damage: u64) -> String {
+        if self.below(1000) < damage {
+            return self.junk().to_string();
+        }
+        match shape {
+            Shape::Int => self.pick(&["0", "7", "-3", "2147483647", "4.0"]).to_string(),
+            Shape::Float => self.pick(&["0", "2.5", "-0.0", "1e9", "18446744073709551615"]).to_string(),
+            Shape::Bool => self.pick(&["true", "false"]).to_string(),
+            Shape::Str => self.pick(&["\"s\"", "\"\"", "\"\\u00e9\\n\"", "\"error\""]).to_string(),
+            Shape::Lit(of) => self.pick(of).to_string(),
+            Shape::Nullable(of) if self.below(3) > 0 => self.document(of, damage),
+            Shape::Nullable(_) => "null".to_string(),
+            Shape::List(of) => {
+                let parts: Vec<String> = (0..self.below(4)).map(|_| self.document(of, damage)).collect();
+                format!("[{}]", parts.join(","))
+            }
+            Shape::Map(of) => {
+                let parts: Vec<String> =
+                    (0..self.below(3)).map(|i| format!("\"k{i}\":{}", self.document(of, damage))).collect();
+                format!("{{{}}}", parts.join(","))
+            }
+            Shape::Record(fields) => {
+                let mut parts = Vec::new();
+                for (name, field) in fields.iter() {
+                    let lost = self.below(1000) < damage;
+                    let value = self.document(field, damage);
+                    if !lost {
+                        parts.push(format!("\"{name}\":{value}"));
+                    }
+                    if self.below(1000) < damage {
+                        let again = self.document(field, damage);
+                        parts.push(format!("\"{name}\":{again}"));
+                    }
+                }
+                if self.below(8) == 0 {
+                    let extra = self.pick(&["extra", "type", "message"]);
+                    let value = self.junk();
+                    let at = self.below(parts.len() as u64 + 1) as usize;
+                    parts.insert(at, format!("\"{extra}\":{value}"));
+                }
+                if !parts.is_empty() && self.below(4) == 0 {
+                    let at = self.below(parts.len() as u64) as usize;
+                    parts.rotate_left(at);
+                }
+                format!("{{{}}}", parts.join(","))
+            }
+            Shape::Either(a, b) => {
+                let of = if self.below(2) == 0 { a } else { b };
+                self.document(of, damage)
+            }
+            Shape::Pair(a, b) => format!("[{},{}]", self.document(a, damage), self.document(b, damage)),
+            Shape::Any => self.junk().to_string(),
+        }
+    }
+
+    /// Break the text itself, now and then.
+    fn mangle(&mut self, text: String) -> String {
+        if self.below(10) > 0 {
+            return text;
+        }
+        let mut at = self.below(text.len() as u64 + 1) as usize;
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        match self.below(3) {
+            0 => text[..at].to_string(),
+            1 => format!("{}{}{}", &text[..at], self.pick(&[",", "]", "}", "\"", "x", " "]), &text[at..]),
+            _ => format!("{text} {}", self.junk()),
+        }
+    }
+}
+
+#[test]
+fn test_one_pass_decode_matches_two_step_on_generated_documents() {
+    const PER_TARGET: usize = 500;
+    let dir = scratch_dir("generated");
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let targets: [(&str, &Shape); 4] = [("P[]", &P), ("U", &U), ("W", &WIDE), ("W[]", &WIDE)];
+    let mut src = String::from(
+        "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\nimport { range, for } from \"std/iter\"\nimport { readJson } from \"std/fs\"\nimport { fromJson, toJson } from \"std/json\"\n",
+    );
+    src.push_str(TYPES);
+    src.push_str(WIDE_TYPE);
+    for (t, (target, shape)) in targets.iter().enumerate() {
+        for i in 0..PER_TARGET {
+            let damage = [0, 5, 30, 100][i % 4];
+            let document = if target.ends_with("[]") {
+                let parts: Vec<String> = (0..rng.below(3) + 1).map(|_| rng.document(shape, damage)).collect();
+                format!("[{}]", parts.join(","))
+            } else {
+                rng.document(shape, damage)
+            };
+            fs::write(dir.join(format!("{t}_{i}.json")), rng.mangle(document)).unwrap();
+        }
+        src.push_str(&format!(
+            "range(0, {PER_TARGET}).for(i =>\n  val r = {target}.fromJson(readJson(\"{}/{t}_${{i}}.json\"))\n  print(\"${{toString(r)}} ${{toJson(r)}}\")\n)\n",
+            dir.display()
+        ));
+    }
+    let fused = run_built(&src, &[]);
+    let two_step = run_built(&src, &[("LIN_NO_JSON_SOURCE_FUSE", "1")]);
+    for (i, (a, b)) in fused.lines().zip(two_step.lines()).enumerate() {
+        assert_eq!(a, b, "{}/{}_{}.json", dir.display(), i / PER_TARGET, i % PER_TARGET);
+    }
+    assert_eq!(fused, two_step);
+    let decoded = fused.lines().filter(|l| !l.contains("\"type\":\"error\"")).count();
+    assert!(decoded > 300 && fused.lines().count() - decoded > 300, "{decoded} documents decoded");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 fn decode_program(dir: &Path) -> String {
@@ -304,4 +494,29 @@ range(0, 3).for(round =>
 print("${toString(hits)} ${toString(errors)}")
 "#);
     assert_eq!(out, vec!["600 6"]);
+}
+
+#[test]
+fn test_an_invalid_pattern_fails_the_same_way_every_time() {
+    let program = |n: u32| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, for }} from "std/iter"
+import {{ matches }} from "std/regex"
+import {{ jqFirst }} from "std/jq"
+
+val first = "${{toString(matches("(", "a"))}} ${{toString(jqFirst(1, "("))}}"
+var same = 0
+range(0, {n}).for(i =>
+  if "${{toString(matches("(", "a"))}} ${{toString(jqFirst(1, "("))}}" == first then same = same + 1
+  if matches("^${{i}}$", "${{i}}") == true then same = same + 1
+)
+print(toString(same))
+"#
+        )
+    };
+    assert_eq!(run(&program(100)), vec!["200"]);
+    assert_no_per_call_leak(program, "pattern_cache");
 }
