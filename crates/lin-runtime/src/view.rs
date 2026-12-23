@@ -449,7 +449,8 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
         TAG_RECORD if !target_shape.map.is_null() => {
             let element = target_shape.map;
             let desc = *((held.payload as *const u8).add(16) as *const *const u8);
-            if desc.is_null() || !record_holds_containers(desc, 0) {
+            let containers = (*element).accepts & (shape_bits::LIST | shape_bits::OBJECT) != 0;
+            if !containers || desc.is_null() || !record_holds_containers(desc, 0) {
                 return None;
             }
             let declared = |name: &[u8]| rows(desc).find(|row| row.0.as_bytes() == name).map(|row| (row.1, row.2));
