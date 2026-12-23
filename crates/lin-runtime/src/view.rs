@@ -409,8 +409,8 @@ unsafe fn copy_list(arr: *mut LinArray, element: impl Fn(*const TaggedVal) -> Op
 }
 
 /// An owned box holding the tuple `value` itself where it was declared as the very type of `target`,
-/// and otherwise a copy of it that the declared owner's later writes do not reach. `value` is
-/// borrowed.
+/// and otherwise a read-only copy of it that the declared owner's later writes do not reach. A
+/// tuple of numbers stored as a buffer is rebuilt instead, and stays writable. `value` is borrowed.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_tuple_convert(value: *const u8, target: *const Shape) -> *mut u8 {
     let held = value as *const TaggedVal;
@@ -420,9 +420,11 @@ pub unsafe extern "C-unwind" fn lin_tuple_convert(value: *const u8, target: *con
     if same_type(crate::shape::list_shape((*held).payload as *const LinArray), (*target).list) {
         return lin_tagged_clone(value);
     }
-    let copy = crate::transfer::transfer_clone_value(&*held);
-    crate::shape::clear_shapes(&copy, 0);
-    alloc_tagged(copy.tag, copy.payload)
+    copy_containers(held, 0).unwrap_or_else(|| {
+        let copy = crate::transfer::transfer_clone_value(&*held);
+        crate::shape::clear_shapes(&copy, 0);
+        alloc_tagged(copy.tag, copy.payload)
+    })
 }
 
 /// An owned box holding the list `value` itself where the element shape it was stamped with fits

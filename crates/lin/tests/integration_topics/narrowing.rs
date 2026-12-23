@@ -1629,6 +1629,8 @@ fn test_a_write_to_a_converted_copy_faults() {
         ("(String | Int32)[]", r#"["ab"]"#, "String[]", r#"u.push("c")"#),
         ("(String | Int32)[]", r#"["ab"]"#, "String[]", r#"u[0] = "c""#),
         ("(Boolean | Int32)[]", "[true]", "Boolean[]", "u[0] = false"),
+        ("[String | Int32, Int32]", r#"["ab", 1]"#, "[String, Int32]", r#"u[0] = "c""#),
+        ("[(String | Int32)[], Int32]", r#"[["ab"], 1]"#, "[String[], Int32]", "val o = u[0]\n  o.push(\"c\")"),
     ];
     for (owner, value, target, write) in cases {
         let err = run_expecting_fault(&format!(
