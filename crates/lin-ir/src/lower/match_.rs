@@ -521,7 +521,12 @@ pub(crate) fn sum_deep_test_needs_box(scrut_ty: &Type, target: &Type, named_defs
     if matches!(target, Type::Map { .. }) && is_definitely_subtype(scrut_ty, target) {
         return false;
     }
-    union_discriminator(scrut_ty, target, named_defs).is_none()
+    !is_whole_nullable_sum(scrut_ty, target) && union_discriminator(scrut_ty, target, named_defs).is_none()
+}
+
+/// `target` is exactly the sum left once `Null` is taken from `scrut_ty`.
+pub(crate) fn is_whole_nullable_sum(scrut_ty: &Type, target: &Type) -> bool {
+    crate::repr::nullable_sum(scrut_ty).as_ref() == Some(target)
 }
 
 /// `val` as the schema walk reads it: a `TaggedVal*`. A temp can be held as a raw pointer (a record,
@@ -754,8 +759,9 @@ fn ns_arm_is_raw(pattern: &TypedMatchPattern, scrut_ty: &Type) -> bool {
         TypedMatchPattern::Is(TypedPattern::Binding(_, ty, _)) => ty == scrut_ty,
         TypedMatchPattern::Is(TypedPattern::TypeCheck(Type::Null, _) | TypedPattern::TypeCheckDeep(Type::Null, _, _)) => true,
         TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(target, named_defs, _)) => {
-            union_discriminator(scrut_ty, target, named_defs).is_some()
+            is_whole_nullable_sum(scrut_ty, target) || union_discriminator(scrut_ty, target, named_defs).is_some()
         }
+        TypedMatchPattern::Is(TypedPattern::TypeCheck(target, _)) => is_whole_nullable_sum(scrut_ty, target),
         // An object pattern materialises the node for its own test (`lower_object_pattern_test`) and
         // binds by offset from the raw node, as over a plain sum. Boxing the scrutinee instead bound
         // each recursive child as a box typed as the sum (#567: a box read as a `*SumNode`).
@@ -1284,6 +1290,14 @@ pub(crate) fn lower_match_pattern(
             if (is_nullable_sealed_record(scrut_ty) || crate::repr::is_named_nullable_union(scrut_ty))
                 && builder.temp_types.get(&scrut).is_some_and(|held| !is_union_ty(held))
                 && nr_target_is_inner(scrut_ty, target, named_defs) =>
+        {
+            let dst = builder.alloc_temp(Type::Bool);
+            builder.emit(Instruction::IsType { dst, val: scrut, ty: target.clone() });
+            PatternTest::Cond(dst)
+        }
+        // `is S` on a raw `S | Null` sum: every non-null value is an `S`.
+        TypedMatchPattern::Is(TypedPattern::TypeCheck(target, _) | TypedPattern::TypeCheckDeep(target, _, _))
+            if is_whole_nullable_sum(scrut_ty, target) && builder.temp_types.get(&scrut).is_some_and(is_nullable_sum) =>
         {
             let dst = builder.alloc_temp(Type::Bool);
             builder.emit(Instruction::IsType { dst, val: scrut, ty: target.clone() });

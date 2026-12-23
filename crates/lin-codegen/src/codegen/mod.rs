@@ -4809,10 +4809,13 @@ impl<'ctx> Codegen<'ctx> {
                                     } else {
                                         self.builder.not(is_null, "fu_isval")
                                     }
-                                } else if func.repr_of(*val).nullable_record_fields().is_some()
+                                } else if (func.repr_of(*val).nullable_record_fields().is_some()
+                                    || func.repr_of(*val).nullable_sumnode_sum_ty().is_some_and(|s| {
+                                        matches!(ty, Type::Null) || Type::same_sum_tags(s, ty)
+                                    }))
                                     && v.is_pointer_value()
                                 {
-                                    // Stage 3 NullableRecord: raw sealed ptr or null.
+                                    // A nullable record or sum is a raw pointer or null.
                                     // `is T` (the sealed record type) = non-null; `is Null` = null.
                                     let pi = self.builder.ptr_to_int(
                                         v.into_pointer_value(), i64_ty, "nr_is_p2i");
