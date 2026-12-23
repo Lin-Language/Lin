@@ -5260,3 +5260,93 @@ val start: {ty} = {value}
         }
     }
 }
+
+#[test]
+fn test_a_match_with_an_arm_for_each_literal_member_is_exhaustive() {
+    let out = run(r#"
+import { print } from "std/io"
+type S = "on" | "off"
+type M = "a" | "b" | Int32 | Null
+type N = S | "c"
+val pick = (s: S): Int32 => match s
+  is "on" => 1
+  is "off" => 2
+val mixed = (m: M): Int32 => match m
+  is "a" => 1
+  is "b" => 2
+  is Int32 => 3
+  is Null => 4
+val wide = (m: M): Int32 => match m
+  is String => 1
+  is Int32 => 2
+  is Null => 3
+val aliased = (n: N): Int32 => match n
+  is S => 1
+  is "c" => 2
+val element = (xs: S[]): Int32 => match xs[0]
+  is "on" => 1
+  is "off" => 2
+val single = (s: "on"): Int32 => match s
+  is "on" => 1
+val ints = (i: 0 | 1 | String): Int32 => match i
+  is Int32 => 1
+  is String => 2
+val generic = <T>(v: T | "on"): Int32 => match v
+  is "on" => 1
+  is T => 2
+print("${pick("on")} ${pick("off")} ${mixed("b")} ${mixed(7)} ${mixed(null)} ${wide("a")}")
+print("${aliased("off")} ${aliased("c")} ${element(["off"])} ${single("on")} ${ints(1)} ${generic(5)}")
+"#);
+    assert_eq!(out, vec!["1 2 2 3 4 1", "1 2 2 1 1 2"]);
+}
+
+#[test]
+fn test_a_match_missing_literal_members_names_only_those() {
+    for (arms, missing) in [
+        ("  is \"a\" => 1\n  is Int32 => 3", "\"b\""),
+        ("  is \"a\" => 1\n  is \"b\" when true => 2\n  is Int32 => 3", "\"b\""),
+        ("  is Int32 => 3", "\"a\" | \"b\""),
+        ("  is \"a\" => 1\n  is \"b\" => 2", "Int32"),
+    ] {
+        let err = run_expect_err(&format!(
+            "val f = (s: \"a\" | \"b\" | Int32): Int32 => match s\n{arms}\n"
+        ));
+        assert!(err.contains(&format!("not covered: {missing}. Add")), "{arms}: {err}");
+    }
+}
+
+#[test]
+fn test_a_literal_argument_fits_a_union_that_holds_its_literal() {
+    let out = run(r#"
+import { print } from "std/io"
+type U = "on" | Int32
+val f = (s: U): Null => print(s)
+val opt = (s: "on" | Null = "on"): Null => print(s)
+val num = (s: 5 | String): Null => print(s)
+val neg = (s: -1 | String): Null => print(s)
+val gen = <T>(x: T, s: U): Null => print(s)
+val call = (h: (U) => Null): Null => h("on")
+f("on")
+"on".f()
+val h = f
+h("on")
+call(s => print(s))
+opt("on")
+opt()
+num(5)
+neg(-1)
+gen(1, "on")
+val o = (s: String): Int32 => 1
+val o = (s: "on" | Int32): Int32 => 2
+print("${o("on")} ${o("x")} ${o(3)}")
+"#);
+    assert_eq!(out, vec!["on", "on", "on", "on", "on", "on", "5", "-1", "on", "1 1 2"]);
+}
+
+#[test]
+fn test_a_literal_argument_outside_the_union_is_refused() {
+    for (param, arg) in [("\"on\" | Int32", "\"x\""), ("5 | Null", "6"), ("\"on\" | Null", "true")] {
+        let err = run_expect_err(&format!("val f = (s: {param}): Null => null\nf({arg})\n"));
+        assert!(err.contains("Argument 1 has type"), "{param} {arg}: {err}");
+    }
+}
