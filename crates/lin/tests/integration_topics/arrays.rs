@@ -7185,6 +7185,62 @@ fn test_tuple_literal_of_an_enclosing_type_parameter_is_a_tuple() {
     }
 }
 
+// #1100: in a fused chain a callback after a filter received the source index, not the position of
+// the item among those that reached it.
+const FUSED_FILTER_INDEX_SRC: &str = r#"import { print } from "std/io"
+import { range, iterOf, map, filter, reduce, for, flatMap } from "std/iter"
+type R = { "n": Int32 }
+val run = (xs: Int32[]): Null =>
+  print(xs.filter(x => x > 3).map((x, i) => i))
+  print(xs.filter(x => x > 3).map((x, i) => x * 10 + (() => i)()))
+  print(xs.filter(x => x > 3).filter((x, i) => i % 2 == 0))
+  print(xs.filter(x => x > 3).reduce(0, (a, x, i) => a * 10 + i))
+  print(xs.filter(x => x > 3).map((x, i) => i).reduce(0, (a, x) => a * 10 + x))
+  xs.filter(x => x > 3).for((x, i) => print("${x}@${i}"))
+  print(xs.filter(x => x > 3).filter((x, i) => i > 0).filter((x, i) => i > 0).map((x, i) => "${x}:${i}"))
+  print(xs.filter(x => x > 3).filter((x, i) => i > 0).map((x, i) => x * 10 + i))
+  print(xs.map((x, i) => x + i).filter(x => x > 5).map((x, i) => i))
+  print(xs.filter(x => x > 3).flatMap((x, i) => [i]).map((x, i) => x * 10 + i))
+  print(xs.filter(x => x > 3).flatMap(x => if x == 9 then [] else [x, x]).filter((x, i) => i % 2 == 1))
+  print(range(0, 8).filter(x => x % 2 == 1).map((x, i) => i))
+  print(range(9, 0, -2).filter(x => x < 7).map((x, i) => x * 10 + i))
+  print(iterOf(xs).filter(x => x > 3).map((x, i) => i))
+  val rs: R[] = [{ "n": 5 }, { "n": 2 }, { "n": 9 }]
+  print(rs.filter(r => r["n"] > 3).map((r, i) => r["n"] * 10 + i))
+run([5, 2, 9, 4, 7, 1])
+"#;
+
+#[test]
+fn test_index_after_a_fused_filter_is_the_position_at_that_stage() {
+    let want: Vec<String> = [
+        "[0, 1, 2, 3]",
+        "[50, 91, 42, 73]",
+        "[5, 4]",
+        "123",
+        "123",
+        "5@0",
+        "9@1",
+        "4@2",
+        "7@3",
+        r#"["4:0", "7:1"]"#,
+        "[90, 41, 72]",
+        "[0, 1, 2, 3]",
+        "[0, 11, 22, 33]",
+        "[5, 4, 7]",
+        "[0, 1, 2, 3]",
+        "[50, 31, 12]",
+        "[0, 1, 2, 3]",
+        "[50, 91]",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(run_rc_strict(FUSED_FILTER_INDEX_SRC), want);
+    if let Some(out) = run_asan_case(FUSED_FILTER_INDEX_SRC, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
 #[test]
 fn test_tuple_literal_of_a_type_parameter_is_a_tuple_in_every_position() {
     let src = include_str!("../fixtures/generic_tuple_positions.lin");
