@@ -12027,3 +12027,47 @@ fn stream_reduce_takes_a_union_accumulator() {
     let Some((live, _)) = leak_counts_with_leak_runtime_env(STREAM_FOLD_ACCUMULATORS, "stream_fold", &[]) else { return };
     assert!(live < 64, "stream reduce leaks: live_allocs={live}");
 }
+
+/// A union element read that never leaves the function is read into stack storage, which holds its own
+/// reference: it survives a write to its slot, a value that is kept is cloned, and nothing leaks.
+#[test]
+fn test_union_list_element_read_into_stack_storage() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for, map, reduce }} from "std/iter"
+import {{ push, length }} from "std/array"
+
+type R = {{ "n": Int32, "name": String }}
+
+val kind = (v: R | String): Int32 =>
+  return match v
+    has {{ n }} => n
+    else => 1
+
+val keep = (v: R | String): R | String => v
+
+val round = (i: Int32): Int32 =>
+  val xs: (R | String)[] = [{{ "n": i, "name": "a${{i}}" }}, "s${{i}}"]
+  val fs: (Float64 | Null)[] = [1.5, null]
+  val anys: AnyVal[] = ["t${{i}}", 70000 + i, [i]]
+  var total = 0
+  val kept: (R | String)[] = []
+  range(0, 2).for(k =>
+    total = total + kind(xs[k])
+    kept.push(keep(xs[k]))
+    if fs[k] is Float64 then
+      total = total + 1
+  )
+  range(0, 3).for(k => total = total + (if anys[k] is String then 1 else 2))
+  xs[0] = "gone"
+  return total + kept.length()
+
+print("${{range(0, {n}).reduce(0, (a, i) => (a + round(i)) % 100000)}}")
+"#
+        )
+    };
+    assert_eq!(run(&prog(4)), vec!["42"]);
+    assert!(build_ir(&prog(4)).contains("@lin_array_get_into("), "the element read no longer uses stack storage");
+    assert_no_per_call_leak(prog, "union_elem_stack");
+}

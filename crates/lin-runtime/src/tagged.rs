@@ -1352,7 +1352,25 @@ pub unsafe extern "C" fn lin_tagged_release(p: *mut u8) {
 
 #[inline(never)]
 unsafe fn lin_tagged_release_slow(p: *mut u8) {
-    let tv = p as *mut TaggedVal;
+    release_payload(p as *const TaggedVal);
+    if is_cached_box(p) {
+        return;
+    }
+    std::alloc::dealloc(p, std::alloc::Layout::new::<TaggedVal>());
+}
+
+/// Release the payload of a box whose 16 bytes the caller owns as storage (a list element read into
+/// the reader's stack, see `lin_array_get_into`).
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_drop_payload(p: *const u8) {
+    let tv = p as *const TaggedVal;
+    if (*tv).tag > TAG_FLOAT64 {
+        release_payload(tv);
+    }
+}
+
+#[inline(always)]
+unsafe fn release_payload(tv: *const TaggedVal) {
     let tag = (*tv).tag;
     let payload = (*tv).payload;
     match tag {
@@ -1379,10 +1397,6 @@ unsafe fn lin_tagged_release_slow(p: *mut u8) {
         TAG_TAR_ENTRY => crate::stream::lin_tar_entry_release_box(payload as *const u8),
         _ => {}
     }
-    if is_cached_box(p) {
-        return;
-    }
-    std::alloc::dealloc(p, std::alloc::Layout::new::<TaggedVal>());
 }
 
 /// Retain the heap-allocated payload of a TaggedVal (increment refcount). Used when copying a

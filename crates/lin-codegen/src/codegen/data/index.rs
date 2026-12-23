@@ -930,6 +930,9 @@ impl<'ctx> Codegen<'ctx> {
             // For TypeVar/Union result, use lin_array_get_tagged so the result is always
             // a valid TaggedVal* regardless of whether the array is flat or tagged.
             if Self::is_union_type(result_ty) {
+                if std::mem::take(&mut self.scratch_request) {
+                    return self.array_get_into_stack(container, idx).into();
+                }
                 let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
                     ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
                 return self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_aget_tv").try_as_basic_value().unwrap_basic();

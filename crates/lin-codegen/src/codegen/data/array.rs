@@ -30,6 +30,23 @@ impl<'ctx> Codegen<'ctx> {
         cell
     }
 
+    /// Read element `idx` of a union-typed list into an entry-block `TaggedVal`, which then holds its
+    /// own reference to the payload.
+    pub(crate) fn array_get_into_stack(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>) -> inkwell::values::PointerValue<'ctx> {
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let slot = self.entry_alloca(i64_ty.array_type(2), "elem_tv");
+        let get_into = self.get_or_declare_fn("lin_array_get_into",
+            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
+        self.builder.call(get_into, &[arr.into(), idx.into(), slot.into()], "");
+        slot
+    }
+
+    pub(crate) fn tagged_drop_payload_fn(&self) -> inkwell::values::FunctionValue<'ctx> {
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        self.get_or_declare_fn("lin_tagged_drop_payload", self.context.void_type().fn_type(&[ptr_ty.into()], false))
+    }
+
     /// Inline `len` read of a raw, non-null `LinArray*` (header byte 8), tagged as a header
     /// field so LLVM can hoist it past element stores and unify it with bounds-check loads.
     pub(crate) fn array_len_inline(&mut self, arr: BasicValueEnum<'ctx>) -> inkwell::values::IntValue<'ctx> {
