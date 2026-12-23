@@ -733,7 +733,7 @@ unsafe fn immortalize_closure(ptr: *mut u8) {
     if env.is_null() || desc.is_null() {
         return;
     }
-    let count = *(desc as *const u32) as usize;
+    let count = crate::transfer::capture_count(desc);
     for i in 0..count {
         let k = *desc.add(4 + i);
         let word = *(env.add(8 + 8 * i) as *const u64);

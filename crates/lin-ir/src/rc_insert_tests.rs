@@ -2159,7 +2159,7 @@ fn a_named_closure_value_is_owned() {
         vec![blk(
             0,
             vec![
-                Instruction::MakeNamedClosure { dst: Temp(0), sym: "mod__f".into(), ty: fty.clone() },
+                Instruction::MakeNamedClosure { dst: Temp(0), sym: "mod__f".into(), ty: fty.clone(), thread_bound: false },
                 Instruction::Call { dst: Temp(1), callee: CallTarget::Indirect(Temp(0)), args: vec![], ret_ty: Type::Int64 },
             ],
             Terminator::Return(Some(Temp(1))),

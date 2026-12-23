@@ -4021,7 +4021,7 @@ impl<'ctx> Codegen<'ctx> {
                             };
                             temp_map.insert(*dst, arr);
                         }
-                        Instruction::MakeClosure { dst, func: fid, captures, capture_kinds, ret_ty: closure_ty } => {
+                        Instruction::MakeClosure { dst, func: fid, captures, capture_kinds, ret_ty: closure_ty, thread_bound } => {
                             if let Some(&callee_fn) = ir_fn_to_llvm.get(fid) {
                                 // If this function has default arguments, attach its descriptor
                                 // so an indirect under-arity call fills the omitted defaults.
@@ -4051,7 +4051,7 @@ impl<'ctx> Codegen<'ctx> {
                                         self.typed_closure_entry(callee_fn, false, &ptys, &declared_ret, &body_params, &body.ret_ty)
                                     });
                                     self.wrap_named_fn_as_static_closure(
-                                        callee_fn, descriptor, ret.as_ref(), param_tys.as_deref(), typed)
+                                        callee_fn, descriptor, ret.as_ref(), param_tys.as_deref(), typed, *thread_bound)
                                 } else {
                                     // Captures present ⇒ the closure body has an env param 0.
                                     // Its real args are still compiled with CONCRETE param types,
@@ -4090,7 +4090,7 @@ impl<'ctx> Codegen<'ctx> {
                                     // emitted, so codegen does not re-derive from temp types.
                                     self.make_closure_struct_desc_caps(
                                         fn_ptr.into(), &capture_vals, descriptor,
-                                        Some(&kinds),
+                                        Some(&kinds), *thread_bound,
                                     )
                                 };
                                 if let (Some(body), true) = (module.function(*fid), cls.is_pointer_value() && !captures.is_empty()) {
@@ -4106,7 +4106,7 @@ impl<'ctx> Codegen<'ctx> {
                                 temp_map.insert(*dst, cls);
                             }
                         }
-                        Instruction::MakeNamedClosure { dst, sym, ty } => {
+                        Instruction::MakeNamedClosure { dst, sym, ty, thread_bound } => {
                             // Materialize an imported/FFI function symbol as a capture-less closure
                             // value (see the import_fn_slots branch in lower.rs LocalGet). Resolve
                             // the external symbol at its CONCRETE Lin signature — the same signature
@@ -4132,7 +4132,7 @@ impl<'ctx> Codegen<'ctx> {
                                 }
                             };
                             let cls = self.wrap_named_fn_as_static_closure(
-                                named_fn, None, Some(&ret_ty), Some(&param_tys), None);
+                                named_fn, None, Some(&ret_ty), Some(&param_tys), None, *thread_bound);
                             temp_map.insert(*dst, cls);
                         }
                         Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, nonneg: _, proven_inbounds } => {

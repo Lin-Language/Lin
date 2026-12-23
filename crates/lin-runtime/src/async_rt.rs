@@ -308,6 +308,9 @@ unsafe fn clone_worker_env(cls: *mut u8, cells: &mut crate::transfer::CellMap) -
     }
     let env = *(cls.add(16) as *const *const u8);
     let desc = *(cls.add(40) as *const *const u8);
+    if crate::transfer::is_thread_bound(desc) {
+        return Err("a worker handler that uses a module-level `var` cannot run on another thread".to_string());
+    }
     if env.is_null() {
         return Ok(WorkerEnv::NONE);
     }
@@ -315,7 +318,7 @@ unsafe fn clone_worker_env(cls: *mut u8, cells: &mut crate::transfer::CellMap) -
         return Err("a worker handler's captured state has no capture descriptor and cannot be copied".to_string());
     }
     let copy = crate::transfer::transfer_clone_worker_env(env, desc, cells)?;
-    let count = *(desc as *const u32) as u64;
+    let count = crate::transfer::capture_count(desc) as u64;
     Ok(WorkerEnv { env: copy, desc, size: 8 + count * 8 })
 }
 
@@ -421,7 +424,7 @@ pub unsafe extern "C-unwind" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromi
     let env_size: u64 = if env_copy.is_null() {
         0
     } else {
-        let count = *(cap_desc as *const u32) as u64;
+        let count = crate::transfer::capture_count(cap_desc) as u64;
         8 + count * 8
     };
 
@@ -472,6 +475,12 @@ pub unsafe extern "C-unwind" fn lin_stream_promise(s: *mut u8) -> *mut LinPromis
     crate::fault::install_quiet_fault_hook();
     if s.is_null() {
         return lin_make_promise(std::ptr::null_mut());
+    }
+    if crate::stream::stream_stays_on_thread(s) {
+        return match crate::fault::with_async_boundary(|| crate::stream::lin_stream_drain(s)) {
+            Ok(v) => lin_make_promise(v),
+            Err(msg) => lin_make_promise(make_error_tagged(&msg)),
+        };
     }
     let inner = Arc::new((Mutex::new(PromiseState::Pending), Condvar::new()));
     let inner_for_thread = Arc::clone(&inner);
@@ -909,7 +918,7 @@ pub unsafe extern "C-unwind" fn lin_pool_async_one(pool: *mut LinThreadPool, thu
     let env_size: u64 = if env_copy.is_null() {
         0
     } else {
-        8 + (*(cap_desc as *const u32) as u64) * 8
+        8 + crate::transfer::capture_count(cap_desc) as u64 * 8
     };
 
     let result = Arc::new((Mutex::new(PromiseState::Pending), Condvar::new()));

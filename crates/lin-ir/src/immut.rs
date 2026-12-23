@@ -1339,7 +1339,7 @@ pub fn analyze(mods: &[ModuleInput], opts: &Options) -> Analysis {
                                 st.escape(&tt(dst));
                             }
                         }
-                        Instruction::MakeNamedClosure { dst, sym, ty } => {
+                        Instruction::MakeNamedClosure { dst, sym, ty, .. } => {
                             st.flow(ty, &tt(dst), false);
                             match by_name.get(sym.as_str()) {
                                 Some(v) => {

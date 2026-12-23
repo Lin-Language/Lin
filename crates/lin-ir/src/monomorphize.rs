@@ -4061,6 +4061,7 @@ fn instantiate_generic_ref_at(expr: &mut TypedExpr, gslot: usize, expected: &Typ
             captures: vec![],
             span,
             lambda_id: 0,
+            thread_bound: false,
         };
         rewrite_expr(&mut lam, state);
         *expr = lam;
@@ -4635,6 +4636,7 @@ fn eta_expand_named_arg(arg: &mut TypedExpr, supplied: &[Option<Type>], state: &
         // Synthesized eta-expansion wrapper — runs AFTER checking, so it has no checker-assigned
         // lambda identity; `0` => `Top` (lambda-set inference never sees this node).
         lambda_id: 0,
+        thread_bound: false,
     };
     if specialised_params {
         rewrite_expr(arg, state);

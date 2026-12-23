@@ -71,6 +71,12 @@ pub trait StreamSource: Send {
         false
     }
 
+    /// True when a callback anywhere in the pipeline reaches a module-level `var`, so driving it
+    /// must stay on the thread that built it.
+    fn stays_on_thread(&self) -> bool {
+        false
+    }
+
     /// Drive this source to completion on the calling thread → `Null | Error` (the `.drain()`
     /// terminal). The default pulls-and-discards every item (forcing a non-sink pipeline for
     /// effects); `WriteSink` overrides this to run its file-write loop. `_self_box` is the
@@ -121,6 +127,8 @@ pub struct StreamBox {
     /// Whether the source may cross a thread boundary (see `StreamSource::is_transferable`),
     /// fixed at construction so it can be read without taking the (possibly held) state lock.
     transferable: bool,
+    /// `StreamSource::stays_on_thread`, fixed at construction.
+    stays_on_thread: bool,
 }
 
 struct StreamState {
@@ -144,9 +152,11 @@ impl StreamBox {
     /// Allocate a `StreamBox` over `source`, boxed into a `TaggedVal*(TAG_STREAM)` with refcount 1.
     pub unsafe fn new_boxed(source: Box<dyn StreamSource>) -> *mut u8 {
         let transferable = source.is_transferable();
+        let stays_on_thread = source.stays_on_thread();
         let b = Box::into_raw(Box::new(StreamBox {
             rc: AtomicU32::new(1),
             transferable,
+            stays_on_thread,
             state: Mutex::new(StreamState { source: Some(source), closed: false }),
         }));
         crate::tagged::alloc_tagged(TAG_STREAM, b as u64)
@@ -550,6 +560,12 @@ impl LinFn {
     }
 }
 
+impl LinFn {
+    fn stays_on_thread(&self) -> bool {
+        unsafe { crate::transfer::closure_reaches_thread_bound(self.closure) }
+    }
+}
+
 impl Drop for LinFn {
     fn drop(&mut self) {
         unsafe {
@@ -615,6 +631,10 @@ struct MapSource {
     idx: i64,
 }
 impl StreamSource for MapSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread() || self.f.stays_on_thread()
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         match self.up.pull() {
             TaggedOutcome::Eof => TaggedOutcome::Eof,
@@ -647,6 +667,10 @@ struct FilterSource {
     idx: i64,
 }
 impl StreamSource for FilterSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread() || self.p.stays_on_thread()
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         loop {
             match self.up.pull() {
@@ -685,6 +709,10 @@ struct TakeSource {
     remaining: i64,
 }
 impl StreamSource for TakeSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread()
+    }
+
     fn is_transferable(&self) -> bool {
         self.up.is_transferable()
     }
@@ -738,6 +766,10 @@ impl LinesSource {
     }
 }
 impl StreamSource for LinesSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread()
+    }
+
     fn is_transferable(&self) -> bool {
         self.up.is_transferable()
     }
@@ -788,6 +820,10 @@ struct ChunksSource {
     upstream_done: bool,
 }
 impl StreamSource for ChunksSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread()
+    }
+
     fn is_transferable(&self) -> bool {
         self.up.is_transferable()
     }
@@ -845,6 +881,10 @@ struct DropSource {
     remaining: i64,
 }
 impl StreamSource for DropSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread()
+    }
+
     fn is_transferable(&self) -> bool {
         self.up.is_transferable()
     }
@@ -876,6 +916,10 @@ struct TakeWhileSource {
     idx: i64,
 }
 impl StreamSource for TakeWhileSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread() || self.p.stays_on_thread()
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         if self.done {
             return TaggedOutcome::Eof;
@@ -925,6 +969,10 @@ struct DropWhileSource {
     idx: i64,
 }
 impl StreamSource for DropWhileSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread() || self.p.stays_on_thread()
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         loop {
             match self.up.pull() {
@@ -1034,6 +1082,10 @@ struct FlatMapSource {
     idx: i64,
 }
 impl StreamSource for FlatMapSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread() || self.f.stays_on_thread()
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         loop {
             // Drain the current inner collection first.
@@ -1082,6 +1134,10 @@ struct FlattenSource {
     current: Option<InnerCursor>,
 }
 impl StreamSource for FlattenSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread()
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         loop {
             if let Some(cur) = self.current.as_mut() {
@@ -1120,6 +1176,10 @@ struct ConcatSource {
     on_b: bool,
 }
 impl StreamSource for ConcatSource {
+    fn stays_on_thread(&self) -> bool {
+        self.a.stays_on_thread() || self.b.stays_on_thread()
+    }
+
     fn is_transferable(&self) -> bool {
         self.a.is_transferable() && self.b.is_transferable()
     }
@@ -1180,6 +1240,10 @@ struct SlidingSource {
 }
 unsafe impl Send for SlidingSource {}
 impl StreamSource for SlidingSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread()
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         loop {
             match self.up.pull() {
@@ -1221,6 +1285,10 @@ struct PairwiseSource {
 }
 unsafe impl Send for PairwiseSource {}
 impl StreamSource for PairwiseSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread()
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         loop {
             match self.up.pull() {
@@ -1268,6 +1336,10 @@ struct IntersperseSource {
 }
 unsafe impl Send for IntersperseSource {}
 impl StreamSource for IntersperseSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread()
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         // If we owe an item that follows a just-emitted separator, emit it now.
         if let Some(item) = self.pending.take() {
@@ -1311,6 +1383,10 @@ struct DedupSource {
 }
 unsafe impl Send for DedupSource {}
 impl StreamSource for DedupSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread()
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         loop {
             match self.up.pull() {
@@ -1359,6 +1435,10 @@ struct ZipWithSource {
 }
 unsafe impl Send for ZipWithSource {}
 impl StreamSource for ZipWithSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread() || self.f.stays_on_thread()
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         if self.idx >= self.b_len {
             return TaggedOutcome::Eof;
@@ -1546,6 +1626,10 @@ struct CodecSource {
 unsafe impl Send for CodecSource {}
 
 impl StreamSource for CodecSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread()
+    }
+
     fn is_transferable(&self) -> bool {
         self.up.is_transferable()
     }
@@ -1640,6 +1724,10 @@ struct WriteSink {
     line_mode: bool,
 }
 impl StreamSource for WriteSink {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread()
+    }
+
     fn is_transferable(&self) -> bool {
         self.up.is_transferable()
     }
@@ -1770,6 +1858,18 @@ unsafe fn own_upstream(s: *const u8) -> Upstream {
     let pending_err = if b.is_null() { stream_arg_error(s) } else { None };
     lin_stream_retain_box(b as *const u8);
     Upstream { boxptr: b, pending_err }
+}
+
+impl Upstream {
+    fn stays_on_thread(&self) -> bool {
+        !self.boxptr.is_null() && unsafe { (*self.boxptr).stays_on_thread }
+    }
+}
+
+/// True if driving the stream value `s` must stay on the current thread.
+pub(crate) unsafe fn stream_stays_on_thread(s: *const u8) -> bool {
+    let b = unwrap_stream(s);
+    !b.is_null() && (*b).stays_on_thread
 }
 
 /// [`own_upstream`] for an argument of `concat`, which may also be a list.
@@ -2758,6 +2858,10 @@ impl ManifestSource {
     }
 }
 impl StreamSource for ManifestSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread()
+    }
+
     fn is_transferable(&self) -> bool {
         self.up.is_transferable()
     }
@@ -2823,6 +2927,10 @@ impl FilesSource {
     }
 }
 impl StreamSource for FilesSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread()
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         use crate::map::{lin_map_alloc, map_store};
         use crate::string::lin_string_release;
@@ -3544,6 +3652,10 @@ impl CsvRowsSource {
 }
 
 impl StreamSource for CsvRowsSource {
+    fn stays_on_thread(&self) -> bool {
+        self.up.stays_on_thread()
+    }
+
     fn is_transferable(&self) -> bool {
         self.up.is_transferable()
     }

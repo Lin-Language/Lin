@@ -1187,6 +1187,7 @@ fn test_cache_loaded_opaque_ids_are_registered_for_display() {
         module_tag: String::new(),
         value_exports: Default::default(),
         shared_state_exports: Default::default(),
+        thread_bound_imports: Default::default(),
         record_bounds: Default::default(),
         any_widened: Default::default(),
     };

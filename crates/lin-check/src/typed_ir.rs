@@ -53,6 +53,9 @@ pub struct TypedModule {
     /// reject a spawned thunk that names one.
     #[serde(default)]
     pub shared_state_exports: std::collections::BTreeSet<String>,
+    /// Slots of imported functions that reach shared state, so their values stay on their thread.
+    #[serde(default)]
+    pub thread_bound_imports: std::collections::BTreeSet<usize>,
     /// Module-level aggregates that thread-spawned code of this module reaches. Each is judged by
     /// the whole-program pass (`program_check`): reading one from a thread is allowed only when
     /// nothing in the program can mutate it (ADR-042).
@@ -345,6 +348,9 @@ pub enum TypedExpr {
         /// (the cache stamp is bumped, so such entries are rejected, not mis-decoded).
         #[serde(default)]
         lambda_id: u32,
+        /// The body reaches a module-level `var`, so the value may not be handed to another thread.
+        #[serde(default)]
+        thread_bound: bool,
     },
     MakeObject {
         fields: Vec<(String, TypedExpr)>,
@@ -575,7 +581,7 @@ pub enum TypedStringPart {
     Expr(TypedExpr),
 }
 
-pub use crate::checker::thread_globals::{for_each_result_value, for_each_return};
+pub use crate::checker::thread_globals::{for_each_child, for_each_result_value, for_each_return};
 
 
 /// Every direct child expression of `expr`, mutably (statement values and branch bodies included).

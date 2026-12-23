@@ -324,10 +324,11 @@ impl<'ctx> Codegen<'ctx> {
         lin_ret_ty: Option<&Type>,
         lin_param_tys: Option<&[Type]>,
         typed: Option<(u32, PointerValue<'ctx>)>,
+        thread_bound: bool,
     ) -> BasicValueEnum<'ctx> {
         let wrapper_fn = self.boxed_abi_wrapper_ret(named_fn, lin_ret_ty, lin_param_tys);
         let desc_name = descriptor.map(|d| d.get_name().to_string_lossy().into_owned()).unwrap_or_default();
-        let key = format!("__scls_{}_{}_{}", wrapper_fn.get_name().to_string_lossy(), desc_name, typed.map_or(0, |t| t.0));
+        let key = format!("__scls_{}_{}_{}_{}", wrapper_fn.get_name().to_string_lossy(), desc_name, typed.map_or(0, |t| t.0), u8::from(thread_bound));
         if let Some(g) = self.module.get_global(&key) {
             return g.as_pointer_value().into();
         }
@@ -342,7 +343,7 @@ impl<'ctx> Codegen<'ctx> {
             ptr_ty.const_null().into(),
             i64_ty.const_zero().into(),
             descriptor.unwrap_or_else(|| ptr_ty.const_null()).into(),
-            ptr_ty.const_null().into(),
+            if thread_bound { self.emit_capture_descriptor(&[], true) } else { ptr_ty.const_null() }.into(),
             typed_fn.into(),
         ];
         let tys: Vec<BasicTypeEnum<'ctx>> = fields.iter().map(|f| f.get_type()).collect();
@@ -498,7 +499,7 @@ impl<'ctx> Codegen<'ctx> {
             self.context.i8_type(), cls_ptr, &[self.context.i64_type().const_int(32, false)], "papp_desc_f"
         ) };
         self.builder.store(desc_gep, ptr_ty.const_null());
-        let capdesc = if kinds.is_empty() { ptr_ty.const_null() } else { self.emit_capture_descriptor(kinds) };
+        let capdesc = if kinds.is_empty() { ptr_ty.const_null() } else { self.emit_capture_descriptor(kinds, false) };
         self.store_capture_descriptor(cls_ptr, capdesc);
 
         let current_block = self.builder.get_insert_block().unwrap();
@@ -686,7 +687,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.store(desc_gep, ptr_ty.const_null());
         let mut kinds: Vec<u8> = vec![4]; // the inner closure
         kinds.extend_from_slice(arg_kinds); // per argument: an owned boxed `TaggedVal*`, or an owned raw packed pointer
-        let capdesc = self.emit_capture_descriptor(&kinds);
+        let capdesc = self.emit_capture_descriptor(&kinds, false);
         self.store_capture_descriptor(cls_ptr, capdesc);
         cls_ptr.into()
     }
@@ -913,7 +914,7 @@ impl<'ctx> Codegen<'ctx> {
         captures: &[BasicValueEnum<'ctx>],
         descriptor: Option<PointerValue<'ctx>>,
     ) -> BasicValueEnum<'ctx> {
-        self.make_closure_struct_desc_caps(fn_ptr, captures, descriptor, None)
+        self.make_closure_struct_desc_caps(fn_ptr, captures, descriptor, None, false)
     }
 
     /// Full closure builder. `capture_kinds`, when present, gives one `transfer::CAP_*` byte per
@@ -929,6 +930,7 @@ impl<'ctx> Codegen<'ctx> {
         captures: &[BasicValueEnum<'ctx>],
         descriptor: Option<PointerValue<'ctx>>,
         capture_kinds: Option<&[u8]>,
+        thread_bound: bool,
     ) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i64_ty = self.context.i64_type();
@@ -951,7 +953,7 @@ impl<'ctx> Codegen<'ctx> {
         // when there are no owning captures. Always written so the slot is initialized
         // (lin_alloc does not zero).
         let capdesc: PointerValue<'ctx> = match capture_kinds {
-            Some(kinds) if !kinds.is_empty() => self.emit_capture_descriptor(kinds),
+            Some(kinds) if !kinds.is_empty() || thread_bound => self.emit_capture_descriptor(kinds, thread_bound),
             _ => ptr_ty.const_null(),
         };
         self.store_capture_descriptor(cls_mem, capdesc);
@@ -1017,16 +1019,18 @@ impl<'ctx> Codegen<'ctx> {
     /// Emit (and cache) a static read-only capture-descriptor global `{ i32 count, [count x i8]
     /// kinds }` and return a pointer to it. Used by the async spawn path to deep-copy a closure
     /// env across a thread boundary.
-    fn emit_capture_descriptor(&mut self, kinds: &[u8]) -> PointerValue<'ctx> {
+    fn emit_capture_descriptor(&mut self, kinds: &[u8], thread_bound: bool) -> PointerValue<'ctx> {
         let i8_ty = self.context.i8_type();
         let i32_ty = self.context.i32_type();
         // Cache key: the kind sequence in hex, so identical descriptors are shared. Raw kind bytes
         // as characters would produce `@`, which the linker reads as an ELF symbol-version marker.
-        let key: String = format!("__capdesc_{}", kinds.iter().map(|k| format!("{k:02x}")).collect::<String>());
+        let marker = if thread_bound { "tb_" } else { "" };
+        let key: String = format!("__capdesc_{marker}{}", kinds.iter().map(|k| format!("{k:02x}")).collect::<String>());
         if let Some(g) = self.module.get_global(&key) {
             return g.as_pointer_value();
         }
-        let count_const = i32_ty.const_int(kinds.len() as u64, false);
+        let flag = if thread_bound { u64::from(lin_common::tags::CAPDESC_THREAD_BOUND) } else { 0 };
+        let count_const = i32_ty.const_int(kinds.len() as u64 | flag, false);
         let kind_consts: Vec<_> = kinds.iter().map(|&k| i8_ty.const_int(k as u64, false)).collect();
         let kinds_arr = i8_ty.const_array(&kind_consts);
         let desc_ty = self.context.struct_type(&[i32_ty.into(), kinds_arr.get_type().into()], false);

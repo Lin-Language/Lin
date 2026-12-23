@@ -304,16 +304,262 @@ pub fn for_each_result_value<'a>(e: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedEx
     for_each_return(e, f);
 }
 
+/// One step into an aggregate: a record field or a list element.
+#[derive(Clone)]
+enum Seg {
+    Field(String),
+    Element(usize),
+}
+
+impl std::fmt::Display for Seg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Seg::Field(k) => f.write_str(k),
+            Seg::Element(i) => write!(f, "{i}"),
+        }
+    }
+}
+
+/// A `val` that is not a function literal: the part of `init` at `path` is its value.
+struct Bound<'a> {
+    name: String,
+    init: &'a TypedExpr,
+    path: Vec<Seg>,
+}
+
+fn literal_seg(key: &TypedExpr) -> Option<Seg> {
+    match strip_coerce(key) {
+        TypedExpr::StringLit(k, ..) => Some(Seg::Field(k.clone())),
+        TypedExpr::IntLit(i, ..) => usize::try_from(*i).ok().map(Seg::Element),
+        _ => None,
+    }
+}
+
+/// `e` as a chain of literal accesses on a binding: `r["a"][0]` is `(r, [a, 0])`.
+fn access_path(e: &TypedExpr) -> Option<(usize, Vec<Seg>)> {
+    match strip_coerce(e) {
+        TypedExpr::LocalGet { slot, .. } => Some((*slot, Vec::new())),
+        TypedExpr::Index { object, key, .. } => {
+            let (slot, mut path) = access_path(object)?;
+            path.push(literal_seg(key)?);
+            Some((slot, path))
+        }
+        TypedExpr::FieldGet { object, field, .. } => {
+            let (slot, mut path) = access_path(object)?;
+            path.push(Seg::Field(field.clone()));
+            Some((slot, path))
+        }
+        _ => None,
+    }
+}
+
+/// The expressions that can be the value at `path` inside `e`, followed through aliases, record and
+/// list literals, branches, `frozen(...)` and calls of this module's functions. Nothing where the
+/// value cannot be told apart statically (a parameter, a computed index).
+fn sources<'a>(
+    e: &'a TypedExpr,
+    path: &[Seg],
+    values: &Values<'a>,
+    seen: &mut HashSet<usize>,
+    out: &mut Vec<&'a TypedExpr>,
+) {
+    let e = strip_coerce(e);
+    match e {
+        TypedExpr::Function { .. } => {
+            if path.is_empty() {
+                out.push(e);
+            }
+        }
+        TypedExpr::LocalGet { slot, .. } => match values.bound.get(slot) {
+            Some(b) => {
+                if seen.insert(*slot) {
+                    let full: Vec<Seg> = b.path.iter().chain(path).cloned().collect();
+                    sources(b.init, &full, values, seen, out);
+                    seen.remove(slot);
+                }
+            }
+            None => {
+                if path.is_empty() {
+                    out.push(e);
+                }
+            }
+        },
+        TypedExpr::MakeArray { elements, spreads, .. } => {
+            if let Some((Seg::Element(i), rest)) = path.split_first() {
+                if let (Some(el), true) = (elements.get(*i), spreads.is_empty()) {
+                    sources(el, rest, values, seen, out);
+                }
+            }
+        }
+        TypedExpr::MakeObject { fields, .. } => {
+            if let Some((Seg::Field(k), rest)) = path.split_first() {
+                for (_, v) in fields.iter().filter(|(name, _)| name == k) {
+                    sources(v, rest, values, seen, out);
+                }
+            }
+        }
+        TypedExpr::Index { object, key, .. } => {
+            if let Some(seg) = literal_seg(key) {
+                let full: Vec<Seg> = std::iter::once(seg).chain(path.iter().cloned()).collect();
+                sources(object, &full, values, seen, out);
+            }
+        }
+        TypedExpr::FieldGet { object, field, .. } => {
+            let full: Vec<Seg> = std::iter::once(Seg::Field(field.clone())).chain(path.iter().cloned()).collect();
+            sources(object, &full, values, seen, out);
+        }
+        TypedExpr::Block { .. } | TypedExpr::If { .. } | TypedExpr::Match { .. } => {
+            tail_leaves(e, &mut |v| sources(v, path, values, seen, out));
+        }
+        TypedExpr::Call { func, args, .. } => {
+            if let TypedExpr::LocalGet { slot, .. } = strip_coerce(func) {
+                if values.frozen.contains(slot) {
+                    if let Some(a) = args.first() {
+                        sources(a, path, values, seen, out);
+                    }
+                } else if let Some((_, TypedExpr::Function { body, .. })) = values.fns.get(slot) {
+                    if seen.insert(*slot) {
+                        for_each_result_value(body, &mut |v| sources(v, path, values, seen, out));
+                        seen.remove(slot);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What the module binds, for following a function value to its code.
+struct Values<'a> {
+    fns: HashMap<usize, (String, &'a TypedExpr)>,
+    bound: HashMap<usize, Bound<'a>>,
+    frozen: HashSet<usize>,
+    /// Import slot -> (path, name).
+    imports: HashMap<usize, (String, String)>,
+}
+
+fn stmt_values<'a>(s: &'a TypedStmt, f: &mut dyn FnMut(&'a TypedExpr)) {
+    match s {
+        TypedStmt::Val { value, .. }
+        | TypedStmt::Var { value, .. }
+        | TypedStmt::Destructure { value, .. }
+        | TypedStmt::ArrayDestructure { value, .. } => f(value),
+        TypedStmt::Expr(e) => f(e),
+        TypedStmt::Import { .. } | TypedStmt::ForeignImport { .. } => {}
+    }
+}
+
+fn function_literals<'a>(e: &'a TypedExpr, out: &mut Vec<&'a TypedExpr>) {
+    if matches!(e, TypedExpr::Function { .. }) {
+        out.push(e);
+    }
+    for_each_child(e, &mut |c| function_literals(c, out));
+}
+
+/// The `val`s of `s` and of every block inside it that are not function literals.
+fn bound_values<'a>(s: &'a TypedStmt, out: &mut HashMap<usize, Bound<'a>>) {
+    let mut bind = |slot: usize, name: &str, init: &'a TypedExpr, path: Vec<Seg>| {
+        out.insert(slot, Bound { name: name.to_string(), init, path });
+    };
+    match s {
+        TypedStmt::Val { slot, name, value, .. } => {
+            if !matches!(strip_coerce(value), TypedExpr::Function { .. }) {
+                bind(*slot, name.as_deref().unwrap_or("_"), value, Vec::new());
+            }
+        }
+        TypedStmt::Destructure { fields, value, .. } => {
+            for (name, slot, _) in fields {
+                bind(*slot, name, value, vec![Seg::Field(name.clone())]);
+            }
+        }
+        TypedStmt::ArrayDestructure { elements, value, .. } => {
+            for (idx, slot, _) in elements {
+                bind(*slot, &format!("element {idx} of a destructured array"), value, vec![Seg::Element(*idx)]);
+            }
+        }
+        _ => {}
+    }
+    stmt_values(s, &mut |v| nested_bound_values(v, out));
+}
+
+fn nested_bound_values<'a>(e: &'a TypedExpr, out: &mut HashMap<usize, Bound<'a>>) {
+    if let TypedExpr::Block { stmts, expr, .. } = e {
+        for s in stmts {
+            bound_values(s, out);
+        }
+        nested_bound_values(expr, out);
+    } else {
+        for_each_child(e, &mut |c| nested_bound_values(c, out));
+    }
+}
+
+/// Every function value inside `e`, with the literal path that reads it.
+fn function_members<'a>(
+    e: &'a TypedExpr,
+    path: &mut Vec<Seg>,
+    values: &Values<'a>,
+    out: &mut Vec<(Vec<Seg>, &'a TypedExpr)>,
+) {
+    let mut found = Vec::new();
+    sources(e, &[], values, &mut HashSet::new(), &mut found);
+    out.extend(found.into_iter().map(|f| (path.clone(), f)));
+    let members: Vec<Seg> = match strip_coerce(e) {
+        TypedExpr::MakeObject { fields, .. } => fields.iter().map(|(k, _)| Seg::Field(k.clone())).collect(),
+        TypedExpr::MakeArray { elements, .. } => (0..elements.len()).map(Seg::Element).collect(),
+        _ => return,
+    };
+    for seg in members {
+        let member = match (strip_coerce(e), &seg) {
+            (TypedExpr::MakeObject { fields, .. }, Seg::Field(k)) => fields.iter().find(|(name, _)| name == k).map(|(_, v)| v),
+            (TypedExpr::MakeArray { elements, .. }, Seg::Element(i)) => elements.get(*i),
+            _ => None,
+        };
+        let Some(member) = member else { continue };
+        path.push(seg);
+        function_members(member, path, values, out);
+        path.pop();
+    }
+}
+
 struct Walk<'a> {
     hazards: &'a HashMap<usize, Hazard>,
-    fns: &'a HashMap<usize, (String, &'a TypedExpr)>,
+    values: &'a Values<'a>,
+    /// Every import that reaches shared state, including members (`r.f`) of exported aggregates.
+    import_shared_state: &'a HashSet<(String, String)>,
     visited: HashSet<usize>,
     /// Deferred hazards met on the way (slot, chain of functions), in discovery order. They do not
     /// stop the walk: the whole-program pass judges each.
     deferred: Vec<(usize, Vec<String>)>,
 }
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
+    /// The hazard behind the function value `e` reads, when `e` is a `val` or a literal access into
+    /// one or into an imported aggregate.
+    fn follow(&mut self, e: &TypedExpr, via: &mut Vec<String>) -> Option<(usize, Vec<String>)> {
+        let (slot, path) = access_path(e)?;
+        if !path.is_empty() {
+            if let Some((module, name)) = self.values.imports.get(&slot) {
+                let member = std::iter::once(name.clone()).chain(path.iter().map(Seg::to_string)).collect::<Vec<_>>().join(".");
+                if self.import_shared_state.contains(&(module.clone(), member)) {
+                    return Some((slot, via.clone()));
+                }
+            }
+        }
+        let bound = self.values.bound.get(&slot)?;
+        if !matches!(e.ty(), Type::Function { .. }) || !self.visited.insert(slot) {
+            return None;
+        }
+        let full: Vec<Seg> = bound.path.iter().cloned().chain(path).collect();
+        let mut found = Vec::new();
+        sources(bound.init, &full, self.values, &mut HashSet::from([slot]), &mut found);
+        via.push(bound.name.clone());
+        let hit = found.into_iter().find_map(|s| self.find(s, via));
+        via.pop();
+        // The same binding read at another path is another value.
+        self.visited.remove(&slot);
+        hit
+    }
+
     /// The first immediate hazard `e` names (directly, or through this module's functions), with
     /// the chain of functions it went through. Deferred hazards are collected in `self.deferred`.
     fn find(&mut self, e: &TypedExpr, via: &mut Vec<String>) -> Option<(usize, Vec<String>)> {
@@ -336,7 +582,7 @@ impl Walk<'_> {
                     }
                 }
             }
-            if let Some((name, f)) = self.fns.get(slot) {
+            if let Some((name, f)) = self.values.fns.get(slot) {
                 if self.visited.insert(*slot) {
                     via.push(name.clone());
                     let hit = self.find(f, via);
@@ -346,6 +592,9 @@ impl Walk<'_> {
                     }
                 }
             }
+        }
+        if let Some(hit) = self.follow(e, via) {
+            return Some(hit);
         }
         let mut hit = None;
         for_each_child(e, &mut |c| {
@@ -360,7 +609,7 @@ impl Walk<'_> {
 impl Checker {
     /// ADR-042 (see the module docs): reject a thread-spawned function that reaches a shared mutable
     /// module-level binding.
-    pub(super) fn check_thread_global_access(&mut self, stmts: &[TypedStmt]) {
+    pub(super) fn check_thread_global_access(&mut self, stmts: &[TypedStmt]) -> HashSet<u32> {
         // slot -> (thunk argument indices, whether ADR-042's call-site check already reports a
         // module-level `var` named directly in the thunk: `async` only).
         let mut spawn_slots: HashMap<usize, (&'static [usize], bool, bool)> = HashMap::new();
@@ -626,23 +875,6 @@ impl Checker {
                 }
             }
         }
-        // Function literals bound by a `val` anywhere inside the module's functions, so a thunk
-        // bound to a local `val` and then handed to a spawn is followed to its body.
-        fn local_fns<'e>(e: &'e TypedExpr, out: &mut HashMap<usize, (String, &'e TypedExpr)>) {
-            if let TypedExpr::Block { stmts, .. } = e {
-                for s in stmts {
-                    if let TypedStmt::Val {
-                        slot, name, value, ..
-                    } = s
-                    {
-                        if let f @ TypedExpr::Function { .. } = strip_coerce(value) {
-                            out.insert(*slot, (name.clone().unwrap_or_else(|| "_".to_string()), f));
-                        }
-                    }
-                }
-            }
-            for_each_child(e, &mut |c| local_fns(c, out));
-        }
         // `val` initialisers of stream type, so a pipeline built in steps is followed to its stages.
         fn stream_vals<'e>(e: &'e TypedExpr, out: &mut HashMap<usize, &'e TypedExpr>) {
             if let TypedExpr::Block { stmts, .. } = e {
@@ -685,6 +917,23 @@ impl Checker {
             }
         }
         let stream_vals = stream_vals_map;
+        // Function literals bound by a `val` anywhere inside the module's functions, so a thunk
+        // bound to a local `val` and then handed to a spawn is followed to its body.
+        fn local_fns<'e>(e: &'e TypedExpr, out: &mut HashMap<usize, (String, &'e TypedExpr)>) {
+            if let TypedExpr::Block { stmts, .. } = e {
+                for s in stmts {
+                    if let TypedStmt::Val {
+                        slot, name, value, ..
+                    } = s
+                    {
+                        if let f @ TypedExpr::Function { .. } = strip_coerce(value) {
+                            out.insert(*slot, (name.clone().unwrap_or_else(|| "_".to_string()), f));
+                        }
+                    }
+                }
+            }
+            for_each_child(e, &mut |c| local_fns(c, out));
+        }
         for s in stmts {
             match s {
                 TypedStmt::Val { value, .. }
@@ -695,6 +944,20 @@ impl Checker {
                 _ => {}
             }
         }
+        let mut bound: HashMap<usize, Bound> = HashMap::new();
+        for s in stmts {
+            bound_values(s, &mut bound);
+        }
+        let mut imports: HashMap<usize, (String, String)> = HashMap::new();
+        for s in stmts {
+            if let TypedStmt::Import { path, bindings, .. } = s {
+                for b in bindings {
+                    imports.insert(b.slot, (path.clone(), b.name.clone()));
+                }
+            }
+        }
+        let import_shared_state = self.import_shared_state.clone();
+        let values = Values { fns, bound, frozen: frozen_slots, imports };
         // Only a module-level `var` (and what reaches one, through other modules too) is exported as
         // shared state: another module reading this module's aggregate `val` from threads is allowed.
         let var_hazards: HashMap<usize, Hazard> = hazards
@@ -749,23 +1012,51 @@ impl Checker {
                 } => (*slot, n),
                 _ => continue,
             };
-            let hit = if hazards.get(&slot).is_some_and(|h| h.is_var || h.closure_var.is_some()) {
-                true
-            } else if let Some((_, f)) = fns.get(&slot) {
-                let mut walk = Walk {
+            let reaches = |e: &TypedExpr| {
+                Walk {
                     hazards: &var_hazards,
-                    fns: &fns,
+                    values: &values,
+                    import_shared_state: &import_shared_state,
                     visited: HashSet::new(),
                     deferred: Vec::new(),
-                };
-                walk.find(f, &mut Vec::new()).is_some()
+                }
+                .find(e, &mut Vec::new())
+                .is_some()
+            };
+            let hit = if hazards.get(&slot).is_some_and(|h| h.is_var || h.closure_var.is_some()) {
+                true
+            } else if let Some((_, f)) = values.fns.get(&slot) {
+                reaches(f)
+            } else if let Some(b) = values.bound.get(&slot) {
+                // The export itself when it is a function value, else the functions it holds.
+                let mut members = Vec::new();
+                if b.path.is_empty() {
+                    function_members(b.init, &mut Vec::new(), &values, &mut members);
+                } else {
+                    let mut found = Vec::new();
+                    sources(b.init, &b.path, &values, &mut HashSet::new(), &mut found);
+                    members.extend(found.into_iter().map(|f| (Vec::new(), f)));
+                }
+                let mut hit = false;
+                for (path, f) in members {
+                    if reaches(f) {
+                        if path.is_empty() {
+                            hit = true;
+                        } else {
+                            let member = std::iter::once(name.clone()).chain(path.iter().map(Seg::to_string)).collect::<Vec<_>>().join(".");
+                            self.shared_state_exports.insert(member);
+                        }
+                    }
+                }
+                hit
             } else {
                 false
             };
-            if let Some((_, f)) = fns.get(&slot) {
+            if let Some((_, f)) = values.fns.get(&slot) {
                 let mut walk = Walk {
                     hazards: &deferred_hazards,
-                    fns: &fns,
+                    values: &values,
+                    import_shared_state: &import_shared_state,
                     visited: HashSet::new(),
                     deferred: Vec::new(),
                 };
@@ -786,8 +1077,36 @@ impl Checker {
                 self.shared_state_exports.insert(name.clone());
             }
         }
+        // A function that reaches a `var` but is only reached through a value the checks below cannot
+        // follow (a parameter, a computed index) is marked: the runtime will not hand it to a thread.
+        let mut thread_bound: HashSet<u32> = HashSet::new();
+        if !var_hazards.is_empty() || !import_shared_state.is_empty() {
+            let mut literals_in_module = Vec::new();
+            for s in stmts {
+                stmt_values(s, &mut |v| function_literals(v, &mut literals_in_module));
+            }
+            for f in literals_in_module {
+                let TypedExpr::Function { body, lambda_id, .. } = f else { continue };
+                let mut walk = Walk {
+                    hazards: &var_hazards,
+                    values: &values,
+                    import_shared_state: &import_shared_state,
+                    visited: HashSet::new(),
+                    deferred: Vec::new(),
+                };
+                if walk.find(body, &mut Vec::new()).is_some() {
+                    thread_bound.insert(*lambda_id);
+                }
+            }
+        }
+        self.thread_bound_imports = values
+            .imports
+            .iter()
+            .filter(|(_, export)| import_shared_state.contains(export))
+            .map(|(slot, _)| *slot)
+            .collect();
         if spawn_slots.is_empty() || hazards.is_empty() {
-            return;
+            return thread_bound;
         }
         // Every spawn call in the module, with the thunk arguments that run on the other thread.
         type Sites<'e> = Vec<(Span, &'e TypedExpr, bool, bool)>;
@@ -933,10 +1252,10 @@ impl Checker {
                 match strip_coerce(arg) {
                     TypedExpr::MakeArray { elements, .. } => {
                         for el in elements {
-                            push_thunk(el, &mut thunks, &fns, &literals, 0);
+                            push_thunk(el, &mut thunks, &values.fns, &literals, 0);
                         }
                     }
-                    other => push_thunk(other, &mut thunks, &fns, &literals, 0),
+                    other => push_thunk(other, &mut thunks, &values.fns, &literals, 0),
                 }
             }
             for t in thunks {
@@ -950,7 +1269,8 @@ impl Checker {
                 }
                 let mut walk = Walk {
                     hazards: &hazards,
-                    fns: &fns,
+                    values: &values,
+                    import_shared_state: &import_shared_state,
                     visited: HashSet::new(),
                     deferred: Vec::new(),
                 };
@@ -1024,5 +1344,6 @@ impl Checker {
                 );
             }
         }
+        thread_bound
     }
 }

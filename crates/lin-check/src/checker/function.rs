@@ -1103,6 +1103,7 @@ impl Checker {
             captures,
             span,
             lambda_id,
+            thread_bound: false,
         })
     }
 
@@ -1633,6 +1634,7 @@ impl Checker {
                 captures,
                 span,
                 lambda_id,
+                thread_bound: false,
             });
         }
 
@@ -1731,6 +1733,7 @@ impl Checker {
             captures,
             span,
             lambda_id,
+            thread_bound: false,
         })
     }
 }
