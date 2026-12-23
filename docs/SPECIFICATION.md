@@ -873,12 +873,12 @@ than copies. Records have **reference semantics** — `val b = a` makes `b` and 
 the same record, and mutation through a parameter is visible to all aliases.
 A record put into a union, `R | U` for any `U`, is that same record, not a copy, in whatever place
 holds the union (a binding, a field, a list or tuple element, a map value): a write made through one is
-seen by every other holder. That holds however the union's record members type its fields: a write through
-a member that the record's own field cannot hold (`null` into a `String`) is a runtime error. It is a
-converted copy, as below, only where the record cannot stay itself: when `U` includes a `{ String: T }`
-map, which a record can be taken for and which accepts new keys; when `U` includes a record type the
-record could be taken for that is not held by layout, as `Error` is for a record whose `type` field could
-read `"error"`; and in a tagged sum type.
+seen by every other holder. That holds however the union's other members type the record's fields,
+`Error` and `{ String: T }` maps among them: a write that the record's own field cannot hold (`null`
+into a `String`) is a runtime error. Where `U` includes a map, a write through the union works when the
+value is a map; when it is a record, a write that the record cannot hold (a new key, or a value its
+field's type refuses) is a runtime error, and so is every write made where `is` has narrowed the value
+to the map type. It is a converted copy, as below, only in a tagged sum type.
 Every record is mutable: there is no `mut` or read-only modifier. The compiler infers which
 record types no code of the program ever writes and may then hold such a record by value
 instead of by reference (`docs/PERFORMANCE.md` § Immutability inference and § Copy records); a record that is never written behaves the same

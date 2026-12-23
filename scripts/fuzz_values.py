@@ -2133,9 +2133,8 @@ def writes_case(rng):
             if rng.random() < 0.4 and kind in ("any", "int", "text", "other", "unkeyed") and not (t == "C" and kind != "any"):
                 written = ("record" if t == "N" else rng.choice(["set", "push"]), k)
 
-            def run(env, out, a=a, b=b, copied=copied, written=written, t=t, how=how, kind=kind):
-                duplicate = copied or (kind == "keyed" and env["keyed_copies"])
-                env[b] = copy.copy(env[a]) if duplicate else env[a]
+            def run(env, out, a=a, b=b, copied=copied, written=written, t=t, how=how):
+                env[b] = copy.copy(env[a]) if copied else env[a]
                 if written:
                     write_model(t, written[0], env[b], written[1])
                 if how == "fromJson":
@@ -2231,8 +2230,8 @@ def writes_case(rng):
         "import { %s } from \"lib\"" % ", ".join("%s_%s" % (p, t) for p in ("put", "get", "write") for t in WRITE_TYPES),
     ] + WRITE_DECLS + ["val same = <U>(u: U): U => u", 'val wrap = <U>(u: U): { "v": U } => { "v": u }']
 
-    def model(keep, keyed_copies):
-        env, out, lines, defined = {"keyed_copies": keyed_copies}, [], [], []
+    def build(keep):
+        env, out, lines, defined = {}, [], [], []
         for i in keep:
             op = ops[i]
             before = set(env)
@@ -2245,14 +2244,7 @@ def writes_case(rng):
         if scoped:
             body = "\n".join("  " + l for line in lines for l in line.split("\n"))
             lines = ["val main = (): Null =>\n%s\n  return null" % body, "main()"]
-        return "\n".join(header + lines) + "\n", (out, False)
-
-    def build(keep):
-        # The specification says a record put where a map may also be is copied; the compiler shares it and
-        # refuses the writes that would tell the two apart. Either is accepted.
-        text, shared = model(keep, False)
-        copied = model(keep, True)[1]
-        return text, [shared] if shared == copied else [shared, copied]
+        return "\n".join(header + lines) + "\n", [(out, False)]
 
     return {"ops": ops, "build": build, "files": {"lib.lin": lib},
             "known": lambda keep: sorted({ops[i].known for i in keep if ops[i].known})}
