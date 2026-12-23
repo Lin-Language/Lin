@@ -7343,7 +7343,8 @@ val a: AnyVal = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
 val s: AnyVal = "str"
 var t = 0
 range(0, 3000000).for(i =>
-  n["opt"] = j
+  if j is Pt then
+    n["opt"] = j
   n["xs"] = a
   t = t + 1
 )

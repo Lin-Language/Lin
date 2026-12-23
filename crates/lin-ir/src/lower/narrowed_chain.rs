@@ -5,7 +5,7 @@
 //! it is packed. So where `T` holds a map or a number list, an access through the narrowed name is
 //! lowered as the same access on the `AnyVal` it names, which dispatches on the storage at each
 //! level. A map or number list leaving such a chain as a typed value goes through `lin_view_as`
-//! (`Intrinsic::FromJson { view: true }`), which keeps storage that already fits.
+//! (`Intrinsic::FromJson { view: true, from_file: false }`), which keeps storage that already fits.
 
 use lin_check::typed_ir::{TypedExpr, TypedPattern, TypedStmt, TypedStringPart};
 
@@ -133,7 +133,7 @@ fn read_as(source: &TypedExpr, want: &Type, records: bool, builder: &mut FuncBui
         let boxed = builder.alloc_temp(Type::TypeVar(u32::MAX));
         builder.emit(Instruction::CallIntrinsic {
             dst: boxed,
-            intrinsic: Intrinsic::FromJson { target: Box::new(want.clone()), named_defs: named_defs(want), view: true },
+            intrinsic: Intrinsic::FromJson { target: Box::new(want.clone()), named_defs: named_defs(want), view: true, from_file: false },
             args: vec![value],
             ret_ty: Type::TypeVar(u32::MAX),
         });

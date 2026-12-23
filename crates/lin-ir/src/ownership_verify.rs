@@ -1315,6 +1315,7 @@ mod tests {
             target: Box::new(Type::Null),
             named_defs: Vec::new(),
             view: false,
+            from_file: false,
         })
         .unwrap();
         assert_eq!(fj.params, vec![Convention::Borrow]);
