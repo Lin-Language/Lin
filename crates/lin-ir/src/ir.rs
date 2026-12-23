@@ -987,6 +987,12 @@ pub fn is_concrete_rc_ty(ty: &Type) -> bool {
     lin_check::classify::classify(ty).is_concrete_rc()
 }
 
+/// Whether any value in the program has a union that shares a record although a member reads it as a
+/// map ([`Type::shares_a_record_beside_a_map`]).
+pub fn program_copies_shared_records(modules: &[&LinModule]) -> bool {
+    modules.iter().flat_map(|m| &m.functions).flat_map(|f| f.temp_types.values()).any(Type::shares_a_record_beside_a_map)
+}
+
 /// Whether any module reads a value through `lin_view_as`.
 pub fn program_reads_views(modules: &[&LinModule]) -> bool {
     view_targets(modules).next().is_some()

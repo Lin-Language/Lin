@@ -919,17 +919,38 @@ impl Type {
 
     /// KEEP-PACKED-INTO-UNION gate: `true` iff a SEALED record of type `from` stored into a slot of this
     /// union is boxed BY POINTER (`lin_box_record`, TAG_RECORD), shared, instead of being copied into a
-    /// map: the union has a record member and no member may ever see the record as a map of its own (see
-    /// [`Self::never_detaches`]). How a record member types a field does not matter: a write through it
-    /// that the record's own field cannot hold faults.
+    /// map: a member is the record's own type, or the union has a record member and no member may ever
+    /// see the record as a map of its own (see [`Self::never_detaches`]). Where a member other than the
+    /// record's own does read it as a map, that read is a copy and is marked read-only. How a record
+    /// member types a field does not matter: a write through it that the record's own field cannot hold
+    /// faults.
     /// Shared by codegen (the boxing decision) and the escape analysis (a record boxed by pointer
     /// escapes with the box), so the two can never disagree.
     pub fn union_keeps_record_packed(&self, from: &Type) -> bool {
         let Type::Union(variants) = self else { return false };
         let Some(fields) = Type::sealed_fields(from) else { return false };
         !Type::sum_type_eligible(self)
-            && variants.iter().any(|v| Type::sealed_fields(v).is_some())
-            && variants.iter().all(|v| v.never_detaches(fields))
+            && (variants.iter().any(|v| Type::sealed_fields(v).is_some_and(|own| Type::same_layout(own, fields)))
+                || variants.iter().any(|v| Type::sealed_fields(v).is_some())
+                    && variants.iter().all(|v| v.never_detaches(fields)))
+    }
+
+    /// Whether this type holds a union that shares a record by pointer although some member reads it
+    /// as a map, so such a read is a copy.
+    pub fn shares_a_record_beside_a_map(&self) -> bool {
+        match self {
+            Type::Union(ms) => {
+                !Type::sum_type_eligible(self)
+                    && ms.iter().filter_map(Type::sealed_fields).any(|own| !ms.iter().all(|m| m.never_detaches(own)))
+                    || ms.iter().any(Type::shares_a_record_beside_a_map)
+            }
+            Type::Array(t) | Type::Map { value: t, .. } | Type::Iterator(t) | Type::Shared(t) | Type::Promise(t) | Type::Stream(t) => {
+                t.shares_a_record_beside_a_map()
+            }
+            Type::FixedArray(ts) => ts.iter().any(Type::shares_a_record_beside_a_map),
+            Type::Object { fields, .. } => fields.values().any(Type::shares_a_record_beside_a_map),
+            _ => false,
+        }
     }
 
     /// Whether a union member of this type can never turn a packed record of `fields` into a separate

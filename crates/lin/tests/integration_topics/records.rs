@@ -11373,22 +11373,10 @@ print(u)
 #[test]
 fn test_a_record_is_shared_with_every_union_it_is_put_into() {
     let members = [
-        ("Error", true),
-        ("Null", true),
-        ("String", true),
-        ("Int32", true),
-        ("Boolean", true),
-        ("Float64", true),
-        ("Int32[]", true),
-        ("R[]", true),
-        ("{ String: Int32 }", false),
-        ("Other", true),
-        ("Error | Null", true),
-        ("Error | String", true),
-        ("Error | Other", true),
+        "Error", "Null", "String", "Int32", "Boolean", "Float64", "Int32[]", "R[]", "{ String: Int32 }",
+        "{ String: String }", "Other", "Error | Null", "Error | String", "Error | Other",
     ];
-    for (member, shared) in members {
-        let write = if shared { "if u is R then u[\"y\"] = 7" } else { "" };
+    for member in members {
         let out = run(&format!(
             r#"
 import {{ print }} from "std/io"
@@ -11400,19 +11388,14 @@ val p: R = {{ "x": 1, "y": 2 }}
 val u: U = p
 p["x"] = 99
 print(u)
-{write}
+if u is R then u["y"] = 7
 print(p)
 val back: R = {{ "x": 99, "y": 7 }}
 print(u == back)
 print(toJson(u))
 "#
         ));
-        let want: [&str; 4] = if shared {
-            [r#"{"x": 99, "y": 2}"#, r#"{"x": 99, "y": 7}"#, "true", r#"{"x":99,"y":7}"#]
-        } else {
-            [r#"{"x": 1, "y": 2}"#, r#"{"x": 99, "y": 2}"#, "false", r#"{"x":1,"y":2}"#]
-        };
-        assert_eq!(out, want, "R | {member}");
+        assert_eq!(out, [r#"{"x": 99, "y": 2}"#, r#"{"x": 99, "y": 7}"#, "true", r#"{"x":99,"y":7}"#], "R | {member}");
     }
 }
 
@@ -11983,32 +11966,17 @@ const PLACES_SHARING_OR_COPYING: [(&str, &str); 33] = [
 
 // The places where a union that has to copy the record does not: a field, or a value already of a type
 // that holds it, keeps the record itself.
-const PLACES_HOLDING_THE_RECORD: [&str; 11] = [
-    "record field",
-    "field store",
-    "nested field",
-    "field in list",
-    "record spread",
-    "narrower spread",
-    "record parameter",
-    "record returned",
-    "tuple literal",
-    "lambda result",
-    "list of records spread",
-];
-
-// `(union, shares)`: whether the union holds the record itself wherever it is put.
-const UNIONS_OF_A_RECORD: [(&str, bool); 10] = [
-    ("P | Int32", true),
-    ("P | String | Null", true),
-    ("P | Int32[]", true),
-    ("P | Boolean", true),
-    ("P | Error", true),
-    ("P | { Int32: Int32 }", true),
-    ("P | { \"k\": Int32 }", true),
-    ("P | { \"k\": String, \"j\": Int32 }", true),
-    ("P | ((Int32) => Int32)", true),
-    ("P | { String: String }", false),
+const UNIONS_OF_A_RECORD: [&str; 10] = [
+    "P | Int32",
+    "P | String | Null",
+    "P | Int32[]",
+    "P | Boolean",
+    "P | Error",
+    "P | { Int32: Int32 }",
+    "P | { \"k\": Int32 }",
+    "P | { \"k\": String, \"j\": Int32 }",
+    "P | ((Int32) => Int32)",
+    "P | { String: String }",
 ];
 
 fn matrix_of_places(cases: &[(usize, &str, &str)], last: impl Fn(usize) -> String) -> String {
@@ -12016,7 +11984,7 @@ fn matrix_of_places(cases: &[(usize, &str, &str)], last: impl Fn(usize) -> Strin
         "import { print } from \"std/io\"\nimport { push, set, length } from \"std/array\"\nimport { map } from \"std/iter\"\n\
          type P = { \"k\": String }\ntype V = { \"k\": String }\n",
     );
-    for (i, (union, _)) in UNIONS_OF_A_RECORD.iter().enumerate() {
+    for (i, union) in UNIONS_OF_A_RECORD.iter().enumerate() {
         source += &format!(
             "type U{i} = {union}\ntype Box{i} = {{ \"g\": U{i} }}\nval held{i}: V = {{ \"k\": \"a\" }}\n\
              val get_U{i} = (): U{i} => held{i}\nval keep_U{i} = <T>(t: T): T | U{i} => t\n",
@@ -12040,32 +12008,16 @@ fn matrix_of_places(cases: &[(usize, &str, &str)], last: impl Fn(usize) -> Strin
 }
 
 #[test]
-fn test_a_union_shares_or_refuses_a_record_in_every_place_it_flows() {
-    let mut shared = Vec::new();
-    let mut copied = Vec::new();
-    for (union, (_, shares)) in UNIONS_OF_A_RECORD.iter().enumerate() {
-        for (place, body) in PLACES_SHARING_OR_COPYING {
-            if *shares || PLACES_HOLDING_THE_RECORD.contains(&place) {
-                shared.push((union, place, body));
-            } else if place != "generic result" {
-                copied.push((union, place, body));
-            }
-        }
-    }
-
-    let program = matrix_of_places(&shared, |n| {
+fn test_a_union_shares_a_record_in_every_place_it_flows() {
+    let cases: Vec<(usize, &str, &str)> = (0..UNIONS_OF_A_RECORD.len())
+        .flat_map(|union| PLACES_SHARING_OR_COPYING.iter().map(move |(place, body)| (union, *place, *body)))
+        .collect();
+    let program = matrix_of_places(&cases, |n| {
         format!("  v[\"k\"] = \"zz\"\n  val seen = if u{n} is P then u{n}[\"k\"] else \"not P\"\n  print(\"{n} ${{seen}}\")\n")
     });
     let out = run(&program);
-    assert_eq!(out.len(), shared.len());
-    for (n, (union, place, _)) in shared.iter().enumerate() {
-        assert_eq!(out[n], format!("{n} zz"), "{}, {place}", UNIONS_OF_A_RECORD[*union].0);
-    }
-
-    let program = matrix_of_places(&copied, |n| format!("  if u{n} is P then u{n}[\"k\"] = \"ww\"\n  return null\n"));
-    let coloured = run_expect_err(&program);
-    let err: String = coloured.split('\u{1b}').enumerate().map(|(i, s)| if i == 0 { s } else { s.split_once('m').map_or("", |p| p.1) }).collect();
-    for (n, (union, place, _)) in copied.iter().enumerate() {
-        assert!(err.contains(&format!("u{n}[\"k\"] = \"ww\"")), "{}, {place} is not refused", UNIONS_OF_A_RECORD[*union].0);
+    assert_eq!(out.len(), cases.len());
+    for (n, (union, place, _)) in cases.iter().enumerate() {
+        assert_eq!(out[n], format!("{n} zz"), "{}, {place}", UNIONS_OF_A_RECORD[*union]);
     }
 }
