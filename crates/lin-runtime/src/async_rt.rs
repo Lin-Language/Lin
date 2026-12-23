@@ -1001,7 +1001,7 @@ unsafe fn clone_or_error(v: *const u8) -> *mut u8 {
 /// releases). A forwarding handler may return the message's own box SHELL with its payload retained
 /// (+1), so when `reply == msg` the shell is freed once but the extra payload reference must be
 /// dropped separately; otherwise each box is released in full.
-unsafe fn release_handler_temps(msg: *mut u8, reply: *mut u8) {
+pub(crate) unsafe fn release_handler_temps(msg: *mut u8, reply: *mut u8) {
     if !reply.is_null() && reply == msg {
         crate::tagged::release_tagged_payload_pub(&*(reply as *const crate::tagged::TaggedVal));
     } else {
