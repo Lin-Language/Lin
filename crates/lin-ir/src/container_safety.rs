@@ -505,7 +505,7 @@ impl<'a> Pass<'a> {
         let seen: HashSet<u32> = out.iter().map(|d| d.span.start).collect();
         for r in module_copy_writes(&m.statements, &ix.decl, &classify, &anon_fn, &sub, &copy_sub, &shares, &returned_copy) {
             let RejectReason::WriteToCopy { declared, caller, path } = &r.reason else { continue };
-            if seen.contains(&r.span.start) {
+            if seen.contains(&r.span.start) || shares_as_sum(declared) {
                 continue;
             }
             let may = may_hold_wider(caller, declared);
@@ -816,11 +816,11 @@ impl<'a> Pass<'a> {
             TypedExpr::LocalGet { slot, .. } => ix.names.get(slot).cloned().unwrap_or_else(|| "value".to_string()),
             _ => "value".to_string(),
         };
+        if shares_as_sum(&declared) {
+            return;
+        }
         let may = may_hold_wider(&origin, &declared);
-        let sum = Type::sum_type_eligible(&unfolded(&declared));
-        let holds = if sum {
-            "a sum, which stores its own copy of a variant's fields"
-        } else if crate::anon_safety::is_choice(&declared) {
+        let holds = if crate::anon_safety::is_choice(&declared) {
             "a union that has to copy it"
         } else {
             "which holds exactly its own fields"
@@ -832,10 +832,8 @@ impl<'a> Pass<'a> {
         };
         let d = lost_write(span, may, message);
         let d = if same_file { d.with_note(w.span, format!("the write through `{}`", pname)) } else { d };
-        let help = if !sum && crate::anon_safety::is_choice(&declared) {
+        let help = if crate::anon_safety::is_choice(&declared) {
             format!("put a copy of your own into the union (`{{ ...{copy_of} }}`), or give the union a member that types {who}'s fields as they are, which shares it")
-        } else if sum {
-            format!("a sum value is its own node, not the `{origin}` record it was built from, so no parameter of the sum type can share {who}: take the variant where the function writes (`{pname}: {origin}`), or build the sum first (`val sum: {declared} = {copy_of}`), pass that and read the result from `sum`")
         } else {
             format!("to change {who}, declare the parameter with an inline record type (`{pname}: {inline}`), which shares the caller's record; to change a copy, make it first (`val copy: {declared} = {copy_of}`) and pass that", inline = inline_type(&declared))
         };
@@ -1450,6 +1448,12 @@ fn value_name(ix: &ModIndex<'_>, e: &TypedExpr) -> String {
         _ => None,
     }
     .unwrap_or_else(|| "this value".to_string())
+}
+
+/// Whether putting a record into `declared` shares it whenever a write could tell: a sum the program
+/// both widens and writes is not packed (`lin_ir::immut::Analysis::sums_to_unpack`).
+fn shares_as_sum(declared: &Type) -> bool {
+    Type::sum_type_or_null(&unfolded(declared))
 }
 
 /// The inline spelling of a record type: its fields without its name.

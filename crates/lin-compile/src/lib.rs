@@ -48,6 +48,8 @@ pub enum CompileError {
     TypeCheck(Vec<lin_common::Diagnostic>),
     Codegen(String),
     Link(String),
+    /// Not a failure: the build starts again with these sums boxed. [`compile`] handles it.
+    Repack(lin_check::types::UnpackedSums),
     /// A circular import was detected while resolving the module graph. Carries the
     /// cycle as a human-readable path chain (e.g. `a -> b -> a`).
     ImportCycle(String),
@@ -73,6 +75,7 @@ pub enum CompileError {
 impl std::fmt::Display for CompileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            CompileError::Repack(_) => write!(f, "the build was not restarted with its unpacked sums"),
             CompileError::Io(e) => write!(f, "I/O error: {}", e),
             CompileError::TypeCheck(diags) => {
                 for d in diags {
@@ -339,17 +342,25 @@ pub fn check(opts: &CheckOptions) -> Result<Vec<lin_common::Diagnostic>, Compile
 pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
     // A destination-passing fact the post-RC IR does not bear out unwinds with `dps::Mismatch`; build again with
     // the pass off rather than fail a valid program.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile_once(opts))) {
-        Ok(r) => r,
-        Err(payload) if payload.is::<lin_ir::dps::Mismatch>() => {
-            lin_ir::dps::disable();
-            compile_once(opts)
+    let mut unpacked = lin_check::types::UnpackedSums::default();
+    loop {
+        let once = || compile_once(opts, &unpacked);
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(once)) {
+            Ok(r) => r,
+            Err(payload) if payload.is::<lin_ir::dps::Mismatch>() => {
+                lin_ir::dps::disable();
+                once()
+            }
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        match result {
+            Err(CompileError::Repack(sums)) => unpacked = sums,
+            result => return result,
         }
-        Err(payload) => std::panic::resume_unwind(payload),
     }
 }
 
-fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
+fn compile_once(opts: &CompileOptions, unpacked: &lin_check::types::UnpackedSums) -> Result<(), CompileError> {
     let CheckedFrontEnd {
         source,
         module_name,
@@ -361,6 +372,10 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         warnings,
     } = check_front_end(&opts.source_path)?;
 
+    // Installed after checking, so what type-checks cannot depend on it.
+    let _unpacked = lin_check::types::unpack_sums(unpacked.clone());
+    let first_attempt = unpacked.variants.is_empty();
+
     lin_ir::lit_erase::erase_int_lit_unions(&mut typed_module);
     for m in imported_modules.values_mut() {
         lin_ir::lit_erase::erase_int_lit_unions(m);
@@ -368,7 +383,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
 
     // Surface any type-check warnings (e.g. exhaustiveness, did-you-mean) rendered against the
     // main module's source.
-    for w in &warnings {
+    for w in warnings.iter().filter(|_| first_attempt) {
         w.render(&opts.source_path.to_string_lossy(), &source);
     }
 
@@ -529,7 +544,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         let (errors, warnings): (Vec<_>, Vec<_>) = mono_diags
             .into_iter()
             .partition(|d| matches!(d.severity, lin_common::Severity::Error));
-        for w in &warnings {
+        for w in warnings.iter().filter(|_| first_attempt) {
             w.render(&opts.source_path.to_string_lossy(), &source);
         }
         // Stage-1 drift gate (docs/COMPILER.md): compare the frozen pre-classify predicates with the
@@ -578,11 +593,17 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         cg.set_unwind_pads(force_pads || lin_ir::ir::program_spawns_threads(&std::iter::once(&ir_module).chain(staged.iter().map(|(_, m)| m)).collect::<Vec<_>>()));
         // Whole-program immutability (`lin_ir::immut`): which record layouts are never written after
         // construction. Every module's passes and codegen read the same facts.
-        let immutable = if std::env::var_os("LIN_NO_IMMUT").is_some() {
-            None
-        } else {
-            Some(std::sync::Arc::new(immutability_facts(&staged, &ir_module, &typed_module, &imported_modules, &import_sources, &opts.source_path, &source)))
-        };
+        let (facts, unpack) = immutability_facts(&staged, &ir_module, &typed_module, &imported_modules, &import_sources, &opts.source_path, &source);
+        // A sum found to need the boxed form changes representations from lowering on: start again.
+        if unpack.iter().any(|v| !unpacked.variants.contains(v)) {
+            let mut unpacked = unpacked.clone();
+            unpacked.variants.extend(unpack);
+            if std::env::var_os("LIN_IMMUT_REPORT").is_some() {
+                eprintln!("[immut] {}: widened and written, so not packed: {:?}", opts.source_path.display(), unpacked.variants);
+            }
+            return Err(CompileError::Repack(unpacked));
+        }
+        let immutable = std::env::var_os("LIN_NO_IMMUT").is_none().then(|| std::sync::Arc::new(facts));
         // `LIN_VERIFY_IMMUT=1`: every field write checks, at run time, that its record's layout is not one of
         // these. `=force` claims every layout immutable (a self-test that the check fires).
         match std::env::var("LIN_VERIFY_IMMUT").as_deref() {
@@ -3043,7 +3064,7 @@ fn immutability_facts(
     import_sources: &HashMap<String, (String, String)>,
     source_path: &Path,
     source: &str,
-) -> lin_ir::immut::Facts {
+) -> (lin_ir::immut::Facts, std::collections::HashSet<String>) {
     use lin_ir::immut::{analyze, Kind, ModuleInput, Options};
     let entry_path = source_path.to_string_lossy().to_string();
     let mut mods: Vec<ModuleInput> = staged.iter().map(|(p, m)| ModuleInput { path: p.as_str(), module: m }).collect();
@@ -3087,5 +3108,5 @@ fn immutability_facts(
             eprintln!("[immut]   {} is all-scalar ({} fields)", l.display, l.field_count);
         }
     }
-    analysis.facts(record_key)
+    (analysis.facts(record_key), analysis.sums_to_unpack(record_key))
 }

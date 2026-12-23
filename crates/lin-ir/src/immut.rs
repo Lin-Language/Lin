@@ -117,6 +117,9 @@ pub struct Layout {
     /// What first put the layout in `Dyn` (a category and where).
     pub dyn_why: Option<(String, Site)>,
     pub taint: Option<Taint>,
+    /// A sum node layout some value of which crosses into or out of another representation: a dynamic
+    /// slot, a wider union, another sum, or from a variant's record. Each crossing is a copy.
+    pub widened: bool,
 }
 
 pub struct ModuleInput<'a> {
@@ -140,6 +143,24 @@ pub struct Analysis {
 impl Analysis {
     pub fn immutable_keys(&self) -> HashSet<String> {
         self.layouts.iter().filter(|l| l.taint.is_none()).map(|l| l.key.clone()).collect()
+    }
+
+    /// The variants ([`lin_check::types::variant_signature`]) of every sum that is both widened and
+    /// written: a copy of such a value and the value itself would disagree, so it must not be packed.
+    /// A write to a record a variant holds counts, since copying the node may copy that record too.
+    pub fn sums_to_unpack(&self, record_key: RecordKey) -> HashSet<String> {
+        let written: HashSet<&str> = self.layouts.iter().filter(|l| l.taint.is_some()).map(|l| l.key.as_str()).collect();
+        let mut out = HashSet::new();
+        for sum in self.layouts.iter().filter(|l| l.kind == Kind::Sum && l.widened) {
+            let Type::Union(variants) = &sum.ty else { continue };
+            if written.contains(sum.key.as_str()) || variants.iter().any(|v| holds_written(v, &written, record_key, &mut HashSet::new())) {
+                out.extend(variants.iter().filter_map(|v| match v {
+                    Type::Object { fields, .. } => Some(lin_check::types::variant_signature(fields)),
+                    _ => None,
+                }));
+            }
+        }
+        out
     }
 
     pub fn facts(&self, record_key: RecordKey) -> Facts {
@@ -191,6 +212,22 @@ const ANY: Type = Type::TypeVar(u32::MAX);
 /// The key function of a packed record's physical layout: codegen's (`Codegen::record_layout_key`),
 /// so the analysis and the descriptors it is checked against cannot drift apart.
 pub type RecordKey = fn(&IndexMap<String, Type>) -> String;
+
+/// Whether `ty`, or anything a value of it holds, is a record layout in `written`.
+fn holds_written(ty: &Type, written: &HashSet<&str>, record_key: RecordKey, seen: &mut HashSet<String>) -> bool {
+    let mut any = |t: &Type| holds_written(t, written, record_key, seen);
+    match ty {
+        Type::Object { fields, .. } => written.contains(record_node_key(&record_key(fields)).as_str()) || fields.values().any(any),
+        Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => any(e),
+        Type::Map { value, .. } => any(value),
+        Type::FixedArray(es) | Type::Union(es) | Type::Opaque(_, es) => es.iter().any(any),
+        Type::Named(n) if seen.insert(n.clone()) => named_record(n)
+            .map(|f| Type::object(f))
+            .or_else(|| named_sum(n))
+            .is_some_and(|t| holds_written(&t, written, record_key, seen)),
+        _ => false,
+    }
+}
 
 /// The node key of a packed record whose layout key is `layout`.
 pub fn record_node_key(layout: &str) -> String {
@@ -341,6 +378,7 @@ impl<'a> State<'a> {
     }
 
     fn dyn_insert(&mut self, l: usize) {
+        self.mark_widened(l);
         if self.boxes[DYN].contents.insert(l) && self.layouts[l].dyn_why.is_none() {
             if self.opts.debug {
                 eprintln!("[immut] dyn += {} ({} in {})", self.layouts[l].display, self.ctx.0, self.ctx.1.func);
@@ -416,6 +454,7 @@ impl<'a> State<'a> {
                     in_dyn: false,
                     dyn_why: None,
                     taint: None,
+                    widened: false,
                 });
                 self.uf.push(id);
                 self.by_key.insert(key, id);
@@ -697,6 +736,9 @@ impl<'a> State<'a> {
             _ => {}
         }
         let (bs, bt) = (self.box_of(s), self.box_of(t));
+        if bs.is_some() != bt.is_some() {
+            self.widen(if bs.is_none() { s } else { t });
+        }
         match (bs, bt) {
             (Some(a), Some(b)) => {
                 self.bunion(a, b);
@@ -732,6 +774,11 @@ impl<'a> State<'a> {
                     return;
                 }
                 let copies = coerce && crate::lower::convert(s, t).is_some();
+                // A sum node and anything of another layout are two representations, at a coercion or not.
+                if copies || ls.iter().collect::<HashSet<_>>() != lt.iter().collect::<HashSet<_>>() {
+                    self.widen(s);
+                    self.widen(t);
+                }
                 if !copies {
                     for a in &ls {
                         for b in &lt {
@@ -747,6 +794,18 @@ impl<'a> State<'a> {
                     }
                 }
             }
+        }
+    }
+
+    fn widen(&mut self, ty: &Type) {
+        for l in self.tops(ty).0 {
+            self.mark_widened(l);
+        }
+    }
+
+    fn mark_widened(&mut self, l: usize) {
+        if self.layouts[l].kind == Kind::Sum {
+            self.layouts[l].widened = true;
         }
     }
 
@@ -921,6 +980,7 @@ fn is_dyn_ty(ty: &Type) -> bool {
 
 impl<'a> State<'a> {
     fn box_add(&mut self, b: usize, l: usize) {
+        self.mark_widened(l);
         let root = self.bfind(b);
         if root == DYN { self.dyn_insert(l) } else { self.boxes[root].contents.insert(l); }
     }
@@ -974,6 +1034,7 @@ impl<'a> State<'a> {
     }
 
     fn reach_add(&mut self, b: usize, l: usize) {
+        self.mark_widened(l);
         let root = self.bfind(b);
         if root == DYN { self.dyn_insert(l) } else { self.boxes[root].reach.insert(l); }
     }

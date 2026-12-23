@@ -13,7 +13,7 @@ use super::*;
 
 /// Whether `ty` is a dynamic type, whose values carry their own storage.
 fn is_dynamic(ty: &Type) -> bool {
-    ty.is_any_val() || matches!(ty, Type::Union(vs) if vs.iter().any(Type::is_any_val))
+    ty.is_any_val() || matches!(ty, Type::Union(vs) if vs.iter().any(Type::is_any_val)) || lin_check::types::is_unpacked_sum(ty)
 }
 
 fn is_number(ty: &Type) -> bool {
@@ -127,7 +127,11 @@ fn dynamic_access(expr: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> Op
     };
     let object = peel(object);
     let (object, needed) = match narrowed_root(object, &|_| true, builder, ctx) {
-        Some(root) => (root, needs_dynamic(&object.ty())),
+        // A variant of a boxed sum is read in place: converting it would write to a copy.
+        Some(root) => {
+            let needed = needs_dynamic(&object.ty()) || lin_check::types::is_unpacked_sum(&root.ty());
+            (root, needed)
+        }
         None => dynamic_access(object, builder, ctx)?,
     };
     let read = TypedExpr::Index {

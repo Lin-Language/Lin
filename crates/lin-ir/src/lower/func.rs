@@ -550,12 +550,12 @@ pub(crate) fn lower_function_expr_with_id(
     // outer builder and DO need the view to materialize a captured element by value.
     let saved_packed_elem_slots = std::mem::take(&mut ctx.packed_elem_slots);
     begin_ret_exit(&mut inner_builder, ret_type.clone());
-    let body_value = if crate::repr::sum_type_eligible(&effective_ret_pre) {
+    let body_value = if super::coerce::takes_sum_literal(&effective_ret_pre) {
         match try_lower_sum_literal(body, &effective_ret_pre, &mut inner_builder, ctx) {
             Some(t) => t,
             None => lower_expr(body, &mut inner_builder, ctx),
         }
-    } else if crate::repr::sum_type_eligible(ret_type)
+    } else if super::coerce::takes_sum_literal(ret_type)
         && matches!(effective_ret_pre, Type::TypeVar(u32::MAX))
         && matches!(body, TypedExpr::MakeObject { .. })
     {
@@ -1337,7 +1337,13 @@ pub(crate) fn lower_return(value: &TypedExpr, builder: &mut FuncBuilder, ctx: &m
     } else {
         None
     };
-    let raw = lower_expr(retagged.as_ref().unwrap_or(value), builder, ctx);
+    let literal = lin_check::types::is_unpacked_sum(&exit_ty)
+        .then(|| super::coerce::try_lower_sum_literal(value, &exit_ty, builder, ctx))
+        .flatten();
+    let raw = match literal {
+        Some(t) => t,
+        None => lower_expr(retagged.as_ref().unwrap_or(value), builder, ctx),
+    };
     if builder.is_current_block_terminated() {
         return raw;
     }

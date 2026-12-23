@@ -1147,7 +1147,7 @@ impl Type {
     /// or a recursive self-child. Any violation → `None` → boxed union (fail-safe).
     pub fn sum_type_discriminant(ty: &Type) -> Option<String> {
         if !matches!(ty, Type::Union(_)) || NR_VISITING.with(|v| !v.borrow().is_empty()) {
-            return Type::sum_type_discriminant_uncached(ty);
+            return Type::sum_type_discriminant_uncached(ty).filter(|_| !is_unpacked(ty));
         }
         let key = format!("{ty:?}");
         let generation = ALIAS_GENERATION.with(|g| g.get());
@@ -1162,7 +1162,7 @@ impl Type {
         if let Some(r) = hit {
             return r;
         }
-        let r = Type::sum_type_discriminant_uncached(ty);
+        let r = Type::sum_type_discriminant_uncached(ty).filter(|_| !is_unpacked(ty));
         if ALIAS_GENERATION.with(|g| g.get()) == generation {
             SUM_DISCRIMINANT_MEMO.with(|m| m.borrow_mut().1.insert(key, r.clone()));
         }
@@ -1949,6 +1949,83 @@ impl Type {
             }
             _ => false,
         })
+    }
+}
+
+/// The discriminated unions one compilation must not pack as sum nodes: the program both widens them
+/// and writes them, so every holder has to share the record. Lowering and codegen see the set through
+/// [`unpack_sums`]; the checker never does, so what type-checks cannot depend on it.
+#[derive(Debug, Default, Clone)]
+pub struct UnpackedSums {
+    pub all: bool,
+    /// [`variant_signature`] of every variant of an unpacked union.
+    pub variants: std::collections::HashSet<String>,
+}
+
+thread_local! {
+    static UNPACKED_SUMS: std::cell::RefCell<Option<UnpackedSums>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A record variant by its field names and literal fields.
+pub fn variant_signature(fields: &IndexMap<String, Type>) -> String {
+    let mut parts: Vec<String> = fields
+        .iter()
+        .map(|(name, ty)| match ty {
+            Type::StrLit(s) => format!("{name}={s:?}"),
+            _ => name.clone(),
+        })
+        .collect();
+    parts.sort();
+    parts.join(",")
+}
+
+fn is_unpacked(ty: &Type) -> bool {
+    let Type::Union(variants) = ty else { return false };
+    UNPACKED_SUMS.with(|u| {
+        u.borrow().as_ref().is_some_and(|u| {
+            u.all || variants.iter().any(|v| matches!(v, Type::Object { fields, .. } if u.variants.contains(&variant_signature(fields))))
+        })
+    })
+}
+
+/// Keeps `sums` unpacked on this thread until dropped.
+/// Whether `ty`, or `ty` without its `Null`, is a sum this compilation does not pack.
+pub fn is_unpacked_sum(ty: &Type) -> bool {
+    let Type::Union(members) = ty else { return false };
+    is_unpacked(&Type::Union(members.iter().filter(|m| !matches!(m, Type::Null)).cloned().collect()))
+}
+
+/// The variant of the unpacked sum `ty` (or of `ty | Null`) whose literal-string fields are those of
+/// `literal`, the string fields of an object literal: the record the literal constructs.
+pub fn unpacked_sum_variant(ty: &Type, literal: &[(&str, &str)]) -> Option<Type> {
+    let Type::Union(members) = ty else { return None };
+    let sum: Vec<Type> = members.iter().filter(|m| !matches!(m, Type::Null)).cloned().collect();
+    if !is_unpacked(&Type::Union(sum.clone())) {
+        return None;
+    }
+    let mut matching = sum.into_iter().filter(|v| {
+        let Type::Object { fields, .. } = v else { return false };
+        fields.iter().all(|(name, t)| match t {
+            Type::StrLit(lit) => literal.iter().any(|(k, s)| k == name && s == lit),
+            _ => true,
+        })
+    });
+    let variant = matching.next()?;
+    matching.next().is_none().then_some(variant)
+}
+
+pub struct UnpackedScope(Option<UnpackedSums>);
+
+pub fn unpack_sums(sums: UnpackedSums) -> UnpackedScope {
+    let previous = UNPACKED_SUMS.with(|u| u.replace(Some(sums)));
+    ALIAS_GENERATION.with(|g| g.set(g.get() + 1));
+    UnpackedScope(previous)
+}
+
+impl Drop for UnpackedScope {
+    fn drop(&mut self) {
+        UNPACKED_SUMS.with(|u| *u.borrow_mut() = self.0.take());
+        ALIAS_GENERATION.with(|g| g.set(g.get() + 1));
     }
 }
 

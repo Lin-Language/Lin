@@ -675,6 +675,11 @@ pub(crate) fn try_lower_sealed_literal(
     let lowered_fields: Vec<(String, Temp)> = fields
         .iter()
         .map(|(k, v)| {
+            if let Some(ft) = target_fields.get(k).filter(|t| lin_check::types::is_unpacked_sum(t)) {
+                if let Some(t) = try_lower_sum_literal(v, ft, builder, ctx) {
+                    return (k.clone(), t);
+                }
+            }
             let t = lower_expr(v, builder, ctx);
             let vty = v.ty();
             // #224: a BOXED (union / AnyVal) value flowing into a raw nullable-record slot (`m: M | Null`
@@ -1057,6 +1062,33 @@ pub(crate) fn lower_value_into_slot(
     coerce_to_slot_type(t, &value.ty(), slot_ty, builder)
 }
 
+/// Whether an object literal flowing into `ty` is built by [`try_lower_sum_literal`].
+pub(crate) fn takes_sum_literal(ty: &Type) -> bool {
+    crate::repr::sum_type_eligible(ty) || lin_check::types::is_unpacked_sum(ty)
+}
+
+/// A literal of a sum that is not packed is built as its variant's record and shared by pointer, so
+/// that it rejects the writes a variant's record rejects.
+fn try_lower_unpacked_sum_literal(value: &TypedExpr, slot_ty: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<Temp> {
+    if let TypedExpr::Block { stmts, expr, span, .. } = value {
+        let TypedExpr::MakeObject { ty: from, .. } = expr.as_ref() else { return None };
+        let tail = TypedExpr::Coerce { expr: expr.clone(), from: from.clone(), to: slot_ty.clone(), span: *span };
+        let block = TypedExpr::Block { stmts: stmts.clone(), expr: Box::new(tail), ty: slot_ty.clone(), span: *span };
+        return Some(lower_expr(&block, builder, ctx));
+    }
+    let TypedExpr::MakeObject { fields, .. } = value else { return None };
+    let literal: Vec<(&str, &str)> = fields
+        .iter()
+        .filter_map(|(k, v)| match v {
+            TypedExpr::StringLit(s, _, _) => Some((k.as_str(), s.as_str())),
+            _ => None,
+        })
+        .collect();
+    let variant = lin_check::types::unpacked_sum_variant(slot_ty, &literal)?;
+    let record = try_lower_sealed_literal(value, &variant, builder, ctx)?;
+    Some(coerce_to_slot_type(record, &variant, slot_ty, builder))
+}
+
 /// UNBOXED SUM TYPE (unboxed-sumtype Stage 1) — direct SumNode construction fast path. When `value`
 /// is an object literal (no spreads) flowing into a Stage-1-eligible sum-type slot, emit a
 /// `MakeObject` whose `ty` IS the sum type so the repr pass labels the temp `Packed(SumNode)` and
@@ -1073,7 +1105,7 @@ pub(crate) fn try_lower_sum_literal(
     let canon = Type::sum_canon(slot_ty);
     let slot_ty = &canon;
     if !crate::repr::sum_type_eligible(slot_ty) {
-        return None;
+        return try_lower_unpacked_sum_literal(value, slot_ty, builder, ctx);
     }
     let (fields, spreads) = match value {
         TypedExpr::MakeObject { fields, spreads, .. } => (fields, spreads),

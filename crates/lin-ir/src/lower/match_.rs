@@ -738,7 +738,7 @@ fn scrutinee_needs_boxing(scrut_ty: &Type, arms: &[TypedMatchArm]) -> bool {
 /// The type a sum object LITERAL is built against when it flows into `result_type`: the sum itself,
 /// or `S` for an PERFORMANCE.md § Nullable sums `S | Null` result (the literal is a non-null node).
 pub(crate) fn sum_literal_target(result_type: &Type) -> Option<Type> {
-    if crate::repr::sum_type_eligible(result_type) {
+    if super::coerce::takes_sum_literal(result_type) {
         Some(result_type.clone())
     } else {
         crate::repr::nullable_sum(result_type)

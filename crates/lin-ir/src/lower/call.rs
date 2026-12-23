@@ -28,7 +28,7 @@ pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &m
     // subtree) and projected to a `SumNode` at the call boundary: O(n) per call, so building a
     // list/tree through a self tail call is O(n^2).
     if let Some(pt) = param_ty {
-        if crate::repr::sum_type_eligible(pt) {
+        if super::coerce::takes_sum_literal(pt) {
             if let Some(t) = try_lower_sum_literal(a, pt, builder, ctx) {
                 return t;
             }
@@ -154,6 +154,11 @@ pub(crate) fn lower_call_arg_tracked(
     // Checked BEFORE the boxed-shell branch below, which would otherwise box the literal as AnyVal.
     if let Some(t) = try_lower_sealed_literal_into_named(a, param_ty, builder, ctx) {
         return t;
+    }
+    if let Some(pt) = param_ty.filter(|p| lin_check::types::is_unpacked_sum(p)) {
+        if let Some(t) = try_lower_sum_literal(a, pt, builder, ctx) {
+            return t;
+        }
     }
     // Fresh-alloc heap literal boxed into an AnyVal/union param. (This path never coincides with a
     // combinator callback.)

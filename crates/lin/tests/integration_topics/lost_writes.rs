@@ -379,12 +379,11 @@ val a: A = { "k": "a", "v": 1 }
 "##;
 
 #[test]
-fn test_a_variant_handed_to_a_sum_parameter_that_writes_is_refused_with_the_reason() {
+fn test_a_variant_handed_to_a_sum_parameter_that_writes_shares_the_record() {
     let src = format!(
-        "{SUM}val bump = (s: S): S =>\n  match s\n    is A => s[\"v\"] = s[\"v\"] + 1\n    is B => s[\"s\"] = \"x\"\n  return s\nbump(a)\n"
+        "{SUM}val bump = (s: S): S =>\n  match s\n    is A => s[\"v\"] = s[\"v\"] + 1\n    is B => s[\"s\"] = \"x\"\n  return s\nbump(a)\nprint(a)\n"
     );
-    let (ok, text) = check(&src);
-    assert!(!ok && text.contains("would not reach `a`") && text.contains("a sum value is its own node") && text.contains("`s: A`"), "{text}");
+    assert_eq!(run(&src), vec![r#"{"k": "a", "v": 2}"#]);
 }
 
 #[test]

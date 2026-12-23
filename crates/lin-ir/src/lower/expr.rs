@@ -1724,6 +1724,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // the literal has no spreads and provides every target field — otherwise fall through
             // to the general project-from-source coercion. The lowered MakeObject is tagged with
             // the SEALED target type so codegen lays it out as a struct.
+            if lin_check::types::is_unpacked_sum(to) {
+                if let Some(t) = super::coerce::try_lower_sum_literal(expr, to, builder, ctx) {
+                    return t;
+                }
+            }
             if let Some(t) = try_lower_sealed_literal(expr, to, builder, ctx) {
                 return t;
             }
@@ -1922,6 +1927,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 if let Some(t) = try_lower_sealed_literal(expr, ty, builder, ctx) {
                     return t;
                 }
+                if matches!(ty, Type::Union(_)) && !crate::repr::sum_type_eligible(ty) {
+                    if let Some(t) = super::coerce::try_lower_sum_literal(expr, ty, builder, ctx) {
+                        return t;
+                    }
+                }
             }
             // This is the GENERAL (boxed) MakeObject path — a sealed scalar-record TARGET is
             // constructed directly as a packed struct elsewhere (`try_lower_sealed_literal`), so
@@ -1955,6 +1965,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let v = retagged_v.as_ref().unwrap_or(v);
                         let entered = match ty {
                             Type::Map { value, .. } => entering_slot(v, value),
+                            Type::Object { fields: tf, .. } => tf.get(k).filter(|t| lin_check::types::is_unpacked_sum(t)).and_then(|t| entering_slot(v, t)),
                             _ => None,
                         };
                         let v = entered.as_ref().unwrap_or(v);
@@ -2152,6 +2163,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         Type::FixedArray(positions) if spreads.is_empty() => positions.get(i),
                         _ => None,
                     };
+                    let position = position.or(match ty {
+                        Type::Array(inner) if lin_check::types::is_unpacked_sum(inner) => Some(inner.as_ref()),
+                        _ => None,
+                    });
                     let entered = position.and_then(|slot| entering_slot(e, slot));
                     let e = entered.as_ref().unwrap_or(e);
                     if sealed_arr {
@@ -3060,7 +3075,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 None => value,
             };
             let entering_box;
-            let value: &Box<TypedExpr> = match slot_type(obj_ty, key).and_then(|slot| entering_slot(value, slot)) {
+            let slot = slot_type(obj_ty, key).or_else(|| unpacked_sum_field(obj_ty, key));
+            let value: &Box<TypedExpr> = match slot.and_then(|slot| entering_slot(value, slot)) {
                 Some(e) => {
                     entering_box = Box::new(e);
                     &entering_box
@@ -3712,6 +3728,14 @@ fn for_each_stmt_expr(stmt: &TypedStmt, f: &mut dyn FnMut(&TypedExpr)) {
 }
 
 
+/// The declared type of the record field `container[key]` writes, when it is a sum that is not packed.
+fn unpacked_sum_field<'a>(container: &'a Type, key: &TypedExpr) -> Option<&'a Type> {
+    match (container, key) {
+        (Type::Object { fields, .. }, TypedExpr::StringLit(name, _, _)) => fields.get(name).filter(|t| lin_check::types::is_unpacked_sum(t)),
+        _ => None,
+    }
+}
+
 /// The declared type of the list element or map value a store to `container[key]` writes.
 fn slot_type<'a>(container: &'a Type, key: &TypedExpr) -> Option<&'a Type> {
     match container {
@@ -3739,7 +3763,7 @@ fn entering_slot(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
     let from = value.ty();
     let shares = slot.union_keeps_record_packed(&from)
         || (slot.is_any_val() && Type::sealed_fields(&from).is_some())
-        || (Type::sum_type_or_null(slot) && matches!(from, Type::Object { .. }));
+        || ((Type::sum_type_or_null(slot) || lin_check::types::is_unpacked_sum(slot)) && matches!(from, Type::Object { .. }));
     shares.then(|| TypedExpr::Coerce {
         expr: Box::new(value.clone()),
         from,

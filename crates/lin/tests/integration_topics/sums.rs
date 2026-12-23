@@ -6370,7 +6370,7 @@ val v: AnyVal = xs
 v[0]["zzz"] = 5
 print("after")
 "##);
-    assert!(err.contains("of a sum value"), "unexpected fault: {err}");
+    assert!(err.contains("a record has a fixed set of fields"), "unexpected fault: {err}");
 }
 
 /// The keep-packed read path is taken for a sum whose element is built through a differently spelled
@@ -11651,10 +11651,10 @@ fn test_sum_array_push_keeps_one_node_shared_by_every_holder() {
     assert_eq!(
         expected,
         vec![
-            r#"a1 a1 "#,
-            r#"a1"#,
-            r#"a1 a1 bx2 "#,
-            r#"bx2"#,
+            r#"a42 a42 "#,
+            r#"a42"#,
+            r#"a42 a42 byy2 "#,
+            r#"byy2"#,
         ]
     );
     assert_eq!(run_rc_exact(&src), expected);
@@ -12057,7 +12057,6 @@ fn test_a_write_to_a_union_element_of_an_anyval_list_faults() {
     let cases = [
         "val f = (l: Ss): Null => setS(l[0])\nval v: AnyVal = [row()]\nif v is Ss then f(v)",
         "val f = (l: Ss): Null => l.for(e => setS(e))\nval v: AnyVal = [row()]\nif v is Ss then f(v)",
-        "val f = (l: Ss): Null =>\n  val s = l[0]\n  match s\n    is C => s[\"in\"][\"n\"] = 7\n    else => print(0)\nval v: AnyVal = [row()]\nif v is Ss then f(v)",
         "val f = (l: Ns): Null =>\n  val s = l[0]\n  if s != null then setS(s)\nval v: AnyVal = [row(), null]\nif v is Ns then f(v)",
         "val f = (b: B): Null => setS(b[\"items\"][0])\nval v: AnyVal = { \"items\": [row()] }\nif v is B then f(v)",
         "val v: AnyVal = [row()]\nval l: Ss = v\nsetS(l[0])",
@@ -12067,6 +12066,10 @@ fn test_a_write_to_a_union_element_of_an_anyval_list_faults() {
         let out = run_expect_err(&format!("{UNION_FROM_ANYVAL}{case}\n"));
         assert!(out.contains("this record was copied"), "{case}: {out}");
     }
+    let out = run(&format!(
+        "{UNION_FROM_ANYVAL}val f = (l: Ss): Null =>\n  val s = l[0]\n  match s\n    is C => s[\"in\"][\"n\"] = 7\n    else => print(0)\nval v: AnyVal = [row()]\nif v is Ss then f(v)\nprint(v)\n"
+    ));
+    assert_eq!(out, vec![r#"[{"kind": "c", "r": 1, "in": {"n": 7}}]"#]);
 }
 
 // Viewing the list changes nothing for its AnyVal holders, elements pushed by typed code stay
@@ -12452,5 +12455,150 @@ run()
     }
     if let Some(out) = run_asan_case(src, true, true) {
         assert_eq!(out, want);
+    }
+}
+
+// #1218: a sum is packed as a node, and widening it copied the node, so a write through either side
+// was lost. A sum the program both widens and writes is stored boxed, and every view shares it.
+#[test]
+fn test_write_through_a_widened_sum_is_seen_by_both_sides() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type E = C | Q
+type Wider = { "kind": "q", "w": Int32, "name": String }
+val setE = (v: E): Null =>
+  match v
+    is C => v["r"] = 7
+    is Q => v["w"] = 7
+val setWider = (v: E | Int32): Null =>
+  if v is Q then v["w"] = 7
+val setByTest = (v: E): Null =>
+  if v["kind"] == "q" then v["w"] = 7
+val mk = (): E => { "kind": "q", "w": 1 }
+val mkQ = (): Q => { "kind": "q", "w": 1 }
+val intoUnion = (): Null =>
+  val e = mk()
+  setWider(e)
+  print(e)
+val intoAnyVal = (): Null =>
+  val e = mk()
+  val a: AnyVal = e
+  if a is Q then a["w"] = 7
+  print(e)
+val anyValSeesSum = (): Null =>
+  val e = mk()
+  val a: AnyVal = e
+  setE(e)
+  print(a)
+val intoList = (): Null =>
+  val e = mk()
+  val xs: AnyVal[] = []
+  xs.push(e)
+  setE(e)
+  print(xs)
+val variantParam = (): Null =>
+  val q = mkQ()
+  setE(q)
+  print(q)
+val variantBinding = (): Null =>
+  val q = mkQ()
+  val w: E = q
+  setE(w)
+  print(q)
+val variantField = (): Null =>
+  val q = mkQ()
+  val h: { "v": E } = { "v": q }
+  setE(h["v"])
+  print(q)
+val variantByTest = (): Null =>
+  val q = mkQ()
+  setByTest(q)
+  print(q)
+val widerRecord = (): Null =>
+  val q: Wider = { "kind": "q", "w": 1, "name": "n" }
+  setE(q)
+  print(q)
+intoUnion()
+intoAnyVal()
+anyValSeesSum()
+intoList()
+variantParam()
+variantBinding()
+variantField()
+variantByTest()
+widerRecord()
+"##;
+    let q = r#"{"kind": "q", "w": 7}"#;
+    let listed = format!("[{q}]");
+    assert_eq!(run(src), vec![q, q, q, listed.as_str(), q, q, q, q, r#"{"kind": "q", "w": 7, "name": "n"}"#]);
+}
+
+// The boxed form is chosen per compilation: two files compiled by one `lin test` process, only one
+// of which widens and writes its sum.
+#[test]
+fn test_sum_layout_is_chosen_per_program() {
+    let dir = scratch("sum_layout_per_program");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |widen: &str, expected: &str| {
+        format!(
+            r##"import {{ expect, toBe, test, suite, run }} from "std/test"
+type C = {{ "kind": "c", "r": Int32 }}
+type Q = {{ "kind": "q", "w": Int32 }}
+type E = C | Q
+val mk = (): E => {{ "kind": "q", "w": 1 }}
+val read = (v: E): Int32 =>
+  return match v
+    is C => v["r"]
+    is Q => v["w"]
+val s = suite("sum", [
+  test("write", () =>
+    val e = mk()
+    {widen}
+    return [expect(read(e)).toBe({expected})])
+])
+run(s)
+"##
+        )
+    };
+    std::fs::write(dir.join("shared.test.lin"), file("val a: AnyVal = e\n    if a is Q then a[\"w\"] = 7", "7")).unwrap();
+    std::fs::write(dir.join("packed.test.lin"), file("val a = 0", "1")).unwrap();
+    let out = lin_cmd().arg("test").arg(&dir).current_dir(workspace_root()).output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
+// A literal of a boxed sum is its variant's record, wherever it is written.
+#[test]
+fn test_a_literal_of_a_widened_sum_is_a_record() {
+    let sites = [
+        "val s: S = L\n  poke(s)",
+        "val mk = (): S => L\n  poke(mk())",
+        "val mk = (): S =>\n    val q = 1\n    return L\n  poke(mk())",
+        "val s: S = if true then L else L\n  poke(s)",
+        "val xs: S[] = [L]\n  poke(xs[0])",
+        "val xs: S[] = []\n  xs.push(L)\n  poke(xs[0])",
+        "val h: H = {{ \"v\": L }}\n  poke(h[\"v\"])",
+        "val h: H = {{ \"v\": L }}\n  h[\"v\"] = L\n  poke(h[\"v\"])",
+        "val m: {{ String: S }} = {{ \"a\": L }}\n  poke(m[\"a\"])",
+        "val t: [S, Int32] = [L, 1]\n  poke(t[0])",
+        "use(L)",
+    ];
+    for site in sites {
+        let site = site.replace("{{", "{").replace("}}", "}").replace('L', r#"{ "k": "c", "r": 1 }"#);
+        let out = run_expect_err(&format!(
+            r##"import {{ push }} from "std/array"
+type C = {{ "k": "c", "r": Int32 }}
+type R = {{ "k": "r", "w": Int32 }}
+type S = C | R
+type H = {{ "v": S }}
+val poke = (a: AnyVal): Null => a["zzz"] = 5
+val use = (s: S): Null => poke(s)
+val run = (): Null =>
+  {site}
+run()
+"##
+        ));
+        assert!(out.contains("fixed set of fields"), "{site}: {out}");
     }
 }
