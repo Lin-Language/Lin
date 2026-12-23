@@ -2222,6 +2222,24 @@ pub unsafe extern "C-unwind" fn lin_map_eq(a: *const LinMap, b: *const LinMap) -
 }
 
 /// Merge `src` into `dst` (object spread). Iterates in insertion order.
+/// [`crate::array::lin_array_take`] for the map a spread literal merges first.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_take(src: *mut LinMap, expected: u32, slot: *const *mut LinMap) -> *mut LinMap {
+    if expected == 0
+        || src.is_null()
+        || crate::string::rc_peek(src as *const u32) != expected
+        || (!slot.is_null() && *slot != src)
+        || (*src).read_only != 0
+        || !crate::shape::map_shape(src).is_null()
+    {
+        return std::ptr::null_mut();
+    }
+    (*src).refcount = expected + 1;
+    #[cfg(feature = "leak-count")]
+    crate::leak_count::note_in_place();
+    src
+}
+
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_merge(dst: *mut LinMap, src: *const LinMap) {
     if !dst.is_null() && (*dst).read_only != 0 {

@@ -1,0 +1,288 @@
+//! Extending a list or map in place instead of copying it (PERFORMANCE.md § Lists and maps).
+//!
+//! `[...acc, x]` and `{ ...acc, [k]: v }` consume `acc` when it is released right after the build,
+//! or when the result overwrites the variable holding it. Such a build first asks the runtime for
+//! `acc` itself (`lin_array_take`, `lin_map_take`), which hands it over only when its count is
+//! exactly the references about to go; otherwise the literal copies as usual. As with string
+//! appends, counting is unchanged, so no pass and no verifier sees a difference.
+
+use std::collections::{HashMap, HashSet};
+
+use inkwell::values::{BasicValueEnum, FunctionValue, GlobalValue, IntValue, PointerValue};
+use inkwell::AddressSpace;
+use lin_check::typed_ir::ObjEntry;
+use lin_check::types::Type;
+use lin_ir::ir as lir;
+use lin_ir::ir::Instruction;
+use lin_ir::liveness::{instr_use_def, terminator_uses, Liveness};
+
+use super::builder_ext::BuilderExt;
+use super::string_append::{follow, members_of, reach_of, root_of, Slot};
+use super::Codegen;
+
+pub(crate) struct Reuse {
+    /// How many references to the first part are released right after the build.
+    pub(crate) releases: u32,
+    pub(crate) slot: Option<Slot>,
+}
+
+/// The first part of a list or map literal that opens with a spread of its own type, and the rest of
+/// its operands.
+fn spread_build(func: &lir::LinFunction, ins: &Instruction) -> Option<(lir::Temp, lir::Temp, Vec<lir::Temp>)> {
+    let (dst, first, rest) = match ins {
+        Instruction::MakeArray { dst, elements, spreads, .. } => {
+            let (at, first) = *spreads.first()?;
+            if at != 0 || !matches!(func.temp_types.get(&dst), Some(Type::Array(_))) {
+                return None;
+            }
+            let rest = spreads[1..].iter().map(|(_, t)| *t).chain(elements.iter().copied()).collect();
+            (*dst, first, rest)
+        }
+        Instruction::MakeObject { dst, fields, spreads, computed_fields, order, .. } => {
+            let Some(ObjEntry::Spread(i)) = order.first() else { return None };
+            if !matches!(func.temp_types.get(dst), Some(Type::Map { .. })) {
+                return None;
+            }
+            let first = spreads[*i];
+            let rest = fields
+                .iter()
+                .map(|(_, t)| *t)
+                .chain(spreads.iter().enumerate().filter(|(j, _)| j != i).map(|(_, t)| *t))
+                .chain(computed_fields.iter().flat_map(|(k, v)| [*k, *v]))
+                .collect();
+            (*dst, first, rest)
+        }
+        _ => return None,
+    };
+    (func.temp_types.get(&first) == func.temp_types.get(&dst)).then_some((dst, first, rest))
+}
+
+/// The builds of `func` that may extend their first part in place, keyed by their result.
+pub(crate) fn plans(func: &lir::LinFunction) -> HashMap<lir::Temp, Reuse> {
+    let mut out = HashMap::new();
+    if !func.blocks.iter().any(|b| b.instructions.iter().any(|i| spread_build(func, i).is_some())) {
+        return out;
+    }
+    // Aliases, without the conversions that copy a list into another representation.
+    let source: HashMap<lir::Temp, lir::Temp> = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter_map(|i| match i {
+            Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => Some((*dst, *src)),
+            Instruction::Coerce { dst, src, .. } => Some((*dst, *src)),
+            _ => None,
+        })
+        .collect();
+    let liveness = Liveness::compute(func);
+    for block in &func.blocks {
+        for (at, ins) in block.instructions.iter().enumerate() {
+            let Some((result, first, rest)) = spread_build(func, ins) else { continue };
+            let ty = func.temp_types.get(&result);
+            let same = |t: lir::Temp| func.temp_types.get(&t) == ty;
+            let root = root_of(first, &source, same);
+            let origin = root_of(first, &source, |_| true);
+            let members = members_of(func, root, same);
+            let mut joins = HashSet::new();
+            let (releases, slot) =
+                follow(func, block, at + 1, result, &members, &mut joins, |t| Some(t) == ty);
+            let slot = slot.filter(|s| matches!(s, Slot::Cell(_) | Slot::Global(_) | Slot::Field { .. } | Slot::TailParam(_)));
+            let accumulator = match slot {
+                // With no variable to overwrite, only a loop's or branch's merged value is one.
+                None => releases > 0
+                    && func.blocks.iter().flat_map(|b| &b.instructions).any(|i| matches!(i, Instruction::Phi { dst, .. } if *dst == root)),
+                Some(Slot::TailParam(_)) => true,
+                Some(_) => !func.params.iter().any(|(t, _)| *t == root),
+            };
+            if !accumulator {
+                continue;
+            }
+            // No other operand may be the old value, and nothing may read it again: it has changed.
+            let reach = reach_of(func, origin, &joins);
+            let read = rest.iter().any(|t| reach.contains(t))
+                || block.instructions[at + 1..]
+                    .iter()
+                    .filter(|i| !matches!(i, Instruction::Release { .. }))
+                    .flat_map(|i| instr_use_def(i).0)
+                    .chain(terminator_uses(&block.terminator))
+                    .chain(liveness.live_out.get(&block.id).into_iter().flatten().copied())
+                    .any(|t| reach.contains(&t));
+            if !read {
+                out.insert(result, Reuse { releases, slot });
+            }
+        }
+    }
+    out
+}
+
+/// A copy of an operand taken before its container is extended, and how to drop it afterwards.
+pub(crate) struct Pin<'ctx> {
+    temp: lir::Temp,
+    original: BasicValueEnum<'ctx>,
+    value: BasicValueEnum<'ctx>,
+}
+
+impl<'ctx> Codegen<'ctx> {
+    /// Copy the operands of an in-place build that may be borrowed from the container being
+    /// extended, which may move its storage or release the value it overwrites: a box is copied out
+    /// of the slot it may point into, and every heap value gets a reference of its own.
+    pub(crate) fn pin_operands(
+        &mut self,
+        func: &lir::LinFunction,
+        operands: &[lir::Temp],
+        temps: &mut HashMap<lir::Temp, BasicValueEnum<'ctx>>,
+    ) -> Vec<Pin<'ctx>> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let mut pins: Vec<Pin<'ctx>> = Vec::new();
+        for t in operands {
+            if pins.iter().any(|p| p.temp == *t) {
+                continue;
+            }
+            let Some(&v) = temps.get(t).filter(|v| v.is_pointer_value()) else { continue };
+            let Some(ty) = func.temp_types.get(t) else { continue };
+            let value = if func.repr_of(*t).is_packed_pointer() {
+                self.emit_rc_retain_inline(v.into_pointer_value());
+                v
+            } else if Self::is_union_type(ty) {
+                let pin = self.get_or_declare_fn(
+                    "lin_tagged_pin",
+                    ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
+                );
+                let storage = self.builder.alloca(self.context.i64_type().array_type(2), "pin");
+                self.builder
+                    .call(pin, &[v.into(), storage.into()], "pinned")
+                    .try_as_basic_value()
+                    .unwrap_basic()
+            } else {
+                self.emit_rc_retain_inline(v.into_pointer_value());
+                v
+            };
+            temps.insert(*t, value);
+            pins.push(Pin { temp: *t, original: v, value });
+        }
+        pins
+    }
+
+    pub(crate) fn unpin_operands(
+        &mut self,
+        func: &lir::LinFunction,
+        pins: Vec<Pin<'ctx>>,
+        temps: &mut HashMap<lir::Temp, BasicValueEnum<'ctx>>,
+    ) {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        for pin in pins {
+            temps.insert(pin.temp, pin.original);
+            let ty = &func.temp_types[&pin.temp];
+            let repr = func.repr_of(pin.temp).clone();
+            if !repr.is_packed_pointer() && Self::is_union_type(ty) {
+                let release = self.get_or_declare_fn(
+                    "lin_tagged_release_payload",
+                    self.context.void_type().fn_type(&[ptr_ty.into()], false),
+                );
+                self.builder.call(release, &[pin.value.into()], "");
+            } else {
+                self.emit_release_repr(pin.value, ty, &repr);
+            }
+        }
+    }
+
+    /// The address of the variable an in-place build overwrites (null when there is none) and the
+    /// count at which the value it holds is unshared.
+    pub(crate) fn overwritten_slot(
+        &mut self,
+        func: &lir::LinFunction,
+        plan: &Reuse,
+        temps: &HashMap<lir::Temp, BasicValueEnum<'ctx>>,
+        globals: &mut HashMap<usize, GlobalValue<'ctx>>,
+        params: (&[PointerValue<'ctx>], &[Option<PointerValue<'ctx>>], usize),
+    ) -> Option<(PointerValue<'ctx>, IntValue<'ctx>)> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i32_ty = self.context.i32_type();
+        let with_slot = i32_ty.const_int(plan.releases as u64 + 1, false);
+        let pointer = |t: &lir::Temp| temps.get(t).filter(|v| v.is_pointer_value()).map(|v| v.into_pointer_value());
+        match &plan.slot {
+            None => Some((ptr_ty.const_null(), i32_ty.const_int(plan.releases as u64, false))),
+            Some(Slot::Cell(cell)) => pointer(cell).map(|p| (p, with_slot)),
+            Some(Slot::Global(slot)) => {
+                let debug = self.debug;
+                let glob = *globals.entry(*slot).or_insert_with(|| {
+                    Self::add_module_global(&self.module, ptr_ty.into(), *slot, false, debug)
+                });
+                Some((glob.as_pointer_value(), with_slot))
+            }
+            Some(Slot::Field { object, field }) => {
+                let (base, at) = self.holder_value(*object, temps, globals)?;
+                let ty = func.temp_types.get(&at)?;
+                self.pointer_field_ptr(base, field, ty, &func.repr_of(at), |t| matches!(t, Type::Array(_) | Type::Map { .. }))
+                    .map(|p| (p, with_slot))
+            }
+            // The parameter's slot holds a reference of its own only once a tail call gave it one.
+            Some(Slot::TailParam(i)) => {
+                let (allocs, owns, env) = params;
+                let i = *i + env;
+                let (&alloc, owns) = (allocs.get(i)?, owns.get(i).copied().flatten()?);
+                let owns = self.builder.load(self.context.bool_type(), owns, "reuse_owns").into_int_value();
+                let expected = self
+                    .builder
+                    .build_select(owns, with_slot, i32_ty.const_zero(), "reuse_expected")
+                    .unwrap()
+                    .into_int_value();
+                Some((alloc, expected))
+            }
+            Some(Slot::BoxCell(_) | Slot::BoxGlobal(_) | Slot::MapEntry { .. }) => None,
+        }
+    }
+
+    /// `lin_array_take`: the list `src` itself when nothing else holds it, else null.
+    pub(crate) fn array_take(
+        &mut self,
+        src: BasicValueEnum<'ctx>,
+        slot: PointerValue<'ctx>,
+        expected: IntValue<'ctx>,
+        elem_tag: u8,
+        named_desc: PointerValue<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i32_ty = self.context.i32_type();
+        let i8_ty = self.context.i8_type();
+        let take = self.get_or_declare_fn(
+            "lin_array_take",
+            ptr_ty.fn_type(&[ptr_ty.into(), i32_ty.into(), i8_ty.into(), ptr_ty.into(), ptr_ty.into()], false),
+        );
+        let tag = i8_ty.const_int(elem_tag as u64, false);
+        self.builder
+            .call(take, &[src.into(), expected.into(), tag.into(), named_desc.into(), slot.into()], "ir_arr_take")
+            .try_as_basic_value()
+            .unwrap_basic()
+    }
+
+    /// The capacity for a copy of `src` with `more` elements after it.
+    pub(crate) fn spread_capacity(&mut self, src: BasicValueEnum<'ctx>, more: usize) -> IntValue<'ctx> {
+        let len = self.array_len_inline(src);
+        let more = self.context.i64_type().const_int(more as u64, false);
+        self.builder.build_int_add(len, more, "spread_cap").unwrap()
+    }
+
+    /// `taken` if the runtime handed the first part over, else the container `copy` builds.
+    pub(crate) fn take_or_copy(
+        &mut self,
+        taken: BasicValueEnum<'ctx>,
+        llvm_fn: FunctionValue<'ctx>,
+        copy: impl FnOnce(&mut Self) -> BasicValueEnum<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let taken = taken.into_pointer_value();
+        let from = self.builder.get_insert_block().unwrap();
+        let copy_bb = self.context.append_basic_block(llvm_fn, "spread_copy");
+        let done_bb = self.context.append_basic_block(llvm_fn, "spread_ready");
+        let missing = self.builder.build_is_null(taken, "spread_held").unwrap();
+        self.builder.conditional_branch(missing, copy_bb, done_bb);
+        self.builder.position_at_end(copy_bb);
+        let copied = copy(self);
+        let copied_from = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(done_bb);
+        self.builder.position_at_end(done_bb);
+        let phi = self.builder.phi(self.context.ptr_type(AddressSpace::default()), "spread_target");
+        phi.add_incoming(&[(&taken, from), (&copied, copied_from)]);
+        phi.as_basic_value()
+    }
+}

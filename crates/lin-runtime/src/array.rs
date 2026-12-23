@@ -1051,6 +1051,35 @@ pub unsafe extern "C-unwind" fn lin_array_push(arr: *mut LinArray, elem_ptr: *co
     (*arr).len = len + 1;
 }
 
+/// The list a spread literal is about to copy first, handed over for reuse instead: `src` itself,
+/// with one more reference, when the only references to it are the `expected` ones the caller is
+/// about to give up (and `slot`, when given, still holds it). Null when it must be copied: anything
+/// else holds it, it is shared, frozen, literal or read-only, or it does not have the layout the
+/// literal would give it (`elem_tag`, and the record descriptor `named_desc`, null otherwise).
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_take(
+    src: *mut LinArray,
+    expected: u32,
+    elem_tag: u8,
+    named_desc: *const u8,
+    slot: *const *mut LinArray,
+) -> *mut LinArray {
+    if expected == 0
+        || src.is_null()
+        || crate::string::rc_peek(src as *const u32) != expected
+        || (!slot.is_null() && *slot != src)
+        || (*src).elem_tag != elem_tag
+        || (*src)._pad3 != [0; 3]
+        || (*src).elem_named_desc != named_desc
+    {
+        return std::ptr::null_mut();
+    }
+    (*src).refcount = expected + 1;
+    #[cfg(feature = "leak-count")]
+    crate::leak_count::note_in_place();
+    src
+}
+
 /// Push an element that is already a TaggedVal* (copies tag+payload inline).
 /// Ownership transfer: caller must NOT release the box after this call.
 /// The array takes ownership of the inner heap value (no retain performed).

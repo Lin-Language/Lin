@@ -71,7 +71,7 @@ fn alias_step(ins: &Instruction) -> Option<(lir::Temp, lir::Temp)> {
 }
 
 /// The temp the first part's string came from, following `source` steps back while `through` holds.
-fn root_of(first: lir::Temp, source: &HashMap<lir::Temp, lir::Temp>, through: impl Fn(lir::Temp) -> bool) -> lir::Temp {
+pub(crate) fn root_of(first: lir::Temp, source: &HashMap<lir::Temp, lir::Temp>, through: impl Fn(lir::Temp) -> bool) -> lir::Temp {
     let mut root = first;
     let mut seen = HashSet::from([root]);
     while let Some(&s) = source.get(&root) {
@@ -85,7 +85,7 @@ fn root_of(first: lir::Temp, source: &HashMap<lir::Temp, lir::Temp>, through: im
 
 /// Every temp that may reach the memory of `root`'s string. The `joins` the result flows through hold
 /// the result there, not the old string.
-fn reach_of(func: &lir::LinFunction, root: lir::Temp, joins: &HashSet<lir::Temp>) -> HashSet<lir::Temp> {
+pub(crate) fn reach_of(func: &lir::LinFunction, root: lir::Temp, joins: &HashSet<lir::Temp>) -> HashSet<lir::Temp> {
     let mut reach = HashSet::from([root]);
     loop {
         let before = reach.len();
@@ -112,14 +112,14 @@ fn reach_of(func: &lir::LinFunction, root: lir::Temp, joins: &HashSet<lir::Temp>
     reach
 }
 
-/// The temps holding `root`'s string itself.
-fn members_of(func: &lir::LinFunction, root: lir::Temp) -> Vec<lir::Temp> {
+/// The temps holding `root`'s value itself: aliases that `is_value` holds for.
+pub(crate) fn members_of(func: &lir::LinFunction, root: lir::Temp, is_value: impl Fn(lir::Temp) -> bool) -> Vec<lir::Temp> {
     let mut members = vec![root];
     let mut i = 0;
     while i < members.len() {
         for ins in func.blocks.iter().flat_map(|b| &b.instructions) {
             if let Some((dst, src)) = alias_step(ins) {
-                if src == members[i] && is_str(func, dst) && is_str(func, src) && !members.contains(&dst) {
+                if src == members[i] && is_value(dst) && is_value(src) && !members.contains(&dst) {
                     members.push(dst);
                 }
             }
@@ -132,13 +132,14 @@ fn members_of(func: &lir::LinFunction, root: lir::Temp) -> Vec<lir::Temp> {
 /// What happens to the first part and the `result` straight after a build: how many references to
 /// `members` are released, and the variable the result is stored into. A store may be behind the
 /// joins of an `if` or `match` whose value the build is.
-fn follow<'a>(
+pub(crate) fn follow<'a>(
     func: &'a lir::LinFunction,
     mut block: &'a lir::BasicBlock,
     mut at: usize,
     mut result: lir::Temp,
     members: &[lir::Temp],
     joins: &mut HashSet<lir::Temp>,
+    is_value: impl Fn(&Type) -> bool,
 ) -> (u32, Option<Slot>) {
     let mut releases = 0u32;
     let mut reread = HashMap::new();
@@ -167,11 +168,11 @@ fn follow<'a>(
                     reread.insert(*dst, *slot);
                     None
                 }
-                Instruction::CellSet { cell, value, ty: Type::Str } if *value == result => Some(Slot::Cell(*cell)),
-                Instruction::GlobalValSet { slot, value, ty: Type::Str, immutable: false } if *value == result => {
+                Instruction::CellSet { cell, value, ty } if *value == result && is_value(ty) => Some(Slot::Cell(*cell)),
+                Instruction::GlobalValSet { slot, value, ty, immutable: false } if *value == result && is_value(ty) => {
                     Some(Slot::Global(*slot))
                 }
-                Instruction::FieldSet { object, field, value, val_ty: Type::Str, .. } if *value == result => {
+                Instruction::FieldSet { object, field, value, val_ty, .. } if *value == result && is_value(val_ty) => {
                     Some(Slot::Field { object: holder(&reread, *object), field: field.clone() })
                 }
                 Instruction::CellSet { cell, value, ty } if *value == result && holds_str(ty) => Some(Slot::BoxCell(*cell)),
@@ -252,13 +253,13 @@ pub(crate) fn plans(func: &lir::LinFunction, scalar_parts: &HashMap<lir::Temp, l
             // out of may only borrow it, so reads are looked for from there.
             let root = root_of(first, &source, |t| is_str(func, t));
             let origin = root_of(first, &source, |_| true);
-            let members = members_of(func, root);
+            let members = members_of(func, root, |t| is_str(func, t));
             // A literal is never unshared.
             if func.blocks.iter().flat_map(|b| &b.instructions).any(|i| matches!(i, Instruction::Const { dst, .. } if *dst == root)) {
                 continue;
             }
             let mut joins = HashSet::new();
-            let (releases, slot) = follow(func, block, at + 1, result, &members, &mut joins);
+            let (releases, slot) = follow(func, block, at + 1, result, &members, &mut joins, |t| matches!(t, Type::Str));
             if releases == 0 && slot.is_none() {
                 continue;
             }
