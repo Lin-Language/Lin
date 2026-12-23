@@ -155,7 +155,7 @@ fn contains_copied(k: &Kind) -> bool {
     }
 }
 
-fn non_null(t: &Type) -> Type {
+pub fn non_null(t: &Type) -> Type {
     match t {
         Type::Union(ms) => {
             let rest: Vec<Type> = ms.iter().filter(|m| !matches!(m, Type::Null)).cloned().collect();
@@ -215,6 +215,15 @@ pub fn is_choice(t: &Type) -> bool {
 /// a converted copy (`true`). Only records, and arrays and maps of them, are ever copied. Whether the
 /// crossing changes the representation is the lowering's own conversion plan; a record leaving a
 /// boxed union or `AnyVal` is a copy unless the box holds the target's own layout.
+/// The record a parameter of type `ty` holds: `ty` itself, or the record of a `R | Null`.
+pub fn param_record(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Object { .. } => Some(ty),
+        Type::Union(ms) if ms.len() == 2 && ms.contains(&Type::Null) => ms.iter().find(|m| matches!(m, Type::Object { .. })),
+        _ => None,
+    }
+}
+
 pub fn conversion_copies(from: &Type, to: &Type) -> bool {
     conversion_copies_at(from, to, 0)
 }

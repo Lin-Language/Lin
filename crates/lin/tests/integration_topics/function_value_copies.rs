@@ -3,7 +3,7 @@
 use super::*;
 
 const HEAD: &str = r#"import { print } from "std/io"
-import { for } from "std/iter"
+import { for, map } from "std/iter"
 type N = { "n": Int32 }
 type R = { "n": Int32, "s": String }
 val bump = (tag: String, r: N): Null =>
@@ -110,4 +110,47 @@ print(leaf["v"])
 "#
     ));
     assert_eq!(out, ["5", "text", "6", "6"]);
+}
+
+#[test]
+fn test_a_write_to_a_copy_made_for_an_untraced_function_value_faults() {
+    let cases = [
+        "val o = { \"f\": bump1 }\no[\"f\"](w)\n",
+        "val fs = [bump1]\nfs[0](w)\n",
+        "val o = { \"f\": bump1 }\n[w].for(o[\"f\"])\n",
+        "val o = { \"f\": bump1 }\nval call = (f: (R) => Null, v: R): Null => f(v)\ncall(o[\"f\"], w)\n",
+        "val run = (f: (N) => Null, v: R): Null => f(v)\nrun(bump1, w)\n",
+        "val apply = (f: (N) => Null): Null => [w].for(f)\napply(bump1)\n",
+        "val apply = (f: (N) => Null, rs: R[]): Null => rs.for(f)\napply(bump1, [w])\n",
+        "val o = { \"f\": bump }\nval p = o[\"f\"](\"t\",)\np(w)\n",
+        "val nul = (r: N | Null): Null =>\n  if r is N then r[\"n\"] = 9\n  return null\nval o = { \"f\": nul }\no[\"f\"](w)\n",
+        "type P = { \"i\": N }\ntype Q = { \"i\": R }\nval deep = (p: P): Null =>\n  p[\"i\"][\"n\"] = 9\n  return null\nval q: Q = { \"i\": w }\nval o = { \"f\": deep }\no[\"f\"](q)\n",
+        "var kept: N[] = []\nval o = { \"f\": (r: N): Null =>\n  kept = [r]\n  return null\n }\no[\"f\"](w)\nprint(kept[0][\"n\"])\nkept[0][\"n\"] = 2\n",
+    ];
+    for body in cases {
+        let err = run_expecting_fault(&format!("{HEAD}{body}"));
+        assert!(err.contains("this record is a copy holding only `n`"), "{body}\n{err}");
+    }
+}
+
+#[test]
+fn test_a_function_value_that_only_reads_or_takes_the_record_itself_is_not_affected() {
+    let out = run(&format!(
+        r#"{HEAD}
+val read = (r: N): Int32 => r["n"]
+val either = (r: N | Int32): Null =>
+  if r is N then r["n"] = 7
+  return null
+val o = {{ "read": read, "either": either, "bump": bump1 }}
+print(o["read"](w))
+print([w].map(o["read"]))
+o["either"](w)
+print(w)
+val n: N = {{ "n": 3 }}
+o["bump"](n)
+[n].for(o["bump"])
+print(n)
+"#
+    ));
+    assert_eq!(out, vec!["1", "[1]", "{\"n\": 7, \"s\": \"x\"}", "{\"n\": 5}"]);
 }

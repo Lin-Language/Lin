@@ -139,6 +139,7 @@ impl<'ctx> Codegen<'ctx> {
             // struct, or null) and release it after the call — the body only borrows it (#191).
             if let Some(fields) = Self::nr_like_fields(&lin_ty) {
                 let proj = self.project_nr_from_box(boxed_arg.into(), &fields);
+                self.mark_wrapper_call_copy(proj, boxed_arg, &fields);
                 projected_nr_args.push((proj, fields));
                 fwd_args.push(proj.into());
                 continue;
@@ -182,6 +183,7 @@ impl<'ctx> Codegen<'ctx> {
             }
             if unboxed.is_pointer_value() {
                 if let Some(f) = Self::sealed_scalar_fields(&lin_ty) {
+                    self.mark_wrapper_call_copy(unboxed, boxed_arg, f);
                     projected_sealed_args.push((unboxed, f.clone()));
                 }
             }
@@ -520,6 +522,9 @@ impl<'ctx> Codegen<'ctx> {
                 // forwarding to the direct-ABI `llvm_fn` (union/AnyVal params pass through).
                 let p = wrapper_fn.get_nth_param(1 + i as u32).unwrap();
                 let unboxed = self.unbox_value(p, rp);
+                if let Some(fields) = Self::sealed_scalar_fields(rp) {
+                    self.mark_wrapper_call_copy(unboxed, p, fields);
+                }
                 call_args.push(unboxed.into());
             }
             // A sum / PERFORMANCE.md § Nullable sums `S | Null` param is PROJECTED from its box into a fresh +1 node the
@@ -689,6 +694,20 @@ impl<'ctx> Codegen<'ctx> {
         let phi = self.builder.phi(ptr_ty, "dflt_fn");
         phi.add_incoming(&[(&fn_ptr, start), (&fn_ptr, enough), (&entry, fill)]);
         phi.as_basic_value().into_pointer_value()
+    }
+
+    /// Mark the record a function value's wrapper converted out of its boxed argument, where the
+    /// program gives such a function value wider records (`Intrinsic::MarkCallCopy`).
+    fn mark_wrapper_call_copy(&mut self, copy: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
+        if !self.copied_records.marks_call_copies(fields.keys()) || !copy.is_pointer_value() || !boxed.is_pointer_value() {
+            return;
+        }
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let mark = self.get_or_declare_fn(
+            "lin_record_mark_boxed_call_copy",
+            self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
+        );
+        self.builder.call(mark, &[copy.into(), boxed.into()], "");
     }
 
     /// Value-input port of `build_closure_call`'s partial-application branch (LinIR path).

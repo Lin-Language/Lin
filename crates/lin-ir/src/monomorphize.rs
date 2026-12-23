@@ -4235,8 +4235,49 @@ fn find_callback_devirt(
         if !same(lr, &pr) || lp.len() > pp.len() || lp.iter().zip(pp.iter()).any(|(a, b)| !same(a, b)) {
             return None;
         }
+        // A call that copies a wider record for the callback must stay a call through the value,
+        // which marks the copy.
+        if copies_record_for_callback(body, p.slot, lp, subs) {
+            return None;
+        }
         Some(CallbackDevirt { param_index: i, l_slot: *slot, l_arity: lp.len() })
     })
+}
+
+fn strip_coerce(mut e: &TypedExpr) -> &TypedExpr {
+    while let TypedExpr::Coerce { expr, .. } = e {
+        e = expr;
+    }
+    e
+}
+
+/// Whether `body` gives the callback in `slot`, which takes `takes`, a record it must copy: by calling
+/// it, or by passing it on as a function of wider records.
+fn copies_record_for_callback(body: &TypedExpr, slot: usize, takes: &[Type], subs: &HashMap<u32, Type>) -> bool {
+    let copies = |give: &Type, take: &Type| matches!(take, Type::Object { .. }) && crate::anon_safety::conversion_copies(&subst_type(give, subs), take);
+    if let TypedExpr::Call { func, args, .. } = body {
+        let is_cb = |e: &TypedExpr| matches!(strip_coerce(e), TypedExpr::LocalGet { slot: s, .. } if *s == slot);
+        if is_cb(func) && args.iter().zip(takes).any(|(a, take)| copies(&strip_coerce(a).ty(), take)) {
+            return true;
+        }
+        // Passed on beside the records it will be given: a list, a map or a record of them.
+        if args.iter().any(is_cb) {
+            let widened = args.iter().any(|a| {
+                let given = match strip_coerce(a).ty() {
+                    Type::Array(e) | Type::Map { value: e, .. } => *e,
+                    Type::FixedArray(es) => return es.iter().any(|e| takes.iter().any(|t| copies(e, t))),
+                    other => other,
+                };
+                takes.iter().any(|t| copies(&given, t))
+            });
+            if widened {
+                return true;
+            }
+        }
+    }
+    let mut found = false;
+    for_each_child(body, &mut |c| found = found || copies_record_for_callback(c, slot, takes, subs));
+    found
 }
 
 /// True when the callback parameter `slot` is plausibly invoked many times: called from inside a

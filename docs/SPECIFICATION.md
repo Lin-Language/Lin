@@ -918,7 +918,7 @@ are different objects, so no parameter typed with the sum shares the variant: ta
 function writes, or build the sum first and read the result from it.) A fresh argument, a value of exactly the parameter's type, a
 callee that only reads, an inline record parameter (which shares the caller's record) and an explicit copy
 (`val copy: Named = user`) are accepted. A call through a function value whose function is not known
-(`g: (Named) => Null`) is accepted with a wider record, as the type says. An `AnyVal` narrowed to `Named` may be
+(`g: (Named) => Null`) is accepted with a wider record, as the type says, and a write to the copy faults. An `AnyVal` narrowed to `Named` may be
 exactly a `Named` at run time, where nothing is copied, so a write that may go to a copy is a warning there.
 
 **Anonymous and un-annotated records are packed too (ADR-025).** The inferred type of a
@@ -1032,10 +1032,11 @@ cannot be known that early (an unannotated module value, a field or element read
 return), and for a declared return of a named record type (`(): Base => g`), the result is a converted copy, and a write to
 it is a compile error that names the function's return as the cause.
 
-A call through a function value whose type is not known to the compiler cannot be checked for this: with
-`g: (Named) => Null` bound to a function that writes its parameter, `g(user)` hands `g` a copy of `user`, and the
-write is not reported. Declare the parameter of such a function value with an inline record type, or pass a record of
-exactly the declared type.
+A call through a function value whose function the compiler cannot trace (one read from a record or a list,
+or a callback parameter) cannot be checked when the program is compiled. A wider record given to it is copied,
+and the copy is read-only: with `g: (Named) => Null` bound to a function that writes its parameter, `g(user)`
+faults at the write. A function that only reads is unaffected. A partial application, a name bound to a function
+and the function a call always returns are traced, and a lost write through them is a compile-time error.
 
 ```
 val g: (Named) => Null = readFromSomewhere()

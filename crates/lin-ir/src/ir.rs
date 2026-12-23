@@ -288,6 +288,10 @@ pub enum Intrinsic {
         boxed: bool,
         target: Box<Type>,
     },
+    /// With `[copy, source]`: mark the record `copy`, converted to `target` from `source` for a call
+    /// through a function value, so that a write to it faults. With no arguments: only that the
+    /// program converts to `target` this way, which a function value's wrapper does.
+    MarkCallCopy { target: Box<Type> },
     /// Fault unless the `AnyVal` argument has the shape of `target`. Changes nothing.
     CheckShape {
         target: Box<Type>,
@@ -1112,6 +1116,14 @@ pub struct CopiedRecords {
     any: bool,
     /// A target holds a list of numbers or booleans, which a view may copy too.
     flat_lists: bool,
+    /// The records a call through a function value may copy.
+    call_copies: std::collections::HashSet<Vec<String>>,
+}
+
+fn sorted_names<'a>(fields: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut names: Vec<String> = fields.cloned().collect();
+    names.sort_unstable();
+    names
 }
 
 impl CopiedRecords {
@@ -1119,6 +1131,10 @@ impl CopiedRecords {
         let mut found = CopiedRecords::default();
         for (target, named) in view_targets(modules) {
             found.add_target(target, named);
+        }
+        for i in modules.iter().flat_map(|m| &m.functions).flat_map(|f| &f.blocks).flat_map(|b| &b.instructions) {
+            let Instruction::CallIntrinsic { intrinsic: Intrinsic::MarkCallCopy { target }, .. } = i else { continue };
+            found.add_call_copy(target);
         }
         found
     }
@@ -1130,6 +1146,19 @@ impl CopiedRecords {
 
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty() && !self.any && !self.flat_lists
+    }
+
+    /// Record that a function value converts wider records to `target` by copying.
+    pub fn add_call_copy(&mut self, target: &Type) {
+        self.add_target(target, &[]);
+        if let Some(Type::Object { fields, .. }) = crate::anon_safety::param_record(target) {
+            self.call_copies.insert(sorted_names(fields.keys()));
+        }
+    }
+
+    /// Whether a function value's wrapper must mark the copy it converts to a record of these fields.
+    pub fn marks_call_copies<'a>(&self, fields: impl Iterator<Item = &'a String>) -> bool {
+        !self.call_copies.is_empty() && self.call_copies.contains(&sorted_names(fields))
     }
 
     pub fn may_copy_flat_lists(&self) -> bool {

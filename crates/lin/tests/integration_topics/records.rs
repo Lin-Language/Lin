@@ -9082,7 +9082,8 @@ fn inline_param_forms_that_copy_stay_memory_safe() {
         "val app = (h: ({ \"v\": Int32 | String }) => Null, x: Strict): Null => h(x)\napp(f, s)",
     ] {
         let body = format!("{STRICT}\n{call}\nprint(\"${{length(s[\"v\"])}}\")\n");
-        assert_eq!(run(&prog(&body)), vec!["5"], "{call}");
+        let err = run_expecting_fault(&prog(&body));
+        assert!(err.contains("this record is a copy holding only `v`"), "{call}\n{err}");
     }
 }
 

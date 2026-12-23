@@ -256,6 +256,7 @@ struct Pass<'a> {
     fn_cache: RefCell<HashMap<usize, Rc<TypedExpr>>>,
     /// The dynamic arguments that must be checked against the element type they are stored as.
     checks: RefCell<Vec<RuntimeCheck>>,
+    call_copies: RefCell<Vec<Type>>,
 }
 
 impl<'a> Pass<'a> {
@@ -817,6 +818,10 @@ impl<'a> Pass<'a> {
                 continue;
             };
             self.copy_visiting.borrow_mut().clear();
+            if matches!(self.resolve(key, inner), Res::Unknown) && crate::anon_safety::param_record(&declared).is_some() {
+                self.call_copies.borrow_mut().push(declared);
+                continue;
+            }
             let Some(wr) = self.copy_use(key, inner, j, &declared, &from).and_then(|u| u.write) else { continue };
             let (w, h) = (from, &declared);
             let name = self.callee_name(key, inner);
@@ -1686,7 +1691,7 @@ pub(crate) struct NestedCheck<'a> {
 impl<'a> NestedCheck<'a> {
     pub(crate) fn new(main: &'a TypedModule, imports: &'a HashMap<String, TypedModule>) -> Self {
         set_decls(std::iter::once(main).chain(imports.values()));
-        NestedCheck { pass: Pass { main, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()) } }
+        NestedCheck { pass: Pass { main, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), call_copies: RefCell::new(Vec::new()), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()) } }
     }
 
     /// Whether the function `func` names, in the module `origin`, takes the caller's own record at `idx`.
@@ -1728,13 +1733,20 @@ impl<'a> NestedCheck<'a> {
 /// Diagnostics for every call in `module` that passes a non-fresh array or map as a looser view of
 /// itself to a function that might write through it. `imports` holds the modules `module` imports,
 /// by import path.
-pub fn check_module(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> (Vec<Diagnostic>, Vec<RuntimeCheck>) {
+pub fn check_module(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> Findings {
     set_decls(std::iter::once(module).chain(imports.values()));
-    let pass = Pass { main: module, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()) };
+    let pass = Pass { main: module, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()), call_copies: RefCell::new(Vec::new()) };
     let mut out = Vec::new();
     pass.check_module(MAIN, &mut out);
     pass.check_narrowed_copies(MAIN, &mut out);
-    (out, pass.checks.into_inner())
+    Findings { diagnostics: out, checks: pass.checks.into_inner(), call_copies: pass.call_copies.into_inner() }
+}
+
+pub struct Findings {
+    pub diagnostics: Vec<Diagnostic>,
+    pub checks: Vec<RuntimeCheck>,
+    /// The record types that a function value the compiler cannot trace converts wider records to.
+    pub call_copies: Vec<Type>,
 }
 
 /// A dynamic argument that a call stores into a container of `to`.

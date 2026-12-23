@@ -84,7 +84,10 @@ pub(crate) unsafe fn record_layout(size: usize) -> Layout {
 pub const READ_ONLY_BIT: u32 = 1 << 31;
 /// Set in the header's size word of parsed data whose reads as a union value are read-only copies.
 pub const UNION_COPIES_BIT: u32 = 1 << 30;
-pub const HEADER_FLAGS: u32 = READ_ONLY_BIT | UNION_COPIES_BIT;
+/// Set with `READ_ONLY_BIT` on a copy made for a call through a function value, whose fault names the
+/// fields lost (`view.rs`).
+pub const CALL_COPY_BIT: u32 = 1 << 29;
+pub const HEADER_FLAGS: u32 = READ_ONLY_BIT | UNION_COPIES_BIT | CALL_COPY_BIT;
 
 #[inline]
 pub(crate) unsafe fn header_flags(ptr: *const u8) -> u32 {
@@ -1820,6 +1823,28 @@ pub(crate) fn index_named_rows(b: &mut Vec<u8>) {
     }
 }
 
+/// The record's field names, as a fault message lists them.
+pub(crate) unsafe fn record_field_names(record: *const u8) -> String {
+    let named_desc = *((record.add(16)) as *const *const u8);
+    if named_desc.is_null() {
+        return String::new();
+    }
+    let count = (named_desc as *const u32).read_unaligned() as usize;
+    let mut cur = 8usize;
+    let mut names = String::new();
+    for _ in 0..count {
+        let (_, _, _, name, next) = read_named_field(named_desc, cur);
+        if !names.is_empty() {
+            names.push_str(", ");
+        }
+        names.push('`');
+        names.push_str(name);
+        names.push('`');
+        cur = next;
+    }
+    names
+}
+
 /// The `(offset, nkind, nested)` row of the field named `key` in a NamedDesc.
 #[inline(always)]
 pub(crate) unsafe fn record_find_field(named_desc: *const u8, key: &[u8]) -> Option<(u32, u32, *const u8)> {
@@ -2063,7 +2088,7 @@ pub(crate) unsafe fn seal_stored_into_global_record(rec: *const u8, val: *const 
 pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_bytes: &[u8], val: *const u8) {
     immut_check_desc(named_desc);
     if *((sealed as *const u32).add(1)) & READ_ONLY_BIT != 0 {
-        crate::view::fault_read_only_record();
+        crate::view::fault_read_only_record_at(sealed);
     }
     if *(sealed as *const u32) == crate::string::IMMORTAL_RC {
         crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");

@@ -1725,6 +1725,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
 
         TypedExpr::Coerce { expr, from, to, .. } => {
+            super::call::note_widened_params(from, to, builder);
             // CONSTRUCTION fast path (sealed-records Stage 1): a Coerce of an object LITERAL into a
             // sealed scalar record `{ … }: T` constructs the packed struct DIRECTLY (each scalar
             // field stored by offset), instead of building a boxed LinObject and then projecting

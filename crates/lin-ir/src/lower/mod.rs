@@ -1560,6 +1560,15 @@ impl FuncBuilder {
         false
     }
 
+    /// The value `dst` was converted from, where a conversion made it in the current block.
+    fn coerce_source(&self, dst: Temp) -> Option<Temp> {
+        let block = self.blocks.iter().find(|b| b.id == self.current_block)?;
+        block.instructions.iter().rev().find_map(|i| match i {
+            Instruction::Coerce { dst: d, src, .. } if *d == dst => Some(*src),
+            _ => None,
+        })
+    }
+
     fn emit(&mut self, mut instr: Instruction) {
         // The lowerer emits no reference counting (PERFORMANCE.md § Ownership insertion, stage 9 item 8): `rc_insert` derives all of it.
         debug_assert!(

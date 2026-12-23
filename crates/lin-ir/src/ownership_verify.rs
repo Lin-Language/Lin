@@ -91,6 +91,8 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // container (not a fresh +1 — this is exactly why `rc_insert` clones it before it escapes).
         // Both operands are read-only. CONFIDENT.
         ObjectGet => IntrinsicConv::new(vec![Borrow, Borrow], Borrow),
+        // lin_record_mark_call_copy(copy, source): sets a flag on the copy and reads the source.
+        MarkCallCopy { .. } => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // lin_sumnode_box_retained(node): retains the node, returns a fresh box.
         BoxSum | MapRecordCopy { .. } => IntrinsicConv::new(vec![Borrow], Own),
         // lin_sealed_return(record): copies a stack record or retains the record.
