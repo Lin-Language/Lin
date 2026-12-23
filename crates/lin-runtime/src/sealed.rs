@@ -1963,7 +1963,7 @@ pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_
         // A sum-typed field is projected by a per-type generated function the runtime cannot reach.
         let mut m = String::from("Runtime error: the sum-typed record field `");
         m.push_str(&String::from_utf8_lossy(key_bytes));
-        m.push_str("` cannot be written through a runtime key; assign it with a literal key");
+        m.push_str("` cannot be written through a runtime key or an `AnyVal` value; assign it through the record's own type");
         crate::fault::runtime_fault(&m);
     }
     let null = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };

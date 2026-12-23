@@ -3225,3 +3225,60 @@ print(m)
 "##;
     assert_eq!(run(src), vec!["{\"1\": 11, \"2\": 31, \"9\": 3, \"-1\": 4}"]);
 }
+
+/// A destructuring `entries` callback reads scalar and string keys and values straight from the map,
+/// including while the callback adds to and overwrites the map it is walking.
+#[test]
+fn test_entries_unboxed_reads_over_a_changing_map() {
+    let out = run(r#"import { print } from "std/io"
+import { range, for, reduce } from "std/iter"
+import { entries } from "std/object"
+var total = 0
+var text = ""
+range(0, 50).for(round =>
+  val m: { Int32: Int32 } = {}
+  m[-5] = round
+  m[1000000] = 2
+  m.entries(([k, v]) =>
+    m[k + 1] = v
+    total = total + k + v)
+  val u: { UInt64: UInt64 } = {}
+  u[18446744073709551615u64] = 18446744073709551614u64
+  u.entries(([k, v]) => text = "${k} ${v}")
+  val s: { String: String } = { "a": "x${round}", "b": "y${round}" }
+  s.entries(([k, v]) =>
+    s["c"] = "z${round}"
+    s[k] = "new${round}"
+    text = "${text} ${k}=${v}")
+  val f: { String: Float64 } = { "p": 1.5 }
+  f["q"] = 2
+  f.entries(([k, v]) => text = "${text} ${k}:${v}")
+  val d: { Int32: String } = {}
+  range(0, 20).for(i => d[i] = "v${i}")
+  d.entries(([k, v]) => if k == 19 then text = "${text} ${v}"))
+print(total)
+print(text)
+"#);
+    assert_eq!(
+        out,
+        vec!["50001075", "18446744073709551615 18446744073709551614 a=x49 b=y49 p:1.5 q:2.0 v19"]
+    );
+}
+
+#[test]
+fn test_entries_unboxed_reads_do_not_leak() {
+    let prog = |n: u32| format!(
+        r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+import {{ entries }} from "std/object"
+var seen = 0
+range(0, {n}).for(i =>
+  val s: {{ String: String }} = {{ "a": "x${{i}}" }}
+  s.entries(([k, v]) =>
+    s["b"] = "y${{i}}"
+    if "${{k}}${{v}}" != "" then seen = seen + 1))
+print(seen > 0)
+"#
+    );
+    assert_no_per_call_leak(prog, "entries_unboxed");
+}

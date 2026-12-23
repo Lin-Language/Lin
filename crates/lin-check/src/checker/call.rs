@@ -607,6 +607,117 @@ impl Checker {
         }
     }
 
+    /// Whether `part` is assignable to `whole` and not the other way.
+    fn is_part_of(&self, part: &Type, whole: &Type) -> bool {
+        self.arg_compatible(part, whole) && !self.arg_compatible(whole, part)
+    }
+
+    /// A callback parameter annotated with a part of what the expected result seeded its type
+    /// parameter with could not be called with the seed, so the annotation fixes the parameter.
+    fn bind_from_annotations(
+        &mut self,
+        params: &[Type],
+        args: &[Expr],
+        seeded: &mut std::collections::HashSet<u32>,
+        subs: &mut std::collections::HashMap<u32, Type>,
+    ) {
+        for (param, arg) in params.iter().zip(args) {
+            let (Type::Function { params: declared, .. }, Expr::Function { params: written, .. }) = (param, arg) else {
+                continue;
+            };
+            for (declared, written) in declared.iter().zip(written) {
+                let (Type::TypeVar(id), Some(annotation)) = (declared, &written.type_ann) else { continue };
+                if !seeded.contains(id) {
+                    continue;
+                }
+                let Ok(annotated) = crate::resolve::resolve_type(annotation, &self.env) else { continue };
+                if self.is_part_of(&annotated, &subs[id]) {
+                    seeded.remove(id);
+                    subs.insert(*id, annotated);
+                }
+            }
+        }
+    }
+
+    /// Type the function argument `args[i]` against its parameter under `subs`.
+    fn type_callback_arg(
+        &mut self,
+        i: usize,
+        args: &[Expr],
+        params: &[Type],
+        subs: &std::collections::HashMap<u32, Type>,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let arg = &args[i];
+        let expected = apply_type_subs(&params[i], &subs);
+        Ok(if matches!(expected, Type::Function { .. }) {
+            // When every PARAMETER of the callback's signature has been PINNED
+            // by an earlier (type-pinning) argument, the param hints are concrete
+            // (e.g. `(Int32,Int32)=>R` for `sort(xs, cmp)` once `T=Int32` from
+            // `xs`). The back-inferred param hints are then trustworthy, so a
+            // body type error (`a["x"]` on an `Int32` param) is GENUINE and must
+            // propagate — not be swallowed by a hint-free `infer_expr` retry (the
+            // inference hole this closes). The return is ignored on purpose (an
+            // unresolved `U` is solved FROM the body). When a param is still an
+            // unresolved generic, fall back to plain inference so it stays free
+            // for the call site to solve.
+            if expected_fn_params_fully_pinned(&expected) {
+                // Issue #36: only a BARE lambda consumes this (see
+                // `callback_apply_index_check`), so set it only then and always
+                // clear it after the check.
+                if let (Expr::Function { .. }, Type::Function { params: dp, .. }) = (arg, &params[i]) {
+                    let flags: Vec<bool> = dp
+                        .iter()
+                        .map(|t| match t {
+                            // A slot declared as a bare type variable bound ONLY by
+                            // suffixless integer literals / empty `[]` (whose Int32
+                            // default is merely a default) is not an index slot: the
+                            // annotation wins. Skip the index check for it.
+                            Type::TypeVar(id) if *id != u32::MAX => {
+                                let probe: std::collections::HashMap<u32, Type> =
+                                    [(*id, Type::Int8)].into_iter().collect();
+                                let literal_only = args.iter().enumerate().all(|(j, a)| {
+                                    j == i
+                                        || params.get(j).map_or(true, |pj| {
+                                            apply_type_subs(pj, &probe) == *pj
+                                        })
+                                        || matches!(a, Expr::IntLit(_, None, _))
+                                        || matches!(a, Expr::Array(es, _, _) if es.is_empty())
+                                });
+                                !literal_only
+                            }
+                            _ => true,
+                        })
+                        .collect();
+                    self.callback_declared_concrete = Some(flags);
+                }
+                let r = self.check_expr(arg, &expected);
+                self.callback_declared_concrete = None;
+                r?
+            } else {
+                // SPECULATIVE check: if checking the callback against the
+                // (possibly-incomplete) hint fails, we DISCARD it and re-infer
+                // hint-free. A failed `infer_function`/`_with_hints` can `?`-out
+                // BETWEEN its push of `function_scope_depths`/`capture_stack`
+                // (+ env scope) and the matching pops, leaking an unbalanced
+                // frame that subsequent functions then pop — mis-attributing the
+                // discarded attempt's captures to an UNRELATED enclosing function
+                // (it would gain a phantom closure env, breaking its call ABI).
+                // Snapshot the transient stack/scope lengths and truncate them
+                // back on the discarded path so the retry starts clean.
+                let snap = self.checker_state_snapshot();
+                match self.check_expr(arg, &expected) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        self.restore_checker_state(snap);
+                        self.infer_callback_unhinted(arg, &expected)?
+                    }
+                }
+            }
+        } else {
+            self.infer_expr(arg)?
+        })
+    }
+
     /// Seed `subs` with type-parameter bindings obtained by unifying a call's EXPECTED RESULT type
     /// against the function's DECLARED return type (ADR-017). This is the expected-result-driven
     /// half of generic inference: it pre-binds the type parameters a return-position-only generic
@@ -638,21 +749,28 @@ impl Checker {
         if matches!(expected, Type::TypeVar(_)) {
             return seeded_ids;
         }
-        // SOUNDNESS GUARD: never back-propagate through a UNION declared return (`T | D`, the
-        // `at<T,D>(…): T | D` / `find(…): T | Null` shape). `collect_type_subs`'s Union arm matches
-        // EVERY member against the whole expected actual, so `Int32` expected vs `T | D` would bind
-        // BOTH `T = Int32` AND `D = Int32` — collapsing `at(9)`'s sound `Int32 | Null` to bare
-        // `Int32` (ADR-017 must NOT change which params a union return leaves free). A union return
-        // is inherently ambiguous to invert (which member did the expected come from?), so we leave
-        // it entirely to the argument-driven path. Containers (`Array`/`Map`/tuple/record) and a
-        // single concrete return invert unambiguously and are seeded.
-        if matches!(declared_ret, Type::Union(_)) {
-            return seeded_ids;
-        }
         // Resolve any `Named` alias in the expected type so its structure (e.g. `M = { String:
         // UInt32 }` → `Map`) unifies positionally against the declared return — `collect_type_subs`
         // matches structurally and has no alias-resolution step of its own.
-        let expected = self.expand_named_aliases(expected);
+        let mut expected = self.expand_named_aliases(expected);
+        let mut declared_ret = declared_ret;
+        // A union return `T | U1 | U2` is matched member-wise: the expected members that the
+        // fixed `U`s already cover say nothing about `T`, which gets the rest. With two generic
+        // members there is no telling which one an expected member came from.
+        if let Type::Union(members) = declared_ret {
+            let Type::Union(expected_members) = &expected else { return seeded_ids };
+            let (generic, fixed): (Vec<&Type>, Vec<&Type>) =
+                members.iter().partition(|m| super::expr::type_mentions_generic_tv(m));
+            let [only] = generic[..] else { return seeded_ids };
+            let fixed = Type::flatten_union(fixed.into_iter().cloned().collect());
+            let rest: Vec<Type> =
+                expected_members.iter().filter(|m| !self.arg_compatible(m, &fixed)).cloned().collect();
+            if rest.is_empty() {
+                return seeded_ids;
+            }
+            expected = Type::flatten_union(rest);
+            declared_ret = only;
+        }
         let mut seeded = std::collections::HashMap::new();
         super::helpers::collect_type_subs(declared_ret, &expected, &mut seeded);
         for (id, ty) in seeded {
@@ -1007,7 +1125,12 @@ impl Checker {
                 // type and a nested-tuple literal forms a tuple. Conservative: only generic
                 // (non-sentinel) type-param TypeVars are seeded, and the argument-driven pass may
                 // still refine/override entries — when nothing seeds, behaviour is unchanged.
-                self.seed_subs_from_expected_result(expected_result.as_ref(), ret, &mut subs);
+                let mut seeded = self.seed_subs_from_expected_result(expected_result.as_ref(), ret, &mut subs);
+                self.bind_from_annotations(params, args, &mut seeded, &mut subs);
+                let seeds: std::collections::HashMap<u32, Type> =
+                    seeded.iter().map(|id| (*id, subs[id].clone())).collect();
+                // Seeded type parameters for which an argument is a part of the seed.
+                let mut narrower: std::collections::HashMap<u32, Type> = std::collections::HashMap::new();
                 let mut partially_typed: Vec<Option<TypedExpr>> = vec![None; args.len()];
                 for (i, (arg, orig_param_ty)) in args.iter().zip(params.iter()).enumerate() {
                     if !matches!(arg, Expr::Function { .. }) {
@@ -1330,6 +1453,12 @@ impl Checker {
                             && !defer_empty_array_sub
                             && !defer_empty_object_map_sub
                             && super::expr::type_mentions_generic_tv(orig_param_ty);
+                        if let Type::TypeVar(id) = orig_param_ty {
+                            let seed = seeds.get(id).filter(|seed| subs.get(id) == Some(*seed));
+                            if !defer_literal_sub && seed.is_some_and(|seed| self.is_part_of(&typed.ty(), seed)) {
+                                narrower.entry(*id).or_insert_with(|| typed.ty());
+                            }
+                        }
                         if !defer_literal_sub && !defer_empty_array_sub && !defer_empty_object_map_sub && !defer_empty_generic_sub {
                             // First arg establishes the canonical TypeVar binding; later args must not
                             // clobber it with an assignable (narrower) candidate (`push(out, item)`
@@ -1432,76 +1561,37 @@ impl Checker {
                 for (i, arg) in args.iter().enumerate() {
                     let typed = match partially_typed[i].take() {
                         Some(t) => t,
+                        None if narrower.is_empty() || self.seed_hint_only => {
+                            self.type_callback_arg(i, args, params, &subs)?
+                        }
+                        // The expected result is only a hint: where a callback cannot be typed
+                        // with it, the argument that fixes the type parameter wins.
                         None => {
-                            // Lambda/function arg: check against the concrete expected type.
-                            // Re-apply subs each iteration so earlier lambdas inform later ones.
-                            let expected = apply_type_subs(&params[i], &subs);
-                            if matches!(expected, Type::Function { .. }) {
-                                // When every PARAMETER of the callback's signature has been PINNED
-                                // by an earlier (type-pinning) argument, the param hints are concrete
-                                // (e.g. `(Int32,Int32)=>R` for `sort(xs, cmp)` once `T=Int32` from
-                                // `xs`). The back-inferred param hints are then trustworthy, so a
-                                // body type error (`a["x"]` on an `Int32` param) is GENUINE and must
-                                // propagate — not be swallowed by a hint-free `infer_expr` retry (the
-                                // inference hole this closes). The return is ignored on purpose (an
-                                // unresolved `U` is solved FROM the body). When a param is still an
-                                // unresolved generic, fall back to plain inference so it stays free
-                                // for the call site to solve.
-                                if expected_fn_params_fully_pinned(&expected) {
-                                    // Issue #36: only a BARE lambda consumes this (see
-                                    // `callback_apply_index_check`), so set it only then and always
-                                    // clear it after the check.
-                                    if let (Expr::Function { .. }, Type::Function { params: dp, .. }) = (arg, &params[i]) {
-                                        let flags: Vec<bool> = dp
-                                            .iter()
-                                            .map(|t| match t {
-                                                // A slot declared as a bare type variable bound ONLY by
-                                                // suffixless integer literals / empty `[]` (whose Int32
-                                                // default is merely a default) is not an index slot: the
-                                                // annotation wins. Skip the index check for it.
-                                                Type::TypeVar(id) if *id != u32::MAX => {
-                                                    let probe: std::collections::HashMap<u32, Type> =
-                                                        [(*id, Type::Int8)].into_iter().collect();
-                                                    let literal_only = args.iter().enumerate().all(|(j, a)| {
-                                                        j == i
-                                                            || params.get(j).map_or(true, |pj| {
-                                                                apply_type_subs(pj, &probe) == *pj
-                                                            })
-                                                            || matches!(a, Expr::IntLit(_, None, _))
-                                                            || matches!(a, Expr::Array(es, _, _) if es.is_empty())
-                                                    });
-                                                    !literal_only
-                                                }
-                                                _ => true,
-                                            })
-                                            .collect();
-                                        self.callback_declared_concrete = Some(flags);
-                                    }
-                                    let r = self.check_expr(arg, &expected);
-                                    self.callback_declared_concrete = None;
-                                    r?
-                                } else {
-                                    // SPECULATIVE check: if checking the callback against the
-                                    // (possibly-incomplete) hint fails, we DISCARD it and re-infer
-                                    // hint-free. A failed `infer_function`/`_with_hints` can `?`-out
-                                    // BETWEEN its push of `function_scope_depths`/`capture_stack`
-                                    // (+ env scope) and the matching pops, leaking an unbalanced
-                                    // frame that subsequent functions then pop — mis-attributing the
-                                    // discarded attempt's captures to an UNRELATED enclosing function
-                                    // (it would gain a phantom closure env, breaking its call ABI).
-                                    // Snapshot the transient stack/scope lengths and truncate them
-                                    // back on the discarded path so the retry starts clean.
+                            let snap = self.checker_state_snapshot();
+                            // Calls inside this attempt do not try twice themselves, or nested
+                            // failures would double the work at every level.
+                            self.seed_hint_only = true;
+                            let seeded_attempt = self.type_callback_arg(i, args, params, &subs);
+                            self.seed_hint_only = false;
+                            match seeded_attempt {
+                                Ok(typed) => typed,
+                                Err(error) => {
+                                    self.restore_checker_state(snap);
+                                    let mut fixed = subs.clone();
+                                    fixed.extend(narrower.clone());
                                     let snap = self.checker_state_snapshot();
-                                    match self.check_expr(arg, &expected) {
-                                        Ok(t) => t,
+                                    match self.type_callback_arg(i, args, params, &fixed) {
+                                        Ok(typed) => {
+                                            subs = fixed;
+                                            narrower.clear();
+                                            typed
+                                        }
                                         Err(_) => {
                                             self.restore_checker_state(snap);
-                                            self.infer_callback_unhinted(arg, &expected)?
+                                            return Err(error);
                                         }
                                     }
                                 }
-                            } else {
-                                self.infer_expr(arg)?
                             }
                         }
                     };
