@@ -4405,3 +4405,58 @@ print(s)
     want.extend(["null", "null"]);
     assert_eq!(run(src), want);
 }
+
+/// The refusal of `val c: <ty> = v`, `v` being an `AnyVal`.
+fn anyval_refusal(ty: &str) -> String {
+    let msg = run_expect_err(&format!(
+        r#"type C = {{ "a": Int32 }}
+type A = {{ "k": "a", "n": Int32 }}
+type E = {{ "t": String, "value": Int32 }}
+type G = {{ "t": String, "error": String }}
+type N = {{ String: C }}
+type F = {{ "a": Int32, "f": (Int32) => Int32 }}
+val v: AnyVal = 1
+val c: {ty} = v
+"#
+    ));
+    assert!(msg.contains("AnyVal"), "{ty}: {msg}");
+    msg
+}
+
+#[test]
+fn test_anyval_is_refused_for_a_record_or_null() {
+    let msg = anyval_refusal("C | Null");
+    assert!(msg.contains("type T = C | Null") && msg.contains("`T.fromJson(v)`"), "{msg}");
+}
+
+#[test]
+fn test_anyval_is_refused_for_a_single_tagged_record_or_null() {
+    let msg = anyval_refusal("A | Null");
+    assert!(msg.contains("type T = A | Null") && msg.contains("`T.fromJson(v)`"), "{msg}");
+}
+
+#[test]
+fn test_anyval_is_refused_for_a_record_or_error() {
+    let msg = anyval_refusal("C | Error");
+    assert!(msg.contains("`C.fromJson(v)`"), "{msg}");
+}
+
+#[test]
+fn test_anyval_is_refused_for_records_without_a_literal_tag() {
+    let msg = anyval_refusal("E | G");
+    assert!(msg.contains("type T = E | G") && msg.contains("`T.fromJson(v)`"), "{msg}");
+}
+
+#[test]
+fn test_anyval_is_refused_for_a_map_of_records_or_null() {
+    let msg = anyval_refusal("N | Null");
+    assert!(msg.contains("type T = N | Null") && msg.contains("`T.fromJson(v)`"), "{msg}");
+}
+
+#[test]
+fn test_anyval_refusal_of_a_record_holding_a_function_offers_no_decode() {
+    for ty in ["F", "F | Null"] {
+        let msg = anyval_refusal(ty);
+        assert!(!msg.contains("fromJson"), "{ty}: {msg}");
+    }
+}
