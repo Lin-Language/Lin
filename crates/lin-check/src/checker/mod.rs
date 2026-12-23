@@ -379,24 +379,28 @@ impl Checker {
     /// ids; running past it would alias the next module's range, so it is a hard error.
     /// the hidden type-parameter names for parameters annotated with an inline record.
     /// `declared` lists the parameters, by function start and index, that keep their declared type.
-    pub(crate) fn record_param_names(&mut self, params: &[lin_parse::ast::Param], declared: &std::collections::HashSet<(u32, usize)>, fn_start: u32) -> Vec<(usize, String)> {
-        fn mentions_name(t: &lin_parse::ast::TypeExpr) -> bool {
+    pub(crate) fn record_param_names(&mut self, type_params: &[String], params: &[lin_parse::ast::Param], declared: &std::collections::HashSet<(u32, usize)>, fn_start: u32) -> Vec<(usize, String)> {
+        // Whether the annotation names a type parameter: a short upper-case name that no `type` declares.
+        fn mentions_name(t: &lin_parse::ast::TypeExpr, is_param: &dyn Fn(&str) -> bool) -> bool {
             use lin_parse::ast::TypeExpr as T;
+            let go = |t: &T| mentions_name(t, is_param);
             match t {
-                T::Named(n, _) => n.len() <= 2 && n.chars().next().is_some_and(|c| c.is_ascii_uppercase()),
-                T::Generic(_, a, _) => a.iter().any(mentions_name),
-                T::Array(i, _) => mentions_name(i),
-                T::FixedArray(v, _) | T::Union(v, _) | T::Intersection(v, _) | T::TaggedUnion(v, _) => v.iter().any(mentions_name),
-                T::Function(p, r, _) => p.iter().any(mentions_name) || mentions_name(r),
-                T::Object(f, _) => f.iter().any(|(_, t)| mentions_name(t)),
-                T::IndexSig(k, v, _) => mentions_name(k) || mentions_name(v),
+                T::Named(n, _) => n.len() <= 2 && n.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && is_param(n),
+                T::Generic(_, a, _) => a.iter().any(go),
+                T::Array(i, _) => go(i),
+                T::FixedArray(v, _) | T::Union(v, _) | T::Intersection(v, _) | T::TaggedUnion(v, _) => v.iter().any(go),
+                T::Function(p, r, _) => p.iter().any(go) || go(r),
+                T::Object(f, _) => f.iter().any(|(_, t)| go(t)),
+                T::IndexSig(k, v, _) => go(k) || go(v),
                 _ => false,
             }
         }
         let mut out = Vec::new();
         for (i, p) in params.iter().enumerate() {
             let Some(ann) = p.type_ann.as_ref() else { continue };
-            if mentions_name(ann) || declared.contains(&(fn_start, i)) {
+            let env = &self.env;
+            let is_param = |n: &str| type_params.iter().any(|t| t == n) || env.lookup_type(n).is_none_or(|d| matches!(d.body, Type::TypeVar(_)));
+            if mentions_name(ann, &is_param) || declared.contains(&(fn_start, i)) {
                 continue;
             }
             let mut leaf = ann;
@@ -689,6 +693,7 @@ impl Checker {
             if i == n_type_decls {
                 self.register_module_sum_aliases(module);
                 aliases_registered = true;
+                self.expand_record_bounds();
             }
             if let Err(diag) = self.check_stmt_into(stmt, &mut stmts) {
                 self.diagnostics.push(diag);
@@ -1510,7 +1515,7 @@ impl Checker {
                         _ => None,
                     };
                     if let Some((name, name_span)) = name_and_span {
-                        let rec_tps = self.record_param_names(params, &plan.declared, fn_span.start);
+                        let rec_tps = self.record_param_names(type_params, params, &plan.declared, fn_span.start);
                         let type_params_ext: Vec<String> = type_params.iter().cloned().chain(rec_tps.iter().map(|(_, n)| n.clone())).collect();
                         let type_params = &type_params_ext;
                         let (env_for_resolve, param_assign) = if type_params.is_empty() {
@@ -1631,6 +1636,21 @@ impl Checker {
 
     /// Forward-declare top-level `val name = (...) => ...` functions so that
     /// they can call each other (mutual recursion, ADR-024 equivalent).
+    /// The hidden record parameters of module functions are declared before any `type` is resolved, so
+    /// a field naming one still holds its placeholder.
+    fn expand_record_bounds(&mut self) {
+        for i in 0..self.own_record_bounds.len() {
+            let (id, mut fields) = self.own_record_bounds[i].clone();
+            for ty in fields.values_mut() {
+                if let Ok(expanded) = crate::resolve::expand_named_body(ty, &self.env, &mut Default::default()) {
+                    *ty = expanded;
+                }
+            }
+            crate::compat::set_record_bound(id, fields.clone());
+            self.own_record_bounds[i].1 = fields;
+        }
+    }
+
     fn forward_declare_functions(&mut self, module: &Module) {
         self.forward_declare_functions_in(&module.statements);
     }

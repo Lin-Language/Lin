@@ -10176,3 +10176,243 @@ read(body)
         assert!(many.1 < few.1 + 200 * 25, "reading a narrowed list copied it: {few:?} {many:?}");
     }
 }
+
+// A record read out of an inline or generic record parameter is the stored record (issue #1108).
+// Runs `src` with `$T` as a one-letter type name, which reads like a type parameter, and as a longer one.
+fn check_shared(src: &str, want: &[&str]) {
+    for name in ["R", "Rec"] {
+        let src = src.replace("$T", name);
+        assert_eq!(run(&src), want, "{name}");
+        assert_eq!(run_rc_exact(&src), want, "{name}");
+        if let Some(out) = run_asan_case(&src, true, true) {
+            assert_eq!(out, want, "{name}");
+        }
+    }
+}
+
+// A record field of an inline or generic record parameter is the caller's record, however it is read,
+// whatever the length of the declared type's name (#1108).
+#[test]
+fn test_nested_record_read_from_an_inline_or_generic_record_parameter_is_shared() {
+    check_shared(
+        r##"import { print } from "std/io"
+type $T = { "n": Int32, "s": String }
+type H = { "p": $T }
+val inlineD = (h: { "p": $T }): $T =>
+  val { "p": x } = h
+  return x
+val inlineR = (h: { "p": $T }): $T => h["p"]
+val gD = <T>(h: { "p": T }): T =>
+  val { "p": x } = h
+  return x
+val gR = <T>(h: { "p": T }): T => h["p"]
+val c = (h: { "p": $T }): Null => h["p"] = { "n": 70, "s": "z" }
+val r: $T = { "n": 1, "s": "a" }
+val h: H = { "p": r }
+val a = inlineD(h)
+a["n"] = 2
+print(r["n"])
+val b = inlineR(h)
+b["n"] = 3
+print(r["n"])
+val x = gD(h)
+x["n"] = 4
+print(r["n"])
+val d = gR(h)
+d["n"] = 5
+print(r["n"])
+c(h)
+print(h["p"]["n"])
+"##,
+        &["2", "3", "4", "5", "70"],
+    );
+}
+
+#[test]
+fn test_nested_records_reached_through_inline_and_generic_parameters_are_shared() {
+    check_shared(
+        r##"import { print } from "std/io"
+import { push } from "std/array"
+import { toJson } from "std/json"
+type $T = { "n": Int32, "s": String }
+type H = { "p": $T }
+type Outer = { "h": H }
+type Opt = { "p": $T | Null }
+type Lst = { "p": $T[] }
+type M = { "p": { String: $T } }
+val gd = <T>(h: { "p": T }): T =>
+  val { "p": x } = h
+  return x
+val gi = <T>(h: { "p": T }): T => h["p"]
+val id = (h: { "p": $T }): $T =>
+  val { "p": x } = h
+  return x
+val ii = (h: { "p": $T }): $T => h["p"]
+val bump = (r: $T) => r["n"] = r["n"] + 1
+
+val r: $T = { "n": 0, "s": "a" }
+val h: H = { "p": r }
+bump(gd(h))
+bump(gi(h))
+bump(id(h))
+bump(ii(h))
+print("vars ${r["n"]}")
+bump(gd({ "p": r }))
+bump(gi({ "p": r }))
+bump(id({ "p": r }))
+bump(ii({ "p": r }))
+print("literals ${r["n"]}")
+
+val o: Outer = { "h": h }
+val nested = <T>(x: { "h": { "p": T } }): T => x["h"]["p"]
+val nestedI = (x: { "h": H }): $T => x["h"]["p"]
+bump(nested(o))
+bump(nested({ "h": { "p": r } }))
+bump(nestedI(o))
+bump(nestedI({ "h": h }))
+val whole = gi(o["h"])
+bump(gi({ "p": o })["h"]["p"])
+print("nested ${r["n"]}")
+
+val opt: Opt = { "p": r }
+val x = gi(opt)
+if x != null then bump(x)
+val y = gd(opt)
+if y != null then bump(y)
+val on = (q: { "p": $T | Null }) =>
+  val { "p": z } = q
+  if z != null then
+    bump(z)
+    return null
+on(opt)
+on({ "p": r })
+print("nullable ${r["n"]}")
+
+val l: $T[] = [r]
+val lst: Lst = { "p": l }
+push(gi(lst), { "n": 100, "s": "b" })
+push(gd({ "p": l }), { "n": 101, "s": "c" })
+bump(gi(lst)[0])
+bump(gd({ "p": l })[0])
+print("list ${r["n"]} ${toJson(l)}")
+
+val m: { String: $T } = { "k": r }
+val mm: M = { "p": m }
+val got = gi(mm)["k"]
+if got != null then bump(got)
+gi({ "p": m })["z"] = { "n": 7, "s": "z" }
+print("map ${r["n"]} ${toJson(m)}")
+
+val hid = (q: { "p": { "n": Int32 } }): Null => q["p"]["n"] = q["p"]["n"] + 10
+hid({ "p": r })
+print("inline nested shape ${r["n"]}")
+"##,
+        &["vars 4", "literals 8", "nested 13", "nullable 17", "list 19 [{\"n\":19,\"s\":\"a\"},{\"n\":100,\"s\":\"b\"},{\"n\":101,\"s\":\"c\"}]", "map 20 {\"k\":{\"n\":20,\"s\":\"a\"},\"z\":{\"n\":7,\"s\":\"z\"}}", "inline nested shape 30"],
+    );
+}
+
+// A record literal built for a record parameter holds the records it is given, not copies (#1108).
+#[test]
+fn test_a_record_literal_argument_holds_the_records_it_is_given() {
+    check_shared(
+        r##"import { print } from "std/io"
+type $T = { "n": Int32, "s": String }
+type H = { "p": $T }
+val named = (h: H) => h["p"]
+val gen = <T>(h: { "p": T }) => h["p"]
+val scal = (h: { "p": $T, "q": Int32 }) => h["p"]
+val r: $T = { "n": 1, "s": "a" }
+val a = named({ "p": r })
+a["n"] = 2
+print(r["n"])
+val b = gen({ "p": r })
+b["n"] = 3
+print(r["n"])
+val c = scal({ "p": r, "q": 1 })
+c["n"] = 4
+print(r["n"])
+val w = { "p": r }
+w["p"]["n"] = 5
+print(r["n"])
+"##,
+        &["2", "3", "4", "5"],
+    );
+    check_shared(
+        r##"import { print } from "std/io"
+type $T = { "n": Int32, "s": String }
+type Wide = { "n": Int32, "s": String, "e": Int32 }
+val wr = (h: { "p": $T }) =>
+  h["p"]["n"] = h["p"]["n"] + 1
+val w: Wide = { "n": 1, "s": "w", "e": 0 }
+wr({ "p": w })
+print(w["n"])
+val hw = { "p": w }
+wr(hw)
+print(w["n"])
+print(hw["p"]["n"])
+"##,
+        &["2", "3", "3"],
+    );
+}
+
+// A type parameter wins over a type of the same name (#1108).
+#[test]
+fn test_a_type_parameter_wins_over_a_type_of_the_same_name() {
+    let src = r##"import { print } from "std/io"
+type R = { "n": Int32, "s": String }
+val get = <R>(h: { "p": R }): R => h["p"]
+val bare = <R>(x: R): R => x
+val pair = <R>(h: { "p": R, "q": R }): R[] => [h["p"], h["q"]]
+print(get({ "p": 5 }) + 1)
+print(get({ "p": "text" }))
+print(bare(true))
+print(pair({ "p": 1, "q": 2 }))
+val r: R = { "n": 1, "s": "a" }
+get({ "p": r })["n"] = 2
+print(r["n"])
+val outer = <R>(v: R) =>
+  val inner = (h: { "p": R }): R => h["p"]
+  return inner({ "p": v })
+print(outer(7) + 1)
+print(outer("z"))
+"##;
+    assert_eq!(run(src), vec!["6", "text", "true", "[1, 2]", "2", "8", "z"]);
+}
+
+// Every record field of a literal is kept, whatever its other generic fields hold (#1108).
+#[test]
+fn test_a_literal_with_other_generic_fields_still_holds_its_records() {
+    check_shared(
+        r##"import { print } from "std/io"
+type $T = { "n": Int32, "s": String }
+val one = <A>(h: { "a": A }): A => h["a"]
+val two = <A, B>(h: { "a": A, "b": B }): A => h["a"]
+val mix = <A>(h: { "a": A, "b": Int32 }): A => h["a"]
+val t = (name: String, f: ($T) => $T): Null =>
+  val r: $T = { "n": 1, "s": "a" }
+  val o = f(r)
+  o["n"] = 2
+  print("${name} ${r["n"]}")
+t("one", r => one({ "a": r }))
+t("two, number", r => two({ "a": r, "b": 1 }))
+t("two, string", r => two({ "a": r, "b": "x" }))
+t("two records", r => two({ "a": r, "b": r }))
+t("mixed", r => mix({ "a": r, "b": 1 }))
+"##,
+        &["one 2", "two, number 2", "two, string 2", "two records 2", "mixed 2"],
+    );
+}
+
+#[test]
+fn test_nested_record_parameter_calls_check_in_linear_time() {
+    for params in ["(h: { \"p\": R }): R", "<T>(h: { \"p\": T }): T"] {
+        let nest = (0..24).fold("r".to_string(), |inner, _| format!("f({{ \"p\": {inner} }})"));
+        let src = format!(
+            "import {{ print }} from \"std/io\"\ntype R = {{ \"n\": Int32 }}\nval f = {params} => h[\"p\"]\nval r: R = {{ \"n\": 1 }}\nval o = {nest}\no[\"n\"] = 2\nprint(r[\"n\"])\n"
+        );
+        let start = std::time::Instant::now();
+        assert_eq!(run(&src), ["2"], "{params}");
+        let took = start.elapsed();
+        assert!(took.as_secs() < 30, "24 nested calls took {took:?}");
+    }
+}
