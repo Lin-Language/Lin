@@ -12,10 +12,11 @@ pub(crate) fn lower_fused_fold(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Option<Temp> {
-    let export = sym.split('$').next()?;
-    if ctx.replaced_syms.contains(export) {
+    // A mocked overload is called, however the list it is given was built.
+    if ctx.replaced_syms.contains(sym) {
         return None;
     }
+    let export = sym.split('$').next()?;
     let [list] = args else { return None };
     let Type::Array(elem) = list.ty() else { return None };
     match export {
@@ -71,6 +72,7 @@ fn fold_by_reduce(
         span,
     };
     let fold = TypedExpr::Function {
+        thread_bound: false,
         name: None,
         params: params.to_vec(),
         body: Box::new(step),

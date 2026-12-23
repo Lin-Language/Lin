@@ -221,14 +221,16 @@ export val sort = <T>(arr: T[], cmp: (T, T) => Int32): T[] =>
   return if n <= 1 then
     concat(arr, [])
   else
-    // `arrayAllocateFilled(n, arr[0])` pins the buffer element type to `T` and matches `arr`'s
-    // runtime representation (flat for scalar `T`, tagged otherwise) — so the generic `cmp`, which
-    // reads its args in `T`'s representation, sees the same layout it was monomorphized for.
-    var src: T[] = arrayAllocateFilled(n, arr[0])
-    var dst: T[] = arrayAllocateFilled(n, arr[0])
+    // The merge orders positions into a copy of the list, so a pass moves integers rather than
+    // elements and counts no reference. A list of numbers or records is sorted by the compiler instead.
+    val items: T[] = arrayAllocateFilled(n, arr[0])
+    var src: Int32[] = []
+    var dst: Int32[] = []
     var i = 0
     arr.for(item =>
-      src[i] = item
+      items[i] = item
+      push(src, i)
+      push(dst, i)
       i = i + 1
     )
     // Loops in this body rather than recursive generic helpers, which would read the buffers boxed.
@@ -248,7 +250,7 @@ export val sort = <T>(arr: T[], cmp: (T, T) => Int32): T[] =>
             b = mid
             next = next + width * 2
           // On a tie the left run is taken first, which keeps the sort stable.
-          if a < mid && (b >= hi || cmp(src[a], src[b]) <= 0) then
+          if a < mid && (b >= hi || cmp(items[src[a]], items[src[b]]) <= 0) then
             dst[k] = src[a]
             a = a + 1
           else
@@ -260,7 +262,11 @@ export val sort = <T>(arr: T[], cmp: (T, T) => Int32): T[] =>
         src = merged
         width = width * 2
     )
-    src
+    val sorted: T[] = arrayAllocateFilled(n, arr[0])
+    src.for((from, to) =>
+      sorted[to] = items[from]
+    )
+    sorted
 
 // Sort ascending by a **key function** of one element, `(item) => key` (vs `sort`, which takes a
 // comparator of two elements). The best fit for "sort by a field": shorter than a comparator, and

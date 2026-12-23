@@ -184,6 +184,7 @@ pub(crate) fn lower_adapter(spec: &AdapterSpec, nested: Option<&NestedAdapter>, 
         &body,
         ret_type,
         captures,
+        false,
         &mut host,
         ctx,
     );
@@ -224,10 +225,10 @@ pub(crate) fn lower_replacements(replacements: &[Replacement], ctx: &mut LowerCt
                 // Primary case: a lambda literal — lower its body directly under the symbol.
                 // Params were checked against the export signature, so their types match the
                 // declared ABI; we force the declared return type for exactness.
-                TypedExpr::Function { params, body, captures, .. } => {
+                TypedExpr::Function { params, body, captures, thread_bound, .. } => {
                     lower_function_expr_with_id(
                         Some(fid), None, Some(sym.as_str()),
-                        params, body, &decl_ret, captures, &mut host, ctx,
+                        params, body, &decl_ret, captures, *thread_bound, &mut host, ctx,
                     );
                 }
                 // Fallback: any other function-typed expr (e.g. `replace f = otherFn`). Emit a
@@ -260,7 +261,7 @@ pub(crate) fn lower_replacements(replacements: &[Replacement], ctx: &mut LowerCt
                     };
                     lower_function_expr_with_id(
                         Some(fid), None, Some(sym.as_str()),
-                        &synth_params, &call, &decl_ret, &[], &mut host, ctx,
+                        &synth_params, &call, &decl_ret, &[], false, &mut host, ctx,
                     );
                 }
             }
@@ -297,10 +298,11 @@ pub(crate) fn lower_function_expr(
     body: &TypedExpr,
     ret_type: &Type,
     captures: &[Capture],
+    thread_bound: bool,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {
-    lower_function_expr_with_id(None, None, name, params, body, ret_type, captures, builder, ctx)
+    lower_function_expr_with_id(None, None, name, params, body, ret_type, captures, thread_bound, builder, ctx)
 }
 
 /// Lower a closure that is being passed as a callback argument, forcing its return type to
@@ -313,10 +315,11 @@ pub(crate) fn lower_callback_arg(
     body: &TypedExpr,
     ret_type: &Type,
     captures: &[Capture],
+    thread_bound: bool,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {
-    lower_function_expr_with_id(None, Some(forced_ret.clone()), name, params, body, ret_type, captures, builder, ctx)
+    lower_function_expr_with_id(None, Some(forced_ret.clone()), name, params, body, ret_type, captures, thread_bound, builder, ctx)
 }
 
 /// Lower a function literal. `forced_fid` reuses a pre-assigned FuncId (for top-level
@@ -331,6 +334,7 @@ pub(crate) fn lower_function_expr_with_id(
     body: &TypedExpr,
     ret_type: &Type,
     captures: &[Capture],
+    thread_bound: bool,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {
@@ -906,12 +910,18 @@ pub(crate) fn lower_function_expr_with_id(
         opaque: false,
     };
     let dst = builder.alloc_temp(closure_ty.clone());
+    let thread_bound = thread_bound
+        || (!ctx.thread_bound_slots.is_empty() && super::refers_to_any(body, &ctx.thread_bound_slots));
+    if thread_bound {
+        ctx.thread_bound_fns.insert(fid);
+    }
     builder.emit(Instruction::MakeClosure {
         dst,
         func: fid,
         captures: capture_temps,
         capture_kinds,
         ret_ty: closure_ty.clone(),
+        thread_bound,
     });
     dst
 }
@@ -1067,6 +1077,7 @@ pub(crate) fn materialize_group_member(slot: usize, builder: &mut FuncBuilder, c
         captures,
         capture_kinds,
         ret_ty: member.closure_ty.clone(),
+        thread_bound: ctx.thread_bound_fns.contains(&member.fid),
     });
     Some(dst)
 }

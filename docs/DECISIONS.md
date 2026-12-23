@@ -629,6 +629,15 @@ including through function parameters that alias it. The same rule applies insid
 modules, so an unfrozen read-only table is fine everywhere; a `frozen(...)` value is always fine. The error suggests
 `frozen`, `Shared<T>` or passing the value in.
 
+A function that reaches a module-level `var` is followed through aliases, record and list literals, branches and imports.
+A part picked by a literal path is judged alone; a member picked at runtime (`tasks[i]`, `tasks.for(...)`, or the list
+or record passed on whole) stands for every member. Where such a function reaches a thread only as a value (a parameter,
+`Shared`, a worker message), its closure is marked non-transferable: it runs on the calling thread, or faults where it
+cannot.
+
+**Known limit.** A module-level value produced by a call the check cannot follow (a call through the opaque `Function`
+type, or an `AnyVal` read) may hold such a function, and a thread naming that global is not refused.
+
 The check is whole-program (`lin_check::program_check`, run by the driver after the main module is checked). Each module
 records the aggregates its thread code reaches (`TypedModule::thread_reads`) and, per top-level function, the aggregates it
 reaches (`agg_reach`). For each one the driver runs a flow-insensitive taint analysis over every function of every
