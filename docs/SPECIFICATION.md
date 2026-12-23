@@ -958,6 +958,14 @@ Each parameter is compared per call with the caller's type, part by part:
   a value the parameter was stored in, a function it was passed to);
 - a function that returns or stores a differently typed part without writing receives a copy instead.
 
+The nested records of the parameter are the caller's too. A record read out of it (`h["r"]`, `h["a"]["b"]`), directly or
+bound by a `val`, a destructuring, a `var` only ever assigned such reads, or an `if` or `match` over them, is the caller's
+record, and so is one passed on to another inline record parameter: a write through it reaches the caller. Any other use of a
+nested record that the caller types with more fields (handing it to a parameter of a named record type or a generic,
+putting it in a new record or array, returning it from a function) works on a copy holding the declared fields. Reading
+a copy is allowed. A write that would go to one, and storing or passing one where later writes cannot be followed, is a
+compile error for such a caller. An annotated `val` or `var` asks for a copy of its own, which may be written.
+
 A union argument whose members all have the declared fields instantiates at the union; reading a field common to
 the members reads it from whichever member the value is.
 

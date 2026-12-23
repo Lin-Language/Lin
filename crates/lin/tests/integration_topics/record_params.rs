@@ -1288,3 +1288,157 @@ f({ "balance": 1 })
     assert!(err.contains("inline record parameter"), "{err}");
     assert_no_internal_names(&err);
 }
+
+// A nested record of an inline record parameter is the caller's: a write through any of these names
+// reaches it, whatever other fields it has (#1114).
+#[test]
+fn test_a_write_through_a_nested_record_of_a_wider_caller_reaches_it() {
+    let src = r##"import { print } from "std/io"
+val direct = (h: { "a": { "b": { "n": Int32 } } }): Null =>
+  h["a"]["b"]["n"] = 7
+  return null
+val chain = (h: { "a": { "b": { "n": Int32 } } }): Null =>
+  val m = h["a"]
+  val k = m["b"]
+  k["n"] = k["n"] + 1
+  m["b"]["n"] = m["b"]["n"] + 1
+  return null
+val destructured = (h: { "a": { "b": { "n": Int32 } } }): Null =>
+  val { b } = h["a"]
+  b["n"] = b["n"] + 1
+  return null
+val picked = (h: { "r": { "n": Int32 }, "s": { "n": Int32 } }, first: Boolean): Null =>
+  val r = if first then h["r"] else h["s"]
+  r["n"] = 50
+  return null
+val matched = (h: { "r": { "n": Int32 }, "s": { "n": Int32 } }): Null =>
+  val r = match h["r"]["n"]
+    is 50 => h["r"]
+    else => h["s"]
+  r["n"] = r["n"] + 1
+  return null
+val rebound = (h: { "r": { "n": Int32 }, "s": { "n": Int32 } }): Null =>
+  var r = h["r"]
+  r["n"] = 3
+  r = h["s"]
+  r["n"] = 4
+  return null
+val o = { "a": { "b": { "n": 1, "q": "q" }, "w": 1.5 } }
+direct(o)
+print(o)
+chain(o)
+print(o)
+destructured(o)
+print(o)
+val p = { "r": { "n": 1, "e": "e" }, "s": { "n": 2, "e": "f" } }
+picked(p, true)
+picked(p, false)
+print(p)
+matched(p)
+print(p)
+rebound(p)
+print(p)
+"##;
+    let want = [
+        r#"{"a": {"b": {"n": 7, "q": "q"}, "w": 1.5}}"#,
+        r#"{"a": {"b": {"n": 9, "q": "q"}, "w": 1.5}}"#,
+        r#"{"a": {"b": {"n": 10, "q": "q"}, "w": 1.5}}"#,
+        r#"{"r": {"n": 50, "e": "e"}, "s": {"n": 50, "e": "f"}}"#,
+        r#"{"r": {"n": 51, "e": "e"}, "s": {"n": 50, "e": "f"}}"#,
+        r#"{"r": {"n": 3, "e": "e"}, "s": {"n": 4, "e": "f"}}"#,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// A nested record that has to be copied for the use made of it: a write would not reach the caller's
+// record, so the call with a wider record is refused.
+#[test]
+fn test_a_write_to_a_copy_of_a_nested_record_is_refused() {
+    let prelude = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { for } from "std/iter"
+type N = { "n": Int32 }
+val named = (x: N): Null =>
+  x["n"] = 5
+  return null
+val same = <T>(x: T, k: Int32): T => x
+val inner = (h: { "r": { "n": Int32 } }): N => h["r"]
+"##;
+    let bodies = [
+        "  named(h[\"r\"])\n",
+        "  val xs = [h[\"r\"]]\n  xs[0][\"n\"] = 5\n",
+        "  val box = { \"in\": h[\"r\"] }\n  box[\"in\"][\"n\"] = 5\n",
+        "  val keep: N[] = []\n  keep.push(h[\"r\"])\n",
+        "  [h[\"r\"]].for(x => x[\"n\"] = 5)\n",
+        "  val r = same(h[\"r\"], 1)\n  r[\"n\"] = 5\n",
+        "  val r = inner(h)\n  r[\"n\"] = 5\n",
+        "  var r: N = { \"n\": 0 }\n  if h[\"r\"][\"n\"] > 0 then\n    r = h[\"r\"]\n  r[\"n\"] = 5\n",
+    ];
+    for body in bodies {
+        let define = format!("{prelude}val f = (h: {{ \"r\": {{ \"n\": Int32 }} }}): Null =>\n{body}  return null\n");
+        let err = run_expect_err(&format!("{define}val o = {{ \"r\": {{ \"n\": 1, \"e\": \"e\" }} }}\nf(o)\n"));
+        assert!(err.contains("would not reach"), "{body}: {err}");
+        // A caller whose record is exactly the declared one is unaffected.
+        run(&format!("{define}val o = {{ \"r\": {{ \"n\": 1 }} }}\nf(o)\n"));
+    }
+}
+
+// Reading a copy of a nested record is allowed, and an annotation asks for a copy of its own.
+#[test]
+fn test_a_copy_of_a_nested_record_may_be_read() {
+    let src = r##"import { print } from "std/io"
+type N = { "n": Int32 }
+val show = (x: N): Null => print(x)
+val f = (h: { "r": { "n": Int32 } }): Null =>
+  show(h["r"])
+  val c: N = h["r"]
+  print(c)
+  print([h["r"]])
+  print({ "in": h["r"] })
+  var own: N = h["r"]
+  own["n"] = 5
+  print(own)
+  return null
+val o = { "r": { "n": 1, "e": "e" } }
+f(o)
+print(o)
+"##;
+    assert_eq!(run(src), [r#"{"n": 1}"#, r#"{"n": 1}"#, r#"[{"n": 1}]"#, r#"{"in": {"n": 1}}"#, r#"{"n": 5}"#, r#"{"r": {"n": 1, "e": "e"}}"#]);
+}
+
+// The refusal holds where the call is inside an imported module.
+#[test]
+fn test_a_lost_nested_write_is_refused_across_modules() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let lib = format!("lin_nested_lib_{id}");
+    let mid = format!("lin_nested_mid_{id}");
+    let main = ws.join(format!("target/lin_nested_main_{id}.lin"));
+    fs::write(
+        ws.join(format!("target/{lib}.lin")),
+        "type N = { \"n\": Int32 }\nval named = (x: N): Null =>\n  x[\"n\"] = 10\n  return null\nexport val bad = (h: { \"r\": { \"n\": Int32 } }): Null => named(h[\"r\"])\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join(format!("target/{mid}.lin")),
+        format!("import {{ bad }} from \"./{lib}\"\nexport val go = (): Null =>\n  val o = {{ \"r\": {{ \"n\": 1, \"e\": \"e\" }} }}\n  bad(o)\n  return null\n"),
+    )
+    .unwrap();
+    for source in [
+        format!("import {{ bad }} from \"./{lib}\"\nval o = {{ \"r\": {{ \"n\": 1, \"e\": \"e\" }} }}\nbad(o)\n"),
+        format!("import {{ go }} from \"./{mid}\"\ngo()\n"),
+    ] {
+        fs::write(&main, source).unwrap();
+        let out = lin_cmd().args(["build", main.to_str().unwrap(), "-o", main.with_extension("").to_str().unwrap()]).output().unwrap();
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("would not reach"), "{err}");
+    }
+    for f in [main, ws.join(format!("target/{lib}.lin")), ws.join(format!("target/{mid}.lin"))] {
+        let _ = fs::remove_file(f);
+    }
+}

@@ -639,7 +639,7 @@ pub(crate) fn push_lowering_error(d: lin_common::Diagnostic) {
     LOWERING_ERRORS.with(|e| e.borrow_mut().push(d));
 }
 
-fn take_lowering_errors() -> Vec<lin_common::Diagnostic> {
+pub fn take_lowering_errors() -> Vec<lin_common::Diagnostic> {
     LOWERING_ERRORS.with(|e| std::mem::take(&mut *e.borrow_mut()))
 }
 
