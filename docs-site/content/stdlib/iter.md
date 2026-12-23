@@ -139,7 +139,7 @@ range(5, 0, -1).map(i => i)           // [5, 4, 3, 2, 1]
 #### `iterOf`
 
 ```lin
-val iterOf = <T>(arr: T[])
+val iterOf = <T>(arr: T[]): Iterator<T>
 ```
 
 Build an opaque Iterator that yields the elements of `arr` in order.
@@ -155,7 +155,7 @@ val it = iterOf([10, 20, 30]); it.for(x => print(x))   // prints 10, 20, 30
 #### `iter`
 
 ```lin
-val iter = <S, T>(init: () => S, hasNext: (S) => Boolean, next: (S) => S, value: (S) => T)
+val iter = <S, T>(init: () => S, hasNext: (S) => Boolean, next: (S) => S, value: (S) => T): Iterator<T>
 ```
 
 Build a custom Iterator from explicit state-machine closures.

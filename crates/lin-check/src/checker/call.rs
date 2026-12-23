@@ -129,10 +129,22 @@ fn expected_fn_params_fully_pinned(expected: &Type) -> bool {
             // A rigid type parameter of the enclosing generic body (#508) is as pinned as a
             // concrete type: the callback's `x` really is that `T`, so a body error is genuine and
             // must not be retried hint-free (which typed `x` as a free var and hid `f(x)`).
-            params.iter().all(|p| !crate::compat::contains_free_type_var(p) && !type_contains_never(p))
+            params.iter().all(|p| !contains_unsolved_type_var(p) && !type_contains_never(p))
         }
         _ => false,
     }
+}
+
+/// A type variable still to be solved. The `AnyVal` wildcard shares the representation but is a
+/// known type: a callback over `AnyVal` elements is checked like one annotated `(x: AnyVal)`.
+fn contains_unsolved_type_var(ty: &Type) -> bool {
+    let any_as_known = std::collections::HashMap::from([(u32::MAX, Type::Null)]);
+    crate::compat::contains_free_type_var(&apply_type_subs(ty, &any_as_known))
+}
+
+fn mentions_any_val(ty: &Type) -> bool {
+    let any_as_null = std::collections::HashMap::from([(u32::MAX, Type::Null)]);
+    apply_type_subs(ty, &any_as_null) != *ty
 }
 
 /// Whether `ty` is, or structurally contains, `Never`. Used to exclude degenerate empty-collection
@@ -1361,7 +1373,7 @@ impl Checker {
                                         Ok(t) => t,
                                         Err(_) => {
                                             self.restore_checker_state(snap);
-                                            self.infer_expr(arg)?
+                                            self.infer_callback_unhinted(arg, &expected)?
                                         }
                                     }
                                 }
@@ -2187,6 +2199,20 @@ impl Checker {
             Some(list) => TypedExpr::Coerce { span, from: result_type, to: list, expr: Box::new(call) },
             None => call,
         })
+    }
+
+    /// Infer a callback without hints, except that a parameter known to hold `AnyVal` stays that
+    /// type: a fresh variable there would accept any use of it.
+    fn infer_callback_unhinted(&mut self, arg: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
+        if let (Expr::Function { .. }, Type::Function { params, .. }) = (arg, expected) {
+            let known = params.iter().map(|p| {
+                (mentions_any_val(p) && !contains_unsolved_type_var(p) && !type_contains_never(p)).then(|| p.clone())
+            });
+            self.callback_known_params = Some(known.collect());
+        }
+        let typed = self.infer_expr(arg);
+        self.callback_known_params = None;
+        typed
     }
 
     fn callee_is_std_list_writer(&self, func: &Expr) -> bool {

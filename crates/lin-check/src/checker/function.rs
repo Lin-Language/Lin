@@ -537,6 +537,7 @@ impl Checker {
         };
         let type_params_ext: Vec<String> = type_params.iter().cloned().chain(rec_tps.iter().map(|(_, n)| n.clone())).collect();
         let type_params: &[String] = &type_params_ext;
+        let known_params = self.callback_known_params.take();
         let type_param_guard = self.bind_type_params(type_params, fn_name, span);
         // Held to the end of the function so the body AND the declared-return check see the
         // type params as rigid (#508); dropped on every exit path.
@@ -611,6 +612,8 @@ impl Checker {
                 lit_ty
             } else if let Some(p) = sig_param {
                 p.clone()
+            } else if let Some(Some(known)) = known_params.as_ref().and_then(|k| k.get(i)) {
+                known.clone()
             } else {
                 self.env.fresh_type_var()
             };
@@ -1620,6 +1623,7 @@ impl Checker {
         } else if matches!(expected_ret, Type::TypeVar(id)
             if *id >= 9001 && *id != u32::MAX)
             && (!matches!(body_ty, Type::TypeVar(_))
+                || (body_ty.is_any_val() && !self.lenient_json)
                 || matches!(body_ty, Type::TypeVar(id) if self.is_numeric_tv(id) || (!self.lenient_json && crate::compat::is_rigid_type_param(id))))
         {
             // (The enclosing generic's own rigid type parameter counts as a concrete body type in user code, so

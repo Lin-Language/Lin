@@ -3968,3 +3968,79 @@ print(a)
         assert!(!ok && msg.contains("misread"), "accepted or wrong error: {body}: {msg}");
     }
 }
+
+const ANYVAL_CALLBACK_PRELUDE: &str = r#"import { print } from "std/io"
+import { map, for, filter, reduce, find, some, every, iterOf } from "std/iter"
+import { push, sortBy, groupBy, scan } from "std/array"
+import { mapValues } from "std/object"
+import { readStream, lines } from "std/stream"
+import { shared, withLock } from "std/async"
+type P = { "a": Int64 }
+val show = (p: P): Null => print(p["a"])
+val rank = (p: P): Int32 => 1
+val keep = (p: P): Boolean => true
+val w: AnyVal = { "a": "s" }
+val ws: AnyVal[] = [w]
+val byKey: { String: AnyVal } = { "k": w }
+val each = <T>(xs: T[], f: (T) => Null): Null => xs.for(x => f(x))
+val later = lines(readStream("x")).map(l => w)
+"#;
+
+#[test]
+fn test_callback_parameter_inferred_from_anyval_is_checked_like_an_annotated_one() {
+    for body in [
+        "ws.for(x => show(x))",
+        "ws.for((x, i) => show(x))",
+        "ws.map(x => show(x))",
+        "ws.filter(x => keep(x))",
+        "ws.find(x => keep(x))",
+        "ws.some(x => keep(x))",
+        "ws.every(x => keep(x))",
+        "ws.sortBy(x => rank(x))",
+        "ws.groupBy(x => \"${rank(x)}\")",
+        "ws.reduce(0, (acc, x) => rank(x))",
+        "[1].reduce(w, (acc, x) => rank(acc))",
+        "ws.scan(0, (acc, x) => rank(x))",
+        "byKey.mapValues(x => rank(x))",
+        "each(ws, x => show(x))",
+        "iterOf(ws).for(x => show(x))",
+        "later.for(x => show(x))",
+        "later.map(x => x).for(x => show(x))",
+        "shared(w).withLock(x => show(x))",
+        "ws.for(x => [x].for(y => show(y)))",
+        "ws.map(x => x).for(x => show(x))",
+        "ws.map(x => x[\"a\"]).for(x =>\n  val n: Int64 = x[\"b\"]\n  val p: P = x\n  print(p)\n)",
+        "ws.for(x =>\n  val p: P = x\n  print(p)\n)",
+        "ws.for(x =>\n  var p: P = { \"a\": 1 }\n  p = x\n  print(p)\n)",
+        "val first = (): P => ws.map(x => x)[0]\nshow(first())",
+        "val ps: P[] = []\nws.for(x => ps.push(x))",
+    ] {
+        let (ok, msg) = check_source(&format!("{ANYVAL_CALLBACK_PRELUDE}{body}\n"));
+        assert!(!ok && msg.contains("AnyVal"), "accepted or wrong error: {body}: {msg}");
+    }
+}
+
+#[test]
+fn test_callback_parameter_inferred_from_anyval_keeps_dynamic_use() {
+    let body = r#"ws.for(x => print(x["a"]))
+ws.map(x => x["a"]).for(n => print(n))
+ws.filter(x => x is P).for(x => print(x))
+ws.for(x =>
+  match x
+    is P => show(x)
+    else => print("other")
+)
+type Rows = Int64[]
+val total = (xs: Rows): Int64 => xs[0]
+ws.for(x => if x is Rows then print(total(x)))
+ws.for(x =>
+  val p: P | Error = P.fromJson(x)
+  if p is Error then print("bad") else show(p)
+)
+print(ws.reduce(0, (acc, x) => acc + 1))
+print(ws.find(x => x["a"] == "s"))
+later.for(x => print(x["a"]))
+"#;
+    let (ok, msg) = check_source(&format!("{ANYVAL_CALLBACK_PRELUDE}{body}"));
+    assert!(ok, "{msg}");
+}
