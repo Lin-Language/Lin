@@ -29,8 +29,9 @@
 //
 //   import { date, dateTime, now, today, addDays, addMonths, toIso, parseIso } from "std/datetime"
 //   import { OffsetDateTime, withOffset, atOffset, toInstant, nowAt, toIsoOffsetDateTime } from "std/datetime"
-import { toString, padStart, split, substring, indexOf } from "std/string"
+import { toString, padStart, split, substring, indexOf, byteAt } from "std/string"
 import { length } from "std/array"
+import { for, range } from "std/iter"
 import { tryParseInt32 } from "std/number"
 import { error } from "std/object"
 import { now as wallClockNow } from "std/time"
@@ -497,11 +498,28 @@ export val parseIsoDate = (s: String): Date | Error =>
           else => error("invalid month in ISO date: ${s}")
       else => error("invalid year in ISO date: ${s}")
 
-// Parse an ISO 8601 time "HH:MM:SS" or "HH:MM:SS.sss" into a validated `Time`.
+// The milliseconds written by the digits after the decimal point: the first three count, as tenths,
+// hundredths and thousandths of a second. Null if there is none or one is not a digit.
+val fractionMillis = (digits: String): Int32 | Null =>
+  val count = digits.length()
+  var total = 0
+  var place = 100
+  var valid = count > 0
+  range(0, count).for(i =>
+    val d = byteAt(digits, i) - 48
+    if d >= 0 && d <= 9 then
+      total = total + d * place
+      place = place / 10
+    else
+      valid = false
+  )
+  return if valid then total else null
+
+// Parse an ISO 8601 time "HH:MM:SS", with an optional fraction of a second, into a validated `Time`.
+// The first three digits of the fraction give the milliseconds (".5" is 500); later ones are dropped.
 // @returns the `Time`, or an `Error` if the string is malformed or the time is invalid.
 export val parseIsoTime = (s: String): Time | Error =>
   val dot = indexOf(s, ".")
-  val msPart = if dot < 0 then "0" else substring(s, dot + 1)
   val hms = if dot < 0 then s else substring(s, 0, dot)
   val parts = split(hms, ":")
   return if parts.length() != 3 then
@@ -510,7 +528,7 @@ export val parseIsoTime = (s: String): Time | Error =>
     val h = field(parts[0])
     val mi = field(parts[1])
     val se = field(parts[2])
-    val ms = field(msPart)
+    val ms = if dot < 0 then 0 else fractionMillis(substring(s, dot + 1))
     match h
       is Int32 =>
         match mi
@@ -524,10 +542,53 @@ export val parseIsoTime = (s: String): Time | Error =>
           else => error("invalid minutes in ISO time: ${s}")
       else => error("invalid hours in ISO time: ${s}")
 
-// Parse an ISO 8601 date-time "YYYY-MM-DDTHH:MM:SS(.sss)?" (a trailing "Z" is accepted and ignored,
-// since these values are always UTC) into a validated `DateTime`.
+// The number written by the `count` ASCII digits from byte `from`, or -1 if one is not a digit.
+val digitsAt = (s: String, from: Int32, count: Int32): Int32 =>
+  var total = 0
+  var digits = true
+  range(from, from + count).for(i =>
+    val d = byteAt(s, i) - 48
+    if d >= 0 && d <= 9 then total = total * 10 + d else digits = false
+  )
+  return if digits then total else -1
+
+// `parseIso` of exactly `YYYY-MM-DDTHH:MM:SS`, optionally with `.mmm` and `Z`, read in place.
+// Null for any other text, valid or not, which the general parser then handles.
+val parseCanonical = (s: String): DateTime | Null =>
+  if byteAt(s, 4) != 45 || byteAt(s, 7) != 45 || byteAt(s, 10) != 84 || byteAt(s, 13) != 58 || byteAt(s, 16) != 58 then
+    return null
+  val fraction = byteAt(s, 19) == 46
+  val ms = if fraction then digitsAt(s, 20, 3) else 0
+  val last = if fraction then 23 else 19
+  val end = if byteAt(s, last) == 90 then last + 1 else last
+  if byteAt(s, end) != -1 then return null
+  val year = digitsAt(s, 0, 4)
+  val month = digitsAt(s, 5, 2)
+  val day = digitsAt(s, 8, 2)
+  val hour = digitsAt(s, 11, 2)
+  val minute = digitsAt(s, 14, 2)
+  val second = digitsAt(s, 17, 2)
+  if year < 0 || month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month) then
+    return null
+  if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 || ms < 0 then
+    return null
+  return {
+    "year": year,
+    "month": month,
+    "day": day,
+    "hour": hour,
+    "minute": minute,
+    "second": second,
+    "millis": ms
+  }
+
+// Parse an ISO 8601 date-time "YYYY-MM-DDTHH:MM:SS", with an optional fraction of a second read as
+// `parseIsoTime` reads it, into a validated `DateTime`. A trailing "Z" is accepted and ignored, since
+// these values are always UTC.
 // @returns the `DateTime`, or an `Error` if either half is malformed or out of range.
 export val parseIso = (s: String): DateTime | Error =>
+  val canonical = parseCanonical(s)
+  if canonical != null then return canonical
   val t = indexOf(s, "T")
   return if t < 0 then
     error("expected ISO date-time with 'T' separator, got: ${s}")

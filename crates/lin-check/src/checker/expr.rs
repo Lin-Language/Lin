@@ -312,6 +312,7 @@ impl Checker {
         };
         let r = self.settle_anyval(r?, expected)?;
         let mut typed = self.coerce_literal_dynamic_parts(r, expected);
+        self.note_generic_tails(expr, expected);
         if expected.is_any_val() {
             typed = Self::loosen_dynamic_literal(typed);
         }

@@ -778,7 +778,10 @@ impl<'ctx> Codegen<'ctx> {
         // Only a genuinely-tagged 0xFF array (or other) needs a rebuild.
         let is_fe = self.builder.int_compare(IntPredicate::EQ, etag, i8_ty.const_int(0xFE, false), "sarrpo_isfe");
         let is_fd = self.builder.int_compare(IntPredicate::EQ, etag, i8_ty.const_int(0xFD, false), "sarrpo_isfd");
-        let mut is_packed = self.builder.or(is_fe, is_fd, "sarrpo_ispk");
+        let is_packed = self.builder.or(is_fe, is_fd, "sarrpo_ispk");
+        let kp_b = self.context.append_basic_block(llvm_fn, "sarrpo_kp");
+        let rebuild_b = self.context.append_basic_block(llvm_fn, "sarrpo_rebuild");
+        let merge_b = self.context.append_basic_block(llvm_fn, "sarrpo_merge");
         // A packed array of another layout (an `Acc[]` passed to a `{ balance }[] | Null`, or one an
         // `AnyVal` holds) is not the target: it is rebuilt like any other source. An in-place
         // crossing only ever meets its own element type, and must never rewrite a caller's array.
@@ -787,16 +790,29 @@ impl<'ctx> Codegen<'ctx> {
         if !in_place || checked_any {
             let elem = Self::sealed_array_elem(arr_ty).expect("checked above").clone();
             let expected = self.sealed_named_descriptor(&elem);
+            let same_b = self.context.append_basic_block(llvm_fn, "sarrpo_same");
+            let other_b = self.context.append_basic_block(llvm_fn, "sarrpo_other");
+            self.builder.conditional_branch(is_packed, same_b, rebuild_b);
+            // The target's own descriptor, the common case, needs no call.
+            self.builder.position_at_end(same_b);
+            let named_p = unsafe {
+                self.builder.gep(i8_ty, src_raw.into_pointer_value(), &[i64_ty.const_int(48, false)], "sarrpo_namedp")
+            };
+            let named = self.builder.load(ptr_ty, named_p, "sarrpo_named").into_pointer_value();
+            let named = self.builder.ptr_to_int(named, i64_ty, "sarrpo_named_i");
+            let expected_i = self.builder.ptr_to_int(expected, i64_ty, "sarrpo_expected_i");
+            let same = self.builder.int_compare(IntPredicate::EQ, named, expected_i, "sarrpo_issame");
+            self.builder.conditional_branch(same, kp_b, other_b);
+            self.builder.position_at_end(other_b);
             let holds_fn = self.get_or_declare_fn("lin_packed_array_holds", i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i8_ty.into()], false));
             let typed = i8_ty.const_int(u64::from(!checked_any), false);
             let holds = self.builder.call(holds_fn, &[src_raw.into(), expected.into(), typed.into()], "sarrpo_holds")
                 .try_as_basic_value().unwrap_basic().into_int_value();
-            is_packed = self.builder.int_compare(IntPredicate::NE, holds, i8_ty.const_zero(), "sarrpo_same");
+            let holds = self.builder.int_compare(IntPredicate::NE, holds, i8_ty.const_zero(), "sarrpo_held");
+            self.builder.conditional_branch(holds, kp_b, rebuild_b);
+        } else {
+            self.builder.conditional_branch(is_packed, kp_b, rebuild_b);
         }
-        let kp_b = self.context.append_basic_block(llvm_fn, "sarrpo_kp");
-        let rebuild_b = self.context.append_basic_block(llvm_fn, "sarrpo_rebuild");
-        let merge_b = self.context.append_basic_block(llvm_fn, "sarrpo_merge");
-        self.builder.conditional_branch(is_packed, kp_b, rebuild_b);
         // Keep-packed: the unboxed 0xFE/0xFD buffer is shared with the source. To TRANSFER a +1 into
         // the owning struct, RETAIN it (so the struct's later release is balanced against the source's
         // own release) — the borrowing variant this replaced returned it verbatim with no retain.

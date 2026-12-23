@@ -1353,6 +1353,19 @@ Dot syntax is not used for JSON field access.
 
 **An integer index on an `AnyVal` dispatches on the value's runtime tag.** `j[1]` where `j : AnyVal` yields the element for an array (with the usual out-of-bounds error), the entry for an integer-keyed map, and — JS-like — the entry under the decimal string key `"1"` for a string-keyed map or object (`Null` if absent). A negative index on an array is out of bounds (positive-only, as below). `Null`, scalars, strings, and Float or Bool keys yield `Null`. It never reinterprets a non-array as an array.
 
+In an object pattern, `...others` holds every field of the value itself that the pattern does not name, including fields the parameter's declared type does not mention. An inline record parameter receives the caller's record, so the caller's extra fields are in `others`. A record bound or passed at a record type (a named-type parameter, an annotated `val`) is a copy holding only that type's fields (§5.9.1), so `others` holds only those. `others` is typed `AnyVal`: reading a key it does not hold gives `Null` and is not a compile-time error.
+
+```lin
+type Two = { "a": Int32, "b": Int32 }
+val inline = ({ a, ...others }: { "a": Int32, "b": Int32 }) => others
+val named = ({ a, ...others }: Two) => others
+val full = { "a": 1, "b": 2, "secret": "s" }
+inline(full)             // { "b": 2, "secret": "s" }
+named(full)              // { "b": 2 }
+val { a, ...others } = full
+others                   // { "b": 2, "secret": "s" }
+```
+
 Destructuring an integer-keyed map `{ Int: V }` with an object pattern (`val { "k": v, ...rest } = m`) (naming at least one field) is a compile-time error — in `val`, function parameters and `match` arms alike: its keys are not strings. Rest-only `{ ...r }` is allowed. Read entries with `m[k]`.
 
 Destructuring a string-keyed map `{ String: V }` (or `{ String: V } | Null`) with an object pattern reads each named key exactly like `m["k"]`: in `val` and function-parameter destructuring the binding is `V | Null` (the key may be absent), so `val { "a": x } = m` gives `x : Int32 | Null` for `m : { String: Int32 }`. In a `match`/`is` arm (`is { "a": a }`) the key is guaranteed present, so `a : V`. Value-constrained fields (`is { "a": 5 }`) are tests and bind nothing. Use `x ?? default` to collapse the destructured `V | Null`.
