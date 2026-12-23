@@ -958,3 +958,28 @@ print(m)
         assert!(!ok && out.contains("does not fit in `Int64`"), "{src}: {out}");
     }
 }
+
+// `fromJson` builds containers in the storage typed code holds, which is the erased one.
+#[test]
+fn from_json_keeps_wide_literal_union_values_at_every_position() {
+    check(
+        r####"import { print } from "std/io"
+import { fromJson } from "std/json"
+
+type Big = 1 | 5000000000
+type Rec = { "v": Big }
+type Doc = { "r": Rec, "l": Big[], "m": { String: Big }, "t": [Big, Big], "rs": Rec[], "o": Big | Null }
+
+val d = Doc.fromJson({ "r": { "v": 5000000000 }, "l": [1, 5000000000], "m": { "k": 5000000000 }, "t": [5000000000, 1], "rs": [{ "v": 5000000000 }], "o": 5000000000 })
+if d is Error then print(d)
+else
+  print(d["r"]["v"])
+  print(d["l"][1])
+  print(d["m"]["k"])
+  print(d["t"][0])
+  print(d["rs"][0]["v"])
+  print(d["o"])
+"####,
+        &["5000000000", "5000000000", "5000000000", "5000000000", "5000000000", "5000000000"],
+    );
+}
