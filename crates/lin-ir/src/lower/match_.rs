@@ -1950,16 +1950,33 @@ pub(crate) fn lower_typed_pattern_bindings(
                             // A boxed scrutinee's field is the owned `scrut["k"]` box (#554), not a borrowed view.
                             lower_scrut_index(scrut, &scrut_ty, &field.key, &json_ty, builder, ctx)
                         } else {
-                            let t = builder.alloc_temp(json_ty.clone());
+                            // Off a sum node a child sum is read as its node, and a container is boxed by
+                            // an explicit conversion: a read typed `AnyVal` would take the node for a box,
+                            // or box the container unseen so nothing frees it.
+                            let off_node = crate::repr::sum_type_eligible(&scrut_ty) || is_nullable_sum(&scrut_ty);
+                            let read_ty = match &field.ty {
+                                ty @ (Type::Array(_) | Type::FixedArray(_) | Type::Object { .. } | Type::Map { .. }) if off_node => ty.clone(),
+                                ty if off_node && (crate::repr::sum_type_eligible(ty) || is_nullable_sum(ty)) => ty.clone(),
+                                _ => json_ty.clone(),
+                            };
+                            let read = builder.alloc_temp(read_ty.clone());
                             builder.emit(Instruction::FieldGet {
-                                dst: t,
+                                dst: read,
                                 object: scrut,
                                 field: field.key.clone(),
                                 obj_ty: scrut_ty.clone(),
-                                result_ty: json_ty.clone(),
+                                result_ty: read_ty.clone(),
                             });
-                            // Fresh +1 boxed fetch: released at the arm's scope exit.
-                            t
+                            // The arm's test proved a nullable child present: the same node, as the sum.
+                            match crate::repr::nullable_sum(&read_ty) {
+                                Some(sum_ty) => {
+                                    let node = builder.alloc_temp(sum_ty.clone());
+                                    builder.emit(Instruction::Coerce { dst: node, src: read, from_ty: read_ty, to_ty: sum_ty });
+                                    node
+                                }
+                                // Released at the arm's scope exit.
+                                None => box_to_json(read, &read_ty, builder),
+                            }
                         };
                         lower_typed_pattern_bindings(sub, t, builder, ctx);
                     }

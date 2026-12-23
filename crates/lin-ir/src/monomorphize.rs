@@ -77,7 +77,7 @@ fn mentions_generic_tv(ty: &Type) -> bool {
 /// at the argument boundary (`box_value` → `sealed_array_to_tagged`) and re-coerces the boxed result
 /// back to the sealed type. Heap-field sealed records stay boxed (Stage 3a gate), so they flow
 /// through the generic combinator's boxed body correctly and do NOT need the detour.
-fn mentions_sealed(ty: &Type) -> bool {
+pub(crate) fn mentions_sealed(ty: &Type) -> bool {
     match ty {
         // A sealed record that packs into an array row is the PACKED representation codegen lays out
         // as a contiguous struct / packed array — the boxed-vs-packed mismatch source for the unsound
@@ -1143,6 +1143,10 @@ fn monomorphize_inner(
         node_only: false,
     };
 
+    let original = (state.generics.values().any(|g| has_hidden_record_param(&g.func)) || !imports.is_empty())
+        .then(|| module.clone());
+    let nested_check = original.as_ref().map(|m| crate::container_safety::NestedCheck::new(m, imports));
+
     // 2. Walk the whole module, rewriting calls to generic functions and queuing specializations.
     let mut stmts = std::mem::take(&mut module.statements);
     for i in 0..stmts.len() {
@@ -1190,9 +1194,23 @@ fn monomorphize_inner(
             _ => None,
         };
         let generic_sites = collect_generic_operand_sites(&func);
+        let records = widened_record_params(&func, &subs);
         subst_expr(&mut func, &subs);
         prune_dead_type_arms(&mut func);
-        share_narrowed_records(&mut func, &state);
+        share_narrowed_records(&mut func, &|f, i| {
+            nested_check.as_ref().is_some_and(|c| c.takes_record(origin.as_deref(), f, i))
+        });
+        if let Some(check) = nested_check.as_ref().filter(|_| !records.is_empty()) {
+            if let Some((param, loss)) = check.judge(origin.as_deref(), &func, &records) {
+                let d = nested_loss_error(&state, &key, &param, loss);
+                if keep_all_originals {
+                    // An imported module's other diagnostics are not reported; this one is.
+                    crate::lower::push_lowering_error(d);
+                } else if !state.diagnostics.iter().any(|e| e.span == d.span && e.message == d.message) {
+                    state.diagnostics.push(d);
+                }
+            }
+        }
         if let TypedExpr::Function { name, body, .. } = &mut func {
             *name = Some(spec_name.clone());
             // Rename inner named closures (e.g. `val inner = () => …` inside the generic body) so
@@ -4526,6 +4544,56 @@ fn instantiation_error(state: &MonoState<'_>, key: &SpecKey, local: bool, v: cra
     d
 }
 
+/// The positions of `def`'s record parameters that `subs` binds to another record than the declared one.
+fn widened_record_params(def: &TypedExpr, subs: &HashMap<u32, Type>) -> Vec<usize> {
+    let TypedExpr::Function { params, .. } = def else { return Vec::new() };
+    let widened = |p: &TypedParam| {
+        let Type::TypeVar(id) = &p.ty else { return false };
+        let Some(Type::Object { fields, .. }) = lin_check::compat::record_bound(*id) else { return false };
+        let fields = fields.into_iter().map(|(k, t)| (k, subst_type(&t, subs))).collect();
+        subs.get(id).is_some_and(|t| *t != Type::object_sealing(fields))
+    };
+    params.iter().enumerate().filter(|(_, p)| widened(p)).map(|(i, _)| i).collect()
+}
+
+/// A write that a specialised body makes to a copy of a nested record, reported at the module's call.
+fn nested_loss_error(state: &MonoState<'_>, key: &SpecKey, param: &str, loss: crate::anon_safety::NestedLoss) -> Diagnostic {
+    use crate::anon_safety::{NestedLoss, RejectReason};
+    let (mut name, mut site, mut cur) = (String::new(), Span::dummy(), Some(key.clone()));
+    while let Some(info) = cur.as_ref().and_then(|k| state.specs.get(k)) {
+        let source = state.generics.get(&info.generic_slot).or_else(|| state.hof_fns.get(&info.generic_slot));
+        name = source.map_or_else(|| info.name.clone(), |g| g.name.clone());
+        site = info.site;
+        cur = info.parent.clone();
+    }
+    let message = match &loss {
+        NestedLoss::Written(r) => match &r.reason {
+            RejectReason::WriteToCopy { path, declared, caller } => {
+                let written = match path.strip_prefix(crate::anon_safety::RETURNED_COPY) {
+                    Some(field) => format!("{field} of a record that a function returns out of `{param}`"),
+                    None => format!("{param}{path}"),
+                };
+                format!(
+                    "'{name}' writes {written}, a record the function is given as a copy ({declared}) of the caller's {caller}, so the write would not reach the caller's record"
+                )
+            }
+            _ => format!("'{name}' writes through `{param}` in a way that cannot be proved safe for the record this call passes"),
+        },
+        NestedLoss::Kept(_) => format!(
+            "'{name}' stores or passes on a copy of a record inside `{param}`, which has more fields in the record this call passes, so a write to it would not reach the caller's record"
+        ),
+    };
+    let annotate = format!("annotate the parameter `{param}` with the record's type");
+    let help = match &loss {
+        NestedLoss::Written(_) => format!("the write could put a value of the wrong type or shape into the caller's record; {annotate}"),
+        NestedLoss::Kept(Some((declared, path))) if path.starts_with("[\"") => format!(
+            "to keep only these fields, bind it first: `val part: {declared} = {param}{path}`; or {annotate}"
+        ),
+        NestedLoss::Kept(_) => annotate,
+    };
+    Diagnostic::error(site, message).with_help(help)
+}
+
 /// Mint (or look up) a native specialization for `gslot` at `subs`, returning its slot. New specs
 /// bump the per-generic budget counter and are pushed onto the worklist for materialization.
 fn native_spec_slot(
@@ -4710,6 +4778,8 @@ fn expected_callback_params(
     }
 }
 
+const MAX_TWICE_LOWERED_NODES: usize = 96;
+
 /// Try to inline a thin intrinsic-combinator wrapper call (`map`/`filter`/`reduce`) at the call
 /// site when its callback argument is a LITERAL lambda — CAPTURING or capture-less. On success,
 /// repoints the call's `func` at a (re-homed) intrinsic slot for `lin_map`/`lin_filter`/`lin_reduce`
@@ -4762,9 +4832,13 @@ fn try_inline_combinator_wrapper(
     if args.first().map(|a| matches!(a.ty(), Type::Stream(_))).unwrap_or(false) {
         return false;
     }
-    // A record list is filtered through the specialisation, which tests how the list is stored.
+    // A record list is inlined only for a list with a predicate small enough to lower twice, once per
+    // storage of the list; any other goes through the specialisation, which makes the same test.
     if intrinsic == "lin_filter"
-        && args.first().map(|a| mentions_sealed(&a.ty())).unwrap_or(false)
+        && args.first().is_some_and(|a| mentions_sealed(&a.ty()))
+        && !(matches!(args[0].ty(), Type::Array(_))
+            && matches!(args.get(1), Some(TypedExpr::Function { body, .. })
+                if crate::lower::node_count(body).is_some_and(|n| n <= MAX_TWICE_LOWERED_NODES)))
     {
         return false;
     }
@@ -5301,22 +5375,21 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     }
 }
 
+/// Whether the function a call names takes the caller's own record at an argument position.
+type SharesRecord<'a> = dyn Fn(&TypedExpr, usize) -> bool + 'a;
+
 /// A record parameter specialised at a caller layout reads a nested record the caller types with more
 /// fields through a conversion to the declared record, which is a copy. A local bound to such a read,
 /// or a function with a record parameter given one, keeps the caller's record instead, so a write
 /// reaches it; any other use of the local converts it there.
-fn share_narrowed_records(expr: &mut TypedExpr, state: &MonoState<'_>) {
-    for_each_child_mut(expr, &mut |c| share_narrowed_records(c, state));
+fn share_narrowed_records(expr: &mut TypedExpr, shares: &SharesRecord<'_>) {
+    for_each_child_mut(expr, &mut |c| share_narrowed_records(c, shares));
+    access_in_place(expr);
     match expr {
         TypedExpr::Call { func, args, .. } => {
-            let TypedExpr::LocalGet { slot, .. } = func.as_ref() else { return };
-            let slot = state.aliases.get(slot).copied().unwrap_or(*slot);
-            let Some(TypedExpr::Function { params, .. }) = state.generics.get(&slot).map(|g| &g.func) else { return };
-            for (arg, p) in args.iter_mut().zip(params.iter()) {
-                if lin_check::compat::record_bound_of(&p.ty).is_some() && narrowed_read(arg).is_some() {
-                    let span = arg.span();
-                    let TypedExpr::Coerce { expr: read, .. } = std::mem::replace(arg, TypedExpr::NullLit(span)) else { unreachable!() };
-                    *arg = *read;
+            for (i, arg) in args.iter_mut().enumerate() {
+                if let Some((natural, _)) = narrowed_read(arg).filter(|_| shares(func, i)) {
+                    keep_natural(arg, &natural);
                 }
             }
         }
@@ -5326,14 +5399,22 @@ fn share_narrowed_records(expr: &mut TypedExpr, state: &MonoState<'_>) {
                 match &mut stmts[i] {
                     TypedStmt::Val { slot, value, ty, annotated: false, .. } => {
                         if let Some((natural, declared)) = narrowed_read(value) {
-                            let span = value.span();
-                            let TypedExpr::Coerce { expr: read, .. } = std::mem::replace(value, TypedExpr::NullLit(span)) else { unreachable!() };
-                            *value = *read;
+                            keep_natural(value, &natural);
                             *ty = natural.clone();
                             bound.push((*slot, natural, declared));
                         }
                     }
-                    TypedStmt::Destructure { value, fields, .. } => {
+                    TypedStmt::Var { slot, annotated: false, .. } => {
+                        let slot = *slot;
+                        let Some((natural, declared)) = var_narrowed_read(&stmts[i..], tail, slot) else { continue };
+                        keep_var_natural(&mut stmts[i..], tail, slot, &natural);
+                        bound.push((slot, natural, declared));
+                    }
+                    TypedStmt::Destructure { value, fields, obj_ty, rest, .. } => {
+                        if let Some((natural, _)) = narrowed_read(value).filter(|_| rest.is_none()) {
+                            keep_natural(value, &natural);
+                            *obj_ty = natural;
+                        }
                         let source = value.ty();
                         for (name, slot, fty) in fields.iter_mut() {
                             let Some(natural) = natural_field_type(&source, name) else { continue };
@@ -5346,7 +5427,7 @@ fn share_narrowed_records(expr: &mut TypedExpr, state: &MonoState<'_>) {
                     _ => {}
                 }
                 for (slot, natural, declared) in bound {
-                    read_narrowed_seq(&mut stmts[i + 1..], tail, slot, &natural, &declared, state);
+                    read_narrowed_seq(&mut stmts[i + 1..], tail, slot, &natural, &declared, shares);
                 }
             }
         }
@@ -5354,19 +5435,139 @@ fn share_narrowed_records(expr: &mut TypedExpr, state: &MonoState<'_>) {
     }
 }
 
+/// A field of `natural`, the caller's record that `read` now reads it from: a nested record with more
+/// fields than the read declares is converted after the read.
+fn read_field_at(read: &mut TypedExpr, natural: &Type) {
+    let (name, result_type) = match read {
+        TypedExpr::FieldGet { field, result_type, .. } => (field.clone(), result_type),
+        TypedExpr::Index { key, result_type, .. } => match key.as_ref() {
+            TypedExpr::StringLit(k, ..) => (k.clone(), result_type),
+            _ => return,
+        },
+        _ => return,
+    };
+    let Some(found) = natural_field_type(natural, &name).filter(|f| is_narrowing(f, result_type)) else { return };
+    let to = std::mem::replace(result_type, found.clone());
+    let span = read.span();
+    let inner = std::mem::replace(read, TypedExpr::NullLit(span));
+    *read = TypedExpr::Coerce { expr: Box::new(inner), from: found, to, span };
+}
+
+/// A field read or write of a converted record uses the caller's record itself.
+fn access_in_place(expr: &mut TypedExpr) {
+    let object = match expr {
+        TypedExpr::Index { object, .. } | TypedExpr::FieldGet { object, .. } | TypedExpr::IndexSet { object, .. } => object,
+        _ => return,
+    };
+    let Some((natural, _)) = narrowed_read(object) else { return };
+    keep_natural(object, &natural);
+    if let TypedExpr::IndexSet { obj_ty, .. } = expr {
+        *obj_ty = natural;
+    } else {
+        read_field_at(expr, &natural);
+    }
+}
+
 /// `value` is a record read at a layout with more fields than, and then converted to, a record
-/// declaring some of them at the same types.
+/// declaring some of them at the same types, on every path it can come from.
 fn narrowed_read(value: &TypedExpr) -> Option<(Type, Type)> {
-    let TypedExpr::Coerce { expr, from, to, .. } = value else { return None };
-    (matches!(expr.as_ref(), TypedExpr::Index { .. }) && is_narrowing(from, to)).then(|| (from.clone(), to.clone()))
+    let same = |a: Option<(Type, Type)>, b: Option<(Type, Type)>| a.filter(|a| b.as_ref() == Some(a));
+    match value {
+        TypedExpr::Coerce { expr, from, to, .. } if matches!(expr.as_ref(), TypedExpr::Index { .. } | TypedExpr::FieldGet { .. }) => {
+            is_narrowing(from, to).then(|| (from.clone(), to.clone()))
+        }
+        TypedExpr::If { then_br, else_br, .. } => same(narrowed_read(then_br), narrowed_read(else_br)),
+        TypedExpr::Match { arms, .. } => {
+            let mut leaves = arms.iter().map(|a| narrowed_read(&a.body));
+            let first = leaves.next()?;
+            leaves.fold(first, same)
+        }
+        TypedExpr::Block { expr, .. } => narrowed_read(expr),
+        _ => None,
+    }
+}
+
+/// Drop the conversions of a [`narrowed_read`], leaving the caller's record.
+fn keep_natural(value: &mut TypedExpr, natural: &Type) {
+    match value {
+        TypedExpr::Coerce { expr, .. } => {
+            let span = expr.span();
+            let read = std::mem::replace(expr.as_mut(), TypedExpr::NullLit(span));
+            *value = read;
+        }
+        TypedExpr::If { then_br, else_br, result_type, .. } => {
+            keep_natural(then_br, natural);
+            keep_natural(else_br, natural);
+            *result_type = natural.clone();
+        }
+        TypedExpr::Match { arms, result_type, .. } => {
+            for arm in arms {
+                keep_natural(&mut arm.body, natural);
+            }
+            *result_type = natural.clone();
+        }
+        TypedExpr::Block { expr, ty, .. } => {
+            keep_natural(expr, natural);
+            *ty = natural.clone();
+        }
+        _ => {}
+    }
+}
+
+/// The [`narrowed_read`] that the `var` bound by `stmts[0]` starts as, when every later assignment to
+/// it reads the same layout.
+fn var_narrowed_read(stmts: &[TypedStmt], tail: &TypedExpr, slot: usize) -> Option<(Type, Type)> {
+    let Some(TypedStmt::Var { value, .. }) = stmts.first() else { return None };
+    let read = narrowed_read(value)?;
+    fn all(e: &TypedExpr, slot: usize, read: &(Type, Type)) -> bool {
+        if let TypedExpr::LocalSet { slot: s, value, .. } = e {
+            if *s == slot && narrowed_read(value).as_ref() != Some(read) {
+                return false;
+            }
+        }
+        let mut ok = true;
+        crate::container_safety::for_each_child(e, &mut |c| ok &= all(c, slot, read));
+        ok
+    }
+    let mut ok = all(tail, slot, &read);
+    for st in &stmts[1..] {
+        match st {
+            TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } | TypedStmt::Destructure { value, .. }
+            | TypedStmt::ArrayDestructure { value, .. } => ok &= all(value, slot, &read),
+            TypedStmt::Expr(e) => ok &= all(e, slot, &read),
+            _ => {}
+        }
+    }
+    ok.then_some(read)
+}
+
+/// Retype the `var` bound by `stmts[0]` and each assignment to it to the caller's record.
+fn keep_var_natural(stmts: &mut [TypedStmt], tail: &mut TypedExpr, slot: usize, natural: &Type) {
+    fn assignments(e: &mut TypedExpr, slot: usize, natural: &Type) {
+        for_each_child_mut(e, &mut |c| assignments(c, slot, natural));
+        if let TypedExpr::LocalSet { slot: s, value, ty, .. } = e {
+            if *s == slot {
+                keep_natural(value, natural);
+                *ty = natural.clone();
+            }
+        }
+    }
+    if let Some(TypedStmt::Var { value, ty, .. }) = stmts.first_mut() {
+        keep_natural(value, natural);
+        *ty = natural.clone();
+    }
+    for st in &mut stmts[1..] {
+        for_each_child_stmt_mut(st, &mut |c| assignments(c, slot, natural));
+    }
+    assignments(tail, slot, natural);
 }
 
 fn is_narrowing(natural: &Type, declared: &Type) -> bool {
     let (Type::Object { fields: nf, sealed: true, .. }, Type::Object { fields: df, sealed: true, .. }) = (natural, declared) else { return false };
-    nf != df && df.iter().all(|(k, t)| nf.get(k) == Some(t))
+    nf != df && df.iter().all(|(k, t)| nf.get(k).is_some_and(|n| n == t || is_narrowing(n, t)))
 }
 
-fn read_narrowed_seq(stmts: &mut [TypedStmt], tail: &mut TypedExpr, slot: usize, natural: &Type, declared: &Type, state: &MonoState<'_>) {
+fn read_narrowed_seq(stmts: &mut [TypedStmt], tail: &mut TypedExpr, slot: usize, natural: &Type, declared: &Type, shares: &SharesRecord<'_>) {
     for i in 0..stmts.len() {
         // An alias is the same record.
         let alias = match &mut stmts[i] {
@@ -5378,16 +5579,16 @@ fn read_narrowed_seq(stmts: &mut [TypedStmt], tail: &mut TypedExpr, slot: usize,
             _ => None,
         };
         match alias {
-            Some(alias) => read_narrowed_seq(&mut stmts[i + 1..], tail, alias, natural, declared, state),
-            None => for_each_child_stmt_mut(&mut stmts[i], &mut |c| read_narrowed(c, slot, natural, declared, state)),
+            Some(alias) => read_narrowed_seq(&mut stmts[i + 1..], tail, alias, natural, declared, shares),
+            None => for_each_child_stmt_mut(&mut stmts[i], &mut |c| read_narrowed(c, slot, natural, declared, shares)),
         }
     }
-    read_narrowed(tail, slot, natural, declared, state);
+    read_narrowed(tail, slot, natural, declared, shares);
 }
 
 /// Retype the reads of `slot`, which now holds the caller's record at `natural`: a field access or a
 /// call to a function with a record parameter uses it as it is, anything else converts it.
-fn read_narrowed(expr: &mut TypedExpr, slot: usize, natural: &Type, declared: &Type, state: &MonoState<'_>) {
+fn read_narrowed(expr: &mut TypedExpr, slot: usize, natural: &Type, declared: &Type, shares: &SharesRecord<'_>) {
     let is_slot = |e: &TypedExpr| matches!(e, TypedExpr::LocalGet { slot: s, .. } if *s == slot);
     let retype = |e: &mut TypedExpr| {
         if let TypedExpr::LocalGet { ty, .. } = e {
@@ -5403,32 +5604,26 @@ fn read_narrowed(expr: &mut TypedExpr, slot: usize, natural: &Type, declared: &T
         }
         TypedExpr::Index { object, key, .. } if is_slot(object) => {
             retype(object);
-            read_narrowed(key, slot, natural, declared, state);
+            read_narrowed(key, slot, natural, declared, shares);
+            read_field_at(expr, natural);
         }
-        TypedExpr::FieldGet { object, .. } if is_slot(object) => retype(object),
+        TypedExpr::FieldGet { object, .. } if is_slot(object) => {
+            retype(object);
+            read_field_at(expr, natural);
+        }
         TypedExpr::IndexSet { object, key, value, obj_ty, .. } if is_slot(object) => {
             retype(object);
             *obj_ty = natural.clone();
-            read_narrowed(key, slot, natural, declared, state);
-            read_narrowed(value, slot, natural, declared, state);
+            read_narrowed(key, slot, natural, declared, shares);
+            read_narrowed(value, slot, natural, declared, shares);
         }
         TypedExpr::Call { func, args, .. } => {
-            read_narrowed(func, slot, natural, declared, state);
-            let params = match func.as_ref() {
-                TypedExpr::LocalGet { slot: f, .. } => {
-                    match state.generics.get(&state.aliases.get(f).copied().unwrap_or(*f)).map(|g| &g.func) {
-                        Some(TypedExpr::Function { params, .. }) => Some(params),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
+            read_narrowed(func, slot, natural, declared, shares);
             for (i, arg) in args.iter_mut().enumerate() {
-                let shares = params.and_then(|p| p.get(i)).is_some_and(|p| lin_check::compat::record_bound_of(&p.ty).is_some());
-                if shares && is_slot(arg) {
+                if matches!(arg, TypedExpr::LocalGet { slot: s, .. } if *s == slot) && shares(func, i) {
                     retype(arg);
                 } else {
-                    read_narrowed(arg, slot, natural, declared, state);
+                    read_narrowed(arg, slot, natural, declared, shares);
                 }
             }
         }
@@ -5439,12 +5634,13 @@ fn read_narrowed(expr: &mut TypedExpr, slot: usize, natural: &Type, declared: &T
                 captured = true;
             }
             if captured {
-                read_narrowed(body, slot, natural, declared, state);
+                read_narrowed(body, slot, natural, declared, shares);
             }
         }
-        TypedExpr::Block { stmts, expr: tail, .. } => read_narrowed_seq(stmts, tail, slot, natural, declared, state),
-        _ => for_each_child_mut(expr, &mut |c| read_narrowed(c, slot, natural, declared, state)),
+        TypedExpr::Block { stmts, expr: tail, .. } => read_narrowed_seq(stmts, tail, slot, natural, declared, shares),
+        _ => for_each_child_mut(expr, &mut |c| read_narrowed(c, slot, natural, declared, shares)),
     }
+    access_in_place(expr);
 }
 
 /// The type field `k` has on a value of type `t` (every member of a union must have it).

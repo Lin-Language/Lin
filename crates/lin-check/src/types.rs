@@ -1020,6 +1020,9 @@ impl Type {
         fn typed(t: &Type) -> bool {
             !t.is_any_val() && !matches!(t, Type::Union(_))
         }
+        if Type::same_child_storage(inner_from, inner_to) {
+            return true;
+        }
         match (inner_from, inner_to) {
             (Type::Array(ef), Type::Array(et)) => Type::sum_type_eligible(et) && typed(ef),
             (Type::FixedArray(fs), Type::FixedArray(ts)) => {
@@ -1028,6 +1031,23 @@ impl Type {
                     && fs.iter().all(typed)
             }
             _ => false,
+        }
+    }
+
+    /// Whether `a` and `b` differ only in how they spell a recursive sum's child: the alias reference
+    /// or the sum itself, at any depth of lists, tuples and maps. Both are stored the same way, so a
+    /// value passes between them as it is.
+    pub fn same_child_storage(a: &Type, b: &Type) -> bool {
+        match (a, b) {
+            (Type::Named(n), other) | (other, Type::Named(n)) => {
+                a == b || Type::unique_sum_alias_body(n).is_some_and(|body| Type::same_sum_tags(&body, other))
+            }
+            (Type::Array(x), Type::Array(y)) => Type::same_child_storage(x, y),
+            (Type::FixedArray(xs), Type::FixedArray(ys)) => {
+                xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| Type::same_child_storage(x, y))
+            }
+            (Type::Map { value: x, .. }, Type::Map { value: y, .. }) => Type::same_child_storage(x, y),
+            _ => a == b,
         }
     }
 
