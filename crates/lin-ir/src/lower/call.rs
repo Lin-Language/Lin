@@ -225,6 +225,9 @@ pub(crate) fn lower_call(
         }
     }
     if !partial {
+        if let Some(rewritten) = crate::lower::from_entries::rewrite_from_entries(func, args, result_type, span, builder, ctx) {
+            return lower_expr(&rewritten, builder, ctx);
+        }
         if let Some(rewritten) = rewrite_zip_chain(func, args, result_type, span, builder, ctx) {
             return lower_expr(&rewritten, builder, ctx);
         }
