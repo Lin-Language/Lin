@@ -3089,6 +3089,8 @@ mod int_tagged_literals;
 mod sum_child_lists;
 #[path = "integration_topics/narrowed_variant_args.rs"]
 mod narrowed_variant_args;
+#[path = "integration_topics/match_held_raw.rs"]
+mod match_held_raw;
 #[path = "integration_topics/spread_sum_append.rs"]
 mod spread_sum_append;
 #[path = "integration_topics/sum_pattern_reads.rs"]

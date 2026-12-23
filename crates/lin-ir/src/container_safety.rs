@@ -15,7 +15,7 @@
 //!
 //! A fresh array literal is never aliased and is always accepted.
 
-use crate::anon_safety::{unfolded, may_hold_wider, container_pair, conversion_copies, judge, judge_copy, judge_layout, module_copy_writes, record_is_exact, set_decls, view_is_exact, Callee, CopyUse, Reject, RejectReason, Verdict};
+use crate::anon_safety::{unfolded, may_hold_wider, container_pair, conversion_copies, judge, judge_copy, judge_layout, module_copy_writes, record_is_exact, set_decls, is_narrowing, judge_nested_copies, NestedLoss, view_is_exact, Callee, CopyUse, Reject, RejectReason, Verdict};
 use lin_check::typed_ir::{TypedExpr, TypedModule, TypedParam, TypedStmt, TypedStringPart};
 use lin_check::types::Type;
 use lin_common::Diagnostic;
@@ -67,6 +67,9 @@ fn index_expr<'a>(e: &'a TypedExpr, ix: &mut ModIndex<'a>) {
         if ix.decl.get(slot).is_some_and(|d| d != ty) {
             ix.narrowed = true;
         }
+    }
+    if let TypedExpr::IndexSet { obj_ty, .. } = e {
+        ix.converting_call |= crate::anon_safety::is_choice(obj_ty);
     }
     if let TypedExpr::Call { func, args, .. } = e {
         if !ix.converting_call {
@@ -137,7 +140,7 @@ fn index_stmt<'a>(s: &'a TypedStmt, ix: &mut ModIndex<'a>) {
 }
 
 /// Every direct child expression of `expr`, including statement values and branch bodies.
-fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
+pub(crate) fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
     match expr {
         TypedExpr::BinaryOp { left, right, .. } => {
             f(left);
@@ -475,12 +478,17 @@ impl<'a> Pass<'a> {
     fn check_narrowed_copies(&self, key: &str, out: &mut Vec<Diagnostic>) {
         let Some(m) = self.module(key) else { return };
         let ix = self.index_of(key);
-        let returning_copy = ix.fns.values().any(|f| self.returned_copy(key, f).is_some());
+        let returning_copy = ix.fns.values().any(|f| self.returned_copy(key, f).is_some())
+            || !ix.imports.is_empty()
+            || ix.fns.values().any(|f| takes_record(f));
         if !ix.narrowed && !ix.converting_call && !returning_copy {
             return;
         }
-        let returned_copy = |f: &TypedExpr| match self.resolve(key, f) {
-            Res::Def { func, module, .. } => self.returned_copy(&module, func),
+        let returned_copy = |f: &TypedExpr, args: &[TypedExpr]| match self.resolve(key, f) {
+            Res::Def { func, module, .. } => self.returned_copy(&module, func).or_else(|| {
+                let args: Vec<Type> = args.iter().map(|a| strip_coerce(a).ty()).collect();
+                self.returned_part(&module, func, &args, 0).filter(|(d, n)| is_narrowing(n, d))
+            }),
             _ => None,
         };
         let classify = |f: &TypedExpr| self.classify(key, f);
@@ -502,18 +510,107 @@ impl<'a> Pass<'a> {
             }
             let may = may_hold_wider(caller, declared);
             let returned = path.starts_with(crate::anon_safety::RETURNED_COPY);
+            let choice = crate::anon_safety::is_choice(declared);
             let message = match (may, returned) {
+                (false, false) if choice => format!("this writes to a copy: putting a {caller} into a `{declared}` copies it, so the write would not reach the original value"),
                 (true, true) => format!("this write may go to a copy: the function returns a {caller} as its declared `{declared}`, which holds exactly its own fields, so the result is a copy unless the function built it as exactly that type"),
                 (false, true) => format!("this writes to a copy: the function returns a {caller} that it converts to its declared `{declared}` (which holds exactly its own fields), so the write would not reach the {caller}"),
                 (true, false) => format!("this write may go to a copy: the value is a {caller} narrowed to `{declared}`, which holds exactly its own fields, so it is a copy unless the value was built as exactly that type"),
                 (false, false) => format!("this writes to a copy: the value is a {caller} that was converted to a `{declared}` (which holds exactly its own fields), so the write would not reach the original value"),
             };
-            let help = if returned {
+            let help = if choice {
+                "put a copy of your own into the union (`{ ...value }`), or give the union a member that types the value's fields as they are, which shares it".to_string()
+            } else if returned {
                 format!("declare the function's return type as `{caller}` so it returns the record itself, or have the function build its own copy of it (`{{ ...value }}`)")
             } else {
                 format!("write through the name that was tested (`name[\"field\"] = ..` changes the original), or make the copy explicit with an annotation (`val copy: {declared} = ..`)")
             };
             out.push(lost_write(r.span, may, message).with_help(help));
+        }
+    }
+
+    /// The record type `def` returns and the type of the nested record of a record parameter it
+    /// converts to it, when its arguments are typed `args`: the caller then gets a copy.
+    fn returned_part(&self, key: &str, def: &TypedExpr, args: &[Type], depth: usize) -> Option<(Type, Type)> {
+        let TypedExpr::Function { params, body, ret_type, .. } = def else { return None };
+        let mut env: HashMap<usize, Type> = HashMap::new();
+        let mut whole: HashSet<usize> = HashSet::new();
+        for (p, a) in params.iter().zip(args) {
+            if lin_check::compat::record_bound_of(&p.ty).is_some() && matches!(unfolded(a), Type::Object { .. }) {
+                env.insert(p.slot, a.clone());
+                whole.insert(p.slot);
+            }
+        }
+        if whole.is_empty() || depth > 3 {
+            return None;
+        }
+        self.bind_parts(key, body, &mut env, &mut whole, depth);
+        let mut found: Option<(Type, Type)> = None;
+        let mut judge = |leaf: &TypedExpr| {
+            let inner = strip_coerce(leaf);
+            if found.is_some() || matches!(inner, TypedExpr::LocalGet { slot, .. } if whole.contains(slot)) {
+                return;
+            }
+            let Some(natural) = self.part_type(key, inner, &env, depth) else { return };
+            let declared = if matches!(unfolded(ret_type), Type::Object { .. }) { ret_type.clone() } else { leaf.ty() };
+            if is_narrowing(&natural, &declared) {
+                found = Some((declared, natural));
+            }
+        };
+        leaves_of(body, &mut judge);
+        returns_of(body, &mut |r| leaves_of(r, &mut judge));
+        found
+    }
+
+    fn bind_parts(&self, key: &str, e: &TypedExpr, env: &mut HashMap<usize, Type>, whole: &mut HashSet<usize>, depth: usize) {
+        if let TypedExpr::Block { stmts, .. } = e {
+            for s in stmts {
+                if let TypedStmt::Val { slot, value, annotated: false, .. } | TypedStmt::Var { slot, value, .. } = s {
+                    if matches!(strip_coerce(value), TypedExpr::LocalGet { slot: s, .. } if whole.contains(s)) {
+                        whole.insert(*slot);
+                    }
+                    if let Some(t) = self.part_type(key, value, env, depth) {
+                        env.insert(*slot, t);
+                    }
+                }
+            }
+        }
+        if !matches!(e, TypedExpr::Function { .. }) {
+            for_each_child(e, &mut |c| self.bind_parts(key, c, env, whole, depth));
+        }
+    }
+
+    /// The type of the caller's record that `e` evaluates to, when it is a parameter or a part of one.
+    fn part_type(&self, key: &str, e: &TypedExpr, env: &HashMap<usize, Type>, depth: usize) -> Option<Type> {
+        let field = |object: &TypedExpr, name: &str| match unfolded(&self.part_type(key, object, env, depth)?) {
+            Type::Object { fields, .. } => fields.get(name).cloned(),
+            _ => None,
+        };
+        match e {
+            TypedExpr::LocalGet { slot, .. } => env.get(slot).cloned(),
+            TypedExpr::Coerce { expr, .. } => self.part_type(key, expr, env, depth),
+            TypedExpr::FieldGet { object, field: f, .. } => field(object, f),
+            TypedExpr::Index { object, key: k, .. } => match strip_coerce(k) {
+                TypedExpr::StringLit(k, ..) => field(object, k),
+                _ => None,
+            },
+            TypedExpr::Block { expr, .. } => self.part_type(key, expr, env, depth),
+            TypedExpr::If { then_br, else_br, .. } => {
+                self.part_type(key, then_br, env, depth).or_else(|| self.part_type(key, else_br, env, depth))
+            }
+            TypedExpr::Match { arms, .. } => arms.iter().find_map(|a| self.part_type(key, &a.body, env, depth)),
+            TypedExpr::Call { func, args, .. } => {
+                let Res::Def { func: def, module, .. } = self.resolve(key, func) else { return None };
+                let TypedExpr::Function { params, .. } = def else { return None };
+                let types: Vec<Type> = args.iter().map(|a| self.part_type(key, a, env, depth).unwrap_or_else(|| strip_coerce(a).ty())).collect();
+                // A record parameter handed back is the argument itself; a part of it is a copy.
+                self.returned_part(&module, def, &types, depth + 1).map(|(_, n)| n).or_else(|| {
+                    let TypedExpr::Function { body, .. } = def else { return None };
+                    let TypedExpr::LocalGet { slot, .. } = strip_coerce(body) else { return None };
+                    params.iter().position(|p| p.slot == *slot).and_then(|i| types.get(i).cloned())
+                })
+            }
+            _ => None,
         }
     }
 
@@ -524,7 +621,8 @@ impl<'a> Pass<'a> {
     /// origin includes the inline return type, so a write through the result is a warning.
     fn returned_copy(&self, key: &str, def: &TypedExpr) -> Option<(Type, Type)> {
         let TypedExpr::Function { params, body, ret_type, .. } = def else { return None };
-        if !matches!(unfolded(ret_type), Type::Object { .. }) {
+        let choice = crate::anon_safety::is_choice(ret_type);
+        if !matches!(unfolded(ret_type), Type::Object { .. }) && !choice {
             return None;
         }
         let ix = self.index_of(key);
@@ -535,7 +633,8 @@ impl<'a> Pass<'a> {
             let inner = strip_coerce(leaf);
             let is_param = |slot: usize| params.iter().any(|p| p.slot == slot);
             let shared = match inner {
-                TypedExpr::LocalGet { slot, .. } => outer.contains(slot) && !is_param(*slot),
+                TypedExpr::LocalGet { slot, .. } if choice => is_param(*slot) || outer.contains(slot),
+                TypedExpr::LocalGet { slot, .. } => !is_param(*slot) && outer.contains(slot),
                 TypedExpr::FieldGet { .. } | TypedExpr::Index { .. } => root_slot(inner).is_some_and(|r| outer.contains(&r) || is_param(r)),
                 TypedExpr::Call { func, .. } => matches!(self.resolve(key, func), Res::Def { .. }) && !self.is_fresh_result(key, inner, 0),
                 _ => false,
@@ -552,7 +651,7 @@ impl<'a> Pass<'a> {
         if origins.is_empty() {
             return None;
         }
-        if exact {
+        if exact && !choice {
             let Type::Object { fields, .. } = unfolded(ret_type) else { return None };
             origins.push(Type::object_sealing(fields));
         }
@@ -719,7 +818,13 @@ impl<'a> Pass<'a> {
         };
         let may = may_hold_wider(&origin, &declared);
         let sum = Type::sum_type_eligible(&unfolded(&declared));
-        let holds = if sum { "a sum, which stores its own copy of a variant's fields" } else { "which holds exactly its own fields" };
+        let holds = if sum {
+            "a sum, which stores its own copy of a variant's fields"
+        } else if crate::anon_safety::is_choice(&declared) {
+            "a union that has to copy it"
+        } else {
+            "which holds exactly its own fields"
+        };
         let message = if may {
             format!("{who} is a {origin}, and {callee} takes a `{declared}`, {holds}, so the call may pass a copy of {who}; {callee} writes `{pname}{path}`, and that write may not reach {who}")
         } else {
@@ -729,6 +834,8 @@ impl<'a> Pass<'a> {
         let d = if same_file { d.with_note(w.span, format!("the write through `{}`", pname)) } else { d };
         let help = if !sum && matches!(declared, Type::Object { .. }) && Type::sum_type_eligible(&unfolded(&origin)) {
             format!("a variant of a sum is stored in the sum's own node, which no record parameter can share: to change {who}, write to it where `is` has narrowed it (`{copy_of}[key] = value`), or pass the whole sum and test it inside the function; to change a copy, make it first (`val copy: {declared} = {copy_of}`) and pass that")
+        } else if !sum && crate::anon_safety::is_choice(&declared) {
+            format!("put a copy of your own into the union (`{{ ...{copy_of} }}`), or give the union a member that types {who}'s fields as they are, which shares it")
         } else if sum {
             format!("a sum value is its own node, not the `{origin}` record it was built from, so no parameter of the sum type can share {who}: take the variant where the function writes (`{pname}: {origin}`), or build the sum first (`val sum: {declared} = {copy_of}`), pass that and read the result from `sum`")
         } else {
@@ -1364,6 +1471,57 @@ fn is_fresh(e: &TypedExpr) -> bool {
         TypedExpr::MakeObject { .. } | TypedExpr::MakeArray { .. } => true,
         TypedExpr::Coerce { expr, .. } => is_fresh(expr),
         _ => false,
+    }
+}
+
+fn takes_record(f: &TypedExpr) -> bool {
+    matches!(f, TypedExpr::Function { params, .. } if params.iter().any(|p| lin_check::compat::record_bound_of(&p.ty).is_some()))
+}
+
+/// What a specialised body does with copies of nested records of its record parameters.
+pub(crate) struct NestedCheck<'a> {
+    pass: Pass<'a>,
+}
+
+impl<'a> NestedCheck<'a> {
+    pub(crate) fn new(main: &'a TypedModule, imports: &'a HashMap<String, TypedModule>) -> Self {
+        set_decls(std::iter::once(main).chain(imports.values()));
+        NestedCheck { pass: Pass { main, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()) } }
+    }
+
+    /// Whether the function `func` names, in the module `origin`, takes the caller's own record at `idx`.
+    pub(crate) fn takes_record(&self, origin: Option<&str>, func: &TypedExpr, idx: usize) -> bool {
+        self.pass.takes_caller_record(origin.unwrap_or(MAIN), func, idx)
+    }
+
+    /// The first of `func`'s parameters at the positions `records` whose nested copies lose a write.
+    /// `func` is specialised from the module `origin` (`None`: the module being compiled), in whose
+    /// slots its calls are written.
+    pub(crate) fn judge(&self, origin: Option<&str>, func: &TypedExpr, records: &[usize]) -> Option<(String, NestedLoss)> {
+        let TypedExpr::Function { params, body, .. } = func else { return None };
+        let key = origin.unwrap_or(MAIN);
+        let pass = &self.pass;
+        pass.copy_visiting.borrow_mut().clear();
+        let classify = |f: &TypedExpr| pass.classify(key, f);
+        let anon_fn = |f: &TypedExpr| match pass.resolve(key, f) {
+            Res::Def { func, .. } => Some(pass.shared_fn(func)),
+            _ => None,
+        };
+        let sub = |f: &TypedExpr, i: usize, r: &Type| pass.judge_call(key, f, i, r);
+        let copy_sub = |f: &TypedExpr, i: usize, d: &Type, c: &Type| {
+            pass.copy_visiting.borrow_mut().clear();
+            pass.copy_use(key, f, i, d, c)
+        };
+        let returned_copy = |f: &TypedExpr, args: &[TypedExpr]| match pass.resolve(key, f) {
+            Res::Def { func, module, .. } => {
+                let args: Vec<Type> = args.iter().map(|a| strip_coerce(a).ty()).collect();
+                pass.returned_part(&module, func, &args, 0).filter(|(d, n)| is_narrowing(n, d))
+            }
+            _ => None,
+        };
+        records.iter().filter_map(|i| params.get(*i)).find_map(|p| {
+            judge_nested_copies(body, p, &classify, &anon_fn, &sub, &copy_sub, &returned_copy).map(|loss| (p.name.clone(), loss))
+        })
     }
 }
 

@@ -871,10 +871,14 @@ spread list the fields in the order of the type they are read at. Arrays *of* re
 are pointer-backed (each element a shared sealed pointer), so `push` shares rather
 than copies. Records have **reference semantics** — `val b = a` makes `b` and `a`
 the same record, and mutation through a parameter is visible to all aliases.
-A record put into a union with `Null`, `Error` or other record types is that same record, not a
-copy: a write made through the union is seen by every other holder. (A record converted to a type
-with other fields is still a copy, as below, and so is a record that could itself pass `is Error`,
-because of its `type` field, put into a union with `Error`.)
+A record put into a union, `R | U` for any `U`, is that same record, not a copy, in whatever place
+holds the union (a binding, a field, a list or tuple element, a map value): a write made through one is
+seen by every other holder. That holds however the union's record members type its fields: a write through
+a member that the record's own field cannot hold (`null` into a `String`) is a runtime error. It is a
+converted copy, as below, only where the record cannot stay itself: when `U` includes a `{ String: T }`
+map, which a record can be taken for and which accepts new keys; when `U` includes a record type the
+record could be taken for that is not held by layout, as `Error` is for a record whose `type` field could
+read `"error"`; and in a tagged sum type.
 Every record is mutable: there is no `mut` or read-only modifier. The compiler infers which
 record types no code of the program ever writes and may then hold such a record by value
 instead of by reference (`docs/PERFORMANCE.md` § Immutability inference and § Copy records); a record that is never written behaves the same
@@ -961,6 +965,15 @@ Each parameter is compared per call with the caller's type, part by part:
   error naming the function, the field and both types. The write may be indirect (through `val b = a`, a closure,
   a value the parameter was stored in, a function it was passed to);
 - a function that returns or stores a differently typed part without writing receives a copy instead.
+
+The nested records of the parameter are the caller's too. A record read out of it (`h["r"]`, `h["a"]["b"]`), directly or
+bound by a `val`, a destructuring, a `var` only ever assigned such reads, or an `if` or `match` over them, is the caller's
+record, and so is one passed on to another inline record parameter: a write through it reaches the caller. Any other use of a
+nested record that the caller types with more fields (handing it to a parameter of a named record type or a generic,
+putting it in a new record or array, returning it from a function) works on a copy holding the declared fields. Reading
+a copy is allowed. A write that would go to one, and storing or passing one where later writes cannot be followed, is a
+compile error for such a caller. An annotated `val` or `var` converts the record to that type: for such a caller it is a copy of its own, which may be written
+and stored; for a caller whose record has exactly those fields it is the same record.
 
 A union argument whose members all have the declared fields instantiates at the union; reading a field common to
 the members reads it from whichever member the value is.
@@ -1840,7 +1853,7 @@ Narrowing is invalidated on the first assignment to a `var` whose narrowed type 
 
 A structural `is` test on a value whose type has exactly one record member that can match (`user is Named`, with `User = { "name": String | Null }` and `Named = { "name": String }`; the value may be a `User`, a `User | Int32`, a union with `Error` or `Null`, or any record whose field types the test tightens) keeps the value as that **same record**. It is not converted, so writes through the narrowed name change the real record, and every field the test tightens gets a place fact (`user["name"]` is `String`). Reads of such a field come straight from the stored record, and a write `user["name"] = "Bob"` changes it. A fact ends like an index-place fact (and, like a null-test fact, survives a read-only library call; a fact from an assignment ends at any call): by a reassignment, by a write through another name whose value may not fit the fact's type (a write of `null` or of a differently typed value; a write to another field leaves it), by a function-literal boundary, and by a call, except a call to a library function that only reads its arguments (`print`, `length`, string and number functions) and is not replaced by a mock. A use of the whole value (`greet(user)`, `val n: Named = user`) converts it as for any value, and is accepted only while every fact still holds; when one was dropped, the error names the write or call that dropped it. Sum types with a discriminator, exact members, maps, and fields whose type is itself a sum get no facts and narrow as before. A map narrowed by `is Named` is read and written as the map.
 
-When the tested value is a boxed union or an `AnyVal`, a binding `val v = user` inside the arm keeps the boxed value with the narrowed type whenever `v` is written in its block, so the write changes the real record; a `v` that is only read is an ordinary projection. A record put into a union whose named member it fits is stored as the caller's own record, wherever it flows in (an argument, `push`, a field, an array element, a return), so narrowing to that member shares it. (Assigning into an element of a union array, `a[0] = user`, stores an explicit copy as for any declared array element type; the nodes of a sum type such as `A | B` with tagged variants are converted copies, and writing to one through a call is the compile error of §5.9.1.) Any other use that would write to a converted copy of the narrowed value is the compile error of §5.9.1.
+When the tested value is a boxed union or an `AnyVal`, a binding `val v = user` inside the arm keeps the boxed value with the narrowed type whenever `v` is written in its block, so the write changes the real record; a `v` that is only read is an ordinary projection. A record put into a union whose named member it fits is stored as the caller's own record, wherever it flows in (an argument, `push`, a field, an array element, a return), so narrowing to that member shares it. (So is assigning into an element of a union array or a union map value, `a[0] = user`; the nodes of a sum type such as `A | B` with tagged variants are converted copies, and writing to one through a call is the compile error of §5.9.1.) Any other use that would write to a converted copy of the narrowed value is the compile error of §5.9.1.
 
 ```txt
 val user: User | Int32 = { "name": "Al" }
@@ -2890,7 +2903,7 @@ A promise (`Promise<T>`) represents a value of type `T` being computed on anothe
 
 #### 24.2.1 Spawning
 
-`async` spawns a thunk on a new OS thread and immediately returns a promise:
+`async` runs a thunk on a thread of its own and immediately returns a promise. A thread that has finished one thunk may be reused for a later one:
 
 ```txt
 val p = async(() => 1 + 1)
@@ -3050,7 +3063,7 @@ val data = await(p)
 
 ### 24.5 Thread Pools
 
-By default each `async` call spawns a new OS thread. For high-fan-out work, a thread pool distributes tasks across a fixed number of threads:
+By default each running `async` thunk has an OS thread to itself. For high-fan-out work, a thread pool distributes tasks across a fixed number of threads:
 
 ```txt
 threadPool: (Int32) => ThreadPool

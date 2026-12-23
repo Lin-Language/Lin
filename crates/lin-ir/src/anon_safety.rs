@@ -107,6 +107,8 @@ pub struct CopyUse {
     pub returned: bool,
     /// The copy is stored into something that outlives the call.
     pub kept: bool,
+    /// The declared type and path of the first copy found stored or handed on.
+    pub kept_copy: Option<(Type, String)>,
     /// The copy is handed to a function that cannot be looked into.
     pub passed_unknown: Option<Span>,
 }
@@ -125,9 +127,18 @@ pub const RETURNED_COPY: &str = "\u{21a9}";
 
 /// The declared record return type of a known function and the type of the shared record it converts to that
 /// type, when its result is such a copy.
-pub type ReturnedCopyFn<'a> = dyn Fn(&TypedExpr) -> Option<(Type, Type)> + 'a;
+pub type ReturnedCopyFn<'a> = dyn Fn(&TypedExpr, &[TypedExpr]) -> Option<(Type, Type)> + 'a;
 
 pub type LayoutSub<'a> = dyn Fn(&TypedExpr, usize, &Type) -> Option<Reject> + 'a;
+
+fn first_copied(k: &Kind) -> Option<(Type, String)> {
+    match k {
+        Kind::Copied(declared, _, path) => Some((declared.clone(), path.clone())),
+        Kind::Cell(fs) => fs.iter().find_map(|(_, k)| first_copied(k)),
+        Kind::Elems(k) | Kind::AtT(k) => first_copied(k),
+        _ => None,
+    }
+}
 
 fn contains_copied(k: &Kind) -> bool {
     match k {
@@ -159,6 +170,40 @@ pub fn unfolded(t: &Type) -> Type {
     t
 }
 
+/// The type of an element of a list or a value of a map.
+fn element_type(container: &Type) -> Option<Type> {
+    match unfolded(&non_null(container)) {
+        Type::Array(elem) => Some(*elem),
+        Type::Map { value, .. } => Some(*value),
+        _ => None,
+    }
+}
+
+/// Whether the record `value`, which someone else still holds, is copied as it enters a union.
+pub fn copied_into_choice(value: &TypedExpr, from: &Type, to: &Type) -> bool {
+    held_elsewhere(value)
+        && is_choice(to)
+        && matches!(unfolded(from), Type::Object { .. })
+        && conversion_copies(from, to)
+}
+
+/// Whether the value of `e` can be one that something else also holds.
+fn held_elsewhere(e: &TypedExpr) -> bool {
+    match e {
+        TypedExpr::LocalGet { .. } | TypedExpr::Index { .. } | TypedExpr::FieldGet { .. } => true,
+        TypedExpr::Coerce { expr, .. } | TypedExpr::Block { expr, .. } => held_elsewhere(expr),
+        TypedExpr::If { then_br, else_br, .. } => held_elsewhere(then_br) || held_elsewhere(else_br),
+        TypedExpr::Match { arms, .. } => arms.iter().any(|a| held_elsewhere(&a.body)),
+        _ => false,
+    }
+}
+
+/// A union with two or more members besides `Null` names no one record type, so annotating it does not
+/// ask for a copy.
+pub fn is_choice(t: &Type) -> bool {
+    matches!(unfolded(&non_null(t)), Type::Union(_)) && !Type::sum_type_eligible(&unfolded(t))
+}
+
 /// Whether a value of type `from` handed to a slot of type `to` is the same value there (`false`) or
 /// a converted copy (`true`). Only records, and arrays and maps of them, are ever copied. Whether the
 /// crossing changes the representation is the lowering's own conversion plan; a record leaving a
@@ -182,11 +227,11 @@ fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
     if same_shape(&f, &t) || same_shape(&t, &f) {
         return false;
     }
-    // A record put into `R | Error` is converted as it would be into `R`.
+    // A record put into a union is that record unless the union has to copy it.
     if let Type::Union(ms) = &t {
-        let (errors, others): (Vec<&Type>, Vec<&Type>) = ms.iter().partition(|m| unfolded(m).is_error_shape());
-        if let ([record], false, Type::Object { .. }) = (others.as_slice(), errors.is_empty(), &f) {
-            return !f.is_error_shape() && conversion_copies_at(&f, record, depth + 1);
+        let has_record = ms.iter().any(|m| Type::sealed_fields(&unfolded(m)).is_some());
+        if Type::sealed_fields(&f).is_some() && has_record && !Type::sum_type_eligible(&t) {
+            return !t.union_keeps_record_packed(&f);
         }
     }
     match (&f, &t) {
@@ -470,6 +515,11 @@ struct Walker<'a> {
     shares: Option<&'a SharesFn<'a>>,
     /// A call of a known function whose declared record return converts a shared record to a copy.
     returned_copy: Option<&'a ReturnedCopyFn<'a>>,
+    /// Set when judging a specialised body: the slots holding a record parameter or a part of one.
+    /// A conversion of a nested record read from them to fewer fields is a copy of the caller's record.
+    nested: Option<HashMap<usize, String>>,
+    /// Slots bound inside the body.
+    bound: HashSet<usize>,
 }
 
 fn is_fresh_literal(e: &TypedExpr) -> bool {
@@ -481,6 +531,15 @@ fn is_fresh_literal(e: &TypedExpr) -> bool {
 }
 
 impl Walker<'_> {
+    fn derive(&mut self, slot: usize, value: &TypedExpr) {
+        if let Some(roots) = &mut self.nested {
+            if derived(roots, value) {
+                let path = part_path(roots, value).unwrap_or_default();
+                roots.insert(slot, path);
+            }
+        }
+    }
+
     /// Join of two branches. Only one view can be tracked, so two different ones make the result
     /// opaque: it is then treated as escaping and as written through, which no longer shares.
     fn merge(&mut self, a: Kind, b: Kind) -> Kind {
@@ -510,6 +569,33 @@ impl Walker<'_> {
             (Kind::Exact, Kind::Exact) => Kind::Exact,
             (Kind::AtT(k), _) | (_, Kind::AtT(k)) => *k,
             (c @ Kind::Copied(..), _) | (_, c @ Kind::Copied(..)) => c,
+        }
+    }
+
+    /// The kind of `value` once it sits in a slot of type `slot`: a union may have to copy it.
+    fn enters(&self, value: &TypedExpr, slot: Option<&Type>, k: Kind) -> Kind {
+        match slot {
+            Some(slot) if self.decl.is_some() && matches!(k, Kind::Plain) && copied_into_choice(value, &value.ty(), slot) => {
+                Kind::Copied(slot.clone(), value.ty(), String::new())
+            }
+            _ => k,
+        }
+    }
+
+    /// A local list or map that a converted copy was stored into hands copies back.
+    fn holds(&mut self, container: &TypedExpr, copy: &Kind) {
+        let mut inner = container;
+        while let TypedExpr::Coerce { expr, .. } = inner {
+            inner = expr;
+        }
+        if let (true, TypedExpr::LocalGet { slot, .. }) = (self.decl.is_some(), inner) {
+            self.env.insert(*slot, Kind::Elems(Box::new(copy.clone())));
+        }
+    }
+
+    fn note_kept(&mut self, k: &Kind) {
+        if self.copy_use.kept_copy.is_none() {
+            self.copy_use.kept_copy = first_copied(k);
         }
     }
 
@@ -795,6 +881,8 @@ impl Walker<'_> {
             layout_sub: None,
             shares: None,
             returned_copy: None,
+            nested: None,
+            bound: HashSet::new(),
         };
         let top = w.eval(&body);
         w.escape(&top);
@@ -803,8 +891,9 @@ impl Walker<'_> {
 
     fn eval(&mut self, e: &TypedExpr) -> Kind {
         let k = self.eval_inner(e);
-        // A write through a narrowing of a boxed value reads the stored value at the dynamic type.
-        let k = if matches!(k, Kind::Copied(..)) && e.ty().is_any_val() { k } else { Self::norm(k, &e.ty()) };
+        // A write through a narrowing of a boxed value reads the stored value at the dynamic type, and a
+        // generic function hands a copy on at its type parameter.
+        let k = if matches!(k, Kind::Copied(..)) && (e.ty().is_any_val() || matches!(e.ty(), Type::TypeVar(_))) { k } else { Self::norm(k, &e.ty()) };
         match (&k, e.ty()) {
             (Kind::View(..), Type::TypeVar(id)) if lin_check::compat::record_bound(id).is_some() => Kind::AtT(Box::new(k)),
             _ => k,
@@ -860,9 +949,18 @@ impl Walker<'_> {
                 let kk = self.eval(key);
                 self.escape(&kk);
                 let kv = self.eval(value);
+                let slot = match (unfolded(&object.ty()), key.as_ref()) {
+                    (Type::FixedArray(positions), TypedExpr::IntLit(i, ..)) => usize::try_from(*i).ok().and_then(|i| positions.get(i).cloned()),
+                    _ => element_type(&object.ty()),
+                };
+                let kv = self.enters(value, slot.as_ref(), kv);
                 self.escape(&kv);
+                if let Kind::Copied(..) = kv {
+                    self.holds(object, &kv);
+                }
                 if contains_copied(&kv) && !matches!(ko, Kind::Cell(_) | Kind::Elems(_)) {
                     self.copy_use.kept = true;
+                    self.note_kept(&kv);
                 }
                 match (&ko, Self::key_sel(key)) {
                     (Kind::View(Type::Object { .. }, _, _), None) => {
@@ -934,6 +1032,15 @@ impl Walker<'_> {
                             }
                         }
                     }
+                    // Likewise a callback over an array that holds copies of the caller's records.
+                    if element_view.is_none() {
+                        if let Kind::Elems(ek) = &k {
+                            if let (true, Kind::Copied(declared, ..)) = (self.nested.is_some(), &**ek) {
+                                element_view = Some((declared.clone(), (**ek).clone()));
+                                element_tv = param_tys.get(i).and_then(element_type_param);
+                            }
+                        }
+                    }
                     // A record handed to a record parameter is either laid out as that parameter
                     // declares (so the callee's writes fit) or copied into it.
                     let callee = if matches!(param_tys.get(i), Some(Type::Object { .. })) || param_tys.get(i).is_some_and(|t| lin_check::compat::record_bound_of(t).is_some()) { Callee::Anon } else { callee.clone() };
@@ -947,8 +1054,15 @@ impl Walker<'_> {
                     if let Callee::Library { writes, keeps, .. } = &callee {
                         if !writes.contains(&i) {
                             if keeps.contains(&i) {
+                                if let Some(into) = writes.first().and_then(|&w| args.get(w)) {
+                                    let k = self.enters(a, element_type(&into.ty()).as_ref(), k.clone());
+                                    if let Kind::Copied(..) = k {
+                                        self.holds(into, &k);
+                                    }
+                                }
                                 self.escape(&k);
                                 self.copy_use.kept |= contains_copied(&k);
+                                self.note_kept(&k);
                             }
                             continue;
                         }
@@ -967,6 +1081,9 @@ impl Walker<'_> {
                             match (self.copy_sub.unwrap())(func, i, p, l) {
                                 Some(u) => {
                                     self.copy_use.kept |= u.kept;
+                                    if u.kept || u.passed_unknown.is_some() {
+                                        self.note_kept(&k);
+                                    }
                                     if u.returned {
                                         ret_copied = Some(k.clone());
                                     }
@@ -989,6 +1106,7 @@ impl Walker<'_> {
                                 None => {
                                     if self.copy_use.passed_unknown.is_none() {
                                         self.copy_use.passed_unknown = Some(*span);
+                                        self.note_kept(&k);
                                     }
                                 }
                             }
@@ -1043,7 +1161,7 @@ impl Walker<'_> {
                 if let Some(k) = ret_copied {
                     return k;
                 }
-                if let Some((declared, origin)) = self.returned_copy.and_then(|f| f(func)) {
+                if let Some((declared, origin)) = self.returned_copy.and_then(|f| f(func, args)) {
                     return Kind::Copied(declared, origin, RETURNED_COPY.to_string());
                 }
                 Kind::Plain
@@ -1056,8 +1174,12 @@ impl Walker<'_> {
             }
             TypedExpr::LocalSet { slot, value, .. } => {
                 let k = self.eval(value);
+                let k = self.enters(value, self.decl.and_then(|d| d.get(slot)), k);
                 self.escape(&k);
+                self.derive(*slot, value);
                 if let c @ Kind::Copied(..) = strip_t(k) {
+                    self.copy_use.kept |= self.nested.is_some() && !self.bound.contains(slot);
+                    self.note_kept(&c);
                     self.env.insert(*slot, c);
                 }
                 Kind::Plain
@@ -1079,6 +1201,9 @@ impl Walker<'_> {
                         TypedMatchPattern::Else => {}
                     }
                     self.may_alias.extend(slots.iter().copied());
+                    for s in &slots {
+                        self.derive(*s, scrutinee);
+                    }
                     match &ks {
                         Kind::Exact => {
                             for s in &slots {
@@ -1123,16 +1248,33 @@ impl Walker<'_> {
                 self.fn_depth -= 1;
                 self.escape(&k);
                 self.copy_use.kept |= contains_copied(&k);
+                self.note_kept(&k);
                 Kind::Plain
             }
             TypedExpr::Return { value, .. } => {
                 let k = self.eval(value);
                 self.escape(&k);
+                self.copy_use.kept |= self.nested.is_some() && holds_copied(&k);
+                self.note_kept(&k);
                 self.copy_use.returned |= self.fn_depth == 0 && contains_copied(&k);
                 self.copy_use.kept |= self.fn_depth > 0 && contains_copied(&k);
                 Kind::Plain
             }
-            TypedExpr::Coerce { expr, .. } => self.eval(expr),
+            TypedExpr::Coerce { expr, from, to, .. } => {
+                let k = self.eval(expr);
+                if let Some(roots) = &self.nested {
+                    if is_narrowing(from, to) {
+                        if let Some(path) = part_path(roots, expr) {
+                            return Kind::Copied(to.clone(), from.clone(), path);
+                        }
+                    }
+                }
+                if self.decl.is_some() && matches!(k, Kind::Plain) && copied_into_choice(expr, from, to) {
+                    Kind::Copied(to.clone(), from.clone(), String::new())
+                } else {
+                    k
+                }
+            }
             TypedExpr::BinaryOp { left, right, .. } => {
                 let a = self.eval(left);
                 let b = self.eval(right);
@@ -1156,8 +1298,14 @@ impl Walker<'_> {
                         cell.push((k, kind));
                     }
                 };
+                // A record's own field holds the record it is given; only a map may store a copy.
+                let slot = match unfolded(&e.ty()) {
+                    Type::Map { value, .. } => Some(*value),
+                    _ => None,
+                };
                 for (k, v) in fields {
                     let kind = self.eval(v);
+                    let kind = self.enters(v, slot.as_ref(), kind);
                     entry(&mut cell, k.clone(), kind);
                 }
                 for sp in spreads {
@@ -1186,20 +1334,43 @@ impl Walker<'_> {
                         Kind::Elems(_) | Kind::Plain | Kind::AtT(_) | Kind::Copied(..) => {}
                     }
                 }
+                let mut computed = None;
                 for (k, v) in computed_fields {
-                    self.eval_all([k, v]);
+                    self.eval_all([k]);
+                    let kind = self.eval(v);
+                    let kind = self.enters(v, slot.as_ref(), kind);
+                    self.escape(&kind);
+                    if let Kind::Copied(..) = kind {
+                        computed = Some(Kind::Elems(Box::new(kind)));
+                    }
                 }
-                if cell.is_empty() { Kind::Plain } else { Kind::Cell(cell) }
+                match computed {
+                    Some(k) if cell.is_empty() => k,
+                    _ if cell.is_empty() => Kind::Plain,
+                    _ => Kind::Cell(cell),
+                }
             }
             TypedExpr::MakeArray { elements, spreads, .. } => {
                 let mut elem = Kind::Plain;
-                for e in elements {
+                let ty = e.ty();
+                for (i, e) in elements.iter().enumerate() {
                     let k = self.eval(e);
+                    let slot = match &ty {
+                        Type::Array(elem) => Some(&**elem),
+                        Type::FixedArray(elems) => elems.get(i),
+                        _ => None,
+                    };
+                    let k = self.enters(e, slot, k);
                     elem = self.merge(elem, k);
                 }
                 for (_, sp) in spreads {
                     let k = self.eval(sp);
                     self.escape(&k);
+                    if let Kind::Elems(spread) = strip_t(k) {
+                        if let c @ Kind::Copied(..) = *spread {
+                            elem = self.merge(elem, c);
+                        }
+                    }
                 }
                 if matches!(elem, Kind::Plain) { Kind::Plain } else { Kind::Elems(Box::new(elem)) }
             }
@@ -1218,10 +1389,17 @@ impl Walker<'_> {
     fn stmt(&mut self, s: &TypedStmt) {
         match s {
             TypedStmt::Val { slot, value, annotated, ty, .. } => {
+                self.bound.insert(*slot);
                 let k = self.eval(value);
+                // An annotation asks for a copy.
+                if *annotated && self.nested.is_some() {
+                    return;
+                }
+                self.derive(*slot, value);
+                let k = self.enters(value, Some(ty), k);
                 // An annotation that names another record type asks for the copy.
                 let k = match k {
-                    Kind::Copied(p, ..) if *annotated && self.decl.is_some() && p == *ty && matches!(value, TypedExpr::LocalGet { .. } | TypedExpr::Coerce { .. }) => Kind::Plain,
+                    Kind::Copied(p, ..) if *annotated && self.decl.is_some() && p == *ty && !is_choice(ty) && matches!(value, TypedExpr::LocalGet { .. } | TypedExpr::Coerce { .. }) => Kind::Plain,
                     k => k,
                 };
                 if let Some(l) = self.arg_layout(value) {
@@ -1234,8 +1412,14 @@ impl Walker<'_> {
                     self.env.insert(*slot, k);
                 }
             }
-            TypedStmt::Var { slot, value, .. } => {
-                let k = strip_t(self.eval(value));
+            TypedStmt::Var { slot, value, annotated, ty, .. } => {
+                self.bound.insert(*slot);
+                let k = self.eval(value);
+                if *annotated && self.nested.is_some() {
+                    return;
+                }
+                self.derive(*slot, value);
+                let k = strip_t(self.enters(value, Some(ty), k));
                 self.may_alias.insert(*slot);
                 match k {
                     Kind::Exact => {
@@ -1260,6 +1444,8 @@ impl Walker<'_> {
                 let k = strip_t(self.eval(value));
                 let _ = obj_ty;
                 for (name, slot, fty) in fields {
+                    self.bound.insert(*slot);
+                    self.derive(*slot, value);
                     self.may_alias.insert(*slot);
                     let fk = self.project(k.clone(), Some(name), fty);
                     if !matches!(fk, Kind::Plain) {
@@ -1290,6 +1476,103 @@ impl Walker<'_> {
             _ => {}
         }
     }
+}
+
+/// A record declaring some of the fields of `natural`, at the same types: converting to it copies.
+pub(crate) fn is_narrowing(natural: &Type, declared: &Type) -> bool {
+    let (Type::Object { fields: nf, sealed: true, .. }, Type::Object { fields: df, sealed: true, .. }) = (unfolded(natural), unfolded(declared)) else { return false };
+    nf != df && df.iter().all(|(k, t)| nf.get(k).is_some_and(|n| n == t || is_narrowing(n, t)))
+}
+
+/// Whether `e` may evaluate to a slot of `roots` or a part of one.
+fn derived(roots: &HashMap<usize, String>, e: &TypedExpr) -> bool {
+    match e {
+        TypedExpr::LocalGet { slot, .. } => roots.contains_key(slot),
+        TypedExpr::Coerce { expr, .. } => derived(roots, expr),
+        TypedExpr::FieldGet { object, .. } | TypedExpr::Index { object, .. } => derived(roots, object),
+        TypedExpr::Block { expr, .. } => derived(roots, expr),
+        TypedExpr::If { then_br, else_br, .. } => derived(roots, then_br) || derived(roots, else_br),
+        TypedExpr::Match { arms, .. } => arms.iter().any(|a| derived(roots, &a.body)),
+        _ => false,
+    }
+}
+
+/// How `e` reads a part of a slot of `roots`, as field selectors (`["r"]`).
+fn part_path(roots: &HashMap<usize, String>, e: &TypedExpr) -> Option<String> {
+    let field = |object: &TypedExpr, name: &str| {
+        derived(roots, object).then(|| format!("{}[\"{}\"]", part_path(roots, object).unwrap_or_default(), name))
+    };
+    match e {
+        TypedExpr::FieldGet { object, field: f, .. } => field(object, f),
+        TypedExpr::Index { object, key, .. } => match Walker::key_sel(key) {
+            Some(k) => field(object, k),
+            None => derived(roots, object).then(|| "[..]".to_string()),
+        },
+        TypedExpr::LocalGet { slot, .. } => roots.get(slot).cloned(),
+        TypedExpr::Coerce { expr, .. } => part_path(roots, expr),
+        TypedExpr::Block { expr, .. } => part_path(roots, expr),
+        TypedExpr::If { then_br, else_br, .. } => part_path(roots, then_br).or_else(|| part_path(roots, else_br)),
+        TypedExpr::Match { arms, .. } => arms.iter().find_map(|a| part_path(roots, &a.body)),
+        _ => None,
+    }
+}
+
+/// A copy held inside a record or array, which outlives the expression that made it.
+fn holds_copied(k: &Kind) -> bool {
+    !matches!(k, Kind::Copied(..)) && contains_copied(k)
+}
+
+/// A lost write of a body specialised at caller layouts: what it does with a copy of a nested record
+/// of its record parameter `root`.
+pub enum NestedLoss {
+    /// Written through, here or by a function it is passed to.
+    Written(Reject),
+    /// Stored, captured by a returned closure, or passed to a function that cannot be looked into.
+    Kept(Option<(Type, String)>),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn judge_nested_copies(
+    body: &TypedExpr,
+    root: &TypedParam,
+    classify: &dyn Fn(&TypedExpr) -> Callee,
+    anon_fn: &dyn Fn(&TypedExpr) -> Option<std::rc::Rc<TypedExpr>>,
+    sub: &SubJudge<'_>,
+    copy_sub: &CopySub<'_>,
+    returned_copy: &ReturnedCopyFn<'_>,
+) -> Option<NestedLoss> {
+    let mut w = Walker {
+        classify,
+        anon_fn,
+        sub,
+        depth: 0,
+        env: HashMap::new(),
+        param: root.name.clone(),
+        reject: None,
+        escaped: false,
+        opaque: false,
+        may_write: false,
+        any_write: false,
+        any_index_set: false,
+        may_alias: HashSet::new(),
+        copy_sub: Some(copy_sub),
+        copy_use: CopyUse::default(),
+        fn_depth: 0,
+        copy_writes: Vec::new(),
+        decl: None,
+        layouts: HashMap::new(),
+        layout_sub: None,
+        shares: None,
+        returned_copy: Some(returned_copy),
+        nested: Some(HashMap::from([(root.slot, String::new())])),
+        bound: HashSet::new(),
+    };
+    let top = w.eval(body);
+    if let Some(r) = w.reject.filter(|r| matches!(r.reason, RejectReason::WriteToCopy { .. })) {
+        return Some(NestedLoss::Written(r));
+    }
+    (w.copy_use.kept || w.copy_use.passed_unknown.is_some() || holds_copied(&top))
+        .then(|| NestedLoss::Kept(w.copy_use.kept_copy.take().or_else(|| first_copied(&top))))
 }
 
 /// Decide whether `body` (of a function with `params`) may share each caller record in `layouts`
@@ -1334,7 +1617,7 @@ pub fn judge(
     if !any_view {
         return Verdict::Share;
     }
-    let mut w = Walker { classify, anon_fn, sub, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false, may_alias: HashSet::new(), copy_sub: None, copy_use: CopyUse::default(), fn_depth: 0, copy_writes: Vec::new(), decl: None, layouts: HashMap::new(), layout_sub: None, shares: None, returned_copy: None };
+    let mut w = Walker { classify, anon_fn, sub, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false, may_alias: HashSet::new(), copy_sub: None, copy_use: CopyUse::default(), fn_depth: 0, copy_writes: Vec::new(), decl: None, layouts: HashMap::new(), layout_sub: None, shares: None, returned_copy: None, nested: None, bound: HashSet::new() };
     let top = w.eval(body);
     w.escape(&top);
     if let Some(r) = w.reject {
@@ -1391,6 +1674,8 @@ pub fn judge_copy(
         layout_sub: None,
         shares: None,
         returned_copy: None,
+        nested: None,
+        bound: HashSet::new(),
     };
     let top = w.eval(body);
     let mut u = w.copy_use;
@@ -1434,6 +1719,8 @@ pub fn module_copy_writes(
         layout_sub: None,
         shares: Some(shares),
         returned_copy: Some(returned_copy),
+        nested: None,
+        bound: HashSet::new(),
     };
     for s in stmts {
         w.stmt(s);
@@ -1479,6 +1766,8 @@ pub fn judge_layout(
         layout_sub: Some(layout_sub),
         shares: None,
         returned_copy: None,
+        nested: None,
+        bound: HashSet::new(),
     };
     w.eval(body);
     w.copy_writes.into_iter().next()

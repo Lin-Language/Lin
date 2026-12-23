@@ -338,6 +338,8 @@ pub struct Checker {
     /// slots that were narrowed. An enclosing call that would narrow no others need not retry it,
     /// which would otherwise double the work at every level of nesting.
     failed_narrowed_retry: Option<(Span, String, Vec<usize>)>,
+    /// Set while a callback is typed with an expected-result hint that may be withdrawn.
+    seed_hint_only: bool,
     /// Set while an expression is inferred under an expected type that mentions a function type: a bare generic
     /// function in a branch or array element there is instantiated at that type, so it is not reported.
     pub(crate) function_typed_context: bool,
@@ -561,6 +563,7 @@ impl Checker {
             raw_type_decls: std::collections::HashMap::new(),
             expected_call_result: None,
             failed_narrowed_retry: None,
+            seed_hint_only: false,
             function_typed_context: false,
             reported_shadow_spans: std::collections::HashSet::new(),
             current_fn_self_slots: Vec::new(),

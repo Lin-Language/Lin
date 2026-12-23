@@ -1185,6 +1185,10 @@ pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut 
 }
 
 pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    // A converted `concat` is one of these; `reverse` is taken as the call it is.
+    if let Some(joined) = super::lower_joined_ranges(expr, builder, ctx) {
+        return joined;
+    }
     let through_narrowed = match expr {
         TypedExpr::LocalGet { .. } | TypedExpr::Index { .. } | TypedExpr::FieldGet { .. } => super::narrowed_chain::lower_read(expr, builder, ctx),
         TypedExpr::IndexSet { .. } => super::narrowed_chain::lower_write(expr, builder, ctx),
@@ -1923,6 +1927,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             None
                         };
                         let v = retagged_v.as_ref().unwrap_or(v);
+                        let entered = match ty {
+                            Type::Map { value, .. } => entering_slot(v, value),
+                            _ => None,
+                        };
+                        let v = entered.as_ref().unwrap_or(v);
                         let t = lower_expr(v, builder, ctx);
                         let vty = v.ty();
                         let target = match ty {
@@ -2006,6 +2015,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     lin_check::typed_ir::ObjEntry::Computed(ci) => {
                         let (key_expr, val_expr) = &computed_fields[ci];
                         let kt = lower_expr(key_expr, builder, ctx);
+                        let entered = match ty {
+                            Type::Map { value, .. } => entering_slot(val_expr, value),
+                            _ => None,
+                        };
+                        let val_expr = entered.as_ref().unwrap_or(val_expr);
                         let vt = lower_expr(val_expr, builder, ctx);
                         // Like a static field value: a SEALED scalar record value is a packed
                         // struct, not a LinMap — materialize it (sealed→AnyVal Coerce) before it is
@@ -2664,12 +2678,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 nonneg,
                 proven_inbounds: false,
             });
-            // A sealed record indexed by a NON-LITERAL key: codegen materializes the record to a
-            // boxed object, looks the key up, clones the (borrowed) result into a FRESH owned box and
-            // frees the temporary object — so `dst` is already an OWNED, container-independent value.
-            // Register it owned directly (the usual borrowed-interior CloneBox relocation does not
-            // apply: there is no live container to dangle off of).
-            if obj_ty_is_sealed && is_union_ty(result_type) {
+            // A sealed record indexed by a NON-LITERAL key: codegen reads the field by name and hands
+            // back an owned value of the result type, so `dst` needs no `CloneBox` or `Retain`.
+            if obj_ty_is_sealed {
                 return dst;
             }
             // A projection has VALUE (snapshot) semantics (ADR: projection is a value, not a
@@ -2987,7 +2998,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             }
             let dst = builder.alloc_temp(Type::Bool);
             let (check_ty, _span) = pattern_type_check(pattern);
-            if super::match_::names_a_list(&check_ty) && !super::match_::list_test_decided_by_tag(&val_ty, &check_ty) {
+            if super::match_::names_a_checked_map(&check_ty)
+                || (super::match_::names_a_list(&check_ty) && !super::match_::list_test_decided_by_tag(&val_ty, &check_ty))
+            {
                 builder.emit(Instruction::MatchesSchema { dst, val: val_temp, target: check_ty, named_defs: vec![], deferred: false });
                 return dst;
             }
@@ -3057,6 +3070,14 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 Some(re) => {
                     retagged_box = Box::new(re);
                     &retagged_box
+                }
+                None => value,
+            };
+            let entering_box;
+            let value: &Box<TypedExpr> = match slot_type(obj_ty, key).and_then(|slot| entering_slot(value, slot)) {
+                Some(e) => {
+                    entering_box = Box::new(e);
+                    &entering_box
                 }
                 None => value,
             };
@@ -3435,7 +3456,7 @@ fn lower_boxed_elem_chain(e: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut Lo
 ///  - a sum node into a map is materialised and boxed (`emit_map_set`, sum arm).
 /// (The third carve-out, `sum_slot_store`, rewrites the stored value into a fresh box that the array MOVES in, so
 /// the IR's `IndexSet` already consumes its own temp: nothing to share there.)
-pub(crate) fn index_set_source_stays_owned(obj_ty: &Type, val_ty: &Type) -> bool {
+pub fn index_set_source_stays_owned(obj_ty: &Type, val_ty: &Type) -> bool {
     (is_sealed_scalar_repr(val_ty) && !is_sealed_scalar_array(obj_ty))
         // a sum node stored into a map is materialised into a map and boxed (`emit_map_set`'s sum arm); the node stays owned
         || (matches!(obj_ty, Type::Map { .. }) && crate::repr::sum_type_eligible(val_ty))
@@ -3688,3 +3709,37 @@ fn for_each_stmt_expr(stmt: &TypedStmt, f: &mut dyn FnMut(&TypedExpr)) {
     crate::monomorphize::for_each_child_stmt(stmt, f);
 }
 
+
+/// The declared type of the list element or map value a store to `container[key]` writes.
+fn slot_type<'a>(container: &'a Type, key: &TypedExpr) -> Option<&'a Type> {
+    match container {
+        Type::Map { value, .. } => Some(value),
+        Type::Array(elem) => Some(elem),
+        t if t.is_any_val() => Some(t),
+        Type::FixedArray(elems) => match key {
+            TypedExpr::IntLit(i, _, _) => elems.get(usize::try_from(*i).ok()?),
+            _ => None,
+        },
+        Type::Union(members) => {
+            let mut rest = members.iter().filter(|m| !matches!(m, Type::Null));
+            match (rest.next(), rest.next()) {
+                (Some(only), None) => slot_type(only, key),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A record stored into a slot of a union or `AnyVal` that holds it by pointer enters it first, as at any
+/// other boundary: stored as it is, it would be copied into a map.
+fn entering_slot(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
+    let from = value.ty();
+    let shares = slot.union_keeps_record_packed(&from) || (slot.is_any_val() && Type::sealed_fields(&from).is_some());
+    shares.then(|| TypedExpr::Coerce {
+        expr: Box::new(value.clone()),
+        from,
+        to: slot.clone(),
+        span: value.span(),
+    })
+}

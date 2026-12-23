@@ -2703,6 +2703,7 @@ impl Checker {
                         let place_ty = self.narrow_place_type(&NarrowPlace::Ident(ident.clone()))?;
                         self.resolve_is_type_name(name, *span, &place_ty).ok()?
                     }
+                    lin_parse::ast::Pattern::Type(written, _) => resolve_type(written, &self.env).ok()?,
                     lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
                         Type::Null
                     }
@@ -3803,6 +3804,7 @@ impl Checker {
                 // `is Worker` (ADR-040) resolves to the scrutinee's matching Worker member.
                 self.resolve_is_type_name(name, *span, scrutinee_ty).ok()
             }
+            lin_parse::ast::Pattern::Type(written, _) => resolve_type(written, &self.env).ok(),
             _ => None,
         }
     }

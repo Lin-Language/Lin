@@ -681,6 +681,29 @@ impl<'ctx> Codegen<'ctx> {
                 self.flat_array_is_packed(args[0], &kind.elem_type()).into()
             }
             Intrinsic::ArrayIsRecords => self.array_is_records(args[0]).into(),
+            Intrinsic::ListJoined { first, second, reversed } => {
+                let i8_ty = self.context.i8_type();
+                let i64_ty = self.context.i64_type();
+                let want = match ret_ty {
+                    Type::Array(elem) if Self::is_flat_scalar(elem) => self.flat_elem_tag(elem),
+                    _ => 0xFF,
+                };
+                let mut call: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
+                for (kind, operand) in [first, second].into_iter().zip(args.chunks(3)) {
+                    call.push(operand[0].into());
+                    call.push(i8_ty.const_int(*kind as u64, false).into());
+                    for bound in &operand[1..] {
+                        call.push(self.builder.int_s_extend(bound.into_int_value(), i64_ty, "list_bound").into());
+                    }
+                }
+                call.push(i8_ty.const_int(*reversed as u64, false).into());
+                call.push(i8_ty.const_int(want as u64, false).into());
+                let operand: [inkwell::types::BasicMetadataTypeEnum; 4] =
+                    [ptr_ty.into(), i8_ty.into(), i64_ty.into(), i64_ty.into()];
+                let params: Vec<_> = operand.iter().chain(&operand).copied().chain([i8_ty.into(), i8_ty.into()]).collect();
+                let f = self.get_or_declare_fn("lin_list_joined", ptr_ty.fn_type(&params, false));
+                self.builder.call(f, &call, "list_joined").try_as_basic_value().unwrap_basic()
+            }
             Intrinsic::ListCopy | Intrinsic::ListReversed => {
                 let list_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
                 let list = if Self::is_union_type(&list_ty) {
