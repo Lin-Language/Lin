@@ -2741,8 +2741,372 @@ def window_case(rng):
     return {"code": WINDOW_IMPORTS + decls + "\n".join(lines) + "\n", "expect": [(expect, fault)], "faults_ok": True}
 
 
+# ---------------------------------------------------------------- fields
+
+FIELD_IMPORTS = """import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, filter, reduce, find, some } from "std/iter"
+import { push, set, length, sortBy, reverse } from "std/array"
+import { async, await } from "std/async"
+"""
+
+FIELD_DECLS = """type N = { "n": Int32 }
+type C = { "t": "c", "n": Int32 }
+type Q = { "t": "q", "s": String }
+"""
+
+
+def field_kind(rng):
+    """(type of the field, a new value for it, whether writing its record copies it)."""
+    text = lambda: rng.choice(["a", "bb", "a longer string that lives on the heap %d" % rng.randint(0, 9)])
+    num = lambda: rng.randint(0, 99)
+    ints = lambda: [num() for _ in range(rng.randint(0, 3))]
+    node = lambda: {"n": num()}
+    table = lambda: {k: num() for k in "kj"[:rng.randint(1, 2)]}
+    tagged = lambda: {"t": "c", "n": num()} if rng.random() < 0.5 else {"t": "q", "s": text()}
+    pick = lambda *makers: lambda: rng.choice(makers)()
+    null = lambda: None
+    return rng.choice([
+        ("Int32 | String", pick(num, text), False),
+        ("Float64 | Null", pick(lambda: rng.choice([0.5, 1.5, 2.0]), null), False),
+        ("Boolean | String | Null", pick(lambda: rng.random() < 0.5, text, null), False),
+        ("Int32[] | Null", pick(ints, ints, null), False),
+        ("String[] | Int32", pick(lambda: [text() for _ in range(rng.randint(0, 2))], num), False),
+        ("N | Null", pick(node, node, null), False),
+        ("N | String", pick(node, text), False),
+        ("{ String: Int32 } | Null", pick(table, table, null), False),
+        ("C | Q", tagged, True),
+        ("C | Q | Null", pick(tagged, tagged, null), True),
+        ("(Int32 | String)[] | N | Null", pick(lambda: [rng.choice([num(), text()]) for _ in range(rng.randint(0, 3))],
+                                               node, null), False),
+        ("Int32[][] | String", pick(lambda: [ints() for _ in range(rng.randint(1, 2))], text), False),
+    ])
+
+
+class Fault(Exception):
+    pass
+
+
+class FieldOp:
+    def __init__(self, lines, run, known=None):
+        self.lines, self.run, self.known = lines, run, known
+
+
+def field_ops(rng, ftype, new, copies, size, reassignable):
+    ops = []
+    fresh = [0]
+
+    def name(prefix):
+        fresh[0] += 1
+        return "%s%d" % (prefix, fresh[0])
+
+    def stored(v):
+        return copy.deepcopy(v)
+
+    def record(env, rid, v):
+        return {"id": rid, "f": stored(v)}
+
+    def keep(env, label, value):
+        env["kept"].append((label, value))
+
+    def overwrite(i):
+        """Code that replaces what element `i` holds, or the element, and its effect."""
+        v = new()
+        how = rng.choice(["field", "alias", "element", "set", "other", "reverse", "none"] +
+                         (["list"] if reassignable else []))
+        a = name("al")
+        if how == "field":
+            return ['rs[%d]["f"] = %s' % (i, lin(v))], lambda env: env["rs"][i].__setitem__("f", stored(v))
+        if how == "alias":
+            return (['val %s = rs[%d]' % (a, i), '%s["f"] = %s' % (a, lin(v))],
+                    lambda env: env["rs"][i].__setitem__("f", stored(v)))
+        if how == "element":
+            return ['rs[%d] = { "id": %d, "f": %s }' % (i, i + 10, lin(v))], \
+                lambda env: env["rs"].__setitem__(i, record(env, i + 10, v))
+        if how == "set":
+            return ['set(rs, %d, { "id": %d, "f": %s })' % (i, i + 10, lin(v))], \
+                lambda env: env["rs"].__setitem__(i, record(env, i + 10, v))
+        if how == "other":
+            return ['val %s: R[] = rs' % a, '%s[%d] = { "id": %d, "f": %s }' % (a, i, i + 20, lin(v))], \
+                lambda env: env["rs"].__setitem__(i, record(env, i + 20, v))
+        if how == "list":
+            return ['rs = [{ "id": 90, "f": %s }, { "id": 91, "f": %s }, { "id": 92, "f": %s }, { "id": 93, "f": %s }, { "id": 94, "f": %s }]'
+                    % ((lin(v),) * 5)], lambda env: env.__setitem__("rs", [record(env, 90 + k, v) for k in range(5)])
+        if how == "reverse":
+            return ['val %s = reverse(rs)' % a, 'rs[%d]["f"] = %s' % (i, lin(v)), 'print(toString(%s[0]["f"]))' % a], \
+                lambda env: (env["rs"].__setitem__(i, env["rs"][i]), mutate_reverse(env, i, v))
+        return [], lambda env: None
+
+    def mutate_reverse(env, i, v):
+        first = env["rs"][-1]
+        env["rs"][i]["f"] = stored(v)
+        env["out"].append(show(first["f"]))
+
+    for _ in range(rng.randint(2, 5)):
+        i = rng.randrange(size)
+        how = rng.choice(["val", "var", "push", "return", "capture", "pass", "for", "map", "filter", "reduce", "find",
+                          "some", "sortBy", "during", "during", "during", "inside"])
+        k = name("k")
+        write, apply = overwrite(i)
+        if how in ("val", "var"):
+            lines = ['%s %s = rs[%d]["f"]' % (how, k, i)] + write
+            run = lambda env, i=i, k=k, apply=apply: (keep(env, k, env["rs"][i]["f"]), apply(env))
+        elif how == "push":
+            lines = ['val %s: (%s)[] = []' % (k, ftype), 'push(%s, rs[%d]["f"])' % (k, i)] + write
+            run = lambda env, i=i, k=k, apply=apply: (keep(env, k, [env["rs"][i]["f"]]), apply(env))
+        elif how == "return":
+            g = name("g")
+            lines = ['val %s = (): %s => rs[%d]["f"]' % (g, ftype, i), 'val %s = %s()' % (k, g)] + write
+            run = lambda env, i=i, k=k, apply=apply: (keep(env, k, env["rs"][i]["f"]), apply(env))
+        elif how == "capture":
+            g = name("g")
+            lines = ['val %s = rs[%d]["f"]' % (g, i), 'val c%s = () => %s' % (k, g)] + write + ['val %s = c%s()' % (k, k)]
+            run = lambda env, i=i, k=k, apply=apply: (keep(env, k, env["rs"][i]["f"]), apply(env))
+        elif how == "pass":
+            g = name("g")
+            body = "\n".join("  " + l for l in write + ["return v"])
+            lines = ['val %s = (v: %s): %s =>\n%s' % (g, ftype, ftype, body), 'val %s = %s(rs[%d]["f"])' % (k, g, i)]
+            run = lambda env, i=i, k=k, apply=apply: (keep(env, k, env["rs"][i]["f"]), apply(env))
+        elif how == "for":
+            lines = ['val %s: (%s)[] = []' % (k, ftype), 'rs.for(x => push(%s, x["f"]))' % k] + write
+            run = lambda env, k=k, apply=apply: (keep(env, k, [r["f"] for r in env["rs"]]), apply(env))
+        elif how == "map":
+            lines = ['val %s = rs.map(x => x["f"])' % k] + write
+            run = lambda env, k=k, apply=apply: (keep(env, k, [r["f"] for r in env["rs"]]), apply(env))
+        elif how == "filter":
+            limit = rng.randrange(size)
+            lines = ['val %s = rs.filter(x => x["id"] > %d).map(x => x["f"])' % (k, limit)] + write
+            run = lambda env, k=k, apply=apply, limit=limit: (
+                keep(env, k, [r["f"] for r in env["rs"] if r["id"] > limit]), apply(env))
+        elif how == "reduce":
+            init = new()
+            lines = ['val i%s: %s = %s' % (k, ftype, lin(init)), 'val %s = rs.reduce(i%s, (a, x) => x["f"])' % (k, k)] + write
+            run = lambda env, k=k, apply=apply, init=init: (
+                keep(env, k, env["rs"][-1]["f"] if env["rs"] else init), apply(env))
+        elif how == "find":
+            lines = ['val h%s = rs.find(x => x["id"] == %d)' % (k, i),
+                     'var %s: %s = %s' % (k, ftype, lin(new())), 'if h%s != null then %s = h%s["f"]' % (k, k, k)] + write
+            default = lines[1].split(" = ", 1)[1]
+
+            def run(env, i=i, k=k, apply=apply, default=default):
+                found = [r for r in env["rs"] if r["id"] == i]
+                value = found[0]["f"] if found else parsed(default)
+                keep(env, k, value)
+                apply(env)
+        elif how == "some":
+            lines = ['val %s: (%s)[] = []' % (k, ftype),
+                     'print(toString(rs.some(x =>\n  val v = x["f"]\n  push(%s, v)\n  return x["id"] == %d\n)))' % (k, i)] + write
+
+            def run(env, i=i, k=k, apply=apply):
+                seen, hit = [], False
+                for r in env["rs"]:
+                    seen.append(r["f"])
+                    if r["id"] == i:
+                        hit = True
+                        break
+                env["out"].append(show(hit))
+                keep(env, k, seen)
+                apply(env)
+        elif how == "sortBy":
+            lines = ['val s%s = rs.sortBy(x => 0 - x["id"])' % k, 'val %s = s%s[0]["f"]' % (k, k)] + write + \
+                ['print(toString(s%s[0]["f"]))' % k]
+
+            def run(env, k=k, apply=apply):
+                top = sorted(env["rs"], key=lambda r: -r["id"])[0]
+                keep(env, k, top["f"])
+                apply(env)
+                env["out"].append(show(top["f"]))
+        elif how == "during":
+            # The element is overwritten while the value read from it is still in hand.
+            v = new()
+            walk = rng.choice(["for", "map", "plain"])
+            target = rng.choice(['x["f"] = %s' % lin(v), 'rs[0]["f"] = %s' % lin(v)] +
+                                (['rs = []'] if reassignable and walk != "plain" else []))
+            body = ['val v = x["f"]', target, 'print(toString(v))']
+            if walk == "for":
+                lines = ['rs.for(x =>\n%s\n  return null\n)' % "\n".join("  " + l for l in body)]
+            elif walk == "map":
+                lines = ['val %s = rs.map(x =>\n%s\n  return v\n)' % (k, "\n".join("  " + l for l in body))]
+            else:
+                lines = ['range(0, length(rs)).for(j =>\n  val x = rs[j]\n%s\n  return null\n)' % "\n".join("  " + l for l in body)]
+
+            def run(env, k=k, v=v, walk=walk, target=target):
+                walked, seen = env["rs"], []
+                for r in list(walked):
+                    old = r["f"]
+                    if target.startswith("x["):
+                        r["f"] = stored(v)
+                    elif target.startswith("rs[0]"):
+                        env["rs"][0]["f"] = stored(v)
+                    else:
+                        env["rs"] = []
+                    env["out"].append(show(old))
+                    seen.append(old)
+                if walk == "map":
+                    keep(env, k, seen)
+        else:
+            # Change what is inside the value read, which every holder of it sees.
+            kind = "list" if "[]" in ftype else "record" if ftype.startswith("N") else "map" if ftype.startswith("{") else None
+            if kind is None or copies or ftype.startswith("Int32[][]") and rng.random() < 0.5:
+                continue
+            test, change = {
+                "record": ("N", '%s["n"] = 77'), "map": ("{ String: Int32 }", '%s["k"] = 77'),
+                "list": (ftype.rsplit(" | ", 2 if ftype.endswith("N | Null") else 1)[0], "push(%s, %s)"),
+            }[kind]
+            if kind == "list":
+                item = "[7]" if test == "Int32[][]" else '"z"' if test.startswith("String") else "7"
+                change = "push(%%s, %s)" % item
+            lines = ['val %s = rs[%d]["f"]' % (k, i), 'if %s is %s then %s' % (k, test, change % k)] + write
+
+            def run(env, i=i, k=k, apply=apply, kind=kind, test=test):
+                value = env["rs"][i]["f"]
+                if kind == "record" and isinstance(value, dict):
+                    value["n"] = 77
+                elif kind == "map" and isinstance(value, dict):
+                    value["k"] = 77
+                elif kind == "list" and isinstance(value, list):
+                    value.append([7] if test == "Int32[][]" else "z" if test.startswith("String") else 7)
+                keep(env, k, value)
+                apply(env)
+        ops.append(FieldOp(lines, run))
+    return ops
+
+
+def parsed(text):
+    return json.loads(text)
+
+
+def bool_ops(rng, size):
+    """Stores into a Boolean[] reached by every kind of name."""
+    ops = []
+    for n in range(rng.randint(2, 6)):
+        wrong = False
+        holder = rng.choice(["plain", "alias", "any", "nullable", "nested", "field", "worker", "loop", "walk"])
+        i = rng.choice([0, 1, size - 1, size - 1, -1, -2, size, size + 3]) if rng.random() < 0.35 else rng.randrange(size)
+        value = rng.random() < 0.5
+        h, j = "h%d" % n, "j%d" % n
+        lines = ["val %s: Int32 = %d" % (j, i)]
+
+        def store(target, i, value):
+            if not 0 <= i < len(target):
+                raise Fault()
+            target[i] = value
+
+        if holder == "plain":
+            lines += ["bs[%s] = %s" % (j, lin(value))]
+            run = lambda env, i=i, v=value: store(env["bs"], i, v)
+        elif holder == "alias":
+            lines += ["val %s: Boolean[] = bs" % h, "%s[%s] = !%s[%s]" % (h, j, h, j)]
+
+            def run(env, i=i):
+                if not 0 <= i < len(env["bs"]):
+                    raise Fault()
+                env["bs"][i] = not env["bs"][i]
+        elif holder == "any":
+            wrong = rng.random() < 0.15
+            lines += ["val %s: AnyVal = bs" % h, "%s[%s] = %s" % (h, j, "1" if wrong else lin(value))]
+
+            def run(env, i=i, v=value, wrong=wrong):
+                if wrong:
+                    raise Fault()
+                store(env["bs"], i, v)
+        elif holder == "nullable":
+            v = rng.choice([True, False, None])
+            lines += ["ns[%s] = %s" % (j, lin(v)), "print(toString(ns[0]))"]
+
+            def run(env, i=i, v=v):
+                store(env["ns"], i, v)
+                env["out"].append(show(env["ns"][0]))
+        elif holder == "nested":
+            row = rng.randrange(2)
+            lines += ["gs[%d][%s] = %s" % (row, j, lin(value))]
+            run = lambda env, i=i, v=value, row=row: store(env["gs"][row], i, v)
+        elif holder == "field":
+            lines += ['held["b"][%s] = %s' % (j, lin(value))]
+            run = lambda env, i=i, v=value: store(env["held"]["b"], i, v)
+        elif holder == "worker":
+            lines += ["val %s = await(async(() => [%s]))" % (h, ", ".join(["false"] * size)),
+                      "if %s is Boolean[] then\n  %s[%s] = %s\n  print(toString(%s))" % (h, h, j, lin(value), h)]
+
+            def run(env, i=i, v=value):
+                local = [False] * size
+                store(local, i, v)
+                env["out"].append(show(local))
+        elif holder == "loop":
+            stop = rng.choice([size, size, size - 1, size + 1])
+            lines += ["range(0, %d).for(x => bs[x] = x %% 2 == %d)" % (stop, n % 2)]
+
+            def run(env, stop=stop, n=n):
+                for x in range(stop):
+                    store(env["bs"], x, x % 2 == n % 2)
+        else:
+            lines += ["bs.for((x, at) => bs[at] = !x)"]
+            run = lambda env: env["bs"].__setitem__(slice(None), [not x for x in env["bs"]])
+        lines.append("print(toString(bs))")
+
+        def full(env, run=run):
+            run(env)
+            env["out"].append(show(env["bs"]))
+        ops.append(FieldOp(lines, full, "Boolean[] through AnyVal" if holder == "any" and wrong else None))
+    return ops
+
+
+def field_case(rng):
+    scoped = rng.random() < 0.6
+    if rng.random() < 0.25:
+        size = rng.randint(2, 5)
+        bits = [rng.random() < 0.5 for _ in range(size)]
+        ops = bool_ops(rng, size)
+        header = ["val bs: Boolean[] = %s" % lin(bits), "val ns: (Boolean | Null)[] = %s" % lin(bits),
+                  "val gs: Boolean[][] = [bs, %s]" % lin(bits),
+                  'val held: { "b": Boolean[] } = { "b": bs }']
+
+        def start():
+            bs = list(bits)
+            return {"bs": bs, "ns": list(bits), "gs": [bs, list(bits)], "held": {"b": bs}, "kept": [], "out": []}
+        finals = ["ns", "gs"]
+        decls = ""
+    else:
+        ftype, new, copies = field_kind(rng)
+        size = rng.randint(2, 5)
+        reassignable = rng.random() < 0.5
+        values = [new() for _ in range(size)]
+        ops = field_ops(rng, ftype, new, copies, size, reassignable)
+        header = ["%s rs: R[] = [%s]" % ("var" if reassignable else "val",
+                                         ", ".join('{ "id": %d, "f": %s }' % (i, lin(v)) for i, v in enumerate(values)))]
+
+        def start():
+            return {"rs": [{"id": i, "f": copy.deepcopy(v)} for i, v in enumerate(values)], "kept": [], "out": []}
+        finals = ["rs"]
+        decls = 'type R = { "id": Int32, "f": %s }\n' % ftype
+
+    def build(keep):
+        env, lines, fault = start(), list(header), False
+        for i in keep:
+            lines += ops[i].lines
+        try:
+            for i in keep:
+                ops[i].run(env)
+            for label, value in env["kept"]:
+                env["out"].append(show(value))
+            for label in finals:
+                env["out"].append(show(env[label]))
+        except Fault:
+            fault = True
+        labels = [label for label, _ in env["kept"]] if not fault else []
+        lines += ["print(toString(%s))" % label for label in labels + finals]
+        if scoped:
+            body = "\n".join("  " + l for line in lines for l in line.split("\n"))
+            lines = ["val main = (): Null =>\n%s\n  return null" % body, "main()"]
+        return FIELD_IMPORTS + FIELD_DECLS + decls + "\n".join(lines) + "\n", [(env["out"], fault)]
+
+    return {"ops": ops, "build": build, "files": {}, "faults_ok": True,
+            "known": lambda keep: sorted({ops[i].known for i in keep if ops[i].known})}
+
+
 # Open issues a program can reach. Programs that reach one are not run; they are counted by issue.
 KNOWN_OPEN = {
+    "Boolean[] through AnyVal": "a value that is no Boolean is stored into a Boolean[] through AnyVal (also 2.0.3)",
     "#1218": "a discriminated union widened to a larger union or to AnyVal is copied",
 }
 
@@ -3100,7 +3464,7 @@ def writes_case(rng):
 
 # ---------------------------------------------------------------- running
 
-FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case, "windows": window_case}
+FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case, "windows": window_case, "fields": field_case}
 
 
 def render(case, keep):
@@ -3496,7 +3860,8 @@ def main():
             try:
                 text, expect = render(case, candidate)
                 files = dict(case["files"], **{"a.lin": text}) if "build" in case else None
-                if runner.check(text, expect, "shrink-%d" % index, files=files)[0] == kind:
+                if runner.check(text, expect, "shrink-%d" % index, files=files,
+                                faults_ok=case.get("faults_ok", False))[0] == kind:
                     keep = candidate
             except (KeyError, IndexError):
                 pass
