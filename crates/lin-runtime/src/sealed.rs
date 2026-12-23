@@ -1838,7 +1838,7 @@ pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_
     let Some((offset, nkind, nested)) = record_find_field(named_desc, key_bytes) else {
         let mut m = String::from("Runtime error: cannot add the field `");
         m.push_str(&String::from_utf8_lossy(key_bytes));
-        m.push_str("` to a record (a record has a fixed set of fields; use a `{ String: T }` map)");
+        m.push_str("` to a record: a record has a fixed set of fields. Declare the field in a type and, for parsed data, decode into it with `T.fromJson(value)`");
         crate::fault::runtime_fault(&m);
     };
     let slot = sealed.add(offset as usize);

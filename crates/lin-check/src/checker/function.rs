@@ -386,7 +386,9 @@ impl Checker {
                         Pattern::Ident(n, _) => Some(n.clone()),
                         _ => None,
                     }).unwrap_or_default();
-                    let field_ty = if let Type::Object { fields: ref obj_fields, .. } = value_ty {
+                    // An inline record parameter is typed by the record it declares, as `o["k"]` reads it.
+                    let declared = crate::compat::record_bound_of(value_ty);
+                    let field_ty = if let Type::Object { fields: ref obj_fields, .. } = declared.as_ref().unwrap_or(value_ty) {
                         obj_fields.get(&key).cloned().unwrap_or(Type::Null)
                     } else if let Some(t) = self.string_map_field_ty(value_ty) {
                         t

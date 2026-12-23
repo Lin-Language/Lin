@@ -689,6 +689,11 @@ fn std_import_names(stmts: &[TypedStmt]) -> HashMap<usize, (String, String)> {
     out
 }
 
+/// The declared record of a hidden record parameter that mentions a type parameter.
+fn generic_record_bound(ty: &Type) -> Option<Type> {
+    lin_check::compat::record_bound_of(ty).filter(mentions_generic_tv)
+}
+
 /// Whether `f` is a function with a hidden record parameter (an inline record annotation).
 fn has_hidden_record_param(f: &TypedExpr) -> bool {
     matches!(f, TypedExpr::Function { params, .. } if params.iter().any(|p| lin_check::compat::record_bound_of(&p.ty).is_some()))
@@ -3103,7 +3108,22 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
         collect_quantified_ids(ret_type, &mut state.local_generic_tvs);
     }
     if !std::mem::take(&mut state.node_only) {
-        for_each_child_mut(expr, &mut |c| rewrite_expr(c, state));
+        // A generic callee is resolved by the call below, not as a function value: a recursive call's
+        // callee carries the enclosing specialisation's types, which need not be this call's.
+        let mut callee = match expr {
+            TypedExpr::Call { func, .. } => match func.as_ref() {
+                TypedExpr::LocalGet { slot, .. } if state.generics.contains_key(slot) => Some(&**func as *const TypedExpr),
+                _ => None,
+            },
+            _ => None,
+        };
+        for_each_child_mut(expr, &mut |c| {
+            if callee == Some(c as *const TypedExpr) {
+                callee = None;
+            } else {
+                rewrite_expr(c, state);
+            }
+        });
     }
 
     // A constant-key field read straight off an anon-layout specialisation's result (`id(wide)["b"]`)
@@ -3233,6 +3253,20 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     let mut subs: HashMap<u32, Type> = HashMap::new();
                     for (p, a) in params.iter().zip(args.iter()) {
                         merge_arg_subs(&p.ty, &a.ty(), &mut subs, &state.bind_env, state.lenient_json);
+                    }
+                    // A generic record parameter binds its type parameters from the fields.
+                    for (p, a) in params.iter().zip(args.iter()) {
+                        if let Some(bound) = generic_record_bound(&p.ty) {
+                            merge_arg_subs(&bound, &a.ty(), &mut subs, &state.bind_env, state.lenient_json);
+                        }
+                    }
+                    // An argument that is not itself a packed record instantiates the parameter at
+                    // its declared fields, which those bindings complete.
+                    for p in params.iter().filter(|p| generic_record_bound(&p.ty).is_some()) {
+                        let Type::TypeVar(id) = &p.ty else { continue };
+                        if let Some(inst) = subs.get(id).filter(|t| mentions_generic_tv(t)).map(|t| subst_type(t, &subs)) {
+                            subs.insert(*id, inst);
+                        }
                     }
                     for p in params.iter() {
                         if let Some(id) = &lin_check::compat::hidden_leaf_id(&p.ty) {
@@ -3373,9 +3407,26 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         let mut jparams = params.clone();
                         let mut layouts: Vec<(usize, Type)> = Vec::new();
                         let mut converted: Vec<(usize, Type)> = Vec::new();
+                        // The body of a generic record parameter is judged at the call's type arguments.
+                        let mut jbody = None;
+                        if params.iter().any(|p| generic_record_bound(&p.ty).is_some()) {
+                            let mut type_args = subs.clone();
+                            for p in params.iter() {
+                                if let Some(id) = lin_check::compat::hidden_leaf_id(&p.ty) {
+                                    type_args.remove(&id);
+                                }
+                            }
+                            let mut typed = body.clone();
+                            subst_expr(&mut typed, &type_args);
+                            jbody = Some(typed);
+                        }
+                        let jbody = jbody.as_ref().unwrap_or(&body);
                         for (i, p) in params.iter().enumerate() {
                             let Type::TypeVar(id) = &p.ty else { continue };
-                            let Some(Type::Object { fields: bf, .. }) = lin_check::compat::record_bound(*id) else { continue };
+                            let Some(Type::Object { fields: mut bf, .. }) = lin_check::compat::record_bound(*id) else { continue };
+                            for field in bf.values_mut() {
+                                *field = subst_type(field, &subs);
+                            }
                             let closed = Type::object_sealing(bf);
                             jparams[i].ty = closed.clone();
                             let inst = match subs.get(id) {
@@ -3403,13 +3454,13 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         if !converted.is_empty() {
                             // The argument is converted to the declared record; a looser view of an array or map it
                             // holds is only acceptable where the function never writes through it.
-                            if judge_share_layouts(&jparams, &body, &g_fname, g_origin.clone(), converted, *span, state).is_none() {
+                            if judge_share_layouts(&jparams, jbody, &g_fname, g_origin.clone(), converted, *span, state).is_none() {
                                 return;
                             }
                         }
                         if !layouts.is_empty() {
                             let asked = layouts.clone();
-                            let Some(kept) = judge_share_layouts(&jparams, &body, &g_fname, g_origin, layouts, *span, state) else { return };
+                            let Some(kept) = judge_share_layouts(&jparams, jbody, &g_fname, g_origin, layouts, *span, state) else { return };
                             for (i, _) in asked {
                                 if !kept.iter().any(|(k, _)| *k == i) {
                                     if let Type::TypeVar(id) = &params[i].ty {
@@ -3604,6 +3655,12 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                                 repoint_call_native(expr, &kept, &ret_type, &body, &subs, spec_slot, call_is_partial_app);
                             } else {
                                 repoint_call_native(expr, &params, &ret_type, &body, &subs, spec_slot, call_is_partial_app);
+                            }
+                            // Only a call of the specialisation being built is a jump back to its entry.
+                            if state.generics.get(&gslot).is_some_and(|g| has_hidden_record_param(&g.func))
+                                && state.current_spec.as_ref().is_some_and(|k| state.specs[k].slot != spec_slot)
+                            {
+                                clear_self_tail_call(expr);
                             }
                         } else {
                             // Budget exceeded: fall back to one shared boxed copy of the original.
@@ -4937,6 +4994,15 @@ fn repr_differs(a: &Type, b: &Type) -> bool {
     is_boxed(a) != is_boxed(b)
 }
 
+/// Mark the call under `expr` (itself, or inside the conversion of its result) as an ordinary call.
+fn clear_self_tail_call(expr: &mut TypedExpr) {
+    match expr {
+        TypedExpr::Call { is_tail, .. } => *is_tail = false,
+        TypedExpr::Coerce { expr, .. } => clear_self_tail_call(expr),
+        _ => {}
+    }
+}
+
 /// Rewrite `expr` (a generic Call) into a boxed/type-erased call to the kept generic original.
 ///
 /// The call's `func` is repointed at the generic original's slot with the *generic* (TypeVar)
@@ -4949,9 +5015,13 @@ fn boxed_fallback_call(
     gslot: usize,
     params: &[TypedParam],
     ret_type: &Type,
-    _state: &mut MonoState<'_>,
+    state: &mut MonoState<'_>,
     is_partial_app: bool,
 ) {
+    // The shared copy is never the function being built.
+    if state.current_spec.is_some() {
+        clear_self_tail_call(expr);
+    }
     let TypedExpr::Call { func, result_type, .. } = expr else { return };
     let concrete_result = result_type.clone();
     let required = params.iter().filter(|p| p.default.is_none()).count();
@@ -5170,8 +5240,9 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
             };
             if hidden {
                 if let Some(n) = natural_field_type(&subst_type(&oty, subs), k) {
-                    if n != *result_type {
-                        view = Some((n, result_type.clone()));
+                    let declared = subst_type(result_type, subs);
+                    if n != declared {
+                        view = Some((n, declared));
                     }
                 }
             }
