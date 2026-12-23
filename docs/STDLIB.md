@@ -2957,6 +2957,10 @@ val p = Person.fromJson({ "name": "Bob", "age": 30 })
 // p is Person | Error
 ```
 
+**The result is a new value.** Every list, record and map that `T` describes is built by the decode,
+with exactly the declared record fields, so writing to the result never changes the input. Strings
+and the parts `T` types `AnyVal` are shared with the input.
+
 **Detecting failure.** On the first structural mismatch `fromJson` returns a single `Error`
 object — it stops at the first error and does not collect all of them. The `Error` shape is:
 
