@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH, Duration};
 use crate::string::{LinString, lin_string_from_bytes, lin_string_release};
-use crate::fs::{make_string, make_error_tagged, resolve_lin_str};
+use crate::fs::{make_string, make_error_tagged, borrow_lin_str};
 use crate::map::{lin_map_alloc, map_store};
 use crate::tagged::{lin_box_int64, TaggedVal, TAG_INT32, TAG_MAP, alloc_tagged};
 
@@ -41,19 +41,48 @@ pub extern "C" fn lin_time_elapsed(timer_start: i64) -> i64 {
 /// Format a Unix ms timestamp as ISO 8601 string: "YYYY-MM-DDTHH:MM:SS.mmmZ".
 #[no_mangle]
 pub unsafe extern "C" fn lin_time_to_iso(ms: i64) -> *mut LinString {
-    let secs = ms / 1000;
-    let millis = (ms % 1000).abs();
-    let dt = format_unix_timestamp(secs);
-    let s = format!("{}.{:03}Z", dt, millis);
-    lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+    make_string(&to_iso(ms))
 }
 
-fn format_unix_timestamp(secs: i64) -> String {
-    let c = CivilDateTime::from_unix_secs(secs);
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        c.year, c.month, c.day, c.hour, c.min, c.sec
-    )
+fn to_iso(ms: i64) -> String {
+    let c = CivilDateTime::from_unix_secs(ms / 1000);
+    let mut out = String::with_capacity(24);
+    push_padded(&mut out, c.year, 4, '0');
+    for (sep, v, width) in [('-', c.month, 2), ('-', c.day, 2), ('T', c.hour, 2), (':', c.min, 2), (':', c.sec, 2), ('.', (ms % 1000).abs(), 3)] {
+        out.push(sep);
+        push_padded(&mut out, v, width, '0');
+    }
+    out.push('Z');
+    out
+}
+
+/// Append `v` in decimal, padded to `width` characters including the sign. Zeros go after the
+/// sign and spaces before it, as `{:04}` and `{:2}` do.
+fn push_padded(out: &mut String, v: i64, width: usize, fill: char) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut rest = v.unsigned_abs();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    let len = digits.len() - at + usize::from(v < 0);
+    if v < 0 && fill == '0' {
+        out.push('-');
+    }
+    for _ in len..width {
+        out.push(fill);
+    }
+    if v < 0 && fill != '0' {
+        out.push('-');
+    }
+    for &d in &digits[at..] {
+        out.push(d as char);
+    }
 }
 
 fn is_leap(year: i64) -> bool {
@@ -178,21 +207,18 @@ fn strftime(c: &CivilDateTime, pattern: &str) -> String {
             continue;
         }
         match chars.next() {
-            Some('Y') => out.push_str(&format!("{:04}", c.year)),
-            Some('m') => out.push_str(&format!("{:02}", c.month)),
-            Some('d') => out.push_str(&format!("{:02}", c.day)),
-            Some('e') => out.push_str(&format!("{:2}", c.day)),
-            Some('H') => out.push_str(&format!("{:02}", c.hour)),
-            Some('M') => out.push_str(&format!("{:02}", c.min)),
-            Some('S') => out.push_str(&format!("{:02}", c.sec)),
-            Some('y') => out.push_str(&format!("{:02}", rem_floor(c.year, 100))),
-            Some('j') => {
-                let doy = day_of_year(c.year, c.month, c.day);
-                out.push_str(&format!("{:03}", doy));
-            }
+            Some('Y') => push_padded(&mut out, c.year, 4, '0'),
+            Some('m') => push_padded(&mut out, c.month, 2, '0'),
+            Some('d') => push_padded(&mut out, c.day, 2, '0'),
+            Some('e') => push_padded(&mut out, c.day, 2, ' '),
+            Some('H') => push_padded(&mut out, c.hour, 2, '0'),
+            Some('M') => push_padded(&mut out, c.min, 2, '0'),
+            Some('S') => push_padded(&mut out, c.sec, 2, '0'),
+            Some('y') => push_padded(&mut out, rem_floor(c.year, 100), 2, '0'),
+            Some('j') => push_padded(&mut out, day_of_year(c.year, c.month, c.day), 3, '0'),
             Some('I') => {
                 let h12 = if c.hour % 12 == 0 { 12 } else { c.hour % 12 };
-                out.push_str(&format!("{:02}", h12));
+                push_padded(&mut out, h12, 2, '0');
             }
             Some('p') => out.push_str(if c.hour < 12 { "AM" } else { "PM" }),
             Some('a') => out.push_str(WEEKDAY_ABBR[wd]),
@@ -226,8 +252,7 @@ fn strptime(s: &str, pattern: &str) -> Result<CivilDateTime, String> {
 
     let sb = s.as_bytes();
     let mut si = 0usize;
-    let pchars: Vec<char> = pattern.chars().collect();
-    let mut pi = 0usize;
+    let mut pchars = pattern.chars();
 
     // Read up to `max` ASCII digits starting at si; advance si; require >= 1 digit.
     let read_num = |sb: &[u8], si: &mut usize, max: usize, field: &str| -> Result<i64, String> {
@@ -246,12 +271,9 @@ fn strptime(s: &str, pattern: &str) -> Result<CivilDateTime, String> {
         }
     };
 
-    while pi < pchars.len() {
-        let pc = pchars[pi];
+    while let Some(pc) = pchars.next() {
         if pc == '%' {
-            pi += 1;
-            let spec = pchars.get(pi).copied().ok_or_else(|| "trailing '%' in pattern".to_string())?;
-            pi += 1;
+            let spec = pchars.next().ok_or_else(|| "trailing '%' in pattern".to_string())?;
             match spec {
                 'Y' => year = read_num(sb, &mut si, 4, "year")?,
                 'y' => {
@@ -279,7 +301,6 @@ fn strptime(s: &str, pattern: &str) -> Result<CivilDateTime, String> {
             } else {
                 return Err(format!("expected '{}' at position {}", pc, si));
             }
-            pi += 1;
         }
     }
 
@@ -321,13 +342,14 @@ fn parse_iso(s: &str) -> Result<i64, String> {
         return Err(err());
     }
     let date = &s[..10];
-    let dparts: Vec<&str> = date.split('-').collect();
-    if dparts.len() != 3 || dparts[0].len() != 4 || dparts[1].len() != 2 || dparts[2].len() != 2 {
-        return Err(err());
-    }
-    let year: i64 = dparts[0].parse().map_err(|_| err())?;
-    let month: i64 = dparts[1].parse().map_err(|_| err())?;
-    let day: i64 = dparts[2].parse().map_err(|_| err())?;
+    let mut dparts = date.split('-');
+    let (year, month, day) = match (dparts.next(), dparts.next(), dparts.next(), dparts.next()) {
+        (Some(y), Some(m), Some(d), None) if y.len() == 4 && m.len() == 2 && d.len() == 2 => (y, m, d),
+        _ => return Err(err()),
+    };
+    let year: i64 = year.parse().map_err(|_| err())?;
+    let month: i64 = month.parse().map_err(|_| err())?;
+    let day: i64 = day.parse().map_err(|_| err())?;
 
     let mut hour = 0i64;
     let mut min = 0i64;
@@ -369,24 +391,23 @@ fn parse_iso(s: &str) -> Result<i64, String> {
             Some((c, f)) => (c, Some(f)),
             None => (rest, None),
         };
-        let tparts: Vec<&str> = clock.split(':').collect();
-        if tparts.len() < 2 || tparts.len() > 3 {
-            return Err(err());
-        }
-        hour = tparts[0].parse().map_err(|_| err())?;
-        min = tparts[1].parse().map_err(|_| err())?;
-        if tparts.len() == 3 {
-            sec = tparts[2].parse().map_err(|_| err())?;
+        let mut tparts = clock.split(':');
+        let (h, m, s) = match (tparts.next(), tparts.next(), tparts.next(), tparts.next()) {
+            (Some(h), Some(m), s, None) => (h, m, s),
+            _ => return Err(err()),
+        };
+        hour = h.parse().map_err(|_| err())?;
+        min = m.parse().map_err(|_| err())?;
+        if let Some(s) = s {
+            sec = s.parse().map_err(|_| err())?;
         }
         if let Some(f) = frac {
             // Use the first three fractional digits as milliseconds.
-            let mut ms_str = String::new();
-            for ch in f.chars().take(3) {
-                if !ch.is_ascii_digit() { return Err(err()); }
-                ms_str.push(ch);
+            let mut digits = f.chars();
+            for place in [100, 10, 1] {
+                let Some(ch) = digits.next() else { break };
+                millis += i64::from(ch.to_digit(10).ok_or_else(err)?) * place;
             }
-            while ms_str.len() < 3 { ms_str.push('0'); }
-            millis = ms_str.parse().map_err(|_| err())?;
         }
     }
 
@@ -402,20 +423,20 @@ fn parse_iso(s: &str) -> Result<i64, String> {
 /// format: (ts_ms: Int64, pattern: String) => String. Strftime-style, UTC.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_time_format(ms: i64, pattern: *const u8) -> *mut LinString {
-    let pat = resolve_lin_str(pattern).unwrap_or_default();
+    let pat = borrow_lin_str(pattern).unwrap_or_default();
     let c = CivilDateTime::from_unix_secs(div_floor(ms, 1000));
-    let s = strftime(&c, &pat);
+    let s = strftime(&c, pat);
     make_string(&s)
 }
 
 /// fromIso: (s: String) => Int64 | Error. Unix milliseconds, or an Error object.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_time_from_iso(s: *const u8) -> *mut u8 {
-    let input = match resolve_lin_str(s) {
+    let input = match borrow_lin_str(s) {
         Some(v) => v,
         None => return make_error_tagged("fromIso: invalid string"),
     };
-    match parse_iso(&input) {
+    match parse_iso(input) {
         Ok(ms) => lin_box_int64(ms),
         Err(e) => make_error_tagged(&e),
     }
@@ -424,15 +445,15 @@ pub unsafe extern "C-unwind" fn lin_time_from_iso(s: *const u8) -> *mut u8 {
 /// parse: (s: String, pattern: String) => Int64 | Error. Unix milliseconds (UTC).
 #[no_mangle]
 pub unsafe extern "C" fn lin_time_parse(s: *const u8, pattern: *const u8) -> *mut u8 {
-    let input = match resolve_lin_str(s) {
+    let input = match borrow_lin_str(s) {
         Some(v) => v,
         None => return make_error_tagged("parse: invalid string"),
     };
-    let pat = match resolve_lin_str(pattern) {
+    let pat = match borrow_lin_str(pattern) {
         Some(v) => v,
         None => return make_error_tagged("parse: invalid pattern"),
     };
-    match strptime(&input, &pat) {
+    match strptime(input, pat) {
         Ok(c) => lin_box_int64(c.to_unix_secs() * 1000),
         Err(e) => make_error_tagged(&format!("parse '{}' with '{}': {}", input, pat, e)),
     }
@@ -685,6 +706,6 @@ mod tests {
     fn format_roundtrips_with_to_iso_date() {
         // format's date portion agrees with the existing to_iso path.
         let c = CivilDateTime::from_unix_secs(1_705_314_600);
-        assert!(format_unix_timestamp(1_705_314_600).starts_with(&strftime(&c, "%Y-%m-%dT%H:%M:%S")));
+        assert!(to_iso(1_705_314_600_000).starts_with(&strftime(&c, "%Y-%m-%dT%H:%M:%S")));
     }
 }
