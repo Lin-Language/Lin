@@ -1,0 +1,10 @@
+9 leaf null
+a null
+ad 9 leaf null
+2 c {"t": "a", "k": null, "s": "leaf", "n": 9}
+c 2.5 {"t": "a", "k": null, "s": "leaf", "n": 9}
+3 d {"t": "c", "k": {"t": "a", "k": null, "s": "leaf", "n": 9}, "f": 2.5, "s": "c", "n": 2}
+d true {"t": "c", "k": {"t": "a", "k": null, "s": "leaf", "n": 9}, "f": 2.5, "s": "c", "n": 2}
+ad 3 d {"t": "c", "k": {"t": "a", "k": null, "s": "leaf", "n": 9}, "f": 2.5, "s": "c", "n": 2}
+1 p {"x": 1, "name": "p", "p": 1.5}
+2 q {"x": 2, "name": "q", "q": true}

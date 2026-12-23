@@ -564,9 +564,11 @@ pub(crate) fn alias_pair(func: &LinFunction, instr: &Instruction) -> Option<(Tem
 
 /// A `Coerce` whose result is the same counted value as its source: one alias class.
 fn coerce_is_one_class(func: &LinFunction, src: Temp, from_ty: &Type, to_ty: &Type) -> bool {
+    // A `S | Null` node narrowed to `S` is the same node, released through whichever of the two temps lives last.
+    let node_narrowing = crate::lower::is_nullable_sum(from_ty) && crate::repr::sum_type_eligible(to_ty);
     conv::aliases_source(from_ty, to_ty)
         && is_tracked_ty(from_ty)
-        && is_tracked_ty(to_ty)
+        && (is_tracked_ty(to_ty) || node_narrowing)
         && !conv::named_record_projection_is_fresh(from_ty, to_ty)
         && !conv::nullable_record_projection_is_fresh(&func.repr_of(src), from_ty, to_ty)
 }
@@ -1363,11 +1365,12 @@ pub(crate) fn open_object_sealed_read(obj_ty: &Type, key_ty: &Type, result_ty: &
         && (crate::lower::is_sealed_scalar_repr(result_ty) || crate::lower::is_nullable_sealed_record(result_ty))
 }
 
-/// A read of an OPEN record out of a map or object slot: codegen unboxes it with `lin_union_force_to_map`, which hands
+/// A read of a record with no packed layout out of a map or object slot: codegen unboxes it with `lin_union_force_to_map`, which hands
 /// back a fresh +1 map.
 pub(crate) fn open_record_slot_read(obj_ty: &Type, result_ty: &Type) -> bool {
-    matches!(result_ty, Type::Object { sealed: false, .. })
-        && !matches!(obj_ty, Type::Array(_) | Type::FixedArray(_) | Type::Object { sealed: true, .. })
+    matches!(result_ty, Type::Object { .. }) && !crate::lower::is_sealed_scalar_repr(result_ty)
+        && !matches!(obj_ty, Type::Array(_) | Type::FixedArray(_))
+        && !crate::lower::is_sealed_scalar_repr(obj_ty)
 }
 
 /// Like [`consume_if_heap`] but also for boxed-union values: an array slot takes the box's payload by a

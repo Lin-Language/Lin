@@ -1,6 +1,6 @@
 use indexmap::IndexMap;
 use lin_common::{Diagnostic, Span};
-use lin_parse::ast::{ArrayElement, BinOp, Expr, MatchArm, ObjectField, Stmt, StringPart};
+use lin_parse::ast::{ArrayElement, BinOp, Expr, MatchArm, MatchPattern, ObjectField, Pattern, Stmt, StringPart};
 
 use super::Checker;
 use super::helpers::{check_int_literal_fits, check_suffixed_int_literal_fits, default_int_literal_type, suffix_to_type, unify_types};
@@ -102,6 +102,15 @@ fn index_key_of_expr(key: &Expr) -> Option<IndexKey> {
     }
 }
 
+/// `Null` written as the pattern of an `is`.
+fn is_null_pattern(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::TypeName(name, _) => name == "Null",
+        Pattern::Literal(e) => matches!(e.as_ref(), Expr::NullLit(_)),
+        _ => false,
+    }
+}
+
 /// Canonicalize a place expression into a `PlacePath` if it is stably re-readable — an identifier
 /// root with index steps whose keys are each a string-literal, a simple identifier, or a nested
 /// stable place-path. Otherwise `None` (a call, arithmetic, etc. in the path is not guaranteed to
@@ -129,6 +138,22 @@ pub(crate) fn place_path_mentions(path: &PlacePath, name: &str) -> bool {
     }
 }
 
+/// Every identifier a place path reads.
+pub(crate) fn place_path_names(path: &PlacePath) -> Vec<&str> {
+    match path {
+        PlacePath::Root(n) => vec![n],
+        PlacePath::Index(base, key) => {
+            let mut names = place_path_names(base);
+            match key {
+                IndexKey::StrLit(_) => {}
+                IndexKey::Ident(k) => names.push(k),
+                IndexKey::Path(p) => names.extend(place_path_names(p)),
+            }
+            names
+        }
+    }
+}
+
 /// True if `name` appears anywhere in an index KEY — directly as a simple identifier key, or as the
 /// root / an identifier key within a nested place-path key (`m[row["id"]]` mentions `row`).
 /// Reassigning such an identifier invalidates a narrowing keyed on it.
@@ -149,6 +174,14 @@ fn type_mentions_null(ty: &Type) -> bool {
         Type::Null => true,
         Type::Union(variants) => variants.iter().any(|t| matches!(t, Type::Null)),
         _ => false,
+    }
+}
+
+/// Whether `path` names a slot inside the container at `outer`.
+fn path_is_inside(path: &PlacePath, outer: &PlacePath) -> bool {
+    match path {
+        PlacePath::Root(_) => false,
+        PlacePath::Index(base, _) => **base == *outer || path_is_inside(base, outer),
     }
 }
 
@@ -409,7 +442,7 @@ impl Checker {
     pub(super) fn kind_check_suffices(t: &Type) -> bool {
         match t {
             Type::Union(ms) => ms.iter().all(Self::kind_check_suffices),
-            Type::Null | Type::Str | Type::StrLit(_) | Type::IntLit(_) => true,
+            Type::Null | Type::Str => true,
             Type::Map { value, .. } => value.is_any_val(),
             other => other.is_flat_scalar(),
         }
@@ -698,6 +731,9 @@ impl Checker {
     pub(crate) fn proven_as(&self, expr: &Expr, target: &Type) -> Option<Type> {
         let Expr::Ident(name, _) = expr else { return None };
         let info = self.env.lookup(name)?;
+        if let Some(variant) = self.tested_variant_as(name, &info.ty, target) {
+            return Some(variant);
+        }
         // In a generic body an unchecked `AnyVal` counts as compatible with `T | Int32`; the proof is
         // what makes it a `T`, so it is applied wherever the target names the body's own types.
         let own_types = |t: &Type| t.contains_generic_var() && !crate::compat::contains_free_type_var(t);
@@ -722,6 +758,61 @@ impl Checker {
                 })
             })
             .cloned()
+    }
+
+    /// The variant an `if` test named of the sum variable `name`, where `target` takes that variant
+    /// but not the whole sum. The variable stays typed as the sum (one node); a use as the variant
+    /// converts it, as in a `match ... is` arm.
+    fn tested_variant_as(&self, name: &str, current: &Type, target: &Type) -> Option<Type> {
+        let hint = self.index_narrowings.iter().rev().find(|n| matches!(&n.path, PlacePath::Root(r) if r == name))?;
+        (matches!(hint.ty, Type::Object { .. } | Type::Union(_))
+            && !self.types_compatible(current, target)
+            && self.types_compatible(&hint.ty, target))
+        .then(|| hint.ty.clone())
+    }
+
+    /// The member of the union `place` that is `tested` but for how it spells a recursive child: by
+    /// the alias, or written out.
+    fn member_spelled_otherwise(&self, place: &Type, tested: &Type) -> Option<Type> {
+        let Type::Union(members) = self.resolve_named_body(place).unwrap_or_else(|| place.clone()) else { return None };
+        if members.contains(tested) {
+            return None;
+        }
+        let mut same = members.iter().filter(|m| self.same_spelled_out(m, tested, &mut Vec::new()));
+        let found = same.next()?;
+        same.next().is_none().then(|| found.clone())
+    }
+
+    /// Whether `a` and `b` are one type once their aliases are written out. An alias met again is
+    /// taken to agree.
+    fn same_spelled_out(&self, a: &Type, b: &Type, seen: &mut Vec<String>) -> bool {
+        if a == b {
+            return true;
+        }
+        match (a, b) {
+            (Type::Named(n), other) | (other, Type::Named(n)) => {
+                if seen.contains(n) {
+                    return true;
+                }
+                seen.push(n.clone());
+                let same = self.expand_alias_record(n).is_some_and(|body| self.same_spelled_out(&body, other, seen));
+                seen.pop();
+                same
+            }
+            (Type::Array(x), Type::Array(y)) => self.same_spelled_out(x, y, seen),
+            (Type::FixedArray(xs), Type::FixedArray(ys)) => {
+                xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.same_spelled_out(x, y, seen))
+            }
+            (Type::Map { value: x, .. }, Type::Map { value: y, .. }) => self.same_spelled_out(x, y, seen),
+            (Type::Object { fields: xs, .. }, Type::Object { fields: ys, .. }) => {
+                xs.len() == ys.len() && xs.iter().all(|(k, x)| ys.get(k).is_some_and(|y| self.same_spelled_out(x, y, seen)))
+            }
+            (Type::Union(_), _) | (_, Type::Union(_)) => {
+                let (xs, ys) = (self.flat_union_members(a), self.flat_union_members(b));
+                xs.len() == ys.len() && xs.iter().all(|x| ys.iter().any(|y| self.same_spelled_out(x, y, seen)))
+            }
+            _ => false,
+        }
     }
 
     /// Check the proven variable `expr` against `target` with the variable narrowed to `proven` for
@@ -1219,14 +1310,19 @@ impl Checker {
             let typed_elements = typed_elements?;
             // The lowerer packs a tuple whose positions share one numeric type, so a position must
             // carry its declared type where that is numeric, generic, or looser than a numeric
-            // element.
+            // element. A discriminated-union position keeps it too: it is stored as the union's
+            // node, which every read of the slot shares.
             let types: Vec<Type> = typed_elements
                 .iter()
                 .zip(expected_elems.iter())
                 .map(|(e, t)| {
                     let declared = match t {
                         Type::TypeVar(id) => *id == u32::MAX || crate::compat::is_rigid_type_param(*id),
-                        t => t.is_flat_scalar() || e.ty().is_flat_scalar(),
+                        t => {
+                            t.is_flat_scalar()
+                                || e.ty().is_flat_scalar()
+                                || Type::sum_type_or_null(&self.expand_named_aliases(t))
+                        }
                     };
                     if declared { t.clone() } else { e.ty() }
                 })
@@ -1338,19 +1434,18 @@ impl Checker {
                 self.in_tail_position = in_tail;
                 let consumed_before = self.consumed_streams.clone();
                 let narrowing_facts = self.compound_condition_narrowings(condition);
-                let index_narrow_base = self.index_narrowings.len();
-                let views_base = self.same_record_views.len();
                 let mut kills = std::collections::HashSet::new();
                 let mut then_kills = std::collections::HashSet::new();
                 let ev0 = self.index_events.len();
-                let typed_then = self.in_branch(&mut then_kills, |this| {
+                let before = self.index_narrowings.clone();
+                let (typed_then, then_facts) = self.on_path(&before, |this| this.in_branch(&mut then_kills, |this| {
                     this.env.push_scope();
                     this.apply_narrowings_list(&narrowing_facts, true);
                     let r = this.check_branch_against(then_branch, expected);
                     this.env.pop_scope();
-                    this.truncate_facts(index_narrow_base, views_base);
                     r
-                })?;
+                }));
+                let typed_then = typed_then?;
                 let then_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
                 let then_events = std::mem::take(&mut self.last_branch_events);
                 let then_diverges = Self::diverges(&typed_then);
@@ -1361,14 +1456,14 @@ impl Checker {
                 self.consumed_streams = consumed_before.clone();
                 self.in_tail_position = in_tail;
                 let mut else_kills = std::collections::HashSet::new();
-                let typed_else = self.in_branch(&mut else_kills, |this| {
+                let (typed_else, else_facts) = self.on_path(&before, |this| this.in_branch(&mut else_kills, |this| {
                     this.env.push_scope();
                     this.apply_narrowings_list(&narrowing_facts, false);
                     let r = this.check_branch_against(else_branch, expected);
                     this.env.pop_scope();
-                    this.truncate_facts(index_narrow_base, views_base);
                     r
-                })?;
+                }));
+                let typed_else = typed_else?;
                 let else_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
                 let else_events = std::mem::take(&mut self.last_branch_events);
                 let else_diverges = Self::diverges(&typed_else);
@@ -1378,6 +1473,8 @@ impl Checker {
                     kills.extend(else_kills.iter().copied());
                 }
                 self.join_branches(&kills);
+                let ends: Vec<_> = [(then_diverges, then_facts), (else_diverges, else_facts)].into_iter().filter(|(diverges, _)| !diverges).map(|(_, facts)| facts).collect();
+                self.join_facts(before, &ends);
                 self.survivor_kills = match (then_diverges, else_diverges) {
                     (true, false) => else_touched,
                     (false, true) => then_touched,
@@ -1490,8 +1587,8 @@ impl Checker {
             let typed_final = if diverged { self.infer_expr(final_expr)? } else { self.check_expr(final_expr, expected)? };
             self.in_tail_position = block_tail;
             let block_ty = if diverged { Type::Never } else { typed_final.ty() };
+            self.leave_block_facts(index_narrow_base, views_base);
             self.env.pop_scope();
-            self.truncate_facts(index_narrow_base, views_base);
             return Ok(TypedExpr::Block {
                 stmts: typed_stmts,
                 expr: Box::new(typed_final),
@@ -1518,7 +1615,7 @@ impl Checker {
             self.expected_call_result = saved;
             r?
         } else {
-            self.infer_expr(expr)?
+            self.infer_spread_literal(expr, expected)?
         };
         let inferred = if matches!(inferred, TypedExpr::If { .. } | TypedExpr::Match { .. } | TypedExpr::Block { .. }) {
             self.settle_anyval(inferred, expected)?
@@ -1614,6 +1711,7 @@ impl Checker {
             return Err(diag);
         }
 
+        let inferred = self.type_spread_record(inferred, expected);
         if &actual_ty != expected && actual_ty.is_numeric() && expected.is_numeric() {
             Ok(TypedExpr::Coerce {
                 span: inferred.span(),
@@ -1624,6 +1722,26 @@ impl Checker {
         } else {
             Ok(inferred)
         }
+    }
+
+    /// A literal that spreads records is a packed record of its own fields, built field by field
+    /// with no conversion. Where `expected` is a record it can be built as directly (every field
+    /// already storable), it takes that type. Where it must be converted as a whole, it is left
+    /// open, which merges through a map and shares what the source holds.
+    fn type_spread_record(&self, mut typed: TypedExpr, expected: &Type) -> TypedExpr {
+        let TypedExpr::MakeObject { spreads, ty, .. } = &mut typed else { return typed };
+        let Some(own) = Type::sealed_fields(ty).filter(|_| !spreads.is_empty()).cloned() else { return typed };
+        let expected = self.expand_named_aliases(expected);
+        let kept = *ty == expected
+            || matches!(&expected, Type::Union(members) if members.contains(ty));
+        if kept {
+            return typed;
+        }
+        let storable = Type::sealed_fields(&expected).is_some_and(|wanted| {
+            wanted.iter().all(|(key, want)| own.get(key).is_some_and(|have| want.stores_as_is(have)))
+        });
+        *ty = if storable { expected } else { Type::object(own) };
+        typed
     }
 
     /// True when `expr` is a direct call to the `lin_array_allocate` allocation intrinsic — a
@@ -1945,13 +2063,23 @@ impl Checker {
             .with_help("index an array with an `Int32`/`Int64`/… value; use `.at(i)` or an integer expression"))
     }
 
+    fn only_removes_null(&self, fact: &IndexNarrow) -> bool {
+        self.place_path_type(&fact.path)
+            .and_then(|declared| declared.without_null())
+            .is_some_and(|rest| self.drop_resolved(&rest) == self.drop_resolved(&fact.ty))
+    }
+
     pub(crate) fn infer_index(&mut self, object: &Expr, key: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
+        let coalesced = std::mem::take(&mut self.coalesced_read);
         let typed_obj = self.infer_expr(object)?;
         let typed_key = self.infer_expr(key)?;
         // Flow-narrowing for an index place (`m[k]`) under an active `if m[k] != null` test: read
         // the tightened type instead of the default `T | Null`. Sound because the same stable
         // `obj`/`key` denote the same slot; the narrowing only drops `Null`.
-        match self.lookup_index_narrowing(object, key).map(|n| (n.ty.clone(), n.dropped)) {
+        // The left of `??` keeps its `Null` when that is all a fact removes, so a default written for a
+        // place known to hold a value stays valid.
+        let fact = self.lookup_index_narrowing(object, key).filter(|n| !coalesced || !self.only_removes_null(n));
+        match fact.map(|n| (n.ty.clone(), n.dropped)) {
             Some((narrowed, None)) => {
                 if let Some(read) = self.stored_field_read(&typed_obj, object, &typed_key, &narrowed, span) {
                     return Ok(read);
@@ -2320,6 +2448,11 @@ impl Checker {
             Type::Array(e) => Type::Array(Box::new(self.unroll_sum_child(*e))),
             Type::FixedArray(es) => Type::FixedArray(es.into_iter().map(|e| self.unroll_sum_child(e)).collect()),
             Type::Map { key, value, name } => Type::Map { key, value: Box::new(self.unroll_sum_child(*value)), name },
+            // A list, tuple or map member of a union (`E[] | Null`). A `Named` member itself is left
+            // to the caller, which decides how `Named | Null` is held.
+            Type::Union(ms) => Type::Union(
+                ms.into_iter().map(|m| if matches!(m, Type::Named(_)) { m } else { self.unroll_sum_child(m) }).collect(),
+            ),
             other => other,
         }
     }
@@ -2685,8 +2818,14 @@ impl Checker {
             }
             // `x is X`: `X` (the matched type) holds in THEN, the complement in ELSE. `X` may be
             // `Null`, a scalar (`Int32`), a named/structural type, or `Error` (the structural
-            // alias). Only simple-identifier subjects are narrowed here (index places use the
-            // `== null`/`!= null` form above).
+            // alias). Only simple-identifier subjects are narrowed here, and index places for
+            // `is Null`, which is their `== null`.
+            Expr::Is { expr, pattern, .. } if matches!(expr.as_ref(), Expr::Index { .. }) => {
+                if !is_null_pattern(pattern) {
+                    return None;
+                }
+                (self.narrow_place_of(expr)?, Type::Null, true)
+            }
             Expr::Is { expr, pattern, .. } => {
                 let ident = match expr.as_ref() {
                     Expr::Ident(n, _) => n,
@@ -2743,6 +2882,11 @@ impl Checker {
                 }
             }
         }
+        if let Some((group, rest)) = self.variant_group_split(&place_ty, &matched) {
+            let (then_ty, else_ty) = if then_gets_matched { (Some(group), rest) } else { (rest, Some(group)) };
+            return Some(NarrowTest { place, then_ty, else_ty, same_record: None, proves: Vec::new() });
+        }
+        let matched = self.member_spelled_otherwise(&place_ty, &matched).unwrap_or(matched);
         // A structural test on a value with one matching record member keeps the value as that record.
         if then_gets_matched {
             if let NarrowPlace::Ident(_) = &place {
@@ -2781,6 +2925,38 @@ impl Checker {
         let variant = members.iter().find(|m| is_variant(m))?.clone();
         let rest: Vec<Type> = members.iter().filter(|m| !is_variant(m)).cloned().collect();
         Some((variant, if rest.is_empty() { None } else { Some(Type::flatten_union(rest)) }))
+    }
+
+    /// A test naming several variants of a discriminated union (`is NN` where `NN = A | B`), split into
+    /// that group and the other variants.
+    fn variant_group_split(&self, place_ty: &Type, tested: &Type) -> Option<(Type, Option<Type>)> {
+        let resolved = self.resolve_named_body(place_ty).unwrap_or_else(|| place_ty.clone());
+        let Type::Union(members) = &resolved else { return None };
+        if !Self::is_discriminated(members) {
+            return None;
+        }
+        let wanted = self.flat_union_members(tested);
+        let names = |m: &Type, w: &Type| self.same_spelled_out(m, w, &mut Vec::new());
+        if wanted.len() < 2 || !wanted.iter().all(|w| members.iter().any(|m| names(m, w))) {
+            return None;
+        }
+        let (group, rest): (Vec<Type>, Vec<Type>) = members.iter().cloned().partition(|m| wanted.iter().any(|w| names(m, w)));
+        Some((Type::flatten_union(group), (!rest.is_empty()).then(|| Type::flatten_union(rest))))
+    }
+
+    /// Whether every member is a record and one key holds a different string literal in each.
+    fn is_discriminated(members: &[Type]) -> bool {
+        let fields = |m: &Type| match m {
+            Type::Object { fields, .. } => Some(fields.clone()),
+            _ => None,
+        };
+        let Some(records) = members.iter().map(fields).collect::<Option<Vec<_>>>() else { return false };
+        records.first().is_some_and(|first| {
+            first.keys().any(|key| {
+                let mut seen = std::collections::HashSet::new();
+                records.iter().all(|r| matches!(r.get(key), Some(Type::StrLit(v)) if seen.insert(v.clone())))
+            })
+        })
     }
 
     /// The singleton literal type of a literal PATTERN expression: `"r"` → `StrLit("r")`,
@@ -2964,6 +3140,12 @@ impl Checker {
                 let base_ty = self.place_path_type(base)?;
                 let base_ty = crate::compat::declared_object_type(&base_ty);
                 let base_ty = self.resolve_named_body(&base_ty).unwrap_or(base_ty);
+                // A map that is itself a map entry may be read through while absent: a write through it
+                // makes it.
+                let base_ty = match base_ty.without_null().map(|t| self.resolve_named_body(&t).unwrap_or(t)) {
+                    Some(map @ Type::Map { .. }) => map,
+                    _ => base_ty,
+                };
                 match base_ty {
                     Type::Map { value: val_ty, .. } => {
                         Some(Type::flatten_union(vec![(*val_ty).clone(), Type::Null]))
@@ -3027,7 +3209,7 @@ impl Checker {
                         let info_ty = self.env.lookup(name).map(|i| i.declared_ty.clone().unwrap_or_else(|| i.ty.clone()));
                         if let Some(sum_ty) = info_ty.as_ref().and_then(|t| self.resolve_named_body(t).or_else(|| Some(t.clone()))) {
                             if Type::sum_type_eligible(&sum_ty) {
-                                if matches!(narrowed_ty, Type::Object { .. }) {
+                                if matches!(narrowed_ty, Type::Object { .. } | Type::Union(_)) {
                                     self.index_narrowings.push(IndexNarrow { path: PlacePath::Root(name.clone()), ty: narrowed_ty.clone(), dropped: None, group: None, assigned: false });
                                 }
                                 return;
@@ -3138,7 +3320,7 @@ impl Checker {
         self.index_narrowings.iter().rev().find(|n| n.path == path)
     }
 
-    fn drop_resolved(&self, ty: &Type) -> Type {
+    pub(crate) fn drop_resolved(&self, ty: &Type) -> Type {
         let t = self.resolve_named_body(ty).unwrap_or_else(|| ty.clone());
         match t.without_null() {
             Some(n) if type_mentions_null(&t) => self.resolve_named_body(&n).unwrap_or(n),
@@ -3228,8 +3410,15 @@ impl Checker {
             if place_path_root(&n.path) != root {
                 continue;
             }
+            // Writing inside the container at a non-null place leaves the place itself non-null.
             let holds = n.dropped.is_none()
-                && written.is_some_and(|w| paths_are_disjoint(&n.path, w) || (n.group.is_some() && *w == n.path && self.value_fits_fact(v_ty, &n.ty)));
+                && written.is_some_and(|w| {
+                    paths_are_disjoint(&n.path, w)
+                        || (n.group.is_some() && *w == n.path && self.value_fits_fact(v_ty, &n.ty))
+                        || (!type_mentions_null(v_ty)
+                            && path_is_inside(w, &n.path)
+                            && self.place_path_type(&n.path).and_then(|t| t.without_null()).is_some_and(|t| self.drop_resolved(&t) == self.drop_resolved(&n.ty)))
+                });
             if !holds && n.dropped.is_none() {
                 n.dropped = Some(DropCause { span, kind: DropKind::Write });
             }
@@ -3256,21 +3445,17 @@ impl Checker {
         // tests to `null_test_narrowing`. The returned then/else fact-lists are applied in a scope
         // around each branch and cleaned up after.
         let narrowing_facts = self.compound_condition_narrowings(condition);
-        // Depth of the index-narrowing stack before this `if`; index-place narrowings pushed for
-        // a branch are truncated back to here after the branch is checked (the ident-place
-        // narrowings are scoped by push_scope/pop_scope instead).
-        let index_narrow_base = self.index_narrowings.len();
-        let views_base = self.same_record_views.len();
         let mut kills = std::collections::HashSet::new();
         let mut then_kills = std::collections::HashSet::new();
-        let typed_then = self.in_branch(&mut then_kills, |this| {
+        let before = self.index_narrowings.clone();
+        let (typed_then, then_facts) = self.on_path(&before, |this| this.in_branch(&mut then_kills, |this| {
             this.env.push_scope();
             this.apply_narrowings_list(&narrowing_facts, true);
             let r = this.infer_expr(then_branch);
             this.env.pop_scope();
-            this.truncate_facts(index_narrow_base, views_base);
             r
-        })?;
+        }));
+        let typed_then = typed_then?;
         let then_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
                 let then_events = std::mem::take(&mut self.last_branch_events);
         let then_diverges = Self::diverges(&typed_then);
@@ -3281,14 +3466,14 @@ impl Checker {
         self.consumed_streams = consumed_before.clone();
         self.in_tail_position = in_tail;
         let mut else_kills = std::collections::HashSet::new();
-        let typed_else = self.in_branch(&mut else_kills, |this| {
+        let (typed_else, else_facts) = self.on_path(&before, |this| this.in_branch(&mut else_kills, |this| {
             this.env.push_scope();
             this.apply_narrowings_list(&narrowing_facts, false);
             let r = this.infer_expr(else_branch);
             this.env.pop_scope();
-            this.truncate_facts(index_narrow_base, views_base);
             r
-        })?;
+        }));
+        let typed_else = typed_else?;
         let else_touched: std::collections::HashSet<usize> = self.env.last_branch_touched.iter().copied().collect();
                 let else_events = std::mem::take(&mut self.last_branch_events);
         let else_diverges = Self::diverges(&typed_else);
@@ -3298,6 +3483,8 @@ impl Checker {
             kills.extend(else_kills.iter().copied());
         }
         self.join_branches(&kills);
+        let ends: Vec<_> = [(then_diverges, then_facts), (else_diverges, else_facts)].into_iter().filter(|(diverges, _)| !diverges).map(|(_, facts)| facts).collect();
+        self.join_facts(before, &ends);
         self.survivor_kills = match (then_diverges, else_diverges) {
             (true, false) => else_touched,
             (false, true) => then_touched,
@@ -3587,7 +3774,9 @@ impl Checker {
         // A `x["f"] ?? d` on a sum identifier narrowed to a variant reads the field as a possibly-missing one,
         // as it did before such reads were narrowed, so existing defaults stay valid.
         let prev_plain_sum_reads = std::mem::replace(&mut self.plain_sum_field_reads, matches!(left, Expr::Index { .. }));
+        self.coalesced_read = matches!(left, Expr::Index { .. });
         let typed_left = self.infer_expr(left);
+        self.coalesced_read = false;
         self.plain_sum_field_reads = prev_plain_sum_reads;
         self.in_tail_position = outer_tail;
         let typed_left = typed_left?;
@@ -3630,7 +3819,8 @@ impl Checker {
         // Diagnostic-leak guard: check_expr_branch_inner only returns Err via Diagnostic return
         // (no self.diagnostics.push before Err for Object/Array arms), but snapshot defensively.
         let mut kills = std::collections::HashSet::new();
-        let (typed_right, right_ty) = self.in_branch(&mut kills, |this| -> Result<_, Diagnostic> {
+        let before = self.index_narrowings.clone();
+        let (right_result, right_facts) = self.on_path(&before, |this| this.in_branch(&mut kills, |this| -> Result<_, Diagnostic> {
             Ok(if !left_is_any_val && stripped != Type::Never {
             let diag_len_before = this.diagnostics.len();
             match this.check_expr_branch_inner(right, &stripped) {
@@ -3651,8 +3841,11 @@ impl Checker {
             let ty = typed.ty();
             (typed, ty)
         })
-        })?;
+        }));
+        let (typed_right, right_ty) = right_result?;
         self.join_branches(&kills);
+        // The default may not run.
+        self.join_facts(before.clone(), &[before, right_facts]);
 
         // Result type = stripped | D, collapsed to `stripped` when D is assignable to it. A bare
         // `Null` left collapses to `right`'s type (its stripped half is `Never`). For an `AnyVal` left
@@ -3805,6 +3998,19 @@ impl Checker {
     }
 
     /// Check a `match` expression with the expected type pushed into each arm body.
+    /// For arm `i` of a `match` on an index place that follows an `is Null` arm: the test showing the
+    /// place non-null. A guard above the arm could have changed the place, so none may precede it.
+    fn scrutinee_past_null(&self, scrutinee: &Expr, arms: &[MatchArm], i: usize) -> Option<NarrowTest> {
+        let above = &arms[..i];
+        let null_above = above.iter().any(|a| matches!(&a.pattern, MatchPattern::Is(p) if is_null_pattern(p)));
+        if !null_above || above.iter().any(|a| a.guard.is_some()) || !matches!(scrutinee, Expr::Index { .. }) {
+            return None;
+        }
+        let place = self.narrow_place_of(scrutinee)?;
+        let rest = self.narrow_place_type(&place)?.without_null()?;
+        Some(NarrowTest { place, then_ty: None, else_ty: Some(rest), same_record: None, proves: Vec::new() })
+    }
+
     pub(crate) fn check_match(
         &mut self,
         scrutinee: &Expr,
@@ -3826,6 +4032,8 @@ impl Checker {
         let mut typed_arms = Vec::new();
         let mut arm_types = Vec::new();
         let mut flow = self.begin_arms();
+        let mut before = self.index_narrowings.clone();
+        let mut ends = Vec::new();
         // Flow-narrow the scrutinee union across arms: once a preceding guard-free `is X` arm has
         // handled (and thus excluded) the `X` case, every subsequent arm (notably `else`) sees the
         // scrutinee narrowed to the complement (`union minus X`). Generalizes the old Null-only
@@ -3833,13 +4041,28 @@ impl Checker {
         // `complement_narrowing`.
         for (i, arm) in arms.iter().enumerate() {
             let narrowed = self.complement_narrowing(&scrutinee_ty, arms, i);
-            let typed_arm = self.run_arm(&mut flow, |a: &TypedMatchArm| Self::diverges(&a.body), |this| {
+            let not_null = self.scrutinee_past_null(scrutinee, arms, i);
+            let (typed_arm, facts) = self.on_path(&before, |this| {
+                this.apply_null_narrowing(&not_null, false);
+                this.run_arm(&mut flow, |a: &TypedMatchArm| Self::diverges(&a.body), |this| {
                 this.check_match_arm_against(arm, &scrutinee_ty, scrutinee_name, expected, narrowed.as_ref())
-            })?;
+            })
+            });
+            let typed_arm = typed_arm?;
+            if !Self::diverges(&typed_arm.body) {
+                ends.push(facts);
+            }
+            if arm.guard.is_some() {
+                // A guard runs before the arms after it, whether or not its own arm is taken.
+                let guarded = std::mem::take(&mut self.guard_facts);
+                self.join_facts(before.clone(), &[before, guarded]);
+                before = self.index_narrowings.clone();
+            }
             arm_types.push(typed_arm.body.ty());
             typed_arms.push(typed_arm);
         }
         self.finish_arms(flow);
+        self.join_facts(before, &ends);
         // Prefer the (structured) `expected` as the result type — every arm was CHECKED
         // compatible against it (see the `if` counterpart for the full rationale: re-`unify`ing
         // the arm types expands a recursive sum union's `Named` children to structural `Object`,
@@ -3887,17 +4110,34 @@ impl Checker {
         // scrutinee (the scrutinee runs once, before every arm); afterwards a Stream is consumed
         // if it was consumed in ANY arm (conservative). Mirrors `infer_if`.
         let mut flow = self.begin_arms();
+        let mut before = self.index_narrowings.clone();
+        let mut ends = Vec::new();
         // See `check_match`: narrow the scrutinee to the complement of every preceding guard-free
         // `is X` arm (the `X` cases are already handled) in arms reached after them.
         for (i, arm) in arms.iter().enumerate() {
             let narrowed = self.complement_narrowing(&scrutinee_ty, arms, i);
-            let typed_arm = self.run_arm(&mut flow, |a: &TypedMatchArm| Self::diverges(&a.body), |this| {
+            let not_null = self.scrutinee_past_null(scrutinee, arms, i);
+            let (typed_arm, facts) = self.on_path(&before, |this| {
+                this.apply_null_narrowing(&not_null, false);
+                this.run_arm(&mut flow, |a: &TypedMatchArm| Self::diverges(&a.body), |this| {
                 this.check_match_arm(arm, &scrutinee_ty, scrutinee_name, narrowed.as_ref())
-            })?;
+            })
+            });
+            let typed_arm = typed_arm?;
+            if !Self::diverges(&typed_arm.body) {
+                ends.push(facts);
+            }
+            if arm.guard.is_some() {
+                // A guard runs before the arms after it, whether or not its own arm is taken.
+                let guarded = std::mem::take(&mut self.guard_facts);
+                self.join_facts(before.clone(), &[before, guarded]);
+                before = self.index_narrowings.clone();
+            }
             arm_types.push(typed_arm.body.ty());
             typed_arms.push(typed_arm);
         }
         self.finish_arms(flow);
+        self.join_facts(before, &ends);
         self.reject_function_branch_crossing(&arm_types, span)?;
         let result_type = if arm_types.is_empty() { Type::Never } else { unify_types(&drop_empty_array_arms(&arm_types)) };
         // Path-11: a function-typed match (arms returning distinct lambdas) carries the JOIN of the
@@ -3944,7 +4184,7 @@ impl Checker {
             self.note_alias_written(stmt, &stmts[i + 1..], final_expr);
             match self.check_stmt_and_flow(stmt, &mut typed_stmts, &mut diverged) {
                 Ok(()) => {}
-                Err(diag) => { self.env.pop_scope(); self.truncate_facts(index_narrow_base, views_base); return Err(diag); }
+                Err(diag) => { self.leave_block_facts(index_narrow_base, views_base); self.env.pop_scope(); return Err(diag); }
             }
         }
         self.in_tail_position = block_tail && !diverged;
@@ -3953,16 +4193,114 @@ impl Checker {
         }
         let typed_final = match self.infer_expr(final_expr) {
             Ok(t) => t,
-            Err(diag) => { self.env.pop_scope(); self.truncate_facts(index_narrow_base, views_base); return Err(diag); }
+            Err(diag) => { self.leave_block_facts(index_narrow_base, views_base); self.env.pop_scope(); return Err(diag); }
         };
         self.in_tail_position = block_tail;
         let ty = if diverged { Type::Never } else { typed_final.ty() };
+        self.leave_block_facts(index_narrow_base, views_base);
         self.env.pop_scope();
-        self.truncate_facts(index_narrow_base, views_base);
         Ok(TypedExpr::Block { stmts: typed_stmts, expr: Box::new(typed_final), ty, span })
     }
 
     pub(crate) fn infer_object(&mut self, fields: &[ObjectField], span: Span) -> Result<TypedExpr, Diagnostic> {
+        self.infer_object_with(fields, span, None, Vec::new())
+    }
+
+    /// The records a literal with a spread may be written as where `expected` is wanted.
+    fn spread_targets(&self, expected: &Type) -> Vec<Type> {
+        match expected {
+            Type::Object { .. } => vec![expected.clone()],
+            Type::Named(n) => match self.expand_alias_record(n) {
+                Some(Type::Named(body)) if body == *n => Vec::new(),
+                Some(body) => self.spread_targets(&body),
+                None => Vec::new(),
+            },
+            Type::Union(variants) => match self.literal_target_members(variants) {
+                Some(members) if !members.iter().any(|m| matches!(m, Type::Map { .. })) => {
+                    members.into_iter().filter(|m| matches!(m, Type::Object { .. })).collect()
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// Infer a literal with a spread, giving what it writes the field types of the record it is
+    /// wanted as. With a union, that is the one member the literal fits.
+    fn infer_spread_literal(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
+        let Expr::Object(fields, span, _) = expr else { return self.infer_expr(expr) };
+        if !fields.iter().any(|f| matches!(f, ObjectField::Spread(_))) {
+            return self.infer_expr(expr);
+        }
+        let mut targets = self.spread_targets(expected);
+        if targets.is_empty() {
+            return self.infer_expr(expr);
+        }
+        let mut spreads = Vec::new();
+        if targets.len() > 1 {
+            spreads = self.type_leading_spreads(fields)?;
+            let mut seen = std::collections::HashMap::new();
+            let complete = self.seen_fields(fields, &spreads, &mut seen);
+            targets.retain(|target| Self::record_admits(target, |key| seen.get(key).cloned(), complete));
+        }
+        let wanted = match targets.as_slice() {
+            [Type::Object { fields: wanted, .. }] => Some(wanted),
+            _ => None,
+        };
+        let typed = self.infer_object_with(fields, *span, wanted, spreads)?;
+        if self.record_expr_types {
+            self.expr_type_records.push((expr.span(), expr.full_span(), typed.ty()));
+        }
+        Ok(typed)
+    }
+
+    /// A field value written beside a spread, checked as the field `want` of a record literal
+    /// where it can be. A value that does not fit keeps its own type, so the mismatch is reported
+    /// against the whole literal.
+    fn infer_written_field(&mut self, value: &Expr, want: Option<&Type>) -> Result<(TypedExpr, Type), Diagnostic> {
+        let Some(want) = want.filter(|w| w.is_any_val() || !w.contains_type_var()) else {
+            let typed = self.infer_expr(value)?;
+            let ty = typed.ty();
+            return Ok((typed, ty));
+        };
+        let outermost = self.written_field_depth == 0;
+        self.written_field_depth += 1;
+        let result = self.check_written_field(value, want);
+        self.written_field_depth -= 1;
+        if outermost {
+            self.failed_written_fields.clear();
+        }
+        result
+    }
+
+    /// A value that failed as `want` is not checked again while an enclosing field is retried:
+    /// each level checking it twice would double the work with every level of nesting.
+    fn check_written_field(&mut self, value: &Expr, want: &Type) -> Result<(TypedExpr, Type), Diagnostic> {
+        let at = (value.span(), value.full_span());
+        if !self.failed_written_fields.iter().any(|(span, ty)| *span == at && ty == want) {
+            let snapshot = self.checker_state_snapshot();
+            match self.check_record_field(value, want, true) {
+                Ok(checked) => return Ok(checked),
+                Err(_) => {
+                    self.restore_checker_state(snapshot);
+                    self.failed_written_fields.push((at, want.clone()));
+                }
+            }
+        }
+        let typed = self.infer_expr(value)?;
+        let ty = typed.ty();
+        Ok((typed, ty))
+    }
+
+    /// As `infer_object`; `wanted` holds the field types a literal with a spread is to be written as,
+    /// and `typed_spreads` the spreads already typed, by position.
+    fn infer_object_with(
+        &mut self,
+        fields: &[ObjectField],
+        span: Span,
+        wanted: Option<&IndexMap<String, Type>>,
+        typed_spreads: Vec<Option<TypedExpr>>,
+    ) -> Result<TypedExpr, Diagnostic> {
         // Detect whether this is an integer-keyed map literal (§5.1.1).
         // A bare integer literal key (`1:`, `-1:`, `42:`) unambiguously signals `{ Int: T }`.
         // Negative literals arrive as UnaryOp(Neg, v).
@@ -3996,6 +4334,8 @@ impl Checker {
             return self.infer_int_map_literal(fields, span);
         }
         let mut entries: Vec<MapLitEntry> = Vec::new();
+        let mut field_types = Vec::new();
+        let mut typed_spreads = typed_spreads.into_iter();
         // An object literal's field values are not in tail position (see `check_object_fields`):
         // clear the flag so a self-recursive call in a field isn't mis-marked a tail call.
         let saved_tail = self.in_tail_position;
@@ -4003,7 +4343,11 @@ impl Checker {
         for field in fields {
             match field {
                 ObjectField::Pair(key_expr, val_expr) => {
-                    let typed_val = self.infer_expr(val_expr)?;
+                    let want = match key_expr {
+                        Expr::StringLit(key, _) => wanted.and_then(|w| w.get(key)),
+                        _ => None,
+                    };
+                    let (typed_val, field_ty) = self.infer_written_field(val_expr, want)?;
                     let val_ty = typed_val.ty();
                     // Placement restriction (streams brief §8): a Stream may not live in an object
                     // field — confining the affine move-checker to local bindings (no container
@@ -4016,13 +4360,23 @@ impl Checker {
                         ));
                     }
                     if let Expr::StringLit(key, key_span) = key_expr {
+                        field_types.push(field_ty);
                         entries.push(MapLitEntry::Str(key.clone(), typed_val, *key_span));
                     } else {
                         return Err(unsupported_record_key(key_expr));
                     }
                 }
                 ObjectField::Spread(expr) => {
-                    let typed_spread = self.infer_expr(expr)?;
+                    let typed_spread = match expr {
+                        Expr::Object(inner, inner_span, _) if wanted.is_some() => {
+                            typed_spreads.next();
+                            self.infer_object_with(inner, *inner_span, wanted, Vec::new())?
+                        }
+                        _ => match typed_spreads.next().flatten() {
+                            Some(typed) => typed,
+                            None => self.infer_expr(expr)?,
+                        },
+                    };
                     entries.push(MapLitEntry::Spread(typed_spread, expr.span()));
                 }
             }
@@ -4040,12 +4394,13 @@ impl Checker {
         let mut order = Vec::new();
         let mut spread_shadows: Vec<Vec<String>> = Vec::new();
         let mut obj_type = IndexMap::new();
+        let mut field_types = field_types.into_iter();
         for entry in entries {
             match entry {
                 MapLitEntry::Str(key, typed_val, _) => {
                     // Source order (ADR-027): a later field/spread overrides an earlier one, in the
                     // type as at runtime.
-                    obj_type.insert(key.clone(), typed_val.ty());
+                    obj_type.insert(key.clone(), field_types.next().unwrap_or_else(|| typed_val.ty()));
                     order.push(ObjEntry::Field(typed_fields.len()));
                     typed_fields.push((key, typed_val));
                 }
@@ -4077,9 +4432,10 @@ impl Checker {
                 MapLitEntry::Int(..) | MapLitEntry::Computed(..) => unreachable!("record path has only string keys and spreads"),
             }
         }
-        // Object literal → anonymous structural type. Stage 7 / D2 (decision 2): a literal with no
-        // spread is a packed struct of its inferred field list.
-        let ty = if spreads.is_empty() && !self.dynamic_literal { Type::object_sealing(obj_type) } else { Type::object(obj_type) };
+        // Object literal → anonymous structural type. Stage 7 / D2 (decision 2): a literal is a packed
+        // struct of its inferred field list, unless a spread's fields are only known at run time.
+        let records_only = spreads.iter().all(|s| Type::sealed_fields(&s.ty()).is_some());
+        let ty = if records_only && !self.dynamic_literal { Type::object_sealing(obj_type) } else { Type::object(obj_type) };
         Ok(TypedExpr::MakeObject { fields: typed_fields, spreads, computed_fields: Vec::new(), order, spread_shadows, ty, span })
     }
 
@@ -4535,19 +4891,96 @@ impl Checker {
     /// Whether `record`'s required fields are all written in the literal and no literal tag
     /// contradicts it.
     fn literal_could_be(fields: &[ObjectField], record: &Type) -> bool {
-        let Type::Object { fields: declared, .. } = record else { return false };
-        declared.iter().all(|(key, ty)| {
-            let written = fields.iter().find_map(|f| match f {
-                ObjectField::Pair(Expr::StringLit(k, _), v) if k == key => Some(v),
+        let written = |key: &str| {
+            fields.iter().find_map(|f| match f {
+                ObjectField::Pair(Expr::StringLit(k, _), v) if k == key => Some(Written::of(v)),
                 _ => None,
-            });
-            match (written, ty) {
-                (None, ty) => crate::compat::is_compatible(&Type::Null, ty),
-                (Some(Expr::StringLit(got, _)), Type::StrLit(want)) => got == want,
-                (Some(value), Type::IntLit(want)) => extract_int_key(value).is_none_or(|got| got == *want),
-                _ => true,
-            }
+            })
+        };
+        Self::record_admits(record, written, true)
+    }
+
+    /// Whether `record` can hold a literal seen to have `written` under each key. `complete` says
+    /// the literal has no other keys.
+    fn record_admits(record: &Type, written: impl Fn(&str) -> Option<Written>, complete: bool) -> bool {
+        let Type::Object { fields: declared, .. } = record else { return false };
+        declared.iter().all(|(key, ty)| match (written(key), ty) {
+            (None, ty) => !complete || crate::compat::is_compatible(&Type::Null, ty),
+            (Some(Written::Str(got)), Type::StrLit(want)) => got == *want,
+            (Some(Written::Int(got)), Type::IntLit(want)) => got == *want,
+            _ => true,
         })
+    }
+
+    /// Collect what a literal with spreads is seen to hold, without typing anything: its keys, its
+    /// literal values, and the fields of the spreads in `typed` (by position). False where it may
+    /// hold keys that were not seen.
+    fn seen_fields(
+        &self,
+        fields: &[ObjectField],
+        typed: &[Option<TypedExpr>],
+        seen: &mut std::collections::HashMap<String, Written>,
+    ) -> bool {
+        let mut complete = true;
+        let mut spread = 0;
+        for field in fields {
+            match field {
+                ObjectField::Pair(Expr::StringLit(key, _), value) => {
+                    seen.insert(key.clone(), Written::of(value));
+                }
+                ObjectField::Pair(..) => complete = false,
+                ObjectField::Spread(Expr::Object(inner, ..)) => {
+                    complete &= self.seen_fields(inner, &[], seen);
+                    spread += 1;
+                }
+                ObjectField::Spread(_) => {
+                    let ty = typed.get(spread).and_then(Option::as_ref).and_then(|t| match spread_source_ty(t) {
+                        Type::Named(n) => self.expand_alias_record(&n),
+                        ty => Some(ty),
+                    });
+                    match ty {
+                        Some(Type::Object { fields: held, .. }) => {
+                            for (key, ty) in held {
+                                seen.insert(key, Written::of_type(&ty));
+                            }
+                        }
+                        _ => complete = false,
+                    }
+                    spread += 1;
+                }
+            }
+        }
+        complete
+    }
+
+    /// Type the spreads that no value written before them could change, by spread position.
+    fn type_leading_spreads(&mut self, fields: &[ObjectField]) -> Result<Vec<Option<TypedExpr>>, Diagnostic> {
+        fn inert(expr: &Expr) -> bool {
+            match expr {
+                Expr::StringLit(..) | Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..)
+                | Expr::NullLit(..) | Expr::Ident(..) => true,
+                Expr::Object(fields, ..) => fields.iter().all(|f| matches!(f, ObjectField::Pair(_, v) if inert(v))),
+                _ => false,
+            }
+        }
+        let mut typed = Vec::new();
+        let saved_tail = self.in_tail_position;
+        self.in_tail_position = false;
+        for field in fields {
+            match field {
+                ObjectField::Pair(_, value) if !inert(value) => break,
+                ObjectField::Pair(..) => {}
+                ObjectField::Spread(expr @ Expr::Object(..)) => {
+                    if !inert(expr) {
+                        break;
+                    }
+                    typed.push(None);
+                }
+                ObjectField::Spread(expr) => typed.push(Some(self.infer_expr(expr)?)),
+            }
+        }
+        self.in_tail_position = saved_tail;
+        Ok(typed)
     }
 
     /// The literal as the one map of `maps` it checks against. With several that take it, or none
@@ -4725,6 +5158,41 @@ impl Checker {
                 }
     }
 
+    /// The value written for a record field declared as `want`, and the type the literal records
+    /// for that field. `sealed` says the literal is being built as a packed record.
+    fn check_record_field(&mut self, value: &Expr, want: &Type, sealed: bool) -> Result<(TypedExpr, Type), Diagnostic> {
+        let typed_val = self.check_expr(value, want)?;
+        // When building a SEALED record and the expected field type is a sum-type union
+        // (which maps to a single *SumNode pointer at runtime), record the EXPECTED type
+        // rather than the value's narrowed variant type. Without this, checking
+        // `{ "node": { "kind": "num", "value": 42 } }` against `{ "node": Expr, "pos": Int32 }`
+        // would record `node: unsealed_variant_obj` (the matched variant type), which
+        // `is_sealed_heap_field()` rejects — preventing the outer Cursor from being sealed.
+        // Using the expected sum type is sound: the value is compatible with it (the
+        // check above already enforced that), and codegen's `sealed_construct` emits a
+        // `compile_ir_coerce(val, from=variant_obj, to=Expr)` → `sumnode_project_from_boxed`
+        // to project the variant into the correct *SumNode layout.
+        // Also use the expected field type when building a sealed literal (`sealed=true`)
+        // and the expected field type is a sealed heap pointer (e.g. `Tree|Null` or a
+        // nested sealed record): the inferred value type may be narrower (e.g. `Null`
+        // for a null literal, or an unsealed object for a record literal) but the field
+        // slot IS a heap pointer and must be recorded as such so `all_fields_sealed`
+        // below can confirm the parent record is sealable. Without this, a `Null` literal
+        // for a `Tree|Null` field produces `field_ty = Null` → `all_fields_sealed = false`
+        // → the parent record is not sealed, triggering an unnecessary map allocation.
+        let use_want = self.types_compatible(&typed_val.ty(), want)
+            && (Type::sum_type_eligible(want)
+                // Stage 7 / D2: a TAGGED slot (`Int32 | Null`, `AnyVal`, a function, ...) is a
+                // 16-byte `TaggedVal` in the expected layout, so the literal records the
+                // EXPECTED field type too: a `true` for a `Boolean | Null` field must not make
+                // the literal a `{ Boolean }` struct, whose layout differs from the declared one.
+                || (sealed && (want.is_sealed_heap_field() || want.is_sealed_tagged_field()))
+                // A record for a `R | Null` field keeps that type: the field is read back as `R`.
+                || (!sealed && matches!(want, Type::Union(_)) && want.union_keeps_record_packed(&typed_val.ty())));
+        let field_ty = if use_want { want.clone() } else { typed_val.ty() };
+        Ok((typed_val, field_ty))
+    }
+
     /// Check each object-literal field against the matching expected field type, narrowing
     /// literal-typed fields. The resulting object type uses the expected field types where a
     /// field is present (preserving `StrLit` singletons), so the whole object is assignable to
@@ -4753,45 +5221,13 @@ impl Checker {
                     return Err(unsupported_record_key(key_expr));
                 }
                 if let Expr::StringLit(key, _) = key_expr {
-                    let typed_val = match expected_fields.get(key) {
-                        Some(ft) => self.check_expr(val_expr, ft)?,
-                        None => self.infer_expr(val_expr)?,
-                    };
-                    // When building a SEALED record and the expected field type is a sum-type union
-                    // (which maps to a single *SumNode pointer at runtime), record the EXPECTED type
-                    // rather than the value's narrowed variant type. Without this, checking
-                    // `{ "node": { "kind": "num", "value": 42 } }` against `{ "node": Expr, "pos": Int32 }`
-                    // would record `node: unsealed_variant_obj` (the matched variant type), which
-                    // `is_sealed_heap_field()` rejects — preventing the outer Cursor from being sealed.
-                    // Using the expected sum type is sound: the value is compatible with it (the
-                    // check above already enforced that), and codegen's `sealed_construct` emits a
-                    // `compile_ir_coerce(val, from=variant_obj, to=Expr)` → `sumnode_project_from_boxed`
-                    // to project the variant into the correct *SumNode layout.
-                    // Also use the expected field type when building a sealed literal (`sealed=true`)
-                    // and the expected field type is a sealed heap pointer (e.g. `Tree|Null` or a
-                    // nested sealed record): the inferred value type may be narrower (e.g. `Null`
-                    // for a null literal, or an unsealed object for a record literal) but the field
-                    // slot IS a heap pointer and must be recorded as such so `all_fields_sealed`
-                    // below can confirm the parent record is sealable. Without this, a `Null` literal
-                    // for a `Tree|Null` field produces `field_ty = Null` → `all_fields_sealed = false`
-                    // → the parent record is not sealed, triggering an unnecessary map allocation.
-                    let field_ty = match expected_fields.get(key) {
-                        Some(ft) if Type::sum_type_eligible(ft)
-                            && self.types_compatible(&typed_val.ty(), ft) =>
-                        {
-                            ft.clone()
+                    let (typed_val, field_ty) = match expected_fields.get(key) {
+                        Some(ft) => self.check_record_field(val_expr, ft, sealed)?,
+                        None => {
+                            let typed_val = self.infer_expr(val_expr)?;
+                            let ty = typed_val.ty();
+                            (typed_val, ty)
                         }
-                        // Stage 7 / D2: a TAGGED slot (`Int32 | Null`, `AnyVal`, a function, ...) is a
-                        // 16-byte `TaggedVal` in the expected layout, so the literal records the
-                        // EXPECTED field type too: a `true` for a `Boolean | Null` field must not make
-                        // the literal a `{ Boolean }` struct, whose layout differs from the declared one.
-                        Some(ft) if sealed
-                            && (ft.is_sealed_heap_field() || ft.is_sealed_tagged_field())
-                            && self.types_compatible(&typed_val.ty(), ft) =>
-                        {
-                            ft.clone()
-                        }
-                        _ => typed_val.ty(),
                     };
                     obj_type.insert(key.clone(), field_ty);
                     typed_fields.push((key.clone(), typed_val));
@@ -5309,7 +5745,7 @@ impl Checker {
                 // read was nullable) and is NOT a union (codegen hazard, see above).
                 if let Some(slot_value_ty) = read_ty.without_null() {
                     let kept_group_fact = self.index_narrowings.iter().any(|n| n.path == path && n.group.is_some() && n.dropped.is_none());
-                    if !kept_group_fact && !matches!(slot_value_ty, Type::Union(_)) && !type_mentions_null(&value_ty) {
+                    if !kept_group_fact && !type_mentions_null(&value_ty) {
                         self.index_narrowings.push(IndexNarrow { path, ty: slot_value_ty, dropped: None, group: None, assigned: true });
                     }
                 }
@@ -6432,4 +6868,29 @@ fn check_dynamic_element(value: TypedExpr, elem: &Type) -> TypedExpr {
     // Lowering drops the shape check where the instantiated type only needs the value's kind.
     let checked = TypedExpr::FromJson { check: true, target: elem.clone(), value: Box::new(value), result_type: from.clone(), named_defs: Vec::new(), span };
     TypedExpr::Coerce { span, expr: Box::new(checked), from, to: elem.clone() }
+}
+
+/// What a literal is seen to hold under a key before its value is checked.
+#[derive(Clone)]
+enum Written {
+    Str(String),
+    Int(i64),
+    Other,
+}
+
+impl Written {
+    fn of(value: &Expr) -> Self {
+        match value {
+            Expr::StringLit(s, _) => Written::Str(s.clone()),
+            other => extract_int_key(other).map_or(Written::Other, Written::Int),
+        }
+    }
+
+    fn of_type(ty: &Type) -> Self {
+        match ty {
+            Type::StrLit(s) => Written::Str(s.clone()),
+            Type::IntLit(n) => Written::Int(*n),
+            _ => Written::Other,
+        }
+    }
 }

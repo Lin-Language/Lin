@@ -1,0 +1,52 @@
+// Fields shared by the members of a union, which each lays out at its own offset.
+import { print } from "std/io"
+import { for } from "std/iter"
+import { toString } from "std/string"
+type A = { "t": "a", "k": T | Null, "s": String, "n": Int32 }
+type C = { "t": "c", "k": T | Null, "f": Float64, "s": String, "n": Int32 }
+type D = { "t": "d", "b": Boolean, "n": Int32, "s": String, "k": T | Null }
+type T = A | C | D
+val leaf: A = {
+  "t": "a",
+  "k": null,
+  "s": "leaf",
+  "n": 9
+}
+val c: T = {
+  "t": "c",
+  "k": leaf,
+  "f": 2.5,
+  "s": "c",
+  "n": 2
+}
+val d: T = {
+  "t": "d",
+  "k": c,
+  "b": true,
+  "s": "d",
+  "n": 3
+}
+val all: T[] = [leaf, c, d]
+val show1 = (x: T) =>
+  print("${x["n"]} ${x["s"]} ${x["k"]}")
+  match x
+    is A => print("a ${x["k"]}")
+    is C => print("c ${x["f"]} ${x["k"]}")
+    is D => print("d ${x["b"]} ${x["k"]}")
+  if x is { "t": "a" } || x is { "t": "d" } then
+    print("ad ${x["n"]} ${x["s"]} ${x["k"]}")
+all.for(x => show1(x))
+
+type P = { "x": Int32, "name": String, "p": Float64 }
+type Q = { "x": Int32, "name": String, "q": Boolean }
+val show = (u: P | Q) => print("${u["x"]} ${u["name"]} ${u}")
+show({
+  "x": 1,
+  "name": "p",
+  "p": 1.5
+})
+show({
+  "x": 2,
+  "name": "q",
+  "q": true
+})

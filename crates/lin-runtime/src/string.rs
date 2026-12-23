@@ -1815,8 +1815,17 @@ pub unsafe extern "C" fn lin_string_find_byte(s: *const LinString, needle: *cons
 #[inline]
 fn find_bytes(haystack: &str, needle: &str) -> Option<usize> {
     let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    match n {
+        [byte] if h.len() <= SHORT_HAYSTACK_ONE_BYTE => h.iter().position(|b| b == byte),
+        _ => find_bytes_general(h, n),
+    }
+}
+
+/// Out of line, so that the one-byte scan of a short string does not pay for the searchers' frame.
+#[inline(never)]
+fn find_bytes_general(h: &[u8], n: &[u8]) -> Option<usize> {
     if let [byte] = n {
-        return if h.len() > SHORT_HAYSTACK_ONE_BYTE { memchr::memchr(*byte, h) } else { h.iter().position(|b| b == byte) };
+        return memchr::memchr(*byte, h);
     }
     if h.len() > SHORT_HAYSTACK {
         return memchr::memmem::find(h, n);
@@ -3478,7 +3487,7 @@ mod search_tests {
     fn searches_agree_with_std() {
         let long = "ab,é€,ab ".repeat(40);
         let mid = "abcdefgh,abcdefgh";
-        for haystack in ["", "a", ",", "a,b,,c", "éa€a", &mid[..16], mid, long.as_str()] {
+        for haystack in ["", "a", ",", "a,b,,c", "éa€a", &mid[..16], mid, &long[..32], long.as_str()] {
             for needle in ["", "a", ",", " ", "#", "ab", "é", "€,a", "ab ab", "nowhere"] {
                 assert_eq!(find_bytes(haystack, needle), haystack.find(needle), "{haystack:?} {needle:?}");
                 assert_eq!(rfind_bytes(haystack, needle), haystack.rfind(needle), "{haystack:?} {needle:?}");

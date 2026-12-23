@@ -1936,20 +1936,6 @@ impl Checker {
                             }
                         }
                     }
-                    // Integer-literal counterpart of the string-literal retyping below: a
-                    // suffixless literal argument whose parameter is a closed union of integer
-                    // literals (`type Op = 0 | 1 | 2`, possibly behind a `Named` alias) takes the
-                    // matching `IntLit` member type, as `check_expr` does for typed val/return
-                    // positions.
-                    if let (TypedExpr::IntLit(v, _, lit_span), Expr::IntLit(_, None, _)) = (&typed_args[i], &args[i]) {
-                        if !matches!(param_ty, Type::TypeVar(_)) {
-                            if let Some(members) = self.closed_int_literal_keys(param_ty) {
-                                if members.iter().any(|m| m == v) {
-                                    typed_args[i] = TypedExpr::IntLit(*v, Type::IntLit(*v), *lit_span);
-                                }
-                            }
-                        }
-                    }
                     // Spec §21, float counterpart: a suffixless float literal infers to `Float64`
                     // by default but takes its context type. When an argument is a bare float
                     // literal and the parameter is `Float32`, re-type the literal at `Float32` so
@@ -1959,25 +1945,14 @@ impl Checker {
                             typed_args[i] = TypedExpr::FloatLit(*v, Type::Float32, *lit_span);
                         }
                     }
-                    // String-literal counterpart (ADR-010): a bare string literal infers to `Str`,
-                    // but a parameter of a closed string-literal union (e.g. `DayOfWeek =
-                    // "Monday" | … | "Sunday"`, possibly behind a `Named` alias) accepts it when its
-                    // value is one of the members — re-type the argument to that member's `StrLit`
-                    // so `arg_compatible` admits it. Mirrors `check_expr`'s pushdown for the
-                    // val-binding/return positions; without it a call like `runsOn(d, "Monday")`
-                    // fails with "Argument has type String, expected …". Single-`StrLit` params are
-                    // already handled by `arg_compatible` (a `Str` arg is compatible with `StrLit`).
-                    if let TypedExpr::StringLit(s, ty, lit_span) = &typed_args[i] {
-                        if matches!(ty, Type::Str) {
-                            if let Some(members) = self.closed_string_literal_keys(param_ty) {
-                                if members.iter().any(|m| m == s) {
-                                    typed_args[i] = TypedExpr::StringLit(
-                                        s.clone(),
-                                        Type::StrLit(s.clone()),
-                                        *lit_span,
-                                    );
-                                }
-                            }
+                    // A literal the parameter does not take at its default type is checked
+                    // against it as a declared `val` checks it (`"on"` for `"on" | Int32`).
+                    if is_unfixed_literal(&args[i])
+                        && !param_ty.contains_type_var()
+                        && !self.arg_compatible(&typed_args[i].ty(), param_ty)
+                    {
+                        if let Ok(literal) = self.check_expr(&args[i], param_ty) {
+                            typed_args[i] = literal;
                         }
                     }
                 }
@@ -2851,7 +2826,23 @@ impl Checker {
         // A record-literal argument is exact (ADR-021): `g({})` fits a `{ "a": Int32 | Null }`
         // overload, as it does when the call is not overloaded.
         let arg_exact: Vec<bool> = args.iter().map(Self::is_exact_record_literal).collect();
-        match self.select_overload(&candidates, &arg_tys, &arg_exact, partial, name, span) {
+        let mut selected = self.select_overload(&candidates, &arg_tys, &arg_exact, partial, name, span);
+        // Only when no overload takes the arguments at their default types is a literal tried at its
+        // literal type, which a parameter such as `"on" | "off"` holds.
+        if matches!(&selected, Err(d) if d.message.starts_with(NO_MATCHING_OVERLOAD)) {
+            let literal_tys: Vec<Option<Type>> = args
+                .iter()
+                .zip(&arg_tys)
+                .map(|(arg, ty)| ty.as_ref().map(|ty| literal_type(arg).unwrap_or_else(|| ty.clone())))
+                .collect();
+            if literal_tys != arg_tys {
+                match self.select_overload(&candidates, &literal_tys, &arg_exact, partial, name, span) {
+                    Err(d) if d.message.starts_with(NO_MATCHING_OVERLOAD) => {}
+                    retried => selected = retried,
+                }
+            }
+        }
+        match selected {
             Err(_) if arg_diag.is_some() => Err(arg_diag.unwrap()),
             r => r,
         }
@@ -3126,7 +3117,7 @@ impl Checker {
             .join("\n");
         Diagnostic::error(
             span,
-            format!("no matching overload for `{}({})`", name, got),
+            format!("{NO_MATCHING_OVERLOAD} for `{}({})`", name, got),
         )
         .with_help(format!("the candidate overloads are:\n{}", cands))
     }
@@ -3376,6 +3367,22 @@ pub(super) fn is_unfixed_literal(expr: &Expr) -> bool {
             matches!(f, lin_parse::ast::ObjectField::Pair(Expr::StringLit(..), value) if is_unfixed_literal(value))
         }),
         _ => false,
+    }
+}
+
+const NO_MATCHING_OVERLOAD: &str = "no matching overload";
+
+/// The literal type of a string or unsuffixed integer literal.
+fn literal_type(expr: &Expr) -> Option<Type> {
+    use lin_parse::ast::UnaryOp;
+    match expr {
+        Expr::StringLit(s, _) => Some(Type::StrLit(s.clone())),
+        Expr::IntLit(v, None, _) => Some(Type::IntLit(*v)),
+        Expr::UnaryOp { op: UnaryOp::Neg, operand, .. } => match operand.as_ref() {
+            Expr::IntLit(v, None, _) => v.checked_neg().map(Type::IntLit),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

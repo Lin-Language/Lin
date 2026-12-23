@@ -851,12 +851,13 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // object index (NestedPerson|Error → Addr|Null) keeps Boxed(Opaque) repr.
                 // A `(T | Null)[]` element read is projected to the raw nullable struct too
                 // (codegen's array arm, #187), so it is a NullableRecord as well.
-                // A string-keyed read of an OPEN (unsealed) record field (a generic wrapper `{ "v": T }` with `T = P | Null`) is
+                // A string-keyed read of a record with no packed layout (an open one, a generic wrapper `{ "v": T }` with
+                // `T = P | Null`, or one holding a recursive child) is
                 // projected the same way (the concrete open-object arm of `compile_ir_index`).
                 // A string-keyed read of a UNION receiver (`person["addr"]` over `NP | Err`) is projected the same way
                 // (codegen's tag-dispatch union read finishes with the raw nullable struct, #384), so it is a
                 // NullableRecord too — never a boxed value that a packed record could meet at a phi unconverted.
-                if index_receiver_is_map(obj_ty) || array_like_container(obj_ty) || crate::lower::is_sealed_scalar_repr(obj_ty) || crate::lower::is_nullable_sealed_record(obj_ty) || (matches!(obj_ty, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(key_ty)) || union_nullable_record_read(obj_ty, key_ty, result_ty) || anyval_int_nullable_record_read(obj_ty, key_ty, result_ty) {
+                if index_receiver_is_map(obj_ty) || array_like_container(obj_ty) || crate::lower::is_sealed_scalar_repr(obj_ty) || crate::lower::is_nullable_sealed_record(obj_ty) || (matches!(obj_ty, Type::Object { .. }) && crate::rc_exact::open_object_key_ty(key_ty)) || union_nullable_record_read(obj_ty, key_ty, result_ty) || anyval_int_nullable_record_read(obj_ty, key_ty, result_ty) {
                     set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: nrfields.clone() }));
                 }
             } else if is_named_nullable_union(result_ty) && (array_like_container(obj_ty) || crate::lower::is_sealed_scalar_repr(obj_ty)) {

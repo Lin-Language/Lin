@@ -935,6 +935,15 @@ impl Type {
         }
     }
 
+    /// Whether a value of type `have` goes into a record field of this type as it is: the same type,
+    /// a member of this union (a recursive record by its name), or a record the union holds by pointer.
+    pub fn stores_as_is(&self, have: &Type) -> bool {
+        let Type::Union(members) = self else { return self == have };
+        let recursive = matches!(have, Type::Object { name: Some(name), sealed: true, .. }
+            if members.iter().any(|m| matches!(m, Type::Named(n) if n == name)));
+        recursive || self == have || members.contains(have) || self.union_keeps_record_packed(have)
+    }
+
     /// KEEP-PACKED-INTO-UNION gate: `true` iff a SEALED record of type `from` stored into a slot of this
     /// union is boxed BY POINTER (`lin_box_record`, TAG_RECORD), shared, instead of being copied into a
     /// map: the union has a record member and no member may ever see the record as a map of its own (see
