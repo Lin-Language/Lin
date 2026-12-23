@@ -22,7 +22,7 @@ use crate::map::{lin_map_alloc, map_store};
 use crate::string::{lin_string_release, LinString};
 use crate::tagged::{alloc_tagged, TaggedVal, TAG_ARRAY, TAG_INT32, TAG_MAP, TAG_NULL, TAG_STR};
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 
 /// A compiled pattern behind a `TAG_HANDLE` box. The first two words are the handle header every
 /// `TAG_HANDLE` payload shares (`{ kind, rc }`, see `async_rt::handle_retain`).
@@ -127,8 +127,39 @@ unsafe fn match_fields(s: &str, re: &Regex, caps: &regex::Captures) -> Vec<(&'st
     ]
 }
 
+/// Compiled-size limits a kept pattern is built under, smallest first. A pattern is charged the
+/// first it fits, as the crate does not report a compiled size.
+const PATTERN_SIZES: [usize; 3] = [64 << 10, 1 << 20, 4 << 20];
+/// The most one match cache of a kept pattern may grow to.
+const MATCH_CACHE_BYTES: usize = 512 << 10;
+
 thread_local! {
-    static COMPILED: crate::compiled_cache::Cache<Arc<Regex>> = const { crate::compiled_cache::Cache::new() };
+    /// `None` for a pattern too large to keep.
+    static COMPILED: crate::compiled_cache::Cache<Option<Arc<Regex>>> = const { crate::compiled_cache::Cache::new() };
+}
+
+fn compiled(pattern: &str) -> Result<Arc<Regex>, regex::Error> {
+    let kept = COMPILED.with(|cache| {
+        cache.get(pattern, || {
+            for size in PATTERN_SIZES {
+                let built = RegexBuilder::new(pattern)
+                    .size_limit(size)
+                    .dfa_size_limit(MATCH_CACHE_BYTES)
+                    .build();
+                match built {
+                    // A forward and a reverse program, each with its match cache.
+                    Ok(re) => return Ok((Some(Arc::new(re)), 2 * (size + MATCH_CACHE_BYTES))),
+                    Err(regex::Error::CompiledTooBig(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok((None, 0))
+        })
+    })?;
+    match kept {
+        Some(re) => Ok(re),
+        None => Regex::new(pattern).map(Arc::new),
+    }
 }
 
 /// Compile a pattern. Declared `=> Regex | Error`: on success returns a fresh `TAG_HANDLE` box
@@ -140,7 +171,7 @@ pub unsafe extern "C" fn lin_regex_compile(pattern: *const u8) -> *mut u8 {
         Some(s) => s,
         None => return make_error_tagged("regex: invalid pattern string"),
     };
-    match COMPILED.with(|cache| cache.get(&pat, || Regex::new(&pat).map(Arc::new))) {
+    match compiled(&pat) {
         Ok(re) => {
             let h = Box::into_raw(Box::new(LinRegex {
                 kind: crate::async_rt::HANDLE_KIND_REGEX,

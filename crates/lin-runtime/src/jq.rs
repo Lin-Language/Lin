@@ -30,7 +30,11 @@ pub unsafe extern "C-unwind" fn lin_jq_query(input: *const u8, filter: *const u8
         Err(e) => return make_error_tagged(&format!("jq: cannot read input: {e}")),
     };
 
-    let filter = match COMPILED.with(|cache| cache.get(&filter_src, || compile(&filter_src).map(std::rc::Rc::new))) {
+    let filter = match COMPILED.with(|cache| cache.get(&filter_src, || {
+        // A filter carries the jq standard library, and grows with its source.
+        let charge = (256 << 10) + 512 * filter_src.len();
+        compile(&filter_src).map(|f| (std::rc::Rc::new(f), charge))
+    })) {
         Ok(f) => f,
         Err(message) => return make_error_tagged(&message),
     };

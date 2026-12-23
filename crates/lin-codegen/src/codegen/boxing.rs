@@ -354,8 +354,6 @@ impl<'ctx> Codegen<'ctx> {
                 let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                 self.box_nullable_record(val.into_pointer_value(), llvm_fn)
             }
-            // Union type — if value is a pointer, box as object (most common case).
-            // If it's already a tagged pointer, return as-is.
             Type::Union(variants) => {
                 // Pure IntLit-union: physical representation is i32 (not a heap pointer). Box as
                 // TAG_INT32 so the result is a valid TaggedVal* for all dynamic consumers.
@@ -365,19 +363,8 @@ impl<'ctx> Codegen<'ctx> {
                     return self.builder.call(self.rt.box_int32, &[i32v.into()], "ilu_bv_box")
                         .try_as_basic_value().unwrap_basic();
                 }
-                if val.is_pointer_value() {
-                    // If all variants are Object types, they are now LinMap* (Phase 2).
-                    let all_objects = variants.iter().all(|v| matches!(v, Type::Object { .. }));
-                    if all_objects {
-                        self.builder.call(self.rt.box_map, &[val.into()], "boxobj_map")
-                            .try_as_basic_value().unwrap_basic()
-                    } else {
-                        // Already tagged (or unknown) — return as-is.
-                        val
-                    }
-                } else {
-                    val
-                }
+                // Every other union value is already a tagged box.
+                val
             }
             Type::TypeVar(_) => {
                 // TypeVar value — box by actual LLVM type.

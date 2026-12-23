@@ -2467,6 +2467,10 @@ impl<'ctx> Codegen<'ctx> {
         if divergent {
             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
             let i32_ty = self.context.i32_type();
+            // A sum-typed result is the node pointer itself, not a box.
+            let boxed_result = Self::is_union_type(result_ty)
+                && !Self::is_sum_type(result_ty)
+                && Type::nullable_sum(result_ty).is_none();
             let result_llvm: inkwell::types::BasicTypeEnum<'ctx> = if Self::is_union_type(result_ty) {
                 self.context.ptr_type(AddressSpace::default()).into()
             } else {
@@ -2483,7 +2487,7 @@ impl<'ctx> Codegen<'ctx> {
             if declaring.len() == variant_count {
                 self.builder.unreachable();
             } else {
-                let absent: BasicValueEnum<'ctx> = if Self::is_union_type(result_ty) {
+                let absent: BasicValueEnum<'ctx> = if boxed_result {
                     self.null_value_for(result_ty)
                 } else {
                     result_llvm.const_zero()
@@ -2495,12 +2499,25 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.position_at_end(*bb);
                 let fty = &payload[field];
                 let is_recursive = self_name.as_deref().is_some_and(|n| Self::is_sum_recursive_child(fty, n));
+                // Only a variant whose slot matches the read's type can be the node here: the others
+                // were ruled out by the pattern or narrowing that typed the read.
+                let slot_llvm: inkwell::types::BasicTypeEnum<'ctx> = if is_recursive {
+                    self.context.ptr_type(AddressSpace::default()).into()
+                } else if fty.is_pure_int_lit_union() {
+                    i32_ty.into()
+                } else {
+                    self.llvm_type(fty)
+                };
+                if !boxed_result && slot_llvm != result_llvm {
+                    self.builder.unreachable();
+                    continue;
+                }
                 let val = if is_recursive {
                     let off = Self::sumnode_field_offset(payload, field);
                     let base = node.into_pointer_value();
                     let p = unsafe { self.builder.gep(self.context.i8_type(), base, &[self.context.i64_type().const_int(off, false)], "sumnode_child_p") };
                     let child = self.builder.load(self.context.ptr_type(AddressSpace::default()), p, "sumnode_child");
-                    if Self::is_union_type(result_ty) {
+                    if boxed_result {
                         let i64_ty = self.context.i64_type();
                         let as_int = self.builder.ptr_to_int(child.into_pointer_value(), i64_ty, "sumnode_child_i");
                         let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, as_int, i64_ty.const_zero(), "sumnode_child_null");
@@ -2515,7 +2532,7 @@ impl<'ctx> Codegen<'ctx> {
                     } else {
                         child
                     }
-                } else if Self::is_union_type(result_ty) && !Self::is_union_type(fty) {
+                } else if boxed_result && !Self::is_union_type(fty) {
                     // The IR treats a union field read as a borrowed view of a box that already
                     // exists, and clones it wherever it escapes, so a slot that holds a bare value
                     // is wrapped in a scratch box rather than a heap one nobody would free.
