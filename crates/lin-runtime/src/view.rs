@@ -401,6 +401,16 @@ pub(crate) fn fault_read_only() -> ! {
     crate::fault::runtime_fault(READ_ONLY)
 }
 
+const READ_ONLY_RECORD_MAP: &str = "Runtime error: this value is a record, copied to be read as a map, so a write to it would be lost. Write to it where `is` has narrowed it to its record type, or write to a copy of your own (`{ ...value }`)";
+
+#[cold]
+pub(crate) unsafe fn fault_read_only_map(map: *const LinMap) -> ! {
+    if (*map).read_only & crate::map::MAP_RECORD_COPY != 0 {
+        crate::fault::runtime_fault(READ_ONLY_RECORD_MAP)
+    }
+    fault_read_only()
+}
+
 const READ_ONLY_RECORD: &str = "Runtime error: this record was copied when it was converted to its type, so a write to it would be lost. Decode it with `T.fromJson(value)` (`T[].fromJson(value)` for a list) to get records you can change";
 
 #[cold]
@@ -470,7 +480,7 @@ unsafe fn make_array_read_only(arr: *mut LinArray) {
 
 unsafe fn check_writable(map: *const LinMap) {
     if !map.is_null() && (*map).read_only & crate::map::MAP_READ_ONLY != 0 {
-        fault_read_only();
+        fault_read_only_map(map);
     }
 }
 
