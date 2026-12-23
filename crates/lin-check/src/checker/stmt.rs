@@ -722,7 +722,18 @@ impl Checker {
                     .get(&(module_path.clone(), export_name.clone()))
                 {
                     Some(members) if members.len() > 1 => {
-                        members.iter().map(|(t, sym)| (Some(t.clone()), sym.clone())).collect()
+                        // The `Stream` overload of a stream-only redirected export is out of a
+                        // mock's reach: a Stream call of a mocked one is rejected at module end.
+                        let stream_only = module_path == "std/iter"
+                            && lin_common::inline_lowered::STD_ITER_STREAM_ONLY.contains(&export_name.as_str());
+                        members
+                            .iter()
+                            .filter(|(t, _)| {
+                                !(stream_only
+                                    && matches!(t, Type::Function { params, .. } if matches!(params.first(), Some(Type::Stream(_)))))
+                            })
+                            .map(|(t, sym)| (Some(t.clone()), sym.clone()))
+                            .collect()
                     }
                     _ => vec![(
                         self.import_types.get(&(module_path.clone(), export_name.clone())).cloned(),

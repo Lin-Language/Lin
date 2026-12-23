@@ -349,6 +349,17 @@ convention) rather than `false`.
 [1, 3, 5].findMap(x => if x % 2 == 0 then x * 10 else null)     // null
 ```
 
+#### `findMap`
+
+```lin
+val findMap = <T, U>(arr: Stream<T>, f: (T, Int32) => U | Null): U | Null | Error
+```
+
+Over a stream the same search pulls only as far as the first non-null result.
+- **`arr`** — a Stream of `T`.
+- **`f`** — `(item, index?) => U | Null`; `null` continues the scan.
+- **Returns** the first non-null mapped result, `null` if none match, or an `Error` if a read faulted.
+
 #### `flatMap`
 
 ```lin
@@ -450,6 +461,16 @@ Collapse one level of nesting, concatenating the sub-arrays in order.
 ```lin
 flatten([[1, 2], [3, 4]])   // [1, 2, 3, 4]
 ```
+
+#### `flatten`
+
+```lin
+val flatten = <T>(arr: Stream<T[]>): Stream<T>
+```
+
+Over a stream the arrays it yields are flattened lazily.
+- **`arr`** — a Stream of arrays.
+- **Returns** a lazy `Stream` of their elements, in order.
 
 #### `sliding`
 
