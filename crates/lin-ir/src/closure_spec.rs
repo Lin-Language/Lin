@@ -88,18 +88,20 @@ fn enabled() -> bool {
 }
 
 /// Specialise the calls of `module` that pass a lambda literal.
-pub fn run(module: &mut LinModule, library: &Library) -> Origins {
+/// `prefix` is the module's symbol prefix, which keeps the names of its clones distinct from other modules'.
+pub fn run(module: &mut LinModule, library: &Library, prefix: &str) -> Origins {
     if !enabled() {
         return Origins::new();
     }
     let mut spec = Specialiser::new(module, library);
+    spec.prefix = prefix.to_string();
     let mut at = 0;
     while at < spec.functions.len() {
         spec.rewrite_lambda_calls(at);
         at += 1;
     }
-    let functions = std::mem::take(&mut spec.functions);
-    module.functions = functions;
+    spec.drop_unreferenced_lambdas();
+    module.functions = std::mem::take(&mut spec.functions);
     spec.origins
 }
 
@@ -128,6 +130,7 @@ struct Specialiser<'a> {
     call_only: HashMap<(FuncId, usize), bool>,
     exports: Vec<(String, (String, Vec<LinFunction>))>,
     origins: Origins,
+    prefix: String,
 }
 
 /// The temps holding parameter `i`'s value: itself and every copy of it.
@@ -220,6 +223,7 @@ impl<'a> Specialiser<'a> {
             call_only: HashMap::new(),
             exports: Vec::new(),
             origins: Origins::new(),
+            prefix: String::new(),
         }
     }
 
@@ -526,7 +530,8 @@ impl<'a> Specialiser<'a> {
         }
         let mut g = self.get(func).clone();
         g.id = self.alloc_id();
-        g.name = None;
+        // Named where the original is, so the passes that treat only named functions still do.
+        g.name = g.name.map(|n| format!("{}{n}$cl{}", self.prefix, g.id.0));
         g.param_conventions = Vec::new();
         let id = g.id;
         self.clones.insert(key, id);
@@ -721,6 +726,23 @@ impl<'a> Specialiser<'a> {
         if changed {
             drop_unused_closures(&mut self.functions[at], lambdas.keys().copied().collect());
         }
+    }
+
+    /// Removes the closure form of each lambda that is now only called directly.
+    fn drop_unreferenced_lambdas(&mut self) {
+        let referred: HashSet<FuncId> = self
+            .functions
+            .iter()
+            .flat_map(|f| f.blocks.iter().flat_map(|b| &b.instructions))
+            .filter_map(|i| match i {
+                Instruction::MakeClosure { func, .. } | Instruction::Call { callee: CallTarget::Direct(func), .. } => {
+                    Some(*func)
+                }
+                _ => None,
+            })
+            .collect();
+        let directs = &self.directs;
+        self.functions.retain(|f| referred.contains(&f.id) || directs.get(&f.id).is_none_or(|d| d.id == f.id));
     }
 
     fn capture_kinds(&self, at: usize, (b, n): (usize, usize)) -> Vec<CaptureRelease> {

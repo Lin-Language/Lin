@@ -26,7 +26,10 @@ fn self_calls(f: &LinFunction, id: FuncId) -> usize {
 
 /// Copies to chain after `f`, or 0 to leave it alone.
 fn levels(f: &LinFunction) -> usize {
-    if f.is_closure || f.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
+    // A destination-passing entry is known to codegen by its name, which a copy cannot take.
+    if f.name.as_deref().is_some_and(crate::dps::is_dps_name)
+        || f.is_closure
+        || f.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
         return 0;
     }
     let instructions = f.blocks.iter().flat_map(|b| &b.instructions);

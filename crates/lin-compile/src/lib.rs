@@ -528,7 +528,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         }
         // Before every pass below, which then see the specialised functions as ordinary ones.
         if cg.specialises_functions() {
-            let copied = lin_ir::closure_spec::run(&mut ir_module, &callbacks);
+            let copied = lin_ir::closure_spec::run(&mut ir_module, &callbacks, "");
             cg.set_copied_functions(copied);
         }
         // Representation-inference pass (repr.rs) — runs after monomorphize+lower and before every

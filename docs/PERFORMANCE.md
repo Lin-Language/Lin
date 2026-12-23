@@ -28,8 +28,9 @@ optres, bytecode, analytics, csvparse, hashjoin, lists.
   is the reference; any other value marks the cell `MISMATCH`. A timing is meaningful only when all agree.
 - **The 500 ms rule.** Each workload is sized so the fastest compiled language runs for at least ~500 ms
   and Lin for roughly 1–2 s, so process start-up and scheduler noise are a small fraction and a 10% change
-  is visible. Smaller sizes collapsed real gaps towards 1x. `pipeline` is the exception (Lin fuses it to
-  tens of ms; scaling it for Lin would make the other languages take minutes).
+  is visible. Smaller sizes collapsed real gaps towards 1x. `pipeline` and `recursion` are the exceptions
+  (Lin fuses the first and merges the repeated calls of the second, finishing both in tens of ms; scaling
+  them for Lin would make the other languages take minutes), and are left out of the means.
 - **Fairness rules.** Matched algorithm over matched idiom; identical data structures and sizes (e.g.
   dijkstra uses a linear-scan priority queue and integer-indexed arrays everywhere, and generates its
   graph in code so no language pays a parse cost); default optimised builds (`rustc -O -C target-cpu=native`, `go build`,
@@ -889,7 +890,6 @@ was 517 in one pass and 668 in the other. Compare languages within this table, n
 | dijkstra | 126 | 939 | 1540 | 1250 | 1193 | 1178 | 1765 | 0.13 |
 | interp | 962 | 832 | 2514 | 1151 | 807 | 656 | 700 | 1.16 |
 | parallel | 549 | 544 | 975 | 24369 | 1073 | 973 | 1362 | 1.01 |
-| recursion | 1263 | 1177 | 2206 | 4111 | 1320 | 1431 | 1312 | 1.07 |
 | records | 1398 | 1608 | 4052 | 8038 | 2981 | 1538 | 3478 | 0.87 |
 | nbody | 868 | 856 | 1287 | 1644 | 1158 | 1370 | 1310 | 1.01 |
 | knucleotide | 742 | 1206 | 835 | 6004 | 2112 | 1312 | 1686 | 0.62 |
@@ -907,28 +907,31 @@ queue entry and replacing it with a vectorised one (§ 2.4, position of the mini
 loops do not get this (LLVM vectorises only the comparisons of the Rust port's scan). The means below are given with and
 without it.
 
-`pipeline` is listed separately and left out of every mean: Lin fuses it to tens of ms, below the 500 ms floor
-(§ 1.1), so the ratio measures the fusion, not a language speed.
+`pipeline` and `recursion` are listed separately and left out of every mean: Lin fuses the first and merges the
+repeated calls of the second (§ 2.4, recursion unrolling), finishing both in tens of ms, below the 500 ms floor
+(§ 1.1), so the ratios measure those transforms, not a language speed. Lin's `recursion` time was measured on the
+change that added the unrolling (1275 ms without it, 62 ms with it, same session); the other cells are the run above.
 
 | Workload | Lin | Rust | Go | Node | Java | C# | Nim | Lin / Rust |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | pipeline | 42 | 3663 | 1824 | 10046 | 1947 | 1933 | 1271 | 0.01 |
+| recursion | 62 | 1177 | 2206 | 4111 | 1320 | 1431 | 1312 | 0.05 |
 
 Geometric mean of each language's time divided by Lin's (above 1 means slower than Lin), from
 `benchmarks/compare/summarize.py`:
 
-| Language | 14 workloads (without `pipeline` and `dijkstra`) | 15 workloads (without `pipeline`) | 13 workloads (without `pipeline`, `dijkstra` and `parallel`) |
+| Language | 13 workloads (without `pipeline`, `recursion` and `dijkstra`) | 14 workloads (without `pipeline` and `recursion`) | 12 workloads (also without `dijkstra` and `parallel`) |
 |---|---:|---:|---:|
-| Rust | 1.09 | 1.24 | 1.10 |
-| Go | 1.80 | 2.04 | 1.80 |
-| Node | 4.59 | 4.83 | 3.86 |
-| Java | 1.45 | 1.65 | 1.42 |
-| C# | 1.38 | 1.57 | 1.36 |
-| Nim | 1.49 | 1.73 | 1.43 |
+| Rust | 1.11 | 1.27 | 1.12 |
+| Go | 1.80 | 2.06 | 1.80 |
+| Node | 4.72 | 4.97 | 3.91 |
+| Java | 1.49 | 1.70 | 1.46 |
+| C# | 1.40 | 1.61 | 1.38 |
+| Nim | 1.53 | 1.79 | 1.47 |
 
-Leaving out `dijkstra`, Lin is about 9% faster than Rust on the geometric mean. Lin is more than 5% faster than Rust on
+Leaving out `dijkstra`, Lin is about 11% faster than Rust on the geometric mean. Lin is more than 5% faster than Rust on
 `dijkstra`, `knucleotide`, `revcomp`, `analytics`, `binarytrees`, `csvparse`, `records` and `hashjoin`, within 5% on
-`parallel`, `nbody`, `bytecode` and `optres`, and more than 5% slower on `closures`, `recursion` and `interp`. Others beat
+`parallel`, `nbody`, `bytecode` and `optres`, and more than 5% slower on `closures` and `interp`. Others beat
 Lin on `binarytrees` (Java), `hashjoin` (C#), `closures` (Nim) and `interp` (Java, C#, Nim); none is ahead on the geometric
 mean.
 

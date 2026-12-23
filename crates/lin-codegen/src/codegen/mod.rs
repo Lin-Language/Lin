@@ -712,7 +712,7 @@ impl<'ctx> Codegen<'ctx> {
         // (gated by LIN_OWNERSHIP_SHADOW) is report-only. Neither changes codegen output.
         if self.specialises_functions() {
             lin_ir::closure_spec::export(&ir_module, path, callbacks);
-            let copied = lin_ir::closure_spec::run(&mut ir_module, callbacks);
+            let copied = lin_ir::closure_spec::run(&mut ir_module, callbacks, &format!("{module_key}_"));
             self.copied_functions.insert(format!("{module_key}_"), copied);
         }
         lin_ir::union_roundtrip::run(&mut ir_module);
