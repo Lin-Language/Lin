@@ -58,7 +58,7 @@ all languages and are the single source of truth:
 | Workload   | What it exercises | Fixed parameters | Pinned `RESULT` |
 |------------|-------------------|------------------|-----------------|
 | `dijkstra` | In-code graph generation + linear-scan-PQ shortest path (pure algorithm, no file I/O) | N=90000 nodes, ~750k edges, source `n0`, target `n89999` | `216225834` |
-| `interp`   | Expression interpreter: tokenize → recursive-descent parse → tree-walk eval | REPS=570000 over 8 fixed exprs | `627600000` |
+| `interp`   | Expression interpreter: tokenize → recursive-descent parse → tree-walk eval | REPS=600000 over 8 fixed exprs | `627600000` |
 | `parallel` | CPU-bound fan-out across threads/processes | START=27, ITERS=1700000000, CHUNKS=8 | `12317714077200` |
 | `recursion`| Recursive call overhead (`fib`) + iterative loop (`sumTo`) | FIB_N=44, SUM_N=50000000 | `702658737934861131` |
 | `pipeline` | Eager `map`/`filter`/`reduce`, materializing each stage | N=20000000, REPS=40 | `5333343466666692` |
@@ -74,7 +74,7 @@ all languages and are the single source of truth:
 | `analytics`| Record-array data processing with the non-fused combinators: `partition`, `sortBy`, `slice`, `groupBy`, `minBy` | ROWS=60000, ROUNDS=600, TOP=500 | `17617927848` |
 | `csvparse` | String processing: build a CSV with interpolation + `join`, `split` lines and fields, parse ints, `charCode` scan, build output strings | ROWS=20000, ROUNDS=300 | `79133736` |
 | `hashjoin` | Hash-map heavy: join an event stream against a customer table with an integer-keyed map and string-keyed read-modify-write totals | CUSTOMERS=60000, EVENTS=32000000 | `40288022443` |
-| `lists` | Everyday list and iteration operations over numbers, strings and records, on many short lists and on long ones | REPS=570, SHORTS=1000, NUMBERS=5000, WORDS=2000, ROUNDS=88, PARTICLES=50000, PRODUCTS=20000, SHORT_RECORDS=1000 |
+| `lists` | Everyday list and iteration operations over numbers, strings and records, on many short lists and on long ones | REPS=570, SHORTS=1000, NUMBERS=5000, WORDS=2000, ROUNDS=88, PARTICLES=50000, PRODUCTS=20000, SHORT_RECORDS=1000 | `788622534` |
 
 Workload sizes are chosen so the Lin build runs roughly 1-2 s (on the reference
 development machine) and the fastest compiled language (Lin, Rust or Go) runs for at
@@ -98,7 +98,7 @@ Per-workload checksum definitions:
   algorithm itself — not file I/O or parsing. For N=90000 → `216225834`.
 - **interp**: a faithful port of `examples/calc/` — a tokenizer → recursive-descent
   parser (`expr = term (('+'|'-') term)*`, standard precedence) → tree-walking
-  evaluator, run over 8 fixed integer expressions REPS=570000 times. Tokens are a
+  evaluator, run over 8 fixed integer expressions REPS=600000 times. Tokens are a
   tagged union (`Token = TNum | TOp | TLParen | TRParen`, Rust's `enum Tok`) and the
   AST is a recursive one (`Ast = Num | BinOp`, Rust's `enum Ast`). Every
   expression evaluates successfully (no div-by-zero) and uses truncating integer
@@ -221,7 +221,7 @@ Per-workload checksum definitions:
   order, min/max by field, filter, some/every/find, sortBy, map to new records and to
   numbers, flatMap, group by a string field, and one pass that updates `score` in place.
   No scan of the sorted list reads `score`, so a sorted list that shares its records and one
-  that holds copies give the same result. → `95893777`.
+  that holds copies give the same result. → `788622534`.
 
 ## How to run
 
@@ -335,7 +335,10 @@ cell `MISMATCH` and adds a line to the correctness footer
     results copy the records (Rust's groups and short-list filter hold references). Java,
     JS and Python store **references**, as Lin does today, so a sorted list points at
     records scattered in creation order. Java uses a `record` for `Product`, and a final
-    class for `Particle` because a Java record cannot be updated in place.
+    class for `Particle` because a Java record cannot be updated in place. C# and Java times
+    include LINQ and stream set-up on many short lists, which is how such code is normally
+    written there, so `lists` measures that style and not the fastest loop each language
+    can do.
 
 ## Missing-toolchain behaviour
 
