@@ -424,36 +424,38 @@ val p = lin_async(() => 42)
     assert!(result.is_ok(), "async returning Int32 should be allowed: {:?}", result.err());
 }
 
-// Regression: the match-arm-union-vs-declared-object bug. A function declared to return a named
-// object type `R`, whose body is a `match`/`if` with one arm yielding an `AnyVal` value and another
-// yielding a concrete object literal, previously formed the union `AnyVal | {concrete}` and rejected
-// it against `R`. Each arm is now checked against `R` directly (bidirectional push): the object
-// literal checks structurally, and an `AnyVal` value is accept-any in arm position.
-#[test]
-fn test_match_json_arm_plus_object_arm_against_declared_object_return() {
-    let src = r#"
+const ANY_ARM: &str = r#"
 type R = { "status": Int32, "headers": AnyVal, "body": String }
 val other = (): AnyVal => { "status": 200, "headers": { "a": 1 }, "body": "ok" }
-val handle = (b: Boolean): R =>
-  return match b
-    is true => other()
-    else => { "status": 404, "headers": { "a": 1 }, "body": "no" }
+val no: R = { "status": 404, "headers": { "a": 1 }, "body": "no" }
 "#;
-    let result = parse_and_check(src);
-    assert!(result.is_ok(), "match AnyVal-arm + object-arm vs declared object should check: {:?}", result.err());
+
+fn assert_arm_refused(body: &str) {
+    let errors = parse_and_check(&format!("{ANY_ARM}{body}")).expect_err("an AnyVal arm against a record must be refused");
+    let messages: String = errors.iter().map(|d| d.message.as_str()).collect();
+    for wanted in ["Expected type R, got AnyVal", "R.fromJson(v)", "match v is R"] {
+        assert!(messages.contains(wanted), "{wanted}: {messages}");
+    }
 }
 
-// Same bug, `if` form: `if cond then anyValValue else objectLiteral` declared `: R`.
+fn assert_arm_checks(body: &str) {
+    let result = parse_and_check(&format!("{ANY_ARM}{body}"));
+    assert!(result.is_ok(), "{body}: {:?}", result.err());
+}
+
+// An `AnyVal` in a `match`/`if` arm follows the rule of `val r: R = other()`.
+#[test]
+fn test_match_json_arm_plus_object_arm_against_declared_object_return() {
+    assert_arm_refused("val handle = (b: Boolean): R =>\n  return match b\n    is true => other()\n    else => no\n");
+    assert_arm_checks("val handle = (b: Boolean): R | Error =>\n  return match b\n    is true => R.fromJson(other())\n    else => no\n");
+    assert_arm_checks("val handle = (b: Boolean): R =>\n  val o = other()\n  return match o\n    is R => o\n    else => no\n");
+}
+
 #[test]
 fn test_if_json_arm_plus_object_arm_against_declared_object_return() {
-    let src = r#"
-type R = { "status": Int32, "headers": AnyVal, "body": String }
-val other = (): AnyVal => { "status": 200, "headers": { "a": 1 }, "body": "ok" }
-val handle = (b: Boolean): R =>
-  return if b then other() else { "status": 404, "headers": { "a": 1 }, "body": "no" }
-"#;
-    let result = parse_and_check(src);
-    assert!(result.is_ok(), "if AnyVal-arm + object-arm vs declared object should check: {:?}", result.err());
+    assert_arm_refused("val handle = (b: Boolean): R =>\n  return if b then other() else no\n");
+    assert_arm_checks("val handle = (b: Boolean): R | Error =>\n  return if b then R.fromJson(other()) else no\n");
+    assert_arm_checks("val handle = (b: Boolean): R =>\n  val o = other()\n  return if b && o is R then o else no\n");
 }
 
 // Guard against over-broadening: a genuinely wrong-shaped object arm must STILL error.
@@ -1186,6 +1188,7 @@ fn test_cache_loaded_opaque_ids_are_registered_for_display() {
         value_exports: Default::default(),
         shared_state_exports: Default::default(),
         record_bounds: Default::default(),
+        any_widened: Default::default(),
     };
     sig(&a).register_opaque_ids();
     assert_eq!(a.to_string(), "YyyHandle");

@@ -1555,7 +1555,7 @@ close(w)
 val r: AnyVal = request(w, t)
 val e: Ex = r
 "#);
-    assert!(err.contains("not of the expected sum type"), "unexpected error: {err}");
+    assert!(err.contains("matched none of the expected variants"), "unexpected error: {err}");
     // The same projection from an AnyVal built directly.
     let err2 = run_expect_err(r#"import { print } from "std/io"
 
@@ -1566,7 +1566,7 @@ val j: AnyVal = { "k": "bogus", "v": 1 }
 val e: Ex = j
 print("unreachable")
 "#);
-    assert!(err2.contains("not of the expected sum type"), "unexpected error: {err2}");
+    assert!(err2.contains("matched none of the expected variants"), "unexpected error: {err2}");
 }
 
 #[test]
@@ -1587,11 +1587,11 @@ val show = (i: Item): Int64 => match i
   is Wide => i["w"]
 "#;
     let too_big = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"small\", \"v\": 5000000000 }}\nval e: Item = j\nprint(\"unreachable\")\n"));
-    assert!(too_big.contains("field \"v\" of variant \"small\" is out of range for Int32"), "unexpected error: {too_big}");
+    assert!(too_big.contains("integer at $.v is out of range"), "unexpected error: {too_big}");
     let negative_unsigned = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"byte\", \"b\": -1 }}\nval e: Item = j\nprint(\"unreachable\")\n"));
-    assert!(negative_unsigned.contains("field \"b\" of variant \"byte\" is out of range for UInt8"), "unexpected error: {negative_unsigned}");
+    assert!(negative_unsigned.contains("integer at $.b is out of range"), "unexpected error: {negative_unsigned}");
     let too_big_unsigned = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"byte\", \"b\": 256 }}\nval e: Item = j\nprint(\"unreachable\")\n"));
-    assert!(too_big_unsigned.contains("is out of range for UInt8"), "unexpected error: {too_big_unsigned}");
+    assert!(too_big_unsigned.contains("integer at $.b is out of range"), "unexpected error: {too_big_unsigned}");
     let ok = run(&format!(
         "{hdr}val a: AnyVal = {{ \"k\": \"small\", \"v\": 2147483647 }}\nval b: AnyVal = {{ \"k\": \"small\", \"v\": -2147483648 }}\nval c: AnyVal = {{ \"k\": \"byte\", \"b\": 255 }}\nval d: AnyVal = {{ \"k\": \"wide\", \"w\": 5000000000 }}\nval ia: Item = a\nval ib: Item = b\nval ic: Item = c\nval id: Item = d\nprint(toString(show(ia)))\nprint(toString(show(ib)))\nprint(toString(show(ic)))\nprint(toString(show(id)))\n"
     ));
@@ -1612,7 +1612,7 @@ val show = (i: Item): String => match i
   is B => toString(i["ver"])
 "#;
     let lit = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"b\", \"ver\": 2 }}\nval e: Item = j\nprint(\"unreachable\")\n"));
-    assert!(lit.contains("field \"ver\" of variant \"b\" must be the integer 1"), "unexpected error: {lit}");
+    assert!(lit.contains("expected 1 at $.ver"), "unexpected error: {lit}");
     let ok = run(&format!(
         "{hdr}val a: AnyVal = {{ \"k\": \"a\", \"n\": -2147483648 }}\nval d: AnyVal = {{ \"k\": \"b\", \"ver\": 1 }}\nval ia: Item = a\nval id: Item = d\nprint(show(ia))\nprint(show(id))\n"
     ));
@@ -1642,16 +1642,16 @@ val show = (i: Item): Int64 => match i
     let narrow = |body: &str| format!("{hdr}{body}\nval e: Item = j\nprint(\"unreachable\")\n");
     // UInt32 source (boxed as TAG_INT64) into an Int16 field: inline bounds compare rejects it.
     let u32_into_i16 = run_expect_err(&narrow("val u: UInt32 = 70000\nval j: AnyVal = { \"k\": \"s16\", \"v\": u }"));
-    assert!(u32_into_i16.contains("field \"v\" of variant \"s16\" is out of range for Int16"), "{u32_into_i16}");
+    assert!(u32_into_i16.contains("integer at $.v is out of range"), "{u32_into_i16}");
     // Narrow signed source (Int8 -1, boxed TAG_INT32) into an unsigned field.
     let i8_into_u8 = run_expect_err(&narrow("val n: Int8 = -1\nval j: AnyVal = { \"k\": \"u8\", \"v\": n }"));
-    assert!(i8_into_u8.contains("is out of range for UInt8"), "{i8_into_u8}");
+    assert!(i8_into_u8.contains("integer at $.v is out of range"), "{i8_into_u8}");
     // UInt64 above i64::MAX (TAG_UINT64: runtime slow path) into Int64.
     let u64_into_i64 = run_expect_err(&narrow("val u: UInt64 = 18446744073709551615\nval j: AnyVal = { \"k\": \"w\", \"v\": u }"));
-    assert!(u64_into_i64.contains("is out of range for Int64"), "{u64_into_i64}");
+    assert!(u64_into_i64.contains("integer at $.v is out of range"), "{u64_into_i64}");
     // Negative integer literal field: inline compare rejects a different value.
     let lit_bad = run_expect_err(&narrow("val j: AnyVal = { \"k\": \"l\", \"v\": 3 }"));
-    assert!(lit_bad.contains("field \"v\" of variant \"l\" must be the integer -3"), "{lit_bad}");
+    assert!(lit_bad.contains("expected -3 at $.v"), "{lit_bad}");
     let ok = run(&format!(
         "{hdr}val u32: UInt32 = 32767\nval i8: Int8 = 127\nval u64: UInt64 = 5\nval a: AnyVal = {{ \"k\": \"s16\", \"v\": u32 }}\nval b: AnyVal = {{ \"k\": \"u8\", \"v\": i8 }}\nval c: AnyVal = {{ \"k\": \"w\", \"v\": u64 }}\nval d: AnyVal = {{ \"k\": \"l\", \"v\": -3 }}\nval f: AnyVal = {{ \"k\": \"t\", \"s\": \"yes\" }}\nval ia: Item = a\nval ib: Item = b\nval ic: Item = c\nval id: Item = d\nval iff: Item = f\nprint(toString(show(ia)))\nprint(toString(show(ib)))\nprint(toString(show(ic)))\nprint(toString(show(id)))\nprint(toString(show(iff)))\n"
     ));
@@ -1669,14 +1669,14 @@ type Neg = { "k": "neg", "x": Ex }
 type Ex = Num | Neg
 "#;
     let wrong_type = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"num\", \"v\": \"hello\" }}\nval e: Ex = j\nprint(\"unreachable\")\n"));
-    assert!(wrong_type.contains("field \"v\" of variant \"num\" is missing or is not an integer"), "unexpected error: {wrong_type}");
+    assert!(wrong_type.contains("expected an integer at $.v"), "unexpected error: {wrong_type}");
     assert!(!wrong_type.contains("0:0"), "fake location leaked: {wrong_type}");
     let missing_scalar = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"num\" }}\nval e: Ex = j\nprint(\"unreachable\")\n"));
-    assert!(missing_scalar.contains("field \"v\" of variant \"num\" is missing"), "unexpected error: {missing_scalar}");
+    assert!(missing_scalar.contains("missing required field \"v\" at $"), "unexpected error: {missing_scalar}");
     let missing_child = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"neg\" }}\nval e: Ex = j\nprint(\"unreachable\")\n"));
-    assert!(missing_child.contains("required field \"x\" of variant \"neg\" is missing"), "unexpected error: {missing_child}");
+    assert!(missing_child.contains("missing required field \"x\" at $"), "unexpected error: {missing_child}");
     let bad_nested = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"neg\", \"x\": {{ \"k\": \"num\", \"v\": true }} }}\nval e: Ex = j\nprint(\"unreachable\")\n"));
-    assert!(bad_nested.contains("field \"v\" of variant \"num\""), "unexpected error: {bad_nested}");
+    assert!(bad_nested.contains("expected an integer at $.x.v"), "unexpected error: {bad_nested}");
 }
 
 #[test]
@@ -1696,7 +1696,7 @@ val j: AnyVal = b
 val x: SumCD = j["v"]
 print("unreachable")
 "#);
-    assert!(err.contains("not of the expected sum type"), "unexpected error: {err}");
+    assert!(err.contains("matched none of the expected variants"), "unexpected error: {err}");
 }
 
 // Regression: compound index-set `outer["key"][int_key] = value` where the outer read produces a
@@ -6085,7 +6085,7 @@ print(toString(v[0]["at"]["y"]))
 
 /// `push` of a sum value that arrives boxed (read from a typed map, narrowed from `AnyVal`) into a sum array (#591).
 #[test]
-fn test_push_of_optional_and_narrowed_sum_values_into_sum_array() {
+fn test_push_of_narrowed_sum_values_into_sum_array() {
     let src = r##"import { print } from "std/io"
 import { toString } from "std/string"
 import { for, range, map } from "std/iter"
@@ -6105,7 +6105,6 @@ val b = m["b"]
 match b
   is Null => print("none")
   else => push(out, b)
-push(out, a)
 val cl = (x: Shape): Null =>
   push(out, x)
   null
@@ -6120,8 +6119,8 @@ print(toString(out))
         assert_eq!(
             output,
             vec![
-            r##"[2.0, 8.0, 2.0, 8.0, 2.0]"##,
-            r##"[{"k": "c", "r": 2.0}, {"k": "r", "w": 2.0, "h": 4.0}, {"k": "c", "r": 2.0}, {"k": "r", "w": 2.0, "h": 4.0}, {"k": "c", "r": 2.0}]"##,
+            r##"[2.0, 8.0, 8.0, 2.0]"##,
+            r##"[{"k": "c", "r": 2.0}, {"k": "r", "w": 2.0, "h": 4.0}, {"k": "r", "w": 2.0, "h": 4.0}, {"k": "c", "r": 2.0}]"##,
             ]
         );
     }
@@ -6405,8 +6404,8 @@ print(toString(total))
         eprintln!("skipped: leak-count runtime not built");
         return;
     }
-    let srcp = ws.join("target/lin_leak_sumread.lin");
-    let bin = ws.join("target/lin_leak_sumread");
+    let srcp = scratch("lin_leak_sumread.lin");
+    let bin = scratch("lin_leak_sumread");
     fs::write(&srcp, src).unwrap();
     let compile = lin_cmd()
         .args(["build", srcp.to_str().unwrap(), "-o", bin.to_str().unwrap()])
@@ -11957,4 +11956,17 @@ check("map", same)
         .map(|n| format!("{n} shared"))
         .collect();
     assert_eq!(run(src), want);
+}
+
+#[test]
+fn test_push_of_an_optional_sum_value_into_a_sum_array_is_refused() {
+    let src = r#"import { push } from "std/array"
+type Shape = { "k": "c", "r": Float64 } | { "k": "r", "w": Float64 }
+val m: { String: Shape } = { "a": { "k": "c", "r": 2.0 } }
+val out: Shape[] = []
+push(out, m["a"])
+"#;
+    let (ok, msg) = check_source(src);
+    assert!(!ok, "expected a compile error");
+    assert!(msg.contains("which cannot hold null"), "{msg}");
 }

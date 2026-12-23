@@ -63,6 +63,16 @@ runs:
         targets: ${{ inputs.targets }}
         components: ${{ inputs.components }}
 
+    - name: Compute the cache key
+      id: key
+      shell: bash
+      run: |
+        toolchain="${{ inputs.cache-prefix }}-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}"
+        suffix=$(scripts/ci-cache-key.sh)
+        # restore-keys stop at the Rust and LLVM versions, so a cache built by others is never restored.
+        echo "prefix=$toolchain-${suffix%-*}-" >> "$GITHUB_OUTPUT"
+        echo "key=$toolchain-$suffix" >> "$GITHUB_OUTPUT"
+
     - name: Restore cargo cache
       id: cache
       uses: actions/cache/restore@v4
@@ -71,9 +81,9 @@ runs:
           ~/.cargo/registry
           ~/.cargo/git
           target
-        key: ${{ inputs.cache-prefix }}-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+        key: ${{ steps.key.outputs.key }}
         restore-keys: |
-          ${{ inputs.cache-prefix }}-${{ runner.os }}-
+          ${{ steps.key.outputs.prefix }}
 
     - name: Drop restored workspace artifacts
       # Only third-party dependency artifacts may come from the cache. A restored workspace-crate
@@ -104,7 +114,7 @@ runs:
           ~/.cargo/registry
           ~/.cargo/git
           target
-        key: ${{ inputs.cache-prefix }}-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+        key: ${{ steps.key.outputs.key }}
 
     - name: Rebuild the workspace after pruning
       if: inputs.build != '' && github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'

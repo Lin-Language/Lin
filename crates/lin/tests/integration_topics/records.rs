@@ -4929,7 +4929,7 @@ type P = { "a": Int64 }
 val xs: P[] = arrayAllocate(10)
 print(length(xs))
 "#);
-    assert!(err.contains("cannot convert a Null element to a record array"), "got: {}", err);
+    assert!(err.contains("expected an object at $[0]"), "got: {}", err);
 }
 
 #[test]
@@ -4958,7 +4958,7 @@ set(buf, 1, "y")
 val xs: P[] = buf
 print(xs[0]["a"])
 "#);
-    assert!(err.contains("cannot convert a String element to a record array"), "got: {}", err);
+    assert!(err.contains("expected an object at $[0]"), "got: {}", err);
 }
 
 #[test]
@@ -4971,7 +4971,7 @@ set(buf, 0, { "a": 1 })
 val xs: P[] = buf
 print(xs[0]["a"])
 "#);
-    assert!(err.contains("cannot convert a Null element to a record array"), "got: {}", err);
+    assert!(err.contains("expected an object at $[1]"), "got: {}", err);
 }
 
 #[test]
@@ -7554,21 +7554,32 @@ val sayHello = (p: Person): String =>
 val o: OldPerson = { "name": "Bob", "age": 70, "pension": 100 }
 print(sayHello(o))
 "####, &["Hello Bob"]),
-        // Regression: the match-arm-union-vs-declared-object bug. A handler declared to return a named
-        // object type `R`, whose `match` has one arm yielding an `AnyVal` value and another yielding a
-        // concrete object literal, previously formed `AnyVal | {concrete}` and rejected it against `R`.
-        // Each arm is now checked against `R` directly (bidirectional push). Both arms must produce a
-        // value indexable as `R` at runtime.
         ("test_match_json_arm_plus_object_arm_against_declared_object_return", r####"import { print } from "std/io"
 type R = { "status": Int32, "headers": AnyVal, "body": String }
 val other = (): AnyVal => { "status": 200, "headers": { "a": 1 }, "body": "ok" }
-val handle = (b: Boolean): R =>
+val no: R = { "status": 404, "headers": { "a": 1 }, "body": "no" }
+val show = (r: R | Error): Null =>
+  match r
+    is Error => print("error")
+    else => print(r["body"])
+val handle = (b: Boolean): R | Error =>
   return match b
-    is true => other()
-    else => { "status": 404, "headers": { "a": 1 }, "body": "no" }
-print(handle(true)["body"])
-print(handle(false)["body"])
-print("status ${handle(true)["status"]}")
+    is true => R.fromJson(other())
+    else => no
+show(handle(true))
+show(handle(false))
+"####, &["ok", "no"]),
+        ("test_match_is_narrowed_json_arm_plus_object_arm", r####"import { print } from "std/io"
+type Rn = { "status": Int32, "headers": AnyVal, "body": String }
+val parsed = (): AnyVal => { "status": 200, "headers": { "a": 1 }, "body": "ok" }
+val fallback: Rn = { "status": 404, "headers": { "a": 1 }, "body": "no" }
+val narrowed = (v: AnyVal): Rn =>
+  return match v
+    is Rn => v
+    else => fallback
+print(narrowed(parsed())["body"])
+print(narrowed(1)["body"])
+print("status ${narrowed(parsed())["status"]}")
 "####, &["ok", "no", "status 200"]),
         // REGRESSION: a flat scalar Int32[] (NOT a sealed-record array) must keep its flat
         // representation and behavior — the new SEALED_ARRAY_TAG path must not perturb flat arrays.
@@ -7826,14 +7837,27 @@ val pick = (m: { String: Int32[] }, k: String): Null =>
 pick({ "a": [7, 8] }, "a")
 pick({ "a": [7, 8] }, "missing")
 "####, &["0", "10", "20", "7", "8"]),
-        // Same bug, `if` form: `if cond then jsonValue else objectLiteral` declared `: R`.
         ("test_if_json_arm_plus_object_arm_against_declared_object_return", r####"import { print } from "std/io"
 type R = { "status": Int32, "headers": AnyVal, "body": String }
 val other = (): AnyVal => { "status": 200, "headers": { "a": 1 }, "body": "ok" }
-val handle = (b: Boolean): R =>
-  return if b then other() else { "status": 404, "headers": { "a": 1 }, "body": "no" }
-print(handle(true)["body"])
-print(handle(false)["body"])
+val no: R = { "status": 404, "headers": { "a": 1 }, "body": "no" }
+val show = (r: R | Error): Null =>
+  match r
+    is Error => print("error")
+    else => print(r["body"])
+val handle = (b: Boolean): R | Error =>
+  return if b then R.fromJson(other()) else no
+show(handle(true))
+show(handle(false))
+"####, &["ok", "no"]),
+        ("test_if_is_narrowed_json_arm_plus_object_arm", r####"import { print } from "std/io"
+type Rn = { "status": Int32, "headers": AnyVal, "body": String }
+val parsed = (): AnyVal => { "status": 200, "headers": { "a": 1 }, "body": "ok" }
+val fallback: Rn = { "status": 404, "headers": { "a": 1 }, "body": "no" }
+val narrowed = (v: AnyVal): Rn =>
+  return if v is Rn then v else fallback
+print(narrowed(parsed())["body"])
+print(narrowed(1)["body"])
 "####, &["ok", "no"]),
         // REGRESSION (RAPTOR `routeScanner` hot path): DIRECT INDEXED access of a nested packed
         // sealed-record-array field — `t["stopTimes"][i]["departureTime"]` where `t: Trip` and
@@ -10749,6 +10773,52 @@ l.for(x => print(show(x)))
             r#"{"n": 1008, "s": "s1"} ["n", "s"] 1008 ["s1"] true"#,
         ],
     );
+}
+
+#[test]
+fn test_object_rest_holds_every_other_field_of_the_value() {
+    let src = r##"import { print } from "std/io"
+import { for } from "std/iter"
+type Two = { "a": Int32, "b": Int32 }
+val full = { "a": 1, "b": 2, "secret": "s" }
+val inline = ({ a, ...others }: { "a": Int32, "b": Int32 }) => others
+val named = ({ a, ...others }: Two) => others
+val viaVal = () =>
+  val { a, ...others } = full
+  return others
+val viaNamedVal = () =>
+  val narrow: Two = full
+  val { a, ...others } = narrow
+  return others
+val viaMatch = (v: AnyVal) =>
+  match v
+    is { a, ...others } => return others
+    else => return null
+[inline(full), viaVal(), viaMatch(full), named(full), viaNamedVal()].for(others =>
+  print(others["secret"])
+  print(others["b"])
+  print(others["a"])
+  print(others["nope"])
+)
+"##;
+    let mut want: Vec<&str> = std::iter::repeat_n(["s", "2", "null", "null"], 3).flatten().collect();
+    want.extend(std::iter::repeat_n(["null", "2", "null", "null"], 2).flatten());
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+}
+
+#[test]
+fn test_an_anyval_arm_against_a_declared_record_is_refused() {
+    let prelude = "type R = { \"status\": Int32 }\nval other = (): AnyVal => { \"status\": 200 }\nval no: R = { \"status\": 404 }\n";
+    for body in [
+        "val handle = (b: Boolean): R =>\n  return if b then other() else no\n",
+        "val handle = (b: Boolean): R =>\n  return match b\n    is true => other()\n    else => no\n",
+    ] {
+        let err = run_expect_err(&format!("{prelude}{body}"));
+        for wanted in ["Expected type R, got AnyVal", "R.fromJson(v)", "match v is R"] {
+            assert!(err.contains(wanted), "{wanted}: {err}");
+        }
+    }
 }
 
 // A walk of a record list hints the cache at an element some places ahead. The hint reads a pointer

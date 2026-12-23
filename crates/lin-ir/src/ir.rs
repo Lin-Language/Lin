@@ -42,6 +42,10 @@ pub enum Intrinsic {
     Length,
     Push,
     Concat,
+    /// `append(list, item)`: a new list, or `list` extended (`codegen/spread_reuse.rs`).
+    ArrayAppend,
+    /// `concat(a, b)` of two lists, boxed: a new list, or `a` extended.
+    ArrayConcat,
     StringConcat,
     /// Single-allocation multi-part string build: `lin_string_build_n(parts_ptr, n)`.
     /// All `n` input parts are BORROWED (read-only). Returns a fresh +1 string.
@@ -236,6 +240,11 @@ pub enum Intrinsic {
         /// The argument is the path of a JSON file, not a parsed value: `lin_read_json_typed`
         /// (`json_source_fuse`).
         from_file: bool,
+    },
+    /// Fault unless the `AnyVal` argument has the shape of `target`. Changes nothing.
+    CheckShape {
+        target: Box<Type>,
+        named_defs: Vec<(String, Type)>,
     },
     /// The address of the codegen-emitted static descriptor of the sealed record `record`, as an
     /// `Int64` (no args, no ownership: the global lives for the whole process). `heap == false` is

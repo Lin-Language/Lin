@@ -337,6 +337,7 @@ impl Checker {
 
         let result_type = Type::flatten_union(vec![target.clone(), error_type()]);
         Some(Ok(TypedExpr::FromJson {
+            check: false,
             target,
             value: Box::new(typed_value),
             result_type,
@@ -1947,6 +1948,13 @@ impl Checker {
                         if self.callee_reads_object_as_map(&typed_func)
                             || matches!(empty_literal_kind(&args[i]), Some(_) if matches!(arg_ty, Type::Object { .. }))
                         {
+                            // `values` / `entries` hand a record's fields back as `AnyVal`.
+                            if !self.callee_is_stdlib_observer(func)
+                                && !matches!(func, Expr::Ident(n, _) if self.import_origins.get(n).is_some_and(|(_, e)| e == "keys"))
+                                && super::super::compat::contains_function(&arg_ty, Some(&self.env), 0)
+                            {
+                                self.widen_into_any(&arg_ty, args[i].span());
+                            }
                             continue;
                         }
                         return Err(Diagnostic::error(
@@ -1962,7 +1970,8 @@ impl Checker {
                         ));
                     }
                     if param_ty.is_any_val()
-                        && super::super::compat::contains_function(&arg_ty, Some(&self.env), 0)
+                        && (super::super::compat::contains_function(&arg_ty, Some(&self.env), 0)
+                            || !super::super::compat::rigid_params_in(&arg_ty).is_empty())
                         && self.callee_is_stdlib_observer(func)
                     {
                         continue;
@@ -1974,6 +1983,10 @@ impl Checker {
                     // `push`/`set` only write through their list, so an `AnyVal` holding one needs no
                     // check when the other argument names the element type.
                     if i == 0 && arg_ty.is_any_val() && self.callee_is_std_list_writer(func) {
+                        if let Some(stored) = typed_args.last() {
+                            let (ty, at) = (stored.ty(), stored.span());
+                            self.widen_into_any(&ty, at);
+                        }
                         continue;
                     }
                     if !self.fresh_arg_compatible(&args[i], &arg_ty, param_ty) {
@@ -2116,6 +2129,17 @@ impl Checker {
                     }
                     concrete_ret
                 };
+                // `push` and `set` check each store themselves: the list they write is not converted.
+                if !self.lenient_json && !self.callee_is_std_list_writer(func) {
+                    for (arg, param) in typed_args.iter_mut().zip(params) {
+                        let param = crate::zonk::zonk_type(&apply_type_subs(param, &subs), &self.solved_type_vars);
+                        let param = crate::compat::with_record_bounds(&param);
+                        if !param.contains_generic_var() {
+                            let value = std::mem::replace(arg, TypedExpr::NullLit(span));
+                            *arg = self.settle_anyval(value, &param)?;
+                        }
+                    }
+                }
                 (typed_args, result_type)
             }
             _ => {
@@ -2328,6 +2352,20 @@ impl Checker {
             }
             _ => None,
         };
+        // Otherwise `concat`'s own `AnyVal` result holds the elements.
+        if concat_of.is_none() && matches!(func, Expr::Ident(callee, _) if !partial && self.is_std_iter_concat(callee)) {
+            for arg in &typed_args {
+                let (ty, at) = (arg.ty(), arg.span());
+                if crate::compat::contains_function(&ty, Some(&self.env), 0) {
+                    self.widen_into_any(&ty, at);
+                }
+            }
+        }
+
+        if let Type::Function { params, .. } = &func_ty {
+            let bound: Vec<(Type, Span)> = typed_args.iter().map(|a| (a.ty(), a.span())).collect();
+            self.note_bound_arguments(params, &bound);
+        }
 
         let call = TypedExpr::Call {
             func: Box::new(typed_func),

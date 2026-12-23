@@ -2561,12 +2561,14 @@ impl<'ctx> Codegen<'ctx> {
     /// the source value stays owned by its caller (released at scope exit) — the same retain semantics
     /// as a boxed `lin_map_set`.
     /// The address of a sealed record's `String` field, for appending to it in place.
-    pub(crate) fn string_field_ptr(
+    /// The address of a record's `field` when it is stored as a bare pointer to a value `holds` accepts.
+    pub(crate) fn pointer_field_ptr(
         &mut self,
         base: inkwell::values::PointerValue<'ctx>,
         field: &str,
         obj_ty: &Type,
         obj_repr: &lin_ir::repr::Repr,
+        holds: impl Fn(&Type) -> bool,
     ) -> Option<inkwell::values::PointerValue<'ctx>> {
         if Self::is_sum_type(obj_ty) {
             return None;
@@ -2575,7 +2577,7 @@ impl<'ctx> Codegen<'ctx> {
             .packed_struct_fields()
             .cloned()
             .or_else(|| Self::sealed_scalar_fields(obj_ty).cloned())?;
-        if !matches!(fields.get(field), Some(Type::Str | Type::StrLit(_))) {
+        if !fields.get(field).is_some_and(holds) {
             return None;
         }
         let (offset, _total) = Self::sealed_field_layout(&fields, field);

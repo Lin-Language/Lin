@@ -3864,7 +3864,7 @@ val j: AnyVal = doc[4]
 "#;
 
 fn proven_anyval_prelude(file: &str) -> String {
-    let json = workspace_root().join("target").join(file);
+    let json = scratch(file);
     PROVEN_ANYVAL_PRELUDE.replace("PATH", &json.display().to_string())
 }
 
@@ -4065,7 +4065,7 @@ val b: AnyVal = doc["b"]
 "#;
 
 fn proven_record_prelude(file: &str) -> String {
-    let json = workspace_root().join("target").join(file);
+    let json = scratch(file);
     PROVEN_RECORD_PRELUDE.replace("PATH", &json.display().to_string())
 }
 
@@ -4143,7 +4143,7 @@ val fps = (ps: Ps): Null =>
   push(ps, { "a": 2 })
 writeFile("PATH", "{\"v\":{\"a\":3}}")
 "#;
-    let json = workspace_root().join("target").join("proven_same_as_match.json");
+    let json = scratch("proven_same_as_match.json");
     let pre = pre.replace("PATH", &json.display().to_string());
     let parsed = format!("val doc: AnyVal = readJson(\"{}\")\nval x: AnyVal = doc[\"v\"]\n", json.display());
     for (ty, f, source, want) in [
@@ -4179,7 +4179,7 @@ val show = (p: P): Null => print(p["a"])
 "#;
 
 fn stream_callback_prelude(file: &str) -> String {
-    let data = workspace_root().join("target").join(file);
+    let data = scratch(file);
     STREAM_CALLBACK_PRELUDE.replace("PATH", &data.display().to_string())
 }
 
@@ -4237,7 +4237,7 @@ chunks(readStream("PATH"), 8).for(c => print("${c.length()} ${c}"))
 "#;
     let prelude = format!("{}import {{ length }} from \"std/array\"\n",
         stream_callback_prelude("stream_callback_run.txt"));
-    let data = workspace_root().join("target").join("stream_callback_run.txt");
+    let data = scratch("stream_callback_run.txt");
     let out = run(&format!("{prelude}{}", body.replace("PATH", &data.display().to_string())));
     assert_eq!(out, [
         "0 a", "1 bb", "2 bb", "3 ccc", "[2, 2, 3]", "8", "bb",
@@ -4310,6 +4310,130 @@ val f = (xs: Int32[] | Stream<Int32>) => xs.map(x =>
     assert_eq!(out.matches("Undefined variable").count(), 2, "{out}");
 }
 
+/// A program converting the `AnyVal` `data` by `body`, after `type R = { "n": Int32 }`.
+fn anyval_conversion(data: &str, body: &str) -> String {
+    format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ push }} from "std/array"
+type R = {{ "n": Int32 }}
+val y: AnyVal = {data}
+{body}
+"#
+    )
+}
+
+#[test]
+fn test_an_anyval_converted_to_a_list_or_tuple_is_checked_all_the_way_down() {
+    let cases = [
+        (r#"["a", 1]"#, "String[]", "expected String at $[1]"),
+        (r#"[["a"], [1]]"#, "String[][]", "expected String at $[1][0]"),
+        (r#"[true, 1]"#, "Boolean[]", "expected Boolean at $[1]"),
+        (r#"[1, 300]"#, "UInt8[]", "integer at $[1] is out of range"),
+        (r#"[1, 3000000000]"#, "Int32[]", "integer at $[1] is out of range"),
+        (r#"[1.5]"#, "(Int32 | Null)[]", "at $[0]"),
+        (r#"[true]"#, "(Int32 | String)[]", "at $[0]"),
+        (r#"[{ "m": 1 }]"#, "R[]", "missing required field \"n\" at $[0]"),
+        (r#"[{ "n": "x" }]"#, "R[]", "expected an integer at $[0].n"),
+        (r#"[{ "n": 1.5 }]"#, "R[]", "at $[0].n"),
+        (r#"[{ "n": "x" }]"#, "R[] | Null", "at $"),
+        (r#"1"#, "R[] | Null", "at $"),
+        (r#"[{ "r": { "n": "x" } }]"#, r#"{ "r": R }[]"#, "expected an integer at $[0].r.n"),
+        (r#"[{ "v": 2 }]"#, r#"{ "v": 1 }[]"#, "expected 1 at $[0].v"),
+        (r#"[2]"#, "(1 | 3)[]", "at $[0]"),
+        (r#"[1]"#, "[Int32, String]", "expected an array of length 2 at $"),
+        (r#"["x", 1]"#, "[Int32, String]", "expected an integer at $[0]"),
+    ];
+    // The conversion itself faults: nothing is read afterwards.
+    let routes = [
+        "val r: T = y",
+        "val f = (r: T) => print(\"called\")\nf(y)",
+        "val f = (): T => y\nval r = f()",
+    ];
+    for (data, ty, problem) in cases {
+        for route in routes {
+            let src = anyval_conversion(data, &format!("{}\nprint(\"converted\")", route.replace('T', ty)));
+            let err = run_expecting_fault(&src);
+            assert!(err.contains(problem), "{ty} <- {data} via {route}: {err}");
+        }
+    }
+}
+
+#[test]
+fn test_an_anyval_is_checked_wherever_it_becomes_a_typed_list() {
+    let routes = [
+        "var r: String[] = []\nr = y",
+        "val r: String[][] = [y]",
+        "var r: { \"xs\": String[] } = { \"xs\": [] }\nr[\"xs\"] = y",
+        "var r: { String: String[] } = {}\nr[\"a\"] = y",
+        "val f = (c: Boolean): String[] => if c then y else []\nval r = f(true)",
+        "val f = <T>(x: T, v: T[]) => v\nval r = f(\"s\", y)",
+        "val f = <T>(x: T, v: AnyVal): T[] => v\nval r = f(\"s\", y)",
+        "val f = (v: String[]) => v\nval r = y.f()",
+    ];
+    for route in routes {
+        let src = anyval_conversion(r#"["a", 1]"#, &format!("{route}\nprint(\"converted\")"));
+        let err = run_expecting_fault(&src);
+        assert!(
+            err.contains("an AnyVal value used as String[] is wrong: expected String at $[1] (check it with `match v is String[]` first)"),
+            "{route}: {err}"
+        );
+    }
+    let src = anyval_conversion(
+        r#"["a", 1]"#,
+        "import { async, await } from \"std/async\"\nval f = (v: String[]) => \"ran\"\nprint(toString(await(async(() => f(y)))))",
+    );
+    let out = run(&src).join("\n");
+    assert!(out.contains("\"type\": \"error\"") && out.contains("expected String at $[1]"), "{out}");
+}
+
+#[test]
+fn test_a_checked_anyval_conversion_keeps_its_sharing() {
+    let src = anyval_conversion(
+        r#"["a"]"#,
+        r#"val h: String[] = y
+push(h, "b")
+push(y, "c")
+print(toString(h))
+print(toString(y))
+val z: AnyVal = [{ "n": 1 }, { "n": 2, "extra": true }]
+var rs: R[] = z
+rs[0]["n"] = 7
+print(toString(rs[0]["n"]))
+print(toString(z[0]["n"]))
+val w: AnyVal = [{ "n": 1 }, { "m": 2 }]
+val opt: { "n": Int32 | Null }[] = w
+print(toString(opt))
+val f: AnyVal = [1, 2]
+val fs: Float64[] = f
+print(toString(fs))"#,
+    );
+    assert_eq!(
+        run(&src),
+        [r#"["a", "b", "c"]"#, r#"["a", "b", "c"]"#, "7", "1", r#"[{"n": 1}, {"n": null}]"#, "[1.0, 2.0]"]
+    );
+}
+
+#[test]
+fn test_an_anyval_cannot_become_a_list_of_functions() {
+    let err = run_expect_err(&anyval_conversion("[1]", "val r: ((Int32) => Int32)[] = y"));
+    assert!(err.contains("a function inside it cannot be checked"), "{err}");
+}
+
+#[test]
+fn test_a_typed_list_held_as_an_anyval_is_checked_against_another_type() {
+    let prelude = "type Src = { \"n\": Float64, \"s\": String }\nval src: Src[] = [{ \"n\": 1.5, \"s\": \"a\" }]\nval z: AnyVal = src";
+    let same = anyval_conversion(
+        "0",
+        &format!("{prelude}\nval r: {{ \"s\": String }}[] = z\nprint(toString(r[0][\"s\"]))\nval f = (x: {{ \"s\": String }}[]) => print(x[0][\"s\"])\nf(z)\nval g = (): {{ \"s\": String }}[] => z\nprint(g()[0][\"s\"])"),
+    );
+    assert_eq!(run(&same), ["a", "a", "a"]);
+    for (ty, problem) in [("R[]", "at $[0].n"), ("{ \"n\": Float64, \"s\": Int32 }[]", "at $[0].s")] {
+        let err = run_expecting_fault(&anyval_conversion("0", &format!("{prelude}\nval r: {ty} = z\nprint(\"converted\")")));
+        assert!(err.contains(problem), "{ty}: {err}");
+    }
+}
+
 #[test]
 fn test_refused_anyval_names_the_from_json_call_of_the_declared_type() {
     let prelude = r#"import { readJson } from "std/fs"
@@ -4332,6 +4456,222 @@ val v: AnyVal = 1
     }
     let msg = run_expect_err(&format!("{prelude}type F = {{ \"f\": (Int32) => Int32 }}\nval f: F = v\n"));
     assert!(!msg.contains("fromJson"), "{msg}");
+}
+
+/// An `is` test reads tags and data, so it is refused where passing it would claim a function
+/// signature that nothing has checked.
+fn unprovable_test(decls_and_body: &str, what: &str) {
+    let err = run_expect_err(&format!(
+        "import {{ print }} from \"std/io\"\ntype Fn = (Int32) => Int32\n{decls_and_body}\n"
+    ));
+    assert!(err.contains("cannot be tested") && err.contains(what), "{err}");
+}
+
+const BAD_RECORD: &str = "type F = { \"a\": Int32, \"f\": Fn }\nval v: AnyVal = { \"a\": 1, \"f\": \"text\" }\n";
+
+#[test]
+fn test_is_function_signature_refused_on_anyval() {
+    unprovable_test("val v: AnyVal = 1\nprint(if v is Fn then \"y\" else \"n\")", "signature of a function");
+}
+
+#[test]
+fn test_is_record_holding_a_function_refused_on_anyval() {
+    unprovable_test(&format!("{BAD_RECORD}print(if v is F then \"y\" else \"n\")"), "signature of a function");
+}
+
+#[test]
+fn test_match_is_record_holding_a_function_refused_on_anyval() {
+    unprovable_test(
+        &format!("{BAD_RECORD}print(match v\n  is F => \"y\"\n  else => \"n\")"),
+        "signature of a function",
+    );
+}
+
+#[test]
+fn test_has_narrows_nothing_so_it_is_not_refused() {
+    let out = run(&format!(
+        "import {{ print }} from \"std/io\"\ntype Fn = (Int32) => Int32\n{BAD_RECORD}print(if v has F then \"y\" else \"n\")"
+    ));
+    assert_eq!(out.len(), 1);
+}
+
+#[test]
+fn test_object_pattern_with_a_function_field_refused_on_anyval() {
+    unprovable_test(&format!("{BAD_RECORD}print(if v is {{ \"f\": Fn }} then \"y\" else \"n\")"), "signature of a function");
+}
+
+#[test]
+fn test_object_pattern_with_an_undeclared_function_field_refused() {
+    unprovable_test(
+        "val g = (u: { \"n\": Int32 }): String => if u is { \"f\": Fn } then \"y\" else \"n\"",
+        "signature of a function",
+    );
+}
+
+#[test]
+fn test_is_function_list_and_map_refused_on_anyval() {
+    for target in ["Fn[]", "{ String: Fn }", "{ \"f\": Fn | Null }"] {
+        unprovable_test(
+            &format!("type T = {target}\nval v: AnyVal = 1\nprint(if v is T then \"y\" else \"n\")"),
+            "signature of a function",
+        );
+    }
+}
+
+#[test]
+fn test_is_handle_element_types_refused_on_anyval() {
+    for target in ["Iterator<Int32>", "Stream<Int32>", "Promise<Int32>", "Shared<Int32>"] {
+        unprovable_test(
+            &format!("type T = {{ \"h\": {target} }}\nval v: AnyVal = 1\nprint(if v is T then \"y\" else \"n\")"),
+            "holds",
+        );
+    }
+}
+
+#[test]
+fn test_is_refused_between_union_members_that_differ_only_in_a_signature() {
+    unprovable_test(
+        "val g = (u: Fn | ((String) => String)): String => if u is Fn then \"y\" else \"n\"",
+        "signature of a function",
+    );
+    unprovable_test(
+        "type A = { \"f\": Fn }\ntype B = { \"f\": (String) => String }\nval g = (u: A | B): String => if u is A then \"y\" else \"n\"",
+        "signature of a function",
+    );
+}
+
+#[test]
+fn test_is_function_signature_refused_on_a_generic_value() {
+    unprovable_test("val g = <T>(x: T): String => if x is Fn then \"y\" else \"n\"", "type `T`");
+}
+
+#[test]
+fn test_is_still_chooses_between_union_members_holding_functions() {
+    let out = run(r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+type Fn = (Int32) => Int32
+type A = { "type": "a", "f": Fn }
+type B = { "type": "b", "f": (String) => String }
+type H = { "run": Fn, "name": String }
+type W = { "f": Fn, "n": Int32 }
+type X = { "f": String, "n": Int32 }
+
+val tagged = (u: A | B): String =>
+  if u is A then return toString(u["f"](2))
+  return "other"
+
+val orError = (h: H | Error): String =>
+  return match h
+    is H => toString(h["run"](4))
+    else => "error"
+
+val orNull = (h: H | Null): String =>
+  if h is H then return toString(h["run"](5))
+  return "null"
+
+val byFieldKind = (u: W | X): String =>
+  if u is W then return toString(u["f"](u["n"]))
+  return "text"
+
+val scalar = (u: Int32 | Fn): String =>
+  if u is Fn then return toString(u(2))
+  return "int"
+
+val inc = (x: Int32): Int32 => x + 1
+val b: B = { "type": "b", "f": (s: String): String => s }
+val x: X = { "f": "s", "n": 1 }
+val v: AnyVal = { "f": "text" }
+print(tagged({ "type": "a", "f": inc }))
+print(tagged(b))
+print(orError({ "run": inc, "name": "h" }))
+print(orError({ "type": "error", "message": "m" }))
+print(orNull({ "run": inc, "name": "h" }))
+print(orNull(null))
+print(byFieldKind({ "f": inc, "n": 6 }))
+print(byFieldKind(x))
+print(scalar(inc))
+print(scalar(4))
+print(if v is Function then "function" else "not a function")
+"#);
+    assert_eq!(out, ["3", "other", "5", "error", "6", "null", "7", "text", "3", "int", "not a function"]);
+}
+
+#[test]
+fn test_from_json_rejects_text_for_a_function_field() {
+    let out = run(r#"
+import { print } from "std/io"
+import { fromJson } from "std/json"
+
+type W = { "f": (Int32) => Int32 }
+
+print(match W.fromJson({ "f": "text" })
+  is Error => "rejected"
+  else => "accepted")
+"#);
+    assert_eq!(out, ["rejected"]);
+}
+
+#[test]
+fn test_an_integer_literal_type_holds_from_json_is_and_match_to_its_value() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { readJson, writeFile } from "std/fs"
+type Top = -3
+type Either = 1 | -2
+type V = { "ver": 1 }
+type Neg = { "ver": -2 }
+type Vs = V[]
+type Es = Either[]
+val show = (s: String) =>
+  writeFile("@FILE@", s)
+  val y: AnyVal = readJson("@FILE@")
+  val is_ = [y is Top, y is Either, y is V, y is Neg, y is Vs, y is Es]
+  val matched = match y
+    is V => "V"
+    is Es => "Es"
+    else => "no"
+  val from = [!(Top.fromJson(y) is Error), !(Either.fromJson(y) is Error), !(V.fromJson(y) is Error), !(Neg.fromJson(y) is Error), !(Vs.fromJson(y) is Error), !(Es.fromJson(y) is Error)]
+  print("${toString(is_)} ${matched} ${toString(from)}")
+show("-3")
+show("2")
+show("-2")
+show("{\"ver\": 1}")
+show("{\"ver\": 2}")
+show("{\"ver\": -2}")
+show("{\"ver\": 1.0}")
+show("[{\"ver\": 1}]")
+show("[{\"ver\": 1}, {\"ver\": 2}]")
+show("[1, -2]")
+show("[1, 2]")
+show("[1.0]")
+show("-3.0")
+"#;
+    let row = |is_: [u8; 6], matched: &str, from: [u8; 6]| {
+        let list = |bits: [u8; 6]| format!("[{}]", bits.map(|b| (b == 1).to_string()).join(", "));
+        format!("{} {matched} {}", list(is_), list(from))
+    };
+    assert_eq!(
+        run(&src.replace("@FILE@", workspace_root().join("target/lin_literal_values.json").to_str().unwrap())),
+        [
+            row([1, 0, 0, 0, 0, 0], "no", [1, 0, 0, 0, 0, 0]),
+            row([0, 0, 0, 0, 0, 0], "no", [0, 0, 0, 0, 0, 0]),
+            row([0, 1, 0, 0, 0, 0], "no", [0, 1, 0, 0, 0, 0]),
+            row([0, 0, 1, 0, 0, 0], "V", [0, 0, 1, 0, 0, 0]),
+            row([0, 0, 0, 0, 0, 0], "no", [0, 0, 0, 0, 0, 0]),
+            row([0, 0, 0, 1, 0, 0], "no", [0, 0, 0, 1, 0, 0]),
+            // Inside a value, a float is not an integer literal.
+            row([0, 0, 0, 0, 0, 0], "no", [0, 0, 0, 0, 0, 0]),
+            row([0, 0, 0, 0, 1, 0], "no", [0, 0, 0, 0, 1, 0]),
+            row([0, 0, 0, 0, 0, 0], "no", [0, 0, 0, 0, 0, 0]),
+            row([0, 0, 0, 0, 0, 1], "Es", [0, 0, 0, 0, 0, 1]),
+            row([0, 0, 0, 0, 0, 0], "no", [0, 0, 0, 0, 0, 0]),
+            row([0, 0, 0, 0, 0, 0], "no", [0, 0, 0, 0, 0, 0]),
+            // On its own, it is compared by value.
+            row([1, 0, 0, 0, 0, 0], "no", [1, 0, 0, 0, 0, 0]),
+        ]
+    );
 }
 
 #[test]
@@ -4458,5 +4798,62 @@ fn test_anyval_refusal_of_a_record_holding_a_function_offers_no_decode() {
     for ty in ["F", "F | Null"] {
         let msg = anyval_refusal(ty);
         assert!(!msg.contains("fromJson"), "{ty}: {msg}");
+    }
+}
+
+#[test]
+fn test_an_anyval_beside_a_literal_is_checked_like_one_on_its_own() {
+    let prelude = "val yes = (b: Boolean): Boolean => b\nval e: R[] = []\nval none: R[] | Null = null\ntype H = { \"f\": R[] }";
+    let bodies = [
+        "val r: R[] = if yes(true) then y else []",
+        "val r: R[] = if yes(false) then [] else y",
+        "val r: R[] = if yes(true) then y else [{ \"n\": 1 }]",
+        "val r: R[] = if yes(true) then (if yes(true) then y else e) else []",
+        "val r: R[] = match 1\n  is 1 => y\n  else => []",
+        "val r: R[] = y ?? []",
+        "val r: R[] = none ?? y",
+        "val f = (): R[] => if yes(true) then y else []\nf()",
+        "val f = (): R[] =>\n  val q = 1\n  return if yes(true) then y else []\nf()",
+        "val f = (x: R[]) => print(toString(x))\nf(if yes(true) then y else [])",
+        "val f = (x: R[] = if yes(true) then y else []) => print(toString(x))\nf()",
+        "var v: R[] = e\nv = if yes(true) then y else []",
+        "val h: H = { \"f\": if yes(true) then y else [] }",
+        "val h: H | Null = if yes(true) then { \"f\": y } else null",
+        "val l: R[][] = [if yes(true) then y else []]",
+        "val m: { String: R[] } = { \"k\": if yes(true) then y else [] }",
+    ];
+    for body in bodies {
+        let src = anyval_conversion("[{ \"n\": \"x\" }]", &format!("{prelude}\n{body}\nprint(\"converted\")"));
+        let err = run_expecting_fault(&src);
+        assert!(err.contains("expected an integer at $[0].n"), "{body}: {err}");
+    }
+    let good = anyval_conversion(
+        "[{ \"n\": 7 }]",
+        &format!("{prelude}\nval a: R[] = if yes(true) then y else []\nval b: R[] = if yes(false) then y else []\nprint(toString([a, b]))"),
+    );
+    assert_eq!(run(&good), ["[[{\"n\": 7}], []]"]);
+}
+
+#[test]
+fn test_anyval_is_refused_for_a_record_on_a_branch_as_on_its_own() {
+    let prelude = "val yes = (b: Boolean): Boolean => b\nval e: R = { \"n\": 1 }\nval none: R | Null = null\ntype H = { \"f\": R }";
+    for (ty, body) in [
+        ("R", "val r: R = if yes(true) then y else e"),
+        ("R", "val r: R = if yes(false) then e else y"),
+        ("R", "val r: R = if yes(true) then y else { \"n\": 1 }"),
+        ("R", "val r: R = match 1\n  is 1 => y\n  else => e"),
+        ("R", "val r: R = if yes(true) then\n  val q = 1\n  y\nelse e"),
+        ("R", "val r: R = none ?? y"),
+        ("R", "val f = (): R => if yes(true) then y else e"),
+        ("R", "val f = (x: R) => print(toString(x))\nf(if yes(true) then y else e)"),
+        ("R", "var v: R = e\nv = if yes(true) then y else e"),
+        ("R", "val h: H | Null = if yes(true) then { \"f\": y } else null"),
+        ("R", "val l: R[] = [if yes(true) then y else e]"),
+        ("R | Null", "val r: R | Null = if yes(true) then y else null"),
+        ("R | Error", "val r: R | Error = if yes(true) then y else e"),
+    ] {
+        let msg = run_expect_err(&anyval_conversion("{ \"n\": \"x\" }", &format!("{prelude}\n{body}")));
+        let refused = msg.contains("got AnyVal") || msg.contains("has type AnyVal, expected");
+        assert!(refused, "{ty}: {body}: {msg}");
     }
 }

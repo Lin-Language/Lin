@@ -85,6 +85,9 @@ pub struct TypedModule {
     /// function types in the signature mention the ids but not the bounds.
     #[serde(default)]
     pub record_bounds: Vec<(u32, indexmap::IndexMap<String, Type>)>,
+    /// This module's type parameters whose values are converted to `AnyVal` (`compat::note_widened`).
+    #[serde(default)]
+    pub any_widened: Vec<u32>,
 }
 
 /// A module-level binding that thread code reaches, named so the whole-program pass can find it.
@@ -304,6 +307,9 @@ pub enum TypedExpr {
     /// `value` is the AnyVal input; `result_type` is `T | Error` and flows to the surrounding
     /// assignment/return check.
     FromJson {
+        /// Only check that `value` (an `AnyVal`) has the shape of `target`, faulting if not: the
+        /// result is `value` itself, still an `AnyVal`, for the enclosing `Coerce` to convert.
+        check: bool,
         target: Type,
         value: Box<TypedExpr>,
         result_type: Type,

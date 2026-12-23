@@ -126,6 +126,10 @@ fn compat_inner(
         return true;
     }
 
+    if !lenient_json && target_type.is_any_val() {
+        note_widened(value_type);
+    }
+
     // Unfold Named types one level before comparing.
     if let Type::Named(n) = value_type {
         if let Some(env) = env {
@@ -458,6 +462,11 @@ fn compat_inner(
                 ps.iter().all(|p| matches!(p, Type::TypeVar(_))) && matches!(r, Type::TypeVar(_))
             };
             if vp.len() == tp.len() && (dynamic_sig(tp, tr) || dynamic_sig(vp, vr)) {
+                // An `AnyVal` return still takes no function.
+                if tr.is_any_val() && !lenient_json {
+                    note_widened(vr);
+                    return !contains_function(vr, env, 0);
+                }
                 return true;
             }
             // ARITY-WIDTH SUBTYPING (iterator-callback index param). A callback that declares
@@ -1632,6 +1641,60 @@ pub fn keep_established_binding(existing: &Type, fresh: &Type, env: Option<&Type
 
 /// True when `ty` is, or structurally contains, a function type (through records, arrays, maps,
 /// unions and named aliases). Such a value must not widen to `AnyVal`.
+thread_local! {
+    /// Type parameters whose values a generic body converts to `AnyVal`, of this module and its imports.
+    /// A function may not be passed for one.
+    static ANY_WIDENED: std::cell::RefCell<std::collections::BTreeSet<u32>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// The type parameters of the functions being checked that `ty` mentions.
+pub(crate) fn rigid_params_in(ty: &Type) -> Vec<u32> {
+    fn walk(ty: &Type, out: &mut Vec<u32>, depth: usize) {
+        if depth > 16 {
+            return;
+        }
+        let d = depth + 1;
+        match ty {
+            Type::TypeVar(id) if *id != u32::MAX && is_rigid_type_param(*id) => out.push(*id),
+            Type::Array(e) | Type::Iterator(e) => walk(e, out, d),
+            Type::FixedArray(es) | Type::Union(es) => es.iter().for_each(|e| walk(e, out, d)),
+            Type::Object { fields, .. } => fields.values().for_each(|e| walk(e, out, d)),
+            Type::Map { value, .. } => walk(value, out, d),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(ty, &mut out, 0);
+    out
+}
+
+/// Record that a value of type `ty` is converted to `AnyVal`.
+pub(crate) fn note_widened(ty: &Type) {
+    if RIGID_TYPE_PARAMS.with(|r| r.borrow().is_empty()) {
+        return;
+    }
+    let ids = rigid_params_in(ty);
+    ANY_WIDENED.with(|w| w.borrow_mut().extend(ids));
+}
+
+pub(crate) fn mark_widened(id: u32) -> bool {
+    ANY_WIDENED.with(|w| w.borrow_mut().insert(id))
+}
+
+pub(crate) fn is_widened(id: u32) -> bool {
+    ANY_WIDENED.with(|w| w.borrow().contains(&id))
+}
+
+pub(crate) fn widened_params() -> std::collections::BTreeSet<u32> {
+    ANY_WIDENED.with(|w| w.borrow().clone())
+}
+
+/// Re-register the widened parameters a cached module recorded (`TypedModule.any_widened`).
+pub fn restore_widened_params(ids: &[u32]) {
+    ANY_WIDENED.with(|w| w.borrow_mut().extend(ids.iter().copied()));
+}
+
 pub(crate) fn contains_function(ty: &Type, env: Option<&TypeEnv>, depth: usize) -> bool {
     if depth > 16 {
         return false;
@@ -1764,6 +1827,7 @@ pub(crate) fn clear_record_bound(id: u32) {
 /// Forget every registered bound (a fresh analysis starts from none).
 pub fn clear_record_bounds() {
     RECORD_BOUNDS.with(|b| b.borrow_mut().clear());
+    ANY_WIDENED.with(|w| w.borrow_mut().clear());
 }
 
 /// Re-register the bounds a cached module recorded (`TypedModule.record_bounds`).
@@ -1796,6 +1860,17 @@ pub fn display_bound(id: u32) -> Option<Type> {
 /// The declared fields of a hidden record-bounded type parameter, as an open record type.
 pub fn record_bound(id: u32) -> Option<Type> {
     RECORD_BOUNDS.with(|b| b.borrow().get(&id).map(|f| Type::Object { fields: f.clone(), sealed: false, name: None }))
+}
+
+/// `ty` with each hidden record-bounded parameter in a list, tuple or union replaced by its bound.
+pub(crate) fn with_record_bounds(ty: &Type) -> Type {
+    match ty {
+        Type::TypeVar(id) => record_bound(*id).unwrap_or_else(|| ty.clone()),
+        Type::Array(e) => Type::Array(Box::new(with_record_bounds(e))),
+        Type::FixedArray(es) => Type::FixedArray(es.iter().map(with_record_bounds).collect()),
+        Type::Union(ms) => Type::Union(ms.iter().map(with_record_bounds).collect()),
+        _ => ty.clone(),
+    }
 }
 
 /// the type a hidden record-bounded parameter `id` takes for an argument of type `cand`:
