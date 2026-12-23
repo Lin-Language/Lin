@@ -417,7 +417,7 @@ unsafe fn transfer_payload(tag: u8, payload: u64) -> u64 {
 }
 
 const STREAM_FAIL_MSG: &str = "this Stream cannot cross a thread boundary; only file/network/process/stdin streams (and simple closure-free adapters over them) can";
-const FUNCTION_FAIL_MSG: &str = "a function value inside a transferred value captures a mutable variable or a moved resource (a Stream) and cannot cross a thread boundary";
+const FUNCTION_FAIL_MSG: &str = "a function value inside a transferred value captures a mutable variable or a moved resource (a Stream), or uses a module-level `var`, and cannot cross a thread boundary";
 
 thread_local! {
     /// The first non-transferable value met by the copy in progress on this thread. Copies are
@@ -525,6 +525,22 @@ pub const CAP_SUMNODE: u8 = 8;
 /// `ir::CaptureRelease::Cell`). An `async` thunk cannot transfer one (the spawn path runs it
 /// inline); `worker(...)` deep-copies the cell into a private one owned by the worker (#403).
 pub const CAP_CELL_BASE: u8 = 16;
+
+pub use lin_common::tags::CAPDESC_THREAD_BOUND;
+
+/// The number of captures a descriptor describes.
+///
+/// # Safety
+/// `desc` must point at a capture descriptor.
+pub unsafe fn capture_count(desc: *const u8) -> usize {
+    (*(desc as *const u32) & !CAPDESC_THREAD_BOUND) as usize
+}
+
+/// # Safety
+/// `desc` is null or points at a capture descriptor.
+pub unsafe fn is_thread_bound(desc: *const u8) -> bool {
+    !desc.is_null() && *(desc as *const u32) & CAPDESC_THREAD_BOUND != 0
+}
 #[inline]
 fn is_cell_kind(k: u8) -> bool {
     k >= CAP_CELL_BASE
@@ -592,6 +608,27 @@ pub(crate) unsafe fn privatize_closure_env(closure: *mut u8) -> bool {
     true
 }
 
+/// True if `closure`, or a closure it captured, reaches a module-level `var`.
+///
+/// # Safety
+/// `closure` is null or a closure.
+pub(crate) unsafe fn closure_reaches_thread_bound(closure: *const u8) -> bool {
+    if closure.is_null() {
+        return false;
+    }
+    let env = *(closure.add(16) as *const *const u8);
+    let desc = *(closure.add(40) as *const *const u8);
+    if desc.is_null() {
+        return false;
+    }
+    is_thread_bound(desc)
+        || (!env.is_null()
+            && (0..capture_count(desc)).any(|i| {
+                *desc.add(std::mem::size_of::<u32>() + i) == CAP_CLOSURE
+                    && closure_reaches_thread_bound(*(env.add(8 + i * 8) as *const *const u8))
+            }))
+}
+
 /// True if a captured closure value can be safely deep-copied for cross-thread transfer: its env
 /// (offset 16) is either null, or every capture in it is itself transferable (recursing into nested
 /// `CAP_CLOSURE` captures). A captured `var`-cell (lowered as `CAP_NONE`, a borrowed pointer) is
@@ -616,6 +653,9 @@ unsafe fn closure_is_transferable(closure: *const u8) -> bool {
 /// private copies, or null if `env_ptr`/`desc` is null. The new env's offset-0 word is its
 /// size (the descriptor is NOT stored in the env — it stays on the closure).
 pub unsafe fn transfer_clone_env_checked(env_ptr: *const u8, desc: *const u8) -> Result<*mut u8, String> {
+    if is_thread_bound(desc) {
+        return Err(FUNCTION_FAIL_MSG.to_string());
+    }
     xfer_reset();
     let copy = transfer_clone_env(env_ptr, desc);
     match xfer_take() {
@@ -624,7 +664,7 @@ pub unsafe fn transfer_clone_env_checked(env_ptr: *const u8, desc: *const u8) ->
             // Every slot of the partial copy holds a reference the copy itself took (a stream was
             // retained, not stolen), so releasing it never touches what the source still owns.
             if !copy.is_null() && !desc.is_null() {
-                let count = *(desc as *const u32) as u64;
+                let count = capture_count(desc) as u64;
                 release_env_copy(copy, desc, 8 + count * 8);
             }
             Err(msg.to_string())
@@ -720,7 +760,7 @@ unsafe fn clone_env_with(env_ptr: *const u8, desc: *const u8, mut mode: EnvMode)
     if env_ptr.is_null() || desc.is_null() {
         return std::ptr::null_mut();
     }
-    let count = *(desc as *const u32) as usize;
+    let count = capture_count(desc);
     let kinds = desc.add(std::mem::size_of::<u32>());
     let env_size = 8 + count * 8;
     let new_env = crate::memory::lin_alloc(env_size);
@@ -779,7 +819,7 @@ pub unsafe fn transfer_clone_worker_env(env_ptr: *const u8, desc: *const u8, cel
         None => Ok(copy),
         Some(msg) => {
             if !copy.is_null() && !desc.is_null() {
-                let count = *(desc as *const u32) as u64;
+                let count = capture_count(desc) as u64;
                 release_env_copy(copy, desc, 8 + count * 8);
             }
             Err(msg.to_string())
@@ -812,7 +852,7 @@ pub unsafe fn release_env_copy(env_ptr: *mut u8, desc: *const u8, env_size: u64)
         return;
     }
     if !desc.is_null() {
-        let count = *(desc as *const u32) as usize;
+        let count = capture_count(desc);
         let kinds = desc.add(std::mem::size_of::<u32>());
         for i in 0..count {
             let off = 8 + i * 8;
@@ -844,13 +884,16 @@ pub unsafe fn env_is_transferable(env_ptr: *const u8, desc: *const u8) -> bool {
 /// `env_is_transferable`, with `allow_move` saying whether a `CAP_MOVE` capture is acceptable (true
 /// only for the spawned thunk's own env).
 unsafe fn env_is_transferable_with(env_ptr: *const u8, desc: *const u8, allow_move: bool) -> bool {
+    if is_thread_bound(desc) {
+        return false;
+    }
     if env_ptr.is_null() {
         return true;
     }
     if desc.is_null() {
         return false;
     }
-    let count = *(desc as *const u32) as usize;
+    let count = capture_count(desc);
     let kinds = desc.add(std::mem::size_of::<u32>());
     for i in 0..count {
         if is_cell_kind(*kinds.add(i)) || (!allow_move && *kinds.add(i) == CAP_MOVE) {

@@ -459,6 +459,9 @@ mod queries;
 mod narrowing;
 #[path = "integration_topics/list_patterns.rs"]
 mod list_patterns;
+#[path = "integration_topics/chain_order.rs"]
+mod chain_order;
+#[path = "integration_topics/fused_endings.rs"] mod fused_endings;
 
 struct TempProject(PathBuf);
 
@@ -3076,3 +3079,5 @@ val zero = (): Int32 => length(["x"]) - 1
 }
 #[path = "integration_topics/sum_bindings.rs"]
 mod sum_bindings;
+#[path = "integration_topics/thread_var_closures.rs"]
+mod thread_var_closures;

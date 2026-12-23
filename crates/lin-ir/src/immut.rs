@@ -1339,7 +1339,7 @@ pub fn analyze(mods: &[ModuleInput], opts: &Options) -> Analysis {
                                 st.escape(&tt(dst));
                             }
                         }
-                        Instruction::MakeNamedClosure { dst, sym, ty } => {
+                        Instruction::MakeNamedClosure { dst, sym, ty, .. } => {
                             st.flow(ty, &tt(dst), false);
                             match by_name.get(sym.as_str()) {
                                 Some(v) => {
@@ -1960,7 +1960,7 @@ mod tests {
     #[test]
     fn a_closure_over_an_unknown_function_lets_its_captures_escape() {
         let ty = Type::func(vec![], Type::Null);
-        let closure = Instruction::MakeClosure { dst: Temp(2), func: FuncId(99), captures: vec![Temp(1)], capture_kinds: vec![], ret_ty: ty.clone() };
+        let closure = Instruction::MakeClosure { dst: Temp(2), func: FuncId(99), captures: vec![Temp(1)], capture_kinds: vec![], ret_ty: ty.clone(), thread_bound: false };
         assert!(!immutable_with(vec![x(), literal(), closure], vec![(0, Type::Int64), (1, record()), (2, ty)]));
     }
 }

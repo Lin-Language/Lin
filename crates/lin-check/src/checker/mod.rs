@@ -121,6 +121,7 @@ pub struct Checker {
     pub import_shared_state: std::collections::HashSet<(String, String)>,
     /// This module's own `shared_state_exports`, computed by `check_thread_global_access`.
     pub(crate) shared_state_exports: std::collections::BTreeSet<String>,
+    pub(crate) thread_bound_imports: std::collections::BTreeSet<usize>,
     /// `TypedModule::thread_reads` / `agg_reach`, computed by `check_thread_global_access`.
     pub(crate) thread_reads: Vec<ThreadRead>,
     pub(crate) agg_reach: std::collections::BTreeMap<String, Vec<ThreadRoot>>,
@@ -497,6 +498,7 @@ impl Checker {
             import_value_exports: std::collections::HashSet::new(),
             import_shared_state: std::collections::HashSet::new(),
             shared_state_exports: std::collections::BTreeSet::new(),
+            thread_bound_imports: std::collections::BTreeSet::new(),
             thread_reads: Vec::new(),
             agg_reach: std::collections::BTreeMap::new(),
             stdlib_export_index: std::collections::HashMap::new(),
@@ -726,7 +728,12 @@ impl Checker {
         }
 
         // ADR-042: a function that runs on another thread must not reach shared mutable module state.
-        self.check_thread_global_access(&stmts);
+        let thread_bound = self.check_thread_global_access(&stmts);
+        if !thread_bound.is_empty() {
+            for s in &mut stmts {
+                for_each_child_stmt_mut(s, &mut |e| mark_thread_bound(e, &thread_bound));
+            }
+        }
 
         self.check_widened_arguments();
 
@@ -821,6 +828,7 @@ impl Checker {
                 sum_aliases: std::mem::take(&mut self.own_sum_aliases),
                 module_tag: self.module_tag.clone(),
                 shared_state_exports: std::mem::take(&mut self.shared_state_exports),
+                thread_bound_imports: std::mem::take(&mut self.thread_bound_imports),
                 thread_reads: std::mem::take(&mut self.thread_reads),
                 agg_reach: std::mem::take(&mut self.agg_reach),
                 generic_tv_base: self.generic_tv_base,
@@ -1781,4 +1789,11 @@ mod generic_tv_base_tests {
         let t = HashSet::new();
         assert_eq!(Checker::pick_generic_tv_base("m", &t), Checker::pick_generic_tv_base("m", &t));
     }
+}
+
+fn mark_thread_bound(e: &mut TypedExpr, ids: &std::collections::HashSet<u32>) {
+    if let TypedExpr::Function { lambda_id, thread_bound, .. } = e {
+        *thread_bound = ids.contains(lambda_id);
+    }
+    for_each_child_mut(e, &mut |c| mark_thread_bound(c, ids));
 }
