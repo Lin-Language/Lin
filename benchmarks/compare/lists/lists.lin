@@ -1,0 +1,440 @@
+// lists.lin — everyday list and iteration operations over numbers, strings and small records:
+// range, map, filter, reduce, flatMap, some/every/find, indexed callbacks, sum/min/max,
+// take/drop/slice, concat, reverse, zip, sliding, chunk, unique, sortBy, indexOf and join,
+// on many short lists (8 to 16 items) and medium ones (1,000 to 5,000).
+//
+// A Park-Miller MINSTD generator (seed 4321) builds the stored lists once. Each repetition
+// draws a salt that every operation depends on, and every result is folded into a modular
+// checksum. Prints exactly one stdout line "RESULT=<int>".
+//
+// Parameters (identical across all languages): REPS=570, SHORTS=1000, NUMBERS=5000,
+// WORDS=2000, ROUNDS=88, PARTICLES=50000, PRODUCTS=20000, SHORT_RECORDS=1000.
+import { print } from "std/io"
+import { toString, join, contains, startsWith, charCode } from "std/string"
+import { toInt32 } from "std/number"
+import { values } from "std/object"
+import { range, map, filter, reduce, flatMap, some, every, find, for, take, drop, sliding, concat } from "std/iter"
+import { push, length, slice, sum, min, max, reverse, zip, chunk, unique, sortBy, indexOf, minBy, maxBy, groupBy } from "std/array"
+
+val REPS = 570
+val SHORTS = 1000
+val NUMBERS = 5000
+val WORDS = 2000
+val ROUNDS = 88
+val PARTICLES = 50000
+val PRODUCTS = 20000
+val SHORT_RECORDS = 1000
+
+// Particle holds only numbers and a boolean; Product also holds strings.
+type Particle = { "id": Int32, "x": Int32, "y": Int32, "weight": Int32, "score": Int32, "alive": Boolean }
+type Product = { "id": Int32, "name": String, "category": String, "price": Int32, "stock": Int32 }
+
+val next = (s: Int64): Int64 => (s * 16807i64) % 2147483647i64
+
+val mix = (h: Int64, v: Int64): Int64 => (h * 31i64 + v) % 1000000007i64
+
+var state = 4321i64
+val draw = (bound: Int32): Int32 =>
+  state = next(state)
+  return toInt32(state % bound)
+
+val SYLLABLES = [
+  "ka",
+  "lo",
+  "mi",
+  "ne",
+  "ru",
+  "sa",
+  "ti",
+  "vo"
+]
+
+val makeWord = (): String => "${SYLLABLES[draw(8)]}${SYLLABLES[draw(8)]}${SYLLABLES[draw(8)]}"
+
+val shorts: Int32[][] = range(0, SHORTS).map(_ => range(0, 8 + draw(9)).map(_ => draw(1000)))
+val numbers: Int32[] = range(0, NUMBERS).map(_ => draw(10000))
+val words: String[] = range(0, WORDS).map(_ => makeWord())
+val particles: Particle[] = range(0, PARTICLES).map(i => {
+  "id": i,
+  "x": draw(10000),
+  "y": draw(10000),
+  "weight": draw(100) + 1,
+  "score": 0,
+  "alive": draw(8) != 0
+})
+val particlesByY = particles.sortBy(p => p["y"] * 100000 + p["id"])
+val shortParticles = range(0, SHORT_RECORDS).map(g =>
+  particlesByY.slice(g * 37, g * 37 + 8 + g % 9)
+)
+val products: Product[] = range(0, PRODUCTS).map(i => {
+  "id": i,
+  "name": makeWord(),
+  "category": "c${draw(32)}",
+  "price": draw(10000),
+  "stock": draw(100)
+})
+val productsByPrice = products.sortBy(p => p["price"] * 100000 + p["id"])
+
+// Short lists
+
+val shortChain = (xs: Int32[], salt: Int32): Int32 =>
+  xs
+    .map(x => x * 3 + salt)
+    .filter(x => x % 4 != 0)
+    .reduce(0, (acc, x) => acc + x)
+
+val shortSearch = (xs: Int32[], salt: Int32): Int32 =>
+  val anyLow = if xs.some(x => (x + salt) % 1000 < 100) then 1 else 0
+  val allLow = if xs.every(x => (x + salt) % 1000 < 900) then 1 else 0
+  val found = xs.find(x => (x + salt) % 7 == 0)
+  val first = match found
+    is Null => 1000
+    else => found
+  return anyLow + allLow * 2 + first * 4
+
+val shortIndexed = (xs: Int32[], salt: Int32): Int32 =>
+  xs
+    .filter(x => (x + salt) % 2 == 0)
+    .map((x, i) => x * (i + 1))
+    .sum()
+
+val shortRotate = (xs: Int32[], salt: Int32): Int32 =>
+  val cut = salt % length(xs)
+  val rotated = concat(xs.drop(cut), xs.take(cut)).reverse()
+  var acc = 0
+  rotated.for((x, i) =>
+    acc = acc + x * (i + 1)
+  )
+  return acc
+
+val shortLookup = (xs: Int32[], salt: Int32): Int32 =>
+  val present = xs.indexOf(xs[salt % length(xs)])
+  val absent = if xs.indexOf(salt) >= 0 then 100 else 0
+  return present + absent
+
+val shortStats = (xs: Int32[], salt: Int32): Int32 =>
+  val part = xs.slice(salt % 4, length(xs))
+  return part.min() + part.max() * 1000 + part.sum()
+
+val shortZip = (xs: Int32[], salt: Int32): Int32 =>
+  zip(xs, xs.reverse()).map(p => (p[0] * p[1] + salt) % 1000).sum()
+
+// Medium number lists
+
+val refresh = (base: Int32[], salt: Int32): Int32[] =>
+  range(0, length(base)).map(i => (base[i] * 7 + salt + i) % 10000)
+
+val chain = (xs: Int32[], salt: Int32): Int32 =>
+  xs
+    .map(x => x + salt)
+    .filter(x => x % 3 == 0)
+    .reduce(0, (acc, x) => (acc + x) % 1000003)
+
+val filterIndexed = (xs: Int32[], salt: Int32): Int32 =>
+  xs
+    .filter(x => (x + salt) % 5 < 3)
+    .map((x, i) => (x + i) % 1000)
+    .sum()
+
+val forIndexed = (xs: Int32[], salt: Int32): Int32 =>
+  var acc = 0
+  xs.for((x, i) =>
+    acc = (acc + x * (i % 7 + 1) + salt) % 1000003
+  )
+  return acc
+
+val search = (xs: Int32[], salt: Int32): Int32 =>
+  var acc = 0
+  range(0, 8).for(k =>
+    val stop = (salt * 37 + k * 631) % length(xs)
+    val found = xs.find((x, i) => i >= stop && x % 2 == 0)
+    val value = match found
+      is Null => 0
+      else => found
+    val anyBig = if xs.some(x => x > 9990 - k * 10) then 1 else 0
+    val allSmall = if xs.every(x => x < 9000 + salt + k * 100) then 1 else 0
+    acc = acc + value + anyBig * 3 + allSmall * 5
+  )
+  val none = if xs.some(x => x < 0) then 1 else 0
+  val all = if xs.every(x => x >= 0) then 1 else 0
+  return acc + none * 7 + all * 11
+
+val stats = (xs: Int32[]): Int32 => xs.sum() + xs.min() * 3 + xs.max() * 5
+
+val sortNumbers = (xs: Int32[], salt: Int32): Int32 =>
+  val sorted = xs.slice(salt % 100, salt % 100 + 1000).sortBy(x => (x * 13 + salt) % 10007)
+  return sorted[0] + sorted[500] * 3 + sorted[999] * 7
+
+val distinctNumbers = (xs: Int32[], salt: Int32): Int32 =>
+  val distinct = xs.map(x => x % (500 + salt)).unique()
+  return length(distinct) * 10000 + distinct[length(distinct) - 1]
+
+val zipNumbers = (a: Int32[], b: Int32[]): Int32 =>
+  zip(a, b).map(p => (p[0] + p[1] * 3) % 1000).sum()
+
+val windows = (xs: Int32[], salt: Int32): Int32 =>
+  val sliding8 = xs
+    .take(1000 + salt % 100)
+    .sliding(8)
+    .map(w => w[0] + w[7] * 3)
+    .sum()
+  val chunked = xs
+    .chunk(8 + salt % 9)
+    .map(c => c.sum() % 1000)
+    .sum()
+  return sliding8 + chunked
+
+val rearrange = (a: Int32[], b: Int32[], salt: Int32): Int32 =>
+  val cut = salt * 4 % length(a)
+  val joined = concat(a.drop(cut), b.take(cut))
+  val back = joined.reverse()
+  val middle = back.slice(1000, 3000)
+  return middle[salt] + back[0] * 3 + length(joined) * 7
+
+val lookup = (xs: Int32[], salt: Int32): Int32 =>
+  var acc = 0
+  range(0, 16).for(k =>
+    val target = if k % 2 == 0 then xs[(salt * 53 + k * 311) % length(xs)] else 10000 + k
+    acc = acc + xs.indexOf(target) + 1
+  )
+  return acc
+
+// Strings
+
+val joinWords = (ws: String[], salt: Int32): Int32 =>
+  val line = ws
+    .filter((w, i) => (i + salt) % 3 != 0)
+    .map(w => "${w}-${salt}")
+    .join(",")
+  return length(line) * 100 + line.charCode(salt * 7 % length(line))
+
+val sortWords = (ws: String[], salt: Int32): Int32 =>
+  val sorted = ws
+    .slice(salt, salt + 500)
+    .unique()
+    .sortBy(w => w)
+  return length(sorted) * 1000 + sorted[salt % length(sorted)].charCode(0) + sorted[length(sorted) - 1].charCode(2)
+
+val searchWords = (ws: String[], salt: Int32): Int32 =>
+  var acc = 0
+  range(0, 8).for(k =>
+    val target = ws[(salt * 29 + k * 233) % length(ws)]
+    val prefix = "${target.charCode(0) % 10}"
+    acc = acc + ws.indexOf(target)
+    val found = ws.find((w, i) => i > k * 200 && w.startsWith(SYLLABLES[(salt + k) % 8]))
+    val size = match found
+      is Null => 0
+      else => length(found)
+    val digits = if ws.some(w => w.contains(prefix)) then 1 else 0
+    val long = if ws.every(w => length(w) == 6) then 1 else 0
+    acc = acc + size + digits * 3 + long * 5
+  )
+  return acc
+
+val expandWords = (ws: String[], salt: Int32): Int32 =>
+  val expanded = ws.flatMap((w, i) => if (i + salt) % 4 == 0 then [w, "${w}s"] else [w])
+  return expanded.reduce(0, (acc, w, i) => (acc + length(w) * (i % 5 + 1)) % 1000003)
+
+// Records
+
+val buildParticles = (rows: Particle[], salt: Int32): Particle[] =>
+  rows.map((p, i) => {
+    "id": i,
+    "x": (p["x"] + salt) % 10000,
+    "y": p["y"],
+    "weight": p["weight"],
+    "score": 0,
+    "alive": (i + salt) % 7 != 0
+  })
+
+val sumX = (rows: Particle[], salt: Int32): Int32 =>
+  rows.reduce(salt, (acc, p) => (acc + p["x"]) % 1000003)
+
+val weighted = (rows: Particle[], salt: Int32): Int32 =>
+  rows.reduce(0, (acc, p) =>
+    if p["alive"] then
+      (acc + p["x"] * p["weight"] + p["y"] + salt) % 1000003
+    else
+      acc
+  )
+
+val extremes = (rows: Particle[], salt: Int32): Int32 =>
+  val low = rows.minBy(p => (p["x"] + salt) % 10000 * 100000 + p["id"])
+  val high = rows.maxBy(p => p["weight"] * 100000 + p["id"])
+  return low["id"] + high["id"] * 3
+
+val totalWeight = (rows: Particle[]): Int32 =>
+  rows.map(p => p["weight"]).sum() + length(rows)
+
+val selected = (rows: Particle[], salt: Int32): Int32 =>
+  totalWeight(rows.filter(p => p["alive"] && p["x"] > salt * 5))
+
+val searchParticles = (rows: Particle[], salt: Int32): Int32 =>
+  var acc = 0
+  range(0, 4).for(k =>
+    val wanted = (salt * 41 + k * 12503) % length(rows)
+    val found = rows.find(p => p["id"] == wanted)
+    val x = match found
+      is Null => 0
+      else => found["x"]
+    val heavy = if rows.some(p => p["weight"] > 98 && p["x"] > 9000 + k * 200 + salt % 100) then
+      1
+    else
+      0
+    val inRange = if rows.every(p => p["x"] < 9999 - k && p["weight"] > 0) then 1 else 0
+    acc = acc + x + heavy * 3 + inRange * 5
+  )
+  return acc
+
+val sortParticles = (rows: Particle[], salt: Int32): Int32 =>
+  val off = salt * 7 % (length(rows) - 2000)
+  val sorted = rows.slice(off, off + 2000).sortBy(p => p["x"] * 100000 + p["id"])
+  return sorted.take(50).reduce(0, (acc, p, i) => (acc + p["id"] * (i + 1)) % 1000003)
+
+val moved = (rows: Particle[], salt: Int32): Int32 =>
+  val swapped = rows
+    .take(5000)
+    .map(p => {
+      "id": p["id"],
+      "x": p["y"],
+      "y": p["x"],
+      "weight": p["weight"] + salt % 10,
+      "score": p["score"],
+      "alive": !p["alive"]
+    })
+  return weighted(swapped, salt)
+
+val split = (rows: Particle[], salt: Int32): Int32 =>
+  val parts = rows
+    .take(5000)
+    .flatMap(p =>
+      if p["alive"] then
+        [
+          p,
+          {
+            "id": p["id"],
+            "x": p["x"] / 2,
+            "y": p["y"],
+            "weight": 1,
+            "score": salt,
+            "alive": false
+          }
+        ]
+      else
+        []
+    )
+  return sumX(parts, salt) + length(parts)
+
+val shortRecords = (lists: Particle[][], salt: Int32): Int32 =>
+  lists.reduce(0, (total, rows) =>
+    val xw = rows.map(p => p["x"] + p["weight"]).sum()
+    val hit = rows.find(p => (p["x"] + salt) % 5 == 0)
+    val id = match hit
+      is Null => 1
+      else => hit["id"]
+    val kept = length(rows.filter(p => p["alive"]))
+    return (total + xw + id + kept * 7) % 1000003
+  )
+
+val update = (rows: Particle[], salt: Int32): Null =>
+  rows.for(p =>
+    p["score"] = (p["score"] + p["x"] + salt) % 100000
+  )
+
+val sumScore = (rows: Particle[]): Int32 =>
+  rows.reduce(0, (acc, p) => (acc + p["score"]) % 1000003)
+
+val stockValue = (rows: Product[], salt: Int32): Int32 =>
+  rows.reduce(0, (acc, p) => (acc + p["price"] * p["stock"] + salt) % 1000003)
+
+val searchProducts = (rows: Product[], salt: Int32): Int32 =>
+  val wanted = rows[salt * 17 % length(rows)]["name"]
+  val found = rows.find(p => p["name"] == wanted)
+  val id = match found
+    is Null => 0
+    else => found["id"]
+  val cheap = if rows.some(p => p["price"] < salt % 3) then 1 else 0
+  val named = if rows.every(p => length(p["name"]) == 6) then 1 else 0
+  return id + cheap * 3 + named * 5
+
+val byCategory = (rows: Product[], salt: Int32): Int32 =>
+  val groups = rows.groupBy(p => p["category"])
+  var acc = 0
+  values(groups).for(group =>
+    acc = acc + length(group) + stockValue(group, salt) % 10007
+  )
+  return acc
+
+val labels = (rows: Product[], salt: Int32): Int32 =>
+  val text = rows
+    .filter((p, i) => (i + salt) % 20 == 0)
+    .map((p, i) => "${i}:${p["name"]}")
+    .join(";")
+  return length(text) * 100 + text.charCode(salt % length(text))
+
+val foldShorts = (lists: Int32[][], salt: Int32, h0: Int64, f: (Int32[], Int32) => Int32): Int64 =>
+  lists.reduce(h0, (h, xs) => mix(h, f(xs, salt)))
+
+var check = 0i64
+range(0, REPS).for(_ =>
+  val salt = draw(1000)
+
+  check = foldShorts(shorts, salt, check, shortChain)
+  check = foldShorts(shorts, salt, check, shortSearch)
+  check = foldShorts(shorts, salt, check, shortIndexed)
+  check = foldShorts(shorts, salt, check, shortRotate)
+  check = foldShorts(shorts, salt, check, shortLookup)
+  check = foldShorts(shorts, salt, check, shortStats)
+  check = foldShorts(shorts, salt, check, shortZip)
+  check = mix(check, shorts
+    .flatMap(xs => xs.take(3))
+    .map(x => x + salt)
+    .sum())
+
+  val fresh = refresh(numbers, salt)
+  check = mix(check, chain(fresh, salt))
+  check = mix(check, filterIndexed(fresh, salt))
+  check = mix(check, forIndexed(fresh, salt))
+  check = mix(check, search(fresh, salt))
+  check = mix(check, stats(fresh))
+  check = mix(check, sortNumbers(fresh, salt))
+  check = mix(check, distinctNumbers(fresh, salt))
+  check = mix(check, zipNumbers(fresh, numbers))
+  check = mix(check, windows(fresh, salt))
+  check = mix(check, rearrange(fresh, numbers, salt))
+  check = mix(check, lookup(fresh, salt))
+
+  check = mix(check, joinWords(words, salt))
+  check = mix(check, sortWords(words, salt))
+  check = mix(check, searchWords(words, salt))
+  check = mix(check, expandWords(words, salt))
+)
+
+range(0, ROUNDS).for(_ =>
+  val salt = draw(1000)
+
+  val built = buildParticles(particles, salt)
+  check = mix(check, sumX(built, salt))
+  check = mix(check, sumX(particles, salt))
+  check = mix(check, sumX(particlesByY, salt))
+  check = mix(check, weighted(particles, salt))
+  check = mix(check, weighted(particlesByY, salt))
+  check = mix(check, extremes(particles, salt))
+  check = mix(check, selected(particles, salt))
+  check = mix(check, selected(particlesByY, salt))
+  check = mix(check, searchParticles(particles, salt))
+  check = mix(check, sortParticles(particles, salt))
+  check = mix(check, moved(particles, salt))
+  check = mix(check, split(particlesByY, salt))
+  check = mix(check, shortRecords(shortParticles, salt))
+  update(particles, salt)
+  check = mix(check, sumScore(particles))
+
+  check = mix(check, stockValue(products, salt))
+  check = mix(check, stockValue(productsByPrice, salt))
+  check = mix(check, searchProducts(productsByPrice, salt))
+  check = mix(check, byCategory(products, salt))
+  check = mix(check, labels(productsByPrice, salt))
+)
+
+print("RESULT=${toString(check)}")

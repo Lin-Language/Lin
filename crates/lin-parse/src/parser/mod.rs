@@ -947,3 +947,43 @@ mod param_list_delimiter_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod inline_if_tests {
+    use super::*;
+    use lin_lex::Lexer;
+
+    fn else_branch(source: &str) -> Expr {
+        let mut parser = Parser::new(Lexer::new(source, 0).tokenize());
+        let module = parser.parse_module();
+        assert!(parser.diagnostics.is_empty(), "{source:?}: {:?}", parser.diagnostics);
+        match module.statements.into_iter().next() {
+            Some(Stmt::Val { value: Expr::If { else_branch, .. }, .. }) => *else_branch,
+            other => panic!("{source:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn statements_after_an_if_that_opens_an_else_block_stay_in_the_block() {
+        for gap in ["\n", "\n    // why\n"] {
+            let src = format!("val x = (if a then 1\n  else{gap}    if b then 2\n    3\n)\n");
+            match else_branch(&src) {
+                Expr::Block(stmts, tail, ..) => {
+                    assert!(matches!(stmts.as_slice(), [Stmt::Expr(Expr::If { .. })]), "{src:?}: {stmts:?}");
+                    assert!(matches!(*tail, Expr::IntLit(3, ..)), "{src:?}: {tail:?}");
+                }
+                other => panic!("{src:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn else_if_stays_a_chain() {
+        for src in [
+            "val x = (if a then 1\n  else if b then 2\n  else 3\n)\n",
+            "val x = (if a then 1\n  else\n  if b then 2\n  else 3\n)\n",
+        ] {
+            assert!(matches!(else_branch(src), Expr::If { .. }), "{src:?}");
+        }
+    }
+}

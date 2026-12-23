@@ -58,6 +58,10 @@ pub(crate) fn allocates_fresh_result(i: &Intrinsic) -> bool {
             | StreamFlatMap | StreamFlatten | StreamConcat | StreamChunks | StreamLines | StreamManifest | StreamFiles
             | StreamGunzip | StreamGzip | StreamInflate | StreamDeflate | StreamWrite | StreamWriteLines | StreamDrain
             | StreamCollect | StreamReadText | StreamPromise | StreamFor | StreamUntar | StreamTarEntries | TarBody | TarHeader
+            | StreamSliding | StreamPairwise | StreamIntersperse | StreamDedup | StreamZipWith | StreamCount | StreamClose
+            // a found item is moved out of the source, a verdict is a new box, a reduction is the consumed accumulator
+            // or the reducer's owned result
+            | StreamReduce | StreamFind | StreamSome | StreamEvery | StreamWhile
             // `lin_from_json` (decode.rs): a rebuilt value, `lin_tagged_clone` of the input (a new `alloc_tagged` box, or a
             // cached static scalar box nothing frees) or a new decode `Error`; never the input box itself
     ) || matches!(i, FromJson { .. })

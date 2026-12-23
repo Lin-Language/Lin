@@ -1026,9 +1026,10 @@ match total
 > Over a stream, a combinator **consumes** its input, so a stream flows through a single chain —
 > using the same stream value twice is a compile-time error. See [`std/stream`](#stdstream) for details.
 >
-> v1 limitation: dispatch fires at a **concrete** combinator call with a `Stream` receiver. A stream
-> passed through a user-defined generic `Iterable` parameter and combined inside that function stays
-> **array-shaped** (eager) — the safe resolution; the lazy form is forgone, never miscompiled.
+> Over a value that may or may not be a stream (`T[] | Stream`, `Iterable`) the choice between the
+> eager and the lazy form is made at run time. The result type covers both, so a terminal such as
+> `find` may also yield an `Error`. A combinator used as a value (`val f = find`) has only the eager
+> form: applying it to a stream is a compile error.
 
 ### Optional index parameter
 

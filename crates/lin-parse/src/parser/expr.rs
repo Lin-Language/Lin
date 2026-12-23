@@ -871,7 +871,7 @@ impl Parser {
             self.skip_newlines();
             if self.check(TokenKind::Indent) {
                 self.parse_block()
-            } else if self.check(TokenKind::If) {
+            } else if self.check(TokenKind::If) && self.continues_if_chain(branch_col) {
                 // `else if` continues the chain: reuse the opening `if`'s offside floor.
                 self.parse_if_expr_with_col(branch_col)
             } else {
@@ -893,6 +893,12 @@ impl Parser {
             span,
             full_span,
         }
+    }
+
+    /// Whether the `if` under the cursor, just after an `else`, is that `else`'s chain rather than
+    /// the first statement of an indented `else` block, which may have statements after it.
+    fn continues_if_chain(&self, branch_col: u32) -> bool {
+        !self.tokens[self.pos].newline_before || self.current_column() <= branch_col
     }
 
     pub(crate) fn parse_match_expr(&mut self) -> Expr {
