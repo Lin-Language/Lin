@@ -1583,3 +1583,64 @@ f(m)
 "#);
     assert_eq!(out, [r#"{"r": {"f": "t"}}"#]);
 }
+
+// #1240: a list converted from `AnyVal` is shared only where its owner cannot put into it what the
+// target does not allow.
+#[test]
+fn test_a_list_converted_from_anyval_is_copied_when_declared_wider() {
+    // (the owner's type, its value, the type converted to, the owner's write, the read, whether shared)
+    let cases = [
+        ("(String | Int32)[]", r#"["ab"]"#, "String[]", "m[0] = 5", "u", false),
+        ("(String | Int32)[][]", r#"[["ab"]]"#, "String[][]", "val o = m[0]\n  o[0] = 5", "u", false),
+        ("(Boolean | Int32)[]", "[true]", "Boolean[]", "m[0] = 5", "u", false),
+        ("(Int32 | Null | String)[]", "[1]", "(Int32 | Null)[]", r#"m[0] = "s""#, "u", false),
+        ("String[]", r#"["a"]"#, r#""a"[]"#, r#"m[0] = "b""#, "u", false),
+        ("W[]", r#"[{ "f": "s" }]"#, "R[]", "val o = m[0]\n  o[\"f\"] = 5", "u", false),
+        ("{ \"f\": (String | Int32)[] }[]", r#"[{ "f": ["s"] }]"#, "{ \"f\": String[] }[]", "val o = m[0]\n  o[\"f\"] = [5]", "u", false),
+        ("String[]", r#"["ab"]"#, "String[]", r#"m[0] = "cd""#, "u", true),
+        ("String[]", r#"["ab"]"#, "(String | Int32)[]", r#"m[0] = "cd""#, "u", true),
+        ("AnyVal", r#"["ab"]"#, "String[]", r#"m[0] = "cd""#, "u", true),
+    ];
+    for (owner, value, target, write, read, shared) in cases {
+        for site in [format!("val u: {target} = v\n  g(u)"), "g(v)".to_string()] {
+            let out = run(&format!(
+                r#"
+import {{ print }} from "std/io"
+type W = {{ "f": String | Int32 }}
+type R = {{ "f": String }}
+val m: {owner} = {value}
+val g = (u: {target}): Null =>
+  print("${{{read}}}")
+  {write}
+  print("${{{read}}}")
+val f = (v: AnyVal): Null =>
+  {site}
+f(m)
+"#
+            ));
+            assert_eq!(out[0] != out[1], shared, "{owner} as {target}: {out:?}");
+        }
+    }
+}
+
+#[test]
+fn test_a_write_to_a_converted_copy_faults() {
+    let cases = [
+        ("(String | Int32)[]", r#"["ab"]"#, "String[]", r#"u.push("c")"#),
+        ("(String | Int32)[]", r#"["ab"]"#, "String[]", r#"u[0] = "c""#),
+        ("(Boolean | Int32)[]", "[true]", "Boolean[]", "u[0] = false"),
+    ];
+    for (owner, value, target, write) in cases {
+        let err = run_expecting_fault(&format!(
+            r#"
+import {{ push }} from "std/array"
+val m: {owner} = {value}
+val f = (v: AnyVal): Null =>
+  val u: {target} = v
+  {write}
+f(m)
+"#
+        ));
+        assert!(err.contains("fromJson"), "{owner} as {target}: {err}");
+    }
+}

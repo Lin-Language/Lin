@@ -182,7 +182,7 @@ pub(crate) fn packed_tag(element: &Shape) -> Option<u8> {
     if element.accepts == bits::BOOL {
         return Some(TAG_BOOL);
     }
-    (element.number != 0 && element.accepts == bits::NUMBER).then_some(element.number as u8)
+    (element.number != 0 && element.accepts & !bits::LITERAL == bits::NUMBER).then_some(element.number as u8)
 }
 
 pub(crate) fn is_record_list(element: &Shape) -> bool {
@@ -224,7 +224,7 @@ pub(crate) unsafe fn list_shape(arr: *const LinArray) -> *const Shape {
 /// Whether `arr` was a `String[]` when it was first viewed as `AnyVal`.
 pub(crate) unsafe fn holds_only_strings(arr: *const LinArray) -> bool {
     let shape = list_shape(arr);
-    !shape.is_null() && (*shape).accepts == bits::STRING
+    !shape.is_null() && (*shape).accepts & !bits::LITERAL == bits::STRING
 }
 
 /// Forget what the lists and maps of a freshly copied `value` were declared to hold.

@@ -30,9 +30,13 @@ impl<'ctx> Codegen<'ctx> {
             match member {
                 Type::Null => accepts |= bits::NULL,
                 Type::Bool => accepts |= bits::BOOL,
-                Type::Str | Type::StrLit(_) => accepts |= bits::STRING,
+                Type::Str => accepts |= bits::STRING,
+                Type::StrLit(_) => accepts |= bits::STRING | bits::LITERAL,
                 Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8 | Type::UInt16 | Type::UInt32
                 | Type::UInt64 | Type::Float32 | Type::Float64 | Type::IntLit(_) => {
+                    if matches!(member, Type::IntLit(_)) {
+                        accepts |= bits::LITERAL;
+                    }
                     accepts |= bits::NUMBER;
                     let tag = match member {
                         Type::Int8 => TAG_INT8,

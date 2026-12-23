@@ -318,11 +318,11 @@ unsafe fn within(of: *const Shape, target: *const Shape, depth: u32) -> bool {
     if target.is_null() || same_type(of, target) {
         return true;
     }
-    if of.is_null() || (*target).accepts & shape_bits::UNDESCRIBED != 0 || depth > 32 {
+    if of.is_null() || (*target).accepts & (shape_bits::UNDESCRIBED | shape_bits::LITERAL) != 0 || depth > 32 {
         return false;
     }
     let (of, target) = (&*of, &*target);
-    of.accepts & !target.accepts == 0
+    of.accepts & !(target.accepts | shape_bits::LITERAL) == 0
         && (of.accepts & shape_bits::NUMBER == 0 || target.number == 0 || of.number == target.number)
         && (of.accepts & shape_bits::LIST == 0 || within(of.list, target.list, depth + 1))
         && (of.accepts & shape_bits::OBJECT == 0
@@ -419,6 +419,40 @@ pub unsafe extern "C-unwind" fn lin_tuple_convert(value: *const u8, target: *con
     let copy = crate::transfer::transfer_clone_value(&*held);
     crate::shape::clear_shapes(&copy, 0);
     alloc_tagged(copy.tag, copy.payload)
+}
+
+/// An owned box holding the list `value` itself where the element shape it was stamped with fits
+/// `target`, or it has none, and otherwise a read-only copy. Only a copy walks the list. `value` is
+/// borrowed.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_list_convert(value: *const u8, target: *const Shape) -> *mut u8 {
+    let held = value as *const TaggedVal;
+    if held.is_null() || target.is_null() || (*held).tag != TAG_ARRAY || (*held).payload == 0 || (*target).list.is_null() {
+        return lin_tagged_clone(value);
+    }
+    let arr = (*held).payload as *mut LinArray;
+    let element = (*target).list;
+    let fits = match (*arr).elem_tag {
+        0xFF => {
+            let of = crate::shape::list_shape(arr);
+            of.is_null() || within(of, element, 0)
+        }
+        // A list of records states what they were declared in its descriptor. One of another
+        // layout is converted to a copy as it is read.
+        SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG => {
+            let of = (*arr).elem_named_desc;
+            let target = (*element).record;
+            of.is_null()
+                || target.is_null()
+                || crate::sealed::lin_named_desc_same(of, target) == 0
+                || !declared_wider(of, target, 0)
+        }
+        _ => true,
+    };
+    if fits {
+        return lin_tagged_clone(value);
+    }
+    copy_list(arr, |v| unsafe { narrow_containers(v, element, 1) })
 }
 
 /// A read-only copy of every list, map and record in `value`, for where no shape can prove they may be
