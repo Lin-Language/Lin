@@ -19,6 +19,7 @@ mod narrow_copy;
 mod is_proof;
 mod json_float;
 mod unannotated;
+mod poisoned;
 pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval_bind};
 mod intrinsics;
 mod pair_shape;
@@ -57,6 +58,7 @@ pub(crate) struct CheckerSnapshot {
     discard_tail: bool,
 }
 
+#[derive(Clone)]
 pub struct Checker {
     env: TypeEnv,
     diagnostics: Vec<Diagnostic>,
@@ -309,6 +311,18 @@ pub struct Checker {
     inferred_slots: std::collections::HashMap<usize, Span>,
     /// The argument whose use solved each of `inferred_params`.
     inferred_first_use: std::collections::HashMap<u32, Span>,
+    /// The `(position, variable)` of each declared function's parameters in `inferred_params`, by
+    /// the span of the function's name.
+    inferred_of_function: std::collections::HashMap<Span, Vec<(usize, u32)>>,
+    /// Slots bound by a failed declaration with no annotation, the spans that use them, and the
+    /// type aliases that failed.
+    poisoned_slots: std::collections::HashSet<usize>,
+    poisoned_uses: Vec<Span>,
+    failed_types: std::collections::HashSet<String>,
+    /// Set on every pass over the module but the first.
+    rechecking: bool,
+    /// The types an earlier pass over the module found for parameters, by name span.
+    param_seeds: std::collections::HashMap<Span, unannotated::Seed>,
     /// Those of `inferred_params` that belong to a function a `val` declares.
     declared_inferred_params: std::collections::HashSet<u32>,
     /// (call span, result type) of every call whose result is a parameterised opaque handle
@@ -604,6 +618,12 @@ impl Checker {
             inferred_by_span: std::collections::HashMap::new(),
             inferred_slots: std::collections::HashMap::new(),
             inferred_first_use: std::collections::HashMap::new(),
+            param_seeds: std::collections::HashMap::new(),
+            rechecking: false,
+            poisoned_slots: std::collections::HashSet::new(),
+            poisoned_uses: Vec::new(),
+            failed_types: std::collections::HashSet::new(),
+            inferred_of_function: std::collections::HashMap::new(),
             declared_inferred_params: std::collections::HashSet::new(),
             handle_calls: Vec::new(),
             binding_def_span_types: Vec::new(),
@@ -716,7 +736,7 @@ impl Checker {
         id
     }
 
-    pub fn check_module(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
+    fn check_module_pass(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
         self.diagnostics.extend(lin_parse::return_check::check_return_placement(module));
         self.mocked_exports.extend(same_record::replaced_exports(module));
         crate::compat::reset_type_param_names();
@@ -778,10 +798,14 @@ impl Checker {
                 aliases_registered = true;
                 self.expand_record_bounds();
             }
-            if let Err(diag) = self.check_stmt_into(stmt, &mut stmts) {
-                self.diagnostics.push(diag);
-            }
+            let uses = self.poisoned_uses.len();
+            let failed = self.check_stmt_into(stmt, &mut stmts).map_err(|diag| self.diagnostics.push(diag)).is_err();
             self.env.truncate_scopes(module_scope_depth);
+            if failed {
+                self.bind_failed_declaration(stmt);
+            } else {
+                self.inherit_poison(stmt, self.poisoned_uses.len() > uses);
+            }
             self.function_scope_depths.truncate(module_fsd);
             self.capture_stack.truncate(module_cap);
             self.ret_frames.clear();
@@ -832,6 +856,7 @@ impl Checker {
         self.report_uninferred_handle_calls();
 
         self.explain_dropped_reads();
+        self.drop_follow_on_errors();
 
         // No internal type-variable id (`?T900014889`) reaches the user: name type parameters,
         // render unsolved inference variables as `_`.
@@ -1672,6 +1697,7 @@ impl Checker {
                                     let ty = self.inferred_param_type(&p.pattern);
                                     if let Type::TypeVar(id) = ty {
                                         self.declared_inferred_params.insert(id);
+                                        self.inferred_of_function.entry(name_span).or_default().push((pi, id));
                                     }
                                     ty
                                 }
@@ -1780,6 +1806,7 @@ pub(crate) fn fn_annotation_is_opaque(ann: &lin_parse::ast::TypeExpr, params: &[
 }
 
 /// A call whose result is a parameterised opaque handle, recorded for `report_uninferred_handle_calls`.
+#[derive(Clone)]
 struct HandleCall {
     span: Span,
     result: Type,

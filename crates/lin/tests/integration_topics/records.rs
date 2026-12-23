@@ -3148,10 +3148,13 @@ fn test_computed_key_unresolved_key_type_is_error() {
     // An unannotated key parameter used to default to `{ String: V }` and insert garbage.
     let err = run_expect_err(r#"import { print } from "std/io"
 val f = (x) => { [x]: 1 }
-val n: Int32 = 5
-print(f(n))
 "#);
     assert!(err.contains("cannot infer the type of this computed key"), "got: {err}");
+    // A use types the parameter, and the body is checked with that type.
+    assert_eq!(
+        run("import { print } from \"std/io\"\nval f = (x) => { [x]: 1 }\nval n: Int32 = 5\nprint(f(n))\n"),
+        vec!["{\"5\": 1}"]
+    );
 }
 
 #[test]

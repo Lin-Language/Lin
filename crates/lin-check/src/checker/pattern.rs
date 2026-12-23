@@ -838,6 +838,7 @@ impl Checker {
             if *id < 9000
                 && !self.protected_type_vars.contains(id)
                 && !occurs_in(*id, ty, &self.solved_type_vars)
+                && !self.is_own_dynamic_argument(*id, ty)
             {
                 self.record_solved(*id, ty.clone());
             }

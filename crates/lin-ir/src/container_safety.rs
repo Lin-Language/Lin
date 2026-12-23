@@ -28,6 +28,8 @@ const MAIN: &str = "";
 #[derive(Default)]
 struct ModIndex<'a> {
     fns: HashMap<usize, &'a TypedExpr>,
+    /// What each other `val` was bound to, which may name a function (`trace`).
+    vals: HashMap<usize, &'a TypedExpr>,
     aliases: HashMap<usize, usize>,
     imports: HashMap<usize, (String, String)>,
     names: HashMap<usize, String>,
@@ -115,6 +117,9 @@ fn index_stmt<'a>(s: &'a TypedStmt, ix: &mut ModIndex<'a>) {
                 }
                 TypedExpr::LocalGet { slot: other, .. } if matches!(s, TypedStmt::Val { .. }) => {
                     ix.aliases.insert(*slot, *other);
+                }
+                _ if matches!(s, TypedStmt::Val { .. }) => {
+                    ix.vals.insert(*slot, value);
                 }
                 _ => {}
             }
@@ -235,8 +240,9 @@ pub(crate) fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a Type
 enum Res<'a> {
     /// A library function: module path and name.
     Std(String, String),
-    /// A function whose body is known, in the module with this key.
-    Def { name: String, func: &'a TypedExpr, module: String },
+    /// A function whose body is known, in the module with this key. A partial application has its
+    /// first `bound` parameters already given.
+    Def { name: String, func: &'a TypedExpr, module: String, bound: usize },
     Unknown,
 }
 
@@ -309,8 +315,9 @@ impl<'a> Pass<'a> {
         ix
     }
 
+    /// The function `func` is certain to be, from this module or one it imports.
     fn resolve(&self, key: &str, func: &TypedExpr) -> Res<'a> {
-        let TypedExpr::LocalGet { slot, ty, .. } = func else { return Res::Unknown };
+        let TypedExpr::LocalGet { slot, ty, .. } = func else { return self.trace(key, func, 0) };
         let ix = self.index_of(key);
         let mut slot = *slot;
         let mut hops = 0;
@@ -323,16 +330,80 @@ impl<'a> Pass<'a> {
         }
         if let Some(f) = ix.fns.get(&slot) {
             let name = ix.names.get(&slot).cloned().unwrap_or_default();
-            return Res::Def { name, func: f, module: key.to_string() };
+            return Res::Def { name, func: f, module: key.to_string(), bound: 0 };
+        }
+        if let Some(value) = ix.vals.get(&slot) {
+            return self.named(self.trace(key, value, hops), ix.names.get(&slot));
         }
         let Some((path, name)) = ix.imports.get(&slot) else { return Res::Unknown };
         if path.starts_with("std/") {
             return Res::Std(path.clone(), name.clone());
         }
-        match self.export_def(path, name, ty) {
-            Some(f) => Res::Def { name: name.clone(), func: f, module: path.clone() },
+        if let Some(f) = self.export_def(path, name, ty) {
+            return Res::Def { name: name.clone(), func: f, module: path.clone(), bound: 0 };
+        }
+        let exported = self.imports.get(path).and_then(|m| {
+            m.statements.iter().find_map(|s| match s {
+                TypedStmt::Val { name: Some(n), value, .. } if n == name => Some(value),
+                _ => None,
+            })
+        });
+        match exported {
+            Some(value) => self.named(self.trace(path, value, hops), Some(name)),
             None => Res::Unknown,
         }
+    }
+
+    fn named(&self, mut res: Res<'a>, name: Option<&String>) -> Res<'a> {
+        if let (Res::Def { name: n, .. }, Some(name)) = (&mut res, name) {
+            n.clone_from(name);
+        }
+        res
+    }
+
+    /// The function the value `e` is, where only one can be: a partial application of a known
+    /// function, or what a known function always returns. A value read out of a record or list, a
+    /// `var`, or a choice of functions is not traced.
+    fn trace(&self, key: &str, e: &TypedExpr, depth: usize) -> Res<'a> {
+        if depth > 8 {
+            return Res::Unknown;
+        }
+        match e {
+            TypedExpr::LocalGet { .. } => self.resolve_at(key, e, depth + 1),
+            TypedExpr::Coerce { expr, .. } => self.trace(key, expr, depth + 1),
+            TypedExpr::Block { stmts, expr, .. } if stmts.is_empty() => self.trace(key, expr, depth + 1),
+            TypedExpr::Call { func, args, partial: true, .. } => match self.trace(key, func, depth + 1) {
+                Res::Def { name, func, module, bound } => Res::Def { name, func, module, bound: bound + args.len() },
+                _ => Res::Unknown,
+            },
+            TypedExpr::Call { func, partial: false, .. } => match self.trace(key, func, depth + 1) {
+                Res::Def { func: TypedExpr::Function { body, .. }, module, bound: 0, .. } => {
+                    let mut results = Vec::new();
+                    returns_of(body, &mut |r| results.push(r));
+                    if !matches!(tail_of(body), TypedExpr::Return { .. }) {
+                        results.push(tail_of(body));
+                    }
+                    let [result] = results.as_slice() else { return Res::Unknown };
+                    // Only a name of the callee's own module: its locals are not indexed by value here.
+                    match result {
+                        TypedExpr::LocalGet { slot, .. } if self.index_of(&module).fns.contains_key(slot) => self.trace(&module, result, depth + 1),
+                        TypedExpr::Coerce { expr, .. } if matches!(&**expr, TypedExpr::LocalGet { slot, .. } if self.index_of(&module).fns.contains_key(slot)) => {
+                            self.trace(&module, expr, depth + 1)
+                        }
+                        _ => Res::Unknown,
+                    }
+                }
+                _ => Res::Unknown,
+            },
+            _ => Res::Unknown,
+        }
+    }
+
+    fn resolve_at(&self, key: &str, e: &TypedExpr, depth: usize) -> Res<'a> {
+        if depth > 8 {
+            return Res::Unknown;
+        }
+        self.resolve(key, e)
     }
 
     fn export_def(&self, path: &str, name: &str, ty: &Type) -> Option<&'a TypedExpr> {
@@ -373,7 +444,7 @@ impl<'a> Pass<'a> {
                     self.copy_use_def(&path, def, idx, declared, caller)
                 }
             },
-            Res::Def { func: def, module, .. } => self.copy_use_def(&module, def, idx, declared, caller),
+            Res::Def { func: def, module, bound, .. } => self.copy_use_def(&module, def, idx + bound, declared, caller),
             Res::Unknown => None,
         }
     }
@@ -389,7 +460,7 @@ impl<'a> Pass<'a> {
         }
         let classify = |f: &TypedExpr| self.classify(module, f);
         let anon_fn = |f: &TypedExpr| match self.resolve(module, f) {
-            Res::Def { func, .. } => Some(self.shared_fn(func)),
+            Res::Def { func, bound: 0, .. } => Some(self.shared_fn(func)),
             _ => None,
         };
         let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(module, f, i, r);
@@ -401,8 +472,9 @@ impl<'a> Pass<'a> {
 
     /// The lost write of `func` when its inline record parameter at `idx` holds a record typed `caller`.
     fn layout_use(&self, key: &str, func: &TypedExpr, idx: usize, caller: &Type) -> Option<Reject> {
-        let Res::Def { func: def, module, .. } = self.resolve(key, func) else { return None };
+        let Res::Def { func: def, module, bound, .. } = self.resolve(key, func) else { return None };
         let TypedExpr::Function { params, body, .. } = def else { return None };
+        let idx = idx + bound;
         let id = (def as *const TypedExpr as usize, idx + 1000);
         if self.copy_visiting.borrow().len() >= 12 || !self.copy_visiting.borrow_mut().insert(id) {
             return None;
@@ -410,7 +482,7 @@ impl<'a> Pass<'a> {
         let module = module.as_str();
         let classify = |f: &TypedExpr| self.classify(module, f);
         let anon_fn = |f: &TypedExpr| match self.resolve(module, f) {
-            Res::Def { func, .. } => Some(self.shared_fn(func)),
+            Res::Def { func, bound: 0, .. } => Some(self.shared_fn(func)),
             _ => None,
         };
         let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(module, f, i, r);
@@ -433,8 +505,8 @@ impl<'a> Pass<'a> {
     /// caller's record whatever the type of the function value it was reached through.
     fn takes_caller_record(&self, key: &str, func: &TypedExpr, idx: usize) -> bool {
         match self.resolve(key, func) {
-            Res::Def { func: TypedExpr::Function { params, .. }, .. } => {
-                params.get(idx).is_some_and(|p| lin_check::compat::record_bound_of(&p.ty).is_some())
+            Res::Def { func: TypedExpr::Function { params, .. }, bound, .. } => {
+                params.get(idx + bound).is_some_and(|p| lin_check::compat::record_bound_of(&p.ty).is_some())
             }
             _ => false,
         }
@@ -485,7 +557,7 @@ impl<'a> Pass<'a> {
             return;
         }
         let returned_copy = |f: &TypedExpr, args: &[TypedExpr]| match self.resolve(key, f) {
-            Res::Def { func, module, .. } => self.returned_copy(&module, func).or_else(|| {
+            Res::Def { func, module, bound: 0, .. } => self.returned_copy(&module, func).or_else(|| {
                 let args: Vec<Type> = args.iter().map(|a| strip_coerce(a).ty()).collect();
                 self.returned_part(&module, func, &args, 0).filter(|(d, n)| is_narrowing(n, d))
             }),
@@ -493,7 +565,7 @@ impl<'a> Pass<'a> {
         };
         let classify = |f: &TypedExpr| self.classify(key, f);
         let anon_fn = |f: &TypedExpr| match self.resolve(key, f) {
-            Res::Def { func, .. } => Some(self.shared_fn(func)),
+            Res::Def { func, bound: 0, .. } => Some(self.shared_fn(func)),
             _ => None,
         };
         let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(key, f, i, r);
@@ -600,7 +672,7 @@ impl<'a> Pass<'a> {
             }
             TypedExpr::Match { arms, .. } => arms.iter().find_map(|a| self.part_type(key, &a.body, env, depth)),
             TypedExpr::Call { func, args, .. } => {
-                let Res::Def { func: def, module, .. } = self.resolve(key, func) else { return None };
+                let Res::Def { func: def, module, bound: 0, .. } = self.resolve(key, func) else { return None };
                 let TypedExpr::Function { params, .. } = def else { return None };
                 let types: Vec<Type> = args.iter().map(|a| self.part_type(key, a, env, depth).unwrap_or_else(|| strip_coerce(a).ty())).collect();
                 // A record parameter handed back is the argument itself; a part of it is a copy.
@@ -678,7 +750,7 @@ impl<'a> Pass<'a> {
     fn check_function_value_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
         let (Type::Function { params: want, .. }, Type::Function { params: have, .. }) = (param, arg.ty()) else { return };
         let inner = strip_coerce(arg);
-        if !matches!(inner, TypedExpr::LocalGet { .. }) {
+        if !matches!(inner, TypedExpr::LocalGet { .. } | TypedExpr::Call { partial: true, .. }) {
             return;
         }
         let mut binds: HashMap<u32, Type> = HashMap::new();
@@ -854,24 +926,25 @@ impl<'a> Pass<'a> {
 
     /// The verdict on `func` receiving the array or map `real` as its `idx`th argument.
     fn judge_call(&self, key: &str, func: &TypedExpr, idx: usize, real: &Type) -> Option<Verdict> {
-        let Res::Def { func: def, module, .. } = self.resolve(key, func) else { return None };
+        let Res::Def { func: def, module, bound, .. } = self.resolve(key, func) else { return None };
         if self.depth.get() >= 4 {
             return None;
         }
         self.depth.set(self.depth.get() + 1);
-        let v = self.judge_def(&module, def, idx, real);
+        let v = self.judge_def(&module, def, idx + bound, real);
         self.depth.set(self.depth.get() - 1);
         v
     }
 
     /// The verdict for giving the record `real` to the inline record parameter at `idx` of the function `func`.
     fn judge_hidden(&self, key: &str, func: &TypedExpr, idx: usize, real: &Type) -> Option<Verdict> {
-        let Res::Def { func: TypedExpr::Function { params, body, .. }, module, .. } = self.resolve(key, func) else { return None };
+        let Res::Def { func: TypedExpr::Function { params, body, .. }, module, bound, .. } = self.resolve(key, func) else { return None };
+        let idx = idx + bound;
         let closed = close_hidden_params(params);
         let module = module.as_str();
         let classify = |f: &TypedExpr| self.classify(module, f);
         let anon_fn = |f: &TypedExpr| match self.resolve(module, f) {
-            Res::Def { func, .. } => Some(self.shared_fn(func)),
+            Res::Def { func, bound: 0, .. } => Some(self.shared_fn(func)),
             _ => None,
         };
         let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(module, f, i, r);
@@ -882,7 +955,7 @@ impl<'a> Pass<'a> {
         let TypedExpr::Function { params, body, .. } = def else { return None };
         let classify = |f: &TypedExpr| self.classify(module, f);
         let anon_fn = |f: &TypedExpr| match self.resolve(module, f) {
-            Res::Def { func, .. } => Some(self.shared_fn(func)),
+            Res::Def { func, bound: 0, .. } => Some(self.shared_fn(func)),
             _ => None,
         };
         let sub = |f: &TypedExpr, i: usize, r: &Type| self.judge_call(module, f, i, r);
@@ -911,7 +984,7 @@ impl<'a> Pass<'a> {
         let mut passed: Vec<(&'a TypedExpr, usize)> = Vec::new();
         calls_passing(body, slot, &mut passed);
         for (func, j) in passed {
-            if let Res::Def { func: inner, module, .. } = self.resolve(module, func) {
+            if let Res::Def { func: inner, module, bound: 0, .. } = self.resolve(module, func) {
                 self.depth.set(0);
                 let next = self.judge_widened(&module, inner, j, value, real, seen);
                 if matches!(next, Some(Verdict::Reject(_))) {
@@ -964,7 +1037,7 @@ impl<'a> Pass<'a> {
                             }
                         }
                     }
-                    Res::Def { func: TypedExpr::Function { params, body, .. }, module: callee_module, .. } if this.depth.get() < 4 => {
+                    Res::Def { func: TypedExpr::Function { params, body, .. }, module: callee_module, bound: 0, .. } if this.depth.get() < 4 => {
                         this.depth.set(this.depth.get() + 1);
                         for (i, a) in args.iter().enumerate() {
                             if let (true, Some(callee_param)) = (is_param(a, param.slot), params.get(i)) {
@@ -998,9 +1071,9 @@ impl<'a> Pass<'a> {
     /// keeps a copy cut down to the declared fields when the caller's record is wider, so a later write
     /// to the caller's record would not reach it.
     fn check_stored_params(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, args: &[TypedExpr], out: &mut Vec<Diagnostic>) {
-        let Res::Def { name, func: def, module } = self.resolve(key, func) else { return };
+        let Res::Def { name, func: def, module, bound } = self.resolve(key, func) else { return };
         let TypedExpr::Function { params, body, .. } = def else { return };
-        for (j, p) in params.iter().enumerate() {
+        for (j, p) in params.iter().skip(bound).enumerate() {
             let Some(declared @ Type::Object { .. }) = lin_check::compat::hidden_view(&p.ty) else { continue };
             let Some(arg) = args.get(j) else { continue };
             let mut inner = arg;
@@ -1068,7 +1141,7 @@ impl<'a> Pass<'a> {
             TypedExpr::Match { arms, .. } => arms.iter().all(|a| self.is_fresh_result(key, &a.body, depth)),
             TypedExpr::Return { value, .. } => self.is_fresh_result(key, value, depth),
             TypedExpr::Call { func, .. } if depth < 4 => match self.resolve(key, func) {
-                Res::Def { func: TypedExpr::Function { body, .. }, module, .. } => {
+                Res::Def { func: TypedExpr::Function { body, .. }, module, bound: 0, .. } => {
                     let mut all = self.is_fresh_result(&module, body, depth + 1) || matches!(tail_of(body), TypedExpr::Return { .. });
                     returns_of(body, &mut |r| all &= self.is_fresh_result(&module, r, depth + 1));
                     all
@@ -1121,7 +1194,8 @@ impl<'a> Pass<'a> {
                 Some((_, keeps)) if keeps.contains(&idx) => Some(Verdict::Copy),
                 Some(_) => Some(Verdict::Share),
             },
-            Res::Def { func: def, module, .. } => {
+            Res::Def { func: def, module, bound, .. } => {
+                let idx = idx + bound;
                 self.depth.set(0);
                 match wide {
                     Some(w) => {
@@ -1504,7 +1578,7 @@ impl<'a> NestedCheck<'a> {
         pass.copy_visiting.borrow_mut().clear();
         let classify = |f: &TypedExpr| pass.classify(key, f);
         let anon_fn = |f: &TypedExpr| match pass.resolve(key, f) {
-            Res::Def { func, .. } => Some(pass.shared_fn(func)),
+            Res::Def { func, bound: 0, .. } => Some(pass.shared_fn(func)),
             _ => None,
         };
         let sub = |f: &TypedExpr, i: usize, r: &Type| pass.judge_call(key, f, i, r);
@@ -1513,7 +1587,7 @@ impl<'a> NestedCheck<'a> {
             pass.copy_use(key, f, i, d, c)
         };
         let returned_copy = |f: &TypedExpr, args: &[TypedExpr]| match pass.resolve(key, f) {
-            Res::Def { func, module, .. } => {
+            Res::Def { func, module, bound: 0, .. } => {
                 let args: Vec<Type> = args.iter().map(|a| strip_coerce(a).ty()).collect();
                 pass.returned_part(&module, func, &args, 0).filter(|(d, n)| is_narrowing(n, d))
             }

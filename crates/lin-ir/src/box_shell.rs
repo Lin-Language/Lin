@@ -101,6 +101,7 @@ pub(crate) const RUNTIME_FRESH_RESULT: &[&str] = &[
     // `alloc_tagged` of a retained key / value (or of null), on every path
     "lin_map_raw_key_at",
     "lin_map_raw_value_at",
+    "lin_array_at",
     // `make_exec_result` / `lin_box_int64` / `lin_box_int32` of a new value, or `make_error_tagged`
     "lin_process_exec",
     "lin_process_shell",
@@ -560,7 +561,7 @@ mod tests {
     }
 
     fn module(functions: Vec<LinFunction>) -> LinModule {
-        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false }
+        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() }
     }
 
     fn caller(callee: CallTarget) -> LinFunction {
