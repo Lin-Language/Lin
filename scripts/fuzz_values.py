@@ -8,6 +8,7 @@ Python objects, which share by reference as Lin records, lists and maps do. Thre
   union   containers inside unions of recursive types, narrowed then written; `is` and `has`
   anyval  right and wrong shapes given to generics, conversions, orderings and library functions;
           the answer must be right, or a fault that names AnyVal
+  shape   recursive unions whose members differ in size, printed, compared, decoded, walked
 
     scripts/fuzz_values.py --lin target/release/lin --runtime target/release/liblin_runtime.a \\
         --seed 1 --count 500 --out /tmp/fuzz
@@ -16,6 +17,7 @@ Python objects, which share by reference as Lin records, lists and maps do. Thre
 import argparse
 import concurrent.futures
 import copy
+import json
 import os
 import random
 import re
@@ -751,9 +753,160 @@ def any_case(rng):
     return {"code": IMPORTS + ANY_PRELUDE + code + "\n", "expect": expect}
 
 
+# ---------------------------------------------------------------- shape
+
+SHAPE_IMPORTS = """import { print } from "std/io"
+import { toString } from "std/string"
+import { toJson } from "std/json"
+import { push, set } from "std/array"
+"""
+
+SCALARS = ["Boolean", "Int32", "Int64", "Float64", "String"]
+
+
+def shape_case(rng):
+    """A recursive union of 2-4 members whose fields differ in type and size, seen every way."""
+    tags = ["a", "b", "c", "d"][:rng.randint(2, 4)]
+    names = ["M%s" % t.upper() for t in tags]
+    members = {}
+    for tag in tags:
+        fields = {}
+        for _ in range(rng.randint(1, 4)):
+            name = rng.choice(["n", "f", "s", "b", "k", "j", "xs", "r", "l"])
+            fields[name] = rng.choice(SCALARS + ["child", "child", "children", "ints", "record", "pair"])
+        members[tag] = fields
+    members[tags[-1]]["k"] = "child"
+    spelled = {"child": "T | Null", "children": "T[]", "ints": "Int32[]",
+               "record": '{ "s": String, "j": T | Null }', "pair": '{ "a": Int64, "b": Boolean }'}
+    decls = ""
+    for tag, name in zip(tags, names):
+        body = ", ".join('"%s": %s' % (f, spelled.get(ty, ty)) for f, ty in members[tag].items())
+        decls += 'type %s = { "t": "%s", %s }\n' % (name, tag, body)
+    decls += "type T = %s\n" % " | ".join(names)
+
+    def scalar(ty):
+        if ty == "Boolean":
+            return rng.random() < 0.5
+        if ty == "Int32":
+            return rng.randint(-9, 99)
+        if ty == "Int64":
+            return rng.choice([rng.randint(0, 9), 5000000000 + rng.randint(0, 9)])
+        if ty == "Float64":
+            return rng.randint(0, 9) + 0.5
+        return rng.choice(["", "q", "hello there"])
+
+    def value(depth):
+        tag = rng.choice(tags)
+        out = {"t": tag}
+        for name, ty in members[tag].items():
+            if ty == "child":
+                out[name] = value(depth - 1) if depth and rng.random() < 0.7 else None
+            elif ty == "children":
+                out[name] = [value(depth - 1) for _ in range(rng.randint(0, 2))] if depth else []
+            elif ty == "ints":
+                out[name] = [rng.randint(0, 9) for _ in range(rng.randint(0, 3))]
+            elif ty == "record":
+                out[name] = {"s": scalar("String"), "j": value(depth - 1) if depth and rng.random() < 0.6 else None}
+            elif ty == "pair":
+                out[name] = {"a": scalar("Int64"), "b": scalar("Boolean")}
+            else:
+                out[name] = scalar(ty)
+        return out
+
+    def shuffled(v):
+        if isinstance(v, dict):
+            keys = list(v)
+            rng.shuffle(keys)
+            return {k: shuffled(v[k]) for k in keys}
+        return [shuffled(i) for i in v] if isinstance(v, list) else v
+
+    x = value(rng.randint(1, 3))
+    other = value(2)
+
+    walk, order = ["val walk = (v: T): Null =>", "  match v"], []
+    for tag, name in zip(tags, names):
+        walk.append("    is %s =>" % name)
+        walk.append("      print(toJson(v[\"t\"]))")
+        for f, ty in members[tag].items():
+            read = 'v["%s"]' % f
+            if ty == "child":
+                walk += ['      val c_%s = %s' % (f, read), '      if c_%s != null then walk(c_%s)' % (f, f)]
+            elif ty == "children":
+                walk.append("      %s.for(walk)" % read)
+            elif ty == "record":
+                walk += ['      print(toJson(%s["s"]))' % read, '      val j_%s = %s["j"]' % (f, read),
+                         "      if j_%s != null then walk(j_%s)" % (f, f)]
+            elif ty == "pair":
+                walk += ['      print(toJson(%s["a"]))' % read, '      print(toJson(%s["b"]))' % read]
+            else:
+                walk.append("      print(toJson(%s))" % read)
+    walk.append("  return null")
+
+    def walked(v):
+        yield v["t"]
+        for f, ty in members[v["t"]].items():
+            item = v[f]
+            if ty == "child":
+                if item is not None:
+                    yield from walked(item)
+            elif ty == "children":
+                for i in item:
+                    yield from walked(i)
+            elif ty == "record":
+                yield item["s"]
+                if item["j"] is not None:
+                    yield from walked(item["j"])
+            elif ty == "pair":
+                yield item["a"]
+                yield item["b"]
+            else:
+                yield item
+
+    imports, setup, expect = SHAPE_IMPORTS + "import { for } from \"std/iter\"\n", [], []
+    body = ["val x: T = %s" % lin(shuffled(x)), "val y: T = %s" % lin(shuffled(x)), "val z: T = %s" % lin(other),
+            "val v: AnyVal = x"]
+    looks = {
+        "print": ("print(x)", [x]),
+        "interpolation": ('print("${x}")', [x]),
+        "toString": ("print(toString(x))", [x]),
+        "toJson": ("print(toJson(x))", [x]),
+        "equal": ("print(toString(x == y))\nprint(toString(x == z))\nprint(toString(x == x))", [True, x == other, True]),
+        "anyval": ("print(toString(v))\nprint(toString(v == y))\nprint(toJson(v))", [x, True, x]),
+        "walk": ("walk(x)", list(walked(x))),
+        "list": ("val xs: T[] = [x, z]\nprint(xs)\nwalk(xs[0])", [[x, other]] + list(walked(x))),
+        "map": ('val m: { String: T } = { "q": x }\nprint(m)\nval got = m["q"]\nif got != null then walk(got)',
+                [{"q": x}] + list(walked(x))),
+        "tuple": ("val p: [T, Int32] = [x, 1]\nprint(p)\nwalk(p[0])", [[x, 1]] + list(walked(x))),
+        "record": ('val h: { "in": T, "o": T | Null } = { "in": x, "o": z }\nprint(h)\nwalk(h["in"])',
+                   [{"in": x, "o": other}] + list(walked(x))),
+        "generic": ("val same = <U>(u: U): U => u\nprint(same(x))\nwalk(same(x))", [x] + list(walked(x))),
+        "fromJson": ('match T.fromJson(v)\n  is Error => print("error")\n  else => print("decoded")', ["decoded"]),
+        "is": ('if v is T then\n  print(v)\n  walk(v)\nelse print("not T")', [x] + list(walked(x))),
+        "worker": ("val w = worker((msg: T) => msg, () => null)\nprint(request(w, x))\nclose(w)", [x]),
+    }
+    chosen = rng.sample(sorted(looks), rng.randint(3, 7))
+    if "worker" in chosen:
+        imports += 'import { worker, request, close } from "std/async"\n'
+    for name in chosen:
+        code, lines = looks[name]
+        body.append(code)
+        expect += lines
+    text = imports + decls + "\n".join(walk) + "\n" + "\n".join(body) + "\n"
+    return {"code": text, "expect": [([canonical(json.dumps(e)) for e in expect], False)], "json": True}
+
+
+def canonical(line):
+    """A printed value with the order of its fields ignored; strings print unquoted."""
+    try:
+        parsed = json.loads(line)
+    except ValueError:
+        return json.dumps(line)
+    return json.dumps(parsed, sort_keys=True)
+
+
 # ---------------------------------------------------------------- running
 
-FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case}
+FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case}
 
 
 def render(case, keep):
@@ -803,7 +956,7 @@ class Runner:
         elif args.runtime:
             self.env["LIN_RUNTIME_LIB"] = args.runtime
 
-    def check(self, text, expect, tag):
+    def check(self, text, expect, tag, as_json=False):
         work = os.path.join(self.args.out, "work", tag)
         os.makedirs(work, exist_ok=True)
         try:
@@ -828,6 +981,8 @@ class Runner:
                     return "run-timeout", ""
                 os.remove(out)
                 got = run.stdout.split("\n")[:-1]
+                if as_json:
+                    got = [canonical(line) for line in got]
                 detail = "%s: exit %d\n%s\n--- stderr\n%s\n--- expected\n%s" % (
                     name, run.returncode, run.stdout[-1500:], run.stderr[-800:],
                     "\n--- or\n".join("\n".join(lines) + ("\n<fault>" if fault else "") for lines, fault in expect))
@@ -848,7 +1003,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--lin", required=True, help="compiler under test")
     parser.add_argument("--runtime", help="its liblin_runtime.a")
-    parser.add_argument("--family", choices=sorted(FAMILIES), action="append", help="default: all three")
+    parser.add_argument("--ref", help="a released compiler; failures it does not share are marked ref-ok")
+    parser.add_argument("--family", choices=sorted(FAMILIES), action="append", help="default: all")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--start", type=int, default=0, help="index of the first program")
     parser.add_argument("--count", type=int, default=100)
@@ -863,6 +1019,9 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     families = args.family or sorted(FAMILIES)
     runner = Runner(args)
+    ref = None
+    if args.ref:
+        ref = Runner(argparse.Namespace(lin=os.path.abspath(args.ref), runtime=None, asan=False, out=args.out))
 
     def one(index):
         family = families[index % len(families)]
@@ -872,7 +1031,10 @@ def main():
             text, expect = render(case, keep)
         except (KeyError, IndexError):
             return index, family, "skip", "", ""
-        kind, detail = runner.check(text, expect, str(index))
+        as_json = case.get("json", False)
+        kind, detail = runner.check(text, expect, str(index), as_json)
+        if ref and kind not in ("ok", "rejected") and ref.check(text, expect, "ref-%d" % index, as_json)[0] == "ok":
+            kind += "+ref-ok"
         return index, family, kind, detail, text
 
     counts, failures = {}, []
