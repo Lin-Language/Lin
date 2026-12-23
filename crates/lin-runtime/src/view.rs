@@ -460,13 +460,16 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
         }
         TAG_MAP | TAG_RECORD if target_shape.map.is_null() && !target_shape.record.is_null() => {
             let record = target_shape.record;
-            if held.tag == TAG_MAP {
-                return view_map(value, |name| Some(field_narrowing(record, name)), false, depth, narrow_field);
+            if held.tag == TAG_RECORD {
+                let desc = *((held.payload as *const u8).add(16) as *const *const u8);
+                if record_within(desc, record, 0) {
+                    return None;
+                }
+                if !desc.is_null() && declared_wider(desc, record, 0) {
+                    return view_map(value, |_| Some(()), true, depth, |v, _, d| unsafe { copy_containers(v, d) });
+                }
             }
-            if record_within(*((held.payload as *const u8).add(16) as *const *const u8), record, 0) {
-                return None;
-            }
-            view_map(value, |_| Some(()), true, depth, |v, _, d| unsafe { copy_containers(v, d) })
+            view_map(value, |name| Some(field_narrowing(record, name)), false, depth, narrow_field)
         }
         TAG_ARRAY if !target_shape.list.is_null() && held.payload != 0 => {
             let element = target_shape.list;
@@ -484,6 +487,25 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
         }
         _ => None,
     }
+}
+
+/// Whether the record described by `of` declares a field to hold more than `target` allows. A
+/// parsed record declares nothing.
+unsafe fn declared_wider(of: *const u8, target: *const u8, depth: u32) -> bool {
+    depth > 32
+        || rows(target).any(|(name, kind, want)| {
+            let Some((_, held, have)) = rows(of).find(|row| row.0 == name) else { return false };
+            match held {
+                NKIND_ARRAY | NKIND_MAP | NKIND_TAGGED if !have.is_null() => match kind {
+                    NKIND_ARRAY | NKIND_MAP | NKIND_TAGGED => !within(have as *const Shape, want as *const Shape, depth + 1),
+                    _ => true,
+                },
+                NKIND_SEALED if kind == NKIND_SEALED && !have.is_null() && !want.is_null() => {
+                    declared_wider(have, want, depth + 1)
+                }
+                _ => false,
+            }
+        })
 }
 
 /// What a field of a record read from parsed data is narrowed to: the shape of a list, map or union
