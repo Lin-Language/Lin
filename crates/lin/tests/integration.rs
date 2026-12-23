@@ -8,13 +8,50 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 #[path = "common/leak_runtime.rs"]
 mod leak_runtime;
+#[path = "common/lld.rs"]
+mod lld;
 
-static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
+static TEST_COUNTER: TestCounter = TestCounter(AtomicU64::new(0));
+
+/// Ids for scratch file names, unique across test processes too: two suites running in one
+/// worktree would otherwise overwrite each other's binaries.
+struct TestCounter(AtomicU64);
+
+impl TestCounter {
+    fn fetch_add(&self, n: u64, order: Ordering) -> u64 {
+        u64::from(std::process::id()) * 1_000_000 + self.0.fetch_add(n, order)
+    }
+}
+
+/// A scratch path under `target/` for a file with a fixed name, private to this test process.
+fn scratch(name: &str) -> PathBuf {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(remove_dead_processes_scratch);
+    workspace_root().join(format!("target/lin_p{}_{name}", std::process::id()))
+}
+
+/// Some tests leave their fixed-name files behind, which a later run used to overwrite. With the
+/// process id in the name they would pile up, so remove those of processes that have exited.
+fn remove_dead_processes_scratch() {
+    if !Path::new("/proc/self").exists() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(workspace_root().join("target")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let pid = name.to_str().and_then(|n| n.strip_prefix("lin_p")?.split_once('_')?.0.parse::<u32>().ok());
+        if pid.is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -104,6 +141,7 @@ fn strip_archive_copy(stem: &str) -> Option<PathBuf> {
 fn lin_cmd() -> Command {
     let mut cmd = Command::new(lin_bin());
     cmd.env("LIN_ALLOW_INTRINSICS", "1");
+    lld::use_lld(&mut cmd);
     // Link against the debug-stripped runtime copy (see `stripped_runtime_lib`) to cut per-test
     // link time. Best-effort: absent → `lin build` falls back to the canonical archive.
     // Under `LIN_SANITIZE=address` the ASan runtime (found by `lin build`, or via an explicit
@@ -606,8 +644,8 @@ fn leak_counts_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str
         eprintln!("skipped: leak-count runtime not built");
         return None;
     }
-    let src = ws.join(format!("target/lin_leak_{tag}.lin"));
-    let bin = ws.join(format!("target/lin_leak_{tag}"));
+    let src = scratch(&format!("lin_leak_{tag}.lin"));
+    let bin = scratch(&format!("lin_leak_{tag}"));
     fs::write(&src, source).unwrap();
     let compile = lin_cmd()
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
@@ -699,8 +737,8 @@ fn assert_no_per_call_leak(prog: impl Fn(u32) -> String, tag: &str) {
 /// Build `source` and run it, failing if it has not exited within `secs` (a deadlock shape).
 fn run_with_timeout(source: &str, tag: &str, secs: u64) -> String {
     let ws = workspace_root();
-    let src = ws.join(format!("target/lin_to_{tag}.lin"));
-    let bin = ws.join(format!("target/lin_to_{tag}"));
+    let src = scratch(&format!("lin_to_{tag}.lin"));
+    let bin = scratch(&format!("lin_to_{tag}"));
     fs::write(&src, source).unwrap();
     let compile = lin_cmd()
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
@@ -837,7 +875,7 @@ fn spawn_header_echo_server() -> u16 {
 /// and return its stdout.
 fn run_sdl_demo(ws: &std::path::Path, lin_bin: &std::path::Path, example: &str, out_name: &str) -> String {
     let example_path = ws.join(example);
-    let output_bin = ws.join("target").join(out_name);
+    let output_bin = scratch(out_name);
     let compile_out = Command::new(lin_bin)
         .args(["build", example_path.to_str().unwrap(), "-o", output_bin.to_str().unwrap()])
         .current_dir(ws)
@@ -1647,7 +1685,7 @@ fn bundled_toolchain_dir() -> Option<PathBuf> {
 
 /// An empty directory to use as `PATH`, so no `cc`/`gcc`/`clang`/`ld` can be found.
 fn empty_path_dir() -> PathBuf {
-    let d = workspace_root().join("target/lin_empty_path");
+    let d = scratch("lin_empty_path");
     fs::create_dir_all(&d).unwrap();
     d
 }
@@ -1713,8 +1751,8 @@ fn assert_fully_static_elf(path: &Path) {
 /// workspace root, and assert identical exit status + stdout. Returns the (shared) stdout.
 fn assert_bundled_matches_system(tc: &Path, main: &Path, tag: &str, force: bool) -> String {
     let ws = workspace_root();
-    let bundled_bin = ws.join(format!("target/lin_bundled_{}", tag));
-    let system_bin = ws.join(format!("target/lin_system_{}", tag));
+    let bundled_bin = scratch(&format!("lin_bundled_{}", tag));
+    let system_bin = scratch(&format!("lin_system_{}", tag));
 
     let b = bundled_lin_cmd(tc, empty_path_dir().as_os_str(), force)
         .args(["build", main.to_str().unwrap(), "-o", bundled_bin.to_str().unwrap()])

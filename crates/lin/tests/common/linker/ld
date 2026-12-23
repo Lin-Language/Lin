@@ -1,0 +1,4 @@
+#!/bin/sh
+# lld for test-program links (see ../lld.rs). lld starts a thread per core by default, which
+# oversubscribes a many-core machine when many tests link at once.
+exec "$LIN_TEST_LLD" --threads=2 "$@"
