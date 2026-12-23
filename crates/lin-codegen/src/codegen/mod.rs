@@ -5046,7 +5046,12 @@ impl<'ctx> Codegen<'ctx> {
                                 // A typed container becoming a dynamic value, or a dynamic value
                                 // taken as a typed container, takes the shape of its static type.
                                 match (Self::is_union_type(from_ty), Self::is_union_type(to_ty)) {
-                                    (false, true) => self.emit_shape_stamp(result, from_ty),
+                                    (false, true) => {
+                                        self.emit_shape_stamp(result, from_ty);
+                                        if to_ty.is_any_val() {
+                                            self.emit_record_stamp(result, from_ty);
+                                        }
+                                    }
                                     (true, false) if Self::is_dynamic_source(from_ty) => self.emit_shape_stamp(sv, to_ty),
                                     _ => {}
                                 }

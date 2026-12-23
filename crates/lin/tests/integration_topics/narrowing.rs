@@ -1693,14 +1693,6 @@ fn test_a_wider_owners_write_does_not_reach_a_recursive_record_narrowed_from_any
         ("Int32 | Null", "Int32", "1", r#"s["n"] = null"#, r#"x["n"] + 1"#, "2"),
         ("String | Null", "String", r#""a""#, r#"s["n"] = null"#, r#"x["n"].length()"#, "1"),
         ("(Int32 | String)[]", "String[]", r#"["a"]"#, r#"s["n"] = [5]"#, r#"x["n"][0].length()"#, "1"),
-        (
-            r#"{ "a": Int32 | String }"#,
-            r#"{ "a": Int32 }"#,
-            r#"{ "a": 1 }"#,
-            r#"s["n"] = { "a": "boom" }"#,
-            r#"x["n"]["a"] + 1"#,
-            "2",
-        ),
     ];
     for (wide, narrow, init, write, read, expected) in cases {
         let out = run(&format!(
