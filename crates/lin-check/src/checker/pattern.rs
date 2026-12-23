@@ -354,8 +354,18 @@ impl Checker {
         let declared_scrutinee = crate::compat::declared_object_type(scrutinee_ty);
         let scrutinee_ty = &declared_scrutinee;
         match pattern {
-            Pattern::TypeName(name, span) => {
-                let ty = self.resolve_is_type_name(name, *span, scrutinee_ty).map_err(|e| Diagnostic::error(*span, e))?;
+            Pattern::TypeName(..) | Pattern::Type(..) => {
+                let (ty, name, span) = match pattern {
+                    Pattern::TypeName(name, span) => {
+                        let ty = self.resolve_is_type_name(name, *span, scrutinee_ty).map_err(|e| Diagnostic::error(*span, e))?;
+                        (ty, name.clone(), span)
+                    }
+                    Pattern::Type(written, span) => {
+                        let ty = resolve_type(written, &self.env).map_err(|e| Diagnostic::error(*span, e))?;
+                        (ty, lin_parse::formatter::fmt_type(written), span)
+                    }
+                    _ => unreachable!("the arm matches type patterns only"),
+                };
                 // `is Error` / `match | is Error` (ADR-030): `Error` is a structural object
                 // alias `{ "type": "error", "message": String }`. A bare tag check would match
                 // ANY object (e.g. a successfully-decoded `Person`), so `is Error` could not
@@ -368,7 +378,7 @@ impl Checker {
                     return Ok(self.error_discriminant_pattern(*span));
                 }
                 if !self.in_has_pattern {
-                    self.require_provable_test(scrutinee_ty, &ty, name, *span)?;
+                    self.require_provable_test(scrutinee_ty, &ty, &name, *span)?;
                 }
                 // `is <Opaque>` (ADR-040): only the handle kinds the runtime can tell apart (`Worker`,
                 // `ThreadPool`) and the boxed numeric/archive kinds have a runtime test. Any other
@@ -636,7 +646,7 @@ impl Checker {
         for e in elements {
             let span = match e {
                 Pattern::Literal(x) => Some(x.span()),
-                Pattern::TypeName(_, sp) => Some(*sp),
+                Pattern::TypeName(_, sp) | Pattern::Type(_, sp) => Some(*sp),
                 _ => None,
             };
             if let Some(span) = span {

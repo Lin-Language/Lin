@@ -1748,6 +1748,7 @@ fn fmt_pattern(pat: &Pattern) -> String {
     match pat {
         Pattern::Ident(name, _) => name.clone(),
         Pattern::TypeName(name, _) => name.clone(),
+        Pattern::Type(ty, _) => fmt_type(ty),
         Pattern::Wildcard(_) => "_".to_string(),
         Pattern::Literal(e) => fmt_inline(e),
         Pattern::Object(fields, rest, _) => {

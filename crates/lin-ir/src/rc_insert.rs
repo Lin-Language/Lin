@@ -2240,6 +2240,13 @@ const LEAF_RUNTIME_SYMBOLS: &[&str] = &[
     "lin_parse_uint64_range",
     "lin_parse_float32_range",
     "lin_parse_float64_range",
+    "lin_string_char_code",
+    "lin_string_ends_with",
+    "lin_string_find_byte",
+    "lin_string_index_of",
+    "lin_string_last_index_of",
+    "lin_string_length",
+    "lin_string_starts_with",
 ];
 
 /// A call of an audited read-only runtime symbol ([`LEAF_RUNTIME_SYMBOLS`]) on scalar / string arguments: it is handed
@@ -2277,7 +2284,8 @@ pub(crate) fn clobbers(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool
                     None => true,
                 }
         }
-        Call { .. } | IndexSet { .. } | FieldSet { .. } | CellSet { .. } | GlobalValSet { .. } => true,
+        Call { .. } => !leaf_runtime_call(types, instr),
+        IndexSet { .. } | FieldSet { .. } | CellSet { .. } | GlobalValSet { .. } => true,
         _ => false,
     }
 }

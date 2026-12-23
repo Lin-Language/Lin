@@ -524,6 +524,15 @@ pub(crate) fn sum_deep_test_needs_box(scrut_ty: &Type, target: &Type, named_defs
     union_discriminator(scrut_ty, target, named_defs).is_none()
 }
 
+/// `val` as the schema walk reads it: a `TaggedVal*`. A temp can be held as a raw pointer (a record,
+/// a list, a map) whatever union its static type at the test is, so this goes by how it is held.
+pub(crate) fn boxed_for_walk(val: Temp, builder: &mut FuncBuilder) -> Temp {
+    match builder.temp_types.get(&val).cloned() {
+        Some(held) => box_to_json(val, &held, builder),
+        None => val,
+    }
+}
+
 /// Emit the IR for a chosen `Discriminator` over the boxed scrutinee `scrut`,
 /// returning the Bool result temp. Reuses the existing `Index`+`Eq` machinery —
 /// no new instructions.
@@ -1272,7 +1281,8 @@ pub(crate) fn lower_match_pattern(
             PatternTest::Cond(dst)
         }
         TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(target, named_defs, _))
-            if builder.temp_types.get(&scrut).is_some_and(|t| t == scrut_ty && (is_nullable_sealed_record(t) || crate::repr::is_named_nullable_union(t)))
+            if (is_nullable_sealed_record(scrut_ty) || crate::repr::is_named_nullable_union(scrut_ty))
+                && builder.temp_types.get(&scrut).is_some_and(|held| !is_union_ty(held))
                 && nr_target_is_inner(scrut_ty, target, named_defs) =>
         {
             let dst = builder.alloc_temp(Type::Bool);
@@ -1311,6 +1321,7 @@ pub(crate) fn lower_match_pattern(
             // copy for the whole match (`sum_scrut_box`), walked here.
             let val = builder.sum_scrut_box.get(&scrut).copied().unwrap_or(scrut);
             let dst = builder.alloc_temp(Type::Bool);
+            let val = boxed_for_walk(val, builder);
             builder.emit(Instruction::MatchesSchema {
                 dst,
                 val,
@@ -1336,7 +1347,8 @@ pub(crate) fn lower_match_pattern(
             // A list or map test that only became one by specialising a generic `is T`.
             if names_a_checked_map(&check_ty) || (names_a_list(&check_ty) && !list_test_decided_by_tag(scrut_ty, &check_ty)) {
                 let deferred = builder.compound_pattern > 0;
-                builder.emit(Instruction::MatchesSchema { dst, val: scrut, target: check_ty, named_defs: vec![], deferred });
+                let val = boxed_for_walk(scrut, builder);
+                builder.emit(Instruction::MatchesSchema { dst, val, target: check_ty, named_defs: vec![], deferred });
                 builder.deferred_narrowing |= deferred;
                 return PatternTest::Cond(dst);
             }

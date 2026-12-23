@@ -9137,3 +9137,34 @@ print(toString(find(nums, 3)))
         .collect();
     assert!(body.iter().any(|l| l.starts_with("skip_body")), "no block search:\n{}", body.join("\n"));
 }
+
+// A `String[]` is sorted by the compiler over a snapshot, so a comparator that writes to the list
+// being sorted does not change what is compared or returned.
+#[test]
+fn test_sorting_strings_reads_a_snapshot_of_the_list() {
+    let out = run(r#"
+import { print } from "std/io"
+import { range, map } from "std/iter"
+import { sort, push } from "std/array"
+import { join } from "std/string"
+
+val order = (a: String, b: String): Int32 => if a < b then -1 else if a > b then 1 else 0
+val generic = <T>(xs: T[], cmp: (T, T) => Int32): T[] => xs.sort(cmp)
+
+val run = (flip: Int32): Null =>
+  val words = range(0, 6).map(i => "w${(i * 5) % 6}")
+  val none: String[] = []
+  val sorted = words.sort((a, b) =>
+    words[0] = "changed${a}"
+    push(words, "${b}")
+    return flip * order(a, b)
+  )
+  print(sorted.join(" "))
+  print("${none.sort(order)} ${["x"].sort(order)}")
+  print(generic(sorted, order).join(" "))
+  print(generic(["b", "c", "a"], (a, b) => order(b, a)).join(" "))
+
+run(-1)
+"#);
+    assert_eq!(out, vec!["w5 w4 w3 w2 w1 w0", "[] [\"x\"]", "w0 w1 w2 w3 w4 w5", "c b a"]);
+}
