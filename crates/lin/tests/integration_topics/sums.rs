@@ -13014,3 +13014,19 @@ val f = (u: Wide | B): Null =>
     assert!(!ok && out.contains("holds") && out.contains("there"), "{out}");
 }
 
+#[test]
+fn test_an_annotation_of_the_narrowed_type_does_not_ask_for_a_copy() {
+    let prelude = "type P = { \"t\": \"p\" }\ntype Q = { \"t\": \"q\", \"z\": Int32 }\n";
+    for body in [
+        "  match v\n    is Q =>\n      val w: Q = v\n      w[\"z\"] = 2\n    else => null\n",
+        "  if v is Q then\n    val w: Q = v\n    w[\"z\"] = 2\n",
+    ] {
+        let (ok, out) = check_source(&format!("{prelude}val f = (v: P | Q): Null =>\n{body}  return null\n"));
+        assert!(!ok && out.contains("this writes to a copy"), "{out}");
+    }
+    let shared = format!(
+        "import {{ print }} from \"std/io\"\n{prelude}val f = (v: Q | Int32): Null =>\n  match v\n    is Q =>\n      val w: Q = v\n      w[\"z\"] = 4\n    else => null\n  print(v)\n  return null\nf({{ \"t\": \"q\", \"z\": 1 }})\n"
+    );
+    assert_eq!(run(&shared).join("\n"), "{\"t\": \"q\", \"z\": 4}");
+}
+

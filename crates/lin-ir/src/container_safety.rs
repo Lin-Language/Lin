@@ -595,7 +595,7 @@ impl<'a> Pass<'a> {
             } else if returned {
                 format!("declare the function's return type as `{caller}` so it returns the record itself, or have the function build its own copy of it (`{{ ...value }}`)")
             } else {
-                format!("write through the name that was tested (`name[\"field\"] = ..` changes the original), or make the copy explicit with an annotation (`val copy: {declared} = ..`)")
+                format!("write through the name that was tested (`name[\"field\"] = ..` changes the original), or work on a copy of your own (`val copy = {{ ...value }}`)")
             };
             out.push(lost_write(r.span, may, message).with_help(help));
         }
