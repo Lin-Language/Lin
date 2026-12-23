@@ -170,7 +170,10 @@ impl<'ctx> Codegen<'ctx> {
 
     /// The shape of a type no shape describes: it accepts anything and states only which type it is.
     fn undescribed_shape(&mut self, ty: &Type, opaque: bool) -> inkwell::values::PointerValue<'ctx> {
-        let accepts = if opaque { bits::OPAQUE * 2 - 1 } else { bits::OPAQUE - 1 };
+        let mut accepts = if opaque { bits::OPAQUE * 2 - 1 } else { bits::OPAQUE - 1 };
+        if matches!(ty, Type::FixedArray(_)) {
+            accepts |= bits::TUPLE;
+        }
         let id = Self::type_identity(ty);
         let name = &format!("__shape_{}_{id:x}", if opaque { "opaque" } else { "choice" });
         if let Some(global) = self.module.get_global(name) {
