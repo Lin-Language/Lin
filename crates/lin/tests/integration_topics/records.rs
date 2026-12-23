@@ -10168,7 +10168,7 @@ print("after ${toJson(extra)} ${toJson(constant)}")
     let out = run(&format!("{IS_RECORD_LIST_PRELUDE}{body}"));
     assert_eq!(out[0], "extra 7");
     for line in &out[1..6] {
-        assert!(line.contains("cannot write to a copy of parsed data"), "{out:?}");
+        assert!(line.contains("cannot write to this copy"), "{out:?}");
     }
     assert_eq!(out[6], r##"after [{"id":7,"x":true}] [{"id":1}]"##);
 }

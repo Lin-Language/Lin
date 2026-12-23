@@ -65,7 +65,7 @@ pub(crate) fn allocates_fresh_result(i: &Intrinsic) -> bool {
             | StreamReduce | StreamFind | StreamSome | StreamEvery | StreamWhile
             // `lin_from_json` (decode.rs): a rebuilt value, `lin_tagged_clone` of the input (a new `alloc_tagged` box, or a
             // cached static scalar box nothing frees) or a new decode `Error`; never the input box itself
-    ) || matches!(i, FromJson { .. } | Narrow { boxed: true, .. })
+    ) || matches!(i, FromJson { .. } | Narrow { boxed: true, .. } | ConvertTuple { .. })
 }
 
 /// Runtime symbols audited in `lin-runtime` to return a FRESH value on every path (a new `alloc_tagged` box, a

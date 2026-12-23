@@ -70,7 +70,7 @@ fn needs_dynamic(ty: &Type) -> bool {
 }
 
 /// Whether a value leaving a chain at type `ty` may need other storage. A record is included only
-/// with `records`, when it holds a map.
+/// with `records`: its owner may have declared its fields wider.
 fn escapes_as_other_storage(ty: &Type, records: bool) -> bool {
     match ty {
         Type::Map { .. } => true,
@@ -79,7 +79,7 @@ fn escapes_as_other_storage(ty: &Type, records: bool) -> bool {
         }
         Type::FixedArray(es) => es.iter().any(|e| is_number(e) || escapes_as_other_storage(e, true)),
         Type::Union(vs) => vs.iter().any(|v| escapes_as_other_storage(v, records) || is_plain_list(v)),
-        Type::Object { .. } | Type::Named(_) => records && (holds_map(ty) || holds_record_list(ty) || holds_union_container(ty)),
+        Type::Object { .. } | Type::Named(_) => records,
         _ => false,
     }
 }

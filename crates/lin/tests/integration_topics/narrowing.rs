@@ -1454,3 +1454,132 @@ val mkN = (): Ex => {{ "k": "num", "v": 1 }}
         assert_eq!(out, want);
     }
 }
+
+// #1236: a tuple converted from `AnyVal` is shared only where it was declared with that very type.
+#[test]
+fn test_a_tuple_converted_from_anyval_is_a_copy_unless_declared_so() {
+    // (the owner's type, its value, the type converted to, the owner's write, the read, whether shared)
+    let cases = [
+        ("[String | Int32, Int32]", r#"["ab", 1]"#, "[String, Int32]", "m[0] = 5", "u", false),
+        ("[(String | Int32)[], Int32]", r#"[["ab"], 1]"#, "[String[], Int32]", "val o = m[0]\n  o[0] = 5", "u", false),
+        ("[[String | Int32, Int32], Int32]", r#"[["ab", 1], 2]"#, "[[String, Int32], Int32]", "val o = m[0]\n  o[0] = 5", "u", false),
+        ("AnyVal", r#"["ab", 1]"#, "[String, Int32]", "m[0] = 5", "u", false),
+        ("[String, Int32]", r#"["ab", 1]"#, "[String, Int32]", r#"m[0] = "cd""#, "u", true),
+        ("[String[], Int32]", r#"[["ab"], 1]"#, "[String[], Int32]", r#"val o = m[0]
+  o[0] = "cd""#, "u", true),
+    ];
+    for (owner, value, target, write, read, shared) in cases {
+        for site in [format!("val u: {target} = v\n  g(u)"), "g(v)".to_string()] {
+            let out = run(&format!(
+                r#"
+import {{ print }} from "std/io"
+val m: {owner} = {value}
+val g = (u: {target}): Null =>
+  print("${{{read}}}")
+  {write}
+  print("${{{read}}}")
+val f = (v: AnyVal): Null =>
+  {site}
+f(m)
+"#
+            ));
+            assert_eq!(out[0] != out[1], shared, "{owner} as {target}: {out:?}");
+        }
+    }
+}
+
+#[test]
+fn test_a_converted_tuple_may_be_null_or_returned() {
+    let out = run(r#"
+import { print } from "std/io"
+val m: [String | Int32, Int32] = ["ab", 1]
+val back = (v: AnyVal): [String, Int32] => v
+val maybe = (v: AnyVal): [String, Int32] | Null => v
+val a = back(m)
+val b = maybe(m)
+val none = maybe(null)
+m[0] = 5
+print("${a} ${b} ${none}")
+"#);
+    assert_eq!(out, [r#"["ab", 1] ["ab", 1] null"#]);
+}
+
+// #1237: a record an `is` test narrows is shared only where it was declared with that very type, so
+// a later write by a wider owner never reaches the narrowed name.
+#[test]
+fn test_a_record_declared_wider_than_the_is_test_is_copied() {
+    // (the owner's type, the type tested, the owner's value, the owner's write, the read)
+    let cases = [
+        ("W", "R", r#"{ "f": "s" }"#, r#"m["f"] = 5"#, "u"),
+        (r#"{ "r": W }"#, r#"{ "r": R }"#, r#"{ "r": { "f": "s" } }"#, r#"m["r"]["f"] = 5"#, "u"),
+        (r#"{ "a": { "b": W } }"#, r#"{ "a": { "b": R } }"#, r#"{ "a": { "b": { "f": "s" } } }"#, r#"m["a"]["b"]["f"] = 5"#, "u"),
+        ("[W, Int32]", "[R, Int32]", r#"[{ "f": "s" }, 1]"#, "val o = m[0]\n    o[\"f\"] = 5", "u[0]"),
+        (r#"{ "p": [W, Int32] }"#, r#"{ "p": [R, Int32] }"#, r#"{ "p": [{ "f": "s" }, 1] }"#, "val o = m[\"p\"][0]\n    o[\"f\"] = 5", "u"),
+        (r#"{ "p": { "f": [String | Int32, Int32] } }"#, r#"{ "p": { "f": [String, Int32] } }"#, r#"{ "p": { "f": ["s", 1] } }"#, "val o = m[\"p\"]\n    o[\"f\"] = [5, 1]", "u"),
+    ];
+    for (owner, tested, value, write, read) in cases {
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+type W = {{ "f": String | Int32 }}
+type R = {{ "f": String }}
+type Owner = {owner}
+type Tested = {tested}
+val m: Owner = {value}
+val f = (v: AnyVal) =>
+  if v is Tested then
+    val u: Tested = v
+    print("${{{read}}}")
+    {write}
+    print("${{{read}}}")
+f(m)
+"#
+        ));
+        assert_eq!(out.len(), 2, "{owner} as {tested}: {out:?}");
+        assert_eq!(out[0], out[1], "{owner} as {tested}");
+    }
+}
+
+#[test]
+fn test_a_write_to_a_copied_record_faults() {
+    let cases = [
+        ("W", "R", r#"{ "f": "s" }"#, r#"u["f"] = "t""#),
+        (r#"{ "r": W }"#, r#"{ "r": R }"#, r#"{ "r": { "f": "s" } }"#, r#"u["r"]["f"] = "t""#),
+        (r#"{ "a": { "b": W } }"#, r#"{ "a": { "b": R } }"#, r#"{ "a": { "b": { "f": "s" } } }"#, r#"u["a"]["b"]["f"] = "t""#),
+        ("AnyVal", "R", r#"{ "f": "s" }"#, r#"u["f"] = "t""#),
+    ];
+    for (owner, tested, value, write) in cases {
+        let err = run_expecting_fault(&format!(
+            r#"
+type W = {{ "f": String | Int32 }}
+type R = {{ "f": String }}
+type Owner = {owner}
+type Tested = {tested}
+val m: Owner = {value}
+val f = (v: AnyVal) =>
+  if v is Tested then
+    val u: Tested = v
+    {write}
+f(m)
+"#
+        ));
+        assert!(err.contains("fromJson"), "{owner} as {tested}: {err}");
+    }
+}
+
+#[test]
+fn test_a_record_declared_with_the_tested_type_is_shared() {
+    let out = run(r#"
+import { print } from "std/io"
+type R = { "f": String }
+type Tested = { "r": R }
+val m: Tested = { "r": { "f": "s" } }
+val f = (v: AnyVal) =>
+  if v is Tested then
+    val u: Tested = v
+    u["r"]["f"] = "t"
+    print("${m}")
+f(m)
+"#);
+    assert_eq!(out, [r#"{"r": {"f": "t"}}"#]);
+}
