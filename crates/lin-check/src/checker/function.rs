@@ -1388,7 +1388,8 @@ impl Checker {
         let ret_hint = if declared_ret.is_none() {
             acc_ret_hint.clone().or_else(|| {
                 let concrete = !expected_ret.contains_type_var() && !matches!(expected_ret, Type::Never);
-                let hinted = Self::expected_ret_drives_body(expected_ret)
+                let hinted = self.check_callback_body
+                    || Self::expected_ret_drives_body(expected_ret)
                     || expected_ret.is_integer()
                     || (concrete
                         && (matches!(expected_ret, Type::Array(_))
@@ -1481,7 +1482,7 @@ impl Checker {
             // callback whose return is still a free generic `U` (the common case) keeps plain
             // inference and stays free for the call site to solve from the body. The post-pass
             // `ret_type` reconciliation below still records the body's resulting type.
-            None if Self::expected_ret_drives_body(expected_ret) => {
+            None if self.check_callback_body || Self::expected_ret_drives_body(expected_ret) => {
                 self.check_expr(body, expected_ret)?
             }
             // A concrete expected array return and a body made only of array literals: each literal

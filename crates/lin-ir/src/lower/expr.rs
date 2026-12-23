@@ -2183,7 +2183,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // directly into the array — NO additional retain is needed (it's a Move).
                     // This replaces the element before the container insert, which the original `t`
                     // does not take part in (it's not going into the array).
-                    let (t, ety, d3b_projected) = if anon_object_slot_repr_differs(&ety, &elem_ty) {
+                    let tuple_sum = matches!(ty, Type::FixedArray(_)) && is_union_ty(&elem_ty) && Type::sum_type_or_null(&ety);
+                    let (t, ety, d3b_projected) = if !tuple_sum && anon_object_slot_repr_differs(&ety, &elem_ty) {
                         let proj = builder.alloc_temp(elem_ty.clone());
                         builder.emit(Instruction::Coerce {
                             dst: proj,
@@ -2248,7 +2249,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         // retaining its inner (a MOVE), so a union element is CONSUMED here too —
                         // pass `op_consumes_union = true` so a fresh union element is unregistered.
                     }
-                    let boxed = coerce_to_slot_type(t, &ety, &elem_ty, builder);
+                    let boxed = if tuple_sum {
+                        super::coerce::box_sum_for_slot(t, builder)
+                    } else {
+                        coerce_to_slot_type(t, &ety, &elem_ty, builder)
+                    };
                     // A CONCRETE element boxed into a UNION/AnyVal element slot just produced a FRESH
                     // `TaggedVal*` shell (`box_value`, incl. the sealed→union materialize), distinct
                     // from `t`. The push raw-copies its 16 bytes into the array slot, orphaning the
@@ -3322,7 +3327,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         && Type::same_sum_tags(inner, &val_ty));
             let (val_temp, val_ty) = if sum_slot_store && !keep_packed_sum_store {
                 let dyn_ty = Type::TypeVar(u32::MAX);
-                let boxed = coerce_to_slot_type(val_temp, &val_ty, &dyn_ty, builder);
+                let boxed = if matches!(obj_ty, Type::FixedArray(_)) && Type::sum_type_or_null(&val_ty) {
+                    super::coerce::box_sum_for_slot(val_temp, builder)
+                } else {
+                    coerce_to_slot_type(val_temp, &val_ty, &dyn_ty, builder)
+                };
                 (boxed, dyn_ty)
             } else {
                 (val_temp, val_ty)
@@ -3745,7 +3754,9 @@ fn slot_type<'a>(container: &'a Type, key: &TypedExpr) -> Option<&'a Type> {
 /// other boundary: stored as it is, it would be copied into a map.
 fn entering_slot(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
     let from = value.ty();
-    let shares = slot.union_keeps_record_packed(&from) || (slot.is_any_val() && Type::sealed_fields(&from).is_some());
+    let shares = slot.union_keeps_record_packed(&from)
+        || (slot.is_any_val() && Type::sealed_fields(&from).is_some())
+        || (Type::sum_type_or_null(slot) && matches!(from, Type::Object { .. }));
     shares.then(|| TypedExpr::Coerce {
         expr: Box::new(value.clone()),
         from,
