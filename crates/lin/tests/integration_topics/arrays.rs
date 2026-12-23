@@ -6874,3 +6874,17 @@ run()
     }
     assert_eq!(run_asan_case(src, false, false), Some(want));
 }
+
+#[test]
+fn test_loop_over_an_empty_literal_element_type_builds() {
+    let out = run(r#"import { print } from "std/io"
+import { for, iterOf } from "std/iter"
+import { push } from "std/array"
+val out: Int32[] = []
+val same = <T>(a: T[]): T[] => a
+same([]).for(x => out.push(x))
+iterOf([]).for(x => out.push(x))
+print(out)
+"#);
+    assert_eq!(out, vec!["[]"]);
+}

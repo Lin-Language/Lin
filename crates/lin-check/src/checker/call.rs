@@ -137,7 +137,7 @@ fn expected_fn_params_fully_pinned(expected: &Type) -> bool {
 
 /// A type variable still to be solved. The `AnyVal` wildcard shares the representation but is a
 /// known type: a callback over `AnyVal` elements is checked like one annotated `(x: AnyVal)`.
-fn contains_unsolved_type_var(ty: &Type) -> bool {
+pub(crate) fn contains_unsolved_type_var(ty: &Type) -> bool {
     let any_as_known = std::collections::HashMap::from([(u32::MAX, Type::Null)]);
     crate::compat::contains_free_type_var(&apply_type_subs(ty, &any_as_known))
 }
