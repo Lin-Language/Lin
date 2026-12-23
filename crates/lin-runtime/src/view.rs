@@ -257,6 +257,9 @@ pub(crate) unsafe fn view_layout<const TESTED: bool>(value: *const TaggedVal, la
             None
         }
         LIST if tag == TAG_ARRAY && payload != 0 => view_list(payload as *mut LinArray, |_| parts[0].layout, depth, by_layout::<TESTED>),
+        // A tuple a test still sees stamped was declared as the very type tested: a wider one has
+        // already been replaced by a copy.
+        TUPLE if TESTED && tag == TAG_ARRAY && payload != 0 && !crate::shape::list_shape(payload as *const LinArray).is_null() => None,
         TUPLE if tag == TAG_ARRAY && payload != 0 => {
             let part = |i: usize| parts.get(i).map_or(std::ptr::null(), |c| c.layout);
             view_list(payload as *mut LinArray, part, depth, by_layout::<TESTED>)
@@ -354,7 +357,8 @@ pub(crate) unsafe fn record_within(of: *const u8, target: *const u8, depth: u32)
         let Some((_, _, have)) = rows(of).find(|row| row.0 == name) else { return false };
         match kind {
             NKIND_ARRAY | NKIND_MAP | NKIND_TAGGED => within(have as *const Shape, want as *const Shape, depth + 1),
-            NKIND_SEALED => record_within(have, want, depth + 1),
+            // A pair already being compared is taken to hold.
+            NKIND_SEALED => (have == of && want == target) || record_within(have, want, depth + 1),
             _ => true,
         }
     })
@@ -491,6 +495,10 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
             if held.tag == TAG_ARRAY && same_type(crate::shape::list_shape(held.payload as *const LinArray), target_shape.list) {
                 return None;
             }
+            // A record held as a map states no type, so it may be the very type: it stays shared.
+            if held.tag == TAG_MAP && crate::shape::map_shape(held.payload as *const LinMap).is_null() {
+                return None;
+            }
             return copy_containers(value, depth);
         }
         return narrow_choice(value, target, depth);
@@ -567,6 +575,9 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
 /// Whether the record described by `of` declares a field to hold more than `target` allows. A
 /// parsed record declares nothing.
 unsafe fn declared_wider(of: *const u8, target: *const u8, depth: u32) -> bool {
+    if of == target {
+        return false;
+    }
     depth > 32
         || rows(target).any(|(name, kind, want)| {
             let Some((_, held, have)) = rows(of).find(|row| row.0 == name) else { return false };
@@ -576,7 +587,7 @@ unsafe fn declared_wider(of: *const u8, target: *const u8, depth: u32) -> bool {
                     _ => true,
                 },
                 NKIND_SEALED if kind == NKIND_SEALED && !have.is_null() && !want.is_null() => {
-                    declared_wider(have, want, depth + 1)
+                    (have != of || want != target) && declared_wider(have, want, depth + 1)
                 }
                 _ => false,
             }

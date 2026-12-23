@@ -1644,3 +1644,38 @@ f(m)
         assert!(err.contains("fromJson"), "{owner} as {target}: {err}");
     }
 }
+
+// A value declared with exactly the target type is shared, however recursive the type is.
+#[test]
+fn test_a_recursive_value_of_exactly_the_tested_type_is_shared() {
+    let p = "type P = { \"t\": \"p\", \"n\": Int32, \"k\": U | Null }\ntype Q = { \"t\": \"q\" }\ntype U = P | Q";
+    // (declarations, type, value, a write through `x`)
+    let cases = [
+        (p, "P", r#"{ "t": "p", "n": 1, "k": null }"#, r#"x["n"] = 7"#),
+        (p, "U[]", r#"[{ "t": "q" }]"#, r#"x.push({ "t": "q" })"#),
+        ("type E = { \"n\": Int32, \"next\": E | Null }", "E[]", "[]", r#"x.push({ "n": 7, "next": null })"#),
+        ("type N = [N[], Int32]", "N[]", "[[[], 1]]", "x.push([[], 7])"),
+        ("type E = { \"n\": Int32, \"c\": E[] }", "[E, Int32]", r#"[{ "n": 1, "c": [] }, 2]"#, "x[1] = 7"),
+        ("type E = { \"n\": Int32, \"c\": { String: E } }", "{ String: E }", "{}", r#"x["b"] = { "n": 7, "c": {} }"#),
+    ];
+    for (decls, ty, value, write) in cases {
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+{decls}
+type T = {ty}
+val s: {ty} = {value}
+val f = (v: AnyVal): Null =>
+  if v is T then
+    val x: {ty} = v
+    {write}
+  return null
+print("${{s}}")
+f(s)
+print("${{s}}")
+"#
+        ));
+        assert_ne!(out[0], out[1], "{ty}: {out:?}");
+    }
+}
