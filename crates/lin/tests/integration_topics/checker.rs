@@ -4902,6 +4902,8 @@ fn test_an_annotated_callback_fixes_the_type_parameter_over_the_expected_union()
             ("T | Null | Error", "count(0).take(3).reduce(seed, (acc: T, s): T => acc)"),
             ("T | Error", "xs.reduce(seed, (acc: T, s): T => acc)"),
             ("T | Null", "xs.reduce(seed, (acc: T, s): T => acc)"),
+            ("T | Int32", "xs.reduce(seed, (acc: T, s): T => acc)"),
+            ("T | { \"type\": \"skip\" }", "xs.reduce(seed, (acc: T, s): T => acc)"),
             ("T | Error", "range(0, 3).reduce(seed, (acc: T, s): T => acc)"),
             ("T | Null", "keep(seed, (a: T): T => a)"),
             ("T | Error", "seed.keep((a: T): T => a)"),
