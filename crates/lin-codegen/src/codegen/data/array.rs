@@ -753,7 +753,7 @@ impl<'ctx> Codegen<'ctx> {
         let is_fd = self.builder.int_compare(IntPredicate::EQ, etag, i8_ty.const_int(0xFD, false), "sarrpo_isfd");
         let mut is_packed = self.builder.or(is_fe, is_fd, "sarrpo_ispk");
         // An `AnyVal` may hold packed records of another layout: those are projected like any other.
-        if strict && src_ty.is_any_val() {
+        if strict && self.coercing_checked_anyval && src_ty.is_any_val() {
             let desc = self.sealed_named_descriptor(Self::sealed_array_elem(arr_ty).expect("checked above"));
             let same = self.get_or_declare_fn("lin_sealed_array_has_layout", i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
             let same = self.builder.call(same, &[src_raw.into(), desc.into()], "sarrpo_same")
