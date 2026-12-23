@@ -8718,3 +8718,190 @@ fn test_a_list_held_as_anyval_is_accepted_as_strings_only_when_it_holds_strings(
         assert!(err.contains("an AnyVal value used as"), "{ty}: {err}");
     }
 }
+
+/// A `filter` of a record list keeps the list's own records, however the list is stored.
+#[test]
+fn test_record_filter_keeps_the_lists_own_records() {
+    let json_path = scratch("record_filter_identity.json");
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { writeFile, readJson } from "std/fs"
+import { filter, for } from "std/iter"
+import { push, length } from "std/array"
+type R = { "a": Int32 }
+type S = { "k": "s", "a": Int32 }
+type T = { "k": "t", "b": Int32 }
+type U = S | T
+val check = (xs: R[], min: Int32): Null =>
+  val kept = xs.filter(x => x["a"] > min)
+  kept[0]["a"] = kept[0]["a"] + 100
+  print(toString(xs))
+  print(toString(kept))
+  val all = xs.filter(x =>
+    x["a"] = x["a"] + 1
+    return x["a"] > 0
+  )
+  all[1]["a"] = all[1]["a"] + 1000
+  print(toString(xs))
+  print(toString(all))
+val union = (xs: U[], min: Int32): Null =>
+  val kept = xs.filter(u => match u["k"]
+    is "s" => u["a"] > min
+    else => true
+  )
+  print(toString(kept))
+writeFile("JSONPATH", "{\"r\": [[{\"a\": 1, \"b\": 5}, {\"a\": 4}, {\"a\": 2}]]}")
+val doc: AnyVal = readJson("JSONPATH")
+val rows: AnyVal = doc["r"]
+val recordRow = (v: AnyVal): R[] =>
+  val kept: R[][] = []
+  val view: AnyVal = kept
+  push(view, v[0])
+  return kept[0]
+check(recordRow(rows), 1)
+check([{ "a": 1 }, { "a": 4 }, { "a": 2 }], 1)
+var built: R[] = []
+push(built, { "a": 1 })
+push(built, { "a": 4 })
+push(built, { "a": 2 })
+check(built, 1)
+union([{ "k": "s", "a": 1 }, { "k": "t", "b": 2 }, { "k": "s", "a": 9 }], 3)
+"#
+    .replace("JSONPATH", &json_path.display().to_string());
+    let lists = [
+        r#"[{"a": 1}, {"a": 104}, {"a": 2}]"#,
+        r#"[{"a": 104}, {"a": 2}]"#,
+        r#"[{"a": 2}, {"a": 1105}, {"a": 3}]"#,
+        r#"[{"a": 2}, {"a": 1105}, {"a": 3}]"#,
+    ];
+    let mut want = lists.repeat(3);
+    want.push(r#"[{"k": "t", "b": 2}, {"k": "s", "a": 9}]"#);
+    assert_eq!(run_rc_strict(&src), want);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_record_filter_splices_a_literal_predicate() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter, range, map } from "std/iter"
+import { length } from "std/array"
+type R = { "a": Int32 }
+val keptCount = (xs: R[], min: Int32): Int32 => length(xs.filter(x => x["a"] > min))
+val rows: R[] = range(0, 10).map(i => { "a": i })
+print(toString(keptCount(rows, 2) + keptCount(rows, 5)))
+"#,
+    );
+    let body: Vec<&str> = ir
+        .lines()
+        .skip_while(|l| !(l.starts_with("define") && l.contains("@keptCount(")))
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(!body.is_empty(), "keptCount was not found:\n{ir}");
+    assert!(!body.iter().any(|l| l.contains("@\"filter$")), "the record filter was not spliced:\n{}", body.join("\n"));
+}
+
+/// A `find` leaves the later searches of the same number list reading it directly.
+#[test]
+fn test_search_after_find_does_not_test_the_element_tag_per_element() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, some, every, find } from "std/iter"
+val both = (xs: Int32[], k: Int32): Int32 =>
+  val found = xs.find(x => x > k)
+  val a = if xs.some(x => x > 9000) then 1 else 0
+  val b = if xs.every(x => x >= 0) then 1 else 0
+  val c = match found
+    is Null => 0
+    else => found
+  return a + b * 2 + c * 4
+val nums: Int32[] = range(0, 100).map(i => i)
+print(toString(both(nums, 5)))
+"#;
+    assert_eq!(run(src), ["26"]);
+    let ir = build_ir(src);
+    let mut block = "";
+    for line in ir.lines() {
+        if let Some((label, _)) = line.split_once(':').filter(|_| !line.starts_with(' ')) {
+            block = label;
+        }
+        if block.starts_with("some_body") || block.starts_with("every_body") {
+            assert!(!line.contains("switch i8 %tup_tag"), "{block} tests the element tag:\n{ir}");
+        }
+    }
+}
+
+/// `some`, `every` and `find` over a number list test whole blocks first: the answer must not depend
+/// on where in a block the deciding element is.
+#[test]
+fn test_block_search_agrees_with_a_loop_at_every_position() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, some, every, find, for } from "std/iter"
+import { toUInt8 } from "std/number"
+val check = (xs: Int32[], k: Int32): Int32 =>
+  val any = if xs.some(x => x == k) then 1 else 0
+  val all = if xs.every(x => x != k) then 1 else 0
+  val hit = match xs.find(x => x >= k)
+    is Null => -1
+    else => 1
+  val seat = match xs.find((x, i) => i == k)
+    is Null => -2
+    else => 7
+  var wrong = 0
+  var seen = false
+  xs.for(x => if x == k then seen = true else null)
+  if (any == 1) != seen then wrong = wrong + 1 else null
+  if (all == 1) == seen then wrong = wrong + 1 else null
+  if (hit == 1) != (k < length(xs)) then wrong = wrong + 1 else null
+  if (seat == 7) != (k < length(xs)) then wrong = wrong + 1 else null
+  return wrong
+var wrong = 0
+[0, 1, 63, 64, 65, 127, 128, 129, 200].for(n =>
+  val xs: Int32[] = range(0, n).map(i => i)
+  range(0, n + 2).for(k => wrong = wrong + check(xs, k))
+)
+print(toString(wrong))
+val floats: Float64[] = range(0, 200).map(i => if i == 150 then 0.0 / 0.0 else i * 1.0)
+print(toString(floats.some(x => x != x)))
+print(toString(floats.every(x => x == x)))
+print(toString(floats.find(x => x > 148.5)))
+print(toString(floats.find(x => x != x)))
+val bytes: UInt8[] = range(0, 200).map(i => i.toUInt8())
+print(toString(bytes.some(x => x == 199)))
+print(toString(bytes.every(x => x < 199)))
+"#
+    .replace("length(xs)", "n")
+    .replace("val check = (xs: Int32[], k: Int32): Int32 =>", "val check = (xs: Int32[], k: Int32, n: Int32): Int32 =>")
+    .replace("check(xs, k)", "check(xs, k, n)");
+    assert_eq!(run(&src), ["0", "true", "false", "149.0", "NaN", "true", "false"]);
+}
+
+#[test]
+fn test_search_over_a_number_list_vectorises() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, some } from "std/iter"
+val missing = (xs: Int32[], k: Int32): Boolean => xs.some(x => x == k)
+val nums: Int32[] = range(0, 5000).map(i => i)
+print(toString(missing(nums, -1)))
+"#;
+    let path = scratch("block_search.lin");
+    let bin = scratch("block_search_bin");
+    fs::write(&path, src).unwrap();
+    let out = lin_cmd()
+        .args(["build", path.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env_remove("LIN_NO_OPT")
+        .env_remove("LIN_SANITIZE")
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&bin);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = fs::read_to_string(bin.with_extension("ll")).expect("LLVM IR .ll not emitted");
+    assert!(ir.contains("skip_header"), "no block loop:\n{ir}");
+    assert!(ir.lines().any(|l| l.contains("icmp eq <")), "the block loop was not vectorised:\n{ir}");
+}

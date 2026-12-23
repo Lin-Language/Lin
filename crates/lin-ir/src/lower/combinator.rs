@@ -1559,6 +1559,8 @@ pub(crate) fn combinator_callee_name(expr: &TypedExpr, builder: &FuncBuilder, ct
     };
     Some(match trailing {
         "map" => "map",
+        // A record filter tests its source's storage, which a fused stage would skip.
+        "filter" if args.first().is_some_and(|a| crate::monomorphize::mentions_sealed(&a.ty())) => return None,
         "filter" => "filter",
         "reduce" => "reduce",
         "for" => "for",
@@ -2909,6 +2911,14 @@ pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mu
         let zero = builder.const_temp(Const::Int(0, Type::Int64));
         let false_val = builder.const_temp(Const::Bool(false));
 
+        let start = skip_undecided_blocks(
+            source, &iterable_ty, &elem_ty, len, &lam_params, &lam_body, true, builder, ctx,
+        );
+        let skipped = match (start, source) {
+            (Some(_), LoopSource::Values(list)) => Some(list),
+            _ => None,
+        };
+        let start = start.unwrap_or(zero);
         let preheader = builder.current_block;
         let header = builder.alloc_block("some_header");
         let body_block = builder.alloc_block("some_body");
@@ -2924,7 +2934,7 @@ pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mu
 
         builder.switch_to(header);
         builder.emit(Instruction::Phi {
-            dst: i, ty: Type::Int64, incomings: vec![(zero, preheader), (i_next, latch)],
+            dst: i, ty: Type::Int64, incomings: vec![(start, preheader), (i_next, latch)],
         });
         builder.emit(Instruction::Phi {
             dst: found, ty: Type::Bool, incomings: vec![(false_val, preheader), (found_next, latch)],
@@ -2947,7 +2957,10 @@ pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mu
         builder.terminate(Terminator::CondJump { cond, then_block: body_block, else_block: exit });
 
         builder.switch_to(body_block);
-        let elem = source.elem(&iterable_ty, &elem_ty, i, builder);
+        let elem = match skipped {
+            Some(list) => read_in_bounds(list, &iterable_ty, &elem_ty, i, builder),
+            None => source.elem(&iterable_ty, &elem_ty, i, builder),
+        };
         let idx = narrow_loop_index(i, builder);
         let (pred_raw, pred_ty) =
             inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx);
@@ -3157,6 +3170,14 @@ pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
         let zero = builder.const_temp(Const::Int(0, Type::Int64));
         let true_val = builder.const_temp(Const::Bool(true));
 
+        let start = skip_undecided_blocks(
+            source, &iterable_ty, &elem_ty, len, &lam_params, &lam_body, false, builder, ctx,
+        );
+        let skipped = match (start, source) {
+            (Some(_), LoopSource::Values(list)) => Some(list),
+            _ => None,
+        };
+        let start = start.unwrap_or(zero);
         let preheader = builder.current_block;
         let header = builder.alloc_block("every_header");
         let body_block = builder.alloc_block("every_body");
@@ -3172,7 +3193,7 @@ pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
 
         builder.switch_to(header);
         builder.emit(Instruction::Phi {
-            dst: i, ty: Type::Int64, incomings: vec![(zero, preheader), (i_next, latch)],
+            dst: i, ty: Type::Int64, incomings: vec![(start, preheader), (i_next, latch)],
         });
         builder.emit(Instruction::Phi {
             dst: all_match, ty: Type::Bool, incomings: vec![(true_val, preheader), (all_match_next, latch)],
@@ -3191,7 +3212,10 @@ pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
         builder.terminate(Terminator::CondJump { cond, then_block: body_block, else_block: exit });
 
         builder.switch_to(body_block);
-        let elem = source.elem(&iterable_ty, &elem_ty, i, builder);
+        let elem = match skipped {
+            Some(list) => read_in_bounds(list, &iterable_ty, &elem_ty, i, builder),
+            None => source.elem(&iterable_ty, &elem_ty, i, builder),
+        };
         let idx = narrow_loop_index(i, builder);
         let (pred_raw, pred_ty) =
             inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx);
@@ -3388,6 +3412,14 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         let null_val = builder.const_temp(Const::Null);
         let null_val = find_carry_null(null_val, &carry, builder);
 
+        let start = skip_undecided_blocks(
+            source, &iterable_ty, &elem_ty, len, &lam_params, &lam_body, true, builder, ctx,
+        );
+        let skipped = match (start, source) {
+            (Some(_), LoopSource::Values(list)) => Some(list),
+            _ => None,
+        };
+        let start = start.unwrap_or(zero);
         let preheader = builder.current_block;
         let header = builder.alloc_block("find_header");
         let body_block = builder.alloc_block("find_body");
@@ -3408,7 +3440,7 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
 
         builder.switch_to(header);
         builder.emit(Instruction::Phi {
-            dst: i, ty: Type::Int64, incomings: vec![(zero, preheader), (i_next, latch)],
+            dst: i, ty: Type::Int64, incomings: vec![(start, preheader), (i_next, latch)],
         });
         builder.emit(Instruction::Phi {
             dst: result, ty: carry.clone(), incomings: vec![(null_val, preheader), (result_next, latch)],
@@ -3434,7 +3466,10 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         builder.terminate(Terminator::CondJump { cond, then_block: body_block, else_block: exit });
 
         builder.switch_to(body_block);
-        let elem = source.elem(&iterable_ty, &elem_ty, i, builder);
+        let elem = match skipped {
+            Some(list) => read_in_bounds(list, &iterable_ty, &elem_ty, i, builder),
+            None => source.elem(&iterable_ty, &elem_ty, i, builder),
+        };
         let idx = narrow_loop_index(i, builder);
         let (pred_raw, pred_ty) =
             inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx);
