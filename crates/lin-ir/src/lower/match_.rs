@@ -1344,8 +1344,8 @@ pub(crate) fn lower_match_pattern(
                 return test;
             }
             let dst = builder.alloc_temp(Type::Bool);
-            // A list test that only became one by specialising a generic `is T`.
-            if names_a_list(&check_ty) && !list_test_decided_by_tag(scrut_ty, &check_ty) {
+            // A list or map test that only became one by specialising a generic `is T`.
+            if names_a_checked_map(&check_ty) || (names_a_list(&check_ty) && !list_test_decided_by_tag(scrut_ty, &check_ty)) {
                 let deferred = builder.compound_pattern > 0;
                 let val = boxed_for_walk(scrut, builder);
                 builder.emit(Instruction::MatchesSchema { dst, val, target: check_ty, named_defs: vec![], deferred });
@@ -1382,6 +1382,11 @@ pub(crate) fn names_a_list(ty: &Type) -> bool {
         Type::FixedArray(_) => true,
         _ => false,
     })
+}
+
+/// An `is` target that is a map (or a union holding one) with a value type to check.
+pub(crate) fn names_a_checked_map(ty: &Type) -> bool {
+    union_members(ty).iter().any(|m| matches!(m, Type::Map { value, .. } if !matches!(**value, Type::TypeVar(_))))
 }
 
 /// Whether `is <target>` over a list type needs no look at the elements: every list the scrutinee's
