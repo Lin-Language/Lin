@@ -1949,27 +1949,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             _ => None,
                         };
                         let t = coerce_tuple_field_to_flat(t, &vty, target, builder);
-                        if is_sealed_scalar_repr(&vty) {
-                            // A typed MAP value slot is a dynamic `TaggedVal`: box the record by pointer
-                            // (`TAG_RECORD`, a fresh +1) so the map holds the SAME record (#291). Any other
-                            // boxed object keeps the materialized-map form (an anonymous record field is
-                            // read back as an unsealed object, which needs a `LinMap`).
-                            let to = if matches!(ty, Type::Map { value, .. } if matches!((crate::repr::sealed_fields(value), crate::repr::sealed_fields(&vty)), (Some(a), Some(b)) if Type::same_layout(a, b))) {
-                                Type::TypeVar(u32::MAX)
-                            } else {
-                                Type::object(match &vty {
-                                    Type::Object { fields, .. } => fields.clone(),
-                                    _ => unreachable!(),
-                                })
-                            };
-                            let dst = builder.alloc_temp(to.clone());
-                            builder.emit(Instruction::Coerce {
-                                dst, src: t, from_ty: vty.clone(), to_ty: to.clone(),
-                            });
-                            lowered_fields_opt[fi] = Some((k.clone(), dst));
-                        } else {
-                            lowered_fields_opt[fi] = Some((k.clone(), t));
-                        }
+                        let slot = match ty {
+                            Type::Map { value, .. } => Some(value.as_ref()),
+                            _ => target,
+                        };
+                        lowered_fields_opt[fi] = Some((k.clone(), record_into_boxed_slot(t, &vty, slot_takes_record(slot, &vty), builder)));
                     }
                     // A spread source that is a SEALED scalar record is a packed struct, NOT a LinObject;
                     // the MakeObject spread codegen (`lin_object_extend`/spread) walks it as a LinObject
@@ -2031,23 +2015,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         };
                         let val_expr = entered.as_ref().unwrap_or(val_expr);
                         let vt = lower_expr(val_expr, builder, ctx);
-                        // Like a static field value: a SEALED scalar record value is a packed
-                        // struct, not a LinMap — materialize it (sealed→AnyVal Coerce) before it is
-                        // stored in the map slot, or the slot holds raw packed bytes.
-                        let vty = val_expr.ty();
-                        let vt = if is_sealed_scalar_repr(&vty) {
-                            let to = Type::object(match &vty {
-                                Type::Object { fields, .. } => fields.clone(),
-                                _ => unreachable!(),
-                            });
-                            let dst = builder.alloc_temp(to.clone());
-                            builder.emit(Instruction::Coerce {
-                                dst, src: vt, from_ty: vty.clone(), to_ty: to.clone(),
-                            });
-                            dst
-                        } else {
-                            vt
+                        let slot = match ty {
+                            Type::Map { value, .. } => Some(value.as_ref()),
+                            _ => None,
                         };
+                        let vty = val_expr.ty();
+                        let vt = record_into_boxed_slot(vt, &vty, slot_takes_record(slot, &vty), builder);
                         lowered_computed_opt[ci] = Some((kt, vt));
                     }
                 }
@@ -2183,7 +2156,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // directly into the array — NO additional retain is needed (it's a Move).
                     // This replaces the element before the container insert, which the original `t`
                     // does not take part in (it's not going into the array).
-                    let (t, ety, d3b_projected) = if anon_object_slot_repr_differs(&ety, &elem_ty) {
+                    let tuple_sum = matches!(ty, Type::FixedArray(_)) && is_union_ty(&elem_ty) && Type::sum_type_or_null(&ety);
+                    let (t, ety, d3b_projected) = if !tuple_sum && anon_object_slot_repr_differs(&ety, &elem_ty) {
                         let proj = builder.alloc_temp(elem_ty.clone());
                         builder.emit(Instruction::Coerce {
                             dst: proj,
@@ -2248,7 +2222,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         // retaining its inner (a MOVE), so a union element is CONSUMED here too —
                         // pass `op_consumes_union = true` so a fresh union element is unregistered.
                     }
-                    let boxed = coerce_to_slot_type(t, &ety, &elem_ty, builder);
+                    let boxed = if tuple_sum {
+                        super::coerce::box_sum_for_slot(t, builder)
+                    } else {
+                        coerce_to_slot_type(t, &ety, &elem_ty, builder)
+                    };
                     // A CONCRETE element boxed into a UNION/AnyVal element slot just produced a FRESH
                     // `TaggedVal*` shell (`box_value`, incl. the sealed→union materialize), distinct
                     // from `t`. The push raw-copies its 16 bytes into the array slot, orphaning the
@@ -3322,7 +3300,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         && Type::same_sum_tags(inner, &val_ty));
             let (val_temp, val_ty) = if sum_slot_store && !keep_packed_sum_store {
                 let dyn_ty = Type::TypeVar(u32::MAX);
-                let boxed = coerce_to_slot_type(val_temp, &val_ty, &dyn_ty, builder);
+                let boxed = if matches!(obj_ty, Type::FixedArray(_)) && Type::sum_type_or_null(&val_ty) {
+                    super::coerce::box_sum_for_slot(val_temp, builder)
+                } else {
+                    coerce_to_slot_type(val_temp, &val_ty, &dyn_ty, builder)
+                };
                 (boxed, dyn_ty)
             } else {
                 (val_temp, val_ty)
@@ -3745,11 +3727,35 @@ fn slot_type<'a>(container: &'a Type, key: &TypedExpr) -> Option<&'a Type> {
 /// other boundary: stored as it is, it would be copied into a map.
 fn entering_slot(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
     let from = value.ty();
-    let shares = slot.union_keeps_record_packed(&from) || (slot.is_any_val() && Type::sealed_fields(&from).is_some());
+    let shares = slot.union_keeps_record_packed(&from)
+        || (slot.is_any_val() && Type::sealed_fields(&from).is_some())
+        || (Type::sum_type_or_null(slot) && matches!(from, Type::Object { .. }));
     shares.then(|| TypedExpr::Coerce {
         expr: Box::new(value.clone()),
         from,
         to: slot.clone(),
         span: value.span(),
     })
+}
+
+/// Whether a boxed object or map slot of type `slot` can hold a record of type `vty` itself: a slot typed as an open
+/// object, or a record of another layout, is read as a map.
+fn slot_takes_record(slot: Option<&Type>, vty: &Type) -> bool {
+    !slot.is_some_and(|s| match (crate::repr::sealed_fields(s), crate::repr::sealed_fields(vty)) {
+        (Some(a), Some(b)) => !Type::same_layout(a, b),
+        _ => matches!(s, Type::Object { .. }),
+    })
+}
+
+/// The value a boxed object or map slot stores for `t`. A sealed record is boxed by pointer (`TAG_RECORD`) when
+/// `by_pointer`, so the slot holds the same record (#291, #1204), and otherwise copied into a map.
+fn record_into_boxed_slot(t: Temp, vty: &Type, by_pointer: bool, builder: &mut FuncBuilder) -> Temp {
+    if !is_sealed_scalar_repr(vty) {
+        return t;
+    }
+    let Type::Object { fields, .. } = vty else { unreachable!() };
+    let to = if by_pointer { Type::TypeVar(u32::MAX) } else { Type::object(fields.clone()) };
+    let dst = builder.alloc_temp(to.clone());
+    builder.emit(Instruction::Coerce { dst, src: t, from_ty: vty.clone(), to_ty: to });
+    dst
 }

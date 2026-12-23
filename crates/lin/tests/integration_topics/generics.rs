@@ -905,12 +905,10 @@ print(getOr(s, "z", "fallback"))
     assert_eq!(output, vec!["7", "99", "hi", "fallback"]);
 }
 
-/// #372 / ADR-025: a record stored into an anonymous generic record (`{ "v": T }` with `T` a record) is a
-/// COPY, and reading it back through the wrapper is a copy again, so writes never cross the wrapper. A
-/// concrete wrapper type (`{ "v": P }`) stores the same record. Documented in SPECIFICATION.md §5.9.1;
-/// this pins the behaviour so a change to it is a deliberate decision.
+/// #372 / #1204: a record stored into an anonymous generic record (`{ "v": T }` with `T` a record) is the same
+/// record, as in a concrete wrapper (SPECIFICATION.md §5.9.1).
 #[test]
-fn test_record_stored_in_an_anonymous_generic_record_is_a_copy() {
+fn test_record_stored_in_an_anonymous_generic_record_is_shared() {
     let output = run(r#"import { print } from "std/io"
 
 type P = { "x": Int32, "name": String }
@@ -935,9 +933,9 @@ g()
     assert_eq!(
         output,
         vec![
-            "read-back write: a=1 w=1 b=99",
-            "original write: a=7 w=1",
-            "write through wrapper: a=7 w=1",
+            "read-back write: a=99 w=99 b=99",
+            "original write: a=7 w=7",
+            "write through wrapper: a=5 w=5",
             "concrete wrapper: a=42 c=42",
         ]
     );

@@ -302,6 +302,16 @@ pub unsafe extern "C-unwind" fn lin_sumnode_set_field(node: *mut u8, key: *const
     }
 }
 
+/// A box owning a new reference to `node`, for a map slot; null for a null node.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_box_retained(node: *mut u8) -> *mut u8 {
+    if node.is_null() {
+        return std::ptr::null_mut();
+    }
+    crate::memory::lin_rc_retain(node as *mut u32);
+    crate::tagged::lin_box_sumnode(node)
+}
+
 /// The allocation of a node whose size word is `size`.
 #[inline]
 unsafe fn node_layout(size: usize) -> Layout {
