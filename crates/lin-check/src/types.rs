@@ -919,23 +919,16 @@ impl Type {
 
     /// KEEP-PACKED-INTO-UNION gate: `true` iff a SEALED record of type `from` stored into a slot of this
     /// union is boxed BY POINTER (`lin_box_record`, TAG_RECORD), shared, instead of being copied into a
-    /// map. Some record member's fields must all be in the record at the same type (extra fields are
-    /// kept), no record member the record could be narrowed to may type a field differently (a write
-    /// through it could store a value the record's own field cannot hold), and no other member may ever
-    /// see it as a map of its own (see [`Self::never_detaches`]).
+    /// map: the union has a record member and no member may ever see the record as a map of its own (see
+    /// [`Self::never_detaches`]). How a record member types a field does not matter: a write through it
+    /// that the record's own field cannot hold faults.
     /// Shared by codegen (the boxing decision) and the escape analysis (a record boxed by pointer
     /// escapes with the box), so the two can never disagree.
     pub fn union_keeps_record_packed(&self, from: &Type) -> bool {
         let Type::Union(variants) = self else { return false };
         let Some(fields) = Type::sealed_fields(from) else { return false };
         !Type::sum_type_eligible(self)
-            && variants.iter().filter_map(Type::sealed_fields).any(|m| {
-                m.iter().all(|(k, t)| fields.get(k).is_some_and(|have| t.layout_eq(have)))
-            })
-            && variants.iter().filter_map(Type::sealed_fields).all(|m| {
-                !Type::record_has_every_field(fields, m)
-                    || m.iter().all(|(k, t)| fields.get(k).is_none_or(|have| t.layout_eq(have)))
-            })
+            && variants.iter().any(|v| Type::sealed_fields(v).is_some())
             && variants.iter().all(|v| v.never_detaches(fields))
     }
 
