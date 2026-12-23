@@ -54,6 +54,9 @@ pub enum Intrinsic {
     Length,
     Push,
     Concat,
+    /// The return of a record the function may hold on its own stack: a heap copy of a stack record,
+    /// otherwise the record, retained (`escape::analyze`).
+    ReturnRecord,
     /// `append(list, item)`: a new list, or `list` extended (`codegen/spread_reuse.rs`).
     ArrayAppend,
     /// `concat(a, b)` of two lists, boxed: a new list, or `a` extended.
