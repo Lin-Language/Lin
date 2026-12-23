@@ -2296,7 +2296,7 @@ impl Checker {
             }
         }
 
-        // `sortBy` key orderability (ADR-031). The runtime key comparison orders numbers, strings,
+        // `sortBy` / `searchBy` key orderability (ADR-031). The runtime key comparison orders numbers, strings,
         // booleans and arrays of those; an object (or other non-orderable) key would compare equal
         // to every other key and silently leave the input order unchanged, so reject it here. Keyed
         // on the import binding's slot, so a user function named `sortBy` is unaffected. A dynamic
@@ -2304,18 +2304,19 @@ impl Checker {
         // any call with both arguments present, including a trailing-comma full call `sortBy(a, f,)`.
         // Not checked (runtime fallback: objects compare equal): a call through an alias value
         // (`val sb = sortBy`), a namespace import, or a user generic wrapper around `sortBy`.
-        if typed_args.len() >= 2 {
-            if let TypedExpr::LocalGet { slot, .. } = &typed_func {
-                if self.sort_key_slots.contains(slot) {
-                    let key_fn_ty = crate::zonk::zonk_type(&typed_args[1].ty(), &self.solved_type_vars);
+        if let TypedExpr::LocalGet { slot, .. } = &typed_func {
+            if let Some(&key_fn) = self.sort_key_slots.get(slot) {
+                if let Some(typed_key_fn) = typed_args.get(key_fn) {
+                    let key_fn_ty = crate::zonk::zonk_type(&typed_key_fn.ty(), &self.solved_type_vars);
                     if let Type::Function { ret, .. } = &key_fn_ty {
                         if !self.is_orderable_sort_key(ret, 0) {
-                            let arg_span = args.get(1).map(|a| a.span()).unwrap_or(span);
+                            let arg_span = args.get(key_fn).map(|a| a.span()).unwrap_or(span);
+                            let name = if key_fn == 1 { "sortBy" } else { "searchBy" };
                             self.diagnostics.push(
                                 Diagnostic::error(
                                     arg_span,
                                     format!(
-                                        "sortBy key must be a number, string, boolean or array; got {}",
+                                        "{name} key must be a number, string, boolean or array; got {}",
                                         ret
                                     ),
                                 )

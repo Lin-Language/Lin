@@ -753,19 +753,44 @@ pub unsafe extern "C-unwind" fn lin_anyval_order(a: *const u8, b: *const u8, op:
         (Ordered::Str(x), Ordered::Str(y)) => Some(crate::string::lin_string_cmp(x, y).cmp(&0)),
         _ => anyval_order_fault(at, bt, op),
     };
-    order.is_some_and(|o| match op {
-        0 => o == O::Less,
-        1 => o != O::Greater,
-        2 => o == O::Greater,
-        _ => o != O::Less,
-    }) as u8
+    order.is_some_and(|o| satisfies(o, op)) as u8
+}
+
+fn satisfies(order: std::cmp::Ordering, op: u8) -> bool {
+    use std::cmp::Ordering as O;
+    match op {
+        0 => order == O::Less,
+        1 => order != O::Greater,
+        2 => order == O::Greater,
+        _ => order != O::Less,
+    }
+}
+
+/// `lin_tagged_cmp` as `a < b`, `a <= b`, `a > b` or `a >= b` (`op` 0 to 3), for unions with a float
+/// member: a NaN is unordered against any number. Only READS its operands.
+#[no_mangle]
+pub unsafe extern "C" fn lin_union_float_order(a: *const u8, b: *const u8, op: u8) -> u8 {
+    let (at, av) = ordered_operand(a as *const TaggedVal);
+    let (bt, bv) = ordered_operand(b as *const TaggedVal);
+    let nan = |v: &Ordered| matches!(v, Ordered::Float(x) if x.is_nan());
+    if (nan(&av) && bt != TAG_NULL) || (nan(&bv) && at != TAG_NULL) {
+        return 0;
+    }
+    satisfies(lin_tagged_cmp(a, b).cmp(&0), op) as u8
 }
 
 #[cold]
 fn anyval_order_fault(a: u8, b: u8, op: u8) -> ! {
-    let op = ["<", "<=", ">", ">="][(op & 3) as usize];
+    let (op, named) = [("<", "lt"), ("<=", "lte"), (">", "gt"), (">=", "gte")][(op & 3) as usize];
+    let library = [(TAG_BIGNUM, "BigInt", "std/bignum"), (TAG_DECIMAL, "Decimal", "std/decimal")]
+        .into_iter()
+        .find(|(tag, ..)| *tag == a || *tag == b);
+    let advice = match library {
+        Some((_, ty, module)) => format!("the operators do not order a {ty}; compare two with `{named}` from {module}"),
+        None => "only two numbers or two strings have an order (check an AnyVal value with `match v is X` first)".to_string(),
+    };
     crate::fault::runtime_fault(&format!(
-        "Runtime error: cannot order {} against {} with `{op}`: only two numbers or two strings have an order (check an AnyVal value with `match v is X` first)",
+        "Runtime error: cannot order {} against {} with `{op}`: {advice}",
         anyval_kind_name(a),
         anyval_kind_name(b),
     ))

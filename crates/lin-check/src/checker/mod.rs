@@ -219,10 +219,11 @@ pub struct Checker {
     /// record / `AnyVal` object into a generic `{ K: V }` param (ADR-026) — a shadowing local of
     /// the same name has a different slot.
     pub(crate) object_map_reader_slots: std::collections::HashSet<usize>,
-    /// Env slots of the import bindings of std/array's `sortBy`. A call through one of these
-    /// slots has its key function's return type checked for orderability (ADR-031): an object
-    /// key would silently compare equal at runtime, so it is a compile-time error.
-    pub(crate) sort_key_slots: std::collections::HashSet<usize>,
+    /// Env slots of the import bindings of std/array's `sortBy` and `searchBy`, each with the
+    /// position of its key function. A call through one of these slots has the key function's return
+    /// type checked for orderability (ADR-031): an object key would silently compare equal at
+    /// runtime, so it is a compile-time error.
+    pub(crate) sort_key_slots: std::collections::HashMap<usize, usize>,
     /// Import binding slots of std/array's `push` (`dynamic_container_record_item_bind`).
     pub(crate) std_push_slots: std::collections::HashSet<usize>,
     /// Collected `replace` overrides (ADR-036), threaded into `TypedModule::replacements`.
@@ -528,7 +529,7 @@ impl Checker {
             source_dir: None,
             std_async_slots: std::collections::HashMap::new(),
             object_map_reader_slots: std::collections::HashSet::new(),
-            sort_key_slots: std::collections::HashSet::new(),
+            sort_key_slots: std::collections::HashMap::new(),
             std_push_slots: std::collections::HashSet::new(),
             replacements: Vec::new(),
             own_sum_aliases: Vec::new(),

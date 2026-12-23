@@ -3367,3 +3367,61 @@ print([m["z"] < 0, m["a"] < m["z"], m["a"] > 0])
 "#);
     assert_eq!(output, vec!["[true, false, true]"]);
 }
+
+#[test]
+fn test_ordering_a_union_holding_nan_is_false() {
+    let output = run(r#"import { print } from "std/io"
+val nan = 0.0 / 0.0
+val all = (a: Float64 | Null, b: Float64 | Null) => [a < b, a <= b, a > b, a >= b]
+print(all(nan, 1.0))
+print(all(1.0, nan))
+print(all(nan, nan))
+print(all(null, nan))
+print(all(1.0, 1.0))
+val small: { String: Float32 } = { "n": 0.0f32 / 0.0f32 }
+val whole: { String: Int32 } = { "a": 1 }
+print([small["n"] <= 1.0, small["n"] >= 1.0, nan <= whole["a"], whole["a"] >= nan])
+val number = (a: Number | Null) => a <= 1
+print([number(nan), number(1), number(null)])
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "[false, false, false, false]",
+            "[false, false, false, false]",
+            "[false, false, false, false]",
+            "[true, true, false, false]",
+            "[false, true, false, true]",
+            "[false, false, false, false]",
+            "[false, true, true]",
+        ]
+    );
+}
+
+#[test]
+fn test_ordering_a_bigint_or_decimal_held_as_anyval_names_the_comparison_function() {
+    for (module, make, ty) in [("bignum", "bigInt(1)", "BigInt"), ("decimal", "fromInt(1)", "Decimal")] {
+        let ctor = make.split('(').next().unwrap();
+        for (op, named) in [("<", "lt"), ("<=", "lte"), (">", "gt"), (">=", "gte")] {
+            for other in ["xs[0]", "1"] {
+                let err = run_expect_err(&format!(
+                    "import {{ {ctor} }} from \"std/{module}\"\nval held = [{make}]\nval xs: AnyVal = held\nval x = xs[0] {op} {other}\n"
+                ));
+                assert!(
+                    err.contains(&format!("cannot order a {ty} against"))
+                        && err.contains(&format!("compare two with `{named}` from std/{module}")),
+                    "{ty} {op} {other}: {err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_search_by_rejects_an_object_key() {
+    let (ok, err) = check_source(
+        "import { searchBy } from \"std/array\"\nval rows = [{ \"k\": { \"n\": 1 } }]\nval x = searchBy(rows, { \"n\": 1 }, r => r[\"k\"])\n",
+    );
+    assert!(!ok, "{err}");
+    assert!(err.contains("searchBy key must be a number, string, boolean or array"), "{err}");
+}

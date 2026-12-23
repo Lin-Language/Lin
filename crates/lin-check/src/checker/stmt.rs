@@ -542,8 +542,8 @@ impl Checker {
                             if reads_object {
                                 self.object_map_reader_slots.insert(slot);
                             }
-                            if is_sort_key_checked(path, &binding.name) {
-                                self.sort_key_slots.insert(slot);
+                            if let Some(arg) = sort_key_fn_arg(path, &binding.name) {
+                                self.sort_key_slots.insert(slot, arg);
                             }
                             if path == "std/array" && binding.name == "push" {
                                 self.std_push_slots.insert(slot);
@@ -607,8 +607,8 @@ impl Checker {
                     if is_object_map_reader(path, &binding.name) {
                         self.object_map_reader_slots.insert(slot);
                     }
-                    if is_sort_key_checked(path, &binding.name) {
-                        self.sort_key_slots.insert(slot);
+                    if let Some(arg) = sort_key_fn_arg(path, &binding.name) {
+                        self.sort_key_slots.insert(slot, arg);
                     }
                     if path == "std/array" && binding.name == "push" {
                         self.std_push_slots.insert(slot);
@@ -919,9 +919,14 @@ impl Checker {
     }
 }
 
-/// std/array's keyed sort, whose key function's return type must be orderable (ADR-031).
-fn is_sort_key_checked(path: &str, export: &str) -> bool {
-    path == "std/array" && export == "sortBy"
+/// The position of the key function of std/array's keyed sort and search, whose return type must be
+/// orderable (ADR-031).
+fn sort_key_fn_arg(path: &str, export: &str) -> Option<usize> {
+    match (path, export) {
+        ("std/array", "sortBy") => Some(1),
+        ("std/array", "searchBy") => Some(2),
+        _ => None,
+    }
 }
 
 /// std/object's read-only introspection wrappers, which alone accept a record / `AnyVal` object

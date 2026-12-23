@@ -32,9 +32,16 @@ impl<'ctx> Codegen<'ctx> {
             || matches!(ty, Type::Union(members) if members.iter().any(|m| matches!(m, Type::TypeVar(_))))
     }
 
-    /// An ordering with an `AnyVal` operand, which faults when the two runtime kinds have no order.
-    fn emit_anyval_order(
+    /// A float, or a union with a float member.
+    fn may_hold_float(ty: &Type) -> bool {
+        ty.is_float() || matches!(ty, Type::Union(members) if members.iter().any(Type::is_float))
+    }
+
+    /// An ordering decided by a runtime function, for operands a three-way comparison cannot answer:
+    /// an `AnyVal`, whose kinds may have no order, and a float, whose NaN is unordered.
+    fn emit_runtime_order(
         &mut self,
+        order_fn: &str,
         lv: BasicValueEnum<'ctx>,
         rv: BasicValueEnum<'ctx>,
         op: &BinOp,
@@ -42,14 +49,14 @@ impl<'ctx> Codegen<'ctx> {
         let i8_ty = self.context.i8_type();
         let ptr_t = self.context.ptr_type(AddressSpace::default());
         let order_fn = self.get_or_declare_fn(
-            "lin_anyval_order",
+            order_fn,
             i8_ty.fn_type(&[ptr_t.into(), ptr_t.into(), i8_ty.into()], false));
         let code = match op {
             BinOp::Lt => 0, BinOp::LtEq => 1, BinOp::Gt => 2, _ => 3,
         };
-        let ordered = self.builder.call(order_fn, &[lv.into(), rv.into(), i8_ty.const_int(code, false).into()], "ir_aord")
+        let ordered = self.builder.call(order_fn, &[lv.into(), rv.into(), i8_ty.const_int(code, false).into()], "ir_order")
             .try_as_basic_value().unwrap_basic().into_int_value();
-        self.builder.int_truncate(ordered, self.context.bool_type(), "ir_aord_b").into()
+        self.builder.int_truncate(ordered, self.context.bool_type(), "ir_order_b").into()
     }
 
     pub(crate) fn compile_add(
@@ -871,8 +878,15 @@ impl<'ctx> Codegen<'ctx> {
                         self.builder.not(eq, "ir_tne").into()
                     } else { eq.into() };
                 }
-                _ if Self::is_dynamic(lty) || Self::is_dynamic(rty) => {
-                    let ordered = self.emit_anyval_order(lv_tagged, rv_tagged, op);
+                _ if Self::is_dynamic(lty) || Self::is_dynamic(rty)
+                    || Self::may_hold_float(lty) || Self::may_hold_float(rty) =>
+                {
+                    let order_fn = if Self::is_dynamic(lty) || Self::is_dynamic(rty) {
+                        "lin_anyval_order"
+                    } else {
+                        "lin_union_float_order"
+                    };
+                    let ordered = self.emit_runtime_order(order_fn, lv_tagged, rv_tagged, op);
                     self.free_fresh_operand_box(lv_tagged, lty);
                     self.free_fresh_operand_box(rv_tagged, rty);
                     return ordered;
