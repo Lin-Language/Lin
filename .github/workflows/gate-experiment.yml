@@ -1,0 +1,28 @@
+name: Gate experiment
+on:
+  pull_request:
+    branches: [master]
+concurrency:
+  group: gate-experiment-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  part:
+    name: part
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: eval "$(cat gate-experiment-mode)"
+  gate-not-cancelled:
+    name: gate (not cancelled)
+    needs: [part]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-22.04
+    steps:
+      - run: test "${{ needs.part.result }}" = success
+  gate-always:
+    name: gate (always)
+    needs: [part]
+    if: ${{ always() }}
+    runs-on: ubuntu-22.04
+    steps:
+      - run: test "${{ needs.part.result }}" = success
