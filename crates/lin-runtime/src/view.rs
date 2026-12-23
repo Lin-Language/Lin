@@ -4,7 +4,7 @@
 //! record where the type says `{ String: V }`, and a number list another thread can read stays
 //! tagged where the type says it is packed. Where such a value leaves the narrowed name as a typed
 //! value, `lin_view_as` gives it the type's storage: the value itself if it already has it, else a
-//! copy. A copy of parsed data is read-only, so a write to it cannot be lost unnoticed.
+//! copy. Such a copy is read-only, so a write to it cannot be lost unnoticed.
 
 use crate::array::{
     lin_array_alloc, lin_array_get_tagged, lin_push_dyn, LinArray, SEALED_ARRAY_TAG, SEALED_PTR_ARRAY_TAG,
@@ -789,7 +789,7 @@ pub unsafe extern "C-unwind" fn lin_view_as(value: *const u8, desc: *const u8) -
 }
 
 const READ_ONLY: &str =
-    "Runtime error: cannot write to a copy of parsed data; the write would not reach the original. Decode it with fromJson instead";
+    "Runtime error: cannot write to this copy: the value was declared with a wider type, or came from parsed data, so the write would not reach the original. Decode it with fromJson instead";
 
 /// Fault a write to a list `lin_view_as` made, from generated code.
 #[no_mangle]

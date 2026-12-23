@@ -614,7 +614,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_push(arr: *mut LinArray, sp
     let len = (*arr).len;
     let cap = (*arr).cap;
     if len == cap {
-        // A copy of parsed data is made full, so that no push reaches it without passing here.
+        // A read-only copy is made full, so that no push reaches it without passing here.
         if (*arr)._pad3[2] != 0 {
             crate::view::fault_read_only();
         }
@@ -641,7 +641,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_push_owned(arr: *mut LinArr
     let len = (*arr).len;
     let cap = (*arr).cap;
     if len == cap {
-        // A copy of parsed data is made full, so that no push reaches it without passing here.
+        // A read-only copy is made full, so that no push reaches it without passing here.
         if (*arr)._pad3[2] != 0 {
             // The array owns the struct from the call, so a refused push drops it.
             crate::sealed::lin_sealed_release_self(sptr);
