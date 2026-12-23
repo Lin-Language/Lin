@@ -8237,3 +8237,55 @@ print(records)
         assert_eq!(san, out);
     }
 }
+
+const CHECKED_STORE_HEADER: &str = r#"import { print } from "std/io"
+import { push, set } from "std/array"
+import { shared, get, set as store } from "std/async"
+type R = { "n": Int32 }
+type S = { "k": "c", "r": Int32 } | { "k": "r", "w": Int32 }
+type Tree = { "kids": Tree[] }
+val pass = <T>(xs: T[], x: T): Null => push(xs, x)
+val inner = <T>(xs: T[], v: AnyVal): Null => push(xs, v)
+val innerIndex = <T>(xs: T[], v: AnyVal): Null => xs[0] = v
+val put = <T>(d: { String: T }, k: String, v: T): Null => d[k] = v
+"#;
+
+const STORES_BY_CALL: [&str; 6] = ["push(a, y)", "set(a, 0, y)", "a.push(y)", "pass(a, y)", "inner(a, y)", "innerIndex(a, y)"];
+
+// An `AnyVal` stored by a call is checked all the way down, not only for its kind.
+#[test]
+fn test_a_dynamic_value_stored_by_a_call_is_checked_element_by_element() {
+    for (ty, good, bad) in [
+        ("R[]", "[{ \"n\": 7 }]", "[{ \"n\": \"x\" }]"),
+        ("R[]", "[{ \"n\": 7 }]", "[{ \"m\": 1 }]"),
+        ("Int32[]", "[7]", "[\"x\"]"),
+        ("String[][]", "[[\"z\"]]", "[[1]]"),
+        ("[Int32, String]", "[7, \"z\"]", "[1]"),
+        ("S", "{ \"k\": \"r\", \"w\": 7 }", "{ \"k\": \"c\", \"r\": \"x\" }"),
+        ("S[]", "[{ \"k\": \"c\", \"r\": 7 }]", "[{ \"k\": \"c\", \"r\": \"x\" }]"),
+        ("Tree[]", "[{ \"kids\": [] }]", "[{ \"kids\": [{ \"kids\": 5 }] }]"),
+    ] {
+        let list = |value: &str, store: &str| {
+            format!("{CHECKED_STORE_HEADER}val y: AnyVal = {value}\nval a: ({ty})[] = [{good}]\n{store}\nprint(a)\n")
+        };
+        let map = |value: &str| {
+            format!("{CHECKED_STORE_HEADER}val y: AnyVal = {value}\nval m: {{ String: {ty} }} = {{}}\nput(m, \"k\", y)\nprint(m)\n")
+        };
+        let cell = |value: &str| {
+            format!("{CHECKED_STORE_HEADER}val y: AnyVal = {value}\nval g: {ty} = {good}\nval s = shared(g)\nstore(s, y)\nprint(get(s))\n")
+        };
+        let sources = |value: &str| {
+            let mut all: Vec<String> = STORES_BY_CALL.iter().map(|s| list(value, s)).collect();
+            all.push(map(value));
+            all.push(cell(value));
+            all
+        };
+        for src in sources(bad) {
+            let err = run_expect_err(&src);
+            assert!(err.contains("Runtime error: an AnyVal value used as") || err.contains("cannot convert"), "{src}{err}");
+        }
+        for src in sources(good) {
+            run(&src);
+        }
+    }
+}

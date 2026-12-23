@@ -235,10 +235,11 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
     if !view_errors.is_empty() {
         return Err(CompileError::TypeCheck(view_errors));
     }
-    lin_ir::container_safety::insert_checks(&mut typed_module, &checks);
+    lin_ir::container_safety::insert_checks(&mut typed_module, &imported_modules, &checks);
     for (key, checks) in import_checks {
-        if let Some(m) = imported_modules.get_mut(&key) {
-            lin_ir::container_safety::insert_checks(m, &checks);
+        if let Some(mut m) = imported_modules.remove(&key) {
+            lin_ir::container_safety::insert_checks(&mut m, &imported_modules, &checks);
+            imported_modules.insert(key, m);
         }
     }
     let mut check_warnings = check_warnings;

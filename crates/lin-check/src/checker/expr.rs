@@ -328,19 +328,11 @@ impl Checker {
     /// Whether converting an `AnyVal` to `target` needs more than a look at the value's kind: it
     /// is, or may be, a list, a tuple or a sum of records.
     pub(super) fn needs_shape_check(&self, target: &Type, depth: usize) -> bool {
-        match target {
-            Type::Array(element) => !element.is_any_val(),
-            Type::FixedArray(_) => true,
-            Type::Union(ms) => {
-                ms.iter().filter(|m| matches!(m, Type::Object { .. } | Type::Named(_))).count() > 1
-                    || ms.iter().any(|m| self.needs_shape_check(m, depth + 1))
-            }
-            Type::Named(n) if depth < 4 => match self.env.lookup_type(n) {
-                Some(decl) if decl.params.is_empty() => self.needs_shape_check(&decl.body, depth + 1),
-                _ => false,
-            },
-            _ => false,
-        }
+        crate::compat::needs_shape_check(target, &|n| self.plain_decl(n), depth)
+    }
+
+    fn plain_decl(&self, name: &str) -> Option<Type> {
+        self.env.lookup_type(name).filter(|d| d.params.is_empty()).map(|d| d.body.clone())
     }
 
     /// Deal with every `AnyVal` that `typed` passes on as an `expected`: one reached through
@@ -511,7 +503,7 @@ impl Checker {
         }
         let mut named_defs = Vec::new();
         self.collect_named_defs(target, &mut std::collections::HashSet::new(), &mut named_defs);
-        if mentions_function_value(target, &named_defs, &mut Vec::new()) {
+        if crate::compat::mentions_function_value(target, &named_defs, &mut Vec::new()) {
             return Err(Diagnostic::error(
                 span,
                 format!("an AnyVal value cannot be used as {target}: a function inside it cannot be checked"),
@@ -6240,26 +6232,14 @@ fn spread_holds_exactly_its_type(t: &Type) -> bool {
     }
 }
 
-fn mentions_function_value(t: &Type, named: &[(String, Type)], seen: &mut Vec<String>) -> bool {
-    match t {
-        Type::Function { .. } => true,
-        Type::Array(e) => mentions_function_value(e, named, seen),
-        Type::FixedArray(es) | Type::Union(es) => es.iter().any(|e| mentions_function_value(e, named, seen)),
-        Type::Object { fields, .. } => fields.values().any(|f| mentions_function_value(f, named, seen)),
-        Type::Map { value, .. } => mentions_function_value(value, named, seen),
-        Type::Named(n) if !seen.contains(n) => {
-            seen.push(n.clone());
-            named.iter().any(|(m, body)| m == n && mentions_function_value(body, named, seen))
-        }
-        _ => false,
-    }
-}
-
 /// An `AnyVal` stored as a type parameter is checked against the type the parameter is instantiated at.
 fn check_dynamic_element(value: TypedExpr, elem: &Type) -> TypedExpr {
     let from = value.ty();
     if !from.is_any_val() || elem.is_any_val() || !elem.contains_type_var() {
         return value;
     }
-    TypedExpr::Coerce { span: value.span(), expr: Box::new(value), from, to: elem.clone() }
+    let span = value.span();
+    // Lowering drops the shape check where the instantiated type only needs the value's kind.
+    let checked = TypedExpr::FromJson { check: true, target: elem.clone(), value: Box::new(value), result_type: from.clone(), named_defs: Vec::new(), span };
+    TypedExpr::Coerce { span, expr: Box::new(checked), from, to: elem.clone() }
 }
