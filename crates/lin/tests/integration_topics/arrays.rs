@@ -7559,3 +7559,113 @@ print("done")
     expected.push("done".to_string());
     assert_eq!(run(src), expected);
 }
+
+#[test]
+fn test_writes_through_a_narrowed_record_reach_the_value() {
+    // A record that already has `P`'s layout is shared, not copied, so every way of writing through
+    // the narrowed name is seen through the original.
+    let parsed_path = workspace_root().join("target/anyval_narrowed_writes.json");
+    let parsed_list_path = workspace_root().join("target/anyval_narrowed_writes_list.json");
+    // Parsed records list their fields in key order; a `P` declared in that order shares them.
+    let parsed = (
+        r#"{ "id": Int32, "rec": In, "s": String, "tags": Int32[], "w": In | Null }"#,
+        r#"{"id": 1, "rec": {"k": 1, "v": "x"}, "s": "a", "tags": [1], "w": {"k": 2, "v": "y"}}"#,
+        &[r#"["id"] = 9"#, r#"["rec"]["k"] = 8"#, r#"["s"] = "z""#, r#"["w"] = null"#][..],
+        &[r#"push(@["tags"], 7)"#][..],
+        r#"{"id": 9, "rec": {"k": 8, "v": "x"}, "s": "z", "tags": [1, 7], "w": null}"#,
+    );
+    let typed = (
+        r#"{ "id": Int32, "m": { String: Int32 }, "rec": In, "recs": In[], "s": String, "tags": Int32[], "w": In | Null }"#,
+        r#"{"id": 1, "m": {"a": 1}, "rec": {"k": 1, "v": "x"}, "recs": [{"k": 1, "v": "x"}], "s": "a", "tags": [1], "w": {"k": 2, "v": "y"}}"#,
+        &[r#"["id"] = 9"#, r#"["m"]["b"] = 2"#, r#"["rec"]["k"] = 8"#, r#"["recs"][0]["k"] = 11"#, r#"["s"] = "z""#, r#"["w"] = null"#][..],
+        &[r#"push(@["tags"], 7)"#, r#"push(@["recs"], { "k": 3, "v": "c" })"#][..],
+        r#"{"id": 9, "m": {"a": 1, "b": 2}, "rec": {"k": 8, "v": "x"}, "recs": [{"k": 11, "v": "x"}, {"k": 3, "v": "c"}], "s": "z", "tags": [1, 7], "w": null}"#,
+    );
+    for (from_json, (ty, data, sets, pushes, after)) in [(true, parsed), (false, typed)] {
+        let writes = |name: &str, indent: &str| -> String {
+            sets.iter()
+                .map(|set| format!("{indent}{name}{set}\n"))
+                .chain(pushes.iter().map(|push| format!("{indent}{}\n", push.replace('@', name))))
+                .collect()
+        };
+        let mut src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ readJson, writeFile }} from \"std/fs\"\nimport {{ push }} from \"std/array\"\n\
+             type In = {{ \"k\": Int32, \"v\": String }}\ntype P = {ty}\ntype L = P[]\n\
+             val edit = (p: P): Null =>\n{}  return null\nval editFirst = (l: L): Null =>\n  edit(l[0])\n  return null\n",
+            writes("p", "  ")
+        );
+        if from_json {
+            src += &format!(
+                "writeFile(\"{}\", {:?})\nwriteFile(\"{}\", {:?})\n",
+                parsed_path.display(),
+                data,
+                parsed_list_path.display(),
+                format!("[{data}]")
+            );
+        }
+        let mut expected = Vec::new();
+        for by_match in [true, false] {
+            for (form, list, body) in [
+                ("call", false, "edit(x)\n".to_string()),
+                ("list", true, "editFirst(x)\n".to_string()),
+                ("bind", false, format!("val p: P = x\n{}", writes("p", ""))),
+                ("push", false, format!("val acc: P[] = []\npush(acc, x)\n{}", writes("acc[0]", ""))),
+            ] {
+                let name = format!("{form}{}", if by_match { "Match" } else { "If" });
+                let narrowed = if list { "L" } else { "P" };
+                let indent = if by_match { "      " } else { "    " };
+                let body: String = body.lines().chain(["print(x)"]).map(|l| format!("{indent}{l}\n")).collect();
+                src += &format!("val {name} = (x: AnyVal): Null =>\n");
+                src += &if by_match {
+                    format!("  match x\n    is {narrowed} =>\n{body}    else => print(\"no\")\n")
+                } else {
+                    format!("  if x is {narrowed} then\n{body}  else print(\"no\")\n")
+                };
+                src += "  return null\n";
+                if from_json {
+                    let path = if list { &parsed_list_path } else { &parsed_path };
+                    src += &format!("{name}(readJson(\"{}\"))\n", path.display());
+                } else {
+                    let value = if list { format!("[{data}]") } else { data.to_string() };
+                    src += &format!("val {name}Value: {narrowed} = {value}\n{name}({name}Value)\n");
+                }
+                expected.push(if list { format!("[{after}]") } else { after.to_string() });
+            }
+        }
+        assert_eq!(run(&src), expected, "from_json: {from_json}");
+    }
+}
+
+#[test]
+fn test_storing_a_self_listing_record_through_anyval_shares_it() {
+    let output = run(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+type Node = { "id": Int32, "kids": Node[] }
+type N = { "id": Int32, "kids": N[] }
+type H = { "one": N, "all": N[] }
+val h: H = { "one": { "id": 0, "kids": [] }, "all": [] }
+val x: AnyVal = h
+val y: Node = { "id": 1, "kids": [] }
+val z: AnyVal = y
+x["one"] = z
+y["id"] = 5
+print("field ${h["one"]["id"]}")
+y["id"] = 1
+push(x["all"], z)
+y["id"] = 6
+print("push ${h["all"][0]["id"]}")
+y["id"] = 1
+x["all"][0] = z
+y["id"] = 7
+print("index ${h["all"][0]["id"]}")
+val a: N = { "id": 1, "kids": [] }
+val b: N = { "id": 2, "kids": [] }
+push(b["kids"], { "id": 3, "kids": [] })
+val av: AnyVal = a
+val kids: AnyVal = b["kids"]
+av["kids"] = kids
+push(b["kids"], { "id": 4, "kids": [] })
+print("list ${length(a["kids"])}")
+"#);
+    assert_eq!(output, vec!["field 5", "push 6", "index 7", "list 2"]);
+}

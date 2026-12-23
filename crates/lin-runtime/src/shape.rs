@@ -262,23 +262,6 @@ pub(crate) unsafe fn copy_map_shape(dst: *mut LinMap, src: *const LinMap) {
     }
 }
 
-/// Whether two shapes accept the same values.
-pub(crate) unsafe fn shape_same(a: *const Shape, b: *const Shape) -> bool {
-    if a == b {
-        return true;
-    }
-    if a.is_null() || b.is_null() {
-        return false;
-    }
-    let (a, b) = (&*a, &*b);
-    a.accepts == b.accepts
-        && a.number == b.number
-        && shape_same(a.list, b.list)
-        && shape_same(a.map, b.map)
-        && (a.record.is_null() == b.record.is_null())
-        && (a.record.is_null() || crate::sealed::named_desc_same(a.record, b.record))
-}
-
 /// Check a value about to be stored in `arr`, faulting when it does not fit; the converted value
 /// when the list needs another representation. The value is borrowed. A packed buffer of numbers is
 /// checked by its own element tag.
@@ -353,7 +336,7 @@ unsafe fn conform_list(shape: *const Shape, arr: *mut LinArray) -> Conformed {
         return Ok(Some(Owned::new(TAG_ARRAY, copy as u64)));
     }
     if is_record_list(element_shape) {
-        if is_record_array(arr) && crate::sealed::named_desc_same((*arr).elem_named_desc, element_shape.record) {
+        if is_record_array(arr) && records_fit(arr, element_shape.record)? {
             return Ok(None);
         }
         let desc = element_shape.record;
@@ -439,13 +422,76 @@ unsafe fn conform_map(shape: *const Shape, map: *mut LinMap) -> Conformed {
     Ok(Some(Owned::new(TAG_MAP, copy as u64)))
 }
 
+/// Whether `value` is a tagged list of `desc` records, held in a field of a `desc` record.
+unsafe fn lists_own_kind(desc: *const u8, field: *const Shape, value: &TaggedVal) -> bool {
+    if value.tag != TAG_ARRAY || (*(value.payload as *const LinArray)).elem_tag != 0xFF {
+        return false;
+    }
+    let element = (*field).list;
+    !element.is_null() && !(*element).record.is_null() && crate::sealed::named_desc_same((*element).record, desc)
+}
+
+/// Whether the record `source` can be used as it is where a `desc` record is expected, so it stays
+/// shared: the layout matches, and no list or map in it needs a converted copy.
+unsafe fn record_fits(source: *const u8, desc: *const u8) -> Result<bool, Misfit> {
+    use lin_common::tags::{NKIND_ARRAY, NKIND_MAP, NKIND_SEALED};
+    let own = *(source.add(16) as *const *const u8);
+    if own == desc {
+        return Ok(true);
+    }
+    if !crate::sealed::named_desc_same(own, desc) {
+        return Ok(false);
+    }
+    let mut verdict = Ok(true);
+    crate::sealed::record_walk_fields(desc, |name, _, nkind, nested| {
+        if !matches!(verdict, Ok(true)) || nested.is_null() || !matches!(nkind, NKIND_ARRAY | NKIND_MAP | NKIND_SEALED) {
+            return;
+        }
+        let field = crate::sealed::lin_record_get_field(source, crate::sealed::field_name_key(name));
+        if field.is_null() {
+            return;
+        }
+        // A record that lists its own kind keeps that list tagged, so there is nothing to convert.
+        if nkind == NKIND_ARRAY && lists_own_kind(desc, nested as *const Shape, &*(field as *const TaggedVal)) {
+            lin_tagged_release(field);
+            return;
+        }
+        match conform_field(nkind, nested, &*(field as *const TaggedVal)) {
+            Ok(None) => {}
+            Ok(Some(_)) => verdict = Ok(false),
+            Err(Misfit::Value(detail) | Misfit::Field(_, detail)) => {
+                verdict = Err(Misfit::Field(String::from_utf8_lossy(name).into_owned(), detail))
+            }
+        }
+        lin_tagged_release(field);
+    });
+    verdict
+}
+
+/// [`record_fits`] for every record of the record list `arr`.
+unsafe fn records_fit(arr: *const LinArray, desc: *const u8) -> Result<bool, Misfit> {
+    if (*arr).elem_named_desc == desc {
+        return Ok(true);
+    }
+    if !crate::sealed::named_desc_same((*arr).elem_named_desc, desc) {
+        return Ok(false);
+    }
+    for i in 0..(*arr).len as i64 {
+        let value = element(arr, i);
+        if value.0.tag == TAG_RECORD && !record_fits(value.0.payload as *const u8, desc)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// A record laid out as `desc` with the fields of `value` (a record or a map).
 unsafe fn conform_record(desc: *const u8, value: &TaggedVal) -> Conformed {
     let source = value.payload as *const u8;
     if value.payload == 0 {
         return Ok(None);
     }
-    if value.tag == TAG_RECORD && crate::sealed::named_desc_same(*(source.add(16) as *const *const u8), desc) {
+    if value.tag == TAG_RECORD && record_fits(source, desc)? {
         return Ok(None);
     }
     let map = crate::map::dynamic_to_map(value);

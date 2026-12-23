@@ -1391,11 +1391,9 @@ pub unsafe fn named_desc_same(a: *const u8, b: *const u8) -> bool {
         if ka == NKIND_TAGGED {
             return false;
         }
-        // A list or map row's nested slot is the field's shape.
+        // A list or map row's nested slot is the field's shape, which is no part of the layout: a
+        // parsed record states none.
         if ka == lin_common::tags::NKIND_ARRAY || ka == lin_common::tags::NKIND_MAP {
-            if !crate::shape::shape_same(na as *const _, nb as *const _) {
-                return false;
-            }
             continue;
         }
         // A sum-typed row's nested slot is the sum's projector FUNCTION (not a descriptor): same type
