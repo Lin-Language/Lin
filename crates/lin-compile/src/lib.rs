@@ -465,13 +465,14 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
     // combinator that calls it), so the return-alias facts are computed over all modules before any pass that uses
     // them runs (phase 2).
     let mut staged: Vec<(&String, lin_ir::LinModule)> = Vec::new();
+    let mut callbacks = lin_ir::closure_spec::Library::default();
     for path in &import_order {
         if entry_imported_back && *path == entry_key {
             continue;
         }
         let imp_module = imported_modules.get(path).unwrap();
         let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
-        staged.push((path, cg.lower_import_ir(path, imp_module, &imported_modules, replaced, &replaced_by_path)));
+        staged.push((path, cg.lower_import_ir(path, imp_module, &imported_modules, replaced, &replaced_by_path, &mut callbacks)));
     }
 
     // Compile the main module through LinIR.
@@ -524,6 +525,11 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         }
         if !errors.is_empty() {
             return Err(CompileError::TypeCheck(errors));
+        }
+        // Before every pass below, which then see the specialised functions as ordinary ones.
+        if cg.specialises_functions() {
+            let copied = lin_ir::closure_spec::run(&mut ir_module, &callbacks);
+            cg.set_copied_functions(copied);
         }
         // Representation-inference pass (repr.rs) — runs after monomorphize+lower and before every
         // ownership pass (box-shell resolution, rc_insert, rc_elide), so RC sees representation-stable
@@ -600,6 +606,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         // use-after-release imbalances to stderr. Never mutates `ir_module`.
         lin_ir::rc_insert::dump_final_if_requested(&ir_module);
         lin_ir::rc_verify::verify_if_enabled(&ir_module, &opts.source_path.to_string_lossy());
+        cg.unroll_self_recursion(&mut ir_module);
         cg.set_static_arrays(lin_ir::static_array::analyze(&ir_module));
         cg.compile_module_from_ir(&ir_module);
     }

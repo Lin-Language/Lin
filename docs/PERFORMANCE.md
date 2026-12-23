@@ -488,6 +488,30 @@ loop short and constant enough to be unrolled whole, or `--debug` and `--coverag
 
 **Rejected.** A trampoline: a heap allocation per call and more call-site machinery.
 
+#### Callback specialisation
+
+The monomorphiser lifts capture-free callbacks only. After lowering, a direct call that passes a lambda literal to a
+function parameter the callee only calls, or forwards to functions that only call it (itself included), is pointed at
+a clone of the callee: each call through the parameter is a direct call of the lambda's body and the captured values
+are parameters of the clone, so no closure is allocated and LLVM can inline the body into the callee's loop. A captured
+`var` passes its cell pointer, so the variable stays shared. A callee that stores, returns, captures, compares or hands
+the parameter to the runtime keeps a real closure, as does a call whose argument or result types differ from the
+lambda's. Imported functions that read no module global are copied into the caller's module first; their fault
+locations still name their own source. At most 8 clones of a callee and 256 per module, callees of at most 600 IR
+instructions. `lin-ir/src/closure_spec.rs`, `LIN_NO_CLOSURE_SPEC=1`; off under `--debug` and `--coverage`. A
+1,000-element helper with a capturing callback: 29 ms -> the hand-written loop's time; analytics -11%; no binary in the
+corpus grew.
+
+#### Recursion unrolling
+
+A function of at most 40 IR instructions that calls itself (and has no self tail call) has those calls pointed at a
+copy of itself, whose calls go to a further copy, which calls the original; the copies are `alwaysinline`. Two copies
+for one or two call sites, one for three. LLVM then merges identical calls that meet (`fib(n - 3)` from two branches),
+and frames cover several levels, so the deepest recursion an 8 MB stack holds grew by half or more. The calls made,
+their order and their faults are unchanged. `lin-ir/src/self_unroll.rs`, `LIN_NO_SELF_UNROLL=1`; off under `--debug`
+and `--coverage`. `fib(44)` 1275 -> 62 ms, binarytrees -17%, a two-walk tree loop -15%. The `fib` figure comes from
+merging pure calls and says little about other code: without calls to merge the gain is call overhead only.
+
 #### Inline for loops
 
 `for` over an array is an inline index loop; `range(a, b).for(f)` fuses into an `i32` counter loop
@@ -839,6 +863,11 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Service/route split of the RAPTOR timetable | Net loss | |
 | Lazy materialise-at-escape of array elements | Unsound in practice (use-after-free) | Needs records stored inline, not a borrow-across-escape pass. |
 | Thread-local string pool | Broke a use-after-free test | The pool mutex is real churn, but a per-thread pool is unsound for strings that cross threads. |
+| Lambda sets for stored closures (switch on which lambda instead of an indirect call) | `closures` ceiling 5% | Hand-written switch in `applyAll`; the composed `chain` half is a recursive set. |
+| `!invariant.load` on a closure's environment, signature and entry loads | 0% | 24.6 against 25.3 ms on an indirect-call loop: the call dominates, not the loads. |
+| Specialising library functions on constant arguments | `sliding(8)` 8% | A constant width leaves the slice and copy loop; the rest needs the window built as a literal. |
+| Unwind pads only in functions reachable from an async boundary | Upper bound 0-8%, size under 1% | Measured as `LIN_UNWIND_PADS=1` against none; a wrong reachability fact would leak silently. |
+| Fusing two walks of one tree | Not built | Needs effect and alias analysis over shared mutable trees; no multi-pass walk in the corpus. |
 | Multi-core RAPTOR queries | 3x faster but intermittently racy | Declined: breaks like-for-like comparison and needs the whole graph frozen. |
 
 ---
@@ -934,7 +963,8 @@ Sidebars (not in the table; measured 2026-12-19 on the same machine, load 1.5 to
    keep `AnyVal` for genuinely unknown shapes.
 2. **Use `{ K: V }` for dictionaries**, and integer keys where the ids are integers.
 3. **Write combinator chains with literal lambdas.** They inline and fuse into one loop; a named
-   top-level callback is specialised. A stored `Function` value goes through the boxed closure ABI.
+   top-level callback is specialised. A lambda passed to your own function costs nothing extra when that function
+   only calls it. A stored `Function` value goes through the boxed closure ABI.
 4. **Use concrete scalar arrays** (`Int32[]`, `UInt8[]`, `Float64[]`): packed and unboxed.
 5. **Keep self-recursion in tail position**: it compiles to a loop.
 6. **Prefer small immutable records for values that are passed and returned**: they are held by value.
