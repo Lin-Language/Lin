@@ -1580,7 +1580,7 @@ pub(crate) fn is_borrowed_heap_elem(ty: &Type) -> bool {
 /// Apply fused stages for a side-effecting terminal (a filter skip jumps to `skip_block`). Returns
 /// the carried (value, type) on the keep path. Source-element reclaim: a map consuming the source
 /// frees it; a filter drop frees it; a filter-only chain leaves it as the carried value for the
-/// terminal to reclaim.
+/// terminal to reclaim. `idx` is the source index; returns the index the terminal sees as well.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_fuse_stages(
     stages: &[FuseStage],
@@ -1588,11 +1588,13 @@ pub(crate) fn apply_fuse_stages(
     mut elem_ty: Type,
     _: &Type,
     idx: Temp,
+    counters: &[Option<Temp>],
     skip_block: BlockId,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
-) -> Option<(Temp, Type)> {
-    for stage in stages {
+) -> Option<(Temp, Type, Temp)> {
+    for (pos, stage) in stages.iter().enumerate() {
+        let idx = stage_index(counters, pos, idx, builder);
         match stage {
             FuseStage::Filter { params, body } => {
                 let (pred_raw, pred_ty) =
@@ -1622,7 +1624,51 @@ pub(crate) fn apply_fuse_stages(
             FuseStage::FlatMap { .. } => unreachable!("flatMap chains use the CPS fusion engine"),
         }
     }
-    Some((elem, elem_ty))
+    let idx = stage_index(counters, stages.len(), idx, builder);
+    Some((elem, elem_ty, idx))
+}
+
+/// The index the consumer at pipeline position `pos` of a linear fused loop receives: its own
+/// count of the items that reach it where it has a counter, else the source index.
+pub(crate) fn stage_index(counters: &[Option<Temp>], pos: usize, source_idx: Temp, builder: &mut FuncBuilder) -> Temp {
+    if counters.get(pos).is_some_and(|c| c.is_some()) {
+        fm_next_index(counters, pos, builder)
+    } else {
+        source_idx
+    }
+}
+
+/// Counters for a linear (map/filter only) fused chain. A consumer needs one only when it takes an
+/// index and a filter precedes it; everywhere else the source index is already its position.
+pub(crate) fn linear_alloc_counters(
+    stages: &[FuseStage],
+    terminal_takes_index: bool,
+    builder: &mut FuncBuilder,
+) -> Vec<Option<Temp>> {
+    let mut filtered = false;
+    let mut needed = Vec::with_capacity(stages.len() + 1);
+    for stage in stages {
+        let (FuseStage::Map { params, body, .. }
+        | FuseStage::Filter { params, body }
+        | FuseStage::FlatMap { params, body, .. }) = stage;
+        needed.push(filtered && takes_index(params, 1, body));
+        filtered |= matches!(stage, FuseStage::Filter { .. });
+    }
+    needed.push(filtered && terminal_takes_index);
+    needed.into_iter().map(|n| n.then(|| alloc_index_counter(builder))).collect()
+}
+
+/// Whether the callback reads the index parameter at `pos`. Its parameter count does not say:
+/// the checker pads a literal lambda to the arity of the signature it is checked against.
+fn takes_index(params: &[TypedParam], pos: usize, body: &TypedExpr) -> bool {
+    params.get(pos).is_some_and(|p| expr_uses_slot(p.slot, body))
+}
+
+fn alloc_index_counter(builder: &mut FuncBuilder) -> Temp {
+    let zero = builder.const_temp(Const::Int(0, Type::Int32));
+    let cell = builder.alloc_temp(Type::TypeVar(u32::MAX));
+    builder.emit(Instruction::MakeCell { dst: cell, init: zero, ty: Type::Int32, stack: false });
+    cell
 }
 
 /// Drive a fused chain over a base SOURCE for a side-effecting terminal (`for`): an index loop whose
@@ -1634,6 +1680,7 @@ pub(crate) fn emit_fused_loop<T>(
     iterable_ty: &Type,
     read_elem_ty: &Type,
     stages: &[FuseStage],
+    terminal_takes_index: bool,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
     mut terminal: T,
@@ -1641,12 +1688,15 @@ pub(crate) fn emit_fused_loop<T>(
     T: FnMut(Temp, Type, Temp, Temp, &Type, &mut FuncBuilder, &mut LowerCtx),
 {
     let read_elem_ty = read_elem_ty.clone();
+    let counters = linear_alloc_counters(stages, terminal_takes_index, builder);
     emit_index_loop(source, iterable_ty, &read_elem_ty, builder, ctx, |i, elem, b, c| {
         let cont = b.alloc_block("fuse_cont");
         let idx = narrow_loop_index(i, b);
         let src_elem = elem;
         let src_elem_ty = read_elem_ty.clone();
-        if let Some((val, val_ty)) = apply_fuse_stages(stages, elem, read_elem_ty.clone(), iterable_ty, idx, cont, b, c) {
+        if let Some((val, val_ty, idx)) =
+            apply_fuse_stages(stages, elem, read_elem_ty.clone(), iterable_ty, idx, &counters, cont, b, c)
+        {
             terminal(val, val_ty, idx, src_elem, &src_elem_ty, b, c);
         }
         if !b.is_current_block_terminated() {
@@ -1654,6 +1704,7 @@ pub(crate) fn emit_fused_loop<T>(
         }
         b.switch_to(cont);
     });
+    fm_free_counters(&counters, builder);
 }
 
 // ===========================================================================================
@@ -1813,14 +1864,7 @@ pub(crate) fn fm_alloc_counters(
         } else {
             terminal_param_count
         };
-        if param_count >= 2 {
-            let zero = builder.const_temp(Const::Int(0, Type::Int32));
-            let cell = builder.alloc_temp(Type::TypeVar(u32::MAX));
-            builder.emit(Instruction::MakeCell { dst: cell, init: zero, ty: Type::Int32, stack: false });
-            counters.push(Some(cell));
-        } else {
-            counters.push(None);
-        }
+        counters.push((param_count >= 2).then(|| alloc_index_counter(builder)));
     }
     counters
 }
@@ -1998,7 +2042,7 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
                     });
                 return builder.const_temp(Const::Null);
             }
-            emit_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, builder, ctx,
+            emit_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, takes_index(&lam_params, 1, &lam_body), builder, ctx,
                 |val, val_ty, idx, _, _, b, c| {
                     let _ =
                         inline_lambda_body(&lam_params, &lam_body, &[(val, val_ty.clone()), (idx, Type::Int32)], b, c);
@@ -3559,7 +3603,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
                     });
                 return out;
             }
-            emit_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, builder, ctx,
+            emit_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, takes_index(&lam_params, 1, &lam_body), builder, ctx,
                 |val, val_ty, idx, _, _, b, c| {
                     let (mapped, mapped_ty) =
                         inline_lambda_body(&lam_params, &lam_body, &[(val, val_ty.clone()), (idx, Type::Int32)], b, c);
@@ -3713,7 +3757,7 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
                         });
                     return out;
                 }
-                emit_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, builder, ctx,
+                emit_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, takes_index(&lam_params, 1, &lam_body), builder, ctx,
                     |val, val_ty, idx, _src_elem, _src_elem_ty, b, c| {
                         // The survivor `val` is a flat scalar (gated). Run the terminal predicate; on
                         // keep, push the scalar by value (no RC, no retain); on drop, discard. The
@@ -3917,6 +3961,7 @@ pub(crate) fn lower_fused_reduce(
         (None, None) => unreachable!("a non-counter source is lowered above"),
     };
     let zero = builder.const_temp(Const::Int(0, Type::Int64));
+    let counters = linear_alloc_counters(stages, takes_index(reducer_params, 2, reducer_body), builder);
 
     let preheader = builder.current_block;
     let header = builder.alloc_block("freduce_header");
@@ -3956,9 +4001,9 @@ pub(crate) fn lower_fused_reduce(
     // unchanged `acc`; a KEPT element carries the folded `acc_next`.
     let mut acc_incomings: Vec<(Temp, BlockId)> = Vec::new();
     let survivor = apply_fuse_stages_reduce(
-        stages, elem, read_elem_ty.clone(), &iterable_ty, idx, acc, latch, &mut acc_incomings, builder, ctx,
+        stages, elem, read_elem_ty.clone(), &iterable_ty, idx, &counters, acc, latch, &mut acc_incomings, builder, ctx,
     );
-    if let Some((sv, sv_ty)) = survivor {
+    if let Some((sv, sv_ty, idx)) = survivor {
         let (acc_next_raw, acc_next_ty) = inline_lambda_body(
             reducer_params, reducer_body,
             &[(acc, acc_ty.clone()), (sv, sv_ty.clone()), (idx, Type::Int32)], builder, ctx,
@@ -3987,6 +4032,7 @@ pub(crate) fn lower_fused_reduce(
     builder.patch_phi_incoming_value(header, acc, acc, acc_latch, latch);
 
     builder.switch_to(exit);
+    fm_free_counters(&counters, builder);
     acc
 }
 
@@ -3999,13 +4045,15 @@ pub(crate) fn apply_fuse_stages_reduce(
     mut elem_ty: Type,
     _: &Type,
     idx: Temp,
+    counters: &[Option<Temp>],
     acc: Temp,
     latch: BlockId,
     acc_incomings: &mut Vec<(Temp, BlockId)>,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
-) -> Option<(Temp, Type)> {
-    for stage in stages {
+) -> Option<(Temp, Type, Temp)> {
+    for (pos, stage) in stages.iter().enumerate() {
+        let idx = stage_index(counters, pos, idx, builder);
         match stage {
             FuseStage::Filter { params, body } => {
                 let (pred_raw, pred_ty) =
@@ -4036,7 +4084,8 @@ pub(crate) fn apply_fuse_stages_reduce(
             FuseStage::FlatMap { .. } => unreachable!("flatMap chains use the CPS fusion engine"),
         }
     }
-    Some((elem, elem_ty))
+    let idx = stage_index(counters, stages.len(), idx, builder);
+    Some((elem, elem_ty, idx))
 }
 
 pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
@@ -4898,7 +4947,10 @@ fn expr_uses_slot(slot: usize, expr: &TypedExpr) -> bool {
         TypedExpr::Is { expr: e, .. } | TypedExpr::Has { expr: e, .. } | TypedExpr::FromJson { value: e, .. }
         | TypedExpr::Return { value: e, .. } =>
             expr_uses_slot(slot, e),
-        TypedExpr::Function { body, .. } => expr_uses_slot(slot, body),
+        TypedExpr::Function { params, body, .. } => {
+            expr_uses_slot(slot, body)
+                || params.iter().any(|p| p.default.as_ref().is_some_and(|d| expr_uses_slot(slot, d)))
+        }
         TypedExpr::IntLit(..) | TypedExpr::FloatLit(..) | TypedExpr::StringLit(..)
         | TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) => false,
     }
