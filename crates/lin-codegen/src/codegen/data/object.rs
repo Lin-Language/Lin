@@ -2442,6 +2442,9 @@ impl<'ctx> Codegen<'ctx> {
             Type::Union(vs) => vs,
             _ => return self.null_value_for(result_ty),
         };
+        if field == disc_key {
+            return self.sumnode_discriminant_get(node, sum_ty, &disc_key, result_ty);
+        }
         // A field shared by several variants at different offsets or with different slot types has
         // no single static slot: dispatch on the node's runtime tag.
         let mut declaring: Vec<(u32, indexmap::IndexMap<String, Type>)> = Vec::new();
@@ -2580,6 +2583,57 @@ impl<'ctx> Codegen<'ctx> {
         }
         // Field not in any variant payload (e.g. the discriminant, or a statically-absent key) → Null.
         self.null_value_for(result_ty)
+    }
+
+    /// The discriminant is not stored as a field: the node's inline tag says which literal it is.
+    fn sumnode_discriminant_get(
+        &mut self,
+        node: BasicValueEnum<'ctx>,
+        sum_ty: &Type,
+        disc_key: &str,
+        result_ty: &Type,
+    ) -> BasicValueEnum<'ctx> {
+        let Type::Union(variants) = sum_ty else { return self.null_value_for(result_ty) };
+        let tags: Vec<(u64, String)> = variants
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| match v {
+                Type::Object { fields, .. } => match fields.get(disc_key) {
+                    Some(Type::StrLit(s)) => Some((i as u64, s.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let i32_ty = self.context.i32_type();
+        let tag = self.sumnode_tag_load(node);
+        let merge_bb = self.context.append_basic_block(llvm_fn, "sumnode_disc_merge");
+        let default_bb = self.context.append_basic_block(llvm_fn, "sumnode_disc_default");
+        let arms: Vec<_> = tags.iter().map(|_| self.context.append_basic_block(llvm_fn, "sumnode_disc_arm")).collect();
+        let cases: Vec<_> = tags.iter().zip(&arms).map(|((t, _), bb)| (i32_ty.const_int(*t, false), *bb)).collect();
+        self.builder.switch(tag, default_bb, &cases);
+        self.builder.position_at_end(default_bb);
+        self.builder.unreachable();
+        let mut incoming = Vec::new();
+        for ((_, disc), bb) in tags.iter().zip(&arms) {
+            self.builder.position_at_end(*bb);
+            let lit = self.compile_string_lit(disc);
+            // A union result is a borrowed view of a box, as for a payload field.
+            let val: BasicValueEnum<'ctx> = if Self::is_union_type(result_ty) {
+                self.build_tagged_val_alloca(&lit, &Type::Str).into()
+            } else {
+                self.compile_ir_coerce(lit, &Type::StrLit(disc.clone()), result_ty)
+            };
+            incoming.push((val, self.builder.get_insert_block().unwrap()));
+            self.builder.unconditional_branch(merge_bb);
+        }
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.phi(incoming[0].0.get_type(), "sumnode_disc");
+        for (v, bb) in &incoming {
+            phi.add_incoming(&[(v, *bb)]);
+        }
+        phi.as_basic_value()
     }
 
     /// The borrowed `*SumNode` in the recursive child slot `field` of a node holding the variant
