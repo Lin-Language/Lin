@@ -1,0 +1,768 @@
+use super::*;
+
+// Lists and maps extended in place (`codegen/spread_reuse.rs`): a literal, `append` or `concat` may
+// change the old value only when nothing else can see it.
+
+const HELD_ELSEWHERE_SRC: &str = r##"import { print } from "std/io"
+import { range, map, reduce, for, concat } from "std/iter"
+import { length, append, push } from "std/array"
+import { keys } from "std/object"
+import { async, await } from "std/async"
+
+type R = { "n": Int32, "s": String }
+
+val zero: Int32[] = []
+val one: Int32[] = [1]
+val empty: { String: Int32 } = {}
+var shared: Int32[] = [7]
+
+val words = ["a", "b", "a", "c", "a"]
+
+val initialReused = (n: Int32) =>
+  val init: Int32[] = [9]
+  val out = range(0, n).reduce(init, (acc, i) => [...acc, i])
+  print(init)
+  print(out)
+  val m: { String: Int32 } = { "z": 1 }
+  val o = words.reduce(m, (acc, w) => { ...acc, [w]: (acc[w] ?? 0) + 1 })
+  print(m)
+  print(o)
+  return 0
+
+val moduleConst = () =>
+  print(range(0, 3).reduce(one, (acc, i) => [...acc, i]))
+  print(range(0, 3).reduce(one, (acc, i) => acc.append(i)))
+  print(range(0, 3).reduce(one, (acc, i) => concat(acc, [i])))
+  print(words.reduce(empty, (acc, w) => { ...acc, [w]: (acc[w] ?? 0) + 1 }))
+  print(one)
+  print(empty)
+  return 0
+
+val saved = () =>
+  val history: Int32[][] = []
+  val last = range(0, 4).reduce(zero, (acc, i) =>
+    history.push(acc)
+    return [...acc, i]
+  )
+  print(history)
+  print(last)
+  val held: { "v": Int32[] }[] = []
+  range(0, 3).reduce(zero, (acc, i) =>
+    held.push({ "v": acc })
+    return acc.append(i)
+  )
+  print(held)
+  val fs: (() => Int32)[] = []
+  range(0, 3).reduce(zero, (acc, i) =>
+    fs.push(() => length(acc))
+    return concat(acc, [i])
+  )
+  print(fs.map(f => f()))
+  val maps: { String: Int32 }[] = []
+  words.reduce(empty, (acc, w) =>
+    maps.push(acc)
+    return { ...acc, [w]: 1 }
+  )
+  print(maps)
+  return 0
+
+val aliases = () =>
+  var out: Int32[] = [1]
+  val before = out
+  out = [...out, 2]
+  val mid = out
+  out = out.append(3)
+  val late = out
+  out = concat(out, [4])
+  print(before)
+  print(mid)
+  print(late)
+  print(out)
+  var m: { String: Int32 } = { "a": 1 }
+  val mb = m
+  m = { ...m, "b": 2 }
+  print(mb)
+  print(m)
+  return 0
+
+val selfSpread = () =>
+  var out: Int32[] = [1, 2]
+  out = [...out, ...out]
+  out = concat(out, out)
+  print(out)
+  var deep: AnyVal[] = [1]
+  deep = [...deep, deep]
+  deep = deep.append(deep)
+  print(deep)
+  var m: { String: AnyVal } = { "a": 1 }
+  m = { ...m, "self": m }
+  m = { ...m, ...m }
+  print(m)
+  print(range(0, 2).reduce(deep, (acc, i) => [...acc, acc]))
+  return 0
+
+val readsOld = () =>
+  var s: String[] = ["a", "b", "c", "d"]
+  range(0, 6).for(i =>
+    s = [...s, s[0], "x${i}", s[length(s) - 1]]
+  )
+  print(s)
+  var t: AnyVal[] = [{ "k": "v" }, "str", [1]]
+  range(0, 8).for(i =>
+    t = [...t, t[0], t[1], t[2]]
+  )
+  print(length(t))
+  print(t[length(t) - 3])
+  val u = range(0, 8).reduce([["q"]], (acc, i) => [...acc, acc[0]])
+  print(length(u))
+  val av: { String: AnyVal } = { "a": "hello-${1}", "b": [1, 2] }
+  val av2 = range(0, 40).reduce(av, (acc, i) => { ...acc, "a": i, ["k${i}"]: acc["a"], "b": acc["b"], "c": acc["b"] })
+  print(av2["k0"])
+  print(av2["k39"])
+  print(av2["c"])
+  val av3: { String: AnyVal } = { "a": "hello-${1}", "b": [1, 2] }
+  val sw = range(0, 40).reduce(av3, (acc, i) => { ...acc, "a": acc["b"], "b": acc["a"] })
+  print(sw)
+  return 0
+
+val order = () =>
+  val m = range(0, 5).reduce(empty, (acc, i) => { ...acc, "z": i, "a": i, ["m${i}"]: i, "z": (acc["z"] ?? 0) + 1 })
+  print(keys(m))
+  print(m)
+  return 0
+
+val records = () =>
+  val rs: R[] = []
+  val out = range(0, 5).reduce(rs, (acc, i) => [...acc, { "n": i, "s": "v${i}" }])
+  val out2 = range(5, 8).reduce(out, (acc, i) => acc.append({ "n": i, "s": "w${i}" }))
+  out2[0]["n"] = 100
+  print(rs)
+  print(out)
+  print(out2)
+  val byName = out2.reduce({}, (acc: { String: R }, r) => { ...acc, [r["s"]]: r })
+  print(byName["w6"])
+  val strs = range(0, 5).reduce([""], (acc, i) => concat(acc, ["s${i}"]))
+  print(strs)
+  return 0
+
+val tailArr = (n: Int32, out: Int32[]): Int32[] => if n == 0 then out else tailArr(n - 1, [...out, n])
+val tailApp = (n: Int32, out: String[]): String[] => if n == 0 then out else tailApp(n - 1, out.append("t${n}"))
+val tailTwo = (n: Int32, out: Int32[], keep: Int32[]): Int32 =>
+  if n == 0 then return length(out) + length(keep)
+  return tailTwo(n - 1, [...out, n], out)
+
+val fault = () =>
+  var out: Int32[] = [1, 2]
+  val held = out
+  val p = async(() => 1)
+  print(await(p))
+  val q = async(() =>
+    var inner: Int32[] = [5]
+    range(0, 10).for(i =>
+      inner = [...inner, [1, 2][i]]
+    )
+    return length(inner)
+  )
+  match await(q)
+    is Error => print("fault")
+    else => print("no fault")
+  print(held)
+  return 0
+
+val loopSelf = () =>
+  var out: Int32[] = [1, 2, 3]
+  out.for(x =>
+    out = [...out, x]
+  )
+  print(out)
+  var ap: Int32[] = [1, 2, 3]
+  ap.for(x =>
+    ap = ap.append(x)
+  )
+  print(ap)
+  print(ap.reduce(ap, (acc, x) => [...acc, x]))
+  print(ap)
+  return 0
+
+val swapInside = () =>
+  var out: Int32[] = [1]
+  val keep: Int32[][] = []
+  val f = () =>
+    keep.push(out)
+    out = [100]
+    return 5
+  out = [...out, f()]
+  print(out)
+  print(keep)
+  var m: { String: Int32 } = { "a": 1 }
+  val kept: { String: Int32 }[] = []
+  val g = () =>
+    kept.push(m)
+    m = { "z": 0 }
+    return 5
+  m = { ...m, "b": g() }
+  print(m)
+  print(kept)
+  return 0
+
+val params = (xs: Int32[], m: { String: Int32 }) =>
+  var ys = xs
+  ys = [...ys, 1]
+  var n = m
+  n = { ...n, "p": 1 }
+  val zs = range(0, 3).reduce(xs, (acc, i) => [...acc, i])
+  print(xs)
+  print(ys)
+  print(zs)
+  print(m)
+  print(n)
+  return 0
+
+val fields = () =>
+  val box = { "items": [1, 2], "tags": { "a": 1 } }
+  val items = box["items"]
+  box["items"] = [...box["items"], 3]
+  val again = box["items"]
+  box["items"] = box["items"].append(4)
+  box["items"] = [...box["items"], 5]
+  print(items)
+  print(again)
+  print(box)
+  return 0
+
+initialReused(3)
+moduleConst()
+saved()
+aliases()
+selfSpread()
+readsOld()
+order()
+records()
+print(tailArr(5, one))
+print(one)
+print(tailApp(5, []))
+print(tailTwo(5, one, one))
+fault()
+loopSelf()
+swapInside()
+val base = [1, 2]
+val bm: { String: Int32 } = { "q": 1 }
+params(base, bm)
+print(base)
+shared = [...shared, 8]
+shared = shared.append(9)
+print(shared)
+"##;
+
+const HELD_ELSEWHERE_OUT: &[&str] = &[
+    r##"[9]"##,
+    r##"[9, 0, 1, 2]"##,
+    r##"{"z": 1}"##,
+    r##"{"z": 1, "a": 3, "b": 1, "c": 1}"##,
+    r##"[1, 0, 1, 2]"##,
+    r##"[1, 0, 1, 2]"##,
+    r##"[1, 0, 1, 2]"##,
+    r##"{"a": 3, "b": 1, "c": 1}"##,
+    r##"[1]"##,
+    r##"{}"##,
+    r##"[[], [0], [0, 1], [0, 1, 2]]"##,
+    r##"[0, 1, 2, 3]"##,
+    r##"[{"v": []}, {"v": [0]}, {"v": [0, 1]}]"##,
+    r##"[0, 1, 2]"##,
+    r##"[{}, {"a": 1}, {"a": 1, "b": 1}, {"a": 1, "b": 1}, {"a": 1, "b": 1, "c": 1}]"##,
+    r##"[1]"##,
+    r##"[1, 2]"##,
+    r##"[1, 2, 3]"##,
+    r##"[1, 2, 3, 4]"##,
+    r##"{"a": 1}"##,
+    r##"{"a": 1, "b": 2}"##,
+    r##"[1, 2, 1, 2, 1, 2, 1, 2]"##,
+    r##"[1, [1], [1, [1]]]"##,
+    r##"{"a": 1, "self": {"a": 1}}"##,
+    r##"[1, [1], [1, [1]], [1, [1], [1, [1]]], [1, [1], [1, [1]], [1, [1], [1, [1]]]]]"##,
+    r##"["a", "b", "c", "d", "a", "x0", "d", "a", "x1", "d", "a", "x2", "d", "a", "x3", "d", "a", "x4", "d", "a", "x5", "d"]"##,
+    r##"27"##,
+    r##"{"k": "v"}"##,
+    r##"9"##,
+    r##"hello-1"##,
+    r##"38"##,
+    r##"[1, 2]"##,
+    r##"{"a": "hello-1", "b": [1, 2]}"##,
+    r##"["z", "a", "m0", "m1", "m2", "m3", "m4"]"##,
+    r##"{"z": 5, "a": 4, "m0": 0, "m1": 1, "m2": 2, "m3": 3, "m4": 4}"##,
+    r##"[]"##,
+    r##"[{"n": 100, "s": "v0"}, {"n": 1, "s": "v1"}, {"n": 2, "s": "v2"}, {"n": 3, "s": "v3"}, {"n": 4, "s": "v4"}]"##,
+    r##"[{"n": 100, "s": "v0"}, {"n": 1, "s": "v1"}, {"n": 2, "s": "v2"}, {"n": 3, "s": "v3"}, {"n": 4, "s": "v4"}, {"n": 5, "s": "w5"}, {"n": 6, "s": "w6"}, {"n": 7, "s": "w7"}]"##,
+    r##"{"n": 6, "s": "w6"}"##,
+    r##"["", "s0", "s1", "s2", "s3", "s4"]"##,
+    r##"[1, 5, 4, 3, 2, 1]"##,
+    r##"[1]"##,
+    r##"["t5", "t4", "t3", "t2", "t1"]"##,
+    r##"11"##,
+    r##"1"##,
+    r##"fault"##,
+    r##"[1, 2]"##,
+    r##"[1, 2, 3, 1, 2, 3]"##,
+    r##"[1, 2, 3, 1, 2, 3]"##,
+    r##"[1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3]"##,
+    r##"[1, 2, 3, 1, 2, 3]"##,
+    r##"[100, 5]"##,
+    r##"[[1]]"##,
+    r##"{"a": 1, "b": 5}"##,
+    r##"[{"a": 1}]"##,
+    r##"[1, 2]"##,
+    r##"[1, 2, 1]"##,
+    r##"[1, 2, 0, 1, 2]"##,
+    r##"{"q": 1}"##,
+    r##"{"q": 1, "p": 1}"##,
+    r##"[1, 2]"##,
+    r##"[7, 8, 9]"##,
+];
+
+#[test]
+fn test_growing_an_accumulator_never_changes_a_value_held_elsewhere() {
+    assert_eq!(run(HELD_ELSEWHERE_SRC), HELD_ELSEWHERE_OUT);
+    assert_eq!(run_rc_exact(HELD_ELSEWHERE_SRC), HELD_ELSEWHERE_OUT);
+    if let Some(out) = run_asan_case(HELD_ELSEWHERE_SRC, true, true) {
+        assert_eq!(out, HELD_ELSEWHERE_OUT);
+    }
+}
+
+const SHARED_VALUES_SRC: &str = r##"import { print } from "std/io"
+import { range, map, reduce, for, concat } from "std/iter"
+import { length, append, push } from "std/array"
+import { keys } from "std/object"
+import { fromJson } from "std/json"
+import { parse } from "std/yaml"
+import { async, await, shared, get, withLock, frozen } from "std/async"
+
+type M = { String: Int32 }
+type P = { "name": String, "tags": String[] }
+
+val fields = () =>
+  val box = { "items": [1, 2], "tags": { "a": 1 } }
+  val items = box["items"]
+  box["items"] = [...box["items"], 3]
+  val again = box["items"]
+  box["items"] = box["items"].append(4)
+  box["items"] = [...box["items"], 5]
+  print(items)
+  print(again)
+  print(box)
+  return 0
+
+val frozenValues = () =>
+  val f = frozen([1, 2, 3])
+  val fm: { String: Int32 } = frozen({ "a": 1 })
+  print(range(0, 3).reduce(f, (acc, i) => [...acc, i]))
+  print(range(0, 3).reduce(f, (acc, i) => acc.append(i)))
+  print(range(0, 3).reduce(f, (acc, i) => concat(acc, [i])))
+  print(range(0, 3).reduce(fm, (acc, i) => { ...acc, ["k${i}"]: i }))
+  print(f)
+  print(fm)
+  return 0
+
+val threads = () =>
+  var out: Int32[] = [1]
+  var m: { String: Int32 } = { "a": 1 }
+  val xs = out
+  val p = async(() => length(xs))
+  val cell = shared(out)
+  val cm = shared(m)
+  range(0, 5).for(i =>
+    out = [...out, i]
+    m = { ...m, ["k${i}"]: i }
+  )
+  print(await(p))
+  print(cell.get())
+  print(cm.get())
+  val jobs = range(0, 4).map(n => async(() =>
+    return range(0, 200).reduce(xs, (acc, i) => [...acc, i + n]).length()
+  ))
+  print(jobs.map(j => await(j)))
+  print(out)
+  cell.withLock(v => [...v, 42])
+  print(cell.get())
+  return 0
+
+val keyed = () =>
+  val e: { Int32: Int32 } = {}
+  val m = range(0, 10).reduce(e, (acc, i) => { ...acc, [i % 3]: (acc[i % 3] ?? 0) + i })
+  print(m)
+  val d: { Int64: String } = {}
+  val ids: Int64[] = [5, 3, 5]
+  print(ids.reduce(d, (acc, i) => { ...acc, [i]: "v${i}" }))
+  val av: { String: AnyVal } = {}
+  val big = range(0, 100).reduce(av, (acc, i) => { ...acc, ["s${i % 7}"]: if i % 2 == 0 then "x${i}" else [i] })
+  print(big)
+  return 0
+
+val shaped = () =>
+  val parsed: P[] | Error = fromJson(P[], parse("[{\"name\": \"a\", \"tags\": [\"t\"], \"extra\": 1}]"))
+  match parsed
+    is Error => print("bad")
+    else =>
+      val grown = range(0, 3).reduce(parsed, (acc, i) => acc.append({ "name": "n${i}", "tags": ["u"] }))
+      val grown2 = range(0, 3).reduce(parsed, (acc, i) => [...acc, { "name": "m${i}", "tags": ["u"] }])
+      val grown3 = range(0, 3).reduce(parsed, (acc, i) => concat(acc, [{ "name": "c${i}", "tags": ["u"] }]))
+      print(parsed)
+      print(grown)
+      print(grown2)
+      print(grown3)
+  val parsedMap: AnyVal = parse("{\"a\": 1}")
+  var pm: AnyVal = parsedMap
+  val cast: M | Error = fromJson(M, pm)
+  match cast
+    is Error => print("bad")
+    else =>
+      print(range(0, 3).reduce(cast, (acc, i) => { ...acc, ["k${i}"]: i }))
+      print(cast)
+  return 0
+
+val asyncFault = () =>
+  var out: Int32[] = [1, 2]
+  var m: { String: Int32 } = { "a": 1 }
+  val p = async(() =>
+    var inner: Int32[] = [5]
+    var im: { String: Int32 } = { "z": 1 }
+    val r = range(0, 10).reduce(inner, (acc, i) => [...acc, [1, 2, 3][i]])
+    return length(r)
+  )
+  match await(p)
+    is Error => print("fault")
+    else => print("no fault")
+  print(out)
+  return 0
+
+val loopBorrow = () =>
+  var acc: { String: String[] } = {}
+  val words = ["a", "b", "a", "a", "c", "a"]
+  words.for(w =>
+    acc = { ...acc, [w]: [...(acc[w] ?? []), w] }
+  )
+  print(acc)
+  val e: { String: String[] } = {}
+  val r = words.reduce(e, (a, w) => { ...a, [w]: (a[w] ?? []).append(w) })
+  print(r)
+  return 0
+
+val mixed = () =>
+  var xs: (Int32 | String)[] = [1]
+  range(0, 5).for(i =>
+    xs = [...xs, "s${i}", xs[0]]
+    xs = xs.append(xs[1])
+  )
+  print(xs)
+  var fs: Float64[] = []
+  var bs: Boolean[] = []
+  range(0, 5).for(i =>
+    fs = concat(fs, [1.5])
+    bs = bs.append(i % 2 == 0)
+  )
+  print(fs)
+  print(bs)
+  return 0
+
+fields()
+frozenValues()
+threads()
+keyed()
+shaped()
+asyncFault()
+loopBorrow()
+mixed()
+"##;
+
+const SHARED_VALUES_OUT: &[&str] = &[
+    r##"[1, 2]"##,
+    r##"[1, 2, 3]"##,
+    r##"{"items": [1, 2, 3, 4, 5], "tags": {"a": 1}}"##,
+    r##"[1, 2, 3, 0, 1, 2]"##,
+    r##"[1, 2, 3, 0, 1, 2]"##,
+    r##"[1, 2, 3, 0, 1, 2]"##,
+    r##"{"a": 1, "k0": 0, "k1": 1, "k2": 2}"##,
+    r##"[1, 2, 3]"##,
+    r##"{"a": 1}"##,
+    r##"1"##,
+    r##"[1]"##,
+    r##"{"a": 1}"##,
+    r##"[201, 201, 201, 201]"##,
+    r##"[1, 0, 1, 2, 3, 4]"##,
+    r##"[1]"##,
+    r##"{"0": 18, "1": 12, "2": 15}"##,
+    r##"{"5": "v5", "3": "v3"}"##,
+    r##"{"s0": "x98", "s1": [99], "s2": [93], "s3": "x94", "s4": [95], "s5": "x96", "s6": [97]}"##,
+    r##"[{"name": "a", "tags": ["t"]}]"##,
+    r##"[{"name": "a", "tags": ["t"]}, {"name": "n0", "tags": ["u"]}, {"name": "n1", "tags": ["u"]}, {"name": "n2", "tags": ["u"]}]"##,
+    r##"[{"name": "a", "tags": ["t"]}, {"name": "m0", "tags": ["u"]}, {"name": "m1", "tags": ["u"]}, {"name": "m2", "tags": ["u"]}]"##,
+    r##"[{"name": "a", "tags": ["t"]}, {"name": "c0", "tags": ["u"]}, {"name": "c1", "tags": ["u"]}, {"name": "c2", "tags": ["u"]}]"##,
+    r##"{"a": 1, "k0": 0, "k1": 1, "k2": 2}"##,
+    r##"{"a": 1}"##,
+    r##"fault"##,
+    r##"[1, 2]"##,
+    r##"{"a": ["a", "a", "a", "a"], "b": ["b"], "c": ["c"]}"##,
+    r##"{"a": ["a", "a", "a", "a"], "b": ["b"], "c": ["c"]}"##,
+    r##"[1, "s0", 1, "s0", "s1", 1, "s0", "s2", 1, "s0", "s3", 1, "s0", "s4", 1, "s0"]"##,
+    r##"[1.5, 1.5, 1.5, 1.5, 1.5]"##,
+    r##"[true, false, true, false, true]"##,
+];
+
+#[test]
+fn test_growing_leaves_frozen_shared_parsed_and_faulting_values_alone() {
+    assert_eq!(run(SHARED_VALUES_SRC), SHARED_VALUES_OUT);
+    assert_eq!(run_rc_exact(SHARED_VALUES_SRC), SHARED_VALUES_OUT);
+    if let Some(out) = run_asan_case(SHARED_VALUES_SRC, true, true) {
+        assert_eq!(out, SHARED_VALUES_OUT);
+    }
+}
+
+const LOOPS_AND_GLOBALS_SRC: &str = r##"import { print } from "std/io"
+import { range, map, reduce, for, concat } from "std/iter"
+import { length, append, push } from "std/array"
+import { keys } from "std/object"
+
+var g: Int32[] = [1, 2, 3]
+var gm: { String: Int32 } = { "a": 1 }
+var holder: Int32[][] = []
+
+val grow = () =>
+  g.for(x =>
+    g = [...g, x]
+  )
+  keys(gm).for(k =>
+    gm = { ...gm, ["${k}2"]: (gm[k] ?? 0) + 1 }
+  )
+  print(g)
+  print(gm)
+  return 0
+
+val stash = () =>
+  holder.push(g)
+  return 9
+
+val closureBorrow = () =>
+  val e: Int32[] = []
+  val show = () => length(e)
+  val r = range(0, 3).reduce(e, (acc, i) => [...acc, i])
+  print(show())
+  print(r)
+  val f: (() => Int32)[] = []
+  var cur: Int32[] = [1]
+  val view = cur
+  val peek = () => length(view)
+  cur = [...cur, 2]
+  cur = cur.append(3)
+  print(peek())
+  print(cur)
+  return 0
+
+val overSelf = () =>
+  val xs = [1, 2, 3]
+  print(xs.reduce(xs, (acc, x) => [...acc, x]))
+  print(xs)
+  var ys = [1, 2, 3]
+  print(ys.reduce(ys, (acc, x) =>
+    ys = [...ys, x]
+    return [...acc, length(ys)]
+  ))
+  print(ys)
+  return 0
+
+grow()
+print(range(0, 3).reduce(g, (acc, i) => [...acc, stash()]))
+print(holder)
+print(g)
+g = [...g, stash()]
+g = [...g, stash()]
+print(holder)
+closureBorrow()
+overSelf()
+g.for(x =>
+  g = [...g, x]
+)
+print(length(g))
+"##;
+
+const LOOPS_AND_GLOBALS_OUT: &[&str] = &[
+    r##"[1, 2, 3, 1, 2, 3]"##,
+    r##"{"a": 1, "a2": 2}"##,
+    r##"[1, 2, 3, 1, 2, 3, 9, 9, 9]"##,
+    r##"[[1, 2, 3, 1, 2, 3], [1, 2, 3, 1, 2, 3], [1, 2, 3, 1, 2, 3]]"##,
+    r##"[1, 2, 3, 1, 2, 3]"##,
+    r##"[[1, 2, 3, 1, 2, 3], [1, 2, 3, 1, 2, 3], [1, 2, 3, 1, 2, 3], [1, 2, 3, 1, 2, 3], [1, 2, 3, 1, 2, 3, 9]]"##,
+    r##"0"##,
+    r##"[0, 1, 2]"##,
+    r##"1"##,
+    r##"[1, 2, 3]"##,
+    r##"[1, 2, 3, 1, 2, 3]"##,
+    r##"[1, 2, 3]"##,
+    r##"[1, 2, 3, 4, 5, 6]"##,
+    r##"[1, 2, 3, 1, 2, 3]"##,
+    r##"16"##,
+];
+
+#[test]
+fn test_growing_while_a_loop_or_a_closure_reads_the_old_value() {
+    assert_eq!(run(LOOPS_AND_GLOBALS_SRC), LOOPS_AND_GLOBALS_OUT);
+    assert_eq!(run_rc_exact(LOOPS_AND_GLOBALS_SRC), LOOPS_AND_GLOBALS_OUT);
+    if let Some(out) = run_asan_case(LOOPS_AND_GLOBALS_SRC, true, true) {
+        assert_eq!(out, LOOPS_AND_GLOBALS_OUT);
+    }
+}
+
+const MAP_ENTRIES_SRC: &str = r##"import { print } from "std/io"
+import { range, map, reduce, for } from "std/iter"
+import { length, append, push } from "std/array"
+import { keys } from "std/object"
+import { async, await, frozen } from "std/async"
+
+val grouped = (n: Int32) =>
+  val groups: { String: Int32[] } = {}
+  val snaps: { String: Int32[] }[] = []
+  val lists: Int32[][] = []
+  range(0, n).for(i =>
+    val k = "k${i % 3}"
+    groups[k] = [...(groups[k] ?? []), i]
+    if i == 4 then
+      snaps.push({ ...groups })
+      lists.push(groups["k0"] ?? [])
+    else null
+  )
+  print(groups)
+  print(snaps)
+  print(lists)
+  return 0
+
+val maps = (n: Int32) =>
+  val tree: { String: { String: Int32 } } = {}
+  val alias = tree
+  val seen: { String: Int32 }[] = []
+  range(0, n).for(i =>
+    val k = "k${i % 2}"
+    tree[k] = { ...(tree[k] ?? {}), ["${i}"]: i }
+    seen.push(tree[k])
+  )
+  print(alias)
+  print(seen)
+  return 0
+
+val appended = () =>
+  val m: { String: String[] } = {}
+  val fz: { String: String[] } = frozen({ "a": ["z"] })
+  range(0, 4).for(i =>
+    m["a"] = (m["a"] ?? fz["a"] ?? []).append("v${i}")
+  )
+  print(m)
+  print(fz)
+  return 0
+
+val big = (n: Int32) =>
+  val groups: { String: Int32[] } = {}
+  range(0, n).for(i =>
+    val k = "k${i % 3}"
+    groups[k] = [...(groups[k] ?? []), i]
+  )
+  return length(groups["k0"] ?? [])
+
+grouped(10)
+maps(6)
+appended()
+print(big(60000))
+"##;
+
+const MAP_ENTRIES_OUT: &[&str] = &[
+    r##"{"k0": [0, 3, 6, 9], "k1": [1, 4, 7], "k2": [2, 5, 8]}"##,
+    r##"[{"k0": [0, 3], "k1": [1, 4], "k2": [2]}]"##,
+    r##"[[0, 3]]"##,
+    r##"{"k0": {"0": 0, "2": 2, "4": 4}, "k1": {"1": 1, "3": 3, "5": 5}}"##,
+    r##"[{"0": 0}, {"1": 1}, {"0": 0, "2": 2}, {"1": 1, "3": 3}, {"0": 0, "2": 2, "4": 4}, {"1": 1, "3": 3, "5": 5}]"##,
+    r##"{"a": ["z", "v0", "v1", "v2", "v3"]}"##,
+    r##"{"a": ["z"]}"##,
+    r##"20000"##,
+];
+
+#[test]
+fn test_growing_a_map_entry_leaves_snapshots_alone() {
+    assert_eq!(run(MAP_ENTRIES_SRC), MAP_ENTRIES_OUT);
+    assert_eq!(run_rc_exact(MAP_ENTRIES_SRC), MAP_ENTRIES_OUT);
+    if let Some(out) = run_asan_case(MAP_ENTRIES_SRC, true, true) {
+        assert_eq!(out, MAP_ENTRIES_OUT);
+    }
+}
+
+/// How many lists and maps `source` extended in place, from the leak-count runtime's report.
+fn extended_in_place(source: &str, tag: &str) -> Option<u64> {
+    let Some(rt) = leak_runtime::fresh_default_runtime() else {
+        assert!(
+            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none_or(|v| v != "1"),
+            "leak-count runtime not built (scripts/build-leakcount-runtime.sh)"
+        );
+        return None;
+    };
+    let ws = workspace_root();
+    let src = ws.join(format!("target/lin_in_place_{tag}.lin"));
+    let bin = ws.join(format!("target/lin_in_place_{tag}"));
+    fs::write(&src, source).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_RUNTIME_LIB", &rt)
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let _ = fs::remove_file(&src);
+    assert!(compile.status.success(), "compile failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = Command::new(&bin).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1000", "{tag}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    Some(err.lines().find_map(|l| l.strip_prefix("IN_PLACE: ")).map_or(0, |n| n.trim().parse().unwrap()))
+}
+
+/// Each accumulating form copies its list or map at most a few times out of a thousand steps, so
+/// building it takes linear time.
+#[test]
+fn test_accumulating_lists_and_maps_extends_in_place() {
+    let head = r##"import { print } from "std/io"
+import { range, for, reduce, map, concat } from "std/iter"
+import { length, push, append } from "std/array"
+import { keys } from "std/object"
+val none: Int32[] = []
+val noKeys: { String: Int32 } = {}
+type R = { "n": Int32 }
+val noRecords: R[] = []
+"##;
+    let forms: &[(&str, &str)] = &[
+        ("reduce_spread", r##"print(length(range(0, 1000).reduce(none, (acc, i) => [...acc, i])))"##),
+        ("reduce_append", r##"print(length(range(0, 1000).reduce(none, (acc, i) => acc.append(i))))"##),
+        ("reduce_concat", r##"print(length(range(0, 1000).reduce(none, (acc, i) => concat(acc, [i]))))"##),
+        ("reduce_records", r##"print(length(range(0, 1000).reduce(noRecords, (acc, i) => acc.append({ "n": i }))))"##),
+        ("reduce_map", r##"print(length(keys(range(0, 1000).reduce(noKeys, (acc, i) => { ...acc, ["k${i}"]: i }))))"##),
+        ("reduce_map_reading", r##"val m = range(0, 1000).reduce(noKeys, (acc, i) => { ...acc, ["k${i % 10}"]: (acc["k${i % 10}"] ?? 0) + 1, ["j${i}"]: 1 })
+print(length(keys(m)) - 10)"##),
+        ("var_spread", r##"var out: Int32[] = []
+range(0, 1000).for(i => out = [...out, i])
+print(length(out))"##),
+        ("var_append", r##"val f = () =>
+  var out: Int32[] = []
+  range(0, 1000).for(i => out = out.append(i))
+  return length(out)
+print(f())"##),
+        ("var_concat", r##"var out: Int32[] = []
+range(0, 1000).for(i => out = concat(out, [i]))
+print(length(out))"##),
+        ("var_map", r##"var m: { String: Int32 } = {}
+range(0, 1000).for(i => m = { ...m, ["k${i}"]: i })
+print(length(keys(m)))"##),
+        ("tail_argument", r##"val go = (n: Int32, out: Int32[]): Int32[] => if n == 0 then out else go(n - 1, [...out, n])
+print(length(go(1000, none)))"##),
+        ("map_entry", r##"val groups: { String: Int32[] } = {}
+range(0, 1000).for(i => groups["a"] = [...(groups["a"] ?? []), i])
+print(length(groups["a"] ?? []))"##),
+    ];
+    for (name, body) in forms {
+        if let Some(extended) = extended_in_place(&format!("{head}{body}"), name) {
+            assert!(extended >= 980, "{name}: only {extended} steps were in place");
+        }
+    }
+}
