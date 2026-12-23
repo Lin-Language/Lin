@@ -412,6 +412,10 @@ impl Checker {
                     typed_value = TypedExpr::Coerce { expr: Box::new(typed_value), from, to: ty.clone(), span: sp };
                 }
 
+                if type_ann.is_none() && matches!(&ty, Type::Array(e) if matches!(**e, Type::Array(_))) {
+                    self.list_vals.insert(slot, value.clone());
+                }
+
                 Ok(TypedStmt::Val {
                     slot,
                     name: stmt_name,
