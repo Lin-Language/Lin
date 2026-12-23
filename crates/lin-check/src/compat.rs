@@ -1415,11 +1415,11 @@ pub fn alias_display_type(ty: &Type, env: &TypeEnv) -> Type {
 }
 
 /// Whether converting an `AnyVal` to `target` needs more than a look at the value's kind: it
-/// is, or may be, a list, a tuple or a sum of records. `decl` gives the body of a named type.
+/// is, or may be, a list, a tuple, a literal or a sum of records. `decl` gives the body of a named type.
 pub fn needs_shape_check(target: &Type, decl: &dyn Fn(&str) -> Option<Type>, depth: usize) -> bool {
     match target {
         Type::Array(element) => !element.is_any_val(),
-        Type::FixedArray(_) => true,
+        Type::FixedArray(_) | Type::StrLit(_) | Type::IntLit(_) => true,
         Type::Union(ms) => {
             ms.iter().filter(|m| matches!(m, Type::Object { .. } | Type::Named(_))).count() > 1
                 || ms.iter().any(|m| needs_shape_check(m, decl, depth + 1))

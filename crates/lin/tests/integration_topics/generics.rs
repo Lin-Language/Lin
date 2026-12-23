@@ -4349,3 +4349,87 @@ print("${f(value, dflt)}")
     );
     assert!(err.contains("an AnyVal value used as"), "{err}");
 }
+
+// A type parameter bound to a literal type keeps it where the body tests or converts a value,
+// although the specialisation holds its values as `String` / `Int32`.
+#[test]
+fn test_a_type_parameter_bound_to_a_literal_type_tests_and_converts_to_it() {
+    let lib = r#"
+export val inner = <T>(v: AnyVal, d: T): String => if v is T then "y" else "n"
+export val outer = <T>(v: AnyVal, d: T): String => inner(v, d)
+export val keep = <T>(v: AnyVal, d: T): T =>
+  val u: T = v
+  return u
+"#;
+    let src = r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+import { inner, outer, keep } from "./{LIB}"
+type S = "on" | "off"
+type R = { "s": S, "n": 0 | 1 }
+val mid = <T>(v: AnyVal, d: T): String => outer(v, d)
+val arr = <T>(v: AnyVal, d: T[]): String => if v is T[] then "y" else "n"
+val dict = <T>(v: AnyVal, d: T): String => if v is { String: T } then "y" else "n"
+val arm = <T>(v: AnyVal, d: T): String => match v
+  is T => "y"
+  else => "n"
+val lam = <T>(vs: AnyVal[], d: T): String[] => vs.map(v => if v is T then "y" else "n")
+val run = (bad: AnyVal, good: AnyVal, s: S, i: 0 | 1, r: R): Null =>
+  print("${mid(bad, s)} ${mid(good, s)} ${mid(5, i)} ${mid(1, i)}")
+  print("${arr([bad], [s])} ${arr([good], [s])} ${dict({ "k": bad }, s)} ${dict({ "k": good }, s)}")
+  print("${arm(bad, s)} ${arm(good, s)} ${lam([bad, good], s)}")
+  print("${inner({ "s": "x", "n": 0 }, r)} ${inner({ "s": "on", "n": 7 }, r)} ${inner({ "s": "off", "n": 1 }, r)}")
+  print("${inner(bad, "plain")} ${keep(good, s)} ${keep(1, i)}")
+val on: S = "on"
+val zero: 0 | 1 = 0
+val rec: R = { "s": "on", "n": 0 }
+run("x", "off", on, zero, rec)
+"#;
+    let want = ["n y n y", "n y n y", r#"n y ["n", "y"]"#, "n n y", "y off 1"];
+    if let Some(out) = run_asan_case_lib(src, Some(lib), false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case_lib(src, Some(lib), true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_an_anyval_taken_as_a_literal_type_parameter_is_checked() {
+    let program = |body: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type S = "on" | "off"
+val direct = <T>(v: AnyVal, d: T): T => v
+val element = <T>(x: T, v: AnyVal): T[] =>
+  val xs: T[] = [x]
+  xs.push(v)
+  return xs
+val write = <T>(x: T, v: AnyVal): T[] =>
+  val xs: T[] = [x]
+  xs[0] = v
+  return xs
+val run = (raw: AnyVal, s: S, i: 0 | 1): Null =>
+  {body}
+val on: S = "on"
+val zero: 0 | 1 = 0
+run("x", on, zero)
+"#
+        )
+    };
+    for body in [
+        "print(direct(raw, s))",
+        "print(direct(5, i))",
+        "print(element(s, raw))",
+        "print(write(s, raw))",
+        "val f: (AnyVal, S) => S = direct\n  print(f(raw, s))",
+        "val f: (AnyVal, S) => S = if true then direct else direct\n  print(f(raw, s))",
+        "val fs: ((AnyVal, S) => S)[] = [direct]\n  print(fs[0](raw, s))",
+        "val h = (f: (AnyVal, S) => S): S => f(raw, s)\n  print(h(direct))",
+    ] {
+        let err = run_expecting_fault(&program(body));
+        assert!(err.contains("an AnyVal value used as"), "{body}: {err}");
+    }
+}

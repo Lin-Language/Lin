@@ -1171,6 +1171,7 @@ fn read_narrowed(t: Temp, expr: &TypedExpr, slot: usize, declared: &Type, want: 
 /// Whether unboxing an `AnyVal` to `target`, which tests the value's kind, has checked all of it.
 fn kind_test_covers(target: &Type, decl: &dyn Fn(&str) -> Option<Type>, depth: usize) -> bool {
     match target {
+        Type::StrLit(_) | Type::IntLit(_) => false,
         t if t.is_any_val() || t.is_flat_scalar() => true,
         Type::Null | Type::Bool | Type::Str => true,
         // Nothing inside these can be walked.
