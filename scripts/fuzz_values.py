@@ -1493,19 +1493,19 @@ import { fromEntries } from "std/object\""""
 def effects_spec(rng):
     kinds, state, variables = {}, {}, []
     for name in ("xs", "ys", "zs"):
-        kind = rng.choice(STATE_KINDS) if name != "zs" else "int"
+        kind = rng.choice(STATE_KINDS + ["str", "rec"])
         if name == "ys" and rng.random() < 0.5:
             kind = kinds["xs"]
         kinds[name] = kind
         state[name] = [make(kind, rng.randint(0, 60)) for _ in range(rng.randint(1, 5))]
-        if rng.random() < (0.5 if name == "xs" else 0.25):
+        if rng.random() < (0.7 if name == "xs" else 0.4):
             variables.append(name)
     return {"kinds": kinds, "state": state, "vars": variables,
             "scope": rng.choice(["top", "top", "local"]), "statements": []}
 
 
-def effects_call(rng, spec, kind, op):
-    form = rng.choice(EFFECT_FORMS)
+def effects_call(rng, spec, kind, op, source):
+    form = rng.choice(EFFECT_FORMS + ["partial"] * 3)
     if form == "global" and spec["scope"] == "local":
         form = "local"
     modulus = rng.randint(2, 4)
@@ -1542,10 +1542,12 @@ def effects_call(rng, spec, kind, op):
             effects.append(("field", rng.randint(1, 9)))
         elif choice == "modlog" and form == "module":
             effects.append(("modlog",))
+    if form != "module" and source in spec["vars"] and rng.random() < 0.3:
+        effects.append(("assign", source, rng.randint(1, 9)))
     return {"form": form, "effects": effects, "ret": ret}
 
 
-def effects_step(rng, spec, kind, final):
+def effects_step(rng, spec, kind, final, source):
     names = list(spec["kinds"])
     if final:
         choices = ["for", "for", "reduce", "some", "every", "find", "findIndex", "groupBy"]
@@ -1579,22 +1581,22 @@ def effects_step(rng, spec, kind, final):
     elif op == "reduce":
         step["init"] = rng.randint(0, 9)
     if op in CALLBACK_STEPS:
-        step["call"] = effects_call(rng, spec, kind, op)
+        step["call"] = effects_call(rng, spec, kind, op, source)
     return step
 
 
 def effects_case(rng):
     spec = effects_spec(rng)
-    wanted = rng.randint(1, 3)
+    wanted = rng.randint(2, 3)
     for _ in range(wanted):
-        source = rng.choice(list(spec["kinds"]))
+        source = rng.choice(list(spec["kinds"]) + ["xs"])
         steps, length_wanted = [], rng.randint(1, 4)
         for position in range(length_wanted):
             final = position == length_wanted - 1 and rng.random() < 0.8
             for _ in range(60):
                 trial = dict(spec, statements=spec["statements"] + [{"source": source, "steps": steps}])
                 kind = effects_kind(trial)
-                step = effects_step(rng, spec, kind, final)
+                step = effects_step(rng, spec, kind, final, source)
                 trial = dict(spec, statements=spec["statements"] + [{"source": source, "steps": steps + [step]}])
                 try:
                     Effects(trial).run()
