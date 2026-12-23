@@ -3047,7 +3047,7 @@ def bool_ops(rng, size):
         def full(env, run=run):
             run(env)
             env["out"].append(show(env["bs"]))
-        ops.append(FieldOp(lines, full, "Boolean[] through AnyVal" if holder == "any" and wrong else None))
+        ops.append(FieldOp(lines, full, "#1249" if holder == "any" and wrong else None))
     return ops
 
 
@@ -3106,7 +3106,7 @@ def field_case(rng):
 
 # Open issues a program can reach. Programs that reach one are not run; they are counted by issue.
 KNOWN_OPEN = {
-    "Boolean[] through AnyVal": "a value that is no Boolean is stored into a Boolean[] through AnyVal (also 2.0.3)",
+    "#1249": "a value that is no Boolean is stored into a Boolean[] through AnyVal",
     "#1218": "a discriminated union widened to a larger union or to AnyVal is copied",
 }
 
