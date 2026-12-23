@@ -1845,26 +1845,27 @@ print(toString(r.reduce(0, (acc, x) => acc + x)))
 #[test]
 fn test_iter_generic_iterable_mixed_call_sites() {
     // Verification #3: a USER-DEFINED generic over the Iterable union, called with both an array and
-    // a stream. Its OWN return type is monomorphized ONCE to the eager array shape (a mixed
-    // `Array | Iterator | Stream` param is not DEFINITELY a stream, so the receiver-dependent
-    // re-typing is deliberately suppressed inside the generic body — this is what prevents the
-    // stream return from LEAKING into the generic's array call sites). The array call site therefore
-    // type-checks as an array; the stream call site ALSO returns the array shape (documented Stage-2
-    // limitation — per-call-site stream return needs a direct combinator call, not a user generic).
+    // a stream. The body picks the eager or the lazy form at run time, so its return type is the
+    // union of both at every call site.
     let array_site = r#"import { map } from "std/iter"
 val passthru = <T>(xs: T[] | Iterator | Stream, f: (T) => T) =>
   return xs.map(f)
 val a: Int32[] = passthru([1, 2, 3], x => x)
 "#;
     let (ok, out) = check_source(array_site);
-    assert!(
-        ok,
-        "array call site of a generic Iterable function must yield an array (no stream leak):\n{}",
-        out
-    );
+    assert!(!ok, "the result of a generic Iterable function may be a stream:\n{}", out);
 
-    // The generic does NOT give a stream call site a Stream return (it is fixed to the array shape):
-    // a `: Stream` annotation on the stream call site is rejected. This documents the boundary.
+    let narrowed = run(
+        r#"import { print } from "std/io"
+import { map } from "std/iter"
+val passthru = <T>(xs: T[] | Iterator | Stream, f: (T) => T) =>
+  return xs.map(f)
+val a = passthru([1, 2, 3], x => x + 1)
+print(if a is Stream then "stream" else "${a}")
+"#,
+    );
+    assert_eq!(narrowed, ["[2, 3, 4]"]);
+
     let stream_site = r#"import { stdinStream } from "std/io"
 import { map } from "std/iter"
 val passthru = <T>(xs: T[] | Iterator | Stream, f: (T) => T) =>
@@ -1873,12 +1874,7 @@ val s: Stream = stdinStream()
 val b: Stream = passthru(s, x => x)
 "#;
     let (ok, out) = check_source(stream_site);
-    assert!(
-        !ok,
-        "a user generic's return is monomorphized to the array shape; the stream call site does NOT \
-         produce a Stream (Stage-2 boundary):\n{}",
-        out
-    );
+    assert!(!ok, "the result of a generic Iterable function may be a list:\n{}", out);
 
     // A direct (non-generic) combinator call on the same concrete stream DOES yield a Stream.
     let direct = r#"import { stdinStream } from "std/io"
