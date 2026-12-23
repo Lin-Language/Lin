@@ -706,7 +706,8 @@ Parse an ISO 8601 calendar date "YYYY-MM-DD" (years 0000-9999) into a validated 
 val parseIsoTime = (s: String): Time | Error
 ```
 
-Parse an ISO 8601 time "HH:MM:SS" or "HH:MM:SS.sss" into a validated `Time`.
+Parse an ISO 8601 time "HH:MM:SS", with an optional fraction of a second, into a validated `Time`.
+The first three digits of the fraction give the milliseconds (".5" is 500); later ones are dropped.
 - **Returns** the `Time`, or an `Error` if the string is malformed or the time is invalid.
 
 #### `parseIso`
@@ -715,8 +716,9 @@ Parse an ISO 8601 time "HH:MM:SS" or "HH:MM:SS.sss" into a validated `Time`.
 val parseIso = (s: String): DateTime | Error
 ```
 
-Parse an ISO 8601 date-time "YYYY-MM-DDTHH:MM:SS(.sss)?" (a trailing "Z" is accepted and ignored,
-since these values are always UTC) into a validated `DateTime`.
+Parse an ISO 8601 date-time "YYYY-MM-DDTHH:MM:SS", with an optional fraction of a second read as
+`parseIsoTime` reads it, into a validated `DateTime`. A trailing "Z" is accepted and ignored, since
+these values are always UTC.
 - **Returns** the `DateTime`, or an `Error` if either half is malformed or out of range.
 
 #### `parseIsoOffset`
