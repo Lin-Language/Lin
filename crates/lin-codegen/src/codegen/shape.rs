@@ -236,8 +236,8 @@ impl<'ctx> Codegen<'ctx> {
                     && Self::has_shape(element)
             }
             Type::Map { value, .. } => Self::has_shape(value),
-            // A tuple is stamped with its identity, which records in it need too.
-            Type::FixedArray(members) => members.iter().any(Self::holds_writable),
+            // A tuple is stamped with its identity, by which a conversion knows it may be shared.
+            Type::FixedArray(_) => true,
             Type::Union(members) => !Type::sum_type_eligible(ty) && members.iter().any(Self::takes_a_shape),
             _ => false,
         }

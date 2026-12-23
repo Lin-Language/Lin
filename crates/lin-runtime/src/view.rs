@@ -398,6 +398,23 @@ unsafe fn copy_list(arr: *mut LinArray, element: impl Fn(*const TaggedVal) -> Op
     alloc_tagged(TAG_ARRAY, out as u64)
 }
 
+/// An owned box holding the tuple `value` itself where it was declared as the very type of `target`,
+/// and otherwise a copy of it that the declared owner's later writes do not reach. `value` is
+/// borrowed.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_tuple_convert(value: *const u8, target: *const Shape) -> *mut u8 {
+    let held = value as *const TaggedVal;
+    if held.is_null() || target.is_null() || (*held).tag != TAG_ARRAY || (*held).payload == 0 {
+        return lin_tagged_clone(value);
+    }
+    if same_type(crate::shape::list_shape((*held).payload as *const LinArray), (*target).list) {
+        return lin_tagged_clone(value);
+    }
+    let copy = crate::transfer::transfer_clone_value(&*held);
+    crate::shape::clear_shapes(&copy, 0);
+    alloc_tagged(copy.tag, copy.payload)
+}
+
 /// A read-only copy of every list, map and record in `value`, for where no shape can prove they may be
 /// shared, or `None` when there is none.
 unsafe fn copy_containers(value: *const TaggedVal, depth: u32) -> Option<*mut u8> {

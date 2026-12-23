@@ -1454,3 +1454,52 @@ val mkN = (): Ex => {{ "k": "num", "v": 1 }}
         assert_eq!(out, want);
     }
 }
+
+// #1236: a tuple converted from `AnyVal` is shared only where it was declared with that very type.
+#[test]
+fn test_a_tuple_converted_from_anyval_is_a_copy_unless_declared_so() {
+    // (the owner's type, its value, the type converted to, the owner's write, the read, whether shared)
+    let cases = [
+        ("[String | Int32, Int32]", r#"["ab", 1]"#, "[String, Int32]", "m[0] = 5", "u", false),
+        ("[(String | Int32)[], Int32]", r#"[["ab"], 1]"#, "[String[], Int32]", "val o = m[0]\n  o[0] = 5", "u", false),
+        ("[[String | Int32, Int32], Int32]", r#"[["ab", 1], 2]"#, "[[String, Int32], Int32]", "val o = m[0]\n  o[0] = 5", "u", false),
+        ("AnyVal", r#"["ab", 1]"#, "[String, Int32]", "m[0] = 5", "u", false),
+        ("[String, Int32]", r#"["ab", 1]"#, "[String, Int32]", r#"m[0] = "cd""#, "u", true),
+        ("[String[], Int32]", r#"[["ab"], 1]"#, "[String[], Int32]", r#"val o = m[0]
+  o[0] = "cd""#, "u", true),
+    ];
+    for (owner, value, target, write, read, shared) in cases {
+        for site in [format!("val u: {target} = v\n  g(u)"), "g(v)".to_string()] {
+            let out = run(&format!(
+                r#"
+import {{ print }} from "std/io"
+val m: {owner} = {value}
+val g = (u: {target}): Null =>
+  print("${{{read}}}")
+  {write}
+  print("${{{read}}}")
+val f = (v: AnyVal): Null =>
+  {site}
+f(m)
+"#
+            ));
+            assert_eq!(out[0] != out[1], shared, "{owner} as {target}: {out:?}");
+        }
+    }
+}
+
+#[test]
+fn test_a_converted_tuple_may_be_null_or_returned() {
+    let out = run(r#"
+import { print } from "std/io"
+val m: [String | Int32, Int32] = ["ab", 1]
+val back = (v: AnyVal): [String, Int32] => v
+val maybe = (v: AnyVal): [String, Int32] | Null => v
+val a = back(m)
+val b = maybe(m)
+val none = maybe(null)
+m[0] = 5
+print("${a} ${b} ${none}")
+"#);
+    assert_eq!(out, [r#"["ab", 1] ["ab", 1] null"#]);
+}
