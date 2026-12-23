@@ -4435,27 +4435,21 @@ impl Checker {
                 let literal_variants: Vec<&IndexMap<String, Type>> = variants
                     .iter()
                     .filter_map(|v| match v {
-                        Type::Object { fields: f, .. } if f.values().any(|t| matches!(t, Type::StrLit(_))) => Some(f),
+                        Type::Object { fields: f, .. } if f.values().any(is_literal_tag) => Some(f),
                         _ => None,
                     })
                     .collect();
-                // Collect the object literal's string-literal field values for matching.
-                let lit_field_value = |key: &str| -> Option<String> {
-                    for f in fields {
-                        if let ObjectField::Pair(k, v) = f {
-                            if let (Expr::StringLit(kk, _), Expr::StringLit(vv, _)) = (k, v) {
-                                if kk == key {
-                                    return Some(vv.clone());
-                                }
-                            }
-                        }
-                    }
-                    None
+                let field_expr = |key: &str| {
+                    fields.iter().find_map(|f| match f {
+                        ObjectField::Pair(Expr::StringLit(k, _), v) if k == key => Some(v),
+                        _ => None,
+                    })
                 };
-                // Pick the first variant all of whose StrLit fields are matched by the literal.
+                // Pick the first variant all of whose literal tags are matched by the literal.
                 let chosen = literal_variants.iter().find(|vf| {
                     vf.iter().all(|(k, t)| match t {
-                        Type::StrLit(want) => lit_field_value(k).as_deref() == Some(want.as_str()),
+                        Type::StrLit(want) => matches!(field_expr(k), Some(Expr::StringLit(got, _)) if got == want),
+                        Type::IntLit(want) => field_expr(k).and_then(extract_int_key) == Some(*want),
                         _ => true,
                     })
                 });
@@ -4480,7 +4474,7 @@ impl Checker {
                     let resolved_variants: Vec<(IndexMap<String, Type>, bool)> = variants
                         .iter()
                         .filter(|v| !matches!(v, Type::Object { fields: f, .. }
-                            if f.values().any(|t| matches!(t, Type::StrLit(_)))))
+                            if f.values().any(is_literal_tag)))
                         .filter_map(|v| {
                             let resolved = match v {
                                 Type::Named(n) => {
@@ -4557,13 +4551,21 @@ impl Checker {
                         // `T | Error`): the literal may be that member, so leave it to plain
                         // inference + the compatibility check
                         // instead of rejecting on the tagged variants alone (#252).
+                        // An integer tag written as something other than a literal (a `val` of the
+                        // tag's type) is judged by the compatibility check.
+                        let computed_int_tag = literal_variants.iter().flat_map(|vf| vf.iter()).any(|(k, t)| {
+                            matches!(t, Type::IntLit(_)) && field_expr(k).is_some_and(|e| extract_int_key(e).is_none())
+                        });
+                        if computed_int_tag {
+                            return Ok(None);
+                        }
                         let has_untagged_record = variants.iter().any(|v| {
                             let resolved = match v {
                                 Type::Named(n) => self.expand_alias_record(n),
                                 other => Some(other.clone()),
                             };
                             matches!(resolved, Some(Type::Object { ref fields, .. })
-                                if !fields.values().any(|t| matches!(t, Type::StrLit(_))))
+                                if !fields.values().any(is_literal_tag))
                         });
                         if has_untagged_record {
                             return Ok(None);
@@ -4571,10 +4573,8 @@ impl Checker {
                         // No variant matched: report the valid discriminant tags.
                         let mut tags = Vec::new();
                         for vf in &literal_variants {
-                            for t in vf.values() {
-                                if let Type::StrLit(s) = t {
-                                    tags.push(format!("\"{}\"", s));
-                                }
+                            for t in vf.values().filter(|t| is_literal_tag(t)) {
+                                tags.push(t.to_string());
                             }
                         }
                         tags.sort();
@@ -5401,7 +5401,7 @@ fn mentions_rigid_type_param(ty: &Type) -> bool {
 /// directing field but a nested one does.
 pub(crate) fn expected_field_needs_directing(ty: &Type) -> bool {
     match ty {
-        Type::StrLit(_) | Type::Map { .. } => true,
+        Type::StrLit(_) | Type::IntLit(_) | Type::Map { .. } => true,
         // A tuple of an enclosing generic's type parameter: bottom-up `[a, b]` is a `T[]`.
         Type::FixedArray(elems) if elems.iter().any(mentions_rigid_type_param) => true,
         // A non-default sized scalar field: direct the literal so a suffixless numeric literal
@@ -5592,7 +5592,12 @@ pub(crate) fn type_mentions_generic_tv(ty: &Type) -> bool {
     }
 }
 
-/// Extract a compile-time i64 from an integer-literal key expression.
+/// Whether a record field of type `ty` tags its union member.
+fn is_literal_tag(ty: &Type) -> bool {
+    matches!(ty, Type::StrLit(_) | Type::IntLit(_))
+}
+
+/// Extract a compile-time i64 from an integer literal, as a record key or a tag value.
 /// Accepts bare `IntLit(v)` and the negation form `UnaryOp(Neg, v)` so that
 /// `{ -1: … }` is recognised as key `-1` (§5.1.1 disambiguation rule).
 fn extract_int_key(expr: &Expr) -> Option<i64> {
