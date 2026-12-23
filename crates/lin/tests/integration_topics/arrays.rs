@@ -7782,3 +7782,133 @@ fn test_narrowed_nested_containers_reach_typed_code() {
     expected.push("1".to_string());
     assert_eq!(run(&src), expected);
 }
+
+#[test]
+fn test_a_literal_made_as_anyval_takes_any_value_at_any_depth() {
+    let src = r##"import { print } from "std/io"
+import { push, set } from "std/array"
+
+type H = { "extra": AnyVal, "n": Int32 }
+
+val c: AnyVal = { "xs": [1, 2] }
+push(c["xs"], "x")
+print(c)
+
+val take = (v: AnyVal) =>
+  push(v["a"]["b"], "y")
+  print(v)
+take({ "a": { "b": [1] } })
+
+val make = (): AnyVal => { "r": [true], "n": [[1.5]] }
+val m = make()
+push(m["r"], 1)
+push(m["n"][0], "z")
+print(m)
+
+val ret = (b: Boolean): AnyVal =>
+  if b then
+    return { "early": [1] }
+  return { "late": [2] }
+val early = ret(true)
+push(early["early"], "q")
+val late = ret(false)
+push(late["late"], "q")
+print("${early} ${late}")
+
+val xs: AnyVal[] = []
+push(xs, [1, 2])
+push(xs[0], "x")
+xs[0] = [3]
+push(xs[0], null)
+set(xs, 0, [4])
+push(xs[0], "s")
+push(xs, { "k": [5] })
+push(xs[1]["k"], "s")
+print(xs)
+
+val o: AnyVal = {}
+o["list"] = [5]
+push(o["list"], "six")
+o["obj"] = { "q": [6] }
+push(o["obj"]["q"], false)
+print(o)
+
+val flag = true
+val i: AnyVal = if flag then { "a": [1] } else [2]
+push(i["a"], "if")
+print(i)
+
+val mt: AnyVal = match 1
+  is Int32 => { "m": [1] }
+  else => [3]
+push(mt["m"], "match")
+print(mt)
+
+val mm: { String: AnyVal } = { "p": [1], "q": { "r": [2] } }
+val mv: AnyVal = mm
+push(mv["p"], "x")
+push(mv["q"]["r"], "y")
+print(mm)
+
+val h: H = { "extra": { "z": [1] }, "n": 1 }
+push(h["extra"]["z"], "w")
+print(h)
+
+val rows: AnyVal = [{ "v": [1], "w": 1 }]
+push(rows[0]["v"], "r")
+rows[0]["w"] = "w"
+print(rows)
+
+val withDefault = (v: AnyVal = { "d": [1] }) =>
+  push(v["d"], "s")
+  print(v)
+withDefault()
+
+val spread: AnyVal = { ...{ "s": [1] }, "l": [2] }
+push(spread["s"], "a")
+push(spread["l"], "b")
+print(spread)
+"##;
+    assert_eq!(
+        run(src),
+        vec![
+            "{\"xs\": [1, 2, \"x\"]}",
+            "{\"a\": {\"b\": [1, \"y\"]}}",
+            "{\"r\": [true, 1], \"n\": [[1.5, \"z\"]]}",
+            "{\"early\": [1, \"q\"]} {\"late\": [2, \"q\"]}",
+            "[[4, \"s\"], {\"k\": [5, \"s\"]}]",
+            "{\"list\": [5, \"six\"], \"obj\": {\"q\": [6, false]}}",
+            "{\"a\": [1, \"if\"]}",
+            "{\"m\": [1, \"match\"]}",
+            "{\"p\": [1, \"x\"], \"q\": {\"r\": [2, \"y\"]}}",
+            "{\"extra\": {\"z\": [1, \"w\"]}, \"n\": 1}",
+            "[{\"v\": [1, \"r\"], \"w\": \"w\"}]",
+            "{\"d\": [1, \"s\"]}",
+            "{\"s\": [1, \"a\"], \"l\": [2, \"b\"]}",
+        ]
+    );
+}
+
+#[test]
+fn test_a_typed_list_seen_as_anyval_keeps_its_element_type() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { map } from "std/iter"
+import { async, await } from "std/async"
+
+val typed: Int32[] = [1]
+val message = (r: Null | Error) =>
+  if r is Error then print(r["message"]) else print("stored")
+
+message(async((): Null =>
+  val xs: Int32[] = [1]
+  val held: AnyVal = { "xs": xs }
+  push(held["xs"], "x")
+).await())
+message(async((): Null =>
+  val mapped: AnyVal = [1, 2].map(x => x)
+  push(mapped, "x")
+).await())
+"##;
+    assert_eq!(run(src), vec!["Runtime error: cannot store a String into a flat Int32 array"; 2]);
+}
