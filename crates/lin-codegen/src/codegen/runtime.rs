@@ -68,6 +68,9 @@ const MEMORY_KIND_ID: u32 = 95;
 impl<'ctx> RuntimeFns<'ctx> {
     /// Replace the map writers with the ones that look for a read-only copy (`lin_view_as`).
     pub(crate) fn check_map_writes(&mut self, module: &Module<'ctx>) {
+        if std::mem::replace(&mut self.map_writes_checked, true) {
+            return;
+        }
         let checked = |f: FunctionValue<'ctx>| {
             let name = format!("{}_checked", f.get_name().to_string_lossy());
             module.get_function(&name).unwrap_or_else(|| module.add_function(&name, f.get_type(), None))
@@ -253,6 +256,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     /// Typed index-signature map `{ K: V }` (ADR-026 + numeric-key): the hashed `LinMap` container.
     pub map_alloc: FunctionValue<'ctx>,
     pub map_set: FunctionValue<'ctx>,
+    /// Whether `check_map_writes` has replaced the map writers.
+    map_writes_checked: bool,
     pub map_get: FunctionValue<'ctx>,
     pub map_release: FunctionValue<'ctx>,
     /// `lin_union_force_to_map(tv: ptr) -> *LinMap` — normalise a union/AnyVal boxed source to a
@@ -689,6 +694,7 @@ impl<'ctx> RuntimeFns<'ctx> {
         );
 
         Self {
+            map_writes_checked: false,
             string_length,
             string_eq,
             print,
@@ -913,5 +919,38 @@ fn define_inline_unbox_bodies<'ctx>(
         let r2 = b.build_select(is_signed, from_s, r1, "r2").unwrap().into_float_value();
         let r = b.build_select(is_f32, wide, r2, "r").unwrap();
         b.build_return(Some(&r)).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod exported_tests {
+    use super::*;
+
+    fn runtime_sources(dir: &std::path::Path, out: &mut String) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                runtime_sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push_str(&std::fs::read_to_string(path).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn every_declared_runtime_function_is_defined_by_the_runtime() {
+        let context = Context::create();
+        let module = context.create_module("t");
+        let mut runtime = RuntimeFns::new(&context, &module);
+        runtime.check_map_writes(&module);
+        runtime.check_map_writes(&module);
+        let mut sources = String::new();
+        runtime_sources(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../lin-runtime/src")), &mut sources);
+        let missing: Vec<String> = module
+            .get_functions()
+            .map(|f| f.get_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("lin_") && !sources.contains(&format!("fn {n}(")) && !sources.contains(&format!("fn {n}<")))
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
     }
 }
