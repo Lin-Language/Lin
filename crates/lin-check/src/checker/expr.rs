@@ -5189,6 +5189,17 @@ pub(crate) fn type_mentions_generic_tv(ty: &Type) -> bool {
     }
 }
 
+/// As `type_mentions_generic_tv`, but a type parameter of an enclosing generic function counts as
+/// known: inside its body it is one fixed type, not something a call still has to solve.
+pub(crate) fn type_mentions_unsolved_tv(ty: &Type) -> bool {
+    match ty {
+        Type::TypeVar(id) => *id != u32::MAX && !crate::compat::is_rigid_type_param(*id),
+        Type::Array(inner) => type_mentions_unsolved_tv(inner),
+        Type::FixedArray(elems) => elems.iter().any(type_mentions_unsolved_tv),
+        other => type_mentions_generic_tv(other),
+    }
+}
+
 /// Extract a compile-time i64 from an integer-literal key expression.
 /// Accepts bare `IntLit(v)` and the negation form `UnaryOp(Neg, v)` so that
 /// `{ -1: … }` is recognised as key `-1` (§5.1.1 disambiguation rule).

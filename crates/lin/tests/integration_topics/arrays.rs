@@ -7137,3 +7137,50 @@ numbers(numberRow(nums))
         "1.0",
     ]);
 }
+
+/// Each result is indexed and walked again: printing alone reads a wrongly stored element correctly.
+#[test]
+fn test_reading_from_every_combinator_result() {
+    let src = include_str!("../fixtures/combinator_reads.lin");
+    let want: Vec<String> = include_str!("../fixtures/combinator_reads.out").lines().map(String::from).collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// A tuple literal built from a generic function's own type parameter is a tuple, not a `T[]`.
+const GENERIC_TUPLE_LITERAL_SRC: &str = r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { push, set } from "std/array"
+type R = { "n": Int32, "s": String }
+val viaPush = <T>(a: T, b: T): [T, T][] =>
+  val l: [T, T][] = []
+  l.push([a, b])
+  return l
+val viaIndex = <T>(a: T, b: T): [T, T][] =>
+  val l: [T, T][] = [[a, a]]
+  l[0] = [a, b]
+  return l
+val viaSet = <T>(a: T, b: T): [T, T][] =>
+  val l: [T, T][] = [[a, a]]
+  set(l, 0, [a, b])
+  return l
+val x: R = { "n": 1, "s": "x" }
+val y: R = { "n": 2, "s": "y" }
+print(viaPush(x, y)[0][1]["s"])
+print(viaIndex(x, y)[0][1]["n"])
+print(viaSet(x, y).map(p => p[0]["n"] + p[1]["n"]))
+print(viaPush(1, 2)[0][1])
+print(viaIndex(1.5, 2.5)[0][1])
+print(viaSet("a", "b").map(p => p[1]))
+"#;
+
+#[test]
+fn test_tuple_literal_of_an_enclosing_type_parameter_is_a_tuple() {
+    let want: Vec<String> = ["y", "2", "[3]", "2", "2.5", r#"["b"]"#].iter().map(|s| s.to_string()).collect();
+    assert_eq!(run(GENERIC_TUPLE_LITERAL_SRC), want);
+    if let Some(out) = run_asan_case(GENERIC_TUPLE_LITERAL_SRC, true, true) {
+        assert_eq!(out, want);
+    }
+}

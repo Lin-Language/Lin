@@ -1014,7 +1014,7 @@ impl Checker {
                         };
                         let tuple_lit_target: Option<Type> =
                             if matches!(arg, Expr::Array(elems, _, _) if !elems.is_empty())
-                                && !super::expr::type_mentions_generic_tv(&substituted_param)
+                                && !super::expr::type_mentions_unsolved_tv(&substituted_param)
                             {
                                 match &substituted_param {
                                     t if is_tuple_shaped(t) => Some(t.clone()),
