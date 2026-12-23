@@ -135,6 +135,7 @@ unsafe fn get_or_build_descriptors(
     for (i, (name, nkind, nested)) in field_schema.iter().enumerate() {
         crate::sealed::push_named_row(&mut named_blob, offsets[i] as u32, *nkind, *nested as u64, name);
     }
+    crate::sealed::index_named_rows(&mut named_blob);
     let named_ptr: *const u8 = crate::sealed::leak_descriptor(named_blob).as_ptr();
 
     // ----- Heap descriptor blob -----

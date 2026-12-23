@@ -143,6 +143,8 @@ reconciliation bug and the work never converged (an end-to-end variant measured 
 4. `AnyVal` (formerly `Json`) cannot hold a handle or function, so no handle ever needs a dynamic encoding.
 5. Genuinely dynamic string-keyed objects are hashed `LinMap`s (`TAG_MAP`); the association-list `LinObject` is
    gone.
+6. A parsed object is a record. A lookup by name reads its descriptor's rows in order, or, for a descriptor built at
+   run time with more than 16 fields, a hashed index appended to it (`index_named_rows`).
 
 **Consequences.** The reconciliation problem was deleted rather than patched; `repr.rs` keeps a small carry-class
 analysis for sum nodes, nullable forms and tail-call coercions, checked by § Declared representations. Measured on RAPTOR the reset
