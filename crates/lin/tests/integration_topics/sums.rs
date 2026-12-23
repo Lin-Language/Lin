@@ -12180,11 +12180,10 @@ print(m)
         r#"{"k": {"kind": "q", "w": 6}}"#,
         r#"{"k": {"kind": "q", "w": 7}}"#,
     ];
-    // The exact verifier does not model `values()` pushing a sum node, which the list takes over.
-    if let Some(out) = run_asan_case_full(src, None, false, false, false) {
+    if let Some(out) = run_asan_case(src, false, false) {
         assert_eq!(out, want);
     }
-    if let Some(out) = run_asan_case_full(src, None, true, true, false) {
+    if let Some(out) = run_asan_case(src, true, true) {
         assert_eq!(out, want);
     }
 }
