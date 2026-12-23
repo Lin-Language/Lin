@@ -7305,23 +7305,30 @@ print(h["p"]["x"])
 // ── #320 second review ──────────────────────────────────────────────────────────────────────
 
 #[test]
-fn test_s7b_record_boxed_into_a_union_of_another_layout_is_heap_allocated() {
-    // Codegen boxes a packed record BY POINTER into any union that passes `union_keeps_record_packed`,
-    // whatever the source's layout; the escape analysis shares that gate, so `{a, b}` returned as
-    // `{a} | String` must not be stack allocated.
+fn test_s7b_record_boxed_into_a_union_of_another_layout_is_copied() {
+    // Codegen and the escape analysis share `union_keeps_record_packed`: `{a, b}` returned as
+    // `{a} | String` is copied into a map, so `r` itself does not escape, while a record of the
+    // member's own layout is boxed by pointer and must not be stack allocated.
     let src = r#"import { print } from "std/io"
 val f = (n: Int32): { "a": Int32 } | String =>
   val r = { "a": n, "b": n }
+  return r
+val g = (n: Int32): { "a": Int32 } | String =>
+  val r = { "a": n }
   return r
 val x = f(3)
 match x
   is String => print("s")
   else => print(x["a"])
+val y = g(4)
+match y
+  is String => print("s")
+  else => print(y["a"])
 "#;
     let ir = build_ir(src);
-    let f = ir_function(&ir, "f");
-    assert!(!f.contains("sealed_stack"), "the escaping record must not live on the stack:\n{f}");
-    assert_eq!(run_rc_strict(src), vec!["3"]);
+    let g = ir_function(&ir, "g");
+    assert!(!g.contains("sealed_stack"), "the escaping record must not live on the stack:\n{g}");
+    assert_eq!(run_rc_strict(src), vec!["3", "4"]);
 }
 
 /// Stage 8 review (#325): a FIELD WRITE whose value needs a representation change must not take an

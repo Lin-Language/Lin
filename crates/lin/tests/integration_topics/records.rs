@@ -11287,3 +11287,154 @@ print(u)
 "#);
     assert_eq!(out, [r#"{"type": "error", "message": "bound"}"#, r#"{"type": "error", "message": "listed"}"#]);
 }
+
+#[test]
+fn test_a_record_is_shared_with_every_union_it_is_put_into() {
+    let members = [
+        ("Error", true),
+        ("Null", true),
+        ("String", true),
+        ("Int32", true),
+        ("Boolean", true),
+        ("Float64", true),
+        ("Int32[]", true),
+        ("R[]", true),
+        ("{ String: Int32 }", false),
+        ("Other", true),
+        ("Error | Null", true),
+        ("Error | String", true),
+        ("Error | Other", true),
+    ];
+    for (member, shared) in members {
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ toJson }} from "std/json"
+type R = {{ "x": Int32, "y": Int32 }}
+type Other = {{ "n": String }}
+type U = R | {member}
+val p: R = {{ "x": 1, "y": 2 }}
+val u: U = p
+p["x"] = 99
+print(u)
+if u is R then u["y"] = 7
+print(p)
+val back: R = {{ "x": 99, "y": 7 }}
+print(u == back)
+print(toJson(u))
+"#
+        ));
+        let want: [&str; 4] = if shared {
+            [r#"{"x": 99, "y": 2}"#, r#"{"x": 99, "y": 7}"#, "true", r#"{"x":99,"y":7}"#]
+        } else {
+            [r#"{"x": 1, "y": 2}"#, r#"{"x": 99, "y": 2}"#, "false", r#"{"x":1,"y":7}"#]
+        };
+        assert_eq!(out, want, "R | {member}");
+    }
+}
+
+#[test]
+fn test_a_record_stored_in_a_place_typed_as_a_union_is_shared() {
+    let places = [
+        ("variable", "val u: U = p", "u"),
+        ("module var", "g = p", "g"),
+        ("captured var", "var u: U = \"\"\n  val put = (): Null => u = p\n  put()", "u"),
+        ("map literal", "val m: { String: U } = { \"k\": p }", "m[\"k\"]"),
+        ("computed key", "val m: { String: U } = { \"${1}\": p }", "m[\"1\"]"),
+        ("map store", "val m: { String: U } = {}\n  m[\"k\"] = p", "m[\"k\"]"),
+        ("integer map store", "val m: { Int32: U } = {}\n  m[1] = p", "m[1]"),
+        ("nested map store", "val m: { String: { String: U } } = {}\n  m[\"a\"][\"k\"] = p", "m[\"a\"][\"k\"]"),
+        (
+            "optional map store",
+            "var o: { String: U } | Null = null\n  o = {}\n  val m: { String: U } = o ?? {}\n  m[\"k\"] = p",
+            "m[\"k\"]",
+        ),
+        ("map spread", "val a: { String: U } = { \"k\": p }\n  val m: { String: U } = { ...a }", "m[\"k\"]"),
+        ("mapValues", "val a: { String: U } = { \"k\": p }\n  val m = mapValues(a, v => v)", "m[\"k\"]"),
+        ("fromEntries", "val es: [String, U][] = [[\"k\", p]]\n  val m = fromEntries(es)", "m[\"k\"]"),
+        ("generic store", "val v: U = p\n  val m = keep({}, v)", "m[\"k\"]"),
+        ("record field", "val b: Box = { \"f\": p }", "b[\"f\"]"),
+        ("record field store", "val b: Box = { \"f\": \"\" }\n  b[\"f\"] = p", "b[\"f\"]"),
+        ("tuple literal", "val t: [U, Int32] = [p, 1]", "t[0]"),
+        ("tuple store", "val t: [U, Int32] = [\"\", 1]\n  t[0] = p", "t[0]"),
+        ("list literal", "val xs: U[] = [p]", "xs[0]"),
+        ("list push", "val xs: U[] = []\n  push(xs, p)", "xs[0]"),
+        ("list store", "val xs: U[] = [\"\"]\n  xs[0] = p", "xs[0]"),
+        ("list set", "val xs: U[] = [\"\"]\n  set(xs, 0, p)", "xs[0]"),
+        ("return", "val u = same(p)", "u"),
+        ("default", "val u = orElse(p)", "u"),
+    ];
+    let mut source = String::from(
+        r#"
+import { print } from "std/io"
+import { push, set } from "std/array"
+import { fromEntries, mapValues } from "std/object"
+type R = { "x": Int32 }
+type U = R | String
+type Box = { "f": U }
+var g: U = ""
+val same = (p: R): U => p
+val orElse = (p: R, u: U = p): U => u
+val keep = <T>(m: { String: T }, v: T): { String: T } =>
+  m["k"] = v
+  return m
+"#,
+    );
+    for (i, (name, store, read)) in places.iter().enumerate() {
+        source.push_str(&format!(
+            r#"
+val place{i} = (p: R): Null =>
+  {store}
+  val got = {read}
+  if got is R then got["x"] = 55
+  val there = p["x"]
+  p["x"] = 56
+  val again = {read}
+  if again is R then print("{name} ${{there}} ${{again["x"]}}")
+place{i}({{ "x": 1 }})
+"#
+        ));
+    }
+    let want: Vec<String> = places.iter().map(|(name, ..)| format!("{name} 55 56")).collect();
+    assert_eq!(run(&source), want);
+}
+
+#[test]
+fn test_a_record_of_narrower_field_types_is_copied_into_a_union_of_records() {
+    let out = run(r#"
+import { print } from "std/io"
+type P = { "k": String | Null }
+type Q = { "n": Int32 }
+val clear = (u: P | Q): Null =>
+  if u is P then u["k"] = null
+  print(u)
+val make = (): { "k": String } => { "k": "a" }
+clear(make())
+val n: P = { "k": "z" }
+clear(n)
+print(n)
+"#);
+    assert_eq!(out, [r#"{"k": null}"#, r#"{"k": null}"#, r#"{"k": null}"#]);
+}
+
+#[test]
+fn test_a_write_through_a_converted_copy_into_a_union_of_records_is_refused() {
+    for other in ["String", "Other"] {
+        let err = run_expect_err(&format!(
+            r#"
+type User = {{ "name": String, "age": Int32 }}
+type Named = {{ "name": String }}
+type Other = {{ "n": Int32 }}
+val rename = (n: Named | {other}): Null =>
+  if n is Named then
+    n["name"] = "Bob"
+  return null
+val user: User = {{ "name": "Al", "age": 3 }}
+rename(user)
+"#
+        ));
+        for wanted in ["`user` is a User", "that write would not reach `user`"] {
+            assert!(err.contains(wanted), "{other}: {wanted}: {err}");
+        }
+    }
+}

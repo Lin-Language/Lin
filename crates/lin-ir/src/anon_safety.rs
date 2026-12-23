@@ -182,11 +182,17 @@ fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
     if same_shape(&f, &t) || same_shape(&t, &f) {
         return false;
     }
-    // A record put into `R | Error` is converted as it would be into `R`.
-    if let Type::Union(ms) = &t {
-        let (errors, others): (Vec<&Type>, Vec<&Type>) = ms.iter().partition(|m| unfolded(m).is_error_shape());
-        if let ([record], false, Type::Object { .. }) = (others.as_slice(), errors.is_empty(), &f) {
-            return !f.is_error_shape() && conversion_copies_at(&f, record, depth + 1);
+    // A record put into a union whose other members could never take it is converted as it would be
+    // into the record members.
+    if let (Type::Object { fields, .. }, Type::Union(ms)) = (&f, &t) {
+        let (records, others): (Vec<Type>, Vec<Type>) =
+            ms.iter().map(|m| unfolded(m)).partition(|m| Type::sealed_fields(m).is_some());
+        let into: Vec<&Type> = records
+            .iter()
+            .filter(|m| Type::sealed_fields(m).is_some_and(|want| want.keys().all(|k| fields.contains_key(k))))
+            .collect();
+        if !into.is_empty() && others.iter().all(|m| m.never_detaches(fields)) {
+            return into.iter().all(|record| conversion_copies_at(&f, record, depth + 1));
         }
     }
     match (&f, &t) {

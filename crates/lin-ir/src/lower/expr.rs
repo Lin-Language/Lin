@@ -1920,6 +1920,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             None
                         };
                         let v = retagged_v.as_ref().unwrap_or(v);
+                        let entered = match ty {
+                            Type::Map { value, .. } => entering_slot(v, value),
+                            _ => None,
+                        };
+                        let v = entered.as_ref().unwrap_or(v);
                         let t = lower_expr(v, builder, ctx);
                         let vty = v.ty();
                         let target = match ty {
@@ -2003,6 +2008,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     lin_check::typed_ir::ObjEntry::Computed(ci) => {
                         let (key_expr, val_expr) = &computed_fields[ci];
                         let kt = lower_expr(key_expr, builder, ctx);
+                        let entered = match ty {
+                            Type::Map { value, .. } => entering_slot(val_expr, value),
+                            _ => None,
+                        };
+                        let val_expr = entered.as_ref().unwrap_or(val_expr);
                         let vt = lower_expr(val_expr, builder, ctx);
                         // Like a static field value: a SEALED scalar record value is a packed
                         // struct, not a LinMap — materialize it (sealed→AnyVal Coerce) before it is
@@ -3057,6 +3067,14 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
                 None => value,
             };
+            let entering_box;
+            let value: &Box<TypedExpr> = match slot_type(obj_ty, key).and_then(|slot| entering_slot(value, slot)) {
+                Some(e) => {
+                    entering_box = Box::new(e);
+                    &entering_box
+                }
+                None => value,
+            };
             let key_ty = key.ty();
             let val_ty = value.ty();
             // SUM-NODE FIELD WRITE: `a["f"] = v` with `a` a sum-typed place the checker narrowed to one
@@ -3685,3 +3703,35 @@ fn for_each_stmt_expr(stmt: &TypedStmt, f: &mut dyn FnMut(&TypedExpr)) {
     crate::monomorphize::for_each_child_stmt(stmt, f);
 }
 
+
+/// The declared type of the list element or map value a store to `container[key]` writes.
+fn slot_type<'a>(container: &'a Type, key: &TypedExpr) -> Option<&'a Type> {
+    match container {
+        Type::Map { value, .. } => Some(value),
+        Type::Array(elem) => Some(elem),
+        Type::FixedArray(elems) => match key {
+            TypedExpr::IntLit(i, _, _) => elems.get(usize::try_from(*i).ok()?),
+            _ => None,
+        },
+        Type::Union(members) => {
+            let mut rest = members.iter().filter(|m| !matches!(m, Type::Null));
+            match (rest.next(), rest.next()) {
+                (Some(only), None) => slot_type(only, key),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A record stored into a slot of a union that holds it by pointer enters the union first, as at any
+/// other boundary: stored as it is, it would be copied into a map.
+fn entering_slot(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
+    let from = value.ty();
+    slot.union_keeps_record_packed(&from).then(|| TypedExpr::Coerce {
+        expr: Box::new(value.clone()),
+        from,
+        to: slot.clone(),
+        span: value.span(),
+    })
+}
