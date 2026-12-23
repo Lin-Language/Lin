@@ -68,6 +68,9 @@ fn index_expr<'a>(e: &'a TypedExpr, ix: &mut ModIndex<'a>) {
             ix.narrowed = true;
         }
     }
+    if let TypedExpr::IndexSet { obj_ty, .. } = e {
+        ix.converting_call |= crate::anon_safety::is_choice(obj_ty);
+    }
     if let TypedExpr::Call { func, args, .. } = e {
         if !ix.converting_call {
             if let Type::Function { params, .. } = func.ty() {
@@ -502,13 +505,17 @@ impl<'a> Pass<'a> {
             }
             let may = may_hold_wider(caller, declared);
             let returned = path.starts_with(crate::anon_safety::RETURNED_COPY);
+            let choice = crate::anon_safety::is_choice(declared);
             let message = match (may, returned) {
+                (false, false) if choice => format!("this writes to a copy: putting a {caller} into a `{declared}` copies it, so the write would not reach the original value"),
                 (true, true) => format!("this write may go to a copy: the function returns a {caller} as its declared `{declared}`, which holds exactly its own fields, so the result is a copy unless the function built it as exactly that type"),
                 (false, true) => format!("this writes to a copy: the function returns a {caller} that it converts to its declared `{declared}` (which holds exactly its own fields), so the write would not reach the {caller}"),
                 (true, false) => format!("this write may go to a copy: the value is a {caller} narrowed to `{declared}`, which holds exactly its own fields, so it is a copy unless the value was built as exactly that type"),
                 (false, false) => format!("this writes to a copy: the value is a {caller} that was converted to a `{declared}` (which holds exactly its own fields), so the write would not reach the original value"),
             };
-            let help = if returned {
+            let help = if choice {
+                "put a copy of your own into the union (`{ ...value }`), or give the union a member that types the value's fields as they are, which shares it".to_string()
+            } else if returned {
                 format!("declare the function's return type as `{caller}` so it returns the record itself, or have the function build its own copy of it (`{{ ...value }}`)")
             } else {
                 format!("write through the name that was tested (`name[\"field\"] = ..` changes the original), or make the copy explicit with an annotation (`val copy: {declared} = ..`)")
@@ -524,7 +531,8 @@ impl<'a> Pass<'a> {
     /// origin includes the inline return type, so a write through the result is a warning.
     fn returned_copy(&self, key: &str, def: &TypedExpr) -> Option<(Type, Type)> {
         let TypedExpr::Function { params, body, ret_type, .. } = def else { return None };
-        if !matches!(unfolded(ret_type), Type::Object { .. }) {
+        let choice = crate::anon_safety::is_choice(ret_type);
+        if !matches!(unfolded(ret_type), Type::Object { .. }) && !choice {
             return None;
         }
         let ix = self.index_of(key);
@@ -535,7 +543,7 @@ impl<'a> Pass<'a> {
             let inner = strip_coerce(leaf);
             let is_param = |slot: usize| params.iter().any(|p| p.slot == slot);
             let shared = match inner {
-                TypedExpr::LocalGet { slot, .. } => outer.contains(slot) && !is_param(*slot),
+                TypedExpr::LocalGet { slot, .. } => is_param(*slot) == choice && (choice || outer.contains(slot)),
                 TypedExpr::FieldGet { .. } | TypedExpr::Index { .. } => root_slot(inner).is_some_and(|r| outer.contains(&r) || is_param(r)),
                 TypedExpr::Call { func, .. } => matches!(self.resolve(key, func), Res::Def { .. }) && !self.is_fresh_result(key, inner, 0),
                 _ => false,
@@ -552,7 +560,7 @@ impl<'a> Pass<'a> {
         if origins.is_empty() {
             return None;
         }
-        if exact {
+        if exact && !choice {
             let Type::Object { fields, .. } = unfolded(ret_type) else { return None };
             origins.push(Type::object_sealing(fields));
         }
@@ -719,7 +727,13 @@ impl<'a> Pass<'a> {
         };
         let may = may_hold_wider(&origin, &declared);
         let sum = Type::sum_type_eligible(&unfolded(&declared));
-        let holds = if sum { "a sum, which stores its own copy of a variant's fields" } else { "which holds exactly its own fields" };
+        let holds = if sum {
+            "a sum, which stores its own copy of a variant's fields"
+        } else if crate::anon_safety::is_choice(&declared) {
+            "a union that has to copy it"
+        } else {
+            "which holds exactly its own fields"
+        };
         let message = if may {
             format!("{who} is a {origin}, and {callee} takes a `{declared}`, {holds}, so the call may pass a copy of {who}; {callee} writes `{pname}{path}`, and that write may not reach {who}")
         } else {
@@ -727,7 +741,9 @@ impl<'a> Pass<'a> {
         };
         let d = lost_write(span, may, message);
         let d = if same_file { d.with_note(w.span, format!("the write through `{}`", pname)) } else { d };
-        let help = if sum {
+        let help = if !sum && crate::anon_safety::is_choice(&declared) {
+            format!("put a copy of your own into the union (`{{ ...{copy_of} }}`), or give the union a member that types {who}'s fields as they are, which shares it")
+        } else if sum {
             format!("a sum value is its own node, not the `{origin}` record it was built from, so no parameter of the sum type can share {who}: take the variant where the function writes (`{pname}: {origin}`), or build the sum first (`val sum: {declared} = {copy_of}`), pass that and read the result from `sum`")
         } else {
             format!("to change {who}, declare the parameter with an inline record type (`{pname}: {inline}`), which shares the caller's record; to change a copy, make it first (`val copy: {declared} = {copy_of}`) and pass that", inline = inline_type(&declared))

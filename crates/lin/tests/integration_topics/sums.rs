@@ -7771,8 +7771,8 @@ var mj: AnyVal = bs
 mj[2] = { "id": 77, "shape": { "kind": "s", "w": 3, "h": 4 } }
 print(toString(mj))
 
-// 5. a record of a DIFFERENT layout (reordered fields) set through AnyVal: rebuilt through a map, the sum
-// field is packed from the boxed source by the sum's projector
+// 5. a record declared with reordered fields set through AnyVal: the array holds that record, which keeps
+// its own field order
 type BR = { "shape": Shape, "id": Int32 }
 val br: BR = { "shape": { "kind": "c", "r": 9 }, "id": 9 }
 var rj: AnyVal = bs
@@ -7787,7 +7787,7 @@ print(toString(rj))
             r#"[{"inner": {"s": {"kind": "c", "r": 1}, "k": 1}, "n": 1}, {"inner": {"s": {"kind": "c", "r": 1}, "k": 1}, "n": 1}]"#,
             r#"[1, 1]"#,
             r#"[{"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 77, "shape": {"kind": "s", "w": 3, "h": 4}}, {"id": 3, "shape": {"kind": "s", "w": 3, "h": 2}}]"#,
-            r#"[{"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 77, "shape": {"kind": "s", "w": 3, "h": 4}}, {"id": 9, "shape": {"kind": "c", "r": 9}}]"#,
+            r#"[{"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 77, "shape": {"kind": "s", "w": 3, "h": 4}}, {"shape": {"kind": "c", "r": 9}, "id": 9}]"#,
         ]
     );
 }

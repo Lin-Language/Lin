@@ -11352,32 +11352,12 @@ print(clear(lit))
 }
 
 #[test]
-fn test_a_write_through_a_converted_copy_into_a_union_with_error_is_refused() {
-    let err = run_expect_err(
-        r#"
-type User = { "name": String, "age": Int32 }
-type Named = { "name": String }
-val rename = (n: Named | Error): Null =>
-  if n is Named then
-    n["name"] = "Bob"
-  return null
-val user: User = { "name": "Al", "age": 3 }
-rename(user)
-"#,
-    );
-    for wanted in ["`user` is a User", "that write would not reach `user`"] {
-        assert!(err.contains(wanted), "{wanted}: {err}");
-    }
-}
-
-#[test]
 fn test_a_write_through_an_error_narrowed_record_reaches_the_union() {
     let out = run(r#"
 import { print } from "std/io"
 import { push } from "std/array"
 type Msg = { "type": String, "message": String }
-val m: Msg = { "type": "error", "message": "one" }
-val u: Msg | Error = m
+val u: Msg | Error = { "type": "error", "message": "one" }
 if u is Error then
   val e: Error = u
   e["message"] = "bound"
@@ -11388,4 +11368,253 @@ errs[0]["message"] = "listed"
 print(u)
 "#);
     assert_eq!(out, [r#"{"type": "error", "message": "bound"}"#, r#"{"type": "error", "message": "listed"}"#]);
+}
+
+#[test]
+fn test_a_record_is_shared_with_every_union_it_is_put_into() {
+    let members = [
+        ("Error", true),
+        ("Null", true),
+        ("String", true),
+        ("Int32", true),
+        ("Boolean", true),
+        ("Float64", true),
+        ("Int32[]", true),
+        ("R[]", true),
+        ("{ String: Int32 }", false),
+        ("Other", true),
+        ("Error | Null", true),
+        ("Error | String", true),
+        ("Error | Other", true),
+    ];
+    for (member, shared) in members {
+        let write = if shared { "if u is R then u[\"y\"] = 7" } else { "" };
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ toJson }} from "std/json"
+type R = {{ "x": Int32, "y": Int32 }}
+type Other = {{ "n": String }}
+type U = R | {member}
+val p: R = {{ "x": 1, "y": 2 }}
+val u: U = p
+p["x"] = 99
+print(u)
+{write}
+print(p)
+val back: R = {{ "x": 99, "y": 7 }}
+print(u == back)
+print(toJson(u))
+"#
+        ));
+        let want: [&str; 4] = if shared {
+            [r#"{"x": 99, "y": 2}"#, r#"{"x": 99, "y": 7}"#, "true", r#"{"x":99,"y":7}"#]
+        } else {
+            [r#"{"x": 1, "y": 2}"#, r#"{"x": 99, "y": 2}"#, "false", r#"{"x":1,"y":2}"#]
+        };
+        assert_eq!(out, want, "R | {member}");
+    }
+}
+
+#[test]
+fn test_a_record_stored_in_a_place_typed_as_a_union_is_shared() {
+    let places = [
+        ("variable", "val u: U = p", "u"),
+        ("module var", "g = p", "g"),
+        ("captured var", "var u: U = \"\"\n  val put = (): Null => u = p\n  put()", "u"),
+        ("map literal", "val m: { String: U } = { \"k\": p }", "m[\"k\"]"),
+        ("computed key", "val m: { String: U } = { \"${1}\": p }", "m[\"1\"]"),
+        ("map store", "val m: { String: U } = {}\n  m[\"k\"] = p", "m[\"k\"]"),
+        ("integer map store", "val m: { Int32: U } = {}\n  m[1] = p", "m[1]"),
+        ("nested map store", "val m: { String: { String: U } } = {}\n  m[\"a\"][\"k\"] = p", "m[\"a\"][\"k\"]"),
+        (
+            "optional map store",
+            "var o: { String: U } | Null = null\n  o = {}\n  val m: { String: U } = o ?? {}\n  m[\"k\"] = p",
+            "m[\"k\"]",
+        ),
+        ("map spread", "val a: { String: U } = { \"k\": p }\n  val m: { String: U } = { ...a }", "m[\"k\"]"),
+        ("mapValues", "val a: { String: U } = { \"k\": p }\n  val m = mapValues(a, v => v)", "m[\"k\"]"),
+        ("fromEntries", "val es: [String, U][] = [[\"k\", p]]\n  val m = fromEntries(es)", "m[\"k\"]"),
+        ("generic store", "val v: U = p\n  val m = keep({}, v)", "m[\"k\"]"),
+        ("record field", "val b: Box = { \"f\": p }", "b[\"f\"]"),
+        ("record field store", "val b: Box = { \"f\": \"\" }\n  b[\"f\"] = p", "b[\"f\"]"),
+        ("tuple literal", "val t: [U, Int32] = [p, 1]", "t[0]"),
+        ("tuple store", "val t: [U, Int32] = [\"\", 1]\n  t[0] = p", "t[0]"),
+        ("list literal", "val xs: U[] = [p]", "xs[0]"),
+        ("list push", "val xs: U[] = []\n  push(xs, p)", "xs[0]"),
+        ("list store", "val xs: U[] = [\"\"]\n  xs[0] = p", "xs[0]"),
+        ("list set", "val xs: U[] = [\"\"]\n  set(xs, 0, p)", "xs[0]"),
+        ("return", "val u = same(p)", "u"),
+        ("default", "val u = orElse(p)", "u"),
+    ];
+    let mut source = String::from(
+        r#"
+import { print } from "std/io"
+import { push, set } from "std/array"
+import { fromEntries, mapValues } from "std/object"
+type R = { "x": Int32 }
+type U = R | String
+type Box = { "f": U }
+var g: U = ""
+val same = (p: R): U => p
+val orElse = (p: R, u: U = p): U => u
+val keep = <T>(m: { String: T }, v: T): { String: T } =>
+  m["k"] = v
+  return m
+"#,
+    );
+    for (i, (name, store, read)) in places.iter().enumerate() {
+        source.push_str(&format!(
+            r#"
+val place{i} = (p: R): Null =>
+  {store}
+  val got = {read}
+  if got is R then got["x"] = 55
+  val there = p["x"]
+  p["x"] = 56
+  val again = {read}
+  if again is R then print("{name} ${{there}} ${{again["x"]}}")
+place{i}({{ "x": 1 }})
+"#
+        ));
+    }
+    let want: Vec<String> = places.iter().map(|(name, ..)| format!("{name} 55 56")).collect();
+    assert_eq!(run(&source), want);
+}
+
+#[test]
+fn test_a_record_of_narrower_field_types_is_copied_into_a_union_of_records() {
+    let out = run(r#"
+import { print } from "std/io"
+type P = { "k": String | Null }
+type Q = { "n": Int32 }
+val clear = (u: P | Q): Null =>
+  if u is P then u["k"] = null
+  print(u)
+val make = (): { "k": String } => { "k": "a" }
+clear(make())
+val n: P = { "k": "z" }
+clear(n)
+print(n)
+"#);
+    assert_eq!(out, [r#"{"k": null}"#, r#"{"k": null}"#, r#"{"k": null}"#]);
+}
+
+/// Every way of putting `w` into a place typed `{U}` and then writing its `k` through it.
+const WRITES_THROUGH_A_UNION: [(&str, &str); 11] = [
+    ("top level", "val w: W = make()\nval u: {U} = w\nif u is P then u[\"k\"] = null\nprint(w[\"k\"])\n"),
+    ("in a function", "val f = (w: W): Null =>\n  val u: {U} = w\n  if u is P then u[\"k\"] = null\n  print(w[\"k\"])\nf(make())\n"),
+    ("match arm", "val w: W = make()\nval u: {U} = w\nmatch u\n  is P => u[\"k\"] = null\n  else => print(0)\nprint(w[\"k\"])\n"),
+    ("alias", "val w: W = make()\nval u: {U} = w\nif u is P then\n  val v = u\n  v[\"k\"] = null\nprint(w[\"k\"])\n"),
+    ("parameter", "val g = (u: {U}): Null =>\n  if u is P then u[\"k\"] = null\nval w: W = make()\ng(w)\nprint(w[\"k\"])\n"),
+    ("list element", "val w: W = make()\nval xs: ({U})[] = [w]\nval u = xs[0]\nif u is P then u[\"k\"] = null\nprint(w[\"k\"])\n"),
+    ("pushed element", "val w: W = make()\nval xs: ({U})[] = []\npush(xs, w)\nval u = xs[0]\nif u is P then u[\"k\"] = null\nprint(w[\"k\"])\n"),
+    ("map value", "val w: W = make()\nval m: { String: {U} } = { \"k\": w }\nval u = m[\"k\"]\nif u is P then u[\"k\"] = null\nprint(w[\"k\"])\n"),
+    ("map store", "val w: W = make()\nval m: { String: {U} } = {}\nm[\"k\"] = w\nval u = m[\"k\"]\nif u is P then u[\"k\"] = null\nprint(w[\"k\"])\n"),
+    ("record field", "type B = { \"f\": {U} }\nval w: W = make()\nval b: B = { \"f\": w }\nval u = b[\"f\"]\nif u is P then u[\"k\"] = null\nprint(w[\"k\"])\n"),
+    ("returned", "val same = (w: W): {U} => w\nval w: W = make()\nval u = same(w)\nif u is P then u[\"k\"] = null\nprint(w[\"k\"])\n"),
+];
+
+fn writing_through_a_union(w: &str, make: &str, union: &str, body: &str) -> String {
+    format!(
+        "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\ntype W = {w}\ntype P = {{ \"k\": String | Null }}\ntype Q = {{ \"n\": Int32 }}\nval make = (): W => {make}\n{}",
+        body.replace("{U}", union)
+    )
+}
+
+#[test]
+fn test_a_record_with_extra_fields_is_shared_with_a_union() {
+    for union in ["P | Q", "P | String", "P | Error"] {
+        for (form, body) in WRITES_THROUGH_A_UNION {
+            let source = writing_through_a_union(r#"{ "k": String | Null, "x": Int32 }"#, r#"{ "k": "a", "x": 1 }"#, union, body);
+            assert_eq!(run(&source), ["null"], "{union}, {form}");
+        }
+    }
+}
+
+#[test]
+fn test_every_write_through_a_copy_made_for_a_union_is_refused() {
+    for union in ["P | Q", "P | String", "P | Error", "P | { String: String }"] {
+        for (form, body) in WRITES_THROUGH_A_UNION {
+            let err = run_expect_err(&writing_through_a_union(r#"{ "k": String }"#, r#"{ "k": "a" }"#, union, body));
+            assert!(err.contains("cop"), "{union}, {form}: {err}");
+            assert!(err.contains("would not reach") || err.contains("may not reach"), "{union}, {form}: {err}");
+        }
+    }
+}
+
+#[test]
+fn test_a_record_stored_as_any_val_is_shared() {
+    let places = [
+        ("variable", "val a: AnyVal = p", "a"),
+        ("literal field", "val a: AnyVal = { \"f\": p }", "a[\"f\"]"),
+        ("nested literal", "val a: AnyVal = { \"f\": { \"g\": p } }", "a[\"f\"][\"g\"]"),
+        ("map literal", "val a: { String: AnyVal } = { \"k\": p }", "a[\"k\"]"),
+        ("map store", "val a: { String: AnyVal } = {}\n  a[\"k\"] = p", "a[\"k\"]"),
+        ("integer map store", "val a: { Int32: AnyVal } = {}\n  a[1] = p", "a[1]"),
+        ("list literal", "val a: AnyVal[] = [p]", "a[0]"),
+        ("list of literals", "val a: AnyVal[] = [{ \"f\": p }]", "a[0][\"f\"]"),
+        ("list store", "val a: AnyVal[] = [\"\"]\n  a[0] = p", "a[0]"),
+        ("store through any", "val a: AnyVal = [\"\"]\n  a[0] = p", "a[0]"),
+        ("pushed literal", "val a: AnyVal[] = []\n  push(a, { \"f\": p })", "a[0][\"f\"]"),
+        ("argument literal", "val a = same({ \"f\": p })", "a[\"f\"]"),
+    ];
+    let mut source = String::from(
+        "import { print } from \"std/io\"\nimport { push } from \"std/array\"\ntype R = { \"x\": Int32 }\nval same = (v: AnyVal): AnyVal => v\n",
+    );
+    for (i, (name, store, read)) in places.iter().enumerate() {
+        source.push_str(&format!(
+            r#"
+val place{i} = (p: R): Null =>
+  {store}
+  val got = {read}
+  got["x"] = 55
+  val there = p["x"]
+  p["x"] = 56
+  print("{name} ${{there}} ${{{read}}}")
+place{i}({{ "x": 1 }})
+"#
+        ));
+    }
+    let want: Vec<String> = places.iter().map(|(name, ..)| format!(r#"{name} 55 {{"x": 56}}"#)).collect();
+    assert_eq!(run(&source), want);
+}
+
+#[test]
+fn test_a_record_stored_as_any_val_keeps_its_fields() {
+    let err = run_expecting_fault(
+        r#"
+type R = { "x": Int32 }
+val p: R = { "x": 1 }
+val m: { String: AnyVal } = {}
+m["k"] = p
+val got = m["k"]
+got["y"] = 2
+"#,
+    );
+    assert!(err.contains("cannot add the field `y` to a record"), "{err}");
+}
+
+#[test]
+fn test_a_generic_is_test_for_a_map_checks_the_values() {
+    let out = run(r#"
+import { print } from "std/io"
+type M = { String: Int32 }
+type N = { Int32: Int32 }
+val expr = <T>(v: AnyVal, d: T): Boolean => v is T
+val arm = <T>(v: AnyVal, d: T): Boolean =>
+  match v
+    is T => return true
+    else => return false
+val words: { Int32: String } = { 1: "s" }
+val bad: AnyVal = { "a": 1, "b": "x" }
+val good: AnyVal = { "a": 1 }
+val wrong: AnyVal = words
+val d: M = { "z": 1 }
+val n: N = { 1: 1 }
+print("${bad is M} ${expr(bad, d)} ${arm(bad, d)}")
+print("${good is M} ${expr(good, d)} ${arm(good, d)}")
+print("${wrong is N} ${expr(wrong, n)} ${arm(wrong, n)}")
+"#);
+    assert_eq!(out, ["false false false", "true true true", "false false false"]);
 }
