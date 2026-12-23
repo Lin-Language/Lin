@@ -664,8 +664,10 @@ pub(crate) fn try_lower_sealed_literal(
     };
     let Type::Object { fields: target_fields, .. } = slot_ty else { return None };
     if !spreads.is_empty() {
-        let fieldwise = spread_as_fields(value, slot_ty, target_fields, ctx)?;
-        return Some(lower_expr(&fieldwise, builder, ctx));
+        if let Some(fieldwise) = spread_as_fields(value, slot_ty, target_fields, ctx) {
+            return Some(lower_expr(&fieldwise, builder, ctx));
+        }
+        return merged_then_converted(value, slot_ty, builder, ctx);
     }
     if !target_fields.keys().all(|k| fields.iter().any(|(fk, _)| fk == k)) {
         return None;
@@ -692,10 +694,25 @@ pub(crate) fn try_lower_sealed_literal(
     Some(dst)
 }
 
+/// A spread literal that cannot be built field by field into `slot_ty`: merged at its open type,
+/// then converted as a whole, so that what the source holds is shared as far as conversion allows.
+/// `None` for a literal that is already open.
+fn merged_then_converted(value: &TypedExpr, slot_ty: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<Temp> {
+    let record = Type::sealed_fields(&value.ty())?.clone();
+    let open = Type::object(record);
+    let mut merged = value.clone();
+    if let TypedExpr::MakeObject { ty, .. } = &mut merged {
+        *ty = open.clone();
+    }
+    let converted = TypedExpr::Coerce { span: value.span(), expr: Box::new(merged), from: open, to: slot_ty.clone() };
+    Some(lower_expr(&converted, builder, ctx))
+}
+
 /// A literal that spreads records, such as `{ ...p, "x": 1 }`, rewritten to name every field of
 /// the sealed record it builds: the fields taken from a spread are read at the spread's place in
 /// the literal, so a later entry that writes to the source does not change them. `None` unless
-/// every spread is a sealed record and every field has an entry that provides it at its type.
+/// every spread is a sealed record and every field has an entry that provides it, at a type the
+/// field stores as it is.
 fn spread_as_fields(
     value: &TypedExpr,
     slot_ty: &Type,
@@ -727,12 +744,11 @@ fn spread_as_fields(
             ObjEntry::Computed(_) => return None,
         }
     }
-    // Each value must already have its field's type: nothing here converts one. A literal that needs
-    // converting is built at its own type, then converted as a whole.
+    // Each value goes into its field as it is: nothing here converts one.
     let typed_as_target = target_fields.iter().all(|(key, target)| {
         provider.get(key).is_some_and(|&at| match order[at] {
-            ObjEntry::Field(i) => fields[i].1.ty() == *target,
-            ObjEntry::Spread(i) => sources[i][key] == *target,
+            ObjEntry::Field(i) => target.stores_as_is(&fields[i].1.ty()),
+            ObjEntry::Spread(i) => target.stores_as_is(&sources[i][key]),
             ObjEntry::Computed(_) => false,
         })
     });

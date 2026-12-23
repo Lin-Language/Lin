@@ -1572,6 +1572,7 @@ impl Checker {
             return Err(diag);
         }
 
+        let inferred = self.type_spread_record(inferred, expected);
         if &actual_ty != expected && actual_ty.is_numeric() && expected.is_numeric() {
             Ok(TypedExpr::Coerce {
                 span: inferred.span(),
@@ -1582,6 +1583,26 @@ impl Checker {
         } else {
             Ok(inferred)
         }
+    }
+
+    /// A literal that spreads records is a packed record of its own fields, built field by field
+    /// with no conversion. Where `expected` is a record it can be built as directly (every field
+    /// already storable), it takes that type. Where it must be converted as a whole, it is left
+    /// open, which merges through a map and shares what the source holds.
+    fn type_spread_record(&self, mut typed: TypedExpr, expected: &Type) -> TypedExpr {
+        let TypedExpr::MakeObject { spreads, ty, .. } = &mut typed else { return typed };
+        let Some(own) = Type::sealed_fields(ty).filter(|_| !spreads.is_empty()).cloned() else { return typed };
+        let expected = self.expand_named_aliases(expected);
+        let kept = *ty == expected
+            || matches!(&expected, Type::Union(members) if members.contains(ty));
+        if kept {
+            return typed;
+        }
+        let storable = Type::sealed_fields(&expected).is_some_and(|wanted| {
+            wanted.iter().all(|(key, want)| own.get(key).is_some_and(|have| want.stores_as_is(have)))
+        });
+        *ty = if storable { expected } else { Type::object(own) };
+        typed
     }
 
     /// True when `expr` is a direct call to the `lin_array_allocate` allocation intrinsic — a

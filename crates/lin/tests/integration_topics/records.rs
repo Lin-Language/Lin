@@ -12143,6 +12143,29 @@ print("${moved([named(q)])[0]["x"]} ${q["extra"]}")
 "#,
     );
     assert!(!ir.contains("call void @lin_map_merge"), "a spread of records went through a map");
+    // Overriding a nullable field, with a value, null or the recursive record itself.
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+type P = { "x": Int32, "o": Int32 | Null, "next": P | Null }
+val set = (p: P): P => { ...p, "o": 5 }
+val clear = (p: P): P => { ...p, "o": null }
+val link = (p: P, q: P): P => { ...p, "next": q }
+val p: P = { "x": 1, "o": null, "next": null }
+print("${set(p)} ${clear(set(p))} ${link(p, p)}")
+"#,
+    );
+    assert!(!ir.contains("call void @lin_map_merge"), "a nullable override went through a map");
+    // A reducer that adds a key to a map still takes the old map over instead of copying it.
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+import { reduce } from "std/iter"
+val words = ["a", "b", "a"].reduce({}, (m: { String: Int32 }, k) => { ...m, [k]: (m[k] ?? 0) + 1 })
+print("${words}")
+"#,
+    );
+    assert!(ir.contains("@lin_map_take"), "a map accumulator is no longer grown in place");
 }
 
 // #1204: a record given to a literal beside a spread, or under a computed key, is the same record.
@@ -12416,5 +12439,193 @@ nul(null)
     }
     if let Some(out) = run_asan_case(src, true, true) {
         assert_eq!(out, want);
+    }
+}
+
+/// Order of evaluation, sharing, field types and sources of each kind, for literals that spread.
+const SPREAD_KINDS: &str = r#"
+import { print } from "std/io"
+import { range, reduce, map, for } from "std/iter"
+import { push } from "std/array"
+import { async, await } from "std/async"
+type N = { "k": Int32 }
+type A = { "x": Int32, "n": N, "l": Int32[], "m": { String: Int32 }, "f": (Int32) => Int32 }
+type H = { "h": Int32 }
+val f = () =>
+  print("f")
+  return { "a": 1, "b": 2 }
+val g = () =>
+  print("g")
+  return 10
+val h = () =>
+  print("h")
+  return { "b": 20, "c": 30 }
+print("${{ ...f(), "x": g(), ...h() }}")
+print("${{ "b": g(), ...h() }}")
+print("${{ ...h(), "b": g(), "b": g() + 1 }}")
+val mk = (i: Int32): A => { "x": i, "n": { "k": i }, "l": [i], "m": { "a": i }, "f": (z: Int32) => z + i }
+val src = mk(1)
+val c = { ...src, "x": 2 }
+c["n"]["k"] = 100
+push(c["l"], 100)
+c["m"]["a"] = 100
+c["x"] = 3
+print("${src["x"]} ${src["n"]} ${src["l"]} ${src["m"]} ${c["f"](1)} ${c["f"] == src["f"]} ${c["n"] == src["n"]}")
+var p: A = mk(0)
+range(0, 1000).for(i => p = { ...p, "x": p["x"] + 1 })
+print("${p["x"]} ${p["l"]}")
+type U = { "u": Int32 | String, "o": Int32 | Null, "w": Int64, "r": N | Null, "j": AnyVal, "uv": N | H, "fl": Float64 }
+val base: U = { "u": 1, "o": null, "w": 1, "r": null, "j": 1, "uv": { "h": 1 }, "fl": 1.0 }
+val n: N = { "k": 7 }
+val over = (b: U, rec: N): U => { ...b, "u": "s", "o": 5, "w": 3000000000, "r": rec, "j": rec, "uv": rec, "fl": 2.0 }
+val o = over(base, n)
+n["k"] = 8
+print("${o}")
+print("${base}")
+val o2: U = { ...o, "o": null, "r": null, "u": 2 }
+print("${o2}")
+val keep: U = { ...o, "w": 4000000000 }
+n["k"] = 9
+print("${keep} ${o}")
+type Wide = { "x": Int32, "extra": N }
+val w: Wide = { "x": 5, "extra": { "k": 5 } }
+type Narrow = { "x": Int32 }
+val nar: Narrow = { ...w, "x": 6 }
+print("${nar}")
+val both = { ...w, ...n }
+w["extra"]["k"] = 55
+print("${both}")
+val un = (s: A | Wide) => { ...s, "x": 9 }
+print("${un(w)}")
+val fromMap: { String: Int32 } = { "x": 1 }
+print("${{ ...fromMap, "y": 2 }}")
+val any: AnyVal = { "x": 1, "z": 2 }
+print("${{ ...any, "x": 3 }} ${{ ...w, ...any }}")
+type Tree = { "l": Tree | Null, "v": Int32 }
+val leaf: Tree = { "l": null, "v": 1 }
+val t: Tree = { ...leaf, "l": leaf }
+val t2 = range(0, 100).reduce(t, (acc, i) => { ...acc, "v": i })
+val t3: Tree = { ...t2, "l": t2 }
+leaf["v"] = 42
+print("${t3}")
+val gen = <T>(v: T) => { ...v, "added": 1 }
+print("${gen(w)} ${gen(n)}")
+val wrap = <T>(v: T): { "v": T } => { ...{ "v": v } }
+val gw = wrap(n)
+n["k"] = 10
+print("${gw}")
+val threaded = (v: Wide) =>
+  val spread = { ...v, "x": 71 }
+  val bg = async(() => { ...spread, "x": 70 })
+  val bg2 = async(() => spread["x"] + spread["extra"]["k"])
+  print("${await(bg)} ${await(bg2)}")
+  return { ...await(bg), "x": 72 }
+print("${threaded(w)}")
+val acc = range(0, 100).reduce({ "a": 0 }, (acc, i) => { ...acc, "a": acc["a"] + i })
+print("${acc}")
+val words = ["a", "b", "a"].reduce({}, (m: { String: Int32 }, k) => { ...m, [k]: (m[k] ?? 0) + 1 })
+print("${words}")
+"#;
+
+#[test]
+fn test_a_spread_literal_keeps_order_sharing_and_field_types() {
+    let expected = [
+        r#"f"#,
+        r#"g"#,
+        r#"h"#,
+        r#"{"a": 1, "b": 20, "x": 10, "c": 30}"#,
+        r#"g"#,
+        r#"h"#,
+        r#"{"b": 20, "c": 30}"#,
+        r#"h"#,
+        r#"g"#,
+        r#"g"#,
+        r#"{"b": 11, "c": 30}"#,
+        r#"1 {"k": 100} [1, 100] {"a": 100} 2 true true"#,
+        r#"1000 [0]"#,
+        r#"{"u": "s", "o": 5, "w": 3000000000, "r": {"k": 8}, "j": {"k": 8}, "uv": {"k": 8}, "fl": 2.0}"#,
+        r#"{"u": 1, "o": null, "w": 1, "r": null, "j": 1, "uv": {"h": 1}, "fl": 1.0}"#,
+        r#"{"u": 2, "o": null, "w": 3000000000, "r": null, "j": {"k": 8}, "uv": {"k": 8}, "fl": 2.0}"#,
+        r#"{"u": "s", "o": 5, "w": 4000000000, "r": {"k": 9}, "j": {"k": 9}, "uv": {"k": 9}, "fl": 2.0} {"u": "s", "o": 5, "w": 3000000000, "r": {"k": 9}, "j": {"k": 9}, "uv": {"k": 9}, "fl": 2.0}"#,
+        r#"{"x": 6}"#,
+        r#"{"x": 5, "extra": {"k": 55}, "k": 9}"#,
+        r#"{"x": 9, "extra": {"k": 55}}"#,
+        r#"{"x": 1, "y": 2}"#,
+        r#"{"x": 3, "z": 2} {"x": 1, "extra": {"k": 55}, "z": 2}"#,
+        r#"{"l": {"l": {"l": null, "v": 42}, "v": 99}, "v": 99}"#,
+        r#"{"x": 5, "extra": {"k": 55}, "added": 1} {"k": 9, "added": 1}"#,
+        r#"{"v": {"k": 10}}"#,
+        r#"{"x": 70, "extra": {"k": 55}} 126"#,
+        r#"{"x": 72, "extra": {"k": 55}}"#,
+        r#"{"a": 4950}"#,
+        r#"{"a": 2, "b": 1}"#,
+    ];
+    assert_eq!(run(SPREAD_KINDS), expected);
+    // Under AddressSanitizer with leak detection and the exact ownership verifier.
+    if let Some(out) = run_asan_case(SPREAD_KINDS, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// Spread literals whose record is converted to another layout, or holds a recursive record.
+const SPREAD_CONVERTED: &str = r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+type V = { "k": Int32 }
+type G = { "g": V, "x": Int32 }
+type Box = { "g": V | { String: String }, "x": Int32 }
+type Bn = { "g": V | Null, "x": Int32 }
+type Ba = { "g": AnyVal, "x": Int32 }
+val show = (l: String, b: AnyVal, v: V) => print("${l} ${b} ${v}")
+val a: G = { "g": { "k": 0 }, "x": 1 }
+val v1: V = { "k": 1 }
+val xs: Box[] = [v1].map(p => { ...a, "g": p })
+v1["k"] = 100
+show("lambda box", xs, v1)
+val v2: V = { "k": 2 }
+val ys = [v2].map((p: V): Box => { ...a, "g": p })
+v2["k"] = 200
+show("lambda ret box", ys, v2)
+val v3: V = { "k": 3 }
+val zs = [v3].map((p: V): Bn => { ...a, "g": p })
+v3["k"] = 300
+show("lambda ret null", zs, v3)
+val v4: V = { "k": 4 }
+val ws = [v4].map((p: V): Ba => { ...a, "g": p })
+v4["k"] = 400
+show("lambda ret any", ws, v4)
+val v5: V = { "k": 5 }
+val f = (p: V, c: Boolean): Box => if c then { ...a, "g": p } else { ...a, "x": 2 }
+val bx = f(v5, true)
+v5["k"] = 500
+show("if branch", bx, v5)
+val v6: V = { "k": 6 }
+val pre = { ...a, "g": v6 }
+val g2: Bn = { ...pre }
+v6["k"] = 600
+show("respread", g2, v6)
+type T = { "l": T | Null, "v": Int32 }
+val leaf: T = { "l": null, "v": 1 }
+val t: T = { ...leaf, "l": leaf }
+val u: T = { ...t, "l": null }
+leaf["v"] = 9
+print("${t} ${u}")
+"#;
+
+#[test]
+fn test_a_record_in_a_spread_literal_is_shared_where_it_is_converted() {
+    let expected = [
+        r#"lambda box [{"g": {"k": 100}, "x": 1}] {"k": 100}"#,
+        r#"lambda ret box [{"g": {"k": 200}, "x": 1}] {"k": 200}"#,
+        r#"lambda ret null [{"g": {"k": 300}, "x": 1}] {"k": 300}"#,
+        r#"lambda ret any [{"g": {"k": 400}, "x": 1}] {"k": 400}"#,
+        r#"if branch {"g": {"k": 500}, "x": 1} {"k": 500}"#,
+        r#"respread {"g": {"k": 600}, "x": 1} {"k": 600}"#,
+        r#"{"l": {"l": null, "v": 9}, "v": 1} {"l": null, "v": 1}"#,
+    ];
+    assert_eq!(run(SPREAD_CONVERTED), expected);
+    // Under AddressSanitizer with leak detection and the exact ownership verifier.
+    if let Some(out) = run_asan_case(SPREAD_CONVERTED, true, true) {
+        assert_eq!(out, expected);
     }
 }
