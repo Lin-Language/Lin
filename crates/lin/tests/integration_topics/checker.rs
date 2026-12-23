@@ -3561,7 +3561,7 @@ print(c["kind"])
     };
     let err = run_expect_err(&src("ok"));
     assert!(
-        err.contains("an AnyVal value used as \"circle\" is the string \"ok\""),
+        err.contains("an AnyVal value used as \"circle\" is wrong: expected \"circle\" at $, got \"ok\""),
         "{err}"
     );
     assert_eq!(run(&src("circle")), vec!["circle"]);
@@ -3690,7 +3690,7 @@ print(toString(s["shape"]))
     };
     let two = "\"circle\" | \"square\"";
     let err = run_expect_err(&src("\"triangle\"", two));
-    assert!(err.contains("the string \"triangle\""), "{err}");
+    assert!(err.contains("got \"triangle\""), "{err}");
     let err = run_expect_err(&src("7", two));
     assert!(err.contains("an AnyVal value used as"), "{err}");
     assert_eq!(run(&src("\"square\"", two)), vec!["square"]);
@@ -3699,7 +3699,7 @@ print(toString(s["shape"]))
     assert_eq!(run(&src("null", nullable)), vec!["null"]);
     assert_eq!(run(&src("\"circle\"", nullable)), vec!["circle"]);
     let err = run_expect_err(&src("\"x\"", nullable));
-    assert!(err.contains("the string \"x\""), "{err}");
+    assert!(err.contains("got \"x\""), "{err}");
     if let Some(asan) = run_asan_case_full(&src("\"square\"", two), None, true, true, false) {
         assert_eq!(asan, vec!["square"]);
     }
@@ -5207,4 +5207,56 @@ fn assert_advice_compiles(stderr: &str, decls: &str) {
         "{decls}import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nval f = (v: AnyVal): Boolean =>\n  {subject}\n    is {test} => true\n    else => false\nprint(toString(f(1)))\n"
     );
     assert_eq!(run(&pasted), ["false"], "`{advice}` does not compile");
+}
+
+#[test]
+fn test_an_anyval_taken_as_a_literal_type_must_equal_a_literal() {
+    let program = |ty: &str, body: &str, value: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type R = {{ "a": {ty} }}
+val give = (v: {ty}): {ty} => v
+val back = (raw: AnyVal): {ty} => raw
+val run = (raw: AnyVal, s: {ty}): Null =>
+  {body}
+val start: {ty} = {value}
+"#
+        )
+    };
+    let bodies = [
+        "val n: TY = raw\n  print(n)",
+        "var n = s\n  n = raw\n  print(n)",
+        "val xs = [s]\n  xs[0] = raw\n  print(xs[0])",
+        "val xs = [s]\n  xs.push(raw)\n  print(xs[1])",
+        "val r: R = { \"a\": s }\n  r[\"a\"] = raw\n  print(r[\"a\"])",
+        "val r: R = { \"a\": raw }\n  print(r[\"a\"])",
+        "val m: { String: TY } = { \"k\": s }\n  m[\"k\"] = raw\n  print(m[\"k\"])",
+        "val xs: (TY)[] = [s, raw]\n  print(xs[1])",
+        "val t: [TY, Int32] = [raw, 1]\n  print(t[0])",
+        "print(give(raw))",
+        "print(back(raw))",
+        "val n: TY = if true then raw else s\n  print(n)",
+    ];
+    let types = [
+        (r#""on" | "off""#, r#""on""#, r#""off""#, r#""x""#, r#"got "x""#),
+        (r#""on""#, r#""on""#, r#""on""#, r#""x""#, r#"got "x""#),
+        ("0 | 1", "0", "1", "5", "got 5"),
+        ("0 | 1", "0", "1", "1.0", "integer"),
+        (r#""on" | Int32"#, r#""on""#, "7", r#""x""#, r#"got "x""#),
+        (r#""on" | Null"#, r#""on""#, "null", r#""x""#, r#"got "x""#),
+    ];
+    for (ty, start, good, bad, message) in types {
+        for body in bodies {
+            let body = body.replace("TY", ty);
+            let source = |input: &str| format!("{}run({input}, start)\n", program(ty, &body, start));
+            assert_eq!(run(&source(good)), [good.trim_matches('"')], "{ty}: {body}");
+            let err = run_expecting_fault(&source(bad));
+            assert!(err.contains("an AnyVal value used as"), "{ty}: {body}: {err}");
+            if !err.contains(message) && message != "integer" {
+                panic!("{ty}: {body}: {err}");
+            }
+        }
+    }
 }

@@ -840,6 +840,7 @@ impl Checker {
                 intrinsics: self.intrinsic_slots.clone(),
                 exported_types,
                 replacements: self.replacements.clone(),
+                literal_call_types: std::collections::HashMap::new(),
                 spec_origins: std::collections::HashMap::new(),
                 sum_aliases: std::mem::take(&mut self.own_sum_aliases),
                 module_tag: self.module_tag.clone(),

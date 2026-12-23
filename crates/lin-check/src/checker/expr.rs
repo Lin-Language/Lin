@@ -409,7 +409,7 @@ impl Checker {
     pub(super) fn kind_check_suffices(t: &Type) -> bool {
         match t {
             Type::Union(ms) => ms.iter().all(Self::kind_check_suffices),
-            Type::Null | Type::Str | Type::StrLit(_) | Type::IntLit(_) => true,
+            Type::Null | Type::Str => true,
             Type::Map { value, .. } => value.is_any_val(),
             other => other.is_flat_scalar(),
         }
