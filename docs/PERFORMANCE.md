@@ -245,6 +245,15 @@ dynamic consumers (printing, `==`, JSON, spread, transfer) materialise through a
 Sum arrays store packed nodes and read them without allocating (380 → 41 ms on 10^7 element reads; the
 `bytecode` VM 1.37 → 0.15 s at the time).
 
+**When a sum is not packed (#1218).** A node has its own storage, so widening a sum (`E | Int32`, `AnyVal`) or
+using a variant's record as a sum copies it. A program that does so and also writes the sum, or a record a
+variant holds, would see the two disagree. `lin-ir/src/immut.rs` (`Analysis::sums_to_unpack`) finds those sums
+from the whole program's lowered IR, and `lin-compile` compiles again with them as ordinary unions, whose members
+are records shared by pointer. The set is held per compilation (`lin_check::types::unpack_sums`) and installed
+after type checking, so what checks does not depend on it. The analysis is conservative (a value boxed for
+printing counts as widened); `LIN_IMMUT_REPORT=1` names the sums. A deep recursive chain of an unpacked sum is
+limited by the stack in drop and `==`, as other boxed recursive unions are.
+
 **Lesson.** ASan-green is not correct for representation changes: two of the bug classes found here were
 logic errors visible only on build-and-return and store-and-read-back shapes.
 
