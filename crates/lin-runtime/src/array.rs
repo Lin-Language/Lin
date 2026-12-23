@@ -2280,6 +2280,7 @@ pub unsafe extern "C-unwind" fn lin_array_concat_into_retaining(dst: *mut LinArr
 
 /// Append every element of `src`, of any representation, to the tagged array `out`.
 unsafe fn append_tagged(out: *mut LinArray, src: *const LinArray) {
+    use crate::tagged::*;
     if src.is_null() { return; }
     let et = (*src).elem_tag;
     if et == 0xFF {
