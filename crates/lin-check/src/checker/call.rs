@@ -2329,7 +2329,8 @@ impl Checker {
                         let generic = param.contains_generic_var();
                         let param = crate::zonk::zonk_type(&apply_type_subs(param, &subs), &self.solved_type_vars);
                         let param = crate::compat::with_record_bounds(&param);
-                        if !param.contains_generic_var() {
+                        // The body's own type parameters are settled types here; unsolved ones are not.
+                        if !param.contains_generic_var() || !crate::compat::contains_free_type_var(&param) {
                             let value = std::mem::replace(arg, TypedExpr::NullLit(span));
                             *arg = if generic && !self.callee_only_compares(func, i) {
                                 self.convert_anyval_argument(value, &param)?

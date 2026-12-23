@@ -4252,3 +4252,100 @@ print("${a} ${b} ${c} ${e}")
 "#);
     assert_eq!(out, [r#"{"x": 1, "k": "a"} {"x": 1, "k": "a"} {"x": 1, "k": "a"} [{"x": 1, "k": "a"}]"#]);
 }
+
+// #1209: an `AnyVal`, or a list or map of them, met with a type parameter is checked.
+#[test]
+fn test_an_anyval_taken_as_a_type_parameter_is_checked() {
+    let program = |body: &str, value: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type R = {{ "x": Int32, "k": String }}
+val dflt: R = {{ "x": 0, "k": "d" }}
+val value: AnyVal = {value}
+{body}
+print(f(value, dflt))
+"#
+        )
+    };
+    let bodies = [
+        "val f = <T>(v: AnyVal, d: T): T => v",
+        "val f = <T>(v: AnyVal, d: T): T =>\n  var u: T = d\n  u = v\n  return u",
+        "val f = <T>(v: AnyVal, d: T): T | Null => v",
+        "val g = <U>(a: U, b: U): U => b\nval f = <T>(v: AnyVal, d: T): T => g(d, v)",
+        "val f = <T>(v: AnyVal, d: T): T =>\n  val a: T[] = []\n  a.push(v)\n  return a[0]",
+        "val f = <T>(v: AnyVal, d: T): T =>\n  val m: { String: T } = {}\n  m[\"z\"] = v\n  val r = m[\"z\"]\n  return if r is Null then d else r",
+        "val f = <T>(v: AnyVal, d: T): T =>\n  val g = (): T => v\n  return g()",
+    ];
+    for body in bodies {
+        assert_eq!(run(&program(body, r#"{ "x": 1, "k": "a" }"#)), [r#"{"x": 1, "k": "a"}"#], "{body}");
+        let err = run_expecting_fault(&program(body, r#"{ "zz": 1 }"#));
+        assert!(err.contains("an AnyVal value used as"), "{body}: {err}");
+    }
+    let containers = [
+        ("val f = <T>(v: AnyVal, d: T): T[] =>\n  val l: AnyVal[] = [v]\n  return l", r#"[{"x": 1, "k": "a"}]"#),
+        ("val f = <T>(v: AnyVal, d: T): { String: T } =>\n  val m: { String: AnyVal } = { \"q\": v }\n  return m", r#"{"q": {"x": 1, "k": "a"}}"#),
+        ("val take = <U>(a: U[], b: U): U[] => a\nval f = <T>(v: AnyVal, d: T): T[] =>\n  val l: AnyVal[] = [v]\n  return take(l, d)", r#"[{"x": 1, "k": "a"}]"#),
+    ];
+    for (body, expected) in containers {
+        assert_eq!(run(&program(body, r#"{ "x": 1, "k": "a" }"#)), [expected], "{body}");
+        let err = run_expecting_fault(&program(body, r#"{ "zz": 1 }"#));
+        assert!(err.contains("an AnyVal value used as"), "{body}: {err}");
+    }
+}
+
+#[test]
+fn test_an_anyval_taken_as_a_type_parameter_is_checked_all_the_way_down() {
+    // (the type `T` is bound to, its default, a value that fits, one that does not)
+    let cases = [
+        ("{ String: Int32 }", r#"{ "z": 0 }"#, r#"{ "a": 1 }"#, r#"{ "a": "k" }"#),
+        ("{ String: Float32 }", r#"{ "z": 0 }"#, r#"{ "a": 1 }"#, r#"{ "a": null }"#),
+        ("{ String: UInt8 }", r#"{ "z": 0 }"#, r#"{ "a": 1 }"#, r#"{ "a": true }"#),
+        ("{ String: Boolean }", r#"{ "z": false }"#, r#"{ "a": true }"#, r#"{ "a": 1 }"#),
+        ("{ String: { String: Int32 } }", r#"{ "z": { "y": 0 } }"#, r#"{ "a": { "b": 1 } }"#, r#"{ "a": { "b": "k" } }"#),
+        ("{ String: Int32[] }", r#"{ "z": [0] }"#, r#"{ "a": [1] }"#, r#"{ "a": ["k"] }"#),
+        ("[Int32, String]", r#"[0, "d"]"#, r#"[1, "a"]"#, "[1, 2]"),
+        ("Int32[] | { String: Int32 }", r#"{ "z": 0 }"#, r#"{ "a": 1 }"#, r#"{ "a": "k" }"#),
+        ("{ String: Int32 } | Null", r#"{ "z": 0 }"#, r#"{ "a": 1 }"#, r#"{ "a": "k" }"#),
+    ];
+    for (ty, default, good, bad) in cases {
+        for name in [ty, "A"] {
+            let program = |value: &str| {
+                format!(
+                    r#"
+import {{ print }} from "std/io"
+type A = {ty}
+val dflt: {name} = {default}
+val value: AnyVal = {value}
+val direct = <T>(v: AnyVal, d: T): T => v
+val inMap = <T>(v: {{ String: AnyVal }}, d: T): {{ String: T }} =>
+  val u: {{ String: T }} = v
+  return u
+print("${{direct(value, dflt)}}")
+val held: {{ String: AnyVal }} = {{ "h": value }}
+print("${{inMap(held, dflt)}}")
+"#
+                )
+            };
+            assert_eq!(run(&program(good)).len(), 2, "{name}: {ty}");
+            let err = run_expecting_fault(&program(bad));
+            assert!(err.contains("an AnyVal value used as"), "{name}: {ty}: {err}");
+        }
+    }
+}
+
+// An integer-keyed map checks its keys.
+#[test]
+fn test_an_anyval_taken_as_an_int_keyed_type_parameter_is_checked() {
+    let err = run_expecting_fault(
+        r#"
+import { print } from "std/io"
+val dflt: { Int32: String } = {}
+val value: AnyVal = { "a": "b" }
+val f = <T>(v: AnyVal, d: T): T => v
+print("${f(value, dflt)}")
+"#,
+    );
+    assert!(err.contains("an AnyVal value used as"), "{err}");
+}

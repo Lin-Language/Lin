@@ -341,7 +341,7 @@ impl Checker {
     /// is checked, or refused. Without this, a sibling branch or the literal around it gives the
     /// whole its type and the conversion is made unchecked.
     pub(super) fn settle_anyval(&mut self, typed: TypedExpr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
-        if self.lenient_json || self.takes_anything(expected) || !self.passes_on_anyval(&typed, 0) {
+        if self.lenient_json || self.takes_anything(expected) || !self.passes_on_anyval(&typed, expected, 0) {
             return Ok(typed);
         }
         self.settle_anyval_at(typed, expected, 0)
@@ -351,7 +351,7 @@ impl Checker {
     /// fixed (`x: T`) is converted here, as a declared `val` converts it: the instantiated function
     /// would take it unchecked.
     pub(super) fn convert_anyval_argument(&mut self, typed: TypedExpr, param: &Type) -> Result<TypedExpr, Diagnostic> {
-        if self.lenient_json || self.takes_anything(param) || self.is_dynamic(param) || !self.passes_on_anyval(&typed, 0) {
+        if self.lenient_json || self.takes_anything(param) || self.is_dynamic(param) || !self.passes_on_anyval(&typed, param, 0) {
             return Ok(typed);
         }
         let typed = self.settle_anyval_at(typed, param, 1)?;
@@ -362,25 +362,29 @@ impl Checker {
         Ok(TypedExpr::Coerce { span: typed.span(), expr: Box::new(typed), from, to: param.clone() })
     }
 
-    /// Whether a value `typed` evaluates to, or holds as a literal, is an `AnyVal`.
-    fn passes_on_anyval(&self, typed: &TypedExpr, depth: usize) -> bool {
+    /// Whether a value `typed` evaluates to, or holds as a literal, is an `AnyVal`, or where
+    /// `expected` names the body's type parameters, a list or map of them.
+    fn passes_on_anyval(&self, typed: &TypedExpr, expected: &Type, depth: usize) -> bool {
         if depth > 16 {
             return false;
         }
-        let passes = |e: &TypedExpr| self.passes_on_anyval(e, depth + 1);
+        let passes = |e: &TypedExpr| self.passes_on_anyval(e, expected, depth + 1);
         match typed {
             TypedExpr::If { then_br, else_br, .. } => passes(then_br) || passes(else_br),
             TypedExpr::Match { arms, .. } => arms.iter().any(|a| passes(&a.body)),
             TypedExpr::Block { expr, .. } => passes(expr),
             TypedExpr::MakeArray { elements, .. } => elements.iter().any(passes),
             TypedExpr::MakeObject { fields, .. } => fields.iter().any(|(_, v)| passes(v)),
-            leaf => self.is_dynamic(&leaf.ty()),
+            leaf => {
+                let ty = leaf.ty();
+                self.is_dynamic(&ty) || (names_own_params(expected) && anyval_meets_param(&ty, expected))
+            }
         }
     }
 
     fn takes_anything(&self, t: &Type) -> bool {
         match t {
-            Type::TypeVar(_) => true,
+            Type::TypeVar(id) => !crate::compat::is_rigid_type_param(*id),
             Type::Union(ms) => ms.iter().any(|m| self.takes_anything(m)),
             _ => false,
         }
@@ -492,9 +496,18 @@ impl Checker {
             leaf => {
                 let from = leaf.ty();
                 if !self.is_dynamic(&from) {
+                    // A list or map of `AnyVal` taken as one of `T`: checked as a single value is.
+                    if names_own_params(expected) && anyval_meets_param(&from, expected) && self.types_compatible(&from, expected) {
+                        let span = leaf.span();
+                        let boxed = TypedExpr::Coerce { expr: Box::new(leaf), from, to: Type::TypeVar(u32::MAX), span };
+                        return Ok(check_dynamic_element(boxed, expected));
+                    }
                     return Ok(leaf);
                 }
                 if self.types_compatible(&from, expected) {
+                    if names_own_params(expected) {
+                        return Ok(check_dynamic_element(leaf, expected));
+                    }
                     return if self.needs_shape_check(expected, 0) { self.shape_checked(leaf, expected) } else { Ok(leaf) };
                 }
                 // A value on its own is left to the check of the place it is put.
@@ -656,6 +669,15 @@ impl Checker {
         }
     }
 
+    /// Whether `t` is a list of records, or a union with one as a member.
+    fn holds_record_list_member(t: &Type) -> bool {
+        match t {
+            Type::Array(e) => matches!(**e, Type::Object { .. } | Type::Named(_)),
+            Type::Union(ms) => ms.iter().any(Self::holds_record_list_member),
+            _ => false,
+        }
+    }
+
     /// The type an `is` test has proven of the `AnyVal` variable `expr` that makes it usable as
     /// `target`, where an unchecked `AnyVal` is refused for `target`.
     pub(crate) fn proven_as(&self, expr: &Expr, target: &Type) -> Option<Type> {
@@ -670,8 +692,8 @@ impl Checker {
             || (!generic_proof
                 && self.types_compatible(&info.ty, target)
                 && !crate::compat::holds_unconverted_list(target, Some(&self.env))
-                // A list of records passed untested is a copy; a proven one is the list the test saw.
-                && !matches!(target, Type::Array(e) if matches!(**e, Type::Object { .. } | Type::Named(_))))
+                // A list of records converts to a copy, also where the list is one member of a union.
+                && !Self::holds_record_list_member(target))
         {
             return None;
         }
@@ -6349,6 +6371,27 @@ fn spread_holds_exactly_its_type(t: &Type) -> bool {
         Type::Null => true,
         Type::Union(ts) => ts.iter().all(spread_holds_exactly_its_type),
         other => Type::sealed_fields(other).is_some(),
+    }
+}
+
+/// Whether `t` mentions type parameters of the body being checked, and no unsolved variable.
+fn names_own_params(t: &Type) -> bool {
+    t.contains_generic_var() && !crate::compat::contains_free_type_var(t)
+}
+
+/// Whether a value of type `from` puts an `AnyVal` where `to` has a type parameter.
+fn anyval_meets_param(from: &Type, to: &Type) -> bool {
+    match (from, to) {
+        (f, t) if f.is_any_val() => t.contains_generic_var(),
+        (Type::Array(f), Type::Array(t)) => anyval_meets_param(f, t),
+        (Type::Map { value: f, .. }, Type::Map { value: t, .. }) => anyval_meets_param(f, t),
+        (Type::FixedArray(f), Type::FixedArray(t)) => f.iter().zip(t).any(|(f, t)| anyval_meets_param(f, t)),
+        (Type::Object { fields: f, .. }, Type::Object { fields: t, .. }) => {
+            t.iter().any(|(name, t)| f.get(name).is_some_and(|f| anyval_meets_param(f, t)))
+        }
+        (f, Type::Union(ts)) => ts.iter().any(|t| anyval_meets_param(f, t)),
+        (Type::Union(fs), t) => fs.iter().any(|f| anyval_meets_param(f, t)),
+        _ => false,
     }
 }
 
