@@ -12458,6 +12458,107 @@ run()
     }
 }
 
+// #1227: a variant's recursive field is at the offset that variant's own layout gives it.
+#[test]
+fn test_a_recursive_field_at_a_different_offset_in_each_variant_is_kept() {
+    let src = include_str!("../fixtures/sum_child_offsets.lin");
+    let want: Vec<String> = include_str!("../fixtures/sum_child_offsets.out").lines().map(String::from).collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_fields_shared_by_union_members_are_read_at_each_members_offset() {
+    let src = include_str!("../fixtures/union_shared_fields.lin");
+    let want: Vec<String> = include_str!("../fixtures/union_shared_fields.out").lines().map(String::from).collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// #1231: a tag is not a field of the packed variant, so reading it takes it from the node's tag.
+#[test]
+fn test_the_tag_of_a_narrowed_tagged_union_reads_as_its_literal() {
+    let src = include_str!("../fixtures/sum_tag_reads.lin");
+    let want: Vec<String> = include_str!("../fixtures/sum_tag_reads.out").lines().map(String::from).collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_a_tag_is_read_through_patterns_computed_keys_and_narrowing() {
+    for (src, want) in [(TAG_THROUGH_PATTERNS, &[r#"pat a a"#, r#"key a"#, r#"narrowed a 1"#, r#"two a"#, r#"a"#, r#"pat b b"#, r#"other b b"#, r#"two b"#, r#"b"#, r#"pat c c"#, r#"other c c"#, r#"c"#, r#"["a", "b", "c"]"#] as &[&str]), (INTEGER_TAGS, &[r#"true false 1"#, r#"1"#, r#"[1]"#, r#"took 1"#, r#"true false 2"#, r#"2"#, r#"[2]"#, r#"took 2"#, r#"true false 3"#, r#"3"#, r#"[3]"#, r#"took 3"#])] {
+        assert_eq!(run(src), want);
+        if let Some(out) = run_asan_case(src, true, true) {
+            assert_eq!(out, want);
+        }
+    }
+}
+
+const TAG_THROUGH_PATTERNS: &str = r##"import { print } from "std/io"
+import { map, for } from "std/iter"
+type MA = { "t": "a", "n": Int32 }
+type MB = { "t": "b", "s": String }
+type MC = { "t": "c", "f": Float64 }
+type T = MA | MB | MC
+val tagOf = (v: T): String => v["t"]
+val f = (v: T): Null =>
+  match v
+    has { "t": t } => print("pat ${t} ${tagOf(v)}")
+    else => print("none")
+  val key = "t"
+  match v
+    is MA => print("key ${v[key]}")
+    else => print("other ${v["t"]} ${v[key]}")
+  if v["t"] == "a" then
+    print("narrowed ${v["t"]} ${v["n"]}")
+  if v is MA || v is MB then
+    print("two ${v["t"]}")
+  val { "t": d } = v
+  print(d)
+  return null
+val all: T[] = [{ "t": "a", "n": 1 }, { "t": "b", "s": "x" }, { "t": "c", "f": 1.5 }]
+all.for(x => f(x))
+print(all.map((x: T) => x["t"]))
+"##;
+
+const INTEGER_TAGS: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { toJson } from "std/json"
+type A = { "t": 1, "n": Int32 }
+type B = { "t": 2, "s": String }
+type C = { "t": 3, "f": Float64 }
+type T = A | B | C
+val takes = (i: Int32): String => "took ${i}"
+val f = (v: T): Null =>
+  match v
+    is A =>
+      print("${v["t"] == 1} ${v["t"] != 1} ${v["t"]}")
+      print(toJson(v["t"]))
+      print(toString([v["t"]]))
+      print(takes(v["t"]))
+    is B =>
+      print("${v["t"] == 2} ${v["t"] != 2} ${v["t"]}")
+      print(toJson(v["t"]))
+      print(toString([v["t"]]))
+      print(takes(v["t"]))
+    is C =>
+      print("${v["t"] == 3} ${v["t"] != 3} ${v["t"]}")
+      print(toJson(v["t"]))
+      print(toString([v["t"]]))
+      print(takes(v["t"]))
+  return null
+f({ "t": 1, "n": 1 })
+f({ "t": 2, "s": "x" })
+f({ "t": 3, "f": 1.5 })
+"##;
+
+
 // #1218: a sum is packed as a node, and widening it copied the node, so a write through either side
 // was lost. A sum the program both widens and writes is stored boxed, and every view shares it.
 #[test]

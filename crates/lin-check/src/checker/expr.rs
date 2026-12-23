@@ -731,6 +731,9 @@ impl Checker {
     pub(crate) fn proven_as(&self, expr: &Expr, target: &Type) -> Option<Type> {
         let Expr::Ident(name, _) = expr else { return None };
         let info = self.env.lookup(name)?;
+        if let Some(variant) = self.tested_variant_as(name, &info.ty, target) {
+            return Some(variant);
+        }
         // In a generic body an unchecked `AnyVal` counts as compatible with `T | Int32`; the proof is
         // what makes it a `T`, so it is applied wherever the target names the body's own types.
         let own_types = |t: &Type| t.contains_generic_var() && !crate::compat::contains_free_type_var(t);
@@ -755,6 +758,61 @@ impl Checker {
                 })
             })
             .cloned()
+    }
+
+    /// The variant an `if` test named of the sum variable `name`, where `target` takes that variant
+    /// but not the whole sum. The variable stays typed as the sum (one node); a use as the variant
+    /// converts it, as in a `match ... is` arm.
+    fn tested_variant_as(&self, name: &str, current: &Type, target: &Type) -> Option<Type> {
+        let hint = self.index_narrowings.iter().rev().find(|n| matches!(&n.path, PlacePath::Root(r) if r == name))?;
+        (matches!(hint.ty, Type::Object { .. } | Type::Union(_))
+            && !self.types_compatible(current, target)
+            && self.types_compatible(&hint.ty, target))
+        .then(|| hint.ty.clone())
+    }
+
+    /// The member of the union `place` that is `tested` but for how it spells a recursive child: by
+    /// the alias, or written out.
+    fn member_spelled_otherwise(&self, place: &Type, tested: &Type) -> Option<Type> {
+        let Type::Union(members) = self.resolve_named_body(place).unwrap_or_else(|| place.clone()) else { return None };
+        if members.contains(tested) {
+            return None;
+        }
+        let mut same = members.iter().filter(|m| self.same_spelled_out(m, tested, &mut Vec::new()));
+        let found = same.next()?;
+        same.next().is_none().then(|| found.clone())
+    }
+
+    /// Whether `a` and `b` are one type once their aliases are written out. An alias met again is
+    /// taken to agree.
+    fn same_spelled_out(&self, a: &Type, b: &Type, seen: &mut Vec<String>) -> bool {
+        if a == b {
+            return true;
+        }
+        match (a, b) {
+            (Type::Named(n), other) | (other, Type::Named(n)) => {
+                if seen.contains(n) {
+                    return true;
+                }
+                seen.push(n.clone());
+                let same = self.expand_alias_record(n).is_some_and(|body| self.same_spelled_out(&body, other, seen));
+                seen.pop();
+                same
+            }
+            (Type::Array(x), Type::Array(y)) => self.same_spelled_out(x, y, seen),
+            (Type::FixedArray(xs), Type::FixedArray(ys)) => {
+                xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.same_spelled_out(x, y, seen))
+            }
+            (Type::Map { value: x, .. }, Type::Map { value: y, .. }) => self.same_spelled_out(x, y, seen),
+            (Type::Object { fields: xs, .. }, Type::Object { fields: ys, .. }) => {
+                xs.len() == ys.len() && xs.iter().all(|(k, x)| ys.get(k).is_some_and(|y| self.same_spelled_out(x, y, seen)))
+            }
+            (Type::Union(_), _) | (_, Type::Union(_)) => {
+                let (xs, ys) = (self.flat_union_members(a), self.flat_union_members(b));
+                xs.len() == ys.len() && xs.iter().all(|x| ys.iter().any(|y| self.same_spelled_out(x, y, seen)))
+            }
+            _ => false,
+        }
     }
 
     /// Check the proven variable `expr` against `target` with the variable narrowed to `proven` for
@@ -2390,6 +2448,11 @@ impl Checker {
             Type::Array(e) => Type::Array(Box::new(self.unroll_sum_child(*e))),
             Type::FixedArray(es) => Type::FixedArray(es.into_iter().map(|e| self.unroll_sum_child(e)).collect()),
             Type::Map { key, value, name } => Type::Map { key, value: Box::new(self.unroll_sum_child(*value)), name },
+            // A list, tuple or map member of a union (`E[] | Null`). A `Named` member itself is left
+            // to the caller, which decides how `Named | Null` is held.
+            Type::Union(ms) => Type::Union(
+                ms.into_iter().map(|m| if matches!(m, Type::Named(_)) { m } else { self.unroll_sum_child(m) }).collect(),
+            ),
             other => other,
         }
     }
@@ -2819,6 +2882,11 @@ impl Checker {
                 }
             }
         }
+        if let Some((group, rest)) = self.variant_group_split(&place_ty, &matched) {
+            let (then_ty, else_ty) = if then_gets_matched { (Some(group), rest) } else { (rest, Some(group)) };
+            return Some(NarrowTest { place, then_ty, else_ty, same_record: None, proves: Vec::new() });
+        }
+        let matched = self.member_spelled_otherwise(&place_ty, &matched).unwrap_or(matched);
         // A structural test on a value with one matching record member keeps the value as that record.
         if then_gets_matched {
             if let NarrowPlace::Ident(_) = &place {
@@ -2857,6 +2925,38 @@ impl Checker {
         let variant = members.iter().find(|m| is_variant(m))?.clone();
         let rest: Vec<Type> = members.iter().filter(|m| !is_variant(m)).cloned().collect();
         Some((variant, if rest.is_empty() { None } else { Some(Type::flatten_union(rest)) }))
+    }
+
+    /// A test naming several variants of a discriminated union (`is NN` where `NN = A | B`), split into
+    /// that group and the other variants.
+    fn variant_group_split(&self, place_ty: &Type, tested: &Type) -> Option<(Type, Option<Type>)> {
+        let resolved = self.resolve_named_body(place_ty).unwrap_or_else(|| place_ty.clone());
+        let Type::Union(members) = &resolved else { return None };
+        if !Self::is_discriminated(members) {
+            return None;
+        }
+        let wanted = self.flat_union_members(tested);
+        let names = |m: &Type, w: &Type| self.same_spelled_out(m, w, &mut Vec::new());
+        if wanted.len() < 2 || !wanted.iter().all(|w| members.iter().any(|m| names(m, w))) {
+            return None;
+        }
+        let (group, rest): (Vec<Type>, Vec<Type>) = members.iter().cloned().partition(|m| wanted.iter().any(|w| names(m, w)));
+        Some((Type::flatten_union(group), (!rest.is_empty()).then(|| Type::flatten_union(rest))))
+    }
+
+    /// Whether every member is a record and one key holds a different string literal in each.
+    fn is_discriminated(members: &[Type]) -> bool {
+        let fields = |m: &Type| match m {
+            Type::Object { fields, .. } => Some(fields.clone()),
+            _ => None,
+        };
+        let Some(records) = members.iter().map(fields).collect::<Option<Vec<_>>>() else { return false };
+        records.first().is_some_and(|first| {
+            first.keys().any(|key| {
+                let mut seen = std::collections::HashSet::new();
+                records.iter().all(|r| matches!(r.get(key), Some(Type::StrLit(v)) if seen.insert(v.clone())))
+            })
+        })
     }
 
     /// The singleton literal type of a literal PATTERN expression: `"r"` → `StrLit("r")`,
@@ -3109,7 +3209,7 @@ impl Checker {
                         let info_ty = self.env.lookup(name).map(|i| i.declared_ty.clone().unwrap_or_else(|| i.ty.clone()));
                         if let Some(sum_ty) = info_ty.as_ref().and_then(|t| self.resolve_named_body(t).or_else(|| Some(t.clone()))) {
                             if Type::sum_type_eligible(&sum_ty) {
-                                if matches!(narrowed_ty, Type::Object { .. }) {
+                                if matches!(narrowed_ty, Type::Object { .. } | Type::Union(_)) {
                                     self.index_narrowings.push(IndexNarrow { path: PlacePath::Root(name.clone()), ty: narrowed_ty.clone(), dropped: None, group: None, assigned: false });
                                 }
                                 return;
@@ -5086,7 +5186,9 @@ impl Checker {
                 // 16-byte `TaggedVal` in the expected layout, so the literal records the
                 // EXPECTED field type too: a `true` for a `Boolean | Null` field must not make
                 // the literal a `{ Boolean }` struct, whose layout differs from the declared one.
-                || (sealed && (want.is_sealed_heap_field() || want.is_sealed_tagged_field())));
+                || (sealed && (want.is_sealed_heap_field() || want.is_sealed_tagged_field()))
+                // A record for a `R | Null` field keeps that type: the field is read back as `R`.
+                || (!sealed && matches!(want, Type::Union(_)) && want.union_keeps_record_packed(&typed_val.ty())));
         let field_ty = if use_want { want.clone() } else { typed_val.ty() };
         Ok((typed_val, field_ty))
     }
