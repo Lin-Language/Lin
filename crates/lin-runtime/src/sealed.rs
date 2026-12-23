@@ -1722,14 +1722,25 @@ pub unsafe fn record_get_field_found_desc(sealed: *const u8, named_desc: *const 
     }
 }
 
-/// Panic when the value written through a runtime key is not of the target field's kind (it would be
-/// packed into a row of the wrong shape). A `Null`/missing value is only accepted by a tagged slot.
+/// Fault when `val` is not a value the field of kind `nkind` can hold: it would be packed into a row
+/// of the wrong shape, or a number would change. An integer field takes any number it can hold
+/// exactly, a decimal field takes any number. A `Null`/missing value is only accepted by a tagged
+/// slot or a nullable record.
 unsafe fn check_set_field_kind(nkind: u32, val: *const u8, key: &[u8]) {
-    use crate::tagged::{
-        TAG_ARRAY, TAG_BOOL, TAG_FLOAT32, TAG_FLOAT64, TAG_INT32, TAG_INT64, TAG_MAP, TAG_RECORD, TAG_STR, TAG_UINT64,
-    };
+    use crate::tagged::{TAG_ARRAY, TAG_BOOL, TAG_MAP, TAG_RECORD, TAG_STR};
     let tag = if val.is_null() { crate::tagged::TAG_NULL } else { *val };
-    let numeric = matches!(tag, TAG_INT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64);
+    let mut misfit: Option<(u64, &str)> = None;
+    let mut int = |name: &'static str, lo: i128, hi: i128| {
+        if !crate::tagged::is_number_tag(tag) {
+            return false;
+        }
+        let payload = (*(val as *const crate::tagged::TaggedVal)).payload;
+        let held = crate::decode::exact_int(tag, payload).is_some_and(|v| v >= lo && v <= hi);
+        if !held {
+            misfit = Some((payload, name));
+        }
+        held
+    };
     let ok = match NKind::from_u32(nkind) {
         Some(NKind::Tagged) => true,
         Some(NKind::Str) => tag == TAG_STR,
@@ -1746,14 +1757,59 @@ unsafe fn check_set_field_kind(nkind: u32, val: *const u8, key: &[u8]) {
             m.push_str("` cannot be written through a runtime key; assign it with a literal key");
             crate::fault::runtime_fault(&m);
         }
-        Some(NKind::Int32 | NKind::Int64 | NKind::UInt64 | NKind::Float64 | NKind::Float32 | NKind::Bool | NKind::UInt32 | NKind::UInt16 | NKind::UInt8 | NKind::Int16 | NKind::Int8) | None => numeric,
+        Some(NKind::Int8) => int("Int8", i8::MIN as i128, i8::MAX as i128),
+        Some(NKind::Int16) => int("Int16", i16::MIN as i128, i16::MAX as i128),
+        Some(NKind::Int32) => int("Int32", i32::MIN as i128, i32::MAX as i128),
+        Some(NKind::Int64) => int("Int64", i64::MIN as i128, i64::MAX as i128),
+        Some(NKind::UInt8) => int("UInt8", 0, u8::MAX as i128),
+        Some(NKind::UInt16) => int("UInt16", 0, u16::MAX as i128),
+        Some(NKind::UInt32) => int("UInt32", 0, u32::MAX as i128),
+        Some(NKind::UInt64) => int("UInt64", 0, u64::MAX as i128),
+        Some(NKind::Float64 | NKind::Float32) | None => crate::tagged::is_number_tag(tag),
     };
     if !ok {
         let mut m = String::from("Runtime error: the value written to the record field `");
         m.push_str(&String::from_utf8_lossy(key));
         m.push_str("` is not of the field's type");
+        if let Some((payload, kind)) = misfit {
+            m.push_str(&format!(" ({kind} cannot hold {})", crate::decode::number_text(tag, payload)));
+        }
         crate::fault::runtime_fault(&m);
     }
+}
+
+/// Fault when the record or map `value` cannot be copied into a record of `named_desc` without
+/// changing a field. A store into a record list calls this before it touches the list.
+pub(crate) unsafe fn check_record_value(named_desc: *const u8, value: *const crate::tagged::TaggedVal) {
+    use crate::tagged::{TaggedVal, TAG_MAP, TAG_RECORD};
+    if named_desc.is_null() || value.is_null() || (*value).payload == 0 {
+        return;
+    }
+    let tag = (*value).tag;
+    let source = (*value).payload as *const u8;
+    if tag != TAG_MAP && tag != TAG_RECORD {
+        return;
+    }
+    if tag == TAG_RECORD && named_desc_same(*(source.add(16) as *const *const u8), named_desc) {
+        return;
+    }
+    record_walk_fields(named_desc, |name, _, nkind, nested| {
+        if nkind == lin_common::tags::NKIND_SUMNODE {
+            return;
+        }
+        let (field, owned) = if tag == TAG_MAP {
+            (crate::map::lin_map_get(source as *const crate::map::LinMap, field_name_key(name)), false)
+        } else {
+            (record_get_field_bytes(source, name) as *const TaggedVal, true)
+        };
+        check_set_field_kind(nkind, field as *const u8, name);
+        if nkind == lin_common::tags::NKIND_SEALED {
+            check_record_value(nested, field);
+        }
+        if owned {
+            crate::tagged::lin_tagged_release(field as *mut u8);
+        }
+    });
 }
 
 /// Dynamic-key WRITE into a packed record: `rec[k] = v` where `k` is not a compile-time literal.

@@ -941,6 +941,14 @@ unsafe fn seal_packed_slot_if_immortal(arr: *const LinArray, slot: *mut u8) {
     }
 }
 
+struct ReleasePayloadOnUnwind(crate::tagged::TaggedVal);
+
+impl Drop for ReleasePayloadOnUnwind {
+    fn drop(&mut self) {
+        unsafe { crate::tagged::release_tagged_payload_pub(&self.0) }
+    }
+}
+
 /// Push an element. `elem_ptr` points to the value; `tag` is the type tag.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_push(arr: *mut LinArray, elem_ptr: *const u8, tag: u8) {
@@ -949,6 +957,13 @@ pub unsafe extern "C-unwind" fn lin_array_push(arr: *mut LinArray, elem_ptr: *co
         let tv = crate::tagged::TaggedVal { tag, _pad: [0; 7], payload: *(elem_ptr as *const u64) };
         crate::tagged::release_tagged_payload_pub(&tv);
         crate::view::fault_read_only();
+    }
+    if matches!((*arr).elem_tag, SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG) {
+        // The element was handed over; a fault from the check releases it.
+        let tv = crate::tagged::TaggedVal { tag, _pad: [0; 7], payload: *(elem_ptr as *const u64) };
+        let guard = ReleasePayloadOnUnwind(tv);
+        check_value(arr, &tv);
+        std::mem::forget(guard);
     }
     #[cfg(feature = "shared-rc")]
     if (*arr).refcount >= crate::string::IMMORTAL_RC && !packs_records(arr) && is_heap_tag(tag) {
@@ -1165,6 +1180,7 @@ pub unsafe extern "C-unwind" fn lin_array_push_sumnode_owned(arr: *mut LinArray,
 pub unsafe extern "C-unwind" fn lin_push_dyn(arr: *mut LinArray, tagged: *const crate::tagged::TaggedVal) {
     use crate::tagged::*;
     if arr.is_null() { return; }
+    check_value(arr, tagged);
     let elem_tag = (*arr).elem_tag;
     #[cfg(feature = "shared-rc")]
     store_tagged_into_immortal(arr, tagged);
@@ -1461,8 +1477,14 @@ fn flat_set_value_name(tag: u8) -> &'static str {
     match tag {
         TAG_NULL => "Null",
         TAG_BOOL => "Boolean",
+        TAG_INT8 => "Int8",
+        TAG_INT16 => "Int16",
         TAG_INT32 => "Int32",
         TAG_INT64 => "Int64",
+        TAG_UINT8 => "UInt8",
+        TAG_UINT16 => "UInt16",
+        TAG_UINT32 => "UInt32",
+        TAG_UINT64 => "UInt64",
         TAG_FLOAT32 => "Float32",
         TAG_FLOAT64 => "Float64",
         TAG_STR => "String",
@@ -1472,41 +1494,76 @@ fn flat_set_value_name(tag: u8) -> &'static str {
     }
 }
 
-/// (#146) A value that cannot live in a FLAT scalar buffer (a String / record / array / map / bool /
-/// null, or a float into an integer buffer) `set` into a flat array through a DYNAMIC container
-/// (`var j: AnyVal = [1, 2]; j[0] = "s"`). Only `lin_array_set_owned` (the dynamic-container entry
-/// point) calls this.
+/// (#146) A value a FLAT scalar buffer cannot hold, stored through a DYNAMIC container
+/// (`var j: AnyVal = [1, 2]; j[0] = "s"`), is a runtime fault: a String / record / array / map /
+/// null, or a number the element type would change.
 ///
 /// Arrays are shared by pointer and a statically typed `Int32[]` alias reads/writes the buffer inline
 /// as raw scalars, so a packed array's representation must never change (widening in
-/// place corrupted the alias, even when the array looked unshared). The store is therefore a clear
-/// runtime fault instead of a silent truncation to 0. Numeric values keep the existing narrowing
-/// store, and a Bool into a flat Bool array is a matching store.
-unsafe fn check_flat_set_compatible(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
+/// place corrupted the alias, even when the array looked unshared).
+unsafe fn check_flat_value(elem_tag: u8, tagged: *const crate::tagged::TaggedVal) {
     use crate::tagged::*;
+    let vtag = if tagged.is_null() { TAG_NULL } else { (*tagged).tag };
+    let range: (i128, i128) = match elem_tag {
+        TAG_BOOL if vtag == TAG_BOOL => return,
+        TAG_FLOAT32 | TAG_FLOAT64 if is_number_tag(vtag) => return,
+        TAG_INT8 => (i8::MIN as i128, i8::MAX as i128),
+        TAG_INT16 => (i16::MIN as i128, i16::MAX as i128),
+        TAG_INT32 => (i32::MIN as i128, i32::MAX as i128),
+        TAG_INT64 => (i64::MIN as i128, i64::MAX as i128),
+        TAG_UINT8 => (0, u8::MAX as i128),
+        TAG_UINT16 => (0, u16::MAX as i128),
+        TAG_UINT32 => (0, u32::MAX as i128),
+        TAG_UINT64 => (0, u64::MAX as i128),
+        TAG_BOOL | TAG_FLOAT32 | TAG_FLOAT64 => (0, -1),
+        _ => return,
+    };
+    if is_number_tag(vtag) && range.0 <= range.1 {
+        let payload = (*tagged).payload;
+        match crate::decode::exact_int(vtag, payload) {
+            Some(v) if v >= range.0 && v <= range.1 => return,
+            Some(_) if !matches!(vtag, TAG_FLOAT32 | TAG_FLOAT64) => crate::fault::runtime_fault(&format!(
+                "Runtime error: cannot store {} into a flat {} array",
+                crate::decode::number_text(vtag, payload), flat_set_value_name(elem_tag)
+            )),
+            _ => {}
+        }
+    }
+    crate::fault::runtime_fault(&format!(
+        "Runtime error: cannot store a {} into a flat {} array",
+        flat_set_value_name(vtag), flat_set_value_name(elem_tag)
+    ));
+}
+
+/// Fault before a `set` changes anything: an index out of bounds, or a value the array cannot hold.
+unsafe fn check_flat_set_compatible(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
     if arr.is_null() { return; }
     let len = (*arr).len as i64;
     let actual = write_index(arr, idx);
     if actual >= len { lin_flat_array_oob(arr, idx) }
+    check_value(arr, tagged);
+    // A `set` has never taken a float into an integer array, whole or not.
     let et = (*arr).elem_tag;
-    if !matches!(et, TAG_INT32 | TAG_INT64 | TAG_UINT32 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64
-        | TAG_UINT8 | TAG_INT8 | TAG_UINT16 | TAG_INT16 | TAG_BOOL) {
-        return;
+    let vtag = if tagged.is_null() { crate::tagged::TAG_NULL } else { (*tagged).tag };
+    if matches!(vtag, crate::tagged::TAG_FLOAT32 | crate::tagged::TAG_FLOAT64)
+        && !matches!(et, crate::tagged::TAG_FLOAT32 | crate::tagged::TAG_FLOAT64 | 0xFF | SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG)
+    {
+        crate::fault::runtime_fault(&format!(
+            "Runtime error: cannot store a {} into a flat {} array",
+            flat_set_value_name(vtag), flat_set_value_name(et)
+        ));
     }
-    let vtag = if tagged.is_null() { TAG_NULL } else { (*tagged).tag };
-    if et == TAG_BOOL && vtag == TAG_BOOL {
-        return;
+}
+
+/// Fault when `tagged` cannot be copied into an element of `arr` unchanged.
+unsafe fn check_value(arr: *const LinArray, tagged: *const crate::tagged::TaggedVal) {
+    match (*arr).elem_tag {
+        0xFF => {}
+        SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG => {
+            crate::sealed::check_record_value((*arr).elem_named_desc, tagged)
+        }
+        flat => check_flat_value(flat, tagged),
     }
-    let float_into_int = matches!(vtag, TAG_FLOAT32 | TAG_FLOAT64)
-        && !matches!(et, TAG_FLOAT32 | TAG_FLOAT64);
-    if !float_into_int && matches!(vtag, TAG_INT32 | TAG_INT64 | TAG_FLOAT32 | TAG_FLOAT64 | TAG_UINT8 | TAG_INT8
-        | TAG_UINT16 | TAG_INT16 | TAG_UINT32 | TAG_UINT64) {
-        return;
-    }
-    crate::fault::runtime_fault(&format!(
-        "Runtime error: cannot store a {} into a flat {} array",
-        flat_set_value_name(vtag), flat_set_value_name(et)
-    ));
 }
 
 /// `check_flat_set_compatible` for a value known by its tag alone.
@@ -1576,6 +1633,10 @@ pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagg
     if !arr.is_null() && (*arr)._pad3[2] != 0 {
         crate::view::fault_read_only();
     }
+    // The value's reference was handed over; a fault from the check releases it.
+    let guard = (!tagged.is_null()).then(|| ReleasePayloadOnUnwind(*tagged));
+    check_flat_set_compatible(arr, idx, tagged);
+    std::mem::forget(guard);
     array_store(arr, idx, tagged);
 }
 

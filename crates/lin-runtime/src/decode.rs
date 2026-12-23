@@ -624,6 +624,26 @@ pub(crate) unsafe fn num_as_i128(tag: u8, payload: u64) -> i128 {
     }
 }
 
+/// The number boxed as `(tag, payload)` as an integer, or `None` when it has a fraction or is not
+/// finite.
+pub(crate) unsafe fn exact_int(tag: u8, payload: u64) -> Option<i128> {
+    if matches!(tag, TAG_FLOAT32 | TAG_FLOAT64) {
+        let f = tagged_as_f64(tag, payload);
+        // The cast saturates, which leaves an out-of-range value out of every integer type's range.
+        return (f.fract() == 0.0).then_some(f as i128);
+    }
+    Some(num_as_i128(tag, payload))
+}
+
+/// The number boxed as `(tag, payload)`, for an error message.
+pub(crate) unsafe fn number_text(tag: u8, payload: u64) -> String {
+    if matches!(tag, TAG_FLOAT32 | TAG_FLOAT64) {
+        format!("{:?}", tagged_as_f64(tag, payload))
+    } else {
+        num_as_i128(tag, payload).to_string()
+    }
+}
+
 /// Runtime tag of an integer target of `width` bytes.
 fn int_elem_tag(width: u8, signed: bool) -> u8 {
     match (width, signed) {
