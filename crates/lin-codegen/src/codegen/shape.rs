@@ -247,7 +247,6 @@ impl<'ctx> Codegen<'ctx> {
         match ty {
             Type::Array(element) => {
                 !element.is_flat_scalar()
-                    && !matches!(**element, Type::Bool)
                     && Self::sealed_fields(element).is_none()
                     && Self::has_shape(element)
             }
