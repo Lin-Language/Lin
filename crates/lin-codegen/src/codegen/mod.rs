@@ -4365,6 +4365,17 @@ impl<'ctx> Codegen<'ctx> {
                             if let (Some(&obj_v), Some(&val_v)) =
                                 (temp_map.get(object), temp_map.get(value))
                             {
+                                // A record with no packed layout is a map, and `R | Null` of one is a box, not
+                                // the map itself: the store dispatches on the box's tag.
+                                let dynamic = Type::TypeVar(u32::MAX);
+                                let obj_ty = if matches!(obj_ty, Type::Object { .. })
+                                    && Type::sealed_fields(obj_ty).is_none()
+                                    && matches!(func.temp_types.get(object), Some(Type::Union(_)))
+                                {
+                                    &dynamic
+                                } else {
+                                    obj_ty
+                                };
                                 debug_assert!(
                                     !(lin_ir::repr::map_store_borrows_boxed_union(obj_ty, &func.repr_of(*value)) && Self::is_union_type(val_ty)) || val_v.is_pointer_value(),
                                     "a boxed union stored into a map must reach emit_map_set as a box it passes through"

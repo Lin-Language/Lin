@@ -2324,6 +2324,11 @@ impl Checker {
             Type::Array(e) => Type::Array(Box::new(self.unroll_sum_child(*e))),
             Type::FixedArray(es) => Type::FixedArray(es.into_iter().map(|e| self.unroll_sum_child(e)).collect()),
             Type::Map { key, value, name } => Type::Map { key, value: Box::new(self.unroll_sum_child(*value)), name },
+            // A list, tuple or map member of a union (`E[] | Null`). A `Named` member itself is left
+            // to the caller, which decides how `Named | Null` is held.
+            Type::Union(ms) => Type::Union(
+                ms.into_iter().map(|m| if matches!(m, Type::Named(_)) { m } else { self.unroll_sum_child(m) }).collect(),
+            ),
             other => other,
         }
     }
@@ -2747,6 +2752,10 @@ impl Checker {
                 }
             }
         }
+        if let Some((group, rest)) = self.variant_group_split(&place_ty, &matched) {
+            let (then_ty, else_ty) = if then_gets_matched { (Some(group), rest) } else { (rest, Some(group)) };
+            return Some(NarrowTest { place, then_ty, else_ty, same_record: None, proves: Vec::new() });
+        }
         let matched = self.member_spelled_otherwise(&place_ty, &matched).unwrap_or(matched);
         // A structural test on a value with one matching record member keeps the value as that record.
         if then_gets_matched {
@@ -2786,6 +2795,38 @@ impl Checker {
         let variant = members.iter().find(|m| is_variant(m))?.clone();
         let rest: Vec<Type> = members.iter().filter(|m| !is_variant(m)).cloned().collect();
         Some((variant, if rest.is_empty() { None } else { Some(Type::flatten_union(rest)) }))
+    }
+
+    /// A test naming several variants of a discriminated union (`is NN` where `NN = A | B`), split into
+    /// that group and the other variants.
+    fn variant_group_split(&self, place_ty: &Type, tested: &Type) -> Option<(Type, Option<Type>)> {
+        let resolved = self.resolve_named_body(place_ty).unwrap_or_else(|| place_ty.clone());
+        let Type::Union(members) = &resolved else { return None };
+        if !Self::is_discriminated(members) {
+            return None;
+        }
+        let wanted = self.flat_union_members(tested);
+        let names = |m: &Type, w: &Type| self.same_spelled_out(m, w, &mut Vec::new());
+        if wanted.len() < 2 || !wanted.iter().all(|w| members.iter().any(|m| names(m, w))) {
+            return None;
+        }
+        let (group, rest): (Vec<Type>, Vec<Type>) = members.iter().cloned().partition(|m| wanted.iter().any(|w| names(m, w)));
+        Some((Type::flatten_union(group), (!rest.is_empty()).then(|| Type::flatten_union(rest))))
+    }
+
+    /// Whether every member is a record and one key holds a different string literal in each.
+    fn is_discriminated(members: &[Type]) -> bool {
+        let fields = |m: &Type| match m {
+            Type::Object { fields, .. } => Some(fields.clone()),
+            _ => None,
+        };
+        let Some(records) = members.iter().map(fields).collect::<Option<Vec<_>>>() else { return false };
+        records.first().is_some_and(|first| {
+            first.keys().any(|key| {
+                let mut seen = std::collections::HashSet::new();
+                records.iter().all(|r| matches!(r.get(key), Some(Type::StrLit(v)) if seen.insert(v.clone())))
+            })
+        })
     }
 
     /// The singleton literal type of a literal PATTERN expression: `"r"` → `StrLit("r")`,
