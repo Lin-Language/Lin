@@ -44,6 +44,33 @@ impl Drop for PromiseState {
     }
 }
 
+/// The mutex and condvar a promise and the thread resolving it share.
+type SharedPromise = (Mutex<PromiseState>, Condvar);
+
+/// Wakes `race`, which waits for any of several promises: a count of settlements seen while
+/// anything was racing.
+static SETTLED: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+static RACERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Settle a promise with the outcome of its task and wake everything waiting for it.
+fn publish(promise: &SharedPromise, outcome: Result<*mut u8, String>) {
+    let (lock, cvar) = promise;
+    {
+        let mut state = lock.lock().unwrap();
+        *state = match outcome {
+            Ok(v) => PromiseState::Resolved(SendPtr(v)),
+            Err(msg) => PromiseState::Failed(msg),
+        };
+        cvar.notify_all();
+    }
+    // Pairs with the fence in `lin_race`: either this sees the racer, or the racer sees the state.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if RACERS.load(Ordering::Relaxed) > 0 {
+        *SETTLED.0.lock().unwrap() += 1;
+        SETTLED.1.notify_all();
+    }
+}
+
 /// A Promise — a future value computed on another OS thread (spec §24.2). Backed by a
 /// mutex+condvar so `await` blocks until the worker publishes a result.
 #[repr(C)]
@@ -51,14 +78,14 @@ pub struct LinPromise {
     /// ATOMIC reference count (a promise can be captured by a thunk and awaited on another
     /// thread). Starts at 1 (the creator's reference); freed when it reaches 0. ADR-041.
     rc: AtomicU32,
-    inner: Arc<(Mutex<PromiseState>, Condvar)>,
+    inner: Arc<SharedPromise>,
     /// The worker's join handle; taken (and joined) by the first awaiter. Dropped (detached) if
     /// the promise is released before anyone awaits it.
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// Allocate a `LinPromise` with refcount 1.
-unsafe fn new_promise(inner: Arc<(Mutex<PromiseState>, Condvar)>, handle: Option<JoinHandle<()>>) -> *mut LinPromise {
+unsafe fn new_promise(inner: Arc<SharedPromise>, handle: Option<JoinHandle<()>>) -> *mut LinPromise {
     let p = lin_alloc(std::mem::size_of::<LinPromise>()) as *mut LinPromise;
     std::ptr::write(p, LinPromise { rc: AtomicU32::new(1), inner, handle: Mutex::new(handle) });
     p
@@ -102,7 +129,7 @@ struct PoolTask {
     env_addr: usize,
     desc_addr: usize,
     env_size: u64,
-    result: Arc<(Mutex<PromiseState>, Condvar)>,
+    result: Arc<SharedPromise>,
 }
 // SAFETY: fn_addr is read-only code; env is a private deep copy not shared with any other
 // thread; `result` is an Arc (Send). The addresses are upheld-valid by the spawn path.
@@ -448,13 +475,7 @@ pub unsafe extern "C-unwind" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromi
         if !env_ptr.is_null() && env_size > 0 {
             crate::transfer::release_env_copy(env_ptr, desc_addr as *const u8, env_size);
         }
-        let (lock, cvar) = &*inner_for_thread;
-        let mut state = lock.lock().unwrap();
-        *state = match outcome {
-            Ok(v) => PromiseState::Resolved(SendPtr(v)),
-            Err(msg) => PromiseState::Failed(msg),
-        };
-        cvar.notify_all();
+        publish(&inner_for_thread, outcome);
     });
 
     new_promise(inner, Some(handle))
@@ -501,13 +522,7 @@ pub unsafe extern "C-unwind" fn lin_stream_promise(s: *mut u8) -> *mut LinPromis
             // Drive + consume the moved stream on this worker; closes the fd exactly once here.
             crate::stream::lin_stream_drive_owned(s)
         });
-        let (lock, cvar) = &*inner_for_thread;
-        let mut state = lock.lock().unwrap();
-        *state = match outcome {
-            Ok(v) => PromiseState::Resolved(SendPtr(v)),
-            Err(msg) => PromiseState::Failed(msg),
-        };
-        cvar.notify_all();
+        publish(&inner_for_thread, outcome);
     });
     new_promise(inner, Some(handle))
 }
@@ -607,21 +622,38 @@ pub unsafe extern "C-unwind" fn lin_race(promises: *mut u8) -> *mut LinPromise {
     if len == 0 {
         return lin_make_promise(std::ptr::null_mut());
     }
-    loop {
-        for i in 0..len as usize {
-            let elem = (*arr).data.add(i);
-            let p = (*elem).payload as *mut LinPromise;
-            if let Some(settled) = poll_promise(p) {
-                let v = match settled {
-                    Ok(v) => clone_or_error(v),
-                    Err(msg) => make_error_tagged(&msg),
-                };
-                return lin_make_promise(v);
-            }
+    RACERS.fetch_add(1, Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let settled = loop {
+        // Read the count before polling, so a settlement that lands during the poll is not missed.
+        let seen = *SETTLED.0.lock().unwrap();
+        let first = (0..len as usize).find_map(|i| poll_promise((*(*arr).data.add(i)).payload as *mut LinPromise));
+        if let Some(settled) = first {
+            break settled;
         }
-        // Brief backoff to avoid a busy spin while no promise has settled.
-        std::thread::sleep(std::time::Duration::from_micros(200));
+        let count = SETTLED.0.lock().unwrap();
+        drop(SETTLED.1.wait_while(count, |count| *count == seen).unwrap());
+    };
+    RACERS.fetch_sub(1, Ordering::Relaxed);
+    let v = match settled {
+        Ok(v) => clone_or_error(v),
+        Err(msg) => make_error_tagged(&msg),
+    };
+    lin_make_promise(v)
+}
+
+/// Block until `promise` settles or `limit` passes, then poll it.
+unsafe fn wait_settled(promise: *mut LinPromise, limit: Option<std::time::Duration>) -> Option<Result<*mut u8, String>> {
+    if !promise.is_null() {
+        let (lock, cvar) = &*(*promise).inner;
+        let state = lock.lock().unwrap();
+        let pending = |s: &mut PromiseState| matches!(s, PromiseState::Pending);
+        match limit {
+            Some(limit) => drop(cvar.wait_timeout_while(state, limit, pending).unwrap()),
+            None => drop(cvar.wait_while(state, pending).unwrap()),
+        }
     }
+    poll_promise(promise)
 }
 
 /// `timeout(promise, ms)` (spec §24.4): returns a settled promise carrying the original value if
@@ -633,23 +665,11 @@ pub unsafe extern "C-unwind" fn lin_timeout(promise: *mut LinPromise, ms: i32) -
     if promise.is_null() {
         return lin_make_promise(std::ptr::null_mut());
     }
-    let deadline_ms = ms.max(0) as u64;
-    let mut waited: u64 = 0;
-    let step: u64 = 1; // poll every 1ms
-    loop {
-        if let Some(settled) = poll_promise(promise) {
-            let v = match settled {
-                Ok(v) => clone_or_error(v),
-                Err(msg) => make_error_tagged(&msg),
-            };
-            return lin_make_promise(v);
-        }
-        if waited >= deadline_ms {
-            // Timed out: resolve with null. The source thread keeps running (abandoned).
-            return lin_make_promise(std::ptr::null_mut());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(step));
-        waited += step;
+    match wait_settled(promise, Some(std::time::Duration::from_millis(ms.max(0) as u64))) {
+        Some(Ok(v)) => lin_make_promise(clone_or_error(v)),
+        Some(Err(msg)) => lin_make_promise(make_error_tagged(&msg)),
+        // Timed out: resolve with null. The source thread keeps running (abandoned).
+        None => lin_make_promise(std::ptr::null_mut()),
     }
 }
 
@@ -811,15 +831,11 @@ pub unsafe extern "C-unwind" fn lin_parallel(tasks: *mut u8) -> *mut u8 {
             Slot::Borrowed(p) => {
                 // User-held promise: block until it settles, then deep-copy its value so the
                 // result graph is independent of the still-live source promise (same discipline
-                // as `race`/`timeout`). poll-loop because we must not consume the promise.
-                let v = loop {
-                    if let Some(settled) = poll_promise(p) {
-                        break match settled {
-                            Ok(v) => clone_or_error(v),
-                            Err(msg) => make_error_tagged(&msg),
-                        };
-                    }
-                    std::thread::sleep(std::time::Duration::from_micros(200));
+                // as `race`/`timeout`), without consuming the promise.
+                let v = match wait_settled(p, None) {
+                    Some(Ok(v)) => clone_or_error(v),
+                    Some(Err(msg)) => make_error_tagged(&msg),
+                    None => std::ptr::null_mut(),
                 };
                 lin_array_push_tagged(out, v as *const u8);
                 if !v.is_null() {
@@ -865,13 +881,7 @@ unsafe fn pool_worker_loop(queue: Arc<PoolQueue>) {
         if !env_ptr.is_null() && task.env_size > 0 {
             crate::transfer::release_env_copy(env_ptr, task.desc_addr as *const u8, task.env_size);
         }
-        let (lock, cvar) = &*task.result;
-        let mut st = lock.lock().unwrap();
-        *st = match outcome {
-            Ok(v) => PromiseState::Resolved(SendPtr(v)),
-            Err(msg) => PromiseState::Failed(msg),
-        };
-        cvar.notify_all();
+        publish(&task.result, outcome);
     }
 }
 
