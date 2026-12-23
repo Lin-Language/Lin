@@ -30,29 +30,9 @@ pub unsafe extern "C-unwind" fn lin_jq_query(input: *const u8, filter: *const u8
         Err(e) => return make_error_tagged(&format!("jq: cannot read input: {e}")),
     };
 
-    // Assemble the jq standard library (core + std + json builtins).
-    let defs = jaq_core::defs()
-        .chain(jaq_std::defs())
-        .chain(jaq_json::defs());
-    let funs = jaq_core::funs()
-        .chain(jaq_std::funs())
-        .chain(jaq_json::funs());
-
-    let arena = Arena::default();
-    let loader = Loader::new(defs);
-    let program = File {
-        code: filter_src.as_str(),
-        path: (),
-    };
-
-    let modules = match loader.load(&arena, program) {
-        Ok(m) => m,
-        Err(errs) => return make_error_tagged(&format!("jq: parse error: {errs:?}")),
-    };
-
-    let filter = match Compiler::default().with_funs(funs).compile(modules) {
+    let filter = match COMPILED.with(|cache| cache.get(&filter_src, || compile(&filter_src).map(std::rc::Rc::new))) {
         Ok(f) => f,
-        Err(errs) => return make_error_tagged(&format!("jq: compile error: {errs:?}")),
+        Err(message) => return make_error_tagged(&message),
     };
 
     let ctx = Ctx::<data::JustLut<Val>>::new(&filter.lut, Vars::new([]));
@@ -72,4 +52,34 @@ pub unsafe extern "C-unwind" fn lin_jq_query(input: *const u8, filter: *const u8
     }
 
     json_to_tagged(&serde_json::Value::Array(outputs))
+}
+
+type Filter = jaq_core::Filter<data::JustLut<Val>>;
+
+thread_local! {
+    static COMPILED: crate::compiled_cache::Cache<std::rc::Rc<Filter>> = const { crate::compiled_cache::Cache::new() };
+}
+
+fn compile(filter_src: &str) -> Result<Filter, String> {
+    // Assemble the jq standard library (core + std + json builtins).
+    let defs = jaq_core::defs()
+        .chain(jaq_std::defs())
+        .chain(jaq_json::defs());
+    let funs = jaq_core::funs()
+        .chain(jaq_std::funs())
+        .chain(jaq_json::funs());
+
+    let arena = Arena::default();
+    let loader = Loader::new(defs);
+    let program = File {
+        code: filter_src,
+        path: (),
+    };
+
+    let modules = match loader.load(&arena, program) {
+        Ok(m) => m,
+        Err(errs) => return Err(format!("jq: parse error: {errs:?}")),
+    };
+
+    Compiler::default().with_funs(funs).compile(modules).map_err(|errs| format!("jq: compile error: {errs:?}"))
 }
