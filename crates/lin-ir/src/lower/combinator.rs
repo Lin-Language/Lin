@@ -4132,7 +4132,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     }
 
     // HEAP-ACCUMULATOR INLINE PATH (CLOS2): a capturing/literal reducer lambda whose accumulator
-    // is a raw heap type (Map, open Object, sealed record) — NOT a scalar and NOT a union/AnyVal box.
+    // is a raw heap type (String, Map, open Object, sealed record) — NOT a scalar and NOT a union/AnyVal box.
     // Carries the accumulator as a raw pointer through the phi; inlines the body with no closure
     // alloc and no boxed-ABI indirect dispatch. RC management:
     //   - init is lowered raw (no boxing) → phi starts at init (owned +1)
@@ -4144,7 +4144,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     //     `acc_ty` (borrowed from a box; identity => no release)
     //   - the final accumulator is registered owned at the exit block
     //
-    // Gate: `result_type` is a CONCRETE non-union heap type (Map or non-sealed open Object); a
+    // Gate: `result_type` is a CONCRETE non-union heap type (String, Map or non-sealed open Object); a
     // sealed record accumulator would need a projection coerce not covered here; a union/AnyVal
     // accumulator must use the generic boxed-phi path. The body must be inlinable.
     //
@@ -4152,7 +4152,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     // mutates `queue` in-place and returns it unchanged (identity). This eliminates the per-call
     // closure alloc + env alloc + per-stop indirect call that profiled at ~6% of RANGE time.
     let acc_is_raw_heap = matches!(result_type,
-        Type::Map { .. } | Type::Object { .. }
+        Type::Map { .. } | Type::Object { .. } | Type::Str
     ) && !is_union_ty(result_type) && !is_inline_scalar(result_type)
         && !is_sealed_scalar_repr(result_type);
     if acc_is_raw_heap {
