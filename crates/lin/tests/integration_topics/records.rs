@@ -11537,3 +11537,50 @@ print(seen > 0)
 "#);
     assert_no_per_call_leak(prog, "record_computed_key");
 }
+
+/// Writing through an `AnyVal` receiver, whatever it turns out to hold, neither leaks nor frees the
+/// value written: a literal or a named value of each representation, into a record, a map, or
+/// something with no fields.
+#[test]
+fn test_anyval_receiver_write_ownership() {
+    let prog = |n: u32| format!(
+        r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+type In = {{ "x": Int32 }}
+type Shape = {{ "kind": "sq", "s": Int32 }} | {{ "kind": "ci", "r": Int32 }}
+type R = {{ "s": String, "l": Int32[], "in": In, "m": {{ String: Int32 }}, "sh": AnyVal }}
+var last = ""
+range(0, {n}).for(i =>
+  val r: R = {{ "s": "a${{i}}", "l": [i], "in": {{ "x": i }}, "m": {{ "k": i }}, "sh": 0 }}
+  val entries: {{ String: AnyVal }} = {{ "s": 0 }}
+  val record: AnyVal = r
+  val map: AnyVal = entries
+  val none: AnyVal = "nothing"
+  val text: String = "c${{i}}"
+  val inner: In = {{ "x": i + 1 }}
+  val shape: Shape = {{ "kind": "ci", "r": i }}
+  record["s"] = "b${{i}}"
+  record["s"] = text
+  record["l"] = [i, i]
+  record["in"] = {{ "x": i + 2 }}
+  record["in"] = inner
+  record["m"] = {{ "k": i + 1 }}
+  record["sh"] = shape
+  map["s"] = "b${{i}}"
+  map["in"] = inner
+  map["sh"] = shape
+  none["s"] = text
+  none["in"] = inner
+  none["sh"] = shape
+  none["l"] = [i]
+  last = "${{record}} ${{map["sh"]}} ${{text}} ${{inner}} ${{shape}}")
+print(last)
+"#
+    );
+    let i = 2;
+    assert_eq!(
+        run(&prog(i + 1)),
+        vec![r#"{"s": "c2", "l": [2, 2], "in": {"x": 3}, "m": {"k": 3}, "sh": {"kind": "ci", "r": 2}} {"kind": "ci", "r": 2} c2 {"x": 3} {"kind": "ci", "r": 2}"#]
+    );
+    assert_no_per_call_leak(prog, "anyval_receiver_write");
+}

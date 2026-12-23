@@ -3944,6 +3944,51 @@ fn test_serve_does_not_leak_per_request() {
     assert!(many <= few, "live allocations grew with the number of requests ({few} -> {many})");
 }
 
+const STREAM_INDEX_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, reduce, for } from "std/iter"
+import { readStream, lines, writeLines, drain } from "std/stream"
+import { push, length } from "std/array"
+import { writeFile } from "std/fs"
+val path = "${"DIR"}/lines.txt"
+val body = range(0, 2000).map(i => "l${i}").reduce("", (all, l) => "${all}${l}\n")
+writeFile(path, "${body}hé☃\nlast")
+var kept: AnyVal[] = []
+var later: (() => Int32)[] = []
+readStream(path).lines().for((l, i) =>
+  if i >= 1998 then
+    push(kept, i)
+    push(kept, l)
+    push(later, () => i)
+)
+print(toString(kept))
+print(toString(later.map(f => f())))
+print(toString(readStream(path).lines().map((l, i) => i).filter((n, i) => n == i && n > 1998).reduce([], (acc: Int32[], n, i) =>
+  push(acc, n + i)
+  return acc
+)))
+val echoed = readStream(path).lines().map((l, i) => i).reduce(0, (acc, n, i) => i)
+print(toString(echoed))
+"#;
+
+/// A stream callback's index is lent for the call: keeping or returning it copies it, past the range
+/// of the shared small-integer boxes too.
+#[test]
+fn test_stream_callback_index_outlives_the_call_when_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = STREAM_INDEX_SRC.replace("${\"DIR\"}", dir.path().to_str().unwrap());
+    let want = [
+        "[1998, \"l1998\", 1999, \"l1999\", 2000, \"h\u{e9}\u{2603}\", 2001, \"last\"]",
+        "[1998, 1999, 2000, 2001]",
+        "[1999, 2001, 2003]",
+        "2001",
+    ];
+    assert_eq!(run_rc_strict(&src), want);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
 #[test]
 fn a_generic_replace_body_mocks_every_overload_its_instance_fits() {
     let (ok, out) = run_test_human(

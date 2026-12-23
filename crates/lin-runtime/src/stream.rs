@@ -489,11 +489,10 @@ impl LinFn {
         }
         let fn_ptr = *(self.closure.add(8) as *const *mut u8);
         let env_ptr = *(self.closure.add(16) as *const *mut u8);
-        let idx = crate::tagged::lin_box_int32(index as i32);
+        let idx = index_box(index);
         let call: unsafe extern "C-unwind" fn(*mut u8, *mut u8, *mut u8) -> *mut u8 =
             std::mem::transmute(fn_ptr);
-        let out = call(env_ptr, arg, idx);
-        crate::tagged::lin_tagged_release(idx);
+        let out = call(env_ptr, arg, std::ptr::addr_of!(idx) as *mut u8);
         out
     }
 
@@ -506,11 +505,10 @@ impl LinFn {
         }
         let fn_ptr = *(self.closure.add(8) as *const *mut u8);
         let env_ptr = *(self.closure.add(16) as *const *mut u8);
-        let idx = crate::tagged::lin_box_int32(index as i32);
+        let idx = index_box(index);
         let call: unsafe extern "C-unwind" fn(*mut u8, *mut u8, *mut u8, *mut u8) -> *mut u8 =
             std::mem::transmute(fn_ptr);
-        let out = call(env_ptr, arg0, arg1, idx);
-        crate::tagged::lin_tagged_release(idx);
+        let out = call(env_ptr, arg0, arg1, std::ptr::addr_of!(idx) as *mut u8);
         out
     }
 
@@ -578,6 +576,11 @@ impl Drop for LinFn {
             }
         }
     }
+}
+
+/// The boxed index a callback is lent for the length of one call, on the caller's stack.
+fn index_box(index: i64) -> crate::tagged::TaggedVal {
+    crate::tagged::TaggedVal { tag: crate::tagged::TAG_INT32, _pad: [0; 7], payload: index as i32 as i64 as u64 }
 }
 
 /// Bump a closure's refcount (offset-0 u32) and return it, taking one owned reference. Null-safe.
@@ -1764,8 +1767,12 @@ impl ByteQueue {
 /// Box a byte slice as a `String` tagged value (lossy UTF-8). Lines/text are UTF-8 strings.
 unsafe fn string_to_tagged(bytes: &[u8]) -> *mut u8 {
     use crate::tagged::{alloc_tagged, TAG_STR};
-    let s = String::from_utf8_lossy(bytes);
-    let lin = crate::fs::make_string(&s);
+    // Both UTF-8 checks walk short text a byte at a time; the ASCII one reads it a word at a time.
+    let lin = if bytes.is_ascii() {
+        crate::fs::make_string(std::str::from_utf8_unchecked(bytes))
+    } else {
+        crate::fs::make_string(&String::from_utf8_lossy(bytes))
+    };
     alloc_tagged(TAG_STR, lin as u64)
 }
 
