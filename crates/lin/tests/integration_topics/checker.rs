@@ -4433,3 +4433,27 @@ fn test_a_typed_list_held_as_an_anyval_is_checked_against_another_type() {
         assert!(err.contains(problem), "{ty}: {err}");
     }
 }
+
+#[test]
+fn test_refused_anyval_names_the_from_json_call_of_the_declared_type() {
+    let prelude = r#"import { readJson } from "std/fs"
+type Config = { "port": Int32 }
+type Holder = { "c": Config }
+val v: AnyVal = 1
+"#;
+    for (use_of_it, call) in [
+        ("val c: Config = readJson(\"c\")\n", "`Config.fromJson(v)`"),
+        ("val f = (c: Config) => c\nf(readJson(\"c\"))\n", "`Config.fromJson(v)`"),
+        ("val f = (): Config => readJson(\"c\")\n", "`Config.fromJson(v)`"),
+        ("val h: Holder = { \"c\": readJson(\"c\") }\n", "`Config.fromJson(v)`"),
+        ("val h: Holder = { \"c\": v }\n", "`Config.fromJson(v)`"),
+        ("val l: Config[] = readJson(\"c\")\n", "`Config[].fromJson(v)`"),
+        ("val n: Config | Null = readJson(\"c\")\n", "`T.fromJson(v)`"),
+        ("val i: Int32 = readJson(\"c\")\n", "`Int32.fromJson(v)`"),
+    ] {
+        let msg = run_expect_err(&format!("{prelude}{use_of_it}"));
+        assert!(msg.contains(call), "{use_of_it}: {msg}");
+    }
+    let msg = run_expect_err(&format!("{prelude}type F = {{ \"f\": (Int32) => Int32 }}\nval f: F = v\n"));
+    assert!(!msg.contains("fromJson"), "{msg}");
+}

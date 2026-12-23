@@ -1371,6 +1371,52 @@ unsafe fn decode_object(
     Ok(Some(alloc_tagged(TAG_MAP, out as u64)))
 }
 
+/// Whether a record the descriptor node can decode into (itself or a union member) declares a
+/// `type` field.
+unsafe fn declares_type_field(desc: &Desc, node: usize, depth: usize) -> bool {
+    match desc.u8_at(node) {
+        KIND_OBJECT => {
+            let mut cur = node + 5;
+            for _ in 0..desc.u32_at(node + 1) {
+                let klen = desc.u16_at(cur) as usize;
+                if desc.str_at(cur + 2, klen) == "type" {
+                    return true;
+                }
+                cur += 2 + klen + 1 + 4;
+            }
+            false
+        }
+        KIND_UNION if depth < 8 => (0..desc.u32_at(node + 1) as usize)
+            .any(|i| declares_type_field(desc, desc.u32_at(node + 5 + i * 4) as usize, depth + 1)),
+        KIND_CONV => declares_type_field(desc, desc.u32_at(node + 1) as usize, depth),
+        _ => false,
+    }
+}
+
+/// Whether `value` is an `Error`: `"type": "error"` with a `String` message.
+pub(crate) unsafe fn is_error(value: *const u8) -> bool {
+    if !string_map_shape(value, false) || string_map_shape(value, true) {
+        return false;
+    }
+    let (tag, payload) = tag_payload(value);
+    if tag == TAG_MAP {
+        let field = crate::map::lin_map_get_bytes(payload as *const LinMap, b"message".as_ptr(), 7);
+        !field.is_null() && (*field).tag == TAG_STR
+    } else {
+        let key = crate::string::StackStr::new(b"message");
+        let field = crate::sealed::lin_record_get_field(payload as *const u8, key.as_ptr());
+        let is_string = !field.is_null() && (*(field as *const TaggedVal)).tag == TAG_STR;
+        crate::tagged::lin_tagged_release(field);
+        is_string
+    }
+}
+
+/// Whether `fromJson` gives `value` back without reading it: an `Error` is a failed load, not data,
+/// unless the target declares the `type` field that would make it data.
+pub(crate) unsafe fn passes_through(value: *const u8, desc: &Desc) -> bool {
+    !declares_type_field(desc, 0, 0) && is_error(value)
+}
+
 /// Decode/validate `value` (an AnyVal `TaggedVal*`) against the schema `desc`. Returns an owned
 /// clone of `value` on success (or, for a string-keyed map target, a freshly built map carrying
 /// the target's value representation), or a fresh `Error` object on the first mismatch
@@ -1378,10 +1424,14 @@ unsafe fn decode_object(
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_from_json(value: *const u8, desc: *const u8) -> *mut u8 {
     let d = Desc { base: desc };
+    if passes_through(value, &d) {
+        return lin_tagged_clone(value);
+    }
     let mut path = String::from("$");
     match decode(value, &d, 0, &mut path, false) {
         Ok(None) => lin_tagged_clone(value),
         Ok(Some(b)) => b,
+        Err(_) if is_error(value) => lin_tagged_clone(value),
         Err(msg) => make_decode_error(&msg, &path),
     }
 }
