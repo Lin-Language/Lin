@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use super::{describe_signal, killing_signal};
+
 #[derive(clap::ValueEnum, Clone, Default, PartialEq)]
 pub enum CoverageFormat {
     #[default]
@@ -616,7 +618,7 @@ fn run_binary(
         }
         // A timeout keeps whatever partial output the binary produced — that's what names the
         // test that hung.
-        Some(status) => match crash_description(&status).or_else(|| {
+        Some(status) => match killing_signal(&status).map(describe_signal).or_else(|| {
             stderr
                 .contains("AddressSanitizer:DEADLYSIGNAL")
                 .then(|| "fatal signal (caught by AddressSanitizer)".to_string())
@@ -633,30 +635,6 @@ fn run_binary(
         },
         None => (Outcome::Timeout, stdout, stderr),
     }
-}
-
-/// Name the signal that killed a test binary, e.g. `segmentation fault (signal 11)`.
-#[cfg(unix)]
-fn crash_description(status: &std::process::ExitStatus) -> Option<String> {
-    use std::os::unix::process::ExitStatusExt;
-    let sig = status.signal()?;
-    let name = match sig {
-        4 => "illegal instruction",
-        6 => "aborted",
-        7 => "bus error",
-        8 => "arithmetic exception",
-        9 => "killed",
-        11 => "segmentation fault",
-        13 => "broken pipe",
-        15 => "terminated",
-        _ => "terminated by signal",
-    };
-    Some(format!("{} (signal {})", name, sig))
-}
-
-#[cfg(not(unix))]
-fn crash_description(_status: &std::process::ExitStatus) -> Option<String> {
-    None
 }
 
 /// Total number of tests (passed + failed, skips excluded) reported by the `summary` records

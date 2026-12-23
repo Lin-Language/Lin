@@ -128,10 +128,12 @@ fn read_request(stream: &mut TcpStream) -> Option<(Vec<u8>, usize)> {
     let mut chunk = [0u8; 4096];
 
     // Phase 1: read until we have the full header block.
+    let mut searched = 0;
     let header_end = loop {
-        if let Some(pos) = find_header_end(&buf) {
-            break pos;
+        if let Some(pos) = find_header_end(&buf[searched..]) {
+            break searched + pos;
         }
+        searched = buf.len().saturating_sub(3);
         match stream.read(&mut chunk) {
             Ok(0) => return None, // peer closed before headers completed
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
