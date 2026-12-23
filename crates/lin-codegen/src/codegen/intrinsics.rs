@@ -87,38 +87,6 @@ pub(crate) fn interp_scalar_parts(func: &lir::LinFunction) -> std::collections::
 }
 
 impl<'ctx> Codegen<'ctx> {
-    /// A string's length in codepoints: its byte length when the cached hash word says it is all
-    /// ASCII, else a call to the runtime.
-    fn string_len_inline(&mut self, s: BasicValueEnum<'ctx>) -> inkwell::values::IntValue<'ctx> {
-        let i8_ty = self.context.i8_type();
-        let i32_ty = self.context.i32_type();
-        let i64_ty = self.context.i64_type();
-        let sp = s.into_pointer_value();
-        let word_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(8, false)], "slen_word_p") };
-        let word = self.builder.load(i64_ty, word_p, "slen_word").into_int_value();
-        let shift = i64_ty.const_int(lin_common::hash::ASCII_STATE_SHIFT as u64, false);
-        let shifted = self.builder.right_shift(word, shift, false, "slen_state_sh");
-        let state = self.builder.and(shifted, i64_ty.const_int(3, false), "slen_state");
-        let ascii = i64_ty.const_int(lin_common::hash::ASCII_STATE_ASCII, false);
-        let is_ascii = self.builder.int_compare(inkwell::IntPredicate::EQ, state, ascii, "slen_ascii");
-        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-        let fast_b = self.context.append_basic_block(llvm_fn, "slen_fast");
-        let slow_b = self.context.append_basic_block(llvm_fn, "slen_slow");
-        let merge_b = self.context.append_basic_block(llvm_fn, "slen_mrg");
-        self.builder.conditional_branch(is_ascii, fast_b, slow_b);
-        self.builder.position_at_end(fast_b);
-        let len_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(4, false)], "slen_len_p") };
-        let len = self.builder.load(i32_ty, len_p, "slen_len").into_int_value();
-        self.builder.unconditional_branch(merge_b);
-        self.builder.position_at_end(slow_b);
-        let slow = self.builder.call(self.rt.string_length, &[s.into()], "ir_slen").try_as_basic_value().unwrap_basic().into_int_value();
-        self.builder.unconditional_branch(merge_b);
-        self.builder.position_at_end(merge_b);
-        let phi = self.builder.phi(i32_ty, "slen_phi");
-        phi.add_incoming(&[(&len, fast_b), (&slow, slow_b)]);
-        phi.as_basic_value().into_int_value()
-    }
-
     /// One `lin_string_build_parts` call: `parts` are `(value, scalar type)` pairs, with `None`
     /// marking an already-built string part.
     pub(crate) fn compile_string_build_typed(&mut self, parts: &[(BasicValueEnum<'ctx>, Option<&Type>)]) -> BasicValueEnum<'ctx> {
@@ -370,7 +338,9 @@ impl<'ctx> Codegen<'ctx> {
                 // AnyVal/union→lin_length_dyn (runtime tag dispatch). Calling lin_array_length on
                 // a boxed AnyVal (TaggedVal*) would read garbage.
                 let raw_len = match &arg_ty {
-                    Type::Str | Type::StrLit(_) => self.string_len_inline(arg).into(),
+                    Type::Str | Type::StrLit(_) => {
+                        self.builder.call(self.rt.string_length, &[arg.into()], "ir_slen").try_as_basic_value().unwrap_basic()
+                    }
                     Type::Array(_) | Type::FixedArray(_) => self.array_len_inline(arg).into(),
                     Type::Iterator(_) => {
                         let len_fn = self.get_or_declare_fn("lin_array_length",

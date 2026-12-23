@@ -1487,17 +1487,3 @@ print(range(0, s.length()).reduce(0, (acc, i) => if i < s.length() then acc + s.
     assert_eq!(run(src), vec!["1250000"]);
     assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
 }
-
-#[test]
-fn test_string_length_reads_the_cached_ascii_state_inline() {
-    let ir = build_ir(
-        r#"
-import { print } from "std/io"
-import { length } from "std/array"
-
-val f = (s: String): Int32 => s.length()
-print(f("abc"))
-"#,
-    );
-    assert!(ir_function(&ir, "f").contains("slen_fast"));
-}
