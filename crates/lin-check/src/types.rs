@@ -822,9 +822,14 @@ impl Type {
         // Guard against the cycle `nullable_sealed_record(T|Null)` → `sealed_fields(T)` →
         // `is_sealed_field(T|Null)` → here. When we're already evaluating this exact union, return
         // true (we're mid-proof that it IS a valid nullable sealed pointer field).
+        // Only `Record | Null` can pass the gate below; skip the guard's key for every other type.
+        if !self.is_record_or_null() {
+            return false;
+        }
         let key = format!("{}", self);
         let already_visiting = NR_VISITING.with(|v| v.borrow().contains(&key));
         if already_visiting {
+            NR_GUARD_HITS.with(|h| h.set(h.get() + 1));
             return true;
         }
         NR_VISITING.with(|v| v.borrow_mut().insert(key.clone()));
@@ -1184,10 +1189,15 @@ impl Type {
     /// variants sharing a distinct `StrLit` discriminant and all other fields are sealed-eligible
     /// or a recursive self-child. Any violation → `None` → boxed union (fail-safe).
     pub fn sum_type_discriminant(ty: &Type) -> Option<String> {
-        if !matches!(ty, Type::Union(_)) || NR_VISITING.with(|v| !v.borrow().is_empty()) {
-            return Type::sum_type_discriminant_uncached(ty);
+        let Type::Union(variants) = ty else { return None };
+        // Only a union of two or more non-empty records can be a sum; most unions asked about are `T | Null`.
+        if variants.len() < 2 || !variants.iter().all(|v| matches!(v, Type::Object { fields, .. } if !fields.is_empty())) {
+            return None;
         }
-        let key = format!("{ty:?}");
+        let guard_hits = NR_GUARD_HITS.with(|h| h.get());
+        let Ok(key) = bincode::serialize(ty) else {
+            return Type::sum_type_discriminant_uncached(ty);
+        };
         let generation = ALIAS_GENERATION.with(|g| g.get());
         let hit = SUM_DISCRIMINANT_MEMO.with(|m| {
             let mut m = m.borrow_mut();
@@ -1201,7 +1211,7 @@ impl Type {
             return r;
         }
         let r = Type::sum_type_discriminant_uncached(ty);
-        if ALIAS_GENERATION.with(|g| g.get()) == generation {
+        if ALIAS_GENERATION.with(|g| g.get()) == generation && NR_GUARD_HITS.with(|h| h.get()) == guard_hits {
             SUM_DISCRIMINANT_MEMO.with(|m| m.borrow_mut().1.insert(key, r.clone()));
         }
         r
@@ -1462,7 +1472,18 @@ impl Type {
 
     /// Stage-3 NullableRecord gate: `Some(fields)` iff `ty` is `T | Null` where `T` is a sealed
     /// record. Excludes sum types (those use the SumNode path). FAIL SAFE: `None` → boxed.
+    /// A union whose one non-`Null` member is a sealed object: the only shape
+    /// [`Type::nullable_sealed_record`] accepts.
+    fn is_record_or_null(&self) -> bool {
+        let Type::Union(variants) = self else { return false };
+        let mut others = variants.iter().filter(|v| !matches!(v, Type::Null));
+        matches!((others.next(), others.next()), (Some(Type::Object { sealed: true, .. }), None))
+    }
+
     pub fn nullable_sealed_record(ty: &Type) -> Option<&IndexMap<String, Type>> {
+        if !ty.is_record_or_null() {
+            return None;
+        }
         let variants = match ty {
             Type::Union(vs) => vs,
             _ => return None,
@@ -1991,14 +2012,16 @@ impl Type {
 }
 
 thread_local! {
+    /// Times the recursion guard has answered optimistically: an answer computed while this moved depends on its context.
+    static NR_GUARD_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Display keys of the unions `is_sealed_heap_field` is mid-proof on (its recursion guard).
     static NR_VISITING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// Bumped whenever an alias registry changes, so a memoised sum-eligibility answer is only reused
     /// against the registries it was computed under.
     static ALIAS_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// `sum_type_discriminant` answers by the type's exact `Debug` form (the generation they are valid for, then the map).
-    /// Answers are only recorded outside an `is_sealed_heap_field` proof, whose optimistic re-entry result is context-dependent.
-    static SUM_DISCRIMINANT_MEMO: RefCell<(u64, std::collections::HashMap<String, Option<String>>)> = RefCell::new((0, std::collections::HashMap::new()));
+    /// `sum_type_discriminant` answers by the type's exact serialized form (the generation they are valid for, then the map).
+    /// An answer that relied on the recursion guard is not recorded.
+    static SUM_DISCRIMINANT_MEMO: RefCell<(u64, std::collections::HashMap<Vec<u8>, Option<String>>)> = RefCell::new((0, std::collections::HashMap::new()));
     /// Declared opaque type ids grouped by source name (see `Type::register_opaque_id`).
     static OPAQUE_IDS: RefCell<std::collections::HashMap<String, std::collections::HashSet<String>>> =
         RefCell::new(std::collections::HashMap::new());
