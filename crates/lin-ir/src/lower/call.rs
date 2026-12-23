@@ -495,8 +495,16 @@ pub(crate) fn lower_call(
     // it directly (#736). A self TAIL call is the TCO jump below.
     if let TypedExpr::LocalGet { slot, .. } = func {
         if let Some(sc) = builder.self_call.clone() {
-            if sc.slot == *slot && !partial && !is_tail && args.len() == sc.params.len() && !builder.slots.contains_key(slot) {
-                return lower_self_call(&sc, args, result_type, builder, ctx);
+            if sc.slot == *slot && !partial && !builder.slots.contains_key(slot) {
+                if !is_tail && args.len() == sc.params.len() {
+                    return lower_self_call(&sc, args, result_type, builder, ctx);
+                }
+                if let Some(&adapter) = ctx.default_adapters.get(&(sc.fid, args.len())) {
+                    let mut call = sc.clone();
+                    call.fid = adapter;
+                    call.params.truncate(args.len());
+                    return lower_self_call(&call, args, result_type, builder, ctx);
+                }
             }
         }
     }

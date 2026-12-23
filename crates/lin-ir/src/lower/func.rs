@@ -512,6 +512,15 @@ pub(crate) fn lower_function_expr_with_id(
     } else {
         ret_type.clone()
     };
+    // A local function's adapters are known before its body is lowered, so that the body can call
+    // itself with defaulted arguments omitted.
+    let nested_adapters = if params.iter().any(|p| p.default.is_some()) && !ctx.default_descriptors.contains_key(&fid) {
+        let queued = ctx.pending_adapters.len();
+        register_default_adapters(fid, NESTED_SELF_SLOT, "", params, ret_type, body.span(), ctx);
+        ctx.pending_adapters.split_off(queued)
+    } else {
+        Vec::new()
+    };
     inner_builder.self_call = self_slot.map(|slot| super::SelfCall {
         slot,
         fid,
@@ -849,9 +858,7 @@ pub(crate) fn lower_function_expr_with_id(
 
     // A top-level function's adapters were registered before its body was lowered. A local
     // one's are built here, where its captures are in scope.
-    if params.iter().any(|p| p.default.is_some()) && !ctx.default_descriptors.contains_key(&fid) {
-        let queued = ctx.pending_adapters.len();
-        register_default_adapters(fid, NESTED_SELF_SLOT, "", params, ret_type, body.span(), ctx);
+    if !nested_adapters.is_empty() {
         let call = super::SelfCall {
             slot: NESTED_SELF_SLOT,
             fid,
@@ -859,7 +866,7 @@ pub(crate) fn lower_function_expr_with_id(
             params: params.iter().map(|p| p.ty.clone()).collect(),
             ret: compiled_ret,
         };
-        for spec in ctx.pending_adapters.split_off(queued) {
+        for spec in nested_adapters {
             lower_adapter(&spec, Some(&NestedAdapter { captures, builder, call: call.clone() }), ctx);
         }
     }
