@@ -71,6 +71,7 @@ static HEAP_DESC_MEMO: Mutex<Option<HashMap<usize, (Vec<u8>, usize)>>> = Mutex::
 pub const SEALED_HEADER: usize = 24;
 /// The refcount codegen gives a record on the stack: immortal, so retain and release leave it alone.
 const STACK_RECORD_RC: u32 = crate::string::IMMORTAL_RC + 1;
+const _: () = assert!(crate::string::IMMORTAL_RC < STACK_RECORD_RC && STACK_RECORD_RC < crate::string::SHARED_FLAG);
 
 /// The allocation of a record whose size word is `size`.
 #[inline]
