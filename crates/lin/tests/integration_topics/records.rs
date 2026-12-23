@@ -10862,6 +10862,12 @@ var last = 0
 long.for(p => last = last + p["x"] % 10)
 val byIndex = (xs: P[]): Int32 => range(0, xs.length()).reduce(0, (a, i) => a + xs[i]["x"] % 10)
 print("${long.length()} ${long.reduce(0, (a, p) => a + p["x"] % 10)} ${last} ${byIndex(long)} ${long.map(p => length(p["name"])).sum()}")
+var visited = 0
+long.for(p =>
+  visited = visited + 1
+  if p["x"] < 200000 && p["x"] % 100 == 0 then push(long, { "x": p["x"] + 200000, "name": "late" })
+)
+print("${visited} ${long.length()}")
 "#,
         &[
             "0 0 0 0 0 false",
@@ -10876,6 +10882,7 @@ print("${long.length()} ${long.reduce(0, (a, p) => a + p["x"] % 10)} ${last} ${b
             "780 110 780 780 36 true",
             "40 2380",
             "140000 630000 630000 630000 868890",
+            "140000 141400",
         ],
     );
 }
