@@ -2986,3 +2986,81 @@ fn test_caught_write_to_a_copy_does_not_leak() {
     let asan = run_asan_case(&writes_to_a_copy(&json, 5), true, true);
     assert!(asan.is_none_or(|out| out.len() == 6));
 }
+
+/// Setting a field a record does not have faults; the value built for the write is released.
+#[test]
+fn test_caught_write_of_a_missing_record_field_does_not_leak() {
+    let program = |rounds: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ async, await }} from "std/async"
+import {{ for, range }} from "std/iter"
+type P = {{ "a": String }}
+val add = (v: AnyVal, i: Int32): Null =>
+  if i % 4 == 0 then v["zz"] = "text ${{i}}"
+  else if i % 4 == 1 then v["zz"] = [i]
+  else if i % 4 == 2 then v["zz"] = {{ "n": "x ${{i}}" }}
+  else
+    val p: P = {{ "a": "y ${{i}}" }}
+    v["zz"] = p
+  return null
+val run = (i: Int32): Int32 =>
+  val r: P = {{ "a": "kept" }}
+  add(r, i)
+  return 1
+range(0, {rounds}).for(i =>
+  val r = await(async(() => run(i)))
+  if i < 4 then print(r)
+)
+print("done")
+"#
+        )
+    };
+    let few = leak_counts_with_leak_runtime_env(&program(40), "missing_field_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&program(80), "missing_field_b", &[]);
+    if let (Some((few_live, _)), Some((many_live, _))) = (few, many) {
+        assert_eq!(few_live, many_live, "live allocations grow with the number of faults");
+    }
+    if let Some(out) = run_asan_case(&program(4), true, true) {
+        assert!(out[..4].iter().all(|l| l.contains("cannot add the field `zz`")), "{out:?}");
+    }
+}
+
+/// A parsed object with many fields behaves as a small one does: its fields are found through an index.
+#[test]
+fn test_large_parsed_object() {
+    let json = workspace_root().join("target/large_parsed_object.json").display().to_string();
+    let object: Vec<String> = (0..300).map(|i| format!("\"k{i}\": {i}")).collect();
+    let text = format!("{{\"n\": {{{}}}}}", object.join(", ")).replace('"', "\\\"");
+    let out = run_rc_strict(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readJson, writeFile }} from "std/fs"
+import {{ async, await }} from "std/async"
+import {{ keys }} from "std/object"
+import {{ length }} from "std/array"
+import {{ for, range, reduce }} from "std/iter"
+type M = {{ String: Int32 }}
+type R = {{ "n": M }}
+writeFile("{json}", "{text}")
+val v = readJson("{json}")
+val shared = readJson("{json}")
+val sum = (d: AnyVal): Int32 => match d
+  is R => range(0, 300).reduce(0, (a, i) => a + (d["n"]["k${{i}}"] ?? 0))
+  else => -1
+match v
+  is R =>
+    print("${{sum(v)}} ${{await(async(() => sum(shared)))}} ${{v["n"]["k299"]}} ${{v["n"]["k300"]}}")
+    range(0, 300).for(i => v["n"]["k${{i}}"] = i * 2)
+    print("${{sum(v)}} ${{length(keys(v["n"]))}} ${{keys(v["n"])[0]}} ${{keys(v["n"])[299]}}")
+  else => print("no")
+"#
+    ));
+    assert_eq!(out, ["44850 44850 299 null", "89700 300 k0 k99"]);
+    let added = run_expecting_fault(&format!(
+        r#"import {{ readJson }} from "std/fs"
+val v = readJson("{json}")
+v["n"]["zz"] = 1
+"#
+    ));
+    assert!(added.contains("cannot add the field `zz`"), "{added}");
+}
