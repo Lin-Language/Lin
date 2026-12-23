@@ -695,7 +695,7 @@ unsafe fn convert_scalar(value: *const u8, desc: &Desc, n: usize) -> Option<*mut
 /// subtrees under a string-keyed map (or wrapped in `KIND_CONV` because they contain one) are
 /// walked here; everything else is plain `validate`, so records/arrays without maps keep the
 /// zero-copy path.
-unsafe fn decode(
+pub(crate) unsafe fn decode(
     value: *const u8,
     desc: &Desc,
     node: usize,

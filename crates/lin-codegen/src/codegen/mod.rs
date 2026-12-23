@@ -36,6 +36,7 @@ use data::UpsertKey;
 mod intrinsics;
 mod string_append;
 mod shape;
+mod typed_layout;
 mod rc;
 use rc::{UnwindItem, UnwindPad};
 mod r#match;

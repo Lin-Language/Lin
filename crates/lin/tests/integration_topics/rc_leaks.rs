@@ -11702,6 +11702,33 @@ range(0, {n}).for(i => once(i))
 "#), "anyview_set_record");
 }
 
+// Decoding builds the typed value and releases every intermediate one (#1089).
+#[test]
+fn test_from_json_typed_result_does_not_leak_per_call() {
+    assert_no_per_call_leak(|n| format!(r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+import {{ range, for }} from "std/iter"
+import {{ fromJson }} from "std/json"
+import {{ parseBody }} from "std/http"
+type Row = {{ "id": Int32, "name": String }}
+type Circle = {{ "kind": "circle", "r": Int32 }}
+type Square = {{ "kind": "square", "side": Int32 }}
+type Shape = Circle | Square
+type Tree = {{ "v": Int32, "kids": Tree[] }}
+type Doc = {{ "rows": Row[], "m": {{ String: Row[] }}, "ids": {{ Int32: String }}, "n": Int64[], "pair": [Row, String[]], "shapes": Shape[], "tree": Tree, "other": Row | String, "raw": AnyVal[] }}
+val text = "{{\"rows\":[{{\"id\":1,\"name\":\"a\"}}],\"m\":{{\"k\":[{{\"id\":2,\"name\":\"b\"}}]}},\"ids\":{{\"3\":\"c\"}},\"n\":[1,2],\"pair\":[{{\"id\":4,\"name\":\"d\"}},[\"e\"]],\"shapes\":[{{\"kind\":\"circle\",\"r\":1}}],\"tree\":{{\"v\":1,\"kids\":[{{\"v\":2,\"kids\":[]}}]}},\"other\":{{\"id\":5,\"name\":\"f\"}},\"raw\":[[1],{{\"x\":\"y\"}}]}}"
+val once = (i: Int32): Null =>
+  val doc = Doc.fromJson(parseBody({{ "body": text }}))
+  if doc is Error then print(doc)
+  else
+    push(doc["rows"], {{ "id": i, "name": "new" }})
+    print("${{doc}}")
+  val bad = Doc.fromJson(parseBody({{ "body": "{{\"rows\":[1]}}" }}))
+  print("${{bad}}")
+range(0, {n}).for(i => once(i))
+"#), "from_json_typed");
+}
+
 const DIRECT_COMBINATORS_SRC: &str = r#"import { print } from "std/io"
 import { some, every, find, filter, findMap, takeWhile, dropWhile, take, drop, flatMap, flatten, dedup, pairwise, sliding, zipWith, intersperse, range, map, for, iterOf } from "std/iter"
 import { findLast, findIndex, indexOf, zip, push } from "std/array"

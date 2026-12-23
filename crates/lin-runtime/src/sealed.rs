@@ -693,7 +693,7 @@ unsafe fn pack_named_payload_impl(
 }
 
 /// Write the value `tv` into the field slot `dst` of kind `nkind`. The slot takes its own reference.
-unsafe fn pack_named_field(dst: *mut u8, nkind: u32, nested: *const u8, tv: *const crate::tagged::TaggedVal) {
+pub(crate) unsafe fn pack_named_field(dst: *mut u8, nkind: u32, nested: *const u8, tv: *const crate::tagged::TaggedVal) {
     use crate::tagged::{
         TAG_NULL, TAG_INT32, TAG_INT64, TAG_UINT64, TAG_FLOAT32, TAG_FLOAT64, TAG_BOOL,
         TAG_STR, TAG_ARRAY, TAG_MAP, TAG_RECORD,
