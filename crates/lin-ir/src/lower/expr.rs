@@ -3709,6 +3709,7 @@ fn slot_type<'a>(container: &'a Type, key: &TypedExpr) -> Option<&'a Type> {
     match container {
         Type::Map { value, .. } => Some(value),
         Type::Array(elem) => Some(elem),
+        t if t.is_any_val() => Some(t),
         Type::FixedArray(elems) => match key {
             TypedExpr::IntLit(i, _, _) => elems.get(usize::try_from(*i).ok()?),
             _ => None,
@@ -3724,11 +3725,12 @@ fn slot_type<'a>(container: &'a Type, key: &TypedExpr) -> Option<&'a Type> {
     }
 }
 
-/// A record stored into a slot of a union that holds it by pointer enters the union first, as at any
+/// A record stored into a slot of a union or `AnyVal` that holds it by pointer enters it first, as at any
 /// other boundary: stored as it is, it would be copied into a map.
 fn entering_slot(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
     let from = value.ty();
-    slot.union_keeps_record_packed(&from).then(|| TypedExpr::Coerce {
+    let shares = slot.union_keeps_record_packed(&from) || (slot.is_any_val() && Type::sealed_fields(&from).is_some());
+    shares.then(|| TypedExpr::Coerce {
         expr: Box::new(value.clone()),
         from,
         to: slot.clone(),

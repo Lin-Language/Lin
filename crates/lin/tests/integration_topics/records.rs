@@ -11440,3 +11440,55 @@ fn test_every_write_through_a_copy_made_for_a_union_is_refused() {
         }
     }
 }
+
+#[test]
+fn test_a_record_stored_as_any_val_is_shared() {
+    let places = [
+        ("variable", "val a: AnyVal = p", "a"),
+        ("literal field", "val a: AnyVal = { \"f\": p }", "a[\"f\"]"),
+        ("nested literal", "val a: AnyVal = { \"f\": { \"g\": p } }", "a[\"f\"][\"g\"]"),
+        ("map literal", "val a: { String: AnyVal } = { \"k\": p }", "a[\"k\"]"),
+        ("map store", "val a: { String: AnyVal } = {}\n  a[\"k\"] = p", "a[\"k\"]"),
+        ("integer map store", "val a: { Int32: AnyVal } = {}\n  a[1] = p", "a[1]"),
+        ("list literal", "val a: AnyVal[] = [p]", "a[0]"),
+        ("list of literals", "val a: AnyVal[] = [{ \"f\": p }]", "a[0][\"f\"]"),
+        ("list store", "val a: AnyVal[] = [\"\"]\n  a[0] = p", "a[0]"),
+        ("store through any", "val a: AnyVal = [\"\"]\n  a[0] = p", "a[0]"),
+        ("pushed literal", "val a: AnyVal[] = []\n  push(a, { \"f\": p })", "a[0][\"f\"]"),
+        ("argument literal", "val a = same({ \"f\": p })", "a[\"f\"]"),
+    ];
+    let mut source = String::from(
+        "import { print } from \"std/io\"\nimport { push } from \"std/array\"\ntype R = { \"x\": Int32 }\nval same = (v: AnyVal): AnyVal => v\n",
+    );
+    for (i, (name, store, read)) in places.iter().enumerate() {
+        source.push_str(&format!(
+            r#"
+val place{i} = (p: R): Null =>
+  {store}
+  val got = {read}
+  got["x"] = 55
+  val there = p["x"]
+  p["x"] = 56
+  print("{name} ${{there}} ${{{read}}}")
+place{i}({{ "x": 1 }})
+"#
+        ));
+    }
+    let want: Vec<String> = places.iter().map(|(name, ..)| format!(r#"{name} 55 {{"x": 56}}"#)).collect();
+    assert_eq!(run(&source), want);
+}
+
+#[test]
+fn test_a_record_stored_as_any_val_keeps_its_fields() {
+    let err = run_expecting_fault(
+        r#"
+type R = { "x": Int32 }
+val p: R = { "x": 1 }
+val m: { String: AnyVal } = {}
+m["k"] = p
+val got = m["k"]
+got["y"] = 2
+"#,
+    );
+    assert!(err.contains("cannot add the field `y` to a record"), "{err}");
+}
