@@ -482,7 +482,9 @@ impl LinFn {
         let idx = crate::tagged::lin_box_int32(index as i32);
         let call: unsafe extern "C-unwind" fn(*mut u8, *mut u8, *mut u8) -> *mut u8 =
             std::mem::transmute(fn_ptr);
-        call(env_ptr, arg, idx)
+        let out = call(env_ptr, arg, idx);
+        crate::tagged::lin_tagged_release(idx);
+        out
     }
 
     /// Call a 2-arg closure `closure(arg0, arg1, index)` — the reduce ABI `(env, acc, item, index)
@@ -497,7 +499,9 @@ impl LinFn {
         let idx = crate::tagged::lin_box_int32(index as i32);
         let call: unsafe extern "C-unwind" fn(*mut u8, *mut u8, *mut u8, *mut u8) -> *mut u8 =
             std::mem::transmute(fn_ptr);
-        call(env_ptr, arg0, arg1, idx)
+        let out = call(env_ptr, arg0, arg1, idx);
+        crate::tagged::lin_tagged_release(idx);
+        out
     }
 
     /// 2-arg `call2` with the same fault-catching discipline as `call_caught` (see its doc). The
