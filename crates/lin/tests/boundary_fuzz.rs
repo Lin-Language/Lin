@@ -35,6 +35,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 #[path = "common/leak_runtime.rs"]
 mod leak_runtime;
+#[path = "common/lld.rs"]
+mod lld;
 
 static FILE_COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -425,6 +427,7 @@ fn build_and_run_multi(
     let bin = dir.join(&stem);
     fs::write(&src, source).unwrap();
     let mut cmd = Command::new(ws.join("target/debug/lin"));
+    lld::use_lld(&mut cmd);
     cmd.args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws);
     if let Some(rt) = runtime {
         cmd.env("LIN_RUNTIME_LIB", rt);

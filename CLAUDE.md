@@ -27,6 +27,10 @@ cargo run -p lin -- check examples/calc/main.lin    # type check only
 cargo run -p lin -- test stdlib/ examples/      # run stdlib + example-project test suites (*.test.lin)
 ```
 
+Before pushing, run `scripts/pre-push.sh`: the CI checks that fail cheaply (formatting, generated stdlib pages, IR snapshots, unit tests, the generic `Number` gate, the corpus under the exact ownership verifier).
+
+On Linux the test harness links test programs with lld when it finds it (`apt install lld-22`, or any `ld.lld` on `PATH`): GNU ld is several times slower against the runtime archive. Without it the suite still runs, with the system linker.
+
 Environment variables for `lin build`:
 - `LIN_EMIT_IR=1` — write the LLVM IR (`.ll`) alongside the binary
 - `LIN_NO_OPT=1` — skip LLVM optimisation passes (faster builds, slower output)
@@ -43,6 +47,8 @@ Environment variables for `lin build`:
 New integration tests go in the matching topic module `crates/lin/tests/integration_topics/<topic>.rs` (`sums`, `workers`, `rc_leaks`, `closures`, `records`, `arrays`, `maps`, `strings`, `stdlib`, `checker`, `misc`); create a new topic file and add a `#[path = "integration_topics/<topic>.rs"] mod <topic>;` line to `integration.rs` if none fits. Never append tests to `integration.rs` itself: concurrent PRs all appending at the end of a 50k-line file always conflict. Topic modules are compiled into the same `integration` test binary (the subdirectory has no `main.rs`, so Cargo does not make it a separate target; do not add new test targets, since extra binaries cost link time). They start with `use super::*;` to reuse the helpers in `integration.rs`. Test names become `<topic>::test_foo`, and substring filters such as `cargo test -p lin --test integration test_foo` still match.
 
 CI runs on GitHub Actions (`.github/workflows/ci.yml`): `cargo build`, `cargo test --workspace`, `lin fmt --check` over `stdlib/`/`examples/`/`benchmarks/`, and all non-network `examples/*.lin` on every push.
+
+On Linux the workspace tests and the ASan integration suite are split over several runners: `scripts/test-shard.sh` runs one shard of a test target, and a final job carries each required check name (`Test (ubuntu-22.04)`, `ASan (LinIR path, Linux)`) and fails unless every shard passed.
 
 A source formatter exists: `cargo run -p lin -- fmt <paths>` rewrites `.lin` files to canonical form in place; `lin fmt --check <paths>` verifies without writing (used by CI). It is comment-preserving and AST-faithful — it must never change program meaning, which is enforced by the corpus type-check + run-equivalence gate in the formatter tests (`crates/lin/tests/integration.rs`). See ADR-048 for comment handling.
 

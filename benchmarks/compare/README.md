@@ -78,8 +78,9 @@ all languages and are the single source of truth:
 
 Workload sizes are chosen so the Lin build runs roughly 1-2 s (on the reference
 development machine) and the fastest compiled language (Lin, Rust or Go) runs for at
-least ~500 ms (`pipeline` is the one deliberate exception: Lin fuses the whole pipeline
-and finishes in tens of ms while Rust/Node take seconds), so fixed overhead (process start, thread spawn) is a small
+least ~500 ms (`pipeline` and `recursion` are the exceptions: Lin fuses the whole
+pipeline, and unrolls `fib` until its repeated calls merge, so both finish in tens of ms
+while other languages take seconds), so fixed overhead (process start, thread spawn) is a small
 fraction and a 10% change is measurable — a workload that finishes in ~10-100ms
 hides the real per-operation gap behind startup and noise (see the scaling notes in
 `## Caveats`). Python versions are kept in step with the same constants but are
@@ -242,7 +243,8 @@ the deepened sizes (and use several GB on `revcomp`), so they are opt-in. `LANGS
 
 Results are written to `benchmarks/compare/results/<LABEL>.txt` and echoed to
 stderr. `benchmarks/compare/summarize.py results/<LABEL>.txt` prints each language's
-geometric mean relative to Lin (over all workloads, and excluding `pipeline`/`parallel`)
+geometric mean relative to Lin (over all workloads, without `pipeline`/`recursion`, and
+also without `parallel`)
 and lists the workloads where it is faster than Lin.
 
 Like the Lin-only harness, the runner **deletes and rebuilds `liblin_runtime.a`**
