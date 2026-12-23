@@ -2213,7 +2213,9 @@ impl<'ctx> Codegen<'ctx> {
     };
     let f = self.get_or_declare_fn(setter,
         self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
-    self.builder.call(f, &[obj.into(), key_str.into(), val_tagged.into()], "");
+    // The setter faults (a field the record lacks) before it takes anything.
+    let boxed = (!matches!(rel, Rel::None)).then_some(val_tagged);
+    self.map_write_boxed(f, &[obj.into(), key_str.into(), val_tagged.into()], boxed, matches!(rel, Rel::All));
     if val_tagged.is_pointer_value() {
         match rel {
             Rel::None => {}

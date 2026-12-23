@@ -6414,16 +6414,24 @@ val run = (xs: Float64[]): Null =>
   )
   print(n)
   return null
-// A callback parameter inferred from an `AnyVal` element is not checked, so a list passed on
-// that way keeps its tagged storage.
-val firstRow = (rows: Float64[][]): Float64[] => rows[0]
+// A list pushed through an `AnyVal` view keeps its tagged storage under the list's element type.
+val keptRow = (rows: AnyVal): Float64[] =>
+  val kept: Float64[][] = []
+  val view: AnyVal = kept
+  push(view, rows[0])
+  return kept[0]
+val keptRows = (rows: AnyVal): Float64[][] =>
+  val kept: Float64[][][] = []
+  val view: AnyVal = kept
+  push(view, rows)
+  return kept[0]
 val eachRow = (rows: Float64[][]): Null => rows.for(r => run(r))
 writeFile("JSONPATH", "{\"row\": [[1, 2.5, 3]], \"packed\": [1.0, 2.5, 3.0], \"rows\": [[4, 0.5]], \"rec\": {\"v\": [3.5, 1.5]}}")
 val doc: AnyVal = readJson("JSONPATH")
 val raw: AnyVal = doc["row"]
-[raw].for(x => run(firstRow(x)))
+run(keptRow(raw))
 val rows: AnyVal = doc["rows"]
-[rows].for(x => eachRow(x))
+eachRow(keptRows(rows))
 val rec: AnyVal = doc["rec"]
 match rec
   is Rec => run(rec["v"])
@@ -6471,7 +6479,7 @@ val large = (xs: Row): Null =>
     return "${acc}${x}:${if c > 10.0 then c / 2.0 else c * 2.0 + a + b};"
   ))
   return null
-[raw].for(x => large(firstRow(x)))
+large(keptRow(raw))
 large(built)
 large([1.5, 2.0])
 val mutate = (xs: Row): Null =>
@@ -6654,6 +6662,7 @@ print(fold([1, 2, 3], 1.5, (a: Float64, x: Int32): Float64 => a + x))
 /// Each case iterates a row that is still tagged under its `Int64[]` type, and the callback narrows
 /// the list holding it, which packs the row under the loop.
 const NARROWED_DURING_ITERATION: &str = r#"import { print } from "std/io"
+import { push } from "std/array"
 import { map, filter, reduce, for, while, some, every, find } from "std/iter"
 import { sort } from "std/array"
 type Rows = Int64[][]
@@ -6661,14 +6670,17 @@ type Narrow = Int32[][]
 val one: AnyVal = 1
 val zero: Int64 = 0
 val fresh = (): AnyVal => [[3, one, 2]]
-// A callback parameter inferred from an `AnyVal` element is not checked, which leaves a tagged list
-// under a number list type.
+// A list pushed through an `AnyVal` view keeps its tagged storage under the list's element type.
 val rowOf = (v: AnyVal): Int64[] =>
-  val first = (rows: Int64[][]): Int64[] => rows[0]
-  return [v].map(x => first(x))[0]
+  val kept: Int64[][] = []
+  val view: AnyVal = kept
+  push(view, v[0])
+  return kept[0]
 val rowsOf = (v: AnyVal): Int64[][] =>
-  val all = (rows: Int64[][]): Int64[][] => rows
-  return [v].map(x => all(x))[0]
+  val kept: Int64[][][] = []
+  val view: AnyVal = kept
+  push(view, v)
+  return kept[0]
 "#;
 
 #[test]
@@ -7118,4 +7130,18 @@ range(0, {rounds}).for(i =>
     if let (Some(few), Some(many)) = (few, many) {
         assert_eq!(few, many, "live allocations grow with the number of caught faults");
     }
+}
+
+#[test]
+fn test_loop_over_an_empty_literal_element_type_builds() {
+    let out = run(r#"import { print } from "std/io"
+import { for, iterOf } from "std/iter"
+import { push } from "std/array"
+val out: Int32[] = []
+val same = <T>(a: T[]): T[] => a
+same([]).for(x => out.push(x))
+iterOf([]).for(x => out.push(x))
+print(out)
+"#);
+    assert_eq!(out, vec!["[]"]);
 }
