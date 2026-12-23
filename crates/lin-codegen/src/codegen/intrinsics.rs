@@ -90,7 +90,18 @@ impl<'ctx> Codegen<'ctx> {
     /// One `lin_string_build_parts` call: `parts` are `(value, scalar type)` pairs, with `None`
     /// marking an already-built string part.
     pub(crate) fn compile_string_build_typed(&mut self, parts: &[(BasicValueEnum<'ctx>, Option<&Type>)]) -> BasicValueEnum<'ctx> {
-        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let (kinds, vals, n) = self.compile_string_parts(parts);
+        self.builder
+            .call(self.rt.string_build_parts, &[kinds.into(), vals.into(), n.into()], "ir_bldp")
+            .try_as_basic_value()
+            .unwrap_basic()
+    }
+
+    /// The `kinds` / `vals` / `n` arguments describing `parts` to the runtime.
+    pub(crate) fn compile_string_parts(
+        &mut self,
+        parts: &[(BasicValueEnum<'ctx>, Option<&Type>)],
+    ) -> (inkwell::values::PointerValue<'ctx>, inkwell::values::PointerValue<'ctx>, inkwell::values::IntValue<'ctx>) {
         let i8_ty = self.context.i8_type();
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();
@@ -136,10 +147,7 @@ impl<'ctx> Codegen<'ctx> {
         kinds_global.set_unnamed_addr(true);
         kinds_global.set_linkage(inkwell::module::Linkage::Private);
         kinds_global.set_initializer(&kinds_arr);
-        self.builder
-            .call(self.rt.string_build_parts, &[kinds_global.as_pointer_value().into(), vals.into(), i32_ty.const_int(n as u64, false).into()], "ir_bldp")
-            .try_as_basic_value()
-            .unwrap_basic()
+        (kinds_global.as_pointer_value(), vals, i32_ty.const_int(n as u64, false))
     }
 
     pub(crate) fn value_to_string_simple(

@@ -1,0 +1,25 @@
+// Micro: strings built piece by piece, in a `var`, a `reduce` accumulator and a tail call.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { for, range, reduce } from "std/iter"
+
+val inVar = (n: Int32): String =>
+  var s = ""
+  range(0, n).for(i => s = "${s}line ${i}\n")
+  return s
+
+val inTail = (s: String, i: Int32, n: Int32): String =>
+  return if i == n then
+    s
+  else
+    inTail("${s}line ${i}\n", i + 1, n)
+
+var total = 0
+range(0, 10).for(r =>
+  val n = 200000
+  val folded = range(0, n).reduce("", (a, i) => "${a}line ${i}\n")
+  val both = inVar(n) == folded && inTail("", 0, n) == folded
+  total = total + (if both then length(folded) else 0)
+)
+print(toString(total))
