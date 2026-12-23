@@ -195,39 +195,41 @@ impl Checker {
         shared
     }
 
-    /// The type to build an object literal at when it is handed to an inline record parameter and
-    /// puts an existing record in a record field: the declared record, packed, with that field at
-    /// the value's own type, so the literal holds the very record (#1108). `None` when no field does.
-    fn record_fields_of_literal(&mut self, arg: &Expr, declared: &Type) -> Option<Type> {
-        let (Expr::Object(entries, ..), Type::Object { fields, .. }) = (arg, declared) else { return None };
-        let mut out = fields.clone();
+    /// An object literal handed to an inline record parameter is built packed when it puts an
+    /// existing record in a record field, that field at the record's own type, so the literal holds
+    /// the very record (#1108). Works on the checked literal: nothing is inferred again. Returns
+    /// whether the literal holds such a record.
+    fn keep_record_layouts(&self, typed: &mut TypedExpr, declared: &Type) -> bool {
+        let TypedExpr::MakeObject { fields, spreads, computed_fields, ty, .. } = typed else { return false };
+        let (Type::Object { fields: wanted, .. }, Type::Object { fields: built, .. }) = (declared, &*ty) else { return false };
+        if !spreads.is_empty() || !computed_fields.is_empty() {
+            return false;
+        }
+        let mut out = built.clone();
         let mut holds_record = false;
-        for entry in entries {
-            let lin_parse::ast::ObjectField::Pair(Expr::StringLit(key, _), value) = entry else { return None };
-            let Some(want) = fields.get(key) else { continue };
+        for (key, value) in fields.iter_mut() {
+            let Some(want) = wanted.get(key) else { continue };
             let want = self.expand_named_aliases(want);
             // A field typed by a type parameter takes whatever record it is given.
             let generic = matches!(want, Type::TypeVar(id) if id != u32::MAX);
             if !generic && !matches!(want, Type::Object { .. }) {
                 continue;
             }
-            let own = if matches!(value, Expr::Object(..)) {
-                if generic {
-                    continue;
-                }
-                self.record_fields_of_literal(value, &want)
+            let keeps = if matches!(value, TypedExpr::MakeObject { .. }) {
+                !generic && self.keep_record_layouts(value, &want)
             } else {
-                let snap = self.checker_state_snapshot();
-                let inferred = self.infer_expr(value).ok().map(|t| self.expand_named_aliases(&t.ty()));
-                self.restore_checker_state(snap);
-                inferred.filter(|t| matches!(t, Type::Object { sealed: true, .. }) && (generic || self.arg_compatible(t, &want)))
+                let own = self.expand_named_aliases(&value.ty());
+                matches!(own, Type::Object { sealed: true, .. }) && (generic || self.arg_compatible(&own, &want))
             };
-            if let Some(own) = own {
+            if keeps {
                 holds_record = true;
-                out.insert(key.clone(), own);
+                out.insert(key.clone(), value.ty());
             }
         }
-        holds_record.then(|| Type::object_sealing(out))
+        if holds_record {
+            *ty = Type::object_sealing(out);
+        }
+        holds_record
     }
 
     /// Replace every `Type::Named(n)` whose alias resolves to a structural type with that resolved
@@ -1170,12 +1172,7 @@ impl Checker {
                             }
                             _ => None,
                         };
-                        let generic_record = matches!(param_ty, Type::Object { sealed: false, .. }) && param_ty.contains_type_var();
-                        let existing_record_fields = hidden_declared
-                            .as_ref()
-                            .or(generic_record.then_some(param_ty))
-                            .and_then(|d| self.record_fields_of_literal(arg, d));
-                        let typed = if let Some(map_ty) = existing_records_map.or(existing_record_fields) {
+                        let mut typed = if let Some(map_ty) = existing_records_map {
                             self.check_expr(arg, &map_ty)?
                         } else if let Some((elems, span, declared)) = existing_records_literal {
                             self.infer_array_with(elems, span, Some(&declared))?
@@ -1273,6 +1270,10 @@ impl Checker {
                         } else {
                             self.infer_expr(arg)?
                         };
+                        let generic_record = matches!(param_ty, Type::Object { sealed: false, .. }) && param_ty.contains_type_var();
+                        if let Some(declared) = hidden_declared.as_ref().or(generic_record.then_some(param_ty)) {
+                            self.keep_record_layouts(&mut typed, declared);
+                        }
                         // DEFER substitution collection for a bare integer-literal argument whose
                         // parameter is a bare TypeVar (`item: T`). A suffixless literal infers as the
                         // Int32 default (spec §21), which would CLOBBER a binding the same TypeVar

@@ -10281,3 +10281,41 @@ print(outer("z"))
 "##;
     assert_eq!(run(src), vec!["6", "text", "true", "[1, 2]", "2", "8", "z"]);
 }
+
+// Every record field of a literal is kept, whatever its other generic fields hold (#1108).
+#[test]
+fn test_a_literal_with_other_generic_fields_still_holds_its_records() {
+    check_shared(
+        r##"import { print } from "std/io"
+type $T = { "n": Int32, "s": String }
+val one = <A>(h: { "a": A }): A => h["a"]
+val two = <A, B>(h: { "a": A, "b": B }): A => h["a"]
+val mix = <A>(h: { "a": A, "b": Int32 }): A => h["a"]
+val t = (name: String, f: ($T) => $T): Null =>
+  val r: $T = { "n": 1, "s": "a" }
+  val o = f(r)
+  o["n"] = 2
+  print("${name} ${r["n"]}")
+t("one", r => one({ "a": r }))
+t("two, number", r => two({ "a": r, "b": 1 }))
+t("two, string", r => two({ "a": r, "b": "x" }))
+t("two records", r => two({ "a": r, "b": r }))
+t("mixed", r => mix({ "a": r, "b": 1 }))
+"##,
+        &["one 2", "two, number 2", "two, string 2", "two records 2", "mixed 2"],
+    );
+}
+
+#[test]
+fn test_nested_record_parameter_calls_check_in_linear_time() {
+    for params in ["(h: { \"p\": R }): R", "<T>(h: { \"p\": T }): T"] {
+        let nest = (0..24).fold("r".to_string(), |inner, _| format!("f({{ \"p\": {inner} }})"));
+        let src = format!(
+            "import {{ print }} from \"std/io\"\ntype R = {{ \"n\": Int32 }}\nval f = {params} => h[\"p\"]\nval r: R = {{ \"n\": 1 }}\nval o = {nest}\no[\"n\"] = 2\nprint(r[\"n\"])\n"
+        );
+        let start = std::time::Instant::now();
+        assert_eq!(run(&src), ["2"], "{params}");
+        let took = start.elapsed();
+        assert!(took.as_secs() < 30, "24 nested calls took {took:?}");
+    }
+}
