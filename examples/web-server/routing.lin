@@ -113,25 +113,20 @@ export val dijkstra = (adj: { String: Neighbor[] }, source: String, allNodes: St
 // The raw graph file is wire data, so it is read as AnyVal and decoded once into a typed `Graph`
 // before it feeds the `buildAdj`/`dijkstra` pipeline.
 export val solve = (graphPath: String, from: String, to: String): SolveResult =>
-  val graphData = readJson(graphPath)
-  return match graphData
+  val graph = Graph.fromJson(readJson(graphPath))
+  return match graph
     is Error =>
-      { "type": "error", "message": graphData["message"] }
+      { "type": "error", "message": graph["message"] }
     else =>
-      val graph = Graph.fromJson(graphData)
-      match graph
-        is Error =>
-          { "type": "error", "message": graph["message"] }
-        else =>
-          val adj = buildAdj(graph["edges"])
-          val result = dijkstra(adj, from, graph["nodes"])
-          val d = result["dist"][to] ?? UNREACHABLE
-          if d >= UNREACHABLE then
-            { "type": "no-path" }
-          else
-            val path = reconstructPath(result["prev"], from, to)
-            {
-              "type": "ok",
-              "path": path,
-              "distance": d
-            }
+      val adj = buildAdj(graph["edges"])
+      val result = dijkstra(adj, from, graph["nodes"])
+      val d = result["dist"][to] ?? UNREACHABLE
+      if d >= UNREACHABLE then
+        { "type": "no-path" }
+      else
+        val path = reconstructPath(result["prev"], from, to)
+        {
+          "type": "ok",
+          "path": path,
+          "distance": d
+        }

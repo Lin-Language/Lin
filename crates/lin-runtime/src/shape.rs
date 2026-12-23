@@ -52,7 +52,7 @@ impl Misfit {
                 detail.map(|d| format!(" ({d})")).unwrap_or_default()
             ),
             Misfit::Field(name, detail) => format!(
-                "Runtime error: the value written to the record field `{name}` is not of the field's type{}",
+                "Runtime error: the value written to the record field `{name}` is not of the field's type{}. For parsed data, decode into a type that allows the value with `T.fromJson(value)`",
                 detail.map(|d| format!(" ({d})")).unwrap_or_default()
             ),
         };

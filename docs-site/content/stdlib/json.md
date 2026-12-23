@@ -24,7 +24,8 @@ Decode a AnyVal value against a target type (see the module header).
   `fromJson(Person, json)` form.
 - **`value`** — the AnyVal value to decode.
 - **Returns** the decoded `T`, a new value with exactly `T`'s record fields, or an `Error`
-  `{ type, message, path }` at the first structural mismatch.
+  `{ type, message, path }` at the first structural mismatch. An `Error` given as `value` comes
+  back unchanged, unless `T` declares a `type` field and `value` decodes as one.
 
 #### `toJsonString`
 
