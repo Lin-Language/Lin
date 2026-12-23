@@ -6404,8 +6404,8 @@ print(toString(total))
         eprintln!("skipped: leak-count runtime not built");
         return;
     }
-    let srcp = ws.join("target/lin_leak_sumread.lin");
-    let bin = ws.join("target/lin_leak_sumread");
+    let srcp = scratch("lin_leak_sumread.lin");
+    let bin = scratch("lin_leak_sumread");
     fs::write(&srcp, src).unwrap();
     let compile = lin_cmd()
         .args(["build", srcp.to_str().unwrap(), "-o", bin.to_str().unwrap()])

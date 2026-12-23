@@ -121,9 +121,9 @@ print(toString(sum))
 fn test_empty_array_default_read_only_is_a_shared_constant() {
     assert_eq!(run(CONST_EMPTY_DEFAULT_SRC), vec!["134"]);
     let ws = workspace_root();
-    let src = ws.join("target/lin_const_empty_default.lin");
-    let bin = ws.join("target/lin_const_empty_default");
-    let ll_path = ws.join("target/lin_const_empty_default.ll");
+    let src = scratch("lin_const_empty_default.lin");
+    let bin = scratch("lin_const_empty_default");
+    let ll_path = scratch("lin_const_empty_default.ll");
     fs::write(&src, CONST_EMPTY_DEFAULT_SRC).unwrap();
     let out = lin_cmd()
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
@@ -242,9 +242,9 @@ print(toString(bsum))
 fn test_constant_scalar_table_read_by_index_is_a_shared_constant() {
     assert_eq!(run(CONST_TABLE_SRC), vec!["91250", "4250.0", "462000"]);
     let ws = workspace_root();
-    let src = ws.join("target/lin_const_table.lin");
-    let bin = ws.join("target/lin_const_table");
-    let ll_path = ws.join("target/lin_const_table.ll");
+    let src = scratch("lin_const_table.lin");
+    let bin = scratch("lin_const_table");
+    let ll_path = scratch("lin_const_table.ll");
     fs::write(&src, CONST_TABLE_SRC).unwrap();
     let out = lin_cmd()
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
@@ -2743,7 +2743,7 @@ fn test_anyval_array_read_back_as_typed_flat_array() {
     // back as `Int32[]` / `Float64[]` must convert to a flat array, not read 16-byte tagged slots at
     // the flat stride. Covers val bindings, args, returns, var assignment, a same-kind alias (shared
     // buffer), and parsed JSON.
-    let json_path = workspace_root().join("target/anyval_readback.json");
+    let json_path = scratch("anyval_readback.json");
     let src = r#"import { print } from "std/io"
 import { writeFile, readJson } from "std/fs"
 val k: AnyVal = [1, 2, 3]
@@ -6161,7 +6161,7 @@ val u = (b: [Int32, Int64] | Int64[]): String => match b
   else => "tuple"
 print("${u([1, 5])}")
 "#
-    .replace("DIR", &workspace_root().join("target").display().to_string());
+    .replace("DIR/thread_probe", &scratch("thread_probe").display().to_string());
     assert_eq!(run(&src), [
         "row 2.5 4.0",
         "after [9.0, 2.5, 7.0]",
@@ -6195,7 +6195,7 @@ val sum = (r: AnyVal | Error): Float64 => match r
 
 #[test]
 fn test_narrowing_a_list_shared_between_threads() {
-    let json = workspace_root().join("target/thread_shared_lists.json");
+    let json = scratch("thread_shared_lists.json");
     let read = format!("writeFile(\"{0}\", \"[1.5, 2.5]\")\nval row = readJson(\"{0}\")\n", json.display());
     let cases: &[(&str, String, &[&str])] = &[
         (
@@ -6382,7 +6382,7 @@ range(0, 600).for(i =>
 
 #[test]
 fn test_combinators_read_a_tagged_list_under_a_flat_static_type() {
-    let json_path = workspace_root().join("target/tagged_list_combinators.json");
+    let json_path = scratch("tagged_list_combinators.json");
     let src = r#"import { print } from "std/io"
 import { writeFile, readJson } from "std/fs"
 import { toString, join } from "std/string"
@@ -7088,7 +7088,7 @@ print(out)
 /// A row pushed through an `AnyVal` view keeps its tagged storage under the list's element type.
 #[test]
 fn test_combinators_read_tagged_rows_under_record_and_number_types() {
-    let json_path = workspace_root().join("target/tagged_rows_combinators.json");
+    let json_path = scratch("tagged_rows_combinators.json");
     let src = r#"import { print } from "std/io"
 import { writeFile, readJson } from "std/fs"
 import { find, take, drop, filter, dedup, pairwise, sliding, intersperse, takeWhile } from "std/iter"
@@ -7620,8 +7620,8 @@ print("done")
 fn test_writes_through_a_narrowed_record_reach_the_value() {
     // A record that already has `P`'s layout is shared, not copied, so every way of writing through
     // the narrowed name is seen through the original.
-    let parsed_path = workspace_root().join("target/anyval_narrowed_writes.json");
-    let parsed_list_path = workspace_root().join("target/anyval_narrowed_writes_list.json");
+    let parsed_path = scratch("anyval_narrowed_writes.json");
+    let parsed_list_path = scratch("anyval_narrowed_writes_list.json");
     // Parsed records list their fields in key order; a `P` declared in that order shares them.
     let parsed = (
         r#"{ "id": Int32, "rec": In, "recs": In[], "s": String, "tags": Int32[], "w": In | Null }"#,
@@ -8006,7 +8006,7 @@ fn test_narrowed_nested_containers_reach_typed_code() {
                 let end = data.rfind('}').unwrap();
                 data.insert_str(end, r#", "zz": 1"#);
             }
-            let path = workspace_root().join(format!("target/narrowed_nested_{s}_{v}.json"));
+            let path = scratch(&format!("narrowed_nested_{s}_{v}.json"));
             let n = format!("{s}_{v}");
             src += &format!(
                 "type T{n} = {ty}\nwriteFile(\"{path}\", {data:?})\n\
