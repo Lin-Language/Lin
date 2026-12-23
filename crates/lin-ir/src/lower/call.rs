@@ -225,8 +225,19 @@ pub(crate) fn lower_call(
         }
     }
     if !partial {
+        if let Some(rewritten) = crate::lower::from_entries::rewrite_from_entries(func, args, result_type, span, builder, ctx) {
+            return lower_expr(&rewritten, builder, ctx);
+        }
+        if let Some(rewritten) = crate::lower::find_position::rewrite_find_position(func, args, result_type, span, builder, ctx) {
+            return lower_expr(&rewritten, builder, ctx);
+        }
         if let Some(rewritten) = rewrite_zip_chain(func, args, result_type, span, builder, ctx) {
             return lower_expr(&rewritten, builder, ctx);
+        }
+    }
+    if !partial {
+        if let Some(out) = lower_applied_lambda(func, args, result_type, builder, ctx) {
+            return out;
         }
     }
     // Check if this is an intrinsic call.
@@ -1145,4 +1156,39 @@ mod inline_lowered_tests {
             assert!(!is_inline_lowered_export("std/iter", n), "std/iter {n}");
         }
     }
+}
+
+/// `((x) => body)(arg)` as `body` with `x` bound to `arg`: no function value is made or called.
+fn lower_applied_lambda(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    result_type: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    let (params, body) = inlinable_capturing_lambda(func, builder, ctx)?;
+    if params.len() != args.len() {
+        return None;
+    }
+    let mut body = body.clone();
+    // A tail call of the function around this one is not one once the lambda's body is part of it.
+    fn not_tail(e: &mut TypedExpr) {
+        if let TypedExpr::Call { is_tail, .. } = e {
+            *is_tail = false;
+        }
+        if !matches!(e, TypedExpr::Function { .. }) {
+            lin_check::typed_ir::for_each_child_mut(e, &mut not_tail);
+        }
+    }
+    not_tail(&mut body);
+    let args: Vec<(Temp, Type)> = args
+        .iter()
+        .map(|arg| {
+            let value = lower_expr(arg, builder, ctx);
+            let ty = builder.temp_types.get(&value).cloned().unwrap_or_else(|| arg.ty());
+            (value, ty)
+        })
+        .collect();
+    let (value, ty) = inline_lambda_body(params, &body, &args, builder, ctx);
+    Some(coerce_arg_to_param_repr(value, &ty, result_type, builder))
 }

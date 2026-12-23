@@ -4402,7 +4402,7 @@ fn lowerer_inlines_literal_callback(name: &str, origin: Option<&str>) -> bool {
     matches!(origin, Some("std/iter") | Some("std/array"))
         && matches!(
             name,
-            "map" | "filter" | "reduce" | "for" | "while" | "find" | "some" | "every" | "flatMap" | "sort"
+            "map" | "filter" | "reduce" | "for" | "while" | "find" | "some" | "every" | "flatMap" | "sort" | "findIndex" | "findLastIndex"
         )
 }
 

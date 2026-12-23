@@ -1,9 +1,9 @@
-// Micro: walking a map's entries, and searching a list of strings.
+// Micro: walking a map's entries, building a map from pairs, and searching lists.
 import { print } from "std/io"
 import { toString } from "std/string"
 import { range, map, for, reduce, filter } from "std/iter"
-import { indexOf, length } from "std/array"
-import { entries } from "std/object"
+import { indexOf, length, findIndex, dedupBy } from "std/array"
+import { entries, fromEntries } from "std/object"
 
 val counts: { String: Int32 } = {}
 range(0, 1000).for(i => counts["key-${i}"] = i)
@@ -13,8 +13,12 @@ val sum = (m: { String: Int32 }): Int32 => entries(m).reduce(0, (a, e) => a + e[
 val odd = (m: { String: Int32 }): Int32 => length(entries(m).filter(e => e[1] % 2 == 1).map(e => e[0]))
 val search = (xs: String[], target: String): Int32 => xs.indexOf(target)
 
+val index = (xs: String[]): Int32 => length(entries(xs.map((w): [String, Int32] => [w, 1]).fromEntries()))
+val position = (xs: String[]): Int32 => xs.findIndex(w => w == "word-999")
+val runs = (xs: String[]): Int32 => length(xs.dedupBy(w => w))
+
 var total = 0
 range(0, 500).for(_ =>
-  total = total + sum(counts) + odd(counts) + search(words, "word-${999}")
+  total = total + sum(counts) + odd(counts) + search(words, "word-${999}") + index(words) + position(words) + runs(words)
 )
 print(toString(total))
