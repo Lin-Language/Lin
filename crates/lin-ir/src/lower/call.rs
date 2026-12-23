@@ -258,6 +258,11 @@ pub(crate) fn lower_call(
         // Imported function: call the compiled symbol by its mangled name, boxing
         // concrete args passed to AnyVal/union-typed parameters.
         if let Some((sym, param_tys)) = ctx.import_fn_slots.get(slot).cloned() {
+            if sym == "lin_tagged_sort_cmp" && !partial {
+                if let Some(inline) = inline_key_order(args, span, ctx) {
+                    return lower_expr(&inline, builder, ctx);
+                }
+            }
             // STREAM COMBINATOR DISPATCH (std/iter unification Stage 3/4): when a genuine
             // `std/iter` combinator is called with a DEFINITELY-stream receiver (arg0), redirect to
             // the lazy `lin_stream_*` backend instead of running the eager array body. Keyed on the
@@ -890,6 +895,45 @@ pub(crate) fn packed_array_combinator_intrinsic_name(sym: &str, args: &[TypedExp
         "std_array_length" | "std_iter_length" => Some("lin_length"),
         _ => None,
     }
+}
+
+/// `lin_tagged_sort_cmp(a, b)` on two integers, Booleans or Strings, compared in place: for these
+/// kinds `sortBy`'s key order is the operators' order (with `false` before `true`), so neither key
+/// needs boxing. Floats (NaN sorts last) and keys of unknown kind go to the runtime.
+fn inline_key_order(args: &[TypedExpr], span: lin_common::Span, ctx: &mut LowerCtx) -> Option<TypedExpr> {
+    let unboxed = |e: &TypedExpr| match e {
+        TypedExpr::Coerce { expr, to, .. } if to.is_any_val() => (**expr).clone(),
+        other => other.clone(),
+    };
+    let [a, b] = args else { return None };
+    let (a, b) = (unboxed(a), unboxed(b));
+    let ty = a.ty();
+    let comparable = ty.is_integer() || matches!(ty, Type::Bool | Type::Str | Type::StrLit(_));
+    if !comparable || b.ty() != ty {
+        return None;
+    }
+    let slots = [ctx.fresh_slot(), ctx.fresh_slot()];
+    let key = |k: usize| Box::new(TypedExpr::LocalGet { slot: slots[k], ty: ty.clone(), span });
+    let test = |left: usize, op: lin_parse::ast::BinOp, right: usize| {
+        Box::new(TypedExpr::BinaryOp { left: key(left), op, right: key(right), result_type: Type::Bool, span })
+    };
+    let int = |n: i64| Box::new(TypedExpr::IntLit(n, Type::Int32, span));
+    let pick = |cond, then_br, else_br| {
+        Box::new(TypedExpr::If { cond, then_br, else_br, result_type: Type::Int32, span })
+    };
+    let order = if ty == Type::Bool {
+        use lin_parse::ast::BinOp::Eq;
+        pick(test(0, Eq, 1), int(0), pick(key(0), int(1), int(-1)))
+    } else {
+        use lin_parse::ast::BinOp::{Gt, Lt};
+        pick(test(0, Lt, 1), int(-1), pick(test(0, Gt, 1), int(1), int(0)))
+    };
+    let stmts = [a, b]
+        .into_iter()
+        .zip(slots)
+        .map(|(value, slot)| TypedStmt::Val { slot, name: None, ty: ty.clone(), value, annotated: false, span })
+        .collect();
+    Some(TypedExpr::Block { stmts, expr: order, ty: Type::Int32, span })
 }
 
 /// SHORT-CIRCUIT COMBINATOR REDIRECT (import-slot path): redirect `std_iter_some/every/find` to

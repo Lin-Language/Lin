@@ -475,6 +475,37 @@ impl<'ctx> Codegen<'ctx> {
         Some(mask)
     }
 
+    /// The integer `to_ty` of the boxed `AnyVal` `val`, which may hold a whole float.
+    pub(crate) fn emit_anyval_whole_int(&mut self, val: BasicValueEnum<'ctx>, to_ty: &Type) -> BasicValueEnum<'ctx> {
+        let (kind, width) = match to_ty {
+            Type::Int8 => (0, self.context.i8_type()),
+            Type::Int16 => (1, self.context.i16_type()),
+            Type::Int32 => (2, self.context.i32_type()),
+            Type::Int64 => (3, self.context.i64_type()),
+            Type::UInt8 => (4, self.context.i8_type()),
+            Type::UInt16 => (5, self.context.i16_type()),
+            Type::UInt32 => (6, self.context.i32_type()),
+            _ => (7, self.context.i64_type()),
+        };
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let f = self.get_or_declare_fn("lin_anyval_whole_int", i64_ty.fn_type(&[ptr_ty.into(), i32_ty.into(), ptr_ty.into()], false));
+        let name = self.compile_string_lit(&to_ty.to_string());
+        let wide = self
+            .builder
+            .build_call(f, &[val.into(), i32_ty.const_int(kind, false).into(), name.into()], "av_whole")
+            .unwrap()
+            .try_as_basic_value()
+            .unwrap_basic()
+            .into_int_value();
+        if width.get_bit_width() == 64 {
+            wide.into()
+        } else {
+            self.builder.build_int_truncate(wide, width, "av_narrow").unwrap().into()
+        }
+    }
+
     /// The checked `AnyVal` -> concrete boundary (ADR-009, #536): before a boxed `AnyVal` value is
     /// unboxed / projected into a slot of the concrete type `to_ty`, test that its runtime kind
     /// matches. The target's primary tag is tested inline; any other tag calls the cold
