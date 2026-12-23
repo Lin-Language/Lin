@@ -287,7 +287,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(tagged, slot_bb, dyn_bb);
 
         self.builder.position_at_end(slot_bb);
-        let slot = self.builder.call(self.rt.array_get, &[arr.into(), idx.into()], "tup_slot").try_as_basic_value().unwrap_basic();
+        let slot = self.tagged_array_slot(arr, idx);
         let from_slot = self.unbox_tagged_val_to_type(slot, elem_ty);
         let slot_end = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_bb);
@@ -944,7 +944,7 @@ impl<'ctx> Codegen<'ctx> {
             if Self::is_flat_scalar(result_ty) && matches!(obj_ty, Type::FixedArray(_)) {
                 return self.tuple_scalar_get(container, idx, result_ty, proven_inbounds);
             }
-            let tagged = self.builder.call(self.rt.array_get, &[container.into(), idx.into()], "ir_aget").try_as_basic_value().unwrap_basic();
+            let tagged = self.tagged_array_slot(container, idx);
             return self.unbox_tagged_val_to_type(tagged, result_ty);
         }
         // Sealed record indexed by a NON-LITERAL key (`p[k]`). A sealed record is a packed,
@@ -2561,12 +2561,14 @@ impl<'ctx> Codegen<'ctx> {
     /// the source value stays owned by its caller (released at scope exit) — the same retain semantics
     /// as a boxed `lin_map_set`.
     /// The address of a sealed record's `String` field, for appending to it in place.
-    pub(crate) fn string_field_ptr(
+    /// The address of a record's `field` when it is stored as a bare pointer to a value `holds` accepts.
+    pub(crate) fn pointer_field_ptr(
         &mut self,
         base: inkwell::values::PointerValue<'ctx>,
         field: &str,
         obj_ty: &Type,
         obj_repr: &lin_ir::repr::Repr,
+        holds: impl Fn(&Type) -> bool,
     ) -> Option<inkwell::values::PointerValue<'ctx>> {
         if Self::is_sum_type(obj_ty) {
             return None;
@@ -2575,7 +2577,7 @@ impl<'ctx> Codegen<'ctx> {
             .packed_struct_fields()
             .cloned()
             .or_else(|| Self::sealed_scalar_fields(obj_ty).cloned())?;
-        if !matches!(fields.get(field), Some(Type::Str | Type::StrLit(_))) {
+        if !fields.get(field).is_some_and(holds) {
             return None;
         }
         let (offset, _total) = Self::sealed_field_layout(&fields, field);
@@ -2830,8 +2832,7 @@ impl<'ctx> Codegen<'ctx> {
             self.unbox_value(idx, &Type::Int64).into_int_value()
         };
         // Borrowed element box (interior `*TaggedVal`); no fresh allocation, no release.
-        let elem_box = self.builder.call(self.rt.array_get, &[arr_raw.into(), idx_i64.into()], "bafg_elem")
-            .try_as_basic_value().unwrap_basic();
+        let elem_box = self.tagged_array_slot(arr_raw, idx_i64);
         // Array elements of object type are TAG_MAP. Tag-dispatch to distinguish TAG_MAP from
         // other tags (null, scalars) and return Null for non-map elements.
         let inner_obj = self.builder.call(self.rt.unbox_ptr, &[elem_box.into()], "bafg_obj")

@@ -3300,7 +3300,7 @@ print("${length(groups["a"] ?? [])} ${length(groups["b"] ?? [])} ${length(groups
 }
 
 fn stream_lines_program(file: &str, body: &str) -> String {
-    let data = workspace_root().join("target").join(file);
+    let data = scratch(file);
     format!(
         r#"import {{ print }} from "std/io"
 import {{ writeFile }} from "std/fs"
@@ -3590,4 +3590,119 @@ concat(left(), right()).for(x => print(x))
         "|p|q", "|p|a|bb|ccc", "|a|bb|ccc|q", "|a|bb|ccc|a|bb|ccc", "|z|q", "|z|a|bb|ccc",
         "left", "right", "l", "a", "bb", "ccc",
     ]);
+}
+
+#[test]
+fn test_from_iso_returns_an_error_for_non_ascii_text() {
+    let src = r##"import { print } from "std/io"
+import { fromIso } from "std/time"
+import { for } from "std/iter"
+["2024-01-0€", "2024-01-01T10:00+é12", "2024-01-01T10:00+1é2"].for(text =>
+  val at = fromIso(text)
+  if at is Error then print(at["message"]) else print(at)
+)
+"##;
+    assert_eq!(run(src), ["2024-01-0€", "2024-01-01T10:00+é12", "2024-01-01T10:00+1é2"].map(|t| format!("invalid ISO 8601 datetime: {t:?}")));
+}
+
+#[test]
+fn test_to_iso_before_1970_keeps_the_milliseconds() {
+    let src = r##"import { print } from "std/io"
+import { toIso, fromIso } from "std/time"
+import { for } from "std/iter"
+[0, -1, -999, -1000, -1001, -86400001, 1500].for(ms =>
+  val text = toIso(ms)
+  print(text)
+  print(fromIso(text))
+)
+"##;
+    let want = [
+        ("1970-01-01T00:00:00.000Z", "0"),
+        ("1969-12-31T23:59:59.999Z", "-1"),
+        ("1969-12-31T23:59:59.001Z", "-999"),
+        ("1969-12-31T23:59:59.000Z", "-1000"),
+        ("1969-12-31T23:59:58.999Z", "-1001"),
+        ("1969-12-30T23:59:59.999Z", "-86400001"),
+        ("1970-01-01T00:00:01.500Z", "1500"),
+    ];
+    assert_eq!(run(src), want.iter().flat_map(|(a, b)| [*a, *b]).collect::<Vec<_>>());
+}
+
+/// The lines `lines()` yields for `text`: split on `\n`, `\r\n` or a lone `\r`, with no line
+/// after a final terminator.
+fn expected_lines(text: &str) -> Vec<String> {
+    let normalised = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = normalised.split('\n').map(str::to_string).collect();
+    if lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines
+}
+
+#[test]
+fn test_stream_lines_across_chunk_boundaries() {
+    let long = "x".repeat(200_000);
+    let texts = [
+        String::new(),
+        "\n".to_string(),
+        "\n\n\n".to_string(),
+        "no terminator".to_string(),
+        "a\nbb\n\nccc".to_string(),
+        "crlf\r\nand\r\n\r\nlone\rcr\r".to_string(),
+        "é€😀é€😀\n€€€€\r\n😀".to_string(),
+        format!("short\n{long}\r\n{long}\nend"),
+        (0..3000).map(|i| format!("{}{}", "ab".repeat(i % 40), ["\n", "\r\n", "\r"][i % 3])).collect(),
+    ];
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = workspace_root().join(format!("target/lin_stream_lines_{id}"));
+    fs::create_dir_all(&dir).unwrap();
+    let mut src = String::from(
+        "import { print } from \"std/io\"\nimport { readStream, chunks, lines, collect } from \"std/stream\"\nimport { for, map } from \"std/iter\"\n\
+         val show = (all: String[] | Error) =>\n  if all is Error then\n    print(all[\"message\"])\n  else\n    print(\"count ${all.map(l => 1).for(x => x)}\")\n    all.for(l => print(\"[${l}]\"))\n",
+    );
+    let mut want = Vec::new();
+    for (i, text) in texts.iter().enumerate() {
+        let path = dir.join(format!("{i}.txt"));
+        fs::write(&path, text).unwrap();
+        let path = path.to_str().unwrap();
+        let sizes: &[usize] = if text.len() > 100_000 { &[1009, 65536] } else { &[1, 2, 3, 5, 7, 64, 65536] };
+        for n in sizes {
+            src.push_str(&format!("show(readStream(\"{path}\").chunks({n}).lines().collect())\n"));
+            want.push("count null".to_string());
+            want.extend(expected_lines(text).iter().map(|l| format!("[{l}]")));
+        }
+    }
+    assert_eq!(run(&src), want);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_stream_buffers_after_early_stop_errors_and_reuse() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = workspace_root().join(format!("target/lin_stream_reuse_{id}"));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("lines.txt");
+    fs::write(&path, "one\ntwo\nthree\nfour is much longer than the cap\nfive\n").unwrap();
+    let broken = dir.join("broken.gz");
+    fs::write(&broken, b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xcb\xcf\x4b\xe5\x2a\xff\xff\xff").unwrap();
+    let src = r##"import { print } from "std/io"
+import { readStream, chunks, lines, linesMax } from "std/stream"
+import { gunzip } from "std/compress"
+import { for, take } from "std/iter"
+import { length } from "std/array"
+val path = "PATH"
+readStream(path).chunks(4).lines().take(2).for(l => print(l))
+val capped = readStream(path).chunks(4).linesMax(10).for(l => print(l))
+if capped is Error then print(capped["message"])
+val damaged = readStream("BROKEN").gunzip().lines().for(l => print("line ${l}"))
+print(damaged is Error)
+readStream(path).chunks(16).chunks(5).for(piece => print(length(piece)))
+"##
+    .replace("PATH", path.to_str().unwrap())
+    .replace("BROKEN", broken.to_str().unwrap());
+    let mut want = vec!["one", "two", "one", "two", "three", "lines(): a single line exceeded 10 bytes without a newline — refusing to buffer unbounded input", "true"];
+    want.extend(["5"; 10]);
+    want.push("2");
+    assert_eq!(run(&src), want);
+    let _ = fs::remove_dir_all(&dir);
 }
