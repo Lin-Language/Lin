@@ -2221,6 +2221,30 @@ def proof_case(rng):
                         lines.append("print(toString(%s))" % leaf)
                         output.append(show(v))
             probes[key] = {"arm": i, "lines": lines, "out": output, "claim": claim, "sound": conforming}
+        if a is not None and types.conforms(value, a):
+            for n, (t, v, expr, steps) in enumerate(paths(a, value, subject, ())):
+                if n == 4 or not steps:
+                    break
+                leaf = "r%d_%d" % (i, n)
+                printed = str(len(v)) if t == ("str",) else str(v + 1) if t == ("int",) else show(v)
+                using = {"str": "length(%s)", "int": "%s + 1"}.get(t[0], "%s") % leaf
+                probes[leaf] = {"arm": i, "claim": a, "sound": True, "out": [printed],
+                                "lines": ["val %s: %s = %s" % (leaf, types.text(t), expr),
+                                          "print(toString(%s))" % using]}
+            targets = [p for p in paths(a, value, subject, ()) if p[3]]
+            if targets:
+                t, v, expr, steps = rng.choice(targets)
+                new = types.value(t, 1)
+                after = copy.deepcopy(value)
+                node = after
+                for step in steps[:-1]:
+                    node = node[step]
+                node[steps[-1]] = new
+                stored = storage_at(steps)
+                probes["d%d" % i] = {"arm": i, "claim": a, "sound": True, "out": [],
+                                     "write": (show(after), stored is not None and types.conforms(new, stored), True,
+                                               show(value)),
+                                     "lines": ["%s = %s" % (expr, lin(new)), "print(toString(%s))" % subject]}
         # One write through a claimed name, then the original.
         options = [c for c in claimed if types.conforms(value, c)]
         rng.shuffle(options)
@@ -2325,7 +2349,7 @@ def proof_case(rng):
         text = PROOF_IMPORTS + "\n".join(decls) + "\n" + start + "\n" + run + "\n"
         return text, outcomes, unsound
 
-    return {"probe": order, "build": build, "form": form}
+    return {"probe": order, "build": build, "form": form, "taken": lambda key: probes[key]["arm"] == taken_arm()}
 
 
 # ---------------------------------------------------------------- windows
@@ -2992,11 +3016,143 @@ class Runner:
             shutil.rmtree(work, ignore_errors=True)
 
 
+# ---------------------------------------------------------------- over-refusal
+
+
+def outcome(runner, text, tag, files=None):
+    """("refused", message), ("fault", message) or ("ran", lines) for one optimised build."""
+    work = os.path.join(runner.args.out, "work", tag)
+    os.makedirs(work, exist_ok=True)
+    try:
+        for name, content in (files or {"a.lin": text}).items():
+            with open(os.path.join(work, name), "w") as f:
+                f.write(content)
+        out = os.path.join(work, "a.bin")
+        build = subprocess.run([runner.args.lin, "build", os.path.join(work, "a.lin"), "-o", out], env=runner.env,
+                               capture_output=True, text=True, errors="replace", timeout=180, cwd=work)
+        if build.returncode != 0:
+            log = re.sub(r"\x1b\[[0-9;]*m", "", build.stdout + build.stderr)
+            found = re.search(r"(?m)^\S*Error.*$", log)
+            return "refused", found.group(0) if found else log[:200]
+        run = subprocess.run([out], env=runner.env, capture_output=True, text=True, errors="replace", timeout=20)
+        os.remove(out)
+        if run.returncode != 0:
+            found = re.search(r"Runtime error.*", run.stderr)
+            return "fault", found.group(0) if found else "exit %d" % run.returncode
+        return "ran", run.stdout.split("\n")[:-1]
+    except subprocess.TimeoutExpired:
+        return "timeout", ""
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def over_refusals(case, runner, refs, tag):
+    """(message, references that run it, program, parts) where a reference prints what the model expects and the
+    compiler under test refuses or faults."""
+
+    def judge(text, expect, files):
+        new = outcome(runner, text, tag, files)
+        if new[0] not in ("refused", "fault"):
+            return None
+        good = [lines for lines, fault in expect if not fault]
+        ran = []
+        for name, ref in refs:
+            got = outcome(ref, text, tag + "-" + name, files)
+            if got[0] == "ran" and got[1] in good:
+                ran.append(name)
+        return ("%s: %s" % new, ran) if ran else None
+
+    def program(text, extra):
+        return dict(extra, **{"a.lin": text}) if extra else None
+
+    if "probe" in case:
+        found = []
+        for key in case["probe"]:
+            text, expect, unsound = case["build"]([key])
+            # Only the branch the value takes shows what a reference prints for this probe.
+            if unsound or len(expect[0][0]) < 1 or not case["taken"](key):
+                continue
+            verdict = judge(text, expect, None)
+            if verdict:
+                found.append((verdict[0], verdict[1], text, None))
+        return found
+    keep = list(range(len(case.get("ops", []))))
+    try:
+        text, expect = render(case, keep)
+    except (KeyError, IndexError):
+        return []
+    extra = case.get("files")
+    files = program(text, extra) if "build" in case else extra
+    verdict = judge(text, expect, files)
+    if not verdict:
+        return []
+    if "spec" in case:
+        smaller = True
+        while smaller:
+            smaller = False
+            for spec in smaller_specs(case["spec"]):
+                try:
+                    candidate = effects_render(spec)
+                except Invalid:
+                    continue
+                again = judge(candidate["code"], candidate["expect"], candidate["files"])
+                if again and again[0] == verdict[0]:
+                    case, verdict, text, files, smaller = candidate, again, candidate["code"], candidate["files"], True
+                    break
+    elif "ops" in case:
+        position = len(keep) - 1
+        while position >= 0:
+            candidate = keep[:position] + keep[position + 1:]
+            try:
+                smaller_text, expect = render(case, candidate)
+                again = judge(smaller_text, expect, program(smaller_text, extra) if "build" in case else extra)
+                if again and again[0] == verdict[0]:
+                    keep, verdict, text = candidate, again, smaller_text
+                    files = program(text, extra) if "build" in case else extra
+            except (KeyError, IndexError):
+                pass
+            position -= 1
+    return [(verdict[0], verdict[1], text, files)]
+
+
+def over_report(args, families, runner):
+    refs = []
+    for name, path, runtime in (r.split(":") for r in args.over):
+        refs.append((name, Runner(argparse.Namespace(lin=os.path.abspath(path), runtime=os.path.abspath(runtime),
+                                                     asan=False, out=args.out))))
+
+    def one(index):
+        family = families[index % len(families)]
+        case = FAMILIES[family](random.Random("%d:%s:%d" % (args.seed, family, index)))
+        return family, index, over_refusals(case, runner, refs, str(index))
+
+    groups = {}
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        for family, index, found in pool.map(one, range(args.start, args.start + args.count)):
+            for message, ran, text, files in found:
+                if files and len(files) > 1:
+                    text = "".join("//// %s\n%s" % item for item in sorted(files.items()))
+                group = re.sub(r"`[^`]*`", "`_`", re.sub(r"\{[^{}]*\}|\{[^{}]*\}", "{..}", message))
+                group = re.sub(r"\b[NTQ]\d+\b|\b\d+\b", "_", group)[:160]
+                groups.setdefault(group, []).append((len(text), family, index, ran, message, text))
+    with open(os.path.join(args.out, "over.txt"), "w") as f:
+        for group, rows in sorted(groups.items(), key=lambda item: -len(item[1])):
+            rows.sort()
+            size, family, index, ran, message, text = rows[0]
+            f.write("=== %d x %s\nfamilies %s; run by %s\nsmallest (%s %d): %s\n%s\n" % (
+                len(rows), group, sorted({r[1] for r in rows}), sorted({n for r in rows for n in r[3]}),
+                family, index, message, text))
+    print("%d refused or faulted but run by a reference, in %d groups; see over.txt" % (
+        sum(map(len, groups.values())), len(groups)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--lin", required=True, help="compiler under test")
     parser.add_argument("--runtime", help="its liblin_runtime.a")
     parser.add_argument("--ref", help="a released compiler; failures it does not share are marked ref-ok")
+    parser.add_argument("--over", action="append", metavar="NAME:LIN:RUNTIME",
+                        help="list what this compiler refuses and that reference runs; repeatable")
     parser.add_argument("--family", choices=sorted(FAMILIES), action="append", help="default: all")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--start", type=int, default=0, help="index of the first program")
@@ -3012,6 +3168,8 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     families = args.family or sorted(FAMILIES)
     runner = Runner(args)
+    if args.over:
+        return over_report(args, families, runner)
     ref = None
     if args.ref:
         ref = Runner(argparse.Namespace(lin=os.path.abspath(args.ref), runtime=None, asan=False, out=args.out))
