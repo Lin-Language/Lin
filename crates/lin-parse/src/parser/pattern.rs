@@ -1,4 +1,4 @@
-use lin_common::Diagnostic;
+use lin_common::{Diagnostic, Span};
 use lin_lex::TokenKind;
 use crate::ast::*;
 use super::Parser;
@@ -103,6 +103,9 @@ impl Parser {
     }
 
     pub(crate) fn parse_pattern(&mut self) -> Pattern {
+        if let Some(written) = self.parse_written_type_pattern() {
+            return written;
+        }
         match self.peek_kind() {
             TokenKind::LBrace => self.parse_object_pattern(),
             TokenKind::LBracket => self.parse_array_pattern(),
@@ -372,7 +375,89 @@ impl Parser {
         }
     }
 
+    /// A type test spelled out: `T[]`, `(A | B)[]`, `{ "k": T }[]` or `{ String: T }`, each with any
+    /// number of `[]`. None for every other pattern, having consumed nothing.
+    fn parse_written_type_pattern(&mut self) -> Option<Pattern> {
+        let span = self.current_span();
+        let ty = match self.peek_kind() {
+            TokenKind::Ident(name)
+                if name.starts_with(char::is_uppercase) && self.list_suffix_at(1) =>
+            {
+                TypeExpr::Named(self.expect_ident(), span)
+            }
+            // A record type, which alone reads as a record pattern, is a type once it is a list.
+            TokenKind::LBrace if self.closed_before_list_suffix() && !self.starts_index_signature() => {
+                self.parse_type_primary()
+            }
+            TokenKind::LParen if self.closed_before_list_suffix() => {
+                self.advance();
+                self.skip_newlines();
+                let inner = self.parse_type_expr();
+                self.skip_newlines();
+                self.expect(TokenKind::RParen);
+                inner
+            }
+            // A record pattern's keys are quoted or stand alone, so `name:` starts a map type.
+            TokenKind::LBrace if self.starts_index_signature() => {
+                self.advance();
+                self.skip_newlines();
+                let key = self.parse_type_expr();
+                self.expect(TokenKind::Colon);
+                self.skip_newlines();
+                let value = self.parse_type_expr();
+                self.skip_newlines();
+                self.expect(TokenKind::RBrace);
+                TypeExpr::IndexSig(Box::new(key), Box::new(value), span)
+            }
+            _ => return None,
+        };
+        let mut ty = ty;
+        while self.list_suffix_at(0) {
+            self.advance();
+            self.advance();
+            ty = TypeExpr::Array(Box::new(ty), Span::dummy());
+        }
+        Some(Pattern::Type(Box::new(ty), span))
+    }
+
+    /// Whether `[]` starts `offset` tokens ahead, on the same line as the token before it: a `[` on
+    /// a later line begins the next expression.
+    fn list_suffix_at(&self, offset: usize) -> bool {
+        let at = self.pos + offset;
+        matches!(self.tokens.get(at), Some(open) if matches!(open.kind, TokenKind::LBracket) && !open.newline_before)
+            && matches!(self.tokens.get(at + 1), Some(close) if matches!(close.kind, TokenKind::RBracket))
+    }
+
+    /// Whether the parentheses or braces opening here are closed and followed by `[]`.
+    fn closed_before_list_suffix(&self) -> bool {
+        let mut depth = 0usize;
+        for (offset, token) in self.tokens[self.pos..].iter().enumerate() {
+            match token.kind {
+                TokenKind::LParen | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return self.list_suffix_at(offset + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn starts_index_signature(&self) -> bool {
+        let mut after = self.tokens[self.pos + 1..]
+            .iter()
+            .map(|t| &t.kind)
+            .filter(|k| !matches!(k, TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent));
+        matches!(after.next(), Some(TokenKind::Ident(_))) && matches!(after.next(), Some(TokenKind::Colon))
+    }
+
     pub(crate) fn parse_binding_pattern(&mut self) -> Pattern {
+        if let Some(written) = self.parse_written_type_pattern() {
+            return written;
+        }
         match self.peek_kind() {
             TokenKind::LBrace => self.parse_object_pattern(),
             TokenKind::LBracket => self.parse_array_pattern(),
@@ -445,5 +530,37 @@ mod bare_match_arm_tests {
     fn valid_arms_have_no_diagnostics() {
         let src = "val f = (x: Int) =>\n  return match x\n    is 0 => 1\n    has 1 => 2\n    is Int when x > 5 => 3\n    else => 4\n";
         assert!(diags(src).is_empty(), "{:?}", diags(src));
+    }
+}
+
+#[cfg(test)]
+mod written_type_pattern_tests {
+    use super::*;
+    use crate::formatter::fmt_type;
+    use lin_lex::Lexer;
+
+    fn pattern_of(source: &str) -> (Pattern, Vec<Diagnostic>) {
+        let tokens = Lexer::new(source, 0).tokenize();
+        let mut parser = Parser::new(tokens).with_source(source);
+        (parser.parse_pattern(), parser.diagnostics)
+    }
+
+    #[test]
+    fn list_and_map_types_are_types() {
+        for written in ["Int32[]", "Ints[][]", "(Int32 | String)[]", "{ \"a\": Int32 }[]", "{ String: Int32 }", "{ String: Int32[] }[]"] {
+            let (pattern, diagnostics) = pattern_of(written);
+            assert!(diagnostics.is_empty(), "{written}: {diagnostics:?}");
+            let Pattern::Type(ty, _) = pattern else { panic!("{written} parsed as {pattern:?}") };
+            assert_eq!(fmt_type(&ty), written);
+        }
+    }
+
+    #[test]
+    fn other_patterns_keep_their_meaning() {
+        assert!(matches!(pattern_of("[Int32, String]").0, Pattern::Array(..)));
+        assert!(matches!(pattern_of("{ \"a\": Int32 }").0, Pattern::Object(..)));
+        assert!(matches!(pattern_of("{ name }").0, Pattern::Object(..)));
+        assert!(matches!(pattern_of("Foo\n[]").0, Pattern::TypeName(..)));
+        assert!(matches!(pattern_of("(x\n  [])").0, Pattern::Wildcard(..)));
     }
 }
