@@ -32,6 +32,7 @@ mod func;
 mod effects;
 mod fused_ends;
 mod zip;
+mod block_search;
 pub use func::cell_content_kind;
 
 pub(crate) use rc::*;
@@ -46,6 +47,7 @@ pub(crate) use func::*;
 pub(crate) use effects::*;
 pub(crate) use fused_ends::*;
 pub(crate) use zip::*;
+pub(crate) use block_search::*;
 
 /// Entry point: lower a TypedModule to a LinModule, plus any monomorphization diagnostics
 /// (e.g. a generic call whose type parameters cannot be inferred). Diagnostics are empty for

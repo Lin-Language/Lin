@@ -8833,3 +8833,75 @@ print(toString(both(nums, 5)))
         }
     }
 }
+
+/// `some`, `every` and `find` over a number list test whole blocks first: the answer must not depend
+/// on where in a block the deciding element is.
+#[test]
+fn test_block_search_agrees_with_a_loop_at_every_position() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, some, every, find, for } from "std/iter"
+import { toUInt8 } from "std/number"
+val check = (xs: Int32[], k: Int32): Int32 =>
+  val any = if xs.some(x => x == k) then 1 else 0
+  val all = if xs.every(x => x != k) then 1 else 0
+  val hit = match xs.find(x => x >= k)
+    is Null => -1
+    else => 1
+  val seat = match xs.find((x, i) => i == k)
+    is Null => -2
+    else => 7
+  var wrong = 0
+  var seen = false
+  xs.for(x => if x == k then seen = true else null)
+  if (any == 1) != seen then wrong = wrong + 1 else null
+  if (all == 1) == seen then wrong = wrong + 1 else null
+  if (hit == 1) != (k < length(xs)) then wrong = wrong + 1 else null
+  if (seat == 7) != (k < length(xs)) then wrong = wrong + 1 else null
+  return wrong
+var wrong = 0
+[0, 1, 63, 64, 65, 127, 128, 129, 200].for(n =>
+  val xs: Int32[] = range(0, n).map(i => i)
+  range(0, n + 2).for(k => wrong = wrong + check(xs, k))
+)
+print(toString(wrong))
+val floats: Float64[] = range(0, 200).map(i => if i == 150 then 0.0 / 0.0 else i * 1.0)
+print(toString(floats.some(x => x != x)))
+print(toString(floats.every(x => x == x)))
+print(toString(floats.find(x => x > 148.5)))
+print(toString(floats.find(x => x != x)))
+val bytes: UInt8[] = range(0, 200).map(i => i.toUInt8())
+print(toString(bytes.some(x => x == 199)))
+print(toString(bytes.every(x => x < 199)))
+"#
+    .replace("length(xs)", "n")
+    .replace("val check = (xs: Int32[], k: Int32): Int32 =>", "val check = (xs: Int32[], k: Int32, n: Int32): Int32 =>")
+    .replace("check(xs, k)", "check(xs, k, n)");
+    assert_eq!(run(&src), ["0", "true", "false", "149.0", "NaN", "true", "false"]);
+}
+
+#[test]
+fn test_search_over_a_number_list_vectorises() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, some } from "std/iter"
+val missing = (xs: Int32[], k: Int32): Boolean => xs.some(x => x == k)
+val nums: Int32[] = range(0, 5000).map(i => i)
+print(toString(missing(nums, -1)))
+"#;
+    let path = scratch("block_search.lin");
+    let bin = scratch("block_search_bin");
+    fs::write(&path, src).unwrap();
+    let out = lin_cmd()
+        .args(["build", path.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env_remove("LIN_NO_OPT")
+        .env_remove("LIN_SANITIZE")
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&bin);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = fs::read_to_string(bin.with_extension("ll")).expect("LLVM IR .ll not emitted");
+    assert!(ir.contains("skip_header"), "no block loop:\n{ir}");
+    assert!(ir.lines().any(|l| l.contains("icmp eq <")), "the block loop was not vectorised:\n{ir}");
+}
