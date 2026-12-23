@@ -86,6 +86,9 @@ pub enum Intrinsic {
     ListReversed,
     /// `(a, n, m, b, n2, m2)`: a fresh list of a range of `a` followed by one of `b`, optionally reversed.
     ListJoined { first: ListRange, second: ListRange, reversed: bool },
+    /// `take`, `drop` or `slice` as a view of the source's elements, for a list that is only read and
+    /// outlives no write (`lin_list_view`). Arguments: the list and two `Int32` bounds.
+    ListView { range: ListRange },
     /// `(arr, i)`: element `i` unboxed, whether or not the buffer is packed with this kind.
     FlatArrayGetChecked(FlatElemKind),
     FlatArrayGet(FlatElemKind),

@@ -324,6 +324,10 @@ pub unsafe extern "C-unwind" fn lin_array_release_elem(elem: *const LinArrayElem
 /// popped all six callee-saved registers on every call, ~36 instructions for a one-instruction job).
 #[inline(never)]
 unsafe fn lin_array_drop(arr: *mut LinArray) {
+    if (*arr)._pad3[2] == LIST_VIEW {
+        lin_array_release((*(arr as *mut ListView)).source);
+        return;
+    }
     {
         // For tagged arrays (elem_tag == 0xFF), release any heap-typed elements before
         // freeing the backing buffer.  Flat scalar arrays hold no pointers.
@@ -2174,6 +2178,46 @@ unsafe fn reverse_unshared(out: *mut LinArray) {
             _ => std::slice::from_raw_parts_mut(data, len).reverse(),
         },
     }
+}
+
+/// `_pad3[2]` of a list view: read-only, and dropped by releasing the list it views.
+const LIST_VIEW: u8 = 2;
+
+/// A list header the caller provides, followed by the list whose elements it reads.
+#[repr(C)]
+pub struct ListView {
+    list: LinArray,
+    source: *mut LinArray,
+}
+
+/// The range `take`, `drop` or `slice` selects, without copying it: `out` becomes a list whose
+/// elements are those of `arr`, holding one reference to `arr` and none to any element. The compiler
+/// asks for one only where no list is written while it lives and it is not kept.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_list_view(out: *mut ListView, arr: *mut LinArray, kind: u8, n: i64, m: i64) -> *mut LinArray {
+    if arr.is_null() {
+        return lin_list_copy(arr, 0, 0, 0xFF);
+    }
+    let len = (*arr).len as i64;
+    let (start, end) = range_bounds(kind, len, n, m);
+    let start = start.max(0).min(len);
+    let end = end.max(start).min(len);
+    let width = match (*arr).elem_tag {
+        0xFF => std::mem::size_of::<LinArrayElem>(),
+        SEALED_PTR_ARRAY_TAG => std::mem::size_of::<*mut u8>(),
+        SEALED_ARRAY_TAG => (*arr).elem_stride as usize,
+        tag => flat_elem_size_align(tag).0,
+    };
+    crate::string::rc_inc!(arr as *mut u32);
+    let view = &mut (*out).list;
+    std::ptr::copy_nonoverlapping(arr, view, 1);
+    view.refcount = 1;
+    view._pad3[2] = LIST_VIEW;
+    view.len = (end - start) as u64;
+    view.cap = (end - start) as u64;
+    view.data = ((*arr).data as *mut u8).add(start as usize * width) as *mut LinArrayElem;
+    (*out).source = arr;
+    view
 }
 
 /// The bounds `take(arr, n)` (kind 1), `drop(arr, n)` (2), `slice(arr, n, m)` (3) or `arr` itself (0)

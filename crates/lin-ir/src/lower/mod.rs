@@ -36,6 +36,7 @@ mod block_search;
 mod joined_ranges;
 mod windows;
 mod arg_by;
+mod slice_view;
 pub use func::cell_content_kind;
 pub use expr::index_set_source_stays_owned;
 
@@ -178,6 +179,7 @@ pub fn lower_entry_module_with_imports(
             // Gate on `spec_origins` containing this slot with origin "std/iter" so user-defined
             // functions named `find`/`some`/`every` are never mistakenly redirected.
             if let Some(n) = name {
+                ctx.tag_reader_spec(*slot, n, module.spec_origins.get(slot));
                 if let Some(base) = combinator_base_name(n) {
                     let is_stdlib_spec = base == "flatMap"
                         || module.spec_origins.get(slot).is_some_and(|o| o == combinator_origin(base));
@@ -781,6 +783,7 @@ pub fn lower_import_module_with_imports(
             // global-fn-slot path in `lower_call` can redirect them to the IR intrinsic lowering
             // with the original call-site lambda visible. Same gate as in `lower_module`:
             // require spec_origins to confirm this is a stdlib-derived spec, not a user function.
+            ctx.tag_reader_spec(*slot, name, module.spec_origins.get(slot));
             if let Some(base) = combinator_base_name(name) {
                 let is_stdlib_spec = base == "flatMap"
                     || module.spec_origins.get(slot).is_some_and(|o| o == combinator_origin(base));
@@ -1083,6 +1086,10 @@ pub(crate) struct LowerCtx {
     /// is recognised by the fusion engine (Wave D). Populated in the top-level pre-scan by matching
     /// the spec's `name` against the `std_iter_flatMap`/`flatMap$…` shape.
     combinator_spec_slots: HashMap<usize, &'static str>,
+    /// Monomorphised stdlib functions that only read their list (`slice_view`).
+    reader_spec_slots: HashMap<usize, &'static str>,
+    /// Slots made up for list views passed straight to a call, counting down from `usize::MAX`.
+    view_slot_count: usize,
     /// Slots of monomorphized FLAT-PRODUCER specs (`range`/`map`/`filter`/`arrayAllocate`/
     /// `arrayAllocateFilled`) that resolve via `global_fn_slots` (rehomed local specs, e.g.
     /// `arrayAllocateFilled$Int32`). `is_provably_flat_producer` consults this so a combinator
@@ -1166,6 +1173,22 @@ pub(crate) struct AdapterSpec {
 }
 
 impl LowerCtx {
+    fn tag_reader_spec(&mut self, slot: usize, name: &str, origin: Option<&String>) {
+        if !origin.is_some_and(|o| o == "std/array" || o == "std/iter") {
+            return;
+        }
+        if let Some(name) = slice_view::reader_name(name.split('$').next().unwrap_or(name)) {
+            self.reader_spec_slots.insert(slot, name);
+        }
+    }
+
+    pub(crate) fn fresh_view_slot(&mut self) -> usize {
+        self.view_slot_count += 1;
+        usize::MAX - self.view_slot_count
+    }
+}
+
+impl LowerCtx {
     pub(crate) fn fresh_slot(&mut self) -> usize {
         self.synthetic_slots += 1;
         (1 << 48) + self.synthetic_slots
@@ -1209,6 +1232,8 @@ impl LowerCtx {
             default_descriptors: HashMap::new(),
             safe_combinator_slots: HashMap::new(),
             combinator_spec_slots: HashMap::new(),
+            reader_spec_slots: HashMap::new(),
+            view_slot_count: 0,
             flat_producer_spec_slots: std::collections::HashSet::new(),
             range2_spec_slots: std::collections::HashSet::new(),
             range3_spec_slots: std::collections::HashSet::new(),

@@ -167,6 +167,8 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         ListCopy => IntrinsicConv::new(vec![Borrow, Own, Own], Own),
         ListReversed => IntrinsicConv::new(vec![Borrow], Own),
         ListJoined { .. } => IntrinsicConv::new(vec![Borrow, Own, Own, Borrow, Own, Own], Own),
+        // The view holds its own reference to the source.
+        ListView { .. } => IntrinsicConv::new(vec![Borrow, Own, Own], Own),
         // lin_object_set(obj, key, val): obj mutated in place (Inout); key + val transferred into
         // the entry (Own — the runtime retains/stores them). CONFIDENT.
         ObjectSet | ObjectSetDyn => IntrinsicConv::new(vec![Inout, Own, Own], Own),

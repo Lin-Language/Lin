@@ -9755,3 +9755,128 @@ print(toString(heaviest(rows)))
     let body = body.join("\n");
     assert!(body.contains("argby_body"), "the stdlib function is still called:\n{body}");
 }
+
+/// `take`, `drop` and `slice` of a list that is only read are views of it. Every shape here must
+/// print what the copying form printed, and a source written during or after the reads must not show.
+#[test]
+fn test_a_slice_only_read_behaves_as_a_copy() {
+    let program = r#"import { print } from "std/io"
+import { at } from "std/array"
+import { toString, join } from "std/string"
+import { range, map, for, filter, reduce, some, find, take, drop } from "std/iter"
+import { slice, min, max, sum, push, set, length, indexOf } from "std/array"
+val both = (xs: Int32[], k: Int32): Int32 =>
+  val part = xs.slice(k % 4, length(xs))
+  return part.min() + part.max() * 1000 + part.sum()
+val direct = (xs: Int32[], k: Int32): Int32 => xs.slice(1, k).sum() + xs.take(k).sum() * 7 + xs.drop(k).length() * 100000
+val writes = (xs: Int32[]): Int32 =>
+  val part = xs.slice(0, 3)
+  set(xs, 0, 99)
+  return part.sum()
+val writesInside = (xs: Int32[]): Int32 => xs.slice(0, 3).map(x =>
+  set(xs, 1, 50)
+  return x
+).sum()
+val strings = (xs: String[]) =>
+  val part = xs.take(2)
+  print("${part[0]} ${part[1]} ${part.length()} ${part.indexOf("b")}")
+val temp = (k: Int32) =>
+  val part = range(0, 10).map(i => "s${i + k}").slice(2, 5)
+  val junk = range(0, 10).map(i => "j${i}")
+  print("${part[0]} ${part[2]} ${junk.length()} ${part.filter(x => x != "s3").length()}")
+type R = { "id": Int32, "name": String }
+val records = (rows: R[], k: Int32) =>
+  val part = rows.slice(k, k + 4)
+  val first = part.find(p => p["id"] > k)
+  print("${toString(first)} ${part.map(p => p["name"]).join(",")} ${toString(part[1])} ${part.filter(p => p["id"] % 2 == 0).length()}")
+val mixed = (xs: (Int32 | String | Null)[], k: Int32) =>
+  val part = xs.drop(k)
+  print("${toString(part[0])} ${part.length()} ${part.map(x => toString(x)).join(" ")}")
+val nested = (xs: Int32[][]) =>
+  val part = xs.take(2)
+  print("${toString(part[1])} ${part.map(row => row.sum()).sum()}")
+val kept = (xs: Int32[]): Int32[] =>
+  val part = xs.slice(0, 2)
+  return part
+val pick = (xs: Int32[]): Int32 => xs.slice(2, 5)[0]
+val empty = (xs: String[]) => print("${xs.slice(5, 2).length()} ${xs.take(0 - 1).length()} ${xs.drop(9).map(x => x).length()}")
+range(0, 3).for(k =>
+  val rows: R[] = range(0, 8).map(i => { "id": i, "name": "r${i * 3 + k}" })
+  records(rows, k)
+  mixed([1, "two${k}", null, 4], k)
+  nested([[k, 2], [3, 4 + k], [5]])
+  val source = [k, 2, 3, 4, 5]
+  val copy = kept(source)
+  set(source, 0, 41)
+  print("${toString(copy)} ${pick(source)}")
+  empty(["a", "b"])
+)
+range(0, 3).for(k =>
+  val xs = range(0, 20).map(i => i * 3 + k)
+  print("${both(xs, k)} ${direct(xs, k + 4)} ${writes(xs)} ${writesInside(xs)}")
+  strings(["a", "b", "c"])
+  temp(k)
+)
+"#;
+    assert_eq!(
+        run_rc_strict(program),
+        [
+            r#"{"id": 1, "name": "r3"} r0,r3,r6,r9 {"id": 1, "name": "r3"} 2"#,
+            r#"1 4 1 two0 null 4"#,
+            r#"[3, 4] 9"#,
+            r#"[0, 2] 3"#,
+            r#"0 0 0"#,
+            r#"{"id": 2, "name": "r7"} r4,r7,r10,r13 {"id": 2, "name": "r7"} 2"#,
+            r#"two1 3 two1 null 4"#,
+            r#"[3, 5] 11"#,
+            r#"[1, 2] 3"#,
+            r#"0 0 0"#,
+            r#"{"id": 3, "name": "r11"} r8,r11,r14,r17 {"id": 3, "name": "r11"} 2"#,
+            r#"null 2 null 4"#,
+            r#"[3, 6] 13"#,
+            r#"[2, 2] 3"#,
+            r#"0 0 0"#,
+            r#"57570 1600144 9 108"#,
+            r#"a b 2 1"#,
+            r#"s2 s4 10 2"#,
+            r#"58593 1500279 12 110"#,
+            r#"a b 2 1"#,
+            r#"s3 s5 10 2"#,
+            r#"59611 1400454 15 112"#,
+            r#"a b 2 1"#,
+            r#"s4 s6 10 3"#,
+        ]
+    );
+    run_asan_case(program, true, true);
+}
+
+#[test]
+fn test_a_slice_only_read_copies_nothing() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map } from "std/iter"
+import { slice, min, max, sum, set, length } from "std/array"
+val stats = (xs: Int32[], k: Int32): Int32 =>
+  val part = xs.slice(k % 4, length(xs))
+  return part.min() + part.max() * 1000 + part.sum()
+val written = (xs: Int32[]): Int32 =>
+  val part = xs.slice(0, 3)
+  set(xs, 0, 99)
+  return part.sum()
+val numbers = range(0, 20).map(i => i * 3)
+print(toString(stats(numbers, 1) + written(numbers)))
+"#,
+    );
+    let body = |name: &str| {
+        let lines: Vec<&str> = ir
+            .lines()
+            .skip_while(|l| !(l.starts_with("define") && l.contains(&format!("@{name}("))))
+            .take_while(|l| *l != "}")
+            .collect();
+        assert!(!lines.is_empty(), "@{name} was not found:\n{ir}");
+        lines.join("\n")
+    };
+    assert!(body("stats").contains("@lin_list_view("), "not a view:\n{}", body("stats"));
+    assert!(!body("written").contains("@lin_list_view("), "a view of a list then written:\n{}", body("written"));
+}
