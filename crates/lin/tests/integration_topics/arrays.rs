@@ -9593,6 +9593,210 @@ run(same, same)
 }
 
 #[test]
+fn test_sort_by_a_difference_comparator() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sort } from "std/array"
+import { map } from "std/iter"
+
+type R = { "k": Int32, "s": String }
+val MIN: Int32 = -2147483647 - 1
+val MAX: Int32 = 2147483647
+val xs: Int32[] = [3, -1, 2, 3, 0]
+val wide: Int32[] = [MAX, -5, MIN, 7, 0]
+val rows: R[] = [{ "k": 2, "s": "a" }, { "k": 1, "s": "b" }, { "k": 2, "s": "c" }]
+print(toString(xs.sort((a, b) => a - b)))
+print(toString(xs.sort((a, b) => b - a)))
+print(toString(xs))
+print(toString(wide.sort((a, b) => a - b).map(x => x)) == toString(wide.sort((a, b) => 0 + (a - b))))
+val sorted = rows.sort((a, b) => b["k"] - a["k"])
+sorted[0]["s"] = "changed"
+print(toString(sorted))
+print(toString(rows.sort((a, b) => a["k"] - b["k"])))
+"#);
+    assert_eq!(
+        output,
+        [
+            "[-1, 0, 2, 3, 3]",
+            "[3, 3, 2, 0, -1]",
+            "[3, -1, 2, 3, 0]",
+            "true",
+            r#"[{"k": 2, "s": "changed"}, {"k": 2, "s": "c"}, {"k": 1, "s": "b"}]"#,
+            r#"[{"k": 1, "s": "b"}, {"k": 2, "s": "changed"}, {"k": 2, "s": "c"}]"#,
+        ]
+    );
+}
+
+#[test]
+fn test_flat_map_over_part_of_a_list_keeps_values_and_order() {
+    let program = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { range, map, flatMap, filter, for, take, drop } from "std/iter"
+import { push, set, slice, length } from "std/array"
+type R = { "id": Int32, "name": String }
+val mk = (i: Int32): R => { "id": i, "name": "n${i}" }
+val lists = (): Int32[][] => [[1, 2, 3, 4, 5], [6], [], [7, 8, 9]]
+val show = (xs: Int32[]): String => xs.map(x => toString(x)).join(",")
+val say = (label: String, v: Int32): Int32 =>
+  print("${label} ${v}")
+  return v
+val ranges = (n: Int32, m: Int32) =>
+  val ls = lists()
+  print("take ${show(ls.flatMap(xs => xs.take(n)))}")
+  print("drop ${show(ls.flatMap(xs => xs.drop(n)))}")
+  print("slice ${show(ls.flatMap(xs => xs.slice(n, m)))}")
+  print("from ${show(ls.flatMap(xs => xs.slice(n)))}")
+  print("filter ${show(ls.flatMap(xs => xs.filter(x => x > n)))}")
+  print("map ${show(ls.flatMap(xs => xs.map((x, i) => x * 10 + i)))}")
+  print("both ${show(ls.flatMap(xs => xs.drop(1).filter(x => x > n).map(x => x * 2)))}")
+  print("sliced ${show(ls.flatMap(xs => xs.slice(1, 4).map((x, i) => x * 100 + i)))}")
+  print("outer ${show(ls.flatMap((xs, k) => xs.take(k)).map((x, i) => x * 100 + i).filter((x, i) => i % 2 == 0))}")
+val effects = () =>
+  val ls = lists()
+  ls.flatMap(xs => xs.take(2).map(x => say("inner", x))).for(x => print("outer ${x}"))
+  print(show(ls.flatMap(xs => xs.filter(x => say("keep", x) > 2)).map(x => say("after", x))))
+  print(show(ls.flatMap(xs => xs.take(say("bound", 2))).map(x => say("then", x))))
+val writingSource = () =>
+  val ls = lists()
+  ls.flatMap(xs => xs.take(3)).for(x =>
+    if x < 3 then
+      set(ls[0], 2, 30)
+      push(ls[1], 60)
+    print("saw ${x}")
+  )
+  print(show(ls[1]))
+val records = () =>
+  val groups: R[][] = range(0, 3).map(g => range(0, 4).map(i => mk(g * 10 + i)))
+  val picked: R[] = groups.flatMap(rs => rs.take(2))
+  val named = groups.flatMap(rs => rs.drop(2).filter(r => r["id"] > 2)).map(r => r["id"])
+  set(groups[0], 0, mk(999))
+  print("records ${picked[0]["id"]} ${picked[0]["name"]} ${picked.length()} ${show(named)}")
+val writingFromTheCallback = () =>
+  val ls = lists()
+  print(show(ls.flatMap(xs => xs.take(3).map(x =>
+    if xs.length() > 2 then set(xs, 2, 100)
+    return x
+  ))))
+  print(show(ls.flatMap(xs => xs.drop(1).filter(x =>
+    if xs.length() > 2 then set(xs, 2, x + 1)
+    return x > 1
+  ))))
+  print(show(ls.flatMap(xs => xs)))
+ranges(2, 4)
+ranges(-1, -1)
+ranges(9, 1)
+effects()
+writingSource()
+records()
+writingFromTheCallback()
+"#;
+    assert_eq!(
+        run_rc_strict(program),
+        [
+            "take 1,2,6,7,8",
+            "drop 3,4,5,9",
+            "slice 3,4,9",
+            "from 3,4,5,9",
+            "filter 3,4,5,6,7,8,9",
+            "map 10,21,32,43,54,60,70,81,92",
+            "both 6,8,10,16,18",
+            "sliced 200,301,402,800,901",
+            "outer 600,802",
+            "take ",
+            "drop 1,2,3,4,5,6,7,8,9",
+            "slice ",
+            "from 5,6,9",
+            "filter 1,2,3,4,5,6,7,8,9",
+            "map 10,21,32,43,54,60,70,81,92",
+            "both 4,6,8,10,16,18",
+            "sliced 200,301,402,800,901",
+            "outer 600,802",
+            "take 1,2,3,4,5,6,7,8,9",
+            "drop ",
+            "slice ",
+            "from ",
+            "filter ",
+            "map 10,21,32,43,54,60,70,81,92",
+            "both ",
+            "sliced 200,301,402,800,901",
+            "outer 600,802",
+            "inner 1",
+            "inner 2",
+            "inner 6",
+            "inner 7",
+            "inner 8",
+            "outer 1",
+            "outer 2",
+            "outer 6",
+            "outer 7",
+            "outer 8",
+            "keep 1",
+            "keep 2",
+            "keep 3",
+            "keep 4",
+            "keep 5",
+            "keep 6",
+            "keep 7",
+            "keep 8",
+            "keep 9",
+            "after 3",
+            "after 4",
+            "after 5",
+            "after 6",
+            "after 7",
+            "after 8",
+            "after 9",
+            "3,4,5,6,7,8,9",
+            "bound 2",
+            "bound 2",
+            "bound 2",
+            "bound 2",
+            "then 1",
+            "then 2",
+            "then 6",
+            "then 7",
+            "then 8",
+            "1,2,6,7,8",
+            "saw 1",
+            "saw 2",
+            "saw 3",
+            "saw 6",
+            "saw 7",
+            "saw 8",
+            "saw 9",
+            "6,60,60",
+            "records 0 n0 6 3,12,13,22,23",
+            "1,2,3,6,7,8,9",
+            "2,100,4,5,8,100",
+            "1,2,6,4,5,6,7,8,101",
+        ]
+    );
+    run_asan_case(program, true, true);
+}
+
+#[test]
+fn test_flat_map_over_part_of_a_list_builds_no_list_for_it() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, flatMap, filter, find, for, take } from "std/iter"
+type R = { "id": Int32 }
+val lists: Int32[][] = range(0, 10).map(i => [i, i + 1, i + 2])
+val heads = (xs: Int32[][]): Int32[] => xs.flatMap(x => x.take(2))
+print(toString(heads(lists)))
+"#,
+    );
+    let body: Vec<&str> = ir
+        .lines()
+        .skip_while(|l| !(l.starts_with("define") && l.contains("@heads(")))
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(!body.is_empty(), "@heads was not found:\n{ir}");
+    let body = body.join("\n");
+    assert!(!body.contains("@lin_list_copy"), "each input still builds its part:\n{body}");
+}
+
+#[test]
 fn test_unique_compares_values_not_their_printed_form() {
     let program = r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -10028,4 +10232,132 @@ range(0, 3).for(k =>
         ]
     );
     run_asan_case(program, true, true);
+}
+
+/// A function handed to a reader by value runs: what it writes must not show through a slice the
+/// reader, or an enclosing binding, is still reading.
+#[test]
+fn test_a_slice_read_with_a_function_value_that_writes_the_source() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, filter, reduce, for, take, some, find } from "std/iter"
+import { push, length, slice, sum, minBy, maxBy } from "std/array"
+type F = (Int32) => Int32
+type O = { "f": F, "xs": Int32[] }
+type R = { "id": Int32, "w": Int32 }
+val shared = [1, 2, 3, 4]
+val top = (i: Int32): Int32 =>
+  shared[2] = shared[2] + 1000
+  return i
+val given = (cb: F, o: O, fs: F[], alias: F): Null =>
+  print(shared.slice(0, 3).map(cb))
+  print(shared.slice(0, 3).map(o["f"]))
+  print(shared.slice(0, 3).map(fs[0]))
+  print(shared.slice(0, 3).map(alias))
+  print(shared.take(3).map(x => cb(x)))
+  print(shared.take(3).reduce(0, (a, x) => a + cb(x)))
+  print(shared.take(3).filter(x => o["f"](x) > 0))
+  print(shared.take(3).map(x => shared.slice(0, 3).map(cb).sum()))
+  val head = shared.slice(0, 3)
+  print(head.map(cb))
+  print(head.sum())
+  val part = shared.take(3)
+  val fed = part.map(top)
+  print("${toString(part)} ${toString(fed)} ${toString(part.sum())}")
+  return null
+val local = (): Null =>
+  val xs = [1, 2, 3, 4]
+  val grow = (i: Int32) =>
+    xs[2] = 99
+    push(xs, i)
+  xs.slice(0, 3).for(grow)
+  print(xs)
+  val poke = (i: Int32): Int32 =>
+    xs[1] = xs[1] + 100
+    return i
+  print(xs.slice(0, 3).map(poke))
+  print(xs.slice(0, 3).some(x => poke(x) < 0))
+  val head = xs.slice(0, 3)
+  val again = poke
+  print(head.map(again))
+  print(head)
+  return null
+val captured = (cb: F): () => Null => () => print(shared.slice(0, 3).map(cb))
+val rows: R[] = [{ "id": 0, "w": 5 }, { "id": 1, "w": 4 }, { "id": 2, "w": 3 }]
+val replace = (r: R): Int32 =>
+  rows[2] = { "id": 9, "w": 100 }
+  rows[0]["w"] = rows[0]["w"] + 1
+  return r["w"]
+val byName = (key: (R) => Int32): Null =>
+  print(rows.minBy(key))
+  print(rows.maxBy(key))
+  print(rows.minBy(r => key(r)))
+  return null
+given(top, { "f": top, "xs": shared }, [top], top)
+local()
+captured(top)()
+byName(replace)
+print(rows.minBy(replace))
+print(rows.maxBy(r => replace(r)))
+print(rows.map(r => r["w"] + replace(r)))
+print(shared)
+"#;
+    assert_eq!(
+        run_rc_strict(program),
+        [
+            r#"[1, 2, 3]"#,
+            r#"[1, 2, 3003]"#,
+            r#"[1, 2, 6003]"#,
+            r#"[1, 2, 9003]"#,
+            r#"[1, 2, 12003]"#,
+            r#"15006"#,
+            r#"[1, 2, 18003]"#,
+            r#"[21006, 24006, 27006]"#,
+            r#"[1, 2, 30003]"#,
+            r#"30006"#,
+            r#"[1, 2, 33003] [1, 2, 33003] 33006"#,
+            r#"[1, 2, 99, 4, 1, 2, 3]"#,
+            r#"[1, 2, 99]"#,
+            r#"false"#,
+            r#"[1, 602, 99]"#,
+            r#"[1, 602, 99]"#,
+            r#"[1, 2, 36003]"#,
+            r#"{"id": 1, "w": 4}"#,
+            r#"{"id": 9, "w": 100}"#,
+            r#"{"id": 1, "w": 4}"#,
+            r#"{"id": 1, "w": 4}"#,
+            r#"{"id": 9, "w": 100}"#,
+            r#"[41, 8, 200]"#,
+            r#"[1, 2, 39003, 4]"#,
+        ]
+    );
+    run_asan_case(program, true, true);
+}
+
+#[test]
+fn test_a_slice_read_with_an_imported_function_that_writes_the_source() {
+    let out = run_entry_cycle(
+        "slice_view_import",
+        r#"import { print } from "std/io"
+import { map, take } from "std/iter"
+import { slice } from "std/array"
+import { data, poke, through } from "./b"
+print(data.slice(0, 3).map(poke))
+print(data.take(3).map(x => poke(x)))
+val head = data.slice(0, 3)
+print(head.map(poke))
+print(head)
+print(through(poke))
+"#,
+        r#"import { map } from "std/iter"
+import { slice } from "std/array"
+export val data = [1, 2, 3, 4]
+export val poke = (i: Int32): Int32 =>
+  data[2] = data[2] + 100
+  data[1] = data[1] + 10
+  return i
+export val through = (cb: (Int32) => Int32): Int32[] => data.slice(0, 3).map(cb)
+"#,
+    );
+    assert_eq!(out, "[1, 2, 3]\n[1, 32, 303]\n[1, 62, 603]\n[1, 62, 603]\n[1, 92, 903]\n");
 }

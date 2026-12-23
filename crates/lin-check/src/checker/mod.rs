@@ -320,9 +320,13 @@ pub struct Checker {
     /// same value — the narrowing only tightens the type, never widens. Any assignment to `obj`
     /// (or `key`) within the branch invalidates the matching entries (`clear_index_narrowings_for`).
     pub(crate) index_narrowings: Vec<crate::checker::expr::IndexNarrow>,
+    /// The index facts as the last `match` guard left them.
+    pub(crate) guard_facts: Vec<crate::checker::expr::IndexNarrow>,
     /// Set while checking the left operand of `??`: a field read through a sum identifier narrowed to one variant
     /// is then typed as the unnarrowed (nullable) read.
     pub(crate) plain_sum_field_reads: bool,
+    /// The index read about to be inferred is the left of a `??`.
+    pub(crate) coalesced_read: bool,
     /// Raw AST type bodies for every top-level `type` declaration in the current module,
     /// keyed by name. Populated during `forward_declare_types` so error messages can show
     /// the source-level shape of a Named type even before `check_stmt` has resolved it.
@@ -336,6 +340,9 @@ pub struct Checker {
     /// expected type for the receiver call, propagating through method chains). When `None` (or it
     /// fails to determine a param), inference falls back to today's bottom-up, argument-driven path.
     expected_call_result: Option<Type>,
+    /// Field values written beside a spread that did not check as the expected field type.
+    failed_written_fields: Vec<((Span, Span), Type)>,
+    written_field_depth: u32,
     /// The last call error that a retry under its `is`-proven arguments did not clear, with the
     /// slots that were narrowed. An enclosing call that would narrow no others need not retry it,
     /// which would otherwise double the work at every level of nesting.
@@ -569,9 +576,13 @@ impl Checker {
             binding_def_span_types: Vec::new(),
             next_lambda_id: 1,
             index_narrowings: Vec::new(),
+            guard_facts: Vec::new(),
             plain_sum_field_reads: false,
+            coalesced_read: false,
             raw_type_decls: std::collections::HashMap::new(),
             expected_call_result: None,
+            failed_written_fields: Vec::new(),
+            written_field_depth: 0,
             failed_narrowed_retry: None,
             seed_hint_only: false,
             check_callback_body: false,
@@ -840,6 +851,7 @@ impl Checker {
                 intrinsics: self.intrinsic_slots.clone(),
                 exported_types,
                 replacements: self.replacements.clone(),
+                literal_call_types: std::collections::HashMap::new(),
                 spec_origins: std::collections::HashMap::new(),
                 sum_aliases: std::mem::take(&mut self.own_sum_aliases),
                 module_tag: self.module_tag.clone(),

@@ -1801,6 +1801,9 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     // `array_elem_as_tagged` (a copy of the in-place element, no RC change) and compares them with the
     // read-only `lin_tagged_sort_cmp`: no retain, no release, nothing stored.
     "lin_array_elem_sort_cmp",
+    // read an `Int32` key list and write `Int32`s into it or into the position list: no reference is taken
+    "lin_sort_by_difference",
+    "lin_order_by_difference",
     // `lin_immortalize` (frozen.rs) seals the value's refcount in place (and a closure's captured env): it takes
     // no reference, frees nothing and stores nothing. The sealed count makes every later retain / release of the
     // value a no-op, so the class's own accounting stays balanced whoever placed it.

@@ -73,12 +73,24 @@ impl Effects {
         self.writes & LIST != 0
     }
 
+    pub(crate) fn writes_maps(&self) -> bool {
+        self.writes & MAP != 0
+    }
+
     pub(crate) fn moves_records(&self) -> bool {
         self.moves_records
     }
 
     pub(crate) fn also_reads_lists(&mut self) {
         self.reads |= LIST;
+    }
+}
+
+fn may_be_function(ty: &Type) -> bool {
+    match ty {
+        Type::Function { .. } => true,
+        Type::Union(ts) => ts.iter().any(may_be_function),
+        _ => false,
     }
 }
 
@@ -390,7 +402,7 @@ impl Walk<'_> {
     fn arguments(&mut self, args: &[TypedExpr], writes: &[usize]) {
         for (i, arg) in args.iter().enumerate() {
             let ty = arg.ty();
-            if matches!(ty, Type::Function { .. }) {
+            if may_be_function(&ty) {
                 self.argument_function(arg);
             } else if matches!(ty, Type::Stream(_)) {
                 self.everything();
@@ -438,7 +450,9 @@ impl Walk<'_> {
             }
             "lin_array_allocate" | "lin_array_allocate_filled" | "lin_every" | "lin_filter" | "lin_find" | "lin_for"
             | "lin_iter" | "lin_keys" | "lin_length" | "lin_map" | "lin_range" | "lin_reduce" | "lin_some" | "lin_to_json"
-            | "lin_to_string" | "lin_value_key" | "lin_while" => self.arguments(args, &[]),
+            | "lin_to_string" | "lin_value_key" | "lin_while" | "lin_map_entry_key" | "lin_map_entry_value" => {
+                self.arguments(args, &[])
+            }
             _ => self.everything(),
         }
     }

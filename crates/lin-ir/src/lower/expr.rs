@@ -1176,6 +1176,7 @@ fn read_narrowed(t: Temp, expr: &TypedExpr, slot: usize, declared: &Type, want: 
 /// Whether unboxing an `AnyVal` to `target`, which tests the value's kind, has checked all of it.
 fn kind_test_covers(target: &Type, decl: &dyn Fn(&str) -> Option<Type>, depth: usize) -> bool {
     match target {
+        Type::StrLit(_) | Type::IntLit(_) => false,
         t if t.is_any_val() || t.is_flat_scalar() => true,
         Type::Null | Type::Bool | Type::Str => true,
         // Nothing inside these can be walked.
@@ -1922,7 +1923,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // `Tree` resolves as sealed). Without this intercept the GENERAL path below would
             // materialise each sealed field VALUE to a boxed LinMap — the wrong representation
             // for a NullableRecord slot.
-            if spreads.is_empty() && computed_fields.is_empty() {
+            if computed_fields.is_empty() {
                 if let Some(t) = try_lower_sealed_literal(expr, ty, builder, ctx) {
                     return t;
                 }
@@ -2150,7 +2151,14 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let mut fresh_box_shells: Vec<Temp> = Vec::new();
             let lowered: Vec<Temp> = elements
                 .iter()
-                .map(|e| {
+                .enumerate()
+                .map(|(i, e)| {
+                    let position = match ty {
+                        Type::FixedArray(positions) if spreads.is_empty() => positions.get(i),
+                        _ => None,
+                    };
+                    let entered = position.and_then(|slot| entering_slot(e, slot));
+                    let e = entered.as_ref().unwrap_or(e);
                     if sealed_arr {
                         // Direct sealed-struct construction when the element is a literal; else
                         // lower + project into the sealed element representation.
@@ -2311,6 +2319,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             if let Some(stored) = narrowed_union_elem_read(object, result_type) {
                 let read = TypedExpr::Index { object: object.clone(), key: key.clone(), result_type: stored.clone(), span: expr.span() };
                 return lower_expr(&convert_read(read, stored, result_type), builder, ctx);
+            }
+            if let Some(stored) = narrowed_union_map_read(object, result_type) {
+                // Bound before it is converted, so that the reference the read gives is released.
+                let (slot, span) = (ctx.fresh_slot(), expr.span());
+                let read = TypedExpr::Index { object: object.clone(), key: key.clone(), result_type: stored.clone(), span };
+                let bind = TypedStmt::Val { slot, name: None, value: read, ty: stored.clone(), annotated: false, span };
+                let narrowed = convert_read(TypedExpr::LocalGet { slot, ty: stored.clone(), span }, stored, result_type);
+                let block = TypedExpr::Block { stmts: vec![bind], expr: Box::new(narrowed), ty: result_type.clone(), span };
+                return lower_expr(&block, builder, ctx);
             }
             if let TypedExpr::StringLit(name, _, _) = key.as_ref() {
                 if let Some(stored) = differently_typed_record_field(object, name, result_type) {
@@ -3274,6 +3291,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
                 // A tuple holding a sum is tagged, so any sum-typed value needs the same box.
                 Type::FixedArray(_) => crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty),
+                // A record with no packed layout is a map, whose field slot holds a box.
+                Type::Object { .. } if Type::sealed_fields(&obj_ty).is_none() => {
+                    crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty)
+                }
                 _ => false,
             };
             let orig_val = (val_temp, val_ty.clone());
@@ -3457,7 +3478,9 @@ pub(crate) fn index_set_dynamic_container(t: &Type) -> bool {
         // map (`result[k] = a[k]`, `a[k]: Row | Null`) is boxed too (#273: `merge` stored the raw struct
         // pointer as a box -> garbage values + a leaked struct per entry).
         Type::Map { value: e, .. } => dyn_slot(e) || is_sealed_scalar_repr(e),
-        Type::Object { sealed: false, .. } | Type::TypeVar(_) => true,
+        // A record with no packed layout is a map.
+        Type::Object { .. } if Type::sealed_fields(t).is_none() => true,
+        Type::TypeVar(_) => true,
         Type::Union(vs) => vs.iter().filter(|v| !matches!(v, Type::Null)).any(index_set_dynamic_container),
         _ => false,
     }
@@ -3678,6 +3701,18 @@ fn narrowed_union_elem_read(object: &TypedExpr, result_type: &Type) -> Option<Ty
     Some(elem.as_ref().clone())
 }
 
+/// `V | Null`, what a map of a union `V` holds, when a read of it is typed as a union without `Null`
+/// (`m[k]` after `m[k] != null`): the two are different representations, so the read is made at the
+/// stored type and then converted.
+fn narrowed_union_map_read(object: &TypedExpr, result_type: &Type) -> Option<Type> {
+    let Type::Map { value, .. } = object.ty() else { return None };
+    let Type::Union(read) = result_type else { return None };
+    if !matches!(value.as_ref(), Type::Union(_)) || read.contains(&Type::Null) {
+        return None;
+    }
+    Some(Type::flatten_union(vec![*value, Type::Null]))
+}
+
 fn convert_read(read: TypedExpr, from: Type, to: &Type) -> TypedExpr {
     let span = read.span();
     TypedExpr::Coerce { expr: Box::new(read), from, to: to.clone(), span }
@@ -3694,6 +3729,11 @@ fn slot_type<'a>(container: &'a Type, key: &TypedExpr) -> Option<&'a Type> {
         Type::Map { value, .. } => Some(value),
         Type::Array(elem) => Some(elem),
         t if t.is_any_val() => Some(t),
+        // A record with no packed layout is a map: its field is a slot of the field's type.
+        Type::Object { fields, .. } if Type::sealed_fields(container).is_none() => match key {
+            TypedExpr::StringLit(name, _, _) => fields.get(name),
+            _ => None,
+        },
         Type::FixedArray(elems) => match key {
             TypedExpr::IntLit(i, _, _) => elems.get(usize::try_from(*i).ok()?),
             _ => None,

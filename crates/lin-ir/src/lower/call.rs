@@ -203,7 +203,7 @@ pub(crate) fn lower_call(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {
-    let viewed = (!partial).then(|| crate::lower::slice_view::view_argument(func, args, builder, ctx)).flatten();
+    let viewed = (!partial).then(|| crate::lower::slice_view::view_argument(func, args, result_type, builder, ctx)).flatten();
     let args = viewed.as_deref().unwrap_or(args);
     // Arity of a non-partial call. The checker enforces it for every callee with a KNOWN function
     // type (#347), but a callee whose type is a type variable at check time (`val call1 = (f) =>
@@ -651,6 +651,8 @@ pub(crate) fn lower_intrinsic_call(
         "lin_some" => return lower_some(args, builder, ctx),
         "lin_every" => return lower_every(args, builder, ctx),
         "lin_find" => return lower_find(args, result_type, builder, ctx),
+        "lin_map_entry_key" => return lower_map_entry(true, args, result_type, builder, ctx),
+        "lin_map_entry_value" => return lower_map_entry(false, args, result_type, builder, ctx),
         _ => {}
     }
 

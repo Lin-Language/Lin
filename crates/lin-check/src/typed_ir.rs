@@ -26,6 +26,10 @@ pub struct TypedModule {
     /// Side-channel metadata like `intrinsics`/`exported_types`; statement lowering ignores it.
     #[serde(default)]
     pub replacements: Vec<Replacement>,
+    /// The types a call passes before literal-union erasure (`lit_erase`), by call span, where
+    /// erasure changes one or a type parameter is passed on.
+    #[serde(skip)]
+    pub literal_call_types: HashMap<Span, Vec<Type>>,
     /// Coverage attribution for CROSS-MODULE monomorphized specializations (`name$Int32`): maps the
     /// specialization's top-level `val` slot → the origin module path its generic body was cloned
     /// from. Populated by the monomorphizer (`spec.origin.is_some()`). Lowering uses it to set each

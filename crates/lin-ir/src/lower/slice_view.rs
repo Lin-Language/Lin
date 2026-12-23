@@ -134,13 +134,26 @@ pub(crate) fn lower_view_binding(
 pub(crate) fn view_argument(
     func: &TypedExpr,
     args: &[TypedExpr],
+    result_type: &Type,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Option<Vec<TypedExpr>> {
-    let (first, rest) = args.split_first()?;
+    let first = args.first()?;
     let inner = peel_widening(first);
     let operand = viewable(inner, builder, ctx)?;
-    if !is_reader(func, builder, ctx) || rest.iter().any(|a| ctx.effects.of_body(&[], a).writes_lists()) {
+    if !is_reader(func, builder, ctx) {
+        return None;
+    }
+    // The call as a whole: a function passed by value runs, which reading it alone would not show.
+    let call = TypedExpr::Call {
+        func: Box::new(func.clone()),
+        args: args.to_vec(),
+        result_type: result_type.clone(),
+        is_tail: false,
+        partial: false,
+        span: first.span(),
+    };
+    if ctx.effects.of_body(&[], &call).writes_lists() {
         return None;
     }
     let view = emit(&operand, &inner.ty(), builder, ctx);
