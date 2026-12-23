@@ -9,7 +9,7 @@ import { RoutesIndexedByStop, createQueueFactory } from "./queue-factory"
 import { makeRouteScannerFactory } from "./route-scanner"
 import { frozen } from "std/async"
 import { join } from "std/string"
-import { length, push, sort, arrayAllocateFilled } from "std/array"
+import { length, push, sortBy, arrayAllocateFilled } from "std/array"
 import { for, range, filter, some, map, while } from "std/iter"
 import { toUInt8, toUInt32, toInt32 } from "std/number"
 
@@ -66,11 +66,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
     val dow = date.weekday()
     trips.filter(trip => runsOn(trip["service"], dateNumber, dow))
 
-  val sortedTrips = activeTrips.sort((a, b) =>
-    val da = a["stopTimes"][0]["departureTime"]
-    val db = b["stopTimes"][0]["departureTime"]
-    return if da < db then -1 else if da > db then 1 else 0
-  )
+  val sortedTrips = activeTrips.sortBy(trip => trip["stopTimes"][0]["departureTime"])
 
   // ── PASS 1 helpers ───────────────────────────────────────────────────────
   // A route's string signature: its stop sequence plus each stop's pickUp/dropOff flags.

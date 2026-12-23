@@ -19,12 +19,13 @@
 import { print } from "std/io"
 import { toString } from "std/string"
 import { threadPool, poolAsync, await } from "std/async"
-import { push } from "std/array"
-import { for, range } from "std/iter"
+import { map, range, reduce } from "std/iter"
 import { sleep } from "std/time"
 
+val SLEEP_MS = 50i64
+
 val task = (i: Int32): Int32 =>
-  sleep(50i64)
+  sleep(SLEEP_MS)
   return i * 2 + 1
 
 // await yields T | Error (§24.2.2); recover a faulted task as 0 before summing.
@@ -33,11 +34,11 @@ val recoverInt = (result: Int32 | Error): Int32 =>
     is Int32 => result
     else => 0
 
-val pool = threadPool(50)
-var promises: Promise<Int32>[] = []
-range(0, 200).for(i => push(promises, pool.poolAsync(() => task(i))))
+val TASKS = 200
+val CONCURRENCY = 50
 
-var sum = 0
-promises.for(p => sum = sum + recoverInt(await(p)))
+val pool = threadPool(CONCURRENCY)
+val promises = range(0, TASKS).map(i => pool.poolAsync(() => task(i)))
+val sum = promises.reduce(0, (acc, p) => acc + recoverInt(await(p)))
 
 print("RESULT=${toString(sum)}")

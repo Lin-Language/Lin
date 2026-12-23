@@ -12,7 +12,7 @@
 // languages): N=80000000.
 import { print } from "std/io"
 import { toString } from "std/string"
-import { set, arrayAllocateFilled } from "std/array"
+import { arrayAllocateFilled } from "std/array"
 import { while } from "std/iter"
 
 val N = 80000000i64
@@ -59,38 +59,35 @@ var steps = 0i64
 var running = true
 
 while(() =>
-  if running then
-    val ins = program[pc]
-    pc = pc + 1
-    steps = steps + 1i64
-    match ins
-      is Push =>
-        set(stack, sp, ins["arg"])
-        sp = sp + 1
-      is Load =>
-        set(stack, sp, locals[ins["slot"]])
-        sp = sp + 1
-      is Store =>
-        sp = sp - 1
-        set(locals, ins["slot"], stack[sp])
-      is Add =>
-        sp = sp - 1
-        set(stack, sp - 1, stack[sp - 1] + stack[sp])
-      is Sub =>
-        sp = sp - 1
-        set(stack, sp - 1, stack[sp - 1] - stack[sp])
-      is Mul =>
-        sp = sp - 1
-        set(stack, sp - 1, stack[sp - 1] * stack[sp])
-      is ModC => set(stack, sp - 1, stack[sp - 1] % ins["arg"])
-      is Jnz =>
-        sp = sp - 1
-        if stack[sp] > 0i64 then
-          pc = ins["target"]
-      is Halt => running = false
-    true
-  else
-    false
+  val ins = program[pc]
+  pc = pc + 1
+  steps = steps + 1i64
+  match ins
+    is Push =>
+      stack[sp] = ins["arg"]
+      sp = sp + 1
+    is Load =>
+      stack[sp] = locals[ins["slot"]]
+      sp = sp + 1
+    is Store =>
+      sp = sp - 1
+      locals[ins["slot"]] = stack[sp]
+    is Add =>
+      sp = sp - 1
+      stack[sp - 1] = stack[sp - 1] + stack[sp]
+    is Sub =>
+      sp = sp - 1
+      stack[sp - 1] = stack[sp - 1] - stack[sp]
+    is Mul =>
+      sp = sp - 1
+      stack[sp - 1] = stack[sp - 1] * stack[sp]
+    is ModC => stack[sp - 1] = stack[sp - 1] % ins["arg"]
+    is Jnz =>
+      sp = sp - 1
+      if stack[sp] > 0i64 then
+        pc = ins["target"]
+    is Halt => running = false
+  return running
 )
 
 val result = locals[1] * 1000000007i64 + steps
