@@ -9294,16 +9294,44 @@ fn test_a_float_anyval_that_is_no_whole_number_in_range_is_a_fault() {
 fn test_a_call_result_that_is_only_read_is_not_converted() {
     let output = run(r#"import { print } from "std/io"
 import { indexOf } from "std/array"
-import { keys, entries, omit } from "std/object"
+import { keys, entries } from "std/object"
 val any = (v: AnyVal): AnyVal => v
-val m: { String: Int32 } = { "a": 1 }
 print(indexOf([[1], [2]], any("s")))
 print(indexOf([[1], [2]], any([2])))
 print(keys(any(5)))
 print(entries(any("s")))
-print(omit(m, any([1, 2])))
 "#);
-    assert_eq!(output, vec!["-1", "1", "[]", "[]", "{\"a\": 1}"]);
+    assert_eq!(output, vec!["-1", "1", "[]", "[]"]);
+}
+
+#[test]
+fn test_the_keys_an_anyval_call_result_gives_omit_and_pick_are_checked() {
+    let output = run(r#"import { print } from "std/io"
+import { omit, pick } from "std/object"
+val any = (v: AnyVal): AnyVal => v
+val m: { String: Int32 } = { "a": 1, "b": 2 }
+val names: String[] = ["a"]
+val none: Int32[] = []
+print([omit(m, any(names)), pick(m, any(["a"])), omit(m, any(none))])
+"#);
+    assert_eq!(output, vec!["[{\"b\": 2}, {\"a\": 1}, {\"a\": 1, \"b\": 2}]"]);
+    for (ty, value) in [
+        ("Int32[]", "[1, 2]"),
+        ("UInt8[]", "[1u8]"),
+        ("Float64[]", "[1.5]"),
+        ("Boolean[]", "[true]"),
+        ("{ \"a\": Int32 }[]", "[{ \"a\": 1 }]"),
+        ("Int32[][]", "[[1]]"),
+        ("Null[]", "[null]"),
+        ("AnyVal", "[\"a\", 1]"),
+    ] {
+        for call in ["omit", "pick"] {
+            let err = run_expect_err(&format!(
+                "import {{ {call} }} from \"std/object\"\nval any = (v: AnyVal): AnyVal => v\nval m: {{ String: Int32 }} = {{ \"a\": 1 }}\nval ks: {ty} = {value}\nval x = {call}(m, any(ks))\n"
+            ));
+            assert!(err.contains("an AnyVal value used as String[] is wrong"), "{call} {ty}: {err}");
+        }
+    }
 }
 
 #[test]
