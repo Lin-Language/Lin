@@ -1168,6 +1168,21 @@ fn read_narrowed(t: Temp, expr: &TypedExpr, slot: usize, declared: &Type, want: 
     result
 }
 
+/// Whether unboxing an `AnyVal` to `target`, which tests the value's kind, has checked all of it.
+fn kind_test_covers(target: &Type, decl: &dyn Fn(&str) -> Option<Type>, depth: usize) -> bool {
+    match target {
+        t if t.is_any_val() || t.is_flat_scalar() => true,
+        Type::Null | Type::Bool | Type::Str => true,
+        // Nothing inside these can be walked.
+        Type::Function { .. } | Type::Iterator(_) | Type::Stream(_) | Type::Shared(_) | Type::Promise(_) | Type::Opaque(..) => true,
+        Type::Array(element) => element.is_any_val(),
+        Type::Map { key, value, .. } => !key.is_integer() && value.is_any_val(),
+        Type::Union(members) => members.iter().all(|m| kind_test_covers(m, decl, depth + 1)),
+        Type::Named(n) if depth < 4 => decl(n).is_some_and(|body| kind_test_covers(&body, decl, depth + 1)),
+        _ => false,
+    }
+}
+
 pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     // Attribute instructions emitted while lowering this expression to its source span (debug-only
     // metadata for DWARF line tables). Restore the enclosing span afterwards so instructions emitted
@@ -1779,17 +1794,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         TypedExpr::FromJson { check: true, target, value, named_defs, .. } => {
             let checked = lower_expr(value, builder, ctx);
             let declared = |n: &str| named_defs.iter().find(|(name, _)| name == n).map(|(_, body)| body.clone());
-            // A record is checked here only where a type parameter became one: written out,
-            // the conversion is a type error.
-            fn holds_record(t: &Type) -> bool {
-                match t {
-                    Type::Object { fields, .. } => !fields.is_empty(),
-                    Type::Union(ms) => ms.iter().any(holds_record),
-                    Type::Map { value, .. } => holds_record(value),
-                    _ => false,
-                }
-            }
-            if !target.contains_generic_var() && (holds_record(target) || lin_check::compat::needs_shape_check(target, &declared, 0)) {
+            if !target.contains_generic_var() && !kind_test_covers(target, &declared, 0) {
                 let done = builder.alloc_temp(Type::Null);
                 builder.emit(Instruction::CallIntrinsic {
                     dst: done,
