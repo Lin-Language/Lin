@@ -8803,3 +8803,33 @@ print(toString(keptCount(rows, 2) + keptCount(rows, 5)))
     assert!(!body.is_empty(), "keptCount was not found:\n{ir}");
     assert!(!body.iter().any(|l| l.contains("@\"filter$")), "the record filter was not spliced:\n{}", body.join("\n"));
 }
+
+/// A `find` leaves the later searches of the same number list reading it directly.
+#[test]
+fn test_search_after_find_does_not_test_the_element_tag_per_element() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, some, every, find } from "std/iter"
+val both = (xs: Int32[], k: Int32): Int32 =>
+  val found = xs.find(x => x > k)
+  val a = if xs.some(x => x > 9000) then 1 else 0
+  val b = if xs.every(x => x >= 0) then 1 else 0
+  val c = match found
+    is Null => 0
+    else => found
+  return a + b * 2 + c * 4
+val nums: Int32[] = range(0, 100).map(i => i)
+print(toString(both(nums, 5)))
+"#;
+    assert_eq!(run(src), ["26"]);
+    let ir = build_ir(src);
+    let mut block = "";
+    for line in ir.lines() {
+        if let Some((label, _)) = line.split_once(':').filter(|_| !line.starts_with(' ')) {
+            block = label;
+        }
+        if block.starts_with("some_body") || block.starts_with("every_body") {
+            assert!(!line.contains("switch i8 %tup_tag"), "{block} tests the element tag:\n{ir}");
+        }
+    }
+}

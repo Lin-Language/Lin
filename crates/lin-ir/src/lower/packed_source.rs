@@ -133,7 +133,11 @@ pub(crate) fn version_over_packed_source(
         ty: result_type.clone(),
         span,
     };
-    Some(lower_expr(&versioned, builder, ctx))
+    // The tagged arm's mark is for its own reads: a later loop over the same list chooses again.
+    let outer = builder.checked_read_temps.clone();
+    let out = lower_expr(&versioned, builder, ctx);
+    builder.checked_read_temps = outer;
+    Some(out)
 }
 
 /// A `filter` of a record list with a literal predicate. The list can be stored tagged under its
