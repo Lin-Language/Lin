@@ -768,6 +768,20 @@ impl Checker {
         partial: bool,
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
+        let typed = self.infer_call_proven(func, args, partial, span)?;
+        if partial {
+            return Ok(typed);
+        }
+        self.split_call_on_stream(func, args, span, typed)
+    }
+
+    fn infer_call_proven(
+        &mut self,
+        func: &Expr,
+        args: &[Expr],
+        partial: bool,
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
         let proven: Vec<(String, Type, usize, bool, Type)> = args
             .iter()
             .filter_map(|arg| {
@@ -822,7 +836,10 @@ impl Checker {
         // the nested argument inference below (each arg goes through `infer_expr` → `infer_call`,
         // which would otherwise re-read it). `None` for a non-directed call — the fallback path.
         let expected_result = self.expected_call_result.take();
-        if let Expr::Ident(_, sp) = func { self.rec_keep.insert(sp.start); }
+        if let Expr::Ident(_, sp) = func {
+            self.rec_keep.insert(sp.start);
+            self.callee_starts.insert(sp.start);
+        }
         for a in args { if let Expr::Ident(_, sp) = a { self.rec_keep.insert(sp.start); } }
         // fromJson special form: `fromJson(T, value)` (ADR-028). Intercept before the callee
         // is inferred, since arg0 is a type name, not a value.
@@ -2866,7 +2883,7 @@ fn is_std_stream_consuming_export(export_name: &str) -> bool {
 /// redirects the call to the lazy backend, which MOVES the stream — so these consume it too.
 /// `concat` takes TWO streams; BOTH are moved into the ConcatSource (handled by per-argument
 /// consumption below, not arity-special-cased here).
-fn is_std_iter_stream_combinator(export_name: &str) -> bool {
+pub(super) fn is_std_iter_stream_combinator(export_name: &str) -> bool {
     matches!(
         export_name,
         "map" | "filter" | "take" | "drop" | "flatMap" | "takeWhile" | "dropWhile"

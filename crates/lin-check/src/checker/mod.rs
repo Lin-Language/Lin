@@ -25,6 +25,7 @@ mod param_use;
 mod pattern;
 pub(crate) mod same_record;
 mod stmt;
+mod stream_dispatch;
 pub(crate) mod thread_globals;
 pub(crate) mod returns;
 
@@ -187,6 +188,8 @@ pub struct Checker {
     /// runtime cost, matching `Int32`. See `resolve_param_type` and the call-site bound check.
     pub(crate) numeric_tvs: std::collections::HashSet<u32>,
     pub(crate) rec_keep: std::collections::HashSet<u32>,
+    /// Where an identifier is the callee of a call, not a value.
+    callee_starts: std::collections::HashSet<u32>,
     /// Phase 4.5b: element-type hint for an INTERMEDIATE `val <name> = lin_array_allocate(..)`
     /// binding inside a combinator whose declared return is `Array(elem)`. When the active value
     /// binding's name matches `.0` and its RHS is a fresh `lin_array_allocate` call, `check_stmt`
@@ -501,6 +504,7 @@ impl Checker {
             next_generic_tv: 9001,
             numeric_tvs: std::collections::HashSet::new(),
             rec_keep: std::collections::HashSet::new(),
+            callee_starts: std::collections::HashSet::new(),
             array_alloc_elem_hint: None,
             import_origins: std::collections::HashMap::new(),
             source_dir: None,

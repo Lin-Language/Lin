@@ -2517,7 +2517,7 @@ val total = readStream("data.csv")
 
 The combinators are **not** dual-exported: each name has exactly one home (`std/iter`). The array-shaped operations that genuinely require a materialised, indexable, ordered array — `push`, `slice`, `set`, `at`, `length`, `reverse`, `sort`/`sortBy`, `zip`, `unique`, `chunk`, `compact`, `partition`, `sum`/`product`/`min`/`max`, etc. — stay in `std/array`; `std/stream` exports only stream-specific sources, sinks, and terminals (`readStream`/`writeStream`/`writeLines`/`drain`/`collect`/`readText`/`promise`/`close`/`lines`/`chunks`).
 
-Receiver dispatch fires at a **concrete** combinator call whose receiver is statically a `Stream`. A stream passed through a user-defined generic `Iterable` parameter (a `T[] | Iterator | Stream` union) and combined inside that function stays **array-shaped**: the lazy form is forgone there, which is the safe resolution (the eager path is always correct). Streams are also affine resources (§27.9.5): a combinator that routes to the stream backend **consumes** (moves) the stream, so a stream chain is single-use. See ADR-038.
+A combinator call whose receiver is statically a `Stream` takes the lazy form. Where the receiver may or may not be a stream (a `T[] | Iterator | Stream` union, as in a user-defined `Iterable` parameter), the choice is made at run time and the result type is the union of both forms' results, so a terminal may also yield an `Error`. A combinator used as a value has only the eager form, and its type accepts no `Stream`. Streams are also affine resources (§27.9.5): a combinator that routes to the stream backend **consumes** (moves) the stream, so a stream chain is single-use. See ADR-038.
 
 ## 19. Tagged Unions
 

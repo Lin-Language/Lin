@@ -1325,7 +1325,13 @@ impl Checker {
             Expr::BoolLit(b, span)   => Ok(TypedExpr::BoolLit(*b, *span)),
             Expr::NullLit(span)      => Ok(TypedExpr::NullLit(*span)),
             Expr::Return(value, span) => self.check_return(value.as_deref(), *span, None),
-            Expr::Ident(name, span)  => self.infer_ident(name, *span),
+            Expr::Ident(name, span)  => {
+                let typed = self.infer_ident(name, *span)?;
+                if self.callee_starts.contains(&span.start) {
+                    return Ok(typed);
+                }
+                Ok(self.eager_value_type(name, typed))
+            }
             Expr::BinaryOp { left, op, right, span } => self.infer_binary_op(left, *op, right, *span),
             Expr::Coalesce { left, right, span } => self.infer_coalesce(left, right, *span),
             Expr::UnaryOp { op, operand, span } => self.infer_unary_op(*op, operand, *span),

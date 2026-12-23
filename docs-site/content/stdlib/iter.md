@@ -29,9 +29,9 @@ Array-shaped operations (push, slice, sort, sum, …) live in std/array; stream 
 (readStream, writeStream, lines, drain, …) live in std/stream. The combinators here are the single
 vocabulary that spans all three.
 
-Lazy dispatch fires at a concrete combinator call with a `Stream` receiver. A stream passed
-through a user-defined generic `Iterable` parameter stays array-shaped (eager) inside that
-function.
+A call over a `Stream` is lazy. Over a value that may or may not be a stream (`T[] | Stream`) the
+choice is made at run time, and the result type covers both. A combinator used as a value
+(`val f = find`) takes no stream.
 
 ## Reference
 
