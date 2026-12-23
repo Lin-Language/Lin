@@ -399,6 +399,11 @@ impl<'ctx> RuntimeFns<'ctx> {
             bool_type.fn_type(&[string_ptr_type.into(), string_ptr_type.into()], false),
             None,
         ));
+        decl("lin_string_cmp", MemClass::Reader, module.add_function(
+            "lin_string_cmp",
+            i32_type.fn_type(&[string_ptr_type.into(), string_ptr_type.into()], false),
+            None,
+        ));
         let print = module.add_function(
             "lin_print",
             void_type.fn_type(&[string_ptr_type.into()], false),

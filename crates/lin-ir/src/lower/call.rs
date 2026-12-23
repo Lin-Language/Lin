@@ -145,6 +145,11 @@ pub(crate) fn lower_call_arg_tracked(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {
+    // An object literal passed as `AnyVal` is built as any literal written where `AnyVal` is expected.
+    let retagged = param_ty
+        .filter(|p| p.is_any_val() && matches!(a, TypedExpr::MakeObject { .. }))
+        .and_then(|p| super::coerce::retag_for_slot(a, p));
+    let a = retagged.as_ref().unwrap_or(a);
     // Sealed record literal → `Named` param: construct the sealed struct directly (see helper).
     // Checked BEFORE the boxed-shell branch below, which would otherwise box the literal as AnyVal.
     if let Some(t) = try_lower_sealed_literal_into_named(a, param_ty, builder, ctx) {
@@ -217,6 +222,11 @@ pub(crate) fn lower_call(
                 ),
             );
             return builder.alloc_temp(result_type.clone());
+        }
+    }
+    if !partial {
+        if let Some(rewritten) = rewrite_zip_chain(func, args, result_type, span, builder, ctx) {
+            return lower_expr(&rewritten, builder, ctx);
         }
     }
     // Check if this is an intrinsic call.
@@ -387,6 +397,11 @@ pub(crate) fn lower_call(
                 }
                 if let Some(out) = lower_list_join(spec_name, args, result_type, partial, builder, ctx) {
                     return out;
+                }
+                if spec_name == "indexOf" && !partial {
+                    if let Some(out) = lower_index_of(args, fid, builder, ctx) {
+                        return out;
+                    }
                 }
             }
             // Box concrete args to AnyVal/union params, matching the callee's compiled signature

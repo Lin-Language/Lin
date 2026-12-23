@@ -1391,6 +1391,13 @@ fn monomorphize_inner(
     stmts.extend(materialized);
     let mut final_stmts = rehomed;
     final_stmts.extend(stmts);
+    for stmt in &mut final_stmts {
+        match stmt {
+            TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => deepen_type_tests(value, &state.bind_env),
+            TypedStmt::Expr(e) => deepen_type_tests(e, &state.bind_env),
+            _ => {}
+        }
+    }
     module.statements = final_stmts;
     module.spec_origins = spec_origins;
     // Report in source order: the worklist drains specialisations last-in first-out, so the
@@ -4316,12 +4323,12 @@ fn module_fn_takes_callback(module: &TypedModule, slot: usize) -> bool {
 }
 
 /// A devirtualised spec drops the now-dead callback parameter, except for `find`/`some`/`every`/
-/// `flatMap`, whose specs the lowerer recognises by name and redirects with the original
-/// (array, callback) call-site arguments.
+/// `flatMap`/`zipWith`, whose specs the lowerer recognises by name and redirects with the original
+/// call-site arguments.
 fn spec_drops_callback_param(callee: &str, origin: Option<&str>) -> bool {
     let base = callee.split('$').next().unwrap_or(callee);
     let base = base.rsplit('_').next().unwrap_or(base);
-    let redirected = base == "flatMap" || (origin == Some("std/iter") && matches!(base, "find" | "some" | "every"));
+    let redirected = base == "flatMap" || (origin == Some("std/iter") && matches!(base, "find" | "some" | "every" | "zipWith"));
     !redirected
 }
 
@@ -4907,8 +4914,8 @@ fn try_inline_combinator_wrapper(
 /// Conditions (all required — gated TIGHTLY, fails safe to the generic boxed merge-sort path):
 ///   - the generic is the `std/array` export named `sort`;
 ///   - exactly two args: `arr` whose static element type is a flat NUMERIC scalar (Int*/UInt*/Float*),
-///     and a CAPTURE-LESS literal lambda comparator (`(T, T) => Int32`). A capturing/stored comparator
-///     or a non-scalar (object/string/union/AnyVal) array is NOT eligible and keeps the boxed path.
+///     a sealed record or `String`, and a two-parameter comparator. Other element types (open object,
+///     union, AnyVal) keep the generic path.
 ///
 /// Soundness note: the buffers `lower_sort` allocates are FLAT scalar arrays (sound for a numeric
 /// scalar `T`), and the comparator reads them flat — identical to the element representation the
@@ -4928,10 +4935,12 @@ fn try_inline_scalar_sort(
     if args.len() != 2 {
         return false;
     }
-    // arg0: a statically-known flat NUMERIC scalar array OR sealed-record array element type.
-    // Sealed-record elements are stored as struct pointers; `lower_sort` handles both paths.
+    // arg0: a statically-known flat NUMERIC scalar, sealed-record or String element type. `lower_sort`
+    // merges numbers directly and orders the positions of anything else.
     let elem_ok = match args[0].ty() {
-        Type::Array(t) | Type::Iterator(t) => t.is_flat_scalar() || Type::sealed_fields(&t).is_some(),
+        Type::Array(t) | Type::Iterator(t) => {
+            t.is_flat_scalar() || Type::sealed_fields(&t).is_some() || matches!(*t, Type::Str)
+        }
         _ => false,
     };
     if !elem_ok {
@@ -5259,6 +5268,37 @@ fn collect_quantified_ids(ty: &Type, out: &mut std::collections::HashSet<u32>) {
 // ---------------------------------------------------------------------------
 // Type substitution over a TypedExpr tree (used to build specialized bodies)
 // ---------------------------------------------------------------------------
+
+/// Specialising puts a concrete type into `is T`, which the checker built as a bare tag test on the
+/// type variable: make it the test `is` of that type makes when written out.
+fn deepen_type_tests(expr: &mut TypedExpr, env: &lin_check::env::TypeEnv) {
+    fn pattern(p: &mut TypedPattern, env: &lin_check::env::TypeEnv) {
+        match p {
+            TypedPattern::TypeCheck(ty, span) => *p = TypedPattern::type_test(ty.clone(), *span, env),
+            TypedPattern::Object { fields, .. } => {
+                for f in fields.iter_mut() {
+                    if let Some(tt) = f.type_test.as_mut() {
+                        pattern(tt, env);
+                    }
+                }
+            }
+            TypedPattern::Array { elements, .. } => elements.iter_mut().for_each(|e| pattern(e, env)),
+            _ => {}
+        }
+    }
+    match expr {
+        TypedExpr::Is { pattern: p, .. } | TypedExpr::Has { pattern: p, .. } => pattern(p, env),
+        TypedExpr::Match { arms, .. } => {
+            for arm in arms.iter_mut() {
+                if let TypedMatchPattern::Is(p) | TypedMatchPattern::Has(p) = &mut arm.pattern {
+                    pattern(p, env);
+                }
+            }
+        }
+        _ => {}
+    }
+    for_each_child_mut(expr, &mut |c| deepen_type_tests(c, env));
+}
 
 /// Substitute the quantified TypeVars in a `match`-arm pattern (`is T` / `has T`). Only the
 /// type-bearing variants matter: `TypeCheck`/`TypeCheckDeep` carry the `is`-target type, which is

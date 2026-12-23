@@ -6,10 +6,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+#[path = "guard.rs"]
+mod guard;
+
 /// Makes the C driver behind `cmd` (`cc` or `clang`) link with lld, through the `linker/ld` wrapper.
 /// A `COMPILER_PATH` that is already set is kept. Without lld the system linker is used and one line
-/// says so.
+/// says so. Every test harness calls this before it runs `lin`, so the run is guarded here too.
 pub fn use_lld(cmd: &mut Command) {
+    guard::check();
     static LLD: OnceLock<Option<PathBuf>> = OnceLock::new();
     if std::env::var_os("COMPILER_PATH").is_some() {
         return;

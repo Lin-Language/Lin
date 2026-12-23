@@ -1901,7 +1901,7 @@ impl<'ctx> Codegen<'ctx> {
                         .try_as_basic_value()
                         .unwrap_basic();
                 }
-                if *view && Self::holds_record_list(target, named_defs) {
+                if *view && (Self::holds_record_list(target, named_defs) || Self::holds_union_container(target, named_defs)) {
                     if let Some(layout) = self.typed_layout(target, named_defs) {
                         let view_fn = self.get_or_declare_fn(
                             "lin_view_records",
@@ -1921,6 +1921,18 @@ impl<'ctx> Codegen<'ctx> {
                     .call(from_json_fn, &[value.into(), desc_ptr.into()], "from_json")
                     .try_as_basic_value()
                     .unwrap_basic()
+            }
+            Intrinsic::BoxSum => {
+                use lin_ir::repr::{Layout, Repr};
+                let boxer = match arg_reprs.first() {
+                    Some(Repr::Packed(Layout::SumNode { .. } | Layout::NullableSumNode { .. })) => "lin_sumnode_box_retained",
+                    // Held by value: there is no node to share, so it is copied into a map object.
+                    Some(Repr::Copy(_)) => return self.box_value(args[0], &arg_tys[0]),
+                    // Already a box of the value.
+                    _ => "lin_tagged_clone",
+                };
+                let boxer = self.get_or_declare_fn(boxer, ptr_ty.fn_type(&[ptr_ty.into()], false));
+                self.builder.call(boxer, &[args[0].into()], "box_sum").try_as_basic_value().unwrap_basic()
             }
             Intrinsic::CheckShape { target, named_defs } => {
                 if let Some(value) = args.first().copied() {

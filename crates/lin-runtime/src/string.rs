@@ -651,6 +651,58 @@ impl Cursor {
     }
 }
 
+/// The codepoint at `index` when it is the one the most recent cursor stands on, or the next one: the
+/// steps of an indexing loop. `None` leaves the answer to the general path.
+#[inline(always)]
+unsafe fn cursor_step(s: *const LinString, index: i32) -> Option<char> {
+    let len = (*s).len;
+    if len as usize <= CURSOR_MIN_LEN || index < 0 {
+        return None;
+    }
+    // Only the slot's address is taken inside `with`, which keeps the access small enough to inline.
+    // SAFETY: only this thread reaches the slots, and nothing here indexes or frees a string.
+    let c = &mut (*CURSORS.with(std::cell::Cell::as_ptr))[0];
+    let index = index as u32;
+    if c.addr != s as usize || c.len != len || index.wrapping_sub(c.cp) > 1 || c.word != LinString::load_hash(s) {
+        return None;
+    }
+    let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), len as usize);
+    // A stale cursor's offset need not be on a character boundary.
+    let starts_char = |at: usize| bytes.get(at).is_some_and(|b| b & 0xC0 != 0x80);
+    let width = |lead: u8| match lead {
+        0x00..=0x7F => 1,
+        0x80..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        _ => 4,
+    };
+    let mut at = c.byte as usize;
+    if !starts_char(at) {
+        return None;
+    }
+    if index != c.cp {
+        at += width(bytes[at]);
+        if !starts_char(at) {
+            return None;
+        }
+        (c.cp, c.byte) = (index, at as u32);
+    }
+    decode_at(bytes, at, width(bytes[at]))
+}
+
+/// The codepoint of the `width` bytes of UTF-8 at `at`, `None` if the string ends inside it.
+#[inline(always)]
+fn decode_at(bytes: &[u8], at: usize, width: usize) -> Option<char> {
+    let tail = |b: u8| (b & 0x3F) as u32;
+    let code = match *bytes.get(at..at + width)? {
+        [a] => a as u32,
+        [a, b] => ((a & 0x1F) as u32) << 6 | tail(b),
+        [a, b, c] => ((a & 0x0F) as u32) << 12 | tail(b) << 6 | tail(c),
+        [a, b, c, d] => ((a & 0x07) as u32) << 18 | tail(b) << 12 | tail(c) << 6 | tail(d),
+        _ => return None,
+    };
+    char::from_u32(code)
+}
+
 /// The codepoint at `index` (negative counts from the end) of a string indexed through a cursor, `None`
 /// inside when out of range. `None` outside when `s` has no cursor.
 #[inline]
@@ -924,23 +976,45 @@ pub unsafe extern "C-unwind" fn lin_string_append(
     }
     let n = n as usize;
     let old_len = (*first).len;
+    // One string appended to another, the usual `out = "${out}x"`, needs no part measuring.
+    if n == 2 && *kinds.add(1) == PART_STR {
+        let piece = *vals.add(1) as *const LinString;
+        let len = (*piece).len;
+        if let Some(new_len) = old_len.checked_add(len) {
+            let s = string_reserve(first, new_len);
+            std::ptr::copy_nonoverlapping((*piece).data.as_ptr(), (*s).data.as_mut_ptr().add(old_len as usize), len as usize);
+            return finish_append(s, new_len, vals, slot, expected);
+        }
+    }
     with_parts(kinds, vals, n, |slots, total| {
         let new_len = u32::try_from(total).unwrap_or_else(|_| {
             crate::fault::runtime_fault("string build_parts overflow: combined length exceeds 4 GB")
         });
         let s = string_reserve(first, new_len);
         write_parts((*s).data.as_mut_ptr().add(old_len as usize), kinds, vals, slots, 1, n);
-        (*s).len = new_len;
-        (*s).refcount = expected + 1;
-        LinString::store_hash(s, 0);
-        *vals = s as u64;
-        if !slot.is_null() {
-            *slot = s;
-        }
-        #[cfg(feature = "leak-count")]
-        crate::leak_count::note_append();
-        s
+        finish_append(s, new_len, vals, slot, expected)
     })
+}
+
+/// Publish a string appended to in place: see [`lin_string_append`] for `vals`, `slot` and `expected`.
+#[inline(always)]
+unsafe fn finish_append(
+    s: *mut LinString,
+    new_len: u32,
+    vals: *mut u64,
+    slot: *mut *mut LinString,
+    expected: u32,
+) -> *mut LinString {
+    (*s).len = new_len;
+    (*s).refcount = expected + 1;
+    LinString::store_hash(s, 0);
+    *vals = s as u64;
+    if !slot.is_null() {
+        *slot = s;
+    }
+    #[cfg(feature = "leak-count")]
+    crate::leak_count::note_append();
+    s
 }
 
 /// Make room for `new_len` bytes in the uniquely owned `s`, growing by half as much again so that
@@ -1219,6 +1293,11 @@ unsafe fn ascii_byte_at(s: *const LinString, index: i32) -> Option<u8> {
 /// Matches the codepoint indexing of `lin_string_char_code` / `std/string.charCode`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_char_at(s: *const LinString, index: i32) -> *mut LinString {
+    if let Some(c) = cursor_step(s, index) {
+        let mut buf = [0u8; 4];
+        let encoded = c.encode_utf8(&mut buf);
+        return lin_string_from_bytes(encoded.as_ptr(), encoded.len() as u32);
+    }
     // ASCII fast path: codepoint index == byte index when the prefix through `index` is ASCII
     // (a SIMD-width `is_ascii` scan instead of a per-codepoint `chars().nth` walk).
     if let Some(b) = ascii_byte_at(s, index) {
@@ -1254,6 +1333,9 @@ pub unsafe extern "C-unwind" fn lin_string_char_at(s: *const LinString, index: i
 /// (exposed as `std/string.byteAt`) is O(1) unconditionally.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_char_code(s: *const LinString, index: i32) -> i32 {
+    if let Some(c) = cursor_step(s, index) {
+        return c as i32;
+    }
     if let Some(b) = ascii_byte_at(s, index) {
         return b as i32;
     }
@@ -1728,16 +1810,19 @@ pub unsafe extern "C" fn lin_string_find_byte(s: *const LinString, needle: *cons
     }
 }
 
-/// The search behind `contains`, `indexOf`, `split` and `replace`. A one-byte needle is `memchr`'s.
-/// A short haystack is scanned in place: setting up the general searcher costs more than the search.
+/// The search behind `contains` and `indexOf`. A short haystack is scanned in place: setting up a
+/// searcher, `memchr` included, costs more than the search.
 #[inline]
 fn find_bytes(haystack: &str, needle: &str) -> Option<usize> {
     let (h, n) = (haystack.as_bytes(), needle.as_bytes());
     if let [byte] = n {
-        return memchr::memchr(*byte, h);
+        return if h.len() > SHORT_HAYSTACK_ONE_BYTE { memchr::memchr(*byte, h) } else { h.iter().position(|b| b == byte) };
     }
-    if h.len() > SHORT_HAYSTACK || n.is_empty() {
+    if h.len() > SHORT_HAYSTACK {
         return memchr::memmem::find(h, n);
+    }
+    if n.is_empty() {
+        return Some(0);
     }
     if n.len() > h.len() {
         return None;
@@ -1757,6 +1842,8 @@ fn find_bytes(haystack: &str, needle: &str) -> Option<usize> {
 }
 
 const SHORT_HAYSTACK: usize = 32;
+/// `memchr` pays for its setup sooner than a substring searcher does.
+const SHORT_HAYSTACK_ONE_BYTE: usize = 16;
 
 /// `str::rfind` for strings.
 fn rfind_bytes(haystack: &str, needle: &str) -> Option<usize> {
@@ -3199,6 +3286,16 @@ mod shared_cursor_tests {
     }
 
     #[test]
+    fn decode_at_reads_every_scalar_value() {
+        for c in (0..=0x10FFFF).filter_map(char::from_u32) {
+            let mut buf = [0; 4];
+            let bytes = c.encode_utf8(&mut buf).as_bytes();
+            assert_eq!(decode_at(bytes, 0, bytes.len()), Some(c));
+            assert_eq!(decode_at(&bytes[..bytes.len() - 1], 0, bytes.len()), None);
+        }
+    }
+
+    #[test]
     fn a_stale_cursor_only_reads_whole_characters() {
         let want = text(0);
         unsafe {
@@ -3380,7 +3477,8 @@ mod search_tests {
     #[test]
     fn searches_agree_with_std() {
         let long = "ab,é€,ab ".repeat(40);
-        for haystack in ["", "a", ",", "a,b,,c", "éa€a", long.as_str()] {
+        let mid = "abcdefgh,abcdefgh";
+        for haystack in ["", "a", ",", "a,b,,c", "éa€a", &mid[..16], mid, long.as_str()] {
             for needle in ["", "a", ",", " ", "#", "ab", "é", "€,a", "ab ab", "nowhere"] {
                 assert_eq!(find_bytes(haystack, needle), haystack.find(needle), "{haystack:?} {needle:?}");
                 assert_eq!(rfind_bytes(haystack, needle), haystack.rfind(needle), "{haystack:?} {needle:?}");

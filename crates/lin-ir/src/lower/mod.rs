@@ -36,6 +36,7 @@ mod block_search;
 mod joined_ranges;
 mod windows;
 pub use func::cell_content_kind;
+pub use expr::index_set_source_stays_owned;
 
 pub(crate) use rc::*;
 pub use coerce::*;
@@ -1482,7 +1483,8 @@ impl FuncBuilder {
         // (`TaggedVal*`) form, but a `S | Null` operand is a raw nullable `*SumNode`. Box it (a fresh
         // +1 materialized map, or the null box) for the duration of the scope.
         let ns_operands: Vec<Temp> = match &instr {
-            Instruction::CallIntrinsic { args, .. } => args.clone(),
+            // `BoxSum` boxes the node itself.
+            Instruction::CallIntrinsic { intrinsic, args, .. } if !matches!(intrinsic, Intrinsic::BoxSum) => args.clone(),
             Instruction::IsType { val, .. }
             | Instruction::HasPattern { val, .. }
             | Instruction::MatchesSchema { val, .. } => vec![*val],

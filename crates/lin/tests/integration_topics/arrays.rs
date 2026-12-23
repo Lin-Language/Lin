@@ -9076,3 +9076,314 @@ print(toString(rotate(nums, 3)))
         assert!(!body.iter().any(|l| l.contains(part)), "{part} remains:\n{}", body.join("\n"));
     }
 }
+
+const INDEX_OF_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, for, reduce } from "std/iter"
+import { toFloat64 } from "std/number"
+import { indexOf, push } from "std/array"
+import { length } from "std/array"
+val slow = (xs: Int32[], t: Int32, from: Int32): Int32 =>
+  val start = if from < 0 then xs.length() + from else from
+  return range(0, xs.length()).reduce(-1, (found, i) => if found == -1 && i >= start && xs[i] == t then i else found)
+var wrong = 0
+[0, 1, 63, 64, 65, 128, 200].for(len =>
+  val xs: Int32[] = range(0, len).map(i => i % 150)
+  [-1000, -130, -65, -1, 0, 1, 63, 64, 65, 127, 199, 1000].for(from =>
+    [0, 1, 62, 63, 64, 127, 149, 150].for(t =>
+      if xs.indexOf(t, from) == slow(xs, t, from) then null else wrong = wrong + 1
+    )
+    if xs.indexOf(64) == slow(xs, 64, 0) then null else wrong = wrong + 1
+  )
+)
+print(toString(wrong))
+var floats: Float64[] = range(0, 100).map(i => i.toFloat64())
+val zero = 0.0
+floats[70] = zero / zero
+floats[80] = -0.0
+print(toString([floats.indexOf(floats[70]), floats.indexOf(0.0, 1), floats.indexOf(99.0)]))
+var tagged: Int32[][] = []
+val view: AnyVal = tagged
+push(view, [5, 6, 7, 8])
+print(toString([tagged[0].indexOf(7), tagged[0].indexOf(5, 1), tagged[0].indexOf(8, -1)]))
+"#;
+
+/// `indexOf` over a list of numbers skips whole blocks which do not hold the value.
+#[test]
+fn test_index_of_numbers_matches_a_scan() {
+    let want = ["0", "[-1, 80, 99]", "[2, -1, 3]"];
+    assert_eq!(run_rc_strict(INDEX_OF_SRC), want);
+    if let Some(out) = run_asan_case(INDEX_OF_SRC, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_index_of_numbers_searches_in_blocks() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map } from "std/iter"
+import { indexOf } from "std/array"
+val find = (xs: Int32[], t: Int32): Int32 => xs.indexOf(t)
+val nums: Int32[] = range(0, 10).map(i => i)
+print(toString(find(nums, 3)))
+"#,
+    );
+    let body: Vec<&str> = ir
+        .lines()
+        .skip_while(|l| !(l.starts_with("define") && l.contains("@find(")))
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(body.iter().any(|l| l.starts_with("skip_body")), "no block search:\n{}", body.join("\n"));
+}
+
+// A `String[]` is sorted by the compiler over a snapshot, so a comparator that writes to the list
+// being sorted does not change what is compared or returned.
+#[test]
+fn test_sorting_strings_reads_a_snapshot_of_the_list() {
+    let out = run(r#"
+import { print } from "std/io"
+import { range, map } from "std/iter"
+import { sort, push } from "std/array"
+import { join } from "std/string"
+
+val order = (a: String, b: String): Int32 => if a < b then -1 else if a > b then 1 else 0
+val generic = <T>(xs: T[], cmp: (T, T) => Int32): T[] => xs.sort(cmp)
+
+val run = (flip: Int32): Null =>
+  val words = range(0, 6).map(i => "w${(i * 5) % 6}")
+  val none: String[] = []
+  val sorted = words.sort((a, b) =>
+    words[0] = "changed${a}"
+    push(words, "${b}")
+    return flip * order(a, b)
+  )
+  print(sorted.join(" "))
+  print("${none.sort(order)} ${["x"].sort(order)}")
+  print(generic(sorted, order).join(" "))
+  print(generic(["b", "c", "a"], (a, b) => order(b, a)).join(" "))
+
+run(-1)
+"#);
+    assert_eq!(out, vec!["w5 w4 w3 w2 w1 w0", "[] [\"x\"]", "w0 w1 w2 w3 w4 w5", "c b a"]);
+}
+
+/// A record `filter` inside a chain hands on the list's own records, however the list is stored.
+#[test]
+fn test_record_filter_fuses_into_a_chain() {
+    let json_path = scratch("record_filter_chain.json");
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { writeFile, readJson } from "std/fs"
+import { filter, for, map, reduce, flatMap, range } from "std/iter"
+import { push, length, sum, zip } from "std/array"
+type R = { "a": Int32 }
+type N = { "name": String, "a": Int32, "tags": String[] }
+type S = { "k": "s", "a": Int32 }
+type T = { "k": "t", "b": Int32 }
+type U = S | T
+val check = (xs: R[], min: Int32): Null =>
+  val out: R[] = []
+  print(toString(xs.filter(x => x["a"] > min).map(x => x["a"] * 2).sum()))
+  print(toString(xs.filter(x => x["a"] > min).map((x, i) => x["a"] * 100 + i).map(v => v + 1)))
+  print(toString(xs.filter(x => x["a"] > min).filter((x, i) => i > 0).map((x, i) => x["a"] + i).sum()))
+  print(toString(xs.filter(x => x["a"] > min).reduce(0, (s, x, i) => s + x["a"] * (i + 1))))
+  print(toString(xs.filter(x => x["a"] > min).flatMap(x => [x["a"], x["a"]]).sum()))
+  print(toString(zip(xs, xs).filter(p => p[0]["a"] > min).map(p => p[1]["a"]).sum()))
+  xs.filter(x => x["a"] > min).for(x =>
+    x["a"] = x["a"] + 10
+    push(out, x)
+  )
+  val m = xs.filter(x =>
+    x["a"] = x["a"] + 1
+    return x["a"] > min
+  ).map(x =>
+    x["a"] = x["a"] + 100
+    push(out, x)
+    return x["a"]
+  )
+  out[0]["a"] = out[0]["a"] + 1000
+  print(toString(m))
+  print(toString(xs))
+  print(toString(out))
+val heap = (xs: N[]): Null =>
+  print(toString(xs.filter(x => x["a"] > 1).map(x => length(x["name"])).sum()))
+  print(toString(xs.filter(x => x["a"] > 1).reduce(0, (s, x) => s + length(x["tags"]))))
+  print(toString(xs.filter(x => x["a"] > 1).filter(x => length(x["name"]) > 0).map(x => x["a"]).sum()))
+  val kept: String[] = []
+  xs.filter(x => x["a"] > 1).for(x => push(kept, x["name"]))
+  print(toString(kept))
+val union = (xs: U[], min: Int32): Null =>
+  print(toString(xs.filter(u => match u["k"]
+    is "s" => u["a"] > min
+    else => true
+  ).map(u => u["k"])))
+writeFile("JSONPATH", "{\"r\": [[{\"a\": 1, \"b\": 5}, {\"a\": 4}, {\"a\": 2}], [{\"name\": \"ab\", \"a\": 3, \"tags\": [\"x\"], \"z\": 1}, {\"name\": \"c\", \"a\": 1, \"tags\": []}]]}")
+val doc: AnyVal = readJson("JSONPATH")
+val rows: AnyVal = doc["r"]
+val recordRow = (v: AnyVal): R[] =>
+  val kept: R[][] = []
+  val view: AnyVal = kept
+  push(view, v)
+  return kept[0]
+val namedRow = (v: AnyVal): N[] =>
+  val kept: N[][] = []
+  val view: AnyVal = kept
+  push(view, v)
+  return kept[0]
+range(0, 2).for(_ =>
+  check(recordRow(rows[0]), 1)
+  check([{ "a": 1 }, { "a": 4 }, { "a": 2 }], 1)
+  heap(namedRow(rows[1]))
+  heap([{ "name": "ab${1}", "a": 3, "tags": ["x${2}"] }, { "name": "c", "a": 1, "tags": [] }])
+  union([{ "k": "s", "a": 1 }, { "k": "t", "b": 2 }, { "k": "s", "a": 9 }], 3)
+)
+"#
+    .replace("JSONPATH", &json_path.display().to_string());
+    let want = [
+        r#"12"#,
+        r#"[401, 202]"#,
+        r#"2"#,
+        r#"8"#,
+        r#"12"#,
+        r#"6"#,
+        r#"[102, 115, 113]"#,
+        r#"[{"a": 102}, {"a": 1115}, {"a": 113}]"#,
+        r#"[{"a": 1115}, {"a": 113}, {"a": 102}, {"a": 1115}, {"a": 113}]"#,
+        r#"12"#,
+        r#"[401, 202]"#,
+        r#"2"#,
+        r#"8"#,
+        r#"12"#,
+        r#"6"#,
+        r#"[102, 115, 113]"#,
+        r#"[{"a": 102}, {"a": 1115}, {"a": 113}]"#,
+        r#"[{"a": 1115}, {"a": 113}, {"a": 102}, {"a": 1115}, {"a": 113}]"#,
+        r#"2"#,
+        r#"1"#,
+        r#"3"#,
+        r#"["ab"]"#,
+        r#"3"#,
+        r#"1"#,
+        r#"3"#,
+        r#"["ab1"]"#,
+        r#"["t", "s"]"#,
+        r#"2456"#,
+        r#"[111501, 11302]"#,
+        r#"113"#,
+        r#"1341"#,
+        r#"2456"#,
+        r#"1228"#,
+        r#"[102, 1226, 224]"#,
+        r#"[{"a": 102}, {"a": 2226}, {"a": 224}]"#,
+        r#"[{"a": 2226}, {"a": 224}, {"a": 102}, {"a": 2226}, {"a": 224}]"#,
+        r#"12"#,
+        r#"[401, 202]"#,
+        r#"2"#,
+        r#"8"#,
+        r#"12"#,
+        r#"6"#,
+        r#"[102, 115, 113]"#,
+        r#"[{"a": 102}, {"a": 1115}, {"a": 113}]"#,
+        r#"[{"a": 1115}, {"a": 113}, {"a": 102}, {"a": 1115}, {"a": 113}]"#,
+        r#"2"#,
+        r#"1"#,
+        r#"3"#,
+        r#"["ab"]"#,
+        r#"3"#,
+        r#"1"#,
+        r#"3"#,
+        r#"["ab1"]"#,
+        r#"["t", "s"]"#,
+    ];
+    assert_eq!(run_rc_strict(&src), want);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_record_filter_in_a_chain_builds_no_list() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter, range, map } from "std/iter"
+import { sum } from "std/array"
+type R = { "a": Int32 }
+val total = (xs: R[], min: Int32): Int32 => xs.filter(x => x["a"] > min).map(x => x["a"] * 2).sum()
+val rows: R[] = range(0, 10).map(i => { "a": i })
+print(toString(total(rows, 2) + total(rows, 5)))
+"#,
+    );
+    let body: Vec<&str> = ir
+        .lines()
+        .skip_while(|l| !(l.starts_with("define") && l.contains("@total(")))
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(!body.is_empty(), "total was not found:\n{ir}");
+    let builds = |l: &&str| l.contains("filter$") || l.contains("_push") || l.contains("lin_box_record");
+    assert!(!body.iter().any(builds), "the filtered list was built:\n{}", body.join("\n"));
+}
+
+/// The filter of a chain finishes before the next step wherever a callback could tell (#1138).
+#[test]
+fn test_record_filter_in_a_chain_finishes_before_the_next_step() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter, map, reduce, for } from "std/iter"
+import { push, sum, length } from "std/array"
+type R = { "a": Int32 }
+val run = (xs: R[], ys: R[]): Null =>
+  print(toString(xs.filter(x =>
+    print("keep? ${x["a"]}")
+    return x["a"] > 1
+  ).map(x =>
+    print("map ${x["a"]}")
+    return x["a"]
+  ).sum()))
+  print(toString(xs.filter(x => x["a"] > xs[0]["a"]).map(x =>
+    xs[0]["a"] = xs[0]["a"] + 100
+    return x["a"]
+  )))
+  print(toString(xs.filter(x => ys[1]["a"] > 0).map(x =>
+    ys[1]["a"] = 0
+    return x["a"]
+  )))
+  print(toString(xs.filter(x => x["a"] > 0).map(x =>
+    push(xs, { "a": 7 })
+    return x["a"]
+  )))
+  print(toString(length(xs)))
+  xs.filter(x => x["a"] > length(ys) - 4).for(x => push(ys, x))
+  print(toString(ys))
+run([{ "a": 1 }, { "a": 4 }, { "a": 2 }], [{ "a": 1 }, { "a": 4 }, { "a": 2 }])
+val same: R[] = [{ "a": 1 }, { "a": 4 }, { "a": 2 }]
+run(same, same)
+"#;
+    let want = [
+        r#"keep? 1"#,
+        r#"keep? 4"#,
+        r#"keep? 2"#,
+        r#"map 4"#,
+        r#"map 2"#,
+        r#"6"#,
+        r#"[4, 2]"#,
+        r#"[201, 4, 2]"#,
+        r#"[201, 4, 2]"#,
+        r#"6"#,
+        r#"[{"a": 1}, {"a": 0}, {"a": 2}, {"a": 201}, {"a": 4}, {"a": 2}, {"a": 7}, {"a": 7}, {"a": 7}]"#,
+        r#"keep? 1"#,
+        r#"keep? 4"#,
+        r#"keep? 2"#,
+        r#"map 4"#,
+        r#"map 2"#,
+        r#"6"#,
+        r#"[4, 2]"#,
+        r#"[201, 0, 2]"#,
+        r#"[201, 2]"#,
+        r#"5"#,
+        r#"[{"a": 201}, {"a": 0}, {"a": 2}, {"a": 7}, {"a": 7}, {"a": 201}, {"a": 2}, {"a": 7}, {"a": 7}]"#,
+    ];
+    assert_eq!(run(src), want);
+}

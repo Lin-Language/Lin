@@ -1213,6 +1213,13 @@ pub(crate) fn is_fresh_nr_box(value_ty: &Type, slot_ty: &Type) -> bool {
         && !crate::repr::is_named_nullable_union(slot_ty)
 }
 
+/// The box a tuple slot holds for the sum value `t`: the value itself, not a copy.
+pub(crate) fn box_sum_for_slot(t: Temp, builder: &mut FuncBuilder) -> Temp {
+    let dst = builder.alloc_temp(Type::TypeVar(u32::MAX));
+    builder.emit(Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::BoxSum, args: vec![t], ret_ty: Type::TypeVar(u32::MAX) });
+    dst
+}
+
 /// Coerce a value temp to a slot's declared type when their runtime representations
 /// differ (box concrete → union, or unbox union → concrete). Returns the (possibly new)
 /// temp; a no-op when representations match.
@@ -1224,7 +1231,13 @@ pub(crate) fn coerce_to_slot_type(t: Temp, value_ty: &Type, slot_ty: &Type, buil
     let null_into_nullable_ptr = matches!(value_ty, Type::Null)
         && (is_nullable_sum(slot_ty) || is_nullable_sealed_record(slot_ty))
         && !builder.is_const_def(t);
+    // The pointer is unchanged, but a temp left typed as the bare record is boxed as one by codegen
+    // while lowering, going by the slot's type, takes it for a value that is already boxed or null.
+    let record_into_nullable_ptr = !is_union_ty(value_ty)
+        && (is_nullable_sealed_record(slot_ty) || crate::repr::is_named_nullable_union(slot_ty))
+        && builder.temp_types.get(&t).is_some_and(|held| is_sealed_scalar_repr(held));
     if null_into_nullable_ptr
+        || record_into_nullable_ptr
         || type_repr_differs(value_ty, slot_ty)
         || scalar_numeric_repr_differs(value_ty, slot_ty)
         || int_width_repr_differs(value_ty, slot_ty)
@@ -1347,11 +1360,44 @@ fn retag_literal(expr: &TypedExpr, dynamic: bool) -> Option<TypedExpr> {
                         return None;
                     }
                     out.push(e.clone());
+                } else if matches!(e, TypedExpr::MakeObject { .. }) {
+                    out.push(retag_literal(e, false).unwrap_or_else(|| e.clone()));
+                } else if Type::sealed_fields(&t).is_some() {
+                    out.push(e.clone());
                 } else {
                     out.push(retag_literal(e, false)?);
                 }
             }
             Some(TypedExpr::MakeArray { elements: out, spreads: vec![], ty: any_arr, span: *span })
+        }
+        TypedExpr::MakeObject { fields, spreads, computed_fields, order, spread_shadows, ty: Type::Object { fields: tys, sealed: false, .. }, span }
+            if spreads.is_empty() && computed_fields.is_empty() =>
+        {
+            let mut tys = tys.clone();
+            let mut changed = false;
+            let mut out = Vec::with_capacity(fields.len());
+            for (k, v) in fields {
+                let t = v.ty();
+                // A record someone else holds is stored by pointer, as `val a: AnyVal = record` is.
+                let new = if Type::sealed_fields(&t).is_some() && !matches!(v, TypedExpr::MakeObject { .. }) {
+                    Some(TypedExpr::Coerce { expr: Box::new(v.clone()), from: t, to: any_val.clone(), span: v.span() })
+                } else {
+                    retag_literal(v, false)
+                };
+                changed |= new.is_some();
+                let new = new.unwrap_or_else(|| v.clone());
+                tys.insert(k.clone(), new.ty());
+                out.push((k.clone(), new));
+            }
+            changed.then(|| TypedExpr::MakeObject {
+                fields: out,
+                spreads: vec![],
+                computed_fields: vec![],
+                order: order.clone(),
+                spread_shadows: spread_shadows.clone(),
+                ty: Type::object(tys),
+                span: *span,
+            })
         }
         TypedExpr::Block { stmts, expr: tail, span, .. } => {
             let t = retag_literal(tail, dynamic)?;

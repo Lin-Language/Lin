@@ -70,6 +70,29 @@ static HEAP_DESC_MEMO: Mutex<Option<HashMap<usize, (Vec<u8>, usize)>>> = Mutex::
 /// it recoverable from any sealed struct pointer without a side table.
 pub const SEALED_HEADER: usize = 24;
 
+/// The allocation of a record whose size word is `size`.
+#[inline]
+pub(crate) unsafe fn record_layout(size: usize) -> Layout {
+    let size = size & !(HEADER_FLAGS as usize);
+    Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8)
+}
+
+/// Set in the header's size word of a copy that must not be written.
+pub const READ_ONLY_BIT: u32 = 1 << 31;
+/// Set in the header's size word of parsed data whose reads as a union value are read-only copies.
+pub const UNION_COPIES_BIT: u32 = 1 << 30;
+pub const HEADER_FLAGS: u32 = READ_ONLY_BIT | UNION_COPIES_BIT;
+
+#[inline]
+pub(crate) unsafe fn header_flags(ptr: *const u8) -> u32 {
+    *((ptr as *const u32).add(1)) & HEADER_FLAGS
+}
+
+#[inline]
+pub(crate) unsafe fn header_size(ptr: *const u8) -> usize {
+    (*((ptr as *const u32).add(1)) & !HEADER_FLAGS) as usize
+}
+
 // Field-descriptor kind codes. MUST stay in lockstep with `Codegen::sealed_field_kind`.
 /// A scalar field — NEVER appears in a descriptor (scalars need no per-field RC). Reserved.
 pub const KIND_SCALAR: u32 = 0;
@@ -240,7 +263,7 @@ pub extern "C" fn lin_sealed_alloc(size: usize, heap_desc: *const u8, named_desc
 #[no_mangle]
 pub extern "C" fn lin_obj_alloc(size: usize) -> *mut u8 {
     unsafe {
-        let layout = Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8);
+        let layout = record_layout(size);
         let ptr = alloc(layout);
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
@@ -317,7 +340,7 @@ unsafe fn drop_rec(ptr: *mut u8, size: usize, depth: u32) {
             });
         }
     });
-    let layout = Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8);
+    let layout = record_layout(size);
     dealloc(ptr, layout);
 }
 
@@ -327,7 +350,7 @@ unsafe fn drop_rec(ptr: *mut u8, size: usize, depth: u32) {
 unsafe fn release_deep(ptr: *mut u8, size: usize) {
     let mut pending = crate::sumnode::DropStack::new();
     release_heap_fields(ptr, |c| pending.push(c));
-    let layout = Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8);
+    let layout = record_layout(size);
     dealloc(ptr, layout);
     crate::sumnode::drain_pending(&mut pending);
 }
@@ -441,7 +464,7 @@ pub unsafe extern "C" fn lin_sealed_release_depth(ptr: *mut u8, depth: u32) {
     }
     let rc = ptr as *mut u32;
     crate::string::rc_release_zero_safe_then!(rc, {
-        let size = *((ptr as *const u32).add(1)) as usize;
+        let size = header_size(ptr);
         if depth <= crate::sumnode::MAX_DROP_DEPTH {
             drop_rec(ptr, size, depth);
         } else {
@@ -465,7 +488,7 @@ pub unsafe extern "C" fn lin_sealed_drop_at_zero_depth(ptr: *mut u8, size: usize
 /// (generated per-type drop functions; the all-scalar at-zero path).
 #[no_mangle]
 pub unsafe extern "C" fn lin_sealed_free(ptr: *mut u8, size: usize) {
-    let layout = Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8);
+    let layout = record_layout(size);
     dealloc(ptr, layout);
 }
 
@@ -473,7 +496,7 @@ pub unsafe extern "C" fn lin_sealed_free(ptr: *mut u8, size: usize) {
 /// functions once they reach `MAX_DROP_DEPTH`, so a deep chain drops in bounded native stack.
 #[no_mangle]
 pub unsafe extern "C" fn lin_sealed_release_deep(ptr: *mut u8) {
-    let size = *((ptr as *const u32).add(1)) as usize;
+    let size = header_size(ptr);
     release_deep(ptr, size);
 }
 
@@ -494,7 +517,7 @@ pub unsafe extern "C" fn lin_sealed_release_self(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }
-    let size = *((ptr as *const u32).add(1)) as usize;
+    let size = header_size(ptr);
     lin_sealed_release(ptr, size);
 }
 
@@ -1037,10 +1060,13 @@ pub unsafe fn record_from_fields(
     let size = struct_size_from_named_desc(named_desc);
     let sptr = lin_sealed_alloc(size, heap_desc, named_desc);
     // The pack takes its own reference to every heap payload it stores.
+    let position = std::cell::Cell::new(0);
     pack_named_payload_impl(sptr.add(SEALED_HEADER), named_desc, |name| {
+        let i = position.replace(position.get() + 1);
         fields
-            .iter()
-            .find(|(k, _)| *k == name)
+            .get(i)
+            .filter(|(k, _)| *k == name)
+            .or_else(|| fields.iter().find(|(k, _)| *k == name))
             .map_or(std::ptr::null(), |(_, tv)| tv as *const crate::tagged::TaggedVal)
     });
     for (_, tv) in fields {
@@ -1109,20 +1135,28 @@ unsafe fn check_runtime_fields(fields: &[(&str, crate::tagged::TaggedVal)], name
     }
     let field_count = u32::from_le_bytes([*named_desc, *named_desc.add(1), *named_desc.add(2), *named_desc.add(3)]) as usize;
     let mut cur = 8usize;
-    for _ in 0..field_count {
+    for i in 0..field_count {
         let (_, nkind, _, name, next) = read_named_field(named_desc, cur);
         cur = next;
-        let mut hits = fields.iter().filter(|(k, _)| *k == name);
-        let Some((_, tv)) = hits.next() else {
-            crate::fault::runtime_fault(&format!(
-                "Runtime error: internal — the runtime did not supply field `{name}` of the record its stdlib declaration returns"
-            ));
+        // Builders list the fields in declaration order; anything else is searched for.
+        // With the counts equal, a name supplied twice leaves another one missing below.
+        let tv = match fields.get(i) {
+            Some((k, tv)) if fields.len() == field_count && *k == name => tv,
+            _ => {
+                let mut hits = fields.iter().filter(|(k, _)| *k == name);
+                let Some((_, tv)) = hits.next() else {
+                    crate::fault::runtime_fault(&format!(
+                        "Runtime error: internal — the runtime did not supply field `{name}` of the record its stdlib declaration returns"
+                    ));
+                };
+                if hits.next().is_some() {
+                    crate::fault::runtime_fault(&format!(
+                        "Runtime error: internal — the runtime supplied field `{name}` twice for a runtime-built record"
+                    ));
+                }
+                tv
+            }
         };
-        if hits.next().is_some() {
-            crate::fault::runtime_fault(&format!(
-                "Runtime error: internal — the runtime supplied field `{name}` twice for a runtime-built record"
-            ));
-        }
         let tag = tv.tag;
         let numeric = matches!(tag, TAG_INT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT64 | TAG_FLOAT32);
         let ok = match NKind::from_u32(nkind) {
@@ -1165,13 +1199,13 @@ unsafe fn check_runtime_fields(fields: &[(&str, crate::tagged::TaggedVal)], name
 /// An `R[]` FFI result (PERFORMANCE.md § Runtime-built records): a pointer-backed (0xFD) sealed array of `records`, each built as
 /// by `record_from_fields`. Returns the raw array at rc 1.
 pub unsafe fn record_array_from_fields<'a>(
-    records: impl Iterator<Item = Vec<(&'a str, crate::tagged::TaggedVal)>>,
+    records: impl Iterator<Item = impl AsRef<[(&'a str, crate::tagged::TaggedVal)]>>,
     named_desc: *const u8,
     heap_desc: *const u8,
 ) -> *mut crate::array::LinArray {
     let arr = crate::array::lin_sealed_ptr_array_alloc_with(4, named_desc, heap_desc);
     for fields in records {
-        let sptr = record_from_fields(&fields, named_desc, heap_desc);
+        let sptr = record_from_fields(fields.as_ref(), named_desc, heap_desc);
         // The push retains the struct; drop the local +1 so the array holds the only reference.
         crate::array::lin_sealed_ptr_array_push(arr, sptr);
         lin_sealed_release_self(sptr);
@@ -1946,6 +1980,9 @@ pub(crate) unsafe fn seal_stored_into_global_record(rec: *const u8, val: *const 
 /// [`lin_record_set_field`] over an explicit NamedDesc (see [`record_get_field_found_desc`]).
 pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_bytes: &[u8], val: *const u8) {
     immut_check_desc(named_desc);
+    if *((sealed as *const u32).add(1)) & READ_ONLY_BIT != 0 {
+        crate::view::fault_read_only_record();
+    }
     if *(sealed as *const u32) == crate::string::IMMORTAL_RC {
         crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
     }
@@ -1963,7 +2000,7 @@ pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_
         // A sum-typed field is projected by a per-type generated function the runtime cannot reach.
         let mut m = String::from("Runtime error: the sum-typed record field `");
         m.push_str(&String::from_utf8_lossy(key_bytes));
-        m.push_str("` cannot be written through a runtime key; assign it with a literal key");
+        m.push_str("` cannot be written through a runtime key or an `AnyVal` value; assign it through the record's own type");
         crate::fault::runtime_fault(&m);
     }
     let null = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
@@ -2827,4 +2864,14 @@ pub unsafe extern "C" fn lin_immut_check_record(sealed: *const u8) {
         return;
     }
     immut_check_desc(*((sealed.add(16)) as *const *const u8));
+}
+
+#[cfg(test)]
+mod read_only_tests {
+    #[test]
+    fn a_marked_size_word_frees_the_allocated_size() {
+        let size = super::SEALED_HEADER + 8;
+        let marked = size | super::READ_ONLY_BIT as usize;
+        assert_eq!(unsafe { super::record_layout(marked) }.size(), size);
+    }
 }

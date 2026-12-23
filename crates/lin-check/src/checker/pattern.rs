@@ -1,3 +1,4 @@
+use crate::env::TypeEnv;
 use indexmap::IndexMap;
 use lin_common::{Diagnostic, Span};
 use lin_parse::ast::{MatchPattern, Pattern};
@@ -356,8 +357,18 @@ impl Checker {
         let declared_scrutinee = crate::compat::declared_object_type(scrutinee_ty);
         let scrutinee_ty = &declared_scrutinee;
         match pattern {
-            Pattern::TypeName(name, span) => {
-                let ty = self.resolve_is_type_name(name, *span, scrutinee_ty).map_err(|e| Diagnostic::error(*span, e))?;
+            Pattern::TypeName(..) | Pattern::Type(..) => {
+                let (ty, name, span) = match pattern {
+                    Pattern::TypeName(name, span) => {
+                        let ty = self.resolve_is_type_name(name, *span, scrutinee_ty).map_err(|e| Diagnostic::error(*span, e))?;
+                        (ty, name.clone(), span)
+                    }
+                    Pattern::Type(written, span) => {
+                        let ty = resolve_type(written, &self.env).map_err(|e| Diagnostic::error(*span, e))?;
+                        (ty, lin_parse::formatter::fmt_type(written), span)
+                    }
+                    _ => unreachable!("the arm matches type patterns only"),
+                };
                 // `is Error` / `match | is Error` (ADR-030): `Error` is a structural object
                 // alias `{ "type": "error", "message": String }`. A bare tag check would match
                 // ANY object (e.g. a successfully-decoded `Person`), so `is Error` could not
@@ -370,7 +381,7 @@ impl Checker {
                     return Ok(self.error_discriminant_pattern(*span));
                 }
                 if !self.in_has_pattern {
-                    self.require_provable_test(scrutinee_ty, &ty, name, *span)?;
+                    self.require_provable_test(scrutinee_ty, &ty, &name, *span)?;
                 }
                 // `is <Opaque>` (ADR-040): only the handle kinds the runtime can tell apart (`Worker`,
                 // `ThreadPool`) and the boxed numeric/archive kinds have a runtime test. Any other
@@ -382,57 +393,17 @@ impl Checker {
                         format!("`is {}` is not supported: a `{}` value has no runtime tag to test", bad, bad),
                     ));
                 }
-                // `is <Name>` resolving to a non-empty object type (ADR-029): validate field
-                // TYPES recursively at runtime, not just the field presence the earlier rule
-                // (now folded into ADR-029) checked. A bare
-                // presence check let `{ "name": 1, "age": "x" }` match `Person`, then the arm
-                // narrowed the binding and a subsequent `x["age"] + 1` operated on the wrong
-                // runtime type — unsound. Reuse the `fromJson` structural walker by carrying the
-                // target object type + the resolved bodies of every reachable Named type (so IR
-                // lowering can build the recursive schema descriptor without a type env). An
-                // empty object type `{}` keeps the cheap bare tag check (nothing to validate).
-                let needs_deep = match &ty {
-                    Type::Object { ref fields, .. } => !fields.is_empty(),
-                    // `is <MapAlias>` over `{ String: T }` (#148): validate every value against
-                    // `T` like `is <Record>` validates its fields. An `AnyVal` value type has
-                    // nothing to check, so it keeps the cheap structural test (O(1)).
-                    Type::Map { ref key, ref value, .. } => {
-                        // An integer-keyed map ALWAYS needs the deep check (#257): the key kind
-                        // / allowed key set must be validated even when the values are AnyVal.
-                        key.is_integer() || !matches!(**value, Type::TypeVar(_))
-                    }
-                    // `is <UnionAlias>` where the alias resolves to a union whose members include
-                    // at least one non-empty record: a bare tag check matches ANY record for ANY
-                    // record member, so `square is (Circle | Int32)` returns true. Route through
-                    // `MatchesSchema` (the structural deep-check) whenever any union member is a
-                    // non-empty object — `DescEncoder` encodes `KIND_UNION` correctly for the
-                    // runtime validator, so the existing path handles scalar members too.
-                    Type::Union(ref members) => members.iter().any(|m| {
-                        matches!(m, Type::Object { fields, .. } if !fields.is_empty())
-                            || matches!(m, Type::Map { key, value, .. }
-                                if key.is_integer() || !matches!(**value, Type::TypeVar(_)))
-                            || is_checkable_list(m)
-                    }),
-                    Type::Array(_) | Type::FixedArray(_) => is_checkable_list(&ty),
-                    _ => false,
-                };
-                if needs_deep {
-                    let mut named_defs: Vec<(String, Type)> = Vec::new();
-                    let mut seen: std::collections::HashSet<String> =
-                        std::collections::HashSet::new();
-                    self.collect_named_defs(&ty, &mut seen, &mut named_defs);
-                    // Also collect the named-type bodies reachable from the
-                    // SCRUTINEE type (e.g. the `Ast = Num | BinOp` alias and its
-                    // variants). IR lowering uses these to recognise a closed
-                    // concrete union scrutinee and take the cheap discriminator
-                    // fast path instead of the recursive `MatchesSchema`. These
-                    // extra entries are a pure lookup table — they never change
-                    // the schema descriptor (built from `target` only), so adding
-                    // them is behaviour-preserving for the fallback path.
-                    self.collect_named_defs(scrutinee_ty, &mut seen, &mut named_defs);
-                    return Ok(TypedPattern::TypeCheckDeep(ty, named_defs, *span));
+                let mut pattern = TypedPattern::type_test(ty, *span, &self.env);
+                if let TypedPattern::TypeCheckDeep(_, named_defs, _) = &mut pattern {
+                    // Also the named-type bodies reachable from the SCRUTINEE type (e.g. the
+                    // `Ast = Num | BinOp` alias and its variants): IR lowering uses them to recognise a
+                    // closed union scrutinee and take the discriminator fast path instead of the
+                    // recursive `MatchesSchema`. They never change the descriptor, built from the
+                    // target only.
+                    let mut seen: std::collections::HashSet<String> = named_defs.iter().map(|(n, _)| n.clone()).collect();
+                    crate::checker::call::collect_named_defs(&self.env, scrutinee_ty, &mut seen, named_defs);
                 }
-                Ok(TypedPattern::TypeCheck(ty, *span))
+                Ok(pattern)
             }
             Pattern::Literal(expr) => {
                 let tail = std::mem::replace(&mut self.in_tail_position, false);
@@ -638,7 +609,7 @@ impl Checker {
         for e in elements {
             let span = match e {
                 Pattern::Literal(x) => Some(x.span()),
-                Pattern::TypeName(_, sp) => Some(*sp),
+                Pattern::TypeName(_, sp) | Pattern::Type(_, sp) => Some(*sp),
                 _ => None,
             };
             if let Some(span) = span {
@@ -1019,6 +990,49 @@ impl Checker {
                 key, field_ty, required
             ),
         ));
+    }
+}
+
+impl TypedPattern {
+    /// The test `is T` makes for the type `T`: the tag alone, or a walk of the value against `T`.
+    ///
+    /// `is <Name>` resolving to a non-empty object type (ADR-029) validates field types recursively
+    /// (`{ "name": 1, "age": "x" }` is not a `Person`), as `is <MapAlias>` validates every value (#148)
+    /// unless the value type is `AnyVal`; an integer-keyed map always validates its keys (#257). A union
+    /// with a record, map or checkable list member walks too: a bare tag check matches any record.
+    /// An empty object type keeps the tag check.
+    pub fn type_test(ty: Type, span: Span, env: &TypeEnv) -> TypedPattern {
+        let needs_deep = match &ty {
+            Type::Object { ref fields, .. } => !fields.is_empty(),
+            // `is <MapAlias>` over `{ String: T }` (#148): validate every value against
+            // `T` like `is <Record>` validates its fields. An `AnyVal` value type has
+            // nothing to check, so it keeps the cheap structural test (O(1)).
+            Type::Map { ref key, ref value, .. } => {
+                // An integer-keyed map ALWAYS needs the deep check (#257): the key kind
+                // / allowed key set must be validated even when the values are AnyVal.
+                key.is_integer() || !matches!(**value, Type::TypeVar(_))
+            }
+            // `is <UnionAlias>` where the alias resolves to a union whose members include
+            // at least one non-empty record: a bare tag check matches ANY record for ANY
+            // record member, so `square is (Circle | Int32)` returns true. Route through
+            // `MatchesSchema` (the structural deep-check) whenever any union member is a
+            // non-empty object — `DescEncoder` encodes `KIND_UNION` correctly for the
+            // runtime validator, so the existing path handles scalar members too.
+            Type::Union(ref members) => members.iter().any(|m| {
+                matches!(m, Type::Object { fields, .. } if !fields.is_empty())
+                    || matches!(m, Type::Map { key, value, .. }
+                        if key.is_integer() || !matches!(**value, Type::TypeVar(_)))
+                    || is_checkable_list(m)
+            }),
+            Type::Array(_) | Type::FixedArray(_) => is_checkable_list(&ty),
+            _ => false,
+        };
+        if !needs_deep {
+            return TypedPattern::TypeCheck(ty, span);
+        }
+        let mut named_defs = Vec::new();
+        crate::checker::call::collect_named_defs(env, &ty, &mut std::collections::HashSet::new(), &mut named_defs);
+        TypedPattern::TypeCheckDeep(ty, named_defs, span)
     }
 }
 

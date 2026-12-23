@@ -4857,3 +4857,287 @@ fn test_anyval_is_refused_for_a_record_on_a_branch_as_on_its_own() {
         assert!(refused, "{ty}: {body}: {msg}");
     }
 }
+
+const UNION_RESULT_PRELUDE: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { count, take, reduce, range } from "std/iter"
+
+type T = { "k": "leaf", "v": Int32 } | { "k": "node", "n": Int32 }
+val seed: T = { "k": "leaf", "v": 7 }
+val xs: T[] = [seed, seed]
+val one: Int32 = 1
+val keep = <U>(u: U, f: (U) => U): U => f(u)
+val orText = <U>(u: U, bad: Boolean): U | String => u
+val orInt = <U>(u: U, bad: Boolean): U | Int32 => u
+val orSkip = <U>(u: U, bad: Boolean): U | { "type": "skip" } => u
+val orNothing = <U>(u: U, bad: Boolean): U | Null | Error => u
+val mapped = <U>(u: U, f: (U) => U): U | String => f(u)
+val made = <U>(f: () => U): U | Error => f()
+"#;
+
+/// Each `(expected type, call)` in the positions that hand a call its expected type: an annotated
+/// `val`, a declared return type, a `return`, and an argument.
+fn assert_in_every_expected_position(cases: &[(&str, &str)], printed: &str) {
+    for (ty, call) in cases {
+        for body in [
+            format!("val r: {ty} = {call}\nprint(toString(r))"),
+            format!("val f = (): {ty} => {call}\nprint(toString(f()))"),
+            format!("val f = (): {ty} =>\n  val q = 1\n  return {call}\nprint(toString(f()))"),
+            format!("val use = (r: {ty}) => print(toString(r))\nuse({call})"),
+        ] {
+            let src = format!("{UNION_RESULT_PRELUDE}\n{body}");
+            assert_eq!(run(&src), [printed], "{body}");
+        }
+    }
+}
+
+const SEED_PRINTED: &str = "{\"k\": \"leaf\", \"v\": 7}";
+
+#[test]
+fn test_an_annotated_callback_fixes_the_type_parameter_over_the_expected_union() {
+    assert_in_every_expected_position(
+        &[
+            ("T | Error", "count(0).take(3).reduce(seed, (acc: T, s): T => acc)"),
+            ("T | Null | Error", "count(0).take(3).reduce(seed, (acc: T, s): T => acc)"),
+            ("T | Error", "xs.reduce(seed, (acc: T, s): T => acc)"),
+            ("T | Null", "xs.reduce(seed, (acc: T, s): T => acc)"),
+            ("T | Int32", "xs.reduce(seed, (acc: T, s): T => acc)"),
+            ("T | { \"type\": \"skip\" }", "xs.reduce(seed, (acc: T, s): T => acc)"),
+            ("T | Error", "range(0, 3).reduce(seed, (acc: T, s): T => acc)"),
+            ("T | Null", "keep(seed, (a: T): T => a)"),
+            ("T | Error", "seed.keep((a: T): T => a)"),
+            ("T | String", "keep(keep(seed, (a: T): T => a), (a: T): T => a)"),
+        ],
+        SEED_PRINTED,
+    );
+}
+
+#[test]
+fn test_an_argument_fixes_the_type_parameter_where_the_callback_cannot_take_the_expected_union() {
+    assert_in_every_expected_position(
+        &[("T | Null", "xs.reduce(seed, (a, s): T => a)")],
+        SEED_PRINTED,
+    );
+    assert_in_every_expected_position(&[("Int32 | Null", "xs.reduce(one, (a, s) => a + 1)")], "3");
+    let nested = "zs.reduce(one, (a, s) =>\n  val q: Int32 | Null = zs.reduce(one, (b, t) => b + 1)\n  return a + 1\n)";
+    let src = format!("{UNION_RESULT_PRELUDE}\nval zs: Int32[] = [1]\nval r: Int32 | Null = {nested}\nprint(toString(r))");
+    assert_eq!(run(&src), ["2"]);
+}
+
+#[test]
+fn test_members_a_union_result_already_covers_are_not_given_to_its_type_parameter() {
+    assert_in_every_expected_position(
+        &[
+            ("T | String", "orText(seed, false)"),
+            ("T | Int32", "orInt(seed, false)"),
+            ("T | { \"type\": \"skip\" }", "orSkip(seed, false)"),
+            ("T | Null | Error", "orNothing(seed, false)"),
+            ("T | String", "mapped(seed, (a: T): T => a)"),
+            ("T | String | Null", "mapped(seed, (a: T): T => a)"),
+            ("T | Error", "made(() => { \"k\": \"leaf\", \"v\": 7 })"),
+        ],
+        SEED_PRINTED,
+    );
+    assert_in_every_expected_position(&[("{ String: Int64 } | Error", "made(() => {})")], "{}");
+    assert_in_every_expected_position(&[("Int64[] | Error", "made(() => [])")], "[]");
+    // The argument's type overlaps the fixed member.
+    assert_in_every_expected_position(
+        &[("String", "orText(\"a\", false)"), ("String | Null", "mapped(\"a\", (s: String): String => s)")],
+        "a",
+    );
+}
+
+#[test]
+fn test_a_result_the_expected_union_does_not_cover_is_still_refused() {
+    let src = format!("{UNION_RESULT_PRELUDE}\nval f = (): T | Null => count(0).take(3).reduce(seed, (acc: T, s): T => acc)");
+    let msg = run_expect_err(&src);
+    assert!(msg.contains("Expected type") && msg.contains("Null"), "{msg}");
+}
+
+/// A reducer whose accumulator cannot be the whole expected union, under each literal seed.
+#[test]
+fn test_a_literal_seed_fixes_the_type_parameter_over_the_expected_union() {
+    let cases = [
+        ("Int32[]", "[1, 2]", "Int32 | String", "xs.reduce(0, (acc, x) => acc + x)", "3"),
+        ("Int32[]", "[1, 2]", "Int64 | String", "xs.reduce(-1, (acc, x) => acc + x)", "2"),
+        ("Int64[]", "[3000000000, 1]", "Int64 | String", "xs.reduce(0, (acc, x) => acc + x)", "3000000001"),
+        ("Float64[]", "[1.5, 2.0]", "Float64 | Null", "xs.reduce(0.0, (acc, x) => acc + x)", "3.5"),
+        ("Float64[]", "[1.5, 2.0]", "Float64 | String", "xs.reduce(0, (acc, x) => acc + x)", "3.5"),
+        ("Int32[]", "[1, 2]", "Int64 | Float64", "xs.reduce(0, (acc, x) => acc + x)", "3"),
+        ("Int32[]", "[1, 2]", "Int32[] | String", "xs.reduce([], (acc, x) => [...acc, x])", "[1, 2]"),
+        ("Int64[]", "[1, 2]", "Int64[] | Null", "xs.reduce([], (acc, x) => [...acc, x])", "[1, 2]"),
+        ("Int32[]", "[1, 2]", "Int64[] | String", "xs.reduce([0], (acc, x) => [...acc, x])", "[0, 1, 2]"),
+        ("String[]", "[\"a\"]", "{ String: Int32 } | String", "xs.reduce({}, (acc, x) => { ...acc, [x]: 1 })", "{\"a\": 1}"),
+        ("String[]", "[\"a\", \"b\"]", "String | Null", "xs.reduce(\"\", (acc, x) => acc.trim().padEnd(2, x))", "aa"),
+        ("Int32[]", "[1, 2]", "Boolean | String", "xs.reduce(true, (acc, x) => !acc)", "true"),
+    ];
+    for (input, value, ty, call, printed) in cases {
+        for body in [
+            format!("val f = (xs: {input}): {ty} => {call}\nprint(toString(f({value})))"),
+            format!("val xs: {input} = {value}\nval r: {ty} = {call}\nprint(toString(r))"),
+        ] {
+            let src = format!(
+                "import {{ print }} from \"std/io\"\nimport {{ toString, trim, padEnd }} from \"std/string\"\nimport {{ reduce }} from \"std/iter\"\n{body}"
+            );
+            assert_eq!(run(&src), [printed], "{body}");
+        }
+    }
+}
+
+const WIDENING_PRELUDE: &str = r#"
+import { print } from "std/io"
+import { reduce } from "std/iter"
+type R = { "n": Int64, "f": Float64, "u": UInt32 }
+val big: Int64[] = [3000000000, 3000000000]
+val fs: Float32[] = [1.5, 2.0]
+val us: UInt32[] = [3000000000, 3]
+val rs: R[] = [{ "n": 3000000000, "f": 0.5, "u": 4000000000 }, { "n": 3000000000, "f": 0.25, "u": 1 }]
+val rows: Int64[][] = [[3000000000, 1], [3000000000]]
+val fold = <A>(seed: A, f: (A, Int64) => A): A => f(f(seed, 3000000000), 3000000000)
+val scan = <A, T>(seed: A, xs: T[], f: (A, T) => A): A[] => xs.reduce([seed], (acc, x) => [...acc, f(acc[0], x)])
+val apply = <A>(f: (A) => A, seed: A): A => f(seed)
+"#;
+
+/// A literal seed is only `Int32` by default: it takes the type the callback returns.
+#[test]
+fn test_a_literal_seed_takes_the_wider_type_its_callback_returns() {
+    let cases = [
+        ("big.reduce(0, (acc, x) => acc + x)", "6000000000"),
+        ("reduce(big, 0, (acc, x) => x + acc)", "6000000000"),
+        ("big.reduce(1, (acc, x) => acc * x)", "9000000000000000000"),
+        ("big.reduce(-1, (acc, x) => acc + x)", "5999999999"),
+        ("big.reduce(0, (acc, x: Int64): Int64 => acc + x)", "6000000000"),
+        ("big.reduce(0, (acc, x) => if x > acc then x else acc)", "3000000000"),
+        ("big.reduce(0, (acc, x) => acc + 2000000000 + 2000000000 + x)", "14000000000"),
+        ("fs.reduce(0, (acc, x) => acc + x)", "3.5"),
+        ("us.reduce(0, (acc, x) => acc + x)", "3000000003"),
+        ("rs.reduce(0, (acc, r) => acc + r[\"n\"])", "6000000000"),
+        ("rs.reduce(0, (acc, r) => acc + r[\"f\"])", "0.75"),
+        ("rs.reduce(0, (acc, r) => acc + r[\"u\"])", "4000000001"),
+        ("rows.reduce(0, (acc, r) => acc + r.reduce(0, (b, y) => b + y))", "6000000001"),
+        ("fold(0, (a, x) => a + x)", "6000000000"),
+        ("scan(0, big, (a, x) => a + x)", "[0, 3000000000, 3000000000]"),
+        ("apply((a) => a + big[0], 0)", "3000000000"),
+        ("big.reduce({ \"s\": 0 }, (acc, x) => { \"s\": acc[\"s\"] + x })", "{\"s\": 6000000000}"),
+    ];
+    for (call, printed) in cases {
+        let src = format!("{WIDENING_PRELUDE}\nval r = {call}\nprint(\"${{r}}\")");
+        assert_eq!(run(&src), [printed], "{call}");
+    }
+}
+
+/// Each level types its callback again only once, so a deep nest of folds that all widen checks.
+#[test]
+fn test_nested_widening_folds_are_typed_in_linear_time() {
+    let mut fold = "1".to_string();
+    for level in (0..24).rev() {
+        fold = format!("big.reduce(0, (a{level}, x{level}) => x{level} + {fold})");
+    }
+    let src = format!("{WIDENING_PRELUDE}\nval r = {fold}\nprint(\"checked\")");
+    assert!(lin_check_ok_source(&src));
+}
+
+#[test]
+fn test_a_seed_of_a_fixed_type_keeps_it() {
+    for body in [
+        "val zero: Int32 = 0\nval r = big.reduce(zero, (acc, x) => acc + x)",
+        "val r = big.reduce(0, (acc: Int32, x) => acc + x)",
+        "val r: Int32 = big.reduce(0, (acc, x) => acc + x)",
+    ] {
+        let msg = run_expect_err(&format!("{WIDENING_PRELUDE}\n{body}"));
+        assert!(msg.contains("expected (Int64, Int64, Int32) => Int64"), "{body}: {msg}");
+    }
+}
+
+/// Neither typing of the callback fits, so the report is the mistake in it, not the seed.
+#[test]
+fn test_a_callback_mistake_under_an_expected_union_is_reported_in_the_callback() {
+    let cases = [
+        ("{ String: Int32 } | String", "xs.reduce({}, (acc, x) => { ...acc, [x]: \"bad\" })", "Expected type Int32, got String"),
+        ("{ String: Int32 } | String", "xs.reduce({}, (acc, x) => 5)", "Expected type { String: Int32 }, got Int32"),
+        ("Int32 | String", "xs.reduce(0, (acc, x) => true)", "Expected type Int32, got Boolean"),
+        ("Int32 | String", "xs.reduce(0, (acc, x) => acc + x.length() + nope)", "Undefined variable 'nope'"),
+    ];
+    for (ty, call, message) in cases {
+        let src = format!(
+            "import {{ reduce }} from \"std/iter\"\nimport {{ length }} from \"std/string\"\nval f = (xs: String[]): {ty} => {call}"
+        );
+        let msg = run_expect_err(&src);
+        assert!(msg.contains(message), "{call}: {msg}");
+        assert!(!msg.contains("empty map/object") && !msg.contains("Argument 2"), "{call}: {msg}");
+    }
+}
+
+const WRITTEN_TYPE_PATTERNS_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Ints = Int32[]
+val kind = (v: AnyVal): String =>
+  match v
+    is Int32[][] => "nested"
+    is Int32[] => "ints"
+    is String[] when v is String[] && true => "strings"
+    is (Int32 | String)[] => "mixed"
+    is { String: Int32 }[] => "maps"
+    is { String: Int32[] } => "map of lists"
+    else => "other"
+val values: AnyVal[] = [[1, 2], [[1]], ["a"], [1, "a"], [{ "x": 1 }], { "a": [1] }, true]
+print(toString([kind(values[0]), kind(values[1]), kind(values[2]), kind(values[3])]))
+print(toString([kind(values[4]), kind(values[5]), kind(values[6])]))
+val inner = (v: AnyVal): String =>
+  match v
+    is [Int32[], String] => "pair"
+    is { "c": Int32[], "d": { String: Int32 } } => "record"
+    else => "other"
+val pair: AnyVal = [[1], "s"]
+val record: AnyVal = { "c": [1], "d": { "x": 1 } }
+print(toString([inner(pair), inner(record), inner(true)]))
+val same = (v: AnyVal): Boolean => (v is Int32[]) == (v is Ints)
+print(toString([same(values[0]), same(values[2]), values[0] is Int32[] || values[6] is { String: String }]))
+val nextLine = (v: AnyVal): Int32[] =>
+  val t = v is Ints
+  return if t then [] else
+    val u = v is Ints
+    []
+print(toString(nextLine(true)))
+"#;
+
+/// `is` takes `T[]` and `{ String: T }` written out, meaning what the named type means.
+#[test]
+fn test_is_takes_a_list_or_map_type_written_out() {
+    assert_eq!(
+        run_rc_strict(WRITTEN_TYPE_PATTERNS_SRC),
+        [
+            "[\"ints\", \"nested\", \"strings\", \"mixed\"]",
+            "[\"maps\", \"map of lists\", \"other\"]",
+            "[\"pair\", \"record\", \"other\"]",
+            "[true, true, true]",
+            "[]",
+        ]
+    );
+}
+
+/// The `match v is T` a message recommends compiles when pasted.
+#[test]
+fn test_recommended_is_forms_compile() {
+    for ty in ["Int32[]", "(Int32 | Null)[]", "{ \"a\": Int32 }[]", "[Int32, String]", "(\"a\" | \"b\")[]"] {
+        let failing = format!("val use = (x: {ty}) => x\nval v: AnyVal = \"s\"\nuse(v)\n");
+        let stderr = run_expecting_fault(&failing);
+        assert_advice_compiles(&stderr, "");
+    }
+    // The checker's own advice, for an `AnyVal` given where a list of records is wanted.
+    let decls = "type P = { \"n\": Int32 }\n";
+    let stderr = run_expect_err(&format!("{decls}val use = (x: P[]) => x\nval v: AnyVal = 1\nuse(v)\n"));
+    assert_advice_compiles(&stderr, decls);
+}
+
+fn assert_advice_compiles(stderr: &str, decls: &str) {
+    let advice = stderr.split('`').find(|part| part.starts_with("match v is "));
+    let advice = advice.unwrap_or_else(|| panic!("no advice: {stderr}")).trim_end_matches(" => ...");
+    // The advice is the head of a `match`; give it the arm the `...` of a message stands for.
+    let (subject, test) = advice.split_once(" is ").unwrap_or_else(|| panic!("unexpected advice: {advice}"));
+    let pasted = format!(
+        "{decls}import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nval f = (v: AnyVal): Boolean =>\n  {subject}\n    is {test} => true\n    else => false\nprint(toString(f(1)))\n"
+    );
+    assert_eq!(run(&pasted), ["false"], "`{advice}` does not compile");
+}

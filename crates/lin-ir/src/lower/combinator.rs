@@ -1525,6 +1525,7 @@ pub(crate) fn combinator_base_name(sym: &str) -> Option<&'static str> {
         "every" => Some("every"),
         "find" => Some("find"),
         "zip" => Some("zip"),
+        "zipWith" => Some("zipWith"),
         "append" => Some("append"),
         "concat" => Some("concat"),
         "sliding" => Some("sliding"),
@@ -1533,13 +1534,14 @@ pub(crate) fn combinator_base_name(sym: &str) -> Option<&'static str> {
         "drop" => Some("drop"),
         "slice" => Some("slice"),
         "reverse" => Some("reverse"),
+        "indexOf" => Some("indexOf"),
         _ => None,
     }
 }
 
 /// The module whose export a specialisation must come from to be tagged as [`combinator_base_name`].
 pub(crate) fn combinator_origin(base: &str) -> &'static str {
-    if matches!(base, "zip" | "append" | "chunk" | "slice" | "reverse") { "std/array" } else { "std/iter" }
+    if matches!(base, "zip" | "append" | "chunk" | "slice" | "reverse" | "indexOf") { "std/array" } else { "std/iter" }
 }
 
 /// Resolve `expr` to a combinator NAME ("map"/"filter"/"reduce"/"for"/"range"/"flatMap"/...) when it
@@ -1565,8 +1567,6 @@ pub(crate) fn combinator_callee_name(expr: &TypedExpr, builder: &FuncBuilder, ct
     };
     Some(match trailing {
         "map" => "map",
-        // A record filter tests its source's storage, which a fused stage would skip.
-        "filter" if args.first().is_some_and(|a| crate::monomorphize::mentions_sealed(&a.ty())) => return None,
         "filter" => "filter",
         "reduce" => "reduce",
         "for" => "for",
@@ -4797,7 +4797,8 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         return out;
     }
 
-    // Records: the merge orders a list of positions, so it moves no record and counts no reference. The
+    // Records and strings: the merge orders a list of positions, so it moves no element and counts no
+    // reference. The
     // positions index a snapshot taken before the first call, which the comparator cannot reach.
     let snapshot = copy_records(arr, &arr_ty, n, &elem_ty, result_type, builder, None);
     let index_ty = Type::Array(Box::new(Type::Int32));
@@ -5290,17 +5291,7 @@ pub(crate) fn lower_entries_inline(
         // Direct call to fn(pair_box): same pair_box ownership as the inline path.
         let _ = call_body_direct(
             target, &[(pair_box, json.clone())], &native_params, &fn_ret_ty, builder);
-        if !builder.is_current_block_terminated() {
-            builder.terminate(Terminator::Jump(latch));
-        }
-        builder.switch_to(latch);
-        let one = builder.const_temp(Const::Int(1, Type::Int64));
-        builder.emit(Instruction::Binary {
-            dst: i_next, op: BinOp::Add, lhs: i, rhs: one,
-            operand_ty: Type::Int64, ty: Type::Int64,
-        });
-        builder.terminate(Terminator::Jump(header));
-        builder.switch_to(exit);
+        finish_entries_loop(builder, i, i_next, header, latch, exit);
         return Some(builder.const_temp(Const::Null));
     }
 
@@ -5350,6 +5341,31 @@ pub(crate) fn lower_entries_inline(
 
     builder.switch_to(body_blk);
 
+    let destructured = try_extract_pair_destructure_body(&lam_params, &lam_body);
+    if let Some((arr_slot, elem0_slot, elem0_ty, elem1_slot, elem1_ty, actual_body)) = &destructured {
+        if entry_read(true, elem0_ty).is_some() && entry_read(false, elem1_ty).is_some() {
+            let mut read = |is_key: bool, ty: &Type, builder: &mut FuncBuilder| {
+                let (symbol, ret_ty) = entry_read(is_key, ty).expect("checked above");
+                let raw = builder.alloc_temp(ret_ty.clone());
+                builder.emit(Instruction::Call {
+                    dst: raw,
+                    callee: CallTarget::Named(symbol.to_string()),
+                    args: vec![map, i],
+                    ret_ty: ret_ty.clone(),
+                });
+                coerce_arg_to_param_repr(raw, &ret_ty, ty, builder)
+            };
+            let key = read(true, elem0_ty, builder);
+            let value = read(false, elem1_ty, builder);
+            builder.slots.insert(*arr_slot, key);
+            builder.slots.insert(*elem0_slot, key);
+            builder.slots.insert(*elem1_slot, value);
+            let _ = inline_lambda_body(&[], actual_body, &[], builder, ctx);
+            finish_entries_loop(builder, i, i_next, header, latch, exit);
+            return Some(builder.const_temp(Const::Null));
+        }
+    }
+
     // key_box = lin_map_raw_key_at(map, i)   owned TaggedVal*
     let key_box = builder.alloc_temp(json.clone());
     builder.emit(Instruction::Call {
@@ -5379,9 +5395,7 @@ pub(crate) fn lower_entries_inline(
     //   - We bind them directly into the pair-element slots (NOT registered owned in body scope).
     //   - `rc_insert` gives any RC read inside the inlined body its own reference and releases it.
     //   - After the body we release key_box and val_box explicitly (RC->0->freed).
-    if let Some((arr_slot, elem0_slot, elem0_ty, elem1_slot, elem1_ty, actual_body)) =
-        try_extract_pair_destructure_body(&lam_params, &lam_body)
-    {
+    if let Some((arr_slot, elem0_slot, elem0_ty, elem1_slot, elem1_ty, actual_body)) = destructured {
         // Coerce key_box/val_box from TypeVar(MAX) to concrete types so body uses see the
         // concrete representation and avoid per-use unboxing.  (For a plain TypeVar(MAX) param
         // `coerce_arg_to_param_repr` is a no-op; for a concrete type it unboxes once upfront.)
@@ -5397,17 +5411,7 @@ pub(crate) fn lower_entries_inline(
         // This gives us the FreeCell / pop_scope machinery for any `var` cells created in the body.
         let _ = inline_lambda_body(&[], actual_body, &[], builder, ctx);
         // Release our owned key_box and val_box now that the body is done with them.
-        if !builder.is_current_block_terminated() {
-            builder.terminate(Terminator::Jump(latch));
-        }
-        builder.switch_to(latch);
-        let one = builder.const_temp(Const::Int(1, Type::Int64));
-        builder.emit(Instruction::Binary {
-            dst: i_next, op: BinOp::Add, lhs: i, rhs: one,
-            operand_ty: Type::Int64, ty: Type::Int64,
-        });
-        builder.terminate(Terminator::Jump(header));
-        builder.switch_to(exit);
+        finish_entries_loop(builder, i, i_next, header, latch, exit);
         return Some(builder.const_temp(Const::Null));
     }
 
@@ -5460,25 +5464,34 @@ pub(crate) fn lower_entries_inline(
     // Release the pair box: lin_tagged_release(pair_box) → TAG_ARRAY → lin_array_release(pair)
     // → rc=0 → free pair + walk elements → release key/val payloads inside.
 
-    // Body may have switched blocks; jump to the latch from wherever we are.
+    finish_entries_loop(builder, i, i_next, header, latch, exit);
+    Some(builder.const_temp(Const::Null))
+}
+
+/// The runtime read of an entry's key or value as `ty`, and what it returns, for the types that need
+/// no box.
+fn entry_read(is_key: bool, ty: &Type) -> Option<(&'static str, Type)> {
+    match ty {
+        t if t.is_integer() => Some((if is_key { "lin_map_key_i64_at" } else { "lin_map_value_i64_at" }, Type::Int64)),
+        Type::Float64 if !is_key => Some(("lin_map_value_f64_at", Type::Float64)),
+        Type::Str => Some((if is_key { "lin_map_key_str_at" } else { "lin_map_value_str_at" }, Type::Str)),
+        _ => None,
+    }
+}
+
+/// Close an `entries` slot walk: from wherever the body ended, step `i` and leave the builder at `exit`.
+fn finish_entries_loop(builder: &mut FuncBuilder, i: Temp, i_next: Temp, header: BlockId, latch: BlockId, exit: BlockId) {
     if !builder.is_current_block_terminated() {
         builder.terminate(Terminator::Jump(latch));
     }
-
     builder.switch_to(latch);
     let one = builder.const_temp(Const::Int(1, Type::Int64));
     builder.emit(Instruction::Binary {
-        dst: i_next,
-        op: BinOp::Add,
-        lhs: i,
-        rhs: one,
-        operand_ty: Type::Int64,
-        ty: Type::Int64,
+        dst: i_next, op: BinOp::Add, lhs: i, rhs: one,
+        operand_ty: Type::Int64, ty: Type::Int64,
     });
     builder.terminate(Terminator::Jump(header));
-
     builder.switch_to(exit);
-    Some(builder.const_temp(Const::Null))
 }
 
 /// Any other comparator, evaluated once here, as `(a, b) => cmp(a, b)` for `lower_sort` to inline.

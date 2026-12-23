@@ -642,13 +642,8 @@ impl<'ctx> Codegen<'ctx> {
             // at runtime. Inline the first-probe hit path (cached hash_word + slot check); fall back to the
             // runtime `lin_map_get` for misses, collisions, and unusual value_kind states.
             let tagged = self.inline_map_get_str(container, key_str, "ir_mget");
-            // UNBOXED SUM TYPE: a `{ String: Expr }` map value is stored MATERIALIZED as a boxed
-            // `LinMap` (TAG_MAP — see `emit_map_set`); the read-back returns the borrowed box for
-            // the `Expr | Null` union result, which the consumer's `box_value`/match boundary handles.
-            // (Keep-packed-by-pointer for the Map value slot is DEFERRED: the IR lowering wraps a
-            // union-typed Index result in a `CloneBox` that assumes a `TaggedVal*`, so returning a raw
-            // `*SumNode` here would clone a non-box. The RECORD-field slot — read via `FieldGet`, no
-            // union CloneBox — IS keep-packed (see `compile_ir_field_get`).)
+            // A sum value is stored as its node (`TAG_SUMNODE`); the consumer of the borrowed box for
+            // an `S | Null` result dispatches on the tag.
             return if Self::is_union_type(result_ty) {
                 tagged
             } else {
@@ -1289,6 +1284,25 @@ impl<'ctx> Codegen<'ctx> {
         self.unbox_tagged_val_to_type(tagged, result_ty)
     }
 
+    /// For a `*SumNode` value (or `S | Null`), a box owning a new reference to it to store in a map
+    /// slot, so the map holds the value itself. A node held by value has no reference to give, and
+    /// is copied into a map object.
+    fn sum_map_slot_box(&mut self, value: BasicValueEnum<'ctx>, val_repr: &lin_ir::repr::Repr) -> Option<BasicValueEnum<'ctx>> {
+        use lin_ir::repr::{Layout, Repr};
+        if !value.is_pointer_value() {
+            return None;
+        }
+        if matches!(val_repr, Repr::Packed(Layout::SumNode { .. } | Layout::NullableSumNode { .. })) {
+            let ptr_ty = self.context.ptr_type(AddressSpace::default());
+            let boxer = self.get_or_declare_fn("lin_sumnode_box_retained", ptr_ty.fn_type(&[ptr_ty.into()], false));
+            return Some(self.builder.call(boxer, &[value.into()], "map_sum").try_as_basic_value().unwrap_basic());
+        }
+        let sum_ty = val_repr.sumnode_sum_ty()?.clone();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let obj = self.sumnode_materialize_to_object(value, &sum_ty, llvm_fn);
+        Some(self.box_map_of(obj))
+    }
+
     /// Store `value` into a typed index-signature map (`lin_map_set`, ADR-026).
     ///
     /// `elem_ty` is the map's value type `T` (from `Type::Map(T)`); `val_ty` is the source
@@ -1320,40 +1334,14 @@ impl<'ctx> Codegen<'ctx> {
         // the buffer's `elem_tag` / sealed header, regardless of being wrapped in a TaggedVal slot.
         // (Driven by these helper calls directly; the matching IR opcodes were never emitted and were
         // removed.)
-        // UNBOXED SUM TYPE: a SumNode value stored into a `{ String: Expr }` map is MATERIALIZED to a
-        // boxed `LinMap` (TAG_MAP) — the universal AnyVal representation the map slot and the boxed
-        // `Expr | Null` read-back expect. The materialized map is +1 owned; `lin_map_set` retains
-        // the inner into the slot, so we release the transient box after.
-        //
-        // KEEP-PACKED-BY-POINTER for the Map value slot is DEFERRED (the TAG_SUMNODE runtime substrate
-        // + codegen helpers are in place for it): the IR LOWERING `CloneBox`es the union-typed `m[k]`
-        // result and the consumer's match-discriminator reads the boxed value via `map_get` / `is`
-        // (`compile_ir_index` union arm) assuming a `LinMap` — a keep-packed `TAG_SUMNODE` slot read
-        // by that borrowed-interior discriminator path is a type-confusion deref. Enabling it needs the
-        // lowering/repr STEP-4 (suppress the project Coerce + teach the discriminator to materialize a
-        // TAG_SUMNODE scrutinee), out of this change's scope.
-        if value.is_pointer_value() {
-            if let Some(sum_ty) = val_repr.nullable_sumnode_sum_ty() {
-                // PERFORMANCE.md § Nullable sums: a nullable `*SumNode` stores as the null box or a materialized map.
-                let sum_ty = sum_ty.clone();
-                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                let boxed = self.box_nullable_sumnode(value.into_pointer_value(), &sum_ty, llvm_fn);
-                self.map_write_boxed(self.rt.map_set, &[map_ptr.into(), key_ptr.into(), boxed.into()], Some(boxed), true);
-                self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+        // A `*SumNode` (or `S | Null`) is stored as the node itself, so every read is the same value.
+        if let Some(boxed) = self.sum_map_slot_box(value, val_repr) {
+            self.map_write_boxed(self.rt.map_set, &[map_ptr.into(), key_ptr.into(), boxed.into()], Some(boxed), true);
+            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            if val_repr.nullable_sumnode_sum_ty().is_some() {
                 self.release_consumed_sum_operand(value, val_ty);
-                return;
             }
-            if let Some(sum_ty) = val_repr.sumnode_sum_ty() {
-                let sum_ty = sum_ty.clone();
-                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                let obj = self.sumnode_materialize_to_object(value, &sum_ty, llvm_fn);
-                let boxed = self.box_map_of(obj);
-                self.map_write_boxed(self.rt.map_set, &[map_ptr.into(), key_ptr.into(), boxed.into()], Some(boxed), true);
-                if boxed.is_pointer_value() {
-                    self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
-                }
-                return;
-            }
+            return;
         }
         if value.is_pointer_value() {
             let packed_arr = val_repr.packed_sealed_array_layout().is_some();
@@ -1415,32 +1403,15 @@ impl<'ctx> Codegen<'ctx> {
     /// `map_ptr` is the raw `LinMap*`; `int_key` is an i64 LLVM value; `elem_ty` is the map's value type.
     /// Mirrors `emit_map_set` but calls the int-key runtime entry point.
     pub(crate) fn emit_map_set_int(&mut self, map_ptr: BasicValueEnum<'ctx>, int_key: BasicValueEnum<'ctx>, value: BasicValueEnum<'ctx>, val_ty: &Type, elem_ty: &Type, val_repr: &lin_ir::repr::Repr) {
-        // A `*SumNode` value (or `S | Null`) is materialised into a boxed map exactly as `emit_map_set`
-        // does; the slot retains it and the transient box is released after.
-        if value.is_pointer_value() {
-            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-            let boxed = if let Some(sum_ty) = val_repr.nullable_sumnode_sum_ty() {
-                let sum_ty = sum_ty.clone();
-                Some((self.box_nullable_sumnode(value.into_pointer_value(), &sum_ty, llvm_fn), true))
-            } else if let Some(sum_ty) = val_repr.sumnode_sum_ty() {
-                let sum_ty = sum_ty.clone();
-                let obj = self.sumnode_materialize_to_object(value, &sum_ty, llvm_fn);
-                Some((self.box_map_of(obj), false))
-            } else {
-                None
-            };
-            if let Some((boxed, node_consumed)) = boxed {
-                self.map_write_boxed(self.rt.map_set_int, &[map_ptr.into(), int_key.into(), boxed.into()], Some(boxed), true);
-                if boxed.is_pointer_value() {
-                    self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
-                }
-                // The slot holds a materialised copy. The IR hands a nullable node's reference to the
-                // store, so it is dropped here; a plain sum node stays owned by the caller.
-                if node_consumed {
-                    self.release_consumed_sum_operand(value, val_ty);
-                }
-                return;
+        if let Some(boxed) = self.sum_map_slot_box(value, val_repr) {
+            self.map_write_boxed(self.rt.map_set_int, &[map_ptr.into(), int_key.into(), boxed.into()], Some(boxed), true);
+            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            // The IR hands a nullable node's reference to the store; a plain sum node stays owned
+            // by the caller.
+            if val_repr.nullable_sumnode_sum_ty().is_some() {
+                self.release_consumed_sum_operand(value, val_ty);
             }
+            return;
         }
         if Self::is_flat_scalar(elem_ty) {
             let coerced = if val_ty == elem_ty {
@@ -2033,12 +2004,12 @@ impl<'ctx> Codegen<'ctx> {
                         self.builder.position_at_end(ok_b);
                     }
                     let key_str = self.builder.call(self.rt.unbox_ptr, &[key.into()], "iset_key_unbox").try_as_basic_value().unwrap_basic();
-                    self.emit_obj_or_map_set(obj, container, key_str, value, val_ty, obj_ty);
+                    self.emit_obj_or_map_set(obj, container, key_str, value, val_ty, val_repr, obj_ty);
                     self.builder.unconditional_branch(mrg);
                     self.builder.position_at_end(mrg);
                 } else if key.is_pointer_value() {
                     // Statically a string (object) key.
-                    self.emit_obj_or_map_set(obj, container, key, value, val_ty, obj_ty);
+                    self.emit_obj_or_map_set(obj, container, key, value, val_ty, val_repr, obj_ty);
                 } else if key.is_int_value() {
                     // A concrete integer key on a union-typed container: check whether the union
                     // contains an int-keyed Map variant. If so, route through `emit_map_set_int`
@@ -2311,6 +2282,7 @@ impl<'ctx> Codegen<'ctx> {
         key_str: BasicValueEnum<'ctx>,
         value: BasicValueEnum<'ctx>,
         val_ty: &Type,
+        val_repr: &lin_ir::repr::Repr,
         obj_ty: &Type,
     ) {
         // Find a Map{value:elem} variant in the union, if any.
@@ -2336,6 +2308,12 @@ impl<'ctx> Codegen<'ctx> {
             self.emit_map_set(container, key_str, value, val_ty, &Type::TypeVar(u32::MAX), &lin_ir::repr::Repr::boxed_opaque());
             return;
         };
+        // The IR hands the store a reference on a raw heap value unless the store only copies it. A map
+        // keeps that reference; a record or sum node takes its own, so here it is still ours to drop.
+        let raw_value = !Self::is_union_type(val_ty)
+            || val_repr.sumnode_sum_ty().is_some()
+            || val_repr.nullable_sumnode_sum_ty().is_some();
+        let owns_value = value.is_pointer_value() && raw_value && !lin_ir::lower::index_set_source_stays_owned(obj_ty, val_ty);
         // For pure JSON (TypeVar), use the value's type as-is (opaque boxed).
         let elem = if is_json_dynamic { val_ty.clone() } else { elem };
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -2347,9 +2325,17 @@ impl<'ctx> Codegen<'ctx> {
         let mrg = self.context.append_basic_block(llvm_fn, "set_mrg");
         self.builder.conditional_branch(is_map, map_b, obj_b);
         self.builder.position_at_end(map_b);
-        // In the union/nested-map dispatch the value arrives already boxed (a union TaggedVal*), so
-        // there is no packed buffer to keep-pack — pass the fail-safe boxed repr.
-        self.emit_map_set(container, key_str, value, val_ty, &elem, &lin_ir::repr::Repr::boxed_opaque());
+        // A raw sum node needs its repr to be boxed. Anything else takes the fail-safe boxed repr, which
+        // never keep-packs.
+        if val_repr.sumnode_sum_ty().is_some() || val_repr.nullable_sumnode_sum_ty().is_some() {
+            self.emit_map_set(container, key_str, value, val_ty, &elem, val_repr);
+            // `emit_map_set` consumes a nullable node and only copies a plain one.
+            if owns_value && val_repr.sumnode_sum_ty().is_some() {
+                self.emit_release(value, val_ty);
+            }
+        } else {
+            self.emit_map_set(container, key_str, value, val_ty, &elem, &lin_ir::repr::Repr::boxed_opaque());
+        }
         self.builder.unconditional_branch(mrg);
         // A boxed PACKED record (TAG_RECORD): its payload is a sealed struct, NOT a map, so the write
         // goes by name (`lin_record_set_field`); any other non-map payload is a null/scalar and ignored.
@@ -2359,7 +2345,10 @@ impl<'ctx> Codegen<'ctx> {
         let skip_b = self.context.append_basic_block(llvm_fn, "set_skip");
         self.builder.conditional_branch(is_rec, rec_b, skip_b);
         self.builder.position_at_end(rec_b);
-        self.emit_record_set_by_name(container, key_str, value, val_ty, &lin_ir::repr::Repr::boxed_opaque());
+        self.emit_record_set_by_name(container, key_str, value, val_ty, val_repr);
+        if owns_value {
+            self.emit_release(value, val_ty);
+        }
         self.builder.unconditional_branch(mrg);
         self.builder.position_at_end(skip_b);
         // A keep-packed sum node (TAG_SUMNODE): the write goes by name into the node's payload.
@@ -2368,12 +2357,15 @@ impl<'ctx> Codegen<'ctx> {
         let none_b = self.context.append_basic_block(llvm_fn, "set_none");
         self.builder.conditional_branch(is_sum, sum_b, none_b);
         self.builder.position_at_end(sum_b);
-        self.emit_payload_set_by_name("lin_sumnode_set_field", container, key_str, value, val_ty, &lin_ir::repr::Repr::boxed_opaque());
+        self.emit_payload_set_by_name("lin_sumnode_set_field", container, key_str, value, val_ty, val_repr);
+        if owns_value {
+            self.emit_release(value, val_ty);
+        }
         self.builder.unconditional_branch(mrg);
         self.builder.position_at_end(none_b);
         // The receiver holds no object (a string, a number, null): the write is dropped, and the store's +1 on a
         // concrete heap value would otherwise never be released.
-        if value.is_pointer_value() && !Self::is_union_type(val_ty) {
+        if owns_value {
             self.emit_release(value, val_ty);
         }
         self.builder.unconditional_branch(mrg);
@@ -2387,23 +2379,15 @@ impl<'ctx> Codegen<'ctx> {
     /// - a union/AnyVal value: already a `TaggedVal*`, passed through;
     /// - a heap value (String/Array/Object/Map): a stack TaggedVal around the pointer.
     /// Repr-aware twin of `map_literal_value_tagged`: a value that is physically a `*SumNode`
-    /// (repr `Packed(SumNode)`) is not a `TaggedVal*`/boxable scalar — materialize it to a boxed
-    /// `LinMap` exactly as `emit_map_set` does for `m[k] = v` (issue #105). Returns the tagged
+    /// (repr `Packed(SumNode)`) is not a `TaggedVal*`/boxable scalar — box it exactly as
+    /// `emit_map_set` does for `m[k] = v` (issue #105). Returns the tagged
     /// pointer and whether it is a transient +1 box the caller must `tagged_release` after the
     /// (retaining) `lin_map_set`.
     pub(crate) fn map_literal_value_tagged_repr(&mut self, val: BasicValueEnum<'ctx>, val_ty: &Type, elem_ty: &Type, val_repr: &lin_ir::repr::Repr, llvm_fn: inkwell::values::FunctionValue<'ctx>) -> (inkwell::values::PointerValue<'ctx>, bool) {
+        if let Some(boxed) = self.sum_map_slot_box(val, val_repr) {
+            return (boxed.into_pointer_value(), true);
+        }
         if val.is_pointer_value() {
-            if let Some(sum_ty) = val_repr.nullable_sumnode_sum_ty() {
-                let sum_ty = sum_ty.clone();
-                let boxed = self.box_nullable_sumnode(val.into_pointer_value(), &sum_ty, llvm_fn);
-                return (boxed.into_pointer_value(), true);
-            }
-            if let Some(sum_ty) = val_repr.sumnode_sum_ty() {
-                let sum_ty = sum_ty.clone();
-                let obj = self.sumnode_materialize_to_object(val, &sum_ty, llvm_fn);
-                let boxed = self.box_map_of(obj);
-                return (boxed.into_pointer_value(), true);
-            }
             // A packed sealed record (statically narrowed to the non-null `T`) stored into a
             // `{ K: T | Null }` slot: materialize it to a boxed value, as a keyed store does.
             if matches!(val_repr, lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::PackedStruct { .. }))
@@ -2594,8 +2578,30 @@ impl<'ctx> Codegen<'ctx> {
         }
         let (offset, _total) = Self::sealed_field_layout(&fields, field);
         self.verify_layout("lin_verify_record_layout", base, &fields);
+        self.emit_read_only_check(base, &fields);
         let offset = self.context.i64_type().const_int(offset, false);
         Some(unsafe { self.builder.gep(self.context.i8_type(), base, &[offset], "append_fld_p") })
+    }
+
+    /// Fault where the record about to be written is a read-only copy (`view.rs`).
+    fn emit_read_only_check(&mut self, base: inkwell::values::PointerValue<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
+        if !self.copied_records.may_hold(fields.keys()) {
+            return;
+        }
+        let i8_ty = self.context.i8_type();
+        let at = self.context.i64_type().const_int(7, false);
+        let flag_p = unsafe { self.builder.gep(i8_ty, base, &[at], "ro_p") };
+        let flag = self.builder.load(i8_ty, flag_p, "ro").into_int_value();
+        let set = self.builder.int_compare(inkwell::IntPredicate::SLT, flag, i8_ty.const_zero(), "ro_set");
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let fault_bb = self.context.append_basic_block(llvm_fn, "ro_fault");
+        let ok_bb = self.context.append_basic_block(llvm_fn, "ro_ok");
+        self.builder.conditional_branch(set, fault_bb, ok_bb);
+        self.builder.position_at_end(fault_bb);
+        let fault = self.get_or_declare_fn("lin_fault_read_only_record", self.context.void_type().fn_type(&[], false));
+        self.builder.call(fault, &[], "");
+        self.builder.unreachable();
+        self.builder.position_at_end(ok_bb);
     }
 
     pub(crate) fn compile_ir_field_set(
@@ -2634,6 +2640,7 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.gep(self.context.i8_type(), base, &[i64_ty.const_int(offset, false)], "sealed_set_fld_p")
         };
         let raw_nr = val_repr.nullable_record_fields().is_some();
+        self.emit_read_only_check(base, &fields);
         if self.verify_immut.is_some() {
             let ptr_ty = self.context.ptr_type(AddressSpace::default());
             let chk = self.get_or_declare_fn("lin_immut_check_record", self.context.void_type().fn_type(&[ptr_ty.into()], false));

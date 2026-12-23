@@ -221,7 +221,7 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
                 break;
             }
             // Size uniformity: struct_size at header offset 4.
-            let sz = *((sptr.add(4)) as *const u32) as usize;
+            let sz = crate::sealed::header_size(sptr);
             if first_struct_size == 0 {
                 first_struct_size = sz;
             } else if sz != first_struct_size {
@@ -327,7 +327,7 @@ unsafe fn repack_ptr_array_to_inline(arr: *mut LinArray) {
         }
         return;
     }
-    let struct_size = *((first_sptr.add(4)) as *const u32) as usize; // header offset 4 = total size
+    let struct_size = crate::sealed::header_size(first_sptr);
     let stride = struct_size.saturating_sub(SEALED_HEADER);
 
     // Allocate the new inline buffer (stride * len bytes, 8-aligned, exact fit).

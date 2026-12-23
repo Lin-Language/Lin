@@ -7771,8 +7771,8 @@ var mj: AnyVal = bs
 mj[2] = { "id": 77, "shape": { "kind": "s", "w": 3, "h": 4 } }
 print(toString(mj))
 
-// 5. a record of a DIFFERENT layout (reordered fields) set through AnyVal: rebuilt through a map, the sum
-// field is packed from the boxed source by the sum's projector
+// 5. a record declared with reordered fields set through AnyVal: the array holds that record, which keeps
+// its own field order
 type BR = { "shape": Shape, "id": Int32 }
 val br: BR = { "shape": { "kind": "c", "r": 9 }, "id": 9 }
 var rj: AnyVal = bs
@@ -7787,7 +7787,7 @@ print(toString(rj))
             r#"[{"inner": {"s": {"kind": "c", "r": 1}, "k": 1}, "n": 1}, {"inner": {"s": {"kind": "c", "r": 1}, "k": 1}, "n": 1}]"#,
             r#"[1, 1]"#,
             r#"[{"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 77, "shape": {"kind": "s", "w": 3, "h": 4}}, {"id": 3, "shape": {"kind": "s", "w": 3, "h": 2}}]"#,
-            r#"[{"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 77, "shape": {"kind": "s", "w": 3, "h": 4}}, {"id": 9, "shape": {"kind": "c", "r": 9}}]"#,
+            r#"[{"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 1, "shape": {"kind": "s", "w": 1, "h": 2}}, {"id": 77, "shape": {"kind": "s", "w": 3, "h": 4}}, {"shape": {"kind": "c", "r": 9}, "id": 9}]"#,
         ]
     );
 }
@@ -11969,4 +11969,222 @@ push(out, m["a"])
     let (ok, msg) = check_source(src);
     assert!(!ok, "expected a compile error");
     assert!(msg.contains("which cannot hold null"), "{msg}");
+}
+
+const UNION_FROM_ANYVAL: &str = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { for } from "std/iter"
+import { async, await } from "std/async"
+type In = { "n": Int32 }
+type C = { "kind": "c", "r": Int32, "in": In }
+type Q = { "kind": "q", "w": Int32 }
+type S = C | Q
+type Ss = S[]
+type Ns = (C | Q | Null)[]
+type B = { "items": Ss }
+val setS = (s: S): Null =>
+  match s
+    is C => s["r"] = 9
+    is Q => s["w"] = 9
+val row = (): AnyVal => { "kind": "c", "r": 1, "in": { "n": 1 } }
+"##;
+
+// #1196: a union value read from parsed data is a copy of it, so writing it faults.
+#[test]
+fn test_a_write_to_a_union_element_of_an_anyval_list_faults() {
+    let cases = [
+        "val f = (l: Ss): Null => setS(l[0])\nval v: AnyVal = [row()]\nif v is Ss then f(v)",
+        "val f = (l: Ss): Null => l.for(e => setS(e))\nval v: AnyVal = [row()]\nif v is Ss then f(v)",
+        "val f = (l: Ss): Null =>\n  val s = l[0]\n  match s\n    is C => s[\"in\"][\"n\"] = 7\n    else => print(0)\nval v: AnyVal = [row()]\nif v is Ss then f(v)",
+        "val f = (l: Ns): Null =>\n  val s = l[0]\n  if s != null then setS(s)\nval v: AnyVal = [row(), null]\nif v is Ns then f(v)",
+        "val f = (b: B): Null => setS(b[\"items\"][0])\nval v: AnyVal = { \"items\": [row()] }\nif v is B then f(v)",
+        "val v: AnyVal = [row()]\nval l: Ss = v\nsetS(l[0])",
+        "val v: AnyVal = [{ \"kind\": \"c\", \"r\": 1, \"in\": { \"n\": 1 } }]\nval l: Ss = v\nsetS(l[0])",
+    ];
+    for case in cases {
+        let out = run_expect_err(&format!("{UNION_FROM_ANYVAL}{case}\n"));
+        assert!(out.contains("this record was copied"), "{case}: {out}");
+    }
+}
+
+// Viewing the list changes nothing for its AnyVal holders, elements pushed by typed code stay
+// writable, and `fromJson` gives writable elements.
+#[test]
+fn test_an_anyval_list_read_as_a_union_list_stays_as_it_was() {
+    let src = format!(
+        r##"{UNION_FROM_ANYVAL}val f = (l: Ss): Null =>
+  l.push({{ "kind": "q", "w": 2 }})
+  setS(l[1])
+  print(l)
+val v: AnyVal = [row()]
+if v is Ss then f(v)
+print(v)
+val d = Ss.fromJson(v)
+if d is Ss then
+  setS(d[0])
+  print(d[0])
+v[0]["z"] = 2
+v[0]["r"] = "x"
+print(v[0])
+val t: AnyVal = [row()]
+val g = (): Null =>
+  print(await(async(() =>
+    val m: Ss = t
+    return m[0]
+  )))
+g()
+print(t)
+"##
+    );
+    let want = [
+        r#"[{"kind": "c", "r": 1, "in": {"n": 1}}, {"kind": "q", "w": 9}]"#,
+        r#"[{"kind": "c", "r": 1, "in": {"n": 1}}, {"kind": "q", "w": 9}]"#,
+        r#"{"kind": "c", "r": 9, "in": {"n": 1}}"#,
+        r#"{"kind": "c", "r": "x", "in": {"n": 1}, "z": 2}"#,
+        r#"{"kind": "c", "r": 1, "in": {"n": 1}}"#,
+        r#"[{"kind": "c", "r": 1, "in": {"n": 1}}]"#,
+    ];
+    if let Some(out) = run_asan_case(&src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// #1197: a map holds the union value itself, so a write to the value read from it reaches the map.
+#[test]
+fn test_a_write_to_a_union_value_read_from_a_map_is_kept() {
+    let src = r##"import { print } from "std/io"
+import { keys } from "std/object"
+import { async, await } from "std/async"
+type C = { "kind": "c", "r": Int32, "name": String }
+type Q = { "kind": "q", "w": Int32 }
+type S = C | Q
+type M = { String: S }
+type N = { Int32: S }
+type Mn = { String: S | Null }
+type Deep = { String: M }
+val setS = (s: S): Null =>
+  match s
+    is C => s["r"] = 9
+    is Q => s["w"] = 9
+val mk = (): S => { "kind": "c", "r": 1, "name": "x" }
+val get = (m: M, k: String): Null =>
+  val s = m[k]
+  if s != null then setS(s)
+val f = (m: M): Null =>
+  get(m, "a")
+  get(m, "b")
+  m["c"] = mk()
+  get(m, "c")
+  m["d"] = { "kind": "q", "w": 1 }
+  get(m, "d")
+  val key = "e"
+  val l: M = { [key]: { "kind": "c", "r": 1, "name": "computed" } }
+  get(l, key)
+  print(m)
+  print(l)
+  print(m.keys())
+f({ "a": { "kind": "c", "r": 1, "name": "literal" }, "b": mk() })
+val n: N = { 1: mk() }
+val g = (m: N): Null =>
+  val s = m[1]
+  if s != null then setS(s)
+  m[2] = mk()
+  val u = m[2]
+  if u != null then setS(u)
+  print(m)
+g(n)
+val h = (m: Mn): Null =>
+  val s = m["a"]
+  if s != null then setS(s)
+  m["b"] = mk()
+  val y = m["b"]
+  if y != null then setS(y)
+  print(m)
+h({ "a": mk(), "z": null })
+val deep = (d: Deep): Null =>
+  val m = d["o"]
+  if m != null then get(m, "a")
+  print(d)
+deep({ "o": { "a": mk() } })
+val decoded = M.fromJson({ "a": { "kind": "c", "r": 1, "name": "json" } })
+if decoded is M then
+  get(decoded, "a")
+  print(decoded)
+print(await(async(() =>
+  val t: M = { "a": mk() }
+  get(t, "a")
+  return t
+)))
+"##;
+    let c = |r: u32, name: &str| format!(r#"{{"kind": "c", "r": {r}, "name": "{name}"}}"#);
+    let want = [
+        format!(r#"{{"a": {}, "b": {}, "c": {}, "d": {{"kind": "q", "w": 9}}}}"#, c(9, "literal"), c(9, "x"), c(9, "x")),
+        format!(r#"{{"e": {}}}"#, c(9, "computed")),
+        r#"["a", "b", "c", "d"]"#.to_string(),
+        format!(r#"{{"1": {}, "2": {}}}"#, c(9, "x"), c(9, "x")),
+        format!(r#"{{"a": {}, "z": null, "b": {}}}"#, c(9, "x"), c(9, "x")),
+        format!(r#"{{"o": {{"a": {}}}}}"#, c(9, "x")),
+        format!(r#"{{"a": {}}}"#, c(9, "json")),
+        format!(r#"{{"a": {}}}"#, c(9, "x")),
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_a_tuple_holds_a_union_value_itself() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { values, entries } from "std/object"
+import { for } from "std/iter"
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type S = C | Q
+val set = (s: S | Null, n: Int32): Null =>
+  if s is Q then s["w"] = n
+val s: S = { "kind": "q", "w": 1 }
+val t: [String, S] = ["a", s]
+set(t[1], 2)
+print(s)
+var u: [String, S] = ["a", { "kind": "q", "w": 1 }]
+u[1] = s
+set(u[1], 3)
+print(t)
+type M = { String: S }
+val m: M = { "k": { "kind": "q", "w": 1 } }
+val es = m.entries()
+val e = es[0]
+set(e[1], 4)
+print(es)
+print(m)
+m.entries(([k, v]) => set(v, 5))
+print(m)
+m.values().for(v => set(v, 6))
+print(m)
+m.entries().for(x => set(x[1], 7))
+print(m)
+"##;
+    let want = [
+        r#"{"kind": "q", "w": 2}"#,
+        r#"["a", {"kind": "q", "w": 3}]"#,
+        r#"[["k", {"kind": "q", "w": 4}]]"#,
+        r#"{"k": {"kind": "q", "w": 4}}"#,
+        r#"{"k": {"kind": "q", "w": 5}}"#,
+        r#"{"k": {"kind": "q", "w": 6}}"#,
+        r#"{"k": {"kind": "q", "w": 7}}"#,
+    ];
+    // The exact verifier does not model `values()` pushing a sum node, which the list takes over.
+    if let Some(out) = run_asan_case_full(src, None, false, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case_full(src, None, true, true, false) {
+        assert_eq!(out, want);
+    }
 }
