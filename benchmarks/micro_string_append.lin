@@ -1,4 +1,5 @@
-// Micro: strings built piece by piece, in a `var`, a `reduce` accumulator and a tail call.
+// Micro: strings built piece by piece, in a `var`, a `reduce` accumulator, a tail call, a map entry
+// and a `String | Null` variable.
 import { print } from "std/io"
 import { toString } from "std/string"
 import { length } from "std/array"
@@ -15,11 +16,21 @@ val inTail = (s: String, i: Int32, n: Int32): String =>
   else
     inTail("${s}line ${i}\n", i + 1, n)
 
+val inEntry = (m: { String: String }, k: String, n: Int32): Null =>
+  range(0, n).for(i => m[k] = "${m[k] ?? ""}line ${i}\n")
+
+val inNullable = (n: Int32): String | Null =>
+  var s: String | Null = null
+  range(0, n).for(i => s = "${s ?? ""}line ${i}\n")
+  return s
+
 var total = 0
 range(0, 10).for(r =>
   val n = 200000
   val folded = range(0, n).reduce("", (a, i) => "${a}line ${i}\n")
-  val both = inVar(n) == folded && inTail("", 0, n) == folded
+  val m: { String: String } = {}
+  inEntry(m, "a", n)
+  val both = inVar(n) == folded && inTail("", 0, n) == folded && m["a"] == folded && inNullable(n) == folded
   total = total + (if both then length(folded) else 0)
 )
 print(toString(total))
