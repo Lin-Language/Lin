@@ -310,6 +310,7 @@ impl Checker {
             self.check_expr_node(expr, expected)
         };
         let mut typed = self.coerce_literal_dynamic_parts(r?, expected);
+        self.note_generic_tails(expr, expected);
         if expected.is_any_val() {
             typed = Self::loosen_dynamic_literal(typed);
         }
