@@ -1371,3 +1371,163 @@ fn zip_keeps_tail_calls_and_builds_before_an_ending_argument_writes() {
         r#"210 10 12 [100, 2, 3] [100, 2, 3] [100, 2, 3]"#,
     ]);
 }
+
+const ZIP_RECORDS: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, reduce, for, some, find, zipWith } from "std/iter"
+import { zip, sum, reverse, push, length } from "std/array"
+import { fromJson } from "std/json"
+
+type R = { "a": Int32, "s": String }
+type S = { "a": Int32 }
+
+val mk = (n: Int32): R[] => range(0, n).map((i: Int32): R => { "a": i, "s": "r${i}" })
+
+val run = (k: Int32): Null =>
+  val xs = mk(4)
+  val ys = mk(3)
+  zip(xs, ys).for(([x, y]) => x["a"] = x["a"] + 10)
+  print(toString(xs))
+  print(toString(zip(xs, ys).map(([x, y]) =>
+    x["a"] = x["a"] + 100
+    y["s"] = "${y["s"]}!"
+    return x["a"]
+  ).sum()))
+  print("${xs} ${ys}")
+  print(toString(zip(xs, xs).map(([x, y]) =>
+    x["a"] = x["a"] + 1
+    return y["a"]
+  )))
+  print(toString(zip(xs, ys).filter(([x, y]) => x["a"] > k).map(([x, y]) => y)))
+  val kept = zip(xs, ys).map(([x, y]) => x)
+  kept[0]["a"] = 999
+  print("${kept} ${xs}")
+  print(toString(zip(xs, ys).find(([x, y]) => y["a"] == 1)))
+  print(toString(zip(xs, ys.reverse()).map(p => p[1]["s"]).map(s => s)))
+  print(toString(zipWith(xs, ys, (x, y) => x["a"] + y["a"]).sum()))
+  print(toString(zip(xs, ys).map(p => p[0]["a"] + k).filter(v => v > 1).length()))
+  val wide: S[] = [...xs]
+  zip(wide, xs).for(([w, x]) => w["a"] = w["a"] + x["a"])
+  print("${toString(zip(wide, wide).map(([p, q]) => p["a"] + q["a"]).sum())} ${wide} ${xs}")
+  val loose: AnyVal = [{ "a": k, "s": "j", "more": 1 }]
+  match R[].fromJson(loose)
+    is Error => print("bad")
+    else => print("?")
+  return null
+
+range(0, 2).for(k => run(k))
+"##;
+
+#[test]
+fn zip_over_record_lists_shares_the_records_with_the_callbacks() {
+    assert_union_case(ZIP_RECORDS, &[
+        r#"[{"a": 10, "s": "r0"}, {"a": 11, "s": "r1"}, {"a": 12, "s": "r2"}, {"a": 3, "s": "r3"}]"#,
+        r#"333"#,
+        r#"[{"a": 110, "s": "r0"}, {"a": 111, "s": "r1"}, {"a": 112, "s": "r2"}, {"a": 3, "s": "r3"}] [{"a": 0, "s": "r0!"}, {"a": 1, "s": "r1!"}, {"a": 2, "s": "r2!"}]"#,
+        r#"[111, 112, 113, 4]"#,
+        r#"[{"a": 0, "s": "r0!"}, {"a": 1, "s": "r1!"}, {"a": 2, "s": "r2!"}]"#,
+        r#"[{"a": 999, "s": "r0"}, {"a": 112, "s": "r1"}, {"a": 113, "s": "r2"}] [{"a": 999, "s": "r0"}, {"a": 112, "s": "r1"}, {"a": 113, "s": "r2"}, {"a": 4, "s": "r3"}]"#,
+        r#"[{"a": 112, "s": "r1"}, {"a": 1, "s": "r1!"}]"#,
+        r#"["r2!", "r1!", "r0!"]"#,
+        r#"1227"#,
+        r#"3"#,
+        r#"4912 [{"a": 1998}, {"a": 224}, {"a": 226}, {"a": 8}] [{"a": 999, "s": "r0"}, {"a": 112, "s": "r1"}, {"a": 113, "s": "r2"}, {"a": 4, "s": "r3"}]"#,
+        r#"?"#,
+        r#"[{"a": 10, "s": "r0"}, {"a": 11, "s": "r1"}, {"a": 12, "s": "r2"}, {"a": 3, "s": "r3"}]"#,
+        r#"333"#,
+        r#"[{"a": 110, "s": "r0"}, {"a": 111, "s": "r1"}, {"a": 112, "s": "r2"}, {"a": 3, "s": "r3"}] [{"a": 0, "s": "r0!"}, {"a": 1, "s": "r1!"}, {"a": 2, "s": "r2!"}]"#,
+        r#"[111, 112, 113, 4]"#,
+        r#"[{"a": 0, "s": "r0!"}, {"a": 1, "s": "r1!"}, {"a": 2, "s": "r2!"}]"#,
+        r#"[{"a": 999, "s": "r0"}, {"a": 112, "s": "r1"}, {"a": 113, "s": "r2"}] [{"a": 999, "s": "r0"}, {"a": 112, "s": "r1"}, {"a": 113, "s": "r2"}, {"a": 4, "s": "r3"}]"#,
+        r#"[{"a": 112, "s": "r1"}, {"a": 1, "s": "r1!"}]"#,
+        r#"["r2!", "r1!", "r0!"]"#,
+        r#"1227"#,
+        r#"3"#,
+        r#"4912 [{"a": 1998}, {"a": 224}, {"a": 226}, {"a": 8}] [{"a": 999, "s": "r0"}, {"a": 112, "s": "r1"}, {"a": 113, "s": "r2"}, {"a": 4, "s": "r3"}]"#,
+        r#"?"#,
+    ]);
+}
+
+#[test]
+fn zip_over_record_lists_builds_no_pairs() {
+    let ir = build_ir(r#"
+import { print } from "std/io"
+import { range, map, filter, for } from "std/iter"
+import { zip, sum } from "std/array"
+type R = { "a": Int32 }
+val chained = (xs: R[], ys: R[]): Int32 => zip(xs, ys).map(p => p[1]["a"]).sum()
+val lone = (xs: R[], ys: R[]): Int32[] => zip(xs, ys).map(p => p[1]["a"])
+val filtered = (xs: R[], ys: R[]): Int32 => zip(xs, ys).filter(([a, b]) => a["a"] > 0).map(([a, b]) => b["a"]).sum()
+val walked = (xs: R[], ys: R[]): Null => zip(xs, ys).for(([a, b]) => print(a["a"] + b["a"]))
+val xs: R[] = range(0, 3).map((i: Int32): R => { "a": i })
+print(chained(xs, xs))
+print(lone(xs, xs))
+print(filtered(xs, xs))
+walked(xs, xs)
+"#);
+    for name in ["chained", "lone", "filtered", "walked"] {
+        let f = ir_function(&ir, name);
+        assert!(!f.contains("@std_array_zip") && !f.contains("@\"zip$"), "{name} builds the pairs:\n{f}");
+    }
+}
+
+const ZIP_NESTED_CLOSURES: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, filter, reduce, range, some } from "std/iter"
+import { zip, sum } from "std/array"
+import { async, await } from "std/async"
+
+type R = { "a": Int32, "s": String }
+
+val a = [1, 2, 3, 4]
+val b = [10, 20, 30]
+val xs = [5, 6]
+
+val rs: R[] = [{ "a": 1, "s": "x" }, { "a": 2, "s": "y" }]
+val ws = ["u", "v", "w"]
+
+val inside = (l: Int32[], r: Int32[]): Int32 => zip(l, r).map(p => zip(l, r).map(q => q[0] * p[1]).sum()).sum()
+
+print(toString(zip(a, b).map(p => xs.map(q => q + p[1]).sum()).sum()))
+print(toString(zip(a, b).map(p => xs.map(q => q + p[1]).sum())))
+print(toString(zip(a, b).map(p => zip(a, b).map(q => q[0] * p[1]).sum()).sum()))
+val fs = zip(a, b).map(p => () => p[0] + p[1])
+print(toString(fs.map(f => f()).sum()))
+print(toString(zip(a, b).filter(p => xs.some(q => q + p[0] == 7)).map(p => p[1]).sum()))
+print(toString(zip(a, b).map(p =>
+  val h = (z: Int32): Int32 => if z > 100 then z else h(z + p[0])
+  return h(p[1])
+).sum()))
+print(toString(zip(a, b).map(p => a.reduce(0, (t, q) => t + xs.map(z => z * p[0] + q).sum())).sum()))
+print(toString(inside(a, b)))
+print(toString(zip(a, b).map(([x, y]) => xs.map(q => xs.map(r => q + r + x + y).sum()).sum())))
+print(toString(zip(a, b).map(p => await(async(() => p[0] * p[1])))))
+
+print(toString(zip(rs, ws).map(p => xs.map(q => "${p[0]["s"]}${p[1]}${q}"))))
+val later = zip(rs, rs).map(p => () => "${p[0]["s"]}${p[1]["a"]}")
+print(toString(later.map(f => f())))
+print(toString(zip(rs, ws).map(([r, w]) => zip(rs, ws).map(q => "${q[0]["s"]}${r["s"]}${w}"))))
+print(toString(zip(ws, rs).filter(p => xs.some(q => q > p[1]["a"])).map(p => p[0])))
+print(toString(zip(rs, rs).map(p => await(async(() => "${p[0]["s"]}${p[1]["s"]}")))))
+"##;
+
+#[test]
+fn a_function_nested_in_a_zip_callback_captures_the_pair_components() {
+    assert_union_case(ZIP_NESTED_CLOSURES, &[
+        r#"153"#,
+        r#"[31, 51, 71]"#,
+        r#"360"#,
+        r#"66"#,
+        r#"30"#,
+        r#"305"#,
+        r#"324"#,
+        r#"360"#,
+        r#"[88, 132, 176]"#,
+        r#"[10, 40, 90]"#,
+        r#"[["xu5", "xu6"], ["yv5", "yv6"]]"#,
+        r#"["x1", "y2"]"#,
+        r#"[["xxu", "yxu"], ["xyv", "yyv"]]"#,
+        r#"["u", "v"]"#,
+        r#"["xx", "yy"]"#,
+    ]);
+}

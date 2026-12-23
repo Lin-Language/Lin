@@ -1391,6 +1391,13 @@ fn monomorphize_inner(
     stmts.extend(materialized);
     let mut final_stmts = rehomed;
     final_stmts.extend(stmts);
+    for stmt in &mut final_stmts {
+        match stmt {
+            TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => deepen_type_tests(value, &state.bind_env),
+            TypedStmt::Expr(e) => deepen_type_tests(e, &state.bind_env),
+            _ => {}
+        }
+    }
     module.statements = final_stmts;
     module.spec_origins = spec_origins;
     // Report in source order: the worklist drains specialisations last-in first-out, so the
@@ -5261,6 +5268,37 @@ fn collect_quantified_ids(ty: &Type, out: &mut std::collections::HashSet<u32>) {
 // ---------------------------------------------------------------------------
 // Type substitution over a TypedExpr tree (used to build specialized bodies)
 // ---------------------------------------------------------------------------
+
+/// Specialising puts a concrete type into `is T`, which the checker built as a bare tag test on the
+/// type variable: make it the test `is` of that type makes when written out.
+fn deepen_type_tests(expr: &mut TypedExpr, env: &lin_check::env::TypeEnv) {
+    fn pattern(p: &mut TypedPattern, env: &lin_check::env::TypeEnv) {
+        match p {
+            TypedPattern::TypeCheck(ty, span) => *p = TypedPattern::type_test(ty.clone(), *span, env),
+            TypedPattern::Object { fields, .. } => {
+                for f in fields.iter_mut() {
+                    if let Some(tt) = f.type_test.as_mut() {
+                        pattern(tt, env);
+                    }
+                }
+            }
+            TypedPattern::Array { elements, .. } => elements.iter_mut().for_each(|e| pattern(e, env)),
+            _ => {}
+        }
+    }
+    match expr {
+        TypedExpr::Is { pattern: p, .. } => pattern(p, env),
+        TypedExpr::Match { arms, .. } => {
+            for arm in arms.iter_mut() {
+                if let TypedMatchPattern::Is(p) | TypedMatchPattern::Has(p) = &mut arm.pattern {
+                    pattern(p, env);
+                }
+            }
+        }
+        _ => {}
+    }
+    for_each_child_mut(expr, &mut |c| deepen_type_tests(c, env));
+}
 
 /// Substitute the quantified TypeVars in a `match`-arm pattern (`is T` / `has T`). Only the
 /// type-bearing variants matter: `TypeCheck`/`TypeCheckDeep` carry the `is`-target type, which is

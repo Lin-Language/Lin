@@ -3385,3 +3385,27 @@ print(deep([{ "n": "x" }]))
         ]
     );
 }
+
+/// `has T` with a generic `T` tests what `has` of the concrete record tests (presence), where `is T`
+/// tests the field types.
+#[test]
+fn test_has_a_generic_record_type_tests_presence() {
+    let out = run(r#"import { print } from "std/io"
+
+type N = { "n": Int32 }
+
+val hasT = <T>(v: AnyVal, d: T): Boolean => v has T
+val hasArm = <T>(v: AnyVal, d: T): Boolean =>
+  return match v
+    has T => true
+    else => false
+val isT = <T>(v: AnyVal, d: T): Boolean => v is T
+
+val d: N = { "n": 0 }
+val wrongType: AnyVal = { "n": "x" }
+val missing: AnyVal = { "q": 5 }
+print("${hasT(wrongType, d)} ${hasArm(wrongType, d)} ${isT(wrongType, d)}")
+print("${hasT(missing, d)} ${hasArm(missing, d)} ${isT(missing, d)}")
+"#);
+    assert_eq!(out, ["true true false", "false false false"]);
+}

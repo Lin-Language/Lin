@@ -518,7 +518,7 @@ impl Checker {
             return Ok(value);
         }
         let mut named_defs = Vec::new();
-        self.collect_named_defs(target, &mut std::collections::HashSet::new(), &mut named_defs);
+        crate::checker::call::collect_named_defs(&self.env, target, &mut std::collections::HashSet::new(), &mut named_defs);
         if crate::compat::mentions_function_value(target, &named_defs, &mut Vec::new()) {
             return Err(Diagnostic::error(
                 span,
@@ -661,9 +661,14 @@ impl Checker {
     pub(crate) fn proven_as(&self, expr: &Expr, target: &Type) -> Option<Type> {
         let Expr::Ident(name, _) = expr else { return None };
         let info = self.env.lookup(name)?;
+        // In a generic body an unchecked `AnyVal` counts as compatible with `T | Int32`; the proof is
+        // what makes it a `T`, so it is applied wherever the target names the body's own types.
+        let own_types = |t: &Type| t.contains_generic_var() && !crate::compat::contains_free_type_var(t);
+        let generic_proof = own_types(target) && info.proven.iter().any(own_types);
         if info.proven.is_empty()
             || !info.ty.is_any_val()
-            || (self.types_compatible(&info.ty, target)
+            || (!generic_proof
+                && self.types_compatible(&info.ty, target)
                 && !crate::compat::holds_unconverted_list(target, Some(&self.env))
                 // A list of records passed untested is a copy; a proven one is the list the test saw.
                 && !matches!(target, Type::Array(e) if matches!(**e, Type::Object { .. } | Type::Named(_))))
@@ -675,7 +680,7 @@ impl Checker {
             .find(|proven| *proven == target)
             .or_else(|| {
                 info.proven.iter().find(|proven| {
-                    !crate::compat::mentions_anyval_or_typevar(proven, Some(&self.env))
+                    (!crate::compat::mentions_anyval_or_typevar(proven, Some(&self.env)) || (generic_proof && own_types(proven)))
                         && self.types_compatible(proven, target)
                 })
             })

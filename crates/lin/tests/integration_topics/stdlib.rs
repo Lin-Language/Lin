@@ -3988,3 +3988,44 @@ fn test_stream_callback_index_outlives_the_call_when_kept() {
         assert_eq!(out, want);
     }
 }
+
+#[test]
+fn a_generic_replace_body_mocks_every_overload_its_instance_fits() {
+    let (ok, out) = run_test_human(
+        r#"import { sum } from "std/array"
+import { toString } from "std/string"
+import { expect, toBe, suite, test, run } from "std/test"
+
+replace sum = <T>(arr: T[]): Int32 => 42
+
+val ints: Int32[] = [1, 2, 3]
+val longs: Int64[] = [1i64, 2i64]
+val floats: Float64[] = [1.5]
+val bytes: UInt8[] = [1u8, 9u8]
+run([suite("mock", [
+  test("the named type", () => [expect(toString(ints.sum())).toBe("42")]),
+  test("wider results", () => [expect("${longs.sum()} ${floats.sum()}").toBe("42 42.0")]),
+  test("narrower results keep the real function", () => [expect(toString(bytes.sum())).toBe("10")])
+])])
+"#,
+    );
+    assert!(ok, "got:\n{out}");
+
+    let (ok, out) = run_test_human(
+        r#"import { sum, length } from "std/array"
+import { expect, toBe, suite, test, run } from "std/test"
+
+replace sum = <T>(arr: T[]): T =>
+  val last: T = arr[arr.length() - 1]
+  return last
+
+val ints: Int32[] = [1, 2, 3]
+val floats: Float64[] = [1.5, 2.5]
+run([suite("mock", [test("body using T", () => [expect("${ints.sum()} ${floats.sum()}").toBe("3 2.5")])])])
+"#,
+    );
+    assert!(ok, "got:\n{out}");
+
+    let (ok, out) = check_test_lin("import { sum } from \"std/array\"\nreplace sum = <T>(arr: T[]): String => \"x\"\n");
+    assert!(!ok && out.contains("fits none of the overloads"), "got:\n{out}");
+}

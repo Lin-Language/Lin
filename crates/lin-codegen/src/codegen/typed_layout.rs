@@ -33,6 +33,16 @@ impl<'ctx> Codegen<'ctx> {
         self.layout_node(target, &named, &mut HashMap::new())
     }
 
+    /// Whether typed code may read a value of `ty` as copies of its stored elements.
+    pub(crate) fn holds_union_container(ty: &Type, named_defs: &[(String, Type)]) -> bool {
+        let is_container = |t: &Type| match t {
+            Type::Array(e) => Type::sum_type_or_null(e),
+            Type::Map { value, .. } => Type::sum_type_or_null(value),
+            _ => false,
+        };
+        Self::any_type_part(ty, &mut Vec::new(), named_defs, &is_container)
+    }
+
     /// Whether a value of `ty` can hold a list of records typed code reads as a pointer array.
     pub(crate) fn holds_record_list(ty: &Type, named_defs: &[(String, Type)]) -> bool {
         let is_list = |t: &Type| Self::sealed_array_elem(t).is_some();
@@ -216,6 +226,8 @@ impl<'ctx> Codegen<'ctx> {
             }
             Type::Union(members) => {
                 node.kind = UNION;
+                // Typed code reads a nullable tagged union by copying too.
+                node.extra = Type::sum_type_or_null(body) as u64;
                 let defs: Vec<(String, Type)> = named.iter().map(|(n, t)| (n.clone(), t.clone())).collect();
                 for member in members {
                     let layout = self.layout_node(member, named, memo);

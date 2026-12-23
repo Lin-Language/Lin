@@ -568,8 +568,10 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         // is decided here, and every later pass (shell-free resolution, insertion, elision) reads it.
         lin_ir::repr::mark_flat_nullable(&mut ir_module);
         lin_ir::flat_box::mark_flat_box(&mut ir_module);
-        if lin_ir::ir::program_reads_views(&std::iter::once(&ir_module).chain(staged.iter().map(|(_, m)| m)).collect::<Vec<_>>()) {
+        let modules: Vec<_> = std::iter::once(&ir_module).chain(staged.iter().map(|(_, m)| m)).collect();
+        if lin_ir::ir::program_reads_views(&modules) {
             cg.set_checked_map_writes();
+            cg.set_copied_records(lin_ir::ir::CopiedRecords::of(&modules));
         }
         // A fault is only caught (and so only needs its frames' cleanup) where the program really spawns an
         // async boundary, not merely where a library that could is imported.

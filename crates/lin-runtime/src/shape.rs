@@ -247,7 +247,7 @@ pub(crate) unsafe fn map_shape(map: *const LinMap) -> *const Shape {
 unsafe fn set_map_shape(map: *mut LinMap, shape: *const Shape) {
     if (*map).shape.load(Ordering::Relaxed).is_null()
         && !crate::string::rc_is_frozen(crate::string::rc_peek(&(*map).refcount))
-        && (*map).read_only == 0
+        && (*map).read_only & crate::map::MAP_READ_ONLY == 0
     {
         (*map).shape.store(shape as *mut Shape, Ordering::Relaxed);
     }
@@ -450,7 +450,7 @@ unsafe fn becomes_record_unseen(arr: *const LinArray, i: i64, desc: *const u8) -
                 fields += 1;
                 present &= !crate::map::lin_map_get(map, crate::sealed::field_name_key(name)).is_null();
             });
-            present && crate::string::rc_peek(&(*map).refcount) == 1 && (*map).read_only == 0 && (*map).len == fields
+            present && crate::string::rc_peek(&(*map).refcount) == 1 && (*map).read_only & crate::map::MAP_READ_ONLY == 0 && (*map).len == fields
         }
         _ => false,
     }
