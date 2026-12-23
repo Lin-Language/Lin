@@ -22,6 +22,14 @@ struct At {
     member: bool,
 }
 
+/// Whether the runtime tag cannot tell `a` from `b`.
+fn same_handle_kind(a: &Type, b: &Type) -> bool {
+    match (a, b) {
+        (Type::Opaque(x, _), Type::Opaque(y, _)) => x == y,
+        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+    }
+}
+
 impl Proof<'_> {
     fn resolve(&self, ty: &Type) -> Type {
         let mut ty = ty.clone();
@@ -130,7 +138,7 @@ impl Proof<'_> {
             (_, Type::Iterator(_) | Type::Stream(_) | Type::Promise(_) | Type::Shared(_) | Type::Opaque(..)) => {
                 if self.fits(&s, &t) {
                     None
-                } else if !at.nested && std::mem::discriminant(&s) != std::mem::discriminant(&t) {
+                } else if !at.nested && !same_handle_kind(&s, &t) {
                     None
                 } else {
                     Some(t.clone())
