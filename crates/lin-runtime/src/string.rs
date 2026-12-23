@@ -1728,16 +1728,19 @@ pub unsafe extern "C" fn lin_string_find_byte(s: *const LinString, needle: *cons
     }
 }
 
-/// The search behind `contains`, `indexOf`, `split` and `replace`. A one-byte needle is `memchr`'s.
-/// A short haystack is scanned in place: setting up the general searcher costs more than the search.
+/// The search behind `contains` and `indexOf`. A short haystack is scanned in place: setting up a
+/// searcher, `memchr` included, costs more than the search.
 #[inline]
 fn find_bytes(haystack: &str, needle: &str) -> Option<usize> {
     let (h, n) = (haystack.as_bytes(), needle.as_bytes());
     if let [byte] = n {
-        return memchr::memchr(*byte, h);
+        return if h.len() > SHORT_HAYSTACK_ONE_BYTE { memchr::memchr(*byte, h) } else { h.iter().position(|b| b == byte) };
     }
-    if h.len() > SHORT_HAYSTACK || n.is_empty() {
+    if h.len() > SHORT_HAYSTACK {
         return memchr::memmem::find(h, n);
+    }
+    if n.is_empty() {
+        return Some(0);
     }
     if n.len() > h.len() {
         return None;
@@ -1757,6 +1760,8 @@ fn find_bytes(haystack: &str, needle: &str) -> Option<usize> {
 }
 
 const SHORT_HAYSTACK: usize = 32;
+/// `memchr` pays for its setup sooner than a substring searcher does.
+const SHORT_HAYSTACK_ONE_BYTE: usize = 16;
 
 /// `str::rfind` for strings.
 fn rfind_bytes(haystack: &str, needle: &str) -> Option<usize> {
@@ -3380,7 +3385,8 @@ mod search_tests {
     #[test]
     fn searches_agree_with_std() {
         let long = "ab,é€,ab ".repeat(40);
-        for haystack in ["", "a", ",", "a,b,,c", "éa€a", long.as_str()] {
+        let mid = "abcdefgh,abcdefgh";
+        for haystack in ["", "a", ",", "a,b,,c", "éa€a", &mid[..16], mid, long.as_str()] {
             for needle in ["", "a", ",", " ", "#", "ab", "é", "€,a", "ab ab", "nowhere"] {
                 assert_eq!(find_bytes(haystack, needle), haystack.find(needle), "{haystack:?} {needle:?}");
                 assert_eq!(rfind_bytes(haystack, needle), haystack.rfind(needle), "{haystack:?} {needle:?}");
