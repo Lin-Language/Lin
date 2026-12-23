@@ -148,6 +148,7 @@ fn uses_of(instr: &Instruction, t: Temp) -> usize {
         }
         Instruction::FieldGet { object, .. } => usize::from(*object == t),
         Instruction::FieldSet { object, value, .. } => usize::from(*object == t) + usize::from(*value == t),
+        Instruction::PrefetchElem { array, index, .. } => usize::from(*array == t) + usize::from(*index == t),
         Instruction::SealedArrayFieldGet { array, index, .. } => {
             usize::from(*array == t) + usize::from(*index == t)
         }
@@ -338,7 +339,7 @@ fn all_uses(instr: &Instruction) -> Vec<Temp> {
         }
         Instruction::FieldGet { object, .. } => uses.push(*object),
         Instruction::FieldSet { object, value, .. } => { uses.push(*object); uses.push(*value); }
-        Instruction::SealedArrayFieldGet { array, index, .. } => { uses.push(*array); uses.push(*index); }
+        Instruction::PrefetchElem { array, index, .. } | Instruction::SealedArrayFieldGet { array, index, .. } => { uses.push(*array); uses.push(*index); }
         Instruction::BoxedArrayFieldGet { array, index, .. } => { uses.push(*array); uses.push(*index); }
         Instruction::EnvCapture { env, .. } => uses.push(*env),
         Instruction::ArrayLenCheck { val, .. } => uses.push(*val),

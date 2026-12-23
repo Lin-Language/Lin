@@ -1439,6 +1439,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     dst,
                     sym,
                     ty: closure_ty.clone(),
+                    thread_bound: ctx.thread_bound_imports.contains(slot),
                 });
                 dst
             } else if let Some((wrapper, val_ty)) = ctx.import_val_slots.get(slot).cloned() {
@@ -1483,6 +1484,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     captures: vec![],
                     capture_kinds: vec![],
                     ret_ty: closure_ty.clone(),
+                    thread_bound: ctx.thread_bound_fns.contains(&fid),
                 });
                 dst
             } else if let Some(closure) = super::func::materialize_group_member(*slot, builder, ctx) {
@@ -1873,8 +1875,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
 
         TypedExpr::Return { value, .. } => super::func::lower_return(value, builder, ctx),
 
-        TypedExpr::Function { name, params, body, ret_type, captures, .. } => {
-            lower_function_expr(name.as_deref(), params, body, ret_type, captures, builder, ctx)
+        TypedExpr::Function { name, params, body, ret_type, captures, thread_bound, .. } => {
+            lower_function_expr(name.as_deref(), params, body, ret_type, captures, *thread_bound, builder, ctx)
         }
 
         TypedExpr::MakeObject { fields, spreads, computed_fields, order, spread_shadows, ty, .. } => {

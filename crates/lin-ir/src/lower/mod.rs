@@ -29,6 +29,7 @@ pub use conv::{aliases_source, named_record_projection_is_fresh, nullable_record
 mod match_;
 mod narrowed_chain;
 mod func;
+mod effects;
 mod zip;
 pub use func::cell_content_kind;
 
@@ -41,6 +42,7 @@ pub(crate) use combinator::*;
 pub(crate) use packed_source::*;
 pub(crate) use match_::*;
 pub(crate) use func::*;
+pub(crate) use effects::*;
 pub(crate) use zip::*;
 
 /// Entry point: lower a TypedModule to a LinModule, plus any monomorphization diagnostics
@@ -127,11 +129,16 @@ pub fn lower_entry_module_with_imports(
     // Runs after monomorphization (slot numbering is stable) and before lowering, so the lowerer
     // emits allocation+RC only when the branch is taken.
     crate::sink_pure_val::run(&mut owned);
+    crate::to_string::run(&mut owned, replaced);
     let module: &TypedModule = &owned;
 
     let mut ctx = LowerCtx::new();
     ctx.thread_visible = module.thread_visible.iter().copied().collect();
     ctx.replaced_syms = replaced_symbols(replaced);
+    // A mocked export is not the body the module declares.
+    if replaced.is_empty() {
+        ctx.effects = EffectIndex::new(module, imports);
+    }
     ctx.intrinsics = module.intrinsics.clone();
 
     // Allocate the main function id FIRST so it is FuncId(0): codegen names the
@@ -143,11 +150,14 @@ pub fn lower_entry_module_with_imports(
     for stmt in &module.statements {
         if let TypedStmt::Val {
             slot,
-            value: TypedExpr::Function { name, params, .. },
+            value: TypedExpr::Function { name, params, thread_bound, .. },
             ..
         } = stmt
         {
             let fid = ctx.alloc_func_id();
+            if *thread_bound {
+                ctx.thread_bound_fns.insert(fid);
+            }
             global_fn_slots.insert(*slot, fid);
             ctx.global_fn_params.insert(*slot, params.iter().map(|p| p.ty.clone()).collect());
             // WAVE D: tag a monomorphized `std/iter` `flatMap` specialization so the fusion engine's
@@ -189,6 +199,7 @@ pub fn lower_entry_module_with_imports(
         }
     }
     ctx.global_fn_slots = global_fn_slots.clone();
+    bind_to_thread(module, &mut ctx);
     // D3b: record cross-module monomorphized spec slots so the call lowering can apply
     // array-element / container-insertion slot projection instead of anon-param sharing.
     ctx.spec_origin_slots = module.spec_origins.keys().copied().collect();
@@ -367,6 +378,51 @@ pub fn lower_entry_module_with_imports(
     // Lowering errors recorded by this module (and by imports lowered before it on this thread).
     diagnostics.extend(take_lowering_errors());
     (lin_module, diagnostics)
+}
+
+/// The module's `var`s, thread-bound imports and the top-level functions reaching either.
+fn bind_to_thread(module: &TypedModule, ctx: &mut LowerCtx) {
+    ctx.thread_bound_imports = module.thread_bound_imports.clone();
+    let mut bound = module.thread_bound_imports.clone().into_iter().collect::<std::collections::HashSet<_>>();
+    bound.extend(module.statements.iter().filter_map(|s| match s {
+        TypedStmt::Var { slot, .. } => Some(*slot),
+        _ => None,
+    }));
+    let fns: Vec<(usize, &TypedExpr, bool)> = module
+        .statements
+        .iter()
+        .filter_map(|s| match s {
+            TypedStmt::Val { slot, value: value @ TypedExpr::Function { thread_bound, .. }, .. } => {
+                Some((*slot, value, *thread_bound))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for &(slot, value, marked) in &fns {
+            if !bound.contains(&slot) && (marked || refers_to_any(value, &bound)) {
+                bound.insert(slot);
+                grew = true;
+                if let Some(&fid) = ctx.global_fn_slots.get(&slot) {
+                    ctx.thread_bound_fns.insert(fid);
+                }
+            }
+        }
+    }
+    ctx.thread_bound_slots = bound;
+}
+
+pub(crate) fn refers_to_any(e: &TypedExpr, slots: &std::collections::HashSet<usize>) -> bool {
+    if let TypedExpr::LocalGet { slot, .. } | TypedExpr::LocalSet { slot, .. } = e {
+        if slots.contains(slot) {
+            return true;
+        }
+    }
+    let mut found = false;
+    lin_check::typed_ir::for_each_child(e, &mut |c| found = found || refers_to_any(c, slots));
+    found
 }
 
 /// The wrappers importers call for a module's non-function `val`s; each reads the module's own global
@@ -660,11 +716,15 @@ pub fn lower_import_module_with_imports(
     // Val-sinking pass: same pass applied to imported modules so the optimization fires in
     // imported module bodies (e.g. raptor-algorithm-factory's sortedTrips.for callback).
     crate::sink_pure_val::run(&mut owned);
+    crate::to_string::run(&mut owned, all_replaced);
     let module: &TypedModule = &owned;
 
     let mut ctx = LowerCtx::new();
     ctx.thread_visible = module.thread_visible.iter().copied().collect();
     ctx.replaced_syms = replaced_symbols(all_replaced);
+    if all_replaced.is_empty() {
+        ctx.effects = EffectIndex::new(module, imports);
+    }
     ctx.intrinsics = module.intrinsics.clone();
 
     // Pre-assign a FuncId + mangled symbol name to every top-level function so sibling
@@ -741,6 +801,7 @@ pub fn lower_import_module_with_imports(
         }
     }
     ctx.global_fn_slots = global_fn_slots.clone();
+    bind_to_thread(module, &mut ctx);
 
     // A `replace`d `val` is mocked by the test module's owned `{module_key}_{name}__val` wrapper, so
     // reads of it from inside this module resolve to the mock like every other caller's. Every other
@@ -870,7 +931,7 @@ pub fn lower_import_module_with_imports(
     for stmt in &module.statements {
         if let TypedStmt::Val {
             slot,
-            value: TypedExpr::Function { params, body, ret_type, captures, span: fn_span, .. },
+            value: TypedExpr::Function { params, body, ret_type, captures, span: fn_span, thread_bound, .. },
             ..
         } = stmt
         {
@@ -882,7 +943,7 @@ pub fn lower_import_module_with_imports(
                     register_default_adapters(fid, *slot, real_name, params, ret_type, *fn_span, &mut ctx);
                 }
                 lower_function_expr_with_id(
-                    Some(fid), None, mangled.as_deref(), params, body, ret_type, captures,
+                    Some(fid), None, mangled.as_deref(), params, body, ret_type, captures, *thread_bound,
                     &mut host, &mut ctx,
                 );
             }
@@ -923,6 +984,8 @@ pub(crate) struct LowerCtx {
     functions: Vec<LinFunction>,
     pending_functions: Vec<LinFunction>,
     func_counter: u32,
+    /// What each function may do that another step of a combinator chain could see.
+    effects: EffectIndex,
     /// Bindings made by lowering itself, numbered far above any source slot.
     synthetic_slots: usize,
     /// Sources `version_over_packed_source` has already decided to read tag-checked.
@@ -1033,6 +1096,13 @@ pub(crate) struct LowerCtx {
     /// statement, taken by `lower_function_expr_with_id`): the body's non-tail self-calls become
     /// direct calls (#736; the checker never captures a function in its own env).
     pub(crate) pending_self_slot: Option<usize>,
+    /// Functions whose closure values may not be handed to another thread (they reach a module `var`).
+    pub(crate) thread_bound_fns: std::collections::HashSet<FuncId>,
+    /// Module-level bindings whose use ties a function to this thread. A literal referring to one is
+    /// bound too, including those monomorphisation wrote after the checker marked the module.
+    pub(crate) thread_bound_slots: std::collections::HashSet<usize>,
+    /// `TypedModule::thread_bound_imports` of the module being lowered.
+    pub(crate) thread_bound_imports: std::collections::BTreeSet<usize>,
     /// Set while lowering a member of a mutually recursive local function group: the group and the
     /// member's pre-allocated function id.
     pub(crate) pending_group: Option<(std::rc::Rc<FnGroup>, FuncId)>,
@@ -1103,6 +1173,7 @@ impl LowerCtx {
             functions: Vec::new(),
             pending_functions: Vec::new(),
             func_counter: 0,
+            effects: Default::default(),
             synthetic_slots: 0,
             tagged_source_slots: Default::default(),
             checked_source_slots: Default::default(),
@@ -1130,6 +1201,9 @@ impl LowerCtx {
             range3_spec_slots: std::collections::HashSet::new(),
             safe_callback_depth: 0,
             pending_self_slot: None,
+            thread_bound_fns: Default::default(),
+            thread_bound_slots: Default::default(),
+            thread_bound_imports: Default::default(),
             pending_group: None,
             packed_elem_slots: HashMap::new(),
             entry_lazy: HashMap::new(),

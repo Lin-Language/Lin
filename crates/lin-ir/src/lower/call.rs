@@ -10,7 +10,7 @@ use super::*;
 /// (so an AST-compiled higher-order callee receives a raw value), bypassing the uniform
 /// boxed-return ABI.
 pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
-    if let (TypedExpr::Function { name, params, body, ret_type, captures, .. },
+    if let (TypedExpr::Function { name, params, body, ret_type, captures, thread_bound, .. },
             Some(Type::Function { params: cb_params, ret: cb_ret, .. })) = (a, param_ty)
     {
         // Only force a concrete return when the callback's params are ALSO concrete. If any
@@ -19,7 +19,7 @@ pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &m
         // closure must keep the uniform boxed ABI, not a forced concrete return.
         let concrete_params = cb_params.iter().all(|p| !is_union_ty(p));
         if concrete_params && !is_union_ty(cb_ret) && !matches!(**cb_ret, Type::Null | Type::Never) {
-            return lower_callback_arg(cb_ret, name.as_deref(), params, body, ret_type, captures, builder, ctx);
+            return lower_callback_arg(cb_ret, name.as_deref(), params, body, ret_type, captures, *thread_bound, builder, ctx);
         }
     }
     // Sum-variant literal → unboxed-sum param (#206): build the packed `SumNode` DIRECTLY, moving
@@ -1084,7 +1084,7 @@ fn lower_fused_total(
     if !matches!(list.ty(), Type::Array(elem) if *elem == *result_type) {
         return None;
     }
-    let (_, stages) = extract_fuse_chain(list, builder, ctx);
+    let (_, stages) = extract_fuse_chain(list, &Effects::default(), builder, ctx);
     // The fused loop builds each `flatMap` inner list, which costs far more than adding up the
     // finished list. A float fold that skips filtered elements waits on the previous addition for
     // every element, kept or not, and loses to adding up the finished list on large inputs.
@@ -1115,6 +1115,7 @@ fn lower_fused_total(
         TypedExpr::IntLit(unit, result_type.clone(), span)
     };
     let fold = TypedExpr::Function {
+        thread_bound: false,
         name: None,
         params: params.to_vec(),
         body: Box::new(step),

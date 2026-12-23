@@ -213,16 +213,23 @@ val s = suite("std/csv", [
     expect(stringify([])).toBe("")
   ]),
 
+  test("stringify quotes CR and doubles every quote", () => [
+    expect(stringify([["a\rb", "\"", "\"\"x\""]])).toBe("\"a\rb\",\"\"\"\",\"\"\"\"\"x\"\"\"\n")
+  ]),
+
+  test("stringify keeps spaces, empty fields, empty rows and non-ASCII", () => [
+    expect(stringify([[" a ", "", "é€"], [], [""]])).toBe(" a ,,é€\n\n\n")
+  ]),
+
+  test("stringify joins with the whole delimiter and quotes on its first byte", () => [
+    expect(stringify([["a", "b|c", "d"]], { "delimiter": "||" })).toBe("a||\"b|c\"||d\n")
+  ]),
+
   test("stringify TSV delimiter", () => [
     expect(stringify([["a", "b"]], { "delimiter": "\t" })).toBe("a\tb\n")
   ]),
 
   // ── stringifyRecords ────────────────────────────────────────────────────────
-  // Column order follows the map's key-iteration order. For Lin's typed `{ String: String }` maps
-  // that is the runtime's hash order, NOT first-seen insertion order (a deviation from the proposal
-  // — see csv.lin; typed maps do not preserve insertion order today). The values must still be
-  // correctly associated and the output must round-trip; we assert that via parseWithHeader rather
-  // than a fixed header string.
   test("stringifyRecords emits a header and one row per record", () =>
     val recs: { String: String }[] = [{ "name": "Ada", "age": "36" }, { "name": "Bob", "age": "30" }]
     val out = stringifyRecords(recs)
@@ -233,6 +240,20 @@ val s = suite("std/csv", [
       expect(recField(parseWithHeader(out), 1, "age")).toBe("30")
     ]
   ),
+
+  test("stringifyRecords writes columns in first-seen order", () => [
+    expect(stringifyRecords([{ "b": "1", "a": "x,y" }, { "c": "3", "a": "2" }])).toBe("b,a,c\n1,\"x,y\",\n,2,3\n")
+  ]),
+
+  test("stringifyRecords columns choose the columns and their order", () => [
+    expect(
+      stringifyRecords([{ "b": "1", "a": "x,y" }, { "a": "2" }], { "columns": ["a", "b"] })
+    ).toBe("a,b\n\"x,y\",1\n2,\n"),
+    expect(stringifyRecords([{ "b": "1", "a": "2" }], { "columns": ["z", "a"] })).toBe("z,a\n,2\n"),
+    expect(stringifyRecords([{ "b": "1", "a": "2" }], { "columns": ["b"], "delimiter": ";" })).toBe("b\n1\n"),
+    expect(stringifyRecords([{ "b": "1", "a": "2" }], { "columns": [] })).toBe("b,a\n1,2\n"),
+    expect(stringifyRecords([], { "columns": ["a"] })).toBe("")
+  ]),
 
   test("stringifyRecords union of keys, missing column -> empty field", () =>
     val recs: { String: String }[] = [{ "a": "1" }, { "a": "2", "b": "y" }]
