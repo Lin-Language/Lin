@@ -12429,3 +12429,25 @@ print(range(0, {n}).map(i => f(i)).reduce("", (a, s) => s))
         assert_eq!(out, expected);
     }
 }
+
+/// A value a global record was initialised with is immortal, so overwriting it must not be reported as
+/// a leak, in a program with no threads as well (#1235).
+#[test]
+fn replacing_a_value_held_by_an_imported_global_record_is_not_a_leak() {
+    let lib = r#"export val st: { "xs": Int32[], "s": String[] } = { "xs": [10, 20, 30], "s": ["a"] }
+export val swap = (n: Int32, x: Int32): Int32 =>
+  st["xs"] = [x, n]
+  st["s"] = ["b"]
+  return x + n
+export val swapper = swap(1,)
+"#;
+    let src = r#"import { print } from "std/io"
+import { swapper } from "./{LIB}"
+print(swapper(3))
+"#;
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case_lib(src, Some(lib), asan, asan) {
+            assert_eq!(out, vec!["4"], "asan={asan}");
+        }
+    }
+}
