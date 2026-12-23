@@ -333,6 +333,7 @@ fn collect_initial_nonneg_params(module: &LinModule) -> HashMap<FuncId, Vec<bool
             targets.extend(desc.entries.iter().copied());
         }
         targets.extend(module.default_descriptors.keys().copied());
+        targets.extend(module.partially_applied());
         targets
     };
 
