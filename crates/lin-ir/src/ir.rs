@@ -478,13 +478,13 @@ pub enum Instruction {
     /// OWNS one reference per owning capture, so `lin_closure_release` drops it on free. The
     /// lowerer fills these (it knows `is_mutable` + the capture type); cell-pointer captures are
     /// `CaptureRelease::None` (borrow-only — the cell has its own lifecycle).
-    MakeClosure { dst: Temp, func: FuncId, captures: Vec<Temp>, capture_kinds: Vec<CaptureRelease>, ret_ty: Type },
+    MakeClosure { dst: Temp, func: FuncId, captures: Vec<Temp>, capture_kinds: Vec<CaptureRelease>, ret_ty: Type, thread_bound: bool },
     /// result = closure value wrapping an EXTERNAL named function symbol (an imported
     /// top-level function or FFI symbol) referenced as a value rather than called. `sym`
     /// is the mangled/foreign symbol; `ty` is the function's full Lin type (params + ret)
     /// so codegen can build the capture-less boxed-ABI wrapper. Mirrors `MakeClosure` for a
     /// local function, but the callee is resolved by symbol name, not FuncId.
-    MakeNamedClosure { dst: Temp, sym: String, ty: Type },
+    MakeNamedClosure { dst: Temp, sym: String, ty: Type, thread_bound: bool },
     /// result = { fields... }  — allocates object on heap.
     ///
     /// `stack` (sealed-records Stage 4): when `true`, this constructs an all-scalar SEALED record
