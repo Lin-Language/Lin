@@ -39,7 +39,7 @@ pub(crate) fn match_zip_callback(
     builder: &FuncBuilder,
     ctx: &LowerCtx,
 ) -> Option<ZipCallback> {
-    let receiver = peel_combinator_coerce(receiver, builder, ctx);
+    let receiver = peel_receiver(receiver, builder, ctx);
     let TypedExpr::Call { func, args, partial: false, .. } = receiver else { return None };
     let TypedExpr::LocalGet { slot, .. } = func.as_ref() else { return None };
     let is_zip = ctx.combinator_spec_slots.get(slot) == Some(&"zip")
@@ -245,6 +245,17 @@ fn other_library_callee(func: &TypedExpr, ctx: &LowerCtx) -> Option<String> {
     (sym.starts_with("std_") && !ctx.replaced_syms.contains(sym)).then(|| sym.clone())
 }
 
+/// [`peel_combinator_coerce`], also unwrapping `zip`. Over records it is the type-erased `zip`, whose
+/// list of erased pairs is converted to the list of record pairs the chain reads.
+fn peel_receiver<'a>(e: &'a TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> &'a TypedExpr {
+    if let TypedExpr::Coerce { expr: inner, from: Type::Array(_), to: Type::Array(_), .. } = e {
+        if matches!(inner.as_ref(), TypedExpr::Call { func, .. } if callee(func, builder, ctx).as_deref() == Some("zip")) {
+            return inner;
+        }
+    }
+    peel_combinator_coerce(e, builder, ctx)
+}
+
 /// A `map` or `filter` call of a rewritten chain: its parts, and whether it is a `map`.
 struct Link<'a> {
     func: &'a TypedExpr,
@@ -275,9 +286,9 @@ pub(crate) fn rewrite_zip_chain(
     if name == "zipWith" {
         return rewrite_zip_with(args, result_type, span, builder, ctx);
     }
-    let mut base = peel_combinator_coerce(args.first()?, builder, ctx);
+    let mut base = peel_receiver(args.first()?, builder, ctx);
     while let Some(found) = link(base, builder, ctx) {
-        base = peel_combinator_coerce(&found.args[0], builder, ctx);
+        base = peel_receiver(&found.args[0], builder, ctx);
     }
     let TypedExpr::Call { func: zip, args: lists, partial: false, .. } = base else { return None };
     let [a, b] = lists.as_slice() else { return None };
@@ -295,9 +306,9 @@ pub(crate) fn rewrite_zip_chain(
     };
     let mut links = Vec::new();
     let ending = link(&outer, builder, ctx).is_none();
-    let mut cur = if ending { peel_combinator_coerce(&args[0], builder, ctx) } else { &outer };
+    let mut cur = if ending { peel_receiver(&args[0], builder, ctx) } else { &outer };
     while let Some(found) = link(cur, builder, ctx) {
-        cur = peel_combinator_coerce(&found.args[0], builder, ctx);
+        cur = peel_receiver(&found.args[0], builder, ctx);
         links.push(found);
     }
     links.reverse();
