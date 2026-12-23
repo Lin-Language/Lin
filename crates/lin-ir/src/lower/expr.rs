@@ -1804,17 +1804,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 });
             }
             if !super::narrowed_chain::holds_union_container(target) {
-                if !super::narrowed_chain::may_share_wider(target) {
-                    return checked;
-                }
-                let narrowed = builder.alloc_temp(Type::TypeVar(u32::MAX));
-                builder.emit(Instruction::CallIntrinsic {
-                    dst: narrowed,
-                    intrinsic: Intrinsic::Narrow { boxed: true, target: Box::new(target.clone()) },
-                    args: vec![checked],
-                    ret_ty: Type::TypeVar(u32::MAX),
-                });
-                return narrowed;
+                return checked;
             }
             let viewed = builder.alloc_temp(Type::TypeVar(u32::MAX));
             builder.emit(Instruction::CallIntrinsic {

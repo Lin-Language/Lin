@@ -350,6 +350,9 @@ unsafe fn validate(
             if len != count {
                 return Err(format!("expected an array of length {} at {}, got length {}", count, path, len));
             }
+            // What a declared list or tuple holds is already stored as its owner reads it.
+            let declared = !arr.is_null() && (*arr).elem_tag == 0xFF && !crate::shape::list_shape(arr).is_null();
+            let cx = Cx { plan: if declared { std::ptr::null_mut() } else { cx.plan }, ..cx };
             for i in 0..count {
                 let off = desc.u32_at(node + 5 + i * 4) as usize;
                 let elem = crate::array::lin_array_get_tagged(arr, i as i64);
@@ -425,6 +428,10 @@ unsafe fn validate(
                         cur += 2 + klen + 1 + 4;
                         // lin_record_get_field returns OWNED +1 box (or null for missing/null field).
                         let (declared, field_box) = crate::sealed::record_get_field_found(sealed, key.as_bytes());
+                        if !cx.plan.is_null() {
+                            let desc = *(sealed.add(16) as *const *const u8);
+                            crate::shape::stamp_field(desc, key.as_bytes(), field_box as *const TaggedVal);
+                        }
                         let field_present = !field_box.is_null()
                             && (*(field_box as *const TaggedVal)).tag != TAG_NULL;
                         if !field_present {
@@ -713,6 +720,9 @@ unsafe fn validate_record_as_map(
             return;
         }
         let boxed = crate::sealed::box_field_value(sealed as *mut u8, offset, nkind, nested);
+        if !cx.plan.is_null() {
+            crate::shape::stamp_field(named_desc, name_bytes, boxed as *const TaggedVal);
+        }
         let base_len = path.len();
         path.push('.');
         path.push_str(std::str::from_utf8_unchecked(name_bytes));

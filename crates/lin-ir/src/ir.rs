@@ -1021,6 +1021,8 @@ pub struct CopiedRecords {
     fields: std::collections::HashSet<Vec<String>>,
     /// A target holds a type whose records cannot be listed.
     any: bool,
+    /// A target holds a list of numbers or booleans, which a view may copy too.
+    flat_lists: bool,
 }
 
 impl CopiedRecords {
@@ -1038,7 +1040,11 @@ impl CopiedRecords {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty() && !self.any
+        self.fields.is_empty() && !self.any && !self.flat_lists
+    }
+
+    pub fn may_copy_flat_lists(&self) -> bool {
+        self.flat_lists || self.any
     }
 
     pub fn may_hold<'a>(&self, fields: impl Iterator<Item = &'a String>) -> bool {
@@ -1061,7 +1067,11 @@ impl CopiedRecords {
                 self.fields.insert(names);
                 fields.values().for_each(|t| self.add(t, named, seen));
             }
-            Type::Array(t) | Type::Map { value: t, .. } => self.add(t, named, seen),
+            Type::Array(t) => {
+                self.flat_lists |= t.is_flat_scalar() || matches!(**t, Type::Bool);
+                self.add(t, named, seen)
+            }
+            Type::Map { value: t, .. } => self.add(t, named, seen),
             Type::FixedArray(ts) | Type::Union(ts) => ts.iter().for_each(|t| self.add(t, named, seen)),
             Type::Named(name) => {
                 if !seen.contains(&name.as_str()) {

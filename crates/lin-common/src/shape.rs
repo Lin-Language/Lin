@@ -34,4 +34,7 @@ pub struct Shape {
     pub map: *const Shape,
     /// The named descriptor of an accepted record.
     pub record: *const u8,
+    /// A hash of the type the shape is of, or 0: shapes with the same hash are of one type, also
+    /// where the other fields cannot state it.
+    pub id: u64,
 }

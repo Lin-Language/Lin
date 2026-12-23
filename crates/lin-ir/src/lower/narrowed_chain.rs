@@ -84,20 +84,6 @@ fn escapes_as_other_storage(ty: &Type, records: bool) -> bool {
     }
 }
 
-/// Whether an `AnyVal` converted to `ty` may share a list or map its owner declared with wider
-/// elements.
-pub(crate) fn may_share_wider(ty: &Type) -> bool {
-    match ty {
-        Type::Array(e) => !e.is_any_val(),
-        Type::Map { value, .. } => !value.is_any_val(),
-        Type::FixedArray(es) => es.iter().any(|e| {
-            any_part(e, &mut Vec::new(), &|t| matches!(t, Type::Array(_) | Type::Map { .. } | Type::Object { .. } | Type::Named(_)))
-        }),
-        Type::Union(vs) => vs.iter().any(may_share_wider),
-        _ => false,
-    }
-}
-
 /// Whether `ty` is a list whose storage `is` accepts as it stands, but which its owner may have
 /// declared with wider elements.
 fn is_plain_list(ty: &Type) -> bool {
@@ -170,6 +156,15 @@ fn read_as(source: &TypedExpr, want: &Type, records: bool, builder: &mut FuncBui
     let mut value = lower_expr(source, builder, ctx);
     let mut from = source.ty();
     if escapes_as_other_storage(want, records) {
+        // Containers declared wider than `want` are swapped for copies first.
+        let narrowed = builder.alloc_temp(Type::TypeVar(u32::MAX));
+        builder.emit(Instruction::CallIntrinsic {
+            dst: narrowed,
+            intrinsic: Intrinsic::Narrow { boxed: true, target: Box::new(want.clone()) },
+            args: vec![value],
+            ret_ty: Type::TypeVar(u32::MAX),
+        });
+        value = narrowed;
         let boxed = builder.alloc_temp(Type::TypeVar(u32::MAX));
         builder.emit(Instruction::CallIntrinsic {
             dst: boxed,

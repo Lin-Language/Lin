@@ -1901,15 +1901,6 @@ impl<'ctx> Codegen<'ctx> {
                         .try_as_basic_value()
                         .unwrap_basic();
                 }
-                // Containers declared wider than `target` are swapped for copies first.
-                let narrowed = if *view { self.emit_view_narrow(value, target) } else { None };
-                let value = match narrowed {
-                    Some(narrowed) => {
-                        let unchanged = self.builder.build_is_null(narrowed, "narrow_same").unwrap();
-                        self.builder.select(unchanged, value.into_pointer_value(), narrowed, "narrowed").into()
-                    }
-                    None => value,
-                };
                 if *view
                     && (Self::holds_record_list(target, named_defs)
                         || Self::holds_union_container(target, named_defs)

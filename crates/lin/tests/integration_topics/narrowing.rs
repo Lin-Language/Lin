@@ -1133,26 +1133,6 @@ f(data)
     assert!(err.contains("fromJson"), "{err}");
 }
 
-// An implicit `AnyVal` conversion shares under the same rule as an `is` test.
-#[test]
-fn test_a_container_declared_wider_than_an_implicit_conversion_is_copied() {
-    let out = run(r#"
-import { print } from "std/io"
-import { push } from "std/array"
-val list: (String | Int32)[] = ["a"]
-val pair: [(String | Int32)[], Int32] = [["b"], 1]
-val f = (v: AnyVal, w: AnyVal) =>
-  val u: String[] = v
-  val t: [String[], Int32] = w
-  list.push(5)
-  val o = pair[0]
-  o.push(5)
-  print("${u} ${t}")
-f(list, pair)
-"#);
-    assert_eq!(out, [r#"["a"] [["b"], 1]"#]);
-}
-
 // A container that accepts no more than the test asks for is shared, and stays writable.
 #[test]
 fn test_a_container_that_fits_the_is_test_is_shared() {
@@ -1181,4 +1161,98 @@ h(shapeless)
 print("${typed} ${strs} ${shapeless}")
 "#);
     assert_eq!(out, [r#"{"q": {"x": 1, "k": "a"}, "n": {"x": 2, "k": "b"}} ["a", "z"] {"a": 1, "b": 2}"#]);
+}
+
+// Read back at the very type it was declared with, a container is the owner's own: writes through
+// either name are seen by both.
+#[test]
+fn test_a_value_tested_at_its_declared_type_is_shared_and_writable() {
+    let out = run(r#"
+import { print } from "std/io"
+import { push, set } from "std/array"
+type A = { "t": "a", "x": Int32 }
+type B = { "t": "b", "y": String }
+val any = (v: AnyVal): AnyVal => v
+
+val xs: (A | B)[] = [{ "t": "a", "x": 1 }]
+val a = any(xs)
+if a is (A | B)[] then
+  val t: (A | B)[] = a
+  t.push({ "t": "b", "y": "z" })
+  t[0] = { "t": "b", "y": "w" }
+print(xs)
+
+val m: { String: A | B } = {}
+val b = any(m)
+if b is { String: A | B } then
+  val t: { String: A | B } = b
+  t["k"] = { "t": "a", "x": 2 }
+print(m)
+
+val ts: [(Int32 | String)[], Int32] = [[1], 2]
+val c = any(ts)
+if c is [(Int32 | String)[], Int32] then
+  val u: [(Int32 | String)[], Int32] = c
+  val inner = u[0]
+  inner.push("s")
+print(ts)
+"#);
+    assert_eq!(out, [
+        r#"[{"t": "b", "y": "w"}, {"t": "b", "y": "z"}]"#,
+        r#"{"k": {"t": "a", "x": 2}}"#,
+        r#"[[1, "s"], 2]"#,
+    ]);
+}
+
+// Every write that changes a list in place faults on a read-only copy, whatever its storage.
+#[test]
+fn test_a_write_to_a_copied_list_is_never_lost() {
+    for (narrow, wide, seed, new) in [
+        ("Int8", "Int8 | String", "1", "2"),
+        ("UInt16", "UInt16 | String", "1", "2"),
+        ("Int32", "Int32 | String", "1", "2"),
+        ("Float64", "Float64 | String", "1.5", "2.5"),
+        ("Boolean", "Boolean | String", "true", "false"),
+        ("String", "String | Int32", r#""a""#, r#""b""#),
+    ] {
+        for write in ["t.push(e)", "t[0] = e", "t.set(0, e)"] {
+            let err = run_expecting_fault(&format!(
+                r#"
+import {{ push, set }} from "std/array"
+val any = (v: AnyVal): AnyVal => v
+val xs: ({wide})[] = [{seed}]
+val a = any(xs)
+if a is ({narrow})[] then
+  val t: ({narrow})[] = a
+  val e: {narrow} = {new}
+  {write}
+"#
+            ));
+            assert!(err.contains("fromJson"), "{narrow} {write}: {err}");
+        }
+    }
+}
+
+// A test may not change the storage of a list its owner declared wider.
+#[test]
+fn test_a_test_leaves_the_owner_able_to_write() {
+    for (owner, tested, value, write, expected) in [
+        (r#"{ "xs": (Int32 | String)[] }"#, r#"{ "xs": Int32[] }"#, r#"{ "xs": [1] }"#, r#"m["xs"][0] = "s""#, r#"{"xs": ["s"]}"#),
+        ("{ String: (Int32 | String)[] }", "{ String: Int32[] }", r#"{ "q": [1] }"#, r#"m["q"] = ["s"]"#, r#"{"q": ["s"]}"#),
+        ("[(Int32 | String)[], Int32]", "[Int32[], Int32]", "[[1], 2]", "val o = m[0]\no.push(\"s\")", r#"[[1, "s"], 2]"#),
+    ] {
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+val any = (v: AnyVal): AnyVal => v
+val m: {owner} = {value}
+val a = any(m)
+print(a is {tested})
+{write}
+print(m)
+"#
+        ));
+        assert_eq!(out[1], expected, "{owner} is {tested}");
+    }
 }
