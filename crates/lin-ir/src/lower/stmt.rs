@@ -297,6 +297,25 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                     publish_destructured_global(*binding_slot, dst, field_ty, builder, ctx);
                     continue;
                 }
+                // A record parameter specialised at a caller layout that types this field otherwise
+                // reads it at the layout's type and converts, as `o["k"]` does.
+                let held = match &dobj_ty {
+                    Type::Object { fields, sealed: true, .. } => fields.get(field_name).filter(|t| *t != field_ty),
+                    _ => None,
+                };
+                if let Some(held) = held {
+                    let read = TypedExpr::Index {
+                        object: Box::new(TypedExpr::LocalGet { slot: *obj_slot, ty: dobj_ty.clone(), span: Span::dummy() }),
+                        key: Box::new(TypedExpr::StringLit(field_name.clone(), Type::Str, Span::dummy())),
+                        result_type: held.clone(),
+                        span: Span::dummy(),
+                    };
+                    let converted = TypedExpr::Coerce { expr: Box::new(read), from: held.clone(), to: field_ty.clone(), span: Span::dummy() };
+                    let dst = lower_expr(&converted, builder, ctx);
+                    builder.slots.insert(*binding_slot, dst);
+                    publish_destructured_global(*binding_slot, dst, field_ty, builder, ctx);
+                    continue;
+                }
                 let _key_temp = builder.const_temp(Const::Str(field_name.clone()));
                 let dst = builder.alloc_temp(field_ty.clone());
                 builder.emit(Instruction::FieldGet {
