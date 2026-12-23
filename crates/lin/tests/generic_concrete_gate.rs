@@ -809,7 +809,7 @@ fn generic_number_bodies_match_master() {
     let next = AtomicUsize::new(0);
     // (key, generic, concrete)
     let results: Mutex<Vec<(String, Result<String, String>, Option<Result<String, String>>)>> = Mutex::new(Vec::new());
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(3);
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(8);
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| loop {
