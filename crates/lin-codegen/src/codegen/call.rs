@@ -720,7 +720,35 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.store(fn_gep, typed_fn);
     }
 
-    /// Nibble code (1..=12) of a scalar/string type admitted to the typed closure entry (v1 set).
+    /// Whether a call through a function value converts a `ty` to or from a box itself (the lowering's
+    /// `emit_closure_call`), so the typed entry never takes or returns one.
+    fn closure_sig_converted(ty: &Type) -> bool {
+        Self::is_sum_type(ty)
+            || Self::nr_like_fields(ty).is_some()
+            || Self::nullable_sum_type(ty).is_some()
+            || Self::flat_box_scalar_type(ty).is_some()
+    }
+
+    /// How a direct call holds a value of type `ty`, which is how the typed closure entry passes it:
+    /// two types with the same answer may stand for each other in a signature. `None` for a type the
+    /// entry does not take.
+    fn closure_sig_repr(ty: &Type) -> Option<String> {
+        if let Some(code) = Self::closure_sig_code(ty) {
+            return Some(code.to_string());
+        }
+        match ty {
+            Type::Never => None,
+            Type::TypeVar(n) if *n != u32::MAX => None,
+            _ if Self::closure_sig_converted(ty) => None,
+            _ if Self::sealed_fields(ty).is_some() => {
+                Self::same_slot_record_layout(ty, ty).then(|| Self::closure_sig_key(ty))
+            }
+            _ => Some(format!("{:?}", ty.erase_lambda_sets())),
+        }
+    }
+
+    /// Code (1..=15) of the representations that need no more of the type than its class: a scalar,
+    /// a string, `Null`, a boxed `TaggedVal*`, a closure.
     fn closure_sig_code(ty: &Type) -> Option<u32> {
         Some(match ty {
             Type::Int8 => 1,
@@ -735,24 +763,20 @@ impl<'ctx> Codegen<'ctx> {
             Type::Float64 => 10,
             Type::Bool => 11,
             Type::Str | Type::StrLit(_) => 12,
+            Type::Null => 13,
+            _ if Self::closure_sig_tagged(ty) => 14,
+            Type::Function { .. } => 15,
             _ => return None,
         })
     }
 
-    /// A packed record passed as a borrowed raw pointer: the typed entry takes it exactly as a direct
-    /// call does, so no box is built and nothing is released after the call.
-    fn closure_sig_record_param(ty: &Type) -> bool {
-        Self::sealed_fields(ty).is_some() && Self::same_slot_record_layout(ty, ty)
-    }
-
-    /// Parameter types that name the same closure signature: a packed record matches any record of its
-    /// layout (the name is only a label), every other type must be equal.
-    fn closure_sig_type_eq(a: &Type, b: &Type) -> bool {
-        let norm = |t: &Type| if matches!(t, Type::StrLit(_)) { Type::Str } else { t.clone() };
-        if Self::sealed_fields(a).is_some() && Self::sealed_fields(b).is_some() {
-            return a.layout_eq(b);
-        }
-        norm(a) == norm(b)
+    /// Whether a value of type `ty` is a `TaggedVal*`.
+    fn closure_sig_tagged(ty: &Type) -> bool {
+        let named = matches!(ty, Type::Union(ts) if ts.iter().any(|t| matches!(t, Type::Named(_))));
+        matches!(ty, Type::Union(_) | Type::TypeVar(u32::MAX))
+            && !named
+            && Self::is_union_type(ty)
+            && !Self::closure_sig_converted(ty)
     }
 
     fn closure_sig_key(t: &Type) -> String {
@@ -763,33 +787,42 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Signature id of a closure type admitted to the typed entry, or `None` when any parameter or
-    /// the return type falls outside it. Scalar/string signatures of up to six parameters get a nibble
-    /// encoding of the return type followed by the parameter types, so they are the same in every
-    /// module. A signature that also takes packed-record parameters is interned program-wide with the
-    /// top bit set, which keeps the two id spaces apart.
+    /// the return type falls outside it. A signature of up to six parameters that all have a code gets
+    /// a nibble encoding of the return type followed by the parameter types. Any other is interned
+    /// program-wide with the top bit set, which keeps the two id spaces apart.
     pub(crate) fn closure_sig_id(&mut self, params: &[Type], ret: &Type) -> Option<u32> {
-        let norm = |t: &Type| if matches!(t, Type::StrLit(_)) { Type::Str } else { t.clone() };
-        let mut id = Self::closure_sig_code(ret)?;
-        let nibble = params.len() <= 6 && params.iter().all(|p| Self::closure_sig_code(p).is_some());
-        if nibble {
-            for p in params {
-                id = (id << 4) | Self::closure_sig_code(p)?;
-            }
-            return Some(id);
-        }
-        if !params.iter().all(|p| Self::closure_sig_code(p).is_some() || Self::closure_sig_record_param(p)) {
+        // A record is returned as a box, like the converted types.
+        if Self::sealed_fields(ret).is_some() {
             return None;
         }
-        let key = format!("{}->{:?}", params.iter().map(Self::closure_sig_key).collect::<Vec<_>>().join(","), norm(ret));
+        if params.len() <= 6 {
+            let nibble = params.iter().try_fold(Self::closure_sig_code(ret).unwrap_or(0), |id, p| {
+                Some((id << 4) | Self::closure_sig_code(p)?)
+            });
+            if let (Some(id), Some(_)) = (nibble, Self::closure_sig_code(ret)) {
+                return Some(id);
+            }
+        }
+        let reprs = params.iter().map(Self::closure_sig_repr).collect::<Option<Vec<_>>>()?;
+        let key = format!("{}->{}", reprs.join(";"), Self::closure_sig_repr(ret)?);
         let next = 0x8000_0000 | self.closure_sig_intern.len() as u32;
         Some(*self.closure_sig_intern.entry(key).or_insert(next))
+    }
+
+    /// Whether a function returning `ret` returns nothing at the LLVM level.
+    fn closure_sig_void(ret: &Type) -> bool {
+        matches!(ret, Type::Null | Type::Never)
     }
 
     pub(crate) fn typed_closure_fn_type(&self, params: &[Type], ret: &Type) -> inkwell::types::FunctionType<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let mut tys: Vec<BasicMetadataTypeEnum<'ctx>> = vec![ptr_ty.into()];
         tys.extend(params.iter().map(|t| self.llvm_param_type(t)));
-        self.llvm_type(ret).fn_type(&tys, false)
+        if Self::closure_sig_void(ret) {
+            self.context.void_type().fn_type(&tys, false)
+        } else {
+            self.llvm_type(ret).fn_type(&tys, false)
+        }
     }
 
     /// The typed entry `(env, T...) -> R` of a closure whose body is `body_fn`, for the declared
@@ -810,35 +843,33 @@ impl<'ctx> Codegen<'ctx> {
         body_ret: &Type,
     ) -> Option<(u32, PointerValue<'ctx>)> {
         let id = self.closure_sig_id(params, ret)?;
-        let norm = |t: &Type| if matches!(t, Type::StrLit(_)) { Type::Str } else { t.clone() };
-        // Types that lower to the same LLVM integer (Int32/UInt32, ...) must match exactly: the
-        // boxed wrapper converts by Lin type, so a signedness mismatch has to stay on that path.
-        if params.len() != body_params.len() || params.iter().zip(body_params).any(|(d, b)| !Self::closure_sig_type_eq(d, b)) {
+        // Representations, not LLVM types: every pointer lowers alike, and so do `Int32` and `UInt32`.
+        let same = |a: &Type, b: &Type| Self::closure_sig_repr(a).is_some_and(|k| Some(k) == Self::closure_sig_repr(b));
+        if params.len() != body_params.len() || !params.iter().zip(body_params).all(|(d, b)| same(d, b)) {
             return None;
         }
         let body_returns_boxed = matches!(body_ret, Type::TypeVar(u32::MAX));
-        if !body_returns_boxed && norm(body_ret) != norm(ret) {
+        if !body_returns_boxed && !same(body_ret, ret) {
             return None;
         }
         let typed_ty = self.typed_closure_fn_type(params, ret);
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
-        let plain_tys: Vec<BasicMetadataTypeEnum<'ctx>> = params.iter().map(|t| self.llvm_param_type(t)).collect();
-        let (unbox_result, prefix) = if has_env {
-            if !body_returns_boxed && body_fn.get_type() == typed_ty {
-                return Some((id, body_fn.as_global_value().as_pointer_value()));
-            }
-            let mut boxed_tys: Vec<BasicMetadataTypeEnum<'ctx>> = vec![ptr_ty.into()];
-            boxed_tys.extend(plain_tys.iter().cloned());
-            if !body_returns_boxed || body_fn.get_type() != ptr_ty.fn_type(&boxed_tys, false) {
-                return None;
-            }
-            (true, "__cls_typedu_")
+        let mut body_tys: Vec<BasicMetadataTypeEnum<'ctx>> = if has_env { vec![ptr_ty.into()] } else { vec![] };
+        body_tys.extend(params.iter().map(|t| self.llvm_param_type(t)));
+        let body_ty = if body_returns_boxed {
+            ptr_ty.fn_type(&body_tys, false)
+        } else if Self::closure_sig_void(ret) {
+            self.context.void_type().fn_type(&body_tys, false)
         } else {
-            if body_returns_boxed || body_fn.get_type() != self.llvm_type(ret).fn_type(&plain_tys, false) {
-                return None;
-            }
-            (false, "__cls_typed_")
+            self.llvm_type(ret).fn_type(&body_tys, false)
         };
+        if body_fn.get_type() != body_ty {
+            return None;
+        }
+        if has_env && !body_returns_boxed {
+            return Some((id, body_fn.as_global_value().as_pointer_value()));
+        }
+        let prefix = if body_returns_boxed { "__cls_typedu_" } else { "__cls_typed_" };
         let name = format!("{}{}_{}", prefix, id, body_fn.get_name().to_str().ok()?);
         if let Some(existing) = self.module.get_function(&name) {
             return Some((id, existing.as_global_value().as_pointer_value()));
@@ -855,15 +886,25 @@ impl<'ctx> Codegen<'ctx> {
             .map(|i| wf.get_nth_param(i as u32).unwrap().into())
             .collect();
         let call = self.builder.call(body_fn, &fwd, "tfwd");
-        let rv = call.try_as_basic_value().unwrap_basic();
-        let out = if unbox_result {
-            let r = self.unbox_tagged_val_to_type(rv, ret);
-            self.free_indirect_ret_shell(rv, ret);
-            r
-        } else {
-            rv
-        };
-        self.builder.r#return(Some(&out));
+        let rv = call.try_as_basic_value().basic();
+        match rv {
+            Some(rv) if Self::closure_sig_void(ret) => {
+                // The body hands its caller an owned box that no one reads.
+                self.builder.call(self.rt.tagged_release, &[rv.into()], "");
+                self.builder.r#return(None);
+            }
+            Some(rv) if body_returns_boxed => {
+                let out = self.unbox_tagged_val_to_type(rv, ret);
+                self.free_indirect_ret_shell(rv, ret);
+                self.builder.r#return(Some(&out));
+            }
+            Some(rv) => {
+                self.builder.r#return(Some(&rv));
+            }
+            None => {
+                self.builder.r#return(None);
+            }
+        }
         if let Some(sb) = saved_block {
             self.builder.position_at_end(sb);
         }
@@ -889,8 +930,8 @@ impl<'ctx> Codegen<'ctx> {
         if params.len() != arg_tys.len() {
             return None;
         }
-        let norm = |t: &Type| if matches!(t, Type::StrLit(_)) { Type::Str } else { t.clone() };
-        if norm(ret) != norm(ret_ty) || params.iter().zip(arg_tys).any(|(p, a)| !Self::closure_sig_type_eq(p, a)) {
+        let same = |a: &Type, b: &Type| Self::closure_sig_repr(a).is_some_and(|k| Some(k) == Self::closure_sig_repr(b));
+        if !same(ret, ret_ty) || !params.iter().zip(arg_tys).all(|(p, a)| same(p, a)) {
             return None;
         }
         self.closure_sig_id(params, ret)
