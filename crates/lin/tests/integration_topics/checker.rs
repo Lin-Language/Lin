@@ -5510,7 +5510,7 @@ fn test_a_function_of_too_many_parameters_names_the_arities_accepted() {
     let err = run_expect_err(
         "import { map } from \"std/iter\"\nval f = (a: Int32, b: Int32, c: Int32) => a\nval x = [1].map(f)\n",
     );
-    assert!(err.contains("a function with at most 2 parameters but found 3"), "{err}");
+    assert!(err.contains("a function with 0 to 2 parameters but found 3"), "{err}");
     let err = run_expect_err(
         "val g = (h: (Int32) => Int32) => h(1)\nval g = (h: (Int32, Int32) => Int32, s: String) => h(1, 2)\n\
          val f = (a: Int32, b: Int32, c: Int32) => a\nval x = g(f)\n",

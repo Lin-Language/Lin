@@ -1380,11 +1380,16 @@ fn explain_walk(
             Type::Function { params: vp, ret: vr, .. },
             Type::Function { params: tp, ret: tr, .. },
         ) => {
-            // A function may take fewer parameters than the arguments it is given.
-            if vp.len() > tp.len() {
+            // A function may leave off the trailing `Int32` indexes it is given, and nothing else.
+            let fewest = tp.len() - tp.iter().rev().take_while(|t| **t == Type::Int32).count();
+            if vp.len() > tp.len() || vp.len() < fewest {
+                let accepted = match tp.len() - fewest {
+                    0 => tp.len().to_string(),
+                    1 => format!("{fewest} or {}", tp.len()),
+                    _ => format!("{fewest} to {}", tp.len()),
+                };
                 out.push(format!(
-                    "expected a function with at most {} parameter{} but found {}",
-                    tp.len(),
+                    "expected a function with {accepted} parameter{} but found {}",
                     if tp.len() == 1 { "" } else { "s" },
                     vp.len()
                 ));
