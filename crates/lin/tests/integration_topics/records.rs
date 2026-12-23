@@ -13028,3 +13028,208 @@ print(toString(found))
     let body = body.join("\n");
     assert!(body.contains("sarr_fld"), "the predicate is not handed the record in place:\n{body}");
 }
+
+// A field written beside a spread is checked as the field of the record the literal is wanted as.
+const WRITTEN_BESIDE_A_SPREAD: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+type N = { "id": Int32, "m": { String: Int32 }, "w": Int64, "f": Float64, "xs": Float64[], "o": Int64 | Null }
+type H = { "inner": N, "n": Int32 }
+type U = { "tag": Int32, "w": Int64 }
+type V = { "name": String, "f": Float64 }
+type G<X> = { "v": X, "w": Int64 }
+type T = { "w": Int64 | String, "o": Int64 | Boolean }
+
+val n: N = { "id": 1, "m": { "a": 1 }, "w": 1, "f": 1.0, "xs": [1.5], "o": null }
+val ret = (p: N): N => { ...p, "w": 3, "o": 4 }
+val show = (p: N): String => "${p["w"]} ${p["f"]}"
+val generic = <X>(p: G<X>, x: X): G<X> => { ...p, "v": x, "w": 2 }
+val cond = (x: Boolean): N => if x then { ...n, "w": 13 } else { ...n, "w": 14 }
+
+print(toString({ ...n, "w": 2 }))
+val a: N = { ...n, "w": 2 }
+val b: N = { ...n, "f": 2 }
+val c: N = { ...n, "xs": [1, 2] }
+val d: N = { ...n, "m": { "z": 2 } }
+val e: N = { ...n, "m": {} }
+print(toString(a))
+print(toString(b))
+print(toString(c))
+print(toString(d))
+print(toString(e))
+print(toString(ret(n)))
+print(show({ ...n, "w": 4, "f": 4 }))
+val h: H = { "inner": n, "n": 0 }
+val nested: H = { ...h, "inner": { ...h["inner"], "w": 9 } }
+print(toString(nested["inner"]["w"]))
+val list: N[] = [{ ...n, "w": 5 }, { ...n, "f": 6 }]
+print("${list[0]["w"]} ${list[1]["f"]}")
+val byName: { String: N } = { "k": { ...n, "w": 7 } }
+print(toString(byName["k"]))
+val literal: N = { ...n, ...{ "w": 8, "f": 8 } }
+print(toString(literal))
+val hidden: N = { "w": 2, ...n }
+print(toString(hidden))
+val nullable: N | Null = { ...n, "w": 10 }
+val either: N | String = { ...n, "w": 11 }
+print(toString(nullable))
+print(toString(either))
+val u: U = { "tag": 1, "w": 1 }
+val oneOf: U | V = { ...u, "w": 12 }
+print(toString(oneOf))
+print(toString(generic({ "v": "s", "w": 1 }, "t")))
+val t: T = { "w": 1, "o": true }
+val t2: T = { ...t, "w": 2, "o": 3 }
+print(toString(t2))
+print(toString(cond(true)))
+type A = { "t": "a", "k": Tagged | Null, "w": Int64 }
+type B = { "t": "b", "k": Tagged | Null, "w": Int64 }
+type C = { "t": "c", "k": Tagged | Null, "w": Int64 }
+type Tagged = A | B | C
+val tagged: A = { "t": "a", "k": null, "w": 1 }
+val kept: Tagged = { ...tagged, "w": 2 }
+val retagged: Tagged = { ...tagged, "t": "b", "w": 3, "k": { ...tagged, "w": 4 } }
+val third: Tagged = { ...tagged, "t": "c", "w": 5 }
+print(toString(kept))
+print(toString(retagged))
+print(toString(third))
+"#;
+
+#[test]
+fn test_a_field_written_beside_a_spread_takes_the_expected_type() {
+    let rest = r#""xs": [1.5], "o": null}"#;
+    let n = |m: &str, w: i32, f: &str| format!(r#"{{"id": 1, "m": {m}, "w": {w}, "f": {f}, {rest}"#);
+    let a = r#"{"a": 1}"#;
+    let expected = [
+        n(a, 2, "1.0"),
+        n(a, 2, "1.0"),
+        n(a, 1, "2.0"),
+        n(a, 1, "1.0").replace("[1.5]", "[1.0, 2.0]"),
+        n(r#"{"z": 2}"#, 1, "1.0"),
+        n("{}", 1, "1.0"),
+        n(a, 3, "1.0").replace("null", "4"),
+        "4 4.0".to_string(),
+        "9".to_string(),
+        "5 6.0".to_string(),
+        n(a, 7, "1.0"),
+        n(a, 8, "8.0"),
+        n(a, 1, "1.0"),
+        n(a, 10, "1.0"),
+        n(a, 11, "1.0"),
+        r#"{"tag": 1, "w": 12}"#.to_string(),
+        r#"{"v": "t", "w": 2}"#.to_string(),
+        r#"{"w": 2, "o": 3}"#.to_string(),
+        n(a, 13, "1.0"),
+        r#"{"t": "a", "k": null, "w": 2}"#.to_string(),
+        r#"{"t": "b", "k": {"t": "a", "k": null, "w": 4}, "w": 3}"#.to_string(),
+        r#"{"t": "c", "k": null, "w": 5}"#.to_string(),
+    ];
+    assert_eq!(run(WRITTEN_BESIDE_A_SPREAD), expected);
+    if let Some(out) = run_asan_case(WRITTEN_BESIDE_A_SPREAD, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
+fn test_a_written_field_beside_a_spread_is_built_without_a_map() {
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+type N = { "id": Int32, "w": Int64, "f": Float64, "xs": Float64[] }
+val n: N = { "id": 1, "w": 1, "f": 1.0, "xs": [] }
+val a: N = { ...n, "w": 2 }
+val b: N = { ...a, "f": 2, "xs": [1] }
+val c: N = { ...b, ...{ "w": 3 } }
+print("${c}")
+"#,
+    );
+    assert!(!ir.contains("call void @lin_map_merge"), "a converted field went through a map");
+}
+
+#[test]
+fn test_a_wrong_field_beside_a_spread_is_named() {
+    let decls = r#"type N = { "id": Int32, "w": Int64, "m": { String: Int32 } }
+val n: N = { "id": 1, "w": 1, "m": {} }
+"#;
+    for (literal, field) in [
+        (r#"{ ...n, "w": "no" }"#, "field \"w\""),
+        (r#"{ ...n, "m": { "z": "no" } }"#, "field \"m\""),
+        (r#"{ ...n, ...{ "w": "no" } }"#, "field \"w\""),
+    ] {
+        let (ok, err) = check_source(&format!("{decls}val a: N = {literal}\n"));
+        assert!(!ok && err.contains(field), "{literal}: {err}");
+    }
+}
+
+/// Whether `lin check` accepts `source`, failing if it has not answered in 20 seconds.
+fn check_answers(source: &str) -> bool {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let path = ws.join(format!("target/lin_check_nested_{}_{id}.lin", std::process::id()));
+    fs::write(&path, source).unwrap();
+    let mut child = lin_cmd()
+        .args(["check", path.to_str().unwrap()])
+        .current_dir(&ws)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed().as_secs() >= 20 {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("check did not finish:\n{source}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let _ = fs::remove_file(&path);
+    status.success()
+}
+
+// Each level of a nested literal is checked a bounded number of times, whatever it is wanted as.
+#[test]
+fn test_deeply_nested_literals_are_checked_once_per_level() {
+    let tagged = r#"type A = { "t": "a", "k": T | Null, "w": Int64 }
+type B = { "t": "b", "k": T | Null, "w": Int64 }
+type C = { "t": "c", "k": T | Null, "w": Int64 }
+type T = A | B | C
+val a: A = { "t": "a", "k": null, "w": 1 }
+val id = <X>(x: X): X => x
+"#;
+    let record = r#"type T = { "k": T | Null, "w": Int64 }
+val a: T = { "k": null, "w": 1 }
+val id = (n: T): T => n
+"#;
+    let holders = r#"type T = { "k": T[], "m": { String: T }, "w": Int64 }
+val a: T = { "k": [], "m": {}, "w": 1 }
+"#;
+    // The declarations, the innermost value, and what goes around the value below.
+    let spreads = [
+        (record, "null", r#"{ ...a, "w": 2, "k": "#, " }"),
+        (tagged, "null", r#"{ ...a, "w": 2, "k": "#, " }"),
+        (tagged, "a", r#"{ ...id("#, r#"), "w": 2 }"#),
+        (holders, "a", r#"{ ...a, "w": 2, "k": ["#, "] }"),
+        (holders, "a", r#"{ ...a, "w": 2, "m": { "z": "#, " } }"),
+        (record, "a", r#"{ ...a, "w": 2, "k": id("#, ") }"),
+        (tagged, "null", r#"{ "t": "a", "w": 2, "k": "#, " }"),
+    ];
+    for (decls, innermost, before, after) in spreads {
+        let nested = |leaf: &str| {
+            let value = (0..30).fold(leaf.to_string(), |value, _| format!("{before}{value}{after}"));
+            format!("{decls}val x: T = {value}\n")
+        };
+        assert!(check_answers(&nested(innermost)), "{before}");
+        assert!(!check_answers(&nested(r#"{ ...a, "k": "no" }"#)), "a wrong value under {before}");
+    }
+    // Two records nothing tells apart: the mismatch is refuted against both at every level.
+    let alike = r#"type P = { "k": T | Null, "w": Int64 }
+type Q = { "k": T | Null, "w": Float64 }
+type T = P | Q
+"#;
+    let value = (0..30).fold("null".to_string(), |v, _| format!(r#"{{ "w": 2, "k": {v} }}"#));
+    assert!(!check_answers(&format!("{alike}val x: T = {value}\n")));
+}

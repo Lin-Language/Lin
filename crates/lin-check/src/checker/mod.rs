@@ -336,6 +336,9 @@ pub struct Checker {
     /// expected type for the receiver call, propagating through method chains). When `None` (or it
     /// fails to determine a param), inference falls back to today's bottom-up, argument-driven path.
     expected_call_result: Option<Type>,
+    /// Field values written beside a spread that did not check as the expected field type.
+    failed_written_fields: Vec<((Span, Span), Type)>,
+    written_field_depth: u32,
     /// The last call error that a retry under its `is`-proven arguments did not clear, with the
     /// slots that were narrowed. An enclosing call that would narrow no others need not retry it,
     /// which would otherwise double the work at every level of nesting.
@@ -572,6 +575,8 @@ impl Checker {
             plain_sum_field_reads: false,
             raw_type_decls: std::collections::HashMap::new(),
             expected_call_result: None,
+            failed_written_fields: Vec::new(),
+            written_field_depth: 0,
             failed_narrowed_retry: None,
             seed_hint_only: false,
             check_callback_body: false,

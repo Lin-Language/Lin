@@ -1523,7 +1523,7 @@ impl Checker {
             self.expected_call_result = saved;
             r?
         } else {
-            self.infer_expr(expr)?
+            self.infer_spread_literal(expr, expected)?
         };
         let inferred = if matches!(inferred, TypedExpr::If { .. } | TypedExpr::Match { .. } | TypedExpr::Block { .. }) {
             self.settle_anyval(inferred, expected)?
@@ -3989,6 +3989,104 @@ impl Checker {
     }
 
     pub(crate) fn infer_object(&mut self, fields: &[ObjectField], span: Span) -> Result<TypedExpr, Diagnostic> {
+        self.infer_object_with(fields, span, None, Vec::new())
+    }
+
+    /// The records a literal with a spread may be written as where `expected` is wanted.
+    fn spread_targets(&self, expected: &Type) -> Vec<Type> {
+        match expected {
+            Type::Object { .. } => vec![expected.clone()],
+            Type::Named(n) => match self.expand_alias_record(n) {
+                Some(Type::Named(body)) if body == *n => Vec::new(),
+                Some(body) => self.spread_targets(&body),
+                None => Vec::new(),
+            },
+            Type::Union(variants) => match self.literal_target_members(variants) {
+                Some(members) if !members.iter().any(|m| matches!(m, Type::Map { .. })) => {
+                    members.into_iter().filter(|m| matches!(m, Type::Object { .. })).collect()
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// Infer a literal with a spread, giving what it writes the field types of the record it is
+    /// wanted as. With a union, that is the one member the literal fits.
+    fn infer_spread_literal(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
+        let Expr::Object(fields, span, _) = expr else { return self.infer_expr(expr) };
+        if !fields.iter().any(|f| matches!(f, ObjectField::Spread(_))) {
+            return self.infer_expr(expr);
+        }
+        let mut targets = self.spread_targets(expected);
+        if targets.is_empty() {
+            return self.infer_expr(expr);
+        }
+        let mut spreads = Vec::new();
+        if targets.len() > 1 {
+            spreads = self.type_leading_spreads(fields)?;
+            let mut seen = std::collections::HashMap::new();
+            let complete = self.seen_fields(fields, &spreads, &mut seen);
+            targets.retain(|target| Self::record_admits(target, |key| seen.get(key).cloned(), complete));
+        }
+        let wanted = match targets.as_slice() {
+            [Type::Object { fields: wanted, .. }] => Some(wanted),
+            _ => None,
+        };
+        let typed = self.infer_object_with(fields, *span, wanted, spreads)?;
+        if self.record_expr_types {
+            self.expr_type_records.push((expr.span(), expr.full_span(), typed.ty()));
+        }
+        Ok(typed)
+    }
+
+    /// A field value written beside a spread, checked as the field `want` of a record literal
+    /// where it can be. A value that does not fit keeps its own type, so the mismatch is reported
+    /// against the whole literal.
+    fn infer_written_field(&mut self, value: &Expr, want: Option<&Type>) -> Result<(TypedExpr, Type), Diagnostic> {
+        let Some(want) = want.filter(|w| w.is_any_val() || !w.contains_type_var()) else {
+            let typed = self.infer_expr(value)?;
+            let ty = typed.ty();
+            return Ok((typed, ty));
+        };
+        let outermost = self.written_field_depth == 0;
+        self.written_field_depth += 1;
+        let result = self.check_written_field(value, want);
+        self.written_field_depth -= 1;
+        if outermost {
+            self.failed_written_fields.clear();
+        }
+        result
+    }
+
+    /// A value that failed as `want` is not checked again while an enclosing field is retried:
+    /// each level checking it twice would double the work with every level of nesting.
+    fn check_written_field(&mut self, value: &Expr, want: &Type) -> Result<(TypedExpr, Type), Diagnostic> {
+        let at = (value.span(), value.full_span());
+        if !self.failed_written_fields.iter().any(|(span, ty)| *span == at && ty == want) {
+            let snapshot = self.checker_state_snapshot();
+            match self.check_record_field(value, want, true) {
+                Ok(checked) => return Ok(checked),
+                Err(_) => {
+                    self.restore_checker_state(snapshot);
+                    self.failed_written_fields.push((at, want.clone()));
+                }
+            }
+        }
+        let typed = self.infer_expr(value)?;
+        let ty = typed.ty();
+        Ok((typed, ty))
+    }
+
+    /// As `infer_object`; `wanted` holds the field types a literal with a spread is to be written as,
+    /// and `typed_spreads` the spreads already typed, by position.
+    fn infer_object_with(
+        &mut self,
+        fields: &[ObjectField],
+        span: Span,
+        wanted: Option<&IndexMap<String, Type>>,
+        typed_spreads: Vec<Option<TypedExpr>>,
+    ) -> Result<TypedExpr, Diagnostic> {
         // Detect whether this is an integer-keyed map literal (§5.1.1).
         // A bare integer literal key (`1:`, `-1:`, `42:`) unambiguously signals `{ Int: T }`.
         // Negative literals arrive as UnaryOp(Neg, v).
@@ -4022,6 +4120,8 @@ impl Checker {
             return self.infer_int_map_literal(fields, span);
         }
         let mut entries: Vec<MapLitEntry> = Vec::new();
+        let mut field_types = Vec::new();
+        let mut typed_spreads = typed_spreads.into_iter();
         // An object literal's field values are not in tail position (see `check_object_fields`):
         // clear the flag so a self-recursive call in a field isn't mis-marked a tail call.
         let saved_tail = self.in_tail_position;
@@ -4029,7 +4129,11 @@ impl Checker {
         for field in fields {
             match field {
                 ObjectField::Pair(key_expr, val_expr) => {
-                    let typed_val = self.infer_expr(val_expr)?;
+                    let want = match key_expr {
+                        Expr::StringLit(key, _) => wanted.and_then(|w| w.get(key)),
+                        _ => None,
+                    };
+                    let (typed_val, field_ty) = self.infer_written_field(val_expr, want)?;
                     let val_ty = typed_val.ty();
                     // Placement restriction (streams brief §8): a Stream may not live in an object
                     // field — confining the affine move-checker to local bindings (no container
@@ -4042,13 +4146,23 @@ impl Checker {
                         ));
                     }
                     if let Expr::StringLit(key, key_span) = key_expr {
+                        field_types.push(field_ty);
                         entries.push(MapLitEntry::Str(key.clone(), typed_val, *key_span));
                     } else {
                         return Err(unsupported_record_key(key_expr));
                     }
                 }
                 ObjectField::Spread(expr) => {
-                    let typed_spread = self.infer_expr(expr)?;
+                    let typed_spread = match expr {
+                        Expr::Object(inner, inner_span, _) if wanted.is_some() => {
+                            typed_spreads.next();
+                            self.infer_object_with(inner, *inner_span, wanted, Vec::new())?
+                        }
+                        _ => match typed_spreads.next().flatten() {
+                            Some(typed) => typed,
+                            None => self.infer_expr(expr)?,
+                        },
+                    };
                     entries.push(MapLitEntry::Spread(typed_spread, expr.span()));
                 }
             }
@@ -4066,12 +4180,13 @@ impl Checker {
         let mut order = Vec::new();
         let mut spread_shadows: Vec<Vec<String>> = Vec::new();
         let mut obj_type = IndexMap::new();
+        let mut field_types = field_types.into_iter();
         for entry in entries {
             match entry {
                 MapLitEntry::Str(key, typed_val, _) => {
                     // Source order (ADR-027): a later field/spread overrides an earlier one, in the
                     // type as at runtime.
-                    obj_type.insert(key.clone(), typed_val.ty());
+                    obj_type.insert(key.clone(), field_types.next().unwrap_or_else(|| typed_val.ty()));
                     order.push(ObjEntry::Field(typed_fields.len()));
                     typed_fields.push((key, typed_val));
                 }
@@ -4562,19 +4677,96 @@ impl Checker {
     /// Whether `record`'s required fields are all written in the literal and no literal tag
     /// contradicts it.
     fn literal_could_be(fields: &[ObjectField], record: &Type) -> bool {
-        let Type::Object { fields: declared, .. } = record else { return false };
-        declared.iter().all(|(key, ty)| {
-            let written = fields.iter().find_map(|f| match f {
-                ObjectField::Pair(Expr::StringLit(k, _), v) if k == key => Some(v),
+        let written = |key: &str| {
+            fields.iter().find_map(|f| match f {
+                ObjectField::Pair(Expr::StringLit(k, _), v) if k == key => Some(Written::of(v)),
                 _ => None,
-            });
-            match (written, ty) {
-                (None, ty) => crate::compat::is_compatible(&Type::Null, ty),
-                (Some(Expr::StringLit(got, _)), Type::StrLit(want)) => got == want,
-                (Some(value), Type::IntLit(want)) => extract_int_key(value).is_none_or(|got| got == *want),
-                _ => true,
-            }
+            })
+        };
+        Self::record_admits(record, written, true)
+    }
+
+    /// Whether `record` can hold a literal seen to have `written` under each key. `complete` says
+    /// the literal has no other keys.
+    fn record_admits(record: &Type, written: impl Fn(&str) -> Option<Written>, complete: bool) -> bool {
+        let Type::Object { fields: declared, .. } = record else { return false };
+        declared.iter().all(|(key, ty)| match (written(key), ty) {
+            (None, ty) => !complete || crate::compat::is_compatible(&Type::Null, ty),
+            (Some(Written::Str(got)), Type::StrLit(want)) => got == *want,
+            (Some(Written::Int(got)), Type::IntLit(want)) => got == *want,
+            _ => true,
         })
+    }
+
+    /// Collect what a literal with spreads is seen to hold, without typing anything: its keys, its
+    /// literal values, and the fields of the spreads in `typed` (by position). False where it may
+    /// hold keys that were not seen.
+    fn seen_fields(
+        &self,
+        fields: &[ObjectField],
+        typed: &[Option<TypedExpr>],
+        seen: &mut std::collections::HashMap<String, Written>,
+    ) -> bool {
+        let mut complete = true;
+        let mut spread = 0;
+        for field in fields {
+            match field {
+                ObjectField::Pair(Expr::StringLit(key, _), value) => {
+                    seen.insert(key.clone(), Written::of(value));
+                }
+                ObjectField::Pair(..) => complete = false,
+                ObjectField::Spread(Expr::Object(inner, ..)) => {
+                    complete &= self.seen_fields(inner, &[], seen);
+                    spread += 1;
+                }
+                ObjectField::Spread(_) => {
+                    let ty = typed.get(spread).and_then(Option::as_ref).and_then(|t| match spread_source_ty(t) {
+                        Type::Named(n) => self.expand_alias_record(&n),
+                        ty => Some(ty),
+                    });
+                    match ty {
+                        Some(Type::Object { fields: held, .. }) => {
+                            for (key, ty) in held {
+                                seen.insert(key, Written::of_type(&ty));
+                            }
+                        }
+                        _ => complete = false,
+                    }
+                    spread += 1;
+                }
+            }
+        }
+        complete
+    }
+
+    /// Type the spreads that no value written before them could change, by spread position.
+    fn type_leading_spreads(&mut self, fields: &[ObjectField]) -> Result<Vec<Option<TypedExpr>>, Diagnostic> {
+        fn inert(expr: &Expr) -> bool {
+            match expr {
+                Expr::StringLit(..) | Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..)
+                | Expr::NullLit(..) | Expr::Ident(..) => true,
+                Expr::Object(fields, ..) => fields.iter().all(|f| matches!(f, ObjectField::Pair(_, v) if inert(v))),
+                _ => false,
+            }
+        }
+        let mut typed = Vec::new();
+        let saved_tail = self.in_tail_position;
+        self.in_tail_position = false;
+        for field in fields {
+            match field {
+                ObjectField::Pair(_, value) if !inert(value) => break,
+                ObjectField::Pair(..) => {}
+                ObjectField::Spread(expr @ Expr::Object(..)) => {
+                    if !inert(expr) {
+                        break;
+                    }
+                    typed.push(None);
+                }
+                ObjectField::Spread(expr) => typed.push(Some(self.infer_expr(expr)?)),
+            }
+        }
+        self.in_tail_position = saved_tail;
+        Ok(typed)
     }
 
     /// The literal as the one map of `maps` it checks against. With several that take it, or none
@@ -4752,6 +4944,39 @@ impl Checker {
                 }
     }
 
+    /// The value written for a record field declared as `want`, and the type the literal records
+    /// for that field. `sealed` says the literal is being built as a packed record.
+    fn check_record_field(&mut self, value: &Expr, want: &Type, sealed: bool) -> Result<(TypedExpr, Type), Diagnostic> {
+        let typed_val = self.check_expr(value, want)?;
+        // When building a SEALED record and the expected field type is a sum-type union
+        // (which maps to a single *SumNode pointer at runtime), record the EXPECTED type
+        // rather than the value's narrowed variant type. Without this, checking
+        // `{ "node": { "kind": "num", "value": 42 } }` against `{ "node": Expr, "pos": Int32 }`
+        // would record `node: unsealed_variant_obj` (the matched variant type), which
+        // `is_sealed_heap_field()` rejects — preventing the outer Cursor from being sealed.
+        // Using the expected sum type is sound: the value is compatible with it (the
+        // check above already enforced that), and codegen's `sealed_construct` emits a
+        // `compile_ir_coerce(val, from=variant_obj, to=Expr)` → `sumnode_project_from_boxed`
+        // to project the variant into the correct *SumNode layout.
+        // Also use the expected field type when building a sealed literal (`sealed=true`)
+        // and the expected field type is a sealed heap pointer (e.g. `Tree|Null` or a
+        // nested sealed record): the inferred value type may be narrower (e.g. `Null`
+        // for a null literal, or an unsealed object for a record literal) but the field
+        // slot IS a heap pointer and must be recorded as such so `all_fields_sealed`
+        // below can confirm the parent record is sealable. Without this, a `Null` literal
+        // for a `Tree|Null` field produces `field_ty = Null` → `all_fields_sealed = false`
+        // → the parent record is not sealed, triggering an unnecessary map allocation.
+        let use_want = self.types_compatible(&typed_val.ty(), want)
+            && (Type::sum_type_eligible(want)
+                // Stage 7 / D2: a TAGGED slot (`Int32 | Null`, `AnyVal`, a function, ...) is a
+                // 16-byte `TaggedVal` in the expected layout, so the literal records the
+                // EXPECTED field type too: a `true` for a `Boolean | Null` field must not make
+                // the literal a `{ Boolean }` struct, whose layout differs from the declared one.
+                || (sealed && (want.is_sealed_heap_field() || want.is_sealed_tagged_field())));
+        let field_ty = if use_want { want.clone() } else { typed_val.ty() };
+        Ok((typed_val, field_ty))
+    }
+
     /// Check each object-literal field against the matching expected field type, narrowing
     /// literal-typed fields. The resulting object type uses the expected field types where a
     /// field is present (preserving `StrLit` singletons), so the whole object is assignable to
@@ -4780,45 +5005,13 @@ impl Checker {
                     return Err(unsupported_record_key(key_expr));
                 }
                 if let Expr::StringLit(key, _) = key_expr {
-                    let typed_val = match expected_fields.get(key) {
-                        Some(ft) => self.check_expr(val_expr, ft)?,
-                        None => self.infer_expr(val_expr)?,
-                    };
-                    // When building a SEALED record and the expected field type is a sum-type union
-                    // (which maps to a single *SumNode pointer at runtime), record the EXPECTED type
-                    // rather than the value's narrowed variant type. Without this, checking
-                    // `{ "node": { "kind": "num", "value": 42 } }` against `{ "node": Expr, "pos": Int32 }`
-                    // would record `node: unsealed_variant_obj` (the matched variant type), which
-                    // `is_sealed_heap_field()` rejects — preventing the outer Cursor from being sealed.
-                    // Using the expected sum type is sound: the value is compatible with it (the
-                    // check above already enforced that), and codegen's `sealed_construct` emits a
-                    // `compile_ir_coerce(val, from=variant_obj, to=Expr)` → `sumnode_project_from_boxed`
-                    // to project the variant into the correct *SumNode layout.
-                    // Also use the expected field type when building a sealed literal (`sealed=true`)
-                    // and the expected field type is a sealed heap pointer (e.g. `Tree|Null` or a
-                    // nested sealed record): the inferred value type may be narrower (e.g. `Null`
-                    // for a null literal, or an unsealed object for a record literal) but the field
-                    // slot IS a heap pointer and must be recorded as such so `all_fields_sealed`
-                    // below can confirm the parent record is sealable. Without this, a `Null` literal
-                    // for a `Tree|Null` field produces `field_ty = Null` → `all_fields_sealed = false`
-                    // → the parent record is not sealed, triggering an unnecessary map allocation.
-                    let field_ty = match expected_fields.get(key) {
-                        Some(ft) if Type::sum_type_eligible(ft)
-                            && self.types_compatible(&typed_val.ty(), ft) =>
-                        {
-                            ft.clone()
+                    let (typed_val, field_ty) = match expected_fields.get(key) {
+                        Some(ft) => self.check_record_field(val_expr, ft, sealed)?,
+                        None => {
+                            let typed_val = self.infer_expr(val_expr)?;
+                            let ty = typed_val.ty();
+                            (typed_val, ty)
                         }
-                        // Stage 7 / D2: a TAGGED slot (`Int32 | Null`, `AnyVal`, a function, ...) is a
-                        // 16-byte `TaggedVal` in the expected layout, so the literal records the
-                        // EXPECTED field type too: a `true` for a `Boolean | Null` field must not make
-                        // the literal a `{ Boolean }` struct, whose layout differs from the declared one.
-                        Some(ft) if sealed
-                            && (ft.is_sealed_heap_field() || ft.is_sealed_tagged_field())
-                            && self.types_compatible(&typed_val.ty(), ft) =>
-                        {
-                            ft.clone()
-                        }
-                        _ => typed_val.ty(),
                     };
                     obj_type.insert(key.clone(), field_ty);
                     typed_fields.push((key.clone(), typed_val));
@@ -6459,4 +6652,29 @@ fn check_dynamic_element(value: TypedExpr, elem: &Type) -> TypedExpr {
     // Lowering drops the shape check where the instantiated type only needs the value's kind.
     let checked = TypedExpr::FromJson { check: true, target: elem.clone(), value: Box::new(value), result_type: from.clone(), named_defs: Vec::new(), span };
     TypedExpr::Coerce { span, expr: Box::new(checked), from, to: elem.clone() }
+}
+
+/// What a literal is seen to hold under a key before its value is checked.
+#[derive(Clone)]
+enum Written {
+    Str(String),
+    Int(i64),
+    Other,
+}
+
+impl Written {
+    fn of(value: &Expr) -> Self {
+        match value {
+            Expr::StringLit(s, _) => Written::Str(s.clone()),
+            other => extract_int_key(other).map_or(Written::Other, Written::Int),
+        }
+    }
+
+    fn of_type(ty: &Type) -> Self {
+        match ty {
+            Type::StrLit(s) => Written::Str(s.clone()),
+            Type::IntLit(n) => Written::Int(*n),
+            _ => Written::Other,
+        }
+    }
 }
