@@ -9591,3 +9591,46 @@ run(same, same)
     ];
     assert_eq!(run(src), want);
 }
+
+#[test]
+fn test_unique_compares_values_not_their_printed_form() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { unique, length } from "std/array"
+import { range, map, for } from "std/iter"
+type R = { "id": Int32, "tags": String[] }
+type P = { "x": Int32 }
+range(0, 50).for(k =>
+  val lists = [["a,s:b"], ["a", "b"], ["a", "b"], []]
+  print(toString(lists.unique()))
+  val mixed: (Int32 | Float64 | String | Boolean | Null)[] = [1, 1.0, "1", true, null, 1, null, true, 1.0]
+  print(toString(mixed.unique()))
+  val floats: Float64[] = [1.5, 2.0, 1.5, -0.0, 0.0]
+  print(toString(floats.unique()))
+  val flags: Boolean[] = [true, false, true]
+  print(toString(flags.unique()))
+  val tagged: R[] = [{ "id": 1, "tags": ["a"] }, { "id": 1, "tags": ["a"] }, { "id": 1, "tags": ["b"] }]
+  print(toString(tagged.unique().length()))
+  val either: (P | String | Int32[])[] = [{ "x": 1 }, "x", { "x": 1 }, [1, 2], [1, 2], { "x": 2 }, "x"]
+  print(toString(either.unique().length()))
+  val maps: { String: Int32 }[] = [{ "a": 1, "b": 2 }, { "b": 2, "a": 1 }, { "a": 1 }]
+  print(toString(maps.unique().length()))
+  val many = range(0, 300).map(i => "w${i % 90}")
+  print(toString(many.unique().length()))
+)
+"#;
+    let expected = [
+        r#"[["a,s:b"], ["a", "b"], []]"#,
+        r#"[1, 1.0, "1", true, null]"#,
+        "[1.5, 2.0, -0.0, 0.0]",
+        "[true, false]",
+        "2",
+        "4",
+        "2",
+        "90",
+    ];
+    let output = run_rc_strict(program);
+    assert_eq!(output.len(), expected.len() * 50);
+    assert_eq!(output[..expected.len()], expected);
+    run_asan_case(program, true, true);
+}

@@ -3711,17 +3711,15 @@ unsafe fn unique_sealed_typed(arr: *const LinArray) -> Option<*mut LinArray> {
 
 /// Return a new array with duplicate elements removed, keeping the first occurrence in source order.
 ///
-/// For flat INT32/INT64/UINT32/UINT64 arrays the seen-set is an int-keyed LinMap — zero per-element
-/// `format!` allocations. For all other arrays we fall back to the generic `lin_value_key` string
-/// key path.
+/// Flat integer arrays use an int-keyed `LinMap`, record arrays hash their fields
+/// (`unique_sealed_typed`), and everything else goes through `keyset`.
 ///
 /// Called from `std/array.unique` as `(AnyVal) => AnyVal` via a `lin-runtime` FFI import.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 {
     use crate::tagged::*;
-    use crate::map::{lin_map_alloc, lin_map_get_int, map_store_int, lin_map_release, KEY_KIND_INT, KEY_KIND_STRING};
-    use crate::string::lin_value_key;
-
+    use crate::map::{lin_map_alloc, lin_map_get_int, map_store_int, lin_map_release, KEY_KIND_INT};
+    
     if arr_box.is_null() {
         let out = lin_array_alloc(4);
         return alloc_tagged(TAG_ARRAY, out as u64);
@@ -3802,60 +3800,29 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
         }
     }
 
-    // ── Generic fallback: string-keyed seen map via lin_value_key ────────────────────────────
-    let seen = lin_map_alloc(len as u32, KEY_KIND_STRING);
     let out = if et == 0xFF { lin_array_alloc(len.max(4)) } else { alloc_like(arr, 0) };
-    let true_tv = TaggedVal { tag: TAG_BOOL, _pad: [0; 7], payload: 1 };
-
-    if et == SEALED_ARRAY_TAG || et == SEALED_PTR_ARRAY_TAG {
-        // Sealed-record array (0xFE/0xFD): box each element (owned TAG_RECORD), key it, push it
-        // (retaining) into the same-layout `out`, release the box. (The flat fallback below would
-        // silently drop every element.)
-        for i in 0..len as usize {
-            let boxed = lin_array_get_tagged(arr, i as i64);
-            let key = lin_value_key(boxed as *const TaggedVal);
-            if crate::map::lin_map_get(seen, key).is_null() {
-                crate::map::map_store(seen, key, &true_tv);
-                lin_push_dyn(out, boxed as *const TaggedVal);
-            }
-            crate::string::lin_string_release(key);
-            lin_tagged_release(boxed as *mut u8);
+    let mut seen = crate::keyset::KeySet::default();
+    // The elements the set borrows from, which for a packed record list are boxes made for it.
+    let mut kept = Vec::new();
+    for i in 0..len as usize {
+        let element = crate::keyset::Element::of(arr, i);
+        if !seen.insert(element.value) {
+            continue;
         }
-    } else if et == 0xFF {
-        // Tagged array: each element is a TaggedVal at data[i].
-        for i in 0..len as usize {
-            let elem = (*arr).data.add(i) as *const TaggedVal;
-            let key = lin_value_key(elem); // rc=1
-            if crate::map::lin_map_get(seen, key).is_null() {
-                crate::map::map_store(seen, key, &true_tv); // map retains key → rc=2
-                lin_push_dyn(out, elem);
-            }
-            // Release caller's rc regardless; map holds its own ref if inserted.
-            crate::string::lin_string_release(key); // rc: 2→1 if inserted, 1→0 if dup
+        match et {
+            0xFF => lin_push_dyn(out, (*arr).data.add(i) as *const TaggedVal),
+            SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG => lin_push_dyn(out, &element.value),
+            TAG_FLOAT32 => lin_flat_array_push_f32(out, *((*arr).data as *const f32).add(i)),
+            TAG_FLOAT64 => lin_flat_array_push_f64(out, *((*arr).data as *const f64).add(i)),
+            TAG_UINT8 => lin_flat_array_push_u8(out, *((*arr).data as *const u8).add(i)),
+            TAG_INT8 => lin_flat_array_push_i8(out, *((*arr).data as *const i8).add(i)),
+            TAG_UINT16 => lin_flat_array_push_u16(out, *((*arr).data as *const u16).add(i)),
+            TAG_INT16 => lin_flat_array_push_i16(out, *((*arr).data as *const i16).add(i)),
+            TAG_BOOL => lin_flat_array_push_u8(out, *((*arr).data as *const u8).add(i)),
+            _ => {}
         }
-    } else {
-        // Non-integer flat array (float32/float64/small-int/…): materialize each element to
-        // TaggedVal for keying, then push the raw value into the same-typed output flat array.
-        for i in 0..len as usize {
-            let elem_tv = array_elem_as_tagged(arr, i);
-            let key = lin_value_key(&elem_tv); // rc=1
-            if crate::map::lin_map_get(seen, key).is_null() {
-                crate::map::map_store(seen, key, &true_tv); // map retains key → rc=2
-                match et {
-                    TAG_FLOAT32 => lin_flat_array_push_f32(out, *((*arr).data as *const f32).add(i)),
-                    TAG_FLOAT64 => lin_flat_array_push_f64(out, *((*arr).data as *const f64).add(i)),
-                    TAG_UINT8   => lin_flat_array_push_u8(out,  *((*arr).data as *const u8).add(i)),
-                    TAG_INT8    => lin_flat_array_push_i8(out,  *((*arr).data as *const i8).add(i)),
-                    TAG_UINT16  => lin_flat_array_push_u16(out, *((*arr).data as *const u16).add(i)),
-                    TAG_INT16   => lin_flat_array_push_i16(out, *((*arr).data as *const i16).add(i)),
-                    _ => {} // Unknown flat tag — shouldn't happen.
-                }
-            }
-            // Release caller's rc regardless; map holds its own ref if inserted.
-            crate::string::lin_string_release(key); // rc: 2→1 if inserted, 1→0 if dup
-        }
+        kept.push(element);
     }
-    lin_map_release(seen);
     alloc_tagged(TAG_ARRAY, out as u64)
 }
 
