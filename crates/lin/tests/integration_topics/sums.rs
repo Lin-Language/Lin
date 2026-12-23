@@ -12719,3 +12719,113 @@ print("${eval({ "kind": "bin", "op": "+", "code": 0, "left": n, "right": n })} $
     );
     assert!(!ir.contains("call i8 @lin_matches_schema"), "a member test walked the schema");
 }
+
+const NULLABLE_POINTER_TESTS: &str = r##"import { print } from "std/io"
+import { range, for, map, reduce, filter, while } from "std/iter"
+import { length } from "std/array"
+type R = { "n": Int32 }
+type N = { "v": Int32, "next": N | Null }
+type A = { "type": "a", "x": Int32 }
+type B = { "type": "b", "y": Int32 }
+type S = A | B
+
+val rs: (R | Null)[] = range(0, 9).map((i: Int32): R | Null => if i % 3 == 0 then null else { "n": i })
+val ss: (S | Null)[] = range(0, 9).map((i: Int32): S | Null =>
+  if i % 3 == 0 then null else if i % 3 == 1 then { "type": "a", "x": i } else { "type": "b", "y": i })
+val getR = (i: Int32): R | Null => rs[i]
+val getS = (i: Int32): S | Null => ss[i]
+val chain = (n: Int32): N | Null => if n == 0 then null else { "v": n, "next": chain(n - 1) }
+
+val kindM = (v: S | Null): Int32 =>
+  return match v
+    is S => 1
+    is Null => 100
+    else => 10000
+val kindN = (v: S | Null): Int32 =>
+  return match v
+    is Null => 100
+    is S => 1
+    else => 10000
+val kindR = (v: R | Null): Int32 =>
+  return match v
+    is R => v["n"]
+    else => 100
+val val1 = (v: S | Null): Int32 =>
+  return match v
+    is A => v["x"]
+    is B => v["y"] * 10
+    else => 1000
+
+var a = 0
+var b = 0
+var c = 0
+var d = 0
+var e = 0
+var f = 0
+range(0, 9).for((i: Int32) =>
+  val r = getR(i)
+  val s = getS(i)
+  if r is Null then a = a + 1 else a = a + 100
+  if !(s is Null) then b = b + 1 else b = b + 100
+  if r is R && r["n"] > 4 then c = c + r["n"] else c = c + 0
+  if s is S then d = d + val1(s) else d = d + 5000
+  if !(s is Null) && !(r is Null) then e = e + r["n"] + val1(s) else e = e + 0
+  f = f + kindM(s) * 1 + kindN(s) * 1 + kindR(r))
+print("${a} ${b} ${c} ${d} ${e} ${f}")
+
+var cur = chain(5)
+var total = 0
+range(0, 100).while((i: Int32) =>
+  if cur is Null then
+    return false
+  total = total * 10 + cur["v"]
+  cur = cur["next"]
+  return true)
+print("${total}")
+
+var cur2 = getS(1)
+var k = 1
+var seen = 0
+range(0, 100).while((i: Int32) =>
+  if cur2 is Null then
+    return false
+  seen = seen * 100 + val1(cur2)
+  k = k + 1
+  cur2 = getS(k)
+  return true)
+print("${seen} ${k}")
+print("${ss.filter(x => x is S).length()} ${ss.filter(x => x is Null).length()} ${rs.filter(x => x is R).length()} ${chain(3) is N} ${chain(0) is N}")
+"##;
+
+/// A type test on a nullable record or sum held as a pointer answers as the boxed test did.
+#[test]
+fn test_type_tests_on_nullable_pointers() {
+    if let Some(out) = run_asan_case_full(NULLABLE_POINTER_TESTS, None, true, true, true) {
+        assert_eq!(out, ["603 306 20 15162 189 939", "54321", "120 3", "6 3 6 true false"]);
+    }
+}
+
+#[test]
+fn test_type_tests_on_nullable_pointers_do_not_box() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+type A = { "type": "a", "x": Int32 }
+type B = { "type": "b", "y": Int32 }
+type S = A | B
+type R = { "n": Int32 }
+val sum_null = (v: S | Null): Boolean => v is Null
+val sum_whole = (v: S | Null): Boolean => v is S
+val sum_arms = (v: S | Null): Int32 =>
+  return match v
+    is S => 1
+    else => 2
+val record_whole = (v: R | Null): Boolean => v is R
+val record_null = (v: R | Null): Boolean => !(v is Null)
+print("${sum_null(null)} ${sum_whole(null)} ${sum_arms(null)} ${record_whole(null)} ${record_null(null)}")
+"#,
+    );
+    for name in ["sum_null", "sum_whole", "sum_arms", "record_whole", "record_null"] {
+        let body = ir_function(&ir, name);
+        assert!(!body.contains("lin_box") && !body.contains("lin_summat"), "{name} boxes its operand:\n{body}");
+    }
+}

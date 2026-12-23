@@ -553,15 +553,20 @@ pub(crate) fn is_raw_nullable_ptr_expr(expr: &TypedExpr) -> bool {
     }
 }
 
-/// Sound gate for the NullableRecord `is T` pointer-null fast path. `val_ty` is `R | Null` where R
-/// is a sealed record; the fast path (non-null ⟺ matches) is correct ONLY when the check target
-/// `target` is exactly that inner record R — then every non-null value, statically R, is trivially
-/// a T. Conservative exact field-map match; any mismatch (e.g. `(Trip|Null) is Other`) returns false
-/// so the caller falls through to the correct boxed structural check.
-fn nullable_record_target_is_inner(val_ty: &Type, target: &Type) -> bool {
-    match (crate::repr::nullable_sealed_record(val_ty), target) {
-        (Some(inner), Type::Object { fields, .. }) => fields == inner,
-        _ => false,
+/// True when `is target` on a `val_ty` held as a nullable pointer is answered by the pointer alone:
+/// `target` is `Null`, or the whole of what is left besides `Null`.
+fn decided_by_null_test(val_ty: &Type, target: &Type) -> bool {
+    let record = Type::nullable_record_fields(val_ty);
+    let sum = crate::repr::nullable_sum(val_ty);
+    if record.is_none() && sum.is_none() {
+        return false;
+    }
+    if matches!(target, Type::Null) {
+        return true;
+    }
+    match target {
+        Type::Object { fields, .. } => record.as_ref() == Some(fields),
+        _ => sum.as_ref() == Some(target),
     }
 }
 
@@ -2923,15 +2928,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
             }
             let raw = lower_expr(expr, builder, ctx);
-            // NullableRecord fast path: `R | Null` where R is a sealed record is physically a raw
-            // nullable pointer — null ⟺ Null, non-null ⟺ R. So `x is T` reduces to a pointer-null
-            // check ONLY when T is the inner record R itself (every non-null value, statically R,
-            // is then trivially a T). For a DIFFERENT target — e.g. `(Trip|Null) is Other` — a
-            // non-null Trip is NOT an Other, so we MUST fall through to the boxed structural check.
-            // (Without this gate the ptr-null check wrongly reports any non-null value as matching
-            // any target — a real soundness bug caught by differential testing.)
-            if let TypedPattern::TypeCheckDeep(target, _, _) = pattern {
-                if nullable_record_target_is_inner(&val_ty, target) {
+            // A nullable record or sum is a bare pointer, null for Null: `is Null` and `is` the
+            // whole of the rest are pointer tests. Any other target (`(Trip | Null) is Other`) is
+            // not decided by the pointer and takes the structural test below.
+            if let TypedPattern::TypeCheck(target, _) | TypedPattern::TypeCheckDeep(target, _, _) = pattern {
+                if decided_by_null_test(&val_ty, target) {
                     let dst = builder.alloc_temp(Type::Bool);
                     builder.emit(Instruction::IsType { dst, val: raw, ty: (*target).clone() });
                     return dst;

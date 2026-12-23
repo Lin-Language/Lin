@@ -1568,6 +1568,13 @@ impl FuncBuilder {
         let ns_operands: Vec<Temp> = match &instr {
             // `BoxSum` boxes the node itself.
             Instruction::CallIntrinsic { intrinsic, args, .. } if !matches!(intrinsic, Intrinsic::BoxSum) => args.clone(),
+            // `is Null` and `is` the whole of the sum are pointer tests on the raw node.
+            Instruction::IsType { val, ty, .. }
+                if matches!(ty, Type::Null)
+                    || self.temp_types.get(val).is_some_and(|t| match_::is_whole_nullable_sum(t, ty)) =>
+            {
+                Vec::new()
+            }
             Instruction::IsType { val, .. }
             | Instruction::HasPattern { val, .. }
             | Instruction::MatchesSchema { val, .. } => vec![*val],
