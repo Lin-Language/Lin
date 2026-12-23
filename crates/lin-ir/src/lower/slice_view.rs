@@ -1,0 +1,169 @@
+//! A `take`, `drop` or `slice` that is only read is a view of its source instead of a copy of it.
+//!
+//! That needs two things: the list made must go nowhere it could be kept, so it is only indexed or
+//! passed to a stdlib function that reads its argument and answers with something else; and no list
+//! may be written while it lives, since the copy would not have seen the write.
+
+use super::*;
+use crate::ir::ListRange;
+use crate::lower::joined_ranges::{operand, peel_widening, Operand};
+use crate::monomorphize::for_each_child;
+
+/// Stdlib functions that only read the list given as their first argument and keep no hold of it.
+const READERS: &[&str] = &[
+    "length", "for", "map", "filter", "reduce", "some", "every", "find", "findIndex", "indexOf", "contains", "min",
+    "max", "sum", "product", "join",
+];
+
+/// The slice `expr` makes, when its result can be a view.
+fn viewable<'a>(expr: &'a TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> Option<Operand<'a>> {
+    let ty = expr.ty();
+    if !matches!(ty, Type::Array(_)) {
+        return None;
+    }
+    let operand = operand(expr, &ty, builder, ctx)?;
+    (operand.range != ListRange::Whole && matches!(operand.list.ty(), Type::Array(_))).then_some(operand)
+}
+
+/// The name of the stdlib function `func` refers to.
+fn callee_name(func: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> Option<String> {
+    let TypedExpr::LocalGet { slot, .. } = func else { return None };
+    if let Some(name) = ctx.combinator_spec_slots.get(slot) {
+        return Some(name.to_string());
+    }
+    if let Some(intrinsic) = builder.intrinsic_slots.get(slot) {
+        return Some(intrinsic.strip_prefix("lin_").unwrap_or(intrinsic).to_string());
+    }
+    if let Some(name) = ctx.reader_spec_slots.get(slot) {
+        return Some(name.to_string());
+    }
+    let (symbol, _) = ctx.import_fn_slots.get(slot)?;
+    let base = symbol.split('$').next().unwrap_or(symbol);
+    let name = ["std_array_", "std_iter_", "std_string_"].iter().find_map(|module| base.strip_prefix(module))?;
+    Some(name.to_string())
+}
+
+fn is_reader(func: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+    callee_name(func, builder, ctx).is_some_and(|name| READERS.contains(&name.as_str()))
+}
+
+/// The reader `base` names, for tagging a specialisation of one.
+pub(crate) fn reader_name(base: &str) -> Option<&'static str> {
+    READERS.iter().copied().find(|name| *name == base)
+}
+
+fn is_slot(expr: &TypedExpr, slot: usize) -> bool {
+    matches!(peel_widening(expr), TypedExpr::LocalGet { slot: s, .. } if *s == slot)
+}
+
+/// Whether every use of the list in `slot` within `expr` only reads it.
+fn only_read(slot: usize, expr: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+    match expr {
+        TypedExpr::LocalGet { slot: s, .. } => *s != slot,
+        TypedExpr::LocalSet { slot: s, value, .. } => *s != slot && only_read(slot, value, builder, ctx),
+        TypedExpr::Index { object, key, .. } if is_slot(object, slot) => only_read(slot, key, builder, ctx),
+        TypedExpr::Call { func, args, partial: false, .. }
+            if args.first().is_some_and(|list| is_slot(list, slot)) && is_reader(func, builder, ctx) =>
+        {
+            args[1..].iter().all(|a| only_read(slot, a, builder, ctx))
+        }
+        TypedExpr::Function { captures, .. } => captures.iter().all(|c| c.outer_slot != slot),
+        _ => {
+            let mut ok = true;
+            for_each_child(expr, &mut |child| ok = ok && only_read(slot, child, builder, ctx));
+            ok
+        }
+    }
+}
+
+fn emit(operand: &Operand, ty: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    let list = lower_expr(operand.list, builder, ctx);
+    let mut bounds: Vec<Temp> = operand.bounds.iter().map(|b| lower_expr(b, builder, ctx)).collect();
+    // `slice` without an end runs to the end of the list.
+    let missing = if operand.range == ListRange::Slice { i32::MAX } else { 0 };
+    while bounds.len() < 2 {
+        let fill = if bounds.is_empty() { 0 } else { missing.into() };
+        bounds.push(builder.const_temp(Const::Int(fill, Type::Int32)));
+    }
+    let dst = builder.alloc_temp(ty.clone());
+    builder.emit(Instruction::CallIntrinsic {
+        dst,
+        intrinsic: Intrinsic::ListView { range: operand.range },
+        args: vec![list, bounds[0], bounds[1]],
+        ret_ty: ty.clone(),
+    });
+    dst
+}
+
+/// `val slot = value`, followed by `rest` and `result`, as a view when that cannot be told from the
+/// copy.
+pub(crate) fn lower_view_binding(
+    slot: usize,
+    value: &TypedExpr,
+    rest: &[TypedStmt],
+    result: Option<&TypedExpr>,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> bool {
+    if ctx.global_val_slots.contains_key(&slot) {
+        return false;
+    }
+    let Some(operand) = viewable(value, builder, ctx) else { return false };
+    let after: Vec<&TypedExpr> = rest
+        .iter()
+        .map(|stmt| match stmt {
+            TypedStmt::Expr(e) => Some(e),
+            TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => Some(value),
+            _ => None,
+        })
+        .chain(result.map(Some))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    if after.len() != rest.len() + result.is_some() as usize
+        || !after.iter().all(|e| only_read(slot, e, builder, ctx) && !ctx.effects.of_body(&[], e).writes_lists())
+    {
+        return false;
+    }
+    let view = emit(&operand, &value.ty(), builder, ctx);
+    builder.slots.insert(slot, view);
+    true
+}
+
+/// A slice passed straight to a reader, `xs.slice(a, b).sum()`: the arguments with the slice made a
+/// view and bound to a slot of its own.
+pub(crate) fn view_argument(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    result_type: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Vec<TypedExpr>> {
+    let first = args.first()?;
+    let inner = peel_widening(first);
+    let operand = viewable(inner, builder, ctx)?;
+    if !is_reader(func, builder, ctx) {
+        return None;
+    }
+    // The call as a whole: a function passed by value runs, which reading it alone would not show.
+    let call = TypedExpr::Call {
+        func: Box::new(func.clone()),
+        args: args.to_vec(),
+        result_type: result_type.clone(),
+        is_tail: false,
+        partial: false,
+        span: first.span(),
+    };
+    if ctx.effects.of_body(&[], &call).writes_lists() {
+        return None;
+    }
+    let view = emit(&operand, &inner.ty(), builder, ctx);
+    let slot = ctx.fresh_view_slot();
+    builder.slots.insert(slot, view);
+    let mut bound = TypedExpr::LocalGet { slot, ty: inner.ty(), span: inner.span() };
+    if let TypedExpr::Coerce { from, to, span, .. } = first {
+        bound = TypedExpr::Coerce { expr: Box::new(bound), from: from.clone(), to: to.clone(), span: *span };
+    }
+    let mut args = args.to_vec();
+    args[0] = bound;
+    Some(args)
+}

@@ -145,10 +145,10 @@ fn pick(op: BinOp, lhs: Temp, rhs: Temp, yes: Temp, no: Temp, builder: &mut Func
     dst
 }
 
-struct Operand<'a> {
-    list: &'a TypedExpr,
-    range: ListRange,
-    bounds: &'a [TypedExpr],
+pub(crate) struct Operand<'a> {
+    pub(crate) list: &'a TypedExpr,
+    pub(crate) range: ListRange,
+    pub(crate) bounds: &'a [TypedExpr],
 }
 
 /// Lower `expr` when it is a chain this module builds in one go.
@@ -201,7 +201,7 @@ pub(crate) fn lower_joined_ranges(expr: &TypedExpr, builder: &mut FuncBuilder, c
 }
 
 /// The expression behind a conversion of a list to the union a parameter declares.
-fn peel_widening(expr: &TypedExpr) -> &TypedExpr {
+pub(crate) fn peel_widening(expr: &TypedExpr) -> &TypedExpr {
     match expr {
         TypedExpr::Coerce { expr: inner, to, .. } if is_union_ty(to) && matches!(inner.ty(), Type::Array(_)) => {
             peel_widening(inner)
@@ -225,7 +225,7 @@ fn concat_of<'a>(expr: &'a TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> 
     }
 }
 
-fn operand<'a>(expr: &'a TypedExpr, ty: &Type, builder: &FuncBuilder, ctx: &LowerCtx) -> Option<Operand<'a>> {
+pub(crate) fn operand<'a>(expr: &'a TypedExpr, ty: &Type, builder: &FuncBuilder, ctx: &LowerCtx) -> Option<Operand<'a>> {
     let expr = peel_widening(expr);
     let (list, range, bounds) = match call_of(expr, builder, ctx) {
         Some(("take", [list, n @ ..])) if n.len() == 1 => (list, ListRange::Take, n),

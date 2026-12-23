@@ -68,6 +68,7 @@ pub mod jq;
 pub mod json;
 mod json_serialize;
 pub mod json_typed;
+mod keyset;
 pub mod map;
 pub mod narrow;
 pub mod narrow_records;

@@ -86,6 +86,14 @@ impl Effects {
     }
 }
 
+fn may_be_function(ty: &Type) -> bool {
+    match ty {
+        Type::Function { .. } => true,
+        Type::Union(ts) => ts.iter().any(may_be_function),
+        _ => false,
+    }
+}
+
 /// Whether a value of type `ty` can be a list with a record in one of its slots.
 fn may_hold_records(ty: &Type, depth: u8) -> bool {
     match ty {
@@ -394,7 +402,7 @@ impl Walk<'_> {
     fn arguments(&mut self, args: &[TypedExpr], writes: &[usize]) {
         for (i, arg) in args.iter().enumerate() {
             let ty = arg.ty();
-            if matches!(ty, Type::Function { .. }) {
+            if may_be_function(&ty) {
                 self.argument_function(arg);
             } else if matches!(ty, Type::Stream(_)) {
                 self.everything();

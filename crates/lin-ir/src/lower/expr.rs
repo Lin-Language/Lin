@@ -887,6 +887,11 @@ pub(crate) fn lower_block_stmts(
         // optional block_expr for whole-value uses of `slot`.
         let mut view_slots_added: Vec<usize> = Vec::new();
         for (i, stmt) in stmts.iter().enumerate() {
+            if let TypedStmt::Val { slot, value, ty, .. } = stmt {
+                if *ty == value.ty() && crate::lower::slice_view::lower_view_binding(*slot, value, &stmts[(i + 1)..], block_expr, builder, ctx) {
+                    continue;
+                }
+            }
             // PATH-2 packed-elem-stmt view: `val slot = sealed_arr[idx]` where slot is only
             // used for field reads in the remaining stmts + block_expr. Register a packed view
             // so the element is NEVER materialized; field reads go directly to SealedArrayFieldGet.

@@ -1939,7 +1939,7 @@ sum(empty)             // 0   (an empty array needs an element-type annotation)
 val unique: <T>(arr: T[]) -> T[]
 ```
 
-Returns a new array with duplicate elements removed, preserving the order of first occurrence and the element type `T`. Equality uses deep structural comparison; a record holding a `NaN` field is unequal to every record, itself included, so it is never removed as a duplicate.
+Returns a new array with duplicate elements removed, preserving the order of first occurrence and the element type `T`. Elements are duplicates when `==` says so: numbers by value whatever their type, lists, records and maps by their contents. `NaN` equals nothing, itself included, so an element holding one is never removed.
 
 ```txt
 unique([1, 2, 1, 3, 2])                      // [1, 2, 3]

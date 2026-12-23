@@ -9876,3 +9876,569 @@ print(nested())
         ]
     );
 }
+
+#[test]
+fn test_unique_compares_values_not_their_printed_form() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { unique, length } from "std/array"
+import { range, map, for } from "std/iter"
+type R = { "id": Int32, "tags": String[] }
+type P = { "x": Int32 }
+range(0, 50).for(k =>
+  val lists = [["a,s:b"], ["a", "b"], ["a", "b"], []]
+  print(toString(lists.unique()))
+  val mixed: (Int32 | Float64 | String | Boolean | Null)[] = [1, 1.0, "1", true, null, 1, null, true, 1.0]
+  print(toString(mixed.unique()))
+  val floats: Float64[] = [1.5, 2.0, 1.5, -0.0, 0.0]
+  print(toString(floats.unique()))
+  val flags: Boolean[] = [true, false, true]
+  print(toString(flags.unique()))
+  val tagged: R[] = [{ "id": 1, "tags": ["a"] }, { "id": 1, "tags": ["a"] }, { "id": 1, "tags": ["b"] }]
+  print(toString(tagged.unique().length()))
+  val either: (P | String | Int32[])[] = [{ "x": 1 }, "x", { "x": 1 }, [1, 2], [1, 2], { "x": 2 }, "x"]
+  print(toString(either.unique().length()))
+  val maps: { String: Int32 }[] = [{ "a": 1, "b": 2 }, { "b": 2, "a": 1 }, { "a": 1 }]
+  print(toString(maps.unique().length()))
+  val many = range(0, 300).map(i => "w${i % 90}")
+  print(toString(many.unique().length()))
+)
+"#;
+    let expected = [
+        r#"[["a,s:b"], ["a", "b"], []]"#,
+        r#"[1, "1", true, null]"#,
+        "[1.5, 2.0, -0.0]",
+        "[true, false]",
+        "2",
+        "4",
+        "2",
+        "90",
+    ];
+    let output = run_rc_strict(program);
+    assert_eq!(output.len(), expected.len() * 50);
+    assert_eq!(output[..expected.len()], expected);
+    run_asan_case(program, true, true);
+}
+
+/// `unique` keeps an element exactly when no earlier kept one is `==` to it.
+#[test]
+fn test_unique_agrees_with_equality() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { unique, length, push } from "std/array"
+import { some, for } from "std/iter"
+type P = { "w": Float64, "name": String }
+val nan = 0.0 / 0.0
+val byEquality = <T>(xs: T[]): T[] =>
+  val kept: T[] = []
+  xs.for(x => if kept.some(y => y == x) then null else push(kept, x))
+  return kept
+val check = <T>(label: String, xs: T[]) =>
+  print("${label} ${toString(xs.unique())} ${toString(xs.unique()) == toString(byEquality(xs))}")
+val floats: Float64[] = [nan, 0.0, -0.0, nan, 2.5, 2.5]
+check("floats", floats)
+val numbers: (Int32 | Float64)[] = [1, 1.0, 2.0, 2, nan, nan]
+check("numbers", numbers)
+val records: P[] = [
+  { "w": nan, "name": "a" }, { "w": nan, "name": "a" },
+  { "w": 0.0, "name": "b" }, { "w": -0.0, "name": "b" }, { "w": 0.0, "name": "c" }
+]
+check("records", records)
+val unions: (P | String | Null)[] = [{ "w": 1.0, "name": "a" }, "a", null, { "w": 1.0, "name": "a" }, null]
+check("unions", unions)
+val lists: Float64[][] = [[1.0], [1.0], [nan], [nan], [0.0], [-0.0], []]
+check("lists", lists)
+val any: AnyVal[] = [
+  [1], [1.0], { "a": 1, "b": [2] }, { "b": [2.0], "a": 1.0 }, { "a": nan }, { "a": nan },
+  2i64, 2, 2u8, 2.0f32, 9007199254740993i64, 9007199254740992i64, "2", true, 1
+]
+check("any", any)
+"#;
+    let output = run_rc_strict(program);
+    assert_eq!(output.len(), 6);
+    for line in &output {
+        assert!(line.ends_with(" true"), "{line}");
+    }
+    run_asan_case(program, true, true);
+}
+
+#[test]
+fn test_min_by_and_max_by_over_records_keep_the_record_that_won() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, for } from "std/iter"
+import { minBy, maxBy, set, push, length } from "std/array"
+type R = { "id": Int32, "w": Float64, "name": String }
+val mk = (i: Int32): R => { "id": i, "w": 1.5 * ((i * 7) % 5), "name": "n${i}" }
+val rows = (): R[] => range(0, 12).map(i => mk(i))
+val say = (label: String, r: R) => print("${label} ${r["id"]} ${r["name"]}")
+val plain = (xs: R[], k: Int32) =>
+  say("min", xs.minBy(p => p["w"]))
+  say("max", xs.maxBy(p => p["w"]))
+  say("maxInt", xs.maxBy(p => (p["id"] + k) % 7))
+  say("nanFirst", xs.minBy(p => if p["id"] == 0 then 0.0 / 0.0 else p["w"]))
+  say("nanLater", xs.maxBy(p => if p["id"] > 2 then 0.0 / 0.0 else p["w"]))
+val one = () => say("one", [mk(3)].minBy(p => p["w"]))
+val outlives = () =>
+  val xs = rows()
+  val best = xs.maxBy(p => p["id"])
+  set(xs, 11, mk(100))
+  say("outlives", best)
+val replacing = () =>
+  val xs = rows()
+  val best = xs.minBy(p =>
+    val key = (p["id"] + 3) % 12
+    set(xs, p["id"] % 12, mk(p["id"] + 100))
+    return key
+  )
+  say("replaced", best)
+  say("after", xs[9])
+val growing = () =>
+  val xs = rows()
+  val best = xs.maxBy(p =>
+    if xs.length() < 20 then push(xs, mk(xs.length()))
+    return p["id"]
+  )
+  say("grown", best)
+  print(toString(xs.length()))
+val counting = () =>
+  val xs = rows()
+  var seen = 0
+  say("counted", xs.minBy(p =>
+    seen = seen + 1
+    print("key ${p["id"]}")
+    return p["w"]
+  ))
+  print(toString(seen))
+range(0, 1).for(k =>
+  plain(rows(), k)
+  one()
+  outlives()
+  replacing()
+  growing()
+  counting()
+)
+"#;
+    assert_eq!(
+        run_rc_strict(program),
+        [
+            "min 0 n0",
+            "max 2 n2",
+            "maxInt 6 n6",
+            "nanFirst 0 n0",
+            "nanLater 2 n2",
+            "one 3 n3",
+            "outlives 11 n11",
+            "replaced 9 n9",
+            "after 109 n109",
+            "grown 12 n12",
+            "20",
+            "key 0",
+            "key 1",
+            "key 2",
+            "key 3",
+            "key 4",
+            "key 5",
+            "key 6",
+            "key 7",
+            "key 8",
+            "key 9",
+            "key 10",
+            "key 11",
+            "counted 0 n0",
+            "12",
+        ]
+    );
+    run_asan_case(program, true, true);
+    let empty = run_expecting_fault(
+        r#"import { minBy } from "std/array"
+type R = { "w": Int32 }
+val none: R[] = []
+val best = none.minBy(p => p["w"])
+"#,
+    );
+    assert!(empty.contains("array index 0 out of bounds"), "{empty}");
+}
+
+#[test]
+fn test_max_by_over_records_reads_in_place() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map } from "std/iter"
+import { maxBy } from "std/array"
+type R = { "id": Int32, "w": Int32 }
+val rows: R[] = range(0, 10).map(i => { "id": i, "w": i % 4 })
+val heaviest = (xs: R[]): Int32 => xs.maxBy(p => p["w"])["id"]
+print(toString(heaviest(rows)))
+"#,
+    );
+    let body: Vec<&str> = ir
+        .lines()
+        .skip_while(|l| !(l.starts_with("define") && l.contains("@heaviest(")))
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(!body.is_empty(), "@heaviest was not found:\n{ir}");
+    let body = body.join("\n");
+    assert!(body.contains("argby_body"), "the stdlib function is still called:\n{body}");
+}
+
+/// `take`, `drop` and `slice` of a list that is only read are views of it. Every shape here must
+/// print what the copying form printed, and a source written during or after the reads must not show.
+#[test]
+fn test_a_slice_only_read_behaves_as_a_copy() {
+    let program = r#"import { print } from "std/io"
+import { at } from "std/array"
+import { toString, join } from "std/string"
+import { range, map, for, filter, reduce, some, find, take, drop } from "std/iter"
+import { slice, min, max, sum, push, set, length, indexOf } from "std/array"
+val both = (xs: Int32[], k: Int32): Int32 =>
+  val part = xs.slice(k % 4, length(xs))
+  return part.min() + part.max() * 1000 + part.sum()
+val direct = (xs: Int32[], k: Int32): Int32 => xs.slice(1, k).sum() + xs.take(k).sum() * 7 + xs.drop(k).length() * 100000
+val writes = (xs: Int32[]): Int32 =>
+  val part = xs.slice(0, 3)
+  set(xs, 0, 99)
+  return part.sum()
+val writesInside = (xs: Int32[]): Int32 => xs.slice(0, 3).map(x =>
+  set(xs, 1, 50)
+  return x
+).sum()
+val strings = (xs: String[]) =>
+  val part = xs.take(2)
+  print("${part[0]} ${part[1]} ${part.length()} ${part.indexOf("b")}")
+val temp = (k: Int32) =>
+  val part = range(0, 10).map(i => "s${i + k}").slice(2, 5)
+  val junk = range(0, 10).map(i => "j${i}")
+  print("${part[0]} ${part[2]} ${junk.length()} ${part.filter(x => x != "s3").length()}")
+type R = { "id": Int32, "name": String }
+val records = (rows: R[], k: Int32) =>
+  val part = rows.slice(k, k + 4)
+  val first = part.find(p => p["id"] > k)
+  print("${toString(first)} ${part.map(p => p["name"]).join(",")} ${toString(part[1])} ${part.filter(p => p["id"] % 2 == 0).length()}")
+val mixed = (xs: (Int32 | String | Null)[], k: Int32) =>
+  val part = xs.drop(k)
+  print("${toString(part[0])} ${part.length()} ${part.map(x => toString(x)).join(" ")}")
+val nested = (xs: Int32[][]) =>
+  val part = xs.take(2)
+  print("${toString(part[1])} ${part.map(row => row.sum()).sum()}")
+val kept = (xs: Int32[]): Int32[] =>
+  val part = xs.slice(0, 2)
+  return part
+val pick = (xs: Int32[]): Int32 => xs.slice(2, 5)[0]
+val empty = (xs: String[]) => print("${xs.slice(5, 2).length()} ${xs.take(0 - 1).length()} ${xs.drop(9).map(x => x).length()}")
+range(0, 3).for(k =>
+  val rows: R[] = range(0, 8).map(i => { "id": i, "name": "r${i * 3 + k}" })
+  records(rows, k)
+  mixed([1, "two${k}", null, 4], k)
+  nested([[k, 2], [3, 4 + k], [5]])
+  val source = [k, 2, 3, 4, 5]
+  val copy = kept(source)
+  set(source, 0, 41)
+  print("${toString(copy)} ${pick(source)}")
+  empty(["a", "b"])
+)
+range(0, 3).for(k =>
+  val xs = range(0, 20).map(i => i * 3 + k)
+  print("${both(xs, k)} ${direct(xs, k + 4)} ${writes(xs)} ${writesInside(xs)}")
+  strings(["a", "b", "c"])
+  temp(k)
+)
+"#;
+    assert_eq!(
+        run_rc_strict(program),
+        [
+            r#"{"id": 1, "name": "r3"} r0,r3,r6,r9 {"id": 1, "name": "r3"} 2"#,
+            r#"1 4 1 two0 null 4"#,
+            r#"[3, 4] 9"#,
+            r#"[0, 2] 3"#,
+            r#"0 0 0"#,
+            r#"{"id": 2, "name": "r7"} r4,r7,r10,r13 {"id": 2, "name": "r7"} 2"#,
+            r#"two1 3 two1 null 4"#,
+            r#"[3, 5] 11"#,
+            r#"[1, 2] 3"#,
+            r#"0 0 0"#,
+            r#"{"id": 3, "name": "r11"} r8,r11,r14,r17 {"id": 3, "name": "r11"} 2"#,
+            r#"null 2 null 4"#,
+            r#"[3, 6] 13"#,
+            r#"[2, 2] 3"#,
+            r#"0 0 0"#,
+            r#"57570 1600144 9 108"#,
+            r#"a b 2 1"#,
+            r#"s2 s4 10 2"#,
+            r#"58593 1500279 12 110"#,
+            r#"a b 2 1"#,
+            r#"s3 s5 10 2"#,
+            r#"59611 1400454 15 112"#,
+            r#"a b 2 1"#,
+            r#"s4 s6 10 3"#,
+        ]
+    );
+    run_asan_case(program, true, true);
+}
+
+#[test]
+fn test_a_slice_only_read_copies_nothing() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map } from "std/iter"
+import { slice, min, max, sum, set, length } from "std/array"
+val stats = (xs: Int32[], k: Int32): Int32 =>
+  val part = xs.slice(k % 4, length(xs))
+  return part.min() + part.max() * 1000 + part.sum()
+val written = (xs: Int32[]): Int32 =>
+  val part = xs.slice(0, 3)
+  set(xs, 0, 99)
+  return part.sum()
+val numbers = range(0, 20).map(i => i * 3)
+print(toString(stats(numbers, 1) + written(numbers)))
+"#,
+    );
+    let body = |name: &str| {
+        let lines: Vec<&str> = ir
+            .lines()
+            .skip_while(|l| !(l.starts_with("define") && l.contains(&format!("@{name}("))))
+            .take_while(|l| *l != "}")
+            .collect();
+        assert!(!lines.is_empty(), "@{name} was not found:\n{ir}");
+        lines.join("\n")
+    };
+    assert!(body("stats").contains("@lin_list_view("), "not a view:\n{}", body("stats"));
+    assert!(!body("written").contains("@lin_list_view("), "a view of a list then written:\n{}", body("written"));
+}
+
+/// A slice view when its source is reassigned, captured by a writer, read on another thread, or
+/// loses its last other reference first.
+#[test]
+fn test_a_slice_view_outlives_changes_to_its_source() {
+    let program = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { range, map, for, filter, reduce, take, drop } from "std/iter"
+import { slice, sum, set, push, length } from "std/array"
+import { async, await } from "std/async"
+var shared = range(0, 8).map(i => "g${i}")
+val clobber = () =>
+  shared = range(0, 3).map(i => "new${i}")
+val reassigned = (k: Int32) =>
+  var xs = range(0, 8).map(i => "s${i + k}")
+  val part = xs.slice(1, 4)
+  xs = range(0, 8).map(i => "t${i}")
+  print("${part.join(",")} ${xs.slice(1, 4).join(",")}")
+val reassignedDuring = (k: Int32) =>
+  var xs = range(0, 8).map(i => "s${i + k}")
+  print(xs.slice(1, 4).map(s =>
+    xs = range(0, 2).map(i => "u${i}")
+    return s
+  ).join(","))
+  print(xs.join(","))
+val globalReassigned = () =>
+  val part = shared.take(3)
+  clobber()
+  print(part.join(","))
+  print(shared.slice(0, 2).map(s =>
+    clobber()
+    return s
+  ).join(","))
+val captured = (k: Int32) =>
+  val xs = range(0, 8).map(i => i + k)
+  val poke = () => set(xs, 2, 100)
+  val part = xs.slice(1, 5)
+  poke()
+  print("${part.sum()} ${xs.sum()}")
+  print(toString(xs.slice(1, 5).map(x =>
+    poke()
+    return x
+  ).sum()))
+  val keep = range(0, 4).map(i => "c${i}")
+  val later = () => keep.slice(1, 3).join(",")
+  push(keep, "c4")
+  print("${later()} ${keep.slice(3, 5).map(s => "${s}${keep.length()}").join(",")}")
+val dies = (k: Int32): String => range(0, 8).map(i => "d${i + k}").slice(2, 5).map(s => "${s}!").join(",")
+val diesBound = (k: Int32) =>
+  val part = range(0, 8).map(i => "b${i + k}").drop(5)
+  val churn = range(0, 8).map(i => "z${i}")
+  print("${part.join(",")} ${churn.take(2).join(",")}")
+val words: String[] = ["w0", "w1", "w2", "w3"]
+val threaded = () =>
+  val job = async(() => words.slice(1, 3).join("+"))
+  val here = words.slice(0, 2).join("-")
+  print("${here} ${job.await()}")
+range(0, 3).for(k =>
+  reassigned(k)
+  reassignedDuring(k)
+  globalReassigned()
+  captured(k)
+  print(dies(k))
+  diesBound(k)
+  threaded()
+)
+"#;
+    assert_eq!(
+        run_rc_strict(program),
+        [
+            r#"s1,s2,s3 t1,t2,t3"#,
+            r#"s1,s2,s3"#,
+            r#"u0,u1"#,
+            r#"g0,g1,g2"#,
+            r#"new0,new1"#,
+            r#"10 126"#,
+            r#"108"#,
+            r#"c1,c2 c35,c45"#,
+            r#"d2!,d3!,d4!"#,
+            r#"b5,b6,b7 z0,z1"#,
+            r#"w0-w1 w1+w2"#,
+            r#"s2,s3,s4 t1,t2,t3"#,
+            r#"s2,s3,s4"#,
+            r#"u0,u1"#,
+            r#"new0,new1,new2"#,
+            r#"new0,new1"#,
+            r#"14 133"#,
+            r#"111"#,
+            r#"c1,c2 c35,c45"#,
+            r#"d3!,d4!,d5!"#,
+            r#"b6,b7,b8 z0,z1"#,
+            r#"w0-w1 w1+w2"#,
+            r#"s3,s4,s5 t1,t2,t3"#,
+            r#"s3,s4,s5"#,
+            r#"u0,u1"#,
+            r#"new0,new1,new2"#,
+            r#"new0,new1"#,
+            r#"18 140"#,
+            r#"114"#,
+            r#"c1,c2 c35,c45"#,
+            r#"d4!,d5!,d6!"#,
+            r#"b7,b8,b9 z0,z1"#,
+            r#"w0-w1 w1+w2"#,
+        ]
+    );
+    run_asan_case(program, true, true);
+}
+
+/// A function handed to a reader by value runs: what it writes must not show through a slice the
+/// reader, or an enclosing binding, is still reading.
+#[test]
+fn test_a_slice_read_with_a_function_value_that_writes_the_source() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, filter, reduce, for, take, some, find } from "std/iter"
+import { push, length, slice, sum, minBy, maxBy } from "std/array"
+type F = (Int32) => Int32
+type O = { "f": F, "xs": Int32[] }
+type R = { "id": Int32, "w": Int32 }
+val shared = [1, 2, 3, 4]
+val top = (i: Int32): Int32 =>
+  shared[2] = shared[2] + 1000
+  return i
+val given = (cb: F, o: O, fs: F[], alias: F): Null =>
+  print(shared.slice(0, 3).map(cb))
+  print(shared.slice(0, 3).map(o["f"]))
+  print(shared.slice(0, 3).map(fs[0]))
+  print(shared.slice(0, 3).map(alias))
+  print(shared.take(3).map(x => cb(x)))
+  print(shared.take(3).reduce(0, (a, x) => a + cb(x)))
+  print(shared.take(3).filter(x => o["f"](x) > 0))
+  print(shared.take(3).map(x => shared.slice(0, 3).map(cb).sum()))
+  val head = shared.slice(0, 3)
+  print(head.map(cb))
+  print(head.sum())
+  val part = shared.take(3)
+  val fed = part.map(top)
+  print("${toString(part)} ${toString(fed)} ${toString(part.sum())}")
+  return null
+val local = (): Null =>
+  val xs = [1, 2, 3, 4]
+  val grow = (i: Int32) =>
+    xs[2] = 99
+    push(xs, i)
+  xs.slice(0, 3).for(grow)
+  print(xs)
+  val poke = (i: Int32): Int32 =>
+    xs[1] = xs[1] + 100
+    return i
+  print(xs.slice(0, 3).map(poke))
+  print(xs.slice(0, 3).some(x => poke(x) < 0))
+  val head = xs.slice(0, 3)
+  val again = poke
+  print(head.map(again))
+  print(head)
+  return null
+val captured = (cb: F): () => Null => () => print(shared.slice(0, 3).map(cb))
+val rows: R[] = [{ "id": 0, "w": 5 }, { "id": 1, "w": 4 }, { "id": 2, "w": 3 }]
+val replace = (r: R): Int32 =>
+  rows[2] = { "id": 9, "w": 100 }
+  rows[0]["w"] = rows[0]["w"] + 1
+  return r["w"]
+val byName = (key: (R) => Int32): Null =>
+  print(rows.minBy(key))
+  print(rows.maxBy(key))
+  print(rows.minBy(r => key(r)))
+  return null
+given(top, { "f": top, "xs": shared }, [top], top)
+local()
+captured(top)()
+byName(replace)
+print(rows.minBy(replace))
+print(rows.maxBy(r => replace(r)))
+print(rows.map(r => r["w"] + replace(r)))
+print(shared)
+"#;
+    assert_eq!(
+        run_rc_strict(program),
+        [
+            r#"[1, 2, 3]"#,
+            r#"[1, 2, 3003]"#,
+            r#"[1, 2, 6003]"#,
+            r#"[1, 2, 9003]"#,
+            r#"[1, 2, 12003]"#,
+            r#"15006"#,
+            r#"[1, 2, 18003]"#,
+            r#"[21006, 24006, 27006]"#,
+            r#"[1, 2, 30003]"#,
+            r#"30006"#,
+            r#"[1, 2, 33003] [1, 2, 33003] 33006"#,
+            r#"[1, 2, 99, 4, 1, 2, 3]"#,
+            r#"[1, 2, 99]"#,
+            r#"false"#,
+            r#"[1, 602, 99]"#,
+            r#"[1, 602, 99]"#,
+            r#"[1, 2, 36003]"#,
+            r#"{"id": 1, "w": 4}"#,
+            r#"{"id": 9, "w": 100}"#,
+            r#"{"id": 1, "w": 4}"#,
+            r#"{"id": 1, "w": 4}"#,
+            r#"{"id": 9, "w": 100}"#,
+            r#"[41, 8, 200]"#,
+            r#"[1, 2, 39003, 4]"#,
+        ]
+    );
+    run_asan_case(program, true, true);
+}
+
+#[test]
+fn test_a_slice_read_with_an_imported_function_that_writes_the_source() {
+    let out = run_entry_cycle(
+        "slice_view_import",
+        r#"import { print } from "std/io"
+import { map, take } from "std/iter"
+import { slice } from "std/array"
+import { data, poke, through } from "./b"
+print(data.slice(0, 3).map(poke))
+print(data.take(3).map(x => poke(x)))
+val head = data.slice(0, 3)
+print(head.map(poke))
+print(head)
+print(through(poke))
+"#,
+        r#"import { map } from "std/iter"
+import { slice } from "std/array"
+export val data = [1, 2, 3, 4]
+export val poke = (i: Int32): Int32 =>
+  data[2] = data[2] + 100
+  data[1] = data[1] + 10
+  return i
+export val through = (cb: (Int32) => Int32): Int32[] => data.slice(0, 3).map(cb)
+"#,
+    );
+    assert_eq!(out, "[1, 2, 3]\n[1, 32, 303]\n[1, 62, 603]\n[1, 62, 603]\n[1, 92, 903]\n");
+}

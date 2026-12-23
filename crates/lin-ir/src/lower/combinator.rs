@@ -1528,6 +1528,8 @@ pub(crate) fn combinator_base_name(sym: &str) -> Option<&'static str> {
         "some" => Some("some"),
         "every" => Some("every"),
         "find" => Some("find"),
+        "minBy" => Some("minBy"),
+        "maxBy" => Some("maxBy"),
         "zip" => Some("zip"),
         "zipWith" => Some("zipWith"),
         "append" => Some("append"),
@@ -1547,7 +1549,7 @@ pub(crate) fn combinator_base_name(sym: &str) -> Option<&'static str> {
 
 /// The module whose export a specialisation must come from to be tagged as [`combinator_base_name`].
 pub(crate) fn combinator_origin(base: &str) -> &'static str {
-    let array = ["zip", "append", "chunk", "slice", "reverse", "indexOf", "findIndex", "findLastIndex"];
+    let array = ["zip", "append", "chunk", "slice", "reverse", "indexOf", "findIndex", "findLastIndex", "minBy", "maxBy"];
     if array.contains(&base) { "std/array" } else { "std/iter" }
 }
 
