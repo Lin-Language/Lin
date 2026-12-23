@@ -12303,3 +12303,129 @@ print(range(0, {n}).map(i => round(i)).reduce("", (a, s) => s))
         assert_eq!(out, vec![r#"4 [{"n": 3, "name": "r3"}, "s3"]"#]);
     }
 }
+
+/// `keys(m)` and `values(m)` loops over strings and numbers walk the map, unless a callback writes a
+/// map, and see the map as it was when the list would have been made.
+#[test]
+fn test_map_key_and_value_walks_without_a_list() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for, map, filter, reduce, find, some, every }} from "std/iter"
+import {{ values, keys }} from "std/object"
+import {{ push, length }} from "std/array"
+
+type R = {{ "n": Int32, "s": String }}
+
+val f = (i: Int32): String =>
+  val rs: {{ String: R }} = {{ "a": {{ "n": i, "s": "a${{i}}" }}, "b": {{ "n": i + 1, "s": "b${{i}}" }} }}
+  val ss: {{ String: String }} = {{ "a": "x${{i}}", "b": "y${{i}}" }}
+  val ns: {{ Int32: String }} = {{ 7: "seven", 3: "s${{i}}" }}
+  val strs: String[] = []
+  ss.values().for(v => strs.push(v))
+  ss.keys().for(k => strs.push(k))
+  val one = ss.values().find(v => v == "y${{i}}")
+  val key = ss.keys().find(k => ss[k] == "x${{i}}")
+  val long = ss.values().map(v => "${{v}}!")
+  val tagged = ss.keys().map(k => "${{k}}=${{ss[k]}}")
+  val onlyB = ss.keys().filter(k => k == "b")
+  val sum = rs.keys().map(k => (rs[k] ?? {{ "n": 0, "s": "" }})["n"]).reduce(0, (a, n) => a + n)
+  val text = ns.values().reduce("", (a, v) => "${{a}}${{v}}")
+  val ids = ns.keys().map(k => k + 1)
+  val all = ss.values().every(v => v != "")
+  val has3 = ns.keys().some(k => k == 3)
+  var m: {{ String: String }} = {{ "p": "p${{i}}", "q": "q${{i}}" }}
+  var seen = ""
+  m.values().for(v =>
+    m = {{}}
+    seen = "${{seen}}${{v}};"
+  )
+  var n: {{ String: String }} = {{ "p": "p${{i}}", "q": "q${{i}}" }}
+  n.keys().for(k =>
+    n = {{}}
+    seen = "${{seen}}${{k}};"
+  )
+  val w: {{ String: String }} = {{ "p": "p${{i}}", "q": "q${{i}}" }}
+  w.keys().for(k =>
+    w["p"] = "new"
+    w["z${{k}}"] = k
+    seen = "${{seen}}${{k}};"
+  )
+  w.values().for(v =>
+    w["q"] = "newer"
+    seen = "${{seen}}${{v}};"
+  )
+  val e: {{ String: String }} = {{}}
+  e.keys().for(k => strs.push(k))
+  return "${{strs}} ${{one}} ${{key}} ${{long}} ${{tagged}} ${{onlyB}} ${{sum}} ${{text}} ${{ids}} ${{all}} ${{has3}} ${{seen}}"
+
+print(range(0, {n}).map(i => f(i)).reduce("", (a, s) => s))
+"#
+        )
+    };
+    let expected = vec![r#"["x1", "y1", "a", "b"] y1 a ["x1!", "y1!"] ["a=x1", "b=y1"] ["b"] 3 sevens1 [8, 4] true true p1;q1;p;q;p;q;new;q1;p;q;"#];
+    assert_eq!(run(&prog(2)), expected);
+    let ir = build_ir(&prog(2));
+    assert!(ir.contains("@lin_map_key_str_at("), "a keys() loop builds the list again");
+    assert!(ir.contains("@lin_map_value_str_at("), "a values() loop builds the list again");
+    assert_no_per_call_leak(prog, "map_walks");
+    if let Some(out) = run_asan_case(&prog(2), true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// `at` is the plain read with its bounds rule, for every kind of element, and a boxed result is read
+/// into stack storage.
+#[test]
+fn test_list_at_reads_the_element() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, map, reduce }} from "std/iter"
+import {{ at, push }} from "std/array"
+
+type A = {{ "type": "a", "x": Int32 }}
+type B = {{ "type": "b", "y": String }}
+type R = {{ "n": Int32 }}
+type S = {{ "s": String }}
+
+var order = ""
+val say = (c: String, v: Int32): Int32 =>
+  order = c
+  return v
+
+val f = (i: Int32): String =>
+  val us: (R | String)[] = [{{ "n": i }}, "s${{i}}"]
+  val sums: (A | B)[] = [{{ "type": "a", "x": i }}, {{ "type": "b", "y": "y${{i}}" }}]
+  val rn: (R | Null)[] = [{{ "n": i }}, null]
+  val rs: (R | S)[] = [{{ "n": i }}, {{ "s": "s${{i}}" }}]
+  val ints: Int32[] = [i, i + 1]
+  val fs: (Float64 | Null)[] = [1.5, null]
+  val anys: AnyVal[] = [i, "q", [1]]
+  val strs: String[] = ["a${{i}}", "b${{i}}"]
+  val records: R[] = [{{ "n": i }}]
+  val lists: Int32[][] = [[i]]
+  val empty: String[] = []
+  val kept: String[] = []
+  val last = strs.at(-1)
+  if last != null then kept.push(last)
+  val r = records.at(0)
+  if r != null then r["n"] = r["n"] + 10
+  val l = lists.at(0)
+  if l != null then l.push(5)
+  val out = "${{us.at(0)}} ${{us.at(-1)}} ${{us.at(2)}} ${{us.at(-3)}} ${{sums.at(-1)}} ${{sums.at(5)}} ${{rn.at(0)}} ${{rn.at(1)}} ${{rs.at(1)}} ${{ints.at(-1)}} ${{ints.at(2)}} ${{ints.at(9, -1)}} ${{ints.at(1, say("d", 7))}} ${{fs.at(0)}} ${{anys.at(1)}} ${{anys.at(-1)}} ${{anys.at(7)}} ${{strs.at(5, "none")}} ${{strs.at(9, 3)}} ${{empty.at(0)}} ${{empty.at(-1)}} ${{[10, 20].at(say("i", -2), say("e", 0))}} ${{order}}"
+  strs[1] = "gone"
+  return "${{out}} ${{records}} ${{lists}} ${{kept}}"
+
+print(range(0, {n}).map(i => f(i)).reduce("", (a, s) => s))
+"#
+        )
+    };
+    let expected = vec![r#"{"n": 1} s1 null null {"type": "b", "y": "y1"} null {"n": 1} null {"s": "s1"} 2 null -1 2 1.5 q [1] null none 3 null null 10 e [{"n": 11}] [[1, 5]] ["b1"]"#];
+    assert_eq!(run(&prog(2)), expected);
+    assert!(build_ir(&prog(2)).contains("@lin_array_at_value("), "`at` boxes its element again");
+    assert_no_per_call_leak(prog, "list_at");
+    if let Some(out) = run_asan_case(&prog(2), true, true) {
+        assert_eq!(out, expected);
+    }
+}

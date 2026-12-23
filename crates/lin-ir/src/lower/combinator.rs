@@ -1045,16 +1045,17 @@ pub(crate) enum LoopSource {
     Values(Temp),
     /// A `range(a, b)` that is never materialised: element `k` is `start + k`, for `k < len`.
     Counter { start: Temp, len: Temp },
-    /// A `values(m)` that is never materialised: element `k` is the map's `k`th value.
-    MapValues(Temp),
+    /// A `keys(m)` or `values(m)` that is never materialised: element `k` is the map's `k`th key or
+    /// value.
+    MapWalk { map: Temp, keys: bool },
 }
 
 impl LoopSource {
     pub(crate) fn lower(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Self {
         match range_counter_source(expr, builder, ctx) {
             Some((start, len)) => LoopSource::Counter { start, len },
-            None => match map_values_source(expr, ctx).filter(|_| ctx.map_values_views.contains(&expr.span())) {
-                Some(map) => LoopSource::MapValues(lower_expr(map, builder, ctx)),
+            None => match map_walk_source(expr, ctx).filter(|_| ctx.map_walks.contains(&expr.span())) {
+                Some((map, keys)) => LoopSource::MapWalk { map: lower_expr(map, builder, ctx), keys },
                 None => LoopSource::Values(lower_expr(expr, builder, ctx)),
             },
         }
@@ -1064,7 +1065,7 @@ impl LoopSource {
     pub(crate) fn values(self) -> Temp {
         match self {
             LoopSource::Values(t) => t,
-            LoopSource::Counter { .. } | LoopSource::MapValues(_) => unreachable!("this source has no backing array"),
+            LoopSource::Counter { .. } | LoopSource::MapWalk { .. } => unreachable!("this source has no backing array"),
         }
     }
 
@@ -1073,7 +1074,7 @@ impl LoopSource {
         match self {
             LoopSource::Values(t) => emit_iterable_len(t, iterable_ty, builder),
             LoopSource::Counter { len, .. } => len,
-            LoopSource::MapValues(map) => {
+            LoopSource::MapWalk { map, .. } => {
                 let len = builder.alloc_temp(Type::Int64);
                 builder.emit(Instruction::Call {
                     dst: len,
@@ -1090,7 +1091,7 @@ impl LoopSource {
     pub(crate) fn count(self, iterable_ty: &Type, builder: &mut FuncBuilder) -> Temp {
         let len = self.len(iterable_ty, builder);
         match self {
-            LoopSource::Values(_) | LoopSource::MapValues(_) => len,
+            LoopSource::Values(_) | LoopSource::MapWalk { .. } => len,
             LoopSource::Counter { .. } => emit_clamp_nonneg_i64(len, builder),
         }
     }
@@ -1101,7 +1102,7 @@ impl LoopSource {
             LoopSource::Values(object) => {
                 read_element(object, iterable_ty, elem_ty, i, builder)
             }
-            LoopSource::MapValues(map) => read_map_value(map, elem_ty, i, builder),
+            LoopSource::MapWalk { map, keys } => read_map_entry(keys, map, elem_ty, i, builder),
             LoopSource::Counter { start, .. } => {
                 let idx = narrow_loop_index(i, builder);
                 let elem = range_counter_elem(start, idx, builder);
@@ -2350,7 +2351,8 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
         // field reads (`elem_used_only_for_scalar_fields`): a whole-value use (passing `p` to a
         // call, storing it, comparing it) falls through to the generic materialize path below —
         // identical to today's boxed behaviour, so no correctness regression.
-        if is_sealed_scalar_array(&iterable_ty)
+        if matches!(source, LoopSource::Values(_))
+            && is_sealed_scalar_array(&iterable_ty)
             && lam_params.first().map(|p| elem_view_eligible(p.slot, &lam_body, ctx)).unwrap_or(false)
         {
             let static_elem = iter_elem_type(&iterable_ty);
@@ -5612,23 +5614,15 @@ pub(crate) fn lower_map_entry(
     let map = lower_expr(&args[0], builder, ctx);
     let position = lower_expr(&args[1], builder, ctx);
     let position = coerce_arg_to_param_repr(position, &args[1].ty(), &Type::Int64, builder);
+    read_map_entry(is_key, map, ty, position, builder)
+}
+
+/// The `i`th key or value of `map`, as `ty`, with a reference for the caller.
+pub(crate) fn read_map_entry(is_key: bool, map: Temp, ty: &Type, i: Temp, builder: &mut FuncBuilder) -> Temp {
     let (symbol, ret_ty) = entry_read(is_key, ty).unwrap_or_else(|| {
         let symbol = if is_key { "lin_map_raw_key_at" } else { "lin_map_raw_value_at" };
         (symbol, Type::TypeVar(u32::MAX))
     });
-    let raw = builder.alloc_temp(ret_ty.clone());
-    builder.emit(Instruction::Call {
-        dst: raw,
-        callee: CallTarget::Named(symbol.to_string()),
-        args: vec![map, position],
-        ret_ty: ret_ty.clone(),
-    });
-    coerce_arg_to_param_repr(raw, &ret_ty, ty, builder)
-}
-
-/// The `i`th value of `map`, as `ty`, with a reference for the caller.
-pub(crate) fn read_map_value(map: Temp, ty: &Type, i: Temp, builder: &mut FuncBuilder) -> Temp {
-    let (symbol, ret_ty) = entry_read(false, ty).unwrap_or(("lin_map_raw_value_at", Type::TypeVar(u32::MAX)));
     let raw = builder.alloc_temp(ret_ty.clone());
     builder.emit(Instruction::Call {
         dst: raw,

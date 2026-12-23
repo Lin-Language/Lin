@@ -101,6 +101,7 @@ pub(crate) const RUNTIME_FRESH_RESULT: &[&str] = &[
     // `alloc_tagged` of a retained key / value (or of null), on every path
     "lin_map_raw_key_at",
     "lin_map_raw_value_at",
+    "lin_array_at",
     // `make_exec_result` / `lin_box_int64` / `lin_box_int32` of a new value, or `make_error_tagged`
     "lin_process_exec",
     "lin_process_shell",
