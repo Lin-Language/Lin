@@ -1070,12 +1070,14 @@ fn widened_by_sibling(params: &[Type], args: &[TypedExpr], idx: usize) -> Option
     }
     params.iter().zip(args).enumerate().find_map(|(j, (p, a))| {
         let value = strip_coerce(a).ty();
+        // An optional value is accepted by a list of its non-null type.
+        let core = value.without_null().unwrap_or_else(|| value.clone());
         // A list is laid out differently from a tuple, so it can be neither stored nor read as one.
-        let list_for_tuple = matches!((&value, &*held), (Type::Array(_), Type::FixedArray(_)));
+        let list_for_tuple = matches!((&core, &*held), (Type::Array(_), Type::FixedArray(_)));
         let unfit = j != idx
             && matches!(p, Type::TypeVar(v) if *v == id)
             && (list_for_tuple
-                || (!value.contains_type_var() && !held.contains_type_var() && !lin_check::compat::is_compatible(&value, &held)));
+                || (!core.contains_type_var() && !held.contains_type_var() && !lin_check::compat::is_compatible(&core, &held)));
         unfit.then_some(value)
     })
 }
