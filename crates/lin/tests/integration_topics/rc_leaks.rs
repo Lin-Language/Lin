@@ -11877,3 +11877,25 @@ g(r)
         assert_eq!(out, want);
     }
 }
+
+#[test]
+fn test_destructuring_an_array_of_records_out_of_a_generic_object_does_not_leak() {
+    let src = r#"import { print } from "std/io"
+type R = { "n": Int32, "s": String }
+val g = <T>(a: T): Null =>
+  val h = { "p": { "r": a }, "q": [a, a] }
+  val { "p": t, "q": v } = h
+  print(t)
+  print(v)
+
+val r: R = { "n": 1, "s": "x" }
+g(r)
+g(r)
+"#;
+    let line = r#"[{"n": 1, "s": "x"}, {"n": 1, "s": "x"}]"#;
+    let want = vec![r#"{"r": {"n": 1, "s": "x"}}"#.to_string(), line.to_string(), r#"{"r": {"n": 1, "s": "x"}}"#.to_string(), line.to_string()];
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
