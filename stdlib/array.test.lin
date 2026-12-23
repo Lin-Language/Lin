@@ -2352,7 +2352,11 @@ val s = suite("std/array", [
       expect(floats.searchBy(2.0, x => x)["index"]).toBe(1),
       expect(nullable.sortBy(x => x).searchBy(null, x => x)["found"]).toBe(true),
       expect([true, false].sortBy(x => x).searchBy(true, x => x)["index"]).toBe(1),
-      expect(["b", "a"].sortBy(x => x).searchBy("b", x => x)["index"]).toBe(1)
+      expect(["b", "a"].sortBy(x => x).searchBy("b", x => x)["index"]).toBe(1),
+      expect([18000000000000000000u64, 1u64].sortBy(x => x).searchBy(18000000000000000000u64, x => x)["index"]).toBe(1),
+      expect([5i8, -5i8, 0i8].sortBy(x => x).searchBy(-5i8, x => x)["index"]).toBe(0),
+      expect([3, 1, 2].sortBy(x => x).searchBy(4, x => x)["found"]).toBe(false),
+      expect([false, false].searchBy(true, x => x)["index"]).toBe(2)
     ]
   ),
 
