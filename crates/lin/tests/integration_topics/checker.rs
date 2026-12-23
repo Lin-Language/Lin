@@ -3561,7 +3561,7 @@ print(c["kind"])
     };
     let err = run_expect_err(&src("ok"));
     assert!(
-        err.contains("an AnyVal value used as \"circle\" is the string \"ok\""),
+        err.contains("an AnyVal value used as \"circle\" is wrong: expected \"circle\" at $, got \"ok\""),
         "{err}"
     );
     assert_eq!(run(&src("circle")), vec!["circle"]);
@@ -3690,7 +3690,7 @@ print(toString(s["shape"]))
     };
     let two = "\"circle\" | \"square\"";
     let err = run_expect_err(&src("\"triangle\"", two));
-    assert!(err.contains("the string \"triangle\""), "{err}");
+    assert!(err.contains("got \"triangle\""), "{err}");
     let err = run_expect_err(&src("7", two));
     assert!(err.contains("an AnyVal value used as"), "{err}");
     assert_eq!(run(&src("\"square\"", two)), vec!["square"]);
@@ -3699,7 +3699,7 @@ print(toString(s["shape"]))
     assert_eq!(run(&src("null", nullable)), vec!["null"]);
     assert_eq!(run(&src("\"circle\"", nullable)), vec!["circle"]);
     let err = run_expect_err(&src("\"x\"", nullable));
-    assert!(err.contains("the string \"x\""), "{err}");
+    assert!(err.contains("got \"x\""), "{err}");
     if let Some(asan) = run_asan_case_full(&src("\"square\"", two), None, true, true, false) {
         assert_eq!(asan, vec!["square"]);
     }
@@ -4955,6 +4955,187 @@ fn test_a_result_the_expected_union_does_not_cover_is_still_refused() {
     assert!(msg.contains("Expected type") && msg.contains("Null"), "{msg}");
 }
 
+/// A reducer whose accumulator cannot be the whole expected union, under each literal seed.
+#[test]
+fn test_a_literal_seed_fixes_the_type_parameter_over_the_expected_union() {
+    let cases = [
+        ("Int32[]", "[1, 2]", "Int32 | String", "xs.reduce(0, (acc, x) => acc + x)", "3"),
+        ("Int32[]", "[1, 2]", "Int64 | String", "xs.reduce(-1, (acc, x) => acc + x)", "2"),
+        ("Int64[]", "[3000000000, 1]", "Int64 | String", "xs.reduce(0, (acc, x) => acc + x)", "3000000001"),
+        ("Float64[]", "[1.5, 2.0]", "Float64 | Null", "xs.reduce(0.0, (acc, x) => acc + x)", "3.5"),
+        ("Float64[]", "[1.5, 2.0]", "Float64 | String", "xs.reduce(0, (acc, x) => acc + x)", "3.5"),
+        ("Int32[]", "[1, 2]", "Int64 | Float64", "xs.reduce(0, (acc, x) => acc + x)", "3"),
+        ("Int32[]", "[1, 2]", "Int32[] | String", "xs.reduce([], (acc, x) => [...acc, x])", "[1, 2]"),
+        ("Int64[]", "[1, 2]", "Int64[] | Null", "xs.reduce([], (acc, x) => [...acc, x])", "[1, 2]"),
+        ("Int32[]", "[1, 2]", "Int64[] | String", "xs.reduce([0], (acc, x) => [...acc, x])", "[0, 1, 2]"),
+        ("String[]", "[\"a\"]", "{ String: Int32 } | String", "xs.reduce({}, (acc, x) => { ...acc, [x]: 1 })", "{\"a\": 1}"),
+        ("String[]", "[\"a\", \"b\"]", "String | Null", "xs.reduce(\"\", (acc, x) => acc.trim().padEnd(2, x))", "aa"),
+        ("Int32[]", "[1, 2]", "Boolean | String", "xs.reduce(true, (acc, x) => !acc)", "true"),
+    ];
+    for (input, value, ty, call, printed) in cases {
+        for body in [
+            format!("val f = (xs: {input}): {ty} => {call}\nprint(toString(f({value})))"),
+            format!("val xs: {input} = {value}\nval r: {ty} = {call}\nprint(toString(r))"),
+        ] {
+            let src = format!(
+                "import {{ print }} from \"std/io\"\nimport {{ toString, trim, padEnd }} from \"std/string\"\nimport {{ reduce }} from \"std/iter\"\n{body}"
+            );
+            assert_eq!(run(&src), [printed], "{body}");
+        }
+    }
+}
+
+const WIDENING_PRELUDE: &str = r#"
+import { print } from "std/io"
+import { reduce } from "std/iter"
+type R = { "n": Int64, "f": Float64, "u": UInt32 }
+val big: Int64[] = [3000000000, 3000000000]
+val fs: Float32[] = [1.5, 2.0]
+val us: UInt32[] = [3000000000, 3]
+val rs: R[] = [{ "n": 3000000000, "f": 0.5, "u": 4000000000 }, { "n": 3000000000, "f": 0.25, "u": 1 }]
+val rows: Int64[][] = [[3000000000, 1], [3000000000]]
+val fold = <A>(seed: A, f: (A, Int64) => A): A => f(f(seed, 3000000000), 3000000000)
+val scan = <A, T>(seed: A, xs: T[], f: (A, T) => A): A[] => xs.reduce([seed], (acc, x) => [...acc, f(acc[0], x)])
+val apply = <A>(f: (A) => A, seed: A): A => f(seed)
+"#;
+
+/// A literal seed is only `Int32` by default: it takes the type the callback returns.
+#[test]
+fn test_a_literal_seed_takes_the_wider_type_its_callback_returns() {
+    let cases = [
+        ("big.reduce(0, (acc, x) => acc + x)", "6000000000"),
+        ("reduce(big, 0, (acc, x) => x + acc)", "6000000000"),
+        ("big.reduce(1, (acc, x) => acc * x)", "9000000000000000000"),
+        ("big.reduce(-1, (acc, x) => acc + x)", "5999999999"),
+        ("big.reduce(0, (acc, x: Int64): Int64 => acc + x)", "6000000000"),
+        ("big.reduce(0, (acc, x) => if x > acc then x else acc)", "3000000000"),
+        ("big.reduce(0, (acc, x) => acc + 2000000000 + 2000000000 + x)", "14000000000"),
+        ("fs.reduce(0, (acc, x) => acc + x)", "3.5"),
+        ("us.reduce(0, (acc, x) => acc + x)", "3000000003"),
+        ("rs.reduce(0, (acc, r) => acc + r[\"n\"])", "6000000000"),
+        ("rs.reduce(0, (acc, r) => acc + r[\"f\"])", "0.75"),
+        ("rs.reduce(0, (acc, r) => acc + r[\"u\"])", "4000000001"),
+        ("rows.reduce(0, (acc, r) => acc + r.reduce(0, (b, y) => b + y))", "6000000001"),
+        ("fold(0, (a, x) => a + x)", "6000000000"),
+        ("scan(0, big, (a, x) => a + x)", "[0, 3000000000, 3000000000]"),
+        ("apply((a) => a + big[0], 0)", "3000000000"),
+        ("big.reduce({ \"s\": 0 }, (acc, x) => { \"s\": acc[\"s\"] + x })", "{\"s\": 6000000000}"),
+    ];
+    for (call, printed) in cases {
+        let src = format!("{WIDENING_PRELUDE}\nval r = {call}\nprint(\"${{r}}\")");
+        assert_eq!(run(&src), [printed], "{call}");
+    }
+}
+
+/// Each level types its callback again only once, so a deep nest of folds that all widen checks.
+#[test]
+fn test_nested_widening_folds_are_typed_in_linear_time() {
+    let mut fold = "1".to_string();
+    for level in (0..24).rev() {
+        fold = format!("big.reduce(0, (a{level}, x{level}) => x{level} + {fold})");
+    }
+    let src = format!("{WIDENING_PRELUDE}\nval r = {fold}\nprint(\"checked\")");
+    assert!(lin_check_ok_source(&src));
+}
+
+#[test]
+fn test_a_seed_of_a_fixed_type_keeps_it() {
+    let cases = [
+        (
+            "val zero: Int32 = 0\nval r = big.reduce(zero, (acc, x) => acc + x)",
+            "the running value starts as Int32 but the callback returns Int64",
+            "val start: Int64 = 0",
+        ),
+        (
+            "val r = big.reduce(0, (acc: Int32, x) => acc + x)",
+            "the running value is annotated Int32 but the callback returns Int64",
+            "annotate it `Int64`",
+        ),
+        (
+            "val r: Int32 = big.reduce(0, (acc, x) => acc + x)",
+            "the running value must be Int32, as the result of this call, but the callback returns Int64",
+            "declare it `Int64`",
+        ),
+        (
+            "val zero: Int32 = 0\nval r = big.reduce(zero, (acc, x) => if x > 0 then \"s\" else x)",
+            "the running value starts as Int32 but the callback returns String | Int64",
+            "val start: String | Int64 = ",
+        ),
+        (
+            "val rows: Int64[][] = [big]\nval r = rows.reduce(0, (acc, row) => row.reduce(acc, (b, y) => b + y))",
+            "the running value starts as Int32 but the callback returns Int64",
+            "give `acc` the wider type",
+        ),
+        (
+            "val r = big.reduce([0], (acc, x) => [acc[0] + x])",
+            "the running value starts as Int32[] but the callback returns Int64[]",
+            "val start: Int64[] = [0]",
+        ),
+        (
+            "val r = big.reduce(0, (acc, x) => \"s\")",
+            "the running value starts as Int32 but the callback returns String",
+            "val start: Int32 | String = 0",
+        ),
+        (
+            "val z = { \"n\": 0 }\nval r = big.reduce(z, (acc, x) => { \"n\": acc[\"n\"] + x })",
+            "the running value starts as { \"n\": Int32 } but the callback returns { \"n\": Int64 }",
+            "val start: { \"n\": Int64 } = ",
+        ),
+        (
+            "val walk = <T, U>(xs: T[], start: U, step: (U, T) => U): U => xs.reduce(start, step)\nval zero: Int32 = 0\nval r = big.walk(zero, (acc, x) => acc + x)",
+            "the running value starts as Int32 but the callback returns Int64",
+            "val start: Int64 = 0",
+        ),
+    ];
+    for (body, message, help) in cases {
+        let msg = run_expect_err(&format!("{WIDENING_PRELUDE}\n{body}"));
+        assert!(msg.contains(message), "{body}: {msg}");
+        assert!(msg.contains(help), "{body}: {msg}");
+    }
+}
+
+/// What the running value's type error suggests must itself be accepted.
+#[test]
+fn test_the_types_suggested_for_a_running_value_check() {
+    for body in [
+        "val start: Int64 = 0\nval r = big.reduce(start, (acc, x) => acc + x)",
+        "val r = big.reduce(0, (acc: Int64, x) => acc + x)",
+        "val r: Int64 = big.reduce(0, (acc, x) => acc + x)",
+        "val start: Int32 | String = 0\nval r = big.reduce(start, (acc, x) => \"s\")",
+        "val start: Int64[] = [0]\nval r = big.reduce(start, (acc, x) => [acc[0] + x])",
+        "val start: { \"n\": Int64 } = { \"n\": 0 }\nval r = big.reduce(start, (acc, x) => { \"n\": acc[\"n\"] + x })",
+    ] {
+        let src = format!("{WIDENING_PRELUDE}\n{body}");
+        assert!(lin_check_ok_source(&src), "{body}");
+    }
+}
+
+#[test]
+fn test_another_mistake_in_a_fold_is_reported_as_itself() {
+    let src = format!("{WIDENING_PRELUDE}\nval zero: Int32 = 0\nval r = big.reduce(zero, (acc, x) => acc.nope + x + gone)");
+    let msg = run_expect_err(&src);
+    assert!(!msg.contains("running value"), "{msg}");
+}
+
+/// Neither typing of the callback fits, so the report is the mistake in it, not the seed.
+#[test]
+fn test_a_callback_mistake_under_an_expected_union_is_reported_in_the_callback() {
+    let cases = [
+        ("{ String: Int32 } | String", "xs.reduce({}, (acc, x) => { ...acc, [x]: \"bad\" })", "Expected type Int32, got String"),
+        ("{ String: Int32 } | String", "xs.reduce({}, (acc, x) => 5)", "Expected type { String: Int32 }, got Int32"),
+        ("Int32 | String", "xs.reduce(0, (acc, x) => true)", "Expected type Int32, got Boolean"),
+        ("Int32 | String", "xs.reduce(0, (acc, x) => acc + x.length() + nope)", "Undefined variable 'nope'"),
+    ];
+    for (ty, call, message) in cases {
+        let src = format!(
+            "import {{ reduce }} from \"std/iter\"\nimport {{ length }} from \"std/string\"\nval f = (xs: String[]): {ty} => {call}"
+        );
+        let msg = run_expect_err(&src);
+        assert!(msg.contains(message), "{call}: {msg}");
+        assert!(!msg.contains("empty map/object") && !msg.contains("Argument 2"), "{call}: {msg}");
+    }
+}
+
 const WRITTEN_TYPE_PATTERNS_SRC: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
 type Ints = Int32[]
@@ -5028,32 +5209,197 @@ fn assert_advice_compiles(stderr: &str, decls: &str) {
     assert_eq!(run(&pasted), ["false"], "`{advice}` does not compile");
 }
 
-/// A reducer whose accumulator cannot be the whole expected union, under each literal seed.
 #[test]
-fn test_a_literal_seed_fixes_the_type_parameter_over_the_expected_union() {
-    let cases = [
-        ("Int32[]", "[1, 2]", "Int32 | String", "xs.reduce(0, (acc, x) => acc + x)", "3"),
-        ("Int32[]", "[1, 2]", "Int64 | String", "xs.reduce(-1, (acc, x) => acc + x)", "2"),
-        ("Int64[]", "[3000000000, 1]", "Int64 | String", "xs.reduce(0, (acc, x) => acc + x)", "3000000001"),
-        ("Float64[]", "[1.5, 2.0]", "Float64 | Null", "xs.reduce(0.0, (acc, x) => acc + x)", "3.5"),
-        ("Float64[]", "[1.5, 2.0]", "Float64 | String", "xs.reduce(0, (acc, x) => acc + x)", "3.5"),
-        ("Int32[]", "[1, 2]", "Int64 | Float64", "xs.reduce(0, (acc, x) => acc + x)", "3"),
-        ("Int32[]", "[1, 2]", "Int32[] | String", "xs.reduce([], (acc, x) => [...acc, x])", "[1, 2]"),
-        ("Int64[]", "[1, 2]", "Int64[] | Null", "xs.reduce([], (acc, x) => [...acc, x])", "[1, 2]"),
-        ("Int32[]", "[1, 2]", "Int64[] | String", "xs.reduce([0], (acc, x) => [...acc, x])", "[0, 1, 2]"),
-        ("String[]", "[\"a\"]", "{ String: Int32 } | String", "xs.reduce({}, (acc, x) => { ...acc, [x]: 1 })", "{\"a\": 1}"),
-        ("String[]", "[\"a\", \"b\"]", "String | Null", "xs.reduce(\"\", (acc, x) => acc.trim().padEnd(2, x))", "aa"),
-        ("Int32[]", "[1, 2]", "Boolean | String", "xs.reduce(true, (acc, x) => !acc)", "true"),
+fn test_an_anyval_taken_as_a_literal_type_must_equal_a_literal() {
+    let program = |ty: &str, body: &str, value: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type R = {{ "a": {ty} }}
+val give = (v: {ty}): {ty} => v
+val back = (raw: AnyVal): {ty} => raw
+val run = (raw: AnyVal, s: {ty}): Null =>
+  {body}
+val start: {ty} = {value}
+"#
+        )
+    };
+    let bodies = [
+        "val n: TY = raw\n  print(n)",
+        "var n = s\n  n = raw\n  print(n)",
+        "val xs = [s]\n  xs[0] = raw\n  print(xs[0])",
+        "val xs = [s]\n  xs.push(raw)\n  print(xs[1])",
+        "val r: R = { \"a\": s }\n  r[\"a\"] = raw\n  print(r[\"a\"])",
+        "val r: R = { \"a\": raw }\n  print(r[\"a\"])",
+        "val m: { String: TY } = { \"k\": s }\n  m[\"k\"] = raw\n  print(m[\"k\"])",
+        "val xs: (TY)[] = [s, raw]\n  print(xs[1])",
+        "val t: [TY, Int32] = [raw, 1]\n  print(t[0])",
+        "print(give(raw))",
+        "print(back(raw))",
+        "val n: TY = if true then raw else s\n  print(n)",
     ];
-    for (input, value, ty, call, printed) in cases {
-        for body in [
-            format!("val f = (xs: {input}): {ty} => {call}\nprint(toString(f({value})))"),
-            format!("val xs: {input} = {value}\nval r: {ty} = {call}\nprint(toString(r))"),
-        ] {
-            let src = format!(
-                "import {{ print }} from \"std/io\"\nimport {{ toString, trim, padEnd }} from \"std/string\"\nimport {{ reduce }} from \"std/iter\"\n{body}"
-            );
-            assert_eq!(run(&src), [printed], "{body}");
+    let types = [
+        (r#""on" | "off""#, r#""on""#, r#""off""#, r#""x""#, r#"got "x""#),
+        (r#""on""#, r#""on""#, r#""on""#, r#""x""#, r#"got "x""#),
+        ("0 | 1", "0", "1", "5", "got 5"),
+        ("0 | 1", "0", "1", "1.0", "integer"),
+        (r#""on" | Int32"#, r#""on""#, "7", r#""x""#, r#"got "x""#),
+        (r#""on" | Null"#, r#""on""#, "null", r#""x""#, r#"got "x""#),
+    ];
+    for (ty, start, good, bad, message) in types {
+        for body in bodies {
+            let body = body.replace("TY", ty);
+            let source = |input: &str| format!("{}run({input}, start)\n", program(ty, &body, start));
+            assert_eq!(run(&source(good)), [good.trim_matches('"')], "{ty}: {body}");
+            let err = run_expecting_fault(&source(bad));
+            assert!(err.contains("an AnyVal value used as"), "{ty}: {body}: {err}");
+            if !err.contains(message) && message != "integer" {
+                panic!("{ty}: {body}: {err}");
+            }
         }
     }
+}
+
+#[test]
+fn test_a_match_with_an_arm_for_each_literal_member_is_exhaustive() {
+    let out = run(r#"
+import { print } from "std/io"
+type S = "on" | "off"
+type M = "a" | "b" | Int32 | Null
+type N = S | "c"
+val pick = (s: S): Int32 => match s
+  is "on" => 1
+  is "off" => 2
+val mixed = (m: M): Int32 => match m
+  is "a" => 1
+  is "b" => 2
+  is Int32 => 3
+  is Null => 4
+val wide = (m: M): Int32 => match m
+  is String => 1
+  is Int32 => 2
+  is Null => 3
+val aliased = (n: N): Int32 => match n
+  is S => 1
+  is "c" => 2
+val element = (xs: S[]): Int32 => match xs[0]
+  is "on" => 1
+  is "off" => 2
+val single = (s: "on"): Int32 => match s
+  is "on" => 1
+val ints = (i: 0 | 1 | String): Int32 => match i
+  is Int32 => 1
+  is String => 2
+val generic = <T>(v: T | "on"): Int32 => match v
+  is "on" => 1
+  is T => 2
+print("${pick("on")} ${pick("off")} ${mixed("b")} ${mixed(7)} ${mixed(null)} ${wide("a")}")
+print("${aliased("off")} ${aliased("c")} ${element(["off"])} ${single("on")} ${ints(1)} ${generic(5)}")
+"#);
+    assert_eq!(out, vec!["1 2 2 3 4 1", "1 2 2 1 1 2"]);
+}
+
+#[test]
+fn test_a_match_missing_literal_members_names_only_those() {
+    for (arms, missing) in [
+        ("  is \"a\" => 1\n  is Int32 => 3", "\"b\""),
+        ("  is \"a\" => 1\n  is \"b\" when true => 2\n  is Int32 => 3", "\"b\""),
+        ("  is Int32 => 3", "\"a\" | \"b\""),
+        ("  is \"a\" => 1\n  is \"b\" => 2", "Int32"),
+    ] {
+        let err = run_expect_err(&format!(
+            "val f = (s: \"a\" | \"b\" | Int32): Int32 => match s\n{arms}\n"
+        ));
+        assert!(err.contains(&format!("not covered: {missing}. Add")), "{arms}: {err}");
+    }
+}
+
+#[test]
+fn test_a_literal_argument_fits_a_union_that_holds_its_literal() {
+    let out = run(r#"
+import { print } from "std/io"
+type U = "on" | Int32
+val f = (s: U): Null => print(s)
+val opt = (s: "on" | Null = "on"): Null => print(s)
+val num = (s: 5 | String): Null => print(s)
+val neg = (s: -1 | String): Null => print(s)
+val gen = <T>(x: T, s: U): Null => print(s)
+val call = (h: (U) => Null): Null => h("on")
+f("on")
+"on".f()
+val h = f
+h("on")
+call(s => print(s))
+opt("on")
+opt()
+num(5)
+neg(-1)
+gen(1, "on")
+val o = (s: String): Int32 => 1
+val o = (s: "on" | Int32): Int32 => 2
+print("${o("on")} ${o("x")} ${o(3)}")
+"#);
+    assert_eq!(out, vec!["on", "on", "on", "on", "on", "on", "5", "-1", "on", "1 1 2"]);
+}
+
+#[test]
+fn test_a_literal_argument_outside_the_union_is_refused() {
+    for (param, arg) in [("\"on\" | Int32", "\"x\""), ("5 | Null", "6"), ("\"on\" | Null", "true")] {
+        let err = run_expect_err(&format!("val f = (s: {param}): Null => null\nf({arg})\n"));
+        assert!(err.contains("Argument 1 has type"), "{param} {arg}: {err}");
+    }
+}
+
+#[test]
+fn test_a_literal_argument_finds_the_overload_that_holds_it() {
+    let out = run(r#"
+import { print } from "std/io"
+val f = (s: "on" | "off"): String => "switch ${s}"
+val f = (b: Boolean): String => "bool ${b}"
+val bit = (s: 0 | 1 | -1): String => "bit ${s}"
+val bit = (b: Boolean): String => "bool"
+val mixed = (s: "on" | Int32, n: 5 | Null): String => "a ${n}"
+val mixed = (b: Boolean, n: Int32): String => "b"
+val narrow = (s: "on" | "off"): String => "both"
+val narrow = (s: "on"): String => "one"
+val text = (s: "on" | "off"): String => "literal"
+val text = (s: String): String => "string"
+val wide = (s: 0 | 1): String => "literal"
+val wide = (s: Int64): String => "wide"
+val cb = (s: "on" | Null, h: (Int32) => Int32): String => "a ${h(1)}"
+val cb = (b: Boolean, h: (Int32) => Int32): String => "b"
+val byte = (n: UInt8): String => "byte ${n}"
+val byte = (b: Boolean): String => "b"
+print("${byte(200)}")
+print("${f("on")} ${"off".f()} ${f(true)} ${bit(1)} ${0.bit()} ${bit(-1)}")
+print("${mixed("on", 5)} ${narrow("on")} ${narrow("off")} ${text("on")} ${wide(1)} ${cb("on", x => x + 1)}")
+"#);
+    assert_eq!(
+        out,
+        vec!["byte 200", "switch on switch off bool true bit 1 bit 0 bit -1", "a 5 one both string wide a 2"]
+    );
+}
+
+#[test]
+fn test_a_literal_argument_for_two_literal_overloads_is_ambiguous_or_refused() {
+    let overloads = "val f = (s: \"on\" | \"off\"): Int32 => 1\nval f = (s: \"on\" | Int32): Int32 => 2\n";
+    let err = run_expect_err(&format!("{overloads}f(\"on\")\n"));
+    assert!(err.contains("ambiguous call"), "{err}");
+    let err = run_expect_err(&format!("{overloads}f(\"x\")\n"));
+    assert!(err.contains("no matching overload for `f(String)`"), "{err}");
+}
+
+#[test]
+fn test_a_literal_argument_finds_an_imported_overload() {
+    let proj = TempProject::new("literal_overload_import", &[(
+        "lib.lin",
+        "export val f = (s: \"on\" | \"off\"): String => \"switch ${s}\"\n\
+         export val f = (b: Boolean): String => \"bool ${b}\"\n",
+    )]);
+    let out = run(&format!(
+        "import {{ print }} from \"std/io\"\nimport {{ f }} from \"{}\"\nprint(\"${{f(\"on\")}} ${{\"off\".f()}} ${{f(false)}}\")\n",
+        proj.path("lib")
+    ));
+    assert_eq!(out, vec!["switch on switch off bool false"]);
 }

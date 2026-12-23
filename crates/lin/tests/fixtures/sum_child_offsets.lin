@@ -1,0 +1,825 @@
+// A recursive field of a tagged union, whose members lay their fields out at different offsets.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { toJson } from "std/json"
+import { worker, request, close, frozen, shared, get, async, await } from "std/async"
+type ABo = { "t": "a", "k": TBo | Null, "n": Int32 }
+type CBo = { "t": "c", "k": TBo | Null, "f": Boolean }
+type DBo = { "t": "d", "f": Boolean, "k": TBo | Null, "n": Int32 }
+type TBo = DBo | ABo | CBo
+type AI4 = { "t": "a", "k": TI4 | Null, "n": Int32 }
+type CI4 = { "t": "c", "k": TI4 | Null, "f": Int32 }
+type TI4 = AI4 | CI4
+type AFl = { "t": "a", "k": TFl | Null, "n": Int32 }
+type CFl = { "t": "c", "k": TFl | Null, "f": Float64 }
+type DFl = { "t": "d", "f": Float64, "k": TFl | Null, "n": Int32 }
+type TFl = AFl | CFl | DFl
+type AAr = { "t": "a", "k": TAr | Null, "n": Int32 }
+type CAr = { "t": "c", "k": TAr | Null, "f": Int32[] }
+type DAr = { "t": "d", "f": Int32[], "k": TAr | Null, "n": Int32 }
+type TAr = DAr | AAr | CAr
+type ATa = { "t": "a", "k": TTa | Null, "n": Int32 }
+type CTa = { "t": "c", "k": TTa | Null, "f": Int64 | String }
+type TTa = CTa | ATa
+val xBo0: TBo = {
+  "t": "a",
+  "n": 1,
+  "k": {
+    "f": true,
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  }
+}
+val yBo0: TBo = {
+  "t": "a",
+  "n": 1,
+  "k": {
+    "f": true,
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  }
+}
+val anyBo0: AnyVal = xBo0
+print(xBo0)
+print("${xBo0}")
+print(toJson(xBo0))
+print(anyBo0)
+print("${xBo0 == yBo0} ${xBo0 == anyBo0}")
+print(xBo0 has { "t": "a", k })
+print(if xBo0 is ABo then "is" else "not")
+print(xBo0["k"])
+print(frozen(xBo0))
+print(shared(xBo0).get())
+print(async(() => xBo0).await())
+val wBo0 = worker((m: TBo) => m, () => null)
+print(wBo0.request(xBo0))
+wBo0.close()
+val xBo1: TBo = {
+  "k": {
+    "k": {
+      "f": true,
+      "t": "c",
+      "k": {
+        "n": 3,
+        "t": "a",
+        "k": null
+      }
+    },
+    "t": "a",
+    "n": 2
+  },
+  "t": "c",
+  "f": true
+}
+val yBo1: TBo = {
+  "k": {
+    "k": {
+      "f": true,
+      "t": "c",
+      "k": {
+        "n": 3,
+        "t": "a",
+        "k": null
+      }
+    },
+    "t": "a",
+    "n": 2
+  },
+  "t": "c",
+  "f": true
+}
+val anyBo1: AnyVal = xBo1
+print(xBo1)
+print("${xBo1}")
+print(toJson(xBo1))
+print(anyBo1)
+print("${xBo1 == yBo1} ${xBo1 == anyBo1}")
+print(xBo1 has { "t": "c", k })
+print(if xBo1 is CBo then "is" else "not")
+print(xBo1["k"])
+print(frozen(xBo1))
+print(shared(xBo1).get())
+print(async(() => xBo1).await())
+val wBo1 = worker((m: TBo) => m, () => null)
+print(wBo1.request(xBo1))
+wBo1.close()
+val xBo2: TBo = {
+  "t": "a",
+  "n": 6,
+  "k": {
+    "t": "d",
+    "n": 5,
+    "k": {
+      "f": true,
+      "t": "c",
+      "k": {
+        "n": 3,
+        "t": "a",
+        "k": null
+      }
+    },
+    "f": true
+  }
+}
+val yBo2: TBo = {
+  "t": "a",
+  "n": 6,
+  "k": {
+    "t": "d",
+    "n": 5,
+    "k": {
+      "f": true,
+      "t": "c",
+      "k": {
+        "n": 3,
+        "t": "a",
+        "k": null
+      }
+    },
+    "f": true
+  }
+}
+val anyBo2: AnyVal = xBo2
+print(xBo2)
+print("${xBo2}")
+print(toJson(xBo2))
+print(anyBo2)
+print("${xBo2 == yBo2} ${xBo2 == anyBo2}")
+print(xBo2 has { "t": "a", k })
+print(if xBo2 is ABo then "is" else "not")
+print(xBo2["k"])
+print(frozen(xBo2))
+print(shared(xBo2).get())
+print(async(() => xBo2).await())
+val wBo2 = worker((m: TBo) => m, () => null)
+print(wBo2.request(xBo2))
+wBo2.close()
+val xBo3: TBo = {
+  "t": "d",
+  "n": 5,
+  "k": {
+    "f": true,
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  },
+  "f": true
+}
+val yBo3: TBo = {
+  "t": "d",
+  "n": 5,
+  "k": {
+    "f": true,
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  },
+  "f": true
+}
+val anyBo3: AnyVal = xBo3
+print(xBo3)
+print("${xBo3}")
+print(toJson(xBo3))
+print(anyBo3)
+print("${xBo3 == yBo3} ${xBo3 == anyBo3}")
+print(xBo3 has { "t": "d", k })
+print(if xBo3 is DBo then "is" else "not")
+print(xBo3["k"])
+print(frozen(xBo3))
+print(shared(xBo3).get())
+print(async(() => xBo3).await())
+val wBo3 = worker((m: TBo) => m, () => null)
+print(wBo3.request(xBo3))
+wBo3.close()
+val makeBo = (): TBo => {
+  "t": "a",
+  "n": 1,
+  "k": {
+    "f": true,
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  }
+}
+print(toString(makeBo()))
+val xI40: TI4 = {
+  "t": "a",
+  "n": 1,
+  "k": {
+    "f": 7,
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  }
+}
+val yI40: TI4 = {
+  "t": "a",
+  "n": 1,
+  "k": {
+    "f": 7,
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  }
+}
+val anyI40: AnyVal = xI40
+print(xI40)
+print("${xI40}")
+print(toJson(xI40))
+print(anyI40)
+print("${xI40 == yI40} ${xI40 == anyI40}")
+print(xI40 has { "t": "a", k })
+print(if xI40 is AI4 then "is" else "not")
+print(xI40["k"])
+print(frozen(xI40))
+print(shared(xI40).get())
+print(async(() => xI40).await())
+val wI40 = worker((m: TI4) => m, () => null)
+print(wI40.request(xI40))
+wI40.close()
+val xI41: TI4 = {
+  "k": {
+    "k": {
+      "f": 7,
+      "t": "c",
+      "k": {
+        "n": 3,
+        "t": "a",
+        "k": null
+      }
+    },
+    "t": "a",
+    "n": 2
+  },
+  "t": "c",
+  "f": 7
+}
+val yI41: TI4 = {
+  "k": {
+    "k": {
+      "f": 7,
+      "t": "c",
+      "k": {
+        "n": 3,
+        "t": "a",
+        "k": null
+      }
+    },
+    "t": "a",
+    "n": 2
+  },
+  "t": "c",
+  "f": 7
+}
+val anyI41: AnyVal = xI41
+print(xI41)
+print("${xI41}")
+print(toJson(xI41))
+print(anyI41)
+print("${xI41 == yI41} ${xI41 == anyI41}")
+print(xI41 has { "t": "c", k })
+print(if xI41 is CI4 then "is" else "not")
+print(xI41["k"])
+print(frozen(xI41))
+print(shared(xI41).get())
+print(async(() => xI41).await())
+val wI41 = worker((m: TI4) => m, () => null)
+print(wI41.request(xI41))
+wI41.close()
+val makeI4 = (): TI4 => {
+  "t": "a",
+  "n": 1,
+  "k": {
+    "f": 7,
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  }
+}
+print(toString(makeI4()))
+val xFl0: TFl = {
+  "t": "a",
+  "n": 1,
+  "k": {
+    "f": 1.5,
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  }
+}
+val yFl0: TFl = {
+  "t": "a",
+  "n": 1,
+  "k": {
+    "f": 1.5,
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  }
+}
+val anyFl0: AnyVal = xFl0
+print(xFl0)
+print("${xFl0}")
+print(toJson(xFl0))
+print(anyFl0)
+print("${xFl0 == yFl0} ${xFl0 == anyFl0}")
+print(xFl0 has { "t": "a", k })
+print(if xFl0 is AFl then "is" else "not")
+print(xFl0["k"])
+print(frozen(xFl0))
+print(shared(xFl0).get())
+print(async(() => xFl0).await())
+val wFl0 = worker((m: TFl) => m, () => null)
+print(wFl0.request(xFl0))
+wFl0.close()
+val xFl1: TFl = {
+  "k": {
+    "k": {
+      "f": 1.5,
+      "t": "c",
+      "k": {
+        "n": 3,
+        "t": "a",
+        "k": null
+      }
+    },
+    "t": "a",
+    "n": 2
+  },
+  "t": "c",
+  "f": 1.5
+}
+val yFl1: TFl = {
+  "k": {
+    "k": {
+      "f": 1.5,
+      "t": "c",
+      "k": {
+        "n": 3,
+        "t": "a",
+        "k": null
+      }
+    },
+    "t": "a",
+    "n": 2
+  },
+  "t": "c",
+  "f": 1.5
+}
+val anyFl1: AnyVal = xFl1
+print(xFl1)
+print("${xFl1}")
+print(toJson(xFl1))
+print(anyFl1)
+print("${xFl1 == yFl1} ${xFl1 == anyFl1}")
+print(xFl1 has { "t": "c", k })
+print(if xFl1 is CFl then "is" else "not")
+print(xFl1["k"])
+print(frozen(xFl1))
+print(shared(xFl1).get())
+print(async(() => xFl1).await())
+val wFl1 = worker((m: TFl) => m, () => null)
+print(wFl1.request(xFl1))
+wFl1.close()
+val xFl2: TFl = {
+  "t": "a",
+  "n": 6,
+  "k": {
+    "t": "d",
+    "n": 5,
+    "k": {
+      "f": 1.5,
+      "t": "c",
+      "k": {
+        "n": 3,
+        "t": "a",
+        "k": null
+      }
+    },
+    "f": 1.5
+  }
+}
+val yFl2: TFl = {
+  "t": "a",
+  "n": 6,
+  "k": {
+    "t": "d",
+    "n": 5,
+    "k": {
+      "f": 1.5,
+      "t": "c",
+      "k": {
+        "n": 3,
+        "t": "a",
+        "k": null
+      }
+    },
+    "f": 1.5
+  }
+}
+val anyFl2: AnyVal = xFl2
+print(xFl2)
+print("${xFl2}")
+print(toJson(xFl2))
+print(anyFl2)
+print("${xFl2 == yFl2} ${xFl2 == anyFl2}")
+print(xFl2 has { "t": "a", k })
+print(if xFl2 is AFl then "is" else "not")
+print(xFl2["k"])
+print(frozen(xFl2))
+print(shared(xFl2).get())
+print(async(() => xFl2).await())
+val wFl2 = worker((m: TFl) => m, () => null)
+print(wFl2.request(xFl2))
+wFl2.close()
+val xFl3: TFl = {
+  "t": "d",
+  "n": 5,
+  "k": {
+    "f": 1.5,
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  },
+  "f": 1.5
+}
+val yFl3: TFl = {
+  "t": "d",
+  "n": 5,
+  "k": {
+    "f": 1.5,
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  },
+  "f": 1.5
+}
+val anyFl3: AnyVal = xFl3
+print(xFl3)
+print("${xFl3}")
+print(toJson(xFl3))
+print(anyFl3)
+print("${xFl3 == yFl3} ${xFl3 == anyFl3}")
+print(xFl3 has { "t": "d", k })
+print(if xFl3 is DFl then "is" else "not")
+print(xFl3["k"])
+print(frozen(xFl3))
+print(shared(xFl3).get())
+print(async(() => xFl3).await())
+val wFl3 = worker((m: TFl) => m, () => null)
+print(wFl3.request(xFl3))
+wFl3.close()
+val makeFl = (): TFl => {
+  "t": "a",
+  "n": 1,
+  "k": {
+    "f": 1.5,
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  }
+}
+print(toString(makeFl()))
+val xAr0: TAr = {
+  "t": "a",
+  "n": 1,
+  "k": {
+    "f": [1],
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  }
+}
+val yAr0: TAr = {
+  "t": "a",
+  "n": 1,
+  "k": {
+    "f": [1],
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  }
+}
+val anyAr0: AnyVal = xAr0
+print(xAr0)
+print("${xAr0}")
+print(toJson(xAr0))
+print(anyAr0)
+print("${xAr0 == yAr0} ${xAr0 == anyAr0}")
+print(xAr0 has { "t": "a", k })
+print(if xAr0 is AAr then "is" else "not")
+print(xAr0["k"])
+print(frozen(xAr0))
+print(shared(xAr0).get())
+print(async(() => xAr0).await())
+val wAr0 = worker((m: TAr) => m, () => null)
+print(wAr0.request(xAr0))
+wAr0.close()
+val xAr1: TAr = {
+  "k": {
+    "k": {
+      "f": [1],
+      "t": "c",
+      "k": {
+        "n": 3,
+        "t": "a",
+        "k": null
+      }
+    },
+    "t": "a",
+    "n": 2
+  },
+  "t": "c",
+  "f": [1]
+}
+val yAr1: TAr = {
+  "k": {
+    "k": {
+      "f": [1],
+      "t": "c",
+      "k": {
+        "n": 3,
+        "t": "a",
+        "k": null
+      }
+    },
+    "t": "a",
+    "n": 2
+  },
+  "t": "c",
+  "f": [1]
+}
+val anyAr1: AnyVal = xAr1
+print(xAr1)
+print("${xAr1}")
+print(toJson(xAr1))
+print(anyAr1)
+print("${xAr1 == yAr1} ${xAr1 == anyAr1}")
+print(xAr1 has { "t": "c", k })
+print(if xAr1 is CAr then "is" else "not")
+print(xAr1["k"])
+print(frozen(xAr1))
+print(shared(xAr1).get())
+print(async(() => xAr1).await())
+val wAr1 = worker((m: TAr) => m, () => null)
+print(wAr1.request(xAr1))
+wAr1.close()
+val xAr2: TAr = {
+  "t": "a",
+  "n": 6,
+  "k": {
+    "t": "d",
+    "n": 5,
+    "k": {
+      "f": [1],
+      "t": "c",
+      "k": {
+        "n": 3,
+        "t": "a",
+        "k": null
+      }
+    },
+    "f": [1]
+  }
+}
+val yAr2: TAr = {
+  "t": "a",
+  "n": 6,
+  "k": {
+    "t": "d",
+    "n": 5,
+    "k": {
+      "f": [1],
+      "t": "c",
+      "k": {
+        "n": 3,
+        "t": "a",
+        "k": null
+      }
+    },
+    "f": [1]
+  }
+}
+val anyAr2: AnyVal = xAr2
+print(xAr2)
+print("${xAr2}")
+print(toJson(xAr2))
+print(anyAr2)
+print("${xAr2 == yAr2} ${xAr2 == anyAr2}")
+print(xAr2 has { "t": "a", k })
+print(if xAr2 is AAr then "is" else "not")
+print(xAr2["k"])
+print(frozen(xAr2))
+print(shared(xAr2).get())
+print(async(() => xAr2).await())
+val wAr2 = worker((m: TAr) => m, () => null)
+print(wAr2.request(xAr2))
+wAr2.close()
+val xAr3: TAr = {
+  "t": "d",
+  "n": 5,
+  "k": {
+    "f": [1],
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  },
+  "f": [1]
+}
+val yAr3: TAr = {
+  "t": "d",
+  "n": 5,
+  "k": {
+    "f": [1],
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  },
+  "f": [1]
+}
+val anyAr3: AnyVal = xAr3
+print(xAr3)
+print("${xAr3}")
+print(toJson(xAr3))
+print(anyAr3)
+print("${xAr3 == yAr3} ${xAr3 == anyAr3}")
+print(xAr3 has { "t": "d", k })
+print(if xAr3 is DAr then "is" else "not")
+print(xAr3["k"])
+print(frozen(xAr3))
+print(shared(xAr3).get())
+print(async(() => xAr3).await())
+val wAr3 = worker((m: TAr) => m, () => null)
+print(wAr3.request(xAr3))
+wAr3.close()
+val makeAr = (): TAr => {
+  "t": "a",
+  "n": 1,
+  "k": {
+    "f": [1],
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  }
+}
+print(toString(makeAr()))
+val xTa0: TTa = {
+  "t": "a",
+  "n": 1,
+  "k": {
+    "f": "u",
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  }
+}
+val yTa0: TTa = {
+  "t": "a",
+  "n": 1,
+  "k": {
+    "f": "u",
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  }
+}
+val anyTa0: AnyVal = xTa0
+print(xTa0)
+print("${xTa0}")
+print(toJson(xTa0))
+print(anyTa0)
+print("${xTa0 == yTa0} ${xTa0 == anyTa0}")
+print(xTa0 has { "t": "a", k })
+print(if xTa0 is ATa then "is" else "not")
+print(xTa0["k"])
+print(frozen(xTa0))
+print(shared(xTa0).get())
+print(async(() => xTa0).await())
+val wTa0 = worker((m: TTa) => m, () => null)
+print(wTa0.request(xTa0))
+wTa0.close()
+val xTa1: TTa = {
+  "k": {
+    "k": {
+      "f": "u",
+      "t": "c",
+      "k": {
+        "n": 3,
+        "t": "a",
+        "k": null
+      }
+    },
+    "t": "a",
+    "n": 2
+  },
+  "t": "c",
+  "f": "u"
+}
+val yTa1: TTa = {
+  "k": {
+    "k": {
+      "f": "u",
+      "t": "c",
+      "k": {
+        "n": 3,
+        "t": "a",
+        "k": null
+      }
+    },
+    "t": "a",
+    "n": 2
+  },
+  "t": "c",
+  "f": "u"
+}
+val anyTa1: AnyVal = xTa1
+print(xTa1)
+print("${xTa1}")
+print(toJson(xTa1))
+print(anyTa1)
+print("${xTa1 == yTa1} ${xTa1 == anyTa1}")
+print(xTa1 has { "t": "c", k })
+print(if xTa1 is CTa then "is" else "not")
+print(xTa1["k"])
+print(frozen(xTa1))
+print(shared(xTa1).get())
+print(async(() => xTa1).await())
+val wTa1 = worker((m: TTa) => m, () => null)
+print(wTa1.request(xTa1))
+wTa1.close()
+val makeTa = (): TTa => {
+  "t": "a",
+  "n": 1,
+  "k": {
+    "f": "u",
+    "t": "c",
+    "k": {
+      "n": 3,
+      "t": "a",
+      "k": null
+    }
+  }
+}
+print(toString(makeTa()))

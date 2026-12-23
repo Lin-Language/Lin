@@ -26,6 +26,10 @@ pub struct TypedModule {
     /// Side-channel metadata like `intrinsics`/`exported_types`; statement lowering ignores it.
     #[serde(default)]
     pub replacements: Vec<Replacement>,
+    /// The types a call passes before literal-union erasure (`lit_erase`), by call span, where
+    /// erasure changes one or a type parameter is passed on.
+    #[serde(skip)]
+    pub literal_call_types: HashMap<Span, Vec<Type>>,
     /// Coverage attribution for CROSS-MODULE monomorphized specializations (`name$Int32`): maps the
     /// specialization's top-level `val` slot → the origin module path its generic body was cloned
     /// from. Populated by the monomorphizer (`spec.origin.is_some()`). Lowering uses it to set each
@@ -403,11 +407,6 @@ pub enum TypedExpr {
         pattern: TypedPattern,
         span: Span,
     },
-    Has {
-        expr: Box<TypedExpr>,
-        pattern: TypedPattern,
-        span: Span,
-    },
     /// `return value` (spec §14.3) in a position that is not the function's final value: leaves
     /// the innermost function with `value` (`NullLit` for a bare `return`). It diverges, so its
     /// type is `Never`. A `return` in tail position never reaches this node: it is just its value.
@@ -461,7 +460,6 @@ impl TypedExpr {
             TypedExpr::IndexSet { value, .. } => value.ty(),
             TypedExpr::StringInterp { .. } => Type::Str,
             TypedExpr::Is { .. } => Type::Bool,
-            TypedExpr::Has { .. } => Type::Bool,
             TypedExpr::Return { .. } => Type::Never,
         }
     }
@@ -490,7 +488,6 @@ impl TypedExpr {
             TypedExpr::FieldGet { span, .. } => *span,
             TypedExpr::StringInterp { span, .. } => *span,
             TypedExpr::Is { span, .. } => *span,
-            TypedExpr::Has { span, .. } => *span,
             TypedExpr::IndexSet { span, .. } => *span,
             TypedExpr::Return { span, .. } => *span,
         }
@@ -624,7 +621,7 @@ pub fn for_each_child_mut(expr: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr
         TypedExpr::StringInterp { parts, .. } => {
             for p in parts.iter_mut() { if let TypedStringPart::Expr(e) = p { f(e); } }
         }
-        TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => f(expr),
+        TypedExpr::Is { expr, .. } => f(expr),
         TypedExpr::Return { value, .. } => f(value),
         _ => {}
     }

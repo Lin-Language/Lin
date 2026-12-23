@@ -602,7 +602,6 @@ pub(crate) fn elem_used_only_for_scalar_fields(slot: usize, body: &TypedExpr) ->
                 walk(slot, object) && walk(slot, key) && walk(slot, value),
             TypedExpr::StringInterp { parts, .. } => parts.iter().all(|p| interp_part_ok(slot, p)),
             TypedExpr::Is { expr, .. } => walk(slot, expr),
-            TypedExpr::Has { expr, .. } => walk(slot, expr),
             TypedExpr::Return { value, .. } => walk(slot, value),
             TypedExpr::IntLit(..) | TypedExpr::FloatLit(..) | TypedExpr::StringLit(..)
             | TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) => true,
@@ -626,6 +625,11 @@ pub(crate) fn elem_used_only_for_scalar_fields(slot: usize, body: &TypedExpr) ->
         }
     }
     walk(slot, body)
+}
+
+/// Whether a callback's element parameter `slot` can be read in place in its list.
+pub(crate) fn elem_view_eligible(slot: usize, body: &TypedExpr, ctx: &LowerCtx) -> bool {
+    elem_used_only_for_scalar_fields(slot, body) && ctx.effects.view_survives(slot, &[], Some(body))
 }
 
 /// PATH-1 in-place packed iteration: inline a lambda body whose ELEMENT param (index 0) is bound to
@@ -1567,8 +1571,6 @@ pub(crate) fn combinator_callee_name(expr: &TypedExpr, builder: &FuncBuilder, ct
     };
     Some(match trailing {
         "map" => "map",
-        // A record filter tests its source's storage, which a fused stage would skip.
-        "filter" if args.first().is_some_and(|a| crate::monomorphize::mentions_sealed(&a.ty())) => return None,
         "filter" => "filter",
         "reduce" => "reduce",
         "for" => "for",
@@ -2035,6 +2037,15 @@ pub(crate) fn fm_process(
             fm_splice(body, inner_elem_ty, &stages[1..], counters, pos + 1, terminal, builder, ctx);
         }
         FuseStage::FlatMap { params, body, inner_elem_ty } => {
+            if let Some(view) = crate::lower::joined_ranges::list_view(body, builder, ctx) {
+                bind_inline_params(params, &[(elem, elem_ty), (idx, Type::Int32)], builder);
+                let inner_pos = pos + 1;
+                view.run(builder, ctx, &mut |value, value_ty, b, c, cont| {
+                    let inner_idx = fm_next_index(counters, inner_pos, b);
+                    fm_process(&stages[1..], value, value_ty, inner_idx, counters, inner_pos, cont, terminal, b, c);
+                });
+                return;
+            }
             // Evaluate `inner = f(elem, idx)` — a fresh, fully-owned `U[]`.
             let (inner, inner_arr_ty) =
                 inline_lambda_body(params, body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx);
@@ -2324,7 +2335,7 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
         // call, storing it, comparing it) falls through to the generic materialize path below —
         // identical to today's boxed behaviour, so no correctness regression.
         if is_sealed_scalar_array(&iterable_ty)
-            && lam_params.first().map(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)).unwrap_or(false)
+            && lam_params.first().map(|p| elem_view_eligible(p.slot, &lam_body, ctx)).unwrap_or(false)
         {
             let static_elem = iter_elem_type(&iterable_ty);
             emit_packed_index_loop(iterable, &iterable_ty, builder, ctx, |i, array, b, c| {
@@ -2845,7 +2856,7 @@ pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mu
         // `SealedArrayFieldGet` loads. Falls back to the generic materialize path when the
         // predicate uses the element as a whole value (passing it, storing it, etc.).
         if is_sealed_scalar_array(&iterable_ty)
-            && lam_params.first().map(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)).unwrap_or(false)
+            && lam_params.first().map(|p| elem_view_eligible(p.slot, &lam_body, ctx)).unwrap_or(false)
         {
             let static_elem = iter_elem_type(&iterable_ty);
             let len = source.len(&iterable_ty, builder);
@@ -3112,7 +3123,7 @@ pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
         // PATH-1 in-place packed iteration: mirrors lower_some's packed path but tracks `all_match`
         // (starts true, set to false on first failing element). No per-element materialize.
         if is_sealed_scalar_array(&iterable_ty)
-            && lam_params.first().map(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)).unwrap_or(false)
+            && lam_params.first().map(|p| elem_view_eligible(p.slot, &lam_body, ctx)).unwrap_or(false)
         {
             let static_elem = iter_elem_type(&iterable_ty);
             let len = source.len(&iterable_ty, builder);
@@ -3432,6 +3443,19 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
             _ => None,
         };
         let start = start.unwrap_or(zero);
+        // Over a packed record list the predicate reads in place and only the element found takes a
+        // reference. The list must not change, or the one kept may be another than the one tested.
+        let in_place = match source {
+            LoopSource::Values(list)
+                if is_sealed_scalar_array(&iterable_ty)
+                    && skipped.is_none()
+                    && lam_params.first().is_some_and(|p| elem_view_eligible(p.slot, &lam_body, ctx))
+                    && !ctx.effects.of_body(&lam_params, &lam_body).moves_records() =>
+            {
+                Some(list)
+            }
+            _ => None,
+        };
         let preheader = builder.current_block;
         let header = builder.alloc_block("find_header");
         let body_block = builder.alloc_block("find_body");
@@ -3478,13 +3502,22 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         builder.terminate(Terminator::CondJump { cond, then_block: body_block, else_block: exit });
 
         builder.switch_to(body_block);
-        let elem = match skipped {
-            Some(list) => read_in_bounds(list, &iterable_ty, &elem_ty, i, builder),
-            None => source.elem(&iterable_ty, &elem_ty, i, builder),
+        let elem = match (in_place, skipped) {
+            (Some(_), _) => None,
+            (None, Some(list)) => Some(read_in_bounds(list, &iterable_ty, &elem_ty, i, builder)),
+            (None, None) => Some(source.elem(&iterable_ty, &elem_ty, i, builder)),
         };
         let idx = narrow_loop_index(i, builder);
-        let (pred_raw, pred_ty) =
-            inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx);
+        let (pred_raw, pred_ty) = match (elem, in_place) {
+            (Some(elem), _) => {
+                inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx)
+            }
+            (None, list) => {
+                let list = list.expect("an element is read unless the list is read in place");
+                let static_elem = iter_elem_type(&iterable_ty);
+                inline_lambda_body_packed_view(&lam_params, &lam_body, list, i, &static_elem, idx, builder, ctx)
+            }
+        };
         let pred = if matches!(pred_ty, Type::Bool) {
             pred_raw
         } else {
@@ -3503,6 +3536,7 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
 
         // pred_true: box the element, retain it (+1)
         builder.switch_to(llvm_keep);
+        let elem = elem.unwrap_or_else(|| source.elem(&iterable_ty, &elem_ty, i, builder));
         let elem_boxed = find_carry_elem(elem, &elem_ty, &carry, builder);
         let keep_end = builder.current_block;
         builder.terminate(Terminator::Jump(llvm_merge));
@@ -3946,7 +3980,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
         // use the element ONLY for scalar field reads (`x => x["a"]`, `(x,i) => x["a"]+i`); a
         // whole-value map (`x => x`, `x => {…x…}`) needs the materialized struct and falls through.
         if is_sealed_scalar_array(&iterable_ty)
-            && lam_params.first().map(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)).unwrap_or(false)
+            && lam_params.first().map(|p| elem_view_eligible(p.slot, &lam_body, ctx)).unwrap_or(false)
         {
             let static_elem = iter_elem_type(&iterable_ty);
             emit_packed_index_loop_with_len(source.values(), &iterable_ty, out_cap, builder, ctx, |i, array, b, c| {
@@ -4486,7 +4520,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             // materialize).
             let packed_values = match source {
                 LoopSource::Values(list) if lists.is_none() && is_sealed_scalar_array(&iterable_ty)
-                    && lam_params.get(1).is_some_and(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)) => Some(list),
+                    && lam_params.get(1).is_some_and(|p| elem_view_eligible(p.slot, &lam_body, ctx)) => Some(list),
                 _ => None,
             };
             let (acc_next_raw, acc_next_ty) = if let Some(list) = packed_values {
@@ -4793,9 +4827,17 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
                 b.emit(Instruction::CallIntrinsic { dst: done, intrinsic: Intrinsic::FlatArrayPush(flat), args: vec![buf, elem], ret_ty: Type::Null });
             }
         });
+        let merge = difference_key(&lam_params, &lam_body).filter(|_| elem_ty == Type::Int32).and_then(|key| {
+            matches!(key.of, TypedExpr::LocalGet { .. })
+                .then(|| sort_unless_done("lin_sort_by_difference", vec![out], key.descending, builder))
+        });
         emit_merge_sort(n, out, work, result_type, &elem_ty, builder, ctx, |a, b, builder, ctx| {
             inline_lambda_body(&lam_params, &lam_body, &[(a, elem_ty.clone()), (b, elem_ty.clone())], builder, ctx)
         });
+        if let Some(sorted) = merge {
+            builder.terminate(Terminator::Jump(sorted));
+            builder.switch_to(sorted);
+        }
         return out;
     }
 
@@ -4817,6 +4859,25 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     let in_place = is_sealed_scalar_array(result_type)
         && lam_params.len() == 2
         && lam_params.iter().all(|p| p.ty == elem_ty && elem_used_only_for_scalar_fields(p.slot, &lam_body));
+    let merge = difference_key(&lam_params, &lam_body).map(|key| {
+        let key_ty = Type::Array(Box::new(Type::Int32));
+        let (keys, flat) = alloc_output_array_with_capacity(&Type::Int32, &key_ty, Some(n), builder);
+        emit_counted(n, builder, |i, b| {
+            let param = std::slice::from_ref(&lam_params[key.param]);
+            let value = if in_place {
+                ctx.packed_elem_slots.insert(param[0].slot, (snapshot, i, elem_ty.clone()));
+                let value = lower_expr(key.of, b, ctx);
+                ctx.packed_elem_slots.remove(&param[0].slot);
+                value
+            } else {
+                let elem = LoopSource::Values(snapshot).elem(result_type, &elem_ty, i, b);
+                inline_lambda_body(param, key.of, &[(elem, elem_ty.clone())], b, ctx).0
+            };
+            store_output(keys, flat, &Type::Int32, i, value, &Type::Int32, b);
+        });
+        finish_output(keys, flat, n, builder);
+        sort_unless_done("lin_order_by_difference", vec![keys, order.0], key.descending, builder)
+    });
     emit_merge_sort(n, order.0, work.0, &index_ty, &Type::Int32, builder, ctx, |a, b, builder, ctx| {
         let [a, b] = [a, b].map(|position| coerce_scalar_exact(position, &Type::Int32, &Type::Int64, builder));
         if in_place {
@@ -4838,7 +4899,68 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
             inline_lambda_body(&lam_params, &lam_body, &[(a, elem_ty.clone()), (b, elem_ty.clone())], builder, ctx)
         }
     });
+    if let Some(sorted) = merge {
+        builder.terminate(Terminator::Jump(sorted));
+        builder.switch_to(sorted);
+    }
     copy_records(snapshot, result_type, n, &elem_ty, result_type, builder, Some(order.0))
+}
+
+/// The key of a comparator that is `key(a) - key(b)`, or `key(b) - key(a)` when `descending`, where
+/// the key is an `Int32` element itself or one of its `Int32` fields.
+struct DifferenceKey<'a> {
+    /// The parameter `of` reads.
+    param: usize,
+    of: &'a TypedExpr,
+    descending: bool,
+}
+
+fn difference_key<'a>(params: &[TypedParam], body: &'a TypedExpr) -> Option<DifferenceKey<'a>> {
+    let body = match body {
+        TypedExpr::Block { stmts, expr, .. } if stmts.is_empty() => expr.as_ref(),
+        other => other,
+    };
+    let TypedExpr::BinaryOp { left, op: lin_parse::ast::BinOp::Sub, right, result_type: Type::Int32, .. } = body else { return None };
+    let [first, second] = params else { return None };
+    // What `e` reads of the parameter in `slot`: the element itself (`None`) or a named field.
+    let read = |e: &TypedExpr, slot: usize| -> Option<Option<String>> {
+        let is_param = |e: &TypedExpr| matches!(e, TypedExpr::LocalGet { slot: s, .. } if *s == slot);
+        match e {
+            _ if e.ty() != Type::Int32 => None,
+            TypedExpr::LocalGet { .. } => is_param(e).then_some(None),
+            TypedExpr::Index { object, key, .. } if is_param(object) => match key.as_ref() {
+                TypedExpr::StringLit(name, ..) => Some(Some(name.clone())),
+                _ => None,
+            },
+            TypedExpr::FieldGet { object, field, .. } if is_param(object) => Some(Some(field.clone())),
+            _ => None,
+        }
+    };
+    let same = |a: Option<Option<String>>, b: Option<Option<String>>| a.is_some() && a == b;
+    if same(read(left, first.slot), read(right, second.slot)) {
+        Some(DifferenceKey { param: 0, of: left, descending: false })
+    } else if same(read(left, second.slot), read(right, first.slot)) {
+        Some(DifferenceKey { param: 0, of: right, descending: true })
+    } else {
+        None
+    }
+}
+
+/// Call the runtime sort `symbol`, which declines (returns 0) where a difference of two keys would
+/// overflow. Leaves the builder in the block for that case, to merge with the comparator, and returns
+/// the block both paths continue in.
+fn sort_unless_done(symbol: &str, mut args: Vec<Temp>, descending: bool, builder: &mut FuncBuilder) -> BlockId {
+    args.push(builder.const_temp(Const::Int(descending as i64, Type::Int32)));
+    let done = builder.alloc_temp(Type::Int32);
+    builder.emit(Instruction::Call { dst: done, callee: CallTarget::Named(symbol.to_string()), args, ret_ty: Type::Int32 });
+    let zero = builder.const_temp(Const::Int(0, Type::Int32));
+    let declined = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::Binary { dst: declined, op: BinOp::Eq, lhs: done, rhs: zero, operand_ty: Type::Int32, ty: Type::Bool });
+    let merge = builder.alloc_block("sort_by_comparator");
+    let sorted = builder.alloc_block("sorted");
+    builder.terminate(Terminator::CondJump { cond: declined, then_block: merge, else_block: sorted });
+    builder.switch_to(merge);
+    sorted
 }
 
 /// A new record list of `len` elements of `source`: element `i` is `source[order[i]]`, or `source[i]`
@@ -5160,7 +5282,7 @@ fn expr_uses_slot(slot: usize, expr: &TypedExpr) -> bool {
             TypedStringPart::Expr(e) => expr_uses_slot(slot, e),
             TypedStringPart::Literal(_) => false,
         }),
-        TypedExpr::Is { expr: e, .. } | TypedExpr::Has { expr: e, .. } | TypedExpr::FromJson { value: e, .. }
+        TypedExpr::Is { expr: e, .. } | TypedExpr::FromJson { value: e, .. }
         | TypedExpr::Return { value: e, .. } =>
             expr_uses_slot(slot, e),
         TypedExpr::Function { params, body, .. } => {
@@ -5343,7 +5465,12 @@ pub(crate) fn lower_entries_inline(
 
     builder.switch_to(body_blk);
 
-    let destructured = try_extract_pair_destructure_body(&lam_params, &lam_body);
+    let split = split_pair_param(&lam_params, &lam_body, ctx);
+    let destructured = try_extract_pair_destructure_body(&lam_params, &lam_body).or_else(|| {
+        split.as_ref().map(|(pair, key_slot, key_ty, value_slot, value_ty, body)| {
+            (*pair, *key_slot, key_ty.clone(), *value_slot, value_ty.clone(), body)
+        })
+    });
     if let Some((arr_slot, elem0_slot, elem0_ty, elem1_slot, elem1_ty, actual_body)) = &destructured {
         if entry_read(true, elem0_ty).is_some() && entry_read(false, elem1_ty).is_some() {
             let mut read = |is_key: bool, ty: &Type, builder: &mut FuncBuilder| {
@@ -5468,6 +5595,31 @@ pub(crate) fn lower_entries_inline(
 
     finish_entries_loop(builder, i, i_next, header, latch, exit);
     Some(builder.const_temp(Const::Null))
+}
+
+/// The key or value, as `ty`, of the entry at position `args[1]` of the map `args[0]`.
+pub(crate) fn lower_map_entry(
+    is_key: bool,
+    args: &[TypedExpr],
+    ty: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Temp {
+    let map = lower_expr(&args[0], builder, ctx);
+    let position = lower_expr(&args[1], builder, ctx);
+    let position = coerce_arg_to_param_repr(position, &args[1].ty(), &Type::Int64, builder);
+    let (symbol, ret_ty) = entry_read(is_key, ty).unwrap_or_else(|| {
+        let symbol = if is_key { "lin_map_raw_key_at" } else { "lin_map_raw_value_at" };
+        (symbol, Type::TypeVar(u32::MAX))
+    });
+    let raw = builder.alloc_temp(ret_ty.clone());
+    builder.emit(Instruction::Call {
+        dst: raw,
+        callee: CallTarget::Named(symbol.to_string()),
+        args: vec![map, position],
+        ret_ty: ret_ty.clone(),
+    });
+    coerce_arg_to_param_repr(raw, &ret_ty, ty, builder)
 }
 
 /// The runtime read of an entry's key or value as `ty`, and what it returns, for the types that need
@@ -5820,7 +5972,7 @@ pub(crate) fn lower_map_join(
     // struct per element. No `lin_sealed_alloc` + memcpy + RC per iteration.
     // Gated identically to the packed-view paths in `lower_map` and `lower_for`.
     if is_sealed_scalar_array(&iterable_ty)
-        && lam_params.first().map(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)).unwrap_or(false)
+        && lam_params.first().map(|p| elem_view_eligible(p.slot, &lam_body, ctx)).unwrap_or(false)
     {
         let static_elem = iter_elem_type(&iterable_ty);
         if let Some(ref parts) = interp_parts {

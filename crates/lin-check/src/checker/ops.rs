@@ -214,8 +214,8 @@ impl Checker {
             let chain = self.compound_condition_narrowings(left);
             let entering_then = matches!(op, BinOp::And);
             let mut kills = std::collections::HashSet::new();
-            let views_base = self.same_record_views.len();
-            let r = self.in_branch(&mut kills, |this| {
+            let before = self.index_narrowings.clone();
+            let (r, right_facts) = self.on_path(&before, |this| this.in_branch(&mut kills, |this| {
                 this.env.push_scope();
                 this.apply_null_narrowing(&narrowing, entering_then);
                 for test in &chain {
@@ -223,10 +223,12 @@ impl Checker {
                 }
                 let r = this.infer_expr(right);
                 this.env.pop_scope();
-                this.end_same_record_scope(views_base);
                 r
-            })?;
+            }));
+            let r = r?;
             self.join_branches(&kills);
+            // The right operand may not run.
+            self.join_facts(before.clone(), &[before, right_facts]);
             r
         } else {
             self.infer_expr(right)?

@@ -438,8 +438,8 @@ val searchBy = <T, K>(arr: T[], key: K, f: (T) => K): { "found": Boolean, "index
 ```
 
 Key-extractor variant of `binarySearch`, mirroring `sortBy`: search an array sorted by `f`'s key
-for the element whose key equals `key` (keys compared by natural `<`/`>`, as `sortBy` uses, so
-`arr.sortBy(f)` then `arr.searchBy(k, f)` are a matched pair). O(log n). Precondition: `arr` is sorted by `f`'s key.
+for the element whose key equals `key`. Keys are compared in `sortBy`'s order, whatever their
+kind, so `arr.sortBy(f)` then `arr.searchBy(k, f)` are a matched pair. O(log n). Precondition: `arr` is sorted by `f`'s key.
 - **`arr`** — the array, sorted by `f`'s key.
 - **`key`** — the comparable key value to find.
 - **`f`** — the same key extractor `arr` was sorted by.

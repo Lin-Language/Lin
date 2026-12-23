@@ -27,7 +27,7 @@ pub fn mangle_module_key(key: &str) -> String {
 
 pub mod tags;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Span {
     pub file_id: u32,
     pub start: u32,

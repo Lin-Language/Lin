@@ -255,6 +255,9 @@ pub enum Intrinsic {
         /// (`json_source_fuse`).
         from_file: bool,
     },
+    /// A new box owning a reference to the sum node argument (null for a null node), so that a tuple
+    /// slot holds the value itself and not a copy of it.
+    BoxSum,
     /// Fault unless the `AnyVal` argument has the shape of `target`. Changes nothing.
     CheckShape {
         target: Box<Type>,

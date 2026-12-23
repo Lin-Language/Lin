@@ -3089,6 +3089,12 @@ mod int_tagged_literals;
 mod union_shares;
 #[path = "integration_topics/sum_child_lists.rs"]
 mod sum_child_lists;
+#[path = "integration_topics/union_field_stores.rs"]
+mod union_field_stores;
+#[path = "integration_topics/narrowed_stores.rs"]
+mod narrowed_stores;
+#[path = "integration_topics/narrowed_variant_args.rs"]
+mod narrowed_variant_args;
 #[path = "integration_topics/match_held_raw.rs"]
 mod match_held_raw;
 #[path = "integration_topics/spread_sum_append.rs"]

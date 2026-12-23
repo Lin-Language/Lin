@@ -759,6 +759,31 @@ impl Cx<'_> {
     }
 }
 
+/// The temps that are the null pointer whatever their static type: a `null` literal, and a merge of nothing else.
+/// `defs` counts each temp's definitions.
+fn null_temps(func: &LinFunction, defs: &HashMap<Temp, usize>) -> HashSet<Temp> {
+    let instrs = || func.blocks.iter().flat_map(|b| b.instructions.iter());
+    let mut nulls: HashSet<Temp> = instrs()
+        .filter_map(|i| match i {
+            Instruction::Const { dst, val: crate::ir::Const::Null } if defs.get(dst) == Some(&1) => Some(*dst),
+            _ => None,
+        })
+        .collect();
+    loop {
+        let before = nulls.len();
+        for i in instrs() {
+            if let Instruction::Phi { dst, incomings, .. } = i {
+                if !incomings.is_empty() && defs.get(dst) == Some(&1) && incomings.iter().all(|(t, _)| nulls.contains(t)) {
+                    nulls.insert(*dst);
+                }
+            }
+        }
+        if nulls.len() == before {
+            return nulls;
+        }
+    }
+}
+
 /// What a representation-changing `Coerce`/`Unbox` of a managed value gives, from the conversion table
 /// (`conv::convert`), when the pass can model it; `None` leaves the class to the lowerer.
 ///
@@ -1222,10 +1247,7 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
     }
     let temps: Vec<Temp> = uf.parent.keys().copied().collect();
     let alias_root: HashMap<Temp, Temp> = temps.into_iter().map(|t| (t, uf.find(t))).collect();
-    let null_consts: HashSet<Temp> = func.blocks.iter().flat_map(|b| b.instructions.iter()).filter_map(|i| match i {
-        Instruction::Const { dst, val: crate::ir::Const::Null } if def_count.get(dst) == Some(&1) => Some(*dst),
-        _ => None,
-    }).collect();
+    let null_consts = null_temps(func, &def_count);
     let cx0 = Cx { arity, box_parent: HashMap::new(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: HashMap::new(), clone_views: HashMap::new(), quiet_reads: HashSet::new(), fresh_merges: fresh_merges.clone(), null_consts: null_consts.clone() };
     // Union boxes of a string / array / map that are classes of their own: every use is in the union use table
     // (borrowing calls, a payload store, a return, a phi, ...), none is a guarded or unaudited one.
@@ -1779,6 +1801,9 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     // `array_elem_as_tagged` (a copy of the in-place element, no RC change) and compares them with the
     // read-only `lin_tagged_sort_cmp`: no retain, no release, nothing stored.
     "lin_array_elem_sort_cmp",
+    // read an `Int32` key list and write `Int32`s into it or into the position list: no reference is taken
+    "lin_sort_by_difference",
+    "lin_order_by_difference",
     // `lin_immortalize` (frozen.rs) seals the value's refcount in place (and a closure's captured env): it takes
     // no reference, frees nothing and stores nothing. The sealed count makes every later retain / release of the
     // value a no-op, so the class's own accounting stays balanced whoever placed it.
@@ -2494,10 +2519,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             *null_defs.entry(d).or_insert(0) += 1;
         }
     }
-    let null_consts: HashSet<Temp> = func.blocks.iter().flat_map(|b| b.instructions.iter()).filter_map(|i| match i {
-        Instruction::Const { dst, val: crate::ir::Const::Null } if null_defs.get(dst) == Some(&1) => Some(*dst),
-        _ => None,
-    }).collect();
+    let null_consts = null_temps(func, &null_defs);
     let mut null_phi_incomings: Vec<Temp> = Vec::new();
     for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
         if let Instruction::Phi { dst, incomings, .. } = i {

@@ -8704,6 +8704,70 @@ val opt = <T>(xs: T[], x: T | Null): T[] => if x == null then xs else [...xs, x]
     assert!(err.contains("got AnyVal"), "{err}");
 }
 
+// A comparison takes an `AnyVal` as it is: a value of another shape is not found, not a fault.
+#[test]
+fn test_a_comparison_takes_an_anyval_without_converting_it() {
+    let header = r#"import { print } from "std/io"
+import { indexOf } from "std/array"
+import { test, suite, run, expect, toBe } from "std/test"
+type R = { "n": Int32 }
+type S = { "k": "c", "r": Int32 } | { "k": "r", "w": Int32 }
+"#;
+    for (ty, items, held, others) in [
+        ("Int32[]", "[[1], [2]]", "[2]", ["[\"a\"]", "[2, 3]"]),
+        ("[Int32, String]", "[[1, \"a\"], [2, \"b\"]]", "[2, \"b\"]", ["[\"a\", 1]", "[2]"]),
+        ("R", "[{ \"n\": 1 }, { \"n\": 2 }]", "{ \"n\": 2 }", ["{ \"n\": \"a\" }", "5"]),
+        ("S", "[{ \"k\": \"c\", \"r\": 1 }, { \"k\": \"r\", \"w\": 2 }]", "{ \"k\": \"r\", \"w\": 2 }", ["{ \"k\": \"c\", \"r\": \"z\" }", "[1]"]),
+        ("R[]", "[[{ \"n\": 1 }], [{ \"n\": 2 }]]", "[{ \"n\": 2 }]", ["[{ \"n\": \"a\" }]", "[\"a\"]"]),
+        ("{ String: Int32 }", "[{ \"x\": 1 }, { \"x\": 2 }]", "{ \"x\": 2 }", ["{ \"x\": \"q\" }", "5"]),
+    ] {
+        let src = |value: &str| {
+            format!("{header}val y: AnyVal = {value}\nval a: ({ty})[] = {items}\nval g: {ty} = a[1]\nprint(a.indexOf(y))\nrun(suite(\"s\", [test(\"t\", () => [expect(g).toBe(y)])]))\n")
+        };
+        for (value, index, passed) in [(held, "1", 1), (others[0], "-1", 0), (others[1], "-1", 0)] {
+            // A failed test ends the program with an error.
+            let out = if passed == 1 { run(&src(value)).join("\n") } else { run_expect_err(&src(value)) };
+            assert!(out.lines().any(|l| l == index), "{ty} {value}\n{out}");
+            assert!(out.contains(&format!("\"passed\":{passed}")) && !out.contains("fault"), "{ty} {value}\n{out}");
+        }
+    }
+    // A function handed to the search takes the value as its `T`, so it is checked.
+    let err = run_expect_err("import { print } from \"std/io\"\nimport { lowerBound } from \"std/array\"\nval y: AnyVal = 5\nval a = [\"q\", \"r\"]\nprint(lowerBound(a, y, (p, q) => if p == q then 0 else 1))\n");
+    assert!(err.contains("Runtime error: an AnyVal value used as String"), "{err}");
+}
+
+// A typed list fixes `T`, so the error is about the `AnyVal` argument, not the list.
+#[test]
+fn test_an_anyval_record_argument_is_reported_where_it_is_passed() {
+    let header = r#"import { push, set, append } from "std/array"
+type R = { "n": Int32 }
+val any = (v: AnyVal): AnyVal => v
+val put = <T>(xs: T[], x: T): Null => push(xs, x)
+val rput = <T>(x: T, xs: T[]): Null => push(xs, x)
+val both = <T>(xs: T[], a: T, b: T): Null => push(xs, a)
+val mput = <T>(m: { String: T }, k: String, v: T): Null => m[k] = v
+val rec: AnyVal = { "n": 1 }
+val rs: R[] = []
+val m: { String: R } = {}
+"#;
+    for (call, argument, column) in [
+        ("put(rs, rec)", 2, 9),
+        ("rs.put(rec)", 2, 8),
+        ("rs.push(any({ \"n\": 1 }))", 2, 12),
+        ("push(rs, rec)", 2, 10),
+        ("set(rs, 0, rec)", 3, 12),
+        ("val x = append(rs, rec)", 2, 20),
+        ("rput(rec, rs)", 1, 6),
+        ("both(rs, rec, rec)", 2, 10),
+        ("mput(m, \"k\", rec)", 3, 14),
+    ] {
+        let err = run_expect_err(&format!("{header}{call}\n"));
+        assert!(err.contains(&format!("Argument {argument} has type AnyVal, expected R")), "{call}\n{err}");
+        assert!(err.contains("an `AnyVal` value is not converted to `R` implicitly") && err.contains("R.fromJson(v)"), "{call}\n{err}");
+        assert!(err.contains(&format!(".lin:11:{column} ")), "{call}\n{err}");
+    }
+}
+
 // A list that was a `String[]` is not walked again; one that was wider still is.
 #[test]
 fn test_a_list_held_as_anyval_is_accepted_as_strings_only_when_it_holds_strings() {
@@ -9167,4 +9231,567 @@ val run = (flip: Int32): Null =>
 run(-1)
 "#);
     assert_eq!(out, vec!["w5 w4 w3 w2 w1 w0", "[] [\"x\"]", "w0 w1 w2 w3 w4 w5", "c b a"]);
+}
+
+#[test]
+fn test_a_library_function_reads_an_anyval_of_another_kind_as_before() {
+    let output = run(r#"import { print } from "std/io"
+import { concat } from "std/iter"
+import { keys, values, entries } from "std/object"
+val any = (v: AnyVal): AnyVal => v
+print(concat(any([3, 1]), any([4])))
+print(keys(any(5)))
+print(values(any("s")))
+print(entries(any([1])))
+"#);
+    assert_eq!(output, vec!["[3, 1, 4]", "[]", "[]", "[]"]);
+}
+
+#[test]
+fn test_a_whole_float_anyval_converts_where_a_call_takes_an_integer() {
+    let output = run(r#"import { print } from "std/io"
+import { push, append, prepend, set } from "std/array"
+val any = (v: AnyVal): AnyVal => v
+val ints: Int32[] = [1]
+ints.push(any(2.0))
+val v: AnyVal = 3.0
+ints.push(v)
+ints.set(0, any(4.0))
+print(append(ints, any(5.0)))
+print(prepend(ints, any(6.0)))
+val bytes: UInt8[] = []
+bytes.push(any(255.0))
+print(bytes)
+val longs: Int64[] = []
+longs.push(any(-9223372036854775808.0))
+print(longs)
+"#);
+    assert_eq!(output, vec!["[4, 2, 3, 5]", "[6, 4, 2, 3]", "[255]", "[-9223372036854775808]"]);
+}
+
+#[test]
+fn test_a_float_anyval_that_is_no_whole_number_in_range_is_a_fault() {
+    for (ty, value) in [
+        ("Int32", "2.5"),
+        ("Int32", "0.0 / 0.0"),
+        ("Int32", "1.0 / 0.0"),
+        ("Int32", "2147483648.0"),
+        ("UInt8", "300.0"),
+        ("UInt32", "-1.0"),
+        ("Int64", "9223372036854775808.0"),
+        ("UInt64", "18446744073709551616.0"),
+    ] {
+        let err = run_expect_err(&format!(
+            "import {{ push }} from \"std/array\"\nval any = (v: AnyVal): AnyVal => v\nval a: {ty}[] = []\na.push(any({value}))\n"
+        ));
+        assert!(err.contains(&format!("an AnyVal value used as {ty} is Float64")), "{ty} {value}: {err}");
+    }
+    let err = run_expect_err("val v: AnyVal = 2.0\nval a: Int32[] = [1]\na[0] = v\n");
+    assert!(err.contains("an AnyVal value used as Int32 is Float64"), "{err}");
+}
+
+#[test]
+fn test_a_call_result_that_is_only_read_is_not_converted() {
+    let output = run(r#"import { print } from "std/io"
+import { indexOf } from "std/array"
+import { keys, entries } from "std/object"
+val any = (v: AnyVal): AnyVal => v
+print(indexOf([[1], [2]], any("s")))
+print(indexOf([[1], [2]], any([2])))
+print(keys(any(5)))
+print(entries(any("s")))
+"#);
+    assert_eq!(output, vec!["-1", "1", "[]", "[]"]);
+}
+
+#[test]
+fn test_the_keys_an_anyval_call_result_gives_omit_and_pick_are_checked() {
+    let output = run(r#"import { print } from "std/io"
+import { omit, pick } from "std/object"
+val any = (v: AnyVal): AnyVal => v
+val m: { String: Int32 } = { "a": 1, "b": 2 }
+val names: String[] = ["a"]
+val none: Int32[] = []
+print([omit(m, any(names)), pick(m, any(["a"])), omit(m, any(none))])
+"#);
+    assert_eq!(output, vec!["[{\"b\": 2}, {\"a\": 1}, {\"a\": 1, \"b\": 2}]"]);
+    for (ty, value) in [
+        ("Int32[]", "[1, 2]"),
+        ("UInt8[]", "[1u8]"),
+        ("Float64[]", "[1.5]"),
+        ("Boolean[]", "[true]"),
+        ("{ \"a\": Int32 }[]", "[{ \"a\": 1 }]"),
+        ("Int32[][]", "[[1]]"),
+        ("Null[]", "[null]"),
+        ("AnyVal", "[\"a\", 1]"),
+    ] {
+        for call in ["omit", "pick"] {
+            let err = run_expect_err(&format!(
+                "import {{ {call} }} from \"std/object\"\nval any = (v: AnyVal): AnyVal => v\nval m: {{ String: Int32 }} = {{ \"a\": 1 }}\nval ks: {ty} = {value}\nval x = {call}(m, any(ks))\n"
+            ));
+            assert!(err.contains("an AnyVal value used as String[] is wrong"), "{call} {ty}: {err}");
+        }
+    }
+}
+
+#[test]
+fn test_an_anyval_refused_for_a_map_parameter_says_how_to_pass_it() {
+    let err = run_expect_err(
+        "import { get } from \"std/object\"\nval v: AnyVal = 1\nval x = get(v, \"a\")\n",
+    );
+    assert!(err.contains("declare `type T = { String: AnyVal }`"), "{err}");
+    let output = run(r#"import { print } from "std/io"
+import { get, merge } from "std/object"
+import { fromJson } from "std/json"
+type T = { String: AnyVal }
+val v: AnyVal = { "a": 1 }
+if v is T then
+  print(get(v, "a"))
+val u = T.fromJson(v)
+if u is T then
+  print(merge(u, u))
+"#);
+    assert_eq!(output, vec!["1", "{\"a\": 1}"]);
+}
+
+#[test]
+fn test_concat_of_an_anyval_that_is_no_list_is_a_fault() {
+    let output = run(r#"import { print } from "std/io"
+import { concat } from "std/iter"
+val any = (v: AnyVal): AnyVal => v
+print(concat(any([3, 1]), any(null)))
+print([1, 2].concat(any(["a"])))
+"#);
+    assert_eq!(output, vec!["[3, 1]", "[1, 2, \"a\"]"]);
+    for value in ["5", "2.5", "\"s\"", "true", "{ \"a\": 1 }"] {
+        for call in ["concat(v, [4])", "concat([4], v)"] {
+            let err = run_expect_err(&format!(
+                "import {{ concat }} from \"std/iter\"\nval v: AnyVal = {value}\nval x = {call}\n"
+            ));
+            assert!(err.contains("an AnyVal value used as"), "{value} {call}: {err}");
+        }
+    }
+}
+
+/// A record `filter` inside a chain hands on the list's own records, however the list is stored.
+#[test]
+fn test_record_filter_fuses_into_a_chain() {
+    let json_path = scratch("record_filter_chain.json");
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { writeFile, readJson } from "std/fs"
+import { filter, for, map, reduce, flatMap, range } from "std/iter"
+import { push, length, sum, zip } from "std/array"
+type R = { "a": Int32 }
+type N = { "name": String, "a": Int32, "tags": String[] }
+type S = { "k": "s", "a": Int32 }
+type T = { "k": "t", "b": Int32 }
+type U = S | T
+val check = (xs: R[], min: Int32): Null =>
+  val out: R[] = []
+  print(toString(xs.filter(x => x["a"] > min).map(x => x["a"] * 2).sum()))
+  print(toString(xs.filter(x => x["a"] > min).map((x, i) => x["a"] * 100 + i).map(v => v + 1)))
+  print(toString(xs.filter(x => x["a"] > min).filter((x, i) => i > 0).map((x, i) => x["a"] + i).sum()))
+  print(toString(xs.filter(x => x["a"] > min).reduce(0, (s, x, i) => s + x["a"] * (i + 1))))
+  print(toString(xs.filter(x => x["a"] > min).flatMap(x => [x["a"], x["a"]]).sum()))
+  print(toString(zip(xs, xs).filter(p => p[0]["a"] > min).map(p => p[1]["a"]).sum()))
+  xs.filter(x => x["a"] > min).for(x =>
+    x["a"] = x["a"] + 10
+    push(out, x)
+  )
+  val m = xs.filter(x =>
+    x["a"] = x["a"] + 1
+    return x["a"] > min
+  ).map(x =>
+    x["a"] = x["a"] + 100
+    push(out, x)
+    return x["a"]
+  )
+  out[0]["a"] = out[0]["a"] + 1000
+  print(toString(m))
+  print(toString(xs))
+  print(toString(out))
+val heap = (xs: N[]): Null =>
+  print(toString(xs.filter(x => x["a"] > 1).map(x => length(x["name"])).sum()))
+  print(toString(xs.filter(x => x["a"] > 1).reduce(0, (s, x) => s + length(x["tags"]))))
+  print(toString(xs.filter(x => x["a"] > 1).filter(x => length(x["name"]) > 0).map(x => x["a"]).sum()))
+  val kept: String[] = []
+  xs.filter(x => x["a"] > 1).for(x => push(kept, x["name"]))
+  print(toString(kept))
+val union = (xs: U[], min: Int32): Null =>
+  print(toString(xs.filter(u => match u["k"]
+    is "s" => u["a"] > min
+    else => true
+  ).map(u => u["k"])))
+writeFile("JSONPATH", "{\"r\": [[{\"a\": 1, \"b\": 5}, {\"a\": 4}, {\"a\": 2}], [{\"name\": \"ab\", \"a\": 3, \"tags\": [\"x\"], \"z\": 1}, {\"name\": \"c\", \"a\": 1, \"tags\": []}]]}")
+val doc: AnyVal = readJson("JSONPATH")
+val rows: AnyVal = doc["r"]
+val recordRow = (v: AnyVal): R[] =>
+  val kept: R[][] = []
+  val view: AnyVal = kept
+  push(view, v)
+  return kept[0]
+val namedRow = (v: AnyVal): N[] =>
+  val kept: N[][] = []
+  val view: AnyVal = kept
+  push(view, v)
+  return kept[0]
+range(0, 2).for(_ =>
+  check(recordRow(rows[0]), 1)
+  check([{ "a": 1 }, { "a": 4 }, { "a": 2 }], 1)
+  heap(namedRow(rows[1]))
+  heap([{ "name": "ab${1}", "a": 3, "tags": ["x${2}"] }, { "name": "c", "a": 1, "tags": [] }])
+  union([{ "k": "s", "a": 1 }, { "k": "t", "b": 2 }, { "k": "s", "a": 9 }], 3)
+)
+"#
+    .replace("JSONPATH", &json_path.display().to_string());
+    let want = [
+        r#"12"#,
+        r#"[401, 202]"#,
+        r#"2"#,
+        r#"8"#,
+        r#"12"#,
+        r#"6"#,
+        r#"[102, 115, 113]"#,
+        r#"[{"a": 102}, {"a": 1115}, {"a": 113}]"#,
+        r#"[{"a": 1115}, {"a": 113}, {"a": 102}, {"a": 1115}, {"a": 113}]"#,
+        r#"12"#,
+        r#"[401, 202]"#,
+        r#"2"#,
+        r#"8"#,
+        r#"12"#,
+        r#"6"#,
+        r#"[102, 115, 113]"#,
+        r#"[{"a": 102}, {"a": 1115}, {"a": 113}]"#,
+        r#"[{"a": 1115}, {"a": 113}, {"a": 102}, {"a": 1115}, {"a": 113}]"#,
+        r#"2"#,
+        r#"1"#,
+        r#"3"#,
+        r#"["ab"]"#,
+        r#"3"#,
+        r#"1"#,
+        r#"3"#,
+        r#"["ab1"]"#,
+        r#"["t", "s"]"#,
+        r#"2456"#,
+        r#"[111501, 11302]"#,
+        r#"113"#,
+        r#"1341"#,
+        r#"2456"#,
+        r#"1228"#,
+        r#"[102, 1226, 224]"#,
+        r#"[{"a": 102}, {"a": 2226}, {"a": 224}]"#,
+        r#"[{"a": 2226}, {"a": 224}, {"a": 102}, {"a": 2226}, {"a": 224}]"#,
+        r#"12"#,
+        r#"[401, 202]"#,
+        r#"2"#,
+        r#"8"#,
+        r#"12"#,
+        r#"6"#,
+        r#"[102, 115, 113]"#,
+        r#"[{"a": 102}, {"a": 1115}, {"a": 113}]"#,
+        r#"[{"a": 1115}, {"a": 113}, {"a": 102}, {"a": 1115}, {"a": 113}]"#,
+        r#"2"#,
+        r#"1"#,
+        r#"3"#,
+        r#"["ab"]"#,
+        r#"3"#,
+        r#"1"#,
+        r#"3"#,
+        r#"["ab1"]"#,
+        r#"["t", "s"]"#,
+    ];
+    assert_eq!(run_rc_strict(&src), want);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_record_filter_in_a_chain_builds_no_list() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter, range, map } from "std/iter"
+import { sum } from "std/array"
+type R = { "a": Int32 }
+val total = (xs: R[], min: Int32): Int32 => xs.filter(x => x["a"] > min).map(x => x["a"] * 2).sum()
+val rows: R[] = range(0, 10).map(i => { "a": i })
+print(toString(total(rows, 2) + total(rows, 5)))
+"#,
+    );
+    let body: Vec<&str> = ir
+        .lines()
+        .skip_while(|l| !(l.starts_with("define") && l.contains("@total(")))
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(!body.is_empty(), "total was not found:\n{ir}");
+    let builds = |l: &&str| l.contains("filter$") || l.contains("_push") || l.contains("lin_box_record");
+    assert!(!body.iter().any(builds), "the filtered list was built:\n{}", body.join("\n"));
+}
+
+/// The filter of a chain finishes before the next step wherever a callback could tell (#1138).
+#[test]
+fn test_record_filter_in_a_chain_finishes_before_the_next_step() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter, map, reduce, for } from "std/iter"
+import { push, sum, length } from "std/array"
+type R = { "a": Int32 }
+val run = (xs: R[], ys: R[]): Null =>
+  print(toString(xs.filter(x =>
+    print("keep? ${x["a"]}")
+    return x["a"] > 1
+  ).map(x =>
+    print("map ${x["a"]}")
+    return x["a"]
+  ).sum()))
+  print(toString(xs.filter(x => x["a"] > xs[0]["a"]).map(x =>
+    xs[0]["a"] = xs[0]["a"] + 100
+    return x["a"]
+  )))
+  print(toString(xs.filter(x => ys[1]["a"] > 0).map(x =>
+    ys[1]["a"] = 0
+    return x["a"]
+  )))
+  print(toString(xs.filter(x => x["a"] > 0).map(x =>
+    push(xs, { "a": 7 })
+    return x["a"]
+  )))
+  print(toString(length(xs)))
+  xs.filter(x => x["a"] > length(ys) - 4).for(x => push(ys, x))
+  print(toString(ys))
+run([{ "a": 1 }, { "a": 4 }, { "a": 2 }], [{ "a": 1 }, { "a": 4 }, { "a": 2 }])
+val same: R[] = [{ "a": 1 }, { "a": 4 }, { "a": 2 }]
+run(same, same)
+"#;
+    let want = [
+        r#"keep? 1"#,
+        r#"keep? 4"#,
+        r#"keep? 2"#,
+        r#"map 4"#,
+        r#"map 2"#,
+        r#"6"#,
+        r#"[4, 2]"#,
+        r#"[201, 4, 2]"#,
+        r#"[201, 4, 2]"#,
+        r#"6"#,
+        r#"[{"a": 1}, {"a": 0}, {"a": 2}, {"a": 201}, {"a": 4}, {"a": 2}, {"a": 7}, {"a": 7}, {"a": 7}]"#,
+        r#"keep? 1"#,
+        r#"keep? 4"#,
+        r#"keep? 2"#,
+        r#"map 4"#,
+        r#"map 2"#,
+        r#"6"#,
+        r#"[4, 2]"#,
+        r#"[201, 0, 2]"#,
+        r#"[201, 2]"#,
+        r#"5"#,
+        r#"[{"a": 201}, {"a": 0}, {"a": 2}, {"a": 7}, {"a": 7}, {"a": 201}, {"a": 2}, {"a": 7}, {"a": 7}]"#,
+    ];
+    assert_eq!(run(src), want);
+}
+
+#[test]
+fn test_sort_by_a_difference_comparator() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sort } from "std/array"
+import { map } from "std/iter"
+
+type R = { "k": Int32, "s": String }
+val MIN: Int32 = -2147483647 - 1
+val MAX: Int32 = 2147483647
+val xs: Int32[] = [3, -1, 2, 3, 0]
+val wide: Int32[] = [MAX, -5, MIN, 7, 0]
+val rows: R[] = [{ "k": 2, "s": "a" }, { "k": 1, "s": "b" }, { "k": 2, "s": "c" }]
+print(toString(xs.sort((a, b) => a - b)))
+print(toString(xs.sort((a, b) => b - a)))
+print(toString(xs))
+print(toString(wide.sort((a, b) => a - b).map(x => x)) == toString(wide.sort((a, b) => 0 + (a - b))))
+val sorted = rows.sort((a, b) => b["k"] - a["k"])
+sorted[0]["s"] = "changed"
+print(toString(sorted))
+print(toString(rows.sort((a, b) => a["k"] - b["k"])))
+"#);
+    assert_eq!(
+        output,
+        [
+            "[-1, 0, 2, 3, 3]",
+            "[3, 3, 2, 0, -1]",
+            "[3, -1, 2, 3, 0]",
+            "true",
+            r#"[{"k": 2, "s": "changed"}, {"k": 2, "s": "c"}, {"k": 1, "s": "b"}]"#,
+            r#"[{"k": 1, "s": "b"}, {"k": 2, "s": "changed"}, {"k": 2, "s": "c"}]"#,
+        ]
+    );
+}
+
+#[test]
+fn test_flat_map_over_part_of_a_list_keeps_values_and_order() {
+    let program = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { range, map, flatMap, filter, for, take, drop } from "std/iter"
+import { push, set, slice, length } from "std/array"
+type R = { "id": Int32, "name": String }
+val mk = (i: Int32): R => { "id": i, "name": "n${i}" }
+val lists = (): Int32[][] => [[1, 2, 3, 4, 5], [6], [], [7, 8, 9]]
+val show = (xs: Int32[]): String => xs.map(x => toString(x)).join(",")
+val say = (label: String, v: Int32): Int32 =>
+  print("${label} ${v}")
+  return v
+val ranges = (n: Int32, m: Int32) =>
+  val ls = lists()
+  print("take ${show(ls.flatMap(xs => xs.take(n)))}")
+  print("drop ${show(ls.flatMap(xs => xs.drop(n)))}")
+  print("slice ${show(ls.flatMap(xs => xs.slice(n, m)))}")
+  print("from ${show(ls.flatMap(xs => xs.slice(n)))}")
+  print("filter ${show(ls.flatMap(xs => xs.filter(x => x > n)))}")
+  print("map ${show(ls.flatMap(xs => xs.map((x, i) => x * 10 + i)))}")
+  print("both ${show(ls.flatMap(xs => xs.drop(1).filter(x => x > n).map(x => x * 2)))}")
+  print("sliced ${show(ls.flatMap(xs => xs.slice(1, 4).map((x, i) => x * 100 + i)))}")
+  print("outer ${show(ls.flatMap((xs, k) => xs.take(k)).map((x, i) => x * 100 + i).filter((x, i) => i % 2 == 0))}")
+val effects = () =>
+  val ls = lists()
+  ls.flatMap(xs => xs.take(2).map(x => say("inner", x))).for(x => print("outer ${x}"))
+  print(show(ls.flatMap(xs => xs.filter(x => say("keep", x) > 2)).map(x => say("after", x))))
+  print(show(ls.flatMap(xs => xs.take(say("bound", 2))).map(x => say("then", x))))
+val writingSource = () =>
+  val ls = lists()
+  ls.flatMap(xs => xs.take(3)).for(x =>
+    if x < 3 then
+      set(ls[0], 2, 30)
+      push(ls[1], 60)
+    print("saw ${x}")
+  )
+  print(show(ls[1]))
+val records = () =>
+  val groups: R[][] = range(0, 3).map(g => range(0, 4).map(i => mk(g * 10 + i)))
+  val picked: R[] = groups.flatMap(rs => rs.take(2))
+  val named = groups.flatMap(rs => rs.drop(2).filter(r => r["id"] > 2)).map(r => r["id"])
+  set(groups[0], 0, mk(999))
+  print("records ${picked[0]["id"]} ${picked[0]["name"]} ${picked.length()} ${show(named)}")
+val writingFromTheCallback = () =>
+  val ls = lists()
+  print(show(ls.flatMap(xs => xs.take(3).map(x =>
+    if xs.length() > 2 then set(xs, 2, 100)
+    return x
+  ))))
+  print(show(ls.flatMap(xs => xs.drop(1).filter(x =>
+    if xs.length() > 2 then set(xs, 2, x + 1)
+    return x > 1
+  ))))
+  print(show(ls.flatMap(xs => xs)))
+ranges(2, 4)
+ranges(-1, -1)
+ranges(9, 1)
+effects()
+writingSource()
+records()
+writingFromTheCallback()
+"#;
+    assert_eq!(
+        run_rc_strict(program),
+        [
+            "take 1,2,6,7,8",
+            "drop 3,4,5,9",
+            "slice 3,4,9",
+            "from 3,4,5,9",
+            "filter 3,4,5,6,7,8,9",
+            "map 10,21,32,43,54,60,70,81,92",
+            "both 6,8,10,16,18",
+            "sliced 200,301,402,800,901",
+            "outer 600,802",
+            "take ",
+            "drop 1,2,3,4,5,6,7,8,9",
+            "slice ",
+            "from 5,6,9",
+            "filter 1,2,3,4,5,6,7,8,9",
+            "map 10,21,32,43,54,60,70,81,92",
+            "both 4,6,8,10,16,18",
+            "sliced 200,301,402,800,901",
+            "outer 600,802",
+            "take 1,2,3,4,5,6,7,8,9",
+            "drop ",
+            "slice ",
+            "from ",
+            "filter ",
+            "map 10,21,32,43,54,60,70,81,92",
+            "both ",
+            "sliced 200,301,402,800,901",
+            "outer 600,802",
+            "inner 1",
+            "inner 2",
+            "inner 6",
+            "inner 7",
+            "inner 8",
+            "outer 1",
+            "outer 2",
+            "outer 6",
+            "outer 7",
+            "outer 8",
+            "keep 1",
+            "keep 2",
+            "keep 3",
+            "keep 4",
+            "keep 5",
+            "keep 6",
+            "keep 7",
+            "keep 8",
+            "keep 9",
+            "after 3",
+            "after 4",
+            "after 5",
+            "after 6",
+            "after 7",
+            "after 8",
+            "after 9",
+            "3,4,5,6,7,8,9",
+            "bound 2",
+            "bound 2",
+            "bound 2",
+            "bound 2",
+            "then 1",
+            "then 2",
+            "then 6",
+            "then 7",
+            "then 8",
+            "1,2,6,7,8",
+            "saw 1",
+            "saw 2",
+            "saw 3",
+            "saw 6",
+            "saw 7",
+            "saw 8",
+            "saw 9",
+            "6,60,60",
+            "records 0 n0 6 3,12,13,22,23",
+            "1,2,3,6,7,8,9",
+            "2,100,4,5,8,100",
+            "1,2,6,4,5,6,7,8,101",
+        ]
+    );
+    run_asan_case(program, true, true);
+}
+
+#[test]
+fn test_flat_map_over_part_of_a_list_builds_no_list_for_it() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, flatMap, filter, find, for, take } from "std/iter"
+type R = { "id": Int32 }
+val lists: Int32[][] = range(0, 10).map(i => [i, i + 1, i + 2])
+val heads = (xs: Int32[][]): Int32[] => xs.flatMap(x => x.take(2))
+print(toString(heads(lists)))
+"#,
+    );
+    let body: Vec<&str> = ir
+        .lines()
+        .skip_while(|l| !(l.starts_with("define") && l.contains("@heads(")))
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(!body.is_empty(), "@heads was not found:\n{ir}");
+    let body = body.join("\n");
+    assert!(!body.contains("@lin_list_copy"), "each input still builds its part:\n{body}");
 }

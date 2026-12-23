@@ -992,3 +992,232 @@ print(user["name"])
 "##);
     assert_eq!(out, &["Bob"]);
 }
+
+// #1208: a list of records an `is` test proves is converted where it goes into a union too.
+#[test]
+fn test_a_list_of_records_proven_by_is_is_converted_into_a_union() {
+    let out = run(r#"
+import { print } from "std/io"
+import { push } from "std/array"
+type R = { "x": Int32, "k": String }
+type W = { "x": Int32, "k": String | Null }
+type H = { "f": R[] | Int32 }
+val w: W = { "x": 1, "k": "a" }
+val l: W[] = [w]
+val give = (v: AnyVal): R[] | Int32 =>
+  if v is R[] then return v
+  return 0
+val take = (u: R[] | Int32) => u
+val f = (v: AnyVal) =>
+  if v is R[] then
+    val u: R[] | Int32 = v
+    val h: H = { "f": v }
+    val a: (R[] | Int32)[] = [v]
+    val m: { String: R[] | Int32 } = {}
+    m["z"] = v
+    a.push(v)
+    val t = take(v)
+    val r = give(v)
+    w["k"] = null
+    print("${u} ${h} ${a} ${m} ${t} ${r}")
+f(l)
+"#);
+    let c = r#"[{"x": 1, "k": "a"}]"#;
+    assert_eq!(out, [format!(r#"{c} {{"f": {c}}} [{c}, {c}] {{"z": {c}}} {c} {c}"#)]);
+}
+
+// `if m[k] == null then m[k] = v` leaves `m[k]` non-null on both paths (#1169).
+#[test]
+fn test_get_or_create_narrows_after_the_paths_meet() {
+    let src = r#"import { print } from "std/io"
+import { push } from "std/array"
+type R = { "n": Int32 }
+type Shape = { "kind": "ci", "r": Int32 } | { "kind": "sq", "s": Int32 }
+
+val area = (s: Shape | Null): Int32 =>
+  return match s
+    is Null => -1
+    else => 1
+
+val run = (m: { String: Int32[] }, rs: { Int32: R }, nest: { String: { String: Int32 } }, o: { "m": { String: Int32 | String } }, shapes: { String: Shape }, k: String, i: Int32): Null =>
+  if m[k] == null then m[k] = []
+  m[k].push(1)
+  if m[k] is Null then m[k] = []
+  m[k].push(2)
+  match m[k]
+    is Null => m[k] = []
+    else => null
+  m[k].push(3)
+  if rs[i] == null then rs[i] = { "n": 0 }
+  rs[i]["n"] = rs[i]["n"] + 5
+  if nest[k] == null then nest[k] = {}
+  if nest[k][k] == null then nest[k][k] = 0
+  nest[k][k] = nest[k][k] + 2
+  if o["m"][k] == null then o["m"][k] = "a"
+  val v: Int32 | String = o["m"][k]
+  if shapes[k] == null then shapes[k] = { "kind": "sq", "s": 2 }
+  val s: Shape = shapes[k]
+  print("${m[k]} ${rs[i]} ${nest[k]} ${v} ${area(shapes[k])} ${area(s)} ${m[k] ?? []}")
+
+run({}, {}, {}, { "m": {} }, {}, "x", 4)
+"#;
+    assert_eq!(run(src), vec!["[1, 2, 3] {\"n\": 5} {\"x\": 2} a 1 1 [1, 2, 3]"]);
+}
+
+macro_rules! still_nullable {
+    ($name:ident, $body:expr) => {
+        #[test]
+        fn $name() {
+            let src = format!(
+                "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\ntype M = {{ String: Int32[] | Null }}\nval f = (m: M, k: String, j: String): Null =>\n{}\n",
+                $body
+            );
+            let (ok, msg) = check_source(&src);
+            assert!(!ok, "a narrowing that no longer holds was accepted:\n{src}");
+            assert!(msg.contains("Null"), "expected a nullability error, got: {msg}");
+        }
+    };
+}
+
+still_nullable!(test_call_after_get_or_create_drops_it, "  if m[k] == null then m[k] = []\n  f(m, k, j)\n  m[k].push(1)");
+still_nullable!(test_alias_write_after_get_or_create_drops_it, "  val n = m\n  if m[k] == null then m[k] = []\n  if j == \"y\" then n[k] = null\n  m[k].push(1)");
+still_nullable!(test_rekeying_after_get_or_create_drops_it, "  var q = k\n  if m[q] == null then m[q] = []\n  q = j\n  m[q].push(1)");
+still_nullable!(test_closure_after_get_or_create_does_not_see_it, "  if m[k] == null then m[k] = []\n  val c = (): Null => m[k].push(1)\n  c()");
+still_nullable!(test_assignment_on_one_path_only_does_not_narrow, "  if j == \"y\" then m[k] = []\n  m[k].push(1)");
+still_nullable!(test_assignment_in_one_match_arm_does_not_narrow, "  match j\n    is \"y\" => m[k] = []\n    else => null\n  m[k].push(1)");
+still_nullable!(test_right_of_and_does_not_narrow_what_follows, "  val y = j == \"y\" && m[k] != null\n  m[k].push(1)");
+still_nullable!(test_default_of_coalesce_does_not_narrow_what_follows, "  val y = m[j] ?? (m[k] = [1])\n  m[k].push(1)");
+still_nullable!(test_call_in_a_match_guard_drops_it_for_later_arms, "  if m[k] == null then m[k] = []\n  match j\n    is \"y\" when f(m, k, j) == null => null\n    else => m[k].push(1)");
+
+const UNION_PRELUDE: &str = r##"import { print } from "std/io"
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type S = C | Q
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex | Null }
+type Ex = Num | Neg
+"##;
+
+// #1225: a narrowed union read from a map passed the map's box on as a sum node.
+#[test]
+fn test_a_write_through_a_narrowed_union_map_read_reaches_the_map() {
+    for value in ["S", "S | Null"] {
+        let src = format!(
+            r##"{UNION_PRELUDE}val setS = (s: S): Null => match s
+  is C => s["r"] = 9
+  is Q => s["w"] = 9
+val m: {{ String: {value} }} = {{ "b": {{ "kind": "q", "w": 1 }} }}
+if m["b"] != null then setS(m["b"])
+print(m)
+"##
+        );
+        let want = [r#"{"b": {"kind": "q", "w": 9}}"#];
+        if let Some(out) = run_asan_case(&src, true, true) {
+            assert_eq!(out, want, "{value}");
+        }
+    }
+}
+
+// #1225
+#[test]
+fn test_a_narrowed_union_map_read_is_read_as_itself_by_a_callee() {
+    let src = format!(
+        r##"{UNION_PRELUDE}val show = (s: S): Null =>
+  match s
+    is C => print("c ${{s["r"]}}")
+    is Q => print("q ${{s["w"]}}")
+val m: {{ String: S | Null }} = {{ "b": {{ "kind": "q", "w": 1 }} }}
+val d: {{ String: {{ String: S | Null }} }} = {{ "a": m }}
+if m["b"] != null then show(m["b"])
+val i = d["a"]
+if i != null && i["b"] != null then show(i["b"])
+"##
+    );
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, ["q 1", "q 1"]);
+    }
+}
+
+#[test]
+fn test_writes_through_narrowed_unions_reach_the_container() {
+    let mut src = format!(
+        r##"{UNION_PRELUDE}val setS = (s: S): Null =>
+  match s
+    is C => s["r"] = s["r"] + 1
+    is Q => s["w"] = s["w"] + 1
+val touchS = (s: S): Boolean =>
+  setS(s)
+  return true
+val setE = (e: Ex): Null =>
+  match e
+    is Num => e["v"] = e["v"] + 1
+    is Neg => e["x"] = {{ "k": "num", "v": 7 }}
+val touchE = (e: Ex): Boolean =>
+  setE(e)
+  return true
+val mkS = (): S => {{ "kind": "c", "r": 1 }}
+val mkE = (): Ex => {{ "k": "neg", "x": {{ "k": "num", "v": 1 }} }}
+val mkN = (): Ex => {{ "k": "num", "v": 1 }}
+"##
+    );
+    let mut want = Vec::new();
+    let values = [
+        ("sum", "S", "mkS()", "S", r#"{"kind": "c", "r": 2}"#),
+        ("rec", "Ex", "mkE()", "E", r#"{"k": "neg", "x": {"k": "num", "v": 7}}"#),
+        ("num", "Ex", "mkN()", "E", r#"{"k": "num", "v": 2}"#),
+    ];
+    for (vn, ty, mk, suffix, after) in values {
+        let (w, t) = (format!("set{suffix}"), format!("touch{suffix}"));
+        for nullable in ["", " | Null"] {
+            for place in ["map", "field", "nested"] {
+                if place == "field" && nullable.is_empty() {
+                    continue;
+                }
+                let v = format!("{ty}{nullable}");
+                let (decl, p, shown) = match place {
+                    "map" => (format!(r#"val o: {{ String: {v} }} = {{ "b": {mk} }}"#), r#"o["b"]"#, format!(r#"{{"b": {after}}}"#)),
+                    "field" => (format!(r#"val o: {{ "b": {v} }} = {{ "b": {mk} }}"#), r#"o["b"]"#, format!(r#"{{"b": {after}}}"#)),
+                    _ => (
+                        format!(r#"val o: {{ String: {{ String: {v} }} }} = {{ "a": {{ "b": {mk} }} }}"#),
+                        r#"o["a"]["b"]"#,
+                        format!(r#"{{"a": {{"b": {after}}}}}"#),
+                    ),
+                };
+                let facts: [(&str, Vec<String>); 8] = [
+                    ("iff", vec![format!("if {p} != null then {w}({p})")]),
+                    ("bound", vec![format!("val y = {p}"), format!("if y != null then {w}(y)")]),
+                    ("early", vec![format!("if {p} == null then return null"), format!("{w}({p})")]),
+                    ("match", vec![format!("match {p}"), "  is Null => null".into(), format!("  else => {w}({p})")]),
+                    ("and", vec![format!(r#"if {p} != null && {t}({p}) then print("t")"#)]),
+                    ("coal", vec![format!("val y = {p} ?? {mk}"), format!("{w}(y)")]),
+                    ("assign", vec![format!("{p} = {mk}"), format!("{w}({p})")]),
+                    ("create", vec![format!("if {p} == null then {p} = {mk}"), format!("{w}({p})")]),
+                ];
+                for (fact, mut body) in facts {
+                    // Storing into a `| Null` sum field corrupts it, with or without a narrowing.
+                    if place == "field" && fact == "assign" && ty == "Ex" {
+                        continue;
+                    }
+                    if place == "nested" && (fact == "assign" || fact == "create") {
+                        let inner: Vec<String> = body.iter().map(|l| l.replace(r#"o["a"]["b"]"#, r#"i["b"]"#)).collect();
+                        body = vec![r#"val i = o["a"]"#.into(), "if i == null then return null".into()];
+                        body.extend(inner);
+                    }
+                    let name = format!("{vn}{}_{place}_{fact}", if nullable.is_empty() { "" } else { "N" });
+                    src.push_str(&format!("val {name} = (): Null =>\n  {decl}\n"));
+                    for line in body {
+                        src.push_str(&format!("  {line}\n"));
+                    }
+                    src.push_str(&format!("  print(\"{name} ${{o}}\")\n{name}()\n"));
+                    if fact == "and" {
+                        want.push("t".to_string());
+                    }
+                    want.push(format!("{name} {shown}"));
+                }
+            }
+        }
+    }
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, want);
+    }
+}

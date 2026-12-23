@@ -11971,6 +11971,68 @@ push(out, m["a"])
     assert!(msg.contains("which cannot hold null"), "{msg}");
 }
 
+// An object pattern whose literal is on the discriminant of a sum is decided by the node's tag alone;
+// patterns the tag cannot decide (another literal, a nullable or undeclared key) still read the value.
+#[test]
+fn test_object_patterns_on_a_sum() {
+    let src = r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+
+type Circle = { "kind": "circle", "r": Int32 }
+type Rect = { "kind": "rect", "w": Int32, "h": Int32 }
+type Tag = { "kind": "tag", "label": String, "note": String | Null }
+type Shape = Circle | Rect | Tag
+
+val shapes: Shape[] = [
+  { "kind": "circle", "r": 3 },
+  { "kind": "rect", "w": 0, "h": 5 },
+  { "kind": "rect", "w": 2, "h": 5 },
+  { "kind": "tag", "label": "héllo", "note": null },
+  { "kind": "tag", "label": "x", "note": "n" }
+]
+
+val has_ = (s: Shape): String =>
+  match s
+    has { "kind": "circle", "r": r } => return "circle ${r}"
+    has { "kind": "rect", "w": 0 } => return "flat"
+    has { "kind": "rect", "w": w, "h": h } when w > 1 => return "rect ${w * h}"
+    has { "kind": "tag", "note": n } => return "noted ${n}"
+    has { "kind": "tag", "label": l } => return "tag ${l}"
+    else => return "other"
+
+val is_ = (s: Shape): String =>
+  match s
+    is { "kind": "circle", "r": r } => return "circle ${r}"
+    is { "kind": "tag", "label": l, "note": n } => return "tag ${l} ${n}"
+    is { "kind": "rect", "h": h } => return "rect ${h}"
+    else => return "other"
+
+val loose = (s: Shape | Null): String =>
+  match s
+    has { "r": r } => return "r ${r}"
+    has { "kind": "circle", "w": w } => return "never ${w}"
+    has { "kind": "rect", "h": h } => return "h ${h}"
+    is Null => return "null"
+    else => return "else"
+
+range(0, 5).for(i =>
+  val s = shapes[i]
+  print("${has_(s)} / ${is_(s)} / ${loose(s)} / ${s has { "kind": "rect" }} ${s has { "kind": "circle", "r": _ }}"))
+print(loose(null))
+"#;
+    assert_eq!(
+        run(src),
+        [
+            "circle 3 / circle 3 / r 3 / false true",
+            "flat / rect 5 / h 5 / true false",
+            "rect 10 / rect 5 / h 5 / true false",
+            "noted null / tag héllo null / else / false false",
+            "noted n / tag x n / else / false false",
+            "null",
+        ]
+    );
+}
+
 const UNION_FROM_ANYVAL: &str = r##"import { print } from "std/io"
 import { push } from "std/array"
 import { for } from "std/iter"
@@ -12048,6 +12110,368 @@ print(t)
         assert_eq!(out, want);
     }
     if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// #1197: a map holds the union value itself, so a write to the value read from it reaches the map.
+#[test]
+fn test_a_write_to_a_union_value_read_from_a_map_is_kept() {
+    let src = r##"import { print } from "std/io"
+import { keys } from "std/object"
+import { async, await } from "std/async"
+type C = { "kind": "c", "r": Int32, "name": String }
+type Q = { "kind": "q", "w": Int32 }
+type S = C | Q
+type M = { String: S }
+type N = { Int32: S }
+type Mn = { String: S | Null }
+type Deep = { String: M }
+val setS = (s: S): Null =>
+  match s
+    is C => s["r"] = 9
+    is Q => s["w"] = 9
+val mk = (): S => { "kind": "c", "r": 1, "name": "x" }
+val get = (m: M, k: String): Null =>
+  val s = m[k]
+  if s != null then setS(s)
+val f = (m: M): Null =>
+  get(m, "a")
+  get(m, "b")
+  m["c"] = mk()
+  get(m, "c")
+  m["d"] = { "kind": "q", "w": 1 }
+  get(m, "d")
+  val key = "e"
+  val l: M = { [key]: { "kind": "c", "r": 1, "name": "computed" } }
+  get(l, key)
+  print(m)
+  print(l)
+  print(m.keys())
+f({ "a": { "kind": "c", "r": 1, "name": "literal" }, "b": mk() })
+val n: N = { 1: mk() }
+val g = (m: N): Null =>
+  val s = m[1]
+  if s != null then setS(s)
+  m[2] = mk()
+  val u = m[2]
+  if u != null then setS(u)
+  print(m)
+g(n)
+val h = (m: Mn): Null =>
+  val s = m["a"]
+  if s != null then setS(s)
+  m["b"] = mk()
+  val y = m["b"]
+  if y != null then setS(y)
+  print(m)
+h({ "a": mk(), "z": null })
+val deep = (d: Deep): Null =>
+  val m = d["o"]
+  if m != null then get(m, "a")
+  print(d)
+deep({ "o": { "a": mk() } })
+val decoded = M.fromJson({ "a": { "kind": "c", "r": 1, "name": "json" } })
+if decoded is M then
+  get(decoded, "a")
+  print(decoded)
+print(await(async(() =>
+  val t: M = { "a": mk() }
+  get(t, "a")
+  return t
+)))
+"##;
+    let c = |r: u32, name: &str| format!(r#"{{"kind": "c", "r": {r}, "name": "{name}"}}"#);
+    let want = [
+        format!(r#"{{"a": {}, "b": {}, "c": {}, "d": {{"kind": "q", "w": 9}}}}"#, c(9, "literal"), c(9, "x"), c(9, "x")),
+        format!(r#"{{"e": {}}}"#, c(9, "computed")),
+        r#"["a", "b", "c", "d"]"#.to_string(),
+        format!(r#"{{"1": {}, "2": {}}}"#, c(9, "x"), c(9, "x")),
+        format!(r#"{{"a": {}, "z": null, "b": {}}}"#, c(9, "x"), c(9, "x")),
+        format!(r#"{{"o": {{"a": {}}}}}"#, c(9, "x")),
+        format!(r#"{{"a": {}}}"#, c(9, "json")),
+        format!(r#"{{"a": {}}}"#, c(9, "x")),
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_a_tuple_holds_a_union_value_itself() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { values, entries } from "std/object"
+import { for } from "std/iter"
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type S = C | Q
+val set = (s: S | Null, n: Int32): Null =>
+  if s is Q then s["w"] = n
+val s: S = { "kind": "q", "w": 1 }
+val t: [String, S] = ["a", s]
+set(t[1], 2)
+print(s)
+var u: [String, S] = ["a", { "kind": "q", "w": 1 }]
+u[1] = s
+set(u[1], 3)
+print(t)
+type M = { String: S }
+val m: M = { "k": { "kind": "q", "w": 1 } }
+val es = m.entries()
+val e = es[0]
+set(e[1], 4)
+print(es)
+print(m)
+m.entries(([k, v]) => set(v, 5))
+print(m)
+m.values().for(v => set(v, 6))
+print(m)
+m.entries().for(x => set(x[1], 7))
+print(m)
+"##;
+    let want = [
+        r#"{"kind": "q", "w": 2}"#,
+        r#"["a", {"kind": "q", "w": 3}]"#,
+        r#"[["k", {"kind": "q", "w": 4}]]"#,
+        r#"{"k": {"kind": "q", "w": 4}}"#,
+        r#"{"k": {"kind": "q", "w": 5}}"#,
+        r#"{"k": {"kind": "q", "w": 6}}"#,
+        r#"{"k": {"kind": "q", "w": 7}}"#,
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// #1214: a merge of nothing but `null` literals is the null pointer, whatever union it is typed as.
+#[test]
+fn test_a_merge_of_only_null_constants_compiles() {
+    let src = r##"import { print } from "std/io"
+import { length, push } from "std/array"
+import { for, range } from "std/iter"
+type W = { "x": Int32 }
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type N = { "v": Int32, "next": N | Null }
+val show = (w: W | Null): Null => print(w)
+val zz = (p: W | Null): Null =>
+  val flag = length([1, 2, 3]) > 2
+  val v0: W | Null = null
+  val v1: W | Null = if flag then v0 else v0
+  var t2: W | Null = v1
+  val v2: W | Null = t2
+  print(v2)
+  val m: W | Null = match flag
+    is Boolean => v0
+    else => v0
+  print(m)
+  show(m)
+  val nest: W | Null = if flag then (if flag then v0 else v0) else v1
+  print(nest)
+  t2 = p
+  print(t2)
+  val l: (W | Null)[] = []
+  l.push(if flag then v0 else v0)
+  print(l)
+  val s0: C | Q | Null = null
+  val s1: C | Q | Null = if flag then s0 else s0
+  var s2: C | Q | Null = s1
+  print(s2)
+  if flag then s2 = { "kind": "q", "w": 1 }
+  print(s2)
+  val n0: N | Null = null
+  val n1: N | Null = if flag then n0 else n0
+  print(n1)
+  val j: AnyVal = if flag then v0 else v0
+  print(j)
+  val r: { "g": W | Null } = { "g": if flag then v0 else v0 }
+  print(r)
+  if v1 != null then print(v1["x"]) else print("none")
+  range(0, 3).for(i =>
+    var a: W | Null = if i > 1 then v0 else v0
+    print(a)
+    a = { "x": i }
+    print(a)
+  )
+  val back = (): W | Null => if flag then v0 else v0
+  print(back())
+zz({ "x": 5 })
+"##;
+    let want = [
+        r#"null"#,
+        r#"null"#,
+        r#"null"#,
+        r#"null"#,
+        r#"{"x": 5}"#,
+        r#"[null]"#,
+        r#"null"#,
+        r#"{"kind": "q", "w": 1}"#,
+        r#"null"#,
+        r#"null"#,
+        r#"{"g": null}"#,
+        r#"none"#,
+        r#"null"#,
+        r#"{"x": 0}"#,
+        r#"null"#,
+        r#"{"x": 1}"#,
+        r#"null"#,
+        r#"{"x": 2}"#,
+        r#"null"#,
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// #1217
+#[test]
+fn test_a_tuple_slot_of_a_union_holds_a_literal_as_the_union() {
+    let src = r##"import { print } from "std/io"
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type E = C | Q
+type T = [E, Int32]
+type H = { "t": T }
+val set = (e: E | Null, n: Int32): Null =>
+  if e is Q then e["w"] = n
+val id = <X>(x: X): X => x
+val mk = (): T => [{ "kind": "q", "w": 1 }, 1]
+val direct: [E, Int32] = [{ "kind": "q", "w": 1 }, 1]
+set(direct[0], 2)
+print(direct)
+val returned = mk()
+set(returned[0], 3)
+print(returned)
+val h: H = { "t": [{ "kind": "q", "w": 1 }, 1] }
+set(h["t"][0], 4)
+print(h)
+val l: T[] = [[{ "kind": "q", "w": 1 }, 1]]
+set(l[0][0], 5)
+print(l)
+val m: { String: T } = { "k": [{ "kind": "q", "w": 1 }, 1] }
+val got = m["k"]
+if got != null then set(got[0], 6)
+print(m)
+val n: [E | Null, Int32] = [{ "kind": "q", "w": 1 }, 1]
+set(n[0], 7)
+print(n)
+val g: T = id([{ "kind": "q", "w": 1 }, 1])
+set(g[0], 8)
+print(g)
+"##;
+    let want = [
+        r#"[{"kind": "q", "w": 2}, 1]"#,
+        r#"[{"kind": "q", "w": 3}, 1]"#,
+        r#"{"t": [{"kind": "q", "w": 4}, 1]}"#,
+        r#"[[{"kind": "q", "w": 5}, 1]]"#,
+        r#"{"k": [{"kind": "q", "w": 6}, 1]}"#,
+        r#"[{"kind": "q", "w": 7}, 1]"#,
+        r#"[{"kind": "q", "w": 8}, 1]"#,
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// #1219
+#[test]
+fn test_set_and_push_on_a_nested_list_of_a_union_store_the_union() {
+    let src = r##"import { print } from "std/io"
+import { set, push } from "std/array"
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type E = C | Q
+type N = { "kind": "leaf", "w": Int32 } | { "kind": "node", "kids": N[] }
+type H = { "list": E[], "deep": E[][] }
+val setS = (v: E): Null =>
+  match v
+    is C => v["r"] = 9
+    is Q => v["w"] = 9
+val bump = (v: N): Null =>
+  if v["kind"] == "leaf" then v["w"] = 9
+val q = (n: Int32): E => { "kind": "q", "w": n }
+val run = (): Null =>
+  val xs: E[] = [q(1)]
+  val g: E[][] = [xs]
+  set(g[0], 0, { "kind": "q", "w": 2 })
+  setS(xs[0])
+  print("set literal ${xs}")
+  val new: E = q(3)
+  set(g[0], 0, new)
+  setS(g[0][0])
+  print("set declared ${xs} ${new}")
+  push(g[0], { "kind": "q", "w": 4 })
+  setS(g[0][1])
+  print("push ${xs}")
+  val h: H = { "list": [q(1)], "deep": [[q(1)]] }
+  val l = h["list"]
+  set(h["list"], 0, { "kind": "q", "w": 5 })
+  setS(l[0])
+  print("field set ${l}")
+  push(h["deep"][0], q(6))
+  setS(h["deep"][0][1])
+  print("deep push ${h["deep"]}")
+  val m: { String: E[] } = { "k": [q(1)] }
+  val ml = m["k"]
+  if ml != null then
+    push(ml, q(7))
+    setS(ml[1])
+  print("map ${m}")
+  val ks: N[] = [{ "kind": "leaf", "w": 1 }]
+  val kk: N[][] = [ks]
+  push(kk[0], { "kind": "leaf", "w": 2 })
+  bump(kk[0][1])
+  print("recursive ${ks}")
+
+run()
+"##;
+    let want = [
+        r#"set literal [{"kind": "q", "w": 9}]"#,
+        r#"set declared [{"kind": "q", "w": 9}] {"kind": "q", "w": 9}"#,
+        r#"push [{"kind": "q", "w": 9}, {"kind": "q", "w": 9}]"#,
+        r#"field set [{"kind": "q", "w": 9}]"#,
+        r#"deep push [[{"kind": "q", "w": 1}, {"kind": "q", "w": 9}]]"#,
+        r#"map {"k": [{"kind": "q", "w": 1}, {"kind": "q", "w": 9}]}"#,
+        r#"recursive [{"kind": "leaf", "w": 1}, {"kind": "leaf", "w": 9}]"#,
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// #1227: a variant's recursive field is at the offset that variant's own layout gives it.
+#[test]
+fn test_a_recursive_field_at_a_different_offset_in_each_variant_is_kept() {
+    let src = include_str!("../fixtures/sum_child_offsets.lin");
+    let want: Vec<String> = include_str!("../fixtures/sum_child_offsets.out").lines().map(String::from).collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_fields_shared_by_union_members_are_read_at_each_members_offset() {
+    let src = include_str!("../fixtures/union_shared_fields.lin");
+    let want: Vec<String> = include_str!("../fixtures/union_shared_fields.out").lines().map(String::from).collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
         assert_eq!(out, want);
     }
 }

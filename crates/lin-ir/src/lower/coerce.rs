@@ -1,4 +1,5 @@
 use super::*;
+use lin_check::typed_ir::ObjEntry;
 
 /// Collect `var` slots that are mutably captured by any (possibly nested) closure within
 /// a statement. Such slots are stored as heap cells shared by reference.
@@ -119,7 +120,7 @@ pub(crate) fn collect_branch_reassigned_var_slots_expr(
             recur(value, in_branch, owning_vars, out);
         }
         TypedExpr::FieldGet { object, .. } => recur(object, in_branch, owning_vars, out),
-        TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => recur(expr, in_branch, owning_vars, out),
+        TypedExpr::Is { expr, .. } => recur(expr, in_branch, owning_vars, out),
         TypedExpr::Return { value, .. } => recur(value, in_branch, owning_vars, out),
         TypedExpr::StringInterp { parts, .. } => {
             for p in parts {
@@ -206,7 +207,7 @@ pub(crate) fn collect_mutable_capture_slots_expr(expr: &TypedExpr, out: &mut std
             collect_mutable_capture_slots_expr(value, out);
         }
         TypedExpr::FieldGet { object, .. } => collect_mutable_capture_slots_expr(object, out),
-        TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => {
+        TypedExpr::Is { expr, .. } => {
             collect_mutable_capture_slots_expr(expr, out);
         }
         TypedExpr::Return { value, .. } => collect_mutable_capture_slots_expr(value, out),
@@ -661,10 +662,13 @@ pub(crate) fn try_lower_sealed_literal(
         TypedExpr::MakeObject { fields, spreads, .. } => (fields, spreads),
         _ => return None,
     };
-    if !spreads.is_empty() {
-        return None;
-    }
     let Type::Object { fields: target_fields, .. } = slot_ty else { return None };
+    if !spreads.is_empty() {
+        if let Some(fieldwise) = spread_as_fields(value, slot_ty, target_fields, ctx) {
+            return Some(lower_expr(&fieldwise, builder, ctx));
+        }
+        return merged_then_converted(value, slot_ty, builder, ctx);
+    }
     if !target_fields.keys().all(|k| fields.iter().any(|(fk, _)| fk == k)) {
         return None;
     }
@@ -688,6 +692,118 @@ pub(crate) fn try_lower_sealed_literal(
     let dst = builder.alloc_temp(slot_ty.clone());
     builder.emit(Instruction::MakeObject { dst, fields: lowered_fields, spreads: vec![], computed_fields: vec![], order: vec![], ty: slot_ty.clone(), stack: false });
     Some(dst)
+}
+
+/// A spread literal that cannot be built field by field into `slot_ty`: merged at its open type,
+/// then converted as a whole, so that what the source holds is shared as far as conversion allows.
+/// `None` for a literal that is already open.
+fn merged_then_converted(value: &TypedExpr, slot_ty: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<Temp> {
+    let record = Type::sealed_fields(&value.ty())?.clone();
+    let open = Type::object(record);
+    let mut merged = value.clone();
+    if let TypedExpr::MakeObject { ty, .. } = &mut merged {
+        *ty = open.clone();
+    }
+    let converted = TypedExpr::Coerce { span: value.span(), expr: Box::new(merged), from: open, to: slot_ty.clone() };
+    Some(lower_expr(&converted, builder, ctx))
+}
+
+/// A literal that spreads records, such as `{ ...p, "x": 1 }`, rewritten to name every field of
+/// the sealed record it builds: the fields taken from a spread are read at the spread's place in
+/// the literal, so a later entry that writes to the source does not change them. `None` unless
+/// every spread is a sealed record and every field has an entry that provides it, at a type the
+/// field stores as it is.
+fn spread_as_fields(
+    value: &TypedExpr,
+    slot_ty: &Type,
+    target_fields: &indexmap::IndexMap<String, Type>,
+    ctx: &mut LowerCtx,
+) -> Option<TypedExpr> {
+    let TypedExpr::MakeObject { fields, spreads, computed_fields, order, span, .. } = value else { return None };
+    if !computed_fields.is_empty() {
+        return None;
+    }
+    let sources = spreads
+        .iter()
+        .map(|spread| Type::sealed_fields(&spread.ty()).cloned())
+        .collect::<Option<Vec<_>>>()?;
+    let order = if order.is_empty() {
+        lin_check::typed_ir::default_obj_entry_order(fields.len(), spreads.len(), 0)
+    } else {
+        order.clone()
+    };
+    // The last entry holding a key provides it. A key a spread's type does not list is left alone,
+    // as the checker requires of a value that may hide it.
+    let mut provider = std::collections::HashMap::new();
+    for (at, entry) in order.iter().enumerate() {
+        match *entry {
+            ObjEntry::Field(i) => {
+                provider.insert(fields[i].0.clone(), at);
+            }
+            ObjEntry::Spread(i) => provider.extend(sources[i].keys().map(|key| (key.clone(), at))),
+            ObjEntry::Computed(_) => return None,
+        }
+    }
+    // Each value goes into its field as it is: nothing here converts one.
+    let typed_as_target = target_fields.iter().all(|(key, target)| {
+        provider.get(key).is_some_and(|&at| match order[at] {
+            ObjEntry::Field(i) => target.stores_as_is(&fields[i].1.ty()),
+            ObjEntry::Spread(i) => target.stores_as_is(&sources[i][key]),
+            ObjEntry::Computed(_) => false,
+        })
+    });
+    if !typed_as_target {
+        return None;
+    }
+
+    let mut stmts = Vec::new();
+    let mut built = Vec::new();
+    let mut bind = |value: TypedExpr, stmts: &mut Vec<TypedStmt>| {
+        let (slot, ty, span) = (ctx.fresh_slot(), value.ty(), value.span());
+        stmts.push(TypedStmt::Val { slot, name: None, value, ty: ty.clone(), annotated: false, span });
+        TypedExpr::LocalGet { slot, ty, span }
+    };
+    for (at, entry) in order.iter().enumerate() {
+        match *entry {
+            ObjEntry::Field(i) => {
+                let (key, field) = &fields[i];
+                let local = bind(field.clone(), &mut stmts);
+                if provider[key] == at {
+                    built.push((key.clone(), local));
+                }
+            }
+            ObjEntry::Spread(i) => {
+                let source = match &spreads[i] {
+                    local @ TypedExpr::LocalGet { .. } => local.clone(),
+                    other => bind(other.clone(), &mut stmts),
+                };
+                for (key, ty) in &sources[i] {
+                    if provider[key] != at || !target_fields.contains_key(key) {
+                        continue;
+                    }
+                    let read = TypedExpr::FieldGet {
+                        object: Box::new(source.clone()),
+                        field: key.clone(),
+                        result_type: ty.clone(),
+                        span: *span,
+                    };
+                    let local = bind(read, &mut stmts);
+                    built.push((key.clone(), local));
+                }
+            }
+            ObjEntry::Computed(_) => return None,
+        }
+    }
+    let literal = TypedExpr::MakeObject {
+        fields: built,
+        spreads: vec![],
+        computed_fields: vec![],
+        order: vec![],
+        spread_shadows: vec![],
+        ty: slot_ty.clone(),
+        span: *span,
+    };
+    Some(TypedExpr::Block { stmts, expr: Box::new(literal), ty: slot_ty.clone(), span: *span })
 }
 
 /// A tuple-typed record field value flowing into a flat-numeric-array field (`xs: Float64[]`) is
@@ -1211,6 +1327,13 @@ pub(crate) fn is_fresh_nr_box(value_ty: &Type, slot_ty: &Type) -> bool {
         && is_union_ty(slot_ty)
         && !matches!(slot_ty, Type::Named(_))
         && !crate::repr::is_named_nullable_union(slot_ty)
+}
+
+/// The box a tuple slot holds for the sum value `t`: the value itself, not a copy.
+pub(crate) fn box_sum_for_slot(t: Temp, builder: &mut FuncBuilder) -> Temp {
+    let dst = builder.alloc_temp(Type::TypeVar(u32::MAX));
+    builder.emit(Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::BoxSum, args: vec![t], ret_ty: Type::TypeVar(u32::MAX) });
+    dst
 }
 
 /// Coerce a value temp to a slot's declared type when their runtime representations

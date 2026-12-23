@@ -905,12 +905,10 @@ print(getOr(s, "z", "fallback"))
     assert_eq!(output, vec!["7", "99", "hi", "fallback"]);
 }
 
-/// #372 / ADR-025: a record stored into an anonymous generic record (`{ "v": T }` with `T` a record) is a
-/// COPY, and reading it back through the wrapper is a copy again, so writes never cross the wrapper. A
-/// concrete wrapper type (`{ "v": P }`) stores the same record. Documented in SPECIFICATION.md §5.9.1;
-/// this pins the behaviour so a change to it is a deliberate decision.
+/// #372 / #1204: a record stored into an anonymous generic record (`{ "v": T }` with `T` a record) is the same
+/// record, as in a concrete wrapper (SPECIFICATION.md §5.9.1).
 #[test]
-fn test_record_stored_in_an_anonymous_generic_record_is_a_copy() {
+fn test_record_stored_in_an_anonymous_generic_record_is_shared() {
     let output = run(r#"import { print } from "std/io"
 
 type P = { "x": Int32, "name": String }
@@ -935,9 +933,9 @@ g()
     assert_eq!(
         output,
         vec![
-            "read-back write: a=1 w=1 b=99",
-            "original write: a=7 w=1",
-            "write through wrapper: a=7 w=1",
+            "read-back write: a=99 w=99 b=99",
+            "original write: a=7 w=7",
+            "write through wrapper: a=5 w=5",
             "concrete wrapper: a=42 c=42",
         ]
     );
@@ -4171,4 +4169,267 @@ print(count(1, "s", 20000000))
 print(count("s", 1.5, 20000000))
 "#);
     assert_eq!(out, ["1", "s"]);
+}
+
+// #1205: `is T` in a generic function tests, and converts, as `is` of the type written out.
+#[test]
+fn test_is_a_type_parameter_tests_the_type_it_is_instantiated_at() {
+    let out = run(r#"
+import { print } from "std/io"
+type R = { "x": Int32, "k": String }
+type O = { "y": Boolean }
+type Z = R | O
+type N = { "v": Int32, "next": N | Null }
+val test = <T>(v: AnyVal, d: T): String => if v is T then "yes" else "no"
+val arm = <T>(v: AnyVal, d: T): String =>
+  return match v
+    is T => "yes"
+    else => "no"
+val negated = <T>(v: AnyVal, d: T): String => if !(v is T) then "no" else "yes"
+val items = <T>(v: AnyVal, d: T): String => if v is T[] then "yes" else "no"
+val entries = <T>(v: AnyVal, d: T): String => if v is { String: T } then "yes" else "no"
+val say = <T>(v: AnyVal, d: T): String => "${test(v, d)} ${arm(v, d)} ${negated(v, d)}"
+
+val r: R = { "x": 9, "k": "d" }
+val good: AnyVal = { "x": 1, "k": "a" }
+val missing: AnyVal = { "zz": 1 }
+val badField: AnyVal = { "x": "no", "k": "a" }
+val o: O = { "y": true }
+print("${say(good, r)} | ${say(missing, r)} | ${say(badField, r)} | ${say(o, r)} | ${say("s", r)}")
+val z: Z = r
+print("${say(o, z)} | ${say(missing, z)}")
+val nz: R | Null = r
+print("${say(null, nz)} | ${say(missing, nz)}")
+val t: [R, Int32] = [r, 1]
+val badTuple: AnyVal = [{ "zz": 1 }, 1]
+print("${say(t, t)} | ${say(badTuple, t)}")
+val map: { String: R } = { "q": r }
+print("${say(map, map)} | ${say({ "q": missing }, map)}")
+print("${items([good], r)} ${items([missing], r)} ${entries({ "q": good }, r)} ${entries({ "q": missing }, r)}")
+val n: N = { "v": 1, "next": null }
+val badNext: AnyVal = { "v": 1, "next": { "v": "two", "next": null } }
+print("${say({ "v": 1, "next": { "v": 2, "next": null } }, n)} | ${say(badNext, n)}")
+"#);
+    assert_eq!(
+        out,
+        [
+            "yes yes yes | no no no | no no no | no no no | no no no",
+            "yes yes yes | no no no",
+            "yes yes yes | no no no",
+            "yes yes yes | no no no",
+            "yes yes yes | no no no",
+            "yes no yes no",
+            "yes yes yes | no no no",
+        ]
+    );
+}
+
+#[test]
+fn test_a_value_an_is_test_proves_to_be_a_type_parameter_is_converted_to_it() {
+    let out = run(r#"
+import { print } from "std/io"
+type R = { "x": Int32, "k": String }
+type W = { "x": Int32, "k": String | Null }
+val early = <T>(v: AnyVal, d: T): T | Int32 =>
+  if v is T then return v
+  return 0
+val value = <T>(v: AnyVal, d: T): T | Null => if v is T then v else null
+val annotated = <T>(v: AnyVal, d: T): T | Int32 =>
+  if v is T then
+    val got: T = v
+    return got
+  return 0
+val w: W = { "x": 1, "k": "a" }
+val l: W[] = [w]
+val r: R = { "x": 0, "k": "d" }
+val rs: R[] = [r]
+val a: R | Int32 = early(w, r)
+val b: R | Null = value(w, r)
+val c: R | Int32 = annotated(w, r)
+val e: R[] | Int32 = early(l, rs)
+w["k"] = null
+print("${a} ${b} ${c} ${e}")
+"#);
+    assert_eq!(out, [r#"{"x": 1, "k": "a"} {"x": 1, "k": "a"} {"x": 1, "k": "a"} [{"x": 1, "k": "a"}]"#]);
+}
+
+// #1209: an `AnyVal`, or a list or map of them, met with a type parameter is checked.
+#[test]
+fn test_an_anyval_taken_as_a_type_parameter_is_checked() {
+    let program = |body: &str, value: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type R = {{ "x": Int32, "k": String }}
+val dflt: R = {{ "x": 0, "k": "d" }}
+val value: AnyVal = {value}
+{body}
+print(f(value, dflt))
+"#
+        )
+    };
+    let bodies = [
+        "val f = <T>(v: AnyVal, d: T): T => v",
+        "val f = <T>(v: AnyVal, d: T): T =>\n  var u: T = d\n  u = v\n  return u",
+        "val f = <T>(v: AnyVal, d: T): T | Null => v",
+        "val g = <U>(a: U, b: U): U => b\nval f = <T>(v: AnyVal, d: T): T => g(d, v)",
+        "val f = <T>(v: AnyVal, d: T): T =>\n  val a: T[] = []\n  a.push(v)\n  return a[0]",
+        "val f = <T>(v: AnyVal, d: T): T =>\n  val m: { String: T } = {}\n  m[\"z\"] = v\n  val r = m[\"z\"]\n  return if r is Null then d else r",
+        "val f = <T>(v: AnyVal, d: T): T =>\n  val g = (): T => v\n  return g()",
+    ];
+    for body in bodies {
+        assert_eq!(run(&program(body, r#"{ "x": 1, "k": "a" }"#)), [r#"{"x": 1, "k": "a"}"#], "{body}");
+        let err = run_expecting_fault(&program(body, r#"{ "zz": 1 }"#));
+        assert!(err.contains("an AnyVal value used as"), "{body}: {err}");
+    }
+    let containers = [
+        ("val f = <T>(v: AnyVal, d: T): T[] =>\n  val l: AnyVal[] = [v]\n  return l", r#"[{"x": 1, "k": "a"}]"#),
+        ("val f = <T>(v: AnyVal, d: T): { String: T } =>\n  val m: { String: AnyVal } = { \"q\": v }\n  return m", r#"{"q": {"x": 1, "k": "a"}}"#),
+        ("val take = <U>(a: U[], b: U): U[] => a\nval f = <T>(v: AnyVal, d: T): T[] =>\n  val l: AnyVal[] = [v]\n  return take(l, d)", r#"[{"x": 1, "k": "a"}]"#),
+    ];
+    for (body, expected) in containers {
+        assert_eq!(run(&program(body, r#"{ "x": 1, "k": "a" }"#)), [expected], "{body}");
+        let err = run_expecting_fault(&program(body, r#"{ "zz": 1 }"#));
+        assert!(err.contains("an AnyVal value used as"), "{body}: {err}");
+    }
+}
+
+#[test]
+fn test_an_anyval_taken_as_a_type_parameter_is_checked_all_the_way_down() {
+    // (the type `T` is bound to, its default, a value that fits, one that does not)
+    let cases = [
+        ("{ String: Int32 }", r#"{ "z": 0 }"#, r#"{ "a": 1 }"#, r#"{ "a": "k" }"#),
+        ("{ String: Float32 }", r#"{ "z": 0 }"#, r#"{ "a": 1 }"#, r#"{ "a": null }"#),
+        ("{ String: UInt8 }", r#"{ "z": 0 }"#, r#"{ "a": 1 }"#, r#"{ "a": true }"#),
+        ("{ String: Boolean }", r#"{ "z": false }"#, r#"{ "a": true }"#, r#"{ "a": 1 }"#),
+        ("{ String: { String: Int32 } }", r#"{ "z": { "y": 0 } }"#, r#"{ "a": { "b": 1 } }"#, r#"{ "a": { "b": "k" } }"#),
+        ("{ String: Int32[] }", r#"{ "z": [0] }"#, r#"{ "a": [1] }"#, r#"{ "a": ["k"] }"#),
+        ("[Int32, String]", r#"[0, "d"]"#, r#"[1, "a"]"#, "[1, 2]"),
+        ("Int32[] | { String: Int32 }", r#"{ "z": 0 }"#, r#"{ "a": 1 }"#, r#"{ "a": "k" }"#),
+        ("{ String: Int32 } | Null", r#"{ "z": 0 }"#, r#"{ "a": 1 }"#, r#"{ "a": "k" }"#),
+    ];
+    for (ty, default, good, bad) in cases {
+        for name in [ty, "A"] {
+            let program = |value: &str| {
+                format!(
+                    r#"
+import {{ print }} from "std/io"
+type A = {ty}
+val dflt: {name} = {default}
+val value: AnyVal = {value}
+val direct = <T>(v: AnyVal, d: T): T => v
+val inMap = <T>(v: {{ String: AnyVal }}, d: T): {{ String: T }} =>
+  val u: {{ String: T }} = v
+  return u
+print("${{direct(value, dflt)}}")
+val held: {{ String: AnyVal }} = {{ "h": value }}
+print("${{inMap(held, dflt)}}")
+"#
+                )
+            };
+            assert_eq!(run(&program(good)).len(), 2, "{name}: {ty}");
+            let err = run_expecting_fault(&program(bad));
+            assert!(err.contains("an AnyVal value used as"), "{name}: {ty}: {err}");
+        }
+    }
+}
+
+// An integer-keyed map checks its keys.
+#[test]
+fn test_an_anyval_taken_as_an_int_keyed_type_parameter_is_checked() {
+    let err = run_expecting_fault(
+        r#"
+import { print } from "std/io"
+val dflt: { Int32: String } = {}
+val value: AnyVal = { "a": "b" }
+val f = <T>(v: AnyVal, d: T): T => v
+print("${f(value, dflt)}")
+"#,
+    );
+    assert!(err.contains("an AnyVal value used as"), "{err}");
+}
+
+// A type parameter bound to a literal type keeps it where the body tests or converts a value,
+// although the specialisation holds its values as `String` / `Int32`.
+#[test]
+fn test_a_type_parameter_bound_to_a_literal_type_tests_and_converts_to_it() {
+    let lib = r#"
+export val inner = <T>(v: AnyVal, d: T): String => if v is T then "y" else "n"
+export val outer = <T>(v: AnyVal, d: T): String => inner(v, d)
+export val keep = <T>(v: AnyVal, d: T): T =>
+  val u: T = v
+  return u
+"#;
+    let src = r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+import { inner, outer, keep } from "./{LIB}"
+type S = "on" | "off"
+type R = { "s": S, "n": 0 | 1 }
+val mid = <T>(v: AnyVal, d: T): String => outer(v, d)
+val arr = <T>(v: AnyVal, d: T[]): String => if v is T[] then "y" else "n"
+val dict = <T>(v: AnyVal, d: T): String => if v is { String: T } then "y" else "n"
+val arm = <T>(v: AnyVal, d: T): String => match v
+  is T => "y"
+  else => "n"
+val lam = <T>(vs: AnyVal[], d: T): String[] => vs.map(v => if v is T then "y" else "n")
+val run = (bad: AnyVal, good: AnyVal, s: S, i: 0 | 1, r: R): Null =>
+  print("${mid(bad, s)} ${mid(good, s)} ${mid(5, i)} ${mid(1, i)}")
+  print("${arr([bad], [s])} ${arr([good], [s])} ${dict({ "k": bad }, s)} ${dict({ "k": good }, s)}")
+  print("${arm(bad, s)} ${arm(good, s)} ${lam([bad, good], s)}")
+  print("${inner({ "s": "x", "n": 0 }, r)} ${inner({ "s": "on", "n": 7 }, r)} ${inner({ "s": "off", "n": 1 }, r)}")
+  print("${inner(bad, "plain")} ${keep(good, s)} ${keep(1, i)}")
+val on: S = "on"
+val zero: 0 | 1 = 0
+val rec: R = { "s": "on", "n": 0 }
+run("x", "off", on, zero, rec)
+"#;
+    let want = ["n y n y", "n y n y", r#"n y ["n", "y"]"#, "n n y", "y off 1"];
+    if let Some(out) = run_asan_case_lib(src, Some(lib), false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case_lib(src, Some(lib), true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_an_anyval_taken_as_a_literal_type_parameter_is_checked() {
+    let program = |body: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type S = "on" | "off"
+val direct = <T>(v: AnyVal, d: T): T => v
+val element = <T>(x: T, v: AnyVal): T[] =>
+  val xs: T[] = [x]
+  xs.push(v)
+  return xs
+val write = <T>(x: T, v: AnyVal): T[] =>
+  val xs: T[] = [x]
+  xs[0] = v
+  return xs
+val run = (raw: AnyVal, s: S, i: 0 | 1): Null =>
+  {body}
+val on: S = "on"
+val zero: 0 | 1 = 0
+run("x", on, zero)
+"#
+        )
+    };
+    for body in [
+        "print(direct(raw, s))",
+        "print(direct(5, i))",
+        "print(element(s, raw))",
+        "print(write(s, raw))",
+        "val f: (AnyVal, S) => S = direct\n  print(f(raw, s))",
+        "val f: (AnyVal, S) => S = if true then direct else direct\n  print(f(raw, s))",
+        "val fs: ((AnyVal, S) => S)[] = [direct]\n  print(fs[0](raw, s))",
+        "val h = (f: (AnyVal, S) => S): S => f(raw, s)\n  print(h(direct))",
+    ] {
+        let err = run_expecting_fault(&program(body));
+        assert!(err.contains("an AnyVal value used as"), "{body}: {err}");
+    }
 }

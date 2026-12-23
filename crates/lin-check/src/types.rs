@@ -540,6 +540,24 @@ impl Type {
         matches!(self, Type::TypeVar(u32::MAX))
     }
 
+    /// An `AnyVal` whose conversion to an integer type also takes a float holding a whole number.
+    pub fn any_val_or_whole_number() -> Type {
+        Type::Union(vec![Type::TypeVar(u32::MAX), Type::Float64])
+    }
+
+    pub fn is_any_val_or_whole_number(&self) -> bool {
+        matches!(self, Type::Union(ms) if ms.len() == 2 && ms[0].is_any_val() && ms[1] == Type::Float64)
+    }
+
+    /// An `AnyVal` handed to a library function that reads a value of any kind, so it is not checked.
+    pub fn unchecked_any_val() -> Type {
+        Type::Union(vec![Type::TypeVar(u32::MAX), Type::Never])
+    }
+
+    pub fn is_unchecked_any_val(&self) -> bool {
+        matches!(self, Type::Union(ms) if ms.len() == 2 && ms[0].is_any_val() && ms[1] == Type::Never)
+    }
+
     /// True for `Str` and for any string-literal singleton (`StrLit`). Used wherever
     /// a runtime-string representation is what matters (equality, comparison, boxing,
     /// RC), since a `StrLit` is a `Str` at runtime. See ADR-010.
@@ -915,6 +933,15 @@ impl Type {
             (Type::FixedArray(a), Type::FixedArray(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.layout_eq(y)),
             _ => self == other,
         }
+    }
+
+    /// Whether a value of type `have` goes into a record field of this type as it is: the same type,
+    /// a member of this union (a recursive record by its name), or a record the union holds by pointer.
+    pub fn stores_as_is(&self, have: &Type) -> bool {
+        let Type::Union(members) = self else { return self == have };
+        let recursive = matches!(have, Type::Object { name: Some(name), sealed: true, .. }
+            if members.iter().any(|m| matches!(m, Type::Named(n) if n == name)));
+        recursive || self == have || members.contains(have) || self.union_keeps_record_packed(have)
     }
 
     /// KEEP-PACKED-INTO-UNION gate: `true` iff a SEALED record of type `from` stored into a slot of this
@@ -1401,7 +1428,6 @@ impl Type {
             && ms.iter().any(|m| matches!(m, Type::Named(n) if n == name))
     }
 
-    /// True when `ty` is a Stage-1-eligible unboxed sum type.
     /// [`Type::sum_type_eligible`], for the union or its nullable form.
     pub fn sum_type_or_null(ty: &Type) -> bool {
         let Type::Union(ms) = ty else { return false };
@@ -1412,6 +1438,7 @@ impl Type {
         Type::sum_type_eligible(ty)
     }
 
+    /// True when `ty` is a Stage-1-eligible unboxed sum type.
     pub fn sum_type_eligible(ty: &Type) -> bool {
         Type::sum_type_discriminant(ty).is_some()
     }
