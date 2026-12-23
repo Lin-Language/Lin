@@ -3091,3 +3091,5 @@ mod sum_child_lists;
 mod spread_sum_append;
 #[path = "integration_topics/sum_pattern_reads.rs"]
 mod sum_pattern_reads;
+#[path = "integration_topics/nullable_record_dynamic_read.rs"]
+mod nullable_record_dynamic_read;

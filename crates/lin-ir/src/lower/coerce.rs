@@ -1224,7 +1224,13 @@ pub(crate) fn coerce_to_slot_type(t: Temp, value_ty: &Type, slot_ty: &Type, buil
     let null_into_nullable_ptr = matches!(value_ty, Type::Null)
         && (is_nullable_sum(slot_ty) || is_nullable_sealed_record(slot_ty))
         && !builder.is_const_def(t);
+    // The pointer is unchanged, but a temp left typed as the bare record is boxed as one by codegen
+    // while lowering, going by the slot's type, takes it for a value that is already boxed or null.
+    let record_into_nullable_ptr = !is_union_ty(value_ty)
+        && (is_nullable_sealed_record(slot_ty) || crate::repr::is_named_nullable_union(slot_ty))
+        && builder.temp_types.get(&t).is_some_and(|held| is_sealed_scalar_repr(held));
     if null_into_nullable_ptr
+        || record_into_nullable_ptr
         || type_repr_differs(value_ty, slot_ty)
         || scalar_numeric_repr_differs(value_ty, slot_ty)
         || int_width_repr_differs(value_ty, slot_ty)
