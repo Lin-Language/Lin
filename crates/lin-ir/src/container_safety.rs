@@ -633,7 +633,8 @@ impl<'a> Pass<'a> {
             let inner = strip_coerce(leaf);
             let is_param = |slot: usize| params.iter().any(|p| p.slot == slot);
             let shared = match inner {
-                TypedExpr::LocalGet { slot, .. } => is_param(*slot) == choice && (choice || outer.contains(slot)),
+                TypedExpr::LocalGet { slot, .. } if choice => is_param(*slot) || outer.contains(slot),
+                TypedExpr::LocalGet { slot, .. } => !is_param(*slot) && outer.contains(slot),
                 TypedExpr::FieldGet { .. } | TypedExpr::Index { .. } => root_slot(inner).is_some_and(|r| outer.contains(&r) || is_param(r)),
                 TypedExpr::Call { func, .. } => matches!(self.resolve(key, func), Res::Def { .. }) && !self.is_fresh_result(key, inner, 0),
                 _ => false,

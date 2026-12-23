@@ -11547,9 +11547,27 @@ fn test_a_record_with_extra_fields_is_shared_with_a_union() {
 }
 
 #[test]
+fn test_a_record_field_holds_the_record_itself_whatever_the_union() {
+    let out = run(r#"
+import { print } from "std/io"
+type P = { "k": String }
+type U = P | { String: Int32 }
+type Box = { "g": U }
+val v: P = { "k": "a" }
+val bx: Box = { "g": v }
+val u = bx["g"]
+if u is P then u["k"] = "b"
+print(v)
+print(bx)
+"#);
+    assert_eq!(out, [r#"{"k": "b"}"#, r#"{"g": {"k": "b"}}"#]);
+}
+
+#[test]
 fn test_every_write_through_a_copy_made_for_a_union_is_refused() {
     for union in ["P | { String: String }"] {
-        for (form, body) in WRITES_THROUGH_A_UNION {
+        // A record field holds the record itself, so a write through it is not lost.
+        for (form, body) in WRITES_THROUGH_A_UNION.into_iter().filter(|(form, _)| *form != "record field") {
             let err = run_expect_err(&writing_through_a_union(r#"{ "k": String }"#, r#"{ "k": "a" }"#, union, body));
             assert!(err.contains("cop"), "{union}, {form}: {err}");
             assert!(err.contains("would not reach") || err.contains("may not reach"), "{union}, {form}: {err}");
@@ -11826,4 +11844,131 @@ print(last)
         vec![r#"{"s": "c2", "l": [2, 2], "in": {"x": 3}, "m": {"k": 3}, "sh": {"kind": "ci", "r": 2}} {"kind": "ci", "r": 2} c2 {"x": 3} {"kind": "ci", "r": 2}"#]
     );
     assert_no_per_call_leak(prog, "anyval_receiver_write");
+}
+
+// Every place a record can flow into a union, as statements leaving the union value in `u`. `U`, `Box`
+// and the helpers ending `_U` are declared per union; `v` is the record and `w` another of its type.
+const PLACES_SHARING_OR_COPYING: [(&str, &str); 33] = [
+    ("annotated val", "val u: U = v"),
+    ("var", "var g: U = w\n  g = v\n  val u = g"),
+    ("captured var", "var g: U = w\n  val put = (): Null => g = v\n  put()\n  val u = g"),
+    ("module value returned", "val u = get_U()"),
+    ("argument", "val id = (x: U): U => x\n  val u = id(v)"),
+    ("returned parameter", "val ret = (p: V): U => p\n  val u = ret(v)"),
+    ("returned branch", "val ret = (p: V, c: Boolean): U => if c then p else w\n  val u = ret(v, length([1]) == 1)"),
+    ("if value", "val u: U = if length([1]) == 1 then v else w"),
+    ("match value", "val u: U = match length([1])\n    is 1 => v\n    else => w"),
+    ("or else", "val o: V | Null = if length([1]) == 1 then v else null\n  val u: U = o ?? w"),
+    ("list literal", "val xs: U[] = [v]\n  val u = xs[0]"),
+    ("list store", "val xs: U[] = [w]\n  xs[0] = v\n  val u = xs[0]"),
+    ("push", "val xs: U[] = []\n  push(xs, v)\n  val u = xs[0]"),
+    ("set", "val xs: U[] = [w]\n  set(xs, 0, v)\n  val u = xs[0]"),
+    ("list spread", "val a: U[] = [v]\n  val xs: U[] = [...a]\n  val u = xs[0]"),
+    ("tuple store", "val t: [U, Int32] = [w, 1]\n  t[0] = v\n  val u = t[0]"),
+    ("map literal", "val m: { String: U } = { \"q\": v }\n  val u = m[\"q\"]"),
+    ("computed key", "val m: { String: U } = { \"${1}\": v }\n  val u = m[\"1\"]"),
+    ("map store", "val m: { String: U } = {}\n  m[\"q\"] = v\n  val u = m[\"q\"]"),
+    ("integer map store", "val m: { Int32: U } = {}\n  m[1] = v\n  val u = m[1]"),
+    ("map spread", "val a: { String: U } = { \"q\": v }\n  val m: { String: U } = { ...a }\n  val u = m[\"q\"]"),
+    ("record field", "val bx: Box = { \"g\": v }\n  val u = bx[\"g\"]"),
+    ("field store", "val bx: Box = { \"g\": w }\n  bx[\"g\"] = v\n  val u = bx[\"g\"]"),
+    ("nested field", "val bx: { \"h\": Box } = { \"h\": { \"g\": v } }\n  val u = bx[\"h\"][\"g\"]"),
+    ("field in list", "val xs: Box[] = [{ \"g\": v }]\n  val u = xs[0][\"g\"]"),
+    ("record spread", "val a: Box = { \"g\": v }\n  val bx: Box = { ...a }\n  val u = bx[\"g\"]"),
+    ("narrower spread", "val a = { \"g\": v }\n  val bx: Box = { ...a }\n  val u = bx[\"g\"]"),
+    ("record parameter", "val get = (b: Box): U => b[\"g\"]\n  val u = get({ \"g\": v })"),
+    ("record returned", "val mk = (p: V): Box => { \"g\": p }\n  val u = mk(v)[\"g\"]"),
+    ("tuple literal", "val t: [U, Int32] = [v, 1]\n  val u = t[0]"),
+    ("list of records spread", "val a = [v]\n  val xs: U[] = [...a]\n  val u = xs[0]"),
+    ("lambda result", "val xs = map([v], p => { \"g\": p })\n  val u = xs[0][\"g\"]"),
+    ("generic result", "val u: U = keep_U(v)"),
+];
+
+// The places where a union that has to copy the record does not: a field, or a value already of a type
+// that holds it, keeps the record itself.
+const PLACES_HOLDING_THE_RECORD: [&str; 11] = [
+    "record field",
+    "field store",
+    "nested field",
+    "field in list",
+    "record spread",
+    "narrower spread",
+    "record parameter",
+    "record returned",
+    "tuple literal",
+    "lambda result",
+    "list of records spread",
+];
+
+// `(union, shares)`: whether the union holds the record itself wherever it is put.
+const UNIONS_OF_A_RECORD: [(&str, bool); 10] = [
+    ("P | Int32", true),
+    ("P | String | Null", true),
+    ("P | Int32[]", true),
+    ("P | Boolean", true),
+    ("P | Error", true),
+    ("P | { Int32: Int32 }", true),
+    ("P | { \"k\": Int32 }", true),
+    ("P | { \"k\": String, \"j\": Int32 }", true),
+    ("P | ((Int32) => Int32)", true),
+    ("P | { String: String }", false),
+];
+
+fn matrix_of_places(cases: &[(usize, &str, &str)], last: impl Fn(usize) -> String) -> String {
+    let mut source = String::from(
+        "import { print } from \"std/io\"\nimport { push, set, length } from \"std/array\"\nimport { map } from \"std/iter\"\n\
+         type P = { \"k\": String }\ntype V = { \"k\": String }\n",
+    );
+    for (i, (union, _)) in UNIONS_OF_A_RECORD.iter().enumerate() {
+        source += &format!(
+            "type U{i} = {union}\ntype Box{i} = {{ \"g\": U{i} }}\nval held{i}: V = {{ \"k\": \"a\" }}\n\
+             val get_U{i} = (): U{i} => held{i}\nval keep_U{i} = <T>(t: T): T | U{i} => t\n",
+        );
+    }
+    for (n, (union, place, body)) in cases.iter().enumerate() {
+        let body = body
+            .replace("_U", &format!("_U{union}"))
+            .replace("U[]", "%[]")
+            .replace("[U,", "[%,")
+            .replace(": U", ": %")
+            .replace('%', &format!("U{union}"))
+            .replace("Box", &format!("Box{union}"))
+            .replace("val u", &format!("val u{n}"));
+        // The module value the getter hands back stands in for `v` there.
+        let v = if *place == "module value returned" { format!("held{union}") } else { "{ \"k\": \"a\" }".to_string() };
+        source += &format!("val case{n} = (): Null =>\n  val v: V = {v}\n  val w: V = {{ \"k\": \"a\" }}\n  {body}\n{}", last(n));
+        source += &format!("case{n}()\n");
+    }
+    source
+}
+
+#[test]
+fn test_a_union_shares_or_refuses_a_record_in_every_place_it_flows() {
+    let mut shared = Vec::new();
+    let mut copied = Vec::new();
+    for (union, (_, shares)) in UNIONS_OF_A_RECORD.iter().enumerate() {
+        for (place, body) in PLACES_SHARING_OR_COPYING {
+            if *shares || PLACES_HOLDING_THE_RECORD.contains(&place) {
+                shared.push((union, place, body));
+            } else if place != "generic result" {
+                copied.push((union, place, body));
+            }
+        }
+    }
+
+    let program = matrix_of_places(&shared, |n| {
+        format!("  v[\"k\"] = \"zz\"\n  val seen = if u{n} is P then u{n}[\"k\"] else \"not P\"\n  print(\"{n} ${{seen}}\")\n")
+    });
+    let out = run(&program);
+    assert_eq!(out.len(), shared.len());
+    for (n, (union, place, _)) in shared.iter().enumerate() {
+        assert_eq!(out[n], format!("{n} zz"), "{}, {place}", UNIONS_OF_A_RECORD[*union].0);
+    }
+
+    let program = matrix_of_places(&copied, |n| format!("  if u{n} is P then u{n}[\"k\"] = \"ww\"\n  return null\n"));
+    let coloured = run_expect_err(&program);
+    let err: String = coloured.split('\u{1b}').enumerate().map(|(i, s)| if i == 0 { s } else { s.split_once('m').map_or("", |p| p.1) }).collect();
+    for (n, (union, place, _)) in copied.iter().enumerate() {
+        assert!(err.contains(&format!("u{n}[\"k\"] = \"ww\"")), "{}, {place} is not refused", UNIONS_OF_A_RECORD[*union].0);
+    }
 }

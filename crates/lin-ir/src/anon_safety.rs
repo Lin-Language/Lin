@@ -181,14 +181,21 @@ fn element_type(container: &Type) -> Option<Type> {
 
 /// Whether the record `value`, which someone else still holds, is copied as it enters a union.
 pub fn copied_into_choice(value: &TypedExpr, from: &Type, to: &Type) -> bool {
-    let mut inner = value;
-    while let TypedExpr::Coerce { expr, .. } = inner {
-        inner = expr;
-    }
-    matches!(inner, TypedExpr::LocalGet { .. } | TypedExpr::Index { .. } | TypedExpr::FieldGet { .. })
+    held_elsewhere(value)
         && is_choice(to)
         && matches!(unfolded(from), Type::Object { .. })
         && conversion_copies(from, to)
+}
+
+/// Whether the value of `e` can be one that something else also holds.
+fn held_elsewhere(e: &TypedExpr) -> bool {
+    match e {
+        TypedExpr::LocalGet { .. } | TypedExpr::Index { .. } | TypedExpr::FieldGet { .. } => true,
+        TypedExpr::Coerce { expr, .. } | TypedExpr::Block { expr, .. } => held_elsewhere(expr),
+        TypedExpr::If { then_br, else_br, .. } => held_elsewhere(then_br) || held_elsewhere(else_br),
+        TypedExpr::Match { arms, .. } => arms.iter().any(|a| held_elsewhere(&a.body)),
+        _ => false,
+    }
 }
 
 /// A union with two or more members besides `Null` names no one record type, so annotating it does not
@@ -943,7 +950,11 @@ impl Walker<'_> {
                 let kk = self.eval(key);
                 self.escape(&kk);
                 let kv = self.eval(value);
-                let kv = self.enters(value, element_type(&object.ty()).as_ref(), kv);
+                let slot = match (unfolded(&object.ty()), key.as_ref()) {
+                    (Type::FixedArray(positions), TypedExpr::IntLit(i, ..)) => usize::try_from(*i).ok().and_then(|i| positions.get(i).cloned()),
+                    _ => element_type(&object.ty()),
+                };
+                let kv = self.enters(value, slot.as_ref(), kv);
                 self.escape(&kv);
                 if let Kind::Copied(..) = kv {
                     self.holds(object, &kv);
@@ -1288,14 +1299,14 @@ impl Walker<'_> {
                         cell.push((k, kind));
                     }
                 };
-                let slot = |name: &str| match unfolded(&e.ty()) {
+                // A record's own field holds the record it is given; only a map may store a copy.
+                let slot = match unfolded(&e.ty()) {
                     Type::Map { value, .. } => Some(*value),
-                    Type::Object { fields, .. } => fields.get(name).cloned(),
                     _ => None,
                 };
                 for (k, v) in fields {
                     let kind = self.eval(v);
-                    let kind = self.enters(v, slot(k).as_ref(), kind);
+                    let kind = self.enters(v, slot.as_ref(), kind);
                     entry(&mut cell, k.clone(), kind);
                 }
                 for sp in spreads {
@@ -1324,10 +1335,21 @@ impl Walker<'_> {
                         Kind::Elems(_) | Kind::Plain | Kind::AtT(_) | Kind::Copied(..) => {}
                     }
                 }
+                let mut computed = None;
                 for (k, v) in computed_fields {
-                    self.eval_all([k, v]);
+                    self.eval_all([k]);
+                    let kind = self.eval(v);
+                    let kind = self.enters(v, slot.as_ref(), kind);
+                    self.escape(&kind);
+                    if let Kind::Copied(..) = kind {
+                        computed = Some(Kind::Elems(Box::new(kind)));
+                    }
                 }
-                if cell.is_empty() { Kind::Plain } else { Kind::Cell(cell) }
+                match computed {
+                    Some(k) if cell.is_empty() => k,
+                    _ if cell.is_empty() => Kind::Plain,
+                    _ => Kind::Cell(cell),
+                }
             }
             TypedExpr::MakeArray { elements, spreads, .. } => {
                 let mut elem = Kind::Plain;
@@ -1345,6 +1367,11 @@ impl Walker<'_> {
                 for (_, sp) in spreads {
                     let k = self.eval(sp);
                     self.escape(&k);
+                    if let Kind::Elems(spread) = strip_t(k) {
+                        if let c @ Kind::Copied(..) = *spread {
+                            elem = self.merge(elem, c);
+                        }
+                    }
                 }
                 if matches!(elem, Kind::Plain) { Kind::Plain } else { Kind::Elems(Box::new(elem)) }
             }
