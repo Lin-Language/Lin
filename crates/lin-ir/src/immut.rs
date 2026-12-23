@@ -1795,7 +1795,7 @@ fn intrinsic_flow(st: &mut State, intrinsic: &Intrinsic, a: &[TRef], d: &TRef, s
                 load(st, c, d);
             }
         }
-        Concat => {
+        Concat | ListCopy | ListReversed => {
             for x in a {
                 st.mv(x, d, false);
             }

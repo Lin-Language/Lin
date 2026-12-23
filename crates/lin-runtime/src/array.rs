@@ -1988,6 +1988,94 @@ pub unsafe extern "C-unwind" fn lin_array_get_tagged(arr: *const LinArray, idx: 
     tv
 }
 
+/// A fresh list holding `arr[start..end]` (bounds clamped to the list) in the representation of `arr`,
+/// converted to a flat buffer of `want_tag` elements when the source is stored differently (0xFF keeps
+/// it as it is). Elements are retained, so the result and the source are independent.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_list_copy(arr: *const LinArray, start: i64, end: i64, want_tag: u8) -> *mut LinArray {
+    if arr.is_null() {
+        return if want_tag == 0xFF { lin_array_alloc(4) } else { alloc_flat(want_tag, 0) };
+    }
+    let len = (*arr).len as i64;
+    let start = start.max(0).min(len);
+    let end = end.max(start).min(len);
+    let count = (end - start) as u64;
+    let tag = (*arr).elem_tag;
+    let out = match tag {
+        0xFF => {
+            let out = lin_array_alloc(count);
+            append_tagged_slots(out, (*arr).data.add(start as usize), count as usize);
+            (*out).elem_drop = (*arr).elem_drop;
+            crate::shape::copy_list_shape(out, arr);
+            out
+        }
+        SEALED_PTR_ARRAY_TAG => sealed_ptr_array_copy_range(arr, start as u64, end as u64),
+        SEALED_ARRAY_TAG => sealed_packed_array_copy_range(arr, start as u64, end as u64),
+        _ => {
+            let out = alloc_flat(tag, count);
+            let size = flat_elem_size_align(tag).0;
+            std::ptr::copy_nonoverlapping(
+                ((*arr).data as *const u8).add(start as usize * size),
+                (*out).data as *mut u8,
+                count as usize * size,
+            );
+            (*out).len = count;
+            out
+        }
+    };
+    if want_tag == 0xFF || (*out).elem_tag == want_tag {
+        return out;
+    }
+    let flat = lin_array_as_flat(out, want_tag);
+    lin_array_release(out);
+    flat
+}
+
+/// An empty flat list of `tag` elements with room for `cap` of them.
+unsafe fn alloc_flat(tag: u8, cap: u64) -> *mut LinArray {
+    let cap = cap.max(4);
+    let (size, align) = flat_elem_size_align(tag);
+    let out = alloc(array_layout()) as *mut LinArray;
+    (*out).refcount = 1;
+    (*out).elem_tag = tag;
+    (*out)._pad3 = [0; 3];
+    (*out).len = 0;
+    (*out).cap = cap;
+    (*out).data = alloc(Layout::from_size_align_unchecked(size * cap as usize, align)) as *mut LinArrayElem;
+    out
+}
+
+/// Append `count` tagged slots to a fresh tagged list with room for them, retaining each payload.
+unsafe fn append_tagged_slots(out: *mut LinArray, src: *const LinArrayElem, count: usize) {
+    let len = (*out).len as usize;
+    debug_assert!(len + count <= (*out).cap as usize);
+    for i in 0..count {
+        crate::tagged::retain_tagged_payload_pub(&*(src.add(i) as *const crate::tagged::TaggedVal));
+    }
+    std::ptr::copy_nonoverlapping(src, (*out).data.add(len), count);
+    (*out).len = (len + count) as u64;
+}
+
+/// A fresh list holding the elements of `arr` last to first, as [`lin_list_copy`] copies them.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_list_reversed(arr: *const LinArray, want_tag: u8) -> *mut LinArray {
+    let out = lin_list_copy(arr, 0, i64::MAX, want_tag);
+    let len = (*out).len as usize;
+    let data = (*out).data as *mut u8;
+    // The copy is not shared yet, so its slots are moved about without touching any count.
+    match (*out).elem_tag {
+        0xFF => std::slice::from_raw_parts_mut(data as *mut [u64; 2], len).reverse(),
+        SEALED_PTR_ARRAY_TAG => std::slice::from_raw_parts_mut(data as *mut *mut u8, len).reverse(),
+        tag => match flat_elem_size_align(tag).0 {
+            8 => std::slice::from_raw_parts_mut(data as *mut u64, len).reverse(),
+            4 => std::slice::from_raw_parts_mut(data as *mut u32, len).reverse(),
+            2 => std::slice::from_raw_parts_mut(data as *mut u16, len).reverse(),
+            _ => std::slice::from_raw_parts_mut(data, len).reverse(),
+        },
+    }
+    out
+}
+
 /// Build a tagged LinArray containing elements from arr[start..end] (for rest patterns).
 /// Handles both flat and tagged source arrays.
 #[no_mangle]
@@ -2253,7 +2341,7 @@ pub unsafe extern "C-unwind" fn lin_array_concat_dyn(a: *const u8, b: *const u8)
         let et = (*src).elem_tag;
         if et == 0xFF {
             // Borrowed tagged source — retain each element so `out` owns its own references.
-            lin_array_concat_into_retaining(out, src);
+            append_tagged_slots(out, (*src).data, (*src).len as usize);
             return;
         }
         if et == SEALED_ARRAY_TAG || et == SEALED_PTR_ARRAY_TAG {
@@ -2492,6 +2580,12 @@ pub unsafe extern "C" fn lin_flat_array_concat_into_i32(dst: *mut LinArray, src:
     if src.is_null() { return; }
     let src_len = (*src).len as usize;
     let src_data = (*src).data as *const i32;
+    let len = (*dst).len as usize;
+    if len + src_len <= (*dst).cap as usize {
+        std::ptr::copy_nonoverlapping(src_data, ((*dst).data as *mut i32).add(len), src_len);
+        (*dst).len = (len + src_len) as u64;
+        return;
+    }
     for i in 0..src_len {
         lin_flat_array_push_i32(dst, *src_data.add(i));
     }
@@ -2503,6 +2597,12 @@ pub unsafe extern "C" fn lin_flat_array_concat_into_i64(dst: *mut LinArray, src:
     if src.is_null() { return; }
     let src_len = (*src).len as usize;
     let src_data = (*src).data as *const i64;
+    let len = (*dst).len as usize;
+    if len + src_len <= (*dst).cap as usize {
+        std::ptr::copy_nonoverlapping(src_data, ((*dst).data as *mut i64).add(len), src_len);
+        (*dst).len = (len + src_len) as u64;
+        return;
+    }
     for i in 0..src_len {
         lin_flat_array_push_i64(dst, *src_data.add(i));
     }
@@ -2514,6 +2614,12 @@ pub unsafe extern "C" fn lin_flat_array_concat_into_f32(dst: *mut LinArray, src:
     if src.is_null() { return; }
     let src_len = (*src).len as usize;
     let src_data = (*src).data as *const f32;
+    let len = (*dst).len as usize;
+    if len + src_len <= (*dst).cap as usize {
+        std::ptr::copy_nonoverlapping(src_data, ((*dst).data as *mut f32).add(len), src_len);
+        (*dst).len = (len + src_len) as u64;
+        return;
+    }
     for i in 0..src_len {
         lin_flat_array_push_f32(dst, *src_data.add(i));
     }
@@ -2525,6 +2631,12 @@ pub unsafe extern "C" fn lin_flat_array_concat_into_f64(dst: *mut LinArray, src:
     if src.is_null() { return; }
     let src_len = (*src).len as usize;
     let src_data = (*src).data as *const f64;
+    let len = (*dst).len as usize;
+    if len + src_len <= (*dst).cap as usize {
+        std::ptr::copy_nonoverlapping(src_data, ((*dst).data as *mut f64).add(len), src_len);
+        (*dst).len = (len + src_len) as u64;
+        return;
+    }
     for i in 0..src_len {
         lin_flat_array_push_f64(dst, *src_data.add(i));
     }
@@ -3203,6 +3315,12 @@ macro_rules! flat_small_int {
             if src.is_null() { return; }
             let src_len = (*src).len as usize;
             let src_data = (*src).data as *const $t;
+            let len = (*dst).len as usize;
+            if len + src_len <= (*dst).cap as usize {
+                std::ptr::copy_nonoverlapping(src_data, ((*dst).data as *mut $t).add(len), src_len);
+                (*dst).len = (len + src_len) as u64;
+                return;
+            }
             for i in 0..src_len {
                 $push(dst, *src_data.add(i));
             }

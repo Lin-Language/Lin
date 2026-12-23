@@ -950,6 +950,7 @@ impl<'p, 'a> Analysis<'p, 'a> {
                     elem
                 }
             }
+            "lin_list_copy" | "lin_list_reversed" => elem.container(),
             "lin_filter" => {
                 if let Some(cb) = args.get(1) {
                     self.apply_cb(m, cb, &[elem, Lvl::None]);

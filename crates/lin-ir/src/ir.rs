@@ -64,6 +64,10 @@ pub enum Intrinsic {
     FlatArrayIsPacked(FlatElemKind),
     /// Whether a list holds packed records, rather than tagged values.
     ArrayIsRecords,
+    /// `(arr, start, end) -> T[]`: a fresh list of `arr[start..end]`, bounds clamped, sharing the elements.
+    ListCopy,
+    /// `(arr) -> T[]`: a fresh list of `arr`'s elements last to first.
+    ListReversed,
     /// `(arr, i)`: element `i` unboxed, whether or not the buffer is packed with this kind.
     FlatArrayGetChecked(FlatElemKind),
     FlatArrayGet(FlatElemKind),
