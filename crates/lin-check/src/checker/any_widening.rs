@@ -4,6 +4,7 @@
 //! decided once every body in the module has been checked.
 
 use lin_common::{Diagnostic, Span};
+use lin_parse::ast::Expr;
 
 use super::Checker;
 use crate::compat::{contains_function, is_widened, mark_widened, note_widened, rigid_params_in};
@@ -16,6 +17,21 @@ pub(crate) struct BoundArgument {
     /// The enclosing functions' own type parameters in `ty`.
     rigid: Vec<u32>,
     span: Span,
+}
+
+/// Whether `ty` is a generic function's own type, not yet instantiated. The enclosing functions' type
+/// parameters are fixed here, so a function of those is not one.
+fn is_generic_value(ty: &Type) -> bool {
+    matches!(ty, Type::Function { .. })
+        && super::helpers::mentions_quantified_tv(ty)
+        && rigid_params_in_signature(ty).is_empty()
+}
+
+fn rigid_params_in_signature(ty: &Type) -> Vec<u32> {
+    match ty {
+        Type::Function { params, ret, .. } => params.iter().chain(std::iter::once(ret.as_ref())).flat_map(rigid_params_in).collect(),
+        _ => Vec::new(),
+    }
 }
 
 const HELP: &str = "a function cannot be passed as (or inside) an `AnyVal`; keep its function type";
@@ -39,8 +55,56 @@ impl Checker {
         if self.lenient_json {
             return;
         }
+        let from = self.bound_arguments.len();
         for (param, (arg, span)) in params.iter().zip(args) {
-            self.bind(param, arg, *span, 0);
+            if !is_generic_value(arg) {
+                self.bind(param, arg, *span, 0);
+            }
+        }
+        // A generic function passed as a value is instantiated by what the other arguments fixed.
+        let fixed: std::collections::HashMap<u32, Type> =
+            self.bound_arguments[from..].iter().map(|b| (b.param, b.ty.clone())).collect();
+        for (param, (arg, span)) in params.iter().zip(args) {
+            if is_generic_value(arg) {
+                let expected = super::helpers::apply_type_subs(param, &fixed);
+                self.note_generic_value(arg, &expected, *span);
+            }
+        }
+    }
+
+    /// Every generic function `expr` can yield is used at the type `expected`.
+    pub(crate) fn note_generic_tails(&mut self, expr: &Expr, expected: &Type) {
+        match expr {
+            Expr::Ident(name, span) => {
+                if let Some(declared) = self.env.effective_type(name) {
+                    self.note_generic_value(&declared, expected, *span);
+                }
+            }
+            Expr::If { then_branch, else_branch, .. } => {
+                self.note_generic_tails(then_branch, expected);
+                self.note_generic_tails(else_branch, expected);
+            }
+            Expr::Match { arms, .. } => arms.iter().for_each(|a| self.note_generic_tails(&a.body, expected)),
+            Expr::Block(_, tail, ..) => self.note_generic_tails(tail, expected),
+            _ => {}
+        }
+    }
+
+    /// The generic function type `value` is used where `expected` is: a call that binds its parameters.
+    pub(crate) fn note_generic_value(&mut self, value: &Type, expected: &Type, span: Span) {
+        if self.lenient_json || !is_generic_value(value) {
+            return;
+        }
+        let Type::Function { params, ret, .. } = value else { return };
+        match expected {
+            Type::Union(arms) => arms.iter().for_each(|a| self.note_generic_value(value, a, span)),
+            Type::Function { params: want, ret: wanted, opaque: false, .. } => {
+                for (p, w) in params.iter().zip(want) {
+                    self.bind(p, w, span, 0);
+                }
+                self.bind(ret, wanted, span, 0);
+            }
+            _ => {}
         }
     }
 

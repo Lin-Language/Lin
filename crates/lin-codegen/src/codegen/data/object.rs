@@ -28,8 +28,8 @@ impl<'ctx> Codegen<'ctx> {
     //
     // A sealed record (gate: `Codegen::sealed_fields`) is a packed heap struct
     // `[ u32 rc | u32 size | u64 desc_ptr | fields… ]` allocated by `lin_sealed_alloc`, with fields
-    // at the natural-aligned byte offsets `Codegen::sealed_field_layout` computes (declaration
-    // order). Scalar fields are stored inline; HEAP fields (String/Array/nested-sealed, Stage 2)
+    // at the natural-aligned byte offsets `Codegen::sealed_field_layout` computes
+    // (`lin_common::layout`). Scalar fields are stored inline; HEAP fields (String/Array/nested-sealed, Stage 2)
     // are stored as an 8-byte owned (+1) pointer slot. The LLVM value is an opaque `ptr` (so it
     // flows through the existing object-as-ptr ABI). The descriptor at offset 8 lists the heap
     // fields so every drop site can release them without the static type (see lin_runtime::sealed).
@@ -123,8 +123,10 @@ impl<'ctx> Codegen<'ctx> {
                 return "@deep".to_string();
             }
             stack.push(fields.clone());
-            let rows: Vec<String> = fields
-                .iter()
+            let mut by_offset: Vec<(&String, &Type)> = fields.iter().collect();
+            by_offset.sort_by_key(|(k, _)| Codegen::sealed_field_layout(fields, k).0);
+            let rows: Vec<String> = by_offset
+                .into_iter()
                 .map(|(k, fty)| {
                     let row = Codegen::named_row_key(fields, k, fty);
                     let nested = Codegen::sealed_fields(fty).cloned().or_else(|| Type::nullable_record_fields(fty));
@@ -743,6 +745,10 @@ impl<'ctx> Codegen<'ctx> {
             return;
         }
         if !slot.is_heap() {
+            debug_assert!(
+                !stored.is_int_value() || u64::from(stored.into_int_value().get_type().get_bit_width().div_ceil(8)) == Self::sealed_slot_size(fld_ty),
+                "a value wider or narrower than the slot of `{fld_ty}` is stored into it"
+            );
             self.builder.store(slot_ptr, stored);
             return;
         }
@@ -883,11 +889,12 @@ impl<'ctx> Codegen<'ctx> {
         members.push(ctx.i32_type().const_int(Self::sealed_struct_size(fields), false).into());
         members.push(self.sealed_descriptor(fields).into());
         members.push(self.sealed_named_descriptor(fields).into());
-        for (name, fty) in fields.iter() {
+        let (offsets, total) = Self::sealed_offsets(fields);
+        let mut placed: Vec<(u64, &String, &Type)> = offsets.iter().zip(fields).map(|(&at, (name, fty))| (at, name, fty)).collect();
+        placed.sort_by_key(|p| p.0);
+        for (at, name, fty) in placed {
             let (_, val, val_ty, _) = field_vals.iter().find(|(n, ..)| n == name)?;
             let size = Self::sealed_slot_size(fty);
-            let align = size.min(8);
-            let at = (offset + align - 1) / align * align;
             pad_to(&mut members, &mut offset, at);
             let member: BasicValueEnum<'ctx> = match Self::field_slot(fty) {
                 FieldSlot::Scalar if !fty.is_pure_int_lit_union() && (fty.bit_width().is_some() || matches!(fty, Type::Bool)) => {
@@ -937,7 +944,6 @@ impl<'ctx> Codegen<'ctx> {
             members.push(member);
             offset = at + size;
         }
-        let total = Self::sealed_struct_size(fields);
         pad_to(&mut members, &mut offset, total);
         if let Some(&p) = self.static_record_globals.borrow().get(&key) {
             return Some(p.into());
@@ -1269,7 +1275,11 @@ impl<'ctx> Codegen<'ctx> {
         if let Some(to_fields) = Self::sealed_fields(to) {
             // Verbatim only when `from` is the identical sealed record (same fields, sealed:true).
             return match Self::sealed_fields(from) {
-                Some(from_fields) => !Type::same_layout(from_fields, to_fields),
+                Some(from_fields) => {
+                    let differs = !Type::same_layout(from_fields, to_fields);
+                    debug_assert!(differs || Self::placed_alike(from_fields, to_fields), "{from} and {to} share a layout");
+                    differs
+                }
                 None => true, // unsealed/boxed/AnyVal source → project
             };
         }
@@ -2457,6 +2467,10 @@ impl<'ctx> Codegen<'ctx> {
         if divergent {
             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
             let i32_ty = self.context.i32_type();
+            // A sum-typed result is the node pointer itself, not a box.
+            let boxed_result = Self::is_union_type(result_ty)
+                && !Self::is_sum_type(result_ty)
+                && Type::nullable_sum(result_ty).is_none();
             let result_llvm: inkwell::types::BasicTypeEnum<'ctx> = if Self::is_union_type(result_ty) {
                 self.context.ptr_type(AddressSpace::default()).into()
             } else {
@@ -2473,7 +2487,7 @@ impl<'ctx> Codegen<'ctx> {
             if declaring.len() == variant_count {
                 self.builder.unreachable();
             } else {
-                let absent: BasicValueEnum<'ctx> = if Self::is_union_type(result_ty) {
+                let absent: BasicValueEnum<'ctx> = if boxed_result {
                     self.null_value_for(result_ty)
                 } else {
                     result_llvm.const_zero()
@@ -2485,12 +2499,25 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.position_at_end(*bb);
                 let fty = &payload[field];
                 let is_recursive = self_name.as_deref().is_some_and(|n| Self::is_sum_recursive_child(fty, n));
+                // Only a variant whose slot matches the read's type can be the node here: the others
+                // were ruled out by the pattern or narrowing that typed the read.
+                let slot_llvm: inkwell::types::BasicTypeEnum<'ctx> = if is_recursive {
+                    self.context.ptr_type(AddressSpace::default()).into()
+                } else if fty.is_pure_int_lit_union() {
+                    i32_ty.into()
+                } else {
+                    self.llvm_type(fty)
+                };
+                if !boxed_result && slot_llvm != result_llvm {
+                    self.builder.unreachable();
+                    continue;
+                }
                 let val = if is_recursive {
                     let off = Self::sumnode_field_offset(payload, field);
                     let base = node.into_pointer_value();
                     let p = unsafe { self.builder.gep(self.context.i8_type(), base, &[self.context.i64_type().const_int(off, false)], "sumnode_child_p") };
                     let child = self.builder.load(self.context.ptr_type(AddressSpace::default()), p, "sumnode_child");
-                    if Self::is_union_type(result_ty) {
+                    if boxed_result {
                         let i64_ty = self.context.i64_type();
                         let as_int = self.builder.ptr_to_int(child.into_pointer_value(), i64_ty, "sumnode_child_i");
                         let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, as_int, i64_ty.const_zero(), "sumnode_child_null");
@@ -2505,7 +2532,7 @@ impl<'ctx> Codegen<'ctx> {
                     } else {
                         child
                     }
-                } else if Self::is_union_type(result_ty) && !Self::is_union_type(fty) {
+                } else if boxed_result && !Self::is_union_type(fty) {
                     // The IR treats a union field read as a borrowed view of a box that already
                     // exists, and clones it wherever it escapes, so a slot that holds a bare value
                     // is wrapped in a scratch box rather than a heap one nobody would free.

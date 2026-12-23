@@ -74,25 +74,10 @@ fn nkind_slot_size(nkind: u32) -> usize {
     }
 }
 
-// --------------------------------------------------------------------------
-// Helper: compute per-field byte offsets + total struct size from an ordered
-// list of (nkind) values. Fields are packed with natural alignment starting at
-// SEALED_HEADER; total size is padded to 8-byte alignment.
-// --------------------------------------------------------------------------
-
-fn compute_layout(nkinds: &[u32]) -> (Vec<usize>, usize) {
-    let mut offsets = Vec::with_capacity(nkinds.len());
-    let mut offset = SEALED_HEADER;
-    for &nkind in nkinds {
-        let sz = nkind_slot_size(nkind);
-        // Align offset to field size (natural alignment).
-        offset = (offset + sz - 1) / sz * sz;
-        offsets.push(offset);
-        offset += sz;
-    }
-    // Pad total to 8-byte multiple.
-    let total = (offset + 7) & !7;
-    (offsets, total)
+fn compute_layout(fields: &[(&str, u32)]) -> (Vec<usize>, usize) {
+    let slots: Vec<(&str, u64)> = fields.iter().map(|&(name, nkind)| (name, nkind_slot_size(nkind) as u64)).collect();
+    let (offsets, total) = lin_common::layout::place_fields(SEALED_HEADER as u64, &slots);
+    (offsets.into_iter().map(|o| o as usize).collect(), total as usize)
 }
 
 // --------------------------------------------------------------------------
@@ -119,8 +104,8 @@ unsafe fn get_or_build_descriptors(
     }
 
     // Not cached — build the blobs.
-    let nkinds: Vec<u32> = field_schema.iter().map(|(_, nk, _)| *nk).collect();
-    let (offsets, _total_size) = compute_layout(&nkinds);
+    let slots: Vec<(&str, u32)> = field_schema.iter().map(|(name, nk, _)| (*name, *nk)).collect();
+    let (offsets, _total_size) = compute_layout(&slots);
 
     // ----- Named descriptor blob -----
     // Layout: [ u32 field_count | u32 pad | NamedField * count ]
@@ -243,8 +228,8 @@ unsafe fn json_object_to_sealed(map: &serde_json::Map<String, serde_json::Value>
     let (heap_desc, named_desc) = get_or_build_descriptors(&field_schema);
 
     // Compute the layout to know per-field offsets and total struct size.
-    let nkinds: Vec<u32> = fields.iter().map(|f| f.nkind).collect();
-    let (offsets, total_size) = compute_layout(&nkinds);
+    let slots: Vec<(&str, u32)> = fields.iter().map(|f| (f.name.as_str(), f.nkind)).collect();
+    let (offsets, total_size) = compute_layout(&slots);
 
     // Allocate the sealed struct (zero-initialised, rc=1).
     let sptr = crate::sealed::lin_sealed_alloc(total_size, heap_desc, named_desc);

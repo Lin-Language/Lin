@@ -715,13 +715,6 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_from_tagged_records(src: *c
     out
 }
 
-/// Whether `arr` is a packed record array stored in the layout `named_desc`.
-#[no_mangle]
-pub unsafe extern "C" fn lin_sealed_array_has_layout(arr: *const LinArray, named_desc: *const u8) -> u8 {
-    let packed = !arr.is_null() && matches!((*arr).elem_tag, SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG);
-    (packed && crate::sealed::named_desc_same((*arr).elem_named_desc, named_desc)) as u8
-}
-
 /// Get the sealed struct pointer at index `idx` (bounds-checked, positive-only).
 /// Returns the RAW pointer BORROWED from the array slot — the caller must retain it if it outlives
 /// any potential array mutation. Used by codegen static field-read paths (which GEP into the struct
@@ -2595,7 +2588,7 @@ unsafe fn copy_all_retaining(out: *mut LinArray, src: *const LinArray) {
         TAG_INT16   => lin_flat_array_concat_into_i16(out, src),
         TAG_UINT32  => lin_flat_array_concat_into_u32(out, src),
         TAG_UINT64  => lin_flat_array_concat_into_u64(out, src),
-        SEALED_PTR_ARRAY_TAG if (*out).elem_tag == SEALED_PTR_ARRAY_TAG && (*out).elem_named_desc == (*src).elem_named_desc => {
+        SEALED_PTR_ARRAY_TAG if (*out).elem_tag == SEALED_PTR_ARRAY_TAG && crate::sealed::named_desc_same((*out).elem_named_desc, (*src).elem_named_desc) => {
             let len = (*src).len as usize;
             let from = (*src).data as *const *mut u8;
             for i in 0..len {

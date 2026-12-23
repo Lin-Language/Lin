@@ -1,5 +1,6 @@
 pub mod hash;
 pub mod inline_lowered;
+pub mod layout;
 pub mod shape;
 pub mod stdlib_effects;
 
