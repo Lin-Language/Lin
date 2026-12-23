@@ -3949,9 +3949,9 @@ print("${x} ${x[1]}")
 print(first(recs, r)["n"][1])
 val typed: R[] = [r]
 val view: AnyVal = typed
-push(view, { "n": [3] })
-view.push({ "n": [5] })
-set(view, 0, { "n": [4] })
+push(view, { "n": [3i64] })
+view.push({ "n": [5i64] })
+set(view, 0, { "n": [4i64] })
 print("${typed} ${typed[1]["n"][0] + typed[0]["n"][0]}")
 push(a, w)
 print(a)

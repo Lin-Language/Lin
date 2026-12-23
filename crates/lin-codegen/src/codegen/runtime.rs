@@ -65,6 +65,22 @@ enum MemClass {
 // LLVM 22 `memory` attribute kind ID (verified by probe: Attribute::get_named_enum_kind_id("memory") = 95).
 const MEMORY_KIND_ID: u32 = 95;
 
+impl<'ctx> RuntimeFns<'ctx> {
+    /// Replace the map writers with the ones that look for a read-only copy (`lin_view_as`).
+    pub(crate) fn check_map_writes(&mut self, module: &Module<'ctx>) {
+        let checked = |f: FunctionValue<'ctx>| {
+            let name = format!("{}_checked", f.get_name().to_string_lossy());
+            module.get_function(&name).unwrap_or_else(|| module.add_function(&name, f.get_type(), None))
+        };
+        self.map_set = checked(self.map_set);
+        self.map_set_int = checked(self.map_set_int);
+        self.map_set_bytes = checked(self.map_set_bytes);
+        self.map_upsert_slot = checked(self.map_upsert_slot);
+        self.map_upsert_slot_int = checked(self.map_upsert_slot_int);
+        self.map_upsert_slot_bytes = checked(self.map_upsert_slot_bytes);
+    }
+}
+
 fn apply_mem_class(ctx: &Context, f: FunctionValue<'_>, class: MemClass) {
     let add_enum = |name: &str, value: u64| {
         let kind_id = inkwell::attributes::Attribute::get_named_enum_kind_id(name);
