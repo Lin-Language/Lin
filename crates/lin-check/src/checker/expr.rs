@@ -5128,6 +5128,7 @@ impl Checker {
         // through `rec["a"][k]` may alias a narrowed `rec["a"][j]`). It takes effect after the value
         // is evaluated, so the value may still rely on those facts; calls in the target, key or
         // value have already dropped theirs.
+        let stored_is_any = typed_obj.ty().is_any_val();
         if let Some(root) = expr_place_root(object) {
             self.index_events.push(Some(root.to_string()));
             // A field write never changes a sum value's variant, so the root's own variant hint survives.
@@ -5162,6 +5163,10 @@ impl Checker {
                     }
                 }
             }
+        }
+        if stored_is_any {
+            let ty = typed_value.ty();
+            self.widen_into_any(&ty, span);
         }
         let stored_target = if sum_write_ty.is_none() { self.stored_value_chain(&typed_obj, object, false) } else { None };
         let typed_value = match (&sum_write_ty, &obj_ty, &typed_key) {
