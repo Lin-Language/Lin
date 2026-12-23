@@ -612,6 +612,31 @@ impl Checker {
         self.arg_compatible(part, whole) && !self.arg_compatible(whole, part)
     }
 
+    /// The type a literal argument fixes its type parameter to where the whole expected union
+    /// cannot be used: the one member that can hold it, else the literal's own type.
+    fn literal_seed_type(&mut self, literal: &Expr, seed: &Type) -> Option<Type> {
+        let Type::Union(members) = self.expand_named_aliases(seed) else { return None };
+        let mut holding: Vec<Type> = members.into_iter().filter(|m| self.holds_literal(m, literal)).collect();
+        if holding.len() == 1 {
+            return holding.pop();
+        }
+        let snap = self.checker_state_snapshot();
+        let own = self.infer_expr(literal).ok().map(|typed| typed.ty());
+        self.restore_checker_state(snap);
+        own.filter(|ty| !type_contains_never(ty))
+    }
+
+    fn holds_literal(&mut self, ty: &Type, literal: &Expr) -> bool {
+        let errors = |checker: &Self| {
+            checker.diagnostics.iter().filter(|d| d.severity == lin_common::Severity::Error).count()
+        };
+        let snap = self.checker_state_snapshot();
+        let before = errors(self);
+        let holds = self.check_expr(literal, ty).is_ok() && errors(self) == before;
+        self.restore_checker_state(snap);
+        holds
+    }
+
     /// A callback parameter annotated with a part of what the expected result seeded its type
     /// parameter with could not be called with the seed, so the annotation fixes the parameter.
     fn bind_from_annotations(
@@ -1129,8 +1154,10 @@ impl Checker {
                 self.bind_from_annotations(params, args, &mut seeded, &mut subs);
                 let seeds: std::collections::HashMap<u32, Type> =
                     seeded.iter().map(|id| (*id, subs[id].clone())).collect();
-                // Seeded type parameters for which an argument is a part of the seed.
+                // Seeded type parameters for which an argument is a part of the seed, and the
+                // literal arguments of those seeded with a union.
                 let mut narrower: std::collections::HashMap<u32, Type> = std::collections::HashMap::new();
+                let mut literals: Vec<(u32, usize)> = Vec::new();
                 let mut partially_typed: Vec<Option<TypedExpr>> = vec![None; args.len()];
                 for (i, (arg, orig_param_ty)) in args.iter().zip(params.iter()).enumerate() {
                     if !matches!(arg, Expr::Function { .. }) {
@@ -1455,8 +1482,22 @@ impl Checker {
                             && super::expr::type_mentions_generic_tv(orig_param_ty);
                         if let Type::TypeVar(id) = orig_param_ty {
                             let seed = seeds.get(id).filter(|seed| subs.get(id) == Some(*seed));
-                            if !defer_literal_sub && seed.is_some_and(|seed| self.is_part_of(&typed.ty(), seed)) {
-                                narrower.entry(*id).or_insert_with(|| typed.ty());
+                            if let Some(seed) = seed {
+                                if is_unfixed_literal(arg) {
+                                    if matches!(self.expand_named_aliases(seed), Type::Union(_)) {
+                                        literals.push((*id, i));
+                                        // `{}` typed on its own is an empty record, which no map
+                                        // member of the union takes: give it the member now.
+                                        let fits = defer_literal_sub || self.arg_compatible(&typed.ty(), seed);
+                                        let member = if fits { None } else { self.literal_seed_type(arg, seed) };
+                                        if let Some(member) = member.filter(|m| self.arg_compatible(m, seed)) {
+                                            typed = self.check_expr(arg, &member)?;
+                                            subs.insert(*id, member);
+                                        }
+                                    }
+                                } else if self.is_part_of(&typed.ty(), seed) {
+                                    narrower.entry(*id).or_insert_with(|| typed.ty());
+                                }
                             }
                         }
                         if !defer_literal_sub && !defer_empty_array_sub && !defer_empty_object_map_sub && !defer_empty_generic_sub {
@@ -1561,7 +1602,7 @@ impl Checker {
                 for (i, arg) in args.iter().enumerate() {
                     let typed = match partially_typed[i].take() {
                         Some(t) => t,
-                        None if narrower.is_empty() || self.seed_hint_only => {
+                        None if (narrower.is_empty() && literals.is_empty()) || self.seed_hint_only => {
                             self.type_callback_arg(i, args, params, &subs)?
                         }
                         // The expected result is only a hint: where a callback cannot be typed
@@ -1578,12 +1619,24 @@ impl Checker {
                                 Err(error) => {
                                     self.restore_checker_state(snap);
                                     let mut fixed = subs.clone();
+                                    for &(id, at) in &literals {
+                                        if let Some(ty) = self.literal_seed_type(&args[at], &seeds[&id]) {
+                                            fixed.insert(id, ty);
+                                        }
+                                    }
                                     fixed.extend(narrower.clone());
                                     let snap = self.checker_state_snapshot();
                                     match self.type_callback_arg(i, args, params, &fixed) {
                                         Ok(typed) => {
                                             subs = fixed;
                                             narrower.clear();
+                                            // The literals were typed against the whole union.
+                                            for &(id, at) in &literals {
+                                                if let Some(ty) = subs.get(&id) {
+                                                    typed_args[at] = self.check_expr(&args[at], &ty.clone())?;
+                                                }
+                                            }
+                                            literals.clear();
                                             typed
                                         }
                                         Err(_) => {
@@ -3082,6 +3135,18 @@ fn is_std_stream_consuming_export(export_name: &str) -> bool {
         "lines" | "linesMax" | "chunks" | "writeStream" | "drain" | "collect"
             | "readText" | "close" | "promise"
     )
+}
+
+/// Whether `expr` is a literal whose type its context can choose.
+fn is_unfixed_literal(expr: &Expr) -> bool {
+    use lin_parse::ast::{ArrayElement, UnaryOp};
+    match expr {
+        Expr::IntLit(_, None, _) | Expr::FloatLit(_, None, _) | Expr::StringLit(..) | Expr::BoolLit(..) => true,
+        Expr::UnaryOp { op: UnaryOp::Neg, operand, .. } => is_unfixed_literal(operand),
+        Expr::Array(elements, ..) => elements.iter().all(|e| matches!(e, ArrayElement::Expr(e) if is_unfixed_literal(e))),
+        Expr::Object(fields, ..) => fields.is_empty(),
+        _ => false,
+    }
 }
 
 /// The std/iter combinator exports that dispatch to a `lin_stream_*` backend when their iterable
