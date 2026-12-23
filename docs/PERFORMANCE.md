@@ -591,11 +591,13 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Heap-accumulator `reduce` inlined.** A record, array, map, object or string accumulator stays in its own representation through a phi loop, and a `range` source is counted. Nullable and union accumulators stay boxed | lowering `lower_reduce` | `af08bb7e` | RAPTOR −3.5%; 10M-step record accumulator 217 ms / 117 MB -> 49 ms / 6 MB |
 | **Packed-array views.** `for`/`length`/`map`/`reduce`/`some`/`every`/`join` read fields in place from packed record arrays; `arr[i]["f"]` is one fused read for packed and boxed arrays | lowering, codegen `SealedArrayFieldGet`, `BoxedArrayFieldGet` | `a28c1097`, `ca5832ea`, `a7ea9daa`, `0c914f93`, `f93ebd0e`, `4de24771` | in-place iteration ~4.5x |
 | **Native record-array specialisations** of `sortBy`, `minBy`, `maxBy`, `partition`, `sort`, `reverse`, `unique`, `take`, `drop`, `filter`, `slice`, `chunk`, `groupBy`; pointer-copy slice/copy | stdlib + lowering | #838, #927, #926, #625 | |
+| **Bulk list copies.** `take`, `drop`, `slice`, `reverse` and each `sliding` window are one runtime copy of exact size (`lin_list_copy`, `lin_list_reversed`): elements are copied as a block and counted once, with no growth and no boxed receiver or result. The result never shares the source's storage. `concat` of number lists copies each operand as a block | stdlib, runtime `array.rs` | | on `Int32[]`: `drop`, `take`, `concat`, `reverse` in a short-list loop 68 to 48 ms; `concat`, `reverse`, `slice` of long lists 6 to 1 ms; `sliding` and `chunk` 28 to 19 ms |
 | **Sorting.** `sortBy` sorts a key array by a runtime index sort (no closure call per comparison; direct compare for uniform numeric keys, `i64` keys kept); `minBy`/`maxBy` are typed folds; literal comparators get an inline unboxed merge sort. Over records it merges `Int32` positions into a snapshot of the list, so no element is retained or released per move | runtime, lowering | #678, #720, #629, #732, `7d47ec83`, `98df4f97` | 1000 records sorted 1000 times: 81 -> 17 ms (`sortBy` 11 ms). At 100,000 records, memory latency of the record reads dominates and `sort` stays about 4x `sortBy` |
 | **`sort` merges in its own body.** The merge passes are loops inside `sort`, so they are specialised with it; as separate generic helpers they ran their boxed originals and allocated a box per element read | `std/array` | | string sort about 2x; `micro_sort_strings` |
 | **Second read of a record in a map.** In one block, `m[k]` read again with nothing written in between, and only inspected, is the first read with another reference, not a second lookup | `lin-ir/src/redundant_read.rs` | | `m[k]["n"] = m[k]["n"] + 1` 20 to 12 ns; `micro_map_record_update` |
 | **Integer sort keys.** A flat `Int32`/`Int64` key array is sorted as packed `(key - min, index)` words: `sort_unstable` below 1500 keys, 11-bit LSD radix passes above (constant digits skipped); already ascending or strictly descending keys are answered in one scan. Keys too wide to pack keep the pair sort | runtime | | analytics 749 → 536 ms |
 | **Typed `sum`/`product`** overloads | stdlib | #732 | |
+| **Chains ending in `sum`/`product`.** `filter`/`map` chains followed by `.sum()` or `.product()` fold inside the chain's loop, so no list is built. Not after `flatMap` (the fused loop builds each inner list: `flatMap().sum()` went 23 to 237 ms), nor for a float chain with a `filter` (the skipping fold waits on an addition per element: `filter().sum()` over 10,000 `Float64`, 31 to 108 ms) | lowering `lower_fused_total` | | `filter().map().sum()` 20 to 5 ms |
 | **Capture-free local functions are called by name**, with their declared return | lowering | #869 | |
 | **Direct dispatch of `find`/`some`/`every` with bare-function predicates** | lowering | `c6146e27` | |
 
@@ -604,6 +606,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | Technique | Where | Introduced | Effect |
 |---|---|---|---|
 | **Inline flat-array reads** instead of runtime accessor calls; the bounds check is one unsigned compare | codegen `data/index.rs` | `4905054c`, `b9829914` | |
+| **Inline tagged-array reads.** The slot of a `String` (or other tagged) list is addressed inline after the same bounds check | codegen `tagged_array_slot` | | |
 | **Inline flat-array push and set**, guarded on a non-null array of the exact width | codegen `data/array.rs` | `bf31df1f`, #623 | |
 | **Open-coded array length** as a TBAA-tagged header load | codegen | #616 | |
 | **Bounds-check elision.** A forward dataflow proves `0 <= i < len` (also for `arrayAllocateFilled` lengths and range-for reads, with IRCE) and emits a plain load; this lets LLVM vectorise flat loops | `lin-ir/src/bounds_elide.rs` | `7bc94d4e`, `7dd2883f`, `bb36459b`, `ef1ce4ac` | nbody −10% |
@@ -628,6 +631,8 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 |---|---|---|---|
 | **Cached string hash.** The FNV-1a hash lives in the `LinString` header (shared between runtime and literal emitter); codegen loads it and hash-gates `memcmp` | runtime, codegen, `lin-common` | `94b3ca7b`, `9ddcf6b6` | RAPTOR −25% |
 | **Cached ASCII state** in the hash word makes `charCode`/`at`/`length`/`slice` O(1) on ASCII strings (amortised, tracked for several strings) | runtime `string.rs` | #620, `b61d8c79`, `92c0f79e` | |
+| **Open-coded length of an ASCII string**, and the state cached for short strings on first use | codegen, runtime | | |
+| **Short haystacks searched in place.** `contains`/`indexOf` of up to 32 bytes scan for the first byte instead of setting up a two-way searcher per call | runtime `string.rs` | | with the inline tagged read and length, a string search workload 100 to 55 ms |
 | **Word-at-a-time hashing and ASCII scans**; `length` counts codepoints eight bytes per step | runtime | #745, #824 | |
 | **Interning.** String literals are immortal; CSV field strings are interned in a thread-local table so equal keys compare by pointer; one-character and ASCII `charAt`/`at` strings are shared immortals | runtime | `42da6a14`, `9ab457a6`, #837, #421 | RAPTOR GROUP −22% |
 | **Inline compares against literals**; `lin_string_eq` marked read-only | codegen | #618 | |
@@ -637,6 +642,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Direct digit writes** (`lin_strbuf_push_i64`), float formatting through a stack buffer, a display stringifier into one buffer | runtime | #868, `e14223a7`, `8834758a` | |
 | **One-pass intrinsics** for `utf8Bytes`, `fromCodePoints`, `tryParseInt32`/`Float64`; O(1) `byteAt`; `split` without a boxed iterator | runtime | `10b2339e`, `bb365056`, `6a506cf5`, `b8be27f1`, `f628bb20` | |
 | **Appending to a string in place.** An interpolation whose first part is dropped by the same step (a `var`, a `String \| Null` variable, a sealed record field or a map entry being overwritten, a `reduce` accumulator, a tail-call argument) calls `lin_string_append`, which extends the string when its runtime count is exactly the references about to go, growing by half again into the allocator's usable size. Aliased, literal, shared and frozen strings are copied as before | codegen `string_append.rs`, runtime `string.rs`, lowering (`String` `reduce` inlined) | #1076 | 160,000 appended lines 1.8 s to under 10 ms; `micro_string_append` |
+| **Growing a list or map in place.** `[...acc, x]`, `{ ...acc, [k]: v }`, `acc.append(x)` and `concat(acc, ys)` whose first part is dropped by the same step (a `reduce` accumulator, a `var` or record field or map entry being overwritten, a tail-call argument) extend that list or map when its runtime count is exactly the references about to go, and build a new one otherwise. Later parts that borrow from the old value are retained first, so reading the accumulator stays correct. Not covered: a reducer that is not inlined, an accumulator spread a second time inside a later part, and lists of records built with `concat` | codegen `spread_reuse.rs`, runtime `array.rs`/`map.rs` | | quadratic to linear: 20,000 `reduce` steps into a 5,000-key map 2,258 to 5 ms, into a list 210 to 4 ms; short lists (8 items) 51 to 9 ms |
 | **Padding in one allocation.** `padStart`/`padEnd` call one runtime function instead of building the fill with `repeat` and `substring` and interpolating it | runtime `string.rs`, `std/string` | | a padded short string 45 to 18 ns; `micro_string_pad` |
 
 ### 2.7 Maps
@@ -689,6 +695,9 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Faster `fromJson`.** Map values validated by a slot-table pass, union probes without path clones, object fields read by byte key | runtime `decode.rs` | #217, `a0dae76f`, `9c7a72a4` | `micro_fromjson_map` −41% |
 | **Threads.** Scalar worker replies and cached-box messages cross threads without a copy | runtime | #449 | |
 | **`std/datetime`** day-of-year from a month table | runtime | `9c93a602` | |
+| **Stream buffers taken by cursor.** `lines`, `chunks` and the archive readers advance a start index and drop the consumed bytes only before the next chunk is appended; draining the front per item moved the rest of a 64 KiB chunk for every line | runtime `stream.rs` `ByteQueue` | | streaming a 1M-line file: 360 to 71 ns a line |
+| **Dates without temporaries.** `std/time` `toIso`/`format`/`parse`/`fromIso` write digits straight into the result and split by iterator | runtime `time.rs` | | toIso 172 to 57 ns, format 188 to 72, fromIso 91 to 48, parse 100 to 53 |
+| **Canonical `parseIso`.** `YYYY-MM-DDTHH:MM:SS[.mmm][Z]` is read by byte position; other text takes the splitting parser | stdlib `datetime.lin` | | 255 to 150 ns; the rest is the record in `DateTime \| Error` being built as a map |
 | **Tooling.** `lin test` compiles test files in parallel; the language server keeps checked imports and analyses cached across edits; the checker skips speculative re-checks of context-independent map spreads | `lin`, `lin-lsp`, `lin-check` | `2731d407`, `7c4a3923`, `1cf43bbc`, #54 | |
 
 ### 2.11 Whole-program facts
@@ -886,6 +895,11 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Composing adjacent stream stages | Not built: ceiling 1.13x | Two extra stages cost 40 ns of 320 ns a line. |
 | Reading CSV rows by column index instead of building the row map | Not built: ceiling 1.3x | `recordRows({ columns })` against all columns; the rewrite needs every use of the row. |
 | Multi-core RAPTOR queries | 3x faster but intermittently racy | Declined: breaks like-for-like comparison and needs the whole graph frozen. |
+| Stack storage for a local list literal read only at constant indexes | Not built: a two-element literal costs 10 ns, but stdlib and examples hold no such binding | Pairs that matter cross a function boundary (`val [q, r] = f()`, `entries`, `partition`), which needs multi-value returns. |
+| Reusing a fresh temporary for `reverse`/`sort` | Ceiling about 12 ns per stage on a short list | Each stage is already one exact-size copy. |
+| Preallocating record/`filter` results and storing without `push` | Ceiling about 8% of instructions with trivial callbacks | `lin_array_push` is cheap next to the record allocation and count traffic. |
+| `frozen()` on module data a single-threaded program loads once | 861 to 1,265 ms hand-applied to the list benchmarks | It brings in the atomic-count runtime; within that runtime it recovers only 13%. |
+| Tail recursion modulo context, for speed | A hand-written loop is 5% faster than building 1,000-node lists recursively | The allocation is the cost. It would remove the stack overflow at very deep recursion, which is not a speed question. |
 
 ---
 

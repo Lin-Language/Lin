@@ -1795,9 +1795,15 @@ fn intrinsic_flow(st: &mut State, intrinsic: &Intrinsic, a: &[TRef], d: &TRef, s
                 load(st, c, d);
             }
         }
-        Concat => {
+        Concat | ArrayConcat | ListCopy | ListReversed => {
             for x in a {
                 st.mv(x, d, false);
+            }
+        }
+        ArrayAppend => {
+            if let [list, item] = a {
+                st.mv(list, d, false);
+                store(st, item, d);
             }
         }
         ObjectSet | ObjectSetDyn => {

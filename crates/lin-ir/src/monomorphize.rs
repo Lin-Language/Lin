@@ -1452,8 +1452,10 @@ fn array_receiver_variant(
         return None;
     }
     let Type::Array(arg_elem) = args.first()?.ty() else { return None };
+    // `take` and `drop` of a list are one bulk copy, which handles whatever stores it.
+    let copied = matches!(generic.name.as_str(), "take" | "drop");
     // A record list can still be stored tagged under its static type, so it is tested at run time.
-    let guarded = Type::packed_sealed_elem(&arg_elem).is_some();
+    let guarded = !copied && Type::packed_sealed_elem(&arg_elem).is_some();
     let TypedExpr::Function { params, .. } = &generic.func else { return None };
     let elem = Type::TypeVar(iterable_union_elem_tv(&params.first()?.ty)?);
     // `concat` walks both operands in the runtime.
@@ -1478,6 +1480,10 @@ fn array_receiver_variant(
             if let Some(union_ty) = union_ty.filter(|_| guarded) {
                 state.record_guards.insert(slot, (gslot, generic_ty, union_ty));
             }
+            if copied {
+                let copy = lin_intrinsic_slot(state, "lin_list_copy");
+                list_range_body(&mut variant.func, copy);
+            }
             state.generics.insert(slot, variant);
             state.array_variants.insert((gslot, guarded), slot);
             slot
@@ -1485,6 +1491,28 @@ fn array_receiver_variant(
     };
     let TypedExpr::Function { params, body, .. } = &state.generics[&slot].func else { return None };
     Some((slot, params.clone(), (**body).clone()))
+}
+
+/// Make the body of `take(list, n)` or `drop(list, n)` a copy of the range it keeps.
+fn list_range_body(func: &mut TypedExpr, copy: usize) {
+    let TypedExpr::Function { name, params, body, ret_type, span, .. } = func else { return };
+    let span = *span;
+    let [list, count] = params.as_slice() else { return };
+    let local = |p: &TypedParam| TypedExpr::LocalGet { slot: p.slot, ty: p.ty.clone(), span };
+    let int = |v: i64| TypedExpr::IntLit(v, Type::Int32, span);
+    let (start, end) = match name.as_deref() {
+        Some("take") => (int(0), local(count)),
+        _ => (local(count), int(i32::MAX as i64)),
+    };
+    let ty = Type::func(vec![list.ty.clone(), Type::Int32, Type::Int32], ret_type.clone());
+    **body = TypedExpr::Call {
+        func: Box::new(TypedExpr::LocalGet { slot: copy, ty, span }),
+        args: vec![local(list), start, end],
+        result_type: ret_type.clone(),
+        is_tail: false,
+        partial: false,
+        span,
+    };
 }
 
 /// The importer's slot for the intrinsic `name`, minted on first use.

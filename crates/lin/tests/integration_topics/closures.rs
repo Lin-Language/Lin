@@ -1521,8 +1521,8 @@ print(toString(ap(inc, 41)))
 fn test_foreign_function_is_not_devirtualised_as_callback() {
     let ws = workspace_root();
     let mathlib_c = ws.join("examples/sdl/clib/mathlib.c");
-    let obj = ws.join("target/ffi_cb_mathlib.o");
-    let lib = ws.join("target/ffi_cb_mathlib.a");
+    let obj = scratch("ffi_cb_mathlib.o");
+    let lib = scratch("ffi_cb_mathlib.a");
     if std::env::var_os("LIN_SKIP_FFI_TESTS").is_some() || !mathlib_c.exists() {
         eprintln!("SKIP: FFI test disabled or examples/sdl/clib/mathlib.c not present");
         return;
@@ -1535,15 +1535,16 @@ fn test_foreign_function_is_not_devirtualised_as_callback() {
     );
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
-import foreign "target/ffi_cb_mathlib.a"
+import foreign "{LIB}"
   val square: (Float64) => Float64
 val ap = (f: (Float64) => Float64, x: Float64): Float64 => f(x)
 print(toString(ap(square, 3.0)))
-"#;
+"#
+    .replace("{LIB}", &format!("target/{}", lib.file_name().unwrap().to_str().unwrap()));
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let src_path = ws.join(format!("target/lin_test_fcb_{}.lin", id));
     let bin_path = ws.join(format!("target/lin_test_fcb_{}", id));
-    fs::write(&src_path, src).unwrap();
+    fs::write(&src_path, &src).unwrap();
     let compile = lin_cmd()
         .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
         .current_dir(&ws)
@@ -1555,7 +1556,7 @@ print(toString(ap(square, 3.0)))
     let _ = fs::remove_file(&bin_path);
     let stdout = String::from_utf8_lossy(&run_out.stdout).to_string();
     assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["9.0"], "{}", stdout);
-    let ir = build_ir(src);
+    let ir = build_ir(&src);
     assert!(!ir.contains("@\"ap$__cb"), "a foreign function must keep the closure call path");
 }
 

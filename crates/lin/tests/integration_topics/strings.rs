@@ -192,11 +192,11 @@ fn test_ffi_string_argument_read_through_lin_h() {
         eprintln!("SKIP: lin binary not built; run `cargo build -p lin` first");
         return;
     }
-    let c_src = ws.join("target/ffi_lin_h_str.c");
-    let obj = ws.join("target/ffi_lin_h_str.o");
-    let lib = ws.join("target/ffi_lin_h_str.a");
-    let lin_src = ws.join("target/ffi_lin_h_str.lin");
-    let bin = ws.join("target/ffi_lin_h_str");
+    let c_src = scratch("ffi_lin_h_str.c");
+    let obj = scratch("ffi_lin_h_str.o");
+    let lib = scratch("ffi_lin_h_str.a");
+    let lin_src = scratch("ffi_lin_h_str.lin");
+    let bin = scratch("ffi_lin_h_str");
     std::fs::write(&c_src, concat!(
         "#include \"lin.h\"\n",
         "int32_t lin_h_str_len(const LinString *s) { return (int32_t)s->len; }\n",
@@ -222,14 +222,14 @@ fn test_ffi_string_argument_read_through_lin_h() {
     std::fs::write(&lin_src, concat!(
         "import { print } from \"std/io\"\n",
         "import { toString } from \"std/string\"\n",
-        "import foreign \"target/ffi_lin_h_str.a\"\n",
+        "import foreign \"{LIB}\"\n",
         "  val lin_h_str_len: (String) => Int32\n",
         "  val lin_h_str_sum: (String) => Int32\n",
         "print(toString(lin_h_str_len(\"hello, world\")))\n",
         "print(toString(lin_h_str_sum(\"AB\")))\n",
-    )).unwrap();
+    ).replace("{LIB}", &format!("target/{}", lib.file_name().unwrap().to_str().unwrap()))).unwrap();
     let compile = Command::new(&lin_bin)
-        .args(["build", "target/ffi_lin_h_str.lin", "-o", bin.to_str().unwrap()])
+        .args(["build", lin_src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
         .current_dir(&ws)
         .output()
         .expect("failed to run lin build");
@@ -1181,8 +1181,8 @@ fn in_place_appends(source: &str, tag: &str) -> Option<u64> {
         return None;
     };
     let ws = workspace_root();
-    let src = ws.join(format!("target/lin_append_{tag}.lin"));
-    let bin = ws.join(format!("target/lin_append_{tag}"));
+    let src = scratch(&format!("lin_append_{tag}.lin"));
+    let bin = scratch(&format!("lin_append_{tag}"));
     fs::write(&src, source).unwrap();
     let compile = lin_cmd()
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
@@ -1446,4 +1446,35 @@ run({}, {}, 3)
     if let Some(out) = run_asan_case(src, true, true) {
         assert_eq!(out, want);
     }
+}
+
+// A short haystack is searched in place and a short string's length is cached: both must answer as
+// the general search does, repeated calls included.
+#[test]
+fn test_short_string_searches_and_lengths() {
+    assert_eq!(
+        run(r#"import { print } from "std/io"
+import { toString, contains, indexOf, repeat } from "std/string"
+import { length } from "std/array"
+val find = (s: String, n: String): Null =>
+  print("${toString(contains(s, n))} ${toString(indexOf(s, n))}")
+find("", "")
+find("abc", "")
+find("abc", "c")
+find("abc", "d")
+find("abc", "abc")
+find("abc", "abcd")
+find("aaab", "aab")
+find("ababac", "abac")
+find("héllo", "llo")
+find("${repeat("x", 40)}yz", "yz")
+find("${repeat("x", 30)}yz", "yz")
+val twice = (s: String): String => "${length(s)}/${length(s)}"
+print("${twice("")} ${twice("abc")} ${twice("héllo")} ${twice("${repeat("é", 40)}")}")
+"#),
+        vec![
+            "true 0", "true 0", "true 2", "false -1", "true 0", "false -1", "true 1", "true 2", "true 2",
+            "true 40", "true 30", "0/0 3/3 5/5 40/40",
+        ]
+    );
 }
