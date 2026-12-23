@@ -545,3 +545,126 @@ print(kept(xs, xs))
     }
     assert!(ir_function(&ir, "kept").contains("@\"zip$"), "a pair that escapes must still be built");
 }
+
+const RECORD_SORT: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, for, reduce } from "std/iter"
+import { sort, push, set, length } from "std/array"
+import { async, await } from "std/async"
+
+type T = { "dep": Int32, "name": String }
+
+val cmp = (a: T, b: T): Int32 => 0
+
+val mk = (n: Int32): T[] => range(0, n).map((i: Int32): T => { "dep": (i * 7) % 5, "name": "t${i}" })
+
+val stable = (n: Int32): String =>
+  val xs = mk(n)
+  val s = xs.sort((a, b) => if a["dep"] < b["dep"] then -1 else if a["dep"] > b["dep"] then 1 else 0)
+  val d = xs.sort((a, b) => b["dep"] - a["dep"])
+  return "${s} ${d} ${xs}"
+
+val whole = (n: Int32): String =>
+  val xs = mk(n)
+  val s = xs.sort((a, b) =>
+    val l = "${a}"
+    val r = "${b}"
+    return if l < r then 1 else if l > r then -1 else 0
+  )
+  s[0]["dep"] = 100
+  return "${s} ${xs}"
+
+val early = (n: Int32): String =>
+  val xs = mk(n)
+  val s = xs.sort((a, b) =>
+    if a["dep"] == b["dep"] then
+      return 0
+    return a["dep"] - b["dep"]
+  )
+  return "${s}"
+
+var shared: T[] = []
+val writes = (n: Int32): String =>
+  shared = mk(n)
+  var calls = 0
+  val s = shared.sort((a, b) =>
+    shared[0] = { "dep": -1, "name": "replaced" }
+    a["name"] = "${a["name"]}."
+    return a["dep"] - b["dep"]
+  )
+  return "${s} ${shared}"
+
+val boomName = (n: Int32): String =>
+  val xs = mk(n)
+  val s = xs.sort((a, b) =>
+    val names = [a["name"], b["name"]]
+    return if names[a["dep"]] < "z" then a["dep"] - b["dep"] else 0
+  )
+  return "${s}"
+
+val ints = (n: Int32): String =>
+  val xs = range(0, n).map(i => (i * 13) % 11)
+  return "${xs.sort((a, b) => a - b)} ${xs.sort((a, b) => b - a)} ${xs}"
+
+print(stable(12))
+print(stable(1))
+print(stable(0))
+print(whole(6))
+print(early(9))
+print(writes(6))
+print(ints(9))
+print(ints(0))
+print(await(async(() => boomName(1))))
+"##;
+
+#[test]
+fn record_sort_with_a_literal_comparator_is_stable_and_survives_writes() {
+    assert_union_case(RECORD_SORT, &[
+        r#"[{"dep": 0, "name": "t0"}, {"dep": 0, "name": "t5"}, {"dep": 0, "name": "t10"}, {"dep": 1, "name": "t3"}, {"dep": 1, "name": "t8"}, {"dep": 2, "name": "t1"}, {"dep": 2, "name": "t6"}, {"dep": 2, "name": "t11"}, {"dep": 3, "name": "t4"}, {"dep": 3, "name": "t9"}, {"dep": 4, "name": "t2"}, {"dep": 4, "name": "t7"}] [{"dep": 4, "name": "t2"}, {"dep": 4, "name": "t7"}, {"dep": 3, "name": "t4"}, {"dep": 3, "name": "t9"}, {"dep": 2, "name": "t1"}, {"dep": 2, "name": "t6"}, {"dep": 2, "name": "t11"}, {"dep": 1, "name": "t3"}, {"dep": 1, "name": "t8"}, {"dep": 0, "name": "t0"}, {"dep": 0, "name": "t5"}, {"dep": 0, "name": "t10"}] [{"dep": 0, "name": "t0"}, {"dep": 2, "name": "t1"}, {"dep": 4, "name": "t2"}, {"dep": 1, "name": "t3"}, {"dep": 3, "name": "t4"}, {"dep": 0, "name": "t5"}, {"dep": 2, "name": "t6"}, {"dep": 4, "name": "t7"}, {"dep": 1, "name": "t8"}, {"dep": 3, "name": "t9"}, {"dep": 0, "name": "t10"}, {"dep": 2, "name": "t11"}]"#,
+        r#"[{"dep": 0, "name": "t0"}] [{"dep": 0, "name": "t0"}] [{"dep": 0, "name": "t0"}]"#,
+        r#"[] [] []"#,
+        r#"[{"dep": 100, "name": "t2"}, {"dep": 3, "name": "t4"}, {"dep": 2, "name": "t1"}, {"dep": 1, "name": "t3"}, {"dep": 0, "name": "t5"}, {"dep": 0, "name": "t0"}] [{"dep": 0, "name": "t0"}, {"dep": 2, "name": "t1"}, {"dep": 100, "name": "t2"}, {"dep": 1, "name": "t3"}, {"dep": 3, "name": "t4"}, {"dep": 0, "name": "t5"}]"#,
+        r#"[{"dep": 0, "name": "t0"}, {"dep": 0, "name": "t5"}, {"dep": 1, "name": "t3"}, {"dep": 1, "name": "t8"}, {"dep": 2, "name": "t1"}, {"dep": 2, "name": "t6"}, {"dep": 3, "name": "t4"}, {"dep": 4, "name": "t2"}, {"dep": 4, "name": "t7"}]"#,
+        r#"[{"dep": 0, "name": "t0..."}, {"dep": 0, "name": "t5"}, {"dep": 1, "name": "t3.."}, {"dep": 2, "name": "t1..."}, {"dep": 3, "name": "t4."}, {"dep": 4, "name": "t2.."}] [{"dep": -1, "name": "replaced"}, {"dep": 2, "name": "t1..."}, {"dep": 4, "name": "t2.."}, {"dep": 1, "name": "t3.."}, {"dep": 3, "name": "t4."}, {"dep": 0, "name": "t5"}]"#,
+        r#"[0, 1, 2, 3, 4, 5, 6, 8, 10] [10, 8, 6, 5, 4, 3, 2, 1, 0] [0, 2, 4, 6, 8, 10, 1, 3, 5]"#,
+        r#"[] [] []"#,
+        r#"[{"dep": 0, "name": "t0"}]"#,
+    ]);
+}
+
+#[test]
+fn record_sort_comparator_fault_does_not_leak() {
+    let prog = |n: u32| {
+        format!(r#"import {{ print }} from "std/io"
+import {{ range, map, for }} from "std/iter"
+import {{ sort }} from "std/array"
+import {{ async, await }} from "std/async"
+type T = {{ "dep": Int32, "name": String }}
+val boom = (n: Int32): Int32 =>
+  val xs: T[] = range(0, 8).map((i: Int32): T => {{ "dep": (i * 7) % 5, "name": "t${{i + n}}" }})
+  val limit = [1, 2]
+  val s = xs.sort((a, b) => a["dep"] - b["dep"] + limit[a["dep"]])
+  return s[0]["dep"]
+range(0, {n}).for(i =>
+  val r = await(async(() => boom(i)))
+)
+print("done")
+"#)
+    };
+    assert_no_per_call_leak(prog, "sort_fault");
+}
+
+#[test]
+fn record_sort_moves_positions_not_records() {
+    let ir = build_ir(r#"
+import { print } from "std/io"
+import { range, map } from "std/iter"
+import { sort } from "std/array"
+type T = { "dep": Int32, "arr": Int32 }
+val ordered = (xs: T[]): T[] => xs.sort((a, b) => a["dep"] - b["dep"])
+val xs: T[] = range(0, 3).map((i: Int32): T => { "dep": i, "arr": i })
+print(ordered(xs))
+"#);
+    let f = ir_function(&ir, "ordered");
+    assert!(!f.contains("@lin_sealed_ptr_array_set"), "the merge stores records:\n{f}");
+}
