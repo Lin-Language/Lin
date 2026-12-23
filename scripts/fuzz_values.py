@@ -1893,6 +1893,441 @@ def smaller_specs(spec):
 # come out. A holder gives back the same value, so every name sees every write, except where the
 # specification documents a copy. A program may also be refused, or fault naming the copy.
 
+# ---------------------------------------------------------------- proof
+
+PROOF_IMPORTS = """import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { range, for } from "std/iter"
+"""
+
+PROOF_SCALARS = [("int",), ("str",), ("bool",), ("null",), ("lit", "a"), ("lit", "b"), ("lit", 1)]
+
+
+def proof_union(members):
+    flat = []
+    for m in members:
+        for x in (m[1] if m[0] == "union" else (m,)):
+            if x not in flat:
+                flat.append(x)
+    return flat[0] if len(flat) == 1 else ("union", tuple(flat))
+
+
+class Types:
+    """Types as tuples; a record is ("rec", name) with its fields in `fields`."""
+
+    def __init__(self, rng):
+        self.rng, self.fields, self.names = rng, {}, {}
+
+    def record(self, fields):
+        key = tuple(fields)
+        if key not in self.names:
+            self.names[key] = "N%d" % len(self.names)
+            self.fields[self.names[key]] = key
+        return ("rec", self.names[key])
+
+    def scalar(self):
+        rng = self.rng
+        if rng.random() < 0.3:
+            return proof_union(rng.sample(PROOF_SCALARS, 2))
+        return rng.choice(PROOF_SCALARS[:4] + PROOF_SCALARS[:2])
+
+    def any(self, depth):
+        rng = self.rng
+        r = rng.random()
+        if depth >= 2 or r < 0.4:
+            return self.scalar()
+        if r < 0.65:
+            return self.record([(f, self.any(depth + 1)) for f in ["f", "g"][:rng.randint(1, 2)]])
+        if r < 0.75:
+            return ("list", self.any(depth + 1))
+        if r < 0.83:
+            return ("map", self.any(depth + 1))
+        if r < 0.9:
+            return ("tup", (self.any(depth + 1), self.any(depth + 1)))
+        return proof_union([self.record([("f", self.any(depth + 1))]), ("null",)])
+
+    def text(self, t):
+        kind = t[0]
+        if kind in ("int", "str", "bool", "null"):
+            return {"int": "Int32", "str": "String", "bool": "Boolean", "null": "Null"}[kind]
+        if kind == "lit":
+            return lin(t[1])
+        if kind in ("rec", "ref"):
+            return t[1]
+        if kind == "list":
+            return "(%s)[]" % self.text(t[1])
+        if kind == "map":
+            return "{ String: %s }" % self.text(t[1])
+        if kind == "tup":
+            return "[%s]" % ", ".join(self.text(x) for x in t[1])
+        return " | ".join(self.text(x) for x in t[1])
+
+    def conforms(self, v, t):
+        kind = t[0]
+        if kind == "int":
+            return type(v) is int
+        if kind == "str":
+            return isinstance(v, str)
+        if kind == "bool":
+            return isinstance(v, bool)
+        if kind == "null":
+            return v is None
+        if kind == "lit":
+            return type(v) is type(t[1]) and v == t[1]
+        if kind == "ref":
+            return self.conforms(v, self.refs[t[1]])
+        if kind == "rec":
+            return isinstance(v, dict) and all(f in v and self.conforms(v[f], x) for f, x in self.fields[t[1]])
+        if kind == "list":
+            return isinstance(v, list) and all(self.conforms(x, t[1]) for x in v)
+        if kind == "map":
+            return isinstance(v, dict) and all(self.conforms(x, t[1]) for x in v.values())
+        if kind == "tup":
+            return isinstance(v, list) and len(v) == len(t[1]) and all(map_all(self.conforms, v, t[1]))
+        return any(self.conforms(v, x) for x in t[1])
+
+    def value(self, t, depth=0):
+        rng, kind = self.rng, t[0]
+        if kind == "int":
+            return rng.randint(1, 99)
+        if kind == "str":
+            return rng.choice(["a", "b", "cc", "ddd"])
+        if kind == "bool":
+            return rng.random() < 0.5
+        if kind == "null":
+            return None
+        if kind == "lit":
+            return t[1]
+        if kind == "ref":
+            return self.value(self.refs[t[1]], depth + 1)
+        if kind == "rec":
+            return {f: self.value(x, depth) for f, x in self.fields[t[1]]}
+        if kind == "list":
+            return [self.value(t[1], depth) for _ in range(rng.randint(1, 2))]
+        if kind == "map":
+            return {"k": self.value(t[1], depth)}
+        if kind == "tup":
+            return [self.value(x, depth) for x in t[1]]
+        members = t[1]
+        if depth > 1 and ("null",) in members:
+            return None
+        return self.value(rng.choice(members), depth)
+
+    def mutate(self, t, depth=0):
+        """A type narrower, wider or overlapping `t` in one place."""
+        rng, kind = self.rng, t[0]
+        deeper = depth < 3 and rng.random() < 0.75
+        if kind == "rec" and (deeper or depth == 0):
+            fields = list(self.fields[t[1]])
+            open_fields = [i for i, (f, x) in enumerate(fields) if not (f == "t" and x[0] == "lit")]
+            if open_fields:
+                i = rng.choice(open_fields)
+                fields[i] = (fields[i][0], self.mutate(fields[i][1], depth + 1))
+                return self.record(fields)
+        if kind in ("list", "map") and deeper:
+            return (kind, self.mutate(t[1], depth + 1))
+        if kind == "tup" and deeper:
+            i = rng.randrange(len(t[1]))
+            return ("tup", tuple(self.mutate(x, depth + 1) if j == i else x for j, x in enumerate(t[1])))
+        if kind == "union":
+            members = list(t[1])
+            r = rng.random()
+            if r < 0.3:
+                members.remove(rng.choice(members))
+                return proof_union(members)
+            if r < 0.45:
+                members[rng.randrange(len(members))] = rng.choice(PROOF_SCALARS)
+                return proof_union(members)
+            if r < 0.85:
+                i = rng.randrange(len(members))
+                members[i] = self.mutate(members[i], depth + 1)
+                return proof_union(members)
+        if kind == "ref":
+            options = self.refs[t[1]][1]
+            if rng.random() < 0.6:
+                return self.mutate(proof_union(options), depth + 1) if rng.random() < 0.5 else rng.choice(options)
+        if kind == "str" and rng.random() < 0.6:
+            return ("lit", rng.choice("ab"))
+        return proof_union([t, rng.choice(PROOF_SCALARS[:4])])
+
+
+def map_all(f, a, b):
+    return [f(x, y) for x, y in zip(a, b)]
+
+
+def proof_case(rng):
+    types = Types(rng)
+    types.refs = {}
+    shape = rng.choice(["tagged", "tagged", "untagged", "recursive"])
+    members = []
+    if shape == "recursive":
+        tail = proof_union([("ref", "U"), ("null",)])
+        p = types.record([("t", ("lit", "p")), ("k", tail)])
+        q = types.record([("t", ("lit", "q")), ("z", rng.choice([("int",), ("str",), types.any(1)]))])
+        members = [p, q]
+        types.refs["U"] = ("union", (p, q))
+    elif shape == "tagged":
+        for tag in "pqr"[:rng.randint(2, 3)]:
+            fields = [("t", ("lit", tag))]
+            fields += [(f, types.any(1)) for f in ["f", "g"][:rng.randint(1, 2)]]
+            members.append(types.record(fields))
+        if rng.random() < 0.2:
+            members.append(("null",))
+    else:
+        while len(members) < rng.randint(2, 3):
+            m = rng.choice([types.record([("f", types.any(1))]),
+                            types.record([("f", types.any(1)), ("g", types.any(1))]),
+                            ("list", types.any(1)), ("map", types.any(1)), types.scalar(),
+                            ("tup", (types.any(1), types.any(1)))])
+            kinds = {x[0] for x in members}
+            if {m[0], "list"} <= kinds | {m[0]} and m[0] == "tup" or m[0] == "list" and "tup" in kinds:
+                continue
+            for x in (m[1] if m[0] == "union" else (m,)):
+                if x not in members:
+                    members.append(x)
+    union = proof_union(members)
+    member = rng.choice(members)
+    storage = member
+    value = types.value(member)
+
+    def tested_type():
+        r = rng.random()
+        if r < 0.15:
+            return member
+        if r < 0.25:
+            return proof_union(rng.sample(members, min(2, len(members))))
+        t = types.mutate(member)
+        return types.mutate(t) if rng.random() < 0.25 else t
+
+    tested = tested_type()
+    if rng.random() < 0.6:
+        for _ in range(8):
+            candidate = types.value(member)
+            if types.conforms(candidate, tested) == (rng.random() < 0.5):
+                value = candidate
+                break
+
+    named = {}
+
+    def name_of(t):
+        if t[0] in ("int", "str", "bool", "null", "lit", "rec"):
+            return types.text(t)
+        if shape == "recursive" and t == types.refs["U"]:
+            return "U"
+        if t not in named:
+            named[t] = "T%d" % len(named)
+        return named[t]
+
+    form = rng.choice(["if", "not", "return", "return-true", "and", "or", "match", "arms", "arms-all",
+                       "callback", "generic"])
+    arms = [tested]
+    if form == "arms":
+        arms.append(tested_type())
+    if form == "arms-all":
+        arms += rng.sample(members, len(members))
+    elif form.startswith("arms") or form == "match":
+        arms.append(None)
+    else:
+        arms.append(None)
+    if len(arms) > 1 and arms[-1] is None and form not in ("match", "arms"):
+        arms = [tested, None]
+    dynamic = form != "arms-all" and rng.random() < 0.2
+    u_name = "AnyVal" if dynamic else name_of(union)
+    if dynamic:
+        union = ("any",)
+    arm_names = [None if a is None else name_of(a) for a in arms]
+    subject = "x" if form == "generic" else "u"
+
+    def taken_arm():
+        for i, a in enumerate(arms):
+            if a is None or types.conforms(value, a):
+                return i
+        return None
+
+    probes = {}
+
+    def paths(t, v, expr, steps):
+        kind = t[0]
+        if kind == "rec":
+            for f, x in types.fields[t[1]]:
+                yield from paths(x, v.get(f) if isinstance(v, dict) else None, '%s["%s"]' % (expr, f), steps + (f,))
+        elif kind == "list" and len(steps) < 3:
+            for i in range(len(v) if isinstance(v, list) else 1):
+                yield from paths(t[1], v[i] if isinstance(v, list) and i < len(v) else None,
+                                 "%s[%d]" % (expr, i), steps + (i,))
+        elif kind == "tup":
+            for i, x in enumerate(t[1]):
+                yield from paths(x, v[i] if isinstance(v, list) and i < len(v) else None,
+                                 "%s[%d]" % (expr, i), steps + (i,))
+        elif kind == "map":
+            yield proof_union([t[1], ("null",)]), (v.get("k") if isinstance(v, dict) else None), \
+                '%s["k"]' % expr, steps + ("k",)
+        else:
+            yield t, v, expr, steps
+
+    def storage_at(steps):
+        t = storage
+        for step in steps:
+            options = []
+            stack = [t]
+            while stack:
+                x = stack.pop()
+                if x[0] == "union":
+                    stack += x[1]
+                elif x[0] == "ref":
+                    stack.append(types.refs[x[1]])
+                else:
+                    options.append(x)
+            found = None
+            for x in options:
+                if x[0] == "rec":
+                    found = dict(types.fields[x[1]]).get(step, found)
+                elif x[0] in ("list", "map"):
+                    found = x[1]
+                elif x[0] == "tup" and isinstance(step, int) and step < len(x[1]):
+                    found = x[1][step]
+            if found is None:
+                return None
+            t = found
+        return t
+
+    claimed = []
+    for t in [a for a in arms if a is not None] + [tested] + ([] if dynamic else [union]) + members:
+        if t not in claimed and t[0] not in ("null", "lit"):
+            claimed.append(t)
+    for i, a in enumerate(arms):
+        for j, claim in enumerate(claimed):
+            key = "%d_%d" % (i, j)
+            conforming = types.conforms(value, claim)
+            # An AnyVal converts to other types, checked when run, so accepting one claims nothing.
+            if dynamic and not conforming:
+                continue
+            lines = ["val c%s: %s = %s" % (key, name_of(claim), subject)]
+            output = []
+            if conforming:
+                for n, (t, v, expr, steps) in enumerate(paths(claim, value, "c%s" % key, ())):
+                    if n == 8:
+                        break
+                    leaf = "p%s_%d" % (key, n)
+                    lines.append("val %s: %s = %s" % (leaf, types.text(t), expr))
+                    if t == ("int",):
+                        lines.append("print(toString(%s + 1))" % leaf)
+                        output.append(str(v + 1))
+                    elif t == ("str",):
+                        lines.append("print(toString(length(%s)))" % leaf)
+                        output.append(str(len(v)))
+                    else:
+                        lines.append("print(toString(%s))" % leaf)
+                        output.append(show(v))
+            probes[key] = {"arm": i, "lines": lines, "out": output, "claim": claim, "sound": conforming}
+        # One write through a claimed name, then the original.
+        options = [c for c in claimed if types.conforms(value, c)]
+        rng.shuffle(options)
+        for j, claim in enumerate(options[:2]):
+            targets = [p for p in paths(claim, value, "w%d_%d" % (i, j), ()) if p[3]]
+            if not targets:
+                continue
+            t, v, expr, steps = rng.choice(targets)
+            new = types.value(t, 1)
+            after = copy.deepcopy(value)
+            node = after
+            for step in steps[:-1]:
+                node = node[step]
+            node[steps[-1]] = new
+            stored = storage_at(steps)
+            holds = stored is not None and types.conforms(new, stored)
+            key = "w%d_%d" % (i, j)
+            # An annotation of some other type than the member's or the union's takes a copy of its own.
+            exact = claim == storage or claim == union
+            probes[key] = {"arm": i, "claim": claim, "sound": True, "write": (show(after), holds, exact, show(value)),
+                           "lines": ["val w%d_%d: %s = %s" % (i, j, name_of(claim), subject),
+                                     "%s = %s" % (expr, lin(new)), "print(toString(%s))" % subject],
+                           "out": []}
+
+    order = sorted(probes, key=lambda k: (probes[k]["arm"], "write" in probes[k]))
+    writes = [k for k in order if "write" in probes[k]]
+    # A write is last in its branch, and only one per program: the lines after a write expect the old value.
+    chosen = {}
+    for k in writes:
+        chosen.setdefault(probes[k]["arm"], []).append(k)
+    for keys in chosen.values():
+        for k in keys[1:]:
+            if rng.random() < 0.5:
+                keys[0], k = k, keys[0]
+    single = {keys[0] for keys in chosen.values()}
+    order = [k for k in order if "write" not in probes[k] or k in single]
+
+    def build(keep):
+        taken = taken_arm()
+        unsound = []
+        out, fault = ["A%d" % taken] if taken is not None else [], False
+
+        def body(i, indent):
+            lines = ['print("A%d")' % i]
+            for k in keep:
+                if probes[k]["arm"] == i:
+                    lines += ["%s //@%s" % (l, k) for l in probes[k]["lines"]]
+            return "\n".join(indent + l for l in lines)
+
+        for k in keep:
+            probe = probes[k]
+            if probe["arm"] != taken:
+                continue
+            if not probe["sound"]:
+                unsound.append("val %s = %s" % (name_of(probe["claim"]), show(value)))
+            elif "write" not in probe:
+                out.extend(probe["out"])
+        outcomes = [(out, False)]
+        written = [probes[k] for k in keep if probes[k]["arm"] == taken and "write" in probes[k]]
+        if written:
+            after, holds, exact, before = written[0]["write"]
+            outcomes = [(out + [after], False)] if holds else [(out, True)]
+            if not exact:
+                outcomes.append((out + [before], False))
+        decls = ["type %s = { %s }" % (name, ", ".join('"%s": %s' % (f, types.text(x)) for f, x in fields))
+                 for name, fields in types.fields.items()]
+        if shape == "recursive":
+            decls.append("type U = %s" % " | ".join(types.text(x) for x in members))
+        decls += ["type %s = %s" % (n, types.text(t)) for t, n in named.items()]
+        t0 = arm_names[0]
+        test = "%s is %s" % (subject, t0)
+        lines = []
+        if form in ("match", "arms", "arms-all"):
+            lines.append("match %s" % subject)
+            for i, a in enumerate(arm_names):
+                lines.append("  %s =>" % ("else" if a is None else "is " + a))
+                lines.append(body(i, "    "))
+        elif form == "return":
+            lines += ["if !(%s) then" % test, body(1, "  "), "  return null", body(0, "")]
+        elif form == "return-true":
+            lines += ["if %s then" % test, body(0, "  "), "  return null", body(1, "")]
+        else:
+            condition, first, second = {
+                "not": ("!(%s)" % test, 1, 0),
+                "and": ("%s && length(\"y\") == 1" % test, 0, 1),
+                "or": ("%s || length(\"y\") == 2" % test, 0, 1),
+            }.get(form, (test, 0, 1))
+            lines += ["if %s then" % condition, body(first, "  "), "else", body(second, "  ")]
+        inner = "\n".join("  " + l for line in lines for l in line.split("\n"))
+        if form == "callback":
+            run = ("val f = (u: %s): Null =>\n  range(0, 1).for(z =>\n%s\n    return null\n  )\n  return null\nf(v)"
+                   % (u_name, "\n".join("  " + l for l in inner.split("\n"))))
+        elif form == "generic":
+            run = "val f = <X>(x: X): Null =>\n%s\n  return null\nval g = (u: %s): Null => f(u)\ng(v)" % (inner, u_name)
+        else:
+            run = "val f = (u: %s): Null =>\n%s\n  return null\nf(v)" % (u_name, inner)
+        start = "val s: %s = %s\nval v: %s = s" % (name_of(member), lin(value), u_name)
+        if dynamic:
+            start = "val s: %s = %s\nval v: AnyVal = s" % (name_of(member), lin(value))
+        if decls_needed := ["type %s = %s" % (n, types.text(t)) for t, n in named.items()]:
+            decls = [d for d in decls if d not in decls_needed] + decls_needed
+        text = PROOF_IMPORTS + "\n".join(decls) + "\n" + start + "\n" + run + "\n"
+        return text, outcomes, unsound
+
+    return {"probe": order, "build": build, "form": form}
+
+
 # Open issues a program can reach. Programs that reach one are not run; they are counted by issue.
 KNOWN_OPEN = {
     "#1218": "a discriminated union widened to a larger union and back is copied",
@@ -2252,7 +2687,7 @@ def writes_case(rng):
 
 # ---------------------------------------------------------------- running
 
-FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case}
+FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case}
 
 
 def render(case, keep):
@@ -2304,7 +2739,25 @@ class Runner:
         elif args.runtime:
             self.env["LIN_RUNTIME_LIB"] = args.runtime
 
-    def check(self, text, expect, tag, as_json=False, files=None):
+    def refused(self, text, tag):
+        """The lines the type checker reports errors on."""
+        work = os.path.join(self.args.out, "work", tag)
+        os.makedirs(work, exist_ok=True)
+        src = os.path.join(work, "a.lin")
+        with open(src, "w") as f:
+            f.write(text)
+        try:
+            found = subprocess.run([self.args.lin, "check", src], env=self.env, capture_output=True, text=True,
+                                   errors="replace", timeout=120, cwd=work)
+        except subprocess.TimeoutExpired:
+            return set(), ""
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        log = re.sub(r"\x1b\[[0-9;]*m", "", found.stdout + found.stderr)
+        errors = [block for block in re.split(r"(?m)^(?=\S*Error|\S*Warning|Advice)", log) if "Error" in block[:40]]
+        return ({int(n) for block in errors for n in re.findall(r"a\.lin:(\d+):", block)} if found.returncode else set()), log
+
+    def check(self, text, expect, tag, as_json=False, files=None, faults_ok=False):
         work = os.path.join(self.args.out, "work", tag)
         os.makedirs(work, exist_ok=True)
         try:
@@ -2341,11 +2794,11 @@ class Runner:
                     return "asan", run.stderr[:2000]
                 if run.returncode < 0:
                     return "signal", detail
-                if run.returncode > 0 and "copy" in run.stderr:
+                if run.returncode > 0 and ("copy" in run.stderr or "copied" in run.stderr):
                     continue
                 if not any(got == lines and (run.returncode != 0) == fault for lines, fault in expect):
                     return ("fault" if run.returncode else "wrong"), detail
-                if run.returncode and "AnyVal" not in run.stderr and "out of bounds" not in run.stderr:
+                if run.returncode and not faults_ok and "AnyVal" not in run.stderr and "out of bounds" not in run.stderr:
                     return "fault-without-anyval", detail
             return "ok", ""
         finally:
@@ -2376,10 +2829,35 @@ def main():
     if args.ref:
         ref = Runner(argparse.Namespace(lin=os.path.abspath(args.ref), runtime=None, asan=False, out=args.out))
 
+    def probe(case, keep, tag, with_runner=None):
+        """Drop the probes the checker refuses, then run what it accepts."""
+        with_runner = with_runner or runner
+        keep = list(keep)
+        while True:
+            text, expect, unsound = case["build"](keep)
+            refused, log = with_runner.refused(text, tag)
+            if not refused:
+                break
+            lines = text.split("\n")
+            dropped = {m.group(1) for n in refused if n <= len(lines) for m in [re.search(r"//@(\w+)$", lines[n - 1])] if m}
+            if not dropped:
+                return "rejected", log[:1500], text, keep
+            keep = [k for k in keep if k not in dropped]
+        if unsound:
+            return "unsound", "the checker accepts\n" + "\n".join(unsound), text, keep
+        kind, detail = with_runner.check(text, expect, tag, faults_ok=True)
+        return kind, detail, text, keep
+
     def one(index):
         family = families[index % len(families)]
         case = FAMILIES[family](random.Random("%d:%s:%d" % (args.seed, family, index)))
         keep = list(range(len(case.get("ops", []))))
+        if "probe" in case:
+            kind, detail, text = probe(case, case["probe"], str(index))[:3]
+            if ref and kind not in ("ok", "rejected"):
+                if probe(case, case["probe"], "ref-%d" % index, ref)[0] == "ok":
+                    kind += "+ref-ok"
+            return index, family, kind, detail, text
         try:
             text, expect = render(case, keep)
         except (KeyError, IndexError):
@@ -2414,6 +2892,8 @@ def main():
     def shrink(failure):
         index, family, kind = failure
         case = FAMILIES[family](random.Random("%d:%s:%d" % (args.seed, family, index)))
+        if "probe" in case:
+            return shrink_probes(index, case, kind.split("+")[0])
         if "spec" in case:
             return shrink_spec(index, case, kind.split("+")[0])
         if "code" in case:
@@ -2438,6 +2918,20 @@ def main():
                 f.write(content)
         with open(os.path.join(directory, "expected"), "w") as f:
             f.write("\n".join(expect[0][0]) + "\n")
+
+    def shrink_probes(index, case, kind):
+        keep = probe(case, case["probe"], "shrink-%d" % index)[3]
+        for k in list(keep):
+            candidate = [x for x in keep if x != k]
+            if probe(case, candidate, "shrink-%d" % index)[0] == kind:
+                keep = candidate
+        found = probe(case, keep, "shrink-%d" % index)
+        directory = os.path.join(args.out, "%d.small" % index)
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, "a.lin"), "w") as f:
+            f.write(found[2])
+        with open(os.path.join(directory, "found"), "w") as f:
+            f.write(case["form"] + "\n" + found[1])
 
     def shrink_spec(index, case, kind):
         smaller = True
