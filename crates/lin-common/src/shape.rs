@@ -1,0 +1,30 @@
+//! What an element of a typed container, or a field of a record, may be, for the stores made through
+//! an `AnyVal` name (issue #1082). Codegen emits these as constants and `lin-runtime` reads them.
+
+/// The kinds of value a [`Shape`] accepts.
+pub const NULL: u32 = 1;
+pub const BOOL: u32 = 2;
+pub const INT: u32 = 4;
+pub const FLOAT: u32 = 8;
+pub const STRING: u32 = 16;
+pub const LIST: u32 = 32;
+pub const OBJECT: u32 = 64;
+pub const FUNCTION: u32 = 128;
+
+/// A number of any kind: a whole decimal may go into an integer, and any integer into a decimal.
+pub const NUMBER: u32 = INT | FLOAT;
+
+/// A null `Shape` pointer accepts anything.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub accepts: u32,
+    /// The type tag of the one numeric type accepted, or 0 when there is none or several.
+    pub number: u32,
+    /// The element shape of an accepted list.
+    pub list: *const Shape,
+    /// The value shape of an accepted map.
+    pub map: *const Shape,
+    /// The named descriptor of an accepted record.
+    pub record: *const u8,
+}

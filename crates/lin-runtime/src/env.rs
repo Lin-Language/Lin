@@ -1,5 +1,5 @@
 use crate::string::{LinString, lin_string_from_bytes, lin_string_release};
-use crate::map::{lin_map_alloc, lin_map_set};
+use crate::map::{lin_map_alloc, map_store};
 use crate::tagged::{TaggedVal, TAG_STR, alloc_tagged};
 
 unsafe fn make_lin_string(s: &str) -> *mut LinString {
@@ -58,7 +58,7 @@ pub unsafe extern "C" fn lin_env_environ() -> *mut u8 {
         let mut tv: TaggedVal = std::mem::zeroed();
         tv.tag = TAG_STR;
         tv.payload = v as u64;
-        lin_map_set(map, k, &tv);
+        map_store(map, k, &tv);
         lin_string_release(k);
         lin_string_release(v);
     }
