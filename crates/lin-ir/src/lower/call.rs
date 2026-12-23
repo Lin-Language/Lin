@@ -393,6 +393,11 @@ pub(crate) fn lower_call(
                 if let Some(out) = lower_list_join(spec_name, args, result_type, partial, builder, ctx) {
                     return out;
                 }
+                if spec_name == "indexOf" && !partial {
+                    if let Some(out) = lower_index_of(args, fid, builder, ctx) {
+                        return out;
+                    }
+                }
             }
             // Box concrete args to AnyVal/union params, matching the callee's compiled signature
             // (see imported-function path). A Function-typed argument is only borrowed.

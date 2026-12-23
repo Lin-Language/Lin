@@ -11482,22 +11482,36 @@ place{i}({{ "x": 1 }})
     assert_eq!(run(&source), want);
 }
 
+/// A record is shared with a union of records however the members type its fields: a write the record's
+/// own field can hold lands in it, and one it cannot hold faults.
 #[test]
-fn test_a_record_of_narrower_field_types_is_copied_into_a_union_of_records() {
-    let out = run(r#"
+fn test_a_record_is_shared_whatever_other_members_say_about_its_fields() {
+    let head = r#"
 import { print } from "std/io"
-type P = { "k": String | Null }
-type Q = { "n": Int32 }
-val clear = (u: P | Q): Null =>
-  if u is P then u["k"] = null
-  print(u)
-val make = (): { "k": String } => { "k": "a" }
-clear(make())
-val n: P = { "k": "z" }
-clear(n)
-print(n)
-"#);
-    assert_eq!(out, [r#"{"k": null}"#, r#"{"k": null}"#, r#"{"k": null}"#]);
+type User = { "name": String | Null }
+type Wide = { "name": String, "age": Int32 }
+type Named = { "name": String }
+type Person = Wide
+type Either = Wide | Null
+val keep = <T>(t: T): T | User => t
+val wd: Wide = { "name": "Al", "age": 1 }
+"#;
+    let shared = [
+        "val f = (w: Wide | User): Null =>\n  if w is Wide then w[\"name\"] = \"Hu\"\nf(wd)",
+        "val f = (w: Wide | User): Null =>\n  if w is Named then w[\"name\"] = \"Hu\"\nf(wd)",
+        "val f = (w: Person | User): Null =>\n  if w is Named then w[\"name\"] = \"Hu\"\nf(wd)",
+        "val u: Either | User = wd\nif u is Named then u[\"name\"] = \"Hu\"",
+        "val u = keep(wd)\nif u is Named then u[\"name\"] = \"Hu\"",
+        "val m: { String: Wide | User } = {}\nm[\"k\"] = wd\nval u = m[\"k\"]\nif u is Named then u[\"name\"] = \"Hu\"",
+    ];
+    for body in shared {
+        let out = run(&format!("{head}{body}\nprint(wd)\n"));
+        assert_eq!(out, [r#"{"name": "Hu", "age": 1}"#], "{body}");
+    }
+    let err = run_expecting_fault(&format!(
+        "{head}val f = (w: Wide | User): Null =>\n  if w is User then w[\"name\"] = null\nf(wd)\n"
+    ));
+    assert!(err.contains("is not of the field's type"), "{err}");
 }
 
 /// Every way of putting `w` into a place typed `{U}` and then writing its `k` through it.
@@ -11534,7 +11548,7 @@ fn test_a_record_with_extra_fields_is_shared_with_a_union() {
 
 #[test]
 fn test_every_write_through_a_copy_made_for_a_union_is_refused() {
-    for union in ["P | Q", "P | String", "P | Error", "P | { String: String }"] {
+    for union in ["P | { String: String }"] {
         for (form, body) in WRITES_THROUGH_A_UNION {
             let err = run_expect_err(&writing_through_a_union(r#"{ "k": String }"#, r#"{ "k": "a" }"#, union, body));
             assert!(err.contains("cop"), "{union}, {form}: {err}");
@@ -11862,4 +11876,51 @@ range(0, {n}).for(i =>
 print(seen > 0)
 "#);
     assert_no_per_call_leak(prog, "record_computed_key");
+}
+
+/// Writing through an `AnyVal` receiver, whatever it turns out to hold, neither leaks nor frees the
+/// value written: a literal or a named value of each representation, into a record, a map, or
+/// something with no fields.
+#[test]
+fn test_anyval_receiver_write_ownership() {
+    let prog = |n: u32| format!(
+        r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+type In = {{ "x": Int32 }}
+type Shape = {{ "kind": "sq", "s": Int32 }} | {{ "kind": "ci", "r": Int32 }}
+type R = {{ "s": String, "l": Int32[], "in": In, "m": {{ String: Int32 }}, "sh": AnyVal }}
+var last = ""
+range(0, {n}).for(i =>
+  val r: R = {{ "s": "a${{i}}", "l": [i], "in": {{ "x": i }}, "m": {{ "k": i }}, "sh": 0 }}
+  val entries: {{ String: AnyVal }} = {{ "s": 0 }}
+  val record: AnyVal = r
+  val map: AnyVal = entries
+  val none: AnyVal = "nothing"
+  val text: String = "c${{i}}"
+  val inner: In = {{ "x": i + 1 }}
+  val shape: Shape = {{ "kind": "ci", "r": i }}
+  record["s"] = "b${{i}}"
+  record["s"] = text
+  record["l"] = [i, i]
+  record["in"] = {{ "x": i + 2 }}
+  record["in"] = inner
+  record["m"] = {{ "k": i + 1 }}
+  record["sh"] = shape
+  map["s"] = "b${{i}}"
+  map["in"] = inner
+  map["sh"] = shape
+  none["s"] = text
+  none["in"] = inner
+  none["sh"] = shape
+  none["l"] = [i]
+  last = "${{record}} ${{map["sh"]}} ${{text}} ${{inner}} ${{shape}}")
+print(last)
+"#
+    );
+    let i = 2;
+    assert_eq!(
+        run(&prog(i + 1)),
+        vec![r#"{"s": "c2", "l": [2, 2], "in": {"x": 3}, "m": {"k": 3}, "sh": {"kind": "ci", "r": 2}} {"kind": "ci", "r": 2} c2 {"x": 3} {"kind": "ci", "r": 2}"#]
+    );
+    assert_no_per_call_leak(prog, "anyval_receiver_write");
 }

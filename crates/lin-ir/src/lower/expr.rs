@@ -3456,7 +3456,7 @@ fn lower_boxed_elem_chain(e: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut Lo
 ///  - a sum node into a map is materialised and boxed (`emit_map_set`, sum arm).
 /// (The third carve-out, `sum_slot_store`, rewrites the stored value into a fresh box that the array MOVES in, so
 /// the IR's `IndexSet` already consumes its own temp: nothing to share there.)
-pub(crate) fn index_set_source_stays_owned(obj_ty: &Type, val_ty: &Type) -> bool {
+pub fn index_set_source_stays_owned(obj_ty: &Type, val_ty: &Type) -> bool {
     (is_sealed_scalar_repr(val_ty) && !is_sealed_scalar_array(obj_ty))
         // a sum node stored into a map is materialised into a map and boxed (`emit_map_set`'s sum arm); the node stays owned
         || (matches!(obj_ty, Type::Map { .. }) && crate::repr::sum_type_eligible(val_ty))

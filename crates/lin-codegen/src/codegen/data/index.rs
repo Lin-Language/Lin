@@ -2033,12 +2033,12 @@ impl<'ctx> Codegen<'ctx> {
                         self.builder.position_at_end(ok_b);
                     }
                     let key_str = self.builder.call(self.rt.unbox_ptr, &[key.into()], "iset_key_unbox").try_as_basic_value().unwrap_basic();
-                    self.emit_obj_or_map_set(obj, container, key_str, value, val_ty, obj_ty);
+                    self.emit_obj_or_map_set(obj, container, key_str, value, val_ty, val_repr, obj_ty);
                     self.builder.unconditional_branch(mrg);
                     self.builder.position_at_end(mrg);
                 } else if key.is_pointer_value() {
                     // Statically a string (object) key.
-                    self.emit_obj_or_map_set(obj, container, key, value, val_ty, obj_ty);
+                    self.emit_obj_or_map_set(obj, container, key, value, val_ty, val_repr, obj_ty);
                 } else if key.is_int_value() {
                     // A concrete integer key on a union-typed container: check whether the union
                     // contains an int-keyed Map variant. If so, route through `emit_map_set_int`
@@ -2311,6 +2311,7 @@ impl<'ctx> Codegen<'ctx> {
         key_str: BasicValueEnum<'ctx>,
         value: BasicValueEnum<'ctx>,
         val_ty: &Type,
+        val_repr: &lin_ir::repr::Repr,
         obj_ty: &Type,
     ) {
         // Find a Map{value:elem} variant in the union, if any.
@@ -2336,6 +2337,12 @@ impl<'ctx> Codegen<'ctx> {
             self.emit_map_set(container, key_str, value, val_ty, &Type::TypeVar(u32::MAX), &lin_ir::repr::Repr::boxed_opaque());
             return;
         };
+        // The IR hands the store a reference on a raw heap value unless the store only copies it. A map
+        // keeps that reference; a record or sum node takes its own, so here it is still ours to drop.
+        let raw_value = !Self::is_union_type(val_ty)
+            || val_repr.sumnode_sum_ty().is_some()
+            || val_repr.nullable_sumnode_sum_ty().is_some();
+        let owns_value = value.is_pointer_value() && raw_value && !lin_ir::lower::index_set_source_stays_owned(obj_ty, val_ty);
         // For pure JSON (TypeVar), use the value's type as-is (opaque boxed).
         let elem = if is_json_dynamic { val_ty.clone() } else { elem };
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -2347,9 +2354,17 @@ impl<'ctx> Codegen<'ctx> {
         let mrg = self.context.append_basic_block(llvm_fn, "set_mrg");
         self.builder.conditional_branch(is_map, map_b, obj_b);
         self.builder.position_at_end(map_b);
-        // In the union/nested-map dispatch the value arrives already boxed (a union TaggedVal*), so
-        // there is no packed buffer to keep-pack — pass the fail-safe boxed repr.
-        self.emit_map_set(container, key_str, value, val_ty, &elem, &lin_ir::repr::Repr::boxed_opaque());
+        // A raw sum node needs its repr to be boxed. Anything else takes the fail-safe boxed repr, which
+        // never keep-packs.
+        if val_repr.sumnode_sum_ty().is_some() || val_repr.nullable_sumnode_sum_ty().is_some() {
+            self.emit_map_set(container, key_str, value, val_ty, &elem, val_repr);
+            // `emit_map_set` consumes a nullable node and only copies a plain one.
+            if owns_value && val_repr.sumnode_sum_ty().is_some() {
+                self.emit_release(value, val_ty);
+            }
+        } else {
+            self.emit_map_set(container, key_str, value, val_ty, &elem, &lin_ir::repr::Repr::boxed_opaque());
+        }
         self.builder.unconditional_branch(mrg);
         // A boxed PACKED record (TAG_RECORD): its payload is a sealed struct, NOT a map, so the write
         // goes by name (`lin_record_set_field`); any other non-map payload is a null/scalar and ignored.
@@ -2359,7 +2374,10 @@ impl<'ctx> Codegen<'ctx> {
         let skip_b = self.context.append_basic_block(llvm_fn, "set_skip");
         self.builder.conditional_branch(is_rec, rec_b, skip_b);
         self.builder.position_at_end(rec_b);
-        self.emit_record_set_by_name(container, key_str, value, val_ty, &lin_ir::repr::Repr::boxed_opaque());
+        self.emit_record_set_by_name(container, key_str, value, val_ty, val_repr);
+        if owns_value {
+            self.emit_release(value, val_ty);
+        }
         self.builder.unconditional_branch(mrg);
         self.builder.position_at_end(skip_b);
         // A keep-packed sum node (TAG_SUMNODE): the write goes by name into the node's payload.
@@ -2368,12 +2386,15 @@ impl<'ctx> Codegen<'ctx> {
         let none_b = self.context.append_basic_block(llvm_fn, "set_none");
         self.builder.conditional_branch(is_sum, sum_b, none_b);
         self.builder.position_at_end(sum_b);
-        self.emit_payload_set_by_name("lin_sumnode_set_field", container, key_str, value, val_ty, &lin_ir::repr::Repr::boxed_opaque());
+        self.emit_payload_set_by_name("lin_sumnode_set_field", container, key_str, value, val_ty, val_repr);
+        if owns_value {
+            self.emit_release(value, val_ty);
+        }
         self.builder.unconditional_branch(mrg);
         self.builder.position_at_end(none_b);
         // The receiver holds no object (a string, a number, null): the write is dropped, and the store's +1 on a
         // concrete heap value would otherwise never be released.
-        if value.is_pointer_value() && !Self::is_union_type(val_ty) {
+        if owns_value {
             self.emit_release(value, val_ty);
         }
         self.builder.unconditional_branch(mrg);
