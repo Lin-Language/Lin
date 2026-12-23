@@ -309,11 +309,81 @@ impl Checker {
         } else {
             self.check_expr_node(expr, expected)
         };
-        let typed = self.coerce_literal_dynamic_parts(r?, expected);
+        let mut typed = self.coerce_literal_dynamic_parts(r?, expected);
+        if expected.is_any_val() && matches!(expr, Expr::Array(..) | Expr::If { .. } | Expr::Block(..)) {
+            typed = Self::loosen_dynamic_list(typed);
+        }
         if !crate::compat::mentions_anyval_or_typevar(expected, Some(&self.env)) {
             return self.adopt_joined_type(typed, expected);
         }
         Ok(typed)
+    }
+
+    /// A list literal made as an `AnyVal` has no declared element type: stores into it are not held
+    /// to the types it happens to be built from. A list of scalars states nothing to hold them to.
+    pub(crate) fn loosen_dynamic_list(typed: TypedExpr) -> TypedExpr {
+        let any = Type::TypeVar(u32::MAX);
+        match typed {
+            TypedExpr::Coerce { span, expr, to, .. } if to.is_any_val() => {
+                let expr = Box::new(Self::loosen_dynamic_list(*expr));
+                TypedExpr::Coerce { span, from: expr.ty(), expr, to }
+            }
+            TypedExpr::If { cond, then_br, else_br, result_type, span } => {
+                let (then_ty, else_ty) = (then_br.ty(), else_br.ty());
+                let then_br = Self::loosen_dynamic_list(*then_br);
+                let else_br = Self::loosen_dynamic_list(*else_br);
+                if then_br.ty() == then_ty && else_br.ty() == else_ty {
+                    return TypedExpr::If { cond, then_br: Box::new(then_br), else_br: Box::new(else_br), result_type, span };
+                }
+                let widen = |e: TypedExpr| {
+                    let from = e.ty();
+                    if from.is_any_val() {
+                        Box::new(e)
+                    } else {
+                        Box::new(TypedExpr::Coerce { span: e.span(), from, expr: Box::new(e), to: any.clone() })
+                    }
+                };
+                TypedExpr::If { cond, then_br: widen(then_br), else_br: widen(else_br), result_type: any.clone(), span }
+            }
+            TypedExpr::Block { stmts, expr, ty, span } => {
+                let before = expr.ty();
+                let expr = Self::loosen_dynamic_list(*expr);
+                let ty = if expr.ty() == before { ty } else { expr.ty() };
+                TypedExpr::Block { stmts, expr: Box::new(expr), ty, span }
+            }
+            TypedExpr::MakeArray { elements, spreads, ty: Type::Array(element), span }
+                if !element.is_any_val() && !element.is_flat_scalar() && !matches!(*element, Type::Bool)
+                    && Self::is_plain_data(&element) =>
+            {
+                let elements = elements
+                    .into_iter()
+                    .map(|e| {
+                        let e = Self::loosen_dynamic_list(e);
+                        let from = e.ty();
+                        if from.is_any_val() {
+                            e
+                        } else {
+                            TypedExpr::Coerce { span: e.span(), from, expr: Box::new(e), to: any.clone() }
+                        }
+                    })
+                    .collect();
+                TypedExpr::MakeArray { elements, spreads, ty: Type::Array(Box::new(any)), span }
+            }
+            other => other,
+        }
+    }
+
+    /// Whether every value of `ty` may become an `AnyVal`. A function or a handle must stay visible
+    /// to the check of the slot it is passed to.
+    fn is_plain_data(ty: &Type) -> bool {
+        match ty {
+            Type::Null | Type::Bool | Type::Str | Type::StrLit(_) | Type::IntLit(_) | Type::Never => true,
+            Type::Array(element) => Self::is_plain_data(element),
+            Type::Map { value, .. } => Self::is_plain_data(value),
+            Type::FixedArray(members) | Type::Union(members) => members.iter().all(Self::is_plain_data),
+            Type::Object { fields, .. } => fields.values().all(Self::is_plain_data),
+            other => other.is_flat_scalar() || other.is_any_val(),
+        }
     }
 
     /// True when `expr` is an `AnyVal` variable that an `is` test has shown to be usable as

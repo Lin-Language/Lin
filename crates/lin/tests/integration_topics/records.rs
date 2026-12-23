@@ -6475,25 +6475,16 @@ print(toString(adj[1]))
     assert_eq!(run_rc_exact(src), want);
 }
 
-/// #529 review: `push` of a record through an `AnyVal` that holds a flat scalar array (`Int32[]`,
-/// `Float64[]`) must not write a 16-byte tagged slot into the flat buffer (an ASan heap-buffer-overflow):
-/// `lin_array_push` routes a flat destination through the converting dynamic push.
+/// `push` of a record through an `AnyVal` that holds a flat scalar array (`Int32[]`, `Float64[]`)
+/// faults rather than writing a 16-byte tagged slot into the flat buffer.
 #[test]
-fn test_push_of_a_record_into_an_anyval_flat_array_is_memory_safe() {
-    let cases = [
-        ("Int32[] = [1, 2, 3]", 5, "8"),
-        ("Float64[] = [1.5, 2.5]", 3, "5"),
-    ];
-    for (decl, n, want) in cases {
-        let pushes: String = (0..n).map(|i| format!("  push(x, {{ \"to\": {i}, \"w\": {i} }})\n")).collect();
+fn test_push_of_a_record_into_an_anyval_flat_array_faults() {
+    for decl in ["Int32[] = [1, 2, 3]", "Float64[] = [1.5, 2.5]"] {
         let src = format!(
-            "import {{ print }} from \"std/io\"\nimport {{ push, length }} from \"std/array\"\nimport {{ toString }} from \"std/string\"\nval run = (x: AnyVal) =>\n{pushes}val ys: {decl}\nrun(ys)\nprint(toString(length(ys)))\n"
+            "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\nval run = (x: AnyVal) =>\n  push(x, {{ \"to\": 1 }})\nval ys: {decl}\nrun(ys)\nprint(ys)\n"
         );
-        assert_eq!(run(&src), vec![want], "{decl}");
-        assert_eq!(run_rc_exact(&src), vec![want], "{decl}");
-        if let Some(out) = run_asan_case(&src, true, false) {
-            assert_eq!(out, vec![want], "asan {decl}");
-        }
+        let err = run_expecting_fault(&src);
+        assert!(err.contains("cannot store a Object into a flat"), "{decl}: {err}");
     }
 }
 

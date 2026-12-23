@@ -7193,3 +7193,50 @@ print(out)
 "#);
     assert_eq!(out, vec!["[]"]);
 }
+
+#[test]
+fn test_a_list_literal_made_as_anyval_takes_any_value() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+var t: AnyVal = [1, "x"]
+t[1] = { "a": 1 }
+print(t)
+val n: AnyVal = [["a"]]
+push(n, 1)
+push(n[0], 2)
+print(n)
+val o: AnyVal = { "l": ["a"], "d": [["b"]] }
+push(o["l"], 1)
+push(o["d"][0], 3)
+print(o)
+val rows: AnyVal = [{ "n": ["a"] }]
+push(rows[0]["n"], 1)
+push(rows, 7)
+print(rows)
+val take = (v: AnyVal) =>
+  push(v, true)
+  print(v)
+take(["a"])
+take(if true then [["a"]] else [["b"]])
+val c: AnyVal = if true then ["a"] else ["b"]
+push(c, 1)
+print(c)
+val h: AnyVal[] = [["a"], { "x": ["y"] }]
+push(h[0], 1)
+push(h[1]["x"], 2)
+print(h)
+"##;
+    assert_eq!(
+        run(src),
+        vec![
+            "[1, {\"a\": 1}]",
+            "[[\"a\", 2], 1]",
+            "{\"l\": [\"a\", 1], \"d\": [[\"b\", 3]]}",
+            "[{\"n\": [\"a\", 1]}, 7]",
+            "[\"a\", true]",
+            "[[\"a\"], true]",
+            "[\"a\", 1]",
+            "[[\"a\", 1], {\"x\": [\"y\", 2]}]",
+        ]
+    );
+}
