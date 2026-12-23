@@ -7594,7 +7594,7 @@ print("done")
     let list = "Runtime error: the value stored in the list is not of the list's element type";
     let flat = "Runtime error: cannot store a String into a flat Int32 array";
     let map = "Runtime error: the value stored in the map is not of the map's element type";
-    let field = "Runtime error: the value written to the record field `a` is not of the field's type";
+    let field = "Runtime error: the value written to the record field `a` is not of the field's type. For parsed data, decode into a type that allows the value with `T.fromJson(value)`";
     let record = "Runtime error: cannot push a non-record value into a sealed-ptr record array";
     let mut expected: Vec<String> = [
         ("push list", flat),

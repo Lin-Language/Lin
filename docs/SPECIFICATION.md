@@ -934,6 +934,10 @@ val acc: Acc = { "balance": 5, "owner": "ann" }
 ident(acc)["owner"]    // "ann": the result is an Acc
 ```
 
+An inline record annotation on a generic function's parameter is the same: `(h: { "p": T, "q": Int32 })` in a
+function generic over `T` shares the caller's record, so a write to `h["q"]` reaches it. (An array or map of generic
+inline records takes the declared type.)
+
 This holds for direct calls, a function named as an argument (`accs.map(ident)`), `e => ident(e)`, calls across
 modules, default arguments, recursion, `&` parameters, overloads and `async`. The parameter shares the caller's
 record, so a write through it reaches the caller's record whatever other fields that record has.
@@ -1378,6 +1382,8 @@ A nested write whose intermediate is a stored **array** (`m[k][i] = v` over `{ K
 - Array element access on `T[]` has type `T` (the static type does not include `Null`; the runtime error is the contract for OOB).
 
 An `AnyVal` value is **not** implicitly convertible to a concrete structured object type (an object with a required, non-nullable field). Binding or passing an `AnyVal` value where such a type is expected is a compile-time error; convert it explicitly with `fromJson` (validated decode, `std/json`) or narrow it with `is`/`has` (runtime tag checks). `AnyVal → AnyVal` and `AnyVal` flowing into scalars/handles/buffers/open objects remain permissive. See ADR-009, and ADR-028.
+
+Use `is` to test a value you already have, and `T.fromJson(value)` to load data: it converts the data into `T`, or returns an `Error` saying what did not match. An `Error` given to `fromJson`, such as a failed `readJson` or `fetchJson`, comes back unchanged; where `T` declares a `type` field it is first decoded as data.
 
 Nor is it convertible to a type holding a list that would be read without being converted. A list of numbers or records is read as a packed buffer, while the same list behind `AnyVal` may hold tagged values or numbers of another width. Passing an `AnyVal` to a plain `T[]` converts a copy of that one list, so `Int32[]`, `Float64[]` and `User[]` are accepted. It is a compile-time error where a list sits anywhere else: inside another list (`Int32[][]`), as a number list in a union (`Int64[] | Null`), or as a number or record list in a tuple element or a record field. A list of maps counts in the same way. `String[] | Null` and `User[] | Null` are accepted. Either test the value with `is T` first or decode it with `T.fromJson(v)`, naming the type with `type T = ...`.
 

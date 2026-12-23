@@ -8,7 +8,7 @@
 //! `AnyVal` are shared.
 
 use crate::array::{lin_array_alloc, lin_array_get_tagged, lin_push_dyn, LinArray, SEALED_ARRAY_TAG, SEALED_PTR_ARRAY_TAG};
-use crate::decode::{decode, Desc};
+use crate::decode::{is_error, passes_through, decode, Desc};
 use crate::map::LinMap;
 use crate::string::LinString;
 use crate::tagged::*;
@@ -211,14 +211,19 @@ unsafe fn typed_entries(value: *const TaggedVal, layout: *const Layout) -> *mut 
 /// `lin_from_json`, giving a successful result the storage of the target type.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_from_json_typed(value: *const u8, desc: *const u8, layout: *const Layout) -> *mut u8 {
+    let d = Desc { base: desc };
+    if passes_through(value, &d) {
+        return lin_tagged_clone(value);
+    }
     let mut path = String::from("$");
-    match decode(value, &Desc { base: desc }, 0, &mut path, false) {
+    match decode(value, &d, 0, &mut path, false) {
         Ok(None) => typed_value(value as *const TaggedVal, layout),
         Ok(Some(converted)) => {
             let out = typed_value(converted as *const TaggedVal, layout);
             lin_tagged_release(converted);
             out
         }
+        Err(_) if is_error(value) => lin_tagged_clone(value),
         Err(msg) => crate::fs::make_decode_error(&msg, &path),
     }
 }
