@@ -7568,18 +7568,25 @@ fn test_writes_through_a_narrowed_record_reach_the_value() {
     let parsed_list_path = workspace_root().join("target/anyval_narrowed_writes_list.json");
     // Parsed records list their fields in key order; a `P` declared in that order shares them.
     let parsed = (
-        r#"{ "id": Int32, "rec": In, "s": String, "tags": Int32[], "w": In | Null }"#,
-        r#"{"id": 1, "rec": {"k": 1, "v": "x"}, "s": "a", "tags": [1], "w": {"k": 2, "v": "y"}}"#,
-        &[r#"["id"] = 9"#, r#"["rec"]["k"] = 8"#, r#"["s"] = "z""#, r#"["w"] = null"#][..],
-        &[r#"push(@["tags"], 7)"#][..],
-        r#"{"id": 9, "rec": {"k": 8, "v": "x"}, "s": "z", "tags": [1, 7], "w": null}"#,
+        r#"{ "id": Int32, "rec": In, "recs": In[], "s": String, "tags": Int32[], "w": In | Null }"#,
+        r#"{"id": 1, "rec": {"k": 1, "v": "x"}, "recs": [{"k": 1, "v": "x"}], "s": "a", "tags": [1], "w": {"k": 2, "v": "y"}}"#,
+        &[r#"["id"] = 9"#, r#"["rec"]["k"] = 8"#, r#"["recs"][0]["k"] = 11"#, r#"["s"] = "z""#, r#"["w"] = null"#][..],
+        &[r#"push(@["tags"], 7)"#, r#"push(@["recs"], { "k": 3, "v": "c" })"#][..],
+        r#"{"id": 9, "rec": {"k": 8, "v": "x"}, "recs": [{"k": 11, "v": "x"}, {"k": 3, "v": "c"}], "s": "z", "tags": [1, 7], "w": null}"#,
     );
     let typed = (
-        r#"{ "id": Int32, "m": { String: Int32 }, "rec": In, "recs": In[], "s": String, "tags": Int32[], "w": In | Null }"#,
-        r#"{"id": 1, "m": {"a": 1}, "rec": {"k": 1, "v": "x"}, "recs": [{"k": 1, "v": "x"}], "s": "a", "tags": [1], "w": {"k": 2, "v": "y"}}"#,
-        &[r#"["id"] = 9"#, r#"["m"]["b"] = 2"#, r#"["rec"]["k"] = 8"#, r#"["recs"][0]["k"] = 11"#, r#"["s"] = "z""#, r#"["w"] = null"#][..],
-        &[r#"push(@["tags"], 7)"#, r#"push(@["recs"], { "k": 3, "v": "c" })"#][..],
-        r#"{"id": 9, "m": {"a": 1, "b": 2}, "rec": {"k": 8, "v": "x"}, "recs": [{"k": 11, "v": "x"}, {"k": 3, "v": "c"}], "s": "z", "tags": [1, 7], "w": null}"#,
+        r#"{ "id": Int32, "m": { String: Int32 }, "rec": In, "recs": In[], "s": String, "tags": Int32[], "w": In | Null, "o": String | Null, "wide": Int64[], "f": Float64[], "ss": String[], "n": Int32[][] }"#,
+        r#"{"id": 1, "m": {"a": 1}, "rec": {"k": 1, "v": "x"}, "recs": [{"k": 1, "v": "x"}], "s": "a", "tags": [1], "w": {"k": 2, "v": "y"}, "o": null, "wide": [1], "f": [1.5], "ss": ["a"], "n": [[1]]}"#,
+        &[r#"["id"] = 9"#, r#"["m"]["b"] = 2"#, r#"["rec"]["k"] = 8"#, r#"["recs"][0]["k"] = 11"#, r#"["s"] = "z""#, r#"["w"] = null"#, r#"["o"] = "set""#][..],
+        &[
+            r#"push(@["tags"], 7)"#,
+            r#"push(@["recs"], { "k": 3, "v": "c" })"#,
+            r#"push(@["wide"], 7i64)"#,
+            r#"push(@["f"], 2.5)"#,
+            r#"push(@["ss"], "b")"#,
+            r#"push(@["n"][0], 3)"#,
+        ][..],
+        r#"{"id": 9, "m": {"a": 1, "b": 2}, "rec": {"k": 8, "v": "x"}, "recs": [{"k": 11, "v": "x"}, {"k": 3, "v": "c"}], "s": "z", "tags": [1, 7], "w": null, "o": "set", "wide": [1, 7], "f": [1.5, 2.5], "ss": ["a", "b"], "n": [[1, 3]]}"#,
     );
     for (from_json, (ty, data, sets, pushes, after)) in [(true, parsed), (false, typed)] {
         let writes = |name: &str, indent: &str| -> String {
@@ -7610,6 +7617,10 @@ fn test_writes_through_a_narrowed_record_reach_the_value() {
                 ("list", true, "editFirst(x)\n".to_string()),
                 ("bind", false, format!("val p: P = x\n{}", writes("p", ""))),
                 ("push", false, format!("val acc: P[] = []\npush(acc, x)\n{}", writes("acc[0]", ""))),
+                ("listBind", true, format!("val l: L = x\nval p: P = l[0]\n{}", writes("p", ""))),
+                ("direct", false, writes("x", "")),
+                ("listDirect", true, writes("x[0]", "")),
+                ("twice", false, format!("val p: P = x\nval q: P = x\n{}", writes("p", ""))),
             ] {
                 let name = format!("{form}{}", if by_match { "Match" } else { "If" });
                 let narrowed = if list { "L" } else { "P" };
