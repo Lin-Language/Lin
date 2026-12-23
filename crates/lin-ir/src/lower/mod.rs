@@ -342,7 +342,7 @@ pub fn lower_entry_module_with_imports(
     // ctx.pending_functions (drained below).
     let adapters = std::mem::take(&mut ctx.pending_adapters);
     for spec in &adapters {
-        lower_adapter(spec, &mut ctx);
+        lower_adapter(spec, None, &mut ctx);
     }
 
     // Compile nested functions collected during lowering.
@@ -892,7 +892,7 @@ pub fn lower_import_module_with_imports(
     // Synthesize default-argument adapters for exported functions.
     let adapters = std::mem::take(&mut ctx.pending_adapters);
     for spec in &adapters {
-        lower_adapter(spec, &mut ctx);
+        lower_adapter(spec, None, &mut ctx);
     }
 
     // Collect all lifted/nested functions produced during lowering.

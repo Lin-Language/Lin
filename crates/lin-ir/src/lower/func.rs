@@ -104,7 +104,7 @@ pub(crate) fn register_default_adapters(
 /// and whose body is a block that binds each remaining parameter to its default expression and
 /// then calls the real function with the full argument list. Reusing `TypedExpr` means the
 /// normal lowering path handles RC, coercion, and chained/earlier-param default references.
-pub(crate) fn lower_adapter(spec: &AdapterSpec, ctx: &mut LowerCtx) {
+pub(crate) fn lower_adapter(spec: &AdapterSpec, nested: Option<&NestedAdapter>, ctx: &mut LowerCtx) {
     let AdapterSpec { adapter_fid, symbol, real_slot, real_fn_ty, params, arity, ret_type, span } = spec;
     let span = *span;
 
@@ -158,23 +158,47 @@ pub(crate) fn lower_adapter(spec: &AdapterSpec, ctx: &mut LowerCtx) {
         span,
     };
 
-    // Lower through the normal function path under the adapter's forced id and symbol.
-    // Adapters never capture (they only reference the real function via global_fn_slots and
-    // their own params), so `captures` is empty and the function is non-closure.
+    // Lower through the normal function path under the adapter's forced id. The adapter of a
+    // top-level function captures nothing. A local function's adapter is a closure over the same
+    // captures, so its defaults can read them and it shares the env its entry is called with.
     let mut host = FuncBuilder::new(
         ctx.alloc_func_id(), None, vec![], false, Type::Null, ctx.intrinsics.clone(),
     );
+    let (name, forced_ret, captures) = match nested {
+        Some(n) => {
+            host.slots = n.builder.slots.clone();
+            host.temp_types = n.builder.temp_types.clone();
+            host.temp_count = n.builder.temp_count;
+            host.cell_slots = n.builder.cell_slots.clone();
+            host.local_direct_fns = n.builder.local_direct_fns.clone();
+            host.local_direct_fns.insert(NESTED_SELF_SLOT, n.call.clone());
+            (None, Some(n.call.ret.clone()), n.captures)
+        }
+        None => (Some(symbol.as_str()), None, &[][..]),
+    };
     lower_function_expr_with_id(
         Some(*adapter_fid),
-        None,
-        Some(symbol.as_str()),
+        forced_ret,
+        name,
         &adapter_params,
         &body,
         ret_type,
-        &[],
+        captures,
         &mut host,
         ctx,
     );
+}
+
+/// The slot a local function's default adapter calls the function through; no binding has it.
+const NESTED_SELF_SLOT: usize = usize::MAX;
+
+/// What the default adapters of a local function share with it.
+pub(crate) struct NestedAdapter<'a> {
+    captures: &'a [Capture],
+    /// The function the local one is defined in, where its captures are read.
+    builder: &'a FuncBuilder,
+    /// The direct call of the local function, passing the adapter's own env on.
+    call: super::SelfCall,
 }
 
 /// ADR-036: lower each test `replace` body to a top-level definition under the export's
@@ -814,6 +838,7 @@ pub(crate) fn lower_function_expr_with_id(
         }
     }
 
+    let compiled_ret = effective_ret.clone();
     inner_builder.ret_ty = effective_ret;
     let inner_fn = inner_builder.finish();
     ctx.pending_functions.push(inner_fn);
@@ -821,6 +846,23 @@ pub(crate) fn lower_function_expr_with_id(
     // Restore the outer function's packed-elem views before the capture-reads below — they run in
     // the outer builder and consult `packed_elem_slots` to materialize a captured element view.
     ctx.packed_elem_slots = saved_packed_elem_slots;
+
+    // A top-level function's adapters were registered before its body was lowered. A local
+    // one's are built here, where its captures are in scope.
+    if params.iter().any(|p| p.default.is_some()) && !ctx.default_descriptors.contains_key(&fid) {
+        let queued = ctx.pending_adapters.len();
+        register_default_adapters(fid, NESTED_SELF_SLOT, "", params, ret_type, body.span(), ctx);
+        let call = super::SelfCall {
+            slot: NESTED_SELF_SLOT,
+            fid,
+            is_closure,
+            params: params.iter().map(|p| p.ty.clone()).collect(),
+            ret: compiled_ret,
+        };
+        for spec in ctx.pending_adapters.split_off(queued) {
+            lower_adapter(&spec, Some(&NestedAdapter { captures, builder, call: call.clone() }), ctx);
+        }
+    }
 
     // In the outer function, emit a MakeClosure instruction.
     //
