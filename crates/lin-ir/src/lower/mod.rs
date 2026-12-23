@@ -198,6 +198,9 @@ pub fn lower_entry_module_with_imports(
                 if params.len() == 1 && is_object_spec(n, "fromEntries", module.spec_origins.get(slot)) {
                     ctx.from_entries_spec_slots.insert(*slot);
                 }
+                if is_object_spec(n, "values", module.spec_origins.get(slot)) {
+                    ctx.values_spec_slots.insert(*slot);
+                }
                 if is_flat_producer_spec_name(n)
                     && module.spec_origins.get(slot).map(|o| o == "std/iter" || o == "std/array").unwrap_or(false)
                 {
@@ -812,6 +815,9 @@ pub fn lower_import_module_with_imports(
             if is_object_spec(name, "fromEntries", module.spec_origins.get(slot)) {
                 ctx.from_entries_spec_slots.insert(*slot);
             }
+            if is_object_spec(name, "values", module.spec_origins.get(slot)) {
+                ctx.values_spec_slots.insert(*slot);
+            }
             // See `lower_module`: tag a monomorphized flat-producer spec so its result reads flat.
             if is_flat_producer_spec_name(name)
                 && module.spec_origins.get(slot).map(|o| o == "std/iter" || o == "std/array").unwrap_or(false)
@@ -1115,6 +1121,9 @@ pub(crate) struct LowerCtx {
     entries_spec_slots: std::collections::HashSet<usize>,
     /// Slots of the specialisations of `std/object`'s `fromEntries(pairs)`.
     from_entries_spec_slots: std::collections::HashSet<usize>,
+    values_spec_slots: std::collections::HashSet<usize>,
+    /// The `values(m)` calls, by span, whose loop may read `m` itself ([`mark_map_values_view`]).
+    map_values_views: std::collections::HashSet<lin_common::Span>,
     /// Slots of monomorphized FLAT-PRODUCER specs (`range`/`map`/`filter`/`arrayAllocate`/
     /// `arrayAllocateFilled`) that resolve via `global_fn_slots` (rehomed local specs, e.g.
     /// `arrayAllocateFilled$Int32`). `is_provably_flat_producer` consults this so a combinator
@@ -1261,6 +1270,8 @@ impl LowerCtx {
             view_slot_count: 0,
             entries_spec_slots: Default::default(),
             from_entries_spec_slots: Default::default(),
+            values_spec_slots: Default::default(),
+            map_values_views: Default::default(),
             flat_producer_spec_slots: std::collections::HashSet::new(),
             range2_spec_slots: std::collections::HashSet::new(),
             range3_spec_slots: std::collections::HashSet::new(),

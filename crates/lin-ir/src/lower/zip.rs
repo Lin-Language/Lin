@@ -264,6 +264,82 @@ fn is_entries(func: &TypedExpr, ctx: &LowerCtx) -> bool {
         || other_library_callee(func, ctx).is_some_and(|sym| sym.split('$').next() == Some("std_object_entries"))
 }
 
+/// The map of `values(m)` over a typed map with union or numeric values.
+pub(crate) fn map_values_source<'a>(e: &'a TypedExpr, ctx: &LowerCtx) -> Option<&'a TypedExpr> {
+    let TypedExpr::Call { func, args, partial: false, .. } = e else { return None };
+    values_map_arg(func, args, ctx)
+}
+
+fn values_map_arg<'a>(func: &TypedExpr, args: &'a [TypedExpr], ctx: &LowerCtx) -> Option<&'a TypedExpr> {
+    let is_values = matches!(func, TypedExpr::LocalGet { slot, .. } if ctx.values_spec_slots.contains(slot))
+        || other_library_callee(func, ctx).is_some_and(|sym| sym.split('$').next() == Some("std_object_values"));
+    let [map] = args else { return None };
+    let Type::Map { value, .. } = map.ty() else { return None };
+    (is_values && (is_union_ty(&value) || value.is_integer() || *value == Type::Float64)).then_some(map)
+}
+
+/// The list `values(m)` of a map with union values, copied in the runtime: its slots are tagged, as
+/// the library function's pushes would leave them, without a box per value on the way.
+pub(crate) fn lower_union_map_values(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    result_type: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    let map = values_map_arg(func, args, ctx)?;
+    if !matches!(map.ty(), Type::Map { value, .. } if is_union_ty(&value)) {
+        return None;
+    }
+    let map = lower_expr(map, builder, ctx);
+    let dst = builder.alloc_temp(result_type.clone());
+    builder.emit(Instruction::Call {
+        dst,
+        callee: CallTarget::Named("lin_map_values".to_string()),
+        args: vec![map],
+        ret_ty: result_type.clone(),
+    });
+    Some(dst)
+}
+
+/// For a chain `func(args)` over `values(m)`: record whether its loop may read `m` as it goes, which
+/// is when no callback can write a map, since `values` is what the map held when it was called.
+pub(crate) fn mark_map_values_view(func: &TypedExpr, args: &[TypedExpr], builder: &FuncBuilder, ctx: &mut LowerCtx) {
+    let Some(name) = callee(func, builder, ctx) else { return };
+    if !matches!(name.as_str(), "for" | "map" | "filter" | "reduce" | "some" | "every" | "find" | "while") {
+        return;
+    }
+    if let Some(list) = args.first() {
+        mark_map_values_chain(list, args.iter().skip(1).collect(), builder, ctx);
+    }
+}
+
+/// [`mark_map_values_view`] for the list a loop walks, `callbacks` being what that loop runs itself.
+pub(crate) fn mark_map_values_chain<'a>(
+    list: &'a TypedExpr,
+    mut callbacks: Vec<&'a TypedExpr>,
+    builder: &FuncBuilder,
+    ctx: &mut LowerCtx,
+) {
+    let mut cur = peel_combinator_coerce(list, builder, ctx);
+    while let Some(found) = link(cur, builder, ctx) {
+        callbacks.push(&found.args[1]);
+        cur = peel_combinator_coerce(&found.args[0], builder, ctx);
+    }
+    if map_values_source(cur, ctx).is_none() {
+        return;
+    }
+    let writes = callbacks.into_iter().any(|arg| match arg.ty() {
+        Type::Function { .. } => terminal_effects(arg, &[], builder, ctx).writes_maps(),
+        _ => ctx.effects.of_body(&[], arg).writes_maps(),
+    });
+    if writes {
+        ctx.map_values_views.remove(&cur.span());
+    } else {
+        ctx.map_values_views.insert(cur.span());
+    }
+}
+
 /// The symbol of a standard library export outside `std/iter` and `std/array`, such as `join`.
 fn other_library_callee(func: &TypedExpr, ctx: &LowerCtx) -> Option<String> {
     let TypedExpr::LocalGet { slot, .. } = func else { return None };

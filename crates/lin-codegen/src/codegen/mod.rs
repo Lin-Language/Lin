@@ -2748,6 +2748,14 @@ impl<'ctx> Codegen<'ctx> {
                             // string and store them in `slice_byte_map[dst]`. The real LLVM result
                             // placeholder is a null ptr (the temp is never used directly).
                             if let CallTarget::Named(name) = callee {
+                                if name == "lin_map_raw_value_at" && self.scratch_candidates.contains(dst) {
+                                    let map = temp_map[&args[0]];
+                                    let at = temp_map[&args[1]].into_int_value();
+                                    let slot = self.read_into_stack("lin_map_raw_value_words", map, at);
+                                    self.scratch_temps.insert(*dst);
+                                    temp_map.insert(*dst, slot.into());
+                                    continue;
+                                }
                                 if (name == "lin_string_byte_slice"
                                     || name == "std_string_substringBytes")
                                     && args.len() == 3

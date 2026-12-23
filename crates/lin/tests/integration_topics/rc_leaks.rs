@@ -12162,3 +12162,144 @@ print("${{range(0, {n}).reduce(0, (acc, i) => (acc + round(i)) % 100000)}}")
     assert!(build_ir(&prog(4)).contains("@lin_array_get_value("), "the element reads no longer use stack storage");
     assert_no_per_call_leak(prog, "union_elem_slot");
 }
+
+/// `values(m)` and `entries(m)` loops over union values read the map as they go, into stack storage,
+/// and a value the body stores or returns keeps its own reference.
+#[test]
+fn test_union_map_values_loop_reads_the_map_without_a_list() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for, map, filter, reduce, some, every, find }} from "std/iter"
+import {{ values, entries }} from "std/object"
+import {{ push, length }} from "std/array"
+
+type R = {{ "n": Int32, "name": String }}
+
+val show = (v: R | String): String => if v is String then v else v["name"]
+val size = (v: R | String): Int32 => if v is String then 1 else v["n"]
+
+val keep = (m: {{ String: R | String }}): R | String | Null => m.values().find(v => v is R)
+
+val round = (i: Int32): String =>
+  val m: {{ String: R | String }} = {{ "a": "s${{i}}", "b": {{ "n": i, "name": "r${{i}}" }} }}
+  val kept: (R | String)[] = []
+  m.values().for(v => kept.push(v))
+  m.entries().for(([k, v]) => kept.push(v))
+  val big = m.values().filter(v => v is R)
+  val total = m.values().map(v => size(v)).reduce(0, (a, x) => a + x)
+  val hit = m.values().some(v => v is String)
+  val all = m.values().every(v => v is R)
+  val first = keep(m)
+  val text = m.values().reduce("", (a, v) => "${{a}}${{show(v)}};")
+  val e: {{ String: R | String }} = {{}}
+  e.values().for(v => kept.push(v))
+  val none = e.values().map(v => show(v)).length()
+  val tail = if first == null then "" else show(first)
+  val list = m.values()
+  m["a"] = "changed"
+  list.push("more")
+  val listed = list.reduce("", (a, v) => "${{a}}${{show(v)}},")
+  return "${{listed}}${{text}}${{kept.length()}},${{big.length()}},${{total}},${{hit}},${{all}},${{tail}},${{none}}"
+
+print(range(0, {n}).map(i => round(i)).reduce("", (a, s) => s))
+print(round(7))
+"#
+        )
+    };
+    assert_eq!(run(&prog(4)), vec!["s3,r3,more,s3;r3;4,1,4,true,false,r3,0", "s7,r7,more,s7;r7;4,1,8,true,false,r7,0"]);
+    let ir = build_ir(&prog(4));
+    assert!(ir.contains("@lin_map_raw_value_words("), "the value read no longer uses stack storage");
+    assert!(ir.contains("@lin_map_values("), "`values` of a union map boxes each value again");
+    // The function's closure wrapper is the one caller left.
+    let mut function = "";
+    for line in ir.lines() {
+        if line.starts_with("define ") {
+            function = line;
+        }
+        let calls = line.contains("call ") && line.contains("@\"values$");
+        assert!(!calls || function.contains("__cls_wrap"), "a values() loop builds the list again: {line}");
+    }
+    assert_no_per_call_leak(prog, "union_values_loop");
+}
+
+/// A loop over `values(m)` sees the map as it was when `values` was called: a body that changes the
+/// map, through any name for it, or that replaces the variable holding it, walks a list.
+#[test]
+fn test_union_map_values_loop_that_changes_the_map() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for, map, reduce }} from "std/iter"
+import {{ values, entries }} from "std/object"
+
+type R = {{ "n": Int32 }}
+
+val show = (v: R | String): String => if v is String then v else "R${{v["n"]}}"
+val all = (m: {{ String: R | String }}): String => m.values().reduce("", (a, v) => "${{a}}${{show(v)}};")
+
+val round = (i: Int32): String =>
+  val m: {{ String: R | String }} = {{ "b": {{ "n": i }}, "a": "x${{i}}" }}
+  val other = m
+  var seen = ""
+  m.values().for(v =>
+    other["b"] = "new${{i}}"
+    other["a"] = {{ "n": 9 }}
+    other["c${{show(v)}}"] = "added"
+    seen = "${{seen}}${{show(v)}};"
+  )
+  var w: {{ String: R | String }} = {{ "p": "p${{i}}", "q": "q${{i}}" }}
+  w.values().for(v =>
+    w = {{ "z": "z" }}
+    seen = "${{seen}}${{show(v)}};"
+  )
+  var u: {{ String: R | String }} = {{ "p": "p${{i}}", "q": {{ "n": i }} }}
+  u.values().for(v =>
+    u = {{}}
+    seen = "${{seen}}${{show(v)}};"
+  )
+  m.values().for(v => if v is R then v["n"] = v["n"] + 1 else null)
+  return "${{seen}}${{all(m)}}"
+
+print(range(0, {n}).map(i => round(i)).reduce("", (a, s) => s))
+"#
+        )
+    };
+    assert_eq!(run(&prog(4)), vec!["R3;x3;p3;q3;p3;R3;new3;R10;added;added;"]);
+    assert_no_per_call_leak(prog, "union_values_changed");
+    if let Some(out) = run_asan_case(&prog(4), true, true) {
+        assert_eq!(out, vec!["R3;x3;p3;q3;p3;R3;new3;R10;added;added;"]);
+    }
+}
+
+#[test]
+fn test_union_tuple_element_read_into_stack_storage() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, map, reduce }} from "std/iter"
+import {{ push, length }} from "std/array"
+
+type R = {{ "n": Int32, "name": String }}
+
+val size = (v: R | String): Int32 => if v is String then 1 else v["n"]
+
+val round = (i: Int32): String =>
+  val t: [Int32, R | String, R | String] = [i, {{ "n": i, "name": "r${{i}}" }}, "s${{i}}"]
+  val kept: (R | String)[] = []
+  val total = size(t[1]) + size(t[2])
+  kept.push(t[1])
+  kept.push(t[2])
+  return "${{total}} ${{kept}}"
+
+print(range(0, {n}).map(i => round(i)).reduce("", (a, s) => s))
+"#
+        )
+    };
+    assert_eq!(run(&prog(4)), vec![r#"4 [{"n": 3, "name": "r3"}, "s3"]"#]);
+    assert!(build_ir(&prog(4)).contains("@lin_array_get_value("), "the tuple read boxes its element again");
+    assert_no_per_call_leak(prog, "union_tuple_stack");
+    if let Some(out) = run_asan_case(&prog(4), true, true) {
+        assert_eq!(out, vec![r#"4 [{"n": 3, "name": "r3"}, "s3"]"#]);
+    }
+}
