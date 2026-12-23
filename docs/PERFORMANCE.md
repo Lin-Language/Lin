@@ -572,7 +572,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Second read of a record in a map.** In one block, `m[k]` read again with nothing written in between, and only inspected, is the first read with another reference, not a second lookup | `lin-ir/src/redundant_read.rs` | | `m[k]["n"] = m[k]["n"] + 1` 20 to 12 ns; `micro_map_record_update` |
 | **Integer sort keys.** A flat `Int32`/`Int64` key array is sorted as packed `(key - min, index)` words: `sort_unstable` below 1500 keys, 11-bit LSD radix passes above (constant digits skipped); already ascending or strictly descending keys are answered in one scan. Keys too wide to pack keep the pair sort | runtime | | analytics 749 → 536 ms |
 | **Typed `sum`/`product`** overloads | stdlib | #732 | |
-| **Chains ending in `sum`/`product`.** `filter`/`map` chains followed by `.sum()` or `.product()` fold inside the chain's loop, so no list is built | lowering `lower_fused_total` | | `filter().map().sum()` 20 to 5 ms |
+| **Chains ending in `sum`/`product`.** `filter`/`map` chains followed by `.sum()` or `.product()` fold inside the chain's loop, so no list is built. Not after `flatMap` (the fused loop builds each inner list: `flatMap().sum()` went 23 to 237 ms), nor for a float chain with a `filter` (the skipping fold waits on an addition per element: `filter().sum()` over 10,000 `Float64`, 31 to 108 ms) | lowering `lower_fused_total` | | `filter().map().sum()` 20 to 5 ms |
 | **Capture-free local functions are called by name**, with their declared return | lowering | #869 | |
 | **Direct dispatch of `find`/`some`/`every` with bare-function predicates** | lowering | `c6146e27` | |
 

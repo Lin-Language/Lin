@@ -1065,7 +1065,7 @@ mod inline_lowered_tests {
     }
 }
 
-/// `sum` or `product` (`std/array`) of a fusible `map`/`filter` chain, as the chain's terminal fold.
+/// `sum` or `product` (`std/array`) of a `map`/`filter` chain, as the chain's terminal fold.
 /// Both are left folds from 0 or 1 over the element type, which is what this emits.
 fn lower_fused_total(
     sym: &str,
@@ -1085,7 +1085,12 @@ fn lower_fused_total(
         return None;
     }
     let (_, stages) = extract_fuse_chain(list, builder, ctx);
-    if stages.is_empty() {
+    // The fused loop builds each `flatMap` inner list, which costs far more than adding up the
+    // finished list. A float fold that skips filtered elements waits on the previous addition for
+    // every element, kept or not, and loses to adding up the finished list on large inputs.
+    let float = matches!(result_type, Type::Float32 | Type::Float64);
+    let filtered = stages.iter().any(|s| matches!(s, FuseStage::Filter { .. }));
+    if stages.is_empty() || chain_has_flatmap(&stages) || (float && filtered) {
         return None;
     }
     let span = list.span();
@@ -1104,7 +1109,7 @@ fn lower_fused_total(
         result_type: result_type.clone(),
         span,
     };
-    let init = if matches!(result_type, Type::Float32 | Type::Float64) {
+    let init = if float {
         TypedExpr::FloatLit(unit as f64, result_type.clone(), span)
     } else {
         TypedExpr::IntLit(unit, result_type.clone(), span)
