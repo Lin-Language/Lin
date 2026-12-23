@@ -4164,3 +4164,86 @@ writeFile("PATH", "{\"v\":{\"a\":3}}")
         }
     }
 }
+
+const STREAM_CALLBACK_PRELUDE: &str = r#"import { print } from "std/io"
+import { writeFile } from "std/fs"
+import { readStream, lines, chunks, collect } from "std/stream"
+import { map, filter, reduce, for, while, find, some, every, findMap, flatMap, take, drop, takeWhile, dropWhile, sliding, pairwise, zipWith, intersperse, dedup, concat, iterOf } from "std/iter"
+writeFile("PATH", "a\nbb\nbb\nccc\n")
+val st = () => lines(readStream("PATH"))
+val it = iterOf(["a"])
+val n = (x: Int32): Int32 => x
+val b = (x: Int32): Boolean => true
+type P = { "a": Int64 }
+val show = (p: P): Null => print(p["a"])
+"#;
+
+fn stream_callback_prelude(file: &str) -> String {
+    let data = workspace_root().join("target").join(file);
+    STREAM_CALLBACK_PRELUDE.replace("PATH", &data.display().to_string())
+}
+
+#[test]
+fn test_callbacks_over_a_stream_are_checked_against_its_element_type() {
+    let prelude = stream_callback_prelude("stream_callback_refused.txt");
+    for body in [
+        "st().for(x => print(n(x)))",
+        "st().while(x => b(x))",
+        "st().map(x => n(x))",
+        "st().filter(x => b(x))",
+        "st().reduce(0, (a, x) => n(x))",
+        "st().find(x => b(x))",
+        "st().some(x => b(x))",
+        "st().every(x => b(x))",
+        "st().findMap(x => n(x))",
+        "st().flatMap(x => [n(x)])",
+        "st().takeWhile(x => b(x))",
+        "st().dropWhile(x => b(x))",
+        "st().zipWith([1], (x, y) => n(x))",
+        "st().take(1).for(x => print(n(x)))",
+        "st().drop(1).for(x => print(n(x)))",
+        "st().dedup().for(x => print(n(x)))",
+        "st().map(x => x).for(x => print(n(x)))",
+        "st().filter(x => true).map(x => x).filter(x => b(x))",
+        "st().sliding(2).for(w => print(n(w[0])))",
+        "st().flatMap(x => [x]).for(x => print(n(x)))",
+        "chunks(readStream(\"x\"), 3).for(x => print(n(x)))",
+        "st().concat(st()).for(x => show(x))",
+        "st().pairwise().for(x => show(x))",
+        "st().intersperse(\"-\").for(x => show(x))",
+        "it.for(x => print(n(x)))",
+        "it.map(x => x).for(x => print(n(x)))",
+        "val f = (s: Stream<String>): Null => s.for(x => print(n(x)))",
+    ] {
+        let (ok, msg) = check_source(&format!("{prelude}{body}\n"));
+        assert!(!ok && msg.contains("expected"), "accepted or wrong error: {body}: {msg}");
+    }
+}
+
+#[test]
+fn test_callbacks_over_a_stream_run_with_typed_parameters() {
+    let body = r#"val recs = () => st().map(l => { "s": l, "n": l.length() })
+st().for((x, i) => print("${i} ${x}"))
+print(st().filter(x => x != "a").map(x => x.length()).collect())
+print(st().reduce(0, (a, x) => a + x.length()))
+print(st().find(x => x == "bb"))
+print(st().flatMap(x => [x, x]).collect())
+print(st().takeWhile(x => x != "ccc").dedup().collect())
+st().pairwise().for(p => print(p))
+print(st().zipWith([1, 2], (a, b) => "${a}${b}").collect())
+print(recs().filter(r => r["n"] > 1).map(r => r["s"]).collect())
+print(recs().find(r => r["n"] == 3))
+chunks(readStream("PATH"), 8).for(c => print("${c.length()} ${c}"))
+"#;
+    let prelude = format!("{}import {{ length }} from \"std/array\"\n",
+        stream_callback_prelude("stream_callback_run.txt"));
+    let data = workspace_root().join("target").join("stream_callback_run.txt");
+    let out = run(&format!("{prelude}{}", body.replace("PATH", &data.display().to_string())));
+    assert_eq!(out, [
+        "0 a", "1 bb", "2 bb", "3 ccc", "[2, 2, 3]", "8", "bb",
+        r#"["a", "a", "bb", "bb", "bb", "bb", "ccc", "ccc"]"#, r#"["a", "bb"]"#,
+        r#"["a", "bb"]"#, r#"["bb", "bb"]"#, r#"["bb", "ccc"]"#, r#"["a1", "bb2"]"#,
+        r#"["bb", "bb", "ccc"]"#, r#"{"s": "ccc", "n": 3}"#,
+        "8 [97, 10, 98, 98, 10, 98, 98, 10]", "4 [99, 99, 99, 10]",
+    ]);
+}
