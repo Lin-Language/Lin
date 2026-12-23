@@ -5,8 +5,7 @@
 // (unboxed flat arrays, libm sqrt) against the other native/JIT backends, the axis
 // every other cross-language suite leads with (n-body / mandelbrot / spectral-norm).
 //
-// The time-step loops are tail-recursive because the compiler unrolls them into
-// registers; nested `range(...).for` loops are not unrolled.
+// The pair loops are tail-recursive, which the compiler unrolls into registers.
 //
 // DETERMINISM: bodies are 7 parallel flat Float64 arrays (0=sun..4=neptune). Every
 // product is bound to a `val` BEFORE any add/subtract, so no backend can contract a
