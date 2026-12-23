@@ -44,3 +44,24 @@ print(g({ "t": "ints", "i": [8] }))
 "#;
     assert_clean(source, &[r#"{"v": 1}"#, r#"[{"v": 2}]"#, "3", "4", "5", r#"{"v": 6}"#, r#"{"v": 7}"#, "8"]);
 }
+
+#[test]
+fn test_a_nested_pattern_on_a_recursive_child_reads_the_child() {
+    let source = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val anyS = (x: AnyVal): String => x.toString()
+type E = { "t": "n", "v": Int32 } | { "t": "a", "l": E } | { "t": "b", "k": E[] } | { "t": "c", "o": E | Null }
+val f = (s: E): String =>
+  val r = match s
+    has { "t": "a", "l": { "t": "n", "v": v } } => anyS(v)
+    has { "t": "a", "l": { "t": "b", "k": [x] } } => anyS(x)
+    has { "t": "c", "o": { "t": "n", "v": v } } => anyS(v)
+    else => "other"
+  return r
+print(f({ "t": "a", "l": { "t": "n", "v": 2 } }))
+print(f({ "t": "a", "l": { "t": "b", "k": [{ "t": "n", "v": 3 }] } }))
+print(f({ "t": "c", "o": { "t": "n", "v": 4 } }))
+print(f({ "t": "c", "o": null }))
+"#;
+    assert_clean(source, &["2", r#"{"t": "n", "v": 3}"#, "4", "other"]);
+}
