@@ -70,13 +70,12 @@ fn alias_step(ins: &Instruction) -> Option<(lir::Temp, lir::Temp)> {
     }
 }
 
-/// The temp the first part's string came from, following `source` steps back as far as it is a string:
-/// a string read out of a box is a reference of its own.
-fn root_of(func: &lir::LinFunction, first: lir::Temp, source: &HashMap<lir::Temp, lir::Temp>) -> lir::Temp {
+/// The temp the first part's string came from, following `source` steps back while `through` holds.
+fn root_of(first: lir::Temp, source: &HashMap<lir::Temp, lir::Temp>, through: impl Fn(lir::Temp) -> bool) -> lir::Temp {
     let mut root = first;
     let mut seen = HashSet::from([root]);
     while let Some(&s) = source.get(&root) {
-        if !is_str(func, s) || !seen.insert(s) {
+        if !through(s) || !seen.insert(s) {
             break;
         }
         root = s;
@@ -249,7 +248,10 @@ pub(crate) fn plans(func: &lir::LinFunction, scalar_parts: &HashMap<lir::Temp, l
     for block in &func.blocks {
         for (at, ins) in block.instructions.iter().enumerate() {
             let Some((result, first)) = builds(ins) else { continue };
-            let root = root_of(func, first, &source);
+            // The string's own references are counted from where it became a string; a box it was read
+            // out of may only borrow it, so reads are looked for from there.
+            let root = root_of(first, &source, |t| is_str(func, t));
+            let origin = root_of(first, &source, |_| true);
             let members = members_of(func, root);
             // A literal is never unshared.
             if func.blocks.iter().flat_map(|b| &b.instructions).any(|i| matches!(i, Instruction::Const { dst, .. } if *dst == root)) {
@@ -277,7 +279,7 @@ pub(crate) fn plans(func: &lir::LinFunction, scalar_parts: &HashMap<lir::Temp, l
                 continue;
             }
             // Nothing may read the old string again: it has changed, and may have moved.
-            let reach = reach_of(func, root, &joins);
+            let reach = reach_of(func, origin, &joins);
             let used_later = block.instructions[at + 1..]
                 .iter()
                 .filter(|i| !matches!(i, Instruction::Release { .. }))
