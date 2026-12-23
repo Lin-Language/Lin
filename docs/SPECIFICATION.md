@@ -2844,6 +2844,8 @@ Semantics:
   one overload for each numeric element type) mocks every overload its body fits, and
   must fit at least one. A body that fits only some overloads is used for those whose
   parameter types it names. Calls that resolve to any other overload reach the original.
+  A generic body is tried at each overload with its type parameters taken from that
+  overload's parameter types, so `<T>(arr: T[]): Int32` mocks `sum` of an `Int32[]`.
 - **Functions and vals.** Both a function export and a non-function `val` export may
   be replaced.
 - **Stdlib is mockable** at the Lin-API level (e.g. `std/fs.readFile`,
