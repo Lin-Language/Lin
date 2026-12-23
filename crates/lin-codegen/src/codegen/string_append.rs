@@ -164,6 +164,11 @@ pub(crate) fn follow<'a>(
                     None
                 }
                 Instruction::DebugDeclare { .. } => None,
+                // A joined list comes back boxed, and is read out of its box before it is stored.
+                Instruction::Coerce { dst, src, from_ty, to_ty } if *src == result && is_value(to_ty) && from_ty.is_any_val() => {
+                    result = *dst;
+                    None
+                }
                 Instruction::GlobalValGet { dst, slot, .. } => {
                     reread.insert(*dst, *slot);
                     None

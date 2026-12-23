@@ -1294,14 +1294,21 @@ unsafe fn map_store_slow(map: *mut LinMap, key: *mut LinString, val: *const Tagg
 /// is absent or holds something else.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_string_slot(map: *const LinMap, key: *const LinString) -> *mut *mut LinString {
+    lin_map_pointer_slot(map, key, crate::tagged::TAG_STR as u32) as *mut *mut LinString
+}
+
+/// The address of the pointer to the value of kind `tag` stored under `key`, for extending that
+/// value in place; null when the entry is absent or holds something else.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_pointer_slot(map: *const LinMap, key: *const LinString, tag: u32) -> *mut *mut u8 {
     let value = lin_map_get(map, key);
-    if value.is_null() || (*value).tag != crate::tagged::TAG_STR {
+    if value.is_null() || (*value).tag as u32 != tag {
         return std::ptr::null_mut();
     }
     let vk = (*map).value_kind;
     let khash = hash_string_key(key);
     let slot = (*map).slots.add(find_slot_string(map, key, khash) * slot_stride(vk));
-    slot.add(SLOT_VAL_OFF + if vk == VKIND_MIXED { std::mem::offset_of!(TaggedVal, payload) } else { 0 }) as *mut *mut LinString
+    slot.add(SLOT_VAL_OFF + if vk == VKIND_MIXED { std::mem::offset_of!(TaggedVal, payload) } else { 0 }) as *mut *mut u8
 }
 
 /// Look up `key` (String map). Returns borrowed pointer or null if absent.

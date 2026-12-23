@@ -1390,13 +1390,15 @@ pub(crate) fn combinator_base_name(sym: &str) -> Option<&'static str> {
         "every" => Some("every"),
         "find" => Some("find"),
         "zip" => Some("zip"),
+        "append" => Some("append"),
+        "concat" => Some("concat"),
         _ => None,
     }
 }
 
 /// The module whose export a specialisation must come from to be tagged as [`combinator_base_name`].
 pub(crate) fn combinator_origin(base: &str) -> &'static str {
-    if base == "zip" { "std/array" } else { "std/iter" }
+    if matches!(base, "zip" | "append") { "std/array" } else { "std/iter" }
 }
 
 /// Resolve `expr` to a combinator NAME ("map"/"filter"/"reduce"/"for"/"range"/"flatMap"/...) when it

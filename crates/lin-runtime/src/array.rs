@@ -1064,16 +1064,69 @@ pub unsafe extern "C" fn lin_array_take(
     named_desc: *const u8,
     slot: *const *mut LinArray,
 ) -> *mut LinArray {
-    if expected == 0
-        || src.is_null()
-        || crate::string::rc_peek(src as *const u32) != expected
-        || (!slot.is_null() && *slot != src)
-        || (*src).elem_tag != elem_tag
-        || (*src)._pad3 != [0; 3]
-        || (*src).elem_named_desc != named_desc
-    {
+    if !unshared(src, expected, slot) || (*src).elem_tag != elem_tag || (*src).elem_named_desc != named_desc {
         return std::ptr::null_mut();
     }
+    taken(src, expected)
+}
+
+/// `append(list, item)` as a new list: [`lin_array_append_dyn`] on the bare list.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_array_append_new(src: *const LinArray, item: *const u8) -> *mut LinArray {
+    let out = alloc_like(src, 1);
+    copy_all_retaining(out, src);
+    lin_push_dyn(out, item as *const crate::tagged::TaggedVal);
+    out
+}
+
+/// [`lin_array_take`] for `append`, which keeps whatever representation the list has: `item` is
+/// pushed onto `src`, which gains a reference. Null when `src` must be copied.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_array_append_take(
+    src: *mut LinArray,
+    item: *const u8,
+    expected: u32,
+    slot: *const *mut LinArray,
+) -> *mut LinArray {
+    if !unshared(src, expected, slot) {
+        return std::ptr::null_mut();
+    }
+    lin_push_dyn(src, item as *const crate::tagged::TaggedVal);
+    taken(src, expected)
+}
+
+/// [`lin_array_take`] for `concat`: `b` is appended to `a` and the boxed result returned, when the
+/// representation is the one [`lin_array_concat_dyn`] would give. Null when `a` must be copied.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_array_concat_take(
+    a: *mut LinArray,
+    b: *const LinArray,
+    expected: u32,
+    slot: *const *mut LinArray,
+) -> *mut u8 {
+    if !unshared(a, expected, slot) || b.is_null() || a as *const LinArray == b || !(*a).elem_named_desc.is_null() {
+        return std::ptr::null_mut();
+    }
+    match (*a).elem_tag {
+        0xFF => append_tagged(a, b),
+        tag if tag == (*b).elem_tag && tag != SEALED_ARRAY_TAG && tag != SEALED_PTR_ARRAY_TAG => copy_all_retaining(a, b),
+        _ => return std::ptr::null_mut(),
+    }
+    crate::tagged::alloc_tagged(crate::tagged::TAG_ARRAY, taken(a, expected) as u64)
+}
+
+/// Whether the only references to `src` are the `expected` ones about to be given up, and it may be
+/// written to.
+unsafe fn unshared(src: *const LinArray, expected: u32, slot: *const *mut LinArray) -> bool {
+    expected != 0
+        && !src.is_null()
+        && crate::string::rc_peek(src as *const u32) == expected
+        && (slot.is_null() || *slot as *const LinArray == src)
+        && (*src)._pad3 == [0; 3]
+}
+
+/// Hand `src` to the caller with one reference more than the `expected` it is about to drop.
+unsafe fn taken(src: *mut LinArray, expected: u32) -> *mut LinArray {
     (*src).refcount = expected + 1;
     #[cfg(feature = "leak-count")]
     crate::leak_count::note_in_place();
@@ -2225,6 +2278,38 @@ pub unsafe extern "C-unwind" fn lin_array_concat_into_retaining(dst: *mut LinArr
     }
 }
 
+/// Append every element of `src`, of any representation, to the tagged array `out`.
+unsafe fn append_tagged(out: *mut LinArray, src: *const LinArray) {
+    if src.is_null() { return; }
+    let et = (*src).elem_tag;
+    if et == 0xFF {
+        // Borrowed tagged source — retain each element so `out` owns its own references.
+        lin_array_concat_into_retaining(out, src);
+        return;
+    }
+    if et == SEALED_ARRAY_TAG || et == SEALED_PTR_ARRAY_TAG {
+        append_sealed_boxed(out, src);
+        return;
+    }
+    let widened: *mut LinArray = match et {
+        TAG_INT32   => lin_flat_to_tagged_i32(src),
+        TAG_INT64   => lin_flat_to_tagged_i64(src),
+        TAG_FLOAT32 => lin_flat_to_tagged_f32(src),
+        TAG_FLOAT64 => lin_flat_to_tagged_f64(src),
+        TAG_UINT8   => lin_flat_to_tagged_u8(src),
+        TAG_INT8    => lin_flat_to_tagged_i8(src),
+        TAG_UINT16  => lin_flat_to_tagged_u16(src),
+        TAG_INT16   => lin_flat_to_tagged_i16(src),
+        TAG_UINT32  => lin_flat_to_tagged_u32(src),
+        TAG_UINT64  => lin_flat_to_tagged_u64(src),
+        _ => { lin_array_concat_into_retaining(out, src); return; }
+    };
+    // `widened` is a fresh +1 temp whose boxed scalars are MOVED into `out`; freeing it
+    // drops only the struct + buffer (never the element payloads), so this stays a move.
+    lin_array_concat_into(out, widened);
+    lin_array_free(widened);
+}
+
 /// Concatenate `a ++ b`, PRESERVING a flat element representation when both inputs are
 /// flat arrays of the same element type. Mirrors `lin_array_slice_dyn`: the pure-Lin
 /// `concat` allocated a tagged result (lin_array_allocate), so concatenating two flat
@@ -2277,36 +2362,6 @@ pub unsafe extern "C-unwind" fn lin_array_concat_dyn(a: *const u8, b: *const u8)
     // tagged array (lin_flat_to_tagged_* boxes its raw scalars) so concat_into can copy
     // its elements as TaggedVals; a tagged source is appended directly.
     let out = lin_array_alloc(total.max(4));
-    unsafe fn append_tagged(out: *mut LinArray, src: *const LinArray) {
-        if src.is_null() { return; }
-        let et = (*src).elem_tag;
-        if et == 0xFF {
-            // Borrowed tagged source — retain each element so `out` owns its own references.
-            lin_array_concat_into_retaining(out, src);
-            return;
-        }
-        if et == SEALED_ARRAY_TAG || et == SEALED_PTR_ARRAY_TAG {
-            append_sealed_boxed(out, src);
-            return;
-        }
-        let widened: *mut LinArray = match et {
-            TAG_INT32   => lin_flat_to_tagged_i32(src),
-            TAG_INT64   => lin_flat_to_tagged_i64(src),
-            TAG_FLOAT32 => lin_flat_to_tagged_f32(src),
-            TAG_FLOAT64 => lin_flat_to_tagged_f64(src),
-            TAG_UINT8   => lin_flat_to_tagged_u8(src),
-            TAG_INT8    => lin_flat_to_tagged_i8(src),
-            TAG_UINT16  => lin_flat_to_tagged_u16(src),
-            TAG_INT16   => lin_flat_to_tagged_i16(src),
-            TAG_UINT32  => lin_flat_to_tagged_u32(src),
-            TAG_UINT64  => lin_flat_to_tagged_u64(src),
-            _ => { lin_array_concat_into_retaining(out, src); return; }
-        };
-        // `widened` is a fresh +1 temp whose boxed scalars are MOVED into `out`; freeing it
-        // drops only the struct + buffer (never the element payloads), so this stays a move.
-        lin_array_concat_into(out, widened);
-        lin_array_free(widened);
-    }
     append_tagged(out, la);
     append_tagged(out, lb);
     if !la.is_null() && !lb.is_null() && crate::shape::list_shape(la) == crate::shape::list_shape(lb) {

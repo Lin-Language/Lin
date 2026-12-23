@@ -26,8 +26,8 @@ pub(crate) struct Reuse {
     pub(crate) slot: Option<Slot>,
 }
 
-/// The first part of a list or map literal that opens with a spread of its own type, and the rest of
-/// its operands.
+/// The first part of a build that copies it (a list or map literal opening with a spread of its own
+/// type, `append`, `concat`), and the rest of its operands.
 fn spread_build(func: &lir::LinFunction, ins: &Instruction) -> Option<(lir::Temp, lir::Temp, Vec<lir::Temp>)> {
     let (dst, first, rest) = match ins {
         Instruction::MakeArray { dst, elements, spreads, .. } => {
@@ -51,6 +51,10 @@ fn spread_build(func: &lir::LinFunction, ins: &Instruction) -> Option<(lir::Temp
                 .chain(computed_fields.iter().flat_map(|(k, v)| [*k, *v]))
                 .collect();
             (*dst, first, rest)
+        }
+        Instruction::CallIntrinsic { dst, intrinsic: lir::Intrinsic::ArrayAppend | lir::Intrinsic::ArrayConcat, args, .. } => {
+            let [list, other] = args.as_slice() else { return None };
+            return Some((*dst, *list, vec![*other]));
         }
         _ => return None,
     };
@@ -78,7 +82,8 @@ pub(crate) fn plans(func: &lir::LinFunction) -> HashMap<lir::Temp, Reuse> {
     for block in &func.blocks {
         for (at, ins) in block.instructions.iter().enumerate() {
             let Some((result, first, rest)) = spread_build(func, ins) else { continue };
-            let ty = func.temp_types.get(&result);
+            // The type of the value being extended; `concat` hands it back boxed.
+            let ty = func.temp_types.get(&first);
             let same = |t: lir::Temp| func.temp_types.get(&t) == ty;
             let root = root_of(first, &source, same);
             let origin = root_of(first, &source, |_| true);
@@ -86,7 +91,7 @@ pub(crate) fn plans(func: &lir::LinFunction) -> HashMap<lir::Temp, Reuse> {
             let mut joins = HashSet::new();
             let (releases, slot) =
                 follow(func, block, at + 1, result, &members, &mut joins, |t| Some(t) == ty);
-            let slot = slot.filter(|s| matches!(s, Slot::Cell(_) | Slot::Global(_) | Slot::Field { .. } | Slot::TailParam(_)));
+            let slot = slot.filter(|s| !matches!(s, Slot::BoxCell(_) | Slot::BoxGlobal(_)));
             let accumulator = match slot {
                 // With no variable to overwrite, only a loop's or branch's merged value is one.
                 None => releases > 0
@@ -192,6 +197,7 @@ impl<'ctx> Codegen<'ctx> {
         &mut self,
         func: &lir::LinFunction,
         plan: &Reuse,
+        ty: &Type,
         temps: &HashMap<lir::Temp, BasicValueEnum<'ctx>>,
         globals: &mut HashMap<usize, GlobalValue<'ctx>>,
         params: (&[PointerValue<'ctx>], &[Option<PointerValue<'ctx>>], usize),
@@ -229,7 +235,34 @@ impl<'ctx> Codegen<'ctx> {
                     .into_int_value();
                 Some((alloc, expected))
             }
-            Some(Slot::BoxCell(_) | Slot::BoxGlobal(_) | Slot::MapEntry { .. }) => None,
+            Some(Slot::MapEntry { map, key }) => {
+                let (map, _) = self.holder_value(*map, temps, globals)?;
+                let key = pointer(key)?;
+                let tag = match ty {
+                    Type::Array(_) => lin_common::tags::TAG_ARRAY,
+                    _ => lin_common::tags::TAG_MAP,
+                };
+                let find = self.get_or_declare_fn(
+                    "lin_map_pointer_slot",
+                    ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i32_ty.into()], false),
+                );
+                let tag = i32_ty.const_int(tag as u64, false);
+                let slot = self
+                    .builder
+                    .call(find, &[map.into(), key.into(), tag.into()], "reuse_entry")
+                    .try_as_basic_value()
+                    .unwrap_basic()
+                    .into_pointer_value();
+                // An absent or different entry gives a count nothing has.
+                let missing = self.builder.build_is_null(slot, "reuse_missing").unwrap();
+                let expected = self
+                    .builder
+                    .build_select(missing, i32_ty.const_zero(), with_slot, "reuse_expected")
+                    .unwrap()
+                    .into_int_value();
+                Some((slot, expected))
+            }
+            Some(Slot::BoxCell(_) | Slot::BoxGlobal(_)) => None,
         }
     }
 
@@ -261,6 +294,73 @@ impl<'ctx> Codegen<'ctx> {
         let len = self.array_len_inline(src);
         let more = self.context.i64_type().const_int(more as u64, false);
         self.builder.build_int_add(len, more, "spread_cap").unwrap()
+    }
+
+    /// `append(list, item)` or `concat(a, b)`, extending the first list when `plan` allows and the
+    /// runtime finds nothing else holding it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compile_list_join(
+        &mut self,
+        func: &lir::LinFunction,
+        intrinsic: &lir::Intrinsic,
+        args: &[lir::Temp],
+        plan: Option<&Reuse>,
+        temps: &mut HashMap<lir::Temp, BasicValueEnum<'ctx>>,
+        globals: &mut HashMap<usize, GlobalValue<'ctx>>,
+        params: (&[PointerValue<'ctx>], &[Option<PointerValue<'ctx>>], usize),
+        llvm_fn: FunctionValue<'ctx>,
+    ) -> Option<BasicValueEnum<'ctx>> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i32_ty = self.context.i32_type();
+        let [list, other] = args else { return None };
+        let src = *temps.get(list)?;
+        let target = plan.and_then(|p| self.overwritten_slot(func, p, func.temp_types.get(list)?, temps, globals, params));
+        let pins = match target {
+            Some(_) => self.pin_operands(func, &[*other], temps),
+            None => Vec::new(),
+        };
+        let value = *temps.get(other)?;
+        let append = matches!(intrinsic, lir::Intrinsic::ArrayAppend);
+        // The item is boxed as a call passing it as `AnyVal` would box it.
+        let boxed = match func.temp_types.get(other) {
+            Some(ty) if append && !Self::is_union_type(ty) => {
+                let boxed = self.compile_ir_coerce(value, ty, &Type::TypeVar(u32::MAX));
+                Some((boxed, Self::box_value_yields_fresh_owned(ty)))
+            }
+            _ => None,
+        };
+        let second = boxed.map_or(value, |(b, _)| b);
+        let (new_fn, take_fn) = if append {
+            ("lin_array_append_new", "lin_array_append_take")
+        } else {
+            ("lin_array_concat_dyn", "lin_array_concat_take")
+        };
+        let new = self.get_or_declare_fn(new_fn, ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let copy = |this: &mut Self| {
+            this.builder.call(new, &[src.into(), second.into()], "ir_join").try_as_basic_value().unwrap_basic()
+        };
+        let result = match target {
+            Some((slot, expected)) => {
+                let take = self.get_or_declare_fn(
+                    take_fn,
+                    ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i32_ty.into(), ptr_ty.into()], false),
+                );
+                let taken = self
+                    .builder
+                    .call(take, &[src.into(), second.into(), expected.into(), slot.into()], "ir_join_take")
+                    .try_as_basic_value()
+                    .unwrap_basic();
+                self.take_or_copy(taken, llvm_fn, copy)
+            }
+            None => copy(self),
+        };
+        if let Some((boxed, owns_payload)) = boxed {
+            let drop = if owns_payload { "lin_tagged_release" } else { "lin_tagged_free_box" };
+            let drop = self.get_or_declare_fn(drop, self.context.void_type().fn_type(&[ptr_ty.into()], false));
+            self.builder.call(drop, &[boxed.into()], "");
+        }
+        self.unpin_operands(func, pins, temps);
+        Some(result)
     }
 
     /// `taken` if the runtime handed the first part over, else the container `copy` builds.

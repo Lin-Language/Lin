@@ -3311,6 +3311,16 @@ impl<'ctx> Codegen<'ctx> {
                             if matches!(intrinsic, lir::Intrinsic::ToString) && interp_scalar.contains_key(dst) {
                                 continue;
                             }
+                            if matches!(intrinsic, lir::Intrinsic::ArrayAppend | lir::Intrinsic::ArrayConcat) {
+                                let joined = self.compile_list_join(
+                                    func, intrinsic, args, spread_reuses.get(dst), &mut temp_map, &mut ir_global_vals,
+                                    (&param_allocs, &tco_owns, tco_env_offset), ir_fn_to_llvm[&func.id],
+                                );
+                                if let Some(joined) = joined {
+                                    temp_map.insert(*dst, joined);
+                                }
+                                continue;
+                            }
                             if let Some(plan) = string_appends.get(dst) {
                                 let parts: Option<Vec<(BasicValueEnum<'ctx>, Option<&Type>)>> = args
                                     .iter()
@@ -3458,7 +3468,7 @@ impl<'ctx> Codegen<'ctx> {
                                 let mut reused = None;
                                 if let (Some(plan), Some(ObjEntry::Spread(i))) = (spread_reuses.get(dst), entry_order.first()) {
                                     let src = temp_map.get(&spreads[*i]).copied().filter(|v| v.is_pointer_value());
-                                    let target = self.overwritten_slot(func, plan, &temp_map, &mut ir_global_vals, (&param_allocs, &tco_owns, tco_env_offset));
+                                    let target = self.overwritten_slot(func, plan, ty, &temp_map, &mut ir_global_vals, (&param_allocs, &tco_owns, tco_env_offset));
                                     if let (Some(src), Some((slot, expected))) = (src, target) {
                                         let later: Vec<lir::Temp> = fields.iter().map(|(_, t)| *t)
                                             .chain(spreads.iter().enumerate().filter(|(j, _)| j != i).map(|(_, t)| *t))
@@ -3866,7 +3876,7 @@ impl<'ctx> Codegen<'ctx> {
                             // The first part, its count when unshared and the variable being overwritten.
                             let reuse = spread_reuses.get(dst).and_then(|plan| {
                                 let src = temp_map.get(&spreads[0].1).copied().filter(|v| v.is_pointer_value())?;
-                                let (slot, expected) = self.overwritten_slot(func, plan, &temp_map, &mut ir_global_vals, (&param_allocs, &tco_owns, tco_env_offset))?;
+                                let (slot, expected) = self.overwritten_slot(func, plan, func.temp_types.get(dst)?, &temp_map, &mut ir_global_vals, (&param_allocs, &tco_owns, tco_env_offset))?;
                                 Some((src, slot, expected))
                             });
                             let first_spread = usize::from(reuse.is_some());
@@ -4080,6 +4090,8 @@ impl<'ctx> Codegen<'ctx> {
                                         }
                                     }
                                 }
+                                // The shells freed below are the elements' own, not the copies pinned for an in-place build.
+                                self.unpin_operands(func, std::mem::take(&mut pins), &mut temp_map);
                                 for t in &boxed_nr_shells {
                                     if let Some(&ev) = temp_map.get(t) {
                                         let free_fn = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
@@ -4099,6 +4111,7 @@ impl<'ctx> Codegen<'ctx> {
                                 }
                                 arr_v
                             };
+                            self.unpin_operands(func, pins, &mut temp_map);
                             temp_map.insert(*dst, arr);
                         }
                         Instruction::MakeClosure { dst, func: fid, captures, capture_kinds, ret_ty: closure_ty } => {
