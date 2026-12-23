@@ -1314,7 +1314,7 @@ impl Checker {
                             }
                             _ => None,
                         };
-                        let mut typed = if self.reads_as_it_is(func, i, arg) {
+                        let typed = if self.reads_as_it_is(func, i, arg) {
                             self.infer_expr(arg)?
                         } else if let Some(map_ty) = existing_records_map {
                             self.check_expr(arg, &map_ty)?

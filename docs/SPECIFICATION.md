@@ -3911,7 +3911,9 @@ Use a named type to limit the output to the declared fields.
 
 ### 28.10 Comparison
 
-`<`, `<=`, `>`, `>=` on strings compare by codepoint order. On numbers, by mathematical value after widening (§21). On other types (Booleans, arrays, records, functions): compile-time error, as is ordering a number against a string. A union is ordered when all its non-null members are numbers or all are strings.
+`<`, `<=`, `>`, `>=` on strings compare by codepoint order. On numbers, by mathematical value after widening (§21). On other types (Booleans, arrays, records, functions): compile-time error, as is ordering a number against a string. A union is ordered when all its non-null members are numbers or all are strings. A `null` held by a statically typed nullable operand (`m["k"] < 3` on a missing key) orders before every number and string.
+
+Where an operand is an `AnyVal`, the two kinds are known only when the program runs. Two numbers (of any widths) and two strings compare as above, and a comparison with NaN is `false`. Any other pair, `null` included, has no order and is a runtime fault naming both kinds (§24.2.2 catches it at an async boundary). `==` and `!=` never fault.
 
 The key order used by `std/array`'s `sortBy` is a separate, wider order (booleans `false` before `true`, arrays lexicographically, object keys rejected at compile time); it is defined in `docs/STDLIB.md` and does not extend these operators.
 

@@ -3280,3 +3280,90 @@ print(walk(20))
     let (with, without) = (binary_len(true), binary_len(false));
     assert!(with < without + 64 * 1024, "unrolled {with} bytes, not unrolled {without}");
 }
+
+#[test]
+fn test_ordering_an_anyval_of_a_kind_with_no_order_is_a_fault() {
+    for (left, right, kinds) in [
+        ("\"s\"", "1", "String against Int32"),
+        ("1.5", "\"s\"", "Float64 against String"),
+        ("null", "1", "Null against Int32"),
+        ("true", "false", "Boolean against Boolean"),
+        ("[1]", "[1]", "an array against an array"),
+        ("{ \"a\": 1 }", "2", "an object against Int32"),
+    ] {
+        for op in ["<", "<=", ">", ">="] {
+            let err = run_expect_err(&format!("val a: AnyVal = {left}\nval b: AnyVal = {right}\nval x = a {op} b\n"));
+            assert!(err.contains(&format!("cannot order {kinds} with `{op}`")), "{left} {op} {right}: {err}");
+        }
+    }
+    let err = run_expect_err("val a: AnyVal = \"s\"\nval x = 1 < a\n");
+    assert!(err.contains("cannot order Int32 against String"), "{err}");
+}
+
+#[test]
+fn test_ordering_a_bad_anyval_in_a_loop_or_a_combinator_is_catchable() {
+    let output = run(r#"import { print } from "std/io"
+import { while } from "std/iter"
+import { min, sort } from "std/array"
+import { async, await } from "std/async"
+val any = (v: AnyVal): AnyVal => v
+val run = (f: () => String) =>
+  val r = f.async().await()
+  print(if r is Error then r["message"] else r)
+
+run(() =>
+  var i = 0
+  while(() =>
+    i = i + 1
+    return i < any("s")
+  )
+  return "looped"
+)
+run(() => "${min([any(1.5), any("a")])}")
+run(() => "${sort([any(1), any(null)], (a, b) => if a < b then -1 else 1)}")
+"#);
+    assert_eq!(output.len(), 3);
+    for (line, kinds) in output.iter().zip(["Int32 against String", "String against Float64", "against"]) {
+        assert!(line.contains("cannot order") && line.contains(kinds), "{line}");
+    }
+}
+
+#[test]
+fn test_ordering_anyval_numbers_and_strings() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { min, max, sort, sortBy } from "std/array"
+val any = (v: AnyVal): AnyVal => v
+val xs: AnyVal[] = [any(2), any(1.5), any(3000000000u32), any(-3i16), any(200u8)]
+print(toString(sort(xs, (a, b) => if a < b then -1 else 1)))
+print("${min(xs)} ${max(xs)}")
+val words: AnyVal[] = [any("b"), any("a")]
+print("${min(words)} ${max(words)} ${any("a") <= any("a")}")
+print(any(18000000000000000000u64) > any(9223372036854775807i64))
+val nan = any(0.0 / 0.0)
+print([nan < any(1), nan <= any(1), nan > any(1), nan >= any(1), any(1) <= nan, nan >= nan])
+print([any("s") == any(1), any("s") != any(1), any(null) == any(null)])
+print(toString(sortBy([any("a"), any(1), any(null)], v => v)))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "[-3, 1.5, 2, 200, 3000000000]",
+            "-3 3000000000",
+            "a b true",
+            "true",
+            "[false, false, false, false, false, false]",
+            "[false, true, true]",
+            "[null, 1, \"a\"]",
+        ]
+    );
+}
+
+#[test]
+fn test_ordering_a_typed_nullable_is_not_an_anyval_fault() {
+    let output = run(r#"import { print } from "std/io"
+val m: { String: Int32 } = { "a": 1 }
+print([m["z"] < 0, m["a"] < m["z"], m["a"] > 0])
+"#);
+    assert_eq!(output, vec!["[true, false, true]"]);
+}

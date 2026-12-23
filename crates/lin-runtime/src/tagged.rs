@@ -454,6 +454,8 @@ fn anyval_kind_name(tag: u8) -> &'static str {
         TAG_PROMISE => "a Promise",
         TAG_STREAM => "a Stream",
         TAG_SHARED => "a Shared value",
+        TAG_BIGNUM => "a BigInt",
+        TAG_DECIMAL => "a Decimal",
         _ => "an opaque value",
     }
 }
@@ -703,6 +705,70 @@ pub unsafe extern "C" fn lin_tagged_cmp(a: *const u8, b: *const u8) -> i32 {
         }
         _ => at.cmp(&bt) as i32,
     }
+}
+
+/// An operand of an ordering comparison: the kinds that have an order (§28.10), or anything else.
+enum Ordered {
+    Int(i128),
+    Float(f64),
+    Str(*const crate::string::LinString),
+    Unordered,
+}
+
+unsafe fn ordered_operand(v: *const TaggedVal) -> (u8, Ordered) {
+    if v.is_null() {
+        return (TAG_NULL, Ordered::Unordered);
+    }
+    let (tag, p) = ((*v).tag, (*v).payload);
+    let kind = match tag {
+        TAG_INT8 => Ordered::Int((p as i8) as i128),
+        TAG_INT16 => Ordered::Int((p as i16) as i128),
+        TAG_INT32 => Ordered::Int((p as i32) as i128),
+        TAG_INT64 => Ordered::Int((p as i64) as i128),
+        TAG_UINT8 => Ordered::Int((p as u8) as i128),
+        TAG_UINT16 => Ordered::Int((p as u16) as i128),
+        TAG_UINT32 => Ordered::Int((p as u32) as i128),
+        TAG_UINT64 => Ordered::Int(p as i128),
+        TAG_FLOAT32 => Ordered::Float(f32::from_bits(p as u32) as f64),
+        TAG_FLOAT64 => Ordered::Float(f64::from_bits(p)),
+        TAG_STR => Ordered::Str(p as *const crate::string::LinString),
+        _ => Ordered::Unordered,
+    };
+    (tag, kind)
+}
+
+/// `a < b`, `a <= b`, `a > b` or `a >= b` (`op` 0 to 3) where an operand is an `AnyVal`. Faults
+/// unless both are numbers or both are strings. A comparison with NaN is false. Only READS its
+/// operands.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_anyval_order(a: *const u8, b: *const u8, op: u8) -> u8 {
+    use std::cmp::Ordering as O;
+    let (at, av) = ordered_operand(a as *const TaggedVal);
+    let (bt, bv) = ordered_operand(b as *const TaggedVal);
+    let order = match (av, bv) {
+        (Ordered::Int(x), Ordered::Int(y)) => Some(x.cmp(&y)),
+        (Ordered::Int(x), Ordered::Float(y)) => (x as f64).partial_cmp(&y),
+        (Ordered::Float(x), Ordered::Int(y)) => x.partial_cmp(&(y as f64)),
+        (Ordered::Float(x), Ordered::Float(y)) => x.partial_cmp(&y),
+        (Ordered::Str(x), Ordered::Str(y)) => Some(crate::string::lin_string_cmp(x, y).cmp(&0)),
+        _ => anyval_order_fault(at, bt, op),
+    };
+    order.is_some_and(|o| match op {
+        0 => o == O::Less,
+        1 => o != O::Greater,
+        2 => o == O::Greater,
+        _ => o != O::Less,
+    }) as u8
+}
+
+#[cold]
+fn anyval_order_fault(a: u8, b: u8, op: u8) -> ! {
+    let op = ["<", "<=", ">", ">="][(op & 3) as usize];
+    crate::fault::runtime_fault(&format!(
+        "Runtime error: cannot order {} against {} with `{op}`: only two numbers or two strings have an order (check an AnyVal value with `match v is X` first)",
+        anyval_kind_name(a),
+        anyval_kind_name(b),
+    ))
 }
 
 /// Rank of a runtime tag in the `sortBy` key order (`lin_tagged_sort_cmp`): keys of different
