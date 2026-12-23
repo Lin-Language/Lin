@@ -50,3 +50,22 @@ pub unsafe extern "C-unwind" fn lin_array_get_value(arr: *const LinArray, idx: i
         }
     }
 }
+
+/// `at(list, index)`: element `idx`, counting from the end when negative, or null outside the list.
+/// The value has a reference of its own.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_array_at_value(arr: *const LinArray, idx: i64) -> TaggedWords {
+    let len = if arr.is_null() { 0 } else { (*arr).len as i64 };
+    let at = if idx < 0 { idx + len } else { idx };
+    if at < 0 || at >= len {
+        return TaggedWords { tag: crate::tagged::TAG_NULL as u64, payload: 0 };
+    }
+    lin_array_get_value(arr, at)
+}
+
+/// [`lin_array_at_value`] as a box.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_array_at(arr: *const LinArray, idx: i64) -> *mut u8 {
+    let v = lin_array_at_value(arr, idx);
+    crate::tagged::alloc_tagged(v.tag as u8, v.payload)
+}

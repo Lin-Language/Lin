@@ -9,7 +9,7 @@ use crate::ir::*;
 use crate::liveness::{instr_use_def, terminator_uses};
 use crate::repr::Repr;
 
-/// The destinations of the union-typed list and tuple `Index` instructions and map walk reads of `func` whose box is only read, then
+/// The destinations of the union-typed list and tuple `Index` instructions, `at` reads and map walk reads of `func` whose box is only read, then
 /// released on every path. The box holds its own reference either way, so whether the list changes in
 /// between does not matter.
 pub fn elem_scratch_temps(func: &LinFunction) -> HashSet<Temp> {
@@ -18,7 +18,7 @@ pub fn elem_scratch_temps(func: &LinFunction) -> HashSet<Temp> {
         for (i, instr) in block.instructions.iter().enumerate() {
             let read = match instr {
                 Instruction::Index { dst, obj_ty: Type::Array(_) | Type::FixedArray(_), result_ty, .. } => Some((dst, result_ty)),
-                Instruction::Call { dst, callee: CallTarget::Named(name), ret_ty, .. } if name == "lin_map_raw_value_at" => {
+                Instruction::Call { dst, callee: CallTarget::Named(name), ret_ty, .. } if in_registers(name).is_some() => {
                     Some((dst, ret_ty))
                 }
                 _ => None,
@@ -50,6 +50,15 @@ pub fn elem_scratch_temps(func: &LinFunction) -> HashSet<Temp> {
     let at: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
     defs.retain(|&temp, &mut def| released_on_every_path(func, &at, temp, def));
     defs.into_keys().collect()
+}
+
+/// The reader that returns in registers what the runtime call `name` returns in a box.
+pub fn in_registers(name: &str) -> Option<&'static str> {
+    match name {
+        "lin_map_raw_value_at" => Some("lin_map_raw_value_words"),
+        "lin_array_at" => Some("lin_array_at_value"),
+        _ => None,
+    }
 }
 
 fn is_union(ty: &Type) -> bool {

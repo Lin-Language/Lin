@@ -264,18 +264,27 @@ fn is_entries(func: &TypedExpr, ctx: &LowerCtx) -> bool {
         || other_library_callee(func, ctx).is_some_and(|sym| sym.split('$').next() == Some("std_object_entries"))
 }
 
-/// The map of `values(m)` over a typed map with union or numeric values.
-pub(crate) fn map_values_source<'a>(e: &'a TypedExpr, ctx: &LowerCtx) -> Option<&'a TypedExpr> {
+/// The map of `keys(m)` or `values(m)` over a typed map whose keys or values a loop can read one at a
+/// time, and whether it is the keys.
+pub(crate) fn map_walk_source<'a>(e: &'a TypedExpr, ctx: &LowerCtx) -> Option<(&'a TypedExpr, bool)> {
     let TypedExpr::Call { func, args, partial: false, .. } = e else { return None };
-    values_map_arg(func, args, ctx)
+    if let Some(map) = values_map_arg(func, args, ctx) {
+        let Type::Map { value, .. } = map.ty() else { return None };
+        let read = is_union_ty(&value) || value.is_integer() || matches!(*value, Type::Float64 | Type::Str);
+        return read.then_some((map, false));
+    }
+    let is_keys = matches!(func.as_ref(), TypedExpr::LocalGet { slot, .. } if ctx.keys_spec_slots.contains(slot))
+        || other_library_callee(func, ctx).is_some_and(|sym| sym.split('$').next() == Some("std_object_keys"));
+    let [map] = args.as_slice() else { return None };
+    let Type::Map { key, .. } = map.ty() else { return None };
+    (is_keys && (key.is_integer() || *key == Type::Str)).then_some((map, true))
 }
 
 fn values_map_arg<'a>(func: &TypedExpr, args: &'a [TypedExpr], ctx: &LowerCtx) -> Option<&'a TypedExpr> {
     let is_values = matches!(func, TypedExpr::LocalGet { slot, .. } if ctx.values_spec_slots.contains(slot))
         || other_library_callee(func, ctx).is_some_and(|sym| sym.split('$').next() == Some("std_object_values"));
     let [map] = args else { return None };
-    let Type::Map { value, .. } = map.ty() else { return None };
-    (is_values && (is_union_ty(&value) || value.is_integer() || *value == Type::Float64)).then_some(map)
+    (is_values && matches!(map.ty(), Type::Map { .. })).then_some(map)
 }
 
 /// The list `values(m)` of a map with union values, copied in the runtime: its slots are tagged, as
@@ -302,20 +311,20 @@ pub(crate) fn lower_union_map_values(
     Some(dst)
 }
 
-/// For a chain `func(args)` over `values(m)`: record whether its loop may read `m` as it goes, which
-/// is when no callback can write a map, since `values` is what the map held when it was called.
-pub(crate) fn mark_map_values_view(func: &TypedExpr, args: &[TypedExpr], builder: &FuncBuilder, ctx: &mut LowerCtx) {
+/// For a chain `func(args)` over `keys(m)` or `values(m)`: record whether its loop may read `m` as it goes, which
+/// is when no callback can write a map, since the list is what the map held when it was made.
+pub(crate) fn mark_map_walk(func: &TypedExpr, args: &[TypedExpr], builder: &FuncBuilder, ctx: &mut LowerCtx) {
     let Some(name) = callee(func, builder, ctx) else { return };
     if !matches!(name.as_str(), "for" | "map" | "filter" | "reduce" | "some" | "every" | "find" | "while") {
         return;
     }
     if let Some(list) = args.first() {
-        mark_map_values_chain(list, args.iter().skip(1).collect(), builder, ctx);
+        mark_map_walk_chain(list, args.iter().skip(1).collect(), builder, ctx);
     }
 }
 
-/// [`mark_map_values_view`] for the list a loop walks, `callbacks` being what that loop runs itself.
-pub(crate) fn mark_map_values_chain<'a>(
+/// [`mark_map_walk`] for the list a loop walks, `callbacks` being what that loop runs itself.
+pub(crate) fn mark_map_walk_chain<'a>(
     list: &'a TypedExpr,
     mut callbacks: Vec<&'a TypedExpr>,
     builder: &FuncBuilder,
@@ -326,7 +335,7 @@ pub(crate) fn mark_map_values_chain<'a>(
         callbacks.push(&found.args[1]);
         cur = peel_combinator_coerce(&found.args[0], builder, ctx);
     }
-    if map_values_source(cur, ctx).is_none() {
+    if map_walk_source(cur, ctx).is_none() {
         return;
     }
     let writes = callbacks.into_iter().any(|arg| match arg.ty() {
@@ -334,9 +343,9 @@ pub(crate) fn mark_map_values_chain<'a>(
         _ => ctx.effects.of_body(&[], arg).writes_maps(),
     });
     if writes {
-        ctx.map_values_views.remove(&cur.span());
+        ctx.map_walks.remove(&cur.span());
     } else {
-        ctx.map_values_views.insert(cur.span());
+        ctx.map_walks.insert(cur.span());
     }
 }
 
@@ -508,6 +517,119 @@ pub(crate) fn rewrite_zip_chain(
         chain
     };
     Some(zipped.bind(body, result_type))
+}
+
+/// `at(list, index, default)` as the plain read it is: a negative index counts from the end, and one
+/// outside the list gives `default`, or null. An element that would be boxed to join that null is read
+/// by the runtime as one value, which can go into stack storage.
+pub(crate) fn rewrite_at(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    result_type: &Type,
+    span: lin_common::Span,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<TypedExpr> {
+    let (list, index, default) = match args {
+        [list, index] => (list, index, None),
+        [list, index, default] => (list, index, Some(default)),
+        _ => return None,
+    };
+    let Type::Array(elem) = list.ty() else { return None };
+    if !is_at(func, ctx) || index.ty() != Type::Int32 {
+        return None;
+    }
+    if default.is_none() && is_boxed_optional(result_type) {
+        return None;
+    }
+    let mut stmts = Vec::new();
+    let mut bind = |value: TypedExpr, ctx: &mut LowerCtx| {
+        let (slot, ty) = (ctx.fresh_slot(), value.ty());
+        stmts.push(TypedStmt::Val { slot, name: None, value, ty: ty.clone(), annotated: false, span });
+        TypedExpr::LocalGet { slot, ty, span }
+    };
+    let list = bind(list.clone(), ctx);
+    let index = bind(index.clone(), ctx);
+    let default = match default {
+        Some(default) => bind(default.clone(), ctx),
+        None => TypedExpr::NullLit(span),
+    };
+    let binary = |left: TypedExpr, op, right: TypedExpr, result_type: Type| TypedExpr::BinaryOp {
+        left: Box::new(left),
+        op,
+        right: Box::new(right),
+        result_type,
+        span,
+    };
+    let number = |n| TypedExpr::IntLit(n, Type::Int32, span);
+    let choose = |cond: TypedExpr, then_br: TypedExpr, else_br: TypedExpr, result_type: Type| TypedExpr::If {
+        cond: Box::new(cond),
+        then_br: Box::new(then_br),
+        else_br: Box::new(else_br),
+        result_type,
+        span,
+    };
+    use lin_parse::ast::BinOp;
+    let length = intrinsic_ref("lin_length", span, builder, ctx);
+    let length = bind(call(length, vec![list.clone()], Type::Int32, span), ctx);
+    let from_end = binary(length.clone(), BinOp::Add, index.clone(), Type::Int32);
+    let at = bind(choose(binary(index.clone(), BinOp::Lt, number(0), Type::Bool), from_end, index, Type::Int32), ctx);
+    let inside = binary(
+        binary(at.clone(), BinOp::GtEq, number(0), Type::Bool),
+        BinOp::And,
+        binary(at.clone(), BinOp::Lt, length, Type::Bool),
+        Type::Bool,
+    );
+    let read = TypedExpr::Index { object: Box::new(list), key: Box::new(at), result_type: (*elem).clone(), span };
+    let body = choose(inside, read, default, result_type.clone());
+    Some(TypedExpr::Block { stmts, expr: Box::new(body), ty: result_type.clone(), span })
+}
+
+/// [`rewrite_at`]'s remaining case: `at(list, index)` whose result is a box.
+pub(crate) fn lower_boxed_at(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    result_type: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    let [list, index] = args else { return None };
+    let boxed = matches!(list.ty(), Type::Array(_)) && is_boxed_optional(result_type);
+    if !boxed || index.ty() != Type::Int32 || !is_at(func, ctx) {
+        return None;
+    }
+    let list = lower_expr(list, builder, ctx);
+    let at = lower_expr(index, builder, ctx);
+    let at = coerce_arg_to_param_repr(at, &Type::Int32, &Type::Int64, builder);
+    let dst = builder.alloc_temp(result_type.clone());
+    builder.emit(Instruction::Call {
+        dst,
+        callee: CallTarget::Named("lin_array_at".to_string()),
+        args: vec![list, at],
+        ret_ty: result_type.clone(),
+    });
+    Some(dst)
+}
+
+/// Whether a value of the `T | Null` type `ty` is held as a box, rather than as the bare pointer or
+/// scalar that one record, sum type or number is.
+fn is_boxed_optional(ty: &Type) -> bool {
+    let Type::Union(members) = ty else { return false };
+    let present: Vec<Type> = members.iter().filter(|m| **m != Type::Null).cloned().collect();
+    match present.as_slice() {
+        [Type::Str | Type::Array(_)] => true,
+        [_] | [] => false,
+        _ => {
+            Type::nullable_record_fields(ty).is_none()
+                && !Type::sum_type_eligible(ty)
+                && !Type::sum_type_eligible(&Type::Union(present))
+        }
+    }
+}
+
+fn is_at(func: &TypedExpr, ctx: &LowerCtx) -> bool {
+    matches!(func, TypedExpr::LocalGet { slot, .. } if ctx.at_spec_slots.contains(slot))
+        || other_library_callee(func, ctx).is_some_and(|sym| sym.split('$').next() == Some("std_array_at"))
 }
 
 /// `zipWith(a, b, f)` as a `map` over the positions of the shorter list.
