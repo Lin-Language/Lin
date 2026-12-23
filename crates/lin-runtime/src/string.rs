@@ -651,6 +651,44 @@ impl Cursor {
     }
 }
 
+/// The codepoint at `index` when it is the one the most recent cursor stands on, or the next one: the
+/// steps of an indexing loop. `None` leaves the answer to the general path.
+#[inline]
+unsafe fn cursor_step(s: *const LinString, index: i32) -> Option<char> {
+    let len = (*s).len;
+    if len as usize <= CURSOR_MIN_LEN || index < 0 {
+        return None;
+    }
+    CURSORS.with(|cell| {
+        // SAFETY: only this thread reaches the slots, and nothing here indexes or frees a string.
+        let c = &mut (*cell.as_ptr())[0];
+        let index = index as u32;
+        if c.addr != s as usize || c.len != len || index.wrapping_sub(c.cp) > 1 || c.word != LinString::load_hash(s) {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), len as usize);
+        // A stale cursor's offset need not be on a character boundary.
+        let starts_char = |at: usize| bytes.get(at).is_some_and(|b| b & 0xC0 != 0x80);
+        let mut at = c.byte as usize;
+        if !starts_char(at) {
+            return None;
+        }
+        if index != c.cp {
+            at += match bytes[at] {
+                0x00..=0x7F => 1,
+                0x80..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                _ => 4,
+            };
+            if !starts_char(at) {
+                return None;
+            }
+            (c.cp, c.byte) = (index, at as u32);
+        }
+        std::str::from_utf8_unchecked(&bytes[at..]).chars().next()
+    })
+}
+
 /// The codepoint at `index` (negative counts from the end) of a string indexed through a cursor, `None`
 /// inside when out of range. `None` outside when `s` has no cursor.
 #[inline]
@@ -1241,6 +1279,11 @@ unsafe fn ascii_byte_at(s: *const LinString, index: i32) -> Option<u8> {
 /// Matches the codepoint indexing of `lin_string_char_code` / `std/string.charCode`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_char_at(s: *const LinString, index: i32) -> *mut LinString {
+    if let Some(c) = cursor_step(s, index) {
+        let mut buf = [0u8; 4];
+        let encoded = c.encode_utf8(&mut buf);
+        return lin_string_from_bytes(encoded.as_ptr(), encoded.len() as u32);
+    }
     // ASCII fast path: codepoint index == byte index when the prefix through `index` is ASCII
     // (a SIMD-width `is_ascii` scan instead of a per-codepoint `chars().nth` walk).
     if let Some(b) = ascii_byte_at(s, index) {
@@ -1276,6 +1319,9 @@ pub unsafe extern "C-unwind" fn lin_string_char_at(s: *const LinString, index: i
 /// (exposed as `std/string.byteAt`) is O(1) unconditionally.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_char_code(s: *const LinString, index: i32) -> i32 {
+    if let Some(c) = cursor_step(s, index) {
+        return c as i32;
+    }
     if let Some(b) = ascii_byte_at(s, index) {
         return b as i32;
     }
