@@ -3284,7 +3284,8 @@ impl<'ctx> Codegen<'ctx> {
                                                         let mut targs: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
                                                         targs.extend(arg_vals.iter().cloned());
                                                         let tcall = self.builder.indirect_call(typed_fn_ty, tf, &targs, "ir_typed_call");
-                                                        let tres = tcall.try_as_basic_value().unwrap_basic();
+                                                        let tres = tcall.try_as_basic_value().basic()
+                                                            .unwrap_or_else(|| ptr_ty.const_null().into());
                                                         let typed_pred = self.builder.get_insert_block().unwrap();
                                                         self.builder.unconditional_branch(merge_bb);
                                                         self.builder.position_at_end(boxed_bb);

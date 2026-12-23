@@ -6136,3 +6136,89 @@ print(toString(useB()))
         assert_eq!(out, vec!["[12, 13, 14]"]);
     }
 }
+
+/// Function values whose signatures take or return something other than a scalar or a string, each
+/// called through a parameter. `n` rounds.
+fn typed_entry_program(n: u32) -> String {
+    format!(
+        r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+import {{ push, length }} from "std/array"
+import {{ toString }} from "std/string"
+
+val callNull = (f: (Int32) => Null, n: Int32): Null => f(n)
+val callUnion = (f: (Int32 | String) => Int32 | String, a: Int32 | String): Int32 | String => f(a)
+val callArr = (f: (Int32[]) => Int32[], a: Int32[]): Int32[] => f(a)
+val callMap = (f: ({{ String: Int32 }}) => {{ String: Int32 }}, m: {{ String: Int32 }}): {{ String: Int32 }} => f(m)
+val callFn = (f: (Int32) => (Int32) => Int32, n: Int32): Int32 => f(n)(1)
+val callUnit = (f: (Null) => Null): Null => f(null)
+val widerResult = (f: (Int32) => Int32 | String, n: Int32): Int32 | String => f(n)
+val widerParam = (f: (String) => Int32, s: String): Int32 => f(s)
+
+var seen: Int32[] = []
+var names: String[] = []
+val off = 7
+val tag = "t"
+val visit = (n: Int32): Null => push(seen, n + off)
+val named = (s: String, n: Int32): Null => push(seen, length("${{s}}${{toString(n)}}"))
+val same = (v: Int32 | String): Int32 | String => v
+val grow = (a: Int32[]): Int32[] =>
+  push(a, off)
+  return a
+val keep = (m: {{ String: Int32 }}): {{ String: Int32 }} =>
+  m["k"] = off
+  return m
+val adder = (n: Int32): (Int32) => Int32 => (m: Int32) => n + m + off
+val unit = (v: Null): Null => push(names, tag)
+val number = (n: Int32): Int32 => n + off
+val measure = (v: String | Int32): Int32 => length(toString(v)) + off
+
+var total = 0
+range(0, {n}).for(i =>
+  callNull(visit, i)
+  callNull(named("p",), i)
+  callUnit(unit)
+  val s = "s${{toString(i)}}"
+  total = total + length(toString(callUnion(same, s))) + length(toString(callUnion(same, i)))
+  val a = [i]
+  val grown = callArr(grow, a)
+  val m: {{ String: Int32 }} = {{ "a": i }}
+  val kept = callMap(keep, m)
+  total = total + length(grown) + length(a) + (m["k"] ?? 0) + (kept["a"] ?? 0) + callFn(adder, i)
+  total = total + length(toString(widerResult(number, i))) + widerParam(measure, s)
+)
+print("${{total}} ${{length(seen)}} ${{length(names)}}")
+print(toString(seen.length() + names.length()))"#
+    )
+}
+
+#[test]
+fn test_function_values_of_any_signature_called_through_the_typed_entry_under_asan() {
+    let n = 30u32;
+    let digits = |i: u32| i.to_string().len() as u32;
+    let total: u32 = (0..n)
+        .map(|i| {
+            let s = 1 + digits(i);
+            s + digits(i) + 2 + 2 + 7 + i + (i + 1 + 7) + digits(i + 7) + (s + 7)
+        })
+        .sum();
+    let want = vec![format!("{total} {} {n}", 2 * n), (3 * n).to_string()];
+    let source = typed_entry_program(n);
+    assert_eq!(run(&source), want);
+    if let Some(out) = run_asan_case(&source, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_function_values_of_any_signature_called_through_the_typed_entry_do_not_leak_per_call() {
+    assert_no_per_call_leak(typed_entry_program, "typed_entry_signatures");
+}
+
+#[test]
+fn test_calls_through_a_function_value_take_the_typed_entry_for_boxed_and_pointer_signatures() {
+    let ir = build_ir(&typed_entry_program(3));
+    for caller in ["callNull", "callUnion", "callArr", "callMap", "callFn", "callUnit"] {
+        assert!(ir_function(&ir, caller).contains("%ir_typed("), "{caller} has no typed call");
+    }
+}
