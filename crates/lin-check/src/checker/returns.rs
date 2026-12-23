@@ -269,6 +269,9 @@ impl Checker {
                 return Err(Diagnostic::error(typed.span(), "cannot return a dynamically typed or newly built container as the caller's record container"));
             }
         }
+        if let (Some(value), Some(declared)) = (value, self.ret_frames.last().and_then(|f| f.declared.clone())) {
+            self.note_generic_tails(value, &declared);
+        }
         if tail {
             return Ok(typed);
         }

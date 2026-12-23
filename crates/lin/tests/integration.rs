@@ -3072,3 +3072,5 @@ val zero = (): Int32 => length(["x"]) - 1
 "#
     )
 }
+#[path = "integration_topics/sum_bindings.rs"]
+mod sum_bindings;
