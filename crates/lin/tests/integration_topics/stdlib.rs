@@ -3591,3 +3591,39 @@ concat(left(), right()).for(x => print(x))
         "left", "right", "l", "a", "bb", "ccc",
     ]);
 }
+
+#[test]
+fn test_from_iso_returns_an_error_for_non_ascii_text() {
+    let src = r##"import { print } from "std/io"
+import { fromIso } from "std/time"
+import { for } from "std/iter"
+["2024-01-0€", "2024-01-01T10:00+é12", "2024-01-01T10:00+1é2"].for(text =>
+  val at = fromIso(text)
+  if at is Error then print(at["message"]) else print(at)
+)
+"##;
+    assert_eq!(run(src), ["2024-01-0€", "2024-01-01T10:00+é12", "2024-01-01T10:00+1é2"].map(|t| format!("invalid ISO 8601 datetime: {t:?}")));
+}
+
+#[test]
+fn test_to_iso_before_1970_keeps_the_milliseconds() {
+    let src = r##"import { print } from "std/io"
+import { toIso, fromIso } from "std/time"
+import { for } from "std/iter"
+[0, -1, -999, -1000, -1001, -86400001, 1500].for(ms =>
+  val text = toIso(ms)
+  print(text)
+  print(fromIso(text))
+)
+"##;
+    let want = [
+        ("1970-01-01T00:00:00.000Z", "0"),
+        ("1969-12-31T23:59:59.999Z", "-1"),
+        ("1969-12-31T23:59:59.001Z", "-999"),
+        ("1969-12-31T23:59:59.000Z", "-1000"),
+        ("1969-12-31T23:59:58.999Z", "-1001"),
+        ("1969-12-30T23:59:59.999Z", "-86400001"),
+        ("1970-01-01T00:00:01.500Z", "1500"),
+    ];
+    assert_eq!(run(src), want.iter().flat_map(|(a, b)| [*a, *b]).collect::<Vec<_>>());
+}

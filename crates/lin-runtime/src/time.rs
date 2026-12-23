@@ -45,10 +45,10 @@ pub unsafe extern "C" fn lin_time_to_iso(ms: i64) -> *mut LinString {
 }
 
 fn to_iso(ms: i64) -> String {
-    let c = CivilDateTime::from_unix_secs(ms / 1000);
+    let c = CivilDateTime::from_unix_secs(div_floor(ms, 1000));
     let mut out = String::with_capacity(24);
     push_padded(&mut out, c.year, 4, '0');
-    for (sep, v, width) in [('-', c.month, 2), ('-', c.day, 2), ('T', c.hour, 2), (':', c.min, 2), (':', c.sec, 2), ('.', (ms % 1000).abs(), 3)] {
+    for (sep, v, width) in [('-', c.month, 2), ('-', c.day, 2), ('T', c.hour, 2), (':', c.min, 2), (':', c.sec, 2), ('.', rem_floor(ms, 1000), 3)] {
         out.push(sep);
         push_padded(&mut out, v, width, '0');
     }
@@ -341,7 +341,7 @@ fn parse_iso(s: &str) -> Result<i64, String> {
     if bytes.len() < 10 {
         return Err(err());
     }
-    let date = &s[..10];
+    let date = s.get(..10).ok_or_else(err)?;
     let mut dparts = date.split('-');
     let (year, month, day) = match (dparts.next(), dparts.next(), dparts.next(), dparts.next()) {
         (Some(y), Some(m), Some(d), None) if y.len() == 4 && m.len() == 2 && d.len() == 2 => (y, m, d),
@@ -374,7 +374,7 @@ fn parse_iso(s: &str) -> Result<i64, String> {
             let (oh, om) = if let Some((h, m)) = off.split_once(':') {
                 (h, m)
             } else if off.len() == 4 {
-                (&off[..2], &off[2..])
+                (off.get(..2).ok_or_else(err)?, off.get(2..).ok_or_else(err)?)
             } else if off.len() == 2 {
                 (off, "0")
             } else {
