@@ -8185,6 +8185,8 @@ fn test_a_dynamic_value_stored_by_a_call_is_checked_like_an_index_store() {
         "val a: String[][] = [[]]\npush(a[0], y)\n",
         "val a: String[] = []\nval ys: AnyVal[] = [\"a\", 5]\nys.for(v => a.push(v))\n",
         "val a: String[] = []\nval g = <T>(xs: T[], v: AnyVal): Null => push(xs, v)\ng(a, y)\n",
+        "val a: String[] = [\"x\"]\nval g = <T>(xs: T[], v: AnyVal): Null => xs[0] = v\ng(a, y)\n",
+        "val m: { String: String } = {}\nval g = <T>(d: { String: T }, v: AnyVal): Null => d[\"k\"] = v\ng(m, y)\n",
     ] {
         let err = run_expect_err(&view_source(&format!("val y: AnyVal = 5\n{body}")));
         assert!(err.contains("an AnyVal value used as String is Int32"), "{body}: {err}");
@@ -8219,11 +8221,18 @@ print(names)
 print(ints)
 print(wide)
 print(failed)
+type R = { "n": Int32 }
+val put = <T>(xs: T[], v: AnyVal): Null => xs[0] = v
+val records: R[] = [{ "n": 1 }]
+val eight: AnyVal = { "n": 8 }
+put(records, eight)
+print(records)
 "#,
     );
     let out = run(&src);
     assert_eq!(&out[..3], &["[\"go\", \"go\"]", "[7]", "[[1, 2]]"]);
     assert!(out[3].contains("an AnyVal value used as String is an array"), "{out:?}");
+    assert_eq!(out[4], "[{\"n\": 8}]");
     if let Some(san) = run_asan_case_full(&src, None, true, true, true) {
         assert_eq!(san, out);
     }
