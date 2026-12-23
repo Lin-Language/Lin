@@ -250,7 +250,8 @@ impl<'ctx> Codegen<'ctx> {
         boxed: BasicValueEnum<'ctx>,
         ty: &Type,
     ) -> Option<inkwell::values::PointerValue<'ctx>> {
-        if !boxed.is_pointer_value() || !Self::holds_container(ty) {
+        let tuple_of_writable = matches!(ty, Type::FixedArray(members) if members.iter().any(Self::holds_writable));
+        if !boxed.is_pointer_value() || !(Self::holds_container(ty) || tuple_of_writable) {
             return None;
         }
         let shape = self.shape_of(ty)?;
