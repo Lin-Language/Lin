@@ -1518,3 +1518,46 @@ print("${twice("")} ${twice("abc")} ${twice("héllo")} ${twice("${repeat("é", 4
         ]
     );
 }
+
+/// Each thread indexes through its own cursor: over one string frozen and captured by several
+/// thunks, and over strings that are made on one thread and dropped on another.
+#[test]
+fn test_shared_non_ascii_string_indexed_from_several_threads() {
+    let src = r#"
+import { print } from "std/io"
+import { charCode, at, substring, toString } from "std/string"
+import { range, reduce, map } from "std/iter"
+import { length } from "std/array"
+import { async, await, frozen } from "std/async"
+
+val sum = (s: String, step: Int32): Int32 =>
+  val n = s.length()
+  return range(0, n * 3).reduce(0, (acc, i) =>
+    val k = if i < n then i else if i < n * 2 then n * 2 - 1 - i else (i * step) % n
+    return acc + s.charCode(k) + s.substring(k, k + 2).length() + s.at(k).length())
+
+val text = (seed: Int32): String => range(0, 40).reduce("${seed}", (acc, i) => "${acc}a\u{00e9}\u{20ac}z")
+
+val shared = frozen(text(1))
+// The steps share no factor with the length, so each thread reads every character a third time.
+val readers = [2, 3, 4, 5, 8, 9, 10, 11].map((step) => async(() => sum(shared, step)))
+val here = sum(shared, 11)
+print("${here}")
+readers.map((p) => print("${await(p)}"))
+
+val made = range(0, 40).map((round) =>
+  val theirs = async(() => text(round % 9))
+  val mine = text(round % 9)
+  val reader = async(() => sum(mine, 13))
+  val got = await(theirs)
+  return if got is String then sum(got, 13) - sum(mine, 13) + (if await(reader) == sum(mine, 13) then 0 else 1) else 1)
+print(toString(made.reduce(0, (acc, d) => acc + d)))
+"#;
+    let out = run(src);
+    assert_eq!(out.len(), 10, "{out:?}");
+    assert!(out[..9].iter().all(|l| l == &out[0]), "{out:?}");
+    assert_eq!(out[9], "0");
+    if let Some(asan) = run_asan_case(src, true, true) {
+        assert_eq!(asan, out);
+    }
+}

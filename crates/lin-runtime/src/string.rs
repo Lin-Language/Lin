@@ -550,9 +550,10 @@ const COUNT_UNKNOWN: u32 = u32::MAX;
 /// rather than a walk from the start. The string header has no room for one, and a shared or frozen
 /// string must not be written, so cursors are per thread.
 ///
-/// A cursor is matched on address, length and hash word, so one left behind by a freed string only
-/// matches a new string with the same content. `lin_string_free` drops the freeing thread's cursor;
-/// the hash covers a string freed by another thread.
+/// A cursor is matched on address, length and hash word. `lin_string_free` drops the freeing thread's
+/// cursor, but one left by a string another thread freed also matches a different string at that address
+/// with the same length and a colliding hash. Its `cp` and `count` then give wrong characters; `seek`
+/// checks `byte`, so it still only ever reads whole ones.
 #[derive(Clone, Copy)]
 struct Cursor {
     addr: usize,
@@ -620,6 +621,10 @@ impl Cursor {
     /// Walks from the nearest of the start, the end and the last position.
     fn seek(&mut self, bytes: &[u8], target: u32) -> usize {
         let boundary = |b: u8| b & 0xC0 != 0x80;
+        let at = self.byte as usize;
+        if at > bytes.len() || (at < bytes.len() && !boundary(bytes[at])) {
+            (self.cp, self.byte) = (0, 0);
+        }
         if target < self.cp.abs_diff(target) {
             (self.cp, self.byte) = (0, 0);
         }
@@ -1139,7 +1144,8 @@ unsafe fn cursor_range(s: *const LinString, start: i32, end: i32, scan_len: usiz
         let start = clamp(start);
         let end = clamp(end).max(start);
         let b0 = cursor.seek(bytes, start);
-        let b1 = cursor.seek(bytes, end);
+        // A stale cursor can answer the two seeks inconsistently.
+        let b1 = cursor.seek(bytes, end).max(b0);
         (b0, b1, false)
     }))
 }
@@ -3057,6 +3063,111 @@ mod byte_slice_tests {
             assert_eq!((*partial).refcount, 1);
             assert_eq!(text(partial), vec![0xC3]);
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_cursor_tests {
+    use super::*;
+
+    fn text(seed: u32) -> String {
+        (0..40).map(|i| ['a', '\u{e9}', '\u{20ac}', '\u{1f600}', 'z'][((i * 7 + seed) % 5) as usize]).collect()
+    }
+
+    unsafe fn make(s: &str) -> *mut LinString {
+        let p = lin_string_from_bytes(s.as_ptr(), s.len() as u32);
+        LinString::is_ascii_cached(p, true);
+        p
+    }
+
+    /// Every index forwards, backwards and at jumps, plus a slice at each.
+    unsafe fn check(s: *const LinString, want: &str) {
+        let chars: Vec<char> = want.chars().collect();
+        let n = chars.len() as i32;
+        let jumps = (0..n).map(|i| (i * 37 + 11) % n);
+        for i in (0..n).chain((0..n).rev()).chain(jumps) {
+            assert_eq!(lin_string_char_code(s, i), chars[i as usize] as i32);
+            assert_eq!(lin_string_char_code(s, i - n), chars[i as usize] as i32);
+            let end = (i + 3).min(n);
+            let slice: String = chars[i as usize..end as usize].iter().collect();
+            assert_eq!(codepoint_slice_str(s, i, end), slice);
+        }
+        assert_eq!(lin_string_length(s), n);
+    }
+
+    #[test]
+    fn a_stale_cursor_only_reads_whole_characters() {
+        let want = text(0);
+        unsafe {
+            let s = make(&want);
+            let len = (*s).len;
+            let inside = (0..len as usize).filter(|&i| !want.is_char_boundary(i)).map(|i| i as u32);
+            let bytes: Vec<u32> = inside.chain([len + 1, u32::MAX]).collect();
+            for byte in bytes {
+                for (cp, count) in [(0, 0), (3, 2), (20, len), (len, COUNT_UNKNOWN), (u32::MAX - 1, u32::MAX - 1)] {
+                    for index in [-30, -1, 0, 3, 19, 20, 21, 39, 500] {
+                        let stale = Cursor { addr: s as usize, word: LinString::load_hash(s), len, count, cp, byte };
+                        let plant = || CURSORS.with(|c| c.set([stale, NO_CURSOR, NO_CURSOR, NO_CURSOR]));
+                        plant();
+                        let code = lin_string_char_code(s, index);
+                        assert!(code == -1 || want.chars().any(|c| c as i32 == code), "{code:#x}");
+                        plant();
+                        let slice = codepoint_slice_str(s, index, 25);
+                        assert!(std::str::from_utf8(slice.as_bytes()).is_ok());
+                        assert!(slice.len() <= len as usize);
+                    }
+                }
+            }
+            CURSORS.with(|c| c.set([NO_CURSOR; CURSOR_SLOTS]));
+            lin_string_release(s);
+        }
+    }
+
+    #[test]
+    fn one_string_indexed_from_several_threads() {
+        let want = text(1);
+        unsafe {
+            // Not yet known to be non-ASCII, so the threads also race to compute the hash word.
+            let s = lin_string_from_bytes(want.as_ptr(), want.len() as u32);
+            let addr = s as usize;
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| check(addr as *const LinString, &want));
+                }
+            });
+            lin_string_release(s);
+        }
+    }
+
+    #[test]
+    fn strings_freed_by_another_thread_while_both_index() {
+        use std::sync::mpsc::channel;
+        let (give, take) = channel::<(usize, String)>();
+        let (maker_done, maker_wait) = channel::<()>();
+        let (freed, freed_wait) = channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for (addr, want) in take {
+                    unsafe { check(addr as *const LinString, &want) };
+                    maker_wait.recv().unwrap();
+                    unsafe { lin_string_release(addr as *mut LinString) };
+                    freed.send(()).unwrap();
+                }
+            });
+            for round in 0..50 {
+                // Same byte length every round, so the allocator tends to hand back the same address
+                // while this thread still holds a cursor for it.
+                let want = text(round);
+                unsafe {
+                    let s = make(&want);
+                    give.send((s as usize, want.clone())).unwrap();
+                    check(s, &want);
+                }
+                maker_done.send(()).unwrap();
+                freed_wait.recv().unwrap();
+            }
+            drop(give);
+        });
     }
 }
 
