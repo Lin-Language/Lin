@@ -737,6 +737,11 @@ packed, sum members as nodes. Typed code therefore unboxes the result without co
 the parsed storage it would be converted to a fresh copy at every use, and writes through one use
 would not reach the next.
 
+`T.fromJson(readJson(path))` is one call, `lin_read_json_typed`, when the parsed value has no other
+use (`lin-ir/src/json_source_fuse.rs`). It parses records and lists directly by the same descriptor
+and layout tree, and gives up on anything but success, running `readJson` and `fromJson` instead, so
+there is one source of errors. A `replace` of `readJson` turns the pass off.
+
 ### Error recovery
 
 After a failed top-level statement, `synchronize()` stops only at a Newline/Dedent or at a statement keyword in

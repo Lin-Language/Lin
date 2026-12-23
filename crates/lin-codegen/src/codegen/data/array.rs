@@ -752,14 +752,17 @@ impl<'ctx> Codegen<'ctx> {
         let is_fe = self.builder.int_compare(IntPredicate::EQ, etag, i8_ty.const_int(0xFE, false), "sarrpo_isfe");
         let is_fd = self.builder.int_compare(IntPredicate::EQ, etag, i8_ty.const_int(0xFD, false), "sarrpo_isfd");
         let mut is_packed = self.builder.or(is_fe, is_fd, "sarrpo_ispk");
-        // A packed array of a WIDER record (an `Acc[]` passed to a `{ balance }[] | Null`) is not
-        // the target: its fields are elsewhere, so it is rebuilt like any other source. An in-place
+        // A packed array of another layout (an `Acc[]` passed to a `{ balance }[] | Null`, or one an
+        // `AnyVal` holds) is not the target: it is rebuilt like any other source. An in-place
         // crossing only ever meets its own element type, and must never rewrite a caller's array.
-        if !in_place {
+        // No static types relate a checked `AnyVal`'s records to the target's.
+        let checked_any = strict && self.coercing_checked_anyval && src_ty.is_any_val();
+        if !in_place || checked_any {
             let elem = Self::sealed_array_elem(arr_ty).expect("checked above").clone();
             let expected = self.sealed_named_descriptor(&elem);
-            let holds_fn = self.get_or_declare_fn("lin_packed_array_holds", i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-            let holds = self.builder.call(holds_fn, &[src_raw.into(), expected.into()], "sarrpo_holds")
+            let holds_fn = self.get_or_declare_fn("lin_packed_array_holds", i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i8_ty.into()], false));
+            let typed = i8_ty.const_int(u64::from(!checked_any), false);
+            let holds = self.builder.call(holds_fn, &[src_raw.into(), expected.into(), typed.into()], "sarrpo_holds")
                 .try_as_basic_value().unwrap_basic().into_int_value();
             is_packed = self.builder.int_compare(IntPredicate::NE, holds, i8_ty.const_zero(), "sarrpo_same");
         }

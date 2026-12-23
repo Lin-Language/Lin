@@ -390,6 +390,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // SealedDesc → the address of a static descriptor global, carried as an Int64 scalar (no
         // args, nothing to own or release). CONFIDENT (codegen `Intrinsic::SealedDesc`).
         SealedDesc { .. } => IntrinsicConv::new(vec![], Own),
+        CheckShape { .. } => IntrinsicConv::new(vec![Borrow], Own),
 
         // The match is now EXHAUSTIVE over `Intrinsic` — every intrinsic is individually audited, so
         // there is no longer a conservative all-Own blanket / gap fall-through. The return type stays
@@ -1312,6 +1313,7 @@ mod tests {
             target: Box::new(Type::Null),
             named_defs: Vec::new(),
             view: false,
+            from_file: false,
         })
         .unwrap();
         assert_eq!(fj.params, vec![Convention::Borrow]);

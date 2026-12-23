@@ -1439,14 +1439,19 @@ unsafe fn same_slots(a: *const u8, b: *const u8, typed: bool) -> bool {
 }
 
 /// Whether `arr` is a sealed-record array that generated code may index as one of `expected`
-/// records, without rebuilding it.
+/// records, without rebuilding it. `typed` is set when the static types of the two relate the
+/// records, so that only where the fields are remains to be checked.
 ///
 /// # Safety
 /// `arr` is null or a `LinArray`, `expected` a named descriptor.
 #[no_mangle]
-pub unsafe extern "C" fn lin_packed_array_holds(arr: *const crate::array::LinArray, expected: *const u8) -> u8 {
+pub unsafe extern "C" fn lin_packed_array_holds(arr: *const crate::array::LinArray, expected: *const u8, typed: u8) -> u8 {
     let packed = !arr.is_null() && matches!((*arr).elem_tag, crate::array::SEALED_ARRAY_TAG | crate::array::SEALED_PTR_ARRAY_TAG);
-    (packed && ((*arr).elem_named_desc.is_null() || same_slots((*arr).elem_named_desc, expected, true))) as u8
+    if !packed {
+        return 0;
+    }
+    let actual = (*arr).elem_named_desc;
+    ((typed != 0 && actual.is_null()) || same_slots(actual, expected, typed != 0)) as u8
 }
 
 /// Whether two NAMED descriptors of one layout list their fields in the same order, and so print and

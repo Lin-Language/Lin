@@ -2431,7 +2431,7 @@ val mixed: AnyVal = [1, "a"]
 val bad: Int32[] = mixed
 print(bad)
 "#);
-    assert!(err.contains("cannot convert a String element to a flat Int32 array"), "got: {}", err);
+    assert!(err.contains("expected an integer at $[1]"), "got: {}", err);
 }
 
 /// #195 review: the checker and the monomorphizer must bind a variable seen at two types the

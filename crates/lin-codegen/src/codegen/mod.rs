@@ -166,6 +166,8 @@ pub struct Codegen<'ctx> {
     // Global function slots: slot -> FunctionValue (top-level named functions)
     // Counter for anonymous closures
     closure_count: usize,
+    /// The coercion being emitted converts an `AnyVal` that `lin_anyval_check` has passed.
+    coercing_checked_anyval: bool,
     // Map from (module_path, export_name) -> FunctionValue for compiled imports
     imported_fns: HashMap<(String, String), FunctionValue<'ctx>>,
     // Map from (module_path, export_name) -> FunctionValue for non-function exported vals.
@@ -264,6 +266,9 @@ pub struct Codegen<'ctx> {
     /// Functions of the module being compiled that are inlined and fully unrolled
     /// (`lin_ir::unroll_hint`).
     unroll_hint: std::collections::HashSet<lir::FuncId>,
+    /// Constant-trip `range` loops of the module being compiled
+    /// (`lin_ir::unroll_hint::constant_trip_range_loops`).
+    range_loops: lin_ir::unroll_hint::RangeLoops,
     /// Scan loops of the module being compiled whose back edge is partially unrolled
     /// (`lin_ir::unroll_hint::scan_tail_loops`).
     scan_loops: std::collections::HashSet<lir::FuncId>,
@@ -296,6 +301,8 @@ pub struct Codegen<'ctx> {
     /// `elide_rc` for the main module so Named calls to imported functions are recognized as
     /// non-interference when all touched parameters have Borrow/Inout convention.
     pub import_named_convs: HashMap<String, Vec<lin_ir::ir::Convention>>,
+    /// Whether imports run `json_source_fuse` (`PassSet::json_source_fuse`).
+    pub json_source_fuse: bool,
     /// Per exported symbol of the already-compiled import modules: may its result alias one of its arguments?
     /// (`lin_ir::box_shell`). Absent means unknown.
     pub import_ret_alias: HashMap<String, bool>,
@@ -386,6 +393,7 @@ impl<'ctx> Codegen<'ctx> {
             named_records: HashMap::new(),
             intrinsic_slots: HashMap::new(),
             closure_count: 0,
+            coercing_checked_anyval: false,
             imported_fns: HashMap::new(),
             imported_val_wrappers: HashMap::new(),
             foreign_lib_paths: Vec::new(),
@@ -420,6 +428,7 @@ impl<'ctx> Codegen<'ctx> {
             static_arrays: Default::default(),
             static_array_headers: std::cell::RefCell::new(HashMap::new()),
             unroll_hint: Default::default(),
+            range_loops: Default::default(),
             scan_loops: Default::default(),
             arg_extremes: Default::default(),
             unroll_hint_used: false,
@@ -431,6 +440,7 @@ impl<'ctx> Codegen<'ctx> {
             flat_union_return_fns: HashSet::new(),
             tbaa: TbaaNodes::new(context),
             import_named_convs: HashMap::new(),
+            json_source_fuse: true,
             import_ret_alias: HashMap::new(),
             rc_untaken: Vec::new(),
             verify_immut: None,
@@ -739,7 +749,7 @@ impl<'ctx> Codegen<'ctx> {
         replaced_exports: &std::collections::HashSet<String>,
     ) {
         let module_key = lin_ir::mangle_module_key(path);
-        let rc = lin_ir::pipeline::run(&mut ir_module, &self.import_ret_alias, &self.import_named_convs, lin_ir::pipeline::PassSet::IMPORTED);
+        let rc = lin_ir::pipeline::run(&mut ir_module, &self.import_ret_alias, &self.import_named_convs, lin_ir::pipeline::PassSet { json_source_fuse: self.json_source_fuse, ..lin_ir::pipeline::PassSet::IMPORTED });
         self.rc_untaken.extend(rc.untaken);
         lin_ir::rc_insert::dump_final_if_requested(&ir_module);
         // Static RC-balance verifier (Cluster 2) — VERIFICATION ONLY, gated on `LIN_VERIFY_RC=1`,
@@ -1414,7 +1424,8 @@ impl<'ctx> Codegen<'ctx> {
         let unwind_sets = if self.uses_async && self.unwind_pads { Some(lin_ir::rc_exact::unwind_cleanup_sets(module)) } else { None };
         let trusted_sum_reads = lin_ir::array_form::trusted_sum_reads(module);
         self.unroll_hint = if self.ir_anon_prefix.is_empty() { lin_ir::unroll_hint::constant_trip_tail_loops(module) } else { Default::default() };
-        self.unroll_hint_used |= !self.unroll_hint.is_empty();
+        self.range_loops = if self.ir_anon_prefix.is_empty() { lin_ir::unroll_hint::constant_trip_range_loops(module) } else { Default::default() };
+        self.unroll_hint_used |= !self.unroll_hint.is_empty() || !self.range_loops.latches.is_empty();
         self.scan_loops = if self.ir_anon_prefix.is_empty() { lin_ir::unroll_hint::scan_tail_loops(module) } else { Default::default() };
         // The search skips the loop's blocks, which coverage counts and a debugger steps through.
         self.arg_extremes = if self.coverage.is_none() && !self.debug { lin_ir::arg_extreme::find(module) } else { Default::default() };
@@ -1516,7 +1527,7 @@ impl<'ctx> Codegen<'ctx> {
             // PERF: mark small leaf user helpers `alwaysinline` so the O2 inliner cannot veto them
             // (sound only for leaves — see `maybe_mark_alwaysinline`).
             self.maybe_mark_alwaysinline(func, llvm_fn);
-            if self.unroll_hint.contains(&func.id) {
+            if self.unroll_hint.contains(&func.id) || self.range_loops.inline.contains(&func.id) {
                 self.add_fn_attrs(llvm_fn, &["alwaysinline"]);
             }
             // The check in front of a searched loop must not cost the function its place in its callers.
@@ -1637,6 +1648,15 @@ impl<'ctx> Codegen<'ctx> {
 
             // Map Temp → LLVM value (populated as we emit instructions)
             let mut temp_map: StdMap<lir::Temp, BasicValueEnum<'ctx>> = StdMap::new();
+            let checked_anyval: std::collections::HashSet<lir::Temp> = func
+                .blocks
+                .iter()
+                .flat_map(|blk| &blk.instructions)
+                .filter_map(|ins| match ins {
+                    Instruction::CallIntrinsic { intrinsic: lir::Intrinsic::CheckShape { .. }, args, .. } => args.first().copied(),
+                    _ => None,
+                })
+                .collect();
             // Plain-`SumNode` temps defined by a `Coerce` that BUILDS a fresh node (its source is not
             // already a sum node: a record/map projected into the sum) versus an identity `Coerce` (the
             // source is a sum node / nullable sum node, so the result is the SAME pointer). Only the
@@ -4695,6 +4715,7 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Instruction::Coerce { dst, .. } if lit_box_cmp.contains_key(dst) => {}
                         Instruction::Coerce { dst, src, from_ty, to_ty } => {
+                            self.coercing_checked_anyval = checked_anyval.contains(src);
                             if let Some(&sv) = temp_map.get(src) {
                                 // Between two by-value temps the pass only leaves an identity coerce.
                                 if func.is_copy_temp(*dst) && func.is_copy_temp(*src) {
@@ -5008,7 +5029,10 @@ impl<'ctx> Codegen<'ctx> {
                             }
                             ir_block_exit.insert(block.id, self.builder.get_insert_block().unwrap());
                         }
-                        self.builder.unconditional_branch(target_bb);
+                        let br = self.builder.unconditional_branch(target_bb);
+                        if self.range_loops.latches.get(&func.id).is_some_and(|latches| latches.contains(&block.id)) {
+                            self.mark_loop_unroll_full(br);
+                        }
                     }
                     Terminator::CondJump { cond, then_block, else_block } => {
                         // A missing condition temp means malformed IR — the old `const_zero`

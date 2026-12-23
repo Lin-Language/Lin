@@ -221,18 +221,25 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
     // A non-fresh array or map passed as a looser view of itself must not be written through. Judged
     // after checking and before the integer-literal erasure, which would hide that `(1 | 2)[]` and
     // `(1 | 2 | 3)[]` differ. The standard library is trusted.
-    let mut view_findings = lin_ir::container_safety::check_module(&typed_module, &imported_modules);
+    let (mut view_findings, checks) = lin_ir::container_safety::check_module(&typed_module, &imported_modules);
+    let mut import_checks = Vec::new();
     for (key, (abs, _)) in &import_sources {
         if let Some(m) = imported_modules.get(key) {
-            view_findings.extend(
-                lin_ir::container_safety::check_module(m, &imported_modules).into_iter().map(|d| d.with_file(abs.clone())),
-            );
+            let (found, checks) = lin_ir::container_safety::check_module(m, &imported_modules);
+            view_findings.extend(found.into_iter().map(|d| d.with_file(abs.clone())));
+            import_checks.push((key.clone(), checks));
         }
     }
     let (view_warnings, view_errors): (Vec<_>, Vec<_>) =
         view_findings.into_iter().partition(|d| d.severity == lin_common::Severity::Warning);
     if !view_errors.is_empty() {
         return Err(CompileError::TypeCheck(view_errors));
+    }
+    lin_ir::container_safety::insert_checks(&mut typed_module, &checks);
+    for (key, checks) in import_checks {
+        if let Some(m) = imported_modules.get_mut(&key) {
+            lin_ir::container_safety::insert_checks(m, &checks);
+        }
     }
     let mut check_warnings = check_warnings;
     check_warnings.extend(view_warnings);
@@ -450,6 +457,8 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         names.insert(r.binding_name.clone());
     }
     let empty_replaced: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let json_source_fuse = !replaced_by_path.get("std/fs").is_some_and(|names| names.contains("readJson"));
+    cg.json_source_fuse = json_source_fuse;
 
     // Register imported modules with codegen in dependency order so cross-module slot
     // resolution works correctly (dependencies must be registered before dependents). Each
@@ -588,7 +597,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
             let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
             cg.finish_import_from_ir(path, ir, imp_module, src, replaced);
         }
-        let rc = lin_ir::pipeline::run(&mut ir_module, &cg.import_ret_alias, &cg.import_named_convs, lin_ir::pipeline::PassSet::ENTRY);
+        let rc = lin_ir::pipeline::run(&mut ir_module, &cg.import_ret_alias, &cg.import_named_convs, lin_ir::pipeline::PassSet { json_source_fuse, ..lin_ir::pipeline::PassSet::ENTRY });
         let mut untaken = std::mem::take(&mut cg.rc_untaken);
         untaken.extend(rc.untaken);
         if !untaken.is_empty() {

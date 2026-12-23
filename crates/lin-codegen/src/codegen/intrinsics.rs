@@ -1817,10 +1817,21 @@ impl<'ctx> Codegen<'ctx> {
             // descriptor as a static i8 global, then call the generic runtime walker. `args[0]`
             // is the (already boxed-to-AnyVal) input value. The result is owned by the caller
             // (the input retained on success, or a fresh Error).
-            Intrinsic::FromJson { target, named_defs, view } => {
+            Intrinsic::FromJson { target, named_defs, view, from_file } => {
                 let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let desc_ptr = self.emit_from_json_descriptor(target, named_defs);
                 let layout = if *view { None } else { self.typed_layout(target, named_defs) };
+                if *from_file {
+                    let read_fn = self.get_or_declare_fn(
+                        "lin_read_json_typed",
+                        ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false),
+                    );
+                    let layout = layout.unwrap_or_else(|| ptr_ty.const_null());
+                    return self.builder
+                        .call(read_fn, &[value.into(), desc_ptr.into(), layout.into()], "from_json")
+                        .try_as_basic_value()
+                        .unwrap_basic();
+                }
                 if let Some(layout) = layout {
                     let typed_fn = self.get_or_declare_fn(
                         "lin_from_json_typed",
@@ -1851,6 +1862,18 @@ impl<'ctx> Codegen<'ctx> {
                     .call(from_json_fn, &[value.into(), desc_ptr.into()], "from_json")
                     .try_as_basic_value()
                     .unwrap_basic()
+            }
+            Intrinsic::CheckShape { target, named_defs } => {
+                if let Some(value) = args.first().copied() {
+                    let desc_ptr = self.emit_from_json_descriptor(target, named_defs);
+                    let name = self.compile_string_lit(&target.to_string());
+                    let check = self.get_or_declare_fn(
+                        "lin_anyval_check",
+                        self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false),
+                    );
+                    self.builder.call(check, &[value.into(), desc_ptr.into(), name.into()], "");
+                }
+                ptr_ty.const_null().into()
             }
             // The static descriptor of a sealed record, as an i64 address: a hidden argument of a
             // `lin-runtime` FFI call that builds that record (PERFORMANCE.md § Runtime-built records). The SAME globals the
@@ -2026,7 +2049,7 @@ impl<'ctx> Codegen<'ctx> {
 //   KIND_NULL   (1)
 //   KIND_BOOL   (2)
 //   KIND_STRING (3)
-//   KIND_INT    (4)  u8 width_bytes, u8 signed     1/2/4/8 ; signed 0|1
+//   KIND_INT    (4)  u8 width_bytes, u8 signed     1/2/4/8 ; signed 0|1|2 (2: signed, then the i64 the value must equal)
 //   KIND_FLOAT  (5)  u8 width_bytes                4|8
 //   KIND_ARRAY  (6)  u32 elem_offset
 //   KIND_FIXED  (7)  u32 len, then len * u32 offsets
@@ -2050,6 +2073,7 @@ const KIND_UNION: u8 = 9;
 const KIND_STRLIT: u8 = 10;
 const KIND_MAP: u8 = 11;
 const KIND_CONV: u8 = 12;
+const KIND_FUNCTION: u8 = 13;
 
 /// Inclusive value range of an integer map-key type (`{ K: V }` with an integer `K`): the exact
 /// range for a fixed-width integer, the literal min..max for a union of int literals.
@@ -2253,11 +2277,12 @@ impl<'a> DescEncoder<'a> {
             Type::Int16 => { self.put_u8(KIND_INT); self.put_u8(2); self.put_u8(1); }
             Type::Int32 => { self.put_u8(KIND_INT); self.put_u8(4); self.put_u8(1); }
             // An integer literal is held at the width of its storage type (`Type::int_lit_storage`).
-            Type::IntLit(_) => {
+            Type::IntLit(n) => {
                 let width = if ty.int_lit_storage() == Some(Type::Int64) { 8 } else { 4 };
                 self.put_u8(KIND_INT);
                 self.put_u8(width);
-                self.put_u8(1);
+                self.put_u8(2);
+                self.buf.extend_from_slice(&(*n as i64).to_le_bytes());
             }
             Type::Int64 => { self.put_u8(KIND_INT); self.put_u8(8); self.put_u8(1); }
             Type::UInt8 => { self.put_u8(KIND_INT); self.put_u8(1); self.put_u8(0); }
@@ -2266,12 +2291,13 @@ impl<'a> DescEncoder<'a> {
             Type::UInt64 => { self.put_u8(KIND_INT); self.put_u8(8); self.put_u8(0); }
             Type::Float32 => { self.put_u8(KIND_FLOAT); self.put_u8(4); }
             Type::Float64 => { self.put_u8(KIND_FLOAT); self.put_u8(8); }
-            // AnyVal / unconstrained TypeVar / opaque handles / functions / iterators / Shared:
+            // Only the tag is testable: the checker refuses a test that would claim more (is_proof.rs).
+            Type::Function { .. } => self.put_u8(KIND_FUNCTION),
+            // AnyVal / unconstrained TypeVar / opaque handles / iterators / Shared:
             // accept any. `Shared<T>` is an opaque mutable-state box (ADR-043), not a JSON shape,
             // so a `fromJson` target containing it imposes no structural check.
             Type::TypeVar(_)
             | Type::Iterator(_)
-            | Type::Function { .. }
             | Type::Never
             | Type::Shared(_)
             // `Stream<T>` is opaque and never a `fromJson` target (not JSON-shaped, not

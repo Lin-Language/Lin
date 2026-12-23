@@ -499,10 +499,15 @@ pub unsafe extern "C-unwind" fn lin_fs_read_json(path: *const u8) -> *mut u8 {
         None => return make_error_tagged("invalid path"),
     };
     match std::fs::read_to_string(&path_str) {
-        Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
-            Ok(val) => json_to_tagged(&val),
-            Err(e) => make_error_tagged(&e.to_string()),
-        },
+        Ok(content) => parse_json_document(&content),
+        Err(e) => make_error_tagged(&e.to_string()),
+    }
+}
+
+/// A file's text as `readJson` gives it: the parsed value, or an `Error`.
+pub(crate) unsafe fn parse_json_document(content: &str) -> *mut u8 {
+    match serde_json::from_str::<serde_json::Value>(content) {
+        Ok(val) => json_to_tagged(&val),
         Err(e) => make_error_tagged(&e.to_string()),
     }
 }
