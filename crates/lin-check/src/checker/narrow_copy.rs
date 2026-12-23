@@ -52,6 +52,12 @@ impl Checker {
             })
         };
         let members: Vec<Type> = members.into_iter().filter(|m| !tag_differs(m)).collect();
+        // Records in a boxed union are held by reference and read by name, so an alias of the narrowed
+        // name writes the caller's record; a sum's are laid out in the node.
+        let records = members.iter().all(|m| matches!(m, Type::Object { .. })) && matches!(target, Type::Object { .. });
+        if records && !Type::sum_type_eligible(&resolved(held).without_null().unwrap_or_else(|| resolved(held))) {
+            return None;
+        }
         if members.is_empty() {
             return None;
         }
