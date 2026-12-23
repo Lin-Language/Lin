@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 use crate::array::{lin_array_alloc, lin_array_push_tagged};
-use crate::fs::{make_error_tagged, make_string, resolve_lin_str};
+use crate::fs::{borrow_lin_str, make_error_tagged, make_string, resolve_lin_str};
 use crate::map::{lin_map_alloc, map_store};
 use crate::string::{lin_string_release, LinString};
 use crate::tagged::{alloc_tagged, TaggedVal, TAG_ARRAY, TAG_INT32, TAG_MAP, TAG_NULL, TAG_STR};
@@ -65,6 +65,25 @@ unsafe fn handle_to_regex<'a>(handle: *const u8) -> Option<&'a Regex> {
     Some(&(*h).re)
 }
 
+/// A cursor over `subject`, the borrowed text of `s`.
+unsafe fn cp_cursor(s: *const u8) -> CpCursor {
+    let raw = !s.is_null() && (s as *const u64).read_unaligned() != crate::tagged::TAG_STR as u64;
+    let ascii = raw && LinString::is_ascii_cached(s as *const LinString, false) == Some(true);
+    CpCursor { ascii, ..CpCursor::default() }
+}
+
+/// The subject or replacement of a regex call, borrowed from the caller's string. A string already
+/// known to be ASCII is not validated again, so a call costs the search rather than the length.
+unsafe fn subject<'a>(s: *const u8) -> Option<&'a str> {
+    if !s.is_null() && (s as *const u64).read_unaligned() != crate::tagged::TAG_STR as u64 {
+        let string = s as *const LinString;
+        if LinString::ascii_known(string, (*string).len as usize) == Some(true) {
+            return Some((*string).as_str());
+        }
+    }
+    borrow_lin_str(s)
+}
+
 /// Build a tagged `String` value (`TaggedVal*(Str)`) owning a fresh `LinString`.
 unsafe fn tagged_str(s: &str) -> TaggedVal {
     let mut tv: TaggedVal = std::mem::zeroed();
@@ -79,10 +98,15 @@ unsafe fn tagged_str(s: &str) -> TaggedVal {
 struct CpCursor {
     byte: usize,
     cp: usize,
+    /// The subject is known to be ASCII, so a byte offset is a codepoint offset.
+    ascii: bool,
 }
 
 impl CpCursor {
     fn to_cp(&mut self, s: &str, byte_off: usize) -> i32 {
+        if self.ascii {
+            return byte_off as i32;
+        }
         self.cp += s[self.byte..byte_off].chars().count();
         self.byte = byte_off;
         self.cp as i32
@@ -197,27 +221,27 @@ pub unsafe extern "C" fn lin_regex_is_match(handle: *const u8, s: *const u8) -> 
         Some(r) => r,
         None => return 0,
     };
-    let hay = match resolve_lin_str(s) {
+    let hay = match subject(s) {
         Some(s) => s,
         None => return 0,
     };
-    re.is_match(&hay) as u8
+    re.is_match(hay) as u8
 }
 
 /// The first (leftmost) match of `handle` in `s` as `Match` fields, or `None`.
 unsafe fn find_fields(handle: *const u8, s: *const u8) -> Option<Vec<(&'static str, TaggedVal)>> {
     let re = handle_to_regex(handle)?;
-    let hay = resolve_lin_str(s)?;
-    re.captures(&hay).map(|caps| match_fields(&hay, re, &caps, &mut CpCursor::default()))
+    let hay = subject(s)?;
+    re.captures(hay).map(|caps| match_fields(hay, re, &caps, &mut cp_cursor(s)))
 }
 
 /// Every non-overlapping match, left to right, as `Match` fields.
 unsafe fn find_all_fields(handle: *const u8, s: *const u8) -> Vec<Vec<(&'static str, TaggedVal)>> {
-    let (Some(re), Some(hay)) = (handle_to_regex(handle), resolve_lin_str(s)) else {
+    let (Some(re), Some(hay)) = (handle_to_regex(handle), subject(s)) else {
         return Vec::new();
     };
-    let mut cursor = CpCursor::default();
-    re.captures_iter(&hay).map(|caps| match_fields(&hay, re, &caps, &mut cursor)).collect()
+    let mut cursor = cp_cursor(s);
+    re.captures_iter(hay).map(|caps| match_fields(hay, re, &caps, &mut cursor)).collect()
 }
 
 /// First (leftmost) match, or null. Declared `=> Match | Null`, so (PERFORMANCE.md § Runtime-built records) the call passes
@@ -259,16 +283,16 @@ pub unsafe extern "C" fn lin_regex_replace(
     replacement: *const u8,
     all: u8,
 ) -> *mut LinString {
-    let hay = resolve_lin_str(s).unwrap_or_default();
-    let rep = resolve_lin_str(replacement).unwrap_or_default();
+    let hay = subject(s).unwrap_or_default();
+    let rep = subject(replacement).unwrap_or_default();
     let re = match handle_to_regex(handle) {
         Some(r) => r,
-        None => return make_string(&hay),
+        None => return make_string(hay),
     };
     let out: std::borrow::Cow<str> = if all != 0 {
-        re.replace_all(&hay, rep.as_str())
+        re.replace_all(hay, rep)
     } else {
-        re.replace(&hay, rep.as_str())
+        re.replace(hay, rep)
     };
     make_string(&out)
 }
@@ -277,7 +301,7 @@ pub unsafe extern "C" fn lin_regex_replace(
 /// never matches the result is the single-element array `[s]`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_regex_split(handle: *const u8, s: *const u8) -> *mut u8 {
-    let hay = resolve_lin_str(s).unwrap_or_default();
+    let hay = subject(s).unwrap_or_default();
     let arr = lin_array_alloc(8);
     let re = match handle_to_regex(handle) {
         Some(r) => r,
