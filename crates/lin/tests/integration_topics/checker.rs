@@ -4921,14 +4921,12 @@ fn test_recommended_is_forms_compile() {
 }
 
 fn assert_advice_compiles(stderr: &str, decls: &str) {
-    {
-        let advice = stderr.split('`').find(|part| part.starts_with("match v is "));
-        let advice = advice.unwrap_or_else(|| panic!("no advice: {stderr}")).trim_end_matches(" => ...");
-        // The advice is the head of a `match`; give it the arm the `...` of a message stands for.
-        let (subject, test) = advice.split_once(" is ").unwrap_or_else(|| panic!("unexpected advice: {advice}"));
-        let pasted = format!(
-            "{decls}import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nval f = (v: AnyVal): Boolean =>\n  {subject}\n    is {test} => true\n    else => false\nprint(toString(f(1)))\n"
-        );
-        assert_eq!(run(&pasted), ["false"], "`{advice}` does not compile");
-    }
+    let advice = stderr.split('`').find(|part| part.starts_with("match v is "));
+    let advice = advice.unwrap_or_else(|| panic!("no advice: {stderr}")).trim_end_matches(" => ...");
+    // The advice is the head of a `match`; give it the arm the `...` of a message stands for.
+    let (subject, test) = advice.split_once(" is ").unwrap_or_else(|| panic!("unexpected advice: {advice}"));
+    let pasted = format!(
+        "{decls}import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nval f = (v: AnyVal): Boolean =>\n  {subject}\n    is {test} => true\n    else => false\nprint(toString(f(1)))\n"
+    );
+    assert_eq!(run(&pasted), ["false"], "`{advice}` does not compile");
 }
