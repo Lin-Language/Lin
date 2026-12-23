@@ -1903,7 +1903,11 @@ WRITE_TYPES = {
     "L": "type L = Int32[]",
     "M": "type M = { String: Int32 }",
     "C": 'type C = { "kind": "c", "n": Int32 }',
+    "N": 'type N = { "r": R, "l": L, "m": M, "rs": R[] }',
 }
+
+# The writes reached through a nested record.
+NESTED_WRITES = ["record", "list", "push", "map", "element", "replace"]
 WRITE_DECLS = list(WRITE_TYPES.values()) + [
     'type Q = { "kind": "q", "w": Int32 }',
     'type S = { "other": String }',
@@ -1917,11 +1921,27 @@ def fresh(kind, k):
         return [k, k + 1]
     if kind == "M":
         return {"k": k}
+    if kind == "N":
+        return {"r": fresh("R", k), "l": fresh("L", k), "m": fresh("M", k), "rs": [fresh("R", k + 1)]}
     return {"kind": "c", "n": k}
+
+
+def writes_for(rng, t):
+    return rng.choice(NESTED_WRITES if t == "N" else ["set", "push"])
 
 
 # The statement that writes through the name `{x}`, and the same write on the model.
 def write_line(kind, how, x, k):
+    if kind == "N":
+        if how == "record":
+            return '%s["r"]["n"] = %s' % (x, k)
+        if how in ("list", "push"):
+            return write_line("L", "set" if how == "list" else "push", '%s["l"]' % x, k)
+        if how == "map":
+            return '%s["m"]["k"] = %s' % (x, k)
+        if how == "element":
+            return 'if length(%s["rs"]) > 0 then %s["rs"][0]["n"] = %s' % (x, x, k)
+        return '%s["r"] = { "n": %s, "s": "new" }' % (x, k)
     if kind in ("R", "C"):
         return '%s["n"] = %s' % (x, k)
     if kind == "M":
@@ -1932,6 +1952,19 @@ def write_line(kind, how, x, k):
 
 
 def write_model(kind, how, value, k):
+    if kind == "N":
+        if how == "record":
+            value["r"]["n"] = k
+        elif how in ("list", "push"):
+            write_model("L", "set" if how == "list" else "push", value["l"], k)
+        elif how == "map":
+            value["m"]["k"] = k
+        elif how == "element":
+            if value["rs"]:
+                value["rs"][0]["n"] = k
+        else:
+            value["r"] = {"n": k, "s": "new"}
+        return
     if kind in ("R", "C"):
         value["n"] = k
     elif kind == "M":
@@ -1951,7 +1984,7 @@ def writes_library():
             "var slot_%s: %s = %s" % (kind, kind, lit),
             "export val put_%s = (x: %s): Null => slot_%s = x" % (kind, kind, kind),
             "export val get_%s = (): %s => slot_%s" % (kind, kind, kind),
-            "export val write_%s = (x: %s, k: Int32): Null =>\n  %s" % (kind, kind, write_line(kind, "set", "x", "k")),
+            "export val write_%s = (x: %s, k: Int32): Null =>\n  %s" % (kind, kind, write_line(kind, "record" if kind == "N" else "set", "x", "k")),
         ]
     return "\n".join(lines) + "\n"
 
@@ -2012,11 +2045,30 @@ HOLDS = {"typed": hold_typed, "field": hold_field, "list": hold_list, "push": ho
          "partial": hold_partial, "module": hold_module, "wrapper": hold_wrapper}
 
 
+def shares_inside(value, seen):
+    """Whether two places inside `value` hold the same object."""
+    if not isinstance(value, (dict, list)):
+        return False
+    if id(value) in seen:
+        return True
+    seen.add(id(value))
+    return any(shares_inside(v, seen) for v in (value.values() if isinstance(value, dict) else value))
+
+
+def decoded(value):
+    """What fromJson gives: a full copy. Whether it keeps sharing within one value is not specified."""
+    if shares_inside(value, set()):
+        raise KeyError("fromJson of a value that shares within itself")
+    return copy.deepcopy(value)
+
+
 def widened(t):
     out = {"int": "%s | Int32" % t, "text": "%s | String" % t, "any": "AnyVal"}
     if t == "R":
         out["other"] = "R | S"
-        out["keyed"] = "R | { String: Int32 }"
+        # A record can be taken for the first of these maps, so it is copied into that union.
+        out["keyed"] = "R | { String: Int32 | String }"
+        out["unkeyed"] = "R | { String: Int32 }"
     if t == "C":
         out = {"int": "C | Int32", "sum": "C | Q", "any": "AnyVal"}
     return out
@@ -2048,7 +2100,7 @@ def writes_case(rng):
 
     ops, names = [], []  # names: (name, type)
     for _ in range(rng.randint(1, 3)):
-        t = rng.choice(["R", "R", "L", "M", "C"])
+        t = rng.choice(["R", "R", "L", "M", "C", "N", "N"])
         a, k = name(), rng.randint(1, 90)
 
         def run(env, out, a=a, t=t, k=k):
@@ -2072,30 +2124,32 @@ def writes_case(rng):
                 names.append((b, t))
         elif choice < 0.65:
             kind, wide = rng.choice(sorted(widened(t).items()))
-            how = rng.choice(["is", "match"] + (["fromJson"] if kind == "any" and t == "R" else []))
+            how = rng.choice(["is", "match"] + (["fromJson", "fromJson"] if kind == "any" else []))
             w, b = "w%d" % i, name()
             # A record put where a map may also be, or into a tagged sum, is a converted copy.
-            copied = kind in ("keyed", "sum")
+            copied = kind == "sum"
             known = "#1218" if kind == "sum" else None
             written = None
-            if rng.random() < 0.4 and kind in ("any", "int", "text", "other") and not (t == "C" and kind != "any"):
-                written = (rng.choice(["set", "push"]), k)
+            if rng.random() < 0.4 and kind in ("any", "int", "text", "other", "unkeyed") and not (t == "C" and kind != "any"):
+                written = ("record" if t == "N" else rng.choice(["set", "push"]), k)
 
-            def run(env, out, a=a, b=b, copied=copied, written=written, t=t, how=how):
-                duplicate = copied or (how == "fromJson" and env["from_json_copies"])
+            def run(env, out, a=a, b=b, copied=copied, written=written, t=t, how=how, kind=kind):
+                duplicate = copied or (kind == "keyed" and env["keyed_copies"])
                 env[b] = copy.copy(env[a]) if duplicate else env[a]
                 if written:
                     write_model(t, written[0], env[b], written[1])
+                if how == "fromJson":
+                    env[b] = decoded(env[b])
 
             lines = ["val %s: %s = %s" % (w, wide, a)]
             if written and kind == "any":
-                key = {"R": '"n"', "C": '"n"', "M": '"k"', "L": "0"}[t]
+                key = {"R": '"n"', "C": '"n"', "M": '"k"', "L": "0", "N": '"r"]["n"'}[t]
                 lines.append("%s[%s] = %d" % (w, key, written[1]))
 
                 def run(env, out, a=a, b=b, written=written, t=t, how=how):
                     if t != "L" or env[a]:
-                        write_model(t, "set", env[a], written[1])
-                    env[b] = copy.copy(env[a]) if how == "fromJson" and env["from_json_copies"] else env[a]
+                        write_model(t, "record" if t == "N" else "set", env[a], written[1])
+                    env[b] = decoded(env[a]) if how == "fromJson" else env[a]
 
                 if t == "L":
                     lines[-1] = "if length(%s) > 0 then %s" % (a, lines[-1])
@@ -2103,11 +2157,46 @@ def writes_case(rng):
                 lines.append("if %s is %s then\n  %s" % (w, t, write_line(t, written[0], w, written[1])))
             ops.append(WriteOp(lines + narrow_lines(t, kind, how, w, b, k), run, known))
             names.append((b, t))
+        elif choice < 0.77 and any(u == "N" for _, u in names):
+            holder = rng.choice([n for n, u in names if u == "N"])
+            part = rng.choice(["r", "l", "m", "rs"])
+            kind = {"r": "R", "l": "L", "m": "M", "rs": "R"}[part]
+            parts = [n for n, u in names if u == kind]
+            if parts and rng.random() < 0.4:
+                # Put a named value inside the nested record.
+                b = rng.choice(parts)
+
+                def run(env, out, holder=holder, b=b, part=part):
+                    if part != "rs":
+                        env[holder][part] = env[b]
+                    elif len(env[holder]["rs"]) < 4:
+                        env[holder]["rs"].insert(len(env[holder]["rs"]), env[b])
+
+                line = ('if length(%s["rs"]) < 4 then push(%s["rs"], %s)' % (holder, holder, b) if part == "rs"
+                        else '%s["%s"] = %s' % (holder, part, b))
+                ops.append(WriteOp([line], run))
+            else:
+                b = name()
+
+                def run(env, out, holder=holder, b=b, part=part, k=k):
+                    if part != "rs":
+                        env[b] = env[holder][part]
+                    else:
+                        env[b] = env[holder]["rs"][0] if env[holder]["rs"] else fresh("R", k)
+
+                if part == "rs":
+                    lines = ["var t_%s: R = %s" % (b, lin(fresh("R", k))),
+                             'if length(%s["rs"]) > 0 then t_%s = %s["rs"][0]' % (holder, b, holder),
+                             "val %s: R = t_%s" % (b, b)]
+                else:
+                    lines = ['val %s: %s = %s["%s"]' % (b, kind, holder, part)]
+                ops.append(WriteOp(lines, run))
+                names.append((b, kind))
         elif choice < 0.92:
-            how = rng.choice(["set", "push"])
+            how = writes_for(rng, t)
             site = rng.choice(["direct", "direct", "function", "partial", "closure", "module", "loop"])
             if site in ("module",):
-                how = "set"
+                how = "record" if t == "N" else "set"
             if site == "direct":
                 lines = [write_line(t, how, a, k)]
             elif site == "function":
@@ -2142,8 +2231,8 @@ def writes_case(rng):
         "import { %s } from \"lib\"" % ", ".join("%s_%s" % (p, t) for p in ("put", "get", "write") for t in WRITE_TYPES),
     ] + WRITE_DECLS + ["val same = <U>(u: U): U => u", 'val wrap = <U>(u: U): { "v": U } => { "v": u }']
 
-    def model(keep, from_json_copies):
-        env, out, lines, defined = {"from_json_copies": from_json_copies}, [], [], []
+    def model(keep, keyed_copies):
+        env, out, lines, defined = {"keyed_copies": keyed_copies}, [], [], []
         for i in keep:
             op = ops[i]
             before = set(env)
@@ -2159,7 +2248,8 @@ def writes_case(rng):
         return "\n".join(header + lines) + "\n", (out, False)
 
     def build(keep):
-        # Whether fromJson keeps a record that already has the type's layout is not specified.
+        # The specification says a record put where a map may also be is copied; the compiler shares it and
+        # refuses the writes that would tell the two apart. Either is accepted.
         text, shared = model(keep, False)
         copied = model(keep, True)[1]
         return text, [shared] if shared == copied else [shared, copied]
