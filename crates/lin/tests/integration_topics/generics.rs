@@ -4113,3 +4113,62 @@ fn test_unanchored_imported_generic_function_value_is_rejected_by_check() {
         assert!(err.contains("(AnyVal) => Boolean"), "{err}");
     }
 }
+
+// A tail call to another specialisation of the same generic (or another overload of the name) is a call of
+// another function, not a jump to the start of the current one (#1180).
+#[test]
+fn test_a_tail_call_to_another_specialisation_calls_it() {
+    let lib = r#"export val pick = <A, B>(a: A, b: B, n: Int32): Boolean => if n == 0 then a == 1 else pick(b, a, n - 1)
+"#;
+    let src = r#"import { print } from "std/io"
+import { pick } from "./{LIB}"
+type P = { "n": Int32 }
+val own = <A, B>(a: A, b: B, n: Int32): Boolean => if n == 0 then a == 1 else own(b, a, n - 1)
+val show = <A, B>(a: A, b: B, n: Int32): String => if n == 0 then "${a} ${b}" else show(b, a, n - 1)
+val turn = <A, B, C>(a: A, b: B, c: C, n: Int32): String => if n == 0 then "${a} ${b} ${c}" else turn(b, c, a, n - 1)
+val tree = <A, B>(a: A, b: B, n: Int32): String => if n < 2 then "${a}" else "${tree(b, a, n - 1)}${tree(b, a, n - 2)}"
+val outer = (): String =>
+  val inner = <A, B>(a: A, b: B, n: Int32): String => if n == 0 then "${a} ${b}" else inner(b, a, n - 1)
+  return "${inner(1, 2.5, 3)} | ${inner("s", 1, 3)}"
+val name = (x: Int32): String => "int ${x}"
+val name = (x: String): String => if x == "" then "empty" else name(1)
+val p: P = { "n": 7 }
+print("${pick(1, 2.5, 3)} ${pick(1, 2.5, 4)} ${own(1, 2.5, 3)} ${own(1, 2.5, 4)}")
+print(show(1, 2.5, 3))
+print(show("s", 1, 2001))
+print(show(p, [1, 2], 5))
+print(show([p], "x", 2))
+print(turn(1, "two", [3], 4))
+print(tree(1, "b", 4))
+print(outer())
+print(name("go"))
+"#;
+    let want = [
+        "false true false true",
+        "2.5 1",
+        "1 s",
+        r#"[1, 2] {"n": 7}"#,
+        r#"[{"n": 7}] x"#,
+        "two [3] 1",
+        "bb111",
+        "2.5 1 | 1 s",
+        "int 1",
+    ];
+    if let Some(out) = run_asan_case_lib(src, Some(lib), false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case_lib(src, Some(lib), true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// A tail call that keeps the type arguments is still a loop: it runs in constant stack.
+#[test]
+fn test_a_generic_tail_call_at_the_same_type_arguments_is_a_loop() {
+    let out = run(r#"import { print } from "std/io"
+val count = <A, B>(a: A, b: B, n: Int32): A => if n == 0 then a else count(a, b, n - 1)
+print(count(1, "s", 20000000))
+print(count("s", 1.5, 20000000))
+"#);
+    assert_eq!(out, ["1", "s"]);
+}

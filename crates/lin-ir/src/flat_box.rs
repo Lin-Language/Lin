@@ -259,7 +259,7 @@ fn fresh_temp(func: &mut LinFunction, ty: Type) -> Temp {
 /// A packed sealed record entering a union that keeps it by pointer: the pair is the record's tag
 /// and pointer with one retain, built directly with no box in between.
 pub fn record_enters_pair_directly(func: &LinFunction, src: Temp, from_ty: &Type, to_ty: &Type) -> bool {
-    to_ty.union_keep_packed_record_safe()
+    to_ty.union_keeps_record_packed(from_ty)
         && Type::sealed_fields(from_ty).is_some()
         && func.repr.get(src.0 as usize).is_some_and(|r| r.packed_struct_fields().is_some())
 }

@@ -1287,7 +1287,7 @@ impl<'ctx> Codegen<'ctx> {
                 // and the box's release routes to `lin_sealed_release_self` — RC stays balanced
                 // exactly as the TAG_MAP path's `box_value` did.
                 if Self::is_union_type(to_ty) {
-                    if Self::union_keep_packed_record_safe(to_ty) && val.is_pointer_value() {
+                    if to_ty.union_keeps_record_packed(from_ty) && val.is_pointer_value() {
                         return self.builder.call(self.rt.box_record, &[val.into()], "boxrec_union")
                             .try_as_basic_value().unwrap_basic();
                     }

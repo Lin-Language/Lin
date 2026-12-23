@@ -11314,3 +11314,78 @@ print("${reduced(rows)} ${ranged(rows)} ${looped(rows)} ${random(rows, 1)} ${num
         assert!(!f.contains("@llvm.prefetch"), "{other} prefetches:\n{f}");
     }
 }
+#[test]
+fn test_a_record_put_into_a_union_with_error_is_shared() {
+    let out = run(r#"
+import { print } from "std/io"
+type Point = { "x": Int32, "tags": Int32[] }
+val p: Point = { "x": 1, "tags": [5, 6] }
+val u: Point | Error = p
+p["x"] = 99
+print(u)
+if u is Point then
+  u["tags"] = [12]
+print(p)
+val describe = (v: Point | Error): String =>
+  if v is Error then return "error"
+  return "${v["x"]} ${v["tags"]}"
+print(describe(u))
+"#);
+    assert_eq!(out, [r#"{"x": 99, "tags": [5, 6]}"#, r#"{"x": 99, "tags": [12]}"#, "99 [12]"]);
+}
+
+#[test]
+fn test_a_record_in_a_union_with_error_keeps_the_field_types_it_was_declared_with() {
+    let out = run(r#"
+import { print } from "std/io"
+type R = { "k": String | Null, "n": Int32 }
+val clear = (u: R | Error): R | Error =>
+  if u is R then
+    u["k"] = null
+  return u
+val mk = (): R | Error => return { "k": "a${1}", "n": 1 }
+val lit: R | Error = { "k": "b${1}", "n": 2 }
+print(clear(mk()))
+print(clear(lit))
+"#);
+    assert_eq!(out, [r#"{"k": null, "n": 1}"#, r#"{"k": null, "n": 2}"#]);
+}
+
+#[test]
+fn test_a_write_through_a_converted_copy_into_a_union_with_error_is_refused() {
+    let err = run_expect_err(
+        r#"
+type User = { "name": String, "age": Int32 }
+type Named = { "name": String }
+val rename = (n: Named | Error): Null =>
+  if n is Named then
+    n["name"] = "Bob"
+  return null
+val user: User = { "name": "Al", "age": 3 }
+rename(user)
+"#,
+    );
+    for wanted in ["`user` is a User", "that write would not reach `user`"] {
+        assert!(err.contains(wanted), "{wanted}: {err}");
+    }
+}
+
+#[test]
+fn test_a_write_through_an_error_narrowed_record_reaches_the_union() {
+    let out = run(r#"
+import { print } from "std/io"
+import { push } from "std/array"
+type Msg = { "type": String, "message": String }
+val m: Msg = { "type": "error", "message": "one" }
+val u: Msg | Error = m
+if u is Error then
+  val e: Error = u
+  e["message"] = "bound"
+  print(u)
+var errs: Error[] = []
+if u is Error then push(errs, u)
+errs[0]["message"] = "listed"
+print(u)
+"#);
+    assert_eq!(out, [r#"{"type": "error", "message": "bound"}"#, r#"{"type": "error", "message": "listed"}"#]);
+}
