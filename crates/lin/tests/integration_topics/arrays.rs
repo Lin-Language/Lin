@@ -8905,3 +8905,83 @@ print(toString(missing(nums, -1)))
     assert!(ir.contains("skip_header"), "no block loop:\n{ir}");
     assert!(ir.lines().any(|l| l.contains("icmp eq <")), "the block loop was not vectorised:\n{ir}");
 }
+
+const WINDOWED_MAP_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, sliding, for } from "std/iter"
+import { chunk, sum, length, push } from "std/array"
+val same = (xs: Int32[], n: Int32): Boolean =>
+  val windows = xs.sliding(n)
+  val pieces = xs.chunk(n)
+  val a = xs.sliding(n).map(w => w.sum() * 31 + w[0] + w.length())
+  val b = windows.map(w => w.sum() * 31 + w[0] + w.length())
+  val c = xs.chunk(n).map((w, i) => w.sum() * 31 + w[w.length() - 1] + i)
+  val d = pieces.map((w, i) => w.sum() * 31 + w[w.length() - 1] + i)
+  val e = xs.chunk(n).map(w => "${w[0]}:${w.length()}")
+  val f = pieces.map(w => "${w[0]}:${w.length()}")
+  return toString(a) == toString(b) && toString(c) == toString(d) && toString(e) == toString(f)
+var wrong = 0
+[0, 1, 7, 8, 9, 64, 65].for(len =>
+  val xs: Int32[] = range(0, len).map(i => i * 3 + 1)
+  [-1, 0, 1, 2, 7, 8, 9, 100].for(n => if same(xs, n) then null else wrong = wrong + 1)
+)
+print(toString(wrong))
+val floats: Float64[] = [1.5, 2.5, 3.5, 4.5, 5.5]
+print(toString(floats.chunk(2).map(w => w.sum())))
+print(toString(floats.sliding(3).map(w => w[2] - w[0])))
+var kept: Int32[][] = []
+val nums: Int32[] = [1, 2, 3, 4, 5]
+val lengths = nums.sliding(2).map(w =>
+  push(kept, w)
+  return w.length()
+)
+print(toString(kept))
+val grown: Int32[] = [1, 2, 3]
+val seen = grown.chunk(2).map(w =>
+  push(grown, w[0])
+  return w.sum()
+)
+print(toString(seen))
+var tagged: Int32[][] = []
+val view: AnyVal = tagged
+push(view, [5, 6, 7, 8])
+print(toString(tagged[0].chunk(3).map(w => w.sum())))
+"#;
+
+/// `map` straight over `sliding` or `chunk` refills one window when the callback only reads it.
+#[test]
+fn test_map_over_windows_reads_what_a_list_of_windows_holds() {
+    let want = [
+        "0",
+        "[4.0, 8.0, 5.5]",
+        "[2.0, 2.0, 2.0]",
+        "[[1, 2], [2, 3], [3, 4], [4, 5]]",
+        "[3, 3]",
+        "[18, 8]",
+    ];
+    assert_eq!(run_rc_strict(WINDOWED_MAP_SRC), want);
+    if let Some(out) = run_asan_case(WINDOWED_MAP_SRC, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_map_over_windows_builds_no_list_of_windows() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, sliding } from "std/iter"
+import { sum } from "std/array"
+val sums = (xs: Int32[]): Int32 => xs.sliding(4).map(w => w[0] + w[3]).sum()
+val nums: Int32[] = range(0, 10).map(i => i)
+print(toString(sums(nums)))
+"#,
+    );
+    let body: Vec<&str> = ir
+        .lines()
+        .skip_while(|l| !(l.starts_with("define") && l.contains("@sums(")))
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(!body.is_empty(), "sums was not found:\n{ir}");
+    assert!(!body.iter().any(|l| l.contains("@\"sliding$")), "the windows were built:\n{}", body.join("\n"));
+}
