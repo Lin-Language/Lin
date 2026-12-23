@@ -907,7 +907,7 @@ pub(crate) fn lower_block_stmts(
                             TypedStmt::Import { .. } | TypedStmt::ForeignImport { .. } => true,
                         }
                     });
-                    if expr_ok && stmts_ok {
+                    if expr_ok && stmts_ok && ctx.effects.view_survives(*slot, remaining, block_expr) {
                         // Lower the array base (borrowed if possible) and index key. Stmts[0..i]
                         // have already been lowered, so their temps are in builder.slots.
                         let (array_temp, index_temp) = if lower_container_base_borrowed_check(object, ctx) {
@@ -1166,6 +1166,22 @@ fn read_narrowed(t: Temp, expr: &TypedExpr, slot: usize, declared: &Type, want: 
     let result = lower_expr(expr, builder, ctx);
     builder.slots.remove(&slot);
     result
+}
+
+/// Whether unboxing an `AnyVal` to `target`, which tests the value's kind, has checked all of it.
+fn kind_test_covers(target: &Type, decl: &dyn Fn(&str) -> Option<Type>, depth: usize) -> bool {
+    match target {
+        Type::StrLit(_) | Type::IntLit(_) => false,
+        t if t.is_any_val() || t.is_flat_scalar() => true,
+        Type::Null | Type::Bool | Type::Str => true,
+        // Nothing inside these can be walked.
+        Type::Function { .. } | Type::Iterator(_) | Type::Stream(_) | Type::Shared(_) | Type::Promise(_) | Type::Opaque(..) => true,
+        Type::Array(element) => element.is_any_val(),
+        Type::Map { key, value, .. } => !key.is_integer() && value.is_any_val(),
+        Type::Union(members) => members.iter().all(|m| kind_test_covers(m, decl, depth + 1)),
+        Type::Named(n) if depth < 4 => decl(n).is_some_and(|body| kind_test_covers(&body, decl, depth + 1)),
+        _ => false,
+    }
 }
 
 pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
@@ -1779,7 +1795,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         TypedExpr::FromJson { check: true, target, value, named_defs, .. } => {
             let checked = lower_expr(value, builder, ctx);
             let declared = |n: &str| named_defs.iter().find(|(name, _)| name == n).map(|(_, body)| body.clone());
-            if !target.contains_generic_var() && lin_check::compat::needs_shape_check(target, &declared, 0) {
+            if !target.contains_generic_var() && !kind_test_covers(target, &declared, 0) {
                 let done = builder.alloc_temp(Type::Null);
                 builder.emit(Instruction::CallIntrinsic {
                     dst: done,
@@ -1902,7 +1918,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // `Tree` resolves as sealed). Without this intercept the GENERAL path below would
             // materialise each sealed field VALUE to a boxed LinMap — the wrong representation
             // for a NullableRecord slot.
-            if spreads.is_empty() && computed_fields.is_empty() {
+            if computed_fields.is_empty() {
                 if let Some(t) = try_lower_sealed_literal(expr, ty, builder, ctx) {
                     return t;
                 }
@@ -1949,30 +1965,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             _ => None,
                         };
                         let t = coerce_tuple_field_to_flat(t, &vty, target, builder);
-                        if is_sealed_scalar_repr(&vty) {
-                            // A typed MAP value slot is a dynamic `TaggedVal`: box the record by pointer
-                            // (`TAG_RECORD`, a fresh +1) so the map holds the SAME record (#291). Any other
-                            // boxed object keeps the materialized-map form (an anonymous record field is
-                            // read back as an unsealed object, which needs a `LinMap`). A field typed as a
-                            // union of that record (`R | Null`) reads it back at its own type, so it is held by pointer.
-                            let declared_field = matches!(ty, Type::Object { fields, .. }
-                                if fields.get(k).is_some_and(|d| d.union_keeps_record_packed(&vty)));
-                            let to = if declared_field || matches!(ty, Type::Map { value, .. } if matches!((crate::repr::sealed_fields(value), crate::repr::sealed_fields(&vty)), (Some(a), Some(b)) if Type::same_layout(a, b))) {
-                                Type::TypeVar(u32::MAX)
-                            } else {
-                                Type::object(match &vty {
-                                    Type::Object { fields, .. } => fields.clone(),
-                                    _ => unreachable!(),
-                                })
-                            };
-                            let dst = builder.alloc_temp(to.clone());
-                            builder.emit(Instruction::Coerce {
-                                dst, src: t, from_ty: vty.clone(), to_ty: to.clone(),
-                            });
-                            lowered_fields_opt[fi] = Some((k.clone(), dst));
-                        } else {
-                            lowered_fields_opt[fi] = Some((k.clone(), t));
-                        }
+                        let slot = match ty {
+                            Type::Map { value, .. } => Some(value.as_ref()),
+                            _ => target,
+                        };
+                        lowered_fields_opt[fi] = Some((k.clone(), record_into_boxed_slot(t, &vty, slot_takes_record(slot, &vty), builder)));
                     }
                     // A spread source that is a SEALED scalar record is a packed struct, NOT a LinObject;
                     // the MakeObject spread codegen (`lin_object_extend`/spread) walks it as a LinObject
@@ -2034,23 +2031,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         };
                         let val_expr = entered.as_ref().unwrap_or(val_expr);
                         let vt = lower_expr(val_expr, builder, ctx);
-                        // Like a static field value: a SEALED scalar record value is a packed
-                        // struct, not a LinMap — materialize it (sealed→AnyVal Coerce) before it is
-                        // stored in the map slot, or the slot holds raw packed bytes.
-                        let vty = val_expr.ty();
-                        let vt = if is_sealed_scalar_repr(&vty) {
-                            let to = Type::object(match &vty {
-                                Type::Object { fields, .. } => fields.clone(),
-                                _ => unreachable!(),
-                            });
-                            let dst = builder.alloc_temp(to.clone());
-                            builder.emit(Instruction::Coerce {
-                                dst, src: vt, from_ty: vty.clone(), to_ty: to.clone(),
-                            });
-                            dst
-                        } else {
-                            vt
+                        let slot = match ty {
+                            Type::Map { value, .. } => Some(value.as_ref()),
+                            _ => None,
                         };
+                        let vty = val_expr.ty();
+                        let vt = record_into_boxed_slot(vt, &vty, slot_takes_record(slot, &vty), builder);
                         lowered_computed_opt[ci] = Some((kt, vt));
                     }
                 }
@@ -2160,7 +2146,14 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let mut fresh_box_shells: Vec<Temp> = Vec::new();
             let lowered: Vec<Temp> = elements
                 .iter()
-                .map(|e| {
+                .enumerate()
+                .map(|(i, e)| {
+                    let position = match ty {
+                        Type::FixedArray(positions) if spreads.is_empty() => positions.get(i),
+                        _ => None,
+                    };
+                    let entered = position.and_then(|slot| entering_slot(e, slot));
+                    let e = entered.as_ref().unwrap_or(e);
                     if sealed_arr {
                         // Direct sealed-struct construction when the element is a literal; else
                         // lower + project into the sealed element representation.
@@ -2321,6 +2314,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             if let Some(stored) = narrowed_union_elem_read(object, result_type) {
                 let read = TypedExpr::Index { object: object.clone(), key: key.clone(), result_type: stored.clone(), span: expr.span() };
                 return lower_expr(&convert_read(read, stored, result_type), builder, ctx);
+            }
+            if let Some(stored) = narrowed_union_map_read(object, result_type) {
+                // Bound before it is converted, so that the reference the read gives is released.
+                let (slot, span) = (ctx.fresh_slot(), expr.span());
+                let read = TypedExpr::Index { object: object.clone(), key: key.clone(), result_type: stored.clone(), span };
+                let bind = TypedStmt::Val { slot, name: None, value: read, ty: stored.clone(), annotated: false, span };
+                let narrowed = convert_read(TypedExpr::LocalGet { slot, ty: stored.clone(), span }, stored, result_type);
+                let block = TypedExpr::Block { stmts: vec![bind], expr: Box::new(narrowed), ty: result_type.clone(), span };
+                return lower_expr(&block, builder, ctx);
             }
             if let TypedExpr::StringLit(name, _, _) = key.as_ref() {
                 if let Some(stored) = differently_typed_record_field(object, name, result_type) {
@@ -3030,40 +3032,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             dst
         }
 
-        TypedExpr::Has { expr, pattern, .. } => {
-            let val_ty = expr.ty();
-            let raw = lower_expr(expr, builder, ctx);
-            // HasPattern inspects an object via a boxed TaggedVal*; box a concrete object.
-            // Heap-field SumNode Stage 3: if the union is SumNode-eligible, the physical value
-            // is a `*SumNode` (TAG_SUMNODE). HasPattern needs a boxed TAG_MAP. Coerce to
-            // AnyVal first so codegen materializes the SumNode → boxed LinMap at this boundary.
-            let val_temp = if crate::repr::sum_type_eligible(&val_ty) {
-                let json = Type::TypeVar(u32::MAX);
-                let dst_coerce = builder.alloc_temp(json.clone());
-                builder.emit(Instruction::Coerce {
-                    dst: dst_coerce, src: raw, from_ty: val_ty.clone(), to_ty: json,
-                });
-                dst_coerce
-            } else {
-                box_to_json(raw, &val_ty, builder)
-            };
-            if let TypedPattern::Array { elements, rest, .. } = pattern {
-                let r = match lower_array_pattern_test(elements, rest.is_some(), val_temp, builder, ctx) {
-                    PatternTest::Cond(t) => t,
-                    PatternTest::Always => builder.const_temp(Const::Bool(true)),
-                };
-                return r;
-            }
-            let dst = builder.alloc_temp(Type::Bool);
-            let required_fields = pattern_required_fields(pattern);
-            builder.emit(Instruction::HasPattern {
-                dst,
-                val: val_temp,
-                pattern: HasDesc { required_fields, require_object: matches!(pattern, TypedPattern::Object { .. }), str_fields: vec![], by_type: false },
-            });
-            dst
-        }
-
         TypedExpr::IndexSet { object, key, value, obj_ty, span } => {
             // A write into a nested record the body reads at its declared type, while the caller stores it at a
             // wider layout, goes to the stored record itself: reading it at the declared type would write a copy.
@@ -3728,6 +3696,18 @@ fn narrowed_union_elem_read(object: &TypedExpr, result_type: &Type) -> Option<Ty
     Some(elem.as_ref().clone())
 }
 
+/// `V | Null`, what a map of a union `V` holds, when a read of it is typed as a union without `Null`
+/// (`m[k]` after `m[k] != null`): the two are different representations, so the read is made at the
+/// stored type and then converted.
+fn narrowed_union_map_read(object: &TypedExpr, result_type: &Type) -> Option<Type> {
+    let Type::Map { value, .. } = object.ty() else { return None };
+    let Type::Union(read) = result_type else { return None };
+    if !matches!(value.as_ref(), Type::Union(_)) || read.contains(&Type::Null) {
+        return None;
+    }
+    Some(Type::flatten_union(vec![*value, Type::Null]))
+}
+
 fn convert_read(read: TypedExpr, from: Type, to: &Type) -> TypedExpr {
     let span = read.span();
     TypedExpr::Coerce { expr: Box::new(read), from, to: to.clone(), span }
@@ -3777,4 +3757,26 @@ fn entering_slot(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
         to: slot.clone(),
         span: value.span(),
     })
+}
+
+/// Whether a boxed object or map slot of type `slot` can hold a record of type `vty` itself: a slot typed as an open
+/// object, or a record of another layout, is read as a map.
+fn slot_takes_record(slot: Option<&Type>, vty: &Type) -> bool {
+    !slot.is_some_and(|s| match (crate::repr::sealed_fields(s), crate::repr::sealed_fields(vty)) {
+        (Some(a), Some(b)) => !Type::same_layout(a, b),
+        _ => matches!(s, Type::Object { .. }),
+    })
+}
+
+/// The value a boxed object or map slot stores for `t`. A sealed record is boxed by pointer (`TAG_RECORD`) when
+/// `by_pointer`, so the slot holds the same record (#291, #1204), and otherwise copied into a map.
+fn record_into_boxed_slot(t: Temp, vty: &Type, by_pointer: bool, builder: &mut FuncBuilder) -> Temp {
+    if !is_sealed_scalar_repr(vty) {
+        return t;
+    }
+    let Type::Object { fields, .. } = vty else { unreachable!() };
+    let to = if by_pointer { Type::TypeVar(u32::MAX) } else { Type::object(fields.clone()) };
+    let dst = builder.alloc_temp(to.clone());
+    builder.emit(Instruction::Coerce { dst, src: t, from_ty: vty.clone(), to_ty: to });
+    dst
 }

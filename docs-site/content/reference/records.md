@@ -209,13 +209,10 @@ val greet = (x: Named): String => "Hello ${x["name"]}"
 greet({ "name": "Alice", "age": 30 })
 ```
 
-### Storing a record in a generic wrapper copies it
+### A generic wrapper holds the record itself
 
-A record stored into an anonymous **generic** record, such as the `{ "v": T }` returned by
-`<T>(x: T): { "v": T }`, is stored as a **copy**, and reading it back through the wrapper
-copies it again. This is the same rule as the lossy projection above (a value whose layout is
-not exactly the target slot's is copied), applied to a slot whose type is still a type
-parameter. A write therefore never crosses the wrapper, in either direction:
+The `{ "v": T }` returned by `<T>(x: T): { "v": T }` holds the record it is given, so writes
+cross the wrapper in both directions:
 
 ```lin
 type P = { "x": Int32 }
@@ -224,14 +221,10 @@ val wrap = <T>(x: T): { "v": T } => { "v": x }
 val a: P = { "x": 1 }
 val w = wrap(a)
 a["x"] = 7
-// w["v"]["x"] is still 1: the wrapper holds a snapshot of a
+// w["v"]["x"] is 7
 w["v"]["x"] = 9
-// ...and this write changes neither a nor w
+// ...and a["x"] is 9
 ```
-
-When you need the shared reference, give the field a concrete type
-(`val c: { "v": P } = { "v": a }` stores the same record, so a write to `a` is visible through
-`c["v"]`), or copy deliberately and treat the wrapper as a snapshot.
 
 The reverse does not hold: a value missing a required field is not assignable to a
 type that demands it. Recall the projection rule above — flowing a wider value

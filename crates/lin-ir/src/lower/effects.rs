@@ -34,11 +34,14 @@ pub(crate) struct Effects {
     var_reads: BTreeSet<Var>,
     /// Runs code that cannot be seen, which may read or write any `var`.
     opaque: bool,
+    /// Writes a list that may hold records, or a `var` holding one: a list slot read in place may
+    /// then hold another record, or have moved.
+    moves_records: bool,
 }
 
 impl Effects {
     fn everything() -> Effects {
-        Effects { io: true, writes: ALL, reads: ALL, opaque: true, ..Effects::default() }
+        Effects { io: true, writes: ALL, reads: ALL, opaque: true, moves_records: true, ..Effects::default() }
     }
 
     pub(crate) fn union(&mut self, other: &Effects) {
@@ -46,6 +49,7 @@ impl Effects {
         self.writes |= other.writes;
         self.reads |= other.reads;
         self.opaque |= other.opaque;
+        self.moves_records |= other.moves_records;
         self.var_writes.extend(other.var_writes.iter().copied());
         self.var_reads.extend(other.var_reads.iter().copied());
     }
@@ -69,8 +73,25 @@ impl Effects {
         self.writes & LIST != 0
     }
 
+    pub(crate) fn writes_maps(&self) -> bool {
+        self.writes & MAP != 0
+    }
+
+    pub(crate) fn moves_records(&self) -> bool {
+        self.moves_records
+    }
+
     pub(crate) fn also_reads_lists(&mut self) {
         self.reads |= LIST;
+    }
+}
+
+/// Whether a value of type `ty` can be a list with a record in one of its slots.
+fn may_hold_records(ty: &Type, depth: u8) -> bool {
+    match ty {
+        Type::Array(e) => !(e.is_numeric() || matches!(**e, Type::Bool | Type::Str | Type::StrLit(_) | Type::Null)),
+        Type::Union(ts) => depth > 6 || ts.iter().any(|t| may_hold_records(t, depth + 1)),
+        _ => kinds(ty, false, 0) & LIST != 0,
     }
 }
 
@@ -240,6 +261,7 @@ impl Walk<'_> {
     fn write(&mut self, target: &TypedExpr, ty: &Type) {
         if !self.fresh(target) {
             self.effects.writes |= kinds(ty, false, 0);
+            self.effects.moves_records |= may_hold_records(ty, 0);
         }
     }
 
@@ -251,9 +273,10 @@ impl Walk<'_> {
                     self.effects.var_reads.insert((self.module, *slot));
                 }
             }
-            TypedExpr::LocalSet { slot, .. } => {
+            TypedExpr::LocalSet { slot, value, .. } => {
                 if !self.locals.declared.contains(slot) {
                     self.effects.var_writes.insert((self.module, *slot));
+                    self.effects.moves_records |= kinds(&value.ty(), true, 0) & LIST != 0;
                 }
             }
             TypedExpr::Index { object, .. } | TypedExpr::FieldGet { object, .. } => self.read(object, false),
@@ -280,7 +303,7 @@ impl Walk<'_> {
                 }
             }
             TypedExpr::Match { scrutinee, .. } => self.read(scrutinee, true),
-            TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => self.read(expr, true),
+            TypedExpr::Is { expr, .. } => self.read(expr, true),
             TypedExpr::FromJson { value, .. } => self.read(value, true),
             TypedExpr::Block { stmts, .. } => {
                 for stmt in stmts.iter() {
@@ -419,7 +442,9 @@ impl Walk<'_> {
             }
             "lin_array_allocate" | "lin_array_allocate_filled" | "lin_every" | "lin_filter" | "lin_find" | "lin_for"
             | "lin_iter" | "lin_keys" | "lin_length" | "lin_map" | "lin_range" | "lin_reduce" | "lin_some" | "lin_to_json"
-            | "lin_to_string" | "lin_value_key" | "lin_while" => self.arguments(args, &[]),
+            | "lin_to_string" | "lin_value_key" | "lin_while" | "lin_map_entry_key" | "lin_map_entry_value" => {
+                self.arguments(args, &[])
+            }
             _ => self.everything(),
         }
     }
@@ -503,6 +528,81 @@ impl EffectIndex {
         }
         effects
     }
+
+    /// Whether a record bound to `slot` can be read from its list slot wherever `stmts` and then
+    /// `expr` use it: nothing may replace or move that slot and be followed by a use.
+    pub(crate) fn view_survives(&self, slot: usize, stmts: &[TypedStmt], expr: Option<&TypedExpr>) -> bool {
+        let mut moved = false;
+        for stmt in stmts {
+            let value = match stmt {
+                TypedStmt::Expr(value)
+                | TypedStmt::Val { value, .. }
+                | TypedStmt::Var { value, .. }
+                | TypedStmt::Destructure { value, .. }
+                | TypedStmt::ArrayDestructure { value, .. } => value,
+                TypedStmt::Import { .. } | TypedStmt::ForeignImport { .. } => continue,
+            };
+            match self.after_view(slot, value, moved) {
+                Some(now) => moved = now,
+                None => return false,
+            }
+        }
+        expr.is_none_or(|e| self.after_view(slot, e, moved).is_some())
+    }
+
+    /// Follow `e` in evaluation order: whether the list slot may have been replaced or moved
+    /// afterwards, or `None` when `slot` is read after that.
+    fn after_view(&self, slot: usize, e: &TypedExpr, moved: bool) -> Option<bool> {
+        let moves = self.of_body(&[], e).moves_records;
+        if !mentions(e, slot) {
+            return Some(moved || moves);
+        }
+        if !moves {
+            return (!moved).then_some(false);
+        }
+        match e {
+            // It may run its body any number of times.
+            TypedExpr::Function { .. } => None,
+            TypedExpr::If { cond, then_br, else_br, .. } => {
+                let moved = self.after_view(slot, cond, moved)?;
+                let then = self.after_view(slot, then_br, moved)?;
+                Some(self.after_view(slot, else_br, moved)? || then)
+            }
+            TypedExpr::Match { scrutinee, arms, .. } => {
+                let moved = self.after_view(slot, scrutinee, moved)?;
+                arms.iter().try_fold(moved, |out, arm| {
+                    let moved = match &arm.guard {
+                        Some(guard) => self.after_view(slot, guard, moved)?,
+                        None => moved,
+                    };
+                    Some(self.after_view(slot, &arm.body, moved)? || out)
+                })
+            }
+            _ => {
+                // A callee may write before it runs a callback that reads the record.
+                if let TypedExpr::Call { args, .. } = e {
+                    if args.iter().any(|a| matches!(a, TypedExpr::Function { .. }) && mentions(a, slot)) {
+                        return None;
+                    }
+                }
+                let mut state = Some(moved);
+                crate::monomorphize::for_each_child(e, &mut |child| {
+                    state = state.and_then(|moved| self.after_view(slot, child, moved));
+                });
+                // Whatever the node does itself happens after its parts.
+                state.map(|_| true)
+            }
+        }
+    }
+}
+
+fn mentions(e: &TypedExpr, slot: usize) -> bool {
+    if matches!(e, TypedExpr::LocalGet { slot: s, .. } if *s == slot) {
+        return true;
+    }
+    let mut found = false;
+    crate::monomorphize::for_each_child(e, &mut |child| found |= mentions(child, slot));
+    found
 }
 
 /// Whether evaluating `body` may stop the program: anything but reads that are safe by default,

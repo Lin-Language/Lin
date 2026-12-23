@@ -121,6 +121,7 @@ impl Checker {
             self.in_tail_position = false;
             let g = self.check_expr(guard, &Type::Bool);
             self.in_tail_position = outer_tail;
+            self.guard_facts = self.index_narrowings.clone();
             Some(g?)
         } else {
             None
@@ -275,6 +276,7 @@ impl Checker {
             self.in_tail_position = false;
             let g = self.check_expr(guard, &Type::Bool);
             self.in_tail_position = outer_tail;
+            self.guard_facts = self.index_narrowings.clone();
             Some(g?)
         } else {
             None

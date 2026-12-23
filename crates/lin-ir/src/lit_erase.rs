@@ -16,7 +16,73 @@
 use lin_check::typed_ir::*;
 use lin_check::types::Type;
 
-use crate::monomorphize::for_each_child_mut;
+use std::collections::HashMap;
+
+use crate::monomorphize::{collect_subs, for_each_child_mut, mentions_generic_tv, subst_type};
+use lin_common::Span;
+
+/// What the generic calls in `e` pass, read while the literal types are still there: a specialisation
+/// tests and converts to them although its values are held erased. A call through an annotated alias
+/// of a generic has its types on the callee.
+fn record_call_types(e: &mut TypedExpr, out: &mut HashMap<Span, Vec<Type>>) {
+    if let TypedExpr::Call { func, args, span, .. } = e {
+        if let Type::Function { params, .. } = func.ty() {
+            let generic = params.iter().any(mentions_generic_tv);
+            let types: Vec<Type> = if generic { args.iter().map(TypedExpr::ty).collect() } else { params.clone() };
+            record_types(*span, types, out);
+            let mut subs = HashMap::new();
+            if generic {
+                for (param, arg) in params.iter().zip(args.iter()) {
+                    if !matches!(arg.ty(), Type::Function { .. }) {
+                        collect_subs(param, &arg.ty(), &mut subs);
+                    }
+                }
+            }
+            for (param, arg) in params.iter().zip(args.iter_mut()) {
+                record_value_types(arg, &subst_type(param, &subs), out);
+            }
+        }
+    }
+    if let TypedExpr::Block { stmts, .. } = e {
+        for s in stmts.iter_mut() {
+            if let TypedStmt::Val { value, ty, .. } | TypedStmt::Var { value, ty, .. } = s {
+                record_value_types(value, ty, out);
+            }
+        }
+    }
+    for_each_child_mut(e, &mut |c| record_call_types(c, out));
+}
+
+fn record_types(span: Span, types: Vec<Type>, out: &mut HashMap<Span, Vec<Type>>) {
+    if types.iter().any(|t| mentions_generic_tv(t) || erase_type(t) != *t) {
+        out.insert(span, types);
+    }
+}
+
+/// A generic function used as a value of type `expected` is later wrapped in a call of it, at the
+/// reference's span.
+fn record_value_types(e: &mut TypedExpr, expected: &Type, out: &mut HashMap<Span, Vec<Type>>) {
+    match e {
+        TypedExpr::LocalGet { ty, span, .. } if mentions_generic_tv(ty) => {
+            if let (Type::Function { .. }, Type::Function { params, .. }) = (&*ty, expected) {
+                record_types(*span, params.clone(), out);
+            }
+        }
+        TypedExpr::If { then_br, else_br, .. } => {
+            record_value_types(then_br, expected, out);
+            record_value_types(else_br, expected, out);
+        }
+        TypedExpr::Block { expr, .. } => record_value_types(expr, expected, out),
+        TypedExpr::MakeArray { elements, .. } => {
+            if let Type::Array(element) = expected {
+                for x in elements.iter_mut() {
+                    record_value_types(x, element, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
 
 fn fits_i32(n: i64) -> bool {
     n >= i32::MIN as i64 && n <= i32::MAX as i64
@@ -227,7 +293,7 @@ fn expr(e: &mut TypedExpr) {
         }
         TypedExpr::MakeObject { ty, .. } | TypedExpr::MakeArray { ty, .. } => set(ty),
         TypedExpr::IndexSet { obj_ty, .. } => set(obj_ty),
-        TypedExpr::Is { pattern: p, .. } | TypedExpr::Has { pattern: p, .. } => pattern(p),
+        TypedExpr::Is { pattern: p, .. } => pattern(p),
         TypedExpr::Return { .. } => {}
     }
     if let TypedExpr::Block { stmts, .. } = e {
@@ -243,6 +309,17 @@ fn expr(e: &mut TypedExpr) {
 /// sides of a cross-module call agree on the representation.
 pub fn erase_int_lit_unions(module: &mut TypedModule) {
     for s in module.statements.iter_mut() {
+        match s {
+            TypedStmt::Val { value, ty, .. } | TypedStmt::Var { value, ty, .. } => {
+                record_value_types(value, ty, &mut module.literal_call_types);
+                record_call_types(value, &mut module.literal_call_types);
+            }
+            TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => {
+                record_call_types(value, &mut module.literal_call_types)
+            }
+            TypedStmt::Expr(e) => record_call_types(e, &mut module.literal_call_types),
+            _ => {}
+        }
         stmt_types(s);
         match s {
             TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => expr(value),
