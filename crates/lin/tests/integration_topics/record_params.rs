@@ -1444,7 +1444,7 @@ fn test_a_lost_nested_write_is_refused_across_modules() {
 }
 
 // A record stored or handed on out of an inline record parameter is refused for a wider caller, and the
-// error names the binding that keeps a copy of it, which works wherever the copy goes.
+// error names the binding that keeps only the declared fields, which works wherever the copy goes.
 #[test]
 fn test_the_refusal_to_keep_a_copy_names_a_binding_that_works() {
     let program = |body: &str| {
@@ -1472,8 +1472,8 @@ print(o)
         let form = form.replace("{{", "{").replace("}}", "}");
         let direct = program(&form.replace("KEPT", "u[\"addr\"]"));
         let bound = program(&format!(
-            "  val copy: {{ \"city\": String }} = u[\"addr\"]\n{}",
-            form.replace("KEPT", "copy")
+            "  val part: {{ \"city\": String }} = u[\"addr\"]\n{}",
+            form.replace("KEPT", "part")
         ));
         let out = run(&bound);
         assert_eq!(out, [want, r#"{"addr": {"city": "Leeds", "zip": "LS1"}}"#], "{bound}");
@@ -1482,7 +1482,7 @@ print(o)
         }
         if !direct.contains("val kept =") {
             let err = run_expect_err(&direct);
-            assert!(err.contains(r#"bind it first: `val copy: { "city": String } = u["addr"]`"#), "{direct}\n{err}");
+            assert!(err.contains(r#"bind it first: `val part: { "city": String } = u["addr"]`"#), "{direct}\n{err}");
         }
     }
 }

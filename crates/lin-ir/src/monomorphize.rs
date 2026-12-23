@@ -4587,7 +4587,7 @@ fn nested_loss_error(state: &MonoState<'_>, key: &SpecKey, param: &str, loss: cr
     let help = match &loss {
         NestedLoss::Written(_) => format!("the write could put a value of the wrong type or shape into the caller's record; {annotate}"),
         NestedLoss::Kept(Some((declared, path))) if path.starts_with("[\"") => format!(
-            "to keep a separate copy, bind it first: `val copy: {declared} = {param}{path}`; or {annotate}"
+            "to keep only these fields, bind it first: `val part: {declared} = {param}{path}`; or {annotate}"
         ),
         NestedLoss::Kept(_) => annotate,
     };
