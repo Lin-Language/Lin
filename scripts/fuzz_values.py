@@ -671,6 +671,102 @@ def proven_case(rng):
     return {"code": IMPORTS + ANY_PRELUDE + code, "expect": [(["len 1"], False), ([], True)]}
 
 
+RECURSIVE_ANY = {
+    "Tree": 'type Tree = { "n": Int32, "kids": Tree[] }\n',
+    "Node": 'type Node = { "n": Int32, "next": Node | Null }\n',
+    "Dir": 'type Dir = { "n": Int32, "sub": { String: Dir } }\n',
+    "Ex": 'type Lit = { "t": "lit", "n": Int32 }\ntype Add = { "t": "add", "n": Int32, "l": Ex, "r": Ex }\ntype Ex = Lit | Add\n',
+    "Knot": 'type P = { "t": "p", "n": Int32, "k": Knot | Null }\ntype Q = { "t": "q", "n": Int32 }\ntype Knot = P | Q\n',
+}
+
+
+def recursive_value(rng, name, depth):
+    n = rng.randint(1, 9)
+    again = lambda: recursive_value(rng, name, depth + 1)
+    deep = depth >= 2
+    if name == "Tree":
+        return {"n": n, "kids": [] if deep else [again() for _ in range(rng.randint(0, 2))]}
+    if name == "Node":
+        return {"n": n, "next": None if deep or rng.random() < 0.3 else again()}
+    if name == "Dir":
+        return {"n": n, "sub": {} if deep else {k: again() for k in "ab"[:rng.randint(0, 2)]}}
+    if name == "Ex":
+        if deep or rng.random() < 0.3:
+            return {"t": "lit", "n": n}
+        return {"t": "add", "n": n, "l": again(), "r": again()}
+    if deep or rng.random() < 0.3:
+        return {"t": "q", "n": n}
+    return {"t": "p", "n": n, "k": None if rng.random() < 0.3 else again()}
+
+
+def nodes(v):
+    if isinstance(v, dict):
+        if "n" in v:
+            yield v
+        for x in v.values():
+            yield from nodes(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from nodes(x)
+
+
+def recursive_case(rng):
+    """A recursive type proven on an AnyVal, then read and written under the proof."""
+    name = rng.choice(sorted(RECURSIVE_ANY))
+    value = recursive_value(rng, name, 0)
+    ok = rng.random() > 0.3
+    if not ok:
+        rng.choice(list(nodes(value)))["n"] = "bad"
+    field = {"Tree": "kids", "Node": "next", "Dir": "sub", "Knot": "k"}.get(name)
+    member, narrowed = name, name
+    if name == "Ex":
+        narrowed = "Add" if value["t"] == "add" else "Lit"
+        field = "l" if value["t"] == "add" else None
+    if name == "Knot":
+        narrowed = "P" if value["t"] == "p" else "Q"
+        field = "k" if value["t"] == "p" else None
+    if rng.random() < 0.5:
+        member = narrowed
+    ftype = {"Tree": "Tree[]", "Node": "Node | Null", "Dir": "{ String: Dir }", "Ex": "Ex", "Knot": "Knot | Null"}[name]
+    lines, out = [], []
+    after = copy.deepcopy(value)
+    if field and member != "Ex" and member != "Knot" and rng.random() < 0.6:
+        lines += ["val r: %s = u[\"%s\"]" % (ftype, field), "print(toString(r))"]
+        out.append(show(value[field]))
+    if rng.random() < 0.4:
+        lines += ["val w: %s = u" % member, "print(toString(w))"]
+        out.append(show(value))
+        target = "w"
+    else:
+        target = "u"
+    write = rng.choice(["n", "n", "field", "none"]) if member not in ("Ex", "Knot") else "none"
+    if write == "n":
+        after["n"] = 77
+        lines.append('%s["n"] = 77' % target)
+    elif write == "field" and field:
+        after[field] = recursive_value(rng, name, 3)
+        if name in ("Tree", "Dir"):
+            after[field] = after[field][field]
+        lines.append("%s[\"%s\"] = %s" % (target, field, lin(after[field])))
+    lines.append("print(toString(u))")
+    out.append(show(after))
+    form = rng.choice(["if", "match", "not"])
+    body = "\n".join("    " + l for l in lines)
+    if form == "if":
+        code = "  if u is %s then\n%s\n  else print(\"no\")\n" % (member, body)
+    elif form == "not":
+        code = "  if !(u is %s) then print(\"no\")\n  else\n%s\n" % (member, body)
+    else:
+        code = "  match u\n    is %s =>\n%s\n    else => print(\"no\")\n" % (
+            member, "\n".join("      " + l for l in lines))
+    text = "%s%sval source: %s = %s\nval f = (u: AnyVal): Null =>\n%s  return null\n" % (
+        IMPORTS, RECURSIVE_ANY[name], "AnyVal" if not ok else name, lin(value), code)
+    # The write shows through the name the value was declared under.
+    text += "f(source)\nprint(toString(source))\n"
+    shown = out if ok else ["no"]
+    return {"code": text, "expect": [(shown + [show(after if ok else value)], False)]}
+
+
 def element_type(v):
     if isinstance(v, list) and v:
         for ty, holds in (("Int32", integer), ("String", lambda i: isinstance(i, str)), ("Boolean", lambda i: i is True or i is False)):
@@ -686,6 +782,8 @@ def any_case(rng):
     ok = conforms(v, t)
     if rng.random() < 0.1:
         return proven_case(rng)
+    if rng.random() < 0.15:
+        return recursive_case(rng)
     sink = rng.choice(["is", "isGeneric", "isGeneric", "pass", "pass", "convert", "order", "order", "library", "library"])
     body = lambda name: "\n".join("  " + line for line in use(t, name))
     d = lin(DEFAULTS[t]) if t != "Rn" else "null"
@@ -2004,8 +2102,12 @@ class Types:
         if kind == "rec":
             return {f: self.value(x, depth) for f, x in self.fields[t[1]]}
         if kind == "list":
+            if t[1][0] == "ref" and depth > 1:
+                return []
             return [self.value(t[1], depth) for _ in range(rng.randint(1, 2))]
         if kind == "map":
+            if t[1][0] == "ref" and depth > 1:
+                return {}
             return {"k": self.value(t[1], depth)}
         if kind == "tup":
             return [self.value(x, depth) for x in t[1]]
@@ -2044,8 +2146,8 @@ class Types:
                 members[i] = self.mutate(members[i], depth + 1)
                 return proof_union(members)
         if kind == "ref":
-            options = self.refs[t[1]][1]
-            if rng.random() < 0.6:
+            options = self.refs[t[1]][1] if self.refs[t[1]][0] == "union" else []
+            if options and rng.random() < 0.6:
                 return self.mutate(proof_union(options), depth + 1) if rng.random() < 0.5 else rng.choice(options)
         if kind == "str" and rng.random() < 0.6:
             return ("lit", rng.choice("ab"))
@@ -2059,9 +2161,17 @@ def map_all(f, a, b):
 def proof_case(rng):
     types = Types(rng)
     types.refs = {}
-    shape = rng.choice(["tagged", "tagged", "untagged", "recursive"])
+    shape = rng.choice(["tagged", "tagged", "untagged", "recursive", "selfrec"])
     members = []
-    if shape == "recursive":
+    if shape == "selfrec":
+        me = ("ref", "S")
+        link = rng.choice([("list", me), proof_union([me, ("null",)]), ("map", me),
+                           proof_union([("list", me), ("int",)]), proof_union([me, ("str",), ("null",)])])
+        types.fields["S"] = (("t", ("lit", "s")), ("f", types.scalar()), ("k", link))
+        types.refs["S"] = ("rec", "S")
+        members = [("rec", "S"), rng.choice([types.record([("t", ("lit", "q"))]), ("null",),
+                                             types.record([("t", ("lit", "q")), ("f", types.any(1))])])]
+    elif shape == "recursive":
         tail = proof_union([("ref", "U"), ("null",)])
         p = types.record([("t", ("lit", "p")), ("k", tail)])
         q = types.record([("t", ("lit", "q")), ("z", rng.choice([("int",), ("str",), types.any(1)]))])
@@ -2149,7 +2259,9 @@ def proof_case(rng):
 
     def paths(t, v, expr, steps):
         kind = t[0]
-        if kind == "rec":
+        if kind == "ref" and types.refs[t[1]][0] == "rec" and len(steps) < 3 and isinstance(v, dict):
+            yield from paths(types.refs[t[1]], v, expr, steps)
+        elif kind == "rec":
             for f, x in types.fields[t[1]]:
                 yield from paths(x, v.get(f) if isinstance(v, dict) else None, '%s["%s"]' % (expr, f), steps + (f,))
         elif kind == "list" and len(steps) < 3:
