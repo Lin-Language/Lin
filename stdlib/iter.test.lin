@@ -5,7 +5,7 @@ import { toString } from "std/string"
 import { push, length } from "std/array"
 import { writeFile } from "std/fs"
 import { readStream, lines } from "std/stream"
-import { sliding, pairwise, zipWith, intersperse, dedup, count, repeat, cycle, take, map, for, while, findMap, range, iterOf } from "std/iter"
+import { sliding, pairwise, zipWith, intersperse, dedup, count, repeat, cycle, take, map, for, while, findMap, flatten, reduce, range, iterOf } from "std/iter"
 
 // Empty-literal sources need an annotation to pin the element type (ADR-012): an unannotated `[]`
 // is `Never[]`, which a `T`-element combinator rejects. These module-level empties stand in for the
@@ -302,6 +302,17 @@ val s = suite("std/iter combinators", [
       return x >= 0
     )
     return [expect(seen.toString()).toBe("[1, 2, -3]")]
+  ),
+
+  // ---- findMap and flatten over a stream ----
+  test("findMap over a stream stops at the first non-null result", () =>
+    val result = count(0).findMap(x => if x == 3 then "found" else null)
+    return [expect(result.toString()).toBe("found")]
+  ),
+
+  test("flatten over a stream yields the arrays' elements", () =>
+    val result = repeat([1, 2], 2).flatten().reduce(0, (acc, x) => acc * 10 + x)
+    return [expect(result.toString()).toBe("1212")]
   ),
 
   // ---- findMap (eager) ----
