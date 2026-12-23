@@ -1359,8 +1359,9 @@ pub unsafe extern "C" fn lin_tagged_payload_release(tag: u64, payload: u64) {
     release_tagged_payload_pub(&TaggedVal { tag: tag as u8, _pad: [0; 7], payload });
 }
 
-/// True when two NAMED descriptors describe the SAME layout: same field count and, per row, the same
-/// struct-relative offset, kind and name, with nested descriptors the same in turn. Pointer equality
+/// True when two NAMED descriptors describe the SAME layout: same field count and, per name, the same
+/// struct-relative offset and kind, with nested descriptors the same in turn, in whatever order the
+/// rows are listed. Pointer equality
 /// is the fast path (a compiler-emitted descriptor is one global per layout); the content walk covers
 /// a descriptor built at run time or emitted by another module. Used to decide that a boxed record
 /// IS already a value of the target type, so it is aliased (retained), not projected into a copy.
@@ -1379,9 +1380,20 @@ pub unsafe fn named_desc_same(a: *const u8, b: *const u8) -> bool {
     let (mut ca, mut cb) = (8usize, 8usize);
     for _ in 0..n {
         let (oa, ka, na, name_a, next_a) = read_named_field(a, ca);
-        let (ob, kb, nb, name_b, next_b) = read_named_field(b, cb);
+        let mut row = read_named_field(b, cb);
+        cb = row.4;
+        if row.3 != name_a {
+            let mut at = 8usize;
+            for _ in 0..n {
+                row = read_named_field(b, at);
+                at = row.4;
+                if row.3 == name_a {
+                    break;
+                }
+            }
+        }
+        let (ob, kb, nb, name_b, _) = row;
         ca = next_a;
-        cb = next_b;
         if oa != ob || ka != kb || name_a != name_b {
             return false;
         }

@@ -10748,3 +10748,55 @@ l.for(x => print(show(x)))
         ],
     );
 }
+
+// Field order is no part of a record's type: a record written in another order than a parameter or
+// variable declares is read at the right fields and written in place (#1141).
+#[test]
+fn test_a_record_in_another_field_order_is_read_and_written_in_place() {
+    check_shared(
+        r##"import { print } from "std/io"
+import { keys } from "std/object"
+type $T = { "flag": Boolean, "s": String, "n": Int32, "big": Int64, "in": { "p": Int32, "q": String } }
+val dump = (r: $T): String => "${r["flag"]} ${r["s"]} ${r["n"]} ${r["big"]} ${r["in"]["p"]} ${r["in"]["q"]}"
+val bump = (r: $T): Null =>
+  r["n"] = r["n"] + 1
+  r["in"]["p"] = r["in"]["p"] + 1
+  return null
+val gen = <A>(h: { "r": { "x": A, "s": String, "n": Int32 } }): String => "${h["r"]["x"]} ${h["r"]["s"]} ${h["r"]["n"]}"
+val inline = (h: { "r": { "s": String, "n": Int32 } }): Null =>
+  h["r"]["n"] = h["r"]["n"] + 10
+  return null
+val o = { "in": { "q": "qq", "p": 5 }, "big": 10000000000, "n": 1, "s": "str", "flag": true }
+val t: $T = o
+bump(t)
+print(dump(o))
+val l: $T[] = [o]
+bump(l[0])
+print(dump(o))
+val m: { String: $T } = {}
+m["k"] = o
+val g = m["k"]
+if g != null then bump(g)
+val u: $T | String = o
+if u is $T then bump(u)
+val a: AnyVal = o
+if a is $T then bump(a)
+print(dump(o))
+print(o)
+print(keys(o))
+print(gen({ "r": { "n": 1, "s": "x", "x": 5 } }))
+val w = { "r": { "n": 1, "s": "x" } }
+inline(w)
+print(w)
+"##,
+        &[
+            "true str 2 10000000000 6 qq",
+            "true str 3 10000000000 7 qq",
+            "true str 6 10000000000 10 qq",
+            r#"{"in": {"q": "qq", "p": 10}, "big": 10000000000, "n": 6, "s": "str", "flag": true}"#,
+            r#"["in", "big", "n", "s", "flag"]"#,
+            "5 x 1",
+            r#"{"r": {"n": 11, "s": "x"}}"#,
+        ],
+    );
+}

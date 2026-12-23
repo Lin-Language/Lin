@@ -710,7 +710,7 @@ impl<'ctx> Codegen<'ctx> {
     /// a HEAP field occupies an 8-byte pointer slot. Used by both layout and size.
     pub(crate) fn sealed_slot_size(fty: &Type) -> u64 {
         match Self::field_slot(fty) {
-            // A tagged field is a 16-byte inline `TaggedVal` slot (8-aligned: see `sealed_slot_align`).
+            // A tagged field is a 16-byte inline `TaggedVal` slot (8-aligned).
             FieldSlot::Tagged => 16,
             // A heap field: an owned pointer slot.
             FieldSlot::Ptr(_) => 8,
@@ -721,42 +721,31 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// Alignment of a field slot: its natural width, except a 16-byte tagged slot which is 8-aligned.
-    fn sealed_slot_align(fty: &Type) -> u64 {
-        Self::sealed_slot_size(fty).min(8)
+    /// Byte offset of every field (from the struct base, including the header), in the record's
+    /// field order, and the total struct byte size.
+    pub(crate) fn sealed_offsets(fields: &indexmap::IndexMap<String, Type>) -> (Vec<u64>, u64) {
+        let slots: Vec<(&str, u64)> = fields.iter().map(|(k, t)| (k.as_str(), Self::sealed_slot_size(t))).collect();
+        lin_common::layout::place_fields(Self::SEALED_HEADER, &slots)
     }
 
-    /// Byte offset (from the struct base, including the header) of `field` within a sealed record,
-    /// and the total struct byte size. Fields are packed in declaration order with NATURAL alignment
-    /// (each slot aligned to its own width — heap pointer slots to 8); the struct is padded to an
-    /// 8-byte multiple so arrays/successive allocs stay aligned. Returns `(offset_of_field,
-    /// total_size)`. Panics if `field` is not in the record (a compile error rules this out upstream).
+    /// Whether a pointer to a record of layout `a` can be read as one of layout `b`: equal types must
+    /// place every field alike, since nothing converts between them.
+    pub(crate) fn placed_alike(a: &indexmap::IndexMap<String, Type>, b: &indexmap::IndexMap<String, Type>) -> bool {
+        Self::sealed_struct_size(a) == Self::sealed_struct_size(b)
+            && a.keys().all(|k| b.contains_key(k) && Self::sealed_field_layout(a, k) == Self::sealed_field_layout(b, k))
+    }
+
+    /// `(offset_of_field, total_size)`. Panics if `field` is not in the record (a compile error rules
+    /// this out upstream).
     pub(crate) fn sealed_field_layout(fields: &indexmap::IndexMap<String, Type>, field: &str) -> (u64, u64) {
-        let mut offset = Self::SEALED_HEADER;
-        let mut found: Option<u64> = None;
-        for (k, fty) in fields.iter() {
-            let sz = Self::sealed_slot_size(fty);
-            let align = Self::sealed_slot_align(fty); // natural alignment (1/2/4/8; a tagged slot is 8)
-            offset = (offset + align - 1) / align * align;
-            if k == field {
-                found = Some(offset);
-            }
-            offset += sz;
-        }
-        let total = (offset + 7) / 8 * 8;
-        (found.unwrap_or_else(|| panic!("sealed_field_layout: field {field:?} not in record")), total)
+        let i = fields.get_index_of(field).unwrap_or_else(|| panic!("sealed_field_layout: field {field:?} not in record"));
+        let (offsets, total) = Self::sealed_offsets(fields);
+        (offsets[i], total)
     }
 
     /// Total byte size of a sealed record (header + packed fields, padded to 8).
     pub(crate) fn sealed_struct_size(fields: &indexmap::IndexMap<String, Type>) -> u64 {
-        let mut offset = Self::SEALED_HEADER;
-        for fty in fields.values() {
-            let sz = Self::sealed_slot_size(fty);
-            let align = Self::sealed_slot_align(fty);
-            offset = (offset + align - 1) / align * align;
-            offset += sz;
-        }
-        (offset + 7) / 8 * 8
+        Self::sealed_offsets(fields).1
     }
 
     // Note: the inline sealed-record-array `elem_tag` sentinel (0xFE) is only ever produced by the
@@ -955,41 +944,24 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// `offset` rounded up to the alignment of a `size`-byte slot: natural alignment, capped at 8
-    /// (a 16-byte tagged slot is 8-aligned).
-    fn sumnode_align_to_slot(offset: u64, size: u64) -> u64 {
-        let al = size.min(8);
-        (offset + al - 1) / al * al
+    fn sumnode_offsets(payload_fields: &indexmap::IndexMap<String, Type>) -> (Vec<u64>, u64) {
+        let slots: Vec<(&str, u64)> = payload_fields.iter().map(|(k, t)| (k.as_str(), Self::sumnode_slot_size(t))).collect();
+        lin_common::layout::place_fields(Self::SUMNODE_HEADER, &slots)
     }
 
     /// Byte offset (from the node base, INCLUDING the 24-byte header) of `field` within a variant's
-    /// payload, packed in declaration order with natural alignment. The header end (offset 24) is the
-    /// payload base. Returns the field offset. Panics if `field` is not in the payload.
+    /// payload. Panics if `field` is not in the payload.
     pub(crate) fn sumnode_field_offset(
         payload_fields: &indexmap::IndexMap<String, Type>,
         field: &str,
     ) -> u64 {
-        let mut offset = Self::SUMNODE_HEADER;
-        for (k, fty) in payload_fields.iter() {
-            let sz = Self::sumnode_slot_size(fty);
-            offset = Self::sumnode_align_to_slot(offset, sz);
-            if k == field {
-                return offset;
-            }
-            offset += sz;
-        }
-        panic!("sumnode_field_offset: field {field:?} not in variant payload")
+        let i = payload_fields.get_index_of(field).unwrap_or_else(|| panic!("sumnode_field_offset: field {field:?} not in variant payload"));
+        Self::sumnode_offsets(payload_fields).0[i]
     }
 
     /// Byte size of one variant's node (header + that variant's packed payload, padded to 8).
     pub(crate) fn sumnode_variant_size(payload_fields: &indexmap::IndexMap<String, Type>) -> u64 {
-        let mut offset = Self::SUMNODE_HEADER;
-        for fty in payload_fields.values() {
-            let sz = Self::sumnode_slot_size(fty);
-            offset = Self::sumnode_align_to_slot(offset, sz);
-            offset += sz;
-        }
-        (offset + 7) / 8 * 8
+        Self::sumnode_offsets(payload_fields).1
     }
 
     /// The total (max-variant-sized) node byte size for a whole sum type. Every variant fits in one
@@ -1218,6 +1190,18 @@ mod slot_tests {
             m.insert(k.to_string(), t.clone());
         }
         Type::sealed_object(m)
+    }
+
+    #[test]
+    fn equal_record_types_place_their_fields_alike() {
+        let record = |fields: &[(&str, Type)]| fields.iter().map(|(k, t)| (k.to_string(), t.clone())).collect::<indexmap::IndexMap<_, _>>();
+        let inner = |sealed| Type::Object { fields: record(&[("p", Type::Int32)]), sealed, name: None };
+        let a = record(&[("flag", Type::Bool), ("s", Type::Str), ("n", Type::Int32), ("big", Type::Int64), ("in", inner(true)), ("u", Type::UInt8)]);
+        let mut b = a.clone();
+        b.reverse();
+        assert_eq!(Type::sealed_object(a.clone()), Type::sealed_object(b.clone()));
+        assert!(Codegen::placed_alike(&a, &b));
+        assert!(Type::same_layout(&a, &b));
     }
 
     #[test]
