@@ -138,6 +138,14 @@ pub(crate) unsafe fn member_accepts(value: *const TaggedVal, desc: *const u8) ->
 
 /// An owned struct of the record `layout` describes, from a map or record `value`.
 unsafe fn typed_struct(value: *const TaggedVal, layout: *const Layout) -> *mut u8 {
+    struct_of(value, layout, |entry, part| typed_value(entry, part))
+}
+
+unsafe fn struct_of(
+    value: *const TaggedVal,
+    layout: *const Layout,
+    stored: impl Fn(*const TaggedVal, *const Layout) -> *mut u8,
+) -> *mut u8 {
     let l = &*layout;
     let source = crate::map::dynamic_to_map(value);
     let out = crate::sealed::lin_sealed_alloc(l.extra as usize, l.b, l.a);
@@ -146,7 +154,7 @@ unsafe fn typed_struct(value: *const TaggedVal, layout: *const Layout) -> *mut u
         if entry.is_null() || (*entry).tag == TAG_NULL {
             continue;
         }
-        let new = typed_value(entry, field.layout);
+        let new = stored(entry, field.layout);
         if let Some((offset, nkind, nested)) = crate::sealed::record_find_field(l.a, key_bytes(field.key)) {
             crate::sealed::pack_named_field(out.add(offset as usize), nkind, nested, new as *const TaggedVal);
         }
@@ -154,6 +162,11 @@ unsafe fn typed_struct(value: *const TaggedVal, layout: *const Layout) -> *mut u
     }
     crate::map::lin_map_release(source);
     out
+}
+
+/// An owned struct of the record `layout` describes, holding `value`'s entries as they are.
+pub(crate) unsafe fn typed_struct_of(value: *const TaggedVal, layout: *const Layout) -> *mut u8 {
+    struct_of(value, layout, |entry, _| lin_tagged_clone(entry as *const u8))
 }
 
 /// A new map with `value`'s entries, each in the storage the layout gives for it.
