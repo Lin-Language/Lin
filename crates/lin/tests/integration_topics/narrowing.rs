@@ -992,3 +992,36 @@ print(user["name"])
 "##);
     assert_eq!(out, &["Bob"]);
 }
+
+// #1208: a list of records an `is` test proves is converted where it goes into a union too.
+#[test]
+fn test_a_list_of_records_proven_by_is_is_converted_into_a_union() {
+    let out = run(r#"
+import { print } from "std/io"
+import { push } from "std/array"
+type R = { "x": Int32, "k": String }
+type W = { "x": Int32, "k": String | Null }
+type H = { "f": R[] | Int32 }
+val w: W = { "x": 1, "k": "a" }
+val l: W[] = [w]
+val give = (v: AnyVal): R[] | Int32 =>
+  if v is R[] then return v
+  return 0
+val take = (u: R[] | Int32) => u
+val f = (v: AnyVal) =>
+  if v is R[] then
+    val u: R[] | Int32 = v
+    val h: H = { "f": v }
+    val a: (R[] | Int32)[] = [v]
+    val m: { String: R[] | Int32 } = {}
+    m["z"] = v
+    a.push(v)
+    val t = take(v)
+    val r = give(v)
+    w["k"] = null
+    print("${u} ${h} ${a} ${m} ${t} ${r}")
+f(l)
+"#);
+    let c = r#"[{"x": 1, "k": "a"}]"#;
+    assert_eq!(out, [format!(r#"{c} {{"f": {c}}} [{c}, {c}] {{"z": {c}}} {c} {c}"#)]);
+}

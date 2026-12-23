@@ -384,8 +384,8 @@ export val binarySearch = <T>(arr: T[], target: T, compare: (T, T) => Int32): { 
   return { "found": found, "index": i }
 
 // Key-extractor variant of `binarySearch`, mirroring `sortBy`: search an array sorted by `f`'s key
-// for the element whose key equals `key` (keys compared by natural `<`/`>`, as `sortBy` uses, so
-// `arr.sortBy(f)` then `arr.searchBy(k, f)` are a matched pair). O(log n). Precondition: `arr` is sorted by `f`'s key.
+// for the element whose key equals `key`. Keys are compared in `sortBy`'s order, whatever their
+// kind, so `arr.sortBy(f)` then `arr.searchBy(k, f)` are a matched pair. O(log n). Precondition: `arr` is sorted by `f`'s key.
 // @param arr  the array, sorted by `f`'s key.
 // @param key  the comparable key value to find.
 // @param f    the same key extractor `arr` was sorted by.
@@ -397,9 +397,7 @@ export val searchBy = <T, K>(arr: T[], key: K, f: (T) => K): { "found": Boolean,
     // `binarySearch` needs a `target: T` witness; the synthesized comparator IGNORES it (it only
     // ever compares an element's key against the captured `key`), so `arr[0]` is passed purely as
     // a type-correct `T` value (safe here: `arr` is non-empty).
-    binarySearch(arr, arr[0], (x, _) =>
-      if f(x) < key then -1 else if f(x) > key then 1 else 0
-    )
+    binarySearch(arr, arr[0], (x, _) => lin_tagged_sort_cmp(f(x), key))
 
 // Return a new array with `item` inserted into the sorted `arr` at `lowerBound(arr, item)`, before
 // any existing equal elements (a stable left-insert, matching Python's `insort_left`). Does not

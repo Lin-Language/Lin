@@ -226,7 +226,7 @@ pub(crate) fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a Type
                 }
             }
         }
-        TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => f(expr),
+        TypedExpr::Is { expr, .. } => f(expr),
         TypedExpr::Return { value, .. } => f(value),
         _ => {}
     }

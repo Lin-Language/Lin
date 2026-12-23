@@ -1282,7 +1282,7 @@ impl Walker<'_> {
                 self.merge(a, b)
             }
             TypedExpr::UnaryOp { operand, .. } => self.eval(operand),
-            TypedExpr::Is { expr, .. } | TypedExpr::Has { expr, .. } => {
+            TypedExpr::Is { expr, .. } => {
                 self.eval(expr);
                 Kind::Plain
             }

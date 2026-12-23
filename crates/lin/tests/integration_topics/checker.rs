@@ -5040,14 +5040,81 @@ fn test_nested_widening_folds_are_typed_in_linear_time() {
 
 #[test]
 fn test_a_seed_of_a_fixed_type_keeps_it() {
-    for body in [
-        "val zero: Int32 = 0\nval r = big.reduce(zero, (acc, x) => acc + x)",
-        "val r = big.reduce(0, (acc: Int32, x) => acc + x)",
-        "val r: Int32 = big.reduce(0, (acc, x) => acc + x)",
-    ] {
+    let cases = [
+        (
+            "val zero: Int32 = 0\nval r = big.reduce(zero, (acc, x) => acc + x)",
+            "the running value starts as Int32 but the callback returns Int64",
+            "val start: Int64 = 0",
+        ),
+        (
+            "val r = big.reduce(0, (acc: Int32, x) => acc + x)",
+            "the running value is annotated Int32 but the callback returns Int64",
+            "annotate it `Int64`",
+        ),
+        (
+            "val r: Int32 = big.reduce(0, (acc, x) => acc + x)",
+            "the running value must be Int32, as the result of this call, but the callback returns Int64",
+            "declare it `Int64`",
+        ),
+        (
+            "val zero: Int32 = 0\nval r = big.reduce(zero, (acc, x) => if x > 0 then \"s\" else x)",
+            "the running value starts as Int32 but the callback returns String | Int64",
+            "val start: String | Int64 = ",
+        ),
+        (
+            "val rows: Int64[][] = [big]\nval r = rows.reduce(0, (acc, row) => row.reduce(acc, (b, y) => b + y))",
+            "the running value starts as Int32 but the callback returns Int64",
+            "give `acc` the wider type",
+        ),
+        (
+            "val r = big.reduce([0], (acc, x) => [acc[0] + x])",
+            "the running value starts as Int32[] but the callback returns Int64[]",
+            "val start: Int64[] = [0]",
+        ),
+        (
+            "val r = big.reduce(0, (acc, x) => \"s\")",
+            "the running value starts as Int32 but the callback returns String",
+            "val start: Int32 | String = 0",
+        ),
+        (
+            "val z = { \"n\": 0 }\nval r = big.reduce(z, (acc, x) => { \"n\": acc[\"n\"] + x })",
+            "the running value starts as { \"n\": Int32 } but the callback returns { \"n\": Int64 }",
+            "val start: { \"n\": Int64 } = ",
+        ),
+        (
+            "val walk = <T, U>(xs: T[], start: U, step: (U, T) => U): U => xs.reduce(start, step)\nval zero: Int32 = 0\nval r = big.walk(zero, (acc, x) => acc + x)",
+            "the running value starts as Int32 but the callback returns Int64",
+            "val start: Int64 = 0",
+        ),
+    ];
+    for (body, message, help) in cases {
         let msg = run_expect_err(&format!("{WIDENING_PRELUDE}\n{body}"));
-        assert!(msg.contains("expected (Int64, Int64, Int32) => Int64"), "{body}: {msg}");
+        assert!(msg.contains(message), "{body}: {msg}");
+        assert!(msg.contains(help), "{body}: {msg}");
     }
+}
+
+/// What the running value's type error suggests must itself be accepted.
+#[test]
+fn test_the_types_suggested_for_a_running_value_check() {
+    for body in [
+        "val start: Int64 = 0\nval r = big.reduce(start, (acc, x) => acc + x)",
+        "val r = big.reduce(0, (acc: Int64, x) => acc + x)",
+        "val r: Int64 = big.reduce(0, (acc, x) => acc + x)",
+        "val start: Int32 | String = 0\nval r = big.reduce(start, (acc, x) => \"s\")",
+        "val start: Int64[] = [0]\nval r = big.reduce(start, (acc, x) => [acc[0] + x])",
+        "val start: { \"n\": Int64 } = { \"n\": 0 }\nval r = big.reduce(start, (acc, x) => { \"n\": acc[\"n\"] + x })",
+    ] {
+        let src = format!("{WIDENING_PRELUDE}\n{body}");
+        assert!(lin_check_ok_source(&src), "{body}");
+    }
+}
+
+#[test]
+fn test_another_mistake_in_a_fold_is_reported_as_itself() {
+    let src = format!("{WIDENING_PRELUDE}\nval zero: Int32 = 0\nval r = big.reduce(zero, (acc, x) => acc.nope + x + gone)");
+    let msg = run_expect_err(&src);
+    assert!(!msg.contains("running value"), "{msg}");
 }
 
 /// Neither typing of the callback fits, so the report is the mistake in it, not the seed.

@@ -11971,6 +11971,68 @@ push(out, m["a"])
     assert!(msg.contains("which cannot hold null"), "{msg}");
 }
 
+// An object pattern whose literal is on the discriminant of a sum is decided by the node's tag alone;
+// patterns the tag cannot decide (another literal, a nullable or undeclared key) still read the value.
+#[test]
+fn test_object_patterns_on_a_sum() {
+    let src = r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+
+type Circle = { "kind": "circle", "r": Int32 }
+type Rect = { "kind": "rect", "w": Int32, "h": Int32 }
+type Tag = { "kind": "tag", "label": String, "note": String | Null }
+type Shape = Circle | Rect | Tag
+
+val shapes: Shape[] = [
+  { "kind": "circle", "r": 3 },
+  { "kind": "rect", "w": 0, "h": 5 },
+  { "kind": "rect", "w": 2, "h": 5 },
+  { "kind": "tag", "label": "héllo", "note": null },
+  { "kind": "tag", "label": "x", "note": "n" }
+]
+
+val has_ = (s: Shape): String =>
+  match s
+    has { "kind": "circle", "r": r } => return "circle ${r}"
+    has { "kind": "rect", "w": 0 } => return "flat"
+    has { "kind": "rect", "w": w, "h": h } when w > 1 => return "rect ${w * h}"
+    has { "kind": "tag", "note": n } => return "noted ${n}"
+    has { "kind": "tag", "label": l } => return "tag ${l}"
+    else => return "other"
+
+val is_ = (s: Shape): String =>
+  match s
+    is { "kind": "circle", "r": r } => return "circle ${r}"
+    is { "kind": "tag", "label": l, "note": n } => return "tag ${l} ${n}"
+    is { "kind": "rect", "h": h } => return "rect ${h}"
+    else => return "other"
+
+val loose = (s: Shape | Null): String =>
+  match s
+    has { "r": r } => return "r ${r}"
+    has { "kind": "circle", "w": w } => return "never ${w}"
+    has { "kind": "rect", "h": h } => return "h ${h}"
+    is Null => return "null"
+    else => return "else"
+
+range(0, 5).for(i =>
+  val s = shapes[i]
+  print("${has_(s)} / ${is_(s)} / ${loose(s)} / ${s has { "kind": "rect" }} ${s has { "kind": "circle", "r": _ }}"))
+print(loose(null))
+"#;
+    assert_eq!(
+        run(src),
+        [
+            "circle 3 / circle 3 / r 3 / false true",
+            "flat / rect 5 / h 5 / true false",
+            "rect 10 / rect 5 / h 5 / true false",
+            "noted null / tag héllo null / else / false false",
+            "noted n / tag x n / else / false false",
+            "null",
+        ]
+    );
+}
+
 const UNION_FROM_ANYVAL: &str = r##"import { print } from "std/io"
 import { push } from "std/array"
 import { for } from "std/iter"
@@ -12180,11 +12242,93 @@ print(m)
         r#"{"k": {"kind": "q", "w": 6}}"#,
         r#"{"k": {"kind": "q", "w": 7}}"#,
     ];
-    // The exact verifier does not model `values()` pushing a sum node, which the list takes over.
-    if let Some(out) = run_asan_case_full(src, None, false, false, false) {
+    if let Some(out) = run_asan_case(src, false, false) {
         assert_eq!(out, want);
     }
-    if let Some(out) = run_asan_case_full(src, None, true, true, false) {
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// #1214: a merge of nothing but `null` literals is the null pointer, whatever union it is typed as.
+#[test]
+fn test_a_merge_of_only_null_constants_compiles() {
+    let src = r##"import { print } from "std/io"
+import { length, push } from "std/array"
+import { for, range } from "std/iter"
+type W = { "x": Int32 }
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type N = { "v": Int32, "next": N | Null }
+val show = (w: W | Null): Null => print(w)
+val zz = (p: W | Null): Null =>
+  val flag = length([1, 2, 3]) > 2
+  val v0: W | Null = null
+  val v1: W | Null = if flag then v0 else v0
+  var t2: W | Null = v1
+  val v2: W | Null = t2
+  print(v2)
+  val m: W | Null = match flag
+    is Boolean => v0
+    else => v0
+  print(m)
+  show(m)
+  val nest: W | Null = if flag then (if flag then v0 else v0) else v1
+  print(nest)
+  t2 = p
+  print(t2)
+  val l: (W | Null)[] = []
+  l.push(if flag then v0 else v0)
+  print(l)
+  val s0: C | Q | Null = null
+  val s1: C | Q | Null = if flag then s0 else s0
+  var s2: C | Q | Null = s1
+  print(s2)
+  if flag then s2 = { "kind": "q", "w": 1 }
+  print(s2)
+  val n0: N | Null = null
+  val n1: N | Null = if flag then n0 else n0
+  print(n1)
+  val j: AnyVal = if flag then v0 else v0
+  print(j)
+  val r: { "g": W | Null } = { "g": if flag then v0 else v0 }
+  print(r)
+  if v1 != null then print(v1["x"]) else print("none")
+  range(0, 3).for(i =>
+    var a: W | Null = if i > 1 then v0 else v0
+    print(a)
+    a = { "x": i }
+    print(a)
+  )
+  val back = (): W | Null => if flag then v0 else v0
+  print(back())
+zz({ "x": 5 })
+"##;
+    let want = [
+        r#"null"#,
+        r#"null"#,
+        r#"null"#,
+        r#"null"#,
+        r#"{"x": 5}"#,
+        r#"[null]"#,
+        r#"null"#,
+        r#"{"kind": "q", "w": 1}"#,
+        r#"null"#,
+        r#"null"#,
+        r#"{"g": null}"#,
+        r#"none"#,
+        r#"null"#,
+        r#"{"x": 0}"#,
+        r#"null"#,
+        r#"{"x": 1}"#,
+        r#"null"#,
+        r#"{"x": 2}"#,
+        r#"null"#,
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
         assert_eq!(out, want);
     }
 }
