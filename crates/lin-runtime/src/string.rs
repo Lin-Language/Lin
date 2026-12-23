@@ -653,40 +653,54 @@ impl Cursor {
 
 /// The codepoint at `index` when it is the one the most recent cursor stands on, or the next one: the
 /// steps of an indexing loop. `None` leaves the answer to the general path.
-#[inline]
+#[inline(always)]
 unsafe fn cursor_step(s: *const LinString, index: i32) -> Option<char> {
     let len = (*s).len;
     if len as usize <= CURSOR_MIN_LEN || index < 0 {
         return None;
     }
-    CURSORS.with(|cell| {
-        // SAFETY: only this thread reaches the slots, and nothing here indexes or frees a string.
-        let c = &mut (*cell.as_ptr())[0];
-        let index = index as u32;
-        if c.addr != s as usize || c.len != len || index.wrapping_sub(c.cp) > 1 || c.word != LinString::load_hash(s) {
-            return None;
-        }
-        let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), len as usize);
-        // A stale cursor's offset need not be on a character boundary.
-        let starts_char = |at: usize| bytes.get(at).is_some_and(|b| b & 0xC0 != 0x80);
-        let mut at = c.byte as usize;
+    // Only the slot's address is taken inside `with`, which keeps the access small enough to inline.
+    // SAFETY: only this thread reaches the slots, and nothing here indexes or frees a string.
+    let c = &mut (*CURSORS.with(std::cell::Cell::as_ptr))[0];
+    let index = index as u32;
+    if c.addr != s as usize || c.len != len || index.wrapping_sub(c.cp) > 1 || c.word != LinString::load_hash(s) {
+        return None;
+    }
+    let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), len as usize);
+    // A stale cursor's offset need not be on a character boundary.
+    let starts_char = |at: usize| bytes.get(at).is_some_and(|b| b & 0xC0 != 0x80);
+    let width = |lead: u8| match lead {
+        0x00..=0x7F => 1,
+        0x80..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        _ => 4,
+    };
+    let mut at = c.byte as usize;
+    if !starts_char(at) {
+        return None;
+    }
+    if index != c.cp {
+        at += width(bytes[at]);
         if !starts_char(at) {
             return None;
         }
-        if index != c.cp {
-            at += match bytes[at] {
-                0x00..=0x7F => 1,
-                0x80..=0xDF => 2,
-                0xE0..=0xEF => 3,
-                _ => 4,
-            };
-            if !starts_char(at) {
-                return None;
-            }
-            (c.cp, c.byte) = (index, at as u32);
-        }
-        std::str::from_utf8_unchecked(&bytes[at..]).chars().next()
-    })
+        (c.cp, c.byte) = (index, at as u32);
+    }
+    decode_at(bytes, at, width(bytes[at]))
+}
+
+/// The codepoint of the `width` bytes of UTF-8 at `at`, `None` if the string ends inside it.
+#[inline(always)]
+fn decode_at(bytes: &[u8], at: usize, width: usize) -> Option<char> {
+    let tail = |b: u8| (b & 0x3F) as u32;
+    let code = match *bytes.get(at..at + width)? {
+        [a] => a as u32,
+        [a, b] => ((a & 0x1F) as u32) << 6 | tail(b),
+        [a, b, c] => ((a & 0x0F) as u32) << 12 | tail(b) << 6 | tail(c),
+        [a, b, c, d] => ((a & 0x07) as u32) << 18 | tail(b) << 12 | tail(c) << 6 | tail(d),
+        _ => return None,
+    };
+    char::from_u32(code)
 }
 
 /// The codepoint at `index` (negative counts from the end) of a string indexed through a cursor, `None`
@@ -3269,6 +3283,16 @@ mod shared_cursor_tests {
             assert_eq!(codepoint_slice_str(s, i, end), slice);
         }
         assert_eq!(lin_string_length(s), n);
+    }
+
+    #[test]
+    fn decode_at_reads_every_scalar_value() {
+        for c in (0..=0x10FFFF).filter_map(char::from_u32) {
+            let mut buf = [0; 4];
+            let bytes = c.encode_utf8(&mut buf).as_bytes();
+            assert_eq!(decode_at(bytes, 0, bytes.len()), Some(c));
+            assert_eq!(decode_at(&bytes[..bytes.len() - 1], 0, bytes.len()), None);
+        }
     }
 
     #[test]
