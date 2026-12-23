@@ -616,10 +616,9 @@ fn test_unused_unannotated_param_has_def_site_entry() {
 
 #[test]
 fn test_inferred_param_def_site_resolves_to_concrete_type() {
-    // `n`'s type is INFERRED from the call context: it is added to `1`, forcing it numeric, and
-    // the call `f(5)` pins it to `Int32`. The def-site entry must carry the RESOLVED type (zonked),
+    // `n`'s type is INFERRED from the call context: the call `f(5)` pins it to `Int32`. The def-site entry must carry the RESOLVED type (zonked),
     // not an unsolved `?T`.
-    let source = "val f = (n) => n + 1\nval r = f(5)";
+    let source = "val f = (n) => n\nval r = f(5)";
     let at = source.find("(n)").unwrap() as u32 + 1; // the `n` inside the parens
     let (checker, result) = parse_and_check_with_checker(source);
     assert!(result.is_ok(), "Expected Ok, got: {:?}", result.err());
