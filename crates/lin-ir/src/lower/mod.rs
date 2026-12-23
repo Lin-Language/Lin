@@ -396,7 +396,7 @@ pub fn lower_entry_module_with_imports(
         global_fn_slots,
         intrinsics: ctx.intrinsics,
         default_descriptors: ctx.default_descriptors,
-        heap_facts: None, immutable: None, imported: false,
+        heap_facts: None, immutable: None, imported: false, initialises: std::mem::take(&mut ctx.initialises),
     };
     // Lowering errors recorded by this module (and by imports lowered before it on this thread).
     diagnostics.extend(take_lowering_errors());
@@ -568,6 +568,7 @@ fn emit_entry_init_fn(stmt: &TypedStmt, id: u32, rt_id: u64, sym: &str, bound: &
     // A per-statement flag global; ids are small indices, so these never collide with real slots.
     let flag_slot = usize::MAX - 1 - id as usize;
     let fid = ctx.alloc_func_id();
+    ctx.initialises.insert(fid, bound.iter().map(|(slot, _)| *slot).collect());
     let mut ib = FuncBuilder::new(fid, Some(sym.to_string()), vec![], false, Type::Null, ctx.intrinsics.clone());
     let begin = ib.alloc_block("entry_init_begin");
     let cycle = ib.alloc_block("entry_init_cycle");
@@ -1012,7 +1013,7 @@ pub fn lower_import_module_with_imports(
         global_fn_slots,
         intrinsics: ctx.intrinsics,
         default_descriptors: ctx.default_descriptors,
-        heap_facts: None, immutable: None, imported: true,
+        heap_facts: None, immutable: None, imported: true, initialises: std::mem::take(&mut ctx.initialises),
     }
 }
 
@@ -1180,6 +1181,7 @@ pub(crate) struct LowerCtx {
     /// Imported module: top-level globals are initialised lazily by the once-guarded init
     /// function, so reads must not be folded as link-time constants.
     lazy_global_init: bool,
+    initialises: HashMap<FuncId, Vec<usize>>,
     /// Slots of CROSS-MODULE generic monomorphization specs (e.g. `push$Obj_type_String` cloned
     /// from `std/array`). Populated from `module.spec_origins`. Used by D3b: when calling a
     /// cross-module spec with a wider unsealed object arg than the param type, project-copy the
@@ -1286,6 +1288,7 @@ impl LowerCtx {
             entry_stmt_init: HashMap::new(),
             import_val_borrowed: std::collections::HashSet::new(),
             lazy_global_init: false,
+            initialises: HashMap::new(),
             spec_origin_slots: std::collections::HashSet::new(),
         }
     }

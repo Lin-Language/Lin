@@ -1006,6 +1006,8 @@ impl Writes {
         let mut callers: HashMap<FuncId, Vec<FuncId>> = HashMap::new();
         let mut opaque: HashSet<FuncId> = HashSet::new();
         let callers_unseen = module.callers_unseen();
+        // another module can call a function of this one, but only a function value reaches a cell of an earlier call
+        let function_values = module.function_values();
         let mut heap_seed: HashSet<FuncId> = HashSet::new();
         for f in &module.functions {
             for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
@@ -1024,7 +1026,12 @@ impl Writes {
                 }
                 match i {
                     Instruction::GlobalValSet { slot, .. } => {
-                        direct.entry(*slot).or_default().insert(f.id);
+                        let writers = direct.entry(*slot).or_default();
+                        // the definition a once-guarded initialiser binds is stored before any read of the slot, never
+                        // under one; any other store it makes is a reassignment
+                        if !module.initialises.get(&f.id).is_some_and(|bound| bound.contains(slot)) {
+                            writers.insert(f.id);
+                        }
                     }
                     Instruction::CellSet { .. } => {
                         direct.entry(Self::CELL).or_default().insert(f.id);
@@ -1064,7 +1071,8 @@ impl Writes {
         let mut outside_writer = HashMap::new();
         for (key, seed) in direct {
             let set = close(seed);
-            let flag = set.iter().any(|g| callers_unseen.contains(g));
+            let outside = if key == Self::CELL { &function_values } else { &callers_unseen };
+            let flag = set.iter().any(|g| outside.contains(g));
             // a writer may be run from outside: so may any function that makes an opaque call
             let set = if flag { close(set.union(&opaque).copied().collect()) } else { set };
             may_write.insert(key, set);
@@ -2218,7 +2226,7 @@ mod tests {
             global_fn_slots: std::collections::HashMap::new(),
             intrinsics: std::collections::HashMap::new(),
             default_descriptors: std::collections::HashMap::new(),
-            heap_facts: None, immutable: None, imported: false,
+            heap_facts: None, immutable: None, imported: false, initialises: Default::default(),
         }
     }
 
@@ -3310,7 +3318,7 @@ mod tests {
         let kept = |reader: LinFunction, others: Vec<LinFunction>| {
             let mut functions = vec![reader];
             functions.extend(others);
-            let mut module = LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false };
+            let mut module = LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
             elide_rc(&mut module, &HashMap::new());
             count_clonebox(&module.functions[0], Temp(1))
         };
@@ -3348,7 +3356,7 @@ mod tests {
             maker.temp_types.insert(Temp(7), Type::Null);
             functions.push(maker);
         }
-        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false }
+        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() }
     }
 
     fn clone_read(callee: CallTarget, via_alias: bool) -> Vec<Instruction> {
@@ -3414,7 +3422,7 @@ mod tests {
             let mut writer = make_clonebox_fn(FuncId(1), vec![Instruction::GlobalValSet { slot: 3, value: Temp(5), ty: Type::Str, immutable: false }]);
             writer.temp_types.insert(Temp(5), Type::Str);
             let neutral = make_clonebox_fn(FuncId(2), vec![]);
-            let mut m = LinModule { functions: vec![reader, writer, neutral], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false };
+            let mut m = LinModule { functions: vec![reader, writer, neutral], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
             elide_rc(&mut m, &HashMap::new());
             let retains = m.functions[0].blocks[0].instructions.iter().filter(|i| matches!(i, Instruction::Retain { .. })).count();
             assert_eq!(retains, kept, "callee {callee:?}");
