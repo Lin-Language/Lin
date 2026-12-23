@@ -48,16 +48,16 @@ struct Child {
     desc: *const u8,
 }
 
-unsafe fn children<'a>(layout: *const Layout) -> &'a [Child] {
+unsafe fn layout_children<'a>(layout: *const Layout) -> &'a [Child] {
     std::slice::from_raw_parts(layout.add(1) as *const Child, (*layout).count as usize)
 }
 
-unsafe fn name<'a>(key: *const LinString) -> &'a [u8] {
+unsafe fn key_bytes<'a>(key: *const LinString) -> &'a [u8] {
     std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize)
 }
 
 /// An owned box holding `value` in the storage `layout` describes. `value` is borrowed.
-unsafe fn build(value: *const TaggedVal, layout: *const Layout) -> *mut u8 {
+unsafe fn typed_value(value: *const TaggedVal, layout: *const Layout) -> *mut u8 {
     if value.is_null() || layout.is_null() {
         return lin_tagged_clone(value as *const u8);
     }
@@ -68,15 +68,15 @@ unsafe fn build(value: *const TaggedVal, layout: *const Layout) -> *mut u8 {
     let l = &*layout;
     let is_object = matches!(tag, TAG_MAP | TAG_RECORD);
     match l.kind {
-        RECORD if is_object => alloc_tagged(TAG_RECORD, record(value, layout) as u64),
+        RECORD if is_object => alloc_tagged(TAG_RECORD, typed_struct(value, layout) as u64),
         RECORD_LIST if tag == TAG_ARRAY && payload != 0 => {
             let arr = payload as *mut LinArray;
             let len = (*arr).len;
             let out = crate::array::lin_sealed_ptr_array_alloc_d(len.max(1), l.a, l.b, l.c);
-            let element = children(layout)[0].layout;
+            let element = layout_children(layout)[0].layout;
             for i in 0..len as i64 {
                 let elem = lin_array_get_tagged(arr, i);
-                crate::array::lin_sealed_ptr_array_push_owned(out, record(elem, element));
+                crate::array::lin_sealed_ptr_array_push_owned(out, typed_struct(elem, element));
                 lin_tagged_release(elem as *mut u8);
             }
             alloc_tagged(TAG_ARRAY, out as u64)
@@ -97,21 +97,21 @@ unsafe fn build(value: *const TaggedVal, layout: *const Layout) -> *mut u8 {
             }
             let len = (*arr).len;
             let out = lin_array_alloc(len);
-            let parts = children(layout);
+            let parts = layout_children(layout);
             for i in 0..len as usize {
                 let part = if l.kind == LIST { parts[0].layout } else { parts.get(i).map_or(std::ptr::null(), |c| c.layout) };
                 let elem = lin_array_get_tagged(arr, i as i64);
-                let new = build(elem, part);
+                let new = typed_value(elem, part);
                 lin_push_dyn(out, new as *const TaggedVal);
                 lin_tagged_release(new);
                 lin_tagged_release(elem as *mut u8);
             }
             alloc_tagged(TAG_ARRAY, out as u64)
         }
-        OPEN_RECORD | MAP if is_object => alloc_tagged(TAG_MAP, map(value, layout) as u64),
+        OPEN_RECORD | MAP if is_object => alloc_tagged(TAG_MAP, typed_entries(value, layout) as u64),
         UNION => {
-            let member = children(layout).iter().find(|c| accepts(value, c.desc));
-            build(value, member.map_or(std::ptr::null(), |c| c.layout))
+            let member = layout_children(layout).iter().find(|c| member_accepts(value, c.desc));
+            typed_value(value, member.map_or(std::ptr::null(), |c| c.layout))
         }
         SUM if is_object => {
             let project: unsafe extern "C-unwind" fn(*mut LinMap) -> *mut u8 = std::mem::transmute(l.a);
@@ -124,7 +124,7 @@ unsafe fn build(value: *const TaggedVal, layout: *const Layout) -> *mut u8 {
     }
 }
 
-unsafe fn accepts(value: *const TaggedVal, desc: *const u8) -> bool {
+unsafe fn member_accepts(value: *const TaggedVal, desc: *const u8) -> bool {
     match decode(value as *const u8, &Desc { base: desc }, 0, &mut String::new(), false) {
         Ok(converted) => {
             if let Some(b) = converted {
@@ -137,17 +137,17 @@ unsafe fn accepts(value: *const TaggedVal, desc: *const u8) -> bool {
 }
 
 /// An owned struct of the record `layout` describes, from a map or record `value`.
-unsafe fn record(value: *const TaggedVal, layout: *const Layout) -> *mut u8 {
+unsafe fn typed_struct(value: *const TaggedVal, layout: *const Layout) -> *mut u8 {
     let l = &*layout;
     let source = crate::map::dynamic_to_map(value);
     let out = crate::sealed::lin_sealed_alloc(l.extra as usize, l.b, l.a);
-    for field in children(layout) {
+    for field in layout_children(layout) {
         let entry = crate::map::lin_map_get(source, field.key);
         if entry.is_null() || (*entry).tag == TAG_NULL {
             continue;
         }
-        let new = build(entry, field.layout);
-        if let Some((offset, nkind, nested)) = crate::sealed::record_find_field(l.a, name(field.key)) {
+        let new = typed_value(entry, field.layout);
+        if let Some((offset, nkind, nested)) = crate::sealed::record_find_field(l.a, key_bytes(field.key)) {
             crate::sealed::pack_named_field(out.add(offset as usize), nkind, nested, new as *const TaggedVal);
         }
         lin_tagged_release(new);
@@ -157,13 +157,13 @@ unsafe fn record(value: *const TaggedVal, layout: *const Layout) -> *mut u8 {
 }
 
 /// A new map with `value`'s entries, each in the storage the layout gives for it.
-unsafe fn map(value: *const TaggedVal, layout: *const Layout) -> *mut LinMap {
+unsafe fn typed_entries(value: *const TaggedVal, layout: *const Layout) -> *mut LinMap {
     let l = &*layout;
     let source = crate::map::dynamic_to_map(value);
     let key_kind = (*source).key_kind
         | if (*source).key_unsigned != 0 { crate::map::KEY_FLAG_UNSIGNED } else { 0 };
     let out = crate::map::lin_map_alloc((*source).len, key_kind);
-    if children(layout).iter().all(|c| c.layout.is_null()) {
+    if layout_children(layout).iter().all(|c| c.layout.is_null()) {
         crate::map::lin_map_merge(out, source);
         crate::map::lin_map_release(source);
         return out;
@@ -174,17 +174,17 @@ unsafe fn map(value: *const TaggedVal, layout: *const Layout) -> *mut LinMap {
         if (*key).tag == TAG_STR {
             let text = (*key).payload as *mut LinString;
             let part = if l.kind == MAP {
-                children(layout)[0].layout
+                layout_children(layout)[0].layout
             } else {
-                children(layout).iter().find(|c| name(c.key) == name(text)).map_or(std::ptr::null(), |c| c.layout)
+                layout_children(layout).iter().find(|c| key_bytes(c.key) == key_bytes(text)).map_or(std::ptr::null(), |c| c.layout)
             };
-            let new = build(crate::map::lin_map_get(source, text), part);
+            let new = typed_value(crate::map::lin_map_get(source, text), part);
             crate::map::lin_map_set(out, text, new as *const TaggedVal);
             lin_tagged_release(new);
         } else {
             let number = (*key).payload as i64;
-            let part = if l.kind == MAP { children(layout)[0].layout } else { std::ptr::null() };
-            let new = build(crate::map::lin_map_get_int(source, number), part);
+            let part = if l.kind == MAP { layout_children(layout)[0].layout } else { std::ptr::null() };
+            let new = typed_value(crate::map::lin_map_get_int(source, number), part);
             crate::map::lin_map_set_int(out, number, new as *const TaggedVal);
             lin_tagged_release(new);
         }
@@ -200,9 +200,9 @@ unsafe fn map(value: *const TaggedVal, layout: *const Layout) -> *mut LinMap {
 pub unsafe extern "C-unwind" fn lin_from_json_typed(value: *const u8, desc: *const u8, layout: *const Layout) -> *mut u8 {
     let mut path = String::from("$");
     match decode(value, &Desc { base: desc }, 0, &mut path, false) {
-        Ok(None) => build(value as *const TaggedVal, layout),
+        Ok(None) => typed_value(value as *const TaggedVal, layout),
         Ok(Some(converted)) => {
-            let out = build(converted as *const TaggedVal, layout);
+            let out = typed_value(converted as *const TaggedVal, layout);
             lin_tagged_release(converted);
             out
         }
