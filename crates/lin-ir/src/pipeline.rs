@@ -84,6 +84,8 @@ pub fn run(
     if passes.getset_map_fuse {
         crate::getset_map_fuse::run(module);
     }
+    // Last, so that no rewrite has to know about the hints.
+    crate::record_prefetch::run(module);
     // The flat-nullable proof made before ownership still holds after every pass.
     crate::repr::assert_flat_nullable(module);
     stats

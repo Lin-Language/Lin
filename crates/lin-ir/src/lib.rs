@@ -10,6 +10,7 @@ pub mod closure_spec;
 pub mod copy;
 pub mod dps;
 pub mod elem_field_fuse;
+pub mod record_prefetch;
 pub mod escape;
 pub mod flat_box;
 pub mod ir;
