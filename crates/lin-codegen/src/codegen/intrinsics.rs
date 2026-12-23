@@ -1901,7 +1901,7 @@ impl<'ctx> Codegen<'ctx> {
                         .try_as_basic_value()
                         .unwrap_basic();
                 }
-                if *view && Self::holds_record_list(target, named_defs) {
+                if *view && (Self::holds_record_list(target, named_defs) || Self::holds_union_container(target, named_defs)) {
                     if let Some(layout) = self.typed_layout(target, named_defs) {
                         let view_fn = self.get_or_declare_fn(
                             "lin_view_records",

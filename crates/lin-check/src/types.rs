@@ -936,52 +936,74 @@ impl Type {
     }
 
     /// KEEP-PACKED-INTO-UNION gate: `true` iff a SEALED record of type `from` stored into a slot of this
-    /// union is boxed BY POINTER (`lin_box_record`, TAG_RECORD) instead of being materialised to a map.
-    /// Every object-shaped member must be a sealed record or the open `Error` shape, and no other member
-    /// may need a raw-`LinMap` read-back.
-    /// Beside `Error`, only a record laid out as one of the sealed members is shared (any other is a
-    /// converted copy, which may hold values its own field types do not), and only one that can never
-    /// pass `is Error`: narrowing to the open `Error` unboxes a packed record into a fresh map
-    /// (`lin_map_force`), which a write would not come back from.
+    /// union is boxed BY POINTER (`lin_box_record`, TAG_RECORD), shared, instead of being copied into a
+    /// map: the union has a record member and no member may ever see the record as a map of its own (see
+    /// [`Self::never_detaches`]). How a record member types a field does not matter: a write through it
+    /// that the record's own field cannot hold faults.
     /// Shared by codegen (the boxing decision) and the escape analysis (a record boxed by pointer
     /// escapes with the box), so the two can never disagree.
     pub fn union_keeps_record_packed(&self, from: &Type) -> bool {
-        let variants = match self {
-            Type::Union(vs) => vs,
-            _ => return false,
-        };
-        if Type::sum_type_eligible(self) {
-            return false;
-        }
-        let mut has_error = false;
-        for v in variants {
-            match v {
-                Type::Object { .. } if Type::sealed_fields(v).is_some() => {}
-                Type::Object { .. } if v.is_error_shape() => has_error = true,
-                Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
-                | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
-                | Type::Float32 | Type::Float64 | Type::IntLit(_)
-                | Type::Str | Type::StrLit(_) | Type::Null
-                | Type::Array(_) | Type::FixedArray(_) => {}
-                _ => return false,
-            }
-        }
-        !has_error
-            || Type::sealed_fields(from).is_some_and(|fields| {
-                !Type::may_be_error(fields)
-                    && variants.iter().any(|v| Type::sealed_fields(v).is_some_and(|m| Type::same_layout(fields, m)))
-            })
+        let Type::Union(variants) = self else { return false };
+        let Some(fields) = Type::sealed_fields(from) else { return false };
+        !Type::sum_type_eligible(self)
+            && variants.iter().any(|v| Type::sealed_fields(v).is_some())
+            && variants.iter().all(|v| v.never_detaches(fields))
     }
 
-    /// Whether a record of exactly `fields` could hold `"type": "error"`.
-    fn may_be_error(fields: &IndexMap<String, Type>) -> bool {
-        fields.get("type").is_some_and(|tag| !matches!(tag, Type::StrLit(literal) if literal != "error"))
+    /// Whether a union member of this type can never turn a packed record of `fields` into a separate
+    /// map. Narrowing to a record member keeps the record, and scalars, lists, functions and handles
+    /// are never a record. A string-keyed map takes any record whose values fit and grows keys a
+    /// packed record cannot. An open record does whenever the record could
+    /// be taken for it.
+    pub fn never_detaches(&self, fields: &IndexMap<String, Type>) -> bool {
+        match self {
+            Type::Object { .. } if Type::sealed_fields(self).is_some() => true,
+            Type::Object { fields: member, .. } => !Type::record_may_be(fields, member),
+            Type::Map { key, .. } => key.is_integer(),
+            Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
+            | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
+            | Type::Float32 | Type::Float64 | Type::IntLit(_)
+            | Type::Str | Type::StrLit(_) | Type::Null
+            | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Function { .. }
+            | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(..) => true,
+            _ => false,
+        }
     }
 
-    /// An open record tagged `"type": "error"`: `Error` and its extensions.
-    pub fn is_error_shape(&self) -> bool {
-        matches!(self, Type::Object { fields, sealed: false, .. }
-            if matches!(fields.get("type"), Some(Type::StrLit(tag)) if tag == "error"))
+    /// Whether a record of exactly `fields` could be narrowed to the open record `member`. A member
+    /// with literal fields is picked out by any one of them alone (`u["type"] == "error"`), so the
+    /// record must be able to hold one; otherwise it must be able to hold every field.
+    fn record_may_be(fields: &IndexMap<String, Type>, member: &IndexMap<String, Type>) -> bool {
+        let mut literals = member.iter().filter(|(_, t)| matches!(t, Type::StrLit(_) | Type::IntLit(_))).peekable();
+        if literals.peek().is_some() {
+            return literals.any(|(k, lit)| fields.get(k).is_some_and(|t| t.may_overlap(lit)));
+        }
+        Type::record_has_every_field(fields, member)
+    }
+
+    /// Whether a record of exactly `fields` could hold a value for every field of `member`.
+    fn record_has_every_field(fields: &IndexMap<String, Type>, member: &IndexMap<String, Type>) -> bool {
+        member.iter().all(|(k, want)| match fields.get(k) {
+            Some(have) => have.may_overlap(want),
+            None => want.may_overlap(&Type::Null),
+        })
+    }
+
+    /// Whether some value could be of both types. `true` unless their kinds or literals differ.
+    fn may_overlap(&self, other: &Type) -> bool {
+        match (self, other) {
+            (Type::Union(vs), _) => vs.iter().any(|v| v.may_overlap(other)),
+            (_, Type::Union(vs)) => vs.iter().any(|v| self.may_overlap(v)),
+            (Type::TypeVar(_) | Type::Named(_), _) | (_, Type::TypeVar(_) | Type::Named(_)) => true,
+            (Type::StrLit(a), Type::StrLit(b)) => a == b,
+            (Type::IntLit(a), Type::IntLit(b)) => a == b,
+            (Type::Str | Type::StrLit(_), Type::Str | Type::StrLit(_)) => true,
+            (Type::Object { .. } | Type::Map { .. }, Type::Object { .. } | Type::Map { .. }) => true,
+            (Type::Array(_) | Type::FixedArray(_), Type::Array(_) | Type::FixedArray(_)) => true,
+            (a, b) if a.is_integer() || matches!(a, Type::IntLit(_)) => b.is_integer() || matches!(b, Type::IntLit(_)),
+            (Type::Float32 | Type::Float64, Type::Float32 | Type::Float64) => true,
+            (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+        }
     }
 
     /// THE sealed-record gate. `Some(fields)` iff `ty` is a `Type::Object { sealed: true }` whose
@@ -1377,6 +1399,16 @@ impl Type {
     }
 
     /// True when `ty` is a Stage-1-eligible unboxed sum type.
+    /// [`Type::sum_type_eligible`], for the union or its nullable form.
+    pub fn sum_type_or_null(ty: &Type) -> bool {
+        let Type::Union(ms) = ty else { return false };
+        if ms.iter().any(|m| matches!(m, Type::Null)) {
+            let rest = ms.iter().filter(|m| !matches!(m, Type::Null)).cloned().collect();
+            return Type::sum_type_eligible(&Type::Union(rest));
+        }
+        Type::sum_type_eligible(ty)
+    }
+
     pub fn sum_type_eligible(ty: &Type) -> bool {
         Type::sum_type_discriminant(ty).is_some()
     }
