@@ -2405,8 +2405,15 @@ impl Checker {
     /// Whether no other argument typed what the library reads argument `i` as, and it neither writes
     /// nor keeps it, so a value of another kind is read as empty (`values` of a number).
     fn callee_reads_any_kind(&self, func: &Expr, i: usize, param: &Type) -> bool {
-        let untyped = matches!(param, Type::Array(e) | Type::Map { value: e, .. } if e.is_any_val());
-        untyped
+        fn untyped(t: &Type) -> bool {
+            match t {
+                Type::Array(e) | Type::Iterator(e) | Type::Stream(e) | Type::Map { value: e, .. } => untyped(e),
+                Type::Union(arms) => arms.iter().all(untyped),
+                Type::TypeVar(_) => true,
+                t => t.is_any_val(),
+            }
+        }
+        untyped(param)
             && Self::callee_name(func).and_then(|name| self.import_origins.get(name)).is_some_and(|(module, name)| {
                 lin_common::stdlib_effects::lookup(module, name)
                     .is_some_and(|(writes, keeps)| !writes.contains(&i) && !keeps.contains(&i))

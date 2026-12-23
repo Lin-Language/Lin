@@ -8782,3 +8782,17 @@ fn test_a_list_held_as_anyval_is_accepted_as_strings_only_when_it_holds_strings(
         assert!(err.contains("an AnyVal value used as"), "{ty}: {err}");
     }
 }
+
+#[test]
+fn test_a_library_function_reads_an_anyval_of_another_kind_as_before() {
+    let output = run(r#"import { print } from "std/io"
+import { concat } from "std/iter"
+import { keys, values, entries } from "std/object"
+val any = (v: AnyVal): AnyVal => v
+print(concat(any([3, 1]), any([4])))
+print(keys(any(5)))
+print(values(any("s")))
+print(entries(any([1])))
+"#);
+    assert_eq!(output, vec!["[3, 1, 4]", "[]", "[]", "[]"]);
+}
