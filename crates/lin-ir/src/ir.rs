@@ -42,6 +42,10 @@ pub enum Intrinsic {
     Length,
     Push,
     Concat,
+    /// `append(list, item)`: a new list, or `list` extended (`codegen/spread_reuse.rs`).
+    ArrayAppend,
+    /// `concat(a, b)` of two lists, boxed: a new list, or `a` extended.
+    ArrayConcat,
     StringConcat,
     /// Single-allocation multi-part string build: `lin_string_build_n(parts_ptr, n)`.
     /// All `n` input parts are BORROWED (read-only). Returns a fresh +1 string.

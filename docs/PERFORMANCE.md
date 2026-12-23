@@ -617,6 +617,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Direct digit writes** (`lin_strbuf_push_i64`), float formatting through a stack buffer, a display stringifier into one buffer | runtime | #868, `e14223a7`, `8834758a` | |
 | **One-pass intrinsics** for `utf8Bytes`, `fromCodePoints`, `tryParseInt32`/`Float64`; O(1) `byteAt`; `split` without a boxed iterator | runtime | `10b2339e`, `bb365056`, `6a506cf5`, `b8be27f1`, `f628bb20` | |
 | **Appending to a string in place.** An interpolation whose first part is dropped by the same step (a `var`, a `String \| Null` variable, a sealed record field or a map entry being overwritten, a `reduce` accumulator, a tail-call argument) calls `lin_string_append`, which extends the string when its runtime count is exactly the references about to go, growing by half again into the allocator's usable size. Aliased, literal, shared and frozen strings are copied as before | codegen `string_append.rs`, runtime `string.rs`, lowering (`String` `reduce` inlined) | #1076 | 160,000 appended lines 1.8 s to under 10 ms; `micro_string_append` |
+| **Growing a list or map in place.** `[...acc, x]`, `{ ...acc, [k]: v }`, `acc.append(x)` and `concat(acc, ys)` whose first part is dropped by the same step (a `reduce` accumulator, a `var` or record field or map entry being overwritten, a tail-call argument) extend that list or map when its runtime count is exactly the references about to go, and build a new one otherwise. Later parts that borrow from the old value are retained first, so reading the accumulator stays correct. Not covered: a reducer that is not inlined, an accumulator spread a second time inside a later part, and lists of records built with `concat` | codegen `spread_reuse.rs`, runtime `array.rs`/`map.rs` | | quadratic to linear: 20,000 `reduce` steps into a 5,000-key map 2,258 to 5 ms, into a list 210 to 4 ms; short lists (8 items) 51 to 9 ms |
 | **Padding in one allocation.** `padStart`/`padEnd` call one runtime function instead of building the fill with `repeat` and `substring` and interpolating it | runtime `string.rs`, `std/string` | | a padded short string 45 to 18 ns; `micro_string_pad` |
 
 ### 2.7 Maps
@@ -860,6 +861,11 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Composing adjacent stream stages | Not built: ceiling 1.13x | Two extra stages cost 40 ns of 320 ns a line. |
 | Reading CSV rows by column index instead of building the row map | Not built: ceiling 1.3x | `recordRows({ columns })` against all columns; the rewrite needs every use of the row. |
 | Multi-core RAPTOR queries | 3x faster but intermittently racy | Declined: breaks like-for-like comparison and needs the whole graph frozen. |
+| Stack storage for a local list literal read only at constant indexes | Not built: a two-element literal costs 10 ns, but stdlib and examples hold no such binding | Pairs that matter cross a function boundary (`val [q, r] = f()`, `entries`, `partition`), which needs multi-value returns. |
+| Reusing a fresh temporary for `reverse`/`sort` | Ceiling about 12 ns per stage on a short list | Each stage is already one exact-size copy. |
+| Preallocating record/`filter` results and storing without `push` | Ceiling about 8% of instructions with trivial callbacks | `lin_array_push` is cheap next to the record allocation and count traffic. |
+| `frozen()` on module data a single-threaded program loads once | 861 to 1,265 ms hand-applied to the list benchmarks | It brings in the atomic-count runtime; within that runtime it recovers only 13%. |
+| Tail recursion modulo context, for speed | A hand-written loop is 5% faster than building 1,000-node lists recursively | The allocation is the cost. It would remove the stack overflow at very deep recursion, which is not a speed question. |
 
 ---
 

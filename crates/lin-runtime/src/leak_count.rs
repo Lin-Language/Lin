@@ -53,6 +53,13 @@ pub(crate) fn note_append() {
     APPENDS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Lists and maps a spread literal extended instead of copying.
+static IN_PLACE: AtomicI64 = AtomicI64::new(0);
+
+pub(crate) fn note_in_place() {
+    IN_PLACE.fetch_add(1, Ordering::Relaxed);
+}
+
 struct StackBuf {
     buf: [u8; 160],
     len: usize,
@@ -85,6 +92,14 @@ extern "C" fn report() {
     if appends > 0 {
         let mut out = StackBuf { buf: [0; 160], len: 0 };
         let _ = writeln!(out, "STRING_APPENDS: {appends}");
+        unsafe {
+            libc::write(2, out.buf.as_ptr() as *const libc::c_void, out.len);
+        }
+    }
+    let in_place = IN_PLACE.load(Ordering::SeqCst);
+    if in_place > 0 {
+        let mut out = StackBuf { buf: [0; 160], len: 0 };
+        let _ = writeln!(out, "IN_PLACE: {in_place}");
         unsafe {
             libc::write(2, out.buf.as_ptr() as *const libc::c_void, out.len);
         }

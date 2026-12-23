@@ -385,6 +385,9 @@ pub(crate) fn lower_call(
                 {
                     return lower_intrinsic_call(intr, args, result_type, builder, ctx);
                 }
+                if let Some(out) = lower_list_join(spec_name, args, result_type, partial, builder, ctx) {
+                    return out;
+                }
             }
             // Box concrete args to AnyVal/union params, matching the callee's compiled signature
             // (see imported-function path). A Function-typed argument is only borrowed.
@@ -1001,6 +1004,38 @@ pub(crate) fn callback_signature(expr: &TypedExpr) -> (Vec<Type>, Type) {
         Type::Function { params, ret, .. } => (params, *ret),
         _ => (vec![], Type::TypeVar(u32::MAX)),
     }
+}
+
+/// `append(list, item)` and `concat(a, b)` over lists as intrinsics, so that codegen may extend the
+/// first list when the call consumes it.
+fn lower_list_join(
+    name: &str,
+    args: &[TypedExpr],
+    result_type: &Type,
+    partial: bool,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    let [list, other] = args else { return None };
+    let Type::Array(elem) = list.ty() else { return None };
+    let intrinsic = match name {
+        "append"
+            if *result_type == list.ty()
+                && other.ty() == *elem
+                && (elem.is_flat_scalar() || elem.is_string_ish() || elem.is_any_val() || is_sealed_scalar_repr(&elem)) =>
+        {
+            Intrinsic::ArrayAppend
+        }
+        "concat" if is_union_ty(result_type) && matches!(other.ty(), Type::Array(_)) => Intrinsic::ArrayConcat,
+        _ => return None,
+    };
+    if partial {
+        return None;
+    }
+    let lowered = vec![lower_expr(list, builder, ctx), lower_expr(other, builder, ctx)];
+    let dst = builder.alloc_temp(result_type.clone());
+    builder.emit(Instruction::CallIntrinsic { dst, intrinsic, args: lowered, ret_ty: result_type.clone() });
+    Some(dst)
 }
 
 #[cfg(test)]
