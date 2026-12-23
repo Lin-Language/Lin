@@ -198,7 +198,7 @@ impl Checker {
             Type::Array(elem) => matches!(**elem, Type::FixedArray(_)),
             _ => false,
         };
-        tuple_shaped && !expected_ret.contains_type_var()
+        tuple_shaped && !super::expr::type_mentions_generic_tv(expected_ret)
     }
 
     /// Phase 4.5b: the binding name of an INTERMEDIATE `lin_array_allocate` builder body — the

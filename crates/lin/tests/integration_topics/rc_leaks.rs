@@ -11835,3 +11835,21 @@ print("done")
         "direct_combinator_fault",
     );
 }
+
+#[test]
+fn test_destructuring_a_record_of_a_type_parameter_does_not_leak() {
+    let src = r#"import { print } from "std/io"
+type R = { "n": Int32 }
+val g = <T>(a: T, b: T): Null =>
+  val h = { "p": a, "q": b }
+  val { "p": x, "q": y } = h
+  print([x, y])
+val r: R = { "n": 1 }
+g(r, { "n": 2 })
+"#;
+    let want = vec![r#"[{"n": 1}, {"n": 2}]"#.to_string()];
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}

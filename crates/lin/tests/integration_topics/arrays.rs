@@ -7714,3 +7714,13 @@ go()
         ]
     );
 }
+
+#[test]
+fn test_tuple_literal_of_a_type_parameter_is_a_tuple_in_every_position() {
+    let src = include_str!("../fixtures/generic_tuple_positions.lin");
+    let want: Vec<String> = include_str!("../fixtures/generic_tuple_positions.out").lines().map(String::from).collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
