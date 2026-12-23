@@ -2427,7 +2427,7 @@ unsafe fn copy_all_retaining(out: *mut LinArray, src: *const LinArray) {
         TAG_INT16   => lin_flat_array_concat_into_i16(out, src),
         TAG_UINT32  => lin_flat_array_concat_into_u32(out, src),
         TAG_UINT64  => lin_flat_array_concat_into_u64(out, src),
-        SEALED_PTR_ARRAY_TAG if (*out).elem_tag == SEALED_PTR_ARRAY_TAG && (*out).elem_named_desc == (*src).elem_named_desc => {
+        SEALED_PTR_ARRAY_TAG if (*out).elem_tag == SEALED_PTR_ARRAY_TAG && crate::sealed::named_desc_same((*out).elem_named_desc, (*src).elem_named_desc) => {
             let len = (*src).len as usize;
             let from = (*src).data as *const *mut u8;
             for i in 0..len {

@@ -1,6 +1,6 @@
 __dropA_: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1
-__dropA_32_1,40_1: lin_sealed_release_deep=1
-__drop_32_1,40_1: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1 lin_string_release=2
+__dropA_24_1,32_1: lin_sealed_release_deep=1
+__drop_24_1,32_1: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1 lin_string_release=2
 __lin_fn_100: lin_panic=1
 __lin_fn_103: lin_panic=1
 __lin_fn_99: lin_panic=1

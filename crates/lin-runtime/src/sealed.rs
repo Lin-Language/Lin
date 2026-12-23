@@ -1398,10 +1398,14 @@ pub unsafe fn named_desc_same(a: *const u8, b: *const u8) -> bool {
             return false;
         }
         // Every tagged field shares one NKIND, whatever its static type (`Int32 | Null`, `AnyVal`,
-        // `String | Null`, a function): the descriptor cannot tell them apart, so two records with a
-        // tagged field are never proven the same type here (they are copied, not aliased).
+        // `String | Null`, a function). A union row states its shape, one global per type; without one
+        // the descriptor cannot tell them apart, so the records are not proven the same type here
+        // (they are copied, not aliased).
         if ka == NKIND_TAGGED {
-            return false;
+            if na.is_null() || na != nb {
+                return false;
+            }
+            continue;
         }
         // A list or map row's nested slot is the field's shape, which is no part of the layout: a
         // parsed record states none.
@@ -1426,6 +1430,29 @@ pub unsafe fn named_desc_same(a: *const u8, b: *const u8) -> bool {
         }
     }
     true
+}
+
+/// Whether two NAMED descriptors of one layout list their fields in the same order, and so print and
+/// serialise a record alike.
+pub(crate) unsafe fn named_desc_same_order(a: *const u8, b: *const u8) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_null() || b.is_null() {
+        return false;
+    }
+    let count = |d: *const u8| (d as *const u32).read_unaligned();
+    let n = count(a);
+    if n != count(b) {
+        return false;
+    }
+    let (mut ca, mut cb) = (8usize, 8usize);
+    (0..n).all(|_| {
+        let (_, _, _, name_a, next_a) = read_named_field(a, ca);
+        let (_, _, _, name_b, next_b) = read_named_field(b, cb);
+        (ca, cb) = (next_a, next_b);
+        name_a == name_b
+    })
 }
 
 /// C entry point of `named_desc_same` for generated code (non-zero = same layout).
@@ -2506,6 +2533,18 @@ mod repr_invariant_tests {
 
     /// #314 review (nit): two descriptors with the same CONTENT at different addresses are the same
     /// layout; a different field name is not.
+    #[test]
+    fn named_desc_same_ignores_field_order() {
+        let shape = [0u8; 8];
+        let a = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("u", 32, NKIND_TAGGED, shape.as_ptr())]);
+        let b = build_named_desc(&[("u", 32, NKIND_TAGGED, shape.as_ptr()), ("x", 24, NKIND_INT32, std::ptr::null())]);
+        unsafe {
+            assert!(named_desc_same(a.as_ptr(), b.as_ptr()));
+            assert!(!named_desc_same_order(a.as_ptr(), b.as_ptr()));
+            assert!(named_desc_same_order(a.as_ptr(), a.as_ptr()));
+        }
+    }
+
     #[test]
     fn named_desc_same_compares_contents() {
         let a = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("n", 32, NKIND_INT64, std::ptr::null())]);

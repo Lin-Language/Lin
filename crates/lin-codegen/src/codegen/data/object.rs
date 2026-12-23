@@ -28,8 +28,8 @@ impl<'ctx> Codegen<'ctx> {
     //
     // A sealed record (gate: `Codegen::sealed_fields`) is a packed heap struct
     // `[ u32 rc | u32 size | u64 desc_ptr | fields… ]` allocated by `lin_sealed_alloc`, with fields
-    // at the natural-aligned byte offsets `Codegen::sealed_field_layout` computes (declaration
-    // order). Scalar fields are stored inline; HEAP fields (String/Array/nested-sealed, Stage 2)
+    // at the natural-aligned byte offsets `Codegen::sealed_field_layout` computes
+    // (`lin_common::layout`). Scalar fields are stored inline; HEAP fields (String/Array/nested-sealed, Stage 2)
     // are stored as an 8-byte owned (+1) pointer slot. The LLVM value is an opaque `ptr` (so it
     // flows through the existing object-as-ptr ABI). The descriptor at offset 8 lists the heap
     // fields so every drop site can release them without the static type (see lin_runtime::sealed).

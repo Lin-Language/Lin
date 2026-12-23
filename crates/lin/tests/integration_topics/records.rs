@@ -6366,7 +6366,7 @@ print(toString(f(e)))
 /// the exact ownership verifier (it reported the merge as leaked; the re-projected source is now
 /// released, and a match merge whose arms all hand it a +1 is owned like an `if`'s).
 #[test]
-fn test_reordered_nullable_record_through_if_and_match_is_reprojected() {
+fn test_reordered_nullable_record_through_if_and_match_is_the_same_record() {
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
 type Pt = { "x": Int32, "y": Int32 }
@@ -6399,7 +6399,7 @@ print(toString(keepM(1, r) + keepM(2, r)))
 print(toString(r))
 "#;
     let expected = vec![
-        "4", r#"{"x": 4, "y": 3}"#, "null", "4", "null", "6", r#"{"x": 6, "y": 5}"#, "4", "null", "1",
+        "4", r#"{"y": 3, "x": 4}"#, "null", "4", "null", "6", r#"{"x": 6, "y": 5}"#, "4", "null", "1",
         r#"{"y": 3, "x": 4}"#,
     ];
     assert_eq!(run(src), expected);
@@ -10750,7 +10750,7 @@ l.for(x => print(show(x)))
 }
 
 // Field order is no part of a record's type: a record written in another order than a parameter or
-// variable declares is read at the right fields and written in place (#1141).
+// variable declares is read at the right fields and written in place (#1145).
 #[test]
 fn test_a_record_in_another_field_order_is_read_and_written_in_place() {
     check_shared(
@@ -10799,4 +10799,80 @@ print(w)
             r#"{"r": {"n": 11, "s": "x"}}"#,
         ],
     );
+}
+
+// A record prints and serialises in the order it was created with, however it is stored: in a list,
+// a frozen list, on another thread, through another module's type. `keys`, `entries` and a spread
+// follow the type it is read at (#1145).
+#[test]
+fn test_a_record_keeps_its_own_field_order_wherever_it_is_stored() {
+    let lib = TempProject::new("field_order", &[(
+        "lib.lin",
+        "export type T = { \"n\": Int32, \"m\": Int32 }\n\
+         export val bump = (t: T): Null =>\n  t[\"n\"] = t[\"n\"] + 1\n  return null\n",
+    )]);
+    let src = format!(
+        r##"import {{ print }} from "std/io"
+import {{ concat, map }} from "std/iter"
+import {{ push, set, sortBy }} from "std/array"
+import {{ keys, entries }} from "std/object"
+import {{ toString }} from "std/string"
+import {{ toJson }} from "std/json"
+import {{ async, await, frozen }} from "std/async"
+import {{ T, bump }} from "{}"
+val o = {{ "m": 5, "n": 6 }}
+val t: T = o
+bump(t)
+print(o)
+print(t.toString())
+print(toJson(t))
+print(keys(t))
+print(entries(t))
+print({{ ...t }})
+print(t == {{ "n": 7, "m": 5 }})
+val a = {{ "n": 1, "m": 2 }}
+val xs: T[] = [a]
+xs.push(o)
+print(xs)
+print(xs[1])
+xs.set(0, o)
+print(xs.concat([a]))
+print(xs.sortBy(x => x["n"]))
+print(frozen(xs))
+val mixed: T[] = [{{ "n": 1, "m": 2 }}]
+val b = {{ "m": 3, "n": 4 }}
+mixed.push(b)
+val f = frozen(mixed)
+print(f)
+print(f[1])
+val c = {{ "m": 8, "n": 9 }}
+val zs: T[] = [c]
+val p = async(() => zs)
+print(await(p))
+"##,
+        lib.path("lib")
+    );
+    let want = [
+        r#"{{"m": 5, "n": 7}}"#,
+        r#"{{"m": 5, "n": 7}}"#,
+        r#"{{"m":5,"n":7}}"#,
+        r#"["n", "m"]"#,
+        r#"[["n", 7], ["m", 5]]"#,
+        r#"{{"n": 7, "m": 5}}"#,
+        "true",
+        r#"[{{"n": 1, "m": 2}}, {{"m": 5, "n": 7}}]"#,
+        r#"{{"m": 5, "n": 7}}"#,
+        r#"[{{"m": 5, "n": 7}}, {{"m": 5, "n": 7}}, {{"n": 1, "m": 2}}]"#,
+        r#"[{{"m": 5, "n": 7}}, {{"m": 5, "n": 7}}]"#,
+        r#"[{{"m": 5, "n": 7}}, {{"m": 5, "n": 7}}]"#,
+        r#"[{{"n": 1, "m": 2}}, {{"m": 3, "n": 4}}]"#,
+        r#"{{"m": 3, "n": 4}}"#,
+        r#"[{{"m": 8, "n": 9}}]"#,
+    ]
+    .map(|line| line.replace("{{", "{").replace("}}", "}"));
+    assert_eq!(run(&src), want);
+    assert_eq!(run_rc_exact(&src), want);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, want);
+    }
 }
