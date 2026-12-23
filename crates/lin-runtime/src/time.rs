@@ -444,7 +444,7 @@ pub unsafe extern "C-unwind" fn lin_time_from_iso(s: *const u8) -> *mut u8 {
 
 /// parse: (s: String, pattern: String) => Int64 | Error. Unix milliseconds (UTC).
 #[no_mangle]
-pub unsafe extern "C" fn lin_time_parse(s: *const u8, pattern: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_time_parse(s: *const u8, pattern: *const u8) -> *mut u8 {
     let input = match borrow_lin_str(s) {
         Some(v) => v,
         None => return make_error_tagged("parse: invalid string"),
