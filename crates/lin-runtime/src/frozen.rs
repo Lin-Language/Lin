@@ -203,6 +203,9 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
         let mut exclusive = true;
         // Determine struct_size from the first non-null element for the uniformity check.
         let mut first_struct_size: usize = 0;
+        // A packed array states one field order for all its elements, so records that print their
+        // fields in different orders stay pointer-backed.
+        let mut order: *const u8 = std::ptr::null();
         for i in 0..len {
             let sptr = *slots.add(i);
             if sptr.is_null() { continue; }
@@ -226,8 +229,18 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
                 exclusive = false;
                 break;
             }
+            let named = *((sptr.add(16)) as *const *const u8);
+            if order.is_null() {
+                order = named;
+            } else if !crate::sealed::named_desc_same_order(order, named) {
+                exclusive = false;
+                break;
+            }
         }
         if exclusive && !KEEP_LAYOUT.with(|k| k.get()) {
+            if !order.is_null() && !crate::sealed::named_desc_same_order(order, (*arr).elem_named_desc) {
+                (*arr).elem_named_desc = order;
+            }
             repack_ptr_array_to_inline(arr);
         } else {
             // Freeze each element shell in place (immortalize + recurse heap fields); keep 0xFD layout.

@@ -1785,6 +1785,25 @@ pub(crate) fn lower_match_bindings(
     lower_typed_pattern_bindings(typed_pattern, scrut, builder, ctx);
 }
 
+/// True if some variant of the sum `scrut_ty` the object pattern can select stores `key` as a type other than
+/// `bound`, so that the binding cannot be the variant's slot read in place.
+fn assembled_from_variants(scrut_ty: &Type, key: &str, bound: &Type, pat_fields: &[TypedPatternField]) -> bool {
+    let Type::Union(variants) = scrut_ty else { return false };
+    let resolve = |t: &Type| match t {
+        Type::Named(n) => Type::unique_sum_alias_body(n).unwrap_or_else(|| t.clone()),
+        _ => t.clone(),
+    };
+    let bound = Type::sum_canon(bound);
+    variants.iter().any(|v| {
+        let Type::Object { fields, .. } = v else { return false };
+        let selected = pat_fields.iter().all(|pf| match (pf.value_pattern.as_deref(), fields.get(&pf.key)) {
+            (Some(TypedExpr::StringLit(lit, ..)), Some(Type::StrLit(s))) => s == lit,
+            _ => true,
+        });
+        selected && fields.get(key).is_some_and(|t| Type::sum_canon(&resolve(t)) != bound)
+    })
+}
+
 pub(crate) fn lower_typed_pattern_bindings(
     pattern: &TypedPattern,
     scrut: Temp,
@@ -1871,6 +1890,9 @@ pub(crate) fn lower_typed_pattern_bindings(
                         // A sum-typed child of a boxed scrutinee (a match with a `...rest` arm keeps the box): the box is projected to the
                         // sum's packed node, not read as one (#709).
                         || (is_boxed_receiver(&scrut_ty) && (crate::repr::sum_type_eligible(&field.ty) || is_nullable_sum(&field.ty)))
+                        // A sum type assembled from several variants' fields: those hold records, not its node.
+                        || ((crate::repr::sum_type_eligible(&field.ty) || is_nullable_sum(&field.ty))
+                            && assembled_from_variants(&scrut_ty, &field.key, &field.ty, fields))
                 }) {
                     let json_ty = Type::TypeVar(u32::MAX);
                     let key = builder.const_temp(Const::Str(field.key.clone()));

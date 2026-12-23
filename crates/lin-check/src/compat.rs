@@ -1669,8 +1669,6 @@ pub fn keep_established_binding(existing: &Type, fresh: &Type, env: Option<&Type
     arg_compatible_env(fresh, existing, env, lenient_json) || omits_required_field(fresh, existing)
 }
 
-/// True when `ty` is, or structurally contains, a function type (through records, arrays, maps,
-/// unions and named aliases). Such a value must not widen to `AnyVal`.
 thread_local! {
     /// Type parameters whose values a generic body converts to `AnyVal`, of this module and its imports.
     /// A function may not be passed for one.
@@ -1725,6 +1723,8 @@ pub fn restore_widened_params(ids: &[u32]) {
     ANY_WIDENED.with(|w| w.borrow_mut().extend(ids.iter().copied()));
 }
 
+/// True when `ty` is, or structurally contains, a function type (through records, arrays, maps,
+/// unions and named aliases). Such a value must not widen to `AnyVal`.
 pub(crate) fn contains_function(ty: &Type, env: Option<&TypeEnv>, depth: usize) -> bool {
     if depth > 16 {
         return false;

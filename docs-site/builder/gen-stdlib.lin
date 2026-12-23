@@ -43,7 +43,7 @@ val bannerTitle = (text: String): String =>
 // Is this (trimmed) line the start of an exported declaration?
 val isExport = (line: String): Boolean =>
   val t = trimStart(line)
-  return startsWith(t, "export val ") || startsWith(t, "export type ")
+  return startsWith(t, "export val ") && !startsWith(t, "export val _") || startsWith(t, "export type ")
 
 // Extract the exported NAME from an `export val NAME ...` / `export type NAME ...` line.
 val exportName = (line: String): String =>
