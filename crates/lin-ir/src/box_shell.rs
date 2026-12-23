@@ -41,7 +41,7 @@ pub(crate) fn allocates_fresh_result(i: &Intrinsic) -> bool {
     use Intrinsic::*;
     matches!(
         i,
-        BoxNull | BoxBool | BoxInt32 | BoxInt64 | BoxFloat64 | BoxStr | BoxObject | BoxArray | BoxFunction | ToJson | Keys | ValueKey | ArrayAlloc
+        BoxNull | BoxBool | BoxInt32 | BoxInt64 | BoxFloat64 | BoxStr | BoxObject | BoxArray | BoxFunction | ToJson | Keys | ValueKey | ArrayAlloc | BoxSum
             | ArrayAllocate | ArrayAllocateFilled | FlatArrayAlloc(_) | ObjectAlloc | Alloc | ToString | TaggedToString | IntToString | FloatToString
             | BoolToString | NullToString | StringConcat | StringBuildN | Concat | ArrayConcat | ListCopy | ListReversed
             | ListJoined { .. }

@@ -12051,3 +12051,140 @@ print(t)
         assert_eq!(out, want);
     }
 }
+
+// #1197: a map holds the union value itself, so a write to the value read from it reaches the map.
+#[test]
+fn test_a_write_to_a_union_value_read_from_a_map_is_kept() {
+    let src = r##"import { print } from "std/io"
+import { keys } from "std/object"
+import { async, await } from "std/async"
+type C = { "kind": "c", "r": Int32, "name": String }
+type Q = { "kind": "q", "w": Int32 }
+type S = C | Q
+type M = { String: S }
+type N = { Int32: S }
+type Mn = { String: S | Null }
+type Deep = { String: M }
+val setS = (s: S): Null =>
+  match s
+    is C => s["r"] = 9
+    is Q => s["w"] = 9
+val mk = (): S => { "kind": "c", "r": 1, "name": "x" }
+val get = (m: M, k: String): Null =>
+  val s = m[k]
+  if s != null then setS(s)
+val f = (m: M): Null =>
+  get(m, "a")
+  get(m, "b")
+  m["c"] = mk()
+  get(m, "c")
+  m["d"] = { "kind": "q", "w": 1 }
+  get(m, "d")
+  val key = "e"
+  val l: M = { [key]: { "kind": "c", "r": 1, "name": "computed" } }
+  get(l, key)
+  print(m)
+  print(l)
+  print(m.keys())
+f({ "a": { "kind": "c", "r": 1, "name": "literal" }, "b": mk() })
+val n: N = { 1: mk() }
+val g = (m: N): Null =>
+  val s = m[1]
+  if s != null then setS(s)
+  m[2] = mk()
+  val u = m[2]
+  if u != null then setS(u)
+  print(m)
+g(n)
+val h = (m: Mn): Null =>
+  val s = m["a"]
+  if s != null then setS(s)
+  m["b"] = mk()
+  val y = m["b"]
+  if y != null then setS(y)
+  print(m)
+h({ "a": mk(), "z": null })
+val deep = (d: Deep): Null =>
+  val m = d["o"]
+  if m != null then get(m, "a")
+  print(d)
+deep({ "o": { "a": mk() } })
+val decoded = M.fromJson({ "a": { "kind": "c", "r": 1, "name": "json" } })
+if decoded is M then
+  get(decoded, "a")
+  print(decoded)
+print(await(async(() =>
+  val t: M = { "a": mk() }
+  get(t, "a")
+  return t
+)))
+"##;
+    let c = |r: u32, name: &str| format!(r#"{{"kind": "c", "r": {r}, "name": "{name}"}}"#);
+    let want = [
+        format!(r#"{{"a": {}, "b": {}, "c": {}, "d": {{"kind": "q", "w": 9}}}}"#, c(9, "literal"), c(9, "x"), c(9, "x")),
+        format!(r#"{{"e": {}}}"#, c(9, "computed")),
+        r#"["a", "b", "c", "d"]"#.to_string(),
+        format!(r#"{{"1": {}, "2": {}}}"#, c(9, "x"), c(9, "x")),
+        format!(r#"{{"a": {}, "z": null, "b": {}}}"#, c(9, "x"), c(9, "x")),
+        format!(r#"{{"o": {{"a": {}}}}}"#, c(9, "x")),
+        format!(r#"{{"a": {}}}"#, c(9, "json")),
+        format!(r#"{{"a": {}}}"#, c(9, "x")),
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_a_tuple_holds_a_union_value_itself() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { values, entries } from "std/object"
+import { for } from "std/iter"
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type S = C | Q
+val set = (s: S | Null, n: Int32): Null =>
+  if s is Q then s["w"] = n
+val s: S = { "kind": "q", "w": 1 }
+val t: [String, S] = ["a", s]
+set(t[1], 2)
+print(s)
+var u: [String, S] = ["a", { "kind": "q", "w": 1 }]
+u[1] = s
+set(u[1], 3)
+print(t)
+type M = { String: S }
+val m: M = { "k": { "kind": "q", "w": 1 } }
+val es = m.entries()
+val e = es[0]
+set(e[1], 4)
+print(es)
+print(m)
+m.entries(([k, v]) => set(v, 5))
+print(m)
+m.values().for(v => set(v, 6))
+print(m)
+m.entries().for(x => set(x[1], 7))
+print(m)
+"##;
+    let want = [
+        r#"{"kind": "q", "w": 2}"#,
+        r#"["a", {"kind": "q", "w": 3}]"#,
+        r#"[["k", {"kind": "q", "w": 4}]]"#,
+        r#"{"k": {"kind": "q", "w": 4}}"#,
+        r#"{"k": {"kind": "q", "w": 5}}"#,
+        r#"{"k": {"kind": "q", "w": 6}}"#,
+        r#"{"k": {"kind": "q", "w": 7}}"#,
+    ];
+    // The exact verifier does not model `values()` pushing a sum node, which the list takes over.
+    if let Some(out) = run_asan_case_full(src, None, false, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case_full(src, None, true, true, false) {
+        assert_eq!(out, want);
+    }
+}
