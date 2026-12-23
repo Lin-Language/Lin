@@ -30,7 +30,27 @@ impl TestCounter {
 
 /// A scratch path under `target/` for a file with a fixed name, private to this test process.
 fn scratch(name: &str) -> PathBuf {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(remove_dead_processes_scratch);
     workspace_root().join(format!("target/lin_p{}_{name}", std::process::id()))
+}
+
+/// Some tests leave their fixed-name files behind, which a later run used to overwrite. With the
+/// process id in the name they would pile up, so remove those of processes that have exited.
+fn remove_dead_processes_scratch() {
+    if !Path::new("/proc/self").exists() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(workspace_root().join("target")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let pid = name.to_str().and_then(|n| n.strip_prefix("lin_p")?.split_once('_')?.0.parse::<u32>().ok());
+        if pid.is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn workspace_root() -> PathBuf {
