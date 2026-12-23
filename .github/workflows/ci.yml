@@ -164,7 +164,18 @@ jobs:
           TEST_SHARD_DIR: ${{ runner.temp }}/shard
         run: scripts/test-shard.sh ${{ matrix.shard }} ${{ strategy.job-total }} integration
 
+      # The artifact service can drop the connection after every test has passed.
       - uses: actions/upload-artifact@v4
+        id: upload
+        continue-on-error: true
+        with:
+          name: test-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard
+          if-no-files-found: error
+          overwrite: true
+
+      - uses: actions/upload-artifact@v4
+        if: steps.upload.outcome == 'failure'
         with:
           name: test-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/shard
@@ -485,7 +496,18 @@ jobs:
             --skip test_string_interpolation_parts_alloca_only_in_entry_block \
             --skip test_record_allocation_dead_after_inlining_is_deleted
 
+      # The artifact service can drop the connection after every test has passed.
       - uses: actions/upload-artifact@v4
+        id: upload
+        continue-on-error: true
+        with:
+          name: asan-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard
+          if-no-files-found: error
+          overwrite: true
+
+      - uses: actions/upload-artifact@v4
+        if: steps.upload.outcome == 'failure'
         with:
           name: asan-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/shard

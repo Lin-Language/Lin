@@ -1561,3 +1561,85 @@ print(toString(made.reduce(0, (acc, d) => acc + d)))
         assert_eq!(asan, out);
     }
 }
+
+const TYPED_TO_STRING: &str = r#"
+import { print } from "std/io"
+import { toString, join } from "std/string"
+import { range, map } from "std/iter"
+
+val each = (n: Int32, f: (Int32) => String): String => f(n)
+
+val ints = (a: Int8, b: UInt8, c: Int32, d: UInt32, e: Int64, f: UInt64): String =>
+  "${toString(a)} ${b.toString()} ${toString(c)} ${toString(d)} ${toString(e)} ${toString(f)}"
+
+val others = (x: Float32, y: Float64, t: Boolean, s: String): String =>
+  "${toString(x)} ${toString(y)} ${toString(t)} ${toString(s)}"
+
+val lists = (ns: Int32[], xs: Float64[], ws: String[]): String =>
+  "${ns.map(toString).join(",")} ${xs.map(toString).join(",")} ${ws.map(toString).join(",")}"
+
+val rest = (n: Int32): String => "${range(0, n).map(toString).join("")} ${each(n, toString)}"
+
+print(ints(-128, 255, -2147483647, 4294967295, -9223372036854775807, 18446744073709551615))
+print(others(0.1, 2.0, false, "s"))
+print(lists([1, -2], [1.5, 3.0], ["a", "b"]))
+print(rest(4))
+"#;
+
+#[test]
+fn test_to_string_of_a_known_type_gives_the_same_text() {
+    let want = [
+        "-128 255 -2147483647 4294967295 -9223372036854775807 18446744073709551615",
+        "0.1 2.0 false s",
+        "1,-2 1.5,3.0 a,b",
+        "0123 4",
+    ];
+    assert_eq!(run(TYPED_TO_STRING), want);
+    if let Some(out) = run_asan_case(TYPED_TO_STRING, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_to_string_of_a_known_type_boxes_nothing() {
+    let ir = build_ir(TYPED_TO_STRING);
+    for name in ["ints", "others", "lists", "rest"] {
+        let body = ir_function(&ir, name);
+        assert!(!body.contains("std_string_toString") && !body.contains("lin_box_"), "{name}:\n{body}");
+    }
+}
+
+/// A widened number reads as the type it was widened to, also where the widening is the argument.
+#[test]
+fn test_to_string_keeps_a_numeric_widening() {
+    let src = r#"
+import { print } from "std/io"
+import { toString, join } from "std/string"
+import { map } from "std/iter"
+
+val each = (x: Float64, f: (Float64) => String): String => f(x)
+
+val go = (n: Int32, f: Float32, c: Boolean): Null =>
+  val a: Float64 = n
+  val b: Float64 = f
+  print("${toString(a)} ${toString(b)} ${each(n, toString)} ${each(f, toString)}")
+  print(toString(if c then n else 2.5))
+  print(toString(if c then f else 2.5))
+  val ns: Float64[] = [n, 2]
+  val fs: Float64[] = [f]
+  print("${ns.map(toString).join(",")} ${fs.map(toString).join(",")}")
+  print([1.5, n, f].map(toString).join(","))
+
+go(1, 0.1, true)
+"#;
+    assert_eq!(
+        run(src),
+        [
+            "1.0 0.10000000149011612 1.0 0.10000000149011612",
+            "1.0",
+            "0.10000000149011612",
+            "1.0,2.0 0.10000000149011612",
+            "1.5,1.0,0.10000000149011612",
+        ]
+    );
+}
