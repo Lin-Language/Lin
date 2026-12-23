@@ -15,6 +15,7 @@ mod fold_diag;
 mod function;
 mod helpers;
 mod join_narrow;
+mod narrow_copy;
 mod is_proof;
 mod json_float;
 mod unannotated;
@@ -258,6 +259,9 @@ pub struct Checker {
     /// `(id, params, resolved body)` of every `type` declaration THIS module made, persisted in
     /// `TypedModule.decls` so a cache hit re-registers them (stage 3).
     own_decls: Vec<(String, Vec<String>, Type)>,
+    /// The narrowed names the arms being checked may read from a copy: a write through one is typed
+    /// against the tested type, never against the union.
+    pub(crate) narrow_copied: Vec<narrow_copy::NarrowCopy>,
     /// `(std/iter export, call span)` for every call of a stream-only-redirected combinator on a
     /// definite-Stream receiver; checked against `replacements` at module end (#89).
     stream_only_calls: Vec<(String, Span)>,
@@ -581,6 +585,7 @@ impl Checker {
             generic_tv_base: 0,
             import_module_tags: std::collections::HashMap::new(),
             own_decls: Vec::new(),
+            narrow_copied: Vec::new(),
             stream_only_calls: Vec::new(),
             bound_arguments: Vec::new(),
             ret_frames: Vec::new(),

@@ -1573,6 +1573,7 @@ pub fn insert_checks(module: &mut TypedModule, imports: &HashMap<String, TypedMo
             let value = match &check.shape {
                 Some(named_defs) => TypedExpr::FromJson {
                     check: true,
+                    tested: false,
                     target: check.to.clone(),
                     value: Box::new(value),
                     result_type: from.clone(),

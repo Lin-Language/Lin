@@ -588,6 +588,7 @@ impl Checker {
         }
         let checked = TypedExpr::FromJson {
             check: true,
+            tested: false,
             target: target.clone(),
             value: Box::new(value),
             result_type: from.clone(),
@@ -787,7 +788,7 @@ impl Checker {
 
     /// Whether `a` and `b` are one type once their aliases are written out. An alias met again is
     /// taken to agree.
-    fn same_spelled_out(&self, a: &Type, b: &Type, seen: &mut Vec<String>) -> bool {
+    pub(crate) fn same_spelled_out(&self, a: &Type, b: &Type, seen: &mut Vec<String>) -> bool {
         if a == b {
             return true;
         }
@@ -5469,6 +5470,7 @@ impl Checker {
     }
 
     pub(crate) fn infer_index_assign(&mut self, object: &Expr, key: &Expr, value: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
+        self.refuse_copy_write(object, span)?;
         let typed_obj = self.infer_expr(object)?;
         let mut typed_key = self.infer_expr(key)?;
         // An integer-LITERAL key into a record whose fields are the closed integer-literal key set
@@ -5546,7 +5548,8 @@ impl Checker {
                 let t = t.without_null().unwrap_or(t);
                 Type::sum_type_eligible(&t).then_some(t)
             };
-            let declared_sum = declared_root_ty.as_ref().and_then(as_sum);
+            let copied = matches!(object, Expr::Ident(name, _) if self.copied_name(name).is_some());
+            let declared_sum = declared_root_ty.as_ref().filter(|_| !copied).and_then(as_sum);
             if as_sum(&obj_ty).is_some() || declared_sum.is_some() {
                 let narrowed_key = match (&obj_ty, &typed_key) {
                     (Type::Object { fields, .. }, TypedExpr::StringLit(k, _, _)) if fields.contains_key(k) => Some(k.clone()),
@@ -6885,7 +6888,7 @@ fn check_dynamic_element(value: TypedExpr, elem: &Type) -> TypedExpr {
     }
     let span = value.span();
     // Lowering drops the shape check where the instantiated type only needs the value's kind.
-    let checked = TypedExpr::FromJson { check: true, target: elem.clone(), value: Box::new(value), result_type: from.clone(), named_defs: Vec::new(), span };
+    let checked = TypedExpr::FromJson { check: true, tested: false, target: elem.clone(), value: Box::new(value), result_type: from.clone(), named_defs: Vec::new(), span };
     TypedExpr::Coerce { span, expr: Box::new(checked), from, to: elem.clone() }
 }
 

@@ -1808,6 +1808,18 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             lower_if(cond, then_br, else_br, result_type, builder, ctx)
         }
 
+        TypedExpr::FromJson { tested: true, target, value, named_defs, .. } => {
+            let value = lower_expr(value, builder, ctx);
+            let viewed = builder.alloc_temp(Type::TypeVar(u32::MAX));
+            builder.emit(Instruction::CallIntrinsic {
+                dst: viewed,
+                intrinsic: Intrinsic::FromJson { target: Box::new(target.clone()), named_defs: named_defs.clone(), view: true, tested: true, from_file: false },
+                args: vec![value],
+                ret_ty: Type::TypeVar(u32::MAX),
+            });
+            viewed
+        }
+
         TypedExpr::FromJson { check: true, target, value, named_defs, .. } => {
             let checked = lower_expr(value, builder, ctx);
             let declared = |n: &str| named_defs.iter().find(|(name, _)| name == n).map(|(_, body)| body.clone());
