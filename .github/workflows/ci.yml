@@ -469,6 +469,14 @@ jobs:
           components: rust-src
           targets: x86_64-unknown-linux-gnu
 
+      - name: Compute the cache key
+        id: key
+        run: |
+          toolchain="tsan-nodebug-${{ steps.rust.outputs.cachekey }}"
+          suffix=$(scripts/ci-cache-key.sh)
+          echo "prefix=$toolchain-${suffix%-*}-" >> "$GITHUB_OUTPUT"
+          echo "key=$toolchain-$suffix" >> "$GITHUB_OUTPUT"
+
       - name: Restore cargo cache
         id: cache
         uses: actions/cache/restore@v4
@@ -477,9 +485,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: tsan-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ steps.key.outputs.key }}
           restore-keys: |
-            tsan-nodebug-
+            ${{ steps.key.outputs.prefix }}
 
       - name: Drop restored workspace artifacts
         # Only third-party dependency artifacts may come from the cache. A restored workspace-crate
@@ -527,7 +535,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: tsan-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ steps.key.outputs.key }}
 
   vscode-extension:
     name: VS Code extension (JS tests)
