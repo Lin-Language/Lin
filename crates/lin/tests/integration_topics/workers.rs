@@ -4973,3 +4973,25 @@ print("done")
 "#, "async_waiting", 30);
     assert_eq!(out, "2\nnull\n4\n[1, 2]\ndone\n");
 }
+
+// A thread parked between tasks takes no signal, so one sent while the program is handling the last
+// stays pending for the next `waitSignal`.
+#[cfg(unix)]
+#[test]
+fn test_a_second_signal_waits_while_the_first_is_handled_after_async() {
+    let out = run(r#"
+import { print } from "std/io"
+import { async, await } from "std/async"
+import { sleep } from "std/time"
+import { waitSignal } from "std/signal"
+import { exec } from "std/process"
+
+print("task ${async(() => 1).await()}")
+// The signals are sent by a process left behind by the shell, whose parent is this program.
+exec("sh", ["-c", "(sleep 0.3; kill -15 $PPID; sleep 0.2; kill -15 $PPID) >/dev/null 2>&1 &"])
+print("got ${waitSignal(15)}")
+sleep(600)
+print("got ${waitSignal(15)}")
+"#);
+    assert_eq!(out, vec!["task 1", "got 15", "got 15"]);
+}

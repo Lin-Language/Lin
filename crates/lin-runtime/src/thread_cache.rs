@@ -17,7 +17,7 @@ pub(crate) fn run(promise: Arc<SharedPromise>, task: Task) -> Option<std::thread
 
 #[cfg(not(feature = "leak-count"))]
 pub(crate) fn run(promise: Arc<SharedPromise>, task: Task) -> Option<std::thread::JoinHandle<()>> {
-    cache::run((promise, task));
+    cache::run(promise, task);
     None
 }
 
@@ -26,7 +26,12 @@ mod cache {
     use super::*;
     use std::sync::{Condvar, Mutex};
 
-    type Job = (Arc<SharedPromise>, Task);
+    struct Job {
+        promise: Arc<SharedPromise>,
+        task: Task,
+        /// The caller's signal mask, which the thread takes on as a new thread would inherit it.
+        signals: SignalMask,
+    }
 
     #[derive(Default)]
     struct Slot {
@@ -38,7 +43,8 @@ mod cache {
     /// Threads kept parked; a thread finishing beyond this exits.
     const MAX_IDLE: usize = 64;
 
-    pub(super) fn run(job: Job) {
+    pub(super) fn run(promise: Arc<SharedPromise>, task: Task) {
+        let job = Job { promise, task, signals: SignalMask::current() };
         let parked = IDLE.lock().unwrap().pop();
         match parked {
             Some(slot) => {
@@ -53,11 +59,17 @@ mod cache {
 
     fn worker(mut job: Job) {
         let slot = Arc::new(Slot::default());
-        let fresh = ThreadState::capture();
         loop {
-            let (promise, task) = job;
+            let Job { promise, task, signals } = job;
+            signals.set();
             let outcome = task();
-            fresh.restore();
+            // Until its next job the thread takes no signal: one meant for a `waitSignal` stays pending.
+            SignalMask::all().set();
+            // A fault can leave the lists a compound `is` pattern was still collecting.
+            #[cfg(unix)]
+            unsafe {
+                crate::decode::settle_deferred(false);
+            }
             // Park before publishing, so that whoever awaits this task finds the thread free.
             let parked = {
                 let mut idle = IDLE.lock().unwrap();
@@ -77,33 +89,50 @@ mod cache {
         }
     }
 
-    /// The per-thread state a task may leave changed, as a new thread has it.
-    struct ThreadState {
+    #[derive(Clone, Copy)]
+    struct SignalMask {
         #[cfg(unix)]
-        signals: libc::sigset_t,
+        set: libc::sigset_t,
     }
 
-    impl ThreadState {
-        fn capture() -> Self {
-            #[cfg(unix)]
+    impl SignalMask {
+        #[cfg(unix)]
+        fn current() -> Self {
             unsafe {
-                let mut signals = std::mem::zeroed();
-                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut signals);
-                ThreadState { signals }
+                let mut set = std::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut set);
+                SignalMask { set }
             }
-            #[cfg(not(unix))]
-            ThreadState {}
         }
 
-        /// `waitSignal` blocks its signal on the calling thread, and a fault can leave the lists a
-        /// compound `is` pattern was still collecting.
-        fn restore(&self) {
-            #[cfg(unix)]
+        #[cfg(unix)]
+        fn all() -> Self {
             unsafe {
-                libc::pthread_sigmask(libc::SIG_SETMASK, &self.signals, std::ptr::null_mut());
-                crate::decode::settle_deferred(false);
+                let mut set = std::mem::zeroed();
+                libc::sigfillset(&mut set);
+                SignalMask { set }
             }
         }
+
+        #[cfg(unix)]
+        fn set(&self) {
+            unsafe {
+                libc::pthread_sigmask(libc::SIG_SETMASK, &self.set, std::ptr::null_mut());
+            }
+        }
+
+        #[cfg(not(unix))]
+        fn current() -> Self {
+            SignalMask {}
+        }
+
+        #[cfg(not(unix))]
+        fn all() -> Self {
+            SignalMask {}
+        }
+
+        #[cfg(not(unix))]
+        fn set(&self) {}
     }
 }
 
@@ -135,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reused_thread_has_the_signal_mask_of_a_new_one() {
+    fn a_reused_thread_has_the_signal_mask_of_its_caller() {
         for _ in 0..50 {
             on_cached_thread(|| unsafe {
                 assert!(!blocked(libc::SIGUSR2), "the previous task's mask survived");
