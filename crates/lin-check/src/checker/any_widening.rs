@@ -11,6 +11,7 @@ use crate::compat::{contains_function, is_widened, mark_widened, note_widened, r
 use crate::types::Type;
 
 /// An argument a generic parameter was bound to, at a call.
+#[derive(Clone)]
 pub(crate) struct BoundArgument {
     param: u32,
     ty: Type,
