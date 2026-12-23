@@ -1583,3 +1583,68 @@ f(m)
 "#);
     assert_eq!(out, [r#"{"r": {"f": "t"}}"#]);
 }
+
+#[test]
+fn test_a_field_of_an_anyval_proven_by_is_has_its_declared_type() {
+    let out = run(
+        r##"
+import { print } from "std/io"
+type F = { "a": Int32 }
+type N = { "f": F | Null, "g": F | Int32, "l": Int32[] | Int32, "in": { "f": F | Null }, "r": F, "xs": Int32[], "m": { String: F } }
+val show = (r: F | Null): Null => print("${r}")
+val ret = (u: AnyVal): F | Int32 =>
+  if u is N then return u["g"]
+  return 0
+val f = (u: AnyVal): Null =>
+  if u is N then
+    val r: F | Null = u["f"]
+    val g: F | Int32 = u["g"]
+    val l: Int32[] | Int32 = u["l"]
+    val n: F | Null = u["in"]["f"]
+    val x: F = u["r"]
+    val xs: Int32[] = u["xs"]
+    val m: F | Null = u["m"]["k"]
+    print("${r} ${g} ${l} ${n} ${x} ${xs} ${m}")
+    show(u["f"])
+    u["f"].show()
+    show(u["in"]["f"])
+  return null
+val h = (u: AnyVal): Null =>
+  match u
+    is N =>
+      val r: F | Null = u["f"]
+      show(r)
+      show(u["f"])
+    else => print("no")
+  if u is N && u["l"] != null then
+    val l: Int32[] | Int32 = u["l"]
+    print("${l}")
+  return null
+val d: AnyVal = { "f": { "a": 1 }, "g": 2, "l": [3], "in": { "f": null }, "r": { "a": 4 }, "xs": [5], "m": { "k": { "a": 6 } } }
+f(d)
+h(d)
+print("${ret(d)}")
+"##,
+    );
+    assert_eq!(out.join("\n"), r##"{"a": 1} 2 [3] null {"a": 4} [5] {"a": 6}
+{"a": 1}
+{"a": 1}
+null
+{"a": 1}
+{"a": 1}
+[3]
+2"##);
+}
+
+#[test]
+fn test_a_field_of_an_anyval_is_not_typed_where_nothing_proves_it() {
+    let prelude = "type F = { \"a\": Int32 }\ntype N = { \"f\": F | Null }\n";
+    for body in [
+        "  if u is N || c then\n    val r: F | Null = u[\"f\"]\n",
+        "  if u is N then\n    val r: F = u[\"f\"]\n",
+        "  val r: F | Null = u[\"f\"]\n",
+    ] {
+        let (ok, out) = check_source(&format!("{prelude}val f = (u: AnyVal, c: Boolean): Null =>\n{body}  return null\n"));
+        assert!(!ok && out.contains("is not converted to"), "{body}: {out}");
+    }
+}

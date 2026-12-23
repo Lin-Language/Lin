@@ -971,11 +971,14 @@ impl Checker {
         let proven: Vec<(String, Type, usize, bool, Type)> = args
             .iter()
             .filter_map(|arg| {
-                let Expr::Ident(name, _) = arg else { return None };
+                let name = match arg {
+                    Expr::Ident(name, _) => name.as_str(),
+                    _ => super::expr::field_path(arg)?.0,
+                };
                 let info = self.env.lookup(name)?;
                 let proof = info.proven.last().filter(|_| info.ty.is_any_val())?;
                 let declared = info.declared_ty.clone().unwrap_or_else(|| info.ty.clone());
-                Some((name.clone(), proof.clone(), info.slot, info.mutable, declared))
+                Some((name.to_string(), proof.clone(), info.slot, info.mutable, declared))
             })
             .collect();
         if proven.is_empty() {
