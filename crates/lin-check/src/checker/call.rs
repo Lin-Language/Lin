@@ -333,7 +333,7 @@ impl Checker {
         // can build the (possibly recursive) schema descriptor without a type environment.
         let mut named_defs: Vec<(String, Type)> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        self.collect_named_defs(&target, &mut seen, &mut named_defs);
+        collect_named_defs(&self.env, &target, &mut seen, &mut named_defs);
 
         let result_type = Type::flatten_union(vec![target.clone(), error_type()]);
         Some(Ok(TypedExpr::FromJson {
@@ -344,54 +344,6 @@ impl Checker {
             named_defs,
             span,
         }))
-    }
-
-    /// Walk `ty` collecting, for each `Type::Named(n)` reachable, the resolved body of `n` (from
-    /// the type environment) into `out` (deduplicated). Recurses into each collected body so
-    /// mutually-recursive named types are all captured. Recursion is bounded by `seen`.
-    pub(crate) fn collect_named_defs(
-        &self,
-        ty: &Type,
-        seen: &mut std::collections::HashSet<String>,
-        out: &mut Vec<(String, Type)>,
-    ) {
-        match ty {
-            Type::Named(n) => {
-                if seen.insert(n.clone()) {
-                    if let Some(decl) = self.env.lookup_type(n) {
-                        if decl.params.is_empty() {
-                            let body = decl.body.clone();
-                            out.push((n.clone(), body.clone()));
-                            self.collect_named_defs(&body, seen, out);
-                        }
-                    }
-                }
-            }
-            Type::Array(inner) | Type::Iterator(inner) | Type::Stream(inner) | Type::Shared(inner) => self.collect_named_defs(inner, seen, out),
-            Type::Map { value, .. } => self.collect_named_defs(value, seen, out),
-            Type::FixedArray(elems) => {
-                for e in elems {
-                    self.collect_named_defs(e, seen, out);
-                }
-            }
-            Type::Union(vs) => {
-                for v in vs {
-                    self.collect_named_defs(v, seen, out);
-                }
-            }
-            Type::Object { fields, .. } => {
-                for v in fields.values() {
-                    self.collect_named_defs(v, seen, out);
-                }
-            }
-            Type::Function { params, ret, .. } => {
-                for p in params {
-                    self.collect_named_defs(p, seen, out);
-                }
-                self.collect_named_defs(ret, seen, out);
-            }
-            _ => {}
-        }
     }
 
     /// Receiver-dependent return typing for the std/iter combinators (unification Stage 2).
@@ -662,6 +614,37 @@ impl Checker {
                 }
             }
         }
+    }
+
+    /// Why the function argument `args[i]`, typed as `typed` under `subs`, does not return what
+    /// its parameter asks for: the error from checking its body against that, where there is one.
+    fn callback_result_error(
+        &mut self,
+        i: usize,
+        args: &[Expr],
+        params: &[Type],
+        subs: &std::collections::HashMap<u32, Type>,
+        typed: &TypedExpr,
+    ) -> Diagnostic {
+        let snap = self.checker_state_snapshot();
+        self.check_callback_body = true;
+        let checked = self.type_callback_arg(i, args, params, subs);
+        self.check_callback_body = false;
+        self.restore_checker_state(snap);
+        if let Err(error) = checked {
+            return error;
+        }
+        let span = match &args[i] {
+            Expr::Function { body, .. } => body.span(),
+            other => other.span(),
+        };
+        let message = match (typed.ty(), apply_type_subs(&params[i], subs)) {
+            (Type::Function { ret: found, .. }, Type::Function { ret: wanted, .. }) => {
+                format!("the callback returns {found}, but it must return {wanted}")
+            }
+            (found, wanted) => format!("the argument has type {found}, expected {wanted}"),
+        };
+        Diagnostic::error(span, message)
     }
 
     /// Type the function argument `args[i]` against its parameter under `subs`.
@@ -1590,9 +1573,34 @@ impl Checker {
 
                 // Second pass: infer function arguments with concrete expected types.
                 // Re-apply substitutions before each arg so earlier lambda results inform later ones.
+                // Type parameters only literals have fixed, so far at the literals' default type.
+                let literal_bound = if partial {
+                    Vec::new()
+                } else {
+                    literal_bound_params(args, params, &seeds, &partially_typed)
+                };
+                let mut widened: Vec<(Type, usize)> = Vec::new();
+                // What to report, should the call fail, for a callback neither typing fits.
+                let mut callback_error: Option<Diagnostic> = None;
                 let mut typed_args = Vec::new();
                 for (i, arg) in args.iter().enumerate() {
-                    let typed = match partially_typed[i].take() {
+                    // A callback whose result is such a parameter may return a wider type than
+                    // the default, which the literal then takes.
+                    let widens: Vec<&LiteralBound> = match &params[i] {
+                        Type::Function { ret, .. } if partially_typed[i].is_none() => {
+                            literal_bound.iter().filter(|l| **ret == Type::TypeVar(l.id)).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    if let Some(l) = widens.first() {
+                        if let Some(ty) = self.widened_literal_callbacks.get(&(arg.span().start, arg.span().end)).cloned() {
+                            if self.holds_literal(&ty, &args[l.at]) {
+                                subs.insert(l.id, ty);
+                            }
+                        }
+                    }
+                    let before = (!widens.is_empty()).then(|| (subs.clone(), self.checker_state_snapshot()));
+                    let mut typed = match partially_typed[i].take() {
                         Some(t) => t,
                         None if (narrower.is_empty() && literals.is_empty()) || self.seed_hint_only => {
                             self.type_callback_arg(i, args, params, &subs)?
@@ -1636,13 +1644,22 @@ impl Checker {
                                             literals.clear();
                                             typed
                                         }
-                                        // Neither typing works: report the first one.
-                                        _ => {
+                                        // Neither typing works: report the one that got further,
+                                        // which is the later error, or a whole typing over none.
+                                        second => {
                                             self.restore_checker_state(snap);
-                                            match first {
-                                                Ok(_) => self.type_callback_arg(i, args, params, &subs)?,
-                                                Err(error) => return Err(error),
+                                            let error = match (second, &first) {
+                                                (Err(e), Err(first)) if first.span.start > e.span.start => first.clone(),
+                                                (Err(e), _) => e,
+                                                (Ok(typed), _) => self.callback_result_error(i, args, params, &fixed, &typed),
+                                            };
+                                            if first.is_err() {
+                                                return Err(error);
                                             }
+                                            // The first typing may yet fit, once its result has
+                                            // rebound the type parameter.
+                                            callback_error = Some(error);
+                                            self.type_callback_arg(i, args, params, &subs)?
                                         }
                                     }
                                 }
@@ -1668,7 +1685,42 @@ impl Checker {
                             self.collect_and_save_subs_no_clobber(&params[i], &typed.ty(), &mut subs);
                         }
                     }
+                    if let (Some(l), Some((old_subs, snap))) = (widens.first(), before) {
+                        let result = subs[&l.id].clone();
+                        if result != l.default
+                            && !self.arg_compatible(&typed.ty(), &apply_type_subs(&params[i], &subs))
+                            && !result.contains_type_var()
+                            && self.holds_literal(&result, &args[l.at])
+                        {
+                            self.restore_checker_state(snap.clone());
+                            let mut wide = old_subs.clone();
+                            wide.insert(l.id, result.clone());
+                            let retyped = self.type_callback_arg(i, args, params, &wide).ok().filter(|t| {
+                                self.arg_compatible(&t.ty(), &apply_type_subs(&params[i], &wide))
+                            });
+                            match retyped {
+                                Some(t) => {
+                                    typed = t;
+                                    subs = wide;
+                                    self.widened_literal_callbacks.insert((arg.span().start, arg.span().end), result);
+                                }
+                                // Keep the first typing, so its error is the one reported.
+                                None => {
+                                    self.restore_checker_state(snap);
+                                    typed = self.type_callback_arg(i, args, params, &old_subs)?;
+                                }
+                            }
+                        }
+                        if subs[&l.id] != l.default {
+                            widened.extend(literal_bound.iter().filter(|m| m.id == l.id).map(|m| (subs[&l.id].clone(), m.at)));
+                        }
+                    }
                     typed_args.push(typed);
+                }
+                for (ty, at) in widened {
+                    if self.holds_literal(&ty, &args[at]) {
+                        typed_args[at] = self.check_expr(&args[at], &ty)?;
+                    }
                 }
                 self.in_tail_position = prev_tail;
 
@@ -2124,6 +2176,9 @@ impl Checker {
                         continue;
                     }
                     if !self.fresh_arg_compatible(&args[i], &arg_ty, param_ty) {
+                        if let Some(error) = callback_error.take() {
+                            return Err(error);
+                        }
                         let arg_ty = crate::compat::declared_object_type(&arg_ty);
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to
                         // get a contextual type and collapsed to a degenerate `Object{}` /
@@ -3138,6 +3193,41 @@ fn is_std_stream_consuming_export(export_name: &str) -> bool {
     )
 }
 
+/// A type parameter fixed by the literal argument `at` alone, at the literal's `default` type.
+struct LiteralBound {
+    id: u32,
+    at: usize,
+    default: Type,
+}
+
+/// The type parameters that literals fix and no other argument does (callbacks apart, and those
+/// the expected result seeded).
+fn literal_bound_params(
+    args: &[Expr],
+    params: &[Type],
+    seeds: &std::collections::HashMap<u32, Type>,
+    typed: &[Option<TypedExpr>],
+) -> Vec<LiteralBound> {
+    let mentions = |ty: &Type, id: u32| {
+        let probe: std::collections::HashMap<u32, Type> = [(id, Type::Null)].into_iter().collect();
+        apply_type_subs(ty, &probe) != *ty
+    };
+    let mut bound = Vec::new();
+    for (at, (arg, param)) in args.iter().zip(params).enumerate() {
+        let Type::TypeVar(id) = *param else { continue };
+        if id == u32::MAX || seeds.contains_key(&id) || !is_unfixed_literal(arg) {
+            continue;
+        }
+        let elsewhere = args.iter().zip(params).any(|(a, p)| {
+            !matches!(a, Expr::Function { .. }) && !is_unfixed_literal(a) && mentions(p, id)
+        });
+        if let (false, Some(t)) = (elsewhere, &typed[at]) {
+            bound.push(LiteralBound { id, at, default: t.ty() });
+        }
+    }
+    bound
+}
+
 /// Whether `expr` is a literal whose type its context can choose.
 fn is_unfixed_literal(expr: &Expr) -> bool {
     use lin_parse::ast::{ArrayElement, UnaryOp};
@@ -3145,7 +3235,9 @@ fn is_unfixed_literal(expr: &Expr) -> bool {
         Expr::IntLit(_, None, _) | Expr::FloatLit(_, None, _) | Expr::StringLit(..) | Expr::BoolLit(..) => true,
         Expr::UnaryOp { op: UnaryOp::Neg, operand, .. } => is_unfixed_literal(operand),
         Expr::Array(elements, ..) => elements.iter().all(|e| matches!(e, ArrayElement::Expr(e) if is_unfixed_literal(e))),
-        Expr::Object(fields, ..) => fields.is_empty(),
+        Expr::Object(fields, ..) => fields.iter().all(|f| {
+            matches!(f, lin_parse::ast::ObjectField::Pair(Expr::StringLit(..), value) if is_unfixed_literal(value))
+        }),
         _ => false,
     }
 }
@@ -3245,5 +3337,53 @@ fn flatten_nested_promise(ty: Type) -> Type {
             other => Type::Promise(Box::new(other)),
         },
         other => other,
+    }
+}
+
+/// Walk `ty` collecting, for each `Type::Named(n)` reachable, the resolved body of `n` (from
+/// the type environment) into `out` (deduplicated). Recurses into each collected body so
+/// mutually-recursive named types are all captured. Recursion is bounded by `seen`.
+pub(crate) fn collect_named_defs(
+    env: &crate::env::TypeEnv,
+    ty: &Type,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<(String, Type)>,
+) {
+    match ty {
+        Type::Named(n) => {
+            if seen.insert(n.clone()) {
+                if let Some(decl) = env.lookup_type(n) {
+                    if decl.params.is_empty() {
+                        let body = decl.body.clone();
+                        out.push((n.clone(), body.clone()));
+                        collect_named_defs(env, &body, seen, out);
+                    }
+                }
+            }
+        }
+        Type::Array(inner) | Type::Iterator(inner) | Type::Stream(inner) | Type::Shared(inner) => collect_named_defs(env, inner, seen, out),
+        Type::Map { value, .. } => collect_named_defs(env, value, seen, out),
+        Type::FixedArray(elems) => {
+            for e in elems {
+                collect_named_defs(env, e, seen, out);
+            }
+        }
+        Type::Union(vs) => {
+            for v in vs {
+                collect_named_defs(env, v, seen, out);
+            }
+        }
+        Type::Object { fields, .. } => {
+            for v in fields.values() {
+                collect_named_defs(env, v, seen, out);
+            }
+        }
+        Type::Function { params, ret, .. } => {
+            for p in params {
+                collect_named_defs(env, p, seen, out);
+            }
+            collect_named_defs(env, ret, seen, out);
+        }
+        _ => {}
     }
 }

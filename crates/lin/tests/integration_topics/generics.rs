@@ -4170,3 +4170,85 @@ print(count("s", 1.5, 20000000))
 "#);
     assert_eq!(out, ["1", "s"]);
 }
+
+// #1205: `is T` in a generic function tests, and converts, as `is` of the type written out.
+#[test]
+fn test_is_a_type_parameter_tests_the_type_it_is_instantiated_at() {
+    let out = run(r#"
+import { print } from "std/io"
+type R = { "x": Int32, "k": String }
+type O = { "y": Boolean }
+type Z = R | O
+type N = { "v": Int32, "next": N | Null }
+val test = <T>(v: AnyVal, d: T): String => if v is T then "yes" else "no"
+val arm = <T>(v: AnyVal, d: T): String =>
+  return match v
+    is T => "yes"
+    else => "no"
+val negated = <T>(v: AnyVal, d: T): String => if !(v is T) then "no" else "yes"
+val items = <T>(v: AnyVal, d: T): String => if v is T[] then "yes" else "no"
+val entries = <T>(v: AnyVal, d: T): String => if v is { String: T } then "yes" else "no"
+val say = <T>(v: AnyVal, d: T): String => "${test(v, d)} ${arm(v, d)} ${negated(v, d)}"
+
+val r: R = { "x": 9, "k": "d" }
+val good: AnyVal = { "x": 1, "k": "a" }
+val missing: AnyVal = { "zz": 1 }
+val badField: AnyVal = { "x": "no", "k": "a" }
+val o: O = { "y": true }
+print("${say(good, r)} | ${say(missing, r)} | ${say(badField, r)} | ${say(o, r)} | ${say("s", r)}")
+val z: Z = r
+print("${say(o, z)} | ${say(missing, z)}")
+val nz: R | Null = r
+print("${say(null, nz)} | ${say(missing, nz)}")
+val t: [R, Int32] = [r, 1]
+val badTuple: AnyVal = [{ "zz": 1 }, 1]
+print("${say(t, t)} | ${say(badTuple, t)}")
+val map: { String: R } = { "q": r }
+print("${say(map, map)} | ${say({ "q": missing }, map)}")
+print("${items([good], r)} ${items([missing], r)} ${entries({ "q": good }, r)} ${entries({ "q": missing }, r)}")
+val n: N = { "v": 1, "next": null }
+val badNext: AnyVal = { "v": 1, "next": { "v": "two", "next": null } }
+print("${say({ "v": 1, "next": { "v": 2, "next": null } }, n)} | ${say(badNext, n)}")
+"#);
+    assert_eq!(
+        out,
+        [
+            "yes yes yes | no no no | no no no | no no no | no no no",
+            "yes yes yes | no no no",
+            "yes yes yes | no no no",
+            "yes yes yes | no no no",
+            "yes yes yes | no no no",
+            "yes no yes no",
+            "yes yes yes | no no no",
+        ]
+    );
+}
+
+#[test]
+fn test_a_value_an_is_test_proves_to_be_a_type_parameter_is_converted_to_it() {
+    let out = run(r#"
+import { print } from "std/io"
+type R = { "x": Int32, "k": String }
+type W = { "x": Int32, "k": String | Null }
+val early = <T>(v: AnyVal, d: T): T | Int32 =>
+  if v is T then return v
+  return 0
+val value = <T>(v: AnyVal, d: T): T | Null => if v is T then v else null
+val annotated = <T>(v: AnyVal, d: T): T | Int32 =>
+  if v is T then
+    val got: T = v
+    return got
+  return 0
+val w: W = { "x": 1, "k": "a" }
+val l: W[] = [w]
+val r: R = { "x": 0, "k": "d" }
+val rs: R[] = [r]
+val a: R | Int32 = early(w, r)
+val b: R | Null = value(w, r)
+val c: R | Int32 = annotated(w, r)
+val e: R[] | Int32 = early(l, rs)
+w["k"] = null
+print("${a} ${b} ${c} ${e}")
+"#);
+    assert_eq!(out, [r#"{"x": 1, "k": "a"} {"x": 1, "k": "a"} {"x": 1, "k": "a"} [{"x": 1, "k": "a"}]"#]);
+}
