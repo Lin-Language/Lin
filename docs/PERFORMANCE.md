@@ -905,6 +905,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Unwind pads only in functions reachable from an async boundary | Upper bound 0-8%, size under 1% | Measured as `LIN_UNWIND_PADS=1` against none; a wrong reachability fact would leak silently. |
 | Fusing two walks of one tree | Not built | Needs effect and alias analysis over shared mutable trees; no multi-pass walk in the corpus. |
 | Not building fields a program never reads (`fromJson`) | Not built: ceiling 1.25x | Two unread string fields of six cost 10 ms of 52 ms; it needs a whole-program field-read analysis. |
+| Keeping each map entry's slot index beside its key in the insertion-order list, so walks skip the hash lookup | Not built: walks gain (for over a map, `Int32` keys, 74 to 9 instructions an entry) but inserts pay: 4 to 18% more instructions while growing, 7 to 9% more for an integer-key update, and 4 more bytes an entry | Growth has to rewrite the indexes in insertion order. A compact layout (entries dense, the table holding indices) was reasoned about and not measured: every lookup would gain a dependent load. |
 | Fusing `toJson(xs.map(literal))` | Not built: ceiling 1.3x | The one-buffer form written by hand takes 68 ns a record against 88 ns. |
 | Splitting strings as a fused source | Not built: 1.07x | A loop rewritten with `indexOf` and the parse of a substring range matches `split` and indexing. |
 | Composing adjacent stream stages | Not built: ceiling 1.13x | Two extra stages cost 40 ns of 320 ns a line. |
