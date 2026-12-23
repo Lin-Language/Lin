@@ -213,6 +213,18 @@ val s = suite("std/csv", [
     expect(stringify([])).toBe("")
   ]),
 
+  test("stringify quotes CR and doubles every quote", () => [
+    expect(stringify([["a\rb", "\"", "\"\"x\""]])).toBe("\"a\rb\",\"\"\"\",\"\"\"\"\"x\"\"\"\n")
+  ]),
+
+  test("stringify keeps spaces, empty fields, empty rows and non-ASCII", () => [
+    expect(stringify([[" a ", "", "é€"], [], [""]])).toBe(" a ,,é€\n\n\n")
+  ]),
+
+  test("stringify joins with the whole delimiter and quotes on its first byte", () => [
+    expect(stringify([["a", "b|c", "d"]], { "delimiter": "||" })).toBe("a||\"b|c\"||d\n")
+  ]),
+
   test("stringify TSV delimiter", () => [
     expect(stringify([["a", "b"]], { "delimiter": "\t" })).toBe("a\tb\n")
   ]),
