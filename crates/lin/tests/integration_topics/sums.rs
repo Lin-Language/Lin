@@ -12898,29 +12898,119 @@ val u: U = w
 "#;
 
 #[test]
-fn test_a_write_to_a_narrowed_copy_is_refused_or_faults() {
-    for write in ["u[\"x\"] = 7", "u[\"in\"][\"q\"] = 7"] {
-        let (ok, out) = check_source(&format!("{NARROWED_WRITES}match u\n  is Narrow =>\n    {write}\n  else => print(\"no\")\n"));
-        assert!(!ok && out.contains("this writes to a copy"), "{write}: {out}");
-    }
+fn test_a_nested_write_to_a_narrowed_copy_is_refused_or_faults() {
+    let write = "u[\"in\"][\"q\"] = 7";
+    let (ok, out) = check_source(&format!("{NARROWED_WRITES}match u\n  is Narrow =>\n    {write}\n  else => print(\"no\")\n"));
+    assert!(!ok && out.contains("cannot write to a nested place of a tagged-union value"), "{out}");
     let through_a_name = format!("{NARROWED_WRITES}match u\n  is Narrow =>\n    val i = u[\"in\"]\n    i[\"q\"] = 7\n  else => print(\"no\")\n");
     let out = run_failing_binary(&through_a_name);
     assert!(out.contains("copied"), "{out}");
 }
 
-#[test]
-fn test_a_list_member_narrowed_to_a_narrower_list_is_a_copy() {
-    let out = run_failing_binary(
-        r#"
+const NARROWED_DIRECT_WRITES: &str = r##"
+import { print } from "std/io"
+import { length, push } from "std/array"
+import { for, range } from "std/iter"
+type Wide = { "t": "a", "n": Int32 | String, "s": String, "l": (Int32 | String)[], "r": { "q": Int32 | Float64 }, "z": Int32 | Null, "d": Int32[][] }
+type Narrow = { "t": "a", "n": Int32, "s": String, "l": Int32[], "r": { "q": Float64 }, "z": Int32, "d": Int32[][] }
+type B = { "t": "b" }
+type U = Wide | B
+val u: U = { "t": "a", "n": 1, "s": "x", "l": [1], "r": { "q": 1.5 }, "z": 1, "d": [] }
+val d: Int32[][] = [[3]]
+val bump = (): Null =>
+  if u is Wide then u["n"] = 100
+  return null
+val arm = (): Null =>
+  match u
+    is Narrow when u["n"] > 0 =>
+      u["n"] = 5
+      print("${u["n"] + 1} ${u}")
+      u["s"] = "new"
+      u["l"] = [7, 8]
+      print("${u["l"][1] + 1} ${u["s"]}")
+      u["r"] = { "q": 9.5 }
+      u["d"] = d
+      u["z"] = 4
+      push(d, [5])
+      print("${u["r"]["q"]} ${u["d"]} ${u["z"] + 1}")
+      range(0, 3).for(i => u["n"] = u["n"] + i)
+      bump()
+      print("${u["n"]}")
+      u["n"] = 2
+      bump()
+      u["z"] = u["n"]
+      print("${u["n"]} ${u["z"]}")
+    else => print("no")
+  return null
+arm()
+print(u)
+var v: U = { "t": "a", "n": 1, "s": "x", "l": [1], "r": { "q": 1.5 }, "z": 1, "d": [] }
+match v
+  is Narrow =>
+    v["n"] = 3
+    print("${v["n"] + 1}")
+  else => print("no")
+print(v)
+type M = { String: Int32 | String }
+type Ms = { String: Int32 }
+type Is = Int32[]
 type L = (Int32 | String)[]
 type Z = { "t": "z" }
-val a = (v: L | Z): Null =>
-  match v
-    is Int32[] => v[0] = 100
-    else => null
+val list = (x: L | Z): Null =>
+  match x
+    is Is =>
+      x[0] = 100
+      print("${x} ${x[0] + 1}")
+    else => print("no")
+  return null
 val l: L = [1, 2]
-a(l)
+list(l)
+print(l)
+val map = (x: M | Int32): Null =>
+  match x
+    is Ms =>
+      x["x"] = 100
+      print("${x}")
+    else => print("no")
+  return null
+val m: M = { "y": 1 }
+map(m)
+print(m)
+"##;
+
+const NARROWED_DIRECT_WRITES_OUTPUT: &str = r##"6 {"t": "a", "n": 5, "s": "x", "l": [1], "r": {"q": 1.5}, "z": 1, "d": []}
+9 new
+9.5 [[3], [5]] 5
+100
+100 100
+{"t": "a", "n": 100, "s": "new", "l": [7, 8], "r": {"q": 9.5}, "z": 100, "d": [[3], [5]]}
+4
+{"t": "a", "n": 3, "s": "x", "l": [1], "r": {"q": 1.5}, "z": 1, "d": []}
+[100, 2] 101
+[100, 2]
+{"y": 1, "x": 100}
+{"y": 1, "x": 100}
+"##;
+
+#[test]
+fn test_a_direct_write_to_a_narrowed_copy_reaches_the_value() {
+    assert_eq!(run(NARROWED_DIRECT_WRITES).join("\n"), NARROWED_DIRECT_WRITES_OUTPUT.trim_end());
+}
+
+#[test]
+fn test_a_wider_value_written_to_a_narrowed_copy_is_refused() {
+    let (ok, out) = check_source(
+        r#"
+type G = { "f": Int32 }
+type Wide = { "t": "a", "g": G }
+type Test = { "t": "a", "g": G | Null }
+type B = { "t": "b" }
+val f = (u: Wide | B): Null =>
+  match u
+    is Test => u["g"] = null
+    else => null
 "#,
     );
-    assert!(out.contains("cannot write to this copy"), "{out}");
+    assert!(!ok && out.contains("holds") && out.contains("there"), "{out}");
 }
+

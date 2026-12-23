@@ -6,7 +6,7 @@
 //! reads fields that are safe to read from the value itself.
 
 use super::Checker;
-use crate::typed_ir::{for_each_child_mut, TypedExpr, TypedStmt};
+use crate::typed_ir::{for_each_child_mut, TypedExpr, TypedPattern, TypedStmt};
 use crate::types::Type;
 use lin_common::{Diagnostic, Span};
 use lin_parse::ast::Expr;
@@ -70,8 +70,16 @@ impl Checker {
         self.narrow_copied.iter().rev().find(|c| c.slot == info.slot && c.tested == info.ty)
     }
 
-    /// Refuse a write to `object[..]` that could only reach a copy. A value of a sum is always
-    /// copied, its members' layouts being its own; any other union may be shared at run time.
+    /// The member type a write through `name` is made at, where the union holds that member by
+    /// reference.
+    pub(crate) fn written_member(&self, name: &str) -> Option<Type> {
+        let copy = self.copied_name(name)?;
+        let held = self.resolve_named_body(&copy.held).unwrap_or_else(|| copy.held.clone());
+        let [member] = copy.members.as_slice() else { return None };
+        (!Type::sum_type_eligible(&held.without_null().unwrap_or(held))).then(|| member.clone())
+    }
+
+    /// Refuse a write to a nested place under a copied name, which would only reach the copy.
     pub(crate) fn refuse_copy_write(&self, object: &Expr, span: Span) -> Result<(), Diagnostic> {
         let mut root = object;
         let mut field = None;
@@ -82,17 +90,70 @@ impl Checker {
             });
             root = object;
         }
-        let Expr::Ident(name, _) = root else { return Ok(()) };
+        let (Some(field), Expr::Ident(name, _)) = (field, root) else { return Ok(()) };
         let Some(copy) = self.copied_name(name) else { return Ok(()) };
         let held = self.resolve_named_body(&copy.held).unwrap_or_else(|| copy.held.clone());
-        if !Type::sum_type_eligible(&held.without_null().unwrap_or(held)) || field.is_some_and(|f| self.field_in_place(copy, f, true)) {
+        if !Type::sum_type_eligible(&held.without_null().unwrap_or(held)) || self.field_in_place(copy, field, true) {
             return Ok(());
         }
         Err(Diagnostic::error(
             span,
-            format!("this writes to a copy: `{name}` is narrowed to `{}`, which the value does not hold exactly, so the arm reads a copy and the write would not reach the value", copy.tested),
+            format!("cannot write to a nested place of a tagged-union value: `{name}[\"{field}\"]` is held at another type than `{}` gives it, so the arm reads a copy of it", copy.tested),
         )
-        .with_help(format!("test the member's own type and write through that, or make your own copy first (`val c = {{ ...{name} }}`)")))
+        .with_help(format!("replace the whole field (`{name}[\"{field}\"] = ..`)")))
+    }
+
+    /// The value of a write `name[key] = value` where `name` may be read from a copy, and the type
+    /// it is stored at: the real value holds that place at its member's type, not the tested one.
+    pub(crate) fn value_for_copied_member(
+        &mut self,
+        name: &str,
+        key: &TypedExpr,
+        written: &Expr,
+        value: TypedExpr,
+        tested_slot: &Type,
+        span: Span,
+    ) -> Result<(TypedExpr, Type), Diagnostic> {
+        let as_tested = |value| Ok((value, tested_slot.clone()));
+        let Some(copy) = self.copied_name(name) else { return as_tested(value) };
+        let [member] = copy.members.as_slice() else { return as_tested(value) };
+        let (held, place) = match (member, key) {
+            (Type::Object { fields, .. }, TypedExpr::StringLit(k, ..)) => (fields.get(k).cloned(), format!("\"{k}\"")),
+            (Type::Map { value, .. }, _) => (Some((**value).clone()), "..".to_string()),
+            (Type::Array(element), _) => (Some((**element).clone()), "..".to_string()),
+            (Type::FixedArray(elements), TypedExpr::IntLit(i, ..)) => (elements.get(*i as usize).cloned(), i.to_string()),
+            _ => (None, String::new()),
+        };
+        let Some(held) = held else { return as_tested(value) };
+        let tested = copy.tested.clone();
+        // A literal is made where it is stored, so it is made at the member's type.
+        let value = match value {
+            _ if matches!(written, Expr::Array(..) | Expr::Object(..)) => self.check_expr(written, &held)?,
+            TypedExpr::Coerce { expr, .. } if self.types_compatible(&expr.ty(), &held) => *expr,
+            value => value,
+        };
+        if !self.types_compatible(&value.ty(), &held) {
+            // A list or record of narrower parts is stored as it is, so that it stays the same one.
+            if self.every_value_is(&value.ty(), &held) {
+                let ty = value.ty();
+                return Ok((value, ty));
+            }
+            return Err(Diagnostic::error(
+                span,
+                format!("cannot write {} to `{name}[{place}]`: `{tested}` allows it, but the value narrowed by `is` holds {held} there", value.ty()),
+            )
+            .with_help(format!("write a {held}")));
+        }
+        Ok((value, held))
+    }
+
+    fn every_value_is(&self, value: &Type, held: &Type) -> bool {
+        let mut named_defs = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        crate::checker::call::collect_named_defs(&self.env, value, &mut seen, &mut named_defs);
+        crate::checker::call::collect_named_defs(&self.env, held, &mut seen, &mut named_defs);
+        let field = |ty: &Type| indexmap::IndexMap::from([(String::new(), ty.clone())]);
+        crate::exhaustiveness::takes_every_value(&field(held), &field(value), &named_defs, false)
     }
 
     /// Give `expr`, a guard or body checked with the narrowed name, its copy if it needs one.
@@ -103,24 +164,106 @@ impl Checker {
             return expr;
         }
         let span = expr.span();
-        let slot = self.env.define("$narrowed".to_string(), copy.tested.clone(), false);
-        rename(&mut expr, copy.slot, &copy.tested, slot);
-        let value = self.copy_value(copy, span);
+        let rewritten = writes_through(&mut expr, copy);
+        let called = calls(&mut expr);
+        let slot = self.env.define("$narrowed".to_string(), copy.tested.clone(), rewritten || called);
+        rename(&mut expr, copy.slot, &copy.tested, slot, rewritten);
+        if called {
+            let refresh = self.refresh(copy, slot, span);
+            self.refresh_after_calls(&mut expr, &refresh);
+        }
+        if rewritten {
+            let retake = self.copy_value(copy, true, span);
+            take_again_after_writes(&mut expr, copy, slot, &retake);
+        }
+        let value = self.copy_value(copy, false, span);
         let ty = expr.ty();
-        TypedExpr::Block {
-            stmts: vec![TypedStmt::Val { slot, name: None, value, ty: copy.tested.clone(), annotated: false, span }],
-            expr: Box::new(expr),
-            ty,
+        let tested = copy.tested.clone();
+        let bind = if rewritten || called {
+            TypedStmt::Var { slot, name: None, value, ty: tested, annotated: false, span }
+        } else {
+            TypedStmt::Val { slot, name: None, value, ty: tested, annotated: false, span }
+        };
+        TypedExpr::Block { stmts: vec![bind], expr: Box::new(expr), ty, span }
+    }
+
+    /// Take the copy in `slot` again if the value still passes the test.
+    fn refresh(&self, copy: &NarrowCopy, slot: usize, span: Span) -> TypedExpr {
+        let any = crate::resolve::any_val_type();
+        let held = TypedExpr::LocalGet { slot: copy.slot, ty: copy.held.clone(), span };
+        let boxed = TypedExpr::Coerce { expr: Box::new(held), from: copy.held.clone(), to: any, span };
+        let mut named_defs = Vec::new();
+        crate::checker::call::collect_named_defs(&self.env, &copy.tested, &mut std::collections::HashSet::new(), &mut named_defs);
+        let test = TypedExpr::Is {
+            expr: Box::new(boxed),
+            pattern: TypedPattern::TypeCheckDeep(copy.tested.clone(), named_defs, span),
+            span,
+        };
+        let value = self.copy_value(copy, false, span);
+        let take = TypedExpr::LocalSet { slot, value: Box::new(value), ty: copy.tested.clone(), span };
+        let then = TypedExpr::Block {
+            stmts: vec![TypedStmt::Expr(take)],
+            expr: Box::new(TypedExpr::NullLit(span)),
+            ty: Type::Null,
+            span,
+        };
+        TypedExpr::If {
+            cond: Box::new(test),
+            then_br: Box::new(then),
+            else_br: Box::new(TypedExpr::NullLit(span)),
+            result_type: Type::Null,
             span,
         }
     }
 
-    fn copy_value(&self, copy: &NarrowCopy, span: Span) -> TypedExpr {
+    /// Run `refresh` after each call in `expr` outside a nested function, so that later reads see
+    /// what the call wrote.
+    fn refresh_after_calls(&mut self, expr: &mut TypedExpr, refresh: &TypedExpr) {
+        if matches!(expr, TypedExpr::Function { .. }) {
+            return;
+        }
+        for_each_child_mut(expr, &mut |c| self.refresh_after_calls(c, refresh));
+        if !matches!(expr, TypedExpr::Call { .. }) {
+            return;
+        }
+        let span = expr.span();
+        let ty = expr.ty();
+        let slot = self.env.define("$called".to_string(), ty.clone(), false);
+        let call = std::mem::replace(expr, TypedExpr::NullLit(span));
+        *expr = TypedExpr::Block {
+            stmts: vec![
+                TypedStmt::Val { slot, name: None, value: call, ty: ty.clone(), annotated: false, span },
+                TypedStmt::Expr(refresh.clone()),
+            ],
+            expr: Box::new(TypedExpr::LocalGet { slot, ty: ty.clone(), span }),
+            ty,
+            span,
+        };
+    }
+
+    /// The narrowed value copied out of the union. `check` tests it again first, for a copy taken
+    /// after the arm has run code that could have changed it.
+    fn copy_value(&self, copy: &NarrowCopy, check: bool, span: Span) -> TypedExpr {
         let any = crate::resolve::any_val_type();
         let held = TypedExpr::LocalGet { slot: copy.slot, ty: copy.held.clone(), span };
         let boxed = TypedExpr::Coerce { expr: Box::new(held), from: copy.held.clone(), to: any.clone(), span };
         let mut named_defs = Vec::new();
         crate::checker::call::collect_named_defs(&self.env, &copy.tested, &mut std::collections::HashSet::new(), &mut named_defs);
+        let retest = check.then(|| boxed.clone());
+        let test_defs = named_defs.clone();
+        let boxed = if check {
+            TypedExpr::FromJson {
+                check: true,
+                tested: false,
+                target: copy.tested.clone(),
+                value: Box::new(boxed),
+                result_type: any.clone(),
+                named_defs: named_defs.clone(),
+                span,
+            }
+        } else {
+            boxed
+        };
         let viewed = TypedExpr::FromJson {
             check: true,
             tested: true,
@@ -130,7 +273,15 @@ impl Checker {
             named_defs,
             span,
         };
-        TypedExpr::Coerce { expr: Box::new(viewed), from: any, to: copy.tested.clone(), span }
+        let copied = TypedExpr::Coerce { expr: Box::new(viewed), from: any, to: copy.tested.clone(), span };
+        let Some(boxed) = retest else { return copied };
+        // The `is` test is what packs a number list written since the arm was entered.
+        let test = TypedExpr::Is {
+            expr: Box::new(boxed),
+            pattern: TypedPattern::TypeCheckDeep(copy.tested.clone(), test_defs, span),
+            span,
+        };
+        TypedExpr::Block { stmts: vec![TypedStmt::Expr(test)], expr: Box::new(copied), ty: copy.tested.clone(), span }
     }
 
     /// Whether every use of the narrowed name in `expr`, taken in evaluation order, reads a field
@@ -209,18 +360,79 @@ fn is_narrowed(expr: &TypedExpr, copy: &NarrowCopy) -> bool {
     matches!(expr, TypedExpr::LocalGet { slot, ty, .. } if *slot == copy.slot && *ty == copy.tested)
 }
 
-/// Point every use of `slot` at the type `tested` to `to`.
-fn rename(expr: &mut TypedExpr, slot: usize, tested: &Type, to: usize) {
+/// Whether `expr` makes a call outside a nested function.
+fn calls(expr: &mut TypedExpr) -> bool {
     match expr {
-        TypedExpr::LocalGet { slot: s, ty, .. } if *s == slot && ty == tested => *s = to,
-        TypedExpr::Function { captures, .. } => {
-            for c in captures.iter_mut().filter(|c| c.outer_slot == slot) {
-                c.outer_slot = to;
-                c.is_mutable = false;
-                c.ty = tested.clone();
-            }
+        TypedExpr::Function { .. } => false,
+        TypedExpr::Call { .. } => true,
+        _ => {
+            let mut found = false;
+            for_each_child_mut(expr, &mut |c| found = found || calls(c));
+            found
         }
-        _ => {}
     }
-    for_each_child_mut(expr, &mut |c| rename(c, slot, tested, to));
+}
+
+/// Whether `expr` writes a field of the value through the narrowed name.
+fn writes_through(expr: &mut TypedExpr, copy: &NarrowCopy) -> bool {
+    if is_direct_write(expr, copy) {
+        return true;
+    }
+    let mut found = false;
+    for_each_child_mut(expr, &mut |c| found = found || writes_through(c, copy));
+    found
+}
+
+fn is_direct_write(expr: &TypedExpr, copy: &NarrowCopy) -> bool {
+    matches!(expr, TypedExpr::IndexSet { object, .. } if matches!(object.as_ref(), TypedExpr::LocalGet { slot, ty, .. } if *slot == copy.slot && *ty != copy.tested))
+}
+
+fn take_again_after_writes(expr: &mut TypedExpr, copy: &NarrowCopy, to: usize, value: &TypedExpr) {
+    for_each_child_mut(expr, &mut |c| take_again_after_writes(c, copy, to, value));
+    if !is_direct_write(expr, copy) {
+        return;
+    }
+    let span = expr.span();
+    let write = std::mem::replace(expr, TypedExpr::NullLit(span));
+    let take = TypedExpr::LocalSet { slot: to, value: Box::new(value.clone()), ty: copy.tested.clone(), span };
+    *expr = TypedExpr::Block {
+        stmts: vec![TypedStmt::Expr(write), TypedStmt::Expr(take)],
+        expr: Box::new(TypedExpr::NullLit(span)),
+        ty: Type::Null,
+        span,
+    };
+}
+
+/// Point every use of `slot` at the type `tested` to `to`. A function that also writes through
+/// `slot` captures both.
+fn rename(expr: &mut TypedExpr, slot: usize, tested: &Type, to: usize, rewritten: bool) {
+    if let TypedExpr::LocalGet { slot: s, ty, .. } = expr {
+        if *s == slot && ty == tested {
+            *s = to;
+        }
+    }
+    for_each_child_mut(expr, &mut |c| rename(c, slot, tested, to, rewritten));
+    if let TypedExpr::Function { captures, body, .. } = expr {
+        let Some(at) = captures.iter().position(|c| c.outer_slot == slot) else { return };
+        let mut copy = captures[at].clone();
+        copy.outer_slot = to;
+        copy.ty = tested.clone();
+        copy.is_mutable = rewritten;
+        if uses(body, slot) {
+            if rewritten {
+                captures.push(copy);
+            }
+        } else {
+            captures[at] = copy;
+        }
+    }
+}
+
+fn uses(expr: &mut TypedExpr, slot: usize) -> bool {
+    if matches!(expr, TypedExpr::LocalGet { slot: s, .. } if *s == slot) {
+        return true;
+    }
+    let mut found = false;
+    for_each_child_mut(expr, &mut |c| found = found || uses(c, slot));
+    found
 }

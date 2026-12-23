@@ -5549,8 +5549,7 @@ impl Checker {
                 let t = t.without_null().unwrap_or(t);
                 Type::sum_type_eligible(&t).then_some(t)
             };
-            let copied = matches!(object, Expr::Ident(name, _) if self.copied_name(name).is_some());
-            let declared_sum = declared_root_ty.as_ref().filter(|_| !copied).and_then(as_sum);
+            let declared_sum = declared_root_ty.as_ref().and_then(as_sum);
             if as_sum(&obj_ty).is_some() || declared_sum.is_some() {
                 let narrowed_key = match (&obj_ty, &typed_key) {
                     (Type::Object { fields, .. }, TypedExpr::StringLit(k, _, _)) if fields.contains_key(k) => Some(k.clone()),
@@ -5778,14 +5777,32 @@ impl Checker {
             let ty = typed_value.ty();
             self.widen_into_any(&ty, span);
         }
+        if let (Expr::Ident(name, _), TypedExpr::LocalGet { slot, span: obj_span, .. }) = (object, &typed_obj) {
+            if let Some(member) = self.written_member(name) {
+                let tested_slot = typed_value.ty();
+                let (stored, ty) = self.value_for_copied_member(name, &typed_key, value, typed_value, &tested_slot, span)?;
+                let from = stored.ty();
+                let stored = if from == ty { stored } else { TypedExpr::Coerce { expr: Box::new(stored), from, to: ty, span } };
+                let obj = TypedExpr::LocalGet { slot: *slot, ty: member.clone(), span: *obj_span };
+                return Ok(TypedExpr::IndexSet { object: Box::new(obj), key: Box::new(typed_key), value: Box::new(stored), obj_ty: member, span });
+            }
+        }
         let stored_target = if sum_write_ty.is_none() { self.stored_value_chain(&typed_obj, object, false) } else { None };
         let typed_value = match (&sum_write_ty, &obj_ty, &typed_key) {
             (Some(_), Type::Object { fields, .. }, TypedExpr::StringLit(k, _, _)) => match fields.get(k) {
-                Some(field_ty) if typed_value.ty() != *field_ty => {
-                    let from = typed_value.ty();
-                    TypedExpr::Coerce { expr: Box::new(typed_value), from, to: field_ty.clone(), span }
+                Some(field_ty) => {
+                    let (typed_value, field_ty) = match object {
+                        Expr::Ident(name, _) => self.value_for_copied_member(name, &typed_key, value, typed_value, field_ty, span)?,
+                        _ => (typed_value, field_ty.clone()),
+                    };
+                    if typed_value.ty() != field_ty {
+                        let from = typed_value.ty();
+                        TypedExpr::Coerce { expr: Box::new(typed_value), from, to: field_ty, span }
+                    } else {
+                        typed_value
+                    }
                 }
-                _ => typed_value,
+                None => typed_value,
             },
             _ => typed_value,
         };
