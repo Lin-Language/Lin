@@ -1788,7 +1788,17 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     ret_ty: Type::Null,
                 });
             }
-            checked
+            if !super::narrowed_chain::holds_union_container(target) {
+                return checked;
+            }
+            let viewed = builder.alloc_temp(Type::TypeVar(u32::MAX));
+            builder.emit(Instruction::CallIntrinsic {
+                dst: viewed,
+                intrinsic: Intrinsic::FromJson { target: Box::new(target.clone()), named_defs: named_defs.clone(), view: true, from_file: false },
+                args: vec![checked],
+                ret_ty: Type::TypeVar(u32::MAX),
+            });
+            viewed
         }
 
         TypedExpr::FromJson { target, value, result_type, named_defs, .. } => {

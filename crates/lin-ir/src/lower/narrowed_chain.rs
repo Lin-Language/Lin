@@ -46,6 +46,19 @@ fn holds_record_list(ty: &Type) -> bool {
     any_part(ty, &mut Vec::new(), &|t| Type::sealed_array_elem(t).is_some())
 }
 
+/// Whether `ty` is a list or map of a discriminated union, whose values typed code reads by copying.
+fn is_union_container(ty: &Type) -> bool {
+    match ty {
+        Type::Array(e) => Type::sum_type_or_null(e),
+        Type::Map { value, .. } => Type::sum_type_or_null(value),
+        _ => false,
+    }
+}
+
+pub(crate) fn holds_union_container(ty: &Type) -> bool {
+    any_part(ty, &mut Vec::new(), &is_union_container)
+}
+
 /// Whether typed code for `ty` may read storage that `is` accepted but did not give it.
 fn needs_dynamic(ty: &Type) -> bool {
     any_part(ty, &mut Vec::new(), &|t| match t {
@@ -61,10 +74,12 @@ fn needs_dynamic(ty: &Type) -> bool {
 fn escapes_as_other_storage(ty: &Type, records: bool) -> bool {
     match ty {
         Type::Map { .. } => true,
-        Type::Array(e) => is_number(e) || Type::sealed_array_elem(ty).is_some() || escapes_as_other_storage(e, true),
+        Type::Array(e) => {
+            is_number(e) || Type::sealed_array_elem(ty).is_some() || is_union_container(ty) || escapes_as_other_storage(e, true)
+        }
         Type::FixedArray(es) => es.iter().any(|e| is_number(e) || escapes_as_other_storage(e, true)),
         Type::Union(vs) => vs.iter().any(|v| escapes_as_other_storage(v, records)),
-        Type::Object { .. } | Type::Named(_) => records && (holds_map(ty) || holds_record_list(ty)),
+        Type::Object { .. } | Type::Named(_) => records && (holds_map(ty) || holds_record_list(ty) || holds_union_container(ty)),
         _ => false,
     }
 }
