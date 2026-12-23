@@ -1939,6 +1939,7 @@ mod tests {
             intrinsics: HashMap::new(),
             default_descriptors: HashMap::new(),
             heap_facts: None,
+            imported: false,
             immutable: None,
         };
         let analysis = analyze(&[ModuleInput { path: "t", module: &module }], &Options { record_key: key, user_foreign: HashSet::new(), debug: false });

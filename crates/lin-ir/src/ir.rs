@@ -957,6 +957,8 @@ pub struct LinModule {
     /// Codegen builds a static descriptor global per entry and attaches it to closure
     /// values so indirect under-arity calls dispatch to the right default-fill adapter.
     pub default_descriptors: HashMap<FuncId, DefaultDescriptor>,
+    /// An imported module: other modules call its functions.
+    pub imported: bool,
     /// The whole-program effect facts (`box_shell::whole_program_alias_facts`) `rc_insert::run` was given for a closed
     /// world, kept so the passes after it (`rc_elide`, the exact verifier) judge a call's heap effects the same way.
     pub heap_facts: Option<std::sync::Arc<HashMap<String, bool>>>,
@@ -966,8 +968,33 @@ pub struct LinModule {
 }
 
 impl LinModule {
-    /// The functions some call leaves under-applied. Such a call makes a function value of its callee, as
-    /// `MakeClosure` does, so the callee has callers no `Call` instruction shows.
+    /// Functions with callers no `Call` instruction of this module shows: those a function value is made of (a
+    /// closure, a named closure, a default-argument descriptor, an under-applied call), and in an imported
+    /// module every named function, which any module may call. A pass that concludes something from the calls
+    /// it can see must not conclude it of these.
+    pub(crate) fn callers_unseen(&self) -> std::collections::HashSet<FuncId> {
+        let mut out = self.partially_applied();
+        let mut named: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for instr in self.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions) {
+            match instr {
+                Instruction::MakeClosure { func, .. } => {
+                    out.insert(*func);
+                }
+                Instruction::MakeNamedClosure { sym, .. } => {
+                    named.insert(sym);
+                }
+                _ => {}
+            }
+        }
+        for (id, desc) in &self.default_descriptors {
+            out.insert(*id);
+            out.extend(desc.entries.iter().copied());
+        }
+        out.extend(self.functions.iter().filter(|f| f.name.as_deref().is_some_and(|n| self.imported || named.contains(n))).map(|f| f.id));
+        out
+    }
+
+    /// The functions some call leaves under-applied: such a call makes a function value of its callee.
     pub(crate) fn partially_applied(&self) -> std::collections::HashSet<FuncId> {
         let mut out = std::collections::HashSet::new();
         for instr in self.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions) {
