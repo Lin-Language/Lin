@@ -7194,3 +7194,26 @@ fn test_tuple_literal_of_a_type_parameter_is_a_tuple_in_every_position() {
         assert_eq!(out, want);
     }
 }
+
+#[test]
+fn test_list_pushed_or_set_into_a_list_of_tuples_is_refused() {
+    let pairs = "val tl: [Int32, Int32][] = [[1, 2]]\nval xs: Int32[] = [1]\n";
+    assert_view_refused(&format!("{pairs}push(tl, xs)\n"), &["`tl` is a [Int32, Int32][], but 'push' writes through it"]);
+    assert_view_refused(&format!("{pairs}set(tl, 0, xs)\n"), &["`tl` is a [Int32, Int32][], but 'set' writes through it"]);
+    assert_view_refused(
+        &format!("val add = <V>(l: V[], x: V): Null => push(l, x)\n{pairs}add(tl, xs)\n"),
+        &["`tl` is a [Int32, Int32][], but 'add' writes through it"],
+    );
+    assert_view_refused(
+        "val g = <T>(x: T[]): Null =>\n  val l: [T, T][] = []\n  push(l, x)\ng([1])\n",
+        &["'push' writes through it", "[T, T][]"],
+    );
+}
+
+#[test]
+fn test_push_of_a_value_the_list_cannot_hold_is_refused() {
+    assert_view_refused(
+        "val l: Int32[] = []\nval x: Int32 | String = \"s\"\npush(l, x)\n",
+        &["`l` is a Int32[], but 'push' writes through it"],
+    );
+}

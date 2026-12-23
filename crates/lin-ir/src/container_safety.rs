@@ -869,7 +869,10 @@ impl<'a> Pass<'a> {
                 }
                 for (i, a) in args.iter().enumerate() {
                     if let Some(p) = params.get(i) {
-                        self.check_arg(key, ix, func, i, a, p, out);
+                        match widened_by_sibling(&params, args, i) {
+                            Some(wide) => self.check_arg(key, ix, func, i, a, &wide, true, out),
+                            None => self.check_arg(key, ix, func, i, a, p, false, out),
+                        }
                         self.check_copy_arg(key, ix, func, i, a, p, out);
                         self.check_layout_arg(key, ix, func, i, a, p, out);
                     }
@@ -908,7 +911,7 @@ impl<'a> Pass<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn check_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
+    fn check_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, writes_only: bool, out: &mut Vec<Diagnostic>) {
         let mut inner = arg;
         while let TypedExpr::Coerce { expr, .. } = inner {
             inner = expr;
@@ -949,7 +952,7 @@ impl<'a> Pass<'a> {
             }
             Res::Unknown => None,
         };
-        let shown = |t: &Type| t.to_string();
+        let shown = |t: &Type| lin_check::compat::render_type_vars(&t.to_string());
         let copy_help = format!(
             "declare {who} as `{decl}`, or pass a copy typed `{decl}` (`val copy: {decl} = {spread}`; writes then reach the copy, not {who})",
             spread = if matches!(declared, Type::Map { .. }) { format!("{{ ...{} }}", copy_of) } else { format!("[...{}]", copy_of) },
@@ -957,6 +960,16 @@ impl<'a> Pass<'a> {
             decl = shown(&declared)
         );
         let held = format!("{} is a {}", who, shown(&real));
+        // A user generic writes its own `T`, which the verdict cannot tell from the container's.
+        let verdict = match verdict {
+            Some(Verdict::Share) if writes_only && matches!(&declared, Type::Array(e) if matches!(**e, Type::Array(_))) && matches!(&real, Type::Array(e) if matches!(**e, Type::FixedArray(_))) => {
+                Some(Verdict::Reject(crate::anon_safety::Reject { param: String::new(), reason: RejectReason::Passed { callee: callee.trim_matches('\'').to_string(), path: String::new(), declared: declared.clone(), caller: real.clone() }, span }))
+            }
+            v => v,
+        };
+        if writes_only && !matches!(verdict, Some(Verdict::Reject(_))) {
+            return;
+        }
         let diag = match verdict {
             Some(Verdict::Share) => return,
             Some(Verdict::Reject(r)) => {
@@ -971,6 +984,7 @@ impl<'a> Pass<'a> {
                         "{} writes `{}{}` as {}, which could store a value {} cannot hold",
                         callee, name, path, shown(d), who
                     ),
+                    RejectReason::Passed { .. } if r.param.is_empty() => format!("{} writes through it", callee),
                     RejectReason::Passed { callee: c, .. } => {
                         format!("{} passes {} to '{}', which writes through it", callee, param, c)
                     }
@@ -1044,6 +1058,32 @@ fn returns_of<'e>(e: &'e TypedExpr, f: &mut dyn FnMut(&'e TypedExpr)) {
         TypedExpr::Return { value, .. } => f(value),
         other => for_each_child(other, &mut |c| returns_of(c, f)),
     }
+}
+
+/// A container parameter `T[]` whose `T` a sibling argument instantiates with a value the
+/// container cannot hold (`push(ints, intOrString)`, `push(pairs, list)`): the type the callee sees
+/// the container as, which it must not write through.
+fn widened_by_sibling(params: &[Type], args: &[TypedExpr], idx: usize) -> Option<Type> {
+    let (Type::Array(declared), Type::Array(held)) = (params.get(idx)?, strip_coerce(args.get(idx)?).ty()) else { return None };
+    let Type::TypeVar(id) = **declared else { return None };
+    // `Never[]` is a shared list whose element type the checker never learnt.
+    if id == u32::MAX || *held == Type::Never {
+        return None;
+    }
+    params.iter().zip(args).enumerate().find_map(|(j, (p, a))| {
+        let value = strip_coerce(a).ty();
+        let unfit = j != idx
+            && matches!(p, Type::TypeVar(v) if *v == id)
+            && (list_for_tuple(&value, &held)
+                || (!value.contains_type_var() && !held.contains_type_var() && !lin_check::compat::is_compatible(&value, &held)));
+        unfit.then(|| Type::Array(Box::new(value)))
+    })
+}
+
+/// A list where the container holds tuples: they are laid out differently, so it can be neither
+/// stored nor read as one.
+fn list_for_tuple(value: &Type, held: &Type) -> bool {
+    matches!(value, Type::Array(_)) && matches!(held, Type::FixedArray(_))
 }
 
 /// Bind the type parameters of `param` from the argument type `arg`.
