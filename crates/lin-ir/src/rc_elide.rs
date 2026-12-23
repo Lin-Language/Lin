@@ -1007,6 +1007,7 @@ impl Writes {
         let mut opaque: HashSet<FuncId> = HashSet::new();
         let mut closure_targets: HashSet<FuncId> = HashSet::new();
         let mut heap_seed: HashSet<FuncId> = HashSet::new();
+        closure_targets.extend(module.partially_applied());
         for f in &module.functions {
             for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
                 match i {

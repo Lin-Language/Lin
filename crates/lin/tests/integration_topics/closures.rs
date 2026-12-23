@@ -5874,3 +5874,61 @@ fn test_specialised_imported_function_keeps_fault_location() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("lib.lin:2:") && err.contains("array index 3 out of bounds"), "{err}");
 }
+
+/// A partial application makes a function value of its callee with no `MakeClosure` to show for it. A
+/// `var` the callee writes must still be held while a call of that value can run.
+#[test]
+fn test_a_partial_application_that_writes_a_var_being_read_under_asan() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+import { maxBy, length } from "std/array"
+var zs: Int32[] = [33, 41, 44]
+var ys: Int32[] = [5]
+val cb = (n: Int32, x: Int32): Int32 =>
+  zs = [x, x]
+  ys = [x]
+  return x
+val apply = (f: (Int32) => Int32, v: Int32): Int32 => f(v)
+val p = cb(7,)
+val r2 = zs.map(p)
+val xs: String[] = ["w0"]
+val k = length(xs)
+print(toString(r2))
+print(toString(ys.map(p)))
+print(toString(apply(x => x + k, 1)))
+print(toString(xs.maxBy(x => length(x))))
+"#;
+    if let Some(out) = run_asan_case(program, true, true) {
+        assert_eq!(out, vec!["[33, 41, 44]", "[44]", "2", "w0"]);
+    }
+}
+
+/// The arguments a partial application leaves open are unknown to the bounds checker: a direct call
+/// that passes a non-negative index proves nothing about them.
+#[test]
+fn test_a_partial_application_keeps_the_bounds_check_on_its_open_argument() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val xs: Int32[] = [1, 2, 3, 4]
+val at = (n: Int32, i: Int32): Int32 =>
+  if i < 4 then
+    return xs[i]
+  return n
+val go = (below: Int32) =>
+  print(toString(at(0, 1)))
+  val p = at(0,)
+  print(toString(p(below)))
+go(0 - 100000000)
+"#;
+    let dir = std::env::temp_dir().join(format!("lin_partial_bounds_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("main.lin"), program).unwrap();
+    let bin = dir.join("m.out");
+    let built = lin_cmd().args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()]).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let out = Command::new(&bin).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("array index -100000000 out of bounds"), "{err}");
+}

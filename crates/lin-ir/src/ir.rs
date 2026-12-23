@@ -966,6 +966,22 @@ pub struct LinModule {
 }
 
 impl LinModule {
+    /// The functions some call leaves under-applied. Such a call makes a function value of its callee, as
+    /// `MakeClosure` does, so the callee has callers no `Call` instruction shows.
+    pub(crate) fn partially_applied(&self) -> std::collections::HashSet<FuncId> {
+        let mut out = std::collections::HashSet::new();
+        for instr in self.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions) {
+            let Instruction::Call { callee, args, ret_ty: Type::Function { .. }, .. } = instr else { continue };
+            let under = |f: &&LinFunction| args.len() < f.params.len();
+            match callee {
+                CallTarget::Direct(id) => out.extend(self.functions.iter().filter(|f| f.id == *id).filter(under).map(|f| f.id)),
+                CallTarget::Named(n) => out.extend(self.functions.iter().filter(|f| f.name.as_ref() == Some(n)).filter(under).map(|f| f.id)),
+                CallTarget::Indirect(_) => {}
+            }
+        }
+        out
+    }
+
     /// Whether a value of static type `ty` is a record or sum node whose fields never change after construction.
     pub fn immutable_value(&self, ty: &Type) -> bool {
         self.immutable.as_ref().is_some_and(|f| f.immutable_value(ty))
