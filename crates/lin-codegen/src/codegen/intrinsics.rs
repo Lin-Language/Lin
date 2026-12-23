@@ -1893,6 +1893,18 @@ impl<'ctx> Codegen<'ctx> {
                     .try_as_basic_value()
                     .unwrap_basic()
             }
+            Intrinsic::CheckShape { target, named_defs } => {
+                if let Some(value) = args.first().copied() {
+                    let desc_ptr = self.emit_from_json_descriptor(target, named_defs);
+                    let name = self.compile_string_lit(&target.to_string());
+                    let check = self.get_or_declare_fn(
+                        "lin_anyval_check",
+                        self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false),
+                    );
+                    self.builder.call(check, &[value.into(), desc_ptr.into(), name.into()], "");
+                }
+                ptr_ty.const_null().into()
+            }
             // The static descriptor of a sealed record, as an i64 address: a hidden argument of a
             // `lin-runtime` FFI call that builds that record (PERFORMANCE.md § Runtime-built records). The SAME globals the
             // record's own allocations use, so the runtime-built value takes the fast pointer-equal
@@ -2067,7 +2079,7 @@ impl<'ctx> Codegen<'ctx> {
 //   KIND_NULL   (1)
 //   KIND_BOOL   (2)
 //   KIND_STRING (3)
-//   KIND_INT    (4)  u8 width_bytes, u8 signed     1/2/4/8 ; signed 0|1
+//   KIND_INT    (4)  u8 width_bytes, u8 signed     1/2/4/8 ; signed 0|1|2 (2: signed, then the i64 the value must equal)
 //   KIND_FLOAT  (5)  u8 width_bytes                4|8
 //   KIND_ARRAY  (6)  u32 elem_offset
 //   KIND_FIXED  (7)  u32 len, then len * u32 offsets
@@ -2295,11 +2307,12 @@ impl<'a> DescEncoder<'a> {
             Type::Int16 => { self.put_u8(KIND_INT); self.put_u8(2); self.put_u8(1); }
             Type::Int32 => { self.put_u8(KIND_INT); self.put_u8(4); self.put_u8(1); }
             // An integer literal is held at the width of its storage type (`Type::int_lit_storage`).
-            Type::IntLit(_) => {
+            Type::IntLit(n) => {
                 let width = if ty.int_lit_storage() == Some(Type::Int64) { 8 } else { 4 };
                 self.put_u8(KIND_INT);
                 self.put_u8(width);
-                self.put_u8(1);
+                self.put_u8(2);
+                self.buf.extend_from_slice(&(*n as i64).to_le_bytes());
             }
             Type::Int64 => { self.put_u8(KIND_INT); self.put_u8(8); self.put_u8(1); }
             Type::UInt8 => { self.put_u8(KIND_INT); self.put_u8(1); self.put_u8(0); }

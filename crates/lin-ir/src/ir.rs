@@ -233,6 +233,11 @@ pub enum Intrinsic {
         /// (`json_source_fuse`).
         from_file: bool,
     },
+    /// Fault unless the `AnyVal` argument has the shape of `target`. Changes nothing.
+    CheckShape {
+        target: Box<Type>,
+        named_defs: Vec<(String, Type)>,
+    },
     /// The address of the codegen-emitted static descriptor of the sealed record `record`, as an
     /// `Int64` (no args, no ownership: the global lives for the whole process). `heap == false` is
     /// the NAMED full-field descriptor, `heap == true` the heap-field-only descriptor (null when the
