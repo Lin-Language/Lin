@@ -8520,3 +8520,72 @@ print(records)
         assert_eq!(san, out);
     }
 }
+
+/// `sum` and `product` after a `flatMap` add up the finished list: folding inside the chain's loop
+/// builds every inner list at a much higher cost.
+#[test]
+fn test_total_of_a_flat_map_chain_allocates_no_more_than_the_listed_form() {
+    const PAIR: &str = "flatMap(x => [x, x + r])";
+    let chains = [
+        ("first", format!("xs.{PAIR}.map(x => x + 1).filter(x => x % 3 != 0)")),
+        ("middle", format!("xs.map(x => x + 1).{PAIR}.filter(x => x % 3 != 0)")),
+        ("last", format!("xs.map(x => x + 1).filter(x => x % 3 != 0).{PAIR}")),
+    ];
+    for (position, chain) in &chains {
+        for total in ["sum", "product"] {
+            let program = |step: String| {
+                format!(
+                    r#"import {{ print }} from "std/io"
+import {{ range, map, filter, flatMap, for }} from "std/iter"
+import {{ sum, product }} from "std/array"
+val xs: Int32[] = range(0, 1000).map(i => i % 7)
+var t = 0
+range(0, 1).for(r =>
+{step}
+)
+print(t)
+"#
+                )
+            };
+            let direct = program(format!("  t = t + {chain}.{total}()"));
+            let listed = program(format!("  val ys = {chain}\n  t = t + ys.{total}()"));
+            let tag = format!("flatmap_{total}_{position}");
+            let Some((live, allocs)) = leak_counts_with_leak_runtime_env(&direct, &tag, &[]) else { return };
+            let (_, listed_allocs) = leak_counts_with_leak_runtime_env(&listed, &tag, &[]).unwrap();
+            assert!(live < 16, "{total} with flatMap {position} leaks: live_allocs={live}");
+            assert!(
+                allocs <= listed_allocs + 4,
+                "{total} with flatMap {position}: total_allocs={allocs}, listed form {listed_allocs}"
+            );
+            assert_eq!(run(&direct), run(&listed));
+        }
+    }
+}
+
+/// A float total behind a `filter` adds up the finished list; behind `map` alone it folds in the loop.
+#[test]
+fn test_float_total_of_a_filtered_chain_is_not_folded_into_it() {
+    let program = |step: &str| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, map, filter, for }} from "std/iter"
+import {{ sum, push }} from "std/array"
+val xs: Float64[] = []
+range(0, 100).for(i => push(xs, i))
+var t: Float64 = 0.0
+range(0, 50).for(r =>
+{step}
+)
+print(t)
+"#
+        )
+    };
+    for (chain, folded) in [("xs.filter(x => x > r)", false), ("xs.map(x => x + r)", true)] {
+        let direct = program(&format!("  t = t + {chain}.sum()"));
+        let listed = program(&format!("  val ys = {chain}\n  t = t + ys.sum()"));
+        let Some((_, allocs)) = leak_counts_with_leak_runtime_env(&direct, "float_total", &[]) else { return };
+        let (_, listed_allocs) = leak_counts_with_leak_runtime_env(&listed, "float_total", &[]).unwrap();
+        assert_eq!(allocs + 50 <= listed_allocs, folded, "{chain}: total_allocs={allocs}, listed form {listed_allocs}");
+        assert_eq!(run(&direct), run(&listed));
+    }
+}
