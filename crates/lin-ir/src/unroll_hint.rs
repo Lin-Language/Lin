@@ -333,7 +333,8 @@ pub struct RangeLoops {
 ///
 /// A loop is chosen when both bounds are constants or counters of an enclosing chosen loop plus a
 /// constant, it runs at most [`MAX_TRIP`] times, and its body is arithmetic, flat scalar array reads and
-/// writes, and calls to leaves (no allocation, closure or other loop). A nest expanding past
+/// writes, imported functions and calls to leaves made of the same (so a body that builds values, such
+/// as a one-time setup loop pushing records, is not copied). A nest expanding past
 /// [`MAX_EXPANDED`] instructions is left alone.
 pub fn constant_trip_range_loops(module: &LinModule) -> RangeLoops {
     let mut out = RangeLoops::default();
@@ -448,7 +449,10 @@ fn leaf_call_size(module: &LinModule, call: &Instruction) -> Option<usize> {
     };
     match target {
         None => Some(1),
-        Some(g) => is_leaf(module, g).then(|| size_of(g)),
+        Some(g) => {
+            let plain = || g.blocks.iter().flat_map(|b| b.instructions.iter()).all(|i| !matches!(i, Instruction::Call { .. }) && unrolled_size(module, i).is_some());
+            (is_leaf(module, g) && plain()).then(|| size_of(g))
+        }
     }
 }
 
@@ -463,7 +467,6 @@ fn unrolled_size(module: &LinModule, i: &Instruction) -> Option<usize> {
         | Instruction::Unary { .. }
         | Instruction::Binary { .. }
         | Instruction::Coerce { .. }
-        | Instruction::CallIntrinsic { .. }
         | Instruction::GlobalValGet { .. }
         | Instruction::GlobalValSet { .. }
         | Instruction::Retain { .. }

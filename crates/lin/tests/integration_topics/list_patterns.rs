@@ -754,3 +754,36 @@ print(await(async(() => walk(1))))
     assert!(looped[0].contains(fault), "{looped:?}");
     assert!(run(src)[0].contains(fault));
 }
+
+#[test]
+fn range_loops_that_build_values_are_not_unrolled() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+import { push, length } from "std/array"
+type Item = { "id": Int32 }
+val make = (i: Int32): Item => { "id": i }
+val items: Item[] = []
+range(0, 16).for(i => push(items, make(i)))
+print(toString(length(items)))
+"#;
+    assert_eq!(run(src), ["16"]);
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let [path, ll] = ["lin", "ll"].map(|ext| ws.join(format!("target/lin_test_setup_{id}.{ext}")));
+    let bin = ll.with_extension("");
+    fs::write(&path, src).unwrap();
+    let out = lin_cmd()
+        .args(["build", path.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let ir = fs::read_to_string(&ll).unwrap_or_default();
+    for path in [&path, &bin, &ll] {
+        let _ = fs::remove_file(path);
+    }
+    assert!(out.status.success(), "build failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!ir.contains("llvm.loop.unroll.full"), "a setup loop was marked for unrolling");
+}
