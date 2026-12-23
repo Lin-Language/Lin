@@ -9626,3 +9626,172 @@ print(toString(rows.sort((a, b) => a["k"] - b["k"])))
         ]
     );
 }
+
+#[test]
+fn test_flat_map_over_part_of_a_list_keeps_values_and_order() {
+    let program = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { range, map, flatMap, filter, for, take, drop } from "std/iter"
+import { push, set, slice, length } from "std/array"
+type R = { "id": Int32, "name": String }
+val mk = (i: Int32): R => { "id": i, "name": "n${i}" }
+val lists = (): Int32[][] => [[1, 2, 3, 4, 5], [6], [], [7, 8, 9]]
+val show = (xs: Int32[]): String => xs.map(x => toString(x)).join(",")
+val say = (label: String, v: Int32): Int32 =>
+  print("${label} ${v}")
+  return v
+val ranges = (n: Int32, m: Int32) =>
+  val ls = lists()
+  print("take ${show(ls.flatMap(xs => xs.take(n)))}")
+  print("drop ${show(ls.flatMap(xs => xs.drop(n)))}")
+  print("slice ${show(ls.flatMap(xs => xs.slice(n, m)))}")
+  print("from ${show(ls.flatMap(xs => xs.slice(n)))}")
+  print("filter ${show(ls.flatMap(xs => xs.filter(x => x > n)))}")
+  print("map ${show(ls.flatMap(xs => xs.map((x, i) => x * 10 + i)))}")
+  print("both ${show(ls.flatMap(xs => xs.drop(1).filter(x => x > n).map(x => x * 2)))}")
+  print("sliced ${show(ls.flatMap(xs => xs.slice(1, 4).map((x, i) => x * 100 + i)))}")
+  print("outer ${show(ls.flatMap((xs, k) => xs.take(k)).map((x, i) => x * 100 + i).filter((x, i) => i % 2 == 0))}")
+val effects = () =>
+  val ls = lists()
+  ls.flatMap(xs => xs.take(2).map(x => say("inner", x))).for(x => print("outer ${x}"))
+  print(show(ls.flatMap(xs => xs.filter(x => say("keep", x) > 2)).map(x => say("after", x))))
+  print(show(ls.flatMap(xs => xs.take(say("bound", 2))).map(x => say("then", x))))
+val writingSource = () =>
+  val ls = lists()
+  ls.flatMap(xs => xs.take(3)).for(x =>
+    if x < 3 then
+      set(ls[0], 2, 30)
+      push(ls[1], 60)
+    print("saw ${x}")
+  )
+  print(show(ls[1]))
+val records = () =>
+  val groups: R[][] = range(0, 3).map(g => range(0, 4).map(i => mk(g * 10 + i)))
+  val picked: R[] = groups.flatMap(rs => rs.take(2))
+  val named = groups.flatMap(rs => rs.drop(2).filter(r => r["id"] > 2)).map(r => r["id"])
+  set(groups[0], 0, mk(999))
+  print("records ${picked[0]["id"]} ${picked[0]["name"]} ${picked.length()} ${show(named)}")
+val writingFromTheCallback = () =>
+  val ls = lists()
+  print(show(ls.flatMap(xs => xs.take(3).map(x =>
+    if xs.length() > 2 then set(xs, 2, 100)
+    return x
+  ))))
+  print(show(ls.flatMap(xs => xs.drop(1).filter(x =>
+    if xs.length() > 2 then set(xs, 2, x + 1)
+    return x > 1
+  ))))
+  print(show(ls.flatMap(xs => xs)))
+ranges(2, 4)
+ranges(-1, -1)
+ranges(9, 1)
+effects()
+writingSource()
+records()
+writingFromTheCallback()
+"#;
+    assert_eq!(
+        run_rc_strict(program),
+        [
+            "take 1,2,6,7,8",
+            "drop 3,4,5,9",
+            "slice 3,4,9",
+            "from 3,4,5,9",
+            "filter 3,4,5,6,7,8,9",
+            "map 10,21,32,43,54,60,70,81,92",
+            "both 6,8,10,16,18",
+            "sliced 200,301,402,800,901",
+            "outer 600,802",
+            "take ",
+            "drop 1,2,3,4,5,6,7,8,9",
+            "slice ",
+            "from 5,6,9",
+            "filter 1,2,3,4,5,6,7,8,9",
+            "map 10,21,32,43,54,60,70,81,92",
+            "both 4,6,8,10,16,18",
+            "sliced 200,301,402,800,901",
+            "outer 600,802",
+            "take 1,2,3,4,5,6,7,8,9",
+            "drop ",
+            "slice ",
+            "from ",
+            "filter ",
+            "map 10,21,32,43,54,60,70,81,92",
+            "both ",
+            "sliced 200,301,402,800,901",
+            "outer 600,802",
+            "inner 1",
+            "inner 2",
+            "inner 6",
+            "inner 7",
+            "inner 8",
+            "outer 1",
+            "outer 2",
+            "outer 6",
+            "outer 7",
+            "outer 8",
+            "keep 1",
+            "keep 2",
+            "keep 3",
+            "keep 4",
+            "keep 5",
+            "keep 6",
+            "keep 7",
+            "keep 8",
+            "keep 9",
+            "after 3",
+            "after 4",
+            "after 5",
+            "after 6",
+            "after 7",
+            "after 8",
+            "after 9",
+            "3,4,5,6,7,8,9",
+            "bound 2",
+            "bound 2",
+            "bound 2",
+            "bound 2",
+            "then 1",
+            "then 2",
+            "then 6",
+            "then 7",
+            "then 8",
+            "1,2,6,7,8",
+            "saw 1",
+            "saw 2",
+            "saw 3",
+            "saw 6",
+            "saw 7",
+            "saw 8",
+            "saw 9",
+            "6,60,60",
+            "records 0 n0 6 3,12,13,22,23",
+            "1,2,3,6,7,8,9",
+            "2,100,4,5,8,100",
+            "1,2,6,4,5,6,7,8,101",
+        ]
+    );
+    run_asan_case(program, true, true);
+}
+
+#[test]
+fn test_flat_map_over_part_of_a_list_builds_no_list_for_it() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, flatMap, filter, find, for, take } from "std/iter"
+type R = { "id": Int32 }
+val lists: Int32[][] = range(0, 10).map(i => [i, i + 1, i + 2])
+val heads = (xs: Int32[][]): Int32[] => xs.flatMap(x => x.take(2))
+print(toString(heads(lists)))
+"#,
+    );
+    let body: Vec<&str> = ir
+        .lines()
+        .skip_while(|l| !(l.starts_with("define") && l.contains("@heads(")))
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(!body.is_empty(), "@heads was not found:\n{ir}");
+    let body = body.join("\n");
+    assert!(!body.contains("@lin_list_copy"), "each input still builds its part:\n{body}");
+}

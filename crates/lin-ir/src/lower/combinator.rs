@@ -2037,6 +2037,15 @@ pub(crate) fn fm_process(
             fm_splice(body, inner_elem_ty, &stages[1..], counters, pos + 1, terminal, builder, ctx);
         }
         FuseStage::FlatMap { params, body, inner_elem_ty } => {
+            if let Some(view) = crate::lower::joined_ranges::list_view(body, builder, ctx) {
+                bind_inline_params(params, &[(elem, elem_ty), (idx, Type::Int32)], builder);
+                let inner_pos = pos + 1;
+                view.run(builder, ctx, &mut |value, value_ty, b, c, cont| {
+                    let inner_idx = fm_next_index(counters, inner_pos, b);
+                    fm_process(&stages[1..], value, value_ty, inner_idx, counters, inner_pos, cont, terminal, b, c);
+                });
+                return;
+            }
             // Evaluate `inner = f(elem, idx)` — a fresh, fully-owned `U[]`.
             let (inner, inner_arr_ty) =
                 inline_lambda_body(params, body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx);
@@ -3434,6 +3443,19 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
             _ => None,
         };
         let start = start.unwrap_or(zero);
+        // Over a packed record list the predicate reads in place and only the element found takes a
+        // reference. The list must not change, or the one kept may be another than the one tested.
+        let in_place = match source {
+            LoopSource::Values(list)
+                if is_sealed_scalar_array(&iterable_ty)
+                    && skipped.is_none()
+                    && lam_params.first().is_some_and(|p| elem_view_eligible(p.slot, &lam_body, ctx))
+                    && !ctx.effects.of_body(&lam_params, &lam_body).moves_records() =>
+            {
+                Some(list)
+            }
+            _ => None,
+        };
         let preheader = builder.current_block;
         let header = builder.alloc_block("find_header");
         let body_block = builder.alloc_block("find_body");
@@ -3480,13 +3502,22 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         builder.terminate(Terminator::CondJump { cond, then_block: body_block, else_block: exit });
 
         builder.switch_to(body_block);
-        let elem = match skipped {
-            Some(list) => read_in_bounds(list, &iterable_ty, &elem_ty, i, builder),
-            None => source.elem(&iterable_ty, &elem_ty, i, builder),
+        let elem = match (in_place, skipped) {
+            (Some(_), _) => None,
+            (None, Some(list)) => Some(read_in_bounds(list, &iterable_ty, &elem_ty, i, builder)),
+            (None, None) => Some(source.elem(&iterable_ty, &elem_ty, i, builder)),
         };
         let idx = narrow_loop_index(i, builder);
-        let (pred_raw, pred_ty) =
-            inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx);
+        let (pred_raw, pred_ty) = match (elem, in_place) {
+            (Some(elem), _) => {
+                inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx)
+            }
+            (None, list) => {
+                let list = list.expect("an element is read unless the list is read in place");
+                let static_elem = iter_elem_type(&iterable_ty);
+                inline_lambda_body_packed_view(&lam_params, &lam_body, list, i, &static_elem, idx, builder, ctx)
+            }
+        };
         let pred = if matches!(pred_ty, Type::Bool) {
             pred_raw
         } else {
@@ -3505,6 +3536,7 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
 
         // pred_true: box the element, retain it (+1)
         builder.switch_to(llvm_keep);
+        let elem = elem.unwrap_or_else(|| source.elem(&iterable_ty, &elem_ty, i, builder));
         let elem_boxed = find_carry_elem(elem, &elem_ty, &carry, builder);
         let keep_end = builder.current_block;
         builder.terminate(Terminator::Jump(llvm_merge));
