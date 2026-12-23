@@ -3080,3 +3080,5 @@ val zero = (): Int32 => length(["x"]) - 1
 mod sum_bindings;
 #[path = "integration_topics/thread_var_closures.rs"]
 mod thread_var_closures;
+#[path = "integration_topics/spread_sum_append.rs"]
+mod spread_sum_append;
