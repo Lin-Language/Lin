@@ -20,16 +20,16 @@ pub(crate) struct KeySet {
 
 impl KeySet {
     /// Add `value`, unless an equal one is there. True when it was added.
-    pub(crate) unsafe fn insert(&mut self, value: TaggedVal) -> bool {
+    pub(crate) unsafe fn add_distinct(&mut self, value: TaggedVal) -> bool {
         if self.entries.len() * 2 >= self.table.len() {
-            self.grow();
+            self.rehash_larger();
         }
         let hash = key_hash(&value, &mut self.nans);
         let mask = self.table.len() - 1;
         let mut slot = (hash >> 32) as usize & mask;
         while self.table[slot] != 0 {
             let (other_hash, other) = &self.entries[self.table[slot] as usize - 1];
-            if *other_hash == hash && equals(other, &value) {
+            if *other_hash == hash && values_equal_tagged(other, &value) {
                 return false;
             }
             slot = (slot + 1) & mask;
@@ -39,7 +39,7 @@ impl KeySet {
         true
     }
 
-    fn grow(&mut self) {
+    fn rehash_larger(&mut self) {
         let size = (self.table.len() * 2).max(16);
         self.table = vec![0; size];
         for (index, (hash, _)) in self.entries.iter().enumerate() {
@@ -52,7 +52,7 @@ impl KeySet {
     }
 }
 
-unsafe fn equals(a: &TaggedVal, b: &TaggedVal) -> bool {
+unsafe fn values_equal_tagged(a: &TaggedVal, b: &TaggedVal) -> bool {
     lin_tagged_eq(a as *const TaggedVal as *const u8, b as *const TaggedVal as *const u8) != 0
 }
 
@@ -84,10 +84,10 @@ unsafe fn key_hash(value: &TaggedVal, nans: &mut u64) -> u64 {
         TAG_ARRAY => {
             let list = payload as *const LinArray;
             let len = if list.is_null() { 0 } else { (*list).len as usize };
-            (0..len).fold(mix(6, len as u64), |hash, i| mix(hash, key_hash(&Element::of(list, i).value, nans)))
+            (0..len).fold(mix(6, len as u64), |hash, i| mix(hash, key_hash(&Element::read_element(list, i).value, nans)))
         }
         TAG_MAP | TAG_RECORD | TAG_SUMNODE => {
-            let object = Object::of(value);
+            let object = Object::read_entries(value);
             // A sum, so that the order of the entries does not show.
             let entries = object.entries.iter().fold(0u64, |sum, (name, value)| {
                 sum.wrapping_add(mix(string_hash_word(name), key_hash(value, nans)))
@@ -105,7 +105,7 @@ pub(crate) struct Element {
 }
 
 impl Element {
-    pub(crate) unsafe fn of(list: *const LinArray, i: usize) -> Element {
+    pub(crate) unsafe fn read_element(list: *const LinArray, i: usize) -> Element {
         if matches!((*list).elem_tag, SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG) {
             let boxed = lin_array_get_tagged(list, i as i64) as *mut u8;
             let value = if boxed.is_null() { std::mem::zeroed() } else { *(boxed as *const TaggedVal) };
@@ -136,7 +136,7 @@ struct Object {
 }
 
 impl Object {
-    unsafe fn of(value: &TaggedVal) -> Object {
+    unsafe fn read_entries(value: &TaggedVal) -> Object {
         let mut object = Object { entries: Vec::new(), boxes: Vec::new(), materialised: std::ptr::null_mut() };
         let pointer = value.payload as *mut u8;
         if pointer.is_null() {
@@ -154,14 +154,14 @@ impl Object {
             }
             TAG_SUMNODE => {
                 object.materialised = crate::sumnode::lin_sumnode_materialize(pointer) as *mut LinMap;
-                object.add_map(object.materialised);
+                object.add_map_entries(object.materialised);
             }
-            _ => object.add_map(pointer as *const LinMap),
+            _ => object.add_map_entries(pointer as *const LinMap),
         }
         object
     }
 
-    unsafe fn add_map(&mut self, map: *const LinMap) {
+    unsafe fn add_map_entries(&mut self, map: *const LinMap) {
         if map.is_null() {
             return;
         }

@@ -3849,8 +3849,8 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
     // The elements the set borrows from, which for a packed record list are boxes made for it.
     let mut kept = Vec::new();
     for i in 0..len as usize {
-        let element = crate::keyset::Element::of(arr, i);
-        if !seen.insert(element.value) {
+        let element = crate::keyset::Element::read_element(arr, i);
+        if !seen.add_distinct(element.value) {
             continue;
         }
         match et {
