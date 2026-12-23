@@ -1211,6 +1211,16 @@ pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut 
     result
 }
 
+/// Whether a conversion to `target` can keep a list whose owner may put into it what `target`
+/// does not allow. A list of numbers is rebuilt where its storage differs.
+fn may_share_wider(target: &Type) -> bool {
+    match target {
+        Type::Array(element) => !element.is_flat_scalar() && !element.is_any_val(),
+        Type::Union(members) => members.iter().any(may_share_wider),
+        _ => false,
+    }
+}
+
 /// Whether every list `target` accepts is a tuple.
 fn converts_tuple(target: &Type) -> bool {
     match target {
@@ -1826,11 +1836,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     ret_ty: Type::Null,
                 });
             }
-            let checked = if converts_tuple(target) {
+            let checked = if converts_tuple(target) || may_share_wider(target) {
                 let converted = builder.alloc_temp(Type::TypeVar(u32::MAX));
                 builder.emit(Instruction::CallIntrinsic {
                     dst: converted,
-                    intrinsic: Intrinsic::ConvertTuple { target: Box::new(target.clone()) },
+                    intrinsic: Intrinsic::ConvertContainer { target: Box::new(target.clone()) },
                     args: vec![checked],
                     ret_ty: Type::TypeVar(u32::MAX),
                 });

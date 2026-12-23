@@ -271,9 +271,9 @@ pub enum Intrinsic {
     /// A new box owning a reference to the sum node argument (null for a null node), so that a tuple
     /// slot holds the value itself and not a copy of it.
     BoxSum,
-    /// The `AnyVal` argument as the tuple `target`: itself where it was declared as exactly that
-    /// type, otherwise a copy. Returns an owned reference.
-    ConvertTuple {
+    /// The `AnyVal` argument converted to the tuple or list `target`: itself where what it was
+    /// declared with fits, otherwise a copy. Returns an owned reference.
+    ConvertContainer {
         target: Box<Type>,
     },
     /// The list argument, or a read-only copy of it when it was declared with wider elements than
@@ -1087,7 +1087,7 @@ fn view_targets<'a>(modules: &'a [&'a LinModule]) -> impl Iterator<Item = ViewTa
         Instruction::CallIntrinsic { intrinsic: Intrinsic::FromJson { view: true, target, named_defs, .. }, .. } => {
             Some((&**target, named_defs.as_slice()))
         }
-        Instruction::CallIntrinsic { intrinsic: Intrinsic::Narrow { target, .. }, .. } => Some((&**target, &[][..])),
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::Narrow { target, .. } | Intrinsic::ConvertContainer { target }, .. } => Some((&**target, &[][..])),
         _ => None,
     })
 }
