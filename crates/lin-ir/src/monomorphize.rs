@@ -54,7 +54,7 @@ const GENERIC_TV_BASE: u32 = 9001;
 
 /// True if `ty` mentions any quantified generic TypeVar (≥ `GENERIC_TV_BASE`, excluding the
 /// `u32::MAX` AnyVal wildcard). Such a type is unresolved-polymorphic and must be specialized.
-fn mentions_generic_tv(ty: &Type) -> bool {
+pub(crate) fn mentions_generic_tv(ty: &Type) -> bool {
     match ty {
         Type::TypeVar(id) => *id >= GENERIC_TV_BASE && *id != u32::MAX,
         Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => mentions_generic_tv(t),
@@ -1115,6 +1115,8 @@ fn monomorphize_inner(
         lifted_by_lambda: HashMap::new(),
         current_source: None,
         current_origin: None,
+        current_literal: HashMap::new(),
+        literal_call_types: module.literal_call_types.clone(),
         local_intrinsics: module.intrinsics.clone(),
         aliases,
         specs: HashMap::new(),
@@ -1195,6 +1197,12 @@ fn monomorphize_inner(
         };
         let generic_sites = collect_generic_operand_sites(&func);
         let records = widened_record_params(&func, &subs);
+        let literal = &state.specs[&key].literal;
+        if !literal.is_empty() {
+            let mut checked = subs.clone();
+            checked.extend(literal.clone());
+            subst_checked_types(&mut func, &checked);
+        }
         subst_expr(&mut func, &subs);
         prune_dead_type_arms(&mut func);
         share_narrowed_records(&mut func, &|f, i| {
@@ -1270,11 +1278,13 @@ fn monomorphize_inner(
         state.current_spec = Some(key.clone());
         state.current_source = Some(generic_slot);
         state.current_origin = origin.clone();
+        state.current_literal = state.specs[&key].literal.clone();
         state.drain_key = Some(key.clone());
         rewrite_expr(&mut func, &mut state);
         state.drain_key = None;
         state.current_source = None;
         state.current_origin = None;
+        state.current_literal.clear();
         state.current_spec = None;
         // #508 backstop: the substituted body must be well typed at its concrete types. A violation
         // is a type error at the outermost instantiating call in this module.
@@ -2374,6 +2384,11 @@ struct MonoState<'a> {
     /// Source function and origin module of the spec body currently being re-rewritten.
     current_source: Option<usize>,
     current_origin: Option<String>,
+    /// The type parameters of the specialisation being built that it tests or converts to at a
+    /// literal type, which `subs` holds erased.
+    current_literal: HashMap<u32, Type>,
+    /// This module's `literal_call_types`; an imported body's are in `imports`.
+    literal_call_types: HashMap<Span, Vec<Type>>,
     /// The module's own intrinsic slot table (`TypedModule::intrinsics`).
     local_intrinsics: HashMap<usize, String>,
     /// Alias slot -> underlying generic slot (`val f = id`).
@@ -2452,6 +2467,8 @@ struct SpecInfo {
     slot: usize,
     name: String,
     subs: HashMap<u32, Type>,
+    /// The parameters of `subs` whose tests and conversions use a literal type.
+    literal: HashMap<u32, Type>,
     /// The call that first instantiated this specialisation, and the specialisation that call sits
     /// in (`None`: the module's own code). Reported when the body fails `mono_verify`.
     site: Span,
@@ -3446,7 +3463,9 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     // boxed array; a typed `Pt[]` local/param keeps its packed fast path untouched.
                     if receiver_mutator_over_boxed_indexed_array(&g_name(state, gslot), args) {
                         for v in subs.values_mut() {
-                            if mentions_sealed(v) || mentions_named(v) {
+                            // A list of a discriminated union holds its nodes and is never packed; the
+                            // dynamic path would store a copy of the value as a map.
+                            if (mentions_sealed(v) || mentions_named(v)) && !Type::sum_type_or_null(v) {
                                 *v = Type::TypeVar(u32::MAX);
                             }
                         }
@@ -3691,7 +3710,12 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         };
                         let callback_devirt = callback_within_allowance(state, gslot, &subs, callback_devirt)
                             .filter(|_| !call_is_partial_app);
-                        let key = instantiation_key(gslot, &subs, &callback_devirt);
+                        let mut key = instantiation_key(gslot, &subs, &callback_devirt);
+                        let literal = literal_args(state, gslot, *span, &subs);
+                        if !literal.is_empty() {
+                            key.1.extend(literal.iter().map(|(id, t)| (*id, format!("literal {:?}", t.erase_lambda_sets()))));
+                            key.1.sort();
+                        }
                         let known = state.specs.contains_key(&key);
                         let count = *state.per_generic_count.get(&gslot).unwrap_or(&0);
                         if known
@@ -3701,7 +3725,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         {
                             let base_name = g_name(state, gslot);
                             let site = expr.span();
-                            let spec_slot = native_spec_slot(state, gslot, &base_name, key, subs.clone(), callback_devirt.clone(), site);
+                            let spec_slot = native_spec_slot(state, gslot, &base_name, key, subs.clone(), literal, callback_devirt.clone(), site);
                             let dropped = callback_devirt.as_ref().filter(|_| spec_drops_callback_param(&base_name, state.generics.get(&gslot).and_then(|g| g.origin.as_deref())));
                             if let (Some(cb), TypedExpr::Call { args, .. }) = (dropped, &mut *expr) {
                                 args.remove(cb.param_index);
@@ -3785,7 +3809,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                             let key = instantiation_key(fn_slot, &subs, &Some(cb.clone()));
                             {
                                 let base_name = g_name(state, fn_slot);
-                                let spec_slot = native_spec_slot(state, fn_slot, &base_name, key, subs, Some(cb.clone()), devirt_site);
+                                let spec_slot = native_spec_slot(state, fn_slot, &base_name, key, subs, HashMap::new(), Some(cb.clone()), devirt_site);
                                 let drops = spec_drops_callback_param(&base_name, None);
                                 if let TypedExpr::Call { func, args, .. } = expr {
                                     if let TypedExpr::LocalGet { slot, ty, .. } = func.as_mut() {
@@ -4609,6 +4633,7 @@ fn native_spec_slot(
     base_name: &str,
     key: SpecKey,
     subs: HashMap<u32, Type>,
+    literal: HashMap<u32, Type>,
     callback_devirt: Option<CallbackDevirt>,
     site: Span,
 ) -> usize {
@@ -4634,6 +4659,9 @@ fn native_spec_slot(
     if state.specs.values().any(|info| info.name == name && info.generic_slot != gslot) {
         name = format!("{}__g{}", name, gslot);
     }
+    if !literal.is_empty() {
+        name = format!("{}__lit{}", name, s);
+    }
     let lambda_keyed = callback_devirt.as_ref().is_some_and(|cb| state.lifted_slots.contains(&cb.l_slot));
     let callback_keyed = callback_devirt.is_some();
     if callback_keyed {
@@ -4644,7 +4672,7 @@ fn native_spec_slot(
     }
     state.specs.insert(
         key.clone(),
-        SpecInfo { generic_slot: gslot, slot: s, name, subs, site, parent: state.current_spec.clone(), callback_devirt },
+        SpecInfo { generic_slot: gslot, slot: s, name, subs, literal, site, parent: state.current_spec.clone(), callback_devirt },
     );
     if lambda_keyed {
         *state.lambda_spec_count.entry(gslot).or_insert(0) += 1;
@@ -5269,6 +5297,109 @@ fn collect_quantified_ids(ty: &Type, out: &mut std::collections::HashSet<u32>) {
 // Type substitution over a TypedExpr tree (used to build specialized bodies)
 // ---------------------------------------------------------------------------
 
+/// The type parameters of `gslot`, called at `span`, that need a specialisation of their own: the
+/// call binds them to a type literal-union erasure changes, and the body tests or converts to one.
+fn literal_args(state: &MonoState<'_>, gslot: usize, span: Span, subs: &HashMap<u32, Type>) -> HashMap<u32, Type> {
+    let table = match &state.current_origin {
+        Some(origin) => state.imports.get(origin).map(|m| &m.literal_call_types),
+        None => Some(&state.literal_call_types),
+    };
+    let (Some(types), Some(generic)) = (table.and_then(|t| t.get(&span)), state.generics.get(&gslot)) else {
+        return HashMap::new();
+    };
+    let TypedExpr::Function { params, .. } = &generic.func else { return HashMap::new() };
+    let mut literal = HashMap::new();
+    for (p, t) in params.iter().zip(types) {
+        collect_subs(&p.ty, &subst_type(t, &state.current_literal), &mut literal);
+    }
+    literal.retain(|id, t| {
+        !t.contains_generic_var()
+            && crate::lit_erase::erase_type(t) != *t
+            && subs.get(id).is_some_and(|erased| erased != t)
+    });
+    if literal.is_empty() {
+        return literal;
+    }
+    let checks = checks_type_params(&generic.func, generic.origin.as_deref(), state, &mut HashSet::new());
+    if checks { literal } else { HashMap::new() }
+}
+
+/// Whether `func`, a function of the module `origin` names, tests or converts to one of its type
+/// parameters, itself or through a generic function it passes one on to.
+fn checks_type_params(
+    func: &TypedExpr,
+    origin: Option<&str>,
+    state: &MonoState<'_>,
+    seen: &mut HashSet<(Option<String>, usize)>,
+) -> bool {
+    if is_type_param_check(func) {
+        return true;
+    }
+    let mut found = false;
+    if let TypedExpr::Call { func: callee, span, .. } = func {
+        let table = match origin {
+            Some(o) => state.imports.get(o).map(|m| &m.literal_call_types),
+            None => Some(&state.literal_call_types),
+        };
+        let passes_on = table
+            .and_then(|t| t.get(span))
+            .is_some_and(|types| types.iter().any(Type::contains_generic_var));
+        if let (true, TypedExpr::LocalGet { slot, .. }) = (passes_on, callee.as_ref()) {
+            if seen.insert((origin.map(String::from), *slot)) {
+                found = match origin {
+                    None => state
+                        .generics
+                        .get(slot)
+                        .is_some_and(|g| checks_type_params(&g.func, g.origin.as_deref(), state, seen)),
+                    Some(o) => function_at_slot(state, o, *slot)
+                        .is_some_and(|(f, o)| checks_type_params(&f, Some(&o), state, seen)),
+                };
+            }
+        }
+    }
+    for_each_child(func, &mut |c| found = found || checks_type_params(c, origin, state, seen));
+    found
+}
+
+/// The function bound to `slot` in the imported module `origin`, and the module that defines it.
+fn function_at_slot(state: &MonoState<'_>, origin: &str, slot: usize) -> Option<(TypedExpr, String)> {
+    state.imports.get(origin)?.statements.iter().find_map(|s| match s {
+        TypedStmt::Val { slot: bound, value: value @ TypedExpr::Function { .. }, .. } if *bound == slot => {
+            Some((value.clone(), origin.to_string()))
+        }
+        TypedStmt::Import { path, bindings, .. } => {
+            let b = bindings.iter().find(|b| b.slot == slot)?;
+            let func = find_exported_fn(state.imports.get(path)?, &b.name, b.symbol.as_deref())?;
+            Some((func, path.clone()))
+        }
+        _ => None,
+    })
+}
+
+fn pattern_names_type_param(pattern: &TypedPattern) -> bool {
+    match pattern {
+        TypedPattern::TypeCheck(t, _) | TypedPattern::TypeCheckDeep(t, ..) => t.contains_generic_var(),
+        TypedPattern::Object { fields, .. } => {
+            fields.iter().any(|f| f.type_test.as_deref().is_some_and(pattern_names_type_param))
+        }
+        TypedPattern::Array { elements, .. } => elements.iter().any(pattern_names_type_param),
+        _ => false,
+    }
+}
+
+/// Whether `expr` itself tests or converts to one of its function's type parameters.
+fn is_type_param_check(expr: &TypedExpr) -> bool {
+    match expr {
+        TypedExpr::Is { pattern, .. } => pattern_names_type_param(pattern),
+        TypedExpr::Match { arms, .. } => arms.iter().any(|arm| match &arm.pattern {
+            TypedMatchPattern::Is(p) | TypedMatchPattern::Has(p) => pattern_names_type_param(p),
+            TypedMatchPattern::Else => false,
+        }),
+        TypedExpr::FromJson { check: true, target, .. } => target.contains_generic_var(),
+        _ => false,
+    }
+}
+
 /// Specialising puts a concrete type into `is T`, which the checker built as a bare tag test on the
 /// type variable: make it the test `is` of that type makes when written out.
 fn deepen_type_tests(expr: &mut TypedExpr, env: &lin_check::env::TypeEnv) {
@@ -5298,6 +5429,22 @@ fn deepen_type_tests(expr: &mut TypedExpr, env: &lin_check::env::TypeEnv) {
         _ => {}
     }
     for_each_child_mut(expr, &mut |c| deepen_type_tests(c, env));
+}
+
+/// The literal types of a specialisation, in the places that test a value or convert it: the rest of
+/// the body is held at the erased types.
+fn subst_checked_types(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
+    match expr {
+        TypedExpr::Is { pattern, .. } => subst_pattern(pattern, subs),
+        TypedExpr::Match { arms, .. } => {
+            for arm in arms.iter_mut() {
+                subst_match_pattern(&mut arm.pattern, subs);
+            }
+        }
+        TypedExpr::FromJson { check: true, target, .. } => *target = subst_type(target, subs),
+        _ => {}
+    }
+    for_each_child_mut(expr, &mut |c| subst_checked_types(c, subs));
 }
 
 /// Substitute the quantified TypeVars in a `match`-arm pattern (`is T` / `has T`). Only the

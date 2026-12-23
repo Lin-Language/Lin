@@ -233,6 +233,75 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value().into_int_value()
     }
 
+    /// `lin_string_eq(a, b)`, answering here when the pointers are the same or the lengths or last
+    /// bytes differ. Either side may be null.
+    fn emit_string_eq(
+        &mut self,
+        a: inkwell::values::PointerValue<'ctx>,
+        b: inkwell::values::PointerValue<'ctx>,
+    ) -> inkwell::values::IntValue<'ctx> {
+        use inkwell::IntPredicate::EQ;
+        let ctx = self.context;
+        let bool_ty = ctx.bool_type();
+        let i8_ty = ctx.i8_type();
+        let i32_ty = ctx.i32_type();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let entry_bb = self.builder.get_insert_block().unwrap();
+        let [null_bb, len_bb, last_bb, call_bb, done_bb] =
+            ["seq_null", "seq_len", "seq_last", "seq_call", "seq_done"].map(|n| ctx.append_basic_block(llvm_fn, n));
+
+        let same = self.builder.int_compare(EQ, a, b, "seq_same");
+        self.builder.conditional_branch(same, done_bb, null_bb);
+
+        self.builder.position_at_end(null_bb);
+        let a_null = self.builder.int_compare(EQ, a, a.get_type().const_null(), "seq_anull");
+        let b_null = self.builder.int_compare(EQ, b, b.get_type().const_null(), "seq_bnull");
+        let either = self.builder.or(a_null, b_null, "seq_isnull");
+        self.builder.conditional_branch(either, done_bb, len_bb);
+
+        self.builder.position_at_end(len_bb);
+        let len_of = |this: &mut Self, p: inkwell::values::PointerValue<'ctx>| {
+            let ptr = unsafe { this.builder.gep(i8_ty, p, &[i32_ty.const_int(4, false)], "seq_lenp") };
+            this.builder.load(i32_ty, ptr, "seq_n").into_int_value()
+        };
+        let (len, b_len) = (len_of(self, a), len_of(self, b));
+        let len_same = self.builder.int_compare(EQ, len, b_len, "seq_lenok");
+        let nonempty = self.builder.int_compare(inkwell::IntPredicate::NE, len, i32_ty.const_zero(), "seq_nonempty");
+        let compare_last = self.builder.and(len_same, nonempty, "seq_haslast");
+        self.builder.conditional_branch(compare_last, last_bb, done_bb);
+
+        self.builder.position_at_end(last_bb);
+        let offset = self.builder.int_add(len, i32_ty.const_int(15, false), "seq_off");
+        let last_of = |this: &mut Self, p: inkwell::values::PointerValue<'ctx>| {
+            let ptr = unsafe { this.builder.gep(i8_ty, p, &[offset], "seq_lastp") };
+            this.builder.load(i8_ty, ptr, "seq_lastb").into_int_value()
+        };
+        let (x, y) = (last_of(self, a), last_of(self, b));
+        let last_same = self.builder.int_compare(EQ, x, y, "seq_lasteq");
+        self.builder.conditional_branch(last_same, call_bb, done_bb);
+
+        self.builder.position_at_end(call_bb);
+        let called = self.builder
+            .call(self.rt.string_eq, &[a.into(), b.into()], "seq")
+            .try_as_basic_value()
+            .unwrap_basic()
+            .into_int_value();
+        let call_end_bb = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(done_bb);
+
+        self.builder.position_at_end(done_bb);
+        let phi = self.builder.phi(bool_ty, "seq_res");
+        phi.add_incoming(&[
+            (&bool_ty.const_int(1, false), entry_bb),
+            (&bool_ty.const_zero(), null_bb),
+            // Equal lengths reaching here without a last byte to compare are both empty.
+            (&len_same, len_bb),
+            (&bool_ty.const_zero(), last_bb),
+            (&called, call_end_bb),
+        ]);
+        phi.as_basic_value().into_int_value()
+    }
+
     /// Inline `lin_string_eq(p, lit)` for a constant literal: pointer identity, null, length, then a
     /// constant-width byte compare (one or two integer loads up to 16 bytes, `memcmp` beyond).
     /// `p` may be null (a null never equals a string), exactly as in `lin_string_eq`.
@@ -396,11 +465,7 @@ impl<'ctx> Codegen<'ctx> {
             } else if let Some(bytes) = lit_of(self, lv) {
                 self.emit_string_eq_literal(rv.into_pointer_value(), lv.into_pointer_value(), bytes.as_bytes())
             } else {
-                self.builder
-                    .call(self.rt.string_eq, &[lv.into(), rv.into()], "seq")
-                    .try_as_basic_value()
-                    .unwrap_basic()
-                    .into_int_value()
+                self.emit_string_eq(lv.into_pointer_value(), rv.into_pointer_value())
             }
         } else if matches!(ty, Type::Object { .. } | Type::Map { .. }) {
             // Structural object/map equality via runtime (order-independent). Phase 2: open objects

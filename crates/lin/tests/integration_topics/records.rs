@@ -12384,6 +12384,104 @@ print(toString(out))
     }
 }
 
+const SPREAD_OF_RECORDS: &str = r#"
+import { print } from "std/io"
+import { range, reduce, map } from "std/iter"
+import { keys } from "std/object"
+import { push } from "std/array"
+type N = { "k": Int32 }
+type P = { "x": Int32, "name": String, "tags": String[], "n": N, "o": Int32 | Null }
+type Q = { "x": Int32, "extra": String }
+val mk = (i: Int32): P => { "x": i, "name": "p${i}", "tags": ["t${i}"], "n": { "k": i }, "o": null }
+val poke = (w: P): Int32 =>
+  w["name"] = "poked"
+  w["x"] = 99
+  return 7
+val after = (w: P): P => { ...w, "x": poke(w) }
+val before = (w: P): P => { "x": poke(w), ...w }
+val p = mk(1)
+print("${after(p)} ${p["name"]}")
+print("${before(mk(2))}")
+val p3 = mk(3)
+val c = { ...p3, "o": 5 }
+p3["n"]["k"] = 30
+push(p3["tags"], "more")
+print("${c}")
+val n: N = { "k": 4 }
+val d = { ...p3, "n": n }
+n["k"] = 40
+print("${d["n"]["k"]}")
+val q: Q = { "x": 8, "extra": "q" }
+print("${{ ...q, ...mk(6) }}")
+print("${keys({ "zz": 1, ...q, "aa": 2 })}")
+var v: P = mk(7)
+val i = { ...v, "x": (v = mk(8))["x"] }
+print("${i["name"]} ${i["x"]} ${v["name"]}")
+val acc = range(0, 200).reduce(mk(0), (acc, r) => { ...acc, "x": acc["x"] + r, "name": "n${r}" })
+print("${acc["x"]} ${acc["name"]}")
+val named = range(0, 50).map(k => mk(k)).map(w => { ...w, "name": "${w["name"]}!" })
+print("${named[49]["name"]}")
+"#;
+
+#[test]
+fn test_a_spread_of_records_reads_each_field_where_the_spread_is_written() {
+    let expected = [
+        r#"{"x": 7, "name": "p1", "tags": ["t1"], "n": {"k": 1}, "o": null} poked"#,
+        r#"{"x": 99, "name": "poked", "tags": ["t2"], "n": {"k": 2}, "o": null}"#,
+        r#"{"x": 3, "name": "p3", "tags": ["t3", "more"], "n": {"k": 30}, "o": 5}"#,
+        "40",
+        r#"{"x": 6, "extra": "q", "name": "p6", "tags": ["t6"], "n": {"k": 6}, "o": null}"#,
+        r#"["zz", "x", "extra", "aa"]"#,
+        "p7 8 p8",
+        "19900 n199",
+        "p49!",
+    ];
+    assert_eq!(run(SPREAD_OF_RECORDS), expected);
+    if let Some(out) = run_asan_case(SPREAD_OF_RECORDS, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// The record a spread builds is written field by field, not merged through a map.
+#[test]
+fn test_a_spread_of_records_builds_the_record_without_a_map() {
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+type P = { "x": Int32, "name": String }
+val named = (p: P): P => { ...p, "x": p["x"] + 1 }
+val moved = (ps: P[]): P[] => ps.map(w => { ...w, "name": "m" })
+val q = { ...named({ "x": 1, "name": "a" }), "extra": 2 }
+print("${moved([named(q)])[0]["x"]} ${q["extra"]}")
+"#,
+    );
+    assert!(!ir.contains("call void @lin_map_merge"), "a spread of records went through a map");
+    // Overriding a nullable field, with a value, null or the recursive record itself.
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+type P = { "x": Int32, "o": Int32 | Null, "next": P | Null }
+val set = (p: P): P => { ...p, "o": 5 }
+val clear = (p: P): P => { ...p, "o": null }
+val link = (p: P, q: P): P => { ...p, "next": q }
+val p: P = { "x": 1, "o": null, "next": null }
+print("${set(p)} ${clear(set(p))} ${link(p, p)}")
+"#,
+    );
+    assert!(!ir.contains("call void @lin_map_merge"), "a nullable override went through a map");
+    // A reducer that adds a key to a map still takes the old map over instead of copying it.
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+import { reduce } from "std/iter"
+val words = ["a", "b", "a"].reduce({}, (m: { String: Int32 }, k) => { ...m, [k]: (m[k] ?? 0) + 1 })
+print("${words}")
+"#,
+    );
+    assert!(ir.contains("@lin_map_take"), "a map accumulator is no longer grown in place");
+}
+
 // #1204: a record given to a literal beside a spread, or under a computed key, is the same record.
 #[test]
 fn test_a_record_given_beside_a_spread_is_shared() {
@@ -12656,4 +12754,482 @@ nul(null)
     if let Some(out) = run_asan_case(src, true, true) {
         assert_eq!(out, want);
     }
+}
+
+/// Order of evaluation, sharing, field types and sources of each kind, for literals that spread.
+const SPREAD_KINDS: &str = r#"
+import { print } from "std/io"
+import { range, reduce, map, for } from "std/iter"
+import { push } from "std/array"
+import { async, await } from "std/async"
+type N = { "k": Int32 }
+type A = { "x": Int32, "n": N, "l": Int32[], "m": { String: Int32 }, "f": (Int32) => Int32 }
+type H = { "h": Int32 }
+val f = () =>
+  print("f")
+  return { "a": 1, "b": 2 }
+val g = () =>
+  print("g")
+  return 10
+val h = () =>
+  print("h")
+  return { "b": 20, "c": 30 }
+print("${{ ...f(), "x": g(), ...h() }}")
+print("${{ "b": g(), ...h() }}")
+print("${{ ...h(), "b": g(), "b": g() + 1 }}")
+val mk = (i: Int32): A => { "x": i, "n": { "k": i }, "l": [i], "m": { "a": i }, "f": (z: Int32) => z + i }
+val src = mk(1)
+val c = { ...src, "x": 2 }
+c["n"]["k"] = 100
+push(c["l"], 100)
+c["m"]["a"] = 100
+c["x"] = 3
+print("${src["x"]} ${src["n"]} ${src["l"]} ${src["m"]} ${c["f"](1)} ${c["f"] == src["f"]} ${c["n"] == src["n"]}")
+var p: A = mk(0)
+range(0, 1000).for(i => p = { ...p, "x": p["x"] + 1 })
+print("${p["x"]} ${p["l"]}")
+type U = { "u": Int32 | String, "o": Int32 | Null, "w": Int64, "r": N | Null, "j": AnyVal, "uv": N | H, "fl": Float64 }
+val base: U = { "u": 1, "o": null, "w": 1, "r": null, "j": 1, "uv": { "h": 1 }, "fl": 1.0 }
+val n: N = { "k": 7 }
+val over = (b: U, rec: N): U => { ...b, "u": "s", "o": 5, "w": 3000000000, "r": rec, "j": rec, "uv": rec, "fl": 2.0 }
+val o = over(base, n)
+n["k"] = 8
+print("${o}")
+print("${base}")
+val o2: U = { ...o, "o": null, "r": null, "u": 2 }
+print("${o2}")
+val keep: U = { ...o, "w": 4000000000 }
+n["k"] = 9
+print("${keep} ${o}")
+type Wide = { "x": Int32, "extra": N }
+val w: Wide = { "x": 5, "extra": { "k": 5 } }
+type Narrow = { "x": Int32 }
+val nar: Narrow = { ...w, "x": 6 }
+print("${nar}")
+val both = { ...w, ...n }
+w["extra"]["k"] = 55
+print("${both}")
+val un = (s: A | Wide) => { ...s, "x": 9 }
+print("${un(w)}")
+val fromMap: { String: Int32 } = { "x": 1 }
+print("${{ ...fromMap, "y": 2 }}")
+val any: AnyVal = { "x": 1, "z": 2 }
+print("${{ ...any, "x": 3 }} ${{ ...w, ...any }}")
+type Tree = { "l": Tree | Null, "v": Int32 }
+val leaf: Tree = { "l": null, "v": 1 }
+val t: Tree = { ...leaf, "l": leaf }
+val t2 = range(0, 100).reduce(t, (acc, i) => { ...acc, "v": i })
+val t3: Tree = { ...t2, "l": t2 }
+leaf["v"] = 42
+print("${t3}")
+val gen = <T>(v: T) => { ...v, "added": 1 }
+print("${gen(w)} ${gen(n)}")
+val wrap = <T>(v: T): { "v": T } => { ...{ "v": v } }
+val gw = wrap(n)
+n["k"] = 10
+print("${gw}")
+val threaded = (v: Wide) =>
+  val spread = { ...v, "x": 71 }
+  val bg = async(() => { ...spread, "x": 70 })
+  val bg2 = async(() => spread["x"] + spread["extra"]["k"])
+  print("${await(bg)} ${await(bg2)}")
+  return { ...await(bg), "x": 72 }
+print("${threaded(w)}")
+val acc = range(0, 100).reduce({ "a": 0 }, (acc, i) => { ...acc, "a": acc["a"] + i })
+print("${acc}")
+val words = ["a", "b", "a"].reduce({}, (m: { String: Int32 }, k) => { ...m, [k]: (m[k] ?? 0) + 1 })
+print("${words}")
+"#;
+
+#[test]
+fn test_a_spread_literal_keeps_order_sharing_and_field_types() {
+    let expected = [
+        r#"f"#,
+        r#"g"#,
+        r#"h"#,
+        r#"{"a": 1, "b": 20, "x": 10, "c": 30}"#,
+        r#"g"#,
+        r#"h"#,
+        r#"{"b": 20, "c": 30}"#,
+        r#"h"#,
+        r#"g"#,
+        r#"g"#,
+        r#"{"b": 11, "c": 30}"#,
+        r#"1 {"k": 100} [1, 100] {"a": 100} 2 true true"#,
+        r#"1000 [0]"#,
+        r#"{"u": "s", "o": 5, "w": 3000000000, "r": {"k": 8}, "j": {"k": 8}, "uv": {"k": 8}, "fl": 2.0}"#,
+        r#"{"u": 1, "o": null, "w": 1, "r": null, "j": 1, "uv": {"h": 1}, "fl": 1.0}"#,
+        r#"{"u": 2, "o": null, "w": 3000000000, "r": null, "j": {"k": 8}, "uv": {"k": 8}, "fl": 2.0}"#,
+        r#"{"u": "s", "o": 5, "w": 4000000000, "r": {"k": 9}, "j": {"k": 9}, "uv": {"k": 9}, "fl": 2.0} {"u": "s", "o": 5, "w": 3000000000, "r": {"k": 9}, "j": {"k": 9}, "uv": {"k": 9}, "fl": 2.0}"#,
+        r#"{"x": 6}"#,
+        r#"{"x": 5, "extra": {"k": 55}, "k": 9}"#,
+        r#"{"x": 9, "extra": {"k": 55}}"#,
+        r#"{"x": 1, "y": 2}"#,
+        r#"{"x": 3, "z": 2} {"x": 1, "extra": {"k": 55}, "z": 2}"#,
+        r#"{"l": {"l": {"l": null, "v": 42}, "v": 99}, "v": 99}"#,
+        r#"{"x": 5, "extra": {"k": 55}, "added": 1} {"k": 9, "added": 1}"#,
+        r#"{"v": {"k": 10}}"#,
+        r#"{"x": 70, "extra": {"k": 55}} 126"#,
+        r#"{"x": 72, "extra": {"k": 55}}"#,
+        r#"{"a": 4950}"#,
+        r#"{"a": 2, "b": 1}"#,
+    ];
+    assert_eq!(run(SPREAD_KINDS), expected);
+    // Under AddressSanitizer with leak detection and the exact ownership verifier.
+    if let Some(out) = run_asan_case(SPREAD_KINDS, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// Spread literals whose record is converted to another layout, or holds a recursive record.
+const SPREAD_CONVERTED: &str = r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+type V = { "k": Int32 }
+type G = { "g": V, "x": Int32 }
+type Box = { "g": V | { String: String }, "x": Int32 }
+type Bn = { "g": V | Null, "x": Int32 }
+type Ba = { "g": AnyVal, "x": Int32 }
+val show = (l: String, b: AnyVal, v: V) => print("${l} ${b} ${v}")
+val a: G = { "g": { "k": 0 }, "x": 1 }
+val v1: V = { "k": 1 }
+val xs: Box[] = [v1].map(p => { ...a, "g": p })
+v1["k"] = 100
+show("lambda box", xs, v1)
+val v2: V = { "k": 2 }
+val ys = [v2].map((p: V): Box => { ...a, "g": p })
+v2["k"] = 200
+show("lambda ret box", ys, v2)
+val v3: V = { "k": 3 }
+val zs = [v3].map((p: V): Bn => { ...a, "g": p })
+v3["k"] = 300
+show("lambda ret null", zs, v3)
+val v4: V = { "k": 4 }
+val ws = [v4].map((p: V): Ba => { ...a, "g": p })
+v4["k"] = 400
+show("lambda ret any", ws, v4)
+val v5: V = { "k": 5 }
+val f = (p: V, c: Boolean): Box => if c then { ...a, "g": p } else { ...a, "x": 2 }
+val bx = f(v5, true)
+v5["k"] = 500
+show("if branch", bx, v5)
+val v6: V = { "k": 6 }
+val pre = { ...a, "g": v6 }
+val g2: Bn = { ...pre }
+v6["k"] = 600
+show("respread", g2, v6)
+type T = { "l": T | Null, "v": Int32 }
+val leaf: T = { "l": null, "v": 1 }
+val t: T = { ...leaf, "l": leaf }
+val u: T = { ...t, "l": null }
+leaf["v"] = 9
+print("${t} ${u}")
+"#;
+
+#[test]
+fn test_a_record_in_a_spread_literal_is_shared_where_it_is_converted() {
+    let expected = [
+        r#"lambda box [{"g": {"k": 100}, "x": 1}] {"k": 100}"#,
+        r#"lambda ret box [{"g": {"k": 200}, "x": 1}] {"k": 200}"#,
+        r#"lambda ret null [{"g": {"k": 300}, "x": 1}] {"k": 300}"#,
+        r#"lambda ret any [{"g": {"k": 400}, "x": 1}] {"k": 400}"#,
+        r#"if branch {"g": {"k": 500}, "x": 1} {"k": 500}"#,
+        r#"respread {"g": {"k": 600}, "x": 1} {"k": 600}"#,
+        r#"{"l": {"l": null, "v": 9}, "v": 1} {"l": null, "v": 1}"#,
+    ];
+    assert_eq!(run(SPREAD_CONVERTED), expected);
+    // Under AddressSanitizer with leak detection and the exact ownership verifier.
+    if let Some(out) = run_asan_case(SPREAD_CONVERTED, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
+fn test_find_over_records_keeps_the_record_its_predicate_tested() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, for, find } from "std/iter"
+import { push, set, length } from "std/array"
+type R = { "id": Int32, "name": String }
+val mk = (i: Int32): R => { "id": i, "name": "n${i}" }
+val rows = (): R[] => range(0, 5).map(i => mk(i))
+val show = (r: R | Null): String =>
+  return match r
+    is Null => "null"
+    else => "${r["id"]} ${r["name"]}"
+val plain = (xs: R[], n: Int32) =>
+  print("plain ${show(xs.find(p => p["id"] == n))}")
+val byIndex = (xs: R[]) =>
+  print("index ${show(xs.find((p, i) => i == 3 && p["name"] == "n3"))}")
+val replacing = (xs: R[]) =>
+  val f = xs.find(p =>
+    set(xs, p["id"] % 5, mk(p["id"] + 100))
+    return p["id"] >= 2
+  )
+  print("replaced ${show(f)} ${xs[2]["id"]}")
+val replacedThenRead = (xs: R[]) =>
+  val f = xs.find(p =>
+    val id = p["id"]
+    set(xs, id % 5, mk(id + 100))
+    return id == 2 && p["name"] == "n2"
+  )
+  print("after ${show(f)}")
+val growing = (xs: R[]) =>
+  val f = xs.find(p =>
+    if xs.length() < 40 then push(xs, mk(xs.length()))
+    return p["id"] == 9
+  )
+  print("grown ${show(f)} ${xs.length()}")
+val kept = (): R | Null =>
+  val xs = rows()
+  return xs.find(p => p["id"] == 4)
+plain(rows(), 2)
+plain(rows(), 9)
+byIndex(rows())
+replacing(rows())
+replacedThenRead(rows())
+growing(rows())
+print(show(kept()))
+"#;
+    assert_eq!(
+        run_rc_strict(program),
+        [
+            "plain 2 n2",
+            "plain null",
+            "index 3 n3",
+            "replaced 2 n2 102",
+            "after 2 n2",
+            "grown null 10",
+            "4 n4",
+        ]
+    );
+    run_asan_case(program, true, true);
+}
+
+#[test]
+fn test_find_over_records_reads_in_place() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, flatMap, filter, find, for, take } from "std/iter"
+type R = { "id": Int32 }
+val rows: R[] = range(0, 10).map(i => { "id": i })
+val lookup = (xs: R[], n: Int32): R | Null => xs.find(p => p["id"] == n)
+val found = lookup(rows, 3)
+print(toString(found))
+"#,
+    );
+    let body: Vec<&str> = ir
+        .lines()
+        .skip_while(|l| !(l.starts_with("define") && l.contains("@lookup(")))
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(!body.is_empty(), "@lookup was not found:\n{ir}");
+    let body = body.join("\n");
+    assert!(body.contains("sarr_fld"), "the predicate is not handed the record in place:\n{body}");
+}
+
+// A field written beside a spread is checked as the field of the record the literal is wanted as.
+const WRITTEN_BESIDE_A_SPREAD: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+type N = { "id": Int32, "m": { String: Int32 }, "w": Int64, "f": Float64, "xs": Float64[], "o": Int64 | Null }
+type H = { "inner": N, "n": Int32 }
+type U = { "tag": Int32, "w": Int64 }
+type V = { "name": String, "f": Float64 }
+type G<X> = { "v": X, "w": Int64 }
+type T = { "w": Int64 | String, "o": Int64 | Boolean }
+
+val n: N = { "id": 1, "m": { "a": 1 }, "w": 1, "f": 1.0, "xs": [1.5], "o": null }
+val ret = (p: N): N => { ...p, "w": 3, "o": 4 }
+val show = (p: N): String => "${p["w"]} ${p["f"]}"
+val generic = <X>(p: G<X>, x: X): G<X> => { ...p, "v": x, "w": 2 }
+val cond = (x: Boolean): N => if x then { ...n, "w": 13 } else { ...n, "w": 14 }
+
+print(toString({ ...n, "w": 2 }))
+val a: N = { ...n, "w": 2 }
+val b: N = { ...n, "f": 2 }
+val c: N = { ...n, "xs": [1, 2] }
+val d: N = { ...n, "m": { "z": 2 } }
+val e: N = { ...n, "m": {} }
+print(toString(a))
+print(toString(b))
+print(toString(c))
+print(toString(d))
+print(toString(e))
+print(toString(ret(n)))
+print(show({ ...n, "w": 4, "f": 4 }))
+val h: H = { "inner": n, "n": 0 }
+val nested: H = { ...h, "inner": { ...h["inner"], "w": 9 } }
+print(toString(nested["inner"]["w"]))
+val list: N[] = [{ ...n, "w": 5 }, { ...n, "f": 6 }]
+print("${list[0]["w"]} ${list[1]["f"]}")
+val byName: { String: N } = { "k": { ...n, "w": 7 } }
+print(toString(byName["k"]))
+val literal: N = { ...n, ...{ "w": 8, "f": 8 } }
+print(toString(literal))
+val hidden: N = { "w": 2, ...n }
+print(toString(hidden))
+val nullable: N | Null = { ...n, "w": 10 }
+val either: N | String = { ...n, "w": 11 }
+print(toString(nullable))
+print(toString(either))
+val u: U = { "tag": 1, "w": 1 }
+val oneOf: U | V = { ...u, "w": 12 }
+print(toString(oneOf))
+print(toString(generic({ "v": "s", "w": 1 }, "t")))
+val t: T = { "w": 1, "o": true }
+val t2: T = { ...t, "w": 2, "o": 3 }
+print(toString(t2))
+print(toString(cond(true)))
+type A = { "t": "a", "k": Tagged | Null, "w": Int64 }
+type B = { "t": "b", "k": Tagged | Null, "w": Int64 }
+type C = { "t": "c", "k": Tagged | Null, "w": Int64 }
+type Tagged = A | B | C
+val tagged: A = { "t": "a", "k": null, "w": 1 }
+val kept: Tagged = { ...tagged, "w": 2 }
+val retagged: Tagged = { ...tagged, "t": "b", "w": 3, "k": { ...tagged, "w": 4 } }
+val third: Tagged = { ...tagged, "t": "c", "w": 5 }
+print(toString(kept))
+print(toString(retagged))
+print(toString(third))
+"#;
+
+#[test]
+fn test_a_field_written_beside_a_spread_takes_the_expected_type() {
+    let rest = r#""xs": [1.5], "o": null}"#;
+    let n = |m: &str, w: i32, f: &str| format!(r#"{{"id": 1, "m": {m}, "w": {w}, "f": {f}, {rest}"#);
+    let a = r#"{"a": 1}"#;
+    let expected = [
+        n(a, 2, "1.0"),
+        n(a, 2, "1.0"),
+        n(a, 1, "2.0"),
+        n(a, 1, "1.0").replace("[1.5]", "[1.0, 2.0]"),
+        n(r#"{"z": 2}"#, 1, "1.0"),
+        n("{}", 1, "1.0"),
+        n(a, 3, "1.0").replace("null", "4"),
+        "4 4.0".to_string(),
+        "9".to_string(),
+        "5 6.0".to_string(),
+        n(a, 7, "1.0"),
+        n(a, 8, "8.0"),
+        n(a, 1, "1.0"),
+        n(a, 10, "1.0"),
+        n(a, 11, "1.0"),
+        r#"{"tag": 1, "w": 12}"#.to_string(),
+        r#"{"v": "t", "w": 2}"#.to_string(),
+        r#"{"w": 2, "o": 3}"#.to_string(),
+        n(a, 13, "1.0"),
+        r#"{"t": "a", "k": null, "w": 2}"#.to_string(),
+        r#"{"t": "b", "k": {"t": "a", "k": null, "w": 4}, "w": 3}"#.to_string(),
+        r#"{"t": "c", "k": null, "w": 5}"#.to_string(),
+    ];
+    assert_eq!(run(WRITTEN_BESIDE_A_SPREAD), expected);
+    if let Some(out) = run_asan_case(WRITTEN_BESIDE_A_SPREAD, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
+fn test_a_written_field_beside_a_spread_is_built_without_a_map() {
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+type N = { "id": Int32, "w": Int64, "f": Float64, "xs": Float64[] }
+val n: N = { "id": 1, "w": 1, "f": 1.0, "xs": [] }
+val a: N = { ...n, "w": 2 }
+val b: N = { ...a, "f": 2, "xs": [1] }
+val c: N = { ...b, ...{ "w": 3 } }
+print("${c}")
+"#,
+    );
+    assert!(!ir.contains("call void @lin_map_merge"), "a converted field went through a map");
+}
+
+#[test]
+fn test_a_wrong_field_beside_a_spread_is_named() {
+    let decls = r#"type N = { "id": Int32, "w": Int64, "m": { String: Int32 } }
+val n: N = { "id": 1, "w": 1, "m": {} }
+"#;
+    for (literal, field) in [
+        (r#"{ ...n, "w": "no" }"#, "field \"w\""),
+        (r#"{ ...n, "m": { "z": "no" } }"#, "field \"m\""),
+        (r#"{ ...n, ...{ "w": "no" } }"#, "field \"w\""),
+    ] {
+        let (ok, err) = check_source(&format!("{decls}val a: N = {literal}\n"));
+        assert!(!ok && err.contains(field), "{literal}: {err}");
+    }
+}
+
+/// Whether `lin check` accepts `source`, failing if it has not answered in 20 seconds.
+fn check_answers(source: &str) -> bool {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let path = ws.join(format!("target/lin_check_nested_{}_{id}.lin", std::process::id()));
+    fs::write(&path, source).unwrap();
+    let mut child = lin_cmd()
+        .args(["check", path.to_str().unwrap()])
+        .current_dir(&ws)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed().as_secs() >= 20 {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("check did not finish:\n{source}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let _ = fs::remove_file(&path);
+    status.success()
+}
+
+// Each level of a nested literal is checked a bounded number of times, whatever it is wanted as.
+#[test]
+fn test_deeply_nested_literals_are_checked_once_per_level() {
+    let tagged = r#"type A = { "t": "a", "k": T | Null, "w": Int64 }
+type B = { "t": "b", "k": T | Null, "w": Int64 }
+type C = { "t": "c", "k": T | Null, "w": Int64 }
+type T = A | B | C
+val a: A = { "t": "a", "k": null, "w": 1 }
+val id = <X>(x: X): X => x
+"#;
+    let record = r#"type T = { "k": T | Null, "w": Int64 }
+val a: T = { "k": null, "w": 1 }
+val id = (n: T): T => n
+"#;
+    let holders = r#"type T = { "k": T[], "m": { String: T }, "w": Int64 }
+val a: T = { "k": [], "m": {}, "w": 1 }
+"#;
+    // The declarations, the innermost value, and what goes around the value below.
+    let spreads = [
+        (record, "null", r#"{ ...a, "w": 2, "k": "#, " }"),
+        (tagged, "null", r#"{ ...a, "w": 2, "k": "#, " }"),
+        (tagged, "a", r#"{ ...id("#, r#"), "w": 2 }"#),
+        (holders, "a", r#"{ ...a, "w": 2, "k": ["#, "] }"),
+        (holders, "a", r#"{ ...a, "w": 2, "m": { "z": "#, " } }"),
+        (record, "a", r#"{ ...a, "w": 2, "k": id("#, ") }"),
+        (tagged, "null", r#"{ "t": "a", "w": 2, "k": "#, " }"),
+    ];
+    for (decls, innermost, before, after) in spreads {
+        let nested = |leaf: &str| {
+            let value = (0..30).fold(leaf.to_string(), |value, _| format!("{before}{value}{after}"));
+            format!("{decls}val x: T = {value}\n")
+        };
+        assert!(check_answers(&nested(innermost)), "{before}");
+        assert!(!check_answers(&nested(r#"{ ...a, "k": "no" }"#)), "a wrong value under {before}");
+    }
+    // Two records nothing tells apart: the mismatch is refuted against both at every level.
+    let alike = r#"type P = { "k": T | Null, "w": Int64 }
+type Q = { "k": T | Null, "w": Float64 }
+type T = P | Q
+"#;
+    let value = (0..30).fold("null".to_string(), |v, _| format!(r#"{{ "w": 2, "k": {v} }}"#));
+    assert!(!check_answers(&format!("{alike}val x: T = {value}\n")));
 }

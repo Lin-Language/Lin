@@ -1,0 +1,20 @@
+// Micro: walking a map's entries, and searching a list of strings.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, for, reduce, filter } from "std/iter"
+import { indexOf, length } from "std/array"
+import { entries } from "std/object"
+
+val counts: { String: Int32 } = {}
+range(0, 1000).for(i => counts["key-${i}"] = i)
+val words = range(0, 1000).map(i => "word-${i}")
+
+val sum = (m: { String: Int32 }): Int32 => entries(m).reduce(0, (a, e) => a + e[1])
+val odd = (m: { String: Int32 }): Int32 => length(entries(m).filter(e => e[1] % 2 == 1).map(e => e[0]))
+val search = (xs: String[], target: String): Int32 => xs.indexOf(target)
+
+var total = 0
+range(0, 500).for(_ =>
+  total = total + sum(counts) + odd(counts) + search(words, "word-${999}")
+)
+print(toString(total))

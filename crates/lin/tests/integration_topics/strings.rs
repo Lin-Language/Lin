@@ -1762,3 +1762,31 @@ print(both("", ""))
         ["true false true false", "true true true false false", "true/true", "true/false", "false/true", "false/false", "true/true"]
     );
 }
+
+#[test]
+fn test_equality_of_two_strings_known_only_at_run_time() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+import { indexOf } from "std/array"
+
+val built = (a: String, b: String): String => "${a}${b}"
+val xs = ["", "a", "ab", built("a", "b"), "ba", "k999", "k199", "é", "abc"]
+val opt: (String | Null)[] = [null, "a", built("", "")]
+val nul: String | Null = null
+val at = ["", "a", "ab", built("k", "999"), "é", "zz", "abd"].map(n => "${xs.indexOf(n)}/${opt.indexOf(n)}")
+print(toString(at))
+print(toString(xs.map(x => x == built("a", "b"))))
+print(toString(opt.map(x => x != nul)))
+print(toString(opt.indexOf(nul)))
+"#);
+    assert_eq!(
+        output,
+        [
+            r#"["0/2", "1/1", "2/-1", "5/-1", "7/-1", "-1/-1", "-1/-1"]"#,
+            "[false, false, true, true, false, false, false, false, false]",
+            "[false, true, true]",
+            "0",
+        ]
+    );
+}

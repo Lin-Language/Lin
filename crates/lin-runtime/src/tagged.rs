@@ -1120,6 +1120,52 @@ unsafe fn sort_perm_flat_numeric(arr: *const crate::array::LinArray, et: u8, n: 
     Some(out)
 }
 
+/// The keys of a comparator sort that is a difference of `Int32` keys, or `None` where two of them
+/// differ by more than an `Int32` holds: the comparator then wraps, and only it gives its order.
+unsafe fn difference_keys<'a>(arr: *const crate::array::LinArray) -> Option<&'a [i32]> {
+    if (*arr).elem_tag != TAG_INT32 {
+        return None;
+    }
+    let keys = std::slice::from_raw_parts((*arr).data as *const i32, (*arr).len as usize);
+    let (min, max) = keys.iter().fold((i32::MAX, i32::MIN), |(lo, hi), &k| (lo.min(k), hi.max(k)));
+    (keys.is_empty() || max as i64 - min as i64 <= i32::MAX as i64).then_some(keys)
+}
+
+/// A comparator sort by `a - b` (`b - a` when `descending`) of a flat `Int32` list, in place. Returns
+/// 0 and leaves the list alone where the comparator would overflow.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sort_by_difference(arr: *mut crate::array::LinArray, descending: i32) -> i32 {
+    if difference_keys(arr).is_none() {
+        return 0;
+    }
+    let keys = std::slice::from_raw_parts_mut((*arr).data as *mut i32, (*arr).len as usize);
+    if descending != 0 {
+        keys.sort_unstable_by(|a, b| b.cmp(a));
+    } else {
+        keys.sort_unstable();
+    }
+    1
+}
+
+/// [`lin_sort_by_difference`] for elements ordered by a key each: writes into `order`, a flat `Int32`
+/// list as long as `keys`, the positions in stable key order.
+#[no_mangle]
+pub unsafe extern "C" fn lin_order_by_difference(
+    keys: *const crate::array::LinArray,
+    order: *mut crate::array::LinArray,
+    descending: i32,
+) -> i32 {
+    let Some(keys) = difference_keys(keys) else { return 0 };
+    let out = (*order).data as *mut i32;
+    // `!k` reverses the order of every `Int32` and keeps equal keys equal.
+    let packed = if descending != 0 {
+        sort_perm_int_keys(&keys.iter().map(|&k| !k).collect::<Vec<i32>>(), out)
+    } else {
+        sort_perm_int_keys(keys, out)
+    };
+    packed as i32
+}
+
 /// `sortBy` permutation (std/array, via a `lin-runtime` FFI import): the stable ascending order of the
 /// indices `0..keys.len()` by `keys[i]`, as a fresh flat `Int32[]`. Orders with `lin_tagged_sort_cmp`
 /// (ADR-031) over borrowed views of the keys, so there is no closure call or allocation per comparison.

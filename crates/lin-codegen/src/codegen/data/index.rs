@@ -1723,7 +1723,9 @@ impl<'ctx> Codegen<'ctx> {
                 Type::FixedArray(_) => true,
                 // Mirrors `index_set_dynamic_container` (lin-ir): a map slot is always a boxed `TaggedVal`.
                 Type::Map { value: e, .. } => dyn_slot(e) || Type::sealed_fields(e).is_some(),
-                Type::Object { sealed: false, .. } | Type::TypeVar(_) => true,
+                // A record with no packed layout is a map.
+                Type::Object { .. } if Type::sealed_fields(t).is_none() => true,
+                Type::TypeVar(_) => true,
                 Type::Union(vs) => vs.iter().filter(|v| !matches!(v, Type::Null)).any(dyn_container),
                 _ => false,
             }
@@ -3008,8 +3010,8 @@ impl<'ctx> Codegen<'ctx> {
                 // preceding heap-field slots). Fall back to the full-sum scan for non-narrowed
                 // FieldGets (scalar/recursive-child reads where sum_ty is passed directly).
                 if let Type::Object { fields: variant_fields, .. } = obj_ty {
-                    if variant_fields.contains_key(field) && !variant_fields.is_empty() {
-                        let disc_key = Self::sum_type_discriminant(sum_ty).unwrap_or_default();
+                    let disc_key = Self::sum_type_discriminant(sum_ty).unwrap_or_default();
+                    if variant_fields.contains_key(field) && field != disc_key {
                         let payload = Self::sumnode_variant_payload_fields(variant_fields, &disc_key);
                         return self.sumnode_field_get(obj, field, &payload, result_ty);
                     }

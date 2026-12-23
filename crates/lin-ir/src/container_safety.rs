@@ -832,7 +832,9 @@ impl<'a> Pass<'a> {
         };
         let d = lost_write(span, may, message);
         let d = if same_file { d.with_note(w.span, format!("the write through `{}`", pname)) } else { d };
-        let help = if !sum && crate::anon_safety::is_choice(&declared) {
+        let help = if !sum && matches!(declared, Type::Object { .. }) && Type::sum_type_eligible(&unfolded(&origin)) {
+            format!("a variant of a sum is stored in the sum's own node, which no record parameter can share: to change {who}, write to it where `is` has narrowed it (`{copy_of}[key] = value`), or pass the whole sum and test it inside the function; to change a copy, make it first (`val copy: {declared} = {copy_of}`) and pass that")
+        } else if !sum && crate::anon_safety::is_choice(&declared) {
             format!("put a copy of your own into the union (`{{ ...{copy_of} }}`), or give the union a member that types {who}'s fields as they are, which shares it")
         } else if sum {
             format!("a sum value is its own node, not the `{origin}` record it was built from, so no parameter of the sum type can share {who}: take the variant where the function writes (`{pname}: {origin}`), or build the sum first (`val sum: {declared} = {copy_of}`), pass that and read the result from `sum`")
