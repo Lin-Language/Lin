@@ -1901,26 +1901,47 @@ impl<'ctx> Codegen<'ctx> {
                         .try_as_basic_value()
                         .unwrap_basic();
                 }
-                if *view && (Self::holds_record_list(target, named_defs) || Self::holds_union_container(target, named_defs)) {
+                // Containers declared wider than `target` are swapped for copies first.
+                let narrowed = if *view { self.emit_view_narrow(value, target) } else { None };
+                let value = match narrowed {
+                    Some(narrowed) => {
+                        let unchanged = self.builder.build_is_null(narrowed, "narrow_same").unwrap();
+                        self.builder.select(unchanged, value.into_pointer_value(), narrowed, "narrowed").into()
+                    }
+                    None => value,
+                };
+                if *view
+                    && (Self::holds_record_list(target, named_defs)
+                        || Self::holds_union_container(target, named_defs)
+                        || Self::holds_record_map(target, named_defs))
+                {
                     if let Some(layout) = self.typed_layout(target, named_defs) {
                         let view_fn = self.get_or_declare_fn(
                             "lin_view_records",
                             ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
                         );
-                        return self.builder
+                        let viewed = self.builder
                             .call(view_fn, &[value.into(), layout.into()], "from_json")
                             .try_as_basic_value()
                             .unwrap_basic();
+                        if let Some(narrowed) = narrowed {
+                            self.builder.call(self.rt.tagged_release, &[narrowed.into()], "");
+                        }
+                        return viewed;
                     }
                 }
                 let from_json_fn = self.get_or_declare_fn(
                     if *view { "lin_view_as" } else { "lin_from_json" },
                     ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
                 );
-                self.builder
+                let result = self.builder
                     .call(from_json_fn, &[value.into(), desc_ptr.into()], "from_json")
                     .try_as_basic_value()
-                    .unwrap_basic()
+                    .unwrap_basic();
+                if let Some(narrowed) = narrowed {
+                    self.builder.call(self.rt.tagged_release, &[narrowed.into()], "");
+                }
+                result
             }
             Intrinsic::BoxSum => {
                 use lin_ir::repr::{Layout, Repr};
@@ -1933,6 +1954,22 @@ impl<'ctx> Codegen<'ctx> {
                 };
                 let boxer = self.get_or_declare_fn(boxer, ptr_ty.fn_type(&[ptr_ty.into()], false));
                 self.builder.call(boxer, &[args[0].into()], "box_sum").try_as_basic_value().unwrap_basic()
+            }
+            Intrinsic::NarrowList { target } => {
+                let list = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
+                match self.shape_of(target) {
+                    Some(shape) => {
+                        let narrow = self.get_or_declare_fn("lin_view_narrow_list", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                        self.builder
+                            .call(narrow, &[list.into(), shape.into()], "narrow_list")
+                            .try_as_basic_value()
+                            .unwrap_basic()
+                    }
+                    None => {
+                        self.emit_rc_retain_inline(list.into_pointer_value());
+                        list
+                    }
+                }
             }
             Intrinsic::CheckShape { target, named_defs } => {
                 if let Some(value) = args.first().copied() {

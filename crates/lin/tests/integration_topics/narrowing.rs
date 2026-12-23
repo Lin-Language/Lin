@@ -1025,3 +1025,98 @@ f(l)
     let c = r#"[{"x": 1, "k": "a"}]"#;
     assert_eq!(out, [format!(r#"{c} {{"f": {c}}} [{c}, {c}] {{"z": {c}}} {c} {c}"#)]);
 }
+
+// #1208: a list or map declared wider than an `is` test asks for is copied, so that what its owner
+// stores later never reaches the narrowed name.
+#[test]
+fn test_a_container_declared_wider_than_the_is_test_is_copied() {
+    // (the owner's type, the type tested, what the owner stores afterwards)
+    let cases = [
+        ("{ String: Int32 | String }", "{ String: Int32 }", r#"m["q"] = "s""#),
+        ("{ String: W }", "{ String: R }", r#"m["q"] = w"#),
+        ("{ String: W[] }", "{ String: R[] }", r#"m["q"] = [w]"#),
+        ("{ String: { String: W } }", "{ String: { String: R } }", r#"m["q"] = { "a": w }"#),
+        ("{ String: W | Int32 }", "{ String: R | Int32 }", r#"m["q"] = w"#),
+        ("(String | Int32)[]", "String[]", "m.push(5)"),
+        ("(String | Int32)[][]", "String[][]", "m.push([5])"),
+        ("{ String: String | Int32 }[]", "{ String: String }[]", r#"m.push({ "q": 5 })"#),
+    ];
+    for (owner, tested, store) in cases {
+        let empty = if owner.ends_with(']') { "[]" } else { "{}" };
+        let program = |held: &str, target: &str| {
+            format!(
+                r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type R = {{ "x": Int32, "k": String }}
+type W = {{ "x": Int32, "k": String | Null }}
+val w: W = {{ "x": 1, "k": null }}
+val m: {owner} = {empty}
+val f = (v: AnyVal) =>
+  if v is {tested} then
+    val u: {target} = {held}
+    {store}
+    print("${{u}}")
+f(m)
+"#
+            )
+        };
+        assert_eq!(run(&program("v", tested)), [empty], "{owner} as {tested}");
+        assert_eq!(run(&program("v", &format!("{tested} | Null"))), [empty], "{owner} as {tested} | Null");
+    }
+}
+
+// A record entry that is parsed data can change under its owner, so it is copied too.
+#[test]
+fn test_parsed_records_in_a_map_are_copied_by_the_is_test() {
+    let program = |body: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+type R = {{ "x": Int32, "k": String }}
+val inner: AnyVal = {{ "x": 1, "k": "a" }}
+val data: AnyVal = {{ "q": inner }}
+val f = (v: AnyVal) =>
+  if v is {{ String: R }} then
+    val u: {{ String: R }} = v
+{body}
+f(data)
+"#
+        )
+    };
+    assert_eq!(run(&program("    inner[\"k\"] = null\n    print(\"${u}\")")), [r#"{"q": {"x": 1, "k": "a"}}"#]);
+    let err = run_expecting_fault(&program("    u[\"n\"] = { \"x\": 2, \"k\": \"b\" }"));
+    assert!(err.contains("fromJson"), "{err}");
+    let err = run_expecting_fault(&program("    val r = u[\"q\"]\n    if r != null then r[\"x\"] = 9"));
+    assert!(err.contains("fromJson"), "{err}");
+}
+
+// A container that accepts no more than the test asks for is shared, and stays writable.
+#[test]
+fn test_a_container_that_fits_the_is_test_is_shared() {
+    let out = run(r#"
+import { print } from "std/io"
+import { push } from "std/array"
+type R = { "x": Int32, "k": String }
+val typed: { String: R } = { "q": { "x": 1, "k": "a" } }
+val strs: String[] = ["a"]
+val shapeless: AnyVal = { "a": 1 }
+val f = (v: AnyVal) =>
+  if v is { String: R } then
+    val u: { String: R } = v
+    u["n"] = { "x": 2, "k": "b" }
+val g = (v: AnyVal) =>
+  if v is String[] then
+    val u: String[] = v
+    u.push("z")
+val h = (v: AnyVal) =>
+  if v is { String: Int32 } then
+    val u: { String: Int32 } = v
+    u["b"] = 2
+f(typed)
+g(strs)
+h(shapeless)
+print("${typed} ${strs} ${shapeless}")
+"#);
+    assert_eq!(out, [r#"{"q": {"x": 1, "k": "a"}, "n": {"x": 2, "k": "b"}} ["a", "z"] {"a": 1, "b": 2}"#]);
+}

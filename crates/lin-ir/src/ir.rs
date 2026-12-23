@@ -258,6 +258,11 @@ pub enum Intrinsic {
     /// A new box owning a reference to the sum node argument (null for a null node), so that a tuple
     /// slot holds the value itself and not a copy of it.
     BoxSum,
+    /// The list argument, or a read-only copy of it when it was declared with wider elements than
+    /// `target` allows. Returns an owned reference.
+    NarrowList {
+        target: Box<Type>,
+    },
     /// Fault unless the `AnyVal` argument has the shape of `target`. Changes nothing.
     CheckShape {
         target: Box<Type>,
@@ -1002,6 +1007,7 @@ fn view_targets<'a>(modules: &'a [&'a LinModule]) -> impl Iterator<Item = ViewTa
         Instruction::CallIntrinsic { intrinsic: Intrinsic::FromJson { view: true, target, named_defs, .. }, .. } => {
             Some((&**target, named_defs.as_slice()))
         }
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::NarrowList { target }, .. } => Some((&**target, &[][..])),
         _ => None,
     })
 }

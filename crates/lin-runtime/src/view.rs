@@ -11,6 +11,7 @@ use crate::array::{
 };
 use crate::decode::{number_tag, unwrap_node, Desc, KIND_ARRAY, KIND_FIXED, KIND_MAP, KIND_OBJECT, KIND_UNION};
 use crate::map::LinMap;
+use lin_common::shape::{self as shape_bits, Shape};
 use crate::string::LinString;
 use crate::tagged::*;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -227,7 +228,7 @@ pub(crate) unsafe fn view_layout(value: *const TaggedVal, layout: *const Layout,
             view_layout(value, member.layout, depth + 1)
         }
         MAP if is_object || tag == TAG_SUMNODE => {
-            view_map(value, |_| Some(parts[0].layout), tag != TAG_MAP, depth, by_layout)
+            view_map(value, |_| Some(parts[0].layout), tag != TAG_MAP, depth, view_entry)
         }
         OPEN_RECORD if is_object => view_map(value, |key| Some(field_layout(parts, key)), false, depth, by_layout),
         // A record of another layout is projected from its fields where it is read; only fields
@@ -256,6 +257,154 @@ pub(crate) unsafe fn view_layout(value: *const TaggedVal, layout: *const Layout,
             view_list(payload as *mut LinArray, part, depth, by_layout)
         }
         _ => None,
+    }
+}
+
+/// [`view_layout`] for a map's value. As a list's element does, a record there needs the layout's
+/// own storage: a parsed object or a record of another layout can change under its owner, so it is
+/// copied, and the copy may not be written.
+fn view_entry(value: *const TaggedVal, layout: *const Layout, depth: u32) -> Option<*mut u8> {
+    unsafe {
+        if value.is_null() || layout.is_null() || depth > MAX_DEPTH {
+            return None;
+        }
+        let held = std::ptr::read(value);
+        let value = &held as *const TaggedVal;
+        let is_object = matches!(held.tag, TAG_MAP | TAG_RECORD);
+        match (*layout).kind {
+            UNION if is_object && (*layout).extra == 0 => {
+                let member = layout_children(layout).iter().find(|c| member_accepts(value, c.desc))?;
+                view_entry(value, member.layout, depth + 1)
+            }
+            RECORD if is_object => {
+                if held.tag == TAG_RECORD
+                    && crate::sealed::lin_named_desc_same(*((held.payload as *const u8).add(16) as *const *const u8), (*layout).a) != 0
+                {
+                    return None;
+                }
+                let fields = view_layout(value, layout, depth);
+                let source = fields.map_or(value, |f| f as *const TaggedVal);
+                let record = crate::typed_decode::typed_struct_of(source, layout);
+                make_read_only(record);
+                if let Some(fields) = fields {
+                    lin_tagged_release(fields);
+                }
+                Some(alloc_tagged(TAG_RECORD, record as u64))
+            }
+            _ => view_layout(value, layout, depth),
+        }
+    }
+}
+
+/// Whether every value a container of shape `of` can be given fits `target`. A null shape takes
+/// anything.
+unsafe fn within(of: *const Shape, target: *const Shape, depth: u32) -> bool {
+    if target.is_null() || std::ptr::eq(of, target) || depth > 32 {
+        return true;
+    }
+    if of.is_null() {
+        return false;
+    }
+    let (of, target) = (&*of, &*target);
+    of.accepts & !target.accepts == 0
+        && (of.accepts & shape_bits::NUMBER == 0 || target.number == 0 || of.number == target.number)
+        && (of.accepts & shape_bits::LIST == 0 || within(of.list, target.list, depth + 1))
+        && (of.accepts & shape_bits::OBJECT == 0
+            || within(of.map, target.map, depth + 1)
+                && (target.record.is_null()
+                    || !of.record.is_null() && crate::sealed::lin_named_desc_same(of.record, target.record) != 0))
+}
+
+/// Whether a container of shape `shape` holds containers that need looking at.
+unsafe fn holds_containers(shape: *const Shape) -> bool {
+    !shape.is_null() && (!(*shape).list.is_null() || !(*shape).map.is_null())
+}
+
+/// An owned box holding `value` with every map and tagged list in it whose declared values are
+/// wider than `target` allows replaced by a read-only copy, or `None` when there is none: its owner
+/// could store such a value later. `value` is borrowed.
+unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth: u32) -> Option<*mut u8> {
+    if value.is_null() || target.is_null() || depth > MAX_DEPTH {
+        return None;
+    }
+    let held = std::ptr::read(value);
+    let value = &held as *const TaggedVal;
+    match held.tag {
+        TAG_MAP if !(*target).map.is_null() => {
+            let element = (*target).map;
+            let map = held.payload as *mut LinMap;
+            let of = crate::shape::map_shape(map);
+            let wider = !of.is_null() && !within(of, element, 0);
+            if wider {
+                crate::string::rc_inc!(map as *mut u32);
+                let out = copy_map(map);
+                (*out).shape.store(element as *mut Shape, Ordering::Relaxed);
+                (*out).read_only = 1;
+                let boxed = alloc_tagged(TAG_MAP, out as u64);
+                if holds_containers(element) {
+                    if let Some(inner) = narrow_containers(boxed as *const TaggedVal, target, depth) {
+                        lin_tagged_release(boxed);
+                        return Some(inner);
+                    }
+                }
+                return Some(boxed);
+            }
+            if !holds_containers(element) {
+                return None;
+            }
+            view_map(value, |_| Some(element), false, depth, |v, s, d| unsafe { narrow_containers(v, s, d) })
+        }
+        TAG_ARRAY if !(*target).list.is_null() && held.payload != 0 => {
+            let element = (*target).list;
+            let arr = held.payload as *mut LinArray;
+            if (*arr).elem_tag != 0xFF {
+                return None;
+            }
+            let of = crate::shape::list_shape(arr);
+            if !of.is_null() && !within(of, element, 0) {
+                let out = lin_array_alloc((*arr).len);
+                for i in 0..(*arr).len as i64 {
+                    let elem = lin_array_get_tagged(arr, i);
+                    let narrowed = narrow_containers(elem, element, depth + 1);
+                    lin_push_dyn(out, narrowed.map_or(elem, |n| n as *mut TaggedVal) as *const TaggedVal);
+                    if let Some(n) = narrowed {
+                        lin_tagged_release(n);
+                    }
+                    lin_tagged_release(elem as *mut u8);
+                }
+                (*out)._pad3[2] = 1;
+                return Some(alloc_tagged(TAG_ARRAY, out as u64));
+            }
+            if !holds_containers(element) {
+                return None;
+            }
+            view_list(arr, |_| element, depth, |v, s, d| unsafe { narrow_containers(v, s, d) })
+        }
+        _ => None,
+    }
+}
+
+/// [`narrow_containers`] for a value an `is` test has proven: an owned box, or null when `value`
+/// is to be used as it is.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_view_narrow(value: *const u8, target: *const Shape) -> *mut u8 {
+    narrow_containers(value as *const TaggedVal, target, 0).unwrap_or(std::ptr::null_mut())
+}
+
+/// [`lin_view_narrow`] for a list held as itself. Returns an owned reference.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_view_narrow_list(list: *mut LinArray, target: *const Shape) -> *mut LinArray {
+    let held = TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: list as u64 };
+    match narrow_containers(&held, target, 0) {
+        Some(boxed) => {
+            let out = (*(boxed as *const TaggedVal)).payload as *mut LinArray;
+            crate::tagged::lin_tagged_free_box(boxed);
+            out
+        }
+        None => {
+            crate::string::rc_inc!(list as *mut u32);
+            list
+        }
     }
 }
 

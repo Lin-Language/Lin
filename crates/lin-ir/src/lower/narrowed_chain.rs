@@ -78,10 +78,16 @@ fn escapes_as_other_storage(ty: &Type, records: bool) -> bool {
             is_number(e) || Type::sealed_array_elem(ty).is_some() || is_union_container(ty) || escapes_as_other_storage(e, true)
         }
         Type::FixedArray(es) => es.iter().any(|e| is_number(e) || escapes_as_other_storage(e, true)),
-        Type::Union(vs) => vs.iter().any(|v| escapes_as_other_storage(v, records)),
+        Type::Union(vs) => vs.iter().any(|v| escapes_as_other_storage(v, records) || is_plain_list(v)),
         Type::Object { .. } | Type::Named(_) => records && (holds_map(ty) || holds_record_list(ty) || holds_union_container(ty)),
         _ => false,
     }
+}
+
+/// Whether `ty` is a list whose storage `is` accepts as it stands, but which its owner may have
+/// declared with wider elements.
+fn is_plain_list(ty: &Type) -> bool {
+    matches!(ty, Type::Array(e) if !e.is_any_val()) && !escapes_as_other_storage(ty, true)
 }
 
 /// The type `slot` is stored at.
@@ -188,6 +194,17 @@ fn named_defs(ty: &Type) -> Vec<(String, Type)> {
 pub(crate) fn lower_read(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<Temp> {
     if let Some(root) = narrowed_root(expr, &|t| escapes_as_other_storage(t, true), builder, ctx) {
         return Some(read_as(&root, &expr.ty(), true, builder, ctx));
+    }
+    if let Some(root) = narrowed_root(expr, &is_plain_list, builder, ctx) {
+        let list = read_as(&root, &expr.ty(), true, builder, ctx);
+        let narrowed = builder.alloc_temp(expr.ty());
+        builder.emit(Instruction::CallIntrinsic {
+            dst: narrowed,
+            intrinsic: Intrinsic::NarrowList { target: Box::new(expr.ty()) },
+            args: vec![list],
+            ret_ty: expr.ty(),
+        });
+        return Some(narrowed);
     }
     let (read, needed) = dynamic_access(expr, builder, ctx)?;
     // Reading an element of a list of records goes to the list itself: its storage may differ.

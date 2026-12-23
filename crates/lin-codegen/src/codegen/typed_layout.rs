@@ -49,6 +49,13 @@ impl<'ctx> Codegen<'ctx> {
         Self::any_type_part(ty, &mut Vec::new(), named_defs, &is_list)
     }
 
+    /// Whether a value of `ty` can hold a map with a record among its values.
+    pub(crate) fn holds_record_map(ty: &Type, named_defs: &[(String, Type)]) -> bool {
+        let is_record = |t: &Type| Self::sealed_fields(t).is_some();
+        let is_map = |t: &Type| matches!(t, Type::Map { value, .. } if Self::any_type_part(value, &mut Vec::new(), named_defs, &is_record));
+        Self::any_type_part(ty, &mut Vec::new(), named_defs, &is_map)
+    }
+
     fn any_type_part(ty: &Type, seen: &mut Vec<String>, named_defs: &[(String, Type)], hit: &dyn Fn(&Type) -> bool) -> bool {
         if hit(ty) {
             return true;
