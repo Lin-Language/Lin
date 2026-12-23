@@ -1912,7 +1912,7 @@ impl Checker {
                     return Ok(TypedExpr::Index {
                         object: Box::new(typed_obj),
                         key: Box::new(typed_key),
-                        result_type: field_ty.clone(),
+                        result_type: self.unroll_named_nullable_record(field_ty.clone()),
                         span,
                     });
                 }
@@ -2253,7 +2253,16 @@ impl Checker {
     /// Unroll ONE level at the read: `Named("Tree") | Null` becomes `Union([<Tree body>, Null])`
     /// (the body's own recursive field stays `Named`, so the unrolling is finite and happens
     /// again at the next read).
+    ///
+    /// A bare `Named` reference to a recursive sum is spelled out too: the value read is the sum's own
+    /// node, and left as an alias it would pass for an already boxed value.
     pub(crate) fn unroll_named_nullable_record(&self, ty: Type) -> Type {
+        if let Type::Named(n) = &ty {
+            return match self.expand_alias_record(n) {
+                Some(body) if Type::sum_type_eligible(&body) => body,
+                _ => ty,
+            };
+        }
         let Type::Union(members) = &ty else { return ty };
         if members.len() != 2 || !members.iter().any(|m| matches!(m, Type::Null)) {
             return ty;
