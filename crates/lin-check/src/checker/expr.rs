@@ -323,7 +323,10 @@ impl Checker {
         let info = self.env.lookup(name)?;
         if info.proven.is_empty()
             || !info.ty.is_any_val()
-            || (self.types_compatible(&info.ty, target) && !crate::compat::holds_unconverted_list(target, Some(&self.env)))
+            || (self.types_compatible(&info.ty, target)
+                && !crate::compat::holds_unconverted_list(target, Some(&self.env))
+                // A list of records passed untested is a copy; a proven one is the list the test saw.
+                && !matches!(target, Type::Array(e) if matches!(**e, Type::Object { .. } | Type::Named(_))))
         {
             return None;
         }

@@ -2619,7 +2619,7 @@ print(if decoded is P then "fromJson_ok" else "fromJson_fail")
     // toString is an object literal — just check it contains both keys+values.
     assert!(out[4].contains("\"x\"") && out[4].contains("10"), "toString(j) missing x: {}", out[4]);
     assert!(out[4].contains("\"y\"") && out[4].contains("20"), "toString(j) missing y: {}", out[4]);
-    assert_eq!(out[5], "fromJson_ok");
+    assert_eq!(out[6], "fromJson_ok");
 }
 
 // D3b: boxed wide source stored as a narrower-typed map value → extras dropped, mutation severed.
@@ -10031,14 +10031,20 @@ val d = await(async(() =>
   return 1
 ))
 print("${d}")
+val e = await(async(() =>
+  val v = load("[{\"id\":1,\"x\":true}]")
+  if v is L then pushIt(v)
+  return 1
+))
+print("${e}")
 print("after ${toJson(extra)} ${toJson(constant)}")
 "##;
     let out = run(&format!("{IS_RECORD_LIST_PRELUDE}{body}"));
     assert_eq!(out[0], "extra 7");
-    for line in &out[1..5] {
+    for line in &out[1..6] {
         assert!(line.contains("cannot write to a copy of parsed data"), "{out:?}");
     }
-    assert_eq!(out[5], r##"after [{"id":7,"x":true}] [{"id":1}]"##);
+    assert_eq!(out[6], r##"after [{"id":7,"x":true}] [{"id":1}]"##);
 }
 
 // Testing a converted list again, and reading it, copies nothing.
