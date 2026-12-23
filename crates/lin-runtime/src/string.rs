@@ -924,23 +924,45 @@ pub unsafe extern "C-unwind" fn lin_string_append(
     }
     let n = n as usize;
     let old_len = (*first).len;
+    // One string appended to another, the usual `out = "${out}x"`, needs no part measuring.
+    if n == 2 && *kinds.add(1) == PART_STR {
+        let piece = *vals.add(1) as *const LinString;
+        let len = (*piece).len;
+        if let Some(new_len) = old_len.checked_add(len) {
+            let s = string_reserve(first, new_len);
+            std::ptr::copy_nonoverlapping((*piece).data.as_ptr(), (*s).data.as_mut_ptr().add(old_len as usize), len as usize);
+            return finish_append(s, new_len, vals, slot, expected);
+        }
+    }
     with_parts(kinds, vals, n, |slots, total| {
         let new_len = u32::try_from(total).unwrap_or_else(|_| {
             crate::fault::runtime_fault("string build_parts overflow: combined length exceeds 4 GB")
         });
         let s = string_reserve(first, new_len);
         write_parts((*s).data.as_mut_ptr().add(old_len as usize), kinds, vals, slots, 1, n);
-        (*s).len = new_len;
-        (*s).refcount = expected + 1;
-        LinString::store_hash(s, 0);
-        *vals = s as u64;
-        if !slot.is_null() {
-            *slot = s;
-        }
-        #[cfg(feature = "leak-count")]
-        crate::leak_count::note_append();
-        s
+        finish_append(s, new_len, vals, slot, expected)
     })
+}
+
+/// Publish a string appended to in place: see [`lin_string_append`] for `vals`, `slot` and `expected`.
+#[inline(always)]
+unsafe fn finish_append(
+    s: *mut LinString,
+    new_len: u32,
+    vals: *mut u64,
+    slot: *mut *mut LinString,
+    expected: u32,
+) -> *mut LinString {
+    (*s).len = new_len;
+    (*s).refcount = expected + 1;
+    LinString::store_hash(s, 0);
+    *vals = s as u64;
+    if !slot.is_null() {
+        *slot = s;
+    }
+    #[cfg(feature = "leak-count")]
+    crate::leak_count::note_append();
+    s
 }
 
 /// Make room for `new_len` bytes in the uniquely owned `s`, growing by half as much again so that
