@@ -2223,6 +2223,11 @@ pub(crate) fn reset_type_param_names() {
     TYPE_PARAM_NAMES.with(|n| n.borrow_mut().clear());
 }
 
+/// Show `id`, a parameter with neither an annotation nor a type yet, as the dynamic type it is.
+pub(crate) fn name_dynamic_type_var(id: u32) {
+    TYPE_PARAM_NAMES.with(|n| n.borrow_mut().insert(id, "AnyVal".to_string()));
+}
+
 /// `msg` with every type-variable display form (`?T9001`) replaced: a type parameter by its
 /// declared name (`T`), any other variable (an inference variable not yet solved) by `_`. Internal
 /// ids are meaningless to a user (#525 review).

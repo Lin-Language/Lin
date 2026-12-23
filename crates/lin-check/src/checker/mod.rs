@@ -297,6 +297,12 @@ pub struct Checker {
     /// The type variables created for parameters that have neither an annotation nor a type from
     /// their context, with each parameter's name and span. A use of the function solves them.
     inferred_params: std::collections::HashMap<u32, (String, Span)>,
+    /// The variable of each of `inferred_params`, by the parameter's name span.
+    inferred_by_span: std::collections::HashMap<Span, u32>,
+    /// The name span of each of `inferred_params`, by the parameter's slot.
+    inferred_slots: std::collections::HashMap<usize, Span>,
+    /// The argument whose use solved each of `inferred_params`.
+    inferred_first_use: std::collections::HashMap<u32, Span>,
     /// Those of `inferred_params` that belong to a function a `val` declares.
     declared_inferred_params: std::collections::HashSet<u32>,
     /// (call span, result type) of every call whose result is a parameterised opaque handle
@@ -571,6 +577,9 @@ impl Checker {
             mocked_exports: std::collections::HashSet::new(),
             param_def_span_types: Vec::new(),
             inferred_params: std::collections::HashMap::new(),
+            inferred_by_span: std::collections::HashMap::new(),
+            inferred_slots: std::collections::HashMap::new(),
+            inferred_first_use: std::collections::HashMap::new(),
             declared_inferred_params: std::collections::HashSet::new(),
             handle_calls: Vec::new(),
             binding_def_span_types: Vec::new(),
@@ -869,7 +878,7 @@ impl Checker {
                 subs.entry(*id).or_insert(Type::TypeVar(u32::MAX));
             }
             crate::zonk::zonk_module(&mut typed_module, &subs);
-            let stale = unannotated::stale_operators(&typed_module.statements, &self.inferred_params);
+            let stale = unannotated::stale_operators(&typed_module.statements, &self.inferred_slots, &self.inferred_params, &self.inferred_by_span);
             if !stale.is_empty() {
                 return Err(stale);
             }
@@ -1183,6 +1192,10 @@ impl Checker {
     /// Bind type variable `id` (first binding wins) and log it so a discarded speculative attempt
     /// can undo it.
     pub(crate) fn record_solved(&mut self, id: u32, ty: Type) {
+        // An empty array says nothing about what a parameter holds; a later use does.
+        if self.inferred_params.contains_key(&id) && unannotated::says_nothing(&ty) {
+            return;
+        }
         if let std::collections::hash_map::Entry::Vacant(e) = self.solved_type_vars.entry(id) {
             e.insert(ty);
             self.solved_type_var_log.push(id);

@@ -6,10 +6,10 @@
 use std::collections::HashMap;
 
 use lin_common::{Diagnostic, Span};
-use lin_parse::ast::{BinOp, Pattern};
+use lin_parse::ast::{BinOp, Expr, Pattern};
 
 use super::thread_globals::{for_each_child, strip_coerce};
-use super::Checker;
+use super::{collect_type_var_ids, Checker};
 use crate::typed_ir::*;
 use crate::types::Type;
 use crate::widen::widen_numeric;
@@ -18,14 +18,22 @@ impl Checker {
     pub(crate) fn inferred_param_type(&mut self, pattern: &Pattern) -> Type {
         let Pattern::Ident(name, span) = pattern else { return self.env.fresh_type_var() };
         // A forward declaration and the body it declares share the variable.
-        if let Some((id, _)) = self.inferred_params.iter().find(|(_, (_, s))| s == span) {
+        if let Some(id) = self.inferred_by_span.get(span) {
             return self.resolve_inferred_params(Type::TypeVar(*id));
         }
         let ty = self.env.fresh_type_var();
         if let Type::TypeVar(id) = &ty {
             self.inferred_params.insert(*id, (name.clone(), *span));
+            self.inferred_by_span.insert(*span, *id);
+            crate::compat::name_dynamic_type_var(*id);
         }
         ty
+    }
+
+    pub(crate) fn note_inferred_slot(&mut self, slot: usize, name_span: Option<Span>) {
+        if let Some(span) = name_span.filter(|span| self.inferred_by_span.contains_key(span)) {
+            self.inferred_slots.insert(slot, span);
+        }
     }
 
     /// `ty` with the parameter types already solved by an earlier use filled in.
@@ -33,19 +41,156 @@ impl Checker {
         if self.inferred_params.is_empty() || !ty.contains_type_var() {
             return ty;
         }
-        let solved: HashMap<u32, Type> = self
-            .solved_type_vars
-            .iter()
-            .filter(|(id, _)| self.inferred_params.contains_key(id))
-            .map(|(id, ty)| (*id, ty.clone()))
-            .collect();
+        let mut pending = Vec::new();
+        collect_type_var_ids(&ty, &mut pending);
+        let mut solved = HashMap::new();
+        while let Some(id) = pending.pop() {
+            if solved.contains_key(&id) || !self.inferred_params.contains_key(&id) {
+                continue;
+            }
+            if let Some(solution) = self.solved_type_vars.get(&id) {
+                collect_type_var_ids(solution, &mut pending);
+                solved.insert(id, solution.clone());
+            }
+        }
         if solved.is_empty() { ty } else { crate::zonk::zonk_type(&ty, &solved) }
+    }
+
+    /// The type `??` sees for its left operand. A declared function's parameter without an
+    /// annotation, and what is read out of one, is dynamic and so may be null; a parameter that
+    /// is itself given a default stays dynamic.
+    pub(crate) fn coalesced_operand_type(&mut self, operand: &TypedExpr) -> Type {
+        let ty = operand.ty();
+        let Type::TypeVar(_) = ty else { return ty };
+        let mut root = strip_coerce(operand);
+        while let TypedExpr::Index { object, .. } | TypedExpr::FieldGet { object, .. } = root {
+            root = strip_coerce(object);
+        }
+        let TypedExpr::LocalGet { slot, .. } = root else { return ty };
+        let Some(&id) = self.inferred_slots.get(slot).and_then(|span| self.inferred_by_span.get(span)) else {
+            return ty;
+        };
+        if !self.declared_inferred_params.contains(&id) {
+            return ty;
+        }
+        if matches!(strip_coerce(operand), TypedExpr::LocalGet { .. }) {
+            self.record_solved(id, Type::TypeVar(u32::MAX));
+        }
+        Type::TypeVar(u32::MAX)
+    }
+
+    /// `infer_call_checked`, saying where a parameter without an annotation got its type when a
+    /// use disagrees with it.
+    pub(super) fn infer_call_as_typed(
+        &mut self,
+        func: &Expr,
+        args: &[Expr],
+        partial: bool,
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
+        if self.inferred_params.is_empty() {
+            return self.infer_call_checked(func, args, partial, span);
+        }
+        let callee = self.inferred_params_of(func);
+        let unsolved: Vec<(usize, u32)> =
+            callee.iter().copied().filter(|(_, id)| !self.solved_type_vars.contains_key(id)).collect();
+        let result = self.infer_call_checked(func, args, partial, span);
+        match result {
+            Ok(typed) => {
+                for (i, id) in unsolved {
+                    if let Some(arg) = args.get(i).filter(|_| self.solved_type_vars.contains_key(&id)) {
+                        self.inferred_first_use.insert(id, arg.span());
+                    }
+                }
+                Ok(typed)
+            }
+            Err(error) => Err(self.explain_inferred_mismatch(&callee, args, error)),
+        }
+    }
+
+    /// The `(position, variable)` of each inferred parameter of the function `expr` names.
+    fn inferred_params_of(&self, expr: &Expr) -> Vec<(usize, u32)> {
+        let Expr::Ident(name, _) = expr else { return Vec::new() };
+        let Some(Type::Function { params, .. }) = self.env.lookup(name).map(|info| &info.ty) else {
+            return Vec::new();
+        };
+        params
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| match p {
+                Type::TypeVar(id) if self.inferred_params.contains_key(id) => Some((i, *id)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn explain_inferred_mismatch(&mut self, callee: &[(usize, u32)], args: &[Expr], error: Diagnostic) -> Diagnostic {
+        for &(i, id) in callee {
+            let (Some(arg), Some(solved)) = (args.get(i), self.solved_type_vars.get(&id).cloned()) else { continue };
+            if error.span.start < arg.span().start || error.span.end > arg.span().end {
+                continue;
+            }
+            let snapshot = self.checker_state_snapshot();
+            let found = self.infer_expr(arg).map(|typed| typed.ty());
+            self.restore_checker_state(snapshot);
+            let Ok(found) = found else { continue };
+            if self.types_compatible(&found, &solved) {
+                continue;
+            }
+            let name = &self.inferred_params[&id].0;
+            let (from, first_use) = match self.inferred_first_use.get(&id) {
+                Some(first_use) => ("its first use", Some(*first_use)),
+                None => ("how the function uses it", None),
+            };
+            let diagnostic = Diagnostic::error(
+                arg.span(),
+                format!("`{name}` has no annotation, so it took its type, {solved}, from {from}; this argument is {found}"),
+            )
+            .with_help(format!(
+                "annotate `{name}`, or make the function generic, `<T>({name}: T) => …`, if it should take both"
+            ));
+            return match first_use {
+                Some(first_use) => diagnostic.with_note(first_use, "first used here"),
+                None => diagnostic,
+            };
+        }
+        // A function passed as a value disagrees with its own earlier use.
+        args.iter().fold(error, |error, arg| {
+            let Expr::Ident(function, _) = arg else { return error };
+            self.inferred_params_of(arg).into_iter().fold(error, |error, (_, id)| {
+                match (self.solved_type_vars.get(&id), self.inferred_first_use.get(&id)) {
+                    (Some(solved), Some(first_use)) => {
+                        let name = &self.inferred_params[&id].0;
+                        error.with_note(
+                            *first_use,
+                            format!("`{function}`'s parameter `{name}` took the type {solved} from this use"),
+                        )
+                    }
+                    _ => error,
+                }
+            })
+        })
     }
 }
 
-pub(crate) fn stale_operators(statements: &[TypedStmt], inferred: &HashMap<u32, (String, Span)>) -> Vec<Diagnostic> {
-    let mut walk = Walk { inferred, params: HashMap::new(), errors: Vec::new() };
-    if !inferred.is_empty() {
+/// Whether `ty` is that of an empty array, which leaves what it holds open.
+pub(crate) fn says_nothing(ty: &Type) -> bool {
+    match ty {
+        Type::Never => true,
+        Type::Array(element) | Type::Iterator(element) => says_nothing(element),
+        Type::FixedArray(elements) => elements.iter().all(says_nothing),
+        _ => false,
+    }
+}
+
+pub(crate) fn stale_operators(
+    statements: &[TypedStmt],
+    slots: &HashMap<usize, Span>,
+    params: &HashMap<u32, (String, Span)>,
+    by_span: &HashMap<Span, u32>,
+) -> Vec<Diagnostic> {
+    let mut walk = Walk { slots, inferred: params, by_span, types: HashMap::new(), errors: Vec::new() };
+    if !params.is_empty() {
         for stmt in statements {
             walk.stmt(stmt);
         }
@@ -70,9 +215,11 @@ fn is_stale_bitwise(op: BinOp, left: &Type, right: &Type, result: &Type) -> bool
 }
 
 struct Walk<'a> {
+    slots: &'a HashMap<usize, Span>,
     inferred: &'a HashMap<u32, (String, Span)>,
-    /// Slot of each enclosing function's parameter.
-    params: HashMap<usize, (String, Type)>,
+    by_span: &'a HashMap<Span, u32>,
+    /// The solved type of each enclosing function's parameter, by slot.
+    types: HashMap<usize, Type>,
     errors: Vec<Diagnostic>,
 }
 
@@ -92,7 +239,7 @@ impl Walk<'_> {
         match expr {
             TypedExpr::Function { params, .. } => {
                 for p in params {
-                    self.params.insert(p.slot, (p.name.clone(), p.ty.clone()));
+                    self.types.insert(p.slot, p.ty.clone());
                 }
             }
             TypedExpr::BinaryOp { left, op, right, result_type: Type::TypeVar(u32::MAX), span }
@@ -121,12 +268,13 @@ impl Walk<'_> {
     }
 
     fn report(&mut self, left: &TypedExpr, right: &TypedExpr, span: Span) {
-        let param = [left, right].into_iter().find_map(|operand| match strip_coerce(operand) {
-            TypedExpr::LocalGet { slot, .. } => self.params.get(slot),
-            _ => None,
+        let param = [left, right].into_iter().find_map(|operand| {
+            let TypedExpr::LocalGet { slot, .. } = strip_coerce(operand) else { return None };
+            let param_span = *self.slots.get(slot)?;
+            let (name, _) = &self.inferred[self.by_span.get(&param_span)?];
+            Some((name, self.types.get(slot)?, param_span))
         });
-        let span_of = |name: &str| self.inferred.values().find(|(n, _)| n == name).map(|(_, s)| *s);
-        let diagnostic = match param.and_then(|(name, ty)| span_of(name).map(|s| (name, ty, s))) {
+        let diagnostic = match param {
             Some((name, ty, param_span)) => Diagnostic::error(
                 param_span,
                 format!("cannot infer the type of parameter `{name}` before it is used in arithmetic"),

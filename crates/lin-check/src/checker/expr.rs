@@ -3580,7 +3580,7 @@ impl Checker {
         self.plain_sum_field_reads = prev_plain_sum_reads;
         self.in_tail_position = outer_tail;
         let typed_left = typed_left?;
-        let left_ty = typed_left.ty();
+        let left_ty = self.coalesced_operand_type(&typed_left);
 
         // The left type must be able to be Null. `AnyVal` is dynamically nullable; a bare `Null` is
         // allowed (then the value is always null and the result is just `right`'s type); a union is
