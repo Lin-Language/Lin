@@ -822,3 +822,60 @@ held()
         assert_eq!(out, want);
     }
 }
+
+/// A list viewed at a narrower element type is stamped with it. The copy an extension makes is not,
+/// so one extended in place must not be either.
+#[test]
+fn test_growing_a_list_once_viewed_as_a_narrower_type_still_takes_any_value() {
+    let src = r#"import { print } from "std/io"
+import { concat, for, range } from "std/iter"
+import { append, push } from "std/array"
+
+type L = AnyVal[]
+val mk = (): AnyVal =>
+  val s: String[] = ["a"]
+  val view: AnyVal = s
+  return view
+
+val get = (): AnyVal[] =>
+  val v = mk()
+  return match v
+    is L => v
+    else => []
+
+val spread = () =>
+  var all: AnyVal[] = get()
+  range(0, 2).for(i => all = [...all, i])
+  all.push("end")
+  all.push(9)
+  print(all)
+  return 0
+
+val joined = () =>
+  var all: AnyVal[] = get()
+  val more: AnyVal[] = [2]
+  range(0, 2).for(i => all = concat(all, more))
+  all.push("end")
+  all.push(9)
+  print(all)
+  return 0
+
+val appended = () =>
+  var all: AnyVal[] = get()
+  val item: AnyVal = 3
+  range(0, 2).for(i => all = all.append(item))
+  all.push("end")
+  all.push(9)
+  print(all)
+  return 0
+
+spread()
+joined()
+appended()
+"#;
+    let want = [r#"["a", 0, 1, "end", 9]"#, r#"["a", 2, 2, "end", 9]"#, r#"["a", 3, 3, "end", 9]"#];
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}

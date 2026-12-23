@@ -1088,7 +1088,8 @@ pub unsafe extern "C-unwind" fn lin_array_append_take(
     expected: u32,
     slot: *const *mut LinArray,
 ) -> *mut LinArray {
-    if !unshared(src, expected, slot) {
+    // A list stamped with an element type checks what is stored in it; its copy does not.
+    if !unshared(src, expected, slot) || !crate::shape::list_shape(src).is_null() {
         return std::ptr::null_mut();
     }
     lin_push_dyn(src, item as *const crate::tagged::TaggedVal);
