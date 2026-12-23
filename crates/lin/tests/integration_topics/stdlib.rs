@@ -3706,3 +3706,94 @@ readStream(path).chunks(16).chunks(5).for(piece => print(length(piece)))
     assert_eq!(run(&src), want);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn replace_mocks_the_overloads_of_an_export_that_the_mock_fits() {
+    let (ok, out) = run_test_human(
+        r#"import { sum } from "std/array"
+import { map } from "std/iter"
+import { toString } from "std/string"
+import { expect, toBe, suite, test, run } from "std/test"
+
+replace sum = (arr: Int32[]): Int32 => 42
+
+val xs: Int32[] = [1, 2, 3]
+val fs: Float64[] = [1.5, 2.0]
+run([suite("mock", [
+  test("direct", () => [expect(toString(sum(xs))).toBe("42")]),
+  test("after a chain", () => [expect(toString(xs.map(x => x * 2).sum())).toBe("42")]),
+  test("other overload", () => [expect(toString(fs.map(x => x * 2.0).sum())).toBe("7.0")])
+])])
+"#,
+    );
+    assert!(ok, "got:\n{out}");
+
+    let (ok, out) = check_test_lin("import { sum } from \"std/array\"\nreplace sum = (arr: String[]): String => \"x\"\n");
+    assert!(!ok && out.contains("fits none of the overloads") && out.contains("(Int32[]) => Int32"), "got:\n{out}");
+}
+
+/// A mocked fold is the one a chain calls; the combinators the compiler lowers inline cannot be
+/// mocked, so no chain can bypass a mock of one.
+#[test]
+fn a_mock_is_honoured_or_refused_at_the_end_of_a_chain() {
+    for (export, mock, chain) in [
+        ("sum", "(arr: Int32[]): Int32 => 42", "xs.map(x => x * 2).filter(x => x > 0).sum()"),
+        ("min", "<T>(arr: T[]): T => arr[2]", "xs.filter(x => x > 0).map(x => x * 14).min()"),
+    ] {
+        let (ok, out) = run_test_human(&format!(
+            r#"import {{ {export} }} from "std/array"
+import {{ map, filter }} from "std/iter"
+import {{ toString }} from "std/string"
+import {{ expect, toBe, suite, test, run }} from "std/test"
+
+replace {export} = {mock}
+
+val xs: Int32[] = [1, 2, 3]
+run(suite("mock", [test("chain", () => [expect(toString({chain})).toBe("42")])]))
+"#
+        ));
+        assert!(ok, "{export}: {out}");
+    }
+    for export in ["some", "find", "reduce", "map", "filter"] {
+        let (ok, out) = check_test_lin(&format!("import {{ {export} }} from \"std/iter\"\nreplace {export} = (a, b) => null\n"));
+        assert!(!ok && out.contains("lowered inline by the compiler and cannot be mocked"), "{export}: {out}");
+    }
+}
+
+#[test]
+fn a_replace_body_that_names_an_overload_reports_its_own_errors_once() {
+    for body in ["(arr: Int32[]): Int32 => arr.lenght()", "(arr) => arr.lenght()"] {
+        let (ok, out) = check_test_lin(&format!("import {{ sum }} from \"std/array\"\nreplace sum = {body}\n"));
+        assert!(!ok && out.matches("lenght").count() >= 1, "{body}: {out}");
+        assert!(!out.contains("fits none of the overloads"), "{body}: {out}");
+        assert_eq!(out.matches("Error:").count(), 1, "{body}: {out}");
+    }
+}
+
+#[test]
+fn a_replace_attempt_against_an_overload_that_fails_leaves_nothing_behind() {
+    // The `Int32` overload is tried first and fails on the return type.
+    let (ok, out) = run_test_human(
+        r#"import { sum } from "std/array"
+import { map } from "std/iter"
+import { toString } from "std/string"
+import { expect, toBe, suite, test, run } from "std/test"
+
+var calls = 0
+replace sum = (arr): Float64 =>
+  calls = calls + 1
+  val seen = arr.map(x => x)
+  return 2.5
+
+val fs: Float64[] = [1.0]
+val ns: Int32[] = [4, 5]
+val after = (n: Int32): Int32 => n + calls
+run(suite("mock", [
+  test("float", () => [expect(toString(fs.sum())).toBe("2.5")]),
+  test("int", () => [expect(toString(ns.sum())).toBe("9")]),
+  test("state", () => [expect(toString(after(1))).toBe("2")])
+]))
+"#,
+    );
+    assert!(ok, "got:\n{out}");
+}

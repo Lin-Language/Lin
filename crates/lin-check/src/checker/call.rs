@@ -64,7 +64,7 @@ fn numeric_conv_cost(arg: &Type, param: &Type) -> Option<u32> {
 /// (ADR-014). Non-function types fall back to their plain display.
 /// True when `t` mentions a quantified generic parameter (a `TypeVar` numbered from the generic
 /// base, not an inference variable or the AnyVal wildcard).
-fn mentions_quantified_tv(t: &Type) -> bool {
+pub(super) fn mentions_quantified_tv(t: &Type) -> bool {
     match t {
         Type::TypeVar(id) => *id >= 9000 && *id != u32::MAX,
         Type::Array(inner) | Type::Iterator(inner) | Type::Stream(inner) | Type::Shared(inner) | Type::Promise(inner) => {
