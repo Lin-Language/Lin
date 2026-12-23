@@ -276,6 +276,33 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(cont_b);
     }
 
+    /// The slot of element `idx` (an `i64`) in a tagged (0xFF) array: `lin_array_get` inlined, which
+    /// is still called to fault on an index out of bounds. The result is borrowed from the array.
+    pub(crate) fn tagged_array_slot(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>) -> BasicValueEnum<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let arr_ptr = arr.into_pointer_value();
+        let len_p = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(8, false)], "slot_len_p") };
+        let len = self.builder.load(i64_ty, len_p, "slot_len");
+        self.tbaa_tag_hdr(len);
+        // One unsigned compare also rejects a negative index.
+        let oob = self.builder.int_compare(IntPredicate::UGE, idx, len.into_int_value(), "slot_oob");
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let ok_b = self.context.append_basic_block(llvm_fn, "slot_ok");
+        let oob_b = self.context.append_basic_block(llvm_fn, "slot_oob");
+        self.builder.conditional_branch(oob, oob_b, ok_b);
+        self.builder.position_at_end(oob_b);
+        self.builder.call(self.rt.array_get, &[arr.into(), idx.into()], "slot_fault");
+        self.builder.unreachable();
+        self.builder.position_at_end(ok_b);
+        let data_pp = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(24, false)], "slot_data_pp") };
+        let data = self.builder.load(ptr_ty, data_pp, "slot_data");
+        self.tbaa_tag_hdr(data);
+        let off = self.builder.int_mul(idx, i64_ty.const_int(16, false), "slot_off");
+        unsafe { self.builder.gep(i8_ty, data.into_pointer_value(), &[off], "slot") }.into()
+    }
+
     /// Load a scalar element from a flat unboxed array.
     ///
     /// This is INLINED rather than a `call lin_flat_array_get_<suffix>`: the runtime accessor
@@ -751,7 +778,16 @@ impl<'ctx> Codegen<'ctx> {
         // Only a genuinely-tagged 0xFF array (or other) needs a rebuild.
         let is_fe = self.builder.int_compare(IntPredicate::EQ, etag, i8_ty.const_int(0xFE, false), "sarrpo_isfe");
         let is_fd = self.builder.int_compare(IntPredicate::EQ, etag, i8_ty.const_int(0xFD, false), "sarrpo_isfd");
-        let is_packed = self.builder.or(is_fe, is_fd, "sarrpo_ispk");
+        let mut is_packed = self.builder.or(is_fe, is_fd, "sarrpo_ispk");
+        // An `AnyVal` may hold packed records of another layout: those are projected like any other.
+        if strict && self.coercing_checked_anyval && src_ty.is_any_val() {
+            let desc = self.sealed_named_descriptor(Self::sealed_array_elem(arr_ty).expect("checked above"));
+            let same = self.get_or_declare_fn("lin_sealed_array_has_layout", i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+            let same = self.builder.call(same, &[src_raw.into(), desc.into()], "sarrpo_same")
+                .try_as_basic_value().unwrap_basic().into_int_value();
+            let same = self.builder.int_compare(IntPredicate::NE, same, i8_ty.const_zero(), "sarrpo_sameb");
+            is_packed = self.builder.and(is_packed, same, "sarrpo_issame");
+        }
         let kp_b = self.context.append_basic_block(llvm_fn, "sarrpo_kp");
         let rebuild_b = self.context.append_basic_block(llvm_fn, "sarrpo_rebuild");
         let merge_b = self.context.append_basic_block(llvm_fn, "sarrpo_merge");

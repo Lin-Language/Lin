@@ -134,6 +134,8 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // Varargs in practice but IR passes a fixed Vec; verifier sees each part as Borrow.
         StringBuildN => IntrinsicConv::new_varargs(Borrow, Own),
         Concat => IntrinsicConv::new(vec![Borrow, Borrow], Own),
+        // The runtime takes its own references; an extended list comes back with one more of its own.
+        ArrayAppend | ArrayConcat => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // lin_array_alloc(cap) / lin_object_alloc(cap) / lin_map_alloc(cap): scalar in, fresh +1 out.
         ArrayAlloc | ObjectAlloc => IntrinsicConv::new(vec![Own], Own),
         // FlatArrayAlloc(kind)(cap) -> fresh array.
@@ -159,6 +161,9 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         FlatArraySetLen => IntrinsicConv::new(vec![Inout, Own], Own),
         FlatArrayIsPacked(_) | ArrayIsRecords => IntrinsicConv::new(vec![Borrow], Own),
         FlatArrayGetChecked(_) => IntrinsicConv::new(vec![Borrow, Own], Own),
+        // The runtime copy retains every element it takes; the operand is only read.
+        ListCopy => IntrinsicConv::new(vec![Borrow, Own, Own], Own),
+        ListReversed => IntrinsicConv::new(vec![Borrow], Own),
         // lin_object_set(obj, key, val): obj mutated in place (Inout); key + val transferred into
         // the entry (Own — the runtime retains/stores them). CONFIDENT.
         ObjectSet | ObjectSetDyn => IntrinsicConv::new(vec![Inout, Own, Own], Own),
@@ -390,6 +395,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // SealedDesc → the address of a static descriptor global, carried as an Int64 scalar (no
         // args, nothing to own or release). CONFIDENT (codegen `Intrinsic::SealedDesc`).
         SealedDesc { .. } => IntrinsicConv::new(vec![], Own),
+        CheckShape { .. } => IntrinsicConv::new(vec![Borrow], Own),
 
         // The match is now EXHAUSTIVE over `Intrinsic` — every intrinsic is individually audited, so
         // there is no longer a conservative all-Own blanket / gap fall-through. The return type stays

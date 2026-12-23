@@ -28,8 +28,9 @@ optres, bytecode, analytics, csvparse, hashjoin, lists.
   is the reference; any other value marks the cell `MISMATCH`. A timing is meaningful only when all agree.
 - **The 500 ms rule.** Each workload is sized so the fastest compiled language runs for at least ~500 ms
   and Lin for roughly 1–2 s, so process start-up and scheduler noise are a small fraction and a 10% change
-  is visible. Smaller sizes collapsed real gaps towards 1x. `pipeline` is the exception (Lin fuses it to
-  tens of ms; scaling it for Lin would make the other languages take minutes).
+  is visible. Smaller sizes collapsed real gaps towards 1x. `pipeline` and `recursion` are the exceptions
+  (Lin fuses the first and merges the repeated calls of the second, finishing both in tens of ms; scaling
+  them for Lin would make the other languages take minutes), and are left out of the means.
 - **Fairness rules.** Matched algorithm over matched idiom; identical data structures and sizes (e.g.
   dijkstra uses a linear-scan priority queue and integer-indexed arrays everywhere, and generates its
   graph in code so no language pays a parse cost); default optimised builds (`rustc -O -C target-cpu=native`, `go build`,
@@ -494,6 +495,30 @@ loop short and constant enough to be unrolled whole, or `--debug` and `--coverag
 
 **Rejected.** A trampoline: a heap allocation per call and more call-site machinery.
 
+#### Callback specialisation
+
+The monomorphiser lifts capture-free callbacks only. After lowering, a direct call that passes a lambda literal to a
+function parameter the callee only calls, or forwards to functions that only call it (itself included), is pointed at
+a clone of the callee: each call through the parameter is a direct call of the lambda's body and the captured values
+are parameters of the clone, so no closure is allocated and LLVM can inline the body into the callee's loop. A captured
+`var` passes its cell pointer, so the variable stays shared. A callee that stores, returns, captures, compares or hands
+the parameter to the runtime keeps a real closure, as does a call whose argument or result types differ from the
+lambda's. Imported functions that read no module global are copied into the caller's module first; their fault
+locations still name their own source. At most 8 clones of a callee and 256 per module, callees of at most 600 IR
+instructions. `lin-ir/src/closure_spec.rs`, `LIN_NO_CLOSURE_SPEC=1`; off under `--debug` and `--coverage`. A
+1,000-element helper with a capturing callback: 29 ms -> the hand-written loop's time; analytics -11%; no binary in the
+corpus grew.
+
+#### Recursion unrolling
+
+A function of at most 40 IR instructions that calls itself (and has no self tail call) has those calls pointed at a
+copy of itself, whose calls go to a further copy, which calls the original; the copies are `alwaysinline`. Two copies
+for one or two call sites, one for three. LLVM then merges identical calls that meet (`fib(n - 3)` from two branches),
+and frames cover several levels, so the deepest recursion an 8 MB stack holds grew by half or more. The calls made,
+their order and their faults are unchanged. `lin-ir/src/self_unroll.rs`, `LIN_NO_SELF_UNROLL=1`; off under `--debug`
+and `--coverage`. `fib(44)` 1275 -> 62 ms, binarytrees -17%, a two-walk tree loop -15%. The `fib` figure comes from
+merging pure calls and says little about other code: without calls to merge the gain is call overhead only.
+
 #### Inline for loops
 
 `for` over an array is an inline index loop; `range(a, b).for(f)` fuses into an `i32` counter loop
@@ -566,11 +591,13 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Heap-accumulator `reduce` inlined.** A record, array, map, object or string accumulator stays in its own representation through a phi loop, and a `range` source is counted. Nullable and union accumulators stay boxed | lowering `lower_reduce` | `af08bb7e` | RAPTOR −3.5%; 10M-step record accumulator 217 ms / 117 MB -> 49 ms / 6 MB |
 | **Packed-array views.** `for`/`length`/`map`/`reduce`/`some`/`every`/`join` read fields in place from packed record arrays; `arr[i]["f"]` is one fused read for packed and boxed arrays | lowering, codegen `SealedArrayFieldGet`, `BoxedArrayFieldGet` | `a28c1097`, `ca5832ea`, `a7ea9daa`, `0c914f93`, `f93ebd0e`, `4de24771` | in-place iteration ~4.5x |
 | **Native record-array specialisations** of `sortBy`, `minBy`, `maxBy`, `partition`, `sort`, `reverse`, `unique`, `take`, `drop`, `filter`, `slice`, `chunk`, `groupBy`; pointer-copy slice/copy | stdlib + lowering | #838, #927, #926, #625 | |
+| **Bulk list copies.** `take`, `drop`, `slice`, `reverse` and each `sliding` window are one runtime copy of exact size (`lin_list_copy`, `lin_list_reversed`): elements are copied as a block and counted once, with no growth and no boxed receiver or result. The result never shares the source's storage. `concat` of number lists copies each operand as a block | stdlib, runtime `array.rs` | | on `Int32[]`: `drop`, `take`, `concat`, `reverse` in a short-list loop 68 to 48 ms; `concat`, `reverse`, `slice` of long lists 6 to 1 ms; `sliding` and `chunk` 28 to 19 ms |
 | **Sorting.** `sortBy` sorts a key array by a runtime index sort (no closure call per comparison; direct compare for uniform numeric keys, `i64` keys kept); `minBy`/`maxBy` are typed folds; literal comparators get an inline unboxed merge sort. Over records it merges `Int32` positions into a snapshot of the list, so no element is retained or released per move | runtime, lowering | #678, #720, #629, #732, `7d47ec83`, `98df4f97` | 1000 records sorted 1000 times: 81 -> 17 ms (`sortBy` 11 ms). At 100,000 records, memory latency of the record reads dominates and `sort` stays about 4x `sortBy` |
 | **`sort` merges in its own body.** The merge passes are loops inside `sort`, so they are specialised with it; as separate generic helpers they ran their boxed originals and allocated a box per element read | `std/array` | | string sort about 2x; `micro_sort_strings` |
 | **Second read of a record in a map.** In one block, `m[k]` read again with nothing written in between, and only inspected, is the first read with another reference, not a second lookup | `lin-ir/src/redundant_read.rs` | | `m[k]["n"] = m[k]["n"] + 1` 20 to 12 ns; `micro_map_record_update` |
 | **Integer sort keys.** A flat `Int32`/`Int64` key array is sorted as packed `(key - min, index)` words: `sort_unstable` below 1500 keys, 11-bit LSD radix passes above (constant digits skipped); already ascending or strictly descending keys are answered in one scan. Keys too wide to pack keep the pair sort | runtime | | analytics 749 → 536 ms |
 | **Typed `sum`/`product`** overloads | stdlib | #732 | |
+| **Chains ending in `sum`/`product`.** `filter`/`map` chains followed by `.sum()` or `.product()` fold inside the chain's loop, so no list is built. Not after `flatMap` (the fused loop builds each inner list: `flatMap().sum()` went 23 to 237 ms), nor for a float chain with a `filter` (the skipping fold waits on an addition per element: `filter().sum()` over 10,000 `Float64`, 31 to 108 ms) | lowering `lower_fused_total` | | `filter().map().sum()` 20 to 5 ms |
 | **Capture-free local functions are called by name**, with their declared return | lowering | #869 | |
 | **Direct dispatch of `find`/`some`/`every` with bare-function predicates** | lowering | `c6146e27` | |
 
@@ -579,6 +606,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | Technique | Where | Introduced | Effect |
 |---|---|---|---|
 | **Inline flat-array reads** instead of runtime accessor calls; the bounds check is one unsigned compare | codegen `data/index.rs` | `4905054c`, `b9829914` | |
+| **Inline tagged-array reads.** The slot of a `String` (or other tagged) list is addressed inline after the same bounds check | codegen `tagged_array_slot` | | |
 | **Inline flat-array push and set**, guarded on a non-null array of the exact width | codegen `data/array.rs` | `bf31df1f`, #623 | |
 | **Open-coded array length** as a TBAA-tagged header load | codegen | #616 | |
 | **Bounds-check elision.** A forward dataflow proves `0 <= i < len` (also for `arrayAllocateFilled` lengths and range-for reads, with IRCE) and emits a plain load; this lets LLVM vectorise flat loops | `lin-ir/src/bounds_elide.rs` | `7bc94d4e`, `7dd2883f`, `bb36459b`, `ef1ce4ac` | nbody −10% |
@@ -603,6 +631,8 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 |---|---|---|---|
 | **Cached string hash.** The FNV-1a hash lives in the `LinString` header (shared between runtime and literal emitter); codegen loads it and hash-gates `memcmp` | runtime, codegen, `lin-common` | `94b3ca7b`, `9ddcf6b6` | RAPTOR −25% |
 | **Cached ASCII state** in the hash word makes `charCode`/`at`/`length`/`slice` O(1) on ASCII strings (amortised, tracked for several strings) | runtime `string.rs` | #620, `b61d8c79`, `92c0f79e` | |
+| **Open-coded length of an ASCII string**, and the state cached for short strings on first use | codegen, runtime | | |
+| **Short haystacks searched in place.** `contains`/`indexOf` of up to 32 bytes scan for the first byte instead of setting up a two-way searcher per call | runtime `string.rs` | | with the inline tagged read and length, a string search workload 100 to 55 ms |
 | **Word-at-a-time hashing and ASCII scans**; `length` counts codepoints eight bytes per step | runtime | #745, #824 | |
 | **Interning.** String literals are immortal; CSV field strings are interned in a thread-local table so equal keys compare by pointer; one-character and ASCII `charAt`/`at` strings are shared immortals | runtime | `42da6a14`, `9ab457a6`, #837, #421 | RAPTOR GROUP −22% |
 | **Inline compares against literals**; `lin_string_eq` marked read-only | codegen | #618 | |
@@ -612,6 +642,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Direct digit writes** (`lin_strbuf_push_i64`), float formatting through a stack buffer, a display stringifier into one buffer | runtime | #868, `e14223a7`, `8834758a` | |
 | **One-pass intrinsics** for `utf8Bytes`, `fromCodePoints`, `tryParseInt32`/`Float64`; O(1) `byteAt`; `split` without a boxed iterator | runtime | `10b2339e`, `bb365056`, `6a506cf5`, `b8be27f1`, `f628bb20` | |
 | **Appending to a string in place.** An interpolation whose first part is dropped by the same step (a `var`, a `String \| Null` variable, a sealed record field or a map entry being overwritten, a `reduce` accumulator, a tail-call argument) calls `lin_string_append`, which extends the string when its runtime count is exactly the references about to go, growing by half again into the allocator's usable size. Aliased, literal, shared and frozen strings are copied as before | codegen `string_append.rs`, runtime `string.rs`, lowering (`String` `reduce` inlined) | #1076 | 160,000 appended lines 1.8 s to under 10 ms; `micro_string_append` |
+| **Growing a list or map in place.** `[...acc, x]`, `{ ...acc, [k]: v }`, `acc.append(x)` and `concat(acc, ys)` whose first part is dropped by the same step (a `reduce` accumulator, a `var` or record field or map entry being overwritten, a tail-call argument) extend that list or map when its runtime count is exactly the references about to go, and build a new one otherwise. Later parts that borrow from the old value are retained first, so reading the accumulator stays correct. Not covered: a reducer that is not inlined, an accumulator spread a second time inside a later part, and lists of records built with `concat` | codegen `spread_reuse.rs`, runtime `array.rs`/`map.rs` | | quadratic to linear: 20,000 `reduce` steps into a 5,000-key map 2,258 to 5 ms, into a list 210 to 4 ms; short lists (8 items) 51 to 9 ms |
 | **Padding in one allocation.** `padStart`/`padEnd` call one runtime function instead of building the fill with `repeat` and `substring` and interpolating it | runtime `string.rs`, `std/string` | | a padded short string 45 to 18 ns; `micro_string_pad` |
 
 ### 2.7 Maps
@@ -635,6 +666,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Static `is`.** Tests decided by the static type emit no runtime probe, deciding by exact type membership, never assignability (`(x: Int32) is Int64` is false); `is T` on `R \| Null` is a pointer test only when `T` is `R` or `Null`; redundant `is`/null checks are elided; scalar-scrutinee literal matches compare natively; pattern literal constraints compare inline | codegen `match.rs`, lowering | #911, `2be0b77c`, `f12e4a56`, `6420c5ed`, #679 | |
 | **Fused `is Error`.** A discriminant object test is one inline tag test plus one compare per discriminant; narrow-then-rebox of a union member cancels | codegen, `lin-ir/src/union_roundtrip.rs` | #821 | optres −56% Ir |
 | **Checked `AnyVal` unboxing kept cheap.** The primary tag is tested inline (Float32 too); a match arm whose `is` test already proved the kind skips the check; `lin_anyval_expect` is marked as not clobbering memory | codegen | `048cac4e`, `9e5a5ad3`, `63cdce05` | |
+| **Whole-value check of an `AnyVal` conversion.** Converting to a list, tuple or sum type walks the value once per conversion; a list already packed at the wanted type is proved by its tag or record descriptor and skipped. Cost: `readJson` of 100,000 records into `R[]` 0.85 → 7.9 ms (about 70 ns a record); an `AnyVal` `String[]` of 1,000 passed to a typed parameter 100,000 times 0 → 335 ms (3.4 µs a call, O(1) → O(n)); the same with an `Int32[]` from `readJson` 590 → 690 ms | runtime `decode.rs` `lin_anyval_check` | #1133 | a soundness cost: convert once, outside loops |
 | **Runtime-built records** are packed straight from field values, in the caller's layout (§ Runtime-built records) | runtime | `059f1157`, #530 | |
 
 ### 2.9 Code generation and linking
@@ -849,12 +881,22 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Service/route split of the RAPTOR timetable | Net loss | |
 | Lazy materialise-at-escape of array elements | Unsound in practice (use-after-free) | Needs records stored inline, not a borrow-across-escape pass. |
 | Thread-local string pool | Broke a use-after-free test | The pool mutex is real churn, but a per-thread pool is unsound for strings that cross threads. |
+| Lambda sets for stored closures (switch on which lambda instead of an indirect call) | `closures` ceiling 5% | Hand-written switch in `applyAll`; the composed `chain` half is a recursive set. |
+| `!invariant.load` on a closure's environment, signature and entry loads | 0% | 24.6 against 25.3 ms on an indirect-call loop: the call dominates, not the loads. |
+| Specialising library functions on constant arguments | `sliding(8)` 8% | A constant width leaves the slice and copy loop; the rest needs the window built as a literal. |
+| Unwind pads only in functions reachable from an async boundary | Upper bound 0-8%, size under 1% | Measured as `LIN_UNWIND_PADS=1` against none; a wrong reachability fact would leak silently. |
+| Fusing two walks of one tree | Not built | Needs effect and alias analysis over shared mutable trees; no multi-pass walk in the corpus. |
 | Not building fields a program never reads (`fromJson`) | Not built: ceiling 1.25x | Two unread string fields of six cost 10 ms of 52 ms; it needs a whole-program field-read analysis. |
 | Fusing `toJson(xs.map(literal))` | Not built: ceiling 1.3x | The one-buffer form written by hand takes 68 ns a record against 88 ns. |
 | Splitting strings as a fused source | Not built: 1.07x | A loop rewritten with `indexOf` and the parse of a substring range matches `split` and indexing. |
 | Composing adjacent stream stages | Not built: ceiling 1.13x | Two extra stages cost 40 ns of 320 ns a line. |
 | Reading CSV rows by column index instead of building the row map | Not built: ceiling 1.3x | `recordRows({ columns })` against all columns; the rewrite needs every use of the row. |
 | Multi-core RAPTOR queries | 3x faster but intermittently racy | Declined: breaks like-for-like comparison and needs the whole graph frozen. |
+| Stack storage for a local list literal read only at constant indexes | Not built: a two-element literal costs 10 ns, but stdlib and examples hold no such binding | Pairs that matter cross a function boundary (`val [q, r] = f()`, `entries`, `partition`), which needs multi-value returns. |
+| Reusing a fresh temporary for `reverse`/`sort` | Ceiling about 12 ns per stage on a short list | Each stage is already one exact-size copy. |
+| Preallocating record/`filter` results and storing without `push` | Ceiling about 8% of instructions with trivial callbacks | `lin_array_push` is cheap next to the record allocation and count traffic. |
+| `frozen()` on module data a single-threaded program loads once | 861 to 1,265 ms hand-applied to the list benchmarks | It brings in the atomic-count runtime; within that runtime it recovers only 13%. |
+| Tail recursion modulo context, for speed | A hand-written loop is 5% faster than building 1,000-node lists recursively | The allocation is the cost. It would remove the stack overflow at very deep recursion, which is not a speed question. |
 
 ---
 
@@ -875,7 +917,6 @@ was 517 in one pass and 668 in the other. Compare languages within this table, n
 | dijkstra | 126 | 939 | 1540 | 1250 | 1193 | 1178 | 1765 | 0.13 |
 | interp | 962 | 832 | 2514 | 1151 | 807 | 656 | 700 | 1.16 |
 | parallel | 549 | 544 | 975 | 24369 | 1073 | 973 | 1362 | 1.01 |
-| recursion | 1263 | 1177 | 2206 | 4111 | 1320 | 1431 | 1312 | 1.07 |
 | records | 1398 | 1608 | 4052 | 8038 | 2981 | 1538 | 3478 | 0.87 |
 | nbody | 868 | 856 | 1287 | 1644 | 1158 | 1370 | 1310 | 1.01 |
 | knucleotide | 742 | 1206 | 835 | 6004 | 2112 | 1312 | 1686 | 0.62 |
@@ -893,28 +934,31 @@ queue entry and replacing it with a vectorised one (§ 2.4, position of the mini
 loops do not get this (LLVM vectorises only the comparisons of the Rust port's scan). The means below are given with and
 without it.
 
-`pipeline` is listed separately and left out of every mean: Lin fuses it to tens of ms, below the 500 ms floor
-(§ 1.1), so the ratio measures the fusion, not a language speed.
+`pipeline` and `recursion` are listed separately and left out of every mean: Lin fuses the first and merges the
+repeated calls of the second (§ 2.4, recursion unrolling), finishing both in tens of ms, below the 500 ms floor
+(§ 1.1), so the ratios measure those transforms, not a language speed. Lin's `recursion` time was measured on the
+change that added the unrolling (1275 ms without it, 62 ms with it, same session); the other cells are the run above.
 
 | Workload | Lin | Rust | Go | Node | Java | C# | Nim | Lin / Rust |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | pipeline | 42 | 3663 | 1824 | 10046 | 1947 | 1933 | 1271 | 0.01 |
+| recursion | 62 | 1177 | 2206 | 4111 | 1320 | 1431 | 1312 | 0.05 |
 
 Geometric mean of each language's time divided by Lin's (above 1 means slower than Lin), from
 `benchmarks/compare/summarize.py`:
 
-| Language | 14 workloads (without `pipeline` and `dijkstra`) | 15 workloads (without `pipeline`) | 13 workloads (without `pipeline`, `dijkstra` and `parallel`) |
+| Language | 13 workloads (without `pipeline`, `recursion` and `dijkstra`) | 14 workloads (without `pipeline` and `recursion`) | 12 workloads (also without `dijkstra` and `parallel`) |
 |---|---:|---:|---:|
-| Rust | 1.09 | 1.24 | 1.10 |
-| Go | 1.80 | 2.04 | 1.80 |
-| Node | 4.59 | 4.83 | 3.86 |
-| Java | 1.45 | 1.65 | 1.42 |
-| C# | 1.38 | 1.57 | 1.36 |
-| Nim | 1.49 | 1.73 | 1.43 |
+| Rust | 1.11 | 1.27 | 1.12 |
+| Go | 1.80 | 2.06 | 1.80 |
+| Node | 4.72 | 4.97 | 3.91 |
+| Java | 1.49 | 1.70 | 1.46 |
+| C# | 1.40 | 1.61 | 1.38 |
+| Nim | 1.53 | 1.79 | 1.47 |
 
-Leaving out `dijkstra`, Lin is about 9% faster than Rust on the geometric mean. Lin is more than 5% faster than Rust on
+Leaving out `dijkstra`, Lin is about 11% faster than Rust on the geometric mean. Lin is more than 5% faster than Rust on
 `dijkstra`, `knucleotide`, `revcomp`, `analytics`, `binarytrees`, `csvparse`, `records` and `hashjoin`, within 5% on
-`parallel`, `nbody`, `bytecode` and `optres`, and more than 5% slower on `closures`, `recursion` and `interp`. Others beat
+`parallel`, `nbody`, `bytecode` and `optres`, and more than 5% slower on `closures` and `interp`. Others beat
 Lin on `binarytrees` (Java), `hashjoin` (C#), `closures` (Nim) and `interp` (Java, C#, Nim); none is ahead on the geometric
 mean.
 
@@ -948,8 +992,11 @@ Sidebars (not in the table; measured 2026-12-19 on the same machine, load 1.5 to
    tag dispatch plus a hash probe and blocks optimisation. Use generics and named or `&`-composed records;
    keep `AnyVal` for genuinely unknown shapes.
 2. **Use `{ K: V }` for dictionaries**, and integer keys where the ids are integers.
+   Convert an `AnyVal` to its type once, outside a loop: each conversion to a list, tuple or sum type
+   checks the whole value.
 3. **Write combinator chains with literal lambdas.** They inline and fuse into one loop; a named
-   top-level callback is specialised. A stored `Function` value goes through the boxed closure ABI.
+   top-level callback is specialised. A lambda passed to your own function costs nothing extra when that function
+   only calls it. A stored `Function` value goes through the boxed closure ABI.
 4. **Use concrete scalar arrays** (`Int32[]`, `UInt8[]`, `Float64[]`): packed and unboxed.
 5. **Keep self-recursion in tail position**: it compiles to a loop.
 6. **Prefer small immutable records for values that are passed and returned**: they are held by value.

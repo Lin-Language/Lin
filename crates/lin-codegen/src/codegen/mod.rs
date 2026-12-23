@@ -34,6 +34,7 @@ mod call;
 mod data;
 use data::UpsertKey;
 mod intrinsics;
+mod spread_reuse;
 mod string_append;
 mod shape;
 mod typed_layout;
@@ -166,6 +167,8 @@ pub struct Codegen<'ctx> {
     // Global function slots: slot -> FunctionValue (top-level named functions)
     // Counter for anonymous closures
     closure_count: usize,
+    /// The coercion being emitted converts an `AnyVal` that `lin_anyval_check` has passed.
+    coercing_checked_anyval: bool,
     // Map from (module_path, export_name) -> FunctionValue for compiled imports
     imported_fns: HashMap<(String, String), FunctionValue<'ctx>>,
     // Map from (module_path, export_name) -> FunctionValue for non-function exported vals.
@@ -193,6 +196,12 @@ pub struct Codegen<'ctx> {
     /// static `path:line:col` location a runtime fault reports. `None` for modules whose source is
     /// not tracked (stdlib imports), whose faults stay unlocated.
     fault_source: Option<(String, std::rc::Rc<str>)>,
+    /// Source of each imported module, by import path, for the functions copied out of it.
+    import_fault_sources: HashMap<String, (String, std::rc::Rc<str>)>,
+    /// `closure_spec::Origins` of each module, by its anonymous-function prefix.
+    copied_functions: HashMap<String, lin_ir::closure_spec::Origins>,
+    /// Copies of self-recursive functions in the module being compiled, which are always inlined.
+    unrolled: std::collections::HashSet<lir::FuncId>,
     /// Span of the instruction currently being compiled, if it maps to `fault_source`.
     /// Only honoured while the insert point is still in that LLVM function, so a shared helper
     /// emitted lazily mid-instruction never embeds the location of whichever site first triggered it.
@@ -391,6 +400,7 @@ impl<'ctx> Codegen<'ctx> {
             named_records: HashMap::new(),
             intrinsic_slots: HashMap::new(),
             closure_count: 0,
+            coercing_checked_anyval: false,
             imported_fns: HashMap::new(),
             imported_val_wrappers: HashMap::new(),
             foreign_lib_paths: Vec::new(),
@@ -410,6 +420,9 @@ impl<'ctx> Codegen<'ctx> {
             },
             current_source: None,
             fault_source: None,
+            import_fault_sources: Default::default(),
+            copied_functions: Default::default(),
+            unrolled: Default::default(),
             fault_span: None,
             cls_descriptors: HashMap::new(),
             closure_sig_intern: HashMap::new(),
@@ -685,6 +698,8 @@ impl<'ctx> Codegen<'ctx> {
         // not emitted here; the main module supplies the canonical symbol instead.
         replaced_exports: &std::collections::HashSet<String>,
         all_replaced: &HashMap<String, std::collections::HashSet<String>>,
+        // Specialisable functions of the modules lowered so far; this module's are added.
+        callbacks: &mut lin_ir::closure_spec::Library,
     ) -> lir::LinModule {
         // Merge the imported module's intrinsic slot map (same as register_import) so the
         // importer's lowering still recognises re-exported intrinsics.
@@ -706,6 +721,11 @@ impl<'ctx> Codegen<'ctx> {
         // Ownership conventions (Path-10/11 Leg 1) — SHADOW MODE for imported/stdlib modules too,
         // so the corpus run covers std/* and example imports. Inference is pure data; the verifier
         // (gated by LIN_OWNERSHIP_SHADOW) is report-only. Neither changes codegen output.
+        if self.specialises_functions() {
+            lin_ir::closure_spec::export(&ir_module, path, callbacks);
+            let copied = lin_ir::closure_spec::run(&mut ir_module, callbacks, &format!("{module_key}_"));
+            self.copied_functions.insert(format!("{module_key}_"), copied);
+        }
         lin_ir::union_roundtrip::run(&mut ir_module);
         lin_ir::dead_union_result::run(&mut ir_module);
         lin_ir::ownership_verify::infer_conventions(&mut ir_module);
@@ -733,6 +753,23 @@ impl<'ctx> Codegen<'ctx> {
         ir_module
     }
 
+    pub fn set_copied_functions(&mut self, copied: lin_ir::closure_spec::Origins) {
+        self.copied_functions.insert(self.ir_anon_prefix.clone(), copied);
+    }
+
+    /// Unrolls the small self-recursive functions of a module whose passes have all run.
+    pub fn unroll_self_recursion(&mut self, module: &mut lir::LinModule) {
+        if self.specialises_functions() {
+            self.unrolled = lin_ir::self_unroll::run(module);
+        }
+    }
+
+    /// Coverage counts each source region once and a debugger steps through it once, so neither build clones
+    /// functions.
+    pub fn specialises_functions(&self) -> bool {
+        self.coverage.is_none() && !self.debug
+    }
+
     /// The rest of an import's pipeline (shell-free resolution, ownership insertion, RC elision, escape analysis,
     /// codegen), run once EVERY module of the program is lowered and `self.import_ret_alias` has been set to the whole
     /// program's return-alias facts (`box_shell::whole_program_alias_facts`); the passes therefore run with
@@ -753,9 +790,13 @@ impl<'ctx> Codegen<'ctx> {
         // OFF by default. Runs over each IMPORTED module's final lowered IR too (so the corpus run
         // covers std/* + example imports). Never mutates the IR.
         lin_ir::rc_verify::verify_if_enabled(&ir_module, &format!("import {module_key}"));
+        self.unroll_self_recursion(&mut ir_module);
         // Prefix this module's anonymous functions so `__lin_fn_<id>` symbols don't collide
         // with the main module's or other imports' (each module numbers FuncIds from 0).
         let saved_prefix = std::mem::replace(&mut self.ir_anon_prefix, format!("{}_", module_key));
+        if let Some((p, text)) = src {
+            self.import_fault_sources.insert(path.to_string(), (p.clone(), std::rc::Rc::from(text.as_str())));
+        }
         // Point coverage at this import's source (if any). Stdlib imports pass `None`, which
         // suppresses instrumentation for them (the compile pre-resolver only tracks
         // non-stdlib import sources).
@@ -1524,7 +1565,10 @@ impl<'ctx> Codegen<'ctx> {
             // PERF: mark small leaf user helpers `alwaysinline` so the O2 inliner cannot veto them
             // (sound only for leaves — see `maybe_mark_alwaysinline`).
             self.maybe_mark_alwaysinline(func, llvm_fn);
-            if self.unroll_hint.contains(&func.id) || self.range_loops.inline.contains(&func.id) {
+            if self.unroll_hint.contains(&func.id)
+                || self.unrolled.contains(&func.id)
+                || self.range_loops.inline.contains(&func.id)
+            {
                 self.add_fn_attrs(llvm_fn, &["alwaysinline"]);
             }
             // The check in front of a searched loop must not cost the function its place in its callers.
@@ -1623,8 +1667,14 @@ impl<'ctx> Codegen<'ctx> {
         let mut ir_global_vals: StdMap<usize, inkwell::values::GlobalValue<'ctx>> = StdMap::new();
 
         // ---- Pass 2: compile each function body ----
+        let copied = self.copied_functions.remove(&self.ir_anon_prefix).unwrap_or_default();
+        let own_fault_source = self.fault_source.clone();
         for func in &module.functions {
             let llvm_fn = ir_fn_to_llvm[&func.id];
+            self.fault_source = match copied.get(&func.id) {
+                Some(origin) => self.import_fault_sources.get(origin).cloned(),
+                None => own_fault_source.clone(),
+            };
             // Rather than leave it unset, install a function-level fallback location (the
             // subprogram's line) before ANY instruction of this function is emitted (incl. the TCO
             // entry allocas): calls to the inlinable `alwaysinline` `lin_get_tag`/`lin_unbox_*`
@@ -1645,6 +1695,15 @@ impl<'ctx> Codegen<'ctx> {
 
             // Map Temp → LLVM value (populated as we emit instructions)
             let mut temp_map: StdMap<lir::Temp, BasicValueEnum<'ctx>> = StdMap::new();
+            let checked_anyval: std::collections::HashSet<lir::Temp> = func
+                .blocks
+                .iter()
+                .flat_map(|blk| &blk.instructions)
+                .filter_map(|ins| match ins {
+                    Instruction::CallIntrinsic { intrinsic: lir::Intrinsic::CheckShape { .. }, args, .. } => args.first().copied(),
+                    _ => None,
+                })
+                .collect();
             // Plain-`SumNode` temps defined by a `Coerce` that BUILDS a fresh node (its source is not
             // already a sum node: a record/map projected into the sum) versus an identity `Coerce` (the
             // source is a sum node / nullable sum node, so the result is the SAME pointer). Only the
@@ -1728,6 +1787,7 @@ impl<'ctx> Codegen<'ctx> {
             let mut slice_byte_map: StdMap<lir::Temp, (BasicValueEnum<'ctx>, inkwell::values::IntValue<'ctx>)> = StdMap::new();
             let interp_scalar = intrinsics::interp_scalar_parts(func);
             let string_appends = string_append::plans(func, &interp_scalar);
+            let spread_reuses = spread_reuse::plans(func);
             // Temps rebound to a moved string for the rest of its block, with their old values.
             let mut moved_strings: Vec<(lir::Temp, BasicValueEnum<'ctx>)> = Vec::new();
             // Get-set fusion (getset_map_fuse pass): for each fused Index, stores the raw slot
@@ -3312,6 +3372,16 @@ impl<'ctx> Codegen<'ctx> {
                             if matches!(intrinsic, lir::Intrinsic::ToString) && interp_scalar.contains_key(dst) {
                                 continue;
                             }
+                            if matches!(intrinsic, lir::Intrinsic::ArrayAppend | lir::Intrinsic::ArrayConcat) {
+                                let joined = self.compile_list_join(
+                                    func, intrinsic, args, spread_reuses.get(dst), &mut temp_map, &mut ir_global_vals,
+                                    (&param_allocs, &tco_owns, tco_env_offset), ir_fn_to_llvm[&func.id],
+                                );
+                                if let Some(joined) = joined {
+                                    temp_map.insert(*dst, joined);
+                                }
+                                continue;
+                            }
                             if let Some(plan) = string_appends.get(dst) {
                                 let parts: Option<Vec<(BasicValueEnum<'ctx>, Option<&Type>)>> = args
                                     .iter()
@@ -3356,7 +3426,7 @@ impl<'ctx> Codegen<'ctx> {
                                         let held = self.holder_value(*object, &temp_map, &mut ir_global_vals);
                                         held.and_then(|(base, at)| {
                                             let ty = func.temp_types.get(&at)?;
-                                            self.string_field_ptr(base, field, ty, &func.repr_of(at)).map(|p| (p, with_slot))
+                                            self.pointer_field_ptr(base, field, ty, &func.repr_of(at), |t| matches!(t, Type::Str | Type::StrLit(_))).map(|p| (p, with_slot))
                                         })
                                     }
                                     // The parameter's slot holds a reference of its own only once a tail call gave it one.
@@ -3449,10 +3519,41 @@ impl<'ctx> Codegen<'ctx> {
                                     | (if map_key_ty.is_unsigned_map_key() { 0x100 } else { 0 }),
                                     false,
                                 );
-                                let map_ptr = self.builder
-                                    .call(self.rt.map_alloc, &[cap.into(), key_kind_val.into()], "ir_map")
-                                    .try_as_basic_value().unwrap_basic().into_pointer_value();
-                                for entry in &entry_order {
+                                let map_alloc = |this: &mut Self| {
+                                    this.builder
+                                        .call(this.rt.map_alloc, &[cap.into(), key_kind_val.into()], "ir_map")
+                                        .try_as_basic_value().unwrap_basic()
+                                };
+                                let mut pins = Vec::new();
+                                let mut first_entry = 0;
+                                let mut reused = None;
+                                if let (Some(plan), Some(ObjEntry::Spread(i))) = (spread_reuses.get(dst), entry_order.first()) {
+                                    let src = temp_map.get(&spreads[*i]).copied().filter(|v| v.is_pointer_value());
+                                    let target = self.overwritten_slot(func, plan, ty, &temp_map, &mut ir_global_vals, (&param_allocs, &tco_owns, tco_env_offset));
+                                    if let (Some(src), Some((slot, expected))) = (src, target) {
+                                        let later: Vec<lir::Temp> = fields.iter().map(|(_, t)| *t)
+                                            .chain(spreads.iter().enumerate().filter(|(j, _)| j != i).map(|(_, t)| *t))
+                                            .chain(computed_fields.iter().flat_map(|(k, v)| [*k, *v]))
+                                            .collect();
+                                        pins = self.pin_operands(func, &later, &mut temp_map);
+                                        let take = self.get_or_declare_fn("lin_map_take",
+                                            ptr_ty.fn_type(&[ptr_ty.into(), i32_ty.into(), ptr_ty.into()], false));
+                                        let taken = self.builder.call(take, &[src.into(), expected.into(), slot.into()], "ir_map_take")
+                                            .try_as_basic_value().unwrap_basic();
+                                        let merge_fn = self.get_or_declare_fn("lin_map_merge",
+                                            void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                                        let s_ty = func.temp_types.get(&spreads[*i]).cloned().unwrap_or(Type::Null);
+                                        let cur_fn = ir_fn_to_llvm[&func.id];
+                                        reused = Some(self.take_or_copy(taken, cur_fn, |this| {
+                                            let map = map_alloc(this);
+                                            this.emit_spread_merge(merge_fn, map.into_pointer_value(), src, &s_ty, cur_fn);
+                                            map
+                                        }));
+                                        first_entry = 1;
+                                    }
+                                }
+                                let map_ptr = reused.unwrap_or_else(|| map_alloc(self)).into_pointer_value();
+                                for entry in &entry_order[first_entry..] {
                                     match *entry {
                                         lin_check::typed_ir::ObjEntry::Spread(i) => {
                                             // Merge a map-typed spread source (e.g. `{ ...acc, [k]: v }`).
@@ -3520,6 +3621,7 @@ impl<'ctx> Codegen<'ctx> {
                                         }
                                     }
                                 }
+                                self.unpin_operands(func, pins, &mut temp_map);
                                 temp_map.insert(*dst, map_ptr.into());
                                 continue;
                             }
@@ -3831,9 +3933,37 @@ impl<'ctx> Codegen<'ctx> {
                             // is the ORTHOGONAL pre-existing flat-array path (assume sites dispatch
                             // on the array TYPE), which repr does not own, so it stays type-driven.
                             let arr_repr = func.repr_of(*dst);
+                            let llvm_fn_here = ir_fn_to_llvm[&func.id];
+                            // The first part, its count when unshared and the variable being overwritten.
+                            let reuse = spread_reuses.get(dst).and_then(|plan| {
+                                let src = temp_map.get(&spreads[0].1).copied().filter(|v| v.is_pointer_value())?;
+                                let (slot, expected) = self.overwritten_slot(func, plan, func.temp_types.get(dst)?, &temp_map, &mut ir_global_vals, (&param_allocs, &tco_owns, tco_env_offset))?;
+                                Some((src, slot, expected))
+                            });
+                            let first_spread = usize::from(reuse.is_some());
+                            let mut pins = Vec::new();
+                            if reuse.is_some() {
+                                let later: Vec<lir::Temp> = spreads[1..].iter().map(|(_, t)| *t).chain(elements.iter().copied()).collect();
+                                pins = self.pin_operands(func, &later, &mut temp_map);
+                            }
                             let arr = if let Some(fields) = arr_repr.packed_sealed_array_layout() {
                                 let fields = fields.clone();
-                                let arr_v = self.sealed_ptr_array_alloc(cap, &fields, "ir_sptrr");
+                                let arr_v = match reuse {
+                                    Some((src, slot, expected)) => {
+                                        let desc = self.sealed_named_descriptor(&fields);
+                                        let taken = self.array_take(src, slot, expected, 0xFD, desc);
+                                        self.take_or_copy(taken, llvm_fn_here, |this| {
+                                            let cap = this.spread_capacity(src, elements.len());
+                                            let arr = this.sealed_ptr_array_alloc(cap, &fields, "ir_sptrr");
+                                            let spread_fn = this.get_or_declare_fn(
+                                                "lin_sealed_ptr_array_spread_into",
+                                                void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                                            this.builder.call(spread_fn, &[arr.into(), src.into()], "");
+                                            arr
+                                        })
+                                    }
+                                    None => self.sealed_ptr_array_alloc(cap, &fields, "ir_sptrr"),
+                                };
                                 let push_fn = self.get_or_declare_fn(
                                     "lin_sealed_ptr_array_push",
                                     self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
@@ -3842,7 +3972,7 @@ impl<'ctx> Codegen<'ctx> {
                                         "lin_sealed_ptr_array_spread_into",
                                         void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false)))
                                 } else { None };
-                                let mut spread_idx = 0;
+                                let mut spread_idx = first_spread;
                                 let mut spread_here = |this: &mut Self, upto: usize, spread_idx: &mut usize| {
                                     while *spread_idx < spreads.len() && spreads[*spread_idx].0 <= upto {
                                         let (_, s_temp) = &spreads[*spread_idx];
@@ -3869,14 +3999,32 @@ impl<'ctx> Codegen<'ctx> {
                                 let alloc_fn = self.get_or_declare_fn(
                                     &format!("lin_flat_array_alloc_{}", suffix),
                                     ptr_ty.fn_type(&[i64_ty.into()], false));
-                                let arr_v = self.builder.call(alloc_fn, &[cap.into()], "ir_farr").try_as_basic_value().unwrap_basic();
-                                self.mark_flat_array_alloc_call(arr_v);
+                                let arr_v = match reuse {
+                                    Some((src, slot, expected)) => {
+                                        let tag = self.flat_elem_tag(elem_ty);
+                                        let taken = self.array_take(src, slot, expected, tag, ptr_ty.const_null());
+                                        self.take_or_copy(taken, llvm_fn_here, |this| {
+                                            let cap = this.spread_capacity(src, elements.len());
+                                            let arr = this.builder.call(alloc_fn, &[cap.into()], "ir_farr").try_as_basic_value().unwrap_basic();
+                                            let concat = this.get_or_declare_fn(
+                                                &format!("lin_flat_array_concat_into_{}", suffix),
+                                                void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                                            this.builder.call(concat, &[arr.into(), src.into()], "");
+                                            arr
+                                        })
+                                    }
+                                    None => {
+                                        let arr = self.builder.call(alloc_fn, &[cap.into()], "ir_farr").try_as_basic_value().unwrap_basic();
+                                        self.mark_flat_array_alloc_call(arr);
+                                        arr
+                                    }
+                                };
                                 let flat_concat_fn = if !spreads.is_empty() {
                                     Some(self.get_or_declare_fn(
                                         &format!("lin_flat_array_concat_into_{}", suffix),
                                         void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false)))
                                 } else { None };
-                                let mut spread_idx = 0;
+                                let mut spread_idx = first_spread;
                                 for (elem_idx, e_temp) in elements.iter().enumerate() {
                                     while spread_idx < spreads.len() && spreads[spread_idx].0 <= elem_idx {
                                         let (_, s_temp) = &spreads[spread_idx];
@@ -3898,9 +4046,24 @@ impl<'ctx> Codegen<'ctx> {
                                 }
                                 arr_v
                             } else {
-                                let arr_v = match func.temp_types.get(dst) {
-                                    Some(arr_ty) => self.tagged_array_alloc(cap, arr_ty, "ir_arr"),
-                                    None => self.builder.call(self.rt.array_alloc, &[cap.into()], "ir_arr").try_as_basic_value().unwrap_basic(),
+                                let tagged_alloc = |this: &mut Self, cap: inkwell::values::IntValue<'ctx>| match func.temp_types.get(dst) {
+                                    Some(arr_ty) => this.tagged_array_alloc(cap, arr_ty, "ir_arr"),
+                                    None => this.builder.call(this.rt.array_alloc, &[cap.into()], "ir_arr").try_as_basic_value().unwrap_basic(),
+                                };
+                                let arr_v = match reuse {
+                                    Some((src, slot, expected)) => {
+                                        let taken = self.array_take(src, slot, expected, 0xFF, ptr_ty.const_null());
+                                        self.take_or_copy(taken, llvm_fn_here, |this| {
+                                            let cap = this.spread_capacity(src, elements.len());
+                                            let arr = tagged_alloc(this, cap);
+                                            let spread_fn = this.get_or_declare_fn(
+                                                "lin_array_spread_into",
+                                                void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                                            this.builder.call(spread_fn, &[arr.into(), src.into()], "");
+                                            arr
+                                        })
+                                    }
+                                    None => tagged_alloc(self, cap),
                                 };
                                 let packed_sum_arr_elem: Option<Type> = match func.temp_types.get(dst) {
                                     Some(Type::Array(e)) if Self::is_sum_type(e) => Some((**e).clone()),
@@ -3911,7 +4074,7 @@ impl<'ctx> Codegen<'ctx> {
                                         "lin_array_spread_into",
                                         void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false)))
                                 } else { None };
-                                let mut spread_idx = 0;
+                                let mut spread_idx = first_spread;
                                 let mut boxed_nr_shells: Vec<lin_ir::ir::Temp> = Vec::new();
                                 for (elem_idx, e_temp) in elements.iter().enumerate() {
                                     while spread_idx < spreads.len() && spreads[spread_idx].0 <= elem_idx {
@@ -3988,6 +4151,8 @@ impl<'ctx> Codegen<'ctx> {
                                         }
                                     }
                                 }
+                                // The shells freed below are the elements' own, not the copies pinned for an in-place build.
+                                self.unpin_operands(func, std::mem::take(&mut pins), &mut temp_map);
                                 for t in &boxed_nr_shells {
                                     if let Some(&ev) = temp_map.get(t) {
                                         let free_fn = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
@@ -4007,6 +4172,7 @@ impl<'ctx> Codegen<'ctx> {
                                 }
                                 arr_v
                             };
+                            self.unpin_operands(func, pins, &mut temp_map);
                             temp_map.insert(*dst, arr);
                         }
                         Instruction::MakeClosure { dst, func: fid, captures, capture_kinds, ret_ty: closure_ty } => {
@@ -4703,6 +4869,7 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Instruction::Coerce { dst, .. } if lit_box_cmp.contains_key(dst) => {}
                         Instruction::Coerce { dst, src, from_ty, to_ty } => {
+                            self.coercing_checked_anyval = checked_anyval.contains(src);
                             if let Some(&sv) = temp_map.get(src) {
                                 // Between two by-value temps the pass only leaves an identity coerce.
                                 if func.is_copy_temp(*dst) && func.is_copy_temp(*src) {
@@ -5240,6 +5407,7 @@ impl<'ctx> Codegen<'ctx> {
             self.unwind_owner = None;
             self.emit_unwind_pads(llvm_fn, func, unwind_pads, &tco_owns, &param_allocs);
         }
+        self.fault_source = own_fault_source;
         // Don't leak the last function's `DILocation` into whatever the builder emits next.
         if self.debug_info.is_some() {
             self.unset_dbg_loc();

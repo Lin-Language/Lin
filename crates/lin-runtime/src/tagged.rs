@@ -1432,6 +1432,18 @@ pub unsafe extern "C" fn lin_tagged_retain(p: *const u8) {
     retain_tagged_payload(&*(p as *const TaggedVal));
 }
 
+/// Copy the box `p` into `out` (16 bytes) and retain its payload: a value that stays valid while the
+/// container `p` may point into is extended. Null stays null.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_pin(p: *const u8, out: *mut u8) -> *const u8 {
+    if p.is_null() {
+        return p;
+    }
+    std::ptr::copy_nonoverlapping(p, out, std::mem::size_of::<TaggedVal>());
+    retain_tagged_payload(&*(out as *const TaggedVal));
+    out
+}
+
 /// Clone a boxed TaggedVal*: allocate a FRESH TaggedVal box copying the tag+payload and retain
 /// the inner heap payload (if any). Returns an independently-owned box.
 /// Null-safe. Cached scalar boxes are returned as-is (immutable statics).
