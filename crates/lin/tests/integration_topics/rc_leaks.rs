@@ -11728,3 +11728,35 @@ val once = (i: Int32): Null =>
 range(0, {n}).for(i => once(i))
 "#), "from_json_typed");
 }
+
+#[test]
+fn test_list_of_records_narrowed_by_is_does_not_leak_per_call() {
+    assert_no_per_call_leak(|n| format!(r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+import {{ range, for, map }} from "std/iter"
+import {{ toJson }} from "std/json"
+import {{ parseBody }} from "std/http"
+import {{ async, await }} from "std/async"
+type P = {{ "id": Int32, "name": String }}
+type L = P[]
+type Doc = {{ "rows": L, "m": {{ String: L }} }}
+val text = "{{\"rows\":[{{\"name\":\"a\",\"id\":1}}],\"m\":{{\"k\":[{{\"id\":2,\"name\":\"b\"}}]}}}}"
+val extra = "{{\"rows\":[{{\"id\":1,\"name\":\"a\",\"x\":[1]}}],\"m\":{{}}}}"
+val pushIt = (l: L): Null => push(l, {{ "id": 9, "name": "n" }})
+val use = (s: String): Null =>
+  val r = parseBody({{ "body": s }})
+  if r is Error then print(r)
+  else
+    val d: AnyVal = r
+    match d
+      is Doc =>
+        print("${{d["rows"][0]["id"]}} ${{toJson(d["rows"].map(p => p["name"]))}}")
+        pushIt(d["rows"])
+      else => print("not Doc")
+    print(toJson(d))
+range(0, {n}).for(i =>
+  use(text)
+  print("${{await(async(() => use(extra)))}}")
+)
+"#), "is_record_list");
+}

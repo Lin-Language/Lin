@@ -33,6 +33,29 @@ impl<'ctx> Codegen<'ctx> {
         self.layout_node(target, &named, &mut HashMap::new())
     }
 
+    /// Whether a value of `ty` can hold a list of records typed code reads as a pointer array.
+    pub(crate) fn holds_record_list(ty: &Type, named_defs: &[(String, Type)]) -> bool {
+        let is_list = |t: &Type| Self::sealed_array_elem(t).is_some();
+        Self::any_type_part(ty, &mut Vec::new(), named_defs, &is_list)
+    }
+
+    fn any_type_part(ty: &Type, seen: &mut Vec<String>, named_defs: &[(String, Type)], hit: &dyn Fn(&Type) -> bool) -> bool {
+        if hit(ty) {
+            return true;
+        }
+        match ty {
+            Type::Named(n) if !seen.contains(n) => {
+                seen.push(n.clone());
+                named_defs.iter().any(|(name, body)| name == n && Self::any_type_part(body, seen, named_defs, hit))
+            }
+            Type::Object { fields, .. } => fields.values().any(|f| Self::any_type_part(f, seen, named_defs, hit)),
+            Type::Array(e) => Self::any_type_part(e, seen, named_defs, hit),
+            Type::Map { value, .. } => Self::any_type_part(value, seen, named_defs, hit),
+            Type::FixedArray(es) | Type::Union(es) => es.iter().any(|e| Self::any_type_part(e, seen, named_defs, hit)),
+            _ => false,
+        }
+    }
+
     fn layout_needed(ty: &Type, named: &HashMap<String, Type>, seen: &mut Vec<String>) -> bool {
         match ty {
             Type::Named(n) => {
@@ -156,6 +179,8 @@ impl<'ctx> Codegen<'ctx> {
             Type::Array(element) => {
                 if let Some(sealed) = Self::sealed_array_elem(body).cloned() {
                     node.kind = RECORD_LIST;
+                    // Whether every record of this storage passes `is`, so testing one is free.
+                    node.extra = sealed.values().all(|t| Self::is_flat_scalar(t) || matches!(t, Type::Str | Type::Bool)) as u64;
                     node.pointers = [
                         Some(self.sealed_named_descriptor(&sealed)),
                         Some(self.sealed_descriptor(&sealed)),
