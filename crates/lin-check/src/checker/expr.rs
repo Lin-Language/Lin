@@ -4453,7 +4453,17 @@ impl Checker {
                         _ => true,
                     })
                 });
-                if chosen.is_none() {
+                // The union also has a record member without a literal tag (an untagged `T` in
+                // `T | Error`), which the literal may be.
+                let has_untagged_record = variants.iter().any(|v| {
+                    let resolved = match v {
+                        Type::Named(n) => self.expand_alias_record(n),
+                        other => Some(other.clone()),
+                    };
+                    matches!(resolved, Some(Type::Object { ref fields, .. })
+                        if !fields.values().any(is_literal_tag))
+                });
+                if chosen.is_none() && (literal_variants.is_empty() || has_untagged_record) {
                     // No discriminant variant matches. Try structural matching against the others: check
                     // the object literal
                     // against each Object variant whose required (non-nullable) fields are all
@@ -4547,27 +4557,12 @@ impl Checker {
                     // them UNSEALED preserves existing behaviour (the discriminant still narrows).
                     Some(vf) => Ok(Some(self.check_object_fields(fields, vf, false, span)?)),
                     None => {
-                        // The union also has a non-discriminated record member (an untagged `T` in
-                        // `T | Error`): the literal may be that member, so leave it to plain
-                        // inference + the compatibility check
-                        // instead of rejecting on the tagged variants alone (#252).
                         // An integer tag written as something other than a literal (a `val` of the
                         // tag's type) is judged by the compatibility check.
                         let computed_int_tag = literal_variants.iter().flat_map(|vf| vf.iter()).any(|(k, t)| {
                             matches!(t, Type::IntLit(_)) && field_expr(k).is_some_and(|e| extract_int_key(e).is_none())
                         });
                         if computed_int_tag {
-                            return Ok(None);
-                        }
-                        let has_untagged_record = variants.iter().any(|v| {
-                            let resolved = match v {
-                                Type::Named(n) => self.expand_alias_record(n),
-                                other => Some(other.clone()),
-                            };
-                            matches!(resolved, Some(Type::Object { ref fields, .. })
-                                if !fields.values().any(is_literal_tag))
-                        });
-                        if has_untagged_record {
                             return Ok(None);
                         }
                         // No variant matched: report the valid discriminant tags.
