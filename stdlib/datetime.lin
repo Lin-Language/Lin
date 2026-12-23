@@ -498,11 +498,28 @@ export val parseIsoDate = (s: String): Date | Error =>
           else => error("invalid month in ISO date: ${s}")
       else => error("invalid year in ISO date: ${s}")
 
-// Parse an ISO 8601 time "HH:MM:SS" or "HH:MM:SS.sss" into a validated `Time`.
+// The milliseconds written by the digits after the decimal point: the first three count, as tenths,
+// hundredths and thousandths of a second. Null if there is none or one is not a digit.
+val fractionMillis = (digits: String): Int32 | Null =>
+  val count = digits.length()
+  var total = 0
+  var place = 100
+  var valid = count > 0
+  range(0, count).for(i =>
+    val d = byteAt(digits, i) - 48
+    if d >= 0 && d <= 9 then
+      total = total + d * place
+      place = place / 10
+    else
+      valid = false
+  )
+  return if valid then total else null
+
+// Parse an ISO 8601 time "HH:MM:SS", with an optional fraction of a second, into a validated `Time`.
+// The first three digits of the fraction give the milliseconds (".5" is 500); later ones are dropped.
 // @returns the `Time`, or an `Error` if the string is malformed or the time is invalid.
 export val parseIsoTime = (s: String): Time | Error =>
   val dot = indexOf(s, ".")
-  val msPart = if dot < 0 then "0" else substring(s, dot + 1)
   val hms = if dot < 0 then s else substring(s, 0, dot)
   val parts = split(hms, ":")
   return if parts.length() != 3 then
@@ -511,7 +528,7 @@ export val parseIsoTime = (s: String): Time | Error =>
     val h = field(parts[0])
     val mi = field(parts[1])
     val se = field(parts[2])
-    val ms = field(msPart)
+    val ms = if dot < 0 then 0 else fractionMillis(substring(s, dot + 1))
     match h
       is Int32 =>
         match mi
@@ -565,8 +582,9 @@ val parseCanonical = (s: String): DateTime | Null =>
     "millis": ms
   }
 
-// Parse an ISO 8601 date-time "YYYY-MM-DDTHH:MM:SS(.sss)?" (a trailing "Z" is accepted and ignored,
-// since these values are always UTC) into a validated `DateTime`.
+// Parse an ISO 8601 date-time "YYYY-MM-DDTHH:MM:SS", with an optional fraction of a second read as
+// `parseIsoTime` reads it, into a validated `DateTime`. A trailing "Z" is accepted and ignored, since
+// these values are always UTC.
 // @returns the `DateTime`, or an `Error` if either half is malformed or out of range.
 export val parseIso = (s: String): DateTime | Error =>
   val canonical = parseCanonical(s)
