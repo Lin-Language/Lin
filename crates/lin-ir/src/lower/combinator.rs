@@ -1499,6 +1499,27 @@ pub(crate) enum FuseStage {
     FlatMap { params: Vec<TypedParam>, body: TypedExpr, inner_elem_ty: Type },
 }
 
+/// Whether folding a float after `stages` inside their loop is slower than folding the built list:
+/// where a step can give nothing for an element, every element still waits on the previous addition.
+pub(crate) fn float_fold_would_stall(result_type: &Type, stages: &[FuseStage]) -> bool {
+    fn carries_float(ty: &Type) -> bool {
+        match ty {
+            Type::Float32 | Type::Float64 => true,
+            Type::Object { fields, .. } => fields.values().any(carries_float),
+            Type::Union(members) | Type::FixedArray(members) => members.iter().any(carries_float),
+            _ => false,
+        }
+    }
+    let skips = stages.iter().any(|stage| match stage {
+        FuseStage::Map { .. } => false,
+        FuseStage::Filter { .. } => true,
+        FuseStage::FlatMap { body, .. } => {
+            !matches!(peel_list_coerce(body), TypedExpr::MakeArray { elements, .. } if !elements.is_empty())
+        }
+    });
+    skips && carries_float(result_type)
+}
+
 /// True when a fused chain contains a FlatMap stage — it must lower via the CPS engine
 /// (`emit_flatmap_chain`), since a FlatMap wraps the rest of the pipeline in an inner loop rather than
 /// transforming the carried value in place. A flatMap-FREE chain keeps the original linear
@@ -4340,7 +4361,9 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         let (base, stages) = extract_fuse_chain(&args[0], &terminal, builder, ctx);
         // A flatMap loop nest has no single back-edge for an accumulator phi, and the cell it uses
         // instead holds scalars only.
-        if !stages.is_empty() && (is_inline_scalar(result_type) || !chain_has_flatmap(&stages)) {
+        let accumulates = is_inline_scalar(result_type)
+            || (!chain_has_flatmap(&stages) && !float_fold_would_stall(result_type, &stages));
+        if !stages.is_empty() && accumulates {
             let lam_params = lam_params.to_vec();
             let lam_body = lam_body.clone();
             let init_ty = args[1].ty();

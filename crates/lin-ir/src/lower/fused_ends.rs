@@ -44,7 +44,7 @@ fn fold_by_reduce(
     }
     // A fused `flatMap` that builds its inner lists is slower than the plain one followed by the fold.
     let (_, stages) = extract_fuse_chain(list, &Effects::default(), builder, ctx);
-    if stages.is_empty() || !splices_every_flatmap(&stages) {
+    if stages.is_empty() || !splices_every_flatmap(&stages) || float_fold_would_stall(result_type, &stages) {
         return None;
     }
     let span = list.span();

@@ -370,3 +370,29 @@ print(run([1, 2]))
     let err = run_expecting_fault(source);
     assert!(err.contains("out of bounds (len 0)"), "{err}");
 }
+
+#[test]
+fn a_float_fold_is_not_taken_into_a_loop_that_skips_elements() {
+    let program = |ty: &str, chain: &str| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, map, filter, flatMap, reduce }} from "std/iter"
+import {{ sum, product }} from "std/array"
+val chain = (xs: Float64[], t: Float64): {ty} =>
+  return xs{chain}
+print(toString(chain(range(0, 6).map(i => i * 0.5), 1.0)))
+"#
+        )
+    };
+    let record = r#".reduce({ "s": 0.0, "c": 0 }, (a, v) => { "s": a["s"] + v, "c": a["c"] + 1 })"#;
+    let record_ty = r#"{ "s": Float64, "c": Int32 }"#;
+    for keeps in [".filter(x => x > t)", ".flatMap(x => if x > t then [x] else [])"] {
+        assert!(builds_a_list(&program("Float64", &format!("{keeps}.sum()"))), "{keeps} sum");
+        assert!(builds_a_list(&program("Float64", &format!("{keeps}.product()"))), "{keeps} product");
+        assert!(builds_a_list(&program(record_ty, &format!("{keeps}{record}"))), "{keeps} record");
+    }
+    assert!(!builds_a_list(&program("Float64", ".map(x => x * 2.0).sum()")));
+    assert!(!builds_a_list(&program(record_ty, &format!(".map(x => x * 2.0){record}"))));
+    assert_eq!(run(&program("Float64", ".filter(x => x > t).sum()")), ["6.0"]);
+}
