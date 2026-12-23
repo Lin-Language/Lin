@@ -12057,6 +12057,7 @@ fn test_a_write_to_a_union_element_of_an_anyval_list_faults() {
     let cases = [
         "val f = (l: Ss): Null => setS(l[0])\nval v: AnyVal = [row()]\nif v is Ss then f(v)",
         "val f = (l: Ss): Null => l.for(e => setS(e))\nval v: AnyVal = [row()]\nif v is Ss then f(v)",
+        "val f = (l: Ss): Null =>\n  val s = l[0]\n  match s\n    is C => s[\"in\"][\"n\"] = 7\n    else => print(0)\nval v: AnyVal = [row()]\nif v is Ss then f(v)",
         "val f = (l: Ns): Null =>\n  val s = l[0]\n  if s != null then setS(s)\nval v: AnyVal = [row(), null]\nif v is Ns then f(v)",
         "val f = (b: B): Null => setS(b[\"items\"][0])\nval v: AnyVal = { \"items\": [row()] }\nif v is B then f(v)",
         "val v: AnyVal = [row()]\nval l: Ss = v\nsetS(l[0])",
@@ -12066,10 +12067,6 @@ fn test_a_write_to_a_union_element_of_an_anyval_list_faults() {
         let out = run_expect_err(&format!("{UNION_FROM_ANYVAL}{case}\n"));
         assert!(out.contains("this record was copied"), "{case}: {out}");
     }
-    let out = run(&format!(
-        "{UNION_FROM_ANYVAL}val f = (l: Ss): Null =>\n  val s = l[0]\n  match s\n    is C => s[\"in\"][\"n\"] = 7\n    else => print(0)\nval v: AnyVal = [row()]\nif v is Ss then f(v)\nprint(v)\n"
-    ));
-    assert_eq!(out, vec![r#"[{"kind": "c", "r": 1, "in": {"n": 7}}]"#]);
 }
 
 // Viewing the list changes nothing for its AnyVal holders, elements pushed by typed code stay
@@ -12702,4 +12699,29 @@ run()
         ));
         assert!(out.contains("fixed set of fields"), "{site}: {out}");
     }
+}
+
+// Writing a sum that is never widened leaves it packed: a literal built into it and a read of a
+// narrowed variant are not second holders.
+#[test]
+fn test_a_written_sum_that_is_not_widened_stays_packed() {
+    let ir = build_ir(
+        r##"import { print } from "std/io"
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type S = C | Q
+val wr = (s: S): Null =>
+  match s
+    is C => s["r"] = 7
+    is Q => s["w"] = 7
+val run = (): Null =>
+  val s: S = { "kind": "c", "r": 1 }
+  wr(s)
+  match s
+    is C => print(s["r"])
+    is Q => print(s["w"])
+run()
+"##,
+    );
+    assert!(ir.contains("lin_sumnode_set_field"), "the sum must stay a node: {ir}");
 }

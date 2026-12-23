@@ -347,7 +347,9 @@ struct State<'a> {
     boxes: Vec<BoxNode>,
     box_by_key: HashMap<String, usize>,
     buf: Vec<usize>,
-    flowed: HashSet<(String, String, bool)>,
+    flowed: HashSet<(String, String, bool, bool)>,
+    /// Set while flowing a literal nothing else holds: converting it copies, but no write can tell.
+    unobserved: bool,
     escaped: HashSet<String>,
     direct: Vec<(usize, Reason, Site, String)>,
     cur_module: usize,
@@ -678,7 +680,7 @@ impl<'a> State<'a> {
             self.tops(s);
             return;
         }
-        if !self.flowed.insert((ks, kt, coerce)) {
+        if !self.flowed.insert((ks, kt, coerce, self.unobserved)) {
             return;
         }
         match (s, t) {
@@ -775,7 +777,9 @@ impl<'a> State<'a> {
                 }
                 let copies = coerce && crate::lower::convert(s, t).is_some();
                 // A sum node and anything of another layout are two representations, at a coercion or not.
-                if copies || ls.iter().collect::<HashSet<_>>() != lt.iter().collect::<HashSet<_>>() {
+                let sum = |l: &usize| self.layouts[*l].kind == Kind::Sum;
+                let narrowed_read = !coerce && ls.iter().all(sum) && !lt.iter().any(sum);
+                if copies || (!narrowed_read && ls.iter().collect::<HashSet<_>>() != lt.iter().collect::<HashSet<_>>()) {
                     self.widen(s);
                     self.widen(t);
                 }
@@ -804,7 +808,7 @@ impl<'a> State<'a> {
     }
 
     fn mark_widened(&mut self, l: usize) {
-        if self.layouts[l].kind == Kind::Sum {
+        if self.layouts[l].kind == Kind::Sum && !self.unobserved {
             self.layouts[l].widened = true;
         }
     }
@@ -1181,6 +1185,29 @@ impl<'a> State<'a> {
     }
 }
 
+/// The object literals of `f` that are used once.
+fn unshared_literals(f: &LinFunction) -> HashSet<Temp> {
+    let mut uses: HashMap<Temp, usize> = HashMap::new();
+    let mut literals = Vec::new();
+    for b in &f.blocks {
+        for i in &b.instructions {
+            if let Instruction::MakeObject { dst, .. } = i {
+                literals.push(*dst);
+            }
+            if !matches!(i, Instruction::Retain { .. } | Instruction::Release { .. }) {
+                for t in crate::liveness::instr_use_def(i).0 {
+                    *uses.entry(t).or_default() += 1;
+                }
+            }
+        }
+        for t in crate::liveness::terminator_uses(&b.terminator) {
+            *uses.entry(t).or_default() += 1;
+        }
+    }
+    literals.retain(|t| uses.get(t) == Some(&1));
+    literals.into_iter().collect()
+}
+
 pub fn analyze(mods: &[ModuleInput], opts: &Options) -> Analysis {
     let mut st = State {
         opts,
@@ -1191,6 +1218,7 @@ pub fn analyze(mods: &[ModuleInput], opts: &Options) -> Analysis {
         box_by_key: HashMap::new(),
         buf: vec![0],
         flowed: HashSet::new(),
+        unobserved: false,
         escaped: HashSet::new(),
         direct: Vec::new(),
         cur_module: 0,
@@ -1232,6 +1260,7 @@ pub fn analyze(mods: &[ModuleInput], opts: &Options) -> Analysis {
                     _ => {}
                 }
             }
+            let literals = unshared_literals(f);
             for (pt, pty) in &f.params {
                 if !cells.contains(pt) && st.tbox(&tr(pt)).is_none() {
                     st.flow(&tt(pt), pty, false);
@@ -1277,7 +1306,9 @@ pub fn analyze(mods: &[ModuleInput], opts: &Options) -> Analysis {
                         Instruction::Coerce { dst, src, from_ty, to_ty } => {
                             let (s, d) = (TRef { ty: from_ty.clone(), ..tr(src) }, TRef { ty: to_ty.clone(), ..tr(dst) });
                             st.flow(&tt(src), from_ty, false);
+                            st.unobserved = literals.contains(src) && Type::sum_type_or_null(to_ty);
                             st.mv(&s, &d, true);
+                            st.unobserved = false;
                             st.flow(to_ty, &tt(dst), false);
                             // a conversion target is a constructed layout
                             let (ls, _) = st.tops(to_ty);
