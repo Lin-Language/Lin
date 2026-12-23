@@ -215,6 +215,19 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Whether a value of type `ty` holds a list, a map, a tuple or a record, any of which may have
+    /// been declared wider.
+    fn may_need_narrowing(ty: &Type) -> bool {
+        match ty {
+            Type::FixedArray(_) => true,
+            Type::Union(members) => members.iter().any(Self::may_need_narrowing),
+            Type::Object { fields, .. } => fields
+                .values()
+                .any(|f| matches!(f, Type::Object { .. }) || Self::may_need_narrowing(f)),
+            _ => Self::holds_container(ty),
+        }
+    }
+
     /// Whether a value of type `ty` is or holds something that can be written in place.
     fn holds_writable(ty: &Type) -> bool {
         match ty {
@@ -236,8 +249,8 @@ impl<'ctx> Codegen<'ctx> {
                     && Self::has_shape(element)
             }
             Type::Map { value, .. } => Self::has_shape(value),
-            // A tuple is stamped with its identity, which records in it need too.
-            Type::FixedArray(members) => members.iter().any(Self::holds_writable),
+            // A tuple is stamped with its identity, by which a conversion knows it may be shared.
+            Type::FixedArray(_) => true,
             Type::Union(members) => !Type::sum_type_eligible(ty) && members.iter().any(Self::takes_a_shape),
             _ => false,
         }
@@ -250,8 +263,7 @@ impl<'ctx> Codegen<'ctx> {
         boxed: BasicValueEnum<'ctx>,
         ty: &Type,
     ) -> Option<inkwell::values::PointerValue<'ctx>> {
-        let tuple_of_writable = matches!(ty, Type::FixedArray(members) if members.iter().any(Self::holds_writable));
-        if !boxed.is_pointer_value() || !(Self::holds_container(ty) || tuple_of_writable) {
+        if !boxed.is_pointer_value() || !Self::may_need_narrowing(ty) {
             return None;
         }
         let shape = self.shape_of(ty)?;

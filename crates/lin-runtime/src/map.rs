@@ -210,7 +210,7 @@ pub struct LinMap {
     pub shape: std::sync::atomic::AtomicPtr<lin_common::shape::Shape>,
 }
 
-/// A copy of parsed data, which a write faults on.
+/// A read-only copy, which a write faults on.
 pub(crate) const MAP_READ_ONLY: u32 = 1;
 /// Parsed data read as a union value: each such value is a copy of the map and may not be written.
 pub(crate) const MAP_UNION_COPIES: u32 = 2;

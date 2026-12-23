@@ -266,6 +266,11 @@ pub enum Intrinsic {
     /// A new box owning a reference to the sum node argument (null for a null node), so that a tuple
     /// slot holds the value itself and not a copy of it.
     BoxSum,
+    /// The `AnyVal` argument as the tuple `target`: itself where it was declared as exactly that
+    /// type, otherwise a copy. Returns an owned reference.
+    ConvertTuple {
+        target: Box<Type>,
+    },
     /// The list argument, or a read-only copy of it when it was declared with wider elements than
     /// `target` allows. Returns an owned reference.
     Narrow {

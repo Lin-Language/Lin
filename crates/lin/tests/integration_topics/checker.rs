@@ -4150,7 +4150,7 @@ writeFile("PATH", "{\"v\":{\"a\":3}}")
         ("P", "fp", "val typed: P = { \"a\": 3 }\nval x: AnyVal = typed\n", Ok(r#"{"a": 55}"#)),
         ("M", "fm", "val typed: M = { \"a\": 3 }\nval x: AnyVal = typed\n", Ok(r#"{"a": 3, "new": 9}"#)),
         ("Ps", "fps", "val typed: Ps = [{ \"a\": 4 }]\nval x: AnyVal = typed\n", Ok(r#"[{"a": 100}, {"a": 2}]"#)),
-        ("M", "fm", parsed.as_str(), Err("cannot write to a copy of parsed data")),
+        ("M", "fm", parsed.as_str(), Err("cannot write to this copy")),
     ] {
         for test in [
             format!("if x is {ty} then {f}(x)\n"),
