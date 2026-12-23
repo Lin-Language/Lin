@@ -612,6 +612,7 @@ pub(crate) fn lower_intrinsic_call(
             };
             Intrinsic::FlatArrayIsPacked(kind.expect("only asked of a number list"))
         }
+        "lin_array_is_records" => Intrinsic::ArrayIsRecords,
         "lin_to_string" => Intrinsic::ToString,
         "lin_length" => Intrinsic::Length,
         "lin_push" => Intrinsic::Push,

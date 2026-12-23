@@ -95,7 +95,7 @@ pub fn elide_bounds(module: &mut LinModule, callers_visible: bool) {
             }
         }
     }
-    if std::env::var("LIN_DEBUG_BOUNDS").is_ok() || total_elided > 0 {
+    if std::env::var("LIN_DEBUG_BOUNDS").is_ok() {
         eprintln!("[bounds_elide] total proven_inbounds: {}", total_elided);
     }
 }

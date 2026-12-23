@@ -140,6 +140,18 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.int_compare(inkwell::IntPredicate::EQ, tag, want, "is_packed")
     }
 
+    /// Whether the list's elements are packed records: pointer-backed (0xFD) or inline (0xFE).
+    pub(crate) fn array_is_records(&mut self, arr: BasicValueEnum<'ctx>) -> inkwell::values::IntValue<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let tag_p = unsafe {
+            self.builder.gep(i8_ty, arr.into_pointer_value(), &[self.context.i64_type().const_int(4, false)], "rec_tag_p")
+        };
+        let tag = self.builder.load(i8_ty, tag_p, "rec_tag").into_int_value();
+        let pointers = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, i8_ty.const_int(0xFD, false), "rec_ptrs");
+        let inline = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, i8_ty.const_int(0xFE, false), "rec_inline");
+        self.builder.or(pointers, inline, "is_records")
+    }
+
     pub(crate) fn flat_array_set_len(&mut self, arr: BasicValueEnum<'ctx>, len: inkwell::values::IntValue<'ctx>) {
         let i64_ty = self.context.i64_type();
         let len_ptr = unsafe {

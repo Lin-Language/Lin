@@ -23,7 +23,7 @@ import foreign "lin-runtime"
 // functions below that need them internally (reverse/partition/zip/unique/chunk/sort/scan/groupBy/
 // countBy) import them back here. std/array is the HIGHER-LEVEL module: std/iter must NOT import
 // from std/array (avoids an array->iter->array import cycle).
-import { for, take, concat, reduce, range } from "std/iter"
+import { for, concat, reduce, range } from "std/iter"
 
 // Append `item` to the end of `arr`, mutating it in place. The primitive for building up an
 // accumulator (`val acc: Int32[] = []; xs.for(x => acc.push(x))`).
@@ -164,10 +164,13 @@ export val partition = <T>(arr: T[], f: (T, Int32) => Boolean): T[][] =>
 // @returns a `[A, B][]` of paired elements, with length `min(length(a), length(b))`.
 export val zip = <A, B>(a: A[], b: B[]): [A, B][] =>
   val n = if length(a) < length(b) then length(a) else length(b)
-  val result = lin_array_allocate(n)
+  val result: [A, B][] = []
   var i = 0
-  take(a, n).for(item =>
-    result[i] = [item, b[i]]
+  // `a` is walked, not indexed: a list still stored tagged is only converted by the iteration.
+  a.for(item =>
+    if i < n then
+      val pair: [A, B] = [item, b[i]]
+      push(result, pair)
     i = i + 1
   )
   return result
