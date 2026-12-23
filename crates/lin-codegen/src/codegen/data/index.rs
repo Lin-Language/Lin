@@ -3009,8 +3009,8 @@ impl<'ctx> Codegen<'ctx> {
                 // preceding heap-field slots). Fall back to the full-sum scan for non-narrowed
                 // FieldGets (scalar/recursive-child reads where sum_ty is passed directly).
                 if let Type::Object { fields: variant_fields, .. } = obj_ty {
-                    if variant_fields.contains_key(field) && !variant_fields.is_empty() {
-                        let disc_key = Self::sum_type_discriminant(sum_ty).unwrap_or_default();
+                    let disc_key = Self::sum_type_discriminant(sum_ty).unwrap_or_default();
+                    if variant_fields.contains_key(field) && field != disc_key {
                         let payload = Self::sumnode_variant_payload_fields(variant_fields, &disc_key);
                         return self.sumnode_field_get(obj, field, &payload, result_ty);
                     }
