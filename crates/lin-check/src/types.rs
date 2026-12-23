@@ -620,6 +620,18 @@ impl Type {
         }
     }
 
+    /// True if this type still has a generic or inference variable (`AnyVal` is not one).
+    pub fn contains_generic_var(&self) -> bool {
+        match self {
+            Type::TypeVar(n) => *n != u32::MAX,
+            Type::Array(inner) => inner.contains_generic_var(),
+            Type::FixedArray(elems) | Type::Union(elems) => elems.iter().any(Type::contains_generic_var),
+            Type::Object { fields, .. } => fields.values().any(Type::contains_generic_var),
+            Type::Map { key, value, .. } => key.contains_generic_var() || value.contains_generic_var(),
+            _ => false,
+        }
+    }
+
     /// Drop the `Null` member from a union, returning the complement type. Used by flow-narrowing
     /// for `== null` / `is Null` tests: `T | Null` minus `Null` = `T`; `A | B | Null` minus
     /// `Null` = `A | B`. Returns `None` when `self` is not a union that actually contains a `Null`
