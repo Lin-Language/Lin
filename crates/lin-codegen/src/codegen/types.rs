@@ -84,27 +84,6 @@ impl<'ctx> Codegen<'ctx> {
         lin_check::classify::classify(ty).is_boxed_union_codegen()
     }
 
-    /// KEEP-PACKED-INTO-UNION gate. `true` iff a SEALED record may be stored into a slot of this
-    /// `Type::Union` as an O(1) `lin_box_record` (TAG_RECORD) wrapper instead of being O(n)
-    /// materialized to a boxed `LinMap` (TAG_MAP). This is the BRIEF's keep-packed boundary for a
-    /// mixed `Connection | Transfer` (tuple | record) union value.
-    ///
-    /// The store is sound iff EVERY read-back of the union tag-dispatches TAG_RECORD. The only
-    /// read-back path that reads a union box as a raw `LinMap*` via `lin_unbox_ptr` (and would
-    /// misread a TAG_RECORD payload — the sealed struct ptr — as a map header) is a
-    /// `Coerce(union → unsealed-Object / Map)`. That path is reachable only when a variant is an
-    /// UNSEALED open object or a `Map`. So restrict to unions whose every object-shaped variant is
-    /// a SEALED record (or a NullableRecord-style inner) and which contain no `Map` variant; the
-    /// remaining read-backs (`is`-discrimination dual-tag accept TAG_RECORD; union field-access and
-    /// `sealed_project_from`/`force_to_map` materialize TAG_RECORD on demand; toString/eq/keys
-    /// dispatch TAG_RECORD) are all already TAG_RECORD-aware.
-    ///
-    /// EXCLUDES sum-type unions (handled by the dedicated `*SumNode` projection path) and any union
-    /// containing a TypeVar/Named/opaque variant (those flow through other boxed paths).
-    pub(crate) fn union_keep_packed_record_safe(ty: &Type) -> bool {
-        ty.union_keep_packed_record_safe()
-    }
-
     /// Stage 6a: Returns true if `ty` represents a value whose tagged-box payload is a HEAP POINTER
     /// (LinString*, LinArray*, sealed-struct*, LinMap*) — as opposed to a scalar (Int, Float, Bool,
     /// Null) whose payload is an integer or zero. Used to decide whether to retain the inner before

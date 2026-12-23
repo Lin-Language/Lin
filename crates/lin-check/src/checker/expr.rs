@@ -4422,8 +4422,28 @@ impl Checker {
                         _ => None,
                     })
                     .collect();
-                if literal_variants.is_empty() {
-                    // No discriminant variants. Try structural matching: check the object literal
+                // Collect the object literal's string-literal field values for matching.
+                let lit_field_value = |key: &str| -> Option<String> {
+                    for f in fields {
+                        if let ObjectField::Pair(k, v) = f {
+                            if let (Expr::StringLit(kk, _), Expr::StringLit(vv, _)) = (k, v) {
+                                if kk == key {
+                                    return Some(vv.clone());
+                                }
+                            }
+                        }
+                    }
+                    None
+                };
+                // Pick the first variant all of whose StrLit fields are matched by the literal.
+                let chosen = literal_variants.iter().find(|vf| {
+                    vf.iter().all(|(k, t)| match t {
+                        Type::StrLit(want) => lit_field_value(k).as_deref() == Some(want.as_str()),
+                        _ => true,
+                    })
+                });
+                if chosen.is_none() {
+                    // No discriminant variant matches. Try structural matching against the others: check the object literal
                     // against each Object variant whose required (non-nullable) fields are all
                     // present in the literal. Pick the first compatible variant so field values
                     // are directed against the variant's expected types rather than inferred
@@ -4441,6 +4461,8 @@ impl Checker {
                     // Resolve each variant to its Object form (expanding a Named alias once).
                     let resolved_variants: Vec<(IndexMap<String, Type>, bool)> = variants
                         .iter()
+                        .filter(|v| !matches!(v, Type::Object { fields: f, .. }
+                            if f.values().any(|t| matches!(t, Type::StrLit(_)))))
                         .filter_map(|v| {
                             let resolved = match v {
                                 Type::Named(n) => {
@@ -4505,26 +4527,6 @@ impl Checker {
                     }
                     return Ok(None);
                 }
-                // Collect the object literal's string-literal field values for matching.
-                let lit_field_value = |key: &str| -> Option<String> {
-                    for f in fields {
-                        if let ObjectField::Pair(k, v) = f {
-                            if let (Expr::StringLit(kk, _), Expr::StringLit(vv, _)) = (k, v) {
-                                if kk == key {
-                                    return Some(vv.clone());
-                                }
-                            }
-                        }
-                    }
-                    None
-                };
-                // Pick the first variant all of whose StrLit fields are matched by the literal.
-                let chosen = literal_variants.iter().find(|vf| {
-                    vf.iter().all(|(k, t)| match t {
-                        Type::StrLit(want) => lit_field_value(k).as_deref() == Some(want.as_str()),
-                        _ => true,
-                    })
-                });
                 match chosen {
                     // A union variant selected by its discriminant is a named record variant; the
                     // chosen field map came from a `Type::Object` variant whose seal flag is not
