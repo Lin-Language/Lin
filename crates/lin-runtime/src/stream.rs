@@ -4662,16 +4662,16 @@ mod tests {
     /// to a high value so the adapter's `LinFn::Drop` → `lin_closure_release` never reaches 0 and
     /// thus never walks a (nonexistent) capture descriptor. The test frees it manually afterwards.
     unsafe fn make_test_closure(fn_ptr: *mut u8) -> *mut u8 {
-        let size = 24usize;
+        let size = 56usize;
         let p = crate::memory::lin_alloc(size);
+        std::ptr::write_bytes(p, 0, size);
         // rc = large so the runtime release never frees/walks it.
         *(p as *mut u32) = 1000;
         *(p.add(8) as *mut *mut u8) = fn_ptr;
-        *(p.add(16) as *mut *mut u8) = std::ptr::null_mut();
         p
     }
     unsafe fn free_test_closure(p: *mut u8) {
-        crate::memory::lin_cell_free(p, 24);
+        crate::memory::lin_cell_free(p, 56);
     }
 
     // std/compress adapter tests. Round-trip through the streaming codecs (deflate→inflate,

@@ -1067,7 +1067,7 @@ fn an_alias_box_class_ends_with_a_shell_free_and_a_retain_when_it_escapes() {
 #[test]
 fn a_union_captured_by_a_closure_and_read_afterwards_is_cloned() {
     let tag = Instruction::CallIntrinsic { dst: Temp(2), intrinsic: Intrinsic::GetTag, args: vec![Temp(0)], ret_ty: Type::Int64 };
-    let clo = Instruction::MakeClosure { dst: Temp(1), func: FuncId(9), captures: vec![Temp(0)], capture_kinds: vec![CaptureRelease::Tagged], ret_ty: Type::Null };
+    let clo = Instruction::MakeClosure { dst: Temp(1), func: FuncId(9), captures: vec![Temp(0)], capture_kinds: vec![CaptureRelease::Tagged], ret_ty: Type::Null, thread_bound: false };
     let fn_ty = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top, opaque: false };
     let t = vec![(Temp(0), any_val()), (Temp(1), fn_ty), (Temp(2), Type::Int64)];
     let f = run_one(func(vec![blk(0, vec![union_call(0), clo, tag], Terminator::Return(Some(Temp(2))))], vec![], t, Type::Int64));
@@ -2065,7 +2065,7 @@ fn a_stream_reduce_result_is_owned_and_its_stream_and_closure_are_taken() {
             0,
             vec![
                 Instruction::CallIntrinsic { dst: Temp(0), intrinsic: Intrinsic::StreamStdin, args: vec![], ret_ty: stream.clone() },
-                Instruction::MakeClosure { dst: Temp(1), func: FuncId(9), captures: vec![], capture_kinds: vec![], ret_ty: Type::Null },
+                Instruction::MakeClosure { dst: Temp(1), func: FuncId(9), captures: vec![], capture_kinds: vec![], ret_ty: Type::Null, thread_bound: false },
                 Instruction::Call { dst: Temp(2), callee: CallTarget::Direct(FuncId(3)), args: vec![], ret_ty: Type::Str },
                 Instruction::CallIntrinsic { dst: Temp(3), intrinsic: Intrinsic::StreamReduce, args: vec![Temp(0), Temp(2), Temp(1)], ret_ty: any_val() },
             ],
