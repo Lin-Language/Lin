@@ -4545,8 +4545,9 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     });
     finish_output(order.0, order.1, n, builder);
     finish_output(work.0, work.1, n, builder);
-    // A comparator that only reads fields of its parameters reads them in the snapshot.
-    let in_place = lam_params.len() == 2
+    // A comparator that only reads fields of its parameters reads them in a packed snapshot.
+    let in_place = is_sealed_scalar_array(result_type)
+        && lam_params.len() == 2
         && lam_params.iter().all(|p| p.ty == elem_ty && elem_used_only_for_scalar_fields(p.slot, &lam_body));
     emit_merge_sort(n, order.0, work.0, &index_ty, &Type::Int32, builder, ctx, |a, b, builder, ctx| {
         let [a, b] = [a, b].map(|position| coerce_scalar_exact(position, &Type::Int32, &Type::Int64, builder));
