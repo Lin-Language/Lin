@@ -11,7 +11,7 @@ use crate::map::LinMap;
 use crate::string::LinString;
 use crate::tagged::*;
 use crate::typed_decode::{
-    key_bytes, layout_children, member_accepts, typed_value, Layout, LIST, MAP, NUMBER_LIST, OPEN_RECORD, RECORD,
+    key_bytes, layout_children, member_accepts, Layout, LIST, MAP, NUMBER_LIST, OPEN_RECORD, RECORD,
     RECORD_LIST, UNION,
 };
 
@@ -249,61 +249,4 @@ pub unsafe extern "C-unwind" fn lin_matches_schema_typed(value: *const u8, desc:
         convert(value as *const TaggedVal, layout, 0);
     }
     matched
-}
-
-/// `lin_view_as` for a list of records: the list itself if it is a pointer array of the layout,
-/// else a copy that cannot be pushed to.
-#[no_mangle]
-pub unsafe extern "C-unwind" fn lin_view_records(value: *const u8, desc: *const u8, layout: *const Layout) -> *mut u8 {
-    let tv = value as *const TaggedVal;
-    let mut at = layout;
-    if !tv.is_null() && (*at).kind == UNION {
-        let held = std::ptr::read(tv);
-        at = layout_children(at)
-            .iter()
-            .find(|c| member_accepts(&held, c.desc))
-            .map_or(std::ptr::null(), |c| c.layout);
-    }
-    if tv.is_null() || at.is_null() || (*at).kind != RECORD_LIST || (*tv).tag != TAG_ARRAY || (*tv).payload == 0 {
-        return crate::view::lin_view_as(value, desc);
-    }
-    let arr = (*tv).payload as *const LinArray;
-    if (*arr).elem_tag == SEALED_PTR_ARRAY_TAG && crate::sealed::lin_named_desc_same((*arr).elem_named_desc, (*at).a) != 0 {
-        return lin_tagged_clone(value);
-    }
-    let copy = match list_of_records(arr, at) {
-        Some(list) => crate::tagged::lin_box_array(list as *mut u8),
-        None => typed_value(tv, at),
-    };
-    let list = (*(copy as *const TaggedVal)).payload as *mut LinArray;
-    crate::array::seal_read_only_copy(list);
-    copy
-}
-
-/// A new pointer array over the records of `arr`, sharing each one that already has the layout.
-/// `None` unless every element is a record holding exactly the fields, or more of them if flat.
-unsafe fn list_of_records(arr: *const LinArray, layout: *const Layout) -> Option<*mut LinArray> {
-    if (*arr).elem_tag != 0xFF {
-        return None;
-    }
-    let row = layout_children(layout)[0].layout;
-    let fields = layout_children(row);
-    let flat = fields.iter().all(|f| f.layout.is_null());
-    let len = (*arr).len as usize;
-    let fits = (0..len).all(|i| {
-        let value = element(arr, i);
-        if (*value).tag != TAG_RECORD {
-            return false;
-        }
-        let desc = *(((*value).payload as *const u8).add(16) as *const *const u8);
-        has_layout(value, row)
-            || (flat && !desc.is_null() && fields.iter().all(|f| crate::sealed::record_find_field(desc, key_bytes(f.key)).is_some()))
-    });
-    fits.then(|| {
-        let out = crate::array::lin_sealed_ptr_array_alloc_d((len as u64).max(1), (*layout).a, (*layout).b, (*layout).c);
-        for i in 0..len {
-            crate::array::lin_sealed_ptr_array_push_owned(out, take_record(element(arr, i), row));
-        }
-        out
-    })
 }

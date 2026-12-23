@@ -961,6 +961,10 @@ impl Checker {
             }
             _ => self.infer_expr(body)?,
         };
+        let typed_body_raw = match &declared_ret {
+            Some(declared) if declared.is_any_val() => Self::loosen_dynamic_literal(typed_body_raw),
+            _ => typed_body_raw,
+        };
         self.function_typed_context = prev_fn_ctx;
         self.discard_tail = prev_discard;
         let ret_frame = self.pop_ret_frame();
@@ -1527,6 +1531,10 @@ impl Checker {
                 }
             }
             _ => self.infer_expr(body)?,
+        };
+        let typed_body_raw = match &declared_ret {
+            Some(declared) if declared.is_any_val() => Self::loosen_dynamic_literal(typed_body_raw),
+            _ => typed_body_raw,
         };
         self.function_typed_context = prev_fn_ctx;
         self.discard_tail = prev_discard;
