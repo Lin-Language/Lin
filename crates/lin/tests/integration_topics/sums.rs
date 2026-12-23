@@ -5518,13 +5518,15 @@ import { unique } from "std/array"
 import { for, range } from "std/iter"
 type SN = { "v": Int32, "next": SN | Null }
 val j: AnyVal = { "v": 1, "next": { "v": 2, "next": null } }
-val x: SN | Null = j
+val x: SN | Null = if j is SN then j else null
 print(x)
 val mk = (b: Boolean): AnyVal => if b then { "v": 3, "next": null } else null
 range(0, 3).for(i =>
-  val y: SN | Null = mk(i % 2 == 0)
+  val made = mk(i % 2 == 0)
+  val y: SN | Null = if made is SN then made else null
   print(y)
-  val o: SN = { "v": i, "next": mk(true) }
+  val tail = mk(true)
+  val o: SN = { "v": i, "next": if tail is SN then tail else null }
   print(o)
 )
 type Sh = { "k": "c", "r": Int32 } | { "k": "s", "w": Int32, "h": Int32 }

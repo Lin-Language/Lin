@@ -7269,7 +7269,9 @@ type R = Success | Failure
 
 val fail = (msg: String): Failure => { "type": "failure", "error": msg }
 val produce = (): AnyVal => fail("boom")
-val entry = (): R => produce()
+val entry = (): R =>
+  val made = produce()
+  return if made is R then made else fail("not a result")
 
 val show = (r: R): String =>
   return match r
