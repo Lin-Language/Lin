@@ -7,11 +7,15 @@ concurrency:
   cancel-in-progress: true
 jobs:
   part:
-    name: part
+    name: part ${{ matrix.shard }}
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
-      - uses: actions/checkout@v4
-      - run: eval "$(cat gate-experiment-mode)"
+      # shard 1 succeeds at once; shard 2 is still running when the run is cancelled
+      - run: if [ ${{ matrix.shard }} = 2 ]; then sleep 900; fi
   gate-not-cancelled:
     name: gate (not cancelled)
     needs: [part]
