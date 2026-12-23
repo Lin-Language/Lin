@@ -6186,6 +6186,8 @@ type F = Float64[]
 type G = Float64[][]
 type I = Int32[]
 type L = Int64[]
+type Narrow = Int32[][]
+type Held = { "v": Int32[] }
 val sum = (r: AnyVal | Error): Float64 => match r
   is F => r.reduce(0.0, (a, x) => a + x)
   else => -1.0
@@ -6294,6 +6296,30 @@ print("${cfg}")
 "#
             .into(),
             &["6500.0", "6500.0", "6500.0", "6500.0", "6500.0", "6500.0", "6500.0", "6500.0", "[[1.5, 2.5], [3.0, 4.0]]"],
+        ),
+        (
+            "nested whole numbers indexed",
+            r#"val g: AnyVal = [[1, 2], [3, 4]]
+val rowf = (xs: Int32[]): Int32 => xs[1]
+val look = (d: AnyVal): String => match d
+  is Narrow => "${d[1][1]} ${d[0]} ${rowf(d[1])} ${d.reduce(0, (a, row) => a + row.reduce(0, (b, x) => b + x))}"
+  else => "no"
+print(await(async(() => look(g))))
+print(look(g))
+"#
+            .into(),
+            &["4 [1, 2] 4 10", "4 [1, 2] 4 10"],
+        ),
+        (
+            "frozen whole numbers in a record",
+            r#"val run = (): Null =>
+  val held: AnyVal = frozen({ "v": [1, 2] })
+  val second = (): Int32 => if held is Held then held["v"][1] else -1
+  print("${await(async(second))} ${second()}")
+run()
+"#
+            .into(),
+            &["2 2"],
         ),
         (
             // Whole numbers are not packed ahead of the threads: two widths can both test true.

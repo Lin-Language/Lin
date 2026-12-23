@@ -203,6 +203,8 @@ pub struct LinMap {
     /// `UInt64` key ≥ 2^63 is not shown negative. Set from `KEY_FLAG_UNSIGNED` in `lin_map_alloc`.
     /// Runtime-only (codegen never reads it; it only reads `value_kind` at +36).
     pub key_unsigned: u32,
+    /// +52  1 for a copy of parsed data made by `lin_view_as`, which a write faults on. Runtime-only.
+    pub read_only: u32,
 }
 
 /// OR-ed into `lin_map_alloc`'s `key_kind` argument by codegen for an unsigned-keyed map
@@ -1118,6 +1120,7 @@ pub unsafe extern "C" fn lin_map_alloc(hint: u32, key_kind: u32) -> *mut LinMap 
     (*ptr).order = alloc_order(cap);
     (*ptr).cap_order = cap;
     (*ptr).value_kind = VKIND_UNINIT;
+    (*ptr).read_only = 0;
     ptr
 }
 
@@ -1465,6 +1468,9 @@ pub unsafe extern "C" fn lin_map_get_tagged_key(map: *const LinMap, key: *const 
 /// dropped (unreachable for well-typed code).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set_tagged_key(map: *mut LinMap, key: *const TaggedVal, val: *const TaggedVal) {
+    if !map.is_null() && (*map).read_only != 0 {
+        crate::view::fault_read_only();
+    }
     if map.is_null() { return; }
     // Re-committing the kind is only safe before any storage exists: the String / Int SwissTable
     // and the Dense bitmap use incompatible slot layouts, so require BOTH `len == 0` and no
@@ -2162,6 +2168,9 @@ pub unsafe extern "C-unwind" fn lin_map_eq(a: *const LinMap, b: *const LinMap) -
 /// Merge `src` into `dst` (object spread). Iterates in insertion order.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_merge(dst: *mut LinMap, src: *const LinMap) {
+    if !dst.is_null() && (*dst).read_only != 0 {
+        crate::view::fault_read_only();
+    }
     if src.is_null() || dst.is_null() { return; }
     let len = (*src).len as usize;
     if (*src).order.is_null() || len == 0 { return; }

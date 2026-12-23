@@ -622,6 +622,12 @@ impl<'ctx> Codegen<'ctx> {
         self.seal_globals = v;
     }
 
+    /// Set by the driver before any module is compiled, when the program reads a value through
+    /// `lin_view_as`, so a map it writes may be a read-only copy.
+    pub fn set_checked_map_writes(&mut self) {
+        self.rt.check_map_writes(&self.module);
+    }
+
     /// Set by the driver before any module is compiled, once it has scanned the whole program
     /// (main + all imports) for any concurrency intrinsic. See `uses_async`.
     pub fn set_unwind_pads(&mut self, v: bool) {
