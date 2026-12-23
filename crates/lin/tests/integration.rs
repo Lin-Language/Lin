@@ -417,6 +417,7 @@ mod narrowing;
 mod list_patterns;
 #[path = "integration_topics/chain_order.rs"]
 mod chain_order;
+#[path = "integration_topics/fused_endings.rs"] mod fused_endings;
 
 struct TempProject(PathBuf);
 

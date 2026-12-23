@@ -258,6 +258,11 @@ pub(crate) fn lower_call(
             if let Some(stream_intr) = stream_combinator_intrinsic_name(&sym, args) {
                 return lower_intrinsic_call(stream_intr, args, result_type, builder, ctx);
             }
+            // FUSED CHAIN→FOLD: `xs.filter(p).map(f).sum()` folds inside the chain's loop instead of
+            // building the list only to add it up.
+            if let Some(out) = lower_fused_fold(&sym, args, result_type, builder, ctx) {
+                return out;
+            }
             // PATH-1 in-place packed-array op: a combinator over a PACKED sealed-scalar array
             // receiver is lowered via the matching intrinsic (`lin_for`/`lin_length`) at the
             // receiver's CONCRETE type — skipping the `AnyVal`-param whole-array `sealed_array_to_tagged`
@@ -324,11 +329,6 @@ pub(crate) fn lower_call(
             if let Some(intr) = range_shortcircuit_intrinsic_name(combinator_base_name(&sym), args, builder, ctx) {
                 return lower_intrinsic_call(intr, args, result_type, builder, ctx);
             }
-            // FUSED CHAIN→SUM: `xs.filter(p).map(f).sum()` folds inside the chain's loop instead of
-            // building the list only to add it up.
-            if let Some(out) = lower_fused_total(&sym, args, result_type, builder, ctx) {
-                return out;
-            }
             // FUSED MAP→JOIN (R3-B): `xs.map(f).join(sep)` where `f` is an inlinable literal
             // lambda returning String.  Eliminates the intermediate String[] by building the
             // joined result directly into a growable buffer, one element at a time.
@@ -384,6 +384,12 @@ pub(crate) fn lower_call(
                     .or_else(|| range_shortcircuit_intrinsic_name(Some(spec_name), args, builder, ctx))
                 {
                     return lower_intrinsic_call(intr, args, result_type, builder, ctx);
+                }
+                // `min`/`max` are generic, so their calls reach a local specialisation.
+                if matches!(spec_name, "min" | "max") {
+                    if let Some(out) = lower_fused_fold(&format!("std_array_{spec_name}"), args, result_type, builder, ctx) {
+                        return out;
+                    }
                 }
             }
             // Box concrete args to AnyVal/union params, matching the callee's compiled signature
@@ -1028,60 +1034,4 @@ mod inline_lowered_tests {
             assert!(!is_inline_lowered_export("std/iter", n), "std/iter {n}");
         }
     }
-}
-
-/// `sum` or `product` (`std/array`) of a fusible `map`/`filter` chain, as the chain's terminal fold.
-/// Both are left folds from 0 or 1 over the element type, which is what this emits.
-fn lower_fused_total(
-    sym: &str,
-    args: &[TypedExpr],
-    result_type: &Type,
-    builder: &mut FuncBuilder,
-    ctx: &mut LowerCtx,
-) -> Option<Temp> {
-    let (op, unit) = match sym.split('$').next()? {
-        "std_array_sum" => (BinOp::Add, 0),
-        "std_array_product" => (BinOp::Mul, 1),
-        _ => return None,
-    };
-    let [list] = args else { return None };
-    FlatElemKind::from_type(result_type)?;
-    if !matches!(list.ty(), Type::Array(elem) if *elem == *result_type) {
-        return None;
-    }
-    let (_, stages) = extract_fuse_chain(list, builder, ctx);
-    if stages.is_empty() {
-        return None;
-    }
-    let span = list.span();
-    let param = |ctx: &mut LowerCtx| TypedParam {
-        slot: ctx.fresh_slot(),
-        name: String::new(),
-        ty: result_type.clone(),
-        default: None,
-    };
-    let params = [param(ctx), param(ctx)];
-    let read = |p: &TypedParam| Box::new(TypedExpr::LocalGet { slot: p.slot, ty: p.ty.clone(), span });
-    let step = TypedExpr::BinaryOp {
-        left: read(&params[0]),
-        op,
-        right: read(&params[1]),
-        result_type: result_type.clone(),
-        span,
-    };
-    let init = if matches!(result_type, Type::Float32 | Type::Float64) {
-        TypedExpr::FloatLit(unit as f64, result_type.clone(), span)
-    } else {
-        TypedExpr::IntLit(unit, result_type.clone(), span)
-    };
-    let fold = TypedExpr::Function {
-        name: None,
-        params: params.to_vec(),
-        body: Box::new(step),
-        ret_type: result_type.clone(),
-        captures: Vec::new(),
-        span,
-        lambda_id: 0,
-    };
-    Some(lower_intrinsic_call("lin_reduce", &[list.clone(), init, fold], result_type, builder, ctx))
 }

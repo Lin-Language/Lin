@@ -160,7 +160,7 @@ fn chained_and_named_intermediates_run_one_step_at_a_time() {
 }
 
 /// Whether `chain` builds a list in `source`'s unoptimised IR.
-fn builds_a_list(source: &str) -> bool {
+pub(super) fn builds_a_list(source: &str) -> bool {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let ws = workspace_root();
     let [path, ll] = ["lin", "ll"].map(|ext| ws.join(format!("target/lin_test_chain_{id}.{ext}")));

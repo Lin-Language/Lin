@@ -30,6 +30,7 @@ mod match_;
 mod narrowed_chain;
 mod func;
 mod effects;
+mod fused_ends;
 mod zip;
 pub use func::cell_content_kind;
 
@@ -43,6 +44,7 @@ pub(crate) use packed_source::*;
 pub(crate) use match_::*;
 pub(crate) use func::*;
 pub(crate) use effects::*;
+pub(crate) use fused_ends::*;
 pub(crate) use zip::*;
 
 /// Entry point: lower a TypedModule to a LinModule, plus any monomorphization diagnostics

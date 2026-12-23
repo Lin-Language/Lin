@@ -1391,13 +1391,15 @@ pub(crate) fn combinator_base_name(sym: &str) -> Option<&'static str> {
         "every" => Some("every"),
         "find" => Some("find"),
         "zip" => Some("zip"),
+        "min" => Some("min"),
+        "max" => Some("max"),
         _ => None,
     }
 }
 
 /// The module whose export a specialisation must come from to be tagged as [`combinator_base_name`].
 pub(crate) fn combinator_origin(base: &str) -> &'static str {
-    if base == "zip" { "std/array" } else { "std/iter" }
+    if matches!(base, "zip" | "min" | "max") { "std/array" } else { "std/iter" }
 }
 
 /// Resolve `expr` to a combinator NAME ("map"/"filter"/"reduce"/"for"/"range"/"flatMap"/...) when it
@@ -1728,7 +1730,7 @@ pub(crate) fn linear_alloc_counters(
 
 /// Whether the callback reads the index parameter at `pos`. Its parameter count does not say:
 /// the checker pads a literal lambda to the arity of the signature it is checked against.
-fn takes_index(params: &[TypedParam], pos: usize, body: &TypedExpr) -> bool {
+pub(crate) fn takes_index(params: &[TypedParam], pos: usize, body: &TypedExpr) -> bool {
     params.get(pos).is_some_and(|p| expr_uses_slot(p.slot, body))
 }
 
@@ -2477,6 +2479,9 @@ fn stepped_range_len(start: Temp, end: Temp, step: Temp, builder: &mut FuncBuild
 
 /// `while(iterable, body)` → like `for`, but stops early when `body(elem)` returns false.
 pub(crate) fn lower_while(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    if let Some(out) = lower_fused_search(Search::While, args, &Type::Null, builder, ctx) {
+        return out;
+    }
     let iterable_ty = args[0].ty();
     let (param_tys, _) = callback_signature(&args[1]);
     // Read at the source's PROVABLE representation (PERFORMANCE.md § Combinator inlining and fusion): tagged AnyVal read unless provably flat,
@@ -2608,6 +2613,9 @@ pub(crate) fn lower_zero_arg_while(
 /// Short-circuits on the first match. Uses the same `smat_fd` direct-struct-pointer path as
 /// `for`/`while` when the source is a sealed-ptr array — avoids per-element materialization.
 pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    if let Some(out) = lower_fused_search(Search::Some, args, &Type::Bool, builder, ctx) {
+        return out;
+    }
     let iterable_ty = args[0].ty();
     let (param_tys, _) = callback_signature(&args[1]);
     let read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
@@ -2870,6 +2878,9 @@ pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mu
 /// `every(iterable, predicate)` → `true` if all elements satisfy predicate, `false` otherwise.
 /// Short-circuits on the first failure. Mirrors `lower_some` but inverts the semantics.
 pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    if let Some(out) = lower_fused_search(Search::Every, args, &Type::Bool, builder, ctx) {
+        return out;
+    }
     let iterable_ty = args[0].ty();
     let (param_tys, _) = callback_signature(&args[1]);
     let read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
@@ -3109,16 +3120,16 @@ pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
 /// Short-circuits on first match. Returns `T | Null`.
 /// What an inline `find` carries its result as: a box, except for a sum type's `S | Null`, which is a raw
 /// nullable node that a box-typed temp would hold without being one.
-fn find_carry_ty(result_type: &Type) -> Type {
+pub(crate) fn find_carry_ty(result_type: &Type) -> Type {
     if crate::repr::nullable_sum(result_type).is_some() { result_type.clone() } else { Type::TypeVar(u32::MAX) }
 }
 
 /// A box-typed phi takes the `Null` constant as it is; a node-typed one takes it as the null node.
-fn find_carry_null(null: Temp, carry: &Type, builder: &mut FuncBuilder) -> Temp {
+pub(crate) fn find_carry_null(null: Temp, carry: &Type, builder: &mut FuncBuilder) -> Temp {
     if matches!(carry, Type::TypeVar(_)) { null } else { coerce_arg_to_param_repr(null, &Type::Null, carry, builder) }
 }
 
-fn find_carry_elem(elem: Temp, elem_ty: &Type, carry: &Type, builder: &mut FuncBuilder) -> Temp {
+pub(crate) fn find_carry_elem(elem: Temp, elem_ty: &Type, carry: &Type, builder: &mut FuncBuilder) -> Temp {
     if matches!(carry, Type::TypeVar(_)) {
         box_to_json(elem, elem_ty, builder)
     } else {
@@ -3127,6 +3138,9 @@ fn find_carry_elem(elem: Temp, elem_ty: &Type, carry: &Type, builder: &mut FuncB
 }
 
 pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    if let Some(out) = lower_fused_search(Search::Find, args, result_type, builder, ctx) {
+        return out;
+    }
     let iterable_ty = args[0].ty();
     let (ni_param_tys, _) = callback_signature(&args[1]);
     let mut read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
