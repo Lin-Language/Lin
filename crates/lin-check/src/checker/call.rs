@@ -1565,6 +1565,10 @@ impl Checker {
                     }
                 }
 
+                if !self.lenient_json {
+                    self.fix_type_params_of_anyval_args(func, params, &mut typed_args, &mut subs);
+                }
+
                 // Deferred EMPTY `{}` literals into a generic `{ K: V }` param (ADR-026): fall back to
                 // `K = String, V = AnyVal` only for a type parameter NO other argument bound, then
                 // re-type the literal AS the resolved map, so it is allocated with the right key kind
@@ -2127,7 +2131,7 @@ impl Checker {
                         let param = crate::compat::with_record_bounds(&param);
                         if !param.contains_generic_var() {
                             let value = std::mem::replace(arg, TypedExpr::NullLit(span));
-                            *arg = if generic && !self.callee_only_compares(func, i) {
+                            *arg = if generic && !self.callee_compares_by_equality(func) {
                                 self.convert_anyval_argument(value, &param)?
                             } else {
                                 self.settle_anyval(value, &param)?
@@ -2390,15 +2394,66 @@ impl Checker {
         typed
     }
 
-    /// Whether the callee is a library function that neither writes nor keeps its argument `i`, so
-    /// a value of any type may be looked for with it (`indexOf`), and the assertions of `std/test`,
-    /// which report a mismatch.
-    fn callee_only_compares(&self, func: &Expr, i: usize) -> bool {
+    /// Whether the callee is a library function that only tests its arguments for equality, so a
+    /// value of any type may be compared by it.
+    fn callee_compares_by_equality(&self, func: &Expr) -> bool {
         Self::callee_name(func).and_then(|name| self.import_origins.get(name)).is_some_and(|(module, name)| {
-            module == "std/test"
-                || lin_common::stdlib_effects::lookup(module, name)
-                    .is_some_and(|(writes, keeps)| !writes.contains(&i) && !keeps.contains(&i))
+            matches!((module.as_str(), name.as_str()), ("std/array", "indexOf") | ("std/test", "toBe"))
         })
+    }
+
+    /// Choose a type parameter that an `AnyVal` argument is passed for. A comparison takes the
+    /// `AnyVal` as it is, so where the other side is not a scalar it is compared as `AnyVal` too.
+    /// Otherwise a typed list or map fixes the parameter, and the `AnyVal` must convert to it.
+    fn fix_type_params_of_anyval_args(&self, func: &Expr, params: &[Type], args: &mut [TypedExpr], subs: &mut std::collections::HashMap<u32, Type>) {
+        let tys: Vec<Type> = args.iter().map(TypedExpr::ty).collect();
+        let dynamic: Vec<u32> = params
+            .iter()
+            .zip(&tys)
+            .filter_map(|(p, a)| match p {
+                Type::TypeVar(id) if *id != u32::MAX && a.is_any_val() => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for id in dynamic {
+            let element = |p: &Type, a: &Type| {
+                let mut found = std::collections::HashMap::new();
+                super::helpers::collect_type_subs(p, a, &mut found);
+                found.remove(&id).filter(|t| !self.is_dynamic(t) && !t.contains_type_var() && *t != Type::Never)
+            };
+            let mentions = |p: &Type| apply_type_subs(p, &std::iter::once((id, Type::Null)).collect()) != *p;
+            if self.callee_compares_by_equality(func) {
+                let typed = params.iter().zip(&tys).filter(|(p, a)| mentions(p) && !a.is_any_val()).find_map(|(p, a)| element(p, a));
+                if typed.is_none_or(|t| Self::kind_check_suffices(&t)) {
+                    continue;
+                }
+                subs.insert(id, Type::TypeVar(u32::MAX));
+                for ((arg, p), from) in args.iter_mut().zip(params).zip(&tys) {
+                    let to = apply_type_subs(p, subs);
+                    if mentions(p) && !from.is_any_val() && *from != to {
+                        let span = arg.span();
+                        let value = std::mem::replace(arg, TypedExpr::NullLit(span));
+                        *arg = TypedExpr::Coerce { expr: Box::new(value), from: from.clone(), to, span };
+                    }
+                }
+                continue;
+            }
+            if !subs.get(&id).is_some_and(Type::is_any_val) {
+                continue;
+            }
+            let container = |p: &Type| {
+                matches!(p, Type::Array(e) | Type::Map { value: e, .. } if **e == Type::TypeVar(id))
+            };
+            let Some(fixed) = params.iter().zip(&tys).filter(|(p, _)| container(p)).find_map(|(p, a)| element(p, a)) else { continue };
+            let with: std::collections::HashMap<u32, Type> = std::iter::once((id, fixed.clone())).collect();
+            let agrees = params
+                .iter()
+                .zip(&tys)
+                .all(|(p, a)| !mentions(p) || a.is_any_val() || self.arg_compatible(a, &apply_type_subs(p, &with)));
+            if agrees {
+                subs.insert(id, fixed);
+            }
+        }
     }
 
     fn callee_is_std_list_writer(&self, func: &Expr) -> bool {

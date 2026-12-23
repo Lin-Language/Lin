@@ -8704,6 +8704,70 @@ val opt = <T>(xs: T[], x: T | Null): T[] => if x == null then xs else [...xs, x]
     assert!(err.contains("got AnyVal"), "{err}");
 }
 
+// A comparison takes an `AnyVal` as it is: a value of another shape is not found, not a fault.
+#[test]
+fn test_a_comparison_takes_an_anyval_without_converting_it() {
+    let header = r#"import { print } from "std/io"
+import { indexOf } from "std/array"
+import { test, suite, run, expect, toBe } from "std/test"
+type R = { "n": Int32 }
+type S = { "k": "c", "r": Int32 } | { "k": "r", "w": Int32 }
+"#;
+    for (ty, items, held, others) in [
+        ("Int32[]", "[[1], [2]]", "[2]", ["[\"a\"]", "[2, 3]"]),
+        ("[Int32, String]", "[[1, \"a\"], [2, \"b\"]]", "[2, \"b\"]", ["[\"a\", 1]", "[2]"]),
+        ("R", "[{ \"n\": 1 }, { \"n\": 2 }]", "{ \"n\": 2 }", ["{ \"n\": \"a\" }", "5"]),
+        ("S", "[{ \"k\": \"c\", \"r\": 1 }, { \"k\": \"r\", \"w\": 2 }]", "{ \"k\": \"r\", \"w\": 2 }", ["{ \"k\": \"c\", \"r\": \"z\" }", "[1]"]),
+        ("R[]", "[[{ \"n\": 1 }], [{ \"n\": 2 }]]", "[{ \"n\": 2 }]", ["[{ \"n\": \"a\" }]", "[\"a\"]"]),
+        ("{ String: Int32 }", "[{ \"x\": 1 }, { \"x\": 2 }]", "{ \"x\": 2 }", ["{ \"x\": \"q\" }", "5"]),
+    ] {
+        let src = |value: &str| {
+            format!("{header}val y: AnyVal = {value}\nval a: ({ty})[] = {items}\nval g: {ty} = a[1]\nprint(a.indexOf(y))\nrun(suite(\"s\", [test(\"t\", () => [expect(g).toBe(y)])]))\n")
+        };
+        for (value, index, passed) in [(held, "1", 1), (others[0], "-1", 0), (others[1], "-1", 0)] {
+            // A failed test ends the program with an error.
+            let out = if passed == 1 { run(&src(value)).join("\n") } else { run_expect_err(&src(value)) };
+            assert!(out.lines().any(|l| l == index), "{ty} {value}\n{out}");
+            assert!(out.contains(&format!("\"passed\":{passed}")) && !out.contains("fault"), "{ty} {value}\n{out}");
+        }
+    }
+    // A function handed to the search takes the value as its `T`, so it is checked.
+    let err = run_expect_err("import { print } from \"std/io\"\nimport { lowerBound } from \"std/array\"\nval y: AnyVal = 5\nval a = [\"q\", \"r\"]\nprint(lowerBound(a, y, (p, q) => if p == q then 0 else 1))\n");
+    assert!(err.contains("Runtime error: an AnyVal value used as String"), "{err}");
+}
+
+// A typed list fixes `T`, so the error is about the `AnyVal` argument, not the list.
+#[test]
+fn test_an_anyval_record_argument_is_reported_where_it_is_passed() {
+    let header = r#"import { push, set, append } from "std/array"
+type R = { "n": Int32 }
+val any = (v: AnyVal): AnyVal => v
+val put = <T>(xs: T[], x: T): Null => push(xs, x)
+val rput = <T>(x: T, xs: T[]): Null => push(xs, x)
+val both = <T>(xs: T[], a: T, b: T): Null => push(xs, a)
+val mput = <T>(m: { String: T }, k: String, v: T): Null => m[k] = v
+val rec: AnyVal = { "n": 1 }
+val rs: R[] = []
+val m: { String: R } = {}
+"#;
+    for (call, argument, column) in [
+        ("put(rs, rec)", 2, 9),
+        ("rs.put(rec)", 2, 8),
+        ("rs.push(any({ \"n\": 1 }))", 2, 12),
+        ("push(rs, rec)", 2, 10),
+        ("set(rs, 0, rec)", 3, 12),
+        ("val x = append(rs, rec)", 2, 20),
+        ("rput(rec, rs)", 1, 6),
+        ("both(rs, rec, rec)", 2, 10),
+        ("mput(m, \"k\", rec)", 3, 14),
+    ] {
+        let err = run_expect_err(&format!("{header}{call}\n"));
+        assert!(err.contains(&format!("Argument {argument} has type AnyVal, expected R")), "{call}\n{err}");
+        assert!(err.contains("an `AnyVal` value is not converted to `R` implicitly") && err.contains("R.fromJson(v)"), "{call}\n{err}");
+        assert!(err.contains(&format!(".lin:11:{column} ")), "{call}\n{err}");
+    }
+}
+
 // A list that was a `String[]` is not walked again; one that was wider still is.
 #[test]
 fn test_a_list_held_as_anyval_is_accepted_as_strings_only_when_it_holds_strings() {

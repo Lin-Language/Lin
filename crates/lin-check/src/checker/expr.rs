@@ -387,7 +387,7 @@ impl Checker {
     }
 
     /// Whether unboxing an `AnyVal` to this type, which checks its kind, checks all of it.
-    fn kind_check_suffices(t: &Type) -> bool {
+    pub(super) fn kind_check_suffices(t: &Type) -> bool {
         match t {
             Type::Union(ms) => ms.iter().all(Self::kind_check_suffices),
             Type::Null | Type::Str | Type::StrLit(_) | Type::IntLit(_) => true,
