@@ -94,7 +94,7 @@ fn documents() -> Vec<(&'static str, Option<String>)> {
         docs.push(("E", Some(d.into())));
     }
     docs.push(("E", None));
-    for d in [r#"{"ver":1,"tag":"a","kind":"k"}"#, r#"{"ver":2,"tag":"a","kind":"k"}"#, r#"{"ver":1,"tag":"c","kind":"k"}"#] {
+    for d in [r#"{"ver":1,"tag":"a","kind":"k"}"#, r#"{"ver":2,"tag":"a","kind":"k"}"#, r#"{"ver":1.0,"tag":"a","kind":"k"}"#, r#"{"ver":1,"tag":"c","kind":"k"}"#] {
         docs.push(("V[]", Some(format!("[{d}]"))));
         docs.push(("V", Some(d.into())));
     }

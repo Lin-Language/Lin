@@ -132,7 +132,8 @@ impl Parser {
 
     /// `value` checked and converted as `fromJson` does it, in the storage of `layout`.
     unsafe fn finish<E: serde::de::Error>(&self, value: Owned, node: usize, layout: *const Layout) -> Result<Owned, E> {
-        let mut path = String::new();
+        // Every value decoded here lies below the root, which some checks ask of the path.
+        let mut path = String::from("$.");
         let converted = decode(value.ptr() as *const u8, &self.desc, node, &mut path, false).map_err(|_| E::custom("mismatch"))?;
         let value = match converted {
             Some(boxed) => Owned::unbox(boxed),
