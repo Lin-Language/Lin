@@ -57,7 +57,7 @@ fn needs_dynamic(ty: &Type) -> bool {
 fn escapes_as_other_storage(ty: &Type, records: bool) -> bool {
     match ty {
         Type::Map { .. } => true,
-        Type::Array(e) => is_number(e) || escapes_as_other_storage(e, true),
+        Type::Array(e) => is_number(e) || Type::sealed_array_elem(ty).is_some() || escapes_as_other_storage(e, true),
         Type::FixedArray(es) => es.iter().any(|e| is_number(e) || escapes_as_other_storage(e, true)),
         Type::Union(vs) => vs.iter().any(|v| escapes_as_other_storage(v, records)),
         Type::Object { .. } | Type::Named(_) => records && holds_map(ty),
@@ -171,7 +171,8 @@ pub(crate) fn lower_read(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut 
         return Some(read_as(&root, &expr.ty(), false, builder, ctx));
     }
     let (read, needed) = dynamic_access(expr, builder, ctx)?;
-    needed.then(|| read_as(&read, &expr.ty(), true, builder, ctx))
+    // Reading an element of a list of records goes to the list itself: its storage may differ.
+    (needed || below_record_list(expr, builder, ctx)).then(|| read_as(&read, &expr.ty(), true, builder, ctx))
 }
 
 /// The dynamic read of `access` for a write below it: as typed code does, a missing level that is a
@@ -240,15 +241,27 @@ fn writable(access: &TypedExpr, builder: &FuncBuilder, ctx: &mut LowerCtx) -> Op
     Some(TypedExpr::Block { stmts, expr: Box::new(read), ty: any, span })
 }
 
+/// Whether `access` reads an element of a list of records, through a narrowed name.
+fn below_record_list(access: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+    let (TypedExpr::Index { object, .. } | TypedExpr::FieldGet { object, .. }) = access else { return false };
+    let object = peel(object);
+    if Type::sealed_array_elem(&object.ty()).is_some() {
+        return narrowed_root(object, &|_| true, builder, ctx).is_some() || dynamic_access(object, builder, ctx).is_some();
+    }
+    below_record_list(object, builder, ctx)
+}
+
 /// Lower an `IndexSet` through a narrowed name.
 pub(crate) fn lower_write(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<Temp> {
     let TypedExpr::IndexSet { object, key, value, span, .. } = expr else { return None };
     let target = peel(object);
-    let target = match narrowed_root(target, &needs_dynamic, builder, ctx) {
+    // A write below a list of records goes to the list itself, which typed code may read as a copy.
+    let writes_dynamically = |t: &Type| needs_dynamic(t) || any_part(t, &mut Vec::new(), &|t| Type::sealed_array_elem(t).is_some());
+    let target = match narrowed_root(target, &writes_dynamically, builder, ctx) {
         Some(root) => root,
         None => {
             let (read, needed) = dynamic_access(target, builder, ctx)?;
-            if needed {
+            if needed || below_record_list(target, builder, ctx) {
                 writable(target, builder, ctx).unwrap_or(read)
             } else {
                 return None;

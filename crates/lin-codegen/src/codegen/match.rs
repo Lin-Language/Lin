@@ -422,13 +422,27 @@ impl<'ctx> Codegen<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i8_ty = self.context.i8_type();
         let desc_ptr = self.emit_from_json_descriptor(target, named_defs);
-        let matches_fn = self.get_or_declare_fn(
-            if deferred { "lin_matches_schema_deferred" } else { "lin_matches_schema" },
-            i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
-        );
+        // A compound pattern changes nothing until all of it has matched, so its lists stay as they are.
+        let layout = if !deferred && Self::holds_record_list(target, named_defs) {
+            self.typed_layout(target, named_defs)
+        } else {
+            None
+        };
+        let mut params = vec![ptr_ty.into(), ptr_ty.into()];
+        let mut args = vec![val.into(), desc_ptr.into()];
+        let name = match layout {
+            Some(layout) => {
+                params.push(ptr_ty.into());
+                args.push(layout.into());
+                "lin_matches_schema_typed"
+            }
+            None if deferred => "lin_matches_schema_deferred",
+            None => "lin_matches_schema",
+        };
+        let matches_fn = self.get_or_declare_fn(name, i8_ty.fn_type(&params, false));
         let r_i8 = self
             .builder
-            .call(matches_fn, &[val.into(), desc_ptr.into()], "ir_matches_schema")
+            .call(matches_fn, &args, "ir_matches_schema")
             .try_as_basic_value()
             .unwrap_basic()
             .into_int_value();
