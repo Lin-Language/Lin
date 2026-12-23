@@ -1284,8 +1284,9 @@ val concat: (a: AnyVal[] | Iterator | Stream, b: AnyVal[] | Iterator | Stream) -
 ```
 
 Yields all of `a` followed by all of `b`. **Two lists of one element type** → a `T[]`. **Other
-arrays/Iterators** (mixed or `AnyVal` elements) → eager `AnyVal[]`. **Streams** → lazy (both stream
-arguments are consumed/moved into the concatenated source). Where a list of a different element type is
+arrays/Iterators** (mixed or `AnyVal` elements) → eager `AnyVal[]`. **A stream on either side** →
+lazy: stream arguments are consumed/moved into the concatenated source, and a list on the other side is
+read as that source is pulled. Where a list of a different element type is
 expected (`val v: Int64[] = concat(int32s, int32s)`), the result is a converted copy.
 
 ```txt

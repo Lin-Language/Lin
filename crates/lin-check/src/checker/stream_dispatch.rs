@@ -57,32 +57,40 @@ impl Checker {
         }
     }
 
-    /// Whether `func` applied to `source` is a `std/iter` call that has to choose between the eager
-    /// and the lazy form at run time.
-    pub(crate) fn splits_on_stream(&self, func: &Expr, source: &TypedExpr) -> bool {
-        matches!(func, Expr::Ident(name, _) if self.std_iter_export(name).is_some())
-            && split_stream(&source_of(source).1).is_some()
+    /// Whether `func` with `source` as argument `at` is a `std/iter` call that has to choose
+    /// between the eager and the lazy form at run time.
+    pub(crate) fn splits_on_stream(&self, func: &Expr, at: usize, source: &TypedExpr) -> bool {
+        let Expr::Ident(name, _) = func else { return false };
+        let Some(export) = self.std_iter_export(name) else { return false };
+        (at == 0 || (at == 1 && export == "concat")) && split_stream(&source_of(source).1).is_some()
     }
 
-    /// Type the call as `if source is <not a stream> then eager else lazy`.
+    /// Type the call as `if source is <not a stream> then eager else lazy`, where the source is
+    /// the last of `typed`.
     pub(crate) fn split_call_on_stream(
         &mut self,
         func: &Expr,
         args: &[Expr],
         span: Span,
-        source: TypedExpr,
+        typed: Vec<TypedExpr>,
     ) -> Result<TypedExpr, Diagnostic> {
-        let (value, ty) = source_of(&source);
-        let Some((rest, stream)) = split_stream(&ty) else {
+        let at = typed.len() - 1;
+        let Some((rest, stream)) = split_stream(&source_of(&typed[at]).1) else {
             unreachable!("the source was split on")
         };
 
         self.env.push_scope();
         let mut call_args = args.to_vec();
-        // A source that is not already a name is bound to one, so it is evaluated once.
+        // An argument up to the source that is not already a name is bound to one, so each is
+        // evaluated once and in order.
         let mut stmts = Vec::new();
-        if !matches!(args[0], Expr::Ident(..)) {
-            let name = format!("__source{}", args[0].span().start);
+        for (i, arg) in typed.iter().enumerate() {
+            let expr = &args[i];
+            if matches!(expr, Expr::Ident(..)) || matches!(expr, Expr::Array(e, ..) if e.is_empty()) {
+                continue;
+            }
+            let (value, ty) = source_of(arg);
+            let name = format!("__source{}_{}", expr.span().start, i);
             let slot = self.env.define(name.clone(), ty.clone(), false);
             stmts.push(TypedStmt::Val {
                 slot,
@@ -90,11 +98,11 @@ impl Checker {
                 value: value.clone(),
                 ty,
                 annotated: false,
-                span: args[0].span(),
+                span: expr.span(),
             });
-            call_args[0] = Expr::Ident(name, args[0].span());
+            call_args[i] = Expr::Ident(name, expr.span());
         }
-        let result = self.stream_branches(func, &call_args, rest, stream, span);
+        let result = self.stream_branches(func, &call_args, at, rest, stream, span);
         self.env.pop_scope();
         let branch = result?;
         if stmts.is_empty() {
@@ -108,11 +116,12 @@ impl Checker {
         &mut self,
         func: &Expr,
         args: &[Expr],
+        at: usize,
         rest: Type,
         stream: Type,
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
-        let Expr::Ident(name, name_span) = &args[0] else {
+        let Expr::Ident(name, name_span) = &args[at] else {
             unreachable!("the source is a name")
         };
         let test = self.infer_ident(name, *name_span)?;
@@ -127,9 +136,13 @@ impl Checker {
             typed
         };
         let first = self.diagnostics.len();
+        // Only one branch runs, so neither sees the streams the other consumes.
+        let before = self.consumed_streams.clone();
         let eager = branch(self, rest.clone())?;
         let second = self.diagnostics.len();
+        let consumed = std::mem::replace(&mut self.consumed_streams, before);
         let lazy = branch(self, stream)?;
+        self.consumed_streams.extend(consumed);
         // Both branches check the same callbacks: report what they both found once.
         let repeated = self.diagnostics.split_off(second);
         for diagnostic in repeated {
