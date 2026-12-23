@@ -1504,7 +1504,7 @@ impl Checker {
                 // The pattern's bindings are scoped to this boolean expression: they are never
                 // readable afterwards, and must not leak into the enclosing scope (#245).
                 self.env.push_scope();
-                let typed_pattern = self.check_pattern(pattern, &typed_expr.ty());
+                let typed_pattern = self.check_has_pattern(pattern, &typed_expr.ty());
                 self.env.pop_scope();
                 let typed_pattern = typed_pattern?;
                 Ok(TypedExpr::Has { expr: Box::new(typed_expr), pattern: typed_pattern, span: *span })

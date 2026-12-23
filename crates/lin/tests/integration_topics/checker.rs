@@ -4334,6 +4334,161 @@ val v: AnyVal = 1
     assert!(!msg.contains("fromJson"), "{msg}");
 }
 
+/// An `is` test reads tags and data, so it is refused where passing it would claim a function
+/// signature that nothing has checked.
+fn unprovable_test(decls_and_body: &str, what: &str) {
+    let err = run_expect_err(&format!(
+        "import {{ print }} from \"std/io\"\ntype Fn = (Int32) => Int32\n{decls_and_body}\n"
+    ));
+    assert!(err.contains("cannot be tested") && err.contains(what), "{err}");
+}
+
+const BAD_RECORD: &str = "type F = { \"a\": Int32, \"f\": Fn }\nval v: AnyVal = { \"a\": 1, \"f\": \"text\" }\n";
+
+#[test]
+fn test_is_function_signature_refused_on_anyval() {
+    unprovable_test("val v: AnyVal = 1\nprint(if v is Fn then \"y\" else \"n\")", "signature of a function");
+}
+
+#[test]
+fn test_is_record_holding_a_function_refused_on_anyval() {
+    unprovable_test(&format!("{BAD_RECORD}print(if v is F then \"y\" else \"n\")"), "signature of a function");
+}
+
+#[test]
+fn test_match_is_record_holding_a_function_refused_on_anyval() {
+    unprovable_test(
+        &format!("{BAD_RECORD}print(match v\n  is F => \"y\"\n  else => \"n\")"),
+        "signature of a function",
+    );
+}
+
+#[test]
+fn test_has_narrows_nothing_so_it_is_not_refused() {
+    let out = run(&format!(
+        "import {{ print }} from \"std/io\"\ntype Fn = (Int32) => Int32\n{BAD_RECORD}print(if v has F then \"y\" else \"n\")"
+    ));
+    assert_eq!(out.len(), 1);
+}
+
+#[test]
+fn test_object_pattern_with_a_function_field_refused_on_anyval() {
+    unprovable_test(&format!("{BAD_RECORD}print(if v is {{ \"f\": Fn }} then \"y\" else \"n\")"), "signature of a function");
+}
+
+#[test]
+fn test_object_pattern_with_an_undeclared_function_field_refused() {
+    unprovable_test(
+        "val g = (u: { \"n\": Int32 }): String => if u is { \"f\": Fn } then \"y\" else \"n\"",
+        "signature of a function",
+    );
+}
+
+#[test]
+fn test_is_function_list_and_map_refused_on_anyval() {
+    for target in ["Fn[]", "{ String: Fn }", "{ \"f\": Fn | Null }"] {
+        unprovable_test(
+            &format!("type T = {target}\nval v: AnyVal = 1\nprint(if v is T then \"y\" else \"n\")"),
+            "signature of a function",
+        );
+    }
+}
+
+#[test]
+fn test_is_handle_element_types_refused_on_anyval() {
+    for target in ["Iterator<Int32>", "Stream<Int32>", "Promise<Int32>", "Shared<Int32>"] {
+        unprovable_test(
+            &format!("type T = {{ \"h\": {target} }}\nval v: AnyVal = 1\nprint(if v is T then \"y\" else \"n\")"),
+            "holds",
+        );
+    }
+}
+
+#[test]
+fn test_is_refused_between_union_members_that_differ_only_in_a_signature() {
+    unprovable_test(
+        "val g = (u: Fn | ((String) => String)): String => if u is Fn then \"y\" else \"n\"",
+        "signature of a function",
+    );
+    unprovable_test(
+        "type A = { \"f\": Fn }\ntype B = { \"f\": (String) => String }\nval g = (u: A | B): String => if u is A then \"y\" else \"n\"",
+        "signature of a function",
+    );
+}
+
+#[test]
+fn test_is_function_signature_refused_on_a_generic_value() {
+    unprovable_test("val g = <T>(x: T): String => if x is Fn then \"y\" else \"n\"", "type `T`");
+}
+
+#[test]
+fn test_is_still_chooses_between_union_members_holding_functions() {
+    let out = run(r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+type Fn = (Int32) => Int32
+type A = { "type": "a", "f": Fn }
+type B = { "type": "b", "f": (String) => String }
+type H = { "run": Fn, "name": String }
+type W = { "f": Fn, "n": Int32 }
+type X = { "f": String, "n": Int32 }
+
+val tagged = (u: A | B): String =>
+  if u is A then return toString(u["f"](2))
+  return "other"
+
+val orError = (h: H | Error): String =>
+  return match h
+    is H => toString(h["run"](4))
+    else => "error"
+
+val orNull = (h: H | Null): String =>
+  if h is H then return toString(h["run"](5))
+  return "null"
+
+val byFieldKind = (u: W | X): String =>
+  if u is W then return toString(u["f"](u["n"]))
+  return "text"
+
+val scalar = (u: Int32 | Fn): String =>
+  if u is Fn then return toString(u(2))
+  return "int"
+
+val inc = (x: Int32): Int32 => x + 1
+val b: B = { "type": "b", "f": (s: String): String => s }
+val x: X = { "f": "s", "n": 1 }
+val v: AnyVal = { "f": "text" }
+print(tagged({ "type": "a", "f": inc }))
+print(tagged(b))
+print(orError({ "run": inc, "name": "h" }))
+print(orError({ "type": "error", "message": "m" }))
+print(orNull({ "run": inc, "name": "h" }))
+print(orNull(null))
+print(byFieldKind({ "f": inc, "n": 6 }))
+print(byFieldKind(x))
+print(scalar(inc))
+print(scalar(4))
+print(if v is Function then "function" else "not a function")
+"#);
+    assert_eq!(out, ["3", "other", "5", "error", "6", "null", "7", "text", "3", "int", "not a function"]);
+}
+
+#[test]
+fn test_from_json_rejects_text_for_a_function_field() {
+    let out = run(r#"
+import { print } from "std/io"
+import { fromJson } from "std/json"
+
+type W = { "f": (Int32) => Int32 }
+
+print(match W.fromJson({ "f": "text" })
+  is Error => "rejected"
+  else => "accepted")
+"#);
+    assert_eq!(out, ["rejected"]);
+}
+
 #[test]
 fn test_anyval_is_refused_for_a_union_holding_a_record_at_every_binding_site() {
     let prelude = r#"type C = { "a": Int32 }
