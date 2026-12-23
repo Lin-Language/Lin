@@ -77,7 +77,8 @@ export val validate = (cfg: AnyVal): String[] =>
 export val load = (raw: AnyVal): LoadResult =>
   val cfg = applyDefaults(raw)
   val errors = validate(cfg)
-  return if errors.length() == 0 then
-    { "type": "success", "value": cfg }
-  else
-    { "type": "failure", "error": errors.join("; ") }
+  if errors.length() > 0 then
+    return { "type": "failure", "error": errors.join("; ") }
+  return match cfg
+    is Config => { "type": "success", "value": cfg }
+    else => { "type": "failure", "error": "config does not match its schema" }

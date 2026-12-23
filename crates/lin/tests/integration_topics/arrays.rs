@@ -8589,3 +8589,132 @@ print(t)
         assert_eq!(run(&direct), run(&listed));
     }
 }
+
+const CHECKED_STORE_HEADER: &str = r#"import { print } from "std/io"
+import { push, set } from "std/array"
+import { shared, get, set as store } from "std/async"
+type R = { "n": Int32 }
+type S = { "k": "c", "r": Int32 } | { "k": "r", "w": Int32 }
+type Tree = { "kids": Tree[] }
+val pass = <T>(xs: T[], x: T): Null => push(xs, x)
+val inner = <T>(xs: T[], v: AnyVal): Null => push(xs, v)
+val innerIndex = <T>(xs: T[], v: AnyVal): Null => xs[0] = v
+val put = <T>(d: { String: T }, k: String, v: T): Null => d[k] = v
+"#;
+
+const STORES_BY_CALL: [&str; 6] = ["push(a, y)", "set(a, 0, y)", "a.push(y)", "pass(a, y)", "inner(a, y)", "innerIndex(a, y)"];
+
+// An `AnyVal` stored by a call is checked all the way down, not only for its kind.
+#[test]
+fn test_a_dynamic_value_stored_by_a_call_is_checked_element_by_element() {
+    for (ty, good, bad) in [
+        ("R[]", "[{ \"n\": 7 }]", "[{ \"n\": \"x\" }]"),
+        ("R[]", "[{ \"n\": 7 }]", "[{ \"m\": 1 }]"),
+        ("Int32[]", "[7]", "[\"x\"]"),
+        ("String[][]", "[[\"z\"]]", "[[1]]"),
+        ("[Int32, String]", "[7, \"z\"]", "[1]"),
+        ("S", "{ \"k\": \"r\", \"w\": 7 }", "{ \"k\": \"c\", \"r\": \"x\" }"),
+        ("S[]", "[{ \"k\": \"c\", \"r\": 7 }]", "[{ \"k\": \"c\", \"r\": \"x\" }]"),
+        ("Tree[]", "[{ \"kids\": [] }]", "[{ \"kids\": [{ \"kids\": 5 }] }]"),
+    ] {
+        let list = |value: &str, store: &str| {
+            format!("{CHECKED_STORE_HEADER}val y: AnyVal = {value}\nval a: ({ty})[] = [{good}]\n{store}\nprint(a)\n")
+        };
+        let map = |value: &str| {
+            format!("{CHECKED_STORE_HEADER}val y: AnyVal = {value}\nval m: {{ String: {ty} }} = {{}}\nput(m, \"k\", y)\nprint(m)\n")
+        };
+        let cell = |value: &str| {
+            format!("{CHECKED_STORE_HEADER}val y: AnyVal = {value}\nval g: {ty} = {good}\nval s = shared(g)\nstore(s, y)\nprint(get(s))\n")
+        };
+        let sources = |value: &str| {
+            let mut all: Vec<String> = STORES_BY_CALL.iter().map(|s| list(value, s)).collect();
+            all.push(map(value));
+            all.push(cell(value));
+            all
+        };
+        for src in sources(bad) {
+            let err = run_expect_err(&src);
+            assert!(err.contains("Runtime error: an AnyVal value used as") || err.contains("cannot convert"), "{src}{err}");
+        }
+        for src in sources(good) {
+            run(&src);
+        }
+    }
+}
+
+// The result of an `(AnyVal) => AnyVal` call is an `AnyVal` like any other, so it is checked where it
+// is stored or bound, whatever expression hands it on.
+#[test]
+fn test_the_result_of_an_anyval_call_is_checked_like_an_anyval_variable() {
+    let header = format!("{CHECKED_STORE_HEADER}val any = (v: AnyVal): AnyVal => v\nval apply = (f: (AnyVal) => AnyVal, v: AnyVal): AnyVal => f(v)\n");
+    for src in [
+        "val a: Int32[][] = []\na.push(any([1, \"b\"]))",
+        "val a: Int32[][] = []\nval z = any([1, \"b\"])\npush(a, z)",
+        "val a: Int32[][] = []\nval c = true\na.push(if c then any([1, \"b\"]) else any([1]))",
+        "val a: Int32[][] = []\na.push(apply(any, [1, \"b\"]))",
+        "val m: { String: R[] } = {}\nm[\"k\"] = any([{ \"n\": \"z\" }])",
+        "val y: Int32[] = any([1, \"b\"])",
+        "val h: Function = any\nval a: Int32[][] = []\na.push(h([1, \"b\"]))",
+    ] {
+        let err = run_expect_err(&format!("{header}{src}\n"));
+        assert!(err.contains("Runtime error: an AnyVal value used as"), "{src}\n{err}");
+    }
+    for src in [
+        "val a: R[] = [{ \"n\": 1 }]\na[0] = any({ \"n\": 2 })",
+        "val y: R = any({ \"n\": 2 })",
+    ] {
+        let err = run_expect_err(&format!("{header}{src}\n"));
+        assert!(err.contains("got AnyVal"), "{src}\n{err}");
+    }
+}
+
+// An `AnyVal` passed for a `T` that another argument fixed is converted to `T`, whatever the function
+// does with it. A library function that only looks for it (`indexOf`) takes any value.
+#[test]
+fn test_a_dynamic_value_passed_for_a_fixed_type_parameter_is_checked() {
+    let header = r#"import { print } from "std/io"
+import { append, prepend, indexOf, arrayAllocateFilled } from "std/array"
+val add = <T>(xs: T[], x: T): T[] => [...xs, x]
+val opt = <T>(xs: T[], x: T | Null): T[] => if x == null then xs else [...xs, x]
+"#;
+    for (ty, good, bad) in [
+        ("String", "\"a\"", "5"),
+        ("String", "\"a\"", "[\"q\"]"),
+        ("Int32 | Null", "1", "\"x\""),
+        ("Boolean", "true", "0"),
+        ("Float64", "1.5", "\"x\""),
+        ("Int32[]", "[1]", "[\"q\"]"),
+    ] {
+        let src = |value: &str, body: &str| format!("{header}val y: AnyVal = {value}\nval a: ({ty})[] = [{good}]\n{body}\n");
+        for body in ["print(append(a, y))", "print(a.append(y))", "print(prepend(a, y))", "print(add(a, y))", "print(opt(a, y))"] {
+            // `AnyVal` is refused where a list or `Null` is expected.
+            if ty == "Int32[]" && body.contains("opt") {
+                continue;
+            }
+            let err = run_expect_err(&src(bad, body));
+            assert!(err.contains("Runtime error: an AnyVal value used as"), "{ty} {bad} {body}\n{err}");
+            run(&src(good, body));
+        }
+        if ty != "Int32[]" {
+            run(&src(bad, "print(a.indexOf(y))"));
+        }
+    }
+    let record = "type R = { \"n\": Int32 }\nval pick = <T>(a: T, b: T): T => b\nval y: AnyVal = { \"n\": \"q\" }\nval g: R = { \"n\": 1 }\nval s: R = pick(g, y)\n";
+    let err = run_expect_err(record);
+    assert!(err.contains("got AnyVal"), "{err}");
+}
+
+// A list that was a `String[]` is not walked again; one that was wider still is.
+#[test]
+fn test_a_list_held_as_anyval_is_accepted_as_strings_only_when_it_holds_strings() {
+    let src = |ty: &str, items: &str| {
+        format!(
+            "import {{ print }} from \"std/io\"\nimport {{ length }} from \"std/array\"\nval typed: ({ty})[] = {items}\nval held: AnyVal = typed\nval count = (xs: String[]) => length(xs)\nprint(count(held))\nprint(count(held))\n"
+        )
+    };
+    assert_eq!(run(&src("String", "[\"a\", \"b\"]")), vec!["2", "2"]);
+    for (ty, items) in [("String | Int32", "[\"a\", 1]"), ("String | Null", "[\"a\", null]"), ("AnyVal", "[\"a\", 1]")] {
+        let err = run_expect_err(&src(ty, items));
+        assert!(err.contains("an AnyVal value used as"), "{ty}: {err}");
+    }
+}

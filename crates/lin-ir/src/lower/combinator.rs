@@ -411,6 +411,135 @@ fn literal_list_elements(body: &TypedExpr) -> Option<&[TypedExpr]> {
     (spreads.is_empty() && elements.iter().all(|e| plain(e) && !returns(&mut e.clone()))).then_some(elements.as_slice())
 }
 
+/// The body of a `flatMap` callback under any change of list representation.
+fn peel_list_coerce(body: &TypedExpr) -> &TypedExpr {
+    match body {
+        TypedExpr::Coerce { expr, from: Type::Array(_), to: Type::Array(_), .. } => peel_list_coerce(expr),
+        _ => body,
+    }
+}
+
+/// How many elements a `flatMap` callback body writes out, when it is a list literal or an `if`
+/// between such bodies, so that they can be fed to the next step without building a list.
+fn spliced_len(body: &TypedExpr) -> Option<usize> {
+    fn binds(e: &mut TypedExpr) -> bool {
+        let mut found = matches!(e, TypedExpr::Block { .. } | TypedExpr::Function { .. });
+        lin_check::typed_ir::for_each_child_mut(e, &mut |c| found = found || binds(c));
+        found
+    }
+    match peel_list_coerce(body) {
+        TypedExpr::If { then_br, else_br, .. } => Some(spliced_len(then_br)? + spliced_len(else_br)?),
+        list => {
+            let elements = literal_list_elements(list)?;
+            elements.iter().all(|e| !binds(&mut e.clone())).then_some(elements.len())
+        }
+    }
+}
+
+/// The most copies of the later steps one chain may hold, a copy for each written element.
+const MAX_SPLICED_COPIES: usize = 8;
+
+/// Whether the first stage of `stages`, a `flatMap`, is spliced rather than built as a list.
+fn splices_first(stages: &[FuseStage]) -> bool {
+    let len = |stage: &FuseStage| match stage {
+        FuseStage::FlatMap { body, .. } => spliced_len(body),
+        _ => None,
+    };
+    let copies = |total: usize, stage: &FuseStage| total.saturating_mul(len(stage).unwrap_or(1).max(1));
+    stages.first().and_then(len).is_some() && stages.iter().fold(1, copies) <= MAX_SPLICED_COPIES
+}
+
+/// Whether no `flatMap` in `stages` builds its inner list.
+pub(crate) fn splices_every_flatmap(stages: &[FuseStage]) -> bool {
+    (0..stages.len()).all(|i| !matches!(stages[i], FuseStage::FlatMap { .. }) || splices_first(&stages[i..]))
+}
+
+/// Run the steps after a spliced `flatMap` once for each element `body` writes. All of a list's
+/// elements are evaluated before the first is passed on, as when the list is built.
+#[allow(clippy::too_many_arguments)]
+fn fm_splice(
+    body: &TypedExpr,
+    inner_ty: &Type,
+    rest: &[FuseStage],
+    counters: &[Option<Temp>],
+    inner_pos: usize,
+    terminal: &mut dyn FnMut(Temp, Type, Temp, &mut FuncBuilder, &mut LowerCtx),
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) {
+    let body = peel_list_coerce(body);
+    if let TypedExpr::If { cond, then_br, else_br, .. } = body {
+        let raw = lower_expr(cond, builder, ctx);
+        let raw_ty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| cond.ty());
+        let holds = if matches!(raw_ty, Type::Bool) {
+            raw
+        } else {
+            let d = builder.alloc_temp(Type::Bool);
+            builder.emit(Instruction::Coerce { dst: d, src: raw, from_ty: raw_ty, to_ty: Type::Bool });
+            d
+        };
+        let then_block = builder.alloc_block("fm_then");
+        let else_block = builder.alloc_block("fm_else");
+        builder.terminate(Terminator::CondJump { cond: holds, then_block, else_block });
+        let mut ends = Vec::new();
+        for (block, branch) in [(then_block, then_br), (else_block, else_br)] {
+            builder.switch_to(block);
+            fm_splice(branch, inner_ty, rest, counters, inner_pos, terminal, builder, ctx);
+            ends.push(builder.current_block);
+        }
+        let join = builder.alloc_block("fm_join");
+        for end in ends {
+            builder.switch_to(end);
+            if !builder.is_current_block_terminated() {
+                builder.terminate(Terminator::Jump(join));
+            }
+        }
+        builder.switch_to(join);
+        return;
+    }
+    let elements: Vec<Temp> = literal_list_elements(body)
+        .expect("a spliced flatMap body")
+        .iter()
+        .map(|element| {
+            let value = lower_expr(element, builder, ctx);
+            let ty = builder.temp_types.get(&value).cloned().unwrap_or_else(|| element.ty());
+            coerce_arg_to_param_repr(value, &ty, inner_ty, builder)
+        })
+        .collect();
+    for element in elements {
+        let cont = builder.alloc_block("fm_spliced_cont");
+        let inner_idx = fm_next_index(counters, inner_pos, builder);
+        fm_process(rest, element, inner_ty.clone(), inner_idx, counters, inner_pos, cont, terminal, builder, ctx);
+        if !builder.is_current_block_terminated() {
+            builder.terminate(Terminator::Jump(cont));
+        }
+        builder.switch_to(cont);
+    }
+}
+
+/// Drive `source` through `stages`, calling `terminal` for each element that reaches the end.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_chain_loop(
+    source: LoopSource,
+    iterable_ty: &Type,
+    read_elem_ty: &Type,
+    stages: &[FuseStage],
+    counters: &[Option<Temp>],
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+    terminal: &mut dyn FnMut(Temp, Type, Temp, &mut FuncBuilder, &mut LowerCtx),
+) {
+    emit_index_loop(source, iterable_ty, read_elem_ty, builder, ctx, |i, elem, b, c| {
+        let cont = b.alloc_block("chain_cont");
+        let idx = narrow_loop_index(i, b);
+        fm_process(stages, elem, read_elem_ty.clone(), idx, counters, 0, cont, terminal, b, c);
+        if !b.is_current_block_terminated() {
+            b.terminate(Terminator::Jump(cont));
+        }
+        b.switch_to(cont);
+    });
+}
+
 /// PATH-1 in-place packed iteration eligibility: true iff EVERY use of the element param `slot` in
 /// `body` is as the immediate `object` of a field read (`param.field` or `param["literalKey"]`).
 ///
@@ -1354,6 +1483,27 @@ pub(crate) enum FuseStage {
     FlatMap { params: Vec<TypedParam>, body: TypedExpr, inner_elem_ty: Type },
 }
 
+/// Whether folding a float after `stages` inside their loop is slower than folding the built list:
+/// where a step can give nothing for an element, every element still waits on the previous addition.
+pub(crate) fn float_fold_would_stall(result_type: &Type, stages: &[FuseStage]) -> bool {
+    fn carries_float(ty: &Type) -> bool {
+        match ty {
+            Type::Float32 | Type::Float64 => true,
+            Type::Object { fields, .. } => fields.values().any(carries_float),
+            Type::Union(members) | Type::FixedArray(members) => members.iter().any(carries_float),
+            _ => false,
+        }
+    }
+    let skips = stages.iter().any(|stage| match stage {
+        FuseStage::Map { .. } => false,
+        FuseStage::Filter { .. } => true,
+        FuseStage::FlatMap { body, .. } => {
+            !matches!(peel_list_coerce(body), TypedExpr::MakeArray { elements, .. } if !elements.is_empty())
+        }
+    });
+    skips && carries_float(result_type)
+}
+
 /// True when a fused chain contains a FlatMap stage — it must lower via the CPS engine
 /// (`emit_flatmap_chain`), since a FlatMap wraps the rest of the pipeline in an inner loop rather than
 /// transforming the carried value in place. A flatMap-FREE chain keeps the original linear
@@ -1447,7 +1597,7 @@ pub(crate) fn terminal_effects(callback: &TypedExpr, others: &[&TypedExpr], buil
 /// the later steps run.
 pub(crate) fn stage_effects(params: &[TypedParam], body: &TypedExpr, is_flat_map: bool, ctx: &LowerCtx) -> Effects {
     let mut effects = ctx.effects.of_body(params, body);
-    if is_flat_map && literal_list_elements(body).is_none() {
+    if is_flat_map && spliced_len(body).is_none() {
         effects.also_reads_lists();
     }
     effects
@@ -1714,7 +1864,7 @@ pub(crate) fn linear_alloc_counters(
 
 /// Whether the callback reads the index parameter at `pos`. Its parameter count does not say:
 /// the checker pads a literal lambda to the arity of the signature it is checked against.
-fn takes_index(params: &[TypedParam], pos: usize, body: &TypedExpr) -> bool {
+pub(crate) fn takes_index(params: &[TypedParam], pos: usize, body: &TypedExpr) -> bool {
     params.get(pos).is_some_and(|p| expr_uses_slot(p.slot, body))
 }
 
@@ -1865,6 +2015,10 @@ pub(crate) fn fm_process(
             let next_ty = if matches!(mapped_ty, Type::TypeVar(_)) { out_elem_ty.clone() } else { mapped_ty };
             let next_idx = fm_next_index(counters, pos + 1, builder);
             fm_process(&stages[1..], mapped, next_ty, next_idx, counters, pos + 1, skip_block, terminal, builder, ctx);
+        }
+        FuseStage::FlatMap { params, body, inner_elem_ty } if splices_first(stages) => {
+            bind_inline_params(params, &[(elem, elem_ty), (idx, Type::Int32)], builder);
+            fm_splice(body, inner_elem_ty, &stages[1..], counters, pos + 1, terminal, builder, ctx);
         }
         FuseStage::FlatMap { params, body, inner_elem_ty } => {
             // Evaluate `inner = f(elem, idx)` — a fresh, fully-owned `U[]`.
@@ -2463,6 +2617,9 @@ fn stepped_range_len(start: Temp, end: Temp, step: Temp, builder: &mut FuncBuild
 
 /// `while(iterable, body)` → like `for`, but stops early when `body(elem)` returns false.
 pub(crate) fn lower_while(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    if let Some(out) = lower_fused_search(Search::While, args, &Type::Null, builder, ctx) {
+        return out;
+    }
     let iterable_ty = args[0].ty();
     let (param_tys, _) = callback_signature(&args[1]);
     // Read at the source's PROVABLE representation (PERFORMANCE.md § Combinator inlining and fusion): tagged AnyVal read unless provably flat,
@@ -2594,6 +2751,9 @@ pub(crate) fn lower_zero_arg_while(
 /// Short-circuits on the first match. Uses the same `smat_fd` direct-struct-pointer path as
 /// `for`/`while` when the source is a sealed-ptr array — avoids per-element materialization.
 pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    if let Some(out) = lower_fused_search(Search::Some, args, &Type::Bool, builder, ctx) {
+        return out;
+    }
     let iterable_ty = args[0].ty();
     let (param_tys, _) = callback_signature(&args[1]);
     let read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
@@ -2856,6 +3016,9 @@ pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mu
 /// `every(iterable, predicate)` → `true` if all elements satisfy predicate, `false` otherwise.
 /// Short-circuits on the first failure. Mirrors `lower_some` but inverts the semantics.
 pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    if let Some(out) = lower_fused_search(Search::Every, args, &Type::Bool, builder, ctx) {
+        return out;
+    }
     let iterable_ty = args[0].ty();
     let (param_tys, _) = callback_signature(&args[1]);
     let read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
@@ -3095,16 +3258,16 @@ pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
 /// Short-circuits on first match. Returns `T | Null`.
 /// What an inline `find` carries its result as: a box, except for a sum type's `S | Null`, which is a raw
 /// nullable node that a box-typed temp would hold without being one.
-fn find_carry_ty(result_type: &Type) -> Type {
+pub(crate) fn find_carry_ty(result_type: &Type) -> Type {
     if crate::repr::nullable_sum(result_type).is_some() { result_type.clone() } else { Type::TypeVar(u32::MAX) }
 }
 
 /// A box-typed phi takes the `Null` constant as it is; a node-typed one takes it as the null node.
-fn find_carry_null(null: Temp, carry: &Type, builder: &mut FuncBuilder) -> Temp {
+pub(crate) fn find_carry_null(null: Temp, carry: &Type, builder: &mut FuncBuilder) -> Temp {
     if matches!(carry, Type::TypeVar(_)) { null } else { coerce_arg_to_param_repr(null, &Type::Null, carry, builder) }
 }
 
-fn find_carry_elem(elem: Temp, elem_ty: &Type, carry: &Type, builder: &mut FuncBuilder) -> Temp {
+pub(crate) fn find_carry_elem(elem: Temp, elem_ty: &Type, carry: &Type, builder: &mut FuncBuilder) -> Temp {
     if matches!(carry, Type::TypeVar(_)) {
         box_to_json(elem, elem_ty, builder)
     } else {
@@ -3113,6 +3276,9 @@ fn find_carry_elem(elem: Temp, elem_ty: &Type, carry: &Type, builder: &mut FuncB
 }
 
 pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    if let Some(out) = lower_fused_search(Search::Find, args, result_type, builder, ctx) {
+        return out;
+    }
     let iterable_ty = args[0].ty();
     let (ni_param_tys, _) = callback_signature(&args[1]);
     let mut read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
@@ -3985,7 +4151,7 @@ pub(crate) fn lower_fused_reduce_flatmap(
     let init = coerce_arg_to_param_repr(init_raw, init_ty, &acc_ty, builder);
     // Accumulator cell (scalar — no value RC on store/free).
     let acc_cell = builder.alloc_temp(Type::TypeVar(u32::MAX));
-    builder.emit(Instruction::MakeCell { dst: acc_cell, init, ty: acc_ty.clone(), stack: false });
+    builder.emit(Instruction::MakeCell { dst: acc_cell, init, ty: acc_ty.clone(), stack: true });
     // The reducer's index is its THIRD param; allocate an output counter only if it's declared.
     let want_out_idx = reducer_params.len() >= 3;
     emit_flatmap_fused_loop(iterable, &base_ty, &read_elem_ty, stages,
@@ -4004,7 +4170,7 @@ pub(crate) fn lower_fused_reduce_flatmap(
     // the accumulator cell is ours — load the final value and free the cell.
     let result = builder.alloc_temp(acc_ty.clone());
     builder.emit(Instruction::CellGet { dst: result, cell: acc_cell, ty: acc_ty.clone() });
-    builder.emit(Instruction::FreeCell { cell: acc_cell, ty: acc_ty.clone(), stack: false });
+    builder.emit(Instruction::FreeCell { cell: acc_cell, ty: acc_ty.clone(), stack: true });
     result
 }
 
@@ -4173,25 +4339,23 @@ pub(crate) fn apply_fuse_stages_reduce(
 pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let json = Type::TypeVar(u32::MAX);
 
-    // FUSED CHAIN (path-6 6a): when the reducer's receiver is a map/filter chain of inlinable lambdas
-    // and the accumulator is a concrete scalar, fold the transformer stages INTO the reduce loop.
-    // Only fires with at least one fusible stage; else falls through to the single-combinator paths.
-    if is_inline_scalar(result_type) {
-        if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[2], builder, ctx) {
-            let terminal = terminal_effects(&args[2], &[&args[1]], builder, ctx);
-            let (base, stages) = extract_fuse_chain(&args[0], &terminal, builder, ctx);
-            if !stages.is_empty() {
-                let lam_params = lam_params.to_vec();
-                let lam_body = lam_body.clone();
-                let init_ty = args[1].ty();
-                // WAVE D: a flatMap-bearing chain can't use the acc-PHI loop (a loop nest has no single
-                // back-edge for the phi) — carry the accumulator in a heap cell through the CPS engine.
-                if chain_has_flatmap(&stages) {
-                    return lower_fused_reduce_flatmap(
-                        base, &stages, &lam_params, &lam_body, &args[1], &init_ty, result_type, builder, ctx);
-                }
-                return lower_fused_reduce(base, &stages, &lam_params, &lam_body, &args[1], &init_ty, result_type, builder, ctx);
+    // FUSED CHAIN: the stages of an inlinable map/filter/flatMap chain run inside the reduce loop.
+    if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[2], builder, ctx) {
+        let terminal = terminal_effects(&args[2], &[&args[1]], builder, ctx);
+        let (base, stages) = extract_fuse_chain(&args[0], &terminal, builder, ctx);
+        // A flatMap loop nest has no single back-edge for an accumulator phi, and the cell it uses
+        // instead holds scalars only.
+        let accumulates = is_inline_scalar(result_type)
+            || (!chain_has_flatmap(&stages) && !float_fold_would_stall(result_type, &stages));
+        if !stages.is_empty() && accumulates {
+            let lam_params = lam_params.to_vec();
+            let lam_body = lam_body.clone();
+            let init_ty = args[1].ty();
+            if chain_has_flatmap(&stages) {
+                return lower_fused_reduce_flatmap(
+                    base, &stages, &lam_params, &lam_body, &args[1], &init_ty, result_type, builder, ctx);
             }
+            return lower_fused_reduce(base, &stages, &lam_params, &lam_body, &args[1], &init_ty, result_type, builder, ctx);
         }
     }
 
