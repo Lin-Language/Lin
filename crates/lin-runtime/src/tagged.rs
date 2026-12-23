@@ -159,6 +159,16 @@ pub unsafe fn alloc_tagged(tag: u8, payload: u64) -> *mut u8 {
     ptr
 }
 
+/// The address of the string in a boxed value, for appending to it in place; null when it holds
+/// something else.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_string_slot(value: *mut TaggedVal) -> *mut *mut crate::string::LinString {
+    if value.is_null() || (*value).tag != TAG_STR {
+        return std::ptr::null_mut();
+    }
+    value.cast::<u8>().add(std::mem::offset_of!(TaggedVal, payload)).cast()
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_box_null() -> *mut u8 {
     std::ptr::null_mut()

@@ -22,6 +22,8 @@ import foreign "lin-runtime"
   val lin_string_last_index_of_from: (String, String, Int32) => Int32
   val lin_string_split: (String, String) => String[]
   val lin_string_repeat: (String, Int32) => String
+  val lin_string_pad_start: (String, String, Int32) => String
+  val lin_string_pad_end: (String, String, Int32) => String
   val lin_string_char_at: (String, Int32) => String
   val lin_string_char_code: (String, Int32) => Int32
   val lin_string_byte_at: (String, Int32) => Int32
@@ -284,10 +286,7 @@ export val padStart = (s: String, width: Int32, pad: String = " "): String =>
   return if len >= width || _length(pad) == 0 then
     s
   else
-    val needed = width - len
-    val padLen = _length(pad)
-    val padded = lin_string_repeat(pad, (needed / padLen) + 1)
-    "${_substring(padded, 0, needed)}${s}"
+    lin_string_pad_start(s, pad, width - len)
 
 // Right-pad `s` with `pad` until it is at least `width` characters wide.
 // @param s      the string to pad.
@@ -300,10 +299,7 @@ export val padEnd = (s: String, width: Int32, pad: String = " "): String =>
   return if len >= width || _length(pad) == 0 then
     s
   else
-    val needed = width - len
-    val padLen = _length(pad)
-    val padded = lin_string_repeat(pad, (needed / padLen) + 1)
-    "${s}${_substring(padded, 0, needed)}"
+    lin_string_pad_end(s, pad, width - len)
 
 val _dropEdgeBlankLines = (body: String[]): String =>
   val n = lin_length(body)

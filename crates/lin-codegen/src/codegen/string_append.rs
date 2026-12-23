@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use inkwell::values::{BasicValueEnum, PointerValue};
+use inkwell::values::{BasicValueEnum, GlobalValue, PointerValue};
 use inkwell::AddressSpace;
 use lin_check::types::Type;
 use lin_ir::ir as lir;
@@ -18,11 +18,24 @@ use lin_ir::liveness::{instr_use_def, terminator_uses, Liveness};
 use super::builder_ext::BuilderExt;
 use super::Codegen;
 
+/// A record or map that holds the variable: a temp, or a top-level one read again for the store.
+#[derive(Clone, Copy)]
+pub(crate) enum Holder {
+    Temp(lir::Temp),
+    /// `temp` is the later read, which carries the type and representation.
+    Global { slot: usize, temp: lir::Temp },
+}
+
 /// The variable the build's result overwrites.
 pub(crate) enum Slot {
     Cell(lir::Temp),
     Global(usize),
-    Field { object: lir::Temp, field: String },
+    Field { object: Holder, field: String },
+    /// A `String | Null` or wider variable, which holds a box around the string.
+    BoxCell(lir::Temp),
+    BoxGlobal(usize),
+    /// The value of a map under a string key.
+    MapEntry { map: Holder, key: lir::Temp },
     /// A parameter of a self-tail-calling function, by position among the user parameters.
     TailParam(usize),
 }
@@ -39,6 +52,10 @@ fn is_str(func: &lir::LinFunction, t: lir::Temp) -> bool {
     matches!(func.temp_types.get(&t), Some(Type::Str | Type::StrLit(_)))
 }
 
+fn holds_str(ty: &Type) -> bool {
+    matches!(ty, Type::Union(members) if members.iter().any(|m| matches!(m, Type::Str)))
+}
+
 /// `(dst, src)` when `dst` may be, or point into, the memory of `src`: the same string under another
 /// name, or a box borrowing it.
 fn alias_step(ins: &Instruction) -> Option<(lir::Temp, lir::Temp)> {
@@ -53,12 +70,12 @@ fn alias_step(ins: &Instruction) -> Option<(lir::Temp, lir::Temp)> {
     }
 }
 
-/// The temp the first part's string came from, following `source` steps back.
-fn root_of(first: lir::Temp, source: &HashMap<lir::Temp, lir::Temp>) -> lir::Temp {
+/// The temp the first part's string came from, following `source` steps back while `through` holds.
+fn root_of(first: lir::Temp, source: &HashMap<lir::Temp, lir::Temp>, through: impl Fn(lir::Temp) -> bool) -> lir::Temp {
     let mut root = first;
     let mut seen = HashSet::from([root]);
     while let Some(&s) = source.get(&root) {
-        if !seen.insert(s) {
+        if !through(s) || !seen.insert(s) {
             break;
         }
         root = s;
@@ -124,6 +141,8 @@ fn follow<'a>(
     joins: &mut HashSet<lir::Temp>,
 ) -> (u32, Option<Slot>) {
     let mut releases = 0u32;
+    let mut reread = HashMap::new();
+    let holder = |reread: &HashMap<lir::Temp, usize>, t: lir::Temp| reread.get(&t).map_or(Holder::Temp(t), |s| Holder::Global { slot: *s, temp: t });
     let mut visited = HashSet::from([block.id]);
     loop {
         while let Some(next) = block.instructions.get(at) {
@@ -134,13 +153,35 @@ fn follow<'a>(
                 }
                 Instruction::FreeBoxShell { val } if !members.contains(val) => None,
                 Instruction::Retain { val, .. } if *val == result => None,
+                // Boxing the result for a union variable copies the pointer, which the append fixes first.
+                Instruction::Coerce { dst, src, from_ty: Type::Str, to_ty } if *src == result && holds_str(to_ty) => {
+                    result = *dst;
+                    None
+                }
+                Instruction::CloneBox { dst, src, ty } if *src == result && holds_str(ty) => {
+                    result = *dst;
+                    None
+                }
                 Instruction::DebugDeclare { .. } => None,
+                Instruction::GlobalValGet { dst, slot, .. } => {
+                    reread.insert(*dst, *slot);
+                    None
+                }
                 Instruction::CellSet { cell, value, ty: Type::Str } if *value == result => Some(Slot::Cell(*cell)),
                 Instruction::GlobalValSet { slot, value, ty: Type::Str, immutable: false } if *value == result => {
                     Some(Slot::Global(*slot))
                 }
                 Instruction::FieldSet { object, field, value, val_ty: Type::Str, .. } if *value == result => {
-                    Some(Slot::Field { object: *object, field: field.clone() })
+                    Some(Slot::Field { object: holder(&reread, *object), field: field.clone() })
+                }
+                Instruction::CellSet { cell, value, ty } if *value == result && holds_str(ty) => Some(Slot::BoxCell(*cell)),
+                Instruction::GlobalValSet { slot, value, ty, immutable: false } if *value == result && holds_str(ty) => {
+                    Some(Slot::BoxGlobal(*slot))
+                }
+                Instruction::IndexSet { object, key, value, obj_ty: Type::Map { .. }, key_ty: Type::Str | Type::StrLit(_), .. }
+                    if *value == result =>
+                {
+                    Some(Slot::MapEntry { map: holder(&reread, *object), key: *key })
                 }
                 // A tail call's other arguments are computed between the build and the call.
                 _ => break,
@@ -207,7 +248,10 @@ pub(crate) fn plans(func: &lir::LinFunction, scalar_parts: &HashMap<lir::Temp, l
     for block in &func.blocks {
         for (at, ins) in block.instructions.iter().enumerate() {
             let Some((result, first)) = builds(ins) else { continue };
-            let root = root_of(first, &source);
+            // The string's own references are counted from where it became a string; a box it was read
+            // out of may only borrow it, so reads are looked for from there.
+            let root = root_of(first, &source, |t| is_str(func, t));
+            let origin = root_of(first, &source, |_| true);
             let members = members_of(func, root);
             // A literal is never unshared.
             if func.blocks.iter().flat_map(|b| &b.instructions).any(|i| matches!(i, Instruction::Const { dst, .. } if *dst == root)) {
@@ -235,7 +279,7 @@ pub(crate) fn plans(func: &lir::LinFunction, scalar_parts: &HashMap<lir::Temp, l
                 continue;
             }
             // Nothing may read the old string again: it has changed, and may have moved.
-            let reach = reach_of(func, root, &joins);
+            let reach = reach_of(func, origin, &joins);
             let used_later = block.instructions[at + 1..]
                 .iter()
                 .filter(|i| !matches!(i, Instruction::Release { .. }))
@@ -252,6 +296,46 @@ pub(crate) fn plans(func: &lir::LinFunction, scalar_parts: &HashMap<lir::Temp, l
 }
 
 impl<'ctx> Codegen<'ctx> {
+    /// The record or map `holder` names. A top-level one is read here because the temp the store uses
+    /// is only loaded after the build.
+    pub(crate) fn holder_value(
+        &mut self,
+        holder: Holder,
+        temps: &HashMap<lir::Temp, BasicValueEnum<'ctx>>,
+        globals: &mut HashMap<usize, GlobalValue<'ctx>>,
+    ) -> Option<(PointerValue<'ctx>, lir::Temp)> {
+        match holder {
+            Holder::Temp(t) => temps.get(&t).filter(|v| v.is_pointer_value()).map(|v| (v.into_pointer_value(), t)),
+            Holder::Global { slot, temp } => {
+                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                let debug = self.debug;
+                let glob = *globals.entry(slot).or_insert_with(|| Self::add_module_global(&self.module, ptr_ty.into(), slot, false, debug));
+                Some((self.builder.load(ptr_ty, glob.as_pointer_value(), "append_holder").into_pointer_value(), temp))
+            }
+        }
+    }
+
+    /// The address of the string held by a box or map entry, found at run time by `finder`, with the
+    /// count to expect there: zero, so that nothing is appended, when no string is held.
+    pub(crate) fn found_string_slot(
+        &mut self,
+        finder: &str,
+        args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+        expected: inkwell::values::IntValue<'ctx>,
+    ) -> (PointerValue<'ctx>, inkwell::values::IntValue<'ctx>) {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let params = vec![ptr_ty.into(); args.len()];
+        let finder = self.get_or_declare_fn(finder, ptr_ty.fn_type(&params, false));
+        let slot = self.builder.call(finder, args, "append_slot").try_as_basic_value().unwrap_basic().into_pointer_value();
+        let missing = self.builder.build_is_null(slot, "append_missing").unwrap();
+        let expected = self
+            .builder
+            .build_select(missing, self.context.i32_type().const_zero(), expected, "append_expected")
+            .unwrap()
+            .into_int_value();
+        (slot, expected)
+    }
+
     /// The `lin_string_append` call for a planned build. `slot` is the address of the variable being
     /// overwritten (null when there is none) and `expected` the count at which the string is unshared.
     /// Returns the result and the address of the first part afterwards, which the releases that follow

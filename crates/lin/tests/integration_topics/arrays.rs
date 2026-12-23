@@ -6844,6 +6844,54 @@ fn test_sum_type_results_of_combinators_in_generic_wrappers() {
     assert_eq!(run_asan_case(&local, false, false), Some(out), "local");
 }
 
+#[test]
+fn test_sort_comparator_sees_the_same_pairs_and_stays_stable() {
+    let out = run(r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+import { sort, push } from "std/array"
+import { join, at } from "std/string"
+
+val calls: String[] = []
+val words = ["d1", "b1", "c1", "a1", "b2", "a2", "e1"]
+val sorted = words.sort((a, b) =>
+  push(calls, "${a}:${b}")
+  return if at(a, 0) < at(b, 0) then -1 else if at(a, 0) > at(b, 0) then 1 else 0
+)
+print(sorted.join(" "))
+print(calls.join(" "))
+print(words.join(" "))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "a1 a2 b1 b2 c1 d1 e1",
+            "d1:b1 c1:a1 b2:a2 b1:a1 b1:c1 d1:c1 a2:e1 b2:e1 a1:a2 b1:a2 b1:b2 c1:b2 c1:e1 d1:e1",
+            "d1 b1 c1 a1 b2 a2 e1",
+        ]
+    );
+}
+
+#[test]
+fn test_sorting_strings_does_not_allocate_per_comparison() {
+    let program = |n: u32| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ range, map }} from "std/iter"
+import {{ sort, length }} from "std/array"
+
+val words = range(0, {n}).map(i => "w${{(i * 7919) % {n}}}")
+val sorted = words.sort((a, b) => if a < b then -1 else if a > b then 1 else 0)
+print(length(sorted))
+"#
+        )
+    };
+    let Some((_, small)) = leak_counts_with_leak_runtime_env(&program(1024), "sort_small", &[]) else { return };
+    let (_, large) = leak_counts_with_leak_runtime_env(&program(2048), "sort_large", &[]).unwrap();
+    assert!(large - small < 4096, "sorting 1024 more strings allocated {} more times", large - small);
+}
+
 // `concat` of two lists of one element type is a list of that type, built at the width expected (#1073).
 #[test]
 fn test_concat_of_one_element_type_is_a_list_of_it() {

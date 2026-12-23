@@ -1,0 +1,15 @@
+// Micro: `sort` with a comparator over strings and records.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { length, sort } from "std/array"
+import { for, range, map } from "std/iter"
+
+val words = range(0, 1000).map(i => "key-${(i * 7919) % 1000}")
+val rows = range(0, 1000).map(i => { "v": (i * 7919) % 1000, "n": "k${i}" })
+var total = 0
+range(0, 500).for(i =>
+  val byWord = words.sort((a, b) => if a < b then -1 else if a > b then 1 else 0)
+  val byValue = rows.sort((a, b) => a["v"] - b["v"])
+  total = total + length(byWord) + length(byValue)
+)
+print(toString(total))

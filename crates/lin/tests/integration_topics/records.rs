@@ -9685,3 +9685,51 @@ range(0, {rounds}).for(i =>
         assert_eq!(few, many, "live allocations grow with the number of caught faults");
     }
 }
+
+/// A second read of `m[k]` may reuse the first only when no difference could be seen: not across a
+/// write, and not when the record read is kept.
+#[test]
+fn test_repeated_map_record_reads_see_every_write() {
+    let src = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+
+type S = { "n": Int32 }
+type W = { "n": Int32, "extra": String }
+
+val poke = (w: W): Null =>
+  w["n"] = w["n"] + 100
+
+val run = (m: { String: S }, k: String, j: String, w: W): Null =>
+  m[k]["n"] = (m[k]["n"] ?? 0) + 1
+  print("${m[k]["n"] ?? 0} ${m[k]["n"] ?? 0}")
+  val first = m[k]["n"] ?? 0
+  val other = m[j]
+  if other != null then other["n"] = 40
+  print("${first} ${m[k]["n"] ?? 0}")
+  poke(w)
+  print("${m["w"]["n"] ?? 0}")
+  w["n"] = 7
+  val before = m["w"]
+  w["n"] = 8
+  val after = m["w"]
+  if before != null then
+    if after != null then print("${before["n"]} ${after["n"]}")
+  range(0, 3).for(i =>
+    val x = m[k]["n"] ?? 0
+    m[k]["n"] = x + (m[k]["n"] ?? 0)
+  )
+  print("${m[k]["n"] ?? 0} ${m["missing"]["n"] ?? -1} ${m["missing"]["n"] ?? -2}")
+
+val m: { String: S } = {}
+val w: W = { "n": 1, "extra": "e" }
+m["a"] = { "n": 1 }
+m["w"] = w
+run(m, "a", "a", w)
+"##;
+    let want = vec!["2 2", "2 40", "1", "1 1", "320 -1 -2"];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
