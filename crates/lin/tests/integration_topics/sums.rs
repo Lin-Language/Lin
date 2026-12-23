@@ -12554,3 +12554,168 @@ f({ "t": 1, "n": 1 })
 f({ "t": 2, "s": "x" })
 f({ "t": 3, "f": 1.5 })
 "##;
+
+// #1230: a tag says which member a value is, not whether the fields a narrower type asks for hold.
+const NARROWER_IS: &str = r#"
+import { print } from "std/io"
+type P1 = { "t": "p", "k": Q | Null }
+type P2 = { "t": "q", "z": Int32 }
+type Q = P1 | P2
+type W = { "t": "p", "k": Null }
+type W2 = { "t": "p", "k": { "t": "q", "z": Int32 } | Null }
+type Same = { "t": "p", "k": Q | Null }
+type Wider = { "t": "p" }
+val deep: Q = { "t": "p", "k": { "t": "p", "k": { "t": "q", "z": 1 } } }
+val shallow: Q = { "t": "p", "k": { "t": "q", "z": 2 } }
+val leaf: Q = { "t": "p", "k": null }
+val show = (q: Q): Null =>
+  print("${q is W} ${q is W2} ${q is Same} ${q is Wider} ${q is P2}")
+  if q is W2 then
+    val k = q["k"]
+    if k != null then print("z ${k["z"]}")
+  else
+    print("not W2 ${q}")
+  match q
+    is W => print("W")
+    is W2 => print("W2")
+    else => print("else ${q}")
+  return null
+show(deep)
+show(shallow)
+show(leaf)
+"#;
+
+#[test]
+fn test_is_with_narrower_fields_tests_more_than_the_tag() {
+    let deep = r#"{"t": "p", "k": {"t": "p", "k": {"t": "q", "z": 1}}}"#;
+    let want = [
+        "false false true true false".to_string(),
+        format!("not W2 {deep}"),
+        format!("else {deep}"),
+        "false true true true false".to_string(),
+        "z 2".to_string(),
+        "W2".to_string(),
+        "true true true true false".to_string(),
+        "W".to_string(),
+    ];
+    assert_eq!(run(NARROWER_IS), want);
+    if let Some(out) = run_asan_case(NARROWER_IS, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_a_narrower_type_does_not_cover_its_member() {
+    let (ok, out) = check_source(
+        r#"
+type P1 = { "t": "p", "k": Int32 | Null }
+type P2 = { "t": "q", "z": Int32 }
+type Q = P1 | P2
+type W = { "t": "p", "k": Null }
+val f = (q: Q): Int32 =>
+  match q
+    is W => return 1
+    is P2 => return 2
+"#,
+    );
+    assert!(!ok && out.contains("non-exhaustive"), "{out}");
+}
+
+#[test]
+fn test_a_tag_is_passed_where_its_literal_type_is_wanted() {
+    let want = [r#"one a true"#, r#"some a false"#, r#"all A"#, r#"wide a"#, r#"all A"#, r#"wide a"#, r#"a ["a"]"#, r#"some b true"#, r#"all B"#, r#"all B"#, r#"wide b"#, r#"b ["b"]"#, r#"all C"#, r#"all C"#, r#"wide c"#, r#"c ["c"]"#];
+    assert_eq!(run(TAG_AS_LITERAL), want);
+    if let Some(out) = run_asan_case(TAG_AS_LITERAL, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+const TAG_AS_LITERAL: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+type MA = { "t": "a", "n": Int32 }
+type MB = { "t": "b", "s": String }
+type MC = { "t": "c", "f": Float64 }
+type T = MA | MB | MC
+val one = (t: "a"): String => "one ${t} ${t == "a"}"
+val some = (t: "a" | "b"): String => "some ${t} ${t == "b"}"
+val all = (t: "a" | "b" | "c"): String =>
+  match t
+    is "a" => return "all A"
+    is "b" => return "all B"
+    else => return "all C"
+val wide = (s: String | Int32): String => "wide ${s}"
+val f = (v: T): Null =>
+  match v
+    is MA =>
+      print(one(v["t"]))
+      print(some(v["t"]))
+      print(all(v["t"]))
+      print(wide(v["t"]))
+    is MB =>
+      print(some(v["t"]))
+      print(all(v["t"]))
+    else => print(all(v["t"]))
+  print(all(v["t"]))
+  print(wide(v["t"]))
+  val kept: "a" | "b" | "c" = v["t"]
+  print("${kept} ${toString([kept])}")
+  return null
+f({ "t": "a", "n": 1 })
+f({ "t": "b", "s": "x" })
+f({ "t": "c", "f": 1.5 })
+"##;
+
+const NARROWER_LITERALS: &str = r#"
+import { print } from "std/io"
+type Op = "+" | "-" | "*"
+type Code = 0 | 1 | 2
+type Num = { "kind": "num", "value": Int32 }
+type Bin = { "kind": "bin", "op": Op, "code": Code, "left": Ast, "right": Ast }
+type Ast = Num | Bin
+type Plus = { "kind": "bin", "op": "+" | "-", "code": Code, "left": Ast, "right": Ast }
+type Low = { "kind": "bin", "op": Op, "code": 0 | 1, "left": Ast, "right": Ast }
+val n: Ast = { "kind": "num", "value": 1 }
+val times: Ast = { "kind": "bin", "op": "*", "code": 2, "left": n, "right": n }
+val plus: Ast = { "kind": "bin", "op": "+", "code": 1, "left": n, "right": n }
+val test = (a: Ast): String => "${a is Plus} ${a is Low} ${a is Bin}"
+val arm = (a: Ast): String =>
+  match a
+    is Plus => return "plus"
+    is Low => return "low"
+    is Bin => return "bin"
+    else => return "num"
+print(test(times))
+print(test(plus))
+print(test(n))
+print("${arm(times)} ${arm(plus)} ${arm(n)}")
+"#;
+
+#[test]
+fn test_is_with_narrower_literal_unions_tests_the_values() {
+    let want = ["false false true", "true true true", "false false false", "bin plus num"];
+    assert_eq!(run(NARROWER_LITERALS), want);
+    if let Some(out) = run_asan_case(NARROWER_LITERALS, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_is_member_of_a_sum_with_literal_union_fields_reads_the_tag_only() {
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+type Op = "+" | "-"
+type Code = 0 | 1
+type Num = { "kind": "num", "value": Int32 }
+type Bin = { "kind": "bin", "op": Op, "code": Code, "left": Ast, "right": Ast }
+type Ast = Num | Bin
+val eval = (a: Ast): Int32 =>
+  match a
+    is Num => return a["value"]
+    is Bin => return eval(a["left"]) + eval(a["right"])
+val n: Ast = { "kind": "num", "value": 1 }
+print("${eval({ "kind": "bin", "op": "+", "code": 0, "left": n, "right": n })} ${n is Bin}")
+"#,
+    );
+    assert!(!ir.contains("call i8 @lin_matches_schema"), "a member test walked the schema");
+}

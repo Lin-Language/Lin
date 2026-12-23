@@ -195,6 +195,20 @@ fn pattern(p: &mut TypedPattern) {
     }
 }
 
+/// A test that accepts everything its member can hold is decided by the tag, which needs the
+/// pattern spelled the way the erased scrutinee is.
+fn pattern_over(scrutinee: &Type, p: &mut TypedPattern) {
+    if let TypedPattern::TypeCheckDeep(target, named_defs, _) = p {
+        if lin_check::exhaustiveness::member_takes_every_value(scrutinee, target, named_defs) {
+            *target = erase_type(target);
+            for (_, body) in named_defs.iter_mut() {
+                *body = erase_type(body);
+            }
+        }
+    }
+    pattern(p);
+}
+
 fn stmt_types(s: &mut TypedStmt) {
     match s {
         TypedStmt::Val { ty, .. } | TypedStmt::Var { ty, .. } => set(ty),
@@ -273,11 +287,13 @@ fn expr(e: &mut TypedExpr) {
             set(to);
         }
         TypedExpr::FromJson { result_type, .. } => set(result_type),
-        TypedExpr::Match { result_type, arms, .. } => {
+        TypedExpr::Match { scrutinee, result_type, arms, .. } => {
             set(result_type);
+            let scrutinee = scrutinee.ty();
             for arm in arms.iter_mut() {
                 match &mut arm.pattern {
-                    TypedMatchPattern::Is(p) | TypedMatchPattern::Has(p) => pattern(p),
+                    TypedMatchPattern::Is(p) => pattern_over(&scrutinee, p),
+                    TypedMatchPattern::Has(p) => pattern(p),
                     TypedMatchPattern::Else => {}
                 }
             }
@@ -293,7 +309,7 @@ fn expr(e: &mut TypedExpr) {
         }
         TypedExpr::MakeObject { ty, .. } | TypedExpr::MakeArray { ty, .. } => set(ty),
         TypedExpr::IndexSet { obj_ty, .. } => set(obj_ty),
-        TypedExpr::Is { pattern: p, .. } => pattern(p),
+        TypedExpr::Is { expr, pattern: p, .. } => pattern_over(&expr.ty(), p),
         TypedExpr::Return { .. } => {}
     }
     if let TypedExpr::Block { stmts, .. } = e {
