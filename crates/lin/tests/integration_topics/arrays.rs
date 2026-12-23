@@ -10562,3 +10562,98 @@ fn test_reading_a_union_field_of_a_record_in_a_list_copies_no_record() {
     let sum = ir_function(&ir, "sum");
     assert!(!sum.contains("@lin_sealed_alloc(") && !sum.contains("@lin_obj_alloc("), "an element is copied:\n{sum}");
 }
+
+/// Stores into `Boolean[]`, which are inline for a plain list: also through a module value, a list
+/// given an element shape by a wider view, on another thread and into a frozen list.
+const BOOL_STORES: &str = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { arrayAllocateFilled, push } from "std/array"
+import { toString } from "std/string"
+import { frozen, async, await } from "std/async"
+
+val globalFlags: Boolean[] = arrayAllocateFilled(3, false)
+
+val mark = (xs: Boolean[], i: Int32): Null =>
+  xs[i] = true
+
+val grid = arrayAllocateFilled(5, false)
+range(0, 5).for(i => if i % 2 == 0 then grid[i] = true)
+print(toString(grid))
+grid[0] = false
+grid.push(true)
+grid[5] = false
+print(toString(grid))
+mark(globalFlags, 1)
+print(toString(globalFlags))
+val seen: AnyVal = grid
+mark(grid, 1)
+print(toString(seen))
+val holes: (Boolean | Null)[] = [null, true]
+val asFlags = arrayAllocateFilled(2, false)
+holes[0] = true
+print(toString(holes))
+val t = async(() =>
+  val own = arrayAllocateFilled(3, false)
+  mark(own, 2)
+  return own
+)
+print(toString(t.await()))
+val threads = (n: Int32): Null =>
+  val local = arrayAllocateFilled(n, false)
+  val t2 = async(() =>
+    mark(local, 1)
+    return local
+  )
+  print(toString(t2.await()))
+  print(toString(local))
+threads(2)
+val still = frozen(arrayAllocateFilled(2, false))
+mark(still, 0)
+print(toString(still))"#;
+
+#[test]
+fn test_boolean_array_stores_under_asan() {
+    let want = vec![
+        "[true, false, true, false, true]".to_string(),
+        "[false, false, true, false, true, false]".to_string(),
+        "[false, true, false]".to_string(),
+        "[false, true, true, false, true, false]".to_string(),
+        "[true, true]".to_string(),
+        "[false, false, true]".to_string(),
+        "[false, true]".to_string(),
+        "[false, false]".to_string(),
+        "[true, false]".to_string(),
+    ];
+    assert_eq!(run(BOOL_STORES), want);
+    if let Some(out) = run_asan_case(BOOL_STORES, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_boolean_array_store_is_inline() {
+    let ir = build_ir(BOOL_STORES);
+    assert!(ir.contains("bset_store"), "no inline store");
+}
+
+#[test]
+fn test_boolean_array_store_out_of_range_faults() {
+    for (index, message) in [("-1", "array index -1 out of bounds (len 2)"), ("2", "array index 2 out of bounds (len 2)")] {
+        let err = run_expecting_fault(&format!(
+            "val put = (xs: Boolean[], i: Int32): Null =>\n  xs[i] = true\nput([false, false], {index})\n"
+        ));
+        assert!(err.contains(message), "{err}");
+    }
+}
+
+#[test]
+fn test_boolean_array_store_into_a_read_only_copy_faults_under_asan() {
+    let source = r#"val any = (v: AnyVal): AnyVal => v
+val xs: (Boolean | String)[] = [true]
+val a = any(xs)
+if a is (Boolean)[] then
+  val t: Boolean[] = a
+  t[0] = false
+"#;
+    assert!(run_expecting_fault(source).contains("fromJson"));
+}
