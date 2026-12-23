@@ -13,6 +13,7 @@
 # LOAD+PREP together are the one-time setup; GROUP+RANGE are the actual query work.
 # The table reports them in distinct columns so setup cost is never conflated with
 # per-query cost. Each bench is run $RUNS times (default 1); the MIN per phase is kept.
+# Rust, like Lin, is built for the host CPU (target-cpu=native); the caller's RUSTFLAGS come after it.
 #
 # Usage:
 #   benchmarks/compare/raptor/bench.sh                 # all languages present
@@ -68,7 +69,7 @@ run_lang() {
     case "$lang" in
       node)   out=$(cd "$HERE/node" && node bench.js "$DATA" 2>/dev/null) ;;
       go)     out=$(cd "$HERE/go" && go run ./cmd/bench "$DATA" 2>/dev/null) ;;
-      rust)   out=$(cd "$HERE/rust" && cargo run --release --quiet --bin bench -- "$DATA" 2>/dev/null) ;;
+      rust)   out=$(cd "$HERE/rust" && RUSTFLAGS="-C target-cpu=native ${RUSTFLAGS:-}" cargo run --release --quiet --bin bench -- "$DATA" 2>/dev/null) ;;
       lin)    out=$("$REPO/target/release/lin" run "$HERE/lin-manually-typed/src/bench.lin" 2>/dev/null) ;;
     esac
     parse_out "$out"
