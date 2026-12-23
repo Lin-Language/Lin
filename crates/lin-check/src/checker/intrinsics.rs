@@ -327,9 +327,10 @@ impl Checker {
         // items (UInt8[] chunks, String lines, …) are all AnyVal-compatible. Each adapter returns a
         // fresh `Stream` (= Stream<AnyVal>); the opaque Stream type confines ops to this API.
         let any_stream = || Type::Stream(Box::new(Type::TypeVar(u32::MAX)));
+        // The runtime passes every callback its item and the item's index.
         self.define_intrinsic("lin_stream_map", Type::func(vec![
                 any_stream(),
-                Type::func(vec![Type::TypeVar(u32::MAX)], Type::TypeVar(u32::MAX)),
+                Type::func(vec![Type::TypeVar(u32::MAX), Type::Int32], Type::TypeVar(u32::MAX)),
             ], any_stream()));
         self.define_intrinsic("lin_stream_filter", Type::func(vec![
                 any_stream(),

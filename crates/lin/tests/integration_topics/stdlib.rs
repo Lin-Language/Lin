@@ -3298,3 +3298,46 @@ print("${length(groups["a"] ?? [])} ${length(groups["b"] ?? [])} ${length(groups
         .collect();
     assert!(kept.is_empty(), "per-row work is back:\n{}", kept.join("\n"));
 }
+
+fn stream_lines_program(file: &str, body: &str) -> String {
+    let data = workspace_root().join("target").join(file);
+    format!(
+        r#"import {{ print }} from "std/io"
+import {{ writeFile }} from "std/fs"
+import {{ readStream, lines }} from "std/stream"
+import {{ while, findMap, map }} from "std/iter"
+writeFile("{data}", "a\nbb\nccc\n")
+val st = () => lines(readStream("{data}"))
+{body}"#,
+        data = data.display()
+    )
+}
+
+#[test]
+fn test_while_over_a_stream_stops_at_the_first_false() {
+    let out = run_rc_strict(&stream_lines_program("stream_while.txt", r#"print(st().while(x =>
+  print(x)
+  return x != "bb"
+))
+st().while((x, i) =>
+  print("${i}:${x}")
+  return i < 1
+)
+"#));
+    assert_eq!(out, ["a", "bb", "null", "0:a", "1:bb"]);
+}
+
+#[test]
+fn test_find_map_over_a_stream_returns_the_first_result() {
+    let out = run_rc_strict(&stream_lines_program("stream_find_map.txt", r#"print(st().findMap(x => if x == "bb" then 2 else null))
+print(findMap(st(), (x, i) => if i == 2 then "${x}@${i}" else null))
+print(st().findMap(x => if x == "z" then x else null))
+print(st().map(x => { "s": x }).findMap(r => if r["s"] == "ccc" then r else null))
+print(lines(readStream("no-such-file")).findMap(x => x))
+print(["a", "bb"].findMap(x => if x == "bb" then 2 else null))
+"#));
+    assert_eq!(out, [
+        "2", "ccc@2", "null", r#"{"s": "ccc"}"#,
+        r#"{"type": "error", "message": "No such file or directory (os error 2)"}"#, "2",
+    ]);
+}

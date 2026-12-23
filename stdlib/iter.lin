@@ -249,6 +249,13 @@ export val findMap = <T, U>(arr: T[] | Iterator | Stream, f: (T, Int32) => U | N
   )
   return result
 
+// Over a stream the same search pulls only as far as the first non-null result.
+// @param arr  a Stream of `T`.
+// @param f    `(item, index?) => U | Null`; `null` continues the scan.
+// @returns the first non-null mapped result, `null` if none match, or an `Error` if a read faulted.
+export val findMap = <T, U>(arr: Stream<T>, f: (T, Int32) => U | Null): U | Null | Error =>
+  lin_stream_find(lin_stream_map(arr, f), x => x != null)
+
 // Map each item to an inner array and concatenate all the results into one array.
 // @param arr  an Array, Iterator, or Stream of `T`.
 // @param f    `(item, index?) => U[]`; the trailing 0-based `Int32` index is optional.
@@ -334,6 +341,12 @@ export val dropWhile = <T>(arr: T[] | Iterator | Stream, f: (T, Int32) => Boolea
 // @example flatten([[1, 2], [3, 4]])   // [1, 2, 3, 4]
 export val flatten = <T>(arr: T[][]): T[] =>
   arr.flatMap(x => x)
+
+// Over a stream the arrays it yields are flattened lazily.
+// @param arr  a Stream of arrays.
+// @returns a lazy `Stream` of their elements, in order.
+export val flatten = <T>(arr: Stream<T[]>): Stream<T> =>
+  lin_stream_flatten(arr)
 
 // Overlapping fixed-width windows advancing by one (window k is `src[k .. k+size]`).
 // @param src   an Array, Iterator, or Stream of `T`.
