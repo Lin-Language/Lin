@@ -243,6 +243,8 @@ struct Pass<'a> {
     copy_visiting: RefCell<HashSet<(usize, usize)>>,
     current_call: RefCell<Option<&'a TypedExpr>>,
     fn_cache: RefCell<HashMap<usize, Rc<TypedExpr>>>,
+    /// The dynamic arguments that must be checked against the element type they are stored as.
+    checks: RefCell<Vec<RuntimeCheck>>,
 }
 
 impl<'a> Pass<'a> {
@@ -948,14 +950,15 @@ impl<'a> Pass<'a> {
         while let TypedExpr::Coerce { expr, .. } = inner {
             inner = expr;
         }
-        // A null stored in a list nobody else holds still faults or is dropped.
-        if lost_null.is_none() && is_fresh(inner) {
+        let dynamic = wide.filter(|w| w.dynamic);
+        // A bad value stored in a list nobody else holds still faults or is dropped.
+        if lost_null.is_none() && dynamic.is_none() && is_fresh(inner) {
             return;
         }
         let arg_ty = inner.ty();
         let cell = || (wide.is_some() && matches!(param, Type::Shared(_))).then(|| (param.clone(), arg_ty.clone()));
         let Some((declared, real)) = container_pair(param, &arg_ty).or_else(cell) else { return };
-        if view_is_exact(&declared, &real) {
+        if dynamic.is_none() && view_is_exact(&declared, &real) {
             return;
         }
         let raw = match inner {
@@ -984,7 +987,11 @@ impl<'a> Pass<'a> {
             Res::Def { func: def, module, .. } => {
                 self.depth.set(0);
                 match wide {
-                    Some(w) => self.judge_widened(&module, def, idx, &w.value, &real, &mut HashSet::new()),
+                    Some(w) => {
+                        // An `AnyVal` element views every list exactly; judge it as a value of another type.
+                        let other = w.dynamic.then(|| Type::Union(vec![w.element.clone(), Type::Array(Box::new(w.element.clone()))]));
+                        self.judge_widened(&module, def, idx, other.as_ref().unwrap_or(&w.value), &real, &mut HashSet::new())
+                    }
                     None => self.judge_def(&module, def, idx, &real),
                 }
             }
@@ -1000,6 +1007,19 @@ impl<'a> Pass<'a> {
         let held = format!("{} is a {}", who, shown(&real));
         // Widening a list the callee only reads, or copies, is what it is for.
         if wide.is_some() && !matches!(verdict, Some(Verdict::Reject(_))) {
+            return;
+        }
+        if let (Some(w), Some(Verdict::Reject(_))) = (dynamic, &verdict) {
+            // What `a[0] = v` accepts is checked when it runs; what it refuses is refused.
+            if lin_check::compat::is_compatible(&w.value, &w.element) {
+                self.checks.borrow_mut().push(RuntimeCheck { span: w.span, to: w.element.clone() });
+            } else {
+                let into = who_or(&who, "the list");
+                out.push(Diagnostic::error(
+                    w.span,
+                    format!("this value is an AnyVal, but {} stores it in {}, a {}; narrow it first", callee, into, shown(&real)),
+                ));
+            }
             return;
         }
         if let (Some(w), Some(Verdict::Reject(_))) = (lost_null, &verdict) {
@@ -1122,6 +1142,10 @@ struct Widened {
     /// The type the callee sees the container as.
     container: Type,
     value: Type,
+    /// The element type the container was made with.
+    element: Type,
+    /// The value is an `AnyVal`, checked where it is passed.
+    dynamic: bool,
     /// Where the sibling argument is written.
     span: lin_common::Span,
     /// The value may be null and the container cannot hold one.
@@ -1166,19 +1190,22 @@ fn widened_by_sibling(params: &[Type], args: &[TypedExpr], idx: usize) -> Option
         }
         let a = strip_coerce(a);
         let ty = a.ty();
-        let value = match p {
-            Type::TypeVar(v) if *v == id => ty,
+        let (value, bare) = match p {
+            Type::TypeVar(v) if *v == id => (ty, true),
             _ => match element_of(p, &ty) {
-                Some((v, elem)) if v == id => elem.clone(),
+                Some((v, elem)) if v == id => (elem.clone(), false),
                 _ => return None,
             },
         };
-        // A dynamic value is checked where it is stored.
+        let holds_any = held.is_any_val() || matches!(held, Type::Union(ms) if ms.iter().any(|m| m.is_any_val()));
+        // Only a value passed by itself can be checked here.
+        let dynamic = bare && value.is_any_val() && !holds_any;
         let lost_null = !value.is_any_val() && !matches!(value, Type::TypeVar(_)) && holds_null(&value) && !holds_null(held);
         let core = value.without_null().unwrap_or_else(|| value.clone());
         // A list is laid out differently from a tuple, so it can be neither stored nor read as one.
         let list_for_tuple = matches!((&core, held), (Type::Array(_), Type::FixedArray(_)));
         let unfit = lost_null
+            || dynamic
             || list_for_tuple
             || (!core.contains_type_var() && !held.contains_type_var() && !lin_check::compat::is_compatible(&core, held));
         if !unfit {
@@ -1190,7 +1217,7 @@ fn widened_by_sibling(params: &[Type], args: &[TypedExpr], idx: usize) -> Option
             Type::Shared(_) => Type::Shared(wide),
             _ => Type::Array(wide),
         };
-        Some(Widened { container, value, span: a.span(), lost_null })
+        Some(Widened { container, value, element: held.clone(), dynamic, span: a.span(), lost_null })
     })
 }
 
@@ -1296,11 +1323,46 @@ fn is_fresh(e: &TypedExpr) -> bool {
 /// Diagnostics for every call in `module` that passes a non-fresh array or map as a looser view of
 /// itself to a function that might write through it. `imports` holds the modules `module` imports,
 /// by import path.
-pub fn check_module(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> Vec<Diagnostic> {
+pub fn check_module(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> (Vec<Diagnostic>, Vec<RuntimeCheck>) {
     set_decls(std::iter::once(module).chain(imports.values()));
-    let pass = Pass { main: module, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()) };
+    let pass = Pass { main: module, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()) };
     let mut out = Vec::new();
     pass.check_module(MAIN, &mut out);
     pass.check_narrowed_copies(MAIN, &mut out);
-    out
+    (out, pass.checks.into_inner())
+}
+
+/// A dynamic argument that a call stores into a container of `to`.
+pub struct RuntimeCheck {
+    span: lin_common::Span,
+    to: Type,
+}
+
+/// Check each such argument where the call makes it, as `a[0] = v` checks `v`. The argument keeps its type.
+pub fn insert_checks(module: &mut TypedModule, checks: &[RuntimeCheck]) {
+    fn visit(e: &mut TypedExpr, checks: &[RuntimeCheck]) {
+        lin_check::typed_ir::for_each_child_mut(e, &mut |c| visit(c, checks));
+        let TypedExpr::Call { args, .. } = e else { return };
+        for a in args.iter_mut() {
+            let span = strip_coerce(a).span();
+            let Some(check) = checks.iter().find(|c| c.span == span) else { continue };
+            let from = a.ty();
+            let value = std::mem::replace(a, TypedExpr::NullLit(span));
+            let checked = TypedExpr::Coerce { expr: Box::new(value), from: from.clone(), to: check.to.clone(), span };
+            *a = TypedExpr::Coerce { expr: Box::new(checked), from: check.to.clone(), to: from, span };
+        }
+    }
+    if checks.is_empty() {
+        return;
+    }
+    for s in &mut module.statements {
+        match s {
+            TypedStmt::Val { value, .. }
+            | TypedStmt::Var { value, .. }
+            | TypedStmt::Destructure { value, .. }
+            | TypedStmt::ArrayDestructure { value, .. } => visit(value, checks),
+            TypedStmt::Expr(e) => visit(e, checks),
+            _ => {}
+        }
+    }
 }

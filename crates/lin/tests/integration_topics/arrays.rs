@@ -8157,3 +8157,74 @@ message(async((): Null =>
 "##;
     assert_eq!(run(src), vec!["Runtime error: cannot store a String into a flat Int32 array"; 2]);
 }
+
+// #1122: an `AnyVal` stored in a typed list by a call is checked as `a[0] = y` checks it.
+#[test]
+fn test_a_dynamic_value_stored_by_a_call_is_checked_like_an_index_store() {
+    for (ty, init, value, used_as) in [
+        ("String", "[\"x\"]", "null", "String is Null"),
+        ("String", "[\"x\"]", "5", "String is Int32"),
+        ("Boolean", "[true]", "null", "Boolean is Null"),
+        ("Int32", "[1]", "\"q\"", "Int32 is String"),
+        ("UInt8", "[1]", "300", "UInt8 is the integer 300"),
+        ("Int32[]", "[[1]]", "[\"q\"]", "Int32[] is an array"),
+        ("String[]", "[[\"a\"]]", "null", "String[] is Null"),
+        ("Int32 | String", "[1]", "true", "Int32 | String is Boolean"),
+    ] {
+        for store in ["a[0] = y", "push(a, y)", "set(a, 0, y)", "a.push(y)", "add(a, y)"] {
+            let src = view_source(&format!(
+                "val add = <T>(xs: T[], x: T): Null => push(xs, x)\nval y: AnyVal = {value}\nval a: ({ty})[] = {init}\n{store}\nprint(a)\n"
+            ));
+            let err = run_expect_err(&src);
+            assert!(err.contains(&format!("an AnyVal value used as {used_as}")), "{ty} {value} {store}: {err}");
+        }
+    }
+    for body in [
+        "val m: { String: String } = {}\nval p = <T>(d: { String: T }, v: T): Null => d[\"k\"] = v\np(m, y)\n",
+        "val a: String[] = []\nval add = <T>(xs: T[], x: T): Null => push(xs, x)\nval over = <T>(xs: T[], x: T): Null => add(xs, x)\nover(a, y)\n",
+        "val a: String[][] = [[]]\npush(a[0], y)\n",
+        "val a: String[] = []\nval ys: AnyVal[] = [\"a\", 5]\nys.for(v => a.push(v))\n",
+        "val a: String[] = []\nval g = <T>(xs: T[], v: AnyVal): Null => push(xs, v)\ng(a, y)\n",
+    ] {
+        let err = run_expect_err(&view_source(&format!("val y: AnyVal = 5\n{body}")));
+        assert!(err.contains("an AnyVal value used as String is Int32"), "{body}: {err}");
+    }
+    let shared = "import { print } from \"std/io\"\nimport { shared, get, set } from \"std/async\"\nval y: AnyVal = 5\nval s = shared(\"x\")\nset(s, y)\nprint(get(s))\n";
+    assert!(run_expect_err(shared).contains("an AnyVal value used as String is Int32"));
+    for (ty, value) in [("R", "{ \"n\": 1 }"), ("{ String: Int32 }", "{}")] {
+        assert_view_refused(&format!("type R = {{ \"n\": Int32 }}\nval y: AnyVal = {value}\nval a: ({ty})[] = []\npush(a, y)\n"), &["AnyVal"]);
+    }
+}
+
+#[test]
+fn test_a_dynamic_value_that_fits_is_stored_and_a_fault_releases_it() {
+    let src = view_source(
+        r#"import { async, await } from "std/async"
+val good: AnyVal = "g" + "o"
+val bad: AnyVal = [1, 2]
+val names: String[] = []
+push(names, good)
+set(names, 0, good)
+names.push(good)
+val ints: Int32[] = []
+val seven: AnyVal = 7
+push(ints, seven)
+val wide: AnyVal[] = []
+push(wide, bad)
+val failed = await(async(() =>
+  val own: String[] = ["o" + "w"]
+  push(own, bad)
+))
+print(names)
+print(ints)
+print(wide)
+print(failed)
+"#,
+    );
+    let out = run(&src);
+    assert_eq!(&out[..3], &["[\"go\", \"go\"]", "[7]", "[[1, 2]]"]);
+    assert!(out[3].contains("an AnyVal value used as String is an array"), "{out:?}");
+    if let Some(san) = run_asan_case_full(&src, None, true, true, true) {
+        assert_eq!(san, out);
+    }
+}

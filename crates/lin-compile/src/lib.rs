@@ -221,18 +221,25 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
     // A non-fresh array or map passed as a looser view of itself must not be written through. Judged
     // after checking and before the integer-literal erasure, which would hide that `(1 | 2)[]` and
     // `(1 | 2 | 3)[]` differ. The standard library is trusted.
-    let mut view_findings = lin_ir::container_safety::check_module(&typed_module, &imported_modules);
+    let (mut view_findings, checks) = lin_ir::container_safety::check_module(&typed_module, &imported_modules);
+    let mut import_checks = Vec::new();
     for (key, (abs, _)) in &import_sources {
         if let Some(m) = imported_modules.get(key) {
-            view_findings.extend(
-                lin_ir::container_safety::check_module(m, &imported_modules).into_iter().map(|d| d.with_file(abs.clone())),
-            );
+            let (found, checks) = lin_ir::container_safety::check_module(m, &imported_modules);
+            view_findings.extend(found.into_iter().map(|d| d.with_file(abs.clone())));
+            import_checks.push((key.clone(), checks));
         }
     }
     let (view_warnings, view_errors): (Vec<_>, Vec<_>) =
         view_findings.into_iter().partition(|d| d.severity == lin_common::Severity::Warning);
     if !view_errors.is_empty() {
         return Err(CompileError::TypeCheck(view_errors));
+    }
+    lin_ir::container_safety::insert_checks(&mut typed_module, &checks);
+    for (key, checks) in import_checks {
+        if let Some(m) = imported_modules.get_mut(&key) {
+            lin_ir::container_safety::insert_checks(m, &checks);
+        }
     }
     let mut check_warnings = check_warnings;
     check_warnings.extend(view_warnings);
