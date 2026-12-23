@@ -1648,12 +1648,20 @@ pub(crate) fn linear_alloc_counters(
     let mut filtered = false;
     let mut needed = Vec::with_capacity(stages.len() + 1);
     for stage in stages {
-        let (FuseStage::Map { params, .. } | FuseStage::Filter { params, .. } | FuseStage::FlatMap { params, .. }) = stage;
-        needed.push(filtered && params.len() >= 2);
+        let (FuseStage::Map { params, body, .. }
+        | FuseStage::Filter { params, body }
+        | FuseStage::FlatMap { params, body, .. }) = stage;
+        needed.push(filtered && takes_index(params, 1, body));
         filtered |= matches!(stage, FuseStage::Filter { .. });
     }
     needed.push(filtered && terminal_takes_index);
     needed.into_iter().map(|n| n.then(|| alloc_index_counter(builder))).collect()
+}
+
+/// Whether the callback reads the index parameter at `pos`. Its parameter count does not say:
+/// the checker pads a literal lambda to the arity of the signature it is checked against.
+fn takes_index(params: &[TypedParam], pos: usize, body: &TypedExpr) -> bool {
+    params.get(pos).is_some_and(|p| expr_uses_slot(p.slot, body))
 }
 
 fn alloc_index_counter(builder: &mut FuncBuilder) -> Temp {
@@ -1672,7 +1680,7 @@ pub(crate) fn emit_fused_loop<T>(
     iterable_ty: &Type,
     read_elem_ty: &Type,
     stages: &[FuseStage],
-    terminal_param_count: usize,
+    terminal_takes_index: bool,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
     mut terminal: T,
@@ -1680,7 +1688,7 @@ pub(crate) fn emit_fused_loop<T>(
     T: FnMut(Temp, Type, Temp, Temp, &Type, &mut FuncBuilder, &mut LowerCtx),
 {
     let read_elem_ty = read_elem_ty.clone();
-    let counters = linear_alloc_counters(stages, terminal_param_count >= 2, builder);
+    let counters = linear_alloc_counters(stages, terminal_takes_index, builder);
     emit_index_loop(source, iterable_ty, &read_elem_ty, builder, ctx, |i, elem, b, c| {
         let cont = b.alloc_block("fuse_cont");
         let idx = narrow_loop_index(i, b);
@@ -2034,7 +2042,7 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
                     });
                 return builder.const_temp(Const::Null);
             }
-            emit_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, lam_params.len(), builder, ctx,
+            emit_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, takes_index(&lam_params, 1, &lam_body), builder, ctx,
                 |val, val_ty, idx, _, _, b, c| {
                     let _ =
                         inline_lambda_body(&lam_params, &lam_body, &[(val, val_ty.clone()), (idx, Type::Int32)], b, c);
@@ -3595,7 +3603,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
                     });
                 return out;
             }
-            emit_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, lam_params.len(), builder, ctx,
+            emit_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, takes_index(&lam_params, 1, &lam_body), builder, ctx,
                 |val, val_ty, idx, _, _, b, c| {
                     let (mapped, mapped_ty) =
                         inline_lambda_body(&lam_params, &lam_body, &[(val, val_ty.clone()), (idx, Type::Int32)], b, c);
@@ -3749,7 +3757,7 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
                         });
                     return out;
                 }
-                emit_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, lam_params.len(), builder, ctx,
+                emit_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, takes_index(&lam_params, 1, &lam_body), builder, ctx,
                     |val, val_ty, idx, _src_elem, _src_elem_ty, b, c| {
                         // The survivor `val` is a flat scalar (gated). Run the terminal predicate; on
                         // keep, push the scalar by value (no RC, no retain); on drop, discard. The
@@ -3953,7 +3961,7 @@ pub(crate) fn lower_fused_reduce(
         (None, None) => unreachable!("a non-counter source is lowered above"),
     };
     let zero = builder.const_temp(Const::Int(0, Type::Int64));
-    let counters = linear_alloc_counters(stages, reducer_params.len() >= 3, builder);
+    let counters = linear_alloc_counters(stages, takes_index(reducer_params, 2, reducer_body), builder);
 
     let preheader = builder.current_block;
     let header = builder.alloc_block("freduce_header");
@@ -4939,7 +4947,10 @@ fn expr_uses_slot(slot: usize, expr: &TypedExpr) -> bool {
         TypedExpr::Is { expr: e, .. } | TypedExpr::Has { expr: e, .. } | TypedExpr::FromJson { value: e, .. }
         | TypedExpr::Return { value: e, .. } =>
             expr_uses_slot(slot, e),
-        TypedExpr::Function { body, .. } => expr_uses_slot(slot, body),
+        TypedExpr::Function { params, body, .. } => {
+            expr_uses_slot(slot, body)
+                || params.iter().any(|p| p.default.as_ref().is_some_and(|d| expr_uses_slot(slot, d)))
+        }
         TypedExpr::IntLit(..) | TypedExpr::FloatLit(..) | TypedExpr::StringLit(..)
         | TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) => false,
     }
