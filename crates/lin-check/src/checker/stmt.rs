@@ -236,6 +236,7 @@ impl Checker {
 
                 // Object/array destructuring: bind each field/element to its own slot
                 // by emitting a Destructure statement that codegen handles properly.
+                self.require_destructurable(pattern, &ty, *span)?;
                 match pattern {
                     lin_parse::ast::Pattern::Object(fields, obj_rest, _) => {
                         self.reject_object_pattern_on_int_map(&ty, !fields.is_empty(), *span)?;

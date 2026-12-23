@@ -2283,6 +2283,10 @@ val result = toUpper(trim("  hello  "))
 
 Destructuring is supported in `val` bindings, function parameters, pattern matching, and imports.
 
+In a `val` or a parameter, a pattern that no value of the type could satisfy is a compile-time error:
+an object pattern needs a record or a map, an array pattern an array or a tuple with at least as many
+elements. A union passes where any of its members does, and `AnyVal` is checked when the program runs.
+
 ### 17.1 Object Destructuring
 
 ```txt

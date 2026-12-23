@@ -1,6 +1,7 @@
 //! Binary production pipeline for Lin.
 //! Orchestrates: source -> lex -> parse -> type check -> LLVM codegen -> link -> binary.
 
+use lin_check::stdlib::source as stdlib_source;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1178,55 +1179,7 @@ fn check_module_with_seeded_imports(
     Ok((typed, warnings))
 }
 
-/// Embedded stdlib source files (mirrors interpreter's include_str! approach), as an enumerable
-/// `(module-name, source)` table. The `include_str!` paths must stay literal, so this is the single
-/// source of truth both for `stdlib_source` lookups and for did-you-mean candidate enumeration.
-const STDLIB_MODULES: &[(&str, &str)] = &[
-    ("std/io",       include_str!("../../../stdlib/io.lin")),
-    ("std/json",     include_str!("../../../stdlib/json.lin")),
-    ("std/string",   include_str!("../../../stdlib/string.lin")),
-    ("std/number",   include_str!("../../../stdlib/number.lin")),
-    ("std/array",    include_str!("../../../stdlib/array.lin")),
-    ("std/iter",     include_str!("../../../stdlib/iter.lin")),
-    ("std/fs",       include_str!("../../../stdlib/fs.lin")),
-    ("std/ffi",      include_str!("../../../stdlib/ffi.lin")),
-    ("std/http",     include_str!("../../../stdlib/http.lin")),
-    ("std/object",   include_str!("../../../stdlib/object.lin")),
-    ("std/template", include_str!("../../../stdlib/template.lin")),
-    ("std/async",    include_str!("../../../stdlib/async.lin")),
-    ("std/env",      include_str!("../../../stdlib/env.lin")),
-    ("std/test",     include_str!("../../../stdlib/test.lin")),
-    ("std/time",     include_str!("../../../stdlib/time.lin")),
-    ("std/datetime", include_str!("../../../stdlib/datetime.lin")),
-    ("std/path",     include_str!("../../../stdlib/path.lin")),
-    ("std/math",     include_str!("../../../stdlib/math.lin")),
-    ("std/bytes",    include_str!("../../../stdlib/bytes.lin")),
-    ("std/regex",    include_str!("../../../stdlib/regex.lin")),
-    ("std/crypto",   include_str!("../../../stdlib/crypto.lin")),
-    ("std/csv",      include_str!("../../../stdlib/csv.lin")),
-    ("std/encoding", include_str!("../../../stdlib/encoding.lin")),
-    ("std/random",   include_str!("../../../stdlib/random.lin")),
-    ("std/bignum",   include_str!("../../../stdlib/bignum.lin")),
-    ("std/decimal",  include_str!("../../../stdlib/decimal.lin")),
-    ("std/net",      include_str!("../../../stdlib/net.lin")),
-    ("std/process",  include_str!("../../../stdlib/process.lin")),
-    ("std/tty",      include_str!("../../../stdlib/tty.lin")),
-    ("std/signal",   include_str!("../../../stdlib/signal.lin")),
-    ("std/yaml",     include_str!("../../../stdlib/yaml.lin")),
-    ("std/jq",       include_str!("../../../stdlib/jq.lin")),
-    ("std/stream",   include_str!("../../../stdlib/stream.lin")),
-    ("std/compress", include_str!("../../../stdlib/compress.lin")),
-    ("std/archive",  include_str!("../../../stdlib/archive.lin")),
-    ("std/event",    include_str!("../../../stdlib/event.lin")),
-];
 
-/// Embedded stdlib source for `path`, if `path` names a built-in module.
-fn stdlib_source(path: &str) -> Option<&'static str> {
-    STDLIB_MODULES
-        .iter()
-        .find(|(name, _)| *name == path)
-        .map(|(_, src)| *src)
-}
 
 /// Build an `export-name -> [module paths]` index across the embedded stdlib, so the checker can
 /// suggest the RIGHT module when an `import { x } from "m"` names an `x` that some OTHER stdlib
@@ -1249,7 +1202,7 @@ fn build_stdlib_export_index() -> HashMap<String, Vec<String>> {
     }
 
     let mut index: HashMap<String, Vec<String>> = HashMap::new();
-    for (module_name, source) in STDLIB_MODULES.iter() {
+    for (module_name, source) in lin_check::stdlib::MODULES.iter() {
         let module_name: &str = module_name;
         for line in source.lines() {
             let line = line.trim_start();
@@ -1275,7 +1228,7 @@ fn build_stdlib_export_index() -> HashMap<String, Vec<String>> {
 fn closest_stdlib_module(import_path: &str, max_dist: usize) -> Option<String> {
     lin_common::closest_match(
         import_path,
-        STDLIB_MODULES.iter().map(|(name, _)| *name),
+        lin_check::stdlib::MODULES.iter().map(|(name, _)| *name),
         max_dist,
     )
     .map(|s| s.to_string())
@@ -3071,7 +3024,7 @@ fn immutability_facts(
             } else if let Some((_, text)) = import_sources.get(path) {
                 Some(text.as_str())
             } else {
-                STDLIB_MODULES.iter().find(|(n, _)| *n == path).map(|(_, t)| *t)
+                lin_check::stdlib::MODULES.iter().find(|(n, _)| *n == path).map(|(_, t)| *t)
             };
             match (span, text) {
                 (Some(sp), Some(text)) => text.as_bytes()[..(sp.start as usize).min(text.len())].iter().filter(|b| **b == b'\n').count() as u32 + 1,

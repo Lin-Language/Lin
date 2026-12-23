@@ -122,7 +122,10 @@ impl Checker {
             let g = self.check_expr(guard, &Type::Bool);
             self.in_tail_position = outer_tail;
             self.guard_facts = self.index_narrowings.clone();
-            Some(g?)
+            Some(g.map_err(|mut error| {
+                Self::add_condition_help(guard, &mut error);
+                error
+            })?)
         } else {
             None
         };
@@ -277,7 +280,10 @@ impl Checker {
             let g = self.check_expr(guard, &Type::Bool);
             self.in_tail_position = outer_tail;
             self.guard_facts = self.index_narrowings.clone();
-            Some(g?)
+            Some(g.map_err(|mut error| {
+                Self::add_condition_help(guard, &mut error);
+                error
+            })?)
         } else {
             None
         };
@@ -660,6 +666,9 @@ impl Checker {
             declared_ty = crate::compat::declared_object_type(ty);
             &declared_ty
         };
+        if let Pattern::Object(_, _, span) | Pattern::Array(_, _, span) = pattern {
+            self.require_destructurable(pattern, ty, *span)?;
+        }
         match pattern {
             Pattern::Ident(name, span) => {
                 // ADR-014: when `name` is a function overload set, this val re-binds its OWN

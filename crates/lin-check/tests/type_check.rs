@@ -1248,3 +1248,45 @@ fn test_errors_of_their_own_are_still_reported_after_a_failed_declaration() {
     let errors = errors_of("val s: String = 5\nval n: Int32 = s");
     assert_eq!(errors.len(), 2, "{errors:?}");
 }
+
+#[test]
+fn test_destructuring_a_value_that_cannot_hold_the_pattern_is_an_error() {
+    for (source, message) in [
+        ("val { a } = 5", "Cannot destructure non-object type Int32"),
+        ("val {} = 5", "Cannot destructure non-object type Int32"),
+        ("val { a } = null", "Cannot destructure non-object type Null"),
+        ("val { a } = true", "Cannot destructure non-object type Boolean"),
+        ("val { a } = \"s\"", "Cannot destructure non-object type String"),
+        ("val { a } = (x: Int32) => x", "Cannot destructure non-object type (Int32) => Int32"),
+        ("val { a } = [1]", "Cannot destructure non-object type Int32[]"),
+        ("val [a, b] = 7", "Cannot destructure non-array type Int32"),
+        ("val [a] = \"s\"", "Cannot destructure non-array type String"),
+        ("val [[a]] = [1]", "Cannot destructure non-array type Int32"),
+        ("val { \"p\": { x } } = { \"p\": 5 }", "Cannot destructure non-object type Int32"),
+        ("val f = ({ a }: Int32) => a", "Cannot destructure non-object type Int32"),
+        ("val v: Int32 | String = 1\nval { a } = v", "Cannot destructure non-object type Int32 | String"),
+        ("val v: Int32 | String = 1\nval [a] = v", "Cannot destructure non-array type Int32 | String"),
+        ("val t: [Int32, Int32] = [1, 2]\nval [a, b, c] = t", "this pattern takes 3 elements, but [Int32, Int32] has 2"),
+        ("val f = ([a, b]: [Int32]) => b", "this pattern takes 2 elements, but [Int32] has 1"),
+    ] {
+        assert_eq!(errors_of(source), [message], "{source}");
+    }
+}
+
+#[test]
+fn test_destructuring_passes_where_some_value_of_the_type_fits() {
+    for source in [
+        "val { a } = { \"b\": 1 }",
+        "val v: Int32 | { \"a\": Int32 } = 1\nval { a } = v",
+        "val v: Null | { \"a\": Int32 } = null\nval { a } = v",
+        "val v: Null | Int32[] = null\nval [a] = v",
+        "val v: AnyVal = 1\nval { a } = v\nval [b] = v",
+        "val t: [Int32, Int32] = [1, 2]\nval [a, b] = t",
+        "val t: [Int32, Int32] = [1, 2]\nval [a, ...rest] = t",
+        "val [a, b, c] = [1, 2]",
+        "type P = { \"a\": Int32 }\nval f = ({ a }: P) => a",
+        "val m: { String: Int32 } = {}\nval { a } = m",
+    ] {
+        assert_eq!(errors_of(source), Vec::<String>::new(), "{source}");
+    }
+}
