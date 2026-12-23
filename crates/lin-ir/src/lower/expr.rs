@@ -1185,6 +1185,10 @@ pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut 
 }
 
 pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    // A converted `concat` is one of these; `reverse` is taken as the call it is.
+    if let Some(joined) = super::lower_joined_ranges(expr, builder, ctx) {
+        return joined;
+    }
     let through_narrowed = match expr {
         TypedExpr::LocalGet { .. } | TypedExpr::Index { .. } | TypedExpr::FieldGet { .. } => super::narrowed_chain::lower_read(expr, builder, ctx),
         TypedExpr::IndexSet { .. } => super::narrowed_chain::lower_write(expr, builder, ctx),
