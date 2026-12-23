@@ -1,0 +1,571 @@
+//! Stores through an `AnyVal` name (issue #1082). A container viewed as `AnyVal` remembers the
+//! [`Shape`] of its elements, and a value stored into it is checked against that shape and, when its
+//! representation differs, converted to the one typed readers expect.
+//!
+//! A list is converted in place only from tagged to packed and only when no other thread can see it
+//! (the rule `is` follows, see `narrow`); otherwise the container takes a converted copy.
+
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+use lin_common::shape::{self as bits, Shape};
+
+use crate::array::{LinArray, SEALED_ARRAY_TAG, SEALED_PTR_ARRAY_TAG};
+use crate::map::LinMap;
+use crate::tagged::*;
+
+/// A converted value and the reference it holds, released on drop.
+pub(crate) struct Owned(pub(crate) TaggedVal);
+
+impl Owned {
+    fn new(tag: u8, payload: u64) -> Owned {
+        Owned(TaggedVal { tag, _pad: [0; 7], payload })
+    }
+
+    /// The value, with its reference now the caller's.
+    pub(crate) fn take(self) -> TaggedVal {
+        let value = self.0;
+        std::mem::forget(self);
+        value
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        unsafe { release_tagged_payload_pub(&self.0) }
+    }
+}
+
+/// Why a value cannot be stored.
+pub(crate) enum Misfit {
+    /// The value is not of the kind expected, or a number it cannot hold; the detail, if any.
+    Value(Option<String>),
+    /// A field of a record.
+    Field(String, Option<String>),
+}
+
+impl Misfit {
+    /// The fault message for a store into `what` (a list or a map).
+    pub(crate) fn fault(self, what: &str) -> ! {
+        let message = match self {
+            Misfit::Value(detail) => format!(
+                "Runtime error: the value stored in the {what} is not of the {what}'s element type{}",
+                detail.map(|d| format!(" ({d})")).unwrap_or_default()
+            ),
+            Misfit::Field(name, detail) => format!(
+                "Runtime error: the value written to the record field `{name}` is not of the field's type{}",
+                detail.map(|d| format!(" ({d})")).unwrap_or_default()
+            ),
+        };
+        crate::fault::runtime_fault(&message)
+    }
+}
+
+/// `Ok(None)` when the value can be stored as it is.
+pub(crate) type Conformed = Result<Option<Owned>, Misfit>;
+
+fn type_name(tag: u8) -> &'static str {
+    match tag {
+        TAG_INT8 => "Int8",
+        TAG_INT16 => "Int16",
+        TAG_INT32 => "Int32",
+        TAG_INT64 => "Int64",
+        TAG_UINT8 => "UInt8",
+        TAG_UINT16 => "UInt16",
+        TAG_UINT32 => "UInt32",
+        TAG_UINT64 => "UInt64",
+        TAG_FLOAT32 => "Float32",
+        TAG_FLOAT64 => "Float64",
+        TAG_BOOL => "Boolean",
+        _ => "value",
+    }
+}
+
+/// The tag codegen boxes a number of type `number` with.
+fn boxed_tag(number: u8) -> u8 {
+    match number {
+        TAG_INT8 | TAG_INT16 => TAG_INT32,
+        TAG_UINT8 | TAG_UINT16 | TAG_UINT32 => TAG_INT64,
+        other => other,
+    }
+}
+
+fn int_range(number: u8) -> Option<(i128, i128)> {
+    Some(match number {
+        TAG_INT8 => (i8::MIN as i128, i8::MAX as i128),
+        TAG_INT16 => (i16::MIN as i128, i16::MAX as i128),
+        TAG_INT32 => (i32::MIN as i128, i32::MAX as i128),
+        TAG_INT64 => (i64::MIN as i128, i64::MAX as i128),
+        TAG_UINT8 => (0, u8::MAX as i128),
+        TAG_UINT16 => (0, u16::MAX as i128),
+        TAG_UINT32 => (0, u32::MAX as i128),
+        TAG_UINT64 => (0, u64::MAX as i128),
+        _ => return None,
+    })
+}
+
+/// The number `value` as the type `number`.
+unsafe fn conform_number(number: u8, value: &TaggedVal) -> Conformed {
+    let tag = boxed_tag(number);
+    let payload = match int_range(number) {
+        Some((lo, hi)) => match crate::decode::exact_int(value.tag, value.payload) {
+            Some(v) if v >= lo && v <= hi => v as u64,
+            _ => {
+                return Err(Misfit::Value(Some(format!(
+                    "{} cannot hold {}",
+                    type_name(number),
+                    crate::decode::number_text(value.tag, value.payload)
+                ))))
+            }
+        },
+        None if matches!(value.tag, TAG_FLOAT32 | TAG_FLOAT64) => {
+            if value.tag == tag {
+                return Ok(None);
+            }
+            let f = tagged_as_f64(value.tag, value.payload);
+            float_payload(tag, f)
+        }
+        None => float_payload(tag, crate::decode::num_as_i128(value.tag, value.payload) as f64),
+    };
+    Ok((value.tag != tag).then(|| Owned::new(tag, payload)))
+}
+
+fn float_payload(tag: u8, f: f64) -> u64 {
+    if tag == TAG_FLOAT32 {
+        (f as f32).to_bits() as u64
+    } else {
+        f.to_bits()
+    }
+}
+
+/// Check `value` against `shape`, converting it where a typed reader needs another representation.
+/// The value is borrowed.
+pub(crate) unsafe fn conform(shape: *const Shape, value: &TaggedVal) -> Conformed {
+    if shape.is_null() {
+        return Ok(None);
+    }
+    let shape = &*shape;
+    let kind = match value.tag {
+        TAG_NULL => bits::NULL,
+        TAG_BOOL => bits::BOOL,
+        TAG_INT8 | TAG_INT16 | TAG_INT32 | TAG_INT64 | TAG_UINT8 | TAG_UINT16 | TAG_UINT32 | TAG_UINT64 => bits::INT,
+        TAG_FLOAT32 | TAG_FLOAT64 => bits::FLOAT,
+        TAG_STR => bits::STRING,
+        TAG_ARRAY => bits::LIST,
+        TAG_OBJECT | TAG_MAP | TAG_RECORD | TAG_SUMNODE => bits::OBJECT,
+        TAG_FUNCTION => bits::FUNCTION,
+        _ => return Ok(None),
+    };
+    if shape.accepts & kind == 0 {
+        return Err(Misfit::Value(None));
+    }
+    match kind {
+        bits::INT | bits::FLOAT if shape.number != 0 => conform_number(shape.number as u8, value),
+        bits::LIST => conform_list(shape.list, value.payload as *mut LinArray),
+        bits::OBJECT => match value.tag {
+            TAG_RECORD if !shape.record.is_null() => conform_record(shape.record, value),
+            TAG_MAP if !shape.map.is_null() => conform_map(shape.map, value.payload as *mut LinMap),
+            TAG_MAP if !shape.record.is_null() => conform_record(shape.record, value),
+            TAG_RECORD if !shape.map.is_null() => {
+                // A record literal stored where a map is expected.
+                let map = crate::map::dynamic_to_map(value);
+                let owned = Owned::new(TAG_MAP, map as u64);
+                Ok(Some(conform_map(shape.map, map)?.unwrap_or(owned)))
+            }
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// The element tag of the packed buffer a typed list of `element` is, or `None` for a tagged list.
+fn packed_tag(element: &Shape) -> Option<u8> {
+    if element.accepts == bits::BOOL {
+        return Some(TAG_BOOL);
+    }
+    (element.number != 0 && element.accepts == bits::NUMBER).then_some(element.number as u8)
+}
+
+fn is_record_list(element: &Shape) -> bool {
+    element.accepts == bits::OBJECT && !element.record.is_null() && element.map.is_null()
+}
+
+/// Whether `element`'s values are containers that take a shape of their own.
+fn holds_shaped(element: &Shape) -> bool {
+    unsafe {
+        (!element.list.is_null() && packed_tag(&*element.list).is_none() && !is_record_list(&*element.list))
+            || !element.map.is_null()
+    }
+}
+
+unsafe fn is_record_array(arr: *const LinArray) -> bool {
+    matches!((*arr).elem_tag, SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG)
+}
+
+/// Whether the storage of `arr` may be changed: it is neither frozen, a read-only copy, nor
+/// visible to another thread.
+unsafe fn may_repack(arr: *const LinArray) -> bool {
+    !crate::string::rc_is_frozen(crate::string::rc_peek(&(*arr).refcount))
+        && (*arr)._pad3[1] == 0
+        && (*arr)._pad3[2] == 0
+}
+
+unsafe fn list_slot<'a>(arr: *const LinArray) -> &'a AtomicPtr<Shape> {
+    &*(std::ptr::addr_of!((*arr).elem_named_desc) as *const AtomicPtr<Shape>)
+}
+
+/// The element shape of a tagged list, or null.
+pub(crate) unsafe fn list_shape(arr: *const LinArray) -> *const Shape {
+    if (*arr).elem_tag != 0xFF {
+        return std::ptr::null();
+    }
+    list_slot(arr).load(Ordering::Relaxed)
+}
+
+/// Remember the element shape of a tagged list. The first shape stays: a later, wider view of the
+/// same list must not loosen it. A frozen or read-only list takes no stores and may be rodata.
+unsafe fn set_list_shape(arr: *mut LinArray, shape: *const Shape) {
+    if (*arr).elem_tag == 0xFF
+        && list_slot(arr).load(Ordering::Relaxed).is_null()
+        && !crate::string::rc_is_frozen(crate::string::rc_peek(&(*arr).refcount))
+        && (*arr)._pad3[2] == 0
+    {
+        list_slot(arr).store(shape as *mut Shape, Ordering::Relaxed);
+    }
+}
+
+/// The value shape of a map, or null.
+pub(crate) unsafe fn map_shape(map: *const LinMap) -> *const Shape {
+    (*map).shape.load(Ordering::Relaxed)
+}
+
+unsafe fn set_map_shape(map: *mut LinMap, shape: *const Shape) {
+    if (*map).shape.load(Ordering::Relaxed).is_null()
+        && !crate::string::rc_is_frozen(crate::string::rc_peek(&(*map).refcount))
+        && (*map).read_only == 0
+    {
+        (*map).shape.store(shape as *mut Shape, Ordering::Relaxed);
+    }
+}
+
+/// Give a container made from `src` (a copy, a slice) the shape `src` has.
+pub(crate) unsafe fn copy_list_shape(dst: *mut LinArray, src: *const LinArray) {
+    let shape = list_shape(src);
+    if !shape.is_null() && (*dst).elem_tag == 0xFF {
+        list_slot(dst).store(shape as *mut Shape, Ordering::Relaxed);
+    }
+}
+
+pub(crate) unsafe fn copy_map_shape(dst: *mut LinMap, src: *const LinMap) {
+    let shape = map_shape(src);
+    if !shape.is_null() {
+        (*dst).shape.store(shape as *mut Shape, Ordering::Relaxed);
+    }
+}
+
+/// Whether two shapes accept the same values.
+pub(crate) unsafe fn shape_same(a: *const Shape, b: *const Shape) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_null() || b.is_null() {
+        return false;
+    }
+    let (a, b) = (&*a, &*b);
+    a.accepts == b.accepts
+        && a.number == b.number
+        && shape_same(a.list, b.list)
+        && shape_same(a.map, b.map)
+        && (a.record.is_null() == b.record.is_null())
+        && (a.record.is_null() || crate::sealed::named_desc_same(a.record, b.record))
+}
+
+/// Check a value about to be stored in `arr`, faulting when it does not fit; the converted value
+/// when the list needs another representation. The value is borrowed. A packed buffer of numbers is
+/// checked by its own element tag.
+pub(crate) unsafe fn conform_element(arr: *const LinArray, value: *const TaggedVal) -> Option<Owned> {
+    let tag = (*arr).elem_tag;
+    let null = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
+    let value = if value.is_null() { &null } else { &*value };
+    let conformed = if tag == 0xFF {
+        conform(list_shape(arr), value)
+    } else if is_record_array(arr) && matches!(value.tag, TAG_MAP | TAG_RECORD) {
+        conform_record((*arr).elem_named_desc, value)
+    } else {
+        Ok(None)
+    };
+    conformed.unwrap_or_else(|e| e.fault("list"))
+}
+
+/// [`conform_element`] for a value about to be stored in `map`.
+pub(crate) unsafe fn conform_entry(map: *const LinMap, value: *const TaggedVal) -> Option<Owned> {
+    let shape = map_shape(map);
+    if shape.is_null() || value.is_null() {
+        return None;
+    }
+    conform(shape, &*value).unwrap_or_else(|e| e.fault("map"))
+}
+
+/// The element of `arr` at `i` as an owned value.
+unsafe fn element(arr: *const LinArray, i: i64) -> Owned {
+    let boxed = crate::array::lin_array_get_tagged(arr, i);
+    if boxed.is_null() {
+        return Owned::new(TAG_NULL, 0);
+    }
+    let value = *boxed;
+    // The box's reference moves into the returned value.
+    lin_tagged_free_box(boxed as *mut u8);
+    Owned(value)
+}
+
+unsafe fn conform_list(shape: *const Shape, arr: *mut LinArray) -> Conformed {
+    if arr.is_null() || shape.is_null() {
+        return Ok(None);
+    }
+    let element_shape = &*shape;
+    let tag = (*arr).elem_tag;
+    let len = (*arr).len as i64;
+    if tag == 0xFF && list_shape(arr) == shape {
+        return Ok(None);
+    }
+    if let Some(packed) = packed_tag(element_shape) {
+        if tag == packed {
+            return Ok(None);
+        }
+        if is_record_array(arr) {
+            return Err(Misfit::Value(None));
+        }
+        // Check every element before anything changes.
+        let mut converted = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            let value = element(arr, i);
+            let new = conform(shape, &value.0)?;
+            converted.push(new.unwrap_or(value).take());
+        }
+        if tag == 0xFF && may_repack(arr) {
+            crate::narrow::repack(arr, packed);
+            return Ok(None);
+        }
+        let copy = crate::array::lin_array_alloc(len.max(4) as u64);
+        for value in &converted {
+            crate::array::lin_array_push_tagged(copy, value as *const TaggedVal as *const u8);
+        }
+        crate::narrow::repack(copy, packed);
+        return Ok(Some(Owned::new(TAG_ARRAY, copy as u64)));
+    }
+    if is_record_list(element_shape) {
+        if is_record_array(arr) && crate::sealed::named_desc_same((*arr).elem_named_desc, element_shape.record) {
+            return Ok(None);
+        }
+        let desc = element_shape.record;
+        let out = crate::array::lin_sealed_ptr_array_alloc_with(
+            len.max(4) as u64,
+            desc,
+            crate::sealed::build_heap_desc_from_named_desc(desc),
+        );
+        let owned = Owned::new(TAG_ARRAY, out as u64);
+        for i in 0..len {
+            let value = element(arr, i);
+            let record = conform(shape, &value.0)?.unwrap_or(value);
+            if record.0.tag != TAG_RECORD {
+                return Err(Misfit::Value(None));
+            }
+            crate::array::lin_sealed_ptr_array_push(out, record.0.payload as *mut u8);
+        }
+        return Ok(Some(owned));
+    }
+    if is_record_array(arr) {
+        return Ok(None);
+    }
+    let mut changes = Vec::new();
+    for i in 0..len {
+        let value = element(arr, i);
+        if let Some(new) = conform(shape, &value.0)? {
+            changes.push((i, new));
+        }
+    }
+    // A packed buffer where a tagged list is expected could not take the other values the type
+    // allows, so it is copied too.
+    if tag == 0xFF && changes.is_empty() {
+        set_list_shape(arr, shape);
+        stamp_elements(element_shape, shape, arr);
+        return Ok(None);
+    }
+    let copy = crate::array::lin_array_alloc(len.max(4) as u64);
+    let owned = Owned::new(TAG_ARRAY, copy as u64);
+    let mut changes = changes.into_iter().peekable();
+    for i in 0..len {
+        let value = match changes.next_if(|(at, _)| *at == i) {
+            Some((_, new)) => new,
+            None => element(arr, i),
+        };
+        let value = value.take();
+        crate::array::lin_array_push_tagged(copy, &value as *const TaggedVal as *const u8);
+    }
+    set_list_shape(copy, shape);
+    stamp_elements(element_shape, shape, copy);
+    Ok(Some(owned))
+}
+
+unsafe fn conform_map(shape: *const Shape, map: *mut LinMap) -> Conformed {
+    if map.is_null() || map_shape(map) == shape {
+        return Ok(None);
+    }
+    let mut changes: Vec<(u64, Owned)> = Vec::new();
+    let mut misfit = None;
+    crate::map::map_for_each_slot(map, |key, value| {
+        if misfit.is_none() {
+            match conform(shape, &value) {
+                Ok(Some(new)) => changes.push((key, new)),
+                Ok(None) => {}
+                Err(e) => misfit = Some(e),
+            }
+        }
+    });
+    if let Some(e) = misfit {
+        return Err(e);
+    }
+    if changes.is_empty() {
+        set_map_shape(map, shape);
+        stamp_values(&*shape, shape, map);
+        return Ok(None);
+    }
+    let copy = crate::map::lin_map_alloc_like(map);
+    crate::map::lin_map_merge(copy, map);
+    for (key, new) in &changes {
+        crate::map::lin_map_set_raw_key(copy, *key, &new.0);
+    }
+    set_map_shape(copy, shape);
+    stamp_values(&*shape, shape, copy);
+    Ok(Some(Owned::new(TAG_MAP, copy as u64)))
+}
+
+/// A record laid out as `desc` with the fields of `value` (a record or a map).
+unsafe fn conform_record(desc: *const u8, value: &TaggedVal) -> Conformed {
+    let source = value.payload as *const u8;
+    if value.payload == 0 {
+        return Ok(None);
+    }
+    if value.tag == TAG_RECORD && crate::sealed::named_desc_same(*(source.add(16) as *const *const u8), desc) {
+        return Ok(None);
+    }
+    let map = crate::map::dynamic_to_map(value);
+    let _map = Owned::new(TAG_MAP, map as u64);
+    let fields = crate::map::lin_map_alloc_mixed(0, crate::map::KEY_KIND_STRING);
+    let _fields = Owned::new(TAG_MAP, fields as u64);
+    let mut misfit = None;
+    crate::sealed::record_walk_fields(desc, |name, _, nkind, nested| {
+        if misfit.is_some() {
+            return;
+        }
+        let key = crate::sealed::field_name_key(name);
+        let found = crate::map::lin_map_get(map, key);
+        let field = if found.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { *found };
+        match conform_field(nkind, nested, &field) {
+            Ok(new) => crate::map::lin_map_set(fields, key, new.as_ref().map_or(&field, |n| &n.0)),
+            Err(e) => {
+                let detail = match e {
+                    Misfit::Value(detail) | Misfit::Field(_, detail) => detail,
+                };
+                misfit = Some(Misfit::Field(String::from_utf8_lossy(name).into_owned(), detail));
+            }
+        }
+    });
+    if let Some(e) = misfit {
+        return Err(e);
+    }
+    let record = crate::sealed::alloc_sealed_struct_from_map(fields, desc, crate::sealed::build_heap_desc_from_named_desc(desc));
+    Ok(Some(Owned::new(TAG_RECORD, record as u64)))
+}
+
+/// Check `value` against the record field of kind `nkind` (`nested` is its descriptor row's).
+pub(crate) unsafe fn conform_field(nkind: u32, nested: *const u8, value: &TaggedVal) -> Conformed {
+    use lin_common::tags::*;
+    let plain = |accepts: u32, number: u8| Shape {
+        accepts,
+        number: number as u32,
+        list: std::ptr::null(),
+        map: std::ptr::null(),
+        record: std::ptr::null(),
+    };
+    let field = match nkind {
+        NKIND_INT8 => plain(bits::NUMBER, TAG_INT8),
+        NKIND_INT16 => plain(bits::NUMBER, TAG_INT16),
+        NKIND_INT32 => plain(bits::NUMBER, TAG_INT32),
+        NKIND_INT64 => plain(bits::NUMBER, TAG_INT64),
+        NKIND_UINT8 => plain(bits::NUMBER, TAG_UINT8),
+        NKIND_UINT16 => plain(bits::NUMBER, TAG_UINT16),
+        NKIND_UINT32 => plain(bits::NUMBER, TAG_UINT32),
+        NKIND_UINT64 => plain(bits::NUMBER, TAG_UINT64),
+        // A packed slot takes a number of either float width.
+        NKIND_FLOAT32 | NKIND_FLOAT64 => plain(bits::NUMBER, 0),
+        NKIND_BOOL => plain(bits::BOOL, 0),
+        NKIND_STRING => plain(bits::STRING, 0),
+        // A nullable record field (`R | Null`) is a raw nullable pointer: `null` clears it.
+        NKIND_SEALED => Shape { record: nested, ..plain(bits::OBJECT | bits::NULL, 0) },
+        NKIND_ARRAY | NKIND_MAP | NKIND_TAGGED => {
+            if !nested.is_null() {
+                return conform(nested as *const Shape, value);
+            }
+            match nkind {
+                NKIND_ARRAY => plain(bits::LIST, 0),
+                NKIND_MAP => plain(bits::OBJECT, 0),
+                _ => return Ok(None),
+            }
+        }
+        // A sum is projected by the pack, which faults on a value that is not of it.
+        _ => return Ok(None),
+    };
+    conform(&field, value)
+}
+
+unsafe fn stamp_elements(element_shape: &Shape, shape: *const Shape, arr: *mut LinArray) {
+    if holds_shaped(element_shape) && (*arr).elem_tag == 0xFF {
+        for i in 0..(*arr).len as usize {
+            let slot = &*(*arr).data.add(i);
+            stamp_value(shape, &*(slot as *const _ as *const TaggedVal));
+        }
+    }
+}
+
+unsafe fn stamp_values(value_shape: &Shape, shape: *const Shape, map: *mut LinMap) {
+    if holds_shaped(value_shape) {
+        crate::map::map_for_each_slot(map, |_, value| stamp_value(shape, &value));
+    }
+}
+
+/// Give the containers inside `value`, a value of type `shape`, the shapes of their elements.
+unsafe fn stamp_value(shape: *const Shape, value: &TaggedVal) {
+    if shape.is_null() || value.payload == 0 {
+        return;
+    }
+    let shape = &*shape;
+    match value.tag {
+        TAG_ARRAY if !shape.list.is_null() => {
+            let arr = value.payload as *mut LinArray;
+            let element_shape = &*shape.list;
+            // A list already stamped has stamped elements. A list of packed numbers is stamped so
+            // that what replaces its elements is checked.
+            if (*arr).elem_tag == 0xFF && list_shape(arr).is_null() && !is_record_list(element_shape) {
+                set_list_shape(arr, shape.list);
+                stamp_elements(element_shape, shape.list, arr);
+            }
+        }
+        TAG_MAP if !shape.map.is_null() => {
+            let map = value.payload as *mut LinMap;
+            if map_shape(map).is_null() {
+                set_map_shape(map, shape.map);
+                stamp_values(&*shape.map, shape.map, map);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Called where a value of a typed container becomes an `AnyVal`: `value` is the boxed value and
+/// `shape` its static type.
+#[no_mangle]
+pub unsafe extern "C" fn lin_shape_stamp(value: *const TaggedVal, shape: *const Shape) {
+    if !value.is_null() {
+        stamp_value(shape, &*value);
+    }
+}

@@ -205,6 +205,9 @@ pub struct LinMap {
     pub key_unsigned: u32,
     /// +52  1 for a copy of parsed data made by `lin_view_as`, which a write faults on. Runtime-only.
     pub read_only: u32,
+    /// +56  The [`Shape`](lin_common::shape::Shape) of the values of a map viewed as `AnyVal`, or
+    /// null (see `shape`). Runtime-only.
+    pub shape: std::sync::atomic::AtomicPtr<lin_common::shape::Shape>,
 }
 
 /// OR-ed into `lin_map_alloc`'s `key_kind` argument by codegen for an unsigned-keyed map
@@ -1121,7 +1124,25 @@ pub unsafe extern "C" fn lin_map_alloc(hint: u32, key_kind: u32) -> *mut LinMap 
     (*ptr).cap_order = cap;
     (*ptr).value_kind = VKIND_UNINIT;
     (*ptr).read_only = 0;
+    std::ptr::addr_of_mut!((*ptr).shape).write(std::sync::atomic::AtomicPtr::default());
     ptr
+}
+
+/// An empty map with the key kind of `map`.
+pub(crate) unsafe fn lin_map_alloc_like(map: *const LinMap) -> *mut LinMap {
+    let dense = (*map).key_kind == KEY_KIND_DENSE;
+    let kind = if dense { KEY_KIND_INT } else { (*map).key_kind };
+    let flag = if (*map).key_unsigned != 0 { KEY_FLAG_UNSIGNED } else { 0 };
+    lin_map_alloc((*map).len, kind | flag)
+}
+
+/// Set the value under a key in the form `map_for_each_slot` gives it.
+pub(crate) unsafe fn lin_map_set_raw_key(map: *mut LinMap, key: u64, value: &TaggedVal) {
+    if map_is_int_keyed(map) {
+        lin_map_set_int(map, key as i64, value);
+    } else {
+        lin_map_set(map, key as *mut LinString, value);
+    }
 }
 
 /// Allocate a `LinMap` pre-committed to MIXED value layout (full 16-byte `TaggedVal` slots).
@@ -1155,10 +1176,11 @@ unsafe fn store_into_immortal(map: *const LinMap, val: *const TaggedVal) {
 /// cached, needs no RC and no layout change: an overwrite stores the payload and a fresh insert
 /// fills the empty slot (when the table has room). Everything else takes `lin_map_set_slow`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
+pub unsafe extern "C-unwind" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     if !map.is_null() && !val.is_null() && !key.is_null()
         && (*map).key_kind == KEY_KIND_STRING
         && !(*map).ctrl.is_null()
+        && crate::shape::map_shape(map).is_null()
     {
         let tag = (*val).tag;
         let payload = (*val).payload;
@@ -1221,6 +1243,8 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
 #[inline(never)]
 unsafe fn lin_map_set_slow(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     if map.is_null() { return; }
+    let converted = crate::shape::conform_entry(map, val);
+    let val = converted.as_ref().map_or(val, |value| &value.0 as *const TaggedVal);
     #[cfg(feature = "shared-rc")]
     store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
@@ -1284,10 +1308,11 @@ pub unsafe extern "C" fn lin_map_get(map: *const LinMap, key: *const LinString) 
 /// Insert / overwrite `key -> *val` (Int map, or dense map). Scalar values into a map already
 /// committed to that tag take the RC-free fast path described on `lin_map_set`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const TaggedVal) {
+pub unsafe extern "C-unwind" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const TaggedVal) {
     if !map.is_null() && !val.is_null()
         && (*map).key_kind == KEY_KIND_INT
         && !(*map).ctrl.is_null()
+        && crate::shape::map_shape(map).is_null()
     {
         let tag = (*val).tag;
         let payload = (*val).payload;
@@ -1331,6 +1356,8 @@ pub unsafe extern "C" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const
 #[inline(never)]
 unsafe fn lin_map_set_int_slow(map: *mut LinMap, key: i64, val: *const TaggedVal) {
     if map.is_null() { return; }
+    let converted = crate::shape::conform_entry(map, val);
+    let val = converted.as_ref().map_or(val, |value| &value.0 as *const TaggedVal);
     #[cfg(feature = "shared-rc")]
     store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
@@ -1544,13 +1571,15 @@ pub unsafe extern "C" fn lin_map_get_bytes(
 /// `key_ptr` / `key_len` must remain valid until this call returns (the source string
 /// stays alive for the duration of the get+set window, which is the caller's guarantee).
 #[no_mangle]
-pub unsafe extern "C" fn lin_map_set_bytes(
+pub unsafe extern "C-unwind" fn lin_map_set_bytes(
     map: *mut LinMap,
     key_ptr: *const u8,
     key_len: u32,
     val: *const TaggedVal,
 ) {
     if map.is_null() { return; }
+    let converted = crate::shape::conform_entry(map, val);
+    let val = converted.as_ref().map_or(val, |value| &value.0 as *const TaggedVal);
     #[cfg(feature = "shared-rc")]
     store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
@@ -1701,7 +1730,8 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
 /// another tag would be converted by the first write, so the caller falls back to the plain
 /// get/set instead. Changes nothing.
 unsafe fn upsert_slot_usable(map: *const LinMap, want_kind: u32, value_tag: u8) -> bool {
-    if map.is_null() || (*map).key_kind != want_kind {
+    // A map with a shape takes every store through the setters, which check it.
+    if map.is_null() || (*map).key_kind != want_kind || !crate::shape::map_shape(map).is_null() {
         return false;
     }
     let vk = (*map).value_kind;

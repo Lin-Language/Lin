@@ -1169,6 +1169,15 @@ pub unsafe fn record_array_from_fields<'a>(
     arr
 }
 
+/// The boxed value of a list or map field, carrying the shape its row has.
+#[inline]
+unsafe fn stamp_field(shape: *const u8, boxed: *mut u8) -> *mut u8 {
+    if !shape.is_null() {
+        crate::shape::lin_shape_stamp(boxed as *const crate::tagged::TaggedVal, shape as *const _);
+    }
+    boxed
+}
+
 /// Box one field of a sealed struct (identified by its struct-relative `offset`, `nkind`, and
 /// `nested` named-desc pointer) into a fresh +1-owned TaggedVal*. The caller OWNS the returned
 /// box and must `lin_tagged_release` it.
@@ -1191,7 +1200,8 @@ pub(crate) unsafe fn box_field_value(
 ) -> *mut u8 {
     use crate::tagged::{TAG_INT32, TAG_INT64, TAG_UINT64, TAG_FLOAT64, TAG_BOOL, TAG_MAP, alloc_tagged};
     let slot = sealed.add(offset as usize);
-    let _ = nested; // carried for API symmetry; NKIND_SEALED uses lin_box_record (reads desc from struct header)
+    // A list, map or union field's nested slot is its shape; NKIND_SEALED reads the descriptor from
+    // the struct header.
     match NKind::from_u32(nkind) {
         Some(NKind::Int32) => {
             let v = *(slot as *const i32);
@@ -1247,13 +1257,13 @@ pub(crate) unsafe fn box_field_value(
             let p = *(slot as *const *mut u8);
             if p.is_null() { return std::ptr::null_mut(); }
             crate::memory::lin_rc_retain(p as *mut u32);
-            crate::tagged::lin_box_array(p)
+            stamp_field(nested, crate::tagged::lin_box_array(p))
         }
         Some(NKind::Map) => {
             let p = *(slot as *const *mut u8);
             if p.is_null() { return std::ptr::null_mut(); }
             crate::memory::lin_rc_retain(p as *mut u32);
-            crate::tagged::lin_box_map(p)
+            stamp_field(nested, crate::tagged::lin_box_map(p))
         }
         Some(NKind::Sealed) => {
             let p = *(slot as *const *mut u8);
@@ -1370,6 +1380,13 @@ pub unsafe fn named_desc_same(a: *const u8, b: *const u8) -> bool {
         // tagged field are never proven the same type here (they are copied, not aliased).
         if ka == NKIND_TAGGED {
             return false;
+        }
+        // A list or map row's nested slot is the field's shape.
+        if ka == lin_common::tags::NKIND_ARRAY || ka == lin_common::tags::NKIND_MAP {
+            if !crate::shape::shape_same(na as *const _, nb as *const _) {
+                return false;
+            }
+            continue;
         }
         // A sum-typed row's nested slot is the sum's projector FUNCTION (not a descriptor): same type
         // iff the same function. Never walk it as a descriptor.
@@ -1722,96 +1739,6 @@ pub unsafe fn record_get_field_found_desc(sealed: *const u8, named_desc: *const 
     }
 }
 
-/// Fault when `val` is not a value the field of kind `nkind` can hold: it would be packed into a row
-/// of the wrong shape, or a number would change. An integer field takes any number it can hold
-/// exactly, a decimal field takes any number. A `Null`/missing value is only accepted by a tagged
-/// slot or a nullable record.
-unsafe fn check_set_field_kind(nkind: u32, val: *const u8, key: &[u8]) {
-    use crate::tagged::{TAG_ARRAY, TAG_BOOL, TAG_MAP, TAG_RECORD, TAG_STR};
-    let tag = if val.is_null() { crate::tagged::TAG_NULL } else { *val };
-    let mut misfit: Option<(u64, &str)> = None;
-    let mut int = |name: &'static str, lo: i128, hi: i128| {
-        if !crate::tagged::is_number_tag(tag) {
-            return false;
-        }
-        let payload = (*(val as *const crate::tagged::TaggedVal)).payload;
-        let held = crate::decode::exact_int(tag, payload).is_some_and(|v| v >= lo && v <= hi);
-        if !held {
-            misfit = Some((payload, name));
-        }
-        held
-    };
-    let ok = match NKind::from_u32(nkind) {
-        Some(NKind::Tagged) => true,
-        Some(NKind::Str) => tag == TAG_STR,
-        Some(NKind::Array) => tag == TAG_ARRAY,
-        Some(NKind::Map) => tag == TAG_MAP,
-        // A nullable record field (`R | Null`) is a raw nullable pointer: `null` clears it.
-        Some(NKind::Sealed) => tag == TAG_RECORD || tag == TAG_MAP || tag == crate::tagged::TAG_NULL,
-        Some(NKind::Bool) => tag == TAG_BOOL,
-        // A sum-typed field is a `*SumNode` projected by a per-type generated function the runtime
-        // cannot reach: it cannot be written through a runtime key. Refuse it explicitly.
-        Some(NKind::SumNode) => {
-            let mut m = String::from("Runtime error: the sum-typed record field `");
-            m.push_str(&String::from_utf8_lossy(key));
-            m.push_str("` cannot be written through a runtime key; assign it with a literal key");
-            crate::fault::runtime_fault(&m);
-        }
-        Some(NKind::Int8) => int("Int8", i8::MIN as i128, i8::MAX as i128),
-        Some(NKind::Int16) => int("Int16", i16::MIN as i128, i16::MAX as i128),
-        Some(NKind::Int32) => int("Int32", i32::MIN as i128, i32::MAX as i128),
-        Some(NKind::Int64) => int("Int64", i64::MIN as i128, i64::MAX as i128),
-        Some(NKind::UInt8) => int("UInt8", 0, u8::MAX as i128),
-        Some(NKind::UInt16) => int("UInt16", 0, u16::MAX as i128),
-        Some(NKind::UInt32) => int("UInt32", 0, u32::MAX as i128),
-        Some(NKind::UInt64) => int("UInt64", 0, u64::MAX as i128),
-        Some(NKind::Float64 | NKind::Float32) | None => crate::tagged::is_number_tag(tag),
-    };
-    if !ok {
-        let mut m = String::from("Runtime error: the value written to the record field `");
-        m.push_str(&String::from_utf8_lossy(key));
-        m.push_str("` is not of the field's type");
-        if let Some((payload, kind)) = misfit {
-            m.push_str(&format!(" ({kind} cannot hold {})", crate::decode::number_text(tag, payload)));
-        }
-        crate::fault::runtime_fault(&m);
-    }
-}
-
-/// Fault when the record or map `value` cannot be copied into a record of `named_desc` without
-/// changing a field. A store into a record list calls this before it touches the list.
-pub(crate) unsafe fn check_record_value(named_desc: *const u8, value: *const crate::tagged::TaggedVal) {
-    use crate::tagged::{TaggedVal, TAG_MAP, TAG_RECORD};
-    if named_desc.is_null() || value.is_null() || (*value).payload == 0 {
-        return;
-    }
-    let tag = (*value).tag;
-    let source = (*value).payload as *const u8;
-    if tag != TAG_MAP && tag != TAG_RECORD {
-        return;
-    }
-    if tag == TAG_RECORD && named_desc_same(*(source.add(16) as *const *const u8), named_desc) {
-        return;
-    }
-    record_walk_fields(named_desc, |name, _, nkind, nested| {
-        if nkind == lin_common::tags::NKIND_SUMNODE {
-            return;
-        }
-        let (field, owned) = if tag == TAG_MAP {
-            (crate::map::lin_map_get(source as *const crate::map::LinMap, field_name_key(name)), false)
-        } else {
-            (record_get_field_bytes(source, name) as *const TaggedVal, true)
-        };
-        check_set_field_kind(nkind, field as *const u8, name);
-        if nkind == lin_common::tags::NKIND_SEALED {
-            check_record_value(nested, field);
-        }
-        if owned {
-            crate::tagged::lin_tagged_release(field as *mut u8);
-        }
-    });
-}
-
 /// Dynamic-key WRITE into a packed record: `rec[k] = v` where `k` is not a compile-time literal.
 /// Finds the field named `key` and stores `val` (a borrowed `TaggedVal*`) converted to the field's
 /// slot kind: the old heap value is released, the new one retained (the box keeps its own
@@ -1849,20 +1776,35 @@ pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_
     seal_stored_into_global_record(sealed, val);
     let total = struct_size_from_named_desc(named_desc);
     // The kind of the target row (and its slot offset) decides how to store.
-    let mut target: Option<(u32, u32)> = None;
-    record_walk_fields(named_desc, |name, offset, nkind, _nested| {
+    let mut target: Option<(u32, u32, *const u8)> = None;
+    record_walk_fields(named_desc, |name, offset, nkind, nested| {
         if target.is_none() && name == key_bytes {
-            target = Some((offset, nkind));
+            target = Some((offset, nkind, nested));
         }
     });
-    let Some((offset, nkind)) = target else {
+    let Some((offset, nkind, nested)) = target else {
         let mut m = String::from("Runtime error: cannot add the field `");
         m.push_str(&String::from_utf8_lossy(key_bytes));
         m.push_str("` to a record (a record has a fixed set of fields; use a `{ String: T }` map)");
         crate::fault::runtime_fault(&m);
     };
     let slot = sealed.add(offset as usize);
-    check_set_field_kind(nkind, val, key_bytes);
+    if nkind == lin_common::tags::NKIND_SUMNODE {
+        // A sum-typed field is projected by a per-type generated function the runtime cannot reach.
+        let mut m = String::from("Runtime error: the sum-typed record field `");
+        m.push_str(&String::from_utf8_lossy(key_bytes));
+        m.push_str("` cannot be written through a runtime key; assign it with a literal key");
+        crate::fault::runtime_fault(&m);
+    }
+    let null = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
+    let given = if val.is_null() { &null } else { &*(val as *const crate::tagged::TaggedVal) };
+    let converted = match crate::shape::conform_field(nkind, nested, given) {
+        Ok(converted) => converted,
+        Err(crate::shape::Misfit::Value(detail) | crate::shape::Misfit::Field(_, detail)) => {
+            crate::shape::Misfit::Field(String::from_utf8_lossy(key_bytes).into_owned(), detail).fault("record")
+        }
+    };
+    let val = converted.as_ref().map_or(val, |c| &c.0 as *const crate::tagged::TaggedVal as *const u8);
     if nkind == NKIND_TAGGED {
         lin_tagged_slot_set(slot, val);
         return;
