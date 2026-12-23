@@ -3368,3 +3368,129 @@ print(nested.flatten())
 "#);
     assert_eq!(out, ["1", "[1, 2]"]);
 }
+
+/// One function per combinator over `SOURCE`, applied by `run` to whatever `make` returns.
+fn source_combinators_program(file: &str, param: &str, generics: &str) -> String {
+    let ops = [
+        ("Find", r#"s.find(x => x == "bb")"#),
+        ("Some", r#"s.some(x => x == "bb")"#),
+        ("Every", r#"s.every(x => x != "z")"#),
+        ("Reduce", r#"s.reduce("", (a, x) => "${a}|${x}")"#),
+        ("Map", r#"s.map(x => "${x}!").reduce("", (a, x) => "${a}|${x}")"#),
+        ("Filter", r#"s.filter(x => x != "a").reduce("", (a, x) => "${a}|${x}")"#),
+        ("FlatMap", r#"s.flatMap(x => [x, x]).reduce("", (a, x) => "${a}|${x}")"#),
+        ("For", r#"s.for(x => print(x))"#),
+        ("While", r#"s.while(x =>
+  print(x)
+  return x != "bb"
+)"#),
+    ];
+    let defs: String = ops
+        .iter()
+        .map(|(n, e)| format!("val g{n} = {generics}(s: {param}) => {e}\n"))
+        .collect();
+    let calls: String = ops.iter().map(|(n, _)| format!("  print(g{n}(make()))\n")).collect();
+    stream_lines_program(
+        file,
+        &format!(
+            r#"import {{ find, some, every, reduce, filter, for, flatMap }} from "std/iter"
+type Src = String[] | Stream<String>
+{defs}val run = (make: () => {made}) =>
+{calls}
+"#,
+            made = if generics.is_empty() { "Src" } else { "Stream<String>" },
+        ),
+    )
+}
+
+const SOURCE_RESULTS: [&str; 14] = [
+    "bb", "true", "true", "|a|bb|ccc", "|a!|bb!|ccc!", "|bb|ccc", "|a|a|bb|bb|ccc|ccc",
+    "a", "bb", "ccc", "null", "a", "bb", "null",
+];
+
+const EMPTY_RESULTS: [&str; 9] = ["null", "false", "true", "", "", "", "", "null", "null"];
+
+#[test]
+fn test_combinators_over_a_value_that_may_be_a_stream() {
+    let program = source_combinators_program("source_union.txt", "Src", "")
+        + r#"run(() => ["a", "bb", "ccc"])
+run(st)
+run(() => [])
+run(() => st().filter(x => false))
+run(() => lines(readStream("no-such-file")))
+"#;
+    let out = run_rc_strict(&program);
+    let full = &SOURCE_RESULTS[..14];
+    assert_eq!(out[..14], *full);
+    assert_eq!(out[14..28], *full);
+    assert_eq!(out[28..37], EMPTY_RESULTS);
+    assert_eq!(out[37..46], EMPTY_RESULTS);
+    assert_eq!(out.len(), 55);
+    assert!(out[46..].iter().all(|l| l.contains(r#""type": "error""#)), "{out:?}");
+}
+
+#[test]
+fn test_generic_stream_parameter_compiles_and_runs() {
+    let program = source_combinators_program("source_generic.txt", "Stream<T>", "<T>")
+        + "run(st)\n";
+    assert_eq!(run_rc_strict(&program), SOURCE_RESULTS[..14]);
+}
+
+#[test]
+fn test_stream_parameter_may_return_a_terminal_result() {
+    let out = run_rc_strict(&stream_lines_program(
+        "stream_param_result.txt",
+        r#"import { some, reduce } from "std/iter"
+val any = (s: Stream<String>) => s.some(x => x == "bb")
+val joined = (s: Stream<String>) => s.reduce("", (a, x) => "${a}${x}")
+print(any(st()))
+print(joined(st()))
+"#,
+    ));
+    assert_eq!(out, ["true", "abbccc"]);
+}
+
+#[test]
+fn test_a_source_that_may_be_a_stream_is_evaluated_once() {
+    let out = run_rc_strict(&stream_lines_program(
+        "source_once.txt",
+        r#"import { find, some } from "std/iter"
+var calls = 0
+val get = (b: Boolean): String[] | Stream<String> =>
+  calls = calls + 1
+  return if b then st() else ["q"]
+print(get(true).find(x => x == "bb"))
+print(get(false).some(x => x == "q"))
+print(calls)
+val first = <T>(s: T[] | Stream<T>) => s.find(x => true)
+print(first([1, 2]))
+print(first(st()))
+"#,
+    ));
+    assert_eq!(out, ["bb", "true", "2", "1", "a"]);
+}
+
+#[test]
+fn test_is_stream_tells_a_stream_from_a_list_and_null() {
+    let out = run_rc_strict(&stream_lines_program(
+        "is_stream.txt",
+        r#"val kind = (s: String[] | Stream<String> | Null) => if s is Stream then 1 else 2
+print(kind(st()))
+print(kind(["a"]))
+print(kind(null))
+"#,
+    ));
+    assert_eq!(out, ["1", "2", "2"]);
+}
+
+#[test]
+fn test_combinator_value_refuses_a_stream() {
+    let err = run_expect_err(&stream_lines_program(
+        "value_stream.txt",
+        r#"import { find } from "std/iter"
+val search = find
+print(search(st(), x => x == "bb"))
+"#,
+    ));
+    assert!(err.contains("Argument 1 has type Stream<String>"), "{err}");
+}

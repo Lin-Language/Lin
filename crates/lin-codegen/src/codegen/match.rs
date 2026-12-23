@@ -179,7 +179,8 @@ impl<'ctx> Codegen<'ctx> {
                 IntPredicate::EQ, tag, i8_ty.const_int(TAG_FLOAT64 as u64, false), "ir_is_f64");
             return self.builder.or(e32, e64, "ir_is_float");
         }
-        let expected = i8_ty.const_int(Self::type_tag(ty) as u64, false);
+        let want = if matches!(ty, Type::Stream(_)) { lin_common::tags::TAG_STREAM } else { Self::type_tag(ty) };
+        let expected = i8_ty.const_int(want as u64, false);
         self.builder.int_compare(IntPredicate::EQ, tag, expected, "ir_is")
     }
 

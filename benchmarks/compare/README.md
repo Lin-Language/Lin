@@ -1,7 +1,7 @@
 # Lin cross-language comparison suite
 
 A self-contained suite that compares **Lin** against **Go, Rust, Java, C#, Nim, Python and
-Node.js** on seventeen identical workloads, and prints a single table of min
+Node.js** on eighteen identical workloads, and prints a single table of min
 wall-clock milliseconds (lower = faster).
 
 The first seven (`dijkstra`…`async_io`) are macro/realistic + concurrency
@@ -16,7 +16,8 @@ composed, optional/error values in a hot loop, tagged-union dispatch over an arr
 non-fused record-array combinators, string splitting/indexing/building, and
 integer- plus string-keyed map read-modify-write. A JSON round-trip workload is not
 included because Rust has no JSON in its standard library and the suite uses no
-third-party packages.
+third-party packages. `lists` is the everyday list and iteration vocabulary over
+numbers, strings and records.
 
 This is **indicative, not authoritative**. It measures whole-process wall-clock
 on one machine — it is *not* a definitive cross-language ranking. See
@@ -44,9 +45,9 @@ generated per-workload project in the temp directory and timed as the built apph
 (never `dotnet run`). Compilation is always outside the timed region. Python and Node
 run their scripts directly.
 
-## The seventeen workloads
+## The eighteen workloads
 
-`compare.sh` runs sixteen of them: `async_io` is latency-bound (see below) and is not in
+`compare.sh` runs seventeen of them: `async_io` is latency-bound (see below) and is not in
 `ALL_WORKLOADS`; run it directly if wanted.
 
 Every implementation prints **exactly one** stdout line `RESULT=<int>` (all
@@ -73,6 +74,7 @@ all languages and are the single source of truth:
 | `analytics`| Record-array data processing with the non-fused combinators: `partition`, `sortBy`, `slice`, `groupBy`, `minBy` | ROWS=60000, ROUNDS=600, TOP=500 | `17617927848` |
 | `csvparse` | String processing: build a CSV with interpolation + `join`, `split` lines and fields, parse ints, `charCode` scan, build output strings | ROWS=20000, ROUNDS=300 | `79133736` |
 | `hashjoin` | Hash-map heavy: join an event stream against a customer table with an integer-keyed map and string-keyed read-modify-write totals | CUSTOMERS=60000, EVENTS=32000000 | `40288022443` |
+| `lists` | Everyday list and iteration operations over numbers, strings and records, on many short lists and on long ones | REPS=570, SHORTS=1000, NUMBERS=5000, WORDS=2000, ROUNDS=88, PARTICLES=50000, PRODUCTS=20000, SHORT_RECORDS=1000 | `788622534` |
 
 Workload sizes are chosen so the Lin build runs roughly 1-2 s (on the reference
 development machine) and the fastest compiled language (Lin, Rust or Go) runs for at
@@ -206,6 +208,20 @@ Per-workload checksum definitions:
   (state/1000) mod 1000`). A hit does a string-keyed read-modify-write
   (`totals["c<id>"] += amount`); a miss increments an integer-keyed counter
   (`id mod 1024`). `RESULT` folds both maps in a fixed order → `40288022443`.
+- **lists**: seed 4321 builds the stored lists once: 1000 short `Int32` lists of 8 to 16
+  items, 5000 numbers, 2000 six-letter words, 50000 `Particle` records (numbers and a
+  boolean) and 20000 `Product` records (numbers and two strings), plus a sorted copy of each
+  record list and 1000 short record lists taken from the sorted particles. Every repetition
+  draws a salt and folds each operation's result into `h = (h*31 + v) mod 1000000007`.
+  REPS=570 repetitions cover numbers and strings: map/filter/reduce chains, some/every/find
+  stopping at varying positions and scanning to the end, indexed callbacks (also after a
+  filter), sum/min/max, take/drop/slice, concat, reverse, zip, sliding, chunk, unique,
+  sortBy, indexOf/contains, flatMap and join. ROUNDS=88 rounds, about a third of Lin's time,
+  cover records: build with map, scans of one and several fields in creation and sorted
+  order, min/max by field, filter, some/every/find, sortBy, map to new records and to
+  numbers, flatMap, group by a string field, and one pass that updates `score` in place.
+  No scan of the sorted list reads `score`, so a sorted list that shares its records and one
+  that holds copies give the same result. → `788622534`.
 
 ## How to run
 
@@ -310,6 +326,19 @@ cell `MISMATCH` and adds a line to the correctness footer
    `graph.json`/`graph.txt` from disk, which charged the JSON-native languages a
    parse cost the plain-text readers never paid — a format asymmetry, removed here).
 10. **Same machine / same session only.**
+11. **lists: every language keeps the same lists and uses its natural record type.**
+    Numbers and strings use each language's usual pipeline (Rust iterators, Java streams,
+    C# LINQ, Go loops with `slices`, Nim `sequtils` and loops, JS array methods, Python
+    comprehensions). Records are stored **inline** in the list in Rust (`Vec<Particle>`,
+    `Vec<Product>`), Go (`[]Particle`), C# (`record struct` arrays) and Nim (`seq` of
+    `object`); their sorted copies are contiguous in sorted order, and filter and group
+    results copy the records (Rust's groups and short-list filter hold references). Java,
+    JS and Python store **references**, as Lin does today, so a sorted list points at
+    records scattered in creation order. Java uses a `record` for `Product`, and a final
+    class for `Particle` because a Java record cannot be updated in place. C# and Java times
+    include LINQ and stream set-up on many short lists, which is how such code is normally
+    written there, so `lists` measures that style and not the fastest loop each language
+    can do.
 
 ## Missing-toolchain behaviour
 
