@@ -1084,7 +1084,7 @@ fn lower_fused_total(
     if !matches!(list.ty(), Type::Array(elem) if *elem == *result_type) {
         return None;
     }
-    let (_, stages) = extract_fuse_chain(list, builder, ctx);
+    let (_, stages) = extract_fuse_chain(list, &Effects::default(), builder, ctx);
     // The fused loop builds each `flatMap` inner list, which costs far more than adding up the
     // finished list. A float fold that skips filtered elements waits on the previous addition for
     // every element, kept or not, and loses to adding up the finished list on large inputs.

@@ -29,6 +29,7 @@ pub use conv::{aliases_source, named_record_projection_is_fresh, nullable_record
 mod match_;
 mod narrowed_chain;
 mod func;
+mod effects;
 mod zip;
 pub use func::cell_content_kind;
 
@@ -41,6 +42,7 @@ pub(crate) use combinator::*;
 pub(crate) use packed_source::*;
 pub(crate) use match_::*;
 pub(crate) use func::*;
+pub(crate) use effects::*;
 pub(crate) use zip::*;
 
 /// Entry point: lower a TypedModule to a LinModule, plus any monomorphization diagnostics
@@ -132,6 +134,10 @@ pub fn lower_entry_module_with_imports(
     let mut ctx = LowerCtx::new();
     ctx.thread_visible = module.thread_visible.iter().copied().collect();
     ctx.replaced_syms = replaced_symbols(replaced);
+    // A mocked export is not the body the module declares.
+    if replaced.is_empty() {
+        ctx.effects = EffectIndex::new(module, imports);
+    }
     ctx.intrinsics = module.intrinsics.clone();
 
     // Allocate the main function id FIRST so it is FuncId(0): codegen names the
@@ -714,6 +720,9 @@ pub fn lower_import_module_with_imports(
     let mut ctx = LowerCtx::new();
     ctx.thread_visible = module.thread_visible.iter().copied().collect();
     ctx.replaced_syms = replaced_symbols(all_replaced);
+    if all_replaced.is_empty() {
+        ctx.effects = EffectIndex::new(module, imports);
+    }
     ctx.intrinsics = module.intrinsics.clone();
 
     // Pre-assign a FuncId + mangled symbol name to every top-level function so sibling
@@ -973,6 +982,8 @@ pub(crate) struct LowerCtx {
     functions: Vec<LinFunction>,
     pending_functions: Vec<LinFunction>,
     func_counter: u32,
+    /// What each function may do that another step of a combinator chain could see.
+    effects: EffectIndex,
     /// Bindings made by lowering itself, numbered far above any source slot.
     synthetic_slots: usize,
     /// Sources `version_over_packed_source` has already decided to read tag-checked.
@@ -1160,6 +1171,7 @@ impl LowerCtx {
             functions: Vec::new(),
             pending_functions: Vec::new(),
             func_counter: 0,
+            effects: Default::default(),
             synthetic_slots: 0,
             tagged_source_slots: Default::default(),
             checked_source_slots: Default::default(),

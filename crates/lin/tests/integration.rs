@@ -459,6 +459,8 @@ mod queries;
 mod narrowing;
 #[path = "integration_topics/list_patterns.rs"]
 mod list_patterns;
+#[path = "integration_topics/chain_order.rs"]
+mod chain_order;
 
 struct TempProject(PathBuf);
 
