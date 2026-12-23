@@ -626,7 +626,7 @@ impl Checker {
             } else if let Some(Some(known)) = known_params.as_ref().and_then(|k| k.get(i)) {
                 known.clone()
             } else {
-                self.env.fresh_type_var()
+                self.inferred_param_type(&param.pattern)
             };
 
             let (name, name_span) = match &param.pattern {
@@ -1197,7 +1197,7 @@ impl Checker {
                 // fresh var below so the receiver can pin it.)
                 Type::TypeVar(u32::MAX)
             } else {
-                self.env.fresh_type_var()
+                self.inferred_param_type(&param.pattern)
             };
 
             let (name, name_span) = match &param.pattern {

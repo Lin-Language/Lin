@@ -5403,3 +5403,60 @@ fn test_a_literal_argument_finds_an_imported_overload() {
     ));
     assert_eq!(out, vec!["switch on switch off bool false"]);
 }
+
+#[test]
+fn test_an_unannotated_parameter_in_arithmetic_is_a_checker_error() {
+    for source in [
+        "val f = (a, b) => a - b\nprint(\"${f(5, 3)}\")",
+        "val f = (a, b) => a + b\nprint(f(\"x\", \"y\"))",
+        "val f = (a) => -a\nprint(\"${f(5)}\")",
+        "val f = (a, b) => a & b\nprint(\"${f(5000000000, 3000000000)}\")",
+        "val f = (a) => a << 40\nprint(\"${f(5000000000)}\")",
+        "val main = (): Null =>\n  val f = (a) => a - 1\n  print(\"${f(5)}\")\nmain()",
+        "val r = { \"f\": (a, b) => a - b }\nprint(\"${r[\"f\"](5, 3)}\")",
+        "val fs = [(a, b) => a - b]\nprint(\"${fs[0](5, 3)}\")",
+        "val make = () => (a, b) => a - b\nprint(\"${make()(5, 3)}\")",
+        "val f = (a, b) => a - b\nval f = (s: String) => s\nprint(\"${f(5, 3)}\")",
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{source}\n"));
+        assert!(err.contains("cannot infer the type of parameter `a`"), "{source}\n{err}");
+    }
+}
+
+#[test]
+fn test_a_later_use_of_an_unannotated_parameter_must_agree_with_the_first() {
+    for (body, uses) in [
+        ("a", "print(\"${f(5)}\")\nprint(f(\"x\"))"),
+        ("[a]", "print(\"${f(1.5)}\")\nprint(\"${f(true)}\")"),
+        ("a[\"x\"]", "print(\"${f({ \"x\": 1 })}\")\nprint(\"${f([1])}\")"),
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nval f = (a) => {body}\n{uses}\n"));
+        assert!(err.contains("Argument 1 has type"), "{body}\n{err}");
+    }
+}
+
+#[test]
+fn test_an_unannotated_parameter_is_typed_by_a_use_or_stays_dynamic() {
+    let proj = TempProject::new("unannotated_param_import", &[(
+        "lib.lin",
+        "export val same = (a) => a\nexport val join = (a, b) => \"${a}${b}\"\n",
+    )]);
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ map }} from "std/iter"
+import {{ same, join }} from "{}"
+val early = () => sub(5, 3)
+val sub = (a, b) => a - b
+val even = (n) => if n == 0 then true else odd(n - 1)
+val odd = (n) => if n == 0 then false else even(n - 1)
+val dec = (a) => a - 1
+val keep = (a) => a
+val any: AnyVal = "s"
+print("${{early()}} ${{even(4)}}")
+print("${{[1, 2].map(dec)}} ${{keep(any)}}")
+print("${{same("x")}} ${{same(5)}} ${{join(1, "y")}}")
+"#,
+        proj.path("lib")
+    ));
+    assert_eq!(out, vec!["2 true", "[0, 1] s", "x 5 1y"]);
+}

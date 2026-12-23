@@ -1817,6 +1817,10 @@ impl Checker {
             }
             diag
         })?;
+        let ty = match ty {
+            Type::Function { .. } => self.resolve_inferred_params(ty),
+            _ => ty,
+        };
         let (var_scope_depth, info) = self.env.lookup_with_depth(name).unwrap();
         let slot = info.slot;
         // `lin_*` intrinsics are compiler-internal and must only be referenced from the trusted

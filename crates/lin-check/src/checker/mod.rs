@@ -17,6 +17,7 @@ mod helpers;
 mod join_narrow;
 mod is_proof;
 mod json_float;
+mod unannotated;
 pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval_bind};
 mod intrinsics;
 mod ops;
@@ -293,6 +294,11 @@ pub struct Checker {
     /// directly at its name span for LSP inlay hints, including UNUSED unannotated params (which
     /// `infer_ident` never records, since only USES populate `span_type_map`). Metadata-only.
     param_def_span_types: Vec<(Span, Type)>,
+    /// The type variables created for parameters that have neither an annotation nor a type from
+    /// their context, with each parameter's name and span. A use of the function solves them.
+    inferred_params: std::collections::HashMap<u32, (String, Span)>,
+    /// Those of `inferred_params` that belong to a function a `val` declares.
+    declared_inferred_params: std::collections::HashSet<u32>,
     /// (call span, result type) of every call whose result is a parameterised opaque handle
     /// (`worker(...)` → `Worker<Msg, Reply>`, ADR-040) with a type-variable argument. Re-checked
     /// after inference finishes: an argument still unsolved then (`val w = worker(n => n + 1, ...)`)
@@ -564,6 +570,8 @@ impl Checker {
             std_import_slots: std::collections::HashMap::new(),
             mocked_exports: std::collections::HashSet::new(),
             param_def_span_types: Vec::new(),
+            inferred_params: std::collections::HashMap::new(),
+            declared_inferred_params: std::collections::HashSet::new(),
             handle_calls: Vec::new(),
             binding_def_span_types: Vec::new(),
             next_lambda_id: 1,
@@ -854,8 +862,17 @@ impl Checker {
                 any_widened: crate::compat::widened_params().difference(&imported_widened).copied().collect(),
             };
             // Zonking pass: replace solved TypeVar nodes with their concrete types.
-            let subs = self.solved_type_vars.clone();
+            let mut subs = self.solved_type_vars.clone();
+            // A declared function's parameter that no use solved is dynamic, so an importer never sees an
+            // unsolved type. A callback's is left to the monomorphizer.
+            for id in &self.declared_inferred_params {
+                subs.entry(*id).or_insert(Type::TypeVar(u32::MAX));
+            }
             crate::zonk::zonk_module(&mut typed_module, &subs);
+            let stale = unannotated::stale_operators(&typed_module.statements, &self.inferred_params);
+            if !stale.is_empty() {
+                return Err(stale);
+            }
             if !self.lenient_json {
                 self.diagnostics.extend(json_float::warnings(&typed_module.statements));
             }
@@ -1605,7 +1622,13 @@ impl Checker {
                                     .resolve_type_with_number_in(t, &env_for_resolve)
                                     .map(Type::open_param)
                                     .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
-                                None => Type::TypeVar(self.env.next_slot() as u32),
+                                None => {
+                                    let ty = self.inferred_param_type(&p.pattern);
+                                    if let Type::TypeVar(id) = ty {
+                                        self.declared_inferred_params.insert(id);
+                                    }
+                                    ty
+                                }
                             };
                             param_types.push(ty);
                         }
