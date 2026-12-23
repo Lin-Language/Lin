@@ -1881,6 +1881,18 @@ Each parameter (a name, an optional `: Type`, an optional `= default`, or a dest
 
 Return types may be inferred where possible.
 
+A parameter with neither an annotation nor a type from its context (§14.5, a callback's expected
+type) takes its type from the first use of the function, and every later use must agree with it
+(a parameter that should take several types is a type parameter, `<T>(x: T) => …`). An empty array
+argument types nothing. A parameter no use types is dynamic, as is one given a default with `??`.
+The body is checked before any later use, so arithmetic on a parameter that a use would give a
+static type is a compile-time error asking for the annotation:
+
+```txt
+val sub = (a, b) => a - b
+sub(5, 3)              // error: cannot infer the type of parameter `a`
+```
+
 ```txt
 val add = (a: Int32, b: Int32) =>
   a + b

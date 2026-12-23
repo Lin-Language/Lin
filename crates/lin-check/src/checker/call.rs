@@ -1009,7 +1009,7 @@ impl Checker {
         })
     }
 
-    fn infer_call_as_typed(
+    pub(super) fn infer_call_checked(
         &mut self,
         func: &Expr,
         args: &[Expr],
