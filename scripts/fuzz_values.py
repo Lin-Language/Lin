@@ -2940,6 +2940,12 @@ def render(case, keep):
     return case["header"] + text + "\n", [(out, False)]
 
 
+def broke(returncode, log):
+    """Whether a failed build is the compiler's fault: a type error never says any of these."""
+    return returncode < 0 or any(sign in log for sign in (
+        "panicked", "LLVM", "Build failed", "internal component", "compiler bug", "undefined symbol", "undefined reference"))
+
+
 class Runner:
     def __init__(self, args):
         self.args = args
@@ -2984,7 +2990,7 @@ class Runner:
                     return "build-timeout", ""
                 if build.returncode != 0:
                     log = build.stdout + build.stderr
-                    if build.returncode < 0 or "panicked" in log or "LLVM" in log:
+                    if broke(build.returncode, log):
                         return "build-crash", log[-800:]
                     return "rejected", log[:800]
                 try:
@@ -3032,6 +3038,8 @@ def outcome(runner, text, tag, files=None):
                                capture_output=True, text=True, errors="replace", timeout=180, cwd=work)
         if build.returncode != 0:
             log = re.sub(r"\x1b\[[0-9;]*m", "", build.stdout + build.stderr)
+            if broke(build.returncode, log):
+                return "crash", log[-800:]
             found = re.search(r"(?m)^\S*Error.*$", log)
             return "refused", found.group(0) if found else log[:200]
         run = subprocess.run([out], env=runner.env, capture_output=True, text=True, errors="replace", timeout=20)
@@ -3052,6 +3060,10 @@ def over_refusals(case, runner, refs, tag):
 
     def judge(text, expect, files):
         new = outcome(runner, text, tag, files)
+        # A compiler that breaks has failed whatever the references do.
+        if new[0] == "crash":
+            symbol = re.search(r"undefined symbol `\w+`|panicked.*", new[1])
+            return "BUILD CRASH: %s" % (symbol.group(0) if symbol else new[1][-200:]), []
         if new[0] not in ("refused", "fault"):
             return None
         # Only the first outcome is what the model expects; the others are behaviour it merely tolerates.
@@ -3070,10 +3082,14 @@ def over_refusals(case, runner, refs, tag):
         found = []
         for key in case["probe"]:
             text, expect, unsound = case["build"]([key])
+            new = judge(text, expect, None)
+            if new and new[0].startswith("BUILD CRASH"):
+                found.append((new[0], [], text, None))
+                continue
             # Only the branch the value takes shows what a reference prints for this probe.
             if unsound or len(expect[0][0]) < 1 or not case["taken"](key):
                 continue
-            verdict = judge(text, expect, None)
+            verdict = new
             if verdict:
                 found.append((verdict[0], verdict[1], text, None))
         return found
