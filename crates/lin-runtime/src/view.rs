@@ -497,8 +497,11 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
             if held.tag == TAG_ARRAY && same_type(crate::shape::list_shape(held.payload as *const LinArray), target_shape.list) {
                 return None;
             }
-            // A record held as a map states no type, so it may be the very type: it stays shared.
-            if held.tag == TAG_MAP && crate::shape::map_shape(held.payload as *const LinMap).is_null() {
+            // A record held as a map stays shared when it was declared as this very type.
+            if held.tag == TAG_MAP
+                && (*target_shape).id != 0
+                && crate::shape::declared_record(held.payload as *const LinMap) == (*target_shape).id
+            {
                 return None;
             }
             return copy_containers(value, depth);

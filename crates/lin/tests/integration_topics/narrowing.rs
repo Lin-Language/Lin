@@ -1681,3 +1681,50 @@ print("${{s}}")
         assert_ne!(out[0], out[1], "{ty}: {out:?}");
     }
 }
+
+// A record held as a map whose owner was declared to hold more is copied, so the owner's later
+// writes never put another kind of value under the narrowed name.
+#[test]
+fn test_a_wider_owners_write_does_not_reach_a_recursive_record_narrowed_from_any_val() {
+    // (field of the owner, field tested, initial value, the owner's write, a read, its result)
+    let cases = [
+        ("Int32 | String", "Int32", "1", r#"s["n"] = "boom""#, r#"x["n"] + 1"#, "2"),
+        ("Int32 | Float64", "Int32", "1", r#"s["n"] = 2.5"#, r#"x["n"] + 1"#, "2"),
+        ("Int32 | Null", "Int32", "1", r#"s["n"] = null"#, r#"x["n"] + 1"#, "2"),
+        ("String | Null", "String", r#""a""#, r#"s["n"] = null"#, r#"x["n"].length()"#, "1"),
+        ("(Int32 | String)[]", "String[]", r#"["a"]"#, r#"s["n"] = [5]"#, r#"x["n"][0].length()"#, "1"),
+        (
+            r#"{ "a": Int32 | String }"#,
+            r#"{ "a": Int32 }"#,
+            r#"{ "a": 1 }"#,
+            r#"s["n"] = { "a": "boom" }"#,
+            r#"x["n"]["a"] + 1"#,
+            "2",
+        ),
+    ];
+    for (wide, narrow, init, write, read, expected) in cases {
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ length }} from "std/array"
+type Q = {{ "t": "q" }}
+type W = {{ "t": "p", "k": UW | Null, "n": {wide} }}
+type UW = W | Q
+type N = {{ "t": "p", "k": UN | Null, "n": {narrow} }}
+type UN = N | Q
+val s: W = {{ "t": "p", "k": null, "n": {init} }}
+val poke = (u: AnyVal): Null =>
+  {write}
+  return null
+val f = (v: AnyVal): Null =>
+  if v is N then
+    val x: N = v
+    poke(null)
+    print("${{{read}}}")
+  return null
+f(s)
+"#
+        ));
+        assert_eq!(out, vec![expected.to_string()], "{wide} as {narrow}");
+    }
+}

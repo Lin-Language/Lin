@@ -199,8 +199,12 @@ impl<'ctx> Codegen<'ctx> {
                     && Self::has_shape(element)
             }
             Type::Map { value, .. } => Self::has_shape(value),
-            // A tuple is stamped with its identity, by which a conversion knows it may be shared.
+            // A tuple is stamped with its identity, by which a conversion knows it may be shared, and
+            // so is a record held as a map.
             Type::FixedArray(_) => true,
+            Type::Object { .. } => Self::sealed_fields(ty).is_none() && Self::has_shape(ty),
+            Type::Named(name) => Type::alias_body(name)
+                .is_some_and(|body| matches!(body, Type::Object { .. }) && Self::takes_a_shape(&body)),
             Type::Union(members) => !Type::sum_type_eligible(ty) && members.iter().any(Self::takes_a_shape),
             _ => false,
         }
@@ -226,6 +230,14 @@ impl<'ctx> Codegen<'ctx> {
     /// Stamp the shape of `ty` on the boxed value `boxed`, a `ty` crossing between typed code and a
     /// dynamic value.
     pub(crate) fn emit_shape_stamp(&mut self, boxed: BasicValueEnum<'ctx>, ty: &Type) {
+        // A nullable record is declared as the record.
+        let ty = match ty {
+            Type::Union(members) => match &members.iter().filter(|m| !matches!(m, Type::Null)).collect::<Vec<_>>()[..] {
+                [only @ (Type::Object { .. } | Type::Named(_))] => *only,
+                _ => ty,
+            },
+            _ => ty,
+        };
         if !boxed.is_pointer_value() || !Self::takes_a_shape(ty) {
             return;
         }
