@@ -1559,6 +1559,8 @@ pub(crate) fn combinator_callee_name(expr: &TypedExpr, builder: &FuncBuilder, ct
     };
     Some(match trailing {
         "map" => "map",
+        // A record filter tests its source's storage, which a fused stage would skip.
+        "filter" if args.first().is_some_and(|a| crate::monomorphize::mentions_sealed(&a.ty())) => return None,
         "filter" => "filter",
         "reduce" => "reduce",
         "for" => "for",

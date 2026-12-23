@@ -8718,3 +8718,88 @@ fn test_a_list_held_as_anyval_is_accepted_as_strings_only_when_it_holds_strings(
         assert!(err.contains("an AnyVal value used as"), "{ty}: {err}");
     }
 }
+
+/// A `filter` of a record list keeps the list's own records, however the list is stored.
+#[test]
+fn test_record_filter_keeps_the_lists_own_records() {
+    let json_path = scratch("record_filter_identity.json");
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { writeFile, readJson } from "std/fs"
+import { filter, for } from "std/iter"
+import { push, length } from "std/array"
+type R = { "a": Int32 }
+type S = { "k": "s", "a": Int32 }
+type T = { "k": "t", "b": Int32 }
+type U = S | T
+val check = (xs: R[], min: Int32): Null =>
+  val kept = xs.filter(x => x["a"] > min)
+  kept[0]["a"] = kept[0]["a"] + 100
+  print(toString(xs))
+  print(toString(kept))
+  val all = xs.filter(x =>
+    x["a"] = x["a"] + 1
+    return x["a"] > 0
+  )
+  all[1]["a"] = all[1]["a"] + 1000
+  print(toString(xs))
+  print(toString(all))
+val union = (xs: U[], min: Int32): Null =>
+  val kept = xs.filter(u => match u["k"]
+    is "s" => u["a"] > min
+    else => true
+  )
+  print(toString(kept))
+writeFile("JSONPATH", "{\"r\": [[{\"a\": 1, \"b\": 5}, {\"a\": 4}, {\"a\": 2}]]}")
+val doc: AnyVal = readJson("JSONPATH")
+val rows: AnyVal = doc["r"]
+val recordRow = (v: AnyVal): R[] =>
+  val kept: R[][] = []
+  val view: AnyVal = kept
+  push(view, v[0])
+  return kept[0]
+check(recordRow(rows), 1)
+check([{ "a": 1 }, { "a": 4 }, { "a": 2 }], 1)
+var built: R[] = []
+push(built, { "a": 1 })
+push(built, { "a": 4 })
+push(built, { "a": 2 })
+check(built, 1)
+union([{ "k": "s", "a": 1 }, { "k": "t", "b": 2 }, { "k": "s", "a": 9 }], 3)
+"#
+    .replace("JSONPATH", &json_path.display().to_string());
+    let lists = [
+        r#"[{"a": 1}, {"a": 104}, {"a": 2}]"#,
+        r#"[{"a": 104}, {"a": 2}]"#,
+        r#"[{"a": 2}, {"a": 1105}, {"a": 3}]"#,
+        r#"[{"a": 2}, {"a": 1105}, {"a": 3}]"#,
+    ];
+    let mut want = lists.repeat(3);
+    want.push(r#"[{"k": "t", "b": 2}, {"k": "s", "a": 9}]"#);
+    assert_eq!(run_rc_strict(&src), want);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_record_filter_splices_a_literal_predicate() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter, range, map } from "std/iter"
+import { length } from "std/array"
+type R = { "a": Int32 }
+val keptCount = (xs: R[], min: Int32): Int32 => length(xs.filter(x => x["a"] > min))
+val rows: R[] = range(0, 10).map(i => { "a": i })
+print(toString(keptCount(rows, 2) + keptCount(rows, 5)))
+"#,
+    );
+    let body: Vec<&str> = ir
+        .lines()
+        .skip_while(|l| !(l.starts_with("define") && l.contains("@keptCount(")))
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(!body.is_empty(), "keptCount was not found:\n{ir}");
+    assert!(!body.iter().any(|l| l.contains("@\"filter$")), "the record filter was not spliced:\n{}", body.join("\n"));
+}

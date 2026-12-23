@@ -604,6 +604,9 @@ pub(crate) fn lower_intrinsic_call(
     if let Some(out) = version_over_packed_source(name, args, result_type, builder, ctx) {
         return out;
     }
+    if let Some(out) = version_over_record_source(name, args, result_type, builder, ctx) {
+        return out;
+    }
     match name {
         "lin_range" => return lower_range(args, builder, ctx),
         "lin_for" => return lower_for(args, builder, ctx),

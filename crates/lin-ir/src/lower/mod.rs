@@ -994,6 +994,8 @@ pub(crate) struct LowerCtx {
     tagged_source_slots: std::collections::HashSet<usize>,
     /// Bindings of a number list whose every combinator read tests the buffer's tag.
     checked_source_slots: std::collections::HashSet<usize>,
+    /// Bindings of a record list whose storage `version_over_record_source` is testing.
+    records_source_slots: std::collections::HashSet<usize>,
     intrinsics: HashMap<usize, String>,
     global_fn_slots: HashMap<usize, FuncId>,
     /// Top-level function slot → its DECLARED parameter types (the resolved types the callee's body
@@ -1179,6 +1181,7 @@ impl LowerCtx {
             synthetic_slots: 0,
             tagged_source_slots: Default::default(),
             checked_source_slots: Default::default(),
+            records_source_slots: Default::default(),
             intrinsics: HashMap::new(),
             global_fn_slots: HashMap::new(),
             global_fn_params: HashMap::new(),
