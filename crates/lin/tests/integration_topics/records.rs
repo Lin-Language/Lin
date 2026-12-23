@@ -10667,3 +10667,84 @@ v["a"] = "one"
 "#);
     assert!(kind.contains("record field `a`") && kind.contains("`T.fromJson(value)`"), "{kind}");
 }
+
+// A local bound to a nested record of a record parameter is the caller's record, also when the
+// caller's record has more fields than the parameter declares (#1135).
+#[test]
+fn test_a_write_through_a_local_bound_to_a_narrower_nested_record_reaches_it() {
+    check_shared(
+        r##"import { print } from "std/io"
+type W = { "r": { "n": Int32, "z": Int32 } }
+val put = (h: { "r": { "n": Int32 } }): Null =>
+  val r = h["r"]
+  r["n"] = 50
+  return null
+val des = (h: { "r": { "n": Int32 } }): Null =>
+  val { r } = h
+  r["n"] = 51
+  return null
+val par = ({ r }: { "r": { "n": Int32 } }): Null =>
+  r["n"] = 52
+  return null
+val wr = (r: { "n": Int32 }) => r["n"] = 53
+val call = (h: { "r": { "n": Int32 } }): Null =>
+  wr(h["r"])
+  return null
+val w: W = { "r": { "n": 1, "z": 2 } }
+put(w)
+print(w["r"])
+des(w)
+print(w["r"])
+par(w)
+print(w["r"])
+call(w)
+print(w["r"])
+"##,
+        &[r#"{"n": 50, "z": 2}"#, r#"{"n": 51, "z": 2}"#, r#"{"n": 52, "z": 2}"#, r#"{"n": 53, "z": 2}"#],
+    );
+}
+
+#[test]
+fn test_aliases_and_closures_of_a_narrower_nested_record_write_the_record() {
+    check_shared(
+        r##"import { print } from "std/io"
+import { keys } from "std/object"
+import { range, for, map } from "std/iter"
+type W = { "r": { "n": Int32, "s": String, "z": Int32 }, "k": Int32 }
+val bumpI = (x: { "n": Int32 }) => x["n"] = x["n"] + 1
+val show = <T>(h: { "r": { "n": Int32, "s": String }, "k": T }): String =>
+  val r = h["r"]
+  val alias = r
+  alias["n"] = alias["n"] + 1
+  val inc = () => r["n"] = r["n"] + 1
+  inc()
+  range(0, 3).for(i => r["n"] = r["n"] + 1)
+  if h["r"]["n"] > 0 then
+    val again = h["r"]
+    again["n"] = again["n"] + 1
+    bumpI(again)
+    bumpI(alias)
+  return "${r} ${keys(alias)} ${r["n"]} ${[r].map(x => x["s"])} ${r == { "n": r["n"], "s": r["s"] }}"
+val reader = (h: { "r": { "n": Int32, "s": String } }): { "n": Int32, "s": String } =>
+  val r = h["r"]
+  return r
+val des = ({ r }: { "r": { "n": Int32, "s": String } }): String =>
+  val other = r
+  other["n"] = other["n"] + 1
+  bumpI(r)
+  return "${r} ${other}"
+val w: W = { "r": { "n": 0, "s": "s${1}", "z": 9 }, "k": 1 }
+var last = ""
+range(0, 100).for(i => last = "${show(w)} | ${reader(w)} | ${des(w)}")
+print(last)
+print(w)
+val l: W[] = [w]
+l.for(x => print(show(x)))
+"##,
+        &[
+            r#"{"n": 998, "s": "s1"} ["n", "s"] 998 ["s1"] true | {"n": 998, "s": "s1"} | {"n": 1000, "s": "s1"} {"n": 1000, "s": "s1"}"#,
+            r#"{"r": {"n": 1000, "s": "s1", "z": 9}, "k": 1}"#,
+            r#"{"n": 1008, "s": "s1"} ["n", "s"] 1008 ["s1"] true"#,
+        ],
+    );
+}

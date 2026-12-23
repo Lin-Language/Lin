@@ -1191,6 +1191,7 @@ fn monomorphize_inner(
         let generic_sites = collect_generic_operand_sites(&func);
         subst_expr(&mut func, &subs);
         prune_dead_type_arms(&mut func);
+        share_narrowed_records(&mut func, &state);
         if let TypedExpr::Function { name, body, .. } = &mut func {
             *name = Some(spec_name.clone());
             // Rename inner named closures (e.g. `val inner = () => …` inside the generic body) so
@@ -5264,6 +5265,152 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         let span = expr.span();
         let inner = std::mem::replace(expr, TypedExpr::NullLit(span));
         *expr = TypedExpr::Coerce { expr: Box::new(inner), from: natural, to: declared, span };
+    }
+}
+
+/// A record parameter specialised at a caller layout reads a nested record the caller types with more
+/// fields through a conversion to the declared record, which is a copy. A local bound to such a read,
+/// or a function with a record parameter given one, keeps the caller's record instead, so a write
+/// reaches it; any other use of the local converts it there.
+fn share_narrowed_records(expr: &mut TypedExpr, state: &MonoState<'_>) {
+    for_each_child_mut(expr, &mut |c| share_narrowed_records(c, state));
+    match expr {
+        TypedExpr::Call { func, args, .. } => {
+            let TypedExpr::LocalGet { slot, .. } = func.as_ref() else { return };
+            let slot = state.aliases.get(slot).copied().unwrap_or(*slot);
+            let Some(TypedExpr::Function { params, .. }) = state.generics.get(&slot).map(|g| &g.func) else { return };
+            for (arg, p) in args.iter_mut().zip(params.iter()) {
+                if lin_check::compat::record_bound_of(&p.ty).is_some() && narrowed_read(arg).is_some() {
+                    let span = arg.span();
+                    let TypedExpr::Coerce { expr: read, .. } = std::mem::replace(arg, TypedExpr::NullLit(span)) else { unreachable!() };
+                    *arg = *read;
+                }
+            }
+        }
+        TypedExpr::Block { stmts, expr: tail, .. } => {
+            for i in 0..stmts.len() {
+                let mut bound: Vec<(usize, Type, Type)> = Vec::new();
+                match &mut stmts[i] {
+                    TypedStmt::Val { slot, value, ty, annotated: false, .. } => {
+                        if let Some((natural, declared)) = narrowed_read(value) {
+                            let span = value.span();
+                            let TypedExpr::Coerce { expr: read, .. } = std::mem::replace(value, TypedExpr::NullLit(span)) else { unreachable!() };
+                            *value = *read;
+                            *ty = natural.clone();
+                            bound.push((*slot, natural, declared));
+                        }
+                    }
+                    TypedStmt::Destructure { value, fields, .. } => {
+                        let source = value.ty();
+                        for (name, slot, fty) in fields.iter_mut() {
+                            let Some(natural) = natural_field_type(&source, name) else { continue };
+                            if is_narrowing(&natural, fty) {
+                                let declared = std::mem::replace(fty, natural.clone());
+                                bound.push((*slot, natural, declared));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for (slot, natural, declared) in bound {
+                    read_narrowed_seq(&mut stmts[i + 1..], tail, slot, &natural, &declared, state);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `value` is a record read at a layout with more fields than, and then converted to, a record
+/// declaring some of them at the same types.
+fn narrowed_read(value: &TypedExpr) -> Option<(Type, Type)> {
+    let TypedExpr::Coerce { expr, from, to, .. } = value else { return None };
+    (matches!(expr.as_ref(), TypedExpr::Index { .. }) && is_narrowing(from, to)).then(|| (from.clone(), to.clone()))
+}
+
+fn is_narrowing(natural: &Type, declared: &Type) -> bool {
+    let (Type::Object { fields: nf, sealed: true, .. }, Type::Object { fields: df, sealed: true, .. }) = (natural, declared) else { return false };
+    nf != df && df.iter().all(|(k, t)| nf.get(k) == Some(t))
+}
+
+fn read_narrowed_seq(stmts: &mut [TypedStmt], tail: &mut TypedExpr, slot: usize, natural: &Type, declared: &Type, state: &MonoState<'_>) {
+    for i in 0..stmts.len() {
+        // An alias is the same record.
+        let alias = match &mut stmts[i] {
+            TypedStmt::Val { slot: alias, value: TypedExpr::LocalGet { slot: s, ty: read, .. }, ty, annotated: false, .. } if *s == slot => {
+                *read = natural.clone();
+                *ty = natural.clone();
+                Some(*alias)
+            }
+            _ => None,
+        };
+        match alias {
+            Some(alias) => read_narrowed_seq(&mut stmts[i + 1..], tail, alias, natural, declared, state),
+            None => for_each_child_stmt_mut(&mut stmts[i], &mut |c| read_narrowed(c, slot, natural, declared, state)),
+        }
+    }
+    read_narrowed(tail, slot, natural, declared, state);
+}
+
+/// Retype the reads of `slot`, which now holds the caller's record at `natural`: a field access or a
+/// call to a function with a record parameter uses it as it is, anything else converts it.
+fn read_narrowed(expr: &mut TypedExpr, slot: usize, natural: &Type, declared: &Type, state: &MonoState<'_>) {
+    let is_slot = |e: &TypedExpr| matches!(e, TypedExpr::LocalGet { slot: s, .. } if *s == slot);
+    let retype = |e: &mut TypedExpr| {
+        if let TypedExpr::LocalGet { ty, .. } = e {
+            *ty = natural.clone();
+        }
+    };
+    match expr {
+        TypedExpr::LocalGet { slot: s, span, .. } if *s == slot => {
+            let span = *span;
+            retype(expr);
+            let read = std::mem::replace(expr, TypedExpr::NullLit(span));
+            *expr = TypedExpr::Coerce { expr: Box::new(read), from: natural.clone(), to: declared.clone(), span };
+        }
+        TypedExpr::Index { object, key, .. } if is_slot(object) => {
+            retype(object);
+            read_narrowed(key, slot, natural, declared, state);
+        }
+        TypedExpr::FieldGet { object, .. } if is_slot(object) => retype(object),
+        TypedExpr::IndexSet { object, key, value, obj_ty, .. } if is_slot(object) => {
+            retype(object);
+            *obj_ty = natural.clone();
+            read_narrowed(key, slot, natural, declared, state);
+            read_narrowed(value, slot, natural, declared, state);
+        }
+        TypedExpr::Call { func, args, .. } => {
+            read_narrowed(func, slot, natural, declared, state);
+            let params = match func.as_ref() {
+                TypedExpr::LocalGet { slot: f, .. } => {
+                    match state.generics.get(&state.aliases.get(f).copied().unwrap_or(*f)).map(|g| &g.func) {
+                        Some(TypedExpr::Function { params, .. }) => Some(params),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            for (i, arg) in args.iter_mut().enumerate() {
+                let shares = params.and_then(|p| p.get(i)).is_some_and(|p| lin_check::compat::record_bound_of(&p.ty).is_some());
+                if shares && is_slot(arg) {
+                    retype(arg);
+                } else {
+                    read_narrowed(arg, slot, natural, declared, state);
+                }
+            }
+        }
+        TypedExpr::Function { captures, body, .. } => {
+            let mut captured = false;
+            for capture in captures.iter_mut().filter(|c| c.outer_slot == slot) {
+                capture.ty = natural.clone();
+                captured = true;
+            }
+            if captured {
+                read_narrowed(body, slot, natural, declared, state);
+            }
+        }
+        TypedExpr::Block { stmts, expr: tail, .. } => read_narrowed_seq(stmts, tail, slot, natural, declared, state),
+        _ => for_each_child_mut(expr, &mut |c| read_narrowed(c, slot, natural, declared, state)),
     }
 }
 
