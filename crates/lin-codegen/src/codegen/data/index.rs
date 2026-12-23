@@ -679,7 +679,7 @@ impl<'ctx> Codegen<'ctx> {
         }
         // Array indexing when the object is an array type or the key is numeric (any int
         // width — e.g. an Int32 literal index like `lines[0]`, not just i64).
-        let record_with_int_key = matches!(obj_ty, Type::Object { .. }) && key.is_int_value();
+        let record_with_int_key = (matches!(obj_ty, Type::Object { .. }) || obj_repr.nullable_record_fields().is_some()) && key.is_int_value();
         let is_array_access = !record_with_int_key
             && (matches!(obj_ty, Type::Array(_) | Type::FixedArray(_))
                 || key_ty.is_numeric()
@@ -987,8 +987,16 @@ impl<'ctx> Codegen<'ctx> {
             }
             // The checker types a runtime-key read of `R | Null` as a union that includes Null, so the result is
             // always a pointer (boxed or nullable); a scalar here would have no representation for a null receiver.
-            if got.is_int_value() || got.is_float_value() {
-                panic!("codegen: runtime-key index on a nullable sealed record produced an unboxed scalar result ({:?})", result_ty);
+            // A scalar result means the checker has narrowed the receiver, so the null edge is never taken.
+            if got.is_int_value() {
+                let phi = self.builder.phi(got.into_int_value().get_type(), "nri_phi");
+                phi.add_incoming(&[(&got.into_int_value().get_type().const_zero(), null_b), (&got.into_int_value(), rec_exit)]);
+                return phi.as_basic_value();
+            }
+            if got.is_float_value() {
+                let phi = self.builder.phi(got.into_float_value().get_type(), "nri_phi");
+                phi.add_incoming(&[(&got.into_float_value().get_type().const_zero(), null_b), (&got.into_float_value(), rec_exit)]);
+                return phi.as_basic_value();
             }
             return got;
         }
@@ -1063,7 +1071,8 @@ impl<'ctx> Codegen<'ctx> {
                 // Any other layout: look the field up by name in the record's descriptor. Field names are
                 // strings even when the index-signature key is an integer-literal union
                 // (`{ DayOfWeek: V }` has fields "0".."6"), so an integer key is converted first.
-                let (key_str, int_key_str_to_release) = if key_ty.is_int_map_key() {
+                let int_key = key.is_int_value() || key_ty.is_int_map_key() || (Self::is_union_type(key_ty) && key_ty_is_int_literal_union(key_ty));
+                let (key_str, int_key_str_to_release) = if int_key {
                     // Extract the raw i64 value from the (possibly boxed) key and convert to string.
                     let i64_val = if key.is_int_value() {
                         self.builder.int_s_extend_or_bit_cast(key.into_int_value(), self.context.i64_type(), "sealed_dynk_i64")
@@ -1092,17 +1101,12 @@ impl<'ctx> Codegen<'ctx> {
                 if int_key_str_to_release {
                     self.builder.call(self.rt.string_release, &[key_str.into()], "");
                 }
-                // A union result IS the `owned` +1 box: the lowerer registers it owned with no follow-up clone
-                // (`lower::expr`, `obj_ty_is_sealed && is_union_ty(result)`; `rc_exact::index_result_fresh`).
-                // Any other result type is unboxed out of it and the lowerer then takes its own reference (a
-                // borrowed read), so this +1 and its box shell are released here, after the unbox: the
-                // record (or the unboxed projection) keeps the payload alive.
-                if Self::is_union_type(result_ty) {
+                // Whatever the result type, the read hands back an owned value in that type's
+                // representation (`rc_exact::index_instr_fresh`).
+                if Self::is_union_type(result_ty) && !Self::raw_union_repr_result(result_ty) {
                     return owned;
                 }
-                let unboxed = self.unbox_tagged_val_to_type(owned, result_ty);
-                self.builder.call(self.rt.tagged_release, &[owned.into()], "");
-                return unboxed;
+                return self.finish_owned_union_box(owned, result_ty);
             }
             return ptr_ty.const_null().into();
         }

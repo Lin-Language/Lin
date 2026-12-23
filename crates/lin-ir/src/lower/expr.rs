@@ -2663,12 +2663,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 nonneg,
                 proven_inbounds: false,
             });
-            // A sealed record indexed by a NON-LITERAL key: codegen materializes the record to a
-            // boxed object, looks the key up, clones the (borrowed) result into a FRESH owned box and
-            // frees the temporary object — so `dst` is already an OWNED, container-independent value.
-            // Register it owned directly (the usual borrowed-interior CloneBox relocation does not
-            // apply: there is no live container to dangle off of).
-            if obj_ty_is_sealed && is_union_ty(result_type) {
+            // A sealed record indexed by a NON-LITERAL key: codegen reads the field by name and hands
+            // back an owned value of the result type, so `dst` needs no `CloneBox` or `Retain`.
+            if obj_ty_is_sealed {
                 return dst;
             }
             // A projection has VALUE (snapshot) semantics (ADR: projection is a value, not a

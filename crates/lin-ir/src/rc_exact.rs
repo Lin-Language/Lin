@@ -1185,20 +1185,15 @@ fn consume_if_heap(cx: &Cx, st: &mut State, t: Temp, block: &BasicBlock, sink: &
 /// string-key read (`lower::expr`, the `Index` arm: `union_str_key_owned`, `result_is_fresh_owned`).
 pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
     use crate::lower::{is_nullable_sealed_record, is_nullable_sum, is_sealed_scalar_array, is_sealed_scalar_repr};
-    if open_object_sealed_read(obj_ty, key_ty, result_ty) || open_record_slot_read(obj_ty, result_ty) {
+    // A packed sealed record that still reaches `Index` is read through a RUNTIME key (a constant key
+    // was fused to a field read): codegen reads the field by name and hands back an owned value of
+    // any type. This is the TYPE-level fact, for the passes that run before representations exist
+    // (lowerer, redundant-read). Passes that have `func.repr` (rc_insert, rc_exact) use
+    // `index_instr_fresh`, which gates the same case on the repr codegen actually dispatches on.
+    if is_sealed_scalar_repr(obj_ty) || open_object_sealed_read(obj_ty, key_ty, result_ty) || open_record_slot_read(obj_ty, result_ty) {
         return true;
     }
     if lin_check::classify::classify(result_ty).is_boxed_union() {
-        // A packed sealed record that still reaches `Index` is read through a RUNTIME key (a constant
-        // key was fused to a field read): codegen reads the field by name
-        // into a fresh +1 box (`compile_ir_index`, `lin_record_get_field`). The lowerer registers
-        // it owned on the same condition (`lower::expr`, `obj_ty_is_sealed && is_union_ty(result)`).
-        // This is the TYPE-level fact, for the passes that run before representations exist (lowerer,
-        // redundant-read). Passes that have `func.repr` (rc_insert, rc_exact) use `index_instr_fresh`,
-        // which gates the same case on the repr codegen actually dispatches on.
-        if is_sealed_scalar_repr(obj_ty) {
-            return true;
-        }
         // A string-key read of `R | Null` (raw or boxed receiver) hands back a fresh +1 box on every path; the
         // type-level passes (redundant-read) must not treat it as a borrowed interior pointer (#568).
         if is_nullable_sealed_record(obj_ty) && matches!(key_ty, Type::Str | Type::StrLit(_)) {
@@ -1295,8 +1290,11 @@ pub(crate) fn field_get_fresh(func: &LinFunction, object: Temp, obj_ty: &Type, f
 /// calling that fresh would have `rc_insert` free the map's own slot. `rc_insert` depends on this agreeing with codegen.
 pub(crate) fn index_instr_fresh(func: &LinFunction, object: Temp, obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
     use crate::lower::is_sealed_scalar_repr;
-    if is_sealed_scalar_repr(obj_ty) && lin_check::classify::classify(result_ty).is_boxed_union() {
-        return func.repr_of(object).packed_struct_fields().is_some();
+    // The receiver's static type may be narrowed from `R | Null` while its value stays the raw nullable
+    // record.
+    if is_sealed_scalar_repr(obj_ty) {
+        let repr = func.repr_of(object);
+        return repr.packed_struct_fields().is_some() || repr.nullable_record_fields().is_some();
     }
     // A `Record | Null` receiver carried as a BOX (not the raw nullable-record pointer): codegen counts the type as a
     // union (`is_boxed_union_codegen`) and takes the tag-dispatching string-key path, which normalises both the map and
@@ -1308,11 +1306,10 @@ pub(crate) fn index_instr_fresh(func: &LinFunction, object: Temp, obj_ty: &Type,
     {
         return true;
     }
-    // A RAW nullable record read through a runtime string key: codegen materialises the record and clones the entry
-    // into a fresh +1 box (`compile_ir_index`, #568).
+    // A RAW nullable record read through a runtime string key: codegen reads the field of a present record by name
+    // and hands back an owned value (`compile_ir_index`, #568).
     if crate::lower::is_nullable_sealed_record(obj_ty)
         && func.repr_of(object).nullable_record_fields().is_some()
-        && lin_check::classify::classify(result_ty).is_boxed_union()
         && matches!(key_ty, Type::Str | Type::StrLit(_))
     {
         return true;
