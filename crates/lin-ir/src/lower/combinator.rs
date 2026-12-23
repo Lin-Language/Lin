@@ -849,6 +849,7 @@ pub(crate) fn lower_from_json(
             target: Box::new(target.clone()),
             named_defs: named_defs.to_vec(),
             view: false,
+            from_file: false,
         },
         args: vec![boxed],
         ret_ty: result_type.clone(),

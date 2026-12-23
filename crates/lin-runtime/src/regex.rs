@@ -15,6 +15,7 @@
 //! The `regex` crate works in UTF-8 byte offsets internally; we translate byte→codepoint on
 //! the way out. For pure-ASCII text the two coincide and the translation is effectively free.
 
+use std::sync::Arc;
 use crate::array::{lin_array_alloc, lin_array_push_tagged};
 use crate::fs::{make_error_tagged, make_string, resolve_lin_str};
 use crate::map::{lin_map_alloc, map_store};
@@ -29,7 +30,7 @@ use regex::Regex;
 pub(crate) struct LinRegex {
     kind: u32,
     rc: std::sync::atomic::AtomicU32,
-    re: Regex,
+    re: Arc<Regex>,
 }
 
 /// Take one more reference on a `LinRegex` handle.
@@ -126,6 +127,10 @@ unsafe fn match_fields(s: &str, re: &Regex, caps: &regex::Captures) -> Vec<(&'st
     ]
 }
 
+thread_local! {
+    static COMPILED: crate::compiled_cache::Cache<Arc<Regex>> = const { crate::compiled_cache::Cache::new() };
+}
+
 /// Compile a pattern. Declared `=> Regex | Error`: on success returns a fresh `TAG_HANDLE` box
 /// owning the only reference to a new `LinRegex`; on an invalid pattern, the canonical
 /// `{type:error,message}` value.
@@ -135,7 +140,7 @@ pub unsafe extern "C" fn lin_regex_compile(pattern: *const u8) -> *mut u8 {
         Some(s) => s,
         None => return make_error_tagged("regex: invalid pattern string"),
     };
-    match Regex::new(&pat) {
+    match COMPILED.with(|cache| cache.get(&pat, || Regex::new(&pat).map(Arc::new))) {
         Ok(re) => {
             let h = Box::into_raw(Box::new(LinRegex {
                 kind: crate::async_rt::HANDLE_KIND_REGEX,
