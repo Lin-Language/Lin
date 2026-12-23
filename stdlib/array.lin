@@ -27,7 +27,7 @@ import { for, concat, reduce, range } from "std/iter"
 // Append `item` to the end of `arr`, mutating it in place. The primitive for building up an
 // accumulator (`val acc: Int32[] = []; xs.for(x => acc.push(x))`).
 // @param arr   the array to mutate; its element type pins `T` for element checking.
-// @param item  the element to append; must be assignable to `T` (`push(intArr, "s")` is a compile error).
+// @param item  the element to append; must be assignable to `T` (`push(intArr, "s")` is a compile error), and may be `null` only if `T` holds `null`.
 // @returns `null`.
 // @example val xs: Int32[] = []; xs.push(1); xs.push(2)   // xs: [1, 2]
 export val push = <T>(arr: T[], item: T): Null =>
@@ -115,7 +115,7 @@ export val reverse = <T>(arr: T[]): T[] =>
 // Write `item` into `arr` at index `idx`, mutating in place.
 // @param arr   the array to mutate.
 // @param idx   the slot to write, counted from 0; a negative index is out of bounds.
-// @param item  the element to store; must be assignable to `T`.
+// @param item  the element to store; must be assignable to `T`, and may be `null` only if `T` holds `null`.
 // @returns `null`.
 export val set = <T>(arr: T[], idx: Int32, item: T): Null =>
   arr[idx] = item
