@@ -1593,6 +1593,7 @@ pub(crate) fn index_named_rows(b: &mut Vec<u8>) {
 }
 
 /// The `(offset, nkind, nested)` row of the field named `key` in a NamedDesc.
+#[inline(always)]
 pub(crate) unsafe fn record_find_field(named_desc: *const u8, key: &[u8]) -> Option<(u32, u32, *const u8)> {
     if named_desc.is_null() {
         return None;
@@ -1615,6 +1616,7 @@ pub(crate) unsafe fn record_find_field(named_desc: *const u8, key: &[u8]) -> Opt
     None
 }
 
+#[inline(never)]
 unsafe fn find_indexed_field(named_desc: *const u8, index: *const u8, key: &[u8]) -> Option<(u32, u32, *const u8)> {
     let mask = (index as *const u32).read_unaligned() as usize;
     let mut at = lin_common::hash::hash_word(key) as usize & mask;
