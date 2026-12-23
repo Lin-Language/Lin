@@ -564,9 +564,11 @@ pub(crate) fn alias_pair(func: &LinFunction, instr: &Instruction) -> Option<(Tem
 
 /// A `Coerce` whose result is the same counted value as its source: one alias class.
 fn coerce_is_one_class(func: &LinFunction, src: Temp, from_ty: &Type, to_ty: &Type) -> bool {
+    // A `S | Null` node narrowed to `S` is the same node, released through whichever of the two temps lives last.
+    let node_narrowing = crate::lower::is_nullable_sum(from_ty) && crate::repr::sum_type_eligible(to_ty);
     conv::aliases_source(from_ty, to_ty)
         && is_tracked_ty(from_ty)
-        && is_tracked_ty(to_ty)
+        && (is_tracked_ty(to_ty) || node_narrowing)
         && !conv::named_record_projection_is_fresh(from_ty, to_ty)
         && !conv::nullable_record_projection_is_fresh(&func.repr_of(src), from_ty, to_ty)
 }

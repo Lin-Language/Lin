@@ -1055,3 +1055,136 @@ still_nullable!(test_assignment_in_one_match_arm_does_not_narrow, "  match j\n  
 still_nullable!(test_right_of_and_does_not_narrow_what_follows, "  val y = j == \"y\" && m[k] != null\n  m[k].push(1)");
 still_nullable!(test_default_of_coalesce_does_not_narrow_what_follows, "  val y = m[j] ?? (m[k] = [1])\n  m[k].push(1)");
 still_nullable!(test_call_in_a_match_guard_drops_it_for_later_arms, "  if m[k] == null then m[k] = []\n  match j\n    is \"y\" when f(m, k, j) == null => null\n    else => m[k].push(1)");
+
+const UNION_PRELUDE: &str = r##"import { print } from "std/io"
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type S = C | Q
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex | Null }
+type Ex = Num | Neg
+"##;
+
+// #1225: a narrowed union read from a map passed the map's box on as a sum node.
+#[test]
+fn test_a_write_through_a_narrowed_union_map_read_reaches_the_map() {
+    for value in ["S", "S | Null"] {
+        let src = format!(
+            r##"{UNION_PRELUDE}val setS = (s: S): Null => match s
+  is C => s["r"] = 9
+  is Q => s["w"] = 9
+val m: {{ String: {value} }} = {{ "b": {{ "kind": "q", "w": 1 }} }}
+if m["b"] != null then setS(m["b"])
+print(m)
+"##
+        );
+        let want = [r#"{"b": {"kind": "q", "w": 9}}"#];
+        if let Some(out) = run_asan_case(&src, true, true) {
+            assert_eq!(out, want, "{value}");
+        }
+    }
+}
+
+// #1225
+#[test]
+fn test_a_narrowed_union_map_read_is_read_as_itself_by_a_callee() {
+    let src = format!(
+        r##"{UNION_PRELUDE}val show = (s: S): Null =>
+  match s
+    is C => print("c ${{s["r"]}}")
+    is Q => print("q ${{s["w"]}}")
+val m: {{ String: S | Null }} = {{ "b": {{ "kind": "q", "w": 1 }} }}
+val d: {{ String: {{ String: S | Null }} }} = {{ "a": m }}
+if m["b"] != null then show(m["b"])
+val i = d["a"]
+if i != null && i["b"] != null then show(i["b"])
+"##
+    );
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, ["q 1", "q 1"]);
+    }
+}
+
+#[test]
+fn test_writes_through_narrowed_unions_reach_the_container() {
+    let mut src = format!(
+        r##"{UNION_PRELUDE}val setS = (s: S): Null =>
+  match s
+    is C => s["r"] = s["r"] + 1
+    is Q => s["w"] = s["w"] + 1
+val touchS = (s: S): Boolean =>
+  setS(s)
+  return true
+val setE = (e: Ex): Null =>
+  match e
+    is Num => e["v"] = e["v"] + 1
+    is Neg => e["x"] = {{ "k": "num", "v": 7 }}
+val touchE = (e: Ex): Boolean =>
+  setE(e)
+  return true
+val mkS = (): S => {{ "kind": "c", "r": 1 }}
+val mkE = (): Ex => {{ "k": "neg", "x": {{ "k": "num", "v": 1 }} }}
+val mkN = (): Ex => {{ "k": "num", "v": 1 }}
+"##
+    );
+    let mut want = Vec::new();
+    let values = [
+        ("sum", "S", "mkS()", "S", r#"{"kind": "c", "r": 2}"#),
+        ("rec", "Ex", "mkE()", "E", r#"{"k": "neg", "x": {"k": "num", "v": 7}}"#),
+        ("num", "Ex", "mkN()", "E", r#"{"k": "num", "v": 2}"#),
+    ];
+    for (vn, ty, mk, suffix, after) in values {
+        let (w, t) = (format!("set{suffix}"), format!("touch{suffix}"));
+        for nullable in ["", " | Null"] {
+            for place in ["map", "field", "nested"] {
+                if place == "field" && nullable.is_empty() {
+                    continue;
+                }
+                let v = format!("{ty}{nullable}");
+                let (decl, p, shown) = match place {
+                    "map" => (format!(r#"val o: {{ String: {v} }} = {{ "b": {mk} }}"#), r#"o["b"]"#, format!(r#"{{"b": {after}}}"#)),
+                    "field" => (format!(r#"val o: {{ "b": {v} }} = {{ "b": {mk} }}"#), r#"o["b"]"#, format!(r#"{{"b": {after}}}"#)),
+                    _ => (
+                        format!(r#"val o: {{ String: {{ String: {v} }} }} = {{ "a": {{ "b": {mk} }} }}"#),
+                        r#"o["a"]["b"]"#,
+                        format!(r#"{{"a": {{"b": {after}}}}}"#),
+                    ),
+                };
+                let facts: [(&str, Vec<String>); 8] = [
+                    ("iff", vec![format!("if {p} != null then {w}({p})")]),
+                    ("bound", vec![format!("val y = {p}"), format!("if y != null then {w}(y)")]),
+                    ("early", vec![format!("if {p} == null then return null"), format!("{w}({p})")]),
+                    ("match", vec![format!("match {p}"), "  is Null => null".into(), format!("  else => {w}({p})")]),
+                    ("and", vec![format!(r#"if {p} != null && {t}({p}) then print("t")"#)]),
+                    ("coal", vec![format!("val y = {p} ?? {mk}"), format!("{w}(y)")]),
+                    ("assign", vec![format!("{p} = {mk}"), format!("{w}({p})")]),
+                    ("create", vec![format!("if {p} == null then {p} = {mk}"), format!("{w}({p})")]),
+                ];
+                for (fact, mut body) in facts {
+                    // Storing into a `| Null` sum field corrupts it, with or without a narrowing.
+                    if place == "field" && fact == "assign" && ty == "Ex" {
+                        continue;
+                    }
+                    if place == "nested" && (fact == "assign" || fact == "create") {
+                        let inner: Vec<String> = body.iter().map(|l| l.replace(r#"o["a"]["b"]"#, r#"i["b"]"#)).collect();
+                        body = vec![r#"val i = o["a"]"#.into(), "if i == null then return null".into()];
+                        body.extend(inner);
+                    }
+                    let name = format!("{vn}{}_{place}_{fact}", if nullable.is_empty() { "" } else { "N" });
+                    src.push_str(&format!("val {name} = (): Null =>\n  {decl}\n"));
+                    for line in body {
+                        src.push_str(&format!("  {line}\n"));
+                    }
+                    src.push_str(&format!("  print(\"{name} ${{o}}\")\n{name}()\n"));
+                    if fact == "and" {
+                        want.push("t".to_string());
+                    }
+                    want.push(format!("{name} {shown}"));
+                }
+            }
+        }
+    }
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, want);
+    }
+}

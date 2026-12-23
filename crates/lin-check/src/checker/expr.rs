@@ -1936,15 +1936,6 @@ impl Checker {
             .is_some_and(|rest| self.drop_resolved(&rest) == self.drop_resolved(&fact.ty))
     }
 
-    /// `V | Null`, when `object` is a map of a union `V` and the narrowed read is of that whole union.
-    fn stored_union_read_type(&self, object: &Type, narrowed: &Type) -> Option<Type> {
-        let resolve = |t: &Type| self.resolve_named_body(t).unwrap_or_else(|| t.clone());
-        let Type::Map { value, .. } = resolve(object) else { return None };
-        let value = resolve(&value);
-        (matches!(value, Type::Union(_)) && !type_mentions_null(&value) && resolve(narrowed) == value)
-            .then(|| Type::flatten_union(vec![value, Type::Null]))
-    }
-
     pub(crate) fn infer_index(&mut self, object: &Expr, key: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
         let coalesced = std::mem::take(&mut self.coalesced_read);
         let typed_obj = self.infer_expr(object)?;
@@ -1959,13 +1950,6 @@ impl Checker {
             Some((narrowed, None)) => {
                 if let Some(read) = self.stored_field_read(&typed_obj, object, &typed_key, &narrowed, span) {
                     return Ok(read);
-                }
-                // A union read from a map keeps the map's representation, so it is read as stored and
-                // the narrowing converts it.
-                let stored = self.stored_union_read_type(&typed_obj.ty(), &narrowed);
-                if let Some(stored) = stored {
-                    let read = TypedExpr::Index { object: Box::new(typed_obj), key: Box::new(typed_key), result_type: stored.clone(), span };
-                    return Ok(TypedExpr::Coerce { expr: Box::new(read), from: stored, to: narrowed, span });
                 }
                 return Ok(TypedExpr::Index {
                     object: Box::new(typed_obj),

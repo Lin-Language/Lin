@@ -2319,6 +2319,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 let read = TypedExpr::Index { object: object.clone(), key: key.clone(), result_type: stored.clone(), span: expr.span() };
                 return lower_expr(&convert_read(read, stored, result_type), builder, ctx);
             }
+            if let Some(stored) = narrowed_union_map_read(object, result_type) {
+                // Bound before it is converted, so that the reference the read gives is released.
+                let (slot, span) = (ctx.fresh_slot(), expr.span());
+                let read = TypedExpr::Index { object: object.clone(), key: key.clone(), result_type: stored.clone(), span };
+                let bind = TypedStmt::Val { slot, name: None, value: read, ty: stored.clone(), annotated: false, span };
+                let narrowed = convert_read(TypedExpr::LocalGet { slot, ty: stored.clone(), span }, stored, result_type);
+                let block = TypedExpr::Block { stmts: vec![bind], expr: Box::new(narrowed), ty: result_type.clone(), span };
+                return lower_expr(&block, builder, ctx);
+            }
             if let TypedExpr::StringLit(name, _, _) = key.as_ref() {
                 if let Some(stored) = differently_typed_record_field(object, name, result_type) {
                     let read = TypedExpr::Index { object: object.clone(), key: key.clone(), result_type: stored.clone(), span: expr.span() };
@@ -3717,6 +3726,18 @@ fn narrowed_union_elem_read(object: &TypedExpr, result_type: &Type) -> Option<Ty
         return None;
     }
     Some(elem.as_ref().clone())
+}
+
+/// `V | Null`, what a map of a union `V` holds, when a read of it is typed as a union without `Null`
+/// (`m[k]` after `m[k] != null`): the two are different representations, so the read is made at the
+/// stored type and then converted.
+fn narrowed_union_map_read(object: &TypedExpr, result_type: &Type) -> Option<Type> {
+    let Type::Map { value, .. } = object.ty() else { return None };
+    let Type::Union(read) = result_type else { return None };
+    if !matches!(value.as_ref(), Type::Union(_)) || read.contains(&Type::Null) {
+        return None;
+    }
+    Some(Type::flatten_union(vec![*value, Type::Null]))
 }
 
 fn convert_read(read: TypedExpr, from: Type, to: &Type) -> TypedExpr {
