@@ -57,6 +57,8 @@ pub(crate) use zip::*;
 pub(crate) use block_search::*;
 pub(crate) use joined_ranges::*;
 pub(crate) use windows::*;
+pub(crate) use joined_ranges::peel_widening;
+pub(crate) use slice_view::{callee_name, is_reader};
 
 /// Entry point: lower a TypedModule to a LinModule, plus any monomorphization diagnostics
 /// (e.g. a generic call whose type parameters cannot be inferred). Diagnostics are empty for
@@ -1351,6 +1353,13 @@ pub(crate) struct FuncBuilder {
     flat_val_slots: std::collections::HashSet<usize>,
     /// The temps a `checked_source_slots` binding has been read into.
     checked_read_temps: std::collections::HashSet<Temp>,
+    /// The window loops of the function, and the windows bound now (`windows`).
+    window_loops: Vec<WindowLoop>,
+    windows: HashMap<usize, Window>,
+    /// The positions written in window reads, by the slot standing for each, and the temps holding
+    /// the positions in the source.
+    window_keys: HashMap<usize, (TypedExpr, Window)>,
+    inbounds_keys: std::collections::HashSet<Temp>,
     /// Blocks that are dead continuations after a diverging TailCall. They carry a fresh
     /// temp so `lower_expr` can return one, but control never reaches them; they must not
     /// become phi predecessors of an enclosing if/match merge.
@@ -1482,6 +1491,10 @@ impl FuncBuilder {
             intrinsic_slots,
             flat_val_slots: std::collections::HashSet::new(),
             checked_read_temps: Default::default(),
+            window_loops: Vec::new(),
+            windows: Default::default(),
+            window_keys: Default::default(),
+            inbounds_keys: Default::default(),
             diverged_blocks: std::collections::HashSet::new(),
             cell_slots: HashMap::new(),
             created_cells: Vec::new(),

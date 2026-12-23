@@ -85,6 +85,8 @@ pub enum Intrinsic {
     ArrayIsRecords,
     /// `(arr, start, end) -> T[]`: a fresh list of `arr[start..end]`, bounds clamped, sharing the elements.
     ListCopy,
+    /// The overlapping windows of width `args[1]` (at least 1) of the list `args[0]`, each a copy.
+    ListWindows,
     /// `(arr) -> T[]`: a fresh list of `arr`'s elements last to first.
     ListReversed,
     /// `(a, n, m, b, n2, m2)`: a fresh list of a range of `a` followed by one of `b`, optionally reversed.
@@ -94,6 +96,9 @@ pub enum Intrinsic {
     ListView { range: ListRange },
     /// `(arr, i)`: element `i` unboxed, whether or not the buffer is packed with this kind.
     FlatArrayGetChecked(FlatElemKind),
+    /// Fault as an out-of-range list index does unless `args[0]` is a position in a list of length
+    /// `args[1]` (both `Int64`).
+    CheckIndex,
     FlatArrayGet(FlatElemKind),
     ObjectAlloc,
     ObjectSet,
