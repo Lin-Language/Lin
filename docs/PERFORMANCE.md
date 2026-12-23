@@ -861,6 +861,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Composing adjacent stream stages | Not built: ceiling 1.13x | Two extra stages cost 40 ns of 320 ns a line. |
 | Reading CSV rows by column index instead of building the row map | Not built: ceiling 1.3x | `recordRows({ columns })` against all columns; the rewrite needs every use of the row. |
 | Copying records into list order after `sortBy` (order-restoring output) | With the prefetch in place, a sorted-order copy gains nothing below ~1M records (they fit in cache). At 1M with numbers only it walks at 2.8 ns per element against 11.4, but the copy costs 31 ms and pays from the fourth walk; with `String` fields it walks at 26 against 28 and pays only after ~50 walks | Also doubles the records' memory and makes representation depend on the immutability fact. |
+| Branch-free `filter` over number lists (append always, `len += keep`) | With the length left in the list header it is slower almost everywhere (1000 elements, none kept: 12 to 35 ms for 40M elements; 1M all kept: 26 to 37); only an unpredictable 50% filter of a long list gains (47 to 38) | A version with the length in a register reached 0.48 ns per element against 1.2 at best, on the same narrow case. Predictable filters are what the branch is good at. |
 | Multi-core RAPTOR queries | 3x faster but intermittently racy | Declined: breaks like-for-like comparison and needs the whole graph frozen. |
 
 ---
