@@ -386,7 +386,7 @@ impl<'ctx> Codegen<'ctx> {
                 return ptr_ty.const_null().into();
             }
             let idx = if key.is_int_value() {
-                self.builder.int_s_extend_or_bit_cast(key.into_int_value(), self.context.i64_type(), "ir_anyidx")
+                self.array_index_to_i64(key, key_ty)
             } else {
                 self.unbox_value(key, &Type::Int64).into_int_value()
             };
@@ -1812,7 +1812,11 @@ impl<'ctx> Codegen<'ctx> {
                 Type::TypeVar(_) => key.is_int_value(),
                 _ => false,
             };
-            if array_dest {
+            if key.is_int_value() && Self::holds_anything(obj_ty) {
+                let idx = self.array_index_to_i64(key, key_ty);
+                self.emit_dynamic_int_set(obj, idx, boxed, &Type::TypeVar(u32::MAX));
+                self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            } else if array_dest {
                 let container = if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
                     obj
                 } else if obj.is_pointer_value() {
@@ -1970,7 +1974,11 @@ impl<'ctx> Codegen<'ctx> {
                     let k_tag = self.builder.call(self.rt.get_tag, &[key.into()], "iset_ktag").try_as_basic_value().unwrap_basic().into_int_value();
                     let is_i32 = self.builder.int_compare(IntPredicate::EQ, k_tag, i8t.const_int(TAG_INT32 as u64, false), "iset_k_i32");
                     let is_i64 = self.builder.int_compare(IntPredicate::EQ, k_tag, i8t.const_int(TAG_INT64 as u64, false), "iset_k_i64");
-                    let is_int = self.builder.or(is_i32, is_i64, "iset_k_int");
+                    let mut is_int = self.builder.or(is_i32, is_i64, "iset_k_int");
+                    if Self::holds_anything(obj_ty) {
+                        let is_u64 = self.builder.int_compare(IntPredicate::EQ, k_tag, i8t.const_int(TAG_UINT64 as u64, false), "iset_k_u64");
+                        is_int = self.builder.or(is_int, is_u64, "iset_k_anyint");
+                    }
                     let int_b = self.context.append_basic_block(llvm_fn, "iset_intk");
                     let str_b = self.context.append_basic_block(llvm_fn, "iset_strk");
                     let mrg = self.context.append_basic_block(llvm_fn, "iset_kmrg");
@@ -2004,11 +2012,28 @@ impl<'ctx> Codegen<'ctx> {
                         self.builder.position_at_end(imap_b);
                         self.emit_map_set_int(container, idx.into(), value, val_ty, &elem_ty, val_repr);
                         self.builder.unconditional_branch(mrg);
+                    } else if Self::holds_anything(obj_ty) {
+                        self.emit_dynamic_int_set(obj, idx, value, val_ty);
+                        self.builder.unconditional_branch(mrg);
                     } else {
                         self.emit_array_set_owned_box(container, idx, value, val_ty);
                         self.builder.unconditional_branch(mrg);
                     }
                     self.builder.position_at_end(str_b);
+                    if Self::holds_anything(obj_ty) {
+                        // Only a String may be read as one.
+                        let is_str = self.builder.int_compare(IntPredicate::EQ, k_tag, i8t.const_int(TAG_STR as u64, false), "iset_k_str");
+                        let ok_b = self.context.append_basic_block(llvm_fn, "iset_k_isstr");
+                        let bad_b = self.context.append_basic_block(llvm_fn, "iset_k_bad");
+                        self.builder.conditional_branch(is_str, ok_b, bad_b);
+                        self.builder.position_at_end(bad_b);
+                        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                        let bad_fn = self.get_or_declare_fn("lin_union_set_bad_key",
+                            self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                        self.builder.call(bad_fn, &[key.into()], "");
+                        self.builder.unconditional_branch(mrg);
+                        self.builder.position_at_end(ok_b);
+                    }
                     let key_str = self.builder.call(self.rt.unbox_ptr, &[key.into()], "iset_key_unbox").try_as_basic_value().unwrap_basic();
                     self.emit_obj_or_map_set(obj, container, key_str, value, val_ty, obj_ty);
                     self.builder.unconditional_branch(mrg);
@@ -2063,6 +2088,9 @@ impl<'ctx> Codegen<'ctx> {
                         } else {
                             self.emit_map_set_int(container, i64_key.into(), value, val_ty, &elem_ty, val_repr);
                         }
+                    } else if Self::holds_anything(obj_ty) {
+                        let idx = self.array_index_to_i64(key, key_ty);
+                        self.emit_dynamic_int_set(obj, idx, value, val_ty);
                     } else {
                         // Concrete int key on a dynamic (AnyVal / union) container: the destination may
                         // be tagged, flat, sealed or out of range, so let the runtime decide ownership.
@@ -2085,6 +2113,49 @@ impl<'ctx> Codegen<'ctx> {
         self.emit_array_write_bounds_check(arr, idx);
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i64_ty = self.context.i64_type();
+        let boxed = self.owned_slot_box(value, val_ty);
+        let owned_set = self.get_or_declare_fn("lin_array_set_owned",
+            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
+        self.builder.call(owned_set, &[arr.into(), idx.into(), boxed.into()], "");
+    }
+
+    /// Whether a value of `ty` may be any kind of value at run time.
+    fn holds_anything(ty: &Type) -> bool {
+        match ty {
+            Type::TypeVar(_) => true,
+            Type::Union(vs) => vs.iter().any(|v| matches!(v, Type::TypeVar(_))),
+            _ => false,
+        }
+    }
+
+    /// `obj[idx] = value` where only the run-time tag says what `obj` is.
+    fn emit_dynamic_int_set(&mut self, obj: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>, val_ty: &Type) {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i8t = self.context.i8_type();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let tag = self.builder.call(self.rt.get_tag, &[obj.into()], "dset_tag").try_as_basic_value().unwrap_basic().into_int_value();
+        let is_arr = self.builder.int_compare(IntPredicate::EQ, tag, i8t.const_int(TAG_ARRAY as u64, false), "dset_is_arr");
+        let arr_b = self.context.append_basic_block(llvm_fn, "dset_arr");
+        let other_b = self.context.append_basic_block(llvm_fn, "dset_other");
+        let mrg = self.context.append_basic_block(llvm_fn, "dset_mrg");
+        self.builder.conditional_branch(is_arr, arr_b, other_b);
+        self.builder.position_at_end(arr_b);
+        let container = self.builder.call(self.rt.unbox_ptr, &[obj.into()], "dset_unbox").try_as_basic_value().unwrap_basic();
+        self.emit_array_set_owned_box(container, idx, value, val_ty);
+        self.builder.unconditional_branch(mrg);
+        self.builder.position_at_end(other_b);
+        let boxed = self.owned_slot_box(value, val_ty);
+        let set_fn = self.get_or_declare_fn("lin_union_set_int", self.context.void_type().fn_type(
+            &[ptr_ty.into(), self.context.i64_type().into(), ptr_ty.into()], false));
+        self.builder.call(set_fn, &[obj.into(), idx.into(), boxed.into()], "");
+        self.builder.unconditional_branch(mrg);
+        self.builder.position_at_end(mrg);
+    }
+
+    /// A fresh `+1` box of `value` for a runtime store that consumes it (see
+    /// [`Self::emit_array_set_owned_box`]).
+    fn owned_slot_box(&mut self, value: BasicValueEnum<'ctx>, val_ty: &Type) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let boxed: BasicValueEnum<'ctx> = if Self::is_union_type(val_ty) {
             let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
             if value.is_pointer_value() {
@@ -2103,9 +2174,7 @@ impl<'ctx> Codegen<'ctx> {
         } else {
             self.box_value(value, val_ty)
         };
-        let owned_set = self.get_or_declare_fn("lin_array_set_owned",
-            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
-        self.builder.call(owned_set, &[arr.into(), idx.into(), boxed.into()], "");
+        boxed
     }
 
     /// Fault if `value` cannot be stored in `arr` when it is a packed scalar buffer.

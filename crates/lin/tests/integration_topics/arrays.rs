@@ -7914,3 +7914,191 @@ print(h(r))
         assert_eq!(out, want);
     }
 }
+
+/// Narrowed parsed data passed on, bound and iterated, whose lists and maps typed code cannot read
+/// as they were parsed (#1110, #1113).
+#[test]
+fn test_narrowed_nested_containers_reach_typed_code() {
+    let row = r#"{"a": 1, "s": "x"}"#;
+    let extra = r#"{"a": 1, "s": "x", "zz": 1}"#;
+    let reordered = r#"{"s": "x", "a": 1}"#;
+    // The type, the data holding records R or a map M, an access to a number, and an iteration.
+    let shapes: &[(&str, &str, &str, &str)] = &[
+        ("R[][]", "[[R]]", r#"b[0][0]["a"]"#, r#"x.for(l => print(l[0]["a"]))"#),
+        ("R[][][]", "[[[R]]]", r#"b[0][0][0]["a"]"#, r#"x.for(p => p.for(l => print(l[0]["a"])))"#),
+        ("{ String: R[] }", r#"{"k": [R]}"#, r#"b["k"][0]["a"]"#, r#"keys(x).for(k => print(x[k][0]["a"]))"#),
+        ("{ String: R[][] }", r#"{"k": [[R]]}"#, r#"b["k"][0][0]["a"]"#, r#"keys(x).for(k => print(x[k][0][0]["a"]))"#),
+        ("{ String: R }[]", r#"[{"k": R}]"#, r#"b[0]["k"]["a"]"#, r#"x.for(m => print(m["k"]["a"]))"#),
+        (r#"{ "f": R[][] }"#, r#"{"f": [[R]]}"#, r#"b["f"][0][0]["a"]"#, r#"x["f"].for(l => print(l[0]["a"]))"#),
+        (r#"{ "f": { String: R[] } }"#, r#"{"f": {"k": [R]}}"#, r#"b["f"]["k"][0]["a"]"#, r#"print(x["f"]["k"][0]["a"])"#),
+        (r#"{ "f": { String: R }[] }"#, r#"{"f": [{"k": R}]}"#, r#"b["f"][0]["k"]["a"]"#, r#"x["f"].for(m => print(m["k"]["a"]))"#),
+        (r#"{ "f": R[] | Null }"#, r#"{"f": [R]}"#, r#"b["f"][0]["a"]"#, r#"print(x["f"][0]["a"])"#),
+        (r#"{ "f": R[] }[]"#, r#"[{"f": [R]}]"#, r#"b[0]["f"][0]["a"]"#, r#"x.for(r => print(r["f"][0]["a"]))"#),
+        (r#"{ "m": { String: Int32 } }"#, r#"{"m": M}"#, r#"b["m"]["a"]"#, r#"print(x["m"]["a"])"#),
+        (r#"{ "m": { String: Int32 } }[]"#, r#"[{"m": M}]"#, r#"b[0]["m"]["a"]"#, r#"x.for(r => print(r["m"]["a"]))"#),
+        (r#"{ "p": { "m": { String: Int32 } } }"#, r#"{"p": {"m": M}}"#, r#"b["p"]["m"]["a"]"#, r#"print(x["p"]["m"]["a"])"#),
+    ];
+    let mut src = String::from(
+        "import { print } from \"std/io\"\nimport { readJson, writeFile } from \"std/fs\"\nimport { for } from \"std/iter\"\n\
+         import { keys } from \"std/object\"\ntype R = { \"a\": Int32, \"s\": String }\n",
+    );
+    let mut expected = Vec::new();
+    for (s, (ty, data, access, iter)) in shapes.iter().enumerate() {
+        for (v, row) in [row, extra, reordered].into_iter().enumerate() {
+            let mut data = data.replace('R', row).replace('M', r#"{"a": 1}"#);
+            // A record holding a map may have more fields than its type too.
+            if v == 1 && !data.contains(r#""a": 1, "s""#) {
+                let end = data.rfind('}').unwrap();
+                data.insert_str(end, r#", "zz": 1"#);
+            }
+            let path = workspace_root().join(format!("target/narrowed_nested_{s}_{v}.json"));
+            let n = format!("{s}_{v}");
+            src += &format!(
+                "type T{n} = {ty}\nwriteFile(\"{path}\", {data:?})\n\
+                 val use{n} = (b: T{n}): Null =>\n  print({access})\n  return null\n\
+                 val pass{n} = (x: AnyVal): Null =>\n  match x\n    is T{n} => use{n}(x)\n    else => print(\"no\")\n  return null\n\
+                 val bind{n} = (x: AnyVal): Null =>\n  if x is T{n} then\n    val b: T{n} = x\n    print({access})\n  else print(\"no\")\n  return null\n\
+                 val iter{n} = (x: AnyVal): Null =>\n  match x\n    is T{n} => {iter}\n    else => print(\"no\")\n  return null\n\
+                 pass{n}(readJson(\"{path}\"))\nbind{n}(readJson(\"{path}\"))\niter{n}(readJson(\"{path}\"))\n",
+                path = path.display(),
+            );
+            expected.extend(["1", "1", "1"].map(String::from));
+        }
+    }
+    // Rows also held under another name.
+    src += "val one: AnyVal = { \"a\": 1, \"s\": \"x\" }\nval held: AnyVal = [[one]]\ntype H = R[][]\n\
+            val useHeld = (b: H): Null =>\n  print(b[0][0][\"a\"])\n  return null\n\
+            if held is H then useHeld(held) else print(\"no\")\n";
+    expected.push("1".to_string());
+    assert_eq!(run(&src), expected);
+}
+
+#[test]
+fn test_a_literal_made_as_anyval_takes_any_value_at_any_depth() {
+    let src = r##"import { print } from "std/io"
+import { push, set } from "std/array"
+
+type H = { "extra": AnyVal, "n": Int32 }
+
+val c: AnyVal = { "xs": [1, 2] }
+push(c["xs"], "x")
+print(c)
+
+val take = (v: AnyVal) =>
+  push(v["a"]["b"], "y")
+  print(v)
+take({ "a": { "b": [1] } })
+
+val make = (): AnyVal => { "r": [true], "n": [[1.5]] }
+val m = make()
+push(m["r"], 1)
+push(m["n"][0], "z")
+print(m)
+
+val ret = (b: Boolean): AnyVal =>
+  if b then
+    return { "early": [1] }
+  return { "late": [2] }
+val early = ret(true)
+push(early["early"], "q")
+val late = ret(false)
+push(late["late"], "q")
+print("${early} ${late}")
+
+val xs: AnyVal[] = []
+push(xs, [1, 2])
+push(xs[0], "x")
+xs[0] = [3]
+push(xs[0], null)
+set(xs, 0, [4])
+push(xs[0], "s")
+push(xs, { "k": [5] })
+push(xs[1]["k"], "s")
+print(xs)
+
+val o: AnyVal = {}
+o["list"] = [5]
+push(o["list"], "six")
+o["obj"] = { "q": [6] }
+push(o["obj"]["q"], false)
+print(o)
+
+val flag = true
+val i: AnyVal = if flag then { "a": [1] } else [2]
+push(i["a"], "if")
+print(i)
+
+val mt: AnyVal = match 1
+  is Int32 => { "m": [1] }
+  else => [3]
+push(mt["m"], "match")
+print(mt)
+
+val mm: { String: AnyVal } = { "p": [1], "q": { "r": [2] } }
+val mv: AnyVal = mm
+push(mv["p"], "x")
+push(mv["q"]["r"], "y")
+print(mm)
+
+val h: H = { "extra": { "z": [1] }, "n": 1 }
+push(h["extra"]["z"], "w")
+print(h)
+
+val rows: AnyVal = [{ "v": [1], "w": 1 }]
+push(rows[0]["v"], "r")
+rows[0]["w"] = "w"
+print(rows)
+
+val withDefault = (v: AnyVal = { "d": [1] }) =>
+  push(v["d"], "s")
+  print(v)
+withDefault()
+
+val spread: AnyVal = { ...{ "s": [1] }, "l": [2] }
+push(spread["s"], "a")
+push(spread["l"], "b")
+print(spread)
+"##;
+    assert_eq!(
+        run(src),
+        vec![
+            "{\"xs\": [1, 2, \"x\"]}",
+            "{\"a\": {\"b\": [1, \"y\"]}}",
+            "{\"r\": [true, 1], \"n\": [[1.5, \"z\"]]}",
+            "{\"early\": [1, \"q\"]} {\"late\": [2, \"q\"]}",
+            "[[4, \"s\"], {\"k\": [5, \"s\"]}]",
+            "{\"list\": [5, \"six\"], \"obj\": {\"q\": [6, false]}}",
+            "{\"a\": [1, \"if\"]}",
+            "{\"m\": [1, \"match\"]}",
+            "{\"p\": [1, \"x\"], \"q\": {\"r\": [2, \"y\"]}}",
+            "{\"extra\": {\"z\": [1, \"w\"]}, \"n\": 1}",
+            "[{\"v\": [1, \"r\"], \"w\": \"w\"}]",
+            "{\"d\": [1, \"s\"]}",
+            "{\"s\": [1, \"a\"], \"l\": [2, \"b\"]}",
+        ]
+    );
+}
+
+#[test]
+fn test_a_typed_list_seen_as_anyval_keeps_its_element_type() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { map } from "std/iter"
+import { async, await } from "std/async"
+
+val typed: Int32[] = [1]
+val message = (r: Null | Error) =>
+  if r is Error then print(r["message"]) else print("stored")
+
+message(async((): Null =>
+  val xs: Int32[] = [1]
+  val held: AnyVal = { "xs": xs }
+  push(held["xs"], "x")
+).await())
+message(async((): Null =>
+  val mapped: AnyVal = [1, 2].map(x => x)
+  push(mapped, "x")
+).await())
+"##;
+    assert_eq!(run(src), vec!["Runtime error: cannot store a String into a flat Int32 array"; 2]);
+}

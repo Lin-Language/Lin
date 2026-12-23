@@ -42,6 +42,10 @@ fn holds_map(ty: &Type) -> bool {
     any_part(ty, &mut Vec::new(), &|t| matches!(t, Type::Map { .. }))
 }
 
+fn holds_record_list(ty: &Type) -> bool {
+    any_part(ty, &mut Vec::new(), &|t| Type::sealed_array_elem(t).is_some())
+}
+
 /// Whether typed code for `ty` may read storage that `is` accepted but did not give it.
 fn needs_dynamic(ty: &Type) -> bool {
     any_part(ty, &mut Vec::new(), &|t| match t {
@@ -60,7 +64,7 @@ fn escapes_as_other_storage(ty: &Type, records: bool) -> bool {
         Type::Array(e) => is_number(e) || Type::sealed_array_elem(ty).is_some() || escapes_as_other_storage(e, true),
         Type::FixedArray(es) => es.iter().any(|e| is_number(e) || escapes_as_other_storage(e, true)),
         Type::Union(vs) => vs.iter().any(|v| escapes_as_other_storage(v, records)),
-        Type::Object { .. } | Type::Named(_) => records && holds_map(ty),
+        Type::Object { .. } | Type::Named(_) => records && (holds_map(ty) || holds_record_list(ty)),
         _ => false,
     }
 }
@@ -167,8 +171,8 @@ fn named_defs(ty: &Type) -> Vec<(String, Type)> {
 
 /// Lower `expr` if it reads through a narrowed name.
 pub(crate) fn lower_read(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<Temp> {
-    if let Some(root) = narrowed_root(expr, &|t| escapes_as_other_storage(t, false), builder, ctx) {
-        return Some(read_as(&root, &expr.ty(), false, builder, ctx));
+    if let Some(root) = narrowed_root(expr, &|t| escapes_as_other_storage(t, true), builder, ctx) {
+        return Some(read_as(&root, &expr.ty(), true, builder, ctx));
     }
     let (read, needed) = dynamic_access(expr, builder, ctx)?;
     // Reading an element of a list of records goes to the list itself: its storage may differ.
@@ -256,7 +260,7 @@ pub(crate) fn lower_write(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut
     let TypedExpr::IndexSet { object, key, value, span, .. } = expr else { return None };
     let target = peel(object);
     // A write below a list of records goes to the list itself, which typed code may read as a copy.
-    let writes_dynamically = |t: &Type| needs_dynamic(t) || any_part(t, &mut Vec::new(), &|t| Type::sealed_array_elem(t).is_some());
+    let writes_dynamically = |t: &Type| needs_dynamic(t) || holds_record_list(t);
     let target = match narrowed_root(target, &writes_dynamically, builder, ctx) {
         Some(root) => root,
         None => {

@@ -1233,8 +1233,8 @@ impl Checker {
                         } else {
                             self.infer_expr(arg)?
                         };
-                        let typed = if matches!(arg, Expr::Array(..) | Expr::If { .. } | Expr::Block(..)) && substituted_param.is_any_val() {
-                            Self::loosen_dynamic_list(typed)
+                        let typed = if substituted_param.is_any_val() {
+                            Self::loosen_dynamic_literal(typed)
                         } else {
                             typed
                         };
