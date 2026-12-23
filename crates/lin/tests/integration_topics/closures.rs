@@ -5874,3 +5874,42 @@ fn test_specialised_imported_function_keeps_fault_location() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("lib.lin:2:") && err.contains("array index 3 out of bounds"), "{err}");
 }
+
+#[test]
+fn test_a_lambda_applied_where_it_is_written() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type R = { "k": Int32 }
+
+val log: String[] = []
+val v = (n: Int32): Int32 =>
+  push(log, "a${n}")
+  return n
+val diff = ((a, b) =>
+  push(log, "body")
+  return a - b
+)(v(5), v(3))
+print("${diff} ${toString(log)}")
+
+val rs: R[] = [{ "k": 1 }]
+val same = ((r) => r)(rs[0])
+same["k"] = 10
+print("${toString(rs)} ${((r) => r["k"])(rs[0])} ${((x) => x + 1)(2)}")
+
+val sign = (n: Int32): String =>
+  val word = ((m) =>
+    if m > 1 then return "big"
+    return "small"
+  )(n)
+  return "${word}!"
+print("${sign(0)} ${sign(5)}")
+
+val down = (n: Int32): Int32 => if n <= 0 then 0 else ((m) => down(m - 1))(n) + 1
+print(toString(down(5)))
+"#);
+    assert_eq!(
+        output,
+        [r#"2 ["a5", "a3", "body"]"#, r#"[{"k": 10}] 10 3"#, "small! big!", "5"]
+    );
+}

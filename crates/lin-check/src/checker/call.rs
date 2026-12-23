@@ -1032,6 +1032,21 @@ impl Checker {
                     self.select_overloaded_callee(callee, args, partial, *callee_span)?;
                 TypedExpr::LocalGet { slot, ty: fn_ty, span: *callee_span }
             }
+            // A lambda applied where it is written: an unannotated parameter has its argument's type,
+            // as a `val` bound to the argument would.
+            Expr::Function { type_params, params, return_type, body, span, .. }
+                if !partial
+                    && type_params.is_empty()
+                    && args.len() == params.len()
+                    && params.iter().any(|p| p.type_ann.is_none())
+                    && !args.iter().any(|a| matches!(a, Expr::Function { .. })) =>
+            {
+                let snapshot = self.checker_state_snapshot();
+                let types = args.iter().map(|a| self.infer_expr(a).map(|a| a.ty())).collect::<Result<Vec<_>, _>>();
+                self.restore_checker_state(snapshot);
+                // No context expects a result: the body's own type is the function's.
+                self.infer_function_with_hints(type_params, params, return_type, body, *span, None, &types?, &Type::Never)?
+            }
             _ => self.infer_expr(func)?,
         };
         let func_ty = typed_func.ty();
