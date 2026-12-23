@@ -16,7 +16,7 @@ use crate::widen::widen_numeric;
 
 /// The most passes over a module. A parameter typed only once another body has its types costs a
 /// pass each.
-const MAX_PASSES: usize = 3;
+const MAX_PASSES: usize = 8;
 
 /// What an earlier pass learned about a parameter.
 #[derive(Clone)]

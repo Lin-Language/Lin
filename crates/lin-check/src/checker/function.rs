@@ -666,6 +666,7 @@ impl Checker {
             }
             let slot = self.env.define_at(name.clone(), ty.clone(), false, name_span);
             self.note_inferred_slot(slot, name_span);
+            self.note_poisoned_param(slot, param.type_ann.as_ref());
             // Record a definition-site type entry for this parameter (LSP inlay hints). The `ty`
             // may still be an unsolved TypeVar here; it is zonked to its final solution when
             // appended to `span_type_map` at the end of `check_module`. Done for every parameter
@@ -1236,6 +1237,7 @@ impl Checker {
             }
             let slot = self.env.define(name.clone(), ty.clone(), false);
             self.note_inferred_slot(slot, name_span);
+            self.note_poisoned_param(slot, param.type_ann.as_ref());
             // Record a definition-site type entry for this parameter (LSP inlay hints). Here `ty`
             // is usually already the resolved hint from the call context (e.g. a `for` callback's
             // element type); any residual TypeVar is zonked when appended to `span_type_map` at

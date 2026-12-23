@@ -1895,7 +1895,7 @@ sub("x", "y")          // error: `a` took its type, Int32, from its first use
 
 A parameter no use types is dynamic, as is one given a default with `??`. Only uses in the
 function's own module type it: an importer of an exported function never does. Where a body's types
-depend on another body's, through a long enough chain of such functions, arithmetic on a parameter
+depend on another body's, through a chain of more than seven such functions, arithmetic on a parameter
 may still be a compile-time error asking for the annotation.
 
 A function body takes one of two forms, as in a JavaScript arrow function:

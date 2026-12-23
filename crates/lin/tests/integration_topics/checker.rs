@@ -5436,7 +5436,8 @@ fn test_a_chain_of_parameters_longer_than_the_passes_asks_for_an_annotation() {
         source
     };
     assert_eq!(run(&chain(2)), vec!["7"]);
-    for links in [3, 6] {
+    assert_eq!(run(&chain(6)), vec!["3"]);
+    for links in [12, 20] {
         let err = run_expect_err(&chain(links));
         assert!(err.contains("cannot infer the type of parameter `a`") || err.contains("AnyVal"), "{err}");
     }
@@ -5560,14 +5561,23 @@ print("${{same("x")}} ${{same(5)}} ${{join(1, "y")}}")
 fn test_the_uninferred_parameter_error_points_at_that_parameter() {
     let source = "import { print } from \"std/io\"\n\
                   val before = (a, b) => \"${a}${b}\"\n\
-                  val last = (a) => a - 1\n\
-                  val mid = (a) => last(a - 1)\n\
-                  val top = (a) => mid(a - 1)\n\
-                  val n: Int32 = top(9)\n\
+                  val l1 = (a) => a - 1\n\
+                  val l2 = (a) => l1(a - 1)\n\
+                  val l3 = (a) => l2(a - 1)\n\
+                  val l4 = (a) => l3(a - 1)\n\
+                  val l5 = (a) => l4(a - 1)\n\
+                  val l6 = (a) => l5(a - 1)\n\
+                  val l7 = (a) => l6(a - 1)\n\
+                  val l8 = (a) => l7(a - 1)\n\
+                  val l9 = (a) => l8(a - 1)\n\
+                  val l10 = (a) => l9(a - 1)\n\
+                  val l11 = (a) => l10(a - 1)\n\
+                  val l12 = (a) => l11(a - 1)\n\
+                  val n: Int32 = l12(99)\n\
                   print(before(\"x\", \"y\"))\n";
     for _ in 0..4 {
         let err = run_expect_err(source);
-        assert!(err.contains(":3:13"), "{err}");
+        assert!(err.contains(":7:11"), "{err}");
     }
 }
 

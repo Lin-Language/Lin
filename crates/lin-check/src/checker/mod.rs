@@ -18,6 +18,7 @@ mod join_narrow;
 mod is_proof;
 mod json_float;
 mod unannotated;
+mod poisoned;
 pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval_bind};
 mod intrinsics;
 mod pair_shape;
@@ -309,6 +310,11 @@ pub struct Checker {
     /// The `(position, variable)` of each declared function's parameters in `inferred_params`, by
     /// the span of the function's name.
     inferred_of_function: std::collections::HashMap<Span, Vec<(usize, u32)>>,
+    /// Slots bound by a failed declaration with no annotation, the spans that use them, and the
+    /// type aliases that failed.
+    poisoned_slots: std::collections::HashSet<usize>,
+    poisoned_uses: Vec<Span>,
+    failed_types: std::collections::HashSet<String>,
     /// Set on every pass over the module but the first.
     rechecking: bool,
     /// The types an earlier pass over the module found for parameters, by name span.
@@ -606,6 +612,9 @@ impl Checker {
             inferred_first_use: std::collections::HashMap::new(),
             param_seeds: std::collections::HashMap::new(),
             rechecking: false,
+            poisoned_slots: std::collections::HashSet::new(),
+            poisoned_uses: Vec::new(),
+            failed_types: std::collections::HashSet::new(),
             inferred_of_function: std::collections::HashMap::new(),
             declared_inferred_params: std::collections::HashSet::new(),
             handle_calls: Vec::new(),
@@ -780,10 +789,14 @@ impl Checker {
                 aliases_registered = true;
                 self.expand_record_bounds();
             }
-            if let Err(diag) = self.check_stmt_into(stmt, &mut stmts) {
-                self.diagnostics.push(diag);
-            }
+            let uses = self.poisoned_uses.len();
+            let failed = self.check_stmt_into(stmt, &mut stmts).map_err(|diag| self.diagnostics.push(diag)).is_err();
             self.env.truncate_scopes(module_scope_depth);
+            if failed {
+                self.bind_failed_declaration(stmt);
+            } else {
+                self.inherit_poison(stmt, self.poisoned_uses.len() > uses);
+            }
             self.function_scope_depths.truncate(module_fsd);
             self.capture_stack.truncate(module_cap);
             self.ret_frames.clear();
@@ -834,6 +847,7 @@ impl Checker {
         self.report_uninferred_handle_calls();
 
         self.explain_dropped_reads();
+        self.drop_follow_on_errors();
 
         // No internal type-variable id (`?T900014889`) reaches the user: name type parameters,
         // render unsolved inference variables as `_`.

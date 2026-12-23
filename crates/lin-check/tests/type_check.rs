@@ -1211,3 +1211,38 @@ fn test_a_rechecked_module_reports_and_records_once() {
     let diagnostics = result.err().expect("an error");
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
 }
+
+fn errors_of(source: &str) -> Vec<String> {
+    match parse_and_check_with_checker(source).1 {
+        Ok(_) => Vec::new(),
+        Err(diagnostics) => diagnostics.into_iter().map(|d| d.message).collect(),
+    }
+}
+
+#[test]
+fn test_a_failed_declaration_reports_only_its_own_error() {
+    for source in [
+        "val s: String = 5\nval t: String = s",
+        "val s = nope\nval a = s\nval b = s + 1\nval c: String = b",
+        "val s = 1 - \"a\"\nval t = \"${s + 1}\"",
+        "var s: String = 5\ns = \"x\"\nval t: String = s",
+        "var s = nope\ns = 1\nval t = \"${s}\"",
+        "val { a, b } = nope\nval t = \"${a}${b}\"",
+        "val [a, b] = nope\nval t = \"${a}${b}\"",
+        "type T = { \"a\": Nope }\nval f = (t: T): String => t[\"a\"]\nval x: T = 1\nval s: String = x[\"a\"]",
+        "val f = (x: Nope) => x\nval n: Int32 = 1\nval m = f(n)",
+        "val f = (x: Int32) => nope\nval y: String = f(1)",
+        "val x = x + 1\nval y: String = x",
+    ] {
+        let errors = errors_of(source);
+        assert_eq!(errors.len(), 1, "{source}\n{errors:?}");
+    }
+}
+
+#[test]
+fn test_errors_of_their_own_are_still_reported_after_a_failed_declaration() {
+    let errors = errors_of("val a = nope\nval b = a\nval c = zzz\nval k: Int32 = \"s\"");
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    let errors = errors_of("val s: String = 5\nval n: Int32 = s");
+    assert_eq!(errors.len(), 2, "{errors:?}");
+}
