@@ -1233,6 +1233,8 @@ fn test_a_failed_declaration_reports_only_its_own_error() {
         "val f = (x: Nope) => x\nval n: Int32 = 1\nval m = f(n)",
         "val f = (x: Int32) => nope\nval y: String = f(1)",
         "val x = x + 1\nval y: String = x",
+        "val f = (s: string, n: int) => s\nval a = f(\"a\", 1)",
+        "val f = (n: Int32): number => n\nval a: String = f(1)",
     ] {
         let errors = errors_of(source);
         assert_eq!(errors.len(), 1, "{source}\n{errors:?}");

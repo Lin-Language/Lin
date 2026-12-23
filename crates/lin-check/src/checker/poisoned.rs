@@ -3,7 +3,7 @@
 //! error at code that uses it is a consequence of the first and is dropped.
 
 use lin_common::{Diagnostic, Severity, Span};
-use lin_parse::ast::{Pattern, Stmt, TypeExpr};
+use lin_parse::ast::{Expr, Pattern, Stmt, TypeExpr};
 
 use super::Checker;
 use crate::resolve::resolve_type_spanned;
@@ -12,6 +12,7 @@ use crate::types::Type;
 impl Checker {
     /// Bind what `stmt`, which failed to check, would have declared.
     pub(crate) fn bind_failed_declaration(&mut self, stmt: &Stmt) {
+        self.open_unknown_types_of_function(stmt);
         let (names, type_ann, mutable) = match stmt {
             Stmt::Val { pattern, type_ann, .. } => {
                 let mut names = Vec::new();
@@ -45,6 +46,31 @@ impl Checker {
                 self.poisoned_slots.insert(slot);
             }
         }
+    }
+
+    /// A function whose signature names an unknown type is already bound, with whatever its
+    /// forward declaration made of that type. It takes `AnyVal` there instead.
+    fn open_unknown_types_of_function(&mut self, stmt: &Stmt) {
+        let Stmt::Val { pattern: Pattern::Ident(name, _), value, .. } = stmt else { return };
+        let Expr::Function { type_params, params, return_type, .. } = value else { return };
+        let unknown = |t: &Option<TypeExpr>| t.as_ref().is_some_and(|t| resolve_type_spanned(t, &self.env).is_err());
+        if !type_params.is_empty() || !(unknown(return_type) || params.iter().any(|p| unknown(&p.type_ann))) {
+            return;
+        }
+        let Some(info) = self.env.lookup(name) else { return };
+        let (slot, mut ty) = (info.slot, info.ty.clone());
+        if let Type::Function { params: param_types, ret, .. } = &mut ty {
+            for (param_type, param) in param_types.iter_mut().zip(params) {
+                if unknown(&param.type_ann) {
+                    *param_type = Type::TypeVar(u32::MAX);
+                }
+            }
+            if unknown(return_type) {
+                **ret = Type::TypeVar(u32::MAX);
+            }
+        }
+        self.env.update_type(name, ty);
+        self.poisoned_slots.insert(slot);
     }
 
     /// Poison what `stmt`, which checked, declares from a poisoned value or a failed type.
