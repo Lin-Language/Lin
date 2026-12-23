@@ -188,9 +188,8 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         // (mirrors `lin-ir`'s monomorphize `collect_subs`).
         (Type::Array(pt), Type::Iterator(at)) => collect_type_subs(pt, at, subs),
         (Type::Iterator(pt), Type::Array(at)) => collect_type_subs(pt, at, subs),
-        // A combinator's `T[] | Iterator | Stream` parameter takes a dynamic stream: bind `T` to the
-        // wildcard so the callback's parameter is checked as `AnyVal`.
-        (Type::Array(pt), Type::Stream(at)) if at.is_any_val() => collect_type_subs(pt, at, subs),
+        // Likewise for the `Stream` member, so the callback's parameter is typed from the stream.
+        (Type::Array(pt), Type::Stream(at)) => collect_type_subs(pt, at, subs),
         (Type::Iterator(pt), Type::FixedArray(ats)) => {
             for at in ats { collect_type_subs(pt, at, subs); }
         }
