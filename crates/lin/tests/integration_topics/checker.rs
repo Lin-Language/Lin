@@ -4247,3 +4247,23 @@ chunks(readStream("PATH"), 8).for(c => print("${c.length()} ${c}"))
         "8 [97, 10, 98, 98, 10, 98, 98, 10]", "4 [99, 99, 99, 10]",
     ]);
 }
+
+// Each nesting level with a proven argument checked its failing inner call twice, so this took
+// minutes.
+#[test]
+fn test_failing_nested_calls_with_proven_arguments_check_in_linear_time() {
+    let mut call = r#""bad""#.to_string();
+    for _ in 0..40 {
+        call = format!("g(x, {call})");
+    }
+    let source = format!(
+        r#"type L = Int64[]
+val g = (a: L, b: Int64): Int64 => b
+val f = (x: AnyVal): Int64 =>
+  if !(x is L) then return 0
+  return {call}
+"#
+    );
+    let (ok, stderr) = check_source(&source);
+    assert!(!ok, "{stderr}");
+}

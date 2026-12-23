@@ -3341,3 +3341,18 @@ print(["a", "bb"].findMap(x => if x == "bb" then 2 else null))
         r#"{"type": "error", "message": "No such file or directory (os error 2)"}"#, "2",
     ]);
 }
+
+#[test]
+fn test_flatten_over_a_typed_stream() {
+    let out = run_rc_strict(&stream_lines_program("stream_flatten.txt", r#"import { collect } from "std/stream"
+import { flatten, sliding } from "std/iter"
+print(st().map(x => [x, x]).flatten().collect())
+print(st().sliding(2).flatten().collect())
+print(flatten([[1], [2]]))
+"#));
+    assert_eq!(out, [
+        r#"["a", "a", "bb", "bb", "ccc", "ccc"]"#,
+        r#"["a", "bb", "bb", "ccc"]"#,
+        "[1, 2]",
+    ]);
+}
