@@ -1174,7 +1174,46 @@ class Effects:
         if self.module:
             self.body.append("print(toString(mlog))")
             world.out.append(show(world.module_log))
+        self.fault = False
+        if spec.get("probe"):
+            self.probe(spec["probe"])
         return self
+
+    def probe(self, probe):
+        """A function that indexes by one of its arguments, partially applied over that argument."""
+        name, write = probe["list"], probe["write"]
+        items, kind = self.state_list(name), self.kinds[name]
+        t = kind_type(kind)
+        k = kind_name(kind)
+        if write:
+            self.tops.append("val poke_at = (l: %s[], n: Int32, i: Int32): Int32 =>\n  l[i] = mk_%s(n)\n  return i" % (t, k))
+        else:
+            self.tops.append("val pick_at = (l: %s[], i: Int32): %s => l[i]" % (t, t))
+        if probe["direct"]:
+            # Every complete call is in range.
+            if write:
+                self.body.append("print(toString(range(0, length(%s)).map(i => poke_at(%s, i, i))))" % (name, name))
+                for i in range(len(items)):
+                    items[i] = make(kind, i)
+                self.world.out.append(show(list(range(len(items)))))
+            else:
+                self.body.append("print(toString(range(0, length(%s)).map(i => pick_at(%s, i))))" % (name, name))
+                self.world.out.append(show(items))
+        self.body.append("val open_at = %s" % ("poke_at(%s, 5,)" % name if write else "pick_at(%s,)" % name))
+        self.body.append("print(toString(%s.map(open_at)))" % lin(probe["args"]) if probe["args"] else "print(1)")
+        results = []
+        for i in probe["args"]:
+            if not 0 <= i < len(items):
+                self.fault = True
+                return
+            if write:
+                items[i] = make(kind, 5)
+                results.append(i)
+            else:
+                results.append(items[i])
+        self.world.out.append(show(results) if probe["args"] else "1")
+        self.body.append("print(toString(%s))" % name)
+        self.world.out.append(show(items))
 
     def need(self, kind):
         self.helper_lines += number_helpers(kind, self.helpers)
@@ -1485,7 +1524,7 @@ class Effects:
 
 EFFECT_IMPORTS = """import { print } from "std/io"
 import { toString, join } from "std/string"
-import { map, filter, reduce, for, find, some, every, take, drop, concat, flatMap } from "std/iter"
+import { range, map, filter, reduce, for, find, some, every, take, drop, concat, flatMap } from "std/iter"
 import { push, length, slice, reverse, zip, chunk, sum, min, max, minBy, maxBy, sortBy, unique, indexOf, findIndex, groupBy } from "std/array"
 import { fromEntries } from "std/object\""""
 
@@ -1606,6 +1645,12 @@ def effects_case(rng):
                 break
         if steps:
             spec["statements"].append({"source": source, "steps": steps})
+    if rng.random() < 0.3:
+        name = rng.choice(list(spec["kinds"]))
+        size = len(spec["state"][name])
+        spec["probe"] = {"list": name, "write": rng.random() < 0.4, "direct": rng.random() < 0.7,
+                         "args": [rng.randrange(size) if rng.random() < 0.8 else rng.choice([-1, size, size + 3, 100000])
+                                  for _ in range(rng.randint(1, 4))]}
     return effects_render(spec)
 
 
@@ -1627,7 +1672,7 @@ def effects_kind(spec):
 def effects_render(spec):
     program = Effects(spec).run()
     files = program.files()
-    return {"spec": spec, "files": files, "code": files["a.lin"], "expect": [(program.world.out, False)]}
+    return {"spec": spec, "files": files, "code": files["a.lin"], "expect": [(program.world.out, program.fault)]}
 
 
 def smaller_specs(spec):
@@ -1655,6 +1700,8 @@ def smaller_specs(spec):
                     yield edit(lambda s: s["statements"][i]["steps"][j]["call"].update(form=form))
     if spec["scope"] == "local":
         yield edit(lambda s: s.update(scope="top"))
+    if spec.get("probe"):
+        yield edit(lambda s: s.pop("probe"))
     for name, value in spec["state"].items():
         if len(value) > 1:
             yield edit(lambda s: s["state"][name].pop())
@@ -1751,7 +1798,7 @@ class Runner:
                     return "signal", detail
                 if not any(got == lines and (run.returncode != 0) == fault for lines, fault in expect):
                     return ("fault" if run.returncode else "wrong"), detail
-                if run.returncode and "AnyVal" not in run.stderr:
+                if run.returncode and "AnyVal" not in run.stderr and "out of bounds" not in run.stderr:
                     return "fault-without-anyval", detail
             return "ok", ""
         finally:
