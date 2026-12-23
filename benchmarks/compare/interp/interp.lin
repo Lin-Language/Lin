@@ -30,7 +30,7 @@ import { print } from "std/io"
 import { toString, charCode, substring, at } from "std/string"
 import { parseInt32 } from "std/number"
 import { push, length } from "std/array"
-import { for, range } from "std/iter"
+import { range, reduce } from "std/iter"
 
 type TNum = { "kind": "num", "value": Int32 }
 type TOp = { "kind": "op", "op": Int32 }
@@ -51,10 +51,9 @@ val isDigit = (c: Int32): Boolean => c >= 48 && c <= 57
 val isSpace = (c: Int32): Boolean => c == 32 || c == 9 || c == 10 || c == 13
 
 val scanNumberEnd = (src: String, i: Int32, n: Int32): Int32 =>
-  if i < n && isDigit(charCode(src, i)) then
-    scanNumberEnd(src, i + 1, n)
-  else
-    i
+  if i >= n || !isDigit(src.charCode(i)) then
+    return i
+  return scanNumberEnd(src, i + 1, n)
 
 val scan = (src: String, i: Int32, n: Int32, tokens: Token[]): Token[] =>
   if i >= n then
@@ -92,13 +91,12 @@ val parseFactor = (tokens: Token[], pos: Int32): Cursor =>
       { "node": inner["node"], "pos": inner["pos"] + 1 }
 
 val opAt = (tokens: Token[], pos: Int32): Int32 =>
-  if pos >= length(tokens) then
-    0
-  else
-    val t = tokens[pos]
-    match t
-      is TOp => t["op"]
-      else => 0
+  if pos >= tokens.length() then
+    return 0
+  val t = tokens[pos]
+  return match t
+    is TOp => t["op"]
+    else => 0
 
 val parseTermLoop = (tokens: Token[], left: Ast, pos: Int32): Cursor =>
   val op = opAt(tokens, pos)
@@ -137,20 +135,17 @@ val parseExpr = (tokens: Token[], pos: Int32): Cursor =>
   return parseExprLoop(tokens, first["node"], first["pos"])
 
 // ---- Evaluator -------------------------------------------------------------
+val applyOp = (op: Int32, a: Int32, b: Int32): Int32 =>
+  match op
+    is 43 => a + b
+    is 45 => a - b
+    is 42 => a * b
+    else => a / b
+
 val evalNode = (node: Ast): Int32 =>
   match node
     is Num => node["value"]
-    is BinOp =>
-      val a = evalNode(node["left"])
-      val b = evalNode(node["right"])
-      if node["op"] == 43 then
-        a + b
-      else if node["op"] == 45 then
-        a - b
-      else if node["op"] == 42 then
-        a * b
-      else
-        a / b
+    is BinOp => applyOp(node["op"], evalNode(node["left"]), evalNode(node["right"]))
 
 val eval1 = (src: String): Int32 =>
   val parsed = parseExpr(tokenize(src), 0)
@@ -172,9 +167,6 @@ val exprs = [
 
 val REPS = 600000
 
-var total = 0i64
-range(0, REPS).for(_ =>
-  exprs.for(e => total = total + eval1(e))
-)
+val total = range(0, REPS).reduce(0i64, (acc, _) => exprs.reduce(acc, (sum, e) => sum + eval1(e)))
 
 print("RESULT=${toString(total)}")

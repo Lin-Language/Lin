@@ -969,7 +969,6 @@ struct InnerCursor {
     /// One owned reference to a boxed array; released when the cursor is exhausted or dropped.
     arr_box: *mut u8,
     idx: i64,
-    len: i64,
 }
 // Same single-owner-thread invariant as `LinFn`/`Upstream`: a stream pipeline (cursor included)
 // is only ever touched by the thread that drives it.
@@ -980,22 +979,23 @@ impl InnerCursor {
     unsafe fn new(item: *mut u8) -> InnerCursor {
         use crate::tagged::{lin_get_tag, lin_unbox_ptr, TAG_ARRAY};
         if lin_get_tag(item) == TAG_ARRAY {
-            let arr = lin_unbox_ptr(item) as *const crate::array::LinArray;
-            let len = crate::array::lin_array_length(arr);
-            InnerCursor { arr_box: item, idx: 0, len }
+            InnerCursor { arr_box: item, idx: 0 }
         } else {
             // Not a flattenable collection — discard and present as empty.
             crate::tagged::lin_tagged_release(item);
-            InnerCursor { arr_box: std::ptr::null_mut(), idx: 0, len: 0 }
+            InnerCursor { arr_box: std::ptr::null_mut(), idx: 0 }
         }
     }
     /// Yield the next element as a freshly-owned box, or None when exhausted (releasing the array).
     unsafe fn next(&mut self) -> Option<*mut u8> {
-        if self.arr_box.is_null() || self.idx >= self.len {
-            self.release();
+        if self.arr_box.is_null() {
             return None;
         }
         let arr = crate::tagged::lin_unbox_ptr(self.arr_box) as *const crate::array::LinArray;
+        if self.idx >= crate::array::lin_array_length(arr) {
+            self.release();
+            return None;
+        }
         let elem = crate::array::lin_array_get_tagged(arr, self.idx) as *mut u8;
         self.idx += 1;
         Some(elem)
@@ -1005,6 +1005,22 @@ impl InnerCursor {
             crate::tagged::lin_tagged_release(self.arr_box);
             self.arr_box = std::ptr::null_mut();
         }
+    }
+}
+
+/// The items of a list, read as they are pulled.
+struct ListSource {
+    cursor: InnerCursor,
+}
+impl StreamSource for ListSource {
+    unsafe fn read_tagged(&mut self) -> TaggedOutcome {
+        match self.cursor.next() {
+            Some(item) => TaggedOutcome::Item(item),
+            None => TaggedOutcome::Eof,
+        }
+    }
+    fn close(&mut self) {
+        unsafe { self.cursor.release() }
     }
 }
 
@@ -1756,6 +1772,18 @@ unsafe fn own_upstream(s: *const u8) -> Upstream {
     Upstream { boxptr: b, pending_err }
 }
 
+/// [`own_upstream`] for an argument of `concat`, which may also be a list.
+unsafe fn list_or_stream_upstream(s: *const u8) -> Upstream {
+    if s.is_null() || crate::tagged::lin_get_tag(s) != crate::tagged::TAG_ARRAY {
+        return own_upstream(s);
+    }
+    let cursor = InnerCursor::new(crate::tagged::lin_tagged_clone(s));
+    let stream = StreamBox::new_boxed(Box::new(ListSource { cursor }));
+    let upstream = own_upstream(stream);
+    crate::tagged::lin_tagged_release(stream);
+    upstream
+}
+
 /// Unbox a stream/closure ARGUMENT that may arrive boxed (TaggedVal*) or raw. For a Function the
 /// codegen passes the raw closure ptr already; for safety, unwrap a TAG_FUNCTION box.
 unsafe fn as_closure(f: *mut u8) -> *mut u8 {
@@ -1834,8 +1862,8 @@ pub unsafe extern "C" fn lin_stream_flatten(s: *const u8) -> *mut u8 {
 /// `concat(a, b)` → a new `Stream` yielding all of `a`, then all of `b`. BOTH are retained.
 #[no_mangle]
 pub unsafe extern "C" fn lin_stream_concat(a: *const u8, b: *const u8) -> *mut u8 {
-    let ua = own_upstream(a);
-    let ub = own_upstream(b);
+    let ua = list_or_stream_upstream(a);
+    let ub = list_or_stream_upstream(b);
     StreamBox::new_boxed(Box::new(ConcatSource { a: ua, b: ub, on_b: false }))
 }
 
