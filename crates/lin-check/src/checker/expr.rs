@@ -383,6 +383,7 @@ impl Checker {
         match t {
             Type::Union(ms) => ms.iter().all(Self::kind_check_suffices),
             Type::Null | Type::Str | Type::StrLit(_) | Type::IntLit(_) => true,
+            Type::Map { value, .. } => value.is_any_val(),
             other => other.is_flat_scalar(),
         }
     }
@@ -488,7 +489,8 @@ impl Checker {
                 if self.types_compatible(&from, expected) {
                     return if self.needs_shape_check(expected, 0) { self.shape_checked(leaf, expected) } else { Ok(leaf) };
                 }
-                if Self::kind_check_suffices(expected) {
+                // A value on its own is left to the check of the place it is put.
+                if depth == 0 || Self::kind_check_suffices(expected) {
                     return Ok(leaf);
                 }
                 let mut msg = format!("Expected type {}, got {}", expected, from);
@@ -3619,19 +3621,15 @@ impl Checker {
     }
 
     /// Check a single `if`/`match` branch body against the expected (declared return / context)
-    /// type, refining object/string literals structurally. A branch whose value is `AnyVal`
-    /// (`TypeVar(u32::MAX)`, the top/dynamic type) is accepted where any structured type is
-    /// expected: `AnyVal` is accept-any in this checked-arm position, so a function declared to
-    /// return `R` may yield an `AnyVal` value from one arm and a concrete `R`-shaped object from
-    /// another, and an `is R` test keeps its value statically `AnyVal`. The record kind is checked at
-    /// run time at the crossing; the fields are not. It deliberately does NOT relax `is_compatible_env`
-    /// (ADR-030 still rejects a direct `val p: Person = jsonValue` decode).
+    /// type, refining object/string literals structurally. An `AnyVal` branch is taken where the
+    /// same value on its own would be, or where checking its kind checks all of it.
     pub(crate) fn check_branch_against(&mut self, body: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
         // First try the bidirectional refinement path (object/string-literal/nested if/match).
         let typed = self.check_expr_branch_inner(body, expected)?;
         let typed = self.settle_anyval(typed, expected)?;
         let ty = typed.ty();
-        if is_any_val(&ty) || self.types_compatible(&ty, expected) {
+        let unchecked = self.lenient_json || self.takes_anything(expected) || Self::kind_check_suffices(expected);
+        if is_any_val(&ty) && unchecked || self.types_compatible(&ty, expected) {
             Ok(typed)
         } else {
             let mut msg = format!("Expected type {}, got {}", expected, ty);
