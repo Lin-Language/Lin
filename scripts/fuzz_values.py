@@ -3054,7 +3054,8 @@ def over_refusals(case, runner, refs, tag):
         new = outcome(runner, text, tag, files)
         if new[0] not in ("refused", "fault"):
             return None
-        good = [lines for lines, fault in expect if not fault]
+        # Only the first outcome is what the model expects; the others are behaviour it merely tolerates.
+        good = [] if expect[0][1] else [expect[0][0]]
         ran = []
         for name, ref in refs:
             got = outcome(ref, text, tag + "-" + name, files)
