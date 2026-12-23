@@ -196,31 +196,38 @@ impl Checker {
     }
 
     /// The type to build an object literal at when it is handed to an inline record parameter and
-    /// fills a record field with a record of another layout: the declared record with that field at
-    /// the value's own type, so the literal holds the very value (#1108). `None` when no field does.
+    /// puts an existing record in a record field: the declared record, packed, with that field at
+    /// the value's own type, so the literal holds the very record (#1108). `None` when no field does.
     fn record_fields_of_literal(&mut self, arg: &Expr, declared: &Type) -> Option<Type> {
         let (Expr::Object(entries, ..), Type::Object { fields, .. }) = (arg, declared) else { return None };
         let mut out = fields.clone();
+        let mut holds_record = false;
         for entry in entries {
             let lin_parse::ast::ObjectField::Pair(Expr::StringLit(key, _), value) = entry else { return None };
             let Some(want) = fields.get(key) else { continue };
             let want = self.expand_named_aliases(want);
-            if !matches!(want, Type::Object { .. }) {
+            // A field typed by a type parameter takes whatever record it is given.
+            let generic = matches!(want, Type::TypeVar(id) if id != u32::MAX);
+            if !generic && !matches!(want, Type::Object { .. }) {
                 continue;
             }
             let own = if matches!(value, Expr::Object(..)) {
+                if generic {
+                    continue;
+                }
                 self.record_fields_of_literal(value, &want)
             } else {
                 let snap = self.checker_state_snapshot();
                 let inferred = self.infer_expr(value).ok().map(|t| self.expand_named_aliases(&t.ty()));
                 self.restore_checker_state(snap);
-                inferred.filter(|t| matches!(t, Type::Object { sealed: true, .. }) && *t != want && self.arg_compatible(t, &want))
+                inferred.filter(|t| matches!(t, Type::Object { sealed: true, .. }) && (generic || self.arg_compatible(t, &want)))
             };
             if let Some(own) = own {
+                holds_record = true;
                 out.insert(key.clone(), own);
             }
         }
-        (out != *fields).then(|| Type::object_sealing(out))
+        holds_record.then(|| Type::object_sealing(out))
     }
 
     /// Replace every `Type::Named(n)` whose alias resolves to a structural type with that resolved
@@ -1163,7 +1170,11 @@ impl Checker {
                             }
                             _ => None,
                         };
-                        let existing_record_fields = hidden_declared.as_ref().and_then(|d| self.record_fields_of_literal(arg, d));
+                        let generic_record = matches!(param_ty, Type::Object { sealed: false, .. }) && param_ty.contains_type_var();
+                        let existing_record_fields = hidden_declared
+                            .as_ref()
+                            .or(generic_record.then_some(param_ty))
+                            .and_then(|d| self.record_fields_of_literal(arg, d));
                         let typed = if let Some(map_ty) = existing_records_map.or(existing_record_fields) {
                             self.check_expr(arg, &map_ty)?
                         } else if let Some((elems, span, declared)) = existing_records_literal {
