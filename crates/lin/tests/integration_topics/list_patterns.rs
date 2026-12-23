@@ -402,3 +402,146 @@ print(strings(10))
         }
     }
 }
+
+const ZIP_PAIRS: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, reduce, map, for } from "std/iter"
+import { zip, push, set, sum, reverse, length } from "std/array"
+import { async, await } from "std/async"
+
+type P = { "x": Int32, "label": String }
+
+val ints = (n: Int32): String =>
+  val xs = range(0, n).map(i => i * 3 + 1)
+  val ys = range(0, n + 2).map(i => i * 5)
+  val a = zip(xs, ys).map(p => p[0] * 100 + p[1])
+  val b = zip(ys, xs).map((p, i) => p[0] - p[1] + i)
+  val c = zip(xs, ys).reduce(0, (acc, p) => acc + p[0] * p[1])
+  val d = zip(xs, ys).reduce(0i64, (acc, p, i) => acc + p[0] + p[1] + i)
+  var e = 0
+  zip(xs, ys).for((p, i) =>
+    e = e + p[0] * (i + 1) - p[1]
+  )
+  val f = zip(xs, ys).map(p => [p[1], p[0]])
+  val g = zip(xs, ys).map(p => p)
+  val h = zip(xs, xs.reverse()).map(p => (p[0] * p[1]) % 1000).sum()
+  return "${a} ${b} ${c} ${d} ${e} ${f} ${g} ${h}"
+
+val strings = (n: Int32): String =>
+  val names = range(0, n).map(i => "n${i}")
+  val tags = range(0, n).map(i => "t${i * 2}")
+  val joined = zip(names, tags).map(p => "${p[0]}:${p[1]}")
+  val all = zip(names, tags).reduce("", (acc, p) => "${acc}${p[1]}")
+  val firsts = zip(names, tags).map(p => p[0])
+  var seen: String[] = []
+  zip(names, tags).for(p =>
+    seen = [p[1], ...seen]
+  )
+  return "${joined} ${all} ${firsts} ${seen} ${names}"
+
+val destructured = (n: Int32): String =>
+  val xs = range(0, n).map(i => i)
+  val ys = range(0, n).map(i => "s${i}")
+  val a = zip(xs, ys).map(p =>
+    val [x, y] = p
+    return "${y}=${x + 1}"
+  )
+  return "${a}"
+
+val records = (n: Int32): String =>
+  val ps: P[] = range(0, n).map((i: Int32): P => { "x": i, "label": "p${i}" })
+  val qs: P[] = range(0, n).map((i: Int32): P => { "x": i * 10, "label": "q${i}" })
+  val a = zip(ps, qs).map(p => p[0]["x"] + p[1]["x"])
+  val b = zip(ps, qs).map(p => p[1])
+  val c = zip(ps, qs).reduce({ "x": 0, "label": "z" }, (acc, p) => { "x": acc["x"] + p[0]["x"], "label": p[1]["label"] })
+  zip(ps, qs).for(p =>
+    print("${p[0]["label"]}/${p[1]["label"]}")
+  )
+  return "${a} ${b} ${c} ${ps}"
+
+val tagged = (n: Int32): String =>
+  var xs: Int32[] = []
+  range(0, n).for(i => xs.push(i))
+  val a = zip(xs, xs).map(p => p[0] + p[1])
+  return "${a} ${zip(xs, xs).reduce(0, (s, p) => s + p[0])}"
+
+val writes = (n: Int32): String =>
+  val xs = range(0, n).map(i => i)
+  val ys = range(0, n).map(i => i)
+  zip(xs, ys).for(p =>
+    ys.set(n - 1, 100 + p[1])
+  )
+  val a = zip(xs, ys).map(p =>
+    xs.push(p[0])
+    return p[0] + p[1]
+  )
+  return "${ys} ${a} ${length(xs)}"
+
+val empty = (n: Int32): String =>
+  val none: Int32[] = []
+  val xs = range(0, n).map(i => i)
+  return "${zip(none, xs).map(p => p[0])} ${zip(xs, none).reduce(7, (s, p) => s + p[1])}"
+
+val boom = (n: Int32): String =>
+  val xs = range(0, n).map(i => i)
+  val names = range(0, n).map(i => "b${i}")
+  val small = ["a", "b"]
+  return "${zip(names, xs).map(p => "${p[0]}${small[p[1]]}")}"
+
+print(ints(5))
+print(ints(0))
+print(strings(4))
+print(destructured(3))
+print(records(3))
+print(tagged(4))
+print(writes(4))
+print(empty(3))
+print(await(async(() => boom(2))))
+"##;
+
+#[test]
+fn zip_consumed_pair_by_pair_matches_the_materialised_pairs() {
+    assert_union_case(ZIP_PAIRS, &[
+        r#"[100, 405, 710, 1015, 1320] [-1, 2, 5, 8, 11] 500 95 85 [[0, 1], [5, 4], [10, 7], [15, 10], [20, 13]] [[1, 0], [4, 5], [7, 10], [10, 15], [13, 20]] 155"#,
+        r#"[] [] 0 0 0 [] [] 0"#,
+        r#"["n0:t0", "n1:t2", "n2:t4", "n3:t6"] t0t2t4t6 ["n0", "n1", "n2", "n3"] ["t6", "t4", "t2", "t0"] ["n0", "n1", "n2", "n3"]"#,
+        r#"["s0=1", "s1=2", "s2=3"]"#,
+        r#"p0/q0"#,
+        r#"p1/q1"#,
+        r#"p2/q2"#,
+        r#"[0, 11, 22] [{"x": 0, "label": "q0"}, {"x": 10, "label": "q1"}, {"x": 20, "label": "q2"}] {"x": 3, "label": "q2"} [{"x": 0, "label": "p0"}, {"x": 1, "label": "p1"}, {"x": 2, "label": "p2"}]"#,
+        r#"[0, 2, 4, 6] 6"#,
+        r#"[0, 1, 2, 103] [0, 2, 4, 106] 8"#,
+        r#"[] 7"#,
+        r#"["b0a", "b1b"]"#,
+    ]);
+}
+
+#[test]
+fn zip_feeding_map_reduce_or_for_builds_no_pairs() {
+    let ir = build_ir(r#"
+import { print } from "std/io"
+import { range, map, reduce, for } from "std/iter"
+import { zip } from "std/array"
+val mapped = (xs: Int32[], ys: Int32[]): Int32[] => zip(xs, ys).map(p => p[0] * p[1])
+val reduced = (xs: Int32[], ys: Int32[]): Int32 => zip(xs, ys).reduce(0, (acc, p) => acc + p[0] * p[1])
+val walked = (xs: Int32[], ys: Int32[]): Int32 =>
+  var acc = 0
+  zip(xs, ys).for(p =>
+    val [x, y] = p
+    acc = acc + x * y
+  )
+  return acc
+val kept = (xs: Int32[], ys: Int32[]): Int32 => zip(xs, ys).map(p => p).reduce(0, (acc, p) => acc + p[0])
+val xs = range(0, 3).map(i => i)
+print(mapped(xs, xs))
+print(reduced(xs, xs))
+print(walked(xs, xs))
+print(kept(xs, xs))
+"#);
+    for name in ["mapped", "reduced", "walked"] {
+        let f = ir_function(&ir, name);
+        assert!(!f.contains("@\"zip$"), "{name} builds the pairs:\n{f}");
+    }
+    assert!(ir_function(&ir, "kept").contains("@\"zip$"), "a pair that escapes must still be built");
+}

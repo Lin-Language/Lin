@@ -42,7 +42,7 @@ pub(crate) fn combinator_read_elem_ty(iterable: &TypedExpr, builder: &FuncBuilde
 
 /// The type to read a number list's elements at when `read_ty` says its storage is not proven: the
 /// element type itself, with each read of `list` testing the buffer's tag.
-fn checked_elem_ty(list: Temp, list_ty: &Type, read_ty: Type, builder: &mut FuncBuilder) -> Type {
+pub(crate) fn checked_elem_ty(list: Temp, list_ty: &Type, read_ty: Type, builder: &mut FuncBuilder) -> Type {
     let elem = iter_elem_type(list_ty);
     if read_ty == elem || !matches!(list_ty, Type::Array(_)) || FlatElemKind::from_type(&elem).is_none() {
         return read_ty;
@@ -1389,8 +1389,14 @@ pub(crate) fn combinator_base_name(sym: &str) -> Option<&'static str> {
         "some" => Some("some"),
         "every" => Some("every"),
         "find" => Some("find"),
+        "zip" => Some("zip"),
         _ => None,
     }
+}
+
+/// The module whose export a specialisation must come from to be tagged as [`combinator_base_name`].
+pub(crate) fn combinator_origin(base: &str) -> &'static str {
+    if base == "zip" { "std/array" } else { "std/iter" }
 }
 
 /// Resolve `expr` to a combinator NAME ("map"/"filter"/"reduce"/"for"/"range"/"flatMap"/...) when it
@@ -2016,6 +2022,16 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
     // captured-`var` mutation and any callback return value behave exactly as before.
     if let Some((start_e, end_e, step_e)) = range_for_bounds(&args[0], builder, ctx) {
         return lower_range_for(start_e, end_e, step_e, &args[1], &param_tys, builder, ctx);
+    }
+    if let Some(zip) = match_zip_callback(&args[0], &args[1], 0, builder, ctx) {
+        let lists = zip.lower_lists(builder, ctx);
+        emit_index_loop_with_len(LoopSource::Values(lists.a), &lists.a_ty, &lists.a_elem_ty, lists.len, builder, ctx, |i, a, b, c| {
+            let other = lists.b_elem(i, b);
+            let idx = narrow_loop_index(i, b);
+            let _ = inline_lambda_body(&zip.params, &zip.body,
+                &[(a, lists.a_elem_ty.clone()), (other, lists.b_elem_ty.clone()), (idx, Type::Int32)], b, c);
+        });
+        return builder.const_temp(Const::Null);
     }
     // FUSED CHAIN (path-6 6a): base.map/filter chain into the `for` loop (no intermediate array).
     // Requires an inlinable side-effecting body lambda and at least one fusible stage; bails otherwise.
@@ -3615,6 +3631,20 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
     }
     }
 
+    if let Some(zip) = match_zip_callback(&args[0], &args[1], 0, builder, ctx) {
+        let lists = zip.lower_lists(builder, ctx);
+        let (out, flat) = alloc_output_array_with_capacity(&out_elem_ty, result_type, Some(lists.len), builder);
+        emit_index_loop_with_len(LoopSource::Values(lists.a), &lists.a_ty, &lists.a_elem_ty, lists.len, builder, ctx, |i, a, b, c| {
+            let other = lists.b_elem(i, b);
+            let idx = narrow_loop_index(i, b);
+            let (mapped, mapped_ty) = inline_lambda_body(&zip.params, &zip.body,
+                &[(a, lists.a_elem_ty.clone()), (other, lists.b_elem_ty.clone()), (idx, Type::Int32)], b, c);
+            store_output(out, flat, &out_elem_ty, i, mapped, &mapped_ty, b);
+        });
+        finish_output(out, flat, lists.len, builder);
+        return out;
+    }
+
     let source = LoopSource::lower(&args[0], builder, ctx);
     let out_cap = source.count(&iterable_ty, builder);
 
@@ -4119,28 +4149,41 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     let elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
     let init_ty = args[1].ty();
 
-    let source = LoopSource::lower(&args[0], builder, ctx);
+    let acc_is_raw = is_inline_scalar(result_type)
+        || (matches!(result_type,
+            Type::Map { .. } | Type::Object { .. } | Type::Str | Type::Array(_) | Type::FixedArray(_))
+            && !is_union_ty(result_type));
+    // A `zip(a, b)` receiver is walked as its two lists (`lower/zip.rs`).
+    let zip = if acc_is_raw { match_zip_callback(&args[0], &args[2], 1, builder, ctx) } else { None };
+    let lists = zip.as_ref().map(|z| z.lower_lists(builder, ctx));
+    let source = match &lists {
+        Some(lists) => LoopSource::Values(lists.a),
+        None => LoopSource::lower(&args[0], builder, ctx),
+    };
+    let elem_ty = lists.as_ref().map_or(elem_ty, |l| l.a_elem_ty.clone());
 
     // INLINE PATH (PERFORMANCE.md § Combinator inlining and fusion): an inlinable reducer with a concrete accumulator
     // (an unboxed scalar, or the raw pointer of a string, map, object, record or array) carries it in the
     // loop phi in its own representation and splices the body in: no box, unbox or closure call per
     // element. Ownership insertion places the accumulator's references. A union or AnyVal accumulator
     // takes the boxed path below, whose phi carries a box.
-    let acc_is_raw = is_inline_scalar(result_type)
-        || (matches!(result_type,
-            Type::Map { .. } | Type::Object { .. } | Type::Str | Type::Array(_) | Type::FixedArray(_))
-            && !is_union_ty(result_type));
     if acc_is_raw {
-        if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[2], builder, ctx) {
-            let lam_params = lam_params.to_vec();
-            let lam_body = lam_body.clone();
+        let callback = match &zip {
+            Some(z) => Some((z.params.clone(), z.body.clone())),
+            None => inlinable_local_fn(&args[2], builder, ctx).map(|(p, b)| (p.to_vec(), b.clone())),
+        };
+        if let Some((lam_params, lam_body)) = callback {
             let acc_ty = result_type.clone();
             let init_raw = lower_expr(&args[1], builder, ctx);
             // The init must match the accumulator representation.
             let init = coerce_arg_to_param_repr(init_raw, &init_ty, &acc_ty, builder);
 
             // Tag-checked length (0 for a non-array AnyVal) when union. See emit_iterable_len.
-            let len = source.len(&iterable_ty, builder);
+            let iterable_ty = lists.as_ref().map_or_else(|| iterable_ty.clone(), |l| l.a_ty.clone());
+            let len = match &lists {
+                Some(lists) => lists.len,
+                None => source.len(&iterable_ty, builder),
+            };
             let zero = builder.const_temp(Const::Int(0, Type::Int64));
 
             let preheader = builder.current_block;
@@ -4174,7 +4217,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             // reads → bind that param to a borrowed (array, index) view (const-offset reads, no
             // materialize).
             let packed_values = match source {
-                LoopSource::Values(list) if is_sealed_scalar_array(&iterable_ty)
+                LoopSource::Values(list) if lists.is_none() && is_sealed_scalar_array(&iterable_ty)
                     && lam_params.get(1).is_some_and(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)) => Some(list),
                 _ => None,
             };
@@ -4203,11 +4246,12 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
                 // acc_next = <lambda body>(acc, elem, i), inlined. The reducer params are (acc, elem)
                 // plus the OPTIONAL 0-based SOURCE index `i` (narrowed Int64→Int32). A 2-param
                 // `(acc, x) => …` reducer ignores the surplus index arg.
-                let idx = narrow_loop_index(i, builder);
-                inline_lambda_body(
-                    &lam_params, &lam_body,
-                    &[(acc, acc_ty.clone()), (elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx,
-                )
+                let mut call_args = vec![(acc, acc_ty.clone()), (elem, elem_ty.clone())];
+                if let Some(lists) = &lists {
+                    call_args.push((lists.b_elem(i, builder), lists.b_elem_ty.clone()));
+                }
+                call_args.push((narrow_loop_index(i, builder), Type::Int32));
+                inline_lambda_body(&lam_params, &lam_body, &call_args, builder, ctx)
             };
             let acc_next = coerce_arg_to_param_repr(acc_next_raw, &acc_next_ty, &acc_ty, builder);
             let one = builder.const_temp(Const::Int(1, Type::Int64));
