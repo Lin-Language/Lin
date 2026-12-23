@@ -1825,10 +1825,10 @@ impl<'ctx> Codegen<'ctx> {
                     if let Some(layout) = self.typed_layout(target, named_defs) {
                         let view_fn = self.get_or_declare_fn(
                             "lin_view_records",
-                            ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false),
+                            ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
                         );
                         return self.builder
-                            .call(view_fn, &[value.into(), desc_ptr.into(), layout.into()], "from_json")
+                            .call(view_fn, &[value.into(), layout.into()], "from_json")
                             .try_as_basic_value()
                             .unwrap_basic();
                     }

@@ -7724,3 +7724,61 @@ fn test_tuple_literal_of_a_type_parameter_is_a_tuple_in_every_position() {
         assert_eq!(out, want);
     }
 }
+
+/// Narrowed parsed data passed on, bound and iterated, whose lists and maps typed code cannot read
+/// as they were parsed (#1110, #1113).
+#[test]
+fn test_narrowed_nested_containers_reach_typed_code() {
+    let row = r#"{"a": 1, "s": "x"}"#;
+    let extra = r#"{"a": 1, "s": "x", "zz": 1}"#;
+    let reordered = r#"{"s": "x", "a": 1}"#;
+    // The type, the data holding records R or a map M, an access to a number, and an iteration.
+    let shapes: &[(&str, &str, &str, &str)] = &[
+        ("R[][]", "[[R]]", r#"b[0][0]["a"]"#, r#"x.for(l => print(l[0]["a"]))"#),
+        ("R[][][]", "[[[R]]]", r#"b[0][0][0]["a"]"#, r#"x.for(p => p.for(l => print(l[0]["a"])))"#),
+        ("{ String: R[] }", r#"{"k": [R]}"#, r#"b["k"][0]["a"]"#, r#"keys(x).for(k => print(x[k][0]["a"]))"#),
+        ("{ String: R[][] }", r#"{"k": [[R]]}"#, r#"b["k"][0][0]["a"]"#, r#"keys(x).for(k => print(x[k][0][0]["a"]))"#),
+        ("{ String: R }[]", r#"[{"k": R}]"#, r#"b[0]["k"]["a"]"#, r#"x.for(m => print(m["k"]["a"]))"#),
+        (r#"{ "f": R[][] }"#, r#"{"f": [[R]]}"#, r#"b["f"][0][0]["a"]"#, r#"x["f"].for(l => print(l[0]["a"]))"#),
+        (r#"{ "f": { String: R[] } }"#, r#"{"f": {"k": [R]}}"#, r#"b["f"]["k"][0]["a"]"#, r#"print(x["f"]["k"][0]["a"])"#),
+        (r#"{ "f": { String: R }[] }"#, r#"{"f": [{"k": R}]}"#, r#"b["f"][0]["k"]["a"]"#, r#"x["f"].for(m => print(m["k"]["a"]))"#),
+        (r#"{ "f": R[] | Null }"#, r#"{"f": [R]}"#, r#"b["f"][0]["a"]"#, r#"print(x["f"][0]["a"])"#),
+        (r#"{ "f": R[] }[]"#, r#"[{"f": [R]}]"#, r#"b[0]["f"][0]["a"]"#, r#"x.for(r => print(r["f"][0]["a"]))"#),
+        (r#"{ "m": { String: Int32 } }"#, r#"{"m": M}"#, r#"b["m"]["a"]"#, r#"print(x["m"]["a"])"#),
+        (r#"{ "m": { String: Int32 } }[]"#, r#"[{"m": M}]"#, r#"b[0]["m"]["a"]"#, r#"x.for(r => print(r["m"]["a"]))"#),
+        (r#"{ "p": { "m": { String: Int32 } } }"#, r#"{"p": {"m": M}}"#, r#"b["p"]["m"]["a"]"#, r#"print(x["p"]["m"]["a"])"#),
+    ];
+    let mut src = String::from(
+        "import { print } from \"std/io\"\nimport { readJson, writeFile } from \"std/fs\"\nimport { for } from \"std/iter\"\n\
+         import { keys } from \"std/object\"\ntype R = { \"a\": Int32, \"s\": String }\n",
+    );
+    let mut expected = Vec::new();
+    for (s, (ty, data, access, iter)) in shapes.iter().enumerate() {
+        for (v, row) in [row, extra, reordered].into_iter().enumerate() {
+            let mut data = data.replace('R', row).replace('M', r#"{"a": 1}"#);
+            // A record holding a map may have more fields than its type too.
+            if v == 1 && !data.contains(r#""a": 1, "s""#) {
+                let end = data.rfind('}').unwrap();
+                data.insert_str(end, r#", "zz": 1"#);
+            }
+            let path = workspace_root().join(format!("target/narrowed_nested_{s}_{v}.json"));
+            let n = format!("{s}_{v}");
+            src += &format!(
+                "type T{n} = {ty}\nwriteFile(\"{path}\", {data:?})\n\
+                 val use{n} = (b: T{n}): Null =>\n  print({access})\n  return null\n\
+                 val pass{n} = (x: AnyVal): Null =>\n  match x\n    is T{n} => use{n}(x)\n    else => print(\"no\")\n  return null\n\
+                 val bind{n} = (x: AnyVal): Null =>\n  if x is T{n} then\n    val b: T{n} = x\n    print({access})\n  else print(\"no\")\n  return null\n\
+                 val iter{n} = (x: AnyVal): Null =>\n  match x\n    is T{n} => {iter}\n    else => print(\"no\")\n  return null\n\
+                 pass{n}(readJson(\"{path}\"))\nbind{n}(readJson(\"{path}\"))\niter{n}(readJson(\"{path}\"))\n",
+                path = path.display(),
+            );
+            expected.extend(["1", "1", "1"].map(String::from));
+        }
+    }
+    // Rows also held under another name.
+    src += "val one: AnyVal = { \"a\": 1, \"s\": \"x\" }\nval held: AnyVal = [[one]]\ntype H = R[][]\n\
+            val useHeld = (b: H): Null =>\n  print(b[0][0][\"a\"])\n  return null\n\
+            if held is H then useHeld(held) else print(\"no\")\n";
+    expected.push("1".to_string());
+    assert_eq!(run(&src), expected);
+}
