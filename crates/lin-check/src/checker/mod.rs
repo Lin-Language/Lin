@@ -11,6 +11,7 @@ use crate::types::Type;
 mod call;
 mod flow;
 mod expr;
+mod fold_diag;
 mod function;
 mod helpers;
 mod join_narrow;
@@ -346,6 +347,8 @@ pub struct Checker {
     /// The type a callback's literal-bound result was widened to, by the callback's span, so a
     /// call typed again (inside an enclosing callback) does not rediscover it at every level.
     widened_literal_callbacks: std::collections::HashMap<(u32, u32), Type>,
+    /// What `explain_fold_mismatch` answered for an error, by its span and message.
+    fold_explanations: std::collections::HashMap<(u32, u32, String), Diagnostic>,
     /// Set while an expression is inferred under an expected type that mentions a function type: a bare generic
     /// function in a branch or array element there is instantiated at that type, so it is not reported.
     pub(crate) function_typed_context: bool,
@@ -572,6 +575,7 @@ impl Checker {
             seed_hint_only: false,
             check_callback_body: false,
             widened_literal_callbacks: Default::default(),
+            fold_explanations: Default::default(),
             function_typed_context: false,
             reported_shadow_spans: std::collections::HashSet::new(),
             current_fn_self_slots: Vec::new(),
