@@ -6,7 +6,7 @@
 //! The hint is bounds checked, writes nothing and cannot fault, so a counter recognised wrongly costs
 //! a few instructions and nothing else.
 
-use crate::ir::{Const, Instruction, LinFunction, LinModule, Temp};
+use crate::ir::{BlockId, Const, Instruction, LinFunction, LinModule, Temp};
 use lin_check::types::Type;
 use std::collections::{HashMap, HashSet};
 
@@ -22,23 +22,58 @@ fn run_function(func: &mut LinFunction) {
     }
     let counters = counters(func);
     let mut hinted: HashSet<(Temp, Temp)> = HashSet::new();
-    for block in &mut func.blocks {
-        let have_spans = block.instr_spans.len() == block.instructions.len();
-        let mut k = 0;
-        while k < block.instructions.len() {
-            if let Some((array, index, arr_ty)) = element_read(&block.instructions[k]) {
-                if counters.contains(&index) && hinted.insert((array, index)) {
-                    let hint = Instruction::PrefetchElem { array, index, arr_ty: arr_ty.clone() };
-                    block.instructions.insert(k, hint);
-                    if have_spans {
-                        let span = block.instr_spans[k];
-                        block.instr_spans.insert(k, span);
-                    }
-                    k += 1;
-                }
+    let mut hints: Vec<(usize, usize)> = Vec::new();
+    for (b, block) in func.blocks.iter().enumerate() {
+        for (k, instr) in block.instructions.iter().enumerate() {
+            let Some((array, index, _)) = element_read(instr) else { continue };
+            if counters.contains(&index) && walks_one_list(func, block.id, array) && hinted.insert((array, index)) {
+                hints.push((b, k));
             }
-            k += 1;
         }
+    }
+    // From the back, so that the positions still to be filled stay where they are.
+    for &(b, k) in hints.iter().rev() {
+        let block = &mut func.blocks[b];
+        let Some((array, index, arr_ty)) = element_read(&block.instructions[k]) else { continue };
+        let hint = Instruction::PrefetchElem { array, index, arr_ty: arr_ty.clone() };
+        if block.instr_spans.len() == block.instructions.len() {
+            let span = block.instr_spans[k];
+            block.instr_spans.insert(k, span);
+        }
+        block.instructions.insert(k, hint);
+    }
+}
+
+/// Whether some cycle through `block` avoids the block that defines `array`, so the loop around the
+/// read holds one list throughout. A list read again on every iteration (`rows[i]` where `rows` is a
+/// top-level binding) keeps the hint's checks in the loop, where a short list pays for them.
+fn walks_one_list(func: &LinFunction, block: BlockId, array: Temp) -> bool {
+    let defined_in = func
+        .blocks
+        .iter()
+        .find(|b| b.instructions.iter().any(|i| defines_list(i) == Some(array)))
+        .map(|b| b.id);
+    let successors: HashMap<BlockId, Vec<BlockId>> =
+        func.blocks.iter().map(|b| (b.id, crate::rc_exact::successors(&b.terminator))).collect();
+    let mut seen: HashSet<BlockId> = defined_in.into_iter().collect();
+    let mut work = successors.get(&block).cloned().unwrap_or_default();
+    while let Some(next) = work.pop() {
+        if seen.contains(&next) {
+            continue;
+        }
+        if next == block {
+            return true;
+        }
+        seen.insert(next);
+        work.extend(successors.get(&next).into_iter().flatten().copied());
+    }
+    false
+}
+
+fn defines_list(instr: &Instruction) -> Option<Temp> {
+    match instr {
+        Instruction::GlobalValGet { dst, .. } | Instruction::CellGet { dst, .. } => Some(*dst),
+        _ => None,
     }
 }
 

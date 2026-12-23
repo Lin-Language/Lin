@@ -10787,6 +10787,11 @@ range(0, 5).for(k =>
 val grows = make(20)
 grows.for(p => if p["x"] < 20 then push(grows, { "x": p["x"] + 100, "name": "late" }))
 print("${grows.length()} ${grows.reduce(0, (a, p) => a + p["x"])}")
+val long = make(140000)
+var last = 0
+long.for(p => last = last + p["x"] % 10)
+val byIndex = (xs: P[]): Int32 => range(0, xs.length()).reduce(0, (a, i) => a + xs[i]["x"] % 10)
+print("${long.length()} ${long.reduce(0, (a, p) => a + p["x"] % 10)} ${last} ${byIndex(long)} ${long.map(p => length(p["name"])).sum()}")
 "#,
         &[
             "0 0 0 0 0 false",
@@ -10800,6 +10805,7 @@ print("${grows.length()} ${grows.reduce(0, (a, p) => a + p["x"])}")
             "780 110 780 780 36 true",
             "780 110 780 780 36 true",
             "40 2380",
+            "140000 630000 630000 630000 868890",
         ],
     );
 }
@@ -10823,17 +10829,19 @@ val looped = (xs: P[]): Int32 =>
     return i < xs.length()
   )
   return t
+val stored: P[] = [{ "x": 3 }]
+val reread = (n: Int32): Int32 => range(0, n).reduce(0, (a, i) => a + stored[i]["x"])
 val random = (xs: P[], k: Int32): Int32 => xs[k]["x"]
 val numbers = (xs: Int32[]): Int32 => xs.reduce(0, (a, x) => a + x)
 val rows: P[] = [{ "x": 1 }, { "x": 2 }]
-print("${reduced(rows)} ${ranged(rows)} ${looped(rows)} ${random(rows, 1)} ${numbers([1, 2])}")
+print("${reduced(rows)} ${ranged(rows)} ${looped(rows)} ${random(rows, 1)} ${numbers([1, 2])} ${reread(1)}")
 "#,
     );
     for walk in ["reduced", "ranged", "looped"] {
         let f = ir_function(&ir, walk);
         assert!(f.contains("@llvm.prefetch"), "{walk} does not prefetch:\n{f}");
     }
-    for other in ["random", "numbers"] {
+    for other in ["random", "numbers", "reread"] {
         let f = ir_function(&ir, other);
         assert!(!f.contains("@llvm.prefetch"), "{other} prefetches:\n{f}");
     }

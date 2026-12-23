@@ -2652,6 +2652,7 @@ impl<'ctx> Codegen<'ctx> {
     /// `arr_ty` is `Array(elem)`. LinArray layout: len u64 @ 8, data ptr @ 24, stride u64 @ 32.
     /// Fetch the record `PREFETCH_DISTANCE` elements after `idx` into cache. Only a pointer-backed
     /// (0xFD) list has records to fetch; the element pointer is read only inside the list's length.
+    /// A list shorter than `PREFETCH_MIN_LEN` stays in cache, where the hint only costs time.
     pub(crate) fn compile_ir_prefetch_elem(
         &mut self,
         arr: BasicValueEnum<'ctx>,
@@ -2660,6 +2661,7 @@ impl<'ctx> Codegen<'ctx> {
         arr_repr: &lin_ir::repr::Repr,
     ) {
         const PREFETCH_DISTANCE: u64 = 16;
+        const PREFETCH_MIN_LEN: u64 = 128 * 1024;
         if !arr.is_pointer_value() || !idx.is_int_value() || Self::sealed_array_elem(arr_ty).is_none()
             || arr_repr.packed_sealed_array_layout().is_none()
         {
@@ -2676,6 +2678,15 @@ impl<'ctx> Codegen<'ctx> {
         let idx = if idx.get_type().get_bit_width() < 64 { self.builder.int_s_extend(idx, i64_ty, "pf_idx64") } else { idx };
         let len_p = header(self, 8, "pf_len_p");
         let len = self.builder.load(i64_ty, len_p, "pf_len").into_int_value();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let long_b = self.context.append_basic_block(llvm_fn, "pf_long");
+        let fetch_b = self.context.append_basic_block(llvm_fn, "pf_fetch");
+        let done_b = self.context.append_basic_block(llvm_fn, "pf_done");
+        let long = self.builder.int_compare(IntPredicate::UGE, len, i64_ty.const_int(PREFETCH_MIN_LEN, false), "pf_islong");
+        let br = self.builder.conditional_branch(long, long_b, done_b);
+        self.set_branch_weights(br, 1, 2000);
+
+        self.builder.position_at_end(long_b);
         let ahead = self.builder.int_add(idx, i64_ty.const_int(PREFETCH_DISTANCE, false), "pf_i");
         let inside = self.builder.int_compare(IntPredicate::ULT, ahead, len, "pf_in");
         let etag_p = header(self, 4, "pf_etag_p");
@@ -2683,9 +2694,6 @@ impl<'ctx> Codegen<'ctx> {
         let pointers = self.builder.int_compare(IntPredicate::EQ, etag, i8_ty.const_int(0xFD, false), "pf_fd");
         let go = self.builder.and(inside, pointers, "pf_go");
 
-        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-        let fetch_b = self.context.append_basic_block(llvm_fn, "pf_fetch");
-        let done_b = self.context.append_basic_block(llvm_fn, "pf_done");
         self.builder.conditional_branch(go, fetch_b, done_b);
 
         self.builder.position_at_end(fetch_b);
