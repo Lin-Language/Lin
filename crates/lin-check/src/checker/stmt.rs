@@ -743,35 +743,11 @@ impl Checker {
                     )],
                 };
 
-                for (expected, symbol_name) in targets {
-                    // Check the body against the real signature so drift is a compile error. The
-                    // function-hint path uses expected param types as HINTS (an explicit annotation
-                    // can override them), so verify structural compatibility explicitly afterwards:
-                    // otherwise `replace double = (x: String): String => x` against `(Int32)=>Int32`
-                    // would slip through and emit a mismatched-ABI symbol.
-                    let typed_value = match &expected {
-                        Some(ty) => {
-                            let tv = self.check_expr(value, ty)?;
-                            // A generic mock has its own type parameters (this module's id range), the
-                            // export its own: compare up to renaming them, by binding the mock's
-                            // parameters to the export's positionally first.
-                            let mut renames = std::collections::HashMap::new();
-                            super::helpers::collect_type_subs(&tv.ty(), ty, &mut renames);
-                            renames.retain(|_, v| matches!(v, Type::TypeVar(_)));
-                            let actual = super::helpers::apply_type_subs(&tv.ty(), &renames);
-                            if !self.types_compatible(&actual, ty) {
-                                return Err(Diagnostic::error(
-                                    *span,
-                                    format!(
-                                        "`replace {}` body has type `{}`, which does not match the declared type `{}` (ADR-036).",
-                                        name, actual, ty
-                                    ),
-                                ));
-                            }
-                            tv
-                        }
-                        None => self.infer_expr(value)?,
-                    };
+                // Check the body against the real signature so drift is a compile error. An
+                // overloaded export is mocked in every member the body fits, and it must fit one.
+                let fitting = self.fit_replacement(name, &export_name, value, &targets, *span)?;
+
+                for (expected, symbol_name, typed_value) in fitting {
                     let ty = expected.unwrap_or_else(|| typed_value.ty());
                     let is_function = matches!(ty, Type::Function { .. })
                         && !self.import_value_exports.contains(&(module_path.clone(), export_name.clone()));
@@ -813,6 +789,133 @@ impl Checker {
                 Ok(TypedStmt::Expr(typed))
             }
         }
+    }
+
+    /// The members of an imported export that a `replace` body mocks: each one's declared type and
+    /// symbol, with the body checked against it.
+    fn fit_replacement(
+        &mut self,
+        name: &str,
+        export_name: &str,
+        value: &Expr,
+        targets: &[(Option<Type>, String)],
+        span: Span,
+    ) -> Result<Vec<(Option<Type>, String, TypedExpr)>, Diagnostic> {
+        if let [(expected, symbol)] = targets {
+            let (typed, _) = self.check_replacement(name, value, expected.as_ref(), span)?;
+            return Ok(vec![(expected.clone(), symbol.clone(), typed)]);
+        }
+        let mut fitting = Vec::new();
+        let mut partial = false;
+        // The errors of the first body that failed against a member it names the parameters of.
+        let mut own_errors: Option<Vec<Diagnostic>> = None;
+        for (expected, symbol) in targets {
+            if !expected.as_ref().is_some_and(|ty| self.parameters_may_match(value, ty)) {
+                partial = true;
+                continue;
+            }
+            let snapshot = self.checker_state_snapshot();
+            let reported = self.diagnostics.len();
+            let result = self.check_replacement(name, value, expected.as_ref(), span);
+            let failed = result.is_err()
+                || self.diagnostics[reported..].iter().any(|d| d.severity == lin_common::Severity::Error);
+            match result {
+                Ok((typed, exact)) if !failed => fitting.push((expected.clone(), symbol.clone(), typed, exact)),
+                result => {
+                    let mut errors = self.diagnostics.split_off(reported);
+                    errors.extend(result.err());
+                    self.restore_checker_state(snapshot);
+                    partial = true;
+                    own_errors.get_or_insert(errors);
+                }
+            }
+        }
+        if fitting.is_empty() {
+            if let Some(mut errors) = own_errors {
+                if let Some(last) = errors.pop() {
+                    self.diagnostics.extend(errors);
+                    return Err(last);
+                }
+            }
+        }
+        // A body that fits only some members belongs to those whose parameters it names, where
+        // there are any, rather than to every member that would accept it. A generic member takes
+        // it only so: compatibility with a bounded type variable ignores the bound.
+        if partial {
+            fitting.retain(|(expected, .., exact)| {
+                *exact || !expected.as_ref().is_some_and(super::call::mentions_quantified_tv)
+            });
+            if fitting.iter().any(|(.., exact)| *exact) {
+                fitting.retain(|(.., exact)| *exact);
+            }
+        }
+        if fitting.is_empty() {
+            let signatures: Vec<String> =
+                targets.iter().filter_map(|(t, _)| t.as_ref().map(|t| format!("`{}`", t))).collect();
+            return Err(Diagnostic::error(
+                span,
+                format!(
+                    "`replace {}` body fits none of the overloads of `{}`: {} (ADR-036).",
+                    name,
+                    export_name,
+                    signatures.join(", ")
+                ),
+            ));
+        }
+        Ok(fitting.into_iter().map(|(expected, symbol, typed, _)| (expected, symbol, typed)).collect())
+    }
+
+    /// Whether the parameter types a function literal writes allow it to be `expected`. A body
+    /// that is not a literal, or a parameter with no readable annotation, rules nothing out.
+    fn parameters_may_match(&mut self, value: &Expr, expected: &Type) -> bool {
+        let (Expr::Function { params, .. }, Type::Function { params: wanted, .. }) = (value, expected) else {
+            return true;
+        };
+        params.len() == wanted.len()
+            && params.iter().zip(wanted).all(|(param, wanted)| {
+                let Some(written) = param.type_ann.as_ref().and_then(|a| self.resolve_type_with_number(a).ok()) else {
+                    return true;
+                };
+                let mut renames = std::collections::HashMap::new();
+                super::helpers::collect_type_subs(&written, wanted, &mut renames);
+                renames.retain(|_, v| matches!(v, Type::TypeVar(_)));
+                super::helpers::apply_type_subs(&written, &renames) == *wanted
+            })
+    }
+
+    /// Check a `replace` body against one signature of the export it mocks: the typed body, and
+    /// whether its parameters are exactly that signature's.
+    fn check_replacement(
+        &mut self,
+        name: &str,
+        value: &Expr,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<(TypedExpr, bool), Diagnostic> {
+        let Some(ty) = expected else {
+            return Ok((self.infer_expr(value)?, false));
+        };
+        // Expected parameter types are only hints, which an annotation overrides, so compatibility
+        // is verified afterwards: a mismatched body would be emitted under a mismatched ABI.
+        let typed = self.check_expr(value, ty)?;
+        // A generic mock has its own type parameters (this module's id range), the export its own:
+        // compare up to renaming them, by binding the mock's to the export's positionally first.
+        let mut renames = std::collections::HashMap::new();
+        super::helpers::collect_type_subs(&typed.ty(), ty, &mut renames);
+        renames.retain(|_, v| matches!(v, Type::TypeVar(_)));
+        let actual = super::helpers::apply_type_subs(&typed.ty(), &renames);
+        if !self.types_compatible(&actual, ty) {
+            return Err(Diagnostic::error(
+                span,
+                format!(
+                    "`replace {}` body has type `{}`, which does not match the declared type `{}` (ADR-036).",
+                    name, actual, ty
+                ),
+            ));
+        }
+        let written = !matches!(value, Expr::Function { params, .. } if params.iter().any(|p| p.type_ann.is_none()));
+        let exact = written && matches!((&actual, ty), (Type::Function { params: a, .. }, Type::Function { params: b, .. }) if a == b);
+        Ok((typed, exact))
     }
 }
 
