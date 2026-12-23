@@ -4444,7 +4444,8 @@ impl Checker {
                     })
                 });
                 if chosen.is_none() {
-                    // No discriminant variant matches. Try structural matching against the others: check the object literal
+                    // No discriminant variant matches. Try structural matching against the others: check
+                    // the object literal
                     // against each Object variant whose required (non-nullable) fields are all
                     // present in the literal. Pick the first compatible variant so field values
                     // are directed against the variant's expected types rather than inferred
