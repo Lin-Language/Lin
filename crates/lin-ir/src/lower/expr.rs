@@ -2146,7 +2146,14 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let mut fresh_box_shells: Vec<Temp> = Vec::new();
             let lowered: Vec<Temp> = elements
                 .iter()
-                .map(|e| {
+                .enumerate()
+                .map(|(i, e)| {
+                    let position = match ty {
+                        Type::FixedArray(positions) if spreads.is_empty() => positions.get(i),
+                        _ => None,
+                    };
+                    let entered = position.and_then(|slot| entering_slot(e, slot));
+                    let e = entered.as_ref().unwrap_or(e);
                     if sealed_arr {
                         // Direct sealed-struct construction when the element is a literal; else
                         // lower + project into the sealed element representation.

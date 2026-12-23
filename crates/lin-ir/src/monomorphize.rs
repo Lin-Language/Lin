@@ -3463,7 +3463,9 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     // boxed array; a typed `Pt[]` local/param keeps its packed fast path untouched.
                     if receiver_mutator_over_boxed_indexed_array(&g_name(state, gslot), args) {
                         for v in subs.values_mut() {
-                            if mentions_sealed(v) || mentions_named(v) {
+                            // A list of a discriminated union holds its nodes and is never packed; the
+                            // dynamic path would store a copy of the value as a map.
+                            if (mentions_sealed(v) || mentions_named(v)) && !Type::sum_type_or_null(v) {
                                 *v = Type::TypeVar(u32::MAX);
                             }
                         }

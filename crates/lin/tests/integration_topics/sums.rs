@@ -12332,3 +12332,125 @@ zz({ "x": 5 })
         assert_eq!(out, want);
     }
 }
+
+// #1217
+#[test]
+fn test_a_tuple_slot_of_a_union_holds_a_literal_as_the_union() {
+    let src = r##"import { print } from "std/io"
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type E = C | Q
+type T = [E, Int32]
+type H = { "t": T }
+val set = (e: E | Null, n: Int32): Null =>
+  if e is Q then e["w"] = n
+val id = <X>(x: X): X => x
+val mk = (): T => [{ "kind": "q", "w": 1 }, 1]
+val direct: [E, Int32] = [{ "kind": "q", "w": 1 }, 1]
+set(direct[0], 2)
+print(direct)
+val returned = mk()
+set(returned[0], 3)
+print(returned)
+val h: H = { "t": [{ "kind": "q", "w": 1 }, 1] }
+set(h["t"][0], 4)
+print(h)
+val l: T[] = [[{ "kind": "q", "w": 1 }, 1]]
+set(l[0][0], 5)
+print(l)
+val m: { String: T } = { "k": [{ "kind": "q", "w": 1 }, 1] }
+val got = m["k"]
+if got != null then set(got[0], 6)
+print(m)
+val n: [E | Null, Int32] = [{ "kind": "q", "w": 1 }, 1]
+set(n[0], 7)
+print(n)
+val g: T = id([{ "kind": "q", "w": 1 }, 1])
+set(g[0], 8)
+print(g)
+"##;
+    let want = [
+        r#"[{"kind": "q", "w": 2}, 1]"#,
+        r#"[{"kind": "q", "w": 3}, 1]"#,
+        r#"{"t": [{"kind": "q", "w": 4}, 1]}"#,
+        r#"[[{"kind": "q", "w": 5}, 1]]"#,
+        r#"{"k": [{"kind": "q", "w": 6}, 1]}"#,
+        r#"[{"kind": "q", "w": 7}, 1]"#,
+        r#"[{"kind": "q", "w": 8}, 1]"#,
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// #1219
+#[test]
+fn test_set_and_push_on_a_nested_list_of_a_union_store_the_union() {
+    let src = r##"import { print } from "std/io"
+import { set, push } from "std/array"
+type C = { "kind": "c", "r": Int32 }
+type Q = { "kind": "q", "w": Int32 }
+type E = C | Q
+type N = { "kind": "leaf", "w": Int32 } | { "kind": "node", "kids": N[] }
+type H = { "list": E[], "deep": E[][] }
+val setS = (v: E): Null =>
+  match v
+    is C => v["r"] = 9
+    is Q => v["w"] = 9
+val bump = (v: N): Null =>
+  if v["kind"] == "leaf" then v["w"] = 9
+val q = (n: Int32): E => { "kind": "q", "w": n }
+val run = (): Null =>
+  val xs: E[] = [q(1)]
+  val g: E[][] = [xs]
+  set(g[0], 0, { "kind": "q", "w": 2 })
+  setS(xs[0])
+  print("set literal ${xs}")
+  val new: E = q(3)
+  set(g[0], 0, new)
+  setS(g[0][0])
+  print("set declared ${xs} ${new}")
+  push(g[0], { "kind": "q", "w": 4 })
+  setS(g[0][1])
+  print("push ${xs}")
+  val h: H = { "list": [q(1)], "deep": [[q(1)]] }
+  val l = h["list"]
+  set(h["list"], 0, { "kind": "q", "w": 5 })
+  setS(l[0])
+  print("field set ${l}")
+  push(h["deep"][0], q(6))
+  setS(h["deep"][0][1])
+  print("deep push ${h["deep"]}")
+  val m: { String: E[] } = { "k": [q(1)] }
+  val ml = m["k"]
+  if ml != null then
+    push(ml, q(7))
+    setS(ml[1])
+  print("map ${m}")
+  val ks: N[] = [{ "kind": "leaf", "w": 1 }]
+  val kk: N[][] = [ks]
+  push(kk[0], { "kind": "leaf", "w": 2 })
+  bump(kk[0][1])
+  print("recursive ${ks}")
+
+run()
+"##;
+    let want = [
+        r#"set literal [{"kind": "q", "w": 9}]"#,
+        r#"set declared [{"kind": "q", "w": 9}] {"kind": "q", "w": 9}"#,
+        r#"push [{"kind": "q", "w": 9}, {"kind": "q", "w": 9}]"#,
+        r#"field set [{"kind": "q", "w": 9}]"#,
+        r#"deep push [[{"kind": "q", "w": 1}, {"kind": "q", "w": 9}]]"#,
+        r#"map {"k": [{"kind": "q", "w": 1}, {"kind": "q", "w": 9}]}"#,
+        r#"recursive [{"kind": "leaf", "w": 1}, {"kind": "leaf", "w": 9}]"#,
+    ];
+    if let Some(out) = run_asan_case(src, false, false) {
+        assert_eq!(out, want);
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
