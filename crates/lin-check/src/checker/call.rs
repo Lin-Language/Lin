@@ -664,6 +664,37 @@ impl Checker {
         }
     }
 
+    /// Why the function argument `args[i]`, typed as `typed` under `subs`, does not return what
+    /// its parameter asks for: the error from checking its body against that, where there is one.
+    fn callback_result_error(
+        &mut self,
+        i: usize,
+        args: &[Expr],
+        params: &[Type],
+        subs: &std::collections::HashMap<u32, Type>,
+        typed: &TypedExpr,
+    ) -> Diagnostic {
+        let snap = self.checker_state_snapshot();
+        self.check_callback_body = true;
+        let checked = self.type_callback_arg(i, args, params, subs);
+        self.check_callback_body = false;
+        self.restore_checker_state(snap);
+        if let Err(error) = checked {
+            return error;
+        }
+        let span = match &args[i] {
+            Expr::Function { body, .. } => body.span(),
+            other => other.span(),
+        };
+        let message = match (typed.ty(), apply_type_subs(&params[i], subs)) {
+            (Type::Function { ret: found, .. }, Type::Function { ret: wanted, .. }) => {
+                format!("the callback returns {found}, but it must return {wanted}")
+            }
+            (found, wanted) => format!("the argument has type {found}, expected {wanted}"),
+        };
+        Diagnostic::error(span, message)
+    }
+
     /// Type the function argument `args[i]` against its parameter under `subs`.
     fn type_callback_arg(
         &mut self,
@@ -1597,6 +1628,8 @@ impl Checker {
                     literal_bound_params(args, params, &seeds, &partially_typed)
                 };
                 let mut widened: Vec<(Type, usize)> = Vec::new();
+                // What to report, should the call fail, for a callback neither typing fits.
+                let mut callback_error: Option<Diagnostic> = None;
                 let mut typed_args = Vec::new();
                 for (i, arg) in args.iter().enumerate() {
                     // A callback whose result is such a parameter may return a wider type than
@@ -1659,13 +1692,22 @@ impl Checker {
                                             literals.clear();
                                             typed
                                         }
-                                        // Neither typing works: report the first one.
-                                        _ => {
+                                        // Neither typing works: report the one that got further,
+                                        // which is the later error, or a whole typing over none.
+                                        second => {
                                             self.restore_checker_state(snap);
-                                            match first {
-                                                Ok(_) => self.type_callback_arg(i, args, params, &subs)?,
-                                                Err(error) => return Err(error),
+                                            let error = match (second, &first) {
+                                                (Err(e), Err(first)) if first.span.start > e.span.start => first.clone(),
+                                                (Err(e), _) => e,
+                                                (Ok(typed), _) => self.callback_result_error(i, args, params, &fixed, &typed),
+                                            };
+                                            if first.is_err() {
+                                                return Err(error);
                                             }
+                                            // The first typing may yet fit, once its result has
+                                            // rebound the type parameter.
+                                            callback_error = Some(error);
+                                            self.type_callback_arg(i, args, params, &subs)?
                                         }
                                     }
                                 }
@@ -2182,6 +2224,9 @@ impl Checker {
                         continue;
                     }
                     if !self.fresh_arg_compatible(&args[i], &arg_ty, param_ty) {
+                        if let Some(error) = callback_error.take() {
+                            return Err(error);
+                        }
                         let arg_ty = crate::compat::declared_object_type(&arg_ty);
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to
                         // get a contextual type and collapsed to a degenerate `Object{}` /

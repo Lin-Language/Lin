@@ -5049,3 +5049,22 @@ fn test_a_seed_of_a_fixed_type_keeps_it() {
         assert!(msg.contains("expected (Int64, Int64, Int32) => Int64"), "{body}: {msg}");
     }
 }
+
+/// Neither typing of the callback fits, so the report is the mistake in it, not the seed.
+#[test]
+fn test_a_callback_mistake_under_an_expected_union_is_reported_in_the_callback() {
+    let cases = [
+        ("{ String: Int32 } | String", "xs.reduce({}, (acc, x) => { ...acc, [x]: \"bad\" })", "Expected type Int32, got String"),
+        ("{ String: Int32 } | String", "xs.reduce({}, (acc, x) => 5)", "Expected type { String: Int32 }, got Int32"),
+        ("Int32 | String", "xs.reduce(0, (acc, x) => true)", "Expected type Int32, got Boolean"),
+        ("Int32 | String", "xs.reduce(0, (acc, x) => acc + x.length() + nope)", "Undefined variable 'nope'"),
+    ];
+    for (ty, call, message) in cases {
+        let src = format!(
+            "import {{ reduce }} from \"std/iter\"\nimport {{ length }} from \"std/string\"\nval f = (xs: String[]): {ty} => {call}"
+        );
+        let msg = run_expect_err(&src);
+        assert!(msg.contains(message), "{call}: {msg}");
+        assert!(!msg.contains("empty map/object") && !msg.contains("Argument 2"), "{call}: {msg}");
+    }
+}

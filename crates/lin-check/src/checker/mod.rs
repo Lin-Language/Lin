@@ -340,6 +340,9 @@ pub struct Checker {
     failed_narrowed_retry: Option<(Span, String, Vec<usize>)>,
     /// Set while a callback is typed with an expected-result hint that may be withdrawn.
     seed_hint_only: bool,
+    /// Set while a callback is typed again to find why its result does not fit: its body is then
+    /// checked against the expected return.
+    check_callback_body: bool,
     /// The type a callback's literal-bound result was widened to, by the callback's span, so a
     /// call typed again (inside an enclosing callback) does not rediscover it at every level.
     widened_literal_callbacks: std::collections::HashMap<(u32, u32), Type>,
@@ -567,6 +570,7 @@ impl Checker {
             expected_call_result: None,
             failed_narrowed_retry: None,
             seed_hint_only: false,
+            check_callback_body: false,
             widened_literal_callbacks: Default::default(),
             function_typed_context: false,
             reported_shadow_spans: std::collections::HashSet::new(),
