@@ -3286,6 +3286,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
                 // A tuple holding a sum is tagged, so any sum-typed value needs the same box.
                 Type::FixedArray(_) => crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty),
+                // A record with no packed layout is a map, whose field slot holds a box.
+                Type::Object { .. } if Type::sealed_fields(&obj_ty).is_none() => {
+                    crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty)
+                }
                 _ => false,
             };
             let orig_val = (val_temp, val_ty.clone());
@@ -3469,7 +3473,9 @@ pub(crate) fn index_set_dynamic_container(t: &Type) -> bool {
         // map (`result[k] = a[k]`, `a[k]: Row | Null`) is boxed too (#273: `merge` stored the raw struct
         // pointer as a box -> garbage values + a leaked struct per entry).
         Type::Map { value: e, .. } => dyn_slot(e) || is_sealed_scalar_repr(e),
-        Type::Object { sealed: false, .. } | Type::TypeVar(_) => true,
+        // A record with no packed layout is a map.
+        Type::Object { .. } if Type::sealed_fields(t).is_none() => true,
+        Type::TypeVar(_) => true,
         Type::Union(vs) => vs.iter().filter(|v| !matches!(v, Type::Null)).any(index_set_dynamic_container),
         _ => false,
     }
@@ -3718,6 +3724,11 @@ fn slot_type<'a>(container: &'a Type, key: &TypedExpr) -> Option<&'a Type> {
         Type::Map { value, .. } => Some(value),
         Type::Array(elem) => Some(elem),
         t if t.is_any_val() => Some(t),
+        // A record with no packed layout is a map: its field is a slot of the field's type.
+        Type::Object { fields, .. } if Type::sealed_fields(container).is_none() => match key {
+            TypedExpr::StringLit(name, _, _) => fields.get(name),
+            _ => None,
+        },
         Type::FixedArray(elems) => match key {
             TypedExpr::IntLit(i, _, _) => elems.get(usize::try_from(*i).ok()?),
             _ => None,

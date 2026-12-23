@@ -1724,7 +1724,9 @@ impl<'ctx> Codegen<'ctx> {
                 Type::FixedArray(_) => true,
                 // Mirrors `index_set_dynamic_container` (lin-ir): a map slot is always a boxed `TaggedVal`.
                 Type::Map { value: e, .. } => dyn_slot(e) || Type::sealed_fields(e).is_some(),
-                Type::Object { sealed: false, .. } | Type::TypeVar(_) => true,
+                // A record with no packed layout is a map.
+                Type::Object { .. } if Type::sealed_fields(t).is_none() => true,
+                Type::TypeVar(_) => true,
                 Type::Union(vs) => vs.iter().filter(|v| !matches!(v, Type::Null)).any(dyn_container),
                 _ => false,
             }
