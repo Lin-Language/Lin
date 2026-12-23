@@ -1447,3 +1447,57 @@ run({}, {}, 3)
         assert_eq!(out, want);
     }
 }
+
+/// Indexing a long non-ASCII string moves a remembered position, and its length is counted once.
+#[test]
+fn test_non_ascii_indexing_and_length_agree_with_a_walk() {
+    let src = r#"
+import { print } from "std/io"
+import { charCode, at, substring, toString } from "std/string"
+import { range, for, reduce } from "std/iter"
+import { length } from "std/array"
+
+val s = range(0, 30).reduce("", (acc, i) => "${acc}a\u{00e9}\u{20ac}z")
+val forwards = range(0, s.length()).reduce(0, (acc, i) => acc + s.charCode(i))
+val backwards = range(0, s.length()).reduce(0, (acc, i) => acc + s.charCode(s.length() - 1 - i))
+print("${s.length()} ${forwards} ${backwards}")
+print("${s.charCode(-1)} ${s.charCode(61)} ${s.charCode(120)} ${s.charCode(-121)} ${s.at(62)}${s.at(-2)}${s.at(500)}")
+print("${s.substring(58, 66)}${s.substring(117)}")
+"#;
+    let want = ["120 264480 264480", "122 233 -1 -1 \u{20ac}\u{20ac}", "\u{20ac}za\u{e9}\u{20ac}za\u{e9}\u{e9}\u{20ac}z"];
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+/// A walk from the start on every call would take minutes over this string.
+#[test]
+fn test_non_ascii_index_loop_is_linear() {
+    let src = r#"
+import { print } from "std/io"
+import { charCode, repeat } from "std/string"
+import { range, reduce } from "std/iter"
+import { length } from "std/array"
+
+val s = "abcdefg\u{00e9}".repeat(250000)
+print(range(0, s.length()).reduce(0, (acc, i) => if i < s.length() then acc + s.charCode(i) % 2 else acc))
+"#;
+    let start = std::time::Instant::now();
+    assert_eq!(run(src), vec!["1250000"]);
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+#[test]
+fn test_string_length_reads_the_cached_ascii_state_inline() {
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+import { length } from "std/array"
+
+val f = (s: String): Int32 => s.length()
+print(f("abc"))
+"#,
+    );
+    assert!(ir_function(&ir, "f").contains("slen_fast"));
+}

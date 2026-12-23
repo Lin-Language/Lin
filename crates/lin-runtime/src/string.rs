@@ -541,6 +541,125 @@ const SCAN_DEBT_SLOTS: usize = 4;
 /// Below this many scanned bytes the prefix scan is cheaper than any bookkeeping.
 const ASCII_PROBE_THRESHOLD: usize = 32;
 
+/// Longer non-ASCII strings keep a [`Cursor`]; shorter ones are walked from the start.
+const CURSOR_MIN_LEN: usize = 64;
+const CURSOR_SLOTS: usize = 4;
+const COUNT_UNKNOWN: u32 = u32::MAX;
+
+/// A remembered position in a non-ASCII string, so that indexing it in a loop costs the distance moved
+/// rather than a walk from the start. The string header has no room for one, and a shared or frozen
+/// string must not be written, so cursors are per thread.
+///
+/// A cursor is matched on address, length and hash word, so one left behind by a freed string only
+/// matches a new string with the same content. `lin_string_free` drops the freeing thread's cursor;
+/// the hash covers a string freed by another thread.
+#[derive(Clone, Copy)]
+struct Cursor {
+    addr: usize,
+    word: u64,
+    len: u32,
+    /// Codepoints in the string, or `COUNT_UNKNOWN`.
+    count: u32,
+    /// Codepoint index `cp` starts at byte `byte`.
+    cp: u32,
+    byte: u32,
+}
+
+const NO_CURSOR: Cursor = Cursor { addr: 0, word: 0, len: 0, count: COUNT_UNKNOWN, cp: 0, byte: 0 };
+
+thread_local! {
+    /// Most recently used first.
+    static CURSORS: std::cell::Cell<[Cursor; CURSOR_SLOTS]> = const { std::cell::Cell::new([NO_CURSOR; CURSOR_SLOTS]) };
+}
+
+/// Whether `s` is indexed through a cursor. `scan_len` is what the caller would otherwise scan.
+#[inline]
+unsafe fn uses_cursor(s: *const LinString, scan_len: usize) -> bool {
+    (*s).len as usize > CURSOR_MIN_LEN && LinString::ascii_known(s, scan_len) == Some(false)
+}
+
+/// Run `f` on the cursor of `s`, which `uses_cursor` has accepted.
+unsafe fn with_cursor<R>(s: *const LinString, f: impl FnOnce(&[u8], &mut Cursor) -> R) -> R {
+    let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
+    let (addr, word, len) = (s as usize, LinString::load_hash(s), (*s).len);
+    CURSORS.with(|cell| {
+        // SAFETY: only this thread reaches the slots, and `f` does not index or free a string.
+        let slots = &mut *cell.as_ptr();
+        let matches = |c: &Cursor| c.addr == addr && c.word == word && c.len == len;
+        if !matches(&slots[0]) {
+            let found = slots.iter().position(matches);
+            slots[..=found.unwrap_or(CURSOR_SLOTS - 1)].rotate_right(1);
+            if found.is_none() {
+                slots[0] = Cursor { addr, word, len, ..NO_CURSOR };
+            }
+        }
+        f(bytes, &mut slots[0])
+    })
+}
+
+fn forget_cursor(addr: usize) {
+    // A string may be freed while the thread is being torn down.
+    let _ = CURSORS.try_with(|cell| {
+        let mut slots = cell.get();
+        if let Some(c) = slots.iter_mut().find(|c| c.addr == addr) {
+            *c = NO_CURSOR;
+            cell.set(slots);
+        }
+    });
+}
+
+impl Cursor {
+    fn count(&mut self, bytes: &[u8]) -> u32 {
+        if self.count == COUNT_UNKNOWN {
+            self.count = count_codepoints(bytes) as u32;
+        }
+        self.count
+    }
+
+    /// The byte offset of codepoint `target`, or the string's length when `target` is past the end.
+    /// Walks from the nearest of the start, the end and the last position.
+    fn seek(&mut self, bytes: &[u8], target: u32) -> usize {
+        let boundary = |b: u8| b & 0xC0 != 0x80;
+        if target < self.cp.abs_diff(target) {
+            (self.cp, self.byte) = (0, 0);
+        }
+        if self.count != COUNT_UNKNOWN && self.count.abs_diff(target) < self.cp.abs_diff(target) {
+            (self.cp, self.byte) = (self.count, self.len);
+        }
+        let (mut cp, mut byte) = (self.cp, self.byte as usize);
+        while cp < target && byte < bytes.len() {
+            byte += 1;
+            while byte < bytes.len() && !boundary(bytes[byte]) {
+                byte += 1;
+            }
+            cp += 1;
+        }
+        while cp > target && byte > 0 {
+            byte -= 1;
+            while byte > 0 && !boundary(bytes[byte]) {
+                byte -= 1;
+            }
+            cp -= 1;
+        }
+        (self.cp, self.byte) = (cp, byte as u32);
+        byte
+    }
+}
+
+/// The codepoint at `index` (negative counts from the end) of a string indexed through a cursor, `None`
+/// inside when out of range. `None` outside when `s` has no cursor.
+unsafe fn cursor_char(s: *const LinString, index: i32) -> Option<Option<char>> {
+    let scan_len = if index < 0 { (*s).len as usize } else { (index as usize + 1).min((*s).len as usize) };
+    if !uses_cursor(s, scan_len) {
+        return None;
+    }
+    Some(with_cursor(s, |bytes, cursor| {
+        let index = if index < 0 { index as i64 + cursor.count(bytes) as i64 } else { index as i64 };
+        let at = cursor.seek(bytes, u32::try_from(index).ok()?);
+        std::str::from_utf8_unchecked(&bytes[at..]).chars().next()
+    }))
+}
+
 /// Cached hash word for a string's bytes; see `lin_common::hash::hash_word`.
 #[inline]
 pub(crate) fn string_hash_word(bytes: &[u8]) -> u64 {
@@ -585,6 +704,11 @@ unsafe fn string_alloc_uninit(len: u32) -> *mut LinString {
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_free(s: *mut LinString) {
+    if (*s).len as usize > CURSOR_MIN_LEN
+        && lin_common::hash::ascii_state(LinString::load_hash(s)) == lin_common::hash::ASCII_STATE_NON_ASCII
+    {
+        forget_cursor(s as usize);
+    }
     let layout = Layout::from_size_align_unchecked(HEADER_SIZE + (*s).len as usize, HEADER_ALIGN);
     dealloc(s as *mut u8, layout);
 }
@@ -857,8 +981,12 @@ unsafe fn usable_size(_p: *const u8, size: usize) -> usize {
 /// byte count.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_length(s: *const LinString) -> i32 {
-    if LinString::is_ascii_cached(s, false) == Some(true) {
-        return (*s).len as i32;
+    match LinString::ascii_known(s, (*s).len as usize) {
+        Some(true) => return (*s).len as i32,
+        Some(false) if (*s).len as usize > CURSOR_MIN_LEN => {
+            return with_cursor(s, |bytes, cursor| cursor.count(bytes)) as i32;
+        }
+        _ => {}
     }
     let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
     // `is_ascii` checks a word at a time, so an ASCII string (the common case) costs a few instructions.
@@ -958,6 +1086,17 @@ unsafe fn codepoint_slice_range(s: *const LinString, start: i32, end: i32) -> (u
         let (b0, b1) = byte_slice_range((*s).len as i32, start, end);
         return (b0, b1, true);
     }
+    if uses_cursor(s, scan_len) {
+        return with_cursor(s, |bytes, cursor| {
+            let n = if nonneg { i64::MAX } else { cursor.count(bytes) as i64 };
+            let clamp = |i: i32| (if i < 0 { i as i64 + n } else { i as i64 }).clamp(0, n.min(COUNT_UNKNOWN as i64 - 1)) as u32;
+            let start = clamp(start);
+            let end = clamp(end).max(start);
+            let b0 = cursor.seek(bytes, start);
+            let b1 = cursor.seek(bytes, end);
+            (b0, b1, false)
+        });
+    }
     let st = (*s).as_str();
     let n = st.chars().count() as i32;
     let start = (if start < 0 { start + n } else { start }).clamp(0, n) as usize;
@@ -1016,6 +1155,7 @@ unsafe fn ascii_byte_at(s: *const LinString, index: i32) -> Option<u8> {
         }
         match LinString::ascii_known(s, i + 1) {
             Some(true) => Some(bytes[i]),
+            Some(false) if bytes.len() > CURSOR_MIN_LEN => None,
             _ if bytes[..=i].is_ascii() => Some(bytes[i]),
             _ => None,
         }
@@ -1042,6 +1182,16 @@ pub unsafe extern "C" fn lin_string_char_at(s: *const LinString, index: i32) -> 
     if let Some(b) = ascii_byte_at(s, index) {
         return ascii_char_str(b);
     }
+    if let Some(c) = cursor_char(s, index) {
+        return match c {
+            None => lin_string_alloc(0),
+            Some(c) => {
+                let mut buf = [0u8; 4];
+                let encoded = c.encode_utf8(&mut buf);
+                lin_string_from_bytes(encoded.as_ptr(), encoded.len() as u32)
+            }
+        };
+    }
     let st = (*s).as_str();
     let idx = if index < 0 { index + st.chars().count() as i32 } else { index };
     if idx < 0 { return lin_string_alloc(0); }
@@ -1064,6 +1214,9 @@ pub unsafe extern "C" fn lin_string_char_at(s: *const LinString, index: i32) -> 
 pub unsafe extern "C" fn lin_string_char_code(s: *const LinString, index: i32) -> i32 {
     if let Some(b) = ascii_byte_at(s, index) {
         return b as i32;
+    }
+    if let Some(c) = cursor_char(s, index) {
+        return c.map_or(-1, |c| c as i32);
     }
     let st = (*s).as_str();
     let idx = if index < 0 { index + st.chars().count() as i32 } else { index };
@@ -1212,16 +1365,24 @@ pub extern "C" fn lin_int_to_string(n: i64) -> *mut LinString {
     if n >= crate::tagged::SMALL_INT_MIN && n < crate::tagged::SMALL_INT_MAX {
         return int_str_cache().0[(n - crate::tagged::SMALL_INT_MIN) as usize];
     }
-    let mut tmp = [0u8; 24];
-    let start = fmt_i64_into(n, &mut tmp);
-    unsafe { lin_string_from_bytes(tmp.as_ptr().add(start), (tmp.len() - start) as u32) }
+    let len = dec_len_i64(n);
+    // SAFETY: `write_i64_at` fills all `len` bytes of the fresh string.
+    unsafe {
+        let s = string_alloc_uninit(len as u32);
+        write_i64_at((*s).data.as_mut_ptr(), len, n);
+        s
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn lin_uint_to_string(n: u64) -> *mut LinString {
-    let mut tmp = [0u8; 24];
-    let start = fmt_u64_into(n, &mut tmp);
-    unsafe { lin_string_from_bytes(tmp.as_ptr().add(start), (tmp.len() - start) as u32) }
+    let len = dec_len_u64(n);
+    // SAFETY: `write_u64_at` fills all `len` bytes of the fresh string.
+    unsafe {
+        let s = string_alloc_uninit(len as u32);
+        write_u64_at((*s).data.as_mut_ptr(), len, n);
+        s
+    }
 }
 
 /// Capacity of `StackBuf`. Rust's `Display` for `f64` emits the FULL decimal expansion (not
@@ -2829,6 +2990,62 @@ mod byte_slice_tests {
             let partial = lin_string_byte_slice(s, 1, 2);
             assert_eq!((*partial).refcount, 1);
             assert_eq!(text(partial), vec![0xC3]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    unsafe fn lin(s: &str) -> *mut LinString {
+        lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+    }
+
+    unsafe fn check(s: *const LinString, chars: &[char]) {
+        let n = chars.len() as i32;
+        assert_eq!(lin_string_length(s), n);
+        // Forwards, backwards, then jumps.
+        let jumps = (0..400).map(|i| (i * 7919 + 13) % (n + 5) - 2);
+        for i in (0..n).chain((0..n).rev()).chain(jumps).chain([-n, -n - 1, n, n + 1]) {
+            let j = if i < 0 { i + n } else { i };
+            let want = usize::try_from(j).ok().and_then(|j| chars.get(j)).map_or(-1, |&c| c as i32);
+            assert_eq!(lin_string_char_code(s, i), want, "charCode {i}");
+        }
+        for (a, b) in [(0, 3), (5, 2), (n - 4, n), (-3, n), (7, n + 10), (n / 2, n / 2 + 9)] {
+            let clamp = |i: i32| (if i < 0 { i + n } else { i }).clamp(0, n) as usize;
+            let want: String = chars[clamp(a)..clamp(b).max(clamp(a))].iter().collect();
+            assert_eq!(codepoint_slice_str(s, a, b), want, "slice {a} {b}");
+        }
+    }
+
+    #[test]
+    fn cursor_agrees_with_a_walk_from_the_start() {
+        unsafe {
+            let texts = ["ab\u{e9}\u{20ac}\u{1f600}z".repeat(40), "\u{1f600}".repeat(90), "x".repeat(100) + "\u{e9}"];
+            // Several live strings in turn, more than there are cursors.
+            let strings: Vec<_> = texts.iter().chain(&texts).map(|t| (lin(t), t.chars().collect::<Vec<_>>())).collect();
+            for _ in 0..2 {
+                for (s, chars) in &strings {
+                    check(*s, chars);
+                }
+            }
+            for (s, _) in strings {
+                lin_string_release(s);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reused_address_does_not_keep_the_old_position() {
+        unsafe {
+            for round in 0..50 {
+                let text = if round % 2 == 0 { "\u{e9}a".repeat(60) } else { "a\u{e9}".repeat(60) };
+                let chars: Vec<char> = text.chars().collect();
+                let s = lin(&text);
+                check(s, &chars);
+                lin_string_release(s);
+            }
         }
     }
 }
