@@ -12,7 +12,6 @@
 // iter, iterOf) live in std/iter, where they dispatch on the receiver type (eager over
 // arrays/iterators, lazy over streams). Import those from std/iter, not std/array.
 import foreign "lin-runtime"
-  val lin_array_slice_dyn: (AnyVal, Int32, Int32) => AnyVal
   val lin_array_append_dyn: (AnyVal, AnyVal) => AnyVal
   val lin_array_prepend_dyn: (AnyVal, AnyVal) => AnyVal
   val lin_array_unique: (AnyVal) => AnyVal
@@ -50,7 +49,7 @@ export val slice = <T>(arr: T[], start: Int32, end: Int32 = length(arr)): T[] =>
   val n = length(arr)
   val s = if start < 0 then n + start else start
   val e = if end < 0 then n + end else end
-  return lin_array_slice_dyn(arr, s, e)
+  return lin_list_copy(arr, s, e)
 
 // Allocate an uninitialised length-`n` array (boxed/tagged `AnyVal`, so untyped use needs no
 // annotation). For a flat unboxed scalar array, use `arrayAllocateFilled` instead.
@@ -111,10 +110,7 @@ export val indexOf = <T>(arr: T[], target: T, fromIndex: Int32 = 0): Int32 =>
 // @param arr  the source array.
 // @returns a new `T[]` holding `arr`'s elements last-to-first.
 export val reverse = <T>(arr: T[]): T[] =>
-  val n = length(arr)
-  val result: T[] = []
-  lin_range(0, n).for(i => push(result, arr[n - 1 - i]))
-  return result
+  lin_list_reversed(arr)
 
 // Write `item` into `arr` at index `idx`, mutating in place.
 // @param arr   the array to mutate.

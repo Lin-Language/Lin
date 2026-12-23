@@ -339,7 +339,7 @@ impl<'ctx> Codegen<'ctx> {
                 // a boxed AnyVal (TaggedVal*) would read garbage.
                 let raw_len = match &arg_ty {
                     Type::Str | Type::StrLit(_) => {
-                        self.builder.call(self.rt.string_length, &[arg.into()], "ir_slen").try_as_basic_value().unwrap_basic()
+                        self.string_length_inline(arg)
                     }
                     Type::Array(_) | Type::FixedArray(_) => self.array_len_inline(arg).into(),
                     Type::Iterator(_) => {
@@ -681,6 +681,42 @@ impl<'ctx> Codegen<'ctx> {
                 self.flat_array_is_packed(args[0], &kind.elem_type()).into()
             }
             Intrinsic::ArrayIsRecords => self.array_is_records(args[0]).into(),
+            Intrinsic::ListCopy | Intrinsic::ListReversed => {
+                let list_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
+                let list = if Self::is_union_type(&list_ty) {
+                    self.builder.call(self.rt.unbox_ptr, &[args[0].into()], "list_unbox").try_as_basic_value().unwrap_basic()
+                } else {
+                    args[0]
+                };
+                let i8_ty = self.context.i8_type();
+                let i64_ty = self.context.i64_type();
+                // A list of numbers comes back as the flat buffer its type promises, whatever stored the source.
+                let want = match ret_ty {
+                    Type::Array(elem) if Self::is_flat_scalar(elem) => self.flat_elem_tag(elem),
+                    _ => 0xFF,
+                };
+                let want = i8_ty.const_int(want as u64, false);
+                let copy = if matches!(intrinsic, Intrinsic::ListCopy) {
+                    let start = self.builder.int_s_extend(args[1].into_int_value(), i64_ty, "list_start");
+                    let end = self.builder.int_s_extend(args[2].into_int_value(), i64_ty, "list_end");
+                    let f = self.get_or_declare_fn("lin_list_copy",
+                        ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into(), i64_ty.into(), i8_ty.into()], false));
+                    self.builder.call(f, &[list.into(), start.into(), end.into(), want.into()], "list_copy")
+                        .try_as_basic_value().unwrap_basic()
+                } else {
+                    let f = self.get_or_declare_fn("lin_list_reversed",
+                        ptr_ty.fn_type(&[ptr_ty.into(), i8_ty.into()], false));
+                    self.builder.call(f, &[list.into(), want.into()], "list_reversed")
+                        .try_as_basic_value().unwrap_basic()
+                };
+                // A record list can be stored tagged under its type; the copy of one is packed.
+                if Self::sealed_array_elem(ret_ty).is_none() {
+                    return copy;
+                }
+                let records = self.sealed_array_project_owned(copy, ret_ty, ret_ty, true);
+                self.builder.call(self.rt.array_release, &[copy.into()], "");
+                records
+            }
             Intrinsic::FlatArrayGetChecked(kind) => {
                 self.tuple_scalar_get(args[0], args[1].into_int_value(), &kind.elem_type(), false)
             }
@@ -2378,5 +2414,37 @@ fn field_is_nullable(t: &Type) -> bool {
         Type::Null => true,
         Type::Union(variants) => variants.iter().any(field_is_nullable),
         _ => false,
+    }
+}
+
+impl<'ctx> Codegen<'ctx> {
+    /// `lin_string_length` with its cached case open-coded: a string whose hash word says it is all
+    /// ASCII has as many code points as bytes (LinString: len at 4, hash word at 8).
+    pub(crate) fn string_length_inline(&mut self, s: BasicValueEnum<'ctx>) -> BasicValueEnum<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let sp = s.into_pointer_value();
+        let word_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(8, false)], "slen_word_p") };
+        let word = self.builder.load(i64_ty, word_p, "slen_word").into_int_value();
+        let shifted = self.builder.right_shift(word, i64_ty.const_int(lin_common::hash::ASCII_STATE_SHIFT as u64, false), false, "slen_state_sh");
+        let state = self.builder.and(shifted, i64_ty.const_int(3, false), "slen_state");
+        let is_ascii = self.builder.int_compare(inkwell::IntPredicate::EQ, state, i64_ty.const_int(lin_common::hash::ASCII_STATE_ASCII, false), "slen_ascii");
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let fast_b = self.context.append_basic_block(llvm_fn, "slen_fast");
+        let slow_b = self.context.append_basic_block(llvm_fn, "slen_slow");
+        let merge_b = self.context.append_basic_block(llvm_fn, "slen_mrg");
+        self.builder.conditional_branch(is_ascii, fast_b, slow_b);
+        self.builder.position_at_end(fast_b);
+        let len_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(4, false)], "slen_len_p") };
+        let fast = self.builder.load(i32_ty, len_p, "slen_len");
+        self.builder.unconditional_branch(merge_b);
+        self.builder.position_at_end(slow_b);
+        let slow = self.builder.call(self.rt.string_length, &[s.into()], "ir_slen").try_as_basic_value().unwrap_basic();
+        self.builder.unconditional_branch(merge_b);
+        self.builder.position_at_end(merge_b);
+        let phi = self.builder.phi(i32_ty, "slen");
+        phi.add_incoming(&[(&fast, fast_b), (&slow, slow_b)]);
+        phi.as_basic_value()
     }
 }

@@ -287,7 +287,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(tagged, slot_bb, dyn_bb);
 
         self.builder.position_at_end(slot_bb);
-        let slot = self.builder.call(self.rt.array_get, &[arr.into(), idx.into()], "tup_slot").try_as_basic_value().unwrap_basic();
+        let slot = self.tagged_array_slot(arr, idx);
         let from_slot = self.unbox_tagged_val_to_type(slot, elem_ty);
         let slot_end = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_bb);
@@ -944,7 +944,7 @@ impl<'ctx> Codegen<'ctx> {
             if Self::is_flat_scalar(result_ty) && matches!(obj_ty, Type::FixedArray(_)) {
                 return self.tuple_scalar_get(container, idx, result_ty, proven_inbounds);
             }
-            let tagged = self.builder.call(self.rt.array_get, &[container.into(), idx.into()], "ir_aget").try_as_basic_value().unwrap_basic();
+            let tagged = self.tagged_array_slot(container, idx);
             return self.unbox_tagged_val_to_type(tagged, result_ty);
         }
         // Sealed record indexed by a NON-LITERAL key (`p[k]`). A sealed record is a packed,
@@ -2830,8 +2830,7 @@ impl<'ctx> Codegen<'ctx> {
             self.unbox_value(idx, &Type::Int64).into_int_value()
         };
         // Borrowed element box (interior `*TaggedVal`); no fresh allocation, no release.
-        let elem_box = self.builder.call(self.rt.array_get, &[arr_raw.into(), idx_i64.into()], "bafg_elem")
-            .try_as_basic_value().unwrap_basic();
+        let elem_box = self.tagged_array_slot(arr_raw, idx_i64);
         // Array elements of object type are TAG_MAP. Tag-dispatch to distinguish TAG_MAP from
         // other tags (null, scalars) and return Null for non-map elements.
         let inner_obj = self.builder.call(self.rt.unbox_ptr, &[elem_box.into()], "bafg_obj")
