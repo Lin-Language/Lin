@@ -282,10 +282,16 @@ fn view_entry(value: *const TaggedVal, layout: *const Layout, depth: u32) -> Opt
                 view_entry(value, member.layout, depth + 1)
             }
             RECORD if is_object => {
-                if held.tag == TAG_RECORD
-                    && record_within(*((held.payload as *const u8).add(16) as *const *const u8), (*layout).a, 0)
-                {
-                    return None;
+                if held.tag == TAG_RECORD {
+                    let desc = *((held.payload as *const u8).add(16) as *const *const u8);
+                    if record_within(desc, (*layout).a, 0) {
+                        return None;
+                    }
+                    // A parsed record states no shapes, so declares nothing wider: it stays itself,
+                    // with what typed code cannot read as it is replaced.
+                    if crate::sealed::lin_named_desc_same(desc, (*layout).a) != 0 && !declared_wider(desc, (*layout).a, 0) {
+                        return view_layout::<false>(value, layout, depth);
+                    }
                 }
                 let fields = view_layout::<true>(value, layout, depth);
                 let source = fields.map_or(value, |f| f as *const TaggedVal);
