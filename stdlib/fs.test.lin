@@ -651,6 +651,19 @@ val s = suite("std/fs", [
         [
           expect(viaDot.length()).toBe(viaCall.length())
         ]
+  ),
+
+  test("writeJson sorts keys and writes an integer-keyed map", () =>
+    val path = tmpJson
+    var m: { Int32: String } = {}
+    m[2] = "b"
+    m[10] = "a"
+    path.writeJson({ "z": 1, "a": m }, { "compact": true })
+    val written = readFile(path)
+    path.rm({})
+    return [
+      expect(written.toString()).toBe("{\"a\":{\"10\":\"a\",\"2\":\"b\"},\"z\":1}")
+    ]
   )
 ])
 

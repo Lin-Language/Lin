@@ -3706,3 +3706,240 @@ readStream(path).chunks(16).chunks(5).for(piece => print(length(piece)))
     assert_eq!(run(&src), want);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn replace_mocks_the_overloads_of_an_export_that_the_mock_fits() {
+    let (ok, out) = run_test_human(
+        r#"import { sum } from "std/array"
+import { map } from "std/iter"
+import { toString } from "std/string"
+import { expect, toBe, suite, test, run } from "std/test"
+
+replace sum = (arr: Int32[]): Int32 => 42
+
+val xs: Int32[] = [1, 2, 3]
+val fs: Float64[] = [1.5, 2.0]
+run([suite("mock", [
+  test("direct", () => [expect(toString(sum(xs))).toBe("42")]),
+  test("after a chain", () => [expect(toString(xs.map(x => x * 2).sum())).toBe("42")]),
+  test("other overload", () => [expect(toString(fs.map(x => x * 2.0).sum())).toBe("7.0")])
+])])
+"#,
+    );
+    assert!(ok, "got:\n{out}");
+
+    let (ok, out) = check_test_lin("import { sum } from \"std/array\"\nreplace sum = (arr: String[]): String => \"x\"\n");
+    assert!(!ok && out.contains("fits none of the overloads") && out.contains("(Int32[]) => Int32"), "got:\n{out}");
+}
+
+/// A mocked fold is the one a chain calls; the combinators the compiler lowers inline cannot be
+/// mocked, so no chain can bypass a mock of one.
+#[test]
+fn a_mock_is_honoured_or_refused_at_the_end_of_a_chain() {
+    for (export, mock, chain) in [
+        ("sum", "(arr: Int32[]): Int32 => 42", "xs.map(x => x * 2).filter(x => x > 0).sum()"),
+        ("min", "<T>(arr: T[]): T => arr[2]", "xs.filter(x => x > 0).map(x => x * 14).min()"),
+    ] {
+        let (ok, out) = run_test_human(&format!(
+            r#"import {{ {export} }} from "std/array"
+import {{ map, filter }} from "std/iter"
+import {{ toString }} from "std/string"
+import {{ expect, toBe, suite, test, run }} from "std/test"
+
+replace {export} = {mock}
+
+val xs: Int32[] = [1, 2, 3]
+run(suite("mock", [test("chain", () => [expect(toString({chain})).toBe("42")])]))
+"#
+        ));
+        assert!(ok, "{export}: {out}");
+    }
+    for export in ["some", "find", "reduce", "map", "filter"] {
+        let (ok, out) = check_test_lin(&format!("import {{ {export} }} from \"std/iter\"\nreplace {export} = (a, b) => null\n"));
+        assert!(!ok && out.contains("lowered inline by the compiler and cannot be mocked"), "{export}: {out}");
+    }
+}
+
+#[test]
+fn a_replace_body_that_names_an_overload_reports_its_own_errors_once() {
+    for body in ["(arr: Int32[]): Int32 => arr.lenght()", "(arr) => arr.lenght()"] {
+        let (ok, out) = check_test_lin(&format!("import {{ sum }} from \"std/array\"\nreplace sum = {body}\n"));
+        assert!(!ok && out.matches("lenght").count() >= 1, "{body}: {out}");
+        assert!(!out.contains("fits none of the overloads"), "{body}: {out}");
+        assert_eq!(out.matches("Error:").count(), 1, "{body}: {out}");
+    }
+}
+
+#[test]
+fn a_replace_attempt_against_an_overload_that_fails_leaves_nothing_behind() {
+    // The `Int32` overload is tried first and fails on the return type.
+    let (ok, out) = run_test_human(
+        r#"import { sum } from "std/array"
+import { map } from "std/iter"
+import { toString } from "std/string"
+import { expect, toBe, suite, test, run } from "std/test"
+
+var calls = 0
+replace sum = (arr): Float64 =>
+  calls = calls + 1
+  val seen = arr.map(x => x)
+  return 2.5
+
+val fs: Float64[] = [1.0]
+val ns: Int32[] = [4, 5]
+val after = (n: Int32): Int32 => n + calls
+run(suite("mock", [
+  test("float", () => [expect(toString(fs.sum())).toBe("2.5")]),
+  test("int", () => [expect(toString(ns.sum())).toBe("9")]),
+  test("state", () => [expect(toString(after(1))).toBe("2")])
+]))
+"#,
+    );
+    assert!(ok, "got:\n{out}");
+}
+
+/// Builds a `serve` program (`{PORT}` is replaced by a free port), sends it each raw request on its
+/// own connection, then requests `/stop`, on which the program calls `exit(0)`. An empty reply means
+/// the client hung up without reading it. Returns the replies and the program's stderr.
+fn drive_server(source: &str, tag: &str, runtime: Option<&std::path::Path>, requests: &[(&str, bool)]) -> (Vec<String>, String) {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let src = scratch(&format!("lin_serve_{tag}.lin"));
+    let bin = scratch(&format!("lin_serve_{tag}"));
+    fs::write(&src, source.replace("{PORT}", &port.to_string())).unwrap();
+    let mut build = lin_cmd();
+    build.args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(workspace_root());
+    if let Some(rt) = runtime {
+        build.env("LIN_RUNTIME_LIB", rt).env_remove("LIN_NO_OPT");
+    }
+    let compile = build.output().expect("failed to invoke lin");
+    let _ = fs::remove_file(&src);
+    assert!(compile.status.success(), "compile failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let child = Command::new(&bin).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    struct Guard(Option<std::process::Child>, PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            let _ = fs::remove_file(&self.1);
+        }
+    }
+    let mut guard = Guard(Some(child), bin);
+    let connect = || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(s) => return s,
+                Err(e) => assert!(Instant::now() < deadline, "server never came up: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut replies = Vec::new();
+    for (raw, hang_up) in requests {
+        let mut stream = connect();
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut reply = String::new();
+        if !hang_up {
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            stream.read_to_string(&mut reply).unwrap();
+        }
+        replies.push(reply);
+    }
+    connect().write_all(b"GET /stop HTTP/1.1\r\n\r\n").unwrap();
+    let out = guard.0.take().unwrap().wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "server failed ({}): {err}", out.status);
+    (replies, err)
+}
+
+const SERVE_PATHS_PROG: &str = r#"import { serve, json, HttpRequest, HttpResponse } from "std/http"
+import { exit } from "std/io"
+import { push, length } from "std/array"
+
+var kept: HttpRequest[] = []
+val none: Int32[] = [1]
+
+val handler = (req: HttpRequest): HttpResponse =>
+  if req["path"] == "/stop" then exit(0)
+  if req["path"] == "/fault" then
+    return json(200, none[5])
+  if req["path"] == "/keep" then
+    kept.push(req)
+  if req["path"] == "/kept" then
+    return { "status": 200, "headers": kept[0]["headers"], "body": "${kept.length()} ${kept[0]["body"]}" }
+  if req["path"] == "/echo" then
+    return { "status": 200, "headers": req["headers"], "body": req["body"] }
+  return json(200, { "path": req["path"] })
+
+handler.serve({PORT})
+"#;
+
+fn serve_request(path: &str, body: &str) -> String {
+    format!("POST {path} HTTP/1.1\r\nX-Tag: t{path}\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+}
+
+/// Every way a request can end, on one server: a reply, a reply sharing the request's strings and
+/// header map, a faulting handler, a malformed request, a client that hangs up, and a handler that
+/// keeps the request and reads it on later ones.
+#[test]
+fn test_serve_request_lifetimes() {
+    let reqs = [
+        serve_request("/a", ""),
+        serve_request("/echo", "echoed"),
+        serve_request("/fault", ""),
+        "\r\n\r\n".to_string(),
+        serve_request("/gone", ""),
+        serve_request("/keep", "first"),
+        serve_request("/keep", "second"),
+        serve_request("/kept", ""),
+        serve_request("/kept", ""),
+    ];
+    let requests: Vec<(&str, bool)> =
+        reqs.iter().map(|r| (r.as_str(), r.starts_with("POST /gone"))).collect();
+    let (replies, _) = drive_server(SERVE_PATHS_PROG, "lifetimes", None, &requests);
+    assert!(replies[0].contains("\"path\": \"/a\"") || replies[0].contains("\"path\":\"/a\""), "{}", replies[0]);
+    assert!(replies[1].ends_with("echoed") && replies[1].contains("X-Tag: t/echo"), "{}", replies[1]);
+    assert!(replies[2].starts_with("HTTP/1.1 500"), "{}", replies[2]);
+    assert!(replies[3].starts_with("HTTP/1.1 400"), "{}", replies[3]);
+    for kept in &replies[7..] {
+        assert!(kept.ends_with("2 first") && kept.contains("X-Tag: t/keep"), "{kept}");
+    }
+}
+
+/// A served request leaves nothing behind.
+#[test]
+fn test_serve_does_not_leak_per_request() {
+    let ws = workspace_root();
+    let rt = leak_runtime::fresh_default_runtime().unwrap_or_else(|| ws.join("target/leakcount-runtime/debug/liblin_runtime.a"));
+    if !rt.exists() {
+        assert!(
+            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none_or(|v| v != "1"),
+            "leak-count runtime not built (scripts/build-leakcount-runtime.sh)"
+        );
+        return;
+    }
+    let live = |rounds: usize, tag: &str| -> u64 {
+        let round = [
+            (serve_request("/a", ""), false),
+            (serve_request("/echo", "echoed"), false),
+            (serve_request("/fault", ""), false),
+            ("\r\n\r\n".to_string(), false),
+            (serve_request("/gone", ""), true),
+        ];
+        let requests: Vec<(&str, bool)> =
+            (0..rounds).flat_map(|_| round.iter().map(|(r, h)| (r.as_str(), *h))).collect();
+        let (_, err) = drive_server(SERVE_PATHS_PROG, tag, Some(&rt), &requests);
+        err.lines()
+            .find_map(|l| l.strip_prefix("LEAK_COUNT: live_allocs="))
+            .and_then(|l| l.split_whitespace().next()?.parse().ok())
+            .unwrap_or_else(|| panic!("no LEAK_COUNT line: {err}"))
+    };
+    let (few, many) = (live(2, "leak_few"), live(20, "leak_many"));
+    assert!(many <= few, "live allocations grew with the number of requests ({few} -> {many})");
+}

@@ -30,7 +30,10 @@ mod match_;
 mod narrowed_chain;
 mod func;
 mod effects;
+mod fused_ends;
 mod zip;
+mod block_search;
+mod windows;
 pub use func::cell_content_kind;
 
 pub(crate) use rc::*;
@@ -43,7 +46,10 @@ pub(crate) use packed_source::*;
 pub(crate) use match_::*;
 pub(crate) use func::*;
 pub(crate) use effects::*;
+pub(crate) use fused_ends::*;
 pub(crate) use zip::*;
+pub(crate) use block_search::*;
+pub(crate) use windows::*;
 
 /// Entry point: lower a TypedModule to a LinModule, plus any monomorphization diagnostics
 /// (e.g. a generic call whose type parameters cannot be inferred). Diagnostics are empty for
@@ -992,6 +998,8 @@ pub(crate) struct LowerCtx {
     tagged_source_slots: std::collections::HashSet<usize>,
     /// Bindings of a number list whose every combinator read tests the buffer's tag.
     checked_source_slots: std::collections::HashSet<usize>,
+    /// Bindings of a record list whose storage `version_over_record_source` is testing.
+    records_source_slots: std::collections::HashSet<usize>,
     intrinsics: HashMap<usize, String>,
     global_fn_slots: HashMap<usize, FuncId>,
     /// Top-level function slot → its DECLARED parameter types (the resolved types the callee's body
@@ -1177,6 +1185,7 @@ impl LowerCtx {
             synthetic_slots: 0,
             tagged_source_slots: Default::default(),
             checked_source_slots: Default::default(),
+            records_source_slots: Default::default(),
             intrinsics: HashMap::new(),
             global_fn_slots: HashMap::new(),
             global_fn_params: HashMap::new(),

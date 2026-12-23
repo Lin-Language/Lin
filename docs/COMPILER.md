@@ -352,7 +352,7 @@ Every `alloca` goes in the function's entry block (`entry_block_alloca`). An all
 
 ### Tail-call optimisation
 
-The checker marks direct self-recursive tail calls, and the lowering pass emits a `TailCall { args }` terminator for them. When a function contains any `TailCall`, codegen allocates one alloca per parameter in the entry block, stores the incoming params, and creates a `tco_loop` header that loads the params back into temps. `TailCall` lowers to: evaluate the arg temps → store into the param allocas → branch to the header. No trampoline is needed. Mutual TCO is not implemented (PERFORMANCE.md § Tail calls).
+The checker marks direct self-recursive tail calls, and the lowering pass emits a `TailCall { args }` terminator for them. When a function contains any `TailCall`, codegen allocates one alloca per parameter in the entry block, stores the incoming params, and creates a `tco_loop` header that loads the params back into temps. `TailCall` lowers to: evaluate the arg temps → store into the param allocas → branch to the header. No trampoline is needed. The checker decides by name, so lowering jumps only when the callee is the function being lowered; a call of an overload or of another specialisation of the same generic is an ordinary call. Mutual TCO is not implemented (PERFORMANCE.md § Tail calls).
 
 Ownership across the back-edge follows `rc_insert`'s protocol and nothing else. Only the slots in `LinFunction::tco_exact_slots` (parameters whose class the pass takes) get a `tco_owns` flag. At a `TailCall`, a passed-through parameter is skipped. For any other owned slot the old value is released if the flag says the loop owns it, the new value is stored, and the flag is set to whether the argument is listed in `TailCall::fresh` (it carries its own +1). At loop exit an owned slot is released. A slot outside `tco_exact_slots` (a scalar, an immortal value) has no TCO ownership. The pre-PERFORMANCE.md § Ownership insertion heuristic, with its entry-pointer and new-pointer alias guards for slots the pass did not take, is gone.
 
@@ -738,8 +738,10 @@ the parsed storage it would be converted to a fresh copy at every use, and write
 would not reach the next.
 
 `T.fromJson(readJson(path))` is one call, `lin_read_json_typed`, when the parsed value has no other
-use (`lin-ir/src/json_source_fuse.rs`). It parses records and lists directly by the same descriptor
-and layout tree, and gives up on anything but success, running `readJson` and `fromJson` instead, so
+use (`lin-ir/src/json_source_fuse.rs`). It parses records, lists and string-keyed maps directly by the same
+descriptor and layout tree (keys sorted and a repeated key's last value kept, as `readJson`'s tree has
+them), a sum type's object into the map its projector reads, and a `T | U` as the one member that can
+hold the JSON object or list met, whatever the members are. It gives up on anything but success, running `readJson` and `fromJson` instead, so
 there is one source of errors. A `replace` of `readJson` turns the pass off.
 
 ### Error recovery

@@ -1,14 +1,16 @@
-//! `T.fromJson(readJson(path))` in one pass: records and lists are parsed straight into `T`'s
-//! storage, without the dynamic tree in between.
+//! `T.fromJson(readJson(path))` in one pass: records, lists and string-keyed maps are parsed
+//! straight into `T`'s storage, and a sum type's object straight into the map its variant is built
+//! from, without the dynamic tree in between.
 //!
 //! Only success is produced here. Anything else (unreadable file, malformed text, a mismatch, a
 //! repeated field, an `Error`-shaped document, a target this does not handle) gives up and runs
 //! `readJson` then `fromJson`, so their results and errors are the only ones a program can see.
-//! Parts of the target without a direct parse (unions, maps, tuples, `AnyVal`) are parsed as a tree
-//! and go through `fromJson`'s own decode.
+//! Parts of the target without a direct parse (other unions, integer-keyed maps, tuples, `AnyVal`)
+//! are parsed as a tree and go through `fromJson`'s own decode.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::Rc;
 
@@ -16,9 +18,13 @@ use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess,
 use serde::Deserialize;
 
 use crate::array::LinArray;
-use crate::decode::{decode, unwrap_node, Desc, KIND_ARRAY, KIND_NULL, KIND_OBJECT, KIND_UNION, KIND_JSON};
+use crate::decode::{
+    decode, unwrap_node, Desc, KIND_ARRAY, KIND_BOOL, KIND_FIXED, KIND_FLOAT, KIND_FUNCTION, KIND_INT, KIND_JSON, KIND_MAP,
+    KIND_NULL, KIND_OBJECT, KIND_STRING, KIND_STRLIT, KIND_UNION,
+};
+use crate::map::KEY_KIND_STRING;
 use crate::tagged::*;
-use crate::typed_decode::{key_bytes, layout_children, typed_value, Layout, NUMBER_LIST, LIST, RECORD, RECORD_LIST};
+use crate::typed_decode::{key_bytes, layout_children, typed_value, Layout, NUMBER_LIST, LIST, MAP, RECORD, RECORD_LIST, SUM, UNION};
 
 struct Field {
     name: &'static str,
@@ -30,10 +36,13 @@ struct Field {
     nested: *const u8,
 }
 
+#[derive(Default)]
 struct Parser {
     desc: Desc,
     /// Field tables of the record nodes met so far.
     records: RefCell<Vec<(usize, *const Layout, Rc<[Field]>)>>,
+    /// The buffer each decode writes its path to; only the two-step form reports one.
+    path: RefCell<String>,
 }
 
 /// An owned value.
@@ -74,35 +83,59 @@ enum Shape {
     RecordList(usize),
     NumberList(usize),
     List(usize),
+    /// A string-keyed map, with its value node.
+    Map(usize),
+    Sum,
+    Union,
     Other,
 }
 
 impl Parser {
-    /// The single non-null member of a `T | Null` node, else the node itself.
-    unsafe fn member(&self, node: usize) -> usize {
+    /// Whether the node can decode an object (`object`) or a list.
+    unsafe fn accepts(&self, node: usize, object: bool) -> bool {
         let n = unwrap_node(&self.desc, node);
-        if self.desc.u8_at(n) != KIND_UNION || self.desc.u32_at(n + 1) != 2 {
-            return n;
+        match self.desc.u8_at(n) {
+            KIND_OBJECT | KIND_MAP => object,
+            KIND_ARRAY | KIND_FIXED => !object,
+            KIND_NULL | KIND_BOOL | KIND_STRING | KIND_INT | KIND_FLOAT | KIND_STRLIT | KIND_FUNCTION => false,
+            _ => true,
         }
-        let a = unwrap_node(&self.desc, self.desc.u32_at(n + 5) as usize);
-        let b = unwrap_node(&self.desc, self.desc.u32_at(n + 9) as usize);
-        match (self.desc.u8_at(a) == KIND_NULL, self.desc.u8_at(b) == KIND_NULL) {
-            (true, false) => b,
-            (false, true) => a,
-            _ => n,
+    }
+
+    /// The member of a union node that an object or list is bound to decode as, when only one of
+    /// them can, and its layout.
+    unsafe fn only_member(&self, node: usize, layout: *const Layout, object: bool) -> Option<(usize, *const Layout)> {
+        let n = unwrap_node(&self.desc, node);
+        let count = self.desc.u32_at(n + 1) as usize;
+        let mut members = (0..count).map(|i| self.desc.u32_at(n + 5 + i * 4) as usize).filter(|&m| self.accepts(m, object));
+        let member = members.next()?;
+        if members.next().is_some() {
+            return None;
         }
+        // A layout that is not the union's own is already that of its one member with storage.
+        if layout.is_null() || (*layout).kind != UNION {
+            return Some((member, layout));
+        }
+        let mut parts = layout_children(layout)
+            .iter()
+            .filter(|c| Parser { desc: Desc { base: c.desc }, ..Parser::default() }.accepts(0, object));
+        let part = parts.next()?;
+        parts.next().is_none().then_some((member, part.layout))
     }
 
     unsafe fn shape(&self, node: usize, layout: *const Layout) -> Shape {
         if layout.is_null() {
             return Shape::Other;
         }
-        let n = self.member(node);
+        let n = unwrap_node(&self.desc, node);
         match (self.desc.u8_at(n), (*layout).kind) {
+            (KIND_UNION, SUM) => Shape::Sum,
+            (KIND_UNION, _) => Shape::Union,
             (KIND_OBJECT, RECORD) => Shape::Record(n),
             (KIND_ARRAY, RECORD_LIST) => Shape::RecordList(self.desc.u32_at(n + 1) as usize),
             (KIND_ARRAY, NUMBER_LIST) => Shape::NumberList(self.desc.u32_at(n + 1) as usize),
             (KIND_ARRAY, LIST) => Shape::List(self.desc.u32_at(n + 1) as usize),
+            (KIND_MAP, MAP) if self.desc.u8_at(n + 6) == 0 => Shape::Map(self.desc.u32_at(n + 1) as usize),
             _ => Shape::Other,
         }
     }
@@ -131,10 +164,13 @@ impl Parser {
     }
 
     /// `value` checked and converted as `fromJson` does it, in the storage of `layout`.
-    unsafe fn finish<E: serde::de::Error>(&self, value: Owned, node: usize, layout: *const Layout) -> Result<Owned, E> {
+    unsafe fn finish<E: serde::de::Error>(&self, value: Owned, node: usize, layout: *const Layout, in_map: bool) -> Result<Owned, E> {
         // Every value decoded here lies below the root, which some checks ask of the path.
-        let mut path = String::from("$.");
-        let converted = decode(value.ptr() as *const u8, &self.desc, node, &mut path, false).map_err(|_| E::custom("mismatch"))?;
+        let mut path = self.path.borrow_mut();
+        path.clear();
+        path.push_str("$.");
+        let converted = decode(value.ptr() as *const u8, &self.desc, node, &mut path, in_map).map_err(|_| E::custom("mismatch"))?;
+        drop(path);
         let value = match converted {
             Some(boxed) => Owned::unbox(boxed),
             None => value,
@@ -145,8 +181,8 @@ impl Parser {
         Ok(Owned::unbox(typed_value(value.ptr(), layout)))
     }
 
-    fn value(&self, node: usize, layout: *const Layout) -> Value<'_> {
-        Value { parser: self, node, layout, top: false }
+    fn value(&self, node: usize, layout: *const Layout, in_map: bool) -> Value<'_> {
+        Value { parser: self, node, layout, top: false, in_map }
     }
 }
 
@@ -157,6 +193,8 @@ struct Value<'p> {
     node: usize,
     layout: *const Layout,
     top: bool,
+    /// Below a map's value, where `fromJson` converts numbers.
+    in_map: bool,
 }
 
 impl<'de> DeserializeSeed<'de> for Value<'_> {
@@ -167,6 +205,7 @@ impl<'de> DeserializeSeed<'de> for Value<'_> {
             match self.parser.shape(self.node, self.layout) {
                 Shape::Other if self.layout.is_null() => d.deserialize_any(Shared(self)),
                 Shape::Other => self.tree(serde_json::Value::deserialize(d)?),
+                Shape::Sum | Shape::Union => d.deserialize_any(Shared(self)),
                 _ => d.deserialize_any(self),
             }
         }
@@ -176,7 +215,7 @@ impl<'de> DeserializeSeed<'de> for Value<'_> {
 impl Value<'_> {
     unsafe fn tree<E: serde::de::Error>(self, tree: serde_json::Value) -> Result<Owned, E> {
         let value = Owned::unbox(crate::json::json_to_tagged(&tree));
-        self.parser.finish(value, self.node, self.layout)
+        self.parser.finish(value, self.node, self.layout, self.in_map)
     }
 
     unsafe fn record<'de, A: MapAccess<'de>>(self, node: usize, mut map: A) -> Result<Owned, A::Error> {
@@ -210,7 +249,7 @@ impl Value<'_> {
             seen |= 1 << i;
             next = i + 1;
             let f = &fields[i];
-            let value = map.next_value_seed(Nullable(self.parser.value(f.node, f.layout)))?;
+            let value = map.next_value_seed(Nullable(self.parser.value(f.node, f.layout, self.in_map)))?;
             if self.top && f.name == "type" && value.0.tag == TAG_STR {
                 let text = &*(value.0.payload as *const crate::string::LinString);
                 if text.as_str() == "error" {
@@ -246,7 +285,7 @@ impl Value<'_> {
                 }
                 let out = Owned::new(TAG_ARRAY, crate::array::lin_sealed_ptr_array_alloc_d(4, l.a, l.b, l.c) as u64);
                 let arr = out.0.payload as *mut LinArray;
-                while let Some(value) = seq.next_element_seed(parser.value(elem, element))? {
+                while let Some(value) = seq.next_element_seed(parser.value(elem, element, self.in_map))? {
                     if value.0.tag != TAG_RECORD {
                         return Err(A::Error::custom("not a record"));
                     }
@@ -258,7 +297,7 @@ impl Value<'_> {
             Shape::NumberList(elem) => {
                 let out = Owned::new(TAG_ARRAY, crate::array::lin_array_alloc(4) as u64);
                 let arr = out.0.payload as *mut LinArray;
-                while let Some(value) = seq.next_element_seed(parser.value(elem, std::ptr::null()))? {
+                while let Some(value) = seq.next_element_seed(parser.value(elem, std::ptr::null(), self.in_map))? {
                     // A float in an integer list is `fromJson`'s to convert.
                     if matches!(value.0.tag, TAG_FLOAT64) && !matches!(l.extra as u8, TAG_FLOAT32 | TAG_FLOAT64) {
                         return Err(A::Error::custom("a float in an integer list"));
@@ -272,7 +311,7 @@ impl Value<'_> {
                 let element = layout_children(self.layout)[0].layout;
                 let out = Owned::new(TAG_ARRAY, crate::array::lin_array_alloc(4) as u64);
                 let arr = out.0.payload as *mut LinArray;
-                while let Some(value) = seq.next_element_seed(parser.value(elem, element))? {
+                while let Some(value) = seq.next_element_seed(parser.value(elem, element, self.in_map))? {
                     crate::array::lin_push_dyn(arr, value.ptr());
                 }
                 Ok(out)
@@ -282,7 +321,38 @@ impl Value<'_> {
     }
 }
 
-/// Records and lists parsed directly; any other JSON value here is a mismatch or `null`.
+impl Value<'_> {
+    unsafe fn keyed<'de, A: MapAccess<'de>>(self, node: usize, mut map: A) -> Result<Owned, A::Error> {
+        let part = layout_children(self.layout)[0].layout;
+        // The tree `readJson` builds orders keys by their bytes and keeps a repeated key's last value.
+        let mut entries = BTreeMap::new();
+        while let Some(key) = map.next_key_seed(Key)? {
+            let value = map.next_value_seed(self.parser.value(node, part, true))?;
+            entries.insert(key, value);
+        }
+        // An object that may be an `Error` is returned as it is, not decoded.
+        if self.top && entries.get("type").is_some_and(|v| is_text(v, "error")) {
+            return Err(A::Error::custom("an Error"));
+        }
+        Ok(map_of(entries))
+    }
+}
+
+unsafe fn is_text(value: &Owned, text: &str) -> bool {
+    value.0.tag == TAG_STR && (*(value.0.payload as *const crate::string::LinString)).as_str() == text
+}
+
+unsafe fn map_of(entries: BTreeMap<Cow<'_, str>, Owned>) -> Owned {
+    let map = crate::map::lin_map_alloc(entries.len() as u32, KEY_KIND_STRING);
+    for (key, value) in &entries {
+        let key = crate::fs::make_string(key);
+        crate::map::lin_map_set(map, key, value.ptr());
+        crate::string::lin_string_release(key);
+    }
+    Owned::new(TAG_MAP, map as u64)
+}
+
+/// Records, lists and maps parsed directly; any other JSON value here is a mismatch or `null`.
 impl<'de> Visitor<'de> for Value<'_> {
     type Value = Owned;
 
@@ -291,13 +361,14 @@ impl<'de> Visitor<'de> for Value<'_> {
     }
 
     fn visit_unit<E: serde::de::Error>(self) -> Result<Owned, E> {
-        unsafe { self.parser.finish(Owned::new(TAG_NULL, 0), self.node, std::ptr::null()) }
+        unsafe { self.parser.finish(Owned::new(TAG_NULL, 0), self.node, std::ptr::null(), self.in_map) }
     }
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Owned, A::Error> {
         unsafe {
             match self.parser.shape(self.node, self.layout) {
                 Shape::Record(node) => self.record(node, map),
+                Shape::Map(node) => self.keyed(node, map),
                 _ => Err(A::Error::custom("not a record")),
             }
         }
@@ -312,12 +383,13 @@ impl<'de> Visitor<'de> for Value<'_> {
 struct Shared<'p>(Value<'p>);
 
 impl Shared<'_> {
-    unsafe fn scalar<E: serde::de::Error>(self, value: Owned) -> Result<Owned, E> {
-        self.0.parser.finish(value, self.0.node, std::ptr::null())
+    fn tree_of_map<'de, A: MapAccess<'de>>(self, map: A) -> Result<Owned, A::Error> {
+        let tree = serde_json::Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+        unsafe { self.0.tree(tree) }
     }
 
-    unsafe fn string(text: &str) -> Owned {
-        Owned::new(TAG_STR, crate::fs::make_string(text) as u64)
+    fn scalar<E: serde::de::Error>(self, value: Owned) -> Result<Owned, E> {
+        unsafe { self.0.parser.finish(value, self.0.node, self.0.layout, self.0.in_map) }
     }
 }
 
@@ -329,16 +401,100 @@ impl<'de> Visitor<'de> for Shared<'_> {
     }
 
     fn visit_unit<E: serde::de::Error>(self) -> Result<Owned, E> {
-        unsafe { self.scalar(Owned::new(TAG_NULL, 0)) }
+        let value = Dynamic.visit_unit()?;
+        self.scalar(value)
     }
 
     fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Owned, E> {
-        unsafe { self.scalar(Owned::new(TAG_BOOL, v as u64)) }
+        let value = Dynamic.visit_bool(v)?;
+        self.scalar(value)
     }
 
     fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Owned, E> {
+        let value = Dynamic.visit_i64(v)?;
+        self.scalar(value)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Owned, E> {
+        let value = Dynamic.visit_u64(v)?;
+        self.scalar(value)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Owned, E> {
+        let value = Dynamic.visit_f64(v)?;
+        self.scalar(value)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Owned, E> {
+        let value = Dynamic.visit_str(v)?;
+        self.scalar(value)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Owned, A::Error> {
+        unsafe {
+            match self.0.parser.shape(self.0.node, self.0.layout) {
+                Shape::Sum => {}
+                Shape::Union => {
+                    if let Some((node, layout)) = self.0.parser.only_member(self.0.node, self.0.layout, true) {
+                        return Value { node, layout, ..self.0 }.visit_map(map);
+                    }
+                    return self.tree_of_map(map);
+                }
+                _ => return self.tree_of_map(map),
+            }
+            let mut entries = BTreeMap::new();
+            while let Some(key) = map.next_key_seed(Key)? {
+                entries.insert(key, map.next_value_seed(Dynamic)?);
+            }
+            if self.0.top && entries.get("type").is_some_and(|v| is_text(v, "error")) {
+                return Err(A::Error::custom("an Error"));
+            }
+            self.scalar(map_of(entries))
+        }
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Owned, A::Error> {
+        unsafe {
+            if let Shape::Union = self.0.parser.shape(self.0.node, self.0.layout) {
+                if let Some((node, layout)) = self.0.parser.only_member(self.0.node, self.0.layout, false) {
+                    return Value { node, layout, ..self.0 }.visit_seq(seq);
+                }
+            }
+            let tree = serde_json::Value::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
+            self.0.tree(tree)
+        }
+    }
+}
+
+/// A value as `readJson` builds it.
+struct Dynamic;
+
+impl<'de> DeserializeSeed<'de> for Dynamic {
+    type Value = Owned;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Owned, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Dynamic {
+    type Value = Owned;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Owned, E> {
+        Ok(Owned::new(TAG_NULL, 0))
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Owned, E> {
+        Ok(Owned::new(TAG_BOOL, v as u64))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Owned, E> {
         let tag = if i32::try_from(v).is_ok() { TAG_INT32 } else { TAG_INT64 };
-        unsafe { self.scalar(Owned::new(tag, v as u64)) }
+        Ok(Owned::new(tag, v as u64))
     }
 
     fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Owned, E> {
@@ -348,25 +504,22 @@ impl<'de> Visitor<'de> for Shared<'_> {
         }
     }
 
-    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Owned, E> {
-        unsafe { self.scalar(Owned::new(TAG_FLOAT64, v.to_bits())) }
+    fn visit_f64<E>(self, v: f64) -> Result<Owned, E> {
+        Ok(Owned::new(TAG_FLOAT64, v.to_bits()))
     }
 
-    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Owned, E> {
-        unsafe {
-            let value = Self::string(v);
-            self.scalar(value)
-        }
+    fn visit_str<E>(self, v: &str) -> Result<Owned, E> {
+        Ok(unsafe { Owned::new(TAG_STR, crate::fs::make_string(v) as u64) })
     }
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Owned, A::Error> {
         let tree = serde_json::Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
-        unsafe { self.0.tree(tree) }
+        Ok(unsafe { Owned::unbox(crate::json::json_to_tagged(&tree)) })
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Owned, A::Error> {
         let tree = serde_json::Value::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
-        unsafe { self.0.tree(tree) }
+        Ok(unsafe { Owned::unbox(crate::json::json_to_tagged(&tree)) })
     }
 }
 
@@ -477,12 +630,12 @@ impl<'de> Visitor<'de> for Skip {
 
 /// An owned box holding the decoded `T`, or `None` to leave the document to the two-step form.
 unsafe fn parse(content: &str, desc: *const u8, layout: *const Layout) -> Option<*mut u8> {
-    let parser = Parser { desc: Desc { base: desc }, records: RefCell::new(Vec::new()) };
-    if !matches!(parser.shape(0, layout), Shape::Record(_) | Shape::RecordList(_) | Shape::NumberList(_) | Shape::List(_)) {
+    let parser = Parser { desc: Desc { base: desc }, ..Parser::default() };
+    if matches!(parser.shape(0, layout), Shape::Other) {
         return None;
     }
     let mut de = serde_json::Deserializer::from_str(content);
-    let seed = Value { top: true, ..parser.value(0, layout) };
+    let seed = Value { top: true, ..parser.value(0, layout, false) };
     let value = seed.deserialize(&mut de).ok()?;
     de.end().ok()?;
     if value.0.tag == TAG_NULL {

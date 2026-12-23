@@ -401,24 +401,10 @@ pub unsafe fn tagged_to_json(tv: *const u8) -> serde_json::Value {
         TAG_MAP => {
             // Phase 2: non-sealed open objects are now backed by LinMap (TAG_MAP).
             // Iterate in insertion order so toJson preserves key order.
-            let map = payload as *const crate::map::LinMap;
-            if map.is_null() { return serde_json::Value::Object(serde_json::Map::new()); }
-            let len = (*map).len as usize;
-            let mut smap = serde_json::Map::new();
-            if !(*map).order.is_null() {
-                for i in 0..len {
-                    let key_ptr = *(*map).order.add(i) as *const crate::string::LinString;
-                    let key_str = if key_ptr.is_null() {
-                        String::new()
-                    } else {
-                        let slice = std::slice::from_raw_parts((*key_ptr).data.as_ptr(), (*key_ptr).len as usize);
-                        std::str::from_utf8_unchecked(slice).to_owned()
-                    };
-                    let val = crate::map::lin_map_get(map, key_ptr);
-                    let val_ptr = if val.is_null() { std::ptr::null() } else { val as *const u8 };
-                    smap.insert(key_str, tagged_to_json(val_ptr));
-                }
-            }
+            let smap = crate::json_serialize::map_entries(payload as *const crate::map::LinMap)
+                .into_iter()
+                .map(|(key, val)| (key.into_owned(), tagged_to_json(val as *const u8)))
+                .collect();
             serde_json::Value::Object(smap)
         }
         crate::tagged::TAG_RECORD => {
@@ -468,8 +454,7 @@ pub unsafe extern "C-unwind" fn lin_fs_write_json(path: *const u8, val: *const u
         Some(s) => s,
         None => return make_error_tagged("invalid path"),
     };
-    let json_val = tagged_to_json(val);
-    let serialized = serde_json::to_string_pretty(&json_val).unwrap_or_default();
+    let serialized = crate::json_serialize::to_bytes(val, true);
     match std::fs::write(&path_str, &serialized) {
         Ok(_) => std::ptr::null_mut(),
         Err(e) => make_error_tagged(&e.to_string()),
@@ -483,8 +468,7 @@ pub unsafe extern "C-unwind" fn lin_fs_write_json_compact(path: *const u8, val: 
         Some(s) => s,
         None => return make_error_tagged("invalid path"),
     };
-    let json_val = tagged_to_json(val);
-    let serialized = serde_json::to_string(&json_val).unwrap_or_default();
+    let serialized = crate::json_serialize::to_bytes(val, false);
     match std::fs::write(&path_str, &serialized) {
         Ok(_) => std::ptr::null_mut(),
         Err(e) => make_error_tagged(&e.to_string()),

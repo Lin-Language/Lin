@@ -28,18 +28,18 @@ use crate::narrow::{Plan, Want};
 // Descriptor opcodes — keep in sync with DescEncoder in lin-codegen.
 pub(crate) const KIND_JSON: u8 = 0;
 pub(crate) const KIND_NULL: u8 = 1;
-const KIND_BOOL: u8 = 2;
-const KIND_STRING: u8 = 3;
-const KIND_INT: u8 = 4;
-const KIND_FLOAT: u8 = 5;
+pub(crate) const KIND_BOOL: u8 = 2;
+pub(crate) const KIND_STRING: u8 = 3;
+pub(crate) const KIND_INT: u8 = 4;
+pub(crate) const KIND_FLOAT: u8 = 5;
 pub(crate) const KIND_ARRAY: u8 = 6;
 pub(crate) const KIND_FIXED: u8 = 7;
 pub(crate) const KIND_OBJECT: u8 = 8;
 pub(crate) const KIND_UNION: u8 = 9;
-const KIND_STRLIT: u8 = 10;
+pub(crate) const KIND_STRLIT: u8 = 10;
 pub(crate) const KIND_MAP: u8 = 11;
 const KIND_CONV: u8 = 12;
-const KIND_FUNCTION: u8 = 13;
+pub(crate) const KIND_FUNCTION: u8 = 13;
 
 /// Validation context. `is_mode`: the `is <T>` test (no conversion follows, and the decode `Error`
 /// object is not a string map). `in_map`: strict numerics — numeric representations must match
@@ -59,6 +59,7 @@ struct Cx {
 }
 
 /// Read-only cursor over the descriptor blob. The blob is a static const global (never freed).
+#[derive(Default)]
 pub(crate) struct Desc {
     pub(crate) base: *const u8,
 }
@@ -285,6 +286,14 @@ unsafe fn validate(
                 && !arr.is_null()
                 && matches!((*arr).elem_tag, crate::array::SEALED_ARRAY_TAG | crate::array::SEALED_PTR_ARRAY_TAG)
                 && layout_proves(desc, elem_off, (*arr).elem_named_desc, 0)
+            {
+                return Ok(());
+            }
+            // And a list stamped as holding only strings: every store into it is checked.
+            if cx.checking
+                && !arr.is_null()
+                && desc.u8_at(unwrap_node(desc, elem_off)) == KIND_STRING
+                && crate::shape::holds_only_strings(arr)
             {
                 return Ok(());
             }
@@ -863,6 +872,9 @@ pub(crate) unsafe fn decode(
             let base_len = path.len();
             for i in 0..nvariants {
                 let off = desc.u32_at(n + 5 + i * 4) as usize;
+                if selects_variant(value, desc, off) == Some(false) {
+                    continue;
+                }
                 match decode(value, desc, off, path, in_map) {
                     Ok(r) => {
                         path.truncate(base_len);

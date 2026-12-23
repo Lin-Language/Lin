@@ -169,7 +169,7 @@ pub fn conversion_copies(from: &Type, to: &Type) -> bool {
 
 fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
     use crate::lower::ConvKind;
-    if from == to || !matches!(from, Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::Array(_) | Type::Map { .. } | Type::TypeVar(_)) {
+    if Type::same_child_storage(from, to) || !matches!(from, Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::Array(_) | Type::Map { .. } | Type::TypeVar(_)) {
         return false;
     }
     let (f, t) = (unfolded(&non_null(from)), unfolded(&non_null(to)));
@@ -181,6 +181,13 @@ fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
     }
     if same_shape(&f, &t) || same_shape(&t, &f) {
         return false;
+    }
+    // A record put into `R | Error` is converted as it would be into `R`.
+    if let Type::Union(ms) = &t {
+        let (errors, others): (Vec<&Type>, Vec<&Type>) = ms.iter().partition(|m| unfolded(m).is_error_shape());
+        if let ([record], false, Type::Object { .. }) = (others.as_slice(), errors.is_empty(), &f) {
+            return !f.is_error_shape() && conversion_copies_at(&f, record, depth + 1);
+        }
     }
     match (&f, &t) {
         (Type::Array(a), Type::Array(b)) => return conversion_copies_at(a, b, depth + 1),
@@ -807,6 +814,18 @@ impl Walker<'_> {
         }
     }
 
+    /// The object a field is read from. A sum value narrowed to one of its variants is still its own
+    /// node, so the field read off it is the original's.
+    fn eval_read_base(&mut self, object: &TypedExpr) -> Kind {
+        if let TypedExpr::LocalGet { slot, ty: Type::Object { .. }, .. } = object {
+            let declared = self.decl.and_then(|d| d.get(slot));
+            if !self.env.contains_key(slot) && declared.is_some_and(|d| Type::sum_type_eligible(&unfolded(d))) {
+                return Kind::Plain;
+            }
+        }
+        self.eval(object)
+    }
+
     fn eval_inner(&mut self, e: &TypedExpr) -> Kind {
         match e {
             TypedExpr::LocalGet { slot, ty, .. } => match self.env.get(slot) {
@@ -817,11 +836,11 @@ impl Walker<'_> {
                 },
             },
             TypedExpr::FieldGet { object, field, result_type, .. } => {
-                let k = self.eval(object);
+                let k = self.eval_read_base(object);
                 self.project(k, Some(field), result_type)
             }
             TypedExpr::Index { object, key, result_type, .. } => {
-                let k = strip_t(self.eval(object));
+                let k = strip_t(self.eval_read_base(object));
                 let kk = self.eval(key);
                 self.escape(&kk);
                 match (&k, Self::key_sel(key)) {

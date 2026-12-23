@@ -34,7 +34,11 @@ pub(crate) fn version_over_packed_source(
             let terminal = terminal_effects(&args[callback], &initial, builder, ctx);
             extract_fuse_chain(&args[0], &terminal, builder, ctx)
         }
-        _ => (&args[0], Vec::new()),
+        // A search fuses only some chains; any other is lowered whole, as the source.
+        _ => match extract_fuse_chain(&args[0], &terminal_effects(&args[callback], &[], builder, ctx), builder, ctx) {
+            (base, stages) if splices_every_flatmap(&stages) => (base, stages),
+            _ => (&args[0], Vec::new()),
+        },
     };
     let base = base.clone();
     let Type::Array(elem) = base.ty() else { return None };
@@ -129,12 +133,73 @@ pub(crate) fn version_over_packed_source(
         ty: result_type.clone(),
         span,
     };
+    // The tagged arm's mark is for its own reads: a later loop over the same list chooses again.
+    let outer = builder.checked_read_temps.clone();
+    let out = lower_expr(&versioned, builder, ctx);
+    builder.checked_read_temps = outer;
+    Some(out)
+}
+
+/// A `filter` of a record list with a literal predicate. The list can be stored tagged under its
+/// static type, and the kept elements must be the list's own, so the storage is tested: records are
+/// read directly, and any other list is filtered through its boxed elements.
+pub(crate) fn version_over_record_source(
+    name: &str,
+    args: &[TypedExpr],
+    result_type: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    if name != "lin_filter" || !matches!(args.get(1), Some(TypedExpr::Function { .. })) {
+        return None;
+    }
+    let base_ty = args[0].ty();
+    let Type::Array(elem) = &base_ty else { return None };
+    Type::packed_sealed_elem(elem)?;
+    if matches!(&args[0], TypedExpr::LocalGet { slot, .. } if ctx.records_source_slots.contains(slot)) {
+        return None;
+    }
+
+    let span = args[0].span();
+    let local = |slot: usize, ty: &Type| TypedExpr::LocalGet { slot, ty: ty.clone(), span };
+    let [source, combinator, test] = std::array::from_fn(|_| ctx.fresh_slot());
+    builder.intrinsic_slots.insert(combinator, name.to_string());
+    builder.intrinsic_slots.insert(test, "lin_array_is_records".to_string());
+    ctx.records_source_slots.insert(source);
+    let call = |func_slot: usize, args: Vec<TypedExpr>, result_type: Type| TypedExpr::Call {
+        func: Box::new(local(func_slot, &Type::Null)),
+        args,
+        result_type,
+        is_tail: false,
+        partial: false,
+        span,
+    };
+    let boxed = TypedExpr::Coerce {
+        expr: Box::new(local(source, &base_ty)),
+        from: base_ty.clone(),
+        to: Type::TypeVar(u32::MAX),
+        span,
+    };
+    let versioned = TypedExpr::Block {
+        stmts: vec![TypedStmt::Val {
+            slot: source, name: None, value: args[0].clone(), ty: base_ty.clone(), annotated: false, span,
+        }],
+        expr: Box::new(TypedExpr::If {
+            cond: Box::new(call(test, vec![local(source, &base_ty)], Type::Bool)),
+            then_br: Box::new(call(combinator, vec![local(source, &base_ty), args[1].clone()], result_type.clone())),
+            else_br: Box::new(call(combinator, vec![boxed, args[1].clone()], result_type.clone())),
+            result_type: result_type.clone(),
+            span,
+        }),
+        ty: result_type.clone(),
+        span,
+    };
     Some(lower_expr(&versioned, builder, ctx))
 }
 
 /// The size of `e`, or `None` when it holds a function literal, which a second copy would compile
 /// twice.
-fn node_count(e: &TypedExpr) -> Option<usize> {
+pub(crate) fn node_count(e: &TypedExpr) -> Option<usize> {
     fn walk(e: &mut TypedExpr, nodes: &mut usize, closure: &mut bool) {
         *nodes += 1;
         *closure |= matches!(e, TypedExpr::Function { .. });

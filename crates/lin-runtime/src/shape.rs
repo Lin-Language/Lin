@@ -221,6 +221,12 @@ pub(crate) unsafe fn list_shape(arr: *const LinArray) -> *const Shape {
     list_slot(arr).load(Ordering::Relaxed)
 }
 
+/// Whether `arr` was a `String[]` when it was first viewed as `AnyVal`.
+pub(crate) unsafe fn holds_only_strings(arr: *const LinArray) -> bool {
+    let shape = list_shape(arr);
+    !shape.is_null() && (*shape).accepts == bits::STRING
+}
+
 /// Remember the element shape of a tagged list. The first shape stays: a later, wider view of the
 /// same list must not loosen it. A frozen or read-only list takes no stores and may be rodata.
 unsafe fn set_list_shape(arr: *mut LinArray, shape: *const Shape) {

@@ -1774,7 +1774,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
 
         TypedExpr::FromJson { check: true, target, value, named_defs, .. } => {
             let checked = lower_expr(value, builder, ctx);
-            if !target.contains_generic_var() {
+            let declared = |n: &str| named_defs.iter().find(|(name, _)| name == n).map(|(_, body)| body.clone());
+            if !target.contains_generic_var() && lin_check::compat::needs_shape_check(target, &declared, 0) {
                 let done = builder.alloc_temp(Type::Null);
                 builder.emit(Instruction::CallIntrinsic {
                     dst: done,

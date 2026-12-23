@@ -461,6 +461,7 @@ mod narrowing;
 mod list_patterns;
 #[path = "integration_topics/chain_order.rs"]
 mod chain_order;
+#[path = "integration_topics/fused_endings.rs"] mod fused_endings;
 
 struct TempProject(PathBuf);
 
@@ -3080,3 +3081,13 @@ val zero = (): Int32 => length(["x"]) - 1
 mod sum_bindings;
 #[path = "integration_topics/thread_var_closures.rs"]
 mod thread_var_closures;
+#[path = "integration_topics/sum_child_reads.rs"]
+mod sum_child_reads;
+#[path = "integration_topics/int_tagged_literals.rs"]
+mod int_tagged_literals;
+#[path = "integration_topics/sum_child_lists.rs"]
+mod sum_child_lists;
+#[path = "integration_topics/spread_sum_append.rs"]
+mod spread_sum_append;
+#[path = "integration_topics/sum_pattern_reads.rs"]
+mod sum_pattern_reads;
