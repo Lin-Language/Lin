@@ -926,7 +926,7 @@ impl<'a> Pass<'a> {
     /// A value the expression builds itself, or the result of a function that always builds its result.
     fn is_fresh_result(&self, key: &str, e: &TypedExpr, depth: usize) -> bool {
         match e {
-            TypedExpr::MakeObject { .. } | TypedExpr::MakeArray { .. } | TypedExpr::FromJson { .. } => true,
+            TypedExpr::MakeObject { .. } | TypedExpr::MakeArray { .. } | TypedExpr::FromJson { check: false, .. } => true,
             TypedExpr::Coerce { expr, .. } => self.is_fresh_result(key, expr, depth),
             TypedExpr::If { then_br, else_br, .. } => self.is_fresh_result(key, then_br, depth) && self.is_fresh_result(key, else_br, depth),
             TypedExpr::Block { expr, .. } => self.is_fresh_result(key, expr, depth),
