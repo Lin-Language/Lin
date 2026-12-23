@@ -2775,7 +2775,7 @@ val show = (d: AnyVal | Error): Null =>
 
 #[test]
 fn test_parsed_object_read_as_a_map() {
-    let json = workspace_root().join("target/parsed_as_map.json");
+    let json = scratch("parsed_as_map.json");
     let text = r#"{"n": {"a": [1, 2]}, "l": [{"a": [3]}], "o": {"k": {"a": [4]}}, "g": [[{"a": [9]}]]}"#;
     let shown = |after_write: &str| {
         vec![
@@ -2843,7 +2843,7 @@ match d
 
 #[test]
 fn test_record_holding_a_map_passed_to_a_function() {
-    let json = workspace_root().join("target/record_with_map_arg.json");
+    let json = scratch("record_with_map_arg.json");
     let src = format!(
         r#"import {{ print }} from "std/io"
 import {{ readJson, writeFile }} from "std/fs"
@@ -2862,7 +2862,7 @@ match d
 
 #[test]
 fn test_write_to_a_copy_of_a_parsed_object_faults() {
-    let json = workspace_root().join("target/copy_write.json");
+    let json = scratch("copy_write.json");
     let program = |body: &str| {
         format!(
             r#"import {{ print }} from "std/io"
@@ -2891,7 +2891,7 @@ match d
 
 #[test]
 fn test_parsed_map_read_in_a_loop_does_not_leak() {
-    let json = workspace_root().join("target/parsed_map_loop.json");
+    let json = scratch("parsed_map_loop.json");
     let src = format!(
         r#"import {{ readJson, writeFile }} from "std/fs"
 import {{ keys }} from "std/object"
@@ -2968,7 +2968,7 @@ print("done")
 
 #[test]
 fn test_write_to_a_copy_of_a_parsed_object_is_caught_at_an_async_boundary() {
-    let json = workspace_root().join("target/copy_write_async.json");
+    let json = scratch("copy_write_async.json");
     let out = run_rc_strict(&writes_to_a_copy(&json.display().to_string(), 5));
     assert_eq!(out.len(), 6, "{out:?}");
     assert!(out[..5].iter().all(|l| l.contains(r#""type": "error""#) && l.contains("copy of parsed data")), "{out:?}");
@@ -2977,7 +2977,7 @@ fn test_write_to_a_copy_of_a_parsed_object_is_caught_at_an_async_boundary() {
 
 #[test]
 fn test_caught_write_to_a_copy_does_not_leak() {
-    let json = workspace_root().join("target/copy_write_leak.json").display().to_string();
+    let json = scratch("copy_write_leak.json").display().to_string();
     let few = leak_counts_with_leak_runtime_env(&writes_to_a_copy(&json, 50), "copy_write_a", &[]);
     let many = leak_counts_with_leak_runtime_env(&writes_to_a_copy(&json, 100), "copy_write_b", &[]);
     if let (Some((few_live, _)), Some((many_live, _))) = (few, many) {
@@ -3029,7 +3029,7 @@ print("done")
 /// A parsed object with many fields behaves as a small one does: its fields are found through an index.
 #[test]
 fn test_large_parsed_object() {
-    let json = workspace_root().join("target/large_parsed_object.json").display().to_string();
+    let json = scratch("large_parsed_object.json").display().to_string();
     let object: Vec<String> = (0..300).map(|i| format!("\"k{i}\": {i}")).collect();
     let text = format!("{{\"n\": {{{}}}}}", object.join(", ")).replace('"', "\\\"");
     let out = run_rc_strict(&format!(

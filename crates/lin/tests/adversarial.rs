@@ -16,6 +16,8 @@ use std::sync::OnceLock;
 
 #[path = "common/leak_runtime.rs"]
 mod leak_runtime;
+#[path = "common/lld.rs"]
+mod lld;
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
@@ -59,6 +61,7 @@ fn build_and_run(name: &str, tag: &str, envs: &[(&str, &str)]) -> Result<String,
     let bin = ws.join("target/adversarial").join(format!("{name}-{tag}-{}", std::process::id()));
     fs::create_dir_all(bin.parent().unwrap()).unwrap();
     let mut cmd = Command::new(ws.join("target/debug/lin"));
+    lld::use_lld(&mut cmd);
     cmd.args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws);
     if std::env::var_os("LIN_SANITIZE").is_some() {
         // Resolves (and if stale rebuilds) the ASan runtime `lin build` will link; panics if it cannot.

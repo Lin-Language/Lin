@@ -20,6 +20,7 @@ pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval
 mod intrinsics;
 mod ops;
 mod alias_written;
+mod any_widening;
 mod seed_join;
 mod local_mix;
 mod param_use;
@@ -255,6 +256,7 @@ pub struct Checker {
     /// `(std/iter export, call span)` for every call of a stream-only-redirected combinator on a
     /// definite-Stream receiver; checked against `replacements` at module end (#89).
     stream_only_calls: Vec<(String, Span)>,
+    bound_arguments: Vec<any_widening::BoundArgument>,
     /// One frame per function being checked (innermost last): what its `return`s must satisfy and
     /// what they produced. See `checker::returns`.
     ret_frames: Vec<returns::RetFrame>,
@@ -536,6 +538,7 @@ impl Checker {
             import_module_tags: std::collections::HashMap::new(),
             own_decls: Vec::new(),
             stream_only_calls: Vec::new(),
+            bound_arguments: Vec::new(),
             ret_frames: Vec::new(),
             discard_tail: false,
             legacy_block_tail: false,
@@ -680,6 +683,7 @@ impl Checker {
         // function literal so mutual recursion works (mirrors ADR-024).
         self.forward_declare_functions(module);
 
+        let imported_widened = crate::compat::widened_params();
         let mut stmts = Vec::new();
         // Hoist all type declarations to the front so that types defined anywhere in the
         // module are resolved before any function body is checked. This mirrors how
@@ -723,6 +727,8 @@ impl Checker {
 
         // ADR-042: a function that runs on another thread must not reach shared mutable module state.
         self.check_thread_global_access(&stmts);
+
+        self.check_widened_arguments();
 
         // #89: a `replace` of a stream-redirected combinator cannot reach a Stream-receiver call.
         let mut seen_spans = std::collections::HashSet::new();
@@ -821,6 +827,7 @@ impl Checker {
                 decls: self.collect_own_decls(module),
                 lenient_json: self.lenient_json,
                 record_bounds: std::mem::take(&mut self.own_record_bounds),
+                any_widened: crate::compat::widened_params().difference(&imported_widened).copied().collect(),
             };
             // Zonking pass: replace solved TypeVar nodes with their concrete types.
             let subs = self.solved_type_vars.clone();

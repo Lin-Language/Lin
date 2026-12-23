@@ -192,11 +192,11 @@ fn test_ffi_string_argument_read_through_lin_h() {
         eprintln!("SKIP: lin binary not built; run `cargo build -p lin` first");
         return;
     }
-    let c_src = ws.join("target/ffi_lin_h_str.c");
-    let obj = ws.join("target/ffi_lin_h_str.o");
-    let lib = ws.join("target/ffi_lin_h_str.a");
-    let lin_src = ws.join("target/ffi_lin_h_str.lin");
-    let bin = ws.join("target/ffi_lin_h_str");
+    let c_src = scratch("ffi_lin_h_str.c");
+    let obj = scratch("ffi_lin_h_str.o");
+    let lib = scratch("ffi_lin_h_str.a");
+    let lin_src = scratch("ffi_lin_h_str.lin");
+    let bin = scratch("ffi_lin_h_str");
     std::fs::write(&c_src, concat!(
         "#include \"lin.h\"\n",
         "int32_t lin_h_str_len(const LinString *s) { return (int32_t)s->len; }\n",
@@ -222,14 +222,14 @@ fn test_ffi_string_argument_read_through_lin_h() {
     std::fs::write(&lin_src, concat!(
         "import { print } from \"std/io\"\n",
         "import { toString } from \"std/string\"\n",
-        "import foreign \"target/ffi_lin_h_str.a\"\n",
+        "import foreign \"{LIB}\"\n",
         "  val lin_h_str_len: (String) => Int32\n",
         "  val lin_h_str_sum: (String) => Int32\n",
         "print(toString(lin_h_str_len(\"hello, world\")))\n",
         "print(toString(lin_h_str_sum(\"AB\")))\n",
-    )).unwrap();
+    ).replace("{LIB}", &format!("target/{}", lib.file_name().unwrap().to_str().unwrap()))).unwrap();
     let compile = Command::new(&lin_bin)
-        .args(["build", "target/ffi_lin_h_str.lin", "-o", bin.to_str().unwrap()])
+        .args(["build", lin_src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
         .current_dir(&ws)
         .output()
         .expect("failed to run lin build");
@@ -1181,8 +1181,8 @@ fn in_place_appends(source: &str, tag: &str) -> Option<u64> {
         return None;
     };
     let ws = workspace_root();
-    let src = ws.join(format!("target/lin_append_{tag}.lin"));
-    let bin = ws.join(format!("target/lin_append_{tag}"));
+    let src = scratch(&format!("lin_append_{tag}.lin"));
+    let bin = scratch(&format!("lin_append_{tag}"));
     fs::write(&src, source).unwrap();
     let compile = lin_cmd()
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
