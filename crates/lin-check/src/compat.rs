@@ -1044,6 +1044,30 @@ pub fn explain_incompatibility(
     reasons
 }
 
+/// The record member of a union sharing the most field names with `value`, with its definition.
+fn closest_record_member<'a>(value: &Type, members: &'a [Type], env: Option<&TypeEnv>) -> Option<(&'a Type, Type)> {
+    let Type::Object { fields, .. } = value else { return None };
+    let mut closest = None;
+    let mut most = 0;
+    for member in members {
+        let record = match member {
+            Type::Named(n) => env
+                .and_then(|env| env.lookup_type(n))
+                .filter(|d| d.params.is_empty())
+                .map(|d| d.body.clone())
+                .unwrap_or_else(|| member.clone()),
+            other => other.clone(),
+        };
+        let Type::Object { fields: declared, .. } = &record else { continue };
+        let shared = declared.keys().filter(|k| fields.contains_key(*k)).count();
+        if shared > most {
+            most = shared;
+            closest = Some((member, record));
+        }
+    }
+    closest
+}
+
 fn explain_walk(
     value: &Type,
     target: &Type,
@@ -1175,6 +1199,10 @@ fn explain_walk(
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push(format!("`{value}` is not assignable to any of: {target_list}"));
+            if let Some((member, record)) = closest_record_member(value, ts, env) {
+                out.push(format!("the closest is `{member}`"));
+                explain_walk(value, &record, env, lenient_json, depth + 1, out, exact_literal);
+            }
         }
 
         // Both Object: find the first target field that doesn't match.
