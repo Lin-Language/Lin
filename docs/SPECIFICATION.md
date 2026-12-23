@@ -2035,6 +2035,12 @@ combine(1, "x")   // Int32, String overload
 5. If candidates remain tied after the numeric tie-break, it is a compile error
    (`ambiguous call`).
 
+**Literal arguments.** A string or integer literal is first matched at its default
+type (`String`, `Int32`). Only when no overload takes the call that way is it matched
+as the literal itself, so `f("on")` finds an overload taking `"on" | "off"` (and
+`f(200)` one taking `UInt8`); two
+such overloads, neither more specific, are an `ambiguous call`.
+
 **Resolution is static.** The overload is chosen at compile time from the
 *static* types of the arguments; there is no runtime dispatch.
 

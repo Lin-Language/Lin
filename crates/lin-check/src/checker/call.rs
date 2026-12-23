@@ -2826,7 +2826,23 @@ impl Checker {
         // A record-literal argument is exact (ADR-021): `g({})` fits a `{ "a": Int32 | Null }`
         // overload, as it does when the call is not overloaded.
         let arg_exact: Vec<bool> = args.iter().map(Self::is_exact_record_literal).collect();
-        match self.select_overload(&candidates, &arg_tys, &arg_exact, partial, name, span) {
+        let mut selected = self.select_overload(&candidates, &arg_tys, &arg_exact, partial, name, span);
+        // Only when no overload takes the arguments at their default types is a literal tried at its
+        // literal type, which a parameter such as `"on" | "off"` holds.
+        if matches!(&selected, Err(d) if d.message.starts_with(NO_MATCHING_OVERLOAD)) {
+            let literal_tys: Vec<Option<Type>> = args
+                .iter()
+                .zip(&arg_tys)
+                .map(|(arg, ty)| ty.as_ref().map(|ty| literal_type(arg).unwrap_or_else(|| ty.clone())))
+                .collect();
+            if literal_tys != arg_tys {
+                match self.select_overload(&candidates, &literal_tys, &arg_exact, partial, name, span) {
+                    Err(d) if d.message.starts_with(NO_MATCHING_OVERLOAD) => {}
+                    retried => selected = retried,
+                }
+            }
+        }
+        match selected {
             Err(_) if arg_diag.is_some() => Err(arg_diag.unwrap()),
             r => r,
         }
@@ -3101,7 +3117,7 @@ impl Checker {
             .join("\n");
         Diagnostic::error(
             span,
-            format!("no matching overload for `{}({})`", name, got),
+            format!("{NO_MATCHING_OVERLOAD} for `{}({})`", name, got),
         )
         .with_help(format!("the candidate overloads are:\n{}", cands))
     }
@@ -3351,6 +3367,22 @@ pub(super) fn is_unfixed_literal(expr: &Expr) -> bool {
             matches!(f, lin_parse::ast::ObjectField::Pair(Expr::StringLit(..), value) if is_unfixed_literal(value))
         }),
         _ => false,
+    }
+}
+
+const NO_MATCHING_OVERLOAD: &str = "no matching overload";
+
+/// The literal type of a string or unsuffixed integer literal.
+fn literal_type(expr: &Expr) -> Option<Type> {
+    use lin_parse::ast::UnaryOp;
+    match expr {
+        Expr::StringLit(s, _) => Some(Type::StrLit(s.clone())),
+        Expr::IntLit(v, None, _) => Some(Type::IntLit(*v)),
+        Expr::UnaryOp { op: UnaryOp::Neg, operand, .. } => match operand.as_ref() {
+            Expr::IntLit(v, None, _) => v.checked_neg().map(Type::IntLit),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

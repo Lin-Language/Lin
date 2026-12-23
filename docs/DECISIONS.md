@@ -234,6 +234,9 @@ Resolution is static and considers every argument:
    conversion: exact, then same-signedness widening, then signedness change, then int to float.
 4. No candidate is "no matching overload"; several are "ambiguous call".
 
+A literal is matched at its default type, and as a literal type only when that finds no candidate, so
+a literal-typed overload never takes a call from a `String` or numeric one.
+
 Lambda arguments do not take part in selection; each is checked against the chosen overload afterwards. Only
 functions overload; identical parameter signatures are a duplicate definition (the return type never
 disambiguates); an inner binding of the name shadows the whole set. A union argument that would select

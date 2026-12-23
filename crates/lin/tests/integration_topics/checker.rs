@@ -5350,3 +5350,56 @@ fn test_a_literal_argument_outside_the_union_is_refused() {
         assert!(err.contains("Argument 1 has type"), "{param} {arg}: {err}");
     }
 }
+
+#[test]
+fn test_a_literal_argument_finds_the_overload_that_holds_it() {
+    let out = run(r#"
+import { print } from "std/io"
+val f = (s: "on" | "off"): String => "switch ${s}"
+val f = (b: Boolean): String => "bool ${b}"
+val bit = (s: 0 | 1 | -1): String => "bit ${s}"
+val bit = (b: Boolean): String => "bool"
+val mixed = (s: "on" | Int32, n: 5 | Null): String => "a ${n}"
+val mixed = (b: Boolean, n: Int32): String => "b"
+val narrow = (s: "on" | "off"): String => "both"
+val narrow = (s: "on"): String => "one"
+val text = (s: "on" | "off"): String => "literal"
+val text = (s: String): String => "string"
+val wide = (s: 0 | 1): String => "literal"
+val wide = (s: Int64): String => "wide"
+val cb = (s: "on" | Null, h: (Int32) => Int32): String => "a ${h(1)}"
+val cb = (b: Boolean, h: (Int32) => Int32): String => "b"
+val byte = (n: UInt8): String => "byte ${n}"
+val byte = (b: Boolean): String => "b"
+print("${byte(200)}")
+print("${f("on")} ${"off".f()} ${f(true)} ${bit(1)} ${0.bit()} ${bit(-1)}")
+print("${mixed("on", 5)} ${narrow("on")} ${narrow("off")} ${text("on")} ${wide(1)} ${cb("on", x => x + 1)}")
+"#);
+    assert_eq!(
+        out,
+        vec!["byte 200", "switch on switch off bool true bit 1 bit 0 bit -1", "a 5 one both string wide a 2"]
+    );
+}
+
+#[test]
+fn test_a_literal_argument_for_two_literal_overloads_is_ambiguous_or_refused() {
+    let overloads = "val f = (s: \"on\" | \"off\"): Int32 => 1\nval f = (s: \"on\" | Int32): Int32 => 2\n";
+    let err = run_expect_err(&format!("{overloads}f(\"on\")\n"));
+    assert!(err.contains("ambiguous call"), "{err}");
+    let err = run_expect_err(&format!("{overloads}f(\"x\")\n"));
+    assert!(err.contains("no matching overload for `f(String)`"), "{err}");
+}
+
+#[test]
+fn test_a_literal_argument_finds_an_imported_overload() {
+    let proj = TempProject::new("literal_overload_import", &[(
+        "lib.lin",
+        "export val f = (s: \"on\" | \"off\"): String => \"switch ${s}\"\n\
+         export val f = (b: Boolean): String => \"bool ${b}\"\n",
+    )]);
+    let out = run(&format!(
+        "import {{ print }} from \"std/io\"\nimport {{ f }} from \"{}\"\nprint(\"${{f(\"on\")}} ${{\"off\".f()}} ${{f(false)}}\")\n",
+        proj.path("lib")
+    ));
+    assert_eq!(out, vec!["switch on switch off bool false"]);
+}
