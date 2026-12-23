@@ -3530,3 +3530,43 @@ print(sources())
         ]
     );
 }
+
+/// Both a shared record copy and a narrowing ask for checked map writers; asking twice must not name a
+/// writer the runtime does not export.
+#[test]
+fn test_narrowing_a_map_field_beside_a_record_in_a_map_union_links() {
+    let tail = r#"val v: R | { String: Int32 } = { "n": 1, "s": "a" }
+val m: { String: Int32 } = {}
+val i: { Int32: Int32 } = {}
+m["k"] = 2
+i[3] = 4
+print(toString(v))
+print(toString(m))
+print(toString(i))
+"#;
+    let head = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type N = { "m": { String: Int32 } }
+type M = { "i": { Int32: Int32 } }
+type R = { "n": Int32, "s": String }
+"#;
+    let narrowings = r#"val w: AnyVal = { "m": { "k": 1 } }
+if w is N then
+  val a: N = w
+  print(toString(a))
+val x: AnyVal = { "i": { "1": 2 } }
+if x is M then
+  val b: M = x
+  print(toString(b))
+"#;
+    let want = [r#"{"m": {"k": 1}}"#, r#"{"i": {"1": 2}}"#, r#"{"n": 1, "s": "a"}"#, r#"{"k": 2}"#, r#"{"3": 4}"#];
+    assert_eq!(run(&format!("{head}{narrowings}{tail}")), want);
+
+    let lib = format!(
+        "{}export val show = (): Null =>\n{}  return null\n",
+        head.replace("{ print }", "{ print }"),
+        narrowings.lines().map(|l| format!("  {l}\n")).collect::<String>()
+    );
+    let main = format!("{head}import {{ show }} from \"./{{LIB}}\"\nshow()\n{tail}");
+    assert_eq!(run_asan_case_lib(&main, Some(&lib), false, false).expect("build"), want);
+}
