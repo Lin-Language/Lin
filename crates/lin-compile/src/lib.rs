@@ -450,6 +450,8 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         names.insert(r.binding_name.clone());
     }
     let empty_replaced: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let json_source_fuse = !replaced_by_path.get("std/fs").is_some_and(|names| names.contains("readJson"));
+    cg.json_source_fuse = json_source_fuse;
 
     // Register imported modules with codegen in dependency order so cross-module slot
     // resolution works correctly (dependencies must be registered before dependents). Each
@@ -588,7 +590,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
             let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
             cg.finish_import_from_ir(path, ir, imp_module, src, replaced);
         }
-        let rc = lin_ir::pipeline::run(&mut ir_module, &cg.import_ret_alias, &cg.import_named_convs, lin_ir::pipeline::PassSet::ENTRY);
+        let rc = lin_ir::pipeline::run(&mut ir_module, &cg.import_ret_alias, &cg.import_named_convs, lin_ir::pipeline::PassSet { json_source_fuse, ..lin_ir::pipeline::PassSet::ENTRY });
         let mut untaken = std::mem::take(&mut cg.rc_untaken);
         untaken.extend(rc.untaken);
         if !untaken.is_empty() {

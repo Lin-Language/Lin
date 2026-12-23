@@ -26,8 +26,8 @@ use crate::map::{LinMap, KEY_KIND_STRING};
 use crate::narrow::{Plan, Want};
 
 // Descriptor opcodes — keep in sync with DescEncoder in lin-codegen.
-const KIND_JSON: u8 = 0;
-const KIND_NULL: u8 = 1;
+pub(crate) const KIND_JSON: u8 = 0;
+pub(crate) const KIND_NULL: u8 = 1;
 const KIND_BOOL: u8 = 2;
 const KIND_STRING: u8 = 3;
 const KIND_INT: u8 = 4;
