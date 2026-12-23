@@ -10442,3 +10442,123 @@ export val through = (cb: (Int32) => Int32): Int32[] => data.slice(0, 3).map(cb)
     );
     assert_eq!(out, "[1, 2, 3]\n[1, 32, 303]\n[1, 62, 603]\n[1, 62, 603]\n[1, 92, 903]\n");
 }
+
+/// Union fields of records in a list, read through a callback's element and as `list[i]["f"]`, and held
+/// while the record they came from is written. `n` records.
+fn union_field_read_program(n: u32) -> String {
+    format!(
+        r#"import {{ print }} from "std/io"
+import {{ for, range, map }} from "std/iter"
+import {{ push, length }} from "std/array"
+import {{ toString }} from "std/string"
+import {{ frozen }} from "std/async"
+
+type Cfg = {{ "n": Int32 | Null, "tag": String | Null, "list": Int32[] | Null, "any": AnyVal, "u": String | Int32 }}
+
+val make = (i: Int32): Cfg => {{
+  "n": if i % 3 == 0 then null else i,
+  "tag": if i % 2 == 0 then null else "t${{toString(i)}}",
+  "list": if i % 2 == 0 then [i] else null,
+  "any": "a${{toString(i)}}",
+  "u": if i % 2 == 0 then "u${{toString(i)}}" else i
+}}
+
+val sum = (cfgs: Cfg[]): Int32 =>
+  var out = 0
+  cfgs.for(c =>
+    val tag = c["tag"] ?? "none"
+    out = out + length(tag) + (c["n"] ?? 3) + length(toString(c["u"])) + length(toString(c["list"] ?? []))
+  )
+  return out
+
+val held = (cfgs: Cfg[]): String[] =>
+  val out: String[] = []
+  cfgs.for(c =>
+    val tag = c["tag"]
+    val u = c["u"]
+    val list = c["list"]
+    val any = c["any"]
+    cfgs.for(o =>
+      o["tag"] = "w${{toString(o["n"] ?? 0)}}"
+      o["u"] = "v${{toString(o["n"] ?? 0)}}"
+      o["list"] = [o["n"] ?? 0]
+      o["any"] = "b${{toString(o["n"] ?? 0)}}"
+    )
+    out.push("${{toString(tag)}} ${{toString(u)}} ${{toString(list)}} ${{toString(any)}}")
+  )
+  return out
+
+val cfgs: Cfg[] = range(0, {n}).map(make)
+print(toString(sum(cfgs)))
+val still = frozen(range(0, {n}).map(make))
+print(toString(sum(still)))
+print(toString(still.map(c => c["u"]).length()))
+var total = 0
+range(0, {n}).for(i =>
+  val before = cfgs[i]["tag"]
+  val beforeList = cfgs[i]["list"]
+  val alias = cfgs[i]
+  alias["tag"] = "new"
+  alias["list"] = [i, i]
+  total = total + length(toString(before)) + length(toString(beforeList))
+)
+print(toString(total))
+print(toString(held(cfgs).length()))
+print(held(cfgs)[0])"#
+    )
+}
+
+#[test]
+fn test_union_fields_read_in_place_outlive_a_write_of_their_record_under_asan() {
+    let n = 30u32;
+    let digits = |i: u32| i.to_string().len() as u32;
+    let sum: u32 = (0..n)
+        .map(|i| {
+            let tag = if i % 2 == 0 { 4 } else { 1 + digits(i) };
+            let count = if i % 3 == 0 { 3 } else { i };
+            let u = if i % 2 == 0 { 1 + digits(i) } else { digits(i) };
+            let list = if i % 2 == 0 { 2 + digits(i) } else { 2 };
+            tag + count + u + list
+        })
+        .sum();
+    let total: u32 = (0..n)
+        .map(|i| if i % 2 == 0 { 4 + 2 + digits(i) } else { 1 + digits(i) + 4 })
+        .sum();
+    let source = union_field_read_program(n);
+    let want = vec![
+        sum.to_string(),
+        sum.to_string(),
+        n.to_string(),
+        total.to_string(),
+        n.to_string(),
+        "w0 v0 [0] b0".to_string(),
+    ];
+    assert_eq!(run(&source), want);
+    if let Some(out) = run_asan_case(&source, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_union_fields_read_in_place_do_not_leak_per_element() {
+    let rounds = |n: u32| {
+        let program = union_field_read_program(6);
+        let defs = program.split("val cfgs: Cfg[] =").next().unwrap();
+        format!(
+            r#"{defs}val round = (i: Int32): Int32 =>
+  val cfgs: Cfg[] = range(0, 6).map(make)
+  return sum(cfgs) + held(cfgs).length()
+var total = 0
+range(0, {n}).for(i => total = total + round(i))
+print(toString(total > 0))"#
+        )
+    };
+    assert_no_per_call_leak(rounds, "union_field_read_in_place");
+}
+
+#[test]
+fn test_reading_a_union_field_of_a_record_in_a_list_copies_no_record() {
+    let ir = build_ir(&union_field_read_program(3));
+    let sum = ir_function(&ir, "sum");
+    assert!(!sum.contains("@lin_sealed_alloc(") && !sum.contains("@lin_obj_alloc("), "an element is copied:\n{sum}");
+}
