@@ -681,7 +681,7 @@ fn classify_uses(instr: &Instruction, mark: &mut impl FnMut(Temp, UseKind)) {
             mark(*object, UseKind::Read);
             mark(*key, UseKind::Read);
         }
-        SealedArrayFieldGet { array, index, .. } | BoxedArrayFieldGet { array, index, .. } => {
+        PrefetchElem { array, index, .. } | SealedArrayFieldGet { array, index, .. } | BoxedArrayFieldGet { array, index, .. } => {
             mark(*array, UseKind::Read);
             mark(*index, UseKind::Read);
         }

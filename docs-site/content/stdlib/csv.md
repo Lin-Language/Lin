@@ -20,8 +20,8 @@ type CsvOptions = { "delimiter": String | Null, "trim": Boolean | Null, "columns
 
 Parser/serialiser options; all keys optional (an omitted key reads as `Null`, taking the
 default). `delimiter` must be a single ASCII byte that is not `"`/CR/LF; `trim` strips ASCII
-space/tab from unquoted fields. `columns`, when present, limits `recordRows` to only the
-named columns (others are never allocated).
+space/tab from unquoted fields. `columns`, when present, limits `recordRows` to only the named
+columns (others are never allocated) and sets which columns `stringifyRecords` writes, in order.
 
 ### eager parse
 
@@ -83,12 +83,13 @@ delimiter, a `"`, a CR, or an LF (embedded `"` is doubled); rows are LF-terminat
 val stringifyRecords = (records: { String: String }[], opts: CsvOptions = {}): String
 ```
 
-Serialize keyed records to a CSV document with a header row. The header is the union of all keys
-across all records; a record missing a column emits an empty field.
+Serialize keyed records to a CSV document with a header row. A record missing a column emits an
+empty field.
 - **`records`** — the records to render.
-- **`opts`** — accepts `{ delimiter }`; the delimiter defaults to `,`.
-- **Returns** the CSV text (header line first), or "" for no records. Column order follows the
-         record map's key-iteration order — deterministic, but not necessarily first-seen.
+- **`opts`** — accepts `{ delimiter, columns }`; the delimiter defaults to `,`. `columns` names
+                the columns to write, in that order, and other fields are left out. When it is
+                omitted or empty, every key is written, in first-seen order.
+- **Returns** the CSV text (header line first), or "" for no records.
 
 ### streaming adapters
 

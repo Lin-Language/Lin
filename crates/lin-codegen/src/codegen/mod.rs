@@ -4428,6 +4428,11 @@ impl<'ctx> Codegen<'ctx> {
                                 temp_map.insert(*dst, result);
                             }
                         }
+                        Instruction::PrefetchElem { array, index, arr_ty } => {
+                            if let (Some(&arr_v), Some(&idx_v)) = (temp_map.get(array), temp_map.get(index)) {
+                                self.compile_ir_prefetch_elem(arr_v, idx_v, arr_ty, &func.repr_of(*array));
+                            }
+                        }
                         Instruction::BoxedArrayFieldGet { dst, array, index, field, arr_ty, result_ty } => {
                             if let (Some(&arr_v), Some(&idx_v)) = (temp_map.get(array), temp_map.get(index)) {
                                 // Unsigned index → zero-extend (the helper's own widening is signed).
