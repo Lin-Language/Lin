@@ -93,5 +93,14 @@ pub fn run(args: &RunArgs) {
         });
 
     let _ = fs::remove_file(&bin);
+    if let Some(sig) = super::killing_signal(&status) {
+        // Ctrl-C and a closed pipe are ordinary ways to stop a program.
+        const SIGINT: i32 = 2;
+        const SIGPIPE: i32 = 13;
+        if sig != SIGINT && sig != SIGPIPE {
+            eprintln!("the program crashed: {}", super::describe_signal(sig));
+        }
+        process::exit(128 + sig);
+    }
     process::exit(status.code().unwrap_or(1));
 }
