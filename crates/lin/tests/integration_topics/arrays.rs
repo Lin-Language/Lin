@@ -7202,7 +7202,7 @@ fn test_list_pushed_or_set_into_a_list_of_tuples_is_refused() {
     assert_view_refused(&format!("{pairs}set(tl, 0, xs)\n"), &["`tl` is a [Int32, Int32][], but 'set' writes through it"]);
     assert_view_refused(
         &format!("val add = <V>(l: V[], x: V): Null => push(l, x)\n{pairs}add(tl, xs)\n"),
-        &["`tl` is a [Int32, Int32][], but 'add' writes through it"],
+        &["`tl` is a [Int32, Int32][]", "'add'", "writes through it"],
     );
     assert_view_refused(
         "val g = <T>(x: T[]): Null =>\n  val l: [T, T][] = []\n  push(l, x)\ng([1])\n",
@@ -7216,4 +7216,25 @@ fn test_push_of_a_value_the_list_cannot_hold_is_refused() {
         "val l: Int32[] = []\nval x: Int32 | String = \"s\"\npush(l, x)\n",
         &["`l` is a Int32[], but 'push' writes through it"],
     );
+}
+
+#[test]
+fn test_user_generic_writing_a_value_the_list_cannot_hold_is_refused() {
+    let ints = "val l: Int32[] = []\nval x: Int32 | String = \"s\"\n";
+    assert_view_refused(
+        &format!("val add = <V>(xs: V[], v: V): Null => push(xs, v)\n{ints}add(l, x)\n"),
+        &["`l` is a Int32[]", "'add'", "writes through it"],
+    );
+    assert_view_refused(
+        &format!("val put = <V>(xs: V[], v: V): Null =>\n  xs[0] = v\n{ints}put(l, x)\n"),
+        &["`l` is a Int32[]", "'put'"],
+    );
+}
+
+#[test]
+fn test_user_generic_that_only_reads_accepts_a_wider_value() {
+    let src = view_source(
+        "val count = <V>(xs: V[], v: V): Int32 => length(xs)\nval l: Int32[] = [1, 2]\nval x: Int32 | String = \"s\"\nprint(count(l, x))\n",
+    );
+    assert_eq!(run(&src), vec!["2".to_string()]);
 }
