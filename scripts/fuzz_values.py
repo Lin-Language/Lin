@@ -1968,7 +1968,9 @@ class Runner:
                 detail = "%s: exit %d\n%s\n--- stderr\n%s\n--- expected\n%s" % (
                     name, run.returncode, run.stdout[-1500:], run.stderr[-800:],
                     "\n--- or\n".join("\n".join(lines) + ("\n<fault>" if fault else "") for lines, fault in expect))
-                if "AddressSanitizer" in run.stderr or "LeakSanitizer" in run.stderr:
+                # A fault ends the program without releasing anything, so what it still holds is no leak.
+                leaked = "LeakSanitizer" in run.stderr and "Runtime error" not in run.stderr
+                if "ERROR: AddressSanitizer" in run.stderr or leaked:
                     return "asan", run.stderr[:2000]
                 if run.returncode < 0:
                     return "signal", detail
