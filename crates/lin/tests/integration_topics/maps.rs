@@ -3378,3 +3378,76 @@ val x: R | S | String = { "c": 1, "d": "x" }
     let out = run_expect_err("val x: { String: Int32 } | String = { \"k\": \"s\" }\n");
     assert!(out.contains("Expected type Int32, got String"), "{out}");
 }
+
+#[test]
+fn test_a_callback_over_entries_sees_the_map_as_it_was() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, map, filter, reduce } from "std/iter"
+import { push } from "std/array"
+import { entries } from "std/object"
+
+val grow = (): String =>
+  val m: { String: Int32 } = { "a": 1, "b": 2, "c": 3 }
+  val seen: String[] = []
+  entries(m).for(e =>
+    val k = e[0]
+    m["new-${k}"] = e[1]
+    m["c"] = 100
+    push(seen, "${k}=${e[1]}")
+  )
+  return "${toString(seen)} ${toString(m)}"
+
+val overwrite = (): String =>
+  val m: { String: Int32 } = { "a": 1, "b": 2 }
+  val out = entries(m).map(e =>
+    m["b"] = 50
+    return e[1]
+  )
+  return "${toString(out)} ${toString(m)}"
+
+val records = (): String =>
+  val m: { String: { "n": Int32 } } = { "x": { "n": 1 }, "y": { "n": 2 } }
+  entries(m).for(e => e[1]["n"] = e[1]["n"] + 10)
+  val total = entries(m).reduce(0, (a, e) => a + e[1]["n"])
+  return "${toString(m)} ${total}"
+
+val others = (): String =>
+  val ids: { Int32: String } = { 3: "c", 1: "a" }
+  val opt: { String: Int32 | Null } = { "a": null, "b": 2 }
+  val none: { String: Int32 } = {}
+  val a = entries(ids).map(e => "${e[0] + 1}:${e[1]}")
+  val b = entries(ids).map(e => e)
+  val c = entries(opt).filter(e => e[1] == null).map(e => e[0])
+  val d = entries(none).map(e => e)
+  return "${toString(a)} ${toString(b)} ${toString(c)} ${toString(d)}"
+
+val order = (): String =>
+  val m: { String: Int32 } = { "a": 1, "b": 2, "c": 3 }
+  val log: String[] = []
+  val r = entries(m).filter(e =>
+    push(log, "f${e[0]}")
+    return e[1] > 1
+  ).map(e =>
+    push(log, "m${e[0]}")
+    return e[1]
+  )
+  return "${toString(r)} ${toString(log)}"
+
+print(grow())
+print(overwrite())
+print(records())
+print(others())
+print(order())
+"#);
+    assert_eq!(
+        output,
+        [
+            r#"["a=1", "b=2", "c=3"] {"a": 1, "b": 2, "c": 100, "new-a": 1, "new-b": 2, "new-c": 3}"#,
+            r#"[1, 2] {"a": 1, "b": 50}"#,
+            r#"{"x": {"n": 11}, "y": {"n": 12}} 23"#,
+            r#"["4:c", "2:a"] [[3, "c"], [1, "a"]] ["a"] []"#,
+            r#"[2, 3] ["fa", "fb", "fc", "mb", "mc"]"#,
+        ]
+    );
+}

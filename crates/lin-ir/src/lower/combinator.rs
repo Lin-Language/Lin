@@ -4795,9 +4795,17 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
                 b.emit(Instruction::CallIntrinsic { dst: done, intrinsic: Intrinsic::FlatArrayPush(flat), args: vec![buf, elem], ret_ty: Type::Null });
             }
         });
+        let merge = difference_key(&lam_params, &lam_body).filter(|_| elem_ty == Type::Int32).and_then(|key| {
+            matches!(key.of, TypedExpr::LocalGet { .. })
+                .then(|| sort_unless_done("lin_sort_by_difference", vec![out], key.descending, builder))
+        });
         emit_merge_sort(n, out, work, result_type, &elem_ty, builder, ctx, |a, b, builder, ctx| {
             inline_lambda_body(&lam_params, &lam_body, &[(a, elem_ty.clone()), (b, elem_ty.clone())], builder, ctx)
         });
+        if let Some(sorted) = merge {
+            builder.terminate(Terminator::Jump(sorted));
+            builder.switch_to(sorted);
+        }
         return out;
     }
 
@@ -4819,6 +4827,25 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     let in_place = is_sealed_scalar_array(result_type)
         && lam_params.len() == 2
         && lam_params.iter().all(|p| p.ty == elem_ty && elem_used_only_for_scalar_fields(p.slot, &lam_body));
+    let merge = difference_key(&lam_params, &lam_body).map(|key| {
+        let key_ty = Type::Array(Box::new(Type::Int32));
+        let (keys, flat) = alloc_output_array_with_capacity(&Type::Int32, &key_ty, Some(n), builder);
+        emit_counted(n, builder, |i, b| {
+            let param = std::slice::from_ref(&lam_params[key.param]);
+            let value = if in_place {
+                ctx.packed_elem_slots.insert(param[0].slot, (snapshot, i, elem_ty.clone()));
+                let value = lower_expr(key.of, b, ctx);
+                ctx.packed_elem_slots.remove(&param[0].slot);
+                value
+            } else {
+                let elem = LoopSource::Values(snapshot).elem(result_type, &elem_ty, i, b);
+                inline_lambda_body(param, key.of, &[(elem, elem_ty.clone())], b, ctx).0
+            };
+            store_output(keys, flat, &Type::Int32, i, value, &Type::Int32, b);
+        });
+        finish_output(keys, flat, n, builder);
+        sort_unless_done("lin_order_by_difference", vec![keys, order.0], key.descending, builder)
+    });
     emit_merge_sort(n, order.0, work.0, &index_ty, &Type::Int32, builder, ctx, |a, b, builder, ctx| {
         let [a, b] = [a, b].map(|position| coerce_scalar_exact(position, &Type::Int32, &Type::Int64, builder));
         if in_place {
@@ -4840,7 +4867,68 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
             inline_lambda_body(&lam_params, &lam_body, &[(a, elem_ty.clone()), (b, elem_ty.clone())], builder, ctx)
         }
     });
+    if let Some(sorted) = merge {
+        builder.terminate(Terminator::Jump(sorted));
+        builder.switch_to(sorted);
+    }
     copy_records(snapshot, result_type, n, &elem_ty, result_type, builder, Some(order.0))
+}
+
+/// The key of a comparator that is `key(a) - key(b)`, or `key(b) - key(a)` when `descending`, where
+/// the key is an `Int32` element itself or one of its `Int32` fields.
+struct DifferenceKey<'a> {
+    /// The parameter `of` reads.
+    param: usize,
+    of: &'a TypedExpr,
+    descending: bool,
+}
+
+fn difference_key<'a>(params: &[TypedParam], body: &'a TypedExpr) -> Option<DifferenceKey<'a>> {
+    let body = match body {
+        TypedExpr::Block { stmts, expr, .. } if stmts.is_empty() => expr.as_ref(),
+        other => other,
+    };
+    let TypedExpr::BinaryOp { left, op: lin_parse::ast::BinOp::Sub, right, result_type: Type::Int32, .. } = body else { return None };
+    let [first, second] = params else { return None };
+    // What `e` reads of the parameter in `slot`: the element itself (`None`) or a named field.
+    let read = |e: &TypedExpr, slot: usize| -> Option<Option<String>> {
+        let is_param = |e: &TypedExpr| matches!(e, TypedExpr::LocalGet { slot: s, .. } if *s == slot);
+        match e {
+            _ if e.ty() != Type::Int32 => None,
+            TypedExpr::LocalGet { .. } => is_param(e).then_some(None),
+            TypedExpr::Index { object, key, .. } if is_param(object) => match key.as_ref() {
+                TypedExpr::StringLit(name, ..) => Some(Some(name.clone())),
+                _ => None,
+            },
+            TypedExpr::FieldGet { object, field, .. } if is_param(object) => Some(Some(field.clone())),
+            _ => None,
+        }
+    };
+    let same = |a: Option<Option<String>>, b: Option<Option<String>>| a.is_some() && a == b;
+    if same(read(left, first.slot), read(right, second.slot)) {
+        Some(DifferenceKey { param: 0, of: left, descending: false })
+    } else if same(read(left, second.slot), read(right, first.slot)) {
+        Some(DifferenceKey { param: 0, of: right, descending: true })
+    } else {
+        None
+    }
+}
+
+/// Call the runtime sort `symbol`, which declines (returns 0) where a difference of two keys would
+/// overflow. Leaves the builder in the block for that case, to merge with the comparator, and returns
+/// the block both paths continue in.
+fn sort_unless_done(symbol: &str, mut args: Vec<Temp>, descending: bool, builder: &mut FuncBuilder) -> BlockId {
+    args.push(builder.const_temp(Const::Int(descending as i64, Type::Int32)));
+    let done = builder.alloc_temp(Type::Int32);
+    builder.emit(Instruction::Call { dst: done, callee: CallTarget::Named(symbol.to_string()), args, ret_ty: Type::Int32 });
+    let zero = builder.const_temp(Const::Int(0, Type::Int32));
+    let declined = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::Binary { dst: declined, op: BinOp::Eq, lhs: done, rhs: zero, operand_ty: Type::Int32, ty: Type::Bool });
+    let merge = builder.alloc_block("sort_by_comparator");
+    let sorted = builder.alloc_block("sorted");
+    builder.terminate(Terminator::CondJump { cond: declined, then_block: merge, else_block: sorted });
+    builder.switch_to(merge);
+    sorted
 }
 
 /// A new record list of `len` elements of `source`: element `i` is `source[order[i]]`, or `source[i]`
@@ -5345,7 +5433,12 @@ pub(crate) fn lower_entries_inline(
 
     builder.switch_to(body_blk);
 
-    let destructured = try_extract_pair_destructure_body(&lam_params, &lam_body);
+    let split = split_pair_param(&lam_params, &lam_body, ctx);
+    let destructured = try_extract_pair_destructure_body(&lam_params, &lam_body).or_else(|| {
+        split.as_ref().map(|(pair, key_slot, key_ty, value_slot, value_ty, body)| {
+            (*pair, *key_slot, key_ty.clone(), *value_slot, value_ty.clone(), body)
+        })
+    });
     if let Some((arr_slot, elem0_slot, elem0_ty, elem1_slot, elem1_ty, actual_body)) = &destructured {
         if entry_read(true, elem0_ty).is_some() && entry_read(false, elem1_ty).is_some() {
             let mut read = |is_key: bool, ty: &Type, builder: &mut FuncBuilder| {
@@ -5470,6 +5563,31 @@ pub(crate) fn lower_entries_inline(
 
     finish_entries_loop(builder, i, i_next, header, latch, exit);
     Some(builder.const_temp(Const::Null))
+}
+
+/// The key or value, as `ty`, of the entry at position `args[1]` of the map `args[0]`.
+pub(crate) fn lower_map_entry(
+    is_key: bool,
+    args: &[TypedExpr],
+    ty: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Temp {
+    let map = lower_expr(&args[0], builder, ctx);
+    let position = lower_expr(&args[1], builder, ctx);
+    let position = coerce_arg_to_param_repr(position, &args[1].ty(), &Type::Int64, builder);
+    let (symbol, ret_ty) = entry_read(is_key, ty).unwrap_or_else(|| {
+        let symbol = if is_key { "lin_map_raw_key_at" } else { "lin_map_raw_value_at" };
+        (symbol, Type::TypeVar(u32::MAX))
+    });
+    let raw = builder.alloc_temp(ret_ty.clone());
+    builder.emit(Instruction::Call {
+        dst: raw,
+        callee: CallTarget::Named(symbol.to_string()),
+        args: vec![map, position],
+        ret_ty: ret_ty.clone(),
+    });
+    coerce_arg_to_param_repr(raw, &ret_ty, ty, builder)
 }
 
 /// The runtime read of an entry's key or value as `ty`, and what it returns, for the types that need
