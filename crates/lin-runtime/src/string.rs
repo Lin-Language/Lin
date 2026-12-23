@@ -1987,18 +1987,15 @@ unsafe fn tagged_to_key_string(tagged: *const TaggedVal) -> String {
                     crate::array::SEALED_ARRAY_TAG => {
                         // 0xFE inline sealed-record: walk descriptor directly for key-stringify.
                         let payload = ((*arr).data as *const u8).add(i * (*arr).elem_stride as usize);
-                        let mut s = String::new();
-                        push_display_sealed_payload(&mut s, payload, (*arr).elem_named_desc);
-                        format!("o:{s}")
+                        // Field offsets include the struct header, which an inline element lacks.
+                        record_key_string(payload.sub(crate::sealed::SEALED_HEADER), (*arr).elem_named_desc)
                     }
                     crate::array::SEALED_PTR_ARRAY_TAG => {
                         // 0xFD pointer-backed sealed-record: walk struct descriptor directly.
                         let sptr = *(((*arr).data as *const *mut u8).add(i));
                         if sptr.is_null() { "N".to_string() } else {
                             let named_desc = *((sptr.add(16)) as *const *const u8);
-                            let mut s = String::new();
-                            push_display_sealed_struct(&mut s, sptr as *const u8, named_desc);
-                            format!("o:{s}")
+                            record_key_string(sptr as *const u8, named_desc)
                         }
                     }
                     _ => "N".to_string(),
@@ -2022,17 +2019,13 @@ unsafe fn tagged_to_key_string(tagged: *const TaggedVal) -> String {
                 let val_str = tagged_to_key_string(&val as *const TaggedVal);
                 pairs.push((key_str, val_str));
             });
-            pairs.sort_by(|a, b| a.0.cmp(&b.0));
-            let inner: Vec<String> = pairs.into_iter().map(|(k, v)| format!("{}:{}", k, v)).collect();
-            format!("o:{{{}}}", inner.join(","))
+            object_key_string(pairs)
         }
         TAG_RECORD => {
             let sptr = payload as *const u8;
             if sptr.is_null() { return "N".to_string(); }
             let named_desc = *((sptr.add(16)) as *const *const u8);
-            let mut s = String::new();
-            push_display_sealed_struct(&mut s, sptr, named_desc);
-            format!("o:{s}")
+            record_key_string(sptr, named_desc)
         }
         // A keep-packed sum node keys like the map it materialises to.
         TAG_SUMNODE => {
@@ -2046,6 +2039,29 @@ unsafe fn tagged_to_key_string(tagged: *const TaggedVal) -> String {
         crate::tagged::TAG_FUNCTION => format!("fn:{:#x}", payload),
         _ => format!("?:{}", payload),
     }
+}
+
+/// The `lin_value_key` of an object from its keyed fields, in any order.
+fn object_key_string(mut pairs: Vec<(String, String)>) -> String {
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let inner: Vec<String> = pairs.into_iter().map(|(k, v)| format!("{}:{}", k, v)).collect();
+    format!("o:{{{}}}", inner.join(","))
+}
+
+/// A packed record keys like the map holding the same entries.
+unsafe fn record_key_string(sealed: *const u8, named_desc: *const u8) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if !named_desc.is_null() {
+        crate::sealed::record_walk_fields(named_desc, |name_bytes, offset, nkind, nested| {
+            let name = String::from_utf8_lossy(name_bytes).into_owned();
+            let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
+            pairs.push((name, tagged_to_key_string(boxed as *const TaggedVal)));
+            if !boxed.is_null() {
+                crate::tagged::lin_tagged_release(boxed);
+            }
+        });
+    }
+    object_key_string(pairs)
 }
 
 /// Join an array of strings with a separator in a single allocation.
