@@ -4463,6 +4463,17 @@ impl Checker {
                     matches!(resolved, Some(Type::Object { ref fields, .. })
                         if !fields.values().any(is_literal_tag))
                 });
+                // A tag written as something other than a literal (a `val` of the tag's type) may
+                // name a tagged member, so the untagged one is not assumed.
+                let computed_tag = literal_variants.iter().flat_map(|vf| vf.iter()).any(|(k, t)| {
+                    is_literal_tag(t)
+                        && field_expr(k).is_some_and(|e| {
+                            !matches!(e, Expr::StringLit(..)) && extract_int_key(e).is_none()
+                        })
+                });
+                if chosen.is_none() && has_untagged_record && computed_tag {
+                    return Ok(None);
+                }
                 if chosen.is_none() && (literal_variants.is_empty() || has_untagged_record) {
                     // No discriminant variant matches. Try structural matching against the others: check
                     // the object literal
