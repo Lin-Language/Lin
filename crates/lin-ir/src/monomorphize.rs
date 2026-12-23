@@ -5149,6 +5149,13 @@ fn widen_value_to_type(v: &mut TypedExpr, target: &Type) {
     }
 }
 
+/// A copy of `def` with its type parameters instantiated as `subs` says.
+pub(crate) fn specialise(def: &TypedExpr, subs: &HashMap<u32, Type>) -> TypedExpr {
+    let mut spec = def.clone();
+    subst_expr(&mut spec, subs);
+    spec
+}
+
 fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     let mut view: Option<(Type, Type)> = None;
     if let TypedExpr::Index { object, key, result_type, .. } = &*expr {
