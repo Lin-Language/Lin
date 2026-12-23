@@ -1257,6 +1257,20 @@ unsafe fn lin_map_set_slow(map: *mut LinMap, key: *mut LinString, val: *const Ta
     }
 }
 
+/// The address of the string stored under `key`, for appending to it in place; null when the entry
+/// is absent or holds something else.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_string_slot(map: *const LinMap, key: *const LinString) -> *mut *mut LinString {
+    let value = lin_map_get(map, key);
+    if value.is_null() || (*value).tag != crate::tagged::TAG_STR {
+        return std::ptr::null_mut();
+    }
+    let vk = (*map).value_kind;
+    let khash = hash_string_key(key);
+    let slot = (*map).slots.add(find_slot_string(map, key, khash) * slot_stride(vk));
+    slot.add(SLOT_VAL_OFF + if vk == VKIND_MIXED { std::mem::offset_of!(TaggedVal, payload) } else { 0 }) as *mut *mut LinString
+}
+
 /// Look up `key` (String map). Returns borrowed pointer or null if absent.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_get(map: *const LinMap, key: *const LinString) -> *const TaggedVal {

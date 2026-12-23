@@ -932,6 +932,44 @@ print("${parseInt32(part)} ${part} ${parseInt32(substring(s, 3, 5))}")
     );
 }
 
+#[test]
+fn test_pad_counts_code_points_and_repeats_the_pad() {
+    let out = run(r#"
+import { print } from "std/io"
+import { padStart, padEnd } from "std/string"
+
+print(padStart("7", 4, "0"))
+print(padEnd("é", 4, "日本"))
+print(padStart("🙂", 6, "a-é"))
+print(padEnd("abc", 2))
+print(padStart("", 3))
+print(padEnd("x", 5, ""))
+"#);
+    assert_eq!(out, vec!["0007", "é日本日", "a-éa-🙂", "abc", "   ", "x"]);
+}
+
+#[test]
+fn test_pad_allocates_only_its_result() {
+    let program = |n: u32| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ padStart, padEnd }} from "std/string"
+import {{ length }} from "std/array"
+
+var total = 0
+val words = ["a", "bc"]
+range(0, {n}).for(i => total = total + length(padStart(words[i % 2], 12, "0")) + length(padEnd(words[i % 2], 12)))
+print(total)
+"#
+        )
+    };
+    let Some((_, small)) = leak_counts_with_leak_runtime_env(&program(1000), "pad_small", &[]) else { return };
+    let (_, large) = leak_counts_with_leak_runtime_env(&program(2000), "pad_large", &[]).unwrap();
+    assert!(large - small <= 2100, "two pads per iteration allocated {} times in 1000 iterations", large - small);
+}
+
 const ALIASED_APPEND_SRC: &str = r##"import { print } from "std/io"
 import { range, for, reduce, length, map } from "std/iter"
 import { push } from "std/array"
@@ -1222,6 +1260,41 @@ print("${length(f("", 0))}")
   else f(i + 1, "${s}l ${i}\n")
 print("${length(f(0, ""))}")
 "##),
+        ("nullable_var", r##"val f = (n: Int32): String | Null =>
+  var s: String | Null = null
+  range(0, n).for(i => s = "${s ?? ""}x")
+  return s
+print("${length(f(1000) ?? "")}")
+"##),
+        ("nullable_narrowed", r##"val f = (n: Int32): String | Null =>
+  var s: String | Null = null
+  range(0, n).for(i =>
+    if s == null then
+      s = "y"
+    else
+      s = "${s}x"
+  )
+  return s
+print("${length(f(1000) ?? "")}")
+"##),
+        ("nullable_top", r##"var s: String | Null = null
+range(0, 1000).for(i => s = "${s ?? ""}x")
+print("${length(s ?? "")}")
+"##),
+        ("map_entry", r##"val f = (m: { String: String }, k: String, n: Int32): Null =>
+  range(0, n).for(i => m[k] = "${m[k] ?? ""}x")
+val m: { String: String } = {}
+f(m, "a", 1000)
+print("${length(m["a"] ?? "")}")
+"##),
+        ("record_top", r##"val r: R = { "s": "" }
+range(0, 1000).for(i => r["s"] = "${r["s"]}x")
+print("${length(r["s"])}")
+"##),
+        ("map_entry_top", r##"val m: { String: String } = {}
+range(0, 1000).for(i => m["a"] = "${m["a"] ?? ""}${i}")
+print("${length(m["a"] ?? "")}")
+"##),
         ("two_appends", r##"var s = ""
 var t = ""
 range(0, 1000).for(i =>
@@ -1299,6 +1372,56 @@ range(0, 4).for(i => maybe("m${i}", i))
         r##"1 m10123456789abcdef"##,
         r##"m2 m20123456789abcdef"##,
         r##"3 m30123456789abcdef"##,
+    ];
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+/// Entries of a map and nullable variables that alias, or hold a different string from the one read.
+#[test]
+fn test_appending_to_map_entries_and_nullable_strings_leaves_other_holders_alone() {
+    let src = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push } from "std/array"
+import { join } from "std/string"
+
+val run = (m: { String: String }, mixed: { String: String | Int32 }, n: Int32): Null =>
+  val held: String[] = []
+  val alias = m
+  var s: String | Null = null
+  var t: String | Null = "lit"
+  range(0, n).for(i =>
+    val old = m["a"]
+    m["a"] = "${m["a"] ?? ""}é"
+    m["b"] = "${m["a"]}|"
+    push(held, old ?? "-")
+    push(held, m["b"] ?? "-")
+    alias["a"] = "${alias["a"] ?? ""}y"
+    s = "${s ?? ""}a"
+    t = s
+    s = "${s ?? ""}b"
+    push(held, t ?? "-")
+    val read = () => s
+    s = "${s ?? ""}${s ?? ""}"
+    push(held, read() ?? "-")
+    mixed["a"] = "${mixed["a"] ?? ""}m"
+    mixed["n"] = 1
+    mixed["n"] = "${mixed["n"] ?? ""}m"
+    val key = m["k"] ?? "k"
+    m[key] = "${key}z"
+  )
+  print(held.join(","))
+  print("${m["a"] ?? "-"} ${m["b"] ?? "-"} ${m["k"] ?? "-"} ${m["kz"] ?? "-"}")
+  print("${mixed["a"] ?? "-"} ${mixed["n"] ?? "-"} ${s ?? "-"} ${t ?? "-"}")
+
+run({}, {}, 3)
+"##;
+    let want = vec![
+        "-,é|,a,abab,éy,éyé|,ababa,abababababab,éyéy,éyéyé|,ababababababa,abababababababababababababab",
+        "éyéyéy éyéyé| kz kzz",
+        "mmm 1m abababababababababababababab ababababababa",
     ];
     assert_eq!(run(src), want);
     if let Some(out) = run_asan_case(src, true, true) {

@@ -6414,16 +6414,24 @@ val run = (xs: Float64[]): Null =>
   )
   print(n)
   return null
-// A callback parameter inferred from an `AnyVal` element is not checked, so a list passed on
-// that way keeps its tagged storage.
-val firstRow = (rows: Float64[][]): Float64[] => rows[0]
+// A list pushed through an `AnyVal` view keeps its tagged storage under the list's element type.
+val keptRow = (rows: AnyVal): Float64[] =>
+  val kept: Float64[][] = []
+  val view: AnyVal = kept
+  push(view, rows[0])
+  return kept[0]
+val keptRows = (rows: AnyVal): Float64[][] =>
+  val kept: Float64[][][] = []
+  val view: AnyVal = kept
+  push(view, rows)
+  return kept[0]
 val eachRow = (rows: Float64[][]): Null => rows.for(r => run(r))
 writeFile("JSONPATH", "{\"row\": [[1, 2.5, 3]], \"packed\": [1.0, 2.5, 3.0], \"rows\": [[4, 0.5]], \"rec\": {\"v\": [3.5, 1.5]}}")
 val doc: AnyVal = readJson("JSONPATH")
 val raw: AnyVal = doc["row"]
-[raw].for(x => run(firstRow(x)))
+run(keptRow(raw))
 val rows: AnyVal = doc["rows"]
-[rows].for(x => eachRow(x))
+eachRow(keptRows(rows))
 val rec: AnyVal = doc["rec"]
 match rec
   is Rec => run(rec["v"])
@@ -6471,7 +6479,7 @@ val large = (xs: Row): Null =>
     return "${acc}${x}:${if c > 10.0 then c / 2.0 else c * 2.0 + a + b};"
   ))
   return null
-[raw].for(x => large(firstRow(x)))
+large(keptRow(raw))
 large(built)
 large([1.5, 2.0])
 val mutate = (xs: Row): Null =>
@@ -6654,6 +6662,7 @@ print(fold([1, 2, 3], 1.5, (a: Float64, x: Int32): Float64 => a + x))
 /// Each case iterates a row that is still tagged under its `Int64[]` type, and the callback narrows
 /// the list holding it, which packs the row under the loop.
 const NARROWED_DURING_ITERATION: &str = r#"import { print } from "std/io"
+import { push } from "std/array"
 import { map, filter, reduce, for, while, some, every, find } from "std/iter"
 import { sort } from "std/array"
 type Rows = Int64[][]
@@ -6661,14 +6670,17 @@ type Narrow = Int32[][]
 val one: AnyVal = 1
 val zero: Int64 = 0
 val fresh = (): AnyVal => [[3, one, 2]]
-// A callback parameter inferred from an `AnyVal` element is not checked, which leaves a tagged list
-// under a number list type.
+// A list pushed through an `AnyVal` view keeps its tagged storage under the list's element type.
 val rowOf = (v: AnyVal): Int64[] =>
-  val first = (rows: Int64[][]): Int64[] => rows[0]
-  return [v].map(x => first(x))[0]
+  val kept: Int64[][] = []
+  val view: AnyVal = kept
+  push(view, v[0])
+  return kept[0]
 val rowsOf = (v: AnyVal): Int64[][] =>
-  val all = (rows: Int64[][]): Int64[][] => rows
-  return [v].map(x => all(x))[0]
+  val kept: Int64[][][] = []
+  val view: AnyVal = kept
+  push(view, v)
+  return kept[0]
 "#;
 
 #[test]
@@ -6832,6 +6844,54 @@ fn test_sum_type_results_of_combinators_in_generic_wrappers() {
     assert_eq!(run_asan_case(&local, false, false), Some(out), "local");
 }
 
+#[test]
+fn test_sort_comparator_sees_the_same_pairs_and_stays_stable() {
+    let out = run(r#"
+import { print } from "std/io"
+import { map } from "std/iter"
+import { sort, push } from "std/array"
+import { join, at } from "std/string"
+
+val calls: String[] = []
+val words = ["d1", "b1", "c1", "a1", "b2", "a2", "e1"]
+val sorted = words.sort((a, b) =>
+  push(calls, "${a}:${b}")
+  return if at(a, 0) < at(b, 0) then -1 else if at(a, 0) > at(b, 0) then 1 else 0
+)
+print(sorted.join(" "))
+print(calls.join(" "))
+print(words.join(" "))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "a1 a2 b1 b2 c1 d1 e1",
+            "d1:b1 c1:a1 b2:a2 b1:a1 b1:c1 d1:c1 a2:e1 b2:e1 a1:a2 b1:a2 b1:b2 c1:b2 c1:e1 d1:e1",
+            "d1 b1 c1 a1 b2 a2 e1",
+        ]
+    );
+}
+
+#[test]
+fn test_sorting_strings_does_not_allocate_per_comparison() {
+    let program = |n: u32| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ range, map }} from "std/iter"
+import {{ sort, length }} from "std/array"
+
+val words = range(0, {n}).map(i => "w${{(i * 7919) % {n}}}")
+val sorted = words.sort((a, b) => if a < b then -1 else if a > b then 1 else 0)
+print(length(sorted))
+"#
+        )
+    };
+    let Some((_, small)) = leak_counts_with_leak_runtime_env(&program(1024), "sort_small", &[]) else { return };
+    let (_, large) = leak_counts_with_leak_runtime_env(&program(2048), "sort_large", &[]).unwrap();
+    assert!(large - small < 4096, "sorting 1024 more strings allocated {} more times", large - small);
+}
+
 // `concat` of two lists of one element type is a list of that type, built at the width expected (#1073).
 #[test]
 fn test_concat_of_one_element_type_is_a_list_of_it() {
@@ -6887,6 +6947,20 @@ run()
         assert_eq!(out, want);
     }
     assert_eq!(run_asan_case(src, false, false), Some(want));
+}
+
+#[test]
+fn test_loop_over_an_empty_literal_element_type_builds() {
+    let out = run(r#"import { print } from "std/io"
+import { for, iterOf } from "std/iter"
+import { push } from "std/array"
+val out: Int32[] = []
+val same = <T>(a: T[]): T[] => a
+same([]).for(x => out.push(x))
+iterOf([]).for(x => out.push(x))
+print(out)
+"#);
+    assert_eq!(out, vec!["[]"]);
 }
 
 const SHORT_CIRCUIT_AND_SLICING: &str = r#"import { print } from "std/io"
@@ -7011,14 +7085,14 @@ print(out)
     assert_eq!(run_rc_strict(src), [r#"["a!", "c!"]"#]);
 }
 
-/// A row passed on through an unchecked callback parameter keeps its tagged storage.
+/// A row pushed through an `AnyVal` view keeps its tagged storage under the list's element type.
 #[test]
 fn test_combinators_read_tagged_rows_under_record_and_number_types() {
     let json_path = workspace_root().join("target/tagged_rows_combinators.json");
     let src = r#"import { print } from "std/io"
 import { writeFile, readJson } from "std/fs"
-import { for, find, take, drop, filter, dedup, pairwise, sliding, intersperse, takeWhile } from "std/iter"
-import { zip } from "std/array"
+import { find, take, drop, filter, dedup, pairwise, sliding, intersperse, takeWhile } from "std/iter"
+import { zip, push } from "std/array"
 type R = { "a": Int32 }
 val records = (xs: R[]): Null =>
   print(xs.take(2))
@@ -7036,10 +7110,18 @@ writeFile("JSONPATH", "{\"r\": [[{\"a\": 1, \"b\": 5}, {\"a\": 1}, {\"a\": 2}]],
 val doc: AnyVal = readJson("JSONPATH")
 val rows: AnyVal = doc["r"]
 val nums: AnyVal = doc["n"]
-val recordRow = (g: R[][]): R[] => g[0]
-val numberRow = (g: Float64[][]): Float64[] => g[0]
-[rows].for(x => records(recordRow(x)))
-[nums].for(x => numbers(numberRow(x)))
+val recordRow = (v: AnyVal): R[] =>
+  val kept: R[][] = []
+  val view: AnyVal = kept
+  push(view, v[0])
+  return kept[0]
+val numberRow = (v: AnyVal): Float64[] =>
+  val kept: Float64[][] = []
+  val view: AnyVal = kept
+  push(view, v[0])
+  return kept[0]
+records(recordRow(rows))
+numbers(numberRow(nums))
 "#
     .replace("JSONPATH", &json_path.display().to_string());
     let out = run(&src);

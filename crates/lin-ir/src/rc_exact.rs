@@ -686,7 +686,7 @@ impl Sink<'_> {
     }
 }
 
-fn successors(term: &Terminator) -> Vec<BlockId> {
+pub(crate) fn successors(term: &Terminator) -> Vec<BlockId> {
     match term {
         Terminator::Jump(b) => vec![*b],
         Terminator::CondJump { then_block, else_block, .. } => vec![*then_block, *else_block],

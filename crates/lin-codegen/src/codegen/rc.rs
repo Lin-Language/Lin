@@ -144,7 +144,7 @@ impl<'ctx> Codegen<'ctx> {
         });
     }
 
-    /// [`Self::map_write`] of a value boxed for the call, released by the caller afterwards. A fault
+    /// [`Self::map_write`] (also a record field set by name) of a value boxed for the call, released by the caller afterwards. A fault
     /// frees the box, and what it holds too when that is `whole`ly the box's own.
     pub(crate) fn map_write_boxed(&mut self, f: FunctionValue<'ctx>, args: &[inkwell::values::BasicMetadataValueEnum<'ctx>], boxed: Option<BasicValueEnum<'ctx>>, whole: bool) {
         let mut items = self.unwind_before_consume.clone();

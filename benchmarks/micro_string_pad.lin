@@ -1,0 +1,13 @@
+// Micro: `padStart` / `padEnd` on short strings, as in formatting a table.
+import { print } from "std/io"
+import { toString, padStart, padEnd } from "std/string"
+import { length } from "std/array"
+import { for, range, map } from "std/iter"
+
+val words = range(0, 1000).map(i => "key-${i}")
+var total = 0
+range(0, 10000000).for(i =>
+  val word = words[i % 1000]
+  total = total + length(padStart(word, 12, "0")) + length(padEnd(word, 12))
+)
+print(toString(total))

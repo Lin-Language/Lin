@@ -36,6 +36,15 @@ pub(crate) struct TypeParamGuard {
     pub(crate) rigid: Vec<(u32, String)>,
 }
 
+fn reads_slot(expr: &TypedExpr, slot: usize) -> bool {
+    if matches!(expr, TypedExpr::LocalGet { slot: s, .. } if *s == slot) {
+        return true;
+    }
+    let mut found = false;
+    super::thread_globals::for_each_child(expr, &mut |child| found = found || reads_slot(child, slot));
+    found
+}
+
 impl Checker {
 
     /// Bind a generic function's type parameters into the type-decl environment so bare `T`
@@ -537,6 +546,7 @@ impl Checker {
         };
         let type_params_ext: Vec<String> = type_params.iter().cloned().chain(rec_tps.iter().map(|(_, n)| n.clone())).collect();
         let type_params: &[String] = &type_params_ext;
+        let known_params = self.callback_known_params.take();
         let type_param_guard = self.bind_type_params(type_params, fn_name, span);
         // Held to the end of the function so the body AND the declared-return check see the
         // type params as rigid (#508); dropped on every exit path.
@@ -611,6 +621,8 @@ impl Checker {
                 lit_ty
             } else if let Some(p) = sig_param {
                 p.clone()
+            } else if let Some(Some(known)) = known_params.as_ref().and_then(|k| k.get(i)) {
+                known.clone()
             } else {
                 self.env.fresh_type_var()
             };
@@ -1153,7 +1165,9 @@ impl Checker {
                     }
                 }
             } else if i < expected_params.len()
-                && (!matches!(expected_params[i], Type::TypeVar(_))
+                // A `Never` element (an empty literal) types nothing: left as `Never` it would
+                // reach lowering as a value with no representation.
+                && (!matches!(expected_params[i], Type::TypeVar(_) | Type::Never)
                     || matches!(expected_params[i], Type::TypeVar(n) if crate::compat::is_rigid_type_param(n)))
             {
                 // A rigid type parameter of the enclosing generic body (#508) is a known type too:
@@ -1620,6 +1634,12 @@ impl Checker {
         } else if matches!(expected_ret, Type::TypeVar(id)
             if *id >= 9001 && *id != u32::MAX)
             && (!matches!(body_ty, Type::TypeVar(_))
+                // Not an `AnyVal` that only stands for an operation on a parameter still to be
+                // solved (`n => n + 1`): that must leave the generic uninferred.
+                || (body_ty.is_any_val() && !self.lenient_json
+                    && !typed_params.iter().any(|p| {
+                        super::call::contains_unsolved_type_var(&p.ty) && reads_slot(&typed_body, p.slot)
+                    }))
                 || matches!(body_ty, Type::TypeVar(id) if self.is_numeric_tv(id) || (!self.lenient_json && crate::compat::is_rigid_type_param(id))))
         {
             // (The enclosing generic's own rigid type parameter counts as a concrete body type in user code, so
