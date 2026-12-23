@@ -119,6 +119,8 @@ pub unsafe extern "C" fn lin_array_alloc(initial_cap: u64) -> *mut LinArray {
     (*ptr).len = 0;
     (*ptr).cap = cap;
     (*ptr).elem_drop = std::ptr::null();
+    // A tagged list keeps its element shape here (`shape`).
+    (*ptr).elem_named_desc = std::ptr::null();
     let elem_layout = array_elem_layout(cap);
     (*ptr).data = alloc(elem_layout) as *mut LinArrayElem;
     ptr
@@ -1995,6 +1997,7 @@ pub unsafe extern "C-unwind" fn lin_array_slice_tagged(arr: *const LinArray, sta
         // immutable cached static, which must never be freed) and frees only the shell.
         crate::tagged::lin_tagged_free_box(tv as *mut u8);
     }
+    crate::shape::copy_list_shape(out, arr);
     out
 }
 
@@ -2256,6 +2259,9 @@ pub unsafe extern "C-unwind" fn lin_array_concat_dyn(a: *const u8, b: *const u8)
     }
     append_tagged(out, la);
     append_tagged(out, lb);
+    if !la.is_null() && !lb.is_null() && crate::shape::list_shape(la) == crate::shape::list_shape(lb) {
+        crate::shape::copy_list_shape(out, la);
+    }
     alloc_tagged(TAG_ARRAY, out as u64)
 }
 
@@ -2935,6 +2941,7 @@ pub unsafe extern "C" fn lin_array_alloc_null(len: u64) -> *mut LinArray {
     (*ptr).len = len;
     (*ptr).cap = cap;
     (*ptr).elem_drop = std::ptr::null();
+    (*ptr).elem_named_desc = std::ptr::null();
     let elem_layout = array_elem_layout(cap);
     let data = alloc_zeroed(elem_layout) as *mut LinArrayElem;
     (*ptr).data = data;

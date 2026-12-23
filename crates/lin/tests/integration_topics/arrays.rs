@@ -6888,3 +6888,234 @@ run()
     }
     assert_eq!(run_asan_case(src, false, false), Some(want));
 }
+
+#[test]
+fn test_anyval_store_of_a_list_is_read_at_the_typed_width() {
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "a list of another width pushed into and set in a record list field",
+            r##"import { print } from "std/io"
+import { push, set } from "std/array"
+type R = { "n": Int64[], "d": Float64[] }
+val typed: R[] = [{ "n": [7], "d": [7.0] }]
+val view: AnyVal = typed
+push(view, { "n": [3, 4], "d": [1, 2] })
+print("${typed[1]["n"][0]} ${typed[1]["d"][1]}")
+set(view, 0, { "n": [5], "d": [3] })
+print("${typed[0]["n"][0]} ${typed[0]["d"][0]}")
+view[0] = { "n": [6], "d": [4] }
+print("${typed[0]["n"][0]} ${typed[0]["d"][0]}")
+"##,
+            &["3 2.0", "5 3.0", "6 4.0"],
+        ),
+        (
+            "lists and maps of lists",
+            r##"import { print } from "std/io"
+import { push } from "std/array"
+val m: Int64[][] = [[1]]
+val v: AnyVal = m
+push(v, [3, 4])
+v[0] = [5, 6]
+print("${m[1][0]} ${m[0][1]} ${m}")
+val mm: { String: Int64[] } = { "a": [1] }
+val vm: AnyVal = mm
+vm["b"] = [8, 9]
+val b = mm["b"] ?? []
+print("${b[0]} ${b[1]}")
+val deep: Int64[][][] = [[[1]]]
+val dv: AnyVal = deep
+push(dv[0], [9])
+dv[0][0] = [7]
+print("${deep[0][1][0]} ${deep[0][0][0]}")
+"##,
+            &["3 6 [[5, 6], [3, 4]]", "8 9", "9 7"],
+        ),
+        (
+            "records and maps inside containers",
+            r##"import { print } from "std/io"
+import { push } from "std/array"
+type R = { "n": Int64[] }
+val m: { String: R } = { "a": { "n": [1] } }
+val v: AnyVal = m
+v["b"] = { "n": [3, 4] }
+match m["b"]
+  is Null => print("null")
+  else => print("ok ${m}")
+type Q = { "n": Int32, "s": String }
+val rows: Q[][] = [[{ "n": 1, "s": "a" }]]
+val rv: AnyVal = rows
+push(rv, [{ "s": "b", "n": 2 }])
+print("${rows[1][0]["n"]} ${rows[1][0]["s"]}")
+val maps: { String: Int32 }[] = [{ "k": 1 }]
+val mv: AnyVal = maps
+push(mv, { "k": 5 })
+print("${(maps[1]["k"] ?? 0) + 1}")
+val si: { String: Int32 } = { "a": 1 }
+val siv: AnyVal = si
+val two: AnyVal = 2.0
+siv["b"] = two
+print("${(si["b"] ?? 0) + 1}")
+"##,
+            &["ok {\"a\": {\"n\": [1]}, \"b\": {\"n\": [3, 4]}}", "2 b", "6", "3"],
+        ),
+        (
+            "nullable and union elements keep every member",
+            r##"import { print } from "std/io"
+import { push } from "std/array"
+val ss: (String | Null)[] = ["a"]
+val sv: AnyVal = ss
+push(sv, null)
+push(sv, "b")
+print(ss)
+val xs: (Int64 | String)[] = [1]
+val xv: AnyVal = xs
+push(xv, 2)
+push(xv, "s")
+print(xs)
+val fs: (Float64 | Null)[] = [1.0]
+val fv: AnyVal = fs
+push(fv, 2)
+print(fs)
+type R = { "n": Int32 }
+val rs: (R | Null)[] = [{ "n": 1 }]
+val rv: AnyVal = rs
+push(rv, { "n": 2.0 })
+push(rv, null)
+print(rs)
+"##,
+            &["[\"a\", null, \"b\"]", "[1, 2, \"s\"]", "[1.0, 2.0]", "[{\"n\": 1}, {\"n\": 2}, null]"],
+        ),
+        (
+            "copies, generics, threads and narrowing keep the element type",
+            r##"import { print } from "std/io"
+import { push, slice } from "std/array"
+import { concat } from "std/iter"
+import { async, await } from "std/async"
+type Strs = String[][]
+val raw: AnyVal = [["a"]]
+if raw is Strs then
+  push(raw, ["b"])
+  print(raw)
+else print("no")
+val ss: String[][] = [["x"], ["y"]]
+val part: String[][] = slice(ss, 0, 1)
+val joined: String[][] = concat(ss, ss)
+val pv: AnyVal = part
+push(pv[0], "q")
+print("${part} ${joined}")
+val box = <T>(x: T): AnyVal => x
+val go = () =>
+  val inner = box([["t"]])
+  push(inner[0], "u")
+  print(inner)
+  return 0
+val done = await(async(go))
+val deep: { String: { String: Int32[] } } = { "a": { "b": [1] } }
+val dv: AnyVal = deep
+dv["a"]["c"] = [2, 3]
+push(dv["a"]["b"], 4)
+print(deep)
+"##,
+            &[
+                "[[\"a\"], [\"b\"]]",
+                "[[\"x\", \"q\"]] [[\"x\", \"q\"], [\"y\"], [\"x\", \"q\"], [\"y\"]]",
+                "[[\"t\", \"u\"]]",
+                "{\"a\": {\"b\": [1, 4], \"c\": [2, 3]}}",
+            ],
+        ),
+    ];
+    for (name, src, expected) in cases {
+        assert_eq!(run(src), *expected, "{name}");
+    }
+}
+
+#[test]
+fn test_anyval_store_of_a_value_the_container_cannot_hold_faults() {
+    for (typed, store) in [
+        (r#"val t: { String: Int32 } = { "a": 1 }"#, r#"view["b"] = 2.5"#),
+        (r#"val t: { String: Int32 } = { "a": 1 }"#, r#"view["a"] = "s""#),
+        (r#"val t: { String: Int32 } = { "a": 1 }"#, r#"view["b"] = 5000000000"#),
+        (r#"val t: String[][] = [["a"]]"#, r#"push(view[0], 1.5)"#),
+        (r#"val t: String[][] = [["a"]]"#, r#"push(view, "s")"#),
+        (r#"val t: String[][] = [["a"]]"#, r#"view[0] = [1]"#),
+        (r#"val t: Int32[][] = [[1]]"#, r#"push(view, [1.5])"#),
+        (r#"val t: (String | Null)[] = ["a"]"#, r#"push(view, 1)"#),
+        (r#"type R = { "n": Int32 }
+val t: { String: R } = { "a": { "n": 1 } }"#, r#"view["b"] = { "n": "s" }"#),
+        (r#"type R = { "n": Int32 }
+val t: R[][] = [[{ "n": 1 }]]"#, r#"push(view, [{ "m": 1 }])"#),
+        (r#"type R = { "names": String[] }
+val t: R = { "names": ["a"] }"#, r#"push(view["names"], 1)"#),
+    ] {
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\n{typed}\nval view: AnyVal = t\n{store}\nprint(t)\n"
+        );
+        let err = run_expecting_fault(&src);
+        assert!(
+            err.contains("is not of the") && err.contains("type"),
+            "{typed} / {store}: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_a_container_viewed_more_widely_than_declared_does_not_compile() {
+    for wider in [
+        r#"val a: Int32[] = [1]
+val b: (Int32 | String)[] = a"#,
+        r#"val a: [Int32, Int32] = [1, 2]
+val b: (Int32 | String)[] = a"#,
+        r#"val a: { String: Int32 } = { "k": 1 }
+val b: { String: Int32 | Null } = a"#,
+        r#"val a: Int32[][] = [[1]]
+val b: (Int32 | String)[][] = a"#,
+    ] {
+        let (ok, out) = check_source(wider);
+        assert!(!ok, "{wider}: {out}");
+    }
+}
+
+#[test]
+fn test_caught_anyval_container_store_fault_does_not_leak() {
+    let prog = |rounds: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ push, length }} from "std/array"
+import {{ async, await }} from "std/async"
+import {{ range, for }} from "std/iter"
+type R = {{ "d": Float64[], "name": String }}
+range(0, {rounds}).for(i =>
+  val a = await(async(() =>
+    val m: {{ String: Int32 }} = {{ "a": i }}
+    val v: AnyVal = m
+    v["k${{i}}"] = "s${{i}}"
+    0
+  ))
+  val b = await(async(() =>
+    val l: String[][] = [["n${{i}}"]]
+    val v: AnyVal = l
+    push(v, ["x${{i}}", i])
+    length(l)
+  ))
+  val c = await(async(() =>
+    val t: R[] = [{{ "d": [1.0], "name": "n${{i}}" }}]
+    val v: AnyVal = t
+    push(v, {{ "d": [i], "name": "m${{i}}" }})
+    push(v, {{ "d": ["s${{i}}"], "name": "m${{i}}" }})
+    length(t)
+  ))
+  if i == 0 then print("${{a is Error}} ${{b is Error}} ${{c is Error}}")
+)
+"##
+        )
+    };
+    assert_eq!(run(&prog(1)), vec!["true true true"]);
+    if let Some(out) = run_asan_case(&prog(3), true, true) {
+        assert_eq!(out, vec!["true true true"]);
+    }
+    let few = live_allocs_with_leak_runtime(&prog(10), "anyval_container_store_a");
+    let many = live_allocs_with_leak_runtime(&prog(40), "anyval_container_store_b");
+    if let (Some(few), Some(many)) = (few, many) {
+        assert_eq!(few, many, "live allocations grow with the number of caught faults");
+    }
+}

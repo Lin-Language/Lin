@@ -119,6 +119,7 @@ unsafe fn clone_map(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
             }
         }
     }
+    crate::shape::copy_map_shape(dst, src);
     dst
 }
 
@@ -325,6 +326,7 @@ pub(crate) unsafe fn clone_array(src: *const LinArray) -> *mut LinArray {
         (*de).payload = cloned.payload;
     }
     (*dst).len = len;
+    crate::shape::copy_list_shape(dst, src);
     dst
 }
 

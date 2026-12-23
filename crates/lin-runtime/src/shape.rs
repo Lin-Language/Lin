@@ -569,3 +569,61 @@ pub unsafe extern "C" fn lin_shape_stamp(value: *const TaggedVal, shape: *const 
         stamp_value(shape, &*value);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STRING: Shape = Shape {
+        accepts: bits::STRING,
+        number: 0,
+        list: std::ptr::null(),
+        map: std::ptr::null(),
+        record: std::ptr::null(),
+    };
+    const STRINGS: Shape = Shape { accepts: bits::LIST, list: &STRING, ..STRING };
+    const STRING_MAP: Shape = Shape { accepts: bits::OBJECT, map: &STRING, ..STRING };
+
+    // Shapes are constants; the raw pointers only ever read them.
+    unsafe impl Sync for Shared {}
+    unsafe impl Send for Shared {}
+    #[derive(Clone, Copy)]
+    struct Shared(*mut LinArray, *mut LinMap);
+
+    #[test]
+    fn threads_may_stamp_the_same_containers() {
+        unsafe {
+            let list = crate::array::lin_array_alloc(4);
+            let map = crate::map::lin_map_alloc(0, crate::map::KEY_KIND_STRING);
+            let shared = Shared(list, map);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(move || {
+                        let shared = shared;
+                        let list_value = TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: shared.0 as u64 };
+                        let map_value = TaggedVal { tag: TAG_MAP, _pad: [0; 7], payload: shared.1 as u64 };
+                        for _ in 0..100 {
+                            lin_shape_stamp(&list_value, &STRINGS);
+                            lin_shape_stamp(&map_value, &STRING_MAP);
+                            assert_eq!(list_shape(shared.0), &STRING as *const Shape);
+                            assert_eq!(map_shape(shared.1), &STRING as *const Shape);
+                        }
+                    });
+                }
+            });
+            crate::array::lin_array_release(list);
+            crate::map::lin_map_release(map);
+        }
+    }
+
+    #[test]
+    fn a_frozen_container_is_not_stamped() {
+        unsafe {
+            let list = crate::array::lin_array_alloc(4);
+            crate::frozen::freeze_array(list);
+            let value = TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: list as u64 };
+            lin_shape_stamp(&value, &STRINGS);
+            assert!(list_shape(list).is_null());
+        }
+    }
+}
