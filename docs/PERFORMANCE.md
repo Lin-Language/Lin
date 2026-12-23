@@ -586,6 +586,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Open-coded array length** as a TBAA-tagged header load | codegen | #616 | |
 | **Bounds-check elision.** A forward dataflow proves `0 <= i < len` (also for `arrayAllocateFilled` lengths and range-for reads, with IRCE) and emits a plain load; this lets LLVM vectorise flat loops | `lin-ir/src/bounds_elide.rs` | `7bc94d4e`, `7dd2883f`, `bb36459b`, `ef1ce4ac` | nbody −10% |
 | **Cold out-of-bounds paths** are `noreturn` and TBAA-tagged so LICM hoists around them | codegen | `ede1f22a` | |
+| **Prefetch in record-list walks.** A `R[]` holds pointers to records, so a list in another order than allocation (after `sortBy`, a shuffle, churn) takes a miss per element. Where an element is read at a counter stepping by one (combinator loops, `range` index loops, `while`), the record 16 elements ahead is prefetched | `lin-ir/src/record_prefetch.rs`, codegen `compile_ir_prefetch_elem` | | sorted list of 1M records: 16.8 to 11.4 ns per element, with `String` fields 52 to 29; nothing measurable on lists in allocation order or of 1000 records |
 | **Positive-only indexing.** A negative index is out of bounds for reads and writes (`arr[-1]` faults; `.at(-1)` counts from the end), so a check is one unsigned compare | codegen, runtime | `65d951ec`, #909 | |
 | **Unchecked sum-array reads** where the array provably holds only packed nodes (literals, `map`/`push` builds, locals, module literals read by index, arrays handed only to read-only callees) | `lin-ir/src/array_form.rs` | #918 | bytecode 35 → 25 ms |
 | **Keep-packed sum arrays.** Sum array elements are stored as packed nodes, read zero-copy and inline, retained inline; assigning a node into a sum array keeps it packed | codegen, runtime | #680, #849, #832, #823 | `Shape[]` read+match 380 → 41 ms |
@@ -859,6 +860,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Splitting strings as a fused source | Not built: 1.07x | A loop rewritten with `indexOf` and the parse of a substring range matches `split` and indexing. |
 | Composing adjacent stream stages | Not built: ceiling 1.13x | Two extra stages cost 40 ns of 320 ns a line. |
 | Reading CSV rows by column index instead of building the row map | Not built: ceiling 1.3x | `recordRows({ columns })` against all columns; the rewrite needs every use of the row. |
+| Copying records into list order after `sortBy` (order-restoring output) | With the prefetch in place, a sorted-order copy gains nothing below ~1M records (they fit in cache). At 1M with numbers only it walks at 2.8 ns per element against 11.4, but the copy costs 31 ms and pays from the fourth walk; with `String` fields it walks at 26 against 28 and pays only after ~50 walks | Also doubles the records' memory and makes representation depend on the immutability fact. |
 | Multi-core RAPTOR queries | 3x faster but intermittently racy | Declined: breaks like-for-like comparison and needs the whole graph frozen. |
 
 ---

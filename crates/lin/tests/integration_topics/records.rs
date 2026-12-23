@@ -10750,3 +10750,91 @@ l.for(x => print(show(x)))
         ],
     );
 }
+
+// A walk of a record list hints the cache at an element some places ahead. The hint reads a pointer
+// from the list, so it must stay inside it at every length, for a list that grows during the walk and
+// for the inline form `frozen()` builds, which holds no pointers.
+#[test]
+fn test_walking_a_record_list_of_any_length() {
+    assert_union_case(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, for, filter, reduce, some, find, while } from "std/iter"
+import { sum, push, sortBy, length } from "std/array"
+import { frozen } from "std/async"
+type P = { "x": Int32, "name": String }
+val make = (n: Int32): P[] => range(0, n).map(i => { "x": i, "name": "n${i}" }).sortBy(p => (p["x"] * 7) % 41)
+val walks = (xs: P[]): String =>
+  var seen = 0
+  xs.for(p => seen = seen + p["x"])
+  var i = 0
+  var counted = 0
+  while(() =>
+    if i >= xs.length() then return false
+    counted = counted + xs[i]["x"]
+    i = i + 1
+    return true
+  )
+  val offset = range(0, xs.length() / 2).reduce(0, (a, k) => a + xs[k + xs.length() / 2]["x"])
+  val big = xs.filter(p => p["x"] > 3).length()
+  return "${xs.reduce(0, (a, p) => a + p["x"])} ${xs.map(p => length(p["name"])).sum()} ${seen} ${counted} ${big} ${xs.some(p => p["x"] == 39)}"
+range(0, 5).for(k =>
+  val n = [0, 1, 16, 17, 40][k]
+  print(walks(make(n)))
+  val f = frozen(make(n))
+  print(walks(f))
+)
+val grows = make(20)
+grows.for(p => if p["x"] < 20 then push(grows, { "x": p["x"] + 100, "name": "late" }))
+print("${grows.length()} ${grows.reduce(0, (a, p) => a + p["x"])}")
+"#,
+        &[
+            "0 0 0 0 0 false",
+            "0 0 0 0 0 false",
+            "0 2 0 0 0 false",
+            "0 2 0 0 0 false",
+            "120 38 120 120 12 false",
+            "120 38 120 120 12 false",
+            "136 41 136 136 13 false",
+            "136 41 136 136 13 false",
+            "780 110 780 780 36 true",
+            "780 110 780 780 36 true",
+            "40 2380",
+        ],
+    );
+}
+
+#[test]
+fn test_record_walks_prefetch_and_other_reads_do_not() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, reduce, while } from "std/iter"
+import { length } from "std/array"
+type P = { "x": Int32 }
+val reduced = (xs: P[]): Int32 => xs.reduce(0, (a, p) => a + p["x"])
+val ranged = (xs: P[]): Int32 => range(1, xs.length()).reduce(0, (a, i) => a + xs[i]["x"])
+val looped = (xs: P[]): Int32 =>
+  var i = 0
+  var t = 0
+  while(() =>
+    t = t + xs[i]["x"]
+    i = i + 1
+    return i < xs.length()
+  )
+  return t
+val random = (xs: P[], k: Int32): Int32 => xs[k]["x"]
+val numbers = (xs: Int32[]): Int32 => xs.reduce(0, (a, x) => a + x)
+val rows: P[] = [{ "x": 1 }, { "x": 2 }]
+print("${reduced(rows)} ${ranged(rows)} ${looped(rows)} ${random(rows, 1)} ${numbers([1, 2])}")
+"#,
+    );
+    for walk in ["reduced", "ranged", "looped"] {
+        let f = ir_function(&ir, walk);
+        assert!(f.contains("@llvm.prefetch"), "{walk} does not prefetch:\n{f}");
+    }
+    for other in ["random", "numbers"] {
+        let f = ir_function(&ir, other);
+        assert!(!f.contains("@llvm.prefetch"), "{other} prefetches:\n{f}");
+    }
+}
