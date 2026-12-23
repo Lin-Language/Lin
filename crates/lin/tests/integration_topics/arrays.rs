@@ -8290,6 +8290,32 @@ fn test_a_dynamic_value_stored_by_a_call_is_checked_element_by_element() {
     }
 }
 
+// The result of an `(AnyVal) => AnyVal` call is an `AnyVal` like any other, so it is checked where it
+// is stored or bound, whatever expression hands it on.
+#[test]
+fn test_the_result_of_an_anyval_call_is_checked_like_an_anyval_variable() {
+    let header = format!("{CHECKED_STORE_HEADER}val any = (v: AnyVal): AnyVal => v\nval apply = (f: (AnyVal) => AnyVal, v: AnyVal): AnyVal => f(v)\n");
+    for src in [
+        "val a: Int32[][] = []\na.push(any([1, \"b\"]))",
+        "val a: Int32[][] = []\nval z = any([1, \"b\"])\npush(a, z)",
+        "val a: Int32[][] = []\nval c = true\na.push(if c then any([1, \"b\"]) else any([1]))",
+        "val a: Int32[][] = []\na.push(apply(any, [1, \"b\"]))",
+        "val m: { String: R[] } = {}\nm[\"k\"] = any([{ \"n\": \"z\" }])",
+        "val y: Int32[] = any([1, \"b\"])",
+        "val h: Function = any\nval a: Int32[][] = []\na.push(h([1, \"b\"]))",
+    ] {
+        let err = run_expect_err(&format!("{header}{src}\n"));
+        assert!(err.contains("Runtime error: an AnyVal value used as"), "{src}\n{err}");
+    }
+    for src in [
+        "val a: R[] = [{ \"n\": 1 }]\na[0] = any({ \"n\": 2 })",
+        "val y: R = any({ \"n\": 2 })",
+    ] {
+        let err = run_expect_err(&format!("{header}{src}\n"));
+        assert!(err.contains("got AnyVal"), "{src}\n{err}");
+    }
+}
+
 // A list that was a `String[]` is not walked again; one that was wider still is.
 #[test]
 fn test_a_list_held_as_anyval_is_accepted_as_strings_only_when_it_holds_strings() {

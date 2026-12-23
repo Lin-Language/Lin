@@ -925,26 +925,15 @@ impl Checker {
 
         let (mut typed_args, mut result_type) = match &func_ty {
             Type::Function { params, ret, required, .. } => {
-                // Opaque `Function` annotation (resolve.rs: `func([TypeVar(MAX)], TypeVar(MAX))`):
-                // a bare `Function` type means "any function" — accept any arity and return a
-                // fresh inference var. This must NOT match a *concrete* signature that merely
-                // returns `AnyVal` (`TypeVar(MAX)`), e.g. `(): AnyVal` or `(path: String): AnyVal`:
-                // those have a KNOWN return type (AnyVal) that must flow through the AnyVal→concrete
-                // cast-hole gate (ADR-009), not be freshened into a permissive inference var.
-                // The opaque annotation is uniquely identified by having ≥1 param that is the
-                // AnyVal wildcard `TypeVar(MAX)` (a real signature never spells a param as AnyVal's
-                // sentinel — AnyVal params are written `AnyVal`, which is also TypeVar(MAX), but
-                // such functions take AnyVal IN and the freshen-return behaviour was only ever
-                // intended for the bare `Function` annotation). We therefore require a non-empty
-                // param list whose params are ALL TypeVar(MAX) AND a TypeVar(MAX) return.
-                // The legacy shape (all params + ret are the AnyVal wildcard) also covers a WRITTEN
-                // `(a: AnyVal, ...) => AnyVal` signature: that keeps the freshened return (callers
-                // rely on it flowing into concrete types) but its arity is still enforced (#347).
-                // Only the bare `Function` annotation (`is_opaque_function`) accepts any arity.
-                let legacy_all_anyval = !params.is_empty()
+                // All-`AnyVal` parameters and an `AnyVal` result: the shape of the bare `Function`
+                // annotation and of a written `(a: AnyVal, ...) => AnyVal` signature. Only the bare
+                // annotation (`is_opaque_function`) accepts any arity (#347). The result is an
+                // `AnyVal`, checked where it is used. The trusted stdlib instead takes it as its own
+                // declared type: its intrinsics have this shape and return what the caller declares.
+                let all_anyval = !params.is_empty()
                     && params.iter().all(|p| matches!(p, Type::TypeVar(n) if *n == u32::MAX))
                     && matches!(ret.as_ref(), Type::TypeVar(n) if *n == u32::MAX);
-                if legacy_all_anyval {
+                if all_anyval {
                     if !func_ty.is_opaque_function() {
                         if args.len() > params.len() {
                             return Err(Diagnostic::error(
@@ -979,7 +968,7 @@ impl Checker {
                         typed_args.push(typed);
                     }
                     self.in_tail_position = prev_tail;
-                    let result_type = self.env.fresh_type_var();
+                    let result_type = if self.lenient_json { self.env.fresh_type_var() } else { ret.as_ref().clone() };
                     return Ok(TypedExpr::Call {
                         func: Box::new(typed_func),
                         args: typed_args,
