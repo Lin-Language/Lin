@@ -69,6 +69,13 @@ const _: () = {
     assert!(core::mem::size_of::<LinArrayElem>() == core::mem::size_of::<crate::tagged::TaggedVal>());
     assert!(core::mem::offset_of!(LinArrayElem, tag) == 0);
     assert!(core::mem::offset_of!(LinArrayElem, payload) == 8);
+    // Generated code reads these header fields itself.
+    assert!(core::mem::offset_of!(LinArray, elem_tag) == 4);
+    assert!(core::mem::offset_of!(LinArray, _pad3) == 5);
+    assert!(core::mem::offset_of!(LinArray, len) == 8);
+    assert!(core::mem::offset_of!(LinArray, data) == 24);
+    assert!(core::mem::offset_of!(LinArray, elem_named_desc) == 48);
+    assert!(core::mem::size_of::<LinArrayElem>() == 16);
 };
 
 unsafe fn array_elem_layout(cap: u64) -> Layout {

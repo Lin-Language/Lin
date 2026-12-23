@@ -817,6 +817,16 @@ pub(crate) fn coerce_tuple_field_to_flat(t: Temp, value_ty: &Type, field_ty: Opt
     t
 }
 
+/// Whether `SealedArrayFieldGet` can read a field of type `field` out of an element: a scalar, a pointer
+/// held in the record, or a boxed union, borrowed from its tagged slot.
+pub(crate) fn field_readable_in_place(field: &Type) -> bool {
+    use lin_check::classify::{classify, TypeClass};
+    field.is_flat_scalar()
+        || matches!(field, Type::Bool)
+        || field.is_sealed_heap_field()
+        || (field.is_sealed_tagged_field() && matches!(classify(field), TypeClass::Boxed(_)))
+}
+
 /// FUSED `arr[i].field` / `arr[i]["field"]` over a SEALED-RECORD ARRAY (Stage 3). When `object`
 /// is `Index{ array, key }` with `array` an all-scalar sealed-record array, and `field` is a SCALAR
 /// field of the element record, emit a single `SealedArrayFieldGet` (a constant-offset load from the
@@ -836,10 +846,8 @@ pub(crate) fn try_lower_sealed_array_field(
     if !is_sealed_scalar_array(&arr_ty) {
         return None;
     }
-    // Determine whether the field is a scalar or a heap pointer. Scalars are RC-free;
-    // heap fields (String, Array, FixedArray, Map, nested sealed record) are BORROWED interior
-    // pointers — the caller must Retain them into an owned reference. Non-field keys and
-    // non-sealed-heap-field types fall back to the generic (materialization) path.
+    // Scalars are RC-free; anything else read in place is borrowed from the element, and `rc_insert`
+    // takes the reader's own reference. A non-field key falls back to materialising the element.
     let concrete_field_ty = match &arr_ty {
         Type::Array(elem) => match elem.as_ref() {
             Type::Object { fields, .. } => fields.get(field).cloned(),
@@ -848,9 +856,7 @@ pub(crate) fn try_lower_sealed_array_field(
         _ => None,
     };
     let concrete_field_ty = concrete_field_ty?;
-    let scalar = concrete_field_ty.is_flat_scalar() || matches!(concrete_field_ty, Type::Bool);
-    let heap_field = concrete_field_ty.is_sealed_heap_field();
-    if !(scalar || heap_field) {
+    if !field_readable_in_place(&concrete_field_ty) {
         return None;
     }
     // Lower the index, then the (borrowed where possible) array base last — mirrors the Index
@@ -914,15 +920,7 @@ pub(crate) fn try_lower_packed_elem_field(
         _ => None,
     };
     let concrete_field_ty = concrete_field_ty?;
-    // SCALAR/Bool: a pure const-offset load, no RC. HEAP (String, Array, FixedArray, Map, nested
-    // sealed record): a const-offset `load ptr` yielding a BORROWED interior pointer (the array
-    // still owns it) — sound iff the result is RETAINED when it escapes the read (snapshot
-    // semantics), handled below. This covers all `is_sealed_heap_field` types, replacing the old
-    // scalar+String-only limit that forced a whole-struct materialization for every Array/record
-    // field access (the `retain_sealed_payload_fields` hotspot for Trip["stopTimes"]/["service"]).
-    let scalar = concrete_field_ty.is_flat_scalar() || matches!(concrete_field_ty, Type::Bool);
-    let heap_field = concrete_field_ty.is_sealed_heap_field();
-    if !(scalar || heap_field) {
+    if !field_readable_in_place(&concrete_field_ty) {
         return None;
     }
     // Read the field at its CONCRETE type (the const-offset load yields an unboxed scalar or

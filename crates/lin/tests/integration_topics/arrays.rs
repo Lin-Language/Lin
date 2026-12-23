@@ -10802,3 +10802,218 @@ fn test_combinators_over_a_window_match_the_window_made_first() {
         }
     }
 }
+
+/// Union fields of records in a list, read through a callback's element and as `list[i]["f"]`, and held
+/// while the record they came from is written. `n` records.
+fn union_field_read_program(n: u32) -> String {
+    format!(
+        r#"import {{ print }} from "std/io"
+import {{ for, range, map }} from "std/iter"
+import {{ push, length }} from "std/array"
+import {{ toString }} from "std/string"
+import {{ frozen }} from "std/async"
+
+type Cfg = {{ "n": Int32 | Null, "tag": String | Null, "list": Int32[] | Null, "any": AnyVal, "u": String | Int32 }}
+
+val make = (i: Int32): Cfg => {{
+  "n": if i % 3 == 0 then null else i,
+  "tag": if i % 2 == 0 then null else "t${{toString(i)}}",
+  "list": if i % 2 == 0 then [i] else null,
+  "any": "a${{toString(i)}}",
+  "u": if i % 2 == 0 then "u${{toString(i)}}" else i
+}}
+
+val sum = (cfgs: Cfg[]): Int32 =>
+  var out = 0
+  cfgs.for(c =>
+    val tag = c["tag"] ?? "none"
+    out = out + length(tag) + (c["n"] ?? 3) + length(toString(c["u"])) + length(toString(c["list"] ?? []))
+  )
+  return out
+
+val held = (cfgs: Cfg[]): String[] =>
+  val out: String[] = []
+  cfgs.for(c =>
+    val tag = c["tag"]
+    val u = c["u"]
+    val list = c["list"]
+    val any = c["any"]
+    cfgs.for(o =>
+      o["tag"] = "w${{toString(o["n"] ?? 0)}}"
+      o["u"] = "v${{toString(o["n"] ?? 0)}}"
+      o["list"] = [o["n"] ?? 0]
+      o["any"] = "b${{toString(o["n"] ?? 0)}}"
+    )
+    out.push("${{toString(tag)}} ${{toString(u)}} ${{toString(list)}} ${{toString(any)}}")
+  )
+  return out
+
+val cfgs: Cfg[] = range(0, {n}).map(make)
+print(toString(sum(cfgs)))
+val still = frozen(range(0, {n}).map(make))
+print(toString(sum(still)))
+print(toString(still.map(c => c["u"]).length()))
+var total = 0
+range(0, {n}).for(i =>
+  val before = cfgs[i]["tag"]
+  val beforeList = cfgs[i]["list"]
+  val alias = cfgs[i]
+  alias["tag"] = "new"
+  alias["list"] = [i, i]
+  total = total + length(toString(before)) + length(toString(beforeList))
+)
+print(toString(total))
+print(toString(held(cfgs).length()))
+print(held(cfgs)[0])"#
+    )
+}
+
+#[test]
+fn test_union_fields_read_in_place_outlive_a_write_of_their_record_under_asan() {
+    let n = 30u32;
+    let digits = |i: u32| i.to_string().len() as u32;
+    let sum: u32 = (0..n)
+        .map(|i| {
+            let tag = if i % 2 == 0 { 4 } else { 1 + digits(i) };
+            let count = if i % 3 == 0 { 3 } else { i };
+            let u = if i % 2 == 0 { 1 + digits(i) } else { digits(i) };
+            let list = if i % 2 == 0 { 2 + digits(i) } else { 2 };
+            tag + count + u + list
+        })
+        .sum();
+    let total: u32 = (0..n)
+        .map(|i| if i % 2 == 0 { 4 + 2 + digits(i) } else { 1 + digits(i) + 4 })
+        .sum();
+    let source = union_field_read_program(n);
+    let want = vec![
+        sum.to_string(),
+        sum.to_string(),
+        n.to_string(),
+        total.to_string(),
+        n.to_string(),
+        "w0 v0 [0] b0".to_string(),
+    ];
+    assert_eq!(run(&source), want);
+    if let Some(out) = run_asan_case(&source, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_union_fields_read_in_place_do_not_leak_per_element() {
+    let rounds = |n: u32| {
+        let program = union_field_read_program(6);
+        let defs = program.split("val cfgs: Cfg[] =").next().unwrap();
+        format!(
+            r#"{defs}val round = (i: Int32): Int32 =>
+  val cfgs: Cfg[] = range(0, 6).map(make)
+  return sum(cfgs) + held(cfgs).length()
+var total = 0
+range(0, {n}).for(i => total = total + round(i))
+print(toString(total > 0))"#
+        )
+    };
+    assert_no_per_call_leak(rounds, "union_field_read_in_place");
+}
+
+#[test]
+fn test_reading_a_union_field_of_a_record_in_a_list_copies_no_record() {
+    let ir = build_ir(&union_field_read_program(3));
+    let sum = ir_function(&ir, "sum");
+    assert!(!sum.contains("@lin_sealed_alloc(") && !sum.contains("@lin_obj_alloc("), "an element is copied:\n{sum}");
+}
+
+/// Stores into `Boolean[]`, which are inline for a plain list: also through a module value, a list
+/// given an element shape by a wider view, on another thread and into a frozen list.
+const BOOL_STORES: &str = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { arrayAllocateFilled, push } from "std/array"
+import { toString } from "std/string"
+import { frozen, async, await } from "std/async"
+
+val globalFlags: Boolean[] = arrayAllocateFilled(3, false)
+
+val mark = (xs: Boolean[], i: Int32): Null =>
+  xs[i] = true
+
+val grid = arrayAllocateFilled(5, false)
+range(0, 5).for(i => if i % 2 == 0 then grid[i] = true)
+print(toString(grid))
+grid[0] = false
+grid.push(true)
+grid[5] = false
+print(toString(grid))
+mark(globalFlags, 1)
+print(toString(globalFlags))
+val seen: AnyVal = grid
+mark(grid, 1)
+print(toString(seen))
+val holes: (Boolean | Null)[] = [null, true]
+val asFlags = arrayAllocateFilled(2, false)
+holes[0] = true
+print(toString(holes))
+val t = async(() =>
+  val own = arrayAllocateFilled(3, false)
+  mark(own, 2)
+  return own
+)
+print(toString(t.await()))
+val threads = (n: Int32): Null =>
+  val local = arrayAllocateFilled(n, false)
+  val t2 = async(() =>
+    mark(local, 1)
+    return local
+  )
+  print(toString(t2.await()))
+  print(toString(local))
+threads(2)
+val still = frozen(arrayAllocateFilled(2, false))
+mark(still, 0)
+print(toString(still))"#;
+
+#[test]
+fn test_boolean_array_stores_under_asan() {
+    let want = vec![
+        "[true, false, true, false, true]".to_string(),
+        "[false, false, true, false, true, false]".to_string(),
+        "[false, true, false]".to_string(),
+        "[false, true, true, false, true, false]".to_string(),
+        "[true, true]".to_string(),
+        "[false, false, true]".to_string(),
+        "[false, true]".to_string(),
+        "[false, false]".to_string(),
+        "[true, false]".to_string(),
+    ];
+    assert_eq!(run(BOOL_STORES), want);
+    if let Some(out) = run_asan_case(BOOL_STORES, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_boolean_array_store_is_inline() {
+    let ir = build_ir(BOOL_STORES);
+    assert!(ir.contains("bset_store"), "no inline store");
+}
+
+#[test]
+fn test_boolean_array_store_out_of_range_faults() {
+    for (index, message) in [("-1", "array index -1 out of bounds (len 2)"), ("2", "array index 2 out of bounds (len 2)")] {
+        let err = run_expecting_fault(&format!(
+            "val put = (xs: Boolean[], i: Int32): Null =>\n  xs[i] = true\nput([false, false], {index})\n"
+        ));
+        assert!(err.contains(message), "{err}");
+    }
+}
+
+#[test]
+fn test_boolean_array_store_into_a_read_only_copy_faults_under_asan() {
+    let source = r#"val any = (v: AnyVal): AnyVal => v
+val xs: (Boolean | String)[] = [true]
+val a = any(xs)
+if a is (Boolean)[] then
+  val t: Boolean[] = a
+  t[0] = false
+"#;
+    assert!(run_expecting_fault(source).contains("fromJson"));
+}

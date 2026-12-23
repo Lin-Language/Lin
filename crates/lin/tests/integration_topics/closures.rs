@@ -6202,6 +6202,9 @@ val callFn = (f: (Int32) => (Int32) => Int32, n: Int32): Int32 => f(n)(1)
 val callUnit = (f: (Null) => Null): Null => f(null)
 val widerResult = (f: (Int32) => Int32 | String, n: Int32): Int32 | String => f(n)
 val widerParam = (f: (String) => Int32, s: String): Int32 => f(s)
+val callLiteral = (f: (3) => Int32): Int32 => f(3)
+val callBigLiteral = (f: (3000000000) => Int64): Int64 => f(3000000000)
+val callLiteralResult = (f: (5) => 5): Int32 => f(5) + 0
 
 var seen: Int32[] = []
 var names: String[] = []
@@ -6220,6 +6223,9 @@ val adder = (n: Int32): (Int32) => Int32 => (m: Int32) => n + m + off
 val unit = (v: Null): Null => push(names, tag)
 val number = (n: Int32): Int32 => n + off
 val measure = (v: String | Int32): Int32 => length(toString(v)) + off
+val three = (n: 3): Int32 => n + off
+val big = (n: 3000000000): Int64 => n + 1
+val five = (n: 5): 5 => n
 
 var total = 0
 range(0, {n}).for(i =>
@@ -6234,6 +6240,8 @@ range(0, {n}).for(i =>
   val kept = callMap(keep, m)
   total = total + length(grown) + length(a) + (m["k"] ?? 0) + (kept["a"] ?? 0) + callFn(adder, i)
   total = total + length(toString(widerResult(number, i))) + widerParam(measure, s)
+  total = total + callLiteral(three) + callLiteralResult(five)
+  total = total + (if callBigLiteral(big) == 3000000001 then 1 else 0)
 )
 print("${{total}} ${{length(seen)}} ${{length(names)}}")
 print(toString(seen.length() + names.length()))"#
@@ -6247,7 +6255,7 @@ fn test_function_values_of_any_signature_called_through_the_typed_entry_under_as
     let total: u32 = (0..n)
         .map(|i| {
             let s = 1 + digits(i);
-            s + digits(i) + 2 + 2 + 7 + i + (i + 1 + 7) + digits(i + 7) + (s + 7)
+            s + digits(i) + 2 + 2 + 7 + i + (i + 1 + 7) + digits(i + 7) + (s + 7) + 10 + 5 + 1
         })
         .sum();
     let want = vec![format!("{total} {} {n}", 2 * n), (3 * n).to_string()];
@@ -6266,7 +6274,7 @@ fn test_function_values_of_any_signature_called_through_the_typed_entry_do_not_l
 #[test]
 fn test_calls_through_a_function_value_take_the_typed_entry_for_boxed_and_pointer_signatures() {
     let ir = build_ir(&typed_entry_program(3));
-    for caller in ["callNull", "callUnion", "callArr", "callMap", "callFn", "callUnit"] {
+    for caller in ["callNull", "callUnion", "callArr", "callMap", "callFn", "callUnit", "callLiteral", "callBigLiteral", "callLiteralResult"] {
         assert!(ir_function(&ir, caller).contains("%ir_typed("), "{caller} has no typed call");
     }
 }
