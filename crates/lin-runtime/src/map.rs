@@ -203,12 +203,17 @@ pub struct LinMap {
     /// `UInt64` key ≥ 2^63 is not shown negative. Set from `KEY_FLAG_UNSIGNED` in `lin_map_alloc`.
     /// Runtime-only (codegen never reads it; it only reads `value_kind` at +36).
     pub key_unsigned: u32,
-    /// +52  1 for a copy of parsed data made by `lin_view_as`, which a write faults on. Runtime-only.
+    /// +52  [`MAP_READ_ONLY`] and [`MAP_UNION_COPIES`], both set by `lin_view_as`. Runtime-only.
     pub read_only: u32,
     /// +56  The [`Shape`](lin_common::shape::Shape) of the values of a map viewed as `AnyVal`, or
     /// null (see `shape`). Runtime-only.
     pub shape: std::sync::atomic::AtomicPtr<lin_common::shape::Shape>,
 }
+
+/// A copy of parsed data, which a write faults on.
+pub(crate) const MAP_READ_ONLY: u32 = 1;
+/// Parsed data read as a union value: each such value is a copy of the map and may not be written.
+pub(crate) const MAP_UNION_COPIES: u32 = 2;
 
 /// OR-ed into `lin_map_alloc`'s `key_kind` argument by codegen for an unsigned-keyed map
 /// (`{ UInt64: V }` etc.); stripped into `LinMap::key_unsigned`.
@@ -1519,7 +1524,7 @@ pub unsafe extern "C" fn lin_map_get_tagged_key(map: *const LinMap, key: *const 
 /// dropped (unreachable for well-typed code).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set_tagged_key(map: *mut LinMap, key: *const TaggedVal, val: *const TaggedVal) {
-    if !map.is_null() && (*map).read_only != 0 {
+    if !map.is_null() && (*map).read_only & crate::map::MAP_READ_ONLY != 0 {
         crate::view::fault_read_only();
     }
     if map.is_null() { return; }
@@ -2284,7 +2289,7 @@ pub unsafe extern "C" fn lin_map_take(src: *mut LinMap, expected: u32, slot: *co
         || src.is_null()
         || crate::string::rc_peek(src as *const u32) != expected
         || (!slot.is_null() && *slot != src)
-        || (*src).read_only != 0
+        || (*src).read_only & crate::map::MAP_READ_ONLY != 0
         || !crate::shape::map_shape(src).is_null()
     {
         return std::ptr::null_mut();
@@ -2297,7 +2302,7 @@ pub unsafe extern "C" fn lin_map_take(src: *mut LinMap, expected: u32, slot: *co
 
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_merge(dst: *mut LinMap, src: *const LinMap) {
-    if !dst.is_null() && (*dst).read_only != 0 {
+    if !dst.is_null() && (*dst).read_only & crate::map::MAP_READ_ONLY != 0 {
         crate::view::fault_read_only();
     }
     if src.is_null() || dst.is_null() { return; }
@@ -2421,6 +2426,9 @@ pub(crate) unsafe fn dynamic_to_map(tv: *const TaggedVal) -> *mut LinMap {
                 if !boxed.is_null() { crate::tagged::lin_tagged_release(boxed); }
                 crate::string::lin_string_release(key_str);
             });
+            if crate::sealed::header_flags(sealed) & crate::sealed::UNION_COPIES_BIT != 0 {
+                (*m).read_only |= MAP_UNION_COPIES;
+            }
             m
         }
         t if t == crate::tagged::TAG_SUMNODE => {

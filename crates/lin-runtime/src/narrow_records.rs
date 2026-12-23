@@ -66,7 +66,7 @@ unsafe fn can_become_record(value: *const TaggedVal, layout: *const Layout, dept
         TAG_MAP => {
             let map = (*value).payload as *const LinMap;
             crate::string::rc_peek(&(*map).refcount) == 1
-                && (*map).read_only == 0
+                && (*map).read_only & crate::map::MAP_READ_ONLY == 0
                 && (*map).len as usize == fields.len()
                 && fields.iter().all(|field| {
                     let entry = crate::map::lin_map_get(map, field.key);
