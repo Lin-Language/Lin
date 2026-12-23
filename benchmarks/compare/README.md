@@ -139,7 +139,7 @@ Per-workload checksum definitions:
   *before* any add/subtract, so no backend contracts a multiply-add into an FMA (which
   would change the last bit); all five run the identical f64 op sequence in the same
   pair order, so the (non-associative) energy sum is bit-identical and the truncated
-  checksum agrees. Lin uses 7 parallel flat `Float64[]` arrays and writes hot loops as
+  checksum agrees. Lin uses 7 parallel flat `Float64[]` arrays and writes the time-step loops as
   tail-recursive (TCO) loops so the number reflects float arithmetic, not loop-driver
   overhead.
 - **knucleotide**: a k-mer frequency count — a deterministic Park-Miller MINSTD
@@ -165,7 +165,7 @@ Per-workload checksum definitions:
   result (`h < 1e9` keeps `h*31 < 2^53`, so it is bit-identical across all languages).
   This is large contiguous-buffer **allocate + write-pass + read-pass** — a memory-
   bandwidth / flat-array workload distinct from `binarytrees`' small-object churn
-  (Lin uses flat scalar `Int32[]` buffers, its strong path) → `933549858`.
+  (Lin uses flat scalar `UInt8[]` buffers, its strong path) → `933549858`.
 - **closures**: EVENTS=6000000 Park-Miller draws (seed 7, `x = state mod 1000003`) are
   each pushed through 16 handler closures twice: once by a user-defined `applyAll`
   that folds over an array of `{ kind, run }` records, once through a single closure
@@ -293,7 +293,7 @@ cell `MISMATCH` and adds a line to the correctness footer
 6. **Parallel CPU-bound:** Python uses **`multiprocessing`** (the GIL serializes
    CPU-bound *threads*, so a thread pool would be misleadingly slow), Node uses
    `worker_threads`, Go uses goroutines + `WaitGroup`, Rust uses `std::thread`,
-   Lin uses `parallel([...])`. Fixed worker count 8.
+   Lin uses `parallel` over a list of thunks. Fixed worker count 8.
 7. **I/O-bound async:** each language's natural concurrent-wait mechanism, with
    **bounded concurrency 50** enforced everywhere (so Lin's thread-per-thunk
    model doesn't finish in a single sleep while bounded languages take ~4×). Rust
