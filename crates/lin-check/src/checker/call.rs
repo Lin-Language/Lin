@@ -929,7 +929,8 @@ impl Checker {
                 // annotation and of a written `(a: AnyVal, ...) => AnyVal` signature. Only the bare
                 // annotation (`is_opaque_function`) accepts any arity (#347). The result is an
                 // `AnyVal`, checked where it is used. The trusted stdlib instead takes it as its own
-                // declared type: its intrinsics have this shape and return what the caller declares.
+                // declared type, as its intrinsics of this shape require; no check is lost, because an
+                // `AnyVal` is never checked inside the stdlib, only at the user's call.
                 let all_anyval = !params.is_empty()
                     && params.iter().all(|p| matches!(p, Type::TypeVar(n) if *n == u32::MAX))
                     && matches!(ret.as_ref(), Type::TypeVar(n) if *n == u32::MAX);
@@ -2120,12 +2121,17 @@ impl Checker {
                 };
                 // `push` and `set` check each store themselves: the list they write is not converted.
                 if !self.lenient_json && !self.callee_is_std_list_writer(func) {
-                    for (arg, param) in typed_args.iter_mut().zip(params) {
+                    for (i, (arg, param)) in typed_args.iter_mut().zip(params).enumerate() {
+                        let generic = param.contains_generic_var();
                         let param = crate::zonk::zonk_type(&apply_type_subs(param, &subs), &self.solved_type_vars);
                         let param = crate::compat::with_record_bounds(&param);
                         if !param.contains_generic_var() {
                             let value = std::mem::replace(arg, TypedExpr::NullLit(span));
-                            *arg = self.settle_anyval(value, &param)?;
+                            *arg = if generic && !self.callee_only_compares(func, i) {
+                                self.convert_anyval_argument(value, &param)?
+                            } else {
+                                self.settle_anyval(value, &param)?
+                            };
                         }
                     }
                 }
@@ -2382,6 +2388,17 @@ impl Checker {
         let typed = self.infer_expr(arg);
         self.callback_known_params = None;
         typed
+    }
+
+    /// Whether the callee is a library function that neither writes nor keeps its argument `i`, so
+    /// a value of any type may be looked for with it (`indexOf`), and the assertions of `std/test`,
+    /// which report a mismatch.
+    fn callee_only_compares(&self, func: &Expr, i: usize) -> bool {
+        Self::callee_name(func).and_then(|name| self.import_origins.get(name)).is_some_and(|(module, name)| {
+            module == "std/test"
+                || lin_common::stdlib_effects::lookup(module, name)
+                    .is_some_and(|(writes, keeps)| !writes.contains(&i) && !keeps.contains(&i))
+        })
     }
 
     fn callee_is_std_list_writer(&self, func: &Expr) -> bool {

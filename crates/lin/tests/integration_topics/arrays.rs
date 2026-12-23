@@ -8668,6 +8668,42 @@ fn test_the_result_of_an_anyval_call_is_checked_like_an_anyval_variable() {
     }
 }
 
+// An `AnyVal` passed for a `T` that another argument fixed is converted to `T`, whatever the function
+// does with it. A library function that only looks for it (`indexOf`) takes any value.
+#[test]
+fn test_a_dynamic_value_passed_for_a_fixed_type_parameter_is_checked() {
+    let header = r#"import { print } from "std/io"
+import { append, prepend, indexOf, arrayAllocateFilled } from "std/array"
+val add = <T>(xs: T[], x: T): T[] => [...xs, x]
+val opt = <T>(xs: T[], x: T | Null): T[] => if x == null then xs else [...xs, x]
+"#;
+    for (ty, good, bad) in [
+        ("String", "\"a\"", "5"),
+        ("String", "\"a\"", "[\"q\"]"),
+        ("Int32 | Null", "1", "\"x\""),
+        ("Boolean", "true", "0"),
+        ("Float64", "1.5", "\"x\""),
+        ("Int32[]", "[1]", "[\"q\"]"),
+    ] {
+        let src = |value: &str, body: &str| format!("{header}val y: AnyVal = {value}\nval a: ({ty})[] = [{good}]\n{body}\n");
+        for body in ["print(append(a, y))", "print(a.append(y))", "print(prepend(a, y))", "print(add(a, y))", "print(opt(a, y))"] {
+            // `AnyVal` is refused where a list or `Null` is expected.
+            if ty == "Int32[]" && body.contains("opt") {
+                continue;
+            }
+            let err = run_expect_err(&src(bad, body));
+            assert!(err.contains("Runtime error: an AnyVal value used as"), "{ty} {bad} {body}\n{err}");
+            run(&src(good, body));
+        }
+        if ty != "Int32[]" {
+            run(&src(bad, "print(a.indexOf(y))"));
+        }
+    }
+    let record = "type R = { \"n\": Int32 }\nval pick = <T>(a: T, b: T): T => b\nval y: AnyVal = { \"n\": \"q\" }\nval g: R = { \"n\": 1 }\nval s: R = pick(g, y)\n";
+    let err = run_expect_err(record);
+    assert!(err.contains("got AnyVal"), "{err}");
+}
+
 // A list that was a `String[]` is not walked again; one that was wider still is.
 #[test]
 fn test_a_list_held_as_anyval_is_accepted_as_strings_only_when_it_holds_strings() {

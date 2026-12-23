@@ -346,6 +346,21 @@ impl Checker {
         self.settle_anyval_at(typed, expected, 0)
     }
 
+    /// An `AnyVal` passed for a parameter of a type that another argument or the expected result
+    /// fixed (`x: T`) is converted here, as a declared `val` converts it: the instantiated function
+    /// would take it unchecked.
+    pub(super) fn convert_anyval_argument(&mut self, typed: TypedExpr, param: &Type) -> Result<TypedExpr, Diagnostic> {
+        if self.lenient_json || self.takes_anything(param) || self.is_dynamic(param) || !self.passes_on_anyval(&typed, 0) {
+            return Ok(typed);
+        }
+        let typed = self.settle_anyval_at(typed, param, 1)?;
+        let from = typed.ty();
+        if !self.is_dynamic(&from) {
+            return Ok(typed);
+        }
+        Ok(TypedExpr::Coerce { span: typed.span(), expr: Box::new(typed), from, to: param.clone() })
+    }
+
     /// Whether a value `typed` evaluates to, or holds as a literal, is an `AnyVal`.
     fn passes_on_anyval(&self, typed: &TypedExpr, depth: usize) -> bool {
         if depth > 16 {
