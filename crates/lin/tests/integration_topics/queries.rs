@@ -102,3 +102,83 @@ print(toString(f([3, 1, 2])))
     assert_eq!(out, "4\n");
     assert_eq!(calls, 0);
 }
+
+/// Ties across the cut, every kind of count, NaN and null keys, a key function with effects or a
+/// fault, and a list or its records changed between the `sortBy` and the reads.
+const FRONT_READER_EDGES: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, take } from "std/iter"
+import { sortBy, slice, push, length } from "std/array"
+import { async, await } from "std/async"
+
+type P = { "id": Int32, "x": Int32 }
+val make = (n: Int32): P[] => range(0, n).map(i => { "id": i, "x": (i * 7) % 3 })
+val ids = (ps: P[]): String => toString(ps.map(p => p["id"]))
+
+val ties = (n: Int32): Null =>
+  val rows = make(40)
+  print("${n}: ${ids(rows.sortBy(p => p["x"]).take(n))} ${ids(rows.sortBy(p => p["x"]).slice(0, n))}")
+
+ties(0)
+ties(-3)
+ties(1)
+ties(13)
+ties(14)
+ties(39)
+ties(40)
+ties(41)
+ties(2147483647)
+
+val floats: Float64[] = [3.0, 0.0 / 0.0, -1.0, 0.0, -0.0, 0.0 / 0.0, 2.0, 1.0 / 0.0, -1.0 / 0.0]
+range(0, 10).for(n => print(toString(range(0, 9).map(i => i).sortBy(i => floats[i]).take(n))))
+val maybe: (Int32 | Null)[] = [3, null, 1, null, 2, 5, 4, 0, 9, 8]
+range(0, 11).for(n => print(toString(maybe.sortBy(v => v).take(n))))
+
+var calls: Int32[] = []
+val effects = make(20).sortBy(p =>
+  calls.push(p["id"])
+  return -p["x"]
+).take(2)
+print("${ids(effects)} ${toString(calls)}")
+
+val faulting = (): Int32 =>
+  var seen = ""
+  val none: Int32[] = []
+  val first = make(20).sortBy(p =>
+    print("key ${p["id"]}")
+    return if p["id"] == 5 then none[0] else p["x"]
+  ).take(1)
+  return length(first)
+val failed = await(async(faulting))
+print(if failed is Error then failed["message"] else "no fault")
+
+val changed = (): Null =>
+  val rows = make(12)
+  val s = rows.sortBy(p => p["x"])
+  rows[0]["x"] = 100
+  rows[3]["id"] = 333
+  rows.push({ "id": 99, "x": -1 })
+  val once = s.take(3)
+  once[0]["x"] = 50
+  val twice = s.take(5)
+  print("${ids(once)} ${ids(twice)} ${toString(s[0])} ${toString(s[4])} ${toString(rows[0])}")
+  range(0, 3).for(i => print("${s.take(2)[1]["id"]} ${s[i]["id"]}"))
+  val later = () => s[2]["id"]
+  print(toString(later()))
+
+changed()
+"#;
+
+#[test]
+fn test_sort_then_read_front_edges_match_the_full_sort() {
+    let (out, err, calls) = run_front_readers(FRONT_READER_EDGES, &[]);
+    let (whole_out, whole_err, whole_calls) = run_front_readers(FRONT_READER_EDGES, &[("LIN_NO_SORT_FIRST", "1")]);
+    assert_eq!(out, whole_out);
+    let fault = |stderr: &str| stderr.split("Runtime error").nth(1).map(str::to_string);
+    assert_eq!(fault(&err), fault(&whole_err));
+    assert!(out.contains("key 0\nkey 1\nkey 2\nkey 3\nkey 4\nkey 5\n") && !out.contains("key 6"), "{out}");
+    assert!(out.contains("index 0 out of bounds"), "{out}");
+    assert!(calls > 0, "sortBy was not rewritten");
+    assert_eq!(whole_calls, 0);
+}
