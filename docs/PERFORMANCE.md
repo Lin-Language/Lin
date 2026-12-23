@@ -606,6 +606,8 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Word-at-a-time hashing and ASCII scans**; `length` counts codepoints eight bytes per step | runtime | #745, #824 | |
 | **Interning.** String literals are immortal; CSV field strings are interned in a thread-local table so equal keys compare by pointer; one-character and ASCII `charAt`/`at` strings are shared immortals | runtime | `42da6a14`, `9ab457a6`, #837, #421 | RAPTOR GROUP −22% |
 | **Inline compares against literals**; `lin_string_eq` marked read-only | codegen | #618 | |
+| **`match` on a `String` without a box.** When every arm is a string literal, a binding or a catch-all, the scrutinee stays a raw string and each arm is the same inline compare as `==` | `lin-ir/src/lower/match_.rs` | #1139 | an eight-arm dispatch 13 ns to 4 ns |
+| **Compiled patterns are kept.** `std/regex` and `std/jq` keep the compiled form of the last 32 pattern texts per thread, so a literal pattern in a loop is compiled once | runtime `compiled_cache.rs` | #1139 | `matches` 28 µs to 0.11 µs; `jq` 150 µs to 1.3 µs |
 | **Interpolation in one allocation.** Interpolation is one `lin_string_build_n` call; typed parts are sized by digit count and formatted straight into the result; `xs.map(f).join(sep)` fuses into one buffer | lowering, runtime `strbuf` | `25dadf10`, #735, `3d43340a`, `b33dcd1a`, `27550dba` | |
 | **Direct digit writes** (`lin_strbuf_push_i64`), float formatting through a stack buffer, a display stringifier into one buffer | runtime | #868, `e14223a7`, `8834758a` | |
 | **One-pass intrinsics** for `utf8Bytes`, `fromCodePoints`, `tryParseInt32`/`Float64`; O(1) `byteAt`; `split` without a boxed iterator | runtime | `10b2339e`, `bb365056`, `6a506cf5`, `b8be27f1`, `f628bb20` | |
@@ -658,6 +660,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Algorithmic stdlib fixes.** csv scanners O(N²) → O(N), `buildQuery` via `join`, `chunk` via `slice`, `sliding` O(w), `unique` single probe, `append`/`prepend`/`groupBy` as runtime intrinsics | stdlib | `90406c8c`, `5961181b`, `baa5fc2a`, `673951df`, `d8e50b0e`, `3ee9c9f6` | csv ~60x on large input |
 | **`groupBy` per-row work.** The map is a `val` (not a captured cell read and retained per row) and the callback's `match` is a statement (no boxed, discarded result) | stdlib | | about 40 ms of 750 on analytics |
 | **Typed `unique` over record arrays.** Record elements are deduplicated with a structural hash of their fields plus the typed same-layout equality (no per-element key string or box); records with array/map/tagged fields keep the dynamic key path | runtime `array.rs`/`sealed.rs` | #596 | `micro_unique_records` 100k records x10: 1960 ms to 19 ms (~100x) |
+| **Typed decode in one pass.** `T.fromJson(readJson(path))`, when the parsed tree has no other use, parses the file straight into `T`'s records and lists. Unions, maps, tuples and `AnyVal` parts are parsed as trees and decoded as before; anything that is not a success (malformed text, a mismatch, a repeated field) reruns the two-step form, which alone produces errors. `LIN_NO_JSON_SOURCE_FUSE=1` disables it | `lin-ir/src/json_source_fuse.rs`, runtime `json_typed.rs` | #1139 | 200,000 six-field records, 15 MB: 270 ms to 52 ms |
 | **Faster `fromJson`.** Map values validated by a slot-table pass, union probes without path clones, object fields read by byte key | runtime `decode.rs` | #217, `a0dae76f`, `9c7a72a4` | `micro_fromjson_map` −41% |
 | **Threads.** Scalar worker replies and cached-box messages cross threads without a copy | runtime | #449 | |
 | **`std/datetime`** day-of-year from a month table | runtime | `9c93a602` | |
@@ -847,6 +850,11 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Service/route split of the RAPTOR timetable | Net loss | |
 | Lazy materialise-at-escape of array elements | Unsound in practice (use-after-free) | Needs records stored inline, not a borrow-across-escape pass. |
 | Thread-local string pool | Broke a use-after-free test | The pool mutex is real churn, but a per-thread pool is unsound for strings that cross threads. |
+| Not building fields a program never reads (`fromJson`) | Not built: ceiling 1.25x | Two unread string fields of six cost 10 ms of 52 ms; it needs a whole-program field-read analysis. |
+| Fusing `toJson(xs.map(literal))` | Not built: ceiling 1.3x | The one-buffer form written by hand takes 68 ns a record against 88 ns. |
+| Splitting strings as a fused source | Not built: 1.07x | A loop rewritten with `indexOf` and the parse of a substring range matches `split` and indexing. |
+| Composing adjacent stream stages | Not built: ceiling 1.13x | Two extra stages cost 40 ns of 320 ns a line. |
+| Reading CSV rows by column index instead of building the row map | Not built: ceiling 1.3x | `recordRows({ columns })` against all columns; the rewrite needs every use of the row. |
 | Multi-core RAPTOR queries | 3x faster but intermittently racy | Declined: breaks like-for-like comparison and needs the whole graph frozen. |
 | Stack storage for a local list literal read only at constant indexes | Not built: a two-element literal costs 10 ns, but stdlib and examples hold no such binding | Pairs that matter cross a function boundary (`val [q, r] = f()`, `entries`, `partition`), which needs multi-value returns. |
 | Reusing a fresh temporary for `reverse`/`sort` | Ceiling about 12 ns per stage on a short list | Each stage is already one exact-size copy. |

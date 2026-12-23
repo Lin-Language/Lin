@@ -411,6 +411,8 @@ mod local_fns;
 mod var_narrowing;
 #[path = "integration_topics/lost_writes.rs"]
 mod lost_writes;
+#[path = "integration_topics/decode.rs"]
+mod decode;
 #[path = "integration_topics/narrowing.rs"]
 mod narrowing;
 #[path = "integration_topics/list_patterns.rs"]

@@ -233,6 +233,9 @@ pub enum Intrinsic {
         /// Run `lin_view_as` instead: convert nothing but storage, and only where `target` needs
         /// other storage than the value has (`lower::narrowed_chain`).
         view: bool,
+        /// The argument is the path of a JSON file, not a parsed value: `lin_read_json_typed`
+        /// (`json_source_fuse`).
+        from_file: bool,
     },
     /// The address of the codegen-emitted static descriptor of the sealed record `record`, as an
     /// `Int64` (no args, no ownership: the global lives for the whole process). `heap == false` is

@@ -300,6 +300,8 @@ pub struct Codegen<'ctx> {
     /// `elide_rc` for the main module so Named calls to imported functions are recognized as
     /// non-interference when all touched parameters have Borrow/Inout convention.
     pub import_named_convs: HashMap<String, Vec<lin_ir::ir::Convention>>,
+    /// Whether imports run `json_source_fuse` (`PassSet::json_source_fuse`).
+    pub json_source_fuse: bool,
     /// Per exported symbol of the already-compiled import modules: may its result alias one of its arguments?
     /// (`lin_ir::box_shell`). Absent means unknown.
     pub import_ret_alias: HashMap<String, bool>,
@@ -436,6 +438,7 @@ impl<'ctx> Codegen<'ctx> {
             flat_union_return_fns: HashSet::new(),
             tbaa: TbaaNodes::new(context),
             import_named_convs: HashMap::new(),
+            json_source_fuse: true,
             import_ret_alias: HashMap::new(),
             rc_untaken: Vec::new(),
             verify_immut: None,
@@ -744,7 +747,7 @@ impl<'ctx> Codegen<'ctx> {
         replaced_exports: &std::collections::HashSet<String>,
     ) {
         let module_key = lin_ir::mangle_module_key(path);
-        let rc = lin_ir::pipeline::run(&mut ir_module, &self.import_ret_alias, &self.import_named_convs, lin_ir::pipeline::PassSet::IMPORTED);
+        let rc = lin_ir::pipeline::run(&mut ir_module, &self.import_ret_alias, &self.import_named_convs, lin_ir::pipeline::PassSet { json_source_fuse: self.json_source_fuse, ..lin_ir::pipeline::PassSet::IMPORTED });
         self.rc_untaken.extend(rc.untaken);
         lin_ir::rc_insert::dump_final_if_requested(&ir_module);
         // Static RC-balance verifier (Cluster 2) — VERIFICATION ONLY, gated on `LIN_VERIFY_RC=1`,
