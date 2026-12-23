@@ -2041,7 +2041,8 @@ fn fmt_inline(expr: &Expr) -> String {
                     }
                 })
                 .collect();
-            format!("match {} {}", fmt_inline(scrutinee), arm_strs.join("; "))
+            // More than one arm cannot share a line: the newline sends callers to the block layout.
+            format!("match {} {}", fmt_inline(scrutinee), arm_strs.join("\n"))
         }
     }
 }
@@ -3313,6 +3314,14 @@ mod tests {
         let once = format(src);
         assert!(once.contains("\"c\": Int32"), "{once}");
         assert!(once.contains("\"S\": String"), "{once}");
+        assert_eq!(format(&once), once);
+    }
+
+    #[test]
+    fn match_passed_to_a_dot_call_stays_parseable() {
+        let src = "val f = (l: Int32[], a: Int32) =>\n  l.push(match a\n    is Int32 => a\n    else => 2\n  )\n";
+        let once = format(src);
+        assert!(parses_clean(&once), "{once}");
         assert_eq!(format(&once), once);
     }
 

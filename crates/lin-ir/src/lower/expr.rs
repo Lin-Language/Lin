@@ -2623,6 +2623,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 || nr_runtime_key
                 || map_sealed_read
                 || crate::rc_exact::open_object_sealed_read(&obj_ty, &key_ty, result_type)
+                || crate::rc_exact::open_record_slot_read(&obj_ty, result_type)
                 || matches!(
                 crate::ownership_verify::index_result_convention(&obj_ty, &key_ty),
                 crate::ir::Convention::Own
