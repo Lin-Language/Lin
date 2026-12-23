@@ -35,6 +35,7 @@ pub mod sink_pure_val;
 mod to_string;
 pub mod json_source_fuse;
 pub mod sort_first;
+pub mod char_fuse;
 pub mod parse_range_fuse;
 pub mod substr_map_fuse;
 pub mod sum_unwind;

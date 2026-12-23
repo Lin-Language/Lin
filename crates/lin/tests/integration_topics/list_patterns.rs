@@ -1470,3 +1470,64 @@ walked(xs, xs)
         assert!(!f.contains("@std_array_zip") && !f.contains("@\"zip$"), "{name} builds the pairs:\n{f}");
     }
 }
+
+const ZIP_NESTED_CLOSURES: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, filter, reduce, range, some } from "std/iter"
+import { zip, sum } from "std/array"
+import { async, await } from "std/async"
+
+type R = { "a": Int32, "s": String }
+
+val a = [1, 2, 3, 4]
+val b = [10, 20, 30]
+val xs = [5, 6]
+
+val rs: R[] = [{ "a": 1, "s": "x" }, { "a": 2, "s": "y" }]
+val ws = ["u", "v", "w"]
+
+val inside = (l: Int32[], r: Int32[]): Int32 => zip(l, r).map(p => zip(l, r).map(q => q[0] * p[1]).sum()).sum()
+
+print(toString(zip(a, b).map(p => xs.map(q => q + p[1]).sum()).sum()))
+print(toString(zip(a, b).map(p => xs.map(q => q + p[1]).sum())))
+print(toString(zip(a, b).map(p => zip(a, b).map(q => q[0] * p[1]).sum()).sum()))
+val fs = zip(a, b).map(p => () => p[0] + p[1])
+print(toString(fs.map(f => f()).sum()))
+print(toString(zip(a, b).filter(p => xs.some(q => q + p[0] == 7)).map(p => p[1]).sum()))
+print(toString(zip(a, b).map(p =>
+  val h = (z: Int32): Int32 => if z > 100 then z else h(z + p[0])
+  return h(p[1])
+).sum()))
+print(toString(zip(a, b).map(p => a.reduce(0, (t, q) => t + xs.map(z => z * p[0] + q).sum())).sum()))
+print(toString(inside(a, b)))
+print(toString(zip(a, b).map(([x, y]) => xs.map(q => xs.map(r => q + r + x + y).sum()).sum())))
+print(toString(zip(a, b).map(p => await(async(() => p[0] * p[1])))))
+
+print(toString(zip(rs, ws).map(p => xs.map(q => "${p[0]["s"]}${p[1]}${q}"))))
+val later = zip(rs, rs).map(p => () => "${p[0]["s"]}${p[1]["a"]}")
+print(toString(later.map(f => f())))
+print(toString(zip(rs, ws).map(([r, w]) => zip(rs, ws).map(q => "${q[0]["s"]}${r["s"]}${w}"))))
+print(toString(zip(ws, rs).filter(p => xs.some(q => q > p[1]["a"])).map(p => p[0])))
+print(toString(zip(rs, rs).map(p => await(async(() => "${p[0]["s"]}${p[1]["s"]}")))))
+"##;
+
+#[test]
+fn a_function_nested_in_a_zip_callback_captures_the_pair_components() {
+    assert_union_case(ZIP_NESTED_CLOSURES, &[
+        r#"153"#,
+        r#"[31, 51, 71]"#,
+        r#"360"#,
+        r#"66"#,
+        r#"30"#,
+        r#"305"#,
+        r#"324"#,
+        r#"360"#,
+        r#"[88, 132, 176]"#,
+        r#"[10, 40, 90]"#,
+        r#"[["xu5", "xu6"], ["yv5", "yv6"]]"#,
+        r#"["x1", "y2"]"#,
+        r#"[["xxu", "yxu"], ["xyv", "yyv"]]"#,
+        r#"["u", "v"]"#,
+        r#"["xx", "yy"]"#,
+    ]);
+}
