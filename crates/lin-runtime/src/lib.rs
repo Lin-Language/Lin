@@ -52,6 +52,7 @@ pub mod leak_count;
 static GLOBAL: leak_count::CountingAlloc = leak_count::CountingAlloc;
 
 pub mod array;
+pub mod elem_read;
 pub mod async_rt;
 pub mod compiled_cache;
 pub mod csv;

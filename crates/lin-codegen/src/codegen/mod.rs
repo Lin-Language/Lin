@@ -2460,8 +2460,7 @@ impl<'ctx> Codegen<'ctx> {
                             // so there is no string to release. Skip entirely.
                             if slice_byte_map.contains_key(val) { /* no-op */ }
                             else if self.scratch_temps.contains(val) {
-                                let drop_fn = self.tagged_drop_payload_fn();
-                                self.builder.call(drop_fn, &[temp_map[val].into()], "");
+                                self.drop_stack_elem(temp_map[val].into_pointer_value());
                             }
                             else if let Some(&v) = temp_map.get(val) {
                                 // PART C: release shape from the pass-proven representation, not Type.

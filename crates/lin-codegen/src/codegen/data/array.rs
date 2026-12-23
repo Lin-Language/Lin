@@ -36,10 +36,28 @@ impl<'ctx> Codegen<'ctx> {
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let i64_ty = self.context.i64_type();
         let slot = self.entry_alloca(i64_ty.array_type(2), "elem_tv");
-        let get_into = self.get_or_declare_fn("lin_array_get_into",
-            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
-        self.builder.call(get_into, &[arr.into(), idx.into(), slot.into()], "");
+        let words_ty = self.context.struct_type(&[i64_ty.into(), i64_ty.into()], false);
+        let get_value = self.get_or_declare_fn("lin_array_get_value",
+            words_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+        let words = self.builder.call(get_value, &[arr.into(), idx.into()], "elem_words").try_as_basic_value().unwrap_basic().into_struct_value();
+        for (i, at) in [(0, 0), (1, 1)] {
+            let word = self.builder.extract_value(words, i, "elem_word");
+            let to = unsafe { self.builder.gep(i64_ty, slot, &[i64_ty.const_int(at, false)], "elem_word_p") };
+            self.builder.store(to, word);
+        }
         slot
+    }
+
+    /// Release the payload of a stack-held element. The words are passed by value, so the slot's
+    /// address does not escape and LLVM can keep it in registers.
+    pub(crate) fn drop_stack_elem(&mut self, slot: inkwell::values::PointerValue<'ctx>) {
+        let i64_ty = self.context.i64_type();
+        let tag = self.builder.load(i64_ty, slot, "elem_tag_w");
+        let payload_p = unsafe { self.builder.gep(i64_ty, slot, &[i64_ty.const_int(1, false)], "elem_payload_p") };
+        let payload = self.builder.load(i64_ty, payload_p, "elem_payload_w");
+        let drop_fn = self.get_or_declare_fn("lin_tagged_drop_value",
+            self.context.void_type().fn_type(&[i64_ty.into(), i64_ty.into()], false));
+        self.builder.call(drop_fn, &[tag.into(), payload.into()], "");
     }
 
     pub(crate) fn tagged_drop_payload_fn(&self) -> inkwell::values::FunctionValue<'ctx> {

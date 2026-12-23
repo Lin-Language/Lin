@@ -1359,8 +1359,24 @@ unsafe fn lin_tagged_release_slow(p: *mut u8) {
     std::alloc::dealloc(p, std::alloc::Layout::new::<TaggedVal>());
 }
 
+/// A `TaggedVal` as the two words a function returns in registers (tag in the low byte of the first).
+#[repr(C)]
+pub struct TaggedWords {
+    pub tag: u64,
+    pub payload: u64,
+}
+
+/// `lin_tagged_drop_payload` for a value held in registers (see `lin_array_get_value`).
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_drop_value(tag: u64, payload: u64) {
+    if tag as u8 > TAG_FLOAT64 {
+        let tv = TaggedVal { tag: tag as u8, _pad: [0; 7], payload };
+        release_payload(&tv);
+    }
+}
+
 /// Release the payload of a box whose 16 bytes the caller owns as storage (a list element read into
-/// the reader's stack, see `lin_array_get_into`).
+/// the reader's stack).
 #[no_mangle]
 pub unsafe extern "C" fn lin_tagged_drop_payload(p: *const u8) {
     let tv = p as *const TaggedVal;

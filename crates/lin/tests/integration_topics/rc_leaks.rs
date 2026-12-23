@@ -12070,7 +12070,7 @@ print("${{range(0, {n}).reduce(0, (a, i) => (a + round(i)) % 100000)}}")
         )
     };
     assert_eq!(run(&prog(4)), vec!["46"]);
-    assert!(build_ir(&prog(4)).contains("@lin_array_get_into("), "the element read no longer uses stack storage");
+    assert!(build_ir(&prog(4)).contains("@lin_array_get_value("), "the element read no longer uses stack storage");
     assert_no_per_call_leak(prog, "union_elem_stack");
 }
 
@@ -12159,6 +12159,6 @@ print("${{range(0, {n}).reduce(0, (acc, i) => (acc + round(i)) % 100000)}}")
         "36",
     ];
     assert_eq!(run(&prog(4)), want);
-    assert!(build_ir(&prog(4)).contains("@lin_array_get_into("), "the element reads no longer use stack storage");
+    assert!(build_ir(&prog(4)).contains("@lin_array_get_value("), "the element reads no longer use stack storage");
     assert_no_per_call_leak(prog, "union_elem_slot");
 }

@@ -1962,53 +1962,6 @@ pub unsafe extern "C" fn lin_iterable_length(p: *const u8) -> i64 {
     (*arr).len as i64
 }
 
-/// `lin_array_get_tagged` into storage the caller provides: `out` receives the element's tag and payload
-/// with a reference of its own, and no box is allocated. Release it with `lin_tagged_drop_payload`.
-#[no_mangle]
-pub unsafe extern "C-unwind" fn lin_array_get_into(arr: *const LinArray, idx: i64, out: *mut crate::tagged::TaggedVal) {
-    use crate::tagged::*;
-    let set = |tag: u8, payload: u64| out.write(TaggedVal { tag, _pad: [0; 7], payload });
-    if arr.is_null() {
-        set(TAG_NULL, 0);
-        return;
-    }
-    let len = (*arr).len as i64;
-    let at = if idx >= 0 && idx < len { idx as usize } else {
-        crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
-    };
-    let data = (*arr).data;
-    match (*arr).elem_tag {
-        TAG_INT32 => set(TAG_INT32, *(data as *const i32).add(at) as i64 as u64),
-        TAG_INT64 => set(TAG_INT64, *(data as *const i64).add(at) as u64),
-        TAG_UINT8 => set(TAG_INT32, *(data as *const u8).add(at) as u64),
-        TAG_INT8 => set(TAG_INT32, *(data as *const i8).add(at) as i64 as u64),
-        TAG_UINT16 => set(TAG_INT32, *(data as *const u16).add(at) as u64),
-        TAG_INT16 => set(TAG_INT32, *(data as *const i16).add(at) as i64 as u64),
-        TAG_UINT32 => set(TAG_INT64, *(data as *const u32).add(at) as u64),
-        TAG_FLOAT32 => set(TAG_FLOAT32, (*(data as *const f32).add(at)).to_bits() as u64),
-        TAG_FLOAT64 => set(TAG_FLOAT64, (*(data as *const f64).add(at)).to_bits()),
-        TAG_UINT64 => set(TAG_UINT64, *(data as *const u64).add(at)),
-        SEALED_PTR_ARRAY_TAG => {
-            let record = *(data as *const *mut u8).add(at);
-            if record.is_null() {
-                set(TAG_NULL, 0);
-            } else {
-                crate::memory::lin_rc_retain(record as *mut u32);
-                set(TAG_RECORD, record as u64);
-            }
-        }
-        SEALED_ARRAY_TAG => {
-            let boxed = lin_array_get_tagged(arr, idx);
-            std::ptr::copy_nonoverlapping(boxed, out, 1);
-            crate::tagged::lin_tagged_free_box(boxed as *mut u8);
-        }
-        _ => {
-            std::ptr::copy_nonoverlapping(data.add(at) as *const TaggedVal, out, 1);
-            crate::tagged::retain_tagged_payload_pub(&*out);
-        }
-    }
-}
-
 /// Get element at index as a heap-allocated TaggedVal*, handling both flat and tagged arrays.
 /// The caller is responsible for eventual deallocation. Returns null on OOB.
 #[no_mangle]

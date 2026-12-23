@@ -903,8 +903,7 @@ impl<'ctx> Codegen<'ctx> {
                 let map_fields = if fields.is_empty() { Type::nullable_record_fields(result_ty) } else { None };
                 let res: BasicValueEnum = self.array_get_into_stack(container, idx).into();
                 let projected = self.project_nr_from_box_or_map(res, &fields, map_fields.as_ref());
-                let drop_fn = self.tagged_drop_payload_fn();
-                self.builder.call(drop_fn, &[res.into()], "");
+                self.drop_stack_elem(res.into_pointer_value());
                 return projected;
             }
             // A bare sealed-record element read off an array whose static type is NOT a packed sealed
@@ -921,8 +920,7 @@ impl<'ctx> Codegen<'ctx> {
                 let fields = fields.clone();
                 let res: BasicValueEnum = self.array_get_into_stack(container, idx).into();
                 let projected = self.sealed_project_from(res, &Type::TypeVar(u32::MAX), &fields);
-                let drop_fn = self.tagged_drop_payload_fn();
-                self.builder.call(drop_fn, &[res.into()], "");
+                self.drop_stack_elem(res.into_pointer_value());
                 return projected;
             }
             // For TypeVar/Union result, use lin_array_get_tagged so the result is always
