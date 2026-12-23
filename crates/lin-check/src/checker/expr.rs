@@ -1064,7 +1064,7 @@ impl Checker {
             let nullable_sum_target = is_nullable_discriminated_sum_union(expected);
             // A branch passing a proven `AnyVal` variable must be checked against the type inside the
             // condition's scope, where the proof holds.
-            let proving = crate::compat::holds_unconverted_list(expected, Some(&self.env))
+            let proving = !self.types_compatible(&crate::resolve::any_val_type(), expected)
                 && self.compound_condition_narrowings(condition).iter().any(|f| !f.proves.is_empty());
             if proving
                 || ((expected_pushes_into_branches(expected) || array_literal_tails(expected, expr))

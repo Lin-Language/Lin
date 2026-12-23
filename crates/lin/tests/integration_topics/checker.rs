@@ -4333,3 +4333,130 @@ val v: AnyVal = 1
     let msg = run_expect_err(&format!("{prelude}type F = {{ \"f\": (Int32) => Int32 }}\nval f: F = v\n"));
     assert!(!msg.contains("fromJson"), "{msg}");
 }
+
+#[test]
+fn test_anyval_is_refused_for_a_union_holding_a_record_at_every_binding_site() {
+    let prelude = r#"type C = { "a": Int32 }
+type D = { "b": String }
+type M = { String: Int32 }
+val v: AnyVal = { "a": "text" }
+"#;
+    for use_of_it in [
+        "val c: C | Null = v\n",
+        "val c: C | Error = v\n",
+        "val c: C | D = v\n",
+        "val c: { String: C } | Null = v\n",
+        "val f = (c: C | Null) => c\nf(v)\n",
+        "val f = (): C | Null => v\n",
+        "val f = (c: C | Null = v) => c\n",
+        "var c: C | Null = null\nc = v\n",
+        "type H = { \"c\": C | Null }\nval h: H = { \"c\": v }\n",
+        "val l: (C | Null)[] = [v]\n",
+        "val m: { String: C | Null } = { \"k\": v }\n",
+        "val t: [C | Null, Int32] = [v, 1]\n",
+        "type Box<T> = { \"item\": T | Null }\nval b: Box<C> = { \"item\": v }\n",
+        "val f = <T>(x: T | Null, y: T) => y\nval c: C = { \"a\": 1 }\nval r: C | Null = f(c, v)\n",
+    ] {
+        let msg = run_expect_err(&format!("{prelude}{use_of_it}"));
+        assert!(msg.contains("AnyVal") && msg.contains("fromJson"), "{use_of_it}: {msg}");
+    }
+    // Checked when run: a discriminated sum as it is converted, a map of numbers as it is read.
+    let checked = "type A = { \"k\": \"a\" }\ntype B = { \"k\": \"b\" }\nval s: A | B = v\nval n: A | B | Null = v\nval m: M | Null = v\n";
+    let (ok, out) = check_source(&format!("{prelude}{checked}"));
+    assert!(ok, "{out}");
+    let msg = run_expect_err(&format!("{prelude}val c: C | Null = v\n"));
+    assert!(msg.contains("type T = C | Null") && msg.contains("`match v is C"), "{msg}");
+}
+
+#[test]
+fn test_a_narrowed_or_decoded_value_is_accepted_for_a_union_holding_a_record() {
+    let src = r#"import { print } from "std/io"
+type C = { "a": Int32 }
+type MaybeC = C | Null
+val d: C = { "a": 0 }
+val show = (c: C | Null) => if c != null then print(c["a"] + 1) else print("null")
+val pick = (v: AnyVal): C | Null => if v is C then v else null
+val early = (v: AnyVal): C | Null =>
+  if !(v is C) then return null
+  return v
+val run = (v: AnyVal) =>
+  if v is C then
+    val c: C | Null = v
+    val e: C | Error = v
+    show(c)
+    show(v)
+  val l: (C | Null)[] = [if v is C then v else null]
+  show(l[0])
+  show(pick(v))
+  show(early(v))
+  show(match v
+    is C => v
+    else => null)
+run({ "a": 4 })
+run(null)
+val n: AnyVal = null
+val m = MaybeC.fromJson(n)
+if m is Error then print("error") else show(m)
+val s: String | Null = n
+print(s)
+"#;
+    let mut want = vec!["5"; 6];
+    want.extend(["null"; 4]);
+    want.extend(["null", "null"]);
+    assert_eq!(run(src), want);
+}
+
+/// The refusal of `val c: <ty> = v`, `v` being an `AnyVal`.
+fn anyval_refusal(ty: &str) -> String {
+    let msg = run_expect_err(&format!(
+        r#"type C = {{ "a": Int32 }}
+type A = {{ "k": "a", "n": Int32 }}
+type E = {{ "t": String, "value": Int32 }}
+type G = {{ "t": String, "error": String }}
+type N = {{ String: C }}
+type F = {{ "a": Int32, "f": (Int32) => Int32 }}
+val v: AnyVal = 1
+val c: {ty} = v
+"#
+    ));
+    assert!(msg.contains("AnyVal"), "{ty}: {msg}");
+    msg
+}
+
+#[test]
+fn test_anyval_is_refused_for_a_record_or_null() {
+    let msg = anyval_refusal("C | Null");
+    assert!(msg.contains("type T = C | Null") && msg.contains("`T.fromJson(v)`"), "{msg}");
+}
+
+#[test]
+fn test_anyval_is_refused_for_a_single_tagged_record_or_null() {
+    let msg = anyval_refusal("A | Null");
+    assert!(msg.contains("type T = A | Null") && msg.contains("`T.fromJson(v)`"), "{msg}");
+}
+
+#[test]
+fn test_anyval_is_refused_for_a_record_or_error() {
+    let msg = anyval_refusal("C | Error");
+    assert!(msg.contains("`C.fromJson(v)`"), "{msg}");
+}
+
+#[test]
+fn test_anyval_is_refused_for_records_without_a_literal_tag() {
+    let msg = anyval_refusal("E | G");
+    assert!(msg.contains("type T = E | G") && msg.contains("`T.fromJson(v)`"), "{msg}");
+}
+
+#[test]
+fn test_anyval_is_refused_for_a_map_of_records_or_null() {
+    let msg = anyval_refusal("N | Null");
+    assert!(msg.contains("type T = N | Null") && msg.contains("`T.fromJson(v)`"), "{msg}");
+}
+
+#[test]
+fn test_anyval_refusal_of_a_record_holding_a_function_offers_no_decode() {
+    for ty in ["F", "F | Null"] {
+        let msg = anyval_refusal(ty);
+        assert!(!msg.contains("fromJson"), "{ty}: {msg}");
+    }
+}

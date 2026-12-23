@@ -26,6 +26,7 @@ crate-type = ["staticlib", "rlib"]
 mimalloc = { version = "0.1", optional = true }
 libmimalloc-sys = { version = "0.1", optional = true }
 lin-common = { path = "../lin-common" }
+serde = { version = "1", default-features = false, features = ["std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 # Jinja-style templating for std/template. default-features off to keep deps minimal;
 # `builtins` re-enables {% for %}/{% if %} control flow and the standard filter set
