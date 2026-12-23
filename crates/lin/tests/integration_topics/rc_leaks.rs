@@ -1878,9 +1878,9 @@ type Obj = { "k": "obj", "o": { "a": Int32 } }
 type S = Arr | Obj
 "#;
     let bad_arr = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"arr\", \"xs\": 5 }}\nval s: S = j\nprint(\"unreachable\")\n"));
-    assert!(bad_arr.contains("field \"xs\" of variant \"arr\" is missing or is not an array"), "unexpected error: {bad_arr}");
+    assert!(bad_arr.contains("expected an array at $.xs"), "unexpected error: {bad_arr}");
     let bad_obj = run_expect_err(&format!("{hdr}val j: AnyVal = {{ \"k\": \"obj\", \"o\": \"x\" }}\nval s: S = j\nprint(\"unreachable\")\n"));
-    assert!(bad_obj.contains("field \"o\" of variant \"obj\" is missing or is not an object"), "unexpected error: {bad_obj}");
+    assert!(bad_obj.contains("expected an object at $.o"), "unexpected error: {bad_obj}");
 }
 
 #[test]

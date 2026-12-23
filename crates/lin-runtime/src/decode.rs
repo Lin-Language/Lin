@@ -48,6 +48,11 @@ const KIND_FUNCTION: u8 = 13;
 struct Cx {
     is_mode: bool,
     in_map: bool,
+    /// A float is not an integer, whatever its value (the `AnyVal` conversion rule).
+    strict_int: bool,
+    /// The check of an `AnyVal` conversion, which builds nothing: a list element is held to
+    /// `strict_int`, a record field is not (an integral float converts into an integer field).
+    checking: bool,
     /// Where to record the lists to repack or mark if the whole value matches; null for a test or
     /// decode that changes nothing.
     plan: *mut Plan,
@@ -72,6 +77,17 @@ impl Desc {
     pub(crate) unsafe fn u32_at(&self, off: usize) -> u32 {
         let p = self.base.add(off);
         u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
+    }
+    /// The one value the `KIND_INT` node at `node` accepts, for an integer literal type.
+    #[inline]
+    unsafe fn int_literal(&self, node: usize) -> Option<i64> {
+        (self.u8_at(node + 2) == 2).then(|| self.i64_at(node + 3))
+    }
+    #[inline]
+    unsafe fn i64_at(&self, off: usize) -> i64 {
+        let mut b = [0u8; 8];
+        std::ptr::copy_nonoverlapping(self.base.add(off), b.as_mut_ptr(), 8);
+        i64::from_le_bytes(b)
     }
     #[inline]
     unsafe fn i128_at(&self, off: usize) -> i128 {
@@ -206,7 +222,10 @@ unsafe fn validate(
             }
             // A float-tagged number must be integral to satisfy an integer target. Under a map in
             // `is` mode nothing converts, so a float-tagged value cannot be read as an integer.
-            if cx.is_mode && cx.in_map && (tag == TAG_FLOAT32 || tag == TAG_FLOAT64) {
+            // Inside a value, `fromJson` takes no float for an integer literal, as `is` does not.
+            let literal = desc.int_literal(node);
+            let float_literal = literal.is_some() && !cx.is_mode && !cx.checking && path != "$";
+            if (cx.strict_int || cx.is_mode && cx.in_map || float_literal) && (tag == TAG_FLOAT32 || tag == TAG_FLOAT64) {
                 return Err(format!("expected an integer at {}", path));
             }
             let as_int: i128 = match tag {
@@ -220,7 +239,9 @@ unsafe fn validate(
                 _ => num_as_i128(tag, payload),
             };
             let (lo, hi) = int_range(width, signed);
-            if as_int < lo || as_int > hi {
+            if let Some(literal) = literal.filter(|l| as_int != *l as i128) {
+                Err(format!("expected {} at {}", literal, path))
+            } else if as_int < lo || as_int > hi {
                 Err(format!("integer at {} is out of range for the target type", path))
             } else {
                 Ok(())
@@ -243,6 +264,7 @@ unsafe fn validate(
             if tag != TAG_ARRAY {
                 return Err(format!("expected an array at {}", path));
             }
+            let cx = Cx { strict_int: cx.checking || cx.strict_int, ..cx };
             let elem_off = desc.u32_at(node + 1) as usize;
             let arr = lin_unbox_ptr(value) as *const LinArray;
             let len = if arr.is_null() { 0 } else { lin_array_length(arr) };
@@ -254,13 +276,26 @@ unsafe fn validate(
                     return Err(format!("expected another element type at {}", path));
                 }
             }
+            // A packed list of the target's own element type has nothing left to check.
+            if cx.checking && !arr.is_null() && packed_fits(desc, elem_off, (*arr).elem_tag) == Some(true) {
+                return Ok(());
+            }
+            // So has a list of packed records whose layout holds the target's fields at their types.
+            if cx.checking
+                && !arr.is_null()
+                && matches!((*arr).elem_tag, crate::array::SEALED_ARRAY_TAG | crate::array::SEALED_PTR_ARRAY_TAG)
+                && layout_proves(desc, elem_off, (*arr).elem_named_desc, 0)
+            {
+                return Ok(());
+            }
             // Scalar elements are checked where they lie. A failure falls through to the walk below,
             // which names the element.
             let scalars_fit = !arr.is_null() && (*arr).elem_tag == 0xFF && is_scalar(desc, elem_off) && {
                 let slots = std::slice::from_raw_parts((*arr).data, len as usize);
-                let exact = number_tag(desc, elem_off);
                 let leaf = unwrap_node(desc, elem_off);
-                let ints = (desc.u8_at(leaf) == KIND_INT)
+                let literal = desc.u8_at(leaf) == KIND_INT && desc.int_literal(leaf).is_some();
+                let exact = if literal { None } else { number_tag(desc, elem_off) };
+                let ints = (desc.u8_at(leaf) == KIND_INT && !literal)
                     .then(|| int_range(desc.u8_at(leaf + 1), desc.u8_at(leaf + 2) != 0));
                 let mut unused = String::new();
                 slots.iter().all(|slot| {
@@ -299,6 +334,7 @@ unsafe fn validate(
             if tag != TAG_ARRAY {
                 return Err(format!("expected a fixed-length array at {}", path));
             }
+            let cx = Cx { strict_int: cx.checking || cx.strict_int, ..cx };
             let count = desc.u32_at(node + 1) as usize;
             let arr = lin_unbox_ptr(value) as *const LinArray;
             let len = if arr.is_null() { 0 } else { lin_array_length(arr) } as usize;
@@ -328,6 +364,7 @@ unsafe fn validate(
             Ok(())
         }
         KIND_OBJECT => {
+            let cx = Cx { strict_int: cx.strict_int && !cx.checking, ..cx };
             // Accept TAG_RECORD (sealed struct, Stage 6a) and TAG_MAP (map-backed structural types).
             // Field lookup goes through lin_map_get_bytes for TAG_MAP (no temp LinString alloc).
             if tag == TAG_MAP {
@@ -449,12 +486,90 @@ unsafe fn validate(
                 }
                 path.truncate(base_len);
             }
+            // A check says what is wrong with the one variant the value's literal fields select.
+            if cx.checking {
+                let mut selected = (0..nvariants)
+                    .map(|i| desc.u32_at(node + 5 + i * 4) as usize)
+                    .filter(|&off| selects_variant(value, desc, off) == Some(true));
+                if let (Some(off), None) = (selected.next(), selected.next()) {
+                    validate(value, desc, off, path, cx)?;
+                }
+            }
             Err(format!("value at {} matched none of the expected variants", path))
         }
         _ => Ok(()),
     }
 }
 
+
+/// Whether every record of the layout `named` is a value of the node at `node`: each of its fields
+/// is stored as exactly the wanted type.
+unsafe fn layout_proves(desc: &Desc, node: usize, named: *const u8, depth: u32) -> bool {
+    use lin_common::tags::*;
+    let node = unwrap_node(desc, node);
+    if named.is_null() || depth > 8 || desc.u8_at(node) != KIND_OBJECT {
+        return false;
+    }
+    desc.object_fields(node).all(|(name, off)| {
+        let off = unwrap_node(desc, off);
+        let kind = desc.u8_at(off);
+        let mut proved = false;
+        crate::sealed::record_walk_fields(named, |field, _, nkind, nested| {
+            if field != name.as_bytes() {
+                return;
+            }
+            proved = match kind {
+                KIND_JSON => true,
+                KIND_BOOL => nkind == NKIND_BOOL,
+                KIND_STRING => nkind == NKIND_STRING,
+                KIND_FLOAT => nkind == if desc.u8_at(off + 1) == 4 { NKIND_FLOAT32 } else { NKIND_FLOAT64 },
+                KIND_INT if desc.int_literal(off).is_none() => {
+                    let wanted = match (desc.u8_at(off + 1), desc.u8_at(off + 2) != 0) {
+                        (1, true) => NKIND_INT8,
+                        (2, true) => NKIND_INT16,
+                        (4, true) => NKIND_INT32,
+                        (8, true) => NKIND_INT64,
+                        (1, false) => NKIND_UINT8,
+                        (2, false) => NKIND_UINT16,
+                        (4, false) => NKIND_UINT32,
+                        _ => NKIND_UINT64,
+                    };
+                    nkind == wanted
+                }
+                KIND_OBJECT => nkind == NKIND_SEALED && layout_proves(desc, off, nested, depth + 1),
+                _ => false,
+            };
+        });
+        proved
+    })
+}
+
+/// Whether the object `value` holds every string-literal field of the record node at `node`; `None`
+/// when that node has none, or `value` is not a map.
+unsafe fn selects_variant(value: *const u8, desc: &Desc, node: usize) -> Option<bool> {
+    let node = unwrap_node(desc, node);
+    let (tag, payload) = tag_payload(value);
+    if desc.u8_at(node) != KIND_OBJECT || tag != TAG_MAP || payload == 0 {
+        return None;
+    }
+    let mut literals = None;
+    for (name, off) in desc.object_fields(node) {
+        let off = unwrap_node(desc, off);
+        if desc.u8_at(off) != KIND_STRLIT {
+            continue;
+        }
+        let expected = desc.str_at(off + 3, desc.u16_at(off + 1) as usize);
+        let field = crate::map::lin_map_get_bytes(payload as *const LinMap, name.as_ptr(), name.len() as u32);
+        let holds = !field.is_null()
+            && (*field).tag == TAG_STR
+            && (*((*field).payload as *const crate::string::LinString)).as_str() == expected;
+        if !holds {
+            return Some(false);
+        }
+        literals = Some(true);
+    }
+    literals
+}
 
 /// Whether a packed list of element tag `tag` is a list of the node at `node`: its width decides,
 /// whatever its length. `None` when the list is not packed, or the node has to see the elements.
@@ -467,6 +582,7 @@ unsafe fn packed_fits(desc: &Desc, node: usize, tag: u8) -> Option<bool> {
         KIND_JSON => Some(true),
         KIND_BOOL => Some(tag == TAG_BOOL),
         KIND_FLOAT => Some(tag == if desc.u8_at(node + 1) == 4 { TAG_FLOAT32 } else { TAG_FLOAT64 }),
+        KIND_INT if desc.int_literal(node).is_some() => None,
         KIND_INT => Some(int_tag(desc.u8_at(node + 1), desc.u8_at(node + 2) != 0) == tag),
         KIND_UNION => {
             let n = desc.u32_at(node + 1) as usize;
@@ -727,7 +843,7 @@ pub(crate) unsafe fn decode(
     }
     let wrapped = desc.u8_at(node) == KIND_CONV;
     let n = unwrap_node(desc, node);
-    let cx = Cx { is_mode: false, in_map, plan: std::ptr::null_mut() };
+    let cx = Cx { is_mode: false, in_map, strict_int: false, checking: false, plan: std::ptr::null_mut() };
     if !wrapped && !in_map {
         validate(value, desc, n, path, cx)?;
         return Ok(None);
@@ -776,7 +892,7 @@ unsafe fn decode_map(
     }
     let val_off = desc.u32_at(n + 1) as usize;
     let needs = desc.u8_at(n + 5) != 0;
-    let vcx = Cx { is_mode: false, in_map: true, plan: std::ptr::null_mut() };
+    let vcx = Cx { is_mode: false, in_map: true, strict_int: false, checking: false, plan: std::ptr::null_mut() };
     let (src, owned) = if tag == TAG_MAP {
         (payload as *const LinMap, false)
     } else {
@@ -1132,7 +1248,7 @@ unsafe fn decode_array(
     // element is a number of that kind, so validate in one pass and keep the original (zero-copy).
     if !fixed && !in_map && !arr.is_null() {
         if flat_tag(desc, desc.u32_at(n + 1) as usize) == Some((*arr).elem_tag) {
-            validate(value, desc, n, path, Cx { is_mode: false, in_map, plan: std::ptr::null_mut() })?;
+            validate(value, desc, n, path, Cx { is_mode: false, in_map, strict_int: false, checking: false, plan: std::ptr::null_mut() })?;
             return Ok(None);
         }
     }
@@ -1208,7 +1324,7 @@ unsafe fn decode_object(
     in_map: bool,
 ) -> Result<Option<*mut u8>, String> {
     let (tag, payload) = tag_payload(value);
-    let cx = Cx { is_mode: false, in_map, plan: std::ptr::null_mut() };
+    let cx = Cx { is_mode: false, in_map, strict_int: false, checking: false, plan: std::ptr::null_mut() };
     if tag != TAG_MAP {
         // A sealed record carries its own statically-correct field representations.
         validate(value, desc, n, path, cx)?;
@@ -1348,14 +1464,14 @@ pub unsafe extern "C-unwind" fn lin_matches_schema(value: *const u8, desc: *cons
 
 /// Whether `value` passes `is` for the node at `node`, changing nothing.
 pub(crate) unsafe fn is_test(value: *const u8, desc: &Desc, node: usize) -> bool {
-    let cx = Cx { is_mode: true, in_map: true, plan: std::ptr::null_mut() };
+    let cx = Cx { is_mode: true, in_map: true, strict_int: false, checking: false, plan: std::ptr::null_mut() };
     validate(value, desc, node, &mut String::new(), cx).is_ok()
 }
 
 unsafe fn is_matches(value: *const u8, desc: *const u8, plan: &mut Plan) -> bool {
     let d = Desc { base: desc };
     let mut p = String::new();
-    let cx = Cx { is_mode: true, in_map: true, plan };
+    let cx = Cx { is_mode: true, in_map: true, strict_int: false, checking: false, plan };
     validate(value, &d, 0, &mut p, cx).is_ok() && !plan.conflicts()
 }
 
@@ -1375,5 +1491,27 @@ pub(crate) unsafe fn settle_deferred(matched: bool) {
     let mut plan = DEFERRED.with(|plan| plan.take());
     if matched && !plan.conflicts() {
         plan.commit();
+    }
+}
+
+/// Fault unless the `AnyVal` in `value` has the shape of the descriptor `desc`, naming the path of
+/// the first part that does not. A value of the wrong kind altogether is left to the conversion's own
+/// check where it has one (`lin_anyval_expect`).
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_anyval_check(value: *const u8, desc: *const u8, expected: *const crate::string::LinString) {
+    let desc = Desc { base: desc };
+    let kind = desc.u8_at(unwrap_node(&desc, 0));
+    let (tag, _) = tag_payload(value);
+    if matches!(kind, KIND_ARRAY | KIND_FIXED) && tag != TAG_ARRAY {
+        return;
+    }
+    let cx = Cx { is_mode: false, in_map: false, strict_int: true, checking: true, plan: std::ptr::null_mut() };
+    let mut path = String::from("$");
+    if let Err(problem) = validate(value, &desc, 0, &mut path, cx) {
+        drop(path);
+        let name = (*expected).as_str();
+        crate::fault::runtime_fault(&format!(
+            "Runtime error: an AnyVal value used as {name} is wrong: {problem} (check it with `match v is {name}` first)"
+        ));
     }
 }
