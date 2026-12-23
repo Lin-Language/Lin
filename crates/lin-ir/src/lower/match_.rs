@@ -1364,7 +1364,94 @@ pub(crate) fn lower_match_pattern(
         TypedMatchPattern::Has(TypedPattern::Array { elements, rest, .. }) => {
             lower_array_pattern_test(elements, rest.is_some(), scrut, builder, ctx)
         }
+        // `has` of a literal is value equality, as `is`.
+        TypedMatchPattern::Has(tp @ TypedPattern::Literal(_)) => {
+            lower_match_pattern(&TypedMatchPattern::Is(tp.clone()), scrut, scrut_ty, _body, builder, ctx)
+        }
+        TypedMatchPattern::Has(TypedPattern::TypeCheck(ty, span)) => {
+            lower_has_type(ty, None, *span, scrut, scrut_ty, builder, ctx)
+        }
+        TypedMatchPattern::Has(TypedPattern::TypeCheckDeep(ty, named_defs, span)) => {
+            lower_has_type(ty, Some(named_defs), *span, scrut, scrut_ty, builder, ctx)
+        }
         TypedMatchPattern::Has(tp) => lower_object_pattern_test(tp, scrut, scrut_ty, false, builder, ctx),
+    }
+}
+
+/// `has T`: for an object type, the value is an object with each of `T`'s fields present, their types
+/// unchecked (spec §11.2); for a union, `has` of any member; for any other type, the `is T` test.
+fn lower_has_type(
+    ty: &Type,
+    // `Some` when the checker asked for a deep test of `ty`.
+    named_defs: Option<&[(String, Type)]>,
+    span: lin_common::Span,
+    scrut: Temp,
+    scrut_ty: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> PatternTest {
+    // The member tests read a box; a raw sum node is materialised once for all of them.
+    let held = builder.temp_types.get(&scrut).cloned();
+    if let Some(held) = held.filter(|t| crate::repr::sum_type_eligible(t) || is_nullable_sum(t)) {
+        let json_ty = Type::TypeVar(u32::MAX);
+        let boxed = builder.alloc_temp(json_ty.clone());
+        builder.emit(Instruction::Coerce { dst: boxed, src: scrut, from_ty: held, to_ty: json_ty.clone() });
+        return lower_has_type(ty, named_defs, span, boxed, &json_ty, builder, ctx);
+    }
+    let resolved = match ty {
+        Type::Named(n) => named_defs.unwrap_or_default().iter().find(|(k, _)| k == n).map_or(ty, |(_, body)| body),
+        _ => ty,
+    };
+    match resolved {
+        Type::Union(members) => {
+            let mut any: Option<Temp> = None;
+            for member in members {
+                let test = match lower_has_type(member, named_defs, span, scrut, scrut_ty, builder, ctx) {
+                    PatternTest::Cond(c) => c,
+                    PatternTest::Always => return PatternTest::Always,
+                };
+                any = Some(match any {
+                    None => test,
+                    Some(prev) => {
+                        let dst = builder.alloc_temp(Type::Bool);
+                        builder.emit(Instruction::Binary {
+                            dst, op: BinOp::Or, lhs: prev, rhs: test, operand_ty: Type::Bool, ty: Type::Bool,
+                        });
+                        dst
+                    }
+                });
+            }
+            PatternTest::Cond(any.unwrap_or_else(|| builder.const_temp(Const::Bool(false))))
+        }
+        Type::Object { fields, .. } => {
+            let present = TypedPattern::Object {
+                fields: fields
+                    .iter()
+                    .map(|(key, ty)| TypedPatternField {
+                        key: key.clone(),
+                        binding_slot: None,
+                        value_pattern: None,
+                        type_test: None,
+                        ty: ty.clone(),
+                        key_declared: false,
+                    })
+                    .collect(),
+                rest: None,
+                span,
+            };
+            lower_object_pattern_test(&present, scrut, scrut_ty, false, builder, ctx)
+        }
+        _ => {
+            let member = resolved.clone();
+            let test = match named_defs {
+                Some(defs) if names_a_list(&member) || matches!(member, Type::Map { .. }) => {
+                    TypedPattern::TypeCheckDeep(member, defs.to_vec(), span)
+                }
+                _ => TypedPattern::TypeCheck(member, span),
+            };
+            let body = TypedExpr::NullLit(span);
+            lower_match_pattern(&TypedMatchPattern::Is(test), scrut, scrut_ty, &body, builder, ctx)
+        }
     }
 }
 
@@ -1617,6 +1704,35 @@ pub(crate) fn lower_object_pattern_test(
     settle_compound(test, builder)
 }
 
+/// The discriminant value an object pattern over the sum `sum_ty` requires, when the tag alone
+/// decides it: the only value constraint is on the discriminant, and that variant declares every
+/// listed key with a type that cannot be null. A node carries exactly its variant's fields, so no
+/// wider value has to be allowed for.
+fn object_pattern_variant(tp: &TypedPattern, sum_ty: &Type) -> Option<String> {
+    let TypedPattern::Object { fields, rest: None, .. } = tp else { return None };
+    let disc_key = Type::sum_type_discriminant(sum_ty)?;
+    let mut disc_value = None;
+    for f in fields {
+        match f.value_pattern.as_deref() {
+            None if f.type_test.is_none() => {}
+            Some(TypedExpr::StringLit(lit, _, _)) if f.key == disc_key && f.type_test.is_none() => {
+                disc_value = Some(lit);
+            }
+            _ => return None,
+        }
+    }
+    let disc_value = disc_value?;
+    let Type::Union(variants) = sum_ty else { return None };
+    let declared = variants.iter().find_map(|v| match v {
+        Type::Object { fields, .. } if matches!(fields.get(&disc_key), Some(Type::StrLit(s)) if s == disc_value) => Some(fields),
+        _ => None,
+    })?;
+    let present = |k: &String| {
+        declared.get(k.as_str()).is_some_and(|t| !ty_admits_null(t) && !t.is_any_val() && !matches!(t, Type::TypeVar(_)))
+    };
+    pattern_required_fields(tp).iter().all(present).then(|| disc_value.clone())
+}
+
 fn object_pattern_parts(
     tp: &TypedPattern,
     scrut: Temp,
@@ -1632,6 +1748,16 @@ fn object_pattern_parts(
     // `LinMap`, TAG_MAP) first, so `HasPattern` and the discriminant `Index` value-constraints see a
     // valid tagged object. The materialized pointer is registered as owned and released at scope end.
     let json_ty = Type::TypeVar(u32::MAX);
+    if let Some(held) = builder.temp_types.get(&scrut) {
+        let sum_ty = if crate::repr::sum_type_eligible(held) { Some(held.clone()) } else { crate::repr::nullable_sum(held) };
+        if let Some(sum_ty) = sum_ty {
+            if let Some(disc_value) = object_pattern_variant(tp, &sum_ty) {
+                let dst = builder.alloc_temp(Type::Bool);
+                builder.emit(Instruction::SumTagEq { dst, val: scrut, sum_ty, disc_value });
+                return PatternTest::Cond(dst);
+            }
+        }
+    }
     let actual_scrut = {
         let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(json_ty.clone());
         // PERFORMANCE.md § Nullable sums: a raw `S | Null` node too (a null node materialises to the null box, which no

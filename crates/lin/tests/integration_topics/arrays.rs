@@ -8704,6 +8704,70 @@ val opt = <T>(xs: T[], x: T | Null): T[] => if x == null then xs else [...xs, x]
     assert!(err.contains("got AnyVal"), "{err}");
 }
 
+// A comparison takes an `AnyVal` as it is: a value of another shape is not found, not a fault.
+#[test]
+fn test_a_comparison_takes_an_anyval_without_converting_it() {
+    let header = r#"import { print } from "std/io"
+import { indexOf } from "std/array"
+import { test, suite, run, expect, toBe } from "std/test"
+type R = { "n": Int32 }
+type S = { "k": "c", "r": Int32 } | { "k": "r", "w": Int32 }
+"#;
+    for (ty, items, held, others) in [
+        ("Int32[]", "[[1], [2]]", "[2]", ["[\"a\"]", "[2, 3]"]),
+        ("[Int32, String]", "[[1, \"a\"], [2, \"b\"]]", "[2, \"b\"]", ["[\"a\", 1]", "[2]"]),
+        ("R", "[{ \"n\": 1 }, { \"n\": 2 }]", "{ \"n\": 2 }", ["{ \"n\": \"a\" }", "5"]),
+        ("S", "[{ \"k\": \"c\", \"r\": 1 }, { \"k\": \"r\", \"w\": 2 }]", "{ \"k\": \"r\", \"w\": 2 }", ["{ \"k\": \"c\", \"r\": \"z\" }", "[1]"]),
+        ("R[]", "[[{ \"n\": 1 }], [{ \"n\": 2 }]]", "[{ \"n\": 2 }]", ["[{ \"n\": \"a\" }]", "[\"a\"]"]),
+        ("{ String: Int32 }", "[{ \"x\": 1 }, { \"x\": 2 }]", "{ \"x\": 2 }", ["{ \"x\": \"q\" }", "5"]),
+    ] {
+        let src = |value: &str| {
+            format!("{header}val y: AnyVal = {value}\nval a: ({ty})[] = {items}\nval g: {ty} = a[1]\nprint(a.indexOf(y))\nrun(suite(\"s\", [test(\"t\", () => [expect(g).toBe(y)])]))\n")
+        };
+        for (value, index, passed) in [(held, "1", 1), (others[0], "-1", 0), (others[1], "-1", 0)] {
+            // A failed test ends the program with an error.
+            let out = if passed == 1 { run(&src(value)).join("\n") } else { run_expect_err(&src(value)) };
+            assert!(out.lines().any(|l| l == index), "{ty} {value}\n{out}");
+            assert!(out.contains(&format!("\"passed\":{passed}")) && !out.contains("fault"), "{ty} {value}\n{out}");
+        }
+    }
+    // A function handed to the search takes the value as its `T`, so it is checked.
+    let err = run_expect_err("import { print } from \"std/io\"\nimport { lowerBound } from \"std/array\"\nval y: AnyVal = 5\nval a = [\"q\", \"r\"]\nprint(lowerBound(a, y, (p, q) => if p == q then 0 else 1))\n");
+    assert!(err.contains("Runtime error: an AnyVal value used as String"), "{err}");
+}
+
+// A typed list fixes `T`, so the error is about the `AnyVal` argument, not the list.
+#[test]
+fn test_an_anyval_record_argument_is_reported_where_it_is_passed() {
+    let header = r#"import { push, set, append } from "std/array"
+type R = { "n": Int32 }
+val any = (v: AnyVal): AnyVal => v
+val put = <T>(xs: T[], x: T): Null => push(xs, x)
+val rput = <T>(x: T, xs: T[]): Null => push(xs, x)
+val both = <T>(xs: T[], a: T, b: T): Null => push(xs, a)
+val mput = <T>(m: { String: T }, k: String, v: T): Null => m[k] = v
+val rec: AnyVal = { "n": 1 }
+val rs: R[] = []
+val m: { String: R } = {}
+"#;
+    for (call, argument, column) in [
+        ("put(rs, rec)", 2, 9),
+        ("rs.put(rec)", 2, 8),
+        ("rs.push(any({ \"n\": 1 }))", 2, 12),
+        ("push(rs, rec)", 2, 10),
+        ("set(rs, 0, rec)", 3, 12),
+        ("val x = append(rs, rec)", 2, 20),
+        ("rput(rec, rs)", 1, 6),
+        ("both(rs, rec, rec)", 2, 10),
+        ("mput(m, \"k\", rec)", 3, 14),
+    ] {
+        let err = run_expect_err(&format!("{header}{call}\n"));
+        assert!(err.contains(&format!("Argument {argument} has type AnyVal, expected R")), "{call}\n{err}");
+        assert!(err.contains("an `AnyVal` value is not converted to `R` implicitly") && err.contains("R.fromJson(v)"), "{call}\n{err}");
+        assert!(err.contains(&format!(".lin:11:{column} ")), "{call}\n{err}");
+    }
+}
+
 // A list that was a `String[]` is not walked again; one that was wider still is.
 #[test]
 fn test_a_list_held_as_anyval_is_accepted_as_strings_only_when_it_holds_strings() {
@@ -9167,6 +9231,146 @@ val run = (flip: Int32): Null =>
 run(-1)
 "#);
     assert_eq!(out, vec!["w5 w4 w3 w2 w1 w0", "[] [\"x\"]", "w0 w1 w2 w3 w4 w5", "c b a"]);
+}
+
+#[test]
+fn test_a_library_function_reads_an_anyval_of_another_kind_as_before() {
+    let output = run(r#"import { print } from "std/io"
+import { concat } from "std/iter"
+import { keys, values, entries } from "std/object"
+val any = (v: AnyVal): AnyVal => v
+print(concat(any([3, 1]), any([4])))
+print(keys(any(5)))
+print(values(any("s")))
+print(entries(any([1])))
+"#);
+    assert_eq!(output, vec!["[3, 1, 4]", "[]", "[]", "[]"]);
+}
+
+#[test]
+fn test_a_whole_float_anyval_converts_where_a_call_takes_an_integer() {
+    let output = run(r#"import { print } from "std/io"
+import { push, append, prepend, set } from "std/array"
+val any = (v: AnyVal): AnyVal => v
+val ints: Int32[] = [1]
+ints.push(any(2.0))
+val v: AnyVal = 3.0
+ints.push(v)
+ints.set(0, any(4.0))
+print(append(ints, any(5.0)))
+print(prepend(ints, any(6.0)))
+val bytes: UInt8[] = []
+bytes.push(any(255.0))
+print(bytes)
+val longs: Int64[] = []
+longs.push(any(-9223372036854775808.0))
+print(longs)
+"#);
+    assert_eq!(output, vec!["[4, 2, 3, 5]", "[6, 4, 2, 3]", "[255]", "[-9223372036854775808]"]);
+}
+
+#[test]
+fn test_a_float_anyval_that_is_no_whole_number_in_range_is_a_fault() {
+    for (ty, value) in [
+        ("Int32", "2.5"),
+        ("Int32", "0.0 / 0.0"),
+        ("Int32", "1.0 / 0.0"),
+        ("Int32", "2147483648.0"),
+        ("UInt8", "300.0"),
+        ("UInt32", "-1.0"),
+        ("Int64", "9223372036854775808.0"),
+        ("UInt64", "18446744073709551616.0"),
+    ] {
+        let err = run_expect_err(&format!(
+            "import {{ push }} from \"std/array\"\nval any = (v: AnyVal): AnyVal => v\nval a: {ty}[] = []\na.push(any({value}))\n"
+        ));
+        assert!(err.contains(&format!("an AnyVal value used as {ty} is Float64")), "{ty} {value}: {err}");
+    }
+    let err = run_expect_err("val v: AnyVal = 2.0\nval a: Int32[] = [1]\na[0] = v\n");
+    assert!(err.contains("an AnyVal value used as Int32 is Float64"), "{err}");
+}
+
+#[test]
+fn test_a_call_result_that_is_only_read_is_not_converted() {
+    let output = run(r#"import { print } from "std/io"
+import { indexOf } from "std/array"
+import { keys, entries } from "std/object"
+val any = (v: AnyVal): AnyVal => v
+print(indexOf([[1], [2]], any("s")))
+print(indexOf([[1], [2]], any([2])))
+print(keys(any(5)))
+print(entries(any("s")))
+"#);
+    assert_eq!(output, vec!["-1", "1", "[]", "[]"]);
+}
+
+#[test]
+fn test_the_keys_an_anyval_call_result_gives_omit_and_pick_are_checked() {
+    let output = run(r#"import { print } from "std/io"
+import { omit, pick } from "std/object"
+val any = (v: AnyVal): AnyVal => v
+val m: { String: Int32 } = { "a": 1, "b": 2 }
+val names: String[] = ["a"]
+val none: Int32[] = []
+print([omit(m, any(names)), pick(m, any(["a"])), omit(m, any(none))])
+"#);
+    assert_eq!(output, vec!["[{\"b\": 2}, {\"a\": 1}, {\"a\": 1, \"b\": 2}]"]);
+    for (ty, value) in [
+        ("Int32[]", "[1, 2]"),
+        ("UInt8[]", "[1u8]"),
+        ("Float64[]", "[1.5]"),
+        ("Boolean[]", "[true]"),
+        ("{ \"a\": Int32 }[]", "[{ \"a\": 1 }]"),
+        ("Int32[][]", "[[1]]"),
+        ("Null[]", "[null]"),
+        ("AnyVal", "[\"a\", 1]"),
+    ] {
+        for call in ["omit", "pick"] {
+            let err = run_expect_err(&format!(
+                "import {{ {call} }} from \"std/object\"\nval any = (v: AnyVal): AnyVal => v\nval m: {{ String: Int32 }} = {{ \"a\": 1 }}\nval ks: {ty} = {value}\nval x = {call}(m, any(ks))\n"
+            ));
+            assert!(err.contains("an AnyVal value used as String[] is wrong"), "{call} {ty}: {err}");
+        }
+    }
+}
+
+#[test]
+fn test_an_anyval_refused_for_a_map_parameter_says_how_to_pass_it() {
+    let err = run_expect_err(
+        "import { get } from \"std/object\"\nval v: AnyVal = 1\nval x = get(v, \"a\")\n",
+    );
+    assert!(err.contains("declare `type T = { String: AnyVal }`"), "{err}");
+    let output = run(r#"import { print } from "std/io"
+import { get, merge } from "std/object"
+import { fromJson } from "std/json"
+type T = { String: AnyVal }
+val v: AnyVal = { "a": 1 }
+if v is T then
+  print(get(v, "a"))
+val u = T.fromJson(v)
+if u is T then
+  print(merge(u, u))
+"#);
+    assert_eq!(output, vec!["1", "{\"a\": 1}"]);
+}
+
+#[test]
+fn test_concat_of_an_anyval_that_is_no_list_is_a_fault() {
+    let output = run(r#"import { print } from "std/io"
+import { concat } from "std/iter"
+val any = (v: AnyVal): AnyVal => v
+print(concat(any([3, 1]), any(null)))
+print([1, 2].concat(any(["a"])))
+"#);
+    assert_eq!(output, vec!["[3, 1]", "[1, 2, \"a\"]"]);
+    for value in ["5", "2.5", "\"s\"", "true", "{ \"a\": 1 }"] {
+        for call in ["concat(v, [4])", "concat([4], v)"] {
+            let err = run_expect_err(&format!(
+                "import {{ concat }} from \"std/iter\"\nval v: AnyVal = {value}\nval x = {call}\n"
+            ));
+            assert!(err.contains("an AnyVal value used as"), "{value} {call}: {err}");
+        }
+    }
 }
 
 /// A record `filter` inside a chain hands on the list's own records, however the list is stored.
