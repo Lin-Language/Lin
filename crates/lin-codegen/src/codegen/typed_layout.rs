@@ -99,6 +99,12 @@ impl<'ctx> Codegen<'ctx> {
             Type::Named(n) => Type::named_record_fields(n).map(Type::sealed_object).or_else(|| named.get(n).cloned())?,
             _ => ty.clone(),
         };
+        // Typed code holds the erased types. A union's members keep their literals, which tell them apart.
+        let erased = lin_ir::lit_erase::erase_type(&body);
+        let body = match erased {
+            Type::Union(_) if !Self::is_sum_type(&erased) && matches!(body, Type::Union(_)) => body,
+            _ => erased,
+        };
         let count = match &body {
             Type::Object { fields, .. } => fields.len(),
             Type::FixedArray(es) => es.len(),
