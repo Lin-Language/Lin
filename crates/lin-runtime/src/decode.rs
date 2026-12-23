@@ -18,7 +18,7 @@ use crate::fs::make_decode_error;
 use crate::tagged::{
     TaggedVal, tagged_as_f64, lin_unbox_ptr, lin_tagged_clone,
     TAG_NULL, TAG_BOOL, TAG_INT8, TAG_INT16, TAG_INT32, TAG_INT64,
-    TAG_UINT8, TAG_UINT16, TAG_UINT32, TAG_UINT64, TAG_FLOAT32, TAG_FLOAT64,
+    TAG_UINT8, TAG_UINT16, TAG_UINT32, TAG_UINT64, TAG_FLOAT32, TAG_FLOAT64, TAG_FUNCTION,
     TAG_STR, TAG_ARRAY, TAG_RECORD, TAG_MAP, TAG_SUMNODE,
     alloc_tagged, string_map_shape,
 };
@@ -39,6 +39,7 @@ pub(crate) const KIND_UNION: u8 = 9;
 const KIND_STRLIT: u8 = 10;
 pub(crate) const KIND_MAP: u8 = 11;
 const KIND_CONV: u8 = 12;
+const KIND_FUNCTION: u8 = 13;
 
 /// Validation context. `is_mode`: the `is <T>` test (no conversion follows, and the decode `Error`
 /// object is not a string map). `in_map`: strict numerics — numeric representations must match
@@ -155,6 +156,13 @@ unsafe fn validate(
 
     match kind {
         KIND_JSON => Ok(()),
+        KIND_FUNCTION => {
+            if tag == TAG_FUNCTION {
+                Ok(())
+            } else {
+                Err(format!("expected a function at {}", path))
+            }
+        }
         KIND_NULL => {
             if tag == TAG_NULL {
                 Ok(())
@@ -498,7 +506,7 @@ pub(crate) unsafe fn number_tag(desc: &Desc, node: usize) -> Option<u8> {
 unsafe fn non_number_slots(desc: &Desc, node: usize) -> bool {
     match desc.u8_at(node) {
         KIND_CONV => non_number_slots(desc, desc.u32_at(node + 1) as usize),
-        KIND_BOOL | KIND_STRING | KIND_STRLIT | KIND_ARRAY | KIND_FIXED | KIND_OBJECT | KIND_MAP => true,
+        KIND_BOOL | KIND_STRING | KIND_STRLIT | KIND_ARRAY | KIND_FIXED | KIND_OBJECT | KIND_MAP | KIND_FUNCTION => true,
         _ => false,
     }
 }

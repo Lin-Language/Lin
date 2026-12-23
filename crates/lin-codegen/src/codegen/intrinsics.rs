@@ -2050,6 +2050,7 @@ const KIND_UNION: u8 = 9;
 const KIND_STRLIT: u8 = 10;
 const KIND_MAP: u8 = 11;
 const KIND_CONV: u8 = 12;
+const KIND_FUNCTION: u8 = 13;
 
 /// Inclusive value range of an integer map-key type (`{ K: V }` with an integer `K`): the exact
 /// range for a fixed-width integer, the literal min..max for a union of int literals.
@@ -2266,12 +2267,13 @@ impl<'a> DescEncoder<'a> {
             Type::UInt64 => { self.put_u8(KIND_INT); self.put_u8(8); self.put_u8(0); }
             Type::Float32 => { self.put_u8(KIND_FLOAT); self.put_u8(4); }
             Type::Float64 => { self.put_u8(KIND_FLOAT); self.put_u8(8); }
-            // AnyVal / unconstrained TypeVar / opaque handles / functions / iterators / Shared:
+            // Only the tag is testable: the checker refuses a test that would claim more (is_proof.rs).
+            Type::Function { .. } => self.put_u8(KIND_FUNCTION),
+            // AnyVal / unconstrained TypeVar / opaque handles / iterators / Shared:
             // accept any. `Shared<T>` is an opaque mutable-state box (ADR-043), not a JSON shape,
             // so a `fromJson` target containing it imposes no structural check.
             Type::TypeVar(_)
             | Type::Iterator(_)
-            | Type::Function { .. }
             | Type::Never
             | Type::Shared(_)
             // `Stream<T>` is opaque and never a `fromJson` target (not JSON-shaped, not
