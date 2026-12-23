@@ -983,10 +983,13 @@ impl Checker {
                 span,
             }
         };
-        let typed_body = match &declared_ret {
+        let mut typed_body = match &declared_ret {
             Some(d) if d.is_integer() => Self::widen_arith_to(typed_body, d),
             _ => typed_body,
         };
+        if let Some(declared) = &declared_ret {
+            typed_body = self.settle_anyval(typed_body, declared)?;
+        }
         let early_returns = ret_frame.as_ref().is_some_and(|f| !f.returned.is_empty());
         let body_ty = match &ret_frame {
             Some(f) if early_returns => self.join_returned(typed_body.ty(), &f.returned, span)?,
@@ -1572,6 +1575,9 @@ impl Checker {
         {
             let from = typed_body.ty();
             typed_body = TypedExpr::Coerce { span, from, to: expected_ret.clone(), expr: Box::new(typed_body) };
+        }
+        if let Some(declared) = &declared_ret {
+            typed_body = self.settle_anyval(typed_body, declared)?;
         }
         let early_returns = ret_frame.as_ref().is_some_and(|f| !f.returned.is_empty());
         let body_ty = match &ret_frame {

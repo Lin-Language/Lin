@@ -299,7 +299,8 @@ impl Checker {
             return r;
         }
         if let Some(r) = self.discard_tail_leaf(expr) {
-            return Ok(self.coerce_literal_dynamic_parts(r?, expected));
+            let r = self.settle_anyval(r?, expected)?;
+            return Ok(self.coerce_literal_dynamic_parts(r, expected));
         }
         let r = if self.in_tail_position && !Self::inherits_tail_position(expr) {
             self.in_tail_position = false;
@@ -309,7 +310,8 @@ impl Checker {
         } else {
             self.check_expr_node(expr, expected)
         };
-        let mut typed = self.coerce_literal_dynamic_parts(r?, expected);
+        let r = self.settle_anyval(r?, expected)?;
+        let mut typed = self.coerce_literal_dynamic_parts(r, expected);
         self.note_generic_tails(expr, expected);
         if expected.is_any_val() {
             typed = Self::loosen_dynamic_literal(typed);
@@ -318,6 +320,213 @@ impl Checker {
             return self.adopt_joined_type(typed, expected);
         }
         Ok(typed)
+    }
+
+    pub(super) fn is_dynamic(&self, t: &Type) -> bool {
+        t.is_any_val() || matches!(t, Type::Union(ms) if ms.iter().any(Type::is_any_val))
+    }
+
+    /// Whether converting an `AnyVal` to `target` needs more than a look at the value's kind: it
+    /// is, or may be, a list, a tuple or a sum of records.
+    pub(super) fn needs_shape_check(&self, target: &Type, depth: usize) -> bool {
+        match target {
+            Type::Array(element) => !element.is_any_val(),
+            Type::FixedArray(_) => true,
+            Type::Union(ms) => {
+                ms.iter().filter(|m| matches!(m, Type::Object { .. } | Type::Named(_))).count() > 1
+                    || ms.iter().any(|m| self.needs_shape_check(m, depth + 1))
+            }
+            Type::Named(n) if depth < 4 => match self.env.lookup_type(n) {
+                Some(decl) if decl.params.is_empty() => self.needs_shape_check(&decl.body, depth + 1),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Deal with every `AnyVal` that `typed` passes on as an `expected`: one reached through
+    /// `if`/`match`/block tails and literal parts is converted as it would be on its own, so it
+    /// is checked, or refused. Without this, a sibling branch or the literal around it gives the
+    /// whole its type and the conversion is made unchecked.
+    pub(super) fn settle_anyval(&mut self, typed: TypedExpr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
+        if self.lenient_json || self.takes_anything(expected) || !self.passes_on_anyval(&typed, 0) {
+            return Ok(typed);
+        }
+        self.settle_anyval_at(typed, expected, 0)
+    }
+
+    /// Whether a value `typed` evaluates to, or holds as a literal, is an `AnyVal`.
+    fn passes_on_anyval(&self, typed: &TypedExpr, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let passes = |e: &TypedExpr| self.passes_on_anyval(e, depth + 1);
+        match typed {
+            TypedExpr::If { then_br, else_br, .. } => passes(then_br) || passes(else_br),
+            TypedExpr::Match { arms, .. } => arms.iter().any(|a| passes(&a.body)),
+            TypedExpr::Block { expr, .. } => passes(expr),
+            TypedExpr::MakeArray { elements, .. } => elements.iter().any(passes),
+            TypedExpr::MakeObject { fields, .. } => fields.iter().any(|(_, v)| passes(v)),
+            leaf => self.is_dynamic(&leaf.ty()),
+        }
+    }
+
+    fn takes_anything(&self, t: &Type) -> bool {
+        match t {
+            Type::TypeVar(_) => true,
+            Type::Union(ms) => ms.iter().any(|m| self.takes_anything(m)),
+            _ => false,
+        }
+    }
+
+    /// Whether unboxing an `AnyVal` to this type, which checks its kind, checks all of it.
+    fn kind_check_suffices(t: &Type) -> bool {
+        match t {
+            Type::Union(ms) => ms.iter().all(Self::kind_check_suffices),
+            Type::Null | Type::Str | Type::StrLit(_) | Type::IntLit(_) => true,
+            Type::Map { value, .. } => value.is_any_val(),
+            other => other.is_flat_scalar(),
+        }
+    }
+
+    fn settle_anyval_at(&mut self, typed: TypedExpr, expected: &Type, depth: usize) -> Result<TypedExpr, Diagnostic> {
+        if depth > 16 {
+            return Ok(typed);
+        }
+        match typed {
+            TypedExpr::If { cond, then_br, else_br, result_type, span } => {
+                let before = (then_br.ty(), else_br.ty());
+                let then_br = self.settle_anyval_at(*then_br, expected, depth + 1)?;
+                let else_br = self.settle_anyval_at(*else_br, expected, depth + 1)?;
+                let after = (then_br.ty(), else_br.ty());
+                let result_type = if before == after {
+                    result_type
+                } else {
+                    self.converted_branches_type(&[after.0, after.1], expected)
+                };
+                Ok(TypedExpr::If { cond, then_br: Box::new(then_br), else_br: Box::new(else_br), result_type, span })
+            }
+            TypedExpr::Match { scrutinee, arms, result_type, span } => {
+                let mut changed = false;
+                let mut settled = Vec::with_capacity(arms.len());
+                for mut arm in arms {
+                    let before = arm.body.ty();
+                    arm.body = self.settle_anyval_at(arm.body, expected, depth + 1)?;
+                    changed |= arm.body.ty() != before;
+                    settled.push(arm);
+                }
+                let result_type = if changed {
+                    let tys: Vec<Type> = settled.iter().map(|a| a.body.ty()).collect();
+                    self.converted_branches_type(&tys, expected)
+                } else {
+                    result_type
+                };
+                Ok(TypedExpr::Match { scrutinee, arms: settled, result_type, span })
+            }
+            TypedExpr::Block { stmts, expr, ty, span } => {
+                let before = expr.ty();
+                let expr = self.settle_anyval_at(*expr, expected, depth + 1)?;
+                let ty = if expr.ty() == before { ty } else { expr.ty() };
+                Ok(TypedExpr::Block { stmts, expr: Box::new(expr), ty, span })
+            }
+            TypedExpr::MakeArray { elements, spreads, ty, span } => {
+                let shape = self.literal_target_shape(expected, false, 0);
+                let mut settled = Vec::with_capacity(elements.len());
+                let mut changed = false;
+                for (i, element) in elements.into_iter().enumerate() {
+                    let slot = match &shape {
+                        Some(Type::Array(e)) => Some((**e).clone()),
+                        Some(Type::FixedArray(es)) => es.get(i).cloned(),
+                        _ => None,
+                    };
+                    let before = element.ty();
+                    let element = match slot {
+                        Some(slot) if !self.takes_anything(&slot) => self.settle_anyval_at(element, &slot, depth + 1)?,
+                        _ => element,
+                    };
+                    changed |= element.ty() != before;
+                    settled.push(element);
+                }
+                let ty = match shape {
+                    Some(Type::Array(e)) if changed => Type::Array(e),
+                    Some(Type::FixedArray(es)) if es.len() == settled.len() && spreads.is_empty() => Type::FixedArray(settled.iter().map(TypedExpr::ty).collect()),
+                    _ => ty,
+                };
+                Ok(TypedExpr::MakeArray { elements: settled, spreads, ty, span })
+            }
+            TypedExpr::MakeObject { fields, spreads, computed_fields, order, spread_shadows, mut ty, span } => {
+                let shape = self
+                    .literal_target_shape(expected, true, 0)
+                    .or_else(|| self.discriminated_member_shape(expected, &fields));
+                let mut settled = Vec::with_capacity(fields.len());
+                for (name, value) in fields {
+                    let slot = match &shape {
+                        Some(Type::Object { fields, .. }) => fields.get(&name).cloned(),
+                        Some(Type::Map { value, .. }) => Some((**value).clone()),
+                        _ => None,
+                    };
+                    let value = match slot {
+                        Some(slot) if !self.takes_anything(&slot) => {
+                            let before = value.ty();
+                            let value = self.settle_anyval_at(value, &slot, depth + 1)?;
+                            if value.ty() != before {
+                                if let Type::Object { fields, .. } = &mut ty {
+                                    fields.insert(name.clone(), value.ty());
+                                }
+                            }
+                            value
+                        }
+                        _ => value,
+                    };
+                    settled.push((name, value));
+                }
+                Ok(TypedExpr::MakeObject { fields: settled, spreads, computed_fields, order, spread_shadows, ty, span })
+            }
+            leaf => {
+                let from = leaf.ty();
+                if !self.is_dynamic(&from) {
+                    return Ok(leaf);
+                }
+                if self.types_compatible(&from, expected) {
+                    return if self.needs_shape_check(expected, 0) { self.shape_checked(leaf, expected) } else { Ok(leaf) };
+                }
+                // A value on its own is left to the check of the place it is put.
+                if depth == 0 || Self::kind_check_suffices(expected) {
+                    return Ok(leaf);
+                }
+                let mut msg = format!("Expected type {}, got {}", expected, from);
+                if let Some(breakdown) = self.explain_mismatch(&from, expected) {
+                    msg.push_str(&breakdown);
+                }
+                Err(self.with_rigid_type_param_help(Diagnostic::error(leaf.span(), msg), &from, expected))
+            }
+        }
+    }
+
+    /// `value` (an `AnyVal`) converted to `target` after checking all of it.
+    pub(super) fn shape_checked(&mut self, value: TypedExpr, target: &Type) -> Result<TypedExpr, Diagnostic> {
+        let span = value.span();
+        let from = value.ty();
+        if !self.types_compatible(&from, target) {
+            return Ok(value);
+        }
+        let mut named_defs = Vec::new();
+        self.collect_named_defs(target, &mut std::collections::HashSet::new(), &mut named_defs);
+        if mentions_function_value(target, &named_defs, &mut Vec::new()) {
+            return Err(Diagnostic::error(
+                span,
+                format!("an AnyVal value cannot be used as {target}: a function inside it cannot be checked"),
+            ));
+        }
+        let checked = TypedExpr::FromJson {
+            check: true,
+            target: target.clone(),
+            value: Box::new(value),
+            result_type: from.clone(),
+            named_defs,
+            span,
+        };
+        Ok(TypedExpr::Coerce { expr: Box::new(checked), from, to: target.clone(), span })
     }
 
     /// A literal made as an `AnyVal` has no declared types, at any depth: its lists, records and
@@ -1259,6 +1468,11 @@ impl Checker {
             r?
         } else {
             self.infer_expr(expr)?
+        };
+        let inferred = if matches!(inferred, TypedExpr::If { .. } | TypedExpr::Match { .. } | TypedExpr::Block { .. }) {
+            self.settle_anyval(inferred, expected)?
+        } else {
+            inferred
         };
         // Contextual integer widening (ADR-019): compute integer arithmetic in the wider expected
         // type rather than at the operands' width and widening only the result. Must run BEFORE the
@@ -3408,18 +3622,15 @@ impl Checker {
     }
 
     /// Check a single `if`/`match` branch body against the expected (declared return / context)
-    /// type, refining object/string literals structurally. A branch whose value is `AnyVal`
-    /// (`TypeVar(u32::MAX)`, the top/dynamic type) is accepted where any structured type is
-    /// expected: `AnyVal` is accept-any in this checked-arm position, so a function declared to
-    /// return `R` may yield an `AnyVal` value from one arm and a concrete `R`-shaped object from
-    /// another, and an `is R` test keeps its value statically `AnyVal`. The record kind is checked at
-    /// run time at the crossing; the fields are not. It deliberately does NOT relax `is_compatible_env`
-    /// (ADR-030 still rejects a direct `val p: Person = jsonValue` decode).
+    /// type, refining object/string literals structurally. An `AnyVal` branch is taken where the
+    /// same value on its own would be, or where checking its kind checks all of it.
     pub(crate) fn check_branch_against(&mut self, body: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
         // First try the bidirectional refinement path (object/string-literal/nested if/match).
         let typed = self.check_expr_branch_inner(body, expected)?;
+        let typed = self.settle_anyval(typed, expected)?;
         let ty = typed.ty();
-        if is_any_val(&ty) || self.types_compatible(&ty, expected) {
+        let unchecked = self.lenient_json || self.takes_anything(expected) || Self::kind_check_suffices(expected);
+        if is_any_val(&ty) && unchecked || self.types_compatible(&ty, expected) {
             Ok(typed)
         } else {
             let mut msg = format!("Expected type {}, got {}", expected, ty);
@@ -6032,6 +6243,21 @@ fn spread_holds_exactly_its_type(t: &Type) -> bool {
         Type::Null => true,
         Type::Union(ts) => ts.iter().all(spread_holds_exactly_its_type),
         other => Type::sealed_fields(other).is_some(),
+    }
+}
+
+fn mentions_function_value(t: &Type, named: &[(String, Type)], seen: &mut Vec<String>) -> bool {
+    match t {
+        Type::Function { .. } => true,
+        Type::Array(e) => mentions_function_value(e, named, seen),
+        Type::FixedArray(es) | Type::Union(es) => es.iter().any(|e| mentions_function_value(e, named, seen)),
+        Type::Object { fields, .. } => fields.values().any(|f| mentions_function_value(f, named, seen)),
+        Type::Map { value, .. } => mentions_function_value(value, named, seen),
+        Type::Named(n) if !seen.contains(n) => {
+            seen.push(n.clone());
+            named.iter().any(|(m, body)| m == n && mentions_function_value(body, named, seen))
+        }
+        _ => false,
     }
 }
 

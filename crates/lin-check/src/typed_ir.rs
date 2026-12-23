@@ -307,6 +307,9 @@ pub enum TypedExpr {
     /// `value` is the AnyVal input; `result_type` is `T | Error` and flows to the surrounding
     /// assignment/return check.
     FromJson {
+        /// Only check that `value` (an `AnyVal`) has the shape of `target`, faulting if not: the
+        /// result is `value` itself, still an `AnyVal`, for the enclosing `Coerce` to convert.
+        check: bool,
         target: Type,
         value: Box<TypedExpr>,
         result_type: Type,
