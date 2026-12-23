@@ -10574,7 +10574,8 @@ fn test_window_index_faults_like_the_window_made_first() {
         };
         let fast = body(format!("  xs.{maker}({size}){step}"));
         // A read of a window in place names its site; the list read it stands for does not always.
-        let at = |e: String| e[e.find("Runtime error").expect("a fault")..].to_string();
+        // The first line only: a sanitised build also reports what the fault left live.
+        let at = |e: String| e[e.find("Runtime error").expect("a fault")..].lines().next().unwrap().to_string();
         let slow = body(format!("  val ws = xs.{maker}({size})\n  ws{step}"));
         assert_eq!(at(run_expecting_fault(&fast)), at(run_expecting_fault(&slow)), "{maker}({size}) w[{index}]");
         assert_eq!(run_failing_binary_stdout(&fast), run_failing_binary_stdout(&slow), "{maker}({size}) w[{index}]");
