@@ -1918,7 +1918,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // `Tree` resolves as sealed). Without this intercept the GENERAL path below would
             // materialise each sealed field VALUE to a boxed LinMap — the wrong representation
             // for a NullableRecord slot.
-            if spreads.is_empty() && computed_fields.is_empty() {
+            if computed_fields.is_empty() {
                 if let Some(t) = try_lower_sealed_literal(expr, ty, builder, ctx) {
                     return t;
                 }
