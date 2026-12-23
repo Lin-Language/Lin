@@ -1517,9 +1517,8 @@ pub unsafe extern "C-unwind" fn lin_array_check_store(arr: *mut LinArray, idx: i
 }
 
 /// Like `lin_array_set`, but CONSUMES the caller's owned box `tagged` (a fresh +1 `TaggedVal*`).
-/// Only a tagged (0xFF) in-range slot MOVES the box's 16 bytes (and so its inner reference) in; the
-/// source shell is then freed. Every other destination (flat scalar buffer, sealed 0xFE/0xFD array,
-/// null array) copies/borrows or no-ops, so the box is FULLY released afterwards.
+/// Where the store takes the box's inner reference (`array_store`), only the shell is freed; every
+/// other destination copies a scalar or no-ops, so the box is FULLY released afterwards.
 /// The runtime decides, so the caller never has to guess from the static type whether the set moved.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64, tagged: *mut u8) {
@@ -1536,13 +1535,7 @@ pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64
     }
     check_flat_set_compatible(arr, idx, tagged as *const crate::tagged::TaggedVal);
     std::mem::forget(guard);
-    let moved = if arr.is_null() {
-        false
-    } else {
-        (*arr).elem_tag == 0xFF && idx >= 0 && idx < (*arr).len as i64
-    };
-    lin_array_set(arr, idx, tagged as *const crate::tagged::TaggedVal);
-    if moved {
+    if array_store(arr, idx, tagged as *const crate::tagged::TaggedVal) {
         crate::tagged::lin_tagged_free_box(tagged);
     } else {
         crate::tagged::lin_tagged_release(tagged);
@@ -1566,9 +1559,8 @@ pub unsafe extern "C-unwind" fn lin_array_set_sumnode_owned(arr: *mut LinArray, 
         crate::view::fault_read_only();
     }
     check_flat_set_compatible(arr, idx, &tv);
-    lin_array_set(arr, idx, &tv);
+    let moved = array_store(arr, idx, &tv);
     std::mem::forget(guard);
-    let moved = !arr.is_null() && (*arr).elem_tag == 0xFF;
     if !moved {
         crate::sumnode::lin_sumnode_release_self(node);
     }
@@ -1576,13 +1568,21 @@ pub unsafe extern "C-unwind" fn lin_array_set_sumnode_owned(arr: *mut LinArray, 
 
 /// Set the element at index (in-place mutation). Handles both flat and tagged arrays. An
 /// out-of-bounds index (negative or past the end) is a runtime fault (spec §6.1).
+///
+/// The caller hands over the value's reference and keeps the box itself: a tagged slot takes the
+/// reference with the bytes, and a record array converts the value and releases it.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
     if !arr.is_null() && (*arr)._pad3[2] != 0 {
         crate::view::fault_read_only();
     }
+    array_store(arr, idx, tagged);
+}
+
+/// `lin_array_set`, returning whether the value's reference was taken (moved in or released).
+unsafe fn array_store(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) -> bool {
     use crate::tagged::*;
-    if arr.is_null() { return; }
+    if arr.is_null() { return false; }
     let len = (*arr).len as i64;
     let actual = write_index(arr, idx);
     if actual >= len { lin_flat_array_oob(arr, idx) }
@@ -1632,7 +1632,7 @@ pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagg
         // consume the transferred element reference (the 0xFF branch above is a move — the
         // lowering supplies an owning reference and never releases it).
         if tagged.is_null() {
-            return;
+            return false;
         }
         // Dispatch on tag: TAG_MAP (direct) or TAG_RECORD (materialize to map first).
         let stride = (*arr).elem_stride;
@@ -1643,7 +1643,8 @@ pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagg
             crate::sealed::pack_named_payload_from_map(slot, map, (*arr).elem_named_desc);
             #[cfg(feature = "shared-rc")]
             seal_packed_slot_if_immortal(arr, slot);
-            // TAG_MAP: retaining semantics — caller keeps the box, no consume.
+            crate::map::lin_map_release(map as *mut crate::map::LinMap);
+            return true;
         } else if (*tagged).tag == crate::tagged::TAG_RECORD {
             let sealed = (*tagged).payload as *mut u8;
             if !sealed.is_null() {
@@ -1669,24 +1670,24 @@ pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagg
                 seal_packed_slot_if_immortal(arr, slot);
                 crate::map::lin_map_release(lmap);
             }
-            // TAG_RECORD: retaining semantics — caller keeps the box, no consume.
+            if !sealed.is_null() {
+                crate::sealed::lin_sealed_release_self(sealed);
+            }
+            return true;
         } else {
-            return; // non-record value — silent no-op (spec §6.1)
+            return false; // non-record value — silent no-op (spec §6.1)
         }
     } else if elem_tag == SEALED_PTR_ARRAY_TAG {
         // Pointer-backed (0xFD): `tagged` is a TAG_RECORD (since Stage 3) or TAG_MAP.
         // Project it into a fresh sealed struct and store that.
-        // Contract: lin_array_set does NOT consume `tagged` — the caller retains it and will
-        // release it separately. We borrow `obj` from tagged, pack into a new sealed struct,
-        // and store the struct. No release of obj or tagged here.
         if tagged.is_null() {
-            return;
+            return false;
         }
         let named = (*arr).elem_named_desc;
         let heap_desc = (*arr).elem_desc;
         let new_sptr = if (*tagged).tag == crate::tagged::TAG_MAP {
             let map = (*tagged).payload as *const crate::map::LinMap;
-            if map.is_null() { return; }
+            if map.is_null() { return false; }
             let built = crate::sealed::alloc_sealed_struct_from_map(map, named, heap_desc);
             #[cfg(feature = "shared-rc")]
             seal_shell_if_immortal(arr, built);
@@ -1701,7 +1702,7 @@ pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagg
             sealed
         } else if (*tagged).tag == crate::tagged::TAG_RECORD {
             let sealed = (*tagged).payload as *mut u8;
-            if sealed.is_null() { return; }
+            if sealed.is_null() { return false; }
             // Build the projection LinMap via descriptor-walk (no materialize helper).
             let named_desc_ptr = *((sealed.add(16)) as *const *const u8);
             let field_count = if named_desc_ptr.is_null() { 0u32 } else {
@@ -1725,7 +1726,7 @@ pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagg
             crate::map::lin_map_release(lmap);
             sptr
         } else {
-            return;
+            return false;
         };
         let slot = ((*arr).data as *mut *mut u8).add(actual as usize);
         let old = *slot;
@@ -1733,6 +1734,12 @@ pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagg
             crate::sealed::lin_sealed_release_self(old);
         }
         *slot = new_sptr; // transfer alloc rc=1 to slot
+        if (*tagged).tag == crate::tagged::TAG_MAP {
+            crate::map::lin_map_release((*tagged).payload as *mut crate::map::LinMap);
+        } else {
+            crate::sealed::lin_sealed_release_self((*tagged).payload as *mut u8);
+        }
+        return true;
     } else {
         let tag = if tagged.is_null() { TAG_NULL } else { (*tagged).tag };
         let payload = if tagged.is_null() { 0u64 } else { (*tagged).payload };
@@ -1763,7 +1770,9 @@ pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagg
             }
             _ => {}
         }
+        return false;
     }
+    true
 }
 
 #[no_mangle]
