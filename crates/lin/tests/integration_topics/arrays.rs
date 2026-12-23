@@ -9076,3 +9076,64 @@ print(toString(rotate(nums, 3)))
         assert!(!body.iter().any(|l| l.contains(part)), "{part} remains:\n{}", body.join("\n"));
     }
 }
+
+const INDEX_OF_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, for, reduce } from "std/iter"
+import { toFloat64 } from "std/number"
+import { indexOf, push } from "std/array"
+import { length } from "std/array"
+val slow = (xs: Int32[], t: Int32, from: Int32): Int32 =>
+  val start = if from < 0 then xs.length() + from else from
+  return range(0, xs.length()).reduce(-1, (found, i) => if found == -1 && i >= start && xs[i] == t then i else found)
+var wrong = 0
+[0, 1, 63, 64, 65, 128, 200].for(len =>
+  val xs: Int32[] = range(0, len).map(i => i % 150)
+  [-1000, -130, -65, -1, 0, 1, 63, 64, 65, 127, 199, 1000].for(from =>
+    [0, 1, 62, 63, 64, 127, 149, 150].for(t =>
+      if xs.indexOf(t, from) == slow(xs, t, from) then null else wrong = wrong + 1
+    )
+    if xs.indexOf(64) == slow(xs, 64, 0) then null else wrong = wrong + 1
+  )
+)
+print(toString(wrong))
+var floats: Float64[] = range(0, 100).map(i => i.toFloat64())
+val zero = 0.0
+floats[70] = zero / zero
+floats[80] = -0.0
+print(toString([floats.indexOf(floats[70]), floats.indexOf(0.0, 1), floats.indexOf(99.0)]))
+var tagged: Int32[][] = []
+val view: AnyVal = tagged
+push(view, [5, 6, 7, 8])
+print(toString([tagged[0].indexOf(7), tagged[0].indexOf(5, 1), tagged[0].indexOf(8, -1)]))
+"#;
+
+/// `indexOf` over a list of numbers skips whole blocks which do not hold the value.
+#[test]
+fn test_index_of_numbers_matches_a_scan() {
+    let want = ["0", "[-1, 80, 99]", "[2, -1, 3]"];
+    assert_eq!(run_rc_strict(INDEX_OF_SRC), want);
+    if let Some(out) = run_asan_case(INDEX_OF_SRC, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_index_of_numbers_searches_in_blocks() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map } from "std/iter"
+import { indexOf } from "std/array"
+val find = (xs: Int32[], t: Int32): Int32 => xs.indexOf(t)
+val nums: Int32[] = range(0, 10).map(i => i)
+print(toString(find(nums, 3)))
+"#,
+    );
+    let body: Vec<&str> = ir
+        .lines()
+        .skip_while(|l| !(l.starts_with("define") && l.contains("@find(")))
+        .take_while(|l| *l != "}")
+        .collect();
+    assert!(body.iter().any(|l| l.starts_with("skip_body")), "no block search:\n{}", body.join("\n"));
+}
