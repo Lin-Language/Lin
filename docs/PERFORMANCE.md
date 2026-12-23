@@ -20,10 +20,10 @@ the slow path by design.
 across compiler changes. Most target 0.5–2 s; the `micro_*.lin` files isolate one code shape each and are
 deliberately small. When an optimisation lands, a benchmark that targets it lands with it.
 
-**Cross-language suite** (`benchmarks/compare/`, `compare.sh`; details in its `README.md`). Seventeen
+**Cross-language suite** (`benchmarks/compare/`, `compare.sh`; details in its `README.md`). Eighteen
 workloads in Lin, Rust, Go, Node, Java, C# and Nim, plus Python (Python opt-in, `async_io` run directly): dijkstra, interp,
 parallel, recursion, pipeline, records, async_io, nbody, knucleotide, binarytrees, revcomp, closures,
-optres, bytecode, analytics, csvparse, hashjoin.
+optres, bytecode, analytics, csvparse, hashjoin, lists.
 - **Correctness gate.** Every implementation prints exactly one `RESULT=<int>`. The first language's value
   is the reference; any other value marks the cell `MISMATCH`. A timing is meaningful only when all agree.
 - **The 500 ms rule.** Each workload is sized so the fastest compiled language runs for at least ~500 ms
