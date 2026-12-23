@@ -11235,3 +11235,23 @@ rename(user)
         assert!(err.contains(wanted), "{wanted}: {err}");
     }
 }
+
+#[test]
+fn test_a_write_through_an_error_narrowed_record_reaches_the_union() {
+    let out = run(r#"
+import { print } from "std/io"
+import { push } from "std/array"
+type Msg = { "type": String, "message": String }
+val m: Msg = { "type": "error", "message": "one" }
+val u: Msg | Error = m
+if u is Error then
+  val e: Error = u
+  e["message"] = "bound"
+  print(u)
+var errs: Error[] = []
+if u is Error then push(errs, u)
+errs[0]["message"] = "listed"
+print(u)
+"#);
+    assert_eq!(out, [r#"{"type": "error", "message": "bound"}"#, r#"{"type": "error", "message": "listed"}"#]);
+}
