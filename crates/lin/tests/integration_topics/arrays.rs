@@ -10802,3 +10802,28 @@ fn test_combinators_over_a_window_match_the_window_made_first() {
         }
     }
 }
+
+#[test]
+fn test_filled_tagged_lists_hold_a_reference_per_slot() {
+    let src = "import { print } from \"std/io\"\n\
+        import { arrayAllocateFilled, push } from \"std/array\"\n\
+        import { toString } from \"std/string\"\n\
+        val go = (n: Int32) =>\n\
+        \x20 val flags = arrayAllocateFilled(n, false)\n\
+        \x20 flags[0] = true\n\
+        \x20 val words = arrayAllocateFilled(n, \"w${n}\")\n\
+        \x20 words[1] = \"other\"\n\
+        \x20 val lists = arrayAllocateFilled(n, [n])\n\
+        \x20 push(lists[0], 9)\n\
+        \x20 val mixed: (Int32 | String)[] = arrayAllocateFilled(n, \"m${n}\")\n\
+        \x20 mixed[2] = 4\n\
+        \x20 val nothing = arrayAllocateFilled(n, null)\n\
+        \x20 print(\"${flags} ${words} ${lists} ${mixed} ${nothing}\")\n\
+        \x20 print(arrayAllocateFilled(0, \"e${n}\").toString())\n\
+        go(3)\n";
+    let want = ["[true, false, false] [\"w3\", \"other\", \"w3\"] [[3, 9], [3, 9], [3, 9]] [\"m3\", \"m3\", 4] [null, null, null]", "[]"];
+    assert_eq!(run(src), want);
+    if let Some(checked) = run_asan_case(src, true, true) {
+        assert_eq!(checked, want, "ASan + leak detector");
+    }
+}

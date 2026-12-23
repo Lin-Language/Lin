@@ -3296,6 +3296,17 @@ pub unsafe extern "C" fn lin_flat_array_free_f64(arr: *mut LinArray) {
 // it immediately, avoiding all push/realloc overhead.
 
 /// Allocate a tagged array of `len` null elements (TAG_NULL, payload=0).
+/// Write `tagged` to every slot of `arr`, a tagged list straight from [`lin_array_alloc_null`]. Each
+/// slot takes a reference of its own; the caller keeps the one it has.
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_fill(arr: *mut LinArray, tagged: *const crate::tagged::TaggedVal) {
+    let value = std::ptr::read(tagged);
+    for i in 0..(*arr).len as usize {
+        crate::tagged::retain_tagged_payload_pub(&value);
+        std::ptr::write((*arr).data.add(i) as *mut crate::tagged::TaggedVal, std::ptr::read(&value));
+    }
+}
+
 /// All slots are pre-filled; no push calls needed. len is also the capacity.
 #[no_mangle]
 pub unsafe extern "C" fn lin_array_alloc_null(len: u64) -> *mut LinArray {
