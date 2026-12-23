@@ -738,31 +738,39 @@ impl StreamSource for TakeSource {
 /// unterminated line at EOF.
 struct LinesSource {
     up: Upstream,
-    buf: Vec<u8>,
+    buf: ByteQueue,
+    /// Bytes at the front of `buf` already known to hold no line terminator.
+    scanned: usize,
     upstream_done: bool,
     /// Cap on a single partial line before failing in-band (see `MAX_LINE_BYTES`). Configurable
     /// via `linesMax(s, n)`; `lines(s)` uses the default.
     max_line_bytes: usize,
 }
 impl LinesSource {
-    /// Pop the next complete line from `buf`, returning the line bytes WITHOUT its terminator
-    /// (`\n`, `\r\n`, or a lone `\r`). Returns None if `buf` holds no full line. A `\r` that is
+    /// The next complete line in `buf`: its length WITHOUT the terminator (`\n`, `\r\n`, or a
+    /// lone `\r`) and the bytes it takes up with it. None if there is no full line. A `\r` that is
     /// the last buffered byte is held back until more input (or EOF) shows whether a `\n` follows.
-    fn pop_line(&mut self) -> Option<Vec<u8>> {
-        let pos = self.buf.iter().position(|&b| b == b'\n' || b == b'\r')?;
-        let term_len = if self.buf[pos] == b'\n' {
+    fn find_line(&mut self) -> Option<(usize, usize)> {
+        let bytes = self.buf.as_slice();
+        let Some(pos) = memchr::memchr2(b'\n', b'\r', &bytes[self.scanned..]).map(|at| self.scanned + at) else {
+            self.scanned = bytes.len();
+            return None;
+        };
+        let term_len = if bytes[pos] == b'\n' {
             1
         } else {
-            match self.buf.get(pos + 1) {
+            match bytes.get(pos + 1) {
                 Some(b'\n') => 2,
                 Some(_) => 1,
                 None if self.upstream_done => 1,
-                None => return None,
+                None => {
+                    self.scanned = pos;
+                    return None;
+                }
             }
         };
-        let mut line: Vec<u8> = self.buf.drain(..pos + term_len).collect();
-        line.truncate(pos);
-        Some(line)
+        self.scanned = 0;
+        Some((pos, pos + term_len))
     }
 }
 impl StreamSource for LinesSource {
@@ -775,28 +783,33 @@ impl StreamSource for LinesSource {
     }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         loop {
-            if let Some(line) = self.pop_line() {
-                return TaggedOutcome::Item(string_to_tagged(&line));
+            if let Some((len, taken)) = self.find_line() {
+                let line = string_to_tagged(&self.buf.as_slice()[..len]);
+                self.buf.consume(taken);
+                return TaggedOutcome::Item(line);
             }
             if self.upstream_done {
                 // Flush a final unterminated line, if any.
                 if self.buf.is_empty() {
                     return TaggedOutcome::Eof;
                 }
-                let line = std::mem::take(&mut self.buf);
-                return TaggedOutcome::Item(string_to_tagged(&line));
+                let line = string_to_tagged(self.buf.as_slice());
+                self.buf.clear();
+                self.scanned = 0;
+                return TaggedOutcome::Item(line);
             }
             match self.up.pull() {
                 TaggedOutcome::Eof => self.upstream_done = true,
                 TaggedOutcome::Err(m) => return TaggedOutcome::Err(m),
                 TaggedOutcome::Item(item) => {
-                    append_u8_array_to(&mut self.buf, item);
+                    self.buf.append(item);
                     crate::tagged::lin_tagged_release(item);
                     // Bound the partial-line buffer: a stream with no newline must not grow an
                     // unbounded allocation. Fail in-band once a single line exceeds the cap.
                     if self.buf.len() > self.max_line_bytes {
                         let cap = self.max_line_bytes;
                         self.buf.clear();
+                        self.scanned = 0;
                         return TaggedOutcome::Err(format!(
                             "lines(): a single line exceeded {} bytes without a newline — refusing to buffer unbounded input",
                             cap
@@ -816,7 +829,7 @@ impl StreamSource for LinesSource {
 struct ChunksSource {
     up: Upstream,
     size: usize,
-    buf: Vec<u8>,
+    buf: ByteQueue,
     upstream_done: bool,
 }
 impl StreamSource for ChunksSource {
@@ -830,21 +843,23 @@ impl StreamSource for ChunksSource {
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         loop {
             if self.buf.len() >= self.size && self.size > 0 {
-                let piece: Vec<u8> = self.buf.drain(..self.size).collect();
-                return TaggedOutcome::Item(bytes_to_u8_array(&piece));
+                let piece = bytes_to_u8_array(&self.buf.as_slice()[..self.size]);
+                self.buf.consume(self.size);
+                return TaggedOutcome::Item(piece);
             }
             if self.upstream_done {
                 if self.buf.is_empty() {
                     return TaggedOutcome::Eof;
                 }
-                let piece = std::mem::take(&mut self.buf);
-                return TaggedOutcome::Item(bytes_to_u8_array(&piece));
+                let piece = bytes_to_u8_array(self.buf.as_slice());
+                self.buf.clear();
+                return TaggedOutcome::Item(piece);
             }
             match self.up.pull() {
                 TaggedOutcome::Eof => self.upstream_done = true,
                 TaggedOutcome::Err(m) => return TaggedOutcome::Err(m),
                 TaggedOutcome::Item(item) => {
-                    append_u8_array_to(&mut self.buf, item);
+                    self.buf.append(item);
                     crate::tagged::lin_tagged_release(item);
                 }
             }
@@ -1696,6 +1711,52 @@ unsafe fn append_u8_array_to(buf: &mut Vec<u8>, item: *mut u8) {
     }
 }
 
+/// Bytes read from upstream and not yet handed on. Taking from the front only moves a cursor; the
+/// consumed part is dropped before the next chunk is appended, so the buffer never holds more than
+/// what is unconsumed plus one chunk.
+#[derive(Default)]
+struct ByteQueue {
+    buf: Vec<u8>,
+    start: usize,
+}
+
+impl ByteQueue {
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[self.start..]
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len() - self.start
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.start += n;
+    }
+
+    /// Up to `n` bytes off the front.
+    fn take(&mut self, n: usize) -> Vec<u8> {
+        let n = n.min(self.len());
+        let front = self.as_slice()[..n].to_vec();
+        self.consume(n);
+        front
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.start = 0;
+    }
+
+    unsafe fn append(&mut self, item: *mut u8) {
+        self.buf.drain(..self.start);
+        self.start = 0;
+        append_u8_array_to(&mut self.buf, item);
+    }
+}
+
 /// Box a byte slice as a `String` tagged value (lossy UTF-8). Lines/text are UTF-8 strings.
 unsafe fn string_to_tagged(bytes: &[u8]) -> *mut u8 {
     use crate::tagged::{alloc_tagged, TAG_STR};
@@ -2097,7 +2158,7 @@ pub unsafe extern "C" fn lin_stream_lines(s: *const u8, max_bytes: i64) -> *mut 
     let up = own_upstream(s);
     // `max_bytes <= 0` selects the default cap; a positive value sets an explicit per-line bound.
     let max_line_bytes = if max_bytes > 0 { max_bytes as usize } else { MAX_LINE_BYTES };
-    StreamBox::new_boxed(Box::new(LinesSource { up, buf: Vec::new(), upstream_done: false, max_line_bytes }))
+    StreamBox::new_boxed(Box::new(LinesSource { up, buf: ByteQueue::default(), scanned: 0, upstream_done: false, max_line_bytes }))
 }
 
 /// `chunks(s, n)` → a `Stream<UInt8[]>` re-chunked to `n` bytes per item.
@@ -2105,7 +2166,7 @@ pub unsafe extern "C" fn lin_stream_lines(s: *const u8, max_bytes: i64) -> *mut 
 pub unsafe extern "C" fn lin_stream_chunks(s: *const u8, n: i64) -> *mut u8 {
     let up = own_upstream(s);
     let size = if n > 0 { n as usize } else { 1 };
-    StreamBox::new_boxed(Box::new(ChunksSource { up, size, buf: Vec::new(), upstream_done: false }))
+    StreamBox::new_boxed(Box::new(ChunksSource { up, size, buf: ByteQueue::default(), upstream_done: false }))
 }
 
 /// `writeStream(s, path)` → a RAW sink `Stream` that, when driven, writes each item of `s` to
@@ -2533,7 +2594,7 @@ struct TarReaderState {
     /// The parent upstream (one owned ref). Closed exactly once when the reader finishes.
     up: Upstream,
     /// Bytes pulled from upstream but not yet consumed (header bytes, body bytes, padding).
-    buf: Vec<u8>,
+    buf: ByteQueue,
     /// True once the parent has signalled EOF (or errored).
     upstream_done: bool,
     /// True once the parent has produced an in-band read Error (short-circuits the driver).
@@ -2550,7 +2611,7 @@ impl TarReaderState {
         while self.buf.len() < n && !self.upstream_done {
             match self.up.pull() {
                 TaggedOutcome::Item(item) => {
-                    append_u8_array_to(&mut self.buf, item);
+                    self.buf.append(item);
                     crate::tagged::lin_tagged_release(item);
                 }
                 TaggedOutcome::Eof => self.upstream_done = true,
@@ -2568,8 +2629,7 @@ impl TarReaderState {
     /// Take up to `n` bytes off the front of `buf` (filling from upstream as needed).
     unsafe fn take_front(&mut self, n: usize) -> Vec<u8> {
         self.fill_at_least(n);
-        let take = n.min(self.buf.len());
-        self.buf.drain(..take).collect()
+        self.buf.take(n)
     }
 }
 
@@ -2759,7 +2819,7 @@ pub unsafe extern "C-unwind" fn lin_stream_untar(s: *const u8, body: *mut u8) ->
     // Own the parent (one ref) inside the shared state; release the caller-suppressed boxed value.
     let state = std::sync::Arc::new(std::sync::Mutex::new(TarReaderState {
         up: own_upstream(s),
-        buf: Vec::new(),
+        buf: ByteQueue::default(),
         upstream_done: false,
         upstream_err: None,
         current_entry_remaining: 0,
@@ -2833,7 +2893,7 @@ pub unsafe extern "C-unwind" fn lin_stream_untar(s: *const u8, body: *mut u8) ->
 /// adapters. Zero-block (end-of-archive) → Eof.
 struct ManifestSource {
     up: Upstream,
-    buf: Vec<u8>,
+    buf: ByteQueue,
     upstream_done: bool,
 }
 unsafe impl Send for ManifestSource {}
@@ -2842,7 +2902,7 @@ impl ManifestSource {
         while self.buf.len() < n && !self.upstream_done {
             match self.up.pull() {
                 TaggedOutcome::Item(item) => {
-                    append_u8_array_to(&mut self.buf, item);
+                    self.buf.append(item);
                     crate::tagged::lin_tagged_release(item);
                 }
                 TaggedOutcome::Eof => self.upstream_done = true,
@@ -2853,8 +2913,7 @@ impl ManifestSource {
     }
     unsafe fn take_front(&mut self, n: usize) -> Result<Vec<u8>, String> {
         self.fill_at_least(n)?;
-        let take = n.min(self.buf.len());
-        Ok(self.buf.drain(..take).collect())
+        Ok(self.buf.take(n))
     }
 }
 impl StreamSource for ManifestSource {
@@ -2892,7 +2951,7 @@ impl StreamSource for ManifestSource {
 pub unsafe extern "C" fn lin_stream_manifest(s: *const u8) -> *mut u8 {
     StreamBox::new_boxed(Box::new(ManifestSource {
         up: own_upstream(s),
-        buf: Vec::new(),
+        buf: ByteQueue::default(),
         upstream_done: false,
     }))
 }
@@ -2902,7 +2961,7 @@ pub unsafe extern "C" fn lin_stream_manifest(s: *const u8) -> *mut u8 {
 /// parent. Zero-block → Eof.
 struct FilesSource {
     up: Upstream,
-    buf: Vec<u8>,
+    buf: ByteQueue,
     upstream_done: bool,
 }
 unsafe impl Send for FilesSource {}
@@ -2911,7 +2970,7 @@ impl FilesSource {
         while self.buf.len() < n && !self.upstream_done {
             match self.up.pull() {
                 TaggedOutcome::Item(item) => {
-                    append_u8_array_to(&mut self.buf, item);
+                    self.buf.append(item);
                     crate::tagged::lin_tagged_release(item);
                 }
                 TaggedOutcome::Eof => self.upstream_done = true,
@@ -2922,8 +2981,7 @@ impl FilesSource {
     }
     unsafe fn take_front(&mut self, n: usize) -> Result<Vec<u8>, String> {
         self.fill_at_least(n)?;
-        let take = n.min(self.buf.len());
-        Ok(self.buf.drain(..take).collect())
+        Ok(self.buf.take(n))
     }
 }
 impl StreamSource for FilesSource {
@@ -3014,7 +3072,7 @@ impl StreamSource for FilesSource {
 pub unsafe extern "C" fn lin_stream_files(s: *const u8) -> *mut u8 {
     StreamBox::new_boxed(Box::new(FilesSource {
         up: own_upstream(s),
-        buf: Vec::new(),
+        buf: ByteQueue::default(),
         upstream_done: false,
     }))
 }
@@ -3037,7 +3095,7 @@ pub unsafe extern "C" fn lin_stream_files(s: *const u8) -> *mut u8 {
 /// Shared state for the entries adapter + all TarEntry/TarBody handles derived from it.
 struct TarEntriesState {
     up: Upstream,
-    buf: Vec<u8>,
+    buf: ByteQueue,
     upstream_done: bool,
     upstream_err: Option<String>,
     /// Bytes of the CURRENT entry's body not yet consumed (by either a TarBodySource or the
@@ -3055,7 +3113,7 @@ impl TarEntriesState {
         while self.buf.len() < n && !self.upstream_done {
             match self.up.pull() {
                 TaggedOutcome::Item(item) => {
-                    append_u8_array_to(&mut self.buf, item);
+                    self.buf.append(item);
                     crate::tagged::lin_tagged_release(item);
                 }
                 TaggedOutcome::Eof => self.upstream_done = true,
@@ -3072,8 +3130,7 @@ impl TarEntriesState {
 
     unsafe fn take_front(&mut self, n: usize) -> Vec<u8> {
         self.fill_at_least(n);
-        let take = n.min(self.buf.len());
-        self.buf.drain(..take).collect()
+        self.buf.take(n)
     }
 }
 
@@ -3250,7 +3307,7 @@ impl StreamSource for TarEntriesSource {
 pub unsafe extern "C" fn lin_stream_tar_entries(s: *const u8) -> *mut u8 {
     let state = std::sync::Arc::new(std::sync::Mutex::new(TarEntriesState {
         up: own_upstream(s),
-        buf: Vec::new(),
+        buf: ByteQueue::default(),
         upstream_done: false,
         upstream_err: None,
         current_remaining: 0,
