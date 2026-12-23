@@ -40,6 +40,36 @@ pub(crate) fn skip_undecided_blocks(
     }
 
     let zero = builder.const_temp(Const::Int(0, Type::Int64));
+    Some(skip_blocks(list, list_ty, elem_ty, zero, len, builder, |value, at, builder| {
+        let idx = narrow_loop_index(at, builder);
+        let (raw, raw_ty) = inline_lambda_body(params, body, &[(value, elem_ty.clone()), (idx, Type::Int32)], builder, ctx);
+        let mut holds = raw;
+        if !matches!(raw_ty, Type::Bool) {
+            holds = builder.alloc_temp(Type::Bool);
+            builder.emit(Instruction::Coerce { dst: holds, src: raw, from_ty: raw_ty, to_ty: Type::Bool });
+        }
+        if !decides {
+            let rejected = builder.alloc_temp(Type::Bool);
+            builder.emit(Instruction::Unary { dst: rejected, op: UnaryOp::Not, operand: holds, ty: Type::Bool });
+            holds = rejected;
+        }
+        holds
+    }))
+}
+
+/// The loop over whole blocks of the packed `list` from `from`: it returns the first block start at
+/// which `decides` holds for some element, or the first at which a whole block no longer fits.
+fn skip_blocks(
+    list: Temp,
+    list_ty: &Type,
+    elem_ty: &Type,
+    from: Temp,
+    len: Temp,
+    builder: &mut FuncBuilder,
+    decides: impl FnOnce(Temp, Temp, &mut FuncBuilder) -> Temp,
+) -> Temp {
+    let zero = builder.const_temp(Const::Int(0, Type::Int64));
+    let zero = builder.const_temp(Const::Int(0, Type::Int64));
     let one = builder.const_temp(Const::Int(1, Type::Int64));
     let block = builder.const_temp(Const::Int(BLOCK, Type::Int64));
     let none = builder.const_temp(Const::Bool(false));
@@ -52,7 +82,7 @@ pub(crate) fn skip_undecided_blocks(
     builder.terminate(Terminator::Jump(header));
 
     builder.switch_to(header);
-    builder.emit(Instruction::Phi { dst: start, ty: Type::Int64, incomings: vec![(zero, preheader), (end, header)] });
+    builder.emit(Instruction::Phi { dst: start, ty: Type::Int64, incomings: vec![(from, preheader), (end, header)] });
     builder.emit(Instruction::Binary { dst: end, op: BinOp::Add, lhs: start, rhs: block, operand_ty: Type::Int64, ty: Type::Int64 });
     builder.emit(Instruction::Binary { dst: fits, op: BinOp::LtEq, lhs: end, rhs: len, operand_ty: Type::Int64, ty: Type::Bool });
 
@@ -62,18 +92,7 @@ pub(crate) fn skip_undecided_blocks(
     let at = builder.alloc_temp(Type::Int64);
     builder.emit(Instruction::Binary { dst: at, op: BinOp::Add, lhs: start, rhs: j, operand_ty: Type::Int64, ty: Type::Int64 });
     let value = read_in_bounds(list, list_ty, elem_ty, at, builder);
-    let idx = narrow_loop_index(at, builder);
-    let (raw, raw_ty) = inline_lambda_body(params, body, &[(value, elem_ty.clone()), (idx, Type::Int32)], builder, ctx);
-    let mut holds = raw;
-    if !matches!(raw_ty, Type::Bool) {
-        holds = builder.alloc_temp(Type::Bool);
-        builder.emit(Instruction::Coerce { dst: holds, src: raw, from_ty: raw_ty, to_ty: Type::Bool });
-    }
-    if !decides {
-        let rejected = builder.alloc_temp(Type::Bool);
-        builder.emit(Instruction::Unary { dst: rejected, op: UnaryOp::Not, operand: holds, ty: Type::Bool });
-        holds = rejected;
-    }
+    let holds = decides(value, at, builder);
     builder.emit(Instruction::Binary { dst: any_next, op: BinOp::Or, lhs: any, rhs: holds, operand_ty: Type::Bool, ty: Type::Bool });
     builder.emit(Instruction::Binary { dst: j_next, op: BinOp::Add, lhs: j, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
     builder.emit(Instruction::Binary { dst: more, op: BinOp::Lt, lhs: j_next, rhs: block, operand_ty: Type::Int64, ty: Type::Bool });
@@ -96,7 +115,99 @@ pub(crate) fn skip_undecided_blocks(
     builder.terminate(Terminator::Jump(header));
 
     builder.switch_to(done);
-    Some(start)
+    start
+}
+
+/// `indexOf` of a number in a list of them: over a packed list, skip whole blocks without the value
+/// and then look through the rest. A list of numbers stored tagged goes to the function itself.
+pub(crate) fn lower_index_of(
+    args: &[TypedExpr],
+    function: FuncId,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    let (list, target, from) = match args {
+        [list, target] => (list, target, None),
+        [list, target, from] => (list, target, Some(from)),
+        _ => return None,
+    };
+    let list_ty = list.ty();
+    let Type::Array(elem) = &list_ty else { return None };
+    let kind = FlatElemKind::from_type(elem)?;
+    if target.ty() != **elem || from.is_some_and(|f| f.ty() != Type::Int32) {
+        return None;
+    }
+    let elem_ty = (**elem).clone();
+    let list = lower_expr(list, builder, ctx);
+    let target = lower_expr(target, builder, ctx);
+    let from = match from {
+        Some(from) => lower_expr(from, builder, ctx),
+        None => builder.const_temp(Const::Int(0, Type::Int32)),
+    };
+
+    let packed = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::CallIntrinsic {
+        dst: packed, intrinsic: Intrinsic::FlatArrayIsPacked(kind), args: vec![list], ret_ty: Type::Bool,
+    });
+    let [search, tagged, done] = ["index_packed", "index_tagged", "index_done"].map(|name| builder.alloc_block(name));
+    builder.terminate(Terminator::CondJump { cond: packed, then_block: search, else_block: tagged });
+
+    builder.switch_to(tagged);
+    let called = builder.alloc_temp(Type::Int32);
+    builder.emit(Instruction::Call {
+        dst: called, callee: CallTarget::Direct(function), args: vec![list, target, from], ret_ty: Type::Int32,
+    });
+    builder.terminate(Terminator::Jump(done));
+
+    builder.switch_to(search);
+    let len = LoopSource::Values(list).len(&list_ty, builder);
+    let zero = builder.const_temp(Const::Int(0, Type::Int64));
+    let one = builder.const_temp(Const::Int(1, Type::Int64));
+    let none = builder.const_temp(Const::Int(-1, Type::Int32));
+    let [wide, back, start] = std::array::from_fn(|_| builder.alloc_temp(Type::Int64));
+    builder.emit(Instruction::Coerce { dst: wide, src: from, from_ty: Type::Int32, to_ty: Type::Int64 });
+    // A negative start counts back from the end, and one before the list searches all of it.
+    builder.emit(Instruction::Binary { dst: back, op: BinOp::Add, lhs: len, rhs: wide, operand_ty: Type::Int64, ty: Type::Int64 });
+    let counted = choose(BinOp::Lt, wide, zero, back, wide, builder);
+    let first = choose(BinOp::Lt, counted, zero, zero, counted, builder);
+    let skipped = skip_blocks(list, &list_ty, &elem_ty, first, len, builder, |value, _, builder| {
+        equals(value, target, &elem_ty, builder)
+    });
+
+    let preheader = builder.current_block;
+    let [header, read, next, found] = ["index_header", "index_read", "index_next", "index_found"]
+        .map(|name| builder.alloc_block(name));
+    builder.terminate(Terminator::Jump(header));
+    builder.switch_to(header);
+    let at = start;
+    let after = builder.alloc_temp(Type::Int64);
+    builder.emit(Instruction::Phi { dst: at, ty: Type::Int64, incomings: vec![(skipped, preheader), (after, next)] });
+    let more = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::Binary { dst: more, op: BinOp::Lt, lhs: at, rhs: len, operand_ty: Type::Int64, ty: Type::Bool });
+    builder.terminate(Terminator::CondJump { cond: more, then_block: read, else_block: done });
+    builder.switch_to(read);
+    let value = read_in_bounds(list, &list_ty, &elem_ty, at, builder);
+    let same = equals(value, target, &elem_ty, builder);
+    builder.terminate(Terminator::CondJump { cond: same, then_block: found, else_block: next });
+    builder.switch_to(next);
+    builder.emit(Instruction::Binary { dst: after, op: BinOp::Add, lhs: at, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
+    builder.terminate(Terminator::Jump(header));
+    builder.switch_to(found);
+    let index = narrow_loop_index(at, builder);
+    builder.terminate(Terminator::Jump(done));
+
+    builder.switch_to(done);
+    let result = builder.alloc_temp(Type::Int32);
+    builder.emit(Instruction::Phi {
+        dst: result, ty: Type::Int32, incomings: vec![(called, tagged), (none, header), (index, found)],
+    });
+    Some(result)
+}
+
+fn equals(value: Temp, target: Temp, elem_ty: &Type, builder: &mut FuncBuilder) -> Temp {
+    let same = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::Binary { dst: same, op: BinOp::Eq, lhs: value, rhs: target, operand_ty: elem_ty.clone(), ty: Type::Bool });
+    same
 }
 
 /// `list[i]` where `0 <= i < length(list)` is known.

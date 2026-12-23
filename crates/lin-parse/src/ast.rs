@@ -365,6 +365,8 @@ pub enum Pattern {
     Object(Vec<ObjectPatternField>, Option<String>, Span),
     Array(Vec<Pattern>, Option<String>, Span),
     Wildcard(Span),
+    /// A type test written out rather than named: `T[]` or `{ String: T }`.
+    Type(Box<TypeExpr>, Span),
 }
 
 #[derive(Debug, Clone)]

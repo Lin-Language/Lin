@@ -2166,6 +2166,54 @@ pub unsafe extern "C" fn lin_map_raw_value_at(map: *const LinMap, i: i64) -> *mu
     crate::tagged::alloc_tagged(v.tag, v.payload)
 }
 
+/// The `i`th key in iteration order, unboxed: the walk behind `entries(([k, v]) => ...)` when the key
+/// type is known. `i` is below the length read before the walk; a map never shrinks.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_key_i64_at(map: *const LinMap, i: i64) -> i64 {
+    *(*map).order.add(i as usize) as i64
+}
+
+/// [`lin_map_key_i64_at`] for a string key, with a reference for the caller.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_key_str_at(map: *const LinMap, i: i64) -> *mut LinString {
+    let key = *(*map).order.add(i as usize) as *mut LinString;
+    lin_string_inc_ref(key);
+    key
+}
+
+/// The value under the `i`th key, borrowed from the map.
+unsafe fn value_at(map: *const LinMap, i: i64) -> TaggedVal {
+    let key = *(*map).order.add(i as usize);
+    let p = if (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE {
+        lin_map_get_int(map, key as i64)
+    } else {
+        lin_map_get(map, key as *const LinString)
+    };
+    *p
+}
+
+/// The `i`th value of a map of integers, unboxed.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_map_value_i64_at(map: *const LinMap, i: i64) -> i64 {
+    let v = value_at(map, i);
+    crate::tagged::lin_unbox_int64(&v as *const TaggedVal as *const u8)
+}
+
+/// The `i`th value of a map of floats, unboxed.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_map_value_f64_at(map: *const LinMap, i: i64) -> f64 {
+    let v = value_at(map, i);
+    crate::tagged::lin_unbox_float64(&v as *const TaggedVal as *const u8)
+}
+
+/// The `i`th value of a map of strings, with a reference for the caller.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_value_str_at(map: *const LinMap, i: i64) -> *mut LinString {
+    let s = value_at(map, i).payload as *mut LinString;
+    lin_string_inc_ref(s);
+    s
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_to_map(p: *const u8) -> *mut LinMap {
     dynamic_to_map(p as *const TaggedVal)
