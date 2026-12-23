@@ -126,6 +126,18 @@ unsafe fn tag_payload(v: *const u8) -> (u8, u64) {
     (tv.tag, tv.payload)
 }
 
+/// A string, number or Boolean as a fault message shows it.
+unsafe fn scalar_text(value: *const u8) -> Option<String> {
+    let (tag, payload) = tag_payload(value);
+    match tag {
+        TAG_STR => Some(format!("\"{}\"", (*(payload as *const crate::string::LinString)).as_str())),
+        TAG_BOOL => Some((payload != 0).to_string()),
+        TAG_FLOAT32 | TAG_FLOAT64 => Some(format!("{:?}", tagged_as_f64(tag, payload))),
+        t if is_numeric_tag(t) => Some(num_as_i128(t, payload).to_string()),
+        _ => None,
+    }
+}
+
 /// True if `tag` is any numeric tag.
 fn is_numeric_tag(tag: u8) -> bool {
     matches!(
@@ -241,7 +253,7 @@ unsafe fn validate(
             };
             let (lo, hi) = int_range(width, signed);
             if let Some(literal) = literal.filter(|l| as_int != *l as i128) {
-                Err(format!("expected {} at {}", literal, path))
+                Err(format!("expected {} at {}, got {}", literal, path, as_int))
             } else if as_int < lo || as_int > hi {
                 Err(format!("integer at {} is out of range for the target type", path))
             } else {
@@ -511,7 +523,11 @@ unsafe fn validate(
                     validate(value, desc, off, path, cx)?;
                 }
             }
-            Err(format!("value at {} matched none of the expected variants", path))
+            let got = if cx.checking { scalar_text(value) } else { None };
+            Err(match got {
+                Some(got) => format!("value at {} matched none of the expected variants, got {}", path, got),
+                None => format!("value at {} matched none of the expected variants", path),
+            })
         }
         _ => Ok(()),
     }

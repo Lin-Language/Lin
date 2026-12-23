@@ -778,7 +778,7 @@ Concretely:
   add(copy)                                     // ok: writes the copy
   ```
 - **A value that may be `null` is not stored in a list, map or `Shared` cell that cannot hold `null`.** `push`, `set`, and a generic that passes its value on to a store take their element type from every argument, so `push(ints, maybe)` would view `ints` as `(Int32 | Null)[]`; it is a compile error, as `ints[0] = maybe` is. Check for `null` first (`!= null`, `is`, `??`, `match`) or declare the container to hold it (`(Int32 | Null)[]`). A generic type parameter may stand for a type without `null`, so a `T | Null` is not stored in a `T[]` either.
-- **An `AnyVal` stored that way is checked when it runs,** as `strings[0] = value` checks it: `push(strings, value)` is a runtime error when the value is not a `String`, and so is `xs[0] = value` inside a generic once `xs` is a `String[]`. Where the index assignment is a compile error (an `AnyVal` into a record element, say), so is the call.
+- **An `AnyVal` stored that way is checked when it runs,** as `strings[0] = value` checks it: `push(strings, value)` is a runtime error when the value is not a `String`, and so is `xs[0] = value` inside a generic once `xs` is a `String[]`. Where the index assignment is a compile error (an `AnyVal` into a record element, say), so is the call. The same check applies to an `AnyVal` passed for a type parameter that a typed list or map argument fixes, such as the target of `lowerBound` over an `Int32[]`, which the comparison function then receives as an `Int32`. `indexOf` and `toBe` only compare for equality, so they take the value as it is. Where an argument fixes the parameter to an integer type, an `AnyVal` holding a whole float in the type's range also converts (`push(ints, value)` stores `2` for `2.0`); `2.5`, an infinity, NaN or an out-of-range number is a runtime error. `ints[0] = value` takes no float.
 - `Iterator<Person>` is assignable to `Iterator<AnyVal>`.
 - **A store through an `AnyVal` name is checked against the container's type.** A list, map or record viewed as `AnyVal` keeps the type of its elements, values or fields. A value of another kind, or a number the slot cannot hold exactly (`2.5` into an `Int32`, `300` into a `UInt8`), is a runtime fault, catchable at an `async` boundary. A whole number stored into a decimal slot, or `2.0` into an integer map value or field, is converted. A stored list, map or record whose representation differs from the one the type needs (a list of numbers of another width, say) is stored as a **converted copy**, so later writes to the value that was passed in do not reach the container; a list that is only tagged where a packed one is needed, and that no other thread can see, is packed in place and stays shared. The element type is the one the container was declared with: a later, wider or narrower view does not change it. A literal written where an `AnyVal` is expected has no declared element or field types, at any depth, and takes any value. **A write `v[k] = x` through an `AnyVal` with a whole-number key follows what `v` holds:** an element of a list, the entry `k` of an integer-keyed map, the key or field named `"k"` of a string-keyed map or record; any other value, or a key that is not a whole number or a String, is a runtime fault. Not checked: what is inside a value whose type is a union of two list types, two map types or two record types; the payload lists of tagged sum variants; the contents of `Shared` and `Promise` handles; functions' signatures; and tuple positions.
 - **Narrowing an `AnyVal` to a flat-array parameter** (`Int32[]`, `UInt8[]`, `Float64[]`, ...) aliases the original array only when its runtime element representation already matches the parameter. Otherwise (for example a parsed `[1, 2, 3]`, or an array of another numeric kind) the callee receives a **converted copy**, so its mutations (`push`, element stores, filling a buffer) do not propagate to the caller (ADR-009). To mutate a shared array, type it at its source, or use an `AnyVal[]` or generic `<T>` parameter, which alias.
@@ -1160,29 +1160,18 @@ once a value is typed as a named record, its extra fields are gone. Code that mu
 preserve arbitrary extra keys (a heterogeneous bag, a pass-through envelope) should
 type the value `AnyVal`, not a named record type.
 
-**A record stored in an anonymous generic record is copied (ADR-025, #372).** The rule above
-(a value whose layout is not exactly the target slot's is copied) also applies when a record is
-stored into a generic record whose field is a type parameter, such as `{ "v": T }` returned by
-`<T>(x: T): { "v": T }`. While `T` is a parameter that record is not a packed struct, so once
-`T` is bound to a record type `P` the value is stored as a **copy** of the argument and a read
-back through the wrapper (`w["v"]`) is a copy again. Mutations therefore do not cross the
-wrapper in either direction: a write to the original is not visible through the wrapper, a write
-to a value read back from the wrapper (`val b: P = w["v"]; b["x"] = 9`, or `w["v"]["x"] = 9`)
-is visible neither through the original nor through the wrapper. To keep a shared reference, use
-a record type that names the field's type (`{ "v": P }`, or a named `type Box = { "v": P }`),
-which does store the same record, or copy explicitly and treat the wrapper as a snapshot.
+**A record stored in an anonymous generic record is the same record.** `{ "v": T }` returned by
+`<T>(x: T): { "v": T }` holds the record it is given, as `{ "v": P }` does, so a write to the
+original is visible through the wrapper and a write through the wrapper reaches the original.
 
 ```txt
 type P = { "x": Int32 }
 val wrap = <T>(x: T): { "v": T } => { "v": x }
 
 val a: P = { "x": 1 }
-val w = wrap(a)            // w["v"] is a COPY of a
+val w = wrap(a)
 a["x"] = 7
-w["v"]["x"]                // 1 -- not 7
-val c: { "v": P } = { "v": a }
-a["x"] = 8
-c["v"]["x"]                // 8 -- a concrete field type stores the same record
+w["v"]["x"]                // 7
 ```
 
 ### 5.10 Utility Types and Type Operators
@@ -1418,6 +1407,8 @@ A nested write whose intermediate is a stored **array** (`m[k][i] = v` over `{ K
 
 An `AnyVal` value is **not** implicitly convertible to a concrete structured object type (an object with a required, non-nullable field). Binding or passing an `AnyVal` value where such a type is expected is a compile-time error; convert it explicitly with `fromJson` (validated decode, `std/json`) or narrow it with `is`/`has` (runtime tag checks). The same holds for a union with such a member, or with a map of them, such as `C | Null`, `C | Error` or `{ String: C } | Null`, unless it is a union of records told apart by a literal tag (checked when run); to decode into one, name it (`type T = C | Null`) and use `T.fromJson(v)`. `AnyVal → AnyVal` and `AnyVal` flowing into scalars/handles/buffers/open objects remain permissive. See ADR-009, and ADR-028.
 
+A conversion to a literal type, or to a union with literal members (`"on" | "off"`, `0 | 1 | Null`), checks the value: it must equal one of the literals or be of one of the other members, or it is a runtime fault naming the type and the value. A float does not satisfy an integer literal, as it does not satisfy an integer type. A type parameter instantiated at such a type tests (`is T`) and converts to it in the same way.
+
 Use `is` to test a value you already have, and `T.fromJson(value)` to load data: it converts the data into `T`, or returns an `Error` saying what did not match. An `Error` given to `fromJson`, such as a failed `readJson` or `fetchJson`, comes back unchanged; where `T` declares a `type` field it is first decoded as data.
 
 Nor is it convertible to a type holding a list that would be read without being converted. A list of numbers or records is read as a packed buffer, while the same list behind `AnyVal` may hold tagged values or numbers of another width. Passing an `AnyVal` to a plain `T[]` converts a copy of that one list, so `Int32[]`, `Float64[]` and `User[]` are accepted. It is a compile-time error where a list sits anywhere else: inside another list (`Int32[][]`), as a number list in a union (`Int64[] | Null`), or as a number or record list in a tuple element or a record field. A list of maps counts in the same way. `String[] | Null` and `User[] | Null` are accepted. Either test the value with `is T` first or decode it with `T.fromJson(v)`, naming the type with `type T = ...`.
@@ -1637,6 +1628,11 @@ A single `match` arm may not combine `is` and `has` patterns — each arm uses o
 
 - For a named object type `T`, `value has T` is true if every field of `T` is **present** in `value` (its keys exist). Field *types* are **not** validated — that is what `is T` adds (§11.1). Extra fields are permitted.
 - For an inline shape `{ a, b }`, `value has { a, b }` is true if `value` is an object containing at least those keys.
+- A literal is compared by value: in `value has { "kind": "rect" }` the field must be present **and** equal `"rect"`, and `value has "rect"` is `value is "rect"`.
+- For a union `U`, `value has U` is true if `value has M` is true for any member `M`.
+- For any other type (a scalar, `Null`, a list or a map), `has T` tests what `is T` tests.
+
+`has` narrows nothing. `v has P` used as an expression gives the same answer as the match arm `has P`.
 
 So `has` is the presence-only check and `is` is the presence-and-type check; both allow extra fields. Use `has` to test/destructure shape when the field types are already known or unimportant, and `is` when a successful match must guarantee the fields' types (e.g. before narrowing an `AnyVal` value to a typed shape).
 
@@ -1795,6 +1791,7 @@ A `match` that omits `else` must exhaustively cover the static type of the scrut
 
 - For closed unions whose arms are all `is` patterns over primitive types, `Null`, or literal values, exhaustiveness is a **compile-time error** when not covered.
 - For all other patterns (`has`, structural shapes, tagged unions, mixed arms), exhaustiveness is a **warning** only.
+- A string- or integer-literal member of a union (or a literal type on its own) is covered by an `is` arm for that literal, or by an arm whose type takes it (`is String` for `"on"`). The diagnostic names only the members left uncovered.
 - A structural `is { "k": T, .. }` / `is { "k": name, .. }` arm covers a record variant when every value of that variant satisfies the pattern (each named field is declared by the variant, with no literal constraint, and any type test equals the field's type). Such arms therefore cover a union of anonymous record variants (`{ "n": Int32 } | { "s": String }`); a variant no arm covers is still reported.
 
 Adding a guard-free `else` always satisfies exhaustiveness. Guarded arms (`else when cond =>`, `is T when cond =>`) never count towards coverage, because the guard may be false: a guarded `else` is not a catch-all and a guarded `is T` does not cover `T`. If the only catch-all is a guarded `else` and the guard-free arms do not fully cover a closed type (a union or `Boolean`), the match is a compile-time error ("match is not exhaustive", help: add a final `else =>`). A match whose arms are all guarded with no `else` receives the ordinary non-exhaustive diagnostic for its scrutinee type.
@@ -1848,7 +1845,9 @@ A literal is checked against the **expected type** wherever one is known — a d
 
 A null test on an **index read** narrows a re-read of the same index place: `if m[k] != null then m[k] …` (and `m[k] ?? d`) reads `m[k]` as `T` rather than `T | Null` in the guarded branch. The place may be **compound** — an identifier root followed by any number of stable index steps (string-literal or simple-identifier keys), e.g. `service["dates"][date]` — so `if service["dates"][date] != null then service["dates"][date]` narrows the inner map read. The narrowing is invalidated if any identifier the place mentions (its root or a key variable) is reassigned, or a write lands through the same root. It is also invalidated by an index write that **may** reach the place through another name for the same container — a record, map or array of a compatible type, a possibly equal key (two different string literals are never equal), and a value that can be `Null` — and it does not carry into a function literal (a closure, a loop callback, an `async` thunk), whose body may run after the check stopped holding. A rejected read reports the line that dropped the narrowing; read the value once instead (`val o = a["o"]`, then check `o`). The right-hand side of an assignment is still checked with the narrowing, since it runs before the write.
 
-An **assignment** to an index place narrows a re-read of that same place to its assigned non-null type, mirroring the `if m[k] != null` narrowing. After `m[k] = e` where `e` is non-null (e.g. `m[k] = m[k] ?? []`), subsequent reads of `m[k]` are typed `V` (the slot's declared non-null value type) rather than `V | Null`, so the `m[k] = m[k] ?? []` then `m[k].push(x)` idiom type-checks without re-testing for null. A stable index step's key may itself be a stable place-path (`m[row["from_stop_id"]]`), so this works for nested keys too. The narrowing holds forward across statements until invalidated — by reassigning any identifier the place mentions (its root, a key variable, or any identifier in a nested key path), a write through the same root or one that may alias it, **any function call**, a function-literal boundary (which could mutate the map), or the end of the enclosing block — and never leaks past the block it was established in. It is applied conservatively: only over non-union slot value types `V` (a single record, array, or scalar), never when `V` is a union.
+An **assignment** to an index place narrows a re-read of that same place to its assigned non-null type, mirroring the `if m[k] != null` narrowing. After `m[k] = e` where `e` is non-null (e.g. `m[k] = m[k] ?? []`), subsequent reads of `m[k]` are typed `V` (the slot's declared non-null value type) rather than `V | Null`, so the `m[k] = m[k] ?? []` then `m[k].push(x)` idiom type-checks without re-testing for null. A stable index step's key may itself be a stable place-path (`m[row["from_stop_id"]]`), so this works for nested keys too. The narrowing holds forward across statements until invalidated — by reassigning any identifier the place mentions (its root, a key variable, or any identifier in a nested key path), a write through the same root or one that may alias it, **any function call**, a function-literal boundary (which could mutate the map), or the end of the enclosing block, unless the block runs exactly once as part of the statements around it and the place mentions nothing the block declares. A write of a non-null value *inside* the container at a place (`m[a][b] = x` for the place `m[a]`) leaves that place narrowed.
+
+**Where paths meet** (after an `if`, a `match`, `&&`/`||` or `??`), an index place is narrowed when every path that reaches that point leaves it narrowed, whether by a test or by an assignment. This is what types get-or-create: after `if m[k] == null then m[k] = v`, `m[k]` is `V`. The same holds for `if m[k] is Null then m[k] = v` and for `match m[k]` with an `is Null => m[k] = v` arm (arms after an unguarded `is Null` arm see `m[k]` non-null). A path that ends in `return` does not count, and a path that might have changed the place (a call, a write through another name) leaves it nullable after the meeting point. The left operand of `??` is never made non-null by these rules, so `m[k] ?? d` stays valid where `m[k]` is known to hold a value.
 
 Narrowing is invalidated on the first assignment to a `var` whose narrowed type would no longer hold.
 
@@ -2038,6 +2037,12 @@ combine(1, "x")   // Int32, String overload
    (`no matching overload`).
 5. If candidates remain tied after the numeric tie-break, it is a compile error
    (`ambiguous call`).
+
+**Literal arguments.** A string or integer literal is first matched at its default
+type (`String`, `Int32`). Only when no overload takes the call that way is it matched
+as the literal itself, so `f("on")` finds an overload taking `"on" | "off"` (and
+`f(200)` one taking `UInt8`); two
+such overloads, neither more specific, are an `ambiguous call`.
 
 **Resolution is static.** The overload is chosen at compile time from the
 *static* types of the arguments; there is no runtime dispatch.
@@ -3918,9 +3923,11 @@ Use a named type to limit the output to the declared fields.
 
 ### 28.10 Comparison
 
-`<`, `<=`, `>`, `>=` on strings compare by codepoint order. On numbers, by mathematical value after widening (§21). On other types (Booleans, arrays, records, functions): compile-time error, as is ordering a number against a string. A union is ordered when all its non-null members are numbers or all are strings.
+`<`, `<=`, `>`, `>=` on strings compare by codepoint order. On numbers, by mathematical value after widening (§21). On other types (Booleans, arrays, records, functions): compile-time error, as is ordering a number against a string. A union is ordered when all its non-null members are numbers or all are strings. A `null` held by a statically typed nullable operand (`m["k"] < 3` on a missing key) orders before every number and string. A comparison of NaN with a number is `false`, whether or not the operand's type is a union.
 
-The key order used by `std/array`'s `sortBy` is a separate, wider order (booleans `false` before `true`, arrays lexicographically, object keys rejected at compile time); it is defined in `docs/STDLIB.md` and does not extend these operators.
+Where an operand is an `AnyVal`, the two kinds are known only when the program runs. Two numbers (of any widths) and two strings compare as above, and a comparison with NaN is `false`. Any other pair, `null` included, has no order and is a runtime fault naming both kinds (§24.2.2 catches it at an async boundary). As with typed operands, that includes a `BigInt` or `Decimal`, which `std/bignum` and `std/decimal` compare (`lt`, `lte`, `gt`, `gte`). `==` and `!=` never fault.
+
+The key order used by `std/array`'s `sortBy` and `searchBy` is a separate, wider order (booleans `false` before `true`, arrays lexicographically, object keys rejected at compile time); it is defined in `docs/STDLIB.md` and does not extend these operators.
 
 ### 28.11 `length()`
 

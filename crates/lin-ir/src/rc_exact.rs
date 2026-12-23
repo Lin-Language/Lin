@@ -564,9 +564,11 @@ pub(crate) fn alias_pair(func: &LinFunction, instr: &Instruction) -> Option<(Tem
 
 /// A `Coerce` whose result is the same counted value as its source: one alias class.
 fn coerce_is_one_class(func: &LinFunction, src: Temp, from_ty: &Type, to_ty: &Type) -> bool {
+    // A `S | Null` node narrowed to `S` is the same node, released through whichever of the two temps lives last.
+    let node_narrowing = crate::lower::is_nullable_sum(from_ty) && crate::repr::sum_type_eligible(to_ty);
     conv::aliases_source(from_ty, to_ty)
         && is_tracked_ty(from_ty)
-        && is_tracked_ty(to_ty)
+        && (is_tracked_ty(to_ty) || node_narrowing)
         && !conv::named_record_projection_is_fresh(from_ty, to_ty)
         && !conv::nullable_record_projection_is_fresh(&func.repr_of(src), from_ty, to_ty)
 }
@@ -581,6 +583,30 @@ fn build_classes(func: &LinFunction) -> Classes {
         }
     }
     c
+}
+
+/// A `S | Null` node narrowed to `S` is the same node: joins the two into one class, and returns the narrowed temps.
+/// A consuming use of one takes its class's reference (see [`consumes_node`]); no other sum node is counted.
+fn join_narrowed_nodes(func: &LinFunction, c: &mut Classes) -> HashSet<Temp> {
+    let mut narrowed = HashSet::new();
+    for i in func.blocks.iter().flat_map(|b| &b.instructions) {
+        if let Instruction::Coerce { dst, src, from_ty, to_ty } = i {
+            if crate::lower::is_nullable_sum(from_ty)
+                && crate::repr::sum_type_eligible(to_ty)
+                && conv::aliases_source(from_ty, to_ty)
+                && func.repr_of(*src).nullable_sumnode_sum_ty().is_some()
+            {
+                c.union(*dst, *src);
+                narrowed.insert(*dst);
+            }
+        }
+    }
+    narrowed
+}
+
+/// Whether a consuming use of `t` moves a counted node: a narrowed node the ownership pass took.
+fn consumes_node(cx: &Cx, st: &State, t: Temp) -> bool {
+    cx.narrowed_nodes.contains(&t) && cx.func.rc_taken.contains(&t) && st.contains_key(&cx.rep(t))
 }
 
 // ---- the per-function analysis ----------------------------------------------------------------
@@ -628,6 +654,8 @@ struct Cx<'a> {
     /// `Release`, a store or a return takes it. `AnyVal` itself is not a tracked type, so these are the one kind of
     /// untyped box the model counts.
     scalar_boxes: HashSet<Temp>,
+    /// See [`join_narrowed_nodes`].
+    narrowed_nodes: HashSet<Temp>,
 }
 
 /// Per-function facts [`record_unwind`] looks up at every instruction.
@@ -715,6 +743,8 @@ fn verify_fn_with(
         return;
     }
     let mut cls0 = build_classes(func);
+    // The unwind sets leave sum nodes to `sum_unwind`.
+    let narrowed_nodes = if unwind_out.is_none() { join_narrowed_nodes(func, &mut cls0) } else { HashSet::new() };
     let (views, local_containers) = view_links(func, &mut cls0);
     let view_mates = {
         let reps: HashSet<Temp> = views.iter().map(|(v, _)| cls0.find(*v)).collect();
@@ -805,6 +835,7 @@ fn verify_fn_with(
         unwind: std::cell::RefCell::new(HashMap::new()),
         unwind_facts: std::cell::OnceCell::new(),
         scalar_boxes: scalar_box_temps(func),
+        narrowed_nodes,
     };
 
     let entry = func.blocks[0].id;
@@ -1173,7 +1204,7 @@ fn lenient_drop(st: &mut State, r: Temp) {
 }
 
 fn consume_if_heap(cx: &Cx, st: &mut State, t: Temp, block: &BasicBlock, sink: &mut Sink, what: &str) {
-    if is_heap(cx.func, t) {
+    if is_heap(cx.func, t) || consumes_node(cx, st, t) {
         take(cx, st, t, block, sink, what, false);
     }
 }
@@ -1334,18 +1365,19 @@ pub(crate) fn open_object_sealed_read(obj_ty: &Type, key_ty: &Type, result_ty: &
         && (crate::lower::is_sealed_scalar_repr(result_ty) || crate::lower::is_nullable_sealed_record(result_ty))
 }
 
-/// A read of an OPEN record out of a map or object slot: codegen unboxes it with `lin_union_force_to_map`, which hands
+/// A read of a record with no packed layout out of a map or object slot: codegen unboxes it with `lin_union_force_to_map`, which hands
 /// back a fresh +1 map.
 pub(crate) fn open_record_slot_read(obj_ty: &Type, result_ty: &Type) -> bool {
-    matches!(result_ty, Type::Object { sealed: false, .. })
-        && !matches!(obj_ty, Type::Array(_) | Type::FixedArray(_) | Type::Object { sealed: true, .. })
+    matches!(result_ty, Type::Object { .. }) && !crate::lower::is_sealed_scalar_repr(result_ty)
+        && !matches!(obj_ty, Type::Array(_) | Type::FixedArray(_))
+        && !crate::lower::is_sealed_scalar_repr(obj_ty)
 }
 
 /// Like [`consume_if_heap`] but also for boxed-union values: an array slot takes the box's payload by a
 /// raw copy and leaves the 16-byte shell with the caller (`Acct::Shell` once nothing else is held).
 fn consume_if_tracked(cx: &Cx, st: &mut State, t: Temp, block: &BasicBlock, sink: &mut Sink, what: &str) {
     let ty = ty_of(cx.func, t);
-    if !is_tracked_ty(&ty) && !cx.scalar_boxes.contains(&t) {
+    if !is_tracked_ty(&ty) && !cx.scalar_boxes.contains(&t) && !consumes_node(cx, st, t) {
         return;
     }
     let r = cx.rep(t);
@@ -2070,6 +2102,55 @@ pub(crate) mod tests {
     fn balanced_make_release_is_clean() {
         let f = func(vec![blk(0, vec![make(0), release(0)], Terminator::Return(None))], vec![], vec![(Temp(0), arr_ty())], Type::Null);
         assert!(run(&f).is_empty());
+    }
+
+    /// `t1 = m[k]` (a `S | Null` node), `t2 = t1 as S`, then `tail`.
+    fn narrowed_node(tail: Vec<Instruction>, taken: bool) -> LinFunction {
+        let variant = |k: &str| Type::Object {
+            fields: [("kind".to_string(), Type::StrLit(k.into())), ("n".to_string(), Type::Int32)].into_iter().collect(),
+            sealed: true,
+            name: None,
+        };
+        let sum = Type::Union(vec![variant("a"), variant("b")]);
+        let nullable = Type::Union(vec![variant("a"), variant("b"), Type::Null]);
+        let map = Type::Map { key: Box::new(Type::Str), value: Box::new(sum.clone()), name: None };
+        let list = Type::Array(Box::new(sum.clone()));
+        let mut instrs = vec![
+            Instruction::Index {
+                dst: Temp(1), object: Temp(0), key: Temp(3), obj_ty: map.clone(), key_ty: Type::Str,
+                result_ty: nullable.clone(), nonneg: false, proven_inbounds: false,
+            },
+            Instruction::Coerce { dst: Temp(2), src: Temp(1), from_ty: nullable.clone(), to_ty: sum.clone() },
+        ];
+        instrs.extend(tail);
+        let mut f = func(
+            vec![blk(0, instrs, Terminator::Return(None))],
+            vec![(Temp(0), map), (Temp(3), Type::Str), (Temp(4), list)],
+            vec![(Temp(1), nullable.clone()), (Temp(2), sum.clone()), (Temp(5), Type::Null)],
+            Type::Null,
+        );
+        f.repr = vec![crate::repr::Repr::Unknown; 6];
+        f.repr[1] = crate::repr::Repr::Packed(crate::repr::Layout::NullableSumNode { sum_ty: sum.clone() });
+        f.repr[2] = crate::repr::Repr::Packed(crate::repr::Layout::SumNode { sum_ty: sum });
+        if taken {
+            f.rc_taken = [Temp(1), Temp(2)].into_iter().collect();
+        }
+        f
+    }
+
+    fn push_node() -> Instruction {
+        Instruction::CallIntrinsic { dst: Temp(5), intrinsic: Intrinsic::Push, args: vec![Temp(4), Temp(2)], ret_ty: Type::Null }
+    }
+
+    #[test]
+    fn a_narrowed_node_pushed_into_a_list_is_handed_over() {
+        assert!(run(&narrowed_node(vec![push_node()], true)).is_empty());
+    }
+
+    #[test]
+    fn a_narrowed_node_that_is_never_handed_over_leaks() {
+        assert_eq!(kinds(&run(&narrowed_node(vec![], true))), vec![ExactKind::Leak]);
+        assert_eq!(kinds(&run(&narrowed_node(vec![push_node()], false))), vec![ExactKind::Leak]);
     }
 
     #[test]

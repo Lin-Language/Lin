@@ -48,7 +48,7 @@ pub fn check_exhaustiveness(
         .any(|a| a.guard.is_some() && matches!(a.pattern, TypedMatchPattern::Else));
     if guarded_else {
         let hint = "the `else when ...` arm has a guard, so it is not a catch-all; add a final `else =>`";
-        let closed = matches!(scrutinee_ty, Type::Union(_) | Type::Bool | Type::IntLit(_));
+        let closed = matches!(scrutinee_ty, Type::Union(_) | Type::Bool | Type::StrLit(_) | Type::IntLit(_));
         if !(closed && diags.is_empty()) {
             if diags.iter().any(|d| matches!(d.severity, lin_common::Severity::Error)) {
                 for d in diags.iter_mut() {
@@ -76,9 +76,8 @@ fn check_unguarded(
     match scrutinee_ty {
         Type::Union(variants) => check_union_exhaustiveness(scrutinee_ty, variants, arms, span),
         Type::Bool => check_bool_exhaustiveness(arms, span),
-        // A single `IntLit(n)` type matched without `else` is trivially exhaustive when the sole
-        // literal arm covers it — treat it as a one-variant union.
-        Type::IntLit(_) => check_union_exhaustiveness(scrutinee_ty, &[scrutinee_ty.clone()], arms, span),
+        // A literal type on its own is a one-variant union.
+        Type::StrLit(_) | Type::IntLit(_) => check_union_exhaustiveness(scrutinee_ty, &[scrutinee_ty.clone()], arms, span),
         _ => {
             // For non-union types, only warn if there are pattern arms that could miss.
             // We cannot prove completeness without an else arm or full type coverage.
@@ -100,54 +99,6 @@ fn check_unguarded(
     }
 }
 
-/// Check exhaustiveness of a match on a closed union of integer-literal types. Arms use
-/// `Is(Literal(IntLit(n, ...)))` (not `Is(TypeCheck(IntLit(n), ...))`). An arm covers the
-/// `IntLit(n)` variant iff it is a `Literal(IntLit(n, _, _))`.
-fn check_int_lit_union_exhaustiveness(
-    variants: &[Type],
-    arms: &[&TypedMatchArm],
-    span: Span,
-) -> Vec<Diagnostic> {
-    // Collect all integer values explicitly covered by literal arms.
-    let covered: Vec<i64> = arms.iter().filter_map(|a| {
-        match &a.pattern {
-            TypedMatchPattern::Is(TypedPattern::Literal(lit)) => {
-                if let crate::typed_ir::TypedExpr::IntLit(n, _, _) = lit.as_ref() {
-                    Some(*n)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }).collect();
-
-    let missing: Vec<&Type> = variants.iter().filter(|v| {
-        if let Type::IntLit(n) = v {
-            !covered.contains(n)
-        } else {
-            true
-        }
-    }).collect();
-
-    if missing.is_empty() {
-        return Vec::new();
-    }
-
-    let witness = missing.iter().map(|t| format!("{}", t)).collect::<Vec<_>>().join(" | ");
-
-    vec![Diagnostic::error(
-        span,
-        format!(
-            "non-exhaustive match: the following types are not covered: {}. Add an arm for {} or an `else` arm.",
-            witness, missing[0]
-        ),
-    ).with_help(format!(
-        "Add `is {} => ...` or a catch-all `else => ...` arm.",
-        missing[0]
-    ))]
-}
-
 /// Check that every variant in the union is covered by an `Is(TypeCheck)` arm.
 fn check_union_exhaustiveness(
     scrutinee_ty: &Type,
@@ -155,16 +106,6 @@ fn check_union_exhaustiveness(
     arms: &[&TypedMatchArm],
     span: Span,
 ) -> Vec<Diagnostic> {
-    // For a closed int-literal union — a union whose every member is an `IntLit` — match arms use
-    // `Is(Literal(IntLit(n, IntLit(n), _)))` rather than `Is(TypeCheck(IntLit(n), _))`. Detect this
-    // case and delegate to the int-literal exhaustiveness helper.
-    let all_int_lits = matches!(scrutinee_ty, Type::IntLit(_))
-        || (matches!(scrutinee_ty, Type::Union(_))
-            && variants.iter().all(|v| matches!(v, Type::IntLit(_))));
-    if all_int_lits {
-        return check_int_lit_union_exhaustiveness(variants, arms, span);
-    }
-
     // Collect all types that are explicitly covered by `is T` arms.
     let covered: Vec<&Type> = arms.iter().filter_map(|a| {
         // `TypeCheckDeep` (ADR-029, `is <ObjectType>`) covers its variant exactly like `TypeCheck`.
@@ -219,6 +160,9 @@ fn check_union_exhaustiveness(
     let missing: Vec<&Type> = variants.iter().filter(|v| {
         if covers_error && is_error_variant(v) {
             return false;
+        }
+        if matches!(v, Type::StrLit(_) | Type::IntLit(_)) {
+            return !arms.iter().any(|a| is_literal_arm(a, v)) && !covered.iter().any(|c| type_covers_literal(c, v));
         }
         // `is true` + `is false` together cover the `Boolean` member.
         if matches!(v, Type::Bool) && covers_true && covers_false {
@@ -300,6 +244,24 @@ fn has_arm_may_cover(arms: &[&TypedMatchArm], v: &Type, key: Option<&str>) -> bo
         },
         _ => false,
     })
+}
+
+/// An `is "on"` / `is 3` arm for the literal type `lit`.
+fn is_literal_arm(a: &TypedMatchArm, lit: &Type) -> bool {
+    let TypedMatchPattern::Is(TypedPattern::Literal(e)) = &a.pattern else { return false };
+    match (e.as_ref(), lit) {
+        (crate::typed_ir::TypedExpr::StringLit(s, _, _), Type::StrLit(l)) => s == l,
+        (crate::typed_ir::TypedExpr::IntLit(n, _, _), Type::IntLit(l)) => n == l,
+        _ => false,
+    }
+}
+
+/// Whether an `is c` arm takes every value of the literal type `lit`. A literal is held at its
+/// storage type, so only that integer type does.
+fn type_covers_literal(c: &Type, lit: &Type) -> bool {
+    c == lit
+        || matches!((c, lit), (Type::Str, Type::StrLit(_)))
+        || lit.int_lit_storage().is_some_and(|storage| *c == storage)
 }
 
 fn is_bool_lit_arm(a: &TypedMatchArm, want: bool) -> bool {

@@ -2330,6 +2330,36 @@ val s = suite("std/array", [
     ]
   ),
 
+  test("searchBy orders null, Boolean, mixed number and String keys as sortBy does", () =>
+    val rows: AnyVal = [
+      { "k": "a" },
+      { "k": 2 },
+      { "k": null },
+      { "k": 1.5 },
+      { "k": true },
+      { "k": -3 },
+      { "k": false }
+    ]
+    val sorted = sortBy(rows, r => r["k"])
+    val found = sorted.map(r => sorted.searchBy(r["k"], x => x["k"]))
+    val nan = 0.0 / 0.0
+    val floats = [nan, 2.0, 1.0].sortBy(x => x)
+    val nullable: (Int32 | Null)[] = [3, null, 1]
+    return [
+      expect(found.map(r => r["found"]).toString()).toBe("[true, true, true, true, true, true, true]"),
+      expect(found.map(r => r["index"]).toString()).toBe("[0, 1, 2, 3, 4, 5, 6]"),
+      expect(floats.searchBy(nan, x => x)["index"]).toBe(2),
+      expect(floats.searchBy(2.0, x => x)["index"]).toBe(1),
+      expect(nullable.sortBy(x => x).searchBy(null, x => x)["found"]).toBe(true),
+      expect([true, false].sortBy(x => x).searchBy(true, x => x)["index"]).toBe(1),
+      expect(["b", "a"].sortBy(x => x).searchBy("b", x => x)["index"]).toBe(1),
+      expect([18000000000000000000u64, 1u64].sortBy(x => x).searchBy(18000000000000000000u64, x => x)["index"]).toBe(1),
+      expect([5i8, -5i8, 0i8].sortBy(x => x).searchBy(-5i8, x => x)["index"]).toBe(0),
+      expect([3, 1, 2].sortBy(x => x).searchBy(4, x => x)["found"]).toBe(false),
+      expect([false, false].searchBy(true, x => x)["index"]).toBe(2)
+    ]
+  ),
+
   test("sort with a comparator still sorts descending", () =>
     val result = [3, 1, 2].sort((a, b) => b - a)
     return [

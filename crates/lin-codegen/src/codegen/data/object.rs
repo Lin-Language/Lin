@@ -2448,6 +2448,9 @@ impl<'ctx> Codegen<'ctx> {
             Type::Union(vs) => vs,
             _ => return self.null_value_for(result_ty),
         };
+        if field == disc_key {
+            return self.sumnode_discriminant_get(node, sum_ty, &disc_key, result_ty);
+        }
         // A field shared by several variants at different offsets or with different slot types has
         // no single static slot: dispatch on the node's runtime tag.
         let mut declaring: Vec<(u32, indexmap::IndexMap<String, Type>)> = Vec::new();
@@ -2519,10 +2522,7 @@ impl<'ctx> Codegen<'ctx> {
                     continue;
                 }
                 let val = if is_recursive {
-                    let off = Self::sumnode_field_offset(payload, field);
-                    let base = node.into_pointer_value();
-                    let p = unsafe { self.builder.gep(self.context.i8_type(), base, &[self.context.i64_type().const_int(off, false)], "sumnode_child_p") };
-                    let child = self.builder.load(self.context.ptr_type(AddressSpace::default()), p, "sumnode_child");
+                    let child = self.sumnode_child_load(node, field, payload);
                     if boxed_result {
                         let i64_ty = self.context.i64_type();
                         let as_int = self.builder.ptr_to_int(child.into_pointer_value(), i64_ty, "sumnode_child_i");
@@ -2580,7 +2580,7 @@ impl<'ctx> Codegen<'ctx> {
                         .as_deref()
                         .is_some_and(|n| Self::is_sum_recursive_child(fty, n));
                     if is_recursive {
-                        return self.sumnode_recursive_child_get(node, field, sum_ty);
+                        return self.sumnode_child_load(node, field, &payload);
                     }
                     // Scalar payload field: const-offset value load via the variant payload layout.
                     return self.sumnode_field_get(node, field, &payload, result_ty);
@@ -2591,57 +2591,70 @@ impl<'ctx> Codegen<'ctx> {
         self.null_value_for(result_ty)
     }
 
-    pub(crate) fn sumnode_recursive_child_get(
+    /// The discriminant is not stored as a field: the node's inline tag says which literal it is.
+    fn sumnode_discriminant_get(
+        &mut self,
+        node: BasicValueEnum<'ctx>,
+        sum_ty: &Type,
+        disc_key: &str,
+        result_ty: &Type,
+    ) -> BasicValueEnum<'ctx> {
+        let Type::Union(variants) = sum_ty else { return self.null_value_for(result_ty) };
+        let tags: Vec<(u64, String)> = variants
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| match v {
+                Type::Object { fields, .. } => match fields.get(disc_key) {
+                    Some(Type::StrLit(s)) => Some((i as u64, s.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let i32_ty = self.context.i32_type();
+        let tag = self.sumnode_tag_load(node);
+        let merge_bb = self.context.append_basic_block(llvm_fn, "sumnode_disc_merge");
+        let default_bb = self.context.append_basic_block(llvm_fn, "sumnode_disc_default");
+        let arms: Vec<_> = tags.iter().map(|_| self.context.append_basic_block(llvm_fn, "sumnode_disc_arm")).collect();
+        let cases: Vec<_> = tags.iter().zip(&arms).map(|((t, _), bb)| (i32_ty.const_int(*t, false), *bb)).collect();
+        self.builder.switch(tag, default_bb, &cases);
+        self.builder.position_at_end(default_bb);
+        self.builder.unreachable();
+        let mut incoming = Vec::new();
+        for ((_, disc), bb) in tags.iter().zip(&arms) {
+            self.builder.position_at_end(*bb);
+            let lit = self.compile_string_lit(disc);
+            // A union result is a borrowed view of a box, as for a payload field.
+            let val: BasicValueEnum<'ctx> = if Self::is_union_type(result_ty) {
+                self.build_tagged_val_alloca(&lit, &Type::Str).into()
+            } else {
+                self.compile_ir_coerce(lit, &Type::StrLit(disc.clone()), result_ty)
+            };
+            incoming.push((val, self.builder.get_insert_block().unwrap()));
+            self.builder.unconditional_branch(merge_bb);
+        }
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.phi(incoming[0].0.get_type(), "sumnode_disc");
+        for (v, bb) in &incoming {
+            phi.add_incoming(&[(v, *bb)]);
+        }
+        phi.as_basic_value()
+    }
+
+    /// The borrowed `*SumNode` in the recursive child slot `field` of a node holding the variant
+    /// with `variant_payload`. Variants lay their fields out independently, so the offset is that
+    /// variant's own.
+    fn sumnode_child_load(
         &mut self,
         node: BasicValueEnum<'ctx>,
         field: &str,
-        sum_ty: &Type,
+        variant_payload: &indexmap::IndexMap<String, Type>,
     ) -> BasicValueEnum<'ctx> {
-        let canon = Type::sum_canon(sum_ty);
-        let sum_ty = &canon;
-        let ptr_ty = self.context.ptr_type(AddressSpace::default());
-        let disc_key = match Self::sum_type_discriminant(sum_ty) {
-            Some(k) => k,
-            None => return ptr_ty.const_null().into(),
-        };
-        let self_name = Self::sum_recursive_self_name(sum_ty);
-        let variants = match sum_ty {
-            Type::Union(vs) => vs,
-            _ => return ptr_ty.const_null().into(),
-        };
-        // Find the (unique) offset of `field` as a recursive child across variants that declare it.
-        let mut offset: Option<u64> = None;
-        for v in variants {
-            if let Type::Object { fields, .. } = v {
-                let payload = Self::sumnode_variant_payload_fields(fields, &disc_key);
-                if let Some(fty) = payload.get(field) {
-                    let is_recursive = self_name
-                        .as_deref()
-                        .is_some_and(|n| Self::is_sum_recursive_child(fty, n));
-                    if is_recursive {
-                        let off = Self::sumnode_field_offset(&payload, field);
-                        match offset {
-                            Some(prev) if prev != off => {
-                                // Ambiguous (the field is a recursive child at DIFFERENT offsets in
-                                // different variants). Defensive: not reachable for the in-scope
-                                // direct-self-recursive sum types (children share a consistent layout
-                                // position). Return Null rather than read a wrong offset.
-                                return ptr_ty.const_null().into();
-                            }
-                            _ => offset = Some(off),
-                        }
-                    }
-                }
-            }
-        }
-        let Some(offset) = offset else {
-            return ptr_ty.const_null().into();
-        };
-        let i64_ty = self.context.i64_type();
-        let i8_ty = self.context.i8_type();
+        let offset = self.context.i64_type().const_int(Self::sumnode_field_offset(variant_payload, field), false);
         let base = node.into_pointer_value();
-        let p = unsafe { self.builder.gep(i8_ty, base, &[i64_ty.const_int(offset, false)], "sumnode_child_p") };
-        self.builder.load(ptr_ty, p, "sumnode_child")
+        let p = unsafe { self.builder.gep(self.context.i8_type(), base, &[offset], "sumnode_child_p") };
+        self.builder.load(self.context.ptr_type(AddressSpace::default()), p, "sumnode_child")
     }
 
     /// Read a SCALAR payload field of a `SumNode` by constant offset (the value's variant is known —
@@ -2819,7 +2832,7 @@ impl<'ctx> Codegen<'ctx> {
                     // Recursive child: read the borrowed `*SumNode`, materialize it via a SELF-CALL,
                     // box as TAG_MAP. Child is borrowed — not released; the materialized map is
                     // a fresh +1 that `map_set` retains, so we release our copy after.
-                    let child = self.sumnode_recursive_child_get(node, k, sum_ty);
+                    let child = self.sumnode_child_load(node, k, payload);
                     let nullable = self_name.as_deref().is_some_and(|n| Self::is_sum_nullable_child(fty, n));
                     if shallow {
                         let join_bb = self.context.append_basic_block(func, "sumnode_mat1_cjoin");

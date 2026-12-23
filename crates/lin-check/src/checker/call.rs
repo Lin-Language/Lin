@@ -123,7 +123,7 @@ fn overload_signature(ty: &Type) -> String {
 ///     constrain it). The callback body is legitimate — there is simply no concrete element type to
 ///     check it against — so a `Never` param must fall back to inference rather than reject (`a - b`
 ///     would be "Sub to Never and Never"). `contains_never` mirrors the `contains_type_var` shape.
-fn expected_fn_params_fully_pinned(expected: &Type) -> bool {
+pub(super) fn expected_fn_params_fully_pinned(expected: &Type) -> bool {
     match expected {
         Type::Function { params, .. } => {
             // A rigid type parameter of the enclosing generic body (#508) is as pinned as a
@@ -648,7 +648,7 @@ impl Checker {
     }
 
     /// Type the function argument `args[i]` against its parameter under `subs`.
-    fn type_callback_arg(
+    pub(super) fn type_callback_arg(
         &mut self,
         i: usize,
         args: &[Expr],
@@ -932,7 +932,12 @@ impl Checker {
         partial: bool,
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
-        let typed = self.infer_call_proven(func, args, partial, span)?;
+        let expected = self.expected_call_result.clone();
+        let typed = match self.infer_call_proven(func, args, partial, span) {
+            Ok(typed) => typed,
+            Err(error) if partial => return Err(error),
+            Err(error) => return Err(self.explain_fold_mismatch(func, args, expected.as_ref(), error)),
+        };
         let sources = std::mem::take(&mut self.split_sources);
         if sources.is_empty() {
             return Ok(typed);
@@ -1324,7 +1329,9 @@ impl Checker {
                             }
                             _ => None,
                         };
-                        let mut typed = if let Some(map_ty) = existing_records_map {
+                        let typed = if self.reads_as_it_is(func, i, arg) {
+                            self.infer_expr(arg)?
+                        } else if let Some(map_ty) = existing_records_map {
                             self.check_expr(arg, &map_ty)?
                         } else if let Some((elems, span, declared)) = existing_records_literal {
                             self.infer_array_with(elems, span, Some(&declared))?
@@ -1536,7 +1543,7 @@ impl Checker {
                             }
                         }
                         if let Type::Array(_) = &resolved {
-                            if !resolved.contains_type_var() {
+                            if !resolved.contains_type_var() && !self.reads_as_it_is(func, i, arg) {
                                 if let Ok(rechecked) = self.check_expr(arg, &resolved) {
                                     self.collect_and_save_subs(param_ty, &rechecked.ty(), &mut subs);
                                     partially_typed[i] = Some(rechecked);
@@ -1761,6 +1768,10 @@ impl Checker {
                     }
                 }
 
+                if !self.lenient_json {
+                    self.fix_type_params_of_anyval_args(func, params, &mut typed_args, &mut subs);
+                }
+
                 // Deferred EMPTY `{}` literals into a generic `{ K: V }` param (ADR-026): fall back to
                 // `K = String, V = AnyVal` only for a type parameter NO other argument bound, then
                 // re-type the literal AS the resolved map, so it is allocated with the right key kind
@@ -1805,7 +1816,7 @@ impl Checker {
                             ));
                         }
                     }
-                    if !super::expr::type_mentions_generic_tv(&resolved) {
+                    if !super::expr::type_mentions_generic_tv(&resolved) && !self.reads_as_it_is(func, i, arg) {
                         let snap = self.checker_state_snapshot();
                         match self.check_expr(arg, &resolved) {
                             Ok(rechecked) => typed_args[i] = rechecked,
@@ -1925,20 +1936,6 @@ impl Checker {
                             }
                         }
                     }
-                    // Integer-literal counterpart of the string-literal retyping below: a
-                    // suffixless literal argument whose parameter is a closed union of integer
-                    // literals (`type Op = 0 | 1 | 2`, possibly behind a `Named` alias) takes the
-                    // matching `IntLit` member type, as `check_expr` does for typed val/return
-                    // positions.
-                    if let (TypedExpr::IntLit(v, _, lit_span), Expr::IntLit(_, None, _)) = (&typed_args[i], &args[i]) {
-                        if !matches!(param_ty, Type::TypeVar(_)) {
-                            if let Some(members) = self.closed_int_literal_keys(param_ty) {
-                                if members.iter().any(|m| m == v) {
-                                    typed_args[i] = TypedExpr::IntLit(*v, Type::IntLit(*v), *lit_span);
-                                }
-                            }
-                        }
-                    }
                     // Spec §21, float counterpart: a suffixless float literal infers to `Float64`
                     // by default but takes its context type. When an argument is a bare float
                     // literal and the parameter is `Float32`, re-type the literal at `Float32` so
@@ -1948,25 +1945,14 @@ impl Checker {
                             typed_args[i] = TypedExpr::FloatLit(*v, Type::Float32, *lit_span);
                         }
                     }
-                    // String-literal counterpart (ADR-010): a bare string literal infers to `Str`,
-                    // but a parameter of a closed string-literal union (e.g. `DayOfWeek =
-                    // "Monday" | … | "Sunday"`, possibly behind a `Named` alias) accepts it when its
-                    // value is one of the members — re-type the argument to that member's `StrLit`
-                    // so `arg_compatible` admits it. Mirrors `check_expr`'s pushdown for the
-                    // val-binding/return positions; without it a call like `runsOn(d, "Monday")`
-                    // fails with "Argument has type String, expected …". Single-`StrLit` params are
-                    // already handled by `arg_compatible` (a `Str` arg is compatible with `StrLit`).
-                    if let TypedExpr::StringLit(s, ty, lit_span) = &typed_args[i] {
-                        if matches!(ty, Type::Str) {
-                            if let Some(members) = self.closed_string_literal_keys(param_ty) {
-                                if members.iter().any(|m| m == s) {
-                                    typed_args[i] = TypedExpr::StringLit(
-                                        s.clone(),
-                                        Type::StrLit(s.clone()),
-                                        *lit_span,
-                                    );
-                                }
-                            }
+                    // A literal the parameter does not take at its default type is checked
+                    // against it as a declared `val` checks it (`"on"` for `"on" | Int32`).
+                    if is_unfixed_literal(&args[i])
+                        && !param_ty.contains_type_var()
+                        && !self.arg_compatible(&typed_args[i].ty(), param_ty)
+                    {
+                        if let Ok(literal) = self.check_expr(&args[i], param_ty) {
+                            typed_args[i] = literal;
                         }
                     }
                 }
@@ -2199,6 +2185,9 @@ impl Checker {
                             msg.push_str(&breakdown);
                         }
                         let mut diag = self.with_rigid_type_param_help(Diagnostic::error(args[i].span(), msg), &arg_ty, param_ty);
+                        if arg_ty.is_any_val() && !matches!(param_ty, Type::Function { .. }) {
+                            diag = diag.with_help(self.any_val_argument_help(param_ty));
+                        }
                         if let (Type::Function { ret: vr, .. }, Type::Function { ret: tr, .. }) = (&arg_ty, param_ty) {
                             if matches!(tr.as_ref(), Type::Array(_))
                                 && !matches!(vr.as_ref(), Type::Array(_) | Type::FixedArray(_))
@@ -2319,15 +2308,28 @@ impl Checker {
                     concrete_ret
                 };
                 // `push` and `set` check each store themselves: the list they write is not converted.
-                if !self.lenient_json && !self.callee_is_std_list_writer(func) {
+                if !self.lenient_json && self.callee_is_std_list_writer(func) {
+                    if let (Some(arg), Some(param)) = (typed_args.last_mut(), params.last()) {
+                        let value = std::mem::replace(arg, TypedExpr::NullLit(span));
+                        *arg = Self::taking_whole_numbers(value, &apply_type_subs(param, &subs));
+                    }
+                } else if !self.lenient_json {
                     for (i, (arg, param)) in typed_args.iter_mut().zip(params).enumerate() {
+                        if args.get(i).is_some_and(|source| self.reads_as_it_is(func, i, source)) {
+                            if arg.ty().is_any_val() && matches!(param, Type::Map { .. }) {
+                                let value = std::mem::replace(arg, TypedExpr::NullLit(span));
+                                let (from, to) = (value.ty(), Type::unchecked_any_val());
+                                *arg = TypedExpr::Coerce { span: value.span(), expr: Box::new(value), from, to };
+                            }
+                            continue;
+                        }
                         let generic = param.contains_generic_var();
                         let param = crate::zonk::zonk_type(&apply_type_subs(param, &subs), &self.solved_type_vars);
                         let param = crate::compat::with_record_bounds(&param);
                         // The body's own type parameters are settled types here; unsolved ones are not.
                         if !param.contains_generic_var() || !crate::compat::contains_free_type_var(&param) {
                             let value = std::mem::replace(arg, TypedExpr::NullLit(span));
-                            *arg = if generic && !self.callee_only_compares(func, i) {
+                            *arg = if generic && !self.callee_compares_by_equality(func) && !self.callee_reads_any_kind(func, i, &param) {
                                 self.convert_anyval_argument(value, &param)?
                             } else {
                                 self.settle_anyval(value, &param)?
@@ -2384,7 +2386,7 @@ impl Checker {
             }
         }
 
-        // `sortBy` key orderability (ADR-031). The runtime key comparison orders numbers, strings,
+        // `sortBy` / `searchBy` key orderability (ADR-031). The runtime key comparison orders numbers, strings,
         // booleans and arrays of those; an object (or other non-orderable) key would compare equal
         // to every other key and silently leave the input order unchanged, so reject it here. Keyed
         // on the import binding's slot, so a user function named `sortBy` is unaffected. A dynamic
@@ -2392,18 +2394,19 @@ impl Checker {
         // any call with both arguments present, including a trailing-comma full call `sortBy(a, f,)`.
         // Not checked (runtime fallback: objects compare equal): a call through an alias value
         // (`val sb = sortBy`), a namespace import, or a user generic wrapper around `sortBy`.
-        if typed_args.len() >= 2 {
-            if let TypedExpr::LocalGet { slot, .. } = &typed_func {
-                if self.sort_key_slots.contains(slot) {
-                    let key_fn_ty = crate::zonk::zonk_type(&typed_args[1].ty(), &self.solved_type_vars);
+        if let TypedExpr::LocalGet { slot, .. } = &typed_func {
+            if let Some(&key_fn) = self.sort_key_slots.get(slot) {
+                if let Some(typed_key_fn) = typed_args.get(key_fn) {
+                    let key_fn_ty = crate::zonk::zonk_type(&typed_key_fn.ty(), &self.solved_type_vars);
                     if let Type::Function { ret, .. } = &key_fn_ty {
                         if !self.is_orderable_sort_key(ret, 0) {
-                            let arg_span = args.get(1).map(|a| a.span()).unwrap_or(span);
+                            let arg_span = args.get(key_fn).map(|a| a.span()).unwrap_or(span);
+                            let name = if key_fn == 1 { "sortBy" } else { "searchBy" };
                             self.diagnostics.push(
                                 Diagnostic::error(
                                     arg_span,
                                     format!(
-                                        "sortBy key must be a number, string, boolean or array; got {}",
+                                        "{name} key must be a number, string, boolean or array; got {}",
                                         ret
                                     ),
                                 )
@@ -2547,6 +2550,9 @@ impl Checker {
             }
             _ => None,
         };
+        if !self.lenient_json && matches!(func, Expr::Ident(callee, _) if !partial && self.is_std_iter_concat(callee)) {
+            Self::check_anyval_sources(&mut typed_args);
+        }
         // Otherwise `concat`'s own `AnyVal` result holds the elements.
         if concat_of.is_none() && matches!(func, Expr::Ident(callee, _) if !partial && self.is_std_iter_concat(callee)) {
             for arg in &typed_args {
@@ -2590,21 +2596,126 @@ impl Checker {
         typed
     }
 
-    /// Whether the callee is a library function that neither writes nor keeps its argument `i`, so
-    /// a value of any type may be looked for with it (`indexOf`), and the assertions of `std/test`,
-    /// which report a mismatch.
-    fn callee_only_compares(&self, func: &Expr, i: usize) -> bool {
+    /// Whether the callee is a library function that only tests its arguments for equality, so a
+    /// value of any type may be compared by it.
+    fn callee_compares_by_equality(&self, func: &Expr) -> bool {
         Self::callee_name(func).and_then(|name| self.import_origins.get(name)).is_some_and(|(module, name)| {
-            module == "std/test"
-                || lin_common::stdlib_effects::lookup(module, name)
-                    .is_some_and(|(writes, keeps)| !writes.contains(&i) && !keeps.contains(&i))
+            matches!((module.as_str(), name.as_str()), ("std/array", "indexOf") | ("std/test", "toBe"))
         })
+    }
+
+    /// Whether no other argument typed what the library reads argument `i` as, and it neither writes
+    /// nor keeps it, so a value of another kind is read as empty (`values` of a number).
+    fn callee_reads_any_kind(&self, func: &Expr, i: usize, param: &Type) -> bool {
+        fn untyped(t: &Type) -> bool {
+            match t {
+                Type::Array(e) | Type::Iterator(e) | Type::Stream(e) | Type::Map { value: e, .. } => untyped(e),
+                Type::Union(arms) => arms.iter().all(untyped),
+                Type::TypeVar(_) => true,
+                t => t.is_any_val(),
+            }
+        }
+        untyped(param)
+            && Self::callee_name(func).and_then(|name| self.import_origins.get(name)).is_some_and(|(module, name)| {
+                lin_common::stdlib_effects::lookup(module, name)
+                    .is_some_and(|(writes, keeps)| !writes.contains(&i) && !keeps.contains(&i))
+            })
+    }
+
+    /// How to pass an `AnyVal` for a parameter of type `param`, whose unsolved parts take anything.
+    fn any_val_argument_help(&self, param: &Type) -> String {
+        let ty = crate::compat::alias_display_type(&super::expr::erase_generic_type_vars(param), &self.env).to_string();
+        format!("declare `type T = {ty}`, then narrow the value first (`if v is T then ...`) or decode it with `T.fromJson(v)`")
+    }
+
+    /// Whether argument `i` is the result of a call that the library only reads, where a value of
+    /// another kind reads as empty or unequal: an `AnyVal` is passed there unconverted. Only for a
+    /// parameter the library reads by each value's own tag, never one whose elements it reads as a
+    /// declared type (`omit`'s `String[]` keys).
+    fn reads_as_it_is(&self, func: &Expr, i: usize, arg: &Expr) -> bool {
+        matches!(arg, Expr::Call { .. } | Expr::DotCall { .. })
+            && Self::callee_name(func).and_then(|name| self.import_origins.get(name)).is_some_and(|(module, name)| {
+                matches!(
+                    (module.as_str(), name.as_str(), i),
+                    ("std/object", "keys" | "values" | "entries", 0) | ("std/array", "indexOf", _)
+                )
+            })
+    }
+
+    /// Choose a type parameter that an `AnyVal` argument is passed for. A comparison takes the
+    /// `AnyVal` as it is, so where the other side is not a scalar it is compared as `AnyVal` too.
+    /// Otherwise a typed list or map fixes the parameter, and the `AnyVal` must convert to it.
+    fn fix_type_params_of_anyval_args(&self, func: &Expr, params: &[Type], args: &mut [TypedExpr], subs: &mut std::collections::HashMap<u32, Type>) {
+        let tys: Vec<Type> = args.iter().map(TypedExpr::ty).collect();
+        let dynamic: Vec<u32> = params
+            .iter()
+            .zip(&tys)
+            .filter_map(|(p, a)| match p {
+                Type::TypeVar(id) if *id != u32::MAX && a.is_any_val() => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for id in dynamic {
+            let element = |p: &Type, a: &Type| {
+                let mut found = std::collections::HashMap::new();
+                super::helpers::collect_type_subs(p, a, &mut found);
+                found.remove(&id).filter(|t| !self.is_dynamic(t) && !t.contains_type_var() && *t != Type::Never)
+            };
+            let mentions = |p: &Type| apply_type_subs(p, &std::iter::once((id, Type::Null)).collect()) != *p;
+            if self.callee_compares_by_equality(func) {
+                let typed = params.iter().zip(&tys).filter(|(p, a)| mentions(p) && !a.is_any_val()).find_map(|(p, a)| element(p, a));
+                if typed.is_none_or(|t| Self::kind_check_suffices(&t)) {
+                    continue;
+                }
+                subs.insert(id, Type::TypeVar(u32::MAX));
+                for ((arg, p), from) in args.iter_mut().zip(params).zip(&tys) {
+                    let to = apply_type_subs(p, subs);
+                    if mentions(p) && !from.is_any_val() && *from != to {
+                        let span = arg.span();
+                        let value = std::mem::replace(arg, TypedExpr::NullLit(span));
+                        *arg = TypedExpr::Coerce { expr: Box::new(value), from: from.clone(), to, span };
+                    }
+                }
+                continue;
+            }
+            if !subs.get(&id).is_some_and(Type::is_any_val) {
+                continue;
+            }
+            let container = |p: &Type| {
+                matches!(p, Type::Array(e) | Type::Map { value: e, .. } if **e == Type::TypeVar(id))
+            };
+            let Some(fixed) = params.iter().zip(&tys).filter(|(p, _)| container(p)).find_map(|(p, a)| element(p, a)) else { continue };
+            let with: std::collections::HashMap<u32, Type> = std::iter::once((id, fixed.clone())).collect();
+            let agrees = params
+                .iter()
+                .zip(&tys)
+                .all(|(p, a)| !mentions(p) || a.is_any_val() || self.arg_compatible(a, &apply_type_subs(p, &with)));
+            if agrees {
+                subs.insert(id, fixed);
+            }
+        }
     }
 
     fn callee_is_std_list_writer(&self, func: &Expr) -> bool {
         Self::callee_name(func)
             .and_then(|name| self.import_origins.get(name))
             .is_some_and(|(module, name)| module == "std/array" && matches!(name.as_str(), "push" | "set"))
+    }
+
+    /// The runtime reads a source of `concat` as a list, or as empty when `null`, without a look at
+    /// its kind, so an `AnyVal` source is checked to be one of the two.
+    fn check_anyval_sources(args: &mut [TypedExpr]) {
+        let any = Type::TypeVar(u32::MAX);
+        let readable = Type::Union(vec![Type::Array(Box::new(any.clone())), Type::Null]);
+        for arg in args {
+            if !arg.ty().is_any_val() {
+                continue;
+            }
+            let span = arg.span();
+            let value = std::mem::replace(arg, TypedExpr::NullLit(span));
+            let checked = TypedExpr::Coerce { expr: Box::new(value), from: any.clone(), to: readable.clone(), span };
+            *arg = TypedExpr::Coerce { expr: Box::new(checked), from: readable.clone(), to: any.clone(), span };
+        }
     }
 
     fn is_std_iter_concat(&self, local_name: &str) -> bool {
@@ -2715,7 +2826,23 @@ impl Checker {
         // A record-literal argument is exact (ADR-021): `g({})` fits a `{ "a": Int32 | Null }`
         // overload, as it does when the call is not overloaded.
         let arg_exact: Vec<bool> = args.iter().map(Self::is_exact_record_literal).collect();
-        match self.select_overload(&candidates, &arg_tys, &arg_exact, partial, name, span) {
+        let mut selected = self.select_overload(&candidates, &arg_tys, &arg_exact, partial, name, span);
+        // Only when no overload takes the arguments at their default types is a literal tried at its
+        // literal type, which a parameter such as `"on" | "off"` holds.
+        if matches!(&selected, Err(d) if d.message.starts_with(NO_MATCHING_OVERLOAD)) {
+            let literal_tys: Vec<Option<Type>> = args
+                .iter()
+                .zip(&arg_tys)
+                .map(|(arg, ty)| ty.as_ref().map(|ty| literal_type(arg).unwrap_or_else(|| ty.clone())))
+                .collect();
+            if literal_tys != arg_tys {
+                match self.select_overload(&candidates, &literal_tys, &arg_exact, partial, name, span) {
+                    Err(d) if d.message.starts_with(NO_MATCHING_OVERLOAD) => {}
+                    retried => selected = retried,
+                }
+            }
+        }
+        match selected {
             Err(_) if arg_diag.is_some() => Err(arg_diag.unwrap()),
             r => r,
         }
@@ -2990,7 +3117,7 @@ impl Checker {
             .join("\n");
         Diagnostic::error(
             span,
-            format!("no matching overload for `{}({})`", name, got),
+            format!("{NO_MATCHING_OVERLOAD} for `{}({})`", name, got),
         )
         .with_help(format!("the candidate overloads are:\n{}", cands))
     }
@@ -3230,7 +3357,7 @@ fn literal_bound_params(
 }
 
 /// Whether `expr` is a literal whose type its context can choose.
-fn is_unfixed_literal(expr: &Expr) -> bool {
+pub(super) fn is_unfixed_literal(expr: &Expr) -> bool {
     use lin_parse::ast::{ArrayElement, UnaryOp};
     match expr {
         Expr::IntLit(_, None, _) | Expr::FloatLit(_, None, _) | Expr::StringLit(..) | Expr::BoolLit(..) => true,
@@ -3240,6 +3367,22 @@ fn is_unfixed_literal(expr: &Expr) -> bool {
             matches!(f, lin_parse::ast::ObjectField::Pair(Expr::StringLit(..), value) if is_unfixed_literal(value))
         }),
         _ => false,
+    }
+}
+
+const NO_MATCHING_OVERLOAD: &str = "no matching overload";
+
+/// The literal type of a string or unsuffixed integer literal.
+fn literal_type(expr: &Expr) -> Option<Type> {
+    use lin_parse::ast::UnaryOp;
+    match expr {
+        Expr::StringLit(s, _) => Some(Type::StrLit(s.clone())),
+        Expr::IntLit(v, None, _) => Some(Type::IntLit(*v)),
+        Expr::UnaryOp { op: UnaryOp::Neg, operand, .. } => match operand.as_ref() {
+            Expr::IntLit(v, None, _) => v.checked_neg().map(Type::IntLit),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
