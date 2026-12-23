@@ -27,6 +27,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+#[path = "common/lld.rs"]
+mod lld;
+
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
 fn workspace_root() -> PathBuf {
@@ -47,6 +50,7 @@ fn build_and_run(lin: &Path, source: &str, extra: &[(&str, String)]) -> Result<S
         fs::write(dir.join(name), text).unwrap();
     }
     let mut cmd = Command::new(lin);
+    lld::use_lld(&mut cmd);
     // Link with the runtime built beside this `lin` (the master binary when recording).
     let runtime = lin.with_file_name("liblin_runtime.a");
     if runtime.exists() {

@@ -1597,10 +1597,9 @@ print(toString(parseBody({ "body": "[[1, 2], [], [null]]" })))
 // allocations must not grow with the number of lines.
 #[test]
 fn test_stream_sliding_and_pairwise_do_not_leak_per_window() {
-    let ws = workspace_root();
     for (op, tag) in [("sliding(3)", "sliding"), ("pairwise()", "pairwise")] {
         let prog = |n: u32| {
-            let path = ws.join(format!("target/lin_leak_stream_{tag}_{n}.txt"));
+            let path = scratch(&format!("lin_leak_stream_{tag}_{n}.txt"));
             let text: Vec<String> = (0..n).map(|i| format!("line{i}")).collect();
             fs::write(&path, text.join("\n")).unwrap();
             format!(r#"import {{ readStream, lines, drain }} from "std/stream"
@@ -10683,8 +10682,8 @@ if u["i"] != null then
 #[test]
 fn test_exact_is_not_run_when_rc_insert_classes_are_cut_off() {
     let ws = workspace_root();
-    let src = ws.join("target/lin_exact_classes.lin");
-    let bin = ws.join("target/lin_exact_classes");
+    let src = scratch("lin_exact_classes.lin");
+    let bin = scratch("lin_exact_classes");
     fs::write(&src, "import { print } from \"std/io\"\nimport { find } from \"std/iter\"\nprint(find([1, 2, 3], x => x > 1))\n").unwrap();
     let out = lin_cmd()
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])

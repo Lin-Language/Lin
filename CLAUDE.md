@@ -27,6 +27,8 @@ cargo run -p lin -- check examples/calc/main.lin    # type check only
 cargo run -p lin -- test stdlib/ examples/      # run stdlib + example-project test suites (*.test.lin)
 ```
 
+On Linux the test harness links test programs with lld when it finds it (`apt install lld-22`, or any `ld.lld` on `PATH`): GNU ld is several times slower against the runtime archive. Without it the suite still runs, with the system linker.
+
 Environment variables for `lin build`:
 - `LIN_EMIT_IR=1` — write the LLVM IR (`.ll`) alongside the binary
 - `LIN_NO_OPT=1` — skip LLVM optimisation passes (faster builds, slower output)

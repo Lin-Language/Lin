@@ -3864,7 +3864,7 @@ val j: AnyVal = doc[4]
 "#;
 
 fn proven_anyval_prelude(file: &str) -> String {
-    let json = workspace_root().join("target").join(file);
+    let json = scratch(file);
     PROVEN_ANYVAL_PRELUDE.replace("PATH", &json.display().to_string())
 }
 
@@ -4065,7 +4065,7 @@ val b: AnyVal = doc["b"]
 "#;
 
 fn proven_record_prelude(file: &str) -> String {
-    let json = workspace_root().join("target").join(file);
+    let json = scratch(file);
     PROVEN_RECORD_PRELUDE.replace("PATH", &json.display().to_string())
 }
 
@@ -4143,7 +4143,7 @@ val fps = (ps: Ps): Null =>
   push(ps, { "a": 2 })
 writeFile("PATH", "{\"v\":{\"a\":3}}")
 "#;
-    let json = workspace_root().join("target").join("proven_same_as_match.json");
+    let json = scratch("proven_same_as_match.json");
     let pre = pre.replace("PATH", &json.display().to_string());
     let parsed = format!("val doc: AnyVal = readJson(\"{}\")\nval x: AnyVal = doc[\"v\"]\n", json.display());
     for (ty, f, source, want) in [
@@ -4179,7 +4179,7 @@ val show = (p: P): Null => print(p["a"])
 "#;
 
 fn stream_callback_prelude(file: &str) -> String {
-    let data = workspace_root().join("target").join(file);
+    let data = scratch(file);
     STREAM_CALLBACK_PRELUDE.replace("PATH", &data.display().to_string())
 }
 
@@ -4237,7 +4237,7 @@ chunks(readStream("PATH"), 8).for(c => print("${c.length()} ${c}"))
 "#;
     let prelude = format!("{}import {{ length }} from \"std/array\"\n",
         stream_callback_prelude("stream_callback_run.txt"));
-    let data = workspace_root().join("target").join("stream_callback_run.txt");
+    let data = scratch("stream_callback_run.txt");
     let out = run(&format!("{prelude}{}", body.replace("PATH", &data.display().to_string())));
     assert_eq!(out, [
         "0 a", "1 bb", "2 bb", "3 ccc", "[2, 2, 3]", "8", "bb",
