@@ -449,8 +449,10 @@ pub(crate) fn lower_call(
             };
             // A default-fill call routes to the adapter, which has a different (smaller) arity
             // than the current function — so it can never use the self-recursive TailCall fast
-            // path (which jumps to the current function's entry expecting all parameters).
-            if is_tail && !is_default_fill {
+            // path (which jumps to the current function's entry expecting all parameters). `is_tail`
+            // is decided by the callee's name, which an overload or another specialisation of a
+            // generic shares, so the jump also needs the callee to be this function.
+            if is_tail && !is_default_fill && callee_fid == builder.id {
                 // A tail call has no "after" block in which to free arg-box shells; the box is
                 // consumed by the jump and BECOMES the next iteration's param-slot value. `rc_insert`
                 // owns the RC on both sides of the back-edge (`box_shell` for a caller-owned shell).
@@ -576,7 +578,10 @@ pub(crate) fn lower_call(
         })
         .collect();
 
-    if is_tail {
+    // As above: only a function's call of itself is a jump.
+    let own = matches!(func, TypedExpr::LocalGet { slot, .. }
+        if builder.self_call.as_ref().is_some_and(|sc| sc.slot == *slot) && !builder.slots.contains_key(slot));
+    if is_tail && own {
         // `rc_insert` releases the per-iteration temps on the live block before the jump; an
         // owned arg's +1 moves into the param slot.
         let fresh = Vec::new();
