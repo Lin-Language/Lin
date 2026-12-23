@@ -4323,12 +4323,12 @@ fn module_fn_takes_callback(module: &TypedModule, slot: usize) -> bool {
 }
 
 /// A devirtualised spec drops the now-dead callback parameter, except for `find`/`some`/`every`/
-/// `flatMap`, whose specs the lowerer recognises by name and redirects with the original
-/// (array, callback) call-site arguments.
+/// `flatMap`/`zipWith`, whose specs the lowerer recognises by name and redirects with the original
+/// call-site arguments.
 fn spec_drops_callback_param(callee: &str, origin: Option<&str>) -> bool {
     let base = callee.split('$').next().unwrap_or(callee);
     let base = base.rsplit('_').next().unwrap_or(base);
-    let redirected = base == "flatMap" || (origin == Some("std/iter") && matches!(base, "find" | "some" | "every"));
+    let redirected = base == "flatMap" || (origin == Some("std/iter") && matches!(base, "find" | "some" | "every" | "zipWith"));
     !redirected
 }
 
