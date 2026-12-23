@@ -1736,6 +1736,9 @@ print(check(s, 9, 0))
             "false true true other",
             "false true false other",
         ]
+    );
+}
+
 // `startsWith`/`endsWith` are open-coded in codegen: empty and over-long affixes, affixes that are
 // not literals, and multi-byte text.
 #[test]
