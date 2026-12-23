@@ -53,6 +53,7 @@ static GLOBAL: leak_count::CountingAlloc = leak_count::CountingAlloc;
 
 pub mod array;
 pub mod async_rt;
+pub mod compiled_cache;
 pub mod decode;
 pub mod entry_once;
 pub mod env;
@@ -64,6 +65,7 @@ pub mod http;
 pub mod io;
 pub mod jq;
 pub mod json;
+pub mod json_typed;
 pub mod map;
 pub mod narrow;
 pub mod narrow_records;

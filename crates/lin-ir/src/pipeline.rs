@@ -14,6 +14,8 @@ pub struct PassSet {
     pub bounds_elide: bool,
     pub substr_map_fuse: bool,
     pub getset_map_fuse: bool,
+    /// Off when the program mocks `readJson`, whose mock takes the library symbol.
+    pub json_source_fuse: bool,
     /// Every call of every function is in this module's IR. True only for the entry module: an
     /// imported module's exported functions are also called from other modules, so facts derived
     /// from the calls it contains (argument signs) do not hold for them.
@@ -27,6 +29,7 @@ impl PassSet {
         bounds_elide: true,
         substr_map_fuse: true,
         getset_map_fuse: true,
+        json_source_fuse: true,
         callers_visible: true,
     };
     pub const IMPORTED: PassSet = PassSet { callers_visible: false, ..PassSet::ENTRY };
@@ -42,6 +45,9 @@ pub fn run(
     import_named_convs: &HashMap<String, Vec<Convention>>,
     passes: PassSet,
 ) -> crate::rc_insert::Stats {
+    if passes.json_source_fuse {
+        crate::json_source_fuse::run(module);
+    }
     crate::elem_field_fuse::run(module);
     crate::box_shell::resolve_guarded_shell_frees(module, import_ret_alias, true);
     let stats = crate::rc_insert::run(module, import_ret_alias, true);

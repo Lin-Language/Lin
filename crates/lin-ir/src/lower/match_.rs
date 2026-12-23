@@ -680,6 +680,7 @@ fn int_value_fits(v: i64, (bits, signed): (u32, bool)) -> bool {
 fn native_eq_lit(scrut_ty: &Type, lit: &TypedExpr) -> bool {
     match lit {
         TypedExpr::BoolLit(..) => matches!(scrut_ty, Type::Bool),
+        TypedExpr::StringLit(..) => matches!(scrut_ty, Type::Str),
         TypedExpr::IntLit(v, ..) => {
             int_slot(scrut_ty).is_some_and(|slot| int_value_fits(*v, slot))
         }
@@ -700,7 +701,8 @@ fn native_eq_lit(scrut_ty: &Type, lit: &TypedExpr) -> bool {
 /// Tag-dispatching patterns (`is T`, `is <Name>`, object/array shapes, `has { .. }`) read a
 /// runtime tag byte off the box, so they need one. But a SCALAR scrutinee (`Int*`/`UInt*`/
 /// `Float*`/`Bool`) tested only by scalar LITERAL arms (`is 0`, `is 1`, `else`) does not:
-/// literal patterns match by VALUE, and two raw scalars compare with a native `icmp`.
+/// literal patterns match by VALUE, and two raw scalars compare with a native `icmp`. A `String`
+/// tested only by string literals likewise compares as `==` does.
 ///
 /// Boxing them is what made the integer-literal-union enum idiom (`type W = 0 | 1 | 2`,
 /// `stdlib/datetime.lin`'s `Weekday`) expensive: one heap `lin_box_*` for the scrutinee, one
@@ -708,7 +710,7 @@ fn native_eq_lit(scrut_ty: &Type, lit: &TypedExpr) -> bool {
 /// LLVM can see through. The decision is driven ONLY by the scrutinee's own type and the arm
 /// patterns; the match's RESULT type (the literal union) is irrelevant to how dispatch happens.
 fn scrutinee_needs_boxing(scrut_ty: &Type, arms: &[TypedMatchArm]) -> bool {
-    if !is_native_eq_scalar(scrut_ty) {
+    if !is_native_eq_scalar(scrut_ty) && !matches!(scrut_ty, Type::Str) {
         return true;
     }
     !arms.iter().all(|arm| match &arm.pattern {
