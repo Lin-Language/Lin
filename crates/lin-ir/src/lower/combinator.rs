@@ -427,6 +427,135 @@ fn literal_list_elements(body: &TypedExpr) -> Option<&[TypedExpr]> {
     (spreads.is_empty() && elements.iter().all(|e| plain(e) && !returns(&mut e.clone()))).then_some(elements.as_slice())
 }
 
+/// The body of a `flatMap` callback under any change of list representation.
+fn peel_list_coerce(body: &TypedExpr) -> &TypedExpr {
+    match body {
+        TypedExpr::Coerce { expr, from: Type::Array(_), to: Type::Array(_), .. } => peel_list_coerce(expr),
+        _ => body,
+    }
+}
+
+/// How many elements a `flatMap` callback body writes out, when it is a list literal or an `if`
+/// between such bodies, so that they can be fed to the next step without building a list.
+fn spliced_len(body: &TypedExpr) -> Option<usize> {
+    fn binds(e: &mut TypedExpr) -> bool {
+        let mut found = matches!(e, TypedExpr::Block { .. } | TypedExpr::Function { .. });
+        lin_check::typed_ir::for_each_child_mut(e, &mut |c| found = found || binds(c));
+        found
+    }
+    match peel_list_coerce(body) {
+        TypedExpr::If { then_br, else_br, .. } => Some(spliced_len(then_br)? + spliced_len(else_br)?),
+        list => {
+            let elements = literal_list_elements(list)?;
+            elements.iter().all(|e| !binds(&mut e.clone())).then_some(elements.len())
+        }
+    }
+}
+
+/// The most copies of the later steps one chain may hold, a copy for each written element.
+const MAX_SPLICED_COPIES: usize = 8;
+
+/// Whether the first stage of `stages`, a `flatMap`, is spliced rather than built as a list.
+fn splices_first(stages: &[FuseStage]) -> bool {
+    let len = |stage: &FuseStage| match stage {
+        FuseStage::FlatMap { body, .. } => spliced_len(body),
+        _ => None,
+    };
+    let copies = |total: usize, stage: &FuseStage| total.saturating_mul(len(stage).unwrap_or(1).max(1));
+    stages.first().and_then(len).is_some() && stages.iter().fold(1, copies) <= MAX_SPLICED_COPIES
+}
+
+/// Whether no `flatMap` in `stages` builds its inner list.
+pub(crate) fn splices_every_flatmap(stages: &[FuseStage]) -> bool {
+    (0..stages.len()).all(|i| !matches!(stages[i], FuseStage::FlatMap { .. }) || splices_first(&stages[i..]))
+}
+
+/// Run the steps after a spliced `flatMap` once for each element `body` writes. All of a list's
+/// elements are evaluated before the first is passed on, as when the list is built.
+#[allow(clippy::too_many_arguments)]
+fn fm_splice(
+    body: &TypedExpr,
+    inner_ty: &Type,
+    rest: &[FuseStage],
+    counters: &[Option<Temp>],
+    inner_pos: usize,
+    terminal: &mut dyn FnMut(Temp, Type, Temp, &mut FuncBuilder, &mut LowerCtx),
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) {
+    let body = peel_list_coerce(body);
+    if let TypedExpr::If { cond, then_br, else_br, .. } = body {
+        let raw = lower_expr(cond, builder, ctx);
+        let raw_ty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| cond.ty());
+        let holds = if matches!(raw_ty, Type::Bool) {
+            raw
+        } else {
+            let d = builder.alloc_temp(Type::Bool);
+            builder.emit(Instruction::Coerce { dst: d, src: raw, from_ty: raw_ty, to_ty: Type::Bool });
+            d
+        };
+        let then_block = builder.alloc_block("fm_then");
+        let else_block = builder.alloc_block("fm_else");
+        builder.terminate(Terminator::CondJump { cond: holds, then_block, else_block });
+        let mut ends = Vec::new();
+        for (block, branch) in [(then_block, then_br), (else_block, else_br)] {
+            builder.switch_to(block);
+            fm_splice(branch, inner_ty, rest, counters, inner_pos, terminal, builder, ctx);
+            ends.push(builder.current_block);
+        }
+        let join = builder.alloc_block("fm_join");
+        for end in ends {
+            builder.switch_to(end);
+            if !builder.is_current_block_terminated() {
+                builder.terminate(Terminator::Jump(join));
+            }
+        }
+        builder.switch_to(join);
+        return;
+    }
+    let elements: Vec<Temp> = literal_list_elements(body)
+        .expect("a spliced flatMap body")
+        .iter()
+        .map(|element| {
+            let value = lower_expr(element, builder, ctx);
+            let ty = builder.temp_types.get(&value).cloned().unwrap_or_else(|| element.ty());
+            coerce_arg_to_param_repr(value, &ty, inner_ty, builder)
+        })
+        .collect();
+    for element in elements {
+        let cont = builder.alloc_block("fm_spliced_cont");
+        let inner_idx = fm_next_index(counters, inner_pos, builder);
+        fm_process(rest, element, inner_ty.clone(), inner_idx, counters, inner_pos, cont, terminal, builder, ctx);
+        if !builder.is_current_block_terminated() {
+            builder.terminate(Terminator::Jump(cont));
+        }
+        builder.switch_to(cont);
+    }
+}
+
+/// Drive `source` through `stages`, calling `terminal` for each element that reaches the end.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_chain_loop(
+    source: LoopSource,
+    iterable_ty: &Type,
+    read_elem_ty: &Type,
+    stages: &[FuseStage],
+    counters: &[Option<Temp>],
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+    terminal: &mut dyn FnMut(Temp, Type, Temp, &mut FuncBuilder, &mut LowerCtx),
+) {
+    emit_index_loop(source, iterable_ty, read_elem_ty, builder, ctx, |i, elem, b, c| {
+        let cont = b.alloc_block("chain_cont");
+        let idx = narrow_loop_index(i, b);
+        fm_process(stages, elem, read_elem_ty.clone(), idx, counters, 0, cont, terminal, b, c);
+        if !b.is_current_block_terminated() {
+            b.terminate(Terminator::Jump(cont));
+        }
+        b.switch_to(cont);
+    });
+}
+
 /// PATH-1 in-place packed iteration eligibility: true iff EVERY use of the element param `slot` in
 /// `body` is as the immediate `object` of a field read (`param.field` or `param["literalKey"]`).
 ///
@@ -1465,7 +1594,7 @@ pub(crate) fn terminal_effects(callback: &TypedExpr, others: &[&TypedExpr], buil
 /// the later steps run.
 pub(crate) fn stage_effects(params: &[TypedParam], body: &TypedExpr, is_flat_map: bool, ctx: &LowerCtx) -> Effects {
     let mut effects = ctx.effects.of_body(params, body);
-    if is_flat_map && literal_list_elements(body).is_none() {
+    if is_flat_map && spliced_len(body).is_none() {
         effects.also_reads_lists();
     }
     effects
@@ -1883,6 +2012,10 @@ pub(crate) fn fm_process(
             let next_ty = if matches!(mapped_ty, Type::TypeVar(_)) { out_elem_ty.clone() } else { mapped_ty };
             let next_idx = fm_next_index(counters, pos + 1, builder);
             fm_process(&stages[1..], mapped, next_ty, next_idx, counters, pos + 1, skip_block, terminal, builder, ctx);
+        }
+        FuseStage::FlatMap { params, body, inner_elem_ty } if splices_first(stages) => {
+            bind_inline_params(params, &[(elem, elem_ty), (idx, Type::Int32)], builder);
+            fm_splice(body, inner_elem_ty, &stages[1..], counters, pos + 1, terminal, builder, ctx);
         }
         FuseStage::FlatMap { params, body, inner_elem_ty } => {
             // Evaluate `inner = f(elem, idx)` — a fresh, fully-owned `U[]`.
@@ -4015,7 +4148,7 @@ pub(crate) fn lower_fused_reduce_flatmap(
     let init = coerce_arg_to_param_repr(init_raw, init_ty, &acc_ty, builder);
     // Accumulator cell (scalar — no value RC on store/free).
     let acc_cell = builder.alloc_temp(Type::TypeVar(u32::MAX));
-    builder.emit(Instruction::MakeCell { dst: acc_cell, init, ty: acc_ty.clone(), stack: false });
+    builder.emit(Instruction::MakeCell { dst: acc_cell, init, ty: acc_ty.clone(), stack: true });
     // The reducer's index is its THIRD param; allocate an output counter only if it's declared.
     let want_out_idx = reducer_params.len() >= 3;
     emit_flatmap_fused_loop(iterable, &base_ty, &read_elem_ty, stages,
@@ -4034,7 +4167,7 @@ pub(crate) fn lower_fused_reduce_flatmap(
     // the accumulator cell is ours — load the final value and free the cell.
     let result = builder.alloc_temp(acc_ty.clone());
     builder.emit(Instruction::CellGet { dst: result, cell: acc_cell, ty: acc_ty.clone() });
-    builder.emit(Instruction::FreeCell { cell: acc_cell, ty: acc_ty.clone(), stack: false });
+    builder.emit(Instruction::FreeCell { cell: acc_cell, ty: acc_ty.clone(), stack: true });
     result
 }
 

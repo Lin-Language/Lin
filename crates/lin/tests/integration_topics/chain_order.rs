@@ -181,7 +181,7 @@ pub(super) fn builds_a_list(source: &str) -> bool {
     assert!(out.status.success(), "build failed:\n{}", String::from_utf8_lossy(&out.stderr));
     let chain = ir.split("\ndefine ").find(|f| f.lines().next().is_some_and(|l| l.contains("@chain("))).expect("chain");
     let body = chain.split("\n}").next().unwrap_or(chain);
-    body.contains("@lin_flat_array_alloc")
+    body.contains("@lin_flat_array_alloc") || body.contains("@lin_array_alloc")
 }
 
 fn chain_program(source: &str, callback: &str, terminal: &str) -> String {

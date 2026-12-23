@@ -155,6 +155,150 @@ ccc
 even
 "#;
 
+const FLATMAPS: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, flatMap, for, reduce, some, every, find, while } from "std/iter"
+import { sum, product, length, min, max, push, reverse } from "std/array"
+type R = { "n": Int32 }
+var log: Int32[] = []
+val note = (x: Int32): Int32 =>
+  log.push(x)
+  return x
+val run = (xs: Int32[], rs: R[], words: String[], fs: Float64[]): Null =>
+  print(xs.flatMap(x => [x, x + 10]).sum())
+  print(xs.flatMap(x => [x, x + 10]).product())
+  print(length(xs.flatMap(x => [x, x, x])))
+  print(length(xs.flatMap((x): Int32[] => [])))
+  print(xs.flatMap((x): Int32[] => []).sum())
+  print(length(xs.flatMap(x => if x > 2 then [x] else [])))
+  print(xs.flatMap(x => if x > 2 then [x] else []).sum())
+  print(xs.flatMap(x => if x > 2 then [] else [x, x]).max())
+  print(xs.flatMap(x => if x > 2 then [x] else if x > 1 then [x * 100, x * 200] else []).sum())
+  print(xs.flatMap(x => reverse([x, x + 1])).sum())
+  print(length(xs.flatMap(x => reverse([x, x + 1]))))
+  print(xs.flatMap(x => [x, x + 1]).flatMap(y => [y * 10, y]).sum())
+  print(xs.flatMap(x => [x, x + 1]).flatMap(y => if y > 2 then [y] else []).min())
+  print(xs.flatMap(x => [x, x, x, x]).flatMap(y => [y, y, y]).sum())
+  print(xs.flatMap(x => reverse([x])).flatMap(y => [y, y]).sum())
+  print(xs.flatMap((x, i) => [x, i]).map((v, i) => v * 100 + i).sum())
+  print(xs.flatMap(x => [x, x + 10]).filter((v, i) => i > 1).map((v, i) => v * 10 + i).max())
+  print(xs.flatMap(x => [x, x + 10]).reduce(0, (a, v) => a * 3 + v))
+  print(xs.flatMap(x => if x > 1 then [x] else []).reduce(0, (a, v, i) => a * 10 + v + i))
+  print(xs.flatMap(x => [x, x + 10]).some(v => v == 12))
+  print(xs.flatMap(x => [x, x + 10]).every(v => v > 0))
+  print(xs.flatMap(x => [x, x + 10]).find(v => v > 3))
+  print(xs.flatMap(x => if x > 2 then [x] else []).find((v, i) => i == 1))
+  print(xs.flatMap(x => [x, x + 10]).find(v => v > 300))
+  print(rs.flatMap(r => [r, r]).find(r => r["n"] > 1))
+  print(rs.flatMap(r => if r["n"] > 1 then [r] else []).map(r => r["n"]).sum())
+  print(length(rs.flatMap(r => [r, r])))
+  print(words.flatMap(w => [w, "${w}!"]).find(w => length(w) > 2))
+  print(words.flatMap(w => if length(w) > 1 then [w] else []).reduce("", (a, w) => "${a}${w}"))
+  print(words.flatMap(w => [w, w]).some(w => w == "bb"))
+  print(fs.flatMap(f => [f, f + 0.5]).min())
+  print(xs.flatMap((x): Float64[] => [x, 1.5]).sum())
+  var seen: Int32[] = []
+  xs.flatMap(x => [x, x + 10]).for(v => seen.push(v))
+  print(seen)
+  print(xs.flatMap(x => [x, x + 10]).filter(v => v > 2))
+  print(xs.flatMap(x => if x > 2 then [x] else []).map(v => v * 2))
+  log = []
+  print(xs.flatMap(x => [note(x), note(x + 10)]).sum())
+  print(log)
+  log = []
+  print(xs.flatMap(x => [note(x), note(x + 10)]).map(v => note(v + 100)).sum())
+  print(log)
+  log = []
+  print(xs.flatMap(x => [x, x + 10]).map(v => note(v)).some(v => v == 2))
+  print(log)
+  log = []
+  xs.flatMap(x => if note(x) > 2 then [x] else []).for(v => log.push(v + 1000))
+  print(log)
+  print(xs.flatMap(x => [x, x + 1]).reduce(0, (a, v) => [a].flatMap(q => [q + v]).sum()))
+  return null
+var i = 0
+while(() =>
+  run([1, 2, 3, 4], [{ "n": 1 }, { "n": 2 }, { "n": 3 }], ["a", "bb", "ccc"], [1.5, 3.0])
+  i = i + 1
+  return i < 3
+)
+"#;
+
+const FLATMAPS_ROUND: &str = r#"60
+576576
+12
+0
+0
+2
+7
+2
+607
+24
+8
+264
+3
+120
+20
+1628
+145
+11888
+246
+true
+true
+11
+4
+null
+{"n": 2}
+5
+6
+bb!
+bbccc
+true
+1.5
+16.0
+[1, 11, 2, 12, 3, 13, 4, 14]
+[11, 12, 3, 13, 4, 14]
+[6, 8]
+60
+[1, 11, 2, 12, 3, 13, 4, 14]
+860
+[1, 11, 2, 12, 3, 13, 4, 14, 101, 111, 102, 112, 103, 113, 104, 114]
+true
+[1, 11, 2, 12, 3, 13, 4, 14]
+[1, 2, 3, 4, 1003, 1004]
+24
+"#;
+
+#[test]
+fn endings_after_flat_map_give_the_same_values_in_step_order() {
+    let want: Vec<String> = FLATMAPS_ROUND.repeat(3).lines().map(String::from).collect();
+    assert_eq!(run(FLATMAPS), want, "plain build");
+    if let Some(instrumented) = run_asan_case(FLATMAPS, true, true) {
+        assert_eq!(instrumented, want, "ASan + leak detector");
+    }
+}
+
+#[test]
+fn a_written_out_inner_list_is_never_built() {
+    for (ty, ending) in [
+        ("Int32", ".sum()"),
+        ("Int32", ".product()"),
+        ("Int32", ".length()"),
+        ("Int32", ".min()"),
+        ("Int32", ".max()"),
+        ("Boolean", ".some(x => x == 4)"),
+        ("Int32 | Null", ".find(x => x == 4)"),
+        ("Int32", ".reduce(0, (a, x) => a + x)"),
+    ] {
+        for inner in ["x => [x, x + 1]", "x => if x > 1 then [x] else []"] {
+            let ending = format!(".flatMap({inner}){ending}");
+            let source = ending_program(ty, &ending);
+            let source = source.replace("while, range }", "while, range, flatMap }");
+            assert!(!builds_a_list(&source), "{ending}");
+        }
+    }
+}
+
 #[test]
 fn endings_after_stages_give_the_same_values() {
     let want: Vec<String> = ENDINGS_ROUND.repeat(3).lines().map(String::from).collect();

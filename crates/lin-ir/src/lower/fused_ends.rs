@@ -44,8 +44,9 @@ fn fold_by_reduce(
     if of_elements && elem_ty != result_type {
         return None;
     }
+    // A fused `flatMap` that builds its inner lists is slower than the plain one followed by the fold.
     let (_, stages) = extract_fuse_chain(list, &Effects::default(), builder, ctx);
-    if stages.is_empty() {
+    if stages.is_empty() || !splices_every_flatmap(&stages) {
         return None;
     }
     let span = list.span();
@@ -98,7 +99,7 @@ fn fold_extreme(
         return None;
     }
     let (base, stages) = extract_fuse_chain(list, &Effects::default(), builder, ctx);
-    if stages.is_empty() || chain_has_flatmap(&stages) {
+    if stages.is_empty() || !splices_every_flatmap(&stages) {
         return None;
     }
     let base_ty = base.ty();
@@ -116,7 +117,8 @@ fn fold_extreme(
     let seen = builder.alloc_temp(Type::TypeVar(u32::MAX));
     builder.emit(Instruction::MakeCell { dst: seen, init: unseen, ty: Type::Bool, stack: true });
 
-    emit_fused_loop(source, &base_ty, &read_elem_ty, &stages, false, builder, ctx, |val, val_ty, _, _, _, b, _| {
+    let counters = fm_alloc_counters(&stages, 1, builder);
+    emit_chain_loop(source, &base_ty, &read_elem_ty, &stages, &counters, builder, ctx, &mut |val, val_ty, _, b, _| {
         let val = coerce_arg_to_param_repr(val, &val_ty, result_type, b);
         let had = b.alloc_temp(Type::Bool);
         b.emit(Instruction::CellGet { dst: had, cell: seen, ty: Type::Bool });
@@ -137,6 +139,7 @@ fn fold_extreme(
         b.terminate(Terminator::Jump(done));
         b.switch_to(done);
     });
+    fm_free_counters(&counters, builder);
 
     let had = builder.alloc_temp(Type::Bool);
     builder.emit(Instruction::CellGet { dst: had, cell: seen, ty: Type::Bool });
@@ -184,13 +187,14 @@ pub(crate) fn lower_fused_search(
     let (params, body) = (params.to_vec(), body.clone());
     let terminal = terminal_effects(predicate, &[], builder, ctx);
     let (base, stages) = extract_fuse_chain(list, &terminal, builder, ctx);
-    let skippable = |stage: &FuseStage| match stage {
-        FuseStage::Map { params, body, .. } | FuseStage::Filter { params, body } => {
-            !stage_effects(params, body, false, ctx).has_side_effects() && !may_fail(body)
-        }
-        FuseStage::FlatMap { .. } => false,
+    let skippable = |stage: &FuseStage| {
+        let (params, body, is_flat_map) = match stage {
+            FuseStage::Map { params, body, .. } | FuseStage::Filter { params, body } => (params, body, false),
+            FuseStage::FlatMap { params, body, .. } => (params, body, true),
+        };
+        !stage_effects(params, body, is_flat_map, ctx).has_side_effects() && !may_fail(body)
     };
-    if stages.is_empty() || !stages.iter().all(skippable) {
+    if stages.is_empty() || !splices_every_flatmap(&stages) || !stages.iter().all(skippable) {
         return None;
     }
 
@@ -200,76 +204,59 @@ pub(crate) fn lower_fused_search(
     if let LoopSource::Values(values) = source {
         read_elem_ty = checked_elem_ty(values, &base_ty, read_elem_ty, builder);
     }
-    let len = source.len(&base_ty, builder);
-    let counters = linear_alloc_counters(&stages, takes_index(&params, 1, &body), builder);
-    let zero = builder.const_temp(Const::Int(0, Type::Int64));
-    let one = builder.const_temp(Const::Int(1, Type::Int64));
-
-    let preheader = builder.current_block;
-    let header = builder.alloc_block("search_header");
-    let body_block = builder.alloc_block("search_body");
-    let latch = builder.alloc_block("search_latch");
-    let miss = builder.alloc_block("search_miss");
-    let exit = builder.alloc_block("search_exit");
-    let i = builder.alloc_temp(Type::Int64);
-    let i_next = builder.alloc_temp(Type::Int64);
-    builder.terminate(Terminator::Jump(header));
-    builder.switch_to(header);
-    builder.emit(Instruction::Phi { dst: i, ty: Type::Int64, incomings: vec![(zero, preheader), (i_next, latch)] });
-    let more = builder.alloc_temp(Type::Bool);
-    builder.emit(Instruction::Binary { dst: more, op: BinOp::Lt, lhs: i, rhs: len, operand_ty: Type::Int64, ty: Type::Bool });
-    builder.terminate(Terminator::CondJump { cond: more, then_block: body_block, else_block: miss });
-
-    builder.switch_to(body_block);
-    let elem = source.elem(&base_ty, &read_elem_ty, i, builder);
-    let idx = narrow_loop_index(i, builder);
-    let survivor = apply_fuse_stages(&stages, elem, read_elem_ty.clone(), &base_ty, idx, &counters, latch, builder, ctx);
-    // The hit block follows the stages' blocks, which define the element it keeps.
-    let mut found = None;
-    let mut hit = latch;
-    if let Some((value, value_ty, idx)) = survivor {
-        let (raw, raw_ty) =
-            inline_lambda_body(&params, &body, &[(value, value_ty.clone()), (idx, Type::Int32)], builder, ctx);
+    let counters = fm_alloc_counters(&stages, if takes_index(&params, 1, &body) { 2 } else { 1 }, builder);
+    let carry = if search == Search::Find { find_carry_ty(result_type) } else { Type::Bool };
+    let mut incomings: Vec<(Temp, BlockId)> = Vec::new();
+    emit_chain_loop(source, &base_ty, &read_elem_ty, &stages, &counters, builder, ctx, &mut |value, value_ty, idx, b, c| {
+        let (raw, raw_ty) = inline_lambda_body(&params, &body, &[(value, value_ty.clone()), (idx, Type::Int32)], b, c);
         let holds = if matches!(raw_ty, Type::Bool) {
             raw
         } else {
-            let d = builder.alloc_temp(Type::Bool);
-            builder.emit(Instruction::Coerce { dst: d, src: raw, from_ty: raw_ty, to_ty: Type::Bool });
+            let d = b.alloc_temp(Type::Bool);
+            b.emit(Instruction::Coerce { dst: d, src: raw, from_ty: raw_ty, to_ty: Type::Bool });
             d
         };
-        hit = builder.alloc_block("search_hit");
+        let hit = b.alloc_block("search_hit");
+        let on = b.alloc_block("search_on");
         // `every` and `while` are decided by the first element the predicate rejects.
         let (then_block, else_block) =
-            if matches!(search, Search::Every | Search::While) { (latch, hit) } else { (hit, latch) };
-        builder.terminate(Terminator::CondJump { cond: holds, then_block, else_block });
-        found = Some((value, value_ty));
-    }
-
-    builder.switch_to(latch);
-    builder.emit(Instruction::Binary { dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
-    builder.terminate(Terminator::Jump(header));
-
-    let carry = if search == Search::Find { find_carry_ty(result_type) } else { Type::Bool };
-    builder.switch_to(hit);
-    let on_hit = match (search, found) {
-        (Search::Find, Some((value, value_ty))) => find_carry_elem(value, &value_ty, &carry, builder),
-        _ => builder.const_temp(Const::Bool(search == Search::Some)),
-    };
-    let hit_end = builder.current_block;
-    builder.terminate(Terminator::Jump(exit));
-    builder.switch_to(miss);
+            if matches!(search, Search::Every | Search::While) { (on, hit) } else { (hit, on) };
+        b.terminate(Terminator::CondJump { cond: holds, then_block, else_block });
+        b.switch_to(hit);
+        let result = if search == Search::Find {
+            find_carry_elem(value, &value_ty, &carry, b)
+        } else {
+            b.const_temp(Const::Bool(search == Search::Some))
+        };
+        // Left open until the exit block, which follows every block defining a result.
+        incomings.push((result, b.current_block));
+        b.switch_to(on);
+    });
     let on_miss = if search == Search::Find {
         let null = builder.const_temp(Const::Null);
         find_carry_null(null, &carry, builder)
     } else {
         builder.const_temp(Const::Bool(search == Search::Every))
     };
-    let miss_end = builder.current_block;
-    builder.terminate(Terminator::Jump(exit));
+    incomings.push((on_miss, builder.current_block));
 
+    let exit = builder.alloc_block("search_exit");
+    for &(_, end) in &incomings {
+        builder.switch_to(end);
+        builder.terminate(Terminator::Jump(exit));
+    }
     builder.switch_to(exit);
     let result = builder.alloc_temp(carry.clone());
-    builder.emit(Instruction::Phi { dst: result, ty: carry, incomings: vec![(on_hit, hit_end), (on_miss, miss_end)] });
+    builder.emit(Instruction::Phi { dst: result, ty: carry.clone(), incomings });
     fm_free_counters(&counters, builder);
-    Some(if search == Search::While { builder.const_temp(Const::Null) } else { result })
+    Some(match search {
+        Search::While => builder.const_temp(Const::Null),
+        // The caller owns the kept element as the declared type, not as the box that carried it.
+        Search::Find if carry != *result_type && !matches!(result_type, Type::TypeVar(_)) => {
+            let dst = builder.alloc_temp(result_type.clone());
+            builder.emit(Instruction::Coerce { dst, src: result, from_ty: carry, to_ty: result_type.clone() });
+            dst
+        }
+        _ => result,
+    })
 }
