@@ -9871,3 +9871,211 @@ else
         assert_eq!(few, many, "each read of a decoded list allocated");
     }
 }
+
+const IS_RECORD_LIST_PRELUDE: &str = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { map, for } from "std/iter"
+import { toJson } from "std/json"
+import { parseBody } from "std/http"
+import { async, await, frozen } from "std/async"
+type P = { "id": Int32 }
+type L = P[]
+type AL = AnyVal[]
+type Doc = { "rows": L }
+type ByName = { String: L }
+type Outer = { "id": Int32, "kids": L }
+type Outers = Outer[]
+type MaybeRows = { "rows": L | Null }
+val load = (s: String): AnyVal =>
+  val r = parseBody({ "body": s })
+  return match r
+    is Error => null
+    else => r
+val row = (): P => { "id": 9 }
+val pushIt = (l: L): Null => push(l, row())
+val setIt = (l: L): Null => l[0]["id"] = 8
+"##;
+
+// A list `is` accepted stays one list under every name, however deep it sits (issue #1089).
+#[test]
+fn test_writes_to_a_list_of_records_narrowed_by_is_are_shared() {
+    let body = r##"
+val top = (v: AnyVal, other: AnyVal): Null =>
+  match v
+    is L =>
+      pushIt(v)
+      setIt(v)
+      v[1]["id"] = 7
+      val add = () => push(v, row())
+      add()
+    else => print("not L")
+  print("top ${toJson(v)} ${toJson(other)}")
+val shared = load("[{\"id\":1},{\"id\":2}]")
+top(shared, shared)
+
+val nested = (s: String): Null =>
+  val d = load(s)
+  match d
+    is Doc =>
+      push(d["rows"], row())
+      pushIt(d["rows"])
+      d["rows"][0]["id"] = 5
+    else => print("not Doc")
+  print("doc ${toJson(d)}")
+nested("{\"rows\":[{\"id\":1}]}")
+
+val byName = (s: String): Null =>
+  val m = load(s)
+  match m
+    is ByName =>
+      val a = m["a"]
+      if a != null then pushIt(a)
+    else => print("not ByName")
+  print("map ${toJson(m)}")
+byName("{\"a\":[{\"id\":1}]}")
+
+val deep = (s: String): Null =>
+  val os = load(s)
+  match os
+    is Outers =>
+      push(os[0]["kids"], row())
+      os[0]["kids"][0]["id"] = 20
+      push(os, { "id": 3, "kids": [] })
+    else => print("not Outers")
+  print("deep ${toJson(os)}")
+deep("[{\"id\":1,\"kids\":[{\"id\":2}]}]")
+
+val maybe = (s: String): Null =>
+  val u = load(s)
+  match u
+    is MaybeRows =>
+      val r = u["rows"]
+      if r != null then pushIt(r)
+    else => print("not MaybeRows")
+  print("union ${toJson(u)}")
+maybe("{\"rows\":[{\"id\":1}]}")
+
+val held = (s: String): Null =>
+  val v = load(s)
+  val first = match v
+    is AL => v[0]
+    else => null
+  match v
+    is L => pushIt(v)
+    else => print("not L")
+  match first
+    is P => first["id"] = 50
+    else => print("not P")
+  print("held ${toJson(v)}")
+held("[{\"id\":1}]")
+
+val ifForm = (s: String): Null =>
+  val v = load(s)
+  if v is L then
+    push(v, row())
+    v[0]["id"] = 6
+  print("if ${toJson(v)}")
+ifForm("[{\"id\":1}]")
+"##;
+    let out = run(&format!("{IS_RECORD_LIST_PRELUDE}{body}"));
+    assert_eq!(
+        out.join("\n"),
+        r##"top [{"id":8},{"id":7},{"id":9},{"id":9}] [{"id":8},{"id":7},{"id":9},{"id":9}]
+doc {"rows":[{"id":5},{"id":9},{"id":9}]}
+map {"a":[{"id":1},{"id":9}]}
+deep [{"id":1,"kids":[{"id":20},{"id":9}]},{"id":3,"kids":[]}]
+union {"rows":[{"id":1},{"id":9}]}
+held [{"id":50},{"id":9}]
+if [{"id":6},{"id":9}]"##
+    );
+}
+
+// A list that cannot be converted keeps its storage, and a push to it faults rather than being lost.
+#[test]
+fn test_push_to_a_list_of_records_that_is_a_copy_faults() {
+    let body = r##"
+val attempt = (v: AnyVal): Null =>
+  match v
+    is L => pushIt(v)
+    else => print("not L")
+val extra = load("[{\"id\":1,\"x\":true}]")
+match extra
+  is L =>
+    extra[0]["id"] = extra[0]["id"] + 6
+    print("extra ${extra[0]["id"]}")
+  else => print("not L")
+val a = await(async(() =>
+  val v = load("[{\"id\":1,\"x\":true}]")
+  attempt(v)
+  return toJson(v)
+))
+print("${a}")
+val constant: AnyVal = frozen(load("[{\"id\":1}]"))
+val b = await(async(() =>
+  attempt(constant)
+  return 1
+))
+print("${b}")
+val empty: AnyVal = frozen(load("[]"))
+val c = await(async(() =>
+  attempt(empty)
+  return 1
+))
+print("${c}")
+val replace = (l: L): Null => l[0] = row()
+val d = await(async(() =>
+  val v = load("[{\"id\":1,\"x\":true}]")
+  match v
+    is L => replace(v)
+    else => null
+  return 1
+))
+print("${d}")
+val e = await(async(() =>
+  val v = load("[{\"id\":1,\"x\":true}]")
+  if v is L then pushIt(v)
+  return 1
+))
+print("${e}")
+print("after ${toJson(extra)} ${toJson(constant)}")
+"##;
+    let out = run(&format!("{IS_RECORD_LIST_PRELUDE}{body}"));
+    assert_eq!(out[0], "extra 7");
+    for line in &out[1..6] {
+        assert!(line.contains("cannot write to a copy of parsed data"), "{out:?}");
+    }
+    assert_eq!(out[6], r##"after [{"id":7,"x":true}] [{"id":1}]"##);
+}
+
+// Testing a converted list again, and reading it, copies nothing.
+#[test]
+fn test_reading_a_list_of_records_narrowed_by_is_does_not_copy_it() {
+    let program = |rows: usize| {
+        let body = vec![format!("{{\\\"id\\\":1}}"); rows].join(",");
+        format!(
+            r##"{IS_RECORD_LIST_PRELUDE}
+import {{ range }} from "std/iter"
+val read = (v: AnyVal): Null =>
+  var total = 0
+  range(0, 100).for(i =>
+    match v
+      is L => total = total + v[i % 2]["id"]
+      else => null
+  )
+  print(total)
+val body = load("[{body}]")
+read(body)
+read(body)
+"##
+        )
+    };
+    let few = leak_counts_with_leak_runtime_env(&program(2), "is_reads_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&program(200), "is_reads_b", &[]);
+    if std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_some() {
+        assert!(few.is_some() && many.is_some(), "LIN_REQUIRE_LEAKCOUNT_RUNTIME is set but the leak-count runtime is not built");
+    }
+    if let (Some(few), Some(many)) = (few, many) {
+        // Parsing allocates per row; a copy per read would add two hundred times as much.
+        assert!(many.1 < few.1 + 200 * 25, "reading a narrowed list copied it: {few:?} {many:?}");
+    }
+}

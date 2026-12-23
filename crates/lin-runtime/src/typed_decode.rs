@@ -13,51 +13,51 @@ use crate::map::LinMap;
 use crate::string::LinString;
 use crate::tagged::*;
 
-const RECORD: u32 = 1;
-const RECORD_LIST: u32 = 2;
-const NUMBER_LIST: u32 = 3;
-const LIST: u32 = 4;
-const TUPLE: u32 = 5;
-const OPEN_RECORD: u32 = 6;
-const MAP: u32 = 7;
-const UNION: u32 = 8;
-const SUM: u32 = 9;
+pub(crate) const RECORD: u32 = 1;
+pub(crate) const RECORD_LIST: u32 = 2;
+pub(crate) const NUMBER_LIST: u32 = 3;
+pub(crate) const LIST: u32 = 4;
+pub(crate) const TUPLE: u32 = 5;
+pub(crate) const OPEN_RECORD: u32 = 6;
+pub(crate) const MAP: u32 = 7;
+pub(crate) const UNION: u32 = 8;
+pub(crate) const SUM: u32 = 9;
 
 /// One node of the layout tree; `count` children follow the header.
 #[repr(C)]
 pub struct Layout {
-    kind: u32,
+    pub(crate) kind: u32,
     count: u32,
     /// Struct size (record) or element tag (number list).
-    extra: u64,
+    pub(crate) extra: u64,
     /// Named descriptor (record, record list) or projector (sum).
-    a: *const u8,
+    pub(crate) a: *const u8,
     /// Heap descriptor (record, record list).
-    b: *const u8,
+    pub(crate) b: *const u8,
     /// Element drop function (record list).
-    c: *const u8,
+    pub(crate) c: *const u8,
 }
 
 #[repr(C)]
-struct Child {
+pub(crate) struct Child {
     /// Field name, for records.
-    key: *const LinString,
+    pub(crate) key: *const LinString,
     /// Null when the value is shared.
-    layout: *const Layout,
+    pub(crate) layout: *const Layout,
     /// The `fromJson` descriptor of a union member.
-    desc: *const u8,
+    pub(crate) desc: *const u8,
 }
 
-unsafe fn layout_children<'a>(layout: *const Layout) -> &'a [Child] {
+pub(crate) unsafe fn layout_children<'a>(layout: *const Layout) -> &'a [Child] {
     std::slice::from_raw_parts(layout.add(1) as *const Child, (*layout).count as usize)
 }
 
-unsafe fn key_bytes<'a>(key: *const LinString) -> &'a [u8] {
+pub(crate) unsafe fn key_bytes<'a>(key: *const LinString) -> &'a [u8] {
     std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize)
 }
 
 /// An owned box holding `value` in the storage `layout` describes. `value` is borrowed.
-unsafe fn typed_value(value: *const TaggedVal, layout: *const Layout) -> *mut u8 {
+pub(crate) unsafe fn typed_value(value: *const TaggedVal, layout: *const Layout) -> *mut u8 {
     if value.is_null() || layout.is_null() {
         return lin_tagged_clone(value as *const u8);
     }
@@ -124,7 +124,7 @@ unsafe fn typed_value(value: *const TaggedVal, layout: *const Layout) -> *mut u8
     }
 }
 
-unsafe fn member_accepts(value: *const TaggedVal, desc: *const u8) -> bool {
+pub(crate) unsafe fn member_accepts(value: *const TaggedVal, desc: *const u8) -> bool {
     match decode(value as *const u8, &Desc { base: desc }, 0, &mut String::new(), false) {
         Ok(converted) => {
             if let Some(b) = converted {

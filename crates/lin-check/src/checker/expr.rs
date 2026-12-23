@@ -323,7 +323,10 @@ impl Checker {
         let info = self.env.lookup(name)?;
         if info.proven.is_empty()
             || !info.ty.is_any_val()
-            || (self.types_compatible(&info.ty, target) && !crate::compat::holds_unconverted_list(target, Some(&self.env)))
+            || (self.types_compatible(&info.ty, target)
+                && !crate::compat::holds_unconverted_list(target, Some(&self.env))
+                // A list of records passed untested is a copy; a proven one is the list the test saw.
+                && !matches!(target, Type::Array(e) if matches!(**e, Type::Object { .. } | Type::Named(_))))
         {
             return None;
         }
@@ -4999,6 +5002,10 @@ pub(crate) fn type_is_streamish(ty: &Type) -> bool {
     }
 }
 
+fn mentions_rigid_type_param(ty: &Type) -> bool {
+    matches!(ty, Type::TypeVar(id) if crate::compat::is_rigid_type_param(*id))
+}
+
 /// True if an expected field type warrants the directed object-checking path (so an object
 /// literal in that field position is checked AGAINST the type rather than freely inferred).
 /// This is the gate for `check_object_against`'s `Type::Object` arm. It fires when the type is
@@ -5019,6 +5026,8 @@ pub(crate) fn type_is_streamish(ty: &Type) -> bool {
 pub(crate) fn expected_field_needs_directing(ty: &Type) -> bool {
     match ty {
         Type::StrLit(_) | Type::Map { .. } => true,
+        // A tuple of an enclosing generic's type parameter: bottom-up `[a, b]` is a `T[]`.
+        Type::FixedArray(elems) if elems.iter().any(mentions_rigid_type_param) => true,
         // A non-default sized scalar field: direct the literal so a suffixless numeric literal
         // adopts the field width (`{ "k": -1 }` against `{ "k": Int8 }`).
         t if expected_pushes_scalar_width(t) => true,
@@ -5190,9 +5199,11 @@ pub(crate) fn erase_generic_type_vars(ty: &Type) -> Type {
 
 /// True when `ty` mentions a GENERIC (quantified, non-AnyVal-wildcard) `TypeVar`. The `AnyVal` wildcard
 /// `TypeVar(u32::MAX)` is excluded — it is a concrete dynamic type, not an unresolved type parameter.
+/// So is a type parameter of an enclosing generic function: inside its body it is one fixed type, not
+/// something a call still has to solve.
 pub(crate) fn type_mentions_generic_tv(ty: &Type) -> bool {
     match ty {
-        Type::TypeVar(id) => *id != u32::MAX,
+        Type::TypeVar(id) => *id != u32::MAX && !crate::compat::is_rigid_type_param(*id),
         Type::Array(inner) | Type::Iterator(inner) | Type::Shared(inner) | Type::Stream(inner) | Type::Promise(inner) => type_mentions_generic_tv(inner),
         Type::Map { key, value, .. } => type_mentions_generic_tv(key) || type_mentions_generic_tv(value),
         Type::FixedArray(elems) | Type::Opaque(_, elems) => elems.iter().any(type_mentions_generic_tv),
@@ -5202,17 +5213,6 @@ pub(crate) fn type_mentions_generic_tv(ty: &Type) -> bool {
             params.iter().any(type_mentions_generic_tv) || type_mentions_generic_tv(ret)
         }
         _ => false,
-    }
-}
-
-/// As `type_mentions_generic_tv`, but a type parameter of an enclosing generic function counts as
-/// known: inside its body it is one fixed type, not something a call still has to solve.
-pub(crate) fn type_mentions_unsolved_tv(ty: &Type) -> bool {
-    match ty {
-        Type::TypeVar(id) => *id != u32::MAX && !crate::compat::is_rigid_type_param(*id),
-        Type::Array(inner) => type_mentions_unsolved_tv(inner),
-        Type::FixedArray(elems) => elems.iter().any(type_mentions_unsolved_tv),
-        other => type_mentions_generic_tv(other),
     }
 }
 
