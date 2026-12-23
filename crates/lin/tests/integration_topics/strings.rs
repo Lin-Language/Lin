@@ -1260,6 +1260,37 @@ print("${length(f("", 0))}")
   else f(i + 1, "${s}l ${i}\n")
 print("${length(f(0, ""))}")
 "##),
+        ("nullable_var", r##"val f = (n: Int32): String | Null =>
+  var s: String | Null = null
+  range(0, n).for(i => s = "${s ?? ""}x")
+  return s
+print("${length(f(1000) ?? "")}")
+"##),
+        ("nullable_narrowed", r##"val f = (n: Int32): String | Null =>
+  var s: String | Null = null
+  range(0, n).for(i =>
+    if s == null then
+      s = "y"
+    else
+      s = "${s}x"
+  )
+  return s
+print("${length(f(1000) ?? "")}")
+"##),
+        ("nullable_top", r##"var s: String | Null = null
+range(0, 1000).for(i => s = "${s ?? ""}x")
+print("${length(s ?? "")}")
+"##),
+        ("map_entry", r##"val f = (m: { String: String }, k: String, n: Int32): Null =>
+  range(0, n).for(i => m[k] = "${m[k] ?? ""}x")
+val m: { String: String } = {}
+f(m, "a", 1000)
+print("${length(m["a"] ?? "")}")
+"##),
+        ("map_entry_top", r##"val m: { String: String } = {}
+range(0, 1000).for(i => m["a"] = "${m["a"] ?? ""}${i}")
+print("${length(m["a"] ?? "")}")
+"##),
         ("two_appends", r##"var s = ""
 var t = ""
 range(0, 1000).for(i =>
@@ -1337,6 +1368,56 @@ range(0, 4).for(i => maybe("m${i}", i))
         r##"1 m10123456789abcdef"##,
         r##"m2 m20123456789abcdef"##,
         r##"3 m30123456789abcdef"##,
+    ];
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+/// Entries of a map and nullable variables that alias, or hold a different string from the one read.
+#[test]
+fn test_appending_to_map_entries_and_nullable_strings_leaves_other_holders_alone() {
+    let src = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push } from "std/array"
+import { join } from "std/string"
+
+val run = (m: { String: String }, mixed: { String: String | Int32 }, n: Int32): Null =>
+  val held: String[] = []
+  val alias = m
+  var s: String | Null = null
+  var t: String | Null = "lit"
+  range(0, n).for(i =>
+    val old = m["a"]
+    m["a"] = "${m["a"] ?? ""}é"
+    m["b"] = "${m["a"] ?? ""}|"
+    push(held, old ?? "-")
+    push(held, m["b"] ?? "-")
+    alias["a"] = "${alias["a"] ?? ""}y"
+    s = "${s ?? ""}a"
+    t = s
+    s = "${s ?? ""}b"
+    push(held, t ?? "-")
+    val read = () => s
+    s = "${s ?? ""}${s ?? ""}"
+    push(held, read() ?? "-")
+    mixed["a"] = "${mixed["a"] ?? ""}m"
+    mixed["n"] = 1
+    mixed["n"] = "${mixed["n"] ?? ""}m"
+    val key = m["k"] ?? "k"
+    m[key] = "${key}z"
+  )
+  print(held.join(","))
+  print("${m["a"] ?? "-"} ${m["b"] ?? "-"} ${m["k"] ?? "-"} ${m["kz"] ?? "-"}")
+  print("${mixed["a"] ?? "-"} ${mixed["n"] ?? "-"} ${s ?? "-"} ${t ?? "-"}")
+
+run({}, {}, 3)
+"##;
+    let want = vec![
+        "-,é|,a,abab,éy,éyé|,ababa,ababaababa,éyéy,éyéyé|,ababaababaa,ababaababaaababaababaa",
+        "éyéyéy éyéyé| kz kzz",
+        "mmm 1mmm ababaababaaababaababaabababaababaaababaababaab ababaababaaababaababaaa",
     ];
     assert_eq!(run(src), want);
     if let Some(out) = run_asan_case(src, true, true) {

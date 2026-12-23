@@ -11480,6 +11480,10 @@ val step = (i: Int32) =>
   val folded = range(0, 3).reduce(s, (a, j) => "${{a}}${{j}}")
   g = "${{tail(folded, 0)}}${{r["s"]}}"
   g = "${{g}}${{i}}"
+  var u: String | Null = null
+  range(0, 3).for(j => u = "${{u ?? ""}}${{j}}")
+  val m: {{ String: String }} = {{}}
+  range(0, 3).for(j => m["k"] = "${{m["k"] ?? ""}}${{j}}")
 
 range(0, {n}).for(i => step(i))
 print("${{length(g)}}")

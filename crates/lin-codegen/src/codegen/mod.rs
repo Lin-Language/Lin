@@ -3309,6 +3309,21 @@ impl<'ctx> Codegen<'ctx> {
                                 let target = match &plan.slot {
                                     None => Some((null, i32_ty.const_int(plan.releases as u64, false))),
                                     Some(string_append::Slot::Cell(cell)) => pointer(cell).map(|p| (p, with_slot)),
+                                    Some(string_append::Slot::BoxCell(cell)) => pointer(cell).map(|p| {
+                                        let boxed = self.builder.load(ptr_ty, p, "append_box").into_pointer_value();
+                                        self.found_string_slot("lin_tagged_string_slot", &[boxed.into()], with_slot)
+                                    }),
+                                    Some(string_append::Slot::BoxGlobal(slot)) => {
+                                        let debug = self.debug;
+                                        let glob = *ir_global_vals.entry(*slot).or_insert_with(|| {
+                                            Self::add_module_global(&self.module, ptr_ty.into(), *slot, false, debug)
+                                        });
+                                        let boxed = self.builder.load(ptr_ty, glob.as_pointer_value(), "append_box").into_pointer_value();
+                                        Some(self.found_string_slot("lin_tagged_string_slot", &[boxed.into()], with_slot))
+                                    }
+                                    Some(string_append::Slot::MapEntry { map, key }) => pointer(map).zip(pointer(key)).map(|(map, key)| {
+                                        self.found_string_slot("lin_map_string_slot", &[map.into(), key.into()], with_slot)
+                                    }),
                                     Some(string_append::Slot::Global(slot)) => {
                                         let debug = self.debug;
                                         let glob = *ir_global_vals.entry(*slot).or_insert_with(|| {
