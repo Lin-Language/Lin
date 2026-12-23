@@ -2131,7 +2131,7 @@ impl Checker {
                         let param = crate::compat::with_record_bounds(&param);
                         if !param.contains_generic_var() {
                             let value = std::mem::replace(arg, TypedExpr::NullLit(span));
-                            *arg = if generic && !self.callee_compares_by_equality(func) {
+                            *arg = if generic && !self.callee_compares_by_equality(func) && !self.callee_reads_any_kind(func, i, &param) {
                                 self.convert_anyval_argument(value, &param)?
                             } else {
                                 self.settle_anyval(value, &param)?
@@ -2400,6 +2400,17 @@ impl Checker {
         Self::callee_name(func).and_then(|name| self.import_origins.get(name)).is_some_and(|(module, name)| {
             matches!((module.as_str(), name.as_str()), ("std/array", "indexOf") | ("std/test", "toBe"))
         })
+    }
+
+    /// Whether no other argument typed what the library reads argument `i` as, and it neither writes
+    /// nor keeps it, so a value of another kind is read as empty (`values` of a number).
+    fn callee_reads_any_kind(&self, func: &Expr, i: usize, param: &Type) -> bool {
+        let untyped = matches!(param, Type::Array(e) | Type::Map { value: e, .. } if e.is_any_val());
+        untyped
+            && Self::callee_name(func).and_then(|name| self.import_origins.get(name)).is_some_and(|(module, name)| {
+                lin_common::stdlib_effects::lookup(module, name)
+                    .is_some_and(|(writes, keeps)| !writes.contains(&i) && !keeps.contains(&i))
+            })
     }
 
     /// Choose a type parameter that an `AnyVal` argument is passed for. A comparison takes the
