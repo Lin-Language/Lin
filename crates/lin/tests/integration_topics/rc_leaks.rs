@@ -12271,3 +12271,35 @@ print(range(0, {n}).map(i => round(i)).reduce("", (a, s) => s))
         assert_eq!(out, vec!["R3;x3;p3;q3;p3;R3;new3;R10;added;added;"]);
     }
 }
+
+#[test]
+fn test_union_tuple_element_read_into_stack_storage() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, map, reduce }} from "std/iter"
+import {{ push, length }} from "std/array"
+
+type R = {{ "n": Int32, "name": String }}
+
+val size = (v: R | String): Int32 => if v is String then 1 else v["n"]
+
+val round = (i: Int32): String =>
+  val t: [Int32, R | String, R | String] = [i, {{ "n": i, "name": "r${{i}}" }}, "s${{i}}"]
+  val kept: (R | String)[] = []
+  val total = size(t[1]) + size(t[2])
+  kept.push(t[1])
+  kept.push(t[2])
+  return "${{total}} ${{kept}}"
+
+print(range(0, {n}).map(i => round(i)).reduce("", (a, s) => s))
+"#
+        )
+    };
+    assert_eq!(run(&prog(4)), vec![r#"4 [{"n": 3, "name": "r3"}, "s3"]"#]);
+    assert!(build_ir(&prog(4)).contains("@lin_array_get_value("), "the tuple read boxes its element again");
+    assert_no_per_call_leak(prog, "union_tuple_stack");
+    if let Some(out) = run_asan_case(&prog(4), true, true) {
+        assert_eq!(out, vec![r#"4 [{"n": 3, "name": "r3"}, "s3"]"#]);
+    }
+}
