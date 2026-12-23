@@ -2961,6 +2961,22 @@ val p = Person.fromJson({ "name": "Bob", "age": 30 })
 with exactly the declared record fields, so writing to the result never changes the input. Strings
 and the parts `T` types `AnyVal` are shared with the input.
 
+**Loading data.** Pass the result of `readJson` or `fetchJson` straight to `fromJson`, and match
+once. An `Error` given to `fromJson` comes back unchanged, so a failed load keeps its own message:
+
+```txt
+type Config = { "host": String, "port": Int32 }
+
+val config = Config.fromJson(readJson("config.json"))
+match config
+  is Error => print("cannot load the config: ${config["message"]}")
+  else => print("serving on ${config["host"]}:${config["port"]}")
+```
+
+This holds for every target, including a map, a list or a union. The one exception is a `T` with a
+record that declares a `type` field: JSON data can itself look like an `Error`, so such a value is
+decoded as data, and comes back unchanged only if it does not decode.
+
 **Detecting failure.** On the first structural mismatch `fromJson` returns a single `Error`
 object — it stops at the first error and does not collect all of them. The `Error` shape is:
 
@@ -3595,6 +3611,18 @@ val readJson: (path: String) -> AnyVal | Error
 
 Reads and parses the file at `path` as JSON.
 
+To load it as a type, decode the result with [`fromJson`](#fromJson), which also passes a read
+`Error` on unchanged:
+
+```txt
+type Config = { "host": String, "port": Int32 }
+
+val config = Config.fromJson(readJson("config.json"))
+match config
+  is Error => print("cannot load the config: ${config["message"]}")
+  else => print("serving on ${config["host"]}:${config["port"]}")
+```
+
 `is` does not convert numbers, and JSON writes `1.0` and `1` alike, so `data is Float64[]` depends on the data: decode with `T.fromJson(data)` when a float is expected (the compiler warns).
 
 ---
@@ -3932,11 +3960,16 @@ GET `url`, parse the body as JSON. Returns an `Error` if transport fails, the st
 
 `is` does not convert numbers, and JSON writes `1.0` and `1` alike, so `data is Float64[]` depends on the data: decode with `T.fromJson(data)` when a float is expected (the compiler warns).
 
+To load the body as a type, decode the result with [`fromJson`](#fromJson), which also passes a
+fetch `Error` on unchanged:
+
 ```txt
-val users = fetchJson("https://api.example.com/users")
+type User = { "name": String }
+
+val users = User[].fromJson(fetchJson("https://api.example.com/users"))
 match users
   is Error => print("failed: ${users["message"]}")
-  else     => users.map(u => u["name"]).for(name => print(name))
+  else => users.map(u => u["name"]).for(name => print(name))
 ```
 
 ---

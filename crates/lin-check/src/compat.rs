@@ -1,4 +1,5 @@
 use crate::env::TypeEnv;
+use crate::resolve::error_type;
 use crate::types::Type;
 
 /// Check if `value_type` is structurally compatible with `target_type`.
@@ -798,6 +799,85 @@ fn requires_structured_decode(target: &Type, env: Option<&TypeEnv>, depth: &mut 
     }
 }
 
+/// Whether `t` is the result of loading JSON: `AnyVal` with an `Error` beside it.
+fn is_any_val_or_error(t: &Type) -> bool {
+    let error = error_type();
+    matches!(t, Type::Union(members)
+        if members.iter().any(Type::is_any_val) && members.iter().all(|m| m.is_any_val() || *m == error))
+}
+
+/// How a type is written before `.fromJson`, or `None` if it takes a name to say it.
+fn spelled_type(t: &Type, env: Option<&TypeEnv>) -> Option<String> {
+    match t {
+        Type::Named(n) => Some(Type::decl_display_name(n).to_string()),
+        Type::Object { name: Some(n), .. } | Type::Map { name: Some(n), .. } => Some(Type::decl_display_name(n).to_string()),
+        Type::Array(elem) => {
+            match &**elem {
+                Type::Union(members) => {
+                    let parts: Vec<String> = members.iter().map(|m| spelled_type(m, env)).collect::<Option<_>>()?;
+                    Some(format!("({})[]", parts.join(" | ")))
+                }
+                elem => Some(format!("{}[]", spelled_type(elem, env)?)),
+            }
+        }
+        // `Error` is part of every `fromJson` result, so it is not written in the target. A union
+        // itself can only be written inside an array type.
+        Type::Union(members) => {
+            let error = error_type();
+            let mut others = members.iter().filter(|m| **m != error);
+            let only = others.next()?;
+            others.next().is_none().then(|| spelled_type(only, env))?
+        }
+        Type::Null | Type::Bool | Type::Str => Some(t.to_string()),
+        t if t.is_numeric() => Some(t.to_string()),
+        // A declared type reached through another's field no longer carries its name.
+        Type::Object { .. } | Type::Map { .. } => {
+            let names: std::collections::HashSet<&str> = env?
+                .type_decls
+                .iter()
+                .filter(|(_, d)| d.params.is_empty() && d.body == *t)
+                .map(|(name, _)| Type::decl_display_name(name))
+                .collect();
+            names.iter().next().filter(|_| names.len() == 1).map(|n| n.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// How to decode into `target` with `fromJson`, or `None` if data cannot be decoded into it.
+fn decode_call(target: &Type, env: Option<&TypeEnv>) -> Option<String> {
+    if !is_decodable(target, env, &mut std::collections::HashSet::new()) {
+        return None;
+    }
+    Some(match spelled_type(target, env) {
+        Some(n) => format!("decode it with `{n}.fromJson(v)`"),
+        None => "declare a named type for it (`type T = ...`) and decode with `T.fromJson(v)`".to_string(),
+    })
+}
+
+/// Whether JSON data can hold every part of `t`.
+fn is_decodable(t: &Type, env: Option<&TypeEnv>, seen: &mut std::collections::HashSet<String>) -> bool {
+    match t {
+        Type::Named(n) => !seen.insert(n.clone()) || match unfold_alias(t, env) {
+            Type::Named(_) => false,
+            body => is_decodable(&body, env, seen),
+        },
+        Type::Function { .. }
+        | Type::Iterator(_)
+        | Type::Shared(_)
+        | Type::Stream(_)
+        | Type::Promise(_)
+        | Type::Opaque(..)
+        | Type::Never => false,
+        Type::TypeVar(s) => *s == u32::MAX,
+        Type::Array(elem) => is_decodable(elem, env, seen),
+        Type::FixedArray(members) | Type::Union(members) => members.iter().all(|m| is_decodable(m, env, seen)),
+        Type::Object { fields, .. } => fields.values().all(|f| is_decodable(f, env, seen)),
+        Type::Map { value, .. } => is_decodable(value, env, seen),
+        _ => true,
+    }
+}
+
 /// True when an `AnyVal` value taken as `target` without a check could hold a list that is then misread.
 ///
 /// A list of numbers or of records is read as a packed buffer, while the same list behind `AnyVal` may
@@ -929,11 +1009,22 @@ fn explain_walk(
         // Named without env or with params: no useful sub-explanation.
         return;
     }
+    // `readJson` and friends give `AnyVal | Error`, which `fromJson` takes whole.
+    if !lenient_json && is_any_val_or_error(value) && !is_compatible_env(&error_type(), target, env, false, &mut 0) {
+        if let Some(decode) = decode_call(target, env) {
+            out.push(format!(
+                "an `AnyVal | Error` value is not converted to `{target}` implicitly; {decode} (an `Error` on a mismatch or a failed load)"
+            ));
+            return;
+        }
+    }
     if matches!(value, Type::TypeVar(s) if *s == u32::MAX) && !lenient_json && holds_unconverted_list(target, env) {
-        out.push(format!(
-            "an `AnyVal` value is not converted to `{target}` implicitly, as the lists in it are unchecked and would be misread; give the type a name (`type T = ...`), then either test the value first (`if v is T then ...`, `v` being a variable) or decode it with `T.fromJson(v)` (an `Error` on a mismatch)"
-        ));
-        return;
+        if let Some(decode) = decode_call(target, env) {
+            out.push(format!(
+                "an `AnyVal` value is not converted to `{target}` implicitly, as the lists in it are unchecked and would be misread; {decode} (an `Error` on a mismatch), or test it first with `is`"
+            ));
+            return;
+        }
     }
     // An `AnyVal` into a record that needs a structured decode (a required field, or an optional
     // field of a checked type, ADR-030/ADR-021): point at the two ways to get there.
@@ -941,14 +1032,18 @@ fn explain_walk(
         && !lenient_json
         && requires_structured_decode(target, env, &mut 0)
     {
-        // The display form (a named record's alias, without its module qualifier).
-        let name = matches!(target, Type::Named(_) | Type::Object { name: Some(_), .. }).then(|| target.to_string());
-        let hint = match name {
-            Some(n) => format!(
-                "an `AnyVal` value is not converted to `{n}` implicitly, as its fields are unchecked; decode it with `{n}.fromJson(v)` (an `Error` on a mismatch) or narrow it with `match v is {n} => ...`"
-            ),
+        let hint = match decode_call(target, env) {
+            Some(decode) => {
+                let narrow = match spelled_type(target, env) {
+                    Some(n) => format!("`match v is {n} => ...`"),
+                    None => "`match v is T => ...`".to_string(),
+                };
+                format!(
+                    "an `AnyVal` value is not converted to `{target}` implicitly, as its fields are unchecked; {decode} (an `Error` on a mismatch) or narrow it with {narrow}"
+                )
+            }
             None => format!(
-                "an `AnyVal` value is not converted to `{target}` implicitly, as its fields are unchecked; declare a named type for it and decode with `T.fromJson(v)` or narrow with `match v is T => ...`"
+                "an `AnyVal` value is not converted to `{target}` implicitly, as its fields are unchecked"
             ),
         };
         out.push(hint);
@@ -1075,7 +1170,8 @@ fn explain_walk(
                     out.push(format!("`{{ {k1}: {v1} }}` is not assignable to `{{ {k2}: {v2} }}` because maps are mutable (the receiver could write a `{v2}` value the `{v1}` map cannot hold); copy with `.map(...)`/`fromEntries` or change the declared type"));
                 }
                 if anyval_into_concrete(v1, v2, env) {
-                    out.push(format!("a map of `AnyVal` values is not converted to `{v2}` values; decode it with `fromJson` or narrow each value (no implicit AnyVal -> concrete container coercion)"));
+                    let decode = decode_call(target, env).map(|d| format!("{d} or ")).unwrap_or_default();
+                    out.push(format!("a map of `AnyVal` values is not converted to `{v2}` values; {decode}narrow each value (no implicit AnyVal -> concrete container coercion)"));
                 }
                 if is_compatible_env(v1, v2, env, lenient_json, &mut 0) && !view_is_exact(v1, v2, env, lenient_json, &mut 0) {
                     out.push(shared_view_note(&format!("{{ {k1}: {v1} }}"), &format!("{{ {k2}: {v2} }}"), &v2.to_string()));
@@ -1092,7 +1188,8 @@ fn explain_walk(
                 out.push(format!("`{a}[]` is not assignable to `{b}[]` because arrays are mutable (the receiver could write a `{b}` value the `{a}` array cannot hold); copy with `.map(...)` or change the declared type"));
             }
             if anyval_into_concrete(a, b, env) {
-                out.push(format!("an `AnyVal` array is not converted to `{b}` elements; decode it with `fromJson` or narrow each element (no implicit AnyVal -> concrete container coercion)"));
+                let decode = decode_call(target, env).map(|d| format!("{d} or ")).unwrap_or_default();
+                out.push(format!("an `AnyVal` array is not converted to `{b}` elements; {decode}narrow each element (no implicit AnyVal -> concrete container coercion)"));
             }
             if is_compatible_env(a, b, env, lenient_json, &mut 0) && !view_is_exact(a, b, env, lenient_json, &mut 0) {
                 out.push(shared_view_note(&Type::Array(a.clone()).to_string(), &Type::Array(b.clone()).to_string(), &b.to_string()));
