@@ -1881,43 +1881,9 @@ impl<'ctx> Codegen<'ctx> {
                     } else {
                         self.build_tagged_val_alloca(&fill_val, &fill_ty)
                     };
-                    // Does the fill carry a heap (refcounted) payload? A boxed union/AnyVal arrives as
-                    // a TaggedVal* that may wrap one; a CONCRETE heap type (String/Array/Object/
-                    // Function — `ty_is_concrete_rc`) also does. Either way the SAME heap value is
-                    // stored into all n slots, and `lin_array_release` will release each slot's
-                    // payload, so each slot needs its OWN reference. A flat scalar / Bool / Null fill
-                    // carries no heap payload and needs no retain. (Before generics, `arrayAllocateFilled`
-                    // was `(n, fill: AnyVal)`, so this was ALWAYS the boxed-union case; a monomorphized
-                    // concrete heap fill like `arrayAllocateFilled(3, [1,2])` now hits the concrete-rc
-                    // branch — without this retain, releasing the result double-freed the shared array.)
-                    let fill_has_heap_payload = is_boxed_union || Self::ty_is_concrete_rc(&fill_ty);
-                    let set_fn = self.get_or_declare_fn("lin_array_set",
-                        self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
-                    // `lin_array_set` raw-copies the 16-byte TaggedVal into the slot WITHOUT
-                    // retaining the inner payload (it CONSUMES one owning reference). The caller's
-                    // original borrowed reference is left intact for its own scope.
-                    let retain_fn = self.get_or_declare_fn("lin_tagged_retain",
-                        self.context.void_type().fn_type(&[ptr_ty.into()], false));
-                    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                    let i_alloc = self.entry_block_alloca(i64_ty, "ir_fi");
-                    self.builder.store(i_alloc, i64_ty.const_zero());
-                    let check = self.context.append_basic_block(llvm_fn, "ir_fill_check");
-                    let body = self.context.append_basic_block(llvm_fn, "ir_fill_body");
-                    let exit = self.context.append_basic_block(llvm_fn, "ir_fill_exit");
-                    self.builder.unconditional_branch(check);
-                    self.builder.position_at_end(check);
-                    let cur = self.builder.load(i64_ty, i_alloc, "ir_fi_v").into_int_value();
-                    let cond = self.builder.int_compare(inkwell::IntPredicate::SLT, cur, n_i64, "ir_fill_cond");
-                    self.builder.conditional_branch(cond, body, exit);
-                    self.builder.position_at_end(body);
-                    if fill_has_heap_payload {
-                        self.builder.call(retain_fn, &[tagged.into()], "");
-                    }
-                    self.builder.call(set_fn, &[arr.into(), cur.into(), tagged.into()], "");
-                    let next = self.builder.int_add(cur, i64_ty.const_int(1, false), "ir_fi_n");
-                    self.builder.store(i_alloc, next);
-                    self.builder.unconditional_branch(check);
-                    self.builder.position_at_end(exit);
+                    let fill_fn = self.get_or_declare_fn("lin_array_fill",
+                        self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                    self.builder.call(fill_fn, &[arr.into(), tagged.into()], "");
                     if boxed_packed_fill.is_some() {
                         self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
                     } else if sumnode_shell.is_some() {
