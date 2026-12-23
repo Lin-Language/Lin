@@ -10461,6 +10461,15 @@ val inline = (h: { "q": Int32 }, n: Int32): Int32 =>
   if n == 0 then
     return h["q"]
   return inline({ "p": h, "q": 0 }, n - 1)
+val even = <T>(h: { "p": T, "q": Int32 }, n: Int32): Int32 =>
+  h["q"] = h["q"] + 1
+  if n == 0 then
+    return h["q"]
+  return odd({ "p": h, "q": 0 }, n - 1)
+val odd = <U>(h: { "p": U, "q": Int32 }, n: Int32): Int32 =>
+  if n == 0 then
+    return h["q"]
+  return even({ "p": h, "q": 0 }, n - 1)
 val wrap = <T>(x: T, n: Int32): Int32 => if n == 0 then 7 else wrap({ "p": x }, n - 1)
 val a = { "p": 1, "q": 0 }
 print(generic(a, 2000))
@@ -10469,8 +10478,11 @@ val b = { "p": 1, "q": 0 }
 print(inline(b, 2000))
 print(b["q"])
 print(wrap(1, 2000))
+val c = { "p": 1, "q": 0 }
+print(even(c, 2000))
+print(c["q"])
 "##,
-        &["1", "1", "1", "1", "7"],
+        &["1", "1", "1", "1", "7", "1", "1"],
     );
 }
 
