@@ -3095,6 +3095,11 @@ impl<'ctx> Codegen<'ctx> {
                                             // TaggedVal* wrapping the closure pointer — unbox it to
                                             // the closure struct first.
                                             let callee_ty = func.temp_types.get(fn_temp).cloned().unwrap_or(Type::Null);
+                                            // A value read from a `T` need not be a function, and a record
+                                            // without the field reads as `Null`.
+                                            if matches!(func.temp_types.get(fn_temp), Some(Type::TypeVar(_) | Type::Null)) {
+                                                self.emit_anyval_expect(cls_ptr, &Type::opaque_function());
+                                            }
                                             let cls_ptr = if Self::is_union_type(&callee_ty) {
                                                 self.builder.call(self.rt.unbox_ptr, &[cls_ptr.into()], "ir_fn_unbox").try_as_basic_value().unwrap_basic()
                                             } else { cls_ptr };

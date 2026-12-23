@@ -6251,3 +6251,42 @@ print(toString(b))
     let written = "{\"l\": [{\"k\": \"b\", \"s\": \"w\"}], \"n\": [[{\"k\": \"b\", \"s\": \"w\"}]], \"m\": {\"x\": {\"k\": \"b\", \"s\": \"w\"}}, \"t\": [{\"k\": \"b\", \"s\": \"w\"}, 5]}";
     assert_eq!(out, [written, written]);
 }
+
+/// An `AnyVal` cannot hold a function, so calling one is an error however it is reached.
+#[test]
+fn test_calling_an_anyval_is_an_error() {
+    for source in [
+        "val f = (x: AnyVal) => x(1)\n",
+        "val f = (x: AnyVal) => x()\n",
+        "val f = (x: AnyVal) => x(1,)\n",
+        "val f = (x: AnyVal) => x[\"f\"](1)\n",
+        "val f = (xs: AnyVal[]) => xs[0](1)\n",
+        "val f = (r: { \"f\": AnyVal }) => r[\"f\"](1)\n",
+        "val f = (n: Int32, g: AnyVal) => n.g(1)\n",
+        "val g: AnyVal = 1\nval x = g(1)\n",
+        "val f = (x: AnyVal | Null) => x(1)\n",
+        "val f = (m: { String: AnyVal }) => m[\"f\"](1)\n",
+    ] {
+        let (ok, errors) = check_source(source);
+        assert!(!ok, "{source}");
+        assert!(
+            errors.contains("Cannot call non-function type AnyVal") && errors.contains("an `AnyVal` cannot hold a function"),
+            "{source}\n{errors}"
+        );
+    }
+}
+
+/// A function read from a `T` is still called; anything else read from one is a run-time fault.
+#[test]
+fn test_calling_a_value_read_from_a_generic() {
+    let program = |argument: &str| {
+        format!(
+            "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nval call = <T>(x: T) => x[\"f\"](1)\nval bound = <T>(x: T) =>\n  val g = x[\"f\"]\n  return g(2)\nprint(toString(call({argument})))\nprint(toString(bound({argument})))\n"
+        )
+    };
+    assert_eq!(run(&program("{ \"f\": (n: Int32) => n + 1 }")), vec!["2", "3"]);
+    for argument in ["5", "{ \"g\": 1 }", "{ \"f\": 7 }", "{ \"f\": \"s\" }"] {
+        let stderr = run_expect_err(&program(argument));
+        assert!(stderr.contains("used as Function"), "{argument}: {stderr}");
+    }
+}

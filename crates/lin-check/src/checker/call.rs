@@ -2429,14 +2429,18 @@ impl Checker {
                         .with_help(format!("take a function parameter instead, e.g. `f: ({name}) => U`")));
                     }
                 }
-                if matches!(func_ty, Type::TypeVar(_)) {
+                // An `AnyVal` cannot hold a function. In a generic body it may be a read of a `T`,
+                // which can; a call of anything else it reads is a run-time fault.
+                let anyval = func_ty.is_any_val() && !crate::compat::in_generic_fn();
+                if matches!(func_ty, Type::TypeVar(_)) && !anyval {
                     let result_type = self.env.fresh_type_var();
                     (typed_args, result_type)
                 } else {
-                    return Err(Diagnostic::error(
-                        span,
-                        format!("Cannot call non-function type {}", func_ty),
-                    ));
+                    let mut error = Diagnostic::error(span, format!("Cannot call non-function type {}", func_ty));
+                    if anyval || matches!(&func_ty, Type::Union(members) if members.iter().any(Type::is_any_val)) {
+                        error.help = Some("an `AnyVal` cannot hold a function".to_string());
+                    }
+                    return Err(error);
                 }
             }
         };
