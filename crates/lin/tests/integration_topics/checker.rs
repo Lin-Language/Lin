@@ -4645,3 +4645,59 @@ fn test_anyval_refusal_of_a_record_holding_a_function_offers_no_decode() {
         assert!(!msg.contains("fromJson"), "{ty}: {msg}");
     }
 }
+
+#[test]
+fn test_an_anyval_beside_a_literal_is_checked_like_one_on_its_own() {
+    let prelude = "val yes = (b: Boolean): Boolean => b\nval e: R[] = []\nval none: R[] | Null = null\ntype H = { \"f\": R[] }";
+    let bodies = [
+        "val r: R[] = if yes(true) then y else []",
+        "val r: R[] = if yes(false) then [] else y",
+        "val r: R[] = if yes(true) then y else [{ \"n\": 1 }]",
+        "val r: R[] = if yes(true) then (if yes(true) then y else e) else []",
+        "val r: R[] = match 1\n  is 1 => y\n  else => []",
+        "val r: R[] = y ?? []",
+        "val r: R[] = none ?? y",
+        "val f = (): R[] => if yes(true) then y else []\nf()",
+        "val f = (): R[] =>\n  val q = 1\n  return if yes(true) then y else []\nf()",
+        "val f = (x: R[]) => print(toString(x))\nf(if yes(true) then y else [])",
+        "val f = (x: R[] = if yes(true) then y else []) => print(toString(x))\nf()",
+        "var v: R[] = e\nv = if yes(true) then y else []",
+        "val h: H = { \"f\": if yes(true) then y else [] }",
+        "val h: H | Null = if yes(true) then { \"f\": y } else null",
+        "val l: R[][] = [if yes(true) then y else []]",
+        "val m: { String: R[] } = { \"k\": if yes(true) then y else [] }",
+    ];
+    for body in bodies {
+        let src = anyval_conversion("[{ \"n\": \"x\" }]", &format!("{prelude}\n{body}\nprint(\"converted\")"));
+        let err = run_expecting_fault(&src);
+        assert!(err.contains("expected an integer at $[0].n"), "{body}: {err}");
+    }
+    let good = anyval_conversion(
+        "[{ \"n\": 7 }]",
+        &format!("{prelude}\nval a: R[] = if yes(true) then y else []\nval b: R[] = if yes(false) then y else []\nval t: [Int32, Int32] | Null = if yes(true) then [1, 2] else null\nprint(toString([a, b]))"),
+    );
+    assert_eq!(run(&good), ["[[{\"n\": 7}], []]"]);
+}
+
+#[test]
+fn test_anyval_is_refused_for_a_record_on_a_branch_as_on_its_own() {
+    let prelude = "val yes = (b: Boolean): Boolean => b\nval e: R = { \"n\": 1 }\nval none: R | Null = null\ntype H = { \"f\": R }";
+    for (ty, body) in [
+        ("R", "val r: R = if yes(true) then y else e"),
+        ("R", "val r: R = if yes(false) then e else y"),
+        ("R", "val r: R = if yes(true) then y else { \"n\": 1 }"),
+        ("R", "val r: R = match 1\n  is 1 => y\n  else => e"),
+        ("R", "val r: R = if yes(true) then\n  val q = 1\n  y\nelse e"),
+        ("R", "val r: R = none ?? y"),
+        ("R", "val f = (): R => if yes(true) then y else e"),
+        ("R", "val f = (x: R) => print(toString(x))\nf(if yes(true) then y else e)"),
+        ("R", "var v: R = e\nv = if yes(true) then y else e"),
+        ("R", "val h: H | Null = if yes(true) then { \"f\": y } else null"),
+        ("R", "val l: R[] = [if yes(true) then y else e]"),
+        ("R | Null", "val r: R | Null = if yes(true) then y else null"),
+        ("R | Error", "val r: R | Error = if yes(true) then y else e"),
+    ] {
+        let msg = run_expect_err(&anyval_conversion("{ \"n\": \"x\" }", &format!("{prelude}\n{body}")));
+        assert!(msg.contains("got AnyVal") && msg.contains("Expected type"), "{ty}: {body}: {msg}");
+    }
+}

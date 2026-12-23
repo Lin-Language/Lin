@@ -988,7 +988,7 @@ impl Checker {
             _ => typed_body,
         };
         if let Some(declared) = &declared_ret {
-            typed_body = self.check_result_shape(typed_body, declared)?;
+            typed_body = self.settle_anyval(typed_body, declared)?;
         }
         let early_returns = ret_frame.as_ref().is_some_and(|f| !f.returned.is_empty());
         let body_ty = match &ret_frame {
@@ -1576,7 +1576,7 @@ impl Checker {
             typed_body = TypedExpr::Coerce { span, from, to: expected_ret.clone(), expr: Box::new(typed_body) };
         }
         if let Some(declared) = &declared_ret {
-            typed_body = self.check_result_shape(typed_body, declared)?;
+            typed_body = self.settle_anyval(typed_body, declared)?;
         }
         let early_returns = ret_frame.as_ref().is_some_and(|f| !f.returned.is_empty());
         let body_ty = match &ret_frame {

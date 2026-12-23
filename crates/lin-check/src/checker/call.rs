@@ -2122,9 +2122,9 @@ impl Checker {
                     for (arg, param) in typed_args.iter_mut().zip(params) {
                         let param = crate::zonk::zonk_type(&apply_type_subs(param, &subs), &self.solved_type_vars);
                         let param = crate::compat::with_record_bounds(&param);
-                        if self.is_dynamic(&arg.ty()) && !param.contains_generic_var() && self.needs_shape_check(&param, 0) {
+                        if !param.contains_generic_var() {
                             let value = std::mem::replace(arg, TypedExpr::NullLit(span));
-                            *arg = self.shape_checked(value, &param)?;
+                            *arg = self.settle_anyval(value, &param)?;
                         }
                     }
                 }
