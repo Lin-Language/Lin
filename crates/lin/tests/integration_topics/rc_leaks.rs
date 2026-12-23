@@ -11899,3 +11899,101 @@ g(r)
         assert_eq!(out, want);
     }
 }
+
+const STREAM_FOLD_ACCUMULATORS: &str = r##"import { print } from "std/io"
+import { range, count, take, map, reduce, for } from "std/iter"
+type R = { "a": Int32 }
+type T = { "k": "leaf", "v": Int32 } | { "k": "node", "l": T, "r": T }
+val leaf: T = { "k": "leaf", "v": 7 }
+val anySeed: AnyVal = [1, "x"]
+val unionSeed: Int32 | String = "s${1}"
+val rec: R | Null = { "a": 5 }
+val none: R | Null = null
+val xs: Int32[] = [9]
+
+val run = (leafP: T, a: AnyVal, u: Int32 | String, r: R | Null, l: Int32[]) =>
+  print(count(0).take(2).reduce(leafP, (acc: T, x: AnyVal): T => { "k": "node", "l": acc, "r": leafP }))
+  print(count(0).take(0).reduce(leafP, (acc: T, x: AnyVal): T => acc))
+  print(count(0).take(2).reduce(a, (acc: AnyVal, x: AnyVal): AnyVal => [acc, x]))
+  print(count(0).take(0).reduce(a, (acc: AnyVal, x: AnyVal): AnyVal => acc))
+  print(count(0).take(2).reduce(u, (acc: Int32 | String, x: AnyVal): Int32 | String => "${acc}+"))
+  print(count(0).take(0).reduce(u, (acc: Int32 | String, x: AnyVal): Int32 | String => acc))
+  print(count(0).take(2).reduce(r, (acc: R | Null, x: AnyVal): R | Null => acc))
+  print(count(0).take(2).reduce(r, (acc: R | Null, x: AnyVal): R | Null => { "a": 1 }))
+  print(count(0).take(2).reduce(l, (acc: Int32[], x: AnyVal): Int32[] => [...acc, 1]))
+  print("${leafP} ${a} ${u} ${r} ${l}")
+  return null
+
+range(0, 3).for(i => run(leaf, anySeed, unionSeed, rec, xs))
+run(leaf, anySeed, unionSeed, none, xs)
+print("${leaf} ${anySeed} ${unionSeed} ${rec} ${xs}")
+print(count(0).take(2).reduce(rec, (acc: R | Null, x: AnyVal): R | Null => acc))
+var keep: AnyVal = anySeed
+keep = count(0).take(2).reduce(keep, (acc: AnyVal, x: AnyVal): AnyVal => keep)
+print("${keep} ${anySeed}")
+
+val tnone: T | Null = null
+print(count(0).take(1).reduce(tnone, (acc: T | Null, x: AnyVal): T | Null => leaf))
+print(count(0).take(2).reduce(leaf, (acc: T, x: AnyVal): T => acc))
+print(count(0).take(2).reduce(unionSeed, (acc: Int32 | String, x: AnyVal): Int32 | String => 3))
+print([1].map(i => count(0).take(i).reduce(anySeed, (acc: AnyVal, x: AnyVal): AnyVal => x)))
+"##;
+
+/// A stream `reduce` takes its initial accumulator's box whole: an `AnyVal`, union, nullable or sum
+/// seed, borrowed from a parameter or a module binding, is still intact afterwards.
+#[test]
+fn stream_reduce_takes_a_union_accumulator() {
+    let out = run_rc_strict(STREAM_FOLD_ACCUMULATORS);
+    let want = [
+        r##"{"k": "node", "l": {"k": "node", "l": {"k": "leaf", "v": 7}, "r": {"k": "leaf", "v": 7}}, "r": {"k": "leaf", "v": 7}}"##,
+        r##"{"k": "leaf", "v": 7}"##,
+        r##"[[[1, "x"], 0], 1]"##,
+        r##"[1, "x"]"##,
+        r##"s1++"##,
+        r##"s1"##,
+        r##"{"a": 5}"##,
+        r##"{"a": 1}"##,
+        r##"[9, 1, 1]"##,
+        r##"{"k": "leaf", "v": 7} [1, "x"] s1 {"a": 5} [9]"##,
+        r##"{"k": "node", "l": {"k": "node", "l": {"k": "leaf", "v": 7}, "r": {"k": "leaf", "v": 7}}, "r": {"k": "leaf", "v": 7}}"##,
+        r##"{"k": "leaf", "v": 7}"##,
+        r##"[[[1, "x"], 0], 1]"##,
+        r##"[1, "x"]"##,
+        r##"s1++"##,
+        r##"s1"##,
+        r##"{"a": 5}"##,
+        r##"{"a": 1}"##,
+        r##"[9, 1, 1]"##,
+        r##"{"k": "leaf", "v": 7} [1, "x"] s1 {"a": 5} [9]"##,
+        r##"{"k": "node", "l": {"k": "node", "l": {"k": "leaf", "v": 7}, "r": {"k": "leaf", "v": 7}}, "r": {"k": "leaf", "v": 7}}"##,
+        r##"{"k": "leaf", "v": 7}"##,
+        r##"[[[1, "x"], 0], 1]"##,
+        r##"[1, "x"]"##,
+        r##"s1++"##,
+        r##"s1"##,
+        r##"{"a": 5}"##,
+        r##"{"a": 1}"##,
+        r##"[9, 1, 1]"##,
+        r##"{"k": "leaf", "v": 7} [1, "x"] s1 {"a": 5} [9]"##,
+        r##"{"k": "node", "l": {"k": "node", "l": {"k": "leaf", "v": 7}, "r": {"k": "leaf", "v": 7}}, "r": {"k": "leaf", "v": 7}}"##,
+        r##"{"k": "leaf", "v": 7}"##,
+        r##"[[[1, "x"], 0], 1]"##,
+        r##"[1, "x"]"##,
+        r##"s1++"##,
+        r##"s1"##,
+        r##"null"##,
+        r##"{"a": 1}"##,
+        r##"[9, 1, 1]"##,
+        r##"{"k": "leaf", "v": 7} [1, "x"] s1 null [9]"##,
+        r##"{"k": "leaf", "v": 7} [1, "x"] s1 {"a": 5} [9]"##,
+        r##"{"a": 5}"##,
+        r##"[1, "x"] [1, "x"]"##,
+        r##"{"k": "leaf", "v": 7}"##,
+        r##"{"k": "leaf", "v": 7}"##,
+        r##"3"##,
+        r##"[0]"##,
+    ];
+    assert_eq!(out, want);
+    let Some((live, _)) = leak_counts_with_leak_runtime_env(STREAM_FOLD_ACCUMULATORS, "stream_fold", &[]) else { return };
+    assert!(live < 64, "stream reduce leaks: live_allocs={live}");
+}
