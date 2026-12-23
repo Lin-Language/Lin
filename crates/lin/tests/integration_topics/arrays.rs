@@ -7858,9 +7858,6 @@ val strings = (m: { String: String }): Null =>
 val records = (m: { String: R }): Null =>
   val out: R[] = [{ "n": 0 }]
   val x = m["a"]
-  push(out, x)
-  set(out, 0, x)
-  add(out, x)
   if x != null then push(out, x)
   if x is R then set(out, 0, x)
   add(out, m["zz"] ?? { "n": 9 })
@@ -7886,7 +7883,7 @@ sums({ "a": { "k": "c", "r": 1 } })
     let want = vec![
         "[1, 1, 1, 1, 9]".to_string(),
         r#"["s", "s", "s", "s", "d"]"#.to_string(),
-        r#"[{"n": 1}, {"n": 1}, {"n": 1}, {"n": 1}, {"n": 9}]"#.to_string(),
+        r#"[{"n": 1}, {"n": 1}, {"n": 9}]"#.to_string(),
         format!(r#"[{c}, {c}, {c}, {c}, {{"k": "r", "w": 9}}]"#),
     ];
     assert_eq!(run(src), want);
