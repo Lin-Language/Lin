@@ -46,6 +46,10 @@ pub struct ModuleSignature {
     /// hash: a changed declared field changes how dependents check their calls.
     #[serde(default)]
     pub record_bounds: Vec<(u32, indexmap::IndexMap<String, Type>)>,
+    /// Type parameters in the exported function types that no function may be passed for. Part of the
+    /// content hash for the same reason.
+    #[serde(default)]
+    pub any_widened: Vec<u32>,
 }
 
 impl ModuleSignature {
@@ -99,7 +103,7 @@ impl ModuleSignature {
         for (name, members) in &overloads {
             exports.insert(name.clone(), members[0].ty.clone());
         }
-        Self { exports, type_exports: module.exported_types.clone(), overloads, module_tag: module.module_tag.clone(), value_exports, shared_state_exports: module.shared_state_exports.clone(), record_bounds: module.record_bounds.clone() }
+        Self { exports, type_exports: module.exported_types.clone(), overloads, module_tag: module.module_tag.clone(), value_exports, shared_state_exports: module.shared_state_exports.clone(), record_bounds: module.record_bounds.clone(), any_widened: module.any_widened.clone() }
     }
 
     /// Serialize to bytes (for caching).

@@ -11057,6 +11057,38 @@ print(named(same))
 }
 
 #[test]
+fn test_object_rest_holds_every_other_field_of_the_value() {
+    let src = r##"import { print } from "std/io"
+import { for } from "std/iter"
+type Two = { "a": Int32, "b": Int32 }
+val full = { "a": 1, "b": 2, "secret": "s" }
+val inline = ({ a, ...others }: { "a": Int32, "b": Int32 }) => others
+val named = ({ a, ...others }: Two) => others
+val viaVal = () =>
+  val { a, ...others } = full
+  return others
+val viaNamedVal = () =>
+  val narrow: Two = full
+  val { a, ...others } = narrow
+  return others
+val viaMatch = (v: AnyVal) =>
+  match v
+    is { a, ...others } => return others
+    else => return null
+[inline(full), viaVal(), viaMatch(full), named(full), viaNamedVal()].for(others =>
+  print(others["secret"])
+  print(others["b"])
+  print(others["a"])
+  print(others["nope"])
+)
+"##;
+    let mut want: Vec<&str> = std::iter::repeat_n(["s", "2", "null", "null"], 3).flatten().collect();
+    want.extend(std::iter::repeat_n(["null", "2", "null", "null"], 2).flatten());
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+}
+
+#[test]
 fn test_an_anyval_arm_against_a_declared_record_is_refused() {
     let prelude = "type R = { \"status\": Int32 }\nval other = (): AnyVal => { \"status\": 200 }\nval no: R = { \"status\": 404 }\n";
     for body in [

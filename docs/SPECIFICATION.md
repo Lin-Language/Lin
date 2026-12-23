@@ -447,7 +447,7 @@ type AnyVal =
 
 The last form above is informal shorthand: an `AnyVal`-valued object is any object whose fields are themselves `AnyVal`. A *typed* index signature with a concrete value type does exist as real syntax — `{ String: T }` (§5.1.1).
 
-`AnyVal` is **JSON-shaped and cannot smuggle an opaque handle**: `Stream<T>`, `Promise<T>`, `Shared<T>`, and `TarEntry` are rejected from widening into it (a live handle has RC/identity/serialization semantics a dynamic value type cannot honour). Code that must hold or forward an opaque or shape-agnostic value uses a **generic `<T>`** (a real type parameter *does* carry handles) or a **union** for a closed set — not `AnyVal`. There is intentionally no universal `Any` top type. A function value does not widen into `AnyVal` either; `Iterator` currently still does.
+`AnyVal` is **JSON-shaped and cannot smuggle an opaque handle**: `Stream<T>`, `Promise<T>`, `Shared<T>`, and `TarEntry` are rejected from widening into it (a live handle has RC/identity/serialization semantics a dynamic value type cannot honour). Code that must hold or forward an opaque or shape-agnostic value uses a **generic `<T>`** (a real type parameter *does* carry handles) or a **union** for a closed set — not `AnyVal`. There is intentionally no universal `Any` top type. A function value does not widen into `AnyVal` either, by any route: not by a store or `push` through an `AnyVal`, not as the result of a function literal whose context expects `AnyVal`, and not through a type parameter: a generic function that converts a `T` to `AnyVal` accepts data and is a compile-time error where `T` is, or holds, a function. `Iterator` currently still does.
 
 `Error` is a built-in structural alias for the conventional error value `{ "type": "error", "message": String }` (§20). It composes in unions and is discriminated with `is Error`. As a structural alias it is **not** a sealed named record (§5.9.1): an `Error`-typed value may carry extra fields, and `is Error` permits them. Its `"type"` field is the literal `"error"`, the tag `is Error` tests at runtime, so a record with any other tag (`{ "type": "parse", "message": ... }`) is not an `Error` and is a compile error where one is expected. Annotate a record bound to a `val` (`val e: Error = { "type": "error", ... }`) so its tag keeps the literal type instead of widening to `String`.
 
@@ -1348,6 +1348,19 @@ Dot syntax is not used for JSON field access.
 | `Null`                    | `null[i]`                               | `Null`                          |
 
 **An integer index on an `AnyVal` dispatches on the value's runtime tag.** `j[1]` where `j : AnyVal` yields the element for an array (with the usual out-of-bounds error), the entry for an integer-keyed map, and — JS-like — the entry under the decimal string key `"1"` for a string-keyed map or object (`Null` if absent). A negative index on an array is out of bounds (positive-only, as below). `Null`, scalars, strings, and Float or Bool keys yield `Null`. It never reinterprets a non-array as an array.
+
+In an object pattern, `...others` holds every field of the value itself that the pattern does not name, including fields the parameter's declared type does not mention. An inline record parameter receives the caller's record, so the caller's extra fields are in `others`. A record bound or passed at a record type (a named-type parameter, an annotated `val`) is a copy holding only that type's fields (§5.9.1), so `others` holds only those. `others` is typed `AnyVal`: reading a key it does not hold gives `Null` and is not a compile-time error.
+
+```lin
+type Two = { "a": Int32, "b": Int32 }
+val inline = ({ a, ...others }: { "a": Int32, "b": Int32 }) => others
+val named = ({ a, ...others }: Two) => others
+val full = { "a": 1, "b": 2, "secret": "s" }
+inline(full)             // { "b": 2, "secret": "s" }
+named(full)              // { "b": 2 }
+val { a, ...others } = full
+others                   // { "b": 2, "secret": "s" }
+```
 
 Destructuring an integer-keyed map `{ Int: V }` with an object pattern (`val { "k": v, ...rest } = m`) (naming at least one field) is a compile-time error — in `val`, function parameters and `match` arms alike: its keys are not strings. Rest-only `{ ...r }` is allowed. Read entries with `m[k]`.
 
