@@ -1060,10 +1060,13 @@ pub unsafe fn record_from_fields(
     let size = struct_size_from_named_desc(named_desc);
     let sptr = lin_sealed_alloc(size, heap_desc, named_desc);
     // The pack takes its own reference to every heap payload it stores.
+    let position = std::cell::Cell::new(0);
     pack_named_payload_impl(sptr.add(SEALED_HEADER), named_desc, |name| {
+        let i = position.replace(position.get() + 1);
         fields
-            .iter()
-            .find(|(k, _)| *k == name)
+            .get(i)
+            .filter(|(k, _)| *k == name)
+            .or_else(|| fields.iter().find(|(k, _)| *k == name))
             .map_or(std::ptr::null(), |(_, tv)| tv as *const crate::tagged::TaggedVal)
     });
     for (_, tv) in fields {
@@ -1132,20 +1135,28 @@ unsafe fn check_runtime_fields(fields: &[(&str, crate::tagged::TaggedVal)], name
     }
     let field_count = u32::from_le_bytes([*named_desc, *named_desc.add(1), *named_desc.add(2), *named_desc.add(3)]) as usize;
     let mut cur = 8usize;
-    for _ in 0..field_count {
+    for i in 0..field_count {
         let (_, nkind, _, name, next) = read_named_field(named_desc, cur);
         cur = next;
-        let mut hits = fields.iter().filter(|(k, _)| *k == name);
-        let Some((_, tv)) = hits.next() else {
-            crate::fault::runtime_fault(&format!(
-                "Runtime error: internal — the runtime did not supply field `{name}` of the record its stdlib declaration returns"
-            ));
+        // Builders list the fields in declaration order; anything else is searched for.
+        // With the counts equal, a name supplied twice leaves another one missing below.
+        let tv = match fields.get(i) {
+            Some((k, tv)) if fields.len() == field_count && *k == name => tv,
+            _ => {
+                let mut hits = fields.iter().filter(|(k, _)| *k == name);
+                let Some((_, tv)) = hits.next() else {
+                    crate::fault::runtime_fault(&format!(
+                        "Runtime error: internal — the runtime did not supply field `{name}` of the record its stdlib declaration returns"
+                    ));
+                };
+                if hits.next().is_some() {
+                    crate::fault::runtime_fault(&format!(
+                        "Runtime error: internal — the runtime supplied field `{name}` twice for a runtime-built record"
+                    ));
+                }
+                tv
+            }
         };
-        if hits.next().is_some() {
-            crate::fault::runtime_fault(&format!(
-                "Runtime error: internal — the runtime supplied field `{name}` twice for a runtime-built record"
-            ));
-        }
         let tag = tv.tag;
         let numeric = matches!(tag, TAG_INT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT64 | TAG_FLOAT32);
         let ok = match NKind::from_u32(nkind) {
@@ -1188,13 +1199,13 @@ unsafe fn check_runtime_fields(fields: &[(&str, crate::tagged::TaggedVal)], name
 /// An `R[]` FFI result (PERFORMANCE.md § Runtime-built records): a pointer-backed (0xFD) sealed array of `records`, each built as
 /// by `record_from_fields`. Returns the raw array at rc 1.
 pub unsafe fn record_array_from_fields<'a>(
-    records: impl Iterator<Item = Vec<(&'a str, crate::tagged::TaggedVal)>>,
+    records: impl Iterator<Item = impl AsRef<[(&'a str, crate::tagged::TaggedVal)]>>,
     named_desc: *const u8,
     heap_desc: *const u8,
 ) -> *mut crate::array::LinArray {
     let arr = crate::array::lin_sealed_ptr_array_alloc_with(4, named_desc, heap_desc);
     for fields in records {
-        let sptr = record_from_fields(&fields, named_desc, heap_desc);
+        let sptr = record_from_fields(fields.as_ref(), named_desc, heap_desc);
         // The push retains the struct; drop the local +1 so the array holds the only reference.
         crate::array::lin_sealed_ptr_array_push(arr, sptr);
         lin_sealed_release_self(sptr);
