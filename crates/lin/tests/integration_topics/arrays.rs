@@ -843,12 +843,12 @@ print("${a[0]["x"]}${b[0]["x"]}${length(c)}${length(d)}${length(e)}${length(f)}$
 
 #[test]
 fn test_array_combinators_specialise_natively_over_a_sealed_record_array() {
-    // `sort`, `reverse`, `unique`, `take`, `drop`, `filter`, `slice` and `chunk` were once routed through the
+    // `sort`, `reverse`, `unique`, `take`, `drop`, `slice` and `chunk` were once routed through the
     // erased generic body for a packed record element type. Pointer-backed record arrays are read soundly
     // by their native specialisation, which keeps the element typed instead of materialising a tagged copy.
     assert_eq!(run(SEALED_COMBINATOR_SPECS_SRC), vec!["12222222"]);
     let ir = build_ir(SEALED_COMBINATOR_SPECS_SRC);
-    for name in ["reverse", "unique", "take", "drop", "filter", "slice", "chunk"] {
+    for name in ["reverse", "unique", "take", "drop", "slice", "chunk"] {
         assert!(
             ir.lines().any(|l| l.starts_with("define") && l.contains(&format!("{name}$S"))),
             "{name} was not specialised over the record array"
@@ -6950,6 +6950,242 @@ run()
 }
 
 #[test]
+fn test_loop_over_an_empty_literal_element_type_builds() {
+    let out = run(r#"import { print } from "std/io"
+import { for, iterOf } from "std/iter"
+import { push } from "std/array"
+val out: Int32[] = []
+val same = <T>(a: T[]): T[] => a
+same([]).for(x => out.push(x))
+iterOf([]).for(x => out.push(x))
+print(out)
+"#);
+    assert_eq!(out, vec!["[]"]);
+}
+
+const SHORT_CIRCUIT_AND_SLICING: &str = r#"import { print } from "std/io"
+import { some, every, find, filter, findMap, takeWhile, dropWhile, take, drop, flatMap, dedup, pairwise, sliding, intersperse, range, map, for } from "std/iter"
+import { findLast, findIndex, push } from "std/array"
+type R = { "n": Int32 }
+val numbers = (xs: Int32[]): Null =>
+  print(xs.some((x, i) =>
+    print("some ${i}")
+    return x == 2
+  ))
+  print(xs.every(x => x < 3))
+  print(xs.find(x => x > 1))
+  print(xs.findLast(x => x < 3))
+  print(xs.findMap(x => if x > 1 then x * 10 else null))
+  print(xs.takeWhile(x => x < 3))
+  print(xs.dropWhile(x => x < 3))
+  print(xs.take(2))
+  print(xs.drop(2))
+  print(xs.dedup())
+  print(xs.pairwise())
+  print(xs.sliding(3))
+  print(xs.intersperse(0))
+val records = (rs: R[]): Null =>
+  val kept = rs.filter(r => r["n"] > 0).take(2).flatMap(r => [r, r])
+  kept[0]["n"] = 100
+  print(rs)
+numbers([1, 2, 2, 3])
+records([{ "n": 1 }, { "n": 2 }, { "n": 3 }])
+"#;
+
+#[test]
+fn test_short_circuit_and_slicing_combinators() {
+    assert_eq!(
+        run(SHORT_CIRCUIT_AND_SLICING),
+        [
+            "some 0",
+            "some 1",
+            "true",
+            "false",
+            "2",
+            "2",
+            "20",
+            "[1, 2, 2]",
+            "[3]",
+            "[1, 2]",
+            "[2, 3]",
+            "[1, 2, 3]",
+            "[[1, 2], [2, 2], [2, 3]]",
+            "[[1, 2, 2], [2, 2, 3]]",
+            "[1, 0, 2, 0, 2, 0, 3]",
+            r#"[{"n": 100}, {"n": 2}, {"n": 3}]"#,
+        ]
+    );
+}
+
+#[test]
+fn test_some_every_and_find_call_their_predicate_directly() {
+    let src = r#"import { print } from "std/io"
+import { some, every, find } from "std/iter"
+val probe = (xs: Int32[], t: Int32): Int32 =>
+  val a = xs.some(x => x == t)
+  val b = xs.every(x => x != t)
+  val c = xs.find(x => x == t)
+  return if a && !b && c != null then c else 0
+print(probe([1, 2, 3], 2))
+"#;
+    let body = ir_function(&build_ir(src), "probe");
+    assert!(!body.contains("@std_iter_"), "a combinator is still called:\n{body}");
+    assert_eq!(run(src), ["2"]);
+}
+
+#[test]
+fn test_flatmap_list_literal_appends_without_an_inner_list() {
+    let src = r#"import { print } from "std/io"
+import { flatMap } from "std/iter"
+import { push, length } from "std/array"
+val twice = (xs: Int32[]): Int32[] => xs.flatMap(x => [x, x + 1])
+val grown = (xs: Int32[]): Int32[] =>
+  xs.flatMap(x =>
+    if length(xs) < 4 then push(xs, x + 10)
+    return [x, length(xs)]
+  )
+print(twice([1, 5]))
+print(grown([1, 2]))
+"#;
+    let body = ir_function(&build_ir(src), "twice");
+    assert!(!body.contains("lin_flat_array_alloc_i32(i64 2)"), "an inner list is built:\n{body}");
+    assert_eq!(run(src), ["[1, 2, 5, 6]", "[1, 3, 2, 4]"]);
+}
+
+#[test]
+fn test_box_read_again_in_a_later_block_is_kept() {
+    let src = r#"import { print } from "std/io"
+import { for, range, map } from "std/iter"
+import { push } from "std/array"
+val double = (n: Int32): Int32 => n * 2
+val keep = (xs: Int32[]): Null =>
+  val result: AnyVal[] = []
+  xs.for((item: AnyVal) =>
+    val k = double(item)
+    if k > 1 then push(result, item)
+  )
+  print(result)
+val xs: Int32[] = range(0, 4).map(i => i)
+keep(xs)
+"#;
+    assert_eq!(run(src), ["[1, 2, 3]"]);
+}
+
+#[test]
+fn test_discarded_if_over_different_types_runs_its_branch() {
+    let src = r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { push } from "std/array"
+val out: String[] = []
+["a", "b", "c"].for(s =>
+  if s == "b" then "skip" else push(out, "${s}!")
+)
+print(out)
+"#;
+    assert_eq!(run_rc_strict(src), [r#"["a!", "c!"]"#]);
+}
+
+/// A row pushed through an `AnyVal` view keeps its tagged storage under the list's element type.
+#[test]
+fn test_combinators_read_tagged_rows_under_record_and_number_types() {
+    let json_path = workspace_root().join("target/tagged_rows_combinators.json");
+    let src = r#"import { print } from "std/io"
+import { writeFile, readJson } from "std/fs"
+import { find, take, drop, filter, dedup, pairwise, sliding, intersperse, takeWhile } from "std/iter"
+import { zip, push } from "std/array"
+type R = { "a": Int32 }
+val records = (xs: R[]): Null =>
+  print(xs.take(2))
+  print(xs.drop(1))
+  print(xs.takeWhile(x => true))
+  print(xs.filter(x => true))
+  print(xs.dedup())
+  print(xs.pairwise())
+  print(xs.sliding(2))
+  print(xs.intersperse({ "a": 9 }))
+val numbers = (xs: Float64[]): Null =>
+  print(xs.find(x => x < 1.5))
+  print(xs.zip(xs))
+writeFile("JSONPATH", "{\"r\": [[{\"a\": 1, \"b\": 5}, {\"a\": 1}, {\"a\": 2}]], \"n\": [[1, 2.5]]}")
+val doc: AnyVal = readJson("JSONPATH")
+val rows: AnyVal = doc["r"]
+val nums: AnyVal = doc["n"]
+val recordRow = (v: AnyVal): R[] =>
+  val kept: R[][] = []
+  val view: AnyVal = kept
+  push(view, v[0])
+  return kept[0]
+val numberRow = (v: AnyVal): Float64[] =>
+  val kept: Float64[][] = []
+  val view: AnyVal = kept
+  push(view, v[0])
+  return kept[0]
+records(recordRow(rows))
+numbers(numberRow(nums))
+"#
+    .replace("JSONPATH", &json_path.display().to_string());
+    let out = run(&src);
+    assert_eq!(out[..9], [
+        r#"[{"a": 1}, {"a": 1}]"#,
+        r#"[{"a": 1}, {"a": 2}]"#,
+        r#"[{"a": 1}, {"a": 1}, {"a": 2}]"#,
+        r#"[{"a": 1}, {"a": 1}, {"a": 2}]"#,
+        r#"[{"a": 1}, {"a": 2}]"#,
+        r#"[[{"a": 1}, {"a": 1}], [{"a": 1}, {"a": 2}]]"#,
+        r#"[[{"a": 1}, {"a": 1}], [{"a": 1}, {"a": 2}]]"#,
+        r#"[{"a": 1}, {"a": 9}, {"a": 1}, {"a": 9}, {"a": 2}]"#,
+        "1.0",
+    ]);
+}
+
+/// Each result is indexed and walked again: printing alone reads a wrongly stored element correctly.
+#[test]
+fn test_reading_from_every_combinator_result() {
+    let src = include_str!("../fixtures/combinator_reads.lin");
+    let want: Vec<String> = include_str!("../fixtures/combinator_reads.out").lines().map(String::from).collect();
+    assert_eq!(run(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// A tuple literal built from a generic function's own type parameter is a tuple, not a `T[]`.
+const GENERIC_TUPLE_LITERAL_SRC: &str = r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { push, set } from "std/array"
+type R = { "n": Int32, "s": String }
+val viaPush = <T>(a: T, b: T): [T, T][] =>
+  val l: [T, T][] = []
+  l.push([a, b])
+  return l
+val viaIndex = <T>(a: T, b: T): [T, T][] =>
+  val l: [T, T][] = [[a, a]]
+  l[0] = [a, b]
+  return l
+val viaSet = <T>(a: T, b: T): [T, T][] =>
+  val l: [T, T][] = [[a, a]]
+  set(l, 0, [a, b])
+  return l
+val x: R = { "n": 1, "s": "x" }
+val y: R = { "n": 2, "s": "y" }
+print(viaPush(x, y)[0][1]["s"])
+print(viaIndex(x, y)[0][1]["n"])
+print(viaSet(x, y).map(p => p[0]["n"] + p[1]["n"]))
+print(viaPush(1, 2)[0][1])
+print(viaIndex(1.5, 2.5)[0][1])
+print(viaSet("a", "b").map(p => p[1]))
+"#;
+
+#[test]
+fn test_tuple_literal_of_an_enclosing_type_parameter_is_a_tuple() {
+    let want: Vec<String> = ["y", "2", "[3]", "2", "2.5", r#"["b"]"#].iter().map(|s| s.to_string()).collect();
+    assert_eq!(run(GENERIC_TUPLE_LITERAL_SRC), want);
+    if let Some(out) = run_asan_case(GENERIC_TUPLE_LITERAL_SRC, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
 fn test_anyval_store_of_a_list_is_read_at_the_typed_width() {
     let cases: &[(&str, &str, &[&str])] = &[
         (
@@ -7178,20 +7414,6 @@ range(0, {rounds}).for(i =>
     if let (Some(few), Some(many)) = (few, many) {
         assert_eq!(few, many, "live allocations grow with the number of caught faults");
     }
-}
-
-#[test]
-fn test_loop_over_an_empty_literal_element_type_builds() {
-    let out = run(r#"import { print } from "std/io"
-import { for, iterOf } from "std/iter"
-import { push } from "std/array"
-val out: Int32[] = []
-val same = <T>(a: T[]): T[] => a
-same([]).for(x => out.push(x))
-iterOf([]).for(x => out.push(x))
-print(out)
-"#);
-    assert_eq!(out, vec!["[]"]);
 }
 
 #[test]

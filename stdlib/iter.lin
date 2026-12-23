@@ -342,26 +342,24 @@ export val flatten = <T>(arr: T[][]): T[] =>
 export val sliding = <T>(src: T[] | Iterator | Stream, size: Int32): T[][] =>
   val w = if size < 1 then 1 else size
   val result: T[][] = []
-  // Buffer at most `w` items: push each new item then drop the oldest once buf exceeds `w`.
-  // This keeps memory O(w) instead of O(n) for long sources.
-  var buf: T[] = []
-  src.for(item =>
-    push(buf, item)
-    if length(buf) > w then
-      buf = lin_array_slice_dyn(buf, 1, length(buf))
-    return if length(buf) >= w then
-      // Build the window from the `w` slots of `buf`.
-      val window: T[] = []
-      rangeFill(window, buf, 0, w)
+  // A ring of the last `w` items, so memory is O(w) for long sources. `next` is the slot the
+  // coming item overwrites, which once the ring is full holds the oldest.
+  val ring: T[] = []
+  var next = 0
+  src.for((item: T) =>
+    if lin_length(ring) < w then push(ring, item) else ring[next] = item
+    next = if next + 1 == w then 0 else next + 1
+    if lin_length(ring) == w then
+      // Copying the ring gives a window of the right size and element type in one allocation.
+      val window: T[] = lin_array_slice_dyn(ring, 0, w)
+      val oldest = next
+      lin_range(0, w).for(i =>
+        val at = oldest + i
+        window[i] = ring[if at < w then at else at - w]
+      )
       push(result, window)
-    else
-      null
   )
   return result
-
-// Private helper (std/iter self-contained): append `buf[base .. base+count]` into `window`.
-val rangeFill = <T>(window: T[], buf: T[], base: Int32, count: Int32): Null =>
-  lin_range(0, count).for(i => push(window, buf[base + i]))
 
 // Pair each item with its successor: `[[src[0],src[1]], [src[1],src[2]], …]`.
 // @param src  an Array, Iterator, or Stream of `T`.
@@ -369,12 +367,13 @@ val rangeFill = <T>(window: T[], buf: T[], base: Int32, count: Int32): Null =>
 export val pairwise = <T>(src: T[] | Iterator | Stream): [T, T][] =>
   // Built inline rather than delegating to `sliding(src, 2)` (a generic-wrapper-result map mismatch).
   val result: [T, T][] = []
-  var prev: T | Null = null
-  var have = false
-  src.for(item =>
-    if have then push(result, [prev, item])
-    prev = item
-    have = true
+  val prev: T[] = []
+  src.for((item: T) =>
+    if lin_length(prev) == 0 then
+      push(prev, item)
+    else
+      push(result, [prev[0], item])
+      prev[0] = item
   )
   return result
 
@@ -387,7 +386,7 @@ export val zipWith = <A, B, C>(a: A[] | Stream, b: B[], f: (A, B) => C): C[] =>
   val result: C[] = []
   var i = 0
   a.for(item =>
-    if i < length(b) then push(result, f(item, b[i]))
+    if i < lin_length(b) then push(result, f(item, b[i]))
     i = i + 1
   )
   return result
@@ -412,12 +411,9 @@ export val intersperse = <T>(src: T[] | Iterator | Stream, sep: T): T[] =>
 // @returns a `T[]` with consecutive duplicates removed (a lazy `Stream<T>` over a Stream receiver).
 export val dedup = <T>(src: T[] | Iterator | Stream): T[] =>
   val result: T[] = []
-  var prev: T | Null = null
-  var have = false
   src.for(item =>
-    if !have || prev != item then push(result, item)
-    prev = item
-    have = true
+    if lin_length(result) == 0 || result[lin_length(result) - 1] != item then
+      push(result, item)
   )
   return result
 

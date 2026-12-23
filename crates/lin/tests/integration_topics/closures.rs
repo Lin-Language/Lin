@@ -1668,8 +1668,9 @@ val isEven = (x: Int32): Boolean => x % 2 == 0
 print(toString(find([1, 3, 6], isEven)))
 print(toString(some([1, 3, 6], isEven)))
 "#);
-    assert!(ir.contains("@\"find$Int32__cb"), "find with a named callback must get a devirtualised spec");
-    assert!(ir.contains("@\"some$Int32__cb"), "some with a named callback must get a devirtualised spec");
+    let main = ir_function(&ir, "main");
+    assert!(!main.contains("@\"find$") && !main.contains("@std_iter_"), "a combinator is still called:\n{main}");
+    assert!(main.matches("call i1 @isEven(").count() >= 2, "find and some must call a named callback directly:\n{main}");
 }
 
 #[test]
