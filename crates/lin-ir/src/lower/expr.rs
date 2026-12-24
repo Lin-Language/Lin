@@ -439,27 +439,25 @@ pub(crate) fn try_lower_sum_field_read(
         Type::Union(ms) => ms.iter().any(|m| matches!(m, Type::Null | Type::TypeVar(_))),
         _ => false,
     };
-    let node = if nullable_recv && may_be_null {
-        let null_c = builder.const_temp(Const::Null);
-        let is_null = builder.alloc_temp(Type::Bool);
-        builder.emit(Instruction::Binary {
-            dst: is_null,
-            op: BinOp::Eq,
-            lhs: recv_t,
-            rhs: null_c,
-            operand_ty: recv_ty.clone(),
-            ty: Type::Bool,
-        });
-        let null_bb = builder.alloc_block("sfr_null");
-        let nn_bb = builder.alloc_block("sfr_nn");
-        builder.terminate(Terminator::CondJump { cond: is_null, then_block: null_bb, else_block: nn_bb });
-        builder.switch_to(null_bb);
-        null_arm(builder, &mut incomings);
-        builder.switch_to(nn_bb);
-        let d = builder.alloc_temp(sum_ty.clone());
-        builder.emit(Instruction::Coerce { dst: d, src: recv_t, from_ty: recv_ty.clone(), to_ty: sum_ty.clone() });
-        d
-    } else if nullable_recv {
+    let node = if nullable_recv {
+        if may_be_null {
+            let null_c = builder.const_temp(Const::Null);
+            let is_null = builder.alloc_temp(Type::Bool);
+            builder.emit(Instruction::Binary {
+                dst: is_null,
+                op: BinOp::Eq,
+                lhs: recv_t,
+                rhs: null_c,
+                operand_ty: recv_ty.clone(),
+                ty: Type::Bool,
+            });
+            let null_bb = builder.alloc_block("sfr_null");
+            let nn_bb = builder.alloc_block("sfr_nn");
+            builder.terminate(Terminator::CondJump { cond: is_null, then_block: null_bb, else_block: nn_bb });
+            builder.switch_to(null_bb);
+            null_arm(builder, &mut incomings);
+            builder.switch_to(nn_bb);
+        }
         let d = builder.alloc_temp(sum_ty.clone());
         builder.emit(Instruction::Coerce { dst: d, src: recv_t, from_ty: recv_ty.clone(), to_ty: sum_ty.clone() });
         d
