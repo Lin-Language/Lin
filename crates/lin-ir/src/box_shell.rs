@@ -561,7 +561,7 @@ mod tests {
     }
 
     fn module(functions: Vec<LinFunction>) -> LinModule {
-        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() }
+        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() }
     }
 
     fn caller(callee: CallTarget) -> LinFunction {

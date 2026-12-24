@@ -400,16 +400,21 @@ pub fn lower_entry_module_with_imports(
     // is keyed by the spec's top-level slot; `global_fn_slots` maps that to its FuncId.
     set_coverage_origins(&mut ctx.functions, &global_fn_slots, &module.spec_origins);
 
+    let reading_params = reading_functions(&ctx.reading_params, &global_fn_slots);
     let lin_module = LinModule {
         functions: ctx.functions,
         global_fn_slots,
         intrinsics: ctx.intrinsics,
         default_descriptors: ctx.default_descriptors,
-        heap_facts: None, immutable: None, imported: false, initialises: std::mem::take(&mut ctx.initialises),
+        heap_facts: None, immutable: None, imported: false, initialises: std::mem::take(&mut ctx.initialises), reading_params,
     };
     // Lowering errors recorded by this module (and by imports lowered before it on this thread).
     diagnostics.extend(take_lowering_errors());
     (lin_module, diagnostics)
+}
+
+fn reading_functions(params: &std::collections::HashSet<(usize, usize)>, slots: &HashMap<usize, FuncId>) -> Vec<(FuncId, usize)> {
+    params.iter().filter_map(|(slot, i)| Some((*slots.get(slot)?, *i))).collect()
 }
 
 /// The module's `var`s, thread-bound imports and the top-level functions reaching either.
@@ -1023,12 +1028,13 @@ pub fn lower_import_module_with_imports(
     // generic from a further module, e.g. `examples/report` → `std/array.reduce`).
     set_coverage_origins(&mut ctx.functions, &global_fn_slots, &module.spec_origins);
 
+    let reading_params = reading_functions(&ctx.reading_params, &global_fn_slots);
     LinModule {
         functions: ctx.functions,
         global_fn_slots,
         intrinsics: ctx.intrinsics,
         default_descriptors: ctx.default_descriptors,
-        heap_facts: None, immutable: None, imported: true, initialises: std::mem::take(&mut ctx.initialises),
+        heap_facts: None, immutable: None, imported: true, initialises: std::mem::take(&mut ctx.initialises), reading_params,
     }
 }
 

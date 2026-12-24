@@ -194,3 +194,57 @@ print(n)
     ));
     assert_eq!(out, vec!["1", "[1]", "{\"n\": 7, \"s\": \"x\"}", "{\"n\": 5}"]);
 }
+
+const READERS: &str = r#"import { print } from "std/io"
+import { map, filter, reduce, range } from "std/iter"
+type Person = { "name": String, "age": Int32 }
+type Aged = { "age": Int32 }
+val ageOf = (p: Aged): Int32 => p["age"]
+val adult = (p: Aged): Boolean => p["age"] > 40
+val apply = (f: (Aged) => Int32, ps: Person[]): Int32 => ps.map(p => f(p)).reduce(0, (a, b) => a + b)
+val people: Person[] = range(0, 100).map(i => { "name": "n${i}", "age": i % 90 })
+print(people.map(ageOf).reduce(0, (a, b) => a + b))
+print(people.filter(adult).reduce(0, (a, p) => a + p["age"]))
+print(apply(ageOf, people))
+"#;
+
+#[test]
+fn test_a_function_that_only_reads_a_narrower_record_costs_no_mark_and_stays_a_direct_call() {
+    assert_eq!(run(READERS), ["4050", "3185", "4050"]);
+    let ir = build_ir(READERS);
+    assert!(ir.contains("@\"apply$__cb"), "`apply` should call `ageOf` directly");
+    for reader in ["ageOf", "adult"] {
+        let start = ir.find(&format!("define ptr @__cls_wrapb_{reader}(")).expect("wrapper");
+        let body = &ir[start..start + ir[start..].find("\n}").unwrap()];
+        assert!(!body.contains("mark"), "{body}");
+    }
+}
+
+#[test]
+fn test_a_function_that_may_write_is_still_marked_beside_readers() {
+    let head = r#"import { print } from "std/io"
+import { map, for } from "std/iter"
+type N = { "n": Int32 }
+type R = { "n": Int32, "s": String }
+val w: R = { "n": 1, "s": "a" }
+val set = (p: N): Null =>
+  p["n"] = 9
+  return null
+val read = (p: N): Int32 => p["n"]
+val viaReader = (p: N): Null =>
+  print(read(p))
+  val o = { "f": set }
+  o["f"](p)
+  return null
+val keep = (p: N): N => p
+"#;
+    for body in [
+        "val o = { \"f\": viaReader }\no[\"f\"](w)\n",
+        "val run = (f: (R) => Null): Null => [w].for(f)\nrun(viaReader)\n",
+        "val local = (): Null =>\n  val read = (p: N): Null => p[\"n\"] = 9\n  val o = { \"f\": read }\n  o[\"f\"](w)\n  return null\nlocal()\n",
+        "val o = { \"f\": keep }\nval k = o[\"f\"](w)\nk[\"n\"] = 2\n",
+    ] {
+        let err = run_expecting_fault(&format!("{head}{body}"));
+        assert!(err.contains("copy"), "{body}\n{err}");
+    }
+}

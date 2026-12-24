@@ -101,7 +101,9 @@ impl<'ctx> Codegen<'ctx> {
         let mut projected_sealed_args: Vec<(BasicValueEnum<'ctx>, indexmap::IndexMap<String, Type>)> = Vec::new();
         let mut projected_nr_args: Vec<(BasicValueEnum<'ctx>, indexmap::IndexMap<String, Type>)> = Vec::new();
         let mut forced_map_args: Vec<BasicValueEnum<'ctx>> = Vec::new();
+        let symbol = named_fn.get_name().to_string_lossy().into_owned();
         for i in 0..n_args {
+            self.converting_for_reader = self.reading_params.contains(&(symbol.clone(), i));
             let boxed_arg = wf.get_nth_param((i + 1) as u32).unwrap();
             // Concrete param type for the body's nth real argument. Prefer the true Lin type;
             // otherwise infer from the body's concrete LLVM param type (skipping the env slot).
@@ -158,6 +160,7 @@ impl<'ctx> Codegen<'ctx> {
                 if let Some(sb) = saved_block {
                     self.builder.position_at_end(sb);
                 }
+                self.converting_for_reader = false;
                 self.leave_helper_fn_dbg(saved_dbg);
                 return wf;
             }
@@ -192,6 +195,7 @@ impl<'ctx> Codegen<'ctx> {
             }
             fwd_args.push(unboxed.into());
         }
+        self.converting_for_reader = false;
         let release_projected = |cg: &mut Self| {
             for (node, fields) in &projected_sealed_args {
                 cg.emit_sealed_release(*node, fields);
@@ -702,7 +706,7 @@ impl<'ctx> Codegen<'ctx> {
     /// Mark the record a function value's wrapper converted out of its boxed argument, where the
     /// program gives such a function value wider records (`Intrinsic::MarkCallCopy`).
     fn mark_wrapper_call_copy(&mut self, copy: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
-        if !self.copied_records.marks_call_copies(fields.keys()) || !copy.is_pointer_value() || !boxed.is_pointer_value() {
+        if self.converting_for_reader || !self.copied_records.marks_call_copies(fields.keys()) || !copy.is_pointer_value() || !boxed.is_pointer_value() {
             return;
         }
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -715,7 +719,7 @@ impl<'ctx> Codegen<'ctx> {
 
     /// [`Self::mark_wrapper_call_copy`] for an argument converted to a sum's node.
     fn mark_wrapper_sum_copy(&mut self, node: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>) {
-        if !self.copied_records.marks_sum_call_copies() || !boxed.is_pointer_value() {
+        if self.converting_for_reader || !self.copied_records.marks_sum_call_copies() || !boxed.is_pointer_value() {
             return;
         }
         let ptr_ty = self.context.ptr_type(AddressSpace::default());

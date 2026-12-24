@@ -1003,6 +1003,9 @@ pub struct LinModule {
     pub heap_facts: Option<std::sync::Arc<HashMap<String, bool>>>,
     /// The whole-program immutability facts (`immut::analyze`), set before the pass pipeline runs. `None` (a module
     /// lowered on its own, `LIN_NO_IMMUT`) means no layout is known immutable.
+    /// The parameters that only read a converted copy (`monomorphize::reading_params`), by function
+    /// and position.
+    pub reading_params: Vec<(FuncId, usize)>,
     pub immutable: Option<std::sync::Arc<crate::immut::Facts>>,
 }
 
