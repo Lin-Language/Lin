@@ -507,7 +507,7 @@ impl<'ctx> Codegen<'ctx> {
         global.set_constant(true);
         // Build the materializer fn-ptr (it positions the builder elsewhere; the descriptor is a const
         // global so insertion point does not matter, but the materializer must exist).
-        let matfn = self.get_or_build_sumnode_materializer(sum_ty, false);
+        let matfn = self.get_or_build_sumnode_materializer(sum_ty, true);
         let matfn_ptr = matfn.as_global_value().as_pointer_value();
         // Per-variant payload field tables (a sealed NamedDesc whose offsets are the node's own
         // payload offsets), read by the runtime to get / set a payload field by name. A variant whose
@@ -2675,7 +2675,7 @@ impl<'ctx> Codegen<'ctx> {
     /// The borrowed `*SumNode` in the recursive child slot `field` of a node holding the variant
     /// with `variant_payload`. Variants lay their fields out independently, so the offset is that
     /// variant's own.
-    fn sumnode_child_load(
+    pub(crate) fn sumnode_child_load(
         &mut self,
         node: BasicValueEnum<'ctx>,
         field: &str,
@@ -3576,13 +3576,12 @@ impl<'ctx> Codegen<'ctx> {
         let refs: Vec<(&dyn inkwell::values::BasicValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> =
             incoming.iter().map(|(v, b)| (v as &dyn inkwell::values::BasicValue<'ctx>, *b)).collect();
         phi.add_incoming(&refs);
-        if !self.copied_records.is_empty() {
-            let inherit = self.get_or_declare_fn(
-                "lin_sumnode_inherit_mark",
-                self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
-            );
-            self.builder.call(inherit, &[container.into(), phi.as_basic_value().into()], "");
-        }
+        // The map may be a view of another sum's node, or of a record read as a union.
+        let inherit = self.get_or_declare_fn(
+            "lin_sumnode_inherit_mark",
+            self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
+        );
+        self.builder.call(inherit, &[container.into(), phi.as_basic_value().into()], "");
         self.builder.r#return(Some(&phi.as_basic_value()));
         if let Some(b) = saved_block {
             self.builder.position_at_end(b);

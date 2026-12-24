@@ -318,36 +318,17 @@ impl<'ctx> Codegen<'ctx> {
         // pending the call ABI; see `repr::type_seed`), so this branch is never taken on the present
         // corpus. It is the wired index/dispatch site the ABI follow-up activates.
         if let Some(sum_ty) = obj_repr.nullable_sumnode_sum_ty() {
-            // PERFORMANCE.md § Nullable sums: `(S | Null)[k]` — a null receiver reads Null (safe access); a node is
-            // materialized like the SumNode arm below. The result is a +1 box (or null).
-            let sum_ty = sum_ty.clone();
-            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-            let boxed = self.box_nullable_sumnode(obj.into_pointer_value(), &sum_ty, llvm_fn);
+            // PERFORMANCE.md § Nullable sums: `(S | Null)[k]` — a null receiver reads Null (safe access). The
+            // result is a +1 box (or null).
+            let _ = sum_ty;
             let key_raw = if Self::is_union_type(key_ty) && key.is_pointer_value() {
                 self.builder.call(self.rt.unbox_ptr, &[key.into()], "ns_idx_kstr").try_as_basic_value().unwrap_basic()
             } else {
                 key
             };
-            let i64_ty = self.context.i64_type();
-            let pi = self.builder.ptr_to_int(boxed.into_pointer_value(), i64_ty, "ns_idx_p2i");
-            let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "ns_idx_isnull");
-            let nn_bb = self.context.append_basic_block(llvm_fn, "ns_idx_nn");
-            let merge_bb = self.context.append_basic_block(llvm_fn, "ns_idx_merge");
-            let null_pred = self.builder.get_insert_block().unwrap();
-            self.builder.conditional_branch(is_null, merge_bb, nn_bb);
-            self.builder.position_at_end(nn_bb);
-            let map = self.builder.call(self.rt.unbox_ptr, &[boxed.into()], "ns_idx_map").try_as_basic_value().unwrap_basic();
-            let got = self.builder.call(self.rt.map_get, &[map.into(), key_raw.into()], "ns_idx_get").try_as_basic_value().unwrap_basic();
-            let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
-            let cloned = self.builder.call(clone_fn, &[got.into()], "ns_idx_clone").try_as_basic_value().unwrap_basic();
-            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
-            let nn_pred = self.builder.get_insert_block().unwrap();
-            self.builder.unconditional_branch(merge_bb);
-            self.builder.position_at_end(merge_bb);
-            let phi = self.builder.phi(ptr_ty, "ns_idx_phi");
-            phi.add_incoming(&[(&ptr_ty.const_null(), null_pred), (&cloned, nn_pred)]);
-            // The owned box (or null) → the result representation.
-            return self.finish_owned_box_result(phi.as_basic_value(), result_ty);
+            let getter = self.get_or_declare_fn("lin_sumnode_get_field", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+            let got = self.builder.call(getter, &[obj.into(), key_raw.into()], "ns_idx_get").try_as_basic_value().unwrap_basic();
+            return self.finish_owned_box_result(got, result_ty);
         }
         if let Some(sum_ty) = obj_repr.sumnode_sum_ty() {
             let sum_ty = sum_ty.clone();
@@ -1296,10 +1277,8 @@ impl<'ctx> Codegen<'ctx> {
             let boxer = self.get_or_declare_fn("lin_sumnode_box_retained", ptr_ty.fn_type(&[ptr_ty.into()], false));
             return Some(self.builder.call(boxer, &[value.into()], "map_sum").try_as_basic_value().unwrap_basic());
         }
-        let sum_ty = val_repr.sumnode_sum_ty()?.clone();
-        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-        let obj = self.sumnode_materialize_to_object(value, &sum_ty, llvm_fn);
-        Some(self.box_map_of(obj))
+        val_repr.sumnode_sum_ty()?;
+        Some(self.box_sumnode_retained(value))
     }
 
     /// Store `value` into a typed index-signature map (`lin_map_set`, ADR-026).
@@ -2236,9 +2215,7 @@ impl<'ctx> Codegen<'ctx> {
         let sum_ty = val_repr.nullable_sumnode_sum_ty().unwrap().clone();
         (self.box_nullable_sumnode(value.into_pointer_value(), &sum_ty, llvm_fn), Rel::All)
     } else if value.is_pointer_value() && val_repr.sumnode_sum_ty().is_some() {
-        let sum_ty = val_repr.sumnode_sum_ty().unwrap().clone();
-        let o = self.sumnode_materialize_to_object(value, &sum_ty, llvm_fn);
-        (self.box_map_of(o), Rel::All)
+        (self.box_sumnode_retained(value), Rel::All)
     } else if value.is_pointer_value() && val_repr.nullable_record_fields().is_some() {
         (self.box_nullable_record(value.into_pointer_value(), llvm_fn), Rel::All)
     } else if value.is_pointer_value() && Self::sealed_fields(val_ty).is_some() {
@@ -3023,6 +3000,12 @@ impl<'ctx> Codegen<'ctx> {
                     let disc_key = Self::sum_type_discriminant(sum_ty).unwrap_or_default();
                     if variant_fields.contains_key(field) && field != disc_key {
                         let payload = Self::sumnode_variant_payload_fields(variant_fields, &disc_key);
+                        let canon = Type::sum_canon(sum_ty);
+                        let is_child = Self::sum_recursive_self_name(&canon)
+                            .is_some_and(|n| Self::is_sum_recursive_child(&payload[field], &n));
+                        if is_child {
+                            return self.sumnode_child_load(obj, field, &payload);
+                        }
                         return self.sumnode_field_get(obj, field, &payload, result_ty);
                     }
                 }

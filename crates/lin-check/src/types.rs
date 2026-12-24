@@ -1042,7 +1042,7 @@ impl Type {
     }
 
     /// Whether some value could be of both types. `true` unless their kinds or literals differ.
-    fn may_overlap(&self, other: &Type) -> bool {
+    pub fn may_overlap(&self, other: &Type) -> bool {
         match (self, other) {
             (Type::Union(vs), _) => vs.iter().any(|v| v.may_overlap(other)),
             (_, Type::Union(vs)) => vs.iter().any(|v| self.may_overlap(v)),

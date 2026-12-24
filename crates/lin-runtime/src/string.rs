@@ -1,4 +1,5 @@
 use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use crate::tagged::{TaggedVal, TAG_NULL, TAG_BOOL, TAG_INT32, TAG_INT64, TAG_FLOAT64, TAG_STR, TAG_FLOAT32, TAG_ARRAY, TAG_MAP};
@@ -1862,20 +1863,28 @@ fn rfind_bytes(haystack: &str, needle: &str) -> Option<usize> {
     }
 }
 
-/// `haystack.replace(needle, with)`.
-fn replaced(haystack: &str, needle: &str, with: &str) -> String {
-    let [byte] = needle.as_bytes() else {
-        return haystack.replace(needle, with);
+/// `haystack.replace(needle, with)`, borrowing `haystack` when there is nothing to replace.
+fn replaced<'a>(haystack: &'a str, needle: &str, with: &str) -> Cow<'a, str> {
+    if needle.is_empty() {
+        return Cow::Owned(haystack.replace(needle, with));
+    }
+    let Some(first) = find_bytes(haystack, needle) else {
+        return Cow::Borrowed(haystack);
     };
     let mut out = String::with_capacity(haystack.len());
     let mut from = 0;
-    for at in memchr::memchr_iter(*byte, haystack.as_bytes()) {
+    let mut replace_at = |at: usize| {
         out.push_str(&haystack[from..at]);
         out.push_str(with);
-        from = at + 1;
+        from = at + needle.len();
+    };
+    let rest = &haystack.as_bytes()[first..];
+    match needle.as_bytes() {
+        [byte] => memchr::memchr_iter(*byte, rest).for_each(|at| replace_at(first + at)),
+        bytes => memchr::memmem::find_iter(rest, bytes).for_each(|at| replace_at(first + at)),
     }
     out.push_str(&haystack[from..]);
-    out
+    Cow::Owned(out)
 }
 
 /// The longest string whose length computes and caches its ASCII state.
@@ -3487,13 +3496,12 @@ mod search_tests {
     fn searches_agree_with_std() {
         let long = "ab,é€,ab ".repeat(40);
         let mid = "abcdefgh,abcdefgh";
-        for haystack in ["", "a", ",", "a,b,,c", "éa€a", &mid[..16], mid, &long[..32], long.as_str()] {
-            for needle in ["", "a", ",", " ", "#", "ab", "é", "€,a", "ab ab", "nowhere"] {
+        let runs = "aaaaa\r\n\r".repeat(9);
+        for haystack in ["", "a", ",", "a,b,,c", "éa€a", "aaa", runs.as_str(), &mid[..16], mid, &long[..32], long.as_str()] {
+            for needle in ["", "a", "aa", "\r\n", ",", " ", "#", "ab", "é", "€,a", "ab ab", "nowhere"] {
                 assert_eq!(find_bytes(haystack, needle), haystack.find(needle), "{haystack:?} {needle:?}");
                 assert_eq!(rfind_bytes(haystack, needle), haystack.rfind(needle), "{haystack:?} {needle:?}");
-                if !needle.is_empty() {
-                    assert_eq!(replaced(haystack, needle, "xy"), haystack.replace(needle, "xy"), "{haystack:?} {needle:?}");
-                }
+                assert_eq!(replaced(haystack, needle, "xy"), haystack.replace(needle, "xy"), "{haystack:?} {needle:?}");
             }
         }
     }
