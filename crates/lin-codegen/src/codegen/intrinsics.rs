@@ -2019,6 +2019,32 @@ impl<'ctx> Codegen<'ctx> {
                     .try_as_basic_value()
                     .unwrap_basic()
             }
+            Intrinsic::MarkCallCopy { target } => {
+                if Self::is_sum_type(target) {
+                    if let (Some(&copy), Some(&source), Some(source_ty)) = (args.first(), args.get(1), arg_tys.get(1)) {
+                        let name = if Self::is_union_type(source_ty) && !Self::is_sum_type(source_ty) {
+                            "lin_sumnode_mark_boxed_call_copy"
+                        } else {
+                            "lin_sumnode_mark_call_copy"
+                        };
+                        let mark = self.get_or_declare_fn(name, self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                        self.builder.call(mark, &[copy.into(), source.into()], "");
+                    }
+                } else if let (Some(&copy), Some(&source), Some(source_ty), true) =
+                    (args.first(), args.get(1), arg_tys.get(1), Self::sealed_scalar_fields(target).is_some())
+                {
+                    let (name, source) = if Self::sealed_scalar_fields(source_ty).is_some() {
+                        ("lin_record_mark_call_copy", source)
+                    } else if Self::is_union_type(source_ty) {
+                        ("lin_record_mark_boxed_call_copy", source)
+                    } else {
+                        ("lin_record_mark_call_copy", ptr_ty.const_null().into())
+                    };
+                    let mark = self.get_or_declare_fn(name, self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                    self.builder.call(mark, &[copy.into(), source.into()], "");
+                }
+                ptr_ty.const_null().into()
+            }
             Intrinsic::CheckShape { target, named_defs } => {
                 if let Some(value) = args.first().copied() {
                     let desc_ptr = self.emit_from_json_descriptor(target, named_defs);
