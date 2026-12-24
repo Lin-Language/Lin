@@ -13597,3 +13597,32 @@ if x is Sub then bump(x)
     );
     assert!(out.contains("copied"), "{out}");
 }
+
+#[test]
+fn test_a_sum_literal_in_a_record_field_shares_the_values_it_holds() {
+    let out = run(r#"import { print } from "std/io"
+type Leaf = { "type": "leaf", "n": Int32, "s": String }
+type Node = { "type": "node", "left": Tree | Null, "right": Tree | Null, "n": Int32 }
+type Tree = Leaf | Node
+val bump = (t: Tree | Null): Null =>
+  if t != null then
+    if t is Leaf then t["n"] = t["n"] + 100
+  return null
+val leaf: Tree = { "type": "leaf", "n": 3, "s": "text" }
+val wrap: { "t": Tree } = { "t": { "type": "node", "left": leaf, "right": null, "n": 1 } }
+val tree: Tree = { "type": "node", "left": leaf, "right": { "type": "node", "left": null, "right": leaf, "n": 10 }, "n": 100 }
+if tree is Node then
+  val inner = tree["right"]
+  if inner != null then
+    if inner is Node then bump(inner["right"])
+print(leaf)
+print(wrap)
+"#);
+    assert_eq!(
+        out,
+        [
+            "{\"type\": \"leaf\", \"n\": 103, \"s\": \"text\"}",
+            "{\"t\": {\"type\": \"node\", \"left\": {\"type\": \"leaf\", \"n\": 103, \"s\": \"text\"}, \"right\": null, \"n\": 1}}",
+        ]
+    );
+}
