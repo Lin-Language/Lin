@@ -1283,12 +1283,29 @@ pub(crate) fn needs_own_copy(from: &Type, to: &Type) -> bool {
         || crate::map_copy::sum_relayout(from, to)
         || crate::map_copy::sum_list_relayout(from, to).is_some()
         || crate::map_copy::tuple_relayout(from, to)
+        || function_slot(from, to).is_some()
+}
+
+/// The function type a slot of type `to` takes a `from` function as, where that needs a function that
+/// copies what passes through it: `to` itself, or the one function member of a union.
+fn function_slot<'a>(from: &Type, to: &'a Type) -> Option<&'a Type> {
+    let member = match to {
+        Type::Union(members) => {
+            let mut functions = members.iter().filter(|m| matches!(m, Type::Function { .. }));
+            functions.next().filter(|_| functions.next().is_none())?
+        }
+        _ => to,
+    };
+    crate::map_copy::function_copy(from, member).map(|_| member)
 }
 
 /// `t`, or a copy of it where it is a record going into other field types.
 pub(crate) fn copy_map_record(t: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> Temp {
     if !needs_own_copy(value_ty, slot_ty) {
         return t;
+    }
+    if function_slot(value_ty, slot_ty).is_some_and(|member| member != slot_ty) {
+        return coerce_to_slot_type(t, value_ty, slot_ty, builder);
     }
     // A field's type may spell a recursive sum one level expanded, which only its canonical form
     // shows to be a node.
@@ -1405,6 +1422,11 @@ pub(crate) fn narrowed_record_member(from: &Type, to: &Type) -> Option<Type> {
 /// differ (box concrete → union, or unbox union → concrete). Returns the (possibly new)
 /// temp; a no-op when representations match.
 pub(crate) fn coerce_to_slot_type(t: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> Temp {
+    if let Some(member) = function_slot(value_ty, slot_ty).filter(|member| *member != slot_ty) {
+        let copy = builder.alloc_temp(member.clone());
+        builder.emit(Instruction::Coerce { dst: copy, src: t, from_ty: value_ty.clone(), to_ty: member.clone() });
+        return coerce_to_slot_type(copy, member, slot_ty, builder);
+    }
     // A `Null`-typed value PRODUCED by an instruction (a call returning `Null`, a narrowed read) flowing into a
     // `S | Null` / `R | Null` slot: the slot's physical form is a raw nullable pointer, so widen it explicitly (the
     // conversion yields the null pointer) rather than letting the merge join a boxed-`Null` producer with the nullable

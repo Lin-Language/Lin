@@ -1488,6 +1488,7 @@ impl Checker {
                                 || t.is_self_referencing_record()
                                 || matches!(self.expand_named_aliases(t), Type::Union(_))
                                 || Type::sum_type_or_null(&self.expand_named_aliases(t))
+                                || typed_otherwise_as_function(&e.ty(), t)
                         }
                     };
                     if declared { t.clone() } else { e.ty() }
@@ -5407,7 +5408,9 @@ impl Checker {
                 // the literal a `{ Boolean }` struct, whose layout differs from the declared one.
                 || (sealed && (want.is_sealed_heap_field() || want.is_sealed_tagged_field()))
                 // A record for a `R | Null` field keeps that type: the field is read back as `R`.
-                || (!sealed && matches!(want, Type::Union(_)) && want.union_keeps_record_packed(&typed_val.ty())));
+                || (!sealed && matches!(want, Type::Union(_)) && want.union_keeps_record_packed(&typed_val.ty()))
+                // A function typed otherwise is converted where it enters the field.
+                || typed_otherwise_as_function(&typed_val.ty(), want));
         let field_ty = if use_want { want.clone() } else { typed_val.ty() };
         Ok((typed_val, field_ty))
     }
@@ -6251,6 +6254,21 @@ pub(crate) fn expected_field_needs_directing(ty: &Type) -> bool {
             expected_field_needs_directing(elem)
         }
         Type::FixedArray(elems) | Type::Union(elems) => elems.iter().any(expected_field_needs_directing),
+        // A function that passes records, so that the literal is typed with the field's function type
+        // and the function is converted to it.
+        Type::Function { params, ret, opaque: false, .. } => {
+            params.iter().chain([ret.as_ref()]).any(passes_record)
+        }
+        _ => false,
+    }
+}
+
+fn passes_record(ty: &Type) -> bool {
+    match ty {
+        Type::Object { .. } | Type::Named(_) => true,
+        Type::Array(elem) => passes_record(elem),
+        Type::Map { value, .. } => passes_record(value),
+        Type::FixedArray(elems) | Type::Union(elems) => elems.iter().any(passes_record),
         _ => false,
     }
 }
@@ -7164,4 +7182,27 @@ impl Written {
             _ => Written::Other,
         }
     }
+}
+
+/// Whether `value` is a function whose parameters or return differ from those of the function `want`
+/// holds.
+fn typed_otherwise_as_function(value: &Type, want: &Type) -> bool {
+    let want = match want {
+        Type::Union(members) => {
+            let mut functions = members.iter().filter(|m| matches!(m, Type::Function { .. }));
+            match (functions.next(), functions.next()) {
+                (Some(only), None) => only,
+                _ => return false,
+            }
+        }
+        _ => want,
+    };
+    let (
+        Type::Function { params: have, ret: made, opaque: false, .. },
+        Type::Function { params, ret, opaque: false, .. },
+    ) = (value, want)
+    else {
+        return false;
+    };
+    (have != params || made != ret) && !want.contains_type_var() && !value.contains_type_var()
 }
