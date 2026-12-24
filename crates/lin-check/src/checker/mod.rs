@@ -1179,6 +1179,12 @@ impl Checker {
                 matches!(expanded, Type::Object { .. }).then_some((id, expanded))
             })
             .collect();
+        for (id, expanded) in &records {
+            if Type::register_record_name(id) {
+                let key = format!("{}{}", crate::types::RECORD_NAME_PREFIX, id);
+                self.own_sum_aliases.push((key, expanded.clone()));
+            }
+        }
         let mut changed = true;
         while changed {
             changed = false;

@@ -871,7 +871,7 @@ impl Type {
     /// `is_sealed_tagged_field` for a type already known not to satisfy `is_sealed_field_legacy`
     /// (the legacy gate recurses through every nested sum, so it is not asked twice).
     fn is_sealed_tagged_field_unless_legacy(&self) -> bool {
-        if self.mentions_generic_or_named() {
+        if self.slot_form_unknown() {
             return false;
         }
         matches!(
@@ -886,6 +886,56 @@ impl Type {
                 | Type::Null
                 | Type::Object { .. }
         )
+    }
+
+    /// Whether a tagged slot cannot hold a `self` because its form is not known from the type: it
+    /// mentions a generic parameter or a `Named`, other than a record named as what a list or map
+    /// holds. A list or map is one runtime object whatever it holds, so `D[] | Null` fits a slot
+    /// although the record `D` is only a name.
+    fn slot_form_unknown(&self) -> bool {
+        match self {
+            Type::Array(_) | Type::Map { .. } => !self.holds_records_by_name(),
+            Type::Union(members) => members.iter().any(Type::slot_form_unknown),
+            _ => self.mentions_generic_or_named(),
+        }
+    }
+
+    /// Whether what `self` stands for in a list or map is a record, by name or written out, or a
+    /// type with no `Named` at all. Both spellings of a record must answer alike, or one record type
+    /// gets two layouts. A union of several types that recurses is neither: how its records are held
+    /// is decided with the union.
+    fn holds_records_by_name(&self) -> bool {
+        if !self.mentions_generic_or_named() {
+            return true;
+        }
+        match self {
+            Type::Named(name) => Type::is_record_name(name),
+            Type::Object { .. } => !self.mentions_generic(),
+            Type::Array(inner) => inner.holds_records_by_name(),
+            Type::Map { key, value, .. } => !key.mentions_generic_or_named() && value.holds_records_by_name(),
+            Type::Union(members) => {
+                let mut held = members.iter().filter(|m| !matches!(m, Type::Null));
+                matches!((held.next(), held.next()), (Some(one), None) if one.holds_records_by_name())
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `self` mentions a generic `TypeVar` anywhere in its structure.
+    fn mentions_generic(&self) -> bool {
+        match self {
+            Type::TypeVar(n) => *n != u32::MAX,
+            Type::Array(inner)
+            | Type::Iterator(inner)
+            | Type::Stream(inner)
+            | Type::Shared(inner)
+            | Type::Promise(inner) => inner.mentions_generic(),
+            Type::FixedArray(elems) | Type::Union(elems) | Type::Opaque(_, elems) => elems.iter().any(Type::mentions_generic),
+            Type::Object { fields, .. } => fields.values().any(Type::mentions_generic),
+            Type::Map { key, value, .. } => key.mentions_generic() || value.mentions_generic(),
+            Type::Function { params, ret, .. } => params.iter().any(Type::mentions_generic) || ret.mentions_generic(),
+            _ => false,
+        }
     }
 
     /// True when `AnyVal` appears anywhere in `self`'s structure.
@@ -1472,7 +1522,7 @@ impl Type {
                         }
                         continue;
                     }
-                    if !fty.is_sealed_field_legacy() && !is_recursive_child && !(sum_tagged_fields_enabled() && fty.is_sealed_tagged_field() && !fty.mentions_any_val()) {
+                    if !fty.is_sealed_field_legacy() && !is_recursive_child && !(sum_tagged_fields_enabled() && fty.is_sealed_tagged_field() && !fty.mentions_any_val() && !fty.mentions_generic_or_named()) {
                         return None;
                     }
                 }
@@ -1895,6 +1945,15 @@ impl Type {
             })
     }
 
+    /// Record that the declaration `name` is of a record type, sealable or not.
+    pub fn register_record_name(name: &str) -> bool {
+        RECORD_NAMES.with(|m| m.borrow_mut().insert(name.to_string()))
+    }
+
+    fn is_record_name(name: &str) -> bool {
+        RECORD_NAMES.with(|m| m.borrow().contains(name))
+    }
+
     /// `Named(name) | Null` is a boxed union, not a record pointer: `name` is a sum or union, or a
     /// record that cannot be sealed.
     pub fn is_boxed_alias_name(name: &str) -> bool {
@@ -2143,17 +2202,20 @@ impl Type {
     pub fn restore_sum_aliases(entries: &[(String, Type)]) {
         // Records first: a sum's gate may depend on a record alias (PERFORMANCE.md § Nullable record fields in sums).
         for (n, _) in entries {
+            if let Some(record) = n.strip_prefix(RECORD_NAME_PREFIX) {
+                Type::register_record_name(record);
+            }
             if let Some(boxed) = n.strip_prefix(BOXED_RECORD_PREFIX) {
                 Type::register_boxed_record(boxed);
             }
         }
         for (n, ty) in entries {
-            if matches!(ty, Type::Object { .. }) && !n.starts_with(BOXED_RECORD_PREFIX) {
+            if matches!(ty, Type::Object { .. }) && !n.starts_with(BOXED_RECORD_PREFIX) && !n.starts_with(RECORD_NAME_PREFIX) {
                 Type::insert_record_alias(n, ty);
             }
         }
         for (n, ty) in entries {
-            if n.starts_with(BOXED_RECORD_PREFIX) {
+            if n.starts_with(BOXED_RECORD_PREFIX) || n.starts_with(RECORD_NAME_PREFIX) {
                 continue;
             }
             if let Some(alias) = n.strip_prefix(ALIAS_BODY_PREFIX) {
@@ -2207,6 +2269,7 @@ impl Type {
         RECORD_ALIASES.with(|m| m.borrow_mut().clear());
         OPAQUE_IDS.with(|m| m.borrow_mut().clear());
         BOXED_RECORDS.with(|m| m.borrow_mut().clear());
+        RECORD_NAMES.with(|m| m.borrow_mut().clear());
     }
 
     /// The ordered discriminant values of an eligible sum `S` itself.
@@ -2322,6 +2385,9 @@ thread_local! {
     /// `Named(n) | Null` as a nullable record slot only when `n` is one of these.
     static RECORD_ALIASES: RefCell<std::collections::HashMap<String, Vec<IndexMap<String, Type>>>> =
         RefCell::new(std::collections::HashMap::new());
+    /// Names of every declared record type (`Type::register_record_name`).
+    static RECORD_NAMES: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
     /// Names of record types that cannot be sealed (`Type::register_boxed_record`).
     static BOXED_RECORDS: RefCell<std::collections::HashSet<String>> =
         RefCell::new(std::collections::HashSet::new());
@@ -2333,6 +2399,8 @@ pub const UNION_ALIAS_PREFIX: &str = "union:";
 pub(crate) const ALIAS_BODY_PREFIX: &str = "body:";
 /// Marks a `TypedModule.sum_aliases` entry that names a record type that cannot be sealed.
 pub(crate) const BOXED_RECORD_PREFIX: &str = "boxed:";
+/// Marks a `TypedModule.sum_aliases` entry that names a declared record type.
+pub(crate) const RECORD_NAME_PREFIX: &str = "record:";
 
 impl Type {
     /// Whether this type must be parenthesised as the operand of a postfix `[]` when displayed:

@@ -15185,7 +15185,7 @@ fn test_no_memory_for_another_stack_is_a_fault() {
     assert!(out.status.code() == Some(1) && stderr.contains("out of memory for the stack"), "{:?} {stderr}", out.status);
 }
 
-/// A recursive record with a field no sealed record holds (`D[] | Null`) is a map, so a
+/// A recursive record with a field no sealed record holds (`D[] | D`) is a map, so a
 /// `D | Null` field elsewhere is not a record pointer, however the two are declared (#1308).
 #[test]
 fn test_reference_to_a_boxed_recursive_record_in_either_declaration_order() {
@@ -15200,7 +15200,7 @@ fn test_reference_to_a_boxed_recursive_record_in_either_declaration_order() {
             "B" => r#"{ "back": null }"#,
             _ => r#"[{ "back": null }, 0]"#,
         };
-        for kids in ["D[] | Null", "D[] | String"] {
+        for kids in ["D[] | D | Null", "D[] | Null"] {
             let none = if kids.ends_with("Null") { "null" } else { r#""none""# };
             let b = r#"type B = { "back": D | Null }"#.to_string();
             let d = format!(r#"type D = {{ "n": Int32, "links": {holder}, "kids": {kids} }}"#);
@@ -15229,7 +15229,7 @@ fn test_three_mutually_recursive_records_with_a_boxed_one_in_every_order() {
     let decls = [
         r#"type A = { "b": B | Null, "n": Int32 }"#,
         r#"type B = { "c": C | Null, "n": Int32 }"#,
-        r#"type C = { "a": A | Null, "all": A[] | Null, "n": Int32 }"#,
+        r#"type C = { "a": A | Null, "all": A[] | A | Null, "n": Int32 }"#,
     ];
     for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
         let types = order.map(|i| decls[i]).join("\n");
@@ -15274,7 +15274,7 @@ fn test_reference_to_an_imported_boxed_recursive_record() {
     fs::write(
         dir.join("m.lin"),
         r#"export type B = { "back": D | Null }
-export type D = { "n": Int32, "links": B[], "kids": D[] | Null }
+export type D = { "n": Int32, "links": B[], "kids": D[] | D | Null }
 export val make = (): D =>
   val a: D = { "n": 5, "links": [], "kids": null }
   return { "n": 1, "links": [{ "back": a }], "kids": null }
@@ -15873,4 +15873,194 @@ print(x)
             assert!(fault.contains("cannot push a non-record value"), "{src}\n{fault}");
         }
     }
+}
+
+/// #1319: a list or map field that may be absent does not make a recursive record a map, and the
+/// container in the field stays the one that was stored.
+#[test]
+fn test_optional_lists_in_a_recursive_record_share_their_container() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { push, length } from "std/array"
+
+type D = { "v": Int32, "kids": D[] | Null, "by": { String: D } | Null, "alt": D[] | String }
+
+val leaf: D = { "v": 1, "kids": null, "by": null, "alt": "none" }
+val list: D[] = [leaf]
+val m: { String: D } = { "a": leaf }
+val t: D = { "v": 2, "kids": list, "by": m, "alt": list }
+list.push({ "v": 3, "kids": null, "by": null, "alt": "x" })
+val k = t["kids"]
+if k != null then
+  print(k.length())
+  k.push(leaf)
+  k[0]["v"] = 7
+print("${list.length()} ${leaf["v"]}")
+m["b"] = leaf
+val by = t["by"]
+if by != null then
+  by["c"] = leaf
+  print(by["b"])
+print(m["c"])
+t["kids"] = null
+print(t["kids"])
+val any: AnyVal = leaf
+if any is D then print("is D")
+print({ "v": 1, "kids": [1], "by": null, "alt": "" } is D)
+val back = D.fromJson(leaf)
+if back is Error then print(back) else print(back)
+"#,
+    );
+    let seven = r#"{"v": 7, "kids": null, "by": null, "alt": "none"}"#;
+    assert_eq!(out, ["2", "3 7", seven, seven, "null", "is D", "false", seven]);
+}
+
+#[test]
+fn test_an_untyped_write_into_an_optional_list_field_is_checked() {
+    for (write, field) in [(r#"any["kids"] = "text""#, "kids"), (r#"any["kids"][0]["v"] = "text""#, "v")] {
+        let err = run_expecting_fault(&format!(
+            r#"import {{ print }} from "std/io"
+type D = {{ "v": Int32, "kids": D[] | Null }}
+val d: D = {{ "v": 1, "kids": [{{ "v": 2, "kids": null }}] }}
+val any: AnyVal = d
+{write}
+print(d)
+"#
+        ));
+        assert!(err.contains(&format!("record field `{field}` is not of the field's type")), "{err}");
+    }
+}
+
+#[test]
+fn test_a_long_chain_through_an_optional_list_field_is_released() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+
+type D = { "v": Int32, "next": D[] | Null }
+
+var head: D = { "v": 0, "next": null }
+range(1, 200000).for(i => head = { "v": i, "next": [head] })
+print(head["v"])
+"#,
+    );
+    assert_eq!(out, ["199999"]);
+}
+
+/// Every order of `decls` that `keep` allows gives the same output (#1319).
+fn assert_every_declaration_order(decls: &[&str], keep: fn(&[&str]) -> bool, body: &str, expected: &[&str]) {
+    fn orders<'a>(rest: &[&'a str]) -> Vec<Vec<&'a str>> {
+        if rest.is_empty() {
+            return vec![Vec::new()];
+        }
+        let mut all = Vec::new();
+        for (i, first) in rest.iter().enumerate() {
+            let others: Vec<&str> = rest.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, d)| *d).collect();
+            for mut tail in orders(&others) {
+                tail.insert(0, first);
+                all.push(tail);
+            }
+        }
+        all
+    }
+    for order in orders(decls).into_iter().filter(|o| keep(o)) {
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ push, length }} from \"std/array\"\nimport {{ for, range }} from \"std/iter\"\n{}\n{body}",
+            order.join("\n")
+        );
+        assert_eq!(run(&src), expected, "{src}");
+    }
+}
+
+#[test]
+fn test_every_declaration_order_of_an_optional_list_of_a_union_that_recurses_by_its_name() {
+    assert_every_declaration_order(
+        &[
+        r#"type L = { "t": "l", "n": Int32 }"#,
+        r#"type N = { "t": "n", "c": E[] }"#,
+        r#"type E = L | N"#,
+        r#"type D = { "v": Int32, "kids": E[] | Null, "next": D[] | Null }"#,
+        ],
+        |o| o.iter().position(|d| d.starts_with("type N ")) < o.iter().position(|d| d.starts_with("type E ")),
+        r#"val leaf: E = { "t": "l", "n": 1 }
+val xs: E[] = [leaf]
+val d: D = { "v": 1, "kids": xs, "next": null }
+xs.push({ "t": "n", "c": [leaf] })
+val k = d["kids"]
+if k != null then
+  print(k.length())
+  val h = k[0]
+  if h is L then h["n"] = 7
+  k.push(leaf)
+val a: AnyVal = d
+a["kids"][0]["n"] = 8
+print(leaf)
+print(d)
+"#,
+        &[
+            r#"2"#,
+            r#"{"t": "l", "n": 8}"#,
+            r#"{"v": 1, "kids": [{"t": "l", "n": 8}, {"t": "n", "c": [{"t": "l", "n": 8}]}, {"t": "l", "n": 8}], "next": null}"#,
+        ],
+    );
+}
+
+#[test]
+fn test_every_declaration_order_of_a_record_of_a_sum_with_a_list_of_it() {
+    assert_every_declaration_order(
+        &[
+        r#"type D = { "o": { "z": 1 | 2 }, "n": 1 | 2, "in": E[] | Int32 }"#,
+        r#"type One = { "t": "one", "d": D }"#,
+        r#"type Two = { "t": "two", "v": Int32 }"#,
+        r#"type E = One | Two"#,
+        ],
+        |_| true,
+        r#"val wd = (d: D): Null =>
+  d["o"]["z"] = 2
+  d["n"] = 2
+  d["in"] = 5
+  return null
+val write = (s: E): Null =>
+  val d = s["d"]
+  if d != null then wd(d)
+  return null
+val once = (i: Int32): Null =>
+  val a: E = { "t": "one", "d": { "o": { "z": 1 }, "n": 1, "in": 1 } }
+  write(a)
+  if i == 0 then print(a)
+  return null
+range(0, 3).for(once)
+"#,
+        &[
+            r#"{"t": "one", "d": {"o": {"z": 2}, "n": 2, "in": 5}}"#,
+        ],
+    );
+}
+
+#[test]
+fn test_every_declaration_order_of_a_sum_variant_with_an_optional_list() {
+    assert_every_declaration_order(
+        &[
+        r#"type Num = { "t": "num", "v": Int32 }"#,
+        r#"type All = { "t": "all", "v": Int32, "c": E[] | Null, "d": E[][], "m": { String: E[] } }"#,
+        r#"type E = Num | All"#,
+        ],
+        |_| true,
+        r#"val n = (v: Int32): E => { "t": "num", "v": v }
+val f = (s: E): Null =>
+  if s is All then
+    val c = s["c"]
+    if c != null then
+      c[0] = n(50)
+      c.push(n(51))
+    s["d"][0][0] = n(60)
+    s["m"]["x"] = [n(70)]
+  print(s)
+  return null
+f({ "t": "all", "v": 1, "c": [n(1)], "d": [[n(2)]], "m": {} })
+"#,
+        &[
+            r#"{"t": "all", "v": 1, "c": [{"t": "num", "v": 50}, {"t": "num", "v": 51}], "d": [[{"t": "num", "v": 60}]], "m": {"x": [{"t": "num", "v": 70}]}}"#,
+        ],
+    );
 }
