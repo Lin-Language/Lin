@@ -13753,3 +13753,25 @@ show(d)
 "#);
     assert_eq!(out, vec!["1 x"]);
 }
+
+#[test]
+fn test_a_refused_call_on_a_map_held_record_names_the_differing_field_and_a_type_that_shares() {
+    let program = |param: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+type D = {{ "n": Int32, "x": "x" | "y", "in": D | Int32 }}
+type W = {{ "n": Int32, "x": String, "in": W | Int32 }}
+val poke = (w: {param}): Null =>
+  w["n"] = 77
+  return null
+val d: D = {{ "n": 1, "x": "x", "in": 7 }}
+poke(d)
+print(d["n"])
+"#
+        )
+    };
+    let err = run_expect_err(&program("W"));
+    assert!(err.contains("differs from `D` in `x`, `in`") && err.contains(r#"`w: { "n": Int32, "x": String }`"#), "{err}");
+    assert_eq!(run(&program(r#"{ "n": Int32, "x": String }"#)), vec!["77"]);
+}
