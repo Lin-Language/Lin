@@ -34,6 +34,11 @@ impl SideStack {
         crate::fault::runtime_fault("Runtime error: out of memory for the stack to walk a deeply nested value")
     }
 
+    /// The lowest usable address.
+    pub(crate) fn bottom(&self) -> usize {
+        self.0 as usize + GUARD
+    }
+
     /// Call `f` with this stack as the stack. A panic in `f` carries on from the caller's.
     pub(crate) unsafe fn run<F: FnOnce() -> R, R>(&self, f: F) -> R {
         let mut call: Call<F, R> = Call {

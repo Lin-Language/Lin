@@ -56,8 +56,6 @@ struct Cx {
     /// Where to record the lists to repack or mark if the whole value matches; null for a test or
     /// decode that changes nothing.
     plan: *mut Plan,
-    /// How many values the walk is inside.
-    depth: u32,
 }
 
 /// Read-only cursor over the descriptor blob. The blob is a static const global (never freed).
@@ -176,37 +174,35 @@ unsafe fn validate(
     if !matches!(tag_payload(value).0, TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE) {
         return validate_node(value, desc, node, path, cx);
     }
-    let cx = Cx { depth: cx.depth + 1, ..cx };
-    if cx.depth > 1 && cx.depth <= crate::deep::CYCLE_DEPTH {
-        return validate_node(value, desc, node, path, cx);
+    if crate::deep::stack_low() {
+        return validate_deep(value, desc, node, path, cx);
     }
-    validate_far(value, desc, node, path, cx)
+    validate_node(value, desc, node, path, cx)
 }
 
-/// [`validate`] for the outermost value and for those deep enough to be part of a cycle.
+/// [`validate`] for a value deep enough to be part of a cycle: a check that reaches a value again
+/// where it is already checking it takes it to pass.
+#[cold]
 #[inline(never)]
-unsafe fn validate_far(
+unsafe fn validate_deep(
     value: *const u8,
     desc: &Desc,
     node: usize,
     path: &mut String,
     cx: Cx,
 ) -> Result<(), String> {
-    // A check that reaches a value again where it is already checking it takes it to pass.
-    let mark = if cx.depth > crate::deep::CYCLE_DEPTH && tag_payload(value).0 != TAG_SUMNODE {
-        let Some(mark) = crate::deep::meet(value as *const TaggedVal, desc.base as usize + node) else {
-            return Ok(());
-        };
-        Some(mark)
-    } else {
-        None
-    };
-    let result = crate::deep::walk(|| validate_node(value, desc, node, path, cx));
-    if let Some(mark) = mark.filter(|_| result.is_err()) {
-        crate::deep::forget_since(mark);
+    if !crate::deep::room() {
+        return crate::deep::on_new_stack(|| validate(value, desc, node, path, cx));
     }
-    if cx.depth == 1 {
-        crate::deep::forget_met();
+    if tag_payload(value).0 == TAG_SUMNODE {
+        return validate_node(value, desc, node, path, cx);
+    }
+    let Some(mark) = crate::deep::meet(value as *const TaggedVal, desc.base as usize + node) else {
+        return Ok(());
+    };
+    let result = validate_node(value, desc, node, path, cx);
+    if result.is_err() {
+        crate::deep::forget_since(mark);
     }
     result
 }
@@ -928,32 +924,17 @@ pub(crate) unsafe fn decode(
     path: &mut String,
     in_map: bool,
 ) -> Result<Option<*mut u8>, String> {
-    let (mut _level, mut _open) = (None, None);
-    if !value.is_null() && matches!(*value, TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE) {
-        _level = crate::deep::shallow();
-        if _level.is_none() {
-            // Deep enough that the value may hold itself.
-            if crate::deep::stack_taken() {
-                return crate::deep::on_new_stack(|| decode(value, desc, node, path, in_map));
-            }
-            _open = Some(
-                crate::deep::open(tag_payload(value).1 as usize, desc.base as usize + node)
-                    .ok_or_else(|| format!("value at {} contains itself", path))?,
-            );
-            _level = Some(crate::deep::deeper());
+    // Held while the value is decoded, for one deep enough to be part of a cycle.
+    let mut _open = None;
+    if !value.is_null() && matches!(*value, TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE) && crate::deep::stack_low() {
+        if !crate::deep::room() {
+            return crate::deep::on_new_stack(|| decode(value, desc, node, path, in_map));
         }
+        _open = Some(
+            crate::deep::open(tag_payload(value).1 as usize, desc.base as usize + node)
+                .ok_or_else(|| format!("value at {} contains itself", path))?,
+        );
     }
-    decode_level(value, desc, node, path, in_map)
-}
-
-#[inline(always)]
-unsafe fn decode_level(
-    value: *const u8,
-    desc: &Desc,
-    node: usize,
-    path: &mut String,
-    in_map: bool,
-) -> Result<Option<*mut u8>, String> {
     // A PACKED record (`TAG_RECORD`: a typed or un-annotated record boxed to `AnyVal`) at ANY level is
     // decoded through its map view, so the numeric conversions (`3` -> `3.0`) and the structural
     // checks run as for wire data, and the result never aliases a differently laid-out struct. An
@@ -971,7 +952,7 @@ unsafe fn decode_level(
     }
     let wrapped = desc.u8_at(node) == KIND_CONV;
     let n = unwrap_node(desc, node);
-    let cx = Cx { is_mode: false, in_map, strict_int: false, checking: false, plan: std::ptr::null_mut(), depth: 0 };
+    let cx = Cx { is_mode: false, in_map, strict_int: false, checking: false, plan: std::ptr::null_mut() };
     if !wrapped && !in_map {
         validate(value, desc, n, path, cx)?;
         return Ok(None);
@@ -1023,7 +1004,7 @@ unsafe fn decode_map(
     }
     let val_off = desc.u32_at(n + 1) as usize;
     let needs = desc.u8_at(n + 5) != 0;
-    let vcx = Cx { is_mode: false, in_map: true, strict_int: false, checking: false, plan: std::ptr::null_mut(), depth: 0 };
+    let vcx = Cx { is_mode: false, in_map: true, strict_int: false, checking: false, plan: std::ptr::null_mut() };
     let (src, owned) = if tag == TAG_MAP {
         (payload as *const LinMap, false)
     } else {
@@ -1379,7 +1360,7 @@ unsafe fn decode_array(
     // element is a number of that kind, so validate in one pass and keep the original (zero-copy).
     if !fixed && !in_map && !arr.is_null() {
         if flat_tag(desc, desc.u32_at(n + 1) as usize) == Some((*arr).elem_tag) {
-            validate(value, desc, n, path, Cx { is_mode: false, in_map, strict_int: false, checking: false, plan: std::ptr::null_mut(), depth: 0 })?;
+            validate(value, desc, n, path, Cx { is_mode: false, in_map, strict_int: false, checking: false, plan: std::ptr::null_mut() })?;
             return Ok(None);
         }
     }
@@ -1455,7 +1436,7 @@ unsafe fn decode_object(
     in_map: bool,
 ) -> Result<Option<*mut u8>, String> {
     let (tag, payload) = tag_payload(value);
-    let cx = Cx { is_mode: false, in_map, strict_int: false, checking: false, plan: std::ptr::null_mut(), depth: 0 };
+    let cx = Cx { is_mode: false, in_map, strict_int: false, checking: false, plan: std::ptr::null_mut() };
     if tag != TAG_MAP {
         // A sealed record carries its own statically-correct field representations.
         validate(value, desc, n, path, cx)?;
@@ -1596,13 +1577,13 @@ pub unsafe extern "C-unwind" fn lin_matches_schema(value: *const u8, desc: *cons
 /// Whether `value`, which may hold itself, converts to the type of the descriptor `desc`, changing
 /// nothing.
 pub(crate) unsafe fn fits(value: &crate::tagged::TaggedVal, desc: *const u8) -> bool {
-    let cx = Cx { is_mode: false, in_map: false, strict_int: true, checking: false, plan: std::ptr::null_mut(), depth: 0 };
+    let cx = Cx { is_mode: false, in_map: false, strict_int: true, checking: false, plan: std::ptr::null_mut() };
     validate(value as *const _ as *const u8, &Desc { base: desc }, 0, &mut String::new(), cx).is_ok()
 }
 
 /// Whether `value` passes `is` for the node at `node`, changing nothing.
 pub(crate) unsafe fn is_test(value: *const u8, desc: &Desc, node: usize) -> bool {
-    let cx = Cx { is_mode: true, in_map: true, strict_int: false, checking: false, plan: std::ptr::null_mut(), depth: 0 };
+    let cx = Cx { is_mode: true, in_map: true, strict_int: false, checking: false, plan: std::ptr::null_mut() };
     validate(value, desc, node, &mut String::new(), cx).is_ok()
 }
 
@@ -1614,7 +1595,7 @@ pub(crate) unsafe fn holds(value: &crate::tagged::TaggedVal, desc: *const u8) ->
 unsafe fn is_matches(value: *const u8, desc: *const u8, plan: &mut Plan) -> bool {
     let d = Desc { base: desc };
     let mut p = String::new();
-    let cx = Cx { is_mode: true, in_map: true, strict_int: false, checking: false, plan, depth: 0 };
+    let cx = Cx { is_mode: true, in_map: true, strict_int: false, checking: false, plan };
     validate(value, &d, 0, &mut p, cx).is_ok() && !plan.conflicts()
 }
 
@@ -1658,7 +1639,7 @@ pub unsafe extern "C-unwind" fn lin_anyval_check(value: *const u8, desc: *const 
     if matches!(kind, KIND_ARRAY | KIND_FIXED) && tag != TAG_ARRAY {
         return;
     }
-    let cx = Cx { is_mode: false, in_map: false, strict_int: true, checking: true, plan: std::ptr::null_mut(), depth: 0 };
+    let cx = Cx { is_mode: false, in_map: false, strict_int: true, checking: true, plan: std::ptr::null_mut() };
     take_whole_float();
     let mut path = String::from("$");
     if let Err(problem) = validate(value, &desc, 0, &mut path, cx) {
