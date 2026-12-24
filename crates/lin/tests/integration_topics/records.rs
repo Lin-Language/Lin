@@ -15196,3 +15196,27 @@ main()
     );
     assert_eq!(out, ["816"]);
 }
+
+/// The same with constant fields, where the record became a constant and the write faulted (#1305).
+#[test]
+fn test_writing_a_constant_record_passed_through_a_self_call_does_not_fault() {
+    let out = run(
+        r#"import { print } from "std/io"
+
+val main = (): Null =>
+  var base: Int32 = 8
+  val f = (n: Int32, p: { "k": Int32 }): Int32 =>
+    if n == 0 then
+      p["k"] = p["k"] + base
+      return 0
+    val v = { "k": 3, "x": "only passed on" }
+    val before = v["k"]
+    f(n - 1, v) + 0
+    return before * 100 + v["k"]
+  print(f(1, { "k": 1 }))
+
+main()
+"#,
+    );
+    assert_eq!(out, ["311"]);
+}
