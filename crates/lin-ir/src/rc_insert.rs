@@ -1198,12 +1198,14 @@ fn only_passed_through(func: &LinFunction, block: &BasicBlock, value: Temp) -> b
         _ => false,
     };
     let mut read = false;
-    for b in &func.blocks {
+    let mut after_block = true;
+    // the value's own block comes first: what it runs after the value also runs before any successor
+    for b in std::iter::once(block).chain(func.blocks.iter().filter(|b| b.id != block.id)) {
         if crate::liveness::terminator_uses(&b.terminator).iter().any(|t| names.contains(t)) {
             return false;
         }
         let near = near_blocks.iter().any(|n| n.id == b.id);
-        let mut undisturbed = true;
+        let mut undisturbed = b.id == block.id || after_block;
         for i in &b.instructions {
             let used = crate::liveness::instr_use_def(i).0.iter().any(|t| names.contains(t))
                 || matches!(i, Instruction::Phi { incomings, .. } if incomings.iter().any(|(t, _)| names.contains(t)));
@@ -1216,6 +1218,9 @@ fn only_passed_through(func: &LinFunction, block: &BasicBlock, value: Temp) -> b
             undisturbed &= passes(i)
                 || field_of(i)
                 || matches!(i, Instruction::Phi { .. } | Instruction::Const { .. } | Instruction::DebugDeclare { .. });
+        }
+        if b.id == block.id {
+            after_block = undisturbed;
         }
     }
     read
@@ -3904,5 +3909,47 @@ fn retarget(func: &mut LinFunction, pred: BlockId, old: BlockId, new: BlockId) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rc_exact::tests::{blk, func};
+
+    /// `a["b"]["c"]["d"]` of a nullable `a["b"]`, with `after_test` run behind the null test of the joined record.
+    fn chain(after_test: Option<Instruction>) -> LinFunction {
+        let ty = Type::Null;
+        let read = |dst, object, field: &str| Instruction::FieldGet { dst: Temp(dst), object: Temp(object), field: field.into(), obj_ty: ty.clone(), result_ty: ty.clone() };
+        let null = |dst| Instruction::Const { dst: Temp(dst), val: Const::Null };
+        let is_null = |dst, lhs, rhs| Instruction::Binary { dst: Temp(dst), op: Op::Eq, lhs: Temp(lhs), rhs: Temp(rhs), operand_ty: ty.clone(), ty: Type::Bool };
+        let branch = |cond, then, other| Terminator::CondJump { cond: Temp(cond), then_block: BlockId(then), else_block: BlockId(other) };
+        let mut joined = vec![
+            Instruction::Phi { dst: Temp(4), ty: ty.clone(), incomings: vec![(Temp(5), BlockId(1)), (Temp(6), BlockId(2))] },
+            null(7),
+            is_null(8, 4, 7),
+        ];
+        joined.extend(after_test);
+        func(
+            vec![
+                blk(0, vec![read(1, 0, "b"), null(2), is_null(3, 1, 2)], branch(3, 1, 2)),
+                blk(1, vec![null(5)], Terminator::Jump(BlockId(3))),
+                blk(2, vec![read(6, 1, "c")], Terminator::Jump(BlockId(3))),
+                blk(3, joined, branch(8, 4, 5)),
+                blk(4, vec![], Terminator::Jump(BlockId(6))),
+                blk(5, vec![read(9, 4, "d")], Terminator::Jump(BlockId(6))),
+                blk(6, vec![], Terminator::Return(None)),
+            ],
+            vec![(Temp(0), ty.clone())],
+            vec![],
+            ty.clone(),
+        )
+    }
+
+    #[test]
+    fn a_chain_link_has_nothing_run_between_it_and_the_next_read() {
+        assert_eq!(borrowed_chain_links(&chain(None)), vec![(Temp(4), Temp(6))]);
+        let release = Instruction::Release { val: Temp(0), ty: Type::Null };
+        assert_eq!(borrowed_chain_links(&chain(Some(release))), vec![]);
     }
 }
