@@ -985,6 +985,13 @@ impl<'p, 'a> Analysis<'p, 'a> {
                 }
                 Lvl::None
             }
+            "lin_list_remove_at" | "lin_list_move_last" => {
+                if a0 == Lvl::Whole {
+                    self.violate(m, "elements are removed from or moved in it");
+                }
+                Lvl::None
+            }
+            "lin_list_insert_index" => Lvl::None,
             "lin_array_set" | "lin_object_set" => {
                 if a0 == Lvl::Whole {
                     self.violate(m, "an element or field of it is assigned");

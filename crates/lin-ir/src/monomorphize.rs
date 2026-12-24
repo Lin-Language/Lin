@@ -120,7 +120,7 @@ fn combinator_unsound_over_sealed(name: &str) -> bool {
 /// `receiver_mutator_over_boxed_indexed_array`. Projection-only combinators (`map`/`filter`/…) build
 /// a NEW result and never write through arg0, so they are NOT listed.
 fn is_receiver_inplace_mutator(name: &str) -> bool {
-    matches!(name, "push" | "set")
+    matches!(name, "push" | "set" | "pop" | "removeAt" | "insertAt")
 }
 
 /// A non-packed (boxed/AnyVal/union) array representation: the runtime value is a tagged `Object[]`/
@@ -3413,7 +3413,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     for (p, a) in params.iter().zip(args.iter()) {
                         lin_check::weak_anyval_bind(&p.ty, &a.ty(), &mut subs);
                     }
-                    if g.origin.as_deref() == Some("std/array") && g.name == "push" {
+                    if g.origin.as_deref() == Some("std/array") && matches!(g.name.as_str(), "push" | "insertAt") {
                         let ptys: Vec<Type> = params.iter().map(|p| p.ty.clone()).collect();
                         let atys: Vec<Type> = args.iter().map(|a| a.ty()).collect();
                         lin_check::dynamic_container_record_item_bind(&ptys, &atys, &mut subs);
