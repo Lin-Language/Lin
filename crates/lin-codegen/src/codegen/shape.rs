@@ -30,9 +30,13 @@ impl<'ctx> Codegen<'ctx> {
             match member {
                 Type::Null => accepts |= bits::NULL,
                 Type::Bool => accepts |= bits::BOOL,
-                Type::Str | Type::StrLit(_) => accepts |= bits::STRING,
+                Type::Str => accepts |= bits::STRING,
+                Type::StrLit(_) => accepts |= bits::STRING | bits::LITERAL,
                 Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8 | Type::UInt16 | Type::UInt32
                 | Type::UInt64 | Type::Float32 | Type::Float64 | Type::IntLit(_) => {
+                    if matches!(member, Type::IntLit(_)) {
+                        accepts |= bits::LITERAL;
+                    }
                     accepts |= bits::NUMBER;
                     let tag = match member {
                         Type::Int8 => TAG_INT8,
@@ -106,66 +110,9 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// A hash that two types share only when they hold the same values, or 0 when it cannot be told.
+    /// A recursive type hashes the same wherever its expansion starts.
     fn type_identity(ty: &Type) -> u64 {
-        use std::hash::{Hash, Hasher};
-        fn write(ty: &Type, seen: &mut Vec<String>, out: &mut String) -> bool {
-            let mut parts = |items: &[String], open: char, close: char| {
-                out.push(open);
-                out.push_str(&items.join(","));
-                out.push(close);
-            };
-            let each = |types: &mut dyn Iterator<Item = &Type>, seen: &mut Vec<String>| {
-                types
-                    .map(|t| {
-                        let mut s = String::new();
-                        write(t, seen, &mut s).then_some(s)
-                    })
-                    .collect::<Option<Vec<_>>>()
-            };
-            match ty {
-                Type::TypeVar(_) => false,
-                Type::Array(element) => each(&mut std::iter::once(&**element), seen).map(|e| parts(&e, '[', ']')).is_some(),
-                Type::Map { key, value, .. } => each(&mut [&**key, &**value].into_iter(), seen).map(|e| parts(&e, '<', '>')).is_some(),
-                Type::FixedArray(members) => each(&mut members.iter(), seen).map(|e| parts(&e, '(', ')')).is_some(),
-                Type::Union(members) => each(&mut members.iter(), seen)
-                    .map(|mut e| {
-                        e.sort_unstable();
-                        parts(&e, '|', '|')
-                    })
-                    .is_some(),
-                Type::Object { fields, .. } => {
-                    let mut names: Vec<&String> = fields.keys().collect();
-                    names.sort_unstable();
-                    each(&mut names.iter().map(|n| &fields[*n]), seen)
-                        .map(|types| {
-                            let fields: Vec<String> = names.iter().zip(types).map(|(n, t)| format!("{n:?}:{t}")).collect();
-                            parts(&fields, '{', '}')
-                        })
-                        .is_some()
-                }
-                Type::Named(name) if seen.contains(name) => {
-                    out.push_str(name);
-                    true
-                }
-                Type::Named(name) => {
-                    let Some(fields) = Type::named_record_fields(name) else { return false };
-                    seen.push(name.clone());
-                    out.push_str(name);
-                    write(&Type::object_sealing(fields), seen, out)
-                }
-                leaf => {
-                    out.push_str(&format!("{leaf:?}"));
-                    true
-                }
-            }
-        }
-        let mut key = String::new();
-        if !write(ty, &mut Vec::new(), &mut key) {
-            return 0;
-        }
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut hasher);
-        hasher.finish().max(1)
+        TypeGraph::default().identity(ty)
     }
 
     /// The shape of a type no shape describes: it accepts anything and states only which type it is.
@@ -278,7 +225,25 @@ impl<'ctx> Codegen<'ctx> {
     /// Stamp the shape of `ty` on the boxed value `boxed`, a `ty` crossing between typed code and a
     /// dynamic value.
     pub(crate) fn emit_shape_stamp(&mut self, boxed: BasicValueEnum<'ctx>, ty: &Type) {
-        if !boxed.is_pointer_value() || !Self::takes_a_shape(ty) {
+        if Self::takes_a_shape(ty) {
+            self.stamp(boxed, ty);
+        }
+    }
+
+    /// Stamp on `boxed`, a `ty` becoming an `AnyVal`, the type a record held as a map is declared as.
+    pub(crate) fn emit_record_stamp(&mut self, boxed: BasicValueEnum<'ctx>, ty: &Type) {
+        let body = match ty {
+            Type::Named(name) => Type::alias_body(name),
+            _ => None,
+        };
+        let record = body.as_ref().unwrap_or(ty);
+        if matches!(record, Type::Object { .. }) && Self::sealed_fields(record).is_none() && Self::has_shape(record) {
+            self.stamp(boxed, ty);
+        }
+    }
+
+    fn stamp(&mut self, boxed: BasicValueEnum<'ctx>, ty: &Type) {
+        if !boxed.is_pointer_value() {
             return;
         }
         let Some(shape) = self.shape_of(ty) else { return };
@@ -288,5 +253,124 @@ impl<'ctx> Codegen<'ctx> {
             self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
         );
         self.builder.call(stamp, &[boxed.into(), shape.into()], "");
+    }
+}
+
+/// A type as a finite graph: an alias is its body, and a union's members are its node's children.
+#[derive(Default)]
+struct TypeGraph {
+    nodes: Vec<(String, Vec<usize>)>,
+    index: std::collections::HashMap<String, usize>,
+}
+
+/// The label of a union node, whose hash is its sole member's when it has one.
+const UNION_LABEL: &str = "|";
+
+/// How many levels of a type its identity tells apart.
+const IDENTITY_DEPTH: usize = 32;
+
+impl TypeGraph {
+    fn identity(&mut self, ty: &Type) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let hash = |value: &(&str, &[u64])| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        };
+        let Some(root) = self.node(ty) else { return 0 };
+        let mut hashes: Vec<u64> = self.nodes.iter().map(|(label, _)| hash(&(label, &[]))).collect();
+        for _ in 0..IDENTITY_DEPTH {
+            hashes = self
+                .nodes
+                .iter()
+                .map(|(label, children)| {
+                    let mut below: Vec<u64> = children.iter().map(|&c| hashes[c]).collect();
+                    if label == UNION_LABEL {
+                        below.sort_unstable();
+                        below.dedup();
+                        if let [only] = below[..] {
+                            return only;
+                        }
+                    }
+                    hash(&(label, &below))
+                })
+                .collect();
+        }
+        hashes[root].max(1)
+    }
+
+    /// The node for `ty`, or `None` when part of it is unknown.
+    fn node(&mut self, ty: &Type) -> Option<usize> {
+        let key = format!("{ty:?}");
+        if let Some(&at) = self.index.get(&key) {
+            return Some(at);
+        }
+        if let Type::Named(name) = ty {
+            if let Some(body) = Type::alias_body(name).filter(|b| !matches!(b, Type::Union(_))) {
+                let at = self.node(&body)?;
+                self.index.insert(key, at);
+                return Some(at);
+            }
+        }
+        let at = self.nodes.len();
+        self.nodes.push((String::new(), Vec::new()));
+        self.index.insert(key, at);
+        let (label, parts): (String, Vec<&Type>) = match ty {
+            Type::TypeVar(_) => return None,
+            Type::Array(element) => ("[".into(), vec![&**element]),
+            Type::Map { key, value, .. } => ("<".into(), vec![&**key, &**value]),
+            Type::FixedArray(members) => ("(".into(), members.iter().collect()),
+            Type::Object { fields, .. } => {
+                let mut names: Vec<&String> = fields.keys().collect();
+                names.sort_unstable();
+                (format!("{{{names:?}"), names.iter().map(|n| &fields[*n]).collect())
+            }
+            Type::Union(_) | Type::Named(_) => (UNION_LABEL.into(), Vec::new()),
+            leaf => (format!("{leaf:?}"), Vec::new()),
+        };
+        let mut children = Vec::with_capacity(parts.len());
+        for part in parts {
+            children.push(self.node(part)?);
+        }
+        let label = match ty {
+            Type::Union(_) | Type::Named(_) => {
+                let mut members = Vec::new();
+                self.members(ty, &mut Vec::new(), &mut members);
+                for member in &members {
+                    children.push(self.node(member)?);
+                }
+                match ty {
+                    Type::Named(name) if members.is_empty() => name.clone(),
+                    _ => label,
+                }
+            }
+            _ => label,
+        };
+        self.nodes[at] = (label, children);
+        Some(at)
+    }
+
+    /// The members of a union, through any aliases of unions among them.
+    fn members(&self, ty: &Type, seen: &mut Vec<String>, out: &mut Vec<Type>) {
+        match ty {
+            Type::Union(members) => {
+                for member in members {
+                    match member {
+                        Type::Union(_) => self.members(member, seen, out),
+                        Type::Named(name) if matches!(Type::alias_body(name), Some(Type::Union(_))) => {
+                            self.members(member, seen, out)
+                        }
+                        _ => out.push(member.clone()),
+                    }
+                }
+            }
+            Type::Named(name) if !seen.contains(name) => {
+                if let Some(body) = Type::alias_body(name).filter(|b| matches!(b, Type::Union(_))) {
+                    seen.push(name.clone());
+                    self.members(&body, seen, out);
+                }
+            }
+            _ => {}
+        }
     }
 }

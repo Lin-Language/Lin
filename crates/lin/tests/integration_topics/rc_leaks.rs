@@ -12211,14 +12211,15 @@ print(round(7))
     let ir = build_ir(&prog(4));
     assert!(ir.contains("@lin_map_raw_value_words("), "the value read no longer uses stack storage");
     assert!(ir.contains("@lin_map_values("), "`values` of a union map boxes each value again");
-    // The function's closure wrappers are the only callers left.
+    // The function's closure entries are the only callers left.
     let mut function = "";
     for line in ir.lines() {
         if line.starts_with("define ") {
             function = line;
         }
         let calls = line.contains("call ") && line.contains("@\"values$");
-        assert!(!calls || function.contains("__cls_wrap") || function.contains("__cls_typed"), "a values() loop builds the list again: {line}");
+        let entry = function.contains("__cls_wrap") || function.contains("__cls_typed");
+        assert!(!calls || entry, "a values() loop builds the list again: {line}");
     }
     assert_no_per_call_leak(prog, "union_values_loop");
 }
@@ -12427,5 +12428,27 @@ print(range(0, {n}).map(i => f(i)).reduce("", (a, s) => s))
     assert_no_per_call_leak(prog, "list_at");
     if let Some(out) = run_asan_case(&prog(2), true, true) {
         assert_eq!(out, expected);
+    }
+}
+
+/// A value a global record was initialised with is immortal, so overwriting it must not be reported as
+/// a leak, in a program with no threads as well (#1235).
+#[test]
+fn replacing_a_value_held_by_an_imported_global_record_is_not_a_leak() {
+    let lib = r#"export val st: { "xs": Int32[], "s": String[] } = { "xs": [10, 20, 30], "s": ["a"] }
+export val swap = (n: Int32, x: Int32): Int32 =>
+  st["xs"] = [x, n]
+  st["s"] = ["b"]
+  return x + n
+export val swapper = swap(1,)
+"#;
+    let src = r#"import { print } from "std/io"
+import { swapper } from "./{LIB}"
+print(swapper(3))
+"#;
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case_lib(src, Some(lib), asan, asan) {
+            assert_eq!(out, vec!["4"], "asan={asan}");
+        }
     }
 }

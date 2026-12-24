@@ -375,13 +375,15 @@ impl Checker {
                     // above and stays native.)
                     Type::TypeVar(u32::MAX)
                 } else {
-                    return Err(Diagnostic::error(
+                    let mut error = Diagnostic::error(
                         span,
                         format!(
                             "Cannot apply operator {:?} to {} and {}",
                             op, left_ty, right_ty
                         ),
-                    ));
+                    );
+                    error.help = self.operand_help([(left, &left_ty), (right, &right_ty)], op == BinOp::Add);
+                    return Err(error);
                 }
             }
             BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => {
