@@ -55,6 +55,34 @@ pub fn sum_relayout(from: &Type, to: &Type) -> bool {
     Type::sum_type_or_null(&from) && Type::sum_type_or_null(&to) && !Type::same_sum_tags(&from, &to)
 }
 
+/// Whether a sum node going into `to`, a union not held as a node, has to be made a record of its
+/// own: a record `to` can be takes writes in a field that the node's record of the same keys cannot.
+pub fn sum_widens(from: &Type, to: &Type) -> bool {
+    let from = Type::sum_canon(from);
+    if !Type::sum_type_or_null(&from) || Type::sum_type_or_null(&Type::sum_canon(to)) {
+        return false;
+    }
+    let records = |t: &Type| match unfolded(t) {
+        Type::Union(members) => flat_members(&members)
+            .iter()
+            .filter_map(|m| match unfolded(m) {
+                Type::Object { fields, .. } => Some(fields),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let targets = records(to);
+    records(&from).iter().any(|s| {
+        targets.iter().any(|t| {
+            s.len() == t.len()
+                && t.keys().all(|k| s.contains_key(k))
+                && literal_fields_agree(s, t)
+                && t.iter().any(|(k, field)| !within(field, &s[k]))
+        })
+    })
+}
+
 /// Whether a tuple of `from` has to be made again to be a `to`: it holds records that `to` lays out
 /// differently, which would otherwise be copied afresh by every read.
 pub fn tuple_relayout(from: &Type, to: &Type) -> bool {

@@ -1248,3 +1248,24 @@ fn a_record_held_as_a_map_is_shared_with_a_parameter_only_where_nothing_can_writ
         assert_eq!(run(&program), vec!["2"], "{program}");
     }
 }
+
+#[test]
+fn a_sum_converted_to_one_that_widens_a_variant_field_is_copied() {
+    let head = "import { print } from \"std/io\"\nimport { push } from \"std/array\"\ntype L = { \"t\": \"l\", \"v\": Int32 }\ntype N = { \"t\": \"n\", \"v\": Int32, \"c\": E[] }\ntype E = L | N\ntype WL = { \"t\": \"l\", \"v\": Int32 | String }\ntype W = WL | N\nval leaf: E = { \"t\": \"l\", \"v\": 5 }\nval none: W = { \"t\": \"n\", \"v\": 0, \"c\": [] }";
+    for bind in [
+        "val w: W = leaf",
+        "var w: W = leaf",
+        "val h: { \"g\": W } = { \"g\": leaf }\nval w = h[\"g\"]",
+        "val ws: W[] = [leaf]\nval w = ws[0]",
+        "val ws: W[] = []\nws.push(leaf)\nval w = ws[0]",
+        "val ws: { String: W } = { \"a\": leaf }\nval w = ws[\"a\"] ?? none",
+        "val f = (): W => leaf\nval w = f()",
+        "val e: E | Null = leaf\nval n: W | Null = e\nval w = n ?? none",
+    ] {
+        let program = format!("{head}\n{bind}\nif w is WL then w[\"v\"] = \"text\"\nif w is WL then print(w[\"v\"])\nif leaf is L then print(leaf[\"v\"] + 1)\n");
+        assert_eq!(run(&program), vec!["text", "6"], "{program}");
+    }
+    // Where every value of the wider type is one of the sum's, the record is the same one.
+    let shared = format!("{head}\nval w: E | String = leaf\nif w is L then w[\"v\"] = 8\nif leaf is L then print(leaf[\"v\"])\n");
+    assert_eq!(run(&shared), vec!["8"]);
+}

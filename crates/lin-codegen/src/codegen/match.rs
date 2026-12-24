@@ -492,6 +492,11 @@ impl<'ctx> Codegen<'ctx> {
                 return self.tuple_reprojected(val, from, to);
             }
         }
+        if lin_ir::map_copy::sum_widens(from_ty, to_ty) && val.is_pointer_value() {
+            if let Some(sum) = src_repr.sumnode_sum_ty().or_else(|| src_repr.nullable_sumnode_sum_ty()).cloned() {
+                return self.sum_to_own_record(val, &sum, llvm_fn);
+            }
+        }
         if let Some(element) = lin_ir::map_copy::sum_list_relayout(from_ty, to_ty) {
             return self.compile_sum_list_copy(val, element);
         }
@@ -507,6 +512,32 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         self.compile_ir_coerce(val, from_ty, to_ty)
+    }
+
+    /// The record of the node `val` as a map of its own, boxed, or `Null` for no node.
+    fn sum_to_own_record(
+        &mut self,
+        val: BasicValueEnum<'ctx>,
+        sum: &Type,
+        llvm_fn: inkwell::values::FunctionValue<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let entry = self.builder.get_insert_block().unwrap();
+        let made = self.context.append_basic_block(llvm_fn, "sum_record");
+        let done = self.context.append_basic_block(llvm_fn, "sum_record_done");
+        let address = self.builder.ptr_to_int(val.into_pointer_value(), i64_ty, "sum_record_p2i");
+        let absent = self.builder.int_compare(IntPredicate::EQ, address, i64_ty.const_zero(), "sum_record_isnull");
+        self.builder.conditional_branch(absent, done, made);
+        self.builder.position_at_end(made);
+        let map = self.sumnode_materialize_shallow(val, sum);
+        let boxed = self.builder.call(self.rt.box_map, &[map.into()], "sum_record_box").try_as_basic_value().unwrap_basic();
+        let made = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(done);
+        self.builder.position_at_end(done);
+        let result = self.builder.phi(ptr_ty, "sum_record_value");
+        result.add_incoming(&[(&ptr_ty.const_null(), entry), (&boxed, made)]);
+        result.as_basic_value()
     }
 
     /// An owned copy of the record `val`, held as a map, in the form a `to_ty` slot takes.
