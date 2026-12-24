@@ -6098,3 +6098,43 @@ fn test_a_wrong_typed_write_into_a_generic_value_faults() {
         assert!(stderr.contains("Runtime error"), "{write}: {stderr}");
     }
 }
+
+#[test]
+fn test_a_write_into_a_generic_tagged_union_reaches_the_value() {
+    let prelude = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type A = { "t": "a", "n": Int32 }
+type B = { "t": "b", "n": Int32 }
+type S = A | B
+type H = { "f": S }
+"#;
+    let out = run(&format!(
+        r#"{prelude}val set = <T>(x: T): Null =>
+  var y = x
+  y["n"] = 5
+  return null
+val nested = <T>(x: T): Null =>
+  var y = x
+  y["f"]["n"] = 6
+  return null
+val s: S = {{ "t": "a", "n": 1 }}
+set(s)
+val opt: S | Null = {{ "t": "b", "n": 2 }}
+set(opt)
+val h: H = {{ "f": {{ "t": "a", "n": 3 }} }}
+nested(h)
+print("${{toString(s)}} ${{toString(opt)}} ${{toString(h)}}")
+"#
+    ));
+    assert_eq!(out, ["{\"t\": \"a\", \"n\": 5} {\"t\": \"b\", \"n\": 5} {\"f\": {\"t\": \"a\", \"n\": 6}}"]);
+    for (value, write) in [
+        ("val v: S = { \"t\": \"a\", \"n\": 1 }", "y[\"n\"] = \"x\""),
+        ("val v: S | Null = { \"t\": \"a\", \"n\": 1 }", "y[\"n\"] = \"x\""),
+        ("val v: H = { \"f\": { \"t\": \"a\", \"n\": 1 } }", "y[\"f\"][\"n\"] = \"x\""),
+    ] {
+        let stderr = run_expect_err(&format!(
+            "{prelude}val poke = <T>(x: T): Null =>\n  var y = x\n  {write}\n  return null\n{value}\npoke(v)\n"
+        ));
+        assert!(stderr.contains("Runtime error"), "{value}: {stderr}");
+    }
+}
