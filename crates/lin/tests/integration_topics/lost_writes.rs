@@ -693,6 +693,7 @@ fn test_a_write_to_a_narrowed_nullable_sum_variant_with_a_literal_field_is_warne
         "  val m: R[] = [g]\n  val d = m[0]\n  d[\"u\"] = NEW\n",
         "  val m: { String: R } = { \"k\": g }\n  val d = m[\"k\"]\n  if d != null then\n    d[\"u\"] = NEW\n",
         "  set(g)\n",
+        // An `AnyVal` holds the sum's node itself.
         "  val a: AnyVal = g\n  a[\"u\"] = NEW\n",
     ];
     for (field, old, new, printed) in
@@ -716,7 +717,8 @@ if last is R then
                 form.replace("NEW", new)
             );
             let (ok, text) = check(&src);
-            assert!(ok && text.contains("may"), "expected a warning only for:\n{src}\ngot: {text}");
+            let shared = form.contains("AnyVal");
+            assert!(ok && text.contains("may") != shared, "warning only where a copy may be made:\n{src}\ngot: {text}");
             assert_eq!(run(&src), &[printed, printed], "{src}");
         }
     }

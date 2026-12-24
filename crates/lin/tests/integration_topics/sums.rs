@@ -13736,6 +13736,7 @@ val g = h
 if g is R then
   val e: AnyVal = g
   e["u"] = 1
+  if e is R then e["u"] = e["u"] + 1
   val xs: AnyVal[] = [g]
   val x = xs[0]
   x["u"] = x["u"] + 1
@@ -13757,7 +13758,7 @@ match g
 print(h)
 "#
             );
-            assert_eq!(run(&src), vec![format!("{{\"type\": \"r\", \"u\": 7{value}}}")], "{other} {next}\n{src}");
+            assert_eq!(run(&src), vec![format!("{{\"type\": \"r\", \"u\": 8{value}}}")], "{other} {next}\n{src}");
             run_asan_case(&src, true, true);
         }
     }
