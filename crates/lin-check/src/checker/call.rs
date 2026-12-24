@@ -1412,8 +1412,12 @@ impl Checker {
                             arg,
                             Expr::StringLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..)
                         ) || matches!(arg, Expr::Array(elems, _, _) if !elems.is_empty());
+                        // The first argument too, where the expected result is what determined the param: a list
+                        // literal is new, so it can be built at the wider element type.
                         let literal_against_bound_param = literal_against_bound_param
-                            && i > 0
+                            && (i > 0
+                                || (matches!(arg, Expr::Array(..))
+                                    && matches!(orig_param_ty, Type::TypeVar(id) if seeds.contains_key(id))))
                             && param_ty.contains_type_var()
                             && substituted_param != *param_ty
                             && !super::expr::type_mentions_generic_tv(&substituted_param);
