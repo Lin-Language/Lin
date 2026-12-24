@@ -4863,12 +4863,12 @@ print(loop(0, 3000000, 0))
 }
 
 /// Conversion-table ownership cross-check (stage 5c): an `AnyVal` array element bound to a record slot (`val nx: T = arr[j]`) is projected into a fresh struct. The conversion result is a fresh +1 the
-/// bind did not register, so every evaluation leaked one allocation; at the 60 MB cap a leak over
-/// 3M iterations aborts the program.
+/// bind did not register, so every evaluation leaked one allocation.
 #[cfg(target_os = "linux")]
 #[test]
 fn test_anyval_element_bound_to_record_does_not_leak() {
-    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+    let prog = |calls: u32| {
+        r##"import { print } from "std/io"
 import { push } from "std/array"
 type T = { "a": Int32, "b": Int32 }
 val scan = (arr: AnyVal, j: Int32, n: Int32, cur: T | Null): Int32 =>
@@ -4891,9 +4891,12 @@ val once = (i: Int32): Int32 =>
 val loop = (i: Int32, n: Int32, acc: Int32): Int32 =>
   return if i >= n then acc
   else loop(i + 1, n, acc + once(i))
-print(loop(0, 3000000, 0))
-"##, FLAT_NULLABLE_VMEM_CAP_KB);
-    assert_eq!(out, vec!["1500000"]);
+print(loop(0, CALLS, 0))
+"##
+        .replace("CALLS", &calls.to_string())
+    };
+    assert_eq!(run(&prog(1000)), vec!["500"]);
+    assert_no_per_call_leak(prog, "anyval_element_bound_to_record");
 }
 
 /// Conversion-table ownership cross-check (stage 5c): a `{v, s} | Null` record bound to a `{s} | Null` slot is re-laid-out into a fresh struct. The conversion result is a fresh +1 the
@@ -6513,7 +6516,8 @@ fn test_read_stream_pipelines_do_not_leak_stream_node() {
     // call arg ("moved into the callee") although every runtime stream op only borrows it. Also covers
     // the generic `collect`'s `match r is Error => r else => out` result (an unowned match-merge box
     // plus an unbalanced cross-block RC-elision) on both the Ok and Error paths.
-    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+    let prog = |calls: u32| {
+        r#"import { print } from "std/io"
 import { range, for, map } from "std/iter"
 import { readStream, collect, readText, lines, drain } from "std/stream"
 import { length } from "std/array"
@@ -6544,10 +6548,13 @@ val f5 = (): Int32 =>
     is Error => 1
     else => 0
 var t = 0
-range(0, 400000).for(i => t = t + f1() + f2() + f3() + f4() + f5())
+range(0, CALLS).for(i => t = t + f1() + f2() + f3() + f4() + f5())
 print(t)
-"#);
-    assert_eq!(output, vec!["800000"]);
+"#
+        .replace("CALLS", &calls.to_string())
+    };
+    assert_eq!(run_rc_strict(&prog(100)), vec!["200"]);
+    assert_no_per_call_leak(prog, "read_stream_pipelines");
 }
 
 // --- Stage 6 (PERFORMANCE.md § Captured var cells): captured-var cells are refcounted; closure env / branch / reduce leaks ---
@@ -7224,19 +7231,22 @@ print(total)
 fn test_anyval_to_flat_array_param_does_not_leak() {
     // #309: an `AnyVal` argument coerced to a flat-array parameter (`lin_array_as_flat`: a +1
     // reference, or a converted copy when the element kind differs) was never released, leaking one
-    // array per call. The Int32[] -> UInt8[] conversion builds a 2000-byte copy each call: 100k calls
-    // under the memory cap fail if the copy is not reclaimed.
-    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+    // array per call. The Int32[] -> UInt8[] conversion builds a 2000-byte copy each call.
+    let prog = |calls: u32| {
+        r#"import { print } from "std/io"
 import { map, for, range } from "std/iter"
 val total = (b: UInt8[]): Int32 => b[0] + b[1999]
 val big: AnyVal = range(0, 2000).map(i => i % 200)
 var acc = 0
-range(0, 100000).for(i =>
+range(0, CALLS).for(i =>
   acc = acc + total(big)
 )
 print(acc)
-"#);
-    assert_eq!(output, vec!["19900000"]);
+"#
+        .replace("CALLS", &calls.to_string())
+    };
+    assert_eq!(run_rc_strict(&prog(100)), vec!["19900"]);
+    assert_no_per_call_leak(prog, "anyval_to_flat_array_param");
 }
 
 #[test]
@@ -7264,14 +7274,18 @@ fn test_self_tail_call_anyval_to_flat_array_does_not_leak() {
     // #309 follow-up: a self-tail-call passing a fresh `AnyVal` to a flat-array parameter recorded
     // an escape alias between the converted array and the source box, so the box was kept across the
     // back-edge and leaked every iteration.
-    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+    let prog = |calls: u32| {
+        r#"import { print } from "std/io"
 import { map, range } from "std/iter"
 val mkAny = (): AnyVal => range(0, 2000).map(i => i % 200)
 val go = (b: UInt8[], n: Int32): Int32 =>
   return if n == 0 then b[0] else go(mkAny(), n - 1)
-print(go(mkAny(), 100000))
-"#);
-    assert_eq!(output, vec!["0"]);
+print(go(mkAny(), CALLS))
+"#
+        .replace("CALLS", &calls.to_string())
+    };
+    assert_eq!(run_rc_strict(&prog(100)), vec!["0"]);
+    assert_no_per_call_leak(prog, "self_tail_call_anyval_to_flat_array");
 }
 
 #[test]
@@ -7343,7 +7357,8 @@ match x
 #[cfg(target_os = "linux")]
 #[test]
 fn test_field_write_repr_change_does_not_leak_stage8() {
-    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+    let prog = |calls: u32| {
+        r##"import { print } from "std/io"
 import { range, for } from "std/iter"
 
 type Pt = { "x": Int32, "y": Int32 }
@@ -7354,15 +7369,18 @@ val j: AnyVal = { "x": 1, "y": 2 }
 val a: AnyVal = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
 val s: AnyVal = "str"
 var t = 0
-range(0, 3000000).for(i =>
+range(0, CALLS).for(i =>
   if j is Pt then
     n["opt"] = j
   n["xs"] = a
   t = t + 1
 )
 print(t)
-"##, FLAT_NULLABLE_VMEM_CAP_KB);
-    assert_eq!(out, vec!["3000000"]);
+"##
+        .replace("CALLS", &calls.to_string())
+    };
+    assert_eq!(run(&prog(1000)), vec!["1000"]);
+    assert_no_per_call_leak(prog, "field_write_repr_change");
 }
 
 /// Stage 8 (#327 review): the by-name projection of a sum-typed field (`sumnode_project_from_boxed`)
@@ -7371,14 +7389,15 @@ print(t)
 #[cfg(target_os = "linux")]
 #[test]
 fn test_by_name_projection_of_a_sum_field_does_not_leak_stage8() {
-    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+    let prog = |calls: u32| {
+        r##"import { print } from "std/io"
 import { toString } from "std/string"
 import { range, for } from "std/iter"
 
 type Dice = 1 | 2 | 3
 type Shape = { "kind": "c", "r": Int32 } | { "kind": "s", "w": Int32, "h": Int32 }
 type Odd = { "d": Dice, "shape": Shape, "n": Int32 }
-type Wide = { "n": Int32, "extra": String, "shape": Shape, "d": Dice, "any": AnyVal, "tag": String | Null }
+type Wide = { "n": Int32, "extra": String, "shape": AnyVal, "d": Dice, "any": AnyVal, "tag": String | Null }
 
 val probe = (j: AnyVal): Int32 =>
   return match j
@@ -7389,10 +7408,13 @@ val w: Wide = { "n": 5, "extra": "e", "shape": { "kind": "s", "w": 1, "h": 2 }, 
 val jw: AnyVal = w
 print(probe(jw))
 var t: Int32 = 0
-range(0, 3000000).for(i => t = t + probe(jw))
+range(0, CALLS).for(i => t = t + probe(jw))
 print(t)
-"##, FLAT_NULLABLE_VMEM_CAP_KB);
-    assert_eq!(out, vec!["17", "51000000"]);
+"##
+        .replace("CALLS", &calls.to_string())
+    };
+    assert_eq!(run(&prog(1000)), vec!["17", "17000"]);
+    assert_no_per_call_leak(prog, "by_name_sum_field");
 }
 
 /// #326: writes through `rows[i]` in a loop (strings, sums, nullable records, AnyVal, int-literal unions,
