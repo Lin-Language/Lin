@@ -139,7 +139,7 @@ fn int_range(number: u8) -> Option<(i128, i128)> {
 }
 
 /// The number `value` as the type `number`.
-unsafe fn conform_number(number: u8, value: &TaggedVal) -> Conformed {
+pub(crate) unsafe fn conform_number(number: u8, value: &TaggedVal) -> Conformed {
     let tag = boxed_tag(number);
     let payload = match int_range(number) {
         Some((lo, hi)) => match crate::decode::exact_int(value.tag, value.payload) {

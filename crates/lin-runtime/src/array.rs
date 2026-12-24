@@ -1399,7 +1399,10 @@ pub unsafe extern "C-unwind" fn lin_push_dyn(arr: *mut LinArray, tagged: *const 
             tagged = &value.0;
         }
     } else if (*arr).elem_tag != 0xFF {
-        check_flat_value((*arr).elem_tag, tagged);
+        converted = check_flat_value((*arr).elem_tag, tagged);
+        if let Some(value) = &converted {
+            tagged = &value.0;
+        }
     }
     let elem_tag = (*arr).elem_tag;
     #[cfg(feature = "shared-rc")]
@@ -1721,12 +1724,19 @@ fn flat_set_value_name(tag: u8) -> &'static str {
 /// Arrays are shared by pointer and a statically typed `Int32[]` alias reads/writes the buffer inline
 /// as raw scalars, so a packed array's representation must never change (widening in
 /// place corrupted the alias, even when the array looked unshared).
-unsafe fn check_flat_value(elem_tag: u8, tagged: *const crate::tagged::TaggedVal) {
+///
+/// Returns the value to store where the array's stores do not read it as it is. A float an integer
+/// array takes has to be whole and in range.
+unsafe fn check_flat_value(elem_tag: u8, tagged: *const crate::tagged::TaggedVal) -> Option<crate::shape::Owned> {
     use crate::tagged::*;
     let vtag = if tagged.is_null() { TAG_NULL } else { (*tagged).tag };
     let range: (i128, i128) = match elem_tag {
-        TAG_BOOL if vtag == TAG_BOOL => return,
-        TAG_FLOAT32 | TAG_FLOAT64 if is_number_tag(vtag) => return,
+        TAG_BOOL if vtag == TAG_BOOL => return None,
+        TAG_FLOAT32 | TAG_FLOAT64 if matches!(vtag, TAG_FLOAT32 | TAG_FLOAT64 | TAG_INT32) => return None,
+        TAG_FLOAT32 | TAG_FLOAT64 if is_number_tag(vtag) => {
+            let number = crate::decode::exact_int(vtag, (*tagged).payload).unwrap_or(0) as f64;
+            return Some(crate::shape::Owned::new(TAG_FLOAT64, number.to_bits()));
+        }
         TAG_INT8 => (i8::MIN as i128, i8::MAX as i128),
         TAG_INT16 => (i16::MIN as i128, i16::MAX as i128),
         TAG_INT32 => (i32::MIN as i128, i32::MAX as i128),
@@ -1736,13 +1746,19 @@ unsafe fn check_flat_value(elem_tag: u8, tagged: *const crate::tagged::TaggedVal
         TAG_UINT32 => (0, u32::MAX as i128),
         TAG_UINT64 => (0, u64::MAX as i128),
         TAG_BOOL | TAG_FLOAT32 | TAG_FLOAT64 => (0, -1),
-        _ => return,
+        _ => return None,
     };
+    if matches!(vtag, TAG_FLOAT32 | TAG_FLOAT64) && range.0 <= range.1 {
+        let number = crate::shape::conform_number(elem_tag, &*tagged).unwrap_or_else(|e| e.fault("list"));
+        return number.map(|n| crate::shape::Owned::new(TAG_INT64, n.0.payload));
+    }
     if is_number_tag(vtag) && range.0 <= range.1 {
         let payload = (*tagged).payload;
         match crate::decode::exact_int(vtag, payload) {
-            Some(v) if v >= range.0 && v <= range.1 => return,
-            Some(_) if !matches!(vtag, TAG_FLOAT32 | TAG_FLOAT64) => crate::fault::runtime_fault(&format!(
+            Some(v) if v >= range.0 && v <= range.1 => {
+                return (!matches!(vtag, TAG_INT32 | TAG_INT64)).then(|| crate::shape::Owned::new(TAG_INT64, v as u64));
+            }
+            Some(_) => crate::fault::runtime_fault(&format!(
                 "Runtime error: cannot store {} into a flat {} array",
                 crate::decode::number_text(vtag, payload), flat_set_value_name(elem_tag)
             )),
@@ -1765,26 +1781,16 @@ unsafe fn check_set(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::
     if needs_conforming(arr) {
         return crate::shape::conform_element(arr, Some(actual), tagged);
     }
-    check_flat_store(arr, tagged);
-    None
+    check_flat_store(arr, tagged)
 }
 
-/// Fault when a flat array cannot take `tagged`; a `set` has never taken a float into an integer
-/// array, whole or not.
-unsafe fn check_flat_store(arr: *const LinArray, tagged: *const crate::tagged::TaggedVal) {
-    use crate::tagged::{TAG_FLOAT32, TAG_FLOAT64, TAG_NULL};
+/// Fault when a flat array cannot take `tagged`, returning the integer to store for a whole float.
+unsafe fn check_flat_store(arr: *const LinArray, tagged: *const crate::tagged::TaggedVal) -> Option<crate::shape::Owned> {
     let et = (*arr).elem_tag;
     if matches!(et, 0xFF | SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG) {
-        return;
+        return None;
     }
-    check_flat_value(et, tagged);
-    let vtag = if tagged.is_null() { TAG_NULL } else { (*tagged).tag };
-    if matches!(vtag, TAG_FLOAT32 | TAG_FLOAT64) && !matches!(et, TAG_FLOAT32 | TAG_FLOAT64) {
-        crate::fault::runtime_fault(&format!(
-            "Runtime error: cannot store a {} into a flat {} array",
-            flat_set_value_name(vtag), flat_set_value_name(et)
-        ));
-    }
+    check_flat_value(et, tagged)
 }
 
 /// `check_flat_set_compatible` for a value known by its tag alone.
@@ -1794,6 +1800,15 @@ pub unsafe extern "C-unwind" fn lin_array_check_store(arr: *mut LinArray, idx: i
     let actual = write_index(arr, idx);
     if actual >= (*arr).len as i64 { lin_flat_array_oob(arr, idx) }
     let value = crate::tagged::TaggedVal { tag, _pad: [0; 7], payload: 0 };
+    // The caller stores the value as it is, so no float goes into an integer array here.
+    let float_into_integers = matches!(tag, crate::tagged::TAG_FLOAT32 | crate::tagged::TAG_FLOAT64)
+        && !matches!((*arr).elem_tag, crate::tagged::TAG_FLOAT32 | crate::tagged::TAG_FLOAT64 | 0xFF | SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG);
+    if float_into_integers {
+        crate::fault::runtime_fault(&format!(
+            "Runtime error: cannot store a {} into a flat {} array",
+            flat_set_value_name(tag), flat_set_value_name((*arr).elem_tag)
+        ));
+    }
     check_flat_store(arr, &value);
 }
 
@@ -2072,6 +2087,15 @@ unsafe fn array_store(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged
             TAG_UINT16 | TAG_INT16 => {
                 let v = match tag { TAG_INT32 => payload as i32, TAG_INT64 => payload as i32, TAG_FLOAT64 => f64::from_bits(payload) as i32, TAG_FLOAT32 => f32::from_bits(payload as u32) as i32, _ => 0 };
                 *((*arr).data as *mut u16).add(actual as usize) = v as u16;
+            }
+            TAG_UINT32 => {
+                *((*arr).data as *mut u32).add(actual as usize) = payload as u32;
+            }
+            TAG_UINT64 => {
+                *((*arr).data as *mut u64).add(actual as usize) = payload;
+            }
+            TAG_BOOL => {
+                *((*arr).data as *mut u8).add(actual as usize) = payload as u8;
             }
             _ => {}
         }
