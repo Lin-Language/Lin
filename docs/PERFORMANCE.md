@@ -764,6 +764,24 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Canonical `parseIso`.** `YYYY-MM-DDTHH:MM:SS[.mmm][Z]` is read by byte position; other text takes the splitting parser | stdlib `datetime.lin` | | 255 to 150 ns; the rest is the record in `DateTime \| Error` being built as a map |
 | **Tooling.** `lin test` compiles test files in parallel; the language server keeps checked imports and analyses cached across edits; the checker skips speculative re-checks of context-independent map spreads | `lin`, `lin-lsp`, `lin-check` | `2731d407`, `7c4a3923`, `1cf43bbc`, #54 | |
 
+#### Which CSV columns are interned
+
+2,000,000 rows of ten short columns, one of them unique (or repeating), before and after a column
+that almost always brings a new value stops being interned:
+
+| data | rows | instructions/row | peak MB |
+|---|---|---:|---:|
+| one unique column | dropped | 2866 to 2809 | 243 to 21 |
+| one unique column | all kept | not measured | 1095 to 996 |
+| only repeating columns | dropped | 2572 to 2580 | 19 to 19 |
+| only repeating columns | all kept | not measured | 934 to 934 |
+| repeats for 10,000 rows, then unique | dropped | 2864 to 2808 | 243 to 21 |
+| repeats for 10,000 rows, then unique | all kept | not measured | 1096 to 998 |
+
+With the unique column the median wall time of dropping the rows went from 0.55 s to 0.22 s.
+A column whose values only come back after more than about 32,000 rows also stops being interned,
+so rows kept from it each hold their own copy.
+
 ### 2.11 Whole-program facts
 
 #### Immutability inference

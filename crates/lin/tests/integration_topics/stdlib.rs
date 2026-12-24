@@ -4543,6 +4543,138 @@ ids.for(id => print(id))
     }
 }
 
+/// Rows and fields of a column that has stopped interning are ordinary counted strings: they are
+/// taken across threads in both directions, held in each kind of shared value, used as keys, and
+/// read after their reader has gone.
+#[test]
+fn test_csv_counted_values_cross_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    // A unique column stops interning at row 28,928, so the later picked rows hold counted strings.
+    let path = dir.path().join("unique.csv");
+    let mut text = String::from("id,kind\n");
+    for i in 0..45_000 {
+        text.push_str(&format!("id-{i},k{}\n", i % 3));
+    }
+    std::fs::write(&path, text).unwrap();
+
+    let program = |rounds: usize| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ readStream, promise }} from "std/stream"
+import {{ recordRows }} from "std/csv"
+import {{ for, map, filter, range }} from "std/iter"
+import {{ push }} from "std/array"
+import {{ keys }} from "std/object"
+import {{ join }} from "std/string"
+import {{ async, await, worker, request, message, close, Worker, shared, get, set, withLock, frozen }} from "std/async"
+
+type Row = {{ String: String }}
+
+val picked = (id: String): Boolean =>
+  return id == "id-0" || id == "id-28000" || id == "id-30000" || id == "id-37000" || id == "id-44999"
+
+val show = (r: Row): String => "${{r["id"] ?? ""}},${{r["kind"] ?? ""}}"
+val showAll = (rs: Row[]): String => rs.map(show).join(" ")
+
+// Each reader is gone when these return.
+val rows = (): Row[] =>
+  val out: Row[] = []
+  readStream("{path}").recordRows().for(r => if picked(r["id"] ?? "") then out.push(r))
+  return out
+val ids = (): String[] =>
+  val out: String[] = []
+  readStream("{path}").recordRows().for(r => if picked(r["id"] ?? "") then out.push(r["id"] ?? ""))
+  return out
+val byId = (rs: Row[]): {{ String: Row }} =>
+  val out: {{ String: Row }} = {{}}
+  rs.for(r => out[r["id"] ?? ""] = r)
+  return out
+
+val here = rows()
+print(showAll(here))
+
+// Made on a thread that has ended.
+val madeRows = await(async(() => rows()))
+if madeRows is Error then print("failed") else print(showAll(madeRows))
+val madeIds = await(async(() => ids()))
+if madeIds is Error then print("failed") else print(madeIds.join(" "))
+val madeIndex = await(async(() => frozen(byId(rows()))))
+if madeIndex is Error then print("failed") else print("${{keys(madeIndex).join(" ")}} ${{showAll(keys(madeIndex).map(k => madeIndex[k] ?? {{}}))}}")
+val cell = shared(here)
+val stored = await(async(() => set(cell, rows())))
+if stored is Error then print("failed") else print(showAll(get(cell)))
+
+// A pipeline driven on its own thread.
+val collected = shared([""])
+val piped = readStream("{path}").recordRows()
+  .map(r => r["id"] ?? "")
+  .filter(picked)
+  .map(id => collected.withLock(all => all.push(id)))
+  .promise()
+val done = await(piped)
+if done is Error then print("failed") else print(get(collected).join(" "))
+
+// Keeps every row it is sent and answers with all it holds.
+val keeping = (): Worker<Row, String> =>
+  val held: Row[] = []
+  return worker((r: Row): String =>
+    if (r["id"] ?? "") != "" then held.push(r)
+    return showAll(held)
+  , () => null)
+
+// Taken into a thread and back.
+val cross = (): Null =>
+  val joined = await(async(() => here.map(r => r["id"] ?? "").join(" ")))
+  if joined is Error then print("failed") else print(joined)
+  val index = byId(here)
+  val looked = await(async(() => keys(index).map(k => show(index[k] ?? {{}})).join(" ")))
+  if looked is Error then print("failed") else print(looked)
+
+  val echo = worker((r: Row): Row => r, () => null)
+  val ask = (r: Row): Null =>
+    val back = request(echo, r)
+    if back is Error then print("failed") else print(show(back))
+  here.for(ask)
+  close(echo)
+  val keeper = keeping()
+  here.for(r => message(keeper, r))
+  val all = request(keeper, {{}})
+  if all is Error then print("failed") else print(all)
+  close(keeper)
+
+  val box = shared(here)
+  val read = await(async(() => showAll(get(box))))
+  if read is Error then print("failed") else print(read)
+
+range(0, {rounds}).for(_ => cross())
+
+// Freezing makes the values themselves immortal, so it comes last.
+val still = frozen(here)
+val seen = await(async(() => showAll(still)))
+if seen is Error then print("failed") else print(seen)
+"#,
+            path = path.display(),
+        )
+    };
+
+    let numbers = [0, 28000, 30000, 37000, 44999];
+    let all = numbers.map(|i| format!("id-{i},k{}", i % 3)).join(" ");
+    let ids = numbers.map(|i| format!("id-{i}")).join(" ");
+    let mut expected = vec![all.clone(), all.clone(), ids.clone(), format!("{ids} {all}"), all.clone(), format!(" {ids}")];
+    expected.extend([ids.clone(), all.clone()]);
+    expected.extend(numbers.map(|i| format!("id-{i},k{}", i % 3)));
+    expected.extend([all.clone(), all.clone(), all.clone()]);
+
+    assert_eq!(run(&program(1)), expected);
+    // The same rows are read in both runs, so a value left behind by a crossing shows.
+    if let (Some(once), Some(often)) = (
+        live_allocs_with_leak_runtime(&program(1), "csv_counted_threads_once"),
+        live_allocs_with_leak_runtime(&program(11), "csv_counted_threads_often"),
+    ) {
+        assert!(often < once + 100, "{once} live after one round, {often} after eleven");
+    }
+}
+
 #[test]
 fn test_csv_row_maps_are_reused_when_dropped() {
     let dir = tempfile::tempdir().unwrap();
