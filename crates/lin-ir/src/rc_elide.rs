@@ -53,7 +53,7 @@
 //! Reference: Reinking et al., "Perceus: Garbage Free Reference Counting with
 //! Reuse", PLDI 2021.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use lin_check::types::Type;
 
@@ -954,6 +954,9 @@ pub(crate) struct Writes {
     /// the functions that may mutate or free heap memory a borrowed view could point into (a field or element store,
     /// a module-slot or cell write, a mutating or unaudited intrinsic, an opaque or unresolved call), closed over callers
     heap_mutators: HashSet<FuncId>,
+    /// the mutators that do nothing to the heap but store into the containers of some of their parameters, and
+    /// which parameters those are
+    stores_into: HashMap<FuncId, BTreeSet<usize>>,
     /// the functions of the module the analysis ran over
     known: HashSet<FuncId>,
     /// symbols of OTHER modules (imports) the whole-program analysis found unable to mutate the heap; empty unless the
@@ -1067,6 +1070,7 @@ impl Writes {
             set
         };
         let heap_mutators = close(heap_seed);
+        let stores_into = Self::param_stores(module, &resolve, &heap_mutators, &imported_pure);
         let mut may_write = HashMap::new();
         let mut outside_writer = HashMap::new();
         for (key, seed) in direct {
@@ -1078,7 +1082,68 @@ impl Writes {
             may_write.insert(key, set);
             outside_writer.insert(key, flag);
         }
-        Writes { by_name, may_write, outside_writer, heap_mutators, known: module.functions.iter().map(|f| f.id).collect(), imported_pure, immutable: module.immutable.clone() }
+        Writes { by_name, may_write, outside_writer, heap_mutators, stores_into, known: module.functions.iter().map(|f| f.id).collect(), imported_pure, immutable: module.immutable.clone() }
+    }
+
+    /// The functions among `mutators` whose every effect on the heap is a store into a parameter's container
+    /// ([`crate::rc_insert::written_container`]), directly or through a call of another such function.
+    fn param_stores(module: &LinModule, resolve: &dyn Fn(&CallTarget) -> Option<FuncId>, mutators: &HashSet<FuncId>, imported_pure: &HashSet<String>) -> HashMap<FuncId, BTreeSet<usize>> {
+        let mut found: HashMap<FuncId, BTreeSet<usize>> = HashMap::new();
+        loop {
+            let before = found.len();
+            for f in module.functions.iter().filter(|f| mutators.contains(&f.id)) {
+                if found.contains_key(&f.id) {
+                    continue;
+                }
+                let instrs = || f.blocks.iter().flat_map(|b| b.instructions.iter());
+                let mut params: HashMap<Temp, usize> = f.params.iter().enumerate().map(|(i, (t, _))| (*t, i)).collect();
+                for i in instrs() {
+                    if let Instruction::Copy { dst, src, .. } | Instruction::Bind { dst, src, .. } = i {
+                        if let Some(p) = params.get(src).copied() {
+                            params.insert(*dst, p);
+                        }
+                    }
+                }
+                let mut stored = BTreeSet::new();
+                // a tail call may pass the parameters round, and store into others on its next turn
+                let tail_calls = f.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. }));
+                let only_stores = !tail_calls && instrs().all(|i| match i {
+                    Instruction::GlobalValSet { .. } | Instruction::CellSet { .. } => false,
+                    Instruction::Call { callee, args, .. } => match resolve(callee) {
+                        Some(g) if !mutators.contains(&g) => true,
+                        Some(g) => found.get(&g).is_some_and(|ps| {
+                            ps.iter().all(|p| args.get(*p).and_then(|a| params.get(a)).map(|own| stored.insert(*own)).is_some())
+                        }),
+                        None => matches!(callee, CallTarget::Named(n) if imported_pure.contains(n.as_str())) || crate::rc_insert::leaf_runtime_call(&f.temp_types, i),
+                    },
+                    _ => match crate::rc_insert::written_container(i) {
+                        Some(t) => params.get(&t).map(|p| stored.insert(*p)).is_some(),
+                        None => !matches!(i, Instruction::CallIntrinsic { .. }) || !crate::rc_insert::clobbers(&f.temp_types, i),
+                    },
+                });
+                if only_stores {
+                    found.insert(f.id, stored);
+                }
+            }
+            if found.len() == before {
+                return found;
+            }
+        }
+    }
+
+    /// The containers `instr` stores into, when storing is all it does to the heap: a store instruction, or a
+    /// call of a function that only stores into its arguments.
+    pub(crate) fn stored_containers(&self, instr: &Instruction) -> Vec<Temp> {
+        if let Some(t) = crate::rc_insert::written_container(instr) {
+            return vec![t];
+        }
+        let Instruction::Call { callee, args, .. } = instr else { return Vec::new() };
+        let target = match callee {
+            CallTarget::Direct(id) => Some(*id),
+            CallTarget::Named(n) => self.by_name.get(n).copied(),
+            CallTarget::Indirect(_) => None,
+        };
+        target.and_then(|g| self.stores_into.get(&g)).map_or_else(Vec::new, |ps| ps.iter().filter_map(|p| args.get(*p).copied()).collect())
     }
 
     /// Can this call neither mutate nor free memory a borrowed view into a container points at? A call of a function of
