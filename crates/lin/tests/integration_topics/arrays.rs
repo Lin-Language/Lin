@@ -11677,3 +11677,42 @@ run()
         r#"[{"id": 1}] [1, 2] ["a"]"#,
     ]);
 }
+
+#[test]
+fn test_steps_over_windows_of_a_number_list_in_either_storage() {
+    let json_path = workspace_root().join("target/window_storage.json");
+    let src = r#"import { print } from "std/io"
+import { writeFile, readJson } from "std/fs"
+import { toString } from "std/string"
+import { map, for, reduce, some, sliding, range } from "std/iter"
+import { chunk, sum } from "std/array"
+type Row = Float64[]
+val run = (xs: Float64[]): Null =>
+  var t = 0.0
+  xs.sliding(2).for(w => t = t + w[0] * 10.0 + w[1])
+  print(t)
+  print(xs.chunk(2).map(w => sum(w)))
+  print(xs.sliding(2).map(w => sum(w)).sum())
+  print(xs.sliding(2).map(w => w[1]).map(x => x * 2.0))
+  print(xs.sliding(3).reduce(0.0, (a, w) => a + sum(w)))
+  print(xs.sliding(3).some(w => w[0] == 2.5))
+  return null
+writeFile("JSONPATH", "{\"row\": [1.5, 2.5, 3.5, 4.5]}")
+val doc: AnyVal = readJson("JSONPATH")
+val raw: AnyVal = doc["row"]
+match raw
+  is Row => run(raw)
+  else => print("no row")
+run(range(0, 4).map(i => 1.5))
+run([])
+"#
+    .replace("JSONPATH", json_path.to_str().unwrap());
+    let expected = "85.5\n[4.0, 8.0]\n18.0\n[5.0, 7.0, 9.0]\n18.0\ntrue\n\
+                    49.5\n[3.0, 3.0]\n9.0\n[3.0, 3.0, 3.0]\n9.0\nfalse\n\
+                    0.0\n[]\n0.0\n[]\n0.0\nfalse";
+    let want: Vec<&str> = expected.split('\n').collect();
+    assert_eq!(run_rc_strict(&src), want);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, want);
+    }
+}
