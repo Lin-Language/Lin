@@ -52,7 +52,7 @@ pub(crate) fn allocates_fresh_result(i: &Intrinsic) -> bool {
             // frees -- comes back as the same static pointer, which is still safe to treat as fresh: nothing
             // ever frees or mutates it); `lin_worker_request` returns the worker thread's own reply value (a
             // plain scalar reply is the handler's owned box passed through uncopied, otherwise a deep copy)
-            | Async | Await | AwaitLast | Timeout | SharedNew | SharedGet | SharedWithLock | Request
+            | Async | AsyncLast | Await | AwaitLast | Timeout | SharedNew | SharedGet | SharedWithLock | Request | RequestLast
             // stream family, read against `stream.rs`: every adapter / sink builds a `StreamBox::new_boxed`; the
             // terminals return `alloc_tagged` data, `make_error_tagged` or null; `lin_tar_header` builds a new metadata object (never the entry it reads)
             | StreamRead | StreamTake | StreamDrop | StreamMap | StreamFilter | StreamTakeWhile | StreamDropWhile

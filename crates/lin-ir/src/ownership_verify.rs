@@ -230,7 +230,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // `pool.async(f)` 2-arg form is lin_pool_async_one(pool, thunk): pool read (Borrow), thunk
         // read+env-copied (Borrow). ret = a fresh LinPromise (boxed → Own). CONFIDENT (async_rt.rs
         // :202 lin_async_spawn, :653 lin_pool_async_one). A scalar pad in the 1-arg form is Borrow-safe.
-        Async => IntrinsicConv::new(vec![Borrow, Borrow], Own),
+        Async | AsyncLast => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // await(promise) → lin_await_promise(promise): reads the promise, joins its thread, and hands
         // the resolved TaggedVal* OUT (ownership transfers to caller). The promise itself is consumed
         // logically (its join handle is taken) but its box is freed by the caller's scope, not here —
@@ -296,10 +296,10 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // w.request(w, msg) → lin_worker_request(w, msg): reads the worker handle, DEEP-CLONES msg for
         // transfer (`lin_transfer_clone`) — both borrowed; ret = the reply (Own). CONFIDENT
         // (async_rt.rs:799).
-        Request => IntrinsicConv::new(vec![Borrow, Borrow], Own),
+        Request | RequestLast => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // w.message(w, msg) → lin_worker_message(w, msg): reads the worker, DEEP-CLONES msg — both
         // borrowed; ret = Null (void). CONFIDENT (async_rt.rs:818).
-        Message => IntrinsicConv::new(vec![Borrow, Borrow], Own),
+        Message | MessageLast => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // w.close(w) → lin_worker_close(w): reads the worker handle, releases the closures it RETAINED
         // in worker_new (internal balance, not the arg) — handle borrowed; ret = Null. CONFIDENT
         // (async_rt.rs:829).

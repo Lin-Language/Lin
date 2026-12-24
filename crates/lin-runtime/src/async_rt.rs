@@ -427,6 +427,17 @@ pub unsafe extern "C" fn lin_make_promise(value: *mut u8) -> *mut LinPromise {
 /// reaches here, and §24.2.1 allows it — running inline keeps it correct.)
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromise {
+    spawn_thunk(thunk, false)
+}
+
+/// `lin_async_spawn` where the caller releases its reference to `thunk` straight afterwards, so a
+/// capture that nothing else holds is moved to the thread instead of copied.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_async_spawn_last(thunk: *mut u8) -> *mut LinPromise {
+    spawn_thunk(thunk, true)
+}
+
+unsafe fn spawn_thunk(thunk: *mut u8, dying: bool) -> *mut LinPromise {
     crate::fault::install_quiet_fault_hook();
     if thunk.is_null() {
         return lin_make_promise(std::ptr::null_mut());
@@ -439,11 +450,7 @@ pub unsafe extern "C-unwind" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromi
     // Deep-copy the env so the worker owns a private graph (null env -> null, no copy needed). When
     // the env cannot be copied -- a non-transferable capture, or a captured value holding a Stream
     // that cannot cross (the partial copy is already released) -- run inline, the sound fallback.
-    let env_copy = if crate::transfer::env_is_transferable(env_ptr, cap_desc) {
-        crate::transfer::transfer_clone_env_checked(env_ptr, cap_desc).ok()
-    } else {
-        None
-    };
+    let env_copy = crate::transfer::spawn_env(thunk, env_ptr, cap_desc, dying);
     let Some(env_copy) = env_copy else {
         return run_thunk_inline(fn_ptr, env_ptr);
     };
@@ -927,18 +934,25 @@ pub unsafe extern "C" fn lin_thread_pool_new(n: i32) -> *mut LinThreadPool {
 /// `lin_async_spawn` but enqueues instead of spawning a fresh thread.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_pool_async_one(pool: *mut LinThreadPool, thunk: *mut u8) -> *mut LinPromise {
+    pool_thunk(pool, thunk, false)
+}
+
+/// `lin_pool_async_one` for a thunk the caller releases straight afterwards (see
+/// `lin_async_spawn_last`).
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_pool_async_one_last(pool: *mut LinThreadPool, thunk: *mut u8) -> *mut LinPromise {
+    pool_thunk(pool, thunk, true)
+}
+
+unsafe fn pool_thunk(pool: *mut LinThreadPool, thunk: *mut u8, dying: bool) -> *mut LinPromise {
     if pool.is_null() || thunk.is_null() {
-        return lin_async_spawn(thunk);
+        return spawn_thunk(thunk, dying);
     }
     let fn_ptr = *(thunk.add(8) as *const *mut u8);
     let env_ptr = *(thunk.add(16) as *const *mut u8);
     let cap_desc = *(thunk.add(40) as *const *const u8);
 
-    let env_copy = if crate::transfer::env_is_transferable(env_ptr, cap_desc) {
-        crate::transfer::transfer_clone_env_checked(env_ptr, cap_desc).ok()
-    } else {
-        None
-    };
+    let env_copy = crate::transfer::spawn_env(thunk, env_ptr, cap_desc, dying);
     let Some(env_copy) = env_copy else {
         return run_thunk_inline(fn_ptr, env_ptr);
     };
@@ -1182,11 +1196,23 @@ pub unsafe extern "C-unwind" fn lin_worker_new(
 /// a closed/dead worker returns an `Error` (§24.6.5).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_worker_request(worker: *mut LinWorker, msg: *mut u8) -> *mut u8 {
+    worker_request(worker, msg, false)
+}
+
+/// `lin_worker_request` where the caller releases the message straight afterwards, so a list or map
+/// that nothing else holds is moved to the worker instead of copied.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_worker_request_last(worker: *mut LinWorker, msg: *mut u8) -> *mut u8 {
+    worker_request(worker, msg, true)
+}
+
+unsafe fn worker_request(worker: *mut LinWorker, msg: *mut u8, dying: bool) -> *mut u8 {
     if worker.is_null() || (*worker).closed.load(std::sync::atomic::Ordering::Acquire) {
         return make_error_tagged("worker is closed");
     }
     // A message that cannot cross a thread boundary is an Error result (nothing is left allocated).
-    let msg_copy = match crate::transfer::transfer_clone_checked(msg as *const u8) {
+    let moved = dying.then(|| crate::transfer::take_contents(msg)).flatten();
+    let msg_copy = match moved.map_or_else(|| crate::transfer::transfer_clone_checked(msg as *const u8), Ok) {
         Ok(c) => c,
         Err(e) => return make_error_tagged(&e),
     };
@@ -1207,12 +1233,24 @@ pub unsafe extern "C-unwind" fn lin_worker_request(worker: *mut LinWorker, msg: 
 /// message is deep-copied for transfer. Sending to a closed worker is a no-op.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_worker_message(worker: *mut LinWorker, msg: *mut u8) {
+    worker_message(worker, msg, false)
+}
+
+/// `lin_worker_message` for a message the caller releases straight afterwards (see
+/// `lin_worker_request_last`).
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_worker_message_last(worker: *mut LinWorker, msg: *mut u8) {
+    worker_message(worker, msg, true)
+}
+
+unsafe fn worker_message(worker: *mut LinWorker, msg: *mut u8, dying: bool) {
     if worker.is_null() || (*worker).closed.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
     // `message` has no result to carry an Error, so a message that cannot cross faults (C-unwind, so
     // it reaches the surrounding boundary) -- before anything is queued, with no partial copy left.
-    let msg_copy = crate::transfer::lin_transfer_clone(msg as *const u8);
+    let moved = dying.then(|| crate::transfer::take_contents(msg)).flatten();
+    let msg_copy = moved.unwrap_or_else(|| crate::transfer::lin_transfer_clone(msg as *const u8));
     // A failed send, or one that raced `close` and is never read, is released by `MsgBox`'s drop.
     let _ = worker_send(worker, WorkerMsg::Message { msg: MsgBox(msg_copy) });
 }

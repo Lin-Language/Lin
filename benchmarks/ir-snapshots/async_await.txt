@@ -1,4 +1,5 @@
 async$Int32: lin_async_spawn=1 lin_box_promise=1
+async$Int32$last: lin_async_spawn_last=1 lin_box_promise=1
 await$Int32: lin_await_promise=1 lin_tagged_free_box=1 lin_unbox_promise=1
 await$Int32$last: lin_await_promise_last=1 lin_tagged_free_box=1 lin_unbox_promise=1
 main: lin_args_init=1 lin_box_str=1 lin_closure_release=3 lin_enable_store_sealing=1 lin_int_format=1 lin_string_release=1 lin_tagged_free_box=1

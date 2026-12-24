@@ -862,7 +862,7 @@ impl<'ctx> Codegen<'ctx> {
                         .try_as_basic_value().unwrap_basic()
                 }
             }
-            Intrinsic::Async => {
+            Intrinsic::Async | Intrinsic::AsyncLast => {
                 // async(thunk): hand the UNEVALUATED thunk closure to the runtime, which spawns
                 // an OS thread, deep-copies the captured env (Option C), runs the thunk inside a
                 // fault boundary, and returns a LinPromise*. The thunk may arrive boxed (a
@@ -877,15 +877,16 @@ impl<'ctx> Codegen<'ctx> {
                 let thunk = if Self::is_union_type(&thunk_ty) && thunk.is_pointer_value() {
                     self.builder.call(self.rt.unbox_ptr, &[thunk.into()], "ir_async_cls").try_as_basic_value().unwrap_basic()
                 } else { thunk };
+                let last = *intrinsic == Intrinsic::AsyncLast;
                 let raw = if args.len() >= 2 {
                     // pool.async(f): args[0] is the pool handle, boxed as TAG_HANDLE — unbox to
                     // the raw *LinThreadPool.
                     let pool = self.unbox_handle(args[0]);
-                    let pool_async_fn = self.get_or_declare_fn("lin_pool_async_one",
+                    let pool_async_fn = self.get_or_declare_fn(if last { "lin_pool_async_one_last" } else { "lin_pool_async_one" },
                         ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                     self.builder.call(pool_async_fn, &[pool.into(), thunk.into()], "ir_pool_async").try_as_basic_value().unwrap_basic()
                 } else {
-                    let spawn_fn = self.get_or_declare_fn("lin_async_spawn",
+                    let spawn_fn = self.get_or_declare_fn(if last { "lin_async_spawn_last" } else { "lin_async_spawn" },
                         ptr_ty.fn_type(&[ptr_ty.into()], false));
                     self.builder.call(spawn_fn, &[thunk.into()], "ir_async_spawn").try_as_basic_value().unwrap_basic()
                 };
@@ -1213,7 +1214,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
             }
             // w.request(msg) → lin_worker_request(w, boxed msg) → result (unboxed if concrete).
-            Intrinsic::Request => {
+            Intrinsic::Request | Intrinsic::RequestLast => {
                 let worker_boxed = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let worker = self.unbox_handle(worker_boxed);
                 let msg = args.get(1).copied().unwrap_or_else(|| ptr_ty.const_null().into());
@@ -1223,7 +1224,8 @@ impl<'ctx> Codegen<'ctx> {
                 // TaggedVal, and `lin_worker_request` requires a boxed value to deep-copy for transfer.
                 let msg_nr = Self::arg_is_raw_nullable_record(arg_reprs, 1);
                 let msg_ptr = self.box_arg_for_runtime(msg, &msg_ty, msg_nr);
-                let req_fn = self.get_or_declare_fn("lin_worker_request",
+                let req_fn = self.get_or_declare_fn(
+                    if *intrinsic == Intrinsic::RequestLast { "lin_worker_request_last" } else { "lin_worker_request" },
                     ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 let tagged = self.builder.call(req_fn, &[worker.into(), msg_ptr.into()], "ir_w_reply").try_as_basic_value().unwrap_basic();
                 self.release_materialised_sum_box(msg, msg_ptr, &msg_ty, msg_nr, arg_reprs.get(1));
@@ -1234,7 +1236,7 @@ impl<'ctx> Codegen<'ctx> {
                 } else { tagged }
             }
             // w.message(msg) → lin_worker_message(w, boxed msg) (void).
-            Intrinsic::Message => {
+            Intrinsic::Message | Intrinsic::MessageLast => {
                 let worker_boxed = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let worker = self.unbox_handle(worker_boxed);
                 let msg = args.get(1).copied().unwrap_or_else(|| ptr_ty.const_null().into());
@@ -1251,7 +1253,8 @@ impl<'ctx> Codegen<'ctx> {
                 // TypeVar / Named / Shared / Stream) is passed through unboxed.
                 let msg_nr = Self::arg_is_raw_nullable_record(arg_reprs, 1);
                 let msg_ptr = self.box_arg_for_runtime(msg, &msg_ty, msg_nr);
-                let msg_fn = self.get_or_declare_fn("lin_worker_message",
+                let msg_fn = self.get_or_declare_fn(
+                    if *intrinsic == Intrinsic::MessageLast { "lin_worker_message_last" } else { "lin_worker_message" },
                     self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 self.builder.call(msg_fn, &[worker.into(), msg_ptr.into()], "");
                 self.release_materialised_sum_box(msg, msg_ptr, &msg_ty, msg_nr, arg_reprs.get(1));

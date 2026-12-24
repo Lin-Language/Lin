@@ -373,6 +373,15 @@ fallback. The rule for when a borrowed view stays valid is in `COMPILER.md` § O
   `val`, a capture or a list element is not released there, and is copied. On 100,000 four-field records an await
   and the releases around it went from 2.9 ms to 1.7 ms, on 100,000 strings from 2.6 to 1.7, on a map of 100,000
   entries from 10 to 4; most of what is left is freeing the graph.
+- The same holds for what is sent. Where the next instruction releases the thunk given to `async` or `poolAsync`
+  (`async_last`), and the thunk has no other reference, a capture that nothing else holds any part of is moved out
+  of its env; where it releases the list or map given to `request` or `message`, the contents move to a new one and
+  the one about to be released is left empty. Anything else is copied: a value used again, a parameter, a module
+  `val`, an element of another value, a thunk run again (a loop, `retry`, `parallel`), a lone record. The gain is
+  less than the copy, because the other thread then frees the sender's graph, which costs more than freeing a copy
+  made a moment before. Hand-over cost (the program less the same one run on one thread), per 100 sends of 100,000
+  rows with a string: `request` 530 to 430 ms, `async` one at a time 480 to 475 ms; rows of four `Int32`: 244 to
+  210; eight lots of 25,000 rows in flight at once: 513 to 292.
 
 **Rejected.** Per-parameter borrow inference for function-typed parameters (built and deleted: the uniform
 convention needs nothing in signatures, indirect calls or boxed-ABI wrappers). A uniform fallback for values the
