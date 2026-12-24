@@ -1830,6 +1830,13 @@ impl<'ctx> Codegen<'ctx> {
                         return (v, fty.clone(), true);
                     }
                 }
+                // A sum node read into its own nullable type is the same pointer, borrowed.
+                if Self::field_slot(&src_fty) == FieldSlot::Ptr(PtrSlot::SumNode)
+                    && Self::nullable_sum_type(fty).is_some_and(|s| Type::same_sum_tags(&src_fty, &s))
+                {
+                    let node = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                    return (node, fty.clone(), false);
+                }
                 // A nullable record is held as a raw pointer, which a union slot cannot take as it is.
                 if Self::is_union_type(fty)
                     && Self::field_slot(fty).is_tagged()
