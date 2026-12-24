@@ -286,9 +286,11 @@ impl Checker {
                             typed_fields.push((key, slot, field_ty));
                         }
                         // Bind the rest slot if present
+                        let mut extra = Vec::new();
                         let rest_slot = if let Some(rest_name) = obj_rest {
                             self.check_shadowing(rest_name, *span);
-                            let slot = self.env.define(rest_name.clone(), Type::TypeVar(u32::MAX), false);
+                            let (slot, bind) = self.define_object_rest(rest_name, &ty, &typed_fields, *span);
+                            extra.extend(bind);
                             Some(slot)
                         } else {
                             None
@@ -301,7 +303,6 @@ impl Checker {
                             rest: rest_slot,
                             span: *span,
                         };
-                        let mut extra = Vec::new();
                         for (s, pat, nty) in nested {
                             self.bind_destructure_param(&pat, s, &nty, *span, &mut extra)?;
                         }
@@ -385,6 +386,9 @@ impl Checker {
                     self.binding_def_span_types.push((*name_span, ty.clone()));
                 }
                 let slot = self.bind_pattern(pattern, &ty, false)?;
+                if let (None, lin_parse::ast::Pattern::Ident(n, _)) = (type_ann, pattern) {
+                    self.carry_proofs(value, n);
+                }
                 let stmt_name = match pattern {
                     lin_parse::ast::Pattern::Ident(n, _) => Some(n.clone()),
                     _ => None,
@@ -416,6 +420,16 @@ impl Checker {
                 if type_ann.is_none() && matches!(&ty, Type::Array(e) if matches!(**e, Type::Array(_))) {
                     self.list_vals.insert(slot, value.clone());
                 }
+
+                let declared = match value {
+                    _ if type_ann.is_some() => Some(&ty),
+                    Expr::Function { return_type: Some(_), .. } => match &ty {
+                        Type::Function { ret, .. } => Some(ret.as_ref()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                self.note_declared_anyval(slot, declared, Some(&typed_value));
 
                 Ok(TypedStmt::Val {
                     slot,
@@ -474,12 +488,17 @@ impl Checker {
                 }
                 self.check_shadowing(name, *name_span);
                 let slot = self.env.define_at(name.clone(), ty.clone(), true, Some(*name_span));
+                if type_ann.is_none() {
+                    self.carry_proofs(value, name);
+                }
                 // Record the binding name span for LSP semantic colouring (function vs variable).
                 self.binding_def_span_types.push((*name_span, ty.clone()));
                 // Track mutable globals for the async var-capture check.
                 if self.function_scope_depths.is_empty() {
                     self.mutable_global_slots.insert(slot, name.clone());
                 }
+
+                self.note_declared_anyval(slot, type_ann.as_ref().map(|_| &ty), Some(&typed_value));
 
                 Ok(TypedStmt::Var {
                     slot,

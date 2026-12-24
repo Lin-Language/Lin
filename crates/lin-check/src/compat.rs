@@ -2253,6 +2253,11 @@ pub fn hidden_return(ret: Type, params: &[Type], bound: Option<&BoundReturn>) ->
     ret
 }
 
+/// True while the body of a function that declares a type parameter is being checked.
+pub(crate) fn in_generic_fn() -> bool {
+    RIGID_TYPE_PARAMS.with(|r| r.borrow().iter().any(|(i, _)| record_bound(*i).is_none()))
+}
+
 /// True while the body of a function with a hidden record parameter is being checked.
 pub(crate) fn in_hidden_record_fn() -> bool {
     RIGID_TYPE_PARAMS.with(|r| r.borrow().iter().any(|(i, _)| record_bound(*i).is_some()))

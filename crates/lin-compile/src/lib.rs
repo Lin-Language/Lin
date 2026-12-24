@@ -366,6 +366,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
     for m in imported_modules.values_mut() {
         lin_ir::lit_erase::erase_int_lit_unions(m);
     }
+    lin_check::types::Type::respell_record_registry(lin_ir::lit_erase::erase_type);
 
     // Surface any type-check warnings (e.g. exhaustiveness, did-you-mean) rendered against the
     // main module's source.
@@ -549,6 +550,13 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
             let copied = lin_ir::closure_spec::run(&mut ir_module, &callbacks, "");
             cg.set_copied_functions(copied);
         }
+        // Coverage reports the functions that never ran, so it keeps every one.
+        if !opts.coverage {
+            let mut imports: Vec<&mut lin_ir::LinModule> = staged.iter_mut().map(|(_, m)| m).collect();
+            lin_ir::ir::prune_unreachable(&ir_module, &mut imports);
+        }
+        let mut staged: Vec<(&String, lin_ir::LinModule)> =
+            staged.into_iter().map(|(path, ir)| (path, cg.prepare_import_ir(path, ir))).collect();
         // Representation-inference pass (repr.rs) — runs after monomorphize+lower and before every
         // ownership pass (box-shell resolution, rc_insert, rc_elide), so RC sees representation-stable
         // IR; the flat-nullable decision follows it directly. STAGE 3: stores the per-temp repr

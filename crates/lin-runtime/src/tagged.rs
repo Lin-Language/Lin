@@ -990,6 +990,47 @@ unsafe fn sort_perm_uniform_numeric(views: &[TaggedVal]) -> Option<Vec<u32>> {
     }
 }
 
+/// The bytes of each key where every one is a string.
+unsafe fn text_keys(views: &[TaggedVal]) -> Option<Vec<TextKey<'_>>> {
+    if !views.iter().all(|v| v.tag == TAG_STR) {
+        return None;
+    }
+    Some(views.iter().map(|v| TextKey::new(&*(v.payload as *const crate::string::LinString))).collect())
+}
+
+/// A text sort key, ordered as `lin_string_cmp` orders its string: by byte. The first eight bytes,
+/// held big-endian and padded with zeros, decide most comparisons without reading the string.
+struct TextKey<'a> {
+    head: u64,
+    text: &'a crate::string::LinString,
+}
+
+impl<'a> TextKey<'a> {
+    unsafe fn new(s: &'a crate::string::LinString) -> Self {
+        let bytes = std::slice::from_raw_parts(s.data.as_ptr(), s.len as usize);
+        let mut head = [0; 8];
+        let n = bytes.len().min(8);
+        head[..n].copy_from_slice(&bytes[..n]);
+        TextKey { head: u64::from_be_bytes(head), text: s }
+    }
+
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.head.cmp(&other.head).then_with(|| unsafe { self.bytes().cmp(other.bytes()) })
+    }
+
+    unsafe fn bytes(&self) -> &'a [u8] {
+        std::slice::from_raw_parts(self.text.data.as_ptr(), self.text.len as usize)
+    }
+}
+
+/// [`sort_perm_uniform_numeric`] for keys that are all strings.
+unsafe fn sort_perm_text(views: &[TaggedVal]) -> Option<Vec<u32>> {
+    let mut keyed: Vec<(TextKey<'_>, u32)> = text_keys(views)?.into_iter().zip(0..).collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(keyed.into_iter().map(|(_, i)| i).collect())
+}
+
 /// Below this many keys `sort_unstable` on the packed words beats the radix passes.
 const RADIX_MIN_LEN: usize = 1500;
 const RADIX_BITS: u32 = 11;
@@ -1192,7 +1233,7 @@ pub unsafe extern "C-unwind" fn lin_sort_perm(arr: *const crate::array::LinArray
         return out;
     }
     let views: Vec<TaggedVal> = (0..n).map(|i| sort_elem(arr, i)).collect();
-    if let Some(order) = sort_perm_uniform_numeric(&views) {
+    if let Some(order) = sort_perm_uniform_numeric(&views).or_else(|| sort_perm_text(&views)) {
         let out = crate::array::lin_flat_array_alloc_i32(n as u64);
         for i in order {
             crate::array::lin_flat_array_push_i32(out, i as i32);
@@ -1253,13 +1294,16 @@ pub unsafe extern "C-unwind" fn lin_sort_perm_first(
         }
         _ => {
             let views: Vec<TaggedVal> = (0..n).map(|i| sort_elem(arr, i)).collect();
-            first_in_order(n, count, &|a, b| {
-                lin_tagged_sort_cmp(
-                    &views[a] as *const TaggedVal as *const u8,
-                    &views[b] as *const TaggedVal as *const u8,
-                )
-                .cmp(&0)
-            })
+            match text_keys(&views) {
+                Some(keys) => first_in_order(n, count, &|a, b| keys[a].cmp(&keys[b])),
+                None => first_in_order(n, count, &|a, b| {
+                    lin_tagged_sort_cmp(
+                        &views[a] as *const TaggedVal as *const u8,
+                        &views[b] as *const TaggedVal as *const u8,
+                    )
+                    .cmp(&0)
+                }),
+            }
         }
     };
     let out = crate::array::lin_flat_array_alloc_i32(count as u64);
@@ -1541,6 +1585,23 @@ pub unsafe extern "C" fn lin_tagged_drop_value(tag: u64, payload: u64) {
         let tv = TaggedVal { tag: tag as u8, _pad: [0; 7], payload };
         release_payload(&tv);
     }
+}
+
+pub use lin_common::tags::OWNED_WORD;
+
+/// `lin_tagged_drop_value` for a borrowing read: only a value marked [`OWNED_WORD`] is released.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_drop_borrowed(tag: u64, payload: u64) {
+    if tag & OWNED_WORD != 0 {
+        lin_tagged_drop_value(tag, payload);
+    }
+}
+
+/// [`lin_tagged_drop_borrowed`] for words in storage (an unwind cleanup).
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_drop_borrowed_payload(p: *const u8) {
+    let words = p as *const TaggedWords;
+    lin_tagged_drop_borrowed((*words).tag, (*words).payload);
 }
 
 /// Release the payload of a box whose 16 bytes the caller owns as storage (a list element read into
