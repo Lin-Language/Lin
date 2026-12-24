@@ -1856,6 +1856,29 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
+    /// [`Codegen::sumnode_copy`] of a node that may be null, into a sum or a sum with `Null`.
+    pub(crate) fn sumnode_copy_or_null(&mut self, source: BasicValueEnum<'ctx>, sum: &Type) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        if !source.is_pointer_value() {
+            return ptr_ty.const_null().into();
+        }
+        let Some(inner) = Self::nullable_sum_type(sum) else { return self.sumnode_copy(source, sum) };
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let null_bb = self.builder.get_insert_block().unwrap();
+        let copy_bb = self.context.append_basic_block(llvm_fn, "sum_copy");
+        let merge_bb = self.context.append_basic_block(llvm_fn, "sum_copy_done");
+        let is_null = self.builder.build_is_null(source.into_pointer_value(), "sum_copy_isnull").unwrap();
+        self.builder.conditional_branch(is_null, merge_bb, copy_bb);
+        self.builder.position_at_end(copy_bb);
+        let copy = self.sumnode_copy(source, &inner);
+        let copy_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.phi(ptr_ty, "sum_copy_phi");
+        phi.add_incoming(&[(&ptr_ty.const_null(), null_bb), (&copy, copy_end)]);
+        phi.as_basic_value()
+    }
+
     /// A new node of `sum` holding what the node `source`, of another sum layout, holds, every sum
     /// inside it a new node too. A node reached twice is copied once. Returns a +1.
     pub(crate) fn sumnode_copy(&mut self, source: BasicValueEnum<'ctx>, sum: &Type) -> BasicValueEnum<'ctx> {
@@ -2317,6 +2340,12 @@ impl<'ctx> Codegen<'ctx> {
         // so the fresh struct must RETAIN each heap field (`already_owned = false`).
         if let Some(src_fields) = Self::sealed_scalar_fields(src_ty) {
             let src_fields = src_fields.clone();
+            // A record that can reach itself is copied by the walk that knows the records it has
+            // made, the first one included, so the copy keeps the source's shape.
+            if self.record_reproject_recurses(&src_fields, target_fields) {
+                let f = self.nullable_record_reproject_fn(&src_fields, target_fields);
+                return self.builder.call(f, &[src.into()], "nr_rp_root").try_as_basic_value().unwrap_basic();
+            }
             return self.project_fields(&FieldSource::Offsets { obj: src, src_fields: &src_fields }, target_fields);
         }
         // Source is a boxed object / AnyVal.

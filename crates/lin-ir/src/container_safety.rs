@@ -1780,7 +1780,29 @@ pub fn insert_checks(module: &mut TypedModule, imports: &HashMap<String, TypedMo
     }
     fn visit(e: &mut TypedExpr, checks: &[RuntimeCheck]) {
         lin_check::typed_ir::for_each_child_mut(e, &mut |c| visit(c, checks));
-        let TypedExpr::Call { args, .. } = e else { return };
+        // A function body that goes into its declared return as a copy says so, for the callers that
+        // inline the body.
+        if let TypedExpr::Function { body, ret_type, .. } = e {
+            let from = body.ty();
+            if crate::map_copy::map_record_copy(&from, ret_type).is_some() {
+                let span = body.span();
+                let value = std::mem::replace(body.as_mut(), TypedExpr::NullLit(span));
+                **body = TypedExpr::Coerce { expr: Box::new(value), from, to: ret_type.clone(), span };
+            }
+        }
+        let TypedExpr::Call { func, args, result_type, .. } = e else { return };
+        // A generic argument that may be handed back is taken at the type the call gives the result,
+        // which a function that is not specialised does not convert to itself.
+        if let Type::Function { params, ret, .. } = func.ty() {
+            for (a, p) in args.iter_mut().zip(&params) {
+                let from = a.ty();
+                if matches!(p, Type::TypeVar(n) if *n != u32::MAX) && *p == *ret && crate::map_copy::map_record_copy(&from, result_type).is_some() {
+                    let span = a.span();
+                    let value = std::mem::replace(a, TypedExpr::NullLit(span));
+                    *a = TypedExpr::Coerce { expr: Box::new(value), from, to: result_type.clone(), span };
+                }
+            }
+        }
         for a in args.iter_mut() {
             let span = strip_coerce(a).span();
             let Some(check) = checks.iter().find(|c| c.span == span) else { continue };
