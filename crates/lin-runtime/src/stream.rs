@@ -3486,6 +3486,53 @@ fn csv_specials(word: &[u8], delim: u64) -> u64 {
         | zeros(w ^ (ONES * b'\n' as u64))
 }
 
+/// The bytes `csv_block` looks at, and how far apart the bits of its result are.
+#[cfg(target_arch = "x86_64")]
+const CSV_BLOCK: (usize, u32) = (16, 1);
+#[cfg(target_arch = "aarch64")]
+const CSV_BLOCK: (usize, u32) = (16, 4);
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+const CSV_BLOCK: (usize, u32) = (8, 8);
+
+/// One bit for each delimiter, quote, CR or LF in the first `CSV_BLOCK` bytes of `block`: that of
+/// byte `i` is in the `i`th group of bits.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn csv_block(block: &[u8], delim: u8) -> u64 {
+    use std::arch::x86_64::*;
+    let block: &[u8; 16] = block.try_into().unwrap();
+    // SAFETY: SSE2 is part of x86-64, and the load is of the sixteen bytes of `block`.
+    unsafe {
+        let v = _mm_loadu_si128(block.as_ptr().cast());
+        let equal = |b: u8| _mm_cmpeq_epi8(v, _mm_set1_epi8(b as i8));
+        let ends = _mm_or_si128(equal(b'\r'), equal(b'\n'));
+        _mm_movemask_epi8(_mm_or_si128(ends, _mm_or_si128(equal(delim), equal(b'"')))) as u64
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn csv_block(block: &[u8], delim: u8) -> u64 {
+    use std::arch::aarch64::*;
+    let block: &[u8; 16] = block.try_into().unwrap();
+    // SAFETY: NEON is part of AArch64, and the load is of the sixteen bytes of `block`.
+    unsafe {
+        let v = vld1q_u8(block.as_ptr());
+        let equal = |b: u8| vceqq_u8(v, vdupq_n_u8(b));
+        let ends = vorrq_u8(equal(b'\r'), equal(b'\n'));
+        let any = vorrq_u8(ends, vorrq_u8(equal(delim), equal(b'"')));
+        // Four bits of the result for each byte of the block, of which one is kept.
+        let nibbles = vshrn_n_u16(vreinterpretq_u16_u8(any), 4);
+        vget_lane_u64(vreinterpret_u64_u8(nibbles), 0) & 0x8888_8888_8888_8888
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline]
+fn csv_block(block: &[u8], delim: u8) -> u64 {
+    csv_specials(block, u64::from_le_bytes([delim; 8]))
+}
+
 /// The offset of the first delimiter, quote, CR or LF in `hay`, or its length.
 #[inline]
 fn find_csv_special(hay: &[u8], delim: u8) -> usize {
@@ -3597,42 +3644,58 @@ impl CsvAssembler {
         result
     }
 
-    /// The unquoted case, eight bytes at a time: end every field and LF-terminated record in the
-    /// whole words ahead, stopping at a quote or CR. The current field must end at `pos`.
+    /// The unquoted case, a block at a time: end every field, and every record that ends in LF or
+    /// CRLF, in the whole blocks ahead, stopping at a quote or a CR without its LF. The current field
+    /// must end at `pos`.
     fn scan_plain(&mut self) -> Result<(), String> {
-        let d = u64::from_le_bytes([self.delim; 8]);
+        let (width, stride) = CSV_BLOCK;
+        let delim = self.delim;
         let mut at = self.pos;
-        // Bytes before this one are already counted in `buffered`.
-        let mut counted = self.pos;
-        let stop = 'words: loop {
-            let Some(word) = self.buf.get(at..at + 8) else {
+        // Where the bytes not yet counted in `buffered` start, unless a record ends after it.
+        let entry = self.pos;
+        let stop = 'blocks: loop {
+            let Some(block) = self.buf.get(at..at + width) else {
                 break at;
             };
-            let mut hits = csv_specials(word, d);
+            let mut hits = csv_block(block, delim);
             while hits != 0 {
-                let i = at + (hits.trailing_zeros() / 8) as usize;
-                let b = self.buf[i];
-                if b == b'"' || b == b'\r' {
-                    break 'words i;
+                let i = at + (hits.trailing_zeros() / stride) as usize;
+                hits &= hits - 1;
+                // The LF of a CRLF whose CR ended the last record.
+                if i < self.record_start {
+                    continue;
                 }
-                self.buffered += i - counted;
-                counted = i + 1;
-                if self.buffered > MAX_CSV_RECORD_BYTES {
+                let b = self.buf[i];
+                if b == delim {
+                    // A delimiter that is also a quote or CR is left to the general path.
+                    if b == b'"' || b == b'\r' {
+                        break 'blocks i;
+                    }
+                    self.fields.push((self.field_start, i));
+                    self.field_start = i + 1;
+                    continue;
+                }
+                let next = match b {
+                    b'\n' => i + 1,
+                    b'\r' if self.buf.get(i + 1) == Some(&b'\n') => i + 2,
+                    _ => break 'blocks i,
+                };
+                if self.buffered + (i - self.record_start.max(entry)) > MAX_CSV_RECORD_BYTES {
+                    self.buffered = MAX_CSV_RECORD_BYTES + 1;
                     self.pos = i;
                     return self.check_cap();
                 }
+                self.buffered = 0;
                 self.fields.push((self.field_start, i));
-                if b != self.delim {
-                    self.ends.push(self.fields.len());
-                    self.record_start = i + 1;
-                    self.buffered = 0;
-                }
-                self.field_start = i + 1;
-                hits &= hits - 1;
+                self.ends.push(self.fields.len());
+                self.record_start = next;
+                self.field_start = next;
             }
-            at += 8;
+            at += width;
         };
-        self.buffered += stop - counted;
+        // Past `stop` if the LF of the last CRLF is in the next block.
+        let stop = stop.max(self.record_start);
+        self.buffered += stop - self.record_start.max(entry);
         self.pos = stop;
         self.field_end = stop;
         self.record_started = stop > self.record_start;
@@ -5906,6 +5969,27 @@ mod tests {
                 .filter(|p| quotes || !p.contains('"'))
                 .collect();
             assert_csv_matches(text.as_bytes(), delim, 1..=64);
+        }
+    }
+
+    /// Each thing the block loop treats apart, at every offset from a block's start and so across its
+    /// edge, at every chunk size, with and without a last newline.
+    #[test]
+    fn csv_specials_at_every_offset_in_a_block() {
+        let cases = [
+            "", ",", "\n", "\r", "\r\n", "\r\r\n", "\n\r\n", "\r\n\r\n", ",\r\n,", ";", "\t", "\"q\"", "\"a,\r\nb\"", "\"a\"\"b\"",
+            "\"\"", "a\"b", "é€,é€", "abcdefghijklmnop", "abcdefghijklmnopqrstuvwxyz0123456789",
+        ];
+        for lead in 0..=33 {
+            for case in cases {
+                for (before, after) in [("", ""), ("", "\r\nx,y\r\n"), (",", ",tail,of,the,record\nnext\n"), ("\r\n", "")] {
+                    let text = format!("{}{before}{case}{after}", "f".repeat(lead));
+                    for delim in [b',', b';', b'\t'] {
+                        let text = text.replace(',', &(delim as char).to_string());
+                        assert_csv_matches(text.as_bytes(), delim, 1..=40);
+                    }
+                }
+            }
         }
     }
 
