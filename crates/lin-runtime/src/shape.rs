@@ -204,7 +204,16 @@ unsafe fn conform_level(shape: *const Shape, value: &TaggedVal) -> Conformed {
         let known = value.tag == TAG_RECORD
             && !shape.own.is_null()
             && *((value.payload as *const u8).add(16) as *const *const u8) == shape.own;
-        return if known || crate::decode::fits(value, shape.schema) { Ok(None) } else { Err(Misfit::Value(None)) };
+        if known || crate::decode::fits(value, shape.schema) {
+            return Ok(None);
+        }
+        // A recursive type has no nested shape to convert by, so the descriptor converts the value.
+        let Some(converted) = crate::decode::with_whole_floats_converted(value, shape.schema) else {
+            return Err(Misfit::Value(None));
+        };
+        let taken = *(converted as *const TaggedVal);
+        lin_tagged_free_box(converted);
+        return Ok(Some(Owned(taken)));
     }
     // A union of several records: the value must be one of them.
     if value.tag != TAG_SUMNODE && !shape.schema.is_null() && !crate::decode::holds(value, shape.schema) {

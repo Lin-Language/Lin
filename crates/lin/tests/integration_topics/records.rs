@@ -15818,3 +15818,49 @@ print(f())
         ["6 c200", "c300 [\"t300\"]", "c5 [\"t5\"]", "c7 [\"t7\"]", "c7", "other c8", "[\"c8\"]", "c10"]
     );
 }
+
+/// A whole float written through `AnyVal` into a slot whose type refers to itself converts to the
+/// integer the slot wants, as in any other slot (#1311). A shared record stays shared.
+#[test]
+fn test_a_whole_float_converts_in_a_recursive_slot() {
+    let src = r#"import { print } from "std/io"
+type R = { "a": Int32, "kids": R[], "one": R | Null, "m": { String: R }, "w": Float64 }
+val mk = (): R => { "a": 1, "kids": [], "one": null, "m": {}, "w": 1.5 }
+val put = (x: AnyVal, v: AnyVal): Null => x["one"] = v
+val kids = (x: AnyVal, v: AnyVal): Null => x["kids"] = v
+val set = (xs: AnyVal, v: AnyVal): Null => xs[0] = v
+val wire: AnyVal = { "a": 2.0, "kids": [{ "a": 3.0, "kids": [], "one": null, "m": {}, "w": 2 }], "one": null, "m": { "k": { "a": 5.0, "kids": [], "one": null, "m": {}, "w": 1.0 } }, "w": 4 }
+val r = mk()
+put(r, wire)
+print(r)
+val list: R[] = [mk()]
+set(list, wire)
+print(list[0]["kids"][0]["a"] + 1)
+val shared = mk()
+val mixed: AnyVal = [shared, { "a": 4.0, "kids": [], "one": null, "m": {}, "w": 0 }]
+kids(r, mixed)
+shared["a"] = 9
+print(r["kids"][0]["a"] + r["kids"][1]["a"])
+"#;
+    assert_eq!(
+        run(src),
+        vec![
+            r#"{"a": 1, "kids": [], "one": {"a": 2, "kids": [{"a": 3, "kids": [], "one": null, "m": {}, "w": 2.0}], "one": null, "m": {"k": {"a": 5, "kids": [], "one": null, "m": {}, "w": 1.0}}, "w": 4.0}, "m": {}, "w": 1.5}"#,
+            "4",
+            "13",
+        ]
+    );
+    run_asan_case(src, true, true);
+    for (written, field) in [(r#"{ "a": 4.5, "kids": [] }"#, "kids"), (r#"{ "kids": [] }"#, "kids")] {
+        let bad = format!(
+            r#"type R = {{ "a": Int32, "kids": R[] }}
+val put = (x: AnyVal, v: AnyVal): Null => x["kids"] = v
+val r: R = {{ "a": 0, "kids": [] }}
+val wire: AnyVal = [{written}]
+put(r, wire)
+"#
+        );
+        let fault = run_expecting_fault(&bad);
+        assert!(fault.contains(field) && fault.contains("not of the field's type"), "{fault}");
+    }
+}

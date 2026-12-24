@@ -1582,6 +1582,14 @@ pub(crate) unsafe fn fits(value: &crate::tagged::TaggedVal, desc: *const u8) -> 
     validate(value as *const _ as *const u8, &Desc { base: desc }, 0, &mut String::new(), cx).is_ok()
 }
 
+/// A copy of `value` with its whole floats made the integers the type of `desc` wants, for a value
+/// that [`fits`] only by that conversion. The walk is the decoder's under a map, which reaches every
+/// part.
+pub(crate) unsafe fn with_whole_floats_converted(value: &crate::tagged::TaggedVal, desc: *const u8) -> Option<*mut u8> {
+    let value = value as *const _ as *const u8;
+    decode(value, &Desc { base: desc }, 0, &mut String::new(), true).ok().flatten()
+}
+
 /// Whether `value` passes `is` for the node at `node`, changing nothing.
 pub(crate) unsafe fn is_test(value: *const u8, desc: &Desc, node: usize) -> bool {
     let cx = Cx { is_mode: true, in_map: true, strict_int: false, checking: false, plan: std::ptr::null_mut() };
