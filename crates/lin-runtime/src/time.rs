@@ -787,4 +787,38 @@ mod tests {
             assert_eq!(parse_iso(text), parse_any_iso(text), "{text}");
         }
     }
+
+    #[test]
+    fn every_one_or_two_character_change_to_a_canonical_time_reads_as_the_general_parser_does() {
+        let bases = [
+            "2024-03-15T10:30:00Z", "2024-02-29T23:59:59Z", "2023-12-31T00:00:00.999Z",
+            "0000-01-01T00:00:00Z", "9999-12-31T23:59:59.000Z",
+        ];
+        let few = ['0', '1', '2', '3', '6', '9', '-', ':', '.', '+', 'T', 't', 'Z', 'z', ' ', 'a', '\n', 'é'];
+        let check = |text: &str| assert_eq!(parse_iso(text), parse_any_iso(text), "{text:?}");
+        for base in bases {
+            let chars: Vec<char> = base.chars().collect();
+            let with = |edits: &[(usize, char)]| {
+                let mut out = chars.clone();
+                edits.iter().for_each(|&(at, c)| out[at] = c);
+                out.into_iter().collect::<String>()
+            };
+            for at in 0..chars.len() {
+                for c in (0..128u8).map(char::from).chain(['é', '\u{a0}', '٣']) {
+                    check(&with(&[(at, c)]));
+                }
+                check(&with(&[])[..at]);
+                for c in few {
+                    let mut longer = chars.clone();
+                    longer.insert(at, c);
+                    check(&longer.iter().collect::<String>());
+                    for other in at + 1..chars.len() {
+                        for d in few {
+                            check(&with(&[(at, c), (other, d)]));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
