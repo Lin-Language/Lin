@@ -6,6 +6,13 @@ use std::path::Path;
 /// `lin <args>` in `dir` with the build cache on, and what it wrote to stderr.
 fn cached(dir: &Path, args: &[&str], vars: &[(&str, &str)]) -> (String, String) {
     let mut cmd = lin_cmd();
+    // An unrecognised `LIN_*` variable turns reuse off, and a suite run sets several of its own.
+    let set: Vec<_> = cmd.get_envs().map(|(name, _)| name.to_os_string()).collect();
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("LIN_") && !set.contains(&name) {
+            cmd.env_remove(name);
+        }
+    }
     cmd.current_dir(dir).args(args).env("LIN_BUILD_CACHE", "trace").env_remove("LIN_ALLOW_INTRINSICS");
     cmd.envs(vars.iter().copied());
     let out = cmd.output().expect("run lin");
