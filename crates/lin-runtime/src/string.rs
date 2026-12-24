@@ -1830,9 +1830,61 @@ fn json_escapes(w: u64) -> u64 {
     below(w, 0x20) | below(w ^ (ONES * u64::from(b'"')), 1) | below(w ^ (ONES * u64::from(b'\\')), 1)
 }
 
-/// The index of the first byte JSON must escape (a control byte, `"` or `\`), eight bytes a step.
+/// The index of the first byte JSON must escape (a control byte, `"` or `\`), sixteen bytes a step.
 #[inline]
 fn json_escape_at(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(block) = bytes[i..].first_chunk::<16>() {
+        if let Some(at) = json_escape_in_block(block) {
+            return Some(i + at);
+        }
+        i += 16;
+    }
+    json_escape_in_tail(&bytes[i..]).map(|at| i + at)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn json_escape_in_block(block: &[u8; 16]) -> Option<usize> {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is part of x86-64, and the load is of the sixteen bytes of `block`.
+    let hit = unsafe {
+        let v = _mm_loadu_si128(block.as_ptr().cast());
+        // A byte is a control byte if it is the lesser of itself and 0x1f.
+        let control = _mm_cmpeq_epi8(_mm_min_epu8(v, _mm_set1_epi8(0x1f)), v);
+        let quote = _mm_cmpeq_epi8(v, _mm_set1_epi8(b'"' as i8));
+        let backslash = _mm_cmpeq_epi8(v, _mm_set1_epi8(b'\\' as i8));
+        _mm_movemask_epi8(_mm_or_si128(control, _mm_or_si128(quote, backslash)))
+    };
+    (hit != 0).then(|| hit.trailing_zeros() as usize)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn json_escape_in_block(block: &[u8; 16]) -> Option<usize> {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is part of AArch64, and the load is of the sixteen bytes of `block`.
+    let hit = unsafe {
+        let v = vld1q_u8(block.as_ptr());
+        let control = vcltq_u8(v, vdupq_n_u8(0x20));
+        let quote = vceqq_u8(v, vdupq_n_u8(b'"'));
+        let backslash = vceqq_u8(v, vdupq_n_u8(b'\\'));
+        let any = vorrq_u8(control, vorrq_u8(quote, backslash));
+        // Four bits of the result for each byte of the block.
+        vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(any), 4)), 0)
+    };
+    (hit != 0).then(|| hit.trailing_zeros() as usize / 4)
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline]
+fn json_escape_in_block(block: &[u8; 16]) -> Option<usize> {
+    json_escape_in_tail(block)
+}
+
+/// [`json_escape_at`] for the bytes short of a block, eight bytes a step.
+#[inline]
+fn json_escape_in_tail(bytes: &[u8]) -> Option<usize> {
     let mut chunks = bytes.chunks_exact(8);
     let mut i = 0;
     for chunk in &mut chunks {
@@ -2267,14 +2319,55 @@ unsafe fn push_json_record(out: &mut String, sealed: *const u8, named_desc: *con
         out.push('{');
         let mut first = true;
         crate::sealed::record_walk_fields(named_desc, |name_bytes, offset, nkind, nested| {
-            if !first { out.push(','); }
+            let name = std::str::from_utf8_unchecked(name_bytes);
+            if crate::sealed::field_name_is_plain(name_bytes) {
+                push_json_plain_key(out, name, first);
+            } else {
+                if !first { out.push(','); }
+                push_json_escaped(out, name);
+                out.push(':');
+            }
             first = false;
-            push_json_escaped(out, std::str::from_utf8_unchecked(name_bytes));
-            out.push(':');
             push_json_field(out, sealed, offset, nkind, nested);
         });
         out.push('}');
     })
+}
+
+/// `"name":`, after a comma unless it is the `first` field, for a name that needs no escape. A short
+/// name is copied by fixed-size loads and stores, as `memcpy` costs more than the copy.
+#[inline]
+fn push_json_plain_key(out: &mut String, name: &str, first: bool) {
+    let len = name.len();
+    out.reserve(len + 4);
+    // SAFETY: `len + 4` bytes are reserved, every store is within them, and the length is advanced over
+    // what was stored: ASCII punctuation around a whole `str`.
+    unsafe {
+        let buf = out.as_mut_vec();
+        let mut at = buf.as_mut_ptr().add(buf.len());
+        if !first {
+            *at = b',';
+            at = at.add(1);
+        }
+        *at = b'"';
+        let (src, dst) = (name.as_ptr(), at.add(1));
+        if len > SHORT_STRING {
+            std::ptr::copy_nonoverlapping(src, dst, len);
+        } else if len >= 8 {
+            dst.cast::<u64>().write_unaligned(src.cast::<u64>().read_unaligned());
+            dst.add(len - 8).cast::<u64>().write_unaligned(src.add(len - 8).cast::<u64>().read_unaligned());
+        } else if len >= 4 {
+            dst.cast::<u32>().write_unaligned(src.cast::<u32>().read_unaligned());
+            dst.add(len - 4).cast::<u32>().write_unaligned(src.add(len - 4).cast::<u32>().read_unaligned());
+        } else if len > 0 {
+            *dst = *src;
+            *dst.add(len / 2) = *src.add(len / 2);
+            *dst.add(len - 1) = *src.add(len - 1);
+        }
+        *dst.add(len) = b'"';
+        *dst.add(len + 1) = b':';
+        buf.set_len(buf.len() + len + 4 - usize::from(first));
+    }
 }
 
 /// One record field as strict JSON. Scalars and strings are read from the slot; the rest are
@@ -3710,7 +3803,7 @@ mod json_escape_tests {
     fn finds_the_first_byte_to_escape_at_every_position() {
         let plain = |b: &u8| *b >= 0x20 && *b != b'"' && *b != b'\\';
         for special in 0..=255u8 {
-            for len in 0..20 {
+            for len in 0..52 {
                 for at in 0..len {
                     let mut bytes = vec![b'a'; len];
                     bytes[at] = special;
@@ -3839,22 +3932,46 @@ mod json_quote_tests {
         out
     }
 
-    /// Every length either side of the short path, with a byte at each position that must be escaped,
-    /// sits next to one that must, or is outside ASCII.
+    /// Every ASCII byte and characters of each width, at every offset of texts either side of the short
+    /// path, of one block and of two, with a second byte to escape further on.
+    #[test]
+    fn writes_a_plain_key_of_any_length() {
+        for len in 0..=SHORT_STRING * 3 {
+            let name: String = "abcdefghijklmnopqrstuvwxyz".chars().cycle().take(len).collect();
+            for first in [true, false] {
+                let mut out = String::from("{");
+                super::push_json_plain_key(&mut out, &name, first);
+                let comma = if first { "" } else { "," };
+                assert_eq!(out, format!("{{{comma}\"{name}\":"));
+            }
+        }
+    }
+
     #[test]
     fn agrees_with_escaping_byte_by_byte() {
-        let specials = ['\0', '\x01', '\x08', '\x0c', '\n', '\r', '\t', '\x1f', ' ', '!', '"', '#', '[', '\\', ']', '\x7f', 'é', '日', '😀'];
+        let specials: Vec<String> = (0u8..0x80)
+            .map(|b| char::from(b).to_string())
+            .chain(["é", "日", "😀", "\u{80}", "\u{2028}", "\u{fffd}", "\u{d7ff}", "\u{e000}"].map(String::from))
+            .collect();
         let mut out = String::from("before");
-        for len in 0..=SHORT_STRING * 2 + 3 {
+        for len in 0..=SHORT_STRING * 3 + 3 {
             for at in 0..len.max(1) {
-                for special in specials {
+                for special in &specials {
                     let mut text: String = "a".repeat(len);
                     if len > 0 {
-                        text.replace_range(at..at + 1, &special.to_string());
+                        text.replace_range(at..at + 1, special);
                     }
-                    out.truncate(6);
-                    push_json_escaped(&mut out, &text);
-                    assert_eq!(&out[6..], quoted(&text), "{text:?}");
+                    for second in [false, true] {
+                        if second {
+                            if at + 17 >= len {
+                                continue;
+                            }
+                            text.push('\n');
+                        }
+                        out.truncate(6);
+                        push_json_escaped(&mut out, &text);
+                        assert_eq!(&out[6..], quoted(&text), "{text:?}");
+                    }
                 }
             }
         }

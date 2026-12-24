@@ -295,6 +295,9 @@ impl<'ctx> Codegen<'ctx> {
             if nkind == Self::NKIND_SEALED && Self::sealed_fields(fty).is_some() {
                 nkind |= lin_common::tags::NKIND_NOT_NULL;
             }
+            if !k.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+                nkind |= lin_common::tags::NKIND_PLAIN_NAME;
+            }
             // u32 offset
             members.push(i32_ty.const_int(off, false).into());
             member_tys.push(i32_ty.into());

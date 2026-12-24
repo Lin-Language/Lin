@@ -645,3 +645,25 @@ print(toString(total))
 fn test_compiled_patterns_on_worker_threads() {
     assert_eq!(run(PATTERNS_ON_THREADS), vec!["3840"]);
 }
+
+/// Record keys are written as they stand unless they hold a quote, a backslash or a control byte,
+/// wherever the record is held.
+#[test]
+fn test_to_json_of_record_keys_that_need_escaping() {
+    let source = r#"
+import { print } from "std/io"
+import { toJson, fromJson } from "std/json"
+
+type K = { "plain": Int32, "a\"b": Int32, "c\\d": Int32, "e\nf": Int32, "é€": String, "": Boolean, "note": String | Null }
+
+val k: K = { "plain": 1, "a\"b": 2, "c\\d": 3, "e\nf": 4, "é€": "a text of more than sixteen bytes, \"quoted\"\n", "": true, "note": null }
+val list: K[] = [k]
+print(toJson(k))
+print(toJson(list))
+print(toJson({ "outer\t": k }))
+val back = K.fromJson(k)
+if back is K then print(toJson(back))
+"#;
+    let one = r#"{"plain":1,"a\"b":2,"c\\d":3,"e\nf":4,"é€":"a text of more than sixteen bytes, \"quoted\"\n","":true,"note":null}"#;
+    assert_eq!(run(source), vec![one.to_string(), format!("[{one}]"), format!("{{\"outer\\t\":{one}}}"), one.to_string()]);
+}
