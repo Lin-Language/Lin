@@ -292,15 +292,14 @@ unsafe fn repack_ptr_array_to_inline(arr: *mut LinArray) {
     use crate::sealed::SEALED_HEADER;
 
     let len = (*arr).len as usize;
-    let cap = (*arr).cap as usize;
     let named_desc = (*arr).elem_named_desc;
     let heap_desc = (*arr).elem_desc;
 
     // If the array is empty, no work beyond tag swap and freeing the empty spine.
     if len == 0 {
-        let old_spine_layout = Layout::from_size_align_unchecked(8 * cap.max(1), 8);
-        dealloc((*arr).data as *mut u8, old_spine_layout);
+        crate::array::free_data(arr);
         (*arr).elem_tag = SEALED_ARRAY_TAG;
+        (*arr).elem_drop = std::ptr::null();
         (*arr).elem_stride = 0;
         (*arr).cap = 0;
         (*arr).data = std::ptr::null_mut::<LinArrayElem>();
@@ -315,9 +314,9 @@ unsafe fn repack_ptr_array_to_inline(arr: *mut LinArray) {
     let first_sptr = *slots;
     if first_sptr.is_null() {
         // Pathological: first element is null. Treat as empty.
-        let old_spine_layout = Layout::from_size_align_unchecked(8 * cap.max(1), 8);
-        dealloc((*arr).data as *mut u8, old_spine_layout);
+        crate::array::free_data(arr);
         (*arr).elem_tag = SEALED_ARRAY_TAG;
+        (*arr).elem_drop = std::ptr::null();
         (*arr).elem_stride = 0;
         (*arr).len = 0;
         (*arr).cap = 0;
@@ -364,12 +363,11 @@ unsafe fn repack_ptr_array_to_inline(arr: *mut LinArray) {
         }
     }
 
-    // Free the old pointer spine.
-    let old_spine_layout = Layout::from_size_align_unchecked(8 * cap.max(1), 8);
-    dealloc((*arr).data as *mut u8, old_spine_layout);
+    crate::array::free_data(arr);
 
     // Swap the array header to 0xFE inline layout.
     (*arr).elem_tag = SEALED_ARRAY_TAG;
+    (*arr).elem_drop = std::ptr::null();
     (*arr).data = inline_buf as *mut LinArrayElem;
     (*arr).elem_stride = stride as u64;
     (*arr).cap = len as u64; // exact fit; frozen arrays never grow

@@ -1379,3 +1379,145 @@ fn test_popping_releases_every_kind_of_element_and_leaves_shared_lists_alone() {
         assert_eq!(out, expected);
     }
 }
+
+const QUEUE_SRC: &str = r##"import { print } from "std/io"
+import { range, for, map, filter, take, drop, reduce } from "std/iter"
+import { toString } from "std/string"
+import { toUInt8 } from "std/number"
+import { length, push, slice, sort, reverse } from "std/array"
+import { async, await, frozen } from "std/async"
+
+type R = { "n": Int32, "s": String }
+type P = { "n": Int32, "f": Float64 }
+type U = String | Int32 | Int32[]
+
+val next = (r: Int32): Int32 => (r * 75 + 74) % 65537
+
+val check = <T>(make: (Int32) => T, seed: Int32, steps: Int32): Boolean =>
+  var q: T[] = []
+  var model: T[] = []
+  var r = seed
+  var same = true
+  range(0, steps).for(i =>
+    r = next(r)
+    val op = r % 16
+    r = next(r)
+    val n = r % (length(q) + 2)
+    val held = model
+    if op < 4 then
+      range(0, r % 9 + 1).for(j =>
+        push(q, make(i + j))
+        val before = model
+        model = before.slice(0)
+        push(model, make(i + j)))
+    else if op < 7 then
+      q = q.drop(1)
+      model = held.drop(1)
+    else if op == 7 then
+      q = q.slice(1)
+      model = held.slice(1)
+    else if op == 8 then
+      q = q.drop(n / 2)
+      model = held.drop(n / 2)
+    else if op == 9 then
+      q = q.take(length(q) - 1)
+      model = held.take(length(held) - 1)
+    else if op == 10 then
+      q = q.slice(n / 4, -1)
+      model = held.slice(n / 4, -1)
+    else if op == 11 then
+      q = q.reverse()
+      model = held.reverse()
+    else if op == 12 then
+      q = q.sort((a, b) => if toString(a) < toString(b) then -1 else 1)
+      model = held.sort((a, b) => if toString(a) < toString(b) then -1 else 1)
+    else if op == 13 then
+      q = q.map(x => x)
+      model = held.map(x => x)
+    else if op == 14 then
+      if length(q) > 0 then
+        q[r % length(q)] = make(i + 7)
+        val copy = held.slice(0)
+        copy[r % length(held)] = make(i + 7)
+        model = copy
+    else
+      q = q.filter(x => toString(x) != toString(make(i - 3)))
+      model = held.filter(x => toString(x) != toString(make(i - 3)))
+    if length(q) != length(model) then same = false
+    if i % 7 == 0 && toString(q) != toString(model) then same = false)
+  return same && toString(q) == toString(model)
+
+val word = (i: Int32): String => "w${i}"
+val number = (i: Int32): Float64 => i * 1.5
+val flag = (i: Int32): Boolean => i % 3 == 0
+val small = (i: Int32): UInt8 =>
+  val wide: Int64 = i % 200
+  return wide.toUInt8()
+val record = (i: Int32): R => { "n": i, "s": "r${i}" }
+val point = (i: Int32): P => { "n": i, "f": i * 0.5 }
+val union = (i: Int32): U => if i % 3 == 0 then "u${i}" else if i % 3 == 1 then i else [i]
+val nested = (i: Int32): String[] => ["n${i}"]
+
+val all = (seeds: Int32, from: Int32): Int32 =>
+  var bad = 0
+  range(from, from + seeds).for(seed =>
+    if !check(word, seed, 80) then bad = bad + 1
+    if !check(number, seed, 80) then bad = bad + 1
+    if !check(flag, seed, 80) then bad = bad + 1
+    if !check(small, seed, 80) then bad = bad + 1
+    if !check(record, seed, 80) then bad = bad + 1
+    if !check(point, seed, 80) then bad = bad + 1
+    if !check(union, seed, 80) then bad = bad + 1
+    if !check(nested, seed, 80) then bad = bad + 1)
+  return bad
+
+val dropped = <T>(make: (Int32) => T): T[] =>
+  var q: T[] = []
+  range(0, 40).for(i => push(q, make(i)))
+  range(0, 37).for(i => q = q.drop(1))
+  return q
+
+val moves = (): Null =>
+  val records = dropped(record)
+  val points = dropped(point)
+  val numbers = dropped(number)
+  val unions = dropped(union)
+  val ice: R[] = frozen(dropped(record))
+  val iced: P[] = frozen(dropped(point))
+  print("${toString(ice)} ${toString(iced)}")
+  val job = async(() => "${toString(records)} ${toString(points)} ${toString(numbers)} ${toString(unions)}")
+  val r = job.await()
+  print(if r is Error then "error" else r)
+  val loose: AnyVal = dropped(number)
+  if loose is Float64[] then
+    push(loose, 9.0)
+  print(toString(loose))
+  var grown = dropped(record)
+  range(0, 40).for(i => push(grown, record(i + 100)))
+  print("${length(grown)} ${toString(grown.take(5))}")
+  return null
+
+print("bad ${all(40, 1)}")
+moves()
+"##;
+
+const QUEUE_OUT: &str = r##"bad 0
+[{"n": 37, "s": "r37"}, {"n": 38, "s": "r38"}, {"n": 39, "s": "r39"}] [{"n": 37, "f": 18.5}, {"n": 38, "f": 19.0}, {"n": 39, "f": 19.5}]
+[{"n": 37, "s": "r37"}, {"n": 38, "s": "r38"}, {"n": 39, "s": "r39"}] [{"n": 37, "f": 18.5}, {"n": 38, "f": 19.0}, {"n": 39, "f": 19.5}] [55.5, 57.0, 58.5] [37, [38], "u39"]
+[55.5, 57.0, 58.5, 9.0]
+43 [{"n": 37, "s": "r37"}, {"n": 38, "s": "r38"}, {"n": 39, "s": "r39"}, {"n": 100, "s": "r100"}, {"n": 101, "s": "r101"}]"##;
+
+/// Each operation on a list cut from the front in place gives what it gives on a held copy, over
+/// every element kind, and such a list can be frozen, sent to a thread, viewed and grown again.
+#[test]
+fn test_a_list_dropped_from_the_front_behaves_like_a_copy() {
+    let expected: Vec<&str> = QUEUE_OUT.lines().collect();
+    assert_eq!(run_rc_exact(QUEUE_SRC), expected);
+    if let Some(out) = run_asan_case(QUEUE_SRC, true, true) {
+        assert_eq!(out, expected);
+    }
+    assert_no_per_call_leak(
+        |n| QUEUE_SRC.replace("all(40, 1)", &format!("all({n} / 30, 1)")),
+        "queue",
+    );
+}

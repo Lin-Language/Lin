@@ -5,7 +5,7 @@
 //! list. A list is only ever repacked from tagged to packed, never back and never between widths,
 //! so a loop or typed holder that sees a packed buffer keeps it.
 
-use std::alloc::{alloc, dealloc, Layout};
+use std::alloc::{alloc, Layout};
 
 use crate::array::{LinArray, LinArrayElem};
 use crate::tagged::*;
@@ -151,13 +151,8 @@ pub(crate) unsafe fn repack(arr: *mut LinArray, tag: u8) {
         TAG_FLOAT32 => fill(data as *mut f32, slots, |e| float(e) as f32),
         _ => fill(data as *mut f64, slots, float),
     }
-    dealloc(
-        old as *mut u8,
-        Layout::from_size_align_unchecked(
-            std::mem::size_of::<LinArrayElem>() * (*arr).cap as usize,
-            std::mem::align_of::<LinArrayElem>(),
-        ),
-    );
+    crate::array::free_data(arr);
+    (*arr).elem_stride = 0;
     (*arr).data = data as *mut LinArrayElem;
     (*arr).cap = cap as u64;
     (*arr).elem_tag = tag;
