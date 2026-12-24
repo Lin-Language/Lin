@@ -4355,6 +4355,7 @@ impl<'ctx> Codegen<'ctx> {
                             temp_map.insert(*dst, cls);
                         }
                         Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, nonneg: _, proven_inbounds } => {
+                            self.read_later_array_headers(func, &block.instructions, instr_idx, &temp_map);
                             if let Some(&obj_v) = temp_map.get(object) {
                                 let mut result = None;
                                 // Get-set fusion: if this Index is part of a get-set pair, emit
@@ -4432,6 +4433,7 @@ impl<'ctx> Codegen<'ctx> {
                             }
                         }
                         Instruction::IndexSet { object, key, value, obj_ty, key_ty, val_ty, nonneg, proven_inbounds } => {
+                            self.read_later_array_headers(func, &block.instructions, instr_idx, &temp_map);
                             if let (Some(&obj_v), Some(&val_v)) =
                                 (temp_map.get(object), temp_map.get(value))
                             {
@@ -5702,6 +5704,35 @@ fn boxed_temps_of_static_type(func: &lir::LinFunction) -> std::collections::Hash
 }
 
 impl<'ctx> Codegen<'ctx> {
+    /// At the first index of a flat array in a block, read the headers of the other flat arrays the
+    /// block goes on to index (`read_array_header_early`).
+    fn read_later_array_headers(&mut self, func: &lir::LinFunction, instructions: &[lir::Instruction], at: usize, temp_map: &std::collections::HashMap<lir::Temp, BasicValueEnum<'ctx>>) {
+        // A `T[]` of a fixed-width `T` is the list itself, never a box around it.
+        let flat_object = |instr: &lir::Instruction| match instr {
+            lir::Instruction::Index { object, obj_ty: Type::Array(elem), .. }
+            | lir::Instruction::IndexSet { object, obj_ty: Type::Array(elem), .. }
+                if Self::is_flat_scalar(elem) =>
+            {
+                Some(*object)
+            }
+            _ => None,
+        };
+        let Some(first) = flat_object(&instructions[at]) else { return };
+        if instructions[..at].iter().any(|i| flat_object(i).is_some()) {
+            return;
+        }
+        let mut read = vec![first];
+        for object in instructions[at + 1..].iter().filter_map(flat_object) {
+            if read.contains(&object) {
+                continue;
+            }
+            read.push(object);
+            if let Some(BasicValueEnum::PointerValue(arr)) = temp_map.get(&object) {
+                self.read_array_header_early(arr.to_owned());
+            }
+        }
+    }
+
     /// The tag-test chain that starts with `SumTagEq(val, disc_value)` branching to `then_block`: each
     /// else target holds exactly one more `SumTagEq` on the same node and ends in a `CondJump`, and the
     /// chain ends at a block that is only `Unreachable` (the fall-off of an exhaustive match). Returns the

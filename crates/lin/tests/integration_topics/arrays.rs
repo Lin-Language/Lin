@@ -12214,6 +12214,121 @@ fn test_an_unread_pop_of_a_read_only_copy_still_faults() {
     assert!(stderr.contains("cannot write to this copy"), "{stderr}");
 }
 
+const ELEMENT_LOOPS: &str = r#"import { arrayAllocateFilled, length } from "std/array"
+import { print } from "std/io"
+import { for, range } from "std/iter"
+
+val fill = (dst: Int32[], value: Int32): Int32[] =>
+  range(0, length(dst)).for(i => dst[i] = value)
+  return dst
+
+val copy = (dst: Int32[], src: Int32[]): Int32[] =>
+  range(0, length(dst)).for(i => dst[i] = src[i])
+  return dst
+
+val add = (dst: Int32[], a: Int32[], b: Int32[]): Int32[] =>
+  range(0, length(dst)).for(i => dst[i] = a[i] + b[i])
+  return dst
+
+// Each element written is read by the next turn, so the loop may not be vectorised over the overlap.
+val carry = (dst: Int32[], src: Int32[]): Int32[] =>
+  range(1, length(dst)).for(i => dst[i] = src[i - 1])
+  return dst
+
+val total = (xs: Int32[]): Int32 =>
+  var sum = 0
+  range(0, length(xs)).for(i => sum = sum + xs[i] * (i + 1))
+  return sum
+
+val fills: ((Int32[], Int32) => Int32[])[] = [fill]
+val copies: ((Int32[], Int32[]) => Int32[])[] = [copy, carry]
+val adds: ((Int32[], Int32[], Int32[]) => Int32[])[] = [add]
+val a: Int32[] = arrayAllocateFilled(100, 3)
+val b: Int32[] = arrayAllocateFilled(100, 4)
+val d: Int32[] = arrayAllocateFilled(100, 0)
+print(total(fills[0](d, 7)))
+print(total(copies[0](d, a)))
+print(total(adds[0](d, a, b)))
+d[0] = 9
+print(total(copies[1](d, d)))
+"#;
+
+#[test]
+fn element_loops_over_number_lists_store_consecutively() {
+    assert_eq!(run(ELEMENT_LOOPS), vec!["35350", "15150", "35350", "45450"]);
+    if !cfg!(target_arch = "x86_64") {
+        return;
+    }
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src = ws.join(format!("target/lin_test_stores_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_stores_{id}"));
+    let ll = ws.join(format!("target/lin_test_stores_{id}.ll"));
+    fs::write(&src, ELEMENT_LOOPS).unwrap();
+    let out = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env_remove("LIN_NO_OPT")
+        .env_remove("LIN_SANITIZE")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let ir = fs::read_to_string(&ll).unwrap_or_default();
+    for path in [&src, &bin, &ll] {
+        let _ = fs::remove_file(path);
+    }
+    assert!(out.status.success(), "build failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!ir.contains("@llvm.masked.scatter") && !ir.contains("@llvm.masked.gather"), "indexed vector access:\n{ir}");
+    for name in ["fill", "copy", "add"] {
+        let body = ir_function(&ir, &format!("__cls_wrapb_{name}"));
+        assert!(body.lines().any(|l| l.trim_start().starts_with("store <")), "`{name}` is not vectorised:\n{body}");
+    }
+}
+
+#[test]
+fn a_short_list_in_an_element_loop_faults_at_its_own_index() {
+    for (dst, a, b, message) in [
+        (3, 10, 10, "Runtime error: array index 3 out of bounds (len 3)"),
+        (10, 4, 10, "Runtime error: array index 4 out of bounds (len 4)"),
+        (10, 10, 5, "Runtime error: array index 5 out of bounds (len 5)"),
+    ] {
+        let src = format!(
+            r#"import {{ arrayAllocateFilled }} from "std/array"
+import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+
+val d: Int32[] = arrayAllocateFilled({dst}, 0)
+val add = (a: Int32[], b: Int32[]): Null =>
+  range(0, 10).for(i => d[i] = a[i] + b[i])
+
+add(arrayAllocateFilled({a}, 1), arrayAllocateFilled({b}, 1))
+"#
+        );
+        let stderr = run_expecting_fault(&src);
+        assert!(stderr.contains(message), "{stderr}");
+    }
+}
+
+#[test]
+fn a_list_that_grows_between_two_indexes_is_read_from_where_it_moved() {
+    let out = run(r#"import { push, length } from "std/array"
+import { print } from "std/io"
+import { for, range } from "std/iter"
+
+val grow = (a: Int32[], b: Int32[]): Int32 =>
+  var sum = 0
+  range(0, 1000).for(i =>
+    val first = a[0]
+    push(b, i)
+    sum = sum + first + b[length(b) - 1]
+  )
+  return sum
+
+print(grow([1], [0]))
+"#);
+    assert_eq!(out, vec!["500500"]);
+}
+
 #[test]
 fn test_lower_bound_over_a_number_list_does_not_box_its_elements() {
     let source = r#"import { print } from "std/io"
