@@ -652,6 +652,23 @@ pub(super) fn vivifiable_level_map_ty(parent_ty: &Type) -> Option<Type> {
     }
 }
 
+/// The map type of a receiver typed `{ K: V } | Null`, where a read of it can be a read of the map:
+/// not where the value is one the union read converts (a packed record or a sum).
+fn map_behind_null(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> Option<Type> {
+    let Type::Union(vs) = obj_ty else { return None };
+    let [a, b] = vs.as_slice() else { return None };
+    let map = match (a, b) {
+        (Type::Null, m) | (m, Type::Null) => m,
+        _ => return None,
+    };
+    let Type::Map { key, value, .. } = map else { return None };
+    let converted = |t: &Type| {
+        is_sealed_scalar_repr(t) || is_nullable_sealed_record(t) || crate::repr::sum_type_eligible(t) || is_nullable_sum(t)
+    };
+    let key_fits = if key.is_integer() { key_ty.is_integer() } else { key_ty.is_string_ish() };
+    (key_fits && is_union_ty(result_ty) && !converted(value) && !converted(result_ty)).then(|| map.clone())
+}
+
 /// Whether `object` is a variable holding `M | Null` for the map type `obj_ty` of the write.
 fn is_nullable_map_var(object: &TypedExpr, obj_ty: &Type) -> bool {
     let TypedExpr::LocalGet { ty: Type::Union(vs), .. } = object else { return false };
@@ -661,10 +678,15 @@ fn is_nullable_map_var(object: &TypedExpr, obj_ty: &Type) -> bool {
         && vs.contains(obj_ty)
 }
 
+/// Whether evaluating `e` may assign a variable. A variable read before `e` then has to hold its value.
+fn may_assign_a_var(e: &TypedExpr, ctx: &LowerCtx) -> bool {
+    ctx.effects.of_body(&[], e).may_assign_vars()
+}
+
 /// The box a union variable holds, without a reference of its own, and its type. The caller reads it
 /// after everything else it evaluates.
 fn lower_var_box_borrowed(object: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> (Temp, Type) {
-    let TypedExpr::LocalGet { slot, ty, .. } = object else { unreachable!("checked by is_nullable_map_var") };
+    let TypedExpr::LocalGet { slot, ty, .. } = object else { unreachable!("only a variable is read this way") };
     if ctx.global_var_slots.contains(slot) {
         let gty = ctx.global_val_slots.get(slot).cloned().unwrap_or_else(|| ty.clone());
         if is_union_ty(&gty) {
@@ -1226,7 +1248,11 @@ pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut 
         builder.checked_read_temps.insert(result);
     }
     if matches!(expr, TypedExpr::LocalGet { slot, .. } if ctx.record_pointer_slots.contains(slot)) {
-        builder.record_pointer_temps.insert(result);
+        // The mark is a temp's, and the arm for any other storage reads the same list.
+        let pointers = builder.alloc_temp(expr.ty());
+        builder.emit(Instruction::Copy { dst: pointers, src: result });
+        builder.record_pointer_temps.insert(pointers);
+        return pointers;
     }
     result
 }
@@ -2738,7 +2764,30 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // already-loaded borrowed base would dangle. Evaluating the key first makes the borrow
             // load strictly dominate the read. (The owning fallback keeps the original
             // base-then-key order; its retain makes ordering immaterial.)
+            // A read through `{ K: V } | Null` takes the map out of its box and then is a read of that
+            // map, which borrows the value: the union read hands back a copy of it in a box of its own.
+            let narrowed_map = map_behind_null(&obj_ty, &key_ty, result_type);
             let (obj_temp, key_temp) = match lower_container_base_borrowed_check(object, ctx) {
+                _ if narrowed_map.is_some() => {
+                    let (held, key_temp) =
+                        if matches!(object.as_ref(), TypedExpr::LocalGet { .. }) && !may_assign_a_var(key, ctx) {
+                            let key_temp = lower_expr(key, builder, ctx);
+                            (lower_var_box_borrowed(object, builder, ctx).0, key_temp)
+                        } else {
+                            let held = lower_expr(object, builder, ctx);
+                            (held, lower_expr(key, builder, ctx))
+                        };
+                    let map_ty = narrowed_map.clone().unwrap_or_else(|| obj_ty.clone());
+                    let map = builder.alloc_temp(map_ty.clone());
+                    builder.emit(Instruction::Call {
+                        dst: map,
+                        callee: CallTarget::Named("lin_map_or_null".to_string()),
+                        args: vec![held],
+                        ret_ty: map_ty.clone(),
+                    });
+                    obj_ty = map_ty;
+                    (map, key_temp)
+                }
                 true => {
                     let key_temp = lower_expr(key, builder, ctx);
                     let obj_temp = lower_container_base_borrowed(object, builder, ctx)
@@ -3510,6 +3559,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 map
             } else {
                 obj_temp
+            };
+            // A write made as to an `AnyVal` needs the object boxed, and a value typed by its alias
+            // may be held as the record itself.
+            let obj_temp = match builder.temp_types.get(&obj_temp) {
+                Some(held) if obj_ty.is_any_val() && (is_sealed_scalar_repr(held) || is_nullable_sealed_record(held)) => {
+                    let held = held.clone();
+                    coerce_to_slot_type(obj_temp, &held, &obj_ty, builder)
+                }
+                _ => obj_temp,
             };
             builder.emit(Instruction::IndexSet {
                 object: obj_temp,

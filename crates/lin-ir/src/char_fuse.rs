@@ -15,6 +15,9 @@ use std::collections::{HashMap, HashSet};
 
 const AT: &str = "std_string_at";
 const CHAR_CODE: &str = "lin_string_char_code";
+/// The unchecked forms `version_over_string_reads` emits.
+const ASCII_AT: &str = "lin_string_ascii_char";
+const ASCII_CODE: &str = "lin_string_ascii_code";
 
 pub fn run(module: &mut LinModule) {
     if std::env::var_os("LIN_NO_CHAR_FUSE").is_some() {
@@ -46,7 +49,7 @@ fn run_fn(func: &mut LinFunction) {
     let mut literals: HashMap<Temp, char> = HashMap::new();
     for instr in func.blocks.iter().flat_map(|b| &b.instructions) {
         match instr {
-            Instruction::Call { dst, callee: CallTarget::Named(name), args, .. } if name == AT && args.len() == 2 => {
+            Instruction::Call { dst, callee: CallTarget::Named(name), args, .. } if (name == AT || name == ASCII_AT) && args.len() == 2 => {
                 fused.insert(*dst);
             }
             Instruction::Const { dst, val: Const::Str(text) } => {
@@ -95,7 +98,8 @@ fn run_fn(func: &mut LinFunction) {
         while i < block.instructions.len() {
             match &mut block.instructions[i] {
                 Instruction::Call { dst, callee, ret_ty, .. } if fused.contains(dst) => {
-                    *callee = CallTarget::Named(CHAR_CODE.to_string());
+                    let unchecked = matches!(callee, CallTarget::Named(name) if name == ASCII_AT);
+                    *callee = CallTarget::Named(if unchecked { ASCII_CODE } else { CHAR_CODE }.to_string());
                     *ret_ty = code_ty.clone();
                 }
                 Instruction::Retain { val, .. } | Instruction::Release { val, .. } if fused.contains(val) => {

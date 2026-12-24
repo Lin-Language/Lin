@@ -2971,7 +2971,7 @@ impl Checker {
             for typed in typed_args.iter_mut() {
                 let from = typed.ty();
                 let Type::Array(elem) = &from else { continue };
-                if elem != want && !elem.contains_type_var() && crate::compat::is_compatible_env(elem, want, Some(&self.env), false, &mut 0) {
+                if elem != want && !elem.contains_type_var() && (same_record_keys(elem, want) || crate::compat::is_compatible_env(elem, want, Some(&self.env), false, &mut 0)) {
                     let span = typed.span();
                     let value = std::mem::replace(typed, TypedExpr::NullLit(span));
                     let to = Type::Array(want.clone());
@@ -3811,4 +3811,27 @@ fn binds_by_literal(args: &[Expr], params: &[Type], i: usize) -> bool {
         };
         j != i && literal && type_mentions_generic_tv(param)
     })
+}
+
+/// Whether every record `from` can be has the keys of a record `to` can be, so that a list of the
+/// one can be copied into a list of the other.
+fn same_record_keys(from: &Type, to: &Type) -> bool {
+    fn records(t: &Type) -> Option<Vec<Vec<&String>>> {
+        let members = match t {
+            Type::Union(members) => members.iter().collect(),
+            other => vec![other],
+        };
+        members
+            .into_iter()
+            .map(|m| match m {
+                Type::Object { fields, .. } if !fields.is_empty() => {
+                    let mut keys: Vec<&String> = fields.keys().collect();
+                    keys.sort();
+                    Some(keys)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    records(from).zip(records(to)).is_some_and(|(from, to)| from.iter().all(|f| to.contains(f)))
 }

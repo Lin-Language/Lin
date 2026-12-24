@@ -7434,8 +7434,8 @@ print(bs[1]["name"])
 
 #[test]
 fn test_boxed_array_field_read_of_null_or_foreign_element_and_heap_kinds_330() {
-    // #331 review: a Null element or a record of another shape in the slot reads scalar fields as 0 / false
-    // (no unbox of a NULL box); Map / FixedArray / unsealed Object fields read through the fused path.
+    // #331 review: Map / FixedArray / unsealed Object fields read through the fused path. A Null element or a
+    // record of another shape is refused at the write, as by any list of records.
     let output = run_rc_strict(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { push } from "std/array"
@@ -7454,12 +7454,6 @@ j[2] = mk(20)
 val show = (k: Int32): String =>
   return "${xs[k]["v"]} ${xs[k]["f"]} ${xs[k]["ok"]} ${xs[k]["name"]} ${toString(xs[k]["m"])} ${toString(xs[k]["fx"])} ${toString(xs[k]["o"])}"
 range(0, 3).for(k => print(show(k)))
-// null element, then a typed record of the wrong shape written into the slot: reads give 0 / false / null
-j[0] = null
-print("${xs[0]["v"]} ${xs[0]["f"]} ${xs[0]["ok"]}")
-var bb: Bb = { "w": 3, "a": null }
-j[1] = bb
-print("${xs[1]["v"]} ${xs[1]["f"]} ${xs[1]["ok"]}")
 "#);
     assert_eq!(
         output,
@@ -7467,10 +7461,19 @@ print("${xs[1]["v"]} ${xs[1]["f"]} ${xs[1]["ok"]}")
             r#"0 2.5 true a0 {"k": 0} [0, "z"] {"k": 0}"#,
             r#"1 2.5 true a1 {"k": 1} [1, "z"] {"k": 1}"#,
             r#"20 2.5 true a20 {"k": 20} [20, "z"] {"k": 20}"#,
-            r#"0 0.0 false"#,
-            r#"0 0.0 false"#,
         ]
     );
+    for (write, refusal) in [("j[0] = null", "not of the list's element type"), (r#"j[0] = { "w": 3, "a": null }"#, "is not of the field's type")] {
+        let err = run_expecting_fault(&format!(
+            r#"type A = {{ "v": Int32, "b": Bb | Null }}
+type Bb = {{ "w": Int32, "a": A | Null }}
+var xs: A[] = [{{ "v": 1, "b": null }}]
+var j: AnyVal = xs
+{write}
+"#
+        ));
+        assert!(err.contains(refusal), "{write}: {err}");
+    }
 }
 
 /// Review of #335 (1, 2, 5): a self tail call hands a parameter to a DIFFERENT slot (a swap), passes one
@@ -12367,8 +12370,8 @@ print(range(0, {n}).map(i => f(i)).reduce("", (a, s) => s))
     let expected = vec![r#"["x1", "y1", "a", "b"] y1 a ["x1!", "y1!"] ["a=x1", "b=y1"] ["b"] 3 sevens1 [8, 4] true true p1;q1;p;q;p;q;new;q1;p;q;"#];
     assert_eq!(run(&prog(2)), expected);
     let ir = build_ir(&prog(2));
-    assert!(ir.contains("@lin_map_key_str_at("), "a keys() loop builds the list again");
-    assert!(ir.contains("@lin_map_value_str_at("), "a values() loop builds the list again");
+    assert!(ir.contains("@lin_map_key_str_borrow("), "a keys() loop builds the list again");
+    assert!(ir.contains("@lin_map_value_str_borrow("), "a values() loop builds the list again");
     assert_no_per_call_leak(prog, "map_walks");
     if let Some(out) = run_asan_case(&prog(2), true, true) {
         assert_eq!(out, expected);
@@ -12890,4 +12893,32 @@ run(suite("leak", [
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(String::from_utf8_lossy(&out.stdout).contains("ok  needs the lock"), "{err}");
     assert!(!err.contains("Sanitizer"), "{err}");
+}
+
+#[test]
+fn test_a_comparator_that_faults_leaks_nothing_of_a_sort() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { for, range, map } from "std/iter"
+import { sort } from "std/array"
+
+val xs = [5, 2, 8, 1, 9, 3, 7, 4]
+range(0, {N}).for(i =>
+  val p = async(() =>
+    val sorted = xs.sort((a, b) =>
+      if a + b == 16 then return xs[100 + i]
+      return a - b)
+    return sorted[0]
+  )
+  val r = await(p)
+  return if !(r is Error) then print("no fault")
+)
+print("done ${xs[0]}")
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "sort_fault",
+    );
 }

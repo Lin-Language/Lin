@@ -15,7 +15,7 @@
 //!
 //! A fresh array literal is never aliased and is always accepted.
 
-use crate::anon_safety::{unfolded, may_hold_wider, container_pair, conversion_copies, judge, judge_copy, judge_layout, module_copy_writes, record_is_exact, set_decls, is_narrowing, judge_nested_copies, NestedLoss, view_is_exact, stored_as_sum, Callee, CopyUse, Reject, RejectReason, Verdict};
+use crate::anon_safety::{is_flowed, written, unfolded, may_hold_wider, container_pair, conversion_copies, judge, judge_copy, judge_layout, module_copy_writes, record_is_exact, set_decls, is_narrowing, judge_nested_copies, NestedLoss, view_is_exact, stored_as_sum, Callee, CopyUse, Reject, RejectReason, Verdict};
 use lin_check::typed_ir::{TypedExpr, TypedModule, TypedParam, TypedStmt, TypedStringPart};
 use lin_check::types::Type;
 use lin_common::Diagnostic;
@@ -540,12 +540,15 @@ impl<'a> Pass<'a> {
     }
 
     fn push_layout_error(&self, r: &Reject, who: String, callee: String, caller: &Type, span: lin_common::Span, out: &mut Vec<Diagnostic>) {
-        let RejectReason::WriteToCopy { declared, .. } = &r.reason else { return };
+        let RejectReason::WriteToCopy { declared, path, .. } = &r.reason else { return };
+        let may = is_flowed(path);
+        let (writes, reaches) = if may { ("may write", "may not reach") } else { ("writes", "would not reach") };
         out.push(
-            Diagnostic::error(
+            lost_write(
                 span,
+                may,
                 format!(
-                    "{who} is a {caller}, but {callee} hands its parameter `{p}` on to a function that takes a `{declared}`, which holds exactly its own fields, so that function gets a copy; it writes through the copy, and that write would not reach {who}",
+                    "{who} is a {caller}, but {callee} hands its parameter `{p}` on to a function that takes a `{declared}`, which holds exactly its own fields, so that function gets a copy; it {writes} through the copy, and that write {reaches} {who}",
                     p = r.param
                 ),
             )
@@ -588,10 +591,12 @@ impl<'a> Pass<'a> {
             if seen.contains(&r.span.start) {
                 continue;
             }
-            let may = may_hold_wider(caller, declared);
+            let flowed = is_flowed(path);
+            let may = flowed || may_hold_wider(caller, declared);
             let returned = path.starts_with(crate::anon_safety::RETURNED_COPY);
             let choice = crate::anon_safety::is_choice(declared);
             let message = match (may, returned) {
+                _ if flowed => format!("this write may go to a copy: the value came through a call that was given a {caller} narrowed to `{declared}`, which holds exactly its own fields, so it may be a copy of it"),
                 (false, false) if choice => format!("this writes to a copy: putting a {caller} into a `{declared}` copies it, so the write would not reach the original value"),
                 (true, true) => format!("this write may go to a copy: the function returns a {caller} as its declared `{declared}`, which holds exactly its own fields, so the result is a copy unless the function built it as exactly that type"),
                 (false, true) => format!("this writes to a copy: the function returns a {caller} that it converts to its declared `{declared}` (which holds exactly its own fields), so the write would not reach the {caller}"),
@@ -834,7 +839,8 @@ impl<'a> Pass<'a> {
             let (w, h) = (from, &declared);
             let name = self.callee_name(key, inner);
             let RejectReason::WriteToCopy { path, .. } = &wr.reason else { continue };
-            let may = may_hold_wider(&w, &h) || (matches!(inner, TypedExpr::Function { .. }) && !(plain_record(&w) && plain_record(h)));
+            let flowed = is_flowed(path);
+            let may = flowed || may_hold_wider(&w, &h) || (matches!(inner, TypedExpr::Function { .. }) && !(plain_record(&w) && plain_record(h)));
             let may_pass = if may { "may pass" } else { "passes" };
             let (how, help) = if binding {
                 let holds = if stored_as_sum(&unfolded(h)) {
@@ -857,7 +863,10 @@ impl<'a> Pass<'a> {
                 )
             };
             out.push(
-                lost_write(inner.span(), may, format!("{how}; {name} writes `{p}{path}`, and that write would not reach the {w}", p = wr.param))
+                lost_write(inner.span(), may, {
+                    let (writes, reaches) = if flowed { ("may write", "may not reach") } else { ("writes", "would not reach") };
+                    format!("{how}; {name} {writes} {}, and that write {reaches} the {w}", written(&wr.param, path))
+                })
                     .with_help(help),
             );
         }
@@ -891,8 +900,13 @@ impl<'a> Pass<'a> {
             out.push(
                 lost_write(
                     literal.span(),
-                    may_hold_wider(given, ty) || !(plain_record(given) && plain_record(ty)),
-                    format!("this function is used as one that takes a {given}, but it declares a `{ty}`, so each call passes it a copy; it writes `{path}` of its parameter, and that write would not reach the {given}"),
+                    is_flowed(path) || may_hold_wider(given, ty) || !(plain_record(given) && plain_record(ty)),
+                    {
+                        let (writes, reaches) = if is_flowed(path) { ("may write", "may not reach") } else { ("writes", "would not reach") };
+                        let field = path.trim_start_matches(crate::anon_safety::FLOWED_COPY);
+                        let what = if field.is_empty() { "a record in its parameter".to_string() } else { format!("`{field}` of its parameter") };
+                        format!("this function is used as one that takes a {given}, but it declares a `{ty}`, so each call passes it a copy; it {writes} {what}, and that write {reaches} the {given}")
+                    },
                 )
                 .with_help(format!("declare the parameter as `{given}`, or give the function type the parameter it declares and pass it values of that type")),
             );
@@ -947,7 +961,8 @@ impl<'a> Pass<'a> {
             TypedExpr::LocalGet { slot, .. } => ix.names.get(slot).cloned().unwrap_or_else(|| "value".to_string()),
             _ => "value".to_string(),
         };
-        let may = may_hold_wider(&origin, &declared);
+        let flowed = is_flowed(path);
+        let may = flowed || may_hold_wider(&origin, &declared);
         let sum = stored_as_sum(&unfolded(&declared));
         let holds = if sum {
             "a sum, which stores its own copy of a variant's fields"
@@ -956,10 +971,13 @@ impl<'a> Pass<'a> {
         } else {
             "which holds exactly its own fields"
         };
-        let message = if may {
-            format!("{who} is a {origin}, and {callee} takes a `{declared}`, {holds}, so the call may pass a copy of {who}; {callee} writes `{pname}{path}`, and that write may not reach {who}")
+        let what = written(&pname, path);
+        let message = if flowed && !may_hold_wider(&origin, &declared) {
+            format!("{who} is a {origin}, but {callee} takes a `{declared}`, {holds}, so the call passes a copy of {who}; {callee} may write {what}, and that write may not reach {who}")
+        } else if may {
+            format!("{who} is a {origin}, and {callee} takes a `{declared}`, {holds}, so the call may pass a copy of {who}; {callee} writes {what}, and that write may not reach {who}")
         } else {
-            format!("{who} is a {origin}, but {callee} takes a `{declared}`, {holds}, so the call passes a copy of {who}; {callee} writes `{pname}{path}`, and that write would not reach {who}")
+            format!("{who} is a {origin}, but {callee} takes a `{declared}`, {holds}, so the call passes a copy of {who}; {callee} writes {what}, and that write would not reach {who}")
         };
         let d = lost_write(span, may, message);
         let d = if same_file { d.with_note(w.span, format!("the write through `{}`", pname)) } else { d };
@@ -1420,11 +1438,15 @@ impl<'a> Pass<'a> {
             Some(Verdict::Reject(r)) => {
                 let name = if r.param.is_empty() { "the argument".to_string() } else { r.param.clone() };
                 let param = format!("`{}`", name);
+                let may = matches!(&r.reason, RejectReason::WriteToCopy { path, .. } if is_flowed(path));
                 let what = match &r.reason {
-                    RejectReason::WriteToCopy { path, declared: d, caller: c } => format!(
-                        "{} writes `{}{}` into an element that is a copy typed `{}` of the `{}` held by {}, so the write would not reach {}",
-                        callee, name, path, d, c, who, who
-                    ),
+                    RejectReason::WriteToCopy { path, declared: d, caller: c } => {
+                        let (writes, reaches) = if may { ("may write", "may not reach") } else { ("writes", "would not reach") };
+                        format!(
+                            "{callee} {writes} {} into an element that is a copy typed `{d}` of the `{c}` held by {who}, so the write {reaches} {who}",
+                            written(&name, path)
+                        )
+                    }
                     RejectReason::Write { path, declared: d, .. } => format!(
                         "{} writes `{}{}` as {}, which could store a value {} cannot hold",
                         callee, name, path, shown(d), who
@@ -1438,7 +1460,7 @@ impl<'a> Pass<'a> {
                     }
                     RejectReason::Unprovable => format!("{} writes through {} in a way that cannot be proved safe", callee, param),
                 };
-                Diagnostic::error(span, format!("{}, but {}", held, what))
+                lost_write(span, may, format!("{}, but {}", held, what))
             }
             // A list the call makes for the callee to keep is nobody else's view.
             Some(Verdict::Copy) if own_list => return,
@@ -1674,7 +1696,7 @@ fn close_hidden_params(params: &[TypedParam]) -> Vec<TypedParam> {
     closed
 }
 
-fn strip_coerce(mut e: &TypedExpr) -> &TypedExpr {
+pub(crate) fn strip_coerce(mut e: &TypedExpr) -> &TypedExpr {
     while let TypedExpr::Coerce { expr, .. } = e {
         e = expr;
     }

@@ -24,6 +24,7 @@ mod call;
 mod runtime_ffi;
 mod combinator;
 mod packed_source;
+mod string_reads;
 mod conv;
 pub use conv::{aliases_source, named_record_projection_is_fresh, nullable_record_projection_is_fresh, nullable_record_target_is_identity, repr_box_is_fresh, repr_projection_is_fresh, map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
 mod match_;
@@ -51,6 +52,7 @@ pub(crate) use expr::*;
 pub(crate) use call::*;
 pub(crate) use combinator::*;
 pub(crate) use packed_source::*;
+pub(crate) use string_reads::*;
 pub(crate) use match_::*;
 pub(crate) use func::*;
 pub(crate) use effects::*;
@@ -1115,6 +1117,8 @@ pub(crate) struct LowerCtx {
     /// closure call may have mutated the global since the last local write. Writes go through
     /// `GlobalValSet`.
     global_var_slots: std::collections::HashSet<usize>,
+    /// The start bounds of ranges `version_over_string_reads` has already decided.
+    string_read_ranges: std::collections::HashSet<usize>,
     /// Top-level values another thread reads.
     thread_visible: std::collections::HashSet<usize>,
     /// Default-argument adapters for top-level functions. `(real fid, arity k)` → adapter fid.
@@ -1285,6 +1289,7 @@ impl LowerCtx {
             global_fn_slots: HashMap::new(),
             global_fn_params: HashMap::new(),
             global_var_slots: std::collections::HashSet::new(),
+            string_read_ranges: std::collections::HashSet::new(),
             thread_visible: std::collections::HashSet::new(),
             import_fn_slots: HashMap::new(),
             runtime_record_ret_slots: HashMap::new(),

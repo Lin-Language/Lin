@@ -393,6 +393,8 @@ mod strings;
 mod stdlib;
 #[path = "integration_topics/checker.rs"]
 mod checker;
+#[path = "integration_topics/frozen.rs"]
+mod frozen;
 #[path = "integration_topics/generics.rs"]
 mod generics;
 #[path = "integration_topics/misc.rs"]
@@ -422,6 +424,8 @@ mod list_patterns;
 #[path = "integration_topics/chain_order.rs"]
 mod chain_order;
 #[path = "integration_topics/fused_endings.rs"] mod fused_endings;
+#[path = "integration_topics/name_clash.rs"]
+mod name_clash;
 
 struct TempProject(PathBuf);
 

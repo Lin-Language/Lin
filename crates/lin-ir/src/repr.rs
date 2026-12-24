@@ -229,6 +229,12 @@ impl Repr {
     }
 }
 
+/// Whether two field lists are one record. They may be written out to different depths, so `==` is
+/// not enough.
+fn same_record(a: &IndexMap<String, Type>, b: &IndexMap<String, Type>) -> bool {
+    a == b || Type::same_layout(a, b)
+}
+
 // ---------------------------------------------------------------------------
 // Lattice join (over a carry class)
 // ---------------------------------------------------------------------------
@@ -254,8 +260,8 @@ fn join(a: &Repr, b: &Repr) -> Repr {
         // param with the `T` (PackedStruct) arg. A PackedStruct IS a valid non-null NullableRecord
         // (same physical pointer), so the NullableRecord wins — the param slot's repr governs.
         // MUST come before the generic (Packed, Packed) arm (which would otherwise demote to Boxed).
-        (Packed(Layout::NullableRecord { fields: f1 }), Packed(Layout::PackedStruct { fields: f2 })) if f1 == f2 => a.clone(),
-        (Packed(Layout::PackedStruct { fields: f1 }), Packed(Layout::NullableRecord { fields: f2 })) if f1 == f2 => b.clone(),
+        (Packed(Layout::NullableRecord { fields: f1 }), Packed(Layout::PackedStruct { fields: f2 })) if same_record(f1, f2) => a.clone(),
+        (Packed(Layout::PackedStruct { fields: f1 }), Packed(Layout::NullableRecord { fields: f2 })) if same_record(f1, f2) => b.clone(),
         // Named-alias NullableRecord (empty fields, from `Named("T")|Null`) joined with any
         // NullableRecord or PackedStruct: the empty form is a subsumed representation of the same
         // physical pointer. Use the more specific form when known, else keep the empty NullableRecord.
@@ -264,6 +270,8 @@ fn join(a: &Repr, b: &Repr) -> Repr {
         (Packed(Layout::NullableRecord { .. }), Packed(Layout::NullableRecord { fields: f2 })) if f2.is_empty() => a.clone(),
         (Packed(Layout::NullableRecord { fields: f1 }), Packed(Layout::PackedStruct { .. })) if f1.is_empty() => a.clone(),
         (Packed(Layout::PackedStruct { .. }), Packed(Layout::NullableRecord { fields: f2 })) if f2.is_empty() => b.clone(),
+        (Packed(Layout::NullableRecord { fields: f1 }), Packed(Layout::NullableRecord { fields: f2 })) if same_record(f1, f2) => a.clone(),
+        (Packed(Layout::PackedStruct { fields: f1 }), Packed(Layout::PackedStruct { fields: f2 })) if same_record(f1, f2) => a.clone(),
         // NullableSumNode vs SumNode of the same sum (PERFORMANCE.md § Nullable sums): a non-null `*SumNode` IS a valid
         // NullableSumNode (same pointer), so the nullable form wins (mirrors NullableRecord above).
         (Packed(Layout::NullableSumNode { sum_ty: s1 }), Packed(Layout::SumNode { sum_ty: s2 })) if Type::same_sum_tags(s1, s2) => a.clone(),
@@ -493,12 +501,12 @@ fn make_array_repr(elem_ty: &Type) -> Repr {
 fn seeds_same_pointer(a: &Repr, b: &Repr) -> bool {
     match (a, b) {
         (Repr::Packed(Layout::PackedStruct { fields: f1 }),
-         Repr::Packed(Layout::NullableRecord { fields: f2 })) => f1 == f2 || f2.is_empty(),
+         Repr::Packed(Layout::NullableRecord { fields: f2 })) => same_record(f1, f2) || f2.is_empty(),
         (Repr::Packed(Layout::NullableRecord { fields: f1 }),
-         Repr::Packed(Layout::PackedStruct { fields: f2 })) => f1 == f2 || f1.is_empty(),
+         Repr::Packed(Layout::PackedStruct { fields: f2 })) => same_record(f1, f2) || f1.is_empty(),
         // Two NullableRecord reprs: compatible if either has empty fields (Named alias).
         (Repr::Packed(Layout::NullableRecord { fields: f1 }),
-         Repr::Packed(Layout::NullableRecord { fields: f2 })) => f1 == f2 || f1.is_empty() || f2.is_empty(),
+         Repr::Packed(Layout::NullableRecord { fields: f2 })) => same_record(f1, f2) || f1.is_empty() || f2.is_empty(),
         // PERFORMANCE.md § Nullable sums: a `*SumNode` arg into a `S | Null` param is the same pointer.
         (Repr::Packed(Layout::SumNode { sum_ty: s1 }),
          Repr::Packed(Layout::NullableSumNode { sum_ty: s2 })) => Type::same_sum_tags(s1, s2),

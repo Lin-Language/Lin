@@ -208,6 +208,7 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
     if crate::map_copy::map_record_copy(from, to).is_some()
         || crate::map_copy::sum_list_relayout(from, to).is_some()
         || crate::map_copy::tuple_relayout(from, to)
+        || crate::map_copy::sum_widens(from, to)
     {
         return Some(ConvKind::MapCopy);
     }
