@@ -3902,6 +3902,147 @@ impl StreamSource for CsvRowsSource {
     }
 }
 
+/// The first [`SHARING_SAMPLE`] rows of every [`SHARING_WINDOW`] are watched for values not seen
+/// before, so that the other rows pay nothing for the watching.
+const SHARING_WINDOW: u32 = 4096;
+const SHARING_SAMPLE: u32 = 256;
+/// Windows in a row whose sample is nearly all new before a column stops interning: more rows than
+/// a column such as a stop id, whose many values do come back, takes to go round.
+const SHARING_STREAK: u32 = 8;
+
+/// Whether one `recordRows` column interns its values. A column that almost always brings a new
+/// value gains nothing from the table, which would grow with the file, so it stops and makes
+/// ordinary counted strings instead. It does not start again.
+#[derive(Clone, Copy, Default)]
+struct ColumnSharing {
+    /// Values new to the table since the window began, among those looked up here.
+    fresh: u32,
+    streak: u32,
+    counted: bool,
+}
+
+impl ColumnSharing {
+    /// The string for one field, with a ref for the caller to release.
+    #[inline]
+    unsafe fn string(&mut self, table: &mut crate::string::CsvInternTable, field: &[u8]) -> *mut crate::string::LinString {
+        if self.counted {
+            return counted_field(field);
+        }
+        let misses = table.misses;
+        let string = crate::string::intern_csv_field_in(table, field);
+        self.fresh += table.misses.wrapping_sub(misses);
+        string
+    }
+}
+
+/// [`ColumnSharing`] for every kept column of one source.
+#[derive(Default)]
+struct Sharing {
+    columns: Vec<ColumnSharing>,
+    /// Rows to pass over before the next one that needs looking at.
+    quiet: u32,
+    /// Rows of the current window watched so far.
+    watched: u32,
+    stopped: bool,
+}
+
+impl Sharing {
+    fn new(columns: usize) -> Self {
+        Sharing { columns: vec![ColumnSharing::default(); columns], ..Default::default() }
+    }
+
+    /// Moves to the next row. True when its values must come from [`ColumnSharing::string`].
+    #[inline]
+    fn next_row(&mut self) -> bool {
+        if self.quiet > 0 {
+            self.quiet -= 1;
+            return false;
+        }
+        self.watch_row()
+    }
+
+    #[inline(never)]
+    fn watch_row(&mut self) -> bool {
+        if self.watched == 0 {
+            self.columns.iter_mut().for_each(|column| column.fresh = 0);
+        }
+        if self.watched == SHARING_SAMPLE {
+            self.end_sample();
+            if !self.stopped {
+                self.watched = 0;
+                self.quiet = SHARING_WINDOW - SHARING_SAMPLE - 1;
+                return false;
+            }
+        }
+        // With a column stopped every row needs watching, sampled or not.
+        let watch = self.stopped || self.watched < SHARING_SAMPLE;
+        self.watched = (self.watched + 1) % SHARING_WINDOW;
+        watch
+    }
+
+    fn end_sample(&mut self) {
+        for column in &mut self.columns {
+            if column.fresh > SHARING_SAMPLE / 8 * 7 {
+                column.streak += 1;
+            } else {
+                column.streak = 0;
+            }
+            if column.streak >= SHARING_STREAK {
+                column.counted = true;
+                self.stopped = true;
+            }
+        }
+    }
+}
+
+/// Out of line to keep it out of the loop over an interning row.
+#[inline(never)]
+unsafe fn counted_field(field: &[u8]) -> *mut crate::string::LinString {
+    crate::string::text_string(field)
+}
+
+#[inline(never)]
+unsafe fn refill_watched_row(
+    map: *mut crate::map::LinMap,
+    asm: &CsvAssembler,
+    row_start: usize,
+    columns: &[(usize, *mut crate::string::LinString)],
+    slots: &[u32],
+    sharing: &mut Sharing,
+) {
+    refill_row::<true>(map, asm, row_start, columns, slots, sharing);
+}
+
+/// Writes one row's fields over the strings of `map`, in the slots of `columns`. A row that is not
+/// watched has only interning columns.
+#[inline(always)]
+unsafe fn refill_row<const WATCH: bool>(
+    map: *mut crate::map::LinMap,
+    asm: &CsvAssembler,
+    row_start: usize,
+    columns: &[(usize, *mut crate::string::LinString)],
+    slots: &[u32],
+    sharing: &mut Sharing,
+) {
+    use crate::string::{holds_csv_field, intern_csv_field_in, lin_string_release, with_csv_intern_table};
+    with_csv_intern_table(|tbl| {
+        for (at, (&(column, _), &slot)) in columns.iter().zip(slots).enumerate() {
+            let field = asm.field(row_start + column);
+            let value = crate::map::string_map_value(map, slot);
+            let old = *value;
+            // A column often repeats from row to row, which spares the lookup.
+            if !holds_csv_field(old, field) {
+                *value = if WATCH {
+                    sharing.columns[at].string(tbl, field)
+                } else {
+                    intern_csv_field_in(tbl, field)
+                };
+                lin_string_release(old);
+            }
+        }
+    });
+}
+
 /// `recordRows(s)`: like `rows`, but consumes the first record as the header and yields one
 /// `{ String: String }` per subsequent data row (last-wins dup headers, lenient ragged rows).
 /// Header key LinStrings are interned once and reused across all rows to avoid per-row reallocation.
@@ -3920,6 +4061,7 @@ struct CsvRecordsSource {
     /// `last_row`'s table size and the slot of each column in it.
     last_cap: u32,
     last_slots: Vec<u32>,
+    sharing: Sharing,
     /// Requested column names for projection. `None` = all columns (default, full path).
     wanted: Option<Vec<Vec<u8>>>,
     /// True once the header has been pulled (it may legitimately be absent for an empty stream).
@@ -3946,50 +4088,44 @@ impl CsvRecordsSource {
     }
 
     /// The `{ String: String }` of one data row: the last row's map filled again when this source
-    /// holds the only ref to it and it is as it was built, else a new one. Values are interned, so
-    /// equal fields share one immortal string.
+    /// holds the only ref to it and it is as it was built, else a new one. Equal fields of a column
+    /// that interns share one immortal string.
     unsafe fn row_map(&mut self, row: std::ops::Range<usize>) -> *mut u8 {
         use crate::map::{lin_map_alloc_str_values, lin_map_retain, map_store};
-        use crate::string::{holds_csv_field, intern_csv_field_in, lin_string_release, with_csv_intern_table};
+        use crate::string::{lin_string_release, with_csv_intern_table};
         use crate::tagged::{alloc_tagged, TaggedVal, TAG_MAP, TAG_STR};
         let asm = &self.inner.asm;
         let complete = self.columns.last().is_some_and(|&(column, _)| column < row.len());
         let keys = || self.columns.iter().map(|&(_, key)| key);
+        let watch = self.sharing.next_row();
         let reuse = complete
             && !self.last_row.is_null()
             && crate::string::rc_peek(&(*self.last_row).refcount) == 1
             && crate::map::string_map_holds(self.last_row, self.last_cap, &self.last_slots, keys());
         if reuse {
             let map = self.last_row;
-            with_csv_intern_table(|tbl| {
-                for (&(column, _), &slot) in self.columns.iter().zip(&self.last_slots) {
-                    let field = asm.field(row.start + column);
-                    let value = crate::map::string_map_value(map, slot);
-                    let old = *value;
-                    // A column often repeats from row to row, which spares the lookup.
-                    if !holds_csv_field(old, field) {
-                        *value = intern_csv_field_in(tbl, field.as_ptr(), field.len() as u32);
-                        lin_string_release(old);
-                    }
-                }
-            });
+            if watch {
+                refill_watched_row(map, asm, row.start, &self.columns, &self.last_slots, &mut self.sharing);
+            } else {
+                refill_row::<false>(map, asm, row.start, &self.columns, &self.last_slots, &mut self.sharing);
+            }
             lin_map_retain(map);
             return alloc_tagged(TAG_MAP, map as u64);
         }
         let map = lin_map_alloc_str_values(self.columns.len().max(1) as u32);
         // Borrow the intern table ONCE for the whole row, not once per field.
         with_csv_intern_table(|tbl| {
-            for &(column, key) in &self.columns {
+            for (&(column, key), sharing) in self.columns.iter().zip(&mut self.sharing.columns) {
                 if column >= row.len() {
                     break; // short row: omit the trailing keys
                 }
                 let field = asm.field(row.start + column);
-                let v = intern_csv_field_in(tbl, field.as_ptr(), field.len() as u32);
+                let v = sharing.string(tbl, field);
                 let mut tv: TaggedVal = std::mem::zeroed();
                 tv.tag = TAG_STR;
                 tv.payload = v as u64;
                 map_store(map, key, &tv); // map retains key + value
-                lin_string_release(v); // no-op for immortal
+                lin_string_release(v);
             }
         });
         if !self.last_row.is_null() {
@@ -4044,6 +4180,7 @@ impl StreamSource for CsvRecordsSource {
                             (i, crate::string::lin_string_from_bytes(name.as_ptr(), name.len() as u32))
                         })
                         .collect();
+                    self.sharing = Sharing::new(self.columns.len());
                     self.has_header = true;
                 }
             }
@@ -4096,6 +4233,7 @@ pub unsafe extern "C" fn lin_stream_csv_records(s: *const u8, delim: i32) -> *mu
         last_row: std::ptr::null_mut(),
         last_cap: 0,
         last_slots: Vec::new(),
+        sharing: Sharing::default(),
         wanted: None,
         header_done: false,
     }))
@@ -4157,6 +4295,7 @@ pub unsafe extern "C-unwind" fn lin_stream_csv_records_projected(
         last_row: std::ptr::null_mut(),
         last_cap: 0,
         last_slots: Vec::new(),
+        sharing: Sharing::default(),
         wanted,
         header_done: false,
     }))
@@ -6024,5 +6163,44 @@ mod tests {
                 vec![b"y".to_vec(), expected.into_bytes(), b"z".to_vec()],
             ]);
         }
+    }
+}
+
+#[cfg(test)]
+mod column_sharing_tests {
+    use super::*;
+
+    /// Feeds `values` to one column and returns how many it was still interning.
+    fn interned(values: impl Iterator<Item = String>) -> usize {
+        let mut table = crate::string::CsvInternTable::default();
+        let mut sharing = Sharing::new(1);
+        let mut interned = 0;
+        for value in values {
+            sharing.next_row();
+            let column = &mut sharing.columns[0];
+            interned += usize::from(!column.counted);
+            unsafe { crate::string::lin_string_release(column.string(&mut table, value.as_bytes())) };
+        }
+        interned
+    }
+
+    const STOPS_AT: usize = ((SHARING_STREAK - 1) * SHARING_WINDOW + SHARING_SAMPLE) as usize;
+
+    #[test]
+    fn a_unique_column_stops_interning() {
+        assert_eq!(interned((0..100_000).map(|i| format!("u{i}"))), STOPS_AT);
+    }
+
+    #[test]
+    fn a_column_whose_values_come_back_keeps_interning() {
+        assert_eq!(interned((0..100_000).map(|i| format!("s{}", i % 4000))), 100_000);
+        assert_eq!(interned((0..400_000).map(|i| format!("t{}", i / 40))), 400_000);
+    }
+
+    #[test]
+    fn a_column_that_turns_unique_stops_interning() {
+        let values = (0..100_000).map(|i| if i < 10_000 { "a".to_string() } else { format!("u{i}") });
+        let kept = interned(values);
+        assert!((10_000 + STOPS_AT - SHARING_WINDOW as usize..10_000 + STOPS_AT + SHARING_WINDOW as usize).contains(&kept), "{kept}");
     }
 }

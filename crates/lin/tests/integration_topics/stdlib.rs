@@ -4492,6 +4492,57 @@ if kept is Error then print(kept["message"]) else kept.for(r => print(toJson(r))
     assert_eq!(run(&src), [&expected[..], &expected[..]].concat());
 }
 
+/// A column that is new on every row stops being interned: the values are still right however the
+/// rows are consumed, and they are freed, so what is left live stays far below the row count.
+#[test]
+fn test_csv_unique_column_stops_growing_the_intern_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unique.csv");
+    let mut text = String::from("id,kind\n");
+    for i in 0..100_000 {
+        text.push_str(&format!("id-{i},k{}\n", i % 3));
+    }
+    std::fs::write(&path, text).unwrap();
+
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream }} from "std/stream"
+import {{ recordRows }} from "std/csv"
+import {{ for }} from "std/iter"
+import {{ push, length }} from "std/array"
+
+val source = () => readStream("{path}").recordRows()
+var n = 0
+var wrong = 0
+source().for(r =>
+  if r["id"] != "id-${{n}}" || r["kind"] != "k${{n % 3}}" then wrong = wrong + 1
+  n = n + 1
+)
+print("${{n}} ${{wrong}}")
+
+val rows: {{ String: String }}[] = []
+val ids: String[] = []
+var m = 0
+source().for(r =>
+  if m % 9000 == 0 then rows.push(r)
+  if m % 9000 == 1 then ids.push(r["id"] ?? "")
+  m = m + 1
+)
+rows.for(r => print("${{r["id"] ?? ""}},${{r["kind"] ?? ""}}"))
+ids.for(id => print(id))
+"#,
+        path = path.display(),
+    );
+    let mut expected = vec!["100000 0".to_string()];
+    expected.extend((0..100_000).step_by(9000).map(|i| format!("id-{i},k{}", i % 3)));
+    expected.extend((0..100_000).skip(1).step_by(9000).map(|i| format!("id-{i}")));
+    assert_eq!(run(&src), expected);
+    if let Some(live) = live_allocs_with_leak_runtime(&src, "csv_unique_column") {
+        // Each of the two readers adds up to 28,928 strings before it stops.
+        assert!(live < 80_000, "{live} allocations still live after 100000 unique values");
+    }
+}
+
 #[test]
 fn test_csv_row_maps_are_reused_when_dropped() {
     let dir = tempfile::tempdir().unwrap();

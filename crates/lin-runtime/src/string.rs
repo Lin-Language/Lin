@@ -314,17 +314,6 @@ thread_local! {
     static CSV_INTERN_MISSES: RefCell<u64> = RefCell::new(0);
 }
 
-/// Intern `data[..len]` as an immortal `LinString`, returning the shared pointer. Called from the
-/// CSV record-to-object builder for every field value so equal strings are pointer-identical.
-///
-/// SAFETY: `data` must point to `len` valid bytes (the CSV assembler's field byte vector satisfies
-/// this). The returned pointer is an immortal `LinString` (refcount = IMMORTAL_RC); callers MUST
-/// NOT call `lin_string_release` on it (or, if they do, the immortal guard makes it a no-op).
-#[inline]
-pub(crate) unsafe fn intern_csv_field_bytes(data: *const u8, len: u32) -> *mut LinString {
-    CSV_INTERN_TABLE.with(|tbl| intern_csv_field_in(&mut tbl.borrow_mut(), data, len))
-}
-
 /// The CSV intern table. A field of up to eight bytes is keyed by its bytes packed into a word and
 /// its length, which spares hashing it byte by byte and comparing it through `memcmp`; a longer one
 /// by its exact bytes.
@@ -332,10 +321,26 @@ pub(crate) unsafe fn intern_csv_field_bytes(data: *const u8, len: u32) -> *mut L
 pub(crate) struct CsvInternTable {
     short: HashMap<ShortField, *mut LinString, std::hash::BuildHasherDefault<ShortFieldHasher>>,
     long: HashMap<Box<[u8]>, *mut LinString, FastBuildHasher>,
+    /// Lookups of a field the table did not hold.
+    pub(crate) misses: u32,
 }
+
+/// The most strings one thread's table holds, so that reading file after file cannot grow it for
+/// ever.
+const TABLE_LIMIT: usize = 1 << 20;
 
 /// The longest field [`short_word`] holds whole.
 const SHORT_FIELD: usize = 8;
+
+impl CsvInternTable {
+    fn len(&self) -> usize {
+        self.short.len() + self.long.len()
+    }
+
+    fn is_full(&self) -> bool {
+        self.len() >= TABLE_LIMIT
+    }
+}
 
 /// The length keeps a field apart from a longer one that ends in NUL bytes.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -413,21 +418,19 @@ pub(crate) fn with_csv_intern_table<R>(f: impl FnOnce(&mut CsvInternTable) -> R)
     CSV_INTERN_TABLE.with(|tbl| f(&mut tbl.borrow_mut()))
 }
 
-/// Intern one field into an already-borrowed table (batch path). Same semantics as
-/// `intern_csv_field_bytes` (immortal shared LinString, pointer-identity for equal bytes).
-///
-/// SAFETY: `data` must point to `len` valid bytes; returned pointer is immortal — do not release.
+/// A ref to the immortal string `table` holds for `bytes`, so that equal fields are
+/// pointer-identical. A field not there before is counted in [`CsvInternTable::misses`], and a full
+/// table gives it a new counted string.
 #[inline]
-pub(crate) unsafe fn intern_csv_field_in(
-    table: &mut CsvInternTable,
-    data: *const u8,
-    len: u32,
-) -> *mut LinString {
-    let bytes = std::slice::from_raw_parts(data, len as usize);
+pub(crate) unsafe fn intern_csv_field_in(table: &mut CsvInternTable, bytes: &[u8]) -> *mut LinString {
     if bytes.len() <= SHORT_FIELD {
-        let key = ShortField { word: short_word(bytes), len };
+        let key = ShortField { word: short_word(bytes), len: bytes.len() as u32 };
         if let Some(&ptr) = table.short.get(&key) {
             return ptr;
+        }
+        table.misses = table.misses.wrapping_add(1);
+        if table.is_full() {
+            return lin_string_from_bytes(bytes.as_ptr(), key.len);
         }
         let ptr = immortal_csv_field(bytes);
         table.short.insert(key, ptr);
@@ -435,6 +438,10 @@ pub(crate) unsafe fn intern_csv_field_in(
     } else {
         if let Some(&ptr) = table.long.get(bytes) {
             return ptr;
+        }
+        table.misses = table.misses.wrapping_add(1);
+        if table.is_full() {
+            return lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
         }
         let ptr = immortal_csv_field(bytes);
         table.long.insert(bytes.to_vec().into_boxed_slice(), ptr);
@@ -466,7 +473,7 @@ pub extern "C" fn lin_csv_intern_report() {
         let h = CSV_INTERN_HITS.with(|h| *h.borrow());
         let m = CSV_INTERN_MISSES.with(|m| *m.borrow());
         let table = tbl.borrow();
-        let d = table.short.len() + table.long.len();
+        let d = table.len();
         (h, m, d)
     });
     eprintln!("[csv-intern] hits={hits} misses={misses} distinct_strings={distinct}");
@@ -3986,6 +3993,27 @@ mod csv_intern_tests {
     }
 
     #[test]
+    fn a_full_table_takes_no_more() {
+        let mut table = CsvInternTable::default();
+        unsafe {
+            let first = intern_csv_field_in(&mut table, b"0");
+            for i in 1..TABLE_LIMIT {
+                intern_csv_field_in(&mut table, i.to_string().as_bytes());
+            }
+            for field in [&b"new"[..], b"a long new field"] {
+                let before = table.misses;
+                let string = intern_csv_field_in(&mut table, field);
+                assert!(table.misses == before + 1 && holds_csv_field(string, field) && (*string).refcount == 1);
+                lin_string_release(string);
+            }
+            assert_eq!(table.len(), TABLE_LIMIT);
+            let before = table.misses;
+            assert_eq!(intern_csv_field_in(&mut table, b"0"), first);
+            assert_eq!(table.misses, before);
+        }
+    }
+
+    #[test]
     fn equal_fields_and_only_those_share_a_string() {
         let fields = fields();
         let mut table = CsvInternTable::default();
@@ -3993,11 +4021,11 @@ mod csv_intern_tests {
             let mut seen = Vec::new();
             for field in &fields {
                 let boxed = field.clone().into_boxed_slice();
-                seen.push(intern_csv_field_in(&mut table, boxed.as_ptr(), boxed.len() as u32));
+                seen.push(intern_csv_field_in(&mut table, &boxed));
             }
             for (field, &s) in fields.iter().zip(&seen) {
                 let again = field.clone().into_boxed_slice();
-                assert_eq!(s, intern_csv_field_in(&mut table, again.as_ptr(), again.len() as u32));
+                assert_eq!(s, intern_csv_field_in(&mut table, &again));
                 for other in &fields {
                     assert_eq!(holds_csv_field(s, other), other == field, "{field:?} {other:?}");
                 }
