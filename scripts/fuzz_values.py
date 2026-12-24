@@ -6157,6 +6157,143 @@ def cycle_case(rng):
     return {"code": imports + decls + "\n".join(lines) + "\n", "expect": [(out, False)]}
 
 
+# ---------------------------------------------------------------- litunion
+
+
+LITERAL_PAIRS = [
+    ("1 | 2", "Int32", [1, 2], [7, 9]),
+    ('"a" | "b"', "String", ["a", "b"], ["zz", "q"]),
+    ("1", "Int64", [1], [7]),
+]
+
+
+def litunion_case(rng):
+    """A union of records that differ only in literal types, narrowed by `is` or match and then written.
+    No name of the narrower type holds the value, so the write must be seen by every holder."""
+    narrow, wide, small, large = rng.choice(LITERAL_PAIRS)
+    nested = rng.random() < 0.3
+    path = '["in"]["n"]' if nested else '["n"]'
+
+    def record(t):
+        return '{ "in": { "n": %s }, "k": Int32 }' % t if nested else '{ "n": %s, "k": Int32 }' % t
+
+    decls = ["type A = " + record(narrow), "type B = " + record(wide)]
+    if rng.random() < 0.5:
+        decls.reverse()
+    arms = "A | B" if rng.random() < 0.5 else "B | A"
+    union = arms
+    if rng.random() < 0.5:
+        union = "U"
+        decls.append("type U = " + arms)
+
+    start = rng.choice(small)
+    if rng.random() < 0.25:
+        start = rng.choice(large)
+    value = [start]
+
+    def is_(variant):
+        return variant == "B" or value[0] in small
+
+    literal = '{ "in": { "n": %s }, "k": 5 }' % lin(start) if nested else '{ "n": %s, "k": 5 }' % lin(start)
+    lines, out, funcs = [], [], []
+    holder = rng.choice(["val", "field", "list", "map", "tuple", "param", "returned"])
+    source = literal
+    if rng.random() < 0.3:
+        lines.append("val w: B = %s" % literal)
+        source = "w"
+    if holder == "val":
+        lines.append("val u: %s = %s" % (union, source))
+        whole = "u"
+    elif holder == "field":
+        lines.append('val h: { "t": %s } = { "t": %s }' % (union, source))
+        whole = 'h["t"]'
+    elif holder == "list":
+        lines.append("val h: (%s)[] = [%s]" % (union, source))
+        whole = "h[0]"
+    elif holder == "tuple":
+        lines.append("val h: [%s, Int32] = [%s, 1]" % (union, source))
+        whole = "h[0]"
+    elif holder == "map":
+        lines.append('val h: { String: %s } = { "a": %s }' % (union, source))
+        lines.append('val u = h["a"]')
+        whole = "u"
+    elif holder == "param":
+        lines.append("val x0: %s = %s" % (union, source))
+        lines.append("val pass = (p: %s): %s => p" % (union, union))
+        lines.append("val u = pass(x0)")
+        whole = "u"
+    else:
+        funcs.append("val make = (): %s => %s" % (union, literal))
+        lines.append("val u = make()")
+        whole = "u"
+
+    def show(expr):
+        lines.append("print(toString(%s%s))" % (expr, path))
+        out.append(str(value[0]))
+
+    for step in range(rng.randint(1, 3)):
+        v = "v%d" % step
+        variant = rng.choice(["A", "B", "B"])
+        new = rng.choice(small if variant == "A" else large + small)
+        lines.append("val %s = %s" % (v, whole))
+        if holder == "map":
+            lines.append("if %s != null then" % v)
+            indent = "  "
+        else:
+            indent = ""
+        through = rng.choice(["name", "name", "param", "narrowparam", "field", "list", "map"])
+        test = rng.choice(["is", "match"])
+
+        def write(name):
+            if through == "name":
+                return ["%s%s = %s" % (name, path, lin(new))]
+            if through == "narrowparam":
+                f = "w%d" % step
+                funcs.extend(["val %s = (p: %s): Null =>" % (f, variant), "  p%s = %s" % (path, lin(new)), "  return null"])
+                return ["%s(%s)" % (f, name)]
+            if through == "field":
+                return ['val box%d: { "w": %s } = { "w": %s }' % (step, variant, name), 'box%d["w"]%s = %s' % (step, path, lin(new))]
+            if through == "list":
+                return ["val items%d: %s[] = [%s]" % (step, variant, name), "items%d[0]%s = %s" % (step, path, lin(new))]
+            return ['val m%d: { String: %s } = { "k": %s }' % (step, variant, name), 'val d%d = m%d["k"]' % (step, step),
+                    "if d%d != null then" % step, "  d%d%s = %s" % (step, path, lin(new))]
+
+        if through == "param":
+            f = "g%d" % step
+            body = ["val %s = (p: %s): Null =>" % (f, union)]
+            if test == "is":
+                body += ["  if p is %s then" % variant, "    p%s = %s" % (path, lin(new))]
+            else:
+                body += ["  match p", "    is %s =>" % variant, "      p%s = %s" % (path, lin(new)), "    else => null"]
+            funcs.extend(body + ["  return null"])
+            lines.append(indent + "%s(%s)" % (f, v))
+            hit = is_(variant)
+        elif test == "is":
+            lines.append(indent + "if %s is %s then" % (v, variant))
+            lines.extend(indent + "  " + l for l in write(v))
+            hit = is_(variant)
+        else:
+            lines.append(indent + "match %s" % v)
+            lines.append(indent + "  is %s =>" % variant)
+            lines.extend(indent + "    " + l for l in write(v))
+            lines.append(indent + "  else => null")
+            hit = is_(variant)
+        if hit:
+            value[0] = new
+        show(whole)
+        if holder == "field" or holder in ("list", "tuple"):
+            lines.append("print(toString(%s%s))" % (whole, path))
+            out.append(str(value[0]))
+    if source == "w":
+        show("w")
+    imports = 'import { print } from "std/io"\nimport { toString } from "std/string"\n'
+    body = funcs + lines
+    if rng.random() < 0.5:
+        # The writing functions are declared where the values they take are.
+        body = ["val main = (): Null =>"] + ["  " + l for l in body] + ["  return null", "main()"]
+    return {"code": imports + "\n".join(decls + body) + "\n", "expect": [(out, False)]}
+
+
 # ---------------------------------------------------------------- borrow
 
 def borrow_case(rng):
@@ -7955,7 +8092,7 @@ def writes_case(rng):
 
 # ---------------------------------------------------------------- running
 
-FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case, "windows": window_case, "fields": field_case, "hold": hold_case, "closures": closure_case, "walk": walk_case, "build": build_case, "matrix": matrix_case, "narrow": narrow_case, "inner": inner_case, "literal": literal_case, "escape": escape_case, "retype": retype_case, "slices": slices_case, "defaults": defaults_case, "chains": chains_case, "tuples": tuples_case, "mutual": mutual_case, "borrow": borrow_case, "order": order_case, "grow": grow_case, "cycle": cycle_case, "unionfirst": unionfirst_case, "elem": elem_case, "chainval": chainval_case}
+FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case, "windows": window_case, "fields": field_case, "hold": hold_case, "closures": closure_case, "walk": walk_case, "build": build_case, "matrix": matrix_case, "narrow": narrow_case, "inner": inner_case, "literal": literal_case, "escape": escape_case, "retype": retype_case, "slices": slices_case, "defaults": defaults_case, "chains": chains_case, "tuples": tuples_case, "mutual": mutual_case, "borrow": borrow_case, "order": order_case, "grow": grow_case, "cycle": cycle_case, "litunion": litunion_case, "unionfirst": unionfirst_case, "elem": elem_case, "chainval": chainval_case}
 
 
 def arranged(case, keep):
