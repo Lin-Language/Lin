@@ -3672,3 +3672,118 @@ run(7)
         assert_eq!(out, want);
     }
 }
+
+const ENTRIES_PARTS: &str = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { for, map, filter, reduce, some, range } from "std/iter"
+import { length, push } from "std/array"
+import { entries } from "std/object"
+
+type P = { "a": Int32 }
+
+val run = (round: Int32) =>
+  val recs: { String: P } = {}
+  val mixed: { String: Int32 | String } = {}
+  val gaps: { String: String | Null } = {}
+  range(0, 3).for(i =>
+    recs["r${i}"] = { "a": i + round }
+    mixed["m${i}"] = if i == 1 then "s${round}" else i
+    gaps["g${i}"] = if i == 1 then null else "v${round}")
+  var seen: String[] = []
+  recs.entries(([k, v]) => seen.push("${k}:${v["a"]}"))
+  mixed.entries(([k, v]) => seen.push("${k}:${toString(v)}"))
+  gaps.entries(([k, v]) => seen.push("${toString(v)}"))
+  recs.entries(([k, v]) => seen.push(k))
+  print(seen.join(" "))
+  print(entries(mixed).map(([k, v]) => k).join(","))
+  print(entries(recs).map(([k, v]) => v["a"]).map(n => toString(n)).join(","))
+  print(toString(entries(recs).some(([k, v]) => k == "r2")))
+  print(entries(gaps).filter(([k, v]) => k != "g0").map(([k, v]) => toString(v)).join(","))
+  print(entries(mixed).filter(([k, v]) => v is String).map(([k, v]) => k).join(","))
+  print(toString(entries(recs).reduce(0, (acc, [k, v]) => acc + v["a"])))
+  val later = entries(recs).map(([k, v]) => [1].map(n => "${k}${n}").join(""))
+  print(later.join(","))
+  // A callback that adds to the map it walks sees the entries the map held when the walk began.
+  var visited = 0
+  mixed.entries(([k, v]) =>
+    mixed["more${k}"] = v
+    visited = visited + 1)
+  print("${visited} ${length(entries(mixed))}")
+
+range(0, 2).for(round => run(round))
+"#;
+
+fn entries_parts_want() -> Vec<String> {
+    (0..2)
+        .flat_map(|r| {
+            vec![
+                format!("r0:{} r1:{} r2:{} m0:0 m1:s{r} m2:2 v{r} null v{r} r0 r1 r2", r, r + 1, r + 2),
+                "m0,m1,m2".to_string(),
+                format!("{},{},{}", r, r + 1, r + 2),
+                "true".to_string(),
+                format!("null,v{r}"),
+                "m1".to_string(),
+                format!("{}", 3 * r + 3),
+                "r01,r11,r21".to_string(),
+                "3 6".to_string(),
+            ]
+        })
+        .collect()
+}
+
+/// A walk of `entries` reads only the parts its callback names, and the two-argument form reads each
+/// entry by position, whatever the values are.
+#[test]
+fn test_entries_walks_read_only_what_the_callback_names() {
+    assert_eq!(run(ENTRIES_PARTS), entries_parts_want());
+    if let Some(out) = run_asan_case_full(ENTRIES_PARTS, None, true, true, true) {
+        assert_eq!(out, entries_parts_want());
+    }
+    let source = r#"import { print } from "std/io"
+import { for, map, some, range } from "std/iter"
+import { entries } from "std/object"
+
+val byKey = (m: { String: String }) => entries(m).some(([k, v]) => k == "none")
+val byValue = (m: { String: String }) => entries(m).map(([k, v]) => v)
+val addUp = (m: { String: { "a": Int32 } }) =>
+  var total = 0
+  m.entries(([k, v]) => total = total + v["a"])
+  return total
+
+print(byKey({ "a": "b" }))
+print(byValue({ "a": "b" }))
+print(addUp({ "a": { "a": 1 } }))
+"#;
+    let ir = build_ir(source);
+    let by_key = ir_function(&ir, "byKey");
+    assert!(!by_key.contains("@lin_map_value_str_at("), "the value was read:\n{by_key}");
+    let by_value = ir_function(&ir, "byValue");
+    assert!(!by_value.contains("@lin_map_key_str_at("), "the key was read:\n{by_value}");
+    let each = ir_function(&ir, "\"addUp$SObj_a_Int32\"");
+    assert!(
+        !each.contains("@lin_map_keys(") && !each.contains("@lin_map_raw_key_at("),
+        "the entry was not read by position:\n{each}"
+    );
+}
+
+#[test]
+fn test_entries_walks_of_record_and_union_values_do_not_leak() {
+    let prog = |n: u32| format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ for, map, range }} from "std/iter"
+import {{ length }} from "std/array"
+import {{ entries }} from "std/object"
+var seen = 0
+range(0, {n}).for(i =>
+  val recs: {{ String: {{ "a": String }} }} = {{ "r": {{ "a": "x${{i}}" }} }}
+  val mixed: {{ String: Int32 | String }} = {{ "m": "s${{i}}" }}
+  recs.entries(([k, v]) => seen = seen + length(v["a"]))
+  mixed.entries(([k, v]) => seen = seen + length(toString(v)))
+  seen = seen + entries(mixed).map(([k, v]) => k).length()
+  seen = seen + entries(recs).map(([k, v]) => v).length())
+print(seen > 0)
+"#
+    );
+    assert_no_per_call_leak(prog, "entries_parts");
+}
