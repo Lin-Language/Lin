@@ -5789,14 +5789,52 @@ fn types_naming_the_next_two(count: usize) -> String {
     source + "val x: T0 = { \"v\": 7, \"a\": null, \"b\": [] }\nprint(\"${x[\"v\"]}\")\n"
 }
 
+/// `count` record types, each naming every other one.
+fn types_naming_each_other(count: usize) -> String {
+    let mut source = String::new();
+    for i in 0..count {
+        let fields: Vec<String> =
+            (0..count).filter(|&j| j != i).map(|j| format!("\"f{j}\": T{j} | Null")).collect();
+        source += &format!("type T{i} = {{ \"v\": Int32, {} }}\n", fields.join(", "));
+    }
+    source + "val x: T0 = { \"v\": 7 }\n"
+}
+
 /// #1252: types that unfold past the size limit are refused; ones below it work.
 #[test]
 fn test_mutually_recursive_types_past_the_size_limit_are_an_error() {
-    assert_eq!(run(&types_naming_the_next_two(6)), vec!["7"]);
-    let (ok, errors) = check_source(&types_naming_the_next_two(10));
+    assert_eq!(run(&types_naming_the_next_two(10)), vec!["7"]);
+    let (ok, errors) = check_source(&types_naming_each_other(10));
     assert!(!ok && errors.contains("this type is too large to check"), "{errors}");
     assert_eq!(errors.matches("Error:").count(), 1, "{errors}");
     assert!(errors.contains("make fewer of these types name each other"), "{errors}");
+}
+
+/// #1252: an importer unfolds another module's mutually recursive types as that module does.
+#[test]
+fn test_mutually_recursive_types_of_an_imported_module_are_not_unfolded_again() {
+    let dir = scratch("imported_mutual_types");
+    fs::create_dir_all(&dir).unwrap();
+    let mut types = String::new();
+    for i in 0..10 {
+        types += &format!(
+            "export type T{i} = {{ \"v\": Int32, \"a\": T{} | Null, \"b\": T{}[] }}\n",
+            (i + 1) % 10,
+            (i + 2) % 10
+        );
+    }
+    fs::write(dir.join("types.lin"), types).unwrap();
+    fs::write(
+        dir.join("main.lin"),
+        "import { print } from \"std/io\"\nimport { T0, T5 } from \"types\"\ntype Pair = { \"l\": T0, \"r\": T5 | Null }\nval p: Pair = { \"l\": { \"v\": 7, \"a\": null, \"b\": [] }, \"r\": null }\nprint(\"${p[\"l\"][\"v\"]}\")\n",
+    )
+    .unwrap();
+    let bin = dir.join("main");
+    let built = lin_cmd().args(["build"]).arg(dir.join("main.lin")).arg("-o").arg(&bin).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let out = Command::new(&bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "7\n");
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Each source fails to check, saying `hint`.
