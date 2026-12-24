@@ -85,7 +85,7 @@ unsafe fn read_byte_buf(arr: *const u8) -> Vec<u8> {
 
 /// `std/encoding.hexEncode`: two lower-case hex digits per byte, as an owned `String`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_encoding_hex(arr: *const u8) -> *mut crate::string::LinString {
+pub unsafe extern "C-unwind" fn lin_encoding_hex(arr: *const u8) -> *mut crate::string::LinString {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let hex: Vec<u8> = read_byte_buf(arr)
         .iter()
