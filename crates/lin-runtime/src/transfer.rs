@@ -235,7 +235,7 @@ unsafe fn clone_slot(slot: crate::sealed::Slot) {
 /// the same descriptor via `release_sealed_array_elems`) frees them exactly once, on the worker.
 unsafe fn clone_sealed_array(src: *const LinArray) -> *mut LinArray {
     let len = (*src).len;
-    let stride = (*src).elem_stride;
+    let stride = (*src).elem_stride as u64;
     let desc = (*src).elem_desc;
     let named = (*src).elem_named_desc;
     // Allocate a fresh 0xFE array of the same stride/desc, capacity >= len.
@@ -1024,7 +1024,7 @@ mod tests {
             let dst = clone_array(src);
             assert!(!dst.is_null() && dst != src);
             assert_eq!((*dst).elem_tag, crate::array::SEALED_ARRAY_TAG);
-            assert_eq!((*dst).elem_stride, stride);
+            assert_eq!((*dst).elem_stride as u64, stride);
             assert_eq!((*dst).len, 2);
             assert_eq!((*dst).elem_desc, heap_desc.as_ptr()); // descriptor preserved
             // Each element's String must be a PRIVATE copy (distinct pointer, same bytes, rc 1).
