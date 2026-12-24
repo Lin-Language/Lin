@@ -119,7 +119,7 @@ pub(crate) fn plans(func: &lir::LinFunction) -> HashMap<lir::Temp, Reuse> {
                     .filter(|i| !matches!(i, Instruction::Release { .. }))
                     .flat_map(|i| instr_use_def(i).0)
                     .chain(terminator_uses(&block.terminator))
-                    .chain(liveness.live_out.get(&block.id).into_iter().flatten().copied())
+                    .chain(liveness.live_out.get(&block.id).into_iter().flat_map(|live| live.iter()))
                     .any(|t| reach.contains(&t));
             if !read {
                 out.insert(result, Reuse { releases, slot });
