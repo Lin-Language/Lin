@@ -838,6 +838,8 @@ pub(crate) fn push_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type,
             });
         }
         None => {
+            let copy = super::coerce::copy_map_record(val, val_ty, elem_ty, builder);
+            let (val, val_ty) = if copy == val { (val, val_ty) } else { (copy, elem_ty) };
             // A list of strings, lists or records takes the element as it is, with no box.
             let unboxed = val_ty == elem_ty && (matches!(val_ty, Type::Str | Type::Array(_)) || is_sealed_scalar_repr(val_ty));
             let boxed = if unboxed { val } else { box_to_json(val, val_ty, builder) };
@@ -4699,6 +4701,8 @@ fn lower_reduce_step(args: &[TypedExpr], result_type: &Type, builder: &mut FuncB
     }
 
     let init_raw = lower_expr(&args[1], builder, ctx);
+    let copy = super::coerce::copy_map_record(init_raw, &init_ty, result_type, builder);
+    let (init_raw, init_ty) = if copy == init_raw { (init_raw, init_ty) } else { (copy, result_type.clone()) };
     // A sum-eligible init is physically a raw `*SumNode`; the boxed-AnyVal phi (and the closure ABI's
     // boxed params) need it materialized into an AnyVal box first.
     let init = if crate::repr::sum_type_eligible(&init_ty) {

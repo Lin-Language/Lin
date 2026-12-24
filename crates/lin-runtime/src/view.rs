@@ -768,6 +768,30 @@ pub unsafe extern "C-unwind" fn lin_record_copy_map(map: *mut LinMap, node: *con
     record_copy(map, node)
 }
 
+/// A new list of the records of `arr`, each held as a map copied by `node`. `arr` is borrowed.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_record_copy_list(arr: *mut LinArray, node: *const CopyNode) -> *mut LinArray {
+    if arr.is_null() {
+        return arr;
+    }
+    let copy = shallow_list(arr);
+    let mut copier = RecordCopier { root: (0, std::ptr::null(), 0), unfilled: Vec::new() };
+    crate::copy_memo::lin_copy_begin();
+    for i in 0..(*copy).len as usize {
+        let slot = (*copy).data.add(i) as *mut TaggedVal;
+        let value = std::ptr::read(slot);
+        if value.tag == TAG_MAP {
+            if let Some(new) = copier.replacement(value, node) {
+                std::ptr::write(slot, new);
+                release_tagged_payload_pub(&value);
+            }
+        }
+    }
+    copier.fill_copies();
+    crate::copy_memo::lin_copy_end();
+    copy
+}
+
 /// [`lin_record_copy_map`] for a boxed value: any other value than a record held as a map is itself.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_record_copy_boxed(value: *const u8, node: *const CopyNode) -> *mut u8 {

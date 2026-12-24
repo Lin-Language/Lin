@@ -42,6 +42,12 @@ pub enum ConvKind {
     /// boxed-fallback results of `partition`/`groupBy`/`chunk`). Found by the codegen identity
     /// checker: the lowerer's predicates never named it, codegen did it anyway.
     NestedArrayReproject,
+    /// A record held as a map going into other field types: a copy, then whatever else the crossing
+    /// needs. See [`crate::map_copy`].
+    MapCopy,
+    /// A function value called at other record field types: a new function that copies what passes
+    /// through it. See [`crate::map_copy::function_copy`].
+    FunctionCopy,
     // ---- nullable records (`T | Null` as a raw nullable pointer) ----
     /// Nullable record -> boxed union / AnyVal (null-guarded box).
     NullableRecordBox,
@@ -197,9 +203,20 @@ pub(crate) fn boxes_into_name(from: &Type, to: &Type) -> bool {
             && (Type::named_record_fields(n).is_some() || matches!(Type::alias_body(n), Some(Type::Object { .. }))))
 }
 
-/// The `type_repr_differs` half: the box / project / re-layout boundary between pointer-ish
-/// representations. `None` = identity.
+/// The `type_repr_differs` half: the crossings that make another value. `None` = identity.
 pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
+    if crate::map_copy::map_record_copy(from, to).is_some() {
+        return Some(ConvKind::MapCopy);
+    }
+    if crate::map_copy::function_copy(from, to).is_some() {
+        return Some(ConvKind::FunctionCopy);
+    }
+    representation(from, to)
+}
+
+/// The box / project / re-layout boundary between pointer-ish representations. A call argument
+/// that the callee only reads is shared wherever this is `None`.
+pub(crate) fn representation(from: &Type, to: &Type) -> Option<ConvKind> {
     use ConvKind::*;
     // PERFORMANCE.md § Nullable sums NullableSumNode: `S | Null` is a raw nullable `*SumNode`. Between it and `S` (or
     // another `S | Null`) with the SAME tag assignment, `Null`, or the recursive `Named` alias, the
