@@ -142,12 +142,6 @@ impl<'ctx> Codegen<'ctx> {
         go(fields, &mut Vec::new())
     }
 
-    /// Whether `fty` is a literal type, or a union of integer literals, held in a slot of the type that
-    /// stores it, so that its row states the values it takes.
-    fn is_literal_slot(fty: &Type) -> bool {
-        matches!(fty, Type::StrLit(_) | Type::IntLit(_)) || (matches!(fty, Type::Union(_)) && fty.int_lit_storage().is_some())
-    }
-
     /// Emit (and cache) the static NAMED full-field descriptor global for a sealed record (PERFORMANCE.md § Representation is determined by the type
     /// Stage 3b mechanism (i)) and return a pointer to it. UNLIKE `sealed_descriptor` (heap-only,
     /// nameless), this lists EVERY field — scalar and heap — with its NAME, struct-relative byte
@@ -199,7 +193,7 @@ impl<'ctx> Codegen<'ctx> {
                 // and `{ "in": { "x", "y" } }` must not share one descriptor (the second type would
                 // silently inherit the first's nested layout).
                 // A list, map or union row carries the field's shape, so its type is part of the key.
-                let nested = if Self::is_literal_slot(fty) || (matches!(fty, Type::Union(_)) && Self::field_slot(fty).is_tagged()) || !Self::field_slot(fty).is_tagged()
+                let nested = if (matches!(fty, Type::Union(_)) && Self::field_slot(fty).is_tagged()) || !Self::field_slot(fty).is_tagged()
                     && (matches!(fty, Type::Object { .. } | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. }) || Self::field_slot(fty) == FieldSlot::Ptr(PtrSlot::SumNode))
                     || Self::nullable_sealed_record_type(fty).is_some()
                 {
@@ -264,7 +258,6 @@ impl<'ctx> Codegen<'ctx> {
             let shape = match fty {
                 Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } => self.shape_of(fty),
                 Type::Union(_) if Self::field_slot(fty).is_tagged() => self.shape_of(fty),
-                _ if Self::is_literal_slot(fty) => self.shape_of(fty),
                 _ => None,
             };
             nested_ptrs.push(Some(shape.unwrap_or_else(|| ptr_ty.const_null())));
