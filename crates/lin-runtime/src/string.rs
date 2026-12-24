@@ -1726,6 +1726,9 @@ pub unsafe extern "C" fn lin_string_trim_end(s: *const LinString) -> *mut LinStr
 /// serializer) so the two can never drift. Produces a valid JSON string literal.
 fn push_json_escaped(out: &mut String, st: &str) {
     out.reserve(st.len() + 2);
+    if st.len() <= SHORT_STRING && push_json_short(out, st.as_bytes()) {
+        return;
+    }
     out.push('"');
     let mut plain = 0;
     let mut i = 0;
@@ -1751,18 +1754,69 @@ fn push_json_escaped(out: &mut String, st: &str) {
     out.push('"');
 }
 
-/// The index of the first byte JSON must escape (a control byte, `"` or `\`), eight bytes a step.
+const SHORT_STRING: usize = 16;
+
+/// Quote a string of at most [`SHORT_STRING`] bytes that needs no escape, in one pass of fixed-size
+/// loads and stores; false, leaving `out` as it was, if it needs one. `out` has room for it.
 #[inline]
-fn json_escape_at(bytes: &[u8]) -> Option<usize> {
+fn push_json_short(out: &mut String, bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    debug_assert!(len <= SHORT_STRING && out.capacity() - out.len() >= len + 2);
+    // SAFETY: the caller reserved `len + 2` bytes, every store is within them, and the length is only
+    // advanced over a whole quoted copy of a `str`, which is UTF-8.
+    unsafe {
+        let buf = out.as_mut_vec();
+        let at = buf.as_mut_ptr().add(buf.len());
+        let (src, dst) = (bytes.as_ptr(), at.add(1));
+        // Two loads that overlap in the middle cover any length from one to two words.
+        let clean = if len >= 8 {
+            let (a, b) = (src.cast::<u64>().read_unaligned(), src.add(len - 8).cast::<u64>().read_unaligned());
+            dst.cast::<u64>().write_unaligned(a);
+            dst.add(len - 8).cast::<u64>().write_unaligned(b);
+            json_escapes(u64::from_le(a)) | json_escapes(u64::from_le(b)) == 0
+        } else if len >= 4 {
+            let (a, b) = (src.cast::<u32>().read_unaligned(), src.add(len - 4).cast::<u32>().read_unaligned());
+            dst.cast::<u32>().write_unaligned(a);
+            dst.add(len - 4).cast::<u32>().write_unaligned(b);
+            json_escapes(u64::from(a) | u64::from(b) << 32) == 0
+        } else if len > 0 {
+            let (a, b, c) = (*src, *src.add(len / 2), *src.add(len - 1));
+            *dst = a;
+            *dst.add(len / 2) = b;
+            *dst.add(len - 1) = c;
+            // The unused bytes are spaces, which need no escape.
+            json_escapes(0x2020_2020_2000_0000 | u64::from(a) | u64::from(b) << 8 | u64::from(c) << 16) == 0
+        } else {
+            true
+        };
+        if clean {
+            *at = b'"';
+            *at.add(len + 1) = b'"';
+            buf.set_len(buf.len() + len + 2);
+        }
+        clean
+    }
+}
+
+/// Non-zero if a byte of `w` must be escaped in JSON (a control byte, `"` or `\`). The lowest set bit
+/// is in the first such byte.
+#[inline]
+fn json_escapes(w: u64) -> u64 {
     const ONES: u64 = 0x0101_0101_0101_0101;
     const HIGH: u64 = ONES * 0x80;
     // The high bit of each byte below `n` (n <= 128) is set; bytes above the first may be too.
     let below = |w: u64, n: u8| w.wrapping_sub(ONES * u64::from(n)) & !w & HIGH;
+    below(w, 0x20) | below(w ^ (ONES * u64::from(b'"')), 1) | below(w ^ (ONES * u64::from(b'\\')), 1)
+}
+
+/// The index of the first byte JSON must escape (a control byte, `"` or `\`), eight bytes a step.
+#[inline]
+fn json_escape_at(bytes: &[u8]) -> Option<usize> {
     let mut chunks = bytes.chunks_exact(8);
     let mut i = 0;
     for chunk in &mut chunks {
         let w = u64::from_le_bytes(chunk.try_into().unwrap());
-        let hit = below(w, 0x20) | below(w ^ (ONES * u64::from(b'"')), 1) | below(w ^ (ONES * u64::from(b'\\')), 1);
+        let hit = json_escapes(w);
         if hit != 0 {
             return Some(i + hit.trailing_zeros() as usize / 8);
         }
@@ -2189,6 +2243,16 @@ unsafe fn push_json_field(out: &mut String, sealed: *const u8, offset: u32, nkin
             None => out.push_str("null"),
         },
         Some(NKind::Tagged) => push_json_value(out, slot as *const TaggedVal),
+        // A list, map or record is written from the slot, with no box around it.
+        Some(kind @ (NKind::Array | NKind::Map | NKind::Sealed)) => {
+            let child = *(slot as *const *const u8);
+            match kind {
+                _ if child.is_null() => out.push_str("null"),
+                NKind::Array => push_json_array(out, child as *const crate::array::LinArray),
+                NKind::Map => push_json_map(out, child as *const crate::map::LinMap),
+                _ => push_json_sealed_struct(out, child, *(child.add(16) as *const *const u8)),
+            }
+        }
         _ => {
             let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
             if boxed.is_null() {
@@ -3629,6 +3693,49 @@ mod trim_tests {
                 for c in pieces {
                     let text = format!("{a}{b}{c}");
                     assert_eq!(super::trim_text(&text), text.trim(), "{text:?}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod json_quote_tests {
+    use super::{push_json_escaped, SHORT_STRING};
+
+    fn quoted(text: &str) -> String {
+        let mut out = String::from("\"");
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    /// Every length either side of the short path, with a byte at each position that must be escaped,
+    /// sits next to one that must, or is outside ASCII.
+    #[test]
+    fn agrees_with_escaping_byte_by_byte() {
+        let specials = ['\0', '\x01', '\x08', '\x0c', '\n', '\r', '\t', '\x1f', ' ', '!', '"', '#', '[', '\\', ']', '\x7f', 'é', '日', '😀'];
+        let mut out = String::from("before");
+        for len in 0..=SHORT_STRING * 2 + 3 {
+            for at in 0..len.max(1) {
+                for special in specials {
+                    let mut text: String = "a".repeat(len);
+                    if len > 0 {
+                        text.replace_range(at..at + 1, &special.to_string());
+                    }
+                    out.truncate(6);
+                    push_json_escaped(&mut out, &text);
+                    assert_eq!(&out[6..], quoted(&text), "{text:?}");
                 }
             }
         }

@@ -16216,3 +16216,70 @@ fn test_a_literal_only_one_record_can_be_is_shared_wherever_it_is_held() {
         }
     }
 }
+
+const TO_JSON_FIELDS: &str = r#"import { print } from "std/io"
+import { toJson } from "std/json"
+
+type Inner = { "a": Int32 }
+type R = {
+  "name": String,
+  "list": String[],
+  "rows": Inner[],
+  "inner": Inner,
+  "map": { String: Int32 },
+  "maybe": Inner | Null,
+  "either": String | Int32,
+  "x": Float64,
+  "a long key with \"quotes\"": Boolean
+}
+
+val byName: { String: Int32 } = { "k\n": 1 }
+val row: R = {
+  "name": "é\t\u{0001} and a string well over sixteen bytes long \\",
+  "list": ["", "a", "日本"],
+  "rows": [{ "a": 1 }, { "a": 2 }],
+  "inner": { "a": 3 },
+  "map": byName,
+  "maybe": null,
+  "either": "s",
+  "x": 2.0,
+  "a long key with \"quotes\"": true
+}
+print(toJson(row))
+print(toJson([row, row]))
+"#;
+
+#[test]
+fn test_to_json_of_record_fields_is_byte_for_byte() {
+    let one = concat!(
+        r#"{"name":"é\t\u0001 and a string well over sixteen bytes long \\","list":["","a","日本"],"#,
+        r#""rows":[{"a":1},{"a":2}],"inner":{"a":3},"map":{"k\n":1},"maybe":null,"either":"s","x":2.0,"#,
+        r#""a long key with \"quotes\"":true}"#
+    );
+    let want = vec![one.to_string(), format!("[{one},{one}]")];
+    assert_eq!(run(TO_JSON_FIELDS), want);
+    if let Some(out) = run_asan_case_full(TO_JSON_FIELDS, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+/// `toJson` writes a record's list, map and record fields from their slots, with no box around each.
+#[test]
+fn test_to_json_allocates_nothing_for_a_record_field() {
+    let prog = |n: u32| format!(
+        r#"import {{ print }} from "std/io"
+import {{ toJson }} from "std/json"
+import {{ map, range }} from "std/iter"
+import {{ length }} from "std/array"
+type R = {{ "tags": String[], "inner": {{ "a": Int32 }} }}
+val rows: R[] = range(0, 400).map((i: Int32): R => {{ "tags": ["a"], "inner": {{ "a": i }} }})
+range(0, {n}).map(i => toJson(rows).length())
+print(length(rows))
+"#
+    );
+    let few = leak_counts_with_leak_runtime_env(&prog(1), "to_json_fields_a", &[]);
+    let more = leak_counts_with_leak_runtime_env(&prog(11), "to_json_fields_b", &[]);
+    let (Some((_, few)), Some((_, more))) = (few, more) else { return };
+    let per_call = (more - few) / 10;
+    assert!(per_call < 100, "toJson of 400 records allocated {per_call} times");
+}
