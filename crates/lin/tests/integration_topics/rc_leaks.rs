@@ -13346,3 +13346,41 @@ print("done")
         "borrowed_read_fault",
     );
 }
+
+// An element read that is only narrowed to a record stays in the frame: the record built from it is the
+// one allocation per call, with no box beside it.
+#[test]
+fn test_an_element_narrowed_to_a_record_is_read_without_a_box() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+import {{ for, range }} from "std/iter"
+type Walk = {{ "duration": Int32 }}
+type Ride = {{ "stops": Int32[] }}
+type Leg = Walk | Ride
+val ride = (r: Ride): Int32 => r["stops"][0]
+val total = (legs: Leg[], i: Int32): Int32 =>
+  val leg = legs[i]
+  return match leg
+    is Walk => leg["duration"]
+    else => ride(leg)
+val legs: Leg[] = []
+val walk: Walk = {{ "duration": 3 }}
+val trip: Ride = {{ "stops": [4] }}
+legs.push(walk)
+legs.push(trip)
+var sum = 0
+range(0, {n}).for(n => sum = sum + total(legs, 1))
+print(sum)
+"#
+        )
+    };
+    assert_eq!(run(&prog(1000)), ["4000"]);
+    let few = leak_counts_with_leak_runtime_env(&prog(1000), "narrowed_elem_few", &[]);
+    let many = leak_counts_with_leak_runtime_env(&prog(2000), "narrowed_elem_many", &[]);
+    if let (Some((live_few, total_few)), Some((live_many, total_many))) = (few, many) {
+        assert_eq!(live_few, live_many, "leaked per call");
+        assert!(total_many - total_few < 1500, "allocates a box per read: {total_few} then {total_many}");
+    }
+}

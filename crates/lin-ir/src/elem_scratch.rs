@@ -259,9 +259,12 @@ fn is_union(ty: &Type) -> bool {
     matches!(ty, Type::Union(_)) || ty.is_any_val()
 }
 
-/// Whether a box converted to `ty` yields a value of its own, never the box again.
+/// Whether a box converted to `ty` yields a value of its own, never the box again: codegen reads the
+/// payload, or builds a record from it. Any other type may be handed the box itself.
 fn leaves_the_box(ty: &Type) -> bool {
-    boxes_on_stack(ty) || matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Scalar)
+    boxes_on_stack(ty)
+        || matches!(ty, Type::Object { .. })
+        || matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Scalar)
 }
 
 /// Whether `instr` leaves the box `t` where it is: it reads it, copies out of it, or ends its life.
