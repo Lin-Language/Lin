@@ -1261,6 +1261,92 @@ pub unsafe extern "C-unwind" fn lin_sort_perm(arr: *const crate::array::LinArray
     out
 }
 
+/// One part of every element's sort key.
+enum Column<'a> {
+    Int32(&'a [i32]),
+    Int64(&'a [i64]),
+    Float64(&'a [f64]),
+    Text(Vec<TextKey<'a>>),
+    Tagged(Vec<TaggedVal>),
+}
+
+impl<'a> Column<'a> {
+    unsafe fn new(arr: *const crate::array::LinArray, n: usize) -> Self {
+        let data = (*arr).data;
+        match (*arr).elem_tag {
+            _ if n == 0 => Column::Int32(&[]),
+            TAG_INT32 => Column::Int32(std::slice::from_raw_parts(data as *const i32, n)),
+            TAG_INT64 => Column::Int64(std::slice::from_raw_parts(data as *const i64, n)),
+            TAG_FLOAT64 => Column::Float64(std::slice::from_raw_parts(data as *const f64, n)),
+            _ => {
+                let views: Vec<TaggedVal> = (0..n).map(|i| sort_elem(arr, i)).collect();
+                if views.iter().all(|v| v.tag == TAG_STR) {
+                    let text = |v: &TaggedVal| TextKey::new(&*(v.payload as *const crate::string::LinString));
+                    Column::Text(views.iter().map(text).collect())
+                } else {
+                    Column::Tagged(views)
+                }
+            }
+        }
+    }
+
+    /// As `lin_tagged_sort_cmp` orders the two parts.
+    #[inline]
+    fn cmp(&self, a: usize, b: usize) -> std::cmp::Ordering {
+        match self {
+            Column::Int32(k) => k[a].cmp(&k[b]),
+            Column::Int64(k) => k[a].cmp(&k[b]),
+            Column::Float64(k) => sort_cmp_floats(k[a], k[b]),
+            Column::Text(k) => k[a].cmp(&k[b]),
+            Column::Tagged(k) => unsafe {
+                lin_tagged_sort_cmp(
+                    &k[a] as *const TaggedVal as *const u8,
+                    &k[b] as *const TaggedVal as *const u8,
+                )
+                .cmp(&0)
+            },
+        }
+    }
+}
+
+/// `lin_sort_perm_first` of keys held as one list per part. `elements` is the length of the list being
+/// sorted: a key function that removed elements leaves indexes that must still fault.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_sort_columns(
+    columns: *const crate::array::LinArray,
+    count: i32,
+    elements: i32,
+) -> *mut crate::array::LinArray {
+    let parts: Vec<*const crate::array::LinArray> = (0..(*columns).len as usize)
+        .map(|i| sort_elem(columns, i).payload as *const crate::array::LinArray)
+        .collect();
+    let n = parts.first().map_or(0, |&p| (*p).len as usize);
+    if n > i32::MAX as usize {
+        crate::fault::runtime_fault("sortBy: too many elements to sort");
+    }
+    let parts: Vec<Column> = parts.into_iter().map(|p| Column::new(p, n)).collect();
+    let cmp = |a: usize, b: usize| {
+        parts.iter().map(|c| c.cmp(a, b)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
+    };
+    let part = if count >= 0 && (count as usize) < n / 4 && (elements as usize) >= n { count as usize } else { n };
+    // `sort_by` may panic on a comparator that is not a total order; a panic must not cross the C ABI.
+    let order = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if part < n {
+            first_in_order(n, part, &cmp)
+        } else {
+            let mut order: Vec<u32> = (0..n as u32).collect();
+            order.sort_by(|&a, &b| cmp(a as usize, b as usize));
+            order
+        }
+    }));
+    let Ok(order) = order else { crate::fault::runtime_fault("sortBy: keys are not totally ordered") };
+    let out = crate::array::lin_flat_array_alloc_i32(order.len() as u64);
+    for i in order {
+        crate::array::lin_flat_array_push_i32(out, i as i32);
+    }
+    out
+}
+
 /// `lin_sort_perm` for a reader of the first `count` indices: those, in the same order. A negative
 /// `count`, or one near the length, gives the whole permutation.
 #[no_mangle]
