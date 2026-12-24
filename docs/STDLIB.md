@@ -4578,7 +4578,7 @@ match maybeNums
 val writeStream: <T>(Stream<T>, path: String) -> Stream<T>
 ```
 
-Builds a **raw sink** node that writes each upstream item's bytes to the file at `path` **verbatim**, concatenated with **no separator**: a `String` item writes its UTF-8 bytes, a `UInt8[]` item writes its raw bytes, and anything else writes its `toString` rendering. It returns a `Stream` whose terminal op (`drain`/`promise`) runs the whole pipeline — pulling one item at a time and writing it — so memory stays bounded regardless of input size. Building the sink does not write anything; a terminal op must drive it.
+Builds a **raw sink** node that writes each upstream item's bytes to the file at `path` **verbatim**, concatenated with **no separator**: a `String` item writes its UTF-8 bytes, a `UInt8[]` item writes its raw bytes, and anything else writes its `toString` rendering. It returns a `Stream` whose terminal op (`drain`/`promise`) runs the whole pipeline — pulling one item at a time and writing it — so memory stays bounded regardless of input size. Building the sink does not write anything; a terminal op must drive it. The output may be written in blocks, so a program that is killed can lose the last lines written.
 
 Because it injects no newlines, `writeStream` is the correct sink for **binary** output — e.g. compressing a file to disk, where any inserted separator would corrupt the result:
 
@@ -4599,7 +4599,7 @@ For newline-delimited text output (CSV rows, log lines), use [`writeLines`](#wri
 val writeLines: <T>(Stream<T>, path: String) -> Stream<T>
 ```
 
-Builds a **line-oriented sink** node that writes each upstream item to the file at `path` followed by a newline (`\n`) — i.e. one item per line. Item bytes are rendered the same way as [`writeStream`](#writeStream) (String → UTF-8, `UInt8[]` → raw bytes, otherwise `toString`); the difference is the trailing `\n` after each item. Like `writeStream` it is lazy — a terminal op (`drain`/`promise`) must drive it.
+Builds a **line-oriented sink** node that writes each upstream item to the file at `path` followed by a newline (`\n`) — i.e. one item per line. Item bytes are rendered the same way as [`writeStream`](#writeStream) (String → UTF-8, `UInt8[]` → raw bytes, otherwise `toString`); the difference is the trailing `\n` after each item. Like `writeStream` it is lazy — a terminal op (`drain`/`promise`) must drive it. The output may be written in blocks, so a program that is killed can lose the last lines written.
 
 ```txt
 readStream("in.csv")
