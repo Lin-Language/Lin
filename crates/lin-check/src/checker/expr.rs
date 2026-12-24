@@ -891,6 +891,9 @@ impl Checker {
         if let Some(variant) = self.tested_variant_as(name, &info.ty, target) {
             return Some(variant);
         }
+        if let Some(whole) = self.whole_sum_for(name, target) {
+            return Some(whole);
+        }
         // In a generic body an unchecked `AnyVal` counts as compatible with `T | Int32`; the proof is
         // what makes it a `T`, so it is applied wherever the target names the body's own types.
         let own_types = |t: &Type| t.contains_generic_var() && !crate::compat::contains_free_type_var(t);
@@ -963,6 +966,37 @@ impl Checker {
             }
             _ => None,
         }
+    }
+
+    /// The sum `name` was narrowed out of beside other members, where `target` can hold that sum's node:
+    /// storing the variant would take a copy of it out, and a write through `target` must reach the node.
+    fn whole_sum_for(&self, name: &str, target: &Type) -> Option<Type> {
+        let info = self.env.lookup(name)?;
+        let declared = info.declared_ty.as_ref()?;
+        let members = self.flat_union_members(declared);
+        let records: Vec<Type> = members.iter().filter(|m| matches!(m, Type::Object { .. })).cloned().collect();
+        if records.len() < 2 {
+            return None;
+        }
+        let narrowed = self.flat_union_members(&info.ty);
+        let is_record = |m: &Type| records.iter().any(|r| self.same_spelled_out(r, m));
+        let tested = narrowed.iter().filter(|m| is_record(m)).count();
+        if tested == 0 || tested == records.len() {
+            return None;
+        }
+        // The slot holds the declared type, so a target that takes all of it is given the slot as it is.
+        // Otherwise the records the tests ruled out come back and the rest stays.
+        if target.is_any_val() {
+            return self.types_compatible(declared, target).then(|| declared.clone());
+        }
+        let slots = self.flat_union_members(target);
+        let holds = |all: &[Type]| all.iter().all(|m| slots.iter().any(|s| self.same_spelled_out(s, m)));
+        if holds(&members) {
+            return Some(declared.clone());
+        }
+        let others = narrowed.into_iter().filter(|m| !is_record(m));
+        let whole: Vec<Type> = records.iter().cloned().chain(others).collect();
+        holds(&whole).then(|| Type::flatten_union(whole))
     }
 
     /// The variant an `if` test named of the sum variable `name`, where `target` takes that variant
