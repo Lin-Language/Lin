@@ -561,6 +561,7 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
             &imported_modules,
             &replaced_by_path,
             if entry_imported_back { Some(entry_key.as_str()) } else { None },
+            cg.specialises_functions(),
         );
         // Monomorphization diagnostics: errors (e.g. an uninferrable type parameter) abort the
         // build; warnings (e.g. specialization-budget overflow → boxed fallback) are rendered but
