@@ -15,10 +15,14 @@ mod fold_diag;
 mod function;
 mod helpers;
 mod join_narrow;
+mod narrow_copy;
 mod is_proof;
 mod json_float;
 mod unannotated;
 mod poisoned;
+mod destructure;
+mod hints;
+pub(crate) use hints::is_typo;
 pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval_bind};
 mod intrinsics;
 mod pair_shape;
@@ -240,6 +244,11 @@ pub struct Checker {
     /// The signatures of this module's imported functions by local name, with the module path
     /// (`param_use` reads them before the import statements are checked).
     import_sigs: std::collections::HashMap<String, (String, Vec<Type>)>,
+    /// Parameter names by local function name, one list per overload.
+    call_names: std::collections::HashMap<String, Vec<Vec<String>>>,
+    /// The `(module, export)` behind each local name imported from the stdlib.
+    std_imports: std::collections::HashMap<String, (String, String)>,
+    probing_swap: bool,
     /// The records a local about to be declared is later given beside a hidden parameter's record.
     pub(crate) local_mix: Vec<lin_parse::ast::Expr>,
     /// The `val` about to be checked is written through later in its block (`v["f"] = ..`).
@@ -260,6 +269,9 @@ pub struct Checker {
     /// `(id, params, resolved body)` of every `type` declaration THIS module made, persisted in
     /// `TypedModule.decls` so a cache hit re-registers them (stage 3).
     own_decls: Vec<(String, Vec<String>, Type)>,
+    /// The narrowed names the arms being checked may read from a copy: a write through one is typed
+    /// against the tested type, never against the union.
+    pub(crate) narrow_copied: Vec<narrow_copy::NarrowCopy>,
     /// `(std/iter export, call span)` for every call of a stream-only-redirected combinator on a
     /// definite-Stream receiver; checked against `replacements` at module end (#89).
     stream_only_calls: Vec<(String, Span)>,
@@ -588,6 +600,9 @@ impl Checker {
             own_sum_aliases: Vec::new(),
             own_record_bounds: Vec::new(),
             import_sigs: std::collections::HashMap::new(),
+            call_names: std::collections::HashMap::new(),
+            std_imports: std::collections::HashMap::new(),
+            probing_swap: false,
             local_mix: Vec::new(),
             alias_written: false,
             bound_returns: std::collections::HashMap::new(),
@@ -595,6 +610,7 @@ impl Checker {
             generic_tv_base: 0,
             import_module_tags: std::collections::HashMap::new(),
             own_decls: Vec::new(),
+            narrow_copied: Vec::new(),
             stream_only_calls: Vec::new(),
             bound_arguments: Vec::new(),
             ret_frames: Vec::new(),
@@ -764,6 +780,7 @@ impl Checker {
         // Pre-scan: forward-declare all top-level val bindings whose RHS is a
         // function literal so mutual recursion works (mirrors ADR-024).
         self.forward_declare_functions(module);
+        self.record_call_names(module);
 
         let imported_widened = crate::compat::widened_params();
         let mut stmts = Vec::new();
@@ -852,6 +869,7 @@ impl Checker {
 
         self.explain_dropped_reads();
         self.drop_follow_on_errors();
+        self.add_type_name_help();
 
         // No internal type-variable id (`?T900014889`) reaches the user: name type parameters,
         // render unsolved inference variables as `_`.
@@ -1099,6 +1117,13 @@ impl Checker {
                     visiting.insert(name.clone());
                     visiting.insert(id.clone());
                     if let Ok(expanded) = expand_named_body(&decl.body.clone(), &self.env, &mut visiting) {
+                        if Type::mentions_named(&expanded, &id) {
+                            Type::register_alias_body(&id, &expanded);
+                            let key = format!("{}{}", crate::types::ALIAS_BODY_PREFIX, id);
+                            if !self.own_sum_aliases.iter().any(|(n, _)| *n == key) {
+                                self.own_sum_aliases.push((key, expanded.clone()));
+                            }
+                        }
                         if Type::register_sum_alias(&id, &expanded) {
                             if !self.own_sum_aliases.iter().any(|(n, _)| *n == id) {
                                 self.own_sum_aliases.push((id.clone(), expanded));

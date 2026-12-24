@@ -10442,3 +10442,658 @@ export val through = (cb: (Int32) => Int32): Int32[] => data.slice(0, 3).map(cb)
     );
     assert_eq!(out, "[1, 2, 3]\n[1, 32, 303]\n[1, 62, 603]\n[1, 62, 603]\n[1, 92, 903]\n");
 }
+
+// #1146: a step over `chunk` or `sliding` that only reads its window makes no list of windows. Each
+// case runs the step both ways, over the call and over the same windows bound to a name first, and
+// the two must print the same.
+
+/// `val name` lines printing each step over `call` and over `ws`, the same windows made first.
+fn window_cases(call: &str, steps: &[&str]) -> String {
+    let mut out = String::new();
+    for step in steps {
+        out.push_str(&format!("  print(\"=\")\n  print({call}{step})\n  print(\"-\")\n  print(ws{step})\n"));
+    }
+    out
+}
+
+fn assert_window_sides_agree(lines: &[String]) {
+    let cases: Vec<&[String]> = lines.split(|l| l == "=").skip(1).collect();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let sides: Vec<&[String]> = case.split(|l| l == "-").collect();
+        assert_eq!(sides.len(), 2, "{case:?}");
+        assert_eq!(sides[0], sides[1], "fast (left) and slow (right) differ");
+    }
+}
+
+const WINDOW_STEPS: &[&str] = &[
+    ".map(w => \"${length(w)} ${w[0]}\").toString()",
+    ".map(w => w[length(w) - 1]).toString()",
+    ".map((w, i) => \"${i}:${w[0]}\").toString()",
+    ".map(w => w.map(x => x)).toString()",
+    ".map(w => w.filter((x, j) => j > 0)).toString()",
+    ".map(w => w.reduce(0, (a, x, j) => a * 10 + j + 1)).toString()",
+    ".map(w => w.reduce(\"\", (a, x) => \"${a}${x};\")).toString()",
+    ".map(w => \"${w.some(x => \"${x}\" == \"${w[0]}\")} ${w.every(x => \"${x}\" == \"${w[0]}\")}\").toString()",
+    ".map(w => w).toString()",
+    ".reduce(\"\", (a, w, i) => \"${a}|${i}:${w[0]}:${length(w)}\")",
+    ".reduce(0, (a, w) => a * 7 + length(w))",
+    ".some(w => length(w) < 2)",
+    ".every(w => \"${w[0]}\" == \"${w[0]}\")",
+    ".for(w => print(\"${w[0]} ${length(w)}\"))",
+    ".for(w => w.for((x, j) => print(\"${j} ${x}\")))",
+];
+
+#[test]
+fn test_window_steps_match_the_windows_made_first() {
+    let kinds: &[(&str, &str)] = &[
+        ("Int32", "range(0, n).map(i => i * 3 - 4)"),
+        ("Float64", "range(0, n).map(i => i.toFloat64() / 4.0)"),
+        ("UInt8", "range(0, n).map(i => (i * 90).toUInt8())"),
+        ("String", "range(0, n).map(i => \"s${i}\")"),
+        ("R", "range(0, n).map(i => { \"n\": i, \"s\": \"r${i}\" })"),
+        ("Int32 | String", "range(0, n).map(i => if i % 2 == 0 then i else \"o${i}\")"),
+        ("Int32[]", "range(0, n).map(i => [i, i + 1])"),
+    ];
+    let mut src = String::from(
+        "import { print } from \"std/io\"\n\
+         import { range, map, filter, reduce, for, some, every, sliding } from \"std/iter\"\n\
+         import { length, chunk, sum, product } from \"std/array\"\n\
+         import { toString } from \"std/string\"\n\
+         import { toFloat64, toUInt8 } from \"std/number\"\n\
+         type R = { \"n\": Int32, \"s\": String }\n",
+    );
+    let mut calls = String::new();
+    for (k, (elem, make)) in kinds.iter().enumerate() {
+        src.push_str(&format!("val make{k} = (n: Int32): ({elem})[] => {make}\n"));
+        for maker in ["sliding", "chunk"] {
+            src.push_str(&format!(
+                "val {maker}{k} = (xs: ({elem})[], n: Int32) =>\n  val ws = xs.{maker}(n)\n{}",
+                window_cases(&format!("xs.{maker}(n)"), WINDOW_STEPS)
+            ));
+            for len in [0, 1, 5] {
+                for size in [-2, 0, 1, 2, 3, len, len + 1, 2147483647] {
+                    calls.push_str(&format!("{maker}{k}(make{k}({len}), {size})\n"));
+                }
+            }
+        }
+    }
+    src.push_str(&calls);
+    assert_window_sides_agree(&run(&src));
+}
+
+#[test]
+fn test_window_folds_and_literal_widths_match_the_windows_made_first() {
+    let mut src = String::from(
+        "import { print } from \"std/io\"\n\
+         import { range, map, reduce, for, sliding } from \"std/iter\"\n\
+         import { length, chunk, sum, product } from \"std/array\"\n\
+         import { toString } from \"std/string\"\n\
+         import { toFloat64 } from \"std/number\"\n",
+    );
+    for (k, elem) in ["Int32", "Int64", "Float64"].iter().enumerate() {
+        let data = if *elem == "Float64" { "[1.5, -2.0, 0.1, 0.2, 0.3, 7.0, 9.5]" } else { "[3, 1, -4, 1, 5, 9, 2]" };
+        src.push_str(&format!("val data{k}: {elem}[] = {data}\n"));
+        for maker in ["sliding", "chunk"] {
+            for size in [1, 2, 3, 7, 8] {
+                let steps = [
+                    ".map(w => w.sum()).toString()",
+                    ".map(w => w.product()).toString()",
+                    ".map(w => w[0] + w[length(w) - 1]).toString()",
+                ];
+                src.push_str(&format!(
+                    "val {maker}{k}_{size} = (xs: {elem}[]) =>\n  val ws = xs.{maker}({size})\n{}{maker}{k}_{size}(data{k})\n",
+                    window_cases(&format!("xs.{maker}({size})"), &steps)
+                ));
+            }
+        }
+    }
+    assert_window_sides_agree(&run(&src));
+}
+
+#[test]
+fn test_window_index_faults_like_the_window_made_first() {
+    let header = "import { print } from \"std/io\"\n\
+                  import { map, for, sliding } from \"std/iter\"\n\
+                  import { length, chunk } from \"std/array\"\n\
+                  import { toString } from \"std/string\"\n";
+    for (maker, size, index, elem, list) in [
+        ("sliding", 2, "2", "Int32", "[1, 2, 3]"),
+        ("sliding", 2, "0 - 1", "Int32", "[1, 2, 3]"),
+        ("sliding", 3, "k", "String", "[\"a\", \"b\", \"c\", \"d\"]"),
+        ("chunk", 2, "1", "Int32", "[1, 2, 3]"),
+        ("chunk", 2, "5", "R", "[{ \"n\": 1 }, { \"n\": 2 }]"),
+        ("chunk", 3, "length(w)", "Float64", "[1.5, 2.5]"),
+    ] {
+        let step = format!(".for(w =>\n    print(\"at ${{w[0]}}\")\n    print(w[{index}])\n  )\n");
+        let body = |source: String| {
+            format!(
+                "{header}type R = {{ \"n\": Int32 }}\nval go = (xs: {elem}[], k: Int32) =>\n{source}\
+                 val data: {elem}[] = {list}\ngo(data, 3)\n"
+            )
+        };
+        let fast = body(format!("  xs.{maker}({size}){step}"));
+        // A read of a window in place names its site; the list read it stands for does not always.
+        // The first line only: a sanitised build also reports what the fault left live.
+        let at = |e: String| e[e.find("Runtime error").expect("a fault")..].lines().next().unwrap().to_string();
+        let slow = body(format!("  val ws = xs.{maker}({size})\n  ws{step}"));
+        assert_eq!(at(run_expecting_fault(&fast)), at(run_expecting_fault(&slow)), "{maker}({size}) w[{index}]");
+        assert_eq!(run_failing_binary_stdout(&fast), run_failing_binary_stdout(&slow), "{maker}({size}) w[{index}]");
+    }
+}
+
+// The windows are made before the step first runs, so a step that writes the source sees the
+// elements as they were.
+#[test]
+fn test_window_steps_that_change_the_source() {
+    let lib = "import { push } from \"std/array\"\n\
+               export val shared: Int32[] = [1, 2, 3, 4]\n\
+               export val grow = () => push(shared, 9)\n";
+    let src = "import { print } from \"std/io\"\n\
+        import { map, for, sliding } from \"std/iter\"\n\
+        import { length, chunk, push, sum } from \"std/array\"\n\
+        import { toString } from \"std/string\"\n\
+        import { shared, grow } from \"./{LIB}\"\n\
+        type R = { \"n\": Int32 }\n\
+        print(shared.chunk(2).map(w =>\n  grow()\n  return w.sum()\n).toString())\n\
+        print(shared.toString())\n\
+        var own: Int32[] = [1, 2, 3, 4]\n\
+        own.sliding(2).for(w =>\n  own = [0]\n  print(w[0] + w[1])\n)\n\
+        var named = [\"a\", \"b\", \"c\"]\n\
+        val drop = () => named = []\n\
+        named.chunk(2).for(w =>\n  drop()\n  print(\"${w[0]} ${length(w)}\")\n)\n\
+        var local: Int32[] = [1, 2, 3]\n\
+        print(local.sliding(2).map(w =>\n  local[2] = 100\n  return w.sum()\n).toString())\n\
+        val recs: R[] = [{ \"n\": 1 }, { \"n\": 2 }, { \"n\": 3 }]\n\
+        recs.sliding(2).for(w => w[1][\"n\"] = w[0][\"n\"] + w[1][\"n\"])\n\
+        print(recs.toString())\n\
+        val kept: Int32[][] = []\n\
+        [1, 2, 3].sliding(2).for(w => push(kept, w))\n\
+        print(kept.toString())\n";
+    let want = ["[3, 7]", "[1, 2, 3, 4, 9, 9]", "3", "5", "7", "a 2", "c 1", "[3, 5]",
+        "[{\"n\": 1}, {\"n\": 3}, {\"n\": 6}]", "[[1, 2], [2, 3]]"];
+    let plain = run_asan_case_lib(src, Some(lib), false, false).expect("build");
+    assert_eq!(plain, want);
+    if let Some(checked) = run_asan_case_lib(src, Some(lib), true, true) {
+        assert_eq!(checked, want, "ASan + leak detector");
+    }
+}
+
+#[test]
+fn test_window_steps_release_what_they_read() {
+    let src = "import { print } from \"std/io\"\n\
+        import { range, map, filter, reduce, for, some, every, sliding } from \"std/iter\"\n\
+        import { length, chunk, sum } from \"std/array\"\n\
+        import { toString } from \"std/string\"\n\
+        type R = { \"n\": Int32, \"s\": String }\n\
+        val strs = range(0, 9).map(i => \"s${i}\")\n\
+        val recs: R[] = range(0, 9).map(i => { \"n\": i, \"s\": \"r${i}\" })\n\
+        val mixed: (Int32 | String)[] = range(0, 9).map(i => if i % 2 == 0 then i else \"o${i}\")\n\
+        print(strs.sliding(3).map(w => w[0]).toString())\n\
+        print(strs.chunk(4).map(w => w.map(x => x)).toString())\n\
+        print(recs.sliding(3).map(w => w[1]).toString())\n\
+        print(recs.sliding(3).map(w => w[0][\"n\"] + w[2][\"n\"]).toString())\n\
+        print(recs.chunk(4).map(w => w.reduce(0, (a, r) => a + r[\"n\"])).toString())\n\
+        print(recs.chunk(4).map(w => w.reduce(\"\", (a, r) => \"${a}${r[\"s\"]}\")).toString())\n\
+        print(mixed.sliding(2).map(w => w[1]).toString())\n\
+        print(mixed.chunk(2).reduce(\"\", (a, w) => \"${a}${w[0]}\"))\n\
+        print(strs.sliding(2))\n\
+        print(recs.sliding(8))\n\
+        print(mixed.sliding(8))\n";
+    let plain = run_asan_case(src, false, false).expect("build");
+    if let Some(checked) = run_asan_case(src, true, true) {
+        assert_eq!(checked, plain, "ASan + leak detector");
+    }
+}
+
+#[test]
+fn test_window_kept_or_stored_by_the_step_is_its_own_list() {
+    let src = "import { print } from \"std/io\"\n\
+        import { map, for, sliding } from \"std/iter\"\n\
+        import { length, chunk, push, sum } from \"std/array\"\n\
+        import { toString } from \"std/string\"\n\
+        import { async, await } from \"std/async\"\n\
+        type R = { \"n\": Int32 }\n\
+        val data: Int32[] = [1, 2, 3, 4]\n\
+        val later = data.sliding(2).map(w => () => w[0] + w[1])\n\
+        print(later.map(f => f()).toString())\n\
+        var last: Int32[] = []\n\
+        data.chunk(3).for(w => last = w)\n\
+        print(last.toString())\n\
+        val changed = data.sliding(2).map(w =>\n  w[0] = w[0] * 10\n  return w\n)\n\
+        print(changed.toString())\n\
+        print(data.toString())\n\
+        print(data.chunk(2).map(w => async(() => w.sum())).map(p => p.await()).toString())\n\
+        val anyNumbers: AnyVal = [5, 6, 7]\n\
+        val numbers: Int32[] = anyNumbers\n\
+        print(numbers.sliding(2).map(w => w.sum()).toString())\n\
+        print(numbers.sliding(2).toString())\n\
+        val anyRecords: AnyVal = [{ \"n\": 1 }, { \"n\": 2 }, { \"n\": 3 }]\n\
+        val records: R[] = anyRecords\n\
+        val windows = records.sliding(2)\n\
+        windows[0][1][\"n\"] = 20\n\
+        print(windows.toString())\n\
+        print(records.sliding(2).map(w => w[0][\"n\"] + w[1][\"n\"]).toString())\n\
+        val faults = async(() =>\n  val names = [\"a${1}\", \"b${2}\", \"c${3}\"]\n  \
+        return names.sliding(2).map(w => \"${w[0]}${w[2]}\")\n)\n\
+        print(faults.await() is Error)\n";
+    let want = ["[3, 5, 7]", "[4]", "[[10, 2], [20, 3], [30, 4]]", "[1, 2, 3, 4]", "[3, 7]", "[11, 13]",
+        "[[5, 6], [6, 7]]", "[[{\"n\": 1}, {\"n\": 20}], [{\"n\": 20}, {\"n\": 3}]]", "[21, 23]", "true"];
+    assert_eq!(run(src), want);
+    if let Some(checked) = run_asan_case(src, true, true) {
+        assert_eq!(checked, want, "ASan + leak detector");
+    }
+}
+
+#[test]
+fn test_window_step_makes_no_list_per_window() {
+    let src = "import { print } from \"std/io\"\n\
+        import { range, map, reduce, for, some, sliding } from \"std/iter\"\n\
+        import { length, chunk, sum } from \"std/array\"\n\
+        type R = { \"n\": Int32, \"s\": String }\n\
+        val go = (ints: Int32[], recs: R[], strs: String[]) =>\n\
+        \x20 ints.sliding(3).for(w => print(w[0] + w[2]))\n\
+        \x20 print(ints.chunk(4).reduce(0, (a, w) => a + w.sum()))\n\
+        \x20 print(recs.sliding(3).reduce(0, (a, w) => a + w[0][\"n\"] + w[2][\"n\"]))\n\
+        \x20 print(recs.chunk(4).reduce(0, (a, w) => a + w.reduce(0, (b, r) => b + r[\"n\"])))\n\
+        \x20 print(strs.sliding(3).some(w => w[0] == \"s900\"))\n\
+        go(range(0, 1000).map(i => i), range(0, 1000).map(i => { \"n\": i, \"s\": \"r\" }), range(0, 1000).map(i => \"s${i}\"))\n";
+    let Some((live, total)) = leak_counts_with_leak_runtime_env(src, "window_in_place", &[]) else { return };
+    // The one left is the output buffer.
+    assert!(live <= 1, "{live} left");
+    // The 2,000 records and strings of the data, and no 2,000 windows on top.
+    assert!(total < 3500, "{total} allocations");
+}
+
+/// A step over `ws` or the call that makes them, with `inner` run over each window.
+fn inner_steps(inner: &str) -> [String; 5] {
+    [
+        format!(".map(w => \"${{{inner}}}\").toString()"),
+        format!(".for(w => print(\"${{{inner}}}\"))"),
+        format!(".reduce(\"\", (acc, w) => \"${{acc}}|${{{inner}}}\")"),
+        format!(".some(w => \"${{{inner}}}\" == \"\")"),
+        format!(".every(w => \"${{{inner}}}\" != \"\")"),
+    ]
+}
+
+#[test]
+fn test_combinators_over_a_window_match_the_window_made_first() {
+    const ANY: &[&str] = &[
+        "w.map(x => x)",
+        "w.map((x, i) => \"${i}:${x}\")",
+        "w.filter((x, i) => i > 0)",
+        "w.flatMap(x => [x, x])",
+        "w.zip(w)",
+        "w.zip(w).map(p => p[1])",
+        "w.concat(w)",
+        "w.find((x, i) => i == 1)",
+        "w.findIndex((x, i) => i == 1)",
+        "w.reduce(\"\", (a, x) => \"${a}${x},\")",
+        "w.map(x => x).reduce(\"\", (a, x) => \"${a}${x},\")",
+        "w.filter((x, i) => i > 0).map(x => \"${x}\").join(\"-\")",
+        "w.some((x, i) => i > 0)",
+        "w.every((x, i) => i < 2)",
+        "w.chunk(2)",
+        "w.sliding(2)",
+        "w.chunk(2).map(c => c.map(x => x))",
+        "w.sliding(2).map(c => c[0])",
+        "w.sliding(2).map(c => c.sliding(1).map(d => d[0]))",
+        "w.indexOf(w[0])",
+        "length(w)",
+    ];
+    const INTS: &[&str] = &["w.sum()", "w.sort((a, b) => b - a)", "w.map(x => x * 2).sum()",
+        "w.sliding(2).map(c => c.sum())", "w.chunk(2).reduce(0, (a, c) => a + c[0])"];
+    const STRINGS: &[&str] = &["w.join(\"+\")", "w.sortBy(x => x)", "w.sort((a, b) => b.length() - a.length())",
+        "w.find(x => x == \"s2\")"];
+    const RECORDS: &[&str] = &[
+        "w.map(r => r[\"s\"])",
+        "w.map(r => r[\"n\"]).sum()",
+        "w.map(r => r[\"s\"]).join(\",\")",
+        "w.filter(r => r[\"n\"] > 1)",
+        "w.find(r => r[\"n\"] == 2)",
+        "w.findIndex(r => r[\"n\"] == 2)",
+        "w.some(r => r[\"n\"] > 1)",
+        "w.every(r => r[\"n\"] > 0)",
+        "w.flatMap(r => [r[\"n\"]])",
+        "w.sort((a, b) => b[\"n\"] - a[\"n\"])",
+        "w.sortBy(r => r[\"s\"])",
+        "w.reduce(0, (a, r) => a + r[\"n\"])",
+        "w.sliding(2).map(c => c.map(r => r[\"s\"]))",
+        "w.chunk(2).map(c => c.reduce(0, (a, r) => a + r[\"n\"]))",
+        "w.sliding(2).map(c => c.some(r => r[\"n\"] == 2))",
+    ];
+    let kinds: &[(&str, &str, &[&str])] = &[
+        ("Int32", "range(0, n).map(i => i * 3 - 4)", INTS),
+        ("String", "range(0, n).map(i => \"s${i}\")", STRINGS),
+        ("R", "range(0, n).map(i => { \"n\": i, \"s\": \"r${i}\" })", RECORDS),
+        ("Int32 | String", "range(0, n).map(i => if i % 2 == 0 then i else \"o${i}\")", &[]),
+    ];
+    for (elem, make, own) in kinds {
+        let mut src = format!(
+            "import {{ print }} from \"std/io\"\n\
+             import {{ range, map, filter, reduce, for, some, every, find, flatMap, concat, sliding }} from \"std/iter\"\n\
+             import {{ length, chunk, sum, zip, sort, sortBy, findIndex, indexOf }} from \"std/array\"\n\
+             import {{ toString, join }} from \"std/string\"\n\
+             type R = {{ \"n\": Int32, \"s\": String }}\n\
+             val make = (n: Int32): ({elem})[] => {make}\n"
+        );
+        let mut calls = String::new();
+        for (k, inner) in ANY.iter().chain(own.iter()).enumerate() {
+            for maker in ["sliding", "chunk"] {
+                let mut body = String::new();
+                for step in inner_steps(inner) {
+                    body.push_str(&window_cases(&format!("xs.{maker}(3)"), &[step.as_str()]));
+                }
+                src.push_str(&format!("val {maker}{k} = (xs: ({elem})[]) =>\n  val ws = xs.{maker}(3)\n{body}"));
+                calls.push_str(&format!("{maker}{k}(make(5))\n"));
+            }
+        }
+        src.push_str(&calls);
+        assert_window_sides_agree(&run(&src));
+        // Storage read as `AnyVal` and narrowed again.
+        if *elem == "Int32" {
+            let tagged = src.replace("(make(5))\n", "(stored)\n");
+            let tagged = tagged.replacen(
+                "val make = ",
+                "val anyNumbers: AnyVal = [5, 1, 4, 2, 3]\nval stored: Int32[] = anyNumbers\nval make = ",
+                1,
+            );
+            assert_window_sides_agree(&run(&tagged));
+        }
+    }
+}
+
+/// Union fields of records in a list, read through a callback's element and as `list[i]["f"]`, and held
+/// while the record they came from is written. `n` records.
+fn union_field_read_program(n: u32) -> String {
+    format!(
+        r#"import {{ print }} from "std/io"
+import {{ for, range, map }} from "std/iter"
+import {{ push, length }} from "std/array"
+import {{ toString }} from "std/string"
+import {{ frozen }} from "std/async"
+
+type Cfg = {{ "n": Int32 | Null, "tag": String | Null, "list": Int32[] | Null, "any": AnyVal, "u": String | Int32 }}
+
+val make = (i: Int32): Cfg => {{
+  "n": if i % 3 == 0 then null else i,
+  "tag": if i % 2 == 0 then null else "t${{toString(i)}}",
+  "list": if i % 2 == 0 then [i] else null,
+  "any": "a${{toString(i)}}",
+  "u": if i % 2 == 0 then "u${{toString(i)}}" else i
+}}
+
+val sum = (cfgs: Cfg[]): Int32 =>
+  var out = 0
+  cfgs.for(c =>
+    val tag = c["tag"] ?? "none"
+    out = out + length(tag) + (c["n"] ?? 3) + length(toString(c["u"])) + length(toString(c["list"] ?? []))
+  )
+  return out
+
+val held = (cfgs: Cfg[]): String[] =>
+  val out: String[] = []
+  cfgs.for(c =>
+    val tag = c["tag"]
+    val u = c["u"]
+    val list = c["list"]
+    val any = c["any"]
+    cfgs.for(o =>
+      o["tag"] = "w${{toString(o["n"] ?? 0)}}"
+      o["u"] = "v${{toString(o["n"] ?? 0)}}"
+      o["list"] = [o["n"] ?? 0]
+      o["any"] = "b${{toString(o["n"] ?? 0)}}"
+    )
+    out.push("${{toString(tag)}} ${{toString(u)}} ${{toString(list)}} ${{toString(any)}}")
+  )
+  return out
+
+val cfgs: Cfg[] = range(0, {n}).map(make)
+print(toString(sum(cfgs)))
+val still = frozen(range(0, {n}).map(make))
+print(toString(sum(still)))
+print(toString(still.map(c => c["u"]).length()))
+var total = 0
+range(0, {n}).for(i =>
+  val before = cfgs[i]["tag"]
+  val beforeList = cfgs[i]["list"]
+  val alias = cfgs[i]
+  alias["tag"] = "new"
+  alias["list"] = [i, i]
+  total = total + length(toString(before)) + length(toString(beforeList))
+)
+print(toString(total))
+print(toString(held(cfgs).length()))
+print(held(cfgs)[0])"#
+    )
+}
+
+#[test]
+fn test_union_fields_read_in_place_outlive_a_write_of_their_record_under_asan() {
+    let n = 30u32;
+    let digits = |i: u32| i.to_string().len() as u32;
+    let sum: u32 = (0..n)
+        .map(|i| {
+            let tag = if i % 2 == 0 { 4 } else { 1 + digits(i) };
+            let count = if i % 3 == 0 { 3 } else { i };
+            let u = if i % 2 == 0 { 1 + digits(i) } else { digits(i) };
+            let list = if i % 2 == 0 { 2 + digits(i) } else { 2 };
+            tag + count + u + list
+        })
+        .sum();
+    let total: u32 = (0..n)
+        .map(|i| if i % 2 == 0 { 4 + 2 + digits(i) } else { 1 + digits(i) + 4 })
+        .sum();
+    let source = union_field_read_program(n);
+    let want = vec![
+        sum.to_string(),
+        sum.to_string(),
+        n.to_string(),
+        total.to_string(),
+        n.to_string(),
+        "w0 v0 [0] b0".to_string(),
+    ];
+    assert_eq!(run(&source), want);
+    if let Some(out) = run_asan_case(&source, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_union_fields_read_in_place_do_not_leak_per_element() {
+    let rounds = |n: u32| {
+        let program = union_field_read_program(6);
+        let defs = program.split("val cfgs: Cfg[] =").next().unwrap();
+        format!(
+            r#"{defs}val round = (i: Int32): Int32 =>
+  val cfgs: Cfg[] = range(0, 6).map(make)
+  return sum(cfgs) + held(cfgs).length()
+var total = 0
+range(0, {n}).for(i => total = total + round(i))
+print(toString(total > 0))"#
+        )
+    };
+    assert_no_per_call_leak(rounds, "union_field_read_in_place");
+}
+
+#[test]
+fn test_reading_a_union_field_of_a_record_in_a_list_copies_no_record() {
+    let ir = build_ir(&union_field_read_program(3));
+    let sum = ir_function(&ir, "sum");
+    assert!(!sum.contains("@lin_sealed_alloc(") && !sum.contains("@lin_obj_alloc("), "an element is copied:\n{sum}");
+}
+
+/// Stores into `Boolean[]`, which are inline for a plain list: also through a module value, a list
+/// given an element shape by a wider view, on another thread and into a frozen list.
+const BOOL_STORES: &str = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { arrayAllocateFilled, push } from "std/array"
+import { toString } from "std/string"
+import { frozen, async, await } from "std/async"
+
+val globalFlags: Boolean[] = arrayAllocateFilled(3, false)
+
+val mark = (xs: Boolean[], i: Int32): Null =>
+  xs[i] = true
+
+val grid = arrayAllocateFilled(5, false)
+range(0, 5).for(i => if i % 2 == 0 then grid[i] = true)
+print(toString(grid))
+grid[0] = false
+grid.push(true)
+grid[5] = false
+print(toString(grid))
+mark(globalFlags, 1)
+print(toString(globalFlags))
+val seen: AnyVal = grid
+mark(grid, 1)
+print(toString(seen))
+val holes: (Boolean | Null)[] = [null, true]
+val asFlags = arrayAllocateFilled(2, false)
+holes[0] = true
+print(toString(holes))
+val t = async(() =>
+  val own = arrayAllocateFilled(3, false)
+  mark(own, 2)
+  return own
+)
+print(toString(t.await()))
+val threads = (n: Int32): Null =>
+  val local = arrayAllocateFilled(n, false)
+  val t2 = async(() =>
+    mark(local, 1)
+    return local
+  )
+  print(toString(t2.await()))
+  print(toString(local))
+threads(2)
+val still = frozen(arrayAllocateFilled(2, false))
+mark(still, 0)
+print(toString(still))"#;
+
+#[test]
+fn test_boolean_array_stores_under_asan() {
+    let want = vec![
+        "[true, false, true, false, true]".to_string(),
+        "[false, false, true, false, true, false]".to_string(),
+        "[false, true, false]".to_string(),
+        "[false, true, true, false, true, false]".to_string(),
+        "[true, true]".to_string(),
+        "[false, false, true]".to_string(),
+        "[false, true]".to_string(),
+        "[false, false]".to_string(),
+        "[true, false]".to_string(),
+    ];
+    assert_eq!(run(BOOL_STORES), want);
+    if let Some(out) = run_asan_case(BOOL_STORES, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_boolean_array_store_is_inline() {
+    let ir = build_ir(BOOL_STORES);
+    assert!(ir.contains("bset_store"), "no inline store");
+}
+
+#[test]
+fn test_boolean_array_store_out_of_range_faults() {
+    for (index, message) in [("-1", "array index -1 out of bounds (len 2)"), ("2", "array index 2 out of bounds (len 2)")] {
+        let err = run_expecting_fault(&format!(
+            "val put = (xs: Boolean[], i: Int32): Null =>\n  xs[i] = true\nput([false, false], {index})\n"
+        ));
+        assert!(err.contains(message), "{err}");
+    }
+}
+
+#[test]
+fn test_boolean_array_store_into_a_read_only_copy_faults_under_asan() {
+    let source = r#"val any = (v: AnyVal): AnyVal => v
+val xs: (Boolean | String)[] = [true]
+val a = any(xs)
+if a is (Boolean)[] then
+  val t: Boolean[] = a
+  t[0] = false
+"#;
+    assert!(run_expecting_fault(source).contains("fromJson"));
+}
+
+#[test]
+fn test_filled_tagged_lists_hold_a_reference_per_slot() {
+    let src = "import { print } from \"std/io\"\n\
+        import { arrayAllocateFilled, push } from \"std/array\"\n\
+        import { toString } from \"std/string\"\n\
+        val go = (n: Int32) =>\n\
+        \x20 val flags = arrayAllocateFilled(n, false)\n\
+        \x20 flags[0] = true\n\
+        \x20 val words = arrayAllocateFilled(n, \"w${n}\")\n\
+        \x20 words[1] = \"other\"\n\
+        \x20 val lists = arrayAllocateFilled(n, [n])\n\
+        \x20 push(lists[0], 9)\n\
+        \x20 val mixed: (Int32 | String)[] = arrayAllocateFilled(n, \"m${n}\")\n\
+        \x20 mixed[2] = 4\n\
+        \x20 val nothing = arrayAllocateFilled(n, null)\n\
+        \x20 print(\"${flags} ${words} ${lists} ${mixed} ${nothing}\")\n\
+        \x20 print(arrayAllocateFilled(0, \"e${n}\").toString())\n\
+        go(3)\n";
+    let want = ["[true, false, false] [\"w3\", \"other\", \"w3\"] [[3, 9], [3, 9], [3, 9]] [\"m3\", \"m3\", 4] [null, null, null]", "[]"];
+    assert_eq!(run(src), want);
+    if let Some(checked) = run_asan_case(src, true, true) {
+        assert_eq!(checked, want, "ASan + leak detector");
+    }
+}
+
+// A `Boolean[]` viewed as `AnyVal` takes no other value, at any depth (#1249).
+#[test]
+fn test_storing_a_non_boolean_into_a_boolean_array_through_anyval_faults() {
+    for (decl, write) in [
+        ("val bs: Boolean[] = [true, false]", "a[0] = 1"),
+        ("val bs: Boolean[] = [true, false]", "set(a, 0, 1)"),
+        ("val bs: Boolean[] = [true, false]", "push(a, 1)"),
+        ("val bs: Boolean[] = []", "if a is AnyVal[] then push(a, 1)"),
+        ("val bs: Boolean[] | Null = [true]", "a[0] = \"s\""),
+        ("val bs: Boolean[][] = [[true]]", "a[0][0] = 1"),
+        ("val bs: Boolean[][] = [[true]]", "a[0].push(1)"),
+        ("val bs: Boolean[][][] = [[[true]]]", "a[0][0][0] = 1"),
+        ("val bs: Boolean[][] = []", "a.push([1])"),
+        ("val bs: { String: Boolean[] } = { \"k\": [true] }", "a[\"k\"][0] = 1"),
+        ("val bs: { \"on\": Boolean[] }[] = [{ \"on\": [true] }]", "a[0][\"on\"].push(1)"),
+        ("val bs = arrayAllocateFilled(2, false)", "a[0] = 1"),
+        ("val bs = sliding([true, false, true], 2)", "a[0][0] = 1"),
+        ("val bs = chunk([true, false, true], 2)", "a[0].push(1)"),
+    ] {
+        let err = run_expecting_fault(&format!(
+            "import {{ push, set, arrayAllocateFilled, chunk }} from \"std/array\"\nimport {{ sliding }} from \"std/iter\"\n{decl}\nval f = (a: AnyVal): Null =>\n  {write}\nf(bs)\n"
+        ));
+        assert!(err.contains("element type"), "{decl}; {write}: {err}");
+    }
+}
+
+// A list stored into a `Boolean[][]` through `AnyVal` is one typed code reads.
+#[test]
+fn test_a_boolean_array_stored_through_anyval_is_read_back_under_asan() {
+    let source = r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { for, map, filter } from "std/iter"
+import { toString } from "std/string"
+
+val f = (a: AnyVal): Null =>
+  a[0] = [false, true]
+  a.push([true])
+
+val nest: Boolean[][] = [[true]]
+f(nest)
+val row = nest[0]
+print("${row[0]} ${row[1]} ${row.length()} ${nest[1][0]}")
+row[0] = true
+row.push(false)
+print(toString(nest))
+print(toString(row.map(x => !x)))
+print(toString(row.filter(x => x).length()))
+"#;
+    let want = vec!["false true 2 true", "[[true, true, false], [true]]", "[false, false, true]", "2"];
+    assert_eq!(run(source), want);
+    if let Some(out) = run_asan_case(source, true, true) {
+        assert_eq!(out, want);
+    }
+}

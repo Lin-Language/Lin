@@ -317,6 +317,10 @@ pub enum TypedExpr {
         /// Only check that `value` (an `AnyVal`) has the shape of `target`, faulting if not: the
         /// result is `value` itself, still an `AnyVal`, for the enclosing `Coerce` to convert.
         check: bool,
+        /// An `is` test has shown `value` to have the shape of `target`: make the name it narrows,
+        /// shared where the value was declared as `target` and a read-only copy otherwise.
+        #[serde(default)]
+        tested: bool,
         target: Type,
         value: Box<TypedExpr>,
         result_type: Type,

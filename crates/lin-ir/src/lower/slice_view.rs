@@ -26,7 +26,7 @@ fn viewable<'a>(expr: &'a TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> O
 }
 
 /// The name of the stdlib function `func` refers to.
-fn callee_name(func: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> Option<String> {
+pub(crate) fn callee_name(func: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> Option<String> {
     let TypedExpr::LocalGet { slot, .. } = func else { return None };
     if let Some(name) = ctx.combinator_spec_slots.get(slot) {
         return Some(name.to_string());
@@ -43,7 +43,7 @@ fn callee_name(func: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> Optio
     Some(name.to_string())
 }
 
-fn is_reader(func: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+pub(crate) fn is_reader(func: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
     callee_name(func, builder, ctx).is_some_and(|name| READERS.contains(&name.as_str()))
 }
 

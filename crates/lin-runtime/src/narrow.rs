@@ -149,7 +149,6 @@ pub(crate) unsafe fn repack(arr: *mut LinArray, tag: u8) {
         TAG_INT32 | TAG_UINT32 => fill(data as *mut u32, slots, |e| int(e) as u32),
         TAG_INT64 | TAG_UINT64 => fill(data as *mut u64, slots, int),
         TAG_FLOAT32 => fill(data as *mut f32, slots, |e| float(e) as f32),
-        TAG_BOOL => fill(data, slots, |e| (e.payload != 0) as u8),
         _ => fill(data as *mut f64, slots, float),
     }
     dealloc(

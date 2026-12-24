@@ -165,8 +165,10 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         FlatArraySetLen => IntrinsicConv::new(vec![Inout, Own], Own),
         FlatArrayIsPacked(_) | ArrayIsRecords => IntrinsicConv::new(vec![Borrow], Own),
         FlatArrayGetChecked(_) => IntrinsicConv::new(vec![Borrow, Own], Own),
+        CheckIndex => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // The runtime copy retains every element it takes; the operand is only read.
         ListCopy => IntrinsicConv::new(vec![Borrow, Own, Own], Own),
+        ListWindows => IntrinsicConv::new(vec![Borrow, Own], Own),
         ListReversed => IntrinsicConv::new(vec![Borrow], Own),
         ListJoined { .. } => IntrinsicConv::new(vec![Borrow, Own, Own, Borrow, Own, Own], Own),
         // The view holds its own reference to the source.
@@ -397,7 +399,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // success or a fresh Error — unconditionally a fresh +1 union (Own). The IR `args` is `[value]`
         // only (the schema descriptor is a codegen-built static global, NOT an IR arg). CONFIDENT
         // (lower.rs:5844 lower_from_json, decode.rs:289).
-        FromJson { .. } | Narrow { .. } | ConvertTuple { .. } => IntrinsicConv::new(vec![Borrow], Own),
+        FromJson { .. } | Narrow { .. } | ConvertContainer { .. } => IntrinsicConv::new(vec![Borrow], Own),
 
         // SealedDesc → the address of a static descriptor global, carried as an Int64 scalar (no
         // args, nothing to own or release). CONFIDENT (codegen `Intrinsic::SealedDesc`).

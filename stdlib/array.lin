@@ -188,10 +188,11 @@ export val unique = <T>(arr: T[]): T[] =>
 export val chunk = <T>(arr: T[], size: Int32): T[][] =>
   val n = length(arr)
   val result: T[][] = []
+  // Neither the count of chunks nor a chunk's end can pass the largest Int32, whatever the size.
   val s = if size < 1 then 1 else size
-  lin_range(0, (n + s - 1) / s).for(i =>
+  lin_range(0, if n == 0 then 0 else (n - 1) / s + 1).for(i =>
     val start = i * s
-    val end = if start + s < n then start + s else n
+    val end = if s < n - start then start + s else n
     return push(result, slice(arr, start, end))
   )
   return result

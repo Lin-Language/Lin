@@ -97,11 +97,10 @@ fn fusable(func: &LinFunction, block: &BasicBlock, at: usize, uses: &HashMap<Tem
     Some(Fusion { element: Element { array: *object, index: *key, arr_ty: obj_ty.clone() }, dropped, reads })
 }
 
-/// Whether `SealedArrayFieldGet` can read a field of type `field` as `result`: a scalar or a pointer
-/// held in the record, or a closure held in a tagged slot, each at its own type.
+/// Whether `SealedArrayFieldGet` can read a field of type `field` as `result`: what the lowering reads
+/// in place, or a closure held in a tagged slot, each at its own type.
 fn readable_in_place(field: &Type, result: &Type) -> bool {
-    field == result
-        && (field.is_flat_scalar() || matches!(field, Type::Bool | Type::Function { .. }) || field.is_sealed_heap_field())
+    field == result && (matches!(field, Type::Function { .. }) || crate::lower::field_readable_in_place(field))
 }
 
 fn apply(block: &mut BasicBlock, fusion: Fusion) {
