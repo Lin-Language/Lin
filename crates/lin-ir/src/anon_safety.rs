@@ -271,7 +271,7 @@ pub fn may_hold_wider(origin: &Type, declared: &Type) -> bool {
         return true;
     }
     let Type::Union(ms) = origin else { return false };
-    if Type::sum_type_eligible(&unfolded(&non_null(origin))) {
+    if Type::sum_type_eligible(&unfolded(origin)) {
         return false;
     }
     let declared = unfolded(declared);
