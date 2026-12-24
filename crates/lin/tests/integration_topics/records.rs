@@ -13416,3 +13416,83 @@ if v is W then
     );
     assert_eq!(out, vec!["5"]);
 }
+
+/// #1263: a value of a recursive type can be typed by the type's name alone (a self-reference narrowed
+/// or read back). Writes reach the original, and the other rules see its shape.
+#[test]
+fn test_a_record_typed_by_its_recursive_name_is_written_and_read() {
+    let out = run(r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { push } from "std/array"
+type W = { "v": Int32, "kids": W[], "up": W | String | Null }
+val mk = (v: Int32): W => { "v": v, "kids": [], "up": null }
+val root: W = { "v": 1, "kids": [], "up": mk(3) }
+push(root["kids"], mk(2))
+val u = root["up"]
+if u is W then u["v"] = 30
+val ks = root["kids"]
+val k = ks[0]
+if k != null then k["v"] = 20
+print("${root["up"]} ${root["kids"][0]["v"]}")
+root["kids"].for(c =>
+  c["v"] = c["v"] + 1
+  c["up"] = "seen"
+  val wider: W = { ...c, "v": 9 }
+  val key = "v"
+  print("${wider["v"]} ${c[key]}")
+  return null
+)
+print(root["kids"])
+"#);
+    assert_eq!(
+        out,
+        vec![
+            r#"{"v": 30, "kids": [], "up": null} 20"#,
+            "9 21",
+            r#"[{"v": 21, "kids": [], "up": "seen"}]"#,
+        ]
+    );
+}
+
+/// The same for a recursive map or list alias, as a write target and as an argument.
+#[test]
+fn test_a_container_typed_by_its_recursive_name_is_a_container() {
+    let out = run(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { keys, values } from "std/object"
+type M = { String: M | Int32 }
+type L = (L | Int32)[]
+val inner: M = { "b": 1 }
+val maps: M = { "a": inner }
+val m = maps["a"]
+if m is M then
+  m["c"] = 3
+  print("${keys(m)} ${values(m)}")
+val one: L = [1]
+val lists: L = [one]
+val l = lists[0]
+if l != null then
+  if l is L then
+    push(l, 2)
+    l[0] = 7
+    print("${length(l)} ${[...l]}")
+print("${maps} ${lists}")
+"#);
+    assert_eq!(
+        out,
+        vec![r#"["b", "c"] [1, 3]"#, "2 [7, 2]", r#"{"a": {"b": 1, "c": 3}} [[7, 2]]"#]
+    );
+}
+
+#[test]
+fn test_passing_a_narrowed_recursive_record_on_warns_of_no_copy() {
+    let (ok, diagnostics) = check_source(
+        r#"type W = { "v": Int32, "up": W | String | Null }
+val bump = (t: W): Null => t["v"] = t["v"] + 1
+val a: W = { "v": 1, "up": { "v": 2, "up": null } }
+val u = a["up"]
+if u is W then bump(u)
+"#,
+    );
+    assert!(ok && !diagnostics.contains("copy"), "{diagnostics}");
+}

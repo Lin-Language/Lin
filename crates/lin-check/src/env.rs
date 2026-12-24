@@ -141,11 +141,23 @@ impl TypeEnv {
         self.define_at(name, ty, mutable, None)
     }
 
+    /// A recursive list or map alias written out one level: the value is that container, so a rule
+    /// that matches on a type's shape must see it. A record alias stays `Named`, which is how a
+    /// recursive record's value is held.
+    fn written_out_container(&self, ty: Type) -> Type {
+        let Type::Named(ref n) = ty else { return ty };
+        match crate::resolve::expand_declaration(&Type::Named(n.clone()), self, &mut Default::default()) {
+            Ok(body @ (Type::Map { .. } | Type::Array(_))) => body,
+            _ => ty,
+        }
+    }
+
     /// Shadow an existing binding with a narrowed type, reusing the same slot.
     /// Scoped: safe to call after push_scope, undone by pop_scope.
     /// Preserves the original binding's `mutable` flag and records `declared_ty` so that
     /// assignment checking can use the original declared type as the RHS expected type.
     pub fn define_narrowed(&mut self, name: String, narrowed_ty: Type, orig_slot: usize, orig_mutable: bool, orig_declared_ty: Type) {
+        let narrowed_ty = self.written_out_container(narrowed_ty);
         let info = VarInfo {
             slot: orig_slot,
             ty: narrowed_ty,

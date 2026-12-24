@@ -275,9 +275,10 @@ fn leaves_box_as_copy(f: &Type, t: &Type) -> bool {
     }
     let Type::Union(ms) = f else { return false };
     let Type::Object { fields: tf, .. } = t else { return false };
-    ms.iter().map(unfolded).any(|m| match &m {
-        // An inline record member holds the caller's own record, which may be wider.
-        Type::Object { name: None, .. } if same_shape(&m, t) => true,
+    ms.iter().map(|raw| (matches!(raw, Type::Named(_)), unfolded(raw))).any(|(by_name, m)| match &m {
+        // An inline record member holds the caller's own record, which may be wider. A member naming
+        // a record type is a record type, however its written-out form is labelled.
+        Type::Object { name: None, .. } if !by_name && same_shape(&m, t) => true,
         Type::Object { fields: mf, .. } => !same_shape(&m, t) && tf.keys().all(|k| mf.contains_key(k)),
         Type::Map { .. } => true,
         m => m.is_any_val(),
