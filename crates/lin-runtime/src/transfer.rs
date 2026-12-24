@@ -531,10 +531,23 @@ pub(crate) unsafe fn solely_owned(p: *const u8) -> bool {
         return true;
     }
     let mut pending: Vec<Held> = Vec::new();
-    let root = &*(p as *const TaggedVal);
-    if !hold_value(root, &mut pending) {
-        return false;
-    }
+    hold_value(&*(p as *const TaggedVal), &mut pending) && hold_all(pending)
+}
+
+/// [`solely_owned`] for a captured word of kind `kind`.
+unsafe fn solely_owned_capture(kind: u8, word: *const u8) -> bool {
+    let root = match kind {
+        CAP_STR => return hold_string(word as *const LinString),
+        CAP_ARRAY => Held::Array(word as *const LinArray),
+        CAP_OBJECT => Held::Map(word as *const crate::map::LinMap),
+        CAP_SEALED => Held::Record(word),
+        CAP_TAGGED => return solely_owned(word),
+        _ => return false,
+    };
+    hold_all(vec![root])
+}
+
+unsafe fn hold_all(mut pending: Vec<Held>) -> bool {
     while let Some(held) = pending.pop() {
         let ok = match held {
             Held::Value(v) => hold_value(&v, &mut pending),
@@ -680,6 +693,68 @@ unsafe fn hold_map(m: *const crate::map::LinMap, pending: &mut Vec<Held>) -> boo
         ok = ok && (!string_keys || hold_string(key as *const LinString)) && hold_value(&v, pending);
     });
     ok
+}
+
+/// The env a thread gets to run the thunk whose env is `env_ptr`, or `None` when it cannot be
+/// copied. With `dying`, the thunk closure is released by its caller as soon as this returns: if
+/// that is its only reference, a capture that nothing else holds any part of is moved out of its
+/// env rather than copied.
+pub(crate) unsafe fn spawn_env(thunk: *const u8, env_ptr: *mut u8, desc: *const u8, dying: bool) -> Option<*mut u8> {
+    if !env_is_transferable(env_ptr, desc) {
+        return None;
+    }
+    let mut moved: Vec<(usize, u64)> = Vec::new();
+    if dying && !env_ptr.is_null() && !desc.is_null() && matches!(count(thunk as *const u32), Count::One) {
+        let kinds = desc.add(std::mem::size_of::<u32>());
+        for i in 0..capture_count(desc) {
+            let off = 8 + i * 8;
+            let word = *(env_ptr.add(off) as *const u64);
+            if word != 0 && solely_owned_capture(*kinds.add(i), word as *const u8) {
+                moved.push((off, word));
+            }
+        }
+    }
+    // Out of the env while the rest is copied: a null word copies as null and is not released.
+    for &(off, _) in &moved {
+        *(env_ptr.add(off) as *mut u64) = 0;
+    }
+    let copy = transfer_clone_env_checked(env_ptr, desc).ok();
+    for &(off, word) in &moved {
+        match copy {
+            Some(copy) => *(copy.add(off) as *mut u64) = word,
+            None => *(env_ptr.add(off) as *mut u64) = word,
+        }
+    }
+    copy
+}
+
+/// A new box holding what the list or map in the box `p` holds, leaving that one empty, or `None`
+/// when something else holds any part of it. For a caller that releases its list or map straight
+/// afterwards: it still has one to release, and nothing is copied.
+pub(crate) unsafe fn take_contents(p: *const u8) -> Option<*mut u8> {
+    use crate::tagged::TAG_MAP;
+    if p.is_null() || crate::tagged::is_cached_box_pub(p) {
+        return None;
+    }
+    let tv = &*(p as *const TaggedVal);
+    let held_once = matches!(tv.tag, TAG_ARRAY | TAG_MAP) && matches!(count(tv.payload as *const u32), Count::One);
+    if !held_once || !solely_owned(p) {
+        return None;
+    }
+    let taken = match tv.tag {
+        TAG_ARRAY => {
+            let empty = lin_array_alloc(4);
+            std::ptr::swap_nonoverlapping(empty, tv.payload as *mut LinArray, 1);
+            empty as u64
+        }
+        _ => {
+            let source = tv.payload as *mut crate::map::LinMap;
+            let empty = crate::map::lin_map_alloc(4, crate::map::KEY_KIND_STRING);
+            std::ptr::swap_nonoverlapping(empty, source, 1);
+            empty as u64
+        }
+    };
+    Some(crate::tagged::alloc_tagged(tv.tag, taken))
 }
 
 // -------------------------------------------------------------------------

@@ -5132,3 +5132,192 @@ once()
     assert!(moved < 2600, "last await copied: {moved} allocations");
     assert!(copied > moved + 1500, "the first of two awaits must copy: {copied} against {moved}");
 }
+
+// A capture or a message that is handed to the other thread leaves every other holder with its own.
+#[test]
+fn test_values_sent_to_a_thread_are_independent_of_everything_else_that_holds_them() {
+    let out = run(r#"
+import { print } from "std/io"
+import { async, await, parallel, retry, threadPool, poolAsync, worker, request, message, close } from "std/async"
+import { push, length } from "std/array"
+import { range, map, reduce } from "std/iter"
+import { toString } from "std/string"
+
+type Row = { "id": Int32, "name": String }
+
+val rows = (): Row[] => range(0, 3).map(i => { "id": i, "name": "row ${i}" })
+
+val ids = (xs: Row[]): Int32 => xs.reduce(0, (a, r) => a + r["id"])
+
+val grow = (xs: Int32[]): Int32 =>
+  xs.push(9)
+  return xs.length()
+
+val show = (got: Int32 | Error): String =>
+  return match got
+    is Error => "error"
+    else => got.toString()
+
+val usedAfter = (): Null =>
+  val xs = [1]
+  val p = async(() => grow(xs))
+  print("after ${show(p.await())} ${xs.toString()}")
+
+val twoThunks = (): Null =>
+  val xs = [1]
+  val a = async(() => grow(xs))
+  val b = async(() => grow(xs))
+  print("two ${show(a.await())} ${show(b.await())}")
+
+val sameThunkAgain = (): Null =>
+  val xs = [1]
+  val f = () => grow(xs)
+  val a = async(f)
+  val b = async(f)
+  print("again ${show(a.await())} ${show(b.await())}")
+
+val inALoop = (): Null =>
+  val xs = [1]
+  val ps = range(0, 3).map(i => async(() => grow(xs)))
+  print("loop ${ps.map(p => show(p.await())).toString()}")
+
+val retried = (): Null =>
+  val xs = [1]
+  val p = retry(() => grow(xs), 3)
+  print("retry ${show(p.await())}")
+
+val aParameter = (xs: Int32[]): Null =>
+  val p = async(() => grow(xs))
+  print("param ${show(p.await())}")
+
+val heldInAList = (): Null =>
+  val xs = [1]
+  val held = [xs]
+  val p = async(() => grow(xs))
+  print("held ${show(p.await())} ${held.toString()}")
+
+val oneThingTwice = (): Null =>
+  val x = [1]
+  val both = [x, x]
+  val p = async(() =>
+    both[0].push(2)
+    return both.toString()
+  )
+  match p.await()
+    is Error => print("failed")
+    else => print("twice kept")
+
+val dropped = (): Null =>
+  val xs = rows()
+  val p = async(() => ids(xs))
+  print("dropped")
+
+val everyKind = (): Null =>
+  val records = rows()
+  val record = { "id": 7, "name": "seven ${1}" }
+  var building: { String: Int32 } = {}
+  building["a ${1}"] = 1
+  val dict = building
+  val text = "text ${2}"
+  val numbers = [1, 2, 3]
+  val p = async(() => "${ids(records)} ${record["name"]} ${dict.toString()} ${text} ${numbers.length()}")
+  match p.await()
+    is Error => print("failed")
+    else => print("kinds sent")
+
+val pooled = (): Null =>
+  val pool = threadPool(2)
+  val xs = rows()
+  val p = pool.poolAsync(() => ids(xs))
+  print("pooled ${show(p.await())}")
+
+val asked = (): Null =>
+  val w = worker((xs: Int32[]) => grow(xs), () => null)
+  val kept = [1]
+  val a = w.request(kept)
+  print("kept ${show(a)} ${kept.toString()}")
+  val held = [[1]]
+  val b = w.request(held[0])
+  print("element ${show(b)} ${held.toString()}")
+  val xs = [1, 2]
+  print("last ${show(w.request(xs))}")
+  val ys = [1, 2, 3]
+  w.message(ys)
+  val zs = [1]
+  print("then ${show(w.request(zs))}")
+  w.close()
+
+val askedForMaps = (): Null =>
+  val w = worker((m: { String: Int32 }) => m.toString(), () => null)
+  var building: { String: Int32 } = {}
+  building["k"] = 1
+  val m = building
+  print("map ${w.request(m).toString()}")
+  w.close()
+
+usedAfter()
+twoThunks()
+sameThunkAgain()
+inALoop()
+retried()
+aParameter([1])
+heldInAList()
+oneThingTwice()
+dropped()
+everyKind()
+pooled()
+asked()
+askedForMaps()
+"#);
+    assert_eq!(out, vec![
+        "after 2 [1]",
+        "two 2 2",
+        "again 2 2",
+        r#"loop ["2", "2", "2"]"#,
+        "retry 2",
+        "param 2",
+        "held 2 [[1]]",
+        "twice kept",
+        "dropped",
+        "kinds sent",
+        "pooled 3",
+        "kept 2 [1]",
+        "element 2 [[1]]",
+        "last 3",
+        "then 2",
+        r#"map {"k": 1}"#,
+    ]);
+}
+
+// Data built for a thunk or a worker and not used again is moved there, not copied.
+#[test]
+fn test_data_sent_and_not_used_again_is_not_copied() {
+    let program = |send: &str| format!(r#"
+import {{ print }} from "std/io"
+import {{ async, await, worker, request, close, Worker }} from "std/async"
+import {{ range, map }} from "std/iter"
+import {{ length }} from "std/array"
+
+type Row = {{ "id": Int32, "name": String }}
+
+val once = (w: Worker<Row[], Int32>): Null =>
+  val xs = range(0, 1000).map(i => {{ "id": i, "name": "row ${{i}}" }})
+{send}
+
+val w = worker((xs: Row[]) => xs.length(), () => null)
+once(w)
+w.close()
+"#);
+    for (tag, send) in [
+        ("async", "  val p = async(() => xs.length())\n  match p.await()\n    is Error => print(\"failed\")\n    else => print(\"done\")"),
+        ("request", "  match w.request(xs)\n    is Error => print(\"failed\")\n    else => print(\"done\")"),
+    ] {
+        let moved = program(send);
+        let copied = program(&format!("{send}\n  print(\"${{xs.length()}}\")"));
+        let Some((live, moved)) = leak_counts_with_leak_runtime_env(&moved, &format!("{tag}_moved"), &[]) else { return };
+        let Some((live_copied, copied)) = leak_counts_with_leak_runtime_env(&copied, &format!("{tag}_copied"), &[]) else { return };
+        assert!(live < 10 && live == live_copied, "{tag} leaked: {live} and {live_copied}");
+        assert!(moved < 2600, "{tag} copied: {moved} allocations");
+        assert!(copied > moved + 1500, "{tag} must copy a list used again: {copied} against {moved}");
+    }
+}
