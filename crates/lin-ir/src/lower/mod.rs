@@ -1194,6 +1194,8 @@ pub(crate) struct LowerCtx {
     combinator_spec_slots: HashMap<usize, &'static str>,
     /// Monomorphised stdlib functions that only read their list (`slice_view`).
     reader_spec_slots: HashMap<usize, &'static str>,
+    /// Lists bound here that nothing can write (`slice_view::note_private_list`).
+    private_lists: std::collections::HashSet<usize>,
     /// Slots made up for list views passed straight to a call, counting down from `usize::MAX`.
     view_slot_count: usize,
     /// Slots of the specialisations of `std/object`'s `entries(map)`.
@@ -1355,6 +1357,7 @@ impl LowerCtx {
             safe_combinator_slots: HashMap::new(),
             combinator_spec_slots: HashMap::new(),
             reader_spec_slots: HashMap::new(),
+            private_lists: Default::default(),
             view_slot_count: 0,
             entries_spec_slots: Default::default(),
             from_entries_spec_slots: Default::default(),
