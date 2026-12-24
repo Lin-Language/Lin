@@ -4,7 +4,7 @@ use lin_parse::ast::{Expr, Module, Stmt};
 use crate::compat::is_compatible_env;
 use helpers::collect_type_subs;
 use crate::env::TypeEnv;
-use crate::resolve::{expand_named_body, resolve_type_spanned};
+use crate::resolve::resolve_type_spanned;
 use crate::typed_ir::*;
 use crate::types::Type;
 
@@ -791,7 +791,13 @@ impl Checker {
             if i == n_type_decls {
                 self.register_module_sum_aliases(module);
                 aliases_registered = true;
+                if let Some(diagnostics) = self.stop_at_oversized_type(module) {
+                    return Err(diagnostics);
+                }
                 self.expand_record_bounds();
+            }
+            if self.env.budget.oversized.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
             }
             let uses = self.poisoned_uses.len();
             let failed = self.check_stmt_into(stmt, &mut stmts).map_err(|diag| self.diagnostics.push(diag)).is_err();
@@ -809,6 +815,9 @@ impl Checker {
         if !aliases_registered {
             // Only type decls (or none): register after them.
             self.register_module_sum_aliases(module);
+        }
+        if let Some(diagnostics) = self.stop_at_oversized_type(module) {
+            return Err(diagnostics);
         }
 
         // ADR-042: a function that runs on another thread must not reach shared mutable module state.
@@ -890,7 +899,7 @@ impl Checker {
                             let mut visiting = std::collections::HashSet::new();
                             visiting.insert(name.clone());
                             visiting.insert(self.env.canonical_type_key(name));
-                            expand_named_body(&decl.body.clone(), &self.env, &mut visiting).ok()
+                            crate::resolve::expand_declaration(&decl.body.clone(), &self.env, &mut visiting).ok()
                         })
                     } else {
                         // Generic: fall back to the TypeExpr re-resolution path (generic params must
@@ -1078,7 +1087,7 @@ impl Checker {
                     let mut visiting = std::collections::HashSet::new();
                     visiting.insert(name.clone());
                     visiting.insert(id.clone());
-                    if let Ok(expanded) = expand_named_body(&decl.body.clone(), &self.env, &mut visiting) {
+                    if let Ok(expanded) = crate::resolve::expand_declaration(&decl.body.clone(), &self.env, &mut visiting) {
                         if Type::register_record_alias(&id, &expanded)
                             && !self.own_sum_aliases.iter().any(|(n, _)| *n == id)
                         {
@@ -1098,7 +1107,7 @@ impl Checker {
                     let mut visiting = std::collections::HashSet::new();
                     visiting.insert(name.clone());
                     visiting.insert(id.clone());
-                    if let Ok(expanded) = expand_named_body(&decl.body.clone(), &self.env, &mut visiting) {
+                    if let Ok(expanded) = crate::resolve::expand_declaration(&decl.body.clone(), &self.env, &mut visiting) {
                         if Type::register_sum_alias(&id, &expanded) {
                             if !self.own_sum_aliases.iter().any(|(n, _)| *n == id) {
                                 self.own_sum_aliases.push((id.clone(), expanded));
@@ -1115,6 +1124,22 @@ impl Checker {
                 }
             }
         }
+    }
+
+    /// Once a type has passed the size limit nothing about the module can be trusted: the diagnostics to stop
+    /// with. An expansion whose error was not reported gets one at the first declaration.
+    fn stop_at_oversized_type(&mut self, module: &Module) -> Option<Vec<Diagnostic>> {
+        if !self.env.budget.oversized.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        if !self.diagnostics.iter().any(|d| d.message == crate::resolve::TYPE_TOO_LARGE) {
+            let span = module.statements.iter().find_map(|s| match s {
+                Stmt::TypeDecl { span, .. } => Some(*span),
+                _ => None,
+            });
+            self.diagnostics.push(Diagnostic::error(span.unwrap_or(module.span), crate::resolve::TYPE_TOO_LARGE.to_string()));
+        }
+        Some(std::mem::take(&mut self.diagnostics))
     }
 
     /// Resolve this module's EXPORTED `type` aliases against the current import-type seeding, WITHOUT
@@ -1156,7 +1181,7 @@ impl Checker {
                         let mut visiting = std::collections::HashSet::new();
                         visiting.insert(name.clone());
                             visiting.insert(self.env.canonical_type_key(name));
-                        expand_named_body(&decl.body.clone(), &self.env, &mut visiting).ok()
+                        crate::resolve::expand_declaration(&decl.body.clone(), &self.env, &mut visiting).ok()
                     })
                 } else {
                     self.resolve_type_decl_body(name, params, body).ok()
@@ -1775,7 +1800,7 @@ impl Checker {
         for i in 0..self.own_record_bounds.len() {
             let (id, mut fields) = self.own_record_bounds[i].clone();
             for ty in fields.values_mut() {
-                if let Ok(expanded) = crate::resolve::expand_named_body(ty, &self.env, &mut Default::default()) {
+                if let Ok(expanded) = crate::resolve::expand_declaration(ty, &self.env, &mut Default::default()) {
                     *ty = expanded;
                 }
             }

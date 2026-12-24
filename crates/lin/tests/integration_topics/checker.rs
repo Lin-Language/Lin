@@ -5775,3 +5775,25 @@ fn test_an_applied_lambda_types_its_parameters_for_arithmetic() {
     let out = run("import { print } from \"std/io\"\nprint(\"${((a, b) => a - b)(5, 3)}\")\n");
     assert_eq!(out, vec!["2"]);
 }
+
+/// `count` record types, each naming the next two, with a value of the first.
+fn types_naming_the_next_two(count: usize) -> String {
+    let mut source = String::from("import { print } from \"std/io\"\n");
+    for i in 0..count {
+        source += &format!(
+            "type T{i} = {{ \"v\": Int32, \"a\": T{} | Null, \"b\": T{}[] }}\n",
+            (i + 1) % count,
+            (i + 2) % count
+        );
+    }
+    source + "val x: T0 = { \"v\": 7, \"a\": null, \"b\": [] }\nprint(\"${x[\"v\"]}\")\n"
+}
+
+/// #1252: types that unfold past the size limit are refused; ones below it work.
+#[test]
+fn test_mutually_recursive_types_past_the_size_limit_are_an_error() {
+    assert_eq!(run(&types_naming_the_next_two(6)), vec!["7"]);
+    let (ok, errors) = check_source(&types_naming_the_next_two(10));
+    assert!(!ok && errors.contains("this type is too large to check"), "{errors}");
+    assert_eq!(errors.matches("too large to check").count(), 1, "{errors}");
+}

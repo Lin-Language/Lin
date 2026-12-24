@@ -2440,7 +2440,7 @@ impl Checker {
             return None;
         }
         let mut visiting = std::collections::HashSet::new();
-        crate::resolve::expand_named_body(&Type::Named(n.to_string()), &self.env, &mut visiting).ok()
+        crate::resolve::expand_declaration(&Type::Named(n.to_string()), &self.env, &mut visiting).ok()
     }
 
     /// A recursive union's reference to itself in a list, tuple or map, spelled out: left as an alias,

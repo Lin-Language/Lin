@@ -1,5 +1,6 @@
 use indexmap::IndexMap;
 use lin_common::Span;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use crate::types::Type;
 
 #[derive(Debug, Clone)]
@@ -12,6 +13,24 @@ pub struct TypeEnv {
     widened: Vec<(usize, String, VarInfo)>,
     /// Every variable the region that `end_branch` last closed widened, narrowed outside it or not.
     pub last_branch_touched: Vec<usize>,
+    /// Type nodes the expansion now running has unfolded, and whether any has passed `TYPE_SIZE_LIMIT`.
+    pub(crate) budget: ExpansionBudget,
+}
+
+/// Atomic only so that the language server can share a checked module's environment between threads.
+#[derive(Debug, Default)]
+pub(crate) struct ExpansionBudget {
+    pub(crate) unfolded: AtomicUsize,
+    pub(crate) oversized: AtomicBool,
+}
+
+impl Clone for ExpansionBudget {
+    fn clone(&self) -> Self {
+        ExpansionBudget {
+            unfolded: AtomicUsize::new(self.unfolded.load(Relaxed)),
+            oversized: AtomicBool::new(self.oversized.load(Relaxed)),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +109,7 @@ impl TypeEnv {
             next_type_var: 0,
             widened: Vec::new(),
             last_branch_touched: Vec::new(),
+            budget: Default::default(),
         }
     }
 
