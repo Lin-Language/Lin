@@ -824,8 +824,13 @@ impl<'a> Pass<'a> {
             let may = may_hold_wider(&w, &h);
             let may_pass = if may { "may pass" } else { "passes" };
             let (how, help) = if binding {
+                let holds = if Type::sum_type_eligible(&unfolded(h)) {
+                    "a sum, which stores its own copy of a variant's fields"
+                } else {
+                    "which holds exactly its own fields"
+                };
                 (
-                    format!("{name} is used here as a function that takes a {w}, but it takes a `{h}`, which holds exactly its own fields, so each call through that type {may_pass} it a copy"),
+                    format!("{name} is used here as a function that takes a {w}, but it takes a `{h}`, {holds}, so each call through that type {may_pass} it a copy"),
                     format!("give the function type the parameter the function has (`{h}`), and pass it values of that type"),
                 )
             } else {
