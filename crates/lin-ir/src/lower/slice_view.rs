@@ -135,6 +135,10 @@ fn reads_only(slot: usize, expr: &TypedExpr, builder: &FuncBuilder, ctx: &LowerC
         {
             all(&args[1..])
         }
+        TypedExpr::Function { params, body, .. } => {
+            params.iter().filter_map(|p| p.default.as_deref()).all(|d| reads_only(slot, d, builder, ctx))
+                && reads_only(slot, body, builder, ctx)
+        }
         _ => {
             let mut ok = true;
             for_each_child(expr, &mut |child| ok = ok && reads_only(slot, child, builder, ctx));
