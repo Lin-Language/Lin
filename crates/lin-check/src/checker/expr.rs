@@ -841,41 +841,21 @@ impl Checker {
         if members.contains(tested) {
             return None;
         }
-        let mut same = members.iter().filter(|m| self.same_spelled_out(m, tested, &mut Vec::new()));
+        let mut same = members.iter().filter(|m| self.same_spelled_out(m, tested));
         let found = same.next()?;
         same.next().is_none().then(|| found.clone())
     }
 
-    /// Whether `a` and `b` are one type once their aliases are written out. An alias met again is
-    /// taken to agree.
-    pub(crate) fn same_spelled_out(&self, a: &Type, b: &Type, seen: &mut Vec<String>) -> bool {
+    /// Whether `a` and `b` are one type once their aliases are written out.
+    pub(crate) fn same_spelled_out(&self, a: &Type, b: &Type) -> bool {
         if a == b {
             return true;
         }
-        match (a, b) {
-            (Type::Named(n), other) | (other, Type::Named(n)) => {
-                if seen.contains(n) {
-                    return true;
-                }
-                seen.push(n.clone());
-                let same = self.expand_alias_record(n).is_some_and(|body| self.same_spelled_out(&body, other, seen));
-                seen.pop();
-                same
-            }
-            (Type::Array(x), Type::Array(y)) => self.same_spelled_out(x, y, seen),
-            (Type::FixedArray(xs), Type::FixedArray(ys)) => {
-                xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.same_spelled_out(x, y, seen))
-            }
-            (Type::Map { value: x, .. }, Type::Map { value: y, .. }) => self.same_spelled_out(x, y, seen),
-            (Type::Object { fields: xs, .. }, Type::Object { fields: ys, .. }) => {
-                xs.len() == ys.len() && xs.iter().all(|(k, x)| ys.get(k).is_some_and(|y| self.same_spelled_out(x, y, seen)))
-            }
-            (Type::Union(_), _) | (_, Type::Union(_)) => {
-                let (xs, ys) = (self.flat_union_members(a), self.flat_union_members(b));
-                xs.len() == ys.len() && xs.iter().all(|x| ys.iter().any(|y| self.same_spelled_out(x, y, seen)))
-            }
-            _ => false,
-        }
+        let mut named_defs = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        crate::checker::call::collect_named_defs(&self.env, a, &mut seen, &mut named_defs);
+        crate::checker::call::collect_named_defs(&self.env, b, &mut seen, &mut named_defs);
+        crate::exhaustiveness::same_type(a, b, &named_defs)
     }
 
     /// Check the proven variable `expr` against `target` with the variable narrowed to `proven` for
@@ -3063,7 +3043,7 @@ impl Checker {
             return None;
         }
         let wanted = self.flat_union_members(tested);
-        let names = |m: &Type, w: &Type| self.same_spelled_out(m, w, &mut Vec::new());
+        let names = |m: &Type, w: &Type| self.same_spelled_out(m, w);
         if wanted.len() < 2 || !wanted.iter().all(|w| members.iter().any(|m| names(m, w))) {
             return None;
         }

@@ -159,6 +159,12 @@ pub(crate) unsafe fn conform(shape: *const Shape, value: &TaggedVal) -> Conforme
     if shape.accepts & kind == 0 {
         return Err(Misfit::Value(None));
     }
+    if shape.accepts & bits::RECURSIVE != 0 {
+        let known = value.tag == TAG_RECORD
+            && !shape.own.is_null()
+            && *((value.payload as *const u8).add(16) as *const *const u8) == shape.own;
+        return if known || crate::decode::fits(value, shape.schema) { Ok(None) } else { Err(Misfit::Value(None)) };
+    }
     // A union of several records: the value must be one of them.
     if value.tag != TAG_SUMNODE && !shape.schema.is_null() && !crate::decode::holds(value, shape.schema) {
         return Err(Misfit::Value(None));
@@ -814,6 +820,7 @@ pub(crate) unsafe fn conform_field(nkind: u32, nested: *const u8, value: &Tagged
         id: 0,
         slots: std::ptr::null(),
         schema: std::ptr::null(),
+        own: std::ptr::null(),
     };
     let field = match nkind {
         NKIND_INT8 => plain(bits::NUMBER, TAG_INT8),
@@ -936,6 +943,7 @@ mod tests {
         id: 0,
         slots: std::ptr::null(),
         schema: std::ptr::null(),
+        own: std::ptr::null(),
     };
     const STRINGS: Shape = Shape { accepts: bits::LIST, list: &STRING, ..STRING };
     const STRING_MAP: Shape = Shape { accepts: bits::OBJECT, map: &STRING, ..STRING };

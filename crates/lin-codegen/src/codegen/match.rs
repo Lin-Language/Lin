@@ -1201,10 +1201,8 @@ impl<'ctx> Codegen<'ctx> {
                 return f != t;
             }
         }
-        if let (Type::FixedArray(_), Type::Array(t)) = (from, to) {
-            if Self::is_flat_scalar(t) {
-                return true;
-            }
+        if let (Type::FixedArray(_), Type::Array(_)) = (from, to) {
+            return true;
         }
         match (Self::sealed_array_elem(from), Self::sealed_array_elem(to)) {
             (Some(f), Some(t)) => !Type::same_layout(f, t),
@@ -1394,8 +1392,12 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         if let (Type::FixedArray(elems), Type::Array(to_e)) = (from_ty, to_ty) {
-            if Self::is_flat_scalar(to_e) && val.is_pointer_value() {
-                return self.tuple_to_flat_array(val, elems, to_e);
+            if val.is_pointer_value() {
+                return if Self::is_flat_scalar(to_e) {
+                    self.tuple_to_flat_array(val, elems, to_e)
+                } else {
+                    self.tuple_to_list(val, elems, to_ty, to_e)
+                };
             }
         }
         // ── Sealed-record ARRAY boundaries (sealed-records Stage 3) ───────────────────────

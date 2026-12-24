@@ -286,7 +286,7 @@ fn equal_record_arm_covers(p: &TypedMatchPattern, member: &Type) -> bool {
 }
 
 /// Whether `a` and `b` are one type however far each has had its names unfolded.
-fn same_type(a: &Type, b: &Type, named_defs: &[(String, Type)]) -> bool {
+pub(crate) fn same_type(a: &Type, b: &Type, named_defs: &[(String, Type)]) -> bool {
     let equal = |x: &Type, y: &Type| Coverage { named_defs, unsure: false, exact: true, assumed: Vec::new() }.covers(x, y);
     equal(a, b) && equal(b, a)
 }
