@@ -278,7 +278,7 @@ pub unsafe extern "C-unwind" fn lin_sumnode_set_field(node: *mut u8, key: *const
         return;
     }
     if crate::sealed::header_flags(node) & crate::sealed::READ_ONLY_BIT != 0 {
-        crate::view::fault_read_only_record();
+        crate::view::fault_read_only_record_at(node);
     }
     if *(node as *const u32) == crate::string::IMMORTAL_RC {
         crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");

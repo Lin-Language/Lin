@@ -1035,7 +1035,10 @@ it is a compile error that names the function's return as the cause.
 A call through a function value whose function the compiler cannot trace (one read from a record or a list,
 or a callback parameter) cannot be checked when the program is compiled. A wider record given to it is copied,
 and the copy is read-only: with `g: (Named) => Null` bound to a function that writes its parameter, `g(user)`
-faults at the write. A function that only reads is unaffected. A partial application, a name bound to a function
+faults at the write. The same holds for a record copied into a sum's node. A function that only reads is
+unaffected, and so is a value the call shares rather than copies. A lambda written with a parameter narrower than the
+type it is used at (`val f: (R) => Null = (w: W) => ...`) converts the parameter on entry, so a write to it is a
+compile-time error. A partial application, a name bound to a function
 and the function a call always returns are traced, and a lost write through them is a compile-time error.
 
 ```

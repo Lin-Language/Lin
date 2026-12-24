@@ -24,9 +24,9 @@ pub(crate) fn mark_call_copy(args: Vec<Temp>, target: &Type, builder: &mut FuncB
 pub(crate) fn note_widened_params(from: &Type, to: &Type, builder: &mut FuncBuilder) {
     let (Type::Function { params: takes, .. }, Type::Function { params: given, .. }) = (from, to) else { return };
     for (take, give) in takes.iter().zip(given) {
-        let Some(take) = crate::anon_safety::param_record(take) else { continue };
-        if crate::anon_safety::conversion_copies(give, take) {
-            mark_call_copy(Vec::new(), take, builder);
+        let Some(take) = crate::anon_safety::param_copy_target(take) else { continue };
+        if crate::anon_safety::conversion_copies(give, &take) {
+            mark_call_copy(Vec::new(), &take, builder);
         }
     }
 }
@@ -637,7 +637,8 @@ fn lower_value_call(
             // combinator, so cb_idx is None (no safe captured-cell context — conservative).
             let arg = lower_call_arg_tracked(a, param_tys.get(i), i, None, builder, ctx);
             // A record someone else holds, converted for the call: a write to the copy is lost.
-            if let Some(param_ty) = param_tys.get(i).and_then(crate::anon_safety::param_record) {
+            if let Some(param_ty) = param_tys.get(i).and_then(crate::anon_safety::param_copy_target) {
+                let param_ty = &param_ty;
                 let mut held = a;
                 while let TypedExpr::Coerce { expr, .. } = held {
                     held = expr;

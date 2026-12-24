@@ -174,6 +174,9 @@ impl<'ctx> Codegen<'ctx> {
             // A sum-typed arg is projected into a FRESH `*SumNode` the wrapper owns; the body only
             // borrows it, so the wrapper releases it after the call.
             // (PERFORMANCE.md § Nullable sums: likewise a `S | Null` arg — a fresh +1 node or null; the release is null-safe.)
+            if unboxed.is_pointer_value() && (Self::is_sum_type(&lin_ty) || Self::nullable_sum_type(&lin_ty).is_some()) {
+                self.mark_wrapper_sum_copy(unboxed, boxed_arg);
+            }
             if unboxed.is_pointer_value() && Self::is_sum_type(&lin_ty) {
                 projected_sum_args.push((unboxed, lin_ty.clone()));
             } else if unboxed.is_pointer_value() {
@@ -708,6 +711,19 @@ impl<'ctx> Codegen<'ctx> {
             self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
         );
         self.builder.call(mark, &[copy.into(), boxed.into()], "");
+    }
+
+    /// [`Self::mark_wrapper_call_copy`] for an argument converted to a sum's node.
+    fn mark_wrapper_sum_copy(&mut self, node: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>) {
+        if !self.copied_records.marks_sum_call_copies() || !boxed.is_pointer_value() {
+            return;
+        }
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let mark = self.get_or_declare_fn(
+            "lin_sumnode_mark_boxed_call_copy",
+            self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
+        );
+        self.builder.call(mark, &[node.into(), boxed.into()], "");
     }
 
     /// Value-input port of `build_closure_call`'s partial-application branch (LinIR path).

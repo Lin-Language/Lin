@@ -257,6 +257,8 @@ struct Pass<'a> {
     /// The dynamic arguments that must be checked against the element type they are stored as.
     checks: RefCell<Vec<RuntimeCheck>>,
     call_copies: RefCell<Vec<Type>>,
+    /// Functions built to analyse a converted parameter, kept alive because visits are keyed by address.
+    rewritten: RefCell<Vec<Rc<TypedExpr>>>,
 }
 
 impl<'a> Pass<'a> {
@@ -429,6 +431,9 @@ impl<'a> Pass<'a> {
 
     /// What `func` does with a copy (typed `declared`, of a caller's `caller`) passed as its `idx`th argument.
     fn copy_use(&self, key: &str, func: &TypedExpr, idx: usize, declared: &Type, caller: &Type) -> Option<CopyUse> {
+        if let literal @ TypedExpr::Function { .. } = strip_coerce(func) {
+            return self.copy_use_def(key, literal, idx, declared, caller);
+        }
         match self.resolve(key, func) {
             Res::Std(path, name) => match crate::stdlib_effects::lookup(&path, &name) {
                 Some((writes, keeps)) => Some(CopyUse {
@@ -752,9 +757,10 @@ impl<'a> Pass<'a> {
     fn check_function_value_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, arg: &TypedExpr, param: &Type, binding: bool, out: &mut Vec<Diagnostic>) {
         let (Type::Function { params: want, .. }, Type::Function { params: have, .. }) = (param, arg.ty()) else { return };
         let inner = strip_coerce(arg);
-        if !matches!(inner, TypedExpr::LocalGet { .. } | TypedExpr::Call { partial: true, .. }) {
+        if !matches!(inner, TypedExpr::LocalGet { .. } | TypedExpr::Call { partial: true, .. } | TypedExpr::Function { .. }) {
             return;
         }
+        self.check_converted_params(key, inner, out);
         let mut binds: HashMap<u32, Type> = HashMap::new();
         if let (Type::Function { params: all, .. }, TypedExpr::Call { args, .. }) = (func.ty(), self.current_call.borrow().unwrap_or(arg)) {
             for (p, a) in all.iter().zip(args) {
@@ -818,7 +824,7 @@ impl<'a> Pass<'a> {
                 continue;
             };
             self.copy_visiting.borrow_mut().clear();
-            if matches!(self.resolve(key, inner), Res::Unknown) && crate::anon_safety::param_record(&declared).is_some() {
+            if !matches!(inner, TypedExpr::Function { .. }) && matches!(self.resolve(key, inner), Res::Unknown) && crate::anon_safety::param_copy_target(&declared).is_some() {
                 self.call_copies.borrow_mut().push(declared);
                 continue;
             }
@@ -847,6 +853,42 @@ impl<'a> Pass<'a> {
             out.push(
                 lost_write(inner.span(), may, format!("{how}; {name} writes `{p}{path}`, and that write would not reach the {w}", p = wr.param))
                     .with_help(help),
+            );
+        }
+    }
+
+    /// A lambda whose annotated parameter is narrower than the type it is used at converts it on
+    /// entry. A write through the converted record would not reach the caller's.
+    fn check_converted_params(&self, key: &str, literal: &TypedExpr, out: &mut Vec<Diagnostic>) {
+        let TypedExpr::Function { params, body, .. } = literal else { return };
+        let TypedExpr::Block { stmts, .. } = body.as_ref() else { return };
+        for (n, stmt) in stmts.iter().enumerate() {
+            let TypedStmt::Val { slot, name: None, value: TypedExpr::LocalGet { slot: from, .. }, ty, annotated: false, .. } = stmt else { continue };
+            let Some(idx) = params.iter().position(|p| p.slot == *from) else { continue };
+            let given = &params[idx].ty;
+            if !conversion_copies(given, ty) {
+                continue;
+            }
+            let mut rewritten = literal.clone();
+            if let TypedExpr::Function { params, body, .. } = &mut rewritten {
+                params[idx].slot = *slot;
+                params[idx].ty = ty.clone();
+                if let TypedExpr::Block { stmts, .. } = body.as_mut() {
+                    stmts.remove(n);
+                }
+            }
+            let rewritten = Rc::new(rewritten);
+            self.rewritten.borrow_mut().push(rewritten.clone());
+            self.copy_visiting.borrow_mut().clear();
+            let Some(wr) = self.copy_use_def(key, &rewritten, idx, ty, given).and_then(|u| u.write) else { continue };
+            let RejectReason::WriteToCopy { path, .. } = &wr.reason else { continue };
+            out.push(
+                lost_write(
+                    literal.span(),
+                    may_hold_wider(given, ty),
+                    format!("this function is used as one that takes a {given}, but it declares a `{ty}`, so each call passes it a copy; it writes `{path}` of its parameter, and that write would not reach the {given}"),
+                )
+                .with_help(format!("declare the parameter as `{given}`, or give the function type the parameter it declares and pass it values of that type")),
             );
         }
     }
@@ -1691,7 +1733,7 @@ pub(crate) struct NestedCheck<'a> {
 impl<'a> NestedCheck<'a> {
     pub(crate) fn new(main: &'a TypedModule, imports: &'a HashMap<String, TypedModule>) -> Self {
         set_decls(std::iter::once(main).chain(imports.values()));
-        NestedCheck { pass: Pass { main, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), call_copies: RefCell::new(Vec::new()), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()) } }
+        NestedCheck { pass: Pass { main, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), call_copies: RefCell::new(Vec::new()), rewritten: RefCell::new(Vec::new()), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()) } }
     }
 
     /// Whether the function `func` names, in the module `origin`, takes the caller's own record at `idx`.
@@ -1735,7 +1777,7 @@ impl<'a> NestedCheck<'a> {
 /// by import path.
 pub fn check_module(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> Findings {
     set_decls(std::iter::once(module).chain(imports.values()));
-    let pass = Pass { main: module, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()), call_copies: RefCell::new(Vec::new()) };
+    let pass = Pass { main: module, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()), call_copies: RefCell::new(Vec::new()), rewritten: RefCell::new(Vec::new()) };
     let mut out = Vec::new();
     pass.check_module(MAIN, &mut out);
     pass.check_narrowed_copies(MAIN, &mut out);

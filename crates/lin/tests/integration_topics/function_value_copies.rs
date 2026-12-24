@@ -105,11 +105,9 @@ val fs: ((R) => Null)[] = [bump]
 fs[0](leaf)
 print(leaf["v"])
 val narrow = (made: (W) => Null): (R) => Null => made
-narrow(poke)(leaf)
-print(leaf["v"])
 "#
     ));
-    assert_eq!(out, ["5", "text", "6", "6"]);
+    assert_eq!(out, ["5", "text", "6"]);
 }
 
 #[test]
@@ -130,6 +128,48 @@ fn test_a_write_to_a_copy_made_for_an_untraced_function_value_faults() {
     for body in cases {
         let err = run_expecting_fault(&format!("{HEAD}{body}"));
         assert!(err.contains("this record is a copy holding only `n`"), "{body}\n{err}");
+    }
+}
+
+#[test]
+fn test_a_write_to_a_copy_made_for_a_function_passed_through_a_parameter_faults() {
+    let err = run_expecting_fault(&format!(
+        "{BOUND}val narrow = (made: (W) => Null): (R) => Null => made\nnarrow(poke)(leaf)\n"
+    ));
+    assert!(err.contains("this record is a copy holding only `v`"), "{err}");
+}
+
+#[test]
+fn test_a_write_to_a_sum_node_copied_for_an_untraced_function_value_faults() {
+    let head = r#"import { print } from "std/io"
+type Leaf = { "type": "leaf", "n": Int32 }
+type Node = { "type": "node", "n": Int32 }
+type Tree = Leaf | Node
+val set = (p: Tree): Null =>
+  if p is Node then p["n"] = 9
+  return null
+val read = (p: Tree): Null => print(p["n"])
+val v: Node = { "type": "node", "n": 1 }
+val run = (f: (Node) => Null): Null => f(v)
+"#;
+    let err = run_expecting_fault(&format!("{head}val o = {{ \"f\": set }}\nrun(o[\"f\"])\n"));
+    assert!(err.contains("this value is a copy"), "{err}");
+    assert_eq!(run(&format!("{head}val o = {{ \"f\": read }}\nrun(o[\"f\"])\n")), ["1"]);
+}
+
+#[test]
+fn test_a_lambda_that_writes_a_parameter_narrower_than_its_type_is_refused() {
+    let head = r#"type R = { "v": Int32 }
+type W = { "v": Int32 | String }
+val leaf: R = { "v": 5 }
+"#;
+    let write = "(w: W) =>\n  w[\"v\"] = \"text\"\n  return null\n";
+    for body in [
+        format!("val f: (R) => Null = {write}f(leaf)\n"),
+        format!("val call = (f: (R) => Null): Null => f(leaf)\ncall({write})\n"),
+    ] {
+        let (ok, err) = check_source(&format!("{head}{body}"));
+        assert!(!ok && err.contains("would not reach"), "{body}\n{err}");
     }
 }
 

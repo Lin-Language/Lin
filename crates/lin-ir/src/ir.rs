@@ -1118,6 +1118,8 @@ pub struct CopiedRecords {
     flat_lists: bool,
     /// The records a call through a function value may copy.
     call_copies: std::collections::HashSet<Vec<String>>,
+    /// A call through a function value may copy a record into a sum's node.
+    sum_call_copies: bool,
 }
 
 fn sorted_names<'a>(fields: impl Iterator<Item = &'a String>) -> Vec<String> {
@@ -1151,14 +1153,23 @@ impl CopiedRecords {
     /// Record that a function value converts wider records to `target` by copying.
     pub fn add_call_copy(&mut self, target: &Type) {
         self.add_target(target, &[]);
-        if let Some(Type::Object { fields, .. }) = crate::anon_safety::param_record(target) {
-            self.call_copies.insert(sorted_names(fields.keys()));
+        match crate::anon_safety::param_copy_target(target) {
+            Some(Type::Object { fields, .. }) => {
+                self.call_copies.insert(sorted_names(fields.keys()));
+            }
+            Some(_) => self.sum_call_copies = true,
+            None => {}
         }
     }
 
     /// Whether a function value's wrapper must mark the copy it converts to a record of these fields.
     pub fn marks_call_copies<'a>(&self, fields: impl Iterator<Item = &'a String>) -> bool {
         !self.call_copies.is_empty() && self.call_copies.contains(&sorted_names(fields))
+    }
+
+    /// Whether a function value's wrapper must mark the sum node it converts its argument to.
+    pub fn marks_sum_call_copies(&self) -> bool {
+        self.sum_call_copies
     }
 
     pub fn may_copy_flat_lists(&self) -> bool {

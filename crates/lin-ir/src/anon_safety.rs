@@ -215,6 +215,16 @@ pub fn is_choice(t: &Type) -> bool {
 /// a converted copy (`true`). Only records, and arrays and maps of them, are ever copied. Whether the
 /// crossing changes the representation is the lowering's own conversion plan; a record leaving a
 /// boxed union or `AnyVal` is a copy unless the box holds the target's own layout.
+/// What a parameter of type `ty` holds that a wider record given to it is copied into: a record, or a
+/// sum's node.
+pub fn param_copy_target(ty: &Type) -> Option<Type> {
+    if let Some(record) = param_record(ty) {
+        return Some(record.clone());
+    }
+    let held = unfolded(&non_null(ty));
+    Type::sum_type_eligible(&held).then_some(held)
+}
+
 /// The record a parameter of type `ty` holds: `ty` itself, or the record of a `R | Null`.
 pub fn param_record(ty: &Type) -> Option<&Type> {
     match ty {

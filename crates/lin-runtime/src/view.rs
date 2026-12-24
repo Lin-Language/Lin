@@ -1266,6 +1266,13 @@ pub(crate) unsafe fn fault_read_only_record_at(record: *const u8) -> ! {
         fault_read_only_record()
     }
     let (kept, given) = CALL_COPIES.lock().unwrap().get(&(record as usize)).cloned().unwrap_or_default();
+    if kept.is_empty() {
+        crate::fault::runtime_fault(
+            "Runtime error: this value is a copy, made because a record was passed through a function value to a \
+             parameter of a sum type, so the write would not reach the original. To change the original, declare the \
+             parameter with the record's type; to change a copy, make it first and pass that",
+        )
+    }
     let given = if given.is_empty() { "a wider record".to_string() } else { format!("a record with {given}") };
     crate::fault::runtime_fault(&format!(
         "Runtime error: this record is a copy holding only {kept}, made because {given} was passed through a function \
@@ -1279,6 +1286,26 @@ pub(crate) unsafe fn fault_read_only_record_at(record: *const u8) -> ! {
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_fault_read_only_record(record: *const u8) {
     fault_read_only_record_at(record)
+}
+
+/// Mark the sum node `copy`, converted from `source` to call a function value, if it is a copy.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_mark_call_copy(copy: *mut u8, source: *const u8) {
+    if copy.is_null() || copy as *const u8 == source {
+        return;
+    }
+    make_node_read_only(copy);
+    CALL_COPIES.lock().unwrap().insert(copy as usize, Default::default());
+    *((copy as *mut u32).add(1)) |= crate::sealed::CALL_COPY_BIT;
+}
+
+/// [`lin_sumnode_mark_call_copy`] for a node converted out of the boxed argument `source`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_mark_boxed_call_copy(copy: *mut u8, source: *const u8) {
+    let source = source as *const crate::tagged::TaggedVal;
+    if !source.is_null() && (*source).tag != crate::tagged::TAG_NULL {
+        lin_sumnode_mark_call_copy(copy, (*source).payload as *const u8);
+    }
 }
 
 /// Mark `copy`, made from the record `source` to call a function value, if it is a copy at all.

@@ -9074,8 +9074,9 @@ print("${length(d["m"]["z"])}")
 
 #[test]
 fn inline_param_forms_that_copy_stay_memory_safe() {
+    let lambda = "((a: { \"v\": Int32 | String }): Null =>\n  a[\"v\"] = 42\n  return null)(s)";
+    assert_rejected(&format!("{STRICT}\n{lambda}\n"), &["would not reach", "a[\"v\"]"]);
     for call in [
-        "((a: { \"v\": Int32 | String }): Null =>\n  a[\"v\"] = 42\n  return null)(s)",
         "val box = { \"fn\": f }\nbox[\"fn\"](s)",
         "val arr = [f]\narr[0](s)",
         "val mkf = () => f\nmkf()(s)",
