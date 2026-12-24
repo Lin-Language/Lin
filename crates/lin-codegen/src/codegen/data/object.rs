@@ -2340,6 +2340,12 @@ impl<'ctx> Codegen<'ctx> {
         // so the fresh struct must RETAIN each heap field (`already_owned = false`).
         if let Some(src_fields) = Self::sealed_scalar_fields(src_ty) {
             let src_fields = src_fields.clone();
+            // A record that can reach itself is copied by the walk that knows the records it has
+            // made, the first one included, so the copy keeps the source's shape.
+            if self.record_reproject_recurses(&src_fields, target_fields) {
+                let f = self.nullable_record_reproject_fn(&src_fields, target_fields);
+                return self.builder.call(f, &[src.into()], "nr_rp_root").try_as_basic_value().unwrap_basic();
+            }
             return self.project_fields(&FieldSource::Offsets { obj: src, src_fields: &src_fields }, target_fields);
         }
         // Source is a boxed object / AnyVal.

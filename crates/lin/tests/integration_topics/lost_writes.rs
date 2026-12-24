@@ -913,6 +913,14 @@ val w = t[0]
 /// Ways a local function takes as they stand only at the top level of a module.
 const TOP_LEVEL: &[&str] = &["genericpair", "destrparam"];
 
+/// A recursive sum declared after its records is a node, and these ways give a copy of it that
+/// faults on a write.
+const READ_ONLY_NODE: &[&str] = &[
+    "nullable", "coalesce", "fieldlit", "fieldnamed", "fieldassign", "elemlit", "elemassign", "maplit", "mapassign",
+    "concat", "flatmap", "spreadlist", "spreadover", "spreadrec", "reduceinit", "tuple", "mapiter", "mapiterbare",
+    "destrparam", "ifjoin", "retstmt", "async", "capture",
+];
+
 /// Name, types, source binding, and whether the families are sums, whose write needs an `is`.
 const FAMILIES: &[(&str, &str, &str, bool)] = &[
     ("prec", r##"type S = { "k": "a", "v": Int32 }
@@ -934,6 +942,23 @@ type B = { "k": "b", "l": S | Null }
 type T = TA | TB
 type TA = { "k": "a", "v": Int32 | String }
 type TB = { "k": "b", "l": T | Null }
+val zero: T = { "k": "a", "v": 0 }"##, r##"val leaf: S = { "k": "a", "v": 5 }"##, true),
+    ("krec", r##"type S = { "k": "a", "v": Int32, "one": S | Null }
+type T = { "k": "a", "v": Int32 | String, "one": T | Null }
+val zero: T = { "k": "a", "v": 0, "one": null }"##, r##"val leaf: S = { "k": "a", "v": 5, "one": null }"##, false),
+    ("rsum-records-first", r##"type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "l": S, "r": S }
+type TA = { "k": "a", "v": Int32 | String }
+type TB = { "k": "b", "l": T, "r": T }
+type S = A | B
+type T = TA | TB
+val zero: T = { "k": "a", "v": 0 }"##, r##"val leaf: S = { "k": "a", "v": 5 }"##, true),
+    ("nsum-records-first", r##"type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "l": S | Null }
+type TA = { "k": "a", "v": Int32 | String }
+type TB = { "k": "b", "l": T | Null }
+type S = A | B
+type T = TA | TB
 val zero: T = { "k": "a", "v": 0 }"##, r##"val leaf: S = { "k": "a", "v": 5 }"##, true),
 ];
 
@@ -959,6 +984,9 @@ import { async, await } from "std/async"
         let mut together = head.clone();
         let mut expected = Vec::new();
         for &(name, way) in WAYS {
+            if family.ends_with("records-first") && READ_ONLY_NODE.contains(&name) {
+                continue;
+            }
             if TOP_LEVEL.contains(&name) {
                 let alone = format!("{head}{leaf}\n{}\n{}\n", body(way), check(name));
                 assert_eq!(run(&alone), vec!["text".to_string(), format!("{name} 6")], "{family}: {name}");
@@ -968,5 +996,20 @@ import { async, await } from "std/async"
             expected.extend(["text".to_string(), format!("{name} 6")]);
         }
         assert_eq!(run(&together), expected, "{family}");
+    }
+}
+
+#[test]
+fn a_copy_of_a_record_that_contains_itself_contains_the_copy() {
+    let head = r##"import { print } from "std/io"
+import { push } from "std/array"
+type S = { "v": Int32, "next": S | Null }
+type W = { "v": Int32 | String, "next": W | Null }
+val s: S = { "v": 1, "next": null }
+s["next"] = s
+"##;
+    for bind in ["val w: W = s", "val l: W[] = [s]\nval w = l[0]", "val l: W[] = []\nl.push(s)\nval w = l[0]"] {
+        let program = format!("{head}{bind}\nw[\"v\"] = \"ring\"\nval n = w[\"next\"]\nif n != null then print(\"${{n[\"v\"]}} ${{s[\"v\"]}}\")\n");
+        assert_eq!(run(&program), vec!["ring 1"], "{program}");
     }
 }

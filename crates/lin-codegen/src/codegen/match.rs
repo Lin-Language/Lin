@@ -733,6 +733,11 @@ impl<'ctx> Codegen<'ctx> {
         Some(self.builder.call(f, &[val.into()], "nr_rp").try_as_basic_value().unwrap_basic())
     }
 
+    pub(crate) fn record_reproject_recurses(&self, from: &indexmap::IndexMap<String, Type>, to: &indexmap::IndexMap<String, Type>) -> bool {
+        (Self::fields_mention_named(from) || Self::fields_mention_named(to))
+            && to.iter().any(|(k, tf)| from.get(k).is_some_and(|sf| self.nullable_record_layouts_differ(sf, tf)))
+    }
+
     /// The helper `ptr(ptr)` that re-projects one raw nullable record of layout `from` into a fresh
     /// struct of layout `to` (null -> null), emitted once per layout pair. It is DEEP (#501): a
     /// nested nullable-record field whose layouts differ too (the `next` of a reordered recursive
@@ -744,7 +749,7 @@ impl<'ctx> Codegen<'ctx> {
     /// does a recursive one none of whose own record fields needs re-projecting. Otherwise (a field
     /// type mentions a `Named` record and some nested nullable-record field's layout differs) it goes
     /// through `nrrp_worker_fn`, which is cycle-safe and drains an explicit worklist rather than recursing.
-    fn nullable_record_reproject_fn(&mut self, from: &indexmap::IndexMap<String, Type>, to: &indexmap::IndexMap<String, Type>) -> inkwell::values::FunctionValue<'ctx> {
+    pub(crate) fn nullable_record_reproject_fn(&mut self, from: &indexmap::IndexMap<String, Type>, to: &indexmap::IndexMap<String, Type>) -> inkwell::values::FunctionValue<'ctx> {
         let fname = format!("__lin_nrrp_{}", Self::nrrp_key(from, to));
         if let Some(f) = self.module.get_function(&fname) {
             return f;
@@ -753,8 +758,7 @@ impl<'ctx> Codegen<'ctx> {
         let i64_ty = self.context.i64_type();
         // Only a record with a nested nullable-record field that itself needs re-projecting can be
         // walked (or be cyclic through the walk); any other pair copies one level directly.
-        let recursive = (Self::fields_mention_named(from) || Self::fields_mention_named(to))
-            && to.iter().any(|(k, tf)| from.get(k).is_some_and(|sf| self.nullable_record_layouts_differ(sf, tf)));
+        let recursive = self.record_reproject_recurses(from, to);
         // Declared before the body is emitted so a nested field of the same pair can call it.
         let f = self.module.add_function(&fname, ptr_ty.fn_type(&[ptr_ty.into()], false), None);
         let worker = if recursive { Some(self.nrrp_worker_fn(from, to)) } else { None };
