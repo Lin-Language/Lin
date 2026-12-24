@@ -1255,7 +1255,7 @@ impl Type {
             Type::Union(vs) => vs,
             _ => return None,
         };
-        if variants.len() < 2 {
+        if variants.len() < 2 || Type::is_withheld(ty) {
             return None;
         }
         let self_name = Type::sum_recursive_self_name(ty);
@@ -1629,6 +1629,27 @@ impl Type {
             return false;
         }
         true
+    }
+
+    /// Keeps the union `ty`, or the union of records within a nullable one, from being a packed sum.
+    /// Returns true when it is newly kept.
+    pub fn withhold_sum(ty: &Type) -> bool {
+        let Type::Union(members) = ty else { return false };
+        let records: Vec<Type> = members.iter().filter(|m| !matches!(m, Type::Null)).cloned().collect();
+        if records.len() < 2 {
+            return false;
+        }
+        let union = Type::Union(records);
+        if Type::is_withheld(&union) {
+            return false;
+        }
+        WITHHELD_SUMS.with(|w| w.borrow_mut().push(union));
+        bump_alias_generation();
+        true
+    }
+
+    fn is_withheld(ty: &Type) -> bool {
+        WITHHELD_SUMS.with(|w| w.borrow().iter().any(|u| Type::same_sum_layout(u, ty)))
     }
 
     /// True when `ty` mentions `Named(name)` anywhere (the cycle-breaking reference the resolver
@@ -2015,6 +2036,11 @@ impl Type {
     /// Re-register sum aliases a module recorded (`TypedModule.sum_aliases`, a cached module load):
     /// exactly the aliases that module's own check registered.
     pub fn restore_sum_aliases(entries: &[(String, Type)]) {
+        for (n, ty) in entries {
+            if n.starts_with(WITHHELD_SUM_PREFIX) {
+                Type::withhold_sum(ty);
+            }
+        }
         // Records first: a sum's gate may depend on a record alias (PERFORMANCE.md § Nullable record fields in sums).
         for (n, _) in entries {
             if let Some(record) = n.strip_prefix(RECORD_NAME_PREFIX) {
@@ -2030,7 +2056,10 @@ impl Type {
             }
         }
         for (n, ty) in entries {
-            if n.starts_with(BOXED_RECORD_PREFIX) || n.starts_with(RECORD_NAME_PREFIX) {
+            if n.starts_with(BOXED_RECORD_PREFIX)
+                || n.starts_with(RECORD_NAME_PREFIX)
+                || n.starts_with(WITHHELD_SUM_PREFIX)
+            {
                 continue;
             }
             if let Some(alias) = n.strip_prefix(ALIAS_BODY_PREFIX) {
@@ -2206,6 +2235,14 @@ thread_local! {
     /// Names of record types that cannot be sealed (`Type::register_boxed_record`).
     static BOXED_RECORDS: RefCell<std::collections::HashSet<String>> =
         RefCell::new(std::collections::HashSet::new());
+}
+
+/// Marks a `TypedModule.sum_aliases` entry that is a union kept boxed (`Type::withhold_sum`).
+pub(crate) const WITHHELD_SUM_PREFIX: &str = "boxed-sum:";
+
+thread_local! {
+    /// Unions that are not packed sums, however they are spelled.
+    static WITHHELD_SUMS: RefCell<Vec<Type>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Prefix marking a `TypedModule.sum_aliases` entry that records a union alias (no sum gate).
