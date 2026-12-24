@@ -2295,6 +2295,7 @@ mod tests {
             intrinsics: std::collections::HashMap::new(),
             default_descriptors: std::collections::HashMap::new(),
             heap_facts: None, immutable: None, imported: false, initialises: Default::default(),
+            reading_params: Default::default(),
         }
     }
 
@@ -3393,7 +3394,7 @@ mod tests {
         let kept = |reader: LinFunction, others: Vec<LinFunction>| {
             let mut functions = vec![reader];
             functions.extend(others);
-            let mut module = LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+            let mut module = LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
             elide_rc(&mut module, &HashMap::new());
             count_clonebox(&module.functions[0], Temp(1))
         };
@@ -3431,7 +3432,7 @@ mod tests {
             maker.temp_types.insert(Temp(7), Type::Null);
             functions.push(maker);
         }
-        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() }
+        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() }
     }
 
     fn clone_read(callee: CallTarget, via_alias: bool) -> Vec<Instruction> {
@@ -3497,7 +3498,7 @@ mod tests {
             let mut writer = make_clonebox_fn(FuncId(1), vec![Instruction::GlobalValSet { slot: 3, value: Temp(5), ty: Type::Str, immutable: false }]);
             writer.temp_types.insert(Temp(5), Type::Str);
             let neutral = make_clonebox_fn(FuncId(2), vec![]);
-            let mut m = LinModule { functions: vec![reader, writer, neutral], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+            let mut m = LinModule { functions: vec![reader, writer, neutral], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
             elide_rc(&mut m, &HashMap::new());
             let retains = m.functions[0].blocks[0].instructions.iter().filter(|i| matches!(i, Instruction::Retain { .. })).count();
             assert_eq!(retains, kept, "callee {callee:?}");

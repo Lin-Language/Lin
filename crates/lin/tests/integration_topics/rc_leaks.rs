@@ -12538,6 +12538,37 @@ fn test_converting_a_record_that_holds_a_list_does_not_leak() {
     }
 }
 
+// #1333: a record narrowed out of a union element and passed as its record type is copied, list field
+// included, and the copy of the list was retained once more than it was released.
+#[test]
+fn test_passing_a_copy_of_a_narrowed_recursive_record_does_not_leak() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+type Leaf = {{ "type": "leaf", "n": Int32 }}
+type Node = {{ "type": "node", "f0": Tree[], "u": 1 | 2, "n": Int32 }}
+type Tree = Leaf | Node
+type Other = {{ "o": Int32 }}
+val set = (x: Node): Null =>
+  x["u"] = 1
+val f = (i: Int32): Null =>
+  val v1: Node = {{ "type": "node", "f0": [{{ "type": "leaf", "n": i }}], "u": 1, "n": 1 }}
+  val mk = (): [Tree | Other | Null, Int32] => [v1, 2]
+  val g = mk()[0]
+  if g is Node then
+    set(g)
+    print("${{g["n"]}}")
+  return null
+range(0, {n}).for(f)
+"#
+            )
+        },
+        "copied_narrowed_recursive_record",
+    );
+}
+
 // A record holding a list passed where the list's elements are a union converts the list, which leaked.
 #[test]
 fn test_passing_a_record_with_a_list_at_a_wider_element_type_does_not_leak() {
