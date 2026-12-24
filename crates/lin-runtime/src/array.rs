@@ -418,8 +418,34 @@ fn from_end(idx: i64, len: i64) -> i64 {
 /// capacity is kept.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_list_remove_at(arr: *mut LinArray, idx: i64) {
+    if let Some(at) = removable(arr, idx) {
+        release_elements(arr, at, 1);
+        close_gap(arr, at);
+    }
+}
+
+/// `at(arr, idx)` then [`lin_list_remove_at`]. A tagged slot's reference moves to the returned box.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_list_take(arr: *mut LinArray, idx: i64) -> *mut u8 {
+    if !arr.is_null() && (*arr).elem_tag == 0xFF {
+        let Some(at) = removable(arr, idx) else {
+            return crate::tagged::alloc_tagged(crate::tagged::TAG_NULL, 0);
+        };
+        let slot = &*((*arr).data.add(at) as *const crate::tagged::TaggedVal);
+        let item = crate::tagged::alloc_tagged(slot.tag, slot.payload);
+        close_gap(arr, at);
+        return item;
+    }
+    let item = crate::elem_read::lin_array_at(arr, idx);
+    lin_list_remove_at(arr, idx);
+    item
+}
+
+/// The position `idx` removes from `arr`, or `None` outside the list; faults on a list that cannot
+/// be shortened.
+unsafe fn removable(arr: *mut LinArray, idx: i64) -> Option<usize> {
     if arr.is_null() {
-        return;
+        return None;
     }
     if (*arr)._pad3[2] == FIXED_LENGTH {
         crate::fault::runtime_fault("Runtime error: cannot shorten a tuple: its length is fixed. Store it under a list type (`val list: T[] = t`) to get a list of its own")
@@ -429,11 +455,12 @@ pub unsafe extern "C-unwind" fn lin_list_remove_at(arr: *mut LinArray, idx: i64)
     }
     let len = (*arr).len as i64;
     let at = from_end(idx, len);
-    if at < 0 || at >= len {
-        return;
-    }
-    let (at, rest) = (at as usize, (len - 1) as usize);
-    release_elements(arr, at, 1);
+    (at >= 0 && at < len).then_some(at as usize)
+}
+
+/// Close the slot at `at`, whose element the caller has dealt with.
+unsafe fn close_gap(arr: *mut LinArray, at: usize) {
+    let rest = (*arr).len as usize - 1;
     (*arr).len = rest as u64;
     if at == rest {
         return;

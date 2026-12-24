@@ -408,6 +408,8 @@ dominate the function's exits (a loop or branch body) is never freed by its crea
 | **Leaf release fast paths** for arrays and maps, with the drop out of line; split fast paths for tagged release and clone | runtime | #362, #421 | |
 | **Two runtime flavours.** In a program that spawns threads, each top-level value's graph is promoted once to *shared* (an atomic count word) and `lin-runtime-shared` is linked; every other program links the plain archive, which has no shared paths | `lin-runtime` feature `shared-rc` | #673 | about 4% on RC-heavy single-threaded code |
 | **Dead boxed-union results.** A statement-position `match`/`if` no longer boxes arm values nobody reads | `lin-ir/src/dead_union_result.rs` | `10307620` | |
+| **Unread results are not built.** A call whose result nothing reads calls a copy of the function without the reads (`lin_array_at`) and boxing that only fed the returned value. Only instructions that cannot fault and change nothing are dropped, and only a copy that saves an allocation is made | `lin-ir/src/unused_result.rs` | | a discarded `pop` of a `String[]`: 52.8M instructions to 26.0M over a bracket-matching loop (the `slice` idiom takes 31.4M) |
+| **Read and remove moves the element.** `lin_array_at` followed by the removal of the same position is one `lin_list_take`: the list's reference moves to the result, with no retain and release | `lin-ir/src/list_take.rs` | | a used `pop`, same loop: 53.7M to 41.5M (`at` with `slice`: 48.0M) |
 
 ### 2.3 Allocation and memory layout
 
