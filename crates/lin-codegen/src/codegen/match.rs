@@ -879,7 +879,8 @@ impl<'ctx> Codegen<'ctx> {
     fn nrrp_key(from: &indexmap::IndexMap<String, Type>, to: &indexmap::IndexMap<String, Type>) -> String {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?}->{:?}", from, to).hash(&mut h);
+        let spelled = |fields: &indexmap::IndexMap<String, Type>| fields.iter().map(|(k, t)| (k.clone(), t.by_name())).collect::<Vec<_>>();
+        format!("{:?}->{:?}", spelled(from), spelled(to)).hash(&mut h);
         format!("{:x}", h.finish())
     }
 

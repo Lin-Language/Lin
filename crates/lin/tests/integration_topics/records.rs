@@ -15235,7 +15235,7 @@ fn test_no_memory_for_another_stack_is_a_fault() {
     assert!(out.status.code() == Some(1) && stderr.contains("out of memory for the stack"), "{:?} {stderr}", out.status);
 }
 
-/// A recursive record with a field no sealed record holds (`D[] | Null`) is a map, so a
+/// A recursive record with a field no sealed record holds (`D[] | D`) is a map, so a
 /// `D | Null` field elsewhere is not a record pointer, however the two are declared (#1308).
 #[test]
 fn test_reference_to_a_boxed_recursive_record_in_either_declaration_order() {
@@ -15250,7 +15250,7 @@ fn test_reference_to_a_boxed_recursive_record_in_either_declaration_order() {
             "B" => r#"{ "back": null }"#,
             _ => r#"[{ "back": null }, 0]"#,
         };
-        for kids in ["D[] | Null", "D[] | String"] {
+        for kids in ["D[] | D | Null", "D[] | Null"] {
             let none = if kids.ends_with("Null") { "null" } else { r#""none""# };
             let b = r#"type B = { "back": D | Null }"#.to_string();
             let d = format!(r#"type D = {{ "n": Int32, "links": {holder}, "kids": {kids} }}"#);
@@ -15279,7 +15279,7 @@ fn test_three_mutually_recursive_records_with_a_boxed_one_in_every_order() {
     let decls = [
         r#"type A = { "b": B | Null, "n": Int32 }"#,
         r#"type B = { "c": C | Null, "n": Int32 }"#,
-        r#"type C = { "a": A | Null, "all": A[] | Null, "n": Int32 }"#,
+        r#"type C = { "a": A | Null, "all": A[] | A | Null, "n": Int32 }"#,
     ];
     for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
         let types = order.map(|i| decls[i]).join("\n");
@@ -15324,7 +15324,7 @@ fn test_reference_to_an_imported_boxed_recursive_record() {
     fs::write(
         dir.join("m.lin"),
         r#"export type B = { "back": D | Null }
-export type D = { "n": Int32, "links": B[], "kids": D[] | Null }
+export type D = { "n": Int32, "links": B[], "kids": D[] | D | Null }
 export val make = (): D =>
   val a: D = { "n": 5, "links": [], "kids": null }
   return { "n": 1, "links": [{ "back": a }], "kids": null }
@@ -15869,6 +15869,309 @@ print(f())
     );
 }
 
+/// #1266: `B` written by its name and `B` as `D`'s declaration unfolds it are one layout, so a record
+/// stored into a list of them is that record, whichever is declared first.
+#[test]
+fn test_a_record_spelled_two_ways_is_shared_in_either_declaration_order() {
+    let b = r#"type B = { "back": D | Null }"#;
+    let d = r#"type D = { "n": Int32, "links": B[], "kids": D[] }"#;
+    let writes = [
+        r#"val b: D = { "n": 1, "links": [{ "back": a }], "kids": [] }"#,
+        "val x: B = { \"back\": a }\nval b: D = { \"n\": 1, \"links\": [x], \"kids\": [] }",
+        "val l: B[] = [{ \"back\": a }]\nval b: D = { \"n\": 1, \"links\": l, \"kids\": [] }",
+    ];
+    for decls in [format!("{b}\n{d}"), format!("{d}\n{b}")] {
+        for write in writes {
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+{decls}
+val a: D = {{ "n": 5, "links": [], "kids": [] }}
+{write}
+val back = b["links"][0]["back"]
+if back != null then
+  back["n"] = 9
+  print("${{back["n"]}} ${{a["n"]}}")
+else print("lost")
+"#
+            );
+            assert_eq!(run(&src), ["9 9"], "{src}");
+        }
+    }
+}
+
+/// A list literal written into a record field is built under the field's declared element type, so
+/// a write through `AnyVal` is checked as it is for a list declared first.
+#[test]
+fn test_a_list_literal_in_a_record_field_keeps_its_declared_element_type() {
+    for decls in [
+        "type T = { \"v\": Int32, \"l\": T | Null }\ntype H = { \"xs\": T[] }",
+        "type H = { \"xs\": T[] }\ntype T = { \"v\": Int32, \"l\": T | Null }",
+    ] {
+        for holder in ["val x: H = { \"xs\": [t] }", "val xs: T[] = [t]\nval x: H = { \"xs\": xs }"] {
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+{decls}
+val any = (v: AnyVal): AnyVal => v
+val t: T = {{ "v": 1, "l": null }}
+{holder}
+push(any(x)["xs"], "x")
+print(x)
+"#
+            );
+            let fault = run_expecting_fault(&src);
+            assert!(fault.contains("cannot push a non-record value"), "{src}\n{fault}");
+        }
+    }
+}
+
+/// #1319: a list or map field that may be absent does not make a recursive record a map, and the
+/// container in the field stays the one that was stored.
+#[test]
+fn test_optional_lists_in_a_recursive_record_share_their_container() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { push, length } from "std/array"
+
+type D = { "v": Int32, "kids": D[] | Null, "by": { String: D } | Null, "alt": D[] | String }
+
+val leaf: D = { "v": 1, "kids": null, "by": null, "alt": "none" }
+val list: D[] = [leaf]
+val m: { String: D } = { "a": leaf }
+val t: D = { "v": 2, "kids": list, "by": m, "alt": list }
+list.push({ "v": 3, "kids": null, "by": null, "alt": "x" })
+val k = t["kids"]
+if k != null then
+  print(k.length())
+  k.push(leaf)
+  k[0]["v"] = 7
+print("${list.length()} ${leaf["v"]}")
+m["b"] = leaf
+val by = t["by"]
+if by != null then
+  by["c"] = leaf
+  print(by["b"])
+print(m["c"])
+t["kids"] = null
+print(t["kids"])
+val any: AnyVal = leaf
+if any is D then print("is D")
+print({ "v": 1, "kids": [1], "by": null, "alt": "" } is D)
+val back = D.fromJson(leaf)
+if back is Error then print(back) else print(back)
+"#,
+    );
+    let seven = r#"{"v": 7, "kids": null, "by": null, "alt": "none"}"#;
+    assert_eq!(out, ["2", "3 7", seven, seven, "null", "is D", "false", seven]);
+}
+
+#[test]
+fn test_an_untyped_write_into_an_optional_list_field_is_checked() {
+    for (write, field) in [(r#"any["kids"] = "text""#, "kids"), (r#"any["kids"][0]["v"] = "text""#, "v")] {
+        let err = run_expecting_fault(&format!(
+            r#"import {{ print }} from "std/io"
+type D = {{ "v": Int32, "kids": D[] | Null }}
+val d: D = {{ "v": 1, "kids": [{{ "v": 2, "kids": null }}] }}
+val any: AnyVal = d
+{write}
+print(d)
+"#
+        ));
+        assert!(err.contains(&format!("record field `{field}` is not of the field's type")), "{err}");
+    }
+}
+
+#[test]
+fn test_a_long_chain_through_an_optional_list_field_is_released() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+
+type D = { "v": Int32, "next": D[] | Null }
+
+var head: D = { "v": 0, "next": null }
+range(1, 200000).for(i => head = { "v": i, "next": [head] })
+print(head["v"])
+"#,
+    );
+    assert_eq!(out, ["199999"]);
+}
+
+/// Every order of `decls` that `keep` allows gives the same output (#1319).
+fn assert_every_declaration_order(decls: &[&str], keep: fn(&[&str]) -> bool, body: &str, expected: &[&str]) {
+    fn orders<'a>(rest: &[&'a str]) -> Vec<Vec<&'a str>> {
+        if rest.is_empty() {
+            return vec![Vec::new()];
+        }
+        let mut all = Vec::new();
+        for (i, first) in rest.iter().enumerate() {
+            let others: Vec<&str> = rest.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, d)| *d).collect();
+            for mut tail in orders(&others) {
+                tail.insert(0, first);
+                all.push(tail);
+            }
+        }
+        all
+    }
+    for order in orders(decls).into_iter().filter(|o| keep(o)) {
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ push, length }} from \"std/array\"\nimport {{ for, range }} from \"std/iter\"\n{}\n{body}",
+            order.join("\n")
+        );
+        assert_eq!(run(&src), expected, "{src}");
+    }
+}
+
+#[test]
+fn test_every_declaration_order_of_an_optional_list_of_a_union_that_recurses_by_its_name() {
+    assert_every_declaration_order(
+        &[
+        r#"type L = { "t": "l", "n": Int32 }"#,
+        r#"type N = { "t": "n", "c": E[] }"#,
+        r#"type E = L | N"#,
+        r#"type D = { "v": Int32, "kids": E[] | Null, "next": D[] | Null }"#,
+        ],
+        |o| o.iter().position(|d| d.starts_with("type N ")) < o.iter().position(|d| d.starts_with("type E ")),
+        r#"val leaf: E = { "t": "l", "n": 1 }
+val xs: E[] = [leaf]
+val d: D = { "v": 1, "kids": xs, "next": null }
+xs.push({ "t": "n", "c": [leaf] })
+val k = d["kids"]
+if k != null then
+  print(k.length())
+  val h = k[0]
+  if h is L then h["n"] = 7
+  k.push(leaf)
+val a: AnyVal = d
+a["kids"][0]["n"] = 8
+print(leaf)
+print(d)
+"#,
+        &[
+            r#"2"#,
+            r#"{"t": "l", "n": 8}"#,
+            r#"{"v": 1, "kids": [{"t": "l", "n": 8}, {"t": "n", "c": [{"t": "l", "n": 8}]}, {"t": "l", "n": 8}], "next": null}"#,
+        ],
+    );
+}
+
+#[test]
+fn test_every_declaration_order_of_a_record_of_a_sum_with_a_list_of_it() {
+    assert_every_declaration_order(
+        &[
+        r#"type D = { "o": { "z": 1 | 2 }, "n": 1 | 2, "in": E[] | Int32 }"#,
+        r#"type One = { "t": "one", "d": D }"#,
+        r#"type Two = { "t": "two", "v": Int32 }"#,
+        r#"type E = One | Two"#,
+        ],
+        |_| true,
+        r#"val wd = (d: D): Null =>
+  d["o"]["z"] = 2
+  d["n"] = 2
+  d["in"] = 5
+  return null
+val write = (s: E): Null =>
+  val d = s["d"]
+  if d != null then wd(d)
+  return null
+val once = (i: Int32): Null =>
+  val a: E = { "t": "one", "d": { "o": { "z": 1 }, "n": 1, "in": 1 } }
+  write(a)
+  if i == 0 then print(a)
+  return null
+range(0, 3).for(once)
+"#,
+        &[
+            r#"{"t": "one", "d": {"o": {"z": 2}, "n": 2, "in": 5}}"#,
+        ],
+    );
+}
+
+#[test]
+fn test_every_declaration_order_of_a_sum_variant_with_an_optional_list() {
+    assert_every_declaration_order(
+        &[
+        r#"type Num = { "t": "num", "v": Int32 }"#,
+        r#"type All = { "t": "all", "v": Int32, "c": E[] | Null, "d": E[][], "m": { String: E[] } }"#,
+        r#"type E = Num | All"#,
+        ],
+        |_| true,
+        r#"val n = (v: Int32): E => { "t": "num", "v": v }
+val f = (s: E): Null =>
+  if s is All then
+    val c = s["c"]
+    if c != null then
+      c[0] = n(50)
+      c.push(n(51))
+    s["d"][0][0] = n(60)
+    s["m"]["x"] = [n(70)]
+  print(s)
+  return null
+f({ "t": "all", "v": 1, "c": [n(1)], "d": [[n(2)]], "m": {} })
+"#,
+        &[
+            r#"{"t": "all", "v": 1, "c": [{"t": "num", "v": 50}, {"t": "num", "v": 51}], "d": [[{"t": "num", "v": 60}]], "m": {"x": [{"t": "num", "v": 70}]}}"#,
+        ],
+    );
+}
+
+/// Mutually recursive record types have one layout in the module that declares them and in one that
+/// imports them, from a fresh check and from the module cache: a record put into another is shared.
+#[test]
+fn test_imported_mutually_recursive_records_are_shared() {
+    let types = [
+        r#"export type A = { "n": Int32, "b": B | Null }"#,
+        r#"export type B = { "s": Int32, "a": A | Null }"#,
+    ];
+    for (i, decls) in [format!("{}\n{}\n", types[0], types[1]), format!("{}\n{}\n", types[1], types[0])]
+        .iter()
+        .enumerate()
+    {
+        let dir = std::env::temp_dir().join(format!("lin_mutrec_import_{}_{i}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("lib.lin"), decls).unwrap();
+        let main = format!(
+            r#"import {{ print }} from "std/io"
+import {{ A, B }} from "{}/lib"
+val v: B = {{ "s": 30, "a": null }}
+val h: A = {{ "n": 1, "b": v }}
+val c = h["b"]
+if c != null then c["s"] = 444
+print(v["s"])
+print(h["b"]["s"])
+"#,
+            dir.to_str().unwrap()
+        );
+        let fresh = run(&main);
+        let cached = run(&main);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(fresh, ["444", "444"], "{decls}");
+        assert_eq!(cached, ["444", "444"], "{decls}");
+    }
+}
+
+/// #1351: a field read through a chain uses the layout the list was built with, however many names
+/// lie between the record and the list, and the list stays the one the name holds.
+#[test]
+fn test_a_chain_read_of_a_recursive_record_list_two_names_down() {
+    let src = r#"import { print } from "std/io"
+import { push, length } from "std/array"
+type A = { "n": Int32, "s": String, "a": A | Null }
+type I = { "l": A[] }
+type H = I[]
+type J = { "i": I }
+val leaf: A = { "n": 1, "s": "leaf", "a": null }
+val l: A[] = [{ "n": 7, "s": "x", "a": leaf }]
+val h: H = [{ "l": l }]
+val j: J = { "i": { "l": l } }
+print("${h[0]["l"][0]["s"]} ${j["i"]["l"][0]["n"]}")
+h[0]["l"].push({ "n": 8, "s": "y", "a": null })
+print("${l.length()} ${j["i"]["l"][1]["s"]}")
+"#;
+    assert_eq!(run(src), vec!["x 7", "2 y"]);
+    run_asan_case(src, true, true);
+}
+
 /// #1322: the records of a union a literal could be decide its field types between them, so a value
 /// any of them allows is written later.
 #[test]
@@ -16214,6 +16517,72 @@ fn test_a_literal_only_one_record_can_be_is_shared_wherever_it_is_held() {
             ));
             assert_eq!(out, vec!["7", "7"], "{decl} {order}");
         }
+    }
+}
+
+/// Records that differ only in literal types are one record: a write to a value typed as their union
+/// lands, narrowed or not, wherever the value is held.
+#[test]
+fn test_a_write_to_a_union_of_records_that_differ_only_in_literal_types_lands() {
+    for (literal, wide, first, next) in [("1 | 2", "Int32", "1", "7"), (r#""a" | "b""#, "String", r#""a""#, r#""z""#)] {
+        for union in ["A | B", "B | A"] {
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+type A = {{ "n": {literal}, "k": Int32 }}
+type B = {{ "n": {wide}, "k": Int32 }}
+type U = {union}
+val set = (x: U): Null =>
+  if x is B then x["n"] = {next}
+val u: U = {{ "n": {first}, "k": 5 }}
+u["k"] = 9
+if u is B then u["n"] = {next}
+val p: U = {{ "n": {first}, "k": 1 }}
+set(p)
+val h: {{ "r": U }} = {{ "r": {{ "n": {first}, "k": 2 }} }}
+val f = h["r"]
+if f is B then f["n"] = {next}
+val l: U[] = [{{ "n": {first}, "k": 3 }}]
+val e = l[0]
+if e is B then e["n"] = {next}
+val m: {{ String: U }} = {{ "x": {{ "n": {first}, "k": 4 }} }}
+val v = m["x"]
+if v != null then
+  if v is B then v["n"] = {next}
+print("${{u["n"]}} ${{u["k"]}} ${{p["n"]}} ${{h["r"]["n"]}} ${{l[0]["n"]}} ${{m["x"]}}")
+"#
+            );
+            let n = next.trim_matches('"');
+            let want = format!(r#"{n} 9 {n} {n} {n} {{"n": {next}, "k": 4}}"#);
+            assert_eq!(run(&src), [want], "{src}");
+            run_asan_case(&src, true, true);
+        }
+    }
+}
+
+#[test]
+fn test_a_list_bound_to_a_name_holds_what_is_pushed_through_the_record_field_it_is_put_in() {
+    let a = r#"type A = { "n": Int32, "b": B | Null, "bs": B[] }"#;
+    let b = r#"type B = { "a": A | Null, "as": A[] }"#;
+    for decls in [format!("{a}\n{b}"), format!("{b}\n{a}")] {
+        let src = format!(
+            r#"import {{ length, push }} from "std/array"
+import {{ print }} from "std/io"
+{decls}
+val v: A = {{ "n": 7, "b": null, "bs": [] }}
+val l: A[] = []
+val h: B = {{ "a": null, "as": l }}
+h["as"].push(v)
+print(l)
+val first = l[0]
+print(first["n"])
+v["b"] = h
+val any: AnyVal = v
+match any
+  is A => print("is A")
+  else => print("not A")
+"#
+        );
+        assert_eq!(run(&src), [r#"[{"n": 7, "b": null, "bs": []}]"#, "7", "is A"], "{src}");
     }
 }
 
@@ -16582,3 +16951,55 @@ if first != null then
     assert_eq!(run(&named), vec!["4", r#"[null, {"kids": [null, {"kids": [], "a": 4}], "a": 8}]"#]);
 }
 
+#[test]
+fn test_a_record_of_a_recursive_type_stored_in_a_map_through_a_record_field_is_shared() {
+    let source = r##"import { print } from "std/io"
+
+type Node = { "children": { String: Node }, "end": Boolean }
+
+type Index = { "journeys": { String: { String: Node } } }
+
+val newNode = (): Node => { "children": {}, "end": false }
+
+val store = (index: Index, from: String, to: String): Node =>
+  val node = newNode()
+  index["journeys"][from] = { "${to}": node }
+  return node
+
+val index: Index = { "journeys": {} }
+val node = store(index, "a", "b")
+node["end"] = true
+
+print(node["end"])
+print(index["journeys"]["a"]["b"]["end"])
+"##;
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(source, asan, false) {
+            assert_eq!(out, ["true", "true"], "asan {asan}");
+        }
+    }
+}
+
+#[test]
+fn test_a_list_of_items_holding_a_recursive_union_is_shared_by_the_record_put_in_another() {
+    let source = r##"import { print } from "std/io"
+import { length, push } from "std/array"
+type S = { "kind": "s", "n": Int32 }
+type L = { "kind": "l", "from": C, "to": C }
+type C = S | L
+type Item = { "id": String, "service": C }
+type Box = { "items": Item[] }
+type Outer = { "box": Box, "found": Int32 }
+val fb: Box = { "items": [] }
+val item: Item = { "id": "a", "service": { "kind": "s", "n": 1 } }
+val o: Outer = { "box": fb, "found": 0 }
+val b = o["box"]
+b["items"].push(item)
+print("fb ${length(fb["items"])} b ${length(b["items"])}")
+"##;
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(source, asan, false) {
+            assert_eq!(out, ["fb 1 b 1"], "asan {asan}");
+        }
+    }
+}

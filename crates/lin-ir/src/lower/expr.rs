@@ -3556,6 +3556,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             } else {
                 obj_temp
             };
+            // A write made as to an `AnyVal` needs the object boxed, and a value typed by its alias
+            // may be held as the record itself.
+            let obj_temp = match builder.temp_types.get(&obj_temp) {
+                Some(held) if obj_ty.is_any_val() && (is_sealed_scalar_repr(held) || is_nullable_sealed_record(held)) => {
+                    let held = held.clone();
+                    coerce_to_slot_type(obj_temp, &held, &obj_ty, builder)
+                }
+                _ => obj_temp,
+            };
             builder.emit(Instruction::IndexSet {
                 object: obj_temp,
                 key: key_temp,

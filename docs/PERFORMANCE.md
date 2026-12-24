@@ -263,8 +263,10 @@ pointer (a recursive traversal is O(n)), and equality against `null` is a pointe
 *untagged* raw pointer that escaped to dynamic consumers was unsound; the rule that made it sound is
 that every crossing to a `TaggedVal*` converts, keyed on the proven representation.
 
-A recursive record with a field no packed record can hold (`D[] | Null`) is a map, and so is every record
-with a `D | Null` field. The checker finds them all before it registers any record layout
+A list or map field that may be absent (`D[] | Null`, `{ String: D } | Null`) is a tagged slot, recursive
+or not: the container is one object whatever it holds. The exception is a list or map that holds anything but
+records by name, such as a recursive union (`E[] | Null`), whose record stays a map, as do records in a sum type with such a field. A recursive record
+with a field no packed record can hold (`D[] | D`) is a map, and so is every record with a `D | Null` field. The checker finds them all before it registers any record layout
 (`register_boxed_records`), so it does not matter which type is declared first.
 
 #### Nullable sums
@@ -1010,6 +1012,9 @@ on the same machine with nothing else running (1-minute load 2 to 6). The table 
 
 Rust's time divided by Lin's, geometric mean: 1.11 over the 13 workloads the table below uses for its first mean, 1.11 with
 `lists`, 1.26 with `lists` and `dijkstra`. `pipeline` (42 against 3667) and `recursion` (68 against 1288) are left out for the reason given below.
+
+`records` read 1398 ms on `459ad6f0` (2026-12-23) and 1630 on `aa4154cd4`: not a change in the generated loop, which has
+the same 170 instructions per two iterations in both (callgrind totals within 1%); it moved from offset 32 to 16 mod 64.
 
 `revcomp` runs at one of two speeds: 517 or 668 ms on `459ad6f0` on 2026-12-23, and 666 on both `459ad6f0` and this
 master on 2026-12-24, so the difference from the table below is not a change in the compiler. The cause is not known.
