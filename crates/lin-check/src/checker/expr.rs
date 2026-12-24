@@ -5374,7 +5374,19 @@ impl Checker {
         };
         let expected_sealable = expected_fields.values().all(|t| t.is_sealed_field());
         let unsealable_named_child = !expected_sealable && obj_type.values().any(|t| named_child(t));
-        let ty = if all_fields_sealed && (sealed || has_sum_field) && !unsealable_named_child {
+        // A declared record with no packed form (a recursive field) is held as a boxed record. Its literal is
+        // typed as declared, never by its values: a packed layout of its own would be converted, so copied,
+        // at every read as the declared type.
+        let declared_is_boxed = sealed && !expected_sealable && !expected_fields.values().any(|t| self.mentions_shape_var(t));
+        let ty = if declared_is_boxed {
+            Type::sealed_object(expected_fields.iter()
+                .filter(|(k, _)| obj_type.contains_key(k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .chain(obj_type.iter()
+                    .filter(|(k, _)| !expected_fields.contains_key(k.as_str()))
+                    .map(|(k, v)| (k.clone(), v.clone())))
+                .collect())
+        } else if all_fields_sealed && (sealed || has_sum_field) && !unsealable_named_child {
             // Use the EXPECTED field order for the sealed struct descriptor, not the literal's
             // field order. The sealed struct's byte layout is determined by the type's field order,
             // and the consumer (field reads, function return coerces) uses the declared type's
