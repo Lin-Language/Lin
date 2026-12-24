@@ -2240,7 +2240,12 @@ impl<'ctx> Codegen<'ctx> {
                     let child = self.project_named_nullable_field(tagged, &rn, &rf);
                     return (child, fty.clone(), true);
                 }
-                let v = self.unbox_tagged_val_to_type(tagged, fty);
+                let v = if Self::is_sum_type(fty) {
+                    // The record built here is a copy of its own, so a node laid out differently is too.
+                    self.sumnode_from_boxed(tagged.into(), &Type::TypeVar(u32::MAX), fty, true)
+                } else {
+                    self.unbox_tagged_val_to_type(tagged, fty)
+                };
                 // A sum-typed field is read back via `sumnode_project_from_boxed`, which returns a FRESH
                 // +1 `*SumNode` the struct takes verbatim (retaining again leaked the subtree, #159); a
                 // nested packed record is likewise projected fresh.
@@ -3403,8 +3408,9 @@ impl<'ctx> Codegen<'ctx> {
                 "pfb_kp_samety",
             );
             // A node of another sum that holds sums may contain itself, which only the copier follows.
+            // The copier also makes a writable node, where the map a node is read as refuses writes.
             let canon = Type::sum_canon(sum_ty);
-            let other_bb = if self.sum_holds_sums(&canon) {
+            let other_bb = if own || self.sum_holds_sums(&canon) {
                 self.context.append_basic_block(llvm_fn, "pfb_kp_other")
             } else {
                 proj_bb

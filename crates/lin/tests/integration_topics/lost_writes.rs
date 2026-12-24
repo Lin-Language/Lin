@@ -882,6 +882,19 @@ val w = j["g"]
 val j: { "g": T } = { ...h, "g": leaf }
 val w = j["g"]
 {w}"##),
+    ("spreadmixed", r##"val xs: S[] = [leaf]
+val ws: T[] = [...xs, zero]
+val w = ws[0]
+{w}"##),
+    ("spreadfield", r##"val xs: S[] = [leaf]
+val h: { "l": T[] } = { "l": [...xs] }
+val ws = h["l"]
+val w = ws[0]
+{w}"##),
+    ("objspread", r##"val r: HS = { "g": leaf }
+val h: HT = { ...r }
+val w = h["g"]
+{w}"##),
     ("spreadlist", r##"val xs: S[] = [leaf]
 val ws: T[] = [...xs]
 val w = ws[0]
@@ -966,6 +979,13 @@ val zero: T = { "k": "a", "v": 0 }"##, r##"val leaf: S = { "k": "a", "v": 5 }"##
     ("krec", r##"type S = { "k": "a", "v": Int32, "one": S | Null }
 type T = { "k": "a", "v": Int32 | String, "one": T | Null }
 val zero: T = { "k": "a", "v": 0, "one": null }"##, r##"val leaf: S = { "k": "a", "v": 5, "one": null }"##, false),
+    ("fsum-records-first", r##"type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "n": Int32 }
+type TA = { "k": "a", "v": Int32 | String }
+type TB = { "k": "b", "n": Int32 | Null }
+type S = A | B
+type T = TA | TB
+val zero: T = { "k": "a", "v": 0 }"##, r##"val leaf: S = { "k": "a", "v": 5 }"##, true),
     ("rsum-records-first", r##"type A = { "k": "a", "v": Int32 }
 type B = { "k": "b", "l": S, "r": S }
 type TA = { "k": "a", "v": Int32 | String }
