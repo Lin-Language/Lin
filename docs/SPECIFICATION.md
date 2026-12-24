@@ -2506,10 +2506,10 @@ iterOf: <T>(T[]) => Iterator<T>
 
 ### 18.4 Range Iteration
 
-`range` is an ordinary library function in `std/iter`. It builds the half-open integer sequence as an `Int32[]` (empty when `start >= end`); a three-argument overload takes a step, counting down for a negative step.
+`range` is an ordinary library function in `std/iter`. It gives the half-open integer sequence as an `Iterator<Int32>` (empty when `start >= end`); a three-argument overload takes a step, counting down for a negative step, and returns an `Int32[]`.
 
 ```txt
-range: (Int64, Int64) => Int32[]
+range: (Int64, Int64) => Iterator<Int32>
 range: (Int64, Int64, Int64) => Int32[]     // start, end (exclusive), step
 ```
 
@@ -3919,6 +3919,8 @@ Each numeric family has a distinct runtime representation. There is no single ru
 ### 28.5 Objects
 
 JSON objects are stored as insertion-ordered key/value maps. Iteration order matches insertion order. Equality is order-independent (§9).
+
+Parsed JSON keeps the order of the text: a repeated key keeps its first position and takes its last value.
 
 Object spread in literals (§3.3) inserts each source entry in source-iteration order. If a key was already present, the value is replaced but its original position is preserved.
 

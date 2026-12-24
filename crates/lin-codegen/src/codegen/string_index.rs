@@ -88,13 +88,7 @@ impl<'ctx> Codegen<'ctx> {
 
         let len_p = unsafe { self.builder.gep(i8_ty, string, &[i64_ty.const_int(4, false)], "scc_len_p") };
         let len = self.builder.load(i32_ty, len_p, "scc_len").into_int_value();
-        let word_p = unsafe { self.builder.gep(i8_ty, string, &[i64_ty.const_int(8, false)], "scc_word_p") };
-        let word = self.builder.load(i64_ty, word_p, "scc_word").into_int_value();
-        let shift = i64_ty.const_int(lin_common::hash::ASCII_STATE_SHIFT as u64, false);
-        let shifted = self.builder.right_shift(word, shift, false, "scc_state_sh");
-        let state = self.builder.and(shifted, i64_ty.const_int(3, false), "scc_state");
-        let ascii = i64_ty.const_int(lin_common::hash::ASCII_STATE_ASCII, false);
-        let is_ascii = self.builder.int_compare(IntPredicate::EQ, state, ascii, "scc_ascii");
+        let is_ascii = self.string_is_ascii(string);
         let in_range = self.builder.int_compare(IntPredicate::ULT, index, len, "scc_inrange");
         let fast = self.builder.and(is_ascii, in_range, "scc_fast");
 
@@ -134,6 +128,20 @@ impl<'ctx> Codegen<'ctx> {
         let phi = self.builder.phi(ret_ty, "scc_phi");
         phi.add_incoming(&[(&fast_v, fast_b), (&slow_v, slow_exit)]);
         phi.as_basic_value()
+    }
+
+    /// Whether the hash word of the LinString `string` (at offset 8) says it is all ASCII. The state
+    /// is the low bits of one byte of the word (little-endian), so only that byte is loaded and the
+    /// test is on an 8-bit immediate, where the whole word needs two 64-bit constants.
+    pub(crate) fn string_is_ascii(&mut self, string: inkwell::values::PointerValue<'ctx>) -> IntValue<'ctx> {
+        const _: () = assert!(lin_common::hash::ASCII_STATE_SHIFT % 8 == 0);
+        let i8_ty = self.context.i8_type();
+        let at = self.context.i64_type().const_int(8 + u64::from(lin_common::hash::ASCII_STATE_SHIFT / 8), false);
+        let byte_p = unsafe { self.builder.gep(i8_ty, string, &[at], "str_state_p") };
+        let byte = self.builder.load(i8_ty, byte_p, "str_state_byte").into_int_value();
+        let state = self.builder.and(byte, i8_ty.const_int(3, false), "str_state");
+        let ascii = i8_ty.const_int(lin_common::hash::ASCII_STATE_ASCII, false);
+        self.builder.int_compare(IntPredicate::EQ, state, ascii, "str_ascii")
     }
 
     /// The 128 one-character ASCII strings, as immortal literals, indexed by byte.

@@ -1425,18 +1425,20 @@ pub(crate) fn lower_match_pattern(
             }
             // A raw `SumNode` scrutinee is not a `TaggedVal*`: `lower_match` materialised one boxed
             // copy for the whole match (`sum_scrut_box`), walked here.
+            let sum = builder.temp_types.get(&scrut).is_some_and(|t| crate::repr::sum_type_eligible(t) || is_nullable_sum(t));
             let val = builder.sum_scrut_box.get(&scrut).copied().unwrap_or(scrut);
-            let dst = builder.alloc_temp(Type::Bool);
-            let val = boxed_for_walk(val, builder);
-            builder.emit(Instruction::MatchesSchema {
-                dst,
-                val,
-                target: target.clone(),
-                named_defs: named_defs.clone(),
-                deferred: builder.compound_pattern > 0,
-            });
-            builder.deferred_narrowing |= builder.compound_pattern > 0;
-            PatternTest::Cond(dst)
+            let deferred = builder.compound_pattern > 0;
+            builder.deferred_narrowing |= deferred;
+            let walk = |builder: &mut FuncBuilder| {
+                let dst = builder.alloc_temp(Type::Bool);
+                let val = boxed_for_walk(val, builder);
+                builder.emit(Instruction::MatchesSchema { dst, val, target: target.clone(), named_defs: named_defs.clone(), deferred });
+                dst
+            };
+            PatternTest::Cond(match super::member_test::member_test(scrut_ty, target, named_defs).filter(|_| !sum) {
+                Some(test) => super::member_test::emit_member_test(&test, scrut, scrut_ty, builder, ctx, walk),
+                None => walk(builder),
+            })
         }
         TypedMatchPattern::Is(tp) => {
             let (check_ty, _) = pattern_type_check(tp);
@@ -1904,10 +1906,17 @@ fn object_pattern_parts(
     }
     let by_type = object_pattern_decided_by_type(static_ty, tp, &required_fields, &str_fields);
     let mut cond = builder.alloc_temp(Type::Bool);
+    let mut layouts = Vec::new();
+    if str_fields.is_empty() && !required_fields.is_empty() && !by_type {
+        let mut members = Vec::new();
+        if super::member_test::members(static_ty, &[], 0, &mut members) && (2..=8).contains(&members.len()) {
+            layouts = members.into_iter().filter(|m| matches!(m, Type::Object { .. })).collect();
+        }
+    }
     builder.emit(Instruction::HasPattern {
         dst: cond,
         val: actual_scrut,
-        pattern: HasDesc { required_fields, require_object: matches!(tp, TypedPattern::Object { .. }), str_fields: str_fields.clone(), by_type },
+        pattern: HasDesc { required_fields, require_object: matches!(tp, TypedPattern::Object { .. }), str_fields: str_fields.clone(), by_type, layouts },
     });
     // For object fields with a value constraint (e.g. `{ "type": "success" }`), also require
     // scrut[key] == literal, AND-ed into the condition. The transient comparison temps (boxed

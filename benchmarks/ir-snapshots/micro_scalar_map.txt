@@ -1,2 +1,2 @@
-main: lin_args_init=1 lin_box_str=3 lin_closure_release=1 lin_string_build_parts=3 lin_string_release=3 lin_tagged_free_box=3
+main: lin_args_init=1 lin_box_str=3 lin_closure_release=1 lin_int_format=3 lin_string_release=3 lin_tagged_free_box=3
 run: lin_array_borrow_value=1 lin_array_release=3 lin_flat_array_alloc_i32=4 lin_flat_array_oob_at=3 lin_panic=1 lin_tagged_drop_value=1 lin_unbox_int32=1

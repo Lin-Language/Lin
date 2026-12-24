@@ -5211,7 +5211,7 @@ fn assert_advice_compiles(stderr: &str, decls: &str) {
 
 #[test]
 fn test_an_anyval_taken_as_a_literal_type_must_equal_a_literal() {
-    let program = |ty: &str, body: &str, value: &str| {
+    let header = |ty: &str, value: &str| {
         format!(
             r#"
 import {{ print }} from "std/io"
@@ -5219,12 +5219,11 @@ import {{ push }} from "std/array"
 type R = {{ "a": {ty} }}
 val give = (v: {ty}): {ty} => v
 val back = (raw: AnyVal): {ty} => raw
-val run = (raw: AnyVal, s: {ty}): Null =>
-  {body}
 val start: {ty} = {value}
 "#
         )
     };
+    let function = |name: &str, ty: &str, body: &str| format!("val {name} = (raw: AnyVal, s: {ty}): Null =>\n  {body}\n");
     let bodies = [
         "val n: TY = raw\n  print(n)",
         "var n = s\n  n = raw\n  print(n)",
@@ -5248,16 +5247,21 @@ val start: {ty} = {value}
         (r#""on" | Null"#, r#""on""#, "null", r#""x""#, r#"got "x""#),
     ];
     for (ty, start, good, bad, message) in types {
-        for body in bodies {
+        // Every accepted value in one program; each fault needs its own.
+        let mut accepted = header(ty, start);
+        for (i, body) in bodies.iter().enumerate() {
             let body = body.replace("TY", ty);
-            let source = |input: &str| format!("{}run({input}, start)\n", program(ty, &body, start));
-            assert_eq!(run(&source(good)), [good.trim_matches('"')], "{ty}: {body}");
-            let err = run_expecting_fault(&source(bad));
+            accepted.push_str(&function(&format!("run{i}"), ty, &body));
+            accepted.push_str(&format!("run{i}({good}, start)\n"));
+
+            let faulting = format!("{}{}run({bad}, start)\n", header(ty, start), function("run", ty, &body));
+            let err = run_expecting_fault(&faulting);
             assert!(err.contains("an AnyVal value used as"), "{ty}: {body}: {err}");
             if !err.contains(message) && message != "integer" {
                 panic!("{ty}: {body}: {err}");
             }
         }
+        assert_eq!(run(&accepted), vec![good.trim_matches('"'); bodies.len()], "{accepted}");
     }
 }
 
@@ -6852,4 +6856,192 @@ fn test_binary_operator_with_nothing_after_it_does_not_mention_lines() {
         let d = parse_diagnostics(src);
         assert_eq!(d.first().map(String::as_str), Some("something is missing after `+`"), "{src:?}: {d:?}");
     }
+}
+
+/// An iterator given where an array is declared is told apart from a wrong element type.
+#[test]
+fn test_iterator_for_an_array_is_not_reported_as_an_element_mismatch() {
+    let (ok, msg) = check_source(
+        "import { range } from \"std/iter\"\nval from = (start: Int32): Int32[] => range(start, start + 2)\n",
+    );
+    assert!(!ok);
+    assert!(msg.contains("is not an array") && !msg.contains("expected `Int32`, found `Int32`"), "{msg}");
+}
+
+const MISS_PICK: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Miss = { "kind": "miss", "at": Int32 }
+val pick = <U>(f: () => U | Miss): U | Miss =>
+  return f()
+"#;
+
+#[test]
+fn test_a_tagged_record_literal_in_a_result_keeps_its_tag_beside_a_type_parameter() {
+    let body = r#"val a: Int32 | Miss = pick(() => if 1 == 1 then { "kind": "miss", "at": 1 } else 3)
+val b = pick(() =>
+  if 1 == 1 then
+    return { "kind": "miss", "at": 2 }
+
+  return 3
+)
+val c = pick(() =>
+  val n = 4
+  return match n
+    is Int32 => { "kind": "miss", "at": n }
+    else => n
+)
+val checked: (Int32 | Miss)[] = [a, b, c]
+print(toString(checked))
+val word = <U>(f: () => U | "none"): U | "none" =>
+  return f()
+val d: Int32 | "none" = word(() => if 1 == 1 then "none" else 5)
+print(d)
+"#;
+    let out = run(&format!("{MISS_PICK}{body}"));
+    assert_eq!(
+        out,
+        vec![r#"[{"kind": "miss", "at": 1}, {"kind": "miss", "at": 2}, {"kind": "miss", "at": 4}]"#, "none"]
+    );
+}
+
+#[test]
+fn test_a_literal_that_fits_no_concrete_member_is_the_type_parameter() {
+    let body = r#"val e = pick(() => if 1 == 1 then { "kind": "other", "at": 1 } else "x")
+val wanted: Boolean = e
+"#;
+    let err = run_expect_err(&format!("{MISS_PICK}{body}"));
+    assert!(err.contains(r#"{ "kind": String, "at": Int32 } | String"#), "{err}");
+}
+
+#[test]
+fn test_an_annotation_of_the_widened_type_on_the_call_is_still_accepted() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { tryMap } from "std/iter"
+type Wide = { "type": String, "message": String }
+val a: (Wide | Int32)[] | Error = [1, 9].tryMap(x => if x > 5 then { "type": "error", "message": "m" } else x)
+val b: Int32[] | Error = [1].tryMap(x => if x > 5 then { "type": "error", "message": "m" } else x)
+val c = [1, 9].tryMap(x => if x > 5 then { "type": "error", "message": "m" } else x)
+val take = (v: (Wide | Int32)[] | Error): Null =>
+  print(toString(v))
+take(a)
+take(b)
+take(c)
+"#);
+    let failed = r#"{"type": "error", "message": "m"}"#;
+    assert_eq!(out, vec![failed, "[1]", failed]);
+}
+
+#[test]
+fn test_code_that_handles_an_error_literal_as_an_element_is_refused() {
+    let head = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { tryMap } from "std/iter"
+type Wide = { "type": String, "message": String }
+val r = [1, 2].tryMap(x => if x > 5 then { "type": "error", "message": "m" } else x)
+"#;
+    for (rest, expected) in [
+        ("val a: (Wide | Int32)[] | Error = r\n", "got Int32[] |"),
+        ("if r is Error then print(\"e\")\nelse\n  val a: (Wide | Int32)[] = r\n  print(toString(a))\n", "got Int32[]"),
+        ("if r is Error then print(\"e\")\nelse\n  print(toString(r[0][\"message\"]))\n", "cannot index into `Int32`"),
+        ("var v = r\nv = [{ \"type\": \"info\", \"message\": \"added\" }]\n", "got { \"type\": String, \"message\": String }[]"),
+    ] {
+        let err = run_expect_err(&format!("{head}{rest}"));
+        assert!(err.contains(expected), "{rest}: {err}");
+    }
+}
+
+// Each level of nesting is checked once: a factor per level would take hours at this depth, both
+// where the literal fits its member and where it does not.
+#[test]
+fn test_result_literals_nested_through_callbacks_are_checked_once_per_level() {
+    for kids in ["AnyVal", "Int32", "(Node | Int32)[]"] {
+        let mut literal = "a21".to_string();
+        for level in (0..22).rev() {
+            literal = format!("each(xs, a{level} => {{ \"kind\": \"node\", \"kids\": {literal} }})");
+        }
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+type Node = {{ "kind": "node", "kids": {kids} }}
+val each = <T, U>(xs: T[], f: (T) => U | Node): (U | Node)[] =>
+  val out: (U | Node)[] = []
+  return out
+val xs = [1, 2]
+val r = {literal}
+print("ok")
+"#
+        );
+        let started = std::time::Instant::now();
+        let (ok, out) = check_source(&src);
+        assert!(ok, "kids {kids}: {out}");
+        assert!(started.elapsed().as_secs() < 30, "kids {kids} took {:?}", started.elapsed());
+    }
+}
+
+#[test]
+fn test_a_result_literal_with_extra_fields_is_the_member_it_is_written_for() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { tryMap } from "std/iter"
+val a: Int32[] | Error = [1, 9].tryMap(x => if x > 5 then { "type": "error", "message": "big", "line": x } else x)
+print(toString(a))
+
+type Skip = { "kind": "skip" }
+val pick = <U>(f: (Int32) => U | Skip): U | Skip =>
+  return f(7)
+
+val b: Int32 | Skip = pick(n => if n > 0 then { "kind": "skip", "n": n } else n)
+val c: Int32 | Skip = pick(n =>
+  return match n
+    is 7 => { "kind": "skip", "n": n }
+    else => n
+)
+val d: Int32 | Skip = pick(n =>
+  if n > 0 then
+    return { "kind": "skip", "n": n }
+
+  return n
+)
+val annotated = (n: Int32): Int32 | Skip => if n > 0 then { "kind": "skip", "n": n } else n
+print(toString([b, c, d, annotated(7)]))
+"#);
+    let skip = r#"{"kind": "skip", "n": 7}"#;
+    assert_eq!(
+        out,
+        vec![r#"{"type": "error", "message": "big", "line": 9}"#.to_string(), format!("[{skip}, {skip}, {skip}, {skip}]")]
+    );
+}
+
+#[test]
+fn test_a_result_literal_is_typed_for_a_map_member_and_among_members_that_both_fit() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Flags = { String: "on" | "off" }
+val flags = <U>(f: () => U | Flags): U | Flags =>
+  return f()
+
+val a: Int32 | Flags = flags(() => if 1 == 1 then { "x": "on", "y": "off" } else 3)
+print(toString(a))
+
+type Short = { "kind": "a" }
+type Long = { "kind": "a", "n": Int32 }
+val both = <U>(f: () => U | Short | Long): U | Short | Long =>
+  return f()
+
+val b: Int32 | Short | Long = both(() => if 1 == 1 then { "kind": "a", "n": 1 } else 3)
+val annotated: Short | Long = { "kind": "a", "n": 1 }
+print(toString([b, annotated]))
+"#);
+    let long = r#"{"kind": "a", "n": 1}"#;
+    assert_eq!(out, vec![r#"{"x": "on", "y": "off"}"#.to_string(), format!("[{long}, {long}]")]);
+}
+
+#[test]
+fn test_a_record_with_extra_fields_written_for_a_member_is_not_an_element() {
+    let err = run_expect_err(r#"import { tryMap } from "std/iter"
+type Wide = { "type": String, "message": String, "line": Int32 }
+val r = [1].tryMap(x => if x > 5 then { "type": "error", "message": "m", "line": x } else x)
+val a: (Wide | Int32)[] | Error = r
+"#);
+    assert!(err.contains("got Int32[] |"), "{err}");
 }

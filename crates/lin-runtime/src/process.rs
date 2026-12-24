@@ -205,7 +205,11 @@ pub unsafe extern "C" fn lin_process_chdir(path: *const u8) -> *mut u8 {
 /// spawn: (command: String, args: String[]) => Int64 | Error.
 /// stdout is piped (so readStdout works); stdin is null; stderr is inherited.
 #[no_mangle]
-pub unsafe extern "C" fn lin_process_spawn(command: *const u8, args: *const u8) -> *mut u8 {
+pub unsafe extern "C" fn lin_pair_process_spawn(command: *const u8, args: *const u8) -> crate::pair::Tagged {
+    crate::pair::Tagged::from_box(process_spawn_boxed(command, args), crate::tagged::TAG_INT64)
+}
+
+unsafe fn process_spawn_boxed(command: *const u8, args: *const u8) -> *mut u8 {
     if command.is_null() {
         return make_error_tagged("spawn: null command");
     }
@@ -253,7 +257,11 @@ pub fn process_stdout_read(handle: i64, max: usize) -> Result<Option<Vec<u8>>, S
 /// readStdout: (handle, buf) => Int32 | Error. Returns bytes read (0 = EOF).
 /// Reads incrementally from the child's captured stdout pipe across calls.
 #[no_mangle]
-pub unsafe extern "C" fn lin_process_read_stdout(handle: i64, buf: *const u8) -> *mut u8 {
+pub unsafe extern "C" fn lin_pair_process_read_stdout(handle: i64, buf: *const u8) -> crate::pair::Tagged {
+    crate::pair::Tagged::from_box(process_read_stdout_boxed(handle, buf), crate::tagged::TAG_INT32)
+}
+
+unsafe fn process_read_stdout_boxed(handle: i64, buf: *const u8) -> *mut u8 {
     use std::io::Read;
     let (data, cap) = match buf_parts(buf) {
         Some(p) => p,
@@ -293,7 +301,11 @@ pub unsafe extern "C" fn lin_process_kill(handle: i64) -> *mut u8 {
 /// wait: (handle) => Int32 | Error. Returns the exit code (-1 if killed by signal /
 /// no code). Consumes the child and REMOVES the entry from the registry.
 #[no_mangle]
-pub unsafe extern "C" fn lin_process_wait(handle: i64) -> *mut u8 {
+pub unsafe extern "C" fn lin_pair_process_wait(handle: i64) -> crate::pair::Tagged {
+    crate::pair::Tagged::from_box(process_wait_boxed(handle), crate::tagged::TAG_INT32)
+}
+
+unsafe fn process_wait_boxed(handle: i64) -> *mut u8 {
     let result = with_registry(|m| m.get_mut(&handle).map(|e| e.child.wait()));
     match result {
         None => make_error_tagged("no such process handle"),

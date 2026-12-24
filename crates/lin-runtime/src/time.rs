@@ -486,7 +486,11 @@ pub unsafe extern "C-unwind" fn lin_time_format(ms: i64, pattern: *const u8) -> 
 
 /// fromIso: (s: String) => Int64 | Error. Unix milliseconds, or an Error object.
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_time_from_iso(s: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_pair_time_from_iso(s: *const u8) -> crate::pair::Tagged {
+    crate::pair::Tagged::from_box(time_from_iso_boxed(s), crate::tagged::TAG_INT64)
+}
+
+unsafe fn time_from_iso_boxed(s: *const u8) -> *mut u8 {
     let input = match borrow_lin_str(s) {
         Some(v) => v,
         None => return make_error_tagged("fromIso: invalid string"),
@@ -499,7 +503,11 @@ pub unsafe extern "C-unwind" fn lin_time_from_iso(s: *const u8) -> *mut u8 {
 
 /// parse: (s: String, pattern: String) => Int64 | Error. Unix milliseconds (UTC).
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_time_parse(s: *const u8, pattern: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_pair_time_parse(s: *const u8, pattern: *const u8) -> crate::pair::Tagged {
+    crate::pair::Tagged::from_box(time_parse_boxed(s, pattern), crate::tagged::TAG_INT64)
+}
+
+unsafe fn time_parse_boxed(s: *const u8, pattern: *const u8) -> *mut u8 {
     let input = match borrow_lin_str(s) {
         Some(v) => v,
         None => return make_error_tagged("parse: invalid string"),

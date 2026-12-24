@@ -45,15 +45,20 @@ pub fn run(
     import_named_convs: &HashMap<String, Vec<Convention>>,
     passes: PassSet,
 ) -> crate::rc_insert::Stats {
+    use crate::rc_verify::check_spans;
+    check_spans(module, "before the pipeline");
     if passes.json_source_fuse {
         crate::json_source_fuse::run(module);
     }
     crate::elem_field_fuse::run(module);
+    crate::split_fields::run(module);
+    check_spans(module, "before ownership insertion");
     crate::box_shell::resolve_guarded_shell_frees(module, import_ret_alias, true);
     let stats = crate::rc_insert::run(module, import_ret_alias, true);
     if !stats.untaken.is_empty() {
         return stats;
     }
+    check_spans(module, "after ownership insertion");
     crate::rc_elide::elide_rc(module, import_named_convs);
     crate::dps::run(module, import_ret_alias);
     // Stack-allocate non-escaping all-scalar sealed records and suppress their Retain/Release
@@ -81,12 +86,14 @@ pub fn run(
         crate::substr_map_fuse::run(module);
     }
     crate::parse_range_fuse::run(module);
+    crate::split_fields::fuse_parse(module);
     crate::char_fuse::run(module);
     if passes.getset_map_fuse {
         crate::getset_map_fuse::run(module);
     }
     // Last, so that no rewrite has to know about the hints.
     crate::record_prefetch::run(module);
+    check_spans(module, "after the pipeline");
     // The flat-nullable proof made before ownership still holds after every pass.
     crate::repr::assert_flat_nullable(module);
     stats

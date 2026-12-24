@@ -1,9 +1,10 @@
 /// Bit position of the two-bit ASCII state inside a string hash word.
 ///
-/// Bits 55-56 are used by neither the slot index (low bits, masked by the table capacity) nor
+/// Bits 48-49 are used by neither the slot index (low bits, masked by the table capacity) nor
 /// the control byte (`hash >> 57`), so the state travels with the word without disturbing the
-/// map probes in the runtime or in compiled code.
-pub const ASCII_STATE_SHIFT: u32 = 55;
+/// map probes in the runtime or in compiled code. They are the low bits of one byte of the word,
+/// so compiled code tests them with a byte load.
+pub const ASCII_STATE_SHIFT: u32 = 48;
 /// The string is all ASCII: codepoint index == byte index.
 pub const ASCII_STATE_ASCII: u64 = 1;
 /// The string contains at least one non-ASCII byte.
@@ -39,7 +40,7 @@ fn read4(bytes: &[u8], at: usize) -> u64 {
 /// The 64-bit hash word cached in a `LinString` header and baked into string literals.
 ///
 /// A word-at-a-time multiply-fold hash of the bytes (little-endian reads, so the value is the
-/// same on every target) with a two-bit ASCII state folded into bits 55-56. The state is a pure
+/// same on every target) with a two-bit ASCII state folded into bits 48-49. The state is a pure
 /// function of the bytes, so equal strings still have equal words, and since it is never `00`
 /// the word is never zero (0 means "not computed" in the header). The low bits (slot index) and
 /// the top seven bits (control byte) are both well mixed. The runtime (`lin-runtime`) and the

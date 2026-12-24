@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use lin_common::Span;
 use lin_parse::ast::{BinOp, UnaryOp};
@@ -220,6 +221,9 @@ pub struct ImportSlot {
     /// symbol; it is read through the exporter's module global.
     #[serde(default)]
     pub is_value: bool,
+    /// Where the export is a value that only names a function (`fn_alias`), the bindings behind it.
+    #[serde(default)]
+    pub alias: Vec<crate::fn_alias::Hop>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -422,25 +426,31 @@ pub enum TypedExpr {
 
 impl TypedExpr {
     pub fn ty(&self) -> Type {
+        self.ty_ref().into_owned()
+    }
+
+    /// `ty` without copying a type the expression already holds. A type is an owned tree, so a
+    /// caller that only inspects it should not pay for a copy.
+    pub fn ty_ref(&self) -> Cow<'_, Type> {
         match self {
-            TypedExpr::IntLit(_, t, _) => t.clone(),
-            TypedExpr::FloatLit(_, t, _) => t.clone(),
-            TypedExpr::StringLit(_, ty, _) => ty.clone(),
-            TypedExpr::BoolLit(_, _) => Type::Bool,
-            TypedExpr::NullLit(_) => Type::Null,
-            TypedExpr::LocalGet { ty, .. } => ty.clone(),
-            TypedExpr::LocalSet { ty, .. } => ty.clone(),
-            TypedExpr::BinaryOp { result_type, .. } => result_type.clone(),
-            TypedExpr::UnaryOp { result_type, .. } => result_type.clone(),
-            TypedExpr::Coerce { to, .. } => to.clone(),
-            TypedExpr::Call { result_type, .. } => result_type.clone(),
-            TypedExpr::If { result_type, .. } => result_type.clone(),
-            TypedExpr::FromJson { result_type, .. } => result_type.clone(),
-            TypedExpr::Match { result_type, .. } => result_type.clone(),
-            TypedExpr::Block { ty, .. } => ty.clone(),
+            TypedExpr::IntLit(_, t, _) => Cow::Borrowed(t),
+            TypedExpr::FloatLit(_, t, _) => Cow::Borrowed(t),
+            TypedExpr::StringLit(_, ty, _) => Cow::Borrowed(ty),
+            TypedExpr::BoolLit(_, _) => Cow::Owned(Type::Bool),
+            TypedExpr::NullLit(_) => Cow::Owned(Type::Null),
+            TypedExpr::LocalGet { ty, .. } => Cow::Borrowed(ty),
+            TypedExpr::LocalSet { ty, .. } => Cow::Borrowed(ty),
+            TypedExpr::BinaryOp { result_type, .. } => Cow::Borrowed(result_type),
+            TypedExpr::UnaryOp { result_type, .. } => Cow::Borrowed(result_type),
+            TypedExpr::Coerce { to, .. } => Cow::Borrowed(to),
+            TypedExpr::Call { result_type, .. } => Cow::Borrowed(result_type),
+            TypedExpr::If { result_type, .. } => Cow::Borrowed(result_type),
+            TypedExpr::FromJson { result_type, .. } => Cow::Borrowed(result_type),
+            TypedExpr::Match { result_type, .. } => Cow::Borrowed(result_type),
+            TypedExpr::Block { ty, .. } => Cow::Borrowed(ty),
             TypedExpr::Function {
                 params, ret_type, lambda_id, ..
-            } => Type::Function {
+            } => Cow::Owned(Type::Function {
                 params: params.iter().map(|p| p.ty.clone()).collect(),
                 ret: Box::new(ret_type.clone()),
                 required: params.iter().filter(|p| p.default.is_none()).count(),
@@ -454,17 +464,17 @@ impl TypedExpr {
                     crate::types::LambdaSet::singleton(*lambda_id)
                 },
                 opaque: false,
-            },
-            TypedExpr::MakeObject { ty, .. } => ty.clone(),
-            TypedExpr::MakeArray { ty, .. } => ty.clone(),
-            TypedExpr::Index { result_type, .. } => result_type.clone(),
-            TypedExpr::FieldGet { result_type, .. } => result_type.clone(),
+            }),
+            TypedExpr::MakeObject { ty, .. } => Cow::Borrowed(ty),
+            TypedExpr::MakeArray { ty, .. } => Cow::Borrowed(ty),
+            TypedExpr::Index { result_type, .. } => Cow::Borrowed(result_type),
+            TypedExpr::FieldGet { result_type, .. } => Cow::Borrowed(result_type),
             // An assignment expression evaluates to the assigned value (spec §8 / §27 rule 8),
             // mirroring `LocalSet`. The stored value's type is the result type.
-            TypedExpr::IndexSet { value, .. } => value.ty(),
-            TypedExpr::StringInterp { .. } => Type::Str,
-            TypedExpr::Is { .. } => Type::Bool,
-            TypedExpr::Return { .. } => Type::Never,
+            TypedExpr::IndexSet { value, .. } => value.ty_ref(),
+            TypedExpr::StringInterp { .. } => Cow::Owned(Type::Str),
+            TypedExpr::Is { .. } => Cow::Owned(Type::Bool),
+            TypedExpr::Return { .. } => Cow::Owned(Type::Never),
         }
     }
 

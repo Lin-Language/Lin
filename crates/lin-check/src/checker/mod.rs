@@ -25,6 +25,7 @@ mod hints;
 pub(crate) use hints::is_typo;
 pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval_bind};
 mod intrinsics;
+mod literal_tails;
 mod pair_shape;
 mod ops;
 mod alias_written;
@@ -70,7 +71,8 @@ pub struct Checker {
     /// True when compiling an expression that is in tail position of current_function.
     in_tail_position: bool,
     /// What checking the literal data written at a span against a type gave, while the outermost
-    /// literal that several records could be is open, and how many such literals are. Without it
+    /// literal that several records could be is open (or a result literal of literal_tails.rs),
+    /// and how many such literals are. Without it
     /// each level of a nested literal is checked twice or more.
     literal_trials: std::collections::HashMap<(u32, u32, u32, String), Result<TypedExpr, Diagnostic>>,
     literal_trial_depth: usize,
@@ -133,6 +135,8 @@ pub struct Checker {
     /// `(import path, export name)` of imported exports that are values rather than function
     /// declarations (see `ImportSlot::is_value`).
     pub import_value_exports: std::collections::HashSet<(String, String)>,
+    /// The imported values that only name a function (`ModuleSignature::fn_aliases`).
+    pub import_aliases: std::collections::HashMap<(String, String), Vec<crate::fn_alias::Hop>>,
     /// `(import path, export)` pairs whose use from another thread touches the exporting module's
     /// shared mutable state (`TypedModule::shared_state_exports` of the imports).
     pub import_shared_state: std::collections::HashSet<(String, String)>,
@@ -580,6 +584,7 @@ impl Checker {
             import_types: std::collections::HashMap::new(),
             import_overloads: std::collections::HashMap::new(),
             import_value_exports: std::collections::HashSet::new(),
+            import_aliases: std::collections::HashMap::new(),
             import_shared_state: std::collections::HashSet::new(),
             shared_state_exports: std::collections::BTreeSet::new(),
             thread_bound_imports: std::collections::BTreeSet::new(),

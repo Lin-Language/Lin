@@ -247,7 +247,7 @@ pub extern "C" fn lin_sealed_alloc(size: usize, heap_desc: *const u8, named_desc
         // Zeroed so any unwritten padding/field/payload bytes (incl. heap-field ptr slots that codegen
         // has not yet stored) are deterministic NULL; the allocator zeroes small blocks inline and skips
         // fresh pages, which beats a separate out-of-line memset call.
-        let ptr = alloc_zeroed(layout);
+        let ptr = crate::alloc_object_zeroed(layout);
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
@@ -288,7 +288,7 @@ pub unsafe extern "C" fn lin_sealed_return(ptr: *mut u8) -> *mut u8 {
 pub extern "C" fn lin_obj_alloc(size: usize) -> *mut u8 {
     unsafe {
         let layout = record_layout(size);
-        let ptr = alloc(layout);
+        let ptr = crate::alloc_object(layout);
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
@@ -593,7 +593,8 @@ pub(crate) unsafe fn read_named_field(base: *const u8, cur: usize) -> (u32, u32,
     #[cfg(test)]
     ROWS_READ.with(|n| n.set(n.get() + 1));
     let offset = (base.add(cur) as *const u32).read_unaligned();
-    let nkind = (base.add(cur + 4) as *const u32).read_unaligned() & !lin_common::tags::NKIND_NOT_NULL;
+    let flags = lin_common::tags::NKIND_NOT_NULL | lin_common::tags::NKIND_PLAIN_NAME;
+    let nkind = (base.add(cur + 4) as *const u32).read_unaligned() & !flags;
     let nested = (base.add(cur + 8) as *const usize).read_unaligned() as *const u8;
     let name_len = (base.add(cur + 20) as *const u32).read_unaligned() as usize;
     let name_off = cur + 32;
@@ -618,6 +619,14 @@ pub(crate) unsafe fn row_refuses_null(desc: *const u8, key: &[u8]) -> bool {
         cur = next;
         word & lin_common::tags::NKIND_NOT_NULL != 0 && name.as_bytes() == key
     })
+}
+
+/// Whether the row holding `name` says it needs no JSON escape. `name` MUST be a name slice handed
+/// out by [`read_named_field`] / [`record_walk_fields`].
+#[inline]
+pub(crate) unsafe fn field_name_is_plain(name: &[u8]) -> bool {
+    // The kind word is 28 bytes before the name: kind, nested pointer and the string's header.
+    (name.as_ptr().sub(28) as *const u32).read_unaligned() & lin_common::tags::NKIND_PLAIN_NAME != 0
 }
 
 /// The immortal `LinString` embedded in the descriptor row whose name bytes are `name`. `name` MUST

@@ -153,6 +153,8 @@ fn cache_entry_dir(dir: &std::path::Path) -> PathBuf {
 fn lin_cmd() -> Command {
     let mut cmd = Command::new(lin_bin());
     cmd.env("LIN_ALLOW_INTRINSICS", "1");
+    // Each test builds what it asks for; the build cache's own tests turn it on.
+    cmd.env("LIN_BUILD_CACHE", "0");
     lld::use_lld(&mut cmd);
     // Link against the debug-stripped runtime copy (see `stripped_runtime_lib`) to cut per-test
     // link time. Best-effort: absent → `lin build` falls back to the canonical archive.
@@ -379,6 +381,8 @@ mod copy_records;
 mod static_records;
 #[path = "integration_topics/anyval_functions.rs"]
 mod anyval_functions;
+#[path = "integration_topics/build_cache.rs"]
+mod build_cache;
 #[path = "integration_topics/arrays.rs"]
 mod arrays;
 #[path = "integration_topics/static_arrays.rs"]
@@ -389,6 +393,8 @@ mod in_place;
 mod maps;
 #[path = "integration_topics/strings.rs"]
 mod strings;
+#[path = "integration_topics/file_sinks.rs"]
+mod file_sinks;
 #[path = "integration_topics/stdlib.rs"]
 mod stdlib;
 #[path = "integration_topics/checker.rs"]
@@ -426,6 +432,8 @@ mod chain_order;
 #[path = "integration_topics/fused_endings.rs"] mod fused_endings;
 #[path = "integration_topics/name_clash.rs"]
 mod name_clash;
+#[path = "integration_topics/fn_alias.rs"]
+mod fn_alias;
 
 struct TempProject(PathBuf);
 

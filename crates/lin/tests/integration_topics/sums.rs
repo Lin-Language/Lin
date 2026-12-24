@@ -12481,7 +12481,10 @@ fn test_fields_shared_by_union_members_are_read_at_each_members_offset() {
 fn test_the_tag_of_a_narrowed_tagged_union_reads_as_its_literal() {
     let src = include_str!("../fixtures/sum_tag_reads.lin");
     let want: Vec<String> = include_str!("../fixtures/sum_tag_reads.out").lines().map(String::from).collect();
-    assert_eq!(run(src), want);
+    // Under the ASan leg `run` would build the ASan binary a second time.
+    if std::env::var_os("LIN_SANITIZE").is_none() {
+        assert_eq!(run(src), want);
+    }
     if let Some(out) = run_asan_case(src, true, true) {
         assert_eq!(out, want);
     }

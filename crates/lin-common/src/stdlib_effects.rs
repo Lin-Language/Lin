@@ -34,6 +34,7 @@ const EFFECTS: &[Effect] = &[
     e("std/array", "insertSorted", &[], &[1]),
     e("std/array", "at", &[], &[2]),
     e("std/array", "scan", &[], &[1]),
+    e("std/array", "_sortByColumns", &[2], &[]),
     e("std/async", "async", &[], &[0]),
     e("std/async", "await", &[], &[0]),
     e("std/async", "timeout", &[], &[0]),

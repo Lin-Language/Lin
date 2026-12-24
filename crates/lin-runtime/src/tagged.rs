@@ -144,7 +144,7 @@ pub unsafe fn is_cached_box_pub(p: *const u8) -> bool {
 
 pub unsafe fn alloc_tagged(tag: u8, payload: u64) -> *mut u8 {
     let layout = Layout::new::<TaggedVal>();
-    let ptr = alloc(layout);
+    let ptr = crate::alloc_object(layout);
     if ptr.is_null() {
         std::alloc::handle_alloc_error(layout);
     }
@@ -1264,6 +1264,140 @@ pub unsafe extern "C-unwind" fn lin_sort_perm(arr: *const crate::array::LinArray
     out
 }
 
+/// One part of every element's sort key.
+enum Column<'a> {
+    Int32(&'a [i32]),
+    Int64(&'a [i64]),
+    Float64(&'a [f64]),
+    Text(Vec<TextKey<'a>>),
+    Tagged(Vec<TaggedVal>),
+}
+
+impl<'a> Column<'a> {
+    unsafe fn new(arr: *const crate::array::LinArray, n: usize) -> Self {
+        let data = (*arr).data;
+        match (*arr).elem_tag {
+            _ if n == 0 => Column::Int32(&[]),
+            TAG_INT32 => Column::Int32(std::slice::from_raw_parts(data as *const i32, n)),
+            TAG_INT64 => Column::Int64(std::slice::from_raw_parts(data as *const i64, n)),
+            TAG_FLOAT64 => Column::Float64(std::slice::from_raw_parts(data as *const f64, n)),
+            _ => {
+                let views: Vec<TaggedVal> = (0..n).map(|i| sort_elem(arr, i)).collect();
+                if views.iter().all(|v| v.tag == TAG_STR) {
+                    let text = |v: &TaggedVal| TextKey::new(&*(v.payload as *const crate::string::LinString));
+                    Column::Text(views.iter().map(text).collect())
+                } else {
+                    Column::Tagged(views)
+                }
+            }
+        }
+    }
+
+    /// A number for each part that orders as the parts do, and whether equal numbers mean equal
+    /// parts. `None` for a column with no such number.
+    fn heads(&self) -> Option<(Vec<u64>, bool)> {
+        const SIGN: u64 = 1 << 63;
+        match self {
+            Column::Int32(k) => Some((k.iter().map(|&v| v as i64 as u64 ^ SIGN).collect(), true)),
+            Column::Int64(k) => Some((k.iter().map(|&v| v as u64 ^ SIGN).collect(), true)),
+            Column::Float64(k) => Some((k.iter().map(|&v| float_head(v)).collect(), true)),
+            Column::Text(k) => Some((k.iter().map(|t| t.head).collect(), false)),
+            Column::Tagged(k) => k
+                .iter()
+                .map(|v| (v.tag == TAG_BOOL).then_some(u64::from(v.payload & 0xFF != 0)))
+                .collect::<Option<Vec<_>>>()
+                .map(|heads| (heads, true)),
+        }
+    }
+
+    /// As `lin_tagged_sort_cmp` orders the two parts.
+    #[inline]
+    fn cmp(&self, a: usize, b: usize) -> std::cmp::Ordering {
+        match self {
+            Column::Int32(k) => k[a].cmp(&k[b]),
+            Column::Int64(k) => k[a].cmp(&k[b]),
+            Column::Float64(k) => sort_cmp_floats(k[a], k[b]),
+            Column::Text(k) => k[a].cmp(&k[b]),
+            Column::Tagged(k) => unsafe {
+                lin_tagged_sort_cmp(
+                    &k[a] as *const TaggedVal as *const u8,
+                    &k[b] as *const TaggedVal as *const u8,
+                )
+                .cmp(&0)
+            },
+        }
+    }
+}
+
+/// A float's bits, ordered as `sort_cmp_floats` orders the floats.
+fn float_head(v: f64) -> u64 {
+    if v.is_nan() {
+        return u64::MAX;
+    }
+    let bits = if v == 0.0 { 0 } else { v.to_bits() };
+    if bits >> 63 == 0 {
+        bits | 1 << 63
+    } else {
+        !bits
+    }
+}
+
+/// The positions `0..n` in key order, ties by position, all of them or the first `part`. Each position
+/// is sorted beside a number from its first column, which decides most comparisons.
+unsafe fn order_columns(columns: &[Column], n: usize, part: usize) -> Vec<u32> {
+    let (heads, exact) = columns.first().and_then(Column::heads).unwrap_or_else(|| (vec![0; n], false));
+    let rest = &columns[usize::from(exact).min(columns.len())..];
+    let cmp = |a: &(u64, u32), b: &(u64, u32)| {
+        if a.0 != b.0 {
+            return a.0.cmp(&b.0);
+        }
+        for column in rest {
+            let order = column.cmp(a.1 as usize, b.1 as usize);
+            if order.is_ne() {
+                return order;
+            }
+        }
+        std::cmp::Ordering::Equal
+    };
+    let mut keyed: Vec<(u64, u32)> = heads.into_iter().zip(0..n as u32).collect();
+    if part < n {
+        let total = |a: &(u64, u32), b: &(u64, u32)| cmp(a, b).then(a.1.cmp(&b.1));
+        keyed.select_nth_unstable_by(part, total);
+        keyed.truncate(part);
+        keyed.sort_unstable_by(total);
+    } else {
+        keyed.sort_by(cmp);
+    }
+    keyed.into_iter().map(|(_, i)| i).collect()
+}
+
+/// `lin_sort_perm_first` of keys held as one list per part. `elements` is the length of the list being
+/// sorted: a key function that removed elements leaves indexes that must still fault.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_sort_columns(
+    columns: *const crate::array::LinArray,
+    count: i32,
+    elements: i32,
+) -> *mut crate::array::LinArray {
+    let parts: Vec<*const crate::array::LinArray> = (0..(*columns).len as usize)
+        .map(|i| sort_elem(columns, i).payload as *const crate::array::LinArray)
+        .collect();
+    let n = parts.first().map_or(0, |&p| (*p).len as usize);
+    if n > i32::MAX as usize {
+        crate::fault::runtime_fault("sortBy: too many elements to sort");
+    }
+    let parts: Vec<Column> = parts.into_iter().map(|p| Column::new(p, n)).collect();
+    let part = if count >= 0 && (count as usize) < n / 4 && (elements as usize) >= n { count as usize } else { n };
+    // `sort_by` may panic on a comparator that is not a total order; a panic must not cross the C ABI.
+    let order = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| order_columns(&parts, n, part)));
+    let Ok(order) = order else { crate::fault::runtime_fault("sortBy: keys are not totally ordered") };
+    let out = crate::array::lin_flat_array_alloc_i32(order.len() as u64);
+    for i in order {
+        crate::array::lin_flat_array_push_i32(out, i as i32);
+    }
+    out
+}
+
 /// `lin_sort_perm` for a reader of the first `count` indices: those, in the same order. A negative
 /// `count`, or one near the length, gives the whole permutation.
 #[no_mangle]
@@ -1875,13 +2009,7 @@ pub unsafe extern "C" fn lin_value_has_field(tagged: *const u8, key: *const crat
             if named_desc.is_null() { return 0; }
             if key.is_null() { return 0; }
             let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
-            let mut found = false;
-            crate::sealed::record_walk_fields(named_desc, |name_bytes, _offset, _nkind, _nested| {
-                if !found && name_bytes == key_bytes {
-                    found = true;
-                }
-            });
-            found as u8
+            crate::sealed::record_find_field(named_desc, key_bytes).is_some() as u8
         }
         TAG_SUMNODE => {
             let m = crate::map::dynamic_to_map(tv);
@@ -2665,6 +2793,16 @@ mod sort_order_tests {
                 lin_flat_array_push_f64(a, k);
             }
             assert_eq!(perm(a), vec![6, 2, 3, 0, 4, 1, 5]);
+        }
+    }
+
+    #[test]
+    fn float_heads_order_as_the_floats() {
+        let floats = [f64::NEG_INFINITY, -1.5, -0.0, 0.0, f64::MIN_POSITIVE, 1.5, f64::INFINITY, f64::NAN, -f64::NAN];
+        for a in floats {
+            for b in floats {
+                assert_eq!(float_head(a).cmp(&float_head(b)), sort_cmp_floats(a, b), "{a} {b}");
+            }
         }
     }
 

@@ -251,7 +251,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Record `idx` of a pointer-backed list, borrowed: no reference is taken.
-    pub(crate) fn record_pointer_elem(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>) -> BasicValueEnum<'ctx> {
+    pub(crate) fn record_pointer_elem(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, proven_inbounds: bool) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let i64_ty = self.context.i64_type();
         let i8_ty = self.context.i8_type();
@@ -261,18 +261,20 @@ impl<'ctx> Codegen<'ctx> {
         let data_pp = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(24, false)], "rec_data_pp") };
         let data = self.builder.load(ptr_ty, data_pp, "rec_data");
         self.tbaa_tag_hdr(data);
-        let len_p = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(8, false)], "rec_len_p") };
-        let len = self.builder.load(i64_ty, len_p, "rec_len");
-        self.tbaa_tag_hdr(len);
-        let outside = self.builder.int_compare(IntPredicate::UGE, idx, len.into_int_value(), "rec_oob");
-        let ok_b = self.context.append_basic_block(llvm_fn, "rec_ok");
-        let oob_b = self.context.append_basic_block(llvm_fn, "rec_oob");
-        self.builder.conditional_branch(outside, oob_b, ok_b);
-        self.builder.position_at_end(oob_b);
-        let fault = self.get_or_declare_fn("lin_sealed_ptr_array_get_ptr", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
-        self.builder.call(fault, &[arr_ptr.into(), idx.into()], "rec_oobcall");
-        self.builder.unreachable();
-        self.builder.position_at_end(ok_b);
+        if !proven_inbounds {
+            let len_p = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(8, false)], "rec_len_p") };
+            let len = self.builder.load(i64_ty, len_p, "rec_len");
+            self.tbaa_tag_hdr(len);
+            let outside = self.builder.int_compare(IntPredicate::UGE, idx, len.into_int_value(), "rec_oob");
+            let ok_b = self.context.append_basic_block(llvm_fn, "rec_ok");
+            let oob_b = self.context.append_basic_block(llvm_fn, "rec_oob");
+            self.builder.conditional_branch(outside, oob_b, ok_b);
+            self.builder.position_at_end(oob_b);
+            let fault = self.get_or_declare_fn("lin_sealed_ptr_array_get_ptr", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+            self.builder.call(fault, &[arr_ptr.into(), idx.into()], "rec_oobcall");
+            self.builder.unreachable();
+            self.builder.position_at_end(ok_b);
+        }
         let slot = unsafe { self.builder.gep(ptr_ty, data.into_pointer_value(), &[idx], "rec_slot") };
         self.builder.load(ptr_ty, slot, "rec_elem")
     }
@@ -508,8 +510,9 @@ impl<'ctx> Codegen<'ctx> {
 
         // The data pointer is loaded ahead of the bounds check, in the block every iteration of a loop
         // runs, so LICM can hoist it (a load behind the check is not guaranteed to execute and stays in
-        // the loop). The header is always a live array, so the early load cannot fault. Only a store
-        // that may alias a header field (a push, a call) keeps it in the loop.
+        // the loop, and the vectoriser then sees a new base address every time); the cold call taking the
+        // data pointer keeps it there. The header is always a live array, so the early load cannot fault.
+        // Only a store that may alias a header field (a push, a call) keeps it in the loop.
         let data_ptr_ptr = unsafe {
             self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(24, false)], "flat_data_pp")
         };
@@ -542,10 +545,10 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(oob_b);
         let void_ty = self.context.void_type();
         let oob_fn = self.get_or_declare_fn("lin_flat_array_oob_at",
-            void_ty.fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
+            void_ty.fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
         self.add_fn_attrs(oob_fn, &["noreturn"]);
         let loc = self.fault_loc_arg();
-        self.builder.call(oob_fn, &[arr_ptr.into(), idx.into(), loc.into()], "flat_oob_call");
+        self.builder.call(oob_fn, &[arr_ptr.into(), idx.into(), loc.into(), data_ptr.into()], "flat_oob_call");
         self.builder.unreachable();
 
         // Fast path: data = *(ptr*)(arr + 24); return data[actual]
@@ -557,6 +560,31 @@ impl<'ctx> Codegen<'ctx> {
         let elem = self.builder.load(llvm_elem_ty, elem_ptr, "flat_get");
         self.tbaa_tag_elem(elem, elem_ty);
         elem
+    }
+
+    /// Read the header of an array a later instruction of this block indexes, ahead of the bounds checks
+    /// between here and there. Its own loads are behind them, so LICM cannot hoist those out of a loop, and
+    /// a loop over `dst[i] = src[i]` is not vectorised. The early read makes them redundant.
+    pub(crate) fn read_array_header_early(&mut self, arr: inkwell::values::PointerValue<'ctx>) {
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        for offset in [24, 8] {
+            let field = unsafe {
+                self.builder.gep(self.context.i8_type(), arr, &[i64_ty.const_int(offset, false)], "early_hdr_p")
+            };
+            let value = if offset == 24 {
+                self.builder.load(ptr_ty, field, "early_data")
+            } else {
+                self.builder.load(i64_ty, field, "early_len")
+            };
+            self.tbaa_tag_hdr(value);
+            let assume = inkwell::intrinsics::Intrinsic::find("llvm.assume")
+                .and_then(|i| i.get_declaration(&self.module, &[]))
+                .expect("llvm.assume");
+            let noundef = inkwell::values::OperandBundle::create("noundef", &[value.into()]);
+            let holds = self.context.bool_type().const_int(1, false);
+            self.builder.build_direct_call_with_operand_bundles(assume, &[holds.into()], &[noundef], "").unwrap();
+        }
     }
 
     /// The index to use on the in-bounds path of a positive-only access. An index that was sign-extended
@@ -782,10 +810,10 @@ impl<'ctx> Codegen<'ctx> {
         // hoist the length load past element stores.
         self.builder.position_at_end(oob_b);
         let oob_fn = self.get_or_declare_fn("lin_flat_array_oob_at",
-            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
+            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
         self.add_fn_attrs(oob_fn, &["noreturn"]);
         let loc = self.fault_loc_arg();
-        self.builder.call(oob_fn, &[arr_ptr.into(), idx.into(), loc.into()], "");
+        self.builder.call(oob_fn, &[arr_ptr.into(), idx.into(), loc.into(), data_ptr.into()], "");
         self.builder.unreachable();
 
         // Fast path: data = *(ptr*)(arr + 24); data[actual] = value
@@ -861,10 +889,10 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(oob, oob_b, ok_b);
         self.builder.position_at_end(oob_b);
         let oob_fn = self.get_or_declare_fn("lin_flat_array_oob_at",
-            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
+            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
         self.add_fn_attrs(oob_fn, &["noreturn"]);
         let loc = self.fault_loc_arg();
-        self.with_unwind_before_consume(|cg| cg.builder.call(oob_fn, &[arr.into(), idx.into(), loc.into()], ""));
+        self.with_unwind_before_consume(|cg| cg.builder.call(oob_fn, &[arr.into(), idx.into(), loc.into(), ptr_ty.const_null().into()], ""));
         self.builder.unreachable();
         self.builder.position_at_end(ok_b);
     }

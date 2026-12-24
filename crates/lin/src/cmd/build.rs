@@ -57,6 +57,7 @@ pub fn run(args: &BuildArgs) {
         coverage: false,
         debug: args.debug,
         pgo,
+        reuse: true,
     };
 
     let t = Instant::now();

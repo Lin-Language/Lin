@@ -170,14 +170,84 @@ pub(crate) fn read_only_params(
             }
         }
     }
-    let mut read_only: HashSet<Param> = passed.keys().copied().collect();
+    closed(passed)
+}
+
+/// What a call of a slot does with a list given to it.
+pub(crate) enum Takes {
+    /// A stdlib function that reads its first argument and keeps no hold of it.
+    Reader,
+    /// One of these user functions.
+    Functions(Vec<(usize, usize)>),
+    Unknown,
+}
+
+/// The parameters whose list is only indexed, read by the stdlib or passed on to such a parameter,
+/// so the function keeps no hold of the list itself. Its elements may go anywhere.
+pub(crate) fn list_only_params(
+    functions: &[((usize, usize), &TypedExpr)],
+    takes: &dyn Fn(usize, usize) -> Takes,
+) -> HashSet<Param> {
+    let mut passed: HashMap<Param, Vec<Param>> = HashMap::new();
+    for ((module, slot), function) in functions {
+        let TypedExpr::Function { params, body, .. } = function else { continue };
+        for (i, p) in params.iter().enumerate() {
+            let mut on = Vec::new();
+            if matches!(p.ty, Type::Array(_)) && list_only(p.slot, body, &|s| takes(*module, s), &mut on) {
+                passed.insert((*module, *slot, i), on);
+            }
+        }
+    }
+    closed(passed)
+}
+
+/// The parameters of `passed` all of whose onward parameters are among them too.
+fn closed(passed: HashMap<Param, Vec<Param>>) -> HashSet<Param> {
+    let mut kept: HashSet<Param> = passed.keys().copied().collect();
     loop {
-        let dropped: Vec<Param> = read_only.iter().filter(|p| passed[p].iter().any(|q| !read_only.contains(q))).copied().collect();
+        let dropped: Vec<Param> = kept.iter().filter(|p| passed[p].iter().any(|q| !kept.contains(q))).copied().collect();
         if dropped.is_empty() {
-            return read_only;
+            return kept;
         }
         for p in dropped {
-            read_only.remove(&p);
+            kept.remove(&p);
+        }
+    }
+}
+
+fn list_only(slot: usize, e: &TypedExpr, takes: &dyn Fn(usize) -> Takes, passed: &mut Vec<Param>) -> bool {
+    let is_list = |e: &TypedExpr| {
+        matches!(crate::lower::joined_ranges::peel_widening(e), TypedExpr::LocalGet { slot: s, .. } if *s == slot)
+    };
+    match e {
+        TypedExpr::LocalGet { slot: s, .. } => *s != slot,
+        TypedExpr::LocalSet { slot: s, value, .. } => *s != slot && list_only(slot, value, takes, passed),
+        TypedExpr::Index { object, key, .. } if is_list(object) => list_only(slot, key, takes, passed),
+        TypedExpr::Function { captures, .. } => captures.iter().all(|c| c.outer_slot != slot),
+        TypedExpr::Call { func, args, partial: false, .. } => {
+            let takes_it = match func.as_ref() {
+                TypedExpr::LocalGet { slot: callee, .. } => takes(*callee),
+                _ => Takes::Unknown,
+            };
+            list_only(slot, func, takes, passed)
+                && args.iter().enumerate().all(|(i, arg)| {
+                    if !is_list(arg) {
+                        return list_only(slot, arg, takes, passed);
+                    }
+                    match &takes_it {
+                        Takes::Reader => i == 0,
+                        Takes::Functions(targets) => {
+                            passed.extend(targets.iter().map(|(m, s)| (*m, *s, i)));
+                            true
+                        }
+                        Takes::Unknown => false,
+                    }
+                })
+        }
+        _ => {
+            let mut ok = true;
+            for_each_child(e, &mut |child| ok = ok && list_only(slot, child, takes, passed));
+            ok
         }
     }
 }

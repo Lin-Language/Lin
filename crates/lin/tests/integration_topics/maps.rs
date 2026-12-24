@@ -3055,7 +3055,7 @@ match v
   else => print("no")
 "#
     ));
-    assert_eq!(out, ["44850 44850 299 null", "89700 300 k0 k99"]);
+    assert_eq!(out, ["44850 44850 299 null", "89700 300 k0 k299"]);
     let added = run_expecting_fault(&format!(
         r#"import {{ readJson }} from "std/fs"
 val v = readJson("{json}")
@@ -4418,6 +4418,188 @@ if parsed is Error then print("err") else
             assert_eq!(out, expected);
         }
     }
+}
+
+/// A typed map lists its keys in insertion order: a key written again keeps its place, however the
+/// table has grown, and the maps the stdlib builds or another thread receives keep the order too.
+#[test]
+fn test_typed_maps_keep_insertion_order() {
+    let out = run(r##"import { print } from "std/io"
+import { join } from "std/string"
+import { keys, values, entries, merge, pick, omit, mapValues } from "std/object"
+import { for, range } from "std/iter"
+import { groupBy, push } from "std/array"
+import { async, await } from "std/async"
+
+val s: { String: Int32 } = {}
+s["zeta"] = 1
+s["alpha"] = 2
+s["mid"] = 3
+s["zeta"] = 10
+print("${keys(s).join(",")} ${values(s)} ${entries(s)} ${s}")
+
+val i: { Int32: Int32 } = {}
+i[50] = 1
+i[-3] = 2
+i[7] = 3
+i[50] = 4
+print("${keys(i)} ${values(i)} ${i}")
+
+val big: { Int32: Int32 } = {}
+val named: { String: Int32 } = {}
+range(0, 5000).for(n =>
+  big[(n * 7919) % 5003] = n
+  named["k${(n * 7919) % 5003}"] = n
+)
+range(0, 100).for(n => big[(n * 7919) % 5003] = -1)
+val ks = keys(big)
+val ns = keys(named)
+var misplaced = 0
+range(0, 5000).for(n =>
+  if ks[n] != (n * 7919) % 5003 || ns[n] != "k${(n * 7919) % 5003}" then misplaced = misplaced + 1
+)
+print("misplaced ${misplaced}")
+
+val a: { String: Int32 } = { "q": 1, "b": 2, "x": 3 }
+val b: { String: Int32 } = { "new": 4, "b": 20, "a": 5 }
+print("${merge(a, b)}")
+print("${pick(a, ["x", "q"])}")
+print("${omit(merge(a, b), ["b"])}")
+print("${mapValues(a, n => n * 2)}")
+print("${keys(["pear", "apple", "plum", "fig", "apricot"].groupBy(w => "${w}"))}")
+
+val threads = (): Null =>
+  val m: { String: Int32 } = {}
+  val n: { Int32: String } = {}
+  m["y"] = 1
+  m["a"] = 2
+  n[9] = "i"
+  n[-2] = "ii"
+  print("${await(async(() => "${m} ${n}"))}")
+  print("${await(async(() => m))} ${await(async(() => n))}")
+
+threads()
+"##);
+    assert_eq!(
+        out,
+        vec![
+            r#"zeta,alpha,mid [10, 2, 3] [["zeta", 10], ["alpha", 2], ["mid", 3]] {"zeta": 10, "alpha": 2, "mid": 3}"#,
+            r#"[50, -3, 7] [4, 2, 3] {"50": 4, "-3": 2, "7": 3}"#,
+            "misplaced 0",
+            r#"{"q": 1, "b": 20, "x": 3, "new": 4, "a": 5}"#,
+            r#"{"x": 3, "q": 1}"#,
+            r#"{"q": 1, "x": 3, "new": 4, "a": 5}"#,
+            r#"{"q": 2, "b": 4, "x": 6}"#,
+            r#"["pear", "apple", "plum", "fig", "apricot"]"#,
+            r#"{"y": 1, "a": 2} {"9": "i", "-2": "ii"}"#,
+            r#"{"y": 1, "a": 2} {"9": "i", "-2": "ii"}"#,
+        ]
+    );
+}
+
+/// Parsed JSON keeps its keys in document order (#1377).
+#[test]
+fn test_parsed_json_keeps_document_order() {
+    let path = std::env::temp_dir().join(format!("lin_json_order_{}.json", std::process::id()));
+    fs::write(&path, r#"{"zoe": 1, "adam": {"b": 2, "a": 3}, "10": 4, "2": [{"y": 5, "x": 6}], "zoe": 9}"#).unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ readJson }} from "std/fs"
+import {{ toJson }} from "std/json"
+import {{ keys }} from "std/object"
+val show = (v: AnyVal) =>
+  print(toString(v))
+  print(toJson(v))
+show(readJson("{}"))
+"#,
+        path.display()
+    ));
+    let _ = fs::remove_file(&path);
+    assert_eq!(
+        out,
+        vec![
+            r#"{"zoe": 9, "adam": {"b": 2, "a": 3}, "10": 4, "2": [{"y": 5, "x": 6}]}"#,
+            r#"{"zoe":9,"adam":{"b":2,"a":3},"10":4,"2":[{"y":5,"x":6}]}"#
+        ]
+    );
+}
+
+/// The typed decoders list a map's keys as `readJson` does.
+#[test]
+fn test_a_decoded_json_map_keeps_document_order() {
+    let keys: Vec<String> = (0..5000).map(|i| format!("k{}", (i * 7919) % 5000)).collect();
+    let body = keys.iter().enumerate().map(|(i, k)| format!("\"{k}\":{i}")).collect::<Vec<_>>().join(",");
+    let doc = format!("{{{body},\"k0\":-1}}");
+    let expected = doc.replace("\"k0\":0,", "\"k0\":-1,").replace(",\"k0\":-1}", "}");
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("lin_json_map_{}.json", std::process::id()));
+    fs::write(&path, &doc).unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readJson }} from "std/fs"
+import {{ fromJson, toJson }} from "std/json"
+type Counts = {{ String: Int32 }}
+val show = (m: Counts | Error) =>
+  match m
+    is Error => print("error")
+    else => print(toJson(m))
+show(fromJson(Counts, readJson("{path}")))
+val tree = readJson("{path}")
+show(fromJson(Counts, tree))
+"#,
+        path = path.display()
+    ));
+    let _ = fs::remove_file(&path);
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().all(|line| *line == expected), "{}", &out[0][..200]);
+}
+
+/// A key set listed in more orders than have record descriptors keeps each document's order.
+#[test]
+fn test_json_objects_with_one_key_set_in_many_orders_keep_each_order() {
+    let names = ["a", "b", "c", "d", "e"];
+    let mut orders: Vec<Vec<&str>> = vec![vec![]];
+    for _ in 0..names.len() {
+        orders = orders
+            .iter()
+            .flat_map(|o| names.iter().filter(|n| !o.contains(n)).map(|n| [o.as_slice(), &[*n]].concat()))
+            .collect();
+    }
+    let object = |o: &Vec<&str>| {
+        format!("{{{}}}", o.iter().map(|n| format!("\"{n}\":\"{n}\"")).collect::<Vec<_>>().join(","))
+    };
+    let doc = format!("[{}]", orders.iter().map(object).collect::<Vec<_>>().join(","));
+    let path = std::env::temp_dir().join(format!("lin_json_orders_{}.json", std::process::id()));
+    fs::write(&path, &doc).unwrap();
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ readJson }} from "std/fs"
+import {{ toJson }} from "std/json"
+print(toJson(readJson("{}")))
+"#,
+        path.display()
+    );
+    assert_eq!(run(&src), vec![doc.clone()]);
+    // The orders past the limit are maps, which are freed with the value: what stays allocated after
+    // the first read does not grow with later reads.
+    let repeated = |times: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ readJson }} from "std/fs"
+import {{ toJson }} from "std/json"
+import {{ for, range }} from "std/iter"
+range(0, {times}).for(i => print(toJson(readJson("{}"))))
+"#,
+            path.display()
+        )
+    };
+    let once = leak_counts_with_leak_runtime_env(&repeated(1), "json_orders_a", &[]);
+    let often = leak_counts_with_leak_runtime_env(&repeated(4), "json_orders_b", &[]);
+    if let (Some((live_a, _)), Some((live_b, _))) = (once, often) {
+        assert_eq!(live_a, live_b, "a re-read document leaked");
+    }
+    let _ = fs::remove_file(&path);
 }
 
 /// A recursive record is named in the value type of a map that holds it, and packed in the list

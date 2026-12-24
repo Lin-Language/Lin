@@ -1,9 +1,12 @@
-//! `T.fromJson(readJson(path))` as one call.
+//! `T.fromJson(readJson(path))`, and `T.fromJson` of a parsed string, as one call.
 //!
-//! When the parsed tree has no other use, the pair becomes `FromJson { from_file: true }`, which
-//! parses the file straight into `T` (`lin_read_json_typed`) and gives the two-step form's result
-//! for every input. The read moves down to the decode, so only instructions that can neither
-//! observe nor change anything may stand between them.
+//! When the parsed tree has no other use, the pair becomes one `FromJson` that parses straight into
+//! `T` (`lin_read_json_typed`, `lin_parse_json_typed`) and gives the two-step form's result for every
+//! input. A file read moves down to the decode, so only instructions that can neither observe nor
+//! change anything may stand between them.
+//!
+//! The string may be parsed here or by a function that only reads it out of its argument and parses
+//! it, as `parseBody` does; the read is then done in place of the call.
 //!
 //! A target that holds no record or list is left alone: it has no storage to parse into.
 //!
@@ -15,13 +18,16 @@ use lin_check::types::Type;
 use std::collections::HashMap;
 
 const READ_JSON: &str = "std_fs_readJson";
+const PARSE_JSON: &str = "lin_parse_json";
 
 pub fn run(module: &mut LinModule) {
     if std::env::var("LIN_NO_JSON_SOURCE_FUSE").is_ok() {
         return;
     }
+    let parsers: HashMap<FuncId, FieldParse> =
+        module.functions.iter().filter_map(|f| Some((f.id, field_parse(f)?))).collect();
     for func in &mut module.functions {
-        run_fn(func);
+        run_fn(func, &parsers);
     }
 }
 
@@ -37,7 +43,72 @@ fn inert(instr: &Instruction) -> bool {
     )
 }
 
-fn run_fn(func: &mut LinFunction) {
+/// The body of a function that reads a string out of its one argument and returns it parsed: the
+/// read, and the constant it takes as its key.
+struct FieldParse {
+    key: Option<Instruction>,
+    read: Instruction,
+}
+
+fn field_parse(func: &LinFunction) -> Option<FieldParse> {
+    let ([block], [(param, _)]) = (func.blocks.as_slice(), func.params.as_slice()) else { return None };
+    let mut body = block.instructions.iter().filter(|i| !matches!(i, Instruction::DebugDeclare { .. }));
+    let mut next = body.next()?;
+    let key = matches!(next, Instruction::Const { .. }).then(|| next.clone());
+    if key.is_some() {
+        next = body.next()?;
+    }
+    let (text, object) = match next {
+        Instruction::FieldGet { dst, object, result_ty: Type::Str, .. } if key.is_none() => (*dst, *object),
+        Instruction::Index { dst, object, key: at, result_ty: Type::Str, .. }
+            if matches!(&key, Some(Instruction::Const { dst: k, .. }) if k == at) =>
+        {
+            (*dst, *object)
+        }
+        _ => return None,
+    };
+    let read = next.clone();
+    let Some(Instruction::Call { dst: tree, callee: CallTarget::Named(name), args, .. }) = body.next() else { return None };
+    let returned = matches!(&block.terminator, Terminator::Return(Some(t)) if t == tree);
+    (object == *param && name == PARSE_JSON && args.as_slice() == [text] && body.next().is_none() && returned)
+        .then_some(FieldParse { key, read })
+}
+
+/// The instructions that read in a caller, from `object`, what `parse` reads, and the temp they set.
+fn read_in_place(func: &mut LinFunction, parse: &FieldParse, object: Temp) -> (Vec<Instruction>, Temp) {
+    let mut fresh = |ty: Type| {
+        let t = Temp(func.temp_count);
+        func.temp_count += 1;
+        func.temp_types.insert(t, ty);
+        t
+    };
+    let text = fresh(Type::Str);
+    let mut read = parse.read.clone();
+    let mut out = Vec::new();
+    match &mut read {
+        Instruction::FieldGet { dst, object: from, .. } => (*dst, *from) = (text, object),
+        Instruction::Index { dst, object: from, key: at, key_ty, .. } => {
+            let Some(mut constant) = parse.key.clone() else { unreachable!("an index has a constant key") };
+            let k = fresh(key_ty.clone());
+            let Instruction::Const { dst: key_dst, .. } = &mut constant else { unreachable!("the key is a constant") };
+            *key_dst = k;
+            out.push(constant);
+            (*dst, *from, *at) = (text, object, k);
+        }
+        _ => unreachable!("`field_parse` takes these two reads"),
+    }
+    out.push(read);
+    (out, text)
+}
+
+/// The parse that produced the value a decode takes.
+enum Parse {
+    File(Temp),
+    Text(Temp),
+    Field(FuncId, Temp),
+}
+
+fn run_fn(func: &mut LinFunction, parsers: &HashMap<FuncId, FieldParse>) {
     let mut uses: HashMap<Temp, usize> = HashMap::new();
     let mut releases: HashMap<Temp, usize> = HashMap::new();
     for block in &func.blocks {
@@ -55,18 +126,28 @@ fn run_fn(func: &mut LinFunction) {
     }
 
     let mut fused: Vec<Temp> = Vec::new();
-    for block in &mut func.blocks {
+    for at in 0..func.blocks.len() {
         let mut i = 0;
-        while i < block.instructions.len() {
-            if let Some((read, path, tree)) = read_before(&block.instructions, i) {
+        while i < func.blocks[at].instructions.len() {
+            if let Some((read, parse, tree)) = parse_before(&func.blocks[at].instructions, i, parsers) {
                 if uses.get(&tree).copied().unwrap_or(0) == 1 + releases.get(&tree).copied().unwrap_or(0) {
-                    if let Instruction::CallIntrinsic { intrinsic: Intrinsic::FromJson { from_file, .. }, args, .. } =
+                    let (in_place, argument, from) = match parse {
+                        Parse::File(path) => (Vec::new(), path, JsonSource::File),
+                        Parse::Text(text) => (Vec::new(), text, JsonSource::Text),
+                        Parse::Field(parser, object) => {
+                            let (in_place, text) = read_in_place(func, &parsers[&parser], object);
+                            (in_place, text, JsonSource::Text)
+                        }
+                    };
+                    let block = &mut func.blocks[at];
+                    if let Instruction::CallIntrinsic { intrinsic: Intrinsic::FromJson { source, .. }, args, .. } =
                         &mut block.instructions[i]
                     {
-                        *from_file = true;
-                        args[0] = path;
+                        *source = from;
+                        args[0] = argument;
                     }
-                    block.instructions.remove(read);
+                    i = i + in_place.len();
+                    block.splice_instructions(read..=read, in_place);
                     fused.push(tree);
                     continue;
                 }
@@ -78,16 +159,23 @@ fn run_fn(func: &mut LinFunction) {
         return;
     }
     for block in &mut func.blocks {
-        block.instructions.retain(|instr| {
+        block.retain_instructions(|instr| {
             !matches!(instr, Instruction::Release { val, .. } | Instruction::DebugDeclare { temp: val, .. } if fused.contains(val))
         });
     }
 }
 
-/// For a decode at `at`, the index of the `readJson` call that feeds it, its path and its result.
-fn read_before(instructions: &[Instruction], at: usize) -> Option<(usize, Temp, Temp)> {
-    let Instruction::CallIntrinsic { intrinsic: Intrinsic::FromJson { target, view: false, from_file: false, .. }, args, .. } =
-        &instructions[at]
+/// For a decode at `at`, the index of the call that parsed its value, what it parsed and its result.
+fn parse_before(
+    instructions: &[Instruction],
+    at: usize,
+    parsers: &HashMap<FuncId, FieldParse>,
+) -> Option<(usize, Parse, Temp)> {
+    let Instruction::CallIntrinsic {
+        intrinsic: Intrinsic::FromJson { target, view: false, source: JsonSource::Value, .. },
+        args,
+        ..
+    } = &instructions[at]
     else {
         return None;
     };
@@ -97,8 +185,15 @@ fn read_before(instructions: &[Instruction], at: usize) -> Option<(usize, Temp, 
     let tree = *args.first()?;
     for read in (0..at).rev() {
         match &instructions[read] {
-            Instruction::Call { dst, callee: CallTarget::Named(name), args, .. } if *dst == tree => {
-                return (name == READ_JSON && args.len() == 1).then(|| (read, args[0], tree));
+            Instruction::Call { dst, callee, args, .. } if *dst == tree => {
+                let [argument] = args.as_slice() else { return None };
+                let parse = match callee {
+                    CallTarget::Named(name) if name == READ_JSON => Parse::File(*argument),
+                    CallTarget::Named(name) if name == PARSE_JSON => Parse::Text(*argument),
+                    CallTarget::Direct(id) if parsers.contains_key(id) => Parse::Field(*id, *argument),
+                    _ => return None,
+                };
+                return Some((read, parse, tree));
             }
             other if inert(other) => {}
             _ => return None,

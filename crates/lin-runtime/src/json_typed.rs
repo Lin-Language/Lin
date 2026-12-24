@@ -10,12 +10,11 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
 use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
-use serde::Deserialize;
 
 use crate::array::LinArray;
 use crate::decode::{
@@ -204,7 +203,7 @@ impl<'de> DeserializeSeed<'de> for Value<'_> {
         unsafe {
             match self.parser.shape(self.node, self.layout) {
                 Shape::Other if self.layout.is_null() => d.deserialize_any(Shared(self)),
-                Shape::Other => self.tree(serde_json::Value::deserialize(d)?),
+                Shape::Other => self.tree(Dynamic.deserialize(d)?),
                 Shape::Sum | Shape::Union => d.deserialize_any(Shared(self)),
                 _ => d.deserialize_any(self),
             }
@@ -213,8 +212,8 @@ impl<'de> DeserializeSeed<'de> for Value<'_> {
 }
 
 impl Value<'_> {
-    unsafe fn tree<E: serde::de::Error>(self, tree: serde_json::Value) -> Result<Owned, E> {
-        let value = Owned::unbox(crate::json::json_to_tagged(&tree));
+    /// A value parsed as `readJson` parses it, then decoded as `fromJson` decodes it.
+    unsafe fn tree<E: serde::de::Error>(self, value: Owned) -> Result<Owned, E> {
         self.parser.finish(value, self.node, self.layout, self.in_map)
     }
 
@@ -234,8 +233,7 @@ impl Value<'_> {
             let Some(i) = found else {
                 // An object that may be an `Error` is returned as it is, not decoded.
                 if self.top && key == "type" {
-                    let tree: serde_json::Value = map.next_value()?;
-                    if tree == "error" {
+                    if is_text(&map.next_value_seed(Dynamic)?, "error") {
                         return Err(A::Error::custom("an Error"));
                     }
                 } else {
@@ -324,17 +322,16 @@ impl Value<'_> {
 impl Value<'_> {
     unsafe fn keyed<'de, A: MapAccess<'de>>(self, node: usize, mut map: A) -> Result<Owned, A::Error> {
         let part = layout_children(self.layout)[0].layout;
-        // The tree `readJson` builds orders keys by their bytes and keeps a repeated key's last value.
-        let mut entries = BTreeMap::new();
+        let out = empty_map();
         while let Some(key) = map.next_key_seed(Key)? {
             let value = map.next_value_seed(self.parser.value(node, part, true))?;
-            entries.insert(key, value);
+            map_insert(&out, &key, &value);
         }
         // An object that may be an `Error` is returned as it is, not decoded.
-        if self.top && entries.get("type").is_some_and(|v| is_text(v, "error")) {
+        if self.top && is_error_map(&out) {
             return Err(A::Error::custom("an Error"));
         }
-        Ok(map_of(entries))
+        Ok(out)
     }
 }
 
@@ -342,14 +339,22 @@ unsafe fn is_text(value: &Owned, text: &str) -> bool {
     value.0.tag == TAG_STR && (*(value.0.payload as *const crate::string::LinString)).as_str() == text
 }
 
-unsafe fn map_of(entries: BTreeMap<Cow<'_, str>, Owned>) -> Owned {
-    let map = crate::map::lin_map_alloc(entries.len() as u32, KEY_KIND_STRING);
-    for (key, value) in &entries {
-        let key = crate::fs::make_string(key);
-        crate::map::lin_map_set(map, key, value.ptr());
-        crate::string::lin_string_release(key);
-    }
-    Owned::new(TAG_MAP, map as u64)
+unsafe fn empty_map() -> Owned {
+    Owned::new(TAG_MAP, crate::map::lin_map_alloc(0, KEY_KIND_STRING) as u64)
+}
+
+/// A repeated key keeps its first position and takes the last value.
+unsafe fn map_insert(map: &Owned, key: &str, value: &Owned) {
+    let key = crate::fs::make_string(key);
+    crate::map::lin_map_set(map.0.payload as *mut crate::map::LinMap, key, value.ptr());
+    crate::string::lin_string_release(key);
+}
+
+unsafe fn is_error_map(map: &Owned) -> bool {
+    let key = crate::fs::make_string("type");
+    let value = crate::map::map_value(map.0.payload as *const crate::map::LinMap, key);
+    crate::string::lin_string_release(key);
+    value.is_some_and(|value| value.tag == TAG_STR && (*(value.payload as *const crate::string::LinString)).as_str() == "error")
 }
 
 /// Records, lists and maps parsed directly; any other JSON value here is a mismatch or `null`.
@@ -384,8 +389,8 @@ struct Shared<'p>(Value<'p>);
 
 impl Shared<'_> {
     fn tree_of_map<'de, A: MapAccess<'de>>(self, map: A) -> Result<Owned, A::Error> {
-        let tree = serde_json::Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
-        unsafe { self.0.tree(tree) }
+        let value = Dynamic.visit_map(map)?;
+        unsafe { self.0.tree(value) }
     }
 
     fn scalar<E: serde::de::Error>(self, value: Owned) -> Result<Owned, E> {
@@ -442,14 +447,14 @@ impl<'de> Visitor<'de> for Shared<'_> {
                 }
                 _ => return self.tree_of_map(map),
             }
-            let mut entries = BTreeMap::new();
+            let entries = empty_map();
             while let Some(key) = map.next_key_seed(Key)? {
-                entries.insert(key, map.next_value_seed(Dynamic)?);
+                map_insert(&entries, &key, &map.next_value_seed(Dynamic)?);
             }
-            if self.0.top && entries.get("type").is_some_and(|v| is_text(v, "error")) {
+            if self.0.top && is_error_map(&entries) {
                 return Err(A::Error::custom("an Error"));
             }
-            self.scalar(map_of(entries))
+            self.scalar(entries)
         }
     }
 
@@ -460,8 +465,8 @@ impl<'de> Visitor<'de> for Shared<'_> {
                     return Value { node, layout, ..self.0 }.visit_seq(seq);
                 }
             }
-            let tree = serde_json::Value::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
-            self.0.tree(tree)
+            let value = Dynamic.visit_seq(seq)?;
+            self.0.tree(value)
         }
     }
 }
@@ -512,15 +517,72 @@ impl<'de> Visitor<'de> for Dynamic {
         Ok(unsafe { Owned::new(TAG_STR, crate::fs::make_string(v) as u64) })
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Owned, A::Error> {
-        let tree = serde_json::Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
-        Ok(unsafe { Owned::unbox(crate::json::json_to_tagged(&tree)) })
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Owned, A::Error> {
+        let mut entries: Vec<(Cow<'de, str>, Owned)> = Vec::new();
+        while let Some(key) = map.next_key_seed(Key)? {
+            entries.push((key, map.next_value_seed(Dynamic)?));
+        }
+        keep_first_positions(&mut entries);
+        // The record takes over each value's reference.
+        let fields: Vec<(Cow<str>, TaggedVal)> = entries
+            .into_iter()
+            .map(|(key, value)| (key, unsafe { std::ptr::read(&std::mem::ManuallyDrop::new(value).0) }))
+            .collect();
+        let (tag, payload) = unsafe { crate::json::object_from_entries(&fields) };
+        Ok(Owned::new(tag, payload))
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Owned, A::Error> {
-        let tree = serde_json::Value::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
-        Ok(unsafe { Owned::unbox(crate::json::json_to_tagged(&tree)) })
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Owned, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(Dynamic)? {
+            items.push(item);
+        }
+        unsafe {
+            let array = crate::array::lin_array_alloc(items.len().max(4) as u64);
+            for item in items {
+                // The array takes over the payload's reference.
+                crate::array::lin_array_push_tagged(array, std::mem::ManuallyDrop::new(item).ptr() as *const u8);
+            }
+            Ok(Owned::new(TAG_ARRAY, array as u64))
+        }
     }
+}
+
+/// Leave one entry for each key: in the place where the key first came, with its last value.
+fn keep_first_positions(entries: &mut Vec<(Cow<'_, str>, Owned)>) {
+    let repeated = if entries.len() <= 16 {
+        entries.iter().enumerate().any(|(i, e)| entries[..i].iter().any(|earlier| earlier.0 == e.0))
+    } else {
+        let mut seen = HashSet::with_capacity(entries.len());
+        !entries.iter().all(|e| seen.insert(&*e.0))
+    };
+    if !repeated {
+        return;
+    }
+    let mut at: HashMap<Cow<str>, usize> = HashMap::new();
+    let mut kept: Vec<(Cow<str>, Owned)> = Vec::new();
+    for (key, value) in entries.drain(..) {
+        match at.get(&key) {
+            Some(&i) => kept[i].1 = value,
+            None => {
+                at.insert(key.clone(), kept.len());
+                kept.push((key, value));
+            }
+        }
+    }
+    *entries = kept;
+}
+
+/// The text of one JSON document as an owned boxed value, null for `null`.
+pub(crate) unsafe fn parse_dynamic(content: &str) -> Result<*mut u8, serde_json::Error> {
+    let mut de = serde_json::Deserializer::from_str(content);
+    let value = Dynamic.deserialize(&mut de)?;
+    de.end()?;
+    if value.0.tag == TAG_NULL {
+        return Ok(std::ptr::null_mut());
+    }
+    let value = std::mem::ManuallyDrop::new(value);
+    Ok(alloc_tagged(value.0.tag, value.0.payload))
 }
 
 /// A field value: `null` is left for the record to judge.
@@ -643,6 +705,18 @@ unsafe fn parse(content: &str, desc: *const u8, layout: *const Layout) -> Option
     }
     let value = std::mem::ManuallyDrop::new(value);
     Some(alloc_tagged(value.0.tag, value.0.payload))
+}
+
+/// `lin_from_json_typed(lin_parse_json(text), desc, layout)`.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_parse_json_typed(text: *const u8, desc: *const u8, layout: *const Layout) -> *mut u8 {
+    if let Some(value) = crate::fs::resolve_lin_str(text).and_then(|content| parse(&content, desc, layout)) {
+        return value;
+    }
+    let tree = crate::json::lin_parse_json(text);
+    let out = crate::typed_decode::lin_from_json_typed(tree, desc, layout);
+    lin_tagged_release(tree);
+    out
 }
 
 /// `lin_from_json_typed(lin_fs_read_json(path), desc, layout)`.

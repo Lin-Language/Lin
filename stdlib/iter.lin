@@ -94,7 +94,7 @@ val whileLoop = (f: () => Boolean): Null =>
 // Build the ascending integer sequence `[start, start+1, …, end-1]` (half-open; empty if `start >= end`).
 // @param start  the first value (inclusive).
 // @param end    the upper bound (exclusive).
-// @returns an `Int32[]` of the range.
+// @returns an `Iterator<Int32>` of the range.
 // @example range(0, 5).for(i => print(i))    // 0 1 2 3 4
 // @example range(1, 6).map(i => i * i)        // [1, 4, 9, 16, 25]
 export val range = (start: Int64, end: Int64) =>
@@ -257,12 +257,11 @@ export val findMap = <T, U>(arr: Stream<T>, f: (T, Int32) => U | Null): U | Null
   lin_stream_find(lin_stream_map(arr, f), x => x != null)
 
 // Map each item with a function that can fail, stopping at the first `Error`.
-// Build the error with `error("...")`.
 // @param arr  an Array, Iterator, or Stream of `T`.
 // @param f    `(item, index?) => U | Error`; `f` is not called again after returning an `Error`.
 // @returns a `U[]` of every result, or the first `Error`: `f`'s, or over a Stream a read fault.
 // @example [1, 2, 3].tryMap(x => x * 2)   // [2, 4, 6]
-// @example [1, 2, 3].tryMap(x => if x > 2 then error("too big: ${x}") else x)   // { "type": "error", "message": "too big: 3" }
+// @example [1, 2, 3].tryMap(x => if x > 2 then { "type": "error", "message": "too big: ${x}" } else x)   // { "type": "error", "message": "too big: 3" }
 export val tryMap = <T, U>(arr: T[] | Iterator | Stream, f: (T, Int32) => U | Error): U[] | Error =>
   val result: U[] = []
   var failure: Error | Null = null

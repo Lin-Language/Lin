@@ -4863,12 +4863,12 @@ print(loop(0, 3000000, 0))
 }
 
 /// Conversion-table ownership cross-check (stage 5c): an `AnyVal` array element bound to a record slot (`val nx: T = arr[j]`) is projected into a fresh struct. The conversion result is a fresh +1 the
-/// bind did not register, so every evaluation leaked one allocation; at the 60 MB cap a leak over
-/// 3M iterations aborts the program.
+/// bind did not register, so every evaluation leaked one allocation.
 #[cfg(target_os = "linux")]
 #[test]
 fn test_anyval_element_bound_to_record_does_not_leak() {
-    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+    let prog = |calls: u32| {
+        r##"import { print } from "std/io"
 import { push } from "std/array"
 type T = { "a": Int32, "b": Int32 }
 val scan = (arr: AnyVal, j: Int32, n: Int32, cur: T | Null): Int32 =>
@@ -4891,9 +4891,12 @@ val once = (i: Int32): Int32 =>
 val loop = (i: Int32, n: Int32, acc: Int32): Int32 =>
   return if i >= n then acc
   else loop(i + 1, n, acc + once(i))
-print(loop(0, 3000000, 0))
-"##, FLAT_NULLABLE_VMEM_CAP_KB);
-    assert_eq!(out, vec!["1500000"]);
+print(loop(0, CALLS, 0))
+"##
+        .replace("CALLS", &calls.to_string())
+    };
+    assert_eq!(run(&prog(1000)), vec!["500"]);
+    assert_no_per_call_leak(prog, "anyval_element_bound_to_record");
 }
 
 /// Conversion-table ownership cross-check (stage 5c): a `{v, s} | Null` record bound to a `{s} | Null` slot is re-laid-out into a fresh struct. The conversion result is a fresh +1 the
@@ -6513,7 +6516,8 @@ fn test_read_stream_pipelines_do_not_leak_stream_node() {
     // call arg ("moved into the callee") although every runtime stream op only borrows it. Also covers
     // the generic `collect`'s `match r is Error => r else => out` result (an unowned match-merge box
     // plus an unbalanced cross-block RC-elision) on both the Ok and Error paths.
-    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+    let prog = |calls: u32| {
+        r#"import { print } from "std/io"
 import { range, for, map } from "std/iter"
 import { readStream, collect, readText, lines, drain } from "std/stream"
 import { length } from "std/array"
@@ -6544,10 +6548,13 @@ val f5 = (): Int32 =>
     is Error => 1
     else => 0
 var t = 0
-range(0, 400000).for(i => t = t + f1() + f2() + f3() + f4() + f5())
+range(0, CALLS).for(i => t = t + f1() + f2() + f3() + f4() + f5())
 print(t)
-"#);
-    assert_eq!(output, vec!["800000"]);
+"#
+        .replace("CALLS", &calls.to_string())
+    };
+    assert_eq!(run_rc_strict(&prog(100)), vec!["200"]);
+    assert_no_per_call_leak(prog, "read_stream_pipelines");
 }
 
 // --- Stage 6 (PERFORMANCE.md § Captured var cells): captured-var cells are refcounted; closure env / branch / reduce leaks ---
@@ -7224,19 +7231,22 @@ print(total)
 fn test_anyval_to_flat_array_param_does_not_leak() {
     // #309: an `AnyVal` argument coerced to a flat-array parameter (`lin_array_as_flat`: a +1
     // reference, or a converted copy when the element kind differs) was never released, leaking one
-    // array per call. The Int32[] -> UInt8[] conversion builds a 2000-byte copy each call: 100k calls
-    // under the memory cap fail if the copy is not reclaimed.
-    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+    // array per call. The Int32[] -> UInt8[] conversion builds a 2000-byte copy each call.
+    let prog = |calls: u32| {
+        r#"import { print } from "std/io"
 import { map, for, range } from "std/iter"
 val total = (b: UInt8[]): Int32 => b[0] + b[1999]
 val big: AnyVal = range(0, 2000).map(i => i % 200)
 var acc = 0
-range(0, 100000).for(i =>
+range(0, CALLS).for(i =>
   acc = acc + total(big)
 )
 print(acc)
-"#);
-    assert_eq!(output, vec!["19900000"]);
+"#
+        .replace("CALLS", &calls.to_string())
+    };
+    assert_eq!(run_rc_strict(&prog(100)), vec!["19900"]);
+    assert_no_per_call_leak(prog, "anyval_to_flat_array_param");
 }
 
 #[test]
@@ -7264,14 +7274,18 @@ fn test_self_tail_call_anyval_to_flat_array_does_not_leak() {
     // #309 follow-up: a self-tail-call passing a fresh `AnyVal` to a flat-array parameter recorded
     // an escape alias between the converted array and the source box, so the box was kept across the
     // back-edge and leaked every iteration.
-    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+    let prog = |calls: u32| {
+        r#"import { print } from "std/io"
 import { map, range } from "std/iter"
 val mkAny = (): AnyVal => range(0, 2000).map(i => i % 200)
 val go = (b: UInt8[], n: Int32): Int32 =>
   return if n == 0 then b[0] else go(mkAny(), n - 1)
-print(go(mkAny(), 100000))
-"#);
-    assert_eq!(output, vec!["0"]);
+print(go(mkAny(), CALLS))
+"#
+        .replace("CALLS", &calls.to_string())
+    };
+    assert_eq!(run_rc_strict(&prog(100)), vec!["0"]);
+    assert_no_per_call_leak(prog, "self_tail_call_anyval_to_flat_array");
 }
 
 #[test]
@@ -7343,7 +7357,8 @@ match x
 #[cfg(target_os = "linux")]
 #[test]
 fn test_field_write_repr_change_does_not_leak_stage8() {
-    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+    let prog = |calls: u32| {
+        r##"import { print } from "std/io"
 import { range, for } from "std/iter"
 
 type Pt = { "x": Int32, "y": Int32 }
@@ -7354,15 +7369,18 @@ val j: AnyVal = { "x": 1, "y": 2 }
 val a: AnyVal = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
 val s: AnyVal = "str"
 var t = 0
-range(0, 3000000).for(i =>
+range(0, CALLS).for(i =>
   if j is Pt then
     n["opt"] = j
   n["xs"] = a
   t = t + 1
 )
 print(t)
-"##, FLAT_NULLABLE_VMEM_CAP_KB);
-    assert_eq!(out, vec!["3000000"]);
+"##
+        .replace("CALLS", &calls.to_string())
+    };
+    assert_eq!(run(&prog(1000)), vec!["1000"]);
+    assert_no_per_call_leak(prog, "field_write_repr_change");
 }
 
 /// Stage 8 (#327 review): the by-name projection of a sum-typed field (`sumnode_project_from_boxed`)
@@ -7371,14 +7389,15 @@ print(t)
 #[cfg(target_os = "linux")]
 #[test]
 fn test_by_name_projection_of_a_sum_field_does_not_leak_stage8() {
-    let out = run_with_vmem_cap_kb(r##"import { print } from "std/io"
+    let prog = |calls: u32| {
+        r##"import { print } from "std/io"
 import { toString } from "std/string"
 import { range, for } from "std/iter"
 
 type Dice = 1 | 2 | 3
 type Shape = { "kind": "c", "r": Int32 } | { "kind": "s", "w": Int32, "h": Int32 }
 type Odd = { "d": Dice, "shape": Shape, "n": Int32 }
-type Wide = { "n": Int32, "extra": String, "shape": Shape, "d": Dice, "any": AnyVal, "tag": String | Null }
+type Wide = { "n": Int32, "extra": String, "shape": AnyVal, "d": Dice, "any": AnyVal, "tag": String | Null }
 
 val probe = (j: AnyVal): Int32 =>
   return match j
@@ -7389,10 +7408,13 @@ val w: Wide = { "n": 5, "extra": "e", "shape": { "kind": "s", "w": 1, "h": 2 }, 
 val jw: AnyVal = w
 print(probe(jw))
 var t: Int32 = 0
-range(0, 3000000).for(i => t = t + probe(jw))
+range(0, CALLS).for(i => t = t + probe(jw))
 print(t)
-"##, FLAT_NULLABLE_VMEM_CAP_KB);
-    assert_eq!(out, vec!["17", "51000000"]);
+"##
+        .replace("CALLS", &calls.to_string())
+    };
+    assert_eq!(run(&prog(1000)), vec!["17", "17000"]);
+    assert_no_per_call_leak(prog, "by_name_sum_field");
 }
 
 /// #326: writes through `rows[i]` in a loop (strings, sums, nullable records, AnyVal, int-literal unions,
@@ -12841,6 +12863,32 @@ fn test_passing_a_tuple_to_a_list_parameter_does_not_leak() {
     );
 }
 
+#[test]
+fn test_a_sort_by_columns_leaks_nothing_even_when_its_key_faults() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { for, range, map, take } from "std/iter"
+import { sortBy } from "std/array"
+import { toString } from "std/string"
+
+val xs = range(0, 12).map(i => "v${i % 5}")
+val none: Int32[] = []
+range(0, {N}).for(i =>
+  val whole = xs.sortBy(s => ["k${s}", s])
+  val front = xs.sortBy(s => ["k${s}", s]).take(2)
+  val p = async(() => xs.sortBy(s => ["k${s}", if s == "v4" then none[i] else 0]))
+  val r = await(p)
+  print("${whole[0]} ${front[1]}")
+)
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "sort_by_columns",
+    )
+}
+
 /// #1316: `std/test` catches a fault in a test body; under a sanitiser the unwound frames release what they hold, and
 /// a `withLock` lock is free for the next test.
 #[test]
@@ -12921,6 +12969,67 @@ print("done ${xs[0]}")
         },
         "sort_fault",
     );
+}
+
+#[test]
+fn test_a_member_test_by_layout_leaks_nothing() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { toString } from "std/string"
+
+type Trip = { "origin": String, "trip": String, "calls": Int32[] }
+type Walk = { "origin": String, "duration": Int32, "start": Int32 }
+type Leg = Trip | Walk
+
+val tests = (leg: Leg): String => "${toString(leg is Walk)} ${toString(leg is Trip)}"
+
+range(0, {N}).for(i =>
+  val trip: Leg = { "origin": "a${toString(i)}", "trip": "t", "calls": [i] }
+  val wider = { "origin": "b", "duration": i, "start": 1, "note": "n${toString(i)}" }
+  val walk: Leg = wider
+  print("${tests(trip)} ${tests(walk)}")
+)
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "member_test_by_layout",
+    )
+}
+
+#[test]
+fn test_a_union_field_loaded_from_its_slot_leaks_nothing() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { toString, join } from "std/string"
+import { length } from "std/array"
+
+type A = { "name": String, "tags": String[], "in": { "v": String }, "a": Int32 }
+type B = { "name": String, "tags": String[], "in": { "v": String }, "b": String }
+type U = A | B
+
+val show = (u: U): String =>
+  val name = u["name"]
+  val tags = u["tags"]
+  val inner = u["in"]
+  u["name"] = "other"
+  u["tags"] = []
+  u["in"] = { "v": "gone" }
+  return "${name} ${tags.join(",")} ${inner["v"]} ${u["name"]}"
+
+range(0, {N}).for(i =>
+  val a: U = { "name": "a${toString(i)}", "tags": ["t${toString(i)}"], "in": { "v": "v${toString(i)}" }, "a": i }
+  val b: U = { "name": "b", "tags": [], "in": { "v": "w" }, "b": "x${toString(i)}" }
+  print("${show(a)} ${show(b)}")
+)
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "union_field_from_slot",
+    )
 }
 
 /// A fold takes a reference of its own to a seed the function goes on using.
@@ -13054,4 +13163,65 @@ print("done")
         },
         "try_map_fault",
     );
+}
+
+#[test]
+fn test_a_record_sort_whose_comparator_writes_keeps_or_faults_leaks_nothing() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { for, range, map } from "std/iter"
+import { sort, push, pop } from "std/array"
+import { toString } from "std/string"
+
+type P = { "id": Int32, "name": String }
+val xs = range(0, 12).map((i): P => { "id": i % 5, "name": "v${toString(i)}" })
+val none: Int32[] = []
+range(0, {N}).for(i =>
+  val kept: P[] = []
+  val s = xs.sort((a, b) =>
+    kept.push(a)
+    return a["id"] - b["id"])
+  val w: P[] = range(0, 12).map((j): P => { "id": j % 5, "name": "w${toString(j)}" })
+  val t = w.sort((a, b) =>
+    w.pop()
+    w[0] = { "id": i, "name": "new${toString(i)}" }
+    a["name"] = "${a["id"]}"
+    return a["id"] - b["id"])
+  val own = xs.map(x => x)
+  val p = async(() => own.sort((a, b) => if a["name"] == "v7" then none[i] else a["id"] - b["id"]))
+  val r = await(p)
+  print("${s[0]["name"]} ${kept[1]["name"]} ${t[11]["name"]}")
+)
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "record_sort_borrows",
+    )
+}
+
+#[test]
+fn test_a_search_that_leaves_early_releases_its_element() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { for, range, map, some, every } from "std/iter"
+import { toString } from "std/string"
+
+val words = range(0, 6).map(i => "w${toString(i)}")
+val any: AnyVal = words
+range(0, {N}).for(i =>
+  val built = words.map(w => "${w}x")
+  val a = built.some(w => w == "w2x")
+  val b = built.every(w => w != "w3x")
+  match any
+    is String[] => print("${toString(a)} ${toString(b)} ${toString(any.some(w => w == "w1"))}")
+    else => print("no")
+)
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "search_leaves_early",
+    )
 }

@@ -295,6 +295,9 @@ impl<'ctx> Codegen<'ctx> {
             if nkind == Self::NKIND_SEALED && Self::sealed_fields(fty).is_some() {
                 nkind |= lin_common::tags::NKIND_NOT_NULL;
             }
+            if !k.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+                nkind |= lin_common::tags::NKIND_PLAIN_NAME;
+            }
             // u32 offset
             members.push(i32_ty.const_int(off, false).into());
             member_tys.push(i32_ty.into());
@@ -1101,7 +1104,11 @@ impl<'ctx> Codegen<'ctx> {
                 }
             }
         }
-        let obj = self.alloc_obj_inline_header(total.max(Self::SEALED_HEADER), desc, Some(named_desc), &plain_slots, "sealed_obj", dest);
+        // A `dest` is a shell whose header the caller wrote and whose payload it zeroed.
+        let obj = match dest {
+            Some(d) => d,
+            None => self.alloc_obj_inline_header(total.max(Self::SEALED_HEADER), desc, Some(named_desc), &plain_slots, "sealed_obj", None),
+        };
         for (name, val, val_ty, already_owned) in field_vals {
             // A literal may carry EXTRA fields beyond the declared sealed shape (width subtyping:
             // `val p: Pt = { x, y, extra }` is well-typed; extras are dropped on assignment). The

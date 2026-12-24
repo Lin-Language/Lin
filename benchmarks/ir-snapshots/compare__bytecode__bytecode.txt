@@ -1,3 +1,3 @@
 __dropSA_H: lin_array_release_elem=1 lin_sumnode_free=1 lin_sumnode_release_deep=1
 arrayAllocateFilled$Int64: lin_flat_array_alloc_filled_i64=1
-main: lin_args_init=1 lin_array_alloc_d=1 lin_array_push_sumnode_owned=20 lin_array_read_before_init=1 lin_box_str=1 lin_closure_release=1 lin_flat_array_oob_at=18 lin_global_root=3 lin_map_alloc=20 lin_map_release=20 lin_map_set=35 lin_panic=1 lin_string_build_n=1 lin_string_build_parts=1 lin_string_release=3 lin_sumnode_free=20 lin_sumnode_release_deep=20 lin_sumproj_H=20 lin_tagged_free_box=1
+main: lin_args_init=1 lin_array_alloc_d=1 lin_array_push_sumnode_owned=20 lin_array_read_before_init=1 lin_box_str=1 lin_closure_release=1 lin_flat_array_oob_at=18 lin_global_root=3 lin_int_format=1 lin_map_alloc=20 lin_map_release=20 lin_map_set=35 lin_panic=1 lin_string_build_n=1 lin_string_release=3 lin_sumnode_free=20 lin_sumnode_release_deep=20 lin_sumproj_H=20 lin_tagged_free_box=1

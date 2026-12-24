@@ -228,6 +228,8 @@ pub struct Codegen<'ctx> {
     /// Typed-closure-entry signature ids for signatures outside the nibble-encodable set, interned
     /// program-wide (one `Codegen` compiles every module) so equal signatures share an id.
     closure_sig_intern: HashMap<String, u32>,
+    /// Out-of-line boxed closure calls, by the types of the call.
+    boxed_closure_calls: HashMap<String, FunctionValue<'ctx>>,
     /// True if the whole program may spawn an async boundary (it references any of the
     /// concurrency intrinsics). When set, user-emitted Lin functions are NOT marked
     /// `nounwind`: a runtime fault inside an async thunk unwinds through Lin frames to the
@@ -246,6 +248,8 @@ pub struct Codegen<'ctx> {
     scratch_candidates: std::collections::HashSet<lin_ir::ir::Temp>,
     /// Those of them that were read that way: their releases drop the payload and free no box.
     scratch_temps: std::collections::HashSet<lin_ir::ir::Temp>,
+    /// The current function's never-retained record shells (`dps::exclusive_shells`).
+    exclusive_shells: std::collections::HashSet<lin_ir::ir::Temp>,
     /// Set while emitting the `Index` of a candidate, taken by the union element read.
     scratch_request: bool,
     /// The candidates that need no reference of their own (`borrowed_elem_temps`).
@@ -442,6 +446,7 @@ impl<'ctx> Codegen<'ctx> {
             unwind_before_consume: Vec::new(),
             scratch_candidates: Default::default(),
             scratch_temps: Default::default(),
+            exclusive_shells: Default::default(),
             scratch_request: false,
             scratch_borrowed: Default::default(),
             borrow_read: false,
@@ -462,6 +467,7 @@ impl<'ctx> Codegen<'ctx> {
             fault_span: None,
             cls_descriptors: HashMap::new(),
             closure_sig_intern: HashMap::new(),
+            boxed_closure_calls: HashMap::new(),
             cov_import_file_idx: HashMap::new(),
             debug,
             debug_info: None,
@@ -1804,8 +1810,8 @@ impl<'ctx> Codegen<'ctx> {
             // plain boxed union qualify; any other use keeps the box built once at its `Coerce`.
             // Maps boxed temp -> (literal temp, bytes).
             let mut lit_box_cmp: StdMap<lir::Temp, (lir::Temp, String)> = StdMap::new();
+            let mut str_consts: StdMap<lir::Temp, String> = StdMap::new();
             {
-                let mut str_consts: StdMap<lir::Temp, String> = StdMap::new();
                 let mut cands: StdMap<lir::Temp, (lir::Temp, String)> = StdMap::new();
                 for blk in &func.blocks {
                     for ins in &blk.instructions {
@@ -2038,6 +2044,7 @@ impl<'ctx> Codegen<'ctx> {
             // A join's values are stack-held or not as a whole, known before any of them is emitted.
             self.scratch_temps = lin_ir::elem_scratch::join_scratch_temps(func);
             self.scratch_candidates.extend(self.scratch_temps.iter().copied());
+            self.exclusive_shells = lin_ir::dps::exclusive_shells(func);
             let statically_typed = boxed_temps_of_static_type(func);
             let mut unwind_pads: Vec<UnwindPad<'ctx>> = Vec::new();
             self.unwind_owner = Some(llvm_fn);
@@ -2541,7 +2548,7 @@ impl<'ctx> Codegen<'ctx> {
                                 let repr = func.repr_of(*val).clone();
                                 if appended.contains(val) && matches!(ty, Type::Str | Type::StrLit(_)) && v.is_pointer_value() {
                                     self.release_appended_string(v.into_pointer_value(), ty, &repr);
-                                } else {
+                                } else if !(self.exclusive_shells.contains(val) && self.release_shell_fields(v, ty)) {
                                     self.emit_release_repr(v, ty, &repr);
                                 }
                             }
@@ -2909,6 +2916,12 @@ impl<'ctx> Codegen<'ctx> {
                             // A pair meets a boxed parameter (or a box meets a pair parameter) at a call whose
                             // callee the pair analysis could not see into: convert by the callee's convention.
                             let mut fb_shells: Vec<PointerValue<'ctx>> = Vec::new();
+                            // Declared here rather than from its first call's arguments, which may be a pair.
+                            if matches!(callee, CallTarget::Named(name) if name == "lin_value_field_settled") {
+                                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                                let signature = self.context.bool_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false);
+                                self.get_or_declare_fn("lin_value_field_settled", signature);
+                            }
                             {
                                 // Every parameter is borrowed (PERFORMANCE.md § Ownership insertion): the caller keeps its reference across the call.
                                 let (callee_llvm, _convs): (Option<FunctionValue<'ctx>>, Vec<lir::Convention>) = match callee {
@@ -3134,16 +3147,14 @@ impl<'ctx> Codegen<'ctx> {
                                             // first) would declare it `ptr`-returning; the later
                                             // definition reuses that decl via `get_function` but emits
                                             // a `{ i1, i64 }` body → "return type does not match".
-                                            // EXCLUDE `lin_*` runtime intrinsics: those use their
-                                            // native Rust ABI (a nullable scalar is returned BOXED as a
-                                            // `ptr`, e.g. `lin_try_parse_uint32: *mut u8`), NOT the
-                                            // Lin-internal flat-union convention.
+                                            // `has_pair_abi` leaves out the other runtime symbols,
+                                            // which return a union as a boxed `ptr`.
                                             let fn_ty = if matches!(ret_ty, Type::Null | Type::Never) {
                                                 void_ty.fn_type(&param_types, false)
-                                            } else if Self::flat_box_scalar_type(ret_ty).is_some() && !name.starts_with("lin_") {
+                                            } else if Self::flat_box_scalar_type(ret_ty).is_some() && lin_ir::repr::has_pair_abi(name) {
                                                 self.fb_struct_type().fn_type(&param_types, false)
                                             } else if Self::flat_union_scalar_type(ret_ty).is_some()
-                                                && !name.starts_with("lin_")
+                                                && lin_ir::repr::has_pair_abi(name)
                                             {
                                                 self.flat_union_struct_type().fn_type(&param_types, false)
                                             } else {
@@ -3271,12 +3282,12 @@ impl<'ctx> Codegen<'ctx> {
                                             // Typed entry: when the callee's static type is concrete over the v1 set,
                                             // call `(env, T...) -> R` directly if the closure carries the matching
                                             // signature id; any other closure takes the boxed path below.
+                                            let arg_tys: Vec<Type> = args
+                                                .iter()
+                                                .map(|a| func.temp_types.get(a).cloned().unwrap_or(Type::Null))
+                                                .collect();
                                             let typed_arm = {
-                                                let arg_tys_now: Vec<Type> = args
-                                                    .iter()
-                                                    .map(|a| func.temp_types.get(a).cloned().unwrap_or(Type::Null))
-                                                    .collect();
-                                                let sig = self.typed_call_sig(&callee_ty, &arg_tys_now, ret_ty).filter(|_| {
+                                                let sig = self.typed_call_sig(&callee_ty, &arg_tys, ret_ty).filter(|_| {
                                                     // Every argument must already have the LLVM type the typed entry takes.
                                                     let Type::Function { params: cp, ret: cr, .. } = &callee_ty else { return false };
                                                     let want = self.typed_closure_fn_type(cp, cr).get_param_types();
@@ -3318,54 +3329,17 @@ impl<'ctx> Codegen<'ctx> {
                                                 }
                                             };
 
-                                            // Uniform boxed closure-call ABI: env_ptr + one boxed
-                                            // TaggedVal* (ptr) per argument. EVERY function value
-                                            // (capture-less named fn, capturing closure, partial
-                                            // application) is stored as a boxed-ABI wrapper that
-                                            // declares all params `ptr` and unboxes them, so each
-                                            // arg MUST arrive boxed. The IR only boxes args up to
-                                            // the value's *declared* arity (an opaque `Function`
-                                            // declares ONE param), so a multi-arg call through such
-                                            // a value reaches here with later args still concrete —
-                                            // box them so the all-ptr wrapper ABI agrees (otherwise
-                                            // raw bits are reinterpreted as a ptr → garbage /
-                                            // misaligned deref — the wrapper-ABI bug). Already-boxed
-                                            // union/AnyVal args pass through (no double-box).
-                                            let mut fn_param_types: Vec<BasicMetadataTypeEnum> = vec![ptr_ty.into()];
-                                            let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
-                                            let mut owned_arg_boxes: Vec<BasicValueEnum> = Vec::new();
-                                            let mut call_args: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
-                                            for (ai, (av, a_temp)) in arg_vals.iter().zip(args.iter()).enumerate() {
-                                                let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
-                                                let boxed = self.box_arg_for_closure_abi(*av, &arg_ty, Self::closure_param_ty(&callee_ty, ai));
-                                                if Self::is_scalar_boxed_by_abi(&arg_ty) { scalar_arg_shells.push(boxed); }
-                                            else if matches!(arg_ty, Type::Object { .. }) && Self::box_value_yields_fresh_owned(&arg_ty) { owned_arg_boxes.push(boxed); }
-                                                fn_param_types.push(ptr_ty.into());
-                                                call_args.push(boxed.into());
-                                            }
-                                            // Closures use the uniform boxed ABI (return ptr,
-                                            // except void). Call with ptr return, then unbox to ret_ty.
-                                            let returns_void = matches!(ret_ty, Type::Null | Type::Never);
-                                            let fn_ty = if returns_void {
-                                                void_ty.fn_type(&fn_param_types, false)
+                                            // With a typed arm the boxed path is the rare one, and inline it
+                                            // costs the typed call registers. A program with unwind cleanup keeps
+                                            // it here, under this frame's cleanup.
+                                            let outline = typed_arm.is_some()
+                                                && !(self.uses_async && self.unwind_pads)
+                                                && self.debug_info.is_none()
+                                                && self.coverage.is_none();
+                                            let boxed_result = if outline {
+                                                self.outlined_boxed_closure_call(cls_ptr_v, &arg_vals, &arg_tys, &callee_ty, ret_ty)
                                             } else {
-                                                ptr_ty.fn_type(&fn_param_types, false)
-                                            };
-                                            let call = self.with_arg_boxes_unwind(&scalar_arg_shells, &owned_arg_boxes, |cg| cg.builder.indirect_call(fn_ty, fn_ptr, &call_args, "ir_ind"));
-                                            let boxed_result: BasicValueEnum = if returns_void {
-                                                self.free_arg_shells_if_distinct(&scalar_arg_shells, ptr_ty.const_null().into());
-                                                self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, ptr_ty.const_null().into());
-                                                ptr_ty.const_null().into()
-                                            } else {
-                                                let boxed = call.try_as_basic_value().unwrap_basic();
-                                                self.free_arg_shells_if_distinct(&scalar_arg_shells, boxed);
-                                                self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, boxed);
-                                                if Self::is_union_type(ret_ty) { boxed }
-                                                else {
-                                                    let r = self.unbox_tagged_val_to_type(boxed, ret_ty);
-                                                    self.free_indirect_ret_shell(boxed, ret_ty);
-                                                    r
-                                                }
+                                                self.boxed_closure_call(fn_ptr, env_ptr, &arg_vals, &arg_tys, &callee_ty, ret_ty)
                                             };
                                             match typed_arm {
                                                 Some((merge_bb, tres, typed_pred)) => {
@@ -3993,6 +3967,10 @@ impl<'ctx> Codegen<'ctx> {
                                 Some((src, slot, expected))
                             });
                             let first_spread = usize::from(reuse.is_some());
+                            let cap = match reuse {
+                                None => self.literal_capacity(func, spreads, elements.len(), &temp_map).unwrap_or(cap),
+                                Some(_) => cap,
+                            };
                             let mut pins = Vec::new();
                             if reuse.is_some() {
                                 // A keep-packed element is a raw node with a reference of its own, not a box.
@@ -4355,6 +4333,7 @@ impl<'ctx> Codegen<'ctx> {
                             temp_map.insert(*dst, cls);
                         }
                         Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, nonneg: _, proven_inbounds } => {
+                            self.read_later_array_headers(func, &block.instructions, instr_idx, &temp_map);
                             if let Some(&obj_v) = temp_map.get(object) {
                                 let mut result = None;
                                 // Get-set fusion: if this Index is part of a get-set pair, emit
@@ -4402,8 +4381,14 @@ impl<'ctx> Codegen<'ctx> {
                                     self.index_trusted_form = trusted_sum_reads.contains(&(func.id, *dst));
                                     self.scratch_request = self.scratch_candidates.contains(dst);
                                     self.borrow_read = self.scratch_borrowed.contains(dst);
+                                    let field = str_consts.get(key).filter(|_| obj_v.is_pointer_value() && obj_repr.nullable_sumnode_sum_ty().is_none());
+                                    let by_layout = field.and_then(|k| Some((k, self.union_field_layouts(obj_ty, k, result_ty)?)));
                                     result = Some(if func.borrows_record(*object, key_ty, result_ty) {
-                                        self.record_pointer_elem(obj_v, key_v.into_int_value())
+                                        self.record_pointer_elem(obj_v, key_v.into_int_value(), *proven_inbounds)
+                                    } else if let Some((field, layouts)) = by_layout {
+                                        self.union_field_read(obj_v.into_pointer_value(), field, result_ty, &layouts, |cg| {
+                                            cg.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds)
+                                        })
                                     } else {
                                         self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds)
                                     });
@@ -4432,6 +4417,7 @@ impl<'ctx> Codegen<'ctx> {
                             }
                         }
                         Instruction::IndexSet { object, key, value, obj_ty, key_ty, val_ty, nonneg, proven_inbounds } => {
+                            self.read_later_array_headers(func, &block.instructions, instr_idx, &temp_map);
                             if let (Some(&obj_v), Some(&val_v)) =
                                 (temp_map.get(object), temp_map.get(value))
                             {
@@ -5702,6 +5688,35 @@ fn boxed_temps_of_static_type(func: &lir::LinFunction) -> std::collections::Hash
 }
 
 impl<'ctx> Codegen<'ctx> {
+    /// At the first index of a flat array in a block, read the headers of the other flat arrays the
+    /// block goes on to index (`read_array_header_early`).
+    fn read_later_array_headers(&mut self, func: &lir::LinFunction, instructions: &[lir::Instruction], at: usize, temp_map: &std::collections::HashMap<lir::Temp, BasicValueEnum<'ctx>>) {
+        // A `T[]` of a fixed-width `T` is the list itself, never a box around it.
+        let flat_object = |instr: &lir::Instruction| match instr {
+            lir::Instruction::Index { object, obj_ty: Type::Array(elem), .. }
+            | lir::Instruction::IndexSet { object, obj_ty: Type::Array(elem), .. }
+                if Self::is_flat_scalar(elem) =>
+            {
+                Some(*object)
+            }
+            _ => None,
+        };
+        let Some(first) = flat_object(&instructions[at]) else { return };
+        if instructions[..at].iter().any(|i| flat_object(i).is_some()) {
+            return;
+        }
+        let mut read = vec![first];
+        for object in instructions[at + 1..].iter().filter_map(flat_object) {
+            if read.contains(&object) {
+                continue;
+            }
+            read.push(object);
+            if let Some(BasicValueEnum::PointerValue(arr)) = temp_map.get(&object) {
+                self.read_array_header_early(arr.to_owned());
+            }
+        }
+    }
+
     /// The tag-test chain that starts with `SumTagEq(val, disc_value)` branching to `then_block`: each
     /// else target holds exactly one more `SumTagEq` on the same node and ends in a `CondJump`, and the
     /// chain ends at a block that is only `Unreachable` (the fall-off of an exhaustive match). Returns the

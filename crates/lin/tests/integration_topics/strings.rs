@@ -923,6 +923,25 @@ fn test_parsing_a_substring_in_place_matches_parsing_the_copy() {
 }
 
 #[test]
+fn test_substring_try_parse_is_fused_and_keeps_null() {
+    let src = r#"import { print } from "std/io"
+import { substring } from "std/string"
+import { tryParseInt32, tryParseFloat64 } from "std/number"
+val s = "ab -12 2.5"
+val show = (i: Int32, j: Int32): Null =>
+  print("${tryParseInt32(substring(s, i, j))} ${tryParseFloat64(substring(s, i, j))}")
+show(3, 6)
+show(0, 2)
+show(7, 10)
+show(-3, 99)
+"#;
+    let ir = build_ir(src);
+    assert!(ir.contains("lin_pair_try_parse_int32_range"), "the substring should be parsed in place");
+    assert!(ir.contains("lin_pair_try_parse_float64_range"), "the substring should be parsed in place");
+    assert_eq!(run(src), vec!["-12 -12.0", "null null", "null 2.5", "null 2.5"]);
+}
+
+#[test]
 fn test_substring_parse_fuses_only_when_the_substring_has_no_other_use() {
     let fused = build_ir(r#"import { print } from "std/io"
 import { substring } from "std/string"
@@ -1843,6 +1862,223 @@ show("${{"ab".repeat(40)}}é")
     assert_eq!(run(&source), expected);
 }
 
+// A split that is only measured and read at constant indexes builds no list (`lin_ir::split_fields`):
+// each read cuts its field, and gives what the list would have.
+#[test]
+fn test_a_field_of_a_split_is_tried_as_a_number_where_it_is() {
+    let src = r##"import { print } from "std/io"
+import { split, toString } from "std/string"
+import { tryParseInt32, tryParseInt64, tryParseUInt8, tryParseUInt16, tryParseUInt32, tryParseUInt64, tryParseFloat32, tryParseFloat64 } from "std/number"
+import { for } from "std/iter"
+
+val show = (line: String): Null =>
+  val f = line.split(",")
+  print("${toString(tryParseInt32(f[0]))} ${toString(tryParseInt64(f[0]))} ${toString(tryParseUInt8(f[0]))} ${toString(tryParseUInt16(f[0]))}")
+  print("${toString(tryParseUInt32(f[0]))} ${toString(tryParseUInt64(f[0]))} ${toString(tryParseFloat32(f[1]))} ${toString(tryParseFloat64(f[1]))}")
+  return null
+
+["7,2.5", " 42 , 1e2 ", "x,y", ",", "-1,-0.5", "300,inf", "99999999999,nan"].for(l => show(l))
+"##;
+    let want = "7 7 7 7\n7 7 2.5 2.5\n42 42 42 42\n42 42 100.0 100.0\nnull null null null\nnull null null null\nnull null null null\nnull null null null\n-1 -1 null null\nnull null -0.5 -0.5\n300 300 null 300\n300 300 inf inf\nnull 99999999999 null null\nnull 99999999999 NaN NaN\n";
+    assert_eq!(run(src), want.lines().collect::<Vec<_>>());
+    assert_eq!(run_rc_exact(src), want.lines().collect::<Vec<_>>());
+}
+
+#[test]
+fn test_a_split_read_only_by_field_gives_what_the_list_gives() {
+    let src = r##"import { print } from "std/io"
+import { split, toString, trim, toUpper } from "std/string"
+import { length, push } from "std/array"
+import { parseInt32, parseFloat64 } from "std/number"
+import { for, range, map, reduce } from "std/iter"
+import { async, await } from "std/async"
+
+val show = (line: String, d: String): Null =>
+  val f = line.split(d)
+  val n = f.length()
+  if n < 3 then
+    print("short ${toString(n)}")
+    return null
+  print("${f[0]}|${f[2]}|${toString(n)}|${toString(parseInt32(f[1]))}|${toString(parseFloat64(f[2]))}")
+  return null
+
+["a,1,2.5", "", ",", ",,", "x, 42 ,y,z", "é,7,日本", "a,b"].for(l => show(l, ","))
+["a::1::2", "a:1:2", "::::"].for(l => show(l, "::"))
+["abc", "é1日", "", "a1"].for(l => show(l, ""))
+show("a, b, c", ", ")
+
+val pair = (line: String): Int32 =>
+  val [a, b] = line.split("=")
+  return parseInt32(a) * 100 + parseInt32(b)
+print(toString(pair("4=2")))
+
+var current = "1;2;3"
+val moved = () =>
+  val f = current.split(";")
+  current = "9;9"
+  print("${f[0]}${f[2]} ${current}")
+moved()
+
+val temps = (i: Int32): String =>
+  var line = " q${toString(i)},r${toString(i)} "
+  val f = line.trim().toUpper().split(",")
+  line = "gone"
+  print(line)
+  return "${f[1]}${f[0]}"
+print(toString(range(0, 3).map(i => temps(i))))
+
+val kept: String[] = []
+["k1,v1", "k2,v2"].for(l =>
+  val f = l.split(",")
+  push(kept, f[1])
+  if f[0] == "k2" then
+    push(kept, f[0]))
+print(toString(kept))
+
+val sum = ["1,2,3", "4,5,6"].reduce(0, (acc: Int32, l) =>
+  val f = l.split(",")
+  return acc + parseInt32(f[0]) + parseInt32(f[f.length() - 1]) + parseInt32(f[2]))
+print(toString(sum))
+
+val inClosure = (line: String) =>
+  val f = line.split("-")
+  val later = () => f[1]
+  print(later())
+inClosure("u-v")
+
+val faulting = (line: String) =>
+  val f = line.split(",")
+  print("first ${toString(parseInt32(f[0]))}")
+  print("second ${f[1]}")
+  print("third ${f[2]}")
+val r = async(() => faulting("5,6"))
+print(toString(await(r)))
+"##;
+    let want = vec![
+        r#"a|2.5|3|1|2.5"#,
+        r#"short 1"#,
+        r#"short 2"#,
+        r#"||3|0|0.0"#,
+        r#"x|y|4|42|0.0"#,
+        r#"é|日本|3|7|0.0"#,
+        r#"short 2"#,
+        r#"a|2|3|1|2.0"#,
+        r#"short 1"#,
+        r#"||3|0|0.0"#,
+        r#"a|c|3|0|0.0"#,
+        r#"é|日|3|1|0.0"#,
+        r#"short 0"#,
+        r#"short 2"#,
+        r#"a|c|3|0|0.0"#,
+        r#"402"#,
+        r#"13 9;9"#,
+        r#"gone"#,
+        r#"gone"#,
+        r#"gone"#,
+        r#"["R0Q0", "R1Q1", "R2Q2"]"#,
+        r#"["v1", "v2", "k2"]"#,
+        r#"23"#,
+        r#"v"#,
+        r#"first 5"#,
+        r#"second 6"#,
+        r#"{"type": "error", "message": "Runtime error: array index 2 out of bounds (len 2)"}"#,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_a_field_past_the_end_of_a_split_faults_as_the_list_index_does() {
+    let src = r##"import { print } from "std/io"
+import { split } from "std/string"
+import { parseInt32 } from "std/number"
+import { toString } from "std/string"
+
+val faulting = (line: String) =>
+  val f = line.split(",")
+  print("first ${toString(parseInt32(f[0]))}")
+  print("second ${f[1]}")
+faulting("7")
+"##;
+    let ir = build_ir(src);
+    assert!(!ir_function(&ir, "faulting").contains("std_string_split"), "the list is built:\n{ir}");
+    assert_eq!(run_failing_binary_stdout(src), "first 7\n");
+    assert_eq!(run_failing_binary(src), "Runtime error: array index 1 out of bounds (len 1)\n");
+}
+
+const SPLIT_PRELUDE: &str = r##"import { print } from "std/io"
+import { split, toString } from "std/string"
+import { length } from "std/array"
+import { for, range, reduce, while } from "std/iter"
+import { parseInt32 } from "std/number"
+"##;
+
+/// The calls of the whole-list split and of the field search in the program's IR.
+fn split_and_field_calls(source: &str) -> (usize, usize) {
+    let ir = build_ir(source);
+    let calls = |name: &str| ir.lines().filter(|l| l.contains("call ") && l.contains(&format!("@{name}("))).count();
+    (calls("std_string_split"), calls("lin_string_field"))
+}
+
+/// A list read more often than it is split, or far along more than once over, is built: searching
+/// the string again for each read would cost more than the list.
+#[test]
+fn test_a_split_read_in_a_loop_or_by_many_fields_keeps_its_list() {
+    for body in [
+        "return range(0, 3).reduce(0, (acc, i) => acc + f[2].length())",
+        "var n = 0\n  range(0, 3).for(i => n = n + f[1].length())\n  return n",
+        "var n = 0\n  var i = 0\n  while(() =>\n    n = n + f[0].length()\n    i = i + 1\n    return i < 3)\n  return n",
+        "return f[0].length() + f[1].length() + f[2].length() + f[3].length()",
+        "return f[3].length() + f[4].length() + f[5].length()",
+    ] {
+        let source = format!(
+            "{SPLIT_PRELUDE}\nval g = (s: String): Int32 =>\n  val f = s.split(\",\")\n  {body}\nprint(toString(g(\"a,bb,ccc,d,e,f\")))\n"
+        );
+        assert_eq!(split_and_field_calls(&source), (1, 0), "{body}");
+    }
+}
+
+#[test]
+fn test_a_split_with_few_reads_searches_each_field_once() {
+    let source = format!(
+        r##"{SPLIT_PRELUDE}
+val few = (s: String): Int32 =>
+  val f = s.split(",")
+  return parseInt32(f[1]) + parseInt32(f[2])
+
+val twice = (s: String, c: Boolean): String =>
+  val f = s.split(",")
+  val a = f[1]
+  var seen = ""
+  if c then
+    seen = f[1]
+  return "${{a}}${{seen}}${{f[1]}}${{toString(f[1].length())}}"
+
+val perRound = (): Int32 =>
+  return range(0, 3).reduce(0, (acc, i) =>
+    val f = "${{i}},${{i * 10}},z".split(",")
+    val x = f[1]
+    return acc + parseInt32(x) + parseInt32(f[1]) + f[0].length())
+
+print(toString(few("0,20,22")))
+print(twice("p,qq,r", true))
+print(twice("p,qq,r", false))
+print(toString(perRound()))
+"##
+    );
+    let (split, field) = split_and_field_calls(&source);
+    assert_eq!((split, field), (0, 3), "one search in `twice`, two in `perRound`");
+    let want = ["42", "qqqqqq2", "qqqq2", "63"];
+    assert_eq!(run(&source), want);
+    assert_eq!(run_rc_exact(&source), want);
+    if let Some(out) = run_asan_case_full(&source, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
 /// A `range` loop that reads a string by its own element is run without per-read tests where the
 /// range is inside an all-ASCII string; every other string and range answers as the tested read does.
 #[test]
@@ -2062,4 +2298,162 @@ val eq = (a: String, b: String) => a == b
 print(eq("a", "b"))
 "#);
     assert!(ir.contains("seq_some:") && !ir.contains("seq_haslast"), "{ir}");
+}
+
+/// `some`, `every` and `find` over a `range` read the string the same way, stopping early or not.
+#[test]
+fn test_string_reads_in_a_searching_range_loop() {
+    let output = run(r#"import { print } from "std/io"
+import { toString, charCode, at } from "std/string"
+import { range, some, every, find, map } from "std/iter"
+
+val digitsFrom = (s: String, from: Int32, to: Int32): Null =>
+  val end = range(from, to).find(i => s.charCode(i) < 48 || s.charCode(i) > 57)
+  val any = range(from, to).some(i => s.at(i) == ",")
+  val all = range(from, to).every(i => s.charCode(i) >= 44)
+  print("${toString(end)} ${toString(any)} ${toString(all)}")
+  return null
+
+digitsFrom("12,345", 0, 6)
+digitsFrom("12,345", 3, 6)
+digitsFrom("12,345", 0, 40)
+digitsFrom("12é,3", 0, 5)
+digitsFrom("12,345", -3, 0)
+digitsFrom("", 0, 0)
+print(toString(range(0, 3).map(i => i * 2).find(i => "abcdefg".at(i) == "e")))
+"#);
+    assert_eq!(output, ["2 true true", "null false true", "2 true false", "2 true true", "null false true", "null false true", "4"]);
+}
+
+/// Integer and Boolean parts are written by the inline append itself, with the text of `toString`.
+#[test]
+fn test_appending_every_integer_type_at_its_limits() {
+    let src = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { for, range, map } from "std/iter"
+import { length } from "std/array"
+
+val i8s: Int8[] = [-128, -1, 0, 9, 10, 127]
+val i16s: Int16[] = [-32768, -100, 99, 100, 32767]
+val i32s: Int32[] = [-2147483648, -10, 0, 1000000000, 2147483647]
+val i64s: Int64[] = [-9223372036854775808i64, -1000i64, 0i64, 999i64, 9223372036854775807i64]
+val u8s: UInt8[] = [0u8, 255u8]
+val u16s: UInt16[] = [0u16, 65535u16]
+val u32s: UInt32[] = [0u32, 4294967295u32]
+val u64s: UInt64[] = [0u64, 9999999999999999999u64, 10000000000000000000u64, 18446744073709551615u64]
+
+var s = ""
+var want: String[] = []
+range(0, 40).for(i =>
+  val a = i8s[i % i8s.length()]
+  val b = i16s[i % i16s.length()]
+  val c = i32s[i % i32s.length()]
+  val d = i64s[i % i64s.length()]
+  s = "${s}${a},${b},${c},${d};"
+  val e = u8s[i % u8s.length()]
+  val f = u16s[i % u16s.length()]
+  val g = u32s[i % u32s.length()]
+  val h = u64s[i % u64s.length()]
+  val even = i % 2 == 0
+  s = "${s}${e},${f},${g},${h},${even}."
+  want = [...want, [a.toString(), b.toString(), c.toString(), d.toString()].join(",")]
+  want = [...want, ";", [e.toString(), f.toString(), g.toString(), h.toString(), even.toString()].join(","), "."]
+)
+print(s == want.join(""))
+print(s.length())
+var t = ""
+range(0, 3).for(i =>
+  val d = i64s[i]
+  val h = u64s[i + 1]
+  t = "${t}${d} ${h} ${i == 1}|"
+)
+print(t)
+"#;
+    let out = run(src);
+    assert_eq!(out[0], "true");
+    assert_eq!(
+        out[2],
+        "-9223372036854775808 9999999999999999999 false|-1000 10000000000000000000 true|0 18446744073709551615 false|"
+    );
+    run_asan_case(src, true, true);
+}
+
+/// Empty and one-ASCII-character fields from `split` and `std/csv` `rows` are shared strings, which
+/// must compare, hash, grow and travel as any other.
+#[test]
+fn test_shared_short_fields_behave_as_strings() {
+    let file = TempProject::new("short_fields", &[("in.csv", "a,,\"\",é,1\n,b,\"q\",,xy\n")]);
+    let source = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { split } from "std/string"
+import { rows } from "std/csv"
+import { readStream } from "std/stream"
+import { for, map } from "std/iter"
+import { push, length } from "std/array"
+import { async, await } from "std/async"
+
+var kept: String[][] = []
+readStream("INPUT").rows().for(row => kept.push(row))
+print(toString(kept))
+val first = kept[0]
+first[1] = "changed"
+first.push("z")
+print(toString(kept))
+
+var text = kept[1][1]
+text = "${text}c"
+var empty = kept[1][0]
+empty = "${empty}d"
+print(toString([text, empty, kept[1][1], kept[1][0]]))
+
+var seen: { String: Int32 } = {}
+for(",a,,a".split(","), part => seen[part] = (seen[part] ?? 0) + 1)
+print(toString(seen))
+print(toString("abé".split("")))
+
+val shout = (sent: String[]): Null =>
+  val back = async(() => sent.map(field => "${field}!"))
+  print(toString(await(back)))
+  print(toString(sent))
+
+shout(kept[1])
+"#;
+    assert_eq!(
+        run(&source.replace("INPUT", &file.path("in.csv"))),
+        vec![
+            r#"[["a", "", "", "é", "1"], ["", "b", "q", "", "xy"]]"#,
+            r#"[["a", "changed", "", "é", "1", "z"], ["", "b", "q", "", "xy"]]"#,
+            r#"["bc", "d", "b", ""]"#,
+            r#"{"": 2, "a": 2}"#,
+            r#"["a", "b", "é"]"#,
+            r#"["!", "b!", "q!", "!", "xy!"]"#,
+            r#"["", "b", "q", "", "xy"]"#,
+        ]
+    );
+}
+
+/// An integer converted on its own reads the same as inside a longer interpolation, at every width.
+#[test]
+fn test_lone_integer_to_string_at_every_width() {
+    let mut src = String::from("import { print } from \"std/io\"\nimport { toString } from \"std/string\"\n");
+    let mut want = Vec::new();
+    let cases = [
+        ("Int8", &["-128", "0", "127"][..]),
+        ("Int16", &["-32768", "32767"]),
+        ("Int32", &["-2147483648", "-129", "-128", "65535", "65536", "2147483647"]),
+        ("Int64", &["-9223372036854775808", "9223372036854775807"]),
+        ("UInt8", &["0", "255"]),
+        ("UInt16", &["65535"]),
+        ("UInt32", &["4294967295"]),
+        ("UInt64", &["0", "18446744073709551615"]),
+    ];
+    for (i, (ty, values)) in cases.iter().enumerate() {
+        src.push_str(&format!("val show{i} = (n: {ty}): Null => print(\"${{n.toString()}} ${{n}} ${{toString(n)}}\")\n"));
+        for value in values.iter() {
+            src.push_str(&format!("show{i}({value})\n"));
+            want.push(format!("{value} {value} {value}"));
+        }
+    }
+    assert_eq!(run(&src), want);
 }

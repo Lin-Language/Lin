@@ -33,6 +33,7 @@ pub(crate) struct RetFrame {
     /// The function was checked against an expected function type (a callback argument or an
     /// annotated binding).
     pub in_context: bool,
+    pub literals: Option<super::literal_tails::LiteralTails>,
 }
 
 impl Checker {
@@ -116,7 +117,7 @@ impl Checker {
     }
 
     pub(crate) fn push_ret_frame(&mut self, declared: Option<Type>, hint: Option<Type>, block_body: bool, end_span: Span, in_context: bool) {
-        self.ret_frames.push(RetFrame { declared, hint, returned: Vec::new(), block_body, end_span, in_context });
+        self.ret_frames.push(RetFrame { declared, hint, returned: Vec::new(), block_body, end_span, in_context, literals: None });
     }
 
     pub(crate) fn pop_ret_frame(&mut self) -> Option<RetFrame> {

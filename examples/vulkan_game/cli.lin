@@ -5,7 +5,7 @@
 //   --frames N          frames to run in headless mode (default 180)
 //   --screenshot PATH   write the last frame to PATH as a PNG (headless mode)
 import { tryParseInt32 } from "std/number"
-import { indexOf, length } from "std/array"
+import { contains, indexOf, length } from "std/array"
 
 export val DEFAULT_FRAMES = 180
 
@@ -19,7 +19,7 @@ val valueOf = (args: String[], flag: String): String | Null =>
 export val parseOptions = (args: String[]): Options =>
   val frames = tryParseInt32(valueOf(args, "--frames") ?? "")
   return {
-    "headless": args.indexOf("--headless") >= 0,
+    "headless": args.contains("--headless"),
     "frames": frames ?? DEFAULT_FRAMES,
     "screenshot": valueOf(args, "--screenshot")
   }

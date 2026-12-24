@@ -636,7 +636,7 @@ impl<'a> Walk<'a> {
     /// them.
     fn follow(&mut self, e: &TypedExpr, via: &mut Vec<String>) -> Option<(usize, Vec<String>)> {
         let (slot, path) = access_path(e)?;
-        if !may_hold_function(&e.ty()) {
+        if !may_hold_function(&e.ty_ref()) {
             return None;
         }
         if let Some((module, name)) = self.values.imports.get(&slot) {
@@ -1360,7 +1360,7 @@ impl Checker {
                         // calling thread while the pipeline is built.
                         TypedExpr::Call { args, .. } => {
                             for a in args {
-                                if matches!(a.ty(), Type::Stream(_) | Type::Function { .. }) {
+                                if matches!(*a.ty_ref(), Type::Stream(_) | Type::Function { .. }) {
                                     stage_fns(a, vals, seen, out);
                                 }
                             }

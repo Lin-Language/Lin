@@ -107,7 +107,7 @@ below show the array/iterator (eager) form; the per-function reference notes the
 | [`iter`](#iter) | `(() -> S, (S) -> Boolean, (S) -> S, (S) -> T) -> Iterator` | Build a custom iterator |
 | [`iterOf`](#iterOf) | `(AnyVal[]) -> Iterator` | Iterator over an array (element type erased into the iterator) |
 | [`map`](#map-iter) | `<T, U>(T[], (T) -> U) -> U[]` | Transform each element |
-| [`range`](#range) | `(Int32, Int32) -> Int32[]` / `(Int32, Int32, Int32) -> Iterator` | Integer range `[start, end)`; 2-arg steps by 1 (fast array), 3-arg takes an explicit (possibly negative) step |
+| [`range`](#range) | `(Int32, Int32) -> Iterator<Int32>` / `(Int32, Int32, Int32) -> Int32[]` | Integer range `[start, end)`; 2-arg steps by 1, 3-arg takes an explicit (possibly negative) step |
 | [`reduce`](#reduce-iter) | `<T, U>(T[], U, (U, T) -> U) -> U` | Fold left with an accumulator |
 | [`some`](#some-iter) | `<T>(T[], (T) -> Boolean) -> Boolean` | True if any element matches |
 | [`take`](#take-iter) | `<T>(T[], Int32) -> T[]` | First n elements |
@@ -1376,14 +1376,14 @@ val tryMap: <T, U>(src: Stream<T>, f: (T[, i: Int32]) -> U | Error) -> U[] | Err
 returns, after which `f` is not called again. Over a stream it pulls only as far as that `Error`,
 closes the stream, and a read fault is returned as the `Error` too.
 
-Build the error with `error("...")`.
+The `Error` can be written out as a record where it happens. `error("...")` from `std/object` builds the
+same record, as a convenience.
 
 ```txt
 [1, 2, 3].tryMap(x => x * 2)   // [2, 4, 6]
 ids.tryMap(id => load(id))     // Stop[] | Error
 
-// error() from std/object gives an Error in one branch.
-[1, 2, 3].tryMap(x => if x > 2 then error("too big: ${x}") else x)
+[1, 2, 3].tryMap(x => if x > 2 then { "type": "error", "message": "too big: ${x}" } else x)
 // { "type": "error", "message": "too big: 3" }
 ```
 
@@ -1392,16 +1392,17 @@ ids.tryMap(id => load(id))     // Stop[] | Error
 ### range
 
 ```txt
-val range: (start: Int32, end: Int32) -> Int32[]
-val range: (start: Int32, end: Int32, step: Int32) -> Iterator
+val range: (start: Int32, end: Int32) -> Iterator<Int32>
+val range: (start: Int32, end: Int32, step: Int32) -> Int32[]
 ```
 
 Resolved by arity into two overloads:
 
 - **2-arg** `range(start, end)` returns the half-open ascending sequence `start, start+1, …, end-1`,
-  stepping by `1`. If `start >= end` it is empty. This form materialises a flat `Int32[]` directly
-  (the fast `lin_range` builtin), so prefer it for the common counting case.
-- **3-arg** `range(start, end, step)` returns an iterator from `start` toward `end` (exclusive),
+  stepping by `1`. If `start >= end` it is empty. Its type is `Iterator<Int32>`, so it is not itself
+  accepted where an `Int32[]` is declared: `range(a, b).map(i => i)` gives one. Prefer this form for
+  the common counting case.
+- **3-arg** `range(start, end, step)` returns an `Int32[]` from `start` toward `end` (exclusive),
   advancing by `step`. A positive `step` counts up while `i < end`; a negative `step` counts down
   while `i > end`. A `step` of `0` is a runtime fault (`range: step must not be 0`), as in Python,
   rather than a silently empty result; this holds for the eager forms and for `range(...).for(...)`.
@@ -1605,7 +1606,7 @@ Returns a typed map (`{ String: Int32 }`) from each distinct key (produced by `f
 val groupBy: <T>(arr: T[], f: (T) -> String) -> { String: T[] }
 ```
 
-Returns a typed map (`{ String: T[] }`) where each key is a value returned by `f`, and the corresponding value is an array of all elements that produced that key. Within each group, elements keep their encounter order. The map's keys are in **hash order** (the typed-map backing is hashed, not insertion-ordered).
+Returns a typed map (`{ String: T[] }`) where each key is a value returned by `f`, and the corresponding value is an array of all elements that produced that key. Within each group, elements keep their encounter order. The map's keys are in the order each was first produced.
 
 ```txt
 ["one", "two", "three", "four"].groupBy(s => toString(length(s)))
@@ -2763,8 +2764,8 @@ import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, map
 >   `[K, V][]`), for a typed map of any key type. They also accept a plain `{}` record or an `AnyVal`
 >   object — the way to introspect *any* object — for which `K = String` and `V = AnyVal`
 >   (ADR-026). Only a *direct* call of these imports accepts a record (not an alias such
->   as `val ks = keys`, nor a user generic over `{ K: V }`). `length` and `isEmpty` take `AnyVal`. Over a typed map results are in
->   **hash order**, not insertion order; over a plain `{}` record they preserve insertion order.
+>   as `val ks = keys`, nor a user generic over `{ K: V }`). `length` and `isEmpty` take `AnyVal`. Results are in
+>   insertion order, for a typed map as for a plain `{}` record.
 > - **Typed map producers** — `merge`, `pick`, `omit`, `mapValues` are generic over `{ String: T }`
 >   and *return* a typed map, so the element type flows through statically. They accept a typed map
 >   (not a plain `AnyVal` record — there is no implicit `AnyVal -> { String: T }` coercion; pass
@@ -2786,7 +2787,7 @@ val entries: <K, V>(obj: { K: V }) -> [K, V][]
 val entries: <K, V, R>(obj: { K: V }, f: ([K, V]) -> R) -> Null
 ```
 
-Returns an array of `[key, value]` pairs, both halves in their **native** types: a `{ String: Int32 }` map gives `[String, Int32][]`, and an integer-keyed map gives integer keys — a `{ UInt8: Float64 }` map gives `[UInt8, Float64][]`, so `e[0][0] + 1` and `m[e[0][0]]` work directly. Tag-aware: works on a plain `{}`/`AnyVal` record (insertion order) or a typed map of any key type (hash order). A plain record or an `AnyVal` object gives `[String, AnyVal][]` (a record's field types are heterogeneous in general). A null-valued entry is kept (`[k, null]`). A non-object argument is a compile error. See ADR-026.
+Returns an array of `[key, value]` pairs, both halves in their **native** types: a `{ String: Int32 }` map gives `[String, Int32][]`, and an integer-keyed map gives integer keys — a `{ UInt8: Float64 }` map gives `[UInt8, Float64][]`, so `e[0][0] + 1` and `m[e[0][0]]` work directly. Tag-aware: works on a plain `{}`/`AnyVal` record or a typed map of any key type, in insertion order. A plain record or an `AnyVal` object gives `[String, AnyVal][]` (a record's field types are heterogeneous in general). A null-valued entry is kept (`[k, null]`). A non-object argument is a compile error. See ADR-026.
 
 The callback-taking overload iterates the pairs in dot-application style (like `for`/`map`), calling `f` with each `[key, value]` pair — handy for side-effecting loops over a map. The pair is typed `[K, V]`, so destructured `k`/`v` carry the map's native types.
 
@@ -2830,7 +2831,7 @@ val invert: <K>(obj: { K: UInt64 }) -> { UInt64: K }
 
 Swaps the keys and values of a typed map: each value becomes a key that maps back to its original key. A map key can only be a `String` or an integer type (SPECIFICATION.md §5.1.1), so `invert` is an overload set over the **value** type, one overload per valid key type. Inverting a map whose values are anything else (`{ String: Int32[] }`, `{ String: Float64 }`, `{ String: Boolean }`, …) is a compile-time error (`no matching overload`), not a runtime one. Both halves keep their native types, so integer keys come back as integers and `m.invert().invert()` rebuilds `m` when its values are distinct.
 
-**Duplicate values:** when several keys share a value, the key visited last in the map's (hash) key order wins, so don't rely on which key survives. Pass a typed map, not a plain record or an `AnyVal` value (annotate the binding, e.g. `{ String: Int32 }`).
+**Duplicate values:** when several keys share a value, the key inserted last wins. Pass a typed map, not a plain record or an `AnyVal` value (annotate the binding, e.g. `{ String: Int32 }`).
 
 ```txt
 { 0: "r", 1: "o" }.invert()               // { "r": 0, "o": 1 } : { String: Int32 }
@@ -2895,7 +2896,7 @@ isEmpty("hi")        // false
 val keys: <K, V>(obj: { K: V }) -> K[]
 ```
 
-Returns an array of the object's keys, in their **native key type** `K[]`. Tag-aware: works on a plain `{}`/`AnyVal` record (insertion order) or a typed map of ANY key type (hash order). A `{ UInt8: T }` map yields a `UInt8[]` of INTEGER keys (`3`, `10`) — usable to re-index the map (`m[k]`) and in arithmetic (`k + 1`); a `{ DateNumber: T }` (UInt32) map yields `UInt32[]`; a `{ String: T }` map, a plain record, and an `AnyVal` object all yield `String[]`. A non-object argument (`keys(5)`, `keys("s")`, `keys([…])`) is a compile error. See ADR-026.
+Returns an array of the object's keys, in their **native key type** `K[]`. Tag-aware: works on a plain `{}`/`AnyVal` record or a typed map of ANY key type, in insertion order. A `{ UInt8: T }` map yields a `UInt8[]` of INTEGER keys (`3`, `10`) — usable to re-index the map (`m[k]`) and in arithmetic (`k + 1`); a `{ DateNumber: T }` (UInt32) map yields `UInt32[]`; a `{ String: T }` map, a plain record, and an `AnyVal` object all yield `String[]`. A non-object argument (`keys(5)`, `keys("s")`, `keys([…])`) is a compile error. See ADR-026.
 
 ```txt
 keys({ "a": 1, "b": 2 })   // ["a", "b"]
@@ -2926,7 +2927,7 @@ m.mapValues(v => "v${v}")        // { "a": "v1", "b": "v2" } : { String: String 
 val merge: <T>(a: { String: T }, b: { String: T }) -> { String: T }
 ```
 
-Returns a new typed map containing all keys from `a` and `b`. If both maps have the same key, the value from `b` is used. Both arguments must be typed maps `{ String: T }`. (Keys are in hash order, as for any typed map.)
+Returns a new typed map containing all keys from `a` and `b`. If both maps have the same key, the value from `b` is used. Both arguments must be typed maps `{ String: T }`. (Keys keep the order of `a`, followed by those only `b` has.)
 
 ```txt
 val a: { String: Int32 } = { "a": 1, "b": 2 }
@@ -3016,7 +3017,7 @@ val v = parse(s).unwrapOr(null)                // Int32 | Null
 val values: <K, V>(obj: { K: V }) -> V[]
 ```
 
-Returns an array of the object's values in their **native** type `V[]`: a `{ String: Float64 }` map gives a `Float64[]` (usable in arithmetic with no decode), a `{ String: Point }` map gives `Point[]`. Tag-aware: works on a plain `{}`/`AnyVal` record (insertion order) or a typed map of any key type (hash order). A plain record or an `AnyVal` object gives `AnyVal[]`. A null-valued entry is kept. A non-object argument is a compile error. See ADR-026.
+Returns an array of the object's values in their **native** type `V[]`: a `{ String: Float64 }` map gives a `Float64[]` (usable in arithmetic with no decode), a `{ String: Point }` map gives `Point[]`. Tag-aware: works on a plain `{}`/`AnyVal` record or a typed map of any key type, in insertion order. A plain record or an `AnyVal` object gives `AnyVal[]`. A null-valued entry is kept. A non-object argument is a compile error. See ADR-026.
 
 ```txt
 values({ "a": 1, "b": 2 })        // [1, 2]
@@ -3719,7 +3720,8 @@ val bytes = readFileBytes("image.png")
 val readJson: (path: String) -> AnyVal | Error
 ```
 
-Reads and parses the file at `path` as JSON.
+Reads and parses the file at `path` as JSON. An object's keys keep the order they have in the file; a
+repeated key keeps its first place and takes its last value.
 
 To load it as a type, decode the result with [`fromJson`](#fromJson), which also passes a read
 `Error` on unchanged:
@@ -4578,7 +4580,7 @@ match maybeNums
 val writeStream: <T>(Stream<T>, path: String) -> Stream<T>
 ```
 
-Builds a **raw sink** node that writes each upstream item's bytes to the file at `path` **verbatim**, concatenated with **no separator**: a `String` item writes its UTF-8 bytes, a `UInt8[]` item writes its raw bytes, and anything else writes its `toString` rendering. It returns a `Stream` whose terminal op (`drain`/`promise`) runs the whole pipeline — pulling one item at a time and writing it — so memory stays bounded regardless of input size. Building the sink does not write anything; a terminal op must drive it.
+Builds a **raw sink** node that writes each upstream item's bytes to the file at `path` **verbatim**, concatenated with **no separator**: a `String` item writes its UTF-8 bytes, a `UInt8[]` item writes its raw bytes, and anything else writes its `toString` rendering. It returns a `Stream` whose terminal op (`drain`/`promise`) runs the whole pipeline — pulling one item at a time and writing it — so memory stays bounded regardless of input size. Building the sink does not write anything; a terminal op must drive it. The output may be written in blocks, so a program that is killed can lose the last lines written.
 
 Because it injects no newlines, `writeStream` is the correct sink for **binary** output — e.g. compressing a file to disk, where any inserted separator would corrupt the result:
 
@@ -4599,7 +4601,7 @@ For newline-delimited text output (CSV rows, log lines), use [`writeLines`](#wri
 val writeLines: <T>(Stream<T>, path: String) -> Stream<T>
 ```
 
-Builds a **line-oriented sink** node that writes each upstream item to the file at `path` followed by a newline (`\n`) — i.e. one item per line. Item bytes are rendered the same way as [`writeStream`](#writeStream) (String → UTF-8, `UInt8[]` → raw bytes, otherwise `toString`); the difference is the trailing `\n` after each item. Like `writeStream` it is lazy — a terminal op (`drain`/`promise`) must drive it.
+Builds a **line-oriented sink** node that writes each upstream item to the file at `path` followed by a newline (`\n`) — i.e. one item per line. Item bytes are rendered the same way as [`writeStream`](#writeStream) (String → UTF-8, `UInt8[]` → raw bytes, otherwise `toString`); the difference is the trailing `\n` after each item. Like `writeStream` it is lazy — a terminal op (`drain`/`promise`) must drive it. The output may be written in blocks, so a program that is killed can lose the last lines written.
 
 ```txt
 readStream("in.csv")

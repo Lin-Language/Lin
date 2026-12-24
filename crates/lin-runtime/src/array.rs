@@ -120,7 +120,7 @@ unsafe fn array_layout() -> Layout {
 /// A new list header: no stride and no free bytes in front of `data`.
 #[inline(always)]
 unsafe fn alloc_header() -> *mut LinArray {
-    let arr = alloc(array_layout()) as *mut LinArray;
+    let arr = crate::alloc_object(array_layout()) as *mut LinArray;
     if arr.is_null() {
         std::alloc::handle_alloc_error(array_layout());
     }
@@ -187,7 +187,7 @@ pub unsafe extern "C" fn lin_array_alloc(initial_cap: u64) -> *mut LinArray {
     // A tagged list keeps its element shape here (`shape`).
     (*ptr).elem_named_desc = std::ptr::null();
     let elem_layout = array_elem_layout(cap);
-    (*ptr).data = alloc(elem_layout) as *mut LinArrayElem;
+    (*ptr).data = crate::alloc_object(elem_layout) as *mut LinArrayElem;
     ptr
 }
 
@@ -3415,9 +3415,10 @@ pub unsafe extern "C-unwind" fn lin_flat_array_oob(arr: *const LinArray, idx: i6
 }
 
 /// `lin_flat_array_oob` with the faulting expression's static `path:line:col` (`loc`, null if unknown).
-/// Called only from the cold out-of-bounds block of an inline bounds check.
+/// Called only from the cold out-of-bounds block of an inline bounds check. `_data` is unused: passing
+/// the data pointer here keeps LLVM from moving its load behind the check, out of reach of LICM.
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_flat_array_oob_at(arr: *const LinArray, idx: i64, loc: *const crate::string::LinString) -> ! {
+pub unsafe extern "C-unwind" fn lin_flat_array_oob_at(arr: *const LinArray, idx: i64, loc: *const crate::string::LinString, _data: *const u8) -> ! {
     let len = (*arr).len as i64;
     crate::fault::runtime_fault_at(loc, &format!("Runtime error: array index {} out of bounds (len {})", idx, len));
 }
@@ -3834,7 +3835,7 @@ macro_rules! flat_small_int {
                 std::mem::size_of::<$t>() * cap as usize,
                 std::mem::align_of::<$t>(),
             );
-            (*ptr).data = alloc(data_layout) as *mut LinArrayElem;
+            (*ptr).data = crate::alloc_object(data_layout) as *mut LinArrayElem;
             ptr
         }
 

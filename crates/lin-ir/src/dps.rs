@@ -79,6 +79,63 @@ pub fn is_dps_record_type(ty: &Type) -> bool {
     }
 }
 
+/// The temps of the stack shells that are never retained: each holds its record's only reference, so
+/// its release is the record's death and can release the heap fields without reading the header.
+pub fn exclusive_shells(func: &LinFunction) -> HashSet<Temp> {
+    let mut uf = build_classes(func);
+    let mut shells: HashSet<u32> = HashSet::new();
+    let mut defs: HashMap<u32, usize> = HashMap::new();
+    let mut tainted: HashSet<u32> = HashSet::new();
+    for (t, _) in &func.params {
+        tainted.insert(uf.find(*t));
+    }
+    for block in &func.blocks {
+        for instr in &block.instructions {
+            let (uses, ds) = instr_use_def(instr);
+            match instr {
+                Instruction::MakeObject { dst, fields, stack: true, ty, .. } if fields.is_empty() && is_dps_record_type(ty) => {
+                    shells.insert(uf.find(*dst));
+                }
+                Instruction::Phi { .. } => {
+                    for t in uses.iter().chain(ds.iter()) {
+                        tainted.insert(uf.find(*t));
+                    }
+                }
+                _ => {}
+            }
+            if !is_carry(instr) {
+                for d in &ds {
+                    *defs.entry(uf.find(*d)).or_default() += 1;
+                }
+            }
+            let allowed = matches!(instr, Instruction::Call { .. }) || (is_read_or_rc(instr) && !matches!(instr, Instruction::Retain { .. }));
+            if !allowed {
+                for u in &uses {
+                    tainted.insert(uf.find(*u));
+                }
+            }
+        }
+        match &block.terminator {
+            Terminator::Return(Some(t)) => {
+                tainted.insert(uf.find(*t));
+            }
+            Terminator::TailCall { args, .. } => {
+                for a in args {
+                    tainted.insert(uf.find(*a));
+                }
+            }
+            _ => {}
+        }
+    }
+    (0..func.temp_count)
+        .map(Temp)
+        .filter(|t| {
+            let root = uf.find(*t);
+            shells.contains(&root) && !tainted.contains(&root) && defs.get(&root) == Some(&1)
+        })
+        .collect()
+}
+
 fn id_names(module: &LinModule) -> HashMap<FuncId, String> {
     module.functions.iter().filter_map(|f| f.name.clone().map(|n| (f.id, n))).collect()
 }

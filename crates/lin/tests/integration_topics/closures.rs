@@ -6926,3 +6926,39 @@ threaded(10)
         assert_eq!(out, ["205", "d22", "d21", "d20", "d11", "d10", "13"]);
     }
 }
+
+const BOXED_FALLBACK_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map } from "std/iter"
+
+type Row = { "id": Int32, "name": String }
+
+val add = (x: Int64, y: Int64 = 10i64): Int64 => x + y
+val wide = (x: AnyVal): Int64 => 7i64
+val opaque: Function = add
+val fs: ((Int64) => Int64)[] = [wide, (x: Int64): Int64 => x + 1i64]
+val named: ((String) => String)[] = [(x: AnyVal): String => "any ${toString(x)}"]
+val anyRow = (x: AnyVal): Row => { "id": 3, "name": "row" }
+val rows: ((Int32) => Row)[] = [anyRow]
+
+val call = (f: Function): Int64 => f(1i64)
+
+var total = 0i64
+range(0, 12).for(i =>
+  fs.for(f => total = total + f(2i64))
+  total = total + call(opaque)
+  named.for(f => total = total + if f("a${toString(i)}") == "any a0" then 1i64 else 0i64)
+  rows.for(f => total = total + if f(i)["name"] == "row" then 1i64 else 0i64)
+)
+print(toString(total))
+"#;
+
+#[test]
+fn test_a_typed_closure_call_of_a_differently_typed_closure_takes_the_boxed_path() {
+    // 12 turns of (7 + 3) + 11 + 1, and one "any a0".
+    assert!(build_ir(BOXED_FALLBACK_SRC).contains("__cls_boxed_"), "the boxed path should be out of line");
+    assert_eq!(run(BOXED_FALLBACK_SRC), vec!["265"]);
+    if let Some(out) = run_asan_case(BOXED_FALLBACK_SRC, true, true) {
+        assert_eq!(out, ["265"]);
+    }
+}

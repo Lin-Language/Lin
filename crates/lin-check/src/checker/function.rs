@@ -1392,6 +1392,12 @@ impl Checker {
         };
         let ret_hint = ret_hint.or_else(|| result_shape.clone());
         self.push_ret_frame(declared_ret.clone(), ret_hint, block_body, Self::body_end_span(body), true);
+        if declared_ret.is_none() {
+            let literals = self.literal_tails(body, expected_ret);
+            if let Some(frame) = self.ret_frames.last_mut() {
+                frame.literals = literals;
+            }
+        }
         let body_in_fn_ctx = self.function_typed_context || declared_ret.as_ref().is_some_and(super::expr::type_mentions_function);
         let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, body_in_fn_ctx);
         let typed_body_raw = match &declared_ret {

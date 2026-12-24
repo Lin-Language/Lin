@@ -1528,6 +1528,13 @@ pub fn run(module: &mut LinModule) {
     }
 }
 
+/// Whether a call of the named symbol takes and returns `Scalar | Null` and `Scalar | Object` as
+/// register pairs: every Lin function, and a runtime function declared with such a result, which the
+/// lowerer names `lin_pair_*`.
+pub fn has_pair_abi(symbol: &str) -> bool {
+    !symbol.starts_with("lin_") || symbol.starts_with("lin_pair_")
+}
+
 /// True for the scalar member types of a flat `Scalar | Null`.
 pub fn is_flat_nullable_scalar(ty: &Type) -> bool {
     matches!(
@@ -1623,7 +1630,7 @@ fn flat_violations(func: &LinFunction, instr: &Instruction, flat: &HashSet<Temp>
                 let ok = same_flat_scalar(ty_of(dst), Some(ret_ty))
                     && match callee {
                         CallTarget::Direct(_) => true,
-                        CallTarget::Named(n) => !n.starts_with("lin_"),
+                        CallTarget::Named(n) => has_pair_abi(n),
                         CallTarget::Indirect(_) => false,
                     };
                 if !ok {

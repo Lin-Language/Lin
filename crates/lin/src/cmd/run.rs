@@ -40,6 +40,7 @@ pub fn run(args: &RunArgs) {
         coverage: false,
         debug: args.debug,
         pgo: lin_compile::PgoMode::None,
+        reuse: true,
     };
 
     let path = args.file.display().to_string();

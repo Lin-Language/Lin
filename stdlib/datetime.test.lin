@@ -693,6 +693,60 @@ val s = suite("std/datetime", [
     return [
       expect(toIsoOffsetDateTime(odt)).toBe(s)
     ]
+  ),
+
+  test("the ISO formatters pad every width and keep the sign ahead of the zeros", () =>
+    val day = (year: Int64, month: Int64, dayOfMonth: Int64): Date =>
+      return {
+        "year": year,
+        "month": month,
+        "day": dayOfMonth
+      }
+    return [
+      expect(toIsoDate(day(7, 1, 9))).toBe("0007-01-09"),
+      expect(toIsoDate(day(999, 12, 31))).toBe("0999-12-31"),
+      expect(toIsoDate(day(12345, 1, 1))).toBe("12345-01-01"),
+      expect(toIsoDate(day(-5, 1, 1))).toBe("-0005-01-01"),
+      expect(toIsoDate(day(2024, -1, 0))).toBe("2024--01-00"),
+      expect(toIsoTime({ "hour": 1, "minute": 2, "second": 3, "millis": 45 })).toBe("01:02:03.045"),
+      expect(toIsoTime({ "hour": 100, "minute": -2, "second": 0, "millis": 1000 })).toBe("100:-02:00.1000")
+    ]
+  ),
+
+  test("the ISO date and time parsers read the usual and the unusual forms alike", () =>
+    val error = (r: Date | Error): String => if r is Error then r["message"] else "no error"
+    return [
+      expect(toIsoDate(unwrapDate(parseIsoDate("2024-02-29")))).toBe("2024-02-29"),
+      expect(toIsoDate(unwrapDate(parseIsoDate("2024-2-9")))).toBe("2024-02-09"),
+      expect(error(parseIsoDate("2024-02-30"))).toBe("day out of range for 2024-2: 30"),
+      expect(error(parseIsoDate("2024-02-2x"))).toBe("invalid day in ISO date: 2024-02-2x"),
+      expect(toIsoTime(unwrapTime(parseIsoTime("10:30:45")))).toBe("10:30:45.000"),
+      expect(toIsoTime(unwrapTime(parseIsoTime("10:30:45.007")))).toBe("10:30:45.007"),
+      expect(toIsoTime(unwrapTime(parseIsoTime("1:2:3.5")))).toBe("01:02:03.500"),
+      expect(parseIsoTime("10:30:45.00") is Error).toBe(false),
+      expect(parseIsoTime("10:60:00") is Error).toBe(true)
+    ]
+  ),
+
+  test("compare goes by instant, however the fields are written", () =>
+    val at = (year: Int64, month: Int64, day: Int64, hour: Int64): DateTime =>
+      return {
+        "year": year,
+        "month": month,
+        "day": day,
+        "hour": hour,
+        "minute": 0,
+        "second": 0,
+        "millis": 0
+      }
+    return [
+      expect(compare(at(2024, 1, 1, 24), at(2024, 1, 2, 0))).toBe(0),
+      expect(compare(at(2024, 2, 30, 0), at(2024, 3, 1, 0))).toBe(0),
+      expect(compare(at(2023, 13, 1, 0), at(2024, 1, 1, 0))).toBe(0),
+      expect(compare(at(-1, 12, 31, 23), at(0, 1, 1, 0))).toBe(-1),
+      expect(isBefore(at(2024, 1, 31, 0), at(2024, 2, 1, 0))).toBe(true),
+      expect(isAfter(at(2024, 1, 2, 0), at(2024, 1, 1, 25))).toBe(false)
+    ]
   )
 ])
 

@@ -87,6 +87,8 @@ pub const NKIND_MAP: u32 = 9; // *LinMap heap field → 8-byte pointer
 /// Set in a descriptor row's kind word over [`NKIND_SEALED`] where the field's type has no `null`.
 /// It is not part of the layout: readers of the kind strip it.
 pub const NKIND_NOT_NULL: u32 = 0x100;
+/// Set in a named-descriptor row whose field name is written to JSON as it stands.
+pub const NKIND_PLAIN_NAME: u32 = 0x200;
 /// Float32 field stored as 4 bytes in-struct (physical f32), boxed as TAG_FLOAT32 (exact f32 bits).
 /// Distinct from NKIND_FLOAT64 so `nkind_size_align` returns (4,4) and `struct_size_from_named_desc`
 /// reconstructs the correct 4-byte slot size instead of over-sizing to 8 bytes.
@@ -149,7 +151,7 @@ pub const fn nkind_size_align(nkind: u32) -> (u32, u32) {
 /// implementation always builds the result with a flat allocator (`lin_flat_array_alloc_*`), never a
 /// tagged array. Lowering reads such a result with a typed flat load; a function may be listed only when
 /// that holds on every return path.
-pub const RUNTIME_FLAT_ARRAY_RETURNS: &[&str] = &["lin_sort_perm", "lin_sort_perm_first"];
+pub const RUNTIME_FLAT_ARRAY_RETURNS: &[&str] = &["lin_sort_perm", "lin_sort_perm_first", "lin_sort_columns"];
 
 /// Every `import foreign "lin-runtime"` decl that returns a runtime-built sealed record (PERFORMANCE.md § Runtime-built records),
 /// with its DECLARED argument count. Codegen appends two hidden descriptor args to each call, so

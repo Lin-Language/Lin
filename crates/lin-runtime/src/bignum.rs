@@ -266,7 +266,11 @@ pub unsafe extern "C" fn lin_bignum_to_string(a: *const u8) -> *mut LinString {
 /// `toInt64(a)` — `Int64 | Error` (Error if out of `Int64` range). Returns a boxed TaggedVal so the
 /// success arm is a boxed Int64 and the failure arm is the Error object (the union is `AnyVal`).
 #[no_mangle]
-pub unsafe extern "C" fn lin_bignum_to_int64(a: *const u8) -> *mut u8 {
+pub unsafe extern "C" fn lin_pair_bignum_to_int64(a: *const u8) -> crate::pair::Tagged {
+    crate::pair::Tagged::from_box(bignum_to_int64_boxed(a), crate::tagged::TAG_INT64)
+}
+
+unsafe fn bignum_to_int64_boxed(a: *const u8) -> *mut u8 {
     match borrow(a) {
         Some(x) => match x.to_i64() {
             Some(n) => crate::tagged::lin_box_int64(n),
