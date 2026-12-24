@@ -246,6 +246,8 @@ enum Res<'a> {
     Unknown,
 }
 
+mod tuple_args;
+
 struct Pass<'a> {
     main: &'a TypedModule,
     imports: &'a HashMap<String, TypedModule>,
@@ -1117,6 +1119,7 @@ impl<'a> Pass<'a> {
                         self.check_arg(key, ix, func, i, a, p, wide.as_ref(), out);
                         self.check_copy_arg(key, ix, func, i, a, p, out);
                         self.check_layout_arg(key, ix, func, i, a, p, out);
+                        self.check_tuple_arg(key, ix, func, i, a, p, out);
                     }
                 }
             }
@@ -1238,7 +1241,7 @@ impl<'a> Pass<'a> {
                     ));
                     return;
                 }
-                self.checks.borrow_mut().push(RuntimeCheck { span: w.span, to: w.element.clone(), shape });
+                self.checks.borrow_mut().push(RuntimeCheck { span: w.span, to: w.element.clone(), shape, copy: false });
             } else {
                 let into = who_or(&who, "the list");
                 out.push(Diagnostic::error(
@@ -1617,6 +1620,8 @@ pub struct RuntimeCheck {
     to: Type,
     /// The named types of `to`, where the value's kind does not show that it fits.
     shape: Option<Vec<(String, Type)>>,
+    /// The argument is a tuple that the callee keeps: give it a list of type `to` instead.
+    copy: bool,
 }
 
 /// Check each such argument where the call makes it, as `a[0] = v` checks `v`. The argument keeps its type.
@@ -1644,6 +1649,11 @@ pub fn insert_checks(module: &mut TypedModule, imports: &HashMap<String, TypedMo
             let Some(check) = checks.iter().find(|c| c.span == span) else { continue };
             let from = a.ty();
             let value = std::mem::replace(a, TypedExpr::NullLit(span));
+            if check.copy {
+                let tuple = strip_coerce(&value).clone();
+                *a = TypedExpr::MakeArray { elements: Vec::new(), spreads: vec![(0, tuple)], ty: check.to.clone(), span };
+                continue;
+            }
             let value = match &check.shape {
                 Some(named_defs) => TypedExpr::FromJson {
                     check: true,

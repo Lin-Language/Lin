@@ -633,12 +633,37 @@ pub(crate) unsafe fn seal_copy(arr: *mut LinArray) {
     (*arr).cap = (*arr).len;
 }
 
-/// Refuse to grow a read-only copy.
+/// The `_pad3[2]` bit of a tuple's list: its elements may be written, its length may not change.
+pub(crate) const FIXED_LENGTH: u8 = 4;
+
+/// Give the new list `arr` the fixed length of a tuple. Like a read-only copy it is left full.
+pub(crate) unsafe fn fix_length(arr: *mut LinArray) {
+    (*arr)._pad3[2] |= FIXED_LENGTH;
+    (*arr).cap = (*arr).len;
+}
+
+/// [`fix_length`] for the list a call makes of a tuple.
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_fix_length(arr: *mut LinArray) {
+    if !arr.is_null() {
+        fix_length(arr);
+    }
+}
+
+/// Refuse to grow a read-only copy or a tuple.
 #[inline]
 unsafe fn refuse_copy(arr: *const LinArray) {
     if (*arr)._pad3[2] != 0 {
-        crate::view::fault_read_only();
+        fault_growth(arr);
     }
+}
+
+#[cold]
+unsafe fn fault_growth(arr: *const LinArray) -> ! {
+    if (*arr)._pad3[2] == FIXED_LENGTH {
+        crate::fault::runtime_fault("Runtime error: cannot grow a tuple: its length is fixed. Store it under a list type (`val list: T[] = t`) to get a list of its own")
+    }
+    crate::view::fault_read_only()
 }
 
 /// Make the pointer array `arr` a read-only copy: it faults on a push, as on any other write.
@@ -732,7 +757,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_push(arr: *mut LinArray, sp
     if len == cap {
         // A read-only copy is made full, so that no push reaches it without passing here.
         if (*arr)._pad3[2] != 0 {
-            crate::view::fault_read_only();
+            fault_growth(arr);
         }
         let new_cap = cap * 2;
         let old_layout = ptr_array_data_layout(cap);
@@ -761,7 +786,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_push_owned(arr: *mut LinArr
         if (*arr)._pad3[2] != 0 {
             // The array owns the struct from the call, so a refused push drops it.
             crate::sealed::lin_sealed_release_self(sptr);
-            crate::view::fault_read_only();
+            fault_growth(arr);
         }
         let new_cap = cap * 2;
         let old_layout = ptr_array_data_layout(cap);
@@ -871,7 +896,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_get_ptr(arr: *const LinArra
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_set(arr: *mut LinArray, idx: i64, new_sptr: *mut u8) {
     if arr.is_null() || new_sptr.is_null() { return; }
-    if (*arr)._pad3[2] != 0 {
+    if (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
         crate::view::fault_read_only();
     }
     let len = (*arr).len as i64;
@@ -1150,7 +1175,7 @@ unsafe fn array_push_checked(arr: *mut LinArray, elem_ptr: *const u8, tag: u8) {
         // The element was handed over.
         let tv = crate::tagged::TaggedVal { tag, _pad: [0; 7], payload: *(elem_ptr as *const u64) };
         crate::tagged::release_tagged_payload_pub(&tv);
-        crate::view::fault_read_only();
+        fault_growth(arr);
     }
     // A record list copies the element's fields: push as the retaining path does, then drop the
     // reference handed over.
@@ -1307,7 +1332,7 @@ pub unsafe extern "C-unwind" fn lin_array_push_tagged(arr: *mut LinArray, tagged
         if !tagged.is_null() {
             crate::tagged::release_tagged_payload_pub(&*(tagged as *const crate::tagged::TaggedVal));
         }
-        crate::view::fault_read_only();
+        fault_growth(arr);
     }
     // A record list copies the element's fields: push as the retaining path does, then drop the
     // reference handed over.
@@ -1360,7 +1385,7 @@ pub unsafe extern "C-unwind" fn lin_array_push_tagged(arr: *mut LinArray, tagged
 pub unsafe extern "C-unwind" fn lin_array_push_sumnode_owned(arr: *mut LinArray, node: *mut u8) {
     if !arr.is_null() && (*arr)._pad3[2] != 0 {
         crate::sumnode::lin_sumnode_release_self(node);
-        crate::view::fault_read_only();
+        fault_growth(arr);
     }
     if arr.is_null() || (*arr).elem_tag != 0xFF || (*arr).refcount >= crate::string::IMMORTAL_RC {
         let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_SUMNODE, _pad: [0; 7], payload: node as u64 };
@@ -1811,7 +1836,7 @@ pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64
         }
     }
     let guard = ReleaseOnUnwind(tagged);
-    if !arr.is_null() && (*arr)._pad3[2] != 0 {
+    if !arr.is_null() && (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
         crate::view::fault_read_only();
     }
     let converted = check_set(arr, idx, tagged as *const crate::tagged::TaggedVal);
@@ -1845,7 +1870,7 @@ pub unsafe extern "C-unwind" fn lin_array_set_sumnode_owned(arr: *mut LinArray, 
     }
     let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_SUMNODE, _pad: [0; 7], payload: node as u64 };
     let guard = ReleaseOnUnwind(node);
-    if !arr.is_null() && (*arr)._pad3[2] != 0 {
+    if !arr.is_null() && (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
         crate::view::fault_read_only();
     }
     let converted = check_set(arr, idx, &tv);
@@ -1864,7 +1889,7 @@ pub unsafe extern "C-unwind" fn lin_array_set_sumnode_owned(arr: *mut LinArray, 
 /// reference with the bytes, and a record array converts the value and releases it.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
-    if !arr.is_null() && (*arr)._pad3[2] != 0 {
+    if !arr.is_null() && (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
         crate::view::fault_read_only();
     }
     // The value's reference was handed over; a fault from the check releases it.
@@ -4328,8 +4353,10 @@ pub unsafe extern "C-unwind" fn lin_array_as_flat(arr: *mut LinArray, elem_tag: 
         (*out).len = (i + 1) as u64;
     }
     // A conversion of a copy is a copy.
-    if (*arr)._pad3[2] != 0 {
+    if (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
         seal_copy(out);
+    } else if (*arr)._pad3[2] != 0 {
+        fix_length(out);
     }
     out
 }

@@ -11734,3 +11734,83 @@ val l: (String | Int32)[][] = m
 "#);
     assert!(!ok && msg.contains("(String | Int32)[][]"), "{msg}");
 }
+
+// #1298: a tuple given to a list parameter was the same array, so a callee could grow it.
+#[test]
+fn test_a_tuple_passed_to_a_function_that_adds_to_the_list_does_not_compile() {
+    for (callee, name) in [
+        ("val f = (xs: String[]): Null => push(xs, \"z\")", "f"),
+        ("val g = (xs: String[]): Null => push(xs, \"z\")\nval f = (xs: String[]): Null => g(xs)", "f"),
+        ("val f = (xs: String[]): Null =>\n  val ys = xs\n  if length(ys) > 9 then push(ys, \"z\")", "f"),
+        ("val f = <T>(xs: T[]): Null => push(xs, xs[0])", "f"),
+        ("val f = push", "f"),
+    ] {
+        let (ok, msg) = check_source(&format!(
+            "import {{ push, length }} from \"std/array\"\n{callee}\nval main = (): Null =>\n  val t: [String, String] = [\"a\", \"b\"]\n  {name}(t{})\n",
+            if callee == "val f = push" { ", \"z\"" } else { "" }
+        ));
+        assert!(!ok && msg.contains("whose length is fixed") && msg.contains("val list: String[] = t"), "{callee}: {msg}");
+    }
+}
+
+#[test]
+fn test_a_write_into_the_copy_of_a_number_tuple_does_not_compile() {
+    for call in ["f(n)", "set(n, 0, 9)"] {
+        let (ok, msg) = check_source(&format!(
+            "import {{ set }} from \"std/array\"\nval f = (xs: Int32[]): Null => xs[0] = 9\nval main = (): Null =>\n  val n: [Int32, Int32] = [1, 2]\n  {call}\n"
+        ));
+        assert!(!ok && msg.contains("the write would not reach `n`"), "{call}: {msg}");
+    }
+}
+
+#[test]
+fn test_a_tuple_passed_to_a_list_parameter_is_copied_when_kept_and_written_through_otherwise() {
+    let out = run(r#"import { print } from "std/io"
+import { set, length, sort } from "std/array"
+var held: String[] = []
+val keep = (xs: String[]): Null => held = xs
+val back = (xs: String[]): String[] => xs
+val boxed = (xs: String[]): { "l": String[] } => { "l": xs }
+val closes = (xs: String[]): () => String => () => xs[0]
+val write = (xs: String[]): Null => set(xs, 0, "w")
+val writeKeep = (xs: String[]): String[] =>
+  xs[1] = "k"
+  return xs
+val read = (xs: Int32[]): Int32 => xs[0] + length(xs)
+val rows = (xs: { "n": Int32 }[]): Null => xs[0]["n"] = 5
+
+val main = (): Null =>
+  val t: [String, String] = ["a", "b"]
+  keep(t)
+  val b = back(t)
+  val o = boxed(t)
+  val c = closes(t)
+  t[0] = "changed"
+  print("${held} ${b} ${o} ${c()} ${t}")
+  write(t)
+  val same = writeKeep(t)
+  print("${t} ${same}")
+  val n: [Int32, Int32] = [1, 2]
+  print("${read(n)} ${sort(n, (p, q) => q - p)} ${n}")
+  val r: [{ "n": Int32 }, { "n": Int32 }] = [{ "n": 1 }, { "n": 2 }]
+  rows(r)
+  print("${r}")
+
+main()
+"#);
+    assert_eq!(
+        out,
+        vec![r#"["a", "b"] ["a", "b"] {"l": ["a", "b"]} a ["changed", "b"]"#, r#"["w", "k"] ["w", "k"]"#, "3 [2, 1] [1, 2]", r#"[{"n": 5}, {"n": 2}]"#]
+    );
+}
+
+#[test]
+fn test_a_function_value_that_grows_a_tuple_faults() {
+    for (ty, value, extra) in [("String", r#"["a", "b"]"#, r#""z""#), ("Int32", "[1, 2]", "3"), ("Float64", "[1.0, 2.0]", "3.0")] {
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ push, set }} from \"std/array\"\nimport {{ async, await }} from \"std/async\"\nval grow = (xs: {ty}[]): Null => push(xs, {extra})\nval write = (xs: {ty}[]): Null => set(xs, 0, {extra})\nval apply = (f: ({ty}[]) => Null, xs: {ty}[]): Null => f(xs)\nval main = (): Null =>\n  val t: [{ty}, {ty}] = {value}\n  apply(write, t)\n  val r = await(async(() => apply(grow, t)))\n  if r is Error then print(\"refused\")\n  apply(grow, t)\n\nmain()\n"
+        );
+        let stderr = run_expecting_fault(&src);
+        assert!(stderr.contains("cannot grow a tuple"), "{ty}: {stderr}");
+    }
+}
