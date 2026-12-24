@@ -1976,3 +1976,28 @@ run(3)
 "#);
     assert_eq!(output, ["abc979899", "[2]"]);
 }
+
+/// `some`, `every` and `find` over a `range` read the string the same way, stopping early or not.
+#[test]
+fn test_string_reads_in_a_searching_range_loop() {
+    let output = run(r#"import { print } from "std/io"
+import { toString, charCode, at } from "std/string"
+import { range, some, every, find, map } from "std/iter"
+
+val digitsFrom = (s: String, from: Int32, to: Int32): Null =>
+  val end = range(from, to).find(i => s.charCode(i) < 48 || s.charCode(i) > 57)
+  val any = range(from, to).some(i => s.at(i) == ",")
+  val all = range(from, to).every(i => s.charCode(i) >= 44)
+  print("${toString(end)} ${toString(any)} ${toString(all)}")
+  return null
+
+digitsFrom("12,345", 0, 6)
+digitsFrom("12,345", 3, 6)
+digitsFrom("12,345", 0, 40)
+digitsFrom("12é,3", 0, 5)
+digitsFrom("12,345", -3, 0)
+digitsFrom("", 0, 0)
+print(toString(range(0, 3).map(i => i * 2).find(i => "abcdefg".at(i) == "e")))
+"#);
+    assert_eq!(output, ["2 true true", "null false true", "2 true false", "2 true true", "null false true", "null false true", "4"]);
+}
