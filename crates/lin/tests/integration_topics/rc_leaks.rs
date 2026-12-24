@@ -12579,7 +12579,7 @@ fn test_a_chain_value_read_before_a_call_survives_it() {
     let src = r#"
 import { print } from "std/io"
 import { for, range } from "std/iter"
-import { length, push, set } from "std/array"
+import { length, push, set, pop, removeAt, insertAt } from "std/array"
 import { async, await } from "std/async"
 
 type Tls = { "cert": String | Null, "port": Int32 }
@@ -12598,6 +12598,16 @@ val replaceGlobal = (i: Int32): Null =>
   return null
 
 val rows: Config[] = []
+val popRows = (): Null =>
+  rows.pop()
+  return null
+val removeRows = (): Null =>
+  rows.removeAt(0)
+  return null
+val shiftRows = (i: Int32): Null =>
+  rows.insertAt(0, make(i + 700))
+  rows.removeAt(1)
+  return null
 val byName: { String: Config } = {}
 val overwriteEntry = (i: Int32): Null =>
   byName["k"] = make(i + 600)
@@ -12643,6 +12653,20 @@ val listPop = (i: Int32): Null =>
   overwriteRows(i)
   val z = churn(i)
   if third != null then total = total + length(third)
+  rows.push(make(i + 10))
+  val popped = rows[rows.length() - 1]["server"]["tls"]["cert"]
+  popRows()
+  val p = churn(i)
+  if popped != null then total = total + length(popped)
+  rows.push(make(i + 20))
+  val removed = rows[0]["server"]["tls"]["cert"]
+  removeRows()
+  val q = churn(i)
+  if removed != null then total = total + length(removed)
+  val shifted = rows[0]["server"]["tls"]["cert"]
+  shiftRows(i)
+  val r = churn(i)
+  if shifted != null then total = total + length(shifted)
   byName["k"] = make(i)
   val entry = byName["k"]["server"]["tls"]["cert"]
   overwriteEntry(i)
@@ -12726,9 +12750,9 @@ range(0, 3).for(i =>
   if r is Error then print("faulted ${i}"))
 "#;
     let expected = [
-        "globalRoot 20", "closureRoot 62", "listPop 102", "parentWrite 162", "stored 222", "across 282", "faulted 0", "globalRoot 302",
-        "closureRoot 344", "listPop 384", "parentWrite 444", "stored 504", "across 564", "faulted 1", "globalRoot 584", "closureRoot 626",
-        "listPop 666", "parentWrite 726", "stored 786", "across 846", "faulted 2",
+        "globalRoot 20", "closureRoot 62", "listPop 166", "parentWrite 226", "stored 286", "across 346", "faulted 0", "globalRoot 366",
+        "closureRoot 408", "listPop 512", "parentWrite 572", "stored 632", "across 692", "faulted 1", "globalRoot 712", "closureRoot 754",
+        "listPop 858", "parentWrite 918", "stored 978", "across 1038", "faulted 2",
     ];
     assert_eq!(run(src), expected);
 }
