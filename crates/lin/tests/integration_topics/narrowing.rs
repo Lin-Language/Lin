@@ -2331,13 +2331,20 @@ both(wide)
 /// read at two element types.
 #[test]
 fn test_is_told_by_fields_still_holds_a_list_to_one_element_type() {
-    for (member, other, empty, write, read) in [
-        ("String[]", "Int32[]", "[]", r#"a.push("x")"#, "b"),
-        (r#"{ "n": String[] }"#, r#"{ "n": Int32[] }"#, r#"{ "n": [] }"#, r#"a["n"].push("x")"#, r#"b["n"]"#),
-        ("String[][]", "Int32[][]", "[[]]", r#"a.push(["x"])"#, "b"),
-    ] {
-        let src = format!(
-            r#"import {{ print }} from "std/io"
+    let shapes = [
+        ("E[]", "[]", "v[\"c\"]"),
+        (r#"{ "n": E[] }"#, r#"{ "n": [] }"#, "v[\"c\"][\"n\"]"),
+        (r#"{ "n": E[] }[]"#, r#"[{ "n": [] }]"#, "v[\"c\"][0][\"n\"]"),
+        ("E[][]", "[[]]", "v[\"c\"][0]"),
+    ];
+    for (container, empty, list) in shapes {
+        for (first, second, value) in [("String", "Int32", "\"x\""), ("Int32", "String", "1")] {
+            let member = container.replace('E', first);
+            let other = container.replace('E', second);
+            let written = list.replace("v[", "a[").replacen("a[\"c\"]", "a", 1);
+            let read = list.replace("v[", "b[").replacen("b[\"c\"]", "b", 1);
+            let src = format!(
+                r#"import {{ print }} from "std/io"
 import {{ push }} from "std/array"
 type M = {{ "c": {member} }}
 type W = {{ "d": Int32 }}
@@ -2346,7 +2353,7 @@ type T = {{ "c": {other} }}
 val both = (a: {member}, v: AnyVal): Null =>
   if v is T then
     val b = v["c"]
-    {write}
+    {written}.push({value})
     print({read})
   else print("not T")
   return null
@@ -2356,7 +2363,8 @@ val typed = (v: U): Null =>
 val s: M = {{ "c": {empty} }}
 typed(s)
 "#
-        );
-        assert_eq!(run(&src), vec!["not T"], "{member}");
+            );
+            assert_eq!(run(&src), vec!["not T"], "{member}");
+        }
     }
 }

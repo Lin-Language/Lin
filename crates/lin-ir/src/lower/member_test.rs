@@ -48,6 +48,13 @@ fn shape(fields: &Fields) -> Vec<(&String, Option<Type>)> {
         .collect()
 }
 
+fn is_scalar(ty: &Type) -> bool {
+    match ty {
+        Type::Union(members) => members.iter().all(is_scalar),
+        _ => ty.is_numeric() || matches!(ty, Type::Bool | Type::Str | Type::Null),
+    }
+}
+
 fn admits_absence(ty: &Type) -> bool {
     match ty {
         Type::Null | Type::TypeVar(_) => true,
@@ -171,8 +178,7 @@ pub(super) fn member_test(scrut_ty: &Type, target: &Type, named_defs: &[(String,
     // A walk changes nothing under a field `wanted` declares a scalar. A tagged member can hold
     // another type there (#1310).
     let tagged = scrut.iter().any(|m| holds_literal(m, named_defs, &mut Vec::new()));
-    let scalar = |t: &Type| t.is_numeric() || matches!(t, Type::Bool | Type::Str | Type::Null);
-    let keys = wanted.iter().filter(|(_, t)| tagged || !scalar(t)).map(|(key, _)| key.clone()).collect();
+    let keys = wanted.iter().filter(|(_, t)| tagged || !is_scalar(t)).map(|(key, _)| key.clone()).collect();
     // A field every record member requires is there, so only its kind can be in question. One test
     // stays, to refuse the members that are not records.
     let guaranteed = |key: &str| records.iter().all(|fields| fields.get(key).is_some_and(|t| !admits_absence(t)));
