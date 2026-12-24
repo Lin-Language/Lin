@@ -1,5 +1,5 @@
 //! `serde` serialisation straight from Lin values, for `writeJson`: no intermediate
-//! `serde_json::Value` tree. A map's keys are written in its order, a record's in byte order.
+//! `serde_json::Value` tree. Object keys are written in byte order.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -158,7 +158,8 @@ impl Serialize for Json<'_> {
                     seq.end()
                 }
                 Node::Map(map) => {
-                    let entries = map_entries(map);
+                    let mut entries = map_entries(map);
+                    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                     let mut object = s.serialize_map(Some(entries.len()))?;
                     for (key, value) in &entries {
                         object.serialize_entry(key.as_ref(), &self.child(Node::Value(value)))?;

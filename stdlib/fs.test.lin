@@ -51,8 +51,6 @@ val nullOrError = (r: Null | Error): String =>
     is Null => "null"
     else => "other"
 
-type ZThenA = { "z": Int32, "a": { Int32: String } }
-
 val s = suite("std/fs", [
   // ── return shapes: every FFI-backed wrapper read back at its declared type ──
   test("String | Error wrappers return a real String on success and an Error on failure", () =>
@@ -655,17 +653,16 @@ val s = suite("std/fs", [
         ]
   ),
 
-  test("writeJson sorts a record's keys and keeps an integer-keyed map's order", () =>
+  test("writeJson sorts keys and writes an integer-keyed map", () =>
     val path = tmpJson
     var m: { Int32: String } = {}
     m[2] = "b"
     m[10] = "a"
-    val record: ZThenA = { "z": 1, "a": m }
-    path.writeJson(record, { "compact": true })
+    path.writeJson({ "z": 1, "a": m }, { "compact": true })
     val written = readFile(path)
     path.rm({})
     return [
-      expect(written.toString()).toBe("{\"a\":{\"2\":\"b\",\"10\":\"a\"},\"z\":1}")
+      expect(written.toString()).toBe("{\"a\":{\"10\":\"a\",\"2\":\"b\"},\"z\":1}")
     ]
   )
 ])

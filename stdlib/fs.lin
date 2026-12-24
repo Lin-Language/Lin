@@ -91,7 +91,6 @@ export val readJson = (path: String): AnyVal | Error =>
   lin_fs_read_json(path)
 
 // Serialise `value` to JSON and write it to `path`, truncating any existing file.
-// A map's keys are written in the map's order, those of a declared record type in byte order.
 // @param path  the file to write.
 // @param value  the AnyVal value to serialise.
 // @param opts  accepts `{ compact }`; when true, output is minified rather than pretty-printed.

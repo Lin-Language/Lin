@@ -4525,39 +4525,33 @@ show(readJson("{}"))
     );
 }
 
-/// The typed decoders list a map's keys as `readJson` does, and a map read and written back keeps them.
+/// The typed decoders list a map's keys as `readJson` does.
 #[test]
-fn test_a_json_map_read_and_written_back_keeps_its_order() {
+fn test_a_decoded_json_map_keeps_document_order() {
     let keys: Vec<String> = (0..5000).map(|i| format!("k{}", (i * 7919) % 5000)).collect();
     let body = keys.iter().enumerate().map(|(i, k)| format!("\"{k}\":{i}")).collect::<Vec<_>>().join(",");
     let doc = format!("{{{body},\"k0\":-1}}");
     let expected = doc.replace("\"k0\":0,", "\"k0\":-1,").replace(",\"k0\":-1}", "}");
     let dir = std::env::temp_dir();
     let path = dir.join(format!("lin_json_map_{}.json", std::process::id()));
-    let out_path = dir.join(format!("lin_json_map_{}.out.json", std::process::id()));
     fs::write(&path, &doc).unwrap();
     let out = run(&format!(
         r#"import {{ print }} from "std/io"
-import {{ readFile, readJson, writeJson }} from "std/fs"
+import {{ readJson }} from "std/fs"
 import {{ fromJson, toJson }} from "std/json"
 type Counts = {{ String: Int32 }}
 val show = (m: Counts | Error) =>
   match m
     is Error => print("error")
-    else =>
-      writeJson("{out}", m, {{ "compact": true }})
-      print(readFile("{out}"))
-      print(toJson(m))
+    else => print(toJson(m))
 show(fromJson(Counts, readJson("{path}")))
 val tree = readJson("{path}")
 show(fromJson(Counts, tree))
 "#,
-        out = out_path.display(),
         path = path.display()
     ));
     let _ = fs::remove_file(&path);
-    let _ = fs::remove_file(&out_path);
-    assert_eq!(out.len(), 4);
+    assert_eq!(out.len(), 2);
     assert!(out.iter().all(|line| *line == expected), "{}", &out[0][..200]);
 }
 

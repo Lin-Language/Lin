@@ -135,7 +135,6 @@ val writeJson = (path: String, value: AnyVal, opts: WriteJsonOpts | Null): Null 
 ```
 
 Serialise `value` to JSON and write it to `path`, truncating any existing file.
-A map's keys are written in the map's order, those of a declared record type in byte order.
 - **`path`** — the file to write.
 - **`value`** — the AnyVal value to serialise.
 - **`opts`** — accepts `{ compact }`; when true, output is minified rather than pretty-printed.
