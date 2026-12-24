@@ -923,6 +923,25 @@ fn test_parsing_a_substring_in_place_matches_parsing_the_copy() {
 }
 
 #[test]
+fn test_substring_try_parse_is_fused_and_keeps_null() {
+    let src = r#"import { print } from "std/io"
+import { substring } from "std/string"
+import { tryParseInt32, tryParseFloat64 } from "std/number"
+val s = "ab -12 2.5"
+val show = (i: Int32, j: Int32): Null =>
+  print("${tryParseInt32(substring(s, i, j))} ${tryParseFloat64(substring(s, i, j))}")
+show(3, 6)
+show(0, 2)
+show(7, 10)
+show(-3, 99)
+"#;
+    let ir = build_ir(src);
+    assert!(ir.contains("lin_pair_try_parse_int32_range"), "the substring should be parsed in place");
+    assert!(ir.contains("lin_pair_try_parse_float64_range"), "the substring should be parsed in place");
+    assert_eq!(run(src), vec!["-12 -12.0", "null null", "null 2.5", "null 2.5"]);
+}
+
+#[test]
 fn test_substring_parse_fuses_only_when_the_substring_has_no_other_use() {
     let fused = build_ir(r#"import { print } from "std/io"
 import { substring } from "std/string"
