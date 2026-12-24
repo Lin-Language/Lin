@@ -1884,10 +1884,25 @@ fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// `locked`, giving up after about 100 ms: the holder may be the thread that is exiting.
+fn locked_soon<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    for _ in 0..100 {
+        match m.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+    None
+}
+
 /// Run at exit, so that a fault or `exit` on any thread leaves every item taken so far in its file.
 extern "C" fn flush_sinks() {
-    for sink in locked(&BUFFERING).iter() {
-        let _ = locked(sink).flush();
+    let Some(sinks) = locked_soon(&BUFFERING) else { return };
+    for sink in sinks.iter() {
+        if let Some(mut sink) = locked_soon(sink) {
+            let _ = sink.flush();
+        }
     }
 }
 
@@ -1942,8 +1957,13 @@ unsafe fn drive_sink(sink: &mut WriteSink) -> *mut u8 {
                 };
             }
         };
+        // Rendering can fault, and a fault exits: it must not happen under the lock exit takes.
+        let rendered = (!has_bytes(item)).then(|| render_to_string(item));
         let mut to = locked(&out);
-        append_item_bytes(item, &mut to.pending);
+        match rendered {
+            Some(text) => to.pending.extend_from_slice(&text),
+            None => append_item_bytes(item, &mut to.pending),
+        }
         crate::tagged::lin_tagged_release(item);
         if line_mode {
             to.pending.push(b'\n');
@@ -1963,6 +1983,19 @@ unsafe fn item_to_line_bytes(item: *mut u8) -> Vec<u8> {
     let mut out = Vec::new();
     append_item_bytes(item, &mut out);
     out
+}
+
+/// Whether an item is text or bytes, which are copied without being rendered.
+unsafe fn has_bytes(item: *mut u8) -> bool {
+    use crate::tagged::{lin_get_tag, lin_unbox_ptr, TAG_STR, TAG_ARRAY, TAG_UINT8, TAG_INT8};
+    match lin_get_tag(item) {
+        TAG_STR => true,
+        TAG_ARRAY => {
+            let elem_tag = (*(lin_unbox_ptr(item) as *const crate::array::LinArray)).elem_tag;
+            elem_tag == TAG_UINT8 || elem_tag == TAG_INT8
+        }
+        _ => false,
+    }
 }
 
 unsafe fn append_item_bytes(item: *mut u8, out: &mut Vec<u8>) {
@@ -4555,6 +4588,22 @@ mod tests {
             crate::tagged::lin_tagged_release(src); // drop our local ref to the upstream box
             assert_eq!(cc.load(Ordering::SeqCst), 1, "upstream closed exactly once via adapter");
         }
+    }
+
+    #[test]
+    fn flushing_at_exit_does_not_wait_for_a_held_sink() {
+        let path = std::env::temp_dir().join(format!("lin_sink_held_{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let sink = Arc::new(Mutex::new(SinkFile { file, pending: b"a line\n".to_vec() }));
+        let registered = Buffering::new(&sink);
+        let held = sink.lock().unwrap();
+        flush_sinks();
+        assert_eq!(held.pending, b"a line\n");
+        drop(held);
+        flush_sinks();
+        assert_eq!(std::fs::read(&path).unwrap(), b"a line\n");
+        drop(registered);
+        std::fs::remove_file(&path).unwrap();
     }
 
     // Backpressure guard: a newline-less stream must NOT buffer unbounded. `lines()` caps the
