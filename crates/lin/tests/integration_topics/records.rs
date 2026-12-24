@@ -13493,3 +13493,55 @@ print(box)
 "#;
     assert_union_case(src, &["9000000003", "6.0", r#"{"w": {"a": 3, "b": 4.0, "c": null, "in": 1}}"#]);
 }
+
+/// #1271: a recursive field inside an inline record is read as the recursive record, not as the
+/// inline one, also when two types differ only in which record the field names, and through a cycle
+/// of two types.
+#[test]
+fn test_from_json_decodes_recursive_fields_inside_inline_records() {
+    let src = r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+
+type D = { "c": { "x": D | Null, "l": D[] } | Null, "n": Int32 }
+type E = { "c": { "x": E | Null, "l": E[] } | Null, "s": String }
+type A = { "b": B | Null, "n": Int32 }
+type B = { "a": A | Null, "s": String }
+
+val d: D = { "c": null, "n": 1 }
+val root: D = { "c": { "x": d, "l": [] }, "n": 0 }
+val e: E = { "c": null, "s": "e" }
+val other: E = { "c": { "x": e, "l": [e] }, "s": "r" }
+val a: A = { "b": { "a": { "b": null, "n": 2 }, "s": "b" }, "n": 1 }
+val go = (): Null =>
+  print(D.fromJson(root))
+  print(E.fromJson(other))
+  print(A.fromJson(a))
+  return null
+go()
+"#;
+    assert_eq!(
+        run(src),
+        vec![
+            r#"{"c": {"x": {"c": null, "n": 1}, "l": []}, "n": 0}"#,
+            r#"{"c": {"x": {"c": null, "s": "e"}, "l": [{"c": null, "s": "e"}]}, "s": "r"}"#,
+            r#"{"b": {"a": {"b": null, "n": 2}, "s": "b"}, "n": 1}"#,
+        ]
+    );
+    run_asan_case(src, true, true);
+}
+
+/// #1271: a field naming an alias that admits `Null` accepts `null`.
+#[test]
+fn test_from_json_accepts_null_for_a_field_naming_a_nullable_alias() {
+    let src = r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+
+type D = { "c": L, "n": Int32 }
+type L = D[] | Null
+
+val v: AnyVal = { "c": [{ "c": null, "n": 1 }], "n": 0 }
+print(D.fromJson(v))
+"#;
+    assert_eq!(run(src), vec![r#"{"c": [{"c": null, "n": 1}], "n": 0}"#]);
+    run_asan_case(src, true, true);
+}
