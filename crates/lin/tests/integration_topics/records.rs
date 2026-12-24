@@ -16099,3 +16099,25 @@ print(h["b"]["s"])
         assert_eq!(cached, ["444", "444"], "{decls}");
     }
 }
+
+/// #1351: a field read through a chain uses the layout the list was built with, however many names
+/// lie between the record and the list, and the list stays the one the name holds.
+#[test]
+fn test_a_chain_read_of_a_recursive_record_list_two_names_down() {
+    let src = r#"import { print } from "std/io"
+import { push, length } from "std/array"
+type A = { "n": Int32, "s": String, "a": A | Null }
+type I = { "l": A[] }
+type H = I[]
+type J = { "i": I }
+val leaf: A = { "n": 1, "s": "leaf", "a": null }
+val l: A[] = [{ "n": 7, "s": "x", "a": leaf }]
+val h: H = [{ "l": l }]
+val j: J = { "i": { "l": l } }
+print("${h[0]["l"][0]["s"]} ${j["i"]["l"][0]["n"]}")
+h[0]["l"].push({ "n": 8, "s": "y", "a": null })
+print("${l.length()} ${j["i"]["l"][1]["s"]}")
+"#;
+    assert_eq!(run(src), vec!["x 7", "2 y"]);
+    run_asan_case(src, true, true);
+}
