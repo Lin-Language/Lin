@@ -2325,3 +2325,72 @@ run({}, {}, 4)
 "#;
     assert_eq!(run_rc_exact(src).len(), 1);
 }
+
+/// Every test of a `&&`/`||` chain narrows the operands after it, however the chain is bracketed.
+#[test]
+fn test_earlier_tests_of_a_chain_narrow_the_later_operands() {
+    let out = run(r##"import { print } from "std/io"
+import { length } from "std/array"
+val recent = (always: Boolean, last: Int64 | Null, time: Int64): Boolean =>
+  !always && last != null && time - last < 100
+val flagged = (flag: Boolean, last: Int64 | Null): Boolean =>
+  flag && last != null && last > 0
+val before = (flag: Boolean, x: Int32 | Null): Boolean =>
+  x != null && flag && x < 5
+val either = (flag: Boolean, x: Int32 | String): Boolean =>
+  x is Int32 && flag && x + 1 > 2
+val text = (flag: Boolean, s: String | Null): Boolean =>
+  flag || s == null || s.length() > 2
+print("${recent(false, 1, 2)} ${recent(false, null, 2)} ${recent(true, 1, 2)}")
+print("${flagged(true, 3)} ${flagged(true, null)}")
+print("${before(true, 3)} ${before(true, null)}")
+print("${either(true, 3)} ${either(true, "a")}")
+print("${text(false, "abc")} ${text(false, "a")} ${text(false, null)}")
+"##);
+    assert_eq!(out, vec!["true false false", "true false", "true false", "true false", "true false true"]);
+}
+
+refused!(test_chain_narrowing_dropped_by_call_between_operands, r##"var x: Int32 | Null = 1
+val clear = (): Boolean =>
+  x = null
+  return true
+val f = (flag: Boolean): Boolean => flag && x != null && clear() && x + 1 > 0
+print("${f(true)}")
+"##);
+
+/// An error literal in one branch of an `if` is checked against the return type, whatever the other
+/// members of that type are.
+#[test]
+fn test_literal_tagged_record_in_an_if_branch_beside_null() {
+    let out = run(r##"import { print } from "std/io"
+type Stop = { "kind": "stop", "name": String }
+type Wrapped = { "inner": { "kind": "w" }, "n": Int32 }
+val check = (day: Int32): Null | Error =>
+  return if day < 0 then
+    { "type": "error", "message": "not covered" }
+  else
+    null
+val stop = (n: Int32): Stop | Null => if n > 0 then { "kind": "stop", "name": "x" } else null
+val mirrored = (n: Int32): Null | Error => if n > 0 then null else { "type": "error", "message": "low" }
+val wrapped = (n: Int32): Wrapped | Null => if n > 0 then { "inner": { "kind": "w" }, "n": n } else null
+val chained = (n: Int32): Stop | Error | Null =>
+  if n > 0 then { "kind": "stop", "name": "y" } else if n < 0 then { "type": "error", "message": "neg" } else null
+print("${check(-1)}")
+print("${check(1)}")
+print("${stop(1)} ${stop(0)}")
+print("${mirrored(0)}")
+print("${wrapped(2)}")
+print("${chained(1)} ${chained(-1)} ${chained(0)}")
+"##);
+    assert_eq!(out.len(), 6, "{out:?}");
+    assert!(out[0].contains("not covered"), "{out:?}");
+    assert_eq!(out[1], "null");
+}
+
+refused!(test_chain_narrowing_of_a_field_dropped_by_call_between_operands, r##"val o: O = { "o": "a" }
+val clear = (): Boolean =>
+  o["o"] = null
+  return true
+val f = (): Boolean => o["o"] != null && clear() && need(o["o"]) > 0
+print("${f()}")
+"##);

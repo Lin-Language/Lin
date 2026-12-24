@@ -1679,6 +1679,8 @@ impl Checker {
             // And against a nullable SUM (`L | Null`): the variant literal in the other branch must be checked
             // against the sum's members, or its tag field is inferred as `String` and rejected.
             let nullable_sum_target = is_nullable_discriminated_sum_union(expected);
+            // And against a record with a literal tag (`Error | Null`), for the same reason one level down.
+            let tagged_record_target = self.holds_literal_field(expected, 0);
             // A branch passing a proven `AnyVal` variable must be checked against the type inside the
             // condition's scope, where the proof holds.
             let proving = !self.types_compatible(&crate::resolve::any_val_type(), expected)
@@ -1686,7 +1688,10 @@ impl Checker {
             if proving
                 || ((expected_pushes_into_branches(expected) || array_literal_tails(expected, expr))
                     && array_branches_pushable(expected, expr)
-                    && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target || literal_target || nullable_sum_target))
+                    && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target
+                        || literal_target
+                        || nullable_sum_target
+                        || tagged_record_target))
             {
                 let in_tail = self.in_tail_position;
                 self.in_tail_position = false;
@@ -2824,6 +2829,19 @@ impl Checker {
         self.written_out(spread_source_bound(t))
     }
 
+    /// Whether a value of `ty` has a record field of a literal type, at any depth up to 4.
+    fn holds_literal_field(&self, ty: &Type, depth: u32) -> bool {
+        depth < 4
+            && self.flat_union_members(ty).iter().any(|member| match self.resolve_named_body(member) {
+                Some(Type::Object { fields, .. }) => fields.values().any(|field| {
+                    self.flat_union_members(field).iter().any(|m| matches!(m, Type::StrLit(_) | Type::IntLit(_)))
+                        || self.holds_literal_field(field, depth + 1)
+                }),
+                Some(Type::Array(element)) => self.holds_literal_field(&element, depth + 1),
+                _ => false,
+            })
+    }
+
     pub(crate) fn resolve_named_body(&self, ty: &Type) -> Option<Type> {
         let mut current = ty.clone();
         let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -3432,6 +3450,11 @@ impl Checker {
         for test in facts {
             self.apply_null_narrowing(&Some(test.clone()), entering_then);
         }
+    }
+
+    /// Whether `place` is a binding that nothing can reassign.
+    pub(crate) fn is_immutable_binding(&mut self, place: &NarrowPlace) -> bool {
+        matches!(place, NarrowPlace::Ident(name) if self.env.lookup(name).is_some_and(|info| !info.mutable))
     }
 
     /// If `expr` is a narrowable place — a simple identifier, or an index read `base[key]…` whose

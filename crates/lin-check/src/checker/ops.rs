@@ -213,13 +213,20 @@ impl Checker {
             // Proofs accumulate along a whole `&&`/`||` chain, not only from the test just before.
             let chain = self.compound_condition_narrowings(left);
             let entering_then = matches!(op, BinOp::And);
+            let effect_free = !may_write(&typed_left);
             let mut kills = std::collections::HashSet::new();
             let before = self.index_narrowings.clone();
             let (r, right_facts) = self.on_path(&before, |this| this.in_branch(&mut kills, |this| {
                 this.env.push_scope();
                 this.apply_null_narrowing(&narrowing, entering_then);
                 for test in &chain {
-                    this.apply_proofs(test, entering_then);
+                    // An earlier test still holds after the operands that followed it only if they
+                    // could not have changed what it tested.
+                    if effect_free || this.is_immutable_binding(&test.place) {
+                        this.apply_null_narrowing(&Some(test.clone()), entering_then);
+                    } else {
+                        this.apply_proofs(test, entering_then);
+                    }
                 }
                 let r = this.infer_expr(right);
                 this.env.pop_scope();
@@ -671,4 +678,11 @@ enum OrderKind {
     Num,
     Str,
     Dyn,
+}
+
+/// Whether evaluating `expr` can change a variable or a container: it calls or assigns.
+fn may_write(expr: &TypedExpr) -> bool {
+    let mut found = matches!(expr, TypedExpr::Call { .. } | TypedExpr::LocalSet { .. } | TypedExpr::IndexSet { .. });
+    crate::typed_ir::for_each_child(expr, &mut |child| found = found || may_write(child));
+    found
 }
