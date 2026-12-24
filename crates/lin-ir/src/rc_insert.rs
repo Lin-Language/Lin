@@ -1944,6 +1944,7 @@ pub(crate) fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(
 /// Also (each read in `lin-runtime`): `lin_array_slice_dyn`, `lin_array_unique` and `lin_keys_any` only read their operand
 /// and build a new value; `lin_stream_cycle` and `lin_stream_repeat` take their own reference with `lin_tagged_clone`.
 const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
+    "lin_value_field_settled",
     "lin_iterable_length",
     "lin_array_concat_dyn",
     "lin_array_append_dyn",
@@ -2428,6 +2429,7 @@ pub(crate) fn all_args_scalar_or_str(types: &HashMap<Temp, Type>, args: &[Temp])
 /// `lin_strbuf_finish`) or acts on a raw handle passed as an integer (`lin_ffi_poke_*`, `lin_ffi_free`) takes only
 /// scalars and strings too, and still mutates or frees.
 const LEAF_RUNTIME_SYMBOLS: &[&str] = &[
+    "lin_value_field_settled",
     "lin_to_int32",
     "lin_to_float64",
     "lin_to_float32",

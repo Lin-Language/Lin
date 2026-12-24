@@ -9,6 +9,8 @@
 //!   can reach a list with a field of the wrong type (#1310). So a `T` with a literal is never
 //!   answered "yes" from its fields, and a member with one is ruled out only by the absence of its
 //!   literal fields.
+//! - The walk also gives an unshaped list or map in the fields it visits the shape its owner
+//!   declares. A value with such a field takes the walk whatever its fields say.
 //! - Anything else, such as a value carrying the fields of two members, takes the full walk.
 
 use super::match_::{lower_object_pattern_test, resolve_object_fields, variant_has_type_var, PatternTest};
@@ -17,6 +19,7 @@ use super::*;
 type Fields = indexmap::IndexMap<String, Type>;
 
 pub(super) struct MemberTest {
+    keys: Vec<String>,
     wanted: TypedPattern,
     /// The members the value must not look like for `wanted`'s fields to decide the test. `None`
     /// when the fields can never decide it.
@@ -149,7 +152,7 @@ pub(super) fn member_test(scrut_ty: &Type, target: &Type, named_defs: &[(String,
         }
         Some(others)
     })();
-    Some(MemberTest { wanted: pattern(&wanted_shape), others })
+    Some(MemberTest { keys: wanted.keys().cloned().collect(), wanted: pattern(&wanted_shape), others })
 }
 
 fn shallow(test: &TypedPattern, scrut: Temp, scrut_ty: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
@@ -170,27 +173,43 @@ pub(super) fn emit_member_test(
 ) -> Temp {
     let join = builder.alloc_block("is_member_join");
     let no = builder.alloc_block("is_member_no");
+    let walk_block = builder.alloc_block("is_member_walk");
     let mut incomings = Vec::new();
-    let mut branch = |cond: Temp, name: &'static str, builder: &mut FuncBuilder| {
-        let next = builder.alloc_block(name);
-        builder.terminate(Terminator::CondJump { cond, then_block: next, else_block: no });
+    let branch = |cond: Temp, then_block: Option<BlockId>, else_block: Option<BlockId>, builder: &mut FuncBuilder| {
+        let next = builder.alloc_block("is_member_next");
+        builder.terminate(Terminator::CondJump {
+            cond,
+            then_block: then_block.unwrap_or(next),
+            else_block: else_block.unwrap_or(next),
+        });
         builder.switch_to(next);
     };
+    let boxed = super::match_::boxed_for_walk(scrut, builder);
+    for key in &test.keys {
+        let key = builder.const_temp(Const::Str(key.clone()));
+        let settled = builder.alloc_temp(Type::Bool);
+        builder.emit(Instruction::Call {
+            dst: settled,
+            callee: CallTarget::Named("lin_value_field_settled".to_string()),
+            args: vec![boxed, key],
+            ret_ty: Type::Bool,
+        });
+        branch(settled, None, Some(walk_block), builder);
+    }
     let has_wanted = shallow(&test.wanted, scrut, scrut_ty, builder, ctx);
-    branch(has_wanted, "is_member_shaped", builder);
+    branch(has_wanted, None, Some(no), builder);
     if let Some(others) = &test.others {
-        let walk_block = builder.alloc_block("is_member_walk");
         for other in others {
             let looks_like = shallow(other, scrut, scrut_ty, builder, ctx);
-            let next = builder.alloc_block("is_member_other");
-            builder.terminate(Terminator::CondJump { cond: looks_like, then_block: walk_block, else_block: next });
-            builder.switch_to(next);
+            branch(looks_like, Some(walk_block), None, builder);
         }
         let yes = builder.const_temp(Const::Bool(true));
         incomings.push((yes, builder.current_block));
         builder.terminate(Terminator::Jump(join));
-        builder.switch_to(walk_block);
+    } else {
+        builder.terminate(Terminator::Jump(walk_block));
     }
+    builder.switch_to(walk_block);
     let walked = walk(builder);
     incomings.push((walked, builder.current_block));
     builder.terminate(Terminator::Jump(join));

@@ -2877,6 +2877,12 @@ impl<'ctx> Codegen<'ctx> {
                             // A pair meets a boxed parameter (or a box meets a pair parameter) at a call whose
                             // callee the pair analysis could not see into: convert by the callee's convention.
                             let mut fb_shells: Vec<PointerValue<'ctx>> = Vec::new();
+                            // Declared here rather than from its first call's arguments, which may be a pair.
+                            if matches!(callee, CallTarget::Named(name) if name == "lin_value_field_settled") {
+                                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                                let signature = self.context.bool_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false);
+                                self.get_or_declare_fn("lin_value_field_settled", signature);
+                            }
                             {
                                 // Every parameter is borrowed (PERFORMANCE.md § Ownership insertion): the caller keeps its reference across the call.
                                 let (callee_llvm, _convs): (Option<FunctionValue<'ctx>>, Vec<lir::Convention>) = match callee {

@@ -2325,3 +2325,38 @@ both(wide)
         ]
     );
 }
+
+/// A successful `is` leaves a list it walked matched at that element type, so a later test for
+/// another is false. A test its fields decide must not skip that: an empty list would otherwise be
+/// read at two element types.
+#[test]
+fn test_is_told_by_fields_still_holds_a_list_to_one_element_type() {
+    for (member, other, empty, write, read) in [
+        ("String[]", "Int32[]", "[]", r#"a.push("x")"#, "b"),
+        (r#"{ "n": String[] }"#, r#"{ "n": Int32[] }"#, r#"{ "n": [] }"#, r#"a["n"].push("x")"#, r#"b["n"]"#),
+        ("String[][]", "Int32[][]", "[[]]", r#"a.push(["x"])"#, "b"),
+    ] {
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type M = {{ "c": {member} }}
+type W = {{ "d": Int32 }}
+type U = M | W
+type T = {{ "c": {other} }}
+val both = (a: {member}, v: AnyVal): Null =>
+  if v is T then
+    val b = v["c"]
+    {write}
+    print({read})
+  else print("not T")
+  return null
+val typed = (v: U): Null =>
+  if v is M then both(v["c"], v) else print("not M")
+  return null
+val s: M = {{ "c": {empty} }}
+typed(s)
+"#
+        );
+        assert_eq!(run(&src), vec!["not T"], "{member}");
+    }
+}
