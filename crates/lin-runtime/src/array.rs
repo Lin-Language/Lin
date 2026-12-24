@@ -426,6 +426,16 @@ pub unsafe extern "C-unwind" fn lin_array_release_elem(elem: *const LinArrayElem
 /// popped all six callee-saved registers on every call, ~36 instructions for a one-instruction job).
 #[inline(never)]
 unsafe fn lin_array_drop(arr: *mut LinArray) {
+    // A list of packed numbers holds nothing to release in turn.
+    if matches!((*arr).elem_tag, 0xFF | SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG) {
+        crate::deep::release(crate::deep::Release::Array(arr));
+    } else {
+        drop_array(arr);
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn drop_array(arr: *mut LinArray) {
     if (*arr)._pad3[2] == LIST_VIEW {
         lin_array_release((*(arr as *mut ListView)).source);
         return;

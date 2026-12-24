@@ -2041,14 +2041,19 @@ pub unsafe extern "C" fn lin_map_release(map: *mut LinMap) {
         return;
     }
     crate::string::rc_dec_then!(map as *mut u32, {
-        lin_map_drop(map);
+        release_map(map);
     });
 }
 
 /// The refcount-hit-zero half of `lin_map_release`, out of line so the common "still shared"
 /// decrement is a prologue-free leaf.
 #[inline(never)]
-unsafe fn lin_map_drop(map: *mut LinMap) {
+unsafe fn release_map(map: *mut LinMap) {
+    crate::deep::release(crate::deep::Release::Map(map));
+}
+
+#[inline(always)]
+pub(crate) unsafe fn drop_map(map: *mut LinMap) {
     let cap = (*map).cap;
     if (*map).key_kind == KEY_KIND_DENSE {
         // Dense map: release values via bitmap-guided walk, free flat arrays.
