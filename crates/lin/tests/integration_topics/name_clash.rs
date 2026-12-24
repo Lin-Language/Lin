@@ -247,3 +247,24 @@ fn test_annotated_constant_keeps_its_type_across_a_cyclic_import() {
     let dir = TempProject::new("name_clash_cycle", &[("a.lin", a), ("b.lin", b), ("main.lin", main)]);
     assert_eq!(build_and_run(&dir, "cycle constant"), "1\n");
 }
+
+/// The symbol codegen gives export `name` of the module imported as `path`.
+fn export_symbol(path: &str, name: &str) -> String {
+    let readable: String = path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let hash = path.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    format!("{readable}_h{hash:016x}_{name}")
+}
+
+/// A local function written with the text of another module's symbol, compiled before the export.
+#[test]
+fn test_local_function_named_like_an_export_symbol_does_not_take_its_place() {
+    for (module, symbol, import, call, want) in [
+        ("./b", export_symbol("./b", "g"), "import { g } from \"./b\"\n", "g()", "export"),
+        ("std/string", "std_string_toUpper".to_string(), "import { toUpper } from \"std/string\"\n", "\"a\".toUpper()", "A"),
+    ] {
+        let squat = format!("export val viaDep = (): String =>\n  val {symbol} = (): String => \"local\"\n  return {symbol}()\n");
+        let main = format!("import {{ print }} from \"std/io\"\nimport {{ viaDep }} from \"./dep\"\n{import}print(viaDep())\nprint({call})\n");
+        let dir = TempProject::new("symbol_clash", &[("b.lin", "export val g = (): String => \"export\"\n"), ("dep.lin", &squat), ("main.lin", &main)]);
+        assert_eq!(build_and_run(&dir, module), format!("local\n{want}\n"), "{module}");
+    }
+}

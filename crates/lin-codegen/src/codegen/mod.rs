@@ -1571,7 +1571,13 @@ impl<'ctx> Codegen<'ctx> {
             let taken = self.module.get_function(&name).is_some_and(|f| {
                 f.count_basic_blocks() > 0 || !self.forward_syms.contains(&name)
             });
-            let name = if func.name.is_some() && (!seen_fn_names.insert(name.clone()) || taken) {
+            // An import's own symbols carry its prefix. A bare name is a local's binding, whose text can
+            // be another module's symbol, one not yet declared here. The main module is compiled last
+            // and defines the mocks of replaced exports under their symbols.
+            let prefix = self.ir_anon_prefix.as_str();
+            let squats = !prefix.is_empty()
+                && func.name.as_deref().is_some_and(|n| !n.starts_with(prefix) && may_be_module_symbol(n));
+            let name = if func.name.is_some() && (!seen_fn_names.insert(name.clone()) || taken || squats) {
                 format!("{}{}__lin_dup_{}", self.ir_anon_prefix, name, func.id.0)
             } else {
                 name
@@ -5744,4 +5750,14 @@ mod tbaa_tests {
         assert_ne!(ElemClass::of(&Type::Int64), ElemClass::of(&Type::Float64));
         assert_eq!(ElemClass::of(&Type::Str), None);
     }
+}
+
+/// Whether `name` has the form of a standard-library, runtime or imported-module symbol.
+fn may_be_module_symbol(name: &str) -> bool {
+    name.starts_with("std_")
+        || name.starts_with("lin_")
+        || name.match_indices("_h").any(|(i, _)| {
+            let rest = &name.as_bytes()[i + 2..];
+            rest.len() > 16 && rest[16] == b'_' && rest[..16].iter().all(u8::is_ascii_hexdigit)
+        })
 }
