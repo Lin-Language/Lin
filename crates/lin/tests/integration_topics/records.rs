@@ -13731,3 +13731,40 @@ print(root)
 "#);
     assert_eq!(out, vec!["5", "7 2", r#"{"v": 1, "up": {"v": 2, "up": null}}"#]);
 }
+
+/// #1266: a written-out record put where the narrowed list holds its element by the type's name is
+/// shared, not stored as a raw pointer.
+#[test]
+fn test_a_record_pushed_into_a_narrowed_recursive_list_is_the_same_record() {
+    let src = r#"import { print } from "std/io"
+import { push } from "std/array"
+
+type D = { "c": D[] | Int32, "n": Int32 }
+val mk = (v: Int32): D => { "c": v, "n": v }
+val add = (xs: D[], x: D): Null =>
+  xs.push(x)
+  return null
+val go = (): Null =>
+  val d: D = { "c": [mk(1)], "n": 0 }
+  val inner = d["c"]
+  if inner is D[] then
+    val a = mk(2)
+    val b = mk(3)
+    val c = mk(4)
+    inner.push(a)
+    add(inner, b)
+    val put = (): Null =>
+      inner.push(c)
+      return null
+    put()
+    a["n"] = 20
+    b["n"] = 30
+    c["n"] = 40
+    print(inner)
+  return null
+go()
+"#;
+    let want = r#"[{"c": 1, "n": 1}, {"c": 2, "n": 20}, {"c": 3, "n": 30}, {"c": 4, "n": 40}]"#;
+    assert_eq!(run(src), vec![want]);
+    run_asan_case(src, true, true);
+}
