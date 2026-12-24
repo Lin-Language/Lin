@@ -3140,21 +3140,11 @@ fn rewrite_block(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     rewrite_expr(tail, state);
 }
 
-/// `value` converted to the one list type `slot` holds, when `value` is a tuple (spec 5.3).
+/// `value` converted to the list `slot` stores it as, when it is a tuple.
 pub(crate) fn tuple_as_list(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
     let from = value.ty();
-    if !matches!(from, Type::FixedArray(_)) {
-        return None;
-    }
-    let list = match slot {
-        Type::Array(_) => slot,
-        Type::Union(members) => {
-            let mut lists = members.iter().filter(|m| matches!(m, Type::Array(_)));
-            lists.next().filter(|_| lists.next().is_none())?
-        }
-        _ => return None,
-    };
-    Some(TypedExpr::Coerce { expr: Box::new(value.clone()), from, to: list.clone(), span: value.span() })
+    let list = lin_check::compat::list_slot_for(&from, slot)?.clone();
+    Some(TypedExpr::Coerce { expr: Box::new(value.clone()), from, to: list, span: value.span() })
 }
 
 /// A tuple the list functions put into their list becomes a list of its own, as a write of it would.
