@@ -330,14 +330,14 @@ fn view_entry(value: *const TaggedVal, layout: *const Layout, depth: u32) -> Opt
 }
 
 /// Whether two shapes are of one type.
-unsafe fn same_type(of: *const Shape, target: *const Shape) -> bool {
+pub(crate) unsafe fn shapes_of_one_type(of: *const Shape, target: *const Shape) -> bool {
     !of.is_null() && !target.is_null() && (std::ptr::eq(of, target) || (*of).id != 0 && (*of).id == (*target).id)
 }
 
 /// Whether every value a container of shape `of` can be given fits `target`. A null target takes
 /// anything; an unknown or undescribed shape proves nothing.
 unsafe fn within(of: *const Shape, target: *const Shape, depth: u32) -> bool {
-    if target.is_null() || same_type(of, target) {
+    if target.is_null() || shapes_of_one_type(of, target) {
         return true;
     }
     if of.is_null() || (*target).accepts & (shape_bits::UNDESCRIBED | shape_bits::LITERAL) != 0 || depth > 32 {
@@ -436,7 +436,7 @@ pub unsafe extern "C-unwind" fn lin_tuple_convert(value: *const u8, target: *con
     if held.is_null() || target.is_null() || (*held).tag != TAG_ARRAY || (*held).payload == 0 {
         return lin_tagged_clone(value);
     }
-    if same_type(crate::shape::list_shape((*held).payload as *const LinArray), (*target).list) {
+    if shapes_of_one_type(crate::shape::list_shape((*held).payload as *const LinArray), (*target).list) {
         return lin_tagged_clone(value);
     }
     copy_containers(held, 0).unwrap_or_else(|| {
@@ -750,7 +750,7 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
     if target_shape.accepts & shape_bits::UNDESCRIBED != 0 {
         if target_shape.accepts & shape_bits::OPAQUE != 0 {
             // A tuple declared as this very type holds nothing wider.
-            if held.tag == TAG_ARRAY && same_type(crate::shape::list_shape(held.payload as *const LinArray), target_shape.list) {
+            if held.tag == TAG_ARRAY && shapes_of_one_type(crate::shape::list_shape(held.payload as *const LinArray), target_shape.list) {
                 return None;
             }
             // A record held as a map stays shared when it was declared as this very type.
@@ -773,7 +773,7 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
         TAG_MAP if !target_shape.map.is_null() => {
             let element = target_shape.map;
             let of = crate::shape::map_shape(held.payload as *const LinMap);
-            if same_type(of, element) {
+            if shapes_of_one_type(of, element) {
                 return None;
             }
             let copy = wider(of, element);
@@ -821,7 +821,7 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
             if !is_walked_list(arr) {
                 return None;
             }
-            if same_type(crate::shape::list_shape(arr), element) {
+            if shapes_of_one_type(crate::shape::list_shape(arr), element) {
                 return None;
             }
             if (*arr).elem_tag == 0xFF && wider(crate::shape::list_shape(arr), element) {
@@ -911,7 +911,7 @@ unsafe fn narrow_choice(value: *const TaggedVal, target: *const Shape, depth: u3
         TAG_MAP => {
             let of = crate::shape::map_shape(held.payload as *const LinMap);
             if !of.is_null() {
-                return if same_type(of, (*target).map) { None } else { copy_containers(value, depth) };
+                return if shapes_of_one_type(of, (*target).map) { None } else { copy_containers(value, depth) };
             }
             view_map(value, |_| Some(()), false, depth, narrow)
         }
@@ -929,7 +929,7 @@ unsafe fn narrow_choice(value: *const TaggedVal, target: *const Shape, depth: u3
             }
             let of = crate::shape::list_shape(arr);
             if !of.is_null() {
-                return if same_type(of, (*target).list) { None } else { copy_containers(value, depth) };
+                return if shapes_of_one_type(of, (*target).list) { None } else { copy_containers(value, depth) };
             }
             view_list(arr, |_| (), depth, narrow)
         }
