@@ -172,17 +172,30 @@ fn float_payload(tag: u8, f: f64) -> u64 {
     }
 }
 
+/// Run one store, after which the copies its conversions shared between their parts are forgotten, also
+/// when it faults and the thread carries on.
+#[inline(always)]
+pub(crate) unsafe fn one_store<R>(store: impl FnOnce() -> R) -> R {
+    let _end = crate::decode::EndConversion;
+    store()
+}
+
+/// Whether `value` is already a number of the one numeric type `shape` accepts.
+#[inline(always)]
+fn is_the_shapes_number(shape: &Shape, value: &TaggedVal) -> bool {
+    value.tag != TAG_NULL && value.tag as u32 == shape.number && shape.accepts & bits::RECURSIVE == 0 && shape.schema.is_null()
+}
+
 /// Check `value` against `shape`, converting it where a typed reader needs another representation.
 /// The value is borrowed.
+#[inline]
 pub(crate) unsafe fn conform(shape: *const Shape, value: &TaggedVal) -> Conformed {
-    if shape.is_null() {
+    if shape.is_null() || is_the_shapes_number(&*shape, value) {
         return Ok(None);
     }
     if !matches!(value.tag, TAG_ARRAY | TAG_MAP | TAG_RECORD) {
         return conform_level(shape, value);
     }
-    // One store is one conversion, however many parts of it convert.
-    let _copies = crate::decode::CopiesScope::start();
     crate::deep::walk(|| conform_level(shape, value))
 }
 
@@ -355,7 +368,7 @@ unsafe fn record_store(map: *mut LinMap, key: *mut LinString, value: *const Tagg
     };
     let null = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let value = if value.is_null() { &null } else { &*value };
-    let converted = conform(slot.shape, value).unwrap_or_else(|e| slot_misfit(slot, value, e).fault("record"));
+    let converted = one_store(|| conform(slot.shape, value)).unwrap_or_else(|e| slot_misfit(slot, value, e).fault("record"));
     let stored = converted.as_ref().map_or(value, |c| &c.0);
     if takes_stamp(slot.shape) {
         stamp_value(slot.shape, stored);
@@ -499,6 +512,10 @@ pub(crate) unsafe fn copy_map_shape(dst: *mut LinMap, src: *const LinMap) {
 /// when the list needs another representation. The value is borrowed. A packed buffer of numbers is
 /// checked by its own element tag. `at` is the position written, which gives a tuple's type.
 pub(crate) unsafe fn conform_element(arr: *const LinArray, at: Option<i64>, value: *const TaggedVal) -> Option<Owned> {
+    one_store(|| conform_element_part(arr, at, value))
+}
+
+unsafe fn conform_element_part(arr: *const LinArray, at: Option<i64>, value: *const TaggedVal) -> Option<Owned> {
     let tag = (*arr).elem_tag;
     let null = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let value = if value.is_null() { &null } else { &*value };
@@ -537,6 +554,10 @@ pub(crate) unsafe fn conform_element(arr: *const LinArray, at: Option<i64>, valu
 
 /// [`conform_element`] for a value about to be stored in `map`.
 pub(crate) unsafe fn conform_entry(map: *const LinMap, value: *const TaggedVal) -> Option<Owned> {
+    one_store(|| conform_entry_part(map, value))
+}
+
+unsafe fn conform_entry_part(map: *const LinMap, value: *const TaggedVal) -> Option<Owned> {
     let shape = map_shape(map);
     if shape.is_null() {
         return None;

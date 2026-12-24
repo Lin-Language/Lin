@@ -43,6 +43,8 @@ pub mod parse_range_fuse;
 pub mod substr_map_fuse;
 pub mod sum_unwind;
 pub mod dead_union_result;
+pub mod list_take;
+pub mod unused_result;
 pub mod static_array;
 pub mod unroll_hint;
 pub mod arg_extreme;

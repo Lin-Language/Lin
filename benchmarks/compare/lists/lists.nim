@@ -1,4 +1,5 @@
-# lists.nim — everyday list and iteration operations over numbers, strings and records.
+# lists.nim — everyday list and iteration operations over numbers, strings and records,
+# and in-place edits of lists.
 # Prints "RESULT=<int>". See lists.lin for the definition.
 import std/[algorithm, math, sequtils, sets, strutils, tables]
 
@@ -11,6 +12,10 @@ const
   Particles = 50000
   Products = 20000
   ShortRecordLists = 1000
+  EditReps = 100
+  Edits = 4
+  Sorted = 1000
+  Queue = 3000
   Syllables = ["ka", "lo", "mi", "ne", "ru", "sa", "ti", "vo"]
 
 type
@@ -314,6 +319,73 @@ proc labels(rows: seq[Product], salt: int32): int32 =
   let text = picked.join(";")
   int32(text.len) * 100 + int32(text[salt mod text.len])
 
+# Stacks, edits by index and queues
+
+proc brackets(xs: seq[int32], salt: int32): int32 =
+  var open: seq[int32]
+  var matched, unmatched = 0'i32
+  for x in xs:
+    let token = (x + salt) mod 6
+    if token < 3:
+      open.add token
+    elif open.len > 0 and open.pop() == token - 3:
+      inc matched
+    else:
+      inc unmatched
+  matched * 10000 + int32(open.len) * 100 + unmatched
+
+proc undo(xs: seq[int32], salt: int32): int32 =
+  var history: seq[int32]
+  var total = 0'i32
+  for x in xs:
+    if (x + salt) mod 4 == 0:
+      if history.len > 0:
+        total -= history.pop()
+    else:
+      history.add x
+      total += x
+  let top = if history.len > 0: history.pop() else: 0'i32
+  (total + top * 7 + int32(history.len)) mod 1000003
+
+# Removes and reinserts Edits items by index, then drops one.
+template editList(work, salt: untyped, bump: untyped) =
+  for k {.inject.} in 0 ..< Edits:
+    let i = (salt + k * 5) mod work.len
+    var item {.inject.} = work[i]
+    work.delete(i)
+    work.insert(bump, (salt * 3 + k * 7) mod work.len)
+  work.delete(salt mod work.len)
+
+proc editNumbers(xs: seq[int32], salt: int32): int32 =
+  var work = xs
+  editList(work, int(salt), item + int32(k))
+  work[0] + work[salt mod work.len] * 3 + work[work.len div 2] * 7
+
+proc editWords(ws: seq[string], salt: int32): int32 =
+  var work = ws
+  editList(work, int(salt), item)
+  int32(work[0][1]) + int32(work[salt mod work.len][3]) * 128 + int32(work[work.len div 2][5]) * 16384
+
+proc editParticles(rows: seq[Particle], salt: int32): int32 =
+  var work = rows
+  editList(work, int(salt), item)
+  let at = salt mod work.len
+  (work[0].id + work[at].x * 3 + work[work.len div 2].id * 7) mod 1000003
+
+proc sortedInsert(xs: seq[int32], salt: int32): int32 =
+  var ordered: seq[int32]
+  for i in 0 ..< Sorted:
+    let item = (xs[i] * 7 + salt + int32(i)) mod 10000
+    ordered.insert(item, ordered.lowerBound(item))
+  ordered[0] + ordered[Sorted div 2] * 3 + ordered[salt mod Sorted] * 7 + ordered[Sorted - 1] * 11
+
+proc drain(xs: seq[int32], salt: int32): int32 =
+  var queue = xs[salt ..< salt + Queue]
+  for i in 0 ..< Queue:
+    let item = queue[0]
+    queue.delete(0)
+    result = (result + item * int32(i mod 7 + 1)) mod 1000003
+
 proc main() =
   var shorts = newSeq[seq[int32]](Shorts)
   for g in 0 ..< Shorts:
@@ -402,6 +474,24 @@ proc main() =
     check = mix(check, searchProducts(productsByPrice, salt))
     check = mix(check, byCategory(products, salt))
     check = mix(check, labels(productsByPrice, salt))
+
+  var shortWords = newSeq[seq[string]](Shorts)
+  for g in 0 ..< Shorts:
+    shortWords[g] = words[g ..< g + 8 + g mod 9]
+  for r in 0 ..< EditReps:
+    let salt = draw(1000)
+
+    for xs in shorts:
+      check = mix(check, brackets(xs, salt))
+    check = mix(check, undo(numbers, salt))
+    for xs in shorts:
+      check = mix(check, editNumbers(xs, salt))
+    for ws in shortWords:
+      check = mix(check, editWords(ws, salt))
+    for rows in shortParticles:
+      check = mix(check, editParticles(rows, salt))
+    check = mix(check, sortedInsert(numbers, salt))
+    check = mix(check, drain(numbers, salt))
 
   echo "RESULT=", check
 
