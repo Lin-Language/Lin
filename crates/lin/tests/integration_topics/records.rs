@@ -10694,7 +10694,7 @@ val p: P = { "a": 1 }
 val v: AnyVal = p
 v["a"] = "one"
 "#);
-    assert!(kind.contains("record field `a`") && kind.contains("`T.fromJson(value)`"), "{kind}");
+    assert!(kind.contains("record field `a`") && kind.contains("it takes Int32, not a String"), "{kind}");
 }
 
 // A local bound to a nested record of a record parameter is the caller's record, also when the

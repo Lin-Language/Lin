@@ -1557,9 +1557,6 @@ pub(crate) unsafe fn settle_deferred(matched: bool) {
     }
 }
 
-/// Fault unless the `AnyVal` in `value` has the shape of the descriptor `desc`, naming the path of
-/// the first part that does not. A value of the wrong kind altogether is left to the conversion's own
-/// check where it has one (`lin_anyval_expect`).
 thread_local! {
     static WHOLE_FLOAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1570,6 +1567,9 @@ pub(crate) fn take_whole_float() -> bool {
     WHOLE_FLOAT.with(|seen| seen.replace(false))
 }
 
+/// Fault unless the `AnyVal` in `value` has the shape of the descriptor `desc`, naming the path of
+/// the first part that does not. A value of the wrong kind altogether is left to the conversion's own
+/// check where it has one (`lin_anyval_expect`).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_anyval_check(value: *const u8, desc: *const u8, expected: *const crate::string::LinString) {
     let desc = Desc { base: desc };
