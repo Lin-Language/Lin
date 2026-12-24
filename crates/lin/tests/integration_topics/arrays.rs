@@ -7415,8 +7415,6 @@ fn test_a_container_viewed_more_widely_than_declared_does_not_compile() {
     for wider in [
         r#"val a: Int32[] = [1]
 val b: (Int32 | String)[] = a"#,
-        r#"val a: [Int32, Int32] = [1, 2]
-val b: (Int32 | String)[] = a"#,
         r#"val a: { String: Int32 } = { "k": 1 }
 val b: { String: Int32 | Null } = a"#,
         r#"val a: Int32[][] = [[1]]
@@ -11326,4 +11324,63 @@ run()
         r#"in multi"#,
         r#"[{"id": 1}] [1, 2] ["a"]"#,
     ]);
+}
+
+#[test]
+fn test_a_tuple_of_mixed_types_is_stored_under_a_wider_list_as_a_copy() {
+    let out = run(r#"import { print } from "std/io"
+import { push, set } from "std/array"
+val p: [String, Int32] = ["a", 1]
+val xs: (String | Int32)[] = p
+xs.push("c")
+xs.push(2)
+val q: [Int32, Int32] = [1, 2]
+val ys: (Int32 | String)[] = q
+ys.push("x")
+val zs: Int64[] = q
+zs[0] = 9000000000
+var later: (String | Int32)[] = []
+later = p
+later.push("d")
+val inField: { "t": (String | Int32)[] } = { "t": p }
+inField["t"].push("e")
+val returned = (): (String | Int32)[] => p
+val got = returned()
+got.push("f")
+val ret2 = (b: Boolean): (String | Int32)[] =>
+  if b then return p
+  return []
+val tail = (b: Boolean): (String | Int32)[] => if b then p else []
+val tm = tail(true)
+tm.push("t")
+val maybe: (String | Int32)[] | Null = p
+if maybe != null then maybe.push("g")
+val arm: (String | Int32)[] = if true then p else []
+val nested: (String | Int32)[][] = [p, p]
+type A = { "n": Int32 }
+type B = { "s": String }
+val r: [A, B] = [{ "n": 1 }, { "s": "s" }]
+val rs: (A | B)[] = r
+rs.push({ "n": 2 })
+var st: { "t": (String | Int32)[] } = { "t": [] }
+st["t"] = p
+val fs: Float64[] = q
+val two: Boolean[] | (String | Int32)[] = p
+val mm: { String: (String | Int32)[] } = {}
+mm["a"] = p
+print("${xs} ${ys} ${zs} ${later} ${inField} ${got} ${ret2(true)} ${tm} ${maybe}")
+print("${arm} ${nested} ${rs} ${st} ${fs} ${two} ${mm} ${p} ${q} ${r}")
+"#);
+    assert_eq!(out, [
+        r#"["a", 1, "c", 2] [1, 2, "x"] [9000000000, 2] ["a", 1, "d"] {"t": ["a", 1, "e"]} ["a", 1, "f"] ["a", 1] ["a", 1, "t"] ["a", 1, "g"]"#,
+        r#"["a", 1] [["a", 1], ["a", 1]] [{"n": 1}, {"s": "s"}, {"n": 2}] {"t": ["a", 1]} [1.0, 2.0] ["a", 1] {"a": ["a", 1]} ["a", 1] [1, 2] [{"n": 1}, {"s": "s"}]"#,
+    ]);
+}
+
+#[test]
+fn test_a_list_of_tuples_is_not_a_wider_list_of_lists() {
+    let (ok, msg) = check_source(r#"val m: [[String, Int32]] = [["a", 1]]
+val l: (String | Int32)[][] = m
+"#);
+    assert!(!ok && msg.contains("(String | Int32)[][]"), "{msg}");
 }

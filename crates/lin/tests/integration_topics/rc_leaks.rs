@@ -12594,3 +12594,15 @@ fn test_writing_a_tuple_into_a_list_slot_does_not_leak() {
         "tuple_written_into_a_list_slot",
     );
 }
+
+#[test]
+fn test_copying_a_mixed_tuple_into_a_wider_list_does_not_leak() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                "import {{ print }} from \"std/io\"\nimport {{ for, range }} from \"std/iter\"\nval once = (i: Int32): Null =>\n  val p: [String, Int32] = [\"a${{i}}\", i]\n  val xs: (String | Int32)[] = p\n  val pick = (b: Boolean): (String | Int32)[] => if b then p else []\n  val ys = pick(true)\n  val zs: Boolean[] | (String | Int32)[] = p\n  val q: [Int32, Int32] = [i, i]\n  val ws: Int64[] = q\n  return null\n\nrange(0, {n}).for(once)\nprint(\"done\")\n"
+            )
+        },
+        "mixed_tuple_copied_into_a_list",
+    );
+}
