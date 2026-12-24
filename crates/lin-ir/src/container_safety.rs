@@ -588,10 +588,12 @@ impl<'a> Pass<'a> {
             if seen.contains(&r.span.start) {
                 continue;
             }
-            let may = may_hold_wider(caller, declared);
+            let flowed = path == crate::anon_safety::FLOWED_COPY;
+            let may = flowed || may_hold_wider(caller, declared);
             let returned = path.starts_with(crate::anon_safety::RETURNED_COPY);
             let choice = crate::anon_safety::is_choice(declared);
             let message = match (may, returned) {
+                _ if flowed => format!("this write may go to a copy: the value came through a call that was given a {caller} narrowed to `{declared}`, which holds exactly its own fields, so it may be a copy of it"),
                 (false, false) if choice => format!("this writes to a copy: putting a {caller} into a `{declared}` copies it, so the write would not reach the original value"),
                 (true, true) => format!("this write may go to a copy: the function returns a {caller} as its declared `{declared}`, which holds exactly its own fields, so the result is a copy unless the function built it as exactly that type"),
                 (false, true) => format!("this writes to a copy: the function returns a {caller} that it converts to its declared `{declared}` (which holds exactly its own fields), so the write would not reach the {caller}"),
@@ -1674,7 +1676,7 @@ fn close_hidden_params(params: &[TypedParam]) -> Vec<TypedParam> {
     closed
 }
 
-fn strip_coerce(mut e: &TypedExpr) -> &TypedExpr {
+pub(crate) fn strip_coerce(mut e: &TypedExpr) -> &TypedExpr {
     while let TypedExpr::Coerce { expr, .. } = e {
         e = expr;
     }

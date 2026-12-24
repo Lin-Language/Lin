@@ -1176,3 +1176,61 @@ fn a_tuple_whose_records_differ_only_by_a_literal_type_is_shared() {
     let program = "import { print } from \"std/io\"\ntype R = { \"n\": Int32, \"k\": String, \"m\": Int32 }\ntype W = { \"n\": Int32, \"k\": \"a\", \"m\": 1 | 2 }\nval f = (p: [R, Int32]): Null =>\n  p[0][\"n\"] = 9\n  return null\nval v: [W, Int32] = [{ \"n\": 1, \"k\": \"a\", \"m\": 1 }, 2]\nf(v)\nprint(v[0][\"n\"])\n";
     assert_eq!(run(program), vec!["9"]);
 }
+
+/// A packed variant narrowed to its record is a copy, wherever a call takes it (#1360). The writes
+/// should arrive once a shared sum is kept boxed; these warnings then go.
+#[test]
+fn test_a_write_to_a_narrowed_packed_variant_that_came_through_a_call_is_warned_about() {
+    let forms = [
+        "  val e = [g].map(x => x)\n  e[0][\"u\"] = 2\n",
+        "  val e = [g].filter(x => true)\n  e[0][\"u\"] = 2\n",
+        "  val e = [g].reduce(g, (a, x) => x)\n  e[\"u\"] = 2\n",
+        "  val d: R[] = []\n  val e = add(d, g)\n  e[0][\"u\"] = 2\n",
+        "  val f = (): R => g\n  val e = f()\n  e[\"u\"] = 2\n",
+        "  call(y =>\n    y[\"u\"] = 2\n    return null\n  , g)\n",
+    ];
+    for form in forms {
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+import {{ map, filter, reduce }} from "std/iter"
+type L = {{ "type": "l", "n": Int32 }}
+type T = L | R
+type R = {{ "type": "r", "u": Int32 }}
+val add = <E>(a: E[], x: E): E[] =>
+  a.push(x)
+  return a
+val call = (f: (R) => Null, x: R): Null => f(x)
+val g: T | Null = {{ "type": "r", "u": 1 }}
+if g is L || g == null then
+  print("l")
+else
+{form}print(g)
+"#
+        );
+        let (ok, text) = check(&src);
+        assert!(ok && text.contains("may go to a copy"), "expected a warning for:\n{src}\ngot: {text}");
+        assert_eq!(run(&src), &[r#"{"type": "r", "u": 1}"#], "{src}");
+    }
+}
+
+#[test]
+fn test_a_write_to_what_a_call_built_afresh_from_a_narrowed_variant_is_not_reported() {
+    let src = r#"import { print } from "std/io"
+import { map } from "std/iter"
+type L = { "type": "l", "n": Int32 }
+type T = L | R
+type R = { "type": "r", "u": Int32 }
+val g: T | Null = { "type": "r", "u": 1 }
+if g is L || g == null then
+  print("l")
+else
+  val e = [g].map(x => { ...x })
+  e[0]["u"] = 2
+  print(e[0]["u"])
+  print([g].map(x => x["u"] + 1))
+"#;
+    let (ok, text) = check(src);
+    assert!(ok && !text.contains("copy"), "{text}");
+    assert_eq!(run(src), ["2", "[2]"]);
+}
