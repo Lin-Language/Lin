@@ -5240,7 +5240,15 @@ impl Checker {
                 // Discriminant selection: find the variant whose literal-typed field matches a
                 // matching literal field in the object. Only consider variants that have a
                 // discriminant (a StrLit field) — these are the tagged-union cases.
-                let literal_variants: Vec<&IndexMap<String, Type>> = variants
+                // A variant declared after the union that holds it is still a name here.
+                let bodies: Vec<Type> = variants
+                    .iter()
+                    .map(|v| match v {
+                        Type::Named(n) => self.expand_alias_record(n).unwrap_or_else(|| v.clone()),
+                        other => other.clone(),
+                    })
+                    .collect();
+                let literal_variants: Vec<&IndexMap<String, Type>> = bodies
                     .iter()
                     .filter_map(|v| match v {
                         Type::Object { fields: f, .. } if f.values().any(is_literal_tag) => Some(f),
