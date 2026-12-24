@@ -423,6 +423,7 @@ pub(crate) fn lower_function_expr_with_id(
         intrinsic_slots: builder.intrinsic_slots.clone(),
         flat_val_slots: Default::default(),
         checked_read_temps: Default::default(),
+        record_pointer_temps: Default::default(),
         window_loops: Vec::new(),
         windows: Default::default(),
         window_keys: Default::default(),

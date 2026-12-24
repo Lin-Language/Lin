@@ -83,6 +83,8 @@ pub enum Intrinsic {
     FlatArrayIsPacked(FlatElemKind),
     /// Whether a list holds packed records, rather than tagged values.
     ArrayIsRecords,
+    /// `(arr) -> Bool`: whether a list holds its packed records by pointer.
+    ArrayHoldsRecordPointers,
     /// `(arr, start, end) -> T[]`: a fresh list of `arr[start..end]`, bounds clamped, sharing the elements.
     ListCopy,
     /// The overlapping windows of width `args[1]` (at least 1) of the list `args[0]`, each a copy.
@@ -912,6 +914,8 @@ pub struct LinFunction {
     /// the function's own class); consuming it whole first takes the payload reference with a `Retain` of the box.
     /// The exact verifier follows this model instead of the lowerer's "the box owns its payload".
     pub alias_boxes: HashMap<Temp, Temp>,
+    /// Temps holding a record list known to keep its records by pointer: an `Index` of one borrows the record.
+    pub borrowed_record_lists: std::collections::HashSet<Temp>,
     /// Set by `box_shell`: a `Return` operand of this function may be (an alias of) one of its union parameters, so
     /// a caller must not assume the result is a box distinct from its arguments.
     pub ret_may_alias: bool,
@@ -1297,4 +1301,11 @@ pub fn program_spawns_threads(modules: &[&LinModule]) -> bool {
             matches!(instr, Instruction::CallIntrinsic { intrinsic, .. } if intrinsic.spawns_threads())
         })
     })
+}
+
+impl LinFunction {
+    /// Whether this `Index` reads a record pointer out of the list, taking no reference.
+    pub fn borrows_record(&self, object: Temp, key_ty: &Type, result_ty: &Type) -> bool {
+        key_ty.is_integer() && self.borrowed_record_lists.contains(&object) && crate::lower::is_sealed_scalar_repr(result_ty)
+    }
 }

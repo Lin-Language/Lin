@@ -4361,7 +4361,11 @@ impl<'ctx> Codegen<'ctx> {
                                     self.index_trusted_form = trusted_sum_reads.contains(&(func.id, *dst));
                                     self.scratch_request = self.scratch_candidates.contains(dst);
                                     self.borrow_read = self.scratch_borrowed.contains(dst);
-                                    result = Some(self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds));
+                                    result = Some(if func.borrows_record(*object, key_ty, result_ty) {
+                                        self.record_pointer_elem(obj_v, key_v.into_int_value())
+                                    } else {
+                                        self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds)
+                                    });
                                     // A request still pending was not taken: that read owns a box.
                                     if !std::mem::take(&mut self.scratch_request) && self.scratch_candidates.contains(dst) {
                                         self.scratch_temps.insert(*dst);

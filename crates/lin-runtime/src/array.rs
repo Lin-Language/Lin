@@ -2,14 +2,16 @@ use std::alloc::{alloc, alloc_zeroed, dealloc, realloc, Layout};
 
 /// Heap-allocated growable array.
 /// Layout: refcount (u32) | elem_tag (u8) | _pad3 ([u8;3]) | len (u64) | cap (u64) | data (*mut LinArrayElem)
-///         | elem_stride (u64) | elem_desc (*const u8) | elem_named_desc (*const u8) | elem_drop (*const u8)
+///         | elem_stride (u32) | front (u32) | elem_desc (*const u8) | elem_named_desc (*const u8) | elem_drop (*const u8)
 /// elem_tag == 0xFF → tagged elements (LinArrayElem 16-byte layout).
 /// elem_tag == TAG_INT32/INT64/FLOAT32/FLOAT64 → flat scalar elements (raw T-sized layout).
 /// elem_tag == 0xFE (SEALED_ARRAY_TAG) → inline contiguous HEADER-LESS sealed-record payloads of
 ///   `elem_stride` bytes each, with `elem_desc` the heap-only field descriptor (sealed-records Stage
 ///   3) and `elem_named_desc` the NAMED full-field descriptor (PERFORMANCE.md § Representation is determined by the type,
-///   read only by the boxed materialize-on-read path). For ALL other tags
-///   `elem_stride`/`elem_desc`/`elem_named_desc` are 0/NULL and unused (never read).
+///   read only by the boxed materialize-on-read path).
+///
+/// `data` is the first element, which is past the start of the buffer once elements have been cut
+/// from the front; `cap` counts from `data`, and `front` holds the number of bytes skipped.
 ///
 /// The trailing fields are appended AFTER `data` (offset 32+) so they never disturb the fixed
 /// offsets the codegen and flat/tagged runtime paths read (refcount@0, elem_tag@4, len@8, cap@16,
@@ -25,8 +27,11 @@ pub struct LinArray {
     pub len: u64,
     pub cap: u64,
     pub data: *mut LinArrayElem,
-    /// Byte stride of one element (sealed-record arrays only; 0 otherwise).
-    pub elem_stride: u64,
+    /// Byte stride of one element (sealed-record arrays only).
+    pub elem_stride: u32,
+    /// The free bytes between the start of the buffer and `data`, left by elements cut from the
+    /// front. `cap` counts from `data`.
+    pub front: u32,
     /// Heap-only field descriptor for sealed-record elements (`lin_runtime::sealed` layout), or NULL
     /// when the record is scalar-only / the array is not a sealed-record array. Drives per-element
     /// heap-field RC (retain/release walks).
@@ -112,14 +117,67 @@ unsafe fn array_layout() -> Layout {
     )
 }
 
+/// A new list header: no stride and no free bytes in front of `data`.
+#[inline(always)]
+unsafe fn alloc_header() -> *mut LinArray {
+    let arr = alloc(array_layout()) as *mut LinArray;
+    if arr.is_null() {
+        std::alloc::handle_alloc_error(array_layout());
+    }
+    (*arr).elem_stride = 0;
+    (*arr).front = 0;
+    arr
+}
+
+/// Free the element buffer of `arr`. `front` still describes the old buffer afterwards.
+#[inline(always)]
+pub(crate) unsafe fn free_data(arr: *mut LinArray) {
+    let (size, align) = element_size_align(arr);
+    let skipped = (*arr).front as usize;
+    let layout = Layout::from_size_align_unchecked(size * (*arr).cap as usize + skipped, align);
+    dealloc(((*arr).data as *mut u8).sub(skipped), layout);
+}
+
+/// Move the elements of `arr` back to the start of its buffer, so that `data` is the allocation again
+/// and `cap` is all of it. Every reallocation needs this first.
+unsafe fn rebase(arr: *mut LinArray) {
+    rebase_by(arr, (*arr).front as usize);
+}
+
+/// [`rebase`] for a list with `skipped` free bytes in front, however many `front` records.
+unsafe fn rebase_by(arr: *mut LinArray, skipped: usize) {
+    if skipped == 0 {
+        return;
+    }
+    let (size, _) = element_size_align(arr);
+    let data = (*arr).data as *mut u8;
+    let base = data.sub(skipped);
+    std::ptr::copy(data, base, (*arr).len as usize * size);
+    (*arr).data = base as *mut LinArrayElem;
+    (*arr).cap += (skipped / size) as u64;
+    (*arr).front = 0;
+}
+
+/// For a full list about to take another element: reclaim any free slots in front. True when there
+/// were at least as many of them as elements, which is room enough without growing; fewer would have
+/// a list that drops and pushes in turn moving everything again and again.
+#[inline(always)]
+unsafe fn reclaim_front(arr: *mut LinArray) -> bool {
+    (*arr).front != 0 && reclaim_skipped(arr)
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn reclaim_skipped(arr: *mut LinArray) -> bool {
+    let skipped = (*arr).front as usize;
+    rebase(arr);
+    skipped >= (*arr).len as usize * element_size_align(arr).0
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_array_alloc(initial_cap: u64) -> *mut LinArray {
     let cap = initial_cap.max(4);
-    let arr_layout = array_layout();
-    let ptr = alloc(arr_layout) as *mut LinArray;
-    if ptr.is_null() {
-        std::alloc::handle_alloc_error(arr_layout);
-    }
+    let ptr = alloc_header();
     (*ptr).refcount = 1;
     (*ptr).elem_tag = 0xFF;
     (*ptr)._pad3 = [0; 3];
@@ -151,7 +209,7 @@ pub unsafe fn lin_array_clone_flat(src: *const LinArray) -> *mut LinArray {
     let cap = (*src).cap.max(4);
     let elem_tag = (*src).elem_tag;
     let (esize, ealign) = flat_elem_size_align(elem_tag);
-    let ptr = alloc(array_layout()) as *mut LinArray;
+    let ptr = alloc_header();
     (*ptr).refcount = 1;
     (*ptr).elem_tag = elem_tag;
     (*ptr)._pad3 = [0; 3];
@@ -183,7 +241,7 @@ pub unsafe fn lin_flat_array_from_i64_keys(
 ) -> *mut LinArray {
     let cap = len.max(1);
     let (esize, ealign) = flat_elem_size_align(elem_tag);
-    let ptr = alloc(array_layout()) as *mut LinArray;
+    let ptr = alloc_header();
     (*ptr).refcount = 1;
     (*ptr).elem_tag = elem_tag;
     (*ptr)._pad3 = [0; 3];
@@ -210,29 +268,7 @@ pub unsafe fn lin_flat_array_from_i64_keys(
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_array_free(arr: *mut LinArray) {
-    let cap = (*arr).cap as usize;
-    // Free the data buffer with the SAME layout it was allocated with. Flat scalar
-    // arrays use their element's natural width, not the 16-byte tagged element size —
-    // freeing a flat u8 array with the tagged layout deallocs 16x too much and corrupts
-    // the heap (surfaces as a SEGV in a much later, unrelated allocation).
-    if (*arr).elem_tag == SEALED_ARRAY_TAG {
-        // Sealed-record arrays store inline header-less payloads of `elem_stride` bytes, 8-aligned.
-        let stride = (*arr).elem_stride.max(1) as usize;
-        let data_layout = Layout::from_size_align_unchecked(stride * cap, 8);
-        dealloc((*arr).data as *mut u8, data_layout);
-        dealloc(arr as *mut u8, array_layout());
-        return;
-    }
-    if (*arr).elem_tag == SEALED_PTR_ARRAY_TAG {
-        // Pointer-backed sealed-record arrays: each slot is an 8-byte pointer; free with 8-byte stride.
-        let data_layout = Layout::from_size_align_unchecked(8 * cap, 8);
-        dealloc((*arr).data as *mut u8, data_layout);
-        dealloc(arr as *mut u8, array_layout());
-        return;
-    }
-    let (esize, ealign) = flat_elem_size_align((*arr).elem_tag);
-    let data_layout = Layout::from_size_align_unchecked(esize * cap, ealign);
-    dealloc((*arr).data as *mut u8, data_layout);
+    free_data(arr);
     dealloc(arr as *mut u8, array_layout());
 }
 
@@ -251,6 +287,7 @@ pub unsafe extern "C" fn lin_array_adopt_contents(src: *mut LinArray, fresh: *mu
     core::mem::swap(&mut (*src).len, &mut (*fresh).len);
     core::mem::swap(&mut (*src).cap, &mut (*fresh).cap);
     core::mem::swap(&mut (*src).data, &mut (*fresh).data);
+    core::mem::swap(&mut (*src).front, &mut (*fresh).front);
     core::mem::swap(&mut (*src).elem_stride, &mut (*fresh).elem_stride);
     core::mem::swap(&mut (*src).elem_desc, &mut (*fresh).elem_desc);
     core::mem::swap(&mut (*src).elem_named_desc, &mut (*fresh).elem_named_desc);
@@ -297,7 +334,7 @@ unsafe fn release_elements(arr: *mut LinArray, from: usize, count: usize) {
     } else if (*arr).elem_tag == SEALED_ARRAY_TAG {
         // Inline records: release each one's heap fields. A scalar-only record has a NULL `elem_desc`.
         let first = ((*arr).data as *mut u8).add(from * (*arr).elem_stride as usize);
-        crate::sealed::release_sealed_array_elems(first, count as u64, (*arr).elem_stride, (*arr).elem_desc);
+        crate::sealed::release_sealed_array_elems(first, count as u64, (*arr).elem_stride as u64, (*arr).elem_desc);
     } else if (*arr).elem_tag == SEALED_PTR_ARRAY_TAG {
         // Each slot is a retained record pointer.
         let slots = ((*arr).data as *const *mut u8).add(from);
@@ -324,24 +361,36 @@ unsafe fn element_size_align(arr: *const LinArray) -> (usize, usize) {
     }
 }
 
-/// Cut a list nothing else holds down to `start..end` (clamped by the caller). A buffer left more
-/// than three quarters empty is shrunk to twice what it holds, so a push after a cut does not have to
-/// grow it at once and a short list does not keep a long one's memory.
+/// Cut a list nothing else holds down to `start..end` (clamped by the caller). Elements cut from the
+/// front are skipped, not moved over: the rest move back only once at least as many slots are free as
+/// elements remain, so a drain moves each element once at most. A buffer left more than three quarters
+/// empty is shrunk to twice what it holds, so a push after a cut does not have to grow it at once and
+/// a short list does not keep a long one's memory.
 unsafe fn cut_unshared(arr: *mut LinArray, start: usize, end: usize) {
     let (len, count) = ((*arr).len as usize, end - start);
     release_elements(arr, 0, start);
     release_elements(arr, end, len - end);
     let (size, align) = element_size_align(arr);
-    let data = (*arr).data as *mut u8;
-    if start != 0 && count != 0 {
-        std::ptr::copy(data.add(start * size), data, count * size);
-    }
     (*arr).len = count as u64;
-    let cap = (*arr).cap as usize;
-    if cap > 16 && count < cap / 4 {
+    let mut skipped_bytes = (*arr).front as usize;
+    if start != 0 {
+        (*arr).data = ((*arr).data as *mut u8).add(start * size) as *mut LinArrayElem;
+        (*arr).cap -= start as u64;
+        skipped_bytes += start * size;
+    }
+    let skipped = skipped_bytes / size;
+    let total = (*arr).cap as usize + skipped;
+    let shrink = total > 16 && count < total / 4;
+    let too_far = u32::try_from(skipped_bytes).is_err();
+    if too_far || (skipped != 0 && (shrink || count == 0 || (skipped >= count && skipped >= 16))) {
+        rebase_by(arr, skipped_bytes);
+    } else {
+        (*arr).front = skipped_bytes as u32;
+    }
+    if shrink {
         let new_cap = (count * 2).max(4);
-        let layout = Layout::from_size_align_unchecked(size * cap, align);
-        let shrunk = realloc(data, layout, size * new_cap);
+        let layout = Layout::from_size_align_unchecked(size * total, align);
+        let shrunk = realloc((*arr).data as *mut u8, layout, size * new_cap);
         if shrunk.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
@@ -495,14 +544,14 @@ unsafe fn sealed_array_data_layout(stride: u64, cap: u64) -> Layout {
 #[no_mangle]
 pub unsafe extern "C" fn lin_sealed_array_alloc(initial_cap: u64, stride: u64, desc: *const u8, named_desc: *const u8) -> *mut LinArray {
     let cap = initial_cap.max(4);
-    let ptr = alloc(array_layout()) as *mut LinArray;
+    let ptr = alloc_header();
     (*ptr).refcount = 1;
     (*ptr).elem_tag = SEALED_ARRAY_TAG;
     (*ptr)._pad3 = [0; 3];
     (*ptr).len = 0;
     (*ptr).cap = cap;
     (*ptr).data = alloc(sealed_array_data_layout(stride, cap)) as *mut LinArrayElem;
-    (*ptr).elem_stride = stride;
+    (*ptr).elem_stride = stride as u32;
     (*ptr).elem_desc = desc;
     (*ptr).elem_named_desc = named_desc;
     ptr
@@ -523,7 +572,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_elem_ptr(arr: *const LinArray, 
     if idx < 0 || idx >= len {
         crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
     }
-    ((*arr).data as *mut u8).add((idx as u64 * (*arr).elem_stride) as usize)
+    ((*arr).data as *mut u8).add((idx as u64 * (*arr).elem_stride as u64) as usize)
 }
 
 /// Reserve room for one more element and return a pointer to the (uninitialised) new slot, bumping
@@ -533,8 +582,9 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_elem_ptr(arr: *const LinArray, 
 pub unsafe extern "C-unwind" fn lin_sealed_array_push_slot(arr: *mut LinArray) -> *mut u8 {
     let len = (*arr).len;
     let cap = (*arr).cap;
-    let stride = (*arr).elem_stride;
-    if len == cap {
+    let stride = (*arr).elem_stride as u64;
+    if len == cap && !reclaim_front(arr) {
+        let cap = (*arr).cap;
         refuse_copy(arr);
         let new_cap = cap * 2;
         let old_layout = sealed_array_data_layout(stride, cap);
@@ -576,7 +626,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_push_struct(arr: *mut LinArray,
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_sealed_array_push_struct_retaining(arr: *mut LinArray, obj: *const u8) {
     if obj.is_null() { return; }
-    let stride = (*arr).elem_stride;
+    let stride = (*arr).elem_stride as u64;
     let desc = (*arr).elem_desc;
     let slot = lin_sealed_array_push_slot(arr);
     std::ptr::copy_nonoverlapping(obj.add(crate::sealed::SEALED_HEADER), slot, stride as usize);
@@ -600,7 +650,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_set(arr: *mut LinArray, idx: i6
     let len = (*arr).len as i64;
     let actual = write_index(arr, idx);
     if actual >= len { lin_flat_array_oob(arr, idx) }
-    let stride = (*arr).elem_stride;
+    let stride = (*arr).elem_stride as u64;
     let desc = (*arr).elem_desc;
     let slot = ((*arr).data as *mut u8).add((actual as u64 * stride) as usize);
     // Release the OLD element's heap fields before overwriting (no-op for a scalar-only record).
@@ -629,6 +679,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_set(arr: *mut LinArray, idx: i6
 /// Make the new list `arr` a read-only copy. It is left full, so that no push reaches it without
 /// passing the growth path, which refuses; the allocator frees it by address alone.
 pub(crate) unsafe fn seal_copy(arr: *mut LinArray) {
+    rebase(arr);
     (*arr)._pad3[2] = 1;
     (*arr).cap = (*arr).len;
 }
@@ -638,6 +689,7 @@ pub(crate) const FIXED_LENGTH: u8 = 4;
 
 /// Give the new list `arr` the fixed length of a tuple. Like a read-only copy it is left full.
 pub(crate) unsafe fn fix_length(arr: *mut LinArray) {
+    rebase(arr);
     (*arr)._pad3[2] |= FIXED_LENGTH;
     (*arr).cap = (*arr).len;
 }
@@ -668,6 +720,7 @@ unsafe fn fault_growth(arr: *const LinArray) -> ! {
 
 /// Make the pointer array `arr` a read-only copy: it faults on a push, as on any other write.
 pub(crate) unsafe fn seal_read_only_copy(arr: *mut LinArray) {
+    rebase(arr);
     let len = (*arr).len;
     (*arr).data = realloc((*arr).data as *mut u8, ptr_array_data_layout((*arr).cap), ptr_array_data_layout(len).size()) as *mut LinArrayElem;
     (*arr).cap = len;
@@ -680,7 +733,7 @@ unsafe fn ptr_array_data_layout(cap: u64) -> Layout {
 
 /// Allocate an empty pointer-backed sealed-record array. Each slot is 8 bytes (a struct pointer).
 /// `initial_cap` is the element capacity; `named_desc` drives dynamic materialize/toString/eq.
-/// `elem_stride` is set to 8 (pointer size). `elem_desc` is derived from `named_desc` (heap-only
+/// `elem_desc` is derived from `named_desc` (heap-only
 /// field descriptor for the set/push-from-boxed path; NULL for scalar-only types).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_alloc(initial_cap: u64, named_desc: *const u8) -> *mut LinArray {
@@ -723,10 +776,7 @@ pub unsafe fn lin_sealed_ptr_array_alloc_with(initial_cap: u64, named_desc: *con
         crate::fault::runtime_fault(&format!("Runtime error: record array capacity {} is too large", initial_cap));
     }
     let cap = initial_cap.max(4);
-    let ptr = alloc(array_layout()) as *mut LinArray;
-    if ptr.is_null() {
-        std::alloc::handle_alloc_error(array_layout());
-    }
+    let ptr = alloc_header();
     (*ptr).refcount = 1;
     (*ptr).elem_tag = SEALED_PTR_ARRAY_TAG;
     (*ptr)._pad3 = [0; 3];
@@ -738,7 +788,6 @@ pub unsafe fn lin_sealed_ptr_array_alloc_with(initial_cap: u64, named_desc: *con
         std::alloc::handle_alloc_error(data_layout);
     }
     (*ptr).data = data;
-    (*ptr).elem_stride = 8;
     (*ptr).elem_desc = heap_desc;
     (*ptr).elem_named_desc = named_desc;
     (*ptr).elem_drop = std::ptr::null();
@@ -754,7 +803,8 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_push(arr: *mut LinArray, sp
     seal_shell_if_immortal(arr, sptr);
     let len = (*arr).len;
     let cap = (*arr).cap;
-    if len == cap {
+    if len == cap && !reclaim_front(arr) {
+        let cap = (*arr).cap;
         // A read-only copy is made full, so that no push reaches it without passing here.
         if (*arr)._pad3[2] != 0 {
             fault_growth(arr);
@@ -781,7 +831,8 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_push_owned(arr: *mut LinArr
     seal_shell_if_immortal(arr, sptr);
     let len = (*arr).len;
     let cap = (*arr).cap;
-    if len == cap {
+    if len == cap && !reclaim_front(arr) {
+        let cap = (*arr).cap;
         // A read-only copy is made full, so that no push reaches it without passing here.
         if (*arr)._pad3[2] != 0 {
             // The array owns the struct from the call, so a refused push drops it.
@@ -961,7 +1012,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_to_tagged(
     if arr.is_null() { return lin_array_alloc(4); }
     let len = (*arr).len;
     let out = lin_array_alloc(len.max(4));
-    let stride = (*arr).elem_stride;
+    let stride = (*arr).elem_stride as u64;
     for i in 0..len {
         let elem_ptr = ((*arr).data as *const u8).add((i * stride) as usize);
         let map = mat(elem_ptr); // fresh +1 LinMap*
@@ -991,7 +1042,7 @@ pub unsafe extern "C" fn lin_sealed_any_to_tagged(arr: *const LinArray) -> *mut 
             let len = (*arr).len;
             let out = lin_array_alloc(len.max(4));
             let named_desc = (*arr).elem_named_desc;
-            let stride = (*arr).elem_stride;
+            let stride = (*arr).elem_stride as u64;
             for i in 0..len {
                 let payload = ((*arr).data as *const u8).add((i * stride) as usize);
                 let tv = crate::sealed::sealed_elem_payload_to_record_box(payload, named_desc, stride as u32);
@@ -1213,7 +1264,8 @@ unsafe fn array_push_checked(arr: *mut LinArray, elem_ptr: *const u8, tag: u8) {
     }
     let len = (*arr).len;
     let cap = (*arr).cap;
-    if len == cap {
+    if len == cap && !reclaim_front(arr) {
+        let cap = (*arr).cap;
         let new_cap = cap * 2;
         let old_layout = array_elem_layout(cap);
         let new_layout = array_elem_layout(new_cap);
@@ -1357,7 +1409,8 @@ pub unsafe extern "C-unwind" fn lin_array_push_tagged(arr: *mut LinArray, tagged
     store_tagged_into_immortal(arr, tagged as *const crate::tagged::TaggedVal);
     let len = (*arr).len;
     let cap = (*arr).cap;
-    if len == cap {
+    if len == cap && !reclaim_front(arr) {
+        let cap = (*arr).cap;
         let new_cap = cap * 2;
         let old_layout = array_elem_layout(cap);
         let new_layout = array_elem_layout(new_cap);
@@ -1395,7 +1448,8 @@ pub unsafe extern "C-unwind" fn lin_array_push_sumnode_owned(arr: *mut LinArray,
     }
     let len = (*arr).len;
     let cap = (*arr).cap;
-    if len == cap {
+    if len == cap && !reclaim_front(arr) {
+        let cap = (*arr).cap;
         let new_cap = cap * 2;
         let old_layout = array_elem_layout(cap);
         let new_layout = array_elem_layout(new_cap);
@@ -1980,7 +2034,7 @@ unsafe fn array_store(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged
             return false;
         }
         // Dispatch on tag: TAG_MAP (direct) or TAG_RECORD (materialize to map first).
-        let stride = (*arr).elem_stride;
+        let stride = (*arr).elem_stride as u64;
         let slot = ((*arr).data as *mut u8).add((actual as u64 * stride) as usize);
         crate::sealed::release_payload_fields_pub(slot, (*arr).elem_desc);
         if (*tagged).tag == crate::tagged::TAG_MAP {
@@ -2219,7 +2273,7 @@ pub unsafe extern "C-unwind" fn lin_array_get_tagged(arr: *const LinArray, idx: 
             // Stage 4c: a 0xFE element is a packed HEADER-LESS sealed-record payload of
             // `elem_stride` bytes. Allocate a fresh standalone sealed struct, copy the payload in,
             // retain heap fields, and return as TAG_RECORD — no intermediate LinMap.
-            let payload = ((*arr).data as *const u8).add((idx as u64 * (*arr).elem_stride) as usize);
+            let payload = ((*arr).data as *const u8).add((idx as u64 * (*arr).elem_stride as u64) as usize);
             let out_tv = crate::sealed::sealed_elem_payload_to_record_box(
                 payload,
                 (*arr).elem_named_desc,
@@ -2346,10 +2400,11 @@ pub unsafe extern "C-unwind" fn lin_list_windows(arr: *const LinArray, width: i6
 }
 
 /// An empty flat list of `tag` elements with room for `cap` of them.
+#[inline]
 unsafe fn alloc_flat(tag: u8, cap: u64) -> *mut LinArray {
     let cap = cap.max(4);
     let (size, align) = flat_elem_size_align(tag);
-    let out = alloc(array_layout()) as *mut LinArray;
+    let out = alloc_header();
     (*out).refcount = 1;
     (*out).elem_tag = tag;
     (*out)._pad3 = [0; 3];
@@ -2430,6 +2485,7 @@ pub unsafe extern "C-unwind" fn lin_list_view(out: *mut ListView, arr: *mut LinA
     view.len = (end - start) as u64;
     view.cap = (end - start) as u64;
     view.data = ((*arr).data as *mut u8).add(start as usize * width) as *mut LinArrayElem;
+    view.front = 0;
     (*out).source = arr;
     view
 }
@@ -3230,8 +3286,7 @@ pub unsafe extern "C-unwind" fn lin_flat_array_oob_at(arr: *const LinArray, idx:
 #[no_mangle]
 pub unsafe extern "C" fn lin_flat_array_alloc_i32(initial_cap: u64) -> *mut LinArray {
     let cap = initial_cap.max(4);
-    let arr_layout = array_layout();
-    let ptr = alloc(arr_layout) as *mut LinArray;
+    let ptr = alloc_header();
     (*ptr).refcount = 1;
     (*ptr).elem_tag = crate::tagged::TAG_INT32;
     (*ptr)._pad3 = [0; 3];
@@ -3249,7 +3304,8 @@ pub unsafe extern "C" fn lin_flat_array_alloc_i32(initial_cap: u64) -> *mut LinA
 pub unsafe extern "C-unwind" fn lin_flat_array_push_i32(arr: *mut LinArray, val: i32) {
     let len = (*arr).len;
     let cap = (*arr).cap;
-    if len == cap {
+    if len == cap && !reclaim_front(arr) {
+        let cap = (*arr).cap;
         refuse_copy(arr);
         let new_cap = cap * 2;
         let old_layout = Layout::from_size_align_unchecked(
@@ -3277,11 +3333,7 @@ pub unsafe extern "C-unwind" fn lin_flat_array_get_i32(arr: *const LinArray, idx
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_flat_array_free_i32(arr: *mut LinArray) {
-    let layout = Layout::from_size_align_unchecked(
-        std::mem::size_of::<i32>() * (*arr).cap as usize,
-        std::mem::align_of::<i32>(),
-    );
-    dealloc((*arr).data as *mut u8, layout);
+    free_data(arr);
     dealloc(arr as *mut u8, array_layout());
 }
 
@@ -3290,8 +3342,7 @@ pub unsafe extern "C" fn lin_flat_array_free_i32(arr: *mut LinArray) {
 #[no_mangle]
 pub unsafe extern "C" fn lin_flat_array_alloc_i64(initial_cap: u64) -> *mut LinArray {
     let cap = initial_cap.max(4);
-    let arr_layout = array_layout();
-    let ptr = alloc(arr_layout) as *mut LinArray;
+    let ptr = alloc_header();
     (*ptr).refcount = 1;
     (*ptr).elem_tag = crate::tagged::TAG_INT64;
     (*ptr)._pad3 = [0; 3];
@@ -3309,7 +3360,8 @@ pub unsafe extern "C" fn lin_flat_array_alloc_i64(initial_cap: u64) -> *mut LinA
 pub unsafe extern "C-unwind" fn lin_flat_array_push_i64(arr: *mut LinArray, val: i64) {
     let len = (*arr).len;
     let cap = (*arr).cap;
-    if len == cap {
+    if len == cap && !reclaim_front(arr) {
+        let cap = (*arr).cap;
         refuse_copy(arr);
         let new_cap = cap * 2;
         let old_layout = Layout::from_size_align_unchecked(
@@ -3337,11 +3389,7 @@ pub unsafe extern "C-unwind" fn lin_flat_array_get_i64(arr: *const LinArray, idx
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_flat_array_free_i64(arr: *mut LinArray) {
-    let layout = Layout::from_size_align_unchecked(
-        std::mem::size_of::<i64>() * (*arr).cap as usize,
-        std::mem::align_of::<i64>(),
-    );
-    dealloc((*arr).data as *mut u8, layout);
+    free_data(arr);
     dealloc(arr as *mut u8, array_layout());
 }
 
@@ -3350,8 +3398,7 @@ pub unsafe extern "C" fn lin_flat_array_free_i64(arr: *mut LinArray) {
 #[no_mangle]
 pub unsafe extern "C" fn lin_flat_array_alloc_f32(initial_cap: u64) -> *mut LinArray {
     let cap = initial_cap.max(4);
-    let arr_layout = array_layout();
-    let ptr = alloc(arr_layout) as *mut LinArray;
+    let ptr = alloc_header();
     (*ptr).refcount = 1;
     (*ptr).elem_tag = crate::tagged::TAG_FLOAT32;
     (*ptr)._pad3 = [0; 3];
@@ -3369,7 +3416,8 @@ pub unsafe extern "C" fn lin_flat_array_alloc_f32(initial_cap: u64) -> *mut LinA
 pub unsafe extern "C-unwind" fn lin_flat_array_push_f32(arr: *mut LinArray, val: f32) {
     let len = (*arr).len;
     let cap = (*arr).cap;
-    if len == cap {
+    if len == cap && !reclaim_front(arr) {
+        let cap = (*arr).cap;
         refuse_copy(arr);
         let new_cap = cap * 2;
         let old_layout = Layout::from_size_align_unchecked(
@@ -3397,11 +3445,7 @@ pub unsafe extern "C-unwind" fn lin_flat_array_get_f32(arr: *const LinArray, idx
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_flat_array_free_f32(arr: *mut LinArray) {
-    let layout = Layout::from_size_align_unchecked(
-        std::mem::size_of::<f32>() * (*arr).cap as usize,
-        std::mem::align_of::<f32>(),
-    );
-    dealloc((*arr).data as *mut u8, layout);
+    free_data(arr);
     dealloc(arr as *mut u8, array_layout());
 }
 
@@ -3410,8 +3454,7 @@ pub unsafe extern "C" fn lin_flat_array_free_f32(arr: *mut LinArray) {
 #[no_mangle]
 pub unsafe extern "C" fn lin_flat_array_alloc_f64(initial_cap: u64) -> *mut LinArray {
     let cap = initial_cap.max(4);
-    let arr_layout = array_layout();
-    let ptr = alloc(arr_layout) as *mut LinArray;
+    let ptr = alloc_header();
     (*ptr).refcount = 1;
     (*ptr).elem_tag = crate::tagged::TAG_FLOAT64;
     (*ptr)._pad3 = [0; 3];
@@ -3429,7 +3472,8 @@ pub unsafe extern "C" fn lin_flat_array_alloc_f64(initial_cap: u64) -> *mut LinA
 pub unsafe extern "C-unwind" fn lin_flat_array_push_f64(arr: *mut LinArray, val: f64) {
     let len = (*arr).len;
     let cap = (*arr).cap;
-    if len == cap {
+    if len == cap && !reclaim_front(arr) {
+        let cap = (*arr).cap;
         refuse_copy(arr);
         let new_cap = cap * 2;
         let old_layout = Layout::from_size_align_unchecked(
@@ -3457,11 +3501,7 @@ pub unsafe extern "C-unwind" fn lin_flat_array_get_f64(arr: *const LinArray, idx
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_flat_array_free_f64(arr: *mut LinArray) {
-    let layout = Layout::from_size_align_unchecked(
-        std::mem::size_of::<f64>() * (*arr).cap as usize,
-        std::mem::align_of::<f64>(),
-    );
-    dealloc((*arr).data as *mut u8, layout);
+    free_data(arr);
     dealloc(arr as *mut u8, array_layout());
 }
 
@@ -3489,11 +3529,7 @@ pub unsafe extern "C" fn lin_array_fill(arr: *mut LinArray, tagged: *const crate
 #[no_mangle]
 pub unsafe extern "C" fn lin_array_alloc_null(len: u64) -> *mut LinArray {
     let cap = len.max(1);
-    let arr_layout = array_layout();
-    let ptr = alloc(arr_layout) as *mut LinArray;
-    if ptr.is_null() {
-        std::alloc::handle_alloc_error(arr_layout);
-    }
+    let ptr = alloc_header();
     (*ptr).refcount = 1;
     (*ptr).elem_tag = 0xFF;
     (*ptr)._pad3 = [0; 3];
@@ -3512,8 +3548,7 @@ pub unsafe extern "C" fn lin_array_alloc_null(len: u64) -> *mut LinArray {
 #[no_mangle]
 pub unsafe extern "C" fn lin_flat_array_alloc_filled_i32(len: u64, val: i32) -> *mut LinArray {
     let cap = len.max(1);
-    let arr_layout = array_layout();
-    let ptr = alloc(arr_layout) as *mut LinArray;
+    let ptr = alloc_header();
     (*ptr).refcount = 1;
     (*ptr).elem_tag = crate::tagged::TAG_INT32;
     (*ptr)._pad3 = [0; 3];
@@ -3533,8 +3568,7 @@ pub unsafe extern "C" fn lin_flat_array_alloc_filled_i32(len: u64, val: i32) -> 
 #[no_mangle]
 pub unsafe extern "C" fn lin_flat_array_alloc_filled_i64(len: u64, val: i64) -> *mut LinArray {
     let cap = len.max(1);
-    let arr_layout = array_layout();
-    let ptr = alloc(arr_layout) as *mut LinArray;
+    let ptr = alloc_header();
     (*ptr).refcount = 1;
     (*ptr).elem_tag = crate::tagged::TAG_INT64;
     (*ptr)._pad3 = [0; 3];
@@ -3554,8 +3588,7 @@ pub unsafe extern "C" fn lin_flat_array_alloc_filled_i64(len: u64, val: i64) -> 
 #[no_mangle]
 pub unsafe extern "C" fn lin_flat_array_alloc_filled_f32(len: u64, val: f32) -> *mut LinArray {
     let cap = len.max(1);
-    let arr_layout = array_layout();
-    let ptr = alloc(arr_layout) as *mut LinArray;
+    let ptr = alloc_header();
     (*ptr).refcount = 1;
     (*ptr).elem_tag = crate::tagged::TAG_FLOAT32;
     (*ptr)._pad3 = [0; 3];
@@ -3575,8 +3608,7 @@ pub unsafe extern "C" fn lin_flat_array_alloc_filled_f32(len: u64, val: f32) -> 
 #[no_mangle]
 pub unsafe extern "C" fn lin_flat_array_alloc_filled_f64(len: u64, val: f64) -> *mut LinArray {
     let cap = len.max(1);
-    let arr_layout = array_layout();
-    let ptr = alloc(arr_layout) as *mut LinArray;
+    let ptr = alloc_header();
     (*ptr).refcount = 1;
     (*ptr).elem_tag = crate::tagged::TAG_FLOAT64;
     (*ptr)._pad3 = [0; 3];
@@ -3651,8 +3683,7 @@ macro_rules! flat_small_int {
         #[no_mangle]
         pub unsafe extern "C" fn $alloc(initial_cap: u64) -> *mut LinArray {
             let cap = initial_cap.max(4);
-            let arr_layout = array_layout();
-            let ptr = alloc(arr_layout) as *mut LinArray;
+            let ptr = alloc_header();
             (*ptr).refcount = 1;
             (*ptr).elem_tag = $tag;
             (*ptr)._pad3 = [0; 3];
@@ -3670,7 +3701,8 @@ macro_rules! flat_small_int {
         pub unsafe extern "C-unwind" fn $push(arr: *mut LinArray, val: $t) {
             let len = (*arr).len;
             let cap = (*arr).cap;
-            if len == cap {
+            if len == cap && !reclaim_front(arr) {
+                let cap = (*arr).cap;
                 refuse_copy(arr);
                 let new_cap = cap * 2;
                 let old_layout = Layout::from_size_align_unchecked(
@@ -3709,19 +3741,14 @@ macro_rules! flat_small_int {
 
         #[no_mangle]
         pub unsafe extern "C" fn $free(arr: *mut LinArray) {
-            let layout = Layout::from_size_align_unchecked(
-                std::mem::size_of::<$t>() * (*arr).cap as usize,
-                std::mem::align_of::<$t>(),
-            );
-            dealloc((*arr).data as *mut u8, layout);
+            free_data(arr);
             dealloc(arr as *mut u8, array_layout());
         }
 
         #[no_mangle]
         pub unsafe extern "C" fn $filled(len: u64, val: $t) -> *mut LinArray {
             let cap = len.max(1);
-            let arr_layout = array_layout();
-            let ptr = alloc(arr_layout) as *mut LinArray;
+            let ptr = alloc_header();
             (*ptr).refcount = 1;
             (*ptr).elem_tag = $tag;
             (*ptr)._pad3 = [0; 3];
@@ -4123,12 +4150,108 @@ mod free_layout_tests {
                 *((*list).data as *mut u8).add(i) = i as u8;
             }
             cut_unshared(list, 1, 1000);
-            assert_eq!(((*list).len, (*list).cap), (999, 1000));
+            assert_eq!(((*list).len, (*list).cap, (*list).front), (999, 999, 1));
             cut_unshared(list, 2, 12);
             assert_eq!(((*list).len, (*list).cap), (10, 20));
             assert_eq!(std::slice::from_raw_parts((*list).data as *const u8, 3), [3, 4, 5]);
             cut_unshared(list, 0, 0);
             assert_eq!(((*list).len, (*list).cap), (0, 4));
+            lin_array_release(list);
+        }
+    }
+
+    unsafe fn floats(list: *const LinArray) -> Vec<f64> {
+        std::slice::from_raw_parts((*list).data as *const f64, (*list).len as usize).to_vec()
+    }
+
+    #[test]
+    fn contents_adopted_by_a_list_with_a_front_gap_bring_their_own_front() {
+        unsafe {
+            let list = lin_flat_array_alloc_f64(64);
+            for n in 0..40 {
+                lin_flat_array_push_f64(list, n as f64);
+            }
+            cut_unshared(list, 8, 40);
+            assert_eq!((*list).front, 64);
+            let fresh = lin_flat_array_alloc_f64(4);
+            lin_flat_array_push_f64(fresh, 7.0);
+            assert_eq!(lin_array_adopt_contents(list, fresh), list);
+            assert_eq!(((*list).front, floats(list)), (0, vec![7.0]));
+            lin_array_release(list);
+            lin_array_release(list);
+        }
+    }
+
+    #[test]
+    fn a_list_pushed_and_dropped_forever_stays_small() {
+        unsafe {
+            for held in (0..40).chain([100, 1000]) {
+                let list = lin_flat_array_alloc_f64(4);
+                let mut next = 0..;
+                for n in next.by_ref().take(held) {
+                    lin_flat_array_push_f64(list, n as f64);
+                }
+                let mut moved = 0;
+                for n in next.take(20_000) {
+                    lin_flat_array_push_f64(list, n as f64);
+                    let before = (*list).data as usize;
+                    cut_unshared(list, 1, held + 1);
+                    if ((*list).data as usize) <= before {
+                        moved += (*list).len as usize;
+                    }
+                    assert!(((*list).cap + (*list).front as u64 / 8) as usize <= 4 * held + 32, "{held}: buffer grew");
+                    assert_eq!((*list).len as usize, held);
+                    assert_eq!(floats(list).first().copied(), (held != 0).then(|| (n + 1 - held) as f64));
+                }
+                assert!(moved <= 2 * 20_000, "{held}: {moved} elements moved");
+                lin_array_release(list);
+            }
+        }
+    }
+
+    #[test]
+    fn a_drain_moves_a_bounded_number_of_elements() {
+        unsafe {
+            let n = 100_000;
+            let list = lin_flat_array_alloc_f64(4);
+            for i in 0..n {
+                lin_flat_array_push_f64(list, i as f64);
+            }
+            let mut moved = 0;
+            for i in 0..n {
+                assert_eq!(*((*list).data as *const f64), i as f64);
+                let before = (*list).data as usize;
+                cut_unshared(list, 1, (*list).len as usize);
+                if ((*list).data as usize) <= before {
+                    moved += (*list).len as usize;
+                }
+            }
+            assert!(moved <= 2 * n, "{moved} elements moved");
+            assert_eq!(((*list).len, (*list).front), (0, 0));
+            assert!((*list).cap <= 16);
+            lin_array_release(list);
+        }
+    }
+
+    #[test]
+    fn a_packed_list_dropped_from_the_front_keeps_its_stride() {
+        unsafe {
+            let list = lin_sealed_array_alloc(4, 8, std::ptr::null(), std::ptr::null());
+            for n in 0..100u64 {
+                lin_sealed_array_push(list, n.to_ne_bytes().as_ptr());
+            }
+            let mut first = 0u64;
+            while (*list).len > 0 {
+                cut_unshared(list, 1, (*list).len as usize);
+                first += 1;
+                if first % 3 == 0 {
+                    lin_sealed_array_push(list, (99 + first / 3 as u64).to_ne_bytes().as_ptr());
+                }
+                assert_eq!((*list).elem_stride, 8);
+                if (*list).len > 0 {
+                    assert_eq!(*(lin_sealed_array_elem_ptr(list, 0) as *const u64), first);
+                }
+            }
             lin_array_release(list);
         }
     }
@@ -4324,7 +4447,7 @@ pub unsafe extern "C-unwind" fn lin_array_as_flat(arr: *mut LinArray, elem_tag: 
     let len = (*arr).len;
     let (esize, ealign) = flat_elem_size_align(elem_tag);
     let cap = len.max(4);
-    let out = alloc(array_layout()) as *mut LinArray;
+    let out = alloc_header();
     (*out).refcount = 1;
     (*out).elem_tag = elem_tag;
     (*out)._pad3 = [0; 3];
@@ -4420,8 +4543,8 @@ mod header_layout_tests {
     #[test]
     fn lin_array_header_layout_matches_codegen_constant() {
         assert_eq!(
-            [offset_of!(LinArray, refcount), offset_of!(LinArray, elem_tag), offset_of!(LinArray, len), offset_of!(LinArray, cap), offset_of!(LinArray, data), offset_of!(LinArray, elem_stride), offset_of!(LinArray, elem_desc), offset_of!(LinArray, elem_named_desc), offset_of!(LinArray, elem_drop)],
-            [0, 4, 8, 16, 24, 32, 40, 48, 56]
+            [offset_of!(LinArray, refcount), offset_of!(LinArray, elem_tag), offset_of!(LinArray, len), offset_of!(LinArray, cap), offset_of!(LinArray, data), offset_of!(LinArray, elem_stride), offset_of!(LinArray, front), offset_of!(LinArray, elem_desc), offset_of!(LinArray, elem_named_desc), offset_of!(LinArray, elem_drop)],
+            [0, 4, 8, 16, 24, 32, 36, 40, 48, 56]
         );
         assert_eq!(size_of::<LinArray>(), 64);
     }
