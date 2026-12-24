@@ -1,2 +1,2 @@
-main: lin_array_alloc=1 lin_array_get=5 lin_array_push=1 lin_array_release=3 lin_box_str=1 lin_closure_release=1 lin_panic=6 lin_string_ascii_covers=1 lin_string_build_n=1 lin_string_build_parts=3 lin_string_length=2 lin_string_release=7 lin_tagged_free_box=1
+main: lin_args_init=1 lin_array_alloc=1 lin_array_get=5 lin_array_push=1 lin_array_release=3 lin_box_str=1 lin_closure_release=1 lin_panic=6 lin_string_ascii_covers=1 lin_string_build_n=1 lin_string_build_parts=3 lin_string_length=2 lin_string_release=7 lin_tagged_free_box=1
 next: lin_panic=1
