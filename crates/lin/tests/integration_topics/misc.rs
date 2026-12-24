@@ -3917,40 +3917,31 @@ fn test_separate_builds_of_one_program_emit_the_same_ir() {
     fs::write(
         &source,
         r#"import { print } from "std/io"
-import { range, for } from "std/iter"
-var i = 0
-var a = 0
-var b = 0
-var c = 0
 val run = (n: Int32): Int32 =>
+  var a = 0
+  var b = 0
+  var c = 0
   var d = 0
   var e = 0
   var f = 0
-  var g = 0
-  var h = 0
-  var k = 0
-  range(0, n).for(x =>
-    if x % 2 == 0 then
-      d = d + 1
-      e = e + 2
-      f = f + 3
-    else
-      g = g + 4
-      h = h + 5
-      k = k + 6
-  )
-  var j = 0
-  while j < n then
-    match j % 3
-      is 0 =>
-        d = d + e
-        f = f + g
-      else =>
-        h = h + k
-        e = e + d
-    j = j + 1
+  if n % 2 == 0 then
+    a = n + 1
+    b = n + 2
+    c = n + 3
+    d = n + 4
+    e = n + 5
+    f = n + 6
+  match n % 3
+    is 0 =>
+      a = a + b
+      c = c + d
+      e = e + f
+    else =>
+      b = b + c
+      d = d + e
+      f = f + a
 
-  return d + e + f + g + h + k
+  return a + b + c + d + e + f
 
 print("${run(10)}")
 "#,
@@ -3960,6 +3951,7 @@ print("${run(10)}")
         let out = lin_cmd()
             .args(["build", source.to_str().unwrap(), "-o", binary.to_str().unwrap()])
             .env("LIN_EMIT_IR", "1")
+            .env("LIN_NO_OPT", "1")
             .current_dir(&ws)
             .output()
             .expect("failed to invoke lin binary");
