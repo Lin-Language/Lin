@@ -405,6 +405,8 @@ fn run_with_args(source: &str, prog_args: &[&str]) -> String {
 mod sums;
 #[path = "integration_topics/workers.rs"]
 mod workers;
+#[path = "integration_topics/write_hold.rs"]
+mod write_hold;
 #[path = "integration_topics/rc_leaks.rs"]
 mod rc_leaks;
 #[path = "integration_topics/closures.rs"]
