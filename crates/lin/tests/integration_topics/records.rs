@@ -15921,11 +15921,53 @@ import { print } from "std/io"
 type T = { "v": Int32, "l": T | Null }
 val t: T = { "v": 1, "l": null }
 val any = (v: AnyVal): AnyVal => v
-val x = { "a": null, "m": {}, "o": { "q": 1 }, "t": t }
+val x = { "a": null, "m": {}, "t": t }
 any(x)["a"] = 7
 any(x)["m"] = "s"
-any(x)["o"] = null
 print(x)
 "#);
-    assert_eq!(out, vec![r#"{"a": 7, "m": "s", "o": null, "t": {"v": 1, "l": null}}"#]);
+    assert_eq!(out, vec![r#"{"a": 7, "m": "s", "t": {"v": 1, "l": null}}"#]);
+}
+
+#[test]
+fn test_a_record_field_without_null_takes_only_a_record_through_any_val() {
+    let declared = r#"type R = { "inner": { "n": Int32 }, "s": String }
+val r: R = { "inner": { "n": 1 }, "s": "x" }"#;
+    let inferred = r#"val r = { "inner": { "n": 1 }, "s": "x" }"#;
+    let beside_null = r#"val r = { "inner": { "n": 1 }, "none": null, "empty": {} }"#;
+    let listed = r#"type R = { "inner": { "n": Int32 }, "s": String }
+val xs: R[] = [{ "inner": { "n": 1 }, "s": "x" }]
+val r = xs[0]"#;
+    for decl in [declared, inferred, beside_null, listed] {
+        for value in ["null", "5", "\"s\"", "[1]"] {
+            let err = run_expect_err(&format!(
+                "import {{ print }} from \"std/io\"\n{decl}\nval any = (v: AnyVal): AnyVal => v\nany(r)[\"inner\"] = {value}\nprint(r[\"inner\"][\"n\"])\n"
+            ));
+            assert!(err.contains("is not of the field's type"), "{decl} {value}: {err}");
+        }
+    }
+}
+
+#[test]
+fn test_a_deep_literal_two_records_could_be_is_checked_once_per_level() {
+    for (second, depth) in [("T | Null | String", 40), ("A | String | Null", 40)] {
+        let literal = (0..depth).fold("null".to_string(), |next, i| format!("{{ \"v\": {i}, \"next\": {next} }}"));
+        let out = run(&format!(
+            "import {{ print }} from \"std/io\"\ntype A = {{ \"v\": Int32, \"next\": T | Null }}\ntype B = {{ \"v\": Int64, \"next\": {second} }}\ntype T = A | B\nval t: T = {literal}\nprint(t[\"v\"])\n"
+        ));
+        assert_eq!(out, vec![(depth - 1).to_string()]);
+    }
+}
+
+#[test]
+fn test_a_literal_no_single_record_holds_the_shared_types_of_keeps_its_own() {
+    let out = run(r#"
+import { print } from "std/io"
+type A = { "u": "x" | Null, "w": Int32 | Null }
+type B = { "u": Int32 | Null, "w": String | Null }
+val v: A | B | String = { "u": null, "w": null }
+if v is A then print("A") else print("other")
+print(v)
+"#);
+    assert_eq!(out, vec!["A", r#"{"u": null, "w": null}"#]);
 }

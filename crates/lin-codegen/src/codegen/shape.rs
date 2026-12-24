@@ -91,13 +91,12 @@ impl<'ctx> Codegen<'ctx> {
                             slots = self.slot_table(fields.iter().map(|(k, t)| (Some(k.as_str()), t)));
                         } else if layout_boxed {
                             // An inferred `null` or `{}` says nothing of what the field may later
-                            // hold, and an inferred record field may be cleared.
+                            // hold.
                             let inferred: Vec<(&str, Type)> = fields
                                 .iter()
                                 .filter_map(|(k, t)| match t {
                                     Type::Null => None,
                                     Type::Object { fields, .. } if fields.is_empty() => None,
-                                    Type::Object { .. } => Some((k.as_str(), Type::Union(vec![t.clone(), Type::Null]))),
                                     _ => Some((k.as_str(), t.clone())),
                                 })
                                 .collect();

@@ -291,7 +291,10 @@ impl<'ctx> Codegen<'ctx> {
         for ((k, fty), nested) in fields.iter().zip(nested_ptrs.iter()) {
             let nested = nested.unwrap_or(self_ptr);
             let (off, _) = Self::sealed_field_layout(layout, k);
-            let nkind = Self::sealed_named_field_kind(fty).unwrap_or(0);
+            let mut nkind = Self::sealed_named_field_kind(fty).unwrap_or(0);
+            if nkind == Self::NKIND_SEALED && Self::sealed_fields(fty).is_some() {
+                nkind |= lin_common::tags::NKIND_NOT_NULL;
+            }
             // u32 offset
             members.push(i32_ty.const_int(off, false).into());
             member_tys.push(i32_ty.into());
