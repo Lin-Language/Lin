@@ -970,6 +970,7 @@ impl Checker {
         };
         if let Some(declared) = &declared_ret {
             typed_body = self.settle_anyval(typed_body, declared)?;
+            self.tuple_tails_as_list(&mut typed_body, declared);
         }
         let early_returns = ret_frame.as_ref().is_some_and(|f| !f.returned.is_empty());
         let body_ty = match &ret_frame {
@@ -1580,6 +1581,7 @@ impl Checker {
         }
         if let Some(declared) = &declared_ret {
             typed_body = self.settle_anyval(typed_body, declared)?;
+            self.tuple_tails_as_list(&mut typed_body, declared);
         }
         let early_returns = ret_frame.as_ref().is_some_and(|f| !f.returned.is_empty());
         let body_ty = match &ret_frame {

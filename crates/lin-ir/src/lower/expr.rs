@@ -1991,6 +1991,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let v = retagged_v.as_ref().unwrap_or(v);
                         let entered = match ty {
                             Type::Map { value, .. } => entering_slot(v, value),
+                            Type::Object { fields, .. } => fields.get(k).and_then(|slot| literal_entering_slot(v, slot)),
                             _ => None,
                         };
                         let v = entered.as_ref().unwrap_or(v);
@@ -3109,6 +3110,14 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
                 None => value,
             };
+            let copied_box;
+            let value: &Box<TypedExpr> = match tuple_entering_list(value, obj_ty, key) {
+                Some(c) => {
+                    copied_box = Box::new(c);
+                    &copied_box
+                }
+                None => value,
+            };
             let entering_box;
             let record_field = match key.as_ref() {
                 TypedExpr::StringLit(name, _, _) => {
@@ -3879,6 +3888,15 @@ fn slot_type<'a>(container: &'a Type, key: &TypedExpr) -> Option<&'a Type> {
         }
         _ => None,
     }
+}
+
+/// A tuple written into an element or field with a list type becomes that list first (spec 5.3).
+fn tuple_entering_list(value: &TypedExpr, container: &Type, key: &TypedExpr) -> Option<TypedExpr> {
+    let slot = slot_type(container, key).or_else(|| match (container, key) {
+        (Type::Object { fields, .. }, TypedExpr::StringLit(name, _, _)) => fields.get(name),
+        _ => None,
+    })?;
+    crate::monomorphize::tuple_as_list(value, slot)
 }
 
 /// A record stored into a slot of a union or `AnyVal` that holds it by pointer enters it first, as at any

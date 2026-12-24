@@ -809,7 +809,7 @@ impl Type {
                     match m {
                         Type::Null => {}
                         // #224: a `Named(sum) | Null` slot names a SUM, not a sealed record.
-                        Type::Named(n) if !Type::is_sum_alias_name(n) => { has_named = true; }
+                        Type::Named(n) if !Type::is_boxed_alias_name(n) => { has_named = true; }
                         _ => { only_named_or_null = false; break; }
                     }
                 }
@@ -1730,6 +1730,20 @@ impl Type {
             })
     }
 
+    /// `Named(name) | Null` is a boxed union, not a record pointer: `name` is a sum or union, or a
+    /// record that cannot be sealed.
+    pub fn is_boxed_alias_name(name: &str) -> bool {
+        Type::is_sum_alias_name(name) || BOXED_RECORDS.with(|m| m.borrow().contains(name))
+    }
+
+    /// Record that the record type `name` has a field no sealed record can hold, so its values are
+    /// maps wherever it is referred to by name. Returns false if that was already known.
+    pub fn register_boxed_record(name: &str) -> bool {
+        bump_alias_generation();
+        RECORD_ALIASES.with(|m| m.borrow_mut().remove(name));
+        BOXED_RECORDS.with(|m| m.borrow_mut().insert(name.to_string()))
+    }
+
     /// Record that alias `name` expands to the RECURSIVE multi-variant union `ty` (two or more
     /// non-Null members, mentioning `Named(name)`). The expansion is stored with the name and deduped
     /// structurally. A `T | Null` alias is a nullable record and is NOT registered.
@@ -1953,12 +1967,20 @@ impl Type {
     /// exactly the aliases that module's own check registered.
     pub fn restore_sum_aliases(entries: &[(String, Type)]) {
         // Records first: a sum's gate may depend on a record alias (PERFORMANCE.md § Nullable record fields in sums).
+        for (n, _) in entries {
+            if let Some(boxed) = n.strip_prefix(BOXED_RECORD_PREFIX) {
+                Type::register_boxed_record(boxed);
+            }
+        }
         for (n, ty) in entries {
-            if matches!(ty, Type::Object { .. }) {
+            if matches!(ty, Type::Object { .. }) && !n.starts_with(BOXED_RECORD_PREFIX) {
                 Type::insert_record_alias(n, ty);
             }
         }
         for (n, ty) in entries {
+            if n.starts_with(BOXED_RECORD_PREFIX) {
+                continue;
+            }
             if let Some(alias) = n.strip_prefix(ALIAS_BODY_PREFIX) {
                 Type::register_alias_body(alias, ty);
                 continue;
@@ -2009,6 +2031,7 @@ impl Type {
         ALIAS_BODIES.with(|m| m.borrow_mut().clear());
         RECORD_ALIASES.with(|m| m.borrow_mut().clear());
         OPAQUE_IDS.with(|m| m.borrow_mut().clear());
+        BOXED_RECORDS.with(|m| m.borrow_mut().clear());
     }
 
     /// The ordered discriminant values of an eligible sum `S` itself.
@@ -2124,12 +2147,17 @@ thread_local! {
     /// `Named(n) | Null` as a nullable record slot only when `n` is one of these.
     static RECORD_ALIASES: RefCell<std::collections::HashMap<String, Vec<IndexMap<String, Type>>>> =
         RefCell::new(std::collections::HashMap::new());
+    /// Names of record types that cannot be sealed (`Type::register_boxed_record`).
+    static BOXED_RECORDS: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
 }
 
 /// Prefix marking a `TypedModule.sum_aliases` entry that records a union alias (no sum gate).
 pub const UNION_ALIAS_PREFIX: &str = "union:";
 /// Marks a `TypedModule.sum_aliases` entry that is an alias body.
 pub(crate) const ALIAS_BODY_PREFIX: &str = "body:";
+/// Marks a `TypedModule.sum_aliases` entry that names a record type that cannot be sealed.
+pub(crate) const BOXED_RECORD_PREFIX: &str = "boxed:";
 
 impl Type {
     /// Whether this type must be parenthesised as the operand of a postfix `[]` when displayed:
