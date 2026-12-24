@@ -75,9 +75,9 @@ fn index_expr<'a>(e: &'a TypedExpr, ix: &mut ModIndex<'a>) {
     }
     if let TypedExpr::Call { func, args, .. } = e {
         if !ix.converting_call {
-            if let Type::Function { params, .. } = func.ty() {
+            if let Type::Function { params, .. } = &*func.ty_ref() {
                 let aggregate = |t: &Type| matches!(t, Type::Object { .. } | Type::Named(_) | Type::Union(_));
-                ix.converting_call = args.iter().zip(&params).any(|(a, p)| aggregate(p) && !p.contains_type_var() && *a.ty_ref() != *p);
+                ix.converting_call = args.iter().zip(params).any(|(a, p)| aggregate(p) && !p.contains_type_var() && *a.ty_ref() != *p);
             }
         }
     }
@@ -526,8 +526,8 @@ impl<'a> Pass<'a> {
         if lin_check::compat::record_bound_of(param).is_none() && !self.takes_caller_record(key, func, idx) {
             return;
         }
-        let caller = arg.ty();
-        if caller.contains_type_var() || !matches!(caller, Type::Object { .. }) {
+        let caller = arg.ty_ref();
+        if caller.contains_type_var() || !matches!(*caller, Type::Object { .. }) {
             return;
         }
         self.copy_visiting.borrow_mut().clear();
@@ -724,11 +724,11 @@ impl<'a> Pass<'a> {
                 TypedExpr::Call { func, .. } => matches!(self.resolve(key, func), Res::Def { .. }) && !self.is_fresh_result(key, inner, 0),
                 _ => false,
             };
-            let origin = inner.ty();
+            let origin = inner.ty_ref();
             if !shared || origin.contains_type_var() || !matches!(unfolded(&origin), Type::Object { .. }) || !conversion_copies(&origin, ret_type) {
                 exact = true;
             } else if !origins.contains(&origin) {
-                origins.push(origin);
+                origins.push(origin.into_owned());
             }
         };
         leaves_of(body, &mut judge);
@@ -1165,8 +1165,8 @@ impl<'a> Pass<'a> {
             while let TypedExpr::Coerce { expr, .. } = inner {
                 inner = expr;
             }
-            let real = inner.ty();
-            if real.contains_type_var() || !matches!(real, Type::Object { .. } | Type::Named(_)) || record_is_exact(&declared, &real) {
+            let real = inner.ty_ref();
+            if real.contains_type_var() || !matches!(*real, Type::Object { .. } | Type::Named(_)) || record_is_exact(&declared, &real) {
                 continue;
             }
             let Some(op) = self.stores_param(&module, body, params, p) else { continue };
@@ -1337,8 +1337,8 @@ impl<'a> Pass<'a> {
         if lost_null.is_none() && dynamic.is_none() && is_fresh(inner) {
             return;
         }
-        let arg_ty = inner.ty();
-        let cell = || (wide.is_some() && matches!(param, Type::Shared(_))).then(|| (param.clone(), arg_ty.clone()));
+        let arg_ty = inner.ty_ref();
+        let cell = || (wide.is_some() && matches!(param, Type::Shared(_))).then(|| (param.clone(), arg_ty.clone().into_owned()));
         let Some((declared, real)) = container_pair(param, &arg_ty).or_else(cell) else { return };
         if dynamic.is_none() && view_is_exact(&declared, &real) {
             return;
@@ -1582,7 +1582,7 @@ fn holds_null(t: &Type) -> bool {
 /// callee must not write through.
 fn widened_by_sibling(params: &[Type], args: &[TypedExpr], idx: usize) -> Option<Widened> {
     let param = params.get(idx)?;
-    let container = strip_coerce(args.get(idx)?).ty();
+    let container = strip_coerce(args.get(idx)?).ty_ref();
     let (id, held) = element_of(param, &container)?;
     // `Never[]` is a shared list whose element type the checker never learnt.
     if *held == Type::Never {
@@ -1595,9 +1595,9 @@ fn widened_by_sibling(params: &[Type], args: &[TypedExpr], idx: usize) -> Option
         // An argument already converted from `AnyVal` to the parameter's type has been checked.
         let dynamic_arg = a.ty_ref().is_any_val();
         let a = strip_coerce(a);
-        let ty = a.ty();
+        let ty = a.ty_ref();
         let (value, bare) = match p {
-            Type::TypeVar(v) if *v == id => (ty, true),
+            Type::TypeVar(v) if *v == id => (ty.into_owned(), true),
             _ => match element_of(p, &ty) {
                 Some((v, elem)) if v == id => (elem.clone(), false),
                 _ => return None,
@@ -1618,7 +1618,7 @@ fn widened_by_sibling(params: &[Type], args: &[TypedExpr], idx: usize) -> Option
             return None;
         }
         let wide = Box::new(value.clone());
-        let container = match &container {
+        let container = match &*container {
             Type::Map { key, name, .. } => Type::Map { key: key.clone(), value: wide, name: name.clone() },
             Type::Shared(_) => Type::Shared(wide),
             _ => Type::Array(wide),
@@ -1893,7 +1893,7 @@ pub fn insert_checks(module: &mut TypedModule, imports: &std::collections::BTree
         // which a function that is not specialised does not convert to itself.
         if let Type::Function { params, ret, .. } = func.ty() {
             for (a, p) in args.iter_mut().zip(&params) {
-                let from = a.ty();
+                let from = a.ty_ref().into_owned();
                 if matches!(p, Type::TypeVar(n) if *n != u32::MAX) && *p == *ret && crate::lower::needs_own_copy(&from, result_type) {
                     let span = a.span();
                     let value = std::mem::replace(a, TypedExpr::NullLit(span));
@@ -1904,7 +1904,7 @@ pub fn insert_checks(module: &mut TypedModule, imports: &std::collections::BTree
         for a in args.iter_mut() {
             let span = strip_coerce(a).span();
             let Some(check) = checks.iter().find(|c| c.span == span) else { continue };
-            let from = a.ty();
+            let from = a.ty_ref().into_owned();
             let value = std::mem::replace(a, TypedExpr::NullLit(span));
             if let Some(copy) = check.copy {
                 let tuple = strip_coerce(&value).clone();

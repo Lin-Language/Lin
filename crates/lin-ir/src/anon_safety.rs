@@ -1114,8 +1114,8 @@ impl Walker<'_> {
         // A write through a narrowing of a boxed value reads the stored value at the dynamic type, and a
         // generic function hands a copy on at its type parameter.
         let k = if matches!(k, Kind::Copied(..)) && (e.ty_ref().is_any_val() || matches!(*e.ty_ref(), Type::TypeVar(_))) { k } else { Self::norm(k, &e.ty_ref()) };
-        match (&k, e.ty()) {
-            (Kind::View(..), Type::TypeVar(id)) if lin_check::compat::record_bound(id).is_some() => Kind::AtT(Box::new(k)),
+        match (&k, &*e.ty_ref()) {
+            (Kind::View(..), Type::TypeVar(id)) if lin_check::compat::record_bound(*id).is_some() => Kind::AtT(Box::new(k)),
             _ => k,
         }
     }
@@ -1198,12 +1198,12 @@ impl Walker<'_> {
                 Kind::Plain
             }
             TypedExpr::Call { func, args, span, .. } => {
-                let result_ty = e.ty();
+                let result_ty = e.ty_ref();
                 let kf = self.eval(func);
                 self.escape(&kf);
                 let callee = (self.classify)(func);
-                let param_tys: Vec<Type> = match func.ty() {
-                    Type::Function { params, .. } => params,
+                let param_tys: Vec<Type> = match &*func.ty_ref() {
+                    Type::Function { params, .. } => params.clone(),
                     _ => Vec::new(),
                 };
                 let mut element_view: Option<(Type, Kind)> = None;
@@ -1257,7 +1257,7 @@ impl Walker<'_> {
                                 inner = expr;
                             }
                             let named = matches!(inner, TypedExpr::LocalGet { .. } | TypedExpr::Index { .. } | TypedExpr::FieldGet { .. });
-                            if named && conversion_copies(&inner.ty_ref(), p) { Kind::Copied(p.clone(), inner.ty(), String::new()) } else { k }
+                            if named && conversion_copies(&inner.ty(), p) { Kind::Copied(p.clone(), inner.ty(), String::new()) } else { k }
                         }
                         _ => k,
                     };
@@ -1381,9 +1381,9 @@ impl Walker<'_> {
                 }
                 // A function that hands back the elements it was given (`filter`, `find`, `at`) hands back
                 // the copies when the elements of the view are copies.
-                if let (Some((pf, ek @ Kind::Copied(..))), Some(t), Type::Function { ret, .. }) = (element_view, element_tv, func.ty()) {
+                if let (Some((pf, ek @ Kind::Copied(..))), Some(t), Type::Function { ret, .. }) = (element_view, element_tv, &*func.ty_ref()) {
                     let is_elem = |r: &Type| matches!(r, Type::TypeVar(x) if *x == t);
-                    match &*ret {
+                    match &**ret {
                         r if is_elem(r) => return ek,
                         Type::Union(ms) if ms.iter().any(is_elem) && result_ty.without_null().is_some_and(|r| r == pf) => return ek,
                         Type::Array(e) | Type::Map { value: e, .. } if is_elem(e) => return Kind::Elems(Box::new(ek)),
@@ -1407,7 +1407,7 @@ impl Walker<'_> {
                     TypedExpr::LocalGet { slot, .. } => self.decl.and_then(|d| d.get(slot)).cloned(),
                     _ => None,
                 };
-                let generic = matches!(declared.unwrap_or_else(|| func.ty()), Type::Function { ref ret, .. } if ret.contains_type_var());
+                let generic = matches!(&*declared.map_or_else(|| func.ty_ref(), std::borrow::Cow::Owned), Type::Function { ret, .. } if ret.contains_type_var());
                 if let (true, false, Some((p, l))) = (generic && self.decl.is_some(), makes_own, given) {
                     let copy = Kind::Copied(p.clone(), l, FLOWED_COPY.to_string());
                     if let Some(k) = kind_holding(&result_ty, &copy, &p, 0) {
@@ -1605,10 +1605,10 @@ impl Walker<'_> {
             }
             TypedExpr::MakeArray { elements, spreads, .. } => {
                 let mut elem = Kind::Plain;
-                let ty = e.ty();
+                let ty = e.ty_ref();
                 for (i, e) in elements.iter().enumerate() {
                     let k = self.eval(e);
-                    let slot = match &ty {
+                    let slot = match &*ty {
                         Type::Array(elem) => Some(&**elem),
                         Type::FixedArray(elems) => elems.get(i),
                         _ => None,
