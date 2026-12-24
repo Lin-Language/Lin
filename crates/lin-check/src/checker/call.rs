@@ -1,5 +1,5 @@
 use lin_common::{Diagnostic, Span};
-use lin_parse::ast::Expr;
+use lin_parse::ast::{Expr, ObjectField};
 
 use super::Checker;
 use super::helpers::{weak_anyval_bind, apply_type_subs, empty_literal_kind, first_mutable_capture, first_non_transferable_capture, integer_range, is_definitely_non_transferable, is_unfreezable_handle};
@@ -1047,6 +1047,70 @@ impl Checker {
         })
     }
 
+    /// A type parameter bound by a variable a test narrowed out of a union of records takes the records
+    /// together where another of its arguments is a different one of them (#1326).
+    fn widen_for_other_variants(
+        &mut self,
+        args: &[Expr],
+        params: &[Type],
+        seeds: &std::collections::HashMap<u32, Type>,
+        typed: &mut [Option<TypedExpr>],
+        subs: &mut std::collections::HashMap<u32, Type>,
+    ) -> Result<(), Diagnostic> {
+        for (i, (arg, param)) in args.iter().zip(params).enumerate() {
+            let (Expr::Ident(name, _), Type::TypeVar(id)) = (arg, param) else { continue };
+            // An expected result type says which is wanted.
+            if seeds.contains_key(id) {
+                continue;
+            }
+            let Some(narrowed) = self.env.lookup(name).map(|info| info.ty.clone()) else { continue };
+            let Some((_, records)) = self.narrowed_out_of_records(name) else { continue };
+            let whole = Type::flatten_union(records.clone());
+            let Some(bound) = subs.get(id) else { continue };
+            if self.arg_compatible(&whole, bound) {
+                continue;
+            }
+            let other = args.iter().zip(params).enumerate().any(|(j, (other, param))| {
+                if j == i || !matches!(param, Type::TypeVar(p) if p == id) {
+                    return false;
+                }
+                match other {
+                    Expr::Object(fields, _, _) => self.is_tagged_as_another(fields, &narrowed, &records),
+                    _ => typed[j].as_ref().map(TypedExpr::ty).is_some_and(|ty| {
+                        matches!(ty, Type::Object { .. })
+                            && !self.arg_compatible(&ty, &narrowed)
+                            && self.arg_compatible(&ty, &whole)
+                    }),
+                }
+            });
+            if other {
+                for (j, (other, param)) in args.iter().zip(params).enumerate() {
+                    if j == i || matches!(other, Expr::Object(..)) && matches!(param, Type::TypeVar(p) if p == id) {
+                        typed[j] = Some(self.check_expr(other, &whole)?);
+                    }
+                }
+                subs.insert(*id, whole);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether an object literal writes a tag that is not the `narrowed` record's but another record's.
+    fn is_tagged_as_another(&self, literal: &[ObjectField], narrowed: &Type, records: &[Type]) -> bool {
+        let tag = |ty: &Type, key: &str| match self.resolve_named_body(ty).unwrap_or_else(|| ty.clone()) {
+            Type::Object { fields, .. } => match fields.get(key) {
+                Some(Type::StrLit(tag)) => Some(tag.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        literal.iter().any(|field| {
+            let ObjectField::Pair(Expr::StringLit(key, _), Expr::StringLit(value, _)) = field else { return false };
+            tag(narrowed, key).is_some_and(|held| held != *value)
+                && records.iter().any(|record| tag(record, key).as_ref() == Some(value))
+        })
+    }
+
     pub(super) fn infer_call_checked(
         &mut self,
         func: &Expr,
@@ -1660,6 +1724,7 @@ impl Checker {
                         self.collect_and_save_subs_no_clobber(&params[i], &whole, &mut subs);
                     }
                 }
+                self.widen_for_other_variants(args, params, &seeds, &mut partially_typed, &mut subs)?;
                 // Re-check each deferred EMPTY array literal against the now-resolved `T[]` param so
                 // its element type is concrete (the codegen-representation fix). If `T` is still
                 // unbound (no concrete sibling), leave it as the bottom-up `Array(Never)` and let the
