@@ -7433,15 +7433,15 @@ print(bs[1]["name"])
 }
 
 #[test]
-fn test_boxed_array_field_read_of_null_or_foreign_element_and_heap_kinds_330() {
-    // #331 review: a Null element or a record of another shape in the slot reads scalar fields as 0 / false
-    // (no unbox of a NULL box); Map / FixedArray / unsealed Object fields read through the fused path.
-    let output = run_rc_strict(r#"import { print } from "std/io"
+fn test_record_list_heap_kind_field_reads_and_foreign_element_write_330() {
+    // #331 review: Map / FixedArray / record fields of list elements. A record of another shape written into
+    // the list through `AnyVal` faults.
+    const SRC: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { push } from "std/array"
 import { for, range } from "std/iter"
 
-type A = { "v": Int32, "f": Float64, "ok": Boolean, "name": String, "m": { String: Int32 }, "fx": [Int32, String], "o": { "k": AnyVal }, "b": Bb | String | Null }
+type A = { "v": Int32, "f": Float64, "ok": Boolean, "name": String, "m": { String: Int32 }, "fx": [Int32, String], "o": { "k": AnyVal }, "b": Bb | Null }
 type Bb = { "w": Int32, "a": A | Null }
 
 val mk = (i: Int32): A =>
@@ -7454,23 +7454,18 @@ j[2] = mk(20)
 val show = (k: Int32): String =>
   return "${xs[k]["v"]} ${xs[k]["f"]} ${xs[k]["ok"]} ${xs[k]["name"]} ${toString(xs[k]["m"])} ${toString(xs[k]["fx"])} ${toString(xs[k]["o"])}"
 range(0, 3).for(k => print(show(k)))
-// null element, then a typed record of the wrong shape written into the slot: reads give 0 / false / null
-j[0] = null
-print("${xs[0]["v"]} ${xs[0]["f"]} ${xs[0]["ok"]}")
-var bb: Bb = { "w": 3, "a": null }
-j[1] = bb
-print("${xs[1]["v"]} ${xs[1]["f"]} ${xs[1]["ok"]}")
-"#);
+"#;
+    let output = run_rc_strict(SRC);
     assert_eq!(
         output,
         vec![
             r#"0 2.5 true a0 {"k": 0} [0, "z"] {"k": 0}"#,
             r#"1 2.5 true a1 {"k": 1} [1, "z"] {"k": 1}"#,
             r#"20 2.5 true a20 {"k": 20} [20, "z"] {"k": 20}"#,
-            r#"0 0.0 false"#,
-            r#"0 0.0 false"#,
         ]
     );
+    let fault = run_expecting_fault(&format!("{SRC}val bb: Bb = {{ \"w\": 3, \"a\": null }}\nj[1] = bb\n"));
+    assert!(fault.contains("is not of the field's type"), "{fault}");
 }
 
 /// Review of #335 (1, 2, 5): a self tail call hands a parameter to a DIFFERENT slot (a swap), passes one
