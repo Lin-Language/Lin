@@ -11493,3 +11493,187 @@ print(p)
         format!("{{\"t\": {records}}}"),
     ]);
 }
+
+#[test]
+fn test_a_tuple_written_into_a_list_slot_is_a_new_list() {
+    let out = run(r#"import { print } from "std/io"
+import { push, set, append } from "std/array"
+type R = { "n": Int32, "s": String }
+type H = { "xs": R[] | Null }
+val t: [R, R] = [{ "n": 1, "s": "one" }, { "n": 2, "s": "two" }]
+val w: [String, String] = ["a", "b"]
+val num: [Int32, Int32] = [1, 2]
+val pairs: [[String, String], [String, String]] = [w, w]
+val grow = (l: R[] | Null) =>
+  if l != null then l.push({ "n": 3, "s": "three" })
+
+val mm: { String: R[] } = {}
+var key = "k"
+mm[key] = t
+grow(mm["k"])
+val xs: R[][] = [[]]
+xs[0] = t
+xs[0].push({ "n": 3, "s": "three" })
+val h: H = { "xs": null }
+h["xs"] = t
+grow(h["xs"])
+val l: String[][] = [[]]
+l[0] = w
+l.push(w)
+l.push(w)
+l.set(1, w)
+l[0].push("c")
+l[1].push("d")
+val more = l.append(w)
+more[3].push("e")
+val mi: { String: Int32[] } = {}
+mi["a"] = num
+val b = mi["a"]
+if b != null then b.push(3)
+val mp: { String: [String, String][] } = {}
+mp["a"] = pairs
+val c = mp["a"]
+if c != null then c.push(w)
+val opt: R[] | Null = t
+if opt != null then opt.push({ "n": 4, "s": "four" })
+val both: R[] | String = t
+if both is R[] then both.push({ "n": 5, "s": "five" })
+print("${mm}")
+print("${xs}")
+print("${h}")
+print("${l} ${more}")
+print("${mi} ${mp}")
+print("${opt}")
+print("${both}")
+print("${t}")
+print("${w} ${num} ${pairs}")
+"#);
+    assert_eq!(out, [
+        "{\"k\": [{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 3, \"s\": \"three\"}]}",
+        "[[{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 3, \"s\": \"three\"}]]",
+        "{\"xs\": [{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 3, \"s\": \"three\"}]}",
+        "[[\"a\", \"b\", \"c\"], [\"a\", \"b\", \"d\"], [\"a\", \"b\"]] [[\"a\", \"b\", \"c\"], [\"a\", \"b\", \"d\"], [\"a\", \"b\"], [\"a\", \"b\", \"e\"]]",
+        "{\"a\": [1, 2, 3]} {\"a\": [[\"a\", \"b\"], [\"a\", \"b\"], [\"a\", \"b\"]]}",
+        "[{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 4, \"s\": \"four\"}]",
+        "[{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 5, \"s\": \"five\"}]",
+        "[{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}]",
+        "[\"a\", \"b\"] [1, 2] [[\"a\", \"b\"], [\"a\", \"b\"]]",
+    ]);
+}
+
+#[test]
+fn test_a_tuple_stored_in_a_union_takes_the_member_that_accepts_it() {
+    let out = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+type Pair = [String, String]
+type R = { "n": Int32, "s": String }
+val t: Pair = ["a", "b"]
+val x: Pair | String[] = t
+if x is Pair then x[0] = "c"
+print("${t} ${x}")
+var v: String[] | Int32[] = []
+v = t
+match v
+  is String[] => v.push("d")
+  else => null
+val y: String[] | Int32[] = t
+match y
+  is String[] => y.push("e")
+  else => null
+print("${t} ${v} ${y}")
+type H = { "p": Pair | String[], "l": Int32[] | String[] }
+val h: H = { "p": t, "l": t }
+val hp = h["p"]
+if hp is Pair then hp[1] = "f"
+val hl = h["l"]
+match hl
+  is String[] => hl.push("g")
+  else => null
+print("${t} ${h}")
+val ret = (): Int32[] | String[] => t
+val r = ret()
+match r
+  is String[] => r.push("h")
+  else => null
+print("${t} ${r}")
+val rs: [R, R] = [{ "n": 1, "s": "one" }, { "n": 2, "s": "two" }]
+val both: String[] | R[] = rs
+match both
+  is R[] => both.push({ "n": 3, "s": "three" })
+  else => null
+val m: { String: Int32[] | R[] } = {}
+m["a"] = rs
+val ma = m["a"]
+match ma
+  is R[] => ma.push({ "n": 4, "s": "four" })
+  else => null
+print("${both} ${m}")
+val l: (Int32[] | R[])[] = []
+l.push(rs)
+val l0 = l[0]
+match l0
+  is R[] => l0.push({ "n": 5, "s": "five" })
+  else => null
+print("${l} ${rs}")
+"#);
+    assert_eq!(out, [
+        r#"["c", "b"] ["c", "b"]"#,
+        r#"["c", "b"] ["c", "b", "d"] ["c", "b", "e"]"#,
+        r#"["c", "f"] {"p": ["c", "f"], "l": ["c", "b", "g"]}"#,
+        r#"["c", "f"] ["c", "f", "h"]"#,
+        r#"[{"n": 1, "s": "one"}, {"n": 2, "s": "two"}, {"n": 3, "s": "three"}] {"a": [{"n": 1, "s": "one"}, {"n": 2, "s": "two"}, {"n": 4, "s": "four"}]}"#,
+        r#"[[{"n": 1, "s": "one"}, {"n": 2, "s": "two"}, {"n": 5, "s": "five"}]] [{"n": 1, "s": "one"}, {"n": 2, "s": "two"}]"#,
+    ]);
+}
+
+#[test]
+fn test_a_tuple_returned_as_a_list_is_a_new_list() {
+    let out = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+import { toString } from "std/string"
+type E = { "id": Int32 }
+val g: [E] = [{ "id": 1 }]
+val global = (): E[] => g
+global()[0] = { "id": 9 }
+print(toString(g))
+
+val run = (): Null =>
+  val t: [E] = [{ "id": 1 }]
+  val ti: [Int32, Int32] = [1, 2]
+  val ts: [String] = ["a"]
+  val f = (): E[] => t
+  val fi = (): Int32[] => ti
+  val fs = (): String[] => ts
+  f()[0] = { "id": 9 }
+  fi()[0] = 9
+  fs()[0] = "z"
+  val multi = (): E[] =>
+    print("in multi")
+    return t
+  multi()[0] = { "id": 8 }
+  val arm = (b: Boolean): E[] => if b then t else []
+  arm(true)[0] = { "id": 7 }
+  val marm = (n: Int32): String[] =>
+    match n
+      is 1 => ts
+      else => []
+  marm(1)[0] = "y"
+  val early = (b: Boolean): E[] | Null =>
+    if b then return t
+    return null
+  val got = early(true)
+  if got != null then got[0] = { "id": 6 }
+  val l: E[][] = []
+  l.push(t)
+  l[0][0] = { "id": 5 }
+  print("${toString(t)} ${ti} ${ts}")
+  return null
+
+run()
+"#);
+    assert_eq!(out, [
+        r#"[{"id": 1}]"#,
+        r#"in multi"#,
+        r#"[{"id": 1}] [1, 2] ["a"]"#,
+    ]);
+}

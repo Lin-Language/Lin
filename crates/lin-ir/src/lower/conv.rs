@@ -388,7 +388,7 @@ pub(crate) fn int_width(from: &Type, to: &Type) -> Option<ConvKind> {
 /// Flat scalar arrays of different element types (and fixed / `AnyVal` arrays into a flat array).
 pub(crate) fn flat_array(from: &Type, to: &Type) -> Option<ConvKind> {
     // A tuple never is the list it flows into: a list can grow, so it is a new one.
-    let differs = if let (Type::FixedArray(_), Type::Array(_)) = (from, to) {
+    let differs = if lin_check::compat::list_slot_for(from, to).is_some() {
         true
     } else if let (true, Type::Array(te)) = (from.is_any_val(), to) {
         te.is_flat_scalar()
@@ -430,7 +430,7 @@ pub fn map_narrowing_is_bare_unbox(from: &Type, to: &Type) -> bool {
 /// The whole matrix: the first family that says the crossing changes representation. The families
 /// are mutually exclusive in practice (numeric vs pointer-ish), the order only matters for naming.
 pub fn plan(from: &Type, to: &Type) -> Option<ConvKind> {
-    if matches!((from, to), (Type::FixedArray(_), Type::Array(_))) {
+    if lin_check::compat::list_slot_for(from, to).is_some() {
         return Some(ConvKind::FlatArrayRestride);
     }
     boundary(from, to)
