@@ -246,6 +246,8 @@ enum Res<'a> {
     Unknown,
 }
 
+mod tuple_args;
+
 struct Pass<'a> {
     main: &'a TypedModule,
     imports: &'a HashMap<String, TypedModule>,
@@ -1129,7 +1131,8 @@ impl<'a> Pass<'a> {
                             self.check_binding(key, ix, a, p, 0, out);
                         }
                         let wide = widened_by_sibling(&params, args, i);
-                        self.check_arg(key, ix, func, i, a, p, wide.as_ref(), out);
+                        let own_list = self.check_tuple_arg(key, ix, func, i, a, p, out);
+                        self.check_arg(key, ix, func, i, a, p, wide.as_ref(), own_list, out);
                         self.check_copy_arg(key, ix, func, i, a, p, out);
                         self.check_layout_arg(key, ix, func, i, a, p, out);
                     }
@@ -1251,7 +1254,7 @@ impl<'a> Pass<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn check_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, wide: Option<&Widened>, out: &mut Vec<Diagnostic>) {
+    fn check_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, wide: Option<&Widened>, own_list: bool, out: &mut Vec<Diagnostic>) {
         let param = wide.map_or(param, |w| &w.container);
         let lost_null = wide.filter(|w| w.lost_null);
         let mut inner = arg;
@@ -1336,7 +1339,7 @@ impl<'a> Pass<'a> {
                     ));
                     return;
                 }
-                self.checks.borrow_mut().push(RuntimeCheck { span: w.span, to: w.element.clone(), shape });
+                self.checks.borrow_mut().push(RuntimeCheck { span: w.span, to: w.element.clone(), shape, copy: None });
             } else {
                 let into = who_or(&who, "the list");
                 out.push(Diagnostic::error(
@@ -1384,6 +1387,8 @@ impl<'a> Pass<'a> {
                 };
                 Diagnostic::error(span, format!("{}, but {}", held, what))
             }
+            // A list the call makes for the callee to keep is nobody else's view.
+            Some(Verdict::Copy) if own_list => return,
             Some(Verdict::Copy) => Diagnostic::error(
                 span,
                 format!("{}, but {} keeps or returns its `{}` parameter, so a later write through it could reach {}", held, callee, shown(&declared), who),
@@ -1743,6 +1748,17 @@ pub struct RuntimeCheck {
     to: Type,
     /// The named types of `to`, where the value's kind does not show that it fits.
     shape: Option<Vec<(String, Type)>>,
+    /// The argument is a tuple that the callee keeps: give it a list of type `to` instead.
+    copy: Option<ListCopy>,
+}
+
+/// How a tuple argument is made into a list of its own.
+#[derive(Clone, Copy)]
+enum ListCopy {
+    /// The list's representation differs from the tuple's, so converting makes a new one.
+    Converted,
+    /// The representation is the tuple's: the elements are spread into a new list.
+    Spread,
 }
 
 /// Check each such argument where the call makes it, as `a[0] = v` checks `v`. The argument keeps its type.
@@ -1770,6 +1786,15 @@ pub fn insert_checks(module: &mut TypedModule, imports: &HashMap<String, TypedMo
             let Some(check) = checks.iter().find(|c| c.span == span) else { continue };
             let from = a.ty();
             let value = std::mem::replace(a, TypedExpr::NullLit(span));
+            if let Some(copy) = check.copy {
+                let tuple = strip_coerce(&value).clone();
+                let to = check.to.clone();
+                *a = match copy {
+                    ListCopy::Converted => TypedExpr::Coerce { from: tuple.ty(), expr: Box::new(tuple), to, span },
+                    ListCopy::Spread => TypedExpr::MakeArray { elements: Vec::new(), spreads: vec![(0, tuple)], ty: to, span },
+                };
+                continue;
+            }
             let value = match &check.shape {
                 Some(named_defs) => TypedExpr::FromJson {
                     check: true,

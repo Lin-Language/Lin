@@ -368,7 +368,7 @@ unsafe fn is_record_array(arr: *const LinArray) -> bool {
 unsafe fn may_repack(arr: *const LinArray) -> bool {
     !crate::string::rc_is_frozen(crate::string::rc_peek(&(*arr).refcount))
         && (*arr)._pad3[1] == 0
-        && (*arr)._pad3[2] == 0
+        && (*arr)._pad3[2] & !crate::array::FIXED_LENGTH == 0
 }
 
 unsafe fn list_slot<'a>(arr: *const LinArray) -> &'a AtomicPtr<Shape> {
@@ -424,7 +424,7 @@ unsafe fn set_list_shape(arr: *mut LinArray, shape: *const Shape) {
     if (*arr).elem_tag == 0xFF
         && list_slot(arr).load(Ordering::Relaxed).is_null()
         && !crate::string::rc_is_frozen(crate::string::rc_peek(&(*arr).refcount))
-        && (*arr)._pad3[2] == 0
+        && (*arr)._pad3[2] & !crate::array::FIXED_LENGTH == 0
     {
         list_slot(arr).store(shape as *mut Shape, Ordering::Relaxed);
     }

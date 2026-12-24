@@ -1332,7 +1332,7 @@ pub unsafe extern "C" fn lin_record_inherit_mark(source: *const TaggedVal, out: 
 /// Mark `out`, a list just rebuilt from the list `source`, as a read-only copy if `source` is one.
 #[no_mangle]
 pub unsafe extern "C" fn lin_array_inherit_mark(source: *const LinArray, out: *mut LinArray) {
-    if source.is_null() || out.is_null() || (*source)._pad3[2] == 0 || std::ptr::eq(source, out) {
+    if source.is_null() || out.is_null() || (*source)._pad3[2] & !crate::array::FIXED_LENGTH == 0 || std::ptr::eq(source, out) {
         return;
     }
     if (*out).elem_tag == SEALED_PTR_ARRAY_TAG {
