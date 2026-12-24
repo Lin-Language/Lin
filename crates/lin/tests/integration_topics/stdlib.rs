@@ -4133,3 +4133,71 @@ print("${f(1.5, 2i64)}")
         assert!(!body.contains(call), "a conversion is a call:\n{body}");
     }
 }
+
+#[test]
+fn test_csv_streamed_rows_with_awkward_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let small = dir.path().join("small.csv");
+    std::fs::write(&small, "\u{feff}k,v,w\r\n\"a,b\",\"c\"\"d\",\"e\r\nf\"\r\n\r\ng\r\nh,i,j,extra\né,\"\",\"x\"y").unwrap();
+    let semi = dir.path().join("semi.csv");
+    std::fs::write(&semi, "k;v\n1,5;\"a;b\"\n").unwrap();
+    // Larger than one read chunk, so records and quoted fields straddle chunk boundaries.
+    let large = dir.path().join("large.csv");
+    let mut text = String::from("k,v,w\n");
+    for i in 0..20000 {
+        text.push_str(&format!("key{i},\"q\"\"{i}\n\",{i}\n"));
+    }
+    std::fs::write(&large, text).unwrap();
+
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream }} from "std/stream"
+import {{ rows, recordRows }} from "std/csv"
+import {{ toString, replace }} from "std/string"
+import {{ for }} from "std/iter"
+import {{ length }} from "std/array"
+
+val show = (s: String): Null => print(s.replace("\r", "R").replace("\n", "N"))
+
+readStream("{small}").rows().for(r => show("${{length(r)}} ${{toString(r)}}"))
+readStream("{small}").recordRows().for(r => show(toString(r)))
+readStream("{small}").recordRows({{ "columns": ["w", "k", "none"] }}).for(r => show(toString(r)))
+readStream("{semi}").recordRows({{ "delimiter": ";" }}).for(r => show(toString(r)))
+var count = 0
+var chars = 0
+readStream("{large}").recordRows({{ "columns": ["k", "v"] }}).for(r =>
+  count = count + 1
+  chars = chars + length(r["k"] ?? "") + length(r["v"] ?? "")
+)
+print("${{count}} ${{chars}}")
+"#,
+        small = small.display(),
+        semi = semi.display(),
+        large = large.display(),
+    );
+    let chars: usize = (0..20000).map(|i: usize| 3 + 3 + 2 * i.to_string().len()).sum();
+    assert_eq!(
+        run(&src),
+        vec![
+            "3 [\"\u{feff}k\", \"v\", \"w\"]".to_string(),
+            "3 [\"a,b\", \"c\"d\", \"eRNf\"]".to_string(),
+            "1 [\"\"]".to_string(),
+            "1 [\"g\"]".to_string(),
+            "4 [\"h\", \"i\", \"j\", \"extra\"]".to_string(),
+            "3 [\"é\", \"\", \"xy\"]".to_string(),
+            "{\"\u{feff}k\": \"a,b\", \"v\": \"c\"d\", \"w\": \"eRNf\"}".to_string(),
+            "{\"\u{feff}k\": \"\"}".to_string(),
+            "{\"\u{feff}k\": \"g\"}".to_string(),
+            "{\"\u{feff}k\": \"h\", \"v\": \"i\", \"w\": \"j\"}".to_string(),
+            "{\"\u{feff}k\": \"é\", \"v\": \"\", \"w\": \"xy\"}".to_string(),
+            // The first header name starts with the byte order mark, so no row has a "k".
+            "{\"w\": \"eRNf\"}".to_string(),
+            "{}".to_string(),
+            "{}".to_string(),
+            "{\"w\": \"j\"}".to_string(),
+            "{\"w\": \"xy\"}".to_string(),
+            "{\"k\": \"1,5\", \"v\": \"a;b\"}".to_string(),
+            format!("20000 {chars}"),
+        ]
+    );
+}
