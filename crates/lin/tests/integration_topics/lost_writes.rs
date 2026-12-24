@@ -662,6 +662,117 @@ type R = { "t": Tree | Null }
     assert_eq!(run(&nested), vec![format!("{{\"o\": {written}}}")], "{nested}");
 }
 
+/// A record passed out of a union that may hold it as a sum's node may be copied, whatever else the
+/// union holds, and the call says so.
+#[test]
+fn test_a_variant_passed_out_of_a_union_holding_a_sum_and_more_warns() {
+    for other in ["Int32", "String", "Int32[]", "{ String: Int32 }", "Other"] {
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+type Leaf = {{ "type": "leaf", "n": Int32 }}
+type Node = {{ "type": "node", "f0": {{ String: Int32 }}, "n": Int32 }}
+type Tree = Leaf | Node
+type Other = {{ "q": Int32 }}
+val v: {{ "t": Tree | {other} }} = {{ "t": {{ "type": "node", "f0": {{ "c": 6 }}, "n": 3 }} }}
+val set = (x: Node): Null => x["n"] = 37
+val g = v["t"]
+if g is Node then set(g)
+print(v)
+"#
+        );
+        let (_, warnings) = check_source(&src);
+        assert!(warnings.contains("may pass a copy of `g`"), "{other}: {warnings}");
+    }
+}
+
+/// A record in a `T | Null` union whose variant holds a literal-union field is the sum's node or a
+/// record, by how it was made: a write after narrowing may reach it, so it warns and is not refused.
+#[test]
+fn test_a_write_to_a_narrowed_nullable_sum_variant_with_a_literal_field_is_warned_about() {
+    let forms = [
+        "  val m: R[] = [g]\n  val d = m[0]\n  d[\"u\"] = NEW\n",
+        "  val m: { String: R } = { \"k\": g }\n  val d = m[\"k\"]\n  if d != null then\n    d[\"u\"] = NEW\n",
+        "  set(g)\n",
+        "  val a: AnyVal = g\n  a[\"u\"] = NEW\n",
+    ];
+    for (field, old, new, printed) in
+        [("1 | 2", "2", "1", "1"), ("\"x\" | \"y\"", "\"y\"", "\"x\"", "x")]
+    {
+        for form in forms {
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+type R = {{ "type": "r", "u": {field}, "next": T | Null }}
+type L = {{ "type": "l", "n": Int32 }}
+type T = L | R
+val set = (r: R): Null => r["u"] = {new}
+val h: (T | Null)[] = [{{ "type": "r", "u": {old}, "next": null }}]
+val g = h[0]
+if g is R then
+{}  print(g["u"])
+val last = h[0]
+if last is R then
+  print(last["u"])
+"#,
+                form.replace("NEW", new)
+            );
+            let (ok, text) = check(&src);
+            assert!(ok && text.contains("may"), "expected a warning only for:\n{src}\ngot: {text}");
+            assert_eq!(run(&src), &[printed, printed], "{src}");
+        }
+    }
+}
+
+/// `(T first, R first)` variant declarations of a record that names its sum, with a write to the
+/// narrowed value as a parameter, through a list and through a closure.
+fn narrowed_variant_program(sum_first: bool, annotation: &str, write: &str) -> String {
+    let sum = "type T = L | R";
+    let variant = r#"type R = { "type": "r", "u": Int32, "next": T | Null }"#;
+    let (first, second) = if sum_first { (sum, variant) } else { (variant, sum) };
+    format!(
+        r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type L = {{ "type": "l", "n": Int32 }}
+{first}
+{second}
+val h: {annotation} = {{ "type": "r", "u": 1, "next": null }}
+val g = h
+{write}
+print(h)
+"#
+    )
+}
+
+const PARAM_WRITE: &str = "val set = (x: R): Null =>\n  x[\"u\"] = 2\n  return null\nif g is R then\n  set(g)";
+const PUSH_WRITE: &str = "if g is R then\n  val e: R[] = []\n  e.push(g)\n  e[0][\"u\"] = 2";
+const CLOSURE_WRITE: &str = "if g is R then\n  val f = (): Null =>\n    g[\"u\"] = 2\n    return null\n  f()";
+
+#[test]
+fn test_a_write_to_a_narrowed_variant_reaches_it_when_the_sum_is_declared_first() {
+    for annotation in ["T", "T | Null"] {
+        for write in [PARAM_WRITE, PUSH_WRITE, CLOSURE_WRITE] {
+            let src = narrowed_variant_program(true, annotation, write);
+            let (ok, text) = check(&src);
+            assert!(ok && !text.contains("arning"), "{src}\ngot: {text}");
+            assert_eq!(run(&src), &[r#"{"type": "r", "u": 2, "next": null}"#], "{src}");
+        }
+    }
+}
+
+/// With the variant declared first the value is held boxed: the write may go to a copy, which is
+/// warned about for a `T | Null` value and refused for a `T` one.
+#[test]
+fn test_a_write_to_a_narrowed_variant_declared_before_its_sum() {
+    for write in [PARAM_WRITE, PUSH_WRITE] {
+        let src = narrowed_variant_program(false, "T | Null", write);
+        let (ok, text) = check(&src);
+        assert!(ok && text.contains("may"), "{src}\ngot: {text}");
+        assert_eq!(run(&src), &[r#"{"type": "r", "u": 1, "next": null}"#], "{src}");
+        let src = narrowed_variant_program(false, "T", write);
+        let (ok, text) = check(&src);
+        assert!(!ok, "{src}\ngot: {text}");
+    }
+}
+
 /// The ways a value enters a slot typed differently from its own: a write through what arrived must
 /// leave the source as it was. `{w}` writes through `w`, and `leaf` is the source. A new way in
 /// belongs here.

@@ -267,7 +267,25 @@ fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
 /// Whether a value of type `origin` may be a wider record than `declared`: an `AnyVal`, or a union with a
 /// member of exactly `declared`'s fields, which holds whatever record was put into it.
 pub fn may_hold_wider(origin: &Type, declared: &Type) -> bool {
-    origin.is_any_val() || (matches!(origin, Type::Union(_)) && !Type::sum_type_eligible(&unfolded(origin)) && matches!(origin, Type::Union(ms) if ms.iter().map(unfolded).any(|m| matches!(m, Type::Object { .. }) && same_shape(&m, &unfolded(declared)) && matches!(m, Type::Object { name: None, .. }))))
+    if origin.is_any_val() {
+        return true;
+    }
+    let Type::Union(ms) = origin else { return false };
+    if Type::sum_type_eligible(&unfolded(origin)) {
+        return false;
+    }
+    let declared = unfolded(declared);
+    may_hold_sum_node(ms, &declared)
+        || ms.iter().map(unfolded).any(|m| matches!(m, Type::Object { name: None, .. }) && same_shape(&m, &declared))
+}
+
+/// Whether the union `ms`, itself no sum, may hold the record `t` as a node of a sum: `t` is a member
+/// beside another record a tag tells it from. Such a value is a sum's node or a record, by how it was
+/// made.
+fn may_hold_sum_node(ms: &[Type], t: &Type) -> bool {
+    let members: Vec<Type> = ms.iter().map(unfolded).collect();
+    members.iter().any(|m| same_shape(m, t))
+        && members.iter().any(|m| !same_shape(m, t) && Type::sum_type_eligible(&Type::Union(vec![m.clone(), t.clone()])))
 }
 
 fn leaves_box_as_copy(f: &Type, t: &Type) -> bool {
@@ -276,7 +294,7 @@ fn leaves_box_as_copy(f: &Type, t: &Type) -> bool {
     }
     let Type::Union(ms) = f else { return false };
     let Type::Object { fields: tf, .. } = t else { return false };
-    ms.iter().map(|raw| (matches!(raw, Type::Named(_)), unfolded(raw))).any(|(by_name, m)| match &m {
+    may_hold_sum_node(ms, t) || ms.iter().map(|raw| (matches!(raw, Type::Named(_)), unfolded(raw))).any(|(by_name, m)| match &m {
         // An inline record member holds the caller's own record, which may be wider. A member naming
         // a record type is a record type, however its written-out form is labelled.
         Type::Object { name: None, .. } if !by_name && same_shape(&m, t) => true,

@@ -619,7 +619,7 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
     }
     // A tuple or a flat scalar array of a different element type flowing into a flat numeric array
     // param: materialize a fresh packed buffer (the call's arg scope releases it).
-    let shares_tuple = matches!((arg_ty, param_ty), (Type::FixedArray(_), Type::Array(e))
+    let shares_tuple = matches!(lin_check::compat::list_slot_for(arg_ty, param_ty), Some(Type::Array(e))
         if !e.is_flat_scalar() && !super::conv::contains_sealed(e) && !matches!(**e, Type::Array(_)));
     if !shares_tuple && flat_scalar_array_repr_differs(arg_ty, param_ty) {
         let dst = builder.alloc_temp(param_ty.clone());
@@ -1374,14 +1374,6 @@ pub(crate) fn coerce_to_slot_type(t: Temp, value_ty: &Type, slot_ty: &Type, buil
     // `S | Null` / `R | Null` slot: the slot's physical form is a raw nullable pointer, so widen it explicitly (the
     // conversion yields the null pointer) rather than letting the merge join a boxed-`Null` producer with the nullable
     // class (#470). A `Const Null` already inherits the slot's class and needs no coerce.
-    // A tuple stored in a union with one list member is stored as that list.
-    if let (Type::FixedArray(_), Type::Union(members)) = (value_ty, slot_ty) {
-        let mut lists = members.iter().filter(|m| matches!(m, Type::Array(_) | Type::FixedArray(_)));
-        if let (Some(list @ Type::Array(_)), None) = (lists.next(), lists.next()) {
-            let t = coerce_to_slot_type(t, value_ty, list, builder);
-            return coerce_to_slot_type(t, list, slot_ty, builder);
-        }
-    }
     let null_into_nullable_ptr = matches!(value_ty, Type::Null)
         && (is_nullable_sum(slot_ty) || is_nullable_sealed_record(slot_ty))
         && !builder.is_const_def(t);

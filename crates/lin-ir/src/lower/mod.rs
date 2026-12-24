@@ -1587,6 +1587,16 @@ impl FuncBuilder {
                 return;
             }
         }
+        // A tuple stored in a union as a list becomes the list first, then enters the union as one does.
+        if let Instruction::Coerce { dst, src, from_ty: from_ty @ Type::FixedArray(_), to_ty: to_ty @ Type::Union(_) } = &instr {
+            if let Some(list) = lin_check::compat::list_slot_for(from_ty, to_ty) {
+                let (dst, src, from_ty, to_ty, list) = (*dst, *src, from_ty.clone(), to_ty.clone(), list.clone());
+                let copy = self.alloc_temp(list.clone());
+                self.emit(Instruction::Coerce { dst: copy, src, from_ty, to_ty: list.clone() });
+                self.emit(Instruction::Coerce { dst, src: copy, from_ty: list, to_ty });
+                return;
+            }
+        }
         // PERFORMANCE.md § Nullable sums: an intrinsic / dynamic type test dispatches on its operands' boxed
         // (`TaggedVal*`) form, but a `S | Null` operand is a raw nullable `*SumNode`. Box it (a fresh
         // +1 materialized map, or the null box) for the duration of the scope.
