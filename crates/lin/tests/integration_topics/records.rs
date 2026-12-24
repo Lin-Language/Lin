@@ -6680,7 +6680,7 @@ if fj is Error then print("fetchJson error") else print("unexpected")
         "3 oops",
         "exec error",
         "true",
-        "200 {}",
+        r#"200 {"content-length": "4"}"#,
         "200",
         "200",
         "fetch error",

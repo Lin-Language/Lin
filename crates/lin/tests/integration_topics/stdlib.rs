@@ -4936,3 +4936,150 @@ go()
 "#;
     assert_eq!(run(src), vec!["true 012 error error error "]);
 }
+
+/// A keep-alive HTTP server for the client tests. Returns its port and a log of the requests it
+/// received, each as (connection number, request head).
+fn spawn_client_test_server() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<(usize, String)>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = log.clone();
+    std::thread::spawn(move || {
+        for (connection, stream) in listener.incoming().flatten().enumerate() {
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                for served in 0.. {
+                    let mut head = String::new();
+                    let mut body_len = 0;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            body_len = n.trim().parse().unwrap();
+                        }
+                        head.push_str(&line);
+                    }
+                    let mut body = vec![0; body_len];
+                    if reader.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let path = head.split(' ').nth(1).unwrap().to_string();
+                    let is_head = head.starts_with("HEAD ");
+                    seen.lock().unwrap().push((connection, head));
+                    // A connection the server gives up on just as a second request arrives.
+                    if path == "/drop" && served > 0 {
+                        return;
+                    }
+                    let reply = match path.as_str() {
+                        "/big" => format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", 11 << 20, "x".repeat(11 << 20)),
+                        "/headers" => "HTTP/1.1 200 OK\r\nX-Two: a\r\nx-two: b\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n2\r\nhi\r\n0\r\n\r\n".to_string(),
+                        "/short" => {
+                            let _ = writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc");
+                            let _ = writer.shutdown(std::net::Shutdown::Both);
+                            return;
+                        }
+                        "/missing" => "HTTP/1.1 404 Not Found\r\nX-Why: gone\r\nContent-Length: 2\r\n\r\nno".to_string(),
+                        _ if is_head => "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".to_string(),
+                        _ => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string(),
+                    };
+                    if writer.write_all(reply.as_bytes()).is_err() {
+                        return;
+                    }
+                    // Closed without saying so, as a server's idle timeout does.
+                    if path == "/close" {
+                        let _ = writer.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, log)
+}
+
+#[test]
+fn test_http_fetch_returns_whole_bodies_and_headers() {
+    let (port, _) = spawn_client_test_server();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ fetch, fetchWith }} from "std/http"
+import {{ length }} from "std/array"
+import {{ keys }} from "std/object"
+
+val base = "http://127.0.0.1:{port}"
+
+val big = fetch("${{base}}/big")
+if big is Error then print("error") else print("${{big["status"]}} ${{big["body"].length()}} ${{big["headers"]["content-length"] ?? "-"}}")
+
+val h = fetch("${{base}}/headers")
+if h is Error then print("error") else print("${{h["body"]}} ${{h["headers"]["x-two"] ?? "-"}} ${{h["headers"].keys()}}")
+
+val missing = fetch("${{base}}/missing")
+if missing is Error then print("error") else print("${{missing["status"]}} ${{missing["body"]}} ${{missing["headers"]["x-why"] ?? "-"}}")
+
+val head = fetchWith("${{base}}/", {{ "method": "HEAD" }})
+if head is Error then print("error") else print("${{head["body"].length()}} ${{head["headers"]["content-length"] ?? "-"}}")
+
+val short = fetch("${{base}}/short")
+print(if short is Error then short["type"] else "got ${{short["body"]}}")
+"#));
+    assert_eq!(output, vec![
+        "200 11534336 11534336",
+        r#"hi a, b ["x-two", "content-type"]"#,
+        "404 no gone",
+        "0 5",
+        "error",
+    ]);
+}
+
+#[test]
+fn test_http_fetch_reuses_connections_only_where_a_request_may_be_sent_again() {
+    let (port, log) = spawn_client_test_server();
+    let (other_port, other_log) = spawn_client_test_server();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ fetch, fetchWith, postJson }} from "std/http"
+import {{ async, await }} from "std/async"
+import {{ map, range, reduce }} from "std/iter"
+import {{ sleep }} from "std/time"
+
+val base = "http://127.0.0.1:{port}"
+val show = (r) => if r is Error then "error" else r["body"]
+
+print(show(fetch("${{base}}/a")))
+print(show(fetchWith("${{base}}/b", {{ "headers": {{ "Authorization": "secret" }} }})))
+print(show(fetch("http://127.0.0.1:{other_port}/c")))
+print(show(fetch("${{base}}/d")))
+print(show(postJson("${{base}}/e", {{ "n": 1 }})))
+
+print(show(fetch("${{base}}/close")))
+sleep(100)
+print(show(fetch("${{base}}/f")))
+
+print(show(fetch("${{base}}/drop")))
+print(show(postJson("${{base}}/drop", {{ "n": 2 }})))
+
+val waiting = range(0, 40).map(i => async(() => show(fetch("http://127.0.0.1:{port}/g"))))
+print(waiting.reduce(0, (ok, p) => if await(p) == "ok" then ok + 1 else ok))
+"#));
+    assert_eq!(output, vec!["ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "40"]);
+
+    let log = log.lock().unwrap();
+    let on = |path: &str| -> Vec<usize> {
+        log.iter().filter(|(_, head)| head.split(' ').nth(1) == Some(path)).map(|(c, _)| *c).collect()
+    };
+    assert_eq!(on("/a"), on("/b"), "a GET reuses the connection");
+    assert_eq!(on("/a"), on("/d"), "another host does not disturb it");
+    assert_ne!(on("/e"), on("/a"), "a POST opens its own connection");
+    assert_ne!(on("/close"), on("/f"), "a closed connection is not used again");
+    // The GET is dropped on the reused connection and sent again on a new one; the POST is sent once.
+    assert_eq!(on("/drop").len(), 3, "{:?}", on("/drop"));
+    assert_eq!(log.iter().filter(|(_, head)| head.contains("secret")).count(), 1);
+    assert!(other_log.lock().unwrap().iter().all(|(_, head)| !head.contains("secret")));
+}
