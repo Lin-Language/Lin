@@ -3005,7 +3005,7 @@ print("${total}")
 #[test]
 fn test_build_reports_only_the_binary_when_a_bounds_check_is_elided() {
     let ws = workspace_root();
-    let src = ws.join("benchmarks/micro_array_push_index.lin");
+    let src = ws.join("benchmarks/compare/nbody/nbody.lin");
     let bin = ws.join(format!("target/lin_test_{}", TEST_COUNTER.fetch_add(1, Ordering::SeqCst)));
     let build = |debug: bool| {
         let mut cmd = lin_cmd();
