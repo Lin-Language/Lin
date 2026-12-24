@@ -140,8 +140,6 @@ pub(crate) struct RecordReuse {
     pub(crate) reuse: Reuse,
     /// Fields that are given the value they already hold.
     pub(crate) unchanged: HashSet<String>,
-    /// Operands read out of `source`, which the writes must not reach.
-    pub(crate) views: HashSet<lir::Temp>,
 }
 
 fn is_scalar(ty: Option<&Type>) -> bool {
@@ -295,8 +293,7 @@ pub(crate) fn record_plans(func: &lir::LinFunction) -> HashMap<lir::Temp, Record
                 })
                 .map(|(_, (key, _))| key.clone())
                 .collect();
-            let views = fields.iter().map(|(_, t)| *t).filter(|t| views.contains(t)).collect();
-            out.insert(*dst, RecordReuse { source: record, reuse: Reuse { releases, slot }, unchanged, views });
+            out.insert(*dst, RecordReuse { source: record, reuse: Reuse { releases, slot }, unchanged });
         }
     }
     out
@@ -667,7 +664,6 @@ impl<'ctx> Codegen<'ctx> {
         fields: &indexmap::IndexMap<String, Type>,
         field_vals: &[(String, BasicValueEnum<'ctx>, Type, bool)],
         unchanged: &HashSet<String>,
-        views: &HashSet<&str>,
         llvm_fn: FunctionValue<'ctx>,
     ) -> BasicValueEnum<'ctx> {
         let i8_ty = self.context.i8_type();
@@ -719,7 +715,7 @@ impl<'ctx> Codegen<'ctx> {
         }
 
         self.builder.position_at_end(reuse_bb);
-        self.write_record_fields(old, fields, field_vals, unchanged, views);
+        self.write_record_fields(old, fields, field_vals, unchanged);
         self.emit_rc_retain_inline(old);
         let reused_from = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(done_bb);
@@ -735,40 +731,32 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
-    /// Overwrite the fields of a live record. Every old value is taken before the first write and
-    /// dropped after the last, since a new value may be one of them.
+    /// Overwrite the fields of a live record. Every new value is built aside before the first write,
+    /// since it may be read out of this record, and every old one dropped after the last.
     fn write_record_fields(
         &mut self,
         obj: PointerValue<'ctx>,
         fields: &indexmap::IndexMap<String, Type>,
         field_vals: &[(String, BasicValueEnum<'ctx>, Type, bool)],
         unchanged: &HashSet<String>,
-        views: &HashSet<&str>,
     ) {
         let i64_ty = self.context.i64_type();
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let tagged_ty = i64_ty.array_type(2);
-        let written = |name: &String| fields.contains_key(name) && !unchanged.contains(name);
-        // A box that may point into the record is copied out of it before any slot changes.
-        let vals: Vec<_> = field_vals
+        let built: Vec<_> = field_vals
             .iter()
-            .filter(|f| written(&f.0))
+            .filter(|f| fields.contains_key(&f.0) && !unchanged.contains(&f.0))
             .map(|(name, val, val_ty, owned)| {
-                let fty = &fields[name];
-                let mut val = *val;
-                let boxed_view = views.contains(name.as_str()) && !*owned && val.is_pointer_value() && Self::is_union_type(val_ty);
-                if boxed_view {
-                    let out = self.entry_alloca(tagged_ty, "rec_view");
-                    let was = self.builder.load(tagged_ty, val.into_pointer_value(), "rec_view_v");
-                    self.builder.store(out, was);
-                    val = out.into();
-                }
-                (name, fty.clone(), val, val_ty.clone(), *owned)
+                let fty = fields[name].clone();
+                let new = self.entry_alloca(tagged_ty, "rec_new");
+                // A tagged store drops what the slot holds.
+                self.builder.store(new, tagged_ty.const_zero());
+                self.store_field_slot(new, &fty, *val, val_ty, SlotStore { owned: *owned, replace_old: false, raw_nullable_record: false });
+                (name, fty, new)
             })
             .collect();
         let mut olds = Vec::new();
-        let mut stores = Vec::new();
-        for (name, fty, val, val_ty, owned) in vals {
+        for (name, fty, new) in built {
             let (offset, _) = Self::sealed_field_layout(fields, name);
             let p = unsafe { self.builder.gep(self.context.i8_type(), obj, &[i64_ty.const_int(offset, false)], "rec_set_p") };
             let slot = Self::field_slot(&fty);
@@ -778,8 +766,6 @@ impl<'ctx> Codegen<'ctx> {
                     let copy = self.entry_alloca(tagged_ty, "rec_old");
                     let was = self.builder.load(tagged_ty, p, "rec_old_v");
                     self.builder.store(copy, was);
-                    // A tagged store drops what the slot holds.
-                    self.builder.store(p, tagged_ty.const_zero());
                     olds.push((fty.clone(), slot, copy.into()));
                 }
                 FieldSlot::Ptr(_) => {
@@ -787,10 +773,8 @@ impl<'ctx> Codegen<'ctx> {
                     olds.push((fty.clone(), slot, was));
                 }
             }
-            stores.push((p, fty, val, val_ty, owned));
-        }
-        for (p, fty, val, val_ty, owned) in stores {
-            self.store_field_slot(p, &fty, val, &val_ty, SlotStore { owned, replace_old: false, raw_nullable_record: false });
+            let size = i64_ty.const_int(Self::sealed_slot_size(&fty), false);
+            self.builder.build_memcpy(p, 1, new, 8, size).unwrap();
         }
         for (fty, slot, was) in olds {
             self.release_field_value(&fty, slot, was);

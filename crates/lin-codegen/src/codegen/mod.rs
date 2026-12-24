@@ -3801,11 +3801,10 @@ impl<'ctx> Codegen<'ctx> {
                                             };
                                             let (slot, expected) = self.overwritten_slot(func, &plan.reuse, ty, &temp_map, &mut ir_global_vals, (&param_allocs, &tco_owns, tco_env_offset))?;
                                             let old = record.unwrap_or_else(|| self.record_in_slot(slot));
-                                            let views: std::collections::HashSet<&str> = fields.iter().filter(|(_, t)| plan.views.contains(t)).map(|(k, _)| k.as_str()).collect();
-                                            Some((RecordTarget { old, slot, expected }, plan, views))
+                                            Some((RecordTarget { old, slot, expected }, plan))
                                         });
                                         match reuse {
-                                            Some((target, plan, views)) => self.record_reuse_or_build(target, sf, &field_vals, &plan.unchanged, &views, llvm_fn),
+                                            Some((target, plan)) => self.record_reuse_or_build(target, sf, &field_vals, &plan.unchanged, llvm_fn),
                                             None => self.sealed_construct(sf, &field_vals),
                                         }
                                     };
