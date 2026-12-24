@@ -1551,6 +1551,10 @@ impl<'ctx> Codegen<'ctx> {
             for (_, ty) in &func.params {
                 param_types.push(self.llvm_param_type(ty));
             }
+            // The C entry point takes the command line.
+            if func.id == lir::FuncId(0) && self.ir_anon_prefix.is_empty() {
+                param_types = vec![i32_ty.into(), ptr_ty.into()];
+            }
             let name = if func.name.as_deref() == Some("main") || func.name.is_none() {
                 if func.id == lir::FuncId(0) && self.ir_anon_prefix.is_empty() { "main".to_string() }
                 // Prefix anonymous functions with the module key when compiling an import, so
@@ -2050,6 +2054,12 @@ impl<'ctx> Codegen<'ctx> {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
                 temp_map.extend(moved_strings.drain(..));
+
+                if func.id == lir::FuncId(0) && self.ir_anon_prefix.is_empty() && block.id == func.blocks[0].id {
+                    let init = self.get_or_declare_fn("lin_args_init", void_ty.fn_type(&[i32_ty.into(), ptr_ty.into()], false));
+                    let params: Vec<_> = llvm_fn.get_params().into_iter().map(|p| p.into()).collect();
+                    self.builder.build_call(init, &params, "").unwrap();
+                }
 
                 if self.seal_globals
                     && func.id == lir::FuncId(0)

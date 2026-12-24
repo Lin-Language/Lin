@@ -3817,3 +3817,39 @@ print(trim("  hi "))
     assert!(!defines("std_string_split("));
     let _ = fs::remove_dir_all(&dir);
 }
+
+const ARGS_PROGRAM: &str = r#"import { args, print } from "std/io"
+import { length } from "std/array"
+val a = args()
+print("${length(a)} ${a}")
+"#;
+
+#[test]
+fn test_args_none_several_and_spaces_and_accents() {
+    assert_eq!(run_with_args(ARGS_PROGRAM, &[]), "0 []");
+    assert_eq!(
+        run_with_args(ARGS_PROGRAM, &["one", "two words é", ""]),
+        "3 [\"one\", \"two words é\", \"\"]"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_args_that_are_not_utf8_are_replaced() {
+    use std::os::unix::ffi::OsStrExt;
+    let bin = compiled_ok(lin_cmd(), ARGS_PROGRAM);
+    let out = Command::new(&bin).arg(std::ffi::OsStr::from_bytes(b"x\xffy")).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1 [\"x\u{fffd}y\"]\n");
+}
+
+#[test]
+fn bundled_toolchain_program_sees_its_arguments() {
+    let Some(tc) = bundled_toolchain_dir() else { return };
+    let empty = empty_path_dir();
+    let bin = compiled_ok(bundled_lin_cmd(&tc, empty.as_os_str(), true), ARGS_PROGRAM);
+    let out = Command::new(&bin).args(["one", "two words é"]).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "2 [\"one\", \"two words é\"]\n");
+}

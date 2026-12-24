@@ -231,7 +231,7 @@ pub unsafe extern "C-unwind" fn lin_verify_array_form_failed(code: i32, arr: *co
         let st = if et == 0xFF && (idx as u64) < (*arr).len { (*(*arr).data.add(idx as usize)).tag } else { 0 };
         (et, st, (*arr).len)
     };
-    let exe = std::env::args().next().unwrap_or_default();
+    let exe = crate::io::process_args().into_iter().next().unwrap_or_default();
     let line = format!(
         "LIN_VERIFY_ARRAY_FORM: {}{} (code {code}) elem_tag={elem_tag:#x} slot_tag={slot_tag} idx={idx} len={len} exe={exe}",
         if trusted { "TRUSTED READ MISSED: " } else { "" },
