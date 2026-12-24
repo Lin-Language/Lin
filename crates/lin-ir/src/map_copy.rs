@@ -16,6 +16,8 @@ pub enum CopyField {
     Deep,
     /// A record, copied by the node at this index.
     Record(usize),
+    /// A sum node, copied into the layout of the sum `to`.
+    Sum { to: Type },
     /// A packed record, rebuilt in the layout of another record type.
     Packed { from: Type, to: Type },
 }
@@ -167,6 +169,10 @@ fn node(from: &Type, to: &Type, declared: bool, graph: &mut CopyGraph, seen: &mu
         for (name, to_field) in target {
             let from_field = &source[name];
             if stays(from_field, to_field, declared) || fields.iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            if Type::sum_type_or_null(from_field) && Type::sum_type_or_null(to_field) {
+                fields.push((name.clone(), CopyField::Sum { to: to_field.clone() }));
                 continue;
             }
             let action = match node(from_field, to_field, declared, graph, seen) {

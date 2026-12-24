@@ -1857,7 +1857,7 @@ impl<'ctx> Codegen<'ctx> {
 
     /// A new node of `sum` holding what the node `source`, of another sum layout, holds, every sum
     /// inside it a new node too. A node reached twice is copied once. Returns a +1.
-    fn sumnode_copy(&mut self, source: BasicValueEnum<'ctx>, sum: &Type) -> BasicValueEnum<'ctx> {
+    pub(crate) fn sumnode_copy(&mut self, source: BasicValueEnum<'ctx>, sum: &Type) -> BasicValueEnum<'ctx> {
         let copier = self.get_or_build_sumnode_copier(sum);
         self.builder.call(copier, &[source.into()], "sumnode_copy").try_as_basic_value().unwrap_basic()
     }

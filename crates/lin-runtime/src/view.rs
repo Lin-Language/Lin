@@ -612,6 +612,9 @@ impl RecordCopier {
                 Some(convert) if value.tag == TAG_RECORD => {
                     Some(TaggedVal { tag: TAG_RECORD, _pad: [0; 7], payload: convert(value.payload as *mut u8) as u64 })
                 }
+                Some(convert) if value.tag == TAG_SUMNODE => {
+                    Some(TaggedVal { tag: TAG_SUMNODE, _pad: [0; 7], payload: convert(value.payload as *mut u8) as u64 })
+                }
                 _ => self.replacement(value, field.child),
             };
             if let Some(new) = new {

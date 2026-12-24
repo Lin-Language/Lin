@@ -607,3 +607,28 @@ if x is A then x["l"] = y
         }
     }
 }
+
+#[test]
+fn test_a_record_copy_holds_its_own_copy_of_a_sum_field() {
+    let program = r#"
+import { print } from "std/io"
+type A = { "k": "add", "n": Int32, "l": E }
+type E = { "k": "n", "v": Int32 } | A
+type B = { "k": "add", "n": Int32 | String, "l": F }
+type F = { "k": "n", "v": Int32 } | B
+type H = { "g": E | Null, "id": Int32 }
+type HF = { "g": F | Null, "id": Int32 }
+val x: E = { "k": "add", "n": 1, "l": { "k": "n", "v": 5 } }
+if x is A then x["l"] = x
+val h: H = { "g": x, "id": 1 }
+val w: HF = h
+val g = w["g"]
+if g is B then
+  g["n"] = "text"
+  val below = g["l"]
+  if below is B then print(below["n"])
+val old = h["g"]
+if old is A then print(old["n"] + 1)
+"#;
+    assert_eq!(run(program), vec!["text", "2"]);
+}

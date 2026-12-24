@@ -309,6 +309,7 @@ impl<'ctx> Codegen<'ctx> {
                         CopyField::Deep => (ptr_ty.const_null(), ptr_ty.const_null()),
                         CopyField::Record(at) => (nodes[*at].as_pointer_value(), ptr_ty.const_null()),
                         CopyField::Packed { from, to } => (ptr_ty.const_null(), self.map_copy_converter(from, to)),
+                    CopyField::Sum { to } => (ptr_ty.const_null(), self.map_copy_sum_converter(to)),
                     };
                     field_ty.const_named_struct(&[self.compile_string_lit(name), child.into(), convert.into()])
                 })
@@ -336,6 +337,24 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(entry);
         let converted = self.compile_ir_coerce(f.get_nth_param(0).unwrap(), from, to);
         self.builder.r#return(Some(&converted));
+        if let Some(saved) = saved {
+            self.builder.position_at_end(saved);
+        }
+        f.as_global_value().as_pointer_value()
+    }
+
+    /// A function returning an owned copy of a sum node laid out as `to`, a sum or a sum with `Null`.
+    /// The argument is a node, never null.
+    fn map_copy_sum_converter(&mut self, to: &Type) -> inkwell::values::PointerValue<'ctx> {
+        let saved = self.builder.get_insert_block();
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let fn_ty = ptr_ty.fn_type(&[ptr_ty.into()], false);
+        let f = self.module.add_function("__copy_sum", fn_ty, Some(inkwell::module::Linkage::Internal));
+        let entry = self.context.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let sum = Self::nullable_sum_type(to).unwrap_or_else(|| to.clone());
+        let copy = self.sumnode_copy(f.get_nth_param(0).unwrap(), &sum);
+        self.builder.r#return(Some(&copy));
         if let Some(saved) = saved {
             self.builder.position_at_end(saved);
         }
