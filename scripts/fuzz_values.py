@@ -357,6 +357,110 @@ def share_ops(model, rng, count):
     return ops, dump
 
 
+# ---------------------------------------------------------------- share: literals narrower than their slot
+
+# declared type -> (literals that are narrower than it, values written later); REC stands for the recursive type
+NARROW_FIELDS = {
+    "Int32": ([1], [7, 9]),
+    "Int64": ([1], [7, 9]),
+    "1 | 2": ([1], [2]),
+    '"x" | "y"': (["x"], ["y"]),
+    "Boolean": ([True], [False]),
+    "String | Null": (["v", None], ["w", None]),
+    "String | Int32": (["v", 1], ["w", 3]),
+    "Int32 | Null": ([1, None], [5, None]),
+    "REC[] | Int32": ([1, []], [5, []]),
+    "REC[] | Boolean": ([False, []], [True, []]),
+    "REC[] | Null": ([None, []], [None, []]),
+    "REC[] | String": (["v", []], ["w", []]),
+    "REC[]": ([[]], [[]]),
+    "REC | Null": ([None], [None]),
+    '{ "z": Int32 | REC[] }': ([{"z": 1}], [{"z": 2}, {"z": []}]),
+    '{ "z": 1 | 2, "q": Int32 | Null }': ([{"z": 1, "q": None}], [{"z": 2, "q": 4}]),
+}
+
+
+def narrow_case(rng):
+    """A literal whose fields are narrower than the declared ones, read through some name and written."""
+    rec = rng.choice(["tagged", "tagged", "self", "none"])
+    ty = {"tagged": "E", "self": "D", "none": "String"}[rec]
+    names = ["f%d" % i for i in range(rng.randint(1, 3))]
+    kinds = [rng.choice(sorted(NARROW_FIELDS)) for _ in names]
+    lits = [copy.deepcopy(rng.choice(NARROW_FIELDS[k][0])) for k in kinds]
+    decls = ["type D = { %s }" % ", ".join('"%s": %s' % (n, k.replace("REC", ty)) for n, k in zip(names, kinds))]
+    decls += ['type One = { "t": "one", "d": D }', 'type Two = { "t": "two", "v": Int32 }']
+    if rec == "tagged":
+        decls.append("type E = One | Two")
+    top = "E" if rec == "tagged" else "One"
+    record = dict(zip(names, lits))
+    value = {"t": "one", "d": record}
+    literal = lin(value)
+
+    # where the literal sits when it is built
+    built = rng.choice(["val", "val", "argument", "element", "field", "returned"])
+    build = {"val": ["val a: %s = %s" % (top, literal)],
+             "argument": ["val same = (v: %s): %s => v" % (top, top), "val a = same(%s)" % literal],
+             "element": ["val box: %s[] = [%s]" % (top, literal), "val a = box[0]"],
+             "field": ['val box: { "w": %s } = { "w": %s }' % (top, literal), 'val a = box["w"]'],
+             "mapvalue": ['val box: { String: %s } = { "k": %s }' % (top, literal), 'val a = box["k"] ?? %s' % lin({"t": "one", "d": record})],
+             "returned": ["val make = (): %s => %s" % (top, literal), "val a = make()"]}[built]
+
+    index = rng.randrange(len(names))
+    name, kind = names[index], kinds[index]
+    new = copy.deepcopy(rng.choice(NARROW_FIELDS[kind][1]))
+    path, stored = '["%s"]' % name, new
+    if kind.startswith("{"):
+        path, stored = '["%s"]["z"]' % name, new["z"]
+        record[name]["z"] = stored
+    else:
+        record[name] = new
+    write = "d%s = %s" % (path, lin(stored))
+
+    read = rng.choice(["local", "argument", "direct", "element", "mapvalue", "closure", "generic", "match"])
+    how = rng.choice(["inline", "function", "closure"])
+    funcs = []
+    if how == "function":
+        funcs += ["val wd = (d: D): Null =>", "  %s" % write, "  return null"]
+        do = ["wd(d)"]
+    elif how == "closure":
+        do = ["val g = (): Null =>", "  %s" % write, "  return null", "g()"]
+    else:
+        do = [write]
+    narrowed = rec == "tagged"
+
+    def under(body, var="s"):
+        if not narrowed:
+            return body
+        return ["if %s is One then" % var] + ["  " + l for l in body]
+
+    if read == "local":
+        body = under(['val d = s["d"]'] + do)
+    elif read == "argument":
+        funcs += ["val use = (d: D): Null =>"] + ["  " + l for l in do] + ["  return null"]
+        body = under(['use(s["d"])'])
+    elif read == "direct" and how == "inline":
+        body = under(['s["d"]%s = %s' % (path, lin(stored))])
+    elif read == "element":
+        body = under(['val xs: D[] = [s["d"]]', "val d = xs[0]"] + do)
+    elif read == "mapvalue":
+        body = under(['val mm: { String: D } = { "k": s["d"] }', 'val got = mm["k"]', "if got != null then",
+                      "  val d = got"] + ["  " + l for l in do])
+    elif read == "closure":
+        body = under(['val h = (): D => s["d"]', "val d = h()"] + do)
+    elif read == "generic":
+        funcs += ["val same2 = <T>(v: T): T => v"]
+        body = ["val s2 = same2(s)"] + under(['val d = s2["d"]'] + do, "s2")
+    elif read == "match" and narrowed:
+        body = ["match s", "  is One =>", '    val d = s["d"]'] + ["    " + l for l in do] + ["  is Two =>", '    print("two")']
+    else:
+        body = under(['val d = s["d"]'] + do)
+    lines = decls + funcs + ["val write = (s: %s): Null =>" % top] + ["  " + l for l in body] + ["  return null"]
+    lines += ["val once = (): Null =>"] + ["  " + l for l in build] + ["  write(a)", "  print(a)", "  return null"]
+    lines += ["once()", "once()"]
+    out = show(value)
+    return {"code": 'import { print } from "std/io"\n' + "\n".join(lines) + "\n", "expect": [([out, out], False)]}
+
+
 def share_case(rng):
     model = Share(rng.choice("RRGU"))
     lines, env = model.initial(rng)
@@ -3982,6 +4086,635 @@ import { toString } from "std/string"
 """
 
 
+# ---------------------------------------------------------------- build
+
+BUILD_FIELDS = {
+    "list": "D[]",
+    "nlist": "D[] | Null",
+    "map": "{ String: D }",
+    "tuple": "[D, Int32] | Null",
+    "one": "D | Null",
+    "nested": '{ "d": D | Null, "l": D[] }',
+    "union": "D[] | String",
+    "mutual": "B[]",
+}
+
+
+def build_total(fields):
+    """A Lin function that reads every record reachable from a D, and the same in Python."""
+    lines = ['val total = (d: D): Int32 =>', '  var s: Int32 = d["n"]']
+    over = 'reduce(0, (a, c) => a + total(c))'
+    for name, kind in fields:
+        x = "x_" + name
+        lines.append('  val %s = d["%s"]' % (x, name))
+        if kind == "list":
+            lines.append("  s = s + %s.%s" % (x, over))
+        elif kind == "nlist":
+            lines.append("  if %s != null then s = s + %s.%s" % (x, x, over))
+        elif kind == "map":
+            lines += ["  keys(%s).for(key =>" % x, "    val c = %s[key]" % x,
+                      "    if c != null then s = s + total(c)", "    return null", "  )"]
+        elif kind == "tuple":
+            lines.append("  if %s != null then s = s + total(%s[0]) + %s[1]" % (x, x, x))
+        elif kind == "one":
+            lines.append("  if %s != null then s = s + total(%s)" % (x, x))
+        elif kind == "nested":
+            lines += ['  val o_%s = %s["d"]' % (name, x), "  if o_%s != null then s = s + total(o_%s)" % (name, name),
+                      '  s = s + %s["l"].%s' % (x, over)]
+        elif kind == "union":
+            lines.append("  if %s is D[] then s = s + %s.%s" % (x, x, over))
+        else:
+            lines += ["  %s.for(b =>" % x, '    val back = b["back"]', '    s = s + b["n"]',
+                      "    if back != null then s = s + total(back)", "    return null", "  )"]
+    lines.append("  return s")
+    return "\n".join(lines)
+
+
+def total_of(node, fields):
+    s = node["n"]
+    for name, kind in fields:
+        x = node[name]
+        if x is None or isinstance(x, str):
+            continue
+        if kind in ("list", "nlist", "union"):
+            s += sum(total_of(c, fields) for c in x)
+        elif kind == "map":
+            s += sum(total_of(c, fields) for c in x.values())
+        elif kind == "tuple":
+            s += total_of(x[0], fields) + x[1]
+        elif kind == "one":
+            s += total_of(x, fields)
+        elif kind == "nested":
+            s += (total_of(x["d"], fields) if x["d"] is not None else 0) + sum(total_of(c, fields) for c in x["l"])
+        else:
+            s += sum(b["n"] + (total_of(b["back"], fields) if b["back"] is not None else 0) for b in x)
+    return s
+
+
+def build_case(rng):
+    """Recursive records built from variables: in literals, pushes, spreads, assignments and functions.
+    A record only ever holds records made before it, so there is no cycle."""
+    fields = [("f%d" % i, rng.choice(sorted(BUILD_FIELDS))) for i in range(rng.choice([1, 1, 2, 3]))]
+    decls = ['type B = { "n": Int32, "back": D | Null }',
+             "type D = { %s }" % ", ".join(['"n": Int32'] + ['"%s": %s' % (n, BUILD_FIELDS[k]) for n, k in fields])]
+    nodes, rank, floor = [], {}, {}
+    lines, functions, out = [], [], []
+    count = [0]
+    # Most programs bind a list to a typed `val` before it goes into a field, so that #1266
+    # (a list literal of variables put straight into a field) does not hide anything else.
+    direct = rng.random() < 0.3
+
+    def settle(text, ty="D[]"):
+        if direct or text == "[]":
+            return text
+        local = name("s")
+        lines.append("val %s: %s = %s" % (local, ty, text))
+        return local
+
+    def name(stem):
+        count[0] += 1
+        return "%s%d" % (stem, count[0])
+
+    def held(container, holder):
+        floor[id(container)] = min(floor.get(id(container), holder), holder)
+        return container
+
+    def child(limit):
+        i = rng.randrange(limit)
+        return "v%d" % i, nodes[i]
+
+    def children(limit, holder):
+        """(text, list) of a list of earlier records."""
+        form = rng.choice(["literal", "literal", "empty", "bound", "pushed", "spread"])
+        if form == "empty" or not limit:
+            return "[]", held([], holder)
+        picked = [child(limit) for _ in range(rng.randint(1, 3))]
+        texts, values = [t for t, _ in picked], [v for _, v in picked]
+        literal = "[%s]" % ", ".join(texts)
+        if form == "literal":
+            return settle(literal), held(values, holder)
+        local = name("l")
+        if form == "bound":
+            lines.append("val %s: D[] = %s" % (local, literal))
+        elif form == "pushed":
+            lines.append("val %s: D[] = []" % local)
+            lines.extend("%s.push(%s)" % (local, t) for t in texts)
+        else:
+            extra_text, extra = child(limit)
+            lines.append("val %s: D[] = %s" % (local, literal))
+            return settle("[...%s, %s]" % (local, extra_text)), held(values + [extra], holder)
+        return local, held(values, holder)
+
+    def value(kind, limit, holder):
+        some = limit and rng.random() < 0.8
+        if kind == "list":
+            return children(limit, holder)
+        if kind == "nlist":
+            return ("null", None) if rng.random() < 0.2 else children(limit, holder)
+        if kind == "union":
+            return ('"s"', "s") if rng.random() < 0.2 else children(limit, holder)
+        if kind == "map":
+            picked = [child(limit) for _ in range(rng.randint(1, 2))] if some else []
+            keys = ["k%d" % i for i in range(len(picked))]
+            text = "{ %s }" % ", ".join('"%s": %s' % (k, t) for k, (t, _) in zip(keys, picked)) if picked else "{}"
+            return text, held({k: v for k, (_, v) in zip(keys, picked)}, holder)
+        if kind == "tuple":
+            if not some:
+                return "null", None
+            text, v = child(limit)
+            n = rng.randint(1, 9)
+            return "[%s, %d]" % (text, n), [v, n]
+        if kind == "one":
+            return child(limit) if some else ("null", None)
+        if kind == "nested":
+            one = child(limit) if some else ("null", None)
+            text, items = children(limit, holder)
+            return '{ "d": %s, "l": %s }' % (one[0], text), {"d": one[1], "l": items}
+        items, texts = [], []
+        for _ in range(rng.randint(0, 2)):
+            back = child(limit) if limit and rng.random() < 0.8 else ("null", None)
+            n = rng.randint(1, 9)
+            record, literal = {"n": n, "back": back[1]}, '{ "n": %d, "back": %s }' % (n, back[0])
+            if rng.random() < 0.5:
+                local = name("b")
+                lines.append("val %s: B = %s" % (local, literal))
+                literal = local
+            items.append(record)
+            texts.append(literal)
+        text = "[%s]" % ", ".join(texts)
+        if texts and rng.random() < 0.3:
+            local = name("l")
+            lines.append("val %s: B[] = %s" % (local, text))
+            text = local
+        elif texts:
+            text = settle(text, "B[]")
+        return text, held(items, holder)
+
+    def add(text, node):
+        nodes.append(node)
+        lines.append("val v%d: D = %s" % (len(nodes) - 1, text))
+
+    for step in range(rng.randint(4, 10)):
+        limit = len(nodes)
+        forms = ["new", "new", "new", "spreadrec", "assign", "push", "number"] + ["function"] * direct
+        form = rng.choice(forms) if limit > 1 else "new"
+        if limit >= 7 and form in ("new", "function", "spreadrec"):
+            form = "assign"
+        if form == "new":
+            n = rng.randint(1, 9)
+            parts = [(f, value(k, limit, limit)) for f, k in fields]
+            node = {"n": n}
+            node.update({f: v for f, (_, v) in parts})
+            add("{ %s }" % ", ".join(['"n": %d' % n] + ['"%s": %s' % (f, t) for f, (t, _) in parts]), node)
+        elif form == "function":
+            # The record is spelled out inside a function, from its parameters.
+            mk, i, j = name("mk"), rng.randrange(limit), rng.randrange(limit)
+            body, node = ['"n": d["n"] + 1'], {"n": nodes[i]["n"] + 1}
+            for f, k in fields:
+                pick = rng.choice([("d", nodes[i]), ("e", nodes[j])])
+                if k in ("list", "nlist", "union"):
+                    both = rng.random() < 0.5
+                    text = "[d, e]" if both else "[%s]" % pick[0]
+                    v = held([nodes[i], nodes[j]] if both else [pick[1]], limit)
+                elif k == "map":
+                    text, v = '{ "a": %s }' % pick[0], held({"a": pick[1]}, limit)
+                elif k == "tuple":
+                    text, v = "[%s, 2]" % pick[0], [pick[1], 2]
+                elif k == "one":
+                    text, v = pick
+                elif k == "nested":
+                    text, v = '{ "d": %s, "l": [e, d] }' % pick[0], {"d": pick[1], "l": held([nodes[j], nodes[i]], limit)}
+                else:
+                    text, v = '[{ "n": 3, "back": %s }]' % pick[0], held([{"n": 3, "back": pick[1]}], limit)
+                body.append('"%s": %s' % (f, text))
+                node[f] = v
+            functions.append("val %s = (d: D, e: D): D => { %s }" % (mk, ", ".join(body)))
+            add("%s(v%d, v%d)" % (mk, i, j), node)
+        elif form == "spreadrec":
+            i = rng.randrange(limit)
+            n = rng.randint(1, 9)
+            f, k = rng.choice(fields)
+            text, v = value(k, i, limit)
+            node = dict(nodes[i])
+            node["n"] = n
+            node[f] = v
+            for f2, k2 in fields:
+                if f2 != f and isinstance(node[f2], (list, dict)):
+                    held(node[f2], limit)
+            add('{ ...v%d, "n": %d, "%s": %s }' % (i, n, f, text), node)
+        elif form == "assign":
+            i = rng.randrange(1, limit)
+            f, k = rng.choice(fields)
+            text, v = value(k, i, i)
+            lines.append('v%d["%s"] = %s' % (i, f, text))
+            nodes[i][f] = v
+        elif form == "push":
+            i = rng.randrange(1, limit)
+            options = [(f, k) for f, k in fields if k in ("list", "map", "nlist")]
+            if not options:
+                continue
+            f, k = rng.choice(options)
+            target = nodes[i][f]
+            if target is None or floor.get(id(target), i) < 1:
+                continue
+            j = rng.randrange(min(i, floor.get(id(target), i)))
+            if k == "map":
+                key = "k%d" % rng.randint(0, 3)
+                local = name("m")
+                lines += ['val %s = v%d["%s"]' % (local, i, f), '%s["%s"] = v%d' % (local, key, j)]
+                target[key] = nodes[j]
+            else:
+                local = name("p")
+                lines.append('val %s = v%d["%s"]' % (local, i, f))
+                lines.append("%s%s.push(v%d)" % ("if %s != null then " % local if k == "nlist" else "", local, j))
+                target.append(nodes[j])
+        else:
+            i = rng.randrange(limit)
+            n = rng.randint(10, 60)
+            lines.append('v%d["n"] = %d' % (i, n))
+            nodes[i]["n"] = n
+
+    for i, node in enumerate(nodes):
+        lines += ["print(toString(v%d))" % i, "print(toString(total(v%d)))" % i]
+        out += [show(node), str(total_of(node, fields))]
+    if rng.random() < 0.6:
+        lines = ["val main = (): Null =>"] + ["  " + l for l in lines] + ["  return null", "main()"]
+    code = BUILD_IMPORTS + "\n".join(decls + [build_total(fields)] + functions + lines) + "\n"
+    return {"code": code, "expect": [(out, False)]}
+
+
+BUILD_IMPORTS = """import { print } from "std/io"
+import { toString } from "std/string"
+import { reduce, for } from "std/iter"
+import { push } from "std/array"
+import { keys } from "std/object"
+"""
+
+
+# ---------------------------------------------------------------- matrix
+
+MATRIX_ELEMS = {
+    "Int32": ("Int32", lambda n: str(n)),
+    "Float64": ("Float64", lambda n: "%d.5" % n),
+    "String": ("String", lambda n: '"s%d"' % n),
+    "Boolean": ("Boolean", lambda n: "true" if n % 2 else "false"),
+    "map": ("{ String: Int32 }", lambda n: '{ "k": %d }' % n),
+    "list": ("Int32[]", lambda n: "[%d]" % n),
+}
+
+
+def matrix_case(rng):
+    """Loops over a list of lists that write elements while rows are replaced, shared and grown.
+    No model: a reference compiler gives the output."""
+    elem = rng.choice(sorted(MATRIX_ELEMS) + ["Int32", "Float64"])
+    ty, make = MATRIX_ELEMS[elem]
+    count = [0]
+
+    def new():
+        count[0] += 1
+        return make(count[0] % 97)
+
+    rows, width = rng.randint(2, 4), rng.randint(3, 5)
+
+    def row(n=None):
+        return "[%s]" % ", ".join(new() for _ in range(n or width))
+
+    use_any = rng.random() < 0.15
+    generic = rng.random() < 0.4
+    decls = []
+    if generic:
+        decls += ["val put = <T>(a: T[][], i: Int32, j: Int32, v: T): Null =>",
+                  "  if i < length(a) then",
+                  "    if j < length(a[i]) then a[i][j] = v",
+                  "  return null",
+                  "val shift = <T>(a: T[][], k: Int32): Null =>",
+                  "  range(1, width(a, k)).for(j => a[k][j] = a[k][j - 1])",
+                  "  return null",
+                  "val width = <T>(a: T[][], k: Int32): Int32 => length(a[k])"]
+        # `width` must be declared before the functions that use it run; top-level functions are.
+    lines = ["var m: %s[][] = [%s]" % (ty, ", ".join(row() for _ in range(rows)))]
+    if rng.random() < 0.5:
+        lines.append("val keep: " + ty + "[] = m[%d]" % rng.randrange(rows))
+    else:
+        lines.append("val keep: %s[] = %s" % (ty, row()))
+    lines.append("var held: %s[] = m[%d]" % (ty, rng.randrange(rows)))
+    if use_any:
+        lines.append("val box: AnyVal = m")
+
+    def ri():
+        return rng.choice(["i", "i", "i", "%d" % rng.randrange(rows), "(i + 1) %% %d" % rows])
+
+    def ci():
+        return rng.choice(["j", "j", "j", "%d" % rng.randrange(width), "(j + 1) %% %d" % width])
+
+    def guard(i, j, stmt):
+        return ["if %s < length(m) then" % i, "  if %s < length(m[%s]) then %s" % (j, i, stmt)]
+
+    def value():
+        choice = rng.random()
+        if choice < 0.6:
+            return new()
+        if elem == "Int32" and choice < 0.8:
+            return "(j * 7 + i) % 11"
+        return "keep[%d]" % rng.randrange(width)
+
+    def op():
+        count[0] += 1
+        R, W, X, A = ["%s%d" % (c, count[0]) for c in "rwxa"]
+        kind = rng.choice(["write"] * 6 + ["read"] * 5 + ["newrow", "alias", "local", "held", "grow", "outer",
+                          "self", "empty", "writeheld", "writekeep"] + ["generic"] * (3 * generic) + ["any"] * (3 * use_any))
+        i, j = ri(), ci()
+        if kind == "write":
+            return guard(i, j, "m[%s][%s] = %s" % (i, j, value()))
+        if kind == "read":
+            form = rng.choice(["index", "at", "range", "for", "bound"])
+            if form == "index":
+                return guard(i, j, "seen.push(m[%s][%s])" % (i, j))
+            if form == "at":
+                return ["val %s = m.at(%s)" % (R, i), "if %s != null then" % R, "  val %s = %s.at(%s)" % (X, R, j),
+                        "  if %s != null then seen.push(%s)" % (X, X)]
+            if form == "range":
+                return ["if %s < length(m) then" % i,
+                        "  range(0, length(m[%s])).for(c => seen.push(m[%s][c]))" % (i, i)]
+            if form == "for":
+                return ["if %s < length(m) then" % i, "  m[%s].for(x => seen.push(x))" % i]
+            return ["if %s < length(m) then" % i, "  val %s = m[%s]" % (R, i),
+                    "  val %s = %s" % (A, j),
+                    "  if %s < length(%s) then" % (A, R), "    seen.push(%s[%s])" % (R, A),
+                    "    m[%s] = %s" % (i, row()), "    seen.push(%s[%s])" % (R, A), "    %s[%s] = %s" % (R, A, new()),
+                    "    if %s < length(m[%s]) then seen.push(m[%s][%s])" % (A, i, i, A)]
+        if kind == "newrow":
+            return ["if %s < length(m) then m[%s] = %s" % (i, i, row(rng.choice([None, None, 1, width + 2])))]
+        if kind == "alias":
+            k = ri()
+            return ["if %s < length(m) then" % i, "  if %s < length(m) then m[%s] = m[%s]" % (k, i, k)]
+        if kind == "local":
+            return ["if %s < length(m) then" % i, "  val %s = m[%s]" % (R, i),
+                    "  if %s < length(%s) then %s[%s] = %s" % (j, R, R, j, value())]
+        if kind == "held":
+            return ["if %s < length(m) then held = m[%s]" % (i, i)]
+        if kind == "writeheld":
+            return ["if %s < length(held) then held[%s] = %s" % (j, j, value())]
+        if kind == "writekeep":
+            return ["if %s < length(keep) then keep[%s] = %s" % (j, j, value())]
+        if kind == "grow":
+            target = rng.choice(["m[%s]" % i, "held", "keep"])
+            guard_i = "%s < length(m) && " % i if target.startswith("m[") else ""
+            return ["if %slength(%s) < 40 then %s.push(%s)" % (guard_i, target, target, new())]
+        if kind == "outer":
+            return ["if length(m) < 8 then m.push(%s)" % rng.choice([row(), "held", "keep", "m[0]"])]
+        if kind == "self":
+            k = ri()
+            return ["if %s < length(m) then" % i, "  if %s < length(m) then" % k,
+                    "    val %s = m[%s]" % (R, i), "    val %s = m[%s]" % (W, k),
+                    "    range(0, length(%s)).for(c =>" % R,
+                    "      if c < length(%s) then %s[c] = %s[(c + 1) %% length(%s)]" % (W, W, R, R), "    )"]
+        if kind == "empty":
+            return ["if %s < length(m) then m[%s] = m[%s].slice(0, %d)" % (i, i, i, rng.choice([0, 1, 2]))]
+        if kind == "generic":
+            if rng.random() < 0.7:
+                return ["put(m, %s, %s, %s)" % (i, j, value())]
+            return ["if %s < length(m) then shift(m, %s)" % (i, i)]
+        return ["if box is %s[][] then" % ty,
+                "  if %s < length(box) then" % i,
+                "    if %s < length(box[%s]) then" % (j, i),
+                "      box[%s][%s] = %s" % (i, j, value()),
+                "      seen.push(box[%s][%s])" % (i, j)]
+
+    for n in range(rng.randint(1, 3)):
+        fn = "run%d" % n
+        inner = []
+        for _ in range(rng.randint(1, 4)):
+            inner += op()
+        outer_ops = op() if rng.random() < 0.4 else []
+        lines.append("val seen%d: %s[] = []" % (n, ty))
+        body = ["val seen = seen%d" % n,
+                "range(0, %d).for(i =>" % rng.randint(2, rows + 1)]
+        body += ["  " + l.replace("j", "0") for l in outer_ops]
+        body.append("  range(0, %d).for(j =>" % rng.randint(3, width + 2))
+        body += ["    " + l for l in inner]
+        body += ["    return null", "  )", "  return null", ")"]
+        lines.append("val %s = (): Null =>" % fn)
+        lines += ["  " + l for l in body] + ["  return null"]
+        lines += ["%s()" % fn, "print(toString(seen%d))" % n, "print(toString(m))",
+                  "print(toString(held))", "print(toString(keep))"]
+    if rng.random() < 0.6:
+        lines = ["val main = (): Null =>"] + ["  " + l for l in lines] + ["  return null", "main()"]
+    return {"code": MATRIX_IMPORTS + "\n".join(decls + lines) + "\n", "differential": True}
+
+
+MATRIX_IMPORTS = """import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+import { push, length, at, slice } from "std/array"
+"""
+
+
+# ---------------------------------------------------------------- inner
+
+def inner_case(rng):
+    """Self-recursive and mutually recursive inner functions over recursive record types, called
+    repeatedly. Run with --asan to see leaks."""
+    shape = rng.choice(["list", "nlist", "option", "map", "mutual"])
+    decls = {"list": 'type T = { "kids": T[], "n": Int32 }',
+             "nlist": 'type T = { "kids": T[] | Null, "n": Int32 }',
+             "option": 'type T = { "kids": T | Null, "n": Int32 }',
+             "map": 'type T = { "kids": { String: T }, "n": Int32 }',
+             "mutual": 'type B = { "t": T | Null }\ntype T = { "kids": B[], "n": Int32 }'}[shape]
+
+    def tree(depth):
+        kids = [tree(depth - 1) for _ in range(rng.randint(0, 2 if depth else 0))]
+        n = rng.randint(1, 9)
+        if shape == "list":
+            return {"kids": kids, "n": n}
+        if shape == "nlist":
+            return {"kids": kids or rng.choice([None, []]), "n": n}
+        if shape == "option":
+            return {"kids": kids[0] if kids else None, "n": n}
+        if shape == "map":
+            return {"kids": {"k%d" % i: k for i, k in enumerate(kids)}, "n": n}
+        return {"kids": [{"t": k} for k in kids], "n": n}
+
+    def children(node):
+        k = node["kids"]
+        if shape in ("list", "nlist"):
+            return k or []
+        if shape == "option":
+            return [] if k is None else [k]
+        if shape == "map":
+            return list(k.values())
+        return [b["t"] for b in k]
+
+    def visit_each(x, call):
+        """Lines of an inner function that calls `call` on every child of x."""
+        if shape == "list":
+            return ['%s["kids"].for(k => %s)' % (x, call("k"))]
+        if shape == "nlist":
+            return ['val ks = %s["kids"]' % x, "if ks != null then ks.for(k => %s)" % call("k")]
+        if shape == "option":
+            return ['val k = %s["kids"]' % x, "if k != null then %s" % call("k")]
+        if shape == "map":
+            return ['val ks = %s["kids"]' % x, "keys(ks).for(key =>", "  val k = ks[key]",
+                    "  if k != null then %s" % call("k"), "  return null", ")"]
+        return ['%s["kids"].for(b =>' % x, '  val k = b["t"]', "  if k != null then %s" % call("k"),
+                "  return null", ")"]
+
+    mode = rng.choice(["self", "mutual", "selfrec", "closure"])
+    acc = rng.choice(["int", "list", "record"])
+    start = {"int": "var total: Int32 = 0", "list": "val total: Int32[] = []", "record": 'val total: T = { "kids": %s, "n": 0 }' %
+             {"list": "[]", "nlist": "null", "option": "null", "map": "{}", "mutual": "[]"}[shape]}[acc]
+    add = {"int": 'total = total + x["n"]', "list": 'total.push(x["n"])', "record": 'total["n"] = total["n"] + x["n"]'}[acc]
+    read = {"int": "total", "list": "total.reduce(0, (a, b) => a + b)", "record": 'total["n"]'}[acc]
+    body = [start]
+    if mode == "mutual":
+        body += ["val visit = (x: T): Null =>", "  %s" % add]
+        body += ["  " + l for l in visit_each("x", lambda k: "other(%s)" % k)] + ["  return null"]
+        body += ["val other = (x: T): Null =>", "  %s" % add]
+        body += ["  " + l for l in visit_each("x", lambda k: "visit(%s)" % k)] + ["  return null"]
+    else:
+        body += ["val visit = (x: T): Null =>", "  %s" % add]
+        body += ["  " + l for l in visit_each("x", lambda k: "visit(%s)" % k)] + ["  return null"]
+    if mode == "closure":
+        body += ["val start = (): Null => visit(t)", "start()"]
+    else:
+        body += ["visit(t)"]
+    if mode == "selfrec":
+        # returns a record the recursion built
+        body += ["val count = (x: T, d: Int32): T =>", "  if d == 0 then return x", "  return count(x, d - 1)",
+                 'return %s + count(t, 3)["n"]' % read]
+    else:
+        body += ["return %s" % read]
+
+    def total(node):
+        return node["n"] + sum(total(c) for c in children(node))
+
+    t = tree(3)
+    expected = total(t) + (t["n"] if mode == "selfrec" else 0)
+    calls = rng.randint(1, 4)
+    lines = [decls, "val walk = (t: T): Int32 =>"] + ["  " + l for l in body]
+    lines += ["val tree: T = %s" % lin(t)] + ["print(toString(walk(tree)))"] * calls
+    lines += ["print(toString(tree))"]
+    out = [str(expected)] * calls + [show(t)]
+    imports = 'import { print } from "std/io"\nimport { toString } from "std/string"\nimport { for, reduce } from "std/iter"\nimport { push } from "std/array"\nimport { keys } from "std/object"\n'
+    return {"code": imports + "\n".join(lines) + "\n", "expect": [(out, False)]}
+
+
+# ---------------------------------------------------------------- literal
+
+LITERAL_FIELDS = {
+    "tree": "Tree | Null",
+    "trees": "Tree[]",
+    "tmap": "{ String: Tree }",
+    "rec": '{ "a": Int32, "s": String }',
+    "deep": '{ "t": Tree | Null }',
+    "nums": "Int32[]",
+    "counts": "{ String: Int32 }",
+    "text": "String",
+}
+
+
+def literal_case(rng):
+    """Literals and variables of a variant, put where the sum, a nullable or a wider union is expected,
+    then printed whole."""
+    fields = [("f%d" % i, rng.choice(["tree", "tree", "trees"] + sorted(LITERAL_FIELDS))) for i in range(rng.randint(1, 3))]
+    decls = ['type Leaf = { "type": "leaf", "n": Int32 }',
+             "type Node = { %s }" % ", ".join(['"type": "node"'] + ['"%s": %s' % (n, LITERAL_FIELDS[k]) for n, k in fields]
+                                            + ['"n": Int32']),
+             "type Tree = Leaf | Node", 'type Other = { "o": Int32 }']
+    lines = []
+    count = [0]
+
+    def name():
+        count[0] += 1
+        return "v%d" % count[0]
+
+    def bind(ty, text):
+        v = name()
+        lines.append("val %s: %s = %s" % (v, ty, text))
+        return v
+
+    def tree(depth):
+        """(source text, value) of a Tree; sometimes a variable."""
+        n = rng.randint(1, 9)
+        if depth <= 0 or rng.random() < 0.3:
+            text, value, variant = '{ "type": "leaf", "n": %d }' % n, {"type": "leaf", "n": n}, "Leaf"
+        else:
+            parts = [(f, field(k, depth - 1)) for f, k in fields]
+            value = {"type": "node"}
+            value.update({f: v for f, (_, v) in parts})
+            value["n"] = n
+            text = "{ %s }" % ", ".join(['"type": "node"'] + ['"%s": %s' % (f, t) for f, (t, _) in parts] + ['"n": %d' % n])
+            variant = "Node"
+        if rng.random() < 0.35:
+            text = bind(rng.choice([variant, variant, "Tree"]), text)
+        return text, value
+
+    def several(depth, lo=0):
+        return [tree(depth) for _ in range(rng.randint(lo, 2))]
+
+    def field(kind, depth):
+        if kind == "tree":
+            return ("null", None) if rng.random() < 0.25 else tree(depth)
+        if kind in ("trees", "tmap"):
+            items = several(depth)
+            if kind == "trees":
+                return "[%s]" % ", ".join(t for t, _ in items), [v for _, v in items]
+            text = "{ %s }" % ", ".join('"k%d": %s' % (i, t) for i, (t, _) in enumerate(items)) if items else "{}"
+            return text, {"k%d" % i: v for i, (_, v) in enumerate(items)}
+        if kind == "deep":
+            t, v = field("tree", depth)
+            return '{ "t": %s }' % t, {"t": v}
+        value = {"rec": {"a": rng.randint(1, 9), "s": "r"}, "nums": [rng.randint(1, 9)],
+                 "counts": {"c": rng.randint(1, 9)}, "text": "x%d" % rng.randint(1, 9)}[kind]
+        return lin(value), value
+
+    out = []
+    for _ in range(rng.randint(1, 3)):
+        slot = rng.choice(["Tree", "Tree | Null", "Tree | Null", "Tree | Int32", "Tree | String", "Tree | Other",
+                           "Tree | Other | Null"])
+        outer = rng.choice(["plain", "inline", "inline", "named", "map", "tuple", "list", "listrec", "maprec"])
+        text, value = tree(rng.randint(1, 3))
+        v = name()
+        if outer == "plain":
+            ty, lit, val = slot, text, value
+        elif outer == "inline":
+            ty, lit, val = '{ "t": %s }' % slot, '{ "t": %s }' % text, {"t": value}
+        elif outer == "named":
+            decls.append('type W%s = { "t": %s, "z": Int32 }' % (v, slot))
+            ty, lit, val = "W%s" % v, '{ "t": %s, "z": 1 }' % text, {"t": value, "z": 1}
+        elif outer == "map":
+            ty, lit, val = "{ String: %s }" % slot, '{ "k": %s }' % text, {"k": value}
+        elif outer == "tuple":
+            ty, lit, val = "[%s, Int32]" % slot, "[%s, 2]" % text, [value, 2]
+        elif outer == "list":
+            ty, lit, val = "(%s)[]" % slot, "[%s]" % text, [value]
+        elif outer == "listrec":
+            ty, lit, val = '{ "t": %s }[]' % slot, '[{ "t": %s }]' % text, [{"t": value}]
+        else:
+            ty, lit, val = '{ String: { "t": %s } }' % slot, '{ "k": { "t": %s } }' % text, {"k": {"t": value}}
+        how = rng.choice(["val", "val", "argument", "returned", "assign", "push"])
+        if how == "argument":
+            lines.append("val id%s = (x: %s): %s => x" % (v, ty, ty))
+            lines.append("val %s = id%s(%s)" % (v, v, lit))
+        elif how == "returned":
+            lines.append("val mk%s = (): %s => %s" % (v, ty, lit))
+            lines.append("val %s = mk%s()" % (v, v))
+        elif how == "assign" and outer == "inline":
+            lines.append('val %s: %s = { "t": { "type": "leaf", "n": 0 } }' % (v, ty))
+            lines.append('%s["t"] = %s' % (v, text))
+        elif how == "push" and outer in ("list", "listrec"):
+            lines.append("val %s: %s = []" % (v, ty))
+            lines.append("%s.push(%s)" % (v, lit[1:-1]))
+        else:
+            lines.append("val %s: %s = %s" % (v, ty, lit))
+        lines.append("print(toString(%s))" % v)
+        out.append(show(val))
+    if rng.random() < 0.6:
+        lines = ["val main = (): Null =>"] + ["  " + l for l in lines] + ["  return null", "main()"]
+    code = 'import { print } from "std/io"\nimport { toString } from "std/string"\nimport { push } from "std/array"\n'
+    return {"code": code + "\n".join(decls + lines) + "\n", "expect": [(out, False)]}
+
+
 # Open issues a program can reach. Programs that reach one are not run; they are counted by issue.
 KNOWN_OPEN = {
     "#1257": "a tuple slot takes a value of another type through AnyVal",
@@ -4344,7 +5077,7 @@ def writes_case(rng):
 
 # ---------------------------------------------------------------- running
 
-FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case, "windows": window_case, "fields": field_case, "hold": hold_case, "closures": closure_case, "walk": walk_case}
+FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case, "windows": window_case, "fields": field_case, "hold": hold_case, "closures": closure_case, "walk": walk_case, "build": build_case, "matrix": matrix_case, "narrow": narrow_case, "inner": inner_case, "literal": literal_case}
 
 
 def render(case, keep):
