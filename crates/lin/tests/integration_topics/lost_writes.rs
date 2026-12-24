@@ -1234,3 +1234,96 @@ else
     assert!(ok && !text.contains("copy"), "{text}");
     assert_eq!(run(src), ["2", "[2]"]);
 }
+
+/// Records held as maps that are widened only in a scalar field, beside a field whose type keeps them
+/// held as maps: the declarations, and the literal of an `S`.
+const MAP_HELD: [(&str, &str); 2] = [
+    (
+        "type L = { \"t\": \"l\", \"n\": Int32 }\ntype N = { \"t\": \"n\", \"c\": E[] }\ntype E = L | N\ntype S = { \"k\": \"a\", \"v\": Int32, \"kids\": E[] | Null }\ntype T = { \"k\": \"a\", \"v\": Int32 | String, \"kids\": E[] | Null }",
+        "{ \"k\": \"a\", \"v\": 5, \"kids\": null }",
+    ),
+    (
+        "type R = { \"n\": Int32, \"kids\": R[] | Null }\ntype S = { \"k\": \"a\", \"v\": Int32, \"kids\": R[] | Null }\ntype T = { \"k\": \"a\", \"v\": Int32 | String, \"kids\": R[] | Null }",
+        "{ \"k\": \"a\", \"v\": 5, \"kids\": null }",
+    ),
+];
+
+#[test]
+fn a_record_held_as_a_map_is_copied_where_a_field_is_widened() {
+    let binds = [
+        "val w: T = leaf",
+        "var w: T = leaf",
+        "val ws: T[] = [leaf]\nval w = ws[0]",
+        "val ws: T[] = []\nws.push(leaf)\nval w = ws[0]",
+        "val e: T[] = []\nval ws: T[] = e.concat([leaf])\nval w = ws[0]",
+        "val h: { \"g\": T } = { \"g\": leaf }\nval w = h[\"g\"]",
+        "val f = (x: S): T => x\nval w = f(leaf)",
+    ];
+    for (types, leaf) in MAP_HELD {
+        let declared: Vec<&str> = types.lines().collect();
+        for types in [declared.join("\n"), declared.iter().rev().copied().collect::<Vec<_>>().join("\n")] {
+            for bind in binds {
+                let program = format!(
+                    "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\nimport {{ concat }} from \"std/iter\"\n{types}\nval leaf: S = {leaf}\n{bind}\nif w is Null then print(\"?\") else\n  w[\"v\"] = \"text\"\n  print(\"${{w[\"v\"]}} ${{leaf[\"v\"] + 1}}\")\n"
+                );
+                assert_eq!(run(&program), vec!["text 6"], "{program}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_record_held_as_a_map_is_not_passed_to_a_parameter_that_writes_a_widened_field() {
+    let types = "type D = { \"n\": Int32, \"in\": D[] | Int32 }\ntype W = { \"n\": Int32 | String, \"in\": D[] | Int32 }\nval d: D = { \"n\": 1, \"in\": 1 }";
+    let writing = format!("{types}\nval f = (w: W): Null => w[\"n\"] = \"text\"\nf(d)\n");
+    let (ok, errors) = check(&writing);
+    assert!(!ok && errors.contains("that write would not reach `d`"), "{errors}");
+    let reading = format!(
+        "import {{ print }} from \"std/io\"\n{types}\nval f = (w: W): Null => print(w[\"n\"])\nf(d)\n"
+    );
+    assert_eq!(run(&reading), vec!["1"]);
+}
+
+#[test]
+fn a_record_held_as_a_map_is_shared_with_a_parameter_only_where_nothing_can_write_it() {
+    let head = "import { print } from \"std/io\"\nimport { for } from \"std/iter\"\ntype D = { \"n\": Int32, \"in\": D[] | Int32 }\ntype W = { \"n\": Int32 | String, \"in\": D[] | Int32 }\nval d: D = { \"n\": 1, \"in\": 1 }\nval write = (x: W): Null => x[\"n\"] = \"text\"";
+    for refused in [
+        "val f = (w: W): Null => write(w)",
+        "val f = (w: W): Null =>\n  val a = if true then w else w\n  a[\"n\"] = \"text\"\n  return null",
+        "val f = (w: W): Null =>\n  val g = (): Null => w[\"n\"] = \"text\"\n  return g()",
+        "val f = (w: W): Null =>\n  val o = { \"x\": w }\n  write(o[\"x\"])\n  return null",
+    ] {
+        let program = format!("{head}\n{refused}\nf(d)\n");
+        let (ok, errors) = check(&program);
+        assert!(!ok && errors.contains("that write would not reach `d`"), "{program}\n{errors}");
+    }
+    // Where the write cannot be traced the callee is handed a copy.
+    for copied in [
+        "val f = (w: W, g: (W) => Null): Null => g(w)\nf(d, write)",
+        "val f = (w: W): Null => [w].for(y => write(y))\nf(d)",
+    ] {
+        let program = format!("{head}\n{copied}\nprint(d[\"n\"] + 1)\n");
+        assert_eq!(run(&program), vec!["2"], "{program}");
+    }
+}
+
+#[test]
+fn a_sum_converted_to_one_that_widens_a_variant_field_is_copied() {
+    let head = "import { print } from \"std/io\"\nimport { push } from \"std/array\"\ntype L = { \"t\": \"l\", \"v\": Int32 }\ntype N = { \"t\": \"n\", \"v\": Int32, \"c\": E[] }\ntype E = L | N\ntype WL = { \"t\": \"l\", \"v\": Int32 | String }\ntype W = WL | N\nval leaf: E = { \"t\": \"l\", \"v\": 5 }\nval none: W = { \"t\": \"n\", \"v\": 0, \"c\": [] }";
+    for bind in [
+        "val w: W = leaf",
+        "var w: W = leaf",
+        "val h: { \"g\": W } = { \"g\": leaf }\nval w = h[\"g\"]",
+        "val ws: W[] = [leaf]\nval w = ws[0]",
+        "val ws: W[] = []\nws.push(leaf)\nval w = ws[0]",
+        "val ws: { String: W } = { \"a\": leaf }\nval w = ws[\"a\"] ?? none",
+        "val f = (): W => leaf\nval w = f()",
+        "val e: E | Null = leaf\nval n: W | Null = e\nval w = n ?? none",
+    ] {
+        let program = format!("{head}\n{bind}\nif w is WL then w[\"v\"] = \"text\"\nif w is WL then print(w[\"v\"])\nif leaf is L then print(leaf[\"v\"] + 1)\n");
+        assert_eq!(run(&program), vec!["text", "6"], "{program}");
+    }
+    // Where every value of the wider type is one of the sum's, the record is the same one.
+    let shared = format!("{head}\nval w: E | String = leaf\nif w is L then w[\"v\"] = 8\nif leaf is L then print(leaf[\"v\"])\n");
+    assert_eq!(run(&shared), vec!["8"]);
+}
