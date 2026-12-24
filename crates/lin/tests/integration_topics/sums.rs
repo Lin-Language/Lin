@@ -13793,3 +13793,47 @@ if g is R then
     );
     run_asan_case(src, true, true);
 }
+
+/// A closure reads a top-level `val` at its stored type, which may hold more than the variant the
+/// test proved: the read builds, whatever else that type holds beside the sum (#1329).
+#[test]
+fn test_a_closure_reads_a_variant_narrowed_from_a_sum_beside_other_members() {
+    let sum = "type T = L | R\n";
+    let variant = "type R = { \"type\": \"r\", \"u\": Int32, \"s\": String, \"next\": T | Null }\n";
+    for decls in [[sum, variant], [variant, sum]] {
+        for other in ["| Null", "| Int32", "| Error", "| Q", ""] {
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+import {{ async, await }} from "std/async"
+type L = {{ "type": "l", "n": Int32 }}
+type Q = {{ "type": "q", "w": Int32 }}
+{}{}val h: T {other} = {{ "type": "r", "u": 1, "s": "a", "next": null }}
+val g = h
+if g is R then
+  val f = (): Null =>
+    print(g["u"])
+    print(g["s"])
+    print(g["type"])
+    print(g["next"])
+    return null
+  f()
+  val outer = (): Int32 =>
+    val inner = (): Int32 => g["u"] + 1
+    return inner()
+  print(outer())
+  print(async(() => g["u"] + 2).await())
+match g
+  is R =>
+    val f = (): Int32 => g["u"] + 3
+    print(f())
+  else => null
+print(h)
+"#,
+                decls[0], decls[1]
+            );
+            let record = r#"{"type": "r", "u": 1, "s": "a", "next": null}"#;
+            assert_eq!(run(&src), vec!["1", "a", "r", "null", "2", "3", "4", record], "{src}");
+            run_asan_case(&src, true, true);
+        }
+    }
+}
