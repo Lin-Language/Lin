@@ -558,7 +558,7 @@ unsafe fn integral(value: &TaggedVal, shape: *const Shape, depth: u32) -> Option
     }
     let shape = &*shape;
     match value.tag {
-        TAG_FLOAT32 | TAG_FLOAT64 if shape.number != 0 => crate::shape::conform(shape, value).ok().flatten(),
+        TAG_FLOAT32 | TAG_FLOAT64 if shape.number != 0 => crate::shape::one_store(|| crate::shape::conform(shape, value)).ok().flatten(),
         TAG_ARRAY if !shape.list.is_null() && (*(value.payload as *const LinArray)).elem_tag == 0xFF => {
             let arr = value.payload as *const LinArray;
             let slot = |i: usize| &*((*arr).data.add(i) as *const TaggedVal);
@@ -591,7 +591,7 @@ unsafe fn integral(value: &TaggedVal, shape: *const Shape, depth: u32) -> Option
                     NKIND_INT8 | NKIND_INT16 | NKIND_INT32 | NKIND_INT64 | NKIND_UINT8 | NKIND_UINT16 | NKIND_UINT32 | NKIND_UINT64
                         if matches!(field.tag, TAG_FLOAT32 | TAG_FLOAT64) =>
                     {
-                        crate::shape::conform_field(nkind, nested, &field).ok().flatten()
+                        crate::shape::one_store(|| crate::shape::conform_field(nkind, nested, &field)).ok().flatten()
                     }
                     NKIND_SEALED => {
                         let mut inner = *shape;
@@ -846,7 +846,7 @@ unsafe fn whole_floats(value: &TaggedVal, desc: *const u8, depth: u32) {
         } else if matches!(field.tag, TAG_FLOAT32 | TAG_FLOAT64)
             && matches!(nkind, NKIND_INT8 | NKIND_INT16 | NKIND_INT32 | NKIND_INT64 | NKIND_UINT8 | NKIND_UINT16 | NKIND_UINT32 | NKIND_UINT64)
         {
-            if let Ok(Some(number)) = crate::shape::conform_field(nkind, nested, &field) {
+            if let Ok(Some(number)) = crate::shape::one_store(|| crate::shape::conform_field(nkind, nested, &field)) {
                 crate::map::map_store(map, key, &number.0);
             }
         }
