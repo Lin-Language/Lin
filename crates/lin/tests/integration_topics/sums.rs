@@ -13712,6 +13712,58 @@ run()
     assert_union_case(src, &want);
 }
 
+/// A tested variant of a sum held beside other members is stored as the sum's node wherever the slot
+/// can hold it, so a write through that slot reaches the original (#1265).
+#[test]
+fn test_a_tested_variant_beside_other_members_is_stored_as_its_node() {
+    for other in ["Null", "Int32", "Error"] {
+        for next in ["", ", \"next\": T | Null"] {
+            let value = if next.is_empty() { "" } else { ", \"next\": null" };
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+type L = {{ "type": "l", "n": Int32 }}
+type T = L | R
+type R = {{ "type": "r", "u": Int32{next} }}
+type Holder = {{ "x": AnyVal }}
+val store = (a: AnyVal): Null =>
+  a["u"] = a["u"] + 1
+  return null
+val give = (g: T | {other}): AnyVal =>
+  if g is R then return g
+  return 0
+val h: T | {other} = {{ "type": "r", "u": 0{value} }}
+val g = h
+if g is R then
+  val e: AnyVal = g
+  e["u"] = 1
+  if e is R then e["u"] = e["u"] + 1
+  val xs: AnyVal[] = [g]
+  val x = xs[0]
+  x["u"] = x["u"] + 1
+  val r: Holder = {{ "x": g }}
+  val y = r["x"]
+  y["u"] = y["u"] + 1
+  val m: {{ String: AnyVal }} = {{ "k": g }}
+  val z = m["k"]
+  if z != null then z["u"] = z["u"] + 1
+  store(g)
+  val w = give(g)
+  w["u"] = w["u"] + 1
+match g
+  is R =>
+    val e: AnyVal[] = [g]
+    val d = e[0]
+    d["u"] = d["u"] + 1
+  else => null
+print(h)
+"#
+            );
+            assert_eq!(run(&src), vec![format!("{{\"type\": \"r\", \"u\": 8{value}}}")], "{other} {next}\n{src}");
+            run_asan_case(&src, true, true);
+        }
+    }
+}
+
 /// A generic call takes a sum variable an `is` test narrowed as the variant, in either declaration
 /// order of the sum and the variant (#1326).
 #[test]
@@ -13794,6 +13846,128 @@ if g is R then
     run_asan_case(src, true, true);
 }
 
+/// A list a generic callee returns holding its argument is not the argument: growing it or setting
+/// an element writes nothing of the argument, while a write through a read element does.
+#[test]
+fn test_writing_the_list_that_holds_a_copy_is_not_writing_the_copy() {
+    let program = |body: &str| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type L = {{ "k": "l", "n": Int32 }}
+type R = {{ "k": "r", "s": String }}
+type T = L | R
+val wrap = <X>(x: X): X[] => [x]
+val one = <X>(x: X): X[] => wrap(x)
+val r1: R = {{ "k": "r", "s": "a" }}
+val f = (g: T): Null =>
+  if g is R then
+{body}
+f(r1)
+"#
+        )
+    };
+    let pushed = program("    val xs = one(g)\n    xs.push(r1)\n    print(xs)");
+    assert_eq!(run(&pushed), [r#"[{"k": "r", "s": "a"}, {"k": "r", "s": "a"}]"#]);
+    let set = program("    val r: R = g\n    val xs = one(r)\n    xs[0] = r1\n    print(xs)");
+    assert_eq!(run(&set), [r#"[{"k": "r", "s": "a"}]"#]);
+    let through = program("    val r: R = g\n    val xs = one(r)\n    xs[0][\"s\"] = \"new\"");
+    let (ok, out) = check_source(&through);
+    assert!(!ok && out.contains("this writes to a copy"), "{out}");
+    let other = program("    val xs = one(g)\n    val l1: L = { \"k\": \"l\", \"n\": 1 }\n    xs.push(l1)\n    print(xs)");
+    assert_eq!(run(&other), [r#"[{"k": "r", "s": "a"}, {"k": "l", "n": 1}]"#]);
+}
+
+/// A closure reads a top-level `val` at its stored type, which may hold more than the variant the
+/// test proved: the read builds, whatever else that type holds beside the sum (#1329).
+#[test]
+fn test_a_closure_reads_a_variant_narrowed_from_a_sum_beside_other_members() {
+    let sum = "type T = L | R\n";
+    let variant = "type R = { \"type\": \"r\", \"u\": Int32, \"s\": String, \"next\": T | Null }\n";
+    for decls in [[sum, variant], [variant, sum]] {
+        for other in ["| Null", "| Int32", "| Error", "| Q", ""] {
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+import {{ async, await }} from "std/async"
+type L = {{ "type": "l", "n": Int32 }}
+type Q = {{ "type": "q", "w": Int32 }}
+{}{}val h: T {other} = {{ "type": "r", "u": 1, "s": "a", "next": null }}
+val g = h
+if g is R then
+  val f = (): Null =>
+    print(g["u"])
+    print(g["s"])
+    print(g["type"])
+    print(g["next"])
+    return null
+  f()
+  val outer = (): Int32 =>
+    val inner = (): Int32 => g["u"] + 1
+    return inner()
+  print(outer())
+  print(async(() => g["u"] + 2).await())
+match g
+  is R =>
+    val f = (): Int32 => g["u"] + 3
+    print(f())
+  else => null
+print(h)
+"#,
+                decls[0], decls[1]
+            );
+            let record = r#"{"type": "r", "u": 1, "s": "a", "next": null}"#;
+            assert_eq!(run(&src), vec!["1", "a", "r", "null", "2", "3", "4", record], "{src}");
+            run_asan_case(&src, true, true);
+        }
+    }
+}
+
+/// A generic call given a tested variant and another of the sum's variants takes the whole sum, in
+/// either argument order, and a write through its result reaches the original (#1326).
+#[test]
+fn test_a_generic_call_given_two_variants_of_a_sum_takes_the_sum() {
+    let sum = "type T = L | R\n";
+    let variant = "type R = { \"type\": \"r\", \"u\": Int32 }\n";
+    for decls in [[sum, variant], [variant, sum]] {
+        for other in ["| Null", "| Int32", "| Error", ""] {
+            // Beside another boxed member the sum is read out as a copy, so only the others are written.
+            let write = if other == "| Null" || other.is_empty() { "  if w is R then w[\"u\"] = w[\"u\"] + 1\n" } else { "" };
+            let u = if write.is_empty() { 1 } else { 2 };
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+type L = {{ "type": "l", "n": Int32 }}
+{}{}val choose = <E>(a: E, b: E): E => a
+val both = <E>(a: E, b: E): E[] => [a, b]
+val h: T {other} = {{ "type": "r", "u": 1 }}
+val g = h
+if g is R then
+  val o: L = {{ "type": "l", "n": 2 }}
+  val w = choose(g, {{ "type": "l", "n": 3 }})
+{}  val xs = both(g, {{ "type": "l", "n": 3 }})
+  print(xs)
+  print(choose({{ "type": "l", "n": 3 }}, g))
+  print(both(o, g))
+  print(choose(g, o))
+print(h)
+"#,
+                decls[0], decls[1], write
+            );
+            assert_eq!(
+                run(&src),
+                vec![
+                    format!(r#"[{{"type": "r", "u": {u}}}, {{"type": "l", "n": 3}}]"#).as_str(),
+                    r#"{"type": "l", "n": 3}"#,
+                    format!(r#"[{{"type": "l", "n": 2}}, {{"type": "r", "u": {u}}}]"#).as_str(),
+                    format!(r#"{{"type": "r", "u": {u}}}"#).as_str(),
+                    format!(r#"{{"type": "r", "u": {u}}}"#).as_str(),
+                ],
+                "{src}"
+            );
+            run_asan_case(&src, true, true);
+        }
+    }
+}
+
 /// A recursive sum whose variant has a literal-union field is held boxed, by the checks as by
 /// lowering, so a write to its records arrives and is not refused (#1330).
 #[test]
@@ -13846,7 +14020,6 @@ fn test_a_nullable_variant_narrowed_from_a_packed_sum_is_bound_and_tested() {
         let variant = format!(r#"type R = {{ "type": "r", "u": Int32{next} }}"#);
         let (first, second) = if sum_first { (sum, variant.as_str()) } else { (variant.as_str(), sum) };
         let written = format!(r#"{{"type": "r", "u": 2{lit}}}"#);
-        let untouched = format!(r#"{{"type": "r", "u": 1{lit}}}"#);
         for test in ["g is L || g == null", "g == null || g is L"] {
             for in_match in [false, true] {
                 let body = |pad: &str| {
@@ -13872,10 +14045,7 @@ val g: T | Null = h
 {narrow}print(h)
 "#
                 );
-                // A `match` arm reads a copy of a packed node. A recursive sum declared before
-                // its variant is boxed, so there the write arrives.
-                let kept = if in_match && !(sum_first && recursive) { &untouched } else { &written };
-                assert_eq!(run(&src), [written.clone(), kept.clone()], "{src}");
+                assert_eq!(run(&src), [written.clone(), written.clone()], "{src}");
                 run_asan_case(&src, true, true);
             }
         }

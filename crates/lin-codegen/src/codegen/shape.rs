@@ -84,9 +84,23 @@ impl<'ctx> Codegen<'ctx> {
                         if fields.values().any(Self::holds_container) {
                             accepts |= bits::UNDESCRIBED | bits::OPAQUE;
                         }
-                        // An inferred literal type binds no later write; a declared record does.
+                        // Unsealed though it could have been packed is a literal written for an `AnyVal`,
+                        // which binds no write.
+                        let layout_boxed = !fields.values().all(|f| f.is_sealed_field() && !f.mentions_generic_or_named());
                         if matches!(member, Type::Object { sealed: true, .. }) {
                             slots = self.slot_table(fields.iter().map(|(k, t)| (Some(k.as_str()), t)));
+                        } else if layout_boxed {
+                            // An inferred `null` or `{}` says nothing of what the field may later
+                            // hold.
+                            let inferred: Vec<(&str, Type)> = fields
+                                .iter()
+                                .filter_map(|(k, t)| match t {
+                                    Type::Null => None,
+                                    Type::Object { fields, .. } if fields.is_empty() => None,
+                                    _ => Some((k.as_str(), t.clone())),
+                                })
+                                .collect();
+                            slots = self.slot_table(inferred.iter().map(|(k, t)| (Some(*k), t)));
                         }
                     }
                 }
@@ -108,7 +122,7 @@ impl<'ctx> Codegen<'ctx> {
                 (if records == 1 { record } else { null }).into(),
                 self.context.i64_type().const_int(Self::type_identity(ty), false).into(),
                 (if records == 1 { slots } else { null }).into(),
-                (if records > 1 { self.shape_schema(ty) } else { null }).into(),
+                (if records > 1 || accepts & bits::LITERAL != 0 { self.shape_schema(ty) } else { null }).into(),
                 null.into(),
             ],
             false,

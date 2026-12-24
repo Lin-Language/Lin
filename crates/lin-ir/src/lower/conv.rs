@@ -205,7 +205,10 @@ pub(crate) fn boxes_into_name(from: &Type, to: &Type) -> bool {
 
 /// The `type_repr_differs` half: the crossings that make another value. `None` = identity.
 pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
-    if crate::map_copy::map_record_copy(from, to).is_some() || crate::map_copy::sum_list_relayout(from, to).is_some() {
+    if crate::map_copy::map_record_copy(from, to).is_some()
+        || crate::map_copy::sum_list_relayout(from, to).is_some()
+        || crate::map_copy::tuple_relayout(from, to)
+    {
         return Some(ConvKind::MapCopy);
     }
     if crate::map_copy::function_copy(from, to).is_some() {
