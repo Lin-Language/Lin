@@ -457,3 +457,44 @@ print(s)
         assert_eq!(out, vec![r#"{"t": "p", "f": [48]}"#, r#"{"t": "p", "f": [41]}"#], "{union}");
     }
 }
+
+#[test]
+fn test_a_literal_in_a_nullable_tagged_union_slot_is_read_back_as_itself() {
+    let out = run(
+        r#"
+import { print } from "std/io"
+type X = { "k": "a", "n": Int32 } | { "k": "b", "s": String }
+type W = { "g": X | Null }
+val put = (g: X): Null =>
+  if g["k"] == "a" then g["n"] = 9
+  return null
+val show = (w: W): Null =>
+  val g = w["g"]
+  if g != null then put(g)
+  print(w)
+  return null
+val get = (): W => { "g": { "k": "a", "n": 5 } }
+val bound: W = { "g": { "k": "a", "n": 5 } }
+show(bound)
+show(get())
+val spread: W = { ...get(), "g": { "k": "a", "n": 5 } }
+show(spread)
+var assigned: W = { "g": null }
+assigned["g"] = { "k": "a", "n": 5 }
+show(assigned)
+val xs: (X | Null)[] = [{ "k": "a", "n": 5 }, null]
+val x = xs[0]
+if x != null then put(x)
+print(xs)
+val t: [X | Null, Int32] = [{ "k": "a", "n": 5 }, 1]
+val first = t[0]
+if first != null then put(first)
+print(t)
+"#,
+    );
+    let w = r#"{"g": {"k": "a", "n": 9}}"#;
+    assert_eq!(
+        out,
+        vec![w, w, w, w, r#"[{"k": "a", "n": 9}, null]"#, r#"[{"k": "a", "n": 9}, 1]"#]
+    );
+}
