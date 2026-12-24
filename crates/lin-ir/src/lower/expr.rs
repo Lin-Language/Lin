@@ -3015,6 +3015,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         boxed
                     });
                     (raw, sum_box)
+                } else if is_nullable_sum(&val_ty)
+                    && builder.temp_types.get(&raw).is_some_and(is_nullable_sum)
+                    && super::match_::union_discriminator(&val_ty, target, named_defs).is_some()
+                {
+                    // A variant of a sum that may be null: the tag test on the raw node, as the match arm.
+                    (raw, None)
                 } else {
                     (box_to_json(raw, &val_ty, builder), None)
                 };

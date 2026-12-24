@@ -2194,9 +2194,25 @@ pub unsafe extern "C" fn lin_map_raw_value_words(map: *const LinMap, i: i64) -> 
     crate::tagged::TaggedWords { tag: v.tag as u64, payload: v.payload }
 }
 
+/// [`lin_map_raw_value_words`] with no reference for the caller, which holds the map and writes
+/// nothing while it reads the value. Release with `lin_tagged_drop_borrowed`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_raw_value_borrow(map: *const LinMap, i: i64) -> crate::tagged::TaggedWords {
+    let v = slot_value(map, i);
+    crate::tagged::TaggedWords { tag: v.tag as u64, payload: v.payload }
+}
+
 /// The `i`th value in iteration order, with a reference for the caller.
 #[inline]
 unsafe fn raw_value(map: *const LinMap, i: i64) -> crate::tagged::TaggedVal {
+    let v = slot_value(map, i);
+    crate::tagged::retain_tagged_payload_pub(&v);
+    v
+}
+
+/// The `i`th value in iteration order, as the map holds it.
+#[inline]
+unsafe fn slot_value(map: *const LinMap, i: i64) -> crate::tagged::TaggedVal {
     let null = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
     if map.is_null() || i < 0 || i >= (*map).len as i64 || (*map).order.is_null() {
         return null;
@@ -2207,9 +2223,7 @@ unsafe fn raw_value(map: *const LinMap, i: i64) -> crate::tagged::TaggedVal {
     } else {
         lin_map_get(map, key as *const LinString)
     };
-    let v = if p.is_null() { null } else { *p };
-    crate::tagged::retain_tagged_payload_pub(&v);
-    v
+    if p.is_null() { null } else { *p }
 }
 
 /// The `i`th key in iteration order, unboxed: the walk behind `entries(([k, v]) => ...)` when the key

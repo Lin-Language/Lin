@@ -7,6 +7,19 @@ use crate::tagged::TaggedWords;
 /// reference of its own. Release it with `lin_tagged_drop_value`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_get_value(arr: *const LinArray, idx: i64) -> crate::tagged::TaggedWords {
+    element::<false>(arr, idx)
+}
+
+/// [`lin_array_get_value`] with no reference for the caller, which holds the list and writes nothing
+/// while it reads the value. A value built by the read has one, marked [`crate::tagged::OWNED_WORD`];
+/// release it with `lin_tagged_drop_borrowed`.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_array_borrow_value(arr: *const LinArray, idx: i64) -> crate::tagged::TaggedWords {
+    element::<true>(arr, idx)
+}
+
+#[inline(always)]
+unsafe fn element<const BORROW: bool>(arr: *const LinArray, idx: i64) -> crate::tagged::TaggedWords {
     use crate::tagged::*;
     let set = |tag: u8, payload: u64| TaggedWords { tag: tag as u64, payload };
     if arr.is_null() {
@@ -33,19 +46,26 @@ pub unsafe extern "C-unwind" fn lin_array_get_value(arr: *const LinArray, idx: i
             if record.is_null() {
                 set(TAG_NULL, 0)
             } else {
-                crate::memory::lin_rc_retain(record as *mut u32);
+                if !BORROW {
+                    crate::memory::lin_rc_retain(record as *mut u32);
+                }
                 set(TAG_RECORD, record as u64)
             }
         }
         SEALED_ARRAY_TAG => {
             let boxed = lin_array_get_tagged(arr, idx);
-            let words = set((*boxed).tag, (*boxed).payload);
+            let mut words = set((*boxed).tag, (*boxed).payload);
             crate::tagged::lin_tagged_free_box(boxed as *mut u8);
+            if BORROW {
+                words.tag |= OWNED_WORD;
+            }
             words
         }
         _ => {
             let elem = &*(data.add(at) as *const TaggedVal);
-            crate::tagged::retain_tagged_payload_pub(elem);
+            if !BORROW {
+                crate::tagged::retain_tagged_payload_pub(elem);
+            }
             set(elem.tag, elem.payload)
         }
     }
@@ -61,6 +81,17 @@ pub unsafe extern "C-unwind" fn lin_array_at_value(arr: *const LinArray, idx: i6
         return TaggedWords { tag: crate::tagged::TAG_NULL as u64, payload: 0 };
     }
     lin_array_get_value(arr, at)
+}
+
+/// [`lin_array_at_value`] as [`lin_array_borrow_value`] reads.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_array_at_borrow(arr: *const LinArray, idx: i64) -> TaggedWords {
+    let len = if arr.is_null() { 0 } else { (*arr).len as i64 };
+    let at = if idx < 0 { idx + len } else { idx };
+    if at < 0 || at >= len {
+        return TaggedWords { tag: crate::tagged::TAG_NULL as u64, payload: 0 };
+    }
+    element::<true>(arr, at)
 }
 
 /// [`lin_array_at_value`] as a box.
