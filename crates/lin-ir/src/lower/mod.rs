@@ -180,6 +180,7 @@ pub fn lower_entry_module_with_imports(
             }
             global_fn_slots.insert(*slot, fid);
             ctx.global_fn_params.insert(*slot, params.iter().map(|p| p.ty.clone()).collect());
+            ctx.note_record_reducer(*slot, stmt);
             // WAVE D: tag a monomorphized `std/iter` `flatMap` specialization so the fusion engine's
             // `combinator_callee_name` can recognise its call. The spec's `name` is the original
             // export name (`flatMap`) or a mangled monomorph (`flatMap$Int32_…`); match the base.
@@ -844,6 +845,7 @@ pub fn lower_import_module_with_imports(
             }
             let fid = ctx.alloc_func_id();
             global_fn_slots.insert(*slot, fid);
+            ctx.note_record_reducer(*slot, stmt);
             fn_names.insert(fid, format!("{}_{}", module_key, name));
             // Stdlib-internal combinator call (e.g. `map`'s body calls the sibling `for`):
             // record the callback arg index so cells captured by the closure passed to it stay
@@ -1113,6 +1115,8 @@ pub(crate) struct LowerCtx {
     /// is lowered with). A call's `func.ty()` may still carry an unexpanded `Named` alias for a
     /// forward / recursive reference; the declared type decides the callee's physical param (#163).
     global_fn_params: HashMap<usize, Vec<Type>>,
+    /// Top-level functions that fold into a record, which `reduce` inlines.
+    pub(crate) record_reducers: HashMap<usize, TypedExpr>,
     /// Import binding slots that resolve to a compiled function in the LLVM module.
     /// slot → (mangled LLVM symbol name e.g. `std_io_print`, declared param types).
     /// Imported modules are compiled through the IR pipeline (`compile_import_from_ir`), so
@@ -1335,6 +1339,7 @@ impl LowerCtx {
             intrinsics: HashMap::new(),
             global_fn_slots: HashMap::new(),
             global_fn_params: HashMap::new(),
+            record_reducers: HashMap::new(),
             global_var_slots: std::collections::HashSet::new(),
             string_read_ranges: std::collections::HashSet::new(),
             thread_visible: std::collections::HashSet::new(),
@@ -1378,6 +1383,20 @@ impl LowerCtx {
             lazy_global_init: false,
             initialises: HashMap::new(),
             spec_origin_slots: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Keep a function that returns the record it is first given. Spliced into a `reduce` loop, its
+    /// `{ ...acc, .. }` can write into the accumulator, which a call would only lend it.
+    fn note_record_reducer(&mut self, slot: usize, stmt: &TypedStmt) {
+        let TypedStmt::Val { value, .. } = stmt else { return };
+        let TypedExpr::Function { params, body, ret_type, thread_bound: false, .. } = value else { return };
+        if params.len() >= 2
+            && matches!(ret_type, Type::Object { sealed: true, .. })
+            && params[0].ty == *ret_type
+            && !combinator::expr_uses_slot(slot, body)
+        {
+            self.record_reducers.insert(slot, value.clone());
         }
     }
 

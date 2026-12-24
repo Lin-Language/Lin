@@ -4370,8 +4370,33 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     scoped(builder, |b| lower_reduce_step(args, result_type, b, ctx))
 }
 
+/// The function `callback` only forwards its parameters to, when that is one `reduce` inlines
+/// ([`LowerCtx::record_reducers`]). A function passed by name arrives as such a lambda.
+fn named_record_reducer(callback: &TypedExpr, ctx: &LowerCtx) -> Option<(usize, TypedExpr)> {
+    let TypedExpr::Function { params, body, .. } = callback else { return None };
+    let TypedExpr::Call { func, args, partial: false, .. } = &**body else { return None };
+    let TypedExpr::LocalGet { slot, .. } = &**func else { return None };
+    let reducer = ctx.record_reducers.get(slot)?;
+    let TypedExpr::Function { params: taken, .. } = reducer else { return None };
+    let forwarded = args.len() == params.len()
+        && args.iter().zip(params).all(|(a, p)| matches!(a, TypedExpr::LocalGet { slot, .. } if *slot == p.slot))
+        && taken.len() == params.len()
+        && taken.iter().zip(params).all(|(t, p)| t.ty == p.ty);
+    forwarded.then(|| (*slot, reducer.clone()))
+}
+
 fn lower_reduce_step(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let json = Type::TypeVar(u32::MAX);
+
+    if let Some((slot, reducer)) = named_record_reducer(&args[2], ctx) {
+        let mut args = args.to_vec();
+        args[2] = reducer.clone();
+        // Not again inside its own body, where it may fold with a reducer that folds with it.
+        ctx.record_reducers.remove(&slot);
+        let folded = lower_reduce_step(&args, result_type, builder, ctx);
+        ctx.record_reducers.insert(slot, reducer);
+        return folded;
+    }
 
     // FUSED CHAIN: the stages of an inlinable map/filter/flatMap chain run inside the reduce loop.
     if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[2], builder, ctx) {
@@ -5213,7 +5238,7 @@ fn try_extract_pair_destructure_body<'a>(
 }
 
 /// True if `slot` appears as a `LocalGet` or `LocalSet` anywhere in `expr`.
-fn expr_uses_slot(slot: usize, expr: &TypedExpr) -> bool {
+pub(crate) fn expr_uses_slot(slot: usize, expr: &TypedExpr) -> bool {
     match expr {
         TypedExpr::LocalGet { slot: s, .. } | TypedExpr::LocalSet { slot: s, .. } => *s == slot,
         TypedExpr::Block { stmts, expr, .. } =>
