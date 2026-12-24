@@ -393,6 +393,8 @@ mod in_place;
 mod maps;
 #[path = "integration_topics/strings.rs"]
 mod strings;
+#[path = "integration_topics/file_sinks.rs"]
+mod file_sinks;
 #[path = "integration_topics/stdlib.rs"]
 mod stdlib;
 #[path = "integration_topics/checker.rs"]

@@ -25,7 +25,7 @@
 
 use crate::tagged::{TaggedVal, TAG_STREAM};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// A read backend behind a `Stream`. Each concrete OS source (file, TCP socket, process stdout,
 /// stdin) implements the byte-yielding `read`; lazy ADAPTERS (map/filter/take/lines/chunks) and
@@ -74,6 +74,13 @@ pub trait StreamSource: Send {
     /// True when a callback anywhere in the pipeline reaches a module-level `var`, so driving it
     /// must stay on the thread that built it.
     fn stays_on_thread(&self) -> bool {
+        false
+    }
+
+    /// True when every pull reads only memory or a regular file other than the one `(device,
+    /// inode)` names, and runs no Lin code: it cannot wait for anyone, and nothing that runs
+    /// between two items can look at that file.
+    unsafe fn reads_only_files_and_memory(&self, _other_than: (u64, u64)) -> bool {
         false
     }
 
@@ -316,6 +323,12 @@ struct FileSource {
 }
 
 impl StreamSource for FileSource {
+    unsafe fn reads_only_files_and_memory(&self, other_than: (u64, u64)) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let regular = |m: std::fs::Metadata| m.is_file() && (m.dev(), m.ino()) != other_than;
+        self.file.as_ref().is_none_or(|f| f.metadata().is_ok_and(regular))
+    }
+
     fn is_transferable(&self) -> bool {
         true
     }
@@ -611,6 +624,13 @@ impl Upstream {
     fn is_transferable(&self) -> bool {
         unsafe { lin_stream_is_transferable(self.boxptr as *const u8) }
     }
+    unsafe fn reads_only_files_and_memory(&self, other_than: (u64, u64)) -> bool {
+        if self.boxptr.is_null() {
+            return true;
+        }
+        let guard = (*self.boxptr).state.lock().unwrap();
+        guard.source.as_ref().is_none_or(|s| s.reads_only_files_and_memory(other_than))
+    }
     /// Pull the next item from upstream, surfacing a latched source error first (once).
     unsafe fn pull(&mut self) -> TaggedOutcome {
         if let Some(m) = self.pending_err.take() {
@@ -716,6 +736,10 @@ struct TakeSource {
     remaining: i64,
 }
 impl StreamSource for TakeSource {
+    unsafe fn reads_only_files_and_memory(&self, other_than: (u64, u64)) -> bool {
+        self.up.reads_only_files_and_memory(other_than)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread()
     }
@@ -791,6 +815,10 @@ impl LinesSource {
     }
 }
 impl StreamSource for LinesSource {
+    unsafe fn reads_only_files_and_memory(&self, other_than: (u64, u64)) -> bool {
+        self.up.reads_only_files_and_memory(other_than)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread()
     }
@@ -849,6 +877,10 @@ struct ChunksSource {
     upstream_done: bool,
 }
 impl StreamSource for ChunksSource {
+    unsafe fn reads_only_files_and_memory(&self, other_than: (u64, u64)) -> bool {
+        self.up.reads_only_files_and_memory(other_than)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread()
     }
@@ -912,6 +944,10 @@ struct DropSource {
     remaining: i64,
 }
 impl StreamSource for DropSource {
+    unsafe fn reads_only_files_and_memory(&self, other_than: (u64, u64)) -> bool {
+        self.up.reads_only_files_and_memory(other_than)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread()
     }
@@ -1092,6 +1128,11 @@ struct ListSource {
     cursor: InnerCursor,
 }
 impl StreamSource for ListSource {
+    unsafe fn reads_only_files_and_memory(&self, other_than: (u64, u64)) -> bool {
+        let _ = other_than;
+        true
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         match self.cursor.next() {
             Some(item) => TaggedOutcome::Item(item),
@@ -1657,6 +1698,10 @@ struct CodecSource {
 unsafe impl Send for CodecSource {}
 
 impl StreamSource for CodecSource {
+    unsafe fn reads_only_files_and_memory(&self, other_than: (u64, u64)) -> bool {
+        self.up.reads_only_files_and_memory(other_than)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread()
     }
@@ -1824,32 +1869,117 @@ impl StreamSource for WriteSink {
     }
 }
 
+/// The bytes a buffering sink gathers before writing them.
+const SINK_BUFFER: usize = 64 * 1024;
+
+/// A sink's output file and the whole items not yet written to it.
+struct SinkFile {
+    file: std::fs::File,
+    pending: Vec<u8>,
+}
+impl SinkFile {
+    fn flush(&mut self) -> std::io::Result<()> {
+        use std::io::Write;
+        let written = self.file.write_all(&self.pending);
+        self.pending.clear();
+        written
+    }
+}
+
+/// The sinks holding unwritten items, for [`flush_sinks`].
+static BUFFERING: Mutex<Vec<Arc<Mutex<SinkFile>>>> = Mutex::new(Vec::new());
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `locked`, giving up after about 100 ms: the holder may be the thread that is exiting.
+fn locked_soon<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    for _ in 0..100 {
+        match m.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+    None
+}
+
+/// Run at exit, so that a fault or `exit` on any thread leaves every item taken so far in its file.
+extern "C" fn flush_sinks() {
+    let Some(sinks) = locked_soon(&BUFFERING) else { return };
+    for sink in sinks.iter() {
+        if let Some(mut sink) = locked_soon(sink) {
+            let _ = sink.flush();
+        }
+    }
+}
+
+/// Keeps a sink in [`BUFFERING`] while it is being driven.
+struct Buffering(Arc<Mutex<SinkFile>>);
+impl Buffering {
+    fn new(sink: &Arc<Mutex<SinkFile>>) -> Self {
+        static AT_EXIT: std::sync::Once = std::sync::Once::new();
+        AT_EXIT.call_once(|| unsafe {
+            libc::atexit(flush_sinks);
+        });
+        locked(&BUFFERING).push(sink.clone());
+        Buffering(sink.clone())
+    }
+}
+impl Drop for Buffering {
+    fn drop(&mut self) {
+        locked(&BUFFERING).retain(|s| !Arc::ptr_eq(s, &self.0));
+    }
+}
+
 /// Drive a `WriteSink` to completion on the CALLING thread (brief §5): pull every upstream item
 /// and write its bytes to the file, until EOF (success → Null) or the first Err (→ Error object).
 /// In raw mode the items' bytes are concatenated verbatim (no separator); in line mode each item
 /// is followed by a `\n`. The file is opened once; an open/write failure short-circuits to Error.
+///
+/// Each item is written as it arrives, unless the output is a regular file and the chain reads
+/// only files and memory: then no one can tell when an item arrives, and they are written in
+/// blocks of whole items.
 unsafe fn drive_sink(sink: &mut WriteSink) -> *mut u8 {
-    use std::io::Write;
-    let mut file = match std::fs::File::create(&sink.path) {
+    use std::os::unix::fs::MetadataExt;
+    let file = match std::fs::File::create(&sink.path) {
         Ok(f) => f,
         Err(e) => return crate::fs::make_error_tagged(&e.to_string()),
     };
+    let buffers = file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && sink.up.reads_only_files_and_memory((m.dev(), m.ino())));
+    let limit = if buffers { SINK_BUFFER } else { 1 };
+    let out = Arc::new(Mutex::new(SinkFile { file, pending: Vec::new() }));
+    let _registered = buffers.then(|| Buffering::new(&out));
     let line_mode = sink.line_mode;
     loop {
-        match pull_tagged(sink.up.boxptr) {
-            TaggedOutcome::Eof => return std::ptr::null_mut(), // Null = success
-            TaggedOutcome::Err(m) => return crate::fs::make_error_tagged(&m),
-            TaggedOutcome::Item(item) => {
-                let bytes = item_to_line_bytes(item);
-                crate::tagged::lin_tagged_release(item);
-                let write = if line_mode {
-                    file.write_all(&bytes).and_then(|_| file.write_all(b"\n"))
-                } else {
-                    file.write_all(&bytes)
+        let item = match pull_tagged(sink.up.boxptr) {
+            TaggedOutcome::Item(item) => item,
+            end => {
+                let written = locked(&out).flush();
+                return match (written, end) {
+                    (Err(e), _) => crate::fs::make_error_tagged(&e.to_string()),
+                    (Ok(()), TaggedOutcome::Err(m)) => crate::fs::make_error_tagged(&m),
+                    (Ok(()), _) => std::ptr::null_mut(), // Null = success
                 };
-                if let Err(e) = write {
-                    return crate::fs::make_error_tagged(&e.to_string());
-                }
+            }
+        };
+        // Rendering can fault, and a fault exits: it must not happen under the lock exit takes.
+        let rendered = (!has_bytes(item)).then(|| render_to_string(item));
+        let mut to = locked(&out);
+        match rendered {
+            Some(text) => to.pending.extend_from_slice(&text),
+            None => append_item_bytes(item, &mut to.pending),
+        }
+        crate::tagged::lin_tagged_release(item);
+        if line_mode {
+            to.pending.push(b'\n');
+        }
+        if to.pending.len() >= limit {
+            if let Err(e) = to.flush() {
+                return crate::fs::make_error_tagged(&e.to_string());
             }
         }
     }
@@ -1859,12 +1989,30 @@ unsafe fn drive_sink(sink: &mut WriteSink) -> *mut u8 {
 /// bytes; a UInt8[] writes its raw bytes; anything else writes its `toString` rendering.
 /// (The line-mode `\n` separator is appended by `drive_sink`, NOT here.)
 unsafe fn item_to_line_bytes(item: *mut u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_item_bytes(item, &mut out);
+    out
+}
+
+/// Whether an item is text or bytes, which are copied without being rendered.
+unsafe fn has_bytes(item: *mut u8) -> bool {
+    use crate::tagged::{lin_get_tag, lin_unbox_ptr, TAG_STR, TAG_ARRAY, TAG_UINT8, TAG_INT8};
+    match lin_get_tag(item) {
+        TAG_STR => true,
+        TAG_ARRAY => {
+            let elem_tag = (*(lin_unbox_ptr(item) as *const crate::array::LinArray)).elem_tag;
+            elem_tag == TAG_UINT8 || elem_tag == TAG_INT8
+        }
+        _ => false,
+    }
+}
+
+unsafe fn append_item_bytes(item: *mut u8, out: &mut Vec<u8>) {
     use crate::tagged::{lin_get_tag, lin_unbox_ptr, TAG_STR, TAG_ARRAY, TAG_UINT8, TAG_INT8};
     match lin_get_tag(item) {
         TAG_STR => {
             let s = lin_unbox_ptr(item) as *const crate::string::LinString;
-            let slice = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
-            slice.to_vec()
+            out.extend_from_slice(std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize));
         }
         TAG_ARRAY => {
             let arr = lin_unbox_ptr(item) as *const crate::array::LinArray;
@@ -1872,12 +2020,12 @@ unsafe fn item_to_line_bytes(item: *mut u8) -> Vec<u8> {
             if elem_tag == TAG_UINT8 || elem_tag == TAG_INT8 {
                 let n = crate::array::lin_array_length(arr) as usize;
                 let data = (*arr).data as *const u8;
-                std::slice::from_raw_parts(data, n).to_vec()
+                out.extend_from_slice(std::slice::from_raw_parts(data, n));
             } else {
-                render_to_string(item)
+                out.extend_from_slice(&render_to_string(item));
             }
         }
-        _ => render_to_string(item),
+        _ => out.extend_from_slice(&render_to_string(item)),
     }
 }
 
@@ -4649,6 +4797,22 @@ mod tests {
             crate::tagged::lin_tagged_release(src); // drop our local ref to the upstream box
             assert_eq!(cc.load(Ordering::SeqCst), 1, "upstream closed exactly once via adapter");
         }
+    }
+
+    #[test]
+    fn flushing_at_exit_does_not_wait_for_a_held_sink() {
+        let path = std::env::temp_dir().join(format!("lin_sink_held_{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let sink = Arc::new(Mutex::new(SinkFile { file, pending: b"a line\n".to_vec() }));
+        let registered = Buffering::new(&sink);
+        let held = sink.lock().unwrap();
+        flush_sinks();
+        assert_eq!(held.pending, b"a line\n");
+        drop(held);
+        flush_sinks();
+        assert_eq!(std::fs::read(&path).unwrap(), b"a line\n");
+        drop(registered);
+        std::fs::remove_file(&path).unwrap();
     }
 
     // Backpressure guard: a newline-less stream must NOT buffer unbounded. `lines()` caps the
