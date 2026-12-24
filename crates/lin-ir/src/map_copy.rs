@@ -73,7 +73,12 @@ pub fn tuple_element_relayout(from: &Type, to: &Type) -> bool {
     }
     let (from, to) = (present(from), present(to));
     match (Type::sealed_fields(from), Type::sealed_fields(to)) {
-        (Some(from), Some(to)) => !Type::same_layout(from, to),
+        // A literal type is held as its base type, so fields differing only by one are read in place.
+        (Some(held), Some(read)) => {
+            let in_place = held.len() == read.len()
+                && held.iter().all(|(k, t)| read.get(k).is_some_and(|u| crate::lower::stored(t).layout_eq(&crate::lower::stored(u))));
+            !in_place && crate::anon_safety::conversion_copies(from, to)
+        }
         _ => tuple_relayout(from, to),
     }
 }
