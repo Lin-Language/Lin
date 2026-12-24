@@ -15127,7 +15127,9 @@ val chain = (n: Int32): AnyVal =>
     c = {{ "v": i, "next": c }}
   )
   return c
-print(await(async(() => narrow(ring(5000, 3)))))
+// A ring is never freed, so it is held where that is no leak.
+val held: AnyVal = ring(5000, 3)
+print(await(async(() => narrow(held))))
 print(narrow(chain(50000)))
 print(await(async(() => narrow(chain(50000)))))
 "#
@@ -15166,7 +15168,9 @@ fn test_no_memory_for_another_stack_is_a_fault() {
         "{DEEP_CHAIN}val c = build(200000)\nif c is L then print(\"is\")\n"
     ));
     let bin = fixture.with_extension("bin");
+    // AddressSanitizer cannot start under an address-space limit.
     let build = lin_cmd()
+        .env_remove("LIN_SANITIZE")
         .args(["build", fixture.to_str().unwrap(), "-o", bin.to_str().unwrap()])
         .current_dir(workspace_root())
         .output()
