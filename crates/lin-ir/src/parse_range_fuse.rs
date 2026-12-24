@@ -1,8 +1,8 @@
 //! Substring-parse fusion pass.
 //!
-//! `s.substring(i, j).parseInt32()` (and the other `std/number` parse functions) builds a string
+//! `s.substring(i, j).parseInt32()` (and the other `std/number` `parse*` and `tryParse*` functions) builds a string
 //! only to read the number out of it. When the substring has no other use, the pair becomes one call
-//! to the runtime's `lin_parse_<ty>_range(s, i, j)`, which cuts the same codepoint range as
+//! to the runtime's `_range` twin of the parser, `(s, i, j)`, which cuts the same codepoint range as
 //! `lin_string_slice` and parses it in place: same result for every input, no allocation.
 //!
 //! A substring temp `t` is fused only when:
@@ -29,6 +29,14 @@ fn range_symbol(parse: &str) -> Option<&'static str> {
         "std_number_parseUInt64" => "lin_parse_uint64_range",
         "std_number_parseFloat32" => "lin_parse_float32_range",
         "std_number_parseFloat64" => "lin_parse_float64_range",
+        "std_number_tryParseInt32" => "lin_pair_try_parse_int32_range",
+        "std_number_tryParseInt64" => "lin_pair_try_parse_int64_range",
+        "std_number_tryParseUInt8" => "lin_pair_try_parse_uint8_range",
+        "std_number_tryParseUInt16" => "lin_pair_try_parse_uint16_range",
+        "std_number_tryParseUInt32" => "lin_pair_try_parse_uint32_range",
+        "std_number_tryParseUInt64" => "lin_pair_try_parse_uint64_range",
+        "std_number_tryParseFloat32" => "lin_pair_try_parse_float32_range",
+        "std_number_tryParseFloat64" => "lin_pair_try_parse_float64_range",
         _ => return None,
     })
 }
