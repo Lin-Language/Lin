@@ -17044,3 +17044,27 @@ fn test_a_record_shell_drops_its_heap_fields_without_its_header() {
         assert_eq!(live_a, live_b, "a record shell's fields leaked per iteration");
     }
 }
+
+/// A function used as a value before its declaration takes records in the layout its own body does.
+#[test]
+fn test_a_record_function_used_as_a_value_before_its_declaration() {
+    let src = r#"import { print } from "std/io"
+import { range, reduce, map } from "std/iter"
+type S = { "n": Int32, "name": String }
+val s0: S = { "n": 0, "name": "x ${1}" }
+val go = (): Null =>
+  val alias = bump
+  val held = { "f": bump }
+  val field = held["f"]
+  print("${alias(s0)["n"]} ${field(s0)["n"]} ${range(0, 3).reduce(s0, late)["n"]}")
+  print([s0, s0].map(bump))
+val bump = (s: S): S => { "n": s["n"] + 1, "name": s["name"] }
+val late = (s: S, i: Int32): S => { ...s, "n": s["n"] + i }
+go()
+"#;
+    let expected = ["1 1 3", r#"[{"n": 1, "name": "x 1"}, {"n": 1, "name": "x 1"}]"#];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
