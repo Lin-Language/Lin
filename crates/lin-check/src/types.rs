@@ -1310,12 +1310,6 @@ impl Type {
         if variants.len() < 2 {
             return None;
         }
-        // Lowering and code generation ask this with the literal types erased, and a recursive sum
-        // is only found in the registry as it was declared: every caller gets their answer.
-        let erased = crate::erase::erase_type(ty);
-        if erased != *ty && Type::sum_type_discriminant(&erased).is_none() {
-            return None;
-        }
         let self_name = Type::sum_recursive_self_name(ty);
         let mut recs: Vec<&IndexMap<String, Type>> = Vec::with_capacity(variants.len());
         for v in variants {

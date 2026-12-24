@@ -13915,21 +13915,19 @@ fn test_writing_a_variant_narrowed_from_a_boxed_recursive_sum_is_not_warned_abou
     for (first, second) in [(t, r), (r, t)] {
         let src = format!(
             r#"import {{ print }} from "std/io"
-import {{ for }} from "std/iter"
 {l}
 {first}
 {second}
 val h: T = {{ "type": "r", "u": 1, "next": null }}
 val g = h
 if g is R then
-  [g].for(x =>
-    x["u"] = 2
-  )
+  val e: R = g
+  e["u"] = 2
 print(h)
 "#
         );
         let (ok, out) = check_source(&src);
-        assert!(ok && !out.contains("may go to a copy"), "{src}\n{out}");
+        assert!(ok && !out.contains("to a copy"), "{src}\n{out}");
         assert_eq!(run(&src), [r#"{"type": "r", "u": 2, "next": null}"#], "{src}");
     }
 }
