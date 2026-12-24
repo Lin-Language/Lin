@@ -327,8 +327,6 @@ pub struct Codegen<'ctx> {
     pub import_named_convs: HashMap<String, Vec<lin_ir::ir::Convention>>,
     /// Whether imports run `json_source_fuse` (`PassSet::json_source_fuse`).
     pub json_source_fuse: bool,
-    /// Whether imports run `bounds_elide` (`PassSet::bounds_elide`).
-    pub bounds_elide: bool,
     /// Per exported symbol of the already-compiled import modules: may its result alias one of its arguments?
     /// (`lin_ir::box_shell`). Absent means unknown.
     pub import_ret_alias: HashMap<String, bool>,
@@ -486,7 +484,6 @@ impl<'ctx> Codegen<'ctx> {
             tbaa: TbaaNodes::new(context),
             import_named_convs: HashMap::new(),
             json_source_fuse: true,
-            bounds_elide: true,
             import_ret_alias: HashMap::new(),
             rc_untaken: Vec::new(),
             verify_immut: None,
@@ -852,7 +849,7 @@ impl<'ctx> Codegen<'ctx> {
         replaced_exports: &std::collections::HashSet<String>,
     ) {
         let module_key = lin_ir::mangle_module_key(path);
-        let rc = lin_ir::pipeline::run(&mut ir_module, &self.import_ret_alias, &self.import_named_convs, lin_ir::pipeline::PassSet { json_source_fuse: self.json_source_fuse, bounds_elide: self.bounds_elide, ..lin_ir::pipeline::PassSet::IMPORTED });
+        let rc = lin_ir::pipeline::run(&mut ir_module, &self.import_ret_alias, &self.import_named_convs, lin_ir::pipeline::PassSet { json_source_fuse: self.json_source_fuse, ..lin_ir::pipeline::PassSet::IMPORTED });
         self.rc_untaken.extend(rc.untaken);
         lin_ir::rc_insert::dump_final_if_requested(&ir_module);
         // Static RC-balance verifier (Cluster 2) — VERIFICATION ONLY, gated on `LIN_VERIFY_RC=1`,

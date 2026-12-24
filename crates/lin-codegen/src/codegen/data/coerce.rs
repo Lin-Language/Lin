@@ -208,6 +208,65 @@ impl<'ctx> Codegen<'ctx> {
         packed
     }
 
+    /// A new tuple holding the elements of `src` as `to` lays them out. The elements whose layout is
+    /// the same are shared with `src`.
+    pub(crate) fn tuple_reprojected(&mut self, src: BasicValueEnum<'ctx>, from: &[Type], to: &[Type]) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let len = i64_ty.const_int(from.len() as u64, false);
+        let out = self.builder.call(self.rt.array_alloc, &[len.into()], "tre_out").try_as_basic_value().unwrap_basic();
+        let get_tagged = self.get_or_declare_fn("lin_array_get_tagged", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+        let push_tagged = self.get_or_declare_fn("lin_array_push_tagged",
+            self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let free_box = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+        for (idx, (from, to)) in from.iter().zip(to).enumerate() {
+            let boxed = self.builder.call(get_tagged, &[src.into(), i64_ty.const_int(idx as u64, false).into()], "tre_get")
+                .try_as_basic_value().unwrap_basic();
+            if !lin_ir::map_copy::tuple_element_relayout(from, to) {
+                self.builder.call(push_tagged, &[out.into(), boxed.into()], "");
+                self.builder.call(free_box, &[boxed.into()], "");
+                continue;
+            }
+            if let (Type::FixedArray(from), Type::FixedArray(to)) = (from, to) {
+                let elem = self.unbox_tagged_val_to_type(boxed, &Type::FixedArray(from.clone()));
+                let tuple = self.tuple_reprojected(elem, from, to);
+                self.tagged_array_push_value(out, tuple, &Type::FixedArray(to.clone()));
+            } else {
+                let record = self.record_from_box(boxed, to);
+                self.push_raw_nullable_record(out, record);
+            }
+            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+        }
+        out
+    }
+
+    /// A fresh record of type `to` from the boxed record `boxed`, whatever its layout, or null where
+    /// the box holds `null` and `to` admits it.
+    fn record_from_box(&mut self, boxed: BasicValueEnum<'ctx>, to: &Type) -> inkwell::values::PointerValue<'ctx> {
+        let from = Type::TypeVar(u32::MAX);
+        if let Some(fields) = Self::sealed_scalar_fields(to).cloned() {
+            return self.sealed_project_from_hint(boxed, &from, &fields, None).into_pointer_value();
+        }
+        let (_, fields) = self.named_nullable_record(to).expect("a tuple element laid out again is a record");
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let tag = self.builder.call(self.rt.get_tag, &[boxed.into()], "tre_tag").try_as_basic_value().unwrap_basic().into_int_value();
+        let null = self.context.i8_type().const_int(lin_common::tags::TAG_NULL as u64, false);
+        let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, null, "tre_isnull");
+        let entry = self.builder.get_insert_block().unwrap();
+        let present = self.context.append_basic_block(llvm_fn, "tre_present");
+        let merge = self.context.append_basic_block(llvm_fn, "tre_merge");
+        self.builder.conditional_branch(is_null, merge, present);
+        self.builder.position_at_end(present);
+        let record = self.sealed_project_from_hint(boxed, &from, &fields, None);
+        let present_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge);
+        self.builder.position_at_end(merge);
+        let phi = self.builder.phi(ptr_ty, "tre_record");
+        phi.add_incoming(&[(&ptr_ty.const_null(), entry), (&record, present_end)]);
+        phi.as_basic_value().into_pointer_value()
+    }
+
     /// Convert a TUPLE (`FixedArray`, a tagged-element array) into a FLAT scalar array of `to_elem`.
     /// A tuple stores each element as a boxed tagged slot while `T[]` of a fixed-width numeric `T`
     /// is a packed native-stride buffer, so assigning one to the other is a representation change,
