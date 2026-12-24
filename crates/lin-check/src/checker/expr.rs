@@ -5331,8 +5331,14 @@ impl Checker {
                                 })
                             })
                             .collect();
-                    // Unique match: direct against that variant. Ambiguous (multiple candidates
-                    // that both accept this literal) or none: defer to plain inference.
+                    // Unique match: direct against that variant. Several: against what they declare
+                    // between them. None: defer to plain inference.
+                    if structural_candidates.len() > 1 {
+                        return match self.shared_literal_fields(fields, &structural_candidates) {
+                            Some(shared) => Ok(Some(self.check_object_fields(fields, &shared, false, span)?)),
+                            None => Ok(None),
+                        };
+                    }
                     if structural_candidates.len() == 1 {
                         let (vf, sealed) = structural_candidates[0];
                         return Ok(Some(self.check_object_fields(fields, vf, *sealed, span)?));
@@ -5376,6 +5382,53 @@ impl Checker {
                 }
     }
 
+    /// What each key of a literal is declared as, where several records of a union could be what it
+    /// is: any of them may be what it is later taken for, so each may write what it declares. A
+    /// record that declares a type some value of the literal is not of is none of them. `None` when
+    /// no record is left.
+    fn shared_literal_fields(
+        &mut self,
+        fields: &[ObjectField],
+        records: &[&(IndexMap<String, Type>, bool)],
+    ) -> Option<IndexMap<String, Type>> {
+        let values: Vec<(&String, &Expr)> = fields
+            .iter()
+            .filter_map(|f| match f {
+                ObjectField::Pair(Expr::StringLit(k, _), v) => Some((k, v)),
+                _ => None,
+            })
+            .collect();
+        // Each value is checked against a type once, however many records declare it.
+        let mut checked: Vec<(usize, Type, bool)> = Vec::new();
+        let mut shared: IndexMap<String, Vec<Type>> = IndexMap::new();
+        for (record, _) in records {
+            let fits = values.iter().enumerate().all(|(at, (key, value))| {
+                let Some(want) = record.get(*key) else { return true };
+                if let Some((.., fits)) = checked.iter().find(|(i, ty, _)| *i == at && ty == want) {
+                    return *fits;
+                }
+                let snapshot = self.checker_state_snapshot();
+                let fits = self.check_expr(value, want).is_ok_and(|typed| self.types_compatible(&typed.ty(), want));
+                self.restore_checker_state(snapshot);
+                checked.push((at, want.clone(), fits));
+                fits
+            });
+            if !fits {
+                continue;
+            }
+            for (key, _) in &values {
+                let Some(want) = record.get(*key) else { continue };
+                let types = shared.entry((*key).clone()).or_default();
+                if !types.contains(want) {
+                    types.push(want.clone());
+                }
+            }
+        }
+        (!shared.is_empty()).then(|| {
+            shared.into_iter().map(|(key, types)| (key, Type::flatten_union(types))).collect()
+        })
+    }
+
     /// The value written for a record field declared as `want`, and the type the literal records
     /// for that field. `sealed` says the literal is being built as a packed record.
     fn check_record_field(&mut self, value: &Expr, want: &Type, sealed: bool) -> Result<(TypedExpr, Type), Diagnostic> {
@@ -5406,8 +5459,9 @@ impl Checker {
                 // EXPECTED field type too: a `true` for a `Boolean | Null` field must not make
                 // the literal a `{ Boolean }` struct, whose layout differs from the declared one.
                 || (sealed && (want.is_sealed_heap_field() || want.is_sealed_tagged_field()))
-                // A record for a `R | Null` field keeps that type: the field is read back as `R`.
-                || (!sealed && matches!(want, Type::Union(_)) && want.union_keeps_record_packed(&typed_val.ty())));
+                // A literal's field is of the type declared for it, not of the value it starts with:
+                // a `"c"` for a `String | Null` field must not refuse a later `null`.
+                || (!sealed && matches!(want, Type::Union(_))));
         let field_ty = if use_want { want.clone() } else { typed_val.ty() };
         Ok((typed_val, field_ty))
     }
