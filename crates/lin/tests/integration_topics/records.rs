@@ -13948,3 +13948,72 @@ if di != null then print(toString(di["tag"]))
         assert_eq!(out, [put.trim_matches('"'), was.trim_matches('"')], "{narrow}");
     }
 }
+
+// The records a chain of field reads passes through are borrowed from the value it starts at.
+
+const CHAIN_SRC: &str = r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+
+type City = { "name": String, "zip": Int32 | Null }
+type Address = { "city": City | Null }
+type User = { "address": Address | Null }
+
+val make = (i: Int32): User =>
+  { "address": if i % 4 == 0 then null else { "city": if i % 3 == 0 then null else { "name": "c${i}", "zip": i } } }
+
+val show = (u: User): String => "${toString(u["address"]["city"]["name"])}/${toString(u["address"]["city"]["zip"])}"
+
+val fixed: User = make(1)
+var global: User = make(2)
+
+val roots = (i: Int32) =>
+  val param = make(i)
+  print(show(param))
+  print(toString(make(i)["address"]["city"]["name"]))
+  var local = make(i)
+  val first = local["address"]["city"]["name"]
+  local = make(i + 1)
+  print("${toString(first)} ${toString(local["address"]["city"]["name"])}")
+  var held = make(i)
+  val swap = () =>
+    held = make(i + 2)
+    return 0
+  val before = held["address"]["city"]["name"]
+  swap()
+  print("${toString(before)} ${toString(held["address"]["city"]["name"])}")
+  print("${toString(fixed["address"]["city"]["name"])} ${toString(global["address"]["city"]["name"])}")
+  val kept = global["address"]["city"]["name"]
+  global = make(i + 3)
+  print("${toString(kept)} ${toString(global["address"]["city"]["name"])}")
+  val users = [make(i), make(i + 1)]
+  users.for(u => print(toString(u["address"]["city"]["name"])))
+  val there = async(() => toString(param["address"]["city"]["name"]))
+  print(there.await())
+  return 0
+
+range(0, 6).for(i => roots(i))
+"##;
+
+#[test]
+fn test_a_chain_of_field_reads_borrows_the_records_it_passes_through() {
+    let plain = run(CHAIN_SRC);
+    assert_eq!(&plain[..2], &["null/null", "null"]);
+    assert_eq!(run_rc_exact(CHAIN_SRC), plain);
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(CHAIN_SRC, None, true, true, true, env) {
+            assert_eq!(out, plain);
+        }
+    }
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+type Address = { "city": { "zip": Int32 } | Null }
+type User = { "address": Address | Null }
+val zip = (u: User): Int32 => u["address"]["city"]["zip"] ?? 1
+print(zip({ "address": null }))
+"#,
+    );
+    let body = ir_function(&ir, "zip");
+    assert!(!body.contains("rcret") && !body.contains("srel_"), "an intermediate record was counted:\n{body}");
+}

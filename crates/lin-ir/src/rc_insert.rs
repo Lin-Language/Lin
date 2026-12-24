@@ -1142,6 +1142,89 @@ pub(crate) fn may_change_container(func: &LinFunction, writes: &crate::rc_elide:
     }
 }
 
+/// The phis of a chain of field reads that are only passed through: `(phi, field read)` where the phi
+/// joins that read with `null` (`a["b"]` of a nullable `a`), and the phi itself is only tested against
+/// `null` and read by the next field, straight away, with nothing else run in between.
+fn borrowed_chain_links(func: &LinFunction) -> Vec<(Temp, Temp)> {
+    let mut out = Vec::new();
+    for block in &func.blocks {
+        for i in &block.instructions {
+            let Instruction::Phi { dst, incomings, .. } = i else { continue };
+            // the field read is the last thing its block does before joining
+            let read = incomings.iter().find_map(|(t, from)| {
+                let last = func.block(*from)?.instructions.iter().rev().find(|i| !matches!(i, Instruction::Const { .. } | Instruction::DebugDeclare { .. }))?;
+                matches!(last, Instruction::FieldGet { dst, .. } if dst == t).then_some(*t)
+            });
+            let Some(read) = read else { continue };
+            if only_passed_through(func, block, *dst) {
+                out.push((*dst, read));
+            }
+        }
+    }
+    out
+}
+
+fn chain_incomings(func: &LinFunction, phi: Temp) -> Option<Vec<Temp>> {
+    let found = func.blocks.iter().flat_map(|b| b.instructions.iter()).find_map(|i| match i {
+        Instruction::Phi { dst, incomings, .. } if *dst == phi => Some(incomings),
+        _ => None,
+    })?;
+    Some(found.iter().map(|(t, _)| *t).collect())
+}
+
+/// Whether every use of `value`, defined by a phi of `block`, is a `null` test or a field read of it in
+/// that block or one only it leads to, with nothing but tests and constants before it, and at least one
+/// is a field read.
+fn only_passed_through(func: &LinFunction, block: &BasicBlock, value: Temp) -> bool {
+    let near_blocks: Vec<&BasicBlock> = std::iter::once(block)
+        .chain(successors(&block.terminator).into_iter().filter_map(|s| {
+            (func.blocks.iter().filter(|b| successors(&b.terminator).contains(&s)).count() == 1).then(|| func.block(s)).flatten()
+        }))
+        .collect();
+    // the value and the other names it is read under
+    let mut names = vec![value];
+    for i in near_blocks.iter().flat_map(|b| b.instructions.iter()) {
+        if let Instruction::Coerce { dst, src, from_ty, to_ty } = i {
+            if names.contains(src) && is_alias_coerce(func, *src, from_ty, to_ty) {
+                names.push(*dst);
+            }
+        }
+    }
+    let field_of = |i: &Instruction| matches!(i, Instruction::FieldGet { object, .. } if names.contains(object));
+    let passes = |i: &Instruction| match i {
+        Instruction::Binary { op: Op::Eq | Op::NotEq, lhs, rhs, .. } => [lhs, rhs].iter().any(|t| is_null_const(func, **t)),
+        Instruction::IsType { ty: Type::Null, .. } => true,
+        Instruction::Coerce { dst, .. } => names.contains(dst),
+        _ => false,
+    };
+    let mut read = false;
+    for b in &func.blocks {
+        if crate::liveness::terminator_uses(&b.terminator).iter().any(|t| names.contains(t)) {
+            return false;
+        }
+        let near = near_blocks.iter().any(|n| n.id == b.id);
+        let mut undisturbed = true;
+        for i in &b.instructions {
+            let used = crate::liveness::instr_use_def(i).0.iter().any(|t| names.contains(t))
+                || matches!(i, Instruction::Phi { incomings, .. } if incomings.iter().any(|(t, _)| names.contains(t)));
+            if used {
+                if !(near && undisturbed && (passes(i) || field_of(i))) {
+                    return false;
+                }
+                read |= field_of(i);
+            }
+            undisturbed &= passes(i)
+                || field_of(i)
+                || matches!(i, Instruction::Phi { .. } | Instruction::Const { .. } | Instruction::DebugDeclare { .. });
+        }
+    }
+    read
+}
+
+fn is_null_const(func: &LinFunction, t: Temp) -> bool {
+    func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, Instruction::Const { dst, val: Const::Null } if *dst == t))
+}
+
 /// Whether `container` is a record no instruction of the program can write a field of (`immut`) and whose own
 /// lifetime depends on no other container: a parameter, a record literal of this function, an immutable module
 /// `val`, or a field read out of such a record. A slot of it then holds its value for as long as the function can
@@ -2787,6 +2870,24 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             mark(c, "not single-def");
         }
     }
+    // An intermediate record of `a["b"]["c"]` is a view, like the field it is read from.
+    for (dst, parent) in borrowed_chain_links(func) {
+        let (Some(c), Some(incomings)) = (cls(dst), chain_incomings(func, dst)) else { continue };
+        let mut of = BTreeSet::new();
+        let viewed = incomings.iter().all(|t| match (cls(*t), t == &parent) {
+            (Some(i), true) => classes[i].ok() && matches!(classes[i].def, Some(Def::View(_))) && {
+                of.extend(classes[i].parent);
+                true
+            },
+            (i, false) => i.is_none_or(|i| classes[i].immortal()),
+            (None, true) => false,
+        });
+        if viewed && of.len() == 1 && classes[c].ok() && !classes[c].is_union && classes[c].def == Some(Def::Phi) {
+            let parent = of.into_iter().next().expect("one parent");
+            classes[c].def = Some(Def::View(incomings[0]));
+            classes[c].parent = Some(parent);
+        }
+    }
     if let Some(k) = knobs().classes {
         for (i, c) in classes.iter_mut().enumerate() {
             if i >= k {
@@ -3133,10 +3234,19 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             Terminator::Jump(s) => {
                 if let Some(sb) = func.block(*s) {
                     for i in sb.instructions.iter().take_while(|i| matches!(i, Instruction::Phi { .. })) {
-                        if let Instruction::Phi { incomings, .. } = i {
+                        if let Instruction::Phi { dst, incomings, .. } = i {
+                            // a phi that is a view takes nothing: its incomings are only read
+                            let view = cls(*dst).is_some_and(|c| matches!(classes[c].def, Some(Def::View(_))));
                             for (t, p) in incomings {
-                                if *p == b.id {
+                                if *p != b.id {
+                                    continue;
+                                }
+                                if !view {
                                     add(*t, &mut te);
+                                } else if let Some(c) = cls(*t) {
+                                    if classes[c].ok() && !classes[c].immortal() && !te.borrow.iter().any(|(x, _)| *x == c) {
+                                        te.borrow.push((c, *t));
+                                    }
                                 }
                             }
                         }
