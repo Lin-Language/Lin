@@ -732,7 +732,7 @@ impl Checker {
     /// The type an `is` test has proven of the `AnyVal` variable `expr` that makes it usable as
     /// `target`, where an unchecked `AnyVal` is refused for `target`.
     pub(crate) fn proven_as(&self, expr: &Expr, target: &Type) -> Option<Type> {
-        let Expr::Ident(name, _) = expr else { return None };
+        let Expr::Ident(name, _) = expr else { return self.proven_field_as(expr, target) };
         let info = self.env.lookup(name)?;
         if let Some(variant) = self.tested_variant_as(name, &info.ty, target) {
             return Some(variant);
@@ -761,6 +761,38 @@ impl Checker {
                 })
             })
             .cloned()
+    }
+
+    /// [`Self::proven_as`] for a field read `x["f"]..` of a proven `AnyVal` variable `x`: the type
+    /// proven of `x`, where the field it declares fits `target`.
+    fn proven_field_as(&self, expr: &Expr, target: &Type) -> Option<Type> {
+        let (name, path) = field_path(expr)?;
+        let info = self.env.lookup(name)?;
+        if !info.ty.is_any_val()
+            || (self.types_compatible(&info.ty, target) && !crate::compat::holds_unconverted_list(target, Some(&self.env)))
+        {
+            return None;
+        }
+        info.proven
+            .iter()
+            .find(|proven| {
+                path.iter()
+                    .try_fold((*proven).clone(), |ty, field| self.declared_field(&ty, field))
+                    .is_some_and(|ty| !crate::compat::mentions_anyval_or_typevar(&ty, Some(&self.env)) && self.types_compatible(&ty, target))
+            })
+            .cloned()
+    }
+
+    fn declared_field(&self, ty: &Type, field: &str) -> Option<Type> {
+        match self.resolve_named_body(ty).unwrap_or_else(|| ty.clone()) {
+            Type::Object { fields, .. } => fields.get(field).cloned(),
+            Type::Map { value, .. } => Some(Type::flatten_union(vec![*value, Type::Null])),
+            Type::Union(members) => {
+                let fields: Option<Vec<Type>> = members.iter().map(|m| self.declared_field(m, field)).collect();
+                fields.map(Type::flatten_union)
+            }
+            _ => None,
+        }
     }
 
     /// The variant an `if` test named of the sum variable `name`, where `target` takes that variant
@@ -821,12 +853,18 @@ impl Checker {
     /// Check the proven variable `expr` against `target` with the variable narrowed to `proven` for
     /// this use, so it is read exactly as a `match ... is` arm reads it.
     pub(crate) fn check_proven(&mut self, expr: &Expr, proven: Type, target: &Type) -> Result<TypedExpr, Diagnostic> {
-        let Expr::Ident(name, _) = expr else { return self.check_expr(expr, target) };
+        let name = match expr {
+            Expr::Ident(name, _) => name.as_str(),
+            _ => match field_path(expr) {
+                Some((name, _)) => name,
+                None => return self.check_expr(expr, target),
+            },
+        };
         let Some(info) = self.env.lookup(name) else { return self.check_expr(expr, target) };
         let (slot, mutable) = (info.slot, info.mutable);
         let declared = info.declared_ty.clone().unwrap_or_else(|| info.ty.clone());
         self.env.push_scope();
-        self.env.define_narrowed(name.clone(), proven, slot, mutable, declared);
+        self.env.define_narrowed(name.to_string(), proven, slot, mutable, declared);
         let typed = self.check_expr(expr, target);
         self.env.pop_scope();
         typed
@@ -1433,7 +1471,10 @@ impl Checker {
             {
                 let in_tail = self.in_tail_position;
                 self.in_tail_position = false;
-                let typed_cond = self.check_expr(condition, &Type::Bool)?;
+                let typed_cond = self.check_expr(condition, &Type::Bool).map_err(|mut error| {
+            Self::add_condition_help(condition, &mut error);
+            error
+        })?;
                 self.in_tail_position = in_tail;
                 let consumed_before = self.consumed_streams.clone();
                 let narrowing_facts = self.compound_condition_narrowings(condition);
@@ -1945,12 +1986,8 @@ impl Checker {
             ));
         }
         let ty = self.env.effective_type(name).ok_or_else(|| {
-            let all_names = self.env.all_names();
-            let suggestion = lin_common::closest_match(name, all_names.into_iter(), 2);
             let mut diag = Diagnostic::error(span, format!("Undefined variable '{}'", name));
-            if let Some(s) = suggestion {
-                diag = diag.with_help(format!("did you mean '{}'?", s));
-            }
+            diag.help = self.undefined_name_help(name, None);
             diag
         })?;
         let ty = match ty {
@@ -2203,6 +2240,9 @@ impl Checker {
             // and maps from the runtime's `AnyVal` results (`"headers": r["headers"]`), which the
             // record-field and `AnyVal -> { K: V }` rules would otherwise reject.
             Type::TypeVar(n) if *n == u32::MAX && !self.lenient_json => Type::TypeVar(u32::MAX),
+            // A read of a `T` is dynamic, as on `AnyVal` (spec §5.6): the body can say nothing
+            // of what it yields.
+            Type::TypeVar(n) if crate::compat::is_rigid_type_param(*n) => Type::TypeVar(u32::MAX),
             Type::TypeVar(_) => self.env.fresh_type_var(),
             Type::Union(variants) => {
                 // Peel Null out, compute result type for the non-null variants, then add Null back.
@@ -2706,6 +2746,9 @@ impl Checker {
             // and maps from the runtime's `AnyVal` results (`"headers": r["headers"]`), which the
             // record-field and `AnyVal -> { K: V }` rules would otherwise reject.
             Type::TypeVar(n) if *n == u32::MAX && !self.lenient_json => Type::TypeVar(u32::MAX),
+            // A read of a `T` is dynamic, as on `AnyVal` (spec §5.6): the body can say nothing
+            // of what it yields.
+            Type::TypeVar(n) if crate::compat::is_rigid_type_param(*n) => Type::TypeVar(u32::MAX),
             Type::TypeVar(_) => self.env.fresh_type_var(),
             Type::Union(variants) => {
                 // A Named alias resolving to a union (e.g. `type Ast = Num | BinOp`). Mirror the
@@ -3451,7 +3494,10 @@ impl Checker {
         // Condition is not in tail position; branches inherit it.
         let in_tail = self.in_tail_position;
         self.in_tail_position = false;
-        let typed_cond = self.check_expr(condition, &Type::Bool)?;
+        let typed_cond = self.check_expr(condition, &Type::Bool).map_err(|mut error| {
+            Self::add_condition_help(condition, &mut error);
+            error
+        })?;
         self.in_tail_position = in_tail;
         // Affine branch merge (streams brief §7): each branch starts from the consumed set as it
         // was BEFORE the `if`; afterwards a Stream is consumed if it was consumed in EITHER branch
@@ -5946,6 +5992,18 @@ pub(crate) fn expected_pushes_scalar_width(ty: &Type) -> bool {
 
 /// True if `ty` is the `AnyVal` dynamic top type (`TypeVar(u32::MAX)`). A value of this type is
 /// accept-any in checked branch/arm position (see `check_branch_against`).
+/// The variable and literal keys of a read `x["a"]["b"]`.
+pub(crate) fn field_path(expr: &Expr) -> Option<(&str, Vec<&str>)> {
+    let Expr::Index { object, key, .. } = expr else { return None };
+    let Expr::StringLit(key, _) = key.as_ref() else { return None };
+    let (name, mut path) = match object.as_ref() {
+        Expr::Ident(name, _) => (name.as_str(), Vec::new()),
+        other => field_path(other)?,
+    };
+    path.push(key.as_str());
+    Some((name, path))
+}
+
 pub(crate) fn is_any_val(ty: &Type) -> bool {
     matches!(ty, Type::TypeVar(n) if *n == u32::MAX)
 }

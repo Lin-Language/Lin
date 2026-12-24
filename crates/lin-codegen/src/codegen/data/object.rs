@@ -1876,7 +1876,17 @@ impl<'ctx> Codegen<'ctx> {
                         self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
                         (v, fty.clone(), true)
                     }
-                    // Scalar field (Int*/UInt*/Float*/Bool): `lin_record_read_i64`, no allocation.
+                    FieldSlot::Scalar if matches!(fty, Type::Float32 | Type::Float64) => {
+                        let value = self.builder.call(self.rt.record_read_f64, &[(*sealed_ptr).into(), key_str.into()], "sproj_rf64")
+                            .try_as_basic_value().unwrap_basic().into_float_value();
+                        let value = if matches!(fty, Type::Float32) {
+                            self.builder.float_trunc(value, self.context.f32_type(), "sproj_f32").into()
+                        } else {
+                            value.into()
+                        };
+                        (value, fty.clone(), false)
+                    }
+                    // Scalar field (Int*/UInt*/Bool): `lin_record_read_i64`, no allocation.
                     FieldSlot::Scalar => {
                         let raw_i64 = self.builder.call(self.rt.record_read_i64, &[(*sealed_ptr).into(), key_str.into()], "sproj_ri64")
                             .try_as_basic_value().unwrap_basic().into_int_value();

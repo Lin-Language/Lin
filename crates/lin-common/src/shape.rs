@@ -19,6 +19,9 @@ pub const UNDESCRIBED: u32 = 256;
 pub const OPAQUE: u32 = 512;
 /// The shape is a tuple's own. Its storage may still be repacked as its members allow.
 pub const TUPLE: u32 = 1024;
+/// Only particular strings or numbers are accepted, which the other bits cannot state: a container
+/// is within such a shape only where it was declared with that very type.
+pub const LITERAL: u32 = 2048;
 
 /// A number of any kind: a whole decimal may go into an integer, and any integer into a decimal.
 pub const NUMBER: u32 = INT | FLOAT;
