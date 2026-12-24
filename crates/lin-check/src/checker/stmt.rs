@@ -399,7 +399,9 @@ impl Checker {
                 // `TypedExpr::Function.name`) must be unique; the `TypedStmt::Val.name` — used for
                 // cross-module exports and DWARF — stays the source name.
                 if let Some(bn) = binding_name {
-                    if self.env.is_overloaded(bn) {
+                    // An export is known to importers by its source name unless the module
+                    // defines several, so an import of the same name must not mangle it.
+                    if self.env.has_local_overloads(bn) {
                         if let (TypedExpr::Function { name, .. }, Type::Function { params, .. }) =
                             (&mut typed_value, &ty)
                         {

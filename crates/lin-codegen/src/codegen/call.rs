@@ -629,6 +629,7 @@ impl<'ctx> Codegen<'ctx> {
                     } else {
                         self.llvm_type(ret).fn_type(&llvm_params, false)
                     };
+                    self.forward_syms.insert(symbol.clone());
                     self.module.add_function(&symbol, fn_ty, None)
                 });
                 self.boxed_abi_wrapper_ret(entry, Some(ret), Some(&params[..arity])).as_global_value().as_pointer_value()
