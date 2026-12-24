@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use indexmap::IndexMap;
 use lin_common::Span;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -5,7 +6,8 @@ use crate::types::Type;
 
 #[derive(Debug, Clone)]
 pub struct TypeEnv {
-    scopes: Vec<Scope>,
+    /// Shared between an env and its copies; a scope is copied when one of them first writes to it.
+    scopes: Vec<Arc<Scope>>,
     pub type_decls: IndexMap<String, TypeDecl>,
     next_slot: usize,
     next_type_var: u32,
@@ -101,9 +103,9 @@ impl TypeEnv {
 
     pub fn new() -> Self {
         Self {
-            scopes: vec![Scope {
+            scopes: vec![Arc::new(Scope {
                 bindings: IndexMap::new(),
-            }],
+            })],
             type_decls: IndexMap::new(),
             next_slot: 0,
             next_type_var: 0,
@@ -114,9 +116,9 @@ impl TypeEnv {
     }
 
     pub fn push_scope(&mut self) {
-        self.scopes.push(Scope {
+        self.scopes.push(Arc::new(Scope {
             bindings: IndexMap::new(),
-        });
+        }));
     }
 
     /// Whether the innermost scope binds `name`.
@@ -157,7 +159,7 @@ impl TypeEnv {
             overloads: Vec::new(),
             same_record: false,
         };
-        self.scopes.last_mut().unwrap().bindings.insert(name, info);
+        self.innermost().bindings.insert(name, info);
     }
 
     /// Shadow `name` with the same type, recording what an `is` test has proven of its value.
@@ -166,16 +168,13 @@ impl TypeEnv {
         let mut info = old.clone();
         info.declared_ty = Some(info.declared_ty.unwrap_or_else(|| info.ty.clone()));
         info.proven.extend(types);
-        self.scopes.last_mut().unwrap().bindings.insert(name.to_string(), info);
+        self.innermost().bindings.insert(name.to_string(), info);
     }
 
     /// Mark the binding `name` (the innermost one) as kept as the same record by a structural `is` test.
     pub fn mark_same_record(&mut self, name: &str) {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(info) = scope.bindings.get_mut(name) {
-                info.same_record = true;
-                return;
-            }
+        if let Some(info) = self.binding_mut(name) {
+            info.same_record = true;
         }
     }
 
@@ -183,7 +182,10 @@ impl TypeEnv {
     /// recording what changed so `end_branch` can undo it for a sibling branch.
     pub fn widen_slot(&mut self, slot: usize) {
         for (idx, scope) in self.scopes.iter_mut().enumerate() {
-            for (name, info) in scope.bindings.iter_mut() {
+            if !scope.bindings.values().any(|i| i.slot == slot && i.declared_ty.is_some()) {
+                continue;
+            }
+            for (name, info) in Arc::make_mut(scope).bindings.iter_mut() {
                 if info.slot != slot {
                     continue;
                 }
@@ -222,7 +224,7 @@ impl TypeEnv {
             if idx < depth {
                 killed.push(old.slot);
                 if let Some(scope) = self.scopes.get_mut(idx) {
-                    scope.bindings.insert(name, old);
+                    Arc::make_mut(scope).bindings.insert(name, old);
                 }
             }
         }
@@ -267,7 +269,7 @@ impl TypeEnv {
             overloads: Vec::new(),
             same_record: false,
         };
-        self.scopes.last_mut().unwrap().bindings.insert(name, info);
+        self.innermost().bindings.insert(name, info);
         slot
     }
 
@@ -283,7 +285,7 @@ impl TypeEnv {
     pub fn define_fn_overload(&mut self, name: String, ty: Type, def_span: Option<Span>) -> (usize, bool) {
         let slot = self.next_slot;
         self.next_slot += 1;
-        let scope = self.scopes.last_mut().unwrap();
+        let scope = self.innermost();
         if let Some(existing) = scope.bindings.get_mut(&name) {
             // Only extend an existing *function* binding into an overload set. A non-function
             // binding of the same name in this scope is overwritten (ordinary shadowing) below.
@@ -330,8 +332,9 @@ impl TypeEnv {
 
     /// Update the type of the overload entry (primary or alternate) identified by `slot`.
     pub fn update_overload_type(&mut self, slot: usize, ty: Type) {
-        for scope in self.scopes.iter_mut().rev() {
-            for info in scope.bindings.values_mut() {
+        let holds = |i: &VarInfo| i.slot == slot || i.overloads.iter().any(|a| a.slot == slot);
+        if let Some(scope) = self.scopes.iter_mut().rev().find(|s| s.bindings.values().any(holds)) {
+            for info in Arc::make_mut(scope).bindings.values_mut() {
                 if info.slot == slot {
                     info.ty = ty;
                     return;
@@ -346,6 +349,16 @@ impl TypeEnv {
         }
     }
 
+    fn innermost(&mut self) -> &mut Scope {
+        Arc::make_mut(self.scopes.last_mut().unwrap())
+    }
+
+    /// The innermost binding of `name`, to be written.
+    fn binding_mut(&mut self, name: &str) -> Option<&mut VarInfo> {
+        let scope = self.scopes.iter_mut().rev().find(|s| s.bindings.contains_key(name))?;
+        Arc::make_mut(scope).bindings.get_mut(name)
+    }
+
     pub fn lookup(&self, name: &str) -> Option<&VarInfo> {
         for scope in self.scopes.iter().rev() {
             if let Some(info) = scope.bindings.get(name) {
@@ -357,29 +370,20 @@ impl TypeEnv {
 
     /// Update the declared type of an existing binding (used for forward-declared functions).
     pub fn update_type(&mut self, name: &str, ty: Type) {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(info) = scope.bindings.get_mut(name) {
-                info.ty = ty;
-                return;
-            }
+        if let Some(info) = self.binding_mut(name) {
+            info.ty = ty;
         }
     }
 
     pub fn narrow(&mut self, name: &str, narrowed: Type) {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(info) = scope.bindings.get_mut(name) {
-                info.narrowed_ty = Some(narrowed);
-                return;
-            }
+        if let Some(info) = self.binding_mut(name) {
+            info.narrowed_ty = Some(narrowed);
         }
     }
 
     pub fn clear_narrowing(&mut self, name: &str) {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(info) = scope.bindings.get_mut(name) {
-                info.narrowed_ty = None;
-                return;
-            }
+        if let Some(info) = self.binding_mut(name) {
+            info.narrowed_ty = None;
         }
     }
 
@@ -505,5 +509,28 @@ mod decl_scope_tests {
         assert!(env.lookup_type("T").is_none());
         env.define_foreign_decl("T@1", &[], &Type::Str);
         assert!(matches!(env.lookup_type("T@1").unwrap().body, Type::Int32));
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::TypeEnv;
+    use crate::types::Type;
+
+    #[test]
+    fn a_write_to_a_copy_of_an_env_leaves_the_original() {
+        let mut env = TypeEnv::new();
+        let slot = env.define("x".to_string(), Type::Int32, false);
+        env.push_scope();
+        let mut copy = env.clone();
+        copy.narrow("x", Type::Str);
+        copy.update_type("x", Type::Bool);
+        copy.define("y".to_string(), Type::Str, false);
+        copy.update_overload_type(slot, Type::Null);
+        assert_eq!(env.effective_type("x"), Some(Type::Int32));
+        assert_eq!(env.effective_type("y"), None);
+        assert_eq!(copy.effective_type("x"), Some(Type::Str));
+        env.narrow("x", Type::Float64);
+        assert_eq!(copy.effective_type("x"), Some(Type::Str));
     }
 }

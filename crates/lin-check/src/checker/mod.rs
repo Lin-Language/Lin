@@ -491,8 +491,7 @@ impl Checker {
                 lin_parse::ast::TypeExpr::Object(f, _) => !f.is_empty(),
                 lin_parse::ast::TypeExpr::Intersection(..) => true,
                 lin_parse::ast::TypeExpr::Generic(..) => {
-                    let env = self.env.clone();
-                    matches!(self.resolve_type_with_number_in(leaf, &env), Ok(Type::Object { sealed: false, ref fields, .. }) if !fields.is_empty())
+                    matches!(self.resolve_type_with_number(leaf), Ok(Type::Object { sealed: false, ref fields, .. }) if !fields.is_empty())
                 }
                 _ => false,
             };
