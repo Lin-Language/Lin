@@ -684,3 +684,40 @@ print(v)
         assert!(warnings.contains("may pass a copy of `g`"), "{other}: {warnings}");
     }
 }
+
+/// A record in a `T | Null` union whose variant holds a literal-union field is the sum's node or a
+/// record, by how it was made: a write after narrowing may reach it, so it warns and is not refused.
+#[test]
+fn test_a_write_to_a_narrowed_nullable_sum_variant_with_a_literal_field_is_warned_about() {
+    let forms = [
+        "  val m: R[] = [g]\n  val d = m[0]\n  d[\"u\"] = NEW\n",
+        "  val m: { String: R } = { \"k\": g }\n  val d = m[\"k\"]\n  if d != null then\n    d[\"u\"] = NEW\n",
+        "  set(g)\n",
+        "  val a: AnyVal = g\n  a[\"u\"] = NEW\n",
+    ];
+    for (field, old, new, printed) in
+        [("1 | 2", "2", "1", "1"), ("\"x\" | \"y\"", "\"y\"", "\"x\"", "x")]
+    {
+        for form in forms {
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+type R = {{ "type": "r", "u": {field}, "next": T | Null }}
+type L = {{ "type": "l", "n": Int32 }}
+type T = L | R
+val set = (r: R): Null => r["u"] = {new}
+val h: (T | Null)[] = [{{ "type": "r", "u": {old}, "next": null }}]
+val g = h[0]
+if g is R then
+{}  print(g["u"])
+val last = h[0]
+if last is R then
+  print(last["u"])
+"#,
+                form.replace("NEW", new)
+            );
+            let (ok, text) = check(&src);
+            assert!(ok && text.contains("may"), "expected a warning only for:\n{src}\ngot: {text}");
+            assert_eq!(run(&src), &[printed, printed], "{src}");
+        }
+    }
+}
