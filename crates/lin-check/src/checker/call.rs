@@ -1153,7 +1153,21 @@ impl Checker {
                         typed_args.push(typed);
                     }
                     self.in_tail_position = prev_tail;
-                    let result_type = if self.lenient_json { self.env.fresh_type_var() } else { ret.as_ref().clone() };
+                    let result_type = if partial && func_ty.is_opaque_function() {
+                        Type::opaque_function()
+                    } else if partial && typed_args.len() < params.len() {
+                        Type::Function {
+                            params: params[typed_args.len()..].to_vec(),
+                            ret: ret.clone(),
+                            required: required.saturating_sub(typed_args.len()),
+                            lset: crate::types::LambdaSet::Top,
+                            opaque: false,
+                        }
+                    } else if self.lenient_json {
+                        self.env.fresh_type_var()
+                    } else {
+                        ret.as_ref().clone()
+                    };
                     return Ok(TypedExpr::Call {
                         func: Box::new(typed_func),
                         args: typed_args,

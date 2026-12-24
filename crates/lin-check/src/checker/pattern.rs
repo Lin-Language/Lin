@@ -687,6 +687,48 @@ impl Checker {
         None
     }
 
+    /// The slot an object destructure fills with the fields it does not name, and the statement that
+    /// then binds `name`. The rest of a record or map is an `AnyVal`, except where what is left holds
+    /// functions, which no `AnyVal` can: there it keeps the type of those fields.
+    pub(crate) fn define_object_rest(
+        &mut self,
+        name: &str,
+        object: &Type,
+        named: &[(String, usize, Type)],
+        span: Span,
+    ) -> (usize, Option<TypedStmt>) {
+        let any = Type::TypeVar(u32::MAX);
+        let holds_function = |checker: &Self, t: &Type| !checker.types_compatible(t, &any);
+        let declared = crate::compat::record_bound_of(object);
+        let precise = match declared.as_ref().unwrap_or(object) {
+            Type::Object { fields, .. } => {
+                let left: indexmap::IndexMap<String, Type> = fields
+                    .iter()
+                    .filter(|(k, _)| !named.iter().any(|(n, ..)| n == *k))
+                    .map(|(k, t)| (k.clone(), t.clone()))
+                    .collect();
+                left.values()
+                    .any(|t| holds_function(self, t))
+                    .then(|| Type::Object { fields: left, sealed: false, name: None })
+            }
+            Type::Map { value, .. } => holds_function(self, value).then(|| object.clone()),
+            _ => None,
+        };
+        let Some(ty) = precise else {
+            return (self.env.define(name.to_string(), any, false), None);
+        };
+        let raw = self.env.define("__destr_rest".to_string(), any.clone(), false);
+        let slot = self.env.define_at(name.to_string(), ty.clone(), false, Some(span));
+        let value = TypedExpr::Coerce {
+            expr: Box::new(TypedExpr::LocalGet { slot: raw, ty: any.clone(), span }),
+            from: any,
+            to: ty.clone(),
+            span,
+        };
+        let bind = TypedStmt::Val { slot, name: Some(name.to_string()), value, ty, annotated: false, span };
+        (raw, Some(bind))
+    }
+
     pub(crate) fn bind_pattern(
         &mut self,
         pattern: &Pattern,

@@ -6290,3 +6290,41 @@ fn test_calling_a_value_read_from_a_generic() {
         assert!(stderr.contains("used as Function"), "{argument}: {stderr}");
     }
 }
+
+/// An object rest and a partial application that hold functions are typed as holding them, so they
+/// can still be called now that an `AnyVal` cannot be.
+#[test]
+fn test_functions_left_in_an_object_rest_or_a_partial_application_are_still_callable() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type R = { "a": Int32, "f": (Int32) => Int32 }
+val inc = (n: Int32): Int32 => n + 1
+val byVal = (r: R): Int32 =>
+  val { a, ...rest } = r
+  return rest["f"](a)
+val byParam = ({ a, ...rest }: R): Int32 => rest["f"](a)
+val byMatch = (r: R): Int32 =>
+  match r
+    is { a, ...rest } => rest["f"](a)
+    else => 0
+val byMap = (m: { String: (Int32) => Int32 }): Int32 =>
+  val { a, ...rest } = m
+  val g = rest["b"]
+  return if g != null then g(1) else 0
+print(toString(byVal({ "a": 1, "f": inc })))
+print(toString(byParam({ "a": 2, "f": inc })))
+print(toString(byMatch({ "a": 3, "f": inc })))
+print(toString(byMap({ "a": inc, "b": inc })))
+val g = (a: AnyVal, b: AnyVal): AnyVal => "${toString(a)} ${toString(b)}"
+val p = g(1,)
+print(toString(p(2)))
+val f: Function = g
+val q = f(3,)
+print(toString(q(4)))
+val three = (a: AnyVal, b: AnyVal, c: AnyVal): AnyVal => c
+val r = three(1,)
+val s = r(2,)
+print(toString(s(3)))
+"#);
+    assert_eq!(out, ["2", "3", "4", "2", "1 2", "3 4", "3"]);
+}

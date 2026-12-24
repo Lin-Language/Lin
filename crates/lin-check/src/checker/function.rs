@@ -393,11 +393,12 @@ impl Checker {
                     };
                     typed_fields.push((key, fslot, field_ty));
                 }
+                let mut rest_bind = None;
                 let rest_slot = obj_rest.as_ref().map(|rest_name| {
                     self.check_shadowing(rest_name, span);
-                    // KEEP: the rest `...x` of an object destructure collects all remaining fields
-                    // as an open record whose shape is statically unknown → AnyVal is correct here.
-                    self.env.define(rest_name.clone(), Type::TypeVar(u32::MAX), false)
+                    let (slot, bind) = self.define_object_rest(rest_name, value_ty, &typed_fields, span);
+                    rest_bind = bind;
+                    slot
                 });
                 out.push(TypedStmt::Destructure {
                     obj_slot: value_slot,
@@ -407,6 +408,7 @@ impl Checker {
                     rest: rest_slot,
                     span,
                 });
+                out.extend(rest_bind);
                 for (s, pat, ty) in nested {
                     self.bind_destructure_param(&pat, s, &ty, span, out)?;
                 }

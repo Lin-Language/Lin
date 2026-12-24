@@ -286,9 +286,11 @@ impl Checker {
                             typed_fields.push((key, slot, field_ty));
                         }
                         // Bind the rest slot if present
+                        let mut extra = Vec::new();
                         let rest_slot = if let Some(rest_name) = obj_rest {
                             self.check_shadowing(rest_name, *span);
-                            let slot = self.env.define(rest_name.clone(), Type::TypeVar(u32::MAX), false);
+                            let (slot, bind) = self.define_object_rest(rest_name, &ty, &typed_fields, *span);
+                            extra.extend(bind);
                             Some(slot)
                         } else {
                             None
@@ -301,7 +303,6 @@ impl Checker {
                             rest: rest_slot,
                             span: *span,
                         };
-                        let mut extra = Vec::new();
                         for (s, pat, nty) in nested {
                             self.bind_destructure_param(&pat, s, &nty, *span, &mut extra)?;
                         }
