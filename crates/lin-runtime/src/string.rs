@@ -1349,6 +1349,22 @@ pub unsafe extern "C-unwind" fn lin_string_char_code(s: *const LinString, index:
     st.chars().nth(idx as usize).map(|c| c as i32).unwrap_or(-1)
 }
 
+/// Whether every index in `start..end` can be read straight from the string's bytes: it is all ASCII
+/// and the range is inside it. Scanning the string to find out is worth it when the loop asking reads
+/// a good part of it.
+#[no_mangle]
+pub unsafe extern "C" fn lin_string_ascii_covers(s: *const LinString, start: i32, end: i32) -> bool {
+    // An empty range reads nothing, and the string may be a `val` not yet initialised.
+    if start < 0 || end <= start || s.is_null() {
+        return false;
+    }
+    let len = (*s).len as usize;
+    if end as usize > len {
+        return false;
+    }
+    LinString::is_ascii_cached(s, (end - start) as usize >= len / 4) == Some(true)
+}
+
 /// Return the raw UTF-8 BYTE at byte index `index` (0..len), or -1 if OOB / negative.
 /// O(1) — a direct indexed load from the string's byte buffer (same byte-index space as
 /// `lin_string_char_at`). This is the primitive that makes Lin-side string scanning viable:
@@ -1836,6 +1852,9 @@ fn find_bytes(haystack: &str, needle: &str) -> Option<usize> {
     let (h, n) = (haystack.as_bytes(), needle.as_bytes());
     match n {
         [byte] if h.len() <= SHORT_HAYSTACK_ONE_BYTE => h.iter().position(|b| b == byte),
+        _ if h.len() > SHORT_HAYSTACK && h.len() <= PAIR_HAYSTACK && (2..=PAIR_NEEDLE).contains(&n.len()) => {
+            find_pair(h, n)
+        }
         _ => find_bytes_general(h, n),
     }
 }
@@ -1867,6 +1886,26 @@ fn find_bytes_general(h: &[u8], n: &[u8]) -> Option<usize> {
         }
         from = at + 1;
     }
+}
+
+/// The longest haystack and needle [`find_pair`] searches: past either, `memmem`'s preprocessing
+/// pays for itself, and it bounds the cost of a text that keeps nearly matching.
+const PAIR_HAYSTACK: usize = 512;
+const PAIR_NEEDLE: usize = 8;
+
+/// A SIMD scan for two of the needle's bytes, each hit compared in full. It costs far less to set up
+/// than a `memmem` searcher.
+#[inline(never)]
+fn find_pair(h: &[u8], n: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    use memchr::arch::x86_64::sse2::packedpair::Finder;
+    #[cfg(target_arch = "aarch64")]
+    use memchr::arch::aarch64::neon::packedpair::Finder;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if let Some(finder) = Finder::new(n).filter(|f| h.len() >= f.min_haystack_len()) {
+        return finder.find(h, n);
+    }
+    memchr::memmem::find(h, n)
 }
 
 const SHORT_HAYSTACK: usize = 32;
@@ -3584,6 +3623,38 @@ mod search_tests {
                 assert_eq!(find_bytes(haystack, needle), haystack.find(needle), "{haystack:?} {needle:?}");
                 assert_eq!(rfind_bytes(haystack, needle), haystack.rfind(needle), "{haystack:?} {needle:?}");
                 assert_eq!(replaced(haystack, needle, "xy"), haystack.replace(needle, "xy"), "{haystack:?} {needle:?}");
+            }
+        }
+    }
+
+    /// Lengths either side of each searcher's limit, with texts that keep nearly matching and needles
+    /// planted at both ends, across block boundaries and not at all.
+    #[test]
+    fn long_searches_agree_with_std() {
+        let fills = ["a", "ab", "aab", "é€a", "the quick brown fox "];
+        let needles = [
+            "ab", "bb", "aaab", "aaabaaaa", "ababaaab", "é€é", "€a", "quick", "needle", "needle-9", "aaaaaaaab",
+            "a needle longer than the block",
+        ];
+        for fill in fills {
+            let text = fill.repeat(1200 / fill.len());
+            for len in [16, 33, 34, 40, 47, 48, 49, 64, 65, 127, 255, 511, 512, 513, 1100] {
+                let mut end = len.min(text.len());
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let base = &text[..end];
+                for needle in needles {
+                    assert_eq!(find_bytes(base, needle), base.find(needle), "{base:?} {needle:?}");
+                    for at in [0, 1, 15, 16, 31, 32, end / 2, end.saturating_sub(needle.len()), end] {
+                        let mut at = at.min(end);
+                        while !base.is_char_boundary(at) {
+                            at -= 1;
+                        }
+                        let planted = format!("{}{needle}{}", &base[..at], &base[at..]);
+                        assert_eq!(find_bytes(&planted, needle), planted.find(needle), "{planted:?} {needle:?}");
+                    }
+                }
             }
         }
     }
