@@ -137,10 +137,13 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`maxBy`](#maxBy) | `<T>(T[], (T) -> Number) -> T` | Element with the largest key |
 | [`min`](#min-array) | `(Number[]) -> Number` | Minimum element |
 | [`minBy`](#minBy) | `<T>(T[], (T) -> Number) -> T` | Element with the smallest key |
+| [`insertAt`](#insertAt) | `<T>(T[], Int32, T) -> Null` | Insert an element at an index in place |
 | [`partition`](#partition) | `<T>(T[], (T) -> Boolean) -> T[][]` | Split into passing and failing (`result[0]` pass, `result[1]` fail) |
+| [`pop`](#pop) | `<T>(T[]) -> T \| Null` | Remove and return the last element |
 | [`prepend`](#prepend) | `<T>(T[], T) -> T[]` | Non-mutating single-element prepend |
 | [`product`](#product) | `(Number[]) -> Number` | Product of all elements |
 | [`push`](#push) | `<T>(T[], T) -> Null` | Append an element to an array in place |
+| [`removeAt`](#removeAt) | `<T>(T[], Int32) -> T \| Null` | Remove and return the element at an index |
 | [`reverse`](#reverse) | `<T>(T[]) -> T[]` | Return a reversed copy |
 | [`scan`](#scan) | `<T, U>(T[], U, (U, T) -> U) -> U[]` | Reduce returning all intermediate values |
 | [`set`](#set-array) | `<T>(T[], Int32, T) -> Null` | Set an element by index in place |
@@ -1430,7 +1433,7 @@ Array-shaped functions — these operate on a materialised, indexable, ordered a
 combinators (`map`/`filter`/`reduce`/`for`/`while`/`take`/`drop`/`flatMap`/`takeWhile`/`dropWhile`/
 `flatten`/`concat`/`find`/`some`/`every`) and the iterator constructors (`range`/`iter`/
 `iterOf`) now live in [`std/iter`](#stditer). All transformation functions here are non-mutating and
-return new values (except the in-place `push`/`set`).
+return new values (except the in-place `push`/`set`/`pop`/`removeAt`/`insertAt`).
 
 Import:
 
@@ -1623,6 +1626,22 @@ length({ "a": 1 })       // 1
 
 ---
 
+### insertAt
+
+```txt
+val insertAt: <T>(arr: T[], index: Int32, item: T) -> Null
+```
+
+Puts `item` into `arr` before the element at `index`, in place, moving the elements from there on up one place. `index` runs from `0` to `length(arr)`, which appends; a negative index counts from the end, so `insertAt(arr, -1, x)` puts `x` before the last element. Any other index is a runtime error, as an indexed write is. `item` follows the rules of [`push`](#push). Takes time linear in the number of elements after `index`.
+
+```txt
+val xs: Int32[] = [1, 3]
+xs.insertAt(1, 2)
+// xs is now [1, 2, 3]
+```
+
+---
+
 ### max (array) {#max-array}
 
 ```txt
@@ -1700,6 +1719,21 @@ val [evens, odds] = [1, 2, 3, 4, 5].partition(x => x % 2 == 0)
 
 ---
 
+### pop
+
+```txt
+val pop: <T>(arr: T[]) -> T | Null
+```
+
+Removes the last element of `arr` in place and returns it, or returns `null` when `arr` is empty. The element returned is the one the list held, not a copy. Takes constant time.
+
+```txt
+val xs: Int32[] = [1, 2, 3]
+xs.pop()   // 3, and xs is [1, 2]
+```
+
+---
+
 ### prepend
 
 ```txt
@@ -1747,6 +1781,21 @@ val xs: Int32[] = []
 push(xs, 1)
 push(xs, 2)
 // xs is now [1, 2]
+```
+
+---
+
+### removeAt
+
+```txt
+val removeAt: <T>(arr: T[], index: Int32) -> T | Null
+```
+
+Removes the element at `index` of `arr` in place and returns it, moving the later elements down one place. A negative index counts from the end. When `index` is out of bounds, returns `null` and leaves `arr` as it was. Takes time linear in the number of elements after `index`; removing the first or last element takes constant time on average.
+
+```txt
+val xs: Int32[] = [1, 2, 3]
+xs.removeAt(0)   // 1, and xs is [2, 3]
 ```
 
 ---

@@ -133,6 +133,13 @@ pub enum Intrinsic {
     // path's special-case handlers. Used by std/array, std/object, std/hash.
     ObjectSetDyn,
     ArraySetDyn,
+    /// `removeAt`/`pop`: release the element at a position (from the end when negative) and close the
+    /// gap; nothing when out of range.
+    ListRemoveAt,
+    /// The position an `insertAt` index names; a fault outside the list.
+    ListInsertIndex,
+    /// Move a list's last element to a position, moving those from there up one.
+    ListMoveLast,
     Keys,
     ValueKey,
     ToJson,

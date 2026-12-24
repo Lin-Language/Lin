@@ -113,6 +113,39 @@ export val indexOf = <T>(arr: T[], target: T, fromIndex: Int32 = 0): Int32 =>
 export val reverse = <T>(arr: T[]): T[] =>
   lin_list_reversed(arr)
 
+// Remove the last element of `arr` in place and return it.
+// @param arr  the array to mutate.
+// @returns the removed element, or `null` when `arr` is empty.
+// @example val xs = [1, 2, 3]; xs.pop()   // 3, leaving [1, 2]
+export val pop = <T>(arr: T[]): T | Null =>
+  val item = arr.at(-1)
+  lin_list_remove_at(arr, -1)
+  return item
+
+// Remove the element at `index` of `arr` in place and return it, moving the later elements down one
+// place. Takes time linear in the number of elements after `index`.
+// @param arr    the array to mutate.
+// @param index  the element to remove; a negative index counts from the end.
+// @returns the removed element, or `null`, leaving `arr` as it was, when `index` is out of bounds.
+// @example val xs = [1, 2, 3]; xs.removeAt(0)   // 1, leaving [2, 3]
+export val removeAt = <T>(arr: T[], index: Int32): T | Null =>
+  val item = arr.at(index)
+  lin_list_remove_at(arr, index)
+  return item
+
+// Put `item` into `arr` before the element at `index`, in place, moving the elements from there on up
+// one place. Takes time linear in the number of elements after `index`.
+// @param arr    the array to mutate.
+// @param index  where `item` goes, from 0 to `length(arr)` (which appends); a negative index counts
+//               from the end. Any other index is a runtime error.
+// @param item   the element to insert; must be assignable to `T`, and may be `null` only if `T` holds `null`.
+// @returns `null`.
+// @example val xs = [1, 3]; xs.insertAt(1, 2)   // xs is [1, 2, 3]
+export val insertAt = <T>(arr: T[], index: Int32, item: T): Null =>
+  val at = lin_list_insert_index(arr, index)
+  lin_push(arr, item)
+  lin_list_move_last(arr, at)
+
 // Write `item` into `arr` at index `idx`, mutating in place.
 // @param arr   the array to mutate.
 // @param idx   the slot to write, counted from 0; a negative index is out of bounds.

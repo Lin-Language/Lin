@@ -1643,6 +1643,28 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 ptr_ty.const_null().into()
             }
+            Intrinsic::ListRemoveAt | Intrinsic::ListInsertIndex | Intrinsic::ListMoveLast => {
+                let list_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
+                let list = if Self::is_union_type(&list_ty) {
+                    self.builder.call(self.rt.unbox_ptr, &[args[0].into()], "list_unbox").try_as_basic_value().unwrap_basic()
+                } else {
+                    args[0]
+                };
+                let idx_ty = arg_tys.get(1).cloned().unwrap_or(Type::Int32);
+                let idx = self.array_index_to_i64(args[1], &idx_ty);
+                let i64_ty = self.context.i64_type();
+                let params = [ptr_ty.into(), i64_ty.into()];
+                if matches!(intrinsic, Intrinsic::ListInsertIndex) {
+                    let f = self.get_or_declare_fn("lin_list_insert_index", i64_ty.fn_type(&params, false));
+                    let at = self.builder.call(f, &[list.into(), idx.into()], "insert_at").try_as_basic_value().unwrap_basic();
+                    self.builder.int_truncate(at.into_int_value(), self.context.i32_type(), "insert_at32").into()
+                } else {
+                    let name = if matches!(intrinsic, Intrinsic::ListRemoveAt) { "lin_list_remove_at" } else { "lin_list_move_last" };
+                    let f = self.get_or_declare_fn(name, self.context.void_type().fn_type(&params, false));
+                    self.builder.call(f, &[list.into(), idx.into()], "");
+                    ptr_ty.const_null().into()
+                }
+            }
             // lin_keys(obj) => K[].
             // Dispatch: result `K[]` with a FLAT-SCALAR integer `K` (a non-`String`-keyed map,
             //   e.g. `{ UInt8: V }.keys() : UInt8[]`) → box the map as TAG_MAP and call

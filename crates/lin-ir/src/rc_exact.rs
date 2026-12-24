@@ -1562,6 +1562,8 @@ fn store_target(instr: &Instruction) -> Option<Temp> {
                 | Intrinsic::FlatArrayWrite(_)
                 | Intrinsic::FlatArraySetLen
                 | Intrinsic::ArraySetDyn
+                | Intrinsic::ListRemoveAt
+                | Intrinsic::ListMoveLast
                 | Intrinsic::ObjectSet
                 | Intrinsic::ObjectSetDyn
         )

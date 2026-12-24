@@ -371,21 +371,9 @@ unsafe fn cut_unshared(arr: *mut LinArray, start: usize, end: usize) {
     release_elements(arr, end, len - end);
     let (size, align) = element_size_align(arr);
     (*arr).len = count as u64;
-    let mut skipped_bytes = (*arr).front as usize;
-    if start != 0 {
-        (*arr).data = ((*arr).data as *mut u8).add(start * size) as *mut LinArrayElem;
-        (*arr).cap -= start as u64;
-        skipped_bytes += start * size;
-    }
-    let skipped = skipped_bytes / size;
-    let total = (*arr).cap as usize + skipped;
+    let total = (*arr).cap as usize + (*arr).front as usize / size;
     let shrink = total > 16 && count < total / 4;
-    let too_far = u32::try_from(skipped_bytes).is_err();
-    if too_far || (skipped != 0 && (shrink || count == 0 || (skipped >= count && skipped >= 16))) {
-        rebase_by(arr, skipped_bytes);
-    } else {
-        (*arr).front = skipped_bytes as u32;
-    }
+    skip_front(arr, start, size, shrink);
     if shrink {
         let new_cap = (count * 2).max(4);
         let layout = Layout::from_size_align_unchecked(size * total, align);
@@ -395,6 +383,95 @@ unsafe fn cut_unshared(arr: *mut LinArray, start: usize, end: usize) {
         }
         (*arr).data = shrunk as *mut LinArrayElem;
         (*arr).cap = new_cap as u64;
+    }
+}
+
+/// Start `arr` `start` slots further on, past elements already released; `len` already counts only
+/// those that remain. They move back over the free bytes in front when `shrink` asks for it, or once
+/// as many slots are free as elements remain.
+#[inline(always)]
+unsafe fn skip_front(arr: *mut LinArray, start: usize, size: usize, shrink: bool) {
+    let mut skipped_bytes = (*arr).front as usize;
+    if start != 0 {
+        (*arr).data = ((*arr).data as *mut u8).add(start * size) as *mut LinArrayElem;
+        (*arr).cap -= start as u64;
+        skipped_bytes += start * size;
+    }
+    let (skipped, count) = (skipped_bytes / size, (*arr).len as usize);
+    let too_far = u32::try_from(skipped_bytes).is_err();
+    if too_far || (skipped != 0 && (shrink || count == 0 || (skipped >= count && skipped >= 16))) {
+        rebase_by(arr, skipped_bytes);
+    } else {
+        (*arr).front = skipped_bytes as u32;
+    }
+}
+
+/// Position `idx` of a list of `len` elements, counted from the end when negative.
+#[inline]
+fn from_end(idx: i64, len: i64) -> i64 {
+    if idx < 0 { idx.saturating_add(len) } else { idx }
+}
+
+/// Remove the element at `idx` of `arr` (from the end when negative), releasing the list's reference
+/// to it and moving the later elements down one. Nothing happens when `idx` is out of range. The
+/// capacity is kept.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_list_remove_at(arr: *mut LinArray, idx: i64) {
+    if arr.is_null() {
+        return;
+    }
+    if (*arr)._pad3[2] != 0 {
+        crate::view::fault_read_only();
+    }
+    let len = (*arr).len as i64;
+    let at = from_end(idx, len);
+    if at < 0 || at >= len {
+        return;
+    }
+    let (at, rest) = (at as usize, (len - 1) as usize);
+    release_elements(arr, at, 1);
+    (*arr).len = rest as u64;
+    if at == rest {
+        return;
+    }
+    let (size, _) = element_size_align(arr);
+    if at == 0 {
+        skip_front(arr, 1, size, false);
+    } else {
+        let slot = ((*arr).data as *mut u8).add(at * size);
+        std::ptr::copy(slot.add(size), slot, (rest - at) * size);
+    }
+}
+
+/// The position an element inserted before `idx` of `arr` takes, from `0` to its length; faults
+/// outside that, as an indexed write does.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_list_insert_index(arr: *mut LinArray, idx: i64) -> i64 {
+    let len = (*arr).len as i64;
+    let at = from_end(idx, len);
+    if at < 0 || at > len {
+        lin_flat_array_oob(arr, idx);
+    }
+    at
+}
+
+/// Move the last element of `arr`, just pushed, to position `at`, moving those from there up one.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_list_move_last(arr: *mut LinArray, at: i64) {
+    if arr.is_null() || at < 0 || at + 1 >= (*arr).len as i64 {
+        return;
+    }
+    let (at, len) = (at as usize, (*arr).len as usize);
+    let (size, _) = element_size_align(arr);
+    let data = (*arr).data as *mut u8;
+    if at == 0 && (*arr).front as usize >= size {
+        let start = data.sub(size);
+        std::ptr::copy_nonoverlapping(data.add((len - 1) * size), start, size);
+        (*arr).data = start as *mut LinArrayElem;
+        (*arr).front -= size as u32;
+        (*arr).cap += 1;
+    } else {
+        std::slice::from_raw_parts_mut(data.add(at * size), (len - at) * size).rotate_right(size);
     }
 }
 
