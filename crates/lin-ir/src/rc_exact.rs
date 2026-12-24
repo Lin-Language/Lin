@@ -1359,6 +1359,9 @@ pub(crate) fn field_get_fresh(func: &LinFunction, object: Temp, obj_ty: &Type, f
 /// calling that fresh would have `rc_insert` free the map's own slot. `rc_insert` depends on this agreeing with codegen.
 pub(crate) fn index_instr_fresh(func: &LinFunction, object: Temp, obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
     use crate::lower::is_sealed_scalar_repr;
+    if func.borrows_record(object, key_ty, result_ty) {
+        return false;
+    }
     // The receiver's static type may be narrowed from `R | Null` while its value stays the raw nullable
     // record.
     if is_sealed_scalar_repr(obj_ty) {
@@ -2227,6 +2230,7 @@ pub(crate) mod tests {
             tco_exact_slots: Vec::new(),
             consumed_global_slots: Vec::new(),
             alias_boxes: Default::default(),
+            borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
         }

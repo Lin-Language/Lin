@@ -15305,6 +15305,156 @@ if x is Node then
 }
 
 #[test]
+fn test_a_step_that_borrows_each_record_keeps_the_ones_that_escape() {
+    let src = r#"import { print } from "std/io"
+import { range, for, map, filter, reduce, some, every, find, while } from "std/iter"
+import { push, length } from "std/array"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+
+type R = { "name": String, "size": Int32, "tags": String[] }
+val make = (n: Int32): R[] =>
+  return range(0, n).map(i => { "name": "r${i}", "size": i, "tags": ["t${i}"] })
+
+val globals: R[] = make(4)
+var rebound: R[] = make(3)
+var last: R = { "name": "none", "size": 0, "tags": [] }
+
+val escapes = (rs: R[]): Null =>
+  val kept: R[] = []
+  rs.for(r => if r["size"] % 2 == 0 then kept.push(r))
+  print(kept.map(r => r["name"]))
+  rs.for(r => last = r)
+  print(last["name"])
+  print(rs.filter(r => r["size"] > 1))
+  print(rs.find(r => r["size"] == 2))
+  print(rs.map(r => r))
+  print(rs.map(r => r["name"]))
+  val thunks = rs.map(r => () => r["name"])
+  print(thunks.map(t => t()))
+  print(rs.reduce(rs[0], (best, r) => if r["size"] > best["size"] then r else best))
+  print(rs.some(r => r["name"] == "r1"))
+  print(rs.every(r => r["size"] >= 0))
+  var seen = ""
+  rs.while(r =>
+    seen = "${seen}${r["name"]}"
+    return r["size"] < 1)
+  print(seen)
+  print(rs.filter(r => r["size"] > 0).map(r => r["tags"]))
+  return null
+
+val first = (rs: R[], want: Int32): R | Null =>
+  var out: R | Null = null
+  rs.for(r => if r["size"] == want then out = r)
+  return out
+
+escapes(make(4))
+escapes(globals)
+print(first(make(3), 1))
+
+rebound.for(r =>
+  rebound = make(1)
+  print("${r["name"]}${r["tags"][0]}"))
+print(length(rebound))
+
+var held: R[] = make(3)
+held.for(r =>
+  val name = r["name"]
+  held = []
+  print("${name}${r["name"]}"))
+print(length(held))
+
+val shared: R[] = make(3)
+val drop = (i: Int32): Null =>
+  shared[i] = { "name": "new${i}", "size": 100 + i, "tags": [] }
+  return null
+shared.for(r =>
+  drop(r["size"] % 100)
+  print("${r["name"]}${r["tags"][0]}"))
+print(shared.map(r => r["name"]))
+
+val touched: R[] = make(3)
+touched.for(r =>
+  r["name"] = "${r["name"]}!"
+  print(r["name"]))
+print(touched.map(r => r["name"]))
+
+val sum = (rs: R[]): Int32 => rs.reduce(0, (a, r) => a + r["size"] + length(r["name"]))
+val p = async(() => sum(make(50)))
+print(await(p))
+
+val faulty = (rs: R[]): Int32 =>
+  return rs.reduce(0, (a, r) => a + length(r["tags"][r["size"]]))
+val q = async(() => faulty(make(3)))
+print(await(q))
+"#;
+    let want = [
+        "[\"r0\", \"r2\"]",
+        "r3",
+        "[{\"name\": \"r2\", \"size\": 2, \"tags\": [\"t2\"]}, {\"name\": \"r3\", \"size\": 3, \"tags\": [\"t3\"]}]",
+        "{\"name\": \"r2\", \"size\": 2, \"tags\": [\"t2\"]}",
+        "[{\"name\": \"r0\", \"size\": 0, \"tags\": [\"t0\"]}, {\"name\": \"r1\", \"size\": 1, \"tags\": [\"t1\"]}, {\"name\": \"r2\", \"size\": 2, \"tags\": [\"t2\"]}, {\"name\": \"r3\", \"size\": 3, \"tags\": [\"t3\"]}]",
+        "[\"r0\", \"r1\", \"r2\", \"r3\"]",
+        "[\"r0\", \"r1\", \"r2\", \"r3\"]",
+        "{\"name\": \"r3\", \"size\": 3, \"tags\": [\"t3\"]}",
+        "true",
+        "true",
+        "r0r1",
+        "[[\"t1\"], [\"t2\"], [\"t3\"]]",
+        "[\"r0\", \"r2\"]",
+        "r3",
+        "[{\"name\": \"r2\", \"size\": 2, \"tags\": [\"t2\"]}, {\"name\": \"r3\", \"size\": 3, \"tags\": [\"t3\"]}]",
+        "{\"name\": \"r2\", \"size\": 2, \"tags\": [\"t2\"]}",
+        "[{\"name\": \"r0\", \"size\": 0, \"tags\": [\"t0\"]}, {\"name\": \"r1\", \"size\": 1, \"tags\": [\"t1\"]}, {\"name\": \"r2\", \"size\": 2, \"tags\": [\"t2\"]}, {\"name\": \"r3\", \"size\": 3, \"tags\": [\"t3\"]}]",
+        "[\"r0\", \"r1\", \"r2\", \"r3\"]",
+        "[\"r0\", \"r1\", \"r2\", \"r3\"]",
+        "{\"name\": \"r3\", \"size\": 3, \"tags\": [\"t3\"]}",
+        "true",
+        "true",
+        "r0r1",
+        "[[\"t1\"], [\"t2\"], [\"t3\"]]",
+        "{\"name\": \"r1\", \"size\": 1, \"tags\": [\"t1\"]}",
+        "r0t0",
+        "r1t1",
+        "r2t2",
+        "1",
+        "r0r0",
+        "r1r1",
+        "r2r2",
+        "0",
+        "r0t0",
+        "r1t1",
+        "r2t2",
+        "[\"new0\", \"new1\", \"new2\"]",
+        "r0!",
+        "r1!",
+        "r2!",
+        "[\"r0!\", \"r1!\", \"r2!\"]",
+        "1365",
+        "{\"type\": \"error\", \"message\": \"Runtime error: array index 1 out of bounds (len 1)\"}",
+    ];
+    assert_eq!(run_rc_strict(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_a_read_only_step_over_a_record_list_takes_no_reference_per_record() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, reduce } from "std/iter"
+type R = { "size": Int32 }
+val size = (r: R): Int32 => r["size"]
+val total = (rs: R[]): Int32 => rs.reduce(0, (a, r) => a + size(r))
+print(toString(total(range(0, 10).map(i => { "size": i }))))
+"#,
+    );
+    assert!(ir.lines().any(|l| l.contains("rec_slot")), "no record was borrowed:\n{ir}");
+}
+
+#[test]
 fn test_records_that_differ_in_the_order_of_union_members_are_shared() {
     let out = run(r#"import { print } from "std/io"
 import { push } from "std/array"
