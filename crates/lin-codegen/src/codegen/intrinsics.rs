@@ -90,11 +90,33 @@ impl<'ctx> Codegen<'ctx> {
     /// One `lin_string_build_parts` call: `parts` are `(value, scalar type)` pairs, with `None`
     /// marking an already-built string part.
     pub(crate) fn compile_string_build_typed(&mut self, parts: &[(BasicValueEnum<'ctx>, Option<&Type>)]) -> BasicValueEnum<'ctx> {
+        if let [(value, Some(ty))] = parts {
+            if let Some(text) = self.lone_integer_text(*value, ty) {
+                return text;
+            }
+        }
         let (kinds, vals, n) = self.compile_string_parts(parts);
         self.builder
             .call(self.rt.string_build_parts, &[kinds.into(), vals.into(), n.into()], "ir_bldp")
             .try_as_basic_value()
             .unwrap_basic()
+    }
+
+    /// The text of an integer interpolated on its own, which needs no parts to be assembled.
+    /// Unlike `lin_int_to_string` this does not fill the table of small integers' strings.
+    fn lone_integer_text(&mut self, value: BasicValueEnum<'ctx>, ty: &Type) -> Option<BasicValueEnum<'ctx>> {
+        let format = match ty {
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 => self.rt.int_format,
+            Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 => self.rt.uint_to_string,
+            _ => return None,
+        };
+        let i64_ty = self.context.i64_type();
+        let value = if ty.is_signed() {
+            self.builder.int_s_extend_or_bit_cast(value.into_int_value(), i64_ty, "itos_sext")
+        } else {
+            self.builder.int_z_extend_or_bit_cast(value.into_int_value(), i64_ty, "itos_zext")
+        };
+        Some(self.builder.call(format, &[value.into()], "itos_lone").try_as_basic_value().unwrap_basic())
     }
 
     /// The `kinds` / `vals` / `n` arguments describing `parts` to the runtime.
