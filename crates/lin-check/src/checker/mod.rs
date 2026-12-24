@@ -1117,6 +1117,13 @@ impl Checker {
                     visiting.insert(name.clone());
                     visiting.insert(id.clone());
                     if let Ok(expanded) = expand_named_body(&decl.body.clone(), &self.env, &mut visiting) {
+                        if Type::mentions_named(&expanded, &id) {
+                            Type::register_alias_body(&id, &expanded);
+                            let key = format!("{}{}", crate::types::ALIAS_BODY_PREFIX, id);
+                            if !self.own_sum_aliases.iter().any(|(n, _)| *n == key) {
+                                self.own_sum_aliases.push((key, expanded.clone()));
+                            }
+                        }
                         if Type::register_sum_alias(&id, &expanded) {
                             if !self.own_sum_aliases.iter().any(|(n, _)| *n == id) {
                                 self.own_sum_aliases.push((id.clone(), expanded));

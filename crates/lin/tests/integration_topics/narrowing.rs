@@ -1629,6 +1629,8 @@ fn test_a_write_to_a_converted_copy_faults() {
         ("(String | Int32)[]", r#"["ab"]"#, "String[]", r#"u.push("c")"#),
         ("(String | Int32)[]", r#"["ab"]"#, "String[]", r#"u[0] = "c""#),
         ("(Boolean | Int32)[]", "[true]", "Boolean[]", "u[0] = false"),
+        ("[String | Int32, Int32]", r#"["ab", 1]"#, "[String, Int32]", r#"u[0] = "c""#),
+        ("[(String | Int32)[], Int32]", r#"[["ab"], 1]"#, "[String[], Int32]", "val o = u[0]\n  o.push(\"c\")"),
     ];
     for (owner, value, target, write) in cases {
         let err = run_expecting_fault(&format!(
@@ -1708,4 +1710,130 @@ fn test_a_field_of_an_anyval_is_not_typed_where_nothing_proves_it() {
         let (ok, out) = check_source(&format!("{prelude}val f = (u: AnyVal, c: Boolean): Null =>\n{body}  return null\n"));
         assert!(!ok && out.contains("is not converted to"), "{body}: {out}");
     }
+}
+
+// A value declared with exactly the target type is shared, however recursive the type is.
+#[test]
+fn test_a_recursive_value_of_exactly_the_tested_type_is_shared() {
+    let p = "type P = { \"t\": \"p\", \"n\": Int32, \"k\": U | Null }\ntype Q = { \"t\": \"q\" }\ntype U = P | Q";
+    // (declarations, type, value, a write through `x`)
+    let cases = [
+        (p, "P", r#"{ "t": "p", "n": 1, "k": null }"#, r#"x["n"] = 7"#),
+        (p, "U[]", r#"[{ "t": "q" }]"#, r#"x.push({ "t": "q" })"#),
+        ("type E = { \"n\": Int32, \"next\": E | Null }", "E[]", "[]", r#"x.push({ "n": 7, "next": null })"#),
+        ("type N = [N[], Int32]", "N[]", "[[[], 1]]", "x.push([[], 7])"),
+        ("type E = { \"n\": Int32, \"c\": E[] }", "[E, Int32]", r#"[{ "n": 1, "c": [] }, 2]"#, "x[1] = 7"),
+        ("type E = { \"n\": Int32, \"c\": { String: E } }", "{ String: E }", "{}", r#"x["b"] = { "n": 7, "c": {} }"#),
+    ];
+    for (decls, ty, value, write) in cases {
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+{decls}
+type T = {ty}
+val s: {ty} = {value}
+val f = (v: AnyVal): Null =>
+  if v is T then
+    val x: {ty} = v
+    {write}
+  return null
+print("${{s}}")
+f(s)
+print("${{s}}")
+"#
+        ));
+        assert_ne!(out[0], out[1], "{ty}: {out:?}");
+    }
+}
+
+// A record held as a map whose owner was declared to hold more is copied, so the owner's later
+// writes never put another kind of value under the narrowed name.
+#[test]
+fn test_a_wider_owners_write_does_not_reach_a_recursive_record_narrowed_from_any_val() {
+    // (field of the owner, field tested, initial value, the owner's write, a read, its result)
+    let cases = [
+        ("Int32 | String", "Int32", "1", r#"s["n"] = "boom""#, r#"x["n"] + 1"#, "2"),
+        ("Int32 | Float64", "Int32", "1", r#"s["n"] = 2.5"#, r#"x["n"] + 1"#, "2"),
+        ("Int32 | Null", "Int32", "1", r#"s["n"] = null"#, r#"x["n"] + 1"#, "2"),
+        ("String | Null", "String", r#""a""#, r#"s["n"] = null"#, r#"x["n"].length()"#, "1"),
+        ("(Int32 | String)[]", "String[]", r#"["a"]"#, r#"s["n"] = [5]"#, r#"x["n"][0].length()"#, "1"),
+    ];
+    for (wide, narrow, init, write, read, expected) in cases {
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ length }} from "std/array"
+type Q = {{ "t": "q" }}
+type W = {{ "t": "p", "k": UW | Null, "n": {wide} }}
+type UW = W | Q
+type N = {{ "t": "p", "k": UN | Null, "n": {narrow} }}
+type UN = N | Q
+val s: W = {{ "t": "p", "k": null, "n": {init} }}
+val poke = (u: AnyVal): Null =>
+  {write}
+  return null
+val f = (v: AnyVal): Null =>
+  if v is N then
+    val x: N = v
+    poke(null)
+    print("${{{read}}}")
+  return null
+f(s)
+"#
+        ));
+        assert_eq!(out, vec![expected.to_string()], "{wide} as {narrow}");
+    }
+}
+
+// #1242: a record list converted to a type with other field types is a read-only copy whose fields
+// are converted, not reinterpreted.
+#[test]
+fn test_a_record_list_converted_to_other_field_types_is_a_converted_read_only_copy() {
+    let cases = [
+        ("Int32", "Float64", "7", r#"r["f"] + 0.5"#, "7.5"),
+        ("Float64", "Int32", "7.0", r#"r["f"] + 1"#, "8"),
+        ("Int32", "Int64", "-7", r#"r["f"] + 1"#, "-6"),
+        ("UInt8", "Float64", "200", r#"r["f"] + 0.5"#, "200.5"),
+        (r#"{ "a": Int32 }"#, r#"{ "a": Float64 }"#, r#"{ "a": 7 }"#, r#"r["f"]["a"] + 0.5"#, "7.5"),
+        (r#"{ "a": Float64 }"#, r#"{ "a": Int32 }"#, r#"{ "a": 7.0 }"#, r#"r["f"]["a"] + 1"#, "8"),
+    ];
+    for (held, target, value, read, expected) in cases {
+        let program = |write: &str| {
+            format!(
+                r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type W = {{ "f": {held} }}
+type T = {{ "f": {target} }}
+val s: W[] = [{{ "f": {value} }}]
+val a: AnyVal = s
+val u: T[] = a
+{write}
+val r = u[0]
+print("${{{read}}}")
+"#
+            )
+        };
+        assert_eq!(run(&program("")), vec![expected.to_string()], "{held} as {target}");
+        for write in ["u.push(u[0])", "u[0] = u[0]"] {
+            let err = run_failing_binary(&program(write));
+            assert!(err.contains("cannot write to this copy"), "{held} as {target}, {write}: {err}");
+        }
+    }
+}
+
+#[test]
+fn test_a_record_list_of_the_same_field_types_stays_shared() {
+    let out = run(r#"
+import { print } from "std/io"
+import { push } from "std/array"
+type W = { "f": Int32 | String }
+val s: W[] = [{ "f": 1 }]
+val a: AnyVal = s
+val u: W[] = a
+u.push({ "f": "b" })
+print("${s}")
+"#);
+    assert_eq!(out, vec![r#"[{"f": 1}, {"f": "b"}]"#]);
 }
