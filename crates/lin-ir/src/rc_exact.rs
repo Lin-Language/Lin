@@ -672,6 +672,7 @@ struct Cx<'a> {
     view_mates: HashMap<Temp, Vec<Temp>>,
     /// Class representatives of containers this function allocated that never leave it.
     local_containers: HashSet<Temp>,
+    facts: crate::rc_insert::Facts<'a>,
     cls: std::cell::RefCell<Classes>,
     live: Liveness,
     /// Liveness with each phi kept as a bare definition of its result (its operands are uses on their own edges):
@@ -829,6 +830,7 @@ fn verify_fn_with(
         slot_views,
         view_mates,
         local_containers,
+        facts: crate::rc_insert::Facts::new(func),
         cls: std::cell::RefCell::new(cls0),
         released_merges,
         // Liveness with the phis removed: a phi operand is a use on its own edge, not in the merge
@@ -1661,7 +1663,7 @@ fn stores_into_view_only(cx: &Cx, v: Temp, instr: &Instruction) -> bool {
 /// intrinsic that only borrows plain data, change nothing.
 fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
     let func = cx.func;
-    if crate::rc_insert::immutable_pinned(func, cx.writes, c) {
+    if crate::rc_insert::immutable_pinned(&cx.facts, cx.writes, c) {
         return false;
     }
     let rc = cx.rep(c);
