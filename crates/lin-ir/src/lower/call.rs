@@ -301,6 +301,13 @@ pub(crate) fn lower_call(
         // The result keeps the defaults of the parameters it leaves, which the function's value carries.
         return lower_value_call(func, args, result_type, false, builder, ctx);
     }
+    // A `val` that only names a function of this module is called as that function.
+    if let TypedExpr::LocalGet { slot, ty: ty @ Type::Function { params, .. }, span: at } = func {
+        if let Some(&function) = ctx.alias_slots.get(slot).filter(|_| !partial && args.len() == params.len()) {
+            let function = TypedExpr::LocalGet { slot: function, ty: ty.clone(), span: *at };
+            return lower_call(&function, args, result_type, is_tail, partial, span, builder, ctx);
+        }
+    }
     // Check if this is an intrinsic call.
     if let TypedExpr::LocalGet { slot, .. } = func {
         if let Some(name) = builder.intrinsic_slots.get(slot).cloned() {
@@ -329,7 +336,10 @@ pub(crate) fn lower_call(
         let cb_idx = ctx.safe_combinator_slots.get(slot).copied();
         // Imported function: call the compiled symbol by its mangled name, boxing
         // concrete args passed to AnyVal/union-typed parameters.
-        if let Some((sym, param_tys)) = ctx.import_fn_slots.get(slot).cloned() {
+        let imported = ctx.import_fn_slots.get(slot).or_else(|| {
+            ctx.alias_syms.get(slot).filter(|(_, params)| !partial && args.len() == params.len())
+        });
+        if let Some((sym, param_tys)) = imported.cloned() {
             if sym == "lin_tagged_sort_cmp" && !partial {
                 if let Some(inline) = inline_key_order(args, span, ctx) {
                     return lower_expr(&inline, builder, ctx);

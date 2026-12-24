@@ -220,6 +220,9 @@ pub struct ImportSlot {
     /// symbol; it is read through the exporter's module global.
     #[serde(default)]
     pub is_value: bool,
+    /// Where the export is a value that only names a function (`fn_alias`), the bindings behind it.
+    #[serde(default)]
+    pub alias: Vec<crate::fn_alias::Hop>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

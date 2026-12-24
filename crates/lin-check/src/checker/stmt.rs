@@ -580,6 +580,7 @@ impl Checker {
                                 ty,
                                 symbol: Some(symbol),
                                 is_value: false,
+                                alias: Vec::new(),
                             });
                         }
                         continue;
@@ -608,6 +609,7 @@ impl Checker {
                             ty,
                             symbol: None,
                             is_value: false,
+                            alias: Vec::new(),
                         });
                         continue;
                     }
@@ -657,6 +659,7 @@ impl Checker {
                         ty,
                         symbol: None,
                         is_value: self.import_value_exports.contains(&key),
+                        alias: self.import_aliases.get(&key).cloned().unwrap_or_default(),
                     });
                 }
                 Ok(TypedStmt::Import {

@@ -48,6 +48,9 @@ pub struct ModuleSignature {
     /// calling a function symbol.
     #[serde(default)]
     pub value_exports: std::collections::BTreeSet<String>,
+    /// The value exports that only name a function, with the bindings behind each.
+    #[serde(default)]
+    pub fn_aliases: BTreeMap<String, Vec<crate::fn_alias::Hop>>,
     /// Exported names that reach this module's shared mutable state (`TypedModule::shared_state_exports`).
     /// Part of the content hash, so a dependent's cached check is invalidated when it changes.
     #[serde(default)]
@@ -87,8 +90,14 @@ impl ModuleSignature {
         // `TypedStmt::Val.name`.
         let mut grouped: HashMap<String, Vec<OverloadExport>> = HashMap::new();
         let mut value_exports = std::collections::BTreeSet::new();
+        let aliases = crate::fn_alias::function_aliases(module);
+        let mut fn_aliases = BTreeMap::new();
         for stmt in &module.statements {
-            if let TypedStmt::Val { name: Some(n), ty, value, .. } = stmt {
+            if let TypedStmt::Val { slot, name: Some(n), ty, value, .. } = stmt {
+                match aliases.get(slot) {
+                    Some(alias) => fn_aliases.insert(n.clone(), alias.hops.clone()),
+                    None => fn_aliases.remove(n),
+                };
                 exports.insert(n.clone(), ty.clone());
                 // Only FUNCTION definitions form overload sets (matching the env's rule). A repeated
                 // non-function name is ordinary shadowing — last wins, recorded only in `exports`.
@@ -113,7 +122,7 @@ impl ModuleSignature {
         for (name, members) in &overloads {
             exports.insert(name.clone(), members[0].ty.clone());
         }
-        Self { exports, type_exports: module.exported_types.clone(), overloads, module_tag: module.module_tag.clone(), value_exports, shared_state_exports: module.shared_state_exports.clone(), record_bounds: module.record_bounds.clone(), any_widened: module.any_widened.clone() }
+        Self { exports, type_exports: module.exported_types.clone(), overloads, module_tag: module.module_tag.clone(), value_exports, fn_aliases, shared_state_exports: module.shared_state_exports.clone(), record_bounds: module.record_bounds.clone(), any_widened: module.any_widened.clone() }
     }
 
     /// Serialize to bytes (for caching).
