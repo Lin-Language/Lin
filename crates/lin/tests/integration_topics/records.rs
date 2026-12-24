@@ -17309,3 +17309,36 @@ print("${mine["n"]} ${more["n"]}")
         }
     }
 }
+
+#[test]
+fn test_a_reducer_passed_by_name_is_counted_by_coverage() {
+    let dir = std::env::temp_dir().join(format!("lin_named_reducer_cov_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("m.lin"),
+        r#"import { range, reduce } from "std/iter"
+type S = { "n": Int32, "name": String }
+export val apply = (s: S, i: Int32): S => { ...s, "n": s["n"] + i }
+export val run = (start: S): S => range(0, 4).reduce(start, apply)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("m.test.lin"),
+        r#"import { run } from "m"
+import { expect, toBe, test, suite, report } from "std/test"
+val failed = suite("s", [test("runs", () => [expect(run({ "n": 0, "name": "x" })["n"]).toBe(6)])]).report()
+"#,
+    )
+    .unwrap();
+    let out = lin_cmd()
+        .args(["test", "--coverage", "--format", "llvm-cov", "--output", "o.info", "m.test.lin"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let info = fs::read_to_string(dir.join("o.info")).unwrap();
+    let ran = info.lines().any(|l| l.starts_with("FNDA:") && !l.starts_with("FNDA:0,") && l.ends_with("_apply"));
+    assert!(ran, "the reducer is not counted:\n{info}");
+    fs::remove_dir_all(&dir).ok();
+}

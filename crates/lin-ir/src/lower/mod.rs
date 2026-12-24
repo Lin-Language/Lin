@@ -93,7 +93,7 @@ pub fn lower_module_with_imports(
     imports: &std::collections::BTreeMap<String, TypedModule>,
     replaced: &crate::monomorphize::ReplacedExports,
 ) -> (LinModule, Vec<lin_common::Diagnostic>) {
-    lower_entry_module_with_imports(module, imports, replaced, None)
+    lower_entry_module_with_imports(module, imports, replaced, None, true)
 }
 
 /// Like `lower_module_with_imports`, for an ENTRY module that a dependency imports back (#298).
@@ -103,11 +103,14 @@ pub fn lower_module_with_imports(
 /// target), and each top-level non-function `val` also gets `{module_key}_{name}__valref` (borrowed)
 /// and `__val` (owned) wrappers that read the entry's own module global. Importers therefore share the entry's globals/`var`s and its
 /// init runs exactly once, in `main`. `None` is the ordinary program lowering.
+///
+/// `inline_named_reducers` is off for a build that must keep each function's own body (coverage, debug).
 pub fn lower_entry_module_with_imports(
     module: &TypedModule,
     imports: &std::collections::BTreeMap<String, TypedModule>,
     replaced: &crate::monomorphize::ReplacedExports,
     entry_key: Option<&str>,
+    inline_named_reducers: bool,
 ) -> (LinModule, Vec<lin_common::Diagnostic>) {
     // Monomorphization: materialize concrete copies of generic functions (single-module
     // `identity$Int32` AND cross-module `std_array_map$…`) and route calls to them BEFORE lowering,
@@ -180,7 +183,9 @@ pub fn lower_entry_module_with_imports(
             }
             global_fn_slots.insert(*slot, fid);
             ctx.global_fn_params.insert(*slot, params.iter().map(|p| p.ty.clone()).collect());
-            ctx.note_record_reducer(*slot, stmt);
+            if inline_named_reducers {
+                ctx.note_record_reducer(*slot, stmt);
+            }
             // WAVE D: tag a monomorphized `std/iter` `flatMap` specialization so the fusion engine's
             // `combinator_callee_name` can recognise its call. The spec's `name` is the original
             // export name (`flatMap`) or a mangled monomorph (`flatMap$Int32_…`); match the base.
@@ -773,7 +778,7 @@ fn register_call_aliases(
 pub fn lower_import_module(module: &TypedModule, module_key: &str) -> LinModule {
     let no_imports: std::collections::BTreeMap<String, TypedModule> = Default::default();
     let no_replaced: std::collections::HashSet<String> = std::collections::HashSet::new();
-    lower_import_module_with_imports(module, module_key, &no_imports, &no_replaced, &HashMap::new())
+    lower_import_module_with_imports(module, module_key, &no_imports, &no_replaced, &HashMap::new(), true)
 }
 
 /// Like `lower_import_module`, but with the program's already-typed imported modules so an import
@@ -788,6 +793,7 @@ pub fn lower_import_module_with_imports(
     imports: &std::collections::BTreeMap<String, TypedModule>,
     replaced_exports: &std::collections::HashSet<String>,
     all_replaced: &crate::monomorphize::ReplacedExports,
+    inline_named_reducers: bool,
 ) -> LinModule {
     // Monomorphize this import's generic calls: its OWN single-module sibling calls (e.g. stdlib
     // `sum`/`min` calling the now-generic `reduce`) AND any CROSS-MODULE generic call it makes into
@@ -845,7 +851,9 @@ pub fn lower_import_module_with_imports(
             }
             let fid = ctx.alloc_func_id();
             global_fn_slots.insert(*slot, fid);
-            ctx.note_record_reducer(*slot, stmt);
+            if inline_named_reducers {
+                ctx.note_record_reducer(*slot, stmt);
+            }
             fn_names.insert(fid, format!("{}_{}", module_key, name));
             // Stdlib-internal combinator call (e.g. `map`'s body calls the sibling `for`):
             // record the callback arg index so cells captured by the closure passed to it stay
