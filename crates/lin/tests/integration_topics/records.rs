@@ -13921,3 +13921,30 @@ run()
         assert_eq!(out, [format!("y {k} 1"), format!("y {k} 5")], "{ty}");
     }
 }
+
+/// Records whose declarations differ only in literal types share an erased layout, but a conversion
+/// between them still copies, the records nested in them included.
+#[test]
+fn test_a_recursive_record_widened_to_another_declaration_is_copied_all_the_way_down() {
+    for (narrow, wide, was, put) in [("\"x\" | \"y\"", "String", "\"x\"", "\"deep\""), ("1 | 2", "Int32", "1", "77")] {
+        let out = run(&format!(
+            r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+type D = {{ "tag": {narrow}, "in": D | Null }}
+type W = {{ "tag": {wide}, "in": W | Null }}
+val widen = (x: D): W =>
+  val w: W = x
+  val i = w["in"]
+  if i != null then i["tag"] = {put}
+  return w
+val d: D = {{ "tag": {was}, "in": {{ "tag": {was}, "in": null }} }}
+val w = widen(d)
+val wi = w["in"]
+if wi != null then print(toString(wi["tag"]))
+val di = d["in"]
+if di != null then print(toString(di["tag"]))
+"#
+        ));
+        assert_eq!(out, [put.trim_matches('"'), was.trim_matches('"')], "{narrow}");
+    }
+}

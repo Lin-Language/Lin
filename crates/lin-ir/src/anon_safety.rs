@@ -448,6 +448,28 @@ pub fn record_is_exact(declared: &Type, real: &Type) -> bool {
     same_shape(real, declared)
 }
 
+/// Whether two record types (either may be nullable) are declared alike, literal types included.
+/// Layouts are spelled with the literal types erased, so records that share one may still have to be
+/// kept apart: what decides whether a value is shared is the declarations, what decides offsets is
+/// the layout. Only recursive records have a declared body here; the others are alike.
+pub fn declared_alike(a: &Type, b: &Type) -> bool {
+    fn name(ty: &Type) -> Option<&String> {
+        match ty {
+            Type::Named(n) | Type::Object { name: Some(n), .. } => Some(n),
+            Type::Union(members) => members.iter().find(|m| !matches!(m, Type::Null)).and_then(name),
+            _ => None,
+        }
+    }
+    let (Some(n), Some(m)) = (name(a), name(b)) else { return true };
+    if n == m {
+        return true;
+    }
+    match (Type::alias_body(n), Type::alias_body(m)) {
+        (Some(x), Some(y)) => same_shape(&x, &y),
+        _ => true,
+    }
+}
+
 /// True when the array or map the caller passes (`real`) is typed exactly as the parameter declares it
 /// (`declared`), so a write through the parameter is as safe as at the caller. A tuple is exact only
 /// when every element is.

@@ -250,7 +250,8 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
         // An alias that does not resolve falls through to the arms below, as before.
         if named_side {
             if let (Some(a), Some(b)) = (Type::nullable_record_fields(from), Type::nullable_record_fields(to)) {
-                return if Type::same_layout(&a, &b) { None } else { Some(NullableRecordReproject) };
+                let shared = Type::same_layout(&a, &b) && crate::anon_safety::declared_alike(from, to);
+                return if shared { None } else { Some(NullableRecordReproject) };
             }
         }
         if is_nullable_sealed_record(from) && !is_nullable_sealed_record(to) {
