@@ -2887,7 +2887,10 @@ print(toString(["pear", "fig", "apple"].sortBy(s => s)))
     );
     let mut checked = 0;
     for line in ll.lines() {
-        if let Some((dst, _)) = line.trim().split_once(" = call ptr @lin_sort_perm(") {
+        let line = line.trim();
+        // With unwind pads the call is an `invoke`.
+        let made = line.split_once(" = call ptr @lin_sort_perm(").or_else(|| line.split_once(" = invoke ptr @lin_sort_perm("));
+        if let Some((dst, _)) = made {
             checked += 1;
             let tagged_read = format!("@lin_array_get_tagged(ptr {dst},");
             assert!(

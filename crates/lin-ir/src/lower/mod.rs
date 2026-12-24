@@ -1049,6 +1049,8 @@ pub(crate) struct LowerCtx {
     checked_source_slots: std::collections::HashSet<usize>,
     /// Bindings of a record list whose storage `version_over_record_source` is testing.
     records_source_slots: std::collections::HashSet<usize>,
+    /// Bindings of a record list known to hold its records by pointer.
+    record_pointer_slots: std::collections::HashSet<usize>,
     intrinsics: HashMap<usize, String>,
     global_fn_slots: HashMap<usize, FuncId>,
     /// Top-level function slot → its DECLARED parameter types (the resolved types the callee's body
@@ -1266,6 +1268,7 @@ impl LowerCtx {
             tagged_source_slots: Default::default(),
             checked_source_slots: Default::default(),
             records_source_slots: Default::default(),
+            record_pointer_slots: Default::default(),
             intrinsics: HashMap::new(),
             global_fn_slots: HashMap::new(),
             global_fn_params: HashMap::new(),
@@ -1354,6 +1357,8 @@ pub(crate) struct FuncBuilder {
     flat_val_slots: std::collections::HashSet<usize>,
     /// The temps a `checked_source_slots` binding has been read into.
     checked_read_temps: std::collections::HashSet<Temp>,
+    /// The temps a `record_pointer_slots` binding has been read into.
+    record_pointer_temps: std::collections::HashSet<Temp>,
     /// The window loops of the function, and the windows bound now (`windows`).
     window_loops: Vec<WindowLoop>,
     windows: HashMap<usize, Window>,
@@ -1492,6 +1497,7 @@ impl FuncBuilder {
             intrinsic_slots,
             flat_val_slots: std::collections::HashSet::new(),
             checked_read_temps: Default::default(),
+            record_pointer_temps: Default::default(),
             window_loops: Vec::new(),
             windows: Default::default(),
             window_keys: Default::default(),
@@ -1762,6 +1768,7 @@ impl FuncBuilder {
             tco_exact_slots: Vec::new(),
             consumed_global_slots: Vec::new(),
             alias_boxes: Default::default(),
+            borrowed_record_lists: self.record_pointer_temps,
             ret_may_alias: false,
             rc_taken: Default::default(),
         }
