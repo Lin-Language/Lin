@@ -15,6 +15,7 @@ use std::collections::HashSet;
 #[derive(Default, Clone, Copy)]
 struct Effects {
     grows: bool,
+    shrinks: bool,
     writes: bool,
     keeps: bool,
     /// It hands the list to a function that cannot be traced.
@@ -24,6 +25,7 @@ struct Effects {
 impl Effects {
     fn add(&mut self, other: Effects) {
         self.grows |= other.grows;
+        self.shrinks |= other.shrinks;
         self.writes |= other.writes;
         self.keeps |= other.keeps;
         self.passes_on |= other.passes_on;
@@ -65,8 +67,10 @@ impl<'a> Pass<'a> {
         match self.resolve(key, func) {
             Res::Std(path, name) => {
                 let Some((writes, keeps)) = crate::stdlib_effects::lookup(&path, &name) else { return Effects::default() };
-                let grows = path == "std/array" && name == "push" && idx == 0;
-                Effects { grows, writes: !grows && writes.contains(&idx), keeps: keeps.contains(&idx), passes_on: false }
+                let resized = path == "std/array" && idx == 0;
+                let grows = resized && matches!(name.as_str(), "push" | "insertAt");
+                let shrinks = resized && matches!(name.as_str(), "pop" | "removeAt");
+                Effects { grows, shrinks, writes: !grows && !shrinks && writes.contains(&idx), keeps: keeps.contains(&idx), passes_on: false }
             }
             Res::Def { func: def, module, bound, .. } => {
                 let TypedExpr::Function { params, body, .. } = def else { return Effects::default() };
@@ -183,8 +187,9 @@ impl<'a> Pass<'a> {
             }
             _ => "list".to_string(),
         };
-        let refusal = if found.grows {
-            Some(format!("{who} is a {tuple}, whose length is fixed, but {callee} adds to its {name} parameter"))
+        let refusal = if found.grows || found.shrinks {
+            let change = if found.grows { "adds to" } else { "removes from" };
+            Some(format!("{who} is a {tuple}, whose length is fixed, but {callee} {change} its {name} parameter"))
         } else if found.writes && copied {
             Some(format!(
                 "{who} is a {tuple}, but {callee} writes an element of its {name} parameter, which holds a `{list}` copy of the tuple, so the write would not reach {who}"

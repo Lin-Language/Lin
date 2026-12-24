@@ -180,6 +180,8 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // (Map ops are routed via Index/IndexSet opcodes today, but list for completeness.)
         // lin_array set-by-index: arr inout, value transferred.
         ArraySetDyn => IntrinsicConv::new(vec![Inout, Own, Own], Own),
+        ListRemoveAt | ListMoveLast => IntrinsicConv::new(vec![Inout, Own], Own),
+        ListInsertIndex => IntrinsicConv::new(vec![Borrow, Own], Own),
         // FlatArrayGet(kind)(arr, i) -> scalar: reads, scalar out.
         FlatArrayGet(_) => IntrinsicConv::new(vec![Borrow, Own], Own),
 

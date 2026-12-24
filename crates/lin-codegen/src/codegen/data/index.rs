@@ -2673,7 +2673,7 @@ impl<'ctx> Codegen<'ctx> {
     /// - **0xFE inline** (only produced by the runtime `frozen()` repack): element payload at
     ///   `data + actual*stride + (field_off - SEALED_HEADER)`; stride is loaded from `arr+32`.
     ///
-    /// `arr_ty` is `Array(elem)`. LinArray layout: len u64 @ 8, data ptr @ 24, stride u64 @ 32.
+    /// `arr_ty` is `Array(elem)`. LinArray layout: len u64 @ 8, data ptr @ 24, stride u32 @ 32.
     /// Fetch the record `PREFETCH_DISTANCE` elements after `idx` into cache. Only a pointer-backed
     /// (0xFD) list has records to fetch; the element pointer is read only inside the list's length.
     /// A list shorter than `PREFETCH_MIN_LEN` stays in cache, where the hint only costs time.
