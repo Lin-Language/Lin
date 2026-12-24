@@ -1183,6 +1183,41 @@ pub(crate) unsafe fn lin_map_alloc_str_values(hint: u32) -> *mut LinMap {
     m
 }
 
+/// The slot of each of `keys` in a String map, for [`string_map_holds`].
+pub(crate) unsafe fn string_map_slots(map: *const LinMap, keys: impl Iterator<Item = *mut LinString>) -> Vec<u32> {
+    keys.map(|key| find_slot_string(map, key, hash_string_key(key)) as u32).collect()
+}
+
+/// True when `map` is a mortal, unconverted map of string values holding exactly `keys`, the same
+/// key objects in the same insertion order, each still in its slot of `slots`.
+pub(crate) unsafe fn string_map_holds(
+    map: *const LinMap,
+    cap: u32,
+    slots: &[u32],
+    keys: impl Iterator<Item = *mut LinString>,
+) -> bool {
+    if (*map).key_kind != KEY_KIND_STRING
+        || (*map).value_kind != crate::tagged::TAG_STR as u32
+        || (*map).len as usize != slots.len()
+        || (*map).cap != cap
+        || (*map).read_only != 0
+        || !crate::shape::map_shape(map).is_null()
+    {
+        return false;
+    }
+    keys.zip(slots).enumerate().all(|(i, (key, &slot))| {
+        let slot = slot as usize;
+        *(*map).order.add(i) == key as u64
+            && *(*map).ctrl.add(slot) != CTRL_EMPTY
+            && slot_key(slot_at((*map).slots, slot, HOMO_STRIDE)) == key as u64
+    })
+}
+
+/// The string value of slot `slot` of a map [`string_map_holds`] accepted, to be replaced in place.
+pub(crate) unsafe fn string_map_value(map: *mut LinMap, slot: u32) -> *mut *mut LinString {
+    slot_at((*map).slots, slot as usize, HOMO_STRIDE).add(SLOT_VAL_OFF) as *mut *mut LinString
+}
+
 /// A store into an immortal map (a module global's container) immortalises the stored value.
 #[cfg(feature = "shared-rc")]
 #[inline]

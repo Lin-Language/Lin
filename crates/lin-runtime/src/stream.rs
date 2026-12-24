@@ -3846,19 +3846,19 @@ impl StreamSource for CsvRowsSource {
 /// Header key LinStrings are interned once and reused across all rows to avoid per-row reallocation.
 ///
 /// Optional projection: when `wanted` is `Some(names)`, only columns whose header name is in
-/// `names` are interned and materialized per row. All other columns are never allocated. The
-/// projected slot list (`proj`) maps each kept column to its original row-field index.
+/// `names` are interned and materialized per row. All other columns are never allocated.
 struct CsvRecordsSource {
     inner: CsvRowsSource,
     has_header: bool,
-    /// Pre-built LinString pointers for the header keys, one per column (full path).
-    /// Each pointer holds a persistent ref (refcount 1); `lin_map_set` takes its own additional
-    /// ref on each fresh insert, so we must NOT release these until the source drops.
-    /// In the projected path this vec is EMPTY — `proj` holds the kept keys instead.
-    header_keys: Vec<*mut crate::string::LinString>,
-    /// Projected path: each entry is (row_field_index, interned_key). Built once from the header
-    /// when `wanted` is `Some`. Empty when running the full (non-projected) path.
-    proj: Vec<(usize, *mut crate::string::LinString)>,
+    /// The kept columns, as (row_field_index, key), in row order: every column, or with `wanted`
+    /// the named ones. Each key holds a ref, released when the source drops.
+    columns: Vec<(usize, *mut crate::string::LinString)>,
+    /// The map of the last row that had every kept column, with a ref of the source's own, to be
+    /// filled again if the consumer kept none.
+    last_row: *mut crate::map::LinMap,
+    /// `last_row`'s table size and the slot of each column in it.
+    last_cap: u32,
+    last_slots: Vec<u32>,
     /// Requested column names for projection. `None` = all columns (default, full path).
     wanted: Option<Vec<Vec<u8>>>,
     /// True once the header has been pulled (it may legitimately be absent for an empty stream).
@@ -3876,92 +3876,90 @@ impl CsvRecordsSource {
     }
 }
 
+impl CsvRecordsSource {
+    unsafe fn forget_last_row(&mut self) {
+        if !self.last_row.is_null() {
+            crate::map::lin_map_release(self.last_row);
+            self.last_row = std::ptr::null_mut();
+        }
+    }
+
+    /// The `{ String: String }` of one data row: the last row's map filled again when this source
+    /// holds the only ref to it and it is as it was built, else a new one. Values are interned, so
+    /// equal fields share one immortal string.
+    unsafe fn row_map(&mut self, row: std::ops::Range<usize>) -> *mut u8 {
+        use crate::map::{lin_map_alloc_str_values, lin_map_retain, map_store};
+        use crate::string::{intern_csv_field_in, lin_string_release, with_csv_intern_table};
+        use crate::tagged::{alloc_tagged, TaggedVal, TAG_MAP, TAG_STR};
+        let asm = &self.inner.asm;
+        let complete = self.columns.last().is_some_and(|&(column, _)| column < row.len());
+        let keys = || self.columns.iter().map(|&(_, key)| key);
+        let reuse = complete
+            && !self.last_row.is_null()
+            && crate::string::rc_peek(&(*self.last_row).refcount) == 1
+            && crate::map::string_map_holds(self.last_row, self.last_cap, &self.last_slots, keys());
+        if reuse {
+            let map = self.last_row;
+            with_csv_intern_table(|tbl| {
+                for (&(column, _), &slot) in self.columns.iter().zip(&self.last_slots) {
+                    let field = asm.field(row.start + column);
+                    let value = crate::map::string_map_value(map, slot);
+                    let old = *value;
+                    // A column often repeats from row to row, which spares the lookup.
+                    if std::slice::from_raw_parts((*old).data.as_ptr(), (*old).len as usize) != field {
+                        *value = intern_csv_field_in(tbl, field.as_ptr(), field.len() as u32);
+                        lin_string_release(old);
+                    }
+                }
+            });
+            lin_map_retain(map);
+            return alloc_tagged(TAG_MAP, map as u64);
+        }
+        let map = lin_map_alloc_str_values(self.columns.len().max(1) as u32);
+        // Borrow the intern table ONCE for the whole row, not once per field.
+        with_csv_intern_table(|tbl| {
+            for &(column, key) in &self.columns {
+                if column >= row.len() {
+                    break; // short row: omit the trailing keys
+                }
+                let field = asm.field(row.start + column);
+                let v = intern_csv_field_in(tbl, field.as_ptr(), field.len() as u32);
+                let mut tv: TaggedVal = std::mem::zeroed();
+                tv.tag = TAG_STR;
+                tv.payload = v as u64;
+                map_store(map, key, &tv); // map retains key + value
+                lin_string_release(v); // no-op for immortal
+            }
+        });
+        if !self.last_row.is_null() {
+            crate::map::lin_map_release(std::mem::replace(&mut self.last_row, std::ptr::null_mut()));
+        }
+        // Duplicate header names give a map with fewer entries than columns, which is not reused.
+        if complete && (*map).len as usize == self.columns.len() {
+            lin_map_retain(map);
+            self.last_row = map;
+            self.last_cap = (*map).cap;
+            self.last_slots = crate::map::string_map_slots(map, keys());
+        }
+        alloc_tagged(TAG_MAP, map as u64)
+    }
+}
+
 impl Drop for CsvRecordsSource {
     fn drop(&mut self) {
-        // Release the persistent ref on each cached header-key LinString (full path).
-        for &k in &self.header_keys {
+        unsafe { self.forget_last_row() };
+        for &(_, k) in &self.columns {
             if !k.is_null() {
                 unsafe { crate::string::lin_string_release(k); }
             }
         }
-        self.header_keys.clear();
-        // Release the persistent ref on each projected key (projected path).
-        for &(_, k) in &self.proj {
-            if !k.is_null() {
-                unsafe { crate::string::lin_string_release(k); }
-            }
-        }
-        self.proj.clear();
+        self.columns.clear();
     }
 }
 
 // SAFETY: CsvRecordsSource is only accessed from a single stream-driver thread; the raw
-// LinString pointers in header_keys/proj are owned by this struct and not shared.
+// LinString pointers in columns are owned by this struct and not shared.
 unsafe impl Send for CsvRecordsSource {}
-
-/// Build a `{ String: String }` LinMap using pre-interned key LinStrings. Each key pointer already
-/// has a persistent ref owned by `CsvRecordsSource`; `lin_map_set` takes an additional ref per
-/// fresh insert, so we do NOT release keys here. Values are interned via `intern_csv_field_bytes`
-/// so equal byte sequences share ONE immortal LinString (pointer-identity key compare in map gets).
-unsafe fn record_to_object_cached(
-    keys: &[*mut crate::string::LinString],
-    asm: &CsvAssembler,
-    row: std::ops::Range<usize>,
-) -> *mut u8 {
-    use crate::map::{lin_map_alloc, map_store};
-    use crate::string::{intern_csv_field_in, with_csv_intern_table};
-    use crate::tagged::{alloc_tagged, TAG_MAP, TAG_STR, TaggedVal};
-    let map = lin_map_alloc(keys.len().max(1) as u32, 0);
-    // Borrow the intern table ONCE for the whole row, not once per field.
-    with_csv_intern_table(|tbl| {
-        for (i, &k) in keys.iter().enumerate() {
-            if i >= row.len() {
-                break; // short row: omit the trailing keys
-            }
-            let field = asm.field(row.start + i);
-            // Intern the value so equal strings (StopId, RouteId, …) share one immortal pointer.
-            // lin_map_set retains the value; lin_string_release is a no-op for immortal strings.
-            let v = intern_csv_field_in(tbl, field.as_ptr(), field.len() as u32);
-            let mut tv: TaggedVal = std::mem::zeroed();
-            tv.tag = TAG_STR;
-            tv.payload = v as u64;
-            map_store(map, k, &tv); // map retains key + value
-            crate::string::lin_string_release(v); // no-op for immortal; safe for non-immortal
-            // key NOT released here — source's persistent ref outlives all rows
-        }
-    });
-    alloc_tagged(TAG_MAP, map as u64)
-}
-
-/// Build a projected `{ String: String }` LinMap from `(row_index, interned_key)` pairs.
-/// Only the selected columns are materialized; others are never allocated.
-unsafe fn record_to_object_projected(
-    proj: &[(usize, *mut crate::string::LinString)],
-    asm: &CsvAssembler,
-    row: std::ops::Range<usize>,
-) -> *mut u8 {
-    use crate::map::{lin_map_alloc_str_values, map_store};
-    use crate::string::{intern_csv_field_in, with_csv_intern_table};
-    use crate::tagged::{alloc_tagged, TAG_MAP, TAG_STR, TaggedVal};
-    let map = lin_map_alloc_str_values(proj.len().max(1) as u32);
-    // Borrow the intern table ONCE for the whole row, not once per field.
-    with_csv_intern_table(|tbl| {
-        for &(row_idx, k) in proj {
-            if row_idx >= row.len() {
-                continue; // ragged row: this column is absent, skip
-            }
-            let field = asm.field(row.start + row_idx);
-            let v = intern_csv_field_in(tbl, field.as_ptr(), field.len() as u32);
-            let mut tv: TaggedVal = std::mem::zeroed();
-            tv.tag = TAG_STR;
-            tv.payload = v as u64;
-            map_store(map, k, &tv);
-            crate::string::lin_string_release(v); // no-op for immortal; safe for non-immortal
-            // key NOT released here — source's persistent ref outlives all rows
-        }
-    });
-    alloc_tagged(TAG_MAP, map as u64)
-}
 
 impl StreamSource for CsvRecordsSource {
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
@@ -3973,31 +3971,18 @@ impl StreamSource for CsvRecordsSource {
                 Ok(Some(rec)) => {
                     let asm = &self.inner.asm;
                     let h: Vec<&[u8]> = rec.map(|i| asm.field(i)).collect();
-                    match &self.wanted {
-                        None => {
-                            // Full path: intern every header column.
-                            self.header_keys = h
-                                .iter()
-                                .map(|col| {
-                                    crate::string::lin_string_from_bytes(col.as_ptr(), col.len() as u32)
-                                })
-                                .collect();
-                        }
-                        Some(names) => {
-                            // Projected path: only intern and remember columns in `names`.
-                            // A wanted name absent from the header simply contributes no slot (lenient).
-                            let mut proj = Vec::with_capacity(names.len());
-                            for (col_idx, col_bytes) in h.iter().enumerate() {
-                                if names.iter().any(|n| n.as_slice() == *col_bytes) {
-                                    let k = crate::string::lin_string_from_bytes(
-                                        col_bytes.as_ptr(), col_bytes.len() as u32,
-                                    );
-                                    proj.push((col_idx, k));
-                                }
-                            }
-                            self.proj = proj;
-                        }
-                    }
+                    self.columns = h
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, name)| match &self.wanted {
+                            None => true,
+                            // A wanted name absent from the header simply contributes no column.
+                            Some(names) => names.iter().any(|n| n.as_slice() == **name),
+                        })
+                        .map(|(i, name)| {
+                            (i, crate::string::lin_string_from_bytes(name.as_ptr(), name.len() as u32))
+                        })
+                        .collect();
                     self.has_header = true;
                 }
             }
@@ -4010,16 +3995,13 @@ impl StreamSource for CsvRecordsSource {
             Err(m) => TaggedOutcome::Err(m),
             Ok(None) => TaggedOutcome::Eof,
             Ok(Some(row)) => {
-                let item = if self.wanted.is_none() {
-                    record_to_object_cached(&self.header_keys, &self.inner.asm, row)
-                } else {
-                    record_to_object_projected(&self.proj, &self.inner.asm, row)
-                };
+                let item = self.row_map(row);
                 TaggedOutcome::Item(item)
             }
         }
     }
     fn close(&mut self) {
+        unsafe { self.forget_last_row() };
         self.inner.close();
     }
 }
@@ -4049,8 +4031,10 @@ pub unsafe extern "C" fn lin_stream_csv_records(s: *const u8, delim: i32) -> *mu
     StreamBox::new_boxed(Box::new(CsvRecordsSource {
         inner,
         has_header: false,
-        header_keys: Vec::new(),
-        proj: Vec::new(),
+        columns: Vec::new(),
+        last_row: std::ptr::null_mut(),
+        last_cap: 0,
+        last_slots: Vec::new(),
         wanted: None,
         header_done: false,
     }))
@@ -4108,8 +4092,10 @@ pub unsafe extern "C-unwind" fn lin_stream_csv_records_projected(
     StreamBox::new_boxed(Box::new(CsvRecordsSource {
         inner,
         has_header: false,
-        header_keys: Vec::new(),
-        proj: Vec::new(),
+        columns: Vec::new(),
+        last_row: std::ptr::null_mut(),
+        last_cap: 0,
+        last_slots: Vec::new(),
         wanted,
         header_done: false,
     }))
