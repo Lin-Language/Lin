@@ -6599,3 +6599,37 @@ print(l)
     );
     assert_eq!(out, ["4 0", r#"{"v": 9, "next": {"v": 5, "next": null}}"#]);
 }
+
+/// #1321: a list literal passed through a generic function takes the element type the result is
+/// expected at.
+#[test]
+fn test_a_list_literal_through_a_generic_call_takes_the_expected_element_type() {
+    let source = r##"import { print } from "std/io"
+import { push } from "std/array"
+type B = { "n": Int32 }
+val idg = <T>(x: T): T => x
+val xs: (String | Null)[] = idg(["x"])
+xs.push(null)
+print(xs)
+val v: B = { "n": 1 }
+val r: { "items": (B | Null)[] } = { "items": idg([v]) }
+r["items"].push(null)
+print(r)
+val ys: (String | Null)[] = ["y"].idg()
+ys.push(null)
+print(ys)
+"##;
+    assert_eq!(run(source), vec![r#"["x", null]"#, r#"{"items": [{"n": 1}, null]}"#, r#"["y", null]"#]);
+}
+
+/// A list that already has a name keeps its element type through a generic call.
+#[test]
+fn test_a_named_list_through_a_generic_call_is_not_widened() {
+    let error = run_expect_err(
+        r##"val idg = <T>(x: T): T => x
+val a = ["x"]
+val xs: (String | Null)[] = idg(a)
+"##,
+    );
+    assert!(error.contains("Expected type (String | Null)[], got String[]"), "{error}");
+}
