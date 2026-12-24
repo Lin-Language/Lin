@@ -312,6 +312,8 @@ pub struct Checker {
     pub(crate) last_branch_events: Vec<Option<String>>,
     /// Reads of an index place whose narrowing was dropped, with why. Used to explain a later error.
     pub(crate) dropped_reads: Vec<(Span, crate::checker::expr::DropCause)>,
+    /// The `AnyVal` variables whose narrowing a write ended, by slot, with that write.
+    pub(crate) anyval_ended: std::collections::HashMap<usize, crate::checker::expr::DropCause>,
     /// The facts of every structural `is` test that kept its value as the same record.
     pub(crate) same_record_views: Vec<same_record::SameView>,
     /// Library functions (module, export) imported as plain bindings, by the slot they were bound to.
@@ -640,6 +642,7 @@ impl Checker {
             index_events: Vec::new(),
             last_branch_events: Vec::new(),
             dropped_reads: Vec::new(),
+            anyval_ended: std::collections::HashMap::new(),
             same_record_views: Vec::new(),
             std_import_slots: std::collections::HashMap::new(),
             mocked_exports: std::collections::HashSet::new(),

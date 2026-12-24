@@ -803,6 +803,18 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Fault where the flat list about to be written is a read-only copy (`view.rs`). Nothing is
     /// emitted in a program that makes no copy of one.
+    /// Mark the new list `arr` of `len` elements as a tuple's: it is left full, so that a push passes
+    /// the growth path, which refuses. The offsets and the bit are the runtime's (`fix_length`).
+    pub(crate) fn fix_list_length(&mut self, arr: BasicValueEnum<'ctx>, len: usize) {
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let arr = arr.into_pointer_value();
+        let flag_p = unsafe { self.builder.gep(i8_ty, arr, &[i64_ty.const_int(7, false)], "tup_flag_p") };
+        self.builder.store(flag_p, i8_ty.const_int(4, false));
+        let cap_p = unsafe { self.builder.gep(i8_ty, arr, &[i64_ty.const_int(16, false)], "tup_cap_p") };
+        self.builder.store(cap_p, i64_ty.const_int(len as u64, false));
+    }
+
     fn emit_read_only_list_check(&mut self, arr: inkwell::values::PointerValue<'ctx>) {
         if !self.copied_records.may_copy_flat_lists() {
             return;
@@ -812,7 +824,10 @@ impl<'ctx> Codegen<'ctx> {
         let flag_p = unsafe { self.builder.gep(i8_ty, arr, &[at], "lro_p") };
         let flag = self.builder.load(i8_ty, flag_p, "lro");
         self.tbaa_tag_hdr(flag);
-        let set = self.builder.int_compare(IntPredicate::NE, flag.into_int_value(), i8_ty.const_zero(), "lro_set");
+        // A tuple's list takes element writes.
+        let writes = i8_ty.const_int(u64::from(!4u8), false);
+        let flag = self.builder.and(flag.into_int_value(), writes, "lro_w");
+        let set = self.builder.int_compare(IntPredicate::NE, flag, i8_ty.const_zero(), "lro_set");
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let fault_bb = self.context.append_basic_block(llvm_fn, "lro_fault");
         let ok_bb = self.context.append_basic_block(llvm_fn, "lro_ok");

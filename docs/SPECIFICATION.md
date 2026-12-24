@@ -628,8 +628,21 @@ These are *not* tuples — they remain JSON arrays at runtime. The `[T1, T2, ...
 A fixed-length array type is assignable to the corresponding unbounded type when all positional types are compatible. The reverse is not true.
 
 A tuple stored under a list type (a `val` or `var` with a list type, a field, an element, a declared return, or a union
-whose one list member it fits) becomes a new list holding the same elements, so growing or writing the list leaves the
-tuple as it was. Records and other containers among the elements are the same ones, not copies.
+that no member of the tuple's own type accepts, which takes the list member that accepts it) becomes a new list holding
+the same elements, so growing or writing the list leaves the tuple as it was. Records and other containers among the
+elements are the same ones, not copies.
+
+A tuple passed to a list parameter depends on what the function does with the parameter, itself or through the functions
+it passes it on to:
+
+- **It adds an element** (`push`): a compile error. A tuple's length is fixed. Pass a list of its own
+  (`val list: T[] = t`).
+- **It keeps the list** (stores or returns it) **and writes none of its elements**: it is given a new list, as above.
+- **It only reads**: the call is as it would be for a list.
+- **It writes elements**: the write reaches the tuple. A tuple of numbers or records is passed as a copy, so there the
+  write would be lost and the call is a compile error. A write to a field of a record element reaches the tuple's record.
+- **The function cannot be traced** (a function value, say): the call is accepted, and adding an element is a runtime
+  fault, `cannot grow a tuple`, also where the function has kept the list and it is grown later.
 
 ### 5.4 Union Types
 
@@ -987,6 +1000,12 @@ the members reads it from whichever member the value is.
 A function used **as a value** (stored in a record or array, returned, passed to a function-typed parameter, or
 given a function-type annotation) takes exactly its declared fields: a record with exactly those fields is shared,
 and a wider one is projected into a copy.
+
+A function may also be used as one that takes a narrower record or sum than its own: each call through that type
+passes a copy. Where the function is known and writes that parameter, the binding (a `val` or `var`, an assignment,
+a field, an element, a `return` or an argument) is a compile error, as the call would be. A function that cannot be
+traced there (one received as a parameter, read out of a record or list, or chosen at run time from a `var`) is
+accepted: its writes reach the copy, so the caller's value is unchanged.
 
 The parameter and a *different* record cannot be mixed where a write might follow, because the result would be
 a copy and the write would not reach the caller. These are compile errors with their own help text:
