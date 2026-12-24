@@ -371,7 +371,11 @@ fn target_features(host: &str) -> String {
 
 /// `features` (a comma-separated LLVM feature list, each entry `+name` / `-name`) without any AVX-512 entry.
 fn strip_avx512(features: &str) -> String {
-    features.split(',').filter(|f| !f.contains("avx512") && !f.contains("evex")).collect::<Vec<_>>().join(",")
+    // The later AVX extensions too: valgrind cannot decode them either.
+    let beyond_avx2 = |f: &str| {
+        ["avx512", "evex", "gfni", "vaes", "vpclmulqdq", "avxvnni", "avxifma"].iter().any(|name| f.contains(name))
+    };
+    features.split(',').filter(|f| !beyond_avx2(f)).collect::<Vec<_>>().join(",")
 }
 
 #[cfg(test)]
@@ -383,6 +387,7 @@ mod target_feature_tests {
         let host = "+sse4.2,+avx,+avx2,+avx512f,+avx512bw,+avx512vl,+bmi2,-avx512er,+fma";
         assert_eq!(strip_avx512(host), "+sse4.2,+avx,+avx2,+bmi2,+fma");
         assert_eq!(strip_avx512("+avx2,+bmi2"), "+avx2,+bmi2");
+        assert_eq!(strip_avx512("+avx2,+gfni,+vaes,+vpclmulqdq,+avxvnni,+aes"), "+avx2,+aes");
         assert_eq!(strip_avx512(""), "");
     }
 }
