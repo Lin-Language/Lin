@@ -68,7 +68,7 @@ pub(crate) use slice_view::{callee_name, is_reader};
 /// (e.g. a generic call whose type parameters cannot be inferred). Diagnostics are empty for
 /// ordinary modules and for well-formed generic programs.
 pub fn lower_module(module: &TypedModule) -> (LinModule, Vec<lin_common::Diagnostic>) {
-    let no_imports: HashMap<String, TypedModule> = HashMap::new();
+    let no_imports: std::collections::BTreeMap<String, TypedModule> = Default::default();
     lower_module_with_imports(module, &no_imports, &HashMap::new())
 }
 
@@ -90,7 +90,7 @@ fn replaced_symbols(replaced: &crate::monomorphize::ReplacedExports) -> std::col
 /// to a flat unboxed Int32 pipeline because `map`/`filter`/`reduce` specialize at `Int32` here.
 pub fn lower_module_with_imports(
     module: &TypedModule,
-    imports: &HashMap<String, TypedModule>,
+    imports: &std::collections::BTreeMap<String, TypedModule>,
     replaced: &crate::monomorphize::ReplacedExports,
 ) -> (LinModule, Vec<lin_common::Diagnostic>) {
     lower_entry_module_with_imports(module, imports, replaced, None)
@@ -105,7 +105,7 @@ pub fn lower_module_with_imports(
 /// init runs exactly once, in `main`. `None` is the ordinary program lowering.
 pub fn lower_entry_module_with_imports(
     module: &TypedModule,
-    imports: &HashMap<String, TypedModule>,
+    imports: &std::collections::BTreeMap<String, TypedModule>,
     replaced: &crate::monomorphize::ReplacedExports,
     entry_key: Option<&str>,
 ) -> (LinModule, Vec<lin_common::Diagnostic>) {
@@ -770,7 +770,7 @@ fn register_call_aliases(
 /// through `global_fn_slots` (Direct calls to the mangled symbols); cross-module imports,
 /// foreign bindings, and intrinsics resolve exactly as in the main lowering.
 pub fn lower_import_module(module: &TypedModule, module_key: &str) -> LinModule {
-    let no_imports: HashMap<String, TypedModule> = HashMap::new();
+    let no_imports: std::collections::BTreeMap<String, TypedModule> = Default::default();
     let no_replaced: std::collections::HashSet<String> = std::collections::HashSet::new();
     lower_import_module_with_imports(module, module_key, &no_imports, &no_replaced, &HashMap::new())
 }
@@ -784,7 +784,7 @@ pub fn lower_import_module(module: &TypedModule, module_key: &str) -> LinModule 
 pub fn lower_import_module_with_imports(
     module: &TypedModule,
     module_key: &str,
-    imports: &HashMap<String, TypedModule>,
+    imports: &std::collections::BTreeMap<String, TypedModule>,
     replaced_exports: &std::collections::HashSet<String>,
     all_replaced: &crate::monomorphize::ReplacedExports,
 ) -> LinModule {
@@ -1865,7 +1865,7 @@ impl FuncBuilder {
     /// need a join phi if mutated. Vals never reassign, so although vals are included here they
     /// can never be detected as "reassigned" and so never get a (harmless) phi.
     fn plain_var_slot_snapshot(&self, ctx: &LowerCtx) -> Vec<(usize, Temp, Type)> {
-        self.slots
+        let mut snapshot: Vec<_> = self.slots
             .iter()
             .filter(|(slot, _)| {
                 !self.cell_slots.contains_key(*slot) && !ctx.global_var_slots.contains(*slot)
@@ -1874,7 +1874,9 @@ impl FuncBuilder {
                 let ty = self.temp_types.get(temp).cloned().unwrap_or(Type::Null);
                 (*slot, *temp, ty)
             })
-            .collect()
+            .collect();
+        snapshot.sort_unstable_by_key(|(slot, _, _)| *slot);
+        snapshot
     }
 
     /// Given a pre-branch slot snapshot, return the slots whose `slots` entry the branch REBOUND

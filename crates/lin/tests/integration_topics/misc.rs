@@ -3989,3 +3989,64 @@ print(toString(go("", [1, 2, 3], 2)))
         17,
     );
 }
+
+#[test]
+fn test_separate_builds_of_one_program_emit_the_same_ir() {
+    let ws = workspace_root();
+    let source = scratch("same_ir.lin");
+    let binary = scratch("same_ir");
+    let ir = scratch("same_ir.ll");
+    fs::write(
+        &source,
+        r#"import { print } from "std/io"
+val run = (n: Int32): Int32 =>
+  var a = 0
+  var b = 0
+  var c = 0
+  var d = 0
+  var e = 0
+  var f = 0
+  if n % 2 == 0 then
+    a = n + 1
+    b = n + 2
+    c = n + 3
+    d = n + 4
+    e = n + 5
+    f = n + 6
+  match n % 3
+    is 0 =>
+      a = a + b
+      c = c + d
+      e = e + f
+    else =>
+      b = b + c
+      d = d + e
+      f = f + a
+
+  return a + b + c + d + e + f
+
+print("${run(10)}")
+"#,
+    )
+    .unwrap();
+    let build = || {
+        let out = lin_cmd()
+            .args(["build", source.to_str().unwrap(), "-o", binary.to_str().unwrap()])
+            .env("LIN_EMIT_IR", "1")
+            .env("LIN_NO_OPT", "1")
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        fs::read_to_string(&ir).expect("LLVM IR .ll not emitted")
+    };
+    let first = build();
+    for _ in 0..5 {
+        let next = build();
+        let differing = first.lines().zip(next.lines()).find(|(a, b)| a != b);
+        assert!(first == next, "two builds emitted different IR, first at {differing:?}");
+    }
+    for file in [source, binary, ir] {
+        let _ = fs::remove_file(file);
+    }
+}
