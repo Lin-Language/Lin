@@ -15,6 +15,9 @@ impl<'ctx> Codegen<'ctx> {
         if let Some(global) = self.module.get_global(&name) {
             return Some(global.as_pointer_value());
         }
+        if Self::refers_to_itself(ty) {
+            return Some(self.recursive_shape(ty, &name));
+        }
         let members: &[Type] = match ty {
             _ if Type::sum_type_eligible(ty) => return Some(self.undescribed_shape(ty, false)),
             Type::Union(members) => members,
@@ -106,6 +109,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.context.i64_type().const_int(Self::type_identity(ty), false).into(),
                 (if records == 1 { slots } else { null }).into(),
                 (if records > 1 { self.shape_schema(ty) } else { null }).into(),
+                null.into(),
             ],
             false,
         );
@@ -114,6 +118,59 @@ impl<'ctx> Codegen<'ctx> {
         global.set_constant(true);
         global.set_alignment(8);
         Some(global.as_pointer_value())
+    }
+
+    /// Whether `ty` is, or is a union with, a type named for referring to itself.
+    fn refers_to_itself(ty: &Type) -> bool {
+        match ty {
+            Type::Named(name) => Type::alias_body(name).is_some(),
+            Type::Union(members) => !Type::sum_type_eligible(ty) && members.iter().any(Self::refers_to_itself),
+            _ => false,
+        }
+    }
+
+    /// The [`bits::RECURSIVE`] shape of `ty`. The global is declared before the record descriptor is
+    /// built, which leads back to it.
+    fn recursive_shape(&mut self, ty: &Type, name: &str) -> inkwell::values::PointerValue<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let null = ptr_ty.const_null();
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let fields: [inkwell::types::BasicTypeEnum<'ctx>; 9] = [
+            i32_ty.into(), i32_ty.into(), ptr_ty.into(), ptr_ty.into(), ptr_ty.into(),
+            i64_ty.into(), ptr_ty.into(), ptr_ty.into(), ptr_ty.into(),
+        ];
+        let global = self.module.add_global(self.context.struct_type(&fields, false), None, name);
+        let members = match ty {
+            Type::Union(members) => members.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        let mut records = members.iter().filter(|m| **m != Type::Null);
+        let own = match (records.next(), records.next()) {
+            (Some(Type::Named(n)), None) => Type::alias_body(n)
+                .and_then(|body| Self::sealed_fields(&body).cloned())
+                .map_or(null, |fields| self.sealed_named_descriptor(&fields)),
+            _ => null,
+        };
+        let schema = self.shape_schema(ty);
+        let value = self.context.const_struct(
+            &[
+                i32_ty.const_int(u64::from((bits::OPAQUE * 2 - 1) | bits::RECURSIVE), false).into(),
+                i32_ty.const_zero().into(),
+                null.into(),
+                null.into(),
+                null.into(),
+                i64_ty.const_int(Self::type_identity(ty), false).into(),
+                null.into(),
+                schema.into(),
+                own.into(),
+            ],
+            false,
+        );
+        global.set_initializer(&value);
+        global.set_constant(true);
+        global.set_alignment(8);
+        global.as_pointer_value()
     }
 
     /// A hash that two types share only when they hold the same values, or 0 when it cannot be told.
@@ -154,6 +211,7 @@ impl<'ctx> Codegen<'ctx> {
                 null.into(),
                 self.context.i64_type().const_int(id, false).into(),
                 slots.into(),
+                null.into(),
                 null.into(),
             ],
             false,
@@ -291,6 +349,74 @@ impl<'ctx> Codegen<'ctx> {
         let narrow = self.get_or_declare_fn("lin_view_narrow", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
         let out = self.builder.call(narrow, &[boxed.into(), shape.into()], "view_narrow");
         Some(out.try_as_basic_value().unwrap_basic().into_pointer_value())
+    }
+
+    /// The `CopyNode` constants the runtime copies a map-held record by, returning the first.
+    pub(crate) fn map_copy_nodes(&mut self, graph: &lin_ir::map_copy::CopyGraph) -> inkwell::values::PointerValue<'ctx> {
+        use lin_ir::map_copy::CopyField;
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let node_ty = self.context.struct_type(&[i64_ty.into(), ptr_ty.into()], false);
+        let field_ty = self.context.struct_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false);
+        let nodes: Vec<_> = graph.0.iter().map(|_| self.module.add_global(node_ty, None, "__copy_node")).collect();
+        for (node, fields) in nodes.iter().zip(&graph.0) {
+            let entries: Vec<_> = fields
+                .iter()
+                .map(|(name, action)| {
+                    let (child, convert) = match action {
+                        CopyField::Deep => (ptr_ty.const_null(), ptr_ty.const_null()),
+                        CopyField::Record(at) => (nodes[*at].as_pointer_value(), ptr_ty.const_null()),
+                        CopyField::Packed { from, to } => (ptr_ty.const_null(), self.map_copy_converter(from, to)),
+                    CopyField::Sum { to } => (ptr_ty.const_null(), self.map_copy_sum_converter(to)),
+                    };
+                    field_ty.const_named_struct(&[self.compile_string_lit(name), child.into(), convert.into()])
+                })
+                .collect();
+            let array = field_ty.const_array(&entries);
+            let table = self.module.add_global(array.get_type(), None, "__copy_fields");
+            table.set_initializer(&array);
+            table.set_constant(true);
+            node.set_initializer(&node_ty.const_named_struct(&[
+                i64_ty.const_int(entries.len() as u64, false).into(),
+                table.as_pointer_value().into(),
+            ]));
+            node.set_constant(true);
+        }
+        nodes[0].as_pointer_value()
+    }
+
+    /// A function returning an owned packed record of type `to` built from one of type `from`.
+    fn map_copy_converter(&mut self, from: &Type, to: &Type) -> inkwell::values::PointerValue<'ctx> {
+        let saved = self.builder.get_insert_block();
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let fn_ty = ptr_ty.fn_type(&[ptr_ty.into()], false);
+        let f = self.module.add_function("__copy_convert", fn_ty, Some(inkwell::module::Linkage::Internal));
+        let entry = self.context.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let converted = self.compile_ir_coerce(f.get_nth_param(0).unwrap(), from, to);
+        self.builder.r#return(Some(&converted));
+        if let Some(saved) = saved {
+            self.builder.position_at_end(saved);
+        }
+        f.as_global_value().as_pointer_value()
+    }
+
+    /// A function returning an owned copy of a sum node laid out as `to`, a sum or a sum with `Null`.
+    /// The argument is a node, never null.
+    fn map_copy_sum_converter(&mut self, to: &Type) -> inkwell::values::PointerValue<'ctx> {
+        let saved = self.builder.get_insert_block();
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let fn_ty = ptr_ty.fn_type(&[ptr_ty.into()], false);
+        let f = self.module.add_function("__copy_sum", fn_ty, Some(inkwell::module::Linkage::Internal));
+        let entry = self.context.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let sum = Self::nullable_sum_type(to).unwrap_or_else(|| to.clone());
+        let copy = self.sumnode_copy(f.get_nth_param(0).unwrap(), &sum);
+        self.builder.r#return(Some(&copy));
+        if let Some(saved) = saved {
+            self.builder.position_at_end(saved);
+        }
+        f.as_global_value().as_pointer_value()
     }
 
     /// Stamp the shape of `ty` on the boxed value `boxed`, a `ty` crossing between typed code and a
