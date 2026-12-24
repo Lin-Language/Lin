@@ -658,6 +658,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | Technique | Where | Introduced | Effect |
 |---|---|---|---|
 | **Cached string hash.** The FNV-1a hash lives in the `LinString` header (shared between runtime and literal emitter); codegen loads it and hash-gates `memcmp` | runtime, codegen, `lin-common` | `94b3ca7b`, `9ddcf6b6` | RAPTOR −25% |
+| **A substring search without a searcher.** In a text of 33 to 512 bytes, `contains`, `indexOf` and the like look for a needle of 2 to 8 bytes by scanning for two of its bytes (SSE2/NEON) and comparing each hit; `memmem` built and hashed for every call. Longer texts and needles keep `memmem` | runtime `string.rs` `find_pair` | #1139 | 100,000 `contains` plus `indexOf` of a 40-byte text 68 to 41 ms. A short alternating text with a needle that nearly matches everywhere is 22% slower; texts over 512 bytes are unchanged |
 | **Cached ASCII state** in the hash word makes `charCode`/`at`/`length`/`slice` O(1) on ASCII strings (amortised, tracked for several strings) | runtime `string.rs` | #620, `b61d8c79`, `92c0f79e` | |
 | **Position cache for non-ASCII strings.** A string over 64 bytes keeps, per thread, its codepoint count and the last index looked up, so `length` is O(1) after the first call and `charCode`/`at`/`substring` cost the distance moved: an indexing loop is linear (590 ns to 15 ns a character at 11,000 characters). | runtime `string.rs` | | |
 | **Open-coded length of an ASCII string**, and the state cached for short strings on first use | codegen, runtime | | |
