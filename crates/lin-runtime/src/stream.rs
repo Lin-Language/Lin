@@ -5924,4 +5924,37 @@ mod tests {
             assert_csv_matches(text.as_bytes(), delim, 1..=64);
         }
     }
+
+    /// A record far larger than a chunk is scanned once: nothing is scanned again or moved when the
+    /// next chunk arrives.
+    #[test]
+    fn csv_field_much_larger_than_a_chunk() {
+        const SIZE: usize = 50 << 20;
+        const CHUNK: usize = 64 << 10;
+        for quote in ["", "\""] {
+            // Quoted: with an escaped quote in every chunk, so the field is also closed up in place.
+            let piece = if quote.is_empty() { "a".repeat(1024) } else { format!("{}\"\"\n", "a".repeat(1021)) };
+            let field = piece.repeat(SIZE / 1024);
+            let text = format!("x\ny,{quote}{field}{quote},z\n").into_bytes();
+            let mut asm = CsvAssembler::new(b',');
+            let mut records = Vec::new();
+            for (n, chunk) in text.chunks(CHUNK).enumerate() {
+                asm.compact();
+                if n > 0 && records.len() == 1 {
+                    assert_eq!(asm.record_start, 0, "the partial record moved again");
+                }
+                asm.buf.extend_from_slice(chunk);
+                asm.scan().unwrap();
+                assert_eq!(asm.pos, asm.buf.len());
+                while let Some(rec) = asm.next_record() {
+                    records.push(rec.map(|i| asm.field(i).to_vec()).collect::<Vec<_>>());
+                }
+            }
+            let expected = if quote.is_empty() { field } else { field.replace("\"\"", "\"") };
+            assert_eq!(records, vec![
+                vec![b"x".to_vec()],
+                vec![b"y".to_vec(), expected.into_bytes(), b"z".to_vec()],
+            ]);
+        }
+    }
 }
