@@ -1830,12 +1830,29 @@ impl<'ctx> Codegen<'ctx> {
                         return (v, fty.clone(), true);
                     }
                 }
-                // A sum node read into its own nullable type is the same pointer, borrowed.
-                if Self::field_slot(&src_fty) == FieldSlot::Ptr(PtrSlot::SumNode)
-                    && Self::nullable_sum_type(fty).is_some_and(|s| Type::same_sum_tags(&src_fty, &s))
-                {
-                    let node = self.sealed_field_get(*obj, k, src_fields, &src_fty);
-                    return (node, fty.clone(), false);
+                if Self::field_slot(&src_fty) == FieldSlot::Ptr(PtrSlot::SumNode) {
+                    let nullable = Self::nullable_sum_type(fty);
+                    // A sum node read into its own nullable type is the same pointer, borrowed.
+                    if nullable.as_ref().is_some_and(|s| Type::same_sum_tags(&src_fty, s)) {
+                        let node = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                        return (node, fty.clone(), false);
+                    }
+                    // Into a sum laid out differently: a node of its own.
+                    let target = nullable.clone().or_else(|| Self::is_sum_type(fty).then(|| fty.clone()));
+                    if let Some(target) = target.filter(|t| !Type::same_sum_tags(&src_fty, t)) {
+                        let node = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                        let map = self.sumnode_materialize_to_object(node, &src_fty, llvm_fn);
+                        let boxed = self.box_map_of(map);
+                        let copy = self.sumnode_project_from_boxed(boxed, &any, &target, llvm_fn);
+                        self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                        if !Self::field_slot(fty).is_tagged() {
+                            return (copy, fty.clone(), true);
+                        }
+                        let tagged = self.box_nullable_sumnode(copy.into_pointer_value(), &target, llvm_fn);
+                        self.emit_release(copy, &target);
+                        return (tagged, any, true);
+                    }
                 }
                 // A nullable record is held as a raw pointer, which a union slot cannot take as it is.
                 if Self::is_union_type(fty)

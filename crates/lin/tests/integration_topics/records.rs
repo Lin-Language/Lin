@@ -13441,3 +13441,40 @@ print(a)
 {"g": {"t": "y", "s": "q"}}"##;
     assert_eq!(run(src).join("\n"), expected);
 }
+
+#[test]
+fn test_a_sum_field_converted_into_a_wider_sum_is_a_copy_of_the_node() {
+    let src = r##"
+import { print } from "std/io"
+type C = { "c": "p", "n": Int32 } | { "c": "q", "s": String }
+type D = { "c": "p", "n": Int32 | String } | { "c": "q", "s": String } | { "c": "r", "z": Float64 }
+type S = { "k": "a", "ch": C } | { "k": "b", "s": String }
+type X = { "k": "a", "ch": D } | { "k": "b", "s": String }
+type H = { "g": S }
+type W = { "g": X }
+type N = { "g": X | Null }
+val put = (g: X): Null =>
+  if g["k"] == "a" then g["ch"] = { "c": "r", "z": 1.5 }
+  return null
+val f = (h: H): Null =>
+  val w: W = h
+  val n: N = h
+  print("${w} ${n}")
+  put(w["g"])
+  print("${w}")
+  print("${h}")
+  val s = h["g"]
+  if s["k"] == "a" then
+    val ch = s["ch"]
+    if ch["c"] == "p" then print("${ch["n"] + 1}")
+  return null
+val h: H = { "g": { "k": "a", "ch": { "c": "p", "n": 5 } } }
+f(h)
+f(h)
+"##;
+    let once = r##"{"g": {"k": "a", "ch": {"c": "p", "n": 5}}} {"g": {"k": "a", "ch": {"c": "p", "n": 5}}}
+{"g": {"k": "a", "ch": {"c": "r", "z": 1.5}}}
+{"g": {"k": "a", "ch": {"c": "p", "n": 5}}}
+6"##;
+    assert_eq!(run(src).join("\n"), format!("{once}\n{once}"));
+}

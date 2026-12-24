@@ -2007,6 +2007,27 @@ impl Type {
     /// `Num | Neg | Add`) or a variant with a different payload (`{k:"a", x:Int64, v:Int32}` vs
     /// `{k:"a", v:Int32}`) does not.
     pub fn same_sum_tags(a: &Type, b: &Type) -> bool {
+        Type::same_sum_tags_in(a, b, &mut Vec::new())
+    }
+
+    /// Two recursive children, compared by what they hold. A pair met again is taken to agree.
+    fn same_sum_child(a: &Type, b: &Type, seen: &mut Vec<(Type, Type)>) -> bool {
+        if a == b || seen.iter().any(|(x, y)| x == a && y == b) {
+            return true;
+        }
+        seen.push((a.clone(), b.clone()));
+        let body = |t: &Type| match t {
+            Type::Named(n) => Type::alias_body(n).or_else(|| Type::unique_sum_alias_body(n)),
+            _ => Some(t.clone()),
+        };
+        match (body(a), body(b)) {
+            (Some(x), Some(y)) => x == y || Type::same_sum_tags_in(&x, &y, seen),
+            // An alias with no recorded expansion cannot be told from a written-out one.
+            _ => matches!(a, Type::Named(_)) != matches!(b, Type::Named(_)),
+        }
+    }
+
+    fn same_sum_tags_in(a: &Type, b: &Type, seen: &mut Vec<(Type, Type)>) -> bool {
         let (Some(sa), Some(sb)) = (Type::sum_of(a), Type::sum_of(b)) else { return false };
         let (sa, sb) = (Type::sum_canon(&sa), Type::sum_canon(&sb));
         let (Some(ka), Some(kb)) = (Type::sum_type_discriminant(&sa), Type::sum_type_discriminant(&sb)) else {
@@ -2023,7 +2044,9 @@ impl Type {
         va.iter().zip(vb.iter()).all(|(x, y)| match (x, y) {
             (Type::Object { fields: fx, .. }, Type::Object { fields: fy, .. }) => {
                 fx.len() == fy.len()
-                    && fx.iter().all(|(n, tx)| fy.get(n).is_some_and(|ty| (child(tx) && child(ty)) || tx == ty))
+                    && fx.iter().all(|(n, tx)| {
+                        fy.get(n).is_some_and(|ty| tx == ty || (child(tx) && child(ty) && Type::same_sum_child(tx, ty, seen)))
+                    })
             }
             _ => false,
         })
