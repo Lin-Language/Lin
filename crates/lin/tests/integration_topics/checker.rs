@@ -5949,3 +5949,51 @@ fn test_reading_an_imported_generic_value_that_has_no_such_read() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "null\nnull\n");
     let _ = fs::remove_dir_all(&dir);
 }
+
+const NOISY: &str = r#"import { print } from "std/io"
+val noisy = <T>(x: T, label: String): T =>
+  print("called ${label}")
+  return x
+"#;
+
+#[test]
+fn test_an_impossible_type_test_in_an_if_still_evaluates_its_operand() {
+    let out = run(&format!(
+        r#"{NOISY}val kindOf = <T>(x: T): String =>
+  if noisy(x, "string") is String then
+    return "string"
+  if noisy(x, "object") is {{ "a": Int32 }} then
+    return "object"
+  return "other"
+print(kindOf(1))
+"#
+    ));
+    assert_eq!(out, ["called string", "called object", "other"]);
+}
+
+#[test]
+fn test_an_impossible_type_test_left_of_and_still_evaluates_its_operand() {
+    let out = run(&format!(
+        r#"{NOISY}val both = <T>(x: T): Boolean => noisy(x, "left") is String && noisy(x, "right") is String
+val after = <T>(x: T): String =>
+  if noisy(x, "first") is Int32 && noisy(x, "second") is String then
+    return "yes"
+  return "no"
+print(both(1))
+print(after(2))
+"#
+    ));
+    assert_eq!(out, ["called left", "false", "called first", "called second", "no"]);
+}
+
+#[test]
+fn test_an_impossible_type_test_bound_to_a_val_still_evaluates_its_operand() {
+    let out = run(&format!(
+        r#"{NOISY}val asValue = <T>(x: T): Boolean =>
+  val t = noisy(x, "value") is Boolean
+  return !t
+print(asValue(1))
+"#
+    ));
+    assert_eq!(out, ["called value", "true"]);
+}

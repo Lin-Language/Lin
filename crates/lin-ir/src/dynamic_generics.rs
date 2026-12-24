@@ -101,29 +101,64 @@ fn is_dead_test(test: &TypedExpr, subs: &HashMap<u32, Type>) -> bool {
     matches!((kind(&subst_type(&tested, subs)), wanted), (Some(a), Some(b)) if a != b)
 }
 
+/// Whether leaving `expr` unevaluated cannot be observed.
+fn is_silent(expr: &TypedExpr, subs: &HashMap<u32, Type>) -> bool {
+    match expr {
+        TypedExpr::LocalGet { .. } | TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) => true,
+        TypedExpr::Coerce { expr, to, .. } => *to == DYNAMIC && is_silent(expr, subs),
+        TypedExpr::Index { object, key, .. } => {
+            matches!(key.as_ref(), TypedExpr::StringLit(..))
+                && matches!(subst_type(&object.ty(), subs), Type::Object { .. })
+                && is_silent(object, subs)
+        }
+        _ => false,
+    }
+}
+
+/// `first`, evaluated for its effects, then `then`.
+fn after(first: TypedExpr, then: TypedExpr, subs: &HashMap<u32, Type>) -> TypedExpr {
+    if is_silent(&first, subs) {
+        return then;
+    }
+    let (ty, span) = (then.ty(), first.span());
+    TypedExpr::Block { stmts: vec![TypedStmt::Expr(first)], expr: Box::new(then), ty, span }
+}
+
+fn is_always_false(cond: &TypedExpr) -> bool {
+    match cond {
+        TypedExpr::BoolLit(value, ..) => !value,
+        TypedExpr::Block { expr, .. } => is_always_false(expr),
+        TypedExpr::BinaryOp { left, op: BinOp::And, right, .. } => {
+            is_always_false(left) || is_always_false(right)
+        }
+        _ => false,
+    }
+}
+
 /// Rewrite the generic body `expr` for the instantiation `subs`, before its types are substituted.
 pub(crate) fn make_reads_dynamic(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     for_each_child_mut(expr, &mut |c| make_reads_dynamic(c, subs));
     if is_dead_test(expr, subs) {
-        *expr = TypedExpr::BoolLit(false, expr.span());
+        let span = expr.span();
+        if let TypedExpr::Is { expr: tested, .. } = std::mem::replace(expr, TypedExpr::NullLit(span)) {
+            *expr = after(*tested, TypedExpr::BoolLit(false, span), subs);
+        }
         return;
     }
     match expr {
-        TypedExpr::If { cond, else_br, result_type, span, .. }
-            if matches!(cond.as_ref(), TypedExpr::BoolLit(false, ..)) =>
-        {
+        TypedExpr::If { cond, else_br, result_type, span, .. } if is_always_false(cond) => {
             let (to, span) = (result_type.clone(), *span);
+            let cond = std::mem::replace(cond.as_mut(), TypedExpr::NullLit(span));
             let mut kept = std::mem::replace(else_br.as_mut(), TypedExpr::NullLit(span));
             let from = kept.ty();
             if from != to {
                 kept = TypedExpr::Coerce { expr: Box::new(kept), from, to, span };
             }
-            *expr = kept;
+            *expr = after(cond, kept, subs);
         }
-        TypedExpr::BinaryOp { left, op: BinOp::And, span, .. }
-            if matches!(left.as_ref(), TypedExpr::BoolLit(false, ..)) =>
-        {
-            *expr = TypedExpr::BoolLit(false, *span);
+        TypedExpr::BinaryOp { left, op: BinOp::And, .. } if is_always_false(left) => {
+            let span = left.span();
+            *expr = std::mem::replace(left.as_mut(), TypedExpr::NullLit(span));
         }
         TypedExpr::Index { object, key, .. } => {
             let key = subst_type(&key.ty(), subs);
