@@ -2468,43 +2468,34 @@ pub unsafe extern "C-unwind" fn lin_map_omit(
     slot: *const *mut LinMap,
 ) -> *mut LinMap {
     let count = if keys.is_null() { 0 } else { (*keys).len };
-    let mut boxes: Vec<*mut TaggedVal> = Vec::with_capacity(count as usize);
-    for i in 0..count {
-        boxes.push(crate::array::lin_array_get_tagged(keys, i as i64));
-    }
-    let names = boxes.iter().map(|&b| (*b).payload as *const LinString);
+    // Borrowed from the list: a list of strings builds no value to read one.
+    let names = (0..count).map(|i| crate::elem_read::lin_array_borrow_value(keys, i as i64).payload as *const LinString);
     // An integer-keyed map read through `AnyVal` is copied to a String-keyed one.
     let strings = !src.is_null() && (*src).key_kind == KEY_KIND_STRING;
-    let out = if strings && !lin_map_take(src, expected, slot).is_null() {
+    if strings && !lin_map_take(src, expected, slot).is_null() {
         for name in names {
             remove_string_key(src, name);
         }
-        src
-    } else {
-        let out = lin_map_alloc(0, KEY_KIND_STRING);
-        let excluded: Vec<*const LinString> = names.collect();
-        // A long list of keys is looked up in a map of them.
-        if strings && excluded.len() > 8 {
-            let skip = lin_map_alloc(excluded.len() as u32, KEY_KIND_STRING);
-            let mark = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
-            for &name in &excluded {
-                lin_map_set(skip, name as *mut LinString, &mark);
-            }
-            let len = if src.is_null() { 0 } else { (*src).len };
-            for i in 0..len as usize {
-                let key = *(*src).order.add(i);
-                if lin_map_has(skip, key as *const LinString) == 0 {
-                    copy_map_entry(out, src, key);
-                }
-            }
-            lin_map_release(skip);
-        } else {
-            lin_map_copy_except(out, src, excluded.as_ptr(), excluded.len() as u32);
+        return src;
+    }
+    let out = lin_map_alloc(0, KEY_KIND_STRING);
+    let excluded: Vec<*const LinString> = names.collect();
+    // A long list of keys is looked up in a map of them.
+    if strings && excluded.len() > 8 {
+        let skip = lin_map_alloc(excluded.len() as u32, KEY_KIND_STRING);
+        let mark = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
+        for &name in &excluded {
+            lin_map_set(skip, name as *mut LinString, &mark);
         }
-        out
-    };
-    for b in boxes {
-        crate::tagged::lin_tagged_release(b as *mut u8);
+        for i in 0..(*src).len as usize {
+            let key = *(*src).order.add(i);
+            if lin_map_has(skip, key as *const LinString) == 0 {
+                copy_map_entry(out, src, key);
+            }
+        }
+        lin_map_release(skip);
+    } else {
+        lin_map_copy_except(out, src, excluded.as_ptr(), excluded.len() as u32);
     }
     out
 }
