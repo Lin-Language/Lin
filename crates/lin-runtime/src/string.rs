@@ -1517,6 +1517,12 @@ pub extern "C" fn lin_int_to_string(n: i64) -> *mut LinString {
     if n >= crate::tagged::SMALL_INT_MIN && n < crate::tagged::SMALL_INT_MAX {
         return int_str_cache().0[(n - crate::tagged::SMALL_INT_MIN) as usize];
     }
+    lin_int_format(n)
+}
+
+/// A new string holding `n` in decimal.
+#[no_mangle]
+pub extern "C" fn lin_int_format(n: i64) -> *mut LinString {
     let len = dec_len_i64(n);
     // SAFETY: `write_i64_at` fills all `len` bytes of the fresh string.
     unsafe {

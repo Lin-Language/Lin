@@ -1934,3 +1934,28 @@ print(t)
     );
     run_asan_case(src, true, true);
 }
+
+/// An integer converted on its own reads the same as inside a longer interpolation, at every width.
+#[test]
+fn test_lone_integer_to_string_at_every_width() {
+    let mut src = String::from("import { print } from \"std/io\"\nimport { toString } from \"std/string\"\n");
+    let mut want = Vec::new();
+    let cases = [
+        ("Int8", &["-128", "0", "127"][..]),
+        ("Int16", &["-32768", "32767"]),
+        ("Int32", &["-2147483648", "-129", "-128", "65535", "65536", "2147483647"]),
+        ("Int64", &["-9223372036854775808", "9223372036854775807"]),
+        ("UInt8", &["0", "255"]),
+        ("UInt16", &["65535"]),
+        ("UInt32", &["4294967295"]),
+        ("UInt64", &["0", "18446744073709551615"]),
+    ];
+    for (i, (ty, values)) in cases.iter().enumerate() {
+        src.push_str(&format!("val show{i} = (n: {ty}): Null => print(\"${{n.toString()}} ${{n}} ${{toString(n)}}\")\n"));
+        for value in values.iter() {
+            src.push_str(&format!("show{i}({value})\n"));
+            want.push(format!("{value} {value} {value}"));
+        }
+    }
+    assert_eq!(run(&src), want);
+}
