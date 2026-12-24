@@ -1755,7 +1755,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 Some(re) => (lower_expr(re, builder, ctx), re.ty()),
                 None => (lower_expr(expr, builder, ctx), from.clone()),
             };
-            let src = super::coerce::copy_map_record(src, &from_ty, to, builder);
             let dst = builder.alloc_temp(to.clone());
             builder.emit(Instruction::Coerce {
                 dst,
@@ -2217,9 +2216,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     }
                     let t = lower_expr(e, builder, ctx);
                     let ety = e.ty();
-                    let t = match position {
-                        Some(slot) => super::coerce::copy_map_record(t, &ety, slot, builder),
-                        None => t,
+                    let t = match (position, ty) {
+                        (Some(slot), _) => super::coerce::copy_map_record(t, &ety, slot, builder),
+                        (None, Type::Array(element)) if super::coerce::sum_relayout(&ety, element) => {
+                            super::coerce::copy_map_record(t, &ety, element, builder)
+                        }
+                        _ => t,
                     };
                     // A SEALED-record element coerced into a BOXED `LinObject` element (the heap-field
                     // `Trip[]` branch: `elem_ty` is the unsealed Object form) is MATERIALIZED by
@@ -3156,7 +3158,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let copied_box;
             let copy_to = slot_type(obj_ty, key)
                 .or(record_field)
-                .filter(|slot| crate::map_copy::map_record_copy(&value.ty(), slot).is_some());
+                .filter(|slot| super::coerce::needs_own_copy(&value.ty(), slot));
             let value: &Box<TypedExpr> = match copy_to {
                 Some(slot) => {
                     copied_box = Box::new(TypedExpr::Coerce { expr: value.clone(), from: value.ty(), to: slot.clone(), span: value.span() });

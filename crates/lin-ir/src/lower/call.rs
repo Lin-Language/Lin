@@ -73,10 +73,11 @@ pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, only_reads:
     let t = lower_expr(a, builder, ctx);
     // A callee that keeps or writes what it is given gets a value of its own where the slot's
     // fields are typed differently.
-    let t = match param_ty {
-        Some(p) if crate::map_copy::map_record_copy(&a.ty(), p).is_some() && !only_reads => super::coerce::copy_map_record(t, &a.ty(), p, builder),
-        _ => t,
-    };
+    if let Some(p) = param_ty {
+        if super::coerce::needs_own_copy(&a.ty(), p) && !only_reads {
+            return super::coerce::copy_map_record(t, &a.ty(), p, builder);
+        }
+    }
     let coerced = lower_coerce_arg(t, &a.ty(), param_ty, builder);
     coerced
 }

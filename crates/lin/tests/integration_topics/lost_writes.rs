@@ -939,11 +939,7 @@ const TOP_LEVEL: &[&str] = &["destrparam"];
 
 /// A recursive sum declared after its records is a node, and these ways give a copy of it that
 /// faults on a write.
-const READ_ONLY_NODE: &[&str] = &[
-    "nullable", "coalesce", "fieldlit", "fieldnamed", "fieldassign", "elemlit", "elemassign", "maplit", "mapassign",
-    "concat", "flatmap", "spreadlist", "spreadover", "spreadrec", "reduceinit", "tuple", "mapiter", "mapiterbare",
-    "destrparam", "ifjoin", "retstmt", "async", "capture", "fnvalarg", "fnvalret", "fnvalpassed", "fnvalmap", "fnvalstores", "genericpair",
-];
+const READ_ONLY_NODE: &[&str] = &["async"];
 
 /// Name, types, source binding, and whether the families are sums, whose write needs an `is`.
 const FAMILIES: &[(&str, &str, &str, bool)] = &[
