@@ -251,7 +251,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Record `idx` of a pointer-backed list, borrowed: no reference is taken.
-    pub(crate) fn record_pointer_elem(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>) -> BasicValueEnum<'ctx> {
+    pub(crate) fn record_pointer_elem(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, proven_inbounds: bool) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let i64_ty = self.context.i64_type();
         let i8_ty = self.context.i8_type();
@@ -261,18 +261,20 @@ impl<'ctx> Codegen<'ctx> {
         let data_pp = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(24, false)], "rec_data_pp") };
         let data = self.builder.load(ptr_ty, data_pp, "rec_data");
         self.tbaa_tag_hdr(data);
-        let len_p = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(8, false)], "rec_len_p") };
-        let len = self.builder.load(i64_ty, len_p, "rec_len");
-        self.tbaa_tag_hdr(len);
-        let outside = self.builder.int_compare(IntPredicate::UGE, idx, len.into_int_value(), "rec_oob");
-        let ok_b = self.context.append_basic_block(llvm_fn, "rec_ok");
-        let oob_b = self.context.append_basic_block(llvm_fn, "rec_oob");
-        self.builder.conditional_branch(outside, oob_b, ok_b);
-        self.builder.position_at_end(oob_b);
-        let fault = self.get_or_declare_fn("lin_sealed_ptr_array_get_ptr", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
-        self.builder.call(fault, &[arr_ptr.into(), idx.into()], "rec_oobcall");
-        self.builder.unreachable();
-        self.builder.position_at_end(ok_b);
+        if !proven_inbounds {
+            let len_p = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(8, false)], "rec_len_p") };
+            let len = self.builder.load(i64_ty, len_p, "rec_len");
+            self.tbaa_tag_hdr(len);
+            let outside = self.builder.int_compare(IntPredicate::UGE, idx, len.into_int_value(), "rec_oob");
+            let ok_b = self.context.append_basic_block(llvm_fn, "rec_ok");
+            let oob_b = self.context.append_basic_block(llvm_fn, "rec_oob");
+            self.builder.conditional_branch(outside, oob_b, ok_b);
+            self.builder.position_at_end(oob_b);
+            let fault = self.get_or_declare_fn("lin_sealed_ptr_array_get_ptr", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+            self.builder.call(fault, &[arr_ptr.into(), idx.into()], "rec_oobcall");
+            self.builder.unreachable();
+            self.builder.position_at_end(ok_b);
+        }
         let slot = unsafe { self.builder.gep(ptr_ty, data.into_pointer_value(), &[idx], "rec_slot") };
         self.builder.load(ptr_ty, slot, "rec_elem")
     }

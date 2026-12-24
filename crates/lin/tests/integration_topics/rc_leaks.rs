@@ -12922,3 +12922,38 @@ print("done ${xs[0]}")
         "sort_fault",
     );
 }
+
+#[test]
+fn test_a_record_sort_whose_comparator_writes_keeps_or_faults_leaks_nothing() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { for, range, map } from "std/iter"
+import { sort, push, pop } from "std/array"
+import { toString } from "std/string"
+
+type P = { "id": Int32, "name": String }
+val xs = range(0, 12).map((i): P => { "id": i % 5, "name": "v${toString(i)}" })
+val none: Int32[] = []
+range(0, {N}).for(i =>
+  val kept: P[] = []
+  val s = xs.sort((a, b) =>
+    kept.push(a)
+    return a["id"] - b["id"])
+  val w: P[] = range(0, 12).map((j): P => { "id": j % 5, "name": "w${toString(j)}" })
+  val t = w.sort((a, b) =>
+    w.pop()
+    w[0] = { "id": i, "name": "new${toString(i)}" }
+    a["name"] = "${a["id"]}"
+    return a["id"] - b["id"])
+  val p = async(() => xs.sort((a, b) => if a["name"] == "v7" then none[i] else a["id"] - b["id"]))
+  val r = await(p)
+  print("${s[0]["name"]} ${kept[1]["name"]} ${t[11]["name"]}")
+)
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "record_sort_borrows",
+    )
+}

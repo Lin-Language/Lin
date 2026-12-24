@@ -4896,6 +4896,10 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     // reference. The
     // positions index a snapshot taken before the first call, which the comparator cannot reach.
     let snapshot = copy_records(arr, &arr_ty, n, &elem_ty, result_type, builder, None);
+    // The snapshot holds its records until the sort ends, so the comparator borrows each one.
+    if is_sealed_scalar_array(result_type) {
+        builder.record_pointer_temps.insert(snapshot);
+    }
     let index_ty = Type::Array(Box::new(Type::Int32));
     let [order, work] = std::array::from_fn(|_| alloc_output_array_with_capacity(&Type::Int32, &index_ty, Some(n), builder));
     emit_counted(n, builder, |i, b| {
@@ -4906,49 +4910,22 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     });
     finish_output(order.0, order.1, n, builder);
     finish_output(work.0, work.1, n, builder);
-    // A comparator that only reads fields of its parameters reads them in a packed snapshot.
-    let in_place = is_sealed_scalar_array(result_type)
-        && lam_params.len() == 2
-        && lam_params.iter().all(|p| p.ty == elem_ty && elem_used_only_for_scalar_fields(p.slot, &lam_body));
     let merge = difference_key(&lam_params, &lam_body).map(|key| {
         let key_ty = Type::Array(Box::new(Type::Int32));
         let (keys, flat) = alloc_output_array_with_capacity(&Type::Int32, &key_ty, Some(n), builder);
-        emit_counted(n, builder, |i, b| {
+        emit_counted(n, builder, |position, b| {
             let param = std::slice::from_ref(&lam_params[key.param]);
-            let value = if in_place {
-                ctx.packed_elem_slots.insert(param[0].slot, (snapshot, i, elem_ty.clone()));
-                let value = lower_expr(key.of, b, ctx);
-                ctx.packed_elem_slots.remove(&param[0].slot);
-                value
-            } else {
-                let elem = LoopSource::Values(snapshot).elem(result_type, &elem_ty, i, b);
-                inline_lambda_body(param, key.of, &[(elem, elem_ty.clone())], b, ctx).0
-            };
-            store_output(keys, flat, &Type::Int32, i, value, &Type::Int32, b);
+            let elem = read_in_bounds(snapshot, result_type, &elem_ty, position, b);
+            let value = inline_lambda_body(param, key.of, &[(elem, elem_ty.clone())], b, ctx).0;
+            store_output(keys, flat, &Type::Int32, position, value, &Type::Int32, b);
         });
         finish_output(keys, flat, n, builder);
         sort_unless_done("lin_order_by_difference", vec![keys, order.0], key.descending, builder)
     });
     emit_merge_sort(n, order.0, work.0, &index_ty, &Type::Int32, builder, ctx, |a, b, builder, ctx| {
         let [a, b] = [a, b].map(|position| coerce_scalar_exact(position, &Type::Int32, &Type::Int64, builder));
-        if in_place {
-            for (param, position) in lam_params.iter().zip([a, b]) {
-                ctx.packed_elem_slots.insert(param.slot, (snapshot, position, elem_ty.clone()));
-            }
-            begin_ret_exit(builder, lam_body.ty());
-            let raw = lower_expr(&lam_body, builder, ctx);
-            let raw_ty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| lam_body.ty());
-            let result = finish_ret_exit(builder, raw, raw_ty);
-            for param in &lam_params {
-                ctx.packed_elem_slots.remove(&param.slot);
-            }
-            result
-        } else {
-            let [a, b] = [a, b].map(|position| {
-                LoopSource::Values(snapshot).elem(result_type, &elem_ty, position, builder)
-            });
-            inline_lambda_body(&lam_params, &lam_body, &[(a, elem_ty.clone()), (b, elem_ty.clone())], builder, ctx)
-        }
+        let [a, b] = [a, b].map(|position| read_in_bounds(snapshot, result_type, &elem_ty, position, builder));
+        inline_lambda_body(&lam_params, &lam_body, &[(a, elem_ty.clone()), (b, elem_ty.clone())], builder, ctx)
     });
     if let Some(sorted) = merge {
         builder.terminate(Terminator::Jump(sorted));
@@ -5031,6 +5008,17 @@ fn sort_unless_done(symbol: &str, mut args: Vec<Temp>, descending: bool, builder
     sorted
 }
 
+/// `list[position]`, where `position` comes from a permutation of the list's positions.
+fn read_in_bounds(list: Temp, list_ty: &Type, elem_ty: &Type, position: Temp, builder: &mut FuncBuilder) -> Temp {
+    let elem = builder.alloc_temp(elem_ty.clone());
+    builder.emit(Instruction::Index {
+        dst: elem, object: list, key: position,
+        obj_ty: list_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone(),
+        nonneg: true, proven_inbounds: true,
+    });
+    elem
+}
+
 /// A new record list of `len` elements of `source`: element `i` is `source[order[i]]`, or `source[i]`
 /// without an `order`.
 fn copy_records(
@@ -5056,7 +5044,10 @@ fn copy_records(
             }
             None => i,
         };
-        let elem = LoopSource::Values(source).elem(source_ty, elem_ty, at, b);
+        let elem = match order {
+            Some(_) => read_in_bounds(source, source_ty, elem_ty, at, b),
+            None => LoopSource::Values(source).elem(source_ty, elem_ty, at, b),
+        };
         store_output(out, flat, elem_ty, i, elem, elem_ty, b);
     });
     finish_output(out, flat, len, builder);
@@ -5186,9 +5177,9 @@ fn emit_merge_sort(
     // m_cmp: cmp(out[i], out[j]) <= 0 → take left (stable), else take right. Comparator inlined.
     builder.switch_to(m_cmp);
     let a_val = builder.alloc_temp(elem_ty.clone());
-    builder.emit(Instruction::Index { dst: a_val, object: out, key: mi, obj_ty: buf_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: false, proven_inbounds: false});
+    builder.emit(Instruction::Index { dst: a_val, object: out, key: mi, obj_ty: buf_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: true, proven_inbounds: true});
     let b_val = builder.alloc_temp(elem_ty.clone());
-    builder.emit(Instruction::Index { dst: b_val, object: out, key: mj, obj_ty: buf_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: false, proven_inbounds: false});
+    builder.emit(Instruction::Index { dst: b_val, object: out, key: mj, obj_ty: buf_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: true, proven_inbounds: true});
     let (cmp_raw, cmp_ty) = compare(a_val, b_val, builder, ctx);
     // The comparator returns an Int32 cmp value; coerce a boxed/widened result to a concrete Int32.
     let cmp_i32 = coerce_arg_to_param_repr(cmp_raw, &cmp_ty, &Type::Int32, builder);
@@ -5200,8 +5191,8 @@ fn emit_merge_sort(
     // m_take_l: work[k] = out[i]; i += 1
     builder.switch_to(m_take_l);
     let lv = builder.alloc_temp(elem_ty.clone());
-    builder.emit(Instruction::Index { dst: lv, object: out, key: mi, obj_ty: buf_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: false, proven_inbounds: false});
-    builder.emit(Instruction::IndexSet { object: work, key: mk, value: lv, obj_ty: buf_ty.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
+    builder.emit(Instruction::Index { dst: lv, object: out, key: mi, obj_ty: buf_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: true, proven_inbounds: true});
+    builder.emit(Instruction::IndexSet { object: work, key: mk, value: lv, obj_ty: buf_ty.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: true, proven_inbounds: true });
     let mi_inc = builder.alloc_temp(Type::Int64);
     builder.emit(Instruction::Binary { dst: mi_inc, op: BinOp::Add, lhs: mi, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
     builder.terminate(Terminator::Jump(m_advance));
@@ -5210,8 +5201,8 @@ fn emit_merge_sort(
     // m_take_r: work[k] = out[j]; j += 1
     builder.switch_to(m_take_r);
     let rv = builder.alloc_temp(elem_ty.clone());
-    builder.emit(Instruction::Index { dst: rv, object: out, key: mj, obj_ty: buf_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: false, proven_inbounds: false});
-    builder.emit(Instruction::IndexSet { object: work, key: mk, value: rv, obj_ty: buf_ty.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
+    builder.emit(Instruction::Index { dst: rv, object: out, key: mj, obj_ty: buf_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: true, proven_inbounds: true});
+    builder.emit(Instruction::IndexSet { object: work, key: mk, value: rv, obj_ty: buf_ty.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: true, proven_inbounds: true });
     let mj_inc = builder.alloc_temp(Type::Int64);
     builder.emit(Instruction::Binary { dst: mj_inc, op: BinOp::Add, lhs: mj, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
     builder.terminate(Terminator::Jump(m_advance));
@@ -5250,8 +5241,8 @@ fn emit_merge_sort(
         builder.terminate(Terminator::CondJump { cond, then_block: body, else_block: exit });
         builder.switch_to(body);
         let wv = builder.alloc_temp(elem_ty.clone());
-        builder.emit(Instruction::Index { dst: wv, object: work, key: i, obj_ty: buf_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: false, proven_inbounds: false});
-        builder.emit(Instruction::IndexSet { object: out, key: i, value: wv, obj_ty: buf_ty.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
+        builder.emit(Instruction::Index { dst: wv, object: work, key: i, obj_ty: buf_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: true, proven_inbounds: true});
+        builder.emit(Instruction::IndexSet { object: out, key: i, value: wv, obj_ty: buf_ty.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: true, proven_inbounds: true });
         builder.emit(Instruction::Binary { dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
         builder.terminate(Terminator::Jump(header));
         builder.switch_to(exit);

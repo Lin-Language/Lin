@@ -4403,7 +4403,7 @@ impl<'ctx> Codegen<'ctx> {
                                     self.scratch_request = self.scratch_candidates.contains(dst);
                                     self.borrow_read = self.scratch_borrowed.contains(dst);
                                     result = Some(if func.borrows_record(*object, key_ty, result_ty) {
-                                        self.record_pointer_elem(obj_v, key_v.into_int_value())
+                                        self.record_pointer_elem(obj_v, key_v.into_int_value(), *proven_inbounds)
                                     } else {
                                         self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds)
                                     });
