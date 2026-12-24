@@ -645,7 +645,8 @@ impl<'ctx> Codegen<'ctx> {
     /// True when a raw nullable record of `from_ty` cannot be reinterpreted as `to_ty` (another
     /// raw nullable record) because the two records' field layouts differ.
     pub(crate) fn nullable_record_layouts_differ(&self, from_ty: &Type, to_ty: &Type) -> bool {
-        self.nullable_record_layouts(from_ty, to_ty).is_some_and(|(f, t)| !self.deep_same_layout(&f, &t))
+        self.nullable_record_layouts(from_ty, to_ty)
+            .is_some_and(|(f, t)| !lin_ir::anon_safety::declared_alike(from_ty, to_ty) || !self.deep_same_layout(&f, &t))
     }
 
     /// `Type::same_layout`, with `Named` references (the recursive fields of a self-referential
@@ -663,6 +664,9 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     fn deep_layout_eq(&self, x: &Type, y: &Type, assumed: &mut std::collections::HashSet<(String, String)>) -> bool {
+        if !lin_ir::anon_safety::declared_alike(x, y) {
+            return false;
+        }
         match (x, y) {
             (Type::Named(n), Type::Named(m)) => {
                 if n == m || !assumed.insert((n.clone(), m.clone())) {
@@ -702,7 +706,7 @@ impl<'ctx> Codegen<'ctx> {
         // calls a re-projection must produce a fresh struct. Inside it, a nested field whose layout
         // matches all the way down (`deep_same_layout`) keeps its pointer, so a differently named
         // but identical recursive record costs one node copy, not a walk.
-        if Type::same_layout(&from_fields, &to_fields) {
+        if Type::same_layout(&from_fields, &to_fields) && lin_ir::anon_safety::declared_alike(from_ty, to_ty) {
             return None;
         }
         let f = self.nullable_record_reproject_fn(&from_fields, &to_fields);

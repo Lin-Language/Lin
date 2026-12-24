@@ -366,6 +366,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
     for m in imported_modules.values_mut() {
         lin_ir::lit_erase::erase_int_lit_unions(m);
     }
+    lin_check::types::Type::respell_record_registry(lin_ir::lit_erase::erase_type);
 
     // Surface any type-check warnings (e.g. exhaustiveness, did-you-mean) rendered against the
     // main module's source.
