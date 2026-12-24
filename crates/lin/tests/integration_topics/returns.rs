@@ -2062,3 +2062,24 @@ print(toString([1, 2].map(g)))
     assert_eq!(run(&src), want);
     assert_eq!(run_rc_exact(&src), want);
 }
+
+#[test]
+fn test_code_after_a_return_only_warns_whatever_the_declared_return_type() {
+    let source = prog(
+        r#"
+val f = (n: Int32): Int32 =>
+  return n
+  print("never")
+val g = (n: Int32): Int32[] =>
+  val pair: [Int32, Int32] = [n, 2]
+  return pair
+  print("never")
+print(toString(f(1)))
+print(toString(g(1)))
+"#,
+    );
+    let (ok, out) = check_source(&source);
+    assert!(ok, "{out}");
+    assert!(out.contains("unreachable code: control never gets here"), "{out}");
+    assert_eq!(run(&source), vec!["1", "[1, 2]"]);
+}

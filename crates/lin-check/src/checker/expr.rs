@@ -572,36 +572,42 @@ impl Checker {
     }
 
     /// Converts the tuples a function body yields to its declared list, at each branch: the join of the
-    /// branches would hide that they are tuples.
-    pub(super) fn tuple_tails_as_list(&self, body: &mut TypedExpr, declared: &Type) {
+    /// branches would hide that they are tuples. True if there was one.
+    pub(super) fn tuple_tails_as_list(&self, body: &mut TypedExpr, declared: &Type) -> bool {
         let slot = self.resolve_named_body(declared).unwrap_or_else(|| declared.clone());
+        let is_list = matches!(slot, Type::Array(_));
         match body {
             TypedExpr::If { then_br, else_br, result_type, .. } => {
-                self.tuple_tails_as_list(then_br, declared);
-                self.tuple_tails_as_list(else_br, declared);
-                if matches!(slot, Type::Array(_)) && self.types_compatible(result_type, &slot) {
+                let changed = self.tuple_tails_as_list(then_br, declared) | self.tuple_tails_as_list(else_br, declared);
+                if changed && is_list && self.types_compatible(&then_br.ty(), &slot) && self.types_compatible(&else_br.ty(), &slot) {
                     *result_type = slot;
                 }
+                changed
             }
             TypedExpr::Match { arms, result_type, .. } => {
-                for arm in arms {
-                    self.tuple_tails_as_list(&mut arm.body, declared);
+                let mut changed = false;
+                for arm in arms.iter_mut() {
+                    changed |= self.tuple_tails_as_list(&mut arm.body, declared);
                 }
-                if matches!(slot, Type::Array(_)) && self.types_compatible(result_type, &slot) {
+                if changed && is_list && arms.iter().all(|arm| self.types_compatible(&arm.body.ty(), &slot)) {
                     *result_type = slot;
                 }
+                changed
             }
             TypedExpr::Block { expr, ty, .. } => {
-                self.tuple_tails_as_list(expr, declared);
-                *ty = expr.ty();
+                let changed = self.tuple_tails_as_list(expr, declared);
+                if changed {
+                    *ty = expr.ty();
+                }
+                changed
             }
             leaf => {
                 let from = leaf.ty();
-                if let Some(list) = crate::compat::list_slot_for(&from, &slot) {
-                    let span = leaf.span();
-                    let value = std::mem::replace(leaf, TypedExpr::NullLit(span));
-                    *leaf = TypedExpr::Coerce { expr: Box::new(value), from, to: list.clone(), span };
-                }
+                let Some(list) = crate::compat::list_slot_for(&from, &slot).cloned() else { return false };
+                let span = leaf.span();
+                let value = std::mem::replace(leaf, TypedExpr::NullLit(span));
+                *leaf = TypedExpr::Coerce { expr: Box::new(value), from, to: list, span };
+                true
             }
         }
     }
