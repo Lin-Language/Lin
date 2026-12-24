@@ -6769,3 +6769,90 @@ main()
         assert_eq!(out, ["inc 9", "t1 m2", "m2m2"]);
     }
 }
+
+// A local function may use its own name as a value in its body, where no closure nests it.
+#[test]
+fn test_a_local_function_passes_itself_as_a_value() {
+    let src = r##"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { push, length } from "std/array"
+
+type Tree = { "kids": Tree[], "n": Int32 }
+type Step = (Int32) => Null
+
+val visit = <T>(x: T, f: (T) => Null): Null =>
+  f(x)
+  return null
+
+val call = (k: Int32, f: Step): Null => f(k)
+
+val go = (t: Tree, label: String): Null =>
+  var s: Int32 = 0
+  val v = (x: Tree): Null =>
+    s = s + x["n"]
+    x["kids"].for(k => visit(k, v))
+    return null
+  visit(t, v)
+  print("${label} ${s}")
+  val down = (k: Int32): Null =>
+    s = s * 10 + k
+    if k > 0 then call(k - 1, down)
+    return null
+  down(3)
+  print(s)
+  val deep = (k: Int32): Null =>
+    print("${label}:${k}")
+    if k > 0 then range(0, 1).for(i => range(0, 1).for(j => call(k - 1, deep)))
+    return null
+  deep(2)
+  val d = (k: Int32, step: Int32 = 1): Null =>
+    print("${label} ${k} ${step}")
+    val fs = [d]
+    if k > 0 then fs[0](k - step, step)
+    return null
+  d(2)
+  return null
+
+val free = (): Null =>
+  val down = (k: Int32): Int32 =>
+    if k == 0 then return 0
+    val fs: ((Int32) => Int32)[] = [down]
+    return fs[0](k - 1) + 1
+  print(down(3))
+  return null
+
+val returned = (start: Int32): Step =>
+  var total: Int32 = start
+  val me = (k: Int32): Null =>
+    total = total + k
+    print(total)
+    if k > 0 then call(k - 1, me)
+    return null
+  return me
+
+go({ "kids": [{ "kids": [], "n": 2 }], "n": 3 }, "g")
+free()
+val held = returned(5)
+held(1)
+held(0)
+"##;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, ["g 5", "53210", "g:2", "g:1", "g:0", "g 2 1", "g 1 1", "g 0 1", "3", "6", "6", "6"]);
+    }
+}
+
+// A tail call of a local function by its own name is a jump: it builds no closure.
+#[test]
+fn test_a_local_tail_recursion_builds_no_closure_of_itself() {
+    let ir = build_ir(r#"
+import { print } from "std/io"
+val go = (step: Int32): Null =>
+  val count = (i: Int32, total: Int32): Int32 =>
+    return if i == 0 then total else count(i - 1, total + step)
+  print(count(1000, 0))
+  return null
+go(3)
+"#);
+    let count = ir_function(&ir, "count");
+    assert!(!count.contains("lin_closure_alloc") && !count.contains("lin_alloc"), "the loop allocates:\n{count}");
+}
