@@ -1451,7 +1451,6 @@ unsafe fn same_slots_assuming(
     if a.is_null() || b.is_null() {
         return false;
     }
-    assumed.push((a, b));
     let count = |d: *const u8| u32::from_le_bytes([*d, *d.add(1), *d.add(2), *d.add(3)]) as usize;
     let n = count(a);
     if n != count(b) {
@@ -1500,8 +1499,15 @@ unsafe fn same_slots_assuming(
             }
             continue;
         }
-        if !same_slots_assuming(na, nb, typed, assumed) {
-            return false;
+        // The pair is recorded only once there is a descriptor to follow, so comparing two flat
+        // records allocates nothing.
+        if na != nb {
+            if !assumed.contains(&(a, b)) {
+                assumed.push((a, b));
+            }
+            if !same_slots_assuming(na, nb, typed, assumed) {
+                return false;
+            }
         }
     }
     true
