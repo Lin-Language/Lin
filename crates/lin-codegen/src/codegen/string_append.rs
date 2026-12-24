@@ -39,6 +39,8 @@ pub(crate) enum Slot {
     MapEntry { map: Holder, key: lir::Temp },
     /// A parameter of a self-tail-calling function, by position among the user parameters.
     TailParam(usize),
+    /// A record held by a list.
+    Element { list: Holder, index: lir::Temp },
 }
 
 pub(crate) struct Plan {
@@ -59,7 +61,7 @@ fn holds_str(ty: &Type) -> bool {
 
 /// `(dst, src)` when `dst` may be, or point into, the memory of `src`: the same string under another
 /// name, or a box borrowing it.
-fn alias_step(ins: &Instruction) -> Option<(lir::Temp, lir::Temp)> {
+pub(crate) fn alias_step(ins: &Instruction) -> Option<(lir::Temp, lir::Temp)> {
     match ins {
         Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } | Instruction::Coerce { dst, src, .. } => {
             Some((*dst, *src))
@@ -189,6 +191,11 @@ pub(crate) fn follow<'a>(
                     if *value == result =>
                 {
                     Some(Slot::MapEntry { map: holder(&reread, *object), key: *key })
+                }
+                Instruction::IndexSet { object, key, value, obj_ty: Type::Array(_), val_ty: Type::Object { .. }, .. }
+                    if *value == result =>
+                {
+                    Some(Slot::Element { list: holder(&reread, *object), index: *key })
                 }
                 // A tail call's other arguments are computed between the build and the call.
                 _ => break,
