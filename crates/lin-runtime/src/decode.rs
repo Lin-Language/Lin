@@ -58,6 +58,13 @@ struct Cx {
     plan: *mut Plan,
 }
 
+impl Cx {
+    /// What the check holds a value to: two checks of one value differ in outcome only where these do.
+    fn mode(self) -> u8 {
+        self.is_mode as u8 | (self.in_map as u8) << 1 | (self.strict_int as u8) << 2 | (self.checking as u8) << 3
+    }
+}
+
 /// Read-only cursor over the descriptor blob. The blob is a static const global (never freed).
 #[derive(Default)]
 pub(crate) struct Desc {
@@ -177,11 +184,21 @@ unsafe fn validate(
     if crate::deep::stack_low() {
         return validate_deep(value, desc, node, path, cx);
     }
+    if reached_elsewhere(value) {
+        return validate_shared(value, desc, node, path, cx);
+    }
     validate_node(value, desc, node, path, cx)
 }
 
-/// [`validate`] for a value deep enough to be part of a cycle: a check that reaches a value again
-/// where it is already checking it takes it to pass.
+/// Whether the container in `value` has a second owner, so that a walk may reach it again: by another path, or
+/// because it holds itself.
+#[inline(always)]
+unsafe fn reached_elsewhere(value: *const u8) -> bool {
+    let payload = tag_payload(value).1;
+    payload != 0 && crate::string::rc_peek(payload as *const u32) > 1
+}
+
+/// [`validate`] on a new stack when this one is running out.
 #[cold]
 #[inline(never)]
 unsafe fn validate_deep(
@@ -195,10 +212,23 @@ unsafe fn validate_deep(
         return crate::deep::on_new_stack(|| validate(value, desc, node, path, cx));
     }
     // The first level of a thread comes here to find its stack's bounds, and is not a deep one.
-    if !crate::deep::tracking() || tag_payload(value).0 == TAG_SUMNODE {
-        return validate_node(value, desc, node, path, cx);
+    if reached_elsewhere(value) {
+        return validate_shared(value, desc, node, path, cx);
     }
-    let Some(mark) = crate::deep::meet(value as *const TaggedVal, desc.base as usize + node) else {
+    validate_node(value, desc, node, path, cx)
+}
+
+/// [`validate`] for a value the walk may reach again: one it has already met, in this mode, is taken to pass, which
+/// is right both for a value checked before and for one still being checked. So each is walked once.
+#[inline(never)]
+unsafe fn validate_shared(
+    value: *const u8,
+    desc: &Desc,
+    node: usize,
+    path: &mut String,
+    cx: Cx,
+) -> Result<(), String> {
+    let Some(mark) = crate::deep::meet(value as *const TaggedVal, desc.base as usize + node, cx.mode()) else {
         return Ok(());
     };
     let result = validate_node(value, desc, node, path, cx);
@@ -925,6 +955,7 @@ pub(crate) unsafe fn decode(
     path: &mut String,
     in_map: bool,
 ) -> Result<Option<*mut u8>, String> {
+    let _met = crate::deep::met_scope();
     // Held while the value is decoded, for one deep enough to be part of a cycle.
     let mut _open = None;
     if !value.is_null() && matches!(*value, TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE) && crate::deep::stack_low() {
@@ -1578,12 +1609,14 @@ pub unsafe extern "C-unwind" fn lin_matches_schema(value: *const u8, desc: *cons
 /// Whether `value`, which may hold itself, converts to the type of the descriptor `desc`, changing
 /// nothing.
 pub(crate) unsafe fn fits(value: &crate::tagged::TaggedVal, desc: *const u8) -> bool {
+    let _met = crate::deep::met_scope();
     let cx = Cx { is_mode: false, in_map: false, strict_int: true, checking: false, plan: std::ptr::null_mut() };
     validate(value as *const _ as *const u8, &Desc { base: desc }, 0, &mut String::new(), cx).is_ok()
 }
 
 /// Whether `value` passes `is` for the node at `node`, changing nothing.
 pub(crate) unsafe fn is_test(value: *const u8, desc: &Desc, node: usize) -> bool {
+    let _met = crate::deep::met_scope();
     let cx = Cx { is_mode: true, in_map: true, strict_int: false, checking: false, plan: std::ptr::null_mut() };
     validate(value, desc, node, &mut String::new(), cx).is_ok()
 }
@@ -1594,6 +1627,7 @@ pub(crate) unsafe fn holds(value: &crate::tagged::TaggedVal, desc: *const u8) ->
 }
 
 unsafe fn is_matches(value: *const u8, desc: *const u8, plan: &mut Plan) -> bool {
+    let _met = crate::deep::met_scope();
     let d = Desc { base: desc };
     let mut p = String::new();
     let cx = Cx { is_mode: true, in_map: true, strict_int: false, checking: false, plan };
@@ -1634,6 +1668,7 @@ pub(crate) fn take_whole_float() -> bool {
 /// check where it has one (`lin_anyval_expect`).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_anyval_check(value: *const u8, desc: *const u8, expected: *const crate::string::LinString) {
+    let _met = crate::deep::met_scope();
     let desc = Desc { base: desc };
     let kind = desc.u8_at(unwrap_node(&desc, 0));
     let (tag, _) = tag_payload(value);
