@@ -6637,6 +6637,685 @@ def chainval_case(rng):
     return {"code": imports + decl + "\n".join(lines) + "\n", "expect": [(out, False)]}
 
 
+# ---------------------------------------------------------------- elem
+
+
+def elem_case(rng):
+    """Combinator callbacks over a record list that let the element, or a field of it, outlive the step.
+
+    Python runs the same operations for the expected output; its dicts and lists are references as Lin's are."""
+    count = [0]
+
+    def text():
+        k = rng.randint(1, 99)
+        return ("${%d}-%d" % (k, k)), "%d-%d" % (k, k)
+
+    def record():
+        """(source, maker)"""
+        name_src, name = text()
+        n = rng.randint(1, 20)
+        tags = [text() for _ in range(rng.randint(0, 2))]
+        sub = text() if rng.random() < 0.7 else None
+        d = [rng.randint(1, 9) for _ in range(rng.randint(0, 2))] if rng.random() < 0.7 else None
+        src = '{ "name": "%s", "n": %d, "tags": [%s], "sub": %s, "d": %s }' % (
+            name_src, n, ", ".join('"%s"' % a for a, _ in tags), '{ "s": "%s" }' % sub[0] if sub else "null",
+            "null" if d is None else "[%s]" % ", ".join('{ "v": %d }' % v for v in d))
+        return src, lambda: {"name": name, "n": n, "tags": [b for _, b in tags], "sub": {"s": sub[1]} if sub else None,
+                             "d": None if d is None else [{"v": v} for v in d]}
+
+    class Fault(Exception):
+        pass
+
+    out = []
+
+    def quoted(items):
+        return "[%s]" % ", ".join('"%s"' % t for t in items)
+
+    def shown(r):
+        if r is None:
+            out.append("-")
+            return
+        out.extend([r["name"], str(r["n"]), quoted(r["tags"]), r["sub"]["s"] if r["sub"] else "null",
+                    "null" if r["d"] is None else "[%s]" % ", ".join('{"v": %d}' % v["v"] for v in r["d"])])
+
+    size = rng.randint(1, 5)
+    initial = [record() for _ in range(size)]
+    env = {}
+    writes = rng.random() < 0.55
+    where = rng.choice(["module", "main", "main", "async", "async"])
+    faulting = where == "async" and rng.random() < 0.5
+    alias = rng.random() < 0.5
+
+    def action():
+        """(statement in a callback over element `x` at `i`, effect)"""
+        kinds = ["keep", "push", "box", "map", "capture", "kname", "ktags", "ksub", "kd", "print", "nested", "heap"]
+        if writes:
+            kinds += ["slot", "slot", "slotfn", "field", "field", "field", "fieldfn", "rebind", "cut", "cut", "cut",
+                      "cutfn"] + (["slotalias", "cutalias"] if alias else [])
+        kind = rng.choice(kinds)
+        guard = rng.choice(["", "", "if i == %d then " % rng.randint(0, 2), 'if x["n"] > %d then ' % rng.randint(3, 15)])
+
+        def when(x, i):
+            if guard.startswith("if i"):
+                return i == int(guard.split()[3])
+            if guard:
+                return x["n"] > int(guard.split()[3])
+            return True
+
+        def act(line, effect):
+            return guard + line, lambda x, i: when(x, i) and effect(x, i)
+
+        if kind == "keep":
+            return act("last = x", lambda x, i: env.__setitem__("last", x))
+        if kind == "push":
+            return act("other.push(x)", lambda x, i: env["other"].append(x))
+        if kind == "box":
+            return act('box["r"] = x', lambda x, i: env["box"].__setitem__("r", x))
+        if kind == "map":
+            return act('m["k${i % 2}"] = x', lambda x, i: env["m"].__setitem__("k%d" % (i % 2), x))
+        if kind == "capture":
+            return act('saved.push((): String => x["name"])', lambda x, i: env["saved"].append(x))
+        if kind == "kname":
+            return act('names.push(x["name"])', lambda x, i: env["names"].append(x["name"]))
+        if kind == "ktags":
+            return act('tags = x["tags"]', lambda x, i: env.__setitem__("tags", x["tags"]))
+        if kind == "ksub":
+            return act('sub = x["sub"]', lambda x, i: env.__setitem__("sub", x["sub"]))
+        if kind == "kd":
+            return act('ds = x["d"]', lambda x, i: env.__setitem__("ds", x["d"]))
+        if kind == "print":
+            field = rng.choice(["name", "n"])
+            return act('print(toString(x["%s"]))' % field, lambda x, i: out.append(str(x[field])))
+        if kind == "heap":
+            src, v = text()
+            return act('x["tags"].push("%s")' % src, lambda x, i: x["tags"].append(v))
+        if kind == "nested":
+            k = rng.randint(0, 4)
+
+            def nested(x, i):
+                arr = env["shared"]
+                for j in range(len(arr)):
+                    if j == k:
+                        env["last"] = arr[j]
+            return act("shared.for((y, j) => if j == %d then last = y else null)" % k, nested)
+        if kind in ("slot", "slotfn", "slotalias"):
+            src, make = record()
+            offset = rng.choice([0, 0, 1, -1])
+            index = {0: "i", 1: "i + 1", -1: "i - 1"}[offset]
+            name = {"slot": "shared", "slotalias": "al"}.get(kind)
+
+            def slot(x, i, kind=kind):
+                arr = env["al"] if kind == "slotalias" else env["shared"]
+                j = i + offset
+                if 0 <= j < len(arr):
+                    arr[j] = make()
+            count[0] += 1
+            if kind == "slotfn":
+                f = "rep%d" % count[0]
+                env.setdefault("funcs", []).extend(["val %s = (j: Int32): Null =>" % f,
+                                                    "  if j >= 0 && j < shared.length() then shared[j] = %s" % src,
+                                                    "  return null"])
+                return act("%s(%s)" % (f, index), slot)
+            return act("if %s >= 0 && %s < %s.length() then %s[%s] = %s" % (index, index, name, name, index, src), slot)
+        if kind in ("cut", "cutfn", "cutalias"):
+            name = "al" if kind == "cutalias" else "shared"
+            how = rng.choice(["drop", "take", "slice", "droppush", "clear"])
+            n = rng.randint(0, 3)
+            src, make = record()
+            line = {"drop": "%s = %s.drop(%d)" % (name, name, n), "take": "%s = %s.take(%d)" % (name, name, n),
+                    "slice": "%s = %s.slice(0, %s.length() - 1)" % (name, name, name),
+                    "droppush": "%s = %s.drop(1)" % (name, name), "clear": "%s = %s.take(0)" % (name, name)}[how]
+
+            def cut(x, i, name=name, how=how):
+                arr = env[name]
+                env[name] = {"drop": lambda: arr[n:], "take": lambda: arr[:n], "slice": lambda: arr[:-1],
+                             "droppush": lambda: arr[1:], "clear": lambda: []}[how]()
+                if how == "droppush":
+                    env[name].append(make())
+            if how == "slice":
+                line = "if %s.length() > 0 then %s" % (name, line)
+                if guard:
+                    how, guard_line = "slice", guard
+            then = ["%s.push(%s)" % (name, src)] if how == "droppush" else []
+            if kind == "cutfn" or then or (how == "slice" and guard):
+                count[0] += 1
+                f = "cut%d" % count[0]
+                env.setdefault("funcs", []).extend(["val %s = (): Null =>" % f] + ["  " + l for l in [line] + then] + ["  return null"])
+                return act("%s()" % f, cut)
+            return act(line, cut)
+        if kind == "rebind":
+            src, make = record()
+            return act("shared = [%s]" % src, lambda x, i: env.__setitem__("shared", [make()]))
+        field = rng.choice(["name", "tags", "sub", "d", "n"])
+        src, v = text()
+        value, made = {"name": ('"%s"' % src, lambda: v), "tags": ('["%s"]' % src, lambda: [v]),
+                       "sub": rng.choice([("null", lambda: None), ('{ "s": "%s" }' % src, lambda: {"s": v})]),
+                       "d": rng.choice([("null", lambda: None), ('[{ "v": 7 }]', lambda: [{"v": 7}])]),
+                       "n": ("42", lambda: 42)}[field]
+        effect = lambda x, i: x.__setitem__(field, made())
+        if kind == "fieldfn":
+            count[0] += 1
+            f = "wr%d" % count[0]
+            env.setdefault("funcs", []).extend(["val %s = (r: R): Null =>" % f, '  r["%s"] = %s' % (field, value), "  return null"])
+            return act("%s(x)" % f, effect)
+        return act('x["%s"] = %s' % (field, value), effect)
+
+    loops = []
+    for number in range(rng.randint(1, 4)):
+        terminal = rng.choice(["for", "for", "map", "filter", "reduce", "some", "every", "find", "while"])
+        chain = rng.choice(["", "", "", ".filter((y, j) => y[\"n\"] > %d)" % rng.randint(0, 10), ".map((y, j) => y)"])
+        if terminal == "while":
+            chain = ""
+        actions = [action() for _ in range(rng.randint(1, 4))]
+        k = rng.randint(0, 4)
+        yields = rng.choice(["x", "x", "name", "tags"])
+        boom = rng.randint(0, 3) if faulting and rng.random() < 0.6 else None
+        loops.append((terminal, chain, actions, k, yields, boom, number))
+
+    lines = []
+    for terminal, chain, actions, k, yields, boom, number in loops:
+        body = [line for line, _ in actions]
+        if boom is not None:
+            body.append("if i == %d then print(toString([1][i + 9]))" % boom)
+        result = {"for": "null", "map": {"x": "x", "name": 'x["name"]', "tags": 'x["tags"]'}[yields],
+                  "filter": 'x["n"] %% 2 == %d' % (k % 2), "reduce": "if i == %d then x else a" % k,
+                  "some": "i == %d" % k, "every": "i != %d" % k, "find": "i == %d" % k, "while": "i < %d" % k}[terminal]
+        params = "a, x, i" if terminal == "reduce" else "x, i"
+        seed = "start, " if terminal == "reduce" else ""
+        bind = "" if terminal in ("for", "while") else "val res%d = " % number
+        lines.append("%sshared%s.%s(%s(%s) =>" % (bind, chain, terminal, seed, params))
+        lines += ["  " + line for line in body] + ["  return %s" % result, ")"]
+        if terminal == "map":
+            if yields == "x":
+                lines.append("res%d.for((r, j) => show(r))" % number)
+            else:
+                lines.append("res%d.for((r, j) => print(toString(r)))" % number)
+        elif terminal == "filter":
+            lines.append("res%d.for((r, j) => show(r))" % number)
+        elif terminal in ("find", "reduce"):
+            lines.append("show(res%d)" % number)
+        elif terminal in ("some", "every"):
+            lines.append("print(toString(res%d))" % number)
+        lines += ["show(last)", "show(box[\"r\"])"]
+    lines += ['show(m["k0"])', 'show(m["k1"])', "other.for((r, j) => show(r))", "shared.for((r, j) => show(r))",
+              "al.for((r, j) => show(r))", "saved.for((g, j) => print(g()))", "print(toString(names))", "print(toString(tags))",
+              'print(toString(sub["s"]))', "print(toString(ds))"]
+
+    def run():
+        arr = [make() for _, make in initial]
+        env.update(shared=arr, al=arr if alias else [], last=None, other=[], box={"r": None}, m={}, saved=[], names=[],
+                   tags=[], sub=None, ds=None)
+        for terminal, chain, actions, k, yields, boom, number in loops:
+            items = env["shared"]
+            if chain.startswith(".filter"):
+                limit = int(chain.rstrip(")").split()[-1])
+                items = [r for r in items if r["n"] > limit]
+            elif chain.startswith(".map"):
+                items = list(items)
+            results, acc, found, answer = [], None, None, terminal == "every"
+            i = 0
+            while i < len(items):
+                x = items[i]
+                for _, effect in actions:
+                    effect(x, i)
+                if boom is not None and i == boom:
+                    raise Fault()
+                if terminal == "map":
+                    results.append(x if yields == "x" else x[yields])
+                elif terminal == "filter":
+                    if x["n"] % 2 == k % 2:
+                        results.append(x)
+                elif terminal == "reduce" and i == k:
+                    acc = x
+                elif terminal == "some" and i == k:
+                    answer = True
+                    break
+                elif terminal == "every" and i == k:
+                    answer = False
+                    break
+                elif terminal == "find" and i == k:
+                    found = x
+                    break
+                elif terminal == "while" and not i < k:
+                    break
+                i += 1
+            if terminal == "map":
+                for r in results:
+                    if yields == "x":
+                        shown(r)
+                    else:
+                        out.append(r if yields == "name" else quoted(r))
+            elif terminal == "filter":
+                for r in results:
+                    shown(r)
+            elif terminal == "find":
+                shown(found)
+            elif terminal == "reduce":
+                shown(acc)
+            elif terminal in ("some", "every"):
+                out.append("true" if answer else "false")
+            shown(env["last"])
+            shown(env["box"]["r"])
+        shown(env["m"].get("k0"))
+        shown(env["m"].get("k1"))
+        for part in ("other", "shared", "al"):
+            for r in env[part]:
+                shown(r)
+        for x in env["saved"]:
+            out.append(x["name"])
+        out.append(quoted(env["names"]))
+        out.append(quoted(env["tags"]))
+        out.append(env["sub"]["s"] if env["sub"] else "null")
+        out.append("null" if env["ds"] is None else "[%s]" % ", ".join('{"v": %d}' % v["v"] for v in env["ds"]))
+
+    faulted = False
+    try:
+        run()
+    except Fault:
+        faulted = True
+
+    listing = ", ".join(src for src, _ in initial)
+    if rng.random() < 0.3:
+        setup = ["var shared: R[] = []"] + ["shared.push(%s)" % src for src, _ in initial]
+    else:
+        setup = ["var shared: R[] = [%s]" % listing]
+    setup += ["var al: R[] = shared" if alias else "var al: R[] = []", "var last: R | Null = null", "var other: R[] = []",
+              'val box: { "r": R | Null } = { "r": null }', "val m: { String: R } = {}", "var saved: (() => String)[] = []",
+              "var names: String[] = []", "var tags: String[] = []", "var sub: S | Null = null", "var ds: D[] | Null = null",
+              "val start: R | Null = null",
+              "val show = (r: R | Null): Null =>", "  if r != null then", '    print(r["name"])', '    print(toString(r["n"]))',
+              '    print(toString(r["tags"]))', '    print(toString(r["sub"]["s"]))', '    print(toString(r["d"]))', "  else",
+              '    print("-")', "  return null"]
+    lines = setup + env.pop("funcs", []) + lines
+    if rng.random() < 0.3:
+        lines = [re.sub(r"^(\s*)var shared: R\[\] = (.*)$", r'\1var q: { "items": R[] } = { "items": \2 }', l) for l in lines]
+        lines = [re.sub(r"\bshared\b", 'q["items"]', l) for l in lines]
+    imports = ('import { print } from "std/io"\nimport { toString } from "std/string"\n'
+               'import { for, while, map, filter, reduce, some, every, find, take, drop } from "std/iter"\n'
+               'import { push, length, slice } from "std/array"\n')
+    decls = ('type S = { "s": String }\ntype D = { "v": Int32 }\n'
+             'type R = { "name": String, "n": Int32, "tags": String[], "sub": S | Null, "d": D[] | Null }\n')
+    if where == "main":
+        lines = ["val main = (): Null =>"] + ["  " + l for l in lines] + ["  return null", "main()"]
+    elif where == "async":
+        imports += 'import { async, await } from "std/async"\n'
+        lines = (["val main = (): Int32 =>"] + ["  " + l for l in lines] + ["  return 0", "val got = async(main).await()",
+                  'print(if got is Int32 then "done" else "fault")'])
+        out.append("fault" if faulted else "done")
+    return {"code": imports + decls + "\n".join(lines) + "\n", "expect": [(out, False)]}
+
+
+# ---------------------------------------------------------------- unionfirst
+
+
+def unionfirst_case(rng):
+    """A union declared among its variants in any order, recursive through maps and lists, built by a literal
+    and read back with `is`; against a reference compiler (--ref)."""
+    names = ["Leaf", "All"] + rng.sample(["Nam", "Two"], rng.randint(0, 2))
+    holds = {"map": ("{ String: T }", False), "maps": ("{ String: { String: T } }", False),
+             "nmap": ("{ String: T } | Null", False), "list": ("T[]", False), "nlist": ("T[] | Null", False),
+             "mapl": ("{ String: T[] }", False), "listm": ("{ String: T }[]", False), "one": ("T | Null", False),
+             "nmapl": ("{ String: T[] } | Null", False)}
+    how = rng.choice(sorted(holds))
+    ftype = holds[how][0]
+    value_field = {"Leaf": ("v", "Int32"), "Nam": ("s", "String"), "Two": ("b", "Boolean")}
+    decls = ['type Leaf = { "t": "leaf", "v": Int32 }', 'type All = { "t": "all", "w": %s }' % ftype,
+             "type T = %s" % " | ".join(rng.sample(names, len(names)))]
+    if "Nam" in names:
+        decls.append('type Nam = { "t": "nam", "s": String }')
+    if "Two" in names:
+        decls.append('type Two = { "t": "two", "b": Boolean }')
+    rng.shuffle(decls)
+
+    def leaf():
+        which = rng.choice([n for n in names if n != "All"])
+        k = rng.randint(1, 9)
+        field, _ = value_field[which]
+        lit = {"v": str(k), "s": '"${%d}-n"' % k, "b": rng.choice(["true", "false"])}[field]
+        return which, '{ "t": "%s", "%s": %s }' % (which.lower(), field, lit)
+
+    def node(depth):
+        if depth and rng.random() < 0.3:
+            return "All", all_(depth - 1)
+        return leaf()
+
+    def all_(depth):
+        first = node(depth)
+        keys = ["k"] + ["j"] * rng.randint(0, 1)
+
+        def entry(i):
+            return first[1] if i == 0 else node(depth)[1]
+
+        def mapping(inner):
+            return "{ %s }" % ", ".join('"%s": %s' % (key, inner(i)) for i, key in enumerate(keys))
+
+        def listing():
+            return "[%s]" % ", ".join(entry(i) for i in range(len(keys)))
+        body = {"map": lambda: mapping(entry), "nmap": lambda: mapping(entry), "maps": lambda: '{ "o": %s }' % mapping(entry),
+                "list": listing, "nlist": listing, "mapl": lambda: mapping(lambda i: "[%s]" % entry(i)),
+                "nmapl": lambda: mapping(lambda i: "[%s]" % entry(i)), "listm": lambda: "[%s]" % mapping(entry),
+                "one": lambda: entry(0)}[how]()
+        all_.first = first
+        return '{ "t": "all", "w": %s }' % body
+
+    literal = all_(1)
+    first_kind = all_.first[0]
+    nullable = how in ("nmap", "nlist", "one", "nmapl")
+    build = rng.choice(["val", "val", "return", "argument", "list", "map", "field"])
+    lines = {"val": ["val root: T = %s" % literal], "return": ["val make = (): T => %s" % literal, "val root = make()"],
+             "argument": ["val same = (x: T): T => x", "val root = same(%s)" % literal],
+             "list": ["val items: T[] = [%s]" % literal, "val root = items[0]"],
+             "map": ['val items: { String: T } = { "r": %s }' % literal, 'val root = items["r"]'],
+             "field": ['val box: { "r": T } = { "r": %s }' % literal, 'val root = box["r"]']}[build]
+    lines.append("print(root)")
+    steps = ["if root is All then", '  val w = root["w"]']
+    indent = "  "
+    if nullable:
+        steps.append("  if w != null then")
+        indent = "    "
+    # the first element the literal holds, by the path to it
+    get = {"map": ['w["k"]'], "nmap": ['w["k"]'], "maps": ['w["o"]', 'got0["k"]'], "list": ["w[0]"], "nlist": ["w[0]"],
+           "mapl": ['w["k"]', "got0[0]"], "nmapl": ['w["k"]', "got0[0]"], "listm": ["w[0]", 'got0["k"]'], "one": ["w"]}[how]
+    if len(get) == 2:
+        steps.append("%sval got0 = %s" % (indent, get[0]))
+        if not get[0].startswith("w["  ) or not get[0].endswith("0]"):
+            steps.append("%sif got0 != null then" % indent)
+            indent += "  "
+        steps.append("%sval y = %s" % (indent, get[1]))
+    else:
+        steps.append("%sval y = %s" % (indent, get[0]))
+    steps.append("%sif y is %s then" % (indent, first_kind))
+    inner = indent + "  "
+    if first_kind == "All":
+        steps.append('%sprint(y["t"])' % inner)
+    else:
+        field = value_field[first_kind][0]
+        new = {"v": "41", "s": '"z"', "b": "true"}[field]
+        steps.append('%sprint(toString(y["%s"]))' % (inner, field))
+        if rng.random() < 0.7:
+            steps.append('%sy["%s"] = %s' % (inner, field, new))
+    steps += ["%selse" % indent, '%sprint("other")' % inner]
+    lines += steps + ["print(root)"]
+    if rng.random() < 0.4:
+        lines = ["val main = (): Null =>"] + ["  " + l for l in lines] + ["  return null", "main()"]
+    imports = 'import { print } from "std/io"\nimport { toString } from "std/string"\n'
+    if rng.random() < 0.25:
+        types = [d.split()[1] for d in decls]
+        lib = "".join("export %s\n" % d for d in decls)
+        code = imports + 'import { %s } from "lib"\n' % ", ".join(types) + "\n".join(lines) + "\n"
+        return {"code": code, "files": {"lib.lin": lib, "a.lin": code}, "differential": True}
+    return {"code": imports + "\n".join(decls + lines) + "\n", "differential": True}
+
+
+# ---------------------------------------------------------------- grow
+
+
+def grow_case(rng):
+    """Lists that grow, shrink, are inserted into and replaced while loops run over them, or over the
+    length of another list. An access past the end must fault; Python runs the same operations."""
+    element = rng.choice(["Int32", "Int32", "String", "R"])
+    count = [0]
+
+    class Fault(Exception):
+        pass
+
+    def item():
+        """(source, maker)"""
+        k = rng.randint(1, 99)
+        if element == "Int32":
+            return str(k), lambda: k
+        if element == "String":
+            return '"${%d}-s"' % k, lambda: "%d-s" % k
+        return '{ "n": %d, "s": "${%d}-r" }' % (k, k), lambda: {"n": k, "s": "%d-r" % k}
+
+    def shown(v):
+        if element == "R":
+            return "%s/%d" % (v["s"], v["n"])
+        return str(v)
+
+    def show_src(x):
+        if element == "R":
+            return 'print("${%s["s"]}/${toString(%s["n"])}")' % (x, x)
+        return "print(toString(%s))" % x
+
+    names = ["a", "b", "c"][:rng.randint(2, 3)]
+    out, funcs = [], []
+    env = {}
+
+    def check(lst, k):
+        if not 0 <= k < len(lst):
+            raise Fault()
+
+    def mutate(index):
+        """(line, effect(scope)) changing a list; `index` is the loop's index name or None."""
+        xs, ys = rng.choice(names), rng.choice(names)
+        k = rng.randint(0, 4)
+        ksrc, kfn = str(k), lambda scope: k
+        if index and rng.random() < 0.5:
+            off = rng.choice([0, 0, 1, -1])
+            ksrc = {0: index, 1: index + " + 1", -1: index + " - 1"}[off]
+            kfn = lambda scope: scope[index] + off
+        src, make = item()
+        kind = rng.choice(["push", "push", "pop", "pop", "removeAt", "insertAt", "set", "set", "rebind", "drop",
+                           "take", "alias", "pushfrom", "fn", "filled"])
+        safe = rng.random() < 0.85
+        if kind == "push":
+            return "%s.push(%s)" % (xs, src), lambda scope: env[xs].append(make())
+        if kind == "pop":
+            return "%s.pop()" % xs, lambda scope: env[xs].pop() if env[xs] else None
+        if kind == "removeAt":
+            def remove(scope):
+                i = kfn(scope)
+                if i < 0:
+                    i += len(env[xs])
+                if 0 <= i < len(env[xs]):
+                    del env[xs][i]
+            return "%s.removeAt(%s)" % (xs, ksrc), remove
+        if kind == "insertAt":
+            def insert(scope):
+                i = kfn(scope)
+                n = len(env[xs])
+                if safe and not 0 <= i <= n:
+                    return
+                if i < 0:
+                    i += n
+                if not 0 <= i <= n:
+                    raise Fault()
+                env[xs].insert(i, make())
+            line = "%s.insertAt(%s, %s)" % (xs, ksrc, src)
+            if safe:
+                line = "if %s >= 0 && %s <= %s.length() then %s" % (ksrc, ksrc, xs, line)
+            return line, insert
+        if kind in ("set", "pushfrom"):
+            def store(scope):
+                i = kfn(scope)
+                if safe and not 0 <= i < len(env[xs]):
+                    return
+                if kind == "set":
+                    check(env[xs], i)
+                    env[xs][i] = make()
+                else:
+                    check(env[xs], i)
+                    env[ys].append(env[xs][i])
+            line = "%s[%s] = %s" % (xs, ksrc, src) if kind == "set" else "%s.push(%s[%s])" % (ys, xs, ksrc)
+            if safe:
+                line = "if %s >= 0 && %s < %s.length() then %s" % (ksrc, ksrc, xs, line)
+            return line, store
+        if kind == "rebind":
+            items = [item() for _ in range(rng.randint(0, 3))]
+            return ("%s = [%s]" % (xs, ", ".join(a for a, _ in items)),
+                    lambda scope: env.__setitem__(xs, [m() for _, m in items]))
+        if kind == "drop":
+            return "%s = %s.drop(1)" % (xs, xs), lambda scope: env.__setitem__(xs, env[xs][1:])
+        if kind == "take":
+            return "%s = %s.take(%d)" % (xs, xs, k), lambda scope: env.__setitem__(xs, env[xs][:k])
+        if kind == "alias":
+            return "%s = %s" % (xs, ys), lambda scope: env.__setitem__(xs, env[ys])
+        if kind == "filled":
+            n = rng.randint(0, 4)
+            return ("%s = arrayAllocateFilled(%d, %s)" % (xs, n, src),
+                    lambda scope: env.__setitem__(xs, (lambda v: [v] * n)(make())))
+        count[0] += 1
+        f = "f%d" % count[0]
+        op = rng.choice(["pop", "push", "removeAt"])
+        body = {"pop": "  l.pop()", "push": "  l.push(%s)" % src, "removeAt": "  l.removeAt(0)"}[op]
+        funcs.extend(["val %s = (l: %s[]): Null =>" % (f, element), body, "  return null"])
+
+        def call(scope):
+            lst = env[xs]
+            if op == "push":
+                lst.append(make())
+            elif lst:
+                lst.pop(-1 if op == "pop" else 0)
+        return "%s(%s)" % (f, xs), call
+
+    def read(index):
+        xs = rng.choice(names)
+        kind = rng.choice(["len", "elem", "elem", "elem", "cur"])
+        if kind == "len":
+            return "print(toString(%s.length()))" % xs, lambda scope: out.append(str(len(env[xs])))
+        if kind == "cur" and scope_has_x[0]:
+            return show_src(scope_has_x[0]), None
+        k = rng.randint(0, 4)
+        ksrc, kfn = str(k), lambda scope: k
+        if index and rng.random() < 0.7:
+            ksrc, kfn = index, lambda scope: scope[index]
+        safe = rng.random() < 0.6
+
+        def get(scope):
+            i = kfn(scope)
+            if safe and not 0 <= i < len(env[xs]):
+                return
+            check(env[xs], i)
+            out.append(shown(env[xs][i]))
+        line = show_src("%s[%s]" % (xs, ksrc))
+        if safe:
+            line = "if %s < %s.length() then %s" % (ksrc, xs, line)
+        return line, get
+
+    scope_has_x = [None]
+
+    def statement(index, depth):
+        """(lines, effect(scope))"""
+        pick = rng.choice(["mutate", "mutate", "mutate", "read", "read", "loop" if depth else "mutate"])
+        if pick == "mutate":
+            line, effect = mutate(index)
+            return [line], effect
+        if pick == "read":
+            line, effect = read(index)
+            if effect is None:
+                x = scope_has_x[0]
+                return [line], lambda scope: out.append(shown(scope[x]))
+            return [line], effect
+        return loop(depth - 1)
+
+    def loop(depth):
+        count[0] += 1
+        n = count[0]
+        kind = rng.choice(["for", "for", "rangelen", "rangelen", "rangeval", "map", "filter"])
+        xs, ys = rng.choice(names), rng.choice(names)
+        x, i = "x%d" % n, "i%d" % n
+        over_elements = kind in ("for", "map", "filter")
+        saved = scope_has_x[0]
+        if over_elements:
+            scope_has_x[0] = x
+        body = [statement(i, depth) for _ in range(rng.randint(1, 4))]
+        if over_elements and (element == "R" or rng.random() < 0.8):
+            body.append(([show_src(x)], lambda scope, x=x: out.append(shown(scope[x]))))
+        elif not over_elements:
+            guard = rng.random() < 0.3
+            line = show_src("%s[%s]" % (ys, i))
+            if guard:
+                line = "if %s < %s.length() then %s" % (i, ys, line)
+
+            def at(scope, ys=ys, guard=guard):
+                if guard and not scope[i] < len(env[ys]):
+                    return
+                check(env[ys], scope[i])
+                out.append(shown(env[ys][scope[i]]))
+            body.append(([line], at))
+        scope_has_x[0] = saved
+        lines = ["val body%d = (%s): %s =>" % (n, "%s: %s, %s: Int32" % (x, element, i) if over_elements else "%s: Int32" % i,
+                                               {"map": element, "filter": "Boolean"}.get(kind, "Null"))]
+        for text, _ in body:
+            lines += ["  " + l for l in text]
+        lines.append("  return %s" % {"map": x, "filter": "true"}.get(kind, "null"))
+        if kind == "for":
+            lines.append("%s.for(body%d)" % (xs, n))
+        elif kind == "rangelen":
+            lines.append("range(0, %s.length()).for(body%d)" % (ys, n))
+        elif kind == "rangeval":
+            src, make = item()
+            lines += ["val len%d = %s.length()" % (n, ys), "%s.push(%s)" % (ys, src), "%s.pop()" % ys, "%s.pop()" % ys,
+                      "range(0, len%d).for(body%d)" % (n, n)]
+        else:
+            lines += ["val res%d = %s.%s(body%d)" % (n, xs, kind, n)]
+            if rng.random() < 0.7:
+                lines.append("res%d.for((r, j) => %s)" % (n, show_src("r")))
+                show_result = True
+            else:
+                show_result = False
+
+        def effect(scope):
+            results = []
+            if over_elements:
+                arr = env[xs]
+                total = len(arr)
+            elif kind == "rangelen":
+                total = len(env[ys])
+            else:
+                total = len(env[ys])
+                env[ys].append(make())
+                env[ys].pop()
+                if env[ys]:
+                    env[ys].pop()
+            for step in range(total):
+                inner = dict(scope)
+                inner[i] = step
+                if over_elements:
+                    check(arr, step)
+                    inner[x] = arr[step]
+                    seen = arr[step]
+                for _, run_ in body:
+                    run_(inner)
+                if kind in ("map", "filter"):
+                    results.append(seen)
+            if kind in ("map", "filter") and show_result:
+                for r in results:
+                    out.append(shown(r))
+        return lines, effect
+
+    initial = {name: [item() for _ in range(rng.randint(1, 5))] for name in names}
+    program = [statement(None, 2) for _ in range(rng.randint(1, 3))] + [loop(1)] + [statement(None, 2) for _ in range(rng.randint(0, 3))]
+    for name in names:
+        program.append((["%s.for((r, j) => %s)" % (name, show_src("r"))],
+                        lambda scope, name=name: [out.append(shown(r)) for r in env[name]]))
+    env.update({name: [m() for _, m in initial[name]] for name in names})
+    faulted = False
+    try:
+        for _, effect in program:
+            effect({})
+    except Fault:
+        faulted = True
+    lines = ["var %s: %s[] = [%s]" % (name, element, ", ".join(a for a, _ in initial[name])) for name in names]
+    lines += funcs
+    for text, _ in program:
+        lines += text
+    imports = ('import { print } from "std/io"\nimport { toString } from "std/string"\n'
+               'import { for, range, map, filter, take, drop } from "std/iter"\n'
+               'import { push, length, pop, removeAt, insertAt, arrayAllocateFilled } from "std/array"\n')
+    decls = 'type R = { "n": Int32, "s": String }\n'
+    where = "async" if faulted else rng.choice(["module", "main", "async"])
+    if where == "main":
+        lines = ["val main = (): Null =>"] + ["  " + l for l in lines] + ["  return null", "main()"]
+    elif where == "async":
+        imports += 'import { async, await } from "std/async"\n'
+        lines = (["val main = (): Int32 =>"] + ["  " + l for l in lines] + ["  return 0", "val got = async(main).await()",
+                  'print(if got is Int32 then "done" else "fault")'])
+        out.append("fault" if faulted else "done")
+    return {"code": imports + decls + "\n".join(lines) + "\n", "expect": [(out, False)], "faults_ok": faulted}
+
+
 # ---------------------------------------------------------------- order
 
 # What is done with the narrowed value: lines before the test, lines inside it; `W x` writes or reads x["u"].
@@ -7130,7 +7809,7 @@ def writes_case(rng):
 
 # ---------------------------------------------------------------- running
 
-FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case, "windows": window_case, "fields": field_case, "hold": hold_case, "closures": closure_case, "walk": walk_case, "build": build_case, "matrix": matrix_case, "narrow": narrow_case, "inner": inner_case, "literal": literal_case, "escape": escape_case, "retype": retype_case, "slices": slices_case, "defaults": defaults_case, "chains": chains_case, "tuples": tuples_case, "mutual": mutual_case, "borrow": borrow_case, "order": order_case, "chainval": chainval_case}
+FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case, "windows": window_case, "fields": field_case, "hold": hold_case, "closures": closure_case, "walk": walk_case, "build": build_case, "matrix": matrix_case, "narrow": narrow_case, "inner": inner_case, "literal": literal_case, "escape": escape_case, "retype": retype_case, "slices": slices_case, "defaults": defaults_case, "chains": chains_case, "tuples": tuples_case, "mutual": mutual_case, "borrow": borrow_case, "order": order_case, "grow": grow_case, "unionfirst": unionfirst_case, "elem": elem_case, "chainval": chainval_case}
 
 
 def arranged(case, keep):
