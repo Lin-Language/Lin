@@ -15857,3 +15857,76 @@ if next != null then print(next)
         ]
     );
 }
+
+/// A value read down a chain and bound to a name outlives whatever happens to the record it was read
+/// from.
+#[test]
+fn test_a_bound_chain_value_survives_changes_to_its_root() {
+    let out = run(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push, length } from "std/array"
+type City = { "name": String, "tags": String[] }
+type User = { "city": City | Null }
+val make = (i: Int32): User => { "city": { "name": "c${i}", "tags": ["t${i}"] } }
+var u: User = make(0)
+var held: String | Null = null
+var total = 0
+range(1, 4).for(i =>
+  if held != null then total = total + held.length()
+  val name = u["city"]["name"]
+  held = name
+  u = make(i * 100))
+print("${total} ${held}")
+
+val rewrite = (): Null =>
+  val name = u["city"]["name"]
+  val tags = u["city"]["tags"]
+  u["city"] = null
+  print("${name} ${tags}")
+  return null
+rewrite()
+
+u = make(5)
+val replaced = (): Null =>
+  val name = u["city"]["name"]
+  val tags = u["city"]["tags"]
+  u = make(6)
+  if total > 0 then print("${name} ${tags}")
+  return null
+replaced()
+
+val called = (): Null =>
+  val name = u["city"]["name"]
+  rewrite()
+  print(name)
+  return null
+u = make(7)
+called()
+
+u = make(8)
+val kept: (String | Null)[] = []
+val keep = (): Null =>
+  val name = u["city"]["name"]
+  kept.push(name)
+  var later = u["city"]["name"]
+  u = make(9)
+  if total > 0 then later = "other"
+  val joined = if total > 1000 then "x" else name
+  print("${later} ${joined}")
+  return null
+keep()
+print(kept)
+
+u = make(10)
+val closed = (): () => String | Null =>
+  val name = u["city"]["name"]
+  return () => name
+val f = closed()
+u = make(11)
+print(f())
+"#);
+    assert_eq!(
+        out,
+        ["6 c200", "c300 [\"t300\"]", "c5 [\"t5\"]", "c7 [\"t7\"]", "c7", "other c8", "[\"c8\"]", "c10"]
+    );
+}

@@ -1158,6 +1158,8 @@ fn borrowed_chain_links(func: &LinFunction) -> Vec<(Temp, Temp)> {
                         Instruction::Const { .. } | Instruction::DebugDeclare { .. } => {}
                         Instruction::CloneBox { dst, src, .. } if *dst == wanted => wanted = *src,
                         Instruction::Coerce { dst, src, from_ty, to_ty } if *dst == wanted && is_alias_coerce(func, *src, from_ty, to_ty) => wanted = *src,
+                        // (boxing a string, list or map takes no reference to it)
+                        Instruction::Coerce { dst, src, from_ty, to_ty } if *dst == wanted && borrowing_box(from_ty) && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) => wanted = *src,
                         Instruction::FieldGet { dst, .. } => return (*dst == wanted).then_some(*t),
                         _ => return None,
                     }
@@ -1186,21 +1188,34 @@ fn chain_incomings(func: &LinFunction, phi: Temp) -> Option<Vec<Temp>> {
 }
 
 /// Whether every use of `value`, defined by a phi of `block`, keeps nothing of it (a test, a
-/// comparison, a copy of its scalar, a measurement, a field read) and is in that block or one only it
-/// leads to, with nothing but the value's own reads before it.
+/// comparison, a copy of its scalar, a measurement, a field read) and every path from the phi to that
+/// use runs only instructions that release nothing and write nothing but scalars.
 fn only_passed_through(func: &LinFunction, block: &BasicBlock, value: Temp) -> bool {
-    let near_blocks: Vec<&BasicBlock> = std::iter::once(block)
-        .chain(successors(&block.terminator).into_iter().filter_map(|s| {
-            (func.blocks.iter().filter(|b| successors(&b.terminator).contains(&s)).count() == 1).then(|| func.block(s)).flatten()
-        }))
-        .collect();
+    let instructions = || func.blocks.iter().flat_map(|b| b.instructions.iter());
+    // the same pointer under another type: nothing is allocated, retained or released to get it
+    let renames = |src: Temp, from_ty: &Type, to_ty: &Type| {
+        is_alias_coerce(func, src, from_ty, to_ty) || (matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox)) && borrowing_box(to_ty))
+    };
     // the value and the other names it is read under
     let mut names = vec![value];
-    for i in near_blocks.iter().flat_map(|b| b.instructions.iter()) {
-        if let Instruction::Coerce { dst, src, from_ty, to_ty } = i {
-            if names.contains(src) && is_alias_coerce(func, *src, from_ty, to_ty) {
+    loop {
+        let known = names.len();
+        for i in instructions() {
+            let (dst, src) = match i {
+                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => (dst, src),
+                Instruction::Coerce { dst, src, from_ty, to_ty } if renames(*src, from_ty, to_ty) => (dst, src),
+                _ => continue,
+            };
+            if names.contains(src) && !names.contains(dst) {
+                // (a `var` assigned again is more than a name)
+                if instructions().filter(|i| crate::liveness::instr_use_def(i).1.contains(dst)).count() != 1 {
+                    return false;
+                }
                 names.push(*dst);
             }
+        }
+        if names.len() == known {
+            break;
         }
     }
     let used_by = |i: &Instruction| {
@@ -1208,47 +1223,82 @@ fn only_passed_through(func: &LinFunction, block: &BasicBlock, value: Temp) -> b
             || matches!(i, Instruction::Phi { incomings, .. } if incomings.iter().any(|(t, _)| names.contains(t)))
     };
     let field_of = |i: &Instruction| matches!(i, Instruction::FieldGet { object, .. } if names.contains(object));
-    let passes = |i: &Instruction| match i {
+    let keeps_nothing = |i: &Instruction| match i {
         Instruction::Binary { .. } => {
             used_by(i) || matches!(i, Instruction::Binary { op: Op::Eq | Op::NotEq, lhs, rhs, .. } if [lhs, rhs].iter().any(|t| is_null_const(func, **t)))
         }
         Instruction::IsType { val, ty, .. } => *ty == Type::Null || names.contains(val),
         Instruction::Coerce { dst, src, to_ty, .. } => names.contains(dst) || (names.contains(src) && is_value_ty(to_ty)),
         Instruction::CallIntrinsic { intrinsic: Intrinsic::Length, .. } => used_by(i),
-        _ => false,
+        Instruction::Copy { dst, .. } | Instruction::Bind { dst, .. } => names.contains(dst),
+        _ => field_of(i),
     };
-    let quiet = |i: &Instruction| {
-        passes(i) || field_of(i) || matches!(i, Instruction::Phi { .. } | Instruction::Const { .. } | Instruction::DebugDeclare { .. })
+    // anything not listed here may release a reference or run code that does
+    let quiet = |i: &Instruction| match i {
+        Instruction::Const { .. }
+        | Instruction::DebugDeclare { .. }
+        | Instruction::Phi { .. }
+        | Instruction::Copy { .. }
+        | Instruction::Bind { .. }
+        | Instruction::Binary { .. }
+        | Instruction::Unary { .. }
+        | Instruction::IsType { .. }
+        | Instruction::GlobalValGet { .. }
+        | Instruction::CellGet { .. }
+        | Instruction::CallIntrinsic { intrinsic: Intrinsic::Length, .. } => true,
+        Instruction::GlobalValSet { ty, .. } | Instruction::CellSet { ty, .. } => is_value_ty(ty),
+        Instruction::Coerce { src, from_ty, to_ty, .. } => is_value_ty(to_ty) || renames(*src, from_ty, to_ty),
+        _ => field_of(i),
     };
+    // For each block the value reaches: whether something else may have run since the phi.
+    let mut entry: HashMap<BlockId, bool> = HashMap::new();
+    let mut work = vec![block.id];
     let mut read = false;
     let mut read_on_an_arm = false;
-    let mut after_block = true;
-    // the value's own block comes first: what it runs after the value also runs before any successor
-    for b in std::iter::once(block).chain(func.blocks.iter().filter(|b| b.id != block.id)) {
+    let mut uses_seen = HashSet::new();
+    while let Some(id) = work.pop() {
+        let Some(b) = func.block(id) else { return false };
+        // `None` until the phi defines the value
+        let mut disturbed = entry.get(&id).copied();
+        for (k, i) in b.instructions.iter().enumerate() {
+            if crate::liveness::instr_use_def(i).1.contains(&value) {
+                disturbed = Some(false);
+                continue;
+            }
+            if used_by(i) {
+                if disturbed != Some(false) || !keeps_nothing(i) {
+                    return false;
+                }
+                uses_seen.insert((id, k));
+                read = true;
+                read_on_an_arm |= id != block.id && !field_of(i);
+            }
+            disturbed = disturbed.map(|d| d || !quiet(i));
+        }
         if crate::liveness::terminator_uses(&b.terminator).iter().any(|t| names.contains(t)) {
             return false;
         }
-        let near = near_blocks.iter().any(|n| n.id == b.id);
-        let mut undisturbed = b.id == block.id || after_block;
-        for i in &b.instructions {
-            if used_by(i) {
-                if !(near && undisturbed && (passes(i) || field_of(i))) {
-                    return false;
-                }
-                read = true;
-                read_on_an_arm |= b.id != block.id && !field_of(i);
+        let Some(out) = disturbed else { continue };
+        for next in successors(&b.terminator) {
+            let joined = entry.get(&next).map_or(out, |e| *e || out);
+            if entry.insert(next, joined) != Some(joined) {
+                work.push(next);
             }
-            undisturbed &= quiet(i);
-        }
-        if b.id == block.id {
-            after_block = undisturbed;
         }
     }
+    let all_reached = func
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter().enumerate().filter(|(_, i)| used_by(i)).map(|(k, _)| (b.id, k)))
+        .all(|at| uses_seen.contains(&at));
+    if !all_reached {
+        return false;
+    }
     // `value ?? default`: the arms meet again, and the default is evaluated after the value was read
-    let arms = &near_blocks[1..];
+    let arms: Vec<&BasicBlock> = successors(&block.terminator).into_iter().filter_map(|s| func.block(s)).collect();
     let meet = arms.len() == 2 && matches!((&arms[0].terminator, &arms[1].terminator), (Terminator::Jump(a), Terminator::Jump(b)) if a == b);
     if read_on_an_arm && meet {
-        let literal = |t: &Temp| func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, Instruction::Const { dst, .. } if dst == t));
+        let literal = |t: &Temp| instructions().any(|i| matches!(i, Instruction::Const { dst, .. } if dst == t));
         return arms.iter().flat_map(|b| b.instructions.iter()).all(|i| quiet(i) || matches!(i, Instruction::Coerce { src, .. } if literal(src)));
     }
     read
@@ -2912,10 +2962,17 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         let (Some(c), Some(incomings)) = (cls(dst), chain_incomings(func, dst)) else { continue };
         let mut of = BTreeSet::new();
         let viewed = incomings.iter().all(|t| match (cls(*t), t == &parent) {
-            (Some(i), true) => classes[i].ok() && matches!(classes[i].def, Some(Def::View(_))) && {
-                of.extend(classes[i].parent);
-                true
-            },
+            (Some(i), true) => {
+                // (a box of the read takes no reference to it: the read is what is viewed)
+                let i = match classes[i].def {
+                    Some(Def::AliasBox) => classes[i].payload.filter(|_| classes[i].ok()).unwrap_or(i),
+                    _ => i,
+                };
+                classes[i].ok() && matches!(classes[i].def, Some(Def::View(_))) && {
+                    of.extend(classes[i].parent);
+                    true
+                }
+            }
             // (a `null` boxed as a union is the null pointer)
             (i, false) => i.is_none_or(|i| classes[i].immortal()) || boxed_null(func, *t),
             (None, true) => false,
@@ -3358,7 +3415,9 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             }
             for k in (0..effs[b].len()).rev() {
                 let e = &effs[b][k];
-                if clobbers(&func.temp_types, &func.blocks[b].instructions[k]) {
+                // (a scalar stored into a variable reaches no container, so nothing a view points into)
+                let scalar_store = matches!(&func.blocks[b].instructions[k], Instruction::CellSet { ty, .. } | Instruction::GlobalValSet { ty, .. } if is_value_ty(ty));
+                if clobbers(&func.temp_types, &func.blocks[b].instructions[k]) && !scalar_store {
                     let mut across = live.clone();
                     for c in e.used() {
                         across.set(c);
