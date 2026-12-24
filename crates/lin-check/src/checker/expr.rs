@@ -1245,6 +1245,12 @@ impl Checker {
         // representation when the value is stored into the union slot and read back as the tuple —
         // silent element corruption (the all-scalar-tuple-in-union-map bug). Picking the tuple member
         // also surfaces a proper per-position type error if an element's type is wrong.
+        // A list literal expected at a recursive union named by itself is checked against its members.
+        if let (Expr::Array(..), Type::Named(n)) = (expr, expected) {
+            if let Some(body @ Type::Union(_)) = self.expand_alias_record(n) {
+                return self.check_expr(expr, &body);
+            }
+        }
         if let (Expr::Array(elements, _, _), Type::Union(variants)) = (expr, expected) {
             let plain_count = elements.iter().filter(|e| matches!(e, ArrayElement::Expr(_))).count();
             if let Some(member) = variants
@@ -1261,7 +1267,8 @@ impl Checker {
         // type (the numeric-invariance rule, ADR-020, would otherwise reject the default `Int32[]`).
         // A member that fails to accept the literal is skipped; if none does, fall through.
         if let (Expr::Array(..), Type::Union(variants)) = (expr, expected) {
-            for member in variants.iter().filter(|v| matches!(v, Type::Array(_))) {
+            let lists: Vec<Type> = variants.iter().map(|v| self.written_out(v.clone())).filter(|v| matches!(v, Type::Array(_))).collect();
+            for member in &lists {
                 let snap = self.checker_state_snapshot();
                 match self.check_expr(expr, member) {
                     Ok(t) => return Ok(t),
