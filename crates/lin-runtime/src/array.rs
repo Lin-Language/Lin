@@ -502,8 +502,24 @@ pub unsafe extern "C-unwind" fn lin_list_move_last(arr: *mut LinArray, at: i64) 
         (*arr).front -= size as u32;
         (*arr).cap += 1;
     } else {
-        std::slice::from_raw_parts_mut(data.add(at * size), (len - at) * size).rotate_right(size);
+        match size {
+            1 => insert_last::<u8>(data, at, len),
+            2 => insert_last::<u16>(data, at, len),
+            4 => insert_last::<u32>(data, at, len),
+            8 => insert_last::<u64>(data, at, len),
+            16 => insert_last::<[u64; 2]>(data, at, len),
+            _ => std::slice::from_raw_parts_mut(data.add(at * size), (len - at) * size).rotate_right(size),
+        }
     }
+}
+
+/// Move slot `len - 1` of the slots at `data` to `at`, shifting those from there up one.
+#[inline(always)]
+unsafe fn insert_last<T>(data: *mut u8, at: usize, len: usize) {
+    let slots = data as *mut T;
+    let item = slots.add(len - 1).read();
+    std::ptr::copy(slots.add(at), slots.add(at + 1), len - 1 - at);
+    slots.add(at).write(item);
 }
 
 /// `take`, `drop` or `slice` (`kind`, as [`range_bounds`] numbers them) of `arr`: `arr` itself, cut

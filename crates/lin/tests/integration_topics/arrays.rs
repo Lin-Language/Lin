@@ -12206,3 +12206,21 @@ fn test_an_unread_pop_of_a_read_only_copy_still_faults() {
     let stderr = run_expecting_fault(src);
     assert!(stderr.contains("cannot write to this copy"), "{stderr}");
 }
+
+#[test]
+fn test_lower_bound_over_a_number_list_does_not_box_its_elements() {
+    let source = r#"import { print } from "std/io"
+import { lowerBound, insertAt } from "std/array"
+import { range, for } from "std/iter"
+
+val xs: Int32[] = []
+range(0, 50).for(i =>
+  val item = i * 37 % 101
+  xs.insertAt(xs.lowerBound(item, (a, b) => a - b), item)
+)
+print("${xs[0]} ${xs[25]} ${xs[49]}")
+"#;
+    assert_eq!(run(source), ["0 50 100"]);
+    let ir = build_ir(source);
+    assert!(!ir.contains("call ptr @lin_array_get_tagged"), "a probe boxes the element");
+}
