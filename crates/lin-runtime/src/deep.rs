@@ -5,13 +5,7 @@ use crate::tagged::TaggedVal;
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashSet;
 
-/// How many containers are released one inside another before the rest wait on the work list.
-const MAX_NESTED_RELEASES: u32 = 128;
-
-/// Set in [`RELEASING`] while the work list holds something.
-const OWES: u32 = 1 << 31;
-
-/// A release put off until the releases under way have returned.
+/// A release put off until the drain under way reaches it.
 pub(crate) enum Release {
     /// A map whose count reached zero.
     Map(*mut crate::map::LinMap),
@@ -24,12 +18,24 @@ pub(crate) enum Release {
 }
 
 thread_local! {
-    /// The number of releases under way one inside another, with [`OWES`].
-    static RELEASING: Cell<u32> = const { Cell::new(0) };
+    /// Set while a release near the end of the stack is working through `PENDING`.
+    static DRAINING: Cell<bool> = const { Cell::new(false) };
     static PENDING: RefCell<Vec<Release>> = const { RefCell::new(Vec::new()) };
 }
 
 impl Release {
+    /// Whether releasing this can release no container in turn, so that it cannot be a link of a
+    /// chain: a record or sum node with no heap field, a list of records with none, or a map of
+    /// scalars and strings. Read off what the value is laid out as, which no later write changes.
+    #[inline(always)]
+    unsafe fn holds_no_container(&self) -> bool {
+        match *self {
+            Release::Map(map) => crate::map::values_are_leaves(map),
+            Release::Array(arr) => crate::array::elements_are_flat_records(arr),
+            Release::Record(ptr) | Release::SumNode(ptr) => !ptr.is_null() && (*(ptr.add(8) as *const *const u8)).is_null(),
+        }
+    }
+
     #[inline(always)]
     unsafe fn run(self) {
         match self {
@@ -41,41 +47,50 @@ impl Release {
     }
 }
 
-/// Run `item` now, or leave it on the work list when too many releases are already under way.
+/// Run `item` now, or leave it on the work list when the stack is running out.
 #[inline(always)]
 pub(crate) unsafe fn release(item: Release) {
-    // The pointer is taken out so that the release is not built as a closure of `with`.
-    let releasing = &*RELEASING.with(|releasing| releasing as *const Cell<u32>);
-    let under_way = releasing.get();
-    if under_way & !OWES >= MAX_NESTED_RELEASES {
-        put_off(releasing, item);
+    if !item.holds_no_container() && stack_low() {
+        release_low(item);
+    } else {
+        item.run();
+    }
+}
+
+/// [`release`] for a level at which [`stack_low`] held. The first to find the stack really running
+/// out runs what every release below it leaves on the list, so none of them goes deeper.
+#[cold]
+#[inline(never)]
+unsafe fn release_low(item: Release) {
+    if DRAINING.get() {
+        PENDING.with(|pending| pending.borrow_mut().push(item));
         return;
     }
-    releasing.set(under_way + 1);
-    item.run();
-    let left = releasing.get() - 1;
-    if left == OWES {
-        drain(releasing);
-    } else {
-        releasing.set(left);
+    if room() {
+        item.run();
+        return;
     }
-}
-
-#[cold]
-#[inline(never)]
-fn put_off(releasing: &Cell<u32>, item: Release) {
-    PENDING.with(|pending| pending.borrow_mut().push(item));
-    releasing.set(releasing.get() | OWES);
-}
-
-#[cold]
-#[inline(never)]
-unsafe fn drain(releasing: &Cell<u32>) {
-    releasing.set(1);
+    let _draining = Draining::start();
+    item.run();
     while let Some(item) = PENDING.with(|pending| pending.borrow_mut().pop()) {
         item.run();
     }
-    releasing.set(0);
+}
+
+/// Clears [`DRAINING`] when dropped, also by a fault unwinding through the drain.
+struct Draining;
+
+impl Draining {
+    fn start() -> Draining {
+        DRAINING.set(true);
+        Draining
+    }
+}
+
+impl Drop for Draining {
+    fn drop(&mut self) {
+        DRAINING.set(false);
+    }
 }
 
 /// The fault of a conversion that would copy a value that contains itself.
@@ -87,9 +102,8 @@ const RESERVE: usize = 256 << 10;
 /// The state of the recursive walk under way on this thread.
 #[derive(Default)]
 struct Walk {
-    /// Set on a stack the walk continued on. A value that holds itself makes a walk as deep as anyone
-    /// likes, so the values a walk is in are noted only there: a shallow walk pays nothing and a
-    /// cycle still ends.
+    /// Set on a stack the walk continued on. A conversion of a value that holds itself gets as deep as
+    /// anyone likes, so the values a conversion is in are noted only there.
     continued: bool,
     /// On such a stack, the address below which the walk continues on a further one.
     limit: usize,
@@ -98,15 +112,15 @@ struct Walk {
     /// The conversions under way on a side stack.
     open: HashSet<(usize, usize)>,
     /// The values taken to pass a check, in the order met, each held so that its address stays its own.
-    met: Vec<((usize, usize), u8)>,
-    met_keys: HashSet<(usize, usize)>,
+    met: Vec<((usize, usize, u8), u8)>,
+    met_keys: HashSet<(usize, usize, u8)>,
 }
 
 thread_local! {
     static WALK: UnsafeCell<Walk> = UnsafeCell::default();
     /// The address below which a walk leaves its fast path for [`room`]. It is above every address
     /// before the thread's first walk has found the bounds of its stack, and on a side stack, where
-    /// every level notes the value it is in.
+    /// every level of a conversion notes the value it is in.
     static LIMIT: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
@@ -163,11 +177,6 @@ pub(crate) unsafe fn room() -> bool {
     }
     LIMIT.set(thread_stack_limit());
     !stack_low()
-}
-
-/// Whether the walk is on a side stack, where the values it is in are noted.
-pub(crate) fn tracking() -> bool {
-    unsafe { (*state()).continued }
 }
 
 /// Run `level` on a side stack.
@@ -238,9 +247,6 @@ impl Drop for Before {
             (*walk).continued = self.continued;
             (*walk).limit = self.side_limit;
             (*walk).spare = self.stack.take();
-            if !self.continued {
-                forget_met();
-            }
         }
     }
 }
@@ -267,16 +273,34 @@ pub(crate) unsafe fn open(value: usize, to: usize) -> Option<Open> {
     (*walk).open.insert((value, to)).then_some(Open(Some((value, to))))
 }
 
-/// Take `value` to pass the check at `to`: `None` when it is taken so already, else the mark that
+/// Take `value` to pass the check at `to` made in `mode`: `None` when it is taken so already, else the mark that
 /// [`forget_since`] returns to should the check fail.
-pub(crate) unsafe fn meet(value: *const TaggedVal, to: usize) -> Option<usize> {
+pub(crate) unsafe fn meet(value: *const TaggedVal, to: usize, mode: u8) -> Option<usize> {
     let walk = &mut *state();
-    let key = ((*value).payload as usize, to);
+    let key = ((*value).payload as usize, to, mode);
     walk.met_keys.insert(key).then(|| {
         crate::tagged::retain_tagged_payload_pub(&*value);
         walk.met.push((key, (*value).tag));
         walk.met.len() - 1
     })
+}
+
+/// The values a check meets, forgotten when this is dropped.
+pub(crate) struct MetScope(usize);
+
+pub(crate) fn met_scope() -> MetScope {
+    MetScope(unsafe { (&(*state()).met).len() })
+}
+
+impl Drop for MetScope {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe {
+            if (&(*state()).met).len() > self.0 {
+                forget_since(self.0);
+            }
+        }
+    }
 }
 
 /// Forget the values met from `mark` on.
@@ -289,17 +313,10 @@ pub(crate) unsafe fn forget_since(mark: usize) {
     }
 }
 
-/// Forget every value met, at the end of a check.
-unsafe fn forget_met() {
-    if !(*state()).met.is_empty() {
-        forget_since(0);
-    }
-}
-
 /// Forget a walk that a fault unwound out of.
 pub(crate) fn reset() {
     unsafe {
-        forget_met();
+        forget_since(0);
         (*state()).open.clear();
         (*state()).continued = false;
     }

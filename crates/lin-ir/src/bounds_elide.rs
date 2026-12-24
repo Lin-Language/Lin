@@ -14,6 +14,11 @@
 //! When either condition cannot be proved the flag stays `false` and the normal
 //! runtime-bounds-check path is kept.  The pass errs heavily toward **not** eliding.
 //!
+//! A list's length is only trusted where nothing can change it: every use of the list is an index, an
+//! element write or a `length`, or passes it to a function of this module that does no more with it
+//! ([`confined`]). A list returned, captured, stored or passed anywhere else may grow or shrink through
+//! that other name.
+//!
 //! # Analysis overview
 //!
 //! **Phase 1 – global array lengths.**
@@ -44,7 +49,8 @@ pub fn elide_bounds(module: &mut LinModule, callers_visible: bool) {
     }
 
     let global_const_vals = collect_global_const_int_vals(module);
-    let slot_lengths = collect_global_array_lengths_with_globals(module, &global_const_vals);
+    let confined = confined(module);
+    let slot_lengths = collect_global_array_lengths_with_globals(module, &global_const_vals, &confined);
     let initial_nonneg_params = if callers_visible { collect_initial_nonneg_params(module) } else { HashMap::new() };
 
     if std::env::var("LIN_DEBUG_BOUNDS").is_ok() {
@@ -76,14 +82,16 @@ pub fn elide_bounds(module: &mut LinModule, callers_visible: bool) {
         }
     }
 
-    let alloc_wrappers = collect_alloc_wrapper_fns(module);
+    let alloc_wrappers = collect_alloc_wrapper_fns(module, &confined);
+    let slot_lengths: HashMap<usize, usize> = slot_lengths.into_iter().filter(|(slot, _)| confined.slots.contains(slot)).collect();
 
     let mut total_elided = 0usize;
     for func in &mut module.functions {
         let before: usize = func.blocks.iter().flat_map(|b| b.instructions.iter())
             .filter(|i| matches!(i, Instruction::Index { proven_inbounds: true, .. }))
             .count();
-        annotate_function(func, &slot_lengths, &initial_nonneg_params, &global_const_vals, &alloc_wrappers);
+        let loose = confined.loose.get(&func.id);
+        annotate_function(func, &slot_lengths, &initial_nonneg_params, &global_const_vals, &alloc_wrappers, loose);
         let after: usize = func.blocks.iter().flat_map(|b| b.instructions.iter())
             .filter(|i| matches!(i, Instruction::Index { proven_inbounds: true, .. }))
             .count();
@@ -101,6 +109,113 @@ pub fn elide_bounds(module: &mut LinModule, callers_visible: bool) {
 }
 
 // ---------------------------------------------------------------------------
+// Which lists keep the length they were built with
+// ---------------------------------------------------------------------------
+
+struct Confined {
+    /// Module values only ever indexed and measured.
+    slots: HashSet<usize>,
+    /// The parameters a function does more with than that.
+    params: HashSet<(FuncId, usize)>,
+    /// Per function, the temps that may name a list something else can resize.
+    loose: HashMap<FuncId, HashSet<Temp>>,
+}
+
+fn confined(module: &LinModule) -> Confined {
+    let mut slots: HashSet<usize> = HashSet::new();
+    let mut loose_slots: HashSet<usize> = HashSet::new();
+    for instr in module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions) {
+        if let Instruction::GlobalValSet { slot, .. } | Instruction::GlobalValGet { slot, .. } = instr {
+            slots.insert(*slot);
+            // Another module can hold an imported module's value.
+            if module.imported {
+                loose_slots.insert(*slot);
+            }
+        }
+    }
+    let arity: HashMap<FuncId, usize> = module.functions.iter().map(|f| (f.id, f.params.len())).collect();
+    let mut params: HashSet<(FuncId, usize)> = HashSet::new();
+    loop {
+        let before = (loose_slots.len(), params.len());
+        let mut loose = HashMap::new();
+        for func in &module.functions {
+            let (temps, leaked) = loose_temps(func, &loose_slots, &params, &arity, true);
+            loose_slots.extend(leaked);
+            params.extend(func.params.iter().enumerate().filter(|(_, (t, _))| temps.contains(t)).map(|(i, _)| (func.id, i)));
+            loose.insert(func.id, temps);
+        }
+        if (loose_slots.len(), params.len()) == before {
+            slots.retain(|s| !loose_slots.contains(s));
+            return Confined { slots, params, loose };
+        }
+    }
+}
+
+/// The temps of `func` that share a name with a use able to resize a list, and the module values those
+/// temps are read from or stored in. A `Return` counts as such a use when `returns_escape`.
+fn loose_temps(
+    func: &LinFunction,
+    loose_slots: &HashSet<usize>,
+    loose_params: &HashSet<(FuncId, usize)>,
+    arity: &HashMap<FuncId, usize>,
+    returns_escape: bool,
+) -> (HashSet<Temp>, HashSet<usize>) {
+    let resized = |callee: FuncId, args: &[Temp]| -> Vec<Temp> {
+        let known = arity.get(&callee) == Some(&args.len());
+        args.iter().enumerate().filter(|(i, _)| !known || loose_params.contains(&(callee, *i))).map(|(_, t)| *t).collect()
+    };
+    let mut loose: HashSet<Temp> = HashSet::new();
+    let mut same: Vec<(Temp, Temp)> = Vec::new();
+    let mut slot_temps: Vec<(usize, Temp)> = Vec::new();
+    for block in &func.blocks {
+        for instr in &block.instructions {
+            match instr {
+                Instruction::Index { object, key, .. } => {
+                    if object == key {
+                        loose.insert(*object);
+                    }
+                }
+                Instruction::IndexSet { key, value, .. } => loose.extend([*key, *value]),
+                Instruction::CallIntrinsic { intrinsic: Intrinsic::Length | Intrinsic::ArrayLength, .. }
+                | Instruction::Retain { .. }
+                | Instruction::Release { .. }
+                | Instruction::DebugDeclare { .. } => {}
+                Instruction::Call { callee: CallTarget::Named(name), .. } if name.ends_with("lin_array_length") => {}
+                Instruction::Call { callee: CallTarget::Direct(callee), args, .. } => loose.extend(resized(*callee, args)),
+                Instruction::Copy { dst, src } => same.push((*src, *dst)),
+                Instruction::GlobalValSet { slot, value, .. } => slot_temps.push((*slot, *value)),
+                Instruction::GlobalValGet { dst, slot, .. } => slot_temps.push((*slot, *dst)),
+                other => loose.extend(crate::liveness::instr_use_def(other).0),
+            }
+        }
+        match &block.terminator {
+            Terminator::Return(_) if !returns_escape => {}
+            Terminator::TailCall { args, .. } => loose.extend(resized(func.id, args)),
+            terminator => loose.extend(crate::liveness::terminator_uses(terminator)),
+        }
+    }
+    loose.extend(slot_temps.iter().filter(|(s, _)| loose_slots.contains(s)).map(|(_, t)| *t));
+    loop {
+        let before = loose.len();
+        for (a, b) in &same {
+            if loose.contains(a) || loose.contains(b) {
+                loose.extend([*a, *b]);
+            }
+        }
+        for (slot, t) in &slot_temps {
+            if loose.contains(t) {
+                loose.extend(slot_temps.iter().filter(|(s, _)| s == slot).map(|(_, t)| *t));
+            }
+        }
+        if loose.len() == before {
+            break;
+        }
+    }
+    let leaked = slot_temps.iter().filter(|(_, t)| loose.contains(t)).map(|(s, _)| *s).collect();
+    (loose, leaked)
+}
+
+// ---------------------------------------------------------------------------
 // Phase 1: global array lengths
 // ---------------------------------------------------------------------------
 
@@ -108,7 +223,8 @@ pub fn elide_bounds(module: &mut LinModule, callers_visible: bool) {
 /// produced by `CallIntrinsic { ArrayAllocateFilled | ArrayAllocate }` where the size
 /// argument is parameter 0 (possibly copied through temps).  Calls to these functions
 /// with a compile-time-constant first argument have a known array length.
-fn collect_alloc_wrapper_fns(module: &LinModule) -> HashSet<FuncId> {
+fn collect_alloc_wrapper_fns(module: &LinModule, confined: &Confined) -> HashSet<FuncId> {
+    let arity: HashMap<FuncId, usize> = module.functions.iter().map(|f| (f.id, f.params.len())).collect();
     let mut wrappers = HashSet::new();
     'outer: for func in &module.functions {
         // The wrapper must have a parameter 0 that flows as the size arg.
@@ -155,11 +271,14 @@ fn collect_alloc_wrapper_fns(module: &LinModule) -> HashSet<FuncId> {
             }
         }
 
-        // Check that alloc_dst is the return value in at least one Return terminator.
-        let returned = func.blocks.iter().any(|b| {
-            matches!(&b.terminator, Terminator::Return(Some(ret)) if *ret == alloc_dst)
+        // Every way out of the function must hand back that allocation.
+        let mut exits = func.blocks.iter().filter_map(|b| match &b.terminator {
+            Terminator::Return(ret) => Some(*ret == Some(alloc_dst)),
+            Terminator::TailCall { .. } => Some(false),
+            _ => None,
         });
-        if returned {
+        let returned = exits.next() == Some(true) && exits.all(|same| same);
+        if returned && !loose_temps(func, &HashSet::new(), &confined.params, &arity, false).0.contains(&alloc_dst) {
             wrappers.insert(func.id);
         }
     }
@@ -188,9 +307,10 @@ fn collect_global_const_int_vals(module: &LinModule) -> HashMap<usize, i64> {
 fn collect_global_array_lengths_with_globals(
     module: &LinModule,
     global_const_vals: &HashMap<usize, i64>,
+    confined: &Confined,
 ) -> HashMap<usize, usize> {
     // Identify alloc-wrapper functions (e.g. the monomorphized arrayAllocateFilled$T stdlib wrapper).
-    let alloc_wrappers = collect_alloc_wrapper_fns(module);
+    let alloc_wrappers = collect_alloc_wrapper_fns(module, confined);
 
     // Temp → known array length.
     let mut temp_len: HashMap<(FuncId, Temp), usize> = HashMap::new();
@@ -597,6 +717,7 @@ fn annotate_function(
     initial_nonneg_params: &HashMap<FuncId, Vec<bool>>,
     global_const_vals: &HashMap<usize, i64>,
     alloc_wrappers: &HashSet<FuncId>,
+    loose: Option<&HashSet<Temp>>,
 ) {
     // The facts below only ever mark flat-scalar-array reads and writes; without one there is
     // nothing to annotate and the per-block fact sets (quadratic in a long function) are dead work.
@@ -613,7 +734,8 @@ fn annotate_function(
     // This lets the dataflow treat `length(xs)` as a compile-time constant for any array
     // whose length is statically known, enabling range(0, length(xs)) elision for both
     // module-level globals AND function-local allocations.
-    let temp_lengths = collect_local_temp_lengths(func, slot_lengths, alloc_wrappers);
+    let mut temp_lengths = collect_local_temp_lengths(func, slot_lengths, alloc_wrappers);
+    temp_lengths.retain(|t, _| loose.is_none_or(|l| !l.contains(t)));
 
     if std::env::var("LIN_DEBUG_BOUNDS").is_ok() {
         eprintln!("[bounds_elide] fn {:?} ({:?}) temp_lengths: {:?}", func.id, func.name, temp_lengths);

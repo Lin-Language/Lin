@@ -685,10 +685,10 @@ print(v)
     }
 }
 
-/// A record in a `T | Null` union whose variant holds a literal-union field is the sum's node or a
-/// record, by how it was made: a write after narrowing may reach it, so it warns and is not refused.
+/// A recursive sum whose variant holds a literal-union field is boxed: a write after narrowing
+/// reaches the variant, so nothing is reported.
 #[test]
-fn test_a_write_to_a_narrowed_nullable_sum_variant_with_a_literal_field_is_warned_about() {
+fn test_a_write_to_a_narrowed_nullable_sum_variant_with_a_literal_field_is_not_reported() {
     let forms = [
         "  val m: R[] = [g]\n  val d = m[0]\n  d[\"u\"] = NEW\n",
         "  val m: { String: R } = { \"k\": g }\n  val d = m[\"k\"]\n  if d != null then\n    d[\"u\"] = NEW\n",
@@ -716,7 +716,7 @@ if last is R then
                 form.replace("NEW", new)
             );
             let (ok, text) = check(&src);
-            assert!(ok && text.contains("may"), "expected a warning only for:\n{src}\ngot: {text}");
+            assert!(ok && !text.contains("may go"), "expected no diagnostic for:\n{src}\ngot: {text}");
             assert_eq!(run(&src), &[printed, printed], "{src}");
         }
     }
@@ -1108,7 +1108,7 @@ type L = { "type": "l", "n": Int32 }
     let write = "[g].for(x =>\n      x[\"u\"] = 2\n      return null\n    )";
     let matched = format!("match g\n  is R =>\n    {write}\n  else => null");
     let otherwise = format!("if g is L then\n  print(\"l\")\nelse\n  {}", write.replace("\n    ", "\n  "));
-    for (field, ty, arm) in [("1 | 2", "T", &matched), ("1 | 2", "T | Null", &otherwise)] {
+    for (field, ty, arm) in [("1 | 2", "T", &matched), ("1 | 2", "T | Null", &otherwise), ("Int32", "T | Null", &otherwise)] {
         let program = format!(
             "{imports}type R = {{ \"type\": \"r\", \"u\": {field}, \"next\": T | Null }}\ntype T = L | R\nval h: {ty} = {{ \"type\": \"r\", \"u\": 1, \"next\": null }}\nval g = h\n{arm}\nprint(h)\n"
         );

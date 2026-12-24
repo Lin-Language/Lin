@@ -149,10 +149,12 @@ For undefined variables, the checker computes the Wagner-Fischer edit distance b
 `lin-compile` caches `TypedModule` by source hash:
 
 ```
-.lin-cache/
-  <sha256(source)>.typed    -- bincode-serialised TypedModule
-  <sha256(source)>.sig      -- bincode-serialised ModuleSignature
+.lin-cache/m-<compiler build>/
+  <key>.typed    -- bincode-serialised TypedModule
+  <key>.sig      -- bincode-serialised ModuleSignature
 ```
+
+Each compiler build has its own directory (`cache_dir.rs`). The process that creates one removes the entries of all but the two most recently written other builds. A directory over 1 GB loses its least recently used entries, checked on one write in 256. Only files named like entries are removed, and a missing entry is an ordinary miss, so several `lin` processes can share a cache.
 
 Every cache file starts with a stamp (magic + `CACHE_FORMAT_VERSION` + compiler version + compiler fingerprint); a mismatched stamp is a cache miss. `CACHE_FORMAT_VERSION` is bumped whenever a serialised type changes shape (bincode is not self-describing) — it is currently 15 (v15: `Type::Named` carries a module-qualified declaration id and `TypedModule`/`ModuleSignature` gained `module_tag` and `decls`, § Declaration identity; v12/v13: `TypedModule.sum_aliases`, the sum aliases a module registered, which a cache hit re-registers; PERFORMANCE.md § Nullable sum children; v14: the list also holds the module's sealed record aliases, PERFORMANCE.md § Nullable record fields in sums). The compiler fingerprint (`LIN_COMPILER_FINGERPRINT`, hashed by `lin-compile/build.rs` over the `.rs` sources and `Cargo.toml` of the six crates lin-common, lin-lex, lin-parse, lin-check, lin-ir and lin-compile, the `stdlib/*.lin` sources (dot-directories such as `stdlib/.lin-cache` are skipped), the workspace `Cargo.toml`, and `Cargo.lock`) is also folded into the cache key and stamp, so any ordinary compiler or stdlib change invalidates old caches automatically (issue #138). A module's cache key is its source, the resolved-signature hashes of its imports and its identity tag (§ Declaration identity: a hash of its path relative to the entry module's directory). The tag does not depend on the source text, so editing only a comment in a module changes that module's own key but leaves every dependent's key alone (the signature hash is unchanged).
 
