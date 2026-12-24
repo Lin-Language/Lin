@@ -20,6 +20,7 @@ mod is_proof;
 mod json_float;
 mod unannotated;
 mod poisoned;
+mod type_order;
 mod destructure;
 mod hints;
 pub(crate) use hints::is_typo;
@@ -342,6 +343,8 @@ pub struct Checker {
     poisoned_slots: std::collections::HashSet<usize>,
     poisoned_uses: Vec<Span>,
     failed_types: std::collections::HashSet<String>,
+    /// Generic type declarations of this module that reach themselves through generic ones.
+    cyclic_generics: std::collections::HashSet<String>,
     /// Set on every pass over the module but the first.
     rechecking: bool,
     /// The types an earlier pass over the module found for parameters, by name span.
@@ -649,6 +652,7 @@ impl Checker {
             poisoned_slots: std::collections::HashSet::new(),
             poisoned_uses: Vec::new(),
             failed_types: std::collections::HashSet::new(),
+            cyclic_generics: std::collections::HashSet::new(),
             inferred_of_function: std::collections::HashMap::new(),
             declared_inferred_params: std::collections::HashSet::new(),
             handle_calls: Vec::new(),
@@ -805,10 +809,8 @@ impl Checker {
         // forward_declare_functions hoists val bindings: a type used before its textual
         // declaration should not be an error. TypeDecl statements produce no runtime code,
         // so reordering them is always safe.
-        let (type_decls, other_stmts): (Vec<_>, Vec<_>) = module
-            .statements
-            .iter()
-            .partition(|s| matches!(s, Stmt::TypeDecl { .. }));
+        let type_decls = self.type_decls_in_order(module);
+        let other_stmts = module.statements.iter().filter(|s| !matches!(s, Stmt::TypeDecl { .. }));
         // Module-level transient state to restore after each statement. A statement whose check
         // fails (e.g. a function body that `?`-returned mid-check) can leak the scopes/frames it
         // pushed before erroring; left in place, that leak poisons later statements — in particular
@@ -1212,7 +1214,7 @@ impl Checker {
         // Resolve every top-level type decl into the env (in hoisted order, like `check_module`), so
         // sibling references within the module resolve. Resolution errors are swallowed — this is a
         // best-effort harvest; a genuinely-undefined alias simply won't appear in the result.
-        for stmt in &module.statements {
+        for stmt in self.type_decls_in_order(module) {
             if let Stmt::TypeDecl { name, params, body, .. } = stmt {
                 if let Ok(resolved) = self.resolve_type_decl_body(name, params, body) {
                     let id = Type::decl_id(name, &self.module_tag);
@@ -1667,6 +1669,13 @@ impl Checker {
             let d = Diagnostic::error(s, e);
             if let Some(h) = help { d.with_help(h) } else { d }
         };
+        if !params.is_empty() && self.cyclic_generics.contains(name) {
+            return Err(Diagnostic::error(
+                body.span(),
+                format!("a generic type can't refer to itself, and '{name}' does"),
+            )
+            .with_help("declare a type that isn't generic for the element type you need".to_string()));
+        }
         if params.is_empty() {
             if self.env.lookup_type(name).is_some_and(|d| d.one_level.is_some()) {
                 let mut visiting = std::collections::HashSet::from([name.to_string(), self.env.canonical_type_key(name)]);
