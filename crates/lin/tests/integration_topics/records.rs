@@ -9646,7 +9646,8 @@ push(vs, v)"#,
 push(ys, v)"#,
     ] {
         let err = run_expecting_fault(&anyval_number_store(store));
-        assert!(err.contains("is not of the field's type") || err.contains("cannot store"), "{store}: {err}");
+        let refused = ["is not of the field's type", "is not of the list's element type", "cannot store"];
+        assert!(refused.iter().any(|m| err.contains(m)), "{store}: {err}");
     }
 }
 
@@ -14615,6 +14616,66 @@ print(zip({ "address": null }))
     assert!(!body.contains("rcret") && !body.contains("srel_"), "an intermediate record was counted:\n{body}");
 }
 
+// The last value of a chain is borrowed too when nothing keeps it.
+
+const CHAIN_LAST_SRC: &str = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+
+type Leaf = { "name": String | Null, "id": String | Int32, "tags": String[] | Null }
+type Node = { "leaf": Leaf | Null }
+type Root = { "node": Node | Null }
+
+val make = (i: Int32): Root =>
+  { "node": if i % 4 == 0 then null else { "leaf": if i % 4 == 1 then null else { "name": "c${i}", "id": if i % 2 == 0 then "s${i}" else i, "tags": ["t${i}"] } } }
+
+val fallback = (i: Int32): String => "d${i}"
+
+val roots = (i: Int32) =>
+  val r = make(i)
+  print("${r["node"]["leaf"]["name"] == "c2"} ${r["node"]["leaf"] != null} ${r["node"]["leaf"]["tags"] != null}")
+  print("${make(i)["node"]["leaf"]["name"] == "c3"} ${r["node"]["leaf"]["id"] is String}")
+  if r["node"]["leaf"]["name"] != null then print("named") else print("unnamed")
+  print(r["node"]["leaf"]["name"] ?? "none")
+  print(r["node"]["leaf"]["name"] ?? fallback(i))
+  print(toString(r["node"]["leaf"]["id"] ?? 7))
+  var held = make(i)
+  val swap = (): String =>
+    held = make(i + 2)
+    return "swapped"
+  print(held["node"]["leaf"]["name"] ?? swap())
+  val kept = () => held["node"]["leaf"]["name"]
+  print(toString(kept()))
+  val divide = async(() => if make(i)["node"]["leaf"]["name"] == "c2" then 10 % (i - i) else 0)
+  print("${divide.await() is Error}")
+  return 0
+
+range(0, 6).for(i => roots(i))
+"##;
+
+#[test]
+fn test_the_last_value_of_a_chain_is_borrowed_when_nothing_keeps_it() {
+    let plain = run(CHAIN_LAST_SRC);
+    assert_eq!(&plain[..3], &["false false false", "false false", "unnamed"]);
+    assert_eq!(run_rc_exact(CHAIN_LAST_SRC), plain);
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(CHAIN_LAST_SRC, None, true, true, true, env) {
+            assert_eq!(out, plain);
+        }
+    }
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+type Leaf = { "name": String | Null }
+type Root = { "leaf": Leaf | Null }
+val same = (r: Root): Boolean => r["leaf"]["name"] == "a"
+print("${same({ "leaf": null })}")
+"#,
+    );
+    let body = ir_function(&ir, "same");
+    assert!(!body.contains("lin_tagged_retain") && !body.contains("lin_string_retain") && !body.contains("rcret"), "the value was counted:\n{body}");
+}
+
 // A record built from a narrower literal is re-projected through its nullable records as well, so a
 // wider declared field is held the way it is read.
 
@@ -15697,4 +15758,175 @@ if h is R then print(h["u"])
         assert_eq!(String::from_utf8_lossy(&out.stdout), format!("2\n{round}\n"));
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_records_that_differ_in_the_order_of_union_members_are_shared() {
+    let out = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+type A = { "n": Int32 | Null, "l": Int32[] | String }
+type B = { "n": Null | Int32, "l": String | Int32[] }
+val a: A = { "n": 1, "l": "one" }
+val direct: B = a
+direct["n"] = 2
+print(a["n"])
+val bs: B[] = []
+bs.push(a)
+bs[0]["n"] = 3
+print(a["n"])
+val held: { "in": A } = { "in": a }
+val other: { "in": B } = held
+other["in"]["n"] = 4
+print(a["n"])
+val listed: A[] = [a]
+val relisted: B[] = listed
+relisted[0]["n"] = 5
+print(a["n"])
+val keyed: { String: A } = { "k": a }
+val rekeyed: { String: B } = keyed
+val entry = rekeyed["k"]
+if entry != null then entry["n"] = 6
+print(a["n"])
+val write = (r: { "n": Null | Int32 }): Null =>
+  r["n"] = 7
+write(a)
+print(a["n"])
+val strings: (Int32 | String)[] = [1]
+val respelt: (String | Int32)[] = strings
+respelt.push("two")
+print(strings)
+"#);
+    assert_eq!(out, ["2", "3", "4", "5", "6", "7", "[1, \"two\"]"]);
+}
+
+/// Unions written in different orders at every level are compared in time linear in the depth.
+#[test]
+fn test_deeply_nested_unions_in_different_orders_compile_quickly() {
+    const DEPTH: usize = 48;
+    let mut src = String::from("import { print } from \"std/io\"\n");
+    src += "type A0 = { \"x\": Int32 | String | Null, \"k\": Int32 }\n";
+    src += "type B0 = { \"x\": Null | String | Int32, \"k\": Int32 }\n";
+    let mut value = String::from("{ \"x\": 1, \"k\": 0 }");
+    for i in 1..DEPTH {
+        src += &format!("type A{i} = {{ \"x\": A{} | String | Null, \"k\": Int32 }}\n", i - 1);
+        src += &format!("type B{i} = {{ \"x\": Null | String | B{}, \"k\": Int32 }}\n", i - 1);
+        value = format!("{{ \"x\": {value}, \"k\": {i} }}");
+    }
+    let top = DEPTH - 1;
+    src += &format!("val a: A{top} = {value}\nval b: B{top} = a\nb[\"k\"] = 99\nprint(a[\"k\"])\n");
+    let started = std::time::Instant::now();
+    assert_eq!(run(&src), ["99"]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(60), "took {:?}", started.elapsed());
+}
+
+/// #1301: a literal nested in a tuple type that refers to itself takes that type.
+#[test]
+fn test_a_nested_literal_takes_a_self_referencing_tuple_type() {
+    let out = run(r#"import { print } from "std/io"
+type T = [Int32, T | Null]
+type A = [Int32, B | Null]
+type B = [String, A | Null]
+val t: T = [1, [2, null]]
+val u: T = [1, [2, [3, null]]]
+val push = (x: T): T => [0, x]
+val ts: T[] = [[4, [5, null]], [6, null]]
+val a: A = [1, ["b", [2, null]]]
+type R = { "t": T | Null }
+val r: R = { "t": [7, [8, null]] }
+print(t)
+print(u)
+print(push([9, null]))
+print(push([8, [7, null]]))
+print(ts)
+print(a)
+print(r)
+val next = u[1]
+if next != null then print(next)
+"#);
+    assert_eq!(
+        out,
+        [
+            "[1, [2, null]]",
+            "[1, [2, [3, null]]]",
+            "[0, [9, null]]",
+            "[0, [8, [7, null]]]",
+            "[[4, [5, null]], [6, null]]",
+            r#"[1, ["b", [2, null]]]"#,
+            r#"{"t": [7, [8, null]]}"#,
+            "[2, [3, null]]",
+        ]
+    );
+}
+
+/// A value read down a chain and bound to a name outlives whatever happens to the record it was read
+/// from.
+#[test]
+fn test_a_bound_chain_value_survives_changes_to_its_root() {
+    let out = run(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push, length } from "std/array"
+type City = { "name": String, "tags": String[] }
+type User = { "city": City | Null }
+val make = (i: Int32): User => { "city": { "name": "c${i}", "tags": ["t${i}"] } }
+var u: User = make(0)
+var held: String | Null = null
+var total = 0
+range(1, 4).for(i =>
+  if held != null then total = total + held.length()
+  val name = u["city"]["name"]
+  held = name
+  u = make(i * 100))
+print("${total} ${held}")
+
+val rewrite = (): Null =>
+  val name = u["city"]["name"]
+  val tags = u["city"]["tags"]
+  u["city"] = null
+  print("${name} ${tags}")
+  return null
+rewrite()
+
+u = make(5)
+val replaced = (): Null =>
+  val name = u["city"]["name"]
+  val tags = u["city"]["tags"]
+  u = make(6)
+  if total > 0 then print("${name} ${tags}")
+  return null
+replaced()
+
+val called = (): Null =>
+  val name = u["city"]["name"]
+  rewrite()
+  print(name)
+  return null
+u = make(7)
+called()
+
+u = make(8)
+val kept: (String | Null)[] = []
+val keep = (): Null =>
+  val name = u["city"]["name"]
+  kept.push(name)
+  var later = u["city"]["name"]
+  u = make(9)
+  if total > 0 then later = "other"
+  val joined = if total > 1000 then "x" else name
+  print("${later} ${joined}")
+  return null
+keep()
+print(kept)
+
+u = make(10)
+val closed = (): () => String | Null =>
+  val name = u["city"]["name"]
+  return () => name
+val f = closed()
+u = make(11)
+print(f())
+"#);
+    assert_eq!(
+        out,
+        ["6 c200", "c300 [\"t300\"]", "c5 [\"t5\"]", "c7 [\"t7\"]", "c7", "other c8", "[\"c8\"]", "c10"]
+    );
 }

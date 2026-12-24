@@ -112,7 +112,7 @@ unsafe fn can_convert(arr: *const LinArray, layout: *const Layout, depth: u32) -
     let row = layout_children(layout)[0].layout;
     (*arr).elem_tag == 0xFF
         && crate::narrow::can_repack(arr)
-        && (*arr)._pad3[2] == 0
+        && (*arr)._pad3[2] & !crate::array::FIXED_LENGTH == 0
         && declares_only(crate::shape::list_shape(arr), (*layout).a)
         && (0..(*arr).len as usize).all(|i| can_become_record(element(arr, i), row, depth + 1))
 }

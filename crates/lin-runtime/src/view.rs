@@ -525,7 +525,6 @@ enum Unfilled {
 /// tables for a record that holds no container.
 struct RecordCopier {
     root: (u64, *const CopyNode, u64),
-    copies: std::collections::HashMap<(u64, *const CopyNode), u64, std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>>,
     unfilled: Vec<Unfilled>,
 }
 
@@ -659,7 +658,8 @@ impl RecordCopier {
         let found = if value.payload == root && (node == root_node || node.is_null()) {
             Some(root_copy)
         } else {
-            self.copies.get(&(value.payload, node)).copied()
+            let copy = crate::copy_memo::lin_copy_memo_find(value.payload as *const u8, node.cast());
+            (!copy.is_null()).then_some(copy as u64)
         };
         if let Some(payload) = found {
             let tag = if value.tag == TAG_ARRAY { TAG_ARRAY } else { TAG_MAP };
@@ -683,7 +683,7 @@ impl RecordCopier {
             self.unfilled.push(if node.is_null() { Unfilled::Map(copy) } else { Unfilled::Record(copy, node) });
             copy as u64
         };
-        self.copies.insert((value.payload, node), payload);
+        crate::copy_memo::lin_copy_memo_put(value.payload as *const u8, node.cast(), payload as *mut u8);
         Some(TaggedVal { tag, _pad: [0; 7], payload })
     }
 
@@ -748,11 +748,12 @@ unsafe fn record_copy(map: *mut LinMap, node: *const CopyNode) -> *mut LinMap {
     let copy = Unfinished(shallow_map(map));
     let mut copier = RecordCopier {
         root: (map as u64, node, copy.0 as u64),
-        copies: Default::default(),
         unfilled: Vec::new(),
     };
+    crate::copy_memo::lin_copy_begin();
     copier.fill_record(copy.0, node);
     copier.fill_copies();
+    crate::copy_memo::lin_copy_end();
     let built = copy.0;
     std::mem::forget(copy);
     built
@@ -1331,7 +1332,7 @@ pub unsafe extern "C" fn lin_record_inherit_mark(source: *const TaggedVal, out: 
 /// Mark `out`, a list just rebuilt from the list `source`, as a read-only copy if `source` is one.
 #[no_mangle]
 pub unsafe extern "C" fn lin_array_inherit_mark(source: *const LinArray, out: *mut LinArray) {
-    if source.is_null() || out.is_null() || (*source)._pad3[2] == 0 || std::ptr::eq(source, out) {
+    if source.is_null() || out.is_null() || (*source)._pad3[2] & !crate::array::FIXED_LENGTH == 0 || std::ptr::eq(source, out) {
         return;
     }
     if (*out).elem_tag == SEALED_PTR_ARRAY_TAG {

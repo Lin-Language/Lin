@@ -721,3 +721,54 @@ if last is R then
         }
     }
 }
+
+/// `(T first, R first)` variant declarations of a record that names its sum, with a write to the
+/// narrowed value as a parameter, through a list and through a closure.
+fn narrowed_variant_program(sum_first: bool, annotation: &str, write: &str) -> String {
+    let sum = "type T = L | R";
+    let variant = r#"type R = { "type": "r", "u": Int32, "next": T | Null }"#;
+    let (first, second) = if sum_first { (sum, variant) } else { (variant, sum) };
+    format!(
+        r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type L = {{ "type": "l", "n": Int32 }}
+{first}
+{second}
+val h: {annotation} = {{ "type": "r", "u": 1, "next": null }}
+val g = h
+{write}
+print(h)
+"#
+    )
+}
+
+const PARAM_WRITE: &str = "val set = (x: R): Null =>\n  x[\"u\"] = 2\n  return null\nif g is R then\n  set(g)";
+const PUSH_WRITE: &str = "if g is R then\n  val e: R[] = []\n  e.push(g)\n  e[0][\"u\"] = 2";
+const CLOSURE_WRITE: &str = "if g is R then\n  val f = (): Null =>\n    g[\"u\"] = 2\n    return null\n  f()";
+
+#[test]
+fn test_a_write_to_a_narrowed_variant_reaches_it_when_the_sum_is_declared_first() {
+    for annotation in ["T", "T | Null"] {
+        for write in [PARAM_WRITE, PUSH_WRITE, CLOSURE_WRITE] {
+            let src = narrowed_variant_program(true, annotation, write);
+            let (ok, text) = check(&src);
+            assert!(ok && !text.contains("arning"), "{src}\ngot: {text}");
+            assert_eq!(run(&src), &[r#"{"type": "r", "u": 2, "next": null}"#], "{src}");
+        }
+    }
+}
+
+/// With the variant declared first the value is held boxed: the write may go to a copy, which is
+/// warned about for a `T | Null` value and refused for a `T` one.
+#[test]
+fn test_a_write_to_a_narrowed_variant_declared_before_its_sum() {
+    for write in [PARAM_WRITE, PUSH_WRITE] {
+        let src = narrowed_variant_program(false, "T | Null", write);
+        let (ok, text) = check(&src);
+        assert!(ok && text.contains("may"), "{src}\ngot: {text}");
+        assert_eq!(run(&src), &[r#"{"type": "r", "u": 1, "next": null}"#], "{src}");
+        let src = narrowed_variant_program(false, "T", write);
+        let (ok, text) = check(&src);
+        assert!(!ok, "{src}\ngot: {text}");
+    }
+}
