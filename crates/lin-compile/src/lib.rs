@@ -599,9 +599,12 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         let mut copied = lin_ir::ir::CopiedRecords::of(&modules);
         call_copies.iter().for_each(|t| copied.add_call_copy(t));
         cg.set_copied_records(copied);
-        // A fault is only caught (and so only needs its frames' cleanup) where the program really spawns an
-        // async boundary, not merely where a library that could is imported.
-        cg.set_unwind_pads(force_pads || lin_ir::ir::program_spawns_threads(&std::iter::once(&ir_module).chain(staged.iter().map(|(_, m)| m)).collect::<Vec<_>>()));
+        // A fault is only caught (and so only needs its frames' cleanup) where the program can reach a
+        // boundary that catches it, not merely where a library with one is imported. `std/test`'s guard counts
+        // only under a sanitiser: a test that faults is rare, its process ends soon after, and the cleanup
+        // blocks would slow every test build.
+        let test_guards = std::env::var_os("LIN_SANITIZE").is_some();
+        cg.set_unwind_pads(force_pads || lin_ir::ir::program_catches_faults(&std::iter::once(&ir_module).chain(staged.iter().map(|(_, m)| m)).collect::<Vec<_>>(), test_guards));
         // Whole-program immutability (`lin_ir::immut`): which record layouts are never written after
         // construction. Every module's passes and codegen read the same facts.
         let immutable = if std::env::var_os("LIN_NO_IMMUT").is_some() {
