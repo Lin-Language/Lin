@@ -12582,3 +12582,15 @@ fn test_storing_a_tuple_under_a_list_type_does_not_leak() {
         "tuple_stored_under_a_list_type",
     );
 }
+
+#[test]
+fn test_writing_a_tuple_into_a_list_slot_does_not_leak() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                "import {{ print }} from \"std/io\"\nimport {{ push, set }} from \"std/array\"\nimport {{ for, range }} from \"std/iter\"\ntype R = {{ \"n\": Int32, \"s\": String }}\ntype H = {{ \"xs\": R[] | Null }}\nval once = (i: Int32): Int32 =>\n  val t: [R, R] = [{{ \"n\": i, \"s\": \"r${{i}}\" }}, {{ \"n\": i, \"s\": \"q${{i}}\" }}]\n  val w: [String, String] = [\"a${{i}}\", \"b${{i}}\"]\n  val pairs: [[String, String], [String, String]] = [w, w]\n  val mm: {{ String: R[] }} = {{}}\n  mm[\"a\"] = t\n  mm[\"a\"] = t\n  val xs: R[][] = [[]]\n  xs[0] = t\n  val h: H = {{ \"xs\": null }}\n  h[\"xs\"] = t\n  val l: String[][] = [[]]\n  l[0] = w\n  l.push(w)\n  l.set(0, w)\n  val mp: {{ String: [String, String][] }} = {{}}\n  mp[\"a\"] = pairs\n  return i\n\nrange(0, {n}).for(i => once(i))\nprint(\"done\")\n"
+            )
+        },
+        "tuple_written_into_a_list_slot",
+    );
+}

@@ -3146,6 +3146,14 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
                 None => value,
             };
+            let copied_box;
+            let value: &Box<TypedExpr> = match tuple_entering_list(value, obj_ty, key) {
+                Some(c) => {
+                    copied_box = Box::new(c);
+                    &copied_box
+                }
+                None => value,
+            };
             let entering_box;
             let value: &Box<TypedExpr> = match slot_type(obj_ty, key).and_then(|slot| entering_slot(value, slot)) {
                 Some(e) => {
@@ -3902,6 +3910,15 @@ fn slot_type<'a>(container: &'a Type, key: &TypedExpr) -> Option<&'a Type> {
         }
         _ => None,
     }
+}
+
+/// A tuple written into an element or field with a list type becomes that list first (spec 5.3).
+fn tuple_entering_list(value: &TypedExpr, container: &Type, key: &TypedExpr) -> Option<TypedExpr> {
+    let slot = slot_type(container, key).or_else(|| match (container, key) {
+        (Type::Object { fields, .. }, TypedExpr::StringLit(name, _, _)) => fields.get(name),
+        _ => None,
+    })?;
+    crate::monomorphize::tuple_as_list(value, slot)
 }
 
 /// A record stored into a slot of a union or `AnyVal` that holds it by pointer enters it first, as at any
